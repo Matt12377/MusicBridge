@@ -41,7 +41,7 @@ import type { MediaStockCandidate } from '../recording/media-planner.js';
 import type { MediaReservation, ReserveMediaRequest, ReleaseMediaRequest } from '@music-bridge/contracts';
 import { sourceEvidenceMigration, createSourceStore, type SourceStore } from '../recording/source-store.js';
 import { localScanMigration, verifyLocalScanDatabase, recoverLocalScanJobs, createLocalScanStore, type LocalScanStore } from './local-scan-store.js';
-import { localCatalogMigration, verifyLocalCatalogDatabase, commitLocalCatalogStartupAudit, createLocalCatalogStore, type LocalCatalogStore } from './local-catalog-store.js';
+import { localCatalogMigration, ensureLocalCatalogQueryIndexes, verifyLocalCatalogDatabase, commitLocalCatalogStartupAudit, createLocalCatalogStore, type LocalCatalogStore } from './local-catalog-store.js';
 import { masterDraftsMigration, createMasterDraftsRepository, type MasterDraftsRepository } from '../recording/drafts.js';
 import { recordingWorkspaceMigration, createRecordingWorkspaceStore, verifyRecordingWorkspaceDatabase, type RecordingWorkspaceStore } from '../recording/workspace-context-store.js';
 import { physicalLinksMigration, createPhysicalLinksRepository, type PhysicalLinksRepository } from './physical-links.js';
@@ -337,6 +337,8 @@ export function createCollectionRepository(options: { filePath: string; stagingR
       db.exec('BEGIN IMMEDIATE');
       try {
         if (options.requireCurrentSchema && Number(db.prepare('PRAGMA user_version').get()?.user_version) !== 34) return unavailable();
+        const queryIndexesCreated = ensureLocalCatalogQueryIndexes(db);
+        if (queryIndexesCreated) options.beforeCommit?.('ensure-local-catalog-query-indexes');
         startupStage('versions', () => verifyVersionDistributionDatabase(db));
         startupStage('recording-records', () => verifyRecordingRecordDatabase(db));
         startupStage('recording-workspace', () => verifyRecordingWorkspaceDatabase(db));
@@ -348,7 +350,8 @@ export function createCollectionRepository(options: { filePath: string; stagingR
         startupStage('recording-page-search', () => verifyRecordingRecordPageSearch(db));
         startupStage('preparation-sessions', () => verifyPreparationZipSessionDatabase(db));
         startupStage('recording-prints', () => recoverRecordingPrints(db));
-        startupAuditReused = restoreLocalStartupAuditCache(db, options.filePath, options.startupAudit);
+        // 同事务未提交DDL不保证已改变物理文件戳；实际补建时必须完整重核，不能给旧候选重盖新schema点。
+        startupAuditReused = !queryIndexesCreated && restoreLocalStartupAuditCache(db, options.filePath, options.startupAudit);
         if (!startupAuditReused) {
           startupStage('catalog', () => verifyLocalCatalogDatabase(db));
           startupStage('scan', () => verifyLocalScanDatabase(db));
