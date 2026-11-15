@@ -14,7 +14,7 @@ import { mobileAlbumId, mobileTrackId } from '../../src/mobile/local-album-ident
 import { MobileServiceError, type MobileOwnerCatalogSelectedRequest, type MobileAuthService, type MobilePrincipal } from '../../src/mobile/types.js';
 import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-library.js';
 
-async function fixture(t: test.TestContext, count = 3, isolated = false) {
+async function fixture(t: test.TestContext, count = 3, isolated = false, withCatalogRead?: <T>(action: () => Promise<T>) => Promise<T>) {
   assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'selected-page-'));
   const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
@@ -49,7 +49,8 @@ async function fixture(t: test.TestContext, count = 3, isolated = false) {
       const value = rawMember(request); const callback = afterMember; afterMember = undefined; callback?.(); return value;
     } } };
   const projection = createMobileLocalAlbumProjection({ collection: repository, localAlbums, datasetId, ownerEpoch, assertCurrent });
-  const owner = createMobileOwnerService({ collection: repository, localAlbums, datasetId, ownerEpoch, assertCurrent });
+  const owner = createMobileOwnerService({ collection: repository, localAlbums, datasetId, ownerEpoch, assertCurrent,
+    ...(withCatalogRead ? { withCatalogRead } : {}) });
   t.after(async () => { owner.close(); await Promise.all([service.privateMobile.closeIndex?.(), service.privateMobile.closeStructure?.()]);
     service.close(); repository.close(); await rm(directory, { recursive: true, force: true }); });
   const albumIds = rows.map(row => mobileAlbumId(datasetId, row.album.rootId, row.album.id));
@@ -195,6 +196,38 @@ test('selected-page：Owner等待refresh期间捕获原请求，不借用可变�
   (request.ids as string[])[0] = f.albumIds[1]!;
   const result = await operation;
   assert.equal('kind' in result && result.kind === 'mobile-error', true, '迟到边界必须拒绝原请求被偷换');
+});
+
+test('selected-page：扫描quiet之前捕获合法输入，等待期间的晚变更仍在原末边界拒绝', async t => {
+  let release!: () => void, gate = Promise.resolve(), admissions = 0;
+  const f = await fixture(t, 3, false, async action => { admissions++; await gate; return action(); });
+  t.after(() => { release?.(); });
+  for (const mutation of ['ids', 'dataset', 'extra'] as const) {
+    gate = new Promise<void>(resolve => { release = resolve; });
+    const input = { kind: 'catalog-selected' as const, datasetId: f.datasetId, request: f.request('albums', [f.albumIds[0]!]) };
+    const before = f.parentCurrentCalls(), admitted = admissions, pending = f.owner.dispatch(input);
+    assert.equal(admissions, admitted + 1); assert.equal(f.parentCurrentCalls(), before, 'quiet未完成不能先读目录。');
+    if (mutation === 'ids') (input.request.ids as string[])[0] = f.albumIds[1]!;
+    else if (mutation === 'dataset') input.datasetId = randomUUID();
+    else Reflect.set(input.request, 'unexpected', true);
+    release(); const result = await pending;
+    assert.equal('kind' in result && result.kind === 'mobile-error', true);
+  }
+  const before = admissions, invalid = { kind: 'catalog-selected' as const, datasetId: f.datasetId,
+    request: { ...f.request('albums'), unexpected: true } };
+  const rejected = await f.owner.dispatch(invalid);
+  assert.equal('kind' in rejected && rejected.kind === 'mobile-error', true); assert.equal(admissions, before, '非法输入不能用clone清洗再取得调度hold。');
+});
+
+test('selected-page：quiet等待期间Owner撤销仍拒绝迟到结果，不由调度hold续授许可', async t => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const f = await fixture(t, 3, false, async action => { await gate; return action(); });
+  t.after(() => { release(); });
+  const pending = f.owner.dispatch({ kind: 'catalog-selected', datasetId: f.datasetId, request: f.request('albums') });
+  f.expire(); release(); const result = await pending;
+  assert.ok('kind' in result && result.kind === 'mobile-error');
+  assert.equal(result.status, 409); assert.equal(result.code, 'SOURCE_CHANGED');
 });
 
 test('selected-page：私有协议拒绝重复、稀疏、超100、额外字段、getter及输出错序', async t => {

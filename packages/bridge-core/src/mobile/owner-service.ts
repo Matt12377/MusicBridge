@@ -24,6 +24,8 @@ interface MobileOwnerServiceOptions {
   dsdToPcmAvailable?: () => boolean;
   /** 仅同Owner RAM调度提示，不代表读取许可。 */
   isPlaybackBusy?: () => boolean;
+  /** 同Owner前台调度：先确认扫描真正quiet；不取代目录或来源的任一校验。 */
+  withCatalogRead?: <T>(action: () => Promise<T>) => Promise<T>;
 }
 export interface MobileOwnerLegacyService {
   dispatch(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult;
@@ -204,6 +206,20 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
     } catch (error) { return reject(error); }
   }
   async function dispatchMobile(input: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
+    if (!directory || !options.withCatalogRead) return dispatchDirectory(input);
+    try {
+      current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileAuthPersistenceError('not-sent');
+      if (input.kind !== 'catalog' && input.kind !== 'catalog-selected') return dispatchDirectory(input);
+      // 新quiet等待之前验证并捕获；不能用clone清洗非法字段，也不丢弃原引用的末边界。
+      const serialized = JSON.stringify(input), captured = structuredClone(input);
+      const result = await options.withCatalogRead(() => dispatchDirectory(captured));
+      current();
+      if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId || JSON.stringify(input) !== serialized || !isMobileOwnerPrivateResult(result, input))
+        throw new MobileAuthPersistenceError('unknown');
+      return result;
+    } catch (error) { return reject(error); }
+  }
+  async function dispatchDirectory(input: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
     if (!directory) return dispatchLegacy(input);
     try {
       current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileAuthPersistenceError('not-sent');
