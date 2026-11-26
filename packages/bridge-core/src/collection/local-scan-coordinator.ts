@@ -835,6 +835,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     resume(request:LocalScanTransitionRequest):ScanJobRecord {assertWritable();scoped(request.jobId);const old=store.receipt(request.commandId),result=store.resume(request);if(!old) launch(result);return result;},
     get(jobId:string):ScanJobRecord {assertEntry();return scoped(jobId);},
     page(page:{offset:number;limit:number}) {assertEntry();return store.page(options.datasetId,page);},
+    rejected(request:import('@music-bridge/contracts').LocalScanRejectedRequest) {assertEntry();return store.rejectedFiles(options.datasetId,request);},
     receipt(commandId:string) {assertEntry();const receipt=store.receipt(commandId);if(receipt && receipt.result.datasetId !== options.datasetId) throw new Error('扫描回执不属于当前dataset。');return receipt;},
     async prepareBatch(request:{commandId:string;jobId:string;batch:ScanPreparedBatch}) {return control(async()=>{assertEntry();scoped(request.jobId);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();
       // 第一张CUE-aware checkpoint只由生产Walk捕获/提交；可信IPC也不能给旧cursor换解释。

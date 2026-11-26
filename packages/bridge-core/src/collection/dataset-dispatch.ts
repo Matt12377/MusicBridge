@@ -213,6 +213,7 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
     case 'localScan.cancel': return scanFor(runtime).cancel(request.payload as IpcCommandPayloads['localScan.cancel']);
     case 'localScan.get': return scanFor(runtime).get((request.payload as IpcCommandPayloads['localScan.get']).jobId);
     case 'localScan.page': return scanFor(runtime).page(request.payload as IpcCommandPayloads['localScan.page']);
+    case 'localScan.rejected': return scanFor(runtime).rejected(request.payload as IpcCommandPayloads['localScan.rejected']);
     case 'localScan.receipt': return scanFor(runtime).receipt((request.payload as IpcCommandPayloads['localScan.receipt']).commandId);
     case 'localScan.prepareBatch': {
       const value=request.payload as IpcCommandPayloads['localScan.prepareBatch'];

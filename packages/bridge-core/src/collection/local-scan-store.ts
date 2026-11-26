@@ -1233,6 +1233,43 @@ export function createLocalScanStore(access: ScanAccess) {
         return { ...page, total, items, hasMore: page.offset + items.length < total };
       });
     },
+    rejectedFiles(datasetId: string, request: dto.LocalScanRejectedRequest): dto.LocalScanRejectedPage {
+      if (!dto.isCollectionId(datasetId) || !dto.isLocalScanRejectedRequest(request)) return access.conflict('未收录文件查询请求无效。');
+      return access.read(db => {
+        const rootRow = db.prepare('SELECT id FROM local_catalog_roots WHERE id=?').get(request.libraryRootId);
+        if (!rootRow) return access.conflict('音乐库根目录不存在。');
+        const rows = db.prepare(
+          `SELECT relative, data FROM local_scan_file_state WHERE library_root_id=? AND json_extract(data, '$.outcome')='rejected' ORDER BY relative ASC`,
+        ).all(request.libraryRootId) as { relative: string; data: string }[];
+        const counts = new Map<string, number>();
+        const filtered: dto.LocalScanRejectedItem[] = [];
+        for (const row of rows) {
+          const parsed = JSON.parse(row.data) as { outcome?: string; failureCode?: string; parserVersion?: string };
+          if (parsed.outcome !== 'rejected') continue;
+          const failureCode = typeof parsed.failureCode === 'string' && parsed.failureCode.length > 0 ? parsed.failureCode : 'UNKNOWN';
+          const parserVersion = typeof parsed.parserVersion === 'string' && parsed.parserVersion.length > 0 ? parsed.parserVersion : 'unknown';
+          counts.set(failureCode, (counts.get(failureCode) ?? 0) + 1);
+          if (request.failureCode === undefined || failureCode === request.failureCode) {
+            filtered.push({ relative: row.relative, failureCode, parserVersion });
+          }
+        }
+        const summary: dto.LocalScanRejectedSummaryItem[] = [...counts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, 64)
+          .map(([failureCode, count]) => ({ failureCode, count }));
+        const total = filtered.length;
+        const items = filtered.slice(request.offset, request.offset + request.limit);
+        return {
+          libraryRootId: request.libraryRootId,
+          offset: request.offset,
+          limit: request.limit,
+          total,
+          hasMore: request.offset + items.length < total,
+          summary,
+          items,
+        };
+      });
+    },
     pause(request: ScanTransition) { return transition('pause', request); },
     /** 公开 pause 无 cause，始终代表 Owner 手动暂停；内部让路/离线另留不可变原因。 */
     privatePause(request: ScanTransition & { cause: ScanAutomaticPauseCause }) { return transition('pause', request); },

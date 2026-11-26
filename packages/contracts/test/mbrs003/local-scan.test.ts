@@ -44,7 +44,7 @@ test('MBRS003 contract：receipt/page真实schema闭集200上限，不把job或f
 
 
 test('MBRS003 scan IPC：七普通逻辑入口与两可信批闭集、expectedDataset和外壳隐藏键真实validator拒绝',()=>{
-  assert.equal(LOCAL_SCAN_COMMANDS.length,9);
+  assert.equal(LOCAL_SCAN_COMMANDS.length,10);
   const datasetId=randomUUID(),jobId=randomUUID(),commandId=randomUUID(),batchId=randomUUID();
   const envelope=(command:string,payload:unknown)=>({version:1,id:'scan',command,payload,expectedDatasetId:datasetId});
   const start=envelope('localScan.start',{commandId,libraryRootId:randomUUID(),expectedRootRevision:'1'});assert.equal(validateIpcRequest(start).ok,true);

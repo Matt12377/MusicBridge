@@ -50,6 +50,60 @@ export function isLocalScanPage(v: unknown): v is LocalScanPage {
     && v.hasMore === ((v.offset as number) + v.items.length < v.total);
 }
 
+export interface LocalScanRejectedRequest {
+  libraryRootId: string;
+  failureCode?: string;
+  offset: number;
+  limit: number;
+}
+export interface LocalScanRejectedSummaryItem {
+  failureCode: string;
+  count: number;
+}
+export interface LocalScanRejectedItem {
+  relative: string;
+  failureCode: string;
+  parserVersion: string;
+}
+export interface LocalScanRejectedPage {
+  libraryRootId: string;
+  offset: number;
+  limit: number;
+  total: number;
+  hasMore: boolean;
+  summary: readonly LocalScanRejectedSummaryItem[];
+  items: readonly LocalScanRejectedItem[];
+}
+export function isLocalScanRejectedRequest(v: unknown): v is LocalScanRejectedRequest {
+  if (!record(v)) return false;
+  const keys = Object.hasOwn(v, 'failureCode') ? ['libraryRootId', 'failureCode', 'offset', 'limit'] : ['libraryRootId', 'offset', 'limit'];
+  if (!closed(v, keys)) return false;
+  return isCollectionId(v.libraryRootId)
+    && (v.failureCode === undefined || scanText(v.failureCode))
+    && typeof v.offset === 'number' && Number.isSafeInteger(v.offset) && v.offset >= 0
+    && typeof v.limit === 'number' && Number.isSafeInteger(v.limit) && v.limit >= 1 && v.limit <= 200;
+}
+export function isLocalScanRejectedPage(v: unknown): v is LocalScanRejectedPage {
+  if (!record(v) || !closed(v, ['libraryRootId', 'offset', 'limit', 'total', 'hasMore', 'summary', 'items'])) return false;
+  if (!isCollectionId(v.libraryRootId)
+    || typeof v.offset !== 'number' || !Number.isSafeInteger(v.offset) || v.offset < 0
+    || typeof v.limit !== 'number' || !Number.isSafeInteger(v.limit) || v.limit < 1 || v.limit > 200
+    || typeof v.total !== 'number' || !Number.isSafeInteger(v.total) || v.total < 0
+    || typeof v.hasMore !== 'boolean'
+    || !scanArray(v.summary, 64) || !scanArray(v.items, 200)) return false;
+  if (v.items.length !== Math.min(v.limit as number, Math.max(0, (v.total as number) - (v.offset as number)))) return false;
+  if (v.hasMore !== ((v.offset as number) + v.items.length < (v.total as number))) return false;
+  for (const s of v.summary) {
+    if (!record(s) || !closed(s, ['failureCode', 'count']) || !scanText(s.failureCode)
+      || typeof s.count !== 'number' || !Number.isSafeInteger(s.count) || s.count < 1) return false;
+  }
+  for (const item of v.items) {
+    if (!record(item) || !closed(item, ['relative', 'failureCode', 'parserVersion'])
+      || !scanRelative(item.relative) || !scanText(item.failureCode) || !scanText(item.parserVersion)) return false;
+  }
+  return true;
+}
+
 /** 可信批内容只是schema校验；真实stat/Reader/SourceStore事实仍由owner产生并重核。 */
 export interface LocalScanPrepareBatchRequest { commandId: string; jobId: string; batch: unknown }
 export interface LocalScanCommitBatchRequest { commandId: string; jobId: string; batchId: string; expectedRevision: LocalCatalogRevision }
@@ -61,15 +115,17 @@ export interface LocalScanCommandPayloads {
   'localScan.get': LocalScanGetRequest;
   'localScan.page': LocalScanPageRequest;
   'localScan.receipt': LocalScanReceiptRequest;
+  'localScan.rejected': LocalScanRejectedRequest;
   'localScan.prepareBatch': LocalScanPrepareBatchRequest;
   'localScan.commitBatch': LocalScanCommitBatchRequest;
 }
 export interface LocalScanCommandResults {
   'localScan.start': ScanJobRecord; 'localScan.pause': ScanJobRecord; 'localScan.resume': ScanJobRecord; 'localScan.cancel': ScanJobRecord;
   'localScan.get': ScanJobRecord; 'localScan.page': LocalScanPage; 'localScan.receipt': LocalScanReceipt | null;
+  'localScan.rejected': LocalScanRejectedPage;
   'localScan.prepareBatch': ScanJobRecord; 'localScan.commitBatch': ScanJobRecord;
 }
-export const LOCAL_SCAN_COMMANDS = ['localScan.start','localScan.pause','localScan.resume','localScan.cancel','localScan.get','localScan.page','localScan.receipt','localScan.prepareBatch','localScan.commitBatch'] as const;
+export const LOCAL_SCAN_COMMANDS = ['localScan.start','localScan.pause','localScan.resume','localScan.cancel','localScan.get','localScan.page','localScan.receipt','localScan.rejected','localScan.prepareBatch','localScan.commitBatch'] as const;
 export type LocalScanCommand = typeof LOCAL_SCAN_COMMANDS[number];
 export type LocalScanInternalCommand = 'localScan.prepareBatch' | 'localScan.commitBatch';
 export const isLocalScanCommand = (v: unknown): v is LocalScanCommand => typeof v === 'string' && (LOCAL_SCAN_COMMANDS as readonly string[]).includes(v);
@@ -206,6 +262,7 @@ export function isLocalScanCommandPayload(command: LocalScanCommand,v: unknown):
     case 'localScan.get': return isLocalScanGetRequest(v);
     case 'localScan.page': return isLocalScanPageRequest(v);
     case 'localScan.receipt': return isLocalScanReceiptRequest(v);
+    case 'localScan.rejected': return isLocalScanRejectedRequest(v);
     case 'localScan.prepareBatch': return record(v) && closed(v,['commandId','jobId','batch']) && isCollectionId(v.commandId) && isCollectionId(v.jobId)
       && isLocalScanPreparedBatch(v.batch) && record(v.batch) && v.batch.jobId === v.jobId;
     case 'localScan.commitBatch': return record(v) && closed(v,['commandId','jobId','batchId','expectedRevision']) && isCollectionId(v.commandId)
@@ -213,5 +270,8 @@ export function isLocalScanCommandPayload(command: LocalScanCommand,v: unknown):
   }
 }
 export function isLocalScanCommandResult(command: LocalScanCommand,v: unknown): boolean {
-  return command === 'localScan.page' ? isLocalScanPage(v) : command === 'localScan.receipt' ? v === null || isLocalScanReceipt(v) : isScanJobRecord(v);
+  return command === 'localScan.page' ? isLocalScanPage(v)
+    : command === 'localScan.receipt' ? v === null || isLocalScanReceipt(v)
+    : command === 'localScan.rejected' ? isLocalScanRejectedPage(v)
+    : isScanJobRecord(v);
 }

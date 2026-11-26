@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,defineAsyncComponent,markRaw,ref,watch,onMounted,onUnmounted} from 'vue'
 import {logLibraryOperation} from '../../../../../../../packages/bridge-core/src/shared/library-operation-log.js'
-import type {LocalRootView,ScanJobRecord,LocalTrack,LocalRelocationCandidates,LocalRelocationSelection,LocalLibraryManagedRoot,LocalLibraryManagementOperation} from '@music-bridge/contracts'
+import type {LocalRootView,ScanJobRecord,LocalTrack,LocalRelocationCandidates,LocalRelocationSelection,LocalLibraryManagedRoot,LocalLibraryManagementOperation,LocalScanRejectedPage} from '@music-bridge/contracts'
 import type { LocalWorkbenchLibrary } from '../../composables/application/local-library-workbench/library.js'
 import {useLocalRelocationPlans} from '../../composables/application/useLocalRelocationPlans.js'
 import {controlLocalLibraryScan} from '../../composables/application/local-library-browser/scan-control.js'
@@ -16,6 +16,45 @@ watch([()=>props.workspace,()=>props.workspace?.state.value],([workspace,state])
 },{immediate:true})
 const api=window.musicBridge,roots=ref<LocalRootView[]>([]),jobs=ref<ScanJobRecord[]>([]),tracks=ref<LocalTrack[]>([]),offset=ref(0),hasMore=ref(false),jobOffset=ref(0),jobHasMore=ref(false),readError=ref(''),actionError=ref(''),busy=ref(false),selection=ref<LocalRelocationSelection|null>(null),candidates=ref<LocalRelocationCandidates|null>(null),confirming=ref(false),titles=ref<Record<string,string>>({})
 const currentJobs=ref<ScanJobRecord[]>([]),fileRecoveryOpen=ref(false)
+const rejectedOpen=ref(false),rejectedRootId=ref(''),rejectedFilter=ref(''),rejectedOffset=ref(0),rejectedBusy=ref(false),rejectedError=ref(''),rejectedPage=ref<LocalScanRejectedPage|null>(null)
+const rejectedReasonLabels:Record<string,string>={
+ TIMEOUT:'读取超时（NAS/磁盘响应慢，可增量重试）',
+ BUDGET_EXCEEDED:'元数据或内嵌封面超出安全预算',
+ PARSE_FAILED:'文件头或音频容器解析失败',
+ UNSUPPORTED:'暂不支持的编码或子格式',
+ CATALOG_FIELD_INVALID_ALBUM:'专辑标签包含控制字符或超长文本',
+ CATALOG_FIELD_INVALID_TITLE:'标题标签包含控制字符或超长文本',
+ CATALOG_FIELD_INVALID_ARTIST:'艺人标签包含控制字符或超长文本',
+}
+function rejectedReasonLabel(code:string){return Object.hasOwn(rejectedReasonLabels,code)?rejectedReasonLabels[code]:code}
+async function loadRejected(rootId=rejectedRootId.value){
+ const targetRoot=rootId||libraryCards.value[0]?.id||roots.value[0]?.root.id||''
+ if(!targetRoot){rejectedPage.value=null;return}
+ rejectedRootId.value=targetRoot;rejectedBusy.value=true;rejectedError.value=''
+ try{
+  const result=await api.localLibraryScan('localScan.rejected',{
+   libraryRootId:targetRoot,
+   ...(rejectedFilter.value?{failureCode:rejectedFilter.value}:{}),
+   offset:rejectedOffset.value,
+   limit:50,
+  })
+  if(live)rejectedPage.value=result
+ }catch{if(live)rejectedError.value='未能读取未收录文件列表，请稍后刷新重试。'}finally{if(live)rejectedBusy.value=false}
+}
+function inspectRejected(libraryId:string){
+ rejectedRootId.value=libraryId;rejectedFilter.value='';rejectedOffset.value=0;rejectedOpen.value=true
+ void loadRejected(libraryId)
+}
+function setRejectedFilter(code:string){
+ rejectedFilter.value=rejectedFilter.value===code?'':code;rejectedOffset.value=0;void loadRejected()
+}
+function stepRejectedPage(direction:number){
+ rejectedOffset.value=Math.max(0,rejectedOffset.value+direction*50);void loadRejected()
+}
+function retryRejectedLibrary(){
+ const root=roots.value.find(v=>v.root.id===rejectedRootId.value)
+ if(root&&root.availability==='ONLINE')void scan(root)
+}
 const relocation=props.relocationSession??markRaw(useLocalRelocationPlans({api,onApplied:()=>{if(live){void reload();emit('updated')}}}))
 const RelocationDialog=!props.relocationSession&&relocation.capable?defineAsyncComponent(()=>import('../library/LocalRelocationDialog.vue')):null
 const phases:Record<ScanJobRecord['phase'],string>={pending:'等待扫描',running:'扫描中',paused:'已暂停',completed:'已完成',failed:'未完成',cancelled:'已取消'}
@@ -107,6 +146,7 @@ async function confirm(id:string){if(!selection.value||!confirming.value)return;
 async function jobPage(direction:number){jobOffset.value=Math.max(0,jobOffset.value+direction*200);clearTimeout(timer);await reload()}
 async function page(direction:number){offset.value=Math.max(0,offset.value+direction*50);clearTimeout(timer);await reload()}
 watch(fileRecoveryOpen,()=>{if(live)void reload()})
+watch(rejectedOpen,open=>{if(live&&open)void loadRejected()})
 watch(candidates,value=>{if(value)fileRecoveryOpen.value=true})
 watch(()=>relocation.isOpen.value,open=>{if(!open&&live&&relocation.capable)void relocation.activateSettings()})
 onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)void relocation.activateSettings()});onUnmounted(()=>{live=false;generation++;clearTimeout(timer);if(!props.relocationSession)relocation.dispose()})
@@ -159,7 +199,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
 
           <div class="library-scan" aria-label="当前扫描进度">
             <div class="scan-heading"><span class="scan-state" aria-live="polite">{{scanLabel(card)}}</span><span v-if="readError" class="settings-note">上次读取的结果</span></div>
-            <dl v-if="card.job&&!awaitingScan(card)" class="scan-counts"><div><dt>已处理</dt><dd>{{card.job.progress.visited}}</dd></div><div><dt>已收录</dt><dd>{{card.job.progress.accepted}}</dd></div><div><dt>已跳过</dt><dd>{{card.job.progress.rejected}}</dd></div></dl>
+            <dl v-if="card.job&&!awaitingScan(card)" class="scan-counts"><div><dt>已处理</dt><dd>{{card.job.progress.visited}}</dd></div><div><dt>已收录</dt><dd>{{card.job.progress.accepted}}</dd></div><div><dt>已跳过</dt><dd>{{card.job.progress.rejected}}<button v-if="Number(card.job.progress.rejected)>0" type="button" class="quiet-button" @click="inspectRejected(card.id)">查看原因</button></dd></div></dl>
             <p v-else-if="awaitingScan(card)" class="settings-note">正在读取这次扫描的进度，请稍后刷新状态。</p>
             <p v-else-if="card.managed?.scanState==='failed'" class="settings-note">上次扫描未完成，具体原因请在任务历史中查看。</p>
             <p v-else-if="!card.job&&(!card.managed||card.managed.scanState==='idle')" class="settings-note">扫描会读取目录封面与音频内嵌封面，已有音乐会保留。</p>
@@ -196,6 +236,34 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
       <details class="tool-section"><summary><span>重新关联目录<small>音乐文件夹位置改变后，更新目录关联</small></span></summary><div class="tool-content"><p class="settings-note">保留原音乐库与记录。选择新目录并确认后会自动增量更新；此前已关联的音乐库，可使用上方的“更新音乐库”或“增量扫描”重新确认文件来源，无需再次选择目录。手动暂停、取消或失败的原任务不会因重复确认而重新启动。</p><p v-if="!roots.length" class="settings-note">{{rootsLoaded?'尚未加入源目录。':'目录尚未读取。'}}</p><ul v-else class="tool-list"><li v-for="root in roots" :key="root.root.id"><div class="row-copy"><strong>{{root.label}}</strong><small>{{availability[root.availability]}}</small></div><div class="button-row"><button type="button" :disabled="busy" @click="remount(root)">重新关联目录</button><button v-if="relocation.capable" type="button" :disabled="busy||relocation.busy.value||relocation.unknown.value" @click="previewRoot(root)">预览目录重关联</button></div></li></ul></div></details>
 
       <details v-if="relocation.capable" class="tool-section" :open="relocation.unknown.value||relocation.datasetChanged.value"><summary><span>文件搬迁与恢复<small>具体文件的搬迁设置、历史与恢复</small></span></summary><section class="tool-content" aria-label="具体文件搬迁设置"><p class="settings-note">默认关闭。开启后仍需完整预览与具体计划确认；目标验证并登记后，源材料默认保留，清理另用具体按钮。</p><label class="check-row"><input type="checkbox" aria-label="允许具体文件搬迁" :checked="relocation.context.value?.policy.enabled??false" :disabled="relocation.busy.value||relocation.unknown.value||relocation.datasetChanged.value||!relocation.context.value||relocation.contextFailed.value||!relocation.qualified.value" @change="relocationPolicy"><span>允许具体文件搬迁</span></label><p v-if="relocation.context.value?.qualification.issue" role="status">{{relocation.issue(relocation.context.value.qualification.issue)}}</p><p v-if="!relocation.qualified.value" class="settings-note">搬迁资格尚未通过，文件动作保持关闭；扫描、播放与找回继续可用。</p><p v-if="relocation.error.value" role="alert">{{relocation.error.value}}</p><p v-if="relocation.notice.value" role="status">{{relocation.notice.value}}</p><div class="button-row"><button type="button" :disabled="relocation.busy.value" @click="relocation.reconcile()">重新读取搬迁设置与原命令</button><button type="button" :disabled="relocation.busy.value" @click="relocation.openHistory()">搬迁历史与恢复</button></div></section></details>
+
+      <details class="tool-section" :open="rejectedOpen" @toggle="rejectedOpen=($event.currentTarget as HTMLDetailsElement).open"><summary><span>未收录文件排查与重试<small>按原因查看扫描跳过的文件，并可触发增量重试</small></span></summary><div class="tool-content">
+        <div class="field-action">
+          <label class="field">音乐库
+            <select v-model="rejectedRootId" :disabled="rejectedBusy" @change="rejectedFilter='';rejectedOffset=0;void loadRejected()">
+              <option v-for="card in libraryCards" :key="card.id" :value="card.id">{{card.label}}</option>
+            </select>
+          </label>
+          <button type="button" :disabled="rejectedBusy||!rejectedRootId" @click="void loadRejected()">刷新列表</button>
+          <button type="button" class="primary-button" :disabled="busy||!roots.some(v=>v.root.id===rejectedRootId&&v.availability==='ONLINE')" @click="retryRejectedLibrary">增量重试扫描</button>
+        </div>
+        <p v-if="rejectedError" role="alert">{{rejectedError}}</p>
+        <p v-else-if="rejectedBusy&&!rejectedPage" class="settings-note">正在读取未收录文件原因…</p>
+        <template v-else-if="rejectedPage">
+          <p v-if="!rejectedPage.summary.length" class="settings-note">当前音乐库没有未收录的文件。</p>
+          <template v-else>
+            <div class="button-row" aria-label="按失败原因筛选">
+              <button type="button" :class="{'primary-button':!rejectedFilter}" @click="rejectedFilter='';rejectedOffset=0;void loadRejected()">全部 ({{rejectedPage.summary.reduce((n,s)=>n+s.count,0)}})</button>
+              <button v-for="item in rejectedPage.summary" :key="item.failureCode" type="button" :class="{'primary-button':rejectedFilter===item.failureCode}" @click="setRejectedFilter(item.failureCode)">{{item.failureCode}} · {{item.count}}</button>
+            </div>
+            <p v-if="rejectedFilter" class="settings-note">{{rejectedReasonLabel(rejectedFilter)}}</p>
+            <ul class="tool-list" aria-label="未收录文件列表">
+              <li v-for="item in rejectedPage.items" :key="item.relative"><div class="row-copy"><strong>{{item.relative}}</strong><small>{{item.failureCode}} · {{rejectedReasonLabel(item.failureCode)}}</small></div></li>
+            </ul>
+            <div class="pagination"><button type="button" :disabled="rejectedBusy||rejectedOffset===0" @click="stepRejectedPage(-1)">上一页</button><span>第 {{rejectedOffset+1}}–{{rejectedOffset+rejectedPage.items.length}} / 共 {{rejectedPage.total}} 项</span><button type="button" :disabled="rejectedBusy||!rejectedPage.hasMore" @click="stepRejectedPage(1)">下一页</button></div>
+          </template>
+        </template>
+      </div></details>
 
       <details class="tool-section"><summary><span>任务历史与操作记录<small>查看扫描详情与尚未确认的操作结果</small></span></summary><div class="tool-content">
         <h4>扫描任务</h4><p v-if="!jobs.length" class="settings-note">{{rootsLoaded?'这一页没有扫描任务。':'扫描任务尚未读取。'}}</p>
