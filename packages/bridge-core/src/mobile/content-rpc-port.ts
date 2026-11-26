@@ -39,6 +39,7 @@ export interface MobileContentRpcPortOptions {
   readTrack?(scope: Readonly<MobileContentScope>, trackId: string, expectedSelection: Readonly<MobileTrackSelection> | null, signal: AbortSignal): Promise<Readonly<MobileTrack>>;
   readAlbum?(scope: Readonly<MobileContentScope>, albumId: string, signal: AbortSignal): Promise<Readonly<MobileAlbum>>;
   readAlbumTracks?(scope: Readonly<MobileContentScope>, albumId: string, query: Readonly<MobileSearchQuery>, expectedRevision: string | null, signal: AbortSignal): Promise<Readonly<MobileTrackPage>>;
+  playlistManage?(scope: Readonly<MobileContentScope>, mutation: import('./content-state.js').MobilePlaylistManageInput, signal: AbortSignal): Promise<import('./content-state.js').MobilePlaylistManageReply>;
   requestMs?: number;
   maxInflight?: number;
   maxSnapshots?: number;
@@ -79,7 +80,7 @@ function cleanupRequest(request: MobileContentCoreRequest): boolean {
 }
 function principalOf(request: MobileContentCoreRequest): Readonly<MobileContentMainPrincipal> | null {
   if (request.action === 'scope') return request.principal;
-  if (request.action === 'dispatch' || request.action === 'source' || request.action === 'revalidate' || request.action === 'artwork' || request.action === 'track' || request.action === 'album-catalog' || request.action === 'directory') {
+  if (request.action === 'dispatch' || request.action === 'source' || request.action === 'revalidate' || request.action === 'artwork' || request.action === 'track' || request.action === 'album-catalog' || request.action === 'directory' || request.action === 'playlist-manage') {
     const scope = request.scope;
     return captureMobileContentMainPrincipal({ serverId: scope.serverId, datasetId: scope.datasetId,
       deviceId: scope.deviceId, deviceEpoch: scope.deviceEpoch, accessGeneration: scope.accessGeneration });
@@ -352,6 +353,13 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
           : await mobileRangeWindowCoreObserve('core.source.execute', () => options.source(request.scope, request.request, signal));
         if (!cleanupRequest(request)) await mobileRangeWindowCoreObserve('core.source.scope.after', () => assertScope(request.scope, request.request.operation === 'prepare' ? 'acquire' : 'lease', signal));
         return captureMobileContentCoreResponse({ ...response(request), kind: 'source', scope: request.scope, ...selected }, request);
+      }
+      case 'playlist-manage': {
+        await assertScope(request.scope, 'acquire', signal);
+        if (!options.playlistManage) throw busy();
+        const reply = await options.playlistManage(request.scope, request.mutation, signal);
+        await assertScope(request.scope, 'acquire', signal); current(signal);
+        return { ...response(request), kind: 'playlist-manage', scope: request.scope, reply };
       }
       case 'cancel': {
         if (request.requestId === request.id) throw changed();

@@ -146,7 +146,8 @@ export function createMobileConnectionSettings(options: {
       ...(pairing ? { pairing: createMobilePairingBootstrapHttp({ coordinator: pairing, serverId: identity.serverId }) } : {}),
       backend: service.backend, ...(service.playbackBackend ? { playback: service.playbackBackend } : {}),
       ...(service.dsdBackend ? { dsd: service.dsdBackend } : {}),
-      ...(service.contentBackend ? { content: service.contentBackend } : {}), connection: connectionHttp };
+      ...(service.contentBackend ? { content: service.contentBackend } : {}),
+      ...(service.playlistManageBackend ? { playlistManage: service.playlistManageBackend } : {}), connection: connectionHttp };
     const createListener = (input: { host: string; port: number; tls: { key: string; cert: string } }) => createMobileHttpsServer({ ...sharedListenerOptions, ...input });
     const server = createListener({ tls: { key: identity.privateKeyPEM, cert: identity.certificatePEM }, host: pref.host, port: pref.port });
     const auxiliary = createMobileAuxiliaryListener({ primary, directory: path.join(options.directory, 'endpoint-identities'), protector: options.protector,

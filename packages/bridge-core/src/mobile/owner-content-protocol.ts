@@ -14,6 +14,7 @@ import {
   type MobileContentMutationOperation, type MobileContentScope, type MobileContentSuccessReply,
 } from './content-types.js';
 import { MobileServiceError } from './content-errors.js';
+import type { MobilePlaylistManageInput, MobilePlaylistManageReply } from './content-state.js';
 
 /** 只经过原 Main→Core→唯一 Owner 私有通道；不是公开 HTTP 或 Renderer 命令。 */
 export const MOBILE_CONTENT_OWNER_OPERATIONS = [
@@ -49,7 +50,8 @@ export type MobileContentOwnerRequest =
       operation: MobileContentMutationOperation; request: MobileRequestMap[MobileContentMutationOperation] }
   | { action: 'local-track'; scope: Readonly<MobileContentScope>; selection: MobileTrackSelection }
   | { action: 'local-album'; scope: Readonly<MobileContentScope>; albumId: string }
-  | { action: 'local-lyrics'; scope: Readonly<MobileContentScope>; selection: MobileTrackSelection };
+  | { action: 'local-lyrics'; scope: Readonly<MobileContentScope>; selection: MobileTrackSelection }
+  | { action: 'playlist-manage'; scope: Readonly<MobileContentScope>; mutation: MobilePlaylistManageInput };
 export interface MobileContentOwnerSnapshot {
   kind: 'content-snapshot'; datasetId: string; ownerEpoch: string; snapshotId: string;
   operation: MobileContentOwnerOperation; scope: Readonly<MobileContentScope>;
@@ -78,6 +80,7 @@ export type MobileContentOwnerResult =
   | { kind: 'content-track'; datasetId: string; ownerEpoch: string; libraryRevision: string; track: MobileTrack; detail: LocalLibraryTrackDetail }
   | { kind: 'content-album'; datasetId: string; ownerEpoch: string; libraryRevision: string; album: MobileUIAlbumRecord }
   | { kind: 'content-lyrics'; datasetId: string; ownerEpoch: string; libraryRevision: string; lyrics: MobileLyricsContent; snapshotId: string }
+  | { kind: 'content-playlist-manage'; datasetId: string; ownerEpoch: string; scope: Readonly<MobileContentScope>; reply: MobilePlaylistManageReply }
   | MobileContentOwnerFailure;
 
 const uuid = (v: unknown): v is string => typeof v === 'string'
@@ -190,6 +193,24 @@ export function captureMobileContentOwnerRequest(raw: unknown): MobileContentOwn
   if (v.action === 'local-album' && closed(v, ['action', 'scope', 'albumId']) && isMobileId(v.albumId)) {
     return immutable({ action: 'local-album', scope: captureMobileContentScope(v.scope), albumId: v.albumId });
   }
+  if (v.action === 'playlist-manage' && closed(v, ['action', 'scope', 'mutation'])) {
+    const m = v.mutation;
+    if (!mobileRecord(m) || !isMobileId(m.playlistId)) return invalid();
+    if (m.kind === 'update' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'draft']) && isMobileId(m.expectedRevision)) {
+      const d = m.draft;
+      if (!closed(d, ['title', 'icon', 'description']) || typeof d.title !== 'string' || typeof d.icon !== 'string' || typeof d.description !== 'string') return invalid();
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'update', playlistId: m.playlistId, expectedRevision: m.expectedRevision, draft: { title: d.title, icon: d.icon, description: d.description } } });
+    }
+    if (m.kind === 'remove-track' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'selection']) && isMobileId(m.expectedRevision)) {
+      const sel = mobileContentRequestSnapshot('favoriteTrackSelection', m.selection);
+      if (!sel.ok) return invalid();
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'remove-track', playlistId: m.playlistId, expectedRevision: m.expectedRevision, selection: sel.value } });
+    }
+    if (m.kind === 'delete' && closed(m, ['kind', 'playlistId', 'expectedCollectionRevision']) && isMobileId(m.expectedCollectionRevision)) {
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'delete', playlistId: m.playlistId, expectedCollectionRevision: m.expectedCollectionRevision } });
+    }
+    return invalid();
+  }
   return invalid();
 }
 export function isMobileContentOwnerRequest(raw: unknown): raw is MobileContentOwnerRequest {
@@ -244,6 +265,21 @@ export function isMobileContentOwnerResult(raw: unknown, request: MobileContentO
         || v.kind !== 'content-snapshot' || !uuid(v.snapshotId) || v.operation !== req.operation
         || !same(v.scope, req.scope)) return false;
       captureMobileContentReply(req.operation, req.request, req.scope, v.reply, v.context as unknown as MobileContentReadContext); return true;
+    }
+    if (req.action === 'playlist-manage') {
+      if (!closed(v, ['kind', 'datasetId', 'ownerEpoch', 'scope', 'reply'])
+        || v.kind !== 'content-playlist-manage' || !same(v.scope, req.scope) || !mobileRecord(v.reply)) return false;
+      if (v.reply.kind === 'deleted') {
+        return closed(v.reply, ['kind', 'accountDomain', 'collectionRevision', 'deletedPlaylistId'])
+          && v.reply.accountDomain === req.scope.accountDomain && isMobileId(v.reply.collectionRevision)
+          && v.reply.deletedPlaylistId === req.mutation.playlistId;
+      }
+      if (v.reply.kind === 'receipt') {
+        if (!closed(v.reply, ['kind', 'receipt'])) return false;
+        const checked = mobileContentResponseSnapshot('personalPlaylistReceipt', v.reply.receipt);
+        return checked.ok && checked.value.accountDomain === req.scope.accountDomain && checked.value.playlist.playlistId === req.mutation.playlistId;
+      }
+      return false;
     }
     if (!isMobileId(v.libraryRevision)) return false;
     if (req.action === 'local-track') {

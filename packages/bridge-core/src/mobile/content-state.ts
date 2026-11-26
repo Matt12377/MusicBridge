@@ -176,7 +176,7 @@ function validateState(raw: MobileJsonValue, limits: MobileContentStateLimits): 
     || !mobileInteger(raw.revision) || !Array.isArray(raw.domains) || !Array.isArray(raw.receipts)) return invalid();
   const state = raw as unknown as MobileContentState;
   if (state.receipts.length > limits.receipts) return capacity();
-  if (state.receipts.length !== state.revision) return invalid();
+  if (state.receipts.length > state.revision) return invalid();
   let albumCount = 0, trackCount = 0, playlistCount = 0, playlistTracks = 0;
   const domainIds = new Set<string>(), allPlaylistIds = new Set<string>();
   for (const domain of state.domains) {
@@ -391,4 +391,101 @@ export function applyMobileContentMutation(raw: MobileContentState, rawInput: Mo
     path: input.request.path, bodyHash: hash(json(input.request.body)), reply });
   const result = captureMobileContentState(working, limits);
   return freeze({ state: result, reply: result.receipts[result.receipts.length - 1]!.reply, replayed: false, changed });
+}
+
+export type MobilePlaylistManageInput =
+  | { kind: 'update'; playlistId: string; expectedRevision: string; draft: { title: string; icon: string; description: string } }
+  | { kind: 'remove-track'; playlistId: string; expectedRevision: string; selection: MobileTrackSelection }
+  | { kind: 'delete'; playlistId: string; expectedCollectionRevision: string };
+
+export type MobilePlaylistManageReply =
+  | { kind: 'receipt'; receipt: MobilePersonalPlaylistReceipt }
+  | { kind: 'deleted'; accountDomain: string; collectionRevision: string; deletedPlaylistId: string };
+
+export function applyMobilePlaylistManageMutation(
+  rawState: MobileContentState,
+  rawScope: Readonly<MobileContentScope>,
+  mutation: MobilePlaylistManageInput,
+  limits: MobileContentStateLimits,
+): { state: MobileContentState; reply: MobilePlaylistManageReply; changed: boolean } {
+  const state = captureMobileContentState(rawState, limits);
+  const scope = captureMobileContentScope(rawScope);
+  if (scope.serverId !== state.serverId || scope.datasetId !== state.datasetId) return changedSource();
+  const working = captureData(state, limits) as unknown as MobileContentState;
+  const domain = working.domains.find(value => value.accountDomain === scope.accountDomain);
+  if (!domain) throw new MobileServiceError(404, 'SOURCE_CHANGED');
+
+  const index = domain.playlists.findIndex(p => p.playlist.playlistId === mutation.playlistId);
+  if (index < 0) throw new MobileServiceError(404, 'SOURCE_CHANGED');
+  const item = domain.playlists[index]!;
+
+  if (mutation.kind === 'delete') {
+    const currentCollectionRevision = revision(state, domain.accountDomain, 'collection', domain.collectionVersion);
+    if (mutation.expectedCollectionRevision !== currentCollectionRevision) return staleRevision();
+    domain.playlists.splice(index, 1);
+    domain.collectionVersion = next(domain.collectionVersion);
+    working.revision = next(working.revision);
+    const result = captureMobileContentState(working, limits);
+    return freeze({
+      state: result,
+      reply: {
+        kind: 'deleted',
+        accountDomain: domain.accountDomain,
+        collectionRevision: revision(state, domain.accountDomain, 'collection', domain.collectionVersion),
+        deletedPlaylistId: mutation.playlistId,
+      },
+      changed: true,
+    });
+  }
+
+  if (mutation.expectedRevision !== item.playlist.playlistRevision) return staleRevision();
+  let changed = false;
+
+  if (mutation.kind === 'update') {
+    const validIcons = ['music.note', 'heart.fill', 'star.fill', 'headphones', 'sparkles', 'waveform'] as const;
+    if (!(validIcons as readonly string[]).includes(mutation.draft.icon)) return invalid();
+    const draft = mapMobilePersonalPlaylistDraft({
+      title: mutation.draft.title,
+      icon: mutation.draft.icon as (typeof validIcons)[number],
+      description: mutation.draft.description,
+    });
+    if (!draft.ok) return invalid();
+    if (
+      item.playlist.title !== draft.value.title
+      || item.playlist.icon !== draft.value.icon
+      || item.playlist.description !== draft.value.description
+    ) {
+      item.playlist.title = draft.value.title;
+      item.playlist.icon = draft.value.icon;
+      item.playlist.description = draft.value.description;
+      item.version = next(item.version);
+      item.playlist.playlistRevision = revision(state, domain.accountDomain, 'playlist', item.version, item.playlist.playlistId);
+      domain.collectionVersion = next(domain.collectionVersion);
+      changed = true;
+    }
+  } else {
+    const trackIndex = item.tracks.findIndex(t => mobileTrackSelectionEquals(
+      { trackId: t.id, source: t.source, versionId: t.versionId, contentRevision: t.contentRevision },
+      mutation.selection,
+    ));
+    if (trackIndex >= 0) {
+      item.tracks.splice(trackIndex, 1);
+      item.version = next(item.version);
+      item.playlist.trackCount = item.tracks.length;
+      item.playlist.playlistRevision = revision(state, domain.accountDomain, 'playlist', item.version, item.playlist.playlistId);
+      item.playlist.coverArtworkId = item.tracks[0]?.artworkId ?? null;
+      domain.collectionVersion = next(domain.collectionVersion);
+      changed = true;
+    }
+  }
+
+  const valid = mobileContentResponseSnapshot('personalPlaylistReceipt', {
+    accountDomain: domain.accountDomain,
+    collectionRevision: revision(state, domain.accountDomain, 'collection', domain.collectionVersion),
+    playlist: item.playlist,
+  });
+  if (!valid.ok) return capacity();
+  if (changed) working.revision = next(working.revision);
+  const result = captureMobileContentState(working, limits);
+  return freeze({ state: result, reply: { kind: 'receipt', receipt: valid.value }, changed });
 }

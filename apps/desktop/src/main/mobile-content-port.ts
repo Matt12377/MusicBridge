@@ -321,6 +321,21 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
     async resolveScope(principal: MobilePrincipal, signal: AbortSignal): Promise<Readonly<MobileContentScope>> {
       return (await scopeForIdentity(mobileContentPrincipalFields(principal), signal)).scope;
     },
+    async playlistManage(
+      principal: MobilePrincipal,
+      mutation: import('../../../../packages/bridge-core/src/mobile/content-state.js').MobilePlaylistManageInput,
+      signal: AbortSignal,
+    ): Promise<import('../../../../packages/bridge-core/src/mobile/content-state.js').MobilePlaylistManageReply> {
+      const identity = mobileContentPrincipalFields(principal);
+      const selected = await scopeForIdentity(identity, signal);
+      const scope = selected.scope;
+      const response = await exchange({ ...base(), action: 'playlist-manage', scope, mutation }, signal);
+      if (response.action !== 'playlist-manage' || response.kind !== 'playlist-manage') {
+        throw new MobileAuthPersistenceError('unknown');
+      }
+      current(); signal.throwIfAborted();
+      return response.reply;
+    },
     scopeForIdentity,
     async assertScope(scope: Readonly<MobileContentScope>): Promise<void> {
       const latest = await scopeForIdentity(captureMobileContentMainPrincipal({ serverId: scope.serverId, datasetId: scope.datasetId,

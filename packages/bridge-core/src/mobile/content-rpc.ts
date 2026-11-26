@@ -13,6 +13,7 @@ import { sameMobileContentScope } from './content-service.js';
 import { isMobileOwnerSourceRequest, isMobileOwnerSourceResult,
   type MobileOwnerSourceRequest, type MobileOwnerSourceResult } from './source-protocol.js';
 import { MobileAuthPersistenceError, MobileServiceError, type MobilePrincipal } from './types.js';
+import type { MobilePlaylistManageInput, MobilePlaylistManageReply } from './content-state.js';
 import { MobilePlaybackError } from './playback-types.js';
 import { captureMobileArtworkBytes } from './artwork-bytes.js';
 import { allocateOwnedSourceBytes } from './owned-source-bytes.js';
@@ -42,6 +43,7 @@ export type MobileContentCoreRequest =
     expectedFingerprint: string | null; expectedRevision: string | null })
   | (RequestBase & { action: 'artwork'; operation: 'read' | 'revalidate'; scope: Readonly<MobileContentScope>;
     artworkId: string; expectedRevision: string | null })
+  | (RequestBase & { action: 'playlist-manage'; scope: Readonly<MobileContentScope>; mutation: MobilePlaylistManageInput })
   | (RequestBase & { action: 'cancel'; requestId: string; snapshotId: string | null; scope: Readonly<MobileContentScope> | null });
 interface ResponseBase { type: 'mobile-content-core-response'; id: string; action: MobileContentCoreRequest['action'] }
 export interface MobileContentCoreFailure extends ResponseBase {
@@ -65,6 +67,7 @@ export type MobileContentCoreResponse = MobileContentCoreFailure
   | (ResponseBase & { action: 'artwork'; kind: 'artwork'; scope: Readonly<MobileContentScope>;
     artworkId: string; revision: string; contentType: 'image/png' | 'image/jpeg'; bytes: Uint8Array })
   | (ResponseBase & { action: 'artwork'; kind: 'artwork-validated'; scope: Readonly<MobileContentScope>; artworkId: string; revision: string })
+  | (ResponseBase & { action: 'playlist-manage'; kind: 'playlist-manage'; scope: Readonly<MobileContentScope>; reply: MobilePlaylistManageReply })
   | (ResponseBase & { action: 'cancel'; kind: 'cancelled'; requestId: string; snapshotId: string | null; quiet: true });
 
 /** 仅同一可信私有调用链的结算旁注；不增加wire字段，也不代表FD或未知写入已quiet。 */
@@ -190,6 +193,7 @@ export function captureMobileContentCoreRequest(raw: unknown): MobileContentCore
             : action === 'album-catalog' ? ['type','id','action','operation','mode','scope','albumId','query','expectedFingerprint','expectedRevision']
             : action === 'track' ? ['type', 'id', 'action', 'operation', 'scope', 'trackId', 'expectedSelection', 'expectedFingerprint']
             : action === 'artwork' ? ['type', 'id', 'action', 'operation', 'scope', 'artworkId', 'expectedRevision']
+            : action === 'playlist-manage' ? ['type', 'id', 'action', 'scope', 'mutation']
             : action === 'cancel' ? ['type', 'id', 'action', 'requestId', 'snapshotId', 'scope'] : null;
   if (!keys || !mobileContentRpcClosed(raw, keys) || raw.type !== 'mobile-content-core-request' || !mobileContentRpcUuid(raw.id)) return invalid();
   const base = { type: 'mobile-content-core-request' as const, id: raw.id };
@@ -258,6 +262,11 @@ export function captureMobileContentCoreRequest(raw: unknown): MobileContentCore
     if (!isMobileOwnerSourceRequest(request)) return invalid();
     return { ...base, action, scope: captureMobileContentScope(raw.scope), request };
   }
+  if (action === 'playlist-manage') {
+    const m = raw.mutation;
+    if (!m || typeof m !== 'object' || Array.isArray(m) || !isMobileId((m as Record<string, unknown>).playlistId)) return invalid();
+    return { ...base, action, scope: captureMobileContentScope(raw.scope), mutation: structuredClone(m) as MobilePlaylistManageInput };
+  }
   if (action === 'cancel' && mobileContentRpcUuid(raw.requestId)
     && (raw.snapshotId === null || mobileContentRpcUuid(raw.snapshotId))) {
     return { ...base, action, requestId: raw.requestId, snapshotId: raw.snapshotId,
@@ -290,6 +299,7 @@ function captureResponse(raw: unknown, expected: MobileContentCoreRequest): Mobi
               : expected.action === 'artwork' ? expected.operation === 'read'
                 ? ['type', 'id', 'action', 'kind', 'scope', 'artworkId', 'revision', 'contentType', 'bytes']
                 : ['type', 'id', 'action', 'kind', 'scope', 'artworkId', 'revision']
+              : expected.action === 'playlist-manage' ? ['type', 'id', 'action', 'kind', 'scope', 'reply']
               : ['type', 'id', 'action', 'kind', 'requestId', 'snapshotId', 'quiet'];
     if (!mobileContentRpcClosed(raw, keys)) return unavailable();
   }
@@ -378,6 +388,11 @@ function captureResponse(raw: unknown, expected: MobileContentCoreRequest): Mobi
       } else result = structuredClone(raw.result);
       if (!isMobileOwnerSourceResult(result, expected.request)) return unavailable();
       return { ...base, action: expected.action, kind, scope, source: raw.source, result };
+    }
+    case 'playlist-manage': {
+      const scope = captureMobileContentScope(raw.scope);
+      if (kind !== 'playlist-manage' || !sameMobileContentScope(scope, expected.scope) || !raw.reply || typeof raw.reply !== 'object') return unavailable();
+      return { ...base, action: 'playlist-manage', kind, scope, reply: structuredClone(raw.reply) as MobilePlaylistManageReply };
     }
     case 'cancel':
       if (kind !== 'cancelled' || raw.requestId !== expected.requestId || raw.snapshotId !== expected.snapshotId || raw.quiet !== true) return unavailable();

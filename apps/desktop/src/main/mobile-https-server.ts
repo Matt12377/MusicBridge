@@ -1,4 +1,5 @@
 import { isMobileArtistSearchRequestTarget, type MobileArtistSearchBackend } from './mobile-artist-search-backend.js';
+import { isMobilePlaylistManageRequest, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
 import type { MobilePairingBootstrapHttpBackend } from './mobile-pairing-bootstrap-http.js';
 import { isMobileConnectionHttpPath, type MobileConnectionHttpBackend } from './mobile-connection-http.js';
 import { createMobileArtistSearchHttpObservation, describeMobileArtistSearchHttp } from './mobile-artist-search-observation.js';
@@ -56,6 +57,7 @@ export interface MobileHttpsServerOptions {
   dsd?: Mobile003Backend
   /** 004由原Main认证及原Core/Owner组合根显式装载。 */
   content?: MobileContentBackend
+  playlistManage?: MobilePlaylistManageBackend
   artistSearch?: MobileArtistSearchBackend
   pairing?: MobilePairingBootstrapHttpBackend
   /** Additive read-only identify/authorized path registration, separate from existing operation tables. */
@@ -355,6 +357,30 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           if (reply.body.byteLength > MOBILE_API_RESPONSE_MAX_BYTES) throw serviceFailure(503, 'BUSY')
           if (reply.beforeSend) await withAbort(reply.beforeSend(), controller.signal)
           artistSearchHttp?.beforeSendComplete()
+          if (closed || controller.signal.aborted || response.destroyed) throw serviceFailure(503, 'BUSY')
+          await output(response, reply, canReuseMobileHttp(request, bodyConsumed, controller.signal))
+          successfulResponse = reply.status >= 200 && reply.status < 300 && response.writableFinished
+          return
+        }
+        if (isMobilePlaylistManageRequest(request.method ?? '', target.path)) {
+          if (!options.playlistManage) throw serviceFailure(404, 'INVALID_REQUEST')
+          if (controls.size >= MOBILE_HTTPS_LIMITS.concurrentRequests) throw serviceFailure(429, 'BUSY')
+          controls.add(controller)
+          socketTurn = socketGate.enter(request.socket, controller.signal)
+          await withAbort(socketTurn.ready, controller.signal)
+          const body = await readBody(request, headers, controller.signal)
+          bodyConsumed = true
+          const reply = await withAbort(options.playlistManage.dispatch({
+            method: request.method ?? '',
+            path: target.path,
+            query: target.query,
+            headers,
+            body,
+            accessToken: accessToken(headers),
+            signal: controller.signal,
+          }), controller.signal)
+          if (reply.body.byteLength > MOBILE_API_RESPONSE_MAX_BYTES) throw serviceFailure(503, 'BUSY')
+          if (reply.beforeSend) await withAbort(reply.beforeSend(), controller.signal)
           if (closed || controller.signal.aborted || response.destroyed) throw serviceFailure(503, 'BUSY')
           await output(response, reply, canReuseMobileHttp(request, bodyConsumed, controller.signal))
           successfulResponse = reply.status >= 200 && reply.status < 300 && response.writableFinished

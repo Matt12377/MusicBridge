@@ -12,7 +12,7 @@ import type { CollectionRepository } from '../collection/repository.js';
 import { captureMobileContentReply } from './content-protocol.js';
 import { createMobileContentCursorCodec } from './content-cursor.js';
 import {
-  applyMobileContentMutation, lookupMobileContentReceipt, mobileContentDomainSnapshot,
+  applyMobileContentMutation, applyMobilePlaylistManageMutation, lookupMobileContentReceipt, mobileContentDomainSnapshot,
   type MobileContentDomainView, type MobileContentStoredReply,
 } from './content-state.js';
 import {
@@ -573,6 +573,21 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     if (req.action === 'local-album') {
       const selected = await localAlbum(req.albumId, req.scope); checkScope(req.scope);
       return { kind: 'content-album', datasetId, ownerEpoch, libraryRevision: selected.revision, album: selected.album };
+    }
+    if (req.action === 'playlist-manage') {
+      const { loaded } = domain(req.scope);
+      const outcome = applyMobilePlaylistManageMutation(loaded.state, req.scope, req.mutation, limits);
+      if (outcome.changed) {
+        const commitId = randomUUID();
+        const saved = initialized().save({
+          expectedRevision: loaded.revision,
+          commitId,
+          state: outcome.state,
+          guard: () => { checkScope(req.scope); },
+        });
+        if (saved.kind === 'conflict') throw new MobileServiceError(409, 'REVISION_CONFLICT');
+      }
+      return { kind: 'content-playlist-manage', datasetId, ownerEpoch, scope: req.scope, reply: outcome.reply };
     }
     if (req.action !== 'dispatch') return invalid();
     assertAccount(req); return isMobileContentMutation(req.operation) ? mutate(req) : read(req);

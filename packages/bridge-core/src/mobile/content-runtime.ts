@@ -546,6 +546,10 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
     assertArtwork: (scope, id, signal) => ready(signal).actual.assertArtwork(captureMobileNeteaseScope(scope), id, signal),
     readTrack: (scope, id, expected, signal) => ready(signal).actual.readObservedTrack(captureMobileNeteaseScope(scope), id, expected, signal),
     readAlbum, readAlbumTracks,
+    playlistManage: async (scope, mutation, signal) => {
+      const response = await result({ action: 'playlist-manage', scope, mutation }, 'content-playlist-manage', signal);
+      return response.reply;
+    },
     content: { dispatch: input => ready(input.signal).content.dispatch(input) },
     neteasePlaybackQualified: async (scope, signal) => {
       await assertScope(scope, 'acquire', signal); const state = ready(signal);

@@ -14,6 +14,7 @@ import type { MobileAuthService } from '../../../../packages/bridge-core/src/mob
 import type { MobileContentCoreRequest, MobileContentCoreResponse } from '../../../../packages/bridge-core/src/mobile/content-rpc.js';
 import { createMainMobileContentPort, type MobileContentCancelRecheck } from './mobile-content-port.js';
 import { createMobileContentBackend } from './mobile-content-backend.js';
+import { createMobilePlaylistManageBackend, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
 
 export type Mobile003Operation = 'getUIContentCapabilities';
 /** 可信Main单独挂载原有能力路由；不扩大旧001/002 dispatch闭集。 */
@@ -86,6 +87,11 @@ export function createMobileBackend(options: {
     ...(options.enableDsd === true ? { enableDsd: true } : {}) });
   const contentBackend = contentPort ? createMobileContentBackend({ auth: rawAuth, content: contentPort.content,
     resolveScope: contentPort.resolveScope, assertScope: contentPort.assertScope, assertCurrent: current }) : undefined;
+  const playlistManageBackend: MobilePlaylistManageBackend | undefined = contentPort ? createMobilePlaylistManageBackend({
+    auth: rawAuth,
+    playlistManage: contentPort.playlistManage,
+    assertCurrent: current,
+  }) : undefined;
   const port: MobileCatalogReadPort = {
     // 只在正式播放端已激活后申请目录资格；是否可播仍由原 Owner 核当前源事实。
     read: async request => await owner({ kind: 'catalog', datasetId: options.datasetId,
@@ -288,7 +294,7 @@ export function createMobileBackend(options: {
       } };
     },
   } : undefined;
-  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, artistSearchBackend,
+  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, artistSearchBackend,
     activatePlayback(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.activate(origin); responseOrigin = origin; },
     registerPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.addOrigin(origin); },
     unregisterPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.removeOrigin(origin); },
