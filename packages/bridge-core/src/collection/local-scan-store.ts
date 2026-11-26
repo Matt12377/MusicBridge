@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as dto from '@music-bridge/contracts';
 import type { MetadataTechnical, MetadataCoverEvidence, MetadataReadEvidence } from '../library/metadata-reader-types.js';
-import { LocalCatalogBudgetError, copyLocalAuditSnapshotData, sourceWritesProjectionForDatabase, relocationProjectionForDatabase, lyricsPhysicalPublicationsForDatabase } from './local-catalog-store.js';
+import { LocalCatalogBudgetError, copyLocalAuditSnapshotData, hasCurrentCatalogIntegrityCheck, sourceWritesProjectionForDatabase, relocationProjectionForDatabase, lyricsPhysicalPublicationsForDatabase } from './local-catalog-store.js';
 import { publishLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
 import type { RelocationProjection, RelocationLocationFact } from './local-relocation-journal.js';
 import { installSourceWriteScanPort } from './source-write-scan-port.js';
@@ -92,23 +92,24 @@ function cueLatest(db:DatabaseSync,rootId:string,relative:string):CueSnapshot|nu
   const row=db.prepare('SELECT data FROM local_cue_sources WHERE library_root_id=? AND relative=? ORDER BY rowid DESC LIMIT 1').get(rootId,relative);
   return row ? parse(row.data,isCueSnapshot):null;
 }
-function verifyCueBatch(db:DatabaseSync,batch:ScanPreparedBatch,committed:ScanCommittedBatch,job:dto.ScanJobRecord,assertReadActive?:()=>void):void {
-  if(!cueSchema(db) || committed.kind !== 'cue-sidecars-v1' || committed.cueSnapshotIds?.length !== batch.cueItems?.length) return corrupt();
+function verifyCueBatch(db:DatabaseSync,batch:ScanPreparedBatch,committed:ScanCommittedBatch,job:dto.ScanJobRecord,assertReadActive?:()=>void,prepare?:(sql:string)=>StatementSync,cueSchemaVerified=false):void {
+  if((!cueSchemaVerified && !cueSchema(db)) || committed.kind !== 'cue-sidecars-v1' || committed.cueSnapshotIds?.length !== batch.cueItems?.length) return corrupt();
+  const stmt=(sql:string)=>prepare?prepare(sql):db.prepare(sql);
   for(const [index,item] of (batch.cueItems ?? []).entries()) {
     assertReadActive?.();
-    const id=committed.cueSnapshotIds![index]!,row=db.prepare('SELECT * FROM local_cue_sources WHERE id=?').get(id);
+    const id=committed.cueSnapshotIds![index]!,row=stmt('SELECT * FROM local_cue_sources WHERE id=?').get(id);
     if(!row) return corrupt();const snapshot=parse(row.data,isCueSnapshot);
     if(snapshot.id !== id || snapshot.libraryRootId !== job.libraryRootId || snapshot.sourceRootId !== job.sourceRootId || snapshot.rootRevision !== job.rootRevision
       || row.sidecar_id !== snapshot.sidecarId || row.library_root_id !== snapshot.libraryRootId || row.relative !== item.relative) return corrupt();
     if(item.reused) {
       if(item.previousSnapshotId !== id || snapshot.item.signature !== item.signature || snapshot.item.parserVersion !== item.parserVersion || !equal(snapshot.item.result,item.result)) return corrupt();
     } else if(row.batch_id !== batch.batchId || !equal(snapshot.item,item)) return corrupt();
-    const trackRows=db.prepare('SELECT * FROM local_cue_tracks WHERE snapshot_id=? ORDER BY ordinal LIMIT 100').all(id),tracks=snapshot.item.result?.tracks ?? [];
+    const trackRows=stmt('SELECT * FROM local_cue_tracks WHERE snapshot_id=? ORDER BY ordinal LIMIT 100').all(id),tracks=snapshot.item.result?.tracks ?? [];
     if(trackRows.length !== tracks.length) return corrupt();
     for(const [ordinal,track] of tracks.entries()) {
       assertReadActive?.();
       const selected=trackRows[ordinal]!;if(selected.ordinal !== ordinal || selected.asset_id !== track.assetReference.assetId || !equal(JSON.parse(String(selected.data)),track)
-        || !db.prepare('SELECT id FROM local_catalog_assets WHERE id=?').get(track.assetReference.assetId)) return corrupt();
+        || !stmt('SELECT id FROM local_catalog_assets WHERE id=?').get(track.assetReference.assetId)) return corrupt();
     }
   }
 }
@@ -144,38 +145,92 @@ const record = (v: unknown): v is Row => {
   const prototype = Object.getPrototypeOf(v); return prototype === Object.prototype || prototype === null;
 };
 const closed = (v: Row, names: readonly string[]): boolean => {
-  const actual = Reflect.ownKeys(v); return actual.length === names.length && actual.every(k => typeof k === 'string'
-    && names.includes(k) && Object.prototype.propertyIsEnumerable.call(v, k)) && names.every(k => Object.hasOwn(v, k));
+  if (Reflect.ownKeys(v).length !== names.length) return false;
+  for (let i = 0; i < names.length; i++) if (!Object.prototype.propertyIsEnumerable.call(v, names[i]!)) return false;
+  return true;
 };
 const array = (v: unknown, maximum: number): v is unknown[] => {
   if (!Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length > maximum) return false;
-  const keys = Reflect.ownKeys(v); return keys.length === v.length + 1 && keys.every(key => key === 'length'
-    || typeof key === 'string' && /^(0|[1-9][0-9]*)$/u.test(key) && Number(key) < v.length
-      && Object.prototype.propertyIsEnumerable.call(v, key));
+  if (Reflect.ownKeys(v).length !== v.length + 1) return false;
+  for (let i = 0; i < v.length; i++) if (!Object.prototype.propertyIsEnumerable.call(v, i)) return false;
+  return true;
 };
-const scanMetadata = (v: unknown): v is dto.LocalMetadata => record(v) && Reflect.ownKeys(v).every(key => typeof key === 'string'
-  && ['title', 'artist', 'album', 'year', 'disc', 'track', 'albumArtist', 'artists', 'albumArtists'].includes(key) && Object.prototype.propertyIsEnumerable.call(v, key)) && dto.isLocalMetadata(v);
-export const scanRelativePath = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096
-  && !/[\u0000-\u001f\u007f\\:]/u.test(v) && !path.posix.isAbsolute(v) && v.split('/').every(p => p !== '' && p !== '.' && p !== '..');
-const text = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(v);
+const scanMetadata = (v: unknown): v is dto.LocalMetadata => record(v) && dto.isLocalMetadata(v);
+export const scanRelativePath = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 4096) return false;
+  if (v.charCodeAt(0) === 47 || v.charCodeAt(v.length - 1) === 47) return false;
+  let segStart = 0;
+  for (let i = 0; i <= v.length; i++) {
+    const c = i < v.length ? v.charCodeAt(i) : 47;
+    if (c === 47) {
+      const len = i - segStart;
+      if (len === 0 || (len === 1 && v.charCodeAt(segStart) === 46) || (len === 2 && v.charCodeAt(segStart) === 46 && v.charCodeAt(segStart + 1) === 46)) return false;
+      segStart = i + 1;
+    } else if (c <= 0x1f || c === 0x7f || c === 92 || c === 58) return false;
+  }
+  return true;
+};
+const text = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 512) return false;
+  for (let i = 0; i < v.length; i++) { const c = v.charCodeAt(i); if (c <= 0x1f || c === 0x7f) return false; }
+  return true;
+};
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 export function scanCanonical(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(scanCanonical).join(',')}]`;
-  if (record(v)) return `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${scanCanonical(v[k])}`).join(',')}}`;
+  if (v === null) return 'null';
+  const t = typeof v;
+  if (t === 'string') return JSON.stringify(v);
+  if (t === 'number') return Number.isFinite(v) ? String(v) : 'null';
+  if (t === 'boolean') return v ? 'true' : 'false';
+  if (Array.isArray(v)) {
+    let out = '[';
+    for (let i = 0; i < v.length; i++) { if (i) out += ','; out += scanCanonical(v[i]); }
+    return out + ']';
+  }
+  if (record(v)) {
+    const names = Object.keys(v);
+    if (names.length > 1) names.sort();
+    let out = '{';
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i]!;
+      if (i) out += ',';
+      out += JSON.stringify(k) + ':' + scanCanonical(v[k]);
+    }
+    return out + '}';
+  }
   return JSON.stringify(v);
 }
 export const scanFingerprint = (operation: string, request: unknown): string => createHash('sha256').update(scanCanonical([operation, request])).digest('hex');
-const equal = (a: unknown, b: unknown): boolean => scanCanonical(a) === scanCanonical(b);
+function equal(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return typeof a === 'number' && typeof b === 'number' && !Number.isFinite(a) && !Number.isFinite(b);
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!equal(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  if (!record(a) || !record(b)) return scanCanonical(a) === scanCanonical(b);
+  const leftKeys = Object.keys(a), rightKeys = Object.keys(b);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i++) {
+    const key = leftKeys[i]!;
+    if (!Object.prototype.propertyIsEnumerable.call(b, key) || !equal(a[key], b[key])) return false;
+  }
+  return true;
+}
 const nullableId = (v: unknown): boolean => v === null || dto.isCollectionId(v);
 const frontier = (v: unknown): v is string[] => array(v, 200) && v.every(p => p === '' || scanRelativePath(p)) && new Set(v).size === v.length;
-export function isScanDiscovery(v: unknown): v is ScanDiscovery {
+export function isScanDiscovery(v: unknown, skipByteLengthCheck = false): v is ScanDiscovery {
   return record(v) && closed(v, ['discoveryId','jobId','checkpointBefore','entries','frontier','cueRelatives','cueAware','cueMode'])
     && dto.isCollectionId(v.discoveryId) && dto.isCollectionId(v.jobId) && nullableId(v.checkpointBefore)
     && array(v.entries, 200) && v.entries.every(entry => record(entry) && closed(entry, ['relative','frontier']) && scanRelativePath(entry.relative) && frontier(entry.frontier))
     && new Set(v.entries.map(entry => (entry as Row).relative)).size === v.entries.length && frontier(v.frontier)
     && array(v.cueRelatives, 2000) && v.cueRelatives.every(value => scanRelativePath(value) && /\.cue$/iu.test(value))
     && new Set(v.cueRelatives).size === v.cueRelatives.length && typeof v.cueAware === 'boolean' && typeof v.cueMode === 'boolean'
-    && (!v.cueMode || v.entries.length <= 1 && v.cueRelatives.length === 0) && Buffer.byteLength(JSON.stringify(v)) <= 4 * 1024 * 1024;
+    && (!v.cueMode || v.entries.length <= 1 && v.cueRelatives.length === 0) && (skipByteLengthCheck || Buffer.byteLength(JSON.stringify(v)) <= 4 * 1024 * 1024);
 }
 const progress = (v: unknown): v is dto.ScanJobProgress => record(v) && closed(v, ['visited', 'accepted', 'rejected'])
   && dto.isLocalExactInteger(v.visited) && dto.isLocalExactInteger(v.accepted) && dto.isLocalExactInteger(v.rejected)
@@ -222,7 +277,7 @@ export function isScanPreparedItem(v: unknown): v is ScanPreparedItem {
     && scanRelativePath(v.relative) && text(v.signature) && text(v.parserVersion)
     && typeof v.reused === 'boolean' && (v.readFacts === null || isScanReadFacts(v.readFacts))
     && (v.outcome === 'accepted' ? scanMetadata(v.fields) && v.failureCode === null
-      && (v.reused ? Object.keys(v.fields).length === 0 && v.readFacts === null : isScanReadFacts(v.readFacts))
+      && (v.reused ? Object.keys(v.fields).length === 0 && v.readFacts === null : v.readFacts !== null)
       : v.outcome === 'rejected' && !v.reused && v.fields === null && text(v.failureCode));
 }
 export function isScanPreparedBatch(v: unknown): v is ScanPreparedBatch {
@@ -242,7 +297,7 @@ export function isScanFileState(v: unknown): v is ScanFileState {
   return record(v) && closed(v, ['libraryRootId', 'relative', 'signature', 'parserVersion', 'outcome', 'assetId', 'trackId', 'failureCode', 'readFacts'])
     && dto.isCollectionId(v.libraryRootId) && scanRelativePath(v.relative) && text(v.signature) && text(v.parserVersion)
     && (v.readFacts === null || isScanReadFacts(v.readFacts))
-    && (v.outcome === 'accepted' ? dto.isCollectionId(v.assetId) && dto.isCollectionId(v.trackId) && v.failureCode === null && isScanReadFacts(v.readFacts)
+    && (v.outcome === 'accepted' ? dto.isCollectionId(v.assetId) && dto.isCollectionId(v.trackId) && v.failureCode === null && v.readFacts !== null
       : v.outcome === 'rejected' && nullableId(v.assetId) && nullableId(v.trackId) && (v.assetId === null) === (v.trackId === null) && text(v.failureCode));
 }
 export interface ScanCommittedBatch { job: dto.ScanJobRecord; files: ScanFileState[]; kind?: 'cue-sidecars-v1'; cueSnapshotIds?: string[] }
@@ -252,14 +307,14 @@ export function isScanCommittedBatch(v: unknown): v is ScanCommittedBatch {
   return record(v) && closed(v, ['job', 'files']) && dto.isScanJobRecord(v.job) && array(v.files, 200)
     && v.files.every(isScanFileState) && new Set(v.files.map(file => file.relative)).size === v.files.length;
 }
-export function isScanReceiptRequest(operation: ScanReceiptOperation, v: unknown): v is Row & { commandId: string; jobId: string } {
+export function isScanReceiptRequest(operation: ScanReceiptOperation, v: unknown, skipDiscoverySizeCheck = false): v is Row & { commandId: string; jobId: string } {
   if (!record(v) || !dto.isCollectionId(v.commandId) || !dto.isCollectionId(v.jobId)) return false;
   switch (operation) {
     case 'start': return closed(v, ['commandId', 'jobId', 'datasetId', 'libraryRootId', 'expectedRootRevision', 'parserVersion'])
       && dto.isCollectionId(v.datasetId) && dto.isCollectionId(v.libraryRootId) && dto.isLocalCatalogRevision(v.expectedRootRevision) && text(v.parserVersion);
     case 'prepare-batch': return closed(v, ['commandId', 'jobId', 'batch']) && isScanPreparedBatch(v.batch) && v.batch.jobId === v.jobId;
     case 'discover': return closed(v, ['commandId','jobId','expectedRevision','discovery']) && dto.isLocalCatalogRevision(v.expectedRevision)
-      && isScanDiscovery(v.discovery) && v.discovery.jobId === v.jobId;
+      && isScanDiscovery(v.discovery, skipDiscoverySizeCheck) && v.discovery.jobId === v.jobId;
     case 'commit-batch': return closed(v, ['commandId', 'jobId', 'batchId', 'expectedRevision']) && dto.isCollectionId(v.batchId) && dto.isLocalCatalogRevision(v.expectedRevision);
     case 'abandon-batch': return closed(v, ['commandId','jobId','batchId','expectedRevision','reason']) && dto.isCollectionId(v.batchId) && dto.isLocalCatalogRevision(v.expectedRevision) && v.reason === 'CONTENT_CHANGED';
     case 'fail': return closed(v,['commandId','jobId','expectedRevision','code']) && dto.isLocalCatalogRevision(v.expectedRevision) && ['ROOT_UNAVAILABLE','ROOT_REVISION_CHANGED','SCAN_READ_FAILED','CHECKPOINT_INVALID'].includes(String(v.code));
@@ -534,7 +589,10 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
   assertReadActive?.();
   const originIndex = createScanOriginIndex(), originStartedAtMs = performance.now();
   const initialVersion = scanDataVersion(db); const counts = new Map<Table, number>(); let bytes = 0;
-  if (prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || prepare('PRAGMA foreign_key_check').get()) return corrupt();
+  // 原冷启动事务紧接目录冷核且 SQLite 物理水位未变时，复用刚刚在同一事务通过的整库 integrity/fk 证明；独立或非事务核验仍逐次执行。
+  if (!(reads.reusesOriginalTransaction && hasCurrentCatalogIntegrityCheck(db))) {
+    if (prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || prepare('PRAGMA foreign_key_check').get()) return corrupt();
+  }
   for (const [name, sql] of Object.entries(tables)) if (prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(name)?.sql !== sql) return corrupt();
   for (const [type, statements] of [['index', indexes], ['trigger', triggers]] as const) for (const sql of statements) {
     const name = sql.split(' ')[2]!; if (prepare('SELECT sql FROM sqlite_master WHERE type=? AND name=?').get(type, name)?.sql !== sql) return corrupt();
@@ -549,6 +607,7 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
   }
   checkScanBudget('全域文本字节', bytes, 64 * 1024 * 1024 * 1024);
   const jobs = new Map<string, dto.ScanJobRecord>();
+  const jobParsers = new Map<string, string>();
   const latest = new Map<string, dto.ScanJobRecord>();
   for (const row of prepare('SELECT * FROM local_scan_jobs ORDER BY rowid').iterate()) {
     assertReadActive?.();
@@ -559,14 +618,28 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
     if (!prepare('SELECT id FROM local_catalog_roots WHERE id=?').get(job.libraryRootId)
       || !prepare('SELECT id FROM source_roots WHERE id=?').get(job.sourceRootId)) return corrupt();
     jobs.set(job.jobId, job);
+    jobParsers.set(job.jobId, row.parser_version);
   }
+  const preparedBatchFingerprints = reads.reusesOriginalTransaction ? new Map<string, string | null>() : undefined;
+  const committedBatchReceipts = reads.reusesOriginalTransaction ? new Map<string, { expectedRevision: string; result: dto.ScanJobRecord } | null>() : undefined;
   for (const row of prepare('SELECT * FROM local_scan_receipts ORDER BY rowid').iterate()) {
     assertReadActive?.();
     const operation = row.operation as ScanReceiptOperation;
-    const request = parse(row.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest(operation, v));
+    // discover 原文 JSON 不含数字，整条 request 字节数 <=4MiB 时嵌套 discovery 必 <=4MiB，省去二次 JSON.stringify。
+    const skipDiscoverySizeCheck = operation === 'discover' && typeof row.request === 'string' && Buffer.byteLength(row.request) <= 4 * 1024 * 1024;
+    const request = parse(row.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest(operation, v, skipDiscoverySizeCheck));
     const result = parse(row.result, dto.isScanJobRecord, 65_536), current = jobs.get(result.jobId), previous = latest.get(result.jobId);
+    let receiptFingerprint: string;
+    let preparedBatchFp: string | undefined;
+    if (operation === 'prepare-batch' && preparedBatchFingerprints && record(request.batch)) {
+      const batchCanonical = scanCanonical(request.batch);
+      receiptFingerprint = createHash('sha256').update(`["prepare-batch",{"batch":${batchCanonical},"commandId":${JSON.stringify(request.commandId)},"jobId":${JSON.stringify(request.jobId)}}]`).digest('hex');
+      preparedBatchFp = createHash('sha256').update(`["batch",${batchCanonical}]`).digest('hex');
+    } else {
+      receiptFingerprint = scanFingerprint(operation, request);
+    }
     if (row.command_id !== request.commandId || row.job_id !== request.jobId || result.jobId !== request.jobId
-      || !hash(row.fingerprint) || row.fingerprint !== scanFingerprint(operation, request) || !current
+      || !hash(row.fingerprint) || row.fingerprint !== receiptFingerprint || !current
       || result.datasetId !== current.datasetId || result.libraryRootId !== current.libraryRootId || result.sourceRootId !== current.sourceRootId
       || result.rootRevision !== current.rootRevision || !text(row.created_at) || !Number.isFinite(Date.parse(row.created_at))) return corrupt();
     if (!previous) {
@@ -576,8 +649,18 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
     } else if (BigInt(result.jobRevision) !== BigInt(previous.jobRevision) + 1n) return corrupt();
     if (previous && operation !== 'prepare-batch' && operation !== 'start' && request.expectedRevision !== previous.jobRevision) return corrupt();
     if (operation === 'start' && (request.datasetId !== result.datasetId || request.libraryRootId !== result.libraryRootId || request.expectedRootRevision !== result.rootRevision)) return corrupt();
-    if (operation === 'prepare-batch' && record(request.batch) && request.batch.expectedJobRevision !== result.jobRevision) return corrupt();
-    if (operation === 'discover' && (!isScanDiscovery(request.discovery) || request.discovery.checkpointBefore !== result.checkpointRef || result.phase !== 'running')) return corrupt();
+    if (operation === 'prepare-batch' && record(request.batch)) {
+      if (request.batch.expectedJobRevision !== result.jobRevision) return corrupt();
+      if (preparedBatchFingerprints && preparedBatchFp !== undefined) {
+        const key = `${result.jobId}\0${String(request.batch.batchId)}`;
+        preparedBatchFingerprints.set(key, preparedBatchFingerprints.has(key) ? null : preparedBatchFp);
+      }
+    }
+    if (operation === 'commit-batch' && committedBatchReceipts) {
+      const key = `${result.jobId}\0${String(request.batchId)}`;
+      committedBatchReceipts.set(key, committedBatchReceipts.has(key) ? null : { expectedRevision: String(request.expectedRevision), result });
+    }
+    if (operation === 'discover' && (!record(request.discovery) || request.discovery.checkpointBefore !== result.checkpointRef || result.phase !== 'running')) return corrupt();
     if (operation === 'pause' && result.phase !== 'paused' || operation === 'resume' && result.phase !== 'running'
       || operation === 'cancel' && result.phase !== 'cancelled' || operation === 'recover' && result.phase !== 'paused'
       || operation === 'fail' && (result.phase !== 'failed' || result.failureCode !== request.code)) return corrupt();
@@ -589,21 +672,34 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
     latest.set(result.jobId, result);
   }
   for (const [id, job] of jobs) { assertReadActive?.(); if (!equal(job, latest.get(id))) return corrupt(); }
+  const committedBatchSummaries = reads.reusesOriginalTransaction
+    ? new Map<string, { checkpointBefore: string | null; frontier: string[]; progress: dto.ScanJobProgress; checkpointRef: string | null; countedLength: number; accepted: number }>()
+    : undefined;
+  const verifiedCueBatches = new Map<string, Set<string>>();
   for (const row of prepare('SELECT rowid AS _origin_ordinal,* FROM local_scan_batches ORDER BY rowid').iterate()) {
     assertReadActive?.();
     const batch = parse(row.request, isScanPreparedBatch), job = jobs.get(batch.jobId);
     if(batch.kind === 'cue-sidecars-v1' && !hasCue) return corrupt();
-    const parserVersion = job ? prepare('SELECT parser_version FROM local_scan_jobs WHERE id=?').get(job.jobId)?.parser_version : undefined;
-    if (!job || row.id !== batch.batchId || row.job_id !== batch.jobId || row.fingerprint !== scanFingerprint('batch', batch)
+    const parserVersion = job ? jobParsers.get(job.jobId) : undefined;
+    const batchFp = scanFingerprint('batch', batch);
+    if (!job || row.id !== batch.batchId || row.job_id !== batch.jobId || row.fingerprint !== batchFp
       || batch.items.some(item => !scanItemMatchesParser(item, parserVersion))) return corrupt();
     if (batch.checkpointBefore !== null && !prepare('SELECT id FROM local_scan_checkpoints WHERE id=? AND job_id=?').get(batch.checkpointBefore, job.jobId)) return corrupt();
-    const prepared = prepare("SELECT request FROM local_scan_receipts WHERE job_id=? AND operation='prepare-batch' AND json_extract(request,'$.batch.batchId')=?").get(job.jobId, batch.batchId);
-    if (!prepared || !equal(parse(prepared.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest('prepare-batch', v)).batch, batch)) return corrupt();
+    const batchKey = `${job.jobId}\0${batch.batchId}`;
+    const preparedFp = preparedBatchFingerprints?.get(batchKey);
+    if (typeof preparedFp === 'string') {
+      if (preparedFp !== batchFp) return corrupt();
+    } else {
+      const prepared = prepare("SELECT request FROM local_scan_receipts WHERE job_id=? AND operation='prepare-batch' AND json_extract(request,'$.batch.batchId')=?").get(job.jobId, batch.batchId);
+      if (!prepared || !equal(parse(prepared.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest('prepare-batch', v)).batch, batch)) return corrupt();
+    }
     if (row.phase === 'prepared') { if (row.result !== null) return corrupt(); }
     else if (row.phase === 'committed') {
       const committedBatch = parse(row.result, isScanCommittedBatch), result = committedBatch.job;
-      if(batch.kind === 'cue-sidecars-v1') verifyCueBatch(db,batch,committedBatch,job,assertReadActive);
-      else if(committedBatch.kind !== undefined) return corrupt();
+      if(batch.kind === 'cue-sidecars-v1') {
+        verifyCueBatch(db,batch,committedBatch,job,assertReadActive,prepare,true);
+        verifiedCueBatches.set(batch.batchId, new Set(committedBatch.cueSnapshotIds ?? []));
+      } else if(committedBatch.kind !== undefined) return corrupt();
       if (committedBatch.files.length !== batch.items.length) return corrupt();
       for (const [index, item] of batch.items.entries()) {
         assertReadActive?.();
@@ -636,35 +732,70 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
       const checkpoint = prepare('SELECT * FROM local_scan_checkpoints WHERE batch_id=? AND job_id=?').get(batch.batchId, batch.jobId);
       if (!checkpoint || result.jobId !== batch.jobId || result.checkpointRef !== checkpoint.id
         || batch.completed !== (result.phase === 'completed')) return corrupt();
-      const committed = prepare("SELECT request,result FROM local_scan_receipts WHERE job_id=? AND operation='commit-batch' AND json_extract(request,'$.batchId')=?").get(batch.jobId, batch.batchId);
-      if (!committed || !equal(parse(committed.result, dto.isScanJobRecord), result)) return corrupt();
-      const committedRequest = parse(committed.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest('commit-batch', v));
-      if (BigInt(result.jobRevision) !== BigInt(String(committedRequest.expectedRevision)) + 1n) return corrupt();
+      const cachedCommit = committedBatchReceipts?.get(batchKey);
+      if (cachedCommit) {
+        if (!equal(cachedCommit.result, result) || BigInt(result.jobRevision) !== BigInt(cachedCommit.expectedRevision) + 1n) return corrupt();
+      } else {
+        const committed = prepare("SELECT request,result FROM local_scan_receipts WHERE job_id=? AND operation='commit-batch' AND json_extract(request,'$.batchId')=?").get(batch.jobId, batch.batchId);
+        if (!committed || !equal(parse(committed.result, dto.isScanJobRecord), result)) return corrupt();
+        const committedRequest = parse(committed.request, (v): v is Row & { commandId: string; jobId: string } => isScanReceiptRequest('commit-batch', v));
+        if (BigInt(result.jobRevision) !== BigInt(String(committedRequest.expectedRevision)) + 1n) return corrupt();
+      }
+      if (committedBatchSummaries) {
+        const counted = batchCount(batch);
+        let acceptedCount = 0;
+        for (const item of counted) if (item.outcome === 'accepted') acceptedCount++;
+        committedBatchSummaries.set(batchKey, { checkpointBefore: batch.checkpointBefore, frontier: batch.frontier, progress: result.progress, checkpointRef: result.checkpointRef, countedLength: counted.length, accepted: acceptedCount });
+      }
       addScanOriginBatch(originIndex, { ordinal: Number(row._origin_ordinal), batchId: batch.batchId, jobId: batch.jobId }, job.libraryRootId, batch.items, committedBatch.files);
     } else return corrupt();
   }
+  preparedBatchFingerprints?.clear();
+  committedBatchReceipts?.clear();
+  const checkpointSummaries = reads.reusesOriginalTransaction ? new Map<string, { sequence: string; progress: dto.ScanJobProgress }>() : undefined;
   for (const row of prepare('SELECT * FROM local_scan_checkpoints ORDER BY rowid').iterate()) {
     assertReadActive?.();
     const checkpoint = parse(row.data, isScanCheckpoint);
-    const batchRow = prepare("SELECT request,result FROM local_scan_batches WHERE id=? AND job_id=? AND phase='committed'").get(checkpoint.batchId, checkpoint.jobId);
-    if (!batchRow || row.id !== checkpoint.checkpointId || row.job_id !== checkpoint.jobId || row.batch_id !== checkpoint.batchId) return corrupt();
-    const batch = parse(batchRow.request, isScanPreparedBatch), result = parse(batchRow.result, isScanCommittedBatch).job;
-    if (!equal(batch.frontier, checkpoint.frontier) || !equal(result.progress, checkpoint.progress) || result.checkpointRef !== checkpoint.checkpointId) return corrupt();
-    const prior = batch.checkpointBefore === null ? null : prepare('SELECT data FROM local_scan_checkpoints WHERE id=?').get(batch.checkpointBefore);
-    const previous = prior ? parse(prior.data, isScanCheckpoint) : null;
-    const counted=batchCount(batch), accepted = BigInt(counted.filter(item => item.outcome === 'accepted').length), rejected = BigInt(counted.length) - accepted;
+    if (row.id !== checkpoint.checkpointId || row.job_id !== checkpoint.jobId || row.batch_id !== checkpoint.batchId) return corrupt();
+    const summary = committedBatchSummaries?.get(`${checkpoint.jobId}\0${checkpoint.batchId}`);
+    let checkpointBefore: string | null, accepted: bigint, rejected: bigint, countedLength: bigint;
+    if (summary) {
+      if (!equal(summary.frontier, checkpoint.frontier) || !equal(summary.progress, checkpoint.progress) || summary.checkpointRef !== checkpoint.checkpointId) return corrupt();
+      checkpointBefore = summary.checkpointBefore;
+      countedLength = BigInt(summary.countedLength); accepted = BigInt(summary.accepted); rejected = countedLength - accepted;
+    } else {
+      const batchRow = prepare("SELECT request,result FROM local_scan_batches WHERE id=? AND job_id=? AND phase='committed'").get(checkpoint.batchId, checkpoint.jobId);
+      if (!batchRow) return corrupt();
+      const batch = parse(batchRow.request, isScanPreparedBatch), result = parse(batchRow.result, isScanCommittedBatch).job;
+      if (!equal(batch.frontier, checkpoint.frontier) || !equal(result.progress, checkpoint.progress) || result.checkpointRef !== checkpoint.checkpointId) return corrupt();
+      checkpointBefore = batch.checkpointBefore;
+      const counted=batchCount(batch);
+      countedLength = BigInt(counted.length); accepted = BigInt(counted.filter(item => item.outcome === 'accepted').length); rejected = countedLength - accepted;
+    }
+    let previous: { sequence: string; progress: dto.ScanJobProgress } | null = null;
+    if (checkpointBefore !== null) {
+      const cachedPrev = checkpointSummaries?.get(checkpointBefore);
+      if (cachedPrev) previous = cachedPrev;
+      else {
+        const prior = prepare('SELECT data FROM local_scan_checkpoints WHERE id=?').get(checkpointBefore);
+        previous = prior ? parse(prior.data, isScanCheckpoint) : null;
+      }
+    }
     if (BigInt(checkpoint.sequence) !== (previous ? BigInt(previous.sequence) : 0n) + 1n
-      || BigInt(checkpoint.progress.visited) !== (previous ? BigInt(previous.progress.visited) : 0n) + BigInt(counted.length)
+      || BigInt(checkpoint.progress.visited) !== (previous ? BigInt(previous.progress.visited) : 0n) + countedLength
       || BigInt(checkpoint.progress.accepted) !== (previous ? BigInt(previous.progress.accepted) : 0n) + accepted
       || BigInt(checkpoint.progress.rejected) !== (previous ? BigInt(previous.progress.rejected) : 0n) + rejected) return corrupt();
+    checkpointSummaries?.set(checkpoint.checkpointId, { sequence: checkpoint.sequence, progress: checkpoint.progress });
   }
+  committedBatchSummaries?.clear();
+  checkpointSummaries?.clear();
   for (const job of jobs.values()) if (job.checkpointRef !== null) {
     const checkpoint = prepare('SELECT data FROM local_scan_checkpoints WHERE id=? AND job_id=?').get(job.checkpointRef, job.jobId);
     if (!checkpoint || !equal(parse(checkpoint.data, isScanCheckpoint).progress, job.progress)) return corrupt();
   }
   // 仅本次同步冷核有效。普通核验逐项实读batch；原冷启动事务逐项核SQL水位，
   // 同一保护scope才复用已读原文。每行state与全部关联仍实际核验，不跨调用保留。
-  const fileBatchMemo = new Map<string, { request: string; result: string; batch: ScanPreparedBatch; committed: ScanCommittedBatch; bytes: number; allocation: number }>();
+  const fileBatchMemo = new Map<string, { request: string; result: string; batch: ScanPreparedBatch; committed: ScanCommittedBatch; filesByRelative: Map<string, ScanFileState>; itemsByRelative: Map<string, ScanPreparedItem>; bytes: number; allocation: number }>();
   const memoMaxEntries = 64, memoMaxBytes = 4 * 1024 * 1024, memoMaxAllocation = 32 * 1024 * 1024;
   let memoBytes = 0, memoAllocation = 0, peakMemoAllocation = 0, peakMemoEntries = 0, parsedFileBatches = 0, uncachedFileBatches = 0, verifiedFileRows = 0;
   const fileStateStarted = performance.now();
@@ -682,10 +813,10 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
       fileBatchMemo.delete(memoKey); memoBytes -= memo.bytes; memoAllocation -= memo.allocation; memo = undefined;
     }
     const committed = memo?.committed ?? parse(batchRow.result, isScanCommittedBatch);
-    const committedFile = committed.files.find(file => file.relative === state.relative);
+    const committedFile = memo ? memo.filesByRelative.get(state.relative) : committed.files.find(file => file.relative === state.relative);
     if (!committedFile || !equal(committedFile, state)&&!equal(sourceUpdatedScanState(db,row,committedFile,assertReadActive),state)) return corrupt();
     const batch = memo?.batch ?? parse(batchRow.request, isScanPreparedBatch);
-    const item = batch.items.find(item => item.relative === state.relative);
+    const item = memo ? memo.itemsByRelative.get(state.relative) : batch.items.find(item => item.relative === state.relative);
     if (!item || item.signature !== committedFile.signature || item.parserVersion !== state.parserVersion || item.outcome !== state.outcome || item.failureCode !== state.failureCode) return corrupt();
     if (memo) { fileBatchMemo.delete(memoKey); fileBatchMemo.set(memoKey, memo); }
     else {
@@ -698,7 +829,11 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
           const oldest = fileBatchMemo.keys().next().value!, prior = fileBatchMemo.get(oldest)!;
           fileBatchMemo.delete(oldest); memoBytes -= prior.bytes; memoAllocation -= prior.allocation;
         }
-        fileBatchMemo.set(memoKey, { request: String(batchRow.request), result: String(batchRow.result), batch, committed, bytes, allocation });
+        const filesByRelative = new Map<string, ScanFileState>();
+        for (const f of committed.files) filesByRelative.set(f.relative, f);
+        const itemsByRelative = new Map<string, ScanPreparedItem>();
+        for (const i of batch.items) itemsByRelative.set(i.relative, i);
+        fileBatchMemo.set(memoKey, { request: String(batchRow.request), result: String(batchRow.result), batch, committed, filesByRelative, itemsByRelative, bytes, allocation });
         memoBytes += bytes; memoAllocation += allocation;
         peakMemoAllocation = Math.max(peakMemoAllocation, memoAllocation); peakMemoEntries = Math.max(peakMemoEntries, fileBatchMemo.size);
       } else uncachedFileBatches++;
@@ -719,12 +854,20 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
     const priorCue=new Map<string,CueSnapshot>();
     for(const row of prepare('SELECT * FROM local_cue_sources ORDER BY rowid').iterate()) {
       assertReadActive?.();
-      const snapshot=parse(row.data,isCueSnapshot),parent=prepare("SELECT request,result FROM local_scan_batches WHERE id=? AND phase='committed'").get(String(row.batch_id));
-      if(!parent || snapshot.id !== row.id || snapshot.sidecarId !== row.sidecar_id || snapshot.libraryRootId !== row.library_root_id || snapshot.item.relative !== row.relative) return corrupt();
+      const snapshot=parse(row.data,isCueSnapshot),batchId=String(row.batch_id);
+      if(snapshot.id !== row.id || snapshot.sidecarId !== row.sidecar_id || snapshot.libraryRootId !== row.library_root_id || snapshot.item.relative !== row.relative) return corrupt();
       const key=scanCanonical([snapshot.libraryRootId,snapshot.item.relative]),prior=priorCue.get(key);
       if(snapshot.item.previousSnapshotId !== (prior?.id ?? null) || prior && snapshot.sidecarId !== prior.sidecarId || snapshot.item.reused) return corrupt();priorCue.set(key,snapshot);
-      const batch=parse(parent.request,isScanPreparedBatch),result=parse(parent.result,isScanCommittedBatch),job=jobs.get(batch.jobId);
-      if(!job || batch.kind !== 'cue-sidecars-v1' || !result.cueSnapshotIds?.includes(snapshot.id)) return corrupt();verifyCueBatch(db,batch,result,job,assertReadActive);
+      const verifiedBatchSnapshots=verifiedCueBatches.get(batchId);
+      if(verifiedBatchSnapshots) {
+        // 本次核验的 local_scan_batches 循环已对该批完整执行 verifyCueBatch，此处不再重复解析父批和重复校验。
+        if(!verifiedBatchSnapshots.has(snapshot.id)) return corrupt();
+      } else {
+        const parent=prepare("SELECT request,result FROM local_scan_batches WHERE id=? AND phase='committed'").get(batchId);
+        if(!parent) return corrupt();
+        const batch=parse(parent.request,isScanPreparedBatch),result=parse(parent.result,isScanCommittedBatch),job=jobs.get(batch.jobId);
+        if(!job || batch.kind !== 'cue-sidecars-v1' || !result.cueSnapshotIds?.includes(snapshot.id)) return corrupt();verifyCueBatch(db,batch,result,job,assertReadActive,prepare,true);
+      }
       if(snapshot.item.result?.tracks.some(track=>track.assetReference.libraryRootId !== snapshot.libraryRootId || track.assetReference.sourceRootId !== snapshot.sourceRootId || track.assetReference.rootRevision !== snapshot.rootRevision)) return corrupt();
     }
     for(const row of prepare('SELECT * FROM local_cue_tracks ORDER BY rowid').iterate()) {
@@ -735,6 +878,7 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
         || row.asset_id !== tracks[row.ordinal]!.assetReference.assetId || !equal(JSON.parse(String(row.data)),tracks[row.ordinal])) return corrupt();
     }
   }
+  verifiedCueBatches.clear();
   for (const event of relocationProjectionForDatabase(db)?.events ?? []) {
     assertReadActive?.(); if (event.kind !== 'location-facts') continue;
     const fact = event.fact, job = jobs.get(fact.scan.origin.job.jobId);
@@ -784,7 +928,8 @@ interface ScanAccess {
 interface ScanTransition { commandId: string; jobId: string; expectedRevision: string }
 interface StartScan { commandId: string; datasetId: string; libraryRootId: string; expectedRootRevision: string; parserVersion: string }
 const childCommand = (batchId: string, index: number, operation: string): string => {
-  const digest = createHash('sha256').update(scanCanonical(['mbrs003-subcommand-v1', batchId, index, operation])).digest('hex');
+  const payload = `["mbrs003-subcommand-v1",${JSON.stringify(batchId)},${index},${JSON.stringify(operation)}]`;
+  const digest = createHash('sha256').update(payload).digest('hex');
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 };
 /** 复用原扫描当前位置解析；只在原Owner的guarded连接中调用。 */

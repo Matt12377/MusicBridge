@@ -35,12 +35,49 @@ function dense(value: unknown, maximum: number): value is unknown[] {
     && Reflect.ownKeys(value).length === value.length + 1 && value.every((_item, index) => Object.hasOwn(value, index));
 }
 export function completedScanCanonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(completedScanCanonical).join(',') + ']';
-  if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map(key =>
-    JSON.stringify(key) + ':' + completedScanCanonical((value as Record<string, unknown>)[key])).join(',') + '}';
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string') return JSON.stringify(value);
+  if (t === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i++) { if (i) out += ','; out += completedScanCanonical(value[i]); }
+    return out + ']';
+  }
+  if (t === 'object') {
+    const obj = value as Record<string, unknown>, names = Object.keys(obj);
+    if (names.length > 1) names.sort();
+    let out = '{';
+    for (let i = 0; i < names.length; i++) {
+      const key = names[i]!;
+      if (i) out += ',';
+      out += JSON.stringify(key) + ':' + completedScanCanonical(obj[key]);
+    }
+    return out + '}';
+  }
   return JSON.stringify(value);
 }
-const same = (a: unknown, b: unknown): boolean => completedScanCanonical(a) === completedScanCanonical(b);
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return typeof a === 'number' && typeof b === 'number' && !Number.isFinite(a) && !Number.isFinite(b);
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!same(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i++) {
+    const key = leftKeys[i]!;
+    if (!Object.prototype.propertyIsEnumerable.call(right, key) || !same(left[key], right[key])) return false;
+  }
+  return true;
+}
 function frozen(value: unknown): value is LocalScanFrozenSettings {
   return object(value, ['jobId', 'settingsRevision', 'albumConcurrency', 'readerConcurrency']) && dto.isCollectionId(value.jobId)
     && dto.isLocalCatalogRevision(value.settingsRevision) && Number.isSafeInteger(value.albumConcurrency)
@@ -97,7 +134,12 @@ function schema(db: DatabaseSync): boolean {
   return true;
 }
 function ensureSchema(db: DatabaseSync): void { if (!schema(db)) db.exec([...Object.values(tables), ...indexes, ...triggers].join(';') + ';'); }
-function readFrozen(db: DatabaseSync, datasetId: string, jobId: string): LocalScanFrozenSettings {
+function readFrozen(db: DatabaseSync, datasetId: string, jobId: string, preloaded?: ReadonlyMap<string, LocalScanFrozenSettings | 'DUPLICATE'>): LocalScanFrozenSettings {
+  if (preloaded) {
+    const entry = preloaded.get(`${datasetId}\0${jobId}`);
+    if (!entry || entry === 'DUPLICATE') return corrupt();
+    return entry;
+  }
   const rows = db.prepare("SELECT request FROM local_catalog_ledger WHERE operation='local-scan-settings-v1' AND json_extract(request,'$.kind')='launch' AND json_extract(request,'$.datasetId')=? AND json_extract(request,'$.frozen.jobId')=? LIMIT 2").all(datasetId, jobId);
   if (rows.length !== 1) return corrupt();
   const event = parse(rows[0]!.request, isLocalScanSettingsEvent, 65536);
@@ -154,7 +196,7 @@ function isSnapshot(value: unknown): value is CompletedScanSnapshot {
       && dto.isAudioAsset(member.asset) && dto.isLocalTrack(member.track) && member.track.assetId === member.asset.id
       && dto.isLocalMetadata(member.rawMetadata) && dto.isLocalMetadata(member.effectiveMetadata));
 }
-function readWhole(db: DatabaseSync, record: Attempt, current?: () => void): CompletedScanSnapshot {
+function readWhole(db: DatabaseSync, record: Attempt, current?: () => void, preloadedFrozen?: ReadonlyMap<string, LocalScanFrozenSettings | 'DUPLICATE'>): CompletedScanSnapshot {
   current?.();
   const parts: Buffer[] = []; let index = 0, size = 0;
   for (const row of db.prepare('SELECT ordinal,data FROM local_scan_snapshot_chunks WHERE snapshot_id=? ORDER BY ordinal').iterate(record.attemptId)) {
@@ -174,7 +216,7 @@ function readWhole(db: DatabaseSync, record: Attempt, current?: () => void): Com
   current?.();
   const source = job(db, record.jobId), originalBatches = batches(db, record.jobId, current), facts = batchFacts(snapshot.batches, current);
   if (!same(snapshot.job, source.job) || digest(source.raw) !== record.jobHash || source.watermark !== record.jobWatermark
-    || !same(snapshot.frozen, record.frozen) || !same(record.frozen, readFrozen(db, record.datasetId, record.jobId))
+    || !same(snapshot.frozen, record.frozen) || !same(record.frozen, readFrozen(db, record.datasetId, record.jobId, preloadedFrozen))
     || !same(snapshot.batches, originalBatches) || facts.count !== record.facts || facts.count > LOCAL_SCAN_SNAPSHOT_LIMITS.facts) return corrupt();
   const members = new Map(snapshot.members.map(member => { current?.(); return [member.asset.id + '/' + member.track.id, member] as const; }));
   if (members.size !== snapshot.members.length || members.size !== facts.targets.length || facts.targets.some(target => {
@@ -197,18 +239,33 @@ export function verifyCompletedScanSnapshotDatabase(db: DatabaseSync, current?: 
   current?.();
   if (!schema(db)) return;
   current?.();
-  resources(db); const previous = new Map<string, Attempt>(); let chunkCount = 0;
+  const counts = resources(db); const previous = new Map<string, Attempt>(); let chunkCount = 0;
+  // 单次扫描 local_catalog_ledger 提取全部 launch 配置，避免对每条 snapshot commit 重复全表扫描 400MB 账本。
+  let preloadedFrozen: Map<string, LocalScanFrozenSettings | 'DUPLICATE'> | undefined;
+  if (counts.commits > 0) {
+    preloadedFrozen = new Map();
+    for (const row of db.prepare("SELECT request FROM local_catalog_ledger WHERE operation='local-scan-settings-v1' AND json_extract(request,'$.kind')='launch'").iterate()) {
+      current?.();
+      if (typeof row.request !== 'string' || Buffer.byteLength(row.request) > 65536) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(row.request); } catch { continue; }
+      if (!isLocalScanSettingsEvent(parsed) || parsed.kind !== 'launch') continue;
+      const key = `${parsed.datasetId}\0${parsed.frozen.jobId}`;
+      preloadedFrozen.set(key, preloadedFrozen.has(key) ? 'DUPLICATE' : parsed.frozen);
+    }
+  }
   for (const row of db.prepare('SELECT * FROM local_scan_snapshot_commits ORDER BY rowid').iterate()) {
     current?.();
     const record = parse(row.data, attempt, 65536), source = job(db, record.jobId), prior = previous.get(record.jobId);
     if (row.id !== record.attemptId || row.job_id !== record.jobId || record.datasetId !== source.job.datasetId
       || record.libraryRootId !== source.job.libraryRootId || record.sourceRootId !== source.job.sourceRootId || record.rootRevision !== source.job.rootRevision
       || record.jobHash !== digest(source.raw) || record.jobWatermark !== source.watermark || record.attempt !== (prior?.attempt ?? 0) + 1
-      || record.previousAttemptId !== (prior?.attemptId ?? null) || !same(record.frozen, readFrozen(db, record.datasetId, record.jobId))) return corrupt();
-    if (record.status === 'ready') { readWhole(db, record, current); chunkCount += record.chunks; }
+      || record.previousAttemptId !== (prior?.attemptId ?? null) || !same(record.frozen, readFrozen(db, record.datasetId, record.jobId, preloadedFrozen))) return corrupt();
+    if (record.status === 'ready') { readWhole(db, record, current, preloadedFrozen); chunkCount += record.chunks; }
     else if (db.prepare('SELECT 1 FROM local_scan_snapshot_chunks WHERE snapshot_id=?').get(record.attemptId)) return corrupt();
     previous.set(record.jobId, record);
   }
+  preloadedFrozen?.clear();
   if (Number(db.prepare('SELECT count(*) n FROM local_scan_snapshot_chunks').get()!.n) !== chunkCount
     || db.prepare('SELECT 1 FROM local_scan_snapshot_chunks c LEFT JOIN local_scan_snapshot_commits s ON s.id=c.snapshot_id WHERE s.id IS NULL LIMIT 1').get()) return corrupt();
   current?.();

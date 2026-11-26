@@ -99,6 +99,24 @@ export class LocalCatalogBudgetError extends Error {
 interface AuditCertificate { rows: ReadonlyMap<Table, number>; bytes: number; dataVersion: number }
 // 仅缓存同连接完整核验产生的资源计数；实体、定位、权限和回执始终读取SQLite原事实。
 const audits = new WeakMap<DatabaseSync, AuditCertificate>();
+interface IntegrityPoint { changes: number; version: number; schema: number; userVersion: number; foreignKeys: number }
+const catalogIntegrityProofs = new WeakMap<DatabaseSync, IntegrityPoint>();
+function readCatalogIntegrityPoint(db: DatabaseSync): IntegrityPoint | undefined {
+  if (!db.isTransaction) return undefined;
+  const row = db.prepare('SELECT total_changes() changes,(SELECT data_version FROM pragma_data_version) version,(SELECT schema_version FROM pragma_schema_version) schema,(SELECT user_version FROM pragma_user_version) userVersion,(SELECT foreign_keys FROM pragma_foreign_keys) foreignKeys').get();
+  if (!row) return undefined;
+  const point: IntegrityPoint = { changes: Number(row.changes), version: Number(row.version), schema: Number(row.schema), userVersion: Number(row.userVersion), foreignKeys: Number(row.foreignKeys) };
+  if (Object.values(point).some(v => !Number.isSafeInteger(v) || v < 0) || point.foreignKeys !== 1) return undefined;
+  return point;
+}
+/** 仅在同一保护事务且 SQLite 水位完全未变时向同事务扫描核验共享刚刚通过的整库 integrity/fk 证明。 */
+export function hasCurrentCatalogIntegrityCheck(db: DatabaseSync): boolean {
+  const saved = catalogIntegrityProofs.get(db);
+  if (!saved || !db.isTransaction) return false;
+  const current = readCatalogIntegrityPoint(db);
+  return !!current && current.changes === saved.changes && current.version === saved.version
+    && current.schema === saved.schema && current.userVersion === saved.userVersion && current.foreignKeys === saved.foreignKeys;
+}
 const auditStatePoints = new WeakMap<DatabaseSync, { certificate: AuditCertificate; point: LocalAlbumScanPoint; writes: LocalAuditWritePoint }>();
 function publishCatalogAudit(db: DatabaseSync, certificate: AuditCertificate, fullyVerified = false): void {
   audits.set(db, certificate);
@@ -241,7 +259,7 @@ function validCatalogAuditState(value: unknown, highWater: number): value is Loc
   return true;
 }
 export function clearLocalCatalogAuditState(db: DatabaseSync): void {
-  audits.delete(db); auditStatePoints.delete(db); observationHistoryAudits.delete(db); observationHistoryStates.delete(db); legacyAudits.delete(db);
+  audits.delete(db); catalogIntegrityProofs.delete(db); auditStatePoints.delete(db); observationHistoryAudits.delete(db); observationHistoryStates.delete(db); legacyAudits.delete(db);
   sourceWritesAudits.delete(db); relocationAudits.delete(db); workbenchAudits.delete(db);
 }
 /** 原certificate仍当前才导出；本连接合法写改变SQL点时，旧观察索引只省略、不复活。 */
@@ -361,12 +379,50 @@ const relativePath = (v: unknown): v is string => typeof v === 'string' && v.len
 const sha = (v: unknown): boolean => v === null || typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const ordinal = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= 1_000_000;
 function canonical(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
-  if (record(v)) return `{${Object.keys(v).sort().map(key => `${JSON.stringify(key)}:${canonical(v[key])}`).join(',')}}`;
+  if (v === null) return 'null';
+  const t = typeof v;
+  if (t === 'string') return JSON.stringify(v);
+  if (t === 'number') return Number.isFinite(v) ? String(v) : 'null';
+  if (t === 'boolean') return v ? 'true' : 'false';
+  if (Array.isArray(v)) {
+    let out = '[';
+    for (let i = 0; i < v.length; i++) { if (i) out += ','; out += canonical(v[i]); }
+    return out + ']';
+  }
+  if (t === 'object') {
+    const obj = v as Row, names = Object.keys(obj);
+    if (names.length > 1) names.sort();
+    let out = '{';
+    for (let i = 0; i < names.length; i++) {
+      const key = names[i]!;
+      if (i) out += ',';
+      out += JSON.stringify(key) + ':' + canonical(obj[key]);
+    }
+    return out + '}';
+  }
   return JSON.stringify(v);
 }
 const fingerprint = (operation: dto.LocalCatalogOperation, request: unknown): string => createHash('sha256').update(canonical([operation, request])).digest('hex');
-const same = (a: unknown, b: unknown): boolean => canonical(a) === canonical(b);
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return typeof a === 'number' && typeof b === 'number' && !Number.isFinite(a) && !Number.isFinite(b);
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!same(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const left = a as Row, right = b as Row;
+  const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i++) {
+    const key = leftKeys[i]!;
+    if (!Object.prototype.propertyIsEnumerable.call(right, key) || !same(left[key], right[key])) return false;
+  }
+  return true;
+}
 /** 根恢复只沿原READY整库端点对正向或反向；父链存在不能代替当前完整CAS。 */
 function relocationRootReassociationMatches(projection: RelocationProjection, stored: RelocationStoredPlan, before: dto.LibraryRoot, after: dto.LibraryRoot): boolean {
   if (!stored.ready || stored.plan.planHash !== stored.ready.planHash) return false;
@@ -660,6 +716,7 @@ export function verifyLocalCatalogDatabase(db: DatabaseSync, assertReadActive?: 
   const sourceWrites=emptySourceWritesProjection();
   const workbench:WorkbenchAudit={highWater:0,rootRelinks:new Map(),workbench:new Map(),lyrics:new Map(),cue:new Map(),scanSettings:new Map(),mbOnly:new Map(),lyricsPhysical:new Map(),management:new Map(),lyricsRoot:new Map()};
   const relocation = emptyRelocationProjection();
+  const captureScanBatchCache = new Map<string, Map<string, string[]> | null>();
   const rootFactsObligations = new Map<string, { before: dto.LibraryRoot; after: dto.LibraryRoot;
     pending: Map<string, { operationId: string; resourceId: string }> }>();
   for (const row of prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger ORDER BY rowid').iterate()) {
@@ -748,7 +805,7 @@ export function verifyLocalCatalogDatabase(db: DatabaseSync, assertReadActive?: 
     if(row.operation===LOCAL_LIBRARY_MANAGEMENT_OPERATION){
       const event=readLocalLibraryManagementEvent(row),p=workbench.management.get(event.datasetId)??emptyLocalLibraryManagementProjection(event.datasetId);
       const stored=projectLocalLibraryManagementEvent(p,event,ledgerRowId);workbench.management.set(event.datasetId,p);
-      if(stored)verifyLibraryManagementHistory(db,stored.record,workbench,latest,privateAssets,sourceWrites,ledgerRowId,managementObservations,stored.rootRelinkProof);
+      if(stored)verifyLibraryManagementHistory(db,stored.record,workbench,latest,privateAssets,sourceWrites,ledgerRowId,managementObservations,stored.rootRelinkProof,prepare,captureScanBatchCache);
       continue;
     }
     if(row.operation===LOCAL_WORKBENCH_JOURNAL_OPERATION){
@@ -818,35 +875,62 @@ export function verifyLocalCatalogDatabase(db: DatabaseSync, assertReadActive?: 
         observationRowId(stored._observation_rowid));
     } else latest.set(key, result);
   }
+  captureScanBatchCache.clear();
   // 同一根CAS的全成员位置事实必须齐全；完整READY声明和旧rootRevision不能掩盖部分账本。
   for (const obligation of rootFactsObligations.values()) { assertReadActive?.(); if (obligation.pending.size) return corrupt(); }
   let entities = 0;
+  const verifiedRootRows = new Map<string, { raw: string; value: dto.LibraryRoot }>();
+  const verifiedAssetRows = new Map<string, { raw: string; value: dto.AudioAsset }>();
   for (const table of Object.keys(tables).filter(name => name !== 'local_catalog_ledger') as Exclude<Table, 'local_catalog_ledger'>[]) {
     for (const row of prepare(`SELECT * FROM ${table}`).iterate()) {
       assertReadActive?.();
       const id = String(table === 'local_catalog_overrides' ? row.track_id : row.id);
       boundedRow(row);
       const stored = latest.get(`${table}:${id}`);
-      if (table !== 'local_catalog_observations' && (!stored || !same(JSON.parse(String(row.data)), stored))) return corrupt();
-      if (table === 'local_catalog_roots') readRoot(row);
+      if (table !== 'local_catalog_observations') {
+        if (typeof row.data !== 'string' || Buffer.byteLength(row.data) > 65_536 || !stored || !same(JSON.parse(row.data), stored)) return corrupt();
+      }
+      if (table === 'local_catalog_roots') {
+        const root = stored as dto.LibraryRoot;
+        if (row.id !== root.id || row.source_root_id !== root.sourceRootId) return corrupt();
+        verifiedRootRows.set(id, { raw: String(row.data), value: root });
+      }
       if (table === 'local_catalog_assets') {
-        const asset = readAsset(row), root = prepare('SELECT * FROM local_catalog_roots WHERE id=?').get(asset.libraryRootId);
-        if (!root || BigInt(asset.rootRevision) > BigInt(readRoot(root).revision) || !same(privateAssets.get(id), { relative: row.relative, sha256: row.sha256 })) return corrupt();
+        const asset = stored as dto.AudioAsset;
+        if (row.id !== asset.id || row.root_id !== asset.libraryRootId || row.source_root_id !== asset.sourceRootId || !relativePath(row.relative) || !sha(row.sha256)) return corrupt();
+        const rootRow = prepare('SELECT * FROM local_catalog_roots WHERE id=?').get(asset.libraryRootId);
+        if (!rootRow) return corrupt();
+        const cachedRoot = verifiedRootRows.get(asset.libraryRootId);
+        const root = cachedRoot && rootRow.id === cachedRoot.value.id && rootRow.source_root_id === cachedRoot.value.sourceRootId && rootRow.data === cachedRoot.raw
+          ? cachedRoot.value : readRoot(rootRow);
+        if (BigInt(asset.rootRevision) > BigInt(root.revision) || !same(privateAssets.get(id), { relative: row.relative, sha256: row.sha256 })) return corrupt();
+        verifiedAssetRows.set(id, { raw: String(row.data), value: asset });
       }
       if (table === 'local_catalog_tracks') {
-        const track = readTrack(row), asset = prepare('SELECT * FROM local_catalog_assets WHERE id=?').get(track.assetId);
-        if (!asset) return corrupt(); checkSegment(track, readAsset(asset));
+        const track = stored as dto.LocalTrack;
+        if (row.id !== track.id || row.asset_id !== track.assetId) return corrupt();
+        const assetRow = prepare('SELECT * FROM local_catalog_assets WHERE id=?').get(track.assetId);
+        if (!assetRow) return corrupt();
+        const cachedAsset = verifiedAssetRows.get(track.assetId);
+        const asset = cachedAsset && assetRow.id === cachedAsset.value.id && assetRow.root_id === cachedAsset.value.libraryRootId
+          && assetRow.source_root_id === cachedAsset.value.sourceRootId && assetRow.data === cachedAsset.raw
+          && relativePath(assetRow.relative) && sha(assetRow.sha256)
+          ? cachedAsset.value : readAsset(assetRow);
+        checkSegment(track, asset);
       }
       if (table === 'local_catalog_edition_tracks') {
-        const link = parse(row.data, dto.isAlbumEditionTrack); if (row.edition_id !== link.editionId || row.track_id !== link.trackId) return corrupt();
+        const link = stored as dto.AlbumEditionTrack; if (row.edition_id !== link.editionId || row.track_id !== link.trackId) return corrupt();
       }
       if (table === 'local_catalog_observations') { const observation = parse(row.data, dto.isLocalMetadataObservation); if (row.track_id !== observation.trackId) return corrupt(); }
-      if (table === 'local_catalog_overrides') { const override = parse(row.data, dto.isLocalMetadataOverride); if (row.track_id !== override.trackId) return corrupt(); }
+      if (table === 'local_catalog_overrides') { const override = stored as dto.LocalMetadataOverride; if (row.track_id !== override.trackId) return corrupt(); }
       entities++;
     }
   }
+  verifiedRootRows.clear();
+  verifiedAssetRows.clear();
   if (immutableObservations !== counts.get('local_catalog_observations') || entities !== latest.size + immutableObservations || prepare('PRAGMA foreign_key_check').get()
     || prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok') return corrupt();
+  const integrityPoint = readCatalogIntegrityPoint(db);
   if (dataVersion(db) !== initialDataVersion || !same(observationHistoryPoint(db),initialObservationPoint)) return corrupt();
   for(const p of workbench.workbench.values()){assertReadActive?.();assertLocalWorkbenchJournalComplete(p);}
   for(const p of workbench.lyrics.values()){assertReadActive?.();assertLocalLyricsJournalComplete(p);}
@@ -862,6 +946,7 @@ export function verifyLocalCatalogDatabase(db: DatabaseSync, assertReadActive?: 
   workbenchAudits.set(db,workbench);
   const certificate:AuditCertificate = { rows: counts, bytes, dataVersion: initialDataVersion };
   publishCatalogAudit(db, certificate, true);
+  if (integrityPoint) catalogIntegrityProofs.set(db, integrityPoint);
   legacyAudits.set(db,legacy);
   sourceWritesAudits.set(db,sourceWrites);
   relocationAudits.set(db, relocation);
@@ -1049,7 +1134,7 @@ function rememberLibraryManagementObservation(history:LibraryManagementObservati
   if(rowId===undefined){byTrack.set(observation.trackId,null);return;}
   if(previous)previous.push(rowId,sequence);else byTrack.set(observation.trackId,[rowId,sequence]);
 }
-function libraryManagementObservationRows(db:DatabaseSync,history:LibraryManagementObservationHistory,trackId:string,anchor:number,sequence:number):Row[]|undefined {
+function libraryManagementObservationRows(db:DatabaseSync,history:LibraryManagementObservationHistory,trackId:string,anchor:number,sequence:number,prepare?:(sql:string)=>StatementSync):Row[]|undefined {
   const byTrack=history.byTrack;if(byTrack===null)return undefined;
   const candidates=byTrack.get(trackId);if(candidates===null)return undefined;
   const selected:bigint[]=[];
@@ -1060,22 +1145,37 @@ function libraryManagementObservationRows(db:DatabaseSync,history:LibraryManagem
   }
   if(selected.length>200)return corrupt();if(selected.length===0)return [];
   // rowid来自本冷核的真实ID点读；原观察顺序仍由SQLite ORDER BY维护，不能换ledger顺序。
+  if(selected.length===1){
+    const stmt=prepare?prepare('SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND o.rowid=?'):db.prepare('SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND o.rowid=?');
+    const row=stmt.get(trackId,selected[0]!);
+    if(!row)return corrupt();
+    return [row];
+  }
   const rows=db.prepare(`SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND o.rowid IN (${selected.map(()=>'?').join(',')}) ORDER BY o.rowid LIMIT 201`).all(trackId,...selected);
   if(rows.length!==selected.length)return corrupt();return rows;
 }
-function libraryManagementMetadataAt(db:DatabaseSync,trackId:string,latest:ReadonlyMap<string,dto.LocalCatalogResult>,source:SourceWritesProjection,sequence:number,history:LibraryManagementObservationHistory):dto.LocalMetadataView {
+function libraryManagementMetadataAt(db:DatabaseSync,trackId:string,latest:ReadonlyMap<string,dto.LocalCatalogResult>,source:SourceWritesProjection,sequence:number,history:LibraryManagementObservationHistory,prepare?:(sql:string)=>StatementSync):dto.LocalMetadataView {
   const anchor=source.fullRaw.get(trackId),raw:dto.LocalMetadata={...anchor?.fields};
-  const rows=libraryManagementObservationRows(db,history,trackId,anchor?.ledgerOrdinal??0,sequence)
-    ?? db.prepare(localCatalogObservationHistoryQuery).all(trackId,sequence,anchor?.ledgerOrdinal??0);
+  const rows=libraryManagementObservationRows(db,history,trackId,anchor?.ledgerOrdinal??0,sequence,prepare)
+    ?? (prepare?prepare(localCatalogObservationHistoryQuery):db.prepare(localCatalogObservationHistoryQuery)).all(trackId,sequence,anchor?.ledgerOrdinal??0);
   if(rows.length>200)return corrupt();for(const row of rows)Object.assign(raw,parse(row.data,dto.isLocalMetadataObservation).fields);
   const override=latest.get(`local_catalog_overrides:${trackId}`)??null;if(override!==null&&!dto.isLocalMetadataOverride(override))return corrupt();
   return {raw,override,effective:dto.mergeLocalMetadata(raw,override?.fields)};
 }
 function libraryManagementGroupKey(rootId:string,editionId:string|null,relative:string,raw:dto.LocalMetadata):string {
-  const directory=path.posix.dirname(relative)==='.'?'':path.posix.dirname(relative);
-  const versions=[...new Set(libraryVersionTokens(raw).filter(v=>v.source==='album'&&(v.kind==='edition'||v.kind==='format')).map(v=>v.raw))].sort();
-  const values=editionId?[rootId,editionId]:[rootId,directory,directory===''?'':(raw.album??'').trim(),directory===''?[]:versions];
-  return (editionId?'edition-':'directory-')+createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  if(editionId!==null)return 'edition-'+createHash('sha256').update(JSON.stringify([rootId,editionId])).digest('hex');
+  const dir=path.posix.dirname(relative);
+  const directory=dir==='.'?'':dir;
+  let versions:string[]=[];
+  if(directory!==''&&raw.album){
+    const albumTokens=extractVersionTokens(raw.album,'album');
+    if(albumTokens.length>0){
+      const prefixCount=(raw.title?extractVersionTokens(raw.title,'title').length:0)+(raw.artist?extractVersionTokens(raw.artist,'artist').length:0);
+      const allowed=prefixCount>=64?[]:albumTokens.slice(0,64-prefixCount);
+      if(allowed.length>0)versions=[...new Set(allowed.filter(v=>v.kind==='edition'||v.kind==='format').map(v=>v.raw))].sort();
+    }
+  }
+  return 'directory-'+createHash('sha256').update(JSON.stringify([rootId,directory,directory===''?'':(raw.album??'').trim(),versions])).digest('hex');
 }
 /** 只核同连接原source.authorize与register-root回执，不能从Root UUID或JSON自造目录资格。 */
 function verifyLibraryManagementImportReceipt(db:DatabaseSync,value:LocalLibraryManagementOperationRecord,beforeSequence?:number):void {
@@ -1141,7 +1241,7 @@ function libraryManagementOrganizedGroupKey(rootId:string,editionId:string|null,
   const directory=role==='album'?'':boundaries.get(rootId)?.get(physical);if(directory===undefined)return corrupt();
   return 'directory-'+localLibraryManagementDigest([rootId,directory,'',[]]);
 }
-function verifyLibraryManagementHistory(db:DatabaseSync,value:LocalLibraryManagementRecord,a:WorkbenchAudit,latest:ReadonlyMap<string,dto.LocalCatalogResult>,locations:ReadonlyMap<string,{relative:unknown;sha256:unknown}>,source:SourceWritesProjection,sequence:number,history:LibraryManagementObservationHistory,rootRelinkProof?:LocalLibraryManagementRootRelinkProof):void {
+function verifyLibraryManagementHistory(db:DatabaseSync,value:LocalLibraryManagementRecord,a:WorkbenchAudit,latest:ReadonlyMap<string,dto.LocalCatalogResult>,locations:ReadonlyMap<string,{relative:unknown;sha256:unknown}>,source:SourceWritesProjection,sequence:number,history:LibraryManagementObservationHistory,rootRelinkProof?:LocalLibraryManagementRootRelinkProof,prepare?:(sql:string)=>StatementSync,scanBatchCache?:Map<string,Map<string,string[]>|null>):void {
   if(value.kind==='binding'){
     const root=latest.get(`local_catalog_roots:${value.libraryId}`);
     if(rootRelinkProof){verifyLibraryManagementRootRelinkReceipt(db,rootRelinkProof,sequence);
@@ -1153,18 +1253,73 @@ function verifyLibraryManagementHistory(db:DatabaseSync,value:LocalLibraryManage
   if(value.kind==='operation'){verifyLibraryManagementImportReceipt(db,value,sequence);return;}
   if(value.kind!=='capture')return;
   const original=value.original;
+  const stmt=(sql:string)=>prepare?prepare(sql):db.prepare(sql);
   for(const pin of original.libraries){const root=latest.get(`local_catalog_roots:${pin.libraryId}`);if(!dto.isLibraryRoot(root)||root.role!=='library'||root.revision!==pin.rootRevision||root.sourceRootId!==pin.sourceRootId)return corrupt();}
   const capturedTrackIds=new Set<string>(),actualGroups=new Map<string,Set<string>>(),roots=new Set(original.libraries.map(p=>p.libraryId)),linksByTrack=new Map<string,dto.AlbumEditionTrack[]>();
   const roles=libraryManagementRolesAt(value,a),boundaries=libraryManagementOrganizationBoundaries(latest,locations,roots,roles);
+  // 非全库 capture 只核对被捕获专辑的组键，按目标目录精确剪枝无关非发行曲目，不弱化任何成员或完整性校验。
+  let targetDirs:Map<string,Set<string>>|null=null,fullRoots:Set<string>|null=null;
+  if(original.mode!=='library'){
+    targetDirs=new Map();fullRoots=new Set();
+    for(const album of original.albums){
+      if(album.resolved.group.summary.editionId!==null)continue;
+      const rId=album.libraryId,role=roles.get(rId);
+      if(role==='album'||album.resolved.group.members.length===0){fullRoots.add(rId);continue;}
+      let set=targetDirs.get(rId);if(!set){set=new Set();targetDirs.set(rId,set);}
+      for(const member of album.resolved.group.members){
+        const rawDir=path.posix.dirname(member.fact.relative),phys=rawDir==='.'?'':rawDir;
+        const grouped=role==='artist'?boundaries.get(rId)?.get(phys):phys;
+        if(grouped===undefined)fullRoots.add(rId);else set.add(grouped);
+      }
+    }
+  }
   for(const v of latest.values())if(dto.isAlbumEditionTrack(v)&&v.active){const links=linksByTrack.get(v.trackId)??[];links.push(v);linksByTrack.set(v.trackId,links);}
   for(const candidate of latest.values()){
     if(!dto.isLocalTrack(candidate))continue;
     const asset=latest.get(`local_catalog_assets:${candidate.assetId}`),location=locations.get(candidate.assetId);
     if(!dto.isAudioAsset(asset)||!roots.has(asset.libraryRootId)||!location||typeof location.relative!=='string')continue;
-    const view=libraryManagementMetadataAt(db,candidate.id,latest,source,sequence,history);
     const links=linksByTrack.get(candidate.id)??[];
+    if(targetDirs!==null&&links.length===0&&!fullRoots!.has(asset.libraryRootId)){
+      const rId=asset.libraryRootId,role=roles.get(rId);
+      if(role!=='album'){
+        const rawDir=path.posix.dirname(location.relative),phys=rawDir==='.'?'':rawDir;
+        const grouped=role==='artist'?boundaries.get(rId)?.get(phys):phys;
+        if(grouped!==undefined&&!targetDirs.get(rId)?.has(grouped))continue;
+      }
+    }
+    const view=libraryManagementMetadataAt(db,candidate.id,latest,source,sequence,history,prepare);
     for(const editionId of links.length?links.map(l=>l.editionId):[null]){const key=libraryManagementOrganizedGroupKey(asset.libraryRootId,editionId,location.relative,view.raw,roles,boundaries),ids=actualGroups.get(key)??new Set<string>();ids.add(candidate.id);actualGroups.set(key,ids);}
   }
+  // 预索引本 capture 内源写/歌词物理更新，避免每个文件重复线性扫描。
+  const hasSourceFacts=source.events.some(e=>e.kind==='facts'&&e.fact.scanBefore!==null);
+  const lyricsScanUpdates=new Map<string,{before:string;after:string;sequence:number}[]>();
+  for(const p of a.lyricsPhysical.values())for(const item of p.records.values()){
+    const scan=item.publication?.scan;
+    if(!scan||item.publicationSequence===null||item.publicationSequence>=sequence)continue;
+    const key=`${scan.jobId}\0${scan.rootId}\0${scan.relative}`;
+    const list=lyricsScanUpdates.get(key)??[];list.push({before:scan.before,after:scan.after,sequence:item.publicationSequence});lyricsScanUpdates.set(key,list);
+  }
+  const verifyScanFileMatch=(file:{jobId:string;value:{libraryRootId:string;relative:string}},initial:unknown):boolean=>{
+    let current=initial;const updates:{before:string;after:string;sequence:number}[]=[];
+    if(hasSourceFacts){
+      for(const event of source.events){if(event.kind!=='facts'||event.fact.scanJobId!==file.jobId||event.fact.scanBefore===null)continue;const before=parse(event.fact.scanBefore,isScanFileState);if(before.libraryRootId!==file.value.libraryRootId||before.relative!==file.value.relative)continue;const ordinal=Number(stmt('SELECT rowid n FROM local_catalog_ledger WHERE command_id=?').get(event.eventId)?.n);if(ordinal<sequence)updates.push({before:event.fact.scanBefore,after:event.fact.scanAfter,sequence:ordinal});}
+    }
+    const lUpdates=lyricsScanUpdates.get(`${file.jobId}\0${file.value.libraryRootId}\0${file.value.relative}`);
+    if(lUpdates)updates.push(...lUpdates);
+    if(updates.length>1)updates.sort((x,y)=>x.sequence-y.sequence);
+    for(const update of updates){if(!same(parse(update.before,isScanFileState),current))return corrupt();current=parse(update.after,isScanFileState);}
+    return same(current,file.value);
+  };
+  const checkBatchResultForFile=(resultRaw:unknown,file:{jobId:string;value:any}):boolean=>{
+    if(typeof resultRaw!=='string'||Buffer.byteLength(resultRaw)>32*1024*1024)return corrupt();
+    const batch:unknown=JSON.parse(resultRaw);if(!isScanCommittedBatch(batch))return corrupt();
+    const initial=batch.files.find(f=>f.relative===file.value.relative&&f.libraryRootId===file.value.libraryRootId);
+    if(!initial)return false;
+    return verifyScanFileMatch(file,initial);
+  };
+  const pendingFallbackByJob=new Map<string,{file:any;key:string;found:boolean}[]>();
+  const batchByIdStmt=stmt("SELECT result FROM local_scan_batches WHERE id=? AND job_id=? AND phase='committed'");
+  const fileStateBatchStmt=stmt('SELECT batch_id FROM local_scan_file_state WHERE library_root_id=? AND relative=? AND job_id=?');
   for(const album of original.albums){
     const resolved=album.resolved, group=resolved.group, accepted=resolved.capture.members.filter(m=>m.trackId!==null);
     const actual=actualGroups.get(group.summary.id)??new Set<string>();
@@ -1172,25 +1327,74 @@ function verifyLibraryManagementHistory(db:DatabaseSync,value:LocalLibraryManage
     for(const member of group.members){
       const fact=member.fact,track=latest.get(`local_catalog_tracks:${fact.summary.track.id}`),asset=latest.get(`local_catalog_assets:${fact.summary.asset.id}`),location=locations.get(fact.summary.asset.id);
       if(!same(track,fact.summary.track)||!same(asset,fact.summary.asset)||location?.relative!==fact.relative)return corrupt();
-      const view=libraryManagementMetadataAt(db,fact.summary.track.id,latest,source,sequence,history),capture=accepted.find(m=>m.trackId===fact.summary.track.id)!;
+      const view=libraryManagementMetadataAt(db,fact.summary.track.id,latest,source,sequence,history,prepare),capture=accepted.find(m=>m.trackId===fact.summary.track.id)!;
       if(!same(view.raw,fact.rawMetadata)||!same(view.effective,fact.summary.metadata)||localLibraryManagementDigest(view)!==capture.metadataRevision)return corrupt();
       const origin=resolved.provenance.find(p=>p.trackId===fact.summary.track.id)!;
       if(view.override===null?origin.override!==null:origin.override===null||origin.override.revision!==view.override.revision||!same(origin.override.fields,view.override.fields))return corrupt();
-      if(origin.override){const row=db.prepare("SELECT rowid n,* FROM local_catalog_ledger WHERE command_id=?").get(origin.override.commandId);
+      if(origin.override){const row=stmt("SELECT rowid n,* FROM local_catalog_ledger WHERE command_id=?").get(origin.override.commandId);
         if(!row||Number(row.n)>=sequence||row.operation!=='override-metadata'||!same(parse(row.result,dto.isLocalMetadataOverride),view.override))return corrupt();}
       capturedTrackIds.add(fact.summary.track.id);
     }
-    for(const cue of resolved.directoryFacts.cues){const row=db.prepare('SELECT data FROM local_cue_sources WHERE id=?').get(cue.id);if(!row||!same(readLocalAlbumCueSnapshot(row.data),cue))return corrupt();}
+    for(const cue of resolved.directoryFacts.cues){const row=stmt('SELECT data FROM local_cue_sources WHERE id=?').get(cue.id);if(!row||!same(readLocalAlbumCueSnapshot(row.data),cue))return corrupt();}
     for(const file of resolved.directoryFacts.files){
-      const batches=db.prepare("SELECT result FROM local_scan_batches WHERE job_id=? AND phase='committed' ORDER BY rowid DESC").iterate(file.jobId);let found=false;
-      for(const row of batches){if(typeof row.result!=='string'||Buffer.byteLength(row.result)>32*1024*1024)return corrupt();const batch:unknown=JSON.parse(row.result);if(!isScanCommittedBatch(batch))return corrupt();const initial=batch.files.find(f=>f.relative===file.value.relative&&f.libraryRootId===file.value.libraryRootId);if(!initial)continue;
-        let current=initial;const updates:{before:string;after:string;sequence:number}[]=[];
-        for(const event of source.events){if(event.kind!=='facts'||event.fact.scanJobId!==file.jobId||event.fact.scanBefore===null)continue;const before=parse(event.fact.scanBefore,isScanFileState);if(before.libraryRootId!==file.value.libraryRootId||before.relative!==file.value.relative)continue;const ordinal=Number(db.prepare('SELECT rowid n FROM local_catalog_ledger WHERE command_id=?').get(event.eventId)?.n);if(ordinal<sequence)updates.push({before:event.fact.scanBefore,after:event.fact.scanAfter,sequence:ordinal});}
-        for(const p of a.lyricsPhysical.values())for(const item of p.records.values()){const scan=item.publication?.scan;if(scan&&scan.jobId===file.jobId&&scan.rootId===file.value.libraryRootId&&scan.relative===file.value.relative&&item.publicationSequence!==null&&item.publicationSequence<sequence)updates.push({before:scan.before,after:scan.after,sequence:item.publicationSequence});}
-        for(const update of updates.sort((x,y)=>x.sequence-y.sequence)){if(!same(parse(update.before,isScanFileState),current))return corrupt();current=parse(update.after,isScanFileState);}
-        if(same(current,file.value)){found=true;break;}
+      const stateRow=fileStateBatchStmt.get(file.value.libraryRootId,file.value.relative,file.jobId);
+      if(stateRow&&typeof stateRow.batch_id==='string'){
+        const bRow=batchByIdStmt.get(stateRow.batch_id,file.jobId);
+        if(bRow&&checkBatchResultForFile(bRow.result,file))continue;
       }
-      if(!found)return corrupt();
+      const list=pendingFallbackByJob.get(file.jobId)??[];
+      list.push({file,key:`${file.value.libraryRootId}\0${file.value.relative}`,found:false});
+      pendingFallbackByJob.set(file.jobId,list);
+    }
+  }
+  for(const [jobId,targets] of pendingFallbackByJob){
+    let indexed=scanBatchCache?.get(jobId);
+    if(scanBatchCache&&indexed===undefined){
+      // 单次冷核内对该历史 job 至多扫批一次，按有界上限索引 (rootId,relative)->batchIds(倒序)；超上限回退逐批扫描。
+      const map=new Map<string,string[]>();let entries=0,overflow=false;
+      for(const row of stmt("SELECT id,result FROM local_scan_batches WHERE job_id=? AND phase='committed' ORDER BY rowid DESC").iterate(jobId)){
+        if(typeof row.id!=='string'||typeof row.result!=='string'||Buffer.byteLength(row.result)>32*1024*1024)return corrupt();
+        const batch:unknown=JSON.parse(row.result);if(!isScanCommittedBatch(batch))return corrupt();
+        for(const f of batch.files){
+          const k=`${f.libraryRootId}\0${f.relative}`;
+          let ids=map.get(k);
+          if(!ids){ids=[];map.set(k,ids);}
+          ids.push(row.id);
+          if(++entries>250_000){overflow=true;break;}
+        }
+        if(overflow)break;
+      }
+      indexed=overflow?null:map;
+      scanBatchCache.set(jobId,indexed);
+    }
+    if(indexed){
+      for(const target of targets){
+        const batchIds=indexed.get(target.key);if(!batchIds)return corrupt();
+        let matched=false;
+        for(const batchId of batchIds){
+          const bRow=batchByIdStmt.get(batchId,jobId);
+          if(bRow&&checkBatchResultForFile(bRow.result,target.file)){matched=true;break;}
+        }
+        if(!matched)return corrupt();
+      }
+    } else {
+      const unresolvedByKey=new Map<string,typeof targets>();
+      for(const target of targets){const arr=unresolvedByKey.get(target.key)??[];arr.push(target);unresolvedByKey.set(target.key,arr);}
+      let remaining=targets.length;
+      for(const row of stmt("SELECT result FROM local_scan_batches WHERE job_id=? AND phase='committed' ORDER BY rowid DESC").iterate(jobId)){
+        if(typeof row.result!=='string'||Buffer.byteLength(row.result)>32*1024*1024)return corrupt();
+        const batch:unknown=JSON.parse(row.result);if(!isScanCommittedBatch(batch))return corrupt();
+        for(const initial of batch.files){
+          const matchedTargets=unresolvedByKey.get(`${initial.libraryRootId}\0${initial.relative}`);
+          if(!matchedTargets)continue;
+          for(const target of matchedTargets){
+            if(target.found)continue;
+            if(verifyScanFileMatch(target.file,initial)){target.found=true;remaining--;}
+          }
+        }
+        if(remaining===0)break;
+      }
+      if(remaining>0)return corrupt();
     }
   }
   if(original.mode==='library'){

@@ -53,15 +53,28 @@ const keys = (v: Record<string, unknown>, required: readonly string[], optional:
   required.every(k => Object.hasOwn(v, k)) && Object.keys(v).every(k => required.includes(k) || optional.includes(k));
 const unsigned64 = 18_446_744_073_709_551_615n;
 export function isLocalExactInteger(v: unknown): v is string {
-  return typeof v === 'string' && /^(0|[1-9][0-9]*)$/u.test(v) && v.length <= 20 && BigInt(v) <= unsigned64;
+  if (typeof v !== 'string' || v.length === 0 || v.length > 20) return false;
+  const first = v.charCodeAt(0);
+  if (first === 48) return v.length === 1;
+  if (first < 49 || first > 57) return false;
+  for (let i = 1; i < v.length; i++) {
+    const c = v.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return v.length < 20 || BigInt(v) <= unsigned64;
 }
 export function isLocalCatalogRevision(v: unknown): v is LocalCatalogRevision { return isLocalExactInteger(v) && v !== '0'; }
 export function isLocalCatalogText(v: unknown, allowEmpty = false): v is string {
-  return typeof v === 'string' && v.length <= 512 && (allowEmpty || v.trim().length > 0)
-    && !/[\u0000-\u001f\u007f]/u.test(v)
-    // URI 必含字面分隔符；凭据独立检查，两个分支都保留原 Unicode 忽略大小写规则。
-    && !/(?:bearer|cookie|token|session[_-]?(?:id|handle))\s*[:=]/iu.test(v)
-    && (!v.includes('://') || !/[a-z][a-z0-9+.-]*:\/\//iu.test(v));
+  if (typeof v !== 'string' || v.length > 512) return false;
+  if (!allowEmpty && v.trim().length === 0) return false;
+  for (let i = 0; i < v.length; i++) {
+    const c = v.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return false;
+  }
+  // URI 必含字面分隔符；凭据必含 ':' 或 '='，两个分支都保留原 Unicode 忽略大小写规则。
+  if ((v.includes(':') || v.includes('=')) && /(?:bearer|cookie|token|session[_-]?(?:id|handle))\s*[:=]/iu.test(v)) return false;
+  if (v.includes('://') && /[a-z][a-z0-9+.-]*:\/\//iu.test(v)) return false;
+  return true;
 }
 export function isLibraryRootRole(v: unknown): v is LibraryRootRole { return v === 'library' || v === 'recording-reference'; }
 export function isLibraryRoot(v: unknown): v is LibraryRoot {
@@ -94,14 +107,28 @@ export function isAlbumEditionTrack(v: unknown): v is AlbumEditionTrack {
     && isCollectionId(v.id) && isCollectionId(v.editionId) && isCollectionId(v.trackId) && ordinal(v.disc)
     && ordinal(v.trackNumber) && ordinal(v.sequence) && isLocalCatalogRevision(v.revision) && typeof v.active === 'boolean';
 }
+const metadataTextFieldSet = new Set<string>(LOCAL_METADATA_TEXT_FIELDS);
+const metadataArtistFieldSet = new Set<string>(LOCAL_METADATA_ARTIST_FIELDS);
 export function isLocalMetadata(v: unknown): v is LocalMetadata {
-  return record(v) && keys(v, [], [...LOCAL_METADATA_TEXT_FIELDS, ...LOCAL_METADATA_ARTIST_FIELDS])
-    && Reflect.ownKeys(v).every(key => typeof key === 'string' && Object.getOwnPropertyDescriptor(v, key)?.enumerable === true
-      && Object.hasOwn(Object.getOwnPropertyDescriptor(v, key)!, 'value'))
-    && LOCAL_METADATA_TEXT_FIELDS.every(key => !Object.hasOwn(v, key) || isLocalCatalogText(v[key], true))
-    && LOCAL_METADATA_ARTIST_FIELDS.every(key => !Object.hasOwn(v, key) || libraryArray(v[key], 64)
-      && (v[key] as unknown[]).every(value => isLocalCatalogText(value))
-      && new Set(v[key] as string[]).size === (v[key] as string[]).length);
+  if (!record(v)) return false;
+  const own = Reflect.ownKeys(v);
+  for (let i = 0; i < own.length; i++) {
+    const key = own[i]!;
+    if (typeof key !== 'string') return false;
+    const isText = metadataTextFieldSet.has(key);
+    if (!isText && !metadataArtistFieldSet.has(key)) return false;
+    const desc = Object.getOwnPropertyDescriptor(v, key);
+    if (!desc || desc.enumerable !== true || !Object.hasOwn(desc, 'value')) return false;
+    if (isText) {
+      if (!isLocalCatalogText(desc.value, true)) return false;
+    } else {
+      const arr = desc.value;
+      if (!libraryArray(arr, 64)) return false;
+      for (let j = 0; j < arr.length; j++) if (!isLocalCatalogText(arr[j])) return false;
+      if (arr.length > 1 && new Set(arr as string[]).size !== arr.length) return false;
+    }
+  }
+  return true;
 }
 export function isLocalMetadataObservation(v: unknown): v is LocalMetadataObservation {
   return record(v) && keys(v, ['id', 'trackId', 'revision', 'source', 'parserVersion', 'fields']) && isCollectionId(v.id)
@@ -167,10 +194,15 @@ export interface LocalLibraryTrackDetail {
 }
 const libraryClosed = (v: Record<string, unknown>, names: readonly string[]): boolean => Reflect.ownKeys(v).length === names.length
   && names.every(k => Object.prototype.propertyIsEnumerable.call(v, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(v, k)!, 'value'));
-const libraryArray = (v: unknown, max: number): v is unknown[] => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype
-  && v.length <= max && Reflect.ownKeys(v).length === v.length + 1 && Reflect.ownKeys(v).every(k => k === 'length'
-    || typeof k === 'string' && /^(0|[1-9][0-9]*)$/u.test(k) && Number(k) < v.length
-      && Object.prototype.propertyIsEnumerable.call(v, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(v, k)!, 'value'));
+const libraryArray = (v: unknown, max: number): v is unknown[] => {
+  if (!Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length > max) return false;
+  if (Reflect.ownKeys(v).length !== v.length + 1) return false;
+  for (let i = 0; i < v.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(v, i);
+    if (!desc || desc.enumerable !== true || !Object.hasOwn(desc, 'value')) return false;
+  }
+  return true;
+};
 const libraryMetadata = (v: unknown): v is LocalMetadata => record(v) && Reflect.ownKeys(v).every(k => typeof k === 'string'
   && [...LOCAL_METADATA_TEXT_FIELDS, ...LOCAL_METADATA_ARTIST_FIELDS].includes(k as typeof LOCAL_METADATA_TEXT_FIELDS[number]) && Object.prototype.propertyIsEnumerable.call(v, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(v, k)!, 'value')) && isLocalMetadata(v);
 const libraryIdentity = (v: Record<string, unknown>): boolean => record(v.track) && libraryClosed(v.track, ['id', 'assetId', 'selectionRevision', 'segment'])

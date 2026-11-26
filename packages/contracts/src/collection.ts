@@ -139,7 +139,19 @@ const record = (v: unknown): v is Record<string, unknown> => typeof v === 'objec
 const keys = (v: Record<string, unknown>, allowed: readonly string[]): boolean => Object.keys(v).every(k => allowed.includes(k));
 const integer = (v: unknown, min = 0, max = 1_000_000): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
 const text = (v: unknown, empty = false): v is string => typeof v === 'string' && v.length <= 120 && (empty || v.trim().length > 0) && !/[\u0000-\u001f\u007f]/u.test(v);
-export const isCollectionId = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(v);
+const isLowerHex = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+export const isCollectionId = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length !== 36) return false;
+  if (v.charCodeAt(8) !== 45 || v.charCodeAt(13) !== 45 || v.charCodeAt(18) !== 45 || v.charCodeAt(23) !== 45) return false;
+  if (v.charCodeAt(14) !== 52) return false; // '4'
+  const v19 = v.charCodeAt(19);
+  if (v19 !== 56 && v19 !== 57 && v19 !== 97 && v19 !== 98) return false; // [89ab]
+  for (let i = 0; i < 36; i++) {
+    if (i === 8 || i === 13 || i === 14 || i === 18 || i === 19 || i === 23) continue;
+    if (!isLowerHex(v.charCodeAt(i))) return false;
+  }
+  return true;
+};
 export const isPhysicalId = (v: unknown): v is string => typeof v === 'string' && /^MB-[CD]-\d{5,9}$/u.test(v);
 const length = (v: unknown): v is number | null => v === null || integer(v, 1, 360);
 const policy = (v: unknown): v is CollectorPolicy => ['normal', 'prefer-opened', 'preserve-sealed', 'collector'].includes(String(v));

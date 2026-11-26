@@ -16,8 +16,9 @@ const record = (v: unknown): v is Record<string, unknown> => {
   const prototype = Object.getPrototypeOf(v); return prototype === Object.prototype || prototype === null;
 };
 const closed = (v: Record<string, unknown>, names: readonly string[]): boolean => {
-  const actual = Reflect.ownKeys(v); return actual.length === names.length && actual.every(k => typeof k === 'string'
-    && names.includes(k) && Object.prototype.propertyIsEnumerable.call(v, k)) && names.every(k => Object.hasOwn(v, k));
+  if (Reflect.ownKeys(v).length !== names.length) return false;
+  for (let i = 0; i < names.length; i++) if (!Object.prototype.propertyIsEnumerable.call(v, names[i]!)) return false;
+  return true;
 };
 export function isLocalScanStartRequest(v: unknown): v is LocalScanStartRequest {
   return record(v) && closed(v, ['commandId', 'libraryRootId', 'expectedRootRevision'])
@@ -73,12 +74,33 @@ export type LocalScanCommand = typeof LOCAL_SCAN_COMMANDS[number];
 export type LocalScanInternalCommand = 'localScan.prepareBatch' | 'localScan.commitBatch';
 export const isLocalScanCommand = (v: unknown): v is LocalScanCommand => typeof v === 'string' && (LOCAL_SCAN_COMMANDS as readonly string[]).includes(v);
 export const isLocalScanInternalCommand = (v: unknown): v is LocalScanInternalCommand => v === 'localScan.prepareBatch' || v === 'localScan.commitBatch';
-const scanArray = (v: unknown, maximum: number): v is unknown[] => Array.isArray(v) && Object.getPrototypeOf(v) === Array.prototype
-  && v.length <= maximum && Reflect.ownKeys(v).length === v.length + 1 && Reflect.ownKeys(v).every(k => k === 'length'
-    || typeof k === 'string' && /^(0|[1-9][0-9]*)$/u.test(k) && Number(k) < v.length && Object.prototype.propertyIsEnumerable.call(v,k));
-const scanText = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(v);
-const scanRelative = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 4096
-  && !/[\u0000-\u001f\u007f\\:]/u.test(v) && !v.startsWith('/') && v.split('/').every(p => p !== '' && p !== '.' && p !== '..');
+const scanArray = (v: unknown, maximum: number): v is unknown[] => {
+  if (!Array.isArray(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length > maximum) return false;
+  if (Reflect.ownKeys(v).length !== v.length + 1) return false;
+  for (let i = 0; i < v.length; i++) if (!Object.prototype.propertyIsEnumerable.call(v, i)) return false;
+  return true;
+};
+const scanText = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 512) return false;
+  for (let i = 0; i < v.length; i++) { const c = v.charCodeAt(i); if (c <= 0x1f || c === 0x7f) return false; }
+  return true;
+};
+const scanRelative = (v: unknown): v is string => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 4096) return false;
+  if (v.charCodeAt(0) === 47 || v.charCodeAt(v.length - 1) === 47) return false;
+  let segStart = 0;
+  for (let i = 0; i <= v.length; i++) {
+    const c = i < v.length ? v.charCodeAt(i) : 47;
+    if (c === 47) {
+      const len = i - segStart;
+      if (len === 0 || (len === 1 && v.charCodeAt(segStart) === 46) || (len === 2 && v.charCodeAt(segStart) === 46 && v.charCodeAt(segStart + 1) === 46)) return false;
+      segStart = i + 1;
+    } else if (c <= 0x1f || c === 0x7f || c === 92 || c === 58) {
+      return false;
+    }
+  }
+  return true;
+};
 const nonnegative = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 function scanFacts(v: unknown): boolean {
   if (!record(v) || !closed(v,['technical','coverEvidence','readEvidence']) || !record(v.technical)
@@ -110,8 +132,7 @@ function scanItem(v: unknown): boolean {
     || !(v.readFacts === null || scanFacts(v.readFacts))) return false;
   if (v.outcome === 'rejected') return !v.reused && v.fields === null && scanText(v.failureCode);
   return v.outcome === 'accepted' && v.failureCode === null && record(v.fields)
-    && Reflect.ownKeys(v.fields).every(k => typeof k === 'string' && ['title','artist','album','year','disc','track','albumArtist','artists','albumArtists'].includes(k) && Object.prototype.propertyIsEnumerable.call(v.fields,k))
-    && isLocalMetadata(v.fields) && (v.reused ? Object.keys(v.fields).length === 0 && v.readFacts === null : scanFacts(v.readFacts));
+    && isLocalMetadata(v.fields) && (v.reused ? Object.keys(v.fields).length === 0 && v.readFacts === null : v.readFacts !== null);
 }
 /** CUE仅保留声明与owner快照，不是精确asset segment或播放许可。 */
 export interface LocalCueAssetReference { assetId:string; libraryRootId:string; sourceRootId:string; rootRevision:string; fileRevision:string; locationRevision:string; relative:string; signature:string }
