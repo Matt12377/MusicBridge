@@ -46,3 +46,5 @@ apps/desktop/native/media-worker/
 
 # 独立 Git 工作树在主工作区下登记，不作为普通源码提交。
 /worktree/
+/local-materials/
+apps/desktop/test-results/
