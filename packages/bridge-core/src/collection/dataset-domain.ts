@@ -487,9 +487,15 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     if(process.platform==='darwin'){
       if(!directoryStructureBundle)return {choiceId:entry.binding.choiceId,label:entry.root.label,suggestedRole:'catalog',
         evidence:['已核验原Main选择对象及实际Owner目录FD。','当前未安装同代FD结构后端；请手动确认四种目录角色，本次未作结构推断。']};
+      const probeDeadlineAtMs=Math.min(context.deadlineAtMs-350,performance.now()+1200);
+      if(probeDeadlineAtMs<=performance.now()+50){
+        current();await rootCurrent();current();
+        return {choiceId:entry.binding.choiceId,label:entry.root.label,suggestedRole:'catalog',
+          evidence:['已核验原Main选择对象及实际Owner目录FD。','目录结构探测剩余时间不足，未形成结构建议，请手动确认角色。']};
+      }
       try{
         const probe=await probeLibraryDirectoryStructure(directoryStructureBundle,{root:entry.fd,signal:context.signal,
-          deadlineAtMs:context.deadlineAtMs,assertCurrent:rootCurrent});
+          deadlineAtMs:probeDeadlineAtMs,assertCurrent:rootCurrent});
         current();await rootCurrent();current();
         const root=probe.facts.directories[0]!,children=probe.facts.directories.filter(row=>row.relative!==''&&!row.relative.includes('/')&&!row.relative.startsWith('.'));
         const audio=(row:typeof root)=>row.entries.some(item=>!item.name.startsWith('.')&&item.kind==='file'&&accepts(item.name));
@@ -513,6 +519,13 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
             await traceLibraryImport('owner.role-budget-check',entry.binding.choiceId,async()=>{current();await rootCurrent();current();});
             return {choiceId:entry.binding.choiceId,label:entry.root.label,suggestedRole:'catalog',
               evidence:['已核验原Main选择对象及实际Owner目录FD。','达到有限条目/子目录预算，未形成结构建议，请手动确认角色。']};
+          }
+          if(error.physicalClosed&&raw&&raw.exitCode===null&&raw.signal==='SIGKILL'&&raw.pidClosed&&raw.overflow===null
+            &&!context.signal.aborted&&performance.now()<context.deadlineAtMs){
+            logLibraryOperation('library','import.owner.role-budget','hit',{id:entry.binding.choiceId,code:'PROBE_TIMEOUT_CLOSED'});
+            await traceLibraryImport('owner.role-budget-check',entry.binding.choiceId,async()=>{current();await rootCurrent();current();});
+            return {choiceId:entry.binding.choiceId,label:entry.root.label,suggestedRole:'catalog',
+              evidence:['已核验原Main选择对象及实际Owner目录FD。','目录结构探测超时，未形成结构建议，请手动确认角色。']};
           }
         }
         throw error;
@@ -989,9 +1002,19 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
           const ownerContext=managementContexts.get(context);
           if(!ownerContext)throw new DatasetWorkbenchWireError('NOT_READY');
           assertWorkbench(ownerContext);
-          const approved=await revalidateDirectory(request.choiceId,entry.binding.revision,ui,ownerContext.signal,ownerContext.deadlineAtMs);
-          assertWorkbench();const {id:_choiceId,...capability}=approved,source=collection.sources.authorize(request.commandId,capability);
-          const registered=collection.localCatalog.registerRoot({commandId:request.commandId,sourceRootId:source.id,role:'library'});
+          let registered:workbenchDto.LibraryRoot;
+          try{
+            const approved=await revalidateDirectory(request.choiceId,entry.binding.revision,ui,ownerContext.signal,ownerContext.deadlineAtMs);
+            assertWorkbench();const {id:_choiceId,...capability}=approved,source=collection.sources.authorize(request.commandId,capability);
+            registered=collection.localCatalog.registerRoot({commandId:request.commandId,sourceRootId:source.id,role:'library'});
+          }catch(error){
+            const conflict=error instanceof CollectionError&&error.code==='INVENTORY_CONFLICT';
+            if((conflict||error instanceof LocalWorkbenchPlanError)&&!collection.localCatalog.receipt(request.commandId)){
+              await consumeLibraryDirectory(request.choiceId);
+              throw conflict?new LocalWorkbenchPlanError('CHANGED',error.message):error;
+            }
+            throw error;
+          }
           await consumeLibraryDirectory(request.choiceId);return registered;
         },
         async readOriginal(commandId){

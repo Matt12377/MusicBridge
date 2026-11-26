@@ -157,17 +157,34 @@ test('添加反馈：确认中持续显示，未知回执在成功read后仍保�
   assert.doesNotMatch(model.addFeedback.value?.message ?? '', /扫描完成|扫描成功/u)
 })
 
-test('添加反馈：明确失败不冒充未知或已添加，后续成功read不擦除失败回执', async t => {
-  const f = fixture(async (command, payload) => command === 'library.read' ? state
-    : command === 'library.import.prepare' ? { choiceId: 'failed-choice', label: '合成目录', suggestedRole: 'album', evidence: [] }
-      : { commandId: (payload as { commandId: string }).commandId, kind: command, state: 'failed', libraryIds: [], message: '合成明确失败' })
-  const model = useLocalWorkbenchLibrary({ api: f.api, makeCommandId: () => 'failed-import-command' }); t.after(model.dispose)
+test('添加反馈：明确失败不冒充未知或已添加，释放原选择解除锁定且后续成功read不擦除失败回执', async t => {
+  let step = 0, removed = false
+  const f = fixture(async (command, payload) => {
+    if (command === 'library.read') return { ...state, libraries: removed ? state.libraries.slice(1) : state.libraries }
+    if (command === 'library.import.prepare') return { choiceId: ++step === 1 ? 'failed-choice' : 'next-choice', label: '合成目录', suggestedRole: 'album', evidence: [] }
+    if (command === 'library.import.confirm') {
+      const req = payload as LocalLibraryManagementPayloads['library.import.confirm']
+      if (req.choiceId === 'failed-choice') return { commandId: req.commandId, kind: command, state: 'failed', libraryIds: [], message: '本地目录引用重叠，请显式重关联现有目录。' }
+      return { commandId: req.commandId, kind: command, state: 'succeeded', libraryIds: ['library-c'], message: null }
+    }
+    if (command === 'library.remove') { removed = true; return { commandId: (payload as { commandId: string }).commandId, kind: command, state: 'succeeded', libraryIds: ['library-a'], message: null } }
+    throw new Error('意外命令: ' + command)
+  })
+  let ids = 0
+  const model = useLocalWorkbenchLibrary({ api: f.api, makeCommandId: () => `failed-import-command-${++ids}` }); t.after(model.dispose)
   await model.read(); assert.equal(await model.addMusicLibrary(), false)
   assert.equal(model.addFeedback.value?.phase, 'failed')
-  assert.equal(model.addFeedback.value?.commandId, 'failed-import-command')
+  assert.equal(model.addFeedback.value?.commandId, 'failed-import-command-1')
+  assert.match(model.addFeedback.value?.message ?? '', /本地目录引用重叠/u)
   const failed = model.addFeedback.value
   await model.read(); assert.equal(model.addFeedback.value, failed)
-  assert.equal(model.importChoice.value?.choiceId, 'failed-choice')
+  assert.equal(model.importChoice.value, null)
+  assert.equal(model.pending.value, false)
+  assert.equal(model.selectionLocked.value, false)
+  model.selectLibrary('library-a', true)
+  assert.deepEqual(model.selectedLibraryIds.value, ['library-a'])
+  assert.equal(await model.remove(), true)
+  assert.equal(await model.addMusicLibrary(), true)
 })
 test('首次添加后设置整理选择真实新根，用户随后主动清空的选择不会被普通刷新恢复', async t => {
   let imported = false

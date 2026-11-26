@@ -2139,3 +2139,39 @@ test('008绑定结算：恢复提交中读取投影再失败，原事实和缓�
   assert.equal(catalog.privateLibraryManagementRead(x.identity, 'binding', x.subject.id)!.rootRelinkProof?.commandId, x.commandId)
   assert.equal(catalog.privateLibraryManagementOrganizations(x.identity).length, 1)
 })
+
+test('监听启动失败后移除库仍释放已持FD并清理失败条目，不永久阻断移除', async t => {
+  const bundleRoot = process.env.MB_V39_WATCH_BUNDLE
+  if (!bundleRoot) { t.skip('未提供已签名 watch bundle'); return }
+  const { constants } = await import('node:fs')
+  const { open } = await import('node:fs/promises')
+  const { loadLibraryWatchBundle, createLibraryWatchRegistry } = await import('../src/library/fsevents-library-monitor.js')
+  const manifest = await readFile(path.join(bundleRoot, 'manifest.json'))
+  const bundle = await loadLibraryWatchBundle(bundleRoot, createHash('sha256').update(manifest).digest('hex'))
+  const temp = process.env.TMPDIR ?? '/tmp'
+  const dir = await mkdtemp(path.join(temp, 'watch-fail-remove-'))
+  t.after(async () => { await import('node:fs/promises').then(fs => fs.rm(dir, { recursive: true, force: true })) })
+  const offlineId = randomUUID(), badLeaseId = randomUUID()
+  let heldFd: import('node:fs/promises').FileHandle | undefined
+  const registry = createLibraryWatchRegistry({
+    bundle,
+    async acquireRoot(rootId) {
+      if (rootId === offlineId) throw new Error('离线目录不可打开')
+      const fd = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      heldFd = fd
+      return { root: fd, generation: 'gen-1', assertCurrent() { throw new Error('合成目录在启动前失效') }, async release() { await fd.close() } }
+    },
+    async invalidate() {},
+  })
+  t.after(() => registry.close().catch(() => {}))
+  await assert.rejects(registry.enable(offlineId))
+  assert.equal(registry.inspect(offlineId).failed, true)
+  await registry.remove(offlineId)
+  assert.deepEqual(registry.inspect(offlineId), { rootId: offlineId, status: 'disabled', generation: null, watching: false, leaseRetained: false, failed: false, exited: false })
+
+  await assert.rejects(registry.enable(badLeaseId))
+  assert.ok(heldFd)
+  await registry.remove(badLeaseId)
+  await assert.rejects(heldFd.stat(), { code: 'EBADF' })
+  assert.deepEqual(registry.inspect(badLeaseId), { rootId: badLeaseId, status: 'disabled', generation: null, watching: false, leaseRetained: false, failed: false, exited: false })
+})

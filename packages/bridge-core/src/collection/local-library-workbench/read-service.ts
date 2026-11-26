@@ -901,9 +901,14 @@ export function createLocalLibraryManagementRuntime(options:LocalLibraryManageme
         name:old?.record.name??(await views(context)).find(v=>v.root.id===root!.id)?.label??'本地库',active:true,watchEnabled:old?.record.watchEnabled??false,operationId:next.key}
       check(context);if(!same(catalog.root(root.id),root)||!catalog.privateLibraryManagementRootAvailable(root.id))return changed()
       catalog.privateLibraryManagementCompareAndSwap(identity,[{record:binding,expectedRevision:old?.record.revision??null},{record:next,expectedRevision:operation.revision}]);check(context);return next.receipt
-    }catch{
+    }catch(error){
       const actual=operationRecord(original.request.commandId)!.record
       if(actual.receipt.state==='succeeded')return actual.receipt
+      if(!previous&&root===undefined&&error instanceof LocalWorkbenchPlanError&&actual.receipt.state==='running'){
+        const message=typeof error.message==='string'&&dto.isLocalWorkbenchText(error.message,false,1024)?error.message:'目录添加未完成。'
+        const next={...structuredClone(actual),revision:actual.revision+1,receipt:{...actual.receipt,state:'failed' as const,message}}
+        write(next,actual.revision);return next.receipt
+      }
       if(actual.receipt.state!=='unknown'){const next={...structuredClone(actual),revision:actual.revision+1,receipt:{...actual.receipt,state:'unknown' as const}};write(next,actual.revision);return next.receipt}
       return actual.receipt
     }

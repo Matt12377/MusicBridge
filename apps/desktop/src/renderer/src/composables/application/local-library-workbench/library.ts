@@ -91,7 +91,7 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
       succeeded: ['added', 'ADD_REGISTERED', `已登记“${label}”。正在读取真实扫描进度，专辑会随扫描结果更新。`, 'complete'],
       running: ['unconfirmed', 'ADD_CONFIRM_RUNNING', '目录添加仍在处理中；原请求已保留，请查询原添加结果。扫描状态尚待确认。', 'progress'],
       unknown: ['unconfirmed', 'ADD_CONFIRM_UNKNOWN', '目录添加结果尚未确认；原请求已保留，请查询原添加结果，不要重复添加。', 'error'],
-      failed: ['failed', 'ADD_CONFIRM_FAILED', '目录添加未完成。原选择与操作回执已保留，请核对原添加结果。', 'error'],
+      failed: ['failed', 'ADD_CONFIRM_FAILED', value.message ? `目录添加未完成：${value.message}` : '目录添加未完成。请核对原添加结果后重新选择文件夹。', 'error'],
       partial: ['failed', 'ADD_CONFIRM_PARTIAL', '目录仅部分添加。请核对原添加结果与各音乐库的真实扫描状态。', 'error'],
       cancelled: ['cancelled', 'ADD_CONFIRM_CANCELLED', '本次目录添加已取消，请核对下方已有音乐库与扫描记录。', 'cancelled'],
     } as const
@@ -338,8 +338,9 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
     operations.value = [...operations.value, { commandId: payload.commandId, kind: command, state: 'unknown', libraryIds: 'libraryIds' in original.payload ? [...original.payload.libraryIds] : 'libraryId' in original.payload ? [original.payload.libraryId] : [], message: null }]
     try { const result = await request(command, payload); if (!disposed) acceptOperation(result, payload.commandId) }
     catch { if (!disposed) { fail(); if (command === 'library.remove') removalFeedback('unconfirmed', 'REMOVE_REQUEST_UNCONFIRMED', '移除结果尚未确认；原请求已保留，请查询原移除结果，不要重复提交。') } } finally { writing.value = false }
-    const passed = operations.value.find(v => v.commandId === payload.commandId)?.state === 'succeeded'
-    if (passed && command === 'library.import.confirm') importChoice.value = null
+    const finalState = operations.value.find(v => v.commandId === payload.commandId)?.state
+    const passed = finalState === 'succeeded'
+    if (command === 'library.import.confirm' && (finalState === 'succeeded' || finalState === 'failed' || finalState === 'cancelled')) importChoice.value = null
     if (passed) await read()
     return passed
   }
@@ -353,7 +354,13 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
     writing.value = true
     try {
       const value = await request('library.operation.read', { commandId })
-      if (!disposed && value) acceptOperation(value, commandId)
+      if (!disposed && value) {
+        acceptOperation(value, commandId)
+        if (value.kind === 'library.import.confirm' && (value.state === 'succeeded' || value.state === 'failed' || value.state === 'cancelled')) {
+          const original = originals.value.find(entry => entry.payload.commandId === commandId)
+          if (original?.command === 'library.import.confirm' && importChoice.value?.choiceId === original.payload.choiceId) importChoice.value = null
+        }
+      }
       else if (!disposed && commandId === removeContext?.commandId && removeFeedback.value?.phase !== 'removed') removalFeedback('unconfirmed', 'REMOVE_QUERY_MISSING', '原移除结果尚未确认；原请求已保留，请稍后查询，不要重复提交。')
     } catch { if (!disposed) { fail(); if (commandId === removeContext?.commandId && removeFeedback.value?.phase !== 'removed') removalFeedback('unconfirmed', 'REMOVE_QUERY_UNCONFIRMED', '原移除结果暂时无法读取；原请求已保留，请稍后查询，不要重复提交。') } } finally { writing.value = false }
     if (!locked.value) await read()

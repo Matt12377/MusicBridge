@@ -1229,3 +1229,23 @@ test('管理历史观测：相同track/asset观察不能借实际另一个Root�
   try{captureHistoryInsert(db,forged)}finally{db.close()}
   captureHistoryColdRejected(f)
 })
+
+test('导入确认前明确冲突落failed不落unknown，移除旧库后可立即重新添加',async t=>{
+  const f=await runtime426(t);await f.runtime.close()
+  const imports:NonNullable<LocalLibraryManagementRuntimeOptions['imports']>={
+    async prepare(){return {choiceId:'overlap-choice',label:'重叠目录',suggestedRole:'catalog',evidence:[]}},
+    async confirm(){throw new LocalWorkbenchPlanError('CHANGED','本地目录引用重叠，请显式重关联现有目录。')},
+    async readOriginal(){return null},
+  }
+  const runtime=createLocalLibraryManagementRuntime({...f.options(),imports})
+  t.after(()=>runtime.close())
+  const commandId=randomUUID()
+  const receipt=await runtime.execute('library.import.confirm',{commandId,choiceId:'overlap-choice',role:'catalog'})
+  assert.equal(receipt.state,'failed')
+  assert.equal(receipt.message,'本地目录引用重叠，请显式重关联现有目录。')
+  assert.deepEqual(receipt.libraryIds,[])
+  assert.deepEqual(await runtime.execute('library.operation.read',{commandId}),receipt)
+  const removed=await runtime.execute('library.remove',{commandId:randomUUID(),libraryIds:[f.root.id]})
+  assert.equal(removed.state,'succeeded')
+  assert.equal((await runtime.execute('library.read',{})).libraries.length,0)
+})

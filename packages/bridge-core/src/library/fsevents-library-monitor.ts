@@ -393,13 +393,18 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
     const operation = (async (): Promise<LibraryWatchStopReceipt | null> => {
       // 一直等原启动任务；deadline只使结果失败，不伪装晚到FD或子进程已关闭。
       await entry.startTask.catch(() => {});
-      const receipt = entry.monitor ? await entry.monitor.stop() : null;
+      let receipt: LibraryWatchStopReceipt | null = null;
+      if (entry.monitor) {
+        try { receipt = await entry.monitor.stop(); } catch (error) { failed(entry, error); }
+      }
       await Promise.allSettled([...entry.callbacks]);
-      if (entry.failure !== null || performance.now() >= deadline) throw entry.failure ?? new Error('目录监听原关闭期限已到。');
       if (entry.monitor) {
         const state = entry.monitor.inspect();
         if (!receipt || !state.exited || state.failed || !state.acknowledged || state.callbacksAfterStop !== 0
-          || !receipt.pidClosed || !receipt.stopAcknowledged || receipt.callbacksAfterStop !== 0) return fail();
+          || !receipt.pidClosed || !receipt.stopAcknowledged || receipt.callbacksAfterStop !== 0) {
+          failed(entry, entry.failure ?? new Error('目录监听原生进程关闭未确认。'));
+          throw entry.failure;
+        }
       }
       if (entry.lease) {
         // 关闭旧lease不向已经撤销的作者获取新权限；只能在原Native和回调quiet后执行。
@@ -407,9 +412,9 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
         await entry.lease.release();
         try { await entry.root.stat(); return fail(); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error; }
-        if (entry.failure !== null || performance.now() >= deadline) throw entry.failure ?? new Error('目录监听FD关闭未在原期限内证明。');
         entry.lease = null; entry.root = null; entry.identity = null;
       }
+      if (entry.failure !== null || performance.now() >= deadline) throw entry.failure ?? new Error('目录监听原关闭期限已到。');
       entry.status = 'disabled'; return receipt;
     })();
     entry.stopPromise = bounded(entry, operation, '关闭'); return entry.stopPromise;
@@ -451,6 +456,24 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
   function disable(rootId: string): Promise<LibraryWatchStopReceipt | null> {
     rootKey(rootId); const entry = entries.get(rootId); return entry ? stopEntry(entry) : Promise.resolve(null);
   }
+  async function remove(rootId: string): Promise<LibraryWatchStopReceipt | null> {
+    rootKey(rootId); const entry = entries.get(rootId);
+    if (!entry) return null;
+    try {
+      const receipt = await stopEntry(entry);
+      if (entries.get(rootId) === entry && !entry.lease && entry.callbacks.size === 0) entries.delete(rootId);
+      return receipt;
+    } catch (error) {
+      // 仅当全部物理资源（原生进程、回调、目录FD）均已核实关闭时，允许移除失败的旧监听条目；否则保持fail-closed。
+      const native = entry.monitor?.inspect();
+      const monitorClosed = !entry.monitor || (native?.exited === true && !native.closing && native.callbacksAfterStop === 0);
+      if (!entry.lease && !entry.root && entry.callbacks.size === 0 && monitorClosed) {
+        if (entries.get(rootId) === entry) entries.delete(rootId);
+        return null;
+      }
+      throw error;
+    }
+  }
   function watching(rootId: string): boolean {
     rootKey(rootId); const entry = entries.get(rootId), state = entry?.monitor?.inspect();
     return !!entry?.desired && !closing && entry.failure === null && entry.status === 'watching'
@@ -463,7 +486,7 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
       watching: watching(rootId), leaseRetained: !!entry?.lease, failed: isFailed, exited: native?.exited ?? false });
   }
   return {
-    enable, disable, remove: disable, revoke: disable, watching, inspect,
+    enable, disable, remove, revoke: disable, watching, inspect,
     async close(): Promise<void> {
       closing = true; const results = await Promise.allSettled([...entries.values()].map(stopEntry));
       const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
