@@ -142,7 +142,7 @@ export function createLocalAlbumArtworkObservationStore(options: { filePath: str
     }
     const db = new DatabaseSync(options.filePath, { allowExtension: false, enableForeignKeyConstraints: true })
     try {
-      db.exec('PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY')
+      db.exec('PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY')
       const applicationId = Number(db.prepare('PRAGMA application_id').get()?.application_id), version = Number(db.prepare('PRAGMA user_version').get()?.user_version)
       const objects = db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all()
       const fresh = applicationId === 0 && version === 0 && objects.length === 0
@@ -168,6 +168,13 @@ export function createLocalAlbumArtworkObservationStore(options: { filePath: str
       database = db; inspect(db); scheduleCleanup(); return db
     } catch (error) { disable(db); throw error }
   }
+  function isTransientBusy(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const code = (error as { errcode?: unknown }).errcode
+    if (code === 5 || code === 6 || code === 261 || code === 517) return true
+    const message = (error as { message?: unknown }).message
+    return typeof message === 'string' && /database is locked|database table is locked/iu.test(message)
+  }
   return {
     read(datasetId: string, sourceRevision: string): readonly LocalAlbumSqlArtworkObservation[] {
       if (!isCollectionId(datasetId) || !sha(sourceRevision) || closed || failed) return []
@@ -181,7 +188,7 @@ export function createLocalAlbumArtworkObservationStore(options: { filePath: str
           return Object.freeze({ albumKey: item.album_key, rootId, sourceRevision, state: item.state === 1 ? 'available' as const : 'missing' as const, revision })
         })
         inspect(db); return Object.freeze(result)
-      } catch { disable(); return [] }
+      } catch (error) { if (!isTransientBusy(error)) disable(); return [] }
     },
     put(datasetId: string, value: LocalAlbumSqlArtworkObservation): boolean {
       if (!isCollectionId(datasetId) || !observation(value) || retiredRoots.has(value.rootId) || closed || failed) return false
@@ -199,7 +206,7 @@ export function createLocalAlbumArtworkObservationStore(options: { filePath: str
         transaction(db, () => { db.prepare('INSERT INTO local_album_artwork_observations VALUES(?,?,?,?,?,?,?) ON CONFLICT(dataset_id,album_key) DO UPDATE SET root_id=excluded.root_id,source_revision=excluded.source_revision,revision=excluded.revision,state=excluded.state,generation=excluded.generation').run(uuid(datasetId), value.albumKey, uuid(value.rootId), Buffer.from(value.sourceRevision, 'hex'), Buffer.from(value.revision, 'hex'), value.state === 'available' ? 1 : 0, currentGeneration) })
         if (!prior) rows++
         inspect(db); return true
-      } catch { disable(); return false }
+      } catch (error) { if (!isTransientBusy(error)) disable(); return false }
     },
     remove(datasetId: string, rootId: string, albumKey: string): void {
       if (!isCollectionId(datasetId) || !isCollectionId(rootId) || !album(albumKey) || closed || failed) return

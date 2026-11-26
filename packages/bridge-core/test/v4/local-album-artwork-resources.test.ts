@@ -262,3 +262,22 @@ test('生产Reader：八个冷读有界排队仅两槽，排队取消不取许�
     assert.ok(f.reader.readCached(f.request)?.image); assert.equal(f.acquired(), 8)
   } finally { release(); await Promise.allSettled(work); blocked.mock.restore() }
 })
+
+test('持久封面资源：外部只读锁导致的瞬时 SQLITE_BUSY 不会永久熔断封面库，锁释放后恢复正常读写', async t => {
+  const target = await directory(t), filePath = path.join(target, 'transient-busy.sqlite')
+  const store = createLocalAlbumArtworkResourceStore({ filePath })
+  t.after(() => store.close())
+  const first = record()
+  store.put(binding('directory-busy-1'), first, () => {})
+  const reader = new DatabaseSync(filePath, { readOnly: true })
+  t.after(() => { try { if (reader.isTransaction) reader.exec('ROLLBACK'); reader.close() } catch { /* ignore */ } })
+  reader.exec('BEGIN')
+  reader.prepare('SELECT count(*) FROM local_album_artwork_bindings').get()
+  // 另一只读连接持有共享锁超过 busy_timeout 时，本次写返回 ARTWORK_STORE_UNAVAILABLE，但不能永久关闭资源库。
+  assert.throws(() => store.put(binding('directory-busy-2'), first, () => {}), { code: 'ARTWORK_STORE_UNAVAILABLE' })
+  reader.exec('ROLLBACK')
+  reader.close()
+  assert.deepEqual(store.get(binding('directory-busy-1'))?.record, first)
+  store.put(binding('directory-busy-2'), first, () => {})
+  assert.deepEqual(store.get(binding('directory-busy-2'))?.record, first)
+})

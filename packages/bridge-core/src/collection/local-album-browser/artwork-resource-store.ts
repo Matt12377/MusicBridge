@@ -130,6 +130,13 @@ export function createLocalAlbumArtworkResourceStore(options: { filePath: string
     try { const result = action(); db.exec('COMMIT'); return result }
     catch (error) { try { db.exec('ROLLBACK') } catch { disable(db) }; throw error }
   }
+  function isTransientBusy(error: unknown): boolean {
+    if (!error || typeof error !== 'object') return false
+    const code = (error as { errcode?: unknown }).errcode
+    if (code === 5 || code === 6 || code === 261 || code === 517) return true
+    const message = (error as { message?: unknown }).message
+    return typeof message === 'string' && /database is locked|database table is locked/iu.test(message)
+  }
   function open(): DatabaseSync {
     if (stopped || failed || !integer(maxEntries, MAX_ROWS) || maxEntries === 0 || !integer(maxBytes, MAX_PAYLOAD_BYTES) || maxBytes === 0) return unavailable()
     if (database) { inspect(database); return database }
@@ -155,7 +162,7 @@ export function createLocalAlbumArtworkResourceStore(options: { filePath: string
         diskBudget()
       }
       db = new DatabaseSync(options.filePath, { allowExtension: false, enableForeignKeyConstraints: true })
-      db.exec('PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY')
+      db.exec('PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY')
       const application = Number(db.prepare('PRAGMA application_id').get()?.application_id), version = Number(db.prepare('PRAGMA user_version').get()?.user_version)
       const schema = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all()
       const fresh = application === 0 && version === 0 && schema.length === 0
@@ -249,6 +256,7 @@ export function createLocalAlbumArtworkResourceStore(options: { filePath: string
       } catch (error) {
         logLibraryOperation('cache', 'artwork.resource-read', 'error', { code: error instanceof LocalAlbumArtworkResourceError ? error.code : 'ARTWORK_STORE_UNAVAILABLE', elapsedMs: performance.now() - started, slowAfterMs: 50 })
         if (error instanceof LocalAlbumArtworkResourceError) throw error
+        if (isTransientBusy(error)) return unavailable()
         disable(); return unavailable()
       }
     },
@@ -298,8 +306,9 @@ export function createLocalAlbumArtworkResourceStore(options: { filePath: string
       } catch (error) {
         logLibraryOperation('cache', 'artwork.resource-write', 'error', { code: error instanceof LocalAlbumArtworkResourceError ? error.code : 'ARTWORK_STORE_UNAVAILABLE', elapsedMs: performance.now() - started, slowAfterMs: 50 })
         if (error instanceof LocalAlbumArtworkResourceError) throw error
-        // seal失败须原样回传；其它SQLite/文件错误封成安全细码，不能冒充成功。
+        // seal失败须原样回传；瞬时 SQLITE_BUSY 返回本次不可用但不永久熔断整个封面库；其它异常仍熔断。
         if (error === sealError) throw error
+        if (isTransientBusy(error)) return unavailable()
         disable(); return unavailable()
       }
     },

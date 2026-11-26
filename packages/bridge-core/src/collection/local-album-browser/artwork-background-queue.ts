@@ -97,7 +97,7 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
       const current = lstatSync(file)
       if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino || current.nlink !== 1) throw new LocalAlbumArtworkQueueError()
     }
-    db.exec('PRAGMA busy_timeout=0; PRAGMA synchronous=FULL')
+    db.exec('PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL')
     const application = Number(db.prepare('PRAGMA application_id').get()?.application_id)
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
     if (!application && tables.length === 0) db.exec(`BEGIN IMMEDIATE;${SCHEMA.join(';')};PRAGMA application_id=${APPLICATION_ID};COMMIT`)
