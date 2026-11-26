@@ -9,6 +9,8 @@ import PreparedPanel from './PreparedPanel.vue'
 import ExecutionPanel from './ExecutionPanel.vue'
 import RecordingPlanPanel from './RecordingPlanPanel.vue'
 import RecordingRecordsPanel from './RecordingRecordsPanel.vue'
+import RecordingCalibrationPanel from './RecordingCalibrationPanel.vue'
+import RecordingDirectDeckPanel from './RecordingDirectDeckPanel.vue'
 import type { RecordingPlanContext } from './recording-plan-controller'
 import SourceEvidencePanel from './SourceEvidencePanel.vue'
 import RecordingNextStep from './RecordingNextStep.vue'
@@ -25,6 +27,8 @@ type RecordingPage = 'my-work' | 'workbench' | 'source' | 'media' | 'versions' |
 const page = ref<RecordingPage>('my-work')
 const moveError = ref('')
 const recordsOpen = ref(false), recordsTrigger = ref<HTMLButtonElement>()
+const studioToolsOpen = ref(false)
+const studioToolsTab = ref<'calibration' | 'direct-deck'>('calibration')
 type LeaveGuard = { canLeave(): boolean; leaveBlockReason(): string | null }
 const recordsPanel = ref<LeaveGuard | null>(null), recordingPlanPanel = ref<LeaveGuard | null>(null)
 function openRecords(): void { if (dirty.value || splitDirty.value) { discarding.value = true; return }; recordsOpen.value = true; recordPage('archive') }
@@ -547,9 +551,22 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
         <button type="button" :aria-current="page === 'my-work' ? 'page' : undefined" :disabled="blocked || workspaceUnsaved || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page)" @click="back()">我的制作</button>
         <button v-if="draft" type="button" :aria-current="page === 'workbench' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || page !== 'workbench' || dirty || splitDirty" @click="recordPage('workbench')">制作工作台</button>
         <button ref="recordsTrigger" type="button" :aria-current="page === 'archive' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openRecords">录音档案</button>
+        <button type="button" :aria-pressed="studioToolsOpen" :disabled="reloadRequired" @click="studioToolsOpen = !studioToolsOpen">校准与直出录带</button>
         <button ref="backupTrigger" type="button" :aria-current="page === 'backup' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openBackup">备份与恢复</button>
       </nav>
     </header>
+
+    <section v-if="studioToolsOpen && !reloadRequired" class="studio-tools-drawer" aria-label="校准与本机直出录带工具">
+      <div class="studio-tools-bar">
+        <div class="studio-tools-tabs" role="tablist">
+          <button type="button" role="tab" :aria-selected="studioToolsTab === 'calibration'" :class="{ 'is-active': studioToolsTab === 'calibration' }" @click="studioToolsTab = 'calibration'">卡座校准信号</button>
+          <button type="button" role="tab" :aria-selected="studioToolsTab === 'direct-deck'" :class="{ 'is-active': studioToolsTab === 'direct-deck' }" @click="studioToolsTab = 'direct-deck'">本机直出录带</button>
+        </div>
+        <button type="button" @click="studioToolsOpen = false">收起工具箱</button>
+      </div>
+      <RecordingCalibrationPanel v-if="studioToolsTab === 'calibration'" />
+      <RecordingDirectDeckPanel v-else :draft="draft" :sides="workbenchSides" />
+    </section>
 
     <section v-if="pendingReservationNavigation" class="workspace-message" aria-label="这盘的制作定位">
       <p v-if="reservationNavigationLoading" role="status">正在核对 {{ pendingReservationNavigation.physicalId }} 的草稿、规划与实时预留归属…</p>
@@ -687,6 +704,11 @@ button:disabled{opacity:.5;cursor:not-allowed}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--mb-accent);outline-offset:3px}
 .recording-topnav button{border-color:transparent;background:transparent}
 .recording-topnav button[aria-current=page]{color:var(--mb-accent);background:var(--mb-accent-soft);border-color:var(--mb-glass-border)}
+.recording-topnav button[aria-pressed=true]{color:var(--mb-accent);background:var(--mb-accent-soft);border-color:var(--mb-glass-border)}
+.studio-tools-drawer{margin:16px 0;padding:16px;border:1px solid var(--mb-glass-border);border-radius:14px;background:var(--recording-card-bg)}
+.studio-tools-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.studio-tools-tabs{display:flex;gap:8px;flex-wrap:wrap}
+.studio-tools-tabs button.is-active{color:var(--mb-accent);background:var(--mb-accent-soft);border-color:var(--mb-accent);font-weight:650}
 .recording-primary{border-color:var(--mb-accent);background:var(--mb-accent);color:var(--mb-on-accent);font-weight:650}
 .recording-primary:hover:not(:disabled){color:var(--mb-on-accent);filter:brightness(1.08)}
 .recording-home,.workbench,.recording-subpage{min-width:0}

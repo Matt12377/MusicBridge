@@ -4,6 +4,7 @@ import type { MasterDraft, RecordingPreflightCheck, RecordingSessionOverrides } 
 import { createRecordingPlanController, type RecordingPlanContext } from './recording-plan-controller'
 import RecordingOutputPanel from './RecordingOutputPanel.vue'
 import RecordingAttemptPanel from './RecordingAttemptPanel.vue'
+import RecordingCalibrationPanel from './RecordingCalibrationPanel.vue'
 
 const props = defineProps<{ draft: MasterDraft; initialContext?: RecordingPlanContext; inline?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -108,6 +109,7 @@ onBeforeUnmount(() => { controller.dispose(); if (!props.inline) dialog.value?.c
       <div v-else role="status"><p><strong>{{ state.preflight.formalReady ? '本次预检就绪；开始时仍须复核' : '本次预检阻断正式输出' }}</strong> · Gate B {{ state.preflight.gateB }} · 核验时间 {{ state.preflight.checkedAt }}</p><ul class="checks"><li v-for="check in state.preflight.checks" :key="check.category"><strong>{{ categories[check.category] }}</strong>：{{ check.state === 'passed' ? '本次核验通过' : check.state === 'blocked' ? '阻断' : '尚未完成' }}<span v-if="check.code"> · {{ reasons[check.code] ?? check.code }}（{{ check.code }}）</span></li></ul></div>
     </section>
     <RecordingOutputPanel :plan="state.version" />
+    <details class="retention"><summary>卡座校准信号发生器（315Hz / 400Hz / 1kHz / 10kHz / 粉白噪声 &amp; 电平表）</summary><RecordingCalibrationPanel /></details>
     <RecordingAttemptPanel ref="attemptPanel" :plan="state.version" @leave-state="onAttemptLeave" />
     <p v-if="leaveError" role="alert">{{ leaveError }}</p>
     <div v-if="state.reading" role="status"><p>正在只读核验计划资料；完整文件核验可能需要一些时间。</p><button v-if="state.readId" type="button" :disabled="state.cancelling" @click="controller.cancelRead">{{ state.cancelling ? '正在取消读取…' : '取消本次只读核验' }}</button></div>
