@@ -37,10 +37,12 @@ class ScanFatal extends Error { constructor(message: string, cause?: unknown) { 
 type ScanDiscoveryFailureCode = 'DISCOVERY_FRONTIER_LIMIT'|'DISCOVERY_CURSOR_INVALID'|'DISCOVERY_DIRECTORY_CHECK_FAILED'
   |'DISCOVERY_DIRECTORY_OPEN_FAILED'|'DISCOVERY_DIRECTORY_READ_FAILED'|'DISCOVERY_DIRECTORY_CLOSE_FAILED';
 class ScanDiscoveryFailure extends Error { constructor(readonly code:ScanDiscoveryFailureCode) { super('扫描目录发现失败。'); } }
-async function discoveryOperation<T>(code:ScanDiscoveryFailureCode,operation:()=>Promise<T>):Promise<T> {
+async function discoveryOperation<T>(code:ScanDiscoveryFailureCode,root:RootCapability,operation:()=>Promise<T>):Promise<T> {
   try {return await operation();}
   catch(error) {
     if(error instanceof SourceFileError && ['REVOKED','SOURCE_ROOT_OFFLINE'].includes(error.code))throw error;
+    const availability=await sourceRootAvailability(root);
+    if(availability !== 'ONLINE')throw new SourceFileError(availability);
     throw new ScanDiscoveryFailure(code);
   }
 }
@@ -78,7 +80,7 @@ class Walk {
   private check():void { this.current(); if(this.signal.aborted) throw new ScanYield('control'); }
   private async closeDirectory(relative:string):Promise<void> {
     const opened=this.opened.get(relative);if(!opened)return;
-    await discoveryOperation('DISCOVERY_DIRECTORY_CLOSE_FAILED',()=>opened.dir.close());
+    await discoveryOperation('DISCOVERY_DIRECTORY_CLOSE_FAILED',this.root,()=>opened.dir.close());
     // 只有真实 close 确认后才移除；失败的句柄仍由 finally 收口，不能提前宣称 quiet。
     if(this.opened.get(relative)===opened)this.opened.delete(relative);
   }
@@ -93,10 +95,10 @@ class Walk {
     }
     if(!opened) {
       if(this.opened.size>=DISCOVERY_DIRECTORY_HANDLES)await this.closeDirectory(this.opened.keys().next().value!);
-      const dir=await discoveryOperation('DISCOVERY_DIRECTORY_OPEN_FAILED',()=>opendir(observed.absolute));
+      const dir=await discoveryOperation('DISCOVERY_DIRECTORY_OPEN_FAILED',this.root,()=>opendir(observed.absolute));
       opened={dir,relative:cursor.relative,skip:0,signature:observed.signature};this.opened.set(cursor.relative,opened);
       while(opened.skip<cursor.skip) {
-        this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',()=>dir.read());this.check();
+        this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',this.root,()=>dir.read());this.check();
         if(!entry)throw new ScanDiscoveryFailure('DISCOVERY_CURSOR_INVALID');opened.skip++;
       }
     }
@@ -112,10 +114,10 @@ class Walk {
       catch {throw new ScanDiscoveryFailure('DISCOVERY_CURSOR_INVALID');}
       // 每个有界发现片段只核一次目录；源 FD 的真实读前/读后身份检查仍由原 Reader 完成。
       let observed=directories.get(cursor.relative);
-      if(!observed) {observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',()=>directory(this.root,cursor.relative));directories.set(cursor.relative,observed);}this.check();
+      if(!observed) {observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,cursor.relative));directories.set(cursor.relative,observed);}this.check();
       if(cursor.signature !== null && cursor.signature !== statSignature(observed)) {await this.closeDirectory(cursor.relative);cursor={relative:cursor.relative,skip:0,signature:null};}
       const opened=await this.open(cursor,observed);
-      this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',()=>opened.dir.read());this.check();
+      this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',this.root,()=>opened.dir.read());this.check();
       if(!entry) {await this.closeDirectory(cursor.relative);queue.shift();continue;}
       inspected++;opened.skip++;
       queue[0]=cursorToken({relative:cursor.relative,skip:opened.skip,signature:observed.signature},this.cueMode ? 'cue':'audio');
@@ -245,6 +247,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     catch (error) {
       if (signal.aborted) throw new ScanYield('control');
       if (error instanceof LocalSourceReadError && error.code === 'SOURCE_READ_CLOSED') throw new ScanYield('admission-closed');
+      if (error instanceof LocalSourceReadError && error.code === 'SOURCE_READ_QUEUE_FULL') throw new ScanYield('deferred');
       throw error;
     }
     signal.throwIfAborted(); assertCurrent();
@@ -261,7 +264,14 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     });
     logLibraryOperation('scan', 'scan.read-admission', 'start', { id: job.jobId, pending: readerTurn.inspect().waiting });
     try { const turn = jobTurns.get(job.jobId); return turn ? await turn.consume(signal, current) : await current(); }
-    catch (error) { logLibraryOperation('scan', 'scan.read-admission', signal.aborted ? 'cancelled' : 'error', { id: job.jobId, queueWaitMs: performance.now() - queued, elapsedMs: performance.now() - queued }); throw error; }
+    catch (error) {
+      logLibraryOperation('scan', 'scan.read-admission', signal.aborted ? 'cancelled' : 'error', { id: job.jobId, queueWaitMs: performance.now() - queued, elapsedMs: performance.now() - queued });
+      if (signal.aborted && error instanceof Error && error.name === 'AbortError'
+        && (signal.reason instanceof ScanYield || signal.reason instanceof SourceFileError || signal.reason instanceof ScanRetry)) {
+        throw signal.reason;
+      }
+      throw error;
+    }
   }
   async function admittedRead<T extends {status:'ok'|'failure';code?:string}>(job:ScanJobRecord,signal:AbortSignal,consume:(root:RootCapability,signal:AbortSignal)=>Promise<T>):Promise<T> {
     const projection=options.projection;
@@ -272,6 +282,9 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       // Owner 封口先于各读者 join；尚未取票的扫描沿原准入暂停，不把控制交错写成源读取失败。
       if(error instanceof LocalSourceReadError && (error.code==='SOURCE_READ_CLOSED' || signal.aborted && error.code==='SOURCE_READ_CANCELLED'))
         throw new ScanYield('admission-closed');
+      // 共享来源读取队列因前台封面展示读等满载时退让并保留 checkpoint，等待自动续扫，不误判为源目录读取失败。
+      if(error instanceof LocalSourceReadError && error.code==='SOURCE_READ_QUEUE_FULL')
+        throw new ScanYield('deferred');
       throw error;
     }
     if(acquired.status === 'deferred') throw new ScanYield('deferred');
@@ -420,16 +433,47 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if(selected.status !== 'bound') return false;const captured=selected.reference;
       if((['assetId','libraryRootId','sourceRootId','rootRevision','fileRevision','locationRevision','relative','signature'] as const).some(key=>captured[key] !== ref[key]) || ref.sourceRootId !== job.sourceRootId || ref.rootRevision !== job.rootRevision) return false;
       try {if((await readonlySourceCandidateMetadata(authority(job),ref.relative)).signature !== ref.signature) return false;}
-      catch(error) {if(error instanceof SourceFileError && ['MISSING','OUTSIDE_ROOT','CONTENT_CHANGED'].includes(error.code)) return false;throw error;}
+      catch(error) {if(error instanceof SourceFileError && ['MISSING','OUTSIDE_ROOT','CONTENT_CHANGED','LIMIT_EXCEEDED'].includes(error.code)) return false;throw error;}
       checked.set(ref.relative,ref);
     }
     return true;
   }
-  async function cueItem(job:ScanJobRecord,relative:string,signal:AbortSignal):Promise<LocalCuePreparedItem> {
+  async function waitBriefly(ms: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => { clearTimeout(timer); reject(signal.reason instanceof Error ? signal.reason : new ScanYield('control')); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      timer.unref?.();
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  async function statCandidate(job: ScanJobRecord, root: RootCapability, relative: string, signal: AbortSignal): Promise<Awaited<ReturnType<typeof readonlySourceCandidateMetadata>> | null> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await readonlySourceCandidateMetadata(root, relative); }
+      catch (error) {
+        if (!(error instanceof SourceFileError)) throw error;
+        if (error.code === 'REVOKED' || error.code === 'SOURCE_ROOT_OFFLINE') throw error;
+        // 缺失、硬链接/符号链接（OUTSIDE_ROOT）或空文件/超限文件（LIMIT_EXCEEDED）跳过当前候选，不伪造签名也不中断整库扫描。
+        if (error.code === 'MISSING' || error.code === 'OUTSIDE_ROOT' || error.code === 'LIMIT_EXCEEDED') return null;
+        if (error.code === 'IO_ERROR') {
+          const availability = await sourceRootAvailability(root);
+          if (availability !== 'ONLINE') throw new SourceFileError(availability);
+          if (attempt === 0 && !signal.aborted) { await waitBriefly(100, signal); continue; }
+          logLibraryOperation('scan', 'scan.candidate', 'skipped', { id: job.jobId, code: 'IO_ERROR' });
+          return null;
+        }
+        throw error;
+      }
+    }
+    return null;
+  }
+  async function cueItem(job:ScanJobRecord,relative:string,signal:AbortSignal):Promise<LocalCuePreparedItem | null> {
     return stage('scan.cue',job.jobId,signal,()=>cueItemBody(job,relative,signal));
   }
-  async function cueItemBody(job:ScanJobRecord,relative:string,signal:AbortSignal):Promise<LocalCuePreparedItem> {
-    const stat=await readonlySourceCandidateMetadata(authority(job),relative),prior=store.privateCueSnapshot(job.libraryRootId,relative);
+  async function cueItemBody(job:ScanJobRecord,relative:string,signal:AbortSignal):Promise<LocalCuePreparedItem | null> {
+    const stat=await statCandidate(job,authority(job),relative,signal);
+    if(!stat) return null;
+    const prior=store.privateCueSnapshot(job.libraryRootId,relative);
     const base={relative,signature:stat.signature,parserVersion:CUE_PARSER,previousSnapshotId:prior?.id ?? null};
     if(prior?.item.outcome === 'accepted' && prior.item.result && prior.item.signature === stat.signature && prior.item.parserVersion === CUE_PARSER
       && await currentCueReferences(job,prior.item.result)) return {...base,outcome:'accepted',failureCode:null,reused:true,result:prior.item.result};
@@ -454,7 +498,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       const ref=selected.reference;
       if(ref.sourceRootId !== job.sourceRootId || ref.rootRevision !== job.rootRevision){associations.set(key,[]);continue;}
       try{if((await readonlySourceCandidateMetadata(authority(job),candidate)).signature !== ref.signature){associations.set(key,[]);continue;}}
-      catch(error){if(error instanceof SourceFileError && ['MISSING','OUTSIDE_ROOT','CONTENT_CHANGED'].includes(error.code)){associations.set(key,[]);continue;}throw error;}
+      catch(error){if(error instanceof SourceFileError && ['MISSING','OUTSIDE_ROOT','CONTENT_CHANGED','LIMIT_EXCEEDED'].includes(error.code)){associations.set(key,[]);continue;}throw error;}
       associations.set(key,[ref]);
     }
     const result=parseCueText(value.bytes,associations);
@@ -462,7 +506,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       : {...base,outcome:'rejected',failureCode:ambiguous && result.code === 'UNBOUND_FILE' ? 'AMBIGUOUS_FILE':result.code,reused:false,result:null};
   }
   async function item(job:ScanJobRecord,relative:string,signal:AbortSignal):Promise<ScanPreparedItem | null> {
-    const root=authority(job),stat=await readonlySourceCandidateMetadata(root,relative);
+    const root=authority(job),stat=await statCandidate(job,root,relative,signal);
+    if(!stat) return null;
     const retained = typeof store.privateRetainedSource === 'function' ? store.privateRetainedSource(job.datasetId, job.libraryRootId, job.sourceRootId, job.rootRevision, relative) : null;
     if (retained && retained.observation.signature === stat.signature && retained.observation.bytes === stat.size) {
       const observed = await consumeReadTurn(job, signal, () => admittedRead(job, signal, async (currentRoot, local) => {
@@ -512,7 +557,15 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     const matches=async(prepared:{relative:string;signature:string}):Promise<boolean>=>{
       signal.throwIfAborted();
       try {const actual=await readonlySourceCandidateMetadata(root,prepared.relative);signal.throwIfAborted();return actual.signature===prepared.signature;}
-      catch(error) {signal.throwIfAborted();if(error instanceof SourceFileError && ['MISSING','CONTENT_CHANGED','OUTSIDE_ROOT'].includes(error.code)) return false;throw error;}
+      catch(error) {
+        signal.throwIfAborted();
+        if(error instanceof SourceFileError && ['MISSING','CONTENT_CHANGED','OUTSIDE_ROOT','LIMIT_EXCEEDED'].includes(error.code)) return false;
+        if(error instanceof SourceFileError && error.code === 'IO_ERROR') {
+          const availability = await sourceRootAvailability(root);
+          if (availability !== 'ONLINE') throw new SourceFileError(availability);
+        }
+        throw error;
+      }
     };
     // 仅原冻结八槽任务并行；旧任务和未launch的公开prepare仍沿用串行重核。
     const concurrency=Math.min(frozenSettings.get(job.jobId)?.readerConcurrency===8 ? 8:1, await schedulingConcurrency(job, signal));
@@ -660,7 +713,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
         } else {await cueWindow?.close();cueWindow=null;}
         type ParsedItem={cue:LocalCuePreparedItem}|{audio:ScanPreparedItem|null}|null;
         const results=new Map<number,ParsedItem>(), control=new AbortController(), parseSignal=AbortSignal.any([signal,control.signal]);
-        let flushed=consumed,finalized=false,flushFailure:unknown,flushChain=Promise.resolve();
+        let flushed=consumed,finalized=false,flushFailure:unknown,parseFailure:unknown,firstFailure:'parse'|'flush'|null=null,flushChain=Promise.resolve();
+        const noteFailure=(source:'parse'|'flush'):void=>{firstFailure ??= source;};
         const flush=async (finish=false):Promise<void>=>{
           parseSignal.throwIfAborted();
           while(!finalized) {
@@ -691,12 +745,14 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
           }
         };
         const requestFlush=(finish=false):Promise<void>=>{
-          flushChain=flushChain.then(()=>flushFailure ? undefined:flush(finish)).catch(error=>{flushFailure=error;control.abort(error);});
+          flushChain=flushChain.then(()=>flushFailure ? undefined:flush(finish)).catch(error=>{
+            if(!flushFailure){flushFailure=error;noteFailure('flush');}
+            control.abort(error);
+          });
           return flushChain;
         };
         const flushMs=frozenSettings.get(jobId)?.readerConcurrency===8 ? 1000 : SCAN_FLUSH_MS;
         const timer=setInterval(()=>{void requestFlush();},flushMs);timer.unref?.();
-        let parseFailure:unknown;
         try {
           await scheduleScanAlbums(discovery.entries.slice(consumed).map(entry=>entry.relative),frozenSettings.get(jobId)?.albumConcurrency ?? LOCAL_SCAN_DEFAULT_SETTINGS.albumConcurrency,
             parseSignal,async(relative,local):Promise<ParsedItem>=>{
@@ -706,8 +762,13 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
               catch(error){if(error instanceof SourceFileError && error.code==='MISSING')return null;throw error;}
             },async(value,index)=>{results.set(consumed+index,value);let ready=flushed;while(results.has(ready))ready++;if(ready-flushed>=batchItems)await requestFlush();},discovery.cueMode ? 1 : windowConcurrency);
           await requestFlush(true);
-        } catch(error){parseFailure=error;control.abort(error);}
+        } catch(error){parseFailure=error;noteFailure('parse');control.abort(error);}
         finally {clearInterval(timer);await flushChain;}
+        const primaryFailure=firstFailure as 'parse'|'flush'|null;
+        if(flushFailure instanceof ScanFatal)throw flushFailure;
+        if(parseFailure instanceof ScanFatal)throw parseFailure;
+        if(flushFailure instanceof ScanRetry && primaryFailure==='flush'){await cueWindow?.close();cueWindow=null;await walk.close();continue;}
+        if(primaryFailure==='parse' && parseFailure)throw parseFailure;
         if(flushFailure instanceof ScanRetry){await cueWindow?.close();cueWindow=null;await walk.close();continue;}
         if(flushFailure)throw flushFailure;
         if(parseFailure)throw parseFailure;
