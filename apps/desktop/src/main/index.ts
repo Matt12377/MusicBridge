@@ -826,6 +826,9 @@ async function invokeCore<T>(
   try {
     return await operation()
   } catch (error) {
+    if (error instanceof PublicIpcError) {
+      throw error
+    }
     if (error instanceof CoreIpcError) {
       return publicIpcFailure(error.code, error.message)
     }
@@ -1202,9 +1205,9 @@ async function saveQrCredential(
     await credentialVault.save(credential)
     await supervisor.request('auth.setCredential', { credential })
   } catch (error) {
-    // Keep an encrypted credential after a transient Core/IPC failure. The
-    // next cold-start or Core restart will verify it through login_status.
-    if (error instanceof CoreIpcError || error instanceof Error) {
+    // Keep an encrypted credential after a transient Core/IPC failure. Do NOT
+    // clear Core's live session on TIMEOUT when setCredential may have already succeeded.
+    if (!(error instanceof CoreIpcError && error.code === 'TIMEOUT') && (error instanceof CoreIpcError || error instanceof Error)) {
       await supervisor.request('auth.clearCredential', {}).catch(() => undefined)
     }
     throw error
@@ -1315,6 +1318,7 @@ function createCurrentLocalWorkbenchResources(author: LocalWorkbenchRootMainAuth
   const closeOwnedWebView=(view:WebContentsView)=>{if(!view.webContents.isDestroyed()){view.setVisible(false);if(panelHost&&!panelHost.isDestroyed())panelHost.contentView.removeChildView(view);view.webContents.close({waitForBeforeUnload:false})}}
   // 只从原应用页面读取实际宿主身份与布局；离开原捕获则实闭，临时遮挡只隐藏。
   async function syncWebViewport():Promise<void>{
+    if(windows.size===0)return
     const epoch=++viewportEpoch
     await assertCurrent()
     if(!panelHost||!trustedPanel()){hideWebViews();return}
@@ -1349,6 +1353,7 @@ function createCurrentLocalWorkbenchResources(author: LocalWorkbenchRootMainAuth
   }
   let viewportWork:Promise<void>|undefined,viewportQueued=false
   const viewportChanged=()=>{
+    if(windows.size===0)return
     viewportQueued=true
     if(!viewportWork){const work=(async()=>{while(viewportQueued&&!resourcesClosing&&!resourcesClosed){viewportQueued=false;await syncWebViewport()}})().catch(hideWebViews).finally(()=>{if(viewportWork===work)viewportWork=undefined});viewportWork=work}
   }
@@ -2588,6 +2593,9 @@ async function invokeRemoteCore<T>(
   try {
     return await operation()
   } catch (error) {
+    if (error instanceof PublicIpcError) {
+      throw error
+    }
     if (error instanceof CoreIpcError) {
       return publicIpcFailure(error.code, error.message)
     }

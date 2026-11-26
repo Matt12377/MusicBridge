@@ -1232,7 +1232,6 @@ export class RoonAudioInputAdapter implements RoonPort {
         request.onDispatch?.();
         this.operationZone(request, capturedZone);
         if (settled || playbackContext.stopping) throw cancelledOperation(request.signal);
-        playbackContext.dispatched = true;
         const session = this.sdkDispatch(request, () => {
           this.integrationDiagnostic(request, integrationStartedAt, 'begin_session', playbackCurrent(), 'awaiting_session');
           return audioInput.begin_session(
@@ -1244,6 +1243,7 @@ export class RoonAudioInputAdapter implements RoonPort {
           handleSessionEvent,
           );
         });
+        playbackContext.dispatched = true;
         if (this.isCurrentPlaybackGeneration(generation)) {
           playbackContext.session = session;this.localObservation(playbackContext,'DISPATCHED');
         } else {
@@ -1947,9 +1947,11 @@ export class RoonAudioInputAdapter implements RoonPort {
         ? 'paused'
         : transportState === 'playing' || transportState === 'loading'
           ? 'playing'
-          : this.state.status === 'playing' || this.state.status === 'paused'
-            ? this.state.status
-            : 'ready';
+          : transportState === 'stopped'
+            ? 'ready'
+            : this.state.status === 'playing' || this.state.status === 'paused'
+              ? this.state.status
+              : 'ready';
     this.state = {
       status,
       ...(coreName ? { coreName } : {}),

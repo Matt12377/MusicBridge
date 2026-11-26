@@ -16,7 +16,7 @@ import { observeRelocationFile } from './source-relocation-verify.js';
 import { createMetadataReader, readRelocationMetadata } from '../library/metadata-reader.js';
 import { ArtistMetadataBackfillDeferred, type ArtistMetadataBackfillCandidate } from './local-artist-metadata-types.js';
 import { METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION, CUE_INPUT_SCAN_VERSION, type MetadataReaderPort, type MetadataRawFields, type MetadataReadResult } from '../library/metadata-reader-types.js';
-import { scanRelativePath, scanCanonical, type ScanPreparedBatch, type ScanPreparedItem, type ScanDiscovery, type RelocationPreparedScanRead } from './local-scan-store.js';
+import { isScanReadFacts, scanRelativePath, scanCanonical, type ScanPreparedBatch, type ScanPreparedItem, type ScanDiscovery, type RelocationPreparedScanRead } from './local-scan-store.js';
 import type { RelocationCatalogCommitContext, RelocationScanReadRequest } from './source-relocation-scan-port.js';
 import type { RelocationReadAccess } from './source-relocation-verify.js';
 import {createCueSidecarReader,type CueSidecarReader,type CueSidecarReadResult} from '../library/cue-sidecar-reader.js';
@@ -541,11 +541,13 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     const base={relative,signature:stat.signature,parserVersion:itemParser(job,relative),reused:false};
     if(result.status === 'failure') {
       if(['REVOKED','SOURCE_ROOT_OFFLINE'].includes(result.code)) throw new SourceFileError(result.code === 'REVOKED' ? 'REVOKED':'SOURCE_ROOT_OFFLINE');
-      if(['CLOSED','QUEUE_FULL','WORKER_FAILED','ADMISSION_FAILED'].includes(result.code)) throw new ScanFatal('扫描reader无法继续安全受理。',result.code);
+      if(result.code === 'QUEUE_FULL') throw new ScanYield('deferred');
+      if(['CLOSED','ADMISSION_FAILED'].includes(result.code)) throw new ScanFatal('扫描reader无法继续安全受理。',result.code);
       return {...base,outcome:'rejected',fields:null,failureCode:result.code,readFacts:null};
     }
     base.parserVersion = result.parserVersion;
     const admission=admitScanFields(result.fields),readFacts={technical:result.technical,coverEvidence:result.coverEvidence,readEvidence:result.readEvidence};
+    if(!isScanReadFacts(readFacts)) return {...base,outcome:'rejected',fields:null,failureCode:'CATALOG_METADATA_INVALID',readFacts:null};
     return admission.status === 'accepted' ? {...base,outcome:'accepted',fields:admission.fields,failureCode:null,readFacts}
       : {...base,outcome:'rejected',fields:null,failureCode:admission.code,readFacts};
   }

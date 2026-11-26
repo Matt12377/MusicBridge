@@ -27,9 +27,11 @@ const rejectedReasonLabels:Record<string,string>={
  CATALOG_FIELD_INVALID_ARTIST:'艺人标签包含控制字符或超长文本',
 }
 function rejectedReasonLabel(code:string){return Object.hasOwn(rejectedReasonLabels,code)?rejectedReasonLabels[code]:code}
+let rejectedGeneration=0
 async function loadRejected(rootId=rejectedRootId.value){
  const targetRoot=rootId||libraryCards.value[0]?.id||roots.value[0]?.root.id||''
- if(!targetRoot){rejectedPage.value=null;return}
+ if(!targetRoot){rejectedGeneration++;rejectedPage.value=null;return}
+ const gen=++rejectedGeneration
  rejectedRootId.value=targetRoot;rejectedBusy.value=true;rejectedError.value=''
  try{
   const result=await api.localLibraryScan('localScan.rejected',{
@@ -38,8 +40,8 @@ async function loadRejected(rootId=rejectedRootId.value){
    offset:rejectedOffset.value,
    limit:50,
   })
-  if(live)rejectedPage.value=result
- }catch{if(live)rejectedError.value='未能读取未收录文件列表，请稍后刷新重试。'}finally{if(live)rejectedBusy.value=false}
+  if(live&&gen===rejectedGeneration)rejectedPage.value=result
+ }catch{if(live&&gen===rejectedGeneration)rejectedError.value='未能读取未收录文件列表，请稍后刷新重试。'}finally{if(live&&gen===rejectedGeneration)rejectedBusy.value=false}
 }
 function inspectRejected(libraryId:string){
  rejectedRootId.value=libraryId;rejectedFilter.value='';rejectedOffset.value=0;rejectedOpen.value=true
@@ -89,24 +91,35 @@ watch(()=>props.workspace?.selectedLibraryIds.value,()=>{cleanupConfirmed.value=
 const scanFailureMessages:Record<NonNullable<ScanJobRecord['failureCode']>,string>={ROOT_UNAVAILABLE:'源目录无法读取，请检查目录是否在线及读取权限；音乐库保留。',ROOT_REVISION_CHANGED:'源目录关联已改变，请核对当前目录后重新开始扫描；音乐库保留。',SCAN_READ_FAILED:'扫描读取未完成，请检查源目录和读取权限；音乐库保留。',CHECKPOINT_INVALID:'无法确认上次扫描的进度，请重新开始扫描；音乐库保留。'}
 function scanFailureMessage(code:string){return Object.hasOwn(scanFailureMessages,code)?scanFailureMessages[code as keyof typeof scanFailureMessages]:'扫描未获确认，音乐库保留。'}
 let live=true,generation=0,timer:ReturnType<typeof setTimeout>|undefined,lastRootState:string|undefined,lastScanState:string|undefined
-async function reload(){
- clearTimeout(timer);const current=++generation
+function hasActiveScan(latestItems:readonly ScanJobRecord[]){
+ return latestItems.some(job=>job.phase==='pending'||job.phase==='running')
+  ||(props.workspace?.state.value?.libraries.some(lib=>lib.scanState==='queued'||lib.scanState==='running')??false)
+}
+async function reload(refreshTracks=true){
+ clearTimeout(timer);const current=++generation;let shouldPoll=false
  try{
-  const [nextRoots,page,nextTracks]=await Promise.all([api.listLocalLibraryRoots(),api.localLibraryScan('localScan.page',{offset:jobOffset.value,limit:200}),props.managementOnly||!fileRecoveryOpen.value?Promise.resolve({items:[] as LocalTrack[],hasMore:false}):api.listLocalLibraryTracks({offset:offset.value,limit:50})])
+  const loadTrackPage=refreshTracks&&!props.managementOnly&&fileRecoveryOpen.value
+  const [nextRoots,page,nextTracks]=await Promise.all([api.listLocalLibraryRoots(),api.localLibraryScan('localScan.page',{offset:jobOffset.value,limit:200}),loadTrackPage?api.listLocalLibraryTracks({offset:offset.value,limit:50}):Promise.resolve(null)])
   if(!live||current!==generation)return
   // 主卡片保持最新一页的真实进度；高级历史仍使用用户选择的原分页。
   const latestOffset=page.total>0?Math.floor((page.total-1)/200)*200:0
   const latestPage=latestOffset===jobOffset.value?page:await api.localLibraryScan('localScan.page',{offset:latestOffset,limit:200})
   if(!live||current!==generation)return
-  const entries=await Promise.all(nextTracks.items.map(async track=>{try{return [track.id,(await api.getLocalLibraryMetadata(track.id)).effective.title||'来源未提供标题'] as const}catch{return [track.id,'标题暂未读取'] as const}}))
-  if(!live||current!==generation)return
-  titles.value=Object.fromEntries(entries);roots.value=nextRoots;rootsLoaded.value=true;jobs.value=page.items;currentJobs.value=latestPage.items;jobHasMore.value=page.hasMore;tracks.value=[...nextTracks.items];hasMore.value=nextTracks.hasMore;readError.value=''
+  if(nextTracks){
+   const entries=await Promise.all(nextTracks.items.map(async track=>{try{return [track.id,(await api.getLocalLibraryMetadata(track.id)).effective.title||'来源未提供标题'] as const}catch{return [track.id,'标题暂未读取'] as const}}))
+   if(!live||current!==generation)return
+   titles.value=Object.fromEntries(entries);tracks.value=[...nextTracks.items];hasMore.value=nextTracks.hasMore
+  }else if(props.managementOnly||!fileRecoveryOpen.value){
+   titles.value={};tracks.value=[];hasMore.value=false
+  }
+  roots.value=nextRoots;rootsLoaded.value=true;jobs.value=page.items;currentJobs.value=latestPage.items;jobHasMore.value=page.hasMore;readError.value=''
+  shouldPoll=hasActiveScan(latestPage.items)
   const rootState=JSON.stringify(nextRoots.map(v=>[v.root.id,v.root.sourceRootId,v.root.revision,v.root.role,v.availability,v.label]))
   const scanState=JSON.stringify(latestPage.items.map(v=>[v.jobId,v.progress.accepted,v.phase]))
   if(lastRootState!==undefined&&lastRootState!==rootState)emit('updated')
   else if(lastScanState!==undefined&&lastScanState!==scanState)emit('scan-observed')
   lastRootState=rootState;lastScanState=scanState
- }catch{if(live&&current===generation)readError.value='读取未获确认，现有音乐库保留。'}finally{if(live&&current===generation)timer=setTimeout(()=>{void reload()},1500)}
+ }catch{if(live&&current===generation){readError.value='读取未获确认，现有音乐库保留。';shouldPoll=hasActiveScan(currentJobs.value)}}finally{if(live&&current===generation)timer=setTimeout(()=>{void reload(false)},shouldPoll?1500:10000)}
 }
 // 只识别已确认的扫描冲突；未知结果与其他入口错误不能据此变参重试。
 function confirmedScanConflict(cause:unknown){return cause instanceof Error&&/^(?:Error invoking remote method ['"]localLibrary:request['"]: (?:Error: )?)?\[INVENTORY_CONFLICT\](?:\s|$)/u.test(cause.message)}
@@ -145,7 +158,8 @@ async function locate(track:LocalTrack){await action(async()=>{const asset=await
 async function confirm(id:string){if(!selection.value||!confirming.value)return;const body={...selection.value,commandId:id,userConfirmed:true as const};await action(async()=>{await api.confirmLocalRelocation(body);if(live){selection.value=null;candidates.value=null;confirming.value=false}})}
 async function jobPage(direction:number){jobOffset.value=Math.max(0,jobOffset.value+direction*200);clearTimeout(timer);await reload()}
 async function page(direction:number){offset.value=Math.max(0,offset.value+direction*50);clearTimeout(timer);await reload()}
-watch(fileRecoveryOpen,()=>{if(live)void reload()})
+watch(()=>props.workspace?.state.value?.libraries.some(lib=>lib.scanState==='queued'||lib.scanState==='running'),active=>{if(live&&active)void reload(false)})
+watch(fileRecoveryOpen,()=>{if(live)void reload(true)})
 watch(rejectedOpen,open=>{if(live&&open)void loadRejected()})
 watch(candidates,value=>{if(value)fileRecoveryOpen.value=true})
 watch(()=>relocation.isOpen.value,open=>{if(!open&&live&&relocation.capable)void relocation.activateSettings()})
@@ -192,7 +206,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
             <div class="library-card-actions">
               <button v-if="card.job&&(card.job.phase==='pending'||card.job.phase==='running')" type="button" :disabled="busy" @click="control(card.job,'pause')">暂停扫描</button>
               <button v-else-if="card.job?.phase==='paused'" type="button" class="primary-button" :disabled="busy" @click="control(card.job,'resume')">继续扫描</button>
-              <button v-else-if="awaitingScan(card)" type="button" :disabled="busy" @click="reload">刷新扫描状态</button>
+              <button v-else-if="awaitingScan(card)" type="button" :disabled="busy" @click="reload()">刷新扫描状态</button>
               <button v-else type="button" :disabled="busy||!card.root||card.root.availability!=='ONLINE'||props.workspace?.locked.value" @click="card.root&&scan(card.root)">{{needsLibraryUpdate(card)||card.job?.phase==='cancelled'||card.job?.phase==='failed'?'更新音乐库':'增量扫描'}}</button>
             </div>
           </div>

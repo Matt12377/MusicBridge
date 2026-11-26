@@ -1165,12 +1165,14 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     await runLibraryShutdownStep('runtime.connections', () => options.collectionRepository?.close());
     await runLibraryShutdownStep('runtime.control', () => control.stop());
     removeControllerListener();
-    await runLibraryShutdownStep('runtime.roon', () => roon.shutdown());
-    await runLibraryShutdownStep('runtime.lyrics', () => lyrics.shutdown());
+    let roonShutdownError: unknown;
+    try { await runLibraryShutdownStep('runtime.roon', () => roon.shutdown()); } catch (error) { roonShutdownError = error; }
+    try { await runLibraryShutdownStep('runtime.lyrics', () => lyrics.shutdown()); } catch (error) { roonShutdownError ??= error; }
     registry.revokeAll();
     await runLibraryShutdownStep('runtime.gateway', () => gateway.stop());
     if (ownerCloseFailed) throw ownerCloseError;
     if(localCloseError)throw localCloseError;
+    if (roonShutdownError) throw roonShutdownError;
   };
 
   const diagnosticCounters = (): DiagnosticResourceCounters => {

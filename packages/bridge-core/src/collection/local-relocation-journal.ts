@@ -290,7 +290,7 @@ function scanFact(value: unknown): value is RelocationBoundScanFact {
     || value.state.outcome !== 'accepted' || value.state.failureCode !== null || !record(value.state.readFacts, ['technical', 'coverEvidence', 'readEvidence'])) return false;
   const evidence = value.state.readFacts.readEvidence;
   return record(evidence, ['bytesRead', 'readCalls', 'maxReadBytes', 'allocationBytes', 'elapsedMs', 'wholeAudioHash', 'wholeAudioDecode'])
-    && integer(evidence.bytesRead, 0, 33_554_432) && integer(evidence.readCalls) && integer(evidence.maxReadBytes, 0, 8_388_608) && integer(evidence.allocationBytes, 0, 67_108_864)
+    && integer(evidence.bytesRead, 0, 67_108_864) && integer(evidence.readCalls) && integer(evidence.maxReadBytes, 0, 16_777_216) && integer(evidence.allocationBytes, 0, 134_217_728)
     && typeof evidence.elapsedMs === 'number' && Number.isFinite(evidence.elapsedMs) && evidence.elapsedMs >= 0 && evidence.wholeAudioHash === false && evidence.wholeAudioDecode === false;
 }
 function locationFact(value: unknown): value is RelocationLocationFact {

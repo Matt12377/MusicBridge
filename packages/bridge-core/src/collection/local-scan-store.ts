@@ -252,11 +252,11 @@ export function isScanReadFacts(v: unknown): v is ScanReadFacts {
     || !finiteNonnegative(v.technical.durationSeconds) || v.technical.durationSeconds === 0)) return false;
   for (const cover of v.coverEvidence) if (!record(cover) || !closed(cover, ['mime', 'bytes', 'sha256', 'evidence'])
     || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
-    || cover.bytes < 1 || cover.bytes > 4 * 1024 * 1024 || !hash(cover.sha256) || cover.evidence !== 'encoded-bytes-magic-and-digest') return false;
+    || cover.bytes < 1 || cover.bytes > 16 * 1024 * 1024 || !hash(cover.sha256) || cover.evidence !== 'encoded-bytes-magic-and-digest') return false;
   const evidence = v.readEvidence;
   for (const key of ['bytesRead', 'readCalls', 'maxReadBytes', 'allocationBytes']) if (typeof evidence[key] !== 'number' || !Number.isSafeInteger(evidence[key]) || (evidence[key] as number) < 0) return false;
-  return (evidence.bytesRead as number) <= 32 * 1024 * 1024 && (evidence.maxReadBytes as number) <= 8 * 1024 * 1024
-    && (evidence.allocationBytes as number) <= 64 * 1024 * 1024 && finiteNonnegative(evidence.elapsedMs)
+  return (evidence.bytesRead as number) <= 64 * 1024 * 1024 && (evidence.maxReadBytes as number) <= 16 * 1024 * 1024
+    && (evidence.allocationBytes as number) <= 128 * 1024 * 1024 && finiteNonnegative(evidence.elapsedMs)
     && evidence.wholeAudioHash === false && evidence.wholeAudioDecode === false;
 }
 /** job标识扫描合同，item保真实解析器版本；只有显式CUE输入合同允许限定混族，旧job不扩族。 */

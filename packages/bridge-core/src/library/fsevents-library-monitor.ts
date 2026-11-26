@@ -260,7 +260,7 @@ export async function startLibraryMonitor(bundle: LibraryWatchBundle, options: {
   if (currentBundle.programSha256 !== bundle.programSha256 || currentBundle.programBytes !== bundle.programBytes) return fail();
   const child = spawn(path.join(bundle.root, 'mb-library-watch'), ['--watch-fd'], { detached: true, shell: false,
     env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' }, stdio: ['pipe','pipe','pipe',options.root.fd] });
-  const raw = [[],[]] as Buffer[][]; let rawBytes = 0, partial = '', ready = false, acknowledged = false, closing = false;
+  const raw = [[],[]] as Buffer[][]; let stdoutRetained = 0, stderrBytes = 0, partial = '', ready = false, acknowledged = false, closing = false;
   let invalidationsObserved = 0, callbacksAfterStop = 0, failure: unknown = null, processExited = false;
   const callbacks = new Set<Promise<void>>();
   const kill = (): void => { if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') failure ??= error; } };
@@ -268,7 +268,10 @@ export async function startLibraryMonitor(bundle: LibraryWatchBundle, options: {
   const started = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   const startTimer = setTimeout(() => { failure ??= new Error('目录监听未在期限内启动。'); readyReject(failure); kill(); }, 1500);
   child.stdout!.on('data', (bytes: Buffer) => {
-    rawBytes += bytes.length; if (rawBytes > 65536) { failure ??= new Error('目录监听回显超过预算。'); kill(); return; } raw[0]!.push(bytes);
+    if (bytes.length > 65536 || partial.length + bytes.length > 65536) { failure ??= new Error('目录监听回显超过预算。'); kill(); return; }
+    // 长时监听只保留最近 64 KiB 回显窗口，避免累计正常 INVALIDATE 事件超过 64 KiB 误杀健康监听进程。
+    raw[0]!.push(bytes); stdoutRetained += bytes.length;
+    while (stdoutRetained > 65536 && raw[0]!.length > 1) { stdoutRetained -= raw[0]!.shift()!.length; }
     partial += bytes.toString('utf8');
     for (;;) {
       const at = partial.indexOf('\n'); if (at < 0) break; const line = partial.slice(0, at); partial = partial.slice(at + 1);
@@ -290,7 +293,7 @@ export async function startLibraryMonitor(bundle: LibraryWatchBundle, options: {
       }
     }
   });
-  child.stderr!.on('data', (bytes: Buffer) => { rawBytes += bytes.length; if (rawBytes > 65536) { failure ??= new Error('目录监听回显超过预算。'); kill(); } else raw[1]!.push(bytes); });
+  child.stderr!.on('data', (bytes: Buffer) => { stderrBytes += bytes.length; if (stderrBytes > 65536) { failure ??= new Error('目录监听回显超过预算。'); kill(); } else raw[1]!.push(bytes); });
   child.stdin!.on('error', error => { failure ??= error; readyReject(error); kill(); });
   child.once('error', error => { failure ??= error; readyReject(error); });
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('close', (code, signal) => {
@@ -398,12 +401,15 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
         try { receipt = await entry.monitor.stop(); } catch (error) { failed(entry, error); }
       }
       await Promise.allSettled([...entry.callbacks]);
+      let monitorUnconfirmed = false;
       if (entry.monitor) {
         const state = entry.monitor.inspect();
         if (!receipt || !state.exited || state.failed || !state.acknowledged || state.callbacksAfterStop !== 0
           || !receipt.pidClosed || !receipt.stopAcknowledged || receipt.callbacksAfterStop !== 0) {
           failed(entry, entry.failure ?? new Error('目录监听原生进程关闭未确认。'));
-          throw entry.failure;
+          // 若子进程未确认退出，保留 lease 保持 fail-closed；若已确认退出且回调已收口，释放根目录 FD 防止泄漏。
+          if (!state.exited) throw entry.failure;
+          monitorUnconfirmed = true;
         }
       }
       if (entry.lease) {
@@ -414,6 +420,7 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EBADF') throw error; }
         entry.lease = null; entry.root = null; entry.identity = null;
       }
+      if (monitorUnconfirmed) throw entry.failure;
       if (entry.failure !== null || performance.now() >= deadline) throw entry.failure ?? new Error('目录监听原关闭期限已到。');
       entry.status = 'disabled'; return receipt;
     })();
@@ -466,7 +473,7 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
     } catch (error) {
       // 仅当全部物理资源（原生进程、回调、目录FD）均已核实关闭时，允许移除失败的旧监听条目；否则保持fail-closed。
       const native = entry.monitor?.inspect();
-      const monitorClosed = !entry.monitor || (native?.exited === true && !native.closing && native.callbacksAfterStop === 0);
+      const monitorClosed = !entry.monitor || (native?.exited === true && native.callbacksAfterStop === 0);
       if (!entry.lease && !entry.root && entry.callbacks.size === 0 && monitorClosed) {
         if (entries.get(rootId) === entry) entries.delete(rootId);
         return null;

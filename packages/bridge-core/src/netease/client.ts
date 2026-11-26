@@ -34,6 +34,7 @@ import {
   parseTrackSummaries,
   orderTrackSummariesByIds,
   parsePublicAccountProfile,
+  parseLoginStatusOutcome,
 } from './parse.js';
 import type {
   Page,
@@ -529,10 +530,18 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
 
   async verifyCredentialStatus(credential: string): Promise<CredentialVerificationStatus> {
     try {
-      return parseLoginStatusResponse(
+      return parseLoginStatusOutcome(
         await this.api.login_status({ cookie: credential }),
-      ) ? 'authorized' : 'expired'
-    } catch {
+      )
+    } catch (error) {
+      if (error && typeof error === 'object') {
+        const record = error as { status?: unknown; body?: { code?: unknown } }
+        const status = Number(record.status)
+        const bodyCode = Number(record.body?.code)
+        if (status === 301 || status === 302 || bodyCode === 301 || bodyCode === 302) {
+          return 'expired'
+        }
+      }
       return 'unavailable'
     }
   }

@@ -589,7 +589,9 @@ export function parseQrCheckResponse(response: unknown): {
   };
 }
 
-export function parseLoginStatusResponse(response: unknown): boolean {
+export function parseLoginStatusOutcome(
+  response: unknown,
+): 'authorized' | 'expired' | 'unavailable' {
   const body = bodyOf(response);
   const data = isRecord(body.data) ? body.data : undefined;
   const hasLoginStatusField =
@@ -599,10 +601,18 @@ export function parseLoginStatusResponse(response: unknown): boolean {
       Object.prototype.hasOwnProperty.call(data, 'account'));
   const statusPayload = hasLoginStatusField ? data : body;
   const code = numeric(statusPayload?.code) ?? numeric(body.code);
-  if (code !== 200) return false;
-  return Boolean(
-    isRecord(statusPayload?.profile) || isRecord(statusPayload?.account),
-  );
+  if (code === 301 || code === 302) return 'expired';
+  if (code !== 200) return 'unavailable';
+  const account = isRecord(statusPayload?.account) ? statusPayload.account : undefined;
+  const profile = isRecord(statusPayload?.profile) ? statusPayload.profile : undefined;
+  if (account?.anonimousUser === true) return 'expired';
+  if (profile) return 'authorized';
+  if (account && statusPayload?.profile !== null) return 'authorized';
+  return 'expired';
+}
+
+export function parseLoginStatusResponse(response: unknown): boolean {
+  return parseLoginStatusOutcome(response) === 'authorized';
 }
 
 export function parseTrackMetadata(

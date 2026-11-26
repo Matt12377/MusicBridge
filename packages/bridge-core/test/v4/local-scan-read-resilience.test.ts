@@ -274,3 +274,112 @@ test('V4 resilience：扫描期间源根突然离线（模拟 SMB 断连）暂�
   assert.equal(done.phase, 'completed');
   assert.equal(done.progress.accepted, '2');
 });
+
+test('V4 resilience：5.67 MiB 大内嵌封面与 64 MiB 预算内文件正常准备并通过批校验，不触发 SCAN_READ_FAILED', { timeout: 20_000 }, async t => {
+  const w = await setupWorkspace(t);
+  await mkdir(path.join(w.media, '大封面专辑'), { recursive: true });
+  await writeFile(path.join(w.media, '大封面专辑/01. HELL.flac'), Buffer.from('fLaC合成大封面音频'), { flag: 'wx' });
+
+  const gate = createScanReadAdmission({ isBusy: () => false, isDisplayBusy: () => false, concurrency: 2 });
+  const context = { epoch: randomUUID(), datasetId: w.datasetId };
+  const projection: DatasetProjectionPort = {
+    async call(command, payload) {
+      if (command === 'scanReadAcquire') return gate.acquire(context) as never;
+      if (command === 'scanReadWatchRevocation') return gate.watchRevocation(context, (payload as { permitId: string }).permitId) as never;
+      if (command === 'scanReadRelease') return gate.release(context, (payload as { permitId: string }).permitId) as never;
+      throw new Error(`Unexpected command ${String(command)}`);
+    },
+  };
+  const largeCoverReader: MetadataReaderPort = {
+    async read(input, signal) {
+      return withCheckedReadonlyMetadataSource(input.root, input.relative, input.expectedSignature, signal!, async () => ({
+        status: 'ok' as const,
+        parserVersion: RUST_MEDIA_METADATA_PARSER_VERSION,
+        fields: { album: '大封面专辑', title: 'HELL', artists: ['测试艺人'] },
+        technical: {
+          container: 'FLAC' as const, codec: 'FLAC', lossless: true, sampleRateHz: 44100,
+          channels: 2, bitsPerSample: 16, durationSeconds: 210, evidence: 'bounded-parser-reported' as const,
+        },
+        coverEvidence: [{ mime: 'image/jpeg', bytes: 5_946_261, sha256: 'a'.repeat(64), evidence: 'encoded-bytes-magic-and-digest' as const }],
+        readEvidence: {
+          bytesRead: 6_291_456, readCalls: 3, maxReadBytes: 6_000_000, allocationBytes: 12_582_912,
+          elapsedMs: 12, wholeAudioHash: false, wholeAudioDecode: false,
+        },
+      }));
+    },
+    async close() {},
+  };
+  const coordinator = createLocalScanCoordinator({
+    repository: w.repository, datasetId: w.datasetId, assertCurrent() {},
+    projection, reader: largeCoverReader,
+  });
+  t.after(async () => {
+    await coordinator.close();
+    gate.close();
+    w.repository.close();
+  });
+
+  const started = coordinator.start({ commandId: randomUUID(), libraryRootId: w.root.id, expectedRootRevision: w.root.revision });
+  await coordinator.privateWait(started.jobId);
+  const done = coordinator.get(started.jobId);
+  assert.equal(done.phase, 'completed');
+  assert.equal(done.failureCode, null);
+  assert.deepEqual(done.progress, { visited: '1', accepted: '1', rejected: '0' });
+  const state = w.repository.localScan.privateCurrentFileState(w.root.id, '大封面专辑/01. HELL.flac');
+  assert.equal(state?.value.outcome, 'accepted');
+});
+
+test('V4 resilience：单文件 WORKER_FAILED 记为单曲跳过而不令整库失败，QUEUE_FULL 退让为 paused', { timeout: 20_000 }, async t => {
+  const w = await setupWorkspace(t);
+  await mkdir(path.join(w.media, '混合专辑'), { recursive: true });
+  await writeFile(path.join(w.media, '混合专辑/01. 正常.wav'), Buffer.from('合成正常音频'), { flag: 'wx' });
+  await writeFile(path.join(w.media, '混合专辑/02. 坏文件.wav'), Buffer.from('合成坏文件音频'), { flag: 'wx' });
+
+  const gate = createScanReadAdmission({ isBusy: () => false, isDisplayBusy: () => false, concurrency: 2 });
+  const context = { epoch: randomUUID(), datasetId: w.datasetId };
+  const projection: DatasetProjectionPort = {
+    async call(command, payload) {
+      if (command === 'scanReadAcquire') return gate.acquire(context) as never;
+      if (command === 'scanReadWatchRevocation') return gate.watchRevocation(context, (payload as { permitId: string }).permitId) as never;
+      if (command === 'scanReadRelease') return gate.release(context, (payload as { permitId: string }).permitId) as never;
+      throw new Error(`Unexpected command ${String(command)}`);
+    },
+  };
+  let queueFullOnce = true;
+  const flakyReader: MetadataReaderPort = {
+    async read(input, signal) {
+      if (input.relative.includes('01.') && queueFullOnce) {
+        queueFullOnce = false;
+        return { status: 'failure', code: 'QUEUE_FULL', readEvidence: null };
+      }
+      if (input.relative.includes('02.')) {
+        return { status: 'failure', code: 'WORKER_FAILED', readEvidence: null };
+      }
+      return createReader().read(input, signal);
+    },
+    async close() {},
+  };
+  const coordinator = createLocalScanCoordinator({
+    repository: w.repository, datasetId: w.datasetId, assertCurrent() {},
+    projection, reader: flakyReader,
+  });
+  t.after(async () => {
+    await coordinator.close();
+    gate.close();
+    w.repository.close();
+  });
+
+  const started = coordinator.start({ commandId: randomUUID(), libraryRootId: w.root.id, expectedRootRevision: w.root.revision });
+  await coordinator.privateWait(started.jobId);
+  const paused = coordinator.get(started.jobId);
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.failureCode, null);
+
+  coordinator.resume({ commandId: randomUUID(), jobId: paused.jobId, expectedRevision: paused.jobRevision });
+  await coordinator.privateWait(paused.jobId);
+  const done = coordinator.get(paused.jobId);
+  assert.equal(done.phase, 'completed');
+  assert.equal(done.failureCode, null);
+  assert.deepEqual(done.progress, { visited: '2', accepted: '1', rejected: '1' });
+  assert.equal(w.repository.localScan.privateCurrentFileState(w.root.id, '混合专辑/02. 坏文件.wav')?.value.outcome, 'rejected');
+});

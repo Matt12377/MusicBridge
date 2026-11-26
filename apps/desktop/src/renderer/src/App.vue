@@ -20,6 +20,7 @@ import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
 import AlbumAmbientBackground from './components/AlbumAmbientBackground.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
+import { localPlaybackSeekAllowed } from './components/player/details.js'
 import HomeView from './components/HomeView.vue'
 import SafeArtwork from './components/SafeArtwork.vue'
 import NowPlayingView from './components/NowPlayingView.vue'
@@ -2370,7 +2371,7 @@ onUnmounted(() => {
           :track-like-state="trackLikeState"
           :track-like-available="playbackSource === 'netease' || nativeRoonHasNeteaseMatch || localTrackFavoriteDescriptor !== null"
           :playback-source="playbackSource"
-          :seek-allowed="selectedZone?.seekAllowed === true && playbackSyncStatus === 'ready'"
+          :seek-allowed="selectedZone?.seekAllowed === true && playbackSyncStatus === 'ready' && localPlaybackSeekAllowed(playbackState, selectedZone?.zoneId)"
           @back="exitNowPlaying"
           @previous="previousTrack"
           @toggle-playback="togglePlayback"

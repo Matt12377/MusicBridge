@@ -221,12 +221,21 @@ export function createMobileRoonRemoteBackend(options: {
             const rawId = body.trackId.trim();
             const source = body.source === 'netease' || rawId.startsWith('nt:') ? 'netease' : 'local';
             if (source === 'netease') {
-              const cleaned = rawId.replace(/^nt:/u, '');
-              await options.port.playNeteaseTrack(cleaned);
+              const ntMatch = /^nt:[a-f0-9]{16}:([1-9][0-9]{0,31})$/u.exec(rawId)
+                ?? /^(?:nt:)?([1-9][0-9]{0,31})$/u.exec(rawId);
+              if (!ntMatch) {
+                throw new MobileServiceError(400, 'INVALID_REQUEST');
+              }
+              await options.port.playNeteaseTrack(ntMatch[1]!);
               message = '已将当前网易云曲目投送到家里音响播放。';
             } else {
-              const cleaned = rawId.replace(/^lt:/u, '');
-              const res = await options.port.playLocalTrack(cleaned);
+              const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+              const localMatch = new RegExp(`^(?:mt|lt):${uuid}:(${uuid}):(?:[a-f0-9]{64}|${uuid})$`, 'u').exec(rawId)
+                ?? new RegExp(`^(${uuid})$`, 'u').exec(rawId);
+              if (!localMatch) {
+                throw new MobileServiceError(400, 'INVALID_REQUEST');
+              }
+              const res = await options.port.playLocalTrack(localMatch[1]!);
               ok = res.ok;
               message = res.message;
             }

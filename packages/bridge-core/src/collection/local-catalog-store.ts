@@ -1683,11 +1683,14 @@ export function createLocalCatalogStore(access: Access) {
   }
   function legacyProjectionFor(db:DatabaseSync):LegacyLinksProjection {
     certificateFor(db);const audited=legacyAudits.get(db);if(!audited)return legacyLinksFail('RECOVERY_REQUIRED');if(typeof audited==='string')return legacyLinksFail(audited);
-    const rows=db.prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? ORDER BY rowid LIMIT 513').all(audited.highWater);
-    if(rows.length>512)return legacyLinksFail('BUDGET_EXCEEDED');if(!rows.length)return audited;
+    const highWater=Number(db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()!.n);
+    if(!Number.isSafeInteger(highWater)||highWater<audited.highWater)return corrupt();if(highWater===audited.highWater)return audited;
+    const rows=db.prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? AND rowid<=? AND operation=? ORDER BY rowid LIMIT 513').all(audited.highWater,highWater,LOCAL_LEGACY_LINKS_OPERATION);
+    if(rows.length>512)return legacyLinksFail('BUDGET_EXCEEDED');
+    if(!rows.length){const next=copyLegacyLinksProjection(audited);next.highWater=highWater;legacyAudits.set(db,next);return next;}
     const next=copyLegacyLinksProjection(audited);
-    for(const row of rows){boundedRow(row);const n=Number(row._ledger_rowid);if(!Number.isSafeInteger(n)||n<=next.highWater)return corrupt();if(row.operation===LOCAL_LEGACY_LINKS_OPERATION)projectLegacyLinksEvent(next,readLegacyLinksEvent(row));next.highWater=n;}
-    legacyAudits.set(db,next);return next;
+    for(const row of rows){boundedRow(row);const n=Number(row._ledger_rowid);if(!Number.isSafeInteger(n)||n<=next.highWater)return corrupt();projectLegacyLinksEvent(next,readLegacyLinksEvent(row));next.highWater=n;}
+    next.highWater=highWater;legacyAudits.set(db,next);return next;
   }
   function sourceProjectionFor(db:DatabaseSync):SourceWritesProjection{
     certificateFor(db);const saved=sourceWritesAudits.get(db);if(!saved)return sourceWritesFail('RECOVERY_REQUIRED');

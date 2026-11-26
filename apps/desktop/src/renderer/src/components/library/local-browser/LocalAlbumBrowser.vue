@@ -49,7 +49,7 @@ const selectedAlbums = computed(() => props.state.items.filter(album => selected
 const canOpenBatch = computed(() => props.managementAvailable && selectedAlbums.value.length > 0 && selectedAlbums.value.length <= LOCAL_ALBUM_BATCH_LIMIT && !props.state.initialLoading && !props.state.refreshing)
 const filters: readonly LocalAlbumFilter[] = ['all', ...LOCAL_ALBUM_STATUSES]
 type QuickAlbumViewFilter = 'all' | 'missing-artwork' | 'dsd' | 'hires' | 'flac' | 'wav'
-const quickFilter = ref<QuickAlbumViewFilter>('all')
+const quickFilter = ref<QuickAlbumViewFilter>(props.state.filter === 'missing-artwork' ? 'missing-artwork' : 'all')
 const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string }[] = [
   { value: 'all', label: '全部格式' },
   { value: 'missing-artwork', label: '仅缺封面' },
@@ -61,17 +61,26 @@ const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string 
 function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter): boolean {
   if (mode === 'all') return true
   if (mode === 'missing-artwork') {
+    if (props.state.filter === 'missing-artwork') return true
     const art = props.state.artwork[album.id]
     return !album.artworkAvailable || album.artworkState === 'missing' || art?.status === 'missing' || album.statuses.includes('missing-artwork')
   }
   const hay = `${album.versionLabel ?? ''} ${album.sourceLabel ?? ''} ${album.title}`.toLowerCase()
-  if (mode === 'dsd') return /\b(dsd|dsf|dff|sacd|dsd64|dsd128|dsd256|dsd512)\b/u.test(hay)
-  if (mode === 'hires') return /\b(hi-?res|24-?bit|24bit|96k|192k|88\.2k|176\.4k|352\.8k|384k|dxd|mqa)\b/u.test(hay)
-  if (mode === 'flac') return /\bflac\b/u.test(hay)
-  if (mode === 'wav') return /\bwav\b/u.test(hay)
+  if (mode === 'dsd') return /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'hires') return /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'flac') return /(?:^|[^a-z0-9])flac(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'wav') return /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
   return true
 }
 const displayedAlbums = computed(() => quickFilter.value === 'all' ? props.state.items : props.state.items.filter(album => matchesQuickFilter(album, quickFilter.value)))
+function selectQuickFilter(mode: QuickAlbumViewFilter): void {
+  quickFilter.value = mode
+  if (mode === 'missing-artwork') {
+    if (props.state.filter !== 'missing-artwork') setFilter('missing-artwork')
+  } else if (props.state.filter === 'missing-artwork') {
+    setFilter('all')
+  }
+}
 const rootLabels = { ONLINE: '目录可读取', SOURCE_ROOT_OFFLINE: '源目录离线', REVOKED: '目录许可已撤销' }
 const selectedRoot = computed(() => props.roots.find(item => item.root.id === props.state.selectedAlbum?.rootId))
 const sourceUnavailable = computed(() => !!selectedRoot.value && selectedRoot.value.availability !== 'ONLINE')
@@ -86,6 +95,8 @@ function submitSearch(filter = props.state.filter): void {
 }
 function setFilter(filter: LocalAlbumFilter): void {
   if (!props.readAvailable || props.state.filter === filter) return
+  if (filter === 'missing-artwork') quickFilter.value = 'missing-artwork'
+  else if (quickFilter.value === 'missing-artwork') quickFilter.value = 'all'
   emit('search', { query: props.state.query, rootId: props.state.rootId, filter })
 }
 function selectAlbum(album: LocalAlbumSummary, event: MouseEvent): void {
@@ -97,11 +108,12 @@ function selectAlbum(album: LocalAlbumSummary, event: MouseEvent): void {
   emit('select', album, scrollTop)
 }
 function toggleSelection(album: LocalAlbumSummary, event: MouseEvent): void {
-  if (!props.showControls || !props.readAvailable || !props.state.items.some(item => item.id === album.id)) return
-  const next = new Set(selectedAlbumIds.value), index = props.state.items.findIndex(item => item.id === album.id)
-  const anchor = props.state.items.findIndex(item => item.id === selectionAnchor)
+  const visible = displayedAlbums.value
+  if (!props.showControls || !props.readAvailable || !visible.some(item => item.id === album.id)) return
+  const next = new Set(selectedAlbumIds.value), index = visible.findIndex(item => item.id === album.id)
+  const anchor = visible.findIndex(item => item.id === selectionAnchor)
   if (event.shiftKey && anchor >= 0) {
-    for (const item of props.state.items.slice(Math.min(index, anchor), Math.max(index, anchor) + 1)) next.add(item.id)
+    for (const item of visible.slice(Math.min(index, anchor), Math.max(index, anchor) + 1)) next.add(item.id)
   } else {
     if (next.has(album.id)) next.delete(album.id); else next.add(album.id)
   }
@@ -121,8 +133,9 @@ function requestBatch(): void {
 }
 function selectReadAlbums(): void {
   if (!props.readAvailable || props.state.initialLoading || props.state.refreshing) return
-  if (props.state.items.length > LOCAL_ALBUM_BATCH_LIMIT) { selectionMessage.value = `已读取超过 ${LOCAL_ALBUM_BATCH_LIMIT} 张，不能截取一部分冒充全选；整个库请使用工作台的全库任务。`; return }
-  selectedAlbumIds.value = new Set(props.state.items.map(value => value.id)); emit('update:selectedAlbumIds', [...selectedAlbumIds.value]); selectionMessage.value = ''
+  const visible = displayedAlbums.value
+  if (visible.length > LOCAL_ALBUM_BATCH_LIMIT) { selectionMessage.value = `已读取超过 ${LOCAL_ALBUM_BATCH_LIMIT} 张，不能截取一部分冒充全选；整个库请使用工作台的全库任务。`; return }
+  selectedAlbumIds.value = new Set(visible.map(value => value.id)); emit('update:selectedAlbumIds', [...selectedAlbumIds.value]); selectionMessage.value = ''
 }
 function captureScroll(): void { if (!props.state.selectedAlbum && scrollRoot) emit('update:scrollTop', scrollRoot.scrollTop) }
 function retryBackgroundPage(): void {
@@ -150,6 +163,10 @@ watch(() => props.state.scrollTop, (top, previous) => {
 })
 watch(() => props.state.query, value => { queryDraft.value = value })
 watch(() => props.state.rootId, value => { rootDraft.value = value ?? '' })
+watch(() => props.state.filter, value => {
+  if (value === 'missing-artwork') quickFilter.value = 'missing-artwork'
+  else if (quickFilter.value === 'missing-artwork') quickFilter.value = 'all'
+})
 watch([() => props.state.query, () => props.state.rootId, () => props.state.filter], () => clearSelection())
 watch([() => props.state.items, () => props.state.initialLoading, () => props.state.refreshing], () => {
   if (props.state.initialLoading || props.state.refreshing) return
@@ -200,7 +217,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <label class="local-album-root-filter"><span class="visually-hidden">专辑来源目录</span><select v-model="rootDraft" :disabled="!props.readAvailable" aria-label="专辑来源目录"><option value="">全部已加入目录</option><option v-for="item in props.roots" :key="item.root.id" :value="item.root.id">{{ item.label }} · {{ rootLabels[item.availability] }}</option></select></label><button type="submit" class="secondary-button" :disabled="!props.readAvailable">搜索</button>
       </form>
       <div v-if="props.showControls" class="local-album-filters" role="group" aria-label="本地专辑筛选"><button v-for="filter in filters" :key="filter" type="button" class="text-button local-album-filter" :class="{ 'is-selected': props.state.filter === filter }" :aria-pressed="props.state.filter === filter" :disabled="!props.readAvailable" @click="setFilter(filter)">{{ LOCAL_ALBUM_FILTER_LABELS[filter] }} <span v-if="props.state.loaded">{{ props.state.counts[filter] }}</span></button></div>
-      <div v-if="props.state.loaded && props.state.items.length" class="local-album-quick-filters" role="group" aria-label="格式与封面快捷筛选">
+      <div v-if="props.state.loaded && (props.state.items.length || props.state.filter !== 'all' || quickFilter !== 'all')" class="local-album-quick-filters" role="group" aria-label="格式与封面快捷筛选">
         <button
           v-for="opt in quickFilterOptions"
           :key="opt.value"
@@ -208,17 +225,18 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
           class="quick-filter-chip"
           :class="{ 'is-active': quickFilter === opt.value }"
           :aria-pressed="quickFilter === opt.value"
-          @click="quickFilter = opt.value"
+          :disabled="!props.readAvailable"
+          @click="selectQuickFilter(opt.value)"
         >
           {{ opt.label }}
         </button>
-        <span v-if="quickFilter !== 'all'" class="quick-filter-count">当前匹配 {{ displayedAlbums.length }} / {{ props.state.items.length }} 张</span>
+        <span v-if="quickFilter !== 'all'" class="quick-filter-count">{{ quickFilter === 'missing-artwork' && props.state.filter === 'missing-artwork' ? `共 ${props.state.total} 张缺封面` : `当前匹配 ${displayedAlbums.length} / ${props.state.items.length} 张` }}</span>
       </div>
       <div v-if="props.showControls" class="local-album-result-summary" aria-live="polite"><span v-if="props.state.loaded">{{ props.state.total }} 张专辑<span v-if="props.state.query"> · “{{ props.state.query }}”</span></span><span v-if="props.state.initialLoading || props.state.refreshing" role="status">正在读取…</span><span v-if="props.state.stale">正在显示上次成功读取的结果</span><span v-if="!props.managementAvailable">整理工作台尚未接入</span></div>
       <div v-if="props.showControls && selectedAlbums.length" class="local-album-selection-bar" role="group" aria-label="已选择的本地专辑"><span role="status" aria-live="polite">已选择 {{ selectedAlbums.length }} 张专辑</span><button type="button" class="secondary-button" :disabled="!canOpenBatch" @click="requestBatch"><i class="bi bi-sliders" aria-hidden="true"></i> 批量整理</button><button type="button" class="text-button" @click="clearSelection(true)">取消选择</button></div>
       <div v-if="props.showControls" class="local-album-selection-tools">
         <p class="local-album-selection-help">单击打开专辑；使用选择按钮或 Cmd/Ctrl 多选，Shift 按当前已读取顺序连续选择。</p>
-        <button type="button" class="text-button" :disabled="!props.readAvailable || props.state.initialLoading || props.state.refreshing || !props.state.items.length" @click="selectReadAlbums()">全选当前已读取专辑</button>
+        <button type="button" class="text-button" :disabled="!props.readAvailable || props.state.initialLoading || props.state.refreshing || !displayedAlbums.length" @click="selectReadAlbums()">全选当前已读取专辑</button>
       </div>
       <p v-if="selectionMessage" class="persistent-error" role="status">{{ selectionMessage }}</p>
       <p v-if="props.state.refreshError || props.state.error && props.state.items.length" class="persistent-error" role="alert">{{ props.state.refreshError || props.state.error }} <button type="button" class="inline-action" :disabled="props.state.refreshing" @click="emit('retry')">重试读取</button></p>
@@ -230,7 +248,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <span v-else>封面检查进度 {{ props.state.backgroundArtwork.completed }} / {{ props.state.backgroundArtwork.total }}</span>
         <span v-if="props.state.loadMoreError" class="persistent-error" role="alert">{{ props.state.loadMoreError }} <button type="button" class="inline-action" :disabled="!props.state.active || !props.readAvailable || props.state.initialLoading || props.state.refreshing || props.state.loadingMore" @click="retryBackgroundPage">重试载入专辑</button></span>
       </div>
-      <LocalAlbumGrid ref="grid" :albums="displayedAlbums" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
+      <LocalAlbumGrid ref="grid" :albums="displayedAlbums" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all' || quickFilter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
     </div>
     <LocalAlbumDetail v-if="props.state.selectedAlbum" ref="detail" :back-label="props.backLabel" :show-management-actions="props.showControls" :album="props.state.selectedAlbum" :tracks="props.state.tracks" :artwork="props.state.artwork[props.state.selectedAlbum.id]" :total="props.state.trackTotal" :has-more="props.state.tracksHasMore" :initial-loading="props.state.detailLoading" :loading-more="props.state.detailLoadingMore" :error="props.state.detailError" :refresh-error="props.state.detailRefreshError" :load-more-error="props.state.detailLoadMoreError" :stale="props.state.detailStale" :playback-pending="props.playbackPending" :read-available="props.readAvailable" :management-available="props.managementAvailable" :source-unavailable="sourceUnavailable" :source-status="sourceStatus" @back="emit('back')" @play="emit('play', $event)" @queue="emit('queue', $event)" @play-next="emit('play-next', $event)" @open-track="emit('open-track', $event)" @retry="emit('retry-detail')" @load-more="emit('load-more-tracks')" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
   </section>

@@ -4,7 +4,7 @@ type Payload<C extends CommandOutboxTrackedCommand> = Extract<CommandOutboxReque
 type Result<C extends CommandOutboxTrackedCommand> = Extract<CommandOutboxDispatchResult, { command: C }>['result']
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value)
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
-const safeCodes = new Set(['OUTBOX_UNAVAILABLE', 'OUTBOX_CONFLICT', 'OUTBOX_SCOPE_MISMATCH', 'OUTBOX_LIMIT_EXCEEDED', 'OUTBOX_RESULT_UNKNOWN', 'INVALID_IPC_REQUEST', 'INVENTORY_CONFLICT'])
+const safeCodes = new Set(['OUTBOX_UNAVAILABLE', 'OUTBOX_CONFLICT', 'OUTBOX_SCOPE_MISMATCH', 'OUTBOX_LIMIT_EXCEEDED', 'OUTBOX_RESULT_UNKNOWN', 'INVALID_IPC_REQUEST', 'INVENTORY_CONFLICT', 'BACKUP_CONFLICT'])
 const failure = (code: string): Error => new Error(`[${code}] 操作回执尚未确认，请查看未确认操作；工作库变化后须重新加载。`)
 export type DatasetScope = () => Promise<string>
 

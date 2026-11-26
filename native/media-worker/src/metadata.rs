@@ -46,14 +46,15 @@ impl Tags {
     fn picture(&mut self, data: &[u8], reader: &mut RemoteReader<'_>, artwork: bool) -> Result<()> {
         // 数量预算按实际遇到的图片计算，未知编码即使省略证据也必须占用名额。
         self.picture_count = self.picture_count.saturating_add(1);
-        self.cover_bytes = self.cover_bytes.saturating_add(data.len()); reader.check()?;
-        let total_limit = if artwork { 16 * 1024 * 1024 } else { reader.budget.cover_bytes.max(16 * 1024 * 1024) };
-        let over_budget = data.len() > reader.budget.cover_bytes || self.cover_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 };
+        let next_bytes = self.cover_bytes.saturating_add(data.len()); reader.check()?;
+        let total_limit = if artwork { 8 * 1024 * 1024 } else { reader.budget.cover_bytes };
+        let over_budget = data.len() > reader.budget.cover_bytes || next_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 };
         if over_budget {
-            // 元数据扫描期间若单张或额外画册图超预算（且非小预算测试），跳过该图而不拒收整首音频。
-            if !artwork && reader.budget.cover_bytes >= 1024 * 1024 { return Ok(()); }
+            // 单张或额外画册图超预算（且非小预算测试）时跳过该图，不拒收整首音频或中断其余合规图片。
+            if reader.budget.cover_bytes >= 1024 * 1024 { return Ok(()); }
             return Err(Failure("BUDGET_EXCEEDED"));
         }
+        self.cover_bytes = next_bytes;
         if let Some(mime) = picture_mime(data) { reader.reserve(data.len())?; self.pictures.push(EncodedPicture { bytes: data.to_vec(), mime }); }
         Ok(())
     }
@@ -94,10 +95,13 @@ impl Tags {
                     ItemValue::Binary(value) => if value.len() > reader.budget.single_allocation_bytes { return Err(Failure("BUDGET_EXCEEDED")); },
                 }
             }
-            for (key, value) in [("title", tag.title()), ("artist", tag.artist()), ("album", tag.album())] {
-                if let Some(value) = value { self.field(key, value.into_owned(), reader)?; }
+            for (key, value) in [("title", tag.title()), ("album", tag.album())] {
+                if let Some(value) = value { self.field(key, value.replace('\0', "/"), reader)?; }
             }
             for value in tag.get_strings(&ItemKey::TrackArtist) { self.artist_value("artist", value, reader)?; }
+            if !self.fields.contains_key("artist") {
+                if let Some(value) = tag.artist() { self.artist_value("artist", &value, reader)?; }
+            }
             for value in tag.get_strings(&ItemKey::AlbumArtist) { self.artist_value("albumArtist", value, reader)?; }
             for (key, value) in [("year", tag.year()), ("disc", tag.disk()), ("track", tag.track())] {
                 if let Some(value) = value { self.field(key, value.to_string(), reader)?; }
@@ -140,10 +144,11 @@ fn id3_picture(bytes: &[u8], old: bool) -> Result<&[u8]> {
     let encoding = *bytes.first().ok_or(Failure("PARSE_FAILED"))?;
     if encoding > 3 { return Err(Failure("UNSUPPORTED")); }
     let mut at = if old {
-        if bytes.len() < 5 || ![&b"PNG"[..], &b"JPG"[..]].contains(&&bytes[1..4]) { return Err(Failure("UNSUPPORTED")); } 5
+        if bytes.len() < 5 || !matches!(bytes[1..4].to_ascii_uppercase().as_slice(), b"PNG" | b"JPG") { return Err(Failure("UNSUPPORTED")); } 5
     } else {
         let end = bytes.iter().skip(1).position(|b| *b == 0).map(|n| n + 1).ok_or(Failure("PARSE_FAILED"))?;
-        if end > 256 || ![&b"image/png"[..], &b"image/jpeg"[..]].contains(&&bytes[1..end]) { return Err(Failure("UNSUPPORTED")); }
+        let mime = bytes[1..end].to_ascii_lowercase();
+        if end > 256 || !matches!(mime.as_slice(), b"" | b"image/png" | b"image/jpeg" | b"image/jpg") { return Err(Failure("UNSUPPORTED")); }
         if bytes.len() <= end + 1 || bytes[end + 1] > 20 { return Err(Failure("PARSE_FAILED")); } end + 2
     };
     let step = if encoding == 1 || encoding == 2 { 2 } else { 1 }; let begin = at;
@@ -195,6 +200,8 @@ fn read_id3(reader: &mut RemoteReader<'_>, at: u64, bytes: usize, tags: &mut Tag
 
 fn generic_technical(container: &Container, kind: FileType, rate: u32, channels: u8, bits: Option<u8>, duration: Option<f64>) -> Result<Technical> {
     if rate == 0 || rate > 1_000_000_000 || channels == 0 || channels > 64 { return Err(Failure("PARSE_FAILED")); }
+    let bits = match bits { Some(0) => None, Some(b) if b > 64 => return Err(Failure("PARSE_FAILED")), other => other };
+    let duration = match duration { Some(d) if !d.is_finite() || d < 0.0 || d > 9_007_199_254_740_991.0 => return Err(Failure("PARSE_FAILED")), other => other };
     let mut result = if let Some(facts) = &container.facts { facts.clone() } else {
         let (codec, lossless) = match kind {
             FileType::Mpeg => ("MPEG 1 Layer 3", Some(false)), FileType::Mpc => ("musepack8", Some(false)),

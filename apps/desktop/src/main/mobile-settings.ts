@@ -251,6 +251,14 @@ export function createMobileConnectionSettings(options: {
         try { await save(intent); } catch { state = 'failed'; return busy(); } pref = intent;
         if (!pref.enabled) { state = 'off'; return snapshot(); }
         try { await start(); } catch { state = 'failed'; }
+        const own = active;
+        const currentState: string = state;
+        if (own && currentState === 'ready' && !closing) {
+          try {
+            const devices = await own.service.auth.devices();
+            if (active === own && !closing) return snapshot([...devices]);
+          } catch { if (active === own) state = 'failed'; }
+        }
         return snapshot();
       });
     },

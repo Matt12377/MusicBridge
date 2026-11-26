@@ -162,7 +162,7 @@ export async function createMobilePreparedCache(options: {
     if (Date.now() >= job.deadline - limits.quietReserveMs) return fail('RESOURCE_BUSY');
   }
   async function execute(job: Job): Promise<void> {
-    let writer: FileHandle | null = null, verification: FileHandle | null = null, workId: string | null = null, complete = false, quiet = true;
+    let writer: FileHandle | null = null, verification: FileHandle | null = null, workId: string | null = null, dirCreated = false, complete = false, quiet = true;
     try {
       const check = (): void => jobCheck(job), full = await hashMobileDsdSource(job.source, check), source = mobileDsdSourceIdentity(job.source);
       const key = hash([options.datasetId,source.identity,source.signature,full,MOBILE_DSD_RECIPE,options.converter.identity]);
@@ -174,7 +174,7 @@ export async function createMobilePreparedCache(options: {
         await verification.close(); verification = null;
       } else {
         await evictForReservation(); check(); await rootCurrent(); workId = randomUUID();
-        await mkdir(path.join(directory,workId),{mode:0o700}); occupied += limits.entryBytes;
+        await mkdir(path.join(directory,workId),{mode:0o700}); dirCreated = true; occupied += limits.entryBytes;
         const outputPath = path.join(directory,workId,'audio.flac');
         writer = await open(outputPath,constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW,0o600);
         await options.converter.convert(job.source,writer,check,limits.entryBytes); await writer.sync(); await writer.close(); writer = null;
@@ -215,10 +215,12 @@ export async function createMobilePreparedCache(options: {
       else {
       // 真 child close 已由 converter 证明；关闭所有写/核验FD后才回收本次 owned 半成品。
       await verification?.close(); await writer?.close();
-      if (workId && !complete) {
-        await rootCurrent(); await unlink(path.join(directory,workId,'audio.flac'));
+      if (workId && dirCreated && !complete) {
+        await rootCurrent();
+        await unlink(path.join(directory,workId,'audio.flac')).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
         await unlink(path.join(directory,workId,'manifest.json')).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
-        await rmdir(path.join(directory,workId)); occupied -= limits.entryBytes;
+        await rmdir(path.join(directory,workId)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
+        occupied -= limits.entryBytes;
       }
       for (const r of job.resources) r.job = null;
       // 首个 waiter 取消不能先关 shared job 的源FD。此处只在真实作业 quiet 后关退休持有者。

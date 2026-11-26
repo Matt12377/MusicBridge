@@ -370,7 +370,9 @@ export async function readonlySourceCandidateMetadata(root: RootCapability, rela
   // 一个硬链接可把授权根外的同一 inode 伪装为根内候选；候选自动发现保守跳过。
   if (info.nlink !== 1n) return fail('OUTSIDE_ROOT');
   if (info.size < 1n || info.size > 68_719_476_736n) return fail('LIMIT_EXCEEDED');
-  return { signature: signature(info), directoryIds, size: Number(info.size), modifiedAt: new Date(Number(info.mtimeNs / 1_000_000n)).toISOString() };
+  const mtimeMs = Number(info.mtimeNs / 1_000_000n);
+  const modifiedDate = Number.isFinite(mtimeMs) && Math.abs(mtimeMs) <= 8_640_000_000_000_000 ? new Date(mtimeMs) : new Date(0);
+  return { signature: signature(info), directoryIds, size: Number(info.size), modifiedAt: modifiedDate.toISOString() };
 }
 /** 固定叶名只恢复同一规范父目录中的实际大小写；原Source严格读取合同不变。 */
 export async function readonlySourceCaseMatchedCandidateMetadata(root:RootCapability,relative:string,assertCurrent:()=>void):Promise<{relative:string;signature:string;directoryIds:readonly string[];size:number;modifiedAt:string}>{

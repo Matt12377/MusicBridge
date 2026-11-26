@@ -12,7 +12,12 @@ let revision = 0
 const labels: Record<RoonDisplaySettings['status'], string> = {
   disabled: '未启用', connecting: '正在连接', connected: '已连接', disconnected: '连接中断，自动重连中', error: '连接不可用',
 }
+function schedulePoll(): void {
+  clearTimeout(timer)
+  if (!disposed && state.value.status !== 'disabled') timer = setTimeout(() => { void refresh() }, 2500)
+}
 async function refresh(initial = false): Promise<void> {
+  clearTimeout(timer)
   const requestRevision = revision
   const previousDraft = draft.value
   try {
@@ -20,17 +25,20 @@ async function refresh(initial = false): Promise<void> {
     if (disposed) return
     if (requestRevision === revision && !busy.value) {
       state.value = next
+      error.value = ''
       if (initial && draft.value === previousDraft) draft.value = next.url
     }
   } catch { if (!disposed) error.value = '无法读取歌词连接状态，请稍后重新进入设置。' }
-  if (!disposed) timer = setTimeout(() => { void refresh() }, 2500)
+  schedulePoll()
 }
 async function save(disable = false): Promise<void> {
   if (busy.value) return
+  clearTimeout(timer)
   error.value = ''
   let url: string
   try { url = normalizeRoonDisplayUrl(disable ? '' : draft.value) } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '请检查地址。'
+    schedulePoll()
     return
   }
   busy.value = true
@@ -39,7 +47,7 @@ async function save(disable = false): Promise<void> {
     const next = await window.musicBridge.configureRoonDisplay(url)
     if (!disposed) { state.value = next; draft.value = next.url }
   } catch { if (!disposed) error.value = '保存未成功，请检查地址后重试。原设置保持不变。' }
-  finally { busy.value = false }
+  finally { busy.value = false; schedulePoll() }
 }
 onMounted(() => { void refresh(true) })
 onUnmounted(() => { disposed = true; clearTimeout(timer) })

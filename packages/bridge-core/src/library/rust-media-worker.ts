@@ -22,7 +22,7 @@ const GRID_IMAGE_BYTES = 256 * 1024;
 const STARTUP_TIMEOUT_MS = 3000;
 const SLOW_THRESHOLD_MS = 750;
 const EMBEDDED_BUDGET: Readonly<MetadataReadBudget> = Object.freeze({ ...DEFAULT_METADATA_READ_BUDGET,
-  totalReadBytes: 12 * 1024 * 1024, singleReadBytes: RPC_BYTES });
+  coverBytes: IMAGE_BYTES, totalReadBytes: 12 * 1024 * 1024, singleReadBytes: RPC_BYTES });
 const FAILURES = new Set<RustMediaFailure>(['BUDGET_EXCEEDED', 'PARSE_FAILED', 'UNSUPPORTED', 'TIMEOUT',
   'WORKER_START_TIMEOUT', 'CANCELLED', 'CLOSED', 'QUEUE_FULL', 'WORKER_FAILED', 'IO_ERROR']);
 const safeInteger = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
@@ -440,7 +440,14 @@ export function createRustMediaWorkerPool(options: RustMediaWorkerPoolOptions = 
             if (performance.now() >= result.deadline) { await worker.close(); finish(undefined, new RustMediaWorkerError('TIMEOUT')); return; }
             finish(output);
           }
-          catch { await worker.close(); finish(undefined, new RustMediaWorkerError('WORKER_FAILED')); }
+          catch (error) {
+            if (error instanceof RustMediaWorkerError && error.code === 'BUDGET_EXCEEDED') {
+              finish(undefined, error);
+              return;
+            }
+            await worker.close();
+            finish(undefined, new RustMediaWorkerError('WORKER_FAILED'));
+          }
         },
         dispatching() {
           clearTimeout(queueTimer);

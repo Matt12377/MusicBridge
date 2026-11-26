@@ -175,11 +175,11 @@ function scanFacts(v: unknown): boolean {
     || !nonnegative(v.technical.durationSeconds) || v.technical.durationSeconds === 0)) return false;
   for (const cover of v.coverEvidence) if (!record(cover) || !closed(cover,['mime','bytes','sha256','evidence'])
     || !(cover.mime === 'image/png' || cover.mime === 'image/jpeg') || typeof cover.bytes !== 'number' || !Number.isSafeInteger(cover.bytes)
-    || cover.bytes < 1 || cover.bytes > 4*1024*1024 || typeof cover.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(cover.sha256)
+    || cover.bytes < 1 || cover.bytes > 16*1024*1024 || typeof cover.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(cover.sha256)
     || cover.evidence !== 'encoded-bytes-magic-and-digest') return false;
   const e=v.readEvidence;
   for (const k of ['bytesRead','readCalls','maxReadBytes','allocationBytes']) if (typeof e[k] !== 'number' || !Number.isSafeInteger(e[k]) || (e[k] as number)<0) return false;
-  return (e.bytesRead as number)<=32*1024*1024 && (e.maxReadBytes as number)<=8*1024*1024 && (e.allocationBytes as number)<=64*1024*1024
+  return (e.bytesRead as number)<=64*1024*1024 && (e.maxReadBytes as number)<=16*1024*1024 && (e.allocationBytes as number)<=128*1024*1024
     && nonnegative(e.elapsedMs) && e.wholeAudioHash === false && e.wholeAudioDecode === false;
 }
 function scanItem(v: unknown): boolean {

@@ -207,6 +207,7 @@ function observeSentinel(): void {
 }
 function continueVisibleWindow(): void {
   observeSentinel()
+  if (props.albums.length === 0 && props.filtering) return
   const last = Math.max(-1, ...grid.visible.value.map(entry => entry.index), ...grid.nearby.value.map(entry => entry.index))
   if (last >= props.albums.length - 1) requestMore()
 }
@@ -278,8 +279,9 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
   </div>
   <div v-else-if="!props.albums.length" class="empty-state roon-library-state" role="status">
     <i class="bi bi-disc empty-glyph" aria-hidden="true"></i><h3>{{ props.searching || props.filtering ? '没有匹配的专辑' : props.emptyTitle || (props.loaded ? '本地音乐库还没有专辑' : '尚未读取本地专辑') }}</h3>
-    <p>{{ props.searching || props.filtering ? '换一个关键词或筛选条件，查看其他专辑。' : props.emptyCopy || (props.loaded ? '在整理工作台加入目录并读取音乐后，专辑会显示在这里。' : '重新读取后可查看已有专辑。') }}</p>
-    <button v-if="props.showManagementActions && props.loaded && !props.searching && !props.filtering" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench({ action: 'overview' })">打开整理工作台</button>
+    <p>{{ props.searching || props.filtering ? (props.hasMore ? '当前已载入页面中没有匹配项，可继续加载后续专辑或切换筛选条件。' : '换一个关键词或筛选条件，查看其他专辑。') : props.emptyCopy || (props.loaded ? '在整理工作台加入目录并读取音乐后，专辑会显示在这里。' : '重新读取后可查看已有专辑。') }}</p>
+    <button v-if="props.hasMore && (props.searching || props.filtering)" type="button" class="secondary-button" :disabled="!props.active || !props.readAvailable || props.loadingMore || props.initialLoading || props.refreshing" @click="requestMore(true)">{{ props.loadingMore ? '正在加载更多专辑…' : '加载更多专辑' }}</button>
+    <button v-else-if="props.showManagementActions && props.loaded && !props.searching && !props.filtering" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench({ action: 'overview' })">打开整理工作台</button>
     <button v-else-if="!props.loaded" type="button" class="secondary-button" @click="emit('retry')">重新读取</button>
   </div>
   <template v-else>

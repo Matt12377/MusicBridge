@@ -34,6 +34,13 @@ const emit = defineEmits<{
 }>()
 
 const playlistCoverTracks = computed(() => props.playlistTracks)
+const likedErrorMessage = computed(() => {
+  if (!props.likedError) return '请稍后重试。'
+  if (props.likedError === 'auth-required') return '请先登录音乐服务，再打开我喜欢的音乐。'
+  if (props.likedError === 'auth-expired') return '登录已过期，请从侧栏账户菜单重新登录。'
+  if (props.likedError === 'generic') return '我喜欢的音乐暂时不可用，请稍后重试。'
+  return props.likedError
+})
 
 </script>
 
@@ -73,7 +80,7 @@ const playlistCoverTracks = computed(() => props.playlistTracks)
         </button>
       </div>
       <div v-else-if="props.likedState === 'unauthorized'" class="empty-collection"><span class="empty-glyph" aria-hidden="true">♫</span><div><strong>登录后查看收藏</strong><p>登录网易云后，你喜欢的音乐会出现在这里。</p></div><button type="button" class="secondary-button" @click="emit('open-settings')">去登录</button></div>
-      <div v-else-if="props.likedState === 'error'" class="empty-collection"><span class="empty-glyph" aria-hidden="true">!</span><div><strong>收藏暂时不可用</strong><p>{{ props.likedError || '请稍后重试。' }}</p></div><button type="button" class="secondary-button" @click="emit('navigate', 'liked')">重试</button></div>
+      <div v-else-if="props.likedState === 'error'" class="empty-collection"><span class="empty-glyph" aria-hidden="true">!</span><div><strong>收藏暂时不可用</strong><p>{{ likedErrorMessage }}</p></div><button type="button" class="secondary-button" @click="emit('navigate', 'liked')">重试</button></div>
       <div v-else class="empty-collection"><span class="empty-glyph" aria-hidden="true">♫</span><div><strong>还没有收藏歌曲</strong><p>你喜欢的音乐会出现在这里。</p></div><button type="button" class="secondary-button" @click="emit('navigate', 'liked')">打开收藏</button></div>
     </section>
 

@@ -944,7 +944,15 @@ export class BridgeController {
   }
   private playLocalTraced(request:LocalPlayRequest,fingerprint:string,trace:LocalGuardTrace|undefined):LocalPlayWork {
     this.localGuardEnter('REQUEST_GATE');
-    if(this.localRequests.size>=256) return this.rejectedLocalGuard(trace,new BridgeError('BAD_REQUEST','本地请求回执达到有限容量。',{httpStatus:429}));
+    if(this.localRequests.size>=256) {
+      for(const [id, entry] of this.localRequests) {
+        if(entry.receipt.status!=='pending') {
+          this.localRequests.delete(id);
+          if(this.localRequests.size<256) break;
+        }
+      }
+      if(this.localRequests.size>=256) return this.rejectedLocalGuard(trace,new BridgeError('BAD_REQUEST','本地请求回执达到有限容量。',{httpStatus:429}));
+    }
     this.localGuardSuccess('REQUEST_GATE');
     if(request.action==='PLAY_NOW')this.cancelQueueContext();
     const acceptedEpoch=this.commandEpoch,acceptedReplacement=this.queueReplacementGeneration;

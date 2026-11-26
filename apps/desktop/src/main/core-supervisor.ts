@@ -1071,7 +1071,19 @@ export class CoreSupervisor {
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         ? PLAYBACK_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||
+      command.startsWith('auth.') ||
+      command.startsWith('account.') ||
+      command.startsWith('lyrics.') ||
+      command.startsWith('favorites.') ||
       command.startsWith('localArtist.') ||
+      command.startsWith('localCatalog.') ||
+      command.startsWith('localScan.') ||
+      command.startsWith('localArtwork.') ||
+      command.startsWith('localOrganizer.') ||
+      command.startsWith('localRelocation.') ||
+      command.startsWith('localRelocationPlan.') ||
+      command.startsWith('localSourceWrites.') ||
+      command.startsWith('localLegacyLinks.') ||
       command === 'commandOutbox.context' ||
       command.startsWith('roon.library.') ||
       command.startsWith('roon.transport.')

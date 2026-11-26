@@ -205,7 +205,11 @@ async function applySinkDevice(ctx: AudioContext): Promise<void> {
   }
 }
 
+let alive = true
+let startGeneration = 0
+
 async function startSignal(): Promise<void> {
+  const gen = ++startGeneration
   error.value = ''
   try {
     if (!audioCtx) {
@@ -229,20 +233,24 @@ async function startSignal(): Promise<void> {
       analyserRight.connect(merger, 0, 1)
       merger.connect(audioCtx.destination)
     }
-    if (selectedSinkId.value) await applySinkDevice(audioCtx)
-    if (audioCtx.state === 'suspended') await audioCtx.resume()
+    const ctx = audioCtx
+    if (selectedSinkId.value) await applySinkDevice(ctx)
+    if (!alive || gen !== startGeneration || audioCtx !== ctx) return
+    if (ctx.state === 'suspended') await ctx.resume()
+    if (!alive || gen !== startGeneration || audioCtx !== ctx) return
     running.value = true
     resetPeaks()
     attachSource()
     if (rafId !== null) cancelAnimationFrame(rafId)
     rafId = requestAnimationFrame(updateMeters)
   } catch {
-    error.value = '无法启动音频测试信号，请检查浏览器或系统音频输出权限。'
+    if (alive && gen === startGeneration) error.value = '无法启动音频测试信号，请检查浏览器或系统音频输出权限。'
     stopSignal()
   }
 }
 
 function stopSignal(): void {
+  startGeneration++
   running.value = false
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null }
   if (audioCtx && masterGain) {
@@ -288,6 +296,7 @@ watch(selectedSinkId, () => {
 
 onMounted(() => { void refreshAudioDevices() })
 onBeforeUnmount(() => {
+  alive = false
   stopSignal()
   if (audioCtx) {
     void audioCtx.close().catch(() => {})

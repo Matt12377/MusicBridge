@@ -93,6 +93,6 @@ test('v4 扫描合同：既有 PCM 事实与读取预算保持原边界', () => 
   Object.assign(batch.items[0]!.readFacts.technical, { container: 'FLAC', codec: 'FLAC', sampleRateHz: 44100,
     lossless: true, bitsPerSample: 16, durationSeconds: null });
   assert.equal(isLocalScanPreparedBatch(batch), true);
-  batch.items[0]!.readFacts.readEvidence.bytesRead = 32 * 1024 * 1024 + 1;
+  batch.items[0]!.readFacts.readEvidence.bytesRead = 64 * 1024 * 1024 + 1;
   assert.equal(isLocalScanPreparedBatch(batch), false);
 });

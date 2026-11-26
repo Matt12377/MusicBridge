@@ -297,7 +297,7 @@ export function useLocalRelocationPlans(options: Options) {
       const value = dto.localRelocationPlanCommandResultSnapshot('localRelocationPlan.history', raw)
       if (!current(owner) || sequence !== readSequence) return
       if (value.kind !== 'plans' || value.datasetId !== datasetId || value.limit !== 100) throw new Error('历史身份无效。')
-      stopPoll(); plan.value = null; recoveryOrigin.value = null; history.value = value.items; historyCursor.value = value.cursor; historyLoaded.value = true; view.value = 'history'; error.value = ''
+      stopPoll(); plan.value = null; recoveryOrigin.value = null; history.value = more ? [...history.value, ...value.items] : value.items; historyCursor.value = value.cursor; historyLoaded.value = true; view.value = 'history'; error.value = ''
     } catch { if (current(owner) && sequence === readSequence) error.value = '搬迁历史暂未读取，已有逐项结果保留。' }
     finally { if (current(owner) && sequence === readSequence) loading.value = false }
   }

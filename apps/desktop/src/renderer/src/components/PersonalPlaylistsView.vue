@@ -92,7 +92,10 @@ async function loadPlaylists(): Promise<void> {
   }
 }
 
+let tracksRequestGeneration = 0
+
 async function loadPlaylistTracks(playlist: MobilePersonalPlaylistRecord): Promise<void> {
+  const generation = ++tracksRequestGeneration
   selectedPlaylist.value = playlist
   tracksLoading.value = true
   error.value = ''
@@ -102,6 +105,7 @@ async function loadPlaylistTracks(playlist: MobilePersonalPlaylistRecord): Promi
       playlistId: playlist.playlistId,
       playlistRevision: playlist.playlistRevision,
     })
+    if (generation !== tracksRequestGeneration) return
     if (!res.available) {
       unavailableReason.value = res.reason
       return
@@ -111,9 +115,9 @@ async function loadPlaylistTracks(playlist: MobilePersonalPlaylistRecord): Promi
       playlistTracks.value = res.items
     }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '歌单曲目读取失败。'
+    if (generation === tracksRequestGeneration) error.value = err instanceof Error ? err.message : '歌单曲目读取失败。'
   } finally {
-    tracksLoading.value = false
+    if (generation === tracksRequestGeneration) tracksLoading.value = false
   }
 }
 
@@ -406,7 +410,7 @@ onMounted(() => {
 
     <p v-if="error" class="persistent-error" role="alert">{{ error }}</p>
 
-    <template v-else-if="activeTab === 'playlists' && !unavailableReason">
+    <template v-if="activeTab === 'playlists' && !unavailableReason">
       <form v-if="createOpen || editOpen" class="playlist-form-card" @submit.prevent="createOpen ? submitCreate() : submitEdit()">
         <h3>{{ createOpen ? '新建个人歌单' : '编辑歌单' }}</h3>
         <div class="form-grid">

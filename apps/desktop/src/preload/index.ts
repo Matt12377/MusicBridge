@@ -454,11 +454,17 @@ if (process.argv?.includes('--music-bridge-mobile-settings=v1')) {
 function observeLocalWorkbenchWebLayout():void {
   let frame:number|undefined,observed:Element|null=null
   const schedule=()=>{if(frame===undefined)frame=requestAnimationFrame(()=>{frame=undefined;ipcRenderer.send('localWorkbench:web-layout')})}
-  const resize=new ResizeObserver(schedule)
-  const refresh=()=>{const next=document.querySelector('[data-musicbridge-artwork-web-host]');if(next!==observed){resize.disconnect();observed=next;if(next)resize.observe(next)}schedule()}
+  const scheduleIfObserved=()=>{if(observed!==null)schedule()}
+  const resize=new ResizeObserver(scheduleIfObserved)
+  const refresh=()=>{
+    const next=document.querySelector('[data-musicbridge-artwork-web-host]')
+    const changed=next!==observed
+    if(changed){resize.disconnect();observed=next;if(next)resize.observe(next)}
+    if(changed||observed!==null)schedule()
+  }
   new MutationObserver(refresh).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','open','aria-hidden','aria-modal','data-musicbridge-artwork-web-identity']})
-  document.addEventListener('scroll',schedule,true);document.addEventListener('visibilitychange',schedule);window.addEventListener('resize',schedule)
-  refresh()
+  document.addEventListener('scroll',scheduleIfObserved,true);document.addEventListener('visibilitychange',scheduleIfObserved);window.addEventListener('resize',scheduleIfObserved)
+  refresh();schedule()
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',observeLocalWorkbenchWebLayout,{once:true});else observeLocalWorkbenchWebLayout()
 

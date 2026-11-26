@@ -88,11 +88,10 @@ export class QrLoginStateMachine {
 
     try {
       const qr = await this.provider.createQr()
-      if (
-        generation !== this.generation ||
-        qr.key.trim().length === 0 ||
-        !isUsableQrImage(qr.qrImage)
-      ) {
+      if (generation !== this.generation) {
+        return this.getState()
+      }
+      if (qr.key.trim().length === 0 || !isUsableQrImage(qr.qrImage)) {
         this.state = { status: 'error' }
         return this.getState()
       }
