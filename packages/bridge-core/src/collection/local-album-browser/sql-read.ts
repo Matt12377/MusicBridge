@@ -159,7 +159,7 @@ const sameAuthor = (left: SqlAuthor, right: SqlAuthor): boolean => left.length =
 interface DerivedEntry { barrier: string; author: SqlAuthor; inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory']; snapshot: DerivedSnapshot | null }
 const derivedSnapshots = new WeakMap<DatabaseSync, DerivedEntry>()
 /** 卡片全集只保摘要和每组一个读图索引；不持有全曲目、问题或图片。 */
-interface CompactSnapshot { groups: Map<string, string>; bytes: number }
+interface CompactSnapshot { groups: Map<string, string>; bytes: number; byDirectory?: Map<string, string[]> }
 interface ScanCacheOrigin { point: LocalAlbumScanPoint; origin: LocalAlbumScanScopeOrigin; base: string }
 interface CompactEntry extends Omit<DerivedEntry, 'snapshot'> { rootId: string | null; snapshot: CompactSnapshot | null; scan?: ScanCacheOrigin }
 const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
@@ -1596,6 +1596,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       let selectedCompact: { snapshot: CompactSnapshot; rows: readonly string[] } | undefined
       function mobileRows(compact: CompactSnapshot): readonly string[] {
         if (selectedCompact?.snapshot === compact) return selectedCompact.rows
+        if (request.rootId !== null && request.albumKey !== null) {
+          const identity = groupIdentity(request.rootId, request.albumKey)
+          const raw = compact.groups.get(identity)
+          const rows: string[] = []
+          if (raw !== undefined
+            && (request.groupHash === null || hash([request.rootId, request.albumKey]) === request.groupHash)
+            && (request.editionId === null || (JSON.parse(raw) as Record<string, unknown>).edition_id === request.editionId)) {
+            rows.push(raw)
+          }
+          selectedCompact = { snapshot: compact, rows }; return rows
+        }
         const rows: string[] = []
         for (const [identity, raw] of compact.groups) {
           // 精确地址先按已核两列键选候选；仍由下方原SQLite筛选和库存overlay证明输出。
@@ -1880,6 +1891,54 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           let cachedValues: (typeof params & { compactRows: string; mobileGlobalTotal: number }) | undefined
           const compactValues = () => cachedValues ??= { ...params, compactRows: `[${mobileRows(compact).join(',')}]`, mobileGlobalTotal: compact.groups.size }
           if (request.trackId !== null) {
+            if (request.rootId === null && request.albumKey === null && request.editionId === null && request.groupHash === null && !organized) {
+              // 仅按 trackId 增量读取时先用主键定位直属目录与非发行归属，避免大库每首退回全库 FULL_FALLBACK。
+              const located = statement('SELECT a.root_id,a.relative FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id WHERE t.id=@trackId').get({ trackId: request.trackId })
+              if (!located || typeof located.root_id !== 'string' || !roots.has(located.root_id)
+                || typeof located.relative !== 'string' || !isLocalAlbumPrivateRelative(located.relative)) {
+                const emptyValues = { ...params, mobileGlobalTotal: compact.groups.size }
+                readTotal('SELECT 0 total,@mobileGlobalTotal global_total', emptyValues)
+                return { revision: scope.revision, total: 0, items: [] }
+              }
+              const hasActiveEdition = !!statement("SELECT 1 FROM local_catalog_edition_tracks WHERE track_id=@trackId AND json_extract(data,'$.active')=1 LIMIT 1").get({ trackId: request.trackId })
+              if (!hasActiveEdition) {
+                const rootId = located.root_id, directory = parent(located.relative)
+                let byDirectory = compact.byDirectory
+                if (!byDirectory) {
+                  byDirectory = new Map<string, string[]>()
+                  for (const [identity, raw] of compact.groups) {
+                    const g = JSON.parse(raw) as Record<string, unknown>
+                    if (g.edition_id !== null || typeof g.root_id !== 'string' || typeof g.physical_directory !== 'string' || g.directory !== g.physical_directory) continue
+                    const dirKey = groupIdentity(g.root_id, g.physical_directory)
+                    let list = byDirectory.get(dirKey)
+                    if (!list) { list = []; byDirectory.set(dirKey, list) }
+                    list.push(identity)
+                  }
+                  compact.byDirectory = byDirectory
+                }
+                const dirCandidates = byDirectory.get(groupIdentity(rootId, directory))
+                if (dirCandidates && dirCandidates.length > 0) {
+                  const firstPair = JSON.parse(dirCandidates[0]!) as [string, string]
+                  const hint = currentMemberHint({ rootId: firstPair[0], albumKey: firstPair[1], offset: request.offset, limit: request.limit })
+                  if (hint && hint.directory === directory) {
+                    const targetSql = directorySql(sql, hint.directory)
+                    const localValues = { ...params, ...rootBindings(rootId), mobileGlobalTotal: compact.groups.size,
+                      hintDirectory: hint.directory, hintPrefix: hint.directory + '/', hintUpper: hint.directory + '0', cuePayloads: hint.cuePayloads }
+                    const count = readTotal(`${targetSql} SELECT count(*) total,@mobileGlobalTotal global_total ${from}`, localValues)
+                    const items = readMembers(targetSql, localValues).map(row => {
+                      const item = projectMember(row)
+                      const raw = compact.groups.get(groupIdentity(item.album.rootId, item.album.id))
+                      if (!raw) return changed()
+                      const group = JSON.parse(raw) as Record<string, unknown>
+                      if (item.album.rootId !== group.root_id || item.album.id !== group.album_key || item.album.trackCount !== Number(group.track_count)
+                        || ('structureRevision' in item ? item.structureRevision : item.album.revision) !== group.revision || item.artworkSourceRevision !== group.artwork_source_revision) return changed()
+                      return item
+                    })
+                    return { revision: scope.revision, total: count, items }
+                  }
+                }
+              }
+            }
             const values = compactValues()
             // 单曲地址只选候选组；完整当前摘要必须唯一定位，实际成员关系仍由原SQL证明。
             const selected = statement(`${compactFactsSql()} SELECT g.* FROM group_facts g WHERE ${groupWhere} LIMIT 2`).all(values)

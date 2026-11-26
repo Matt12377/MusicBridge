@@ -12,6 +12,11 @@ import {
 import type { MobileContentStateLimits } from '../src/mobile/content-types.js';
 import { MobileServiceError } from '../src/mobile/types.js';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import { createCollectionRepository } from '../src/collection/repository.js';
+import { readLibraryOperationLine } from '../src/shared/library-operation-log.js';
+import { seedMobileSqlWaveLibrary } from './helpers/mobile-sql-owned-wave-library.js';
 
 test('SSRF 校验：拒绝带方括号的 IPv6 回环、链路本地、IPv4 映射地址与 CGNAT', async () => {
   const blocked = [
@@ -130,4 +135,57 @@ test('移动端歌单管理：expectedAccountDomain 不匹配时在修改前拒�
     ),
     (err: unknown) => err instanceof MobileServiceError && err.status === 409 && err.code === 'SOURCE_CHANGED',
   );
+});
+
+test('SQL 快速路径：仅传 trackId 的增量查询命中 DIRECTORY_FAST，不退化为 FULL_FALLBACK', async () => {
+  const dir = mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'mb-trackid-fast-'));
+  const repo = createCollectionRepository({ filePath: path.join(dir, 'catalog.sqlite') });
+  try {
+    const seeded = await seedMobileSqlWaveLibrary(repo, randomUUID(), path.join(dir, 'media'));
+    const root = repo.localCatalog.root(seeded.rootId);
+    const scope = { revision: 'rev-fast-1', roots: [{ root, label: 'fast-test', availability: 'ONLINE' as const }] };
+    const warm = repo.localCatalog.privateAlbumBrowserMobile(
+      { kind: 'groups', offset: 0, limit: 1, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null },
+      scope,
+    );
+    assert.ok(warm.total >= 1);
+
+    const captured: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: unknown) => {
+      captured.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      const targetTrackId = seeded.trackIds[0]!;
+      const hit = repo.localCatalog.privateAlbumBrowserMobile(
+        { kind: 'members', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: targetTrackId, editionId: null, groupHash: null },
+        scope,
+      );
+      assert.equal(hit.total, 1);
+      assert.equal(hit.items.length, 1);
+      assert.equal(hit.items[0]!.member?.fact.summary.track.id, targetTrackId);
+
+      const missing = repo.localCatalog.privateAlbumBrowserMobile(
+        { kind: 'members', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: randomUUID(), editionId: null, groupHash: null },
+        scope,
+      );
+      assert.equal(missing.total, 0);
+      assert.equal(missing.items.length, 0);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+
+    const memberOps = captured
+      .join('')
+      .split('\n')
+      .map(line => readLibraryOperationLine(line))
+      .filter(row => row?.action === 'albums.mobile-members');
+    assert.equal(memberOps.length, 2);
+    assert.equal(memberOps[0]?.code, 'DIRECTORY_FAST', '存在的 trackId 必须命中 DIRECTORY_FAST');
+    assert.equal(memberOps[1]?.code, 'DIRECTORY_FAST', '不存在的 trackId 也应快速返回 DIRECTORY_FAST');
+  } finally {
+    repo.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
