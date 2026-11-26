@@ -240,9 +240,10 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
         apply_global_options(GlobalOptions::new().allocation_limit(reader.budget.single_allocation_bytes)
             .preserve_format_specific_items(false).use_custom_resolvers(false));
         // WAVE技术事实只取此前完整fmt/GUID的有界校验；Lofty优先Strict，WAVE遇非标标签自动降级Relaxed。
-        let read_properties = !artwork && container.name != "WAVE";
-        let options = ParseOptions::new().parsing_mode(ParsingMode::Strict).max_junk_bytes(1024).read_tags(true).read_cover_art(artwork || job.include_embedded_artwork).read_properties(read_properties);
         let kind = container.file_type.unwrap();
+        let read_properties = !artwork && container.name != "WAVE";
+        let max_junk = if kind == FileType::Mpeg { 65_536 } else { 1024 };
+        let options = ParseOptions::new().parsing_mode(ParsingMode::Strict).max_junk_bytes(max_junk).read_tags(true).read_cover_art(artwork || job.include_embedded_artwork).read_properties(read_properties);
         reader.seek(SeekFrom::Start(0)).map_err(|_| Failure("PARSE_FAILED"))?;
         log(job, start, "parse", "正在解析媒体标签");
         let parsed = if container.name == "WAVE" && (!container.wave_tag_lists.is_empty() || container.wave_tail_padding) {

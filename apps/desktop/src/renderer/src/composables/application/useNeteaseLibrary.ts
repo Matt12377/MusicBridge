@@ -555,6 +555,8 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     }
   }
 
+  let consecutivePollErrors = 0
+
   async function pollQr(operation: number, challengeId: string): Promise<void> {
     if (disposed || pollInFlight || operation !== authOperation || !isCoreRuntimeStable(getCoreRuntime(), getRemoteStatus())) return
     if (authState.value.challengeId !== challengeId) return
@@ -563,12 +565,17 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     try {
       const state = await api.pollQrLogin(challengeId)
       if (disposed || operation !== authOperation || revision !== authRevision || authState.value.challengeId !== challengeId) return
+      consecutivePollErrors = 0
       acceptAuthState(state)
     } catch (error) {
       if (!disposed && operation === authOperation && revision === authRevision && authState.value.challengeId === challengeId) {
+        consecutivePollErrors += 1
+        const expired = typeof authState.value.expiresAt === 'number' && Date.now() >= authState.value.expiresAt
+        if (!expired && consecutivePollErrors < 3) return
         authError.value = true
         onError(error)
         stopPolling()
+        authState.value = expired ? { status: 'expired' } : { status: 'error' }
       }
     } finally {
       pollInFlight = false
@@ -580,6 +587,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     if (disposed || !challengeId) return
     if (pollTimer !== undefined && pollChallengeId === challengeId) return
     stopPolling()
+    consecutivePollErrors = 0
     pollChallengeId = challengeId
     const operation = authOperation
     pollTimer = setInterval(() => void pollQr(operation, challengeId), QR_POLL_INTERVAL_MS)
@@ -591,6 +599,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     const operation = ++authOperation
     const revision = authRevision
     authError.value = false
+    consecutivePollErrors = 0
     stopPolling()
     try {
       const state = await api.beginQrLogin()

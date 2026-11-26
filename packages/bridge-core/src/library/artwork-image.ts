@@ -64,8 +64,12 @@ export async function normalizeLocalArtworkInWorker(bytes: Uint8Array, signal?: 
     const compatible = converted ? result.compatible ? Buffer.from(result.compatible.bytes) : fail('封面缺少已转换的JPEG兼容副本。') : input
     const originalGeometry = converted ? jpegGeometry(compatible) : declared
     const rotated = mime === 'image/tiff' && 'orientation' in declared && Number(declared.orientation) >= 5 && Number(declared.orientation) <= 8
-    if (compatible.length > MAX_INPUT_BYTES || converted && (originalGeometry.width !== (rotated ? declared.height : declared.width)
-      || originalGeometry.height !== (rotated ? declared.width : declared.height))) fail('封面兼容副本的尺寸或字节预算不一致。')
+    const dimensionsOk = mime === 'image/webp'
+      ? (originalGeometry.width === declared.width && originalGeometry.height === declared.height
+        || originalGeometry.width === declared.height && originalGeometry.height === declared.width)
+      : originalGeometry.width === (rotated ? declared.height : declared.width)
+        && originalGeometry.height === (rotated ? declared.width : declared.height)
+    if (compatible.length > MAX_INPUT_BYTES || converted && !dimensionsOk) fail('封面兼容副本的尺寸或字节预算不一致。')
     logLibraryOperation('artwork', 'normalize', 'complete', { elapsedMs: performance.now() - started, bytes: display.bytes + grid.bytes, width: declared.width, height: declared.height, parseMs: result.performance.parseMs, queueWaitMs: result.performance.queueWaitMs, slowAfterMs: 100 })
     return { image: { original: { mime: converted ? 'image/jpeg' : mime as 'image/png' | 'image/jpeg', bytes: compatible.length, sha256: sha256(compatible), width: originalGeometry.width, height: originalGeometry.height }, display }, grid, compatibleOriginalBytes: compatible }
   } catch (error) {

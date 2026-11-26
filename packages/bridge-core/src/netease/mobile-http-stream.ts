@@ -433,14 +433,27 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
       while (r.pending.size) await Promise.allSettled([...r.pending]);
       if (r.failure) throw r.failure;
       r.released = true; records.delete(r);
+      for (const id of r.readers.keys()) if (readerOwners.get(id) === r) readerOwners.delete(id);
+      r.readers.clear();
     })();
     r.closing = quiet(r, work).catch(() => { throw nonquiet(r); }); return r.closing;
+  }
+  function reclaimClosedReadIds(): void {
+    for (const [id, owner] of readerOwners) {
+      if (owner.released) { readerOwners.delete(id); continue; }
+      const entry = owner.readers.get(id);
+      if (entry && entry.closed && !entry.pending && entry.flights.size === 0) {
+        owner.readers.delete(id); readerOwners.delete(id);
+        if (readerOwners.size < MAX_READ_IDS) break;
+      }
+    }
   }
   function readRecord(r: LeaseRecord, readId: string): Reader {
     if (!uuid(readId)) return fail(400, 'INVALID_REQUEST');
     const owner = readerOwners.get(readId); if (owner && owner !== r) return fail(404, 'INVALID_REQUEST');
     const existing = r.readers.get(readId); if (existing) { if (existing.closed) return fail(410, 'RESOURCE_RELEASED'); return existing; }
     const active = [...records].reduce((n, ownerRecord) => n + [...ownerRecord.readers.values()].filter(reader => !reader.closed).length, 0);
+    if (readerOwners.size >= MAX_READ_IDS) reclaimClosedReadIds();
     if (readerOwners.size >= MAX_READ_IDS) return mobileResourceCapacityFailure('capacity.http.read-ids-full', () => fail(429, 'RESOURCE_BUSY'));
     if (active >= MAX_READERS) return mobileResourceCapacityFailure('capacity.http.readers-full', () => fail(429, 'RESOURCE_BUSY'));
     if ([...r.readers.values()].filter(reader => !reader.closed).length >= MAX_RESOURCE_READERS) return mobileResourceCapacityFailure('capacity.http.resource-readers-full', () => fail(429, 'RESOURCE_BUSY'));
@@ -483,6 +496,7 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
         if (!uuid(readId)) return Promise.reject(new MobileServiceError(400, 'INVALID_REQUEST'));
         const owner = readerOwners.get(readId); if (owner && owner !== r) return Promise.reject(new MobileServiceError(404, 'INVALID_REQUEST'));
         const reader = r.readers.get(readId); if (reader) return closeReader(r, reader);
+        if (readerOwners.size >= MAX_READ_IDS) reclaimClosedReadIds();
         if (readerOwners.size >= MAX_READ_IDS) {
           try { return mobileResourceCapacityFailure('capacity.http.read-ids-full', () => { throw new MobileServiceError(429, 'RESOURCE_BUSY', true, 1000); }); }
           catch (error) { return Promise.reject(error); }

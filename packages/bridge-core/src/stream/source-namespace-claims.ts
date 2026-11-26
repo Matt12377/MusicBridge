@@ -2,6 +2,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { physicalResourceLocks, type PhysicalResourceCoordinator, type PhysicalResourceGuard, type SourceNamespaceResource } from './physical-resource-locks.js';
+import { sourceRemountProofMatchesRoot } from '../recording/source-remount-proof.js';
 
 /** 内部六字段root端口；实际授权仍必经自有描述符及真实根、祖先认证。 */
 interface SourceNamespaceRootPort { id: string; path: string; dev: string; ino: string; authorized: boolean; label: string }
@@ -56,13 +57,15 @@ const isId = (value: unknown): value is string => typeof value === 'string' && /
 const isHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 
 /** 仅复制自有数据描述符；未捕获的 getter、symbol、稀疏数组和原型不能授予内部能力。 */
-function record(input: unknown, keys: readonly string[]): Record<string, unknown> {
+function record(input: unknown, keys: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   try {
     if (!input || typeof input !== 'object' || Array.isArray(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) return invalid();
     const descriptors = Object.getOwnPropertyDescriptors(input), own = Reflect.ownKeys(descriptors);
-    if (own.length !== keys.length || own.some(k => typeof k !== 'string' || !keys.includes(k))) return invalid();
+    if (own.length < keys.length || own.length > keys.length + optional.length
+      || own.some(k => typeof k !== 'string' || (!keys.includes(k) && !optional.includes(k)))
+      || keys.some(k => !Object.hasOwn(descriptors, k))) return invalid();
     const value: Record<string, unknown> = Object.create(null);
-    for (const key of keys) { const d = descriptors[key]; if (!d || !('value' in d) || !d.enumerable) return invalid(); value[key] = d.value; }
+    for (const key of own as string[]) { const d = descriptors[key]; if (!d || !('value' in d) || !d.enumerable) return invalid(); value[key] = d.value; }
     return value;
   } catch { return invalid(); }
 }
@@ -112,11 +115,15 @@ function sameName(actual: SourceNamespaceIdentity, expected: SourceNamespaceIden
 /** 目标可以暂缺；根和全部祖先必须真实、无符号链接且仍匹配服务器授权。 */
 export async function captureSourceNamespace(root: SourceNamespaceRootPort, relative: string): Promise<SourceNamespaceIdentity> {
   let value: Record<string, unknown>;
-  try { value = record(root, ['id', 'path', 'dev', 'ino', 'authorized', 'label']); } catch { throw new SourceNamespaceCaptureError('OUTSIDE_ROOT'); }
+  try { value = record(root, ['id', 'path', 'dev', 'ino', 'authorized', 'label'], ['readonlyRemountProof']); } catch { throw new SourceNamespaceCaptureError('OUTSIDE_ROOT'); }
   if (value.authorized !== true) throw new SourceNamespaceCaptureError('REVOKED');
   if (!isId(value.id) || typeof value.label !== 'string' || typeof value.path !== 'string' || value.path.length > 4096 || value.path.includes('\0')
     || !path.isAbsolute(value.path) || path.resolve(value.path) !== value.path || value.path === path.parse(value.path).root
     || typeof value.dev !== 'string' || typeof value.ino !== 'string' || !/^(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30})$/u.test(value.dev) || !/^(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30})$/u.test(value.ino)
+    || (Object.hasOwn(value, 'readonlyRemountProof') && !sourceRemountProofMatchesRoot({
+      id: value.id, path: value.path, dev: value.dev, ino: value.ino, authorized: true, label: value.label,
+      readonlyRemountProof: value.readonlyRemountProof as never,
+    }))
     || typeof relative !== 'string' || !relative || relative.length > 4096 || relative.includes('\0') || path.isAbsolute(relative)
     || relative.split(path.sep).some(p => !p || p === '.' || p === '..')) throw new SourceNamespaceCaptureError('OUTSIDE_ROOT');
   const rootPath = value.path, absolute = path.join(rootPath, relative), parts = relative.split(path.sep).slice(0, -1);

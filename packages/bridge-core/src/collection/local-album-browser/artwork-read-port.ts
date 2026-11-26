@@ -596,8 +596,8 @@ export function createLocalAlbumArtworkReader(options: {
                   : independentIssues.has('NONPREFERRED_NAMES_AMBIGUOUS') ? 'DISPLAY_PROOF_EMBEDDED_UNCONFIRMED'
                     : !displayKey ? 'DISPLAY_PROOF_KEY_UNAVAILABLE' : 'DISPLAY_PROOF_SOURCE_UNCONFIRMED'
           logLibraryOperation('cache', 'artwork.display-proof', 'miss', { code })
-          // 已成功解码并回核有效内嵌封面时直接返回展示，不写入未完备证明的负/正缓存，也不报错藏掉封面。
-          if (result.image !== null && embeddedConfirmed) {
+          // 前台展示已成功解码并回核有效内嵌封面时直接返回展示，不写入未完备证明的负/正缓存；后台证明模式仍严格拒绝。
+          if (mode !== 'background' && result.image !== null && embeddedConfirmed) {
             noteDesktopArtwork('source-read', traceKey, { count: 0, elapsedMs: desktopArtworkElapsed(sourceStarted), bytes: total })
             logLibraryOperation('artwork', 'source.read', 'complete', { elapsedMs: performance.now() - sourceStarted, bytes: total, count: items.length, slowAfterMs: 100 })
             return result

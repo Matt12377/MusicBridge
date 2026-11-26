@@ -207,21 +207,22 @@ function endpoint(value: unknown): value is RelocationEndpoint {
   return record(value, ['libraryRootId', 'sourceRootId', 'rootRevision', 'relative']) && [value.libraryRootId, value.sourceRootId].every(id)
     && revision(value.rootRevision) && dto.isLocalRelocationRelative(value.relative, false);
 }
+const signedDecimal = (value: unknown): value is string => typeof value === 'string' && /^-?\d{1,32}$/u.test(value);
 function observation(value: unknown, alias = false): value is RelocationFileObservation {
   return record(value, ['sha256', 'bytes', 'signature', 'physical', 'birthtimeNs', 'permissionMode', 'uid', 'gid', 'links']) && hash(value.sha256)
     && integer(value.bytes, 0, dto.LOCAL_RELOCATION_PLAN_BUDGET.singleSourceBytes) && typeof value.signature === 'string' && value.signature.length <= 256
-    && record(value.physical, ['dev', 'ino']) && [value.physical.dev, value.physical.ino, value.birthtimeNs, value.permissionMode, value.uid, value.gid, value.links].every(decimal)
+    && record(value.physical, ['dev', 'ino']) && [value.physical.dev, value.physical.ino].every(signedDecimal) && [value.birthtimeNs, value.permissionMode, value.uid, value.gid, value.links].every(decimal)
     && Number(value.permissionMode) <= 4095 && (value.links === '1' || alias && value.links === '2');
 }
 function root(value: unknown): value is RootCapability {
-  return record(value, ['id', 'path', 'dev', 'ino', 'authorized', 'label']) && id(value.id) && dto.isLocalRelocationMainAbsolutePath(value.path)
-    && [value.dev, value.ino].every(decimal) && value.authorized === true && typeof value.label === 'string' && value.label.length <= 240;
+  return record(value, ['id', 'path', 'dev', 'ino', 'authorized', 'label'], ['readonlyRemountProof']) && id(value.id) && dto.isLocalRelocationMainAbsolutePath(value.path)
+    && [value.dev, value.ino].every(signedDecimal) && value.authorized === true && typeof value.label === 'string' && value.label.length <= 240;
 }
 function identity(value: unknown): value is RelocationRootIdentityData {
   if (!record(value, ['version', 'platform', 'kind', 'provider', 'identity', 'mountIdentity', 'fileSystem', 'rootPhysical', 'fingerprint']) || value.version !== 1
     || !['darwin', 'linux'].includes(String(value.platform)) || !['volume', 'share'].includes(String(value.kind))
     || ![value.provider, value.identity, value.mountIdentity, value.fileSystem].every(text => typeof text === 'string' && text.length > 0 && text.length <= 4096)
-    || !record(value.rootPhysical, ['dev', 'ino']) || ![value.rootPhysical.dev, value.rootPhysical.ino].every(decimal) || !hash(value.fingerprint)) return false;
+    || !record(value.rootPhysical, ['dev', 'ino']) || ![value.rootPhysical.dev, value.rootPhysical.ino].every(signedDecimal) || !hash(value.fingerprint)) return false;
   const { fingerprint, ...body } = value; return relocationHash(body) === fingerprint;
 }
 function attributes(value: unknown): boolean {

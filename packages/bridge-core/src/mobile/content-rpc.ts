@@ -265,6 +265,8 @@ export function captureMobileContentCoreRequest(raw: unknown): MobileContentCore
   if (action === 'playlist-manage') {
     const m = raw.mutation;
     if (!m || typeof m !== 'object' || Array.isArray(m) || !isMobileId((m as Record<string, unknown>).playlistId)) return invalid();
+    const expectedAccountDomain = (m as Record<string, unknown>).expectedAccountDomain;
+    if (expectedAccountDomain !== undefined && !isMobileId(expectedAccountDomain)) return invalid();
     return { ...base, action, scope: captureMobileContentScope(raw.scope), mutation: structuredClone(m) as MobilePlaylistManageInput };
   }
   if (action === 'cancel' && mobileContentRpcUuid(raw.requestId)

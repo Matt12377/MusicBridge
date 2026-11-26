@@ -14,7 +14,17 @@ const unavailable = (): LyricsSnapshot => emptyLyricsSnapshot('unavailable');
 export function parseLocalPlaybackLrc(raw: Uint8Array): LyricsSnapshot {
   if (raw.byteLength < 1 || raw.byteLength > MAX_BYTES) return unavailable();
   let text: string;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch { return unavailable(); }
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    if (raw.byteLength >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+      try { text = new TextDecoder('utf-16le', { fatal: true }).decode(raw.subarray(2)); } catch { return unavailable(); }
+    } else if (raw.byteLength >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+      try { text = new TextDecoder('utf-16be', { fatal: true }).decode(raw.subarray(2)); } catch { return unavailable(); }
+    } else {
+      try { text = new TextDecoder('gb18030', { fatal: true }).decode(raw); } catch { return unavailable(); }
+    }
+  }
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) return unavailable();
   let offset = 0, offsetSeen = false, timestamps = 0;

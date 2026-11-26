@@ -21,7 +21,7 @@ import type { RelocationCatalogCommitContext, RelocationScanReadRequest } from '
 import type { RelocationReadAccess } from './source-relocation-verify.js';
 import {createCueSidecarReader,type CueSidecarReader,type CueSidecarReadResult} from '../library/cue-sidecar-reader.js';
 import {createCueSidecarBulkReader} from '../library/cue-sidecar-bulk-reader.js';
-import {parseCueText} from '../library/cue-text-reader.js';
+import {decodeCueBytes, parseCueText} from '../library/cue-text-reader.js';
 import type {LocalCuePreparedItem,LocalCueAssetReference} from '@music-bridge/contracts';
 const CUE_PARSER='cue-text-75fps/mbrs003-v1';
 
@@ -106,6 +106,7 @@ class Walk {
   }
   async next(frontier:readonly string[],budget=2000):Promise<{relatives:string[];frontiers:string[][];frontier:string[];cueRelatives:string[];cueAware:boolean}> {
     const queue=[...frontier],relatives:string[]=[],frontiers:string[][]=[],cueRelatives:string[]=[];
+    const seenCues=new Set<string>();
     const directories=new Map<string,Awaited<ReturnType<typeof directory>>>();
     let inspected=0,manifestBytes=0,foundCue=this.allowCueTokens || frontier.some(p=>p.startsWith('~scan-cue-v1/'));
     while(queue.length && relatives.length<(this.cueMode ? 1:64) && inspected<budget && manifestBytes<DISCOVERY_TARGET_BYTES) {
@@ -129,7 +130,7 @@ class Walk {
         if(/\.cue$/iu.test(entry.name)) {
           foundCue=true;
           if(this.cueMode) {relatives.push(relative);frontiers.push([...queue]);}
-          else {cueRelatives.push(relative);manifestBytes+=Buffer.byteLength(JSON.stringify(relative));}
+          else if(!seenCues.has(relative)) {seenCues.add(relative);cueRelatives.push(relative);manifestBytes+=Buffer.byteLength(JSON.stringify(relative));}
         } else if(!this.cueMode && (audio.test(entry.name) || this.dsdEnabled && dsdAudio.test(entry.name) || this.cueInputEnabled && cueAudio.test(entry.name))) {
           relatives.push(relative);frontiers.push([...queue]);manifestBytes+=Buffer.byteLength(JSON.stringify([relative,queue]));
         }
@@ -486,7 +487,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if(['REVOKED','SOURCE_ROOT_OFFLINE'].includes(value.code)) throw new SourceFileError(value.code as 'REVOKED'|'SOURCE_ROOT_OFFLINE');
       return {...base,outcome:'rejected',failureCode:value.code,reused:false,result:null};
     }
-    let text:string;try{text=new TextDecoder('utf-8',{fatal:true}).decode(value.bytes);}catch{return {...base,outcome:'rejected',failureCode:'MALFORMED',reused:false,result:null};}
+    const text = decodeCueBytes(value.bytes);
+    if (text === null) return {...base,outcome:'rejected',failureCode:'MALFORMED',reused:false,result:null};
     // 有限候选键仅供owner查表，最终纯parser才给语法/声明成功；不凭FILE文字创建资产。
     const keys=new Set<string>();for(const match of text.matchAll(/^\s*FILE[ \t]+"([^"\r\n]+)"[ \t]+[A-Z0-9]+[ \t]*$/gmu)) {keys.add(match[1]!);if(keys.size>32) return {...base,outcome:'rejected',failureCode:'BUDGET_EXCEEDED',reused:false,result:null};}
     const associations=new Map<string,readonly LocalCueAssetReference[]>();let ambiguous=false;

@@ -84,6 +84,9 @@ async function refreshZones(): Promise<void> {
 
 async function pauseOutputSafely(): Promise<void> {
   try {
+    if (selectedZoneId.value && typeof api.selectZone === 'function') {
+      await api.selectZone(selectedZoneId.value).catch(() => undefined)
+    }
     await api.pause()
   } catch {
     // Best-effort pause
@@ -122,6 +125,9 @@ async function startTrackAt(index: number, token: number): Promise<void> {
     }
     if (!selectedZoneId.value) {
       throw new Error('请先选择一个目标输出区域（Roon Zone）。')
+    }
+    if (typeof api.selectZone === 'function') {
+      await api.selectZone(selectedZoneId.value).catch(() => undefined)
     }
     await api.playRoonTrack(runtime.reference, selectedZoneId.value)
     if (token !== runToken) return
@@ -241,8 +247,10 @@ watch(() => props.sides, (list) => {
 
 onMounted(() => { void refreshZones() })
 onBeforeUnmount(() => {
+  const wasActive = ['playing', 'gap', 'preroll'].includes(phase.value)
   ++runToken
   clearTimers()
+  if (wasActive) void pauseOutputSafely()
 })
 </script>
 

@@ -1361,7 +1361,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
 
     async pollQrLogin(challengeId: string) {
       const result = await qrLogin.poll(challengeId);
-      emit(eventWithAuthState(result.state));
+      // 扫码确认返回新凭据时，等待 Main 落盘并调用 setProviderCredential 后再广播 authorized，
+      // 避免 Renderer 在凭据尚未生效前并发请求私有曲库。
+      if (result.credential === undefined) {
+        emit(eventWithAuthState(result.state));
+      }
       return result;
     },
 

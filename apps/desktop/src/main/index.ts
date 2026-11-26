@@ -2931,7 +2931,7 @@ async function bootstrap(): Promise<void> {
       lifecycleProbe.mark('onready-complete')
     },
     onEvent: (event) => {
-      if (event.event === 'auth.changed' && event.payload.state.status === 'expired') {
+      if (event.event === 'auth.changed' && event.payload.state.status === 'expired' && initialProvisioningComplete) {
         void prepared.credentialVault.delete().catch(() => undefined)
       }
     },

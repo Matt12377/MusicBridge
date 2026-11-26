@@ -10,6 +10,7 @@ import { parseRecordingPlan } from './plan-integrity.js';
 import { executionPublicationComplete, type StoredExecutionJob } from './execution-store.js';
 import { verifyOutputRunBarrierDatabase } from './output-run-barrier.js';
 import type { RootCapability } from './source-files.js';
+import { sourceRemountProofMatchesRoot } from './source-remount-proof.js';
 import type { PhysicalResource } from '../stream/physical-resource-locks.js';
 
 /** 仅限制新增源写审计；超限不截断历史，不改变旧浏览、录音或200曲容量。 */
@@ -34,19 +35,21 @@ const object = (value: unknown): value is Row => !!value && typeof value === 'ob
 const closed = (value: Row, required: readonly string[], optional: readonly string[] = []): boolean => required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 const decimal = (value: unknown): value is string => typeof value === 'string' && /^\d{1,32}$/u.test(value);
+const signedDecimal = (value: unknown): value is string => typeof value === 'string' && /^-?\d{1,32}$/u.test(value);
 const size = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 68_719_476_736;
 const date = (value: unknown): boolean => typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const relative = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 4096 && !value.includes('\0') && !value.includes('\\') && !path.isAbsolute(value) && value.split('/').every(part => !!part && part !== '.' && part !== '..');
 function root(value: unknown): value is RootCapability {
-  return object(value) && closed(value, ['id','path','dev','ino','authorized','label']) && dto.isCollectionId(value.id)
+  return object(value) && closed(value, ['id','path','dev','ino','authorized','label'], ['readonlyRemountProof']) && dto.isCollectionId(value.id)
     && typeof value.path === 'string' && value.path.length <= 4096 && path.isAbsolute(value.path) && !value.path.includes('\0')
-    && value.path.split('/').every(part => part !== '.' && part !== '..') && decimal(value.dev) && decimal(value.ino)
-    && typeof value.authorized === 'boolean' && typeof value.label === 'string' && value.label.length <= 240;
+    && value.path.split('/').every(part => part !== '.' && part !== '..') && signedDecimal(value.dev) && signedDecimal(value.ino)
+    && typeof value.authorized === 'boolean' && typeof value.label === 'string' && value.label.length <= 240
+    && (!Object.hasOwn(value, 'readonlyRemountProof') || sourceRemountProofMatchesRoot(value as unknown as RootCapability));
 }
 function physical(signature: unknown, expectedSize?: number): PhysicalResource | null {
   if (typeof signature !== 'string' || signature.length > 256) return null;
   const parts = signature.split(':');
-  if (parts.length !== 5 || !decimal(parts[0]) || !decimal(parts[1]) || !decimal(parts[2]) || !parts.slice(3).every(part => /^-?\d{1,32}$/u.test(part))
+  if (parts.length !== 5 || !signedDecimal(parts[0]) || !signedDecimal(parts[1]) || !decimal(parts[2]) || !parts.slice(3).every(part => /^-?\d{1,32}$/u.test(part))
     || expectedSize !== undefined && BigInt(parts[2]!) !== BigInt(expectedSize)) return null;
   return { dev: String(BigInt(parts[0]!)), ino: String(BigInt(parts[1]!)) };
 }

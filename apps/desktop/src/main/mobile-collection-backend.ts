@@ -208,7 +208,8 @@ export function createMobileCollectionBackend(options: {
 
       const detailMatch = RECORDING_DETAIL_RE.exec(input.path);
       if (detailMatch) {
-        const id = decodeURIComponent(detailMatch[1]!);
+        let id: string;
+        try { id = decodeURIComponent(detailMatch[1]!); } catch { throw new MobileServiceError(400, 'INVALID_REQUEST'); }
         if (!isCollectionId(id)) throw new MobileServiceError(400, 'INVALID_REQUEST');
         const detail = await options.port.getRecording(id);
         if (!detail) throw new MobileServiceError(404, 'INVALID_REQUEST');

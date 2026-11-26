@@ -23,13 +23,21 @@ function isPrivateIpv4(address: string): boolean {
 }
 
 function isPrivateIpv6(address: string): boolean {
-  const normalized = address.toLowerCase();
+  const raw = address.toLowerCase();
+  const normalized = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const mappedV4 = /^(?:0*:){0,5}ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(normalized);
+  if (mappedV4) return isPrivateIpv4(mappedV4[1]!);
+  const mappedHex = /^(?:0*:){0,5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(normalized);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16), lo = parseInt(mappedHex[2]!, 16);
+    return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  }
   return (
     normalized === '::' ||
     normalized === '::1' ||
     normalized.startsWith('fc') ||
     normalized.startsWith('fd') ||
-    normalized.startsWith('fe80:') ||
+    /^fe[89ab]/u.test(normalized) ||
     normalized.startsWith('ff')
   );
 }
@@ -37,10 +45,12 @@ function isPrivateIpv6(address: string): boolean {
 export async function assertPublicHttpsUrl(urlValue: string): Promise<URL> {
   const normalized = assertSafeAudioUrl(urlValue);
   const url = new URL(normalized);
-  const literalKind = isIP(url.hostname);
+  const rawHost = url.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const literalKind = isIP(host);
   const addresses = literalKind
-    ? [{ address: url.hostname, family: literalKind }]
-    : await lookup(url.hostname, { all: true, verbatim: true });
+    ? [{ address: host, family: literalKind }]
+    : await lookup(host, { all: true, verbatim: true });
 
   if (addresses.length === 0) {
     throw new BridgeError('UNSAFE_UPSTREAM', 'Upstream hostname did not resolve', {

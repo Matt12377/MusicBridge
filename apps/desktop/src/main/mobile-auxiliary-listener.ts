@@ -38,8 +38,8 @@ export function createMobileAuxiliaryListener(options: {
       if (failures.length) throw new AggregateError(failures, '辅助连接收尾尚未确认。');
     })();
     retirement = pending;
-    await pending;
-    if (retirement === pending) retirement = undefined;
+    try { await pending; }
+    finally { if (retirement === pending) retirement = undefined; }
   }
   async function perform(): Promise<void> {
     current();
@@ -79,8 +79,8 @@ export function createMobileAuxiliaryListener(options: {
     } finally {
       endpoint?.authKey.fill(0); root?.authKey.fill(0);
       if (server) {
-        const pending = server.close(); retirement = pending; await pending;
-        if (retirement === pending) retirement = undefined;
+        const pending = server.close(); retirement = pending;
+        try { await pending; } finally { if (retirement === pending) retirement = undefined; }
       }
     }
   }

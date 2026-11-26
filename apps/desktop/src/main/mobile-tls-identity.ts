@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, open, link, unlink, rm, type FileHandle } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, open, link, rename, unlink, rm, type FileHandle } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { isIP } from 'node:net'
 import path from 'node:path'
@@ -21,6 +21,8 @@ export interface MobileTlsIdentityOptions {
   hosts: readonly string[]
   /** Main-owned auxiliary listener only: retain the existing server/auth subject, never replace its leaf pin. */
   sharedIdentity?: Readonly<Pick<MobileTlsIdentity, 'serverId' | 'authKey'>>
+  /** 仅在明确允许轮换时，证书过期后保留原 serverId/authKey 与既有主机列表重签新证书并原子替换；未覆盖主机仍按 HOST_MISMATCH 拒绝。 */
+  rotateOnExpiry?: boolean
 }
 export interface MobileTlsIdentity {
   serverId: string
@@ -139,6 +141,38 @@ function identityFromPlain(raw: unknown, hosts: readonly string[]): MobileTlsIde
   return { serverId: raw.serverId, authKey, privateKeyPEM: raw.privateKeyPEM, certificatePEM: raw.certificatePEM,
     certificateSha256: createHash('sha256').update(certificate.raw).digest('hex') }
 }
+function identitySubjectForRotation(raw: unknown, hosts: readonly string[]): { serverId: string; authKey: Buffer; hosts: string[] } | null {
+  if (!closedRecord(raw, ['schema', 'serverId', 'authKey', 'privateKeyPEM', 'certificatePEM', 'hosts']) || raw.schema !== 1
+    || typeof raw.serverId !== 'string' || !/^server:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(raw.serverId)
+    || typeof raw.privateKeyPEM !== 'string' || raw.privateKeyPEM.length > 65536
+    || typeof raw.certificatePEM !== 'string' || raw.certificatePEM.length > 65536
+    || !Array.isArray(raw.hosts) || !raw.hosts.length || raw.hosts.length > 16
+    || Array.from(raw.hosts).some(host => !isMobilePrivateIPv4(host)) || new Set(raw.hosts).size !== raw.hosts.length) {
+    return null
+  }
+  if (hosts.some(host => !(raw.hosts as unknown[]).includes(host))) return null
+  const authKey = base64(raw.authKey, 32), certificate = new X509Certificate(raw.certificatePEM)
+  if (!certificate.checkPrivateKey(createPrivateKey(raw.privateKeyPEM)) || !certificate.verify(certificate.publicKey)
+    || !certificate.subject.split('\n').includes(`CN=${raw.serverId}`)
+    || !Number.isFinite(Date.parse(certificate.validFrom)) || !Number.isFinite(Date.parse(certificate.validTo))
+    || Date.parse(certificate.validFrom) > Date.now() || Date.parse(certificate.validTo) > Date.now()
+    || (raw.hosts as string[]).some(host => !certificate.checkIP(host))) {
+    return null
+  }
+  return { serverId: raw.serverId, authKey, hosts: [...(raw.hosts as string[])].sort() }
+}
+async function readIdentityForRotation(file: string, protector: MobileSecretProtector, hosts: readonly string[]): Promise<{ serverId: string; authKey: Buffer; hosts: string[] } | null> {
+  try { await lstat(file) } catch (error) { if (missing(error)) return null; throw error }
+  return privateFile(file, FILE_MAX_BYTES, async bytes => {
+    const envelope: unknown = JSON.parse(bytes.toString('utf8'))
+    if (!closedRecord(envelope, ['schema', 'sealed']) || envelope.schema !== 1) throw new MobileTlsIdentityError('IDENTITY_INVALID')
+    let plain: string
+    try { plain = await protector.decryptString(base64(envelope.sealed)) }
+    catch { throw new MobileTlsIdentityError('PROTECTION_UNAVAILABLE') }
+    if (typeof plain !== 'string' || Buffer.byteLength(plain) > PLAIN_MAX_BYTES) throw new MobileTlsIdentityError('IDENTITY_INVALID')
+    return identitySubjectForRotation(JSON.parse(plain) as unknown, hosts)
+  })
+}
 async function readIdentity(file: string, protector: MobileSecretProtector, hosts: readonly string[]): Promise<MobileTlsIdentity | null> {
   // 只有开始时真正不存在才允许新建；读途中名字消失不是 missing 身份。
   try { await lstat(file) } catch (error) { if (missing(error)) return null; throw error }
@@ -208,20 +242,35 @@ export async function loadOrCreateMobileIdentity(options: MobileTlsIdentityOptio
     decryptString: options.secretProtector.decryptString.bind(options.secretProtector),
   }
   let guarded: Awaited<ReturnType<typeof guardedDirectory>> | undefined, lock: FileHandle | undefined, temporary: string | undefined
+  let rotatedSubject: { serverId: string; authKey: Buffer; hosts: string[] } | undefined
   const lockPath = path.join(directory, '.identity-create.lock')
   try {
     guarded = await guardedDirectory(directory)
-    const existing = await readIdentity(file, protector, hosts)
+    let existing: MobileTlsIdentity | null = null
+    let rotating = false
+    try {
+      existing = await readIdentity(file, protector, hosts)
+    } catch (error) {
+      if (options.rotateOnExpiry && error instanceof MobileTlsIdentityError && error.code === 'IDENTITY_INVALID') {
+        const subject = await readIdentityForRotation(file, protector, hosts)
+        if (!subject) throw error
+        rotatedSubject = subject; rotating = true
+      } else throw error
+    }
     await guarded.check()
     if (existing) return checkedShared(existing)
     try { lock = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600) }
     catch (error) { if (exclusiveCollision(error)) throw new MobileTlsIdentityError('IDENTITY_BUSY'); throw error }
-    const appeared = await readIdentity(file, protector, hosts)
-    if (appeared) { await guarded.check(); return checkedShared(appeared) }
-    const serverId = shared?.serverId ?? `server:${randomUUID()}`, authKey = shared ? Buffer.from(shared.authKey) : randomBytes(32)
-    const pem = await generateCertificate(directory, serverId, hosts)
+    if (!rotating) {
+      const appeared = await readIdentity(file, protector, hosts)
+      if (appeared) { await guarded.check(); return checkedShared(appeared) }
+    }
+    const serverId = shared?.serverId ?? rotatedSubject?.serverId ?? `server:${randomUUID()}`
+    const authKey = shared ? Buffer.from(shared.authKey) : rotatedSubject ? Buffer.from(rotatedSubject.authKey) : randomBytes(32)
+    const certHosts = rotatedSubject ? rotatedSubject.hosts : hosts
+    const pem = await generateCertificate(directory, serverId, certHosts)
     await guarded.check()
-    const plain = JSON.stringify({ schema: 1, serverId, authKey: authKey.toString('base64'), ...pem, hosts })
+    const plain = JSON.stringify({ schema: 1, serverId, authKey: authKey.toString('base64'), ...pem, hosts: certHosts })
     const value = identityFromPlain(JSON.parse(plain) as unknown, hosts)
     let sealed: Buffer
     try { sealed = await protector.encryptString(plain) }
@@ -232,8 +281,13 @@ export async function loadOrCreateMobileIdentity(options: MobileTlsIdentityOptio
     const bytes = JSON.stringify({ schema: 1, sealed: sealed.toString('base64') }) + '\n'
     temporary = path.join(directory, `.identity-${randomUUID()}.tmp`)
     await guarded.check(); await writePrivate(temporary, bytes); await guarded.check()
-    // 原子且不覆盖未知同名身份；硬链接发布后立即移除自有临时名字。
-    await link(temporary, file); await unlink(temporary); temporary = undefined
+    if (rotating) {
+      // 保留原 serverId/authKey 原子替换过期或旧 IP 证书。
+      await rename(temporary, file); temporary = undefined
+    } else {
+      // 原子且不覆盖未知同名身份；硬链接发布后立即移除自有临时名字。
+      await link(temporary, file); await unlink(temporary); temporary = undefined
+    }
     await guarded.handle.sync(); await guarded.check()
     const persisted = await readIdentity(file, protector, hosts)
     if (!persisted || persisted.serverId !== value.serverId || persisted.certificateSha256 !== value.certificateSha256
@@ -256,6 +310,7 @@ export async function loadOrCreateMobileIdentity(options: MobileTlsIdentityOptio
     }
     await guarded?.handle.close().catch(() => { cleanupFailed = true })
     shared?.authKey.fill(0)
+    rotatedSubject?.authKey.fill(0)
     if (cleanupFailed) throw new MobileTlsIdentityError('STORAGE_FAILED')
   }
 }

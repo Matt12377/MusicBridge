@@ -18,9 +18,13 @@ export function installLocalArtworkHandlers<E>(options: {
 }) {
   const active = new Map<string, Active>();
   let closed = false;
+  const publicErrorCode = /^\[(?:ARTWORK_CLOSED|INVALID_IPC_REQUEST|OUTBOX_SCOPE_MISMATCH|ARTWORK_BUSY|ARTWORK_CANCELLED|ARTWORK_PROVIDER_UNAVAILABLE)\]\s/u;
   const handle = (channel:string, handler:(event:E,value?:unknown)=>unknown):void => options.handle(channel,async(event,value)=>{
     try { return await handler(event,value); }
-    catch { throw new Error('[ARTWORK_UNAVAILABLE] 封面请求未完成，当前封面与音乐库保留；可重新读取或手选图片。'); }
+    catch (error) {
+      if (error instanceof Error && publicErrorCode.test(error.message)) throw error;
+      throw new Error('[ARTWORK_UNAVAILABLE] 封面请求未完成，当前封面与音乐库保留；可重新读取或手选图片。');
+    }
   });
   const publicContext = (v:dto.LocalArtworkContext):dto.LocalArtworkContext => ({...v,remoteProvider:options.providers?.['cover-art-archive-v1'] ? options.providers?.['commons-cc0-v1'] ? 'music-and-commons-v1' : 'cover-art-archive-v1' : options.providers?.['commons-cc0-v1'] ? 'commons-cc0-v1' : 'off-pending-license'});
   const sameTarget = (a:dto.LocalArtworkTarget|null,b:dto.LocalArtworkTarget):boolean => !!a && a.trackId===b.trackId && a.editionId===b.editionId && a.expectedTrackRevision===b.expectedTrackRevision && a.expectedEditionRevision===b.expectedEditionRevision && a.expectedSourceRevision===b.expectedSourceRevision;
@@ -42,14 +46,15 @@ export function installLocalArtworkHandlers<E>(options: {
   async function stage(datasetId: string, target: dto.LocalArtworkTarget, bytes: Uint8Array, origin: dto.LocalArtworkOrigin, sourceIdentity: string, sourceLabel: string, alive: () => void, remoteSource?:dto.LocalArtworkRemoteSource, signal?:AbortSignal) {
     let original: Uint8Array | undefined;
     try { if (options.attachOriginal) original = captureSourceWriteOriginal(bytes); } catch { /* 留存能力不改变原 MB 选图准入。 */ }
-    alive(); const { image } = await normalizeLocalArtworkInWorker(original ?? bytes,signal); alive(); await current(datasetId); alive();
+    alive(); const { image, compatibleOriginalBytes } = await normalizeLocalArtworkInWorker(original ?? bytes,signal); alive(); await current(datasetId); alive();
     const context = publicContext(await options.supervisor.requestInternal('localArtwork.stage', {target,image,origin,sourceIdentity,sourceLabel,...(remoteSource?{remoteSource}:{})},datasetId));
-    if (original && options.attachOriginal) {
+    const attachedBytes = original ? compatibleOriginalBytes : undefined;
+    if (attachedBytes && options.attachOriginal) {
       const candidates = context.candidates.filter(candidate => candidate.origin === origin && candidate.sourceIdentity === sourceIdentity
         && candidate.editionId === target.editionId && candidate.original.sha256 === image.original.sha256
-        && candidate.original.bytes === original.byteLength && candidate.original.mime === image.original.mime);
+        && candidate.original.bytes === attachedBytes.byteLength && candidate.original.mime === image.original.mime);
       if (candidates.length === 1) {
-        try { alive(); await options.attachOriginal({datasetId,commandId:randomUUID(),target,candidateId:candidates[0]!.id,original:image.original,bytes:original}); }
+        try { alive(); await options.attachOriginal({datasetId,commandId:randomUUID(),target,candidateId:candidates[0]!.id,original:image.original,bytes:attachedBytes}); }
         catch { /* 已保存的候选保留；新源写预览会明确要求重新取得原图。 */ }
       }
     }

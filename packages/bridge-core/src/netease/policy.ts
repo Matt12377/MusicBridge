@@ -161,11 +161,13 @@ export function assertSafeAudioUrl(value: unknown): string {
     );
   }
 
-  const hostname = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const hostname = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
   if (
     hostname === 'localhost' ||
     hostname.endsWith('.localhost') ||
     hostname === '0.0.0.0' ||
+    hostname === '::' ||
     hostname === '::1'
   ) {
     throw new BridgeError('UNSAFE_UPSTREAM', 'Local upstream URLs are forbidden', {
@@ -262,17 +264,26 @@ export function resolveNeteaseAudioUrl(value: unknown): {
 }
 
 function isObviouslyPrivateIp(hostname: string): boolean {
-  if (hostname.includes(':')) {
-    const normalized = hostname.toLowerCase();
+  const clean = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase();
+  if (clean.includes(':')) {
+    const mappedV4 = /^(?:0*:){0,5}ffff:(\d+\.\d+\.\d+\.\d+)$/u.exec(clean);
+    if (mappedV4) return isObviouslyPrivateIp(mappedV4[1]!);
+    const mappedHex = /^(?:0*:){0,5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(clean);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1]!, 16), lo = parseInt(mappedHex[2]!, 16);
+      return isObviouslyPrivateIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+    }
     return (
-      normalized === '::1' ||
-      normalized.startsWith('fc') ||
-      normalized.startsWith('fd') ||
-      normalized.startsWith('fe80:')
+      clean === '::' ||
+      clean === '::1' ||
+      clean.startsWith('fc') ||
+      clean.startsWith('fd') ||
+      /^fe[89ab]/u.test(clean) ||
+      clean.startsWith('ff')
     );
   }
 
-  const parts = hostname.split('.').map(Number);
+  const parts = clean.split('.').map(Number);
   const [a, b] = parts;
   if (a === undefined || b === undefined) return true;
   return (
@@ -281,6 +292,8 @@ function isObviouslyPrivateIp(hostname: string): boolean {
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
-    a === 0
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 0 ||
+    a >= 224
   );
 }

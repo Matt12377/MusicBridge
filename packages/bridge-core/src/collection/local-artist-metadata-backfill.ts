@@ -105,15 +105,33 @@ export function createArtistMetadataBackfillCoordinator(options: {
     const page = options.collection.localCatalog.privateArtistMetadataBackfillCandidates(Number(progress.cursor), limit);
     controller = new AbortController(); phase = 'running'; notify();
     try {
+      const completeBatch: Array<{ candidate: ArtistMetadataBackfillCandidate; fingerprint: string }> = [];
+      const flushCompleteBatch = () => {
+        if (!completeBatch.length) return;
+        const hw = options.collection.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater;
+        current.exec('BEGIN IMMEDIATE');
+        try {
+          const upsert = current.prepare(`INSERT INTO entries VALUES(?,?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET pin=excluded.pin,ordinal=excluded.ordinal,status=excluded.status,code=excluded.code,
+            attempts=CASE WHEN entries.pin=excluded.pin THEN entries.attempts+excluded.attempts ELSE excluded.attempts END`);
+          for (const item of completeBatch) {
+            upsert.run(item.candidate.track.id, item.fingerprint, item.candidate.ordinal, 'succeeded', null, 0);
+          }
+          const last = completeBatch[completeBatch.length - 1]!;
+          current.prepare('UPDATE progress SET cursor=?,enumeration_complete=0,owner_high_water=? WHERE id=1').run(last.candidate.ordinal, hw);
+          current.exec('COMMIT');
+        } catch (error) { current.exec('ROLLBACK'); throw error; }
+        completeBatch.length = 0;
+      };
       for (const candidate of page.items) {
         // 即使旧条目已完成或立即被资格拒绝，也让出事件队列给前台请求与取消。
         await yieldOwner();
-        if (closing || controller.signal.aborted) { phase = 'paused'; return status(); }
-        if (options.isBusy?.()) { phase = 'paused'; return status(); }
+        if (closing || controller.signal.aborted) { flushCompleteBatch(); phase = 'paused'; return status(); }
+        if (options.isBusy?.()) { flushCompleteBatch(); phase = 'paused'; return status(); }
         check(); const fingerprint = pin(candidate), saved = current.prepare('SELECT * FROM entries WHERE track_id=?').get(candidate.track.id);
         if (candidate.complete) {
-          save(candidate, fingerprint, 'succeeded', null); continue;
+          completeBatch.push({ candidate, fingerprint }); continue;
         }
+        flushCompleteBatch();
         if (saved?.pin === fingerprint && saved.status === 'failed') {
           current.prepare('UPDATE progress SET cursor=? WHERE id=1').run(candidate.ordinal); continue;
         }
@@ -148,6 +166,7 @@ export function createArtistMetadataBackfillCoordinator(options: {
         // COMMIT先于成功标志；若此处进程中断，恢复会从主库已追加的数组识别为完成，不重放旧写。
         save(candidate, fingerprint, 'succeeded', null);
       }
+      flushCompleteBatch();
       if (!page.hasMore) current.prepare('UPDATE progress SET enumeration_complete=1 WHERE id=1').run();
       phase = page.hasMore ? 'idle' : 'completed'; return status();
     } finally { controller = null; notify(); }

@@ -131,7 +131,7 @@ async function fingerprint(db: DatabaseSync, directory: string): Promise<string>
   const handle = await open(file, 'wx', 0o600);
   try {
     const identity = await handle.stat({ bigint: true });
-    await backup(db, file, { rate: 8192 });
+    await backup(db, file, { rate: 65536 });
     const current = await lstat(file, { bigint: true });
     if (!current.isFile() || current.nlink !== 1n || current.ino !== identity.ino || current.dev !== identity.dev) throw new Error('核验快照身份发生变化。');
     const digest = createHash('sha256');

@@ -103,7 +103,7 @@ export function createLocalArtistSearchService(options: {
   }
   const lifetime = new AbortController();
   let refreshReadiness: Promise<'ready' | 'preparing'> | null = null;
-  let preparationFailure: { error: unknown; revision: string | null } | null = null;
+  let preparationFailure: { error: unknown; revision: string | null; atMs: number } | null = null;
   const assertCurrent = () => { if (closed) fail('CLOSED'); options.assertCurrent(); };
   function open(): DatabaseSync {
     assertCurrent(); if (database) return database;
@@ -239,7 +239,8 @@ export function createLocalArtistSearchService(options: {
     const revision = options.localAlbums.privateMobile.revision(), db = open(), previous = sourceMark(db);
     if (previous?.revision === revision) return;
     const changes = options.collection.localCatalog.privateArtistSearchChanges(previous?.highWater ?? 0);
-    const rebuild = !previous || changes.rebuild || changes.highWater === previous.highWater;
+    const groupsOnly = !!previous && !changes.rebuild && changes.highWater === previous.highWater;
+    const rebuild = !previous || changes.rebuild;
     const touchedAlbums = new Set<string>(), touchedArtists = new Set<string>();
     const check = () => { assertCurrent(); if (options.localAlbums.privateMobile.revision() !== revision) fail('SNAPSHOT_CHANGED'); };
     const readPage = async (query: LocalAlbumSqlMobileQuery): Promise<LocalAlbumSqlMobilePage> => {
@@ -290,6 +291,29 @@ export function createLocalArtistSearchService(options: {
           if (offset + page.items.length >= page.total) break;
           if (!page.items.length) return fail('UNAVAILABLE');
           await yieldSlice(true);
+        }
+      } else if (groupsOnly) {
+        // 仅封面/歌词/扫描修订推进而曲目元数据未变时，只刷新专辑摘要载荷，不重建全库曲目与 FTS5。
+        const liveAlbums = new Set<string>();
+        for (let offset = 0; ; offset += 100) {
+          const page = await readPage(mobileQuery({ kind: 'groups', offset }));
+          if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
+          for (const row of page.items) {
+            const id = albumIdentity(row.album.rootId, row.album.id);
+            liveAlbums.add(id);
+            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, row.album.rootId, row.album.id, JSON.stringify(row.album));
+            const pause = yieldSlice(); if (pause) await pause;
+          }
+          if (offset + page.items.length >= page.total) break;
+          if (!page.items.length) return fail('UNAVAILABLE');
+          await yieldSlice(true);
+        }
+        for (const row of stmt(db, 'SELECT id FROM albums').all()) {
+          const id = String(row.id);
+          if (!liveAlbums.has(id)) {
+            stmt(db, 'DELETE FROM albums WHERE id=?').run(id);
+            touchedAlbums.add(id);
+          }
         }
       } else {
         for (const trackId of changes.trackIds) {
@@ -360,7 +384,7 @@ export function createLocalArtistSearchService(options: {
         } else if (announced) {
           let revision: string | null = null;
           try { revision = options.localAlbums.privateMobile.revision(); } catch { /* 失败时没有可靠的新修订。 */ }
-          preparationFailure = { error, revision };
+          preparationFailure = { error, revision, atMs: Date.now() };
         }
         rejectReadiness(error);
       });
@@ -380,7 +404,7 @@ export function createLocalArtistSearchService(options: {
       const failure = preparationFailure;
       let revision: string | null = null;
       try { revision = options.localAlbums.privateMobile.revision(); } catch { /* 保留原准备失败。 */ }
-      if (revision !== null && failure.revision !== null && revision !== failure.revision) preparationFailure = null;
+      if ((revision !== null && failure.revision !== null && revision !== failure.revision) || Date.now() - failure.atMs >= 5_000) preparationFailure = null;
       else {
         if (failure.error instanceof LocalArtistSearchError) throw failure.error;
         return fail('UNAVAILABLE');

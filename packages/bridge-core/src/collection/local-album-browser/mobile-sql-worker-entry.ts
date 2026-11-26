@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { createLocalCatalogStore, verifyLocalCatalogDatabase, continueReadonlyQueueCatalogAudit } from '../local-catalog-store.js';
-import { verifyLocalScanDatabase, continueReadonlyQueueScanAudit } from '../local-scan-store.js';
+import { verifyLocalScanStartupTransaction, continueReadonlyQueueScanAudit } from '../local-scan-store.js';
 import { bindLocalAlbumScanScope, retainReadonlyAlbumQueueSpan } from './scan-delta.js';
 import { albumCatalogRevision, albumScanRevision } from './owner-store.js';
 import { LocalAlbumReadError } from './grouping.js';
@@ -93,7 +93,7 @@ function runJob(input: Input, databaseFile: string, fileIdentity: string): void 
       startupAudit = undefined;
       if (!reused) verifyLocalCatalogDatabase(db, assertCurrent);
       assertCurrent(); stage('audit-catalog');
-      if (!reused) verifyLocalScanDatabase(db, assertCurrent);
+      if (!reused) verifyLocalScanStartupTransaction(db, assertCurrent);
       assertCurrent(); stage('audit-scan');
       if (!same(snapshot, point())) throw unavailable();
       audited = snapshot;

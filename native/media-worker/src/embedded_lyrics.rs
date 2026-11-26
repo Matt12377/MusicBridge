@@ -34,7 +34,7 @@ impl Lyrics {
                 let (text, next) = terminated(bytes, at, encoding, &mut endian)?; at = next;
                 if at + 4 > bytes.len() { return Err(Failure("PARSE_FAILED")); }
                 let start = formats::be32(bytes, at); at += 4;
-                if start > MAX_TIME_MS || previous.is_some_and(|before| start < before) || (text.contains('\r') || text.contains('\n')) { return Err(Failure("PARSE_FAILED")); }
+                if start > MAX_TIME_MS || previous.is_some_and(|before| start < before) || text.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(Failure("PARSE_FAILED")); }
                 if text.encode_utf16().count() > MAX_LINE_UNITS { return Err(Failure("BUDGET_EXCEEDED")); }
                 self.text_bytes = self.text_bytes.saturating_add(text.len()); previous = Some(start);
                 lines.push(json!({"startMs":start,"text":text}));

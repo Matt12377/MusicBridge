@@ -309,6 +309,21 @@ export function createMobileOwnerSourceService(options: {
     try { current(record); return record; }
     catch (error) { record.failure = asFailure(error); await releaseRecord(record); throw error; }
   }
+  function reclaimClosedReads(): void {
+    for (const [id, entry] of reads) {
+      const owner = records.get(entry.handle);
+      if (entry.closed && !entry.pending && (!owner || owner.state === 'released')) {
+        reads.delete(id);
+        if (reads.size < MAX_READ_IDS) return;
+      }
+    }
+    for (const [id, entry] of reads) {
+      if (entry.closed && !entry.pending) {
+        reads.delete(id);
+        if (reads.size < MAX_READ_IDS) return;
+      }
+    }
+  }
   function readRecord(record: SourceRecord, readId: string): ReadRecord {
     const previous = reads.get(readId);
     if (previous) {
@@ -316,6 +331,7 @@ export function createMobileOwnerSourceService(options: {
       if (previous.closed) return released();
       return previous;
     }
+    if (reads.size >= MAX_READ_IDS) reclaimClosedReads();
     if (reads.size >= MAX_READ_IDS || countReaders() >= MAX_READERS || record.readers.size >= MAX_RESOURCE_READERS) return busy();
     const read: ReadRecord = { handle: record.handle, readId, controller: new AbortController(), closed: false,
       nextOffset: null, pending: null, last: null, closing: null };
@@ -380,6 +396,7 @@ export function createMobileOwnerSourceService(options: {
     let read = reads.get(readId);
     if (read && read.handle !== handle) return fail(409, 'INVALID_REQUEST');
     if (!read) {
+      if (reads.size >= MAX_READ_IDS) reclaimClosedReads();
       if (reads.size >= MAX_READ_IDS) return busy();
       // 原 close RPC 先到时，该 readId 不能稍后重新取得读取能力。
       read = { handle, readId, controller: new AbortController(), closed: true, nextOffset: null, pending: null, last: null, closing: null };

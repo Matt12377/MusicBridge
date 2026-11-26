@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+const isRoonAlbumReference = (v: unknown): v is string => typeof v === 'string' && /^musicbridge-v2-entity-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(v)
 import type {
   MobileFavoriteAlbumRecord,
   MobilePersonalPlaylistRecord,
@@ -319,16 +320,40 @@ const localTracksInPlaylist = computed(() => playlistTracks.value.filter(t => t.
 async function sendToRecordingDraft(): Promise<void> {
   const pl = selectedPlaylist.value
   if (!pl || !playlistTracks.value.length || busy.value) return
-  const references = playlistTracks.value
-    .map(t => t.source === 'local' ? t.sourceItemId : t.id)
-    .filter(Boolean)
-  if (!references.length) {
-    error.value = '歌单中没有可发送到录音草稿的曲目。'
-    return
-  }
   busy.value = true
   error.value = ''
   try {
+    const candidates = playlistTracks.value.slice(0, 100)
+    const references: string[] = []
+    const seen = new Set<string>()
+    for (const track of candidates) {
+      const direct = track.source === 'local' ? track.sourceItemId : track.id
+      if (isRoonAlbumReference(direct)) {
+        if (!seen.has(direct)) { seen.add(direct); references.push(direct) }
+        continue
+      }
+      if (typeof window.musicBridge.matchLibraryTrack !== 'function') continue
+      try {
+        const matched = await window.musicBridge.matchLibraryTrack({
+          id: direct,
+          title: track.title,
+          artists: [...track.artists],
+          album: '',
+          ...(typeof track.durationMs === 'number' && track.durationMs > 0 ? { durationMs: track.durationMs } : {}),
+        })
+        const ref = (matched.state === 'CONFIRMED' || matched.state === 'MANUAL') ? matched.candidate?.reference : undefined
+        if (ref && isRoonAlbumReference(ref) && !seen.has(ref)) {
+          seen.add(ref)
+          references.push(ref)
+        }
+      } catch {
+        // 单曲匹配失败不中断其余曲目核对
+      }
+    }
+    if (!references.length) {
+      error.value = '录音草稿目前需要 Roon 曲库引用；未能在当前 Roon 中匹配到该歌单的曲目。请先确认 Roon 已连接，或在「录音」工作台中直接从 Roon 选曲。'
+      return
+    }
     await window.musicBridge.appendMasterDraft({
       commandId: crypto.randomUUID(),
       title: `${pl.title} · 磁带母带`,
@@ -336,7 +361,9 @@ async function sendToRecordingDraft(): Promise<void> {
       references,
       userConfirmed: true,
     })
-    emit('toast', `已将「${pl.title}」的 ${references.length} 首曲目发送到录音草稿`)
+    emit('toast', references.length === candidates.length
+      ? `已将「${pl.title}」匹配到的 ${references.length} 首 Roon 曲目发送到录音草稿`
+      : `已将「${pl.title}」中匹配到的 ${references.length}/${candidates.length} 首 Roon 曲目发送到录音草稿`)
     emit('open-recording')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '发送到录音草稿失败，请检查曲目来源。'

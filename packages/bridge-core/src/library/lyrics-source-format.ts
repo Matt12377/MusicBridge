@@ -66,6 +66,7 @@ export interface LocalLyricsPhysicalStore {
 const invalid = (): never => { throw new Error('歌词物理记录或有限端口绑定无效。'); };
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const decimal = (v: unknown): v is string => typeof v === 'string' && /^(0|[1-9][0-9]{0,31})$/u.test(v);
+const signedDecimal = (v: unknown): v is string => typeof v === 'string' && /^(0|-?[1-9][0-9]{0,31})$/u.test(v);
 const text = (v: unknown, maximum = 512): v is string => typeof v === 'string' && v.length > 0 && Buffer.byteLength(v) <= maximum && !/[\x00-\x1f\x7f]/u.test(v) && Buffer.from(v).toString('utf8') === v;
 const integer = (v: unknown, low: number, high: number): v is number => Number.isSafeInteger(v) && Number(v) >= low && Number(v) <= high;
 function exact(v: unknown, fields: readonly string[]): v is Record<string, unknown> {
@@ -116,7 +117,7 @@ export function captureLocalLyricsPhysicalBinding(input: unknown): LocalLyricsPh
 function resource(v: unknown): v is LocalLyricsPhysicalResource {
   return exact(v, ['rootId', 'relative', 'sha256', 'bytes', 'signature', 'birthtimeNs', 'permissionMode', 'uid', 'gid', 'dev', 'ino']) && text(v.rootId) && relative(v.relative)
     && hash(v.sha256) && integer(v.bytes, 0, LOCAL_LYRICS_PHYSICAL_LIMITS.sourceBytes) && text(v.signature, 256)
-    && ['birthtimeNs', 'permissionMode', 'uid', 'gid', 'dev', 'ino'].every(k => decimal(v[k]));
+    && ['birthtimeNs', 'permissionMode', 'uid', 'gid'].every(k => decimal(v[k])) && ['dev', 'ino'].every(k => signedDecimal(v[k]));
 }
 export function captureLocalLyricsPhysicalGroup(input: unknown): LocalLyricsPhysicalGroup {
   const v = captureLyricsPhysicalData(input);
@@ -232,7 +233,13 @@ export async function observeLyricsSourceFormat(handle: FileHandle, format: 'wav
       if (id === 'data') { if (audioSha256 || !block || size % block) return invalid(); audioBytes = size; audioSha256 = await digestRange(at, size); }
       else {
         metadata += size; if (metadata > LOCAL_LYRICS_PHYSICAL_LIMITS.metadataBytes) return invalid(); const bytes = await read(at, size);
-        if (id === 'fmt ') { if (sampleRate || size < 16 || ![1, 3].includes(bytes.readUInt16LE(0))) return invalid(); channels = bytes.readUInt16LE(2); sampleRate = bytes.readUInt32LE(4); block = bytes.readUInt16LE(12); facts.push(['fmt', bytes.toString('base64')]); }
+        if (id === 'fmt ') {
+          const fmtTag = size >= 16 ? bytes.readUInt16LE(0) : 0;
+          const validExtensible = fmtTag === 0xfffe && size >= 40 && [1, 3].includes(bytes.readUInt16LE(24))
+            && bytes.subarray(26, 40).equals(Buffer.from([0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]));
+          if (sampleRate || size < 16 || ![1, 3].includes(fmtTag) && !validExtensible) return invalid();
+          channels = bytes.readUInt16LE(2); sampleRate = bytes.readUInt32LE(4); block = bytes.readUInt16LE(12); facts.push(['fmt', bytes.toString('base64')]);
+        }
         else if (id.toLowerCase() === 'id3 ') { const frames = lyricsUnselectedId3Frames(bytes); if(frames.unselected.length)facts.push(['ID3', frames.unselected]); pictures.push(...frames.pictures); }
         else facts.push(['CHUNK', id, createHash('sha256').update(bytes).digest('hex'), size]);
       }

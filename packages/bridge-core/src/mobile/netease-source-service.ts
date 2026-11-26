@@ -186,10 +186,29 @@ export function createMobileNeteaseSourceService(options:{account:MobileNeteaseA
       if(r.lease){if(!r.cleanup)throw quietFailure(r,new MobilePlaybackError(503,'BUSY',true,1000));await r.cleanup.call(r.lease);}
       if(r.quietFailure)throw r.quietFailure;
       r.lease=null;r.cleanup=null;r.binding=null;r.prepared=null;r.state='released';
+      for(const id of r.readers.keys())if(readerOwners.get(id)===r)readerOwners.delete(id);
+      r.readers.clear();
     })().catch(e=>{throw quietFailure(r,e);});return r.closing;
+  }
+  function reclaimClosedReaders():void {
+    for(const [id,owner] of readerOwners){
+      if(owner.state==='released'){readerOwners.delete(id);continue;}
+      const entry=owner.readers.get(id);
+      if(entry&&entry.closed&&!entry.pending){owner.readers.delete(id);readerOwners.delete(id);if(readerOwners.size<cap.readIds)break;}
+    }
+  }
+  function reclaimReleasedRecords():void {
+    for(const [id,entry] of records){
+      if(entry.state==='released'&&entry.ops.size===0){
+        for(const rid of entry.readers.keys())if(readerOwners.get(rid)===entry)readerOwners.delete(rid);
+        entry.readers.clear();records.delete(id);
+        if(records.size<cap.storedResources)break;
+      }
+    }
   }
   function reader(r:Resource,id:string):Reader {
     const owner=readerOwners.get(id);if(owner&&owner!==r)return fail(409,'INVALID_REQUEST');const prior=r.readers.get(id);if(prior)return prior;
+    if(readerOwners.size>=cap.readIds)reclaimClosedReaders();
     if(readerOwners.size>=cap.readIds)return mobileResourceCapacityFailure('capacity.provider.read-ids-full',()=>fail(429,'RESOURCE_BUSY'));
     const read:Reader={id,controller:new AbortController(),offset:null,pending:null,closed:false,closing:null};
     readerOwners.set(id,r);r.readers.set(id,read);return read;
@@ -233,7 +252,8 @@ export function createMobileNeteaseSourceService(options:{account:MobileNeteaseA
           if(r.fingerprint!==fingerprint)return fail(409,'IDEMPOTENCY_CONFLICT');if(r.prepared){const prepared=r;await sourceStep('provider.source.prepare.replay',()=>verify(prepared));return r.prepared;}
           if(r.preparation){const remaining=cap.prepareMs-(clock()-r.created);if(remaining<=0){const e=new MobilePlaybackError(503,'BUSY',true,1000);retire(r,e);throw e;}
             return deadline(r.preparation,remaining,r.controller);}
-        }else{if(records.size>=cap.storedResources)return mobileResourceCapacityFailure('capacity.provider.stored-resources-full',()=>fail(429,'RESOURCE_BUSY'));
+        }else{if(records.size>=cap.storedResources)reclaimReleasedRecords();
+          if(records.size>=cap.storedResources)return mobileResourceCapacityFailure('capacity.provider.stored-resources-full',()=>fail(429,'RESOURCE_BUSY'));
           if(live()>=cap.liveResources)return mobileResourceCapacityFailure('capacity.provider.live-resources-full',()=>fail(429,'RESOURCE_BUSY'));r=make(id,scope,selection,fingerprint,'preparing');}
         const record=r,unbind=bindAbort(signal,record.controller);record.preparation=prepare(record);void record.preparation.catch(e=>retire(record,e));
         try{return await deadline(record.preparation,cap.prepareMs,record.controller);}catch(e){retire(record,e);throw asError(e);}finally{unbind();}
@@ -266,7 +286,7 @@ export function createMobileNeteaseSourceService(options:{account:MobileNeteaseA
         if(!requestValid({operation:'close-read',handle,readId})||!mobileNeteaseId(readId))return fail(400,'INVALID_REQUEST');
         await awaitQuiet(r,closeReader(r,reader(r,readId)));},
       async release(handle){if(!requestValid({operation:'release',handle})||!mobileNeteaseId(handle))return fail(400,'INVALID_REQUEST');
-        let r=records.get(handle);if(!r){if(records.size>=cap.storedResources)return mobileResourceCapacityFailure('capacity.provider.stored-resources-full',()=>fail(429,'RESOURCE_BUSY'));r=make(handle,scope,null,null,'released');}
+        let r=records.get(handle);if(!r){if(records.size>=cap.storedResources)reclaimReleasedRecords();if(records.size>=cap.storedResources)return mobileResourceCapacityFailure('capacity.provider.stored-resources-full',()=>fail(429,'RESOURCE_BUSY'));r=make(handle,scope,null,null,'released');}
         if(!sameOwner(scope,r.scope))return fail(404,'INVALID_REQUEST');await awaitQuiet(r,release(r));},
     };},
     async revokeDevice(deviceId,deviceEpoch){if(!mobileNeteaseId(deviceId)||!mobileInteger(deviceEpoch,1))return fail(400,'INVALID_REQUEST');

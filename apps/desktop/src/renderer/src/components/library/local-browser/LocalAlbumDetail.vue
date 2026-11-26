@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { desktopArtworkKey } from '../../../../../../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
 import { computed, ref, watch } from 'vue'
+const isRoonAlbumReference = (v: unknown): v is string => typeof v === 'string' && /^musicbridge-v2-entity-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(v)
 import type { LocalAlbumArtworkState, LocalAlbumSummary, LocalAlbumTrackItem } from '../../../composables/application/local-library-browser/types.js'
 import { localAlbumTrackPresentation } from '../../../composables/application/local-library-browser/presentation.js'
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
@@ -77,11 +78,36 @@ function retryArtwork(): void {
 const sendingToRecording = ref(false), recordingNotice = ref('')
 async function sendAlbumToRecordingDraft(): Promise<void> {
   if (sendingToRecording.value || !props.tracks.length) return
-  const references = props.tracks.map(item => item.facts.track.id).filter(Boolean)
-  if (!references.length) return
   sendingToRecording.value = true
   recordingNotice.value = ''
   try {
+    const candidates = props.tracks.slice(0, 100)
+    const references: string[] = []
+    const seen = new Set<string>()
+    for (const item of candidates) {
+      const summary = localAlbumTrackPresentation(item, props.album)
+      if (typeof window.musicBridge.matchLibraryTrack !== 'function') break
+      try {
+        const matched = await window.musicBridge.matchLibraryTrack({
+          id: summary.id,
+          title: summary.title,
+          artists: [...summary.artists],
+          album: summary.album,
+          ...(summary.durationMs !== undefined ? { durationMs: summary.durationMs } : {}),
+        })
+        const ref = (matched.state === 'CONFIRMED' || matched.state === 'MANUAL') ? matched.candidate?.reference : undefined
+        if (ref && isRoonAlbumReference(ref) && !seen.has(ref)) {
+          seen.add(ref)
+          references.push(ref)
+        }
+      } catch {
+        // 单曲匹配失败不中断其余曲目核对
+      }
+    }
+    if (!references.length) {
+      recordingNotice.value = `录音草稿目前需要 Roon 曲库引用；未能在当前 Roon 中匹配到「${props.album.title}」的曲目。请先确认 Roon 已连接并索引该目录，或在左侧「录音」工作台中直接从 Roon 选曲。`
+      return
+    }
     await window.musicBridge.appendMasterDraft({
       commandId: crypto.randomUUID(),
       title: `${props.album.title} · 磁带母带`,
@@ -89,7 +115,9 @@ async function sendAlbumToRecordingDraft(): Promise<void> {
       references,
       userConfirmed: true,
     })
-    recordingNotice.value = `已将「${props.album.title}」的 ${references.length} 首曲目发送到录音草稿，请前往左侧「录音」查看。`
+    recordingNotice.value = references.length === candidates.length
+      ? `已将「${props.album.title}」匹配到的 ${references.length} 首 Roon 曲目发送到录音草稿，请前往左侧「录音」查看。`
+      : `已将「${props.album.title}」中匹配到的 ${references.length}/${candidates.length} 首 Roon 曲目发送到录音草稿，请前往左侧「录音」查看。`
   } catch (err) {
     recordingNotice.value = err instanceof Error ? err.message : '发送到录音草稿失败，请稍后重试。'
   } finally {

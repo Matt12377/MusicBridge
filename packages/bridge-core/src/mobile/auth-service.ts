@@ -233,6 +233,23 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
     state.permits = state.permits.filter(p => Date.parse(p.expiresAt) > at);
     // 仅已到refresh期限的确定终态回执可移除；UNKNOWN实例不会进入此处。
     state.receipts = state.receipts.filter(r => Date.parse(r.tokenPair.refreshExpiresAt) > at);
+    // 当回执数量或明文体积逼近上限时，优先淘汰已失效设备或已被后续刷新代际替代的旧回执，避免 30 天内撑爆 2 MiB。
+    const nearLimit = () => state.receipts.length >= MOBILE_AUTH_MAX_RECEIPTS || Buffer.byteLength(encode(state)) > Math.floor(MOBILE_AUTH_STATE_MAX_BYTES * 0.75);
+    if (nearLimit()) {
+      const devicesById = new Map(state.devices.map(d => [d.deviceId, d]));
+      const active: Receipt[] = [];
+      const superseded: Receipt[] = [];
+      for (const r of state.receipts) {
+        const d = devicesById.get(r.deviceId);
+        if (d && !d.revoked && d.deviceEpoch === r.deviceEpoch && d.generation === r.generation) active.push(r);
+        else superseded.push(r);
+      }
+      while (superseded.length && (active.length + superseded.length >= MOBILE_AUTH_MAX_RECEIPTS
+        || Buffer.byteLength(encode({ ...state, receipts: [...superseded, ...active] })) > Math.floor(MOBILE_AUTH_STATE_MAX_BYTES * 0.75))) {
+        superseded.shift();
+      }
+      state.receipts = [...superseded, ...active].sort((a, b) => Date.parse(a.issuedAt) - Date.parse(b.issuedAt));
+    }
   }
   function availableReceipt(state: State): void {
     if (state.receipts.length >= MOBILE_AUTH_MAX_RECEIPTS) return unavailable();
@@ -337,10 +354,11 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
       const d = state.devices.find(device => device.deviceId === deviceId);
       if (!d) throw new MobileServiceError(404, 'INVALID_REQUEST');
       if (d.revoked) return;
-      const at = now(state); prune(state, at); bump(d.deviceId);
+      const at = now(state); prune(state, at);
       d.deviceEpoch = advance(d.deviceEpoch); d.revoked = true; state.clockFloor = at;
-      options.onDeviceEpochRevoked?.(d.deviceId);
       await save(state);
+      bump(d.deviceId);
+      options.onDeviceEpochRevoked?.(d.deviceId);
     }),
     claim: (body, idempotencyKey) => run(async state => {
       const captured = mobileCommonRequestSnapshot('pairingClaim', body);
@@ -357,9 +375,9 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
       prune(state, at); availableReceipt(state);
       if (!d && state.devices.length >= MOBILE_AUTH_MAX_DEVICES) return unavailable();
       const deviceId = d?.deviceId ?? randomUUID(), pair = tokens(state, deviceId, at);
+      const existed = !!d;
       if (d) {
-        bump(d.deviceId); d.deviceEpoch = advance(d.deviceEpoch); d.generation = advance(d.generation);
-        options.onDeviceEpochRevoked?.(d.deviceId);
+        d.deviceEpoch = advance(d.deviceEpoch); d.generation = advance(d.generation);
         d.deviceName = incoming.deviceName;
       } else {
         d = { deviceId, installationId: incoming.installationId, deviceName: incoming.deviceName,
@@ -374,6 +392,7 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
         deviceId, deviceEpoch: d.deviceEpoch, generation: d.generation, issuedAt: stamp(at), commitId: '', tokenPair: pair });
       state.clockFloor = at;
       await save(state);
+      if (existed) { bump(d.deviceId); options.onDeviceEpochRevoked?.(d.deviceId); }
       return { ...pair };
     }),
     refresh: (body, idempotencyKey) => run(async state => {
@@ -388,13 +407,14 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
       if (state.receipts.some(r => r.operation === 'refreshToken' && r.deviceId === d.deviceId && sameHash(r.keyHash, keyHash))) return conflict();
       prune(state, at); availableReceipt(state);
       const pair = tokens(state, d.deviceId, at);
-      bump(d.deviceId); d.generation = advance(d.generation); d.issuedAt = stamp(at);
+      d.generation = advance(d.generation); d.issuedAt = stamp(at);
       d.accessHash = digest('access', pair.accessToken); d.refreshHash = digest('refresh', pair.refreshToken);
       d.accessExpiresAt = pair.accessExpiresAt; d.refreshExpiresAt = pair.refreshExpiresAt;
       state.receipts.push({ operation: 'refreshToken', originHash, keyHash, fingerprint: bodyHash,
         deviceId: d.deviceId, deviceEpoch: d.deviceEpoch, generation: d.generation, issuedAt: stamp(at), commitId: '', tokenPair: pair });
       state.clockFloor = at;
       await save(state);
+      bump(d.deviceId);
       return { ...pair };
     }),
     authenticate: accessToken => run(state => {
@@ -416,10 +436,11 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
     }, 'auth-device'),
     logout: principal => run(async state => {
       const at = now(state), d = current(state, principal, at);
-      prune(state, at); bump(d.deviceId);
+      prune(state, at);
       d.deviceEpoch = advance(d.deviceEpoch); d.revoked = true; state.clockFloor = at;
-      options.onDeviceEpochRevoked?.(d.deviceId);
       await save(state);
+      bump(d.deviceId);
+      options.onDeviceEpochRevoked?.(d.deviceId);
     }),
     close() {
       if (closingFlight) return closingFlight;

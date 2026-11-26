@@ -1865,13 +1865,24 @@ export function createLocalCatalogStore(access: Access) {
       for(const p of a.lyrics.values()){p.inventory.clear();p.highWater=ordinal}}
     else return corrupt()
   }
+  const txWorkbenchHighWater = new WeakMap<DatabaseSync, { baseHighWater: number; changes: number; dataVersion: number; highWater: number }>();
   function workbenchProjectionFor(db:DatabaseSync):WorkbenchAudit{
     certificateFor(db);const previous=workbenchAudits.get(db);if(!previous)return corrupt()
     const highWater=Number(db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()!.n)
     if(!Number.isSafeInteger(highWater)||highWater<previous.highWater)return corrupt()
     if(highWater===previous.highWater)return previous
-    const rows=db.prepare("SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? AND rowid<=? AND operation IN (?,?,?,?,?,?,?,?,'relink-root','move-asset','replace-asset','select-asset') ORDER BY rowid").all(previous.highWater,highWater,LOCAL_WORKBENCH_JOURNAL_OPERATION,LOCAL_LYRICS_JOURNAL_OPERATION,LOCAL_CUE_OUTPUT_OPERATION,LOCAL_SCAN_SETTINGS_OPERATION,LOCAL_WORKBENCH_MB_ONLY_OPERATION,LOCAL_LYRICS_PHYSICAL_OPERATION,LOCAL_LIBRARY_MANAGEMENT_OPERATION,LOCAL_LYRICS_ROOT_OPERATION)
-    if(!rows.length){if(!db.isTransaction)previous.highWater=highWater;return previous}
+    if(!db.isTransaction) txWorkbenchHighWater.delete(db)
+    const txCache=db.isTransaction?txWorkbenchHighWater.get(db):undefined
+    const txChanges=db.isTransaction?Number(db.prepare('SELECT total_changes() n').get()!.n):0
+    const txDataVersion=db.isTransaction?dataVersion(db):0
+    const scanFrom=txCache&&txCache.baseHighWater===previous.highWater&&txCache.dataVersion===txDataVersion&&txCache.changes<=txChanges&&txCache.highWater<=highWater?txCache.highWater:previous.highWater
+    if(scanFrom===highWater)return previous
+    const rows=db.prepare("SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? AND rowid<=? AND operation IN (?,?,?,?,?,?,?,?,'relink-root','move-asset','replace-asset','select-asset') ORDER BY rowid").all(scanFrom,highWater,LOCAL_WORKBENCH_JOURNAL_OPERATION,LOCAL_LYRICS_JOURNAL_OPERATION,LOCAL_CUE_OUTPUT_OPERATION,LOCAL_SCAN_SETTINGS_OPERATION,LOCAL_WORKBENCH_MB_ONLY_OPERATION,LOCAL_LYRICS_PHYSICAL_OPERATION,LOCAL_LIBRARY_MANAGEMENT_OPERATION,LOCAL_LYRICS_ROOT_OPERATION)
+    if(!rows.length){
+      if(!db.isTransaction)previous.highWater=highWater
+      else txWorkbenchHighWater.set(db,{baseHighWater:previous.highWater,changes:txChanges,dataVersion:txDataVersion,highWater})
+      return previous
+    }
     if(rows.every(row=>row.operation==='move-asset'||row.operation==='replace-asset'||row.operation==='select-asset')){
       let lastOrdinal=previous.highWater
       for(const row of rows){boundedRow(row);lastOrdinal=Number(row._ledger_rowid)}

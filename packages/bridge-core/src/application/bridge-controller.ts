@@ -946,7 +946,7 @@ export class BridgeController {
     this.localGuardEnter('REQUEST_GATE');
     if(this.localRequests.size>=256) {
       for(const [id, entry] of this.localRequests) {
-        if(entry.receipt.status!=='pending') {
+        if(entry.receipt.status==='received') {
           this.localRequests.delete(id);
           if(this.localRequests.size<256) break;
         }

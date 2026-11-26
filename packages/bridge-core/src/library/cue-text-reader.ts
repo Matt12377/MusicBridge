@@ -24,6 +24,18 @@ export type CueReadResult<TAssetReference extends CueOwnerAssetReference> =
 interface PendingTrack<T> { trackNumber: number; assetReference: T; fileOrdinal: number;
   index00Frames: number | null; index01Frames: number | null; title?: string; performer?: string }
 
+/** 有界解码 CUE 文本字节：优先严格 UTF-8，其次带 BOM 的 UTF-16，最后严格 GB18030（兼容中文 GBK）。 */
+export function decodeCueBytes(input: Uint8Array): string | null {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(input); } catch { /* 尝试 UTF-16 BOM / GB18030 */ }
+  if (input.byteLength >= 2 && input[0] === 0xff && input[1] === 0xfe) {
+    try { return new TextDecoder('utf-16le', { fatal: true }).decode(input.subarray(2)); } catch { return null; }
+  }
+  if (input.byteLength >= 2 && input[0] === 0xfe && input[1] === 0xff) {
+    try { return new TextDecoder('utf-16be', { fatal: true }).decode(input.subarray(2)); } catch { return null; }
+  }
+  try { return new TextDecoder('gb18030', { fatal: true }).decode(input); } catch { return null; }
+}
+
 /** trustedAssociations由owner提供；FILE只作有界查表key，0/多候选明确拒绝。 */
 export function parseCueText<TAssetReference extends CueOwnerAssetReference>(input: string | Uint8Array,
   trustedAssociations: ReadonlyMap<string, readonly TAssetReference[]>,
@@ -48,7 +60,10 @@ export function parseCueText<TAssetReference extends CueOwnerAssetReference>(inp
     if (Buffer.byteLength(input, 'utf8') > budget.maxUtf8Bytes) return bad('BUDGET_EXCEEDED'); text = input;
   } else if (input instanceof Uint8Array) {
     if (input.byteLength > budget.maxUtf8Bytes) return bad('BUDGET_EXCEEDED');
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(input); } catch { return bad('MALFORMED'); }
+    const decoded = decodeCueBytes(input);
+    if (decoded === null) return bad('MALFORMED');
+    if (Buffer.byteLength(decoded, 'utf8') > budget.maxUtf8Bytes) return bad('BUDGET_EXCEEDED');
+    text = decoded;
   } else return bad('MALFORMED');
   if (text.startsWith('\ufeff')) text = text.slice(1);
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029]/u.test(text)) return bad('MALFORMED');
@@ -79,13 +94,13 @@ export function parseCueText<TAssetReference extends CueOwnerAssetReference>(inp
     const line = raw.trim(); if (!line) continue;
     const command = /^([A-Z]+)(?:[ \t]+(.*))?$/u.exec(line); if (!command) return bad('MALFORMED');
     const verb = command[1]!, argument = command[2] ?? '';
-    if (verb === 'REM') continue; // 仅有界注释，不提供标签/位置证据。
+    if (verb === 'REM' || verb === 'CATALOG' || verb === 'ISRC' || verb === 'SONGWRITER' || verb === 'CDTEXTFILE') continue; // 仅有界注释或纯元信息头，不改变音频时间线或播放语义。
     if (verb === 'FILE') {
       const ended = finishTrack(); if (ended) return bad(ended);
       if (fileOrdinal > 0 && fileTracks === 0) return bad('MALFORMED');
       const match = /^"([^"\r\n]+)"[ \t]+([A-Z0-9]+)$/u.exec(argument); if (!match) return bad('MALFORMED');
       const name = match[1]!, kind = match[2]!;
-      if (!['WAVE', 'MP3', 'AIFF'].includes(kind)) return bad('UNSUPPORTED_DIRECTIVE');
+      if (!['WAVE', 'MP3', 'AIFF', 'FLAC', 'APE', 'BINARY'].includes(kind)) return bad('UNSUPPORTED_DIRECTIVE');
       if (name === '.' || name === '..' || /[\\/:\u0000-\u001f\u007f]/u.test(name)) return bad('MALFORMED');
       if (Buffer.byteLength(name, 'utf8') > Math.min(512, budget.maxFieldUtf8Bytes)) return bad('BUDGET_EXCEEDED');
       if (fileOrdinal >= budget.maxFiles) return bad('BUDGET_EXCEEDED');

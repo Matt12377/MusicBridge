@@ -85,7 +85,7 @@ export function createMobilePlaylistManageBackend(options: {
           throw new MobileServiceError(400, 'INVALID_REQUEST');
         }
         expectedAccountDomain = accountDomain;
-        mutation = { kind: 'delete', playlistId, expectedCollectionRevision };
+        mutation = { kind: 'delete', playlistId, expectedCollectionRevision, expectedAccountDomain };
       } else if (input.method === 'PATCH') {
         const match = UPDATE_RE.exec(input.path);
         if (!match) throw new MobileServiceError(404, 'INVALID_REQUEST');
@@ -106,6 +106,7 @@ export function createMobilePlaylistManageBackend(options: {
           playlistId,
           expectedRevision: body.expectedRevision,
           draft: { title: draft.title, icon: draft.icon, description: draft.description },
+          expectedAccountDomain,
         };
       } else if (input.method === 'POST') {
         const removeMatch = REMOVE_TRACK_RE.exec(input.path);
@@ -122,7 +123,7 @@ export function createMobilePlaylistManageBackend(options: {
         if (removeMatch) {
           const sel = mobileContentRequestSnapshot('favoriteTrackSelection', body.selection);
           if (!sel.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
-          mutation = { kind: 'remove-track', playlistId, expectedRevision: body.expectedRevision, selection: sel.value };
+          mutation = { kind: 'remove-track', playlistId, expectedRevision: body.expectedRevision, selection: sel.value, expectedAccountDomain };
         } else {
           if (!Array.isArray(body.orderedSelections) || body.orderedSelections.length > 20_000) {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
@@ -133,7 +134,7 @@ export function createMobilePlaylistManageBackend(options: {
             if (!sel.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
             orderedSelections.push(sel.value);
           }
-          mutation = { kind: 'reorder-tracks', playlistId, expectedRevision: body.expectedRevision, orderedSelections };
+          mutation = { kind: 'reorder-tracks', playlistId, expectedRevision: body.expectedRevision, orderedSelections, expectedAccountDomain };
         }
       } else {
         throw new MobileServiceError(404, 'INVALID_REQUEST');

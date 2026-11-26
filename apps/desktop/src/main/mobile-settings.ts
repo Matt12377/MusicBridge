@@ -117,8 +117,8 @@ export function createMobileConnectionSettings(options: {
     const generation = ++epoch; state = 'starting';
     const datasetId = await options.currentDataset();
     if (!isMobileId(datasetId) || generation !== epoch || closing || !options.isCoreReady()) return busy();
-    // 证书只需覆盖实际监听地址；其他网卡变化不应使原手机信任失效。
-    const identity = await loadOrCreateMobileIdentity({ directory: path.join(options.directory, 'identity'), secretProtector: options.protector, hosts: [pref.host] });
+    // 证书只需覆盖实际监听地址；其他网卡变化不应使原手机信任失效。证书过期时保留原 serverId/authKey 原子轮换证书。
+    const identity = await loadOrCreateMobileIdentity({ directory: path.join(options.directory, 'identity'), secretProtector: options.protector, hosts: [pref.host], rotateOnExpiry: true });
     if (generation !== epoch || closing || !options.isCoreReady()) { identity.authKey.fill(0); return busy(); }
     let starting = true;
     const assertCurrent = () => { if (closing || epoch !== generation || !options.isCoreReady() || !starting && active?.epoch !== generation) throw new MobileServiceError(503, 'BUSY'); };
@@ -184,8 +184,16 @@ export function createMobileConnectionSettings(options: {
       await auxiliary.start();
       if (generation !== epoch || closing || !options.isCoreReady()) return busy();
       // 广播失败不关闭原 HTTPS 与既有设备；高级连接入口仍可使用。
+      // 当主监听是 Tailscale 而辅助监听已绑定 LAN 地址时，Bonjour mDNS 优先广播局域网地址供同网段手机发现。
       if (options.nearbyPairing && generation === epoch && !closing) {
-        try { await options.nearbyPairing.publisher.start({ serverId: identity.serverId, host: pref.host, port: pref.port }); }
+        let advertiseHost = pref.host;
+        if (mobileConnectionAddressKind(pref.host) === 'tailscale' && auxiliary.connection) {
+          try {
+            const auxHost = new URL(auxiliary.connection.baseURL).hostname;
+            if (mobileConnectionAddressKind(auxHost) === 'lan') advertiseHost = auxHost;
+          } catch { /* 沿用主地址 */ }
+        }
+        try { await options.nearbyPairing.publisher.start({ serverId: identity.serverId, host: advertiseHost, port: pref.port }); }
         catch { /* 发现可单独失败，不改变原鉴权与已有连接。 */ }
       }
     } catch {

@@ -394,10 +394,10 @@ export function applyMobileContentMutation(raw: MobileContentState, rawInput: Mo
 }
 
 export type MobilePlaylistManageInput =
-  | { kind: 'update'; playlistId: string; expectedRevision: string; draft: { title: string; icon: string; description: string } }
-  | { kind: 'remove-track'; playlistId: string; expectedRevision: string; selection: MobileTrackSelection }
-  | { kind: 'reorder-tracks'; playlistId: string; expectedRevision: string; orderedSelections: MobileTrackSelection[] }
-  | { kind: 'delete'; playlistId: string; expectedCollectionRevision: string };
+  | { kind: 'update'; playlistId: string; expectedRevision: string; draft: { title: string; icon: string; description: string }; expectedAccountDomain?: string }
+  | { kind: 'remove-track'; playlistId: string; expectedRevision: string; selection: MobileTrackSelection; expectedAccountDomain?: string }
+  | { kind: 'reorder-tracks'; playlistId: string; expectedRevision: string; orderedSelections: MobileTrackSelection[]; expectedAccountDomain?: string }
+  | { kind: 'delete'; playlistId: string; expectedCollectionRevision: string; expectedAccountDomain?: string };
 
 export type MobilePlaylistManageReply =
   | { kind: 'receipt'; receipt: MobilePersonalPlaylistReceipt }
@@ -412,6 +412,7 @@ export function applyMobilePlaylistManageMutation(
   const state = captureMobileContentState(rawState, limits);
   const scope = captureMobileContentScope(rawScope);
   if (scope.serverId !== state.serverId || scope.datasetId !== state.datasetId) return changedSource();
+  if (mutation.expectedAccountDomain !== undefined && mutation.expectedAccountDomain !== scope.accountDomain) return changedSource();
   const working = captureData(state, limits) as unknown as MobileContentState;
   const domain = working.domains.find(value => value.accountDomain === scope.accountDomain);
   if (!domain) throw new MobileServiceError(404, 'SOURCE_CHANGED');

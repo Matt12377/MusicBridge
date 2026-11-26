@@ -152,7 +152,7 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
         let size: number | undefined
         for (const request of requests) {
           if (current.prepare('SELECT 1 FROM artwork_queue_retired WHERE dataset_id=? AND root_id=?').get(datasetId, request.rootId)) continue
-          const refresh = current.prepare('SELECT 1 FROM artwork_queue_source_changes WHERE dataset_id=? AND root_id=?').get(datasetId, request.rootId)
+          const refresh = current.prepare("SELECT 1 FROM artwork_queue_source_changes WHERE dataset_id=? AND root_id=? AND revision NOT LIKE 'settled:%'").get(datasetId, request.rootId)
           const prior = current.prepare('SELECT id,revision,request FROM artwork_queue_jobs WHERE dataset_id=? AND root_id=? AND album_key=?').get(datasetId, request.rootId, request.albumKey)
           const previous: unknown = prior ? JSON.parse(String(prior.request)) : null
           if (prior && (!isLocalAlbumArtworkRequest(previous) || previous.revision !== prior.revision)) throw new LocalAlbumArtworkQueueError()
@@ -184,7 +184,7 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
       })
     },
     complete(claim: ArtworkBackgroundClaim): boolean {
-      return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='complete',token=NULL WHERE id=? AND token=? AND state='running'").run(claim.id, claim.token).changes) === 1
+      return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='complete',token=NULL,request=json_remove(request,'$.refresh') WHERE id=? AND token=? AND state='running'").run(claim.id, claim.token).changes) === 1
     },
     retry(claim: ArtworkBackgroundClaim, notBeforeMs: number): boolean {
       if (!Number.isSafeInteger(notBeforeMs) || notBeforeMs < 0) throw new LocalAlbumArtworkQueueError()
@@ -250,8 +250,10 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
         if (!state || !expected || state.identity !== expected.identity || state.revision !== expected.revision || row!.offset !== previous.offset || row!.done !== 0) return false
         const end = state.end ?? total
         // await 查询期间到达的 dirty 必须保留；该轮只前进到首个成功页的目录上界。
+        const done = next.done || next.offset >= end
         const key = writeDiscovery({ ...state, end, dirty: state.dirty || state.revision !== revision })
-        current.prepare('UPDATE artwork_queue_cursors SET revision=?,offset=?,done=? WHERE dataset_id=? AND root_id=?').run(key, next.offset, next.done || next.offset >= end ? 1 : 0, datasetId, rootId)
+        current.prepare('UPDATE artwork_queue_cursors SET revision=?,offset=?,done=? WHERE dataset_id=? AND root_id=?').run(key, next.offset, done ? 1 : 0, datasetId, rootId)
+        if (done) current.prepare("UPDATE artwork_queue_source_changes SET revision='settled:' || revision WHERE dataset_id=? AND root_id=? AND revision NOT LIKE 'settled:%'").run(datasetId, rootId)
         return true
       })
     },
@@ -277,7 +279,7 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
       return transaction(current => {
         if (current.prepare('SELECT 1 FROM artwork_queue_retired WHERE dataset_id=? AND root_id=?').get(datasetId, rootId)) return false
         const prior = current.prepare('SELECT revision FROM artwork_queue_source_changes WHERE dataset_id=? AND root_id=?').get(datasetId, rootId)
-        if (prior?.revision === sourceRevision) return false
+        if (prior?.revision === sourceRevision || prior?.revision === `settled:${sourceRevision}`) return false
         current.prepare('INSERT INTO artwork_queue_source_changes VALUES(?,?,?) ON CONFLICT(dataset_id,root_id) DO UPDATE SET revision=excluded.revision').run(datasetId, rootId, sourceRevision)
         current.prepare("UPDATE artwork_queue_jobs SET request=json_set(request,'$.refresh',json('true')),state='pending',token=NULL,attempts=0,not_before=0 WHERE dataset_id=? AND root_id=?").run(datasetId, rootId)
         current.prepare("UPDATE artwork_queue_cursors SET revision='',offset=0,done=0 WHERE dataset_id=? AND root_id=?").run(datasetId, rootId)

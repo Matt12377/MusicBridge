@@ -747,6 +747,9 @@ export class StreamGateway {
       }
 
       if (!upstream.ok && upstream.status !== 206) {
+        if (upstream.body !== null) {
+          try { await upstream.body.cancel(); } catch { /* ignore cancel error on non-2xx upstream */ }
+        }
         if (refreshAttempted && isExpiredUpstreamStatus(upstream.status)) {
           throw new BridgeError(
             'STREAM_URL_EXPIRED',

@@ -1008,6 +1008,19 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
       return
     }
     if (snapshot.state === 'idle' && currentTrack.value) {
+      if (playbackSource.value === 'local_file') {
+        const current = snapshot.queue.items[snapshot.queue.index]
+        if (current) await playQueueItem(current, snapshot.queue.index)
+        return
+      }
+      if (playbackSource.value === 'roon') {
+        const item = roonQueueDescriptors.get(currentTrack.value.id)
+        if (item) await playRoonLibraryTrack(item)
+        else if (snapshot.canResume) {
+          try { applyPlaybackState(await api.resume()) } catch (error) { onError(error) }
+        }
+        return
+      }
       await playTrack(currentTrack.value)
     }
   }
@@ -1047,7 +1060,12 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
       return
     }
     const track = currentTrack.value
-    if (track && playbackSource.value === 'roon') {
+    if (track && playbackSource.value === 'local_file') {
+      const queue = playbackState.value?.queue
+      const current = queue && queue.index >= 0 ? queue.items[queue.index] : undefined
+      if (current) await playQueueItem(current, queue!.index)
+      else await refreshPlayback()
+    } else if (track && playbackSource.value === 'roon') {
       const item = roonQueueDescriptors.get(track.id)
       if (item) await playRoonLibraryTrack(item)
       else await refreshPlayback()
