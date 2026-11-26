@@ -396,6 +396,7 @@ export function applyMobileContentMutation(raw: MobileContentState, rawInput: Mo
 export type MobilePlaylistManageInput =
   | { kind: 'update'; playlistId: string; expectedRevision: string; draft: { title: string; icon: string; description: string } }
   | { kind: 'remove-track'; playlistId: string; expectedRevision: string; selection: MobileTrackSelection }
+  | { kind: 'reorder-tracks'; playlistId: string; expectedRevision: string; orderedSelections: MobileTrackSelection[] }
   | { kind: 'delete'; playlistId: string; expectedCollectionRevision: string };
 
 export type MobilePlaylistManageReply =
@@ -463,7 +464,7 @@ export function applyMobilePlaylistManageMutation(
       domain.collectionVersion = next(domain.collectionVersion);
       changed = true;
     }
-  } else {
+  } else if (mutation.kind === 'remove-track') {
     const trackIndex = item.tracks.findIndex(t => mobileTrackSelectionEquals(
       { trackId: t.id, source: t.source, versionId: t.versionId, contentRevision: t.contentRevision },
       mutation.selection,
@@ -472,6 +473,30 @@ export function applyMobilePlaylistManageMutation(
       item.tracks.splice(trackIndex, 1);
       item.version = next(item.version);
       item.playlist.trackCount = item.tracks.length;
+      item.playlist.playlistRevision = revision(state, domain.accountDomain, 'playlist', item.version, item.playlist.playlistId);
+      item.playlist.coverArtworkId = item.tracks[0]?.artworkId ?? null;
+      domain.collectionVersion = next(domain.collectionVersion);
+      changed = true;
+    }
+  } else {
+    if (!Array.isArray(mutation.orderedSelections) || mutation.orderedSelections.length !== item.tracks.length) {
+      return invalid();
+    }
+    const used = new Set<number>();
+    const reordered: MobileTrack[] = [];
+    for (const sel of mutation.orderedSelections) {
+      const idx = item.tracks.findIndex((t, i) => !used.has(i) && mobileTrackSelectionEquals(
+        { trackId: t.id, source: t.source, versionId: t.versionId, contentRevision: t.contentRevision },
+        sel,
+      ));
+      if (idx < 0) return invalid();
+      used.add(idx);
+      reordered.push(item.tracks[idx]!);
+    }
+    const orderChanged = reordered.some((t, i) => item.tracks[i] !== t);
+    if (orderChanged) {
+      item.tracks = reordered;
+      item.version = next(item.version);
       item.playlist.playlistRevision = revision(state, domain.accountDomain, 'playlist', item.version, item.playlist.playlistId);
       item.playlist.coverArtworkId = item.tracks[0]?.artworkId ?? null;
       domain.collectionVersion = next(domain.collectionVersion);

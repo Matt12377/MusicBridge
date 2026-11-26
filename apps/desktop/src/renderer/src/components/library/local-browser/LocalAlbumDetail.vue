@@ -74,6 +74,28 @@ function retryArtwork(): void {
   if (!canRetryArtwork.value) return
   imageRetry.value++; imageFailed.value = false; emit('retry-artwork', props.album)
 }
+const sendingToRecording = ref(false), recordingNotice = ref('')
+async function sendAlbumToRecordingDraft(): Promise<void> {
+  if (sendingToRecording.value || !props.tracks.length) return
+  const references = props.tracks.map(item => item.facts.track.id).filter(Boolean)
+  if (!references.length) return
+  sendingToRecording.value = true
+  recordingNotice.value = ''
+  try {
+    await window.musicBridge.appendMasterDraft({
+      commandId: crypto.randomUUID(),
+      title: `${props.album.title} · 磁带母带`,
+      programType: 'compilation',
+      references,
+      userConfirmed: true,
+    })
+    recordingNotice.value = `已将「${props.album.title}」的 ${references.length} 首曲目发送到录音草稿，请前往左侧「录音」查看。`
+  } catch (err) {
+    recordingNotice.value = err instanceof Error ? err.message : '发送到录音草稿失败，请稍后重试。'
+  } finally {
+    sendingToRecording.value = false
+  }
+}
 defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true }) })
 </script>
 
@@ -97,7 +119,9 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
           <div class="button-row local-album-detail-actions">
             <button type="button" class="primary-button" :disabled="!firstPlayableId || props.initialLoading" @click="requestPlayback('play', firstPlayableId)"><i class="bi bi-play-fill" aria-hidden="true"></i> {{ props.playbackPending ? '正在准备播放…' : '播放首曲' }}</button>
             <button v-if="props.showManagementActions" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('overview')"><i class="bi bi-sliders" aria-hidden="true"></i> 整理这张专辑</button>
+            <button type="button" class="secondary-button" :disabled="sendingToRecording || !props.tracks.length" @click="sendAlbumToRecordingDraft"><i class="bi bi-vinyl" aria-hidden="true"></i> {{ sendingToRecording ? '正在发送…' : '发送到录音草稿' }}</button>
           </div>
+          <p v-if="recordingNotice" class="local-album-hint" role="status">{{ recordingNotice }}</p>
           <p v-if="props.sourceUnavailable" class="local-album-hint">源目录离线或许可已撤销，恢复目录后可播放原文件。</p>
           <p v-else-if="!props.readAvailable" class="local-album-hint">专辑读取服务尚未接入，播放资格暂不可确认。</p>
           <p v-if="hasCueSegments" class="local-album-hint">CUE 段落直送尚不支持，段落信息保留；可播放的完整音轨仍沿用原播放入口。</p>

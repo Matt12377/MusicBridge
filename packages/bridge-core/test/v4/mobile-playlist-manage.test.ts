@@ -127,11 +127,37 @@ test('applyMobilePlaylistManageMutation 支持重命名编辑、移除单曲与�
     draft: { title: '过期写入', icon: 'music.note', description: '' },
   }, limits), (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'REVISION_CONFLICT');
 
-  // 2. 移除首曲，封面自动更新为第二首歌封面
-  const removed = applyMobilePlaylistManageMutation(updated.state, scope, {
-    kind: 'remove-track',
+  // 1b. 调整曲目顺序：将 track2 调到第一位，封面随之切换为 art-2
+  const reordered = applyMobilePlaylistManageMutation(updated.state, scope, {
+    kind: 'reorder-tracks',
     playlistId: 'pl-1',
     expectedRevision: updated.reply.receipt.playlist.playlistRevision,
+    orderedSelections: [
+      { trackId: track2.id, source: 'local', versionId: track2.versionId, contentRevision: track2.contentRevision },
+      { trackId: track1.id, source: 'local', versionId: track1.versionId, contentRevision: track1.contentRevision },
+    ],
+  }, limits);
+  assert.equal(reordered.changed, true);
+  assert.equal(reordered.reply.kind, 'receipt');
+  if (reordered.reply.kind !== 'receipt') throw new Error('expected receipt');
+  assert.equal(reordered.reply.receipt.playlist.coverArtworkId, 'art-2');
+
+  // 非法排列（重复/缺失）必须拒绝
+  assert.throws(() => applyMobilePlaylistManageMutation(reordered.state, scope, {
+    kind: 'reorder-tracks',
+    playlistId: 'pl-1',
+    expectedRevision: reordered.reply.receipt.playlist.playlistRevision,
+    orderedSelections: [
+      { trackId: track2.id, source: 'local', versionId: track2.versionId, contentRevision: track2.contentRevision },
+      { trackId: track2.id, source: 'local', versionId: track2.versionId, contentRevision: track2.contentRevision },
+    ],
+  }, limits), (err: unknown) => (err as { status?: number; code?: string }).status === 400 && (err as { code?: string }).code === 'INVALID_REQUEST');
+
+  // 2. 移除 track1，剩余 track2 封面保持 art-2
+  const removed = applyMobilePlaylistManageMutation(reordered.state, scope, {
+    kind: 'remove-track',
+    playlistId: 'pl-1',
+    expectedRevision: reordered.reply.receipt.playlist.playlistRevision,
     selection: { trackId: track1.id, source: 'local', versionId: track1.versionId, contentRevision: track1.contentRevision },
   }, limits);
   assert.equal(removed.changed, true);

@@ -72,6 +72,7 @@ import StartupLibraryPreview from './components/library/StartupLibraryPreview.vu
 import CollectionView from './components/collection/CollectionView.vue'
 import type { CollectionReservationEntry, CollectionReturnLocation, CollectionStartEntry, RecordingPhysicalSelection, RecordingReservationNavigation } from './components/collection/collection-recording-navigation'
 import RecordingView from './components/recording/RecordingView.vue'
+import PersonalPlaylistsView from './components/PersonalPlaylistsView.vue'
 import LocalLibraryView from './components/library/LocalLibraryView.vue'
 import LocalArtworkDialog from './components/library/LocalArtworkDialog.vue'
 import LocalOrganizerDialog from './components/library/LocalOrganizerDialog.vue'
@@ -1239,7 +1240,7 @@ const {
 } = journey
 
 const preparationViewTitle = computed(() => ({
-  'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音',
+  'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
   'roon-playlists': 'Roon 歌单', 'roon-favorites': '收藏', settings: '设置', queue: '播放队列',
@@ -2208,6 +2209,8 @@ onUnmounted(() => {
             @load-more="loadMoreRoonPlaylists"
           />
         </section>
+
+        <PersonalPlaylistsView v-else-if="currentView === 'personal-playlists'" @open-recording="navigate('recording')" @toast="showToast" />
 
         <section v-else-if="currentView === 'roon-favorites'" class="view" aria-labelledby="roon-favorites-heading">
           <div class="view-heading"><div><p class="section-kicker">本地音乐库</p><h2 id="roon-favorites-heading">收藏</h2><p class="lede">收藏关系由 Mousa 本地保存，不会删除或移动 Roon Library 媒体。</p></div></div>

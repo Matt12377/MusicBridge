@@ -295,6 +295,7 @@ export function createMobileBackend(options: {
     },
   } : undefined;
   return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, artistSearchBackend,
+    contentPort, serverId: options.serverId, datasetId: options.datasetId,
     activatePlayback(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.activate(origin); responseOrigin = origin; },
     registerPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.addOrigin(origin); },
     unregisterPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.removeOrigin(origin); },

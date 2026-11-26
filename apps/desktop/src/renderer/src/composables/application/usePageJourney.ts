@@ -188,6 +188,8 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'collection'
       case 'recording':
         return 'recording'
+      case 'personal-playlists':
+        return 'personal-playlists'
       case 'liked':
         return 'liked'
       case 'playlists':

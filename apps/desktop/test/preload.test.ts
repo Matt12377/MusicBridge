@@ -629,6 +629,7 @@ test('Preload exposes only sanitized business methods', async () => {
     'next',
     'previous',
     'setPlaybackMode',
+    'personalContent',
     'editPlaybackQueue',
     'playQueueEntry',
     'queueLocalEdition',

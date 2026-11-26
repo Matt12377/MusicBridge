@@ -33,6 +33,7 @@ import { readDatasetWorkbenchNativeConfiguration } from './dataset-owner-bootstr
 import { createLocalWorkbenchService, createLocalWorkbenchNameMainBridge, createLocalWorkbenchMainAssembly, createLocalWorkbenchManagementBoundary, createLocalWorkbenchTransportOwner, LocalWorkbenchMainBoundaryError, type LocalWorkbenchOwnerPorts, type LocalWorkbenchRootMainAuthor } from './local-library-workbench/service.js'
 import { installLocalArtworkHandlers } from './local-artwork-ipc.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
+import { createDesktopPersonalContentService } from './desktop-personal-content.js'
 import { createMobileBonjourPublisher } from './mobile-bonjour.js'
 import { createMobilePairingPromptCoordinator } from './mobile-pairing-prompt.js'
 import { createArtistCatalogService, type ArtistCatalogService } from './artist-catalog-service.js'
@@ -1591,6 +1592,15 @@ function registerIpcHandlers(
 ): void {
   if (!coreDataDirectory) throw new Error('命令outbox缺少私有数据目录')
   if (!mobileConnectionSettings) throw new Error('移动连接设置尚未初始化。')
+  const desktopPersonalContent = createDesktopPersonalContentService({
+    getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
+    getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+  })
+  registerPerformanceHandler('desktop:personal-content', (event, request: unknown) => {
+    const target = requireTrustedRenderer(event)
+    if (event.senderFrame !== target.webContents.mainFrame) return publicIpcFailure('NOT_READY', '个人歌单与收藏只允许当前应用主页面访问。')
+    return desktopPersonalContent.handle(request)
+  })
   if (!artistCatalogService) throw new Error('艺术家目录尚未初始化。')
   installArtistCatalogHandlers<Electron.IpcMainInvokeEvent>({
     handle: (channel, handler) => registerPerformanceHandler(channel, handler),

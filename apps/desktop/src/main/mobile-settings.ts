@@ -255,6 +255,11 @@ export function createMobileConnectionSettings(options: {
       await own.service.auth.revokeDevice(deviceId); if (own !== active || closing) return busy();
       return snapshot([...await own.service.auth.devices()]);
     },
+    getDesktopContentContext: () => {
+      const own = active;
+      if (!own || state !== 'ready' || closing || !own.service.contentPort) return null;
+      return { serverId: own.service.serverId, datasetId: own.service.datasetId, contentPort: own.service.contentPort };
+    },
     restore(): Promise<void> {
       return exclusive(async () => {
         let handle: Awaited<ReturnType<typeof open>> | undefined;

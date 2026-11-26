@@ -206,6 +206,15 @@ export function captureMobileContentOwnerRequest(raw: unknown): MobileContentOwn
       if (!sel.ok) return invalid();
       return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'remove-track', playlistId: m.playlistId, expectedRevision: m.expectedRevision, selection: sel.value } });
     }
+    if (m.kind === 'reorder-tracks' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'orderedSelections']) && isMobileId(m.expectedRevision) && Array.isArray(m.orderedSelections) && m.orderedSelections.length <= 20_000) {
+      const orderedSelections: MobileTrackSelection[] = [];
+      for (const rawSel of m.orderedSelections) {
+        const sel = mobileContentRequestSnapshot('favoriteTrackSelection', rawSel);
+        if (!sel.ok) return invalid();
+        orderedSelections.push(sel.value);
+      }
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'reorder-tracks', playlistId: m.playlistId, expectedRevision: m.expectedRevision, orderedSelections } });
+    }
     if (m.kind === 'delete' && closed(m, ['kind', 'playlistId', 'expectedCollectionRevision']) && isMobileId(m.expectedCollectionRevision)) {
       return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'delete', playlistId: m.playlistId, expectedCollectionRevision: m.expectedCollectionRevision } });
     }

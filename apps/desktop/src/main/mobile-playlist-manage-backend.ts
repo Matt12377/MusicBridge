@@ -20,10 +20,11 @@ export interface MobilePlaylistManageBackend {
 
 const UPDATE_RE = /^\/mobile\/v1\/ui\/playlists\/([^/]+)$/u;
 const REMOVE_TRACK_RE = /^\/mobile\/v1\/ui\/playlists\/([^/]+)\/tracks\/remove$/u;
+const REORDER_TRACKS_RE = /^\/mobile\/v1\/ui\/playlists\/([^/]+)\/tracks\/reorder$/u;
 
 export function isMobilePlaylistManageRequest(method: string, pathname: string): boolean {
   if (method === 'PATCH' || method === 'DELETE') return UPDATE_RE.test(pathname);
-  if (method === 'POST') return REMOVE_TRACK_RE.test(pathname);
+  if (method === 'POST') return REMOVE_TRACK_RE.test(pathname) || REORDER_TRACKS_RE.test(pathname);
   return false;
 }
 
@@ -107,19 +108,33 @@ export function createMobilePlaylistManageBackend(options: {
           draft: { title: draft.title, icon: draft.icon, description: draft.description },
         };
       } else if (input.method === 'POST') {
-        const match = REMOVE_TRACK_RE.exec(input.path);
-        if (!match) throw new MobileServiceError(404, 'INVALID_REQUEST');
-        const playlistId = decodePlaylistId(match[1]!);
+        const removeMatch = REMOVE_TRACK_RE.exec(input.path);
+        const reorderMatch = REORDER_TRACKS_RE.exec(input.path);
+        if (!removeMatch && !reorderMatch) throw new MobileServiceError(404, 'INVALID_REQUEST');
+        const playlistId = decodePlaylistId((removeMatch ?? reorderMatch)![1]!);
         const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
         if (!parsed.ok || !isPlainRecord(parsed.value)) throw new MobileServiceError(400, 'INVALID_REQUEST');
         const body = parsed.value;
         if (Reflect.ownKeys(body).length !== 3 || !isMobileId(body.accountDomain) || !isMobileId(body.expectedRevision)) {
           throw new MobileServiceError(400, 'INVALID_REQUEST');
         }
-        const sel = mobileContentRequestSnapshot('favoriteTrackSelection', body.selection);
-        if (!sel.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
         expectedAccountDomain = body.accountDomain;
-        mutation = { kind: 'remove-track', playlistId, expectedRevision: body.expectedRevision, selection: sel.value };
+        if (removeMatch) {
+          const sel = mobileContentRequestSnapshot('favoriteTrackSelection', body.selection);
+          if (!sel.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
+          mutation = { kind: 'remove-track', playlistId, expectedRevision: body.expectedRevision, selection: sel.value };
+        } else {
+          if (!Array.isArray(body.orderedSelections) || body.orderedSelections.length > 20_000) {
+            throw new MobileServiceError(400, 'INVALID_REQUEST');
+          }
+          const orderedSelections = [];
+          for (const rawSel of body.orderedSelections) {
+            const sel = mobileContentRequestSnapshot('favoriteTrackSelection', rawSel);
+            if (!sel.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
+            orderedSelections.push(sel.value);
+          }
+          mutation = { kind: 'reorder-tracks', playlistId, expectedRevision: body.expectedRevision, orderedSelections };
+        }
       } else {
         throw new MobileServiceError(404, 'INVALID_REQUEST');
       }

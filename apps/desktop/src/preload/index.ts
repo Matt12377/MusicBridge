@@ -441,6 +441,7 @@ contextBridge.exposeInMainWorld(
       setLoginItemSettings: (openAtLogin: boolean) => invokePerformance('app:set-login-item', openAtLogin),
     },
     (request) => invokePerformance('playback:set-mode', request),
+    (request) => invokePerformance('desktop:personal-content', request),
   ),
 )
 
