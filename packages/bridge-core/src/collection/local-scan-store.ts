@@ -1311,8 +1311,50 @@ export function createLocalScanStore(access: ScanAccess) {
         const state = parse(row.data, isScanFileState);
         exception = 'owner.item.file-parameters.throw.scan-job';
         const job = get(db, String(row.job_id));
-        if (state.outcome !== 'accepted' || state.assetId !== asset.id || state.trackId !== trackId || state.relative !== locator.relative || state.libraryRootId !== root.id) return absent('owner.item.file-parameters.null.state-binding');
         if (job.rootRevision !== root.revision || job.sourceRootId !== source.id) return absent('owner.item.file-parameters.null.job-binding');
+        if (state.assetId !== asset.id || state.trackId !== trackId || state.relative !== locator.relative || state.libraryRootId !== root.id) return absent('owner.item.file-parameters.null.state-binding');
+        if (state.outcome !== 'accepted') {
+          // 瞬态重扫超时/超预算仅保留原有逻辑资产；只回溯同一物理文件(ino:size:mtime:ctime)且经不可变账本证明的已验收解析参数作只读展示，不授予播放资格。
+          if (state.outcome !== 'rejected' || state.failureCode !== 'TIMEOUT' && state.failureCode !== 'BUDGET_EXCEEDED') return absent('owner.item.file-parameters.null.state-binding');
+          const signatureIdentity = (sig: string): string | null => { const colon = sig.indexOf(':'); return colon > 0 && colon < sig.length - 1 ? sig.slice(colon + 1) : null; };
+          const expectedIdentity = signatureIdentity(state.signature);
+          if (!expectedIdentity) return absent('owner.item.file-parameters.null.state-binding');
+          exception = 'owner.item.file-parameters.throw.origin';
+          let originFailure: CatalogFileParametersBranchStage = 'owner.item.file-parameters.null.origin-none';
+          const fallbackOrigins = db.prepare(`SELECT b.request,j.data AS job_data FROM local_scan_batches b
+            JOIN local_scan_jobs j ON j.id=b.job_id JOIN json_each(b.result,'$.files') f
+            WHERE b.phase='committed' AND j.library_root_id=@root AND instr(b.result,@track)>0
+              AND json_extract(f.value,'$.outcome')='accepted'
+              AND json_extract(f.value,'$.assetId')=@asset AND json_extract(f.value,'$.trackId')=@track
+              AND json_extract(f.value,'$.relative')=@relative
+              AND json_extract(b.request,'$.items[' || f.key || '].reused')=0
+            ORDER BY b.rowid DESC LIMIT 200`).iterate({ root: root.id, asset: asset.id, track: trackId, relative: locator.relative });
+          let recoveredFacts: ScanReadFacts | null = null;
+          for (const origin of fallbackOrigins) {
+            const original = displayBatch(frame, db, origin.request), originalJob = parse(origin.job_data, dto.isScanJobRecord);
+            if (originalJob.rootRevision !== root.revision || originalJob.sourceRootId !== source.id) { originFailure = 'owner.item.file-parameters.null.origin-job-binding'; continue; }
+            const originalIndex = original.items.findIndex(v => v.relative === locator.relative && v.outcome === 'accepted' && !v.reused && v.readFacts !== null && signatureIdentity(v.signature) === expectedIdentity);
+            if (originalIndex < 0) { originFailure = 'owner.item.file-parameters.null.origin-item'; continue; }
+            const candidateFacts = original.items[originalIndex]!.readFacts!;
+            const relocation = relocationOriginFact(db, originalJob.jobId, original.batchId, originalIndex);
+            if (relocation && equal(relocation.afterAsset, asset) && relocation.tracks.some(track => track.id === trackId)
+              && equal(relocation.scan.state.readFacts, candidateFacts)) {
+              verifyRelocationOrigin(db, originalJob, original, originalIndex, relocation.scan.state);
+              recoveredFacts = candidateFacts; break;
+            }
+            const created = db.prepare('SELECT result FROM local_catalog_ledger WHERE command_id IN (?,?)').all(childCommand(original.batchId, originalIndex, 'register-asset'), childCommand(original.batchId, originalIndex, 'replace-asset'));
+            if (created.length !== 1) { originFailure = 'owner.item.file-parameters.null.origin-ledger-count'; continue; }
+            const proven = parse(created[0]!.result, dto.isAudioAsset);
+            if (!equal(proven, asset)) { originFailure = 'owner.item.file-parameters.null.origin-ledger-asset'; continue; }
+            recoveredFacts = candidateFacts; break;
+          }
+          if (!recoveredFacts) return absent(originFailure);
+          exception = 'owner.item.file-parameters.throw.parameters';
+          const technical = recoveredFacts.technical;
+          const parameters = { container: technical.container, codec: projectedCodec(technical), lossless: technical.lossless, sampleRateHz: technical.sampleRateHz, channels: technical.channels,
+            bitsPerSample: technical.bitsPerSample, durationMs: technical.durationSeconds === null ? null : Math.round(technical.durationSeconds * 1000), evidence: technical.evidence };
+          return dto.isFileAudioParameters(parameters) ? parameters : absent('owner.item.file-parameters.null.parameters');
+        }
         if (!state.readFacts) return absent('owner.item.file-parameters.null.read-facts');
         exception = 'owner.item.file-parameters.throw.source-proof';
         const sourceFact=sourceWritesProjectionForDatabase(db)?.scanFacts.get(`${root.id}/${locator.relative}`)?.fact;

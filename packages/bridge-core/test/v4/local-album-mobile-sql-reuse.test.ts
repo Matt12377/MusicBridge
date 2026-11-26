@@ -171,7 +171,7 @@ test('活动发行标题匹配及跨组同轨仍完整回退，不能由目录�
   assert.ok(f.fullRootReads() > 0)
 })
 
-test('6005条合成大库搜索只对候选目录取成员，真实query plan走位置索引且超100目录不截断', { timeout: 60_000 }, t => {
+test('6005条合成大库搜索只对候选目录取成员，真实query plan走位置索引且超100目录走快路径不截断', { timeout: 60_000 }, t => {
   const f = fixture(t)
   for (let value = 6; value <= 6005; value++) f.add(value, `大库/${value % 300}`, `大库专辑${value % 300}`)
   const requests = ['2her', '歌曲6005', '本地艺人'].map(query => mobile({ kind: 'members', query, limit: 2 }))
@@ -189,8 +189,24 @@ test('6005条合成大库搜索只对候选目录取成员，真实query plan走
     '真实成员SELECT必须用root/relative索引限定候选物理目录')
   t.diagnostic(JSON.stringify({ 合成曲目: 6005, 零命中及单目录搜索Ms: elapsedMs, 全scope事实SELECT: f.fullRootReads(),
     候选计划: [...new Set(candidates)].slice(0, 20), 成员位置计划: [...new Set(members.filter(detail => detail.includes('mobile_assets_position')))] }))
-  f.reset(); assert.deepEqual(reader.queryMobile(requests[2]!), expected[2])
-  assert.ok(f.fullRootReads() > 0, '超过有界候选目录范围必须完整回退，不能返回100目录前缀')
+  f.reset()
+  const broad = reader.queryMobile(requests[2]!)
+  assert.deepEqual(broad, expected[2])
+  assert.equal(broad.total, 6004, '超100目录搜索必须返回完整总数，不能截断')
+  assert.equal(f.fullRootReads(), 0, '超100目录无发行搜索应直接按Compact分组走候选目录快路径，不退回整库扫描')
+})
+
+test('同物理目录包含多个专辑分组时，成员搜索快路径仍与完整SQL一致且跨页精确', t => {
+  const f = fixture(t)
+  f.add(10, '混合目录', '混合专辑A')
+  f.add(11, '混合目录', '混合专辑B')
+  f.add(12, '混合目录', '混合专辑B')
+  const requests = [0, 1, 2, 3].map(offset => mobile({ kind: 'members', query: '混合专辑', offset, limit: 1 }))
+  const expected = requests.map(request => f.reader.queryMobile(request))
+  f.reader.queryAlbums(desktop()); const reader = f.makeReader(); f.reset()
+  assert.deepEqual(requests.map(request => reader.queryMobile(request)), expected)
+  assert.equal(expected[0]!.total, 3)
+  assert.equal(f.fullRootReads(), 0)
 })
 
 test('移动冷读只构建一次完整摘要，后续分页及多根选择复用同一结果', t => {

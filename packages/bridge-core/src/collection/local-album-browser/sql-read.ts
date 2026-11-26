@@ -1795,62 +1795,64 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           const compact = cachedCompact(null)
           if (!compact || !source.sourceLookup || organized || request.trackId !== null) return null
           const values = { ...params, mobileGlobalTotal: compact.groups.size }
-          // 原raw/effective及任一活动发行的匹配谓词先找物理目录；不构造scan、分组、摘要或全库成员排序。
-          // 有活动发行的匹配曲目仍交回原完整关系SQL，不能凭目录提示推断跨目录发行。
-          const candidates = statement(`${projection.replace('source_full AS (SELECT', 'source_full AS MATERIALIZED(SELECT')}
-            SELECT c.root_id,mb_album_parent(c.relative) directory,
-              max(EXISTS(SELECT 1 FROM local_catalog_edition_tracks l WHERE l.track_id=c.id AND json_extract(l.data,'$.active')=1)) linked
-            FROM candidates c WHERE mb_album_root(c.root_id)=1 AND (@root IS NULL OR c.root_id=@root)
-              AND ${search.replaceAll('mobile_metadata.', 'c.')}
-            GROUP BY c.root_id,mb_album_parent(c.relative) LIMIT 101 /* mb_album_mobile_search_candidates */`).all(params)
-          if (candidates.length > 100 || candidates.some(row => Number(row.linked) !== 0)) return null
-          const directories = new Set<string>()
-          for (const row of candidates) {
-            assertReadActive()
-            if (typeof row.root_id !== 'string' || !roots.has(row.root_id)
-              || typeof row.directory !== 'string' || !isLocalAlbumPrivateRelative(row.directory, true)) return unavailable()
-            directories.add(groupIdentity(row.root_id, row.directory))
-          }
+          // 原raw/effective及任一活动发行的匹配谓词先找无发行目录分组及精确命中数；不构造scan、摘要或全库成员排序。
+          // 有活动发行的匹配曲目或与Compact物理目录不一致的组仍交回原完整关系SQL，不能凭目录提示推断跨目录发行。
+          const candidates = statement(`${projection.replace('source_full AS (SELECT', 'source_full AS MATERIALIZED(SELECT')},
+            matched_candidates AS (SELECT c.root_id,mb_album_parent(c.relative) directory,
+              mb_album_key(c.root_id,NULL,mb_album_parent(c.relative),c.raw_album,mb_album_version(c.raw_title,c.raw_artist,c.raw_album)) album_key,
+              EXISTS(SELECT 1 FROM local_catalog_edition_tracks l WHERE l.track_id=c.id AND json_extract(l.data,'$.active')=1) linked
+              FROM candidates c WHERE mb_album_root(c.root_id)=1 AND (@root IS NULL OR c.root_id=@root)
+                AND ${search.replaceAll('mobile_metadata.', 'c.')})
+            SELECT root_id,directory,album_key,count(*) matched,max(linked) linked
+            FROM matched_candidates GROUP BY root_id,directory,album_key LIMIT ${COMPACT_MAX_GROUPS + 1} /* mb_album_mobile_search_candidates */`).all(params)
+          if (candidates.length > COMPACT_MAX_GROUPS || candidates.some(row => Number(row.linked) !== 0)) return null
           // 即使零命中，容量仍属于已通过同屏障完整核验的原scope，不用筛选后的0掩盖全局超限。
           readTotal('SELECT 0 total,@mobileGlobalTotal global_total', values)
-          if (!directories.size) { code = 'SEARCH_DIRECTORY_FAST'; return { revision: scope.revision, total: 0, items: [] } }
-          const rows: string[] = [], covered = new Set<string>()
-          for (const raw of compact.groups.values()) {
+          if (!candidates.length) { code = 'SEARCH_DIRECTORY_FAST'; return { revision: scope.revision, total: 0, items: [] } }
+          const rows: string[] = [], matchedCounts = new Map<string, number>()
+          for (const row of candidates) {
             assertReadActive()
+            const matched = Number(row.matched)
+            if (typeof row.root_id !== 'string' || !roots.has(row.root_id)
+              || typeof row.directory !== 'string' || !isLocalAlbumPrivateRelative(row.directory, true)
+              || typeof row.album_key !== 'string' || !opaque(row.album_key)
+              || !Number.isSafeInteger(matched) || matched <= 0) return unavailable()
+            const identity = groupIdentity(row.root_id, row.album_key)
+            if (matchedCounts.has(identity)) return null
+            const raw = compact.groups.get(identity)
+            if (raw === undefined) return null
             const group = JSON.parse(raw) as Record<string, unknown>
-            if (typeof group.physical_directory !== 'string' || Number(group.track_count) <= 0) continue
-            const key = groupIdentity(String(group.root_id), group.physical_directory)
-            if (!directories.has(key)) continue
-            if (group.edition_id !== null || group.directory !== group.physical_directory) return null
-            rows.push(raw); covered.add(key)
-            if (rows.length > 100) return null
+            if (group.edition_id !== null || typeof group.physical_directory !== 'string'
+              || group.directory !== row.directory || group.physical_directory !== row.directory
+              || matched > Number(group.track_count)) return null
+            matchedCounts.set(identity, matched)
+            rows.push(raw)
           }
-          if (covered.size !== directories.size) return null
           const groups = statement(`${compactFactsSql()} SELECT g.* FROM group_facts g WHERE ${groupWhere} ORDER BY ${order}`)
             .all({ ...values, compactRows: `[${rows.join(',')}]` })
           const plans: Array<{ group: Record<string, unknown>; hint: NonNullable<ReturnType<typeof currentMemberHint>>;
-            values: typeof params; count: number; start: number }> = []
+            values: typeof params; offset: number; limit: number }> = []
           let total = 0
           for (const group of groups) {
             assertReadActive()
             const rootId = String(group.root_id), albumKey = String(group.album_key)
+            const count = matchedCounts.get(groupIdentity(rootId, albumKey))
+            if (count === undefined || !Number.isSafeInteger(count) || count <= 0 || count > Number(group.track_count)
+              || !Number.isSafeInteger(total + count)) return unavailable()
+            const start = total; total += count
+            const offset = Math.max(0, request.offset - start)
+            const limit = Math.min(count - offset, request.offset + request.limit - start - offset)
+            if (limit <= 0) continue
             const hint = currentMemberHint({ rootId, albumKey, offset: 0, limit: request.limit })
             if (!hint) return null
             const local = { ...params, ...rootBindings(rootId), rootId, albumKey,
               hintDirectory: hint.directory, hintPrefix: hint.directory + '/', hintUpper: hint.directory + '0', cuePayloads: hint.cuePayloads }
-            // 完整目录CTE保留未匹配成员，故原trackCount、分组修订及扫描/CUE事件不因搜索而缩小。
-            const countValues = { ...local, mobileGlobalTotal: compact.groups.size }
-            const count = readTotal(`${directorySql(sql, hint.directory)} SELECT count(*) total,@mobileGlobalTotal global_total ${from}`, countValues)
-            if (!Number.isSafeInteger(count) || count < 0 || count > Number(group.track_count) || !Number.isSafeInteger(total + count)) return unavailable()
-            plans.push({ group, hint, values: local, count, start: total }); total += count
+            plans.push({ group, hint, values: local, offset, limit })
           }
           const items: MobileSqlRow[] = []
           for (const plan of plans) {
-            const offset = Math.max(0, request.offset - plan.start)
-            const limit = Math.min(plan.count - offset, request.offset + request.limit - plan.start - offset)
-            if (limit <= 0) continue
-            const selected = readMembers(directorySql(sql, plan.hint.directory), { ...plan.values, offset, limit })
-            if (selected.length !== limit) return changed()
+            const selected = readMembers(directorySql(sql, plan.hint.directory), { ...plan.values, offset: plan.offset, limit: plan.limit })
+            if (selected.length !== plan.limit) return changed()
             for (const row of selected) {
               const item = projectMember(row), group = plan.group
               if (item.album.rootId !== group.root_id || item.album.id !== group.album_key || item.album.trackCount !== Number(group.track_count)
