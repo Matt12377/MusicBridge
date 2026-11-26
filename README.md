@@ -1,97 +1,61 @@
-> **完整项目开发入口：** 请先阅读 `START_HERE_LUNAMAX.md`。原 `START_HERE.md` 仅用于 POC-001。
+# Mousa（Music Bridge for Roon）
 
-# Music Bridge for Roon — NetEase POC-001
+在 macOS 上统一管理**本地大音乐库、网易云音乐与 Roon 播放**，支持 **iPhone（局域网 / Tailscale）远程听歌**，并集成**实体磁带收藏与录音工作流**的桌面音乐工作台。
 
-把用户自己的网易云音乐账号中**有权播放的歌曲**，通过本机无转码 HTTP 网关送入 Roon Audio Input，并在用户选定的 Roon Zone 播放。
+> 当前版本：`0.1.0-beta.2`（macOS arm64，内部持续开发版）。
 
-## 这版只证明一件事
+## 核心能力
 
-```text
-网易云歌曲 ID
-  → 用户账号可播放的原始音频 URL
-  → 本机临时、无缓存、无转码代理
-  → Roon Audio Input Session
-  → 指定 Roon Zone
-```
+| 领域 | 当前实现 | 边界说明 |
+| --- | --- | --- |
+| **本地音乐库** | 渐进式大曲库加载（100 张/批）、冷启动有界审计、播放优先动态扫描预算、本地 FLAC/WAV 歌词与内嵌/目录封面 | 源文件默认严格只读；受控源写默认 OFF |
+| **网易云 + Roon 播放** | 网易云登录/歌单/推荐 → 本机无转码临时流网关 → Roon Audio Input；同局域网直连 Roon Core；设备原生音量与实际音质展示 | 不下载、不缓存、不转码、不解灰；不绕过版权或会员限制 |
+| **iPhone 移动端接入** | LAN + Tailscale IPv4 双 HTTPS 入口（默认端口 `45391`）、六位 SRP 配对码、共享设备身份、队列与音频流 | 与独立 iOS 仓协同；不暴露公网端口 |
+| **歌词** | 网易云歌词、本地音频标签/LRC 歌词、跨源匹配与手动关联、Roon Web Display 接入 | Web Display 属于非公开接口，按边界降级 |
+| **实物收藏与录音** | 空白磁带库存、实体音乐库、参考目录/Excel 导入、母版与介质规划、录音执行资产、Digital Replica 与 J-Card | 正式录音输出与 Gate B 需真机独立验收 |
+| **桌面体验** | Electron 43 + Vue 3 + Pinia，全窗口封面模糊背景、手动浅/深色主题、虚拟列表、安全熔丝与诊断 | 原型（`prototypes/`）数据不进入正式业务库 |
 
-POC-001 不做扫码登录、歌单、搜索、每日推荐、歌词、SwiftUI、Apple Music、多房间联动或正式安装器。先把最关键、最容易失败的音频链路打通。
-
-## 固定技术选择
-
-- macOS，且第一轮必须与 Roon Server/Core 同机运行
-- Node.js 22+
-- TypeScript strict mode
-- 官方 Roon Node API 与 Audio Input API
-- `@neteasecloudmusicapienhanced/api` 仅作为临时网易云适配器
-- `ENABLE_GENERAL_UNBLOCK=false`，程序发现启用即拒绝启动
-- 不保存音频文件，不转码，不绕过会员、地区或版权限制
-- Cookie 只从环境变量读取，禁止写入仓库和日志
-
-## 目录
+## 仓库结构
 
 ```text
-src/
-  application/   用例编排，隔离网易云与 Roon
-  config/        配置与启动安全检查
-  control/       仅监听 127.0.0.1 的控制 API
-  netease/       网易云适配器、响应解析、版权边界
-  roon/          Roon Extension / Audio Input 适配器
-  stream/        临时流注册表与无转码 HTTP 网关
-  shared/        错误与日志
-scripts/         doctor、play、stop、state
- test/           不依赖真实账号和 Roon 的自动测试
-docs/            范围、架构、验收、运行手册、Codex 任务
+apps/desktop/         Electron Main / Preload / Vue 3 Renderer、桌面测试与打包配置
+packages/bridge-core/ 核心服务：本地大曲库、Roon、网易云、流网关、移动端后端、收藏、歌词、录音
+packages/contracts/   跨进程与移动端共享类型合同、IPC 与运行时校验器
+native/               原生模块：media-worker、rust-core、local-audio-tags(TagLib)、library-watch(FSEvents)、output-*
+scripts/              外置开发构建入口（dev-desktop.mjs）、CI 静态边界检查与工具脚本
+docs/                 架构决策（ADR）、产品说明与跨端交接文档
+project/              风险登记、计划草案与历史状态元数据
 ```
 
-## 快速启动
+## 快速开发入口
+
+环境要求：**macOS (arm64)**、**Node.js 22.x**、**固定 `pnpm@10.17.1`**、**Rust `1.95.0`**，且外置卷 `/Volumes/LifeWeave` 已挂载。
 
 ```bash
-cp .env.example .env
-# 在 .env 中加入自己账号的 NETEASE_COOKIE；不要把 Cookie 发给任何人
-npm install
-npm run doctor
-npm run verify
-npm run dev
+# 安装依赖（禁用第三方脚本）
+corepack pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
+
+# 标准外置开发构建（同步到 /Volumes/LifeWeave/Developer/CommandLine/worktrees/ 下构建）
+corepack pnpm@10.17.1 dev:desktop --build-only
+
+# 启动桌面开发实例
+corepack pnpm@10.17.1 dev:desktop
+
+# 静态门禁检查
+node scripts/ci/verify-control-plane.mjs
+node scripts/ci/verify-boundaries.mjs
 ```
 
-然后在 Roon：
+更完整的测试与验证命令请见 [START_HERE.md](START_HERE.md) 与 [AGENTS.md](AGENTS.md)。
 
-1. 打开 `Settings → Extensions`。
-2. 启用 `Music Bridge for Roon — NetEase POC`。
-3. 在扩展 Settings 里选择目标输出 Zone。
+## 安全原则
 
-另开终端：
+- Control API（`38501`）与默认 Stream Gateway（`38502`）仅绑定 loopback。
+- Provider 凭据仅走桌面安全保险库，不进入 Renderer、日志、报告或 Git。
+- CI 与自动测试只使用合成数据，不接触真实账号、真实 Roon 或用户原始音乐文件。
 
-```bash
-npm run play -- 347230 lossless
-npm run state
-npm run stop
-```
+## 文档导航
 
-歌曲 ID 只是示例；必须替换为你账号有权播放的歌曲。
-
-## 控制 API
-
-默认仅监听 `127.0.0.1:38501`：
-
-- `GET /health`
-- `GET /v1/state`
-- `POST /v1/play`：`{"trackId":"...","quality":"lossless"}`
-- `POST /v1/stop`
-
-流网关默认监听 `127.0.0.1:38502`，URL 使用高熵临时令牌；停止播放后立即撤销。
-
-## 完成标准
-
-只有同时满足以下条件才算 POC 通过：
-
-- 自动测试、类型检查、构建全部通过
-- Roon 能发现扩展并选择 Zone
-- 至少一首普通音质和一首无损歌曲完整播放
-- HTTP Range 与关键响应头被原样保留
-- 网关没有转码、落盘或长期缓存
-- Roon Signal Path 与网易云实际响应一致；不能把“请求 lossless”当成“实际 lossless”
-- 停止播放后 Session 与临时令牌被清理
-- 日志不包含 Cookie、完整上游 URL、签名参数或令牌
-
-完整门槛见 `docs/03_POC-001_ACCEPTANCE.md`。
+- [开发快速入门](START_HERE.md) · [工程执行约定](AGENTS.md)
+- [已知问题](KNOWN_ISSUES.md) · [本地数据与隐私](PRIVACY_LOCAL_DATA.md) · [发布记录](RELEASE_NOTES.md)
+- [风险登记](project/RISK_REGISTER.md) · [Roon 接入层计划](project/ROON_INTEGRATION_LAYER_PLAN.md) · [远程音频与 Tailscale 计划](project/REMOTE_AUDIO_AND_TAILSCALE_PLAN.md)

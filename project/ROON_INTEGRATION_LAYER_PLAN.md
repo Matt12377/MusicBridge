@@ -1,6 +1,6 @@
 # Roon 接入层专项计划
 
-状态：**Owner 已于 2026-11-01 批准执行；工程及真实 Mac/mini 验证完成，Owner 听感验收另记**。本专项只改 Mousa ↔ Roon 的接入层，不重做播放系统、曲库、扫描、录音或 UI 架构。
+状态：**计划待批准，未开始实施**。本专项只改 Mousa ↔ Roon 的接入层，不重做播放系统、曲库、扫描、录音或 UI 架构。
 
 ## 1. 范围
 
@@ -26,11 +26,11 @@
 - [roon-connect-stream-example/lib.mjs](https://github.com/RoonLabs/roon-connect-stream-example/blob/main/lib.mjs)：通过 `RoonApiAudioInput.begin_session()` 和 `play({ media_url: url })` 让 Core 取流；`Playing` / `Time` / `MediaError` 是 Core 侧的真实回执。
 - 结论：SSH 是项目为跨机器回环地址加的中间层，不是 Roon 的要求。问题不在“Roon 需要 SSH”，而在“Core 能否访问 Mousa 发布的媒体 URL”。
 
-## 3. 实施前采样事实
+## 3. 当前失败事实
 
 - 运行中的 Mousa Core 是 local 模式，公开流地址为 `http://127.0.0.1:<port>`。
 - Roon Core 在 mini；mini 访问 `127.0.0.1` 只会访问它自己。
-- 本次采样没有 SSH 隧道进程，也没有 LAN 媒体监听；只能确认本次运行的远程音频发布未启用，不推断历史状态。
+- 当前没有 SSH 进程；不是“隧道断了”，而是远程音频发布从未启用。
 - 30 秒超时与此高度一致，但最终归因仍需真实取流证据；不能仅凭“去掉 SSH”宣告解决。
 
 ## 4. 目标链路（方案 1）
@@ -62,16 +62,14 @@ NAS 曲库 ──► Mac 媒体服务读取（保持现有位置）
 
 - 使用既有 `node-roon-api` 发现/配对；多 Core 时确认目标 Core，不自动连第一个。
 - 同 LAN 默认不启动 `/usr/bin/ssh`；SSH 仅保留为显式回退。
-- 保持现有 Roon 授权 token/配对持久化；发现模式复用官方 SDK 的再发现；显式连接由既有连接生命周期负责断开后重拨和退出撤销，`core_unpaired` 只是事件，不视为自动重连保证。
+- 保持现有 Roon 授权 token/配对持久化；断线重连由官方 API 的 `core_unpaired`/重连路径处理，不新增隧道状态机。
 - 测试：无 SSH 子进程；目标 Core 正确；断线重连；多 Core 选择。
 
 ### RI-003：发布 mini 可达的媒体 URL
 
 - 媒体服务只绑定指定 LAN IP，不绑定 `0.0.0.0`；端口沿用/确认实际可用端口。
 - `media_url` 使用 `http://<mac-lan-ip>:<port>/...`；token、来源校验、Range 行为保持不变。
-- 对端 allowlist 只允许实际已配对 Core 的精确地址，不自动放宽子网。
-- 同时接通本地 `/local-stream/`、已登记的网易云 `/stream/` 和固定 `/assets/icon.png`；图标地址校验仅接受本机或当前可信媒体 origin。
-- 普通桌面在已配对远端 Core 后启用其对应媒体监听；未配对、测试、退出或显式 SSH 回退时不自动开放。端口以实际监听为准。
+- 对端 allowlist 只允许配对 mini（风险项见第 8 节）。
 - 控制、账户、诊断继续 loopback。
 - 测试：LAN host 校验；URL 主机/端口正确；非白名单来源拒绝；控制端口不随之上 LAN。
 
@@ -80,10 +78,10 @@ NAS 曲库 ──► Mac 媒体服务读取（保持现有位置）
 - 三个独立状态：
   1. **控制已连接**：`core_paired` / zone subscription 成功。
   2. **音频已读取**：媒体服务收到 mini 的请求并实际返回字节（含 Range）。
-  3. **播放已开始**：Roon AudioInput 对本次 Core/Zone/会话返回 `Playing`；Zone 快照只作补充，不能用旧播放或其他人的播放冒充本次成功。
+  3. **播放已开始**：Roon AudioInput 返回 `Playing` 或 zone transport 进入播放。
 - 失败归因矩阵：
   - 无控制连接 → 发现/配对/token。
-  - 控制有、媒体服务无请求 → 先分辨停止旧会话、`SessionBegan`、本次 `play` 发出；只有确认已发出后才检查 URL/主机/防火墙/端口。
+  - 控制有、媒体服务无请求 → URL/主机/防火墙/端口。
   - 有请求无字节或 4xx/5xx → token/来源/Range/格式。
   - 有字节但无 `Playing` → AudioInput/Zone/格式/媒体错误。
   - `Playing` 但无声 → Zone/设备/输出。
@@ -92,7 +90,7 @@ NAS 曲库 ──► Mac 媒体服务读取（保持现有位置）
 
 ### RI-005：真实播放验证
 
-- Mac + mini 同 LAN；NAS/网易云各至少一首；验证暂停恢复、拖动/Range、切歌以及 Mousa 断开重连。
+- Mac + mini 同 LAN；NAS/网易云各至少一首；优先使用一首短曲目。
 - 记录：目标 Core 身份、`media_url` host/port（token 脱敏）、mini 侧取流结果、媒体服务字节/Range、Roon `Playing`/`MediaError`、Zone/设备。
 - 明确回答：30 秒超时是否消失；若仍存在，归因到上述哪一层。
 - 自动测试、合成 Electron、真实 Mac/mini 验收分开记录；真实凭据不入 CI/报告。
@@ -103,7 +101,7 @@ NAS 曲库 ──► Mac 媒体服务读取（保持现有位置）
 - mini 能从 Mac 的 LAN 地址取到音频；不再发布 `127.0.0.1` 给远程 Core。
 - Mousa 控制/账户/诊断仍只在本机 loopback。
 - “控制/音频/播放”三态可分别观测，失败时能指出断点。
-- 真实播放验证必须通过；若仍超时，只能记录定位完成/播放未通过及其阶段，不能算修复完成。不以“换掉 SSH”代替播放证据。
+- 真实播放验证通过，或明确记录 30 秒超时仍存在及其阶段；不以“换掉 SSH”代替播放证据。
 - 不改变播放队列、曲库、录音和 Roon 协议语义。
 
 ## 7. 与独立专项的边界
@@ -119,23 +117,15 @@ NAS 曲库 ──► Mac 媒体服务读取（保持现有位置）
 | --- | --- |
 | Mac LAN IP 变化 | 固定 DHCP/静态地址；发布前重新确认；变化时停止旧流并重建 |
 | macOS 防火墙拦截 mini | 启用前提示放行；真实取流验证；记录实际 peer |
-| Roon Core 来源 IP 非预期 | 对端 allowlist 只使用已确认 Core 的精确地址；地址变化重新确认，不自动子网回退 |
+| Roon Core 来源 IP 非预期 | 对端 allowlist 支持 mini 精确地址 + 受控子网回退；记录实际来源 |
 | 多 Roon Core 连错 | 显式确认目标 Core；配对后校验 core_id/display_name；不自动选第一个 |
 | 媒体 URL/端口被缓存 | transport/host 变化时结束旧 AudioInput session，重新发布 |
 | 30 秒超时仍存在 | 按 RI-004 归因，不宣告已解决；必要时保留 SSH 显式回退 |
-| 安全边界回退 | 独立媒体监听仅在可信桌面启动且已配对远端 Core 后启用；未配对/断开/退出撤销；控制/诊断仍 loopback；ADR 记录 |
+| 安全边界回退 | 默认关闭 LAN 音频；feature flag；控制/诊断仍 loopback；ADR 记录 |
 
-## 9. 已批准执行
+## 9. 待批准
 
 - 采用方案 1：保留 Mac 媒体服务，LAN 直连 mini，移除同 LAN SSH 主路径。
 - 批准媒体服务绑定指定 LAN IP，并接受对端 allowlist + token 的安全设计。
 - 批准后从 `worktree/v4` 当前 HEAD 新建独立分支/工作树实施 RI-001 → RI-005；不修改正在运行的 v4 工作树。
 - 执行前按 `AGENTS.md` 确认模型/会话，或 Owner 明确授权当前会话继续。
-
-## 执行记录
-
-- 基线：`92f72475b8579db28f1dfa18ed94aea089cb4700`；工作树 `worktree/roon-integration`，分支 `codex/mousa-4-1-roon-integration`。
-- 沿用 Owner 已指定的 Astra 主会话；原 RI-001～RI-005 编号与任务范围固定。
-- 本轮不修改旧根文档 WIP、不重写队列、不进行源文件标签编辑。
-
-- 收口：RI-001～RI-005 已完成本专项验证，详见 `reports/MOUSA_4_1_ROON_INTEGRATION_2026-11-01.md`；开发版运行且暂停。

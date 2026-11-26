@@ -1,131 +1,58 @@
-# Music Bridge for Roon 工程执行约定
+# Mousa / Music Bridge for Roon — 工程执行约定
 
-## 模型与并行协作（2026-10-02）
+> 2026-11-26 更新：项目已收口至统一 `main` 主干，采用**强底线 + 轻流程 + 实机闭环优先**的务实协作模式。历史 Codex 阶段的旧模型锁定与重度报告仪式不再强制执行；但所有安全边界、用户数据保护、架构不变量和自动化回归要求保持严格有效。
 
-- 主代理使用 `gpt-6.1-sol`，推理档位为 `max`。
-- 并行开发使用 3 个子代理，均明确指定 `model=gpt-6.1-sol`、`reasoning_effort=max`；同一时间最多 3 个子代理，不再派生超出该数量的代理。
-- 禁止使用 `gpt-6-sol`，包括主代理、子代理及替代模型；指定模型或档位不可用时报告，不自行降档或换模型。
-- 主代理划分子任务与文件修改范围，负责整合、审查和最终验证，避免多个代理同时修改同一文件。
-- 模型规则须与实际会话及子代理启动参数核对；修改本文件不代表当前会话模型已自动切换。
+## 1. 工作流与分支策略
 
-## PostRust v1.2 换届与有限规则（2026-10-04）
+- **主干开发**：以 `/Volumes/LifeWeave/VSCode/MusicBridge` 的 `main` 为唯一真相源；iOS 端配套仓库同步保持单主干开发。
+- **轻量分支**：新功能或独立修复按需拉短生命周期分支（如 `feat/*`、`fix/*`），验证通过后及时合并回 `main` 并清理不再使用的分支/worktree，不再无限累积永久 worktree。
+- **精简记录**：不要求为常规改动编写百行八股报告或继续向历史 `project/STATUS.json` 追加大段日志（保留 `project/STATUS.json` 以兼容 `verify-control-plane`）。提交信息清楚说明改动范围、原因与验证结果即可；重大架构决策仍记录在 `docs/adr/`。
+- **实机闭环优先**：自动化测试用来兜底和防止回归，但不以“合成测试通过”替代真实 Mac / Roon / iOS / 录音设备体验验收。涉及核心听歌链路或日常 Bug，应优先推进到实机可用闭环。
 
-- 本次 Owner 明确指定主代理 `gpt-6.1-sol/max`，三个子代理 `gpt-6.1-sol/high`，禁止再派生；此轮子代理 high 覆盖上述旧 max 记录。一个产品写作者、最多两个只读调查者，主控整合与写作者串行交接。
-- 从 RUST-015 最终报告 HEAD `044e6b24edf81b64030d4c96741082670532971c` 的独立隔离树接续 v1.2。当前进度见 `project/POSTRUST_TODO.md`、`project/POSTRUST_PLAN.json` 和 `project/STATUS.json`，真实基线及唯一主责见 `docs/postrust/MBRS-000/`。
-- MBRS-000 的基线交付与产品 G0 准入分开；R15-C01/C06 未闭合期间整体 G0 仍未放行，继续已授权的隔离合同、纯规则、合成 HTTP 与安全离线修复，不接入受影响真实账号、发声或生产发布。
-- 普通扫描、播放、默认封面选择及旧录音读链继续只读原文件；`library_write_enabled` 默认 OFF。仅后续经具体计划授权、通过保护测试的 SOURCE_FILES Organizer 可写精确根/文件/字段/路径/plan_hash 范围，并须统一资源锁、备份、journal、回读与恢复。MB_ONLY 编辑不取得无关音频排他锁；活动读者和 Frozen/Prepared/Archive 历史默认阻止源写，旧 Hash 和历史绑定不改。
-- Roon-only 仅限制本期新增普通本地点播，唯一新 route 为 `roon_audio_input`，复用 BridgeController 与原 UI；保留旧网易云/native Roon、FFmpeg、OutputNative、冻结执行资产、录音与 J-Card，不新建第二队列或 writer。
-- 有效规则与来源分别见 `docs/adr/ADR-MBRS-001-BASELINE-AND-OWNERSHIP.md`、`ADR-MBRS-002-ORGANIZER-EXCEPTION.md`、`ADR-MBRS-003-PLAYBACK-SCOPE.md`；本段不是具体真实文件、Zone、main 合并、安装或发布许可。
+## 2. 安全红线（不可退让）
 
-## MBRS-012 当前有效实施规则（2026-10-08）
+- **凭据隔离**：网易云 Cookie、Token、Tailscale/配对凭据、Roon session ID 只能经本地安全通道和桌面安全存储（Keychain / safeStorage）流动，禁止写入聊天、命令参数、Git、日志、报告、Renderer 或 Roon。
+- **网络隔离**：
+  - Control API（默认 `38501`）与默认 Stream Gateway（默认 `38502`）仅绑定 loopback。
+  - Roon 局域网直连音频仅在显式开启时绑定指定 LAN IP 并做对端校验，禁止监听 `0.0.0.0` 或公网端口。
+  - 移动端 HTTPS（默认 `45391`）仅绑定精确的 LAN / Tailscale IPv4 接口并保持 TLS pin + 六位 SRP 配对保护。
+- **Electron 沙盒与 Fuses**：保持 `contextIsolation`、Preload 最小白名单（`verify-preload-dependencies` 仅 `require('electron')`）、CSP、sender/origin 校验及 `electronFuses` 设定，禁止为了省事放宽安全边界。
+- **版权与合规边界**：网易云播放链路不下载、不落盘缓存、不转码、不解灰、不绕过会员或地区限制；CI 永远使用合成数据，不连接真实账号、真实 Roon 或真实录音设备。
 
-- 当前Owner持续授权覆盖开发、验证及普通提交推送，不逐步请求代理批准；具体Source写回仍经产品最终计划按钮和服务端校验，见 `docs/adr/ADR-MBRS-012-CONTROLLED-SOURCE-WRITES.md`，不加额外批准弹窗。
-- 本轮主代理与三个既存Contracts/Core/Desktop静态作者沿已核 `gpt-6.1-sol/max`，覆盖旧换届high记录；不得新增派生。Root独占编译、测试、生产App、冻结跨任务测试接点和Git，作者按分配路径写入，跨界先交作者或Root。
-- 012独立 `localSourceWrites` 仅在有限格式资格通过后对具体计划申请一次grant，默认 `library_write_enabled` OFF；旧011 SOURCE_FILES、普通Reader/播放、SourceEvidence和录音读模块保持只读。通用execute/Outbox与Renderer字段不能授权源写，未知结果只查原command，不自动重签重放。
-- 使用明确非原子的同卷隔离捕获与无覆盖link安装，移动目标前完成能力验证、独立backup、统一claims与容量预留；发布后不确定保留全部恢复材料，冷启动只读对账。实际范围和预算见 `docs/postrust/MBRS-012/EXECUTION_SCOPE.json`、`RULE_MATRIX.json`；规则完整不等于writer通过或真实Owner接受。
+## 3. 用户数据与架构不变量
 
-## 原任务推进约定
+- **用户资产零破坏**：禁止为了“清洁环境”删除用户的真实音乐文件、SQLite 数据库、实体收藏、照片、录音资产或本机 App Support 数据。
+- **源文件只读默认**：普通扫描、播放、默认封面、录音读链均只读源文件；`library_write_enabled` 默认 OFF，仅在显式批准并走完 `localSourceWrites` 备份/journal/校验协议时才允许受控写回。
+- **唯一所有者与队列**：本地库与收藏数据保持单一 SQLite Dataset Owner（UtilityProcess）与唯一播放队列权威；播放与前台目录读取优先于后台扫描，避免写锁抢占导致卡顿或 `409/503`。
+- **视觉与 UI 基线**：保留连续封面模糊背景、手动浅/深色主题（默认浅色）、开放式封面墙、居中悬浮播放栏及虚拟列表精确行高合同；原型（`prototypes/`）示例数据不进入正式业务库。
 
-2026-10-06 Owner本轮已授权连续开发MBRS-005～017、每完成独立任务更新待办并普通push GitHub，未完成独立任务不停止在TODO汇报。按任务风险选择测试规模，简单文档和局部低风险改动不机械执行全量；高风险网络、资源互斥、持久化和恢复仍验证相应行为。任务起始授权覆盖旧交接的本轮停止点，真实账号/曲库/源写、LAN部署、安装、main合并和发布仍按原具体边界处理。当前任务见 `project/POSTRUST_TODO.md`，本轮当前记录见 `docs/postrust/MBRS-007/EXECUTION_SCOPE.json`；005起始快照保留。
+## 4. 环境、外置构建与验证入口
 
-任务按 `tasks/00_TASK_INDEX.md` 与 `project/WAVE-3.yaml` 的线性顺序推进。每个任务必须有独立分支、实现提交、结果报告提交、自动 Gate；下一任务从上一任务最终 HEAD 创建。只有 Owner 明确放行的任务才可开始。
-
-开始任务前，先确认项目根目录、当前分支、HEAD、远端对应分支和工作区状态。完成任务后必须复核 `git diff --check`、工作区清洁、远端 HEAD 和报告身份。使用明确文件路径暂存，保留与任务无关的用户变更。
-
-## V3 已确认的开发方向（2026-08-27）
-
-- Owner 已认可 Preview 02 的方向并授权开始开发；这不等于完整 PRD 冻结、真实录音或发布验收。
-- 在现有侧栏新增“收藏”和“录音”两个独立入口，不增加第二套永久侧栏。收藏内含“空白磁带收藏”和“实体音乐库”两个视图；录音是独立页面。
-- 删除 V3 概览页、设备页和旧五区域导航；母版、录音记录和设备参数在录音上下文中处理。V2 的播放设备选择不删除。
-- 原型示例库存与第三方参考照片不进入正式用户数据或生产资源。未接入的能力明确标识，不提供虚假的录入成功或录音完成状态。
-- V3 按独立 WAVE-5 任务线推进，沿用独立任务分支、TDD、结果报告与自动 Gate；WAVE-3/WAVE-4 的真实验收 carryover 保留。2026-08-28 Owner 已确认执行资产保留策略 F-01，见开发包。计划身份冻结与正式输出准入分离；Gate B 未认证时 Preflight 必须阻断。
-
-## 已确认的樱花 UI 方向（2026-09-04）
-
-- Owner 已认可 `prototypes/sakura-glass/index.html`，授权迁移到正式应用：樱粉、淡蓝、淡紫渐变背景，乳白磨砂玻璃；保留所有已有功能、按钮入口、用户数据与播放流程。
-- Owner 后续明确：边栏及控件必须透出背景并有毛玻璃质感，不能以浅色实心填充代替；本轮修订的正式应用视觉仍待 Owner 确认。
-- 原型只作为材质与视觉层级参考，不把模拟曲目、图库占位图、虚假的连接状态或模拟播放逻辑带入正式程序。
-- 复用现有组件和图标，优先通过语义颜色与材质样式实现；避免给长列表每行叠加 backdrop-filter，保留虚拟列表的实际行高合同。
-- 预览认可不等于正式应用视觉、真实音频、设备或发布验收。
-- Owner 已认可居中悬浮播放栏样式（2026-09-04）；侧栏和内容面板必须铺满至窗口底部，播放栏不得在正常布局中占用整行形成空带。滚动末尾及会被覆盖的入口需要避让，但不改变玻璃背景的完整高度。
-
-## 已认可的全窗口背景视觉（2026-09-05）
-
-- Owner 明确认可 `prototypes/ambient-study/index.html`，要求“不改变 HTML 上的视觉效果，搬到 MB”。它是本轮迁移的视觉基准，覆盖此前樱花渐变和颗粒玻璃的参数选择。
-- 默认背景复用 `default-scene.png` 原图；播放时使用当前封面，暂停保留，切歌预加载后 900ms 交叉淡化，失败恢复默认画面。侧栏、内容和浮动播放器共用连续背景，分别使用预览的透明度与模糊参数。
-- 保留五列封面墙和悬浮播放器的尺寸、字体、圆角及间距；图标复用预览的 Bootstrap Icons 本地字体，不引入参考项目运行时。
-- 正式业务数据、音质/设备/刷新/队列操作及虚拟列表行高仍使用现有实现；预览工具条、说明状态、模拟曲目和模拟播放逻辑不进入正式应用。
-- HTML 方向已获认可，迁入正式应用后的真实账号视觉及播放体验仍须单独验收。
-
-## 手动浅深色主题（2026-09-05）
-
-- Owner 要求同时保留浅色和蓝灰深色，在设置内自行切换。入口为“设置 → 应用 → 外观 → 主题”，默认继续浅色；选择即时生效、在本机保存，并同步原生窗口主题。
-- 两种外观共用布局与封面背景机制，主题切换不改变曲目、队列或播放状态。此次没有增加自动跟随系统。
-- `prototypes/ambient-study/` 同样提供浅深色切换；正式应用的视觉确认仍以真实媒体库中的 Owner 反馈为准。
-
-## 开放式封面与完整播放栏（2026-09-05）
-
-- Owner 的最新截图反馈明确覆盖旧卡片底板、窄页面、58px 歌曲行和 88px 播放栏尺寸：封面脱离容器底板，内容两侧收紧；歌曲列表使用连续背景、大封面与来源提供的元数据。
-- 正式布局在 `open-library.css`，保留浅深色与封面背景机制。主列表行高 84px、队列行高 80px，虚拟滚动常量必须与实际高度一致。
-- 播放栏展示当前实际音质，按钮只显示音质值；弹出菜单仍说明偏好应用于后续播放，不能把选择偏好冒充当前实际音质。
-- 音量通过所选 Roon Zone 的输出调节，保留设备原生单位、范围和步长；分组输出分别控制。无控制能力时明确提示，不用本机系统音量替代。
-- 本轮几何与交互验证入口为 `apps/desktop/scripts/open-library-ui-gate.mjs`；旧 ambient 预览及 Gate 的尺寸对照仅对应之前的背景基线，不再代表最新布局。
-
-## 播放栏交互反馈（2026-09-05 17:40）
-
-- Owner 要求底部进度条收短居中，当前采用最大 360px；网易云歌曲列表暂时移除音质行，保留播放栏的真实音质。
-- 进度显示时钟独立于快照轮询，重复位置不重置计时，小误差通过速度校准，不能把整数秒回报直接覆盖成倒退的滑块。拖动确认、失败及切歌必须区分。
-- 音量在 input 阶段连续发送，约 80ms 合并最新值、单请求串行；拖动期间不禁用滑块。释放后保持草稿直到设备读数确认，旧回报不得造成闪回；失败和超时需恢复观测并提示。
-
-## UI 里程碑已确认（2026-09-05）
-
-- Owner 明确确认本轮 UI 修改完成一个里程碑，要求将当前产物提交到 UI 基线。以 `reports/V3_UI_MILESTONE_2026-09-05.md` 与标签 `ui-milestone-2026-09-05` 为当前视觉基准；上述各轮“待视觉确认”属于历史记录，由本次确认覆盖。
-- 保留连续背景、手动浅深色、播放封面背景、开放封面墙和无容器歌曲列表。播放器最大 1120px，窄窗口居中收窄以避开侧栏；进度区域最大 360px。
-- 主导航为主页、专辑、艺术家、流派、收藏、实物收藏、录音、歌单。收藏仅 Roon；歌单仅网易云，采用与主导航一致的图标行并可展开/收起，不再显示两条来源入口。设置固定到底部，留 16px 边距。
-- 下一阶段是整个“实物收藏”UI 重制，另立范围并从本里程碑基线继续。先制作独立 HTML 预览，得到具体视觉反馈后迁入正式应用；保留现有库存、参考目录、关联关系、照片和录音业务数据，不把 UI 重制推定为数据迁移或删除授权。
-- 本次接受范围是 UI 里程碑；真实设备、音频、录音、发布与历史 carryover 仍按各自证据处理。
-
-## 搜索范围（2026-09-19）
-
-- Owner 已确认聚合搜索页面没有发现问题。主页搜索维持网易云 + Roon 聚合结果；同名专辑保留来源与独立条目，艺人仅在无歧义时聚合展示。
-- Owner 要求专辑/艺术家页面提供各自的本地搜索，结果限定当前页面的 Roon 类型，不混入网易云；页面内搜索与主页聚合搜索保持独立。
-
-## Rust 只读接入的控件合同（2026-10-03）
-
-- 可选只读 Rust 接入沿用已确认可用的原收藏控件、preload 与 Node outbox 写路径；后续扩展保持这些交互合同，不因更换查询实现增加第二套控件或数据库写入作者。
-- 合成控件可用的人工确认与保护设置保存、写后回退、刷新恢复分别记录；未确认的操作不扩展为完整迁移或真实环境验收。
-- 开发期间的行为、回归、故障和合成集成验证由代理在已授权范围内完成；Owner 负责最终成品的使用反馈，不把中间测试脚本或调试操作转为 Owner 待办。机器收据与代理测试不能自动写成 Owner 接受。
-
-## 证据边界
-
-- 自动测试、打包测试、Core Mac 实机 Gate、Owner 验收、GitHub push 分开记录。
-- 受控 Fake 可以覆盖破坏性或不可重复的故障，但不得伪称真实账号、真实 Roon 或真实听感证据。
-- `project/STATUS.json` 是机器读取的当前任务状态；每个任务分支都必须更新它，并保持无用户内容、无凭据、无私密环境变量。
-- 详细任务约束放在 `tasks/`；架构决策放在 `docs/adr/`；阶段风险放在 `project/RISK_REGISTER.md`。
-
-## 安全边界
-
-Provider 凭据只允许经本地安全通道和已批准的桌面保险库流动，不进入聊天、命令参数、Shell 历史、Git、报告、日志、Renderer 或 Roon。CI 永远使用合成数据，不连接真实 Provider、真实账号或真实 Roon。
-
-Control API 与 Stream Gateway 只绑定 loopback。V1 不下载、缓存、转码、解灰、代理替换来源或随机 IP；不把上游 URL、Cookie、Token、Roon session ID 或内部错误栈暴露到公开合同。
-
-## 验证入口
-
-开发机使用 Node.js 22.x 与固定 Corepack pnpm 版本。标准本地入口是：
+项目使用 **macOS (arm64)**、**Node 22.x**、**固定 `pnpm@10.17.1`**、**Rust `1.95.0`**。为保护本机磁盘，所有开发编译与临时产物统一放在外置批准根 `/Volumes/LifeWeave/Developer/CommandLine/`。
 
 ```bash
-corepack pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
-corepack pnpm@10.17.1 verify
+# 1. 标准外置开发构建（同步到外置编译副本并编译 contracts / bridge-core / media-worker / desktop）
+corepack pnpm@10.17.1 dev:desktop --build-only
+
+# 2. 启动桌面开发实例（构建/复用外置产物并运行）
+corepack pnpm@10.17.1 dev:desktop
+
+# 3. 静态边界与控制面检查（在源码根目录执行）
 node scripts/ci/verify-control-plane.mjs
 node scripts/ci/verify-boundaries.mjs
+
+# 4. 在外置编译副本中运行完整类型检查与测试（需指定外置 TMPDIR 与 MB_MEDIA_WORKER_BINARY）
+corepack pnpm@10.17.1 run typecheck
+corepack pnpm@10.17.1 --filter @music-bridge/contracts run test
+corepack pnpm@10.17.1 --filter @music-bridge/desktop run test
+corepack pnpm@10.17.1 --filter @music-bridge/desktop run test:security
+corepack pnpm@10.17.1 --filter @music-bridge/bridge-core run test
 ```
 
-Electron 启动、utilityProcess crash/restart 和 safeStorage 测试使用 `apps/desktop/scripts/startup-gate.mjs`；不要在 CI 中写入真实 Provider 凭据或访问 Roon。
+> 依赖安装始终使用 `corepack pnpm@10.17.1 install --frozen-lockfile --ignore-scripts`，禁止直接放开全部第三方依赖安装脚本。
 
-## 报告与停止
+## 5. 按风险分级验证
 
-报告必须给出 base SHA、实现/报告提交、验证退出码、carryover 和下一分支基线。遇到凭据、真实账号、Owner 人工操作或安全/播放/登录恢复 fatal Gate 时停止并报告；非 fatal 的视觉或可选能力问题记录为 bounded carryover，不跳过验收标准。
-
-## 工作树目录（2026-10-24）
-
-Owner 要求后续新工作树统一使用 `git worktree add`，建在主工作区的 `worktree/` 下。先核对已登记的工作树和确认的基线，保留现有检出、分支与未提交改动；不移动或删除旧工作树。操作示例见 `project/WORKTREE_WORKFLOW.md`。
+- **文档 / 纯样式 / 局部低风险修改**：运行相关单测 + `typecheck` + `verify-boundaries`。
+- **核心链路改动**（播放、Roon、本地大曲库扫描/SQLite、移动端协议/认证、安全边界）：必须运行受影响完整套件、安全测试、静态 Gate，并在合入或打包前完成对应的实机冒烟验证。
+- **打包安装替换 / 远端强制变更 / 真实录音设备写操作**：执行前须取得 Owner 明确确认。
