@@ -29,7 +29,11 @@ async function fixture(t: TestContext, legacy = false) {
   const repositories: ReturnType<typeof createCollectionRepository>[] = [];
   const connections: DatabaseSync[] = [];
   function repository(options: { startupAudit?: Awaited<ReturnType<typeof readLocalStartupAuditCache>>; beforeCommit?: (action: string) => void } = {}) {
-    const current = createCollectionRepository({ filePath: file, ...options });
+    const current = createCollectionRepository({
+      filePath: file,
+      ...(options.startupAudit ? { startupAudit: options.startupAudit } : {}),
+      ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
+    });
     repositories.push(current); return current;
   }
   function native(readOnly = false) {

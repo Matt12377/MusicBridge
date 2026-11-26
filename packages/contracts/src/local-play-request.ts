@@ -1,5 +1,5 @@
 import { isCollectionId } from './collection.js';
-import type { LocalSearchPlayContext } from './artist-catalog-api.js';
+export type LocalSearchPlayContext = { kind: 'artist'; artistId: string; revision: string } | { kind: 'search'; query: string; revision: string };
 /** 旧九字段仍合法；可选专辑身份只选择Owner完整组，不携前端成员或路径许可。 */
 export const LOCAL_PLAY_ACTIONS = ['PLAY_NOW', 'APPEND_MB_QUEUE', 'PLAY_NEXT_MB_QUEUE'] as const;
 export type LocalPlayAction = typeof LOCAL_PLAY_ACTIONS[number];

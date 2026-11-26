@@ -1,6 +1,6 @@
 import type { ArtistQuery, LocalArtistSummary, LocalArtistPage, LocalArtistAlbumsQuery, LocalArtistAlbumsPage, LocalArtistTracksQuery, LocalArtistTracksPage, LocalArtistSearchResult } from './artist-search.js';
 import { isArtistQuery, isLocalArtistId, isLocalArtistAlbumsQuery, isLocalArtistTracksQuery, isLocalArtistPage, isLocalArtistSummary, isLocalArtistAlbumsPage, isLocalArtistTracksPage, isLocalArtistSearchResult } from './artist-search.js';
-import type { LocalPlayAction, LocalPlayTarget, LocalPlayAccepted, LocalSourceUnsupported } from './local-play-request.js';
+import type { LocalPlayAction, LocalPlayTarget, LocalPlayAccepted, LocalSourceUnsupported, LocalSearchPlayContext } from './local-play-request.js';
 
 /** 图片出处与作品来源分别表达，关联不改写本地曲目身份。 */
 export interface ArtistCatalogArtist extends LocalArtistSummary {
@@ -12,7 +12,6 @@ export interface ArtistCatalogArtist extends LocalArtistSummary {
 export interface NeteaseArtistProfile { id: string; name: string; albumCount: number; trackCount: number; artworkUrl?: string; biography: string }
 export interface ArtistCatalogPage extends Omit<LocalArtistPage, 'items'> { items: readonly ArtistCatalogArtist[] }
 export interface ArtistCatalogSearch extends Omit<LocalArtistSearchResult, 'artists'> { artists: ArtistCatalogPage }
-export type LocalSearchPlayContext = { kind: 'artist'; artistId: string; revision: string } | { kind: 'search'; query: string; revision: string };
 export interface ArtistCatalogPlayRequest { requestId: string; context: LocalSearchPlayContext; startTrackId: string; target: LocalPlayTarget; action: LocalPlayAction }
 export interface ArtistSearchCatalogPublicApi {
   listArtists(request: ArtistQuery): Promise<ArtistCatalogPage>;
