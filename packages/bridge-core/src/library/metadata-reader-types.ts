@@ -36,9 +36,9 @@ export interface MetadataReadBudget {
   timeoutMs: number;
 }
 export const DEFAULT_METADATA_READ_BUDGET: Readonly<MetadataReadBudget> = Object.freeze({
-  textFieldBytes: 4096, totalTextBytes: 64 * 1024, coverBytes: 4 * 1024 * 1024,
-  totalReadBytes: 32 * 1024 * 1024, singleReadBytes: 8 * 1024 * 1024,
-  singleAllocationBytes: 8 * 1024 * 1024, totalAllocationBytes: 64 * 1024 * 1024, timeoutMs: 3000,
+  textFieldBytes: 4096, totalTextBytes: 128 * 1024, coverBytes: 16 * 1024 * 1024,
+  totalReadBytes: 64 * 1024 * 1024, singleReadBytes: 16 * 1024 * 1024,
+  singleAllocationBytes: 16 * 1024 * 1024, totalAllocationBytes: 128 * 1024 * 1024, timeoutMs: 12000,
 });
 /** 只记录实际检查点；阶段不是文件错误或底层延迟原因。 */
 export type MetadataWorkerPhase = 'dependency-load' | 'container-check' | 'parser-load' | 'parse' | 'output-check' | 'complete';

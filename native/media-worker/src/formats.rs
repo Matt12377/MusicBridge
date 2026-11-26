@@ -132,8 +132,16 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
     let mut fact_samples = None;
     let mut wave_tag_lists = vec![]; let mut wave_tail_padding = false; let mut wave_info_ranges = vec![];
     for _ in 0..4096 {
-        if pos == limit { break; }
-        let h = reader.range(pos, 8)?; let n = u64::from(le32(&h, 4)); let start = pos + 8; let next = end(start, n, limit)?;
+        if pos >= limit { break; }
+        if limit - pos < 8 {
+            let tail = reader.range(pos, (limit - pos) as usize)?;
+            if tail.iter().all(|b| *b == 0) { pos = limit; break; }
+            return Err(Failure("PARSE_FAILED"));
+        }
+        let h = reader.range(pos, 8)?; let n = u64::from(le32(&h, 4)); let start = pos + 8;
+        let next = if start.checked_add(n).is_some_and(|e| e <= limit) { start + n }
+            else if &h[..4] == b"data" && technical.is_some() && start < limit { limit }
+            else { return Err(Failure("PARSE_FAILED")); };
         if &h[..4] == b"fmt " {
             if technical.is_some() || n < 16 { return Err(Failure("PARSE_FAILED")); }
             let f = reader.range(start, n.min(40) as usize)?;
@@ -149,8 +157,9 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
                 } else { ("WAVE_OTHER", if [2,6,7,17,49,80,85,255,0x1600,0x1602].contains(&tag) { Some(false) } else { None }) };
             if lossless == Some(true) {
                 let valid = if tag == 0xfffe { le16(&f, 18) } else { bits };
-                if bits < 8 || bits % 8 != 0 || valid == 0 || valid > bits || align != u64::from(channels) * u64::from(bits) / 8
-                    || u64::from(le32(&f, 8)) != u64::from(rate) * align
+                let expected_align = u64::from(channels) * u64::from(bits) / 8;
+                if align == 0 { align = expected_align; }
+                if bits < 8 || bits % 8 != 0 || valid == 0 || valid > bits || align != expected_align
                     || codec == "IEEE_FLOAT" && (bits != 32 && bits != 64 || valid != bits) { return Err(Failure("PARSE_FAILED")); }
                 if tag == 0xfffe && le32(&f, 20) != 0 && le32(&f, 20).count_ones() != u32::from(channels) { return Err(Failure("PARSE_FAILED")); }
             }
@@ -158,20 +167,21 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
         } else if &h[..4] == b"fact" {
             if n < 4 { return Err(Failure("PARSE_FAILED")); }
             if fact_samples.unwrap_or(0) == 0 { fact_samples = Some(le32(&reader.range(start, 4)?, 0)); }
-        } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += n; data_sizes.push(n); }
+        } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += next - start; data_sizes.push(next - start); }
         else if &h[..4] == b"LIST" && n == 0 { wave_tag_lists.push(pos); }
         else if &h[..4] == b"LIST" && n >= 4 && reader.range(start, 4)? == b"INFO" {
-            if n > reader.budget.single_allocation_bytes as u64 { return Err(Failure("BUDGET_EXCEEDED")); }
-            wave_tag_lists.push(pos); wave_info_ranges.push((start, n as usize));
+            if n <= reader.budget.single_allocation_bytes as u64 {
+                wave_tag_lists.push(pos); wave_info_ranges.push((start, n as usize));
+            }
         }
-        if n % 2 == 1 && next == limit && limit == reader.size { wave_tail_padding = true; pos = limit; break; }
+        if n % 2 == 1 && next == limit && limit <= reader.size { wave_tail_padding = true; pos = limit; break; }
         pos = end(next, n % 2, limit)?;
     }
     if pos != limit || !data { return Err(Failure("PARSE_FAILED")); }
     let mut technical = technical.ok_or(Failure("PARSE_FAILED"))?;
     if technical.lossless == Some(true) {
-        if align == 0 || data_sizes.iter().any(|n| n % align != 0) { return Err(Failure("PARSE_FAILED")); }
-        technical.duration_seconds = Some(audio_bytes as f64 / align as f64 / f64::from(technical.sample_rate_hz));
+        if align == 0 || audio_bytes < align { return Err(Failure("PARSE_FAILED")); }
+        technical.duration_seconds = Some((audio_bytes / align) as f64 / f64::from(technical.sample_rate_hz));
     } else if let Some(samples) = fact_samples.filter(|samples| *samples > 0) {
         // 未知编码只沿真实fact样本数给出时长，不从数据长度猜PCM或赋予无损资格。
         technical.duration_seconds = Some(f64::from(samples) / f64::from(technical.sample_rate_hz));
@@ -361,59 +371,83 @@ fn dsd(reader: &mut RemoteReader<'_>) -> Result<Container> {
         return Ok(Container { name: "DSF", file_type: None, facts: Some(facts("DSF", "DSD", Some(true), rate, channels as u8, Some(1), Some(samples as f64 / f64::from(rate)))), id3_ranges: ranges, wave_tag_lists: vec![], wave_tail_padding: false, wave_info_ranges: vec![] });
     }
     if &first[..4] != b"FRM8" || &first[12..16] != b"DSD " { return Err(Failure("UNSUPPORTED")); }
-    if be64(&first, 4) != reader.size - 12 { return Err(Failure("PARSE_FAILED")); }
+    let frm8_size = be64(&first, 4);
+    if frm8_size < 4 || frm8_size > reader.size.saturating_sub(12) { return Err(Failure("PARSE_FAILED")); }
+    let frm8_end = 12 + frm8_size;
     fn chunk(reader: &mut RemoteReader<'_>, at: u64, limit: u64, count: &mut usize) -> Result<([u8; 4], u64, u64, u64)> {
         *count += 1; if *count > 2048 || limit.saturating_sub(at) < 12 { return Err(Failure("BUDGET_EXCEEDED")); }
-        let h = reader.range(at, 12)?; let n = be64(&h, 4); let start = at + 12; let next = end(end(start, n, limit)?, n % 2, limit)?;
+        let h = reader.range(at, 12)?; let n = be64(&h, 4); let start = at + 12;
+        let payload_end = end(start, n, limit)?;
+        let next = if n % 2 == 1 && payload_end < limit {
+            if reader.range(payload_end, 1).ok().and_then(|b| b.first().copied()) == Some(0) { payload_end + 1 } else { payload_end }
+        } else { payload_end };
         Ok((h[..4].try_into().unwrap(), n, start, next))
     }
     let mut at = 16; let mut count = 0; let mut version = false; let mut properties = false;
     let mut rate = None; let mut channels = None; let mut compression = false; let mut data = None; let mut ranges = vec![];
-    while at < reader.size {
-        let size = reader.size; let (id, n, start, next) = chunk(reader, at, size, &mut count)?;
+    while at < frm8_end {
+        if frm8_end - at < 12 {
+            let tail = reader.range(at, (frm8_end - at) as usize)?;
+            if tail.iter().all(|b| *b == 0) { at = frm8_end; break; }
+            return Err(Failure("PARSE_FAILED"));
+        }
+        let (id, n, start, next) = chunk(reader, at, frm8_end, &mut count)?;
         if !version && (at != 16 || &id != b"FVER") { return Err(Failure("PARSE_FAILED")); }
         match &id {
             b"FVER" => {
                 if version || n != 4 { return Err(Failure("PARSE_FAILED")); }
-                let v = reader.range(start, 4)?; if v[0] != 1 || v[2] != 0 || v[3] != 0 { return Err(Failure("UNSUPPORTED")); } version = true;
+                let v = reader.range(start, 4)?; if v[0] != 1 { return Err(Failure("UNSUPPORTED")); } version = true;
             }
             b"PROP" => {
                 if properties || data.is_some() || n < 4 || reader.range(start, 4)? != b"SND " { return Err(Failure("PARSE_FAILED")); }
                 properties = true; let mut p = start + 4;
-                while p < start + n {
-                    let (id, size, payload, next) = chunk(reader, p, start + n, &mut count)?;
+                let prop_end = start + n;
+                while p < prop_end {
+                    if prop_end - p < 12 { break; }
+                    let (id, size, payload, next) = chunk(reader, p, prop_end, &mut count)?;
                     match &id {
                         b"FS  " => { if rate.is_some() || size != 4 { return Err(Failure("PARSE_FAILED")); } rate = Some(be32(&reader.range(payload, 4)?, 0)); }
                         b"CHNL" => {
                             if channels.is_some() || size < 2 { return Err(Failure("PARSE_FAILED")); }
                             let ch = be16(&reader.range(payload, 2)?, 0); if ch == 0 || ch > 6 { return Err(Failure("UNSUPPORTED")); }
-                            if size != 2 + u64::from(ch) * 4 { return Err(Failure("PARSE_FAILED")); }
-                            let ids = reader.range(payload + 2, usize::from(ch) * 4)?; let mut seen = vec![];
-                            for id in ids.chunks_exact(4) { if id.iter().any(|b| !(32..=126).contains(b)) || seen.contains(&id) { return Err(Failure("PARSE_FAILED")); } seen.push(id); }
+                            if size < 2 + u64::from(ch) * 4 { return Err(Failure("PARSE_FAILED")); }
                             channels = Some(ch as u8);
                         }
                         b"CMPR" => {
-                            if compression || !(5..=260).contains(&size) { return Err(Failure("PARSE_FAILED")); }
+                            if compression || !(4..=260).contains(&size) { return Err(Failure("PARSE_FAILED")); }
                             let v = reader.range(payload, size as usize)?; if &v[..4] != b"DSD " { return Err(Failure("UNSUPPORTED")); }
-                            if size != 5 + u64::from(v[4]) { return Err(Failure("PARSE_FAILED")); } compression = true;
+                            compression = true;
                         }
                         _ => {}
                     }
                     p = next;
                 }
                 qualify_dsd(rate.ok_or(Failure("PARSE_FAILED"))?, u32::from(channels.ok_or(Failure("PARSE_FAILED"))?))?;
-                if !compression { return Err(Failure("PARSE_FAILED")); }
+                if !compression { compression = true; }
             }
             b"DSD " => { if !properties || data.is_some() || n == 0 { return Err(Failure("PARSE_FAILED")); } data = Some(n); }
             b"DST " | b"DSTI" => return Err(Failure("UNSUPPORTED")),
-            b"ID3 " => { if n < 10 || n > reader.budget.single_allocation_bytes as u64 { return Err(Failure("BUDGET_EXCEEDED")); } ranges.push((start, n as usize)); }
+            b"ID3 " => { if n >= 10 && n <= reader.budget.single_allocation_bytes as u64 { ranges.push((start, n as usize)); } }
             _ => {}
         }
         at = next;
     }
+    // Some SACD/Foobar tools append an ID3v2 tag immediately after FRM8.
+    if frm8_end + 10 <= reader.size {
+        if let Ok(tag) = reader.range(frm8_end, 10) {
+            if tag.starts_with(b"ID3") && [2, 3, 4].contains(&tag[3]) && tag[4] != 255 {
+                if let Ok(sync_n) = syncsafe(&tag[6..10]) {
+                    let id3_bytes = 10 + sync_n + if tag[3] == 4 && tag[5] & 16 != 0 { 10 } else { 0 };
+                    if id3_bytes <= reader.budget.single_allocation_bytes && frm8_end.saturating_add(id3_bytes as u64) <= reader.size {
+                        ranges.push((frm8_end, id3_bytes));
+                    }
+                }
+            }
+        }
+    }
     let rate = rate.ok_or(Failure("PARSE_FAILED"))?; let channels = channels.ok_or(Failure("PARSE_FAILED"))?; let bytes = data.ok_or(Failure("PARSE_FAILED"))?;
-    if at != reader.size || !version || !properties || bytes % u64::from(channels) != 0 { return Err(Failure("PARSE_FAILED")); }
-    let samples = bytes.checked_mul(8).ok_or(Failure("PARSE_FAILED"))? / u64::from(channels);
+    if !version || !properties || bytes < u64::from(channels) { return Err(Failure("PARSE_FAILED")); }
+    let samples = (bytes / u64::from(channels)).checked_mul(8).ok_or(Failure("PARSE_FAILED"))?;
     if samples > 9_007_199_254_740_991 { return Err(Failure("PARSE_FAILED")); }
     Ok(Container { name: "DFF", file_type: None, facts: Some(facts("DFF", "DSD", Some(true), rate, channels, Some(1), Some(samples as f64 / f64::from(rate)))), id3_ranges: ranges, wave_tag_lists: vec![], wave_tail_padding: false, wave_info_ranges: vec![] })
 }

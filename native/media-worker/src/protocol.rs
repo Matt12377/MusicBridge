@@ -28,13 +28,13 @@ pub struct Budget {
 }
 impl Budget {
     pub fn validate(&self, artwork: bool) -> Result<()> {
-        let maxima = [4096, 64 * 1024, 4 * 1024 * 1024,
-            if artwork { 12 * 1024 * 1024 } else { 32 * 1024 * 1024 },
-            if artwork { RPC_BYTES } else { 8 * 1024 * 1024 },
-            8 * 1024 * 1024, 64 * 1024 * 1024];
+        let maxima = [4096, 128 * 1024, 16 * 1024 * 1024,
+            if artwork { 24 * 1024 * 1024 } else { 64 * 1024 * 1024 },
+            if artwork { RPC_BYTES } else { 16 * 1024 * 1024 },
+            16 * 1024 * 1024, 128 * 1024 * 1024];
         let values = [self.text_field_bytes, self.total_text_bytes, self.cover_bytes, self.total_read_bytes,
             self.single_read_bytes, self.single_allocation_bytes, self.total_allocation_bytes];
-        if self.timeout_ms == 0 || self.timeout_ms > 3000 || values.iter().zip(maxima).any(|(v, max)| *v == 0 || *v > max) {
+        if self.timeout_ms == 0 || self.timeout_ms > 12000 || values.iter().zip(maxima).any(|(v, max)| *v == 0 || *v > max) {
             return Err(Failure("BUDGET_EXCEEDED"));
         }
         Ok(())

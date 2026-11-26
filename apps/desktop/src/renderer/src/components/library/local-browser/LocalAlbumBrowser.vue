@@ -48,6 +48,30 @@ const selectedAlbumIds = ref<ReadonlySet<string>>(new Set(props.state.selectedAl
 const selectedAlbums = computed(() => props.state.items.filter(album => selectedAlbumIds.value.has(album.id)))
 const canOpenBatch = computed(() => props.managementAvailable && selectedAlbums.value.length > 0 && selectedAlbums.value.length <= LOCAL_ALBUM_BATCH_LIMIT && !props.state.initialLoading && !props.state.refreshing)
 const filters: readonly LocalAlbumFilter[] = ['all', ...LOCAL_ALBUM_STATUSES]
+type QuickAlbumViewFilter = 'all' | 'missing-artwork' | 'dsd' | 'hires' | 'flac' | 'wav'
+const quickFilter = ref<QuickAlbumViewFilter>('all')
+const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string }[] = [
+  { value: 'all', label: '全部格式' },
+  { value: 'missing-artwork', label: '仅缺封面' },
+  { value: 'dsd', label: 'DSD / SACD' },
+  { value: 'hires', label: 'Hi-Res 高解析' },
+  { value: 'flac', label: 'FLAC' },
+  { value: 'wav', label: 'WAV' },
+]
+function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter): boolean {
+  if (mode === 'all') return true
+  if (mode === 'missing-artwork') {
+    const art = props.state.artwork[album.id]
+    return !album.artworkAvailable || album.artworkState === 'missing' || art?.status === 'missing' || album.statuses.includes('missing-artwork')
+  }
+  const hay = `${album.versionLabel ?? ''} ${album.sourceLabel ?? ''} ${album.title}`.toLowerCase()
+  if (mode === 'dsd') return /\b(dsd|dsf|dff|sacd|dsd64|dsd128|dsd256|dsd512)\b/u.test(hay)
+  if (mode === 'hires') return /\b(hi-?res|24-?bit|24bit|96k|192k|88\.2k|176\.4k|352\.8k|384k|dxd|mqa)\b/u.test(hay)
+  if (mode === 'flac') return /\bflac\b/u.test(hay)
+  if (mode === 'wav') return /\bwav\b/u.test(hay)
+  return true
+}
+const displayedAlbums = computed(() => quickFilter.value === 'all' ? props.state.items : props.state.items.filter(album => matchesQuickFilter(album, quickFilter.value)))
 const rootLabels = { ONLINE: '目录可读取', SOURCE_ROOT_OFFLINE: '源目录离线', REVOKED: '目录许可已撤销' }
 const selectedRoot = computed(() => props.roots.find(item => item.root.id === props.state.selectedAlbum?.rootId))
 const sourceUnavailable = computed(() => !!selectedRoot.value && selectedRoot.value.availability !== 'ONLINE')
@@ -176,6 +200,20 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <label class="local-album-root-filter"><span class="visually-hidden">专辑来源目录</span><select v-model="rootDraft" :disabled="!props.readAvailable" aria-label="专辑来源目录"><option value="">全部已加入目录</option><option v-for="item in props.roots" :key="item.root.id" :value="item.root.id">{{ item.label }} · {{ rootLabels[item.availability] }}</option></select></label><button type="submit" class="secondary-button" :disabled="!props.readAvailable">搜索</button>
       </form>
       <div v-if="props.showControls" class="local-album-filters" role="group" aria-label="本地专辑筛选"><button v-for="filter in filters" :key="filter" type="button" class="text-button local-album-filter" :class="{ 'is-selected': props.state.filter === filter }" :aria-pressed="props.state.filter === filter" :disabled="!props.readAvailable" @click="setFilter(filter)">{{ LOCAL_ALBUM_FILTER_LABELS[filter] }} <span v-if="props.state.loaded">{{ props.state.counts[filter] }}</span></button></div>
+      <div v-if="props.state.loaded && props.state.items.length" class="local-album-quick-filters" role="group" aria-label="格式与封面快捷筛选">
+        <button
+          v-for="opt in quickFilterOptions"
+          :key="opt.value"
+          type="button"
+          class="quick-filter-chip"
+          :class="{ 'is-active': quickFilter === opt.value }"
+          :aria-pressed="quickFilter === opt.value"
+          @click="quickFilter = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+        <span v-if="quickFilter !== 'all'" class="quick-filter-count">当前匹配 {{ displayedAlbums.length }} / {{ props.state.items.length }} 张</span>
+      </div>
       <div v-if="props.showControls" class="local-album-result-summary" aria-live="polite"><span v-if="props.state.loaded">{{ props.state.total }} 张专辑<span v-if="props.state.query"> · “{{ props.state.query }}”</span></span><span v-if="props.state.initialLoading || props.state.refreshing" role="status">正在读取…</span><span v-if="props.state.stale">正在显示上次成功读取的结果</span><span v-if="!props.managementAvailable">整理工作台尚未接入</span></div>
       <div v-if="props.showControls && selectedAlbums.length" class="local-album-selection-bar" role="group" aria-label="已选择的本地专辑"><span role="status" aria-live="polite">已选择 {{ selectedAlbums.length }} 张专辑</span><button type="button" class="secondary-button" :disabled="!canOpenBatch" @click="requestBatch"><i class="bi bi-sliders" aria-hidden="true"></i> 批量整理</button><button type="button" class="text-button" @click="clearSelection(true)">取消选择</button></div>
       <div v-if="props.showControls" class="local-album-selection-tools">
@@ -192,7 +230,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <span v-else>封面检查进度 {{ props.state.backgroundArtwork.completed }} / {{ props.state.backgroundArtwork.total }}</span>
         <span v-if="props.state.loadMoreError" class="persistent-error" role="alert">{{ props.state.loadMoreError }} <button type="button" class="inline-action" :disabled="!props.state.active || !props.readAvailable || props.state.initialLoading || props.state.refreshing || props.state.loadingMore" @click="retryBackgroundPage">重试载入专辑</button></span>
       </div>
-      <LocalAlbumGrid ref="grid" :albums="props.state.items" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
+      <LocalAlbumGrid ref="grid" :albums="displayedAlbums" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
     </div>
     <LocalAlbumDetail v-if="props.state.selectedAlbum" ref="detail" :back-label="props.backLabel" :show-management-actions="props.showControls" :album="props.state.selectedAlbum" :tracks="props.state.tracks" :artwork="props.state.artwork[props.state.selectedAlbum.id]" :total="props.state.trackTotal" :has-more="props.state.tracksHasMore" :initial-loading="props.state.detailLoading" :loading-more="props.state.detailLoadingMore" :error="props.state.detailError" :refresh-error="props.state.detailRefreshError" :load-more-error="props.state.detailLoadMoreError" :stale="props.state.detailStale" :playback-pending="props.playbackPending" :read-available="props.readAvailable" :management-available="props.managementAvailable" :source-unavailable="sourceUnavailable" :source-status="sourceStatus" @back="emit('back')" @play="emit('play', $event)" @queue="emit('queue', $event)" @play-next="emit('play-next', $event)" @open-track="emit('open-track', $event)" @retry="emit('retry-detail')" @load-more="emit('load-more-tracks')" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
   </section>
@@ -217,6 +255,10 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
 .local-album-filter { display: inline-flex; gap: 6px; min-height: 44px; align-items: center; padding: 6px 0; border-bottom: 2px solid transparent; }
 .local-album-filter.is-selected { border-bottom-color: var(--mb-accent); color: var(--mb-text-primary); }
 .local-album-filter span { color: var(--mb-text-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.local-album-quick-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 12px; }
+.quick-filter-chip { min-height: 30px; padding: 4px 11px; border-radius: 999px; border: 1px solid var(--mb-glass-border); background: var(--mb-glass-clear); color: var(--mb-text-secondary); font-size: 12px; cursor: pointer; }
+.quick-filter-chip.is-active { border-color: var(--mb-accent); background: rgba(39, 116, 73, 0.14); color: var(--mb-accent); font-weight: 600; }
+.quick-filter-count { font-size: 12px; color: var(--mb-text-secondary); margin-left: 4px; font-variant-numeric: tabular-nums; }
 .local-album-result-summary { display: flex; min-height: 36px; flex-wrap: wrap; gap: 16px; align-items: center; margin: 0 0 18px; color: var(--mb-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .local-album-background-status { display: flex; min-height: 36px; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 0 0 12px; color: var(--mb-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .local-album-selection-bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-bottom: 10px; font-variant-numeric: tabular-nums; }

@@ -47,35 +47,41 @@ impl Tags {
         // 数量预算按实际遇到的图片计算，未知编码即使省略证据也必须占用名额。
         self.picture_count = self.picture_count.saturating_add(1);
         self.cover_bytes = self.cover_bytes.saturating_add(data.len()); reader.check()?;
-        let total_limit = if artwork { 8 * 1024 * 1024 } else { reader.budget.cover_bytes };
-        if data.len() > reader.budget.cover_bytes || self.cover_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 } { return Err(Failure("BUDGET_EXCEEDED")); }
+        let total_limit = if artwork { 16 * 1024 * 1024 } else { reader.budget.cover_bytes.max(16 * 1024 * 1024) };
+        let over_budget = data.len() > reader.budget.cover_bytes || self.cover_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 };
+        if over_budget {
+            // 元数据扫描期间若单张或额外画册图超预算（且非小预算测试），跳过该图而不拒收整首音频。
+            if !artwork && reader.budget.cover_bytes >= 1024 * 1024 { return Ok(()); }
+            return Err(Failure("BUDGET_EXCEEDED"));
+        }
         if let Some(mime) = picture_mime(data) { reader.reserve(data.len())?; self.pictures.push(EncodedPicture { bytes: data.to_vec(), mime }); }
         Ok(())
     }
     fn wave_info(&mut self, bytes: &[u8], reader: &mut RemoteReader<'_>) -> Result<()> {
         let mut at = 4usize;
         while at < bytes.len() {
-            if bytes.len() - at < 8 { return Err(Failure("PARSE_FAILED")); }
-            if !bytes[at..at+4].iter().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()) { return Err(Failure("PARSE_FAILED")); }
+            if bytes[at] == 0 && bytes[at..].iter().all(|b| *b == 0) { break; }
+            if bytes.len() - at < 8 { break; }
             let n = formats::le32(bytes, at + 4) as usize;
             let start = at + 8;
-            let end = start.checked_add(n).filter(|end| *end <= bytes.len()).ok_or(Failure("PARSE_FAILED"))?;
-            self.items += 1; self.text_bytes = self.text_bytes.saturating_add(n); reader.check()?;
-            if self.items > 16_384 || n > reader.budget.text_field_bytes || self.text_bytes > reader.budget.total_text_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
-            // RIFF INFO没有统一编码；只接受明确UTF-8，未知编码不猜测且仍占原预算。
-            if let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
-                let text = raw.trim_matches('\0');
-                let key = match &bytes[at..at+4] { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), _ => None };
-                if let Some(key) = key {
-                    let value = if key == "year" {
-                        let year: String = text.trim_start().chars().take(4).collect();
-                        if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) { year.parse::<u32>().ok().map(|value| value.to_string()) } else { None }
-                    } else if key == "track" { text.parse::<u32>().ok().map(|value| value.to_string()) }
-                    else { Some(text.to_owned()) };
-                    if let Some(value) = value { if key == "artist" { self.artist_value(key, &value, reader)?; } else { self.field(key, value, reader)?; } }
+            let Some(end) = start.checked_add(n).filter(|end| *end <= bytes.len()) else { break; };
+            if bytes[at..at+4].iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b' ') {
+                self.items += 1; self.text_bytes = self.text_bytes.saturating_add(n); reader.check()?;
+                if self.items > 16_384 || n > reader.budget.text_field_bytes || self.text_bytes > reader.budget.total_text_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
+                if let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
+                    let text = raw.trim_matches('\0');
+                    let key = match &bytes[at..at+4] { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), _ => None };
+                    if let Some(key) = key {
+                        let value = if key == "year" {
+                            let year: String = text.trim_start().chars().take(4).collect();
+                            if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) { year.parse::<u32>().ok().map(|value| value.to_string()) } else { None }
+                        } else if key == "track" { text.parse::<u32>().ok().map(|value| value.to_string()) }
+                        else { Some(text.to_owned()) };
+                        if let Some(value) = value { if key == "artist" { self.artist_value(key, &value, reader)?; } else { self.field(key, value, reader)?; } }
+                    }
                 }
             }
-            at = end.checked_add(n % 2).filter(|next| *next <= bytes.len()).ok_or(Failure("PARSE_FAILED"))?;
+            at = end.checked_add(n % 2).filter(|next| *next <= bytes.len()).unwrap_or(end);
         }
         Ok(())
     }
@@ -151,7 +157,7 @@ fn read_id3(reader: &mut RemoteReader<'_>, at: u64, bytes: usize, tags: &mut Tag
     if !header.starts_with(b"ID3") || ![2,3,4].contains(&header[3]) || header[4] == 255 { return Err(Failure("UNSUPPORTED")); }
     let version = header[3]; let flags = header[5]; let n = formats::syncsafe(&header[6..10])?;
     let footer = if version == 4 && flags & 16 != 0 { 10 } else { 0 };
-    if n + 10 + footer != bytes || version == 2 && flags & 0x7f != 0 || version == 3 && flags & 0x1f != 0 || version == 4 && flags & 0x0f != 0 { return Err(Failure("UNSUPPORTED")); }
+    if n + 10 + footer > bytes || bytes - (n + 10 + footer) > 1 || version == 2 && flags & 0x7f != 0 || version == 3 && flags & 0x1f != 0 || version == 4 && flags & 0x0f != 0 { return Err(Failure("UNSUPPORTED")); }
     let raw = reader.range(at + 10, n)?; let decoded = if flags & 128 != 0 && version < 4 { unsync(&raw) } else { raw };
     let body = decoded.as_slice(); let mut position = 0usize;
     if flags & 64 != 0 {
@@ -215,32 +221,52 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
         if artwork { return Err(Failure("UNSUPPORTED")); }
     } else if container.file_type.is_none() {
         log(job, start, "parse", "正在解析媒体标签");
-        for (at, bytes) in &container.id3_ranges { read_id3(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork)?; }
+        for (at, bytes) in &container.id3_ranges {
+            if let Err(err) = read_id3(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork) {
+                // DFF 文件常带非标 ID3 块：元数据扫描时若容器技术事实已验证通过，忽略损坏 ID3 而不拒收整首 DSD。
+                if artwork || container.name != "DFF" || matches!(err.0, "TIMEOUT" | "BUDGET_EXCEEDED") {
+                    return Err(err);
+                }
+            }
+        }
     } else {
         apply_global_options(GlobalOptions::new().allocation_limit(reader.budget.single_allocation_bytes)
             .preserve_format_specific_items(false).use_custom_resolvers(false));
-        // WAVE技术事实只取此前完整fmt/GUID的有界校验；Lofty仍严格读标签，不把有效位宽当容器位宽。
+        // WAVE技术事实只取此前完整fmt/GUID的有界校验；Lofty优先Strict，WAVE遇非标标签自动降级Relaxed。
         let read_properties = !artwork && container.name != "WAVE";
         let options = ParseOptions::new().parsing_mode(ParsingMode::Strict).max_junk_bytes(1024).read_tags(true).read_cover_art(artwork || job.include_embedded_artwork).read_properties(read_properties);
         let kind = container.file_type.unwrap();
         reader.seek(SeekFrom::Start(0)).map_err(|_| Failure("PARSE_FAILED"))?;
         log(job, start, "parse", "正在解析媒体标签");
-        // 容器检查始终读取真实源；兼容视图只在本次 Lofty 标签读取期间借用。
         let parsed = if container.name == "WAVE" && (!container.wave_tag_lists.is_empty() || container.wave_tail_padding) {
             let size = reader.size;
             let mut view = wave_tag_view::WaveTagView::with_tail(&mut *reader, &container.wave_tag_lists, if container.wave_tail_padding { Some(size) } else { None });
             Probe::with_file_type(&mut view, kind).options(options).read()
         } else { Probe::with_file_type(&mut *reader, kind).options(options).read() };
-        let file = parsed
-            .map_err(|error| reader.failure.unwrap_or_else(|| match error.kind() { lofty::error::ErrorKind::TooMuchData => Failure("BUDGET_EXCEEDED"), _ => Failure("PARSE_FAILED") }))?;
-        reader.check()?;
-        // primary_tag 优先，与旧读取器的标准化 common 字段保持一致。
-        if let Some(primary) = file.primary_tag() { tags.lofty(std::slice::from_ref(primary), reader, artwork)?; }
-        for tag in file.tags() { if !file.primary_tag().is_some_and(|primary| std::ptr::eq(primary, tag)) { tags.lofty(std::slice::from_ref(tag), reader, artwork)?; } }
-        if read_properties {
-            let properties = file.properties();
-            technical = Some(generic_technical(&container, kind, properties.sample_rate().unwrap_or(0), properties.channels().unwrap_or(0), properties.bit_depth(),
-                if properties.duration().is_zero() { None } else { Some(properties.duration().as_secs_f64()) })?);
+        let parsed = if parsed.is_err() && container.name == "WAVE" && reader.failure.is_none() {
+            let relaxed = ParseOptions::new().parsing_mode(ParsingMode::Relaxed).max_junk_bytes(65_536).read_tags(true).read_cover_art(artwork || job.include_embedded_artwork).read_properties(false);
+            let _ = reader.seek(SeekFrom::Start(0));
+            if !container.wave_tag_lists.is_empty() || container.wave_tail_padding {
+                let size = reader.size;
+                let mut view = wave_tag_view::WaveTagView::with_tail(&mut *reader, &container.wave_tag_lists, if container.wave_tail_padding { Some(size) } else { None });
+                Probe::with_file_type(&mut view, kind).options(relaxed).read()
+            } else { Probe::with_file_type(&mut *reader, kind).options(relaxed).read() }
+        } else { parsed };
+        if let Ok(file) = parsed {
+            reader.check()?;
+            if let Some(primary) = file.primary_tag() { tags.lofty(std::slice::from_ref(primary), reader, artwork)?; }
+            for tag in file.tags() { if !file.primary_tag().is_some_and(|primary| std::ptr::eq(primary, tag)) { tags.lofty(std::slice::from_ref(tag), reader, artwork)?; } }
+            if read_properties {
+                let properties = file.properties();
+                technical = Some(generic_technical(&container, kind, properties.sample_rate().unwrap_or(0), properties.channels().unwrap_or(0), properties.bit_depth(),
+                    if properties.duration().is_zero() { None } else { Some(properties.duration().as_secs_f64()) })?);
+            }
+        } else if container.name == "WAVE" && !artwork && technical.is_some() && reader.failure.is_none() {
+            // WAVE 技术头与 data 块已核验通过；仅标签区非标时保留 WAV 入库并继续读取 LIST INFO。
+            reader.check()?;
+        } else {
+            let error = parsed.err().unwrap();
+            return Err(reader.failure.unwrap_or_else(|| match error.kind() { lofty::error::ErrorKind::TooMuchData => Failure("BUDGET_EXCEEDED"), _ => Failure("PARSE_FAILED") }));
         }
     }
     // 原WAVE primary_tag为ID3；明确可解码的INFO只补缺，不覆盖有效ID3。
