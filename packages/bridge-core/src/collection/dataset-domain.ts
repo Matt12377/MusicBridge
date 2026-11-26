@@ -185,7 +185,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     concurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2 }) : undefined;
   const sourceProjection = sourceReads?.port;
   const pendingDispatches = new Set<Promise<unknown>>();
-  let artistInteractionQuietUntil = 0;
+  let artistInteractionQuietUntil = 0, catalogBackfillHolds = 0;
   // 仅实际持久DatasetIdentity安装设置作者；测试旧工厂的临时UUID不能取得新账本许可。
   if(options.collectionDatasetIdentity) collection.localCatalog.privateBindWorkbenchDataset(options.collectionDatasetIdentity);
   const scanSettings=options.collectionDatasetIdentity?collection.localCatalog.privateScanSettingsStore(options.collectionDatasetIdentity):undefined;
@@ -264,7 +264,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   artistBackfill = options.collectionDatasetIdentity && options.projection && !test ? createArtistMetadataBackfillCoordinator({
     collection, directory: options.artistSearchDirectory ?? null, assertCurrent: artistCurrent,
     // PREPARING 已结束本次 dispatch，客户端仍会重试；保留这段间隔，避免索引刚完成就被补读再次推进水位。
-    isBusy: () => mobileWarmPending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy(),
+    isBusy: () => catalogBackfillHolds > 0 || mobileWarmPending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy(),
     read: (candidate, signal) => localScan.privateReadArtistMetadata(candidate, signal),
     onState: state => logLibraryOperation('library', 'artists.metadata-backfill', state.phase === 'needs-attention' ? 'error' : 'complete',
       { code: state.phase.toUpperCase().replaceAll('-', '_'), count: state.succeeded, total: state.succeeded + state.failed + state.pending }),
@@ -317,6 +317,18 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   }
   const mobileOwner = createMobileOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     localAlbums: albumRuntime.localAlbums, isPlaybackBusy: albumRuntime.isPlaybackBusy, dsdToPcmAvailable:()=>mobilePreparedCache?.qualified === true,
+    withCatalogRead: async action => {
+      // 补读共享Reader但不在scan runs中；先等它真实退出，再等扫描quiet并捕获目录快照。
+      catalogBackfillHolds++;
+      try { await artistBackfill?.suspend(); assertOpen(); return await localScan.privateWithForegroundRead(action); }
+      finally {
+        catalogBackfillHolds--;
+        if (!catalogBackfillHolds) {
+          artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
+          if (!closing && !workbenchLife.signal.aborted) artistBackfill?.resume();
+        }
+      }
+    },
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '移动 Owner 尚未 commitBoot。'); } });
   const dispatchMobileOwner: typeof mobileOwner.dispatch = async request => {
     if ((mobileWarmPending || mobileWarmFailed) && (request.kind === 'catalog' || request.kind === 'catalog-selected')
@@ -1039,8 +1051,11 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
           if(!lyricsRuntime)throw new DatasetWorkbenchWireError('NOT_READY');
           await lyricsRuntime.joinOriginalWrite(commandId);
         }
-        assertWorkbench();const root=collection.localCatalog.root(rootId);
-        localScan.start({commandId:randomUUID(),libraryRootId:root.id,expectedRootRevision:root.revision});
+        // 正常watch失效可取消旧目录读，但不能把它尚未finally归还的hold误报为监听fatal。
+        await localScan.privateAfterForeground(()=>{
+          assertWorkbench();const root=collection.localCatalog.root(rootId);
+          localScan.start({commandId:randomUUID(),libraryRootId:root.id,expectedRootRevision:root.revision});
+        });
       },
     });
   }

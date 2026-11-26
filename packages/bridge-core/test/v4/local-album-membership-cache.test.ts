@@ -6,6 +6,8 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import * as dto from '@music-bridge/contracts'
 import { createCollectionRepository } from '../../src/collection/repository.js'
 import { sourceWritesProjectionForDatabase } from '../../src/collection/local-catalog-store.js'
@@ -129,6 +131,48 @@ for (const role of [undefined, 'catalog', 'artist', 'album'] as const) {
     assert.deepEqual(await f.page(), await f.cold())
   })
 }
+
+test('成员摘要缓存：同点纯校验不遍历复制全部已核成员，Root/Source首末屏障仍逐scope执行', async t => {
+  if (process.env.MB_TEST_MEMBERSHIP_ITERATION_CHILD !== '1') {
+    // 计数器限合成子进程，避免临时Map观测影响其他测试的可信Source作者身份。
+    const env: NodeJS.ProcessEnv = { ...process.env, MB_TEST_MEMBERSHIP_ITERATION_CHILD: '1' }
+    delete env.NODE_TEST_CONTEXT // 子runner必须独立报告退出码，不能继承父runner的二进制事件通道。
+    const loaders: string[] = []
+    for (let index = 0; index < process.execArgv.length; index++) {
+      const arg = process.execArgv[index]!
+      if (!/^(?:--import|--(?:experimental-)?loader|--require|-r)(?:=|$)/u.test(arg)) continue
+      loaders.push(arg)
+      if (!arg.includes('=')) loaders.push(process.execArgv[++index]!)
+    }
+    const child = spawnSync(process.execPath, [...loaders, '--test', '--test-reporter=tap', '--test-name-pattern=同点纯校验不遍历复制全部已核成员', fileURLToPath(import.meta.url)], {
+      env, encoding: 'utf8', timeout: 30_000, maxBuffer: 2 * 1024 * 1024,
+    })
+    assert.ifError(child.error)
+    assert.equal(child.status, 0, child.stdout.split('\n').filter(line => /^(?:not ok|\s+(?:error|expected|actual|code):)/u.test(line)).join('\n') + child.stderr)
+    assert.match(child.stdout, /^# pass 1$/mu)
+    assert.match(child.stdout, /MB_MEMBERSHIP_ITERATION_PROBE_OK/u)
+    return
+  }
+  const f = await fixture(t, 'catalog'), source = t.mock.method(f.repository.sources, 'root')
+  f.readAll()
+  const before = source.mock.callCount(), iterate = Map.prototype[Symbol.iterator]
+  let retainedEntriesVisited = 0
+  const observed = t.mock.method(Map.prototype, Symbol.iterator, function (this: Map<unknown, unknown>) {
+    const iterator = iterate.call(this), next = iterator.next.bind(iterator)
+    iterator.next = () => {
+      const result = next(), value = result.done ? undefined : result.value[1]
+      if (value && typeof value === 'object' && ['value', 'authority', 'rootId', 'sourceRootId', 'rootRevision', 'directory', 'encoded', 'estimated'].every(key => Object.hasOwn(value, key))) retainedEntriesVisited++
+      return result
+    }
+    return iterator
+  })
+  try {
+    for (let scope = 0; scope < 3; scope++) assert.deepEqual(f.readAll(), f.initial.items.map(album => f.states.get(album.id)))
+  } finally { observed.mock.restore() }
+  assert.equal(retainedEntriesVisited, 0, 'SQL作业及每个等待者反复校验相同水位时，不应每25ms重新复制整个成员Map')
+  assert.equal(source.mock.callCount() - before, 12, '两个根在三个scope中仍分别首末实读，不得把摘要当来源许可')
+  console.log('MB_MEMBERSHIP_ITERATION_PROBE_OK')
+})
 
 test('成员摘要缓存：catalog真实连续3×16新曲只冷核同目录，未动根/目录热，卡片counts修订均等于独立冷全量', async t => {
   const f = await fixture(t, 'catalog'), observed = observeDetails(t, f), affected = f.album(0, 0), stable = f.album(1, 2)

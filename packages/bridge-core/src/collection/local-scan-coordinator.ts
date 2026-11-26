@@ -181,9 +181,46 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
   let cueBulkReader:ReturnType<typeof createCueSidecarBulkReader>|undefined;
   const runs=new Map<string,Running>();let closing=false,fatal:ScanFatal|undefined,closed:Promise<void>|undefined;
   let recoveryEnabled=false,recoveryTimer:ReturnType<typeof setTimeout>|undefined,recoveryActive:Promise<void>|undefined,mediaYielding=0;
+  let foregroundReads=0,foregroundQuietUntil=0,foregroundReady:Promise<void>|undefined;
+  const controlFlights=new Set<Promise<unknown>>();
+  const foregroundWaiters=new Set<()=>void>();
+  function releaseForegroundWaiters():void {for(const resolve of foregroundWaiters)resolve();foregroundWaiters.clear();}
+  const foregroundBlocked=()=>foregroundReads>0 || performance.now()<foregroundQuietUntil;
   const relocationPrepared = new WeakMap<object, { request: RelocationScanReadRequest; reads: readonly RelocationPreparedScanRead[]; consumed: boolean }>();
   function assertCurrent():void {if(fatal) throw fatal;options.assertCurrent();}
   function assertEntry():void {assertCurrent();options.assertReady?.();if(closing) throw new Error('扫描owner已关闭新入口。');}
+  function assertWritable():void {
+    assertEntry();if(foregroundReads)throw new Error('扫描正在让路前台目录读取，请稍后重试。');
+    foregroundQuietUntil=0;foregroundReady=undefined;
+  }
+  function control<T>(operation:()=>Promise<T>):Promise<T> {
+    assertWritable();let resolve!:(value:T|PromiseLike<T>)=>void,reject!:(error:unknown)=>void;
+    const flight=new Promise<T>((yes,no)=>{resolve=yes;reject=no;});controlFlights.add(flight);
+    // 登记先于原入口同步校验；不把参数捕获推迟到新的microtask。
+    try {operation().then(resolve,reject);}catch(error){reject(error);}
+    return flight.finally(()=>{controlFlights.delete(flight);});
+  }
+  /** 先收口旧扫描/控制动作，再捕获目录修订；hold只调度，不授予来源或跳过任何首末校验。 */
+  async function privateWithForegroundRead<T>(action:()=>Promise<T>):Promise<T> {
+    assertEntry();if(!foregroundBlocked())foregroundReady=undefined;
+    foregroundReads++;
+    const ready=foregroundReady ??= (async()=>{
+      await Promise.all([...controlFlights]);assertEntry();
+      await recoveryActive;assertEntry();
+      for(const jobId of [...runs.keys()]) {
+        await quiet(jobId);assertEntry();const job=scoped(jobId);
+        if(job.phase==='running')store.privatePause({commandId:randomUUID(),jobId,expectedRevision:job.jobRevision,cause:'media-busy'});
+      }
+      assertEntry();
+    })();
+    try {await ready;assertEntry();return await action();}
+    catch(error){if(foregroundReady===ready)foregroundReady=undefined;throw error;}
+    finally {foregroundReads--;if(!foregroundReads){foregroundQuietUntil=performance.now()+5000;releaseForegroundWaiters();}}
+  }
+  async function privateAfterForeground<T>(action:()=>T):Promise<T> {
+    assertEntry();while(foregroundReads){await new Promise<void>(resolve=>foregroundWaiters.add(resolve));assertEntry();}
+    return action();
+  }
   async function stage<T>(action:string,jobId:string,signal:AbortSignal|undefined,operation:()=>Promise<T>):Promise<T> {
     const started=performance.now();logLibraryOperation('scan',action,'start',{id:jobId});
     try {const value=await operation();logLibraryOperation('scan',action,'complete',{id:jobId,elapsedMs:performance.now()-started});return value;}
@@ -704,7 +741,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     } finally {try{await cueWindow?.close();}finally{await walk?.close();}}
   }
   function launch(job:ScanJobRecord,newJob=false):void {
-    if(runs.has(job.jobId) || job.phase !== 'running') return;
+    if(foregroundBlocked() || runs.has(job.jobId) || job.phase !== 'running') return;
     let frozen = options.settings?.frozen(options.identity!, job.jobId) ?? frozenSettings.get(job.jobId);
     if (!frozen) {
       const settings = options.settings?.read(options.identity!) ?? LOCAL_SCAN_DEFAULT_SETTINGS;
@@ -733,7 +770,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     const run=runs.get(jobId);run?.controller.abort(new ScanYield('control'));if(run) await run.done;if(fatal) throw fatal;
   }
   async function recoverAvailable():Promise<void> {
-    if(closing || fatal || mediaYielding || typeof store.privateAutomaticResumePage !== 'function')return;
+    if(closing || fatal || mediaYielding || foregroundBlocked() || typeof store.privateAutomaticResumePage !== 'function')return;
     assertEntry();const started=performance.now();let resumed=0;
     logLibraryOperation('scan','scan.recovery','start',{});
     try {
@@ -741,7 +778,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       do {
         const page=store.privateAutomaticResumePage(options.datasetId,after,200);after=page.nextRow;
         for(const captured of page.items) {
-          if(closing || fatal || mediaYielding)return;
+          if(closing || fatal || mediaYielding || foregroundBlocked())return;
           if(runs.has(captured.jobId) || controlledJobs.has(captured.jobId) || controlledLibraries.has(captured.libraryRootId))continue;
           try {
             // 前台忙时保留原暂停状态，不每5秒重写resume→pause或读Source目录。
@@ -750,7 +787,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
             if(!options.repository.localCatalog.privateLibraryManagementRootAvailable(captured.libraryRootId)
               || await sourceRootAvailability(root)!=='ONLINE')continue;
             // 异步检查期间收到手动 pause/cancel 或根修订变化时，不能用旧捕获重新启动。
-            assertEntry();if(closing || mediaYielding || runs.has(captured.jobId) || controlledJobs.has(captured.jobId) || controlledLibraries.has(captured.libraryRootId))continue;
+            assertEntry();if(closing || mediaYielding || foregroundBlocked() || runs.has(captured.jobId) || controlledJobs.has(captured.jobId) || controlledLibraries.has(captured.libraryRootId))continue;
             const current=scoped(captured.jobId);authority(current);
             if(current.jobRevision!==captured.jobRevision || !['pending','running','paused'].includes(current.phase))continue;
             const running=current.phase==='running' ? current:store.resume({commandId:randomUUID(),jobId:current.jobId,expectedRevision:current.jobRevision});
@@ -788,32 +825,33 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       try { return await read(scoped(current.jobId), candidate.relative, candidate.signature, signal, libraryCurrent); }
       catch (error) { if (error instanceof ScanYield) throw new ArtistMetadataBackfillDeferred(); throw error; }
     },
-    start(request:LocalScanStartRequest):ScanJobRecord {assertEntry();const result=store.start({...request,datasetId:options.datasetId,parserVersion:cueInputMetadataEnabled ? CUE_INPUT_SCAN_VERSION : PARSER});
+    privateWithForegroundRead, privateAfterForeground,
+    start(request:LocalScanStartRequest):ScanJobRecord {assertWritable();const result=store.start({...request,datasetId:options.datasetId,parserVersion:cueInputMetadataEnabled ? CUE_INPUT_SCAN_VERSION : PARSER});
       // public原start回执固定pending；仅首次明确创建启动，不把UNKNOWN同body重试当自动恢复。
       if(result.created) {const running=store.resume({commandId:randomUUID(),jobId:result.job.jobId,expectedRevision:result.job.jobRevision});launch(running,true);}return result.job;},
-    async pause(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.pause(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);const result=store.pause(request);logLibraryOperation('scan','scan.job','paused',{id:request.jobId,code:'MANUAL_PAUSE'});return result;}finally{controlledJobs.delete(request.jobId);}},
-    async cancel(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.cancel(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);const result=store.cancel(request);logLibraryOperation('scan','scan.job','cancelled',{id:request.jobId});return result;}finally{controlledJobs.delete(request.jobId);}},
-    resume(request:LocalScanTransitionRequest):ScanJobRecord {assertEntry();scoped(request.jobId);const old=store.receipt(request.commandId),result=store.resume(request);if(!old) launch(result);return result;},
+    async pause(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {return control(async()=>{assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.pause(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();const result=store.pause(request);logLibraryOperation('scan','scan.job','paused',{id:request.jobId,code:'MANUAL_PAUSE'});return result;}finally{controlledJobs.delete(request.jobId);}});},
+    async cancel(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {return control(async()=>{assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.cancel(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();const result=store.cancel(request);logLibraryOperation('scan','scan.job','cancelled',{id:request.jobId});return result;}finally{controlledJobs.delete(request.jobId);}});},
+    resume(request:LocalScanTransitionRequest):ScanJobRecord {assertWritable();scoped(request.jobId);const old=store.receipt(request.commandId),result=store.resume(request);if(!old) launch(result);return result;},
     get(jobId:string):ScanJobRecord {assertEntry();return scoped(jobId);},
     page(page:{offset:number;limit:number}) {assertEntry();return store.page(options.datasetId,page);},
     receipt(commandId:string) {assertEntry();const receipt=store.receipt(commandId);if(receipt && receipt.result.datasetId !== options.datasetId) throw new Error('扫描回执不属于当前dataset。');return receipt;},
-    async prepareBatch(request:{commandId:string;jobId:string;batch:ScanPreparedBatch}) {assertEntry();scoped(request.jobId);controlledJobs.add(request.jobId);try{await quiet(request.jobId);
+    async prepareBatch(request:{commandId:string;jobId:string;batch:ScanPreparedBatch}) {return control(async()=>{assertEntry();scoped(request.jobId);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();
       // 第一张CUE-aware checkpoint只由生产Walk捕获/提交；可信IPC也不能给旧cursor换解释。
-      if(request.batch.kind === 'cue-sidecars-v1' && !store.privateCueAwareCheckpoint(request.jobId)) throw new Error('CUE阶段尚无实际持久checkpoint/receipt来源。');if(!await revalidate(scoped(request.jobId),request.batch)) throw new Error('扫描准备事实已改变。');return store.privatePrepareBatch(request);}finally{controlledJobs.delete(request.jobId);}},
-    async commitBatch(request:{commandId:string;jobId:string;batchId:string;expectedRevision:string}) {assertEntry();scoped(request.jobId);controlledJobs.add(request.jobId);try{await quiet(request.jobId);const batch=store.privatePreparedBatches(request.jobId).find(b=>b.batchId === request.batchId);
-      if(!store.receipt(request.commandId) && (!batch || !await revalidate(scoped(request.jobId),batch))) throw new Error('扫描提交事实已改变。');return await commitFenced(request);}finally{controlledJobs.delete(request.jobId);}},
+      if(request.batch.kind === 'cue-sidecars-v1' && !store.privateCueAwareCheckpoint(request.jobId)) throw new Error('CUE阶段尚无实际持久checkpoint/receipt来源。');if(!await revalidate(scoped(request.jobId),request.batch)) throw new Error('扫描准备事实已改变。');assertEntry();return store.privatePrepareBatch(request);}finally{controlledJobs.delete(request.jobId);}});},
+    async commitBatch(request:{commandId:string;jobId:string;batchId:string;expectedRevision:string}) {return control(async()=>{assertEntry();scoped(request.jobId);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();const batch=store.privatePreparedBatches(request.jobId).find(b=>b.batchId === request.batchId);
+      if(!store.receipt(request.commandId) && (!batch || !await revalidate(scoped(request.jobId),batch))) throw new Error('扫描提交事实已改变。');return await commitFenced(request);}finally{controlledJobs.delete(request.jobId);}});},
     async yieldForMedia():Promise<void> {assertEntry();mediaYielding++;try{for(const jobId of [...runs.keys()]) {await quiet(jobId);const job=scoped(jobId);if(job.phase === 'running') store.privatePause({commandId:randomUUID(),jobId,expectedRevision:job.jobRevision,cause:'media-busy'});}}finally{mediaYielding--;}},
     /** commitBoot 后才打开恢复循环；查询已有目录事实不依赖这条后台扫描完成。 */
     privateStartRecovery():void {assertEntry();if(recoveryEnabled)return;recoveryEnabled=true;scheduleRecovery(0);},
     privateRecoverAvailable:recoverAvailable,
-    close():Promise<void> {if(closed) return closed;closing=true;recoveryEnabled=false;clearTimeout(recoveryTimer);readerTurn.close();cueReaderTurn.close();cueBulkTurn.close();closed=(async()=>{for(const run of runs.values()) run.controller.abort(new ScanYield('control'));await recoveryActive;await Promise.all([...runs.values()].map(r=>r.done));await Promise.all([reader.close(),cueReader.close(),cueBulkReader?.close()]);if(fatal) throw fatal;})();return closed;},
-    async retryCompletedSnapshot(jobId: string): Promise<void> {
+    close():Promise<void> {if(closed) return closed;closing=true;releaseForegroundWaiters();recoveryEnabled=false;clearTimeout(recoveryTimer);readerTurn.close();cueReaderTurn.close();cueBulkTurn.close();closed=(async()=>{for(const run of runs.values()) run.controller.abort(new ScanYield('control'));await recoveryActive;await Promise.all([...runs.values()].map(r=>r.done));await Promise.allSettled([...controlFlights]);await Promise.all([reader.close(),cueReader.close(),cueBulkReader?.close()]);if(fatal) throw fatal;})();return closed;},
+    async retryCompletedSnapshot(jobId: string): Promise<void> {return control(async()=>{
       assertEntry(); const job = scoped(jobId); authority(job);
       if (job.phase !== 'completed' || runs.has(jobId) || !options.onCompleted) throw new Error('只有资源已关闭的完成扫描可独立重试快照。');
       // 原completed job/frozen/文件批均不改变，不launch、resume或调用Reader。
       await options.onCompleted(job, { retry: true }); assertEntry();
-    },
-    async privateQuiesceLibrary(libraryId:string,context:{signal?:AbortSignal;deadlineAtMs?:number}={}):Promise<void>{
+    });},
+    async privateQuiesceLibrary(libraryId:string,context:{signal?:AbortSignal;deadlineAtMs?:number}={}):Promise<void>{return control(async()=>{
       const accepting=()=>{assertEntry();if(context.signal?.aborted||context.deadlineAtMs!==undefined&&performance.now()>=context.deadlineAtMs)throw new Error('原本库扫描join尚未在同Owner期限内确认。');};
       accepting();const original=options.repository.localCatalog.root(libraryId);
       if(original.role!=='library')throw new Error('仅原library可以停止本库扫描。');
@@ -827,7 +865,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
           if(!['completed','cancelled','failed'].includes(current.phase))store.cancel({commandId:randomUUID(),jobId:current.jobId,expectedRevision:current.jobRevision});}
         offset+=page.items.length;if(!page.hasMore)break;}
       accepting();}finally{controlledLibraries.delete(libraryId);}
-    },
+    });},
     privateFrozenSettings(jobId: string) { assertCurrent(); const value = frozenSettings.get(jobId) ?? options.settings?.frozen(options.identity!, jobId); return value ? { ...value } : null; },
     privateReaderTurn: () => readerTurn.inspect(),
     privateWait(jobId:string):Promise<void> {return runs.get(jobId)?.done ?? Promise.resolve();},

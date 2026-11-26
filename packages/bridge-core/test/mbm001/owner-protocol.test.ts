@@ -35,3 +35,47 @@ test('私有密文二进制拒绝Shared、子类及隐藏getter，不伪称完�
   assert.equal(isMobileOwnerPrivateRequest(request(hidden)), false); assert.equal(reads, 0);
   assert.equal(isMobileOwnerPrivateRequest({ ...request(new Uint8Array([1])), request: { datasetId: randomUUID(), expectedRevision: 0, commitId: randomUUID(), sealed: new Uint8Array([1]) } }), false);
 });
+
+test('大封面字节只核原生索引数量，不逐字节重新解析数字属性名', () => {
+  const datasetId = randomUUID(), artworkId = 'aw:synthetic:1';
+  const request = { kind: 'artwork' as const, datasetId, request: { serverId: randomUUID(), artworkId } };
+  const data = new Uint8Array(64 * 1024).fill(1);
+  const snapshot = { datasetId, ownerEpoch: randomUUID(), libraryRevision: 'mr:synthetic', artworkId,
+    selectionRevision: '1', contentType: 'image/jpeg', bytes: data };
+  const ownKeys = Reflect.ownKeys;
+  let visitedIndices = 0;
+  // 同步、仅拦截这一份合成字节的键数组，finally还原；不改变被检字节或生产入口。
+  Reflect.ownKeys = value => {
+    const keys = ownKeys(value);
+    if (value !== data) return keys;
+    return new Proxy(keys, { get(target, key, receiver) {
+      if (typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/u.test(key)) visitedIndices++;
+      return Reflect.get(target, key, receiver);
+    } });
+  };
+  try { assert.equal(isMobileOwnerPrivateResult(snapshot, request), true); }
+  finally { Reflect.ownKeys = ownKeys; }
+  assert.equal(visitedIndices, 0, '原生Uint8Array已有连续、不可删除的索引，不应每个字节再跑正则与Number转换');
+});
+
+test('原生字节护栏拒绝伪造原型、额外字符串或Symbol属性及分离缓冲', () => {
+  const datasetId = randomUUID();
+  const request = (sealed: unknown) => ({ kind: 'save', datasetId, request: { datasetId, expectedRevision: 0, commitId: randomUUID(), sealed } });
+  for (const data of [new Uint8Array([1]), new Uint8Array(64 * 1024)]) {
+    assert.equal(isMobileOwnerPrivateRequest(request(data)), true);
+  }
+  for (const forged of [new Int8Array([-1]), new Uint8ClampedArray([1]), new Uint16Array([257]), new Float64Array([1])]) {
+    Object.setPrototypeOf(forged, Uint8Array.prototype);
+    assert.equal(isMobileOwnerPrivateRequest(request(forged)), false, '原型不是原生字节类型证明');
+  }
+  let reads = 0;
+  for (const key of ['extra', '01', Symbol('synthetic')]) {
+    const extra = new Uint8Array([1, 2, 3]);
+    Object.defineProperty(extra, key, { get() { reads++; return 1; }, enumerable: false });
+    assert.equal(isMobileOwnerPrivateRequest(request(extra)), false);
+  }
+  assert.equal(reads, 0);
+  const detached = new Uint8Array([1, 2, 3]);
+  structuredClone(detached, { transfer: [detached.buffer] });
+  assert.equal(isMobileOwnerPrivateRequest(request(detached)), false);
+});

@@ -302,6 +302,28 @@ const triggers = Object.keys(tables).map(name => `CREATE TRIGGER ${name}_no_dele
 for (const name of ['local_catalog_observations', 'local_catalog_ledger']) triggers.push(`CREATE TRIGGER ${name}_no_update BEFORE UPDATE ON ${name} BEGIN SELECT RAISE(ABORT,'本地目录历史不可改写'); END`);
 export const localCatalogMigration = [...Object.values(tables), ...indexes, ...triggers, 'PRAGMA user_version=31'].join(';\n') + ';';
 
+// 派生查询索引不改变schema34数据合同；旧只读连接缺席时仍执行原完整审计。
+// 32MiB观察memo耗尽后的原EXISTS必须能按观察ID与ledger开区间点查，不能逐观察重扫全部历史。
+const observationLedgerIndexName = 'local_catalog_ledger_observation';
+const observationLedgerIndex = "CREATE INDEX local_catalog_ledger_observation ON local_catalog_ledger(CAST(json_extract(result,'$.id') AS TEXT)) WHERE operation='observe-metadata'";
+// o.id为固定schema的TEXT；显式给JSON标量同一TEXT亲和性才可使用表达式键。
+// 原等值谓词仍保留，ledger开区间、观察顺序与201上限均不变。
+export const localCatalogObservationHistoryQuery = "SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND EXISTS(SELECT 1 FROM local_catalog_ledger l WHERE l.operation='observe-metadata' AND json_extract(l.result,'$.id')=o.id AND CAST(json_extract(l.result,'$.id') AS TEXT)=o.id AND l.rowid<? AND l.rowid>?) ORDER BY o.rowid LIMIT 201";
+function verifyOptionalObservationLedgerIndex(db: DatabaseSync): boolean {
+  const rows = db.prepare('SELECT type,sql FROM sqlite_master WHERE name=? COLLATE NOCASE').all(observationLedgerIndexName);
+  if (!rows.length) return false;
+  if (rows.length !== 1 || rows[0]!.type !== 'index' || rows[0]!.sql !== observationLedgerIndex) return corrupt();
+  return true;
+}
+/** 只供原Owner启动写事务；verifier/readonly Actor绝不调用DDL，错误同名定义不自动修理。 */
+export function ensureLocalCatalogQueryIndexes(db: DatabaseSync): boolean {
+  if (!db.isTransaction) return corrupt();
+  if (verifyOptionalObservationLedgerIndex(db)) return false;
+  db.exec(observationLedgerIndex);
+  if (!verifyOptionalObservationLedgerIndex(db)) return corrupt();
+  return true;
+}
+
 interface Command { commandId: string }
 export interface RegisterLibraryRoot extends Command { sourceRootId: string; role: dto.LibraryRootRole }
 export interface RelinkLibraryRoot extends RegisterLibraryRoot { rootId: string; expectedRevision: string }
@@ -616,6 +638,7 @@ export function verifyLocalCatalogDatabase(db: DatabaseSync, assertReadActive?: 
     const name = sql.split(' ')[type === 'index' && sql.startsWith('CREATE UNIQUE') ? 3 : 2]!;
     if (prepare('SELECT sql FROM sqlite_master WHERE type=? AND name=?').get(type, name)?.sql !== sql) return corrupt();
   }
+  verifyOptionalObservationLedgerIndex(db);
   let bytes = 0;
   const counts = new Map<Table, number>();
   for (const table of Object.keys(tables) as Table[]) {
@@ -1043,7 +1066,7 @@ function libraryManagementObservationRows(db:DatabaseSync,history:LibraryManagem
 function libraryManagementMetadataAt(db:DatabaseSync,trackId:string,latest:ReadonlyMap<string,dto.LocalCatalogResult>,source:SourceWritesProjection,sequence:number,history:LibraryManagementObservationHistory):dto.LocalMetadataView {
   const anchor=source.fullRaw.get(trackId),raw:dto.LocalMetadata={...anchor?.fields};
   const rows=libraryManagementObservationRows(db,history,trackId,anchor?.ledgerOrdinal??0,sequence)
-    ?? db.prepare("SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND EXISTS(SELECT 1 FROM local_catalog_ledger l WHERE l.operation='observe-metadata' AND json_extract(l.result,'$.id')=o.id AND l.rowid<? AND l.rowid>?) ORDER BY o.rowid LIMIT 201").all(trackId,sequence,anchor?.ledgerOrdinal??0);
+    ?? db.prepare(localCatalogObservationHistoryQuery).all(trackId,sequence,anchor?.ledgerOrdinal??0);
   if(rows.length>200)return corrupt();for(const row of rows)Object.assign(raw,parse(row.data,dto.isLocalMetadataObservation).fields);
   const override=latest.get(`local_catalog_overrides:${trackId}`)??null;if(override!==null&&!dto.isLocalMetadataOverride(override))return corrupt();
   return {raw,override,effective:dto.mergeLocalMetadata(raw,override?.fields)};

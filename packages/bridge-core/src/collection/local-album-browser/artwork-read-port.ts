@@ -113,6 +113,8 @@ export function createLocalAlbumArtworkReader(options: {
     // 原membership只取audio/catalog事实，不含CUE字段；原已核写集仍覆盖每个audio item及侧车/引用直属目录。
     // 因而CUE也只剔脏目录，无需复用SQL的派生分组闭包；缺链绝不把后缀当完整证明。
     if (!delta) return current
+    // 原连续物理证明无脏目录才共享成员容器；同步scope不可重入，失败仍整缓存丢弃，授权首末实读不变。
+    if (delta.directories.length === 0) return { ...previous, frame }
     const dirty = new Map<string, { sourceRootId: string; rootRevision: string; directories: Set<string> }>()
     for (const item of delta.directories) {
       const old = dirty.get(item.rootId)

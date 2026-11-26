@@ -27,10 +27,12 @@ const byteLength = Object.getOwnPropertyDescriptor(typedArray, 'byteLength')!.ge
 const byteBuffer = Object.getOwnPropertyDescriptor(typedArray, 'buffer')!.get!;
 function bytes(value: unknown, maximum: number): value is Uint8Array {
   try {
-    if (!(value instanceof Uint8Array) || Object.getPrototypeOf(value) !== Uint8Array.prototype) return false;
+    if (!types.isUint8Array(value) || Object.getPrototypeOf(value) !== Uint8Array.prototype) return false;
     const length = byteLength.call(value) as number;
+    // 原生Uint8Array恰有length个连续且不可删除的索引；多出的任意字符串或Symbol都会增加键数。
+    // 核数量即可保留闭集拒绝，不必在跨线程每一跳为封面每个字节重新跑正则和Number转换。
     return length > 0 && length <= maximum && !(byteBuffer.call(value) instanceof SharedArrayBuffer)
-      && Reflect.ownKeys(value).every(key => typeof key === 'string' && /^(?:0|[1-9][0-9]*)$/u.test(key) && Number(key) < length);
+      && Reflect.ownKeys(value).length === length;
   } catch { return false; }
 }
 function sealedBytes(value: unknown): value is Uint8Array {
