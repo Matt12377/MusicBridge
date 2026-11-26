@@ -366,6 +366,8 @@ test('Preload exposes only sanitized business methods', async () => {
     'getLocalLibraryMetadata',
 
     'setAppearanceTheme',
+    'getLoginItemSettings',
+    'setLoginItemSettings',
     'getCollectionReadonlySettings',
     'setCollectionReadonlyEnabled',
     'refreshCollection',
@@ -626,6 +628,7 @@ test('Preload exposes only sanitized business methods', async () => {
     'stop',
     'next',
     'previous',
+    'setPlaybackMode',
     'editPlaybackQueue',
     'playQueueEntry',
     'queueLocalEdition',

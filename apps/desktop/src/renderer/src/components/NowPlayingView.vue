@@ -31,6 +31,8 @@ const emit = defineEmits<{
   previous: []
   'toggle-playback': []
   next: []
+  'toggle-shuffle': []
+  'cycle-repeat': []
   'toggle-like': []
   seek: [positionMs: number, settle: (positionMs?: number) => void]
   'select-lyrics-match': [matchSessionId: string, candidateId: string]
@@ -172,6 +174,14 @@ const actualQualityDetail = computed(() => {
           </div>
           <div v-if="qualityDetailsOpen || props.playbackSource === 'local_file'" class="artist-line now-playing-quality-details" aria-label="音质证据详情"><p>{{ evidenceDetails.file }}</p><p>{{ evidenceDetails.provider }}</p><p>{{ evidenceDetails.output }}</p><p>{{ evidenceDetails.evidence }}</p></div>
           <div class="transport-controls" aria-label="歌曲切换控制">
+            <button
+              type="button"
+              class="transport-button transport-button-secondary transport-mode-button"
+              :class="{ 'is-active': props.playbackState?.shuffle === true }"
+              :aria-pressed="props.playbackState?.shuffle === true"
+              :aria-label="props.playbackState?.shuffle ? '关闭随机播放' : '开启随机播放'"
+              @click="emit('toggle-shuffle')"
+            ><svg width="18" height="18" viewBox="0 0 44 44" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11h5c9 0 14 22 23 22h6m-6-6 6 6-6 6M5 33h5c3 0 6-4 8-8m8-9c3-4 4-5 7-5h6m-6-6 6 6-6 6" /></g></svg></button>
             <button type="button" class="transport-button transport-button-secondary" :disabled="!props.playbackState?.canPrevious" aria-label="上一首" @click="emit('previous')"><SidebarIcon name="previous" :size="21" /></button>
             <button
               type="button"
@@ -182,6 +192,14 @@ const actualQualityDetail = computed(() => {
               @click="emit('toggle-playback')"
             ><SidebarIcon :name="props.playbackState?.state === 'playing' || props.playbackState?.state === 'pausing' ? 'pause' : 'play'" :size="24" /></button>
             <button type="button" class="transport-button transport-button-secondary" :disabled="!props.playbackState?.canNext" aria-label="下一首" @click="emit('next')"><SidebarIcon name="next" :size="21" /></button>
+            <button
+              type="button"
+              class="transport-button transport-button-secondary transport-mode-button"
+              :class="{ 'is-active': props.playbackState?.repeatMode === 'all' || props.playbackState?.repeatMode === 'one' }"
+              :aria-pressed="props.playbackState?.repeatMode === 'all' || props.playbackState?.repeatMode === 'one'"
+              :aria-label="props.playbackState?.repeatMode === 'one' ? '单曲循环' : props.playbackState?.repeatMode === 'all' ? '列表循环' : '关闭循环'"
+              @click="emit('cycle-repeat')"
+            ><svg width="18" height="18" viewBox="0 0 44 44" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 27v-9a6 6 0 0 1 6-6h21m-6-6 6 6-6 6M35 17v9a6 6 0 0 1-6 6H8m6-6-6 6 6 6" /></g></svg><span v-if="props.playbackState?.repeatMode === 'one'" class="transport-repeat-one" aria-hidden="true">1</span></button>
           </div>
           <p v-if="contextStatus" class="artist-line" role="status">{{ contextStatus }}</p>
         </div>
@@ -222,4 +240,7 @@ const actualQualityDetail = computed(() => {
 /* 证据分层紧凑排布，避免段落默认外边距把播放控制挤出窗口。 */
 .now-playing-quality-details { display: grid; gap: 4px; margin-bottom: 12px; }
 .now-playing-quality-details p { margin: 0; }
+.transport-mode-button { position: relative; opacity: .68; }
+.transport-mode-button.is-active { opacity: 1; color: var(--mb-accent); }
+.transport-repeat-one { position: absolute; top: 6px; right: 6px; font-size: 9px; font-weight: 800; line-height: 1; }
 </style>

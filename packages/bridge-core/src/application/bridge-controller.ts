@@ -467,6 +467,8 @@ export class BridgeController {
   private readonly localGuardContext = new AsyncLocalStorage<LocalGuardTrace>();
   private queue: QueueItem[] = [];
   private queueIndex = -1;
+  private shuffleEnabled = false;
+  private repeatMode: import('@music-bridge/contracts').PlaybackRepeatMode = 'none';
   private playbackState: PlaybackState = 'idle';
   private lastPlaybackError: string | undefined;
   private lastPlaybackIssue: PlaybackIssue | undefined;
@@ -578,8 +580,8 @@ export class BridgeController {
           return;
         }
 
-        const nextIndex = this.queueIndex + 1;
-        if (nextIndex >= this.queue.length) {
+        const nextIndex = this.resolveNextQueueIndex(false);
+        if (nextIndex === null) {
           this.playbackState = 'idle';
           this.lastPlaybackError = undefined;
           this.lastPlaybackIssue = undefined;
@@ -699,8 +701,14 @@ export class BridgeController {
       ...(this.lastPlaybackError ? { lastError: this.lastPlaybackError } : {}),
       ...(this.lastPlaybackIssue ? { lastIssue: { ...this.lastPlaybackIssue } } : {}),
       ...(this.qualityNotice ? { qualityNotice: { ...this.qualityNotice } } : {}),
-      canNext: hasNext || this.canNavigateNativeRoon('next'),
-      canPrevious: hasPrevious || this.canNavigateNativeRoon('previous'),
+      shuffle: this.shuffleEnabled,
+      repeatMode: this.repeatMode,
+      canNext: hasNext
+        || (this.queue.length > 1 && this.queueIndex >= 0 && (this.shuffleEnabled || this.repeatMode === 'all'))
+        || this.canNavigateNativeRoon('next'),
+      canPrevious: hasPrevious
+        || (this.queue.length > 1 && this.queueIndex >= 0 && this.repeatMode === 'all')
+        || this.canNavigateNativeRoon('previous'),
       canStop:
         this.hasPlaybackOwnership() ||
         this.activeToken !== undefined ||
@@ -1787,18 +1795,46 @@ export class BridgeController {
     });
   }
 
+  private resolveNextQueueIndex(manual: boolean): number | null {
+    if (this.queue.length === 0 || this.queueIndex < 0) return null;
+    if (!manual && this.repeatMode === 'one') return this.queueIndex;
+    if (this.shuffleEnabled && this.queue.length > 1) {
+      const candidate = Math.floor(Math.random() * (this.queue.length - 1));
+      return candidate >= this.queueIndex ? candidate + 1 : candidate;
+    }
+    const nextIndex = this.queueIndex + 1;
+    if (nextIndex < this.queue.length) return nextIndex;
+    if (this.repeatMode === 'all' && this.queue.length > 0) return 0;
+    return null;
+  }
+
+  private resolvePreviousQueueIndex(): number | null {
+    if (this.queue.length === 0 || this.queueIndex < 0) return null;
+    if (this.queueIndex > 0) return this.queueIndex - 1;
+    if (this.repeatMode === 'all' && this.queue.length > 1) return this.queue.length - 1;
+    return null;
+  }
+
+  async setPlaybackMode(request: import('@music-bridge/contracts').PlaybackModeRequest): Promise<BridgeState> {
+    if (request.shuffle !== undefined) this.shuffleEnabled = request.shuffle;
+    if (request.repeatMode !== undefined) this.repeatMode = request.repeatMode;
+    this.cancelNextPreparation();
+    this.notifyPlaybackChanged();
+    return this.getState();
+  }
+
   async next(): Promise<BridgeState> {
     const context = this.queueContext;
     if (context) return this.withDisplayReadPriority(() => this.navigateQueueContext(context, 1));
     return this.enqueuePlayback(async () => {
       this.syncNativeRoonTrack();
-      if (this.activeRoonPlayback && (this.queueIndex < 0 || this.queueIndex >= this.queue.length - 1)) {
+      const nextIndex = this.resolveNextQueueIndex(true);
+      if (this.activeRoonPlayback && nextIndex === null) {
         return this.navigateNativeRoon('next');
       }
       if (this.queueIndex < 0) return this.getState();
-      const nextIndex = this.queueIndex + 1;
       await this.stopActive();
-      if (nextIndex >= this.queue.length) {
+      if (nextIndex === null) {
         this.playbackState = 'idle';
         this.notifyPlaybackChanged();
         return this.getState();
@@ -1813,9 +1849,9 @@ export class BridgeController {
     if (context) return this.withDisplayReadPriority(() => this.navigateQueueContext(context, -1));
     return this.enqueuePlayback(async () => {
       this.syncNativeRoonTrack();
-      if (this.activeRoonPlayback && this.queueIndex <= 0) return this.navigateNativeRoon('previous');
-      if (this.queueIndex <= 0) return this.getState();
-      const previousIndex = this.queueIndex - 1;
+      const previousIndex = this.resolvePreviousQueueIndex();
+      if (this.activeRoonPlayback && previousIndex === null) return this.navigateNativeRoon('previous');
+      if (previousIndex === null) return this.getState();
       await this.stopActive();
       await this.startQueueIndex(previousIndex, true);
       return this.getState();

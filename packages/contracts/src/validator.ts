@@ -490,6 +490,18 @@ function isPlaybackIssue(value: unknown): value is PlaybackIssue {
   );
 }
 
+function isPlaybackRepeatMode(value: unknown): value is 'none' | 'all' | 'one' {
+  return value === 'none' || value === 'all' || value === 'one';
+}
+
+export function isPlaybackModeRequest(value: unknown): value is import('./playback.js').PlaybackModeRequest {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['shuffle', 'repeatMode'])) return false;
+  if (value.shuffle === undefined && value.repeatMode === undefined) return false;
+  if (value.shuffle !== undefined && typeof value.shuffle !== 'boolean') return false;
+  if (value.repeatMode !== undefined && !isPlaybackRepeatMode(value.repeatMode)) return false;
+  return true;
+}
+
 function isPlaybackSnapshot(value: unknown): value is PlaybackSnapshot {
   if (
     !isRecord(value) ||
@@ -509,6 +521,8 @@ function isPlaybackSnapshot(value: unknown): value is PlaybackSnapshot {
       'lastError',
       'lastIssue',
       'qualityNotice',
+      'shuffle',
+      'repeatMode',
       'canNext',
       'canPrevious',
       'canStop',
@@ -539,6 +553,8 @@ function isPlaybackSnapshot(value: unknown): value is PlaybackSnapshot {
     (value.lastError !== undefined && !safeString(value.lastError, 128)) ||
     (value.lastIssue !== undefined && !isPlaybackIssue(value.lastIssue)) ||
     (value.qualityNotice !== undefined && !isPlaybackIssue(value.qualityNotice)) ||
+    (value.shuffle !== undefined && typeof value.shuffle !== 'boolean') ||
+    (value.repeatMode !== undefined && !isPlaybackRepeatMode(value.repeatMode)) ||
     typeof value.canNext !== 'boolean' ||
     typeof value.canPrevious !== 'boolean' ||
     typeof value.canStop !== 'boolean' ||
@@ -1292,6 +1308,7 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (command === 'roon.volume.get') return isRecord(payload) && Object.keys(payload).length === 0;
   if (command === 'roon.volume.set') return isVolumeRequest(payload);
   if (command === 'playback.seek') return isPlaybackSeekPayload(payload);
+  if (command === 'playback.setMode') return isPlaybackModeRequest(payload);
   if(command === 'playback.editQueue')return isMBQueueEditRequest(payload);
   if(command === 'playback.playQueueEntry')return isMBQueuePlayEntryRequest(payload);
   if(command === 'playback.queueLocalEdition')return isMBEditionQueueRequest(payload);
@@ -2020,6 +2037,7 @@ function isCommandResult(
     case 'playback.stop':
     case 'playback.next':
     case 'playback.previous':
+    case 'playback.setMode':
     case 'playback.editQueue':
     case 'playback.playQueueEntry':
     case 'playback.queueLocalEdition':

@@ -136,7 +136,7 @@ const {
   toggleTrackLike, playTrack, playRoonLibraryTrack, queueRoonLibraryTrack,
   appendTrack, insertTrackNext, replaceAndPlayCollection, appendCollection,
   invalidateCollectionOperation, playQueueItem, editQueueEntry, togglePlayback, stopPlayback,
-  nextTrack, previousTrack, seekPlayback, cancelRoonPlaybackPreparation, retryLastPlaybackAction,
+  nextTrack, previousTrack, toggleShuffle, cycleRepeatMode, seekPlayback, cancelRoonPlaybackPreparation, retryLastPlaybackAction,
 } = playback
 const localLibrary = useLocalLibrary({ api: window.musicBridge, getSelectedZone: () => selectedZone.value, play: request => playback.playLocalLibrarySelection(request), readPlayReceipt: request => playback.readLocalLibraryPlayReceipt(request), getPlaybackSnapshot: () => playback.playbackState.value,
   getPlaybackAlbum: () => currentView.value === 'coverdrop' ? coverDropBrowser.selectedAlbum.value : currentView.value === 'local-library' && localLibraryViewMode.value === 'albums' ? albumBrowser.selectedAlbum.value : null })
@@ -1771,6 +1771,13 @@ function navigateCollection(view: 'tapes' | 'music'): void {
   if (currentView.value === 'collection') collectionView.value = view
 }
 
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A'
+}
+
 function onGlobalShortcut(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   if (event.key === 'Escape' && isImmersiveNowPlaying.value) {
@@ -1781,6 +1788,13 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   if (event.key === 'Escape' && inspectorOpen.value) {
     event.preventDefault()
     closeInspector()
+    return
+  }
+  if (!event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey && event.code === 'Space') {
+    if (!isEditableShortcutTarget(event.target) && currentTrack.value) {
+      event.preventDefault()
+      void togglePlayback()
+    }
     return
   }
   if (!event.metaKey || event.altKey || event.ctrlKey) return
@@ -1807,6 +1821,19 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   } else if (key === '3') {
     event.preventDefault()
     navigateShortcut({ type: 'playlists' })
+  } else if (key === 'k') {
+    event.preventDefault()
+    navigate('search')
+  } else if (event.key === 'ArrowRight') {
+    if (playbackState.value?.canNext) {
+      event.preventDefault()
+      void nextTrack()
+    }
+  } else if (event.key === 'ArrowLeft') {
+    if (playbackState.value?.canPrevious) {
+      event.preventDefault()
+      void previousTrack()
+    }
   }
 }
 
@@ -2345,6 +2372,8 @@ onUnmounted(() => {
           @previous="previousTrack"
           @toggle-playback="togglePlayback"
           @next="nextTrack"
+          @toggle-shuffle="toggleShuffle"
+          @cycle-repeat="cycleRepeatMode"
           @toggle-like="toggleTrackLike"
           @seek="seekPlayback"
           @select-lyrics-match="selectLocalLyricsMatch"
@@ -2430,6 +2459,8 @@ onUnmounted(() => {
       @previous="previousTrack"
       @toggle-playback="togglePlayback"
       @next="nextTrack"
+      @toggle-shuffle="toggleShuffle"
+      @cycle-repeat="cycleRepeatMode"
       @open-now-playing="openNowPlaying"
       @open-queue="openQueue"
       @select-zone="selectZone"

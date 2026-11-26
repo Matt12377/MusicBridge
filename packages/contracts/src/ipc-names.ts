@@ -296,6 +296,7 @@ export const IPC_COMMANDS = [
   'playback.stop',
   'playback.next',
   'playback.previous',
+  'playback.setMode',
   'playback.editQueue',
   'playback.playQueueEntry',
   'playback.queueLocalEdition',

@@ -76,6 +76,11 @@ export interface AppInfo {
   platform: string
 }
 
+export interface LoginItemSettings {
+  openAtLogin: boolean
+  supported: boolean
+}
+
 export const DEFAULT_REMOTE_CORE_STATE: RemoteCoreTunnelState = {
   mode: 'local-core',
   status: 'idle',
@@ -92,6 +97,8 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   getVolume: () => Promise<VolumeSnapshot>
   setVolume: (request: VolumeRequest) => Promise<VolumeSnapshot>
   setAppearanceTheme: (theme: 'light' | 'dark') => Promise<void>
+  getLoginItemSettings: () => Promise<LoginItemSettings>
+  setLoginItemSettings: (openAtLogin: boolean) => Promise<LoginItemSettings>
   getAppInfo: () => Promise<AppInfo>
   getCoreHealth: () => Promise<PublicBridgeState>
   getCoreState: () => Promise<PublicBridgeState>
@@ -154,6 +161,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   stop: () => Promise<PlaybackSnapshot>
   next: () => Promise<PlaybackSnapshot>
   previous: () => Promise<PlaybackSnapshot>
+  setPlaybackMode: (request: import('@music-bridge/contracts').PlaybackModeRequest) => Promise<PlaybackSnapshot>
   editPlaybackQueue: import('@music-bridge/contracts').MBQueuePublicApi['editPlaybackQueue']
   playQueueEntry: import('@music-bridge/contracts').MBQueuePublicApi['playQueueEntry']
   queueLocalEdition: import('@music-bridge/contracts').MBQueuePublicApi['queueLocalEdition']
@@ -191,6 +199,8 @@ export const PUBLIC_API_KEYS = [
   'getLocalLibraryMetadata',
 
   'setAppearanceTheme',
+  'getLoginItemSettings',
+  'setLoginItemSettings',
   'getCollectionReadonlySettings',
   'setCollectionReadonlyEnabled',
   'refreshCollection',
@@ -460,6 +470,7 @@ export const PUBLIC_API_KEYS = [
   'stop',
   'next',
   'previous',
+  'setPlaybackMode',
   'editPlaybackQueue',
   'playQueueEntry',
   'queueLocalEdition',
@@ -678,6 +689,8 @@ export function createPreloadApi(
   localAlbumApi?: LocalAlbumLibraryPublicApi,
   localWorkbenchApi?: LocalWorkbenchPublicApi,
   localLyricsApi?: LocalWorkbenchLyricsPublicApi,
+  loginItemApi?: { getLoginItemSettings: () => Promise<LoginItemSettings>; setLoginItemSettings: (openAtLogin: boolean) => Promise<LoginItemSettings> },
+  setPlaybackMode?: (request: import('@music-bridge/contracts').PlaybackModeRequest) => Promise<PlaybackSnapshot>,
 ): MusicBridgePublicApi {
   const collectionUnavailable = async (): Promise<never> => { throw new Error('库存服务暂时不可用') }
   const legacyUnavailable = async (): Promise<never> => { throw new Error('[NOT_READY] 本地关联服务尚未就绪，请重新读取；已有记录保留。') }
@@ -734,6 +747,8 @@ export function createPreloadApi(
     ...(localLibraryApi ?? { playLocalLibraryTrack:collectionUnavailable,listLocalLibraryRoots:collectionUnavailable, chooseLocalLibraryRoot:collectionUnavailable, chooseLocalRelocationCandidates:collectionUnavailable, confirmLocalRelocation:collectionUnavailable, relinkLocalLibraryRoot:collectionUnavailable,queryLocalLibraryTracks:collectionUnavailable,getLocalLibraryTrackDetail:collectionUnavailable,getLocalLibraryPlaybackTarget:collectionUnavailable,overrideLocalLibraryMetadata:collectionUnavailable,localLibraryScan:collectionUnavailable, listLocalLibraryTracks:collectionUnavailable, getLocalLibraryAsset:collectionUnavailable, getLocalLibraryMetadata:collectionUnavailable}),
     ...(libraryReadApi ? { readLibrary: libraryReadApi.readLibrary, cancelLibraryRead: libraryReadApi.cancelLibraryRead } : {}),
     setAppearanceTheme,
+    getLoginItemSettings: loginItemApi?.getLoginItemSettings ?? (async () => ({ openAtLogin: false, supported: false })),
+    setLoginItemSettings: loginItemApi?.setLoginItemSettings ?? (async () => ({ openAtLogin: false, supported: false })),
     ...(collectionReadonlyApi ?? { getCollectionReadonlySettings: collectionUnavailable, setCollectionReadonlyEnabled: collectionUnavailable, refreshCollection: collectionUnavailable }),
     ...(displayApi ?? { getRoonDisplaySettings: async () => ({ url: '', status: 'disabled' as const }), configureRoonDisplay: collectionUnavailable }),
     ...(volumeApi ?? {getVolume: async () => ({zoneId: '', outputs: []}), setVolume: collectionUnavailable}),
@@ -871,6 +886,7 @@ export function createPreloadApi(
     stop,
     next,
     previous,
+    setPlaybackMode: setPlaybackMode ?? collectionUnavailable,
     editPlaybackQueue:mbQueueApi?.editPlaybackQueue ?? collectionUnavailable,
     playQueueEntry:mbQueueApi?.playQueueEntry ?? collectionUnavailable,
     queueLocalEdition:mbQueueApi?.queueLocalEdition ?? collectionUnavailable,

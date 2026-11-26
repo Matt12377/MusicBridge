@@ -115,6 +115,13 @@ export interface PlaybackIssue {
   action?: PlaybackRecoveryAction
 }
 
+export type PlaybackRepeatMode = 'none' | 'all' | 'one'
+
+export interface PlaybackModeRequest {
+  shuffle?: boolean
+  repeatMode?: PlaybackRepeatMode
+}
+
 export interface PlaybackSnapshot {
   local?: LocalPlaybackObservationLeaf
   /** 仅紧凑事件模式响应；请求不能注入。 */
@@ -133,6 +140,8 @@ export interface PlaybackSnapshot {
   lastError?: string
   lastIssue?: PlaybackIssue
   qualityNotice?: PlaybackIssue
+  shuffle?: boolean
+  repeatMode?: PlaybackRepeatMode
   canNext: boolean
   canPrevious: boolean
   canStop: boolean

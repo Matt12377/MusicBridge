@@ -412,6 +412,7 @@ export interface IpcCommandPayloads extends LocalArtistCommandPayloads, LocalRel
   'playback.stop': Record<string, never>;
   'playback.next': Record<string, never>;
   'playback.previous': Record<string, never>;
+  'playback.setMode': import('./playback.js').PlaybackModeRequest;
   'playback.editQueue': import('./mb-queue.js').MBQueueEditRequest;
   'playback.playQueueEntry': import('./mb-queue.js').MBQueuePlayEntryRequest;
   'playback.queueLocalEdition': import('./mb-queue.js').MBEditionQueueRequest;
@@ -703,6 +704,7 @@ export interface IpcCommandResults extends LocalArtistCommandResults, LocalReloc
   'playback.stop': PlaybackSnapshot;
   'playback.next': PlaybackSnapshot;
   'playback.previous': PlaybackSnapshot;
+  'playback.setMode': PlaybackSnapshot;
   'playback.editQueue': PlaybackSnapshot;
   'playback.playQueueEntry': PlaybackSnapshot;
   'playback.queueLocalEdition': PlaybackSnapshot;

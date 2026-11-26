@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 import AppearanceSettings from './AppearanceSettings.vue'
 import CollectionReadonlySettings from './CollectionReadonlySettings.vue'
@@ -135,6 +135,45 @@ function roonStatusLabel(status: string): string {
 function paneId(category: SettingsCategory): string {
   return 'settings-pane-' + category
 }
+
+const loginItemSupported = ref(false)
+const openAtLogin = ref(false)
+const loginItemBusy = ref(false)
+const loginItemError = ref('')
+
+async function loadLoginItemSettings(): Promise<void> {
+  if (typeof window.musicBridge?.getLoginItemSettings !== 'function') return
+  try {
+    const result = await window.musicBridge.getLoginItemSettings()
+    loginItemSupported.value = result.supported
+    openAtLogin.value = result.openAtLogin
+    loginItemError.value = ''
+  } catch {
+    loginItemSupported.value = false
+  }
+}
+
+async function toggleOpenAtLogin(event: Event): Promise<void> {
+  if (loginItemBusy.value || typeof window.musicBridge?.setLoginItemSettings !== 'function') return
+  const input = event.target as HTMLInputElement
+  const next = input.checked
+  loginItemBusy.value = true
+  loginItemError.value = ''
+  try {
+    const result = await window.musicBridge.setLoginItemSettings(next)
+    loginItemSupported.value = result.supported
+    openAtLogin.value = result.openAtLogin
+  } catch {
+    input.checked = openAtLogin.value
+    loginItemError.value = '开机自启动设置未能更新，请检查系统登录项权限。'
+  } finally {
+    loginItemBusy.value = false
+  }
+}
+
+onMounted(() => {
+  void loadLoginItemSettings()
+})
 </script>
 
 <template>
@@ -157,6 +196,16 @@ function paneId(category: SettingsCategory): string {
 
         <div v-if="activeCategory === 'application'" id="settings-pane-application" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-application">
           <AppearanceSettings />
+          <article v-if="loginItemSupported" class="settings-card settings-glass-panel">
+            <div class="settings-row">
+              <div class="settings-row-copy">
+                <label class="settings-row-title" for="open-at-login-toggle">开机自动启动 Mousa</label>
+                <p>登录系统后自动在后台启动，随时响应 Roon 与手机连接。关闭窗口后会在菜单栏保持运行。</p>
+              </div>
+              <input id="open-at-login-toggle" type="checkbox" :checked="openAtLogin" :disabled="loginItemBusy" @change="toggleOpenAtLogin" />
+            </div>
+            <p v-if="loginItemError" class="persistent-error" role="alert">{{ loginItemError }}</p>
+          </article>
           <section class="settings-group" aria-label="音乐与设备">
             <h4 class="settings-group-title">音乐与设备</h4>
             <div class="settings-glass-panel settings-link-list">

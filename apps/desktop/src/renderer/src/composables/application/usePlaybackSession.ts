@@ -1075,6 +1075,27 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     }
   }
 
+  async function toggleShuffle(): Promise<void> {
+    if (!playbackCommandsReady() || typeof api.setPlaybackMode !== 'function') return
+    const current = playbackState.value?.shuffle === true
+    try {
+      applyPlaybackState(await api.setPlaybackMode({ shuffle: !current }))
+    } catch (error) {
+      onError(error)
+    }
+  }
+
+  async function cycleRepeatMode(): Promise<void> {
+    if (!playbackCommandsReady() || typeof api.setPlaybackMode !== 'function') return
+    const current = playbackState.value?.repeatMode ?? 'none'
+    const nextMode = current === 'none' ? 'all' : current === 'all' ? 'one' : 'none'
+    try {
+      applyPlaybackState(await api.setPlaybackMode({ repeatMode: nextMode }))
+    } catch (error) {
+      onError(error)
+    }
+  }
+
   async function seekPlayback(positionMs: number, settle?: (positionMs?: number) => void): Promise<void> {
     const snapshot = playbackState.value, track = snapshot?.currentTrack
     if (!snapshot || !track || track.durationMs === undefined || getSelectedZone()?.seekAllowed !== true
@@ -1208,7 +1229,7 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     selectLocalLyricsMatch, revokeLocalLyricsMatch, toggleTrackLike, refreshPlayback,
     playTrack, playLocalLibrarySelection, playLocalCatalogSelection, readLocalLibraryPlayReceipt, playRoonLibraryTrack, queueRoonLibraryTrack, appendTrack, insertTrackNext,
     replaceAndPlayCollection, appendCollection, playTracks, invalidateCollectionOperation,
-    playQueueItem, editQueueEntry, togglePlayback, stopPlayback, retryLastPlaybackAction, nextTrack, previousTrack, seekPlayback,
+    playQueueItem, editQueueEntry, togglePlayback, stopPlayback, retryLastPlaybackAction, nextTrack, previousTrack, toggleShuffle, cycleRepeatMode, seekPlayback,
     cancelRoonPlaybackPreparation, resetRoonSession, dispose,
   }
 }

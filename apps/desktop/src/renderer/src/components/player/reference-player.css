@@ -57,7 +57,17 @@
 }
 :root .global-player.is-reference-player .player-play-button { width: 36px; }
 :root .global-player.is-reference-player .player-play-button::before { content: none; animation: none; }
-:root .global-player.is-reference-player .player-mode-icon { width: 22px; }
+:root .global-player.is-reference-player .player-mode-icon { position: relative; width: 26px; cursor: pointer; }
+:root .global-player.is-reference-player .player-controls button.player-mode-icon:not(.is-active) { color: rgb(255 255 255 / 55%); }
+:root .global-player.is-reference-player .player-controls button.player-mode-icon.is-active { color: var(--mb-accent, #ff3b5c); }
+:root .global-player.is-reference-player .player-repeat-one-badge {
+  position: absolute;
+  top: 7px;
+  right: 1px;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+}
 :root .global-player.is-reference-player .player-control-button .player-reference-icon { width: 26px; height: 26px; }
 :root .global-player.is-reference-player .player-play-button .player-reference-icon { width: 32px; height: 32px; }
 :root .global-player.is-reference-player .player-mode-icon .player-reference-icon { width: 18px; height: 18px; }

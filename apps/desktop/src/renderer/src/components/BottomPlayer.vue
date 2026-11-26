@@ -26,11 +26,19 @@ const emit = defineEmits<{
   previous: []
   'toggle-playback': []
   next: []
+  'toggle-shuffle': []
+  'cycle-repeat': []
   'open-now-playing': []
   'open-queue': []
   'select-zone': [zoneId: string]
   'update:selected-quality': [quality: PlaybackQualityPreference]
 }>()
+
+function repeatLabel(mode: PlaybackSnapshot['repeatMode'] | undefined): string {
+  if (mode === 'all') return '列表循环（点击切换单曲循环）'
+  if (mode === 'one') return '单曲循环（点击关闭循环）'
+  return '关闭循环（点击开启列表循环）'
+}
 
 function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
   if (state === 'pausing') return '正在暂停'
@@ -61,7 +69,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
     <span v-else class="player-idle-brand" aria-hidden="true">&#63743;</span>
 
     <div class="player-controls" aria-label="播放控制">
-      <span class="player-mode-icon" aria-hidden="true"><PlayerReferenceIcon name="shuffle" :size="18" /></span>
+      <button
+        type="button"
+        class="player-mode-icon"
+        :class="{ 'is-active': playbackState?.shuffle === true }"
+        :disabled="playbackReady === false"
+        :aria-pressed="playbackState?.shuffle === true"
+        :aria-label="playbackState?.shuffle ? '关闭随机播放' : '开启随机播放'"
+        :title="playbackState?.shuffle ? '随机播放：已开启' : '随机播放：关闭'"
+        @click="emit('toggle-shuffle')"
+      ><PlayerReferenceIcon name="shuffle" :size="18" /></button>
       <button type="button" class="player-control-button" :disabled="!playbackState?.canPrevious" aria-label="上一首" @click="emit('previous')"><PlayerReferenceIcon name="previous" :size="26" /></button>
       <button
         type="button"
@@ -72,7 +89,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
         @click="emit('toggle-playback')"
       ><PlayerReferenceIcon :name="playbackState?.state === 'playing' || playbackState?.state === 'pausing' ? 'pause' : 'play'" :size="32" /></button>
       <button type="button" class="player-control-button" :disabled="!playbackState?.canNext" aria-label="下一首" @click="emit('next')"><PlayerReferenceIcon name="next" :size="26" /></button>
-      <span class="player-mode-icon" aria-hidden="true"><PlayerReferenceIcon name="repeat" :size="18" /></span>
+      <button
+        type="button"
+        class="player-mode-icon"
+        :class="{ 'is-active': playbackState?.repeatMode === 'all' || playbackState?.repeatMode === 'one', 'is-repeat-one': playbackState?.repeatMode === 'one' }"
+        :disabled="playbackReady === false"
+        :aria-pressed="playbackState?.repeatMode === 'all' || playbackState?.repeatMode === 'one'"
+        :aria-label="repeatLabel(playbackState?.repeatMode)"
+        :title="repeatLabel(playbackState?.repeatMode)"
+        @click="emit('cycle-repeat')"
+      ><PlayerReferenceIcon name="repeat" :size="18" /><span v-if="playbackState?.repeatMode === 'one'" class="player-repeat-one-badge" aria-hidden="true">1</span></button>
     </div>
 
     <div class="player-meta">

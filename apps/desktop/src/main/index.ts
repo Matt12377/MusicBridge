@@ -42,7 +42,7 @@ import { installLocalSourceWritesHandlers } from './local-source-writes-ipc.js'
 import { installLocalRelocationHandlers } from './local-relocation-ipc.js'
 import { createCommonsArtworkProvider } from './commons-artwork-provider.js'
 import { createMusicCoverArtProvider } from './music-cover-art-provider.js'
-import {isMBQueueEditRequest,isMBQueuePlayEntryRequest,isMBEditionQueueRequest} from '@music-bridge/contracts'
+import {isMBQueueEditRequest,isMBQueuePlayEntryRequest,isMBEditionQueueRequest,isPlaybackModeRequest} from '@music-bridge/contracts'
 import {installLocalLibraryHandlers} from './local-library-ipc.js'
 import { installLocalOrganizerHandlers } from './local-organizer-ipc.js'
 import { installLocalLegacyLinksHandlers } from './local-legacy-links-ipc.js'
@@ -1563,6 +1563,26 @@ function registerAppShellHandlers(): void {
     if (event.senderFrame !== target.webContents.mainFrame) return publicIpcFailure('NOT_READY', '应用信息只允许当前主页面读取。')
     return appInfo()
   })
+  registerPerformanceHandler('app:get-login-item', (event) => {
+    const target = requireTrustedRenderer(event)
+    if (event.senderFrame !== target.webContents.mainFrame) return publicIpcFailure('NOT_READY', '自启动设置只允许当前主页面读取。')
+    const supported = process.platform === 'darwin' || process.platform === 'win32'
+    if (!supported) return { openAtLogin: false, supported: false }
+    try {
+      return { openAtLogin: app.getLoginItemSettings().openAtLogin === true, supported: true }
+    } catch {
+      return { openAtLogin: false, supported: false }
+    }
+  })
+  registerPerformanceHandler('app:set-login-item', (event, openAtLogin: unknown) => {
+    const target = requireTrustedRenderer(event)
+    if (event.senderFrame !== target.webContents.mainFrame) return publicIpcFailure('NOT_READY', '自启动设置只允许当前主页面修改。')
+    if (typeof openAtLogin !== 'boolean') return publicIpcFailure('INVALID_IPC_REQUEST', '开机自启动开关必须为布尔值')
+    const supported = process.platform === 'darwin' || process.platform === 'win32'
+    if (!supported) return { openAtLogin: false, supported: false }
+    app.setLoginItemSettings({ openAtLogin })
+    return { openAtLogin: app.getLoginItemSettings().openAtLogin === true, supported: true }
+  })
 }
 
 function registerIpcHandlers(
@@ -2339,6 +2359,12 @@ function registerIpcHandlers(
   )
   registerPerformanceHandler('playback:previous', (event) =>
     invokeCore(event, () => supervisor.request('playback.previous', {})),
+  )
+  registerPerformanceHandler('playback:set-mode', (event, request: unknown) =>
+    invokeCore(event, () => {
+      if (!isPlaybackModeRequest(request)) throw new Error('播放模式请求无效')
+      return supervisor.request('playback.setMode', request)
+    }),
   )
   registerPerformanceHandler('playback:edit-queue',(event,request:unknown)=>invokeCore(event,()=>{if(!isMBQueueEditRequest(request))throw new Error('队列编辑请求无效');return supervisor.request('playback.editQueue',request)}))
   registerPerformanceHandler('playback:play-queue-entry',(event,request:unknown)=>invokeCore(event,()=>{if(!isMBQueuePlayEntryRequest(request))throw new Error('队列条目请求无效');return supervisor.request('playback.playQueueEntry',request)}))

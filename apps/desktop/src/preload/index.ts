@@ -69,7 +69,7 @@ const invokeObserved: typeof ipcRenderer.invoke = createPerformanceInvoker(
 ) as typeof ipcRenderer.invoke
 const invokePerformance: typeof ipcRenderer.invoke = (channel, ...args) => {
   // 固定的应用壳能力不依赖资料库/账号/播放；Main仍验证当前窗口与参数。
-  if (initialBootstrapReady || channel === 'app:get-info' || channel === 'app:set-appearance-theme') return invokeObserved(channel, ...args)
+  if (initialBootstrapReady || channel === 'app:get-info' || channel === 'app:set-appearance-theme' || channel === 'app:get-login-item' || channel === 'app:set-login-item') return invokeObserved(channel, ...args)
   // 原启动序列从静态info继续到remote状态；只允许这两个纯读等待，不排队业务意图。
   if (channel === 'remote-core:get-state' || channel === 'commandOutbox:context') return initialBootstrap.then(() => invokeObserved(channel, ...args))
   return Promise.reject(new Error('[NOT_READY] 应用正在准备，请稍后操作。'))
@@ -436,6 +436,11 @@ contextBridge.exposeInMainWorld(
     localAlbumClient,
     localWorkbenchClient,
     localWorkbenchClient,
+    {
+      getLoginItemSettings: () => invokePerformance('app:get-login-item'),
+      setLoginItemSettings: (openAtLogin: boolean) => invokePerformance('app:set-login-item', openAtLogin),
+    },
+    (request) => invokePerformance('playback:set-mode', request),
   ),
 )
 

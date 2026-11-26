@@ -241,6 +241,7 @@ export interface CoreRuntime {
   playbackStop(): Promise<PlaybackSnapshot>;
   playbackNext(): Promise<PlaybackSnapshot>;
   playbackPrevious(): Promise<PlaybackSnapshot>;
+  playbackSetMode?(request: import('@music-bridge/contracts').PlaybackModeRequest): Promise<PlaybackSnapshot>;
   playbackPlayQueueIndex(index: number): Promise<PlaybackSnapshot>;
   replacePlaybackQueue(
     items: readonly PlaybackQueueRequestItem[],
@@ -1516,6 +1517,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       await controller.previous();
       return readPlayback();
     },
+    async playbackSetMode(request) {
+      await controller.setPlaybackMode(request);
+      return readPlayback();
+    },
     async playbackPlayQueueIndex(index) {
       await controller.playQueueIndex(index);
       return readPlayback();
@@ -2121,6 +2126,14 @@ export function createTestBridgeRuntime(options: TestBridgeRuntimeOptions = {}):
         };
         if (item) setPlayingTrack(item.trackId, item.qualityPreference);
       }
+      return publishPlayback();
+    },
+    async playbackSetMode(request) {
+      playbackState = {
+        ...playbackState,
+        ...(request.shuffle !== undefined ? { shuffle: request.shuffle } : {}),
+        ...(request.repeatMode !== undefined ? { repeatMode: request.repeatMode } : {}),
+      };
       return publishPlayback();
     },
     async playbackPlayQueueIndex(index) {

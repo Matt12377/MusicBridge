@@ -485,6 +485,9 @@ async function dispatch(
       return runtime.playbackNext();
     case 'playback.previous':
       return runtime.playbackPrevious();
+    case 'playback.setMode':
+      if (!runtime.playbackSetMode) throw new BridgeError('BAD_REQUEST', '播放模式尚未就绪', { httpStatus: 409 });
+      return runtime.playbackSetMode(request.payload as import('@music-bridge/contracts').PlaybackModeRequest);
     case 'playback.editQueue':
       if(!runtime.playbackEditLogicalQueue)throw new BridgeError('BAD_REQUEST','队列编辑尚未就绪',{httpStatus:409});return runtime.playbackEditLogicalQueue(request.payload as import('@music-bridge/contracts').MBQueueEditRequest);
     case 'playback.playQueueEntry':
