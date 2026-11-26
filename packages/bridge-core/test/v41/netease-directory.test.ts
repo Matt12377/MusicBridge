@@ -152,3 +152,14 @@ test('4.1网易云预先取消不发SDK请求，上游登录失效不伪造空�
   await assert.rejects(f.read(), error => error instanceof MobileServiceError && error.status === 403 && error.code === 'RESOURCE_REVOKED');
   assert.equal(f.calls.length, 1);
 });
+
+test('4.1网易云近似总数或过滤短页按实际可达末尾收口，不误报409 SOURCE_CHANGED', async t => {
+  const f = await fixture(t, request => {
+    assert.equal(request.operation, 'directory-search');
+    return { code: 200, result: { artistCount: 500_000, artists: [artist('1'), artist('2'), artist('3')] } };
+  });
+  const first = await f.read(query({ limit: 50 }));
+  assert.equal(first.items.length, 3);
+  assert.equal(first.total, 3);
+  assert.equal(first.nextOffset, null);
+});

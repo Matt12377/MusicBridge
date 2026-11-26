@@ -216,7 +216,7 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
       }
       case 'invalidate-device': {
         // 先同步调用可信撤权回调，再等待实际端口静止；不能让旧 Provider 等待迟到发布。
-        if (!revokedEpochs.has(request.deviceId) && revokedEpochs.size >= 16) throw busy();
+        if (!revokedEpochs.has(request.deviceId) && revokedEpochs.size >= 32) throw busy();
         revokedEpochs.set(request.deviceId, Math.max(revokedEpochs.get(request.deviceId) ?? 0, request.deviceEpoch));
         let revoked: Promise<void>;
         try { revoked = options.invalidateDevice({ serverId: request.serverId, datasetId: request.datasetId,

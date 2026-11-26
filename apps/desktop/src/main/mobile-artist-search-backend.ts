@@ -76,14 +76,15 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
 function safeFailure(error: unknown): MobileServiceError {
   if (error instanceof MobileServiceError) return error;
   if (error instanceof MobileArtistSearchContractError) return new MobileServiceError(400, 'INVALID_REQUEST');
-  if (error instanceof Error && Object.getOwnPropertyDescriptor(error, 'code')?.value === 'ARTIST_INDEX_PREPARING') {
-    return new MobileServiceError(503, 'ARTIST_INDEX_PREPARING', true);
-  }
-  if (error instanceof Error && error.name === 'LocalArtistSearchError') {
+  if (error instanceof Error) {
     const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
-    if (code === 'INVALID_REQUEST') return new MobileServiceError(400, 'INVALID_REQUEST');
+    if (code === 'ARTIST_INDEX_PREPARING') return new MobileServiceError(503, 'ARTIST_INDEX_PREPARING', true);
+    if (code === 'INVALID_REQUEST' || code === 'INVALID_IPC_REQUEST') return new MobileServiceError(400, 'INVALID_REQUEST');
     if (code === 'NOT_FOUND') return new MobileServiceError(404, 'RESOURCE_REVOKED');
-    if (code === 'SNAPSHOT_CHANGED') return new MobileServiceError(409, 'SOURCE_CHANGED');
+    if (code === 'SNAPSHOT_CHANGED' || code === 'INVENTORY_CONFLICT' || code === 'SOURCE_CHANGED' || code === 'OUTBOX_SCOPE_MISMATCH') {
+      return new MobileServiceError(409, 'SOURCE_CHANGED');
+    }
+    if (code === 'TIMEOUT') return new MobileServiceError(503, 'BUSY', true);
   }
   return new MobileServiceError(503, 'BUSY');
 }

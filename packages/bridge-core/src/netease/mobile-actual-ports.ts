@@ -740,12 +740,12 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
   }
   async function directory(scope: MobileNeteaseScope, rawQuery: MobileDirectoryQuery, signal: AbortSignal): Promise<MobileDirectoryPage> {
     const query = captureMobileDirectoryQuery(rawQuery);
-    async function read(offset: number, limit: number): Promise<{ rows: MobileRecord[]; total: number }> {
+    async function read(offset: number, limit: number): Promise<{ rows: MobileRecord[]; total: number; rawTotal: number }> {
       if (query.artistId !== null && query.kind !== 'albums') {
         const body = await api(scope, { operation: query.kind === 'artists' ? 'artist-profile' : 'artist-songs', id: query.artistId }, signal);
         if (!mobileRecord(body.artist) || providerId(body.artist.id) !== query.artistId) return changed();
         const all = query.kind === 'artists' ? [body.artist] : rows(body.hotSongs, MAX_COLLECTION_TRACKS);
-        return { rows: all.slice(offset, offset + limit), total: all.length };
+        return { rows: all.slice(offset, offset + limit), total: all.length, rawTotal: all.length };
       }
       const body = await api(scope, query.artistId !== null
         ? { operation: 'artist-albums', id: query.artistId, offset, limit }
@@ -756,17 +756,24 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
         : result[query.kind === 'tracks' ? 'songCount' : query.kind === 'albums' ? 'albumCount' : 'artistCount'];
       const rawItems = result[query.artistId !== null ? 'hotAlbums' : query.kind === 'tracks' ? 'songs' : query.kind];
       const list = count === 0 && rawItems === undefined ? [] : rows(rawItems, 100);
-      if (!mobileInteger(count, 0, 300000) || offset > count || list.length !== Math.min(limit, count - offset)) return changed();
+      if (!mobileInteger(count, 0, 100_000_000) || offset > count) return changed();
+      const clampedCount = Math.min(count, 300_000);
+      if (offset > clampedCount || list.length > Math.min(limit, clampedCount - offset)) return changed();
+      if (offset === 0 && clampedCount > 0 && list.length === 0) return changed();
       if (new Set(list.map(value => providerId(value.id))).size !== list.length) return changed();
-      return { rows: list, total: count };
+      const exhausted = list.length < Math.min(limit, clampedCount - offset) || body.more === false;
+      const effectiveTotal = exhausted ? offset + list.length : clampedCount;
+      return { rows: list, total: effectiveTotal, rawTotal: clampedCount };
     }
     // 有限首屏作为上游无快照接口的稳定锚；翻页时重核，变化明确返回 SOURCE_CHANGED。
     const anchor = await read(0, 100);
     const revision = 'nr:' + digest('NETEASE_DIRECTORY', [scope.accountDomain, scope.providerEpoch, query.kind, query.query, query.artistId, anchor]);
     if (query.expectedRevision !== null && query.expectedRevision !== revision) return changed();
-    const selected = query.offset + query.limit <= 100 || anchor.total <= 100
-      ? { rows: anchor.rows.slice(query.offset, query.offset + query.limit), total: anchor.total } : await read(query.offset, query.limit);
-    if (query.offset > anchor.total || selected.total !== anchor.total) return changed();
+    const selected = query.offset + query.limit <= anchor.rows.length || anchor.total <= anchor.rows.length
+      ? { rows: anchor.rows.slice(query.offset, query.offset + query.limit), total: anchor.total, rawTotal: anchor.rawTotal }
+      : await read(query.offset, query.limit);
+    if (query.offset > anchor.total || selected.rawTotal !== anchor.rawTotal) return changed();
+    const finalTotal = Math.min(anchor.total, selected.total);
     const anchorPositions = new Map(anchor.rows.map((row, index) => [providerId(row.id), index]));
     if (selected.rows.some((row, index) => anchorPositions.has(providerId(row.id)) && anchorPositions.get(providerId(row.id)) !== query.offset + index)) return changed();
     let items: MobileDirectoryPage['items'];
@@ -789,7 +796,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     }
     await current(scope, 'acquire', signal, false);
     return captureMobileDirectoryPage({ kind: query.kind, items, offset: query.offset, limit: query.limit,
-      total: anchor.total, revision, nextOffset: query.offset + items.length < anchor.total ? query.offset + items.length : null }, query);
+      total: finalTotal, revision, nextOffset: query.offset + items.length < finalTotal ? query.offset + items.length : null }, query);
   }
   function context(scope:MobileNeteaseScope,revision:string,extras:Partial<MobileContentReadContext>={}):MobileContentReadContext{
     return{serverId,deviceId:scope.deviceId,accountDomain:scope.accountDomain,source:'netease',revision,...extras};

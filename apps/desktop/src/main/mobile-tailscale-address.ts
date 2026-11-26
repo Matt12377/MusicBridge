@@ -42,7 +42,7 @@ export async function detectMobileTailscaleAddress(localAddresses: readonly stri
     try { await access(executable, constants.X_OK); } catch { continue; }
     attempts++;
     const status = await new Promise<unknown>(resolve => {
-      execFile(executable, ['status', '--json'], { timeout: 1200, maxBuffer: 512 * 1024, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
+      execFile(executable, ['status', '--json'], { timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
         if (error) { resolve(null); return; }
         try { resolve(JSON.parse(stdout) as unknown); } catch { resolve(null); }
       });

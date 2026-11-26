@@ -77,7 +77,7 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
     if (principal.serverId !== options.serverId || principal.datasetId !== options.datasetId) throw new MobileServiceError(409, 'SOURCE_CHANGED');
     if (principal.deviceEpoch <= (revokedEpochs.get(principal.deviceId) ?? 0)) throw new MobileServiceError(401, 'UNAUTHORIZED');
     const epochs = knownEpochs.get(principal.deviceId) ?? new Set<number>();
-    if (!knownEpochs.has(principal.deviceId) && knownEpochs.size >= 16 || !epochs.has(principal.deviceEpoch) && epochs.size >= 16) throw busy();
+    if (!knownEpochs.has(principal.deviceId) && knownEpochs.size >= 32 || !epochs.has(principal.deviceEpoch) && epochs.size >= 32) throw busy();
     epochs.add(principal.deviceEpoch); knownEpochs.set(principal.deviceId, epochs);
   }
   function cancellation(request: MobileContentCoreRequest, snapshotId: string | null, recheck?: MobileContentCancelRecheck): { id: string; task: Promise<void> } {

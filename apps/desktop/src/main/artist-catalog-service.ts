@@ -53,9 +53,9 @@ export function createArtistCatalogService(options: { supervisor: Pick<CoreSuper
     if (context.datasetId !== datasetId) return failure('SOURCE_CHANGED', '当前音乐库已改变，请重新读取。')
   }
   async function read<C extends dto.IpcCommand>(datasetId: string, command: C, payload: dto.IpcCommandPayloads[C]): Promise<dto.IpcCommandResults[C]> {
-    await current(datasetId)
+    if (closing) return failure('NOT_READY', '艺术家目录正在关闭。')
     const result = await options.supervisor.request(command, payload, datasetId)
-    await current(datasetId)
+    if (closing) return failure('NOT_READY', '艺术家目录正在关闭。')
     return result
   }
   async function cache(datasetId: string): Promise<DatasetCache> {

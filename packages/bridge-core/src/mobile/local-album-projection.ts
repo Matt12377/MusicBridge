@@ -378,39 +378,48 @@ export function createMobileLocalAlbumProjection(options: {
       try { const page = await structure(filter); return guarded(() => page); }
       catch (error) { return guarded(() => { throw error; }); }
     };
-    const one = async (filter: LocalAlbumSqlMobileQuery): Promise<MobileProjectionRow> => {
+    const one = async (filter: LocalAlbumSqlMobileQuery): Promise<{ row: MobileProjectionRow; revision: string }> => {
       const page = await readPage({ ...filter, offset: 0, limit: 2 });
       if (page.total > 1) return changed();
       if (page.total !== 1 || page.items.length !== 1) return missing();
-      return page.items[0]!;
+      return { row: page.items[0]!, revision: page.revision };
     };
     const selectAlbum = async (id: string) => {
       const identity = parseMobileAlbumId(id, datasetId); if (!identity) return missing();
-      if (identity.kind === 'canonical') return { row: await one(query({ rootId: identity.rootId, albumKey: identity.albumKey })), legacyEditionId: null };
-      const row = await one(query({ editionId: identity.editionId }));
-      if (row.album.editionId !== identity.editionId) return changed();
-      return { row, legacyEditionId: identity.editionId };
+      if (identity.kind === 'canonical') {
+        const found = await one(query({ rootId: identity.rootId, albumKey: identity.albumKey }));
+        return { row: found.row, revision: found.revision, legacyEditionId: null };
+      }
+      const found = await one(query({ editionId: identity.editionId }));
+      if (found.row.album.editionId !== identity.editionId) return changed();
+      return { row: found.row, revision: found.revision, legacyEditionId: identity.editionId };
     };
     const albums = request.operation === 'listAlbums' || request.operation === 'getAlbum';
     let filter = query({ kind: albums ? 'groups' : 'members', offset: request.offset, limit: request.limit, query: request.q });
     let legacyEditionId: string | null = null;
+    let directPage: MobileProjectionPage | undefined;
     if (request.albumId !== null || request.operation === 'getAlbum') {
       const selected = await selectAlbum(request.operation === 'getAlbum' ? request.itemId! : request.albumId!);
-      filter = { ...filter, rootId: selected.row.album.rootId, albumKey: selected.row.album.id }; legacyEditionId = selected.legacyEditionId;
+      legacyEditionId = selected.legacyEditionId;
+      if (request.operation === 'getAlbum') {
+        directPage = { revision: selected.revision, total: 1, items: [selected.row] };
+      } else {
+        filter = { ...filter, rootId: selected.row.album.rootId, albumKey: selected.row.album.id };
+      }
     }
     if (request.operation === 'getTrack') {
       const identity = parseMobileTrackId(request.itemId!, datasetId); if (!identity) return missing();
-      let row: MobileProjectionRow;
-      if (identity.kind === 'canonical') row = await one(query({ kind: 'members', trackId: identity.trackId, groupHash: identity.groupHash }));
+      let found: { row: MobileProjectionRow; revision: string };
+      if (identity.kind === 'canonical') found = await one(query({ kind: 'members', trackId: identity.trackId, groupHash: identity.groupHash }));
       else {
         const selected = await one(query({ editionId: identity.editionId }));
-        row = await one(query({ kind: 'members', rootId: selected.album.rootId, albumKey: selected.album.id,
+        found = await one(query({ kind: 'members', rootId: selected.row.album.rootId, albumKey: selected.row.album.id,
           trackId: identity.trackId, editionId: identity.editionId })); legacyEditionId = identity.editionId;
       }
-      const detail = guarded(() => detailFor(row, legacyEditionId));
-      filter = { ...filter, rootId: row.album.rootId, albumKey: row.album.id, trackId: detail.track.id };
+      guarded(() => detailFor(found.row, legacyEditionId));
+      directPage = { revision: found.revision, total: 1, items: [found.row] };
     }
-    const page = await readPage(filter);
+    const page = directPage ?? await readPage(filter);
     if (request.operation.startsWith('get') && page.total !== 1) return missing();
     let held = 0;
     const retain = (value: unknown): number => {

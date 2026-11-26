@@ -19,7 +19,8 @@ export function createMobileAuxiliaryListener(options: {
   add(connection: MobilePublicConnectionConfiguration): void;
   remove(connection: MobilePublicConnectionConfiguration): void;
 }) {
-  const primary = mobilePublicConnectionSnapshot(options.primary), primaryHost = new URL(primary.baseURL).hostname;
+  const primary = mobilePublicConnectionSnapshot(options.primary), primaryUrl = new URL(primary.baseURL), primaryHost = primaryUrl.hostname;
+  const primaryPort = primaryUrl.port ? Number(primaryUrl.port) : MOBILE_CONNECTION_DEFAULT_PORT;
   const primaryKind = mobileConnectionAddressKind(primaryHost), probe = options.probeTailscale ?? detectMobileTailscaleAddress;
   let state: 'off' | 'unavailable' | 'ready' | 'failed' = 'off', closing = false;
   let active: { host: string; server: MobileHttpsServer; connection: MobilePublicConnectionConfiguration } | undefined;
@@ -68,8 +69,8 @@ export function createMobileAuxiliaryListener(options: {
         directory: path.join(options.directory, host), hosts: [host], secretProtector: options.protector, sharedIdentity: root });
       current();
       const connection = mobilePublicConnectionSnapshot({ schemaVersion: 1, serverId: primary.serverId,
-        baseURL: `https://${host}:${MOBILE_CONNECTION_DEFAULT_PORT}`, certificatePEM: endpoint.certificatePEM, certificateSha256: endpoint.certificateSha256 });
-      server = options.createServer({ host, port: MOBILE_CONNECTION_DEFAULT_PORT, tls: { key: endpoint.privateKeyPEM, cert: endpoint.certificatePEM } });
+        baseURL: `https://${host}:${primaryPort}`, certificatePEM: endpoint.certificatePEM, certificateSha256: endpoint.certificateSha256 });
+      server = options.createServer({ host, port: primaryPort, tls: { key: endpoint.privateKeyPEM, cert: endpoint.certificatePEM } });
       const listening = await server.start(); current();
       if (listening.baseUrl !== connection.baseURL || listening.certificateSha256 !== connection.certificateSha256) throw new Error('辅助监听身份不一致。');
       options.add(connection);

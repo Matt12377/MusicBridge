@@ -141,7 +141,11 @@ function runJob(input: Input, databaseFile: string, fileIdentity: string): void 
     assertCurrent(); succeeded = true;
   } catch (error) {
     preparedScope = undefined;
+    const sqliteErrCode = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'errcode')?.value : undefined;
+    const isTransientSqliteLock = sqliteErrCode === 5 || sqliteErrCode === 6
+      || error instanceof Error && /database is (?:locked|busy)/iu.test(error.message);
     if (error instanceof LocalAlbumReadError) code = error.code;
+    else if (isTransientSqliteLock) code = 'UNAVAILABLE';
     else fatal = true;
   } finally {
     try { if (transaction) { db!.exec('ROLLBACK'); transaction = false; rolledBack = true; stage('rollback'); } }

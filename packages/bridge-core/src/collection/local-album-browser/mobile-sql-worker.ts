@@ -65,7 +65,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   const notifyIdle = () => { if (!reserved && waiters.length === 0) while (idle.length) idle.shift()!(); };
   const pump = () => { if (!reserved && !closed && !fatal) waiters.shift()?.start(); notifyIdle(); };
   const reserve = (assertCurrent: () => void): Promise<() => void> => new Promise((resolve, reject) => {
-    if (closed || fatal || waiters.length + Number(reserved) >= 15) { reject(fatal ?? fail()); return; }
+    if (closed || fatal || waiters.length + Number(reserved) >= 32) { reject(fatal ?? fail()); return; }
     let timer: ReturnType<typeof setInterval> | undefined;
     const remove = () => { const index = waiters.indexOf(waiter); if (index >= 0) waiters.splice(index, 1); if (timer) clearInterval(timer); };
     const waiter = {

@@ -273,7 +273,7 @@ export function createMobilePlaybackBackend(options: {
         return result.result;
       } catch (error) {
         if (error instanceof MobileServiceError) throw new MobilePlaybackError(error.status as MobilePlaybackError['status'],
-          error.code as MobilePlaybackError['code'], false);
+          error.code as MobilePlaybackError['code'], error.retryable, error.retryAfterMs);
         throw error;
       }
     };

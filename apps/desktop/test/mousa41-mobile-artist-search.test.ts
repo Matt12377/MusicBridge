@@ -291,3 +291,52 @@ test('4.1 响应缓冲被改写时beforeSend拒绝，且不关闭共享auth或Ar
   await f.backend.close();
   assert.equal(f.state.revoked, false); assert.equal(f.state.current, true);
 });
+
+test('4.1 跨IPC错误码精确映射为409/404/可重试503，不误降级为不可重试BUSY', async t => {
+  const f = fixture(t);
+  let injected: Error | null = null;
+  const origSearch = f.backend;
+  assert.ok(origSearch);
+  const makeIpc = (code: string) => Object.assign(new Error('synthetic core ipc error'), { name: 'CoreIpcError', code });
+  const cases: Array<[string, number, string, boolean]> = [
+    ['INVENTORY_CONFLICT', 409, 'SOURCE_CHANGED', false],
+    ['SNAPSHOT_CHANGED', 409, 'SOURCE_CHANGED', false],
+    ['NOT_FOUND', 404, 'RESOURCE_REVOKED', false],
+    ['TIMEOUT', 503, 'BUSY', true],
+  ];
+  for (const [code, status, expectedCode, retryable] of cases) {
+    injected = makeIpc(code);
+    const localBackend = createMobileArtistSearchBackend({
+      auth: {
+        async authenticate() { return principal('device.A'); },
+        async assertCurrent() {},
+      },
+      catalog: {
+        async getAlbum() { throw new Error('unused'); },
+        async getTrack() { throw new Error('unused'); },
+      },
+      artists: {
+        async listArtists(q) { return { ...q, items: [], total: 0, revision: 'r1', hasMore: false }; },
+        async getArtist() { throw injected!; },
+        async listArtistAlbums() { throw injected!; },
+        async listArtistTracks() { throw injected!; },
+        async search() { throw injected!; },
+        async suggest() { return { keywords: [] }; },
+        async artistMatches() { return []; },
+        async bindArtist() { throw injected!; },
+        async playLocalSelection() { throw injected!; },
+      },
+      async assertCatalogCurrent() {},
+      async providerDirectory() { throw new Error('unused'); },
+      cursorKey: new Uint8Array(32).fill(9),
+    });
+    t.after(() => localBackend.close());
+    await assert.rejects(localBackend.dispatch(f.input('/mobile/v1/search/tracks?q=music&source=local')), (err: unknown) => {
+      assert.ok(err instanceof MobileServiceError);
+      assert.equal(err.status, status);
+      assert.equal(err.code, expectedCode);
+      assert.equal(err.retryable, retryable);
+      return true;
+    });
+  }
+});

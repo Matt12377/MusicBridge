@@ -299,8 +299,11 @@ export function createLocalArtistSearchService(options: {
       const readiness = new Promise<'ready' | 'preparing'>((resolve, reject) => { resolveReadiness = resolve; rejectReadiness = reject; });
       void readiness.catch(() => undefined);
       const preparing = () => { announced = true; resolveReadiness('preparing'); };
-      // 没有成功水位时，即便原 Owner 正在核对根目录，也可立即报告首次准备。
-      if (!sourceMark(open())) preparing();
+      // 没有成功水位或已滞后于当前原修订时，立即报告准备状态，避免交互请求空等整轮刷新。
+      const previous = sourceMark(open());
+      let currentRevision: string | null = null;
+      try { currentRevision = options.localAlbums.privateMobile.revision(); } catch { /* 原修订暂不可读时交给 refresh。 */ }
+      if (!previous || currentRevision !== null && previous.revision !== currentRevision) preparing();
       const task = (async () => {
         await options.beforeRefresh?.();
         try { await update(preparing); } finally { options.afterRefresh?.(); }
