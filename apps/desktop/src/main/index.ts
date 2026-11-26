@@ -3265,7 +3265,19 @@ app.on('before-quit', (event) => {
   })
 })
 
-app.on('will-quit', () => { lifecycleProbe.mark('will-quit'); packagedRouteProbe?.emit('main.willQuit'); packagedRendererProbe?.emit('main.willQuit'); collectionReadonlyProbe?.emit('main.willQuit'); collectionScaleProbe?.emit('main.willQuit') })
+app.on('will-quit', () => {
+  lifecycleProbe.mark('will-quit')
+  packagedRouteProbe?.emit('main.willQuit')
+  packagedRendererProbe?.emit('main.willQuit')
+  collectionReadonlyProbe?.emit('main.willQuit')
+  collectionScaleProbe?.emit('main.willQuit')
+  // 仅在全部业务收口（Core/Owner/Mobile/Outbox/Probe）明确确认完成后挂载 unref 兜底：
+  // 正常退出时几十毫秒内自然结束不会触发；若底层线程因 macOS Keychain 授权等阻塞滞留，防止僵尸 Main 残留（R-021）。
+  if (localWorkbenchShutdownConfirmed && !isStartupTest && !isUiE2e) {
+    const exitGuard = setTimeout(() => { app.exit(0) }, 3000)
+    exitGuard.unref()
+  }
+})
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' && !quitAfterCoreShutdown) {
