@@ -1663,9 +1663,20 @@ export function createLocalCatalogStore(access: Access) {
     const highWater=Number(db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()!.n)
     if(!Number.isSafeInteger(highWater)||highWater<previous.highWater)return corrupt()
     if(highWater===previous.highWater)return previous
+    const rows=db.prepare("SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? AND rowid<=? AND operation IN (?,?,?,?,?,?,?,?,'relink-root','move-asset','replace-asset','select-asset') ORDER BY rowid").all(previous.highWater,highWater,LOCAL_WORKBENCH_JOURNAL_OPERATION,LOCAL_LYRICS_JOURNAL_OPERATION,LOCAL_CUE_OUTPUT_OPERATION,LOCAL_SCAN_SETTINGS_OPERATION,LOCAL_WORKBENCH_MB_ONLY_OPERATION,LOCAL_LYRICS_PHYSICAL_OPERATION,LOCAL_LIBRARY_MANAGEMENT_OPERATION,LOCAL_LYRICS_ROOT_OPERATION)
+    if(!rows.length){if(!db.isTransaction)previous.highWater=highWater;return previous}
+    if(rows.every(row=>row.operation==='move-asset'||row.operation==='replace-asset'||row.operation==='select-asset')){
+      let lastOrdinal=previous.highWater
+      for(const row of rows){boundedRow(row);lastOrdinal=Number(row._ledger_rowid)}
+      if(!previous.lyrics.size){if(!db.isTransaction)previous.highWater=highWater;return previous}
+      const lyrics=new Map([...previous.lyrics].map(([id,p])=>[id,{...p,latest:new Map(p.latest),inventory:new Map(),jobOrigins:new Map(p.jobOrigins),pending:null,highWater:lastOrdinal}]))
+      const candidate:WorkbenchAudit={...previous,highWater,lyrics}
+      if(!db.isTransaction)workbenchAudits.set(db,candidate)
+      return candidate
+    }
     const candidate=copyWorkbenchAudit(previous)
     // 正常同Ownerappend会同步发布cache；此路径仍审本域完整增量，不丢截断尾部。
-    for(const row of db.prepare("SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid>? AND rowid<=? AND operation IN (?,?,?,?,?,?,?,?,'relink-root','move-asset','replace-asset','select-asset') ORDER BY rowid").iterate(previous.highWater,highWater,LOCAL_WORKBENCH_JOURNAL_OPERATION,LOCAL_LYRICS_JOURNAL_OPERATION,LOCAL_CUE_OUTPUT_OPERATION,LOCAL_SCAN_SETTINGS_OPERATION,LOCAL_WORKBENCH_MB_ONLY_OPERATION,LOCAL_LYRICS_PHYSICAL_OPERATION,LOCAL_LIBRARY_MANAGEMENT_OPERATION,LOCAL_LYRICS_ROOT_OPERATION))projectWorkbenchRow(candidate,row)
+    for(const row of rows)projectWorkbenchRow(candidate,row)
     for(const p of candidate.workbench.values())assertLocalWorkbenchJournalComplete(p)
     for(const p of candidate.lyrics.values())assertLocalLyricsJournalComplete(p)
     for(const p of candidate.cue.values())assertLocalCueOwnerComplete(p)
@@ -1673,7 +1684,7 @@ export function createLocalCatalogStore(access: Access) {
     for(const p of candidate.lyricsPhysical.values())assertLocalLyricsPhysicalComplete(p)
     for(const p of candidate.management.values())assertLocalLibraryManagementComplete(p)
     for(const p of candidate.lyricsRoot.values())assertLocalLyricsRootComplete(p)
-    candidate.highWater=highWater;workbenchAudits.set(db,candidate);return candidate
+    candidate.highWater=highWater;if(!db.isTransaction)workbenchAudits.set(db,candidate);return candidate
   }
   function appendWorkbenchRows(db:DatabaseSync,previous:WorkbenchAudit,rows:readonly Record<string,string>[],action:string,captureWrite?:LocalAlbumCaptureWrite,rootRelinkCertificate?:AuditCertificate):void{
     const originalCertificate=certificateFor(db),certificate=rootRelinkCertificate??originalCertificate,candidate=copyWorkbenchAudit(previous),before=Number(db.prepare('SELECT total_changes() n').get()!.n)

@@ -249,7 +249,7 @@ interface DirectoryHints { entries: Map<string, DirectoryHint>; bytes: number }
 const directoryHints = new WeakMap<DatabaseSync, DirectoryHints>()
 const HINT_MAX_ITEMS = 4096, HINT_MAX_BYTES = 2 * 1024 * 1024
 interface CueSnapshot {
-  payloads: Map<number, string>; rootRows: Map<string, number[]>; directories: Map<string, number[]>; unsafe: Set<string>; unknownRoots: Set<string>; bytes: number
+  payloads: Map<number, string>; rootRows: Map<string, number[]>; directories: Map<string, number[]>; unsafe: Set<string>; unknownRoots: Set<string>; staleRoots: Set<string>; bytes: number
 }
 interface CueEntry { barrier: string; author: SqlAuthor; rootId: string | null; snapshot: CueSnapshot | null }
 const cueSnapshots = new WeakMap<DatabaseSync, CueEntry>()
@@ -450,16 +450,18 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   install('mb_album_scan', (rootId, relative) => cached(JSON.stringify(['scan', rootId, relative]), () => scanPayload(codec.scanState(String(rootId), String(relative)))))
   if (codec.scanStateProjected) install('mb_album_scan_projected', (rootId, relative, data, count, assetRootId, assetRelative) => cached(JSON.stringify(['scan', rootId, relative]),
     () => scanPayload(codec.scanStateProjected!(String(rootId), String(relative), data, count, assetRootId, assetRelative))))
-  function decodeCue(raw: unknown): { payload: string; rootId: string; directory: string; physical: Set<string>; unknown: boolean } {
+  function decodeCue(raw: unknown): { payload: string; rootId: string; directory: string; physical: Set<string>; unknown: boolean; stale: boolean } {
     const cue = codec.cue(raw), result = cue.item.result; let current = cue.item.outcome === 'accepted' && result !== null
     const physical = new Set<string>(); let unknown = false
     if (current) for (const item of result!.tracks) { const ref = item.assetReference, root = roots.get(ref.libraryRootId)?.root, row = statement('SELECT * FROM local_catalog_assets WHERE id=?').get(ref.assetId), scan = codec.scanState(ref.libraryRootId, ref.relative), asset = row ? codec.asset(row) : null
       if (row && asset?.libraryRootId === cue.libraryRootId && typeof row.relative === 'string' && isLocalAlbumPrivateRelative(row.relative)) physical.add(parent(row.relative)); else unknown = true
       if (!root || !asset || root.id !== cue.libraryRootId || ref.sourceRootId !== cue.sourceRootId || root.sourceRootId !== ref.sourceRootId || root.revision !== ref.rootRevision || row!.relative !== ref.relative || asset.fileRevision !== ref.fileRevision || asset.locationRevision !== ref.locationRevision || scan?.signature !== ref.signature) current = false }
     const ids = result?.tracks.map(item => item.assetReference.assetId) ?? []
-    if (ids.length && (!physical.size || !current)) unknown = true
+    // 所有引用资产都已在当前库核出真实物理目录时，即使根/文件修订已变(unresolved)，其影响目录闭包仍完全确定；仅缺资产/未知目录才标 unknown，陈旧引用单记 stale。
+    if (ids.length && !physical.size) unknown = true
+    const stale = ids.length > 0 && !current
     const directory = parent(cue.item.relative)
-    return { rootId: cue.libraryRootId, directory, physical, unknown, payload: JSON.stringify({ rootId: cue.libraryRootId, directory, relative: cue.item.relative, revision: hash(cue), status: cue.item.outcome === 'rejected' ? 'failed' : current ? 'ready' : 'unresolved', audioAssetIds: [...new Set(ids)], alreadySplit: current && ids.length > 0 && new Set(ids).size === ids.length }) }
+    return { rootId: cue.libraryRootId, directory, physical, unknown, stale, payload: JSON.stringify({ rootId: cue.libraryRootId, directory, relative: cue.item.relative, revision: hash(cue), status: cue.item.outcome === 'rejected' ? 'failed' : current ? 'ready' : 'unresolved', audioAssetIds: [...new Set(ids)], alreadySplit: current && ids.length > 0 && new Set(ids).size === ids.length }) }
   }
   install('mb_album_cue_row', (rowId, raw) => {
     const saved = operationCue ?? cueSnapshots.get(db)
@@ -574,8 +576,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       LEFT JOIN organization_siblings g ON g.root_id=f.root_id AND g.parent_directory=f.parent_directory
       WHERE p.depth<64 AND mb_album_boundary(p.root_id,p.directory,f.direct_count,coalesce(g.numbered_siblings,0),coalesce(g.track_siblings,0))<>p.directory),
     organization_boundaries AS MATERIALIZED(SELECT root_id,physical_directory,min(directory) directory FROM organization_boundary_steps GROUP BY root_id,physical_directory),
-    source_rows AS MATERIALIZED(SELECT a.*,CASE WHEN mb_album_organization(a.root_id)='album' THEN '' ELSE coalesce(b.directory,a.physical_directory) END directory
-      FROM source_audio a LEFT JOIN organization_boundaries b ON b.root_id=a.root_id AND b.physical_directory=a.physical_directory)` : `source_rows AS MATERIALIZED(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,mb_album_parent(a.relative) directory,mb_album_sort(a.relative) sort_relative,
+    source_rows AS(SELECT a.*,CASE WHEN mb_album_organization(a.root_id)='album' THEN '' ELSE coalesce(b.directory,a.physical_directory) END directory
+      FROM source_audio a LEFT JOIN organization_boundaries b ON b.root_id=a.root_id AND b.physical_directory=a.physical_directory)` : `source_rows AS(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,mb_album_parent(a.relative) directory,mb_album_sort(a.relative) sort_relative,
       m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
@@ -587,19 +589,15 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     source_metadata AS MATERIALIZED(SELECT c.id,${fields.flatMap(field => [`c.raw_${field}`, `c.effective_${field}`]).join(',')} FROM candidates c WHERE mb_album_root(c.root_id)=1
       AND (@root IS NULL OR c.root_id=@root) AND ${directoryGuard('c.relative')}),
     ${sourceRowsSql},
-    scan_evidence AS MATERIALIZED(SELECT s.id,s.asset_record_id,s.root_id,s.relative,${memberScan} scan_json FROM source_rows s),
-    relation_keys AS MATERIALIZED(SELECT s.id,l.id relation_id,
-      mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) album_key
-      FROM source_rows s JOIN scan_evidence e ON e.id=s.id AND e.asset_record_id=s.asset_record_id AND e.root_id=s.root_id AND e.relative=s.relative
-      LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1),
+    scan_evidence AS MATERIALIZED(SELECT s.*,${memberScan} scan_json FROM source_rows s),
     prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,
-      k.album_key,
-      ${selectedRevision} selected_revision,e.scan_json,
+      mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) album_key,
+      ${selectedRevision} selected_revision,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.disc') ELSE s.source_disc END disc,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.trackNumber') ELSE s.source_track END track_number,
       json_extract(l.data,'$.sequence') relation_sequence
-      FROM relation_keys k JOIN source_rows s ON s.id=k.id JOIN scan_evidence e ON e.id=s.id AND e.asset_record_id=s.asset_record_id AND e.root_id=s.root_id AND e.relative=s.relative
-      LEFT JOIN local_catalog_edition_tracks l ON l.id=k.relation_id ${selection}),
+      FROM scan_evidence s
+      LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
     member_evidence AS(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
       relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,
@@ -919,7 +917,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   function currentCues(rootId: string | null): CueSnapshot | null {
     const previous = cueEntry(rootId)
     if (previous) return previous.snapshot
-    const started = performance.now(), value: CueSnapshot = { payloads: new Map(), rootRows: new Map(), directories: new Map(), unsafe: new Set(), unknownRoots: new Set(), bytes: 0 }
+    const started = performance.now(), value: CueSnapshot = { payloads: new Map(), rootRows: new Map(), directories: new Map(), unsafe: new Set(), unknownRoots: new Set(), staleRoots: new Set(), bytes: 0 }
     let complete = true, allocation = 0
     for (const row of statement(cueRows).iterate(rootBindings(rootId))) {
       assertReadActive()
@@ -935,6 +933,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       const rootRows = value.rootRows.get(cue.rootId) ?? []; rootRows.push(rowId); value.rootRows.set(cue.rootId, rootRows)
       value.bytes += 8; allocation += 16
       if (cue.unknown && !value.unknownRoots.has(cue.rootId)) { value.unknownRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
+      if (cue.stale && !value.staleRoots.has(cue.rootId)) { value.staleRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
       const directories = new Set([cue.directory, ...cue.physical])
       for (const directory of directories) {
         const key = groupIdentity(cue.rootId, directory), list = value.directories.get(key) ?? []
@@ -1075,7 +1074,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     if(selected.size>512)return null
     if(!selected.size)return previous
     const value:CueSnapshot={payloads:new Map(previous.payloads),rootRows:new Map([...previous.rootRows].map(([key,list])=>[key,[...list]])),
-      directories:new Map([...previous.directories].map(([key,list])=>[key,[...list]])),unsafe:new Set(previous.unsafe),unknownRoots:new Set(previous.unknownRoots),bytes:0}
+      directories:new Map([...previous.directories].map(([key,list])=>[key,[...list]])),unsafe:new Set(previous.unsafe),unknownRoots:new Set(previous.unknownRoots),staleRoots:new Set(previous.staleRoots),bytes:0}
     for(const selectedCue of selected.values()){
       assertReadActive()
       const directory=parent(selectedCue.relative),key=groupIdentity(selectedCue.rootId,directory)
@@ -1085,6 +1084,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       const cue=decodeCue(row.data),rowId=Number(row.cue_rowid)
       // 新CUE可更新本目录；任何跨目录或尚未核实的引用仍走原root全集，不按sidecar早裁。
       if(cue.rootId!==selectedCue.rootId||cue.directory!==directory||cue.unknown||[...cue.physical].some(value=>value!==directory))return null
+      if(cue.stale)value.staleRoots.add(cue.rootId)
       for(const oldId of [...(value.directories.get(key)??[])]){
         const raw=value.payloads.get(oldId)
         if(!raw||JSON.parse(raw).relative!==selectedCue.relative)continue
@@ -1105,6 +1105,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     for(const [key,list] of value.directories){assertReadActive();const bytes=Buffer.byteLength(key);value.bytes+=bytes+list.length*8;allocation+=bytes*4+256+list.length*16}
     for(const key of value.unsafe){assertReadActive();const bytes=Buffer.byteLength(key);value.bytes+=bytes;allocation+=bytes*4+128}
     for(const key of value.unknownRoots){assertReadActive();value.bytes+=Buffer.byteLength(key);allocation+=256}
+    for(const key of value.staleRoots){assertReadActive();value.bytes+=Buffer.byteLength(key);allocation+=256}
     // 共享原字符串，但旧/新Map、数组及本次拼包的临时分配也计入原独立CUE预算。
     allocation+=(previous.payloads.size+previous.rootRows.size+previous.directories.size+previous.unsafe.size+previous.unknownRoots.size)*64
     return value.payloads.size<=CUE_MAX_ITEMS&&value.directories.size<=CUE_MAX_ITEMS&&value.bytes<=CUE_MAX_BYTES&&allocation<=CUE_MAX_ALLOCATION?value:null
@@ -1225,7 +1226,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       || hint.rootPin !== rootPin(request.rootId) || hint.organizationPin !== organizationPin(request.rootId)) return null
     // 同当前结构水位的原CUE全集已经逐项核过；这里只取sidecar或实际引用涉及目标目录的完整闭包。
     const cue = currentCues(request.rootId)
-    if (!cue || cue.unknownRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, hint.directory))) return null
+    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, hint.directory))) return null
     saved!.entries.delete(key); saved!.entries.set(key, hint)
     return { directory: hint.directory, cuePayloads: packCues(cue, request.rootId, hint.directory) }
   }
@@ -1249,7 +1250,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     // 与mb_album_key共用原codec的title→artist→album预算；根目录组仍忽略原标题与版本词。
     if (request.albumKey !== `directory-${hash([request.rootId, directory, directory === '' ? '' : seed.rawMetadata.album?.trim() ?? '', directory === '' ? [] : versions])}`) return null
     const cue = currentCues(request.rootId)
-    if (!cue || cue.unknownRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, directory))) return null
+    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, directory))) return null
     assertReadActive()
     return { directory, cuePayloads: packCues(cue, request.rootId, directory) }
   }
@@ -1266,7 +1267,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       || raw.directory !== raw.physical_directory || !isLocalAlbumPrivateRelative(raw.physical_directory, true)) return null
     // 跨目录CUE、未知引用或未完整核验的CUE投影不能证明目录闭包，继续原全根SQL。
     const cue = currentCues(request.rootId)
-    if (!cue || cue.unknownRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, raw.physical_directory))) return null
+    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, raw.physical_directory))) return null
     assertReadActive()
     return { directory: raw.physical_directory, cuePayloads: packCues(cue, request.rootId, raw.physical_directory) }
   }

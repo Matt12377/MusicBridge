@@ -295,3 +295,23 @@ test('扫描重分组后的旧claim缺组：多次拒绝仍保当前Compact/CUE�
   assert.equal(codeCount(next.events, 'COMPACT_SCAN_DELTA'), 1); assert.equal(codeCount(next.events, 'COMPACT_BUILT'), 0)
   assert.deepEqual(next.page, await f.cold(), '后继增量还须有原CUE投影作者，不能只保Compact而丢CUE')
 })
+
+test('扫描Compact增量：同目录未解(unresolved)CUE不污染整根unknownRoots，后续批次仍走局部增量', async t => {
+  const events = observe(t), f = await fixture(t)
+  f.submit([accepted('同目录CUE/整轨.wav'), accepted('其它专辑/01.wav')])
+  f.submit([], [f.cue('同目录CUE/disc.cue', '同目录CUE/整轨.wav')])
+  const baseline = await read(f.owner, events)
+  assert.equal(codeCount(baseline.events, 'COMPACT_BUILT'), 1)
+  // 替换同目录音频后，旧 CUE 变为 unresolved，但引用资产仍在同目录，不能把整根打成 unknownRoots。
+  f.submit([accepted('同目录CUE/整轨.wav', '同目录CUE', '替换后签名')])
+  const afterReplace = await read(f.owner, events)
+  assert.equal(codeCount(afterReplace.events, 'COMPACT_SCAN_DELTA'), 1)
+  assert.equal(codeCount(afterReplace.events, 'COMPACT_BUILT'), 0)
+  assert.deepEqual(afterReplace.page, await f.cold())
+  // 随后扫描无关目录，仍须命中 COMPACT_SCAN_DELTA，不能退回全库 COMPACT_BUILT。
+  f.submit([accepted('新增专辑/01.wav')])
+  const unrelated = await read(f.owner, events)
+  assert.equal(codeCount(unrelated.events, 'COMPACT_SCAN_DELTA'), 1)
+  assert.equal(codeCount(unrelated.events, 'COMPACT_BUILT'), 0)
+  assert.deepEqual(unrelated.page, await f.cold())
+})

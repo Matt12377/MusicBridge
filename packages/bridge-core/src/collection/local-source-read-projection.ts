@@ -114,7 +114,12 @@ export function createLocalSourceReadProjection(options: { projection: DatasetPr
       const abort = (): void => cancel('SOURCE_READ_CANCELLED');
       const waiter: Waiter = { id: randomUUID(), payload: structuredClone(payload), read, queuedAt: performance.now(), running: false, settled: false,
         resolve, reject: fail, detach() { if (timer) clearTimeout(timer); read?.signal?.removeEventListener('abort', abort); } };
-      pending.push(waiter); read?.signal?.addEventListener('abort', abort, { once: true });
+      // 前台封面展示读优先于排队中的后台扫描，防止高并发扫描饿死首屏封面；同类请求仍保持 FIFO 且不超总槽数。
+      if (waiter.payload.purpose === 'local-album-display') {
+        const firstScan = pending.findIndex(item => item.payload.purpose !== 'local-album-display');
+        if (firstScan >= 0) pending.splice(firstScan, 0, waiter); else pending.push(waiter);
+      } else pending.push(waiter);
+      read?.signal?.addEventListener('abort', abort, { once: true });
       if (read?.deadlineAtMs !== undefined) timer = setTimeout(() => cancel('SOURCE_READ_DEADLINE'), Math.max(1, read.deadlineAtMs - performance.now()));
       if (read?.signal?.aborted) abort(); else if (read?.deadlineAtMs !== undefined && performance.now() >= read.deadlineAtMs) cancel('SOURCE_READ_DEADLINE');
       logLibraryOperation('scan', 'source.read-queue', 'start', { id: waiter.id, active: active.size, pending: pending.length }); pump();

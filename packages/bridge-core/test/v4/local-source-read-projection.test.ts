@@ -71,6 +71,24 @@ test('bulk-v2 来源 FIFO：八槽已满时显示等待原下一槽，后来的�
   assert.equal(f.peak(), 8); assert.equal(f.turn.inspect().active, 0); assert.equal(f.turn.inspect().pending, 0); await f.turn.close();
 });
 
+test('bulk-v2 来源调度：排队中前台封面展示读优先于后续后台扫描，避免扫描饿死封面且严格不超八槽', async t => {
+  const f = fixture(t, randomUUID(), 8), originals = await Promise.all(Array.from({ length: 8 }, () => f.acquire()));
+  let scanSettled = false;
+  const queuedScan = f.acquire().then(value => { scanSettled = true; return value; });
+  const display = f.acquire(undefined, undefined, true);
+  await nextTurn();
+  assert.equal(f.turn.inspect().pending, 2);
+  await f.release(originals[0]!);
+  const shown = await display;
+  assert.equal(shown.status, 'granted');
+  assert.equal(scanSettled, false, '前台封面展示读应先于排队中的后台扫描取得下一槽。');
+  await f.release(originals[1]!);
+  const scanPermit = await queuedScan;
+  assert.equal(scanPermit.status, 'granted');
+  await Promise.all([...originals.slice(2), shown, scanPermit].map(value => f.release(value)));
+  assert.equal(f.peak(), 8); assert.equal(f.turn.inspect().active, 0); assert.equal(f.turn.inspect().pending, 0); await f.turn.close();
+});
+
 test('bulk-v2 来源 FIFO：八个迟到授予在取消或关停后全部收回，失败释放仍保留八个真实槽', async t => {
   for (const mode of ['cancel', 'close', 'stale'] as const) await t.test(mode, async child => {
     const f = fixture(child, randomUUID(), 8), reply = deferred<void>(), entered = deferred<void>(), controls = Array.from({ length: 8 }, () => new AbortController());

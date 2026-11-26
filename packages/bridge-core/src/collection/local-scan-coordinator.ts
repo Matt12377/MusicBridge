@@ -694,7 +694,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
           flushChain=flushChain.then(()=>flushFailure ? undefined:flush(finish)).catch(error=>{flushFailure=error;control.abort(error);});
           return flushChain;
         };
-        const timer=setInterval(()=>{void requestFlush();},SCAN_FLUSH_MS);timer.unref?.();
+        const flushMs=frozenSettings.get(jobId)?.readerConcurrency===8 ? 1000 : SCAN_FLUSH_MS;
+        const timer=setInterval(()=>{void requestFlush();},flushMs);timer.unref?.();
         let parseFailure:unknown;
         try {
           await scheduleScanAlbums(discovery.entries.slice(consumed).map(entry=>entry.relative),frozenSettings.get(jobId)?.albumConcurrency ?? LOCAL_SCAN_DEFAULT_SETTINGS.albumConcurrency,

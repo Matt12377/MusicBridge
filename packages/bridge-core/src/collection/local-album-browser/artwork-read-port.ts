@@ -689,16 +689,16 @@ export function createLocalAlbumArtworkReader(options: {
     checkInventory()
     if (!dto.isCollectionId(options.datasetId)) return null
     const store = options.repository.privateLocalAlbumArtworkResources
-    if (!store || !authority(rootId)) return null
+    const currentAuthority = store ? authority(rootId) : null
+    if (!store || !currentAuthority) return null
     const currentScope = inventoryScope, key = JSON.stringify([options.datasetId, rootId, albumKey])
     if (currentScope?.cached.has(key)) return currentScope.cached.get(key)!
     const remember = (state: 'available' | 'missing' | null): 'available' | 'missing' | null => { if (currentScope && currentScope.cached.size < 100_000) currentScope.cached.set(key, state); return state }
     const entry = localResource(rootId, albumKey, () => store.lookup(options.datasetId!, rootId, albumKey))
-    if (!entry) return remember(null)
+    if (!entry || entry.binding.authority !== currentAuthority) return remember(null)
     // SQL当前代表与资源原代表精确相同才省membership读取；旧代表仍可能合法，错配必须走原完整核验。
-    const currentAuthority = projected ? authority(rootId) : null
     const current = projected && projected.albumKey === albumKey && projected.rootId === rootId && projected.editionId === entry.binding.editionId
-      && projected.representativeTrackId === entry.binding.representativeTrackId && currentAuthority
+      && projected.representativeTrackId === entry.binding.representativeTrackId
       ? { datasetId: options.datasetId!, rootId, albumKey, authority: currentAuthority, membership: projected.membership, editionId: projected.editionId, representativeTrackId: projected.representativeTrackId }
       : resourceBinding({ albumKey, rootId, editionId: entry.binding.editionId, representativeTrackId: entry.binding.representativeTrackId, revision: '0'.repeat(64) })
     return remember(current && same(current, entry.binding) && !legacyDiscNegativeNeedsProbe({ albumKey, rootId, editionId: entry.binding.editionId,
