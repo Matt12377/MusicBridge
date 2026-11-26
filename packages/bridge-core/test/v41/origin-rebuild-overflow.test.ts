@@ -21,7 +21,7 @@ const { createCollectionRepository } = await import('../../src/collection/reposi
 const { verifyLocalCatalogDatabase } = await import('../../src/collection/local-catalog-store.js');
 const { verifyLocalScanDatabase } = await import('../../src/collection/local-scan-store.js');
 const { authorizeSourceDirectory } = await import('../../src/recording/source-files.js');
-const maximumBytes = 32 * 1024 * 1024;
+const maximumBytes = originalOrigin.SCAN_ORIGIN_INDEX_MAX_BYTES;
 const expected = { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz: 48000,
   channels: 2, bitsPerSample: 16, durationMs: 1000, evidence: 'bounded-parser-reported' };
 

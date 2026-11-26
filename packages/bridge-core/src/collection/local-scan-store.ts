@@ -18,7 +18,7 @@ import type { RelocationReadAccess } from './source-relocation-verify.js';
 import type { ScanReadFacts, ScanFileState } from './local-scan-facts.js';
 import { METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION, CUE_INPUT_SCAN_VERSION } from '../library/metadata-reader-types.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
-import { createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, continueReadonlyQueueScanOrigins,
+import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, continueReadonlyQueueScanOrigins,
   captureScanOriginIndexState, restoreScanOriginIndexState, type ScanOriginIndexState } from './local-scan-origin-index.js';
 import type { LocalWorkbenchDirectoryFactsRequest, LocalWorkbenchDirectoryFacts } from './local-library-workbench/read-service.js';
 import { catalogFileParametersBranch, type CatalogFileParametersBranchStage } from '../mobile/catalog-private-trace.js';
@@ -465,7 +465,7 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
         if (!dto.isCollectionId(row.id) || !dto.isCollectionId(row.library_root_id)) return corrupt();
         result.set(row.id, row.library_root_id); index.bytes += (row.id.length + row.library_root_id.length) * 2 + 128;
       }
-      if (index.bytes > 32 * 1024 * 1024) { index.overflow = true; throw new Error('扫描候选超过内存预算。'); }
+      if (index.bytes > SCAN_ORIGIN_INDEX_MAX_BYTES) { index.overflow = true; throw new Error('扫描候选超过内存预算。'); }
       return result;
     });
     let cursor = 0;

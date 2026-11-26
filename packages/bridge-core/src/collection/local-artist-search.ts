@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import { setImmediate as yieldOwner } from 'node:timers/promises';
 import { pinyin } from 'pinyin-pro';
 import {
@@ -33,16 +33,33 @@ const albumIdentity = (rootId: string, albumKey: string) => JSON.stringify([root
 type Row = Record<string, unknown>;
 interface SourceMark { revision: string; highWater: number }
 interface SearchForms { original: string; full: string; initials: string }
+interface SingleForm { original: string; fullSpaced: string; fullCompact: string; initials: string }
+type FormCache = Map<string, SingleForm>;
+const MAX_FORM_CACHE = 50_000;
+function singleSearchForm(value: string, cache?: FormCache): SingleForm {
+  const cached = cache?.get(value);
+  if (cached) return cached;
+  const original = fold(value);
+  const syllables = pinyin(value, { toneType: 'none', type: 'array' });
+  const normalized = syllables.map(fold).filter(Boolean);
+  const entry: SingleForm = {
+    original,
+    fullSpaced: normalized.join(' '),
+    fullCompact: normalized.join(''),
+    initials: normalized.map(part => [...part][0] ?? '').join(''),
+  };
+  if (cache && cache.size < MAX_FORM_CACHE) cache.set(value, entry);
+  return entry;
+}
 /** 转写只发生于文档变更；查询仅访问已持久化的原文、全拼和首字母。 */
-export function localArtistSearchForms(values: readonly string[]): SearchForms {
+export function localArtistSearchForms(values: readonly string[], cache?: FormCache): SearchForms {
   const originals: string[] = [], full: string[] = [], initials: string[] = [];
   for (const value of values) {
     if (!value.trim()) continue;
-    originals.push(fold(value));
-    const syllables = pinyin(value, { toneType: 'none', type: 'array' });
-    const normalized = syllables.map(fold).filter(Boolean);
-    full.push(normalized.join(' '), normalized.join(''));
-    initials.push(normalized.map(part => [...part][0] ?? '').join(''));
+    const entry = singleSearchForm(value, cache);
+    originals.push(entry.original);
+    full.push(entry.fullSpaced, entry.fullCompact);
+    initials.push(entry.initials);
   }
   return { original: originals.join(' '), full: full.join(' '), initials: initials.join(' ') };
 }
@@ -76,6 +93,14 @@ export function createLocalArtistSearchService(options: {
   afterRefresh?(): void;
 }) {
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
+  const statementCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+  function stmt(db: DatabaseSync, text: string): StatementSync {
+    let map = statementCache.get(db);
+    if (!map) { map = new Map(); statementCache.set(db, map); }
+    let prepared = map.get(text);
+    if (!prepared) { prepared = db.prepare(text); map.set(text, prepared); }
+    return prepared;
+  }
   const lifetime = new AbortController();
   let refreshReadiness: Promise<'ready' | 'preparing'> | null = null;
   let preparationFailure: { error: unknown; revision: string | null } | null = null;
@@ -115,59 +140,71 @@ export function createLocalArtistSearchService(options: {
       return typeof value.revision === 'string' && Number.isSafeInteger(value.highWater) && value.highWater >= 0 ? value : null;
     } catch { return null; }
   }
-  function document(db: DatabaseSync, kind: 'artist' | 'album' | 'track', id: string, values: string[]): void {
-    const forms = localArtistSearchForms(values);
-    const previous = db.prepare('SELECT rowid,original,full,initials FROM documents WHERE kind=? AND id=?').get(kind, id);
+  function document(db: DatabaseSync, kind: 'artist' | 'album' | 'track', id: string, values: string[], bulk = false, formCache?: FormCache): void {
+    const forms = localArtistSearchForms(values, formCache);
+    if (bulk) {
+      stmt(db, `INSERT INTO documents(kind,id,original,full,initials) VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
+        original=excluded.original,full=excluded.full,initials=excluded.initials`)
+        .run(kind, id, forms.original, forms.full, forms.initials);
+      return;
+    }
+    const previous = stmt(db, 'SELECT rowid,original,full,initials FROM documents WHERE kind=? AND id=?').get(kind, id);
     if (previous && previous.original === forms.original && previous.full === forms.full && previous.initials === forms.initials) return;
-    if (previous) db.prepare("INSERT INTO documents_fts(documents_fts,rowid,original,full,initials) VALUES('delete',?,?,?,?)")
+    if (previous) stmt(db, "INSERT INTO documents_fts(documents_fts,rowid,original,full,initials) VALUES('delete',?,?,?,?)")
       .run(previous.rowid!, previous.original!, previous.full!, previous.initials!);
-    db.prepare(`INSERT INTO documents(kind,id,original,full,initials) VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
+    stmt(db, `INSERT INTO documents(kind,id,original,full,initials) VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
       original=excluded.original,full=excluded.full,initials=excluded.initials`)
       .run(kind, id, forms.original, forms.full, forms.initials);
-    const ordinal = db.prepare('SELECT rowid FROM documents WHERE kind=? AND id=?').get(kind, id)!.rowid!;
-    db.prepare('INSERT INTO documents_fts(rowid,original,full,initials) VALUES(?,?,?,?)').run(ordinal, forms.original, forms.full, forms.initials);
+    const ordinal = stmt(db, 'SELECT rowid FROM documents WHERE kind=? AND id=?').get(kind, id)!.rowid!;
+    stmt(db, 'INSERT INTO documents_fts(rowid,original,full,initials) VALUES(?,?,?,?)').run(ordinal, forms.original, forms.full, forms.initials);
   }
-  function forgetDocument(db: DatabaseSync, kind: string, id: string): void {
-    const previous = db.prepare('SELECT rowid,original,full,initials FROM documents WHERE kind=? AND id=?').get(kind, id);
+  function forgetDocument(db: DatabaseSync, kind: string, id: string, bulk = false): void {
+    if (bulk) {
+      stmt(db, 'DELETE FROM documents WHERE kind=? AND id=?').run(kind, id);
+      return;
+    }
+    const previous = stmt(db, 'SELECT rowid,original,full,initials FROM documents WHERE kind=? AND id=?').get(kind, id);
     if (!previous) return;
-    db.prepare("INSERT INTO documents_fts(documents_fts,rowid,original,full,initials) VALUES('delete',?,?,?,?)")
+    stmt(db, "INSERT INTO documents_fts(documents_fts,rowid,original,full,initials) VALUES('delete',?,?,?,?)")
       .run(previous.rowid!, previous.original!, previous.full!, previous.initials!);
-    db.prepare('DELETE FROM documents WHERE kind=? AND id=?').run(kind, id);
+    stmt(db, 'DELETE FROM documents WHERE kind=? AND id=?').run(kind, id);
   }
-  function putTrack(db: DatabaseSync, row: LocalAlbumSqlMobileRow, touchedAlbums: Set<string>, touchedArtists: Set<string>): void {
+  function putTrack(db: DatabaseSync, row: LocalAlbumSqlMobileRow, touchedAlbums: Set<string>, touchedArtists: Set<string>, bulk = false, formCache?: FormCache): void {
     if (!row.member || !isLocalAlbumSummary(row.album) || !isLocalLibraryTrackSummary(row.member.fact.summary)) return fail('UNAVAILABLE');
     const facts = row.member.fact.summary, performers = localMetadataArtists(facts.metadata), albumArtists = localMetadataArtists(facts.metadata, 'album');
     const albumId = albumIdentity(row.album.rootId, row.album.id);
     if (facts.asset.libraryRootId !== row.album.rootId) return fail('SNAPSHOT_CHANGED');
-    db.prepare('INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,performers=excluded.performers,album_artists=excluded.album_artists')
+    stmt(db, 'INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,performers=excluded.performers,album_artists=excluded.album_artists')
       .run(facts.track.id, JSON.stringify(facts), JSON.stringify(performers), JSON.stringify(albumArtists));
-    db.prepare('INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
+    stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
       .run(albumId, row.album.rootId, row.album.id, JSON.stringify(row.album));
-    db.prepare('INSERT OR IGNORE INTO members VALUES(?,?)').run(albumId, facts.track.id);
+    stmt(db, 'INSERT OR IGNORE INTO members VALUES(?,?)').run(albumId, facts.track.id);
     for (const name of performers) {
       const id = localArtistId(name); touchedArtists.add(id);
-      db.prepare('INSERT OR REPLACE INTO track_artists VALUES(?,?,?)').run(facts.track.id, id, name);
+      stmt(db, 'INSERT OR REPLACE INTO track_artists VALUES(?,?,?)').run(facts.track.id, id, name);
     }
     for (const name of albumArtists) touchedArtists.add(localArtistId(name));
     touchedAlbums.add(albumId);
-    document(db, 'track', facts.track.id, [facts.metadata.title ?? '', facts.metadata.album ?? '', facts.metadata.year ?? '', ...performers, ...albumArtists]);
+    document(db, 'track', facts.track.id, [facts.metadata.title ?? '', facts.metadata.album ?? '', facts.metadata.year ?? '', ...performers, ...albumArtists], bulk, formCache);
   }
   function forgetTrack(db: DatabaseSync, id: string, touchedAlbums: Set<string>, touchedArtists: Set<string>): void {
-    for (const row of db.prepare('SELECT album_id FROM members WHERE track_id=?').all(id)) touchedAlbums.add(String(row.album_id));
-    for (const row of db.prepare('SELECT artist_id FROM track_artists WHERE track_id=?').all(id)) touchedArtists.add(String(row.artist_id));
+    for (const row of stmt(db, 'SELECT album_id FROM members WHERE track_id=?').all(id)) touchedAlbums.add(String(row.album_id));
+    for (const row of stmt(db, 'SELECT artist_id FROM track_artists WHERE track_id=?').all(id)) touchedArtists.add(String(row.artist_id));
     forgetDocument(db, 'track', id);
-    db.prepare('DELETE FROM tracks WHERE id=?').run(id);
+    stmt(db, 'DELETE FROM tracks WHERE id=?').run(id);
   }
-  function rebuildAlbum(db: DatabaseSync, id: string, touchedArtists: Set<string>): void {
-    for (const row of db.prepare('SELECT artist_id FROM artist_albums WHERE album_id=?').all(id)) touchedArtists.add(String(row.artist_id));
-    db.prepare('DELETE FROM artist_albums WHERE album_id=?').run(id);
-    const row = db.prepare('SELECT payload FROM albums WHERE id=?').get(id);
+  function rebuildAlbum(db: DatabaseSync, id: string, touchedArtists: Set<string>, bulk = false, formCache?: FormCache): void {
+    if (!bulk) {
+      for (const row of stmt(db, 'SELECT artist_id FROM artist_albums WHERE album_id=?').all(id)) touchedArtists.add(String(row.artist_id));
+      stmt(db, 'DELETE FROM artist_albums WHERE album_id=?').run(id);
+    }
+    const row = stmt(db, 'SELECT payload FROM albums WHERE id=?').get(id);
     if (!row) return;
     const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
-    const members = db.prepare('SELECT t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=?').all(id);
+    const members = stmt(db, 'SELECT t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=?').all(id);
     if (!members.length && album.trackCount !== 0) {
-      forgetDocument(db, 'album', id);
-      db.prepare('DELETE FROM albums WHERE id=?').run(id); return;
+      forgetDocument(db, 'album', id, bulk);
+      stmt(db, 'DELETE FROM albums WHERE id=?').run(id); return;
     }
     const performers = new Map<string, string>(), explicitOwners = new Map<string, string>();
     const sets = new Set<string>();
@@ -179,22 +216,23 @@ export function createLocalArtistSearchService(options: {
     }
     // 缺专辑艺人时，只对整组一致的歌曲艺人回退；合辑不被分配给每位参与者。
     const owners = explicitOwners.size ? explicitOwners : sets.size === 1 ? performers : new Map<string, string>();
-    const relation = db.prepare('INSERT INTO artist_albums VALUES(?,?,?,?)');
+    const relation = stmt(db, 'INSERT INTO artist_albums VALUES(?,?,?,?)');
     for (const [artistId, name] of owners) { relation.run(artistId, id, 'albums', name); touchedArtists.add(artistId); }
     for (const [artistId, name] of performers) if (!owners.has(artistId)) { relation.run(artistId, id, 'appearsOn', name); touchedArtists.add(artistId); }
-    document(db, 'album', id, [album.title, ...owners.values(), ...performers.values(), album.versionLabel ?? '', album.year ?? '', album.sourceLabel ?? '']);
+    document(db, 'album', id, [album.title, ...owners.values(), ...performers.values(), album.versionLabel ?? '', album.year ?? '', album.sourceLabel ?? ''], bulk, formCache);
   }
-  function rebuildArtist(db: DatabaseSync, id: string): void {
-    const name = db.prepare(`SELECT name FROM (SELECT name FROM track_artists WHERE artist_id=? UNION ALL SELECT name FROM artist_albums WHERE artist_id=?) ORDER BY name LIMIT 1`).get(id, id)?.name;
+  function rebuildArtist(db: DatabaseSync, id: string, bulk = false, formCache?: FormCache): void {
+    const name = stmt(db, `SELECT name FROM (SELECT name FROM track_artists WHERE artist_id=? UNION ALL SELECT name FROM artist_albums WHERE artist_id=?) ORDER BY name LIMIT 1`).get(id, id)?.name;
     if (typeof name !== 'string') {
-      db.prepare('DELETE FROM artists WHERE id=?').run(id); forgetDocument(db, 'artist', id); return;
+      if (!bulk) stmt(db, 'DELETE FROM artists WHERE id=?').run(id);
+      forgetDocument(db, 'artist', id, bulk); return;
     }
-    const tracks = Number(db.prepare('SELECT count(*) n FROM track_artists WHERE artist_id=?').get(id)!.n);
-    const albums = Number(db.prepare("SELECT count(*) n FROM artist_albums WHERE artist_id=? AND relation='albums'").get(id)!.n);
-    const forms = localArtistSearchForms([name]);
-    db.prepare('INSERT INTO artists VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,sort_key=excluded.sort_key,album_count=excluded.album_count,track_count=excluded.track_count')
+    const tracks = Number(stmt(db, 'SELECT count(*) n FROM track_artists WHERE artist_id=?').get(id)!.n);
+    const albums = Number(stmt(db, "SELECT count(*) n FROM artist_albums WHERE artist_id=? AND relation='albums'").get(id)!.n);
+    const forms = localArtistSearchForms([name], formCache);
+    stmt(db, 'INSERT INTO artists VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,sort_key=excluded.sort_key,album_count=excluded.album_count,track_count=excluded.track_count')
       .run(id, name, forms.full, albums, tracks);
-    document(db, 'artist', id, [name]);
+    document(db, 'artist', id, [name], bulk, formCache);
   }
   async function update(preparing: () => void): Promise<void> {
     assertCurrent(); await options.localAlbums.privateMobile.refresh(); assertCurrent();
@@ -220,6 +258,7 @@ export function createLocalArtistSearchService(options: {
     };
     // 先把明确的准备状态送回各读取者，再开始共享索引；不让短请求等待整个事务。
     preparing(); await yieldSlice(true);
+    const formCache: FormCache = new Map();
     db.exec('BEGIN IMMEDIATE');
     try {
       if (rebuild) {
@@ -231,7 +270,7 @@ export function createLocalArtistSearchService(options: {
           if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
           for (const row of page.items) {
             const id = albumIdentity(row.album.rootId, row.album.id);
-            db.prepare('INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, row.album.rootId, row.album.id, JSON.stringify(row.album));
+            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, row.album.rootId, row.album.id, JSON.stringify(row.album));
             touchedAlbums.add(id);
             const pause = yieldSlice(); if (pause) await pause;
           }
@@ -245,7 +284,7 @@ export function createLocalArtistSearchService(options: {
           if (page.revision !== revision || total !== null && page.total !== total || page.total > 1_200_000) return fail('SNAPSHOT_CHANGED');
           total = page.total;
           for (const row of page.items) {
-            putTrack(db, row, touchedAlbums, touchedArtists);
+            putTrack(db, row, touchedAlbums, touchedArtists, true, formCache);
             const pause = yieldSlice(); if (pause) await pause;
           }
           if (offset + page.items.length >= page.total) break;
@@ -259,7 +298,7 @@ export function createLocalArtistSearchService(options: {
             const page = await readPage(mobileQuery({ trackId, offset }));
             if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
             for (const row of page.items) {
-              putTrack(db, row, touchedAlbums, touchedArtists);
+              putTrack(db, row, touchedAlbums, touchedArtists, false, formCache);
               const pause = yieldSlice(); if (pause) await pause;
             }
             if (offset + page.items.length >= page.total) break;
@@ -272,24 +311,29 @@ export function createLocalArtistSearchService(options: {
           const [rootId, albumKey] = JSON.parse(id) as [string, string];
           const page = await readPage(mobileQuery({ kind: 'groups', rootId, albumKey, limit: 1 }));
           if (page.revision !== revision || page.total > 1) return fail('SNAPSHOT_CHANGED');
-          if (page.items[0]) db.prepare('UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(page.items[0].album), id);
+          if (page.items[0]) stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(page.items[0].album), id);
           const pause = yieldSlice(); if (pause) await pause;
         }
       }
       let processed = 0;
       for (const id of touchedAlbums) {
-        check(); rebuildAlbum(db, id, touchedArtists);
+        check(); rebuildAlbum(db, id, touchedArtists, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
       for (const id of touchedArtists) {
-        check(); rebuildArtist(db, id);
+        check(); rebuildArtist(db, id, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
       check();
+      if (rebuild) {
+        db.exec("INSERT INTO documents_fts(documents_fts) VALUES('rebuild')");
+        check();
+      }
       if (options.collection.localCatalog.privateArtistSearchChanges(changes.highWater).highWater !== changes.highWater) return fail('SNAPSHOT_CHANGED');
-      db.prepare("INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify({ revision, highWater: changes.highWater }));
+      stmt(db, "INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify({ revision, highWater: changes.highWater }));
       db.exec('COMMIT');
     } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    finally { formCache.clear(); }
   }
   function beginRefresh(): { task: Promise<void>; readiness: Promise<'ready' | 'preparing'> } {
     assertCurrent();

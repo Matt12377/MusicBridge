@@ -703,7 +703,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   }
   // 精确页与一个完整有序键索引共用原4MiB；索引仅含纯输出，不保存权限、FD或图片。
   const QUERY_PAGE_MAX_BYTES = 4 * 1024 * 1024
-  interface QueryIndex { key: string; keys: readonly string[]; counts: string; total: number; bytes: number; structureBarrier?: string }
+  interface QueryIndex { key: string; keys: readonly string[]; counts: string; offsets?: readonly number[]; total: number; bytes: number; structureBarrier?: string }
   const queryPages = new Map<string, string>()
   let queryIndex: QueryIndex | undefined, operationQueryIndex: QueryIndex | undefined
   let queryPageBytes = 0, queryPageBarrier = ''
@@ -1618,7 +1618,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         if (saved) {
           const currentCounts = { ...params, orderedTotal: saved.total, mobileGlobalTotal: compact.groups.size }
           if (readTotal('SELECT @orderedTotal total,@mobileGlobalTotal global_total', currentCounts) !== saved.total) return changed()
-          return { keys: saved.keys, offsets: JSON.parse(saved.counts) as number[] }
+          return { keys: saved.keys, offsets: saved.offsets ?? (saved.offsets = JSON.parse(saved.counts) as number[]) }
         }
         const where = `${groupWhere} AND mb_album_match(g.title,g.artists,g.year,g.version_label,g.source_label,@query)=1`
         const values = { ...params, compactRows: `[${mobileRows(compact).join(',')}]`, mobileGlobalTotal: compact.groups.size }
@@ -1642,7 +1642,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         if (bytes > QUERY_PAGE_MAX_BYTES) return null
         // 高频单封面地址不挤走整库分页的位置索引；其候选本就只有少数行。
         if (request.rootId === null && request.albumKey === null && request.editionId === null && request.groupHash === null) {
-          operationQueryIndex = { key, keys, counts, total, bytes, structureBarrier: operationStructureBarrier }
+          operationQueryIndex = { key, keys, counts, offsets, total, bytes, structureBarrier: operationStructureBarrier }
         }
         return { keys, offsets }
       }
@@ -1650,31 +1650,38 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (request.kind === 'groups') {
         // Compact只含分组摘要，带trackId的筛选仍须由原members证明实际关系。
         const compact = request.trackId === null ? compactGroups(null) : null
-        const compactSource = compact ? compactRowsSql(mobileRows(compact)) : null
-        const groupParams = { ...params, ...(compactSource ? { compactRows: compactSource.compactRows } : {}) }
         const where = `${groupWhere} AND mb_album_match(g.title,g.artists,g.year,g.version_label,g.source_label,@query)=1
           AND ${request.trackId === null ? '1' : 'EXISTS(SELECT 1 FROM members p WHERE p.root_id=g.root_id AND p.album_key=g.album_key AND p.id=@trackId)'}`
-        if (compactSource) {
-          code = 'COMPACT_FAST'
-          const ordered = mobileOrder(compact!)
+        if (compact) {
+          const ordered = mobileOrder(compact)
           if (ordered) {
+            code = 'COMPACT_FAST'
             total = ordered.keys.length
             const selected = ordered.keys.slice(request.offset, request.offset + request.limit)
-            const rows = selected.map(identity => { const row = compact!.groups.get(identity); if (row === undefined) return changed(); return row })
+            const rows = selected.map(identity => { const row = compact.groups.get(identity); if (row === undefined) return changed(); return row })
             items = statement(`${compactFactsSql()}, mobile_page_groups AS MATERIALIZED(SELECT * FROM group_facts),${artworkOverlay('mobile_page_groups')}
-              SELECT g.* FROM groups g ORDER BY ${order}`).all({ ...groupParams, compactRows: `[${rows.join(',')}]` }).map(projectGroup)
+              SELECT g.* FROM groups g ORDER BY ${order}`).all({ ...params, compactRows: `[${rows.join(',')}]` }).map(projectGroup)
             if (items.length !== selected.length || items.some((item, index) => groupIdentity(item.album.rootId, item.album.id) !== selected[index])) return changed()
           } else {
-          // 搜索、范围和顺序只依赖结构摘要；先选页，再核该页库存，不能为count读取全部封面。
-          total = readTotal(`${compactFactsSql()} SELECT count(*) total,(SELECT count(*) FROM group_facts) global_total FROM group_facts g WHERE ${where}`, groupParams)
-          items = statement(`${compactFactsSql()}, mobile_page_groups AS MATERIALIZED(SELECT g.* FROM group_facts g WHERE ${where}
-            ORDER BY ${order} LIMIT @limit OFFSET @offset),${artworkOverlay('mobile_page_groups')}
-            SELECT g.* FROM groups g ORDER BY ${order}`).all(groupParams).map(projectGroup)
+            const compactSource = compactRowsSql(mobileRows(compact))
+            if (compactSource) {
+              code = 'COMPACT_FAST'
+              const groupParams = { ...params, compactRows: compactSource.compactRows }
+              // 搜索、范围和顺序只依赖结构摘要；先选页，再核该页库存，不能为count读取全部封面。
+              total = readTotal(`${compactFactsSql()} SELECT count(*) total,(SELECT count(*) FROM group_facts) global_total FROM group_facts g WHERE ${where}`, groupParams)
+              items = statement(`${compactFactsSql()}, mobile_page_groups AS MATERIALIZED(SELECT g.* FROM group_facts g WHERE ${where}
+                ORDER BY ${order} LIMIT @limit OFFSET @offset),${artworkOverlay('mobile_page_groups')}
+                SELECT g.* FROM groups g ORDER BY ${order}`).all(groupParams).map(projectGroup)
+            } else {
+              code = 'FULL_FALLBACK'
+              total = readTotal(`${sql} SELECT count(*) total,(SELECT count(*) FROM groups) global_total FROM groups g WHERE ${where}`, params)
+              items = statement(`${sql} SELECT g.* FROM groups g WHERE ${where} ORDER BY ${order} LIMIT @limit OFFSET @offset`).all(params).map(projectGroup)
+            }
           }
         } else {
           code = 'FULL_FALLBACK'
-          total = readTotal(`${sql} SELECT count(*) total,(SELECT count(*) FROM groups) global_total FROM groups g WHERE ${where}`, groupParams)
-          items = statement(`${sql} SELECT g.* FROM groups g WHERE ${where} ORDER BY ${order} LIMIT @limit OFFSET @offset`).all(groupParams).map(projectGroup)
+          total = readTotal(`${sql} SELECT count(*) total,(SELECT count(*) FROM groups) global_total FROM groups g WHERE ${where}`, params)
+          items = statement(`${sql} SELECT g.* FROM groups g WHERE ${where} ORDER BY ${order} LIMIT @limit OFFSET @offset`).all(params).map(projectGroup)
         }
       } else {
         // 保留原移动曲目完整搜索域；不从标题另建分组或提前裁剪真实成员关系。
@@ -1870,8 +1877,10 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           const compact = params.query === '' ? cachedCompact(null) : null
           if (!compact) return null
           code = 'DIRECTORY_FAST'
-          const values = { ...params, compactRows: `[${mobileRows(compact).join(',')}]`, mobileGlobalTotal: compact.groups.size }
+          let cachedValues: (typeof params & { compactRows: string; mobileGlobalTotal: number }) | undefined
+          const compactValues = () => cachedValues ??= { ...params, compactRows: `[${mobileRows(compact).join(',')}]`, mobileGlobalTotal: compact.groups.size }
           if (request.trackId !== null) {
+            const values = compactValues()
             // 单曲地址只选候选组；完整当前摘要必须唯一定位，实际成员关系仍由原SQL证明。
             const selected = statement(`${compactFactsSql()} SELECT g.* FROM group_facts g WHERE ${groupWhere} LIMIT 2`).all(values)
             if (selected.length !== 1) return null
@@ -1892,19 +1901,34 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           }
           const ordered = mobileOrder(compact)
           const count = ordered ? ordered.offsets[ordered.offsets.length - 1]! : readTotal(`${compactFactsSql()} SELECT coalesce(sum(g.track_count),0) total,
-            @mobileGlobalTotal global_total FROM group_facts g WHERE ${groupWhere}`, values)
+            @mobileGlobalTotal global_total FROM group_facts g WHERE ${groupWhere}`, compactValues())
           if (!Number.isSafeInteger(count) || count < 0) return unavailable()
           if (request.offset >= count) return { revision: scope.revision, total: count, items: [] }
-          const selected: Record<string, unknown>[] = ordered ? ordered.keys.flatMap((identity, index) => {
-            const start = ordered.offsets[index]!, end = ordered.offsets[index + 1]!
-            if (end <= start || start >= Math.min(count, request.offset + request.limit) || end <= request.offset) return []
-            const raw = compact.groups.get(identity); if (raw === undefined) return changed()
-            return [{ ...JSON.parse(raw) as Record<string, unknown>, member_offset: start }]
-          }) : statement(`${compactFactsSql()}, scoped_groups AS MATERIALIZED(SELECT g.* FROM group_facts g WHERE ${groupWhere}),
-            ranked_groups AS MATERIALIZED(SELECT g.*,coalesce(sum(g.track_count) OVER(ORDER BY ${order}
-              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) member_offset FROM scoped_groups g)
-            SELECT g.* FROM ranked_groups g WHERE g.track_count>0 AND g.member_offset<@pageEnd
-              AND g.member_offset+g.track_count>@offset ORDER BY ${order}`).all({ ...values, pageEnd: Math.min(count, request.offset + request.limit) })
+          const selected: Record<string, unknown>[] = (() => {
+            if (!ordered) {
+              return statement(`${compactFactsSql()}, scoped_groups AS MATERIALIZED(SELECT g.* FROM group_facts g WHERE ${groupWhere}),
+                ranked_groups AS MATERIALIZED(SELECT g.*,coalesce(sum(g.track_count) OVER(ORDER BY ${order}
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) member_offset FROM scoped_groups g)
+                SELECT g.* FROM ranked_groups g WHERE g.track_count>0 AND g.member_offset<@pageEnd
+                  AND g.member_offset+g.track_count>@offset ORDER BY ${order}`).all({ ...compactValues(), pageEnd: Math.min(count, request.offset + request.limit) })
+            }
+            const pageEnd = Math.min(count, request.offset + request.limit), rows: Record<string, unknown>[] = []
+            // offsets 单调递增；二分定位首个 end > request.offset 的专辑，避免每页线性扫描全库专辑。
+            let low = 0, high = ordered.keys.length
+            while (low < high) {
+              const mid = (low + high) >>> 1
+              if (ordered.offsets[mid + 1]! <= request.offset) low = mid + 1
+              else high = mid
+            }
+            for (let index = low; index < ordered.keys.length; index++) {
+              const start = ordered.offsets[index]!, end = ordered.offsets[index + 1]!
+              if (start >= pageEnd) break
+              if (end <= start) continue
+              const raw = compact.groups.get(ordered.keys[index]!); if (raw === undefined) return changed()
+              rows.push({ ...JSON.parse(raw) as Record<string, unknown>, member_offset: start })
+            }
+            return rows
+          })()
           const plans: DirectoryPlan[] = []
           for (const row of selected) {
             assertReadActive()

@@ -24,7 +24,8 @@ const indexes = new WeakMap<DatabaseSync, ScanOriginIndex>()
 // 与活索引共用同一对象；只允许内容指纹绑定的新连接恢复，不续借旧SQL点。
 const pureIndexes = new WeakMap<DatabaseSync, ScanOriginIndex>()
 const writePoints = new WeakMap<ScanOriginIndex, { catalog: LocalAuditWritePoint; scan: LocalAuditWritePoint; version: number; schema: number }>()
-const MAX_BYTES = 32 * 1024 * 1024
+export const SCAN_ORIGIN_INDEX_MAX_BYTES = 64 * 1024 * 1024
+const MAX_BYTES = SCAN_ORIGIN_INDEX_MAX_BYTES
 const key = (root: string, asset: string, track: string, relative: string, signature: string): string =>
   createHash('sha256').update(JSON.stringify([root, asset, track, relative, signature])).digest('base64')
 function point(db: DatabaseSync): string | undefined {
