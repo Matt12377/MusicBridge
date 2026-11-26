@@ -515,6 +515,9 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     if (disposed) return
     authRevision += 1
     authState.value = state
+    if (state.status !== 'error') {
+      authError.value = false
+    }
     if (acceptsPolling(state)) {
       startPolling()
     } else {
@@ -642,6 +645,17 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
       accountState.value = { status: 'missing' }
     } catch (error) {
       if (disposed || operation !== authOperation || revision !== authRevision) return
+      try {
+        const current = await api.getAuthState()
+        if (disposed || operation !== authOperation || revision !== authRevision) return
+        if (current.status !== 'authorized') {
+          acceptAuthState(current)
+          accountState.value = { status: 'missing' }
+          return
+        }
+      } catch {
+        // 无法回读认证状态时保留原错误提示，供用户重试或重新扫码。
+      }
       authError.value = true
       onError(error)
     }

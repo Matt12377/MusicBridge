@@ -1378,14 +1378,20 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     async logoutProvider(): Promise<PublicAuthState> {
       const state = await qrLogin.logout();
       netease.clearCredential();
-      await mobileContent?.providerChanged();
+      try {
+        await mobileContent?.providerChanged();
+      } catch {
+        // 移动内容层通知失败不应阻止本地登出收口。
+      }
       try {
         await controller.clearQueue();
+      } catch {
+        // 停止或清空队列异常（如 Roon 未连接）不应留下“已授权但账户未登录”的半登出态。
       } finally {
         clearAccount('missing');
+        emit(eventWithAuthState(state));
+        emitHealth();
       }
-      emit(eventWithAuthState(state));
-      emitHealth();
       return state;
     },
 

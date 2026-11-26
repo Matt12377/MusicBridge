@@ -193,6 +193,10 @@ export function createArtistMetadataBackfillCoordinator(options: {
   }
   return {
     status,
+    /** 供同 Owner 后台封面任务让出批间空隙，避免每写一条 observe-metadata 就重置整库封面发现游标。 */
+    isActive(): boolean {
+      return !closing && !manuallyPaused && !suspended && (active !== null || (timer !== undefined && phase !== 'paused'));
+    },
     runBatch,
     start(): void { check(); database(); automatic = true; schedule(0); },
     async pause(): Promise<ArtistMetadataBackfillStatus> {

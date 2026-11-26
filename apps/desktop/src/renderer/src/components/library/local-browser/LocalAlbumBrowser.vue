@@ -65,11 +65,12 @@ function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter
     const art = props.state.artwork[album.id]
     return !album.artworkAvailable || album.artworkState === 'missing' || art?.status === 'missing' || album.statuses.includes('missing-artwork')
   }
+  const formats = album.audioFormats
   const hay = `${album.versionLabel ?? ''} ${album.sourceLabel ?? ''} ${album.title}`.toLowerCase()
-  if (mode === 'dsd') return /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/u.test(hay)
-  if (mode === 'hires') return /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/u.test(hay)
-  if (mode === 'flac') return /(?:^|[^a-z0-9])flac(?:$|[^a-z0-9])/u.test(hay)
-  if (mode === 'wav') return /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'dsd') return Boolean(formats?.includes('dsd')) || /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'hires') return Boolean(formats?.includes('hires')) || /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|24[\s._/-]*(?:48|88\.?2|96|176\.?4|192|352\.?8|384)|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'flac') return formats !== undefined ? formats.includes('flac') : /(?:^|[^a-z0-9])flac(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'wav') return formats !== undefined ? formats.includes('wav') : /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
   return true
 }
 const displayedAlbums = computed(() => quickFilter.value === 'all' ? props.state.items : props.state.items.filter(album => matchesQuickFilter(album, quickFilter.value)))

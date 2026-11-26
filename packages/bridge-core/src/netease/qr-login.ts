@@ -161,10 +161,10 @@ export class QrLoginStateMachine {
     this.active = undefined
     try {
       await this.provider.logout()
-      this.state = { status: 'idle' }
     } catch {
-      this.state = { status: 'error' }
+      // 远端登出失败（例如旧凭据已过期或网络不可达）不应阻碍本地状态回到 idle。
     }
+    this.state = { status: 'idle' }
     return this.getState()
   }
 

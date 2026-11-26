@@ -13,6 +13,8 @@ export interface LocalAlbumArtworkBackgroundOptions {
   readRevision(): string
   /** 前台读者在途或刚完成时，只推迟新的后台入场；不撤销已有Source读取。 */
   isForegroundBusy?(): boolean
+  /** 同 Owner 的艺人补读正在持续写入观察时暂缓封面发现，避免每条补读触发整库重置。 */
+  isBackfillBusy?(): boolean
   /** 仅同一Core准入作者的当次只读探针；ready不替代后续实际Source Acquire。 */
   readAdmission?(signal: AbortSignal): Promise<'ready' | 'deferred'>
   /** 从主库已提交批次读取；补足主提交后、通知落盘前中断的恢复窗口。 */
@@ -105,6 +107,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
     if (flight) return flight
     if (!started || closed || !queue.available) return Promise.resolve()
     if (foregroundBusy()) { schedule(50); return Promise.resolve() }
+    if (options.isBackfillBusy?.()) { schedule(2000); return Promise.resolve() }
     if (performance.now() < admissionRetryAtMs) { schedule(admissionRetryAtMs - performance.now()); return Promise.resolve() }
     rerun = false
     let progressed = false, failed = false

@@ -19,6 +19,7 @@ export function createLocalAlbumOwnerRuntime(options: {
   nameEnhancements?: { revision(): string; read(): readonly LocalAlbumNameEnhancementFact[] }
   lyricsInventory?: LocalAlbumLyricsInventory
   readLibraryOrganizations?(): readonly LocalAlbumLibraryOrganization[]
+  isBackfillBusy?(): boolean
 }) {
   const artwork = createLocalAlbumArtworkReader(options)
   let background: LocalAlbumArtworkBackground | undefined
@@ -137,6 +138,7 @@ export function createLocalAlbumOwnerRuntime(options: {
   if (options.datasetId && options.projection && queue) background = createLocalAlbumArtworkBackground({
     datasetId: options.datasetId, queue, assertCurrent: options.assertCurrent,
     isForegroundBusy: () => foregroundReads > 0 || performance.now() < foregroundQuietUntilMs,
+    ...(options.isBackfillBusy ? { isBackfillBusy: options.isBackfillBusy } : {}),
     async readAdmission(signal) {
       const result = await options.projection!.call('scanReadStatus', {}, { signal })
       if (!isDatasetProjectionResult('scanReadStatus', result)) throw new Error('后台来源准入状态无效。')

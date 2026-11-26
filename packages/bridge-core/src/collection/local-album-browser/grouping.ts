@@ -7,6 +7,33 @@ export const LOCAL_ALBUM_MAX_TRACKS = 300_000
 export const LOCAL_ALBUM_MAX_SCAN_FACTS = 600_000
 export const LOCAL_ALBUM_MAX_EDITION_LINKS = 1_200_000
 export const LOCAL_ALBUM_MAX_BYTES = 128 * 1024 * 1024
+const DSD_TAG_PATTERN = /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/iu
+const HIRES_TAG_PATTERN = /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|24[\s._/-]*(?:48|88\.?2|96|176\.?4|192|352\.?8|384)|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/iu
+const AUDIO_EXT_MAP: Readonly<Record<string, dto.LocalAlbumAudioFormat>> = {
+  dsf: 'dsd', dff: 'dsd', flac: 'flac', wav: 'wav', wave: 'wav',
+  aif: 'aiff', aiff: 'aiff', ape: 'ape', wv: 'wv', m4a: 'alac', mp4: 'alac',
+  mp3: 'lossy', aac: 'lossy', ogg: 'lossy', oga: 'lossy', opus: 'lossy',
+  mpc: 'lossy', mpp: 'lossy', 'mp+': 'lossy', wma: 'lossy',
+}
+export function classifyLocalAlbumTrackFormats(
+  relative: string,
+  rawAlbum?: string | null,
+  versions?: readonly string[] | null,
+): dto.LocalAlbumAudioFormat[] {
+  const found = new Set<dto.LocalAlbumAudioFormat>()
+  const extMatch = /\.([a-z0-9+]+)$/iu.exec(relative.trim())
+  const ext = extMatch?.[1]?.toLowerCase()
+  if (ext && Object.hasOwn(AUDIO_EXT_MAP, ext)) found.add(AUDIO_EXT_MAP[ext]!)
+  const hint = `${relative} ${rawAlbum ?? ''} ${(versions ?? []).join(' ')}`
+  if (DSD_TAG_PATTERN.test(hint)) found.add('dsd')
+  if (HIRES_TAG_PATTERN.test(hint)) found.add('hires')
+  return dto.LOCAL_ALBUM_AUDIO_FORMATS.filter(format => found.has(format))
+}
+export function mergeLocalAlbumAudioFormats(lists: Iterable<readonly dto.LocalAlbumAudioFormat[]>): dto.LocalAlbumAudioFormat[] {
+  const found = new Set<dto.LocalAlbumAudioFormat>()
+  for (const list of lists) for (const item of list) found.add(item)
+  return dto.LOCAL_ALBUM_AUDIO_FORMATS.filter(format => found.has(format))
+}
 export class LocalAlbumReadError extends Error {
   constructor(readonly code: 'INVALID_REQUEST' | 'SNAPSHOT_CHANGED' | 'CONTENT_LIMIT_EXCEEDED' | 'UNAVAILABLE', message: string) { super(message); this.name = 'LocalAlbumReadError' }
 }
@@ -169,9 +196,11 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
       statuses: [...(member.fact.hasArtwork ? ['has-artwork' as const] : (member.fact.artworkState ?? 'missing') === 'missing' ? ['missing-artwork' as const] : []), ...(value.unsplitCue && !member.fact.summary.track.segment && (!value.cueAssets.size || value.cueAssets.has(member.fact.summary.asset.id)) ? ['cue-unsplit' as const] : []),
         ...(value.failedNameDirectories.has(parent(member.fact.relative)) ? ['parse-failed' as const] : []), ...(value.directory === '' ? ['loose-audio' as const] : []), ...(trackNamed(member.fact.relative) ? ['track-named-audio' as const] : [])] }))
     const revision = hash([value.rootId, roots.get(value.rootId)!, value.edition, members.map(member => [member.fact.summary, member.fact.rawMetadata, member.fact.artworkRevision, member.fact.hasArtwork, member.fact.artworkState ?? null, member.editionLink]), value.revisions])
+    const audioFormats = mergeLocalAlbumAudioFormats(ordered.map(member => classifyLocalAlbumTrackFormats(member.fact.relative, member.fact.rawMetadata.album, rawVersion(member.fact))))
     const summary: dto.LocalAlbumSummary = { id: value.id, kind: value.edition ? 'edition' : 'source-directory', rootId: value.rootId, editionId: value.edition?.id ?? null, title: safeLabel(title, '来源目录'),
       artists, year: years.length === 1 ? years[0]! : null, versionLabel, sourceLabel: safeLabel(roots.get(value.rootId)!.label, '本地来源'),
-      trackCount: members.length, representativeTrackId: members[0]?.fact.summary.track.id ?? null, revision, artworkAvailable: hasArtwork, artworkState, statuses: groupStatuses }
+      trackCount: members.length, representativeTrackId: members[0]?.fact.summary.track.id ?? null, revision, artworkAvailable: hasArtwork, artworkState,
+      ...(audioFormats.length ? { audioFormats } : {}), statuses: groupStatuses }
     if (!dto.isLocalAlbumSummary(summary)) return invalid()
     const group = { summary, members, directory: value.directory, issues: value.issues, rejectedFiles: value.rejectedFiles }
     bytes += Buffer.byteLength(JSON.stringify({ summary, issues: value.issues, rejectedFiles: value.rejectedFiles })) + members.length * 64

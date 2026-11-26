@@ -4,6 +4,8 @@ import type { LocalLibraryTrackDetail } from './local-catalog.js';
 /** 沿用 CoverDrop 分类身份；parse-failed 专指 AI 名称增强失败，取消或未运行不计入。 */
 export const LOCAL_ALBUM_STATUSES = ['missing-artwork', 'has-artwork', 'cue-unsplit', 'metadata-issue', 'parse-failed', 'loose-audio', 'track-named-audio', 'missing-lyrics'] as const
 export type LocalAlbumStatus = typeof LOCAL_ALBUM_STATUSES[number]
+export const LOCAL_ALBUM_AUDIO_FORMATS = ['dsd', 'hires', 'flac', 'wav', 'alac', 'aiff', 'ape', 'wv', 'lossy'] as const
+export type LocalAlbumAudioFormat = typeof LOCAL_ALBUM_AUDIO_FORMATS[number]
 export type LocalAlbumFilter = 'all' | LocalAlbumStatus
 export type LocalAlbumFilterCounts = Readonly<Record<LocalAlbumFilter, number>>
 
@@ -28,6 +30,8 @@ export interface LocalAlbumSummary {
   artworkState?: 'available' | 'missing' | 'unknown' | 'source-unavailable'
   /** 全组全部有词才true；未观察/离线/修订过期为unknown，不能按搜索候选判定。 */
   lyricsPresence?: 'unknown' | 'false' | 'true'
+  /** 由组内真实文件扩展名与高解析/DSD标记汇总的音频格式集合，供前端格式筛选使用。 */
+  audioFormats?: readonly LocalAlbumAudioFormat[]
   statuses: readonly LocalAlbumStatus[]
 }
 
@@ -137,8 +141,11 @@ function dense(value: unknown, max: number): value is unknown[] {
 function statuses(value: unknown): boolean {
   return dense(value, LOCAL_ALBUM_STATUSES.length) && value.every(status => (LOCAL_ALBUM_STATUSES as readonly unknown[]).includes(status)) && new Set(value).size === value.length
 }
+function audioFormats(value: unknown): boolean {
+  return dense(value, LOCAL_ALBUM_AUDIO_FORMATS.length) && value.every(format => (LOCAL_ALBUM_AUDIO_FORMATS as readonly unknown[]).includes(format)) && new Set(value).size === value.length
+}
 export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary {
-  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'artworkPrepared'])) return false
+  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'artworkPrepared', 'audioFormats'])) return false
   return opaqueIdentity(value.id) && isCollectionId(value.rootId) && natural(value.trackCount)
     && (value.trackCount === 0 ? value.representativeTrackId === null : isCollectionId(value.representativeTrackId))
     && (value.kind === 'edition' ? isCollectionId(value.editionId) : value.kind === 'source-directory' && value.editionId === null)
@@ -147,6 +154,7 @@ export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary 
     && (!Object.hasOwn(value, 'sourceLabel') || isLocalCatalogText(value.sourceLabel) && !/^(?:\/|[a-z]:[\\/])/iu.test(value.sourceLabel))
     && typeof value.artworkAvailable === 'boolean' && statuses(value.statuses)
     && (!Object.hasOwn(value, 'artworkPrepared') || typeof value.artworkPrepared === 'boolean')
+    && (!Object.hasOwn(value, 'audioFormats') || audioFormats(value.audioFormats))
     && (!Object.hasOwn(value, 'artworkState') || ['available','missing','unknown','source-unavailable'].includes(String(value.artworkState)))
     && (!Object.hasOwn(value, 'lyricsPresence') || ['unknown', 'false', 'true'].includes(String(value.lyricsPresence)))
     && (value.lyricsPresence === undefined || (value.statuses as unknown[]).includes('missing-lyrics') === (value.lyricsPresence === 'false'))

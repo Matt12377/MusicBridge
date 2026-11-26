@@ -171,6 +171,7 @@ const PRIVATE_PERSISTENT_OWNER_STARTUP_TIMEOUT_MS = 300_000
 // 两份 WAV 的完整 Hash 读取各自最多 15 分钟；撤销仍走短控制请求。
 const PREPARED_FILE_REQUEST_TIMEOUT_MS = 35 * 60_000
 const LIBRARY_REQUEST_TIMEOUT_MS = 10_000
+const AUTH_REQUEST_TIMEOUT_MS = 20_000
 const PLAYBACK_REQUEST_TIMEOUT_MS = 60_000
 const RESTORE_ACTIVATION_TIMEOUT_MS = 30 * 60_000
 
@@ -1070,9 +1071,9 @@ export class CoreSupervisor {
       ? PREPARED_FILE_REQUEST_TIMEOUT_MS
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         ? PLAYBACK_REQUEST_TIMEOUT_MS
+      : command.startsWith('auth.') || command.startsWith('account.')
+        ? AUTH_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||
-      command.startsWith('auth.') ||
-      command.startsWith('account.') ||
       command.startsWith('lyrics.') ||
       command.startsWith('favorites.') ||
       command.startsWith('localArtist.') ||
