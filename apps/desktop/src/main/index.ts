@@ -3098,6 +3098,44 @@ async function bootstrap(): Promise<void> {
       listRecordings: (page, query) => supervisor.request('recordingRecords.list', { page, ...(query ? { filter: { query } } : {}) }),
       getRecording: async (id) => (await supervisor.request('recordingRecords.get', { id })).record,
     },
+    roonRemotePort: {
+      listZones: () => supervisor.request('roon.listZones', {}),
+      selectZone: (zoneId) => supervisor.request('roon.selectZone', { zoneId }),
+      getVolume: () => supervisor.request('roon.volume.get', {}),
+      setVolume: (request) => supervisor.request('roon.volume.set', request),
+      getPlaybackState: () => supervisor.request('playback.getState', {}),
+      pause: () => supervisor.request('playback.pause', {}),
+      resume: () => supervisor.request('playback.resume', {}),
+      next: () => supervisor.request('playback.next', {}),
+      previous: () => supervisor.request('playback.previous', {}),
+      stop: () => supervisor.request('playback.stop', {}),
+      playNeteaseTrack: (trackId) => supervisor.request('playback.play', { trackId, qualityPreference: 'lossless' }),
+      playLocalTrack: async (localTrackId) => {
+        const [ctx, targetRes, detail] = await Promise.all([
+          supervisor.request('commandOutbox.context', {}),
+          supervisor.request('playback.localTarget', {}),
+          supervisor.request('localCatalog.trackDetail', { trackId: localTrackId }),
+        ])
+        if (!targetRes) {
+          return { ok: false, message: 'Roon 播放目标当前未连接，请先在 Mac 端或此处选择 Roon 区域。' }
+        }
+        const reply = await supervisor.request('localCatalog.prepare', {
+          schema_version: '1.2',
+          request_id: randomUUID(),
+          route: 'roon_audio_input',
+          source_kind: 'local_file',
+          local_track_id: detail.track.id,
+          asset_id: detail.asset.id,
+          expected_asset_revision: detail.asset.fileRevision,
+          target: targetRes,
+          action: 'PLAY_NOW',
+        }, ctx.datasetId)
+        if (reply.status === 'accepted') {
+          return { ok: true, message: '已将本地曲目投送到家里音响播放。' }
+        }
+        return { ok: false, message: '当前 Roon 区域暂不支持直接投送此曲目。' }
+      },
+    },
     requestContentRpc: (request, signal, recheck) => supervisor.requestMobileContentMain(request, signal, recheck),
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',
     resizeArtwork: (bytes, size, providerInput) => {
