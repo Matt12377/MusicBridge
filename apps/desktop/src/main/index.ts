@@ -3091,6 +3091,13 @@ async function bootstrap(): Promise<void> {
       decryptString: value => { if (!safeStorage.isEncryptionAvailable()) throw new Error('移动连接安全存储不可用。'); return safeStorage.decryptString(value) } },
     currentDataset: async () => (await supervisor.request('commandOutbox.context', {})).datasetId,
     requestOwner: request => supervisor.requestMobileMain(request), isCoreReady: () => supervisor.status === 'ready' && !quitAfterCoreShutdown,
+    collectionPort: {
+      listTapes: (page, filter) => supervisor.request('collection.list', { page, ...(filter ? { filter } : {}) }),
+      listPhysicalMusic: (page, filter) => supervisor.request('physicalMusic.list', { page, ...(filter ? { filter } : {}) }),
+      listWants: (page) => supervisor.request('collectionProgress.wants', { page, active: true }),
+      listRecordings: (page, query) => supervisor.request('recordingRecords.list', { page, ...(query ? { filter: { query } } : {}) }),
+      getRecording: async (id) => (await supervisor.request('recordingRecords.get', { id })).record,
+    },
     requestContentRpc: (request, signal, recheck) => supervisor.requestMobileContentMain(request, signal, recheck),
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',
     resizeArtwork: (bytes, size, providerInput) => {

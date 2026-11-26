@@ -15,6 +15,7 @@ import type { MobileContentCoreRequest, MobileContentCoreResponse } from '../../
 import { createMainMobileContentPort, type MobileContentCancelRecheck } from './mobile-content-port.js';
 import { createMobileContentBackend } from './mobile-content-backend.js';
 import { createMobilePlaylistManageBackend, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
+import { createMobileCollectionBackend, type MobileCollectionBackend, type MobileCollectionReadPort } from './mobile-collection-backend.js';
 
 export type Mobile003Operation = 'getUIContentCapabilities';
 /** 可信Main单独挂载原有能力路由；不扩大旧001/002 dispatch闭集。 */
@@ -34,6 +35,7 @@ export function createMobileBackend(options: {
   enableContent?: boolean;
   privateProviderDiagnostics?: boolean;
   privateCloseDiagnostics?: boolean;
+  collectionPort?: MobileCollectionReadPort;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
 }) {
   if (options.enableDsd === true && options.enablePlayback !== true) throw new MobileServiceError(400, 'INVALID_REQUEST');
@@ -90,6 +92,11 @@ export function createMobileBackend(options: {
   const playlistManageBackend: MobilePlaylistManageBackend | undefined = contentPort ? createMobilePlaylistManageBackend({
     auth: rawAuth,
     playlistManage: contentPort.playlistManage,
+    assertCurrent: current,
+  }) : undefined;
+  const collectionBackend: MobileCollectionBackend | undefined = options.collectionPort ? createMobileCollectionBackend({
+    auth: rawAuth,
+    port: options.collectionPort,
     assertCurrent: current,
   }) : undefined;
   const port: MobileCatalogReadPort = {
@@ -294,7 +301,7 @@ export function createMobileBackend(options: {
       } };
     },
   } : undefined;
-  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, artistSearchBackend,
+  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, collectionBackend, artistSearchBackend,
     contentPort, serverId: options.serverId, datasetId: options.datasetId,
     activatePlayback(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.activate(origin); responseOrigin = origin; },
     registerPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.addOrigin(origin); },

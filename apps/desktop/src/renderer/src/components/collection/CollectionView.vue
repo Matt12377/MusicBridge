@@ -57,6 +57,43 @@ const spreadsheetOpen = ref(false)
 const spreadsheetTrigger = ref<HTMLButtonElement>()
 function closeSpreadsheet(): void { spreadsheetOpen.value = false; void nextTick(() => spreadsheetTrigger.value?.focus({ preventScroll: true })) }
 
+const exportingCsv = ref(false)
+function csvCell(value: string | number | null | undefined): string {
+  const text = value == null ? '' : String(value)
+  return /[",\r\n]/u.test(text) ? `"${text.replace(/"/gu, '""')}"` : text
+}
+async function exportInventoryCsv(): Promise<void> {
+  if (exportingCsv.value) return
+  exportingCsv.value = true
+  try {
+    const allModels: CollectionModel[] = []
+    let offset = 0
+    const limit = 100
+    for (let pageIndex = 0; pageIndex < 60; pageIndex++) {
+      const page = await collectionApi.listCollection({ offset, limit }, filter.value)
+      allModels.push(...page.items)
+      if (!page.hasMore || page.items.length === 0) break
+      offset += page.items.length
+    }
+    const header = ['品牌', '型号', '版次', '年代', '格式', '磁带类型', '核实状态', '拥有总数', '未开封空白', '已拆空白', '已录音', '待登记旧录', '已预留', '待整理', '已知时长(分钟)']
+    const rows = allModels.map((m) => [
+      m.brand, m.name, m.edition, m.year ?? '', m.format, m.tapeType, m.identification,
+      m.counts.total, m.counts.sealedBlank, m.counts.openedBlank, m.counts.recorded, m.counts.legacyUsed, m.counts.reserved, m.counts.unknown,
+      m.lengths.filter((v): v is number => typeof v === 'number').join('/'),
+    ].map(csvCell).join(','))
+    const csv = [header.map(csvCell).join(','), ...rows].join('\r\n') + '\r\n'
+    const stamp = new Date().toISOString().slice(0, 10)
+    const res = await collectionApi.personalContent({ action: 'exportCsv', filename: `mousa-tapes-${stamp}.csv`, content: csv })
+    if (res.available && res.action === 'exported' && res.exported) {
+      notice.value = `已导出 ${allModels.length} 个磁带型号到 CSV 文件。`
+    }
+  } catch {
+    error.value = '导出 CSV 失败，请稍后重试。'
+  } finally {
+    exportingCsv.value = false
+  }
+}
+
 const referenceOpen = ref(false)
 const referenceTrigger = ref<HTMLButtonElement | HTMLButtonElement[]>()
 const referenceSelection = shallowRef<ReferenceCatalogSelection>()
@@ -289,7 +326,7 @@ const views = [
           <label class="state-filter"><span class="filter-label">收藏状态</span><select v-model="filterDraft.stockState" @change="applyFilter"><option value="">全部收藏状态</option><option value="identified">版次已确认</option><option value="needs-review">信息待整理</option><option value="blank">有空白库存</option><option value="recorded">已录音 / 已用库存</option></select></label>
           <button type="submit" :disabled="loading">筛选</button><button v-if="hasFilter" type="button" :disabled="loading" @click="clearFilter">清除</button>
         </form>
-          <div class="collection-actions"><button class="reference-entry" type="button" :disabled="loading || blocked" @click="inventory.refresh()">{{ refreshing ? '刷新中…' : '刷新库存' }}</button><button ref="spreadsheetTrigger" class="reference-entry" type="button" aria-label="库存表导入" @click="spreadsheetOpen = true">导入库存</button><button class="collection-add" type="button" :disabled="blocked || !catalog" @click="beginReceive()"><span aria-hidden="true">＋</span> 添加磁带</button></div></div>
+          <div class="collection-actions"><button class="reference-entry" type="button" :disabled="loading || blocked" @click="inventory.refresh()">{{ refreshing ? '刷新中…' : '刷新库存' }}</button><button ref="spreadsheetTrigger" class="reference-entry" type="button" aria-label="库存表导入" @click="spreadsheetOpen = true">导入库存</button><button class="reference-entry" type="button" :disabled="loading || blocked || exportingCsv || !catalog" @click="exportInventoryCsv">{{ exportingCsv ? '导出中…' : '导出 CSV' }}</button><button class="collection-add" type="button" :disabled="blocked || !catalog" @click="beginReceive()"><span aria-hidden="true">＋</span> 添加磁带</button></div></div>
         </header>
         <nav class="inventory-subviews" aria-label="磁带收藏内容">
           <button type="button" :aria-pressed="inventoryView === 'wall'" @click="inventoryView = 'wall'">磁带墙</button>

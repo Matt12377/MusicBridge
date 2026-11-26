@@ -22,7 +22,8 @@ export type DesktopPersonalContentRequest =
   | { action: 'listFavorites' }
   | { action: 'setAlbumFavorite'; albumId: string; source: 'local' | 'netease'; expectedRevision: string; isFavorite: boolean }
   | { action: 'setTrackFavorite'; trackId: string; albumId: string; source: 'local' | 'netease'; versionId: string; contentRevision: string; expectedRevision: string; isFavorite: boolean }
-  | { action: 'exportPlaylistM3u8'; playlistId: string; playlistRevision: string };
+  | { action: 'exportPlaylistM3u8'; playlistId: string; playlistRevision: string }
+  | { action: 'exportCsv'; filename: string; content: string };
 
 export type DesktopPersonalContentResult =
   | { available: false; reason: string }
@@ -111,6 +112,29 @@ export function createDesktopPersonalContentService(options: {
     async handle(raw: unknown): Promise<DesktopPersonalContentResult> {
       if (!isPlainObject(raw) || typeof raw.action !== 'string') {
         throw new Error('无效的个人内容请求。');
+      }
+      if (raw.action === 'exportCsv') {
+        if (typeof raw.filename !== 'string' || typeof raw.content !== 'string' || raw.content.length > 16 * 1024 * 1024) {
+          throw new Error('CSV 导出参数无效。');
+        }
+        const win = options.getWindow();
+        const safeName = `${sanitizeFileName(raw.filename.replace(/\.csv$/iu, ''))}.csv`;
+        const save = win
+          ? await dialog.showSaveDialog(win, {
+            title: '导出收藏清单（CSV）',
+            defaultPath: safeName,
+            filters: [{ name: 'CSV 表格文件', extensions: ['csv'] }],
+          })
+          : await dialog.showSaveDialog({
+            title: '导出收藏清单（CSV）',
+            defaultPath: safeName,
+            filters: [{ name: 'CSV 表格文件', extensions: ['csv'] }],
+          });
+        if (save.canceled || !save.filePath) {
+          return { available: true, action: 'exported', exported: false, trackCount: 0 };
+        }
+        await writeFile(save.filePath, `\uFEFF${raw.content}`, 'utf8');
+        return { available: true, action: 'exported', exported: true, trackCount: raw.content.split('\n').length - 1 };
       }
       const ctx = options.getContext();
       if (!ctx) {
