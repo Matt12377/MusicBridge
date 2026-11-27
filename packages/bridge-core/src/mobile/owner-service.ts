@@ -25,7 +25,7 @@ interface MobileOwnerServiceOptions {
   /** 仅同Owner RAM调度提示，不代表读取许可。 */
   isPlaybackBusy?: () => boolean;
   /** 同Owner前台调度：先确认扫描真正quiet；不取代目录或来源的任一校验。 */
-  withCatalogRead?: <T>(action: () => Promise<T>) => Promise<T>;
+  withCatalogRead?: <T>(action: () => Promise<T>, deadlineAtMs?: number) => Promise<T>;
 }
 export interface MobileOwnerLegacyService {
   dispatch(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult;
@@ -185,12 +185,21 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
     return { datasetId, ownerEpoch, libraryRevision: start, artworkId: request.artworkId, selectionRevision, contentType: 'image/jpeg', bytes: new Uint8Array(bytes) };
   }
   const directory = options.localAlbums ? createMobileLocalAlbumProjection({ ...options, localAlbums: options.localAlbums, playbackAvailable, playbackAvailableAsync }) : undefined;
-  function reject(error: unknown): MobileOwnerPrivateResult {
+  function reject(error: unknown, allowRetryable = false): MobileOwnerPrivateResult {
     catalogTraceEvent('owner.reply','reject',{error});
-    return { kind: 'mobile-error', status: error instanceof MobileServiceError ? error.status : 503,
-      code: error instanceof MobileServiceError ? error.code : 'BUSY', retryable: false,
-      outcome: error instanceof MobileAuthPersistenceError ? error.outcome : null };
+    const status = error instanceof MobileServiceError ? error.status : 503;
+    const code = error instanceof MobileServiceError ? error.code : 'BUSY';
+    const outcome = error instanceof MobileAuthPersistenceError ? error.outcome : null;
+    const retryable = allowRetryable && outcome === null && error instanceof MobileServiceError
+      && error.retryable === true && (status === 429 || status === 503);
+    const retryAfterMs = retryable && error instanceof MobileServiceError
+      && Number.isSafeInteger(error.retryAfterMs) && error.retryAfterMs! >= 1 && error.retryAfterMs! <= 30_000
+      ? error.retryAfterMs : undefined;
+    return { kind: 'mobile-error', status, code, retryable, ...(retryAfterMs === undefined ? {} : { retryAfterMs }), outcome };
   }
+  const deadlineExceeded = (deadlineAtMs: number | undefined): void => {
+    if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+  };
   function dispatchLegacy(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult {
       try {
         current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileAuthPersistenceError('not-sent');
@@ -232,25 +241,32 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
   }
   async function dispatchMobile(input: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
     if (!directory || !options.withCatalogRead) return dispatchDirectory(input);
+    const allowRetryable = input.kind === 'catalog' || input.kind === 'catalog-selected' || input.kind === 'artwork';
     try {
       current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileAuthPersistenceError('not-sent');
       if (input.kind !== 'catalog' && input.kind !== 'catalog-selected') return dispatchDirectory(input);
+      const deadlineAtMs = input.request.deadlineAtMs;
+      deadlineExceeded(deadlineAtMs);
       // 新quiet等待之前验证并捕获；不能用clone清洗非法字段，也不丢弃原引用的末边界。
       const serialized = JSON.stringify(input), captured = structuredClone(input);
-      const result = await options.withCatalogRead(() => dispatchDirectory(captured));
+      const result = await options.withCatalogRead(() => { deadlineExceeded(deadlineAtMs); return dispatchDirectory(captured); }, deadlineAtMs);
       current();
       if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId || JSON.stringify(input) !== serialized || !isMobileOwnerPrivateResult(result, input))
         throw new MobileAuthPersistenceError('unknown');
       return result;
-    } catch (error) { return reject(error); }
+    } catch (error) { return reject(error, allowRetryable); }
   }
   async function dispatchDirectory(input: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
     if (!directory) return dispatchLegacy(input);
+    const allowRetryable = input.kind === 'catalog' || input.kind === 'catalog-selected' || input.kind === 'artwork';
     try {
       current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileAuthPersistenceError('not-sent');
+      const deadlineAtMs = input.kind === 'catalog' || input.kind === 'catalog-selected' ? input.request.deadlineAtMs : undefined;
+      deadlineExceeded(deadlineAtMs);
       let result: MobileOwnerPrivateResult;
       if (input.kind === 'catalog') {
         await refreshCatalog();
+        deadlineExceeded(deadlineAtMs);
         if (input.request.operation === 'listTracks' || options.localAlbums?.privateMobile.structure) {
           current(); if (!isMobileOwnerPrivateRequest(input) || input.datasetId !== datasetId) throw new MobileServiceError(400, 'INVALID_REQUEST');
           result = await directory.catalogAsync(input.request);
@@ -262,13 +278,14 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
         // refresh前捕获私有请求，防止等待期间原引用被修改。
         const request = { ...input.request, ids: [...input.request.ids] };
         await refreshCatalog();
+        deadlineExceeded(deadlineAtMs);
         result = await directory.selected(request);
       }
       else if (input.kind === 'artwork' && input.request.artworkId.startsWith('mw:')) result = await directory.artwork(input.request);
       else if (input.kind === 'artwork') { await directory.refresh(); result = artwork(input.request, true); }
       else return dispatchLegacy(input);
       current(); if (!isMobileOwnerPrivateResult(result, input)) throw new MobileAuthPersistenceError('unknown'); return result;
-    } catch (error) { return reject(error); }
+    } catch (error) { return reject(error, allowRetryable); }
   }
   const close = (): void => { playbackHistory?.close(); };
   if (directory) return { dispatch: dispatchMobile, dispatchLegacy, dispatchMobile, catalogRevision, refreshCatalog, dispatchCurrentCatalog, close };

@@ -73,6 +73,8 @@ export interface MobileOwnerCatalogRequest {
   expectedRevision: string | null;
   /** 仅可信 Main 在播放后端已激活后设置；缺省仍为 001 只读目录。 */
   catalogPlaybackEnabled?: boolean;
+  /** 可信 Main 下发的只读截止时刻（Epoch ms），用于过期请求在进入 SQL 前或让路期间及时退出。 */
+  deadlineAtMs?: number;
 }
 export interface MobileOwnerCatalogSnapshot {
   datasetId: string; ownerEpoch: string; libraryRevision: string;
@@ -84,7 +86,7 @@ export interface MobileCatalogSelectedQuery {
   kind: 'albums' | 'tracks'; ids: readonly string[]; sourceRevision: string;
 }
 export interface MobileOwnerCatalogSelectedRequest extends MobileCatalogSelectedQuery {
-  serverId: string; catalogPlaybackEnabled?: boolean;
+  serverId: string; catalogPlaybackEnabled?: boolean; deadlineAtMs?: number;
 }
 export interface MobileOwnerCatalogSelectedSnapshot {
   datasetId: string; ownerEpoch: string; sourceRevision: string; libraryRevision: string;
@@ -131,7 +133,7 @@ export type MobileOwnerPrivateResult = MobileSealedState | MobileSealedSaveResul
   | MobileOwnerCatalogSnapshot | MobileOwnerCatalogSelectedSnapshot | MobileOwnerArtworkSnapshot | MobileOwnerSourceResult | MobileContentOwnerResult | PlaybackHistoryReply | MobileOwnerPrivateFailure;
 export interface MobileOwnerPrivateFailure {
   kind: 'mobile-error'; status: MobileServiceError['status']; code: MobileSafeErrorFacts['code'];
-  retryable: boolean; outcome: 'not-sent' | 'unknown' | null;
+  retryable: boolean; retryAfterMs?: number; outcome: 'not-sent' | 'unknown' | null;
 }
 
 export interface Mobile001BackendRequest {

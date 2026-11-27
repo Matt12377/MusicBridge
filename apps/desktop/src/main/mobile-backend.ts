@@ -90,7 +90,7 @@ export function createMobileBackend(options: {
     if (!isMobileOwnerPrivateResult(result, request)) throw new MobileAuthPersistenceError('unknown');
     if ('kind' in result && result.kind === 'mobile-error') {
       if (result.outcome) throw new MobileAuthPersistenceError(result.outcome);
-      throw new MobileServiceError(result.status, result.code, result.retryable);
+      throw new MobileServiceError(result.status, result.code, result.retryable, result.retryAfterMs);
     }
     return result;
   }
@@ -273,6 +273,7 @@ export function createMobileBackend(options: {
             ...(playback?.enabled === true ? { catalogPlaybackEnabled: true } : {}) } });
         }
         if (operation === 'listTracks' && !providerAlbumBeforeSend) {
+          if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY', true, 1000);
           // 外部文件变化可能不改数据库修订，重核原查询同一页的实际可用性。
           const latest = await (options.privateProviderDiagnostics === true
             ? mobileContentDiagnosticAsync('main.catalog.tracks.beforeSend', () => catalog.listTracks(request.query as MobileSearchQuery, principal!))

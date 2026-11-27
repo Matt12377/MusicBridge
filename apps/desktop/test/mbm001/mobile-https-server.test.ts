@@ -252,3 +252,28 @@ test('001并发上限拒第17个请求不投递，close取消全部16在途且�
   } finally { await h.server.close() }
   assert.equal((await Promise.all(pending)).every(value => value === null), true); assert.equal(cancellations, 16)
 })
+
+test('B02封面独立通道：占满8个封面槽位时第9个封面返回429并携带Retry-After，且不阻塞/mobile/v1/server', async t => {
+  const artEntered = deferred<void>()
+  let artCalls = 0
+  const h = await fixture(t, { dispatch: async request => {
+    if (request.operation === 'getArtwork') {
+      artCalls++
+      if (artCalls === MOBILE_HTTPS_LIMITS.concurrentArtworkRequests) artEntered.resolve()
+      return new Promise<Mobile001BackendReply>((_resolve, reject) => request.signal.addEventListener('abort', () => reject(new MobileServiceError(503, 'BUSY')), { once: true }))
+    }
+    return jsonReply(serverInfo())
+  } })
+  const artworkPath = '/mobile/v1/artwork/mw:00000000-0000-4000-8000-000000000001:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?size=256'
+  const pending = Array.from({ length: MOBILE_HTTPS_LIMITS.concurrentArtworkRequests }, () => read(h.baseUrl, artworkPath).catch(() => null))
+  try {
+    await artEntered.promise
+    const ninthArt = await read(h.baseUrl, artworkPath)
+    assert.equal(ninthArt.status, 429)
+    const retryAfterIndex = ninthArt.rawHeaders.findIndex((value, index) => index % 2 === 0 && value.toLowerCase() === 'retry-after')
+    assert.equal(retryAfterIndex >= 0 ? ninthArt.rawHeaders[retryAfterIndex + 1] : undefined, '1')
+    const serverRes = await read(h.baseUrl, '/mobile/v1/server')
+    assert.equal(serverRes.status, 200, '封面通道满载时控制通道必须保持可用')
+  } finally { await h.server.close() }
+  await Promise.all(pending)
+})

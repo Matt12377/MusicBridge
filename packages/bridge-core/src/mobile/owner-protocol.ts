@@ -45,8 +45,13 @@ function dense(value: unknown, maximum: number): value is unknown[] {
   return true;
 }
 export function isMobileOwnerCatalogRequest(v: unknown): v is MobileOwnerCatalogRequest {
-  const keys = ['operation', 'serverId', 'offset', 'limit', 'q', 'albumId', 'itemId', 'expectedRevision'];
-  return (closed(v, keys) || closed(v, [...keys, 'catalogPlaybackEnabled']) && typeof v.catalogPlaybackEnabled === 'boolean')
+  const baseKeys = ['operation', 'serverId', 'offset', 'limit', 'q', 'albumId', 'itemId', 'expectedRevision'];
+  const keys = [...baseKeys,
+    ...(v && typeof v === 'object' && Object.hasOwn(v, 'catalogPlaybackEnabled') ? ['catalogPlaybackEnabled'] : []),
+    ...(v && typeof v === 'object' && Object.hasOwn(v, 'deadlineAtMs') ? ['deadlineAtMs'] : [])];
+  return closed(v, keys)
+    && (!Object.hasOwn(v, 'catalogPlaybackEnabled') || typeof v.catalogPlaybackEnabled === 'boolean')
+    && (!Object.hasOwn(v, 'deadlineAtMs') || integer(v.deadlineAtMs, 1))
     && typeof v.operation === 'string' && ['listAlbums', 'getAlbum', 'listTracks', 'getTrack'].includes(v.operation) && isMobileId(v.serverId)
     && integer(v.offset, 0, 300000) && integer(v.limit, 1, 100) && typeof v.q === 'string' && [...v.q].length <= 200
     && (v.albumId === null || isMobileId(v.albumId)) && (v.itemId === null || isMobileId(v.itemId))
@@ -54,8 +59,13 @@ export function isMobileOwnerCatalogRequest(v: unknown): v is MobileOwnerCatalog
     && (v.operation.startsWith('get') ? v.itemId !== null && v.offset === 0 && v.limit === 1 : v.itemId === null);
 }
 export function isMobileOwnerCatalogSelectedRequest(v: unknown): v is MobileOwnerCatalogSelectedRequest {
-  const keys = ['kind', 'ids', 'sourceRevision', 'serverId'];
-  return (closed(v, keys) || closed(v, [...keys, 'catalogPlaybackEnabled']) && typeof v.catalogPlaybackEnabled === 'boolean')
+  const baseKeys = ['kind', 'ids', 'sourceRevision', 'serverId'];
+  const keys = [...baseKeys,
+    ...(v && typeof v === 'object' && Object.hasOwn(v, 'catalogPlaybackEnabled') ? ['catalogPlaybackEnabled'] : []),
+    ...(v && typeof v === 'object' && Object.hasOwn(v, 'deadlineAtMs') ? ['deadlineAtMs'] : [])];
+  return closed(v, keys)
+    && (!Object.hasOwn(v, 'catalogPlaybackEnabled') || typeof v.catalogPlaybackEnabled === 'boolean')
+    && (!Object.hasOwn(v, 'deadlineAtMs') || integer(v.deadlineAtMs, 1))
     && (v.kind === 'albums' || v.kind === 'tracks') && isMobileId(v.serverId) && isMobileId(v.sourceRevision)
     && dense(v.ids, 100) && v.ids.every(isMobileId) && new Set(v.ids).size === v.ids.length;
 }
@@ -79,7 +89,8 @@ export function isMobileOwnerPrivateRequest(v: unknown): v is MobileOwnerPrivate
 export function isMobileOwnerPrivateResult(v: unknown, request: MobileOwnerPrivateRequest): v is MobileOwnerPrivateResult {
   // 内容 UNKNOWN 必须携原 commit 身份，不能退化成缺失该身份的通用失败。
   if (request.kind === 'content') return isMobileContentOwnerResult(v, request.request);
-  if (closed(v, ['kind', 'status', 'code', 'retryable', 'outcome']) && v.kind === 'mobile-error') {
+  if ((closed(v, ['kind', 'status', 'code', 'retryable', 'outcome'])
+    || closed(v, ['kind', 'status', 'code', 'retryable', 'outcome', 'retryAfterMs']) && integer(v.retryAfterMs, 1, 30_000)) && v.kind === 'mobile-error') {
     return typeof v.status === 'number' && [400, 401, 403, 404, 409, 410, 413, 429, 503].includes(v.status) && typeof v.code === 'string' && safeCodes.includes(v.code)
       && typeof v.retryable === 'boolean' && [null, 'not-sent', 'unknown'].includes(v.outcome as null | string);
   }

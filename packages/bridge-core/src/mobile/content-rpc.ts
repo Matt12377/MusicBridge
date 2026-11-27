@@ -7,7 +7,7 @@ import { captureMobileNeteaseSelection } from './netease-catalog-service.js';
 import {
   captureMobileContentPrivateRequest, captureMobileContentReply,
 } from './content-protocol.js';
-import { captureMobileContentScope, type MobileContentOperation, type MobileContentScope,
+import { captureMobileContentScope, isMobileContentMutation, type MobileContentOperation, type MobileContentScope,
   type MobileContentSuccessReply } from './content-types.js';
 import { sameMobileContentScope } from './content-service.js';
 import { isMobileOwnerSourceRequest, isMobileOwnerSourceResult,
@@ -48,7 +48,7 @@ export type MobileContentCoreRequest =
 interface ResponseBase { type: 'mobile-content-core-response'; id: string; action: MobileContentCoreRequest['action'] }
 export interface MobileContentCoreFailure extends ResponseBase {
   kind: 'error'; status: MobileServiceError['status']; code: MobileServiceError['code'];
-  retryable: false; outcome: 'not-sent' | 'unknown' | null;
+  retryable: boolean; retryAfterMs?: number; outcome: 'not-sent' | 'unknown' | null;
 }
 export type MobileContentCoreResponse = MobileContentCoreFailure
   | (ResponseBase & { action: 'initialize'; ok: true })
@@ -283,10 +283,17 @@ function captureResponse(raw: unknown, expected: MobileContentCoreRequest): Mobi
   let kind: unknown;
   try { kind = Object.getOwnPropertyDescriptor(raw, 'kind')?.value; } catch { return unavailable(); }
   if (kind === 'error') {
-    if (!mobileContentRpcClosed(raw, ['type', 'id', 'action', 'kind', 'status', 'code', 'retryable', 'outcome'])
+    const hasRetryAfter = Object.hasOwn(raw, 'retryAfterMs');
+    const errorKeys = hasRetryAfter
+      ? ['type', 'id', 'action', 'kind', 'status', 'code', 'retryable', 'retryAfterMs', 'outcome']
+      : ['type', 'id', 'action', 'kind', 'status', 'code', 'retryable', 'outcome'];
+    if (!mobileContentRpcClosed(raw, errorKeys)
       || typeof raw.status !== 'number' || !statusCodes.includes(raw.status)
-      || typeof raw.code !== 'string' || !safeCodes.includes(raw.code) || raw.retryable !== false
-      || ![null, 'not-sent', 'unknown'].includes(raw.outcome as null | string)) return unavailable();
+      || typeof raw.code !== 'string' || !safeCodes.includes(raw.code)
+      || typeof raw.retryable !== 'boolean'
+      || ![null, 'not-sent', 'unknown'].includes(raw.outcome as null | string)
+      || (raw.retryable && (raw.outcome !== null || (raw.status !== 429 && raw.status !== 503)))
+      || (hasRetryAfter && (!Number.isSafeInteger(raw.retryAfterMs) || Number(raw.retryAfterMs) < 1 || Number(raw.retryAfterMs) > 30_000))) return unavailable();
   } else {
     const keys = expected.action === 'initialize' || expected.action === 'invalidate-device' ? ['type', 'id', 'action', 'ok']
       : expected.action === 'scope' ? ['type', 'id', 'action', 'kind', 'scope', 'neteasePlayback']
@@ -309,7 +316,9 @@ function captureResponse(raw: unknown, expected: MobileContentCoreRequest): Mobi
     || raw.type !== 'mobile-content-core-response' || raw.id !== expected.id || raw.action !== expected.action) return unavailable();
   const base = { type: 'mobile-content-core-response' as const, id: expected.id, action: expected.action };
   if (kind === 'error') return { ...base, kind, status: raw.status as MobileServiceError['status'],
-    code: raw.code as MobileServiceError['code'], retryable: false, outcome: raw.outcome as MobileContentCoreFailure['outcome'] };
+    code: raw.code as MobileServiceError['code'], retryable: raw.retryable as boolean,
+    ...(Object.hasOwn(raw, 'retryAfterMs') ? { retryAfterMs: raw.retryAfterMs as number } : {}),
+    outcome: raw.outcome as MobileContentCoreFailure['outcome'] };
   switch (expected.action) {
     case 'directory': {
       const scope = captureMobileContentScope(raw.scope);
@@ -406,18 +415,31 @@ export function captureMobileContentCoreResponse(raw: unknown, expected: MobileC
   try { return captureResponse(raw, expected); } catch { return unavailable(); }
 }
 
-export function mobileContentRpcFailure(expected: Pick<MobileContentCoreRequest, 'id' | 'action'>, error: unknown): MobileContentCoreFailure {
+const readOnlyContentRpcActions = new Set<MobileContentCoreRequest['action']>(['scope', 'track', 'directory', 'album-catalog', 'artwork']);
+function isReadOnlyContentRpc(expected: Pick<MobileContentCoreRequest, 'id' | 'action'> & { operation?: unknown }): boolean {
+  if (readOnlyContentRpcActions.has(expected.action)) return true;
+  if (expected.action === 'dispatch' && typeof expected.operation === 'string' && !isMobileContentMutation(expected.operation)) return true;
+  return false;
+}
+
+export function mobileContentRpcFailure(expected: Pick<MobileContentCoreRequest, 'id' | 'action'> & { operation?: unknown }, error: unknown): MobileContentCoreFailure {
   const outcome = error instanceof MobileAuthPersistenceError ? error.outcome
     : error instanceof MobileServiceError && ['not-sent', 'unknown'].includes(String(Object.getOwnPropertyDescriptor(error, 'outcome')?.value))
       ? Object.getOwnPropertyDescriptor(error, 'outcome')!.value as 'not-sent' | 'unknown' : null;
   const safeError = error instanceof MobileServiceError || error instanceof MobilePlaybackError;
   const status = safeError && statusCodes.includes(error.status) ? error.status : 503;
   const code = safeError && safeCodes.includes(error.code) ? error.code : 'BUSY';
+  // 仅对确定的只读暂态（429/503 且无未知持久化结果）透传 retryable 与有界退避提示；写操作与未知结果保持 false。
+  const allowRetryable = outcome === null && (status === 429 || status === 503) && isReadOnlyContentRpc(expected)
+    && error instanceof MobileServiceError && error.retryable === true;
+  const retryAfterMs = allowRetryable && error instanceof MobileServiceError
+    && Number.isSafeInteger(error.retryAfterMs) && error.retryAfterMs! >= 1 && error.retryAfterMs! <= 30_000
+    ? error.retryAfterMs : undefined;
   return { type: 'mobile-content-core-response', id: expected.id, action: expected.action,
-    kind: 'error', status, code, retryable: false, outcome };
+    kind: 'error', status, code, retryable: allowRetryable, ...(retryAfterMs === undefined ? {} : { retryAfterMs }), outcome };
 }
 export function throwMobileContentRpcFailure(response: MobileContentCoreFailure): never {
-  const error = new MobileServiceError(response.status, response.code, false);
+  const error = new MobileServiceError(response.status, response.code, response.retryable, response.retryAfterMs);
   if (response.outcome !== null) Object.defineProperty(error, 'outcome', { value: response.outcome, enumerable: true });
   throw error;
 }

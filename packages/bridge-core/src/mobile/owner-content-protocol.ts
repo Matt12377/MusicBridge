@@ -196,27 +196,31 @@ export function captureMobileContentOwnerRequest(raw: unknown): MobileContentOwn
   if (v.action === 'playlist-manage' && closed(v, ['action', 'scope', 'mutation'])) {
     const m = v.mutation;
     if (!mobileRecord(m) || !isMobileId(m.playlistId)) return invalid();
-    if (m.kind === 'update' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'draft']) && isMobileId(m.expectedRevision)) {
+    const hasExpectedDomain = Object.hasOwn(m, 'expectedAccountDomain');
+    if (hasExpectedDomain && !isMobileId(m.expectedAccountDomain)) return invalid();
+    const expectedAccountDomain = hasExpectedDomain ? { expectedAccountDomain: m.expectedAccountDomain as string } : {};
+    const mutationKeys = (keys: readonly string[]) => hasExpectedDomain ? [...keys, 'expectedAccountDomain'] : keys;
+    if (m.kind === 'update' && closed(m, mutationKeys(['kind', 'playlistId', 'expectedRevision', 'draft'])) && isMobileId(m.expectedRevision)) {
       const d = m.draft;
       if (!closed(d, ['title', 'icon', 'description']) || typeof d.title !== 'string' || typeof d.icon !== 'string' || typeof d.description !== 'string') return invalid();
-      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'update', playlistId: m.playlistId, expectedRevision: m.expectedRevision, draft: { title: d.title, icon: d.icon, description: d.description } } });
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'update', playlistId: m.playlistId, expectedRevision: m.expectedRevision, draft: { title: d.title, icon: d.icon, description: d.description }, ...expectedAccountDomain } });
     }
-    if (m.kind === 'remove-track' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'selection']) && isMobileId(m.expectedRevision)) {
+    if (m.kind === 'remove-track' && closed(m, mutationKeys(['kind', 'playlistId', 'expectedRevision', 'selection'])) && isMobileId(m.expectedRevision)) {
       const sel = mobileContentRequestSnapshot('favoriteTrackSelection', m.selection);
       if (!sel.ok) return invalid();
-      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'remove-track', playlistId: m.playlistId, expectedRevision: m.expectedRevision, selection: sel.value } });
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'remove-track', playlistId: m.playlistId, expectedRevision: m.expectedRevision, selection: sel.value, ...expectedAccountDomain } });
     }
-    if (m.kind === 'reorder-tracks' && closed(m, ['kind', 'playlistId', 'expectedRevision', 'orderedSelections']) && isMobileId(m.expectedRevision) && Array.isArray(m.orderedSelections) && m.orderedSelections.length <= 20_000) {
+    if (m.kind === 'reorder-tracks' && closed(m, mutationKeys(['kind', 'playlistId', 'expectedRevision', 'orderedSelections'])) && isMobileId(m.expectedRevision) && Array.isArray(m.orderedSelections) && m.orderedSelections.length <= 20_000) {
       const orderedSelections: MobileTrackSelection[] = [];
       for (const rawSel of m.orderedSelections) {
         const sel = mobileContentRequestSnapshot('favoriteTrackSelection', rawSel);
         if (!sel.ok) return invalid();
         orderedSelections.push(sel.value);
       }
-      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'reorder-tracks', playlistId: m.playlistId, expectedRevision: m.expectedRevision, orderedSelections } });
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'reorder-tracks', playlistId: m.playlistId, expectedRevision: m.expectedRevision, orderedSelections, ...expectedAccountDomain } });
     }
-    if (m.kind === 'delete' && closed(m, ['kind', 'playlistId', 'expectedCollectionRevision']) && isMobileId(m.expectedCollectionRevision)) {
-      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'delete', playlistId: m.playlistId, expectedCollectionRevision: m.expectedCollectionRevision } });
+    if (m.kind === 'delete' && closed(m, mutationKeys(['kind', 'playlistId', 'expectedCollectionRevision'])) && isMobileId(m.expectedCollectionRevision)) {
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: { kind: 'delete', playlistId: m.playlistId, expectedCollectionRevision: m.expectedCollectionRevision, ...expectedAccountDomain } });
     }
     return invalid();
   }

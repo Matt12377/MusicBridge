@@ -7,6 +7,7 @@ import { LocalAlbumReadError } from './local-album-browser/grouping.js';
 import type { LocalAlbumLibraryOrganization } from './local-album-browser/sql-types.js';
 import { classifyDirectoryName } from '../library/local-name-rules.js';
 import { createMobileOwnerService } from '../mobile/owner-service.js';
+import { MobileServiceError } from '../mobile/types.js';
 import { createMobileContentOwnerService } from '../mobile/content-owner-service.js';
 import { createMobileOwnerSourceService } from '../mobile/source-service.js';
 import { loadMobileDsdConverter } from '../mobile/dsd-converter.js';
@@ -350,10 +351,17 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   }
   const mobileOwner = createMobileOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     localAlbums: albumRuntime.localAlbums, isPlaybackBusy: albumRuntime.isPlaybackBusy, dsdToPcmAvailable:()=>mobilePreparedCache?.qualified === true,
-    withCatalogRead: async action => {
+    withCatalogRead: async (action, deadlineAtMs) => {
+      const checkDeadline = () => {
+        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+      };
+      checkDeadline();
       // 补读共享Reader但不在scan runs中；先等它真实退出，再等扫描quiet并捕获目录快照。
       catalogBackfillHolds++;
-      try { await artistBackfill?.suspend(); assertOpen(); return await localScan.privateWithForegroundRead(action); }
+      try {
+        await artistBackfill?.suspend(); assertOpen(); checkDeadline();
+        return await localScan.privateWithForegroundRead(async () => { checkDeadline(); return action(); });
+      }
       finally {
         catalogBackfillHolds--;
         if (!catalogBackfillHolds) {

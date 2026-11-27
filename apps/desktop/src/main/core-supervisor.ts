@@ -622,9 +622,13 @@ export class CoreSupervisor {
         if(this.mobileCatalogRelay?.registerCatalog(catalogTrace))registerCatalogHttpNonce(catalogTrace);else {dropCatalogHttpNonce(catalogTrace.requestSha256);catalogTrace=undefined}
       }
     } catch { catalogTrace = undefined }
-    const original: MobileCorePrivateCall = { type: 'mobile-main-request', id: callId, request: input, ...(trace ? { ownerLoadTrace: trace.ordinal } : {}), ...(catalogTrace ? { catalogTrace } : {}) }
+    const effectiveInput: MobileOwnerPrivateRequest =
+      (input.kind === 'catalog' || input.kind === 'catalog-selected') && input.request.deadlineAtMs === undefined
+        ? ({ ...input, request: { ...input.request, deadlineAtMs: Date.now() + LIBRARY_REQUEST_TIMEOUT_MS } } as MobileOwnerPrivateRequest)
+        : input
+    const original: MobileCorePrivateCall = { type: 'mobile-main-request', id: callId, request: effectiveInput, ...(trace ? { ownerLoadTrace: trace.ordinal } : {}), ...(catalogTrace ? { catalogTrace } : {}) }
     const wire = encodeMobileSealedCoreRequest(original)
-    const call: MobileCorePrivateCall = { ...original, request: structuredClone(input) }
+    const call: MobileCorePrivateCall = { ...original, request: structuredClone(effectiveInput) }
     return withCatalogTraceScope(catalogTrace, 'main', () => {
       catalogTraceEvent('main.request', 'begin')
       return catalogTraceAsync('main.owner-await', async () => {

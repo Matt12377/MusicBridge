@@ -462,11 +462,17 @@ export function createMobileLocalAlbumProjection(options: {
     });
   }
   async function catalogIsolated(request: MobileOwnerCatalogRequest): Promise<MobileOwnerCatalogSnapshot> {
+    const checkDeadline = (): void => {
+      options.assertCurrent();
+      if (request.deadlineAtMs !== undefined && Date.now() >= request.deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+    };
+    checkDeadline();
     const structure = localAlbums.privateMobile.structure!;
     const enabled = request.catalogPlaybackEnabled === true, initial = currentRevision(), start = revision(initial, enabled);
     if (request.expectedRevision !== null && request.expectedRevision !== start) return changed();
     const readPage = async (filter: LocalAlbumSqlMobileQuery): Promise<MobileProjectionPage> => {
-      try { const page = await structure(filter); return guarded(() => page); }
+      checkDeadline();
+      try { const page = await structure(filter); checkDeadline(); return guarded(() => page); }
       catch (error) { return guarded(() => { throw error; }); }
     };
     const one = async (filter: LocalAlbumSqlMobileQuery): Promise<{ row: MobileProjectionRow; revision: string }> => {
@@ -549,9 +555,11 @@ export function createMobileLocalAlbumProjection(options: {
           // 并发上限 16，任一项出错后仍等待全部已派发文件句柄安全关闭再统一抛出。
           const workers = Array.from({ length: concurrency }, async () => {
             while (!hasError && next < parts.length) {
+              checkDeadline();
               const index = next++;
               try {
                 await waitForPlayback();
+                checkDeadline();
                 output[index] = await resolveTrackPartsAsync(parts[index]!);
               } catch (error) {
                 if (!hasError) { hasError = true; firstError = error; }
