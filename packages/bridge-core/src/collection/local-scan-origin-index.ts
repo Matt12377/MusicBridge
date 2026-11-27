@@ -24,10 +24,11 @@ const indexes = new WeakMap<DatabaseSync, ScanOriginIndex>()
 // 与活索引共用同一对象；只允许内容指纹绑定的新连接恢复，不续借旧SQL点。
 const pureIndexes = new WeakMap<DatabaseSync, ScanOriginIndex>()
 const writePoints = new WeakMap<ScanOriginIndex, { catalog: LocalAuditWritePoint; scan: LocalAuditWritePoint; version: number; schema: number }>()
-export const SCAN_ORIGIN_INDEX_MAX_BYTES = 128 * 1024 * 1024
+export const SCAN_ORIGIN_INDEX_MAX_BYTES = 256 * 1024 * 1024
 const MAX_BYTES = SCAN_ORIGIN_INDEX_MAX_BYTES
-const key = (root: string, asset: string, track: string, relative: string, signature: string): string =>
+export const scanOriginKey = (root: string, asset: string, track: string, relative: string, signature: string): string =>
   createHash('sha256').update(JSON.stringify([root, asset, track, relative, signature])).digest('base64')
+const key = scanOriginKey
 function point(db: DatabaseSync): string | undefined {
   const changes = db.prepare('SELECT total_changes() n').get()?.n
   const version = db.prepare('PRAGMA data_version').get()?.data_version
@@ -131,12 +132,14 @@ export function currentScanOriginIndex(db: DatabaseSync, allowPending = false): 
   return index
 }
 export function addScanOriginBatch(index: ScanOriginIndex, position: OriginPosition, rootId: string,
-  items: readonly { reused: boolean }[], files: readonly { assetId: string | null; trackId: string | null; relative: string; signature: string }[]): void {
+  items: readonly { reused: boolean }[], files: readonly { assetId: string | null; trackId: string | null; relative: string; signature: string }[],
+  liveKeys?: ReadonlySet<string>): void {
   if (index.overflow) return
   for (const [itemIndex, file] of files.entries()) {
     // 与原origin SQL一致：无新资产作者的fresh项仍占候选名额；reused项不占名额。
     if (items[itemIndex]?.reused !== false || file.assetId === null || file.trackId === null) continue
     const identity = key(rootId, file.assetId, file.trackId, file.relative, file.signature)
+    if (liveKeys && !liveKeys.has(identity)) continue
     let positions = index.entries.get(identity)
     if (!positions) { positions = []; index.entries.set(identity, positions); index.bytes += identity.length * 2 + 192 }
     if (!index.batches.has(position.ordinal)) {

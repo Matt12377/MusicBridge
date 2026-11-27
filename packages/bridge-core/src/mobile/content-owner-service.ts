@@ -355,6 +355,7 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
         WHERE l.edition_id=e.id AND json_extract(l.data,'$.active')=1
           AND a.root_id IN(SELECT value FROM json_each(?))) visible FROM local_catalog_editions e ORDER BY e.id`).iterate(JSON.stringify(visibleRoots));
       const rows: { id: string; addedAt: string }[] = [];
+      let editionCreatedAt: Map<string, string> | undefined;
       let visited = 0;
       for (const row of candidates) {
         if (++visited > 300000 || typeof row.id !== 'string') return limited();
@@ -363,9 +364,17 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
         const available = collection.localCatalog.privateMobileCandidates({ kind: 'tracks', offset: 0, limit: 1,
           query: '', editionId: row.id, trackId: null });
         if (!available.total) continue;
-        const receipt = db.prepare("SELECT created_at FROM local_catalog_ledger WHERE operation='create-edition' AND json_extract(result,'$.id')=? ORDER BY rowid LIMIT 1").get(row.id);
-        if (!receipt || typeof receipt.created_at !== 'string' || !Number.isFinite(Date.parse(receipt.created_at))) return unavailable();
-        rows.push({ id: row.id, addedAt: receipt.created_at });
+        if (!editionCreatedAt) {
+          editionCreatedAt = new Map<string, string>();
+          for (const entry of db.prepare("SELECT json_extract(result,'$.id') AS id, created_at FROM local_catalog_ledger WHERE operation='create-edition' ORDER BY rowid").iterate()) {
+            if (typeof entry.id === 'string' && !editionCreatedAt.has(entry.id) && typeof entry.created_at === 'string') {
+              editionCreatedAt.set(entry.id, entry.created_at);
+            }
+          }
+        }
+        const createdAt = editionCreatedAt.get(row.id);
+        if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return unavailable();
+        rows.push({ id: row.id, addedAt: createdAt });
       }
       return rows.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     });

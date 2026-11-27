@@ -159,7 +159,7 @@ const sameAuthor = (left: SqlAuthor, right: SqlAuthor): boolean => left.length =
 interface DerivedEntry { barrier: string; author: SqlAuthor; inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory']; snapshot: DerivedSnapshot | null }
 const derivedSnapshots = new WeakMap<DatabaseSync, DerivedEntry>()
 /** 卡片全集只保摘要和每组一个读图索引；不持有全曲目、问题或图片。 */
-interface CompactSnapshot { groups: Map<string, string>; bytes: number; byDirectory?: Map<string, string[]> }
+interface CompactSnapshot { groups: Map<string, string>; bytes: number; byDirectory?: Map<string, string[]>; byAlbumKey?: Map<string, string[]> }
 interface ScanCacheOrigin { point: LocalAlbumScanPoint; origin: LocalAlbumScanScopeOrigin; base: string }
 interface CompactEntry extends Omit<DerivedEntry, 'snapshot'> { rootId: string | null; snapshot: CompactSnapshot | null; scan?: ScanCacheOrigin }
 const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
@@ -1614,6 +1614,27 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           if (raw !== undefined
             && (request.groupHash === null || hash([request.rootId, request.albumKey]) === request.groupHash)
             && (request.editionId === null || (JSON.parse(raw) as Record<string, unknown>).edition_id === request.editionId)) {
+            rows.push(raw)
+          }
+          selectedCompact = { snapshot: compact, rows }; return rows
+        }
+        if (request.rootId === null && request.albumKey !== null) {
+          let byAlbumKey = compact.byAlbumKey
+          if (!byAlbumKey) {
+            byAlbumKey = new Map<string, string[]>()
+            for (const identity of compact.groups.keys()) {
+              const pair = JSON.parse(identity) as [string, string]
+              const list = byAlbumKey.get(pair[1])
+              if (list) list.push(identity); else byAlbumKey.set(pair[1], [identity])
+            }
+            compact.byAlbumKey = byAlbumKey
+          }
+          const rows: string[] = []
+          for (const identity of byAlbumKey.get(request.albumKey) ?? []) {
+            const raw = compact.groups.get(identity)
+            if (raw === undefined) continue
+            if (request.groupHash !== null && hash(JSON.parse(identity)) !== request.groupHash) continue
+            if (request.editionId !== null && (JSON.parse(raw) as Record<string, unknown>).edition_id !== request.editionId) continue
             rows.push(raw)
           }
           selectedCompact = { snapshot: compact, rows }; return rows

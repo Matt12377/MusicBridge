@@ -252,7 +252,7 @@ test('实际Owner冷准备：ZIP会话推进后才保存缓存，首代和重启
 });
 
 test('启动核验缓存：水位前置比对在账本推进时免整库指纹快拒，非水位表变更仍核完整指纹', async t => {
-  assert.equal(SCAN_ORIGIN_INDEX_MAX_BYTES, 128 * 1024 * 1024);
+  assert.equal(SCAN_ORIGIN_INDEX_MAX_BYTES, 256 * 1024 * 1024);
   const f = await fixture(t);
   assert.equal(await saveLocalStartupAuditCache(f.db, f.file, { implementationVersion: version }), true);
   // 真实账本写入推进 local_catalog_ledger.max(rowid)，读取缓存应毫秒级拒绝且不触发整库备份指纹。

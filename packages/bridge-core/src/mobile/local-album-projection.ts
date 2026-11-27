@@ -37,7 +37,9 @@ const query = (value: Partial<LocalAlbumSqlMobileQuery>): LocalAlbumSqlMobileQue
 /** 复用原SQL、Root scope和成员事实；派生身份不写发行关系，也不构造另一份业务目录。 */
 export function createMobileLocalAlbumProjection(options: {
   collection: CollectionRepository; datasetId: string; ownerEpoch: string; assertCurrent(): void;
-  localAlbums: MobileLocalAlbums; playbackAvailable?(detail: LocalLibraryTrackDetail): boolean; dsdToPcmAvailable?: () => boolean; isPlaybackBusy?: () => boolean;
+  localAlbums: MobileLocalAlbums; playbackAvailable?(detail: LocalLibraryTrackDetail): boolean;
+  playbackAvailableAsync?(detail: LocalLibraryTrackDetail): Promise<boolean>;
+  dsdToPcmAvailable?: () => boolean; isPlaybackBusy?: () => boolean;
 }) {
   const { collection, datasetId, ownerEpoch, localAlbums } = options;
   // 只约束跨yield暂存的纯准备量；超界回原同步整页，不改变任何公开容量。
@@ -151,13 +153,14 @@ export function createMobileLocalAlbumProjection(options: {
     });
     if (!result.ok) return unavailable(); return result.value;
   }
-  function prepareTrack(row: ProjectionRow, enabled: boolean, legacyEditionId: string | null = null,
-    rowOrdinal: number|null = null, retain?: (value: unknown) => void): () => MobileTrack {
-    const original = catalogTraceStep('owner.item.detail', () => detailFor(row, legacyEditionId), rowOrdinal);
-    return prepareTrackFact(row, row.member?.fact.relative, original, enabled, legacyEditionId, rowOrdinal, retain);
+  interface PreparedTrackParts {
+    detail: LocalLibraryTrackDetail;
+    checkAvailability: boolean;
+    rowOrdinal: number | null;
+    build(available: boolean): MobileTrack;
   }
-  function prepareTrackFact(row: GroupHeader, relative: string | undefined, original: LocalLibraryTrackDetail, enabled: boolean,
-    legacyEditionId: string | null, rowOrdinal: number | null, retain?: (value: unknown) => void): () => MobileTrack {
+  function prepareTrackParts(row: GroupHeader, relative: string | undefined, original: LocalLibraryTrackDetail, enabled: boolean,
+    legacyEditionId: string | null, rowOrdinal: number | null, retain?: (value: unknown) => void): PreparedTrackParts {
     const detail = { ...original, fileParameters: catalogTraceStep('owner.item.file-parameters', () => {
       const parameters = enabled ? collection.localScan.privateDisplayFileParameters(original.track.id, original.asset, 'mobile-catalog')
         : collection.localScan.privateDisplayFileParameters(original.track.id, original.asset);
@@ -190,32 +193,61 @@ export function createMobileLocalAlbumProjection(options: {
     const rootId = row.album.rootId, albumKey = row.album.id, groupHash = row.groupHash, versionLabel = row.album.versionLabel;
     retain?.({ detail, rootId, albumKey, groupHash, versionLabel, title, duration, audio: audio.value,
       content, artworkId: artworkId ?? null, enabled, legacyEditionId, rowOrdinal });
-    const availability = () => catalogTraceStep('owner.item.availability', () => duration !== null && enabled && options.playbackAvailable?.(detail) === true ? 'available' as const : 'unavailable' as const, rowOrdinal);
-    return () => {
-    if (legacyEditionId !== null) {
-      const edition = detail.editions.find(value => value.id === legacyEditionId); if (!edition) return changed();
-      // 旧引用保留公共mapper原有发行/修订守门；目录分支不向detail.editions补造关系。
-      return catalogTraceStep('owner.item.dto-validation', () => projectMobileOwnerLocalTrack({ detail, binding: {
-        localTrackId: detail.track.id, assetId: detail.asset.id, fileRevision: detail.asset.fileRevision,
-        selectionRevision: detail.track.selectionRevision, segmentId: segment?.id ?? null,
-        editionId: legacyEditionId, editionRevision: edition.revision,
-        trackId: `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`, sourceItemId: `ls:${datasetId}:${detail.asset.id}`,
-        albumId: `la:${datasetId}:${legacyEditionId}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
-      }, projection: { title, artists: localMetadataArtists(detail.metadata.effective),
-        editionLabel: edition.edition, availability: availability(),
-        ...(artworkId === undefined ? {} : { artworkId }) } }), rowOrdinal);
-    }
-    const result = catalogTraceStep('owner.item.dto-validation', () => mobileCatalogResponseSnapshot('track', {
-      id: legacyEditionId === null ? mobileTrackId(datasetId, detail.track.id, groupHash) : `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`,
-      title, artists: localMetadataArtists(detail.metadata.effective),
-      albumId: legacyEditionId === null ? mobileAlbumId(datasetId, rootId, albumKey) : `la:${datasetId}:${legacyEditionId}`,
-      source: 'local', sourceItemId: `ls:${datasetId}:${detail.asset.id}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
-      editionLabel: versionLabel ?? '', durationMs: duration, audio: audio.value,
-      availability: availability(),
-      ...(artworkId === undefined ? {} : { artworkId }),
-    }), rowOrdinal);
-    return catalogTraceStep('owner.item.dto', () => { if (!result.ok) return unavailable(); return result.value; }, rowOrdinal);
+    const checkAvailability = duration !== null && enabled;
+    const build = (available: boolean): MobileTrack => {
+      const availability = available ? 'available' as const : 'unavailable' as const;
+      if (legacyEditionId !== null) {
+        const edition = detail.editions.find(value => value.id === legacyEditionId); if (!edition) return changed();
+        // 旧引用保留公共mapper原有发行/修订守门；目录分支不向detail.editions补造关系。
+        return catalogTraceStep('owner.item.dto-validation', () => projectMobileOwnerLocalTrack({ detail, binding: {
+          localTrackId: detail.track.id, assetId: detail.asset.id, fileRevision: detail.asset.fileRevision,
+          selectionRevision: detail.track.selectionRevision, segmentId: segment?.id ?? null,
+          editionId: legacyEditionId, editionRevision: edition.revision,
+          trackId: `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`, sourceItemId: `ls:${datasetId}:${detail.asset.id}`,
+          albumId: `la:${datasetId}:${legacyEditionId}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
+        }, projection: { title, artists: localMetadataArtists(detail.metadata.effective),
+          editionLabel: edition.edition, availability,
+          ...(artworkId === undefined ? {} : { artworkId }) } }), rowOrdinal);
+      }
+      const result = catalogTraceStep('owner.item.dto-validation', () => mobileCatalogResponseSnapshot('track', {
+        id: legacyEditionId === null ? mobileTrackId(datasetId, detail.track.id, groupHash) : `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`,
+        title, artists: localMetadataArtists(detail.metadata.effective),
+        albumId: legacyEditionId === null ? mobileAlbumId(datasetId, rootId, albumKey) : `la:${datasetId}:${legacyEditionId}`,
+        source: 'local', sourceItemId: `ls:${datasetId}:${detail.asset.id}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
+        editionLabel: versionLabel ?? '', durationMs: duration, audio: audio.value,
+        availability,
+        ...(artworkId === undefined ? {} : { artworkId }),
+      }), rowOrdinal);
+      return catalogTraceStep('owner.item.dto', () => { if (!result.ok) return unavailable(); return result.value; }, rowOrdinal);
     };
+    return { detail, checkAvailability, rowOrdinal, build };
+  }
+  function prepareTrack(row: ProjectionRow, enabled: boolean, legacyEditionId: string | null = null,
+    rowOrdinal: number|null = null, retain?: (value: unknown) => void): () => MobileTrack {
+    const original = catalogTraceStep('owner.item.detail', () => detailFor(row, legacyEditionId), rowOrdinal);
+    return prepareTrackFact(row, row.member?.fact.relative, original, enabled, legacyEditionId, rowOrdinal, retain);
+  }
+  function prepareTrackFact(row: GroupHeader, relative: string | undefined, original: LocalLibraryTrackDetail, enabled: boolean,
+    legacyEditionId: string | null, rowOrdinal: number | null, retain?: (value: unknown) => void): () => MobileTrack {
+    const parts = prepareTrackParts(row, relative, original, enabled, legacyEditionId, rowOrdinal, retain);
+    return () => {
+      const available = catalogTraceStep('owner.item.availability',
+        () => parts.checkAvailability && options.playbackAvailable?.(parts.detail) === true, parts.rowOrdinal);
+      return parts.build(available);
+    };
+  }
+  async function resolveTrackPartsAsync(parts: PreparedTrackParts, afterCheck?: () => void): Promise<MobileTrack> {
+    if (!parts.checkAvailability) return guarded(() => parts.build(false));
+    if (!options.playbackAvailableAsync) {
+      return guarded(() => {
+        const available = catalogTraceStep('owner.item.availability', () => options.playbackAvailable?.(parts.detail) === true, parts.rowOrdinal);
+        return parts.build(available);
+      });
+    }
+    options.assertCurrent();
+    const available = await options.playbackAvailableAsync(parts.detail);
+    afterCheck?.();
+    return guarded(() => parts.build(available));
   }
   const track = (row: ProjectionRow, enabled: boolean, legacyEditionId: string | null = null, rowOrdinal: number|null = null): MobileTrack =>
     prepareTrack(row, enabled, legacyEditionId, rowOrdinal)();
@@ -330,20 +362,25 @@ export function createMobileLocalAlbumProjection(options: {
           if (member === null) {
             // 窄证明不足仍读原精确成员；生产在隔离SQL中执行，不能阻塞原Owner重建整库。
             const value = await exactTrack(id); check();
-            item = guarded(() => withParametersFrame(() => prepareTrack(value.row, enabled, value.legacyEditionId, index + 1)()));
+            const parts = guarded(() => withParametersFrame(() => {
+              const original = catalogTraceStep('owner.item.detail', () => detailFor(value.row, value.legacyEditionId), index + 1);
+              return prepareTrackParts(value.row, value.row.member?.fact.relative, original, enabled, value.legacyEditionId, index + 1);
+            }));
+            item = await resolveTrackPartsAsync(parts, check);
           } else {
             const temporaryBytes = retain(member);
             try {
               const value = await header(identity.kind === 'canonical' ? mobileAlbumId(datasetId, member.rootId, member.albumKey)
                 : `la:${datasetId}:${identity.editionId}`);
               check();
-              item = guarded(() => {
+              const parts = guarded(() => {
                 if (value.row.groupHash !== member.groupHash || value.row.album.rootId !== member.rootId
                   || value.row.album.id !== member.albumKey || value.row.album.editionId !== member.editionId) return changed();
                 // await后从真实Owner重读detail和资格，不能把窄成员当完整投影行。
                 const detail = detailForMember(member.rootId, member.editionId, member.fact, member.editionLink, value.legacyEditionId);
-                return withParametersFrame(() => prepareTrackFact(value.row, member.fact.relative, detail, enabled, value.legacyEditionId, index + 1)());
+                return withParametersFrame(() => prepareTrackParts(value.row, member.fact.relative, detail, enabled, value.legacyEditionId, index + 1));
               });
+              item = await resolveTrackPartsAsync(parts, check);
             } finally { release(temporaryBytes); }
           }
         }
@@ -429,8 +466,56 @@ export function createMobileLocalAlbumProjection(options: {
     };
     try {
       retain(page);
-      const items = guarded(() => albums ? page.items.map(row => album(row, legacyEditionId))
-        : withParametersFrame(() => page.items.map((row, index) => prepareTrack(row, enabled, legacyEditionId, index + 1)())));
+      let items: Array<MobileAlbum | MobileTrack>;
+      if (albums) {
+        items = guarded(() => page.items.map(row => album(row, legacyEditionId)));
+      } else {
+        const parts = guarded(() => withParametersFrame(() => page.items.map((row, index) => {
+          const original = catalogTraceStep('owner.item.detail', () => detailFor(row, legacyEditionId), index + 1);
+          return prepareTrackParts(row, row.member?.fact.relative, original, enabled, legacyEditionId, index + 1);
+        })));
+        if (options.playbackAvailableAsync && parts.some(part => part.checkAvailability)) {
+          const backgroundContinuation = request.operation === 'listTracks' && request.offset > 0 && request.albumId === null && request.q === '';
+          let remainingWaitMs = 2_000;
+          const waitForPlayback = async (): Promise<void> => {
+            options.assertCurrent();
+            if (!backgroundContinuation || !options.isPlaybackBusy || remainingWaitMs <= 0) return;
+            while (options.isPlaybackBusy()) {
+              options.assertCurrent();
+              const started = performance.now();
+              await waitOwner(Math.min(20, remainingWaitMs));
+              options.assertCurrent();
+              remainingWaitMs -= Math.max(0, performance.now() - started);
+              if (remainingWaitMs <= 0) return;
+            }
+          };
+          const output = new Array<MobileTrack>(parts.length);
+          const concurrency = Math.min(8, parts.length);
+          let next = 0, firstError: unknown = null, hasError = false;
+          // 并发上限 8，任一项出错后仍等待全部已派发文件句柄安全关闭再统一抛出。
+          const workers = Array.from({ length: concurrency }, async () => {
+            while (!hasError && next < parts.length) {
+              const index = next++;
+              try {
+                await waitForPlayback();
+                output[index] = await resolveTrackPartsAsync(parts[index]!);
+              } catch (error) {
+                if (!hasError) { hasError = true; firstError = error; }
+                return;
+              }
+            }
+          });
+          await Promise.allSettled(workers);
+          if (hasError) throw firstError;
+          items = output;
+        } else {
+          items = guarded(() => parts.map(part => {
+            const available = catalogTraceStep('owner.item.availability',
+              () => part.checkAvailability && options.playbackAvailable?.(part.detail) === true, part.rowOrdinal);
+            return part.build(available);
+          }));
+        }
+      }
       return guarded(() => sealCatalog(request, { page, initial, start }, items));
     } finally { preparationBytes -= held; }
   }
@@ -505,7 +590,18 @@ export function createMobileLocalAlbumProjection(options: {
   async function artwork(request: { serverId: string; artworkId: string }): Promise<MobileOwnerArtworkSnapshot> {
     const identity = parseMobileArtworkId(request.artworkId, datasetId); if (!identity) return missing();
     await refresh(); const initial = currentRevision();
-    const row = single(query({ albumKey: identity.albumKey }));
+    const lookup = async (filter: LocalAlbumSqlMobileQuery): Promise<LocalAlbumSqlMobileRow> => {
+      if (!localAlbums.privateMobile.indexRead) return single(filter);
+      let page: Awaited<ReturnType<NonNullable<typeof localAlbums.privateMobile.indexRead>>>;
+      try { page = await localAlbums.privateMobile.indexRead({ ...filter, offset: 0, limit: 2 }); }
+      catch (error) { return guarded(() => { throw error; }); }
+      if (page.revision !== initial || page.total > 1) return changed();
+      if (page.total !== 1 || page.items.length !== 1) return missing();
+      const found = page.items[0]!;
+      if (found.groupHash !== mobileGroupHash(found.album.rootId, found.album.id)) return changed();
+      return found;
+    };
+    const row = await lookup(query({ albumKey: identity.albumKey }));
     if (mobileArtworkRevisionHash(row.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
     const summary = row.album;
     // 原Owner异步display路径持有原2槽/2秒与撤销范围；这里没有额外Native或放宽预算。
@@ -513,7 +609,7 @@ export function createMobileLocalAlbumProjection(options: {
     try { result = await localAlbums.getArtwork({ albumKey: summary.id, rootId: summary.rootId, editionId: summary.editionId,
       representativeTrackId: summary.representativeTrackId, revision: summary.revision }); }
     catch (error) { return guarded(() => { throw error; }); }
-    const latest = single(query({ rootId: summary.rootId, albumKey: summary.id }));
+    const latest = await lookup(query({ rootId: summary.rootId, albumKey: summary.id }));
     if (latest.artworkSourceRevision !== row.artworkSourceRevision || currentRevision() !== initial) return changed();
     if (result.status === 'source-unavailable') return unavailable();
     if (!result.image) return missing();

@@ -4,7 +4,7 @@ import { localMetadataArtists } from '../library/local-artist-fields.js';
 import { isLocalArtworkSelection, isMobileId, isMobileDsdSourceAudio, type LocalArtworkSelection, type LocalLibraryTrackDetail, type MobileAlbum, type MobileTrack } from '@music-bridge/contracts';
 import { captureLocalFactsByIdentityReadonly } from '../application/local-source-resolver.js';
 import type { CollectionRepository } from '../collection/repository.js';
-import { readonlySourceCatalogFileAvailable, SourceCatalogReleaseError } from '../recording/source-files.js';
+import { readonlySourceCatalogFileAvailable, readonlySourceCatalogFileAvailableAsync, SourceCatalogReleaseError } from '../recording/source-files.js';
 import { mobileOwnerDirectPlaybackKind, projectMobileOwnerLocalTrack } from './catalog-service.js';
 import { isMobileOwnerPrivateRequest, isMobileOwnerPrivateResult } from './owner-protocol.js';
 import { createMobileSealedStateStore } from './sealed-state-store.js';
@@ -70,13 +70,16 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
     const id = `aw:${datasetId}:${value.id}:${value.revision}`;
     if (!isMobileId(id)) return unavailable(); return id;
   };
-  function playbackAvailable(detail: LocalLibraryTrackDetail): boolean {
-    if (detail.track.segment !== null || !detail.fileParameters) return false;
+  function playbackAvailabilityKind(detail: LocalLibraryTrackDetail): 'encoded' | 'WAVE' | 'AIFF' | null {
+    if (detail.track.segment !== null || !detail.fileParameters) return null;
     const dsd = options.dsdToPcmAvailable?.() === true && ['DSF', 'DFF'].includes(detail.fileParameters.container)
       && /^dsd(?:_[a-z_]+)?$/iu.test(detail.fileParameters.codec) && detail.fileParameters.durationMs !== null
       && isMobileDsdSourceAudio({ codec:'dsd',container:detail.fileParameters.container.toLowerCase(),sampleRateHz:detail.fileParameters.sampleRateHz,
         bitsPerSample:detail.fileParameters.bitsPerSample,channels:detail.fileParameters.channels });
-    const kind = dsd ? 'encoded' : mobileOwnerDirectPlaybackKind(detail.fileParameters);
+    return dsd ? 'encoded' : mobileOwnerDirectPlaybackKind(detail.fileParameters);
+  }
+  function playbackAvailable(detail: LocalLibraryTrackDetail): boolean {
+    const kind = playbackAvailabilityKind(detail);
     if (kind === null) return false;
     try {
       current();
@@ -85,6 +88,28 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
       if (JSON.stringify(before.track) !== JSON.stringify(detail.track) || JSON.stringify(before.asset) !== JSON.stringify(detail.asset)
         || before.root.role !== 'library' || !before.observation) return false;
       if (!readonlySourceCatalogFileAvailable(before.sourceRoot, before.relative, before.observation.signature, kind === 'encoded' ? undefined : kind)) return false;
+      const after = captureLocalFactsByIdentityReadonly(selected, collection);
+      current(); return JSON.stringify(before) === JSON.stringify(after);
+    } catch (error) {
+      if (error instanceof SourceCatalogReleaseError) {
+        const busy = new MobileServiceError(503, 'BUSY');
+        catalogTraceEvent('owner.item.close-proof','reject',{error:busy,role:'cleanup',matched:false});
+        throw busy;
+      }
+      return false;
+    }
+  }
+  async function playbackAvailableAsync(detail: LocalLibraryTrackDetail): Promise<boolean> {
+    const kind = playbackAvailabilityKind(detail);
+    if (kind === null) return false;
+    try {
+      current();
+      const selected = { local_track_id: detail.track.id, asset_id: detail.asset.id, expected_asset_revision: detail.asset.fileRevision };
+      const before = captureLocalFactsByIdentityReadonly(selected, collection);
+      if (JSON.stringify(before.track) !== JSON.stringify(detail.track) || JSON.stringify(before.asset) !== JSON.stringify(detail.asset)
+        || before.root.role !== 'library' || !before.observation) return false;
+      if (!await readonlySourceCatalogFileAvailableAsync(before.sourceRoot, before.relative, before.observation.signature, kind === 'encoded' ? undefined : kind)) return false;
+      current();
       const after = captureLocalFactsByIdentityReadonly(selected, collection);
       current(); return JSON.stringify(before) === JSON.stringify(after);
     } catch (error) {
@@ -159,7 +184,7 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
     current(); if (revision() !== start) throw new MobileServiceError(409, 'SOURCE_CHANGED');
     return { datasetId, ownerEpoch, libraryRevision: start, artworkId: request.artworkId, selectionRevision, contentType: 'image/jpeg', bytes: new Uint8Array(bytes) };
   }
-  const directory = options.localAlbums ? createMobileLocalAlbumProjection({ ...options, localAlbums: options.localAlbums, playbackAvailable }) : undefined;
+  const directory = options.localAlbums ? createMobileLocalAlbumProjection({ ...options, localAlbums: options.localAlbums, playbackAvailable, playbackAvailableAsync }) : undefined;
   function reject(error: unknown): MobileOwnerPrivateResult {
     catalogTraceEvent('owner.reply','reject',{error});
     return { kind: 'mobile-error', status: error instanceof MobileServiceError ? error.status : 503,

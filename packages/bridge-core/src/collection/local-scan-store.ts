@@ -18,7 +18,7 @@ import type { RelocationReadAccess } from './source-relocation-verify.js';
 import type { ScanReadFacts, ScanFileState } from './local-scan-facts.js';
 import { METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION, CUE_INPUT_SCAN_VERSION } from '../library/metadata-reader-types.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
-import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, continueReadonlyQueueScanOrigins,
+import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, scanOriginKey, continueReadonlyQueueScanOrigins,
   captureScanOriginIndexState, restoreScanOriginIndexState, type ScanOriginIndexState } from './local-scan-origin-index.js';
 import type { LocalWorkbenchDirectoryFactsRequest, LocalWorkbenchDirectoryFacts } from './local-library-workbench/read-service.js';
 import { catalogFileParametersBranch, type CatalogFileParametersBranchStage } from '../mobile/catalog-private-trace.js';
@@ -456,7 +456,7 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
   let processed = 0;
   const work = (async () => {
     await new Promise<void>(resolve => setImmediate(resolve));
-    const roots = read(current => {
+    const { roots, liveOriginKeys } = read(current => {
       if (current !== db || !same()) throw new Error('扫描候选读取已过期。');
       scanAuditFor(db);
       const rows = db.prepare('SELECT id,library_root_id FROM local_scan_jobs ORDER BY id').all();
@@ -466,7 +466,15 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
         result.set(row.id, row.library_root_id); index.bytes += (row.id.length + row.library_root_id.length) * 2 + 128;
       }
       if (index.bytes > SCAN_ORIGIN_INDEX_MAX_BYTES) { index.overflow = true; throw new Error('扫描候选超过内存预算。'); }
-      return result;
+      // 仅保留当前 local_scan_file_state 仍存在的候选键，避免已退役或被替代的历史批撑爆索引预算。
+      const live = new Set<string>();
+      for (const stateRow of db.prepare("SELECT library_root_id,asset_id,track_id,relative,json_extract(data,'$.signature') AS signature FROM local_scan_file_state WHERE asset_id IS NOT NULL AND track_id IS NOT NULL").iterate()) {
+        if (typeof stateRow.library_root_id === 'string' && typeof stateRow.asset_id === 'string' && typeof stateRow.track_id === 'string'
+          && typeof stateRow.relative === 'string' && typeof stateRow.signature === 'string') {
+          live.add(scanOriginKey(stateRow.library_root_id, stateRow.asset_id, stateRow.track_id, stateRow.relative, stateRow.signature));
+        }
+      }
+      return { roots: result, liveOriginKeys: live };
     });
     let cursor = 0;
     while (!index.overflow) {
@@ -488,12 +496,13 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
             return file.libraryRootId !== rootId || file.relative !== item.relative || file.signature !== item.signature || file.parserVersion !== item.parserVersion
               || file.outcome !== item.outcome || file.failureCode !== item.failureCode || !item.reused && !equal(file.readFacts, item.readFacts);
           })) return corrupt();
-          addScanOriginBatch(index, { ordinal, batchId: batch.batchId, jobId: batch.jobId }, rootId, batch.items, result.files);
+          addScanOriginBatch(index, { ordinal, batchId: batch.batchId, jobId: batch.jobId }, rootId, batch.items, result.files, liveOriginKeys);
           cursor = ordinal; processed++;
         }
       });
       await new Promise<void>(resolve => setImmediate(resolve));
     }
+    liveOriginKeys.clear();
     read(current => {
       if (current !== db || !same() || index.overflow) throw new Error('扫描候选读取已过期或超过预算。');
       scanAuditFor(db); publishScanOriginIndex(db, index);
@@ -676,6 +685,21 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
     ? new Map<string, { checkpointBefore: string | null; frontier: string[]; progress: dto.ScanJobProgress; checkpointRef: string | null; countedLength: number; accepted: number }>()
     : undefined;
   const verifiedCueBatches = new Map<string, Set<string>>();
+  // 只索引当前 local_scan_file_state 仍存在的候选键，避免已退役/被替代的历史批撑爆索引与启动核验缓存；
+  // 下方 local_scan_file_state 循环仍逐行完整核验 JSON 与原批一致性，此处若遇到坏 JSON 直接按损坏处理。
+  const liveOriginKeys = new Set<string>();
+  try {
+    for (const stateRow of prepare("SELECT library_root_id,asset_id,track_id,relative,json_extract(data,'$.signature') AS signature FROM local_scan_file_state WHERE asset_id IS NOT NULL AND track_id IS NOT NULL").iterate()) {
+      assertReadActive?.();
+      if (typeof stateRow.library_root_id === 'string' && typeof stateRow.asset_id === 'string' && typeof stateRow.track_id === 'string'
+        && typeof stateRow.relative === 'string' && typeof stateRow.signature === 'string') {
+        liveOriginKeys.add(scanOriginKey(stateRow.library_root_id, stateRow.asset_id, stateRow.track_id, stateRow.relative, stateRow.signature));
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && /malformed JSON/iu.test(error.message)) return corrupt();
+    throw error;
+  }
   for (const row of prepare('SELECT rowid AS _origin_ordinal,* FROM local_scan_batches ORDER BY rowid').iterate()) {
     assertReadActive?.();
     const batch = parse(row.request, isScanPreparedBatch), job = jobs.get(batch.jobId);
@@ -747,9 +771,10 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
         for (const item of counted) if (item.outcome === 'accepted') acceptedCount++;
         committedBatchSummaries.set(batchKey, { checkpointBefore: batch.checkpointBefore, frontier: batch.frontier, progress: result.progress, checkpointRef: result.checkpointRef, countedLength: counted.length, accepted: acceptedCount });
       }
-      addScanOriginBatch(originIndex, { ordinal: Number(row._origin_ordinal), batchId: batch.batchId, jobId: batch.jobId }, job.libraryRootId, batch.items, committedBatch.files);
+      addScanOriginBatch(originIndex, { ordinal: Number(row._origin_ordinal), batchId: batch.batchId, jobId: batch.jobId }, job.libraryRootId, batch.items, committedBatch.files, liveOriginKeys);
     } else return corrupt();
   }
+  liveOriginKeys.clear();
   preparedBatchFingerprints?.clear();
   committedBatchReceipts?.clear();
   const checkpointSummaries = reads.reusesOriginalTransaction ? new Map<string, { sequence: string; progress: dto.ScanJobProgress }>() : undefined;

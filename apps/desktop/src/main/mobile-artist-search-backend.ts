@@ -269,6 +269,82 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     sendChecks.push(async sendSignal => { if (hash(await read(sendSignal)) !== original) return fail(409, 'SOURCE_CHANGED'); });
     return items;
   }
+  function bestAlbumCandidate(items: readonly LocalAlbumSummary[]): LocalAlbumSummary | undefined {
+    return items.find(item => item.artworkState !== 'missing' && (item.artworkAvailable || item.artworkState === 'available'))
+      ?? items.find(item => item.artworkState !== 'missing')
+      ?? items[0];
+  }
+  async function artistPage(rawItems: readonly ArtistCatalogArtist[], stamp: string, principal: MobilePrincipal,
+                            signal: AbortSignal): Promise<MobileArtist[]> {
+    if (!options.catalog.selected || rawItems.length <= 1) {
+      return mapBounded(rawItems, item => artist(item, principal, signal, [], false));
+    }
+    const base = rawItems.map(raw => {
+      const value = coreArtist(captured<ArtistCatalogArtist>(raw));
+      if (value.source !== 'local') return fail(503, 'BUSY');
+      return value;
+    });
+    const candidatesByArtist = await mapBounded(base, async value => {
+      const relations: Array<'albums' | 'appearsOn'> = value.albumCount > 0
+        ? (value.trackCount > 0 ? ['albums', 'appearsOn'] : ['albums'])
+        : (value.trackCount > 0 ? ['appearsOn'] : []);
+      const picks: LocalAlbumSummary[] = [];
+      for (const relation of relations) {
+        try {
+          const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation, offset: 0, limit: 6 }));
+          const pick = bestAlbumCandidate(albums.items);
+          if (pick) {
+            picks.push(pick);
+            if (pick.artworkState !== 'missing' && (pick.artworkAvailable || pick.artworkState === 'available')) break;
+          }
+        } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
+      }
+      return picks;
+    });
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const picks of candidatesByArtist) {
+      for (const pick of picks) {
+        const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
+        if (!seen.has(id)) { seen.add(id); uniqueIds.push(id); }
+      }
+    }
+    const resolvedById = new Map<string, MobileAlbum>();
+    for (let offset = 0; offset < uniqueIds.length; offset += 100) {
+      const chunk = Object.freeze(uniqueIds.slice(offset, offset + 100));
+      try {
+        current(signal);
+        const raw = captured<readonly (MobileAlbum | MobileTrack)[]>(await options.catalog.selected({ kind: 'albums', ids: chunk, sourceRevision: stamp }, principal, signal));
+        current(signal);
+        if (!Array.isArray(raw) || raw.length !== chunk.length) return fail(409, 'SOURCE_CHANGED');
+        for (let i = 0; i < raw.length; i++) {
+          const value = cleanCatalog(raw[i], 'albums', 'local');
+          if (value.id !== chunk[i]) return fail(409, 'SOURCE_CHANGED');
+          resolvedById.set(value.id, value);
+        }
+      } catch (error) {
+        if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error;
+        // 若某单个候选在整批中暂时不可用，仅对该小批回退逐项查询以保持单艺人故障隔离。
+        for (const picks of candidatesByArtist) {
+          for (const pick of picks) {
+            const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
+            if (!chunk.includes(id) || resolvedById.has(id)) continue;
+            try { resolvedById.set(id, await album(pick, principal, signal)); }
+            catch (itemError) { if (signal.aborted || itemError instanceof MobileServiceError && [401, 403, 409].includes(itemError.status)) throw itemError; }
+          }
+        }
+      }
+    }
+    return base.map((value, index) => {
+      for (const pick of candidatesByArtist[index]!) {
+        const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
+        const representative = resolvedById.get(id);
+        if (representative?.artworkId !== undefined) { value.artworkId = representative.artworkId; break; }
+      }
+      const checked = captureMobileArtist(value);
+      return checked.ok ? checked.value : fail(503, 'BUSY');
+    });
+  }
   async function artist(raw: ArtistCatalogArtist, principal: MobilePrincipal, signal: AbortSignal,
                         sendChecks: SendCheck[], enrich: boolean): Promise<MobileArtist> {
     const value = coreArtist(captured<ArtistCatalogArtist>(raw));
@@ -280,9 +356,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     for (const relation of relations) {
       try {
         const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation, offset: 0, limit: 6 }));
-        const candidate = albums.items.find(item => item.artworkState !== 'missing' && (item.artworkAvailable || item.artworkState === 'available'))
-          ?? albums.items.find(item => item.artworkState !== 'missing')
-          ?? albums.items[0];
+        const candidate = bestAlbumCandidate(albums.items);
         if (candidate) {
           const representative = await album(candidate, principal, signal);
           if (representative.artworkId !== undefined) { value.artworkId = representative.artworkId; break; }
@@ -418,7 +492,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
           } else if (route.operation === 'listLibraryArtists') {
             const page = localPage<ArtistCatalogArtist>(await options.artists.listArtists({ query: route.query, offset, limit: route.limit }), offset, route.limit, localStamp!);
             checkArtistPage(page, route.query, sendChecks);
-            result = { items: await mapBounded(page.items, item => artist(item, principal, signal, sendChecks, false)),
+            result = { items: await artistPage(page.items, localStamp!, principal, signal),
               nextOffset: page.hasMore ? offset + page.items.length : null, revision: page.revision };
           } else {
             const searched = captured<Awaited<ReturnType<ArtistSearchCatalogPublicApi['search']>>>(await options.artists.search({ query: route.query, offset, limit: route.limit }));
@@ -426,7 +500,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
             if (route.kind === 'artists') {
               const page = localPage<ArtistCatalogArtist>(searched.artists, offset, route.limit, localStamp!);
               checkArtistPage(page, route.query, sendChecks);
-              result = { items: await mapBounded(page.items, item => artist(item, principal, signal, sendChecks, false)),
+              result = { items: await artistPage(page.items, localStamp!, principal, signal),
                 nextOffset: page.hasMore ? offset + page.items.length : null, revision: page.revision };
             } else if (route.kind === 'albums') {
               const page = localPage<LocalAlbumSummary>(searched.albums, offset, route.limit, localStamp!);

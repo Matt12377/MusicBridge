@@ -404,7 +404,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     await current(scope, 'acquire', signal);
     const streaming = request.operation === 'stream' || request.operation === 'streams';
     const phase = streaming ? 'stream' : request.operation === 'song-detail' ? 'song-detail' : 'feed';
-    const raw = await providerStep(phase, () => client.mobileRead(request,{signal,timeoutMs:REQUEST_MS,priority:streaming?'playback':'background'}));
+    const raw = await providerStep(phase, () => client.mobileRead(request,{signal,timeoutMs:REQUEST_MS,priority:streaming?'playback':'interactive'}));
     await current(scope, 'acquire', signal, false); if (raw.providerEpoch !== scope.providerEpoch) return changed();
     return providerSync(phase, () => response(raw.response));
   }

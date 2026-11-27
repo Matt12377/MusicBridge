@@ -26,7 +26,7 @@ export type CredentialVerificationStatus = 'authorized' | 'expired' | 'unavailab
 
 export interface NeteaseRequestOptions {
   signal?: AbortSignal;
-  priority?: 'playback' | 'background';
+  priority?: 'playback' | 'interactive' | 'background';
   /** 排队等待与实际请求各自的期限，均不超过10秒；音频服务准备另有同样的等待期限。 */
   timeoutMs?: number;
 }

@@ -463,6 +463,61 @@ export function readonlySourceCatalogFileAvailable(root: RootCapability, relativ
     }
   }
 }
+/** 异步只读目录资格检查：与同步版本执行完全相同的路径/FD/12字节头/前后双校验，避免阻塞事件循环。 */
+export async function readonlySourceCatalogFileAvailableAsync(root: RootCapability, relative: string, expectedSignature: string,
+  pcmHeader?: 'WAVE' | 'AIFF'): Promise<boolean> {
+  let handle: FileHandle | undefined;
+  try {
+    if (!root.authorized || !path.isAbsolute(root.path) || root.path === path.parse(root.path).root
+      || typeof relative !== 'string' || relative.length > 4096 || relative.includes('\0') || path.isAbsolute(relative)
+      || typeof expectedSignature !== 'string' || expectedSignature.length > 256 || !/^(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30}):(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30}):\d+:-?\d+:-?\d+$/u.test(expectedSignature)) return false;
+    const parts = relative.split(path.sep);
+    if (parts.length > 256 || parts.some(part => !part || part === '.' || part === '..')) return false;
+    const currentSignature = sourcePlaybackExpectedSignature(root, expectedSignature);
+    if (currentSignature === undefined) return false;
+    const named = async () => {
+      const rootInfo = await lstat(root.path, { bigint: true });
+      if (!root.authorized || !rootInfo.isDirectory() || rootInfo.isSymbolicLink() || String(rootInfo.dev) !== root.dev
+        || String(rootInfo.ino) !== root.ino || await realpath(root.path) !== root.path) return fail('SOURCE_ROOT_OFFLINE');
+      const identity = (info: BigIntStats) => `${directoryIdentity(info)}:${info.birthtimeNs}:${info.mode}`;
+      const directoryIds = [identity(rootInfo)];
+      let absolute = root.path;
+      for (const [index, part] of parts.entries()) {
+        absolute = path.join(absolute, part);
+        const info = await lstat(absolute, { bigint: true });
+        if (info.isSymbolicLink() || (index < parts.length - 1 ? !info.isDirectory() : !info.isFile())) return fail('OUTSIDE_ROOT');
+        if (index < parts.length - 1) directoryIds.push(identity(info));
+        else {
+          if (await realpath(absolute) !== absolute) return fail('OUTSIDE_ROOT');
+          return { absolute, info, directoryIds };
+        }
+      }
+      return fail('OUTSIDE_ROOT');
+    };
+    const before = await named();
+    if (signature(before.info) !== currentSignature || before.info.size < 1n || before.info.size > 68_719_476_736n) return false;
+    handle = await open(before.absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || signature(opened) !== currentSignature || opened.birthtimeNs !== before.info.birthtimeNs) return false;
+    if (pcmHeader !== undefined) {
+      const head = Buffer.alloc(12);
+      const { bytesRead } = await handle.read(head, 0, head.length, 0);
+      if (bytesRead !== head.length) return false;
+      const magic = head.subarray(0, 4).toString('ascii'), kind = head.subarray(8, 12).toString('ascii');
+      if (pcmHeader === 'WAVE' ? magic !== 'RIFF' || kind !== 'WAVE' : magic !== 'FORM' || kind !== 'AIFF') return false;
+    }
+    const actual = await handle.stat({ bigint: true }), after = await named();
+    return actual.isFile() && signature(actual) === currentSignature && signature(after.info) === currentSignature
+      && actual.birthtimeNs === opened.birthtimeNs && after.info.birthtimeNs === opened.birthtimeNs
+      && JSON.stringify(after.directoryIds) === JSON.stringify(before.directoryIds);
+  } catch { return false; }
+  finally {
+    if (handle !== undefined) {
+      try { await handle.close(); }
+      catch { throw new SourceCatalogReleaseError(); }
+    }
+  }
+}
 export class MetadataLeaseReleaseError extends Error { constructor() { super('元数据只读租期的句柄关闭未确认。'); } }
 export interface MetadataSourceLeaseEvent { type: 'lease-acquired' | 'lease-released'; fd: number }
 /** 标签扫描的stat身份租期：不全Hash、不调用旧录音技术探测；消费必须先join实际worker。 */

@@ -3,6 +3,7 @@ import type { NeteaseRequestOptions } from './types.js';
 
 export const MAX_NETEASE_REQUEST_TIMEOUT_MS = 10_000;
 const MAXIMUM_ACTIVE_REQUESTS = 8;
+const MAXIMUM_INTERACTIVE_REQUESTS = 6;
 const MAXIMUM_BACKGROUND_REQUESTS = 2;
 const MAXIMUM_QUEUED_REQUESTS = 32;
 
@@ -53,7 +54,7 @@ export function waitNeteaseRequest<T>(work: Promise<T>, options: NeteaseRequestO
 }
 
 interface RequestJob {
-  priority: 'playback' | 'background';
+  priority: 'playback' | 'interactive' | 'background';
   deadlineAtMs: number;
   timeoutMs: number;
   options: NeteaseRequestOptions;
@@ -82,9 +83,9 @@ export class NeteaseRequestScheduler {
   run<T>(operation: (timeoutMs: number) => Promise<T>, options: NeteaseRequestOptions, isCurrent: () => boolean): Promise<T> {
     try { assertNeteaseRequestCurrent(options, isCurrent); } catch (error) { return Promise.reject(error); }
     const priority = options.priority ?? 'background';
-    const immediate = this.canStart(priority) && !this.queue.some(job => job.priority === 'playback');
-    // 当前曲目的元数据和音频URL各预留一个等待位置；后台不能把整个等待队列填满。
-    const queueLimit = priority === 'background' ? Math.max(0, this.maximumQueued - 2) : this.maximumQueued;
+    const immediate = this.canStart(priority) && !this.queue.some(job => job.priority === 'playback' || (priority === 'background' && job.priority === 'interactive'));
+    // 当前曲目的元数据和音频URL各预留一个等待位置；非播放请求不能把整个等待队列填满。
+    const queueLimit = priority === 'playback' ? this.maximumQueued : Math.max(0, this.maximumQueued - 2);
     if (!immediate && this.queue.length >= queueLimit) return Promise.reject(new BridgeError('NETEASE_REQUEST_FAILED', '网易云请求等待预算已满', { httpStatus: 502, details: { reason: 'request-budget' } }));
     const timeoutMs = boundedRequestTimeout(options.timeoutMs, this.timeoutMs);
     return new Promise<T>((resolve, reject) => {
@@ -121,16 +122,31 @@ export class NeteaseRequestScheduler {
   }
 
   private canStart(priority: RequestJob['priority']): boolean {
-    return this.active.size < MAXIMUM_ACTIVE_REQUESTS && (priority === 'playback' || this.activeBackground < MAXIMUM_BACKGROUND_REQUESTS);
+    if (this.active.size >= MAXIMUM_ACTIVE_REQUESTS) return false;
+    if (priority === 'playback') return true;
+    // 移动端交互浏览最多占用 6 槽，始终为播放预留至少 2 个立即可用的并发槽。
+    if (priority === 'interactive') return this.active.size < MAXIMUM_INTERACTIVE_REQUESTS;
+    return this.activeBackground < MAXIMUM_BACKGROUND_REQUESTS;
   }
 
   private drain(): void {
     while (this.queue.length && this.active.size < MAXIMUM_ACTIVE_REQUESTS) {
       const playback = this.queue.findIndex(job => job.priority === 'playback');
-      const index = playback >= 0 ? playback : 0;
-      const job = this.queue[index]!;
-      if (!this.canStart(job.priority)) return;
-      this.queue.splice(index, 1); this.start(job);
+      if (playback >= 0 && this.canStart('playback')) {
+        const job = this.queue.splice(playback, 1)[0]!;
+        this.start(job); continue;
+      }
+      const interactive = this.queue.findIndex(job => job.priority === 'interactive');
+      if (interactive >= 0 && this.canStart('interactive')) {
+        const job = this.queue.splice(interactive, 1)[0]!;
+        this.start(job); continue;
+      }
+      const background = this.queue.findIndex(job => job.priority === 'background');
+      if (background >= 0 && this.canStart('background')) {
+        const job = this.queue.splice(background, 1)[0]!;
+        this.start(job); continue;
+      }
+      return;
     }
   }
 

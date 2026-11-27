@@ -125,3 +125,64 @@ test('4.1 selected-page：整页返回后父请求取消不再进入发送前投
   controller.abort(); await failure(Promise.resolve().then(() => result.beforeSend?.()), 503, 'BUSY');
   assert.equal(f.calls.selected.length, 1); assert.equal(f.calls.legacy, 0);
 });
+
+test('4.1 selected-page：艺人列表批量解析代表专辑封面，避免 N+1 getAlbum 放大', async t => {
+  const principals = new Map([['A', { serverId: 'server.synthetic', datasetId: DATASET,
+    accountDomain: `local:${DATASET}`, deviceId: 'A', deviceEpoch: 1, generation: 1, accessTokenHash: 'a'.repeat(64),
+    accessExpiresAt: '2099-01-01T00:00:00Z' } satisfies MobilePrincipal]]);
+  const artistCount = 15;
+  const artistRows = Array.from({ length: artistCount }, (_, i) => ({
+    id: `local-artist:${String(i + 1).padStart(64, '0')}`, name: `艺人${i + 1}`, source: 'local' as const,
+    albumCount: 1, trackCount: 2, linkState: 'unlinked' as const,
+  }));
+  const albumMap = new Map(artistRows.map((a, i) => [a.id, {
+    id: key(i + 1), kind: 'source-directory' as const, rootId: ROOT, editionId: null,
+    title: `专辑${i + 1}`, artists: [a.name], year: null, versionLabel: null, trackCount: 2,
+    representativeTrackId: uuid(i + 1), revision: '1', artworkAvailable: true, artworkState: 'available' as const, statuses: [],
+  }]));
+  const dtoMap = new Map(artistRows.map((a, i) => {
+    const albumId = mobileAlbumId(DATASET, ROOT, key(i + 1));
+    return [albumId, { id: albumId, title: `专辑${i + 1}`, artists: [a.name], source: 'local' as const, editionLabel: '', trackCount: 2,
+      artworkId: `mw:${DATASET}:${key(i + 1)}:${String(i + 1).padStart(16, '0')}` } satisfies MobileAlbum];
+  }));
+  let legacyCalls = 0, selectedCalls = 0;
+  const backend = createMobileArtistSearchBackend({
+    artists: {
+      async listArtists(request) { return page(artistRows, request, 'source:one'); },
+      async getArtist() { throw new Error('unexpected'); },
+      async listArtistAlbums(request) { return { ...page([albumMap.get(request.artistId)!], { query: '', ...request }, 'source:one'), ...request }; },
+      async listArtistTracks() { throw new Error('unexpected'); },
+      async search() { throw new Error('unexpected'); },
+      async suggest() { return { keywords: [] }; },
+      async artistMatches() { return []; },
+      async bindArtist() { throw new Error('unexpected'); },
+      async playLocalSelection() { throw new Error('unexpected'); },
+    },
+    catalog: {
+      async getAlbum() { legacyCalls++; throw new Error('不应逐条调用 getAlbum'); },
+      async getTrack() { throw new Error('unexpected'); },
+      async selected(sel) {
+        selectedCalls++;
+        return sel.ids.map(id => dtoMap.get(id)!);
+      },
+    },
+    auth: {
+      async authenticate(token) { const p = principals.get(token); if (!p) throw new MobileServiceError(401, 'UNAUTHORIZED'); return p; },
+      async assertCurrent() {},
+    },
+    async assertCatalogCurrent() {},
+    async providerDirectory() { throw new Error('unexpected'); },
+    cursorKey: new Uint8Array(32).fill(9),
+  });
+  t.after(() => backend.close());
+  const reply = await backend.dispatch({
+    method: 'GET', requestTarget: '/mobile/v1/library/artists?limit=15',
+    headerPairs: [['Authorization', 'Bearer A']], body: new Uint8Array(), signal: new AbortController().signal,
+  });
+  assert.equal(reply.status, 200);
+  const body = JSON.parse(new TextDecoder().decode(reply.body)) as { items: Array<{ artworkId?: string }> };
+  assert.equal(body.items.length, artistCount);
+  assert.ok(body.items.every(item => typeof item.artworkId === 'string' && item.artworkId.startsWith('mw:')));
+  assert.equal(legacyCalls, 0, '提供 catalog.selected 时不得逐条回落 getAlbum');
+  assert.equal(selectedCalls, 1, '15 位艺人代表专辑应合并为 1 次 selected 批量请求');
+});

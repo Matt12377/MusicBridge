@@ -11,7 +11,7 @@ import { logLibraryOperation } from '../shared/library-operation-log.js';
 
 declare const __MUSIC_BRIDGE_LOCAL_AUDIT_VERSION__: string;
 const magic = Buffer.from('MOUSA_LOCAL_AUDIT_V1\n');
-const maximumPayload = 192 * 1024 * 1024;
+const maximumPayload = 384 * 1024 * 1024;
 const maximumHeader = 4096;
 const watermarkTables = ['local_catalog_ledger', 'local_scan_batches', 'local_scan_file_state', 'local_artwork_ledger'] as const;
 type DatabaseWatermarks = { schema: number; tables: Record<(typeof watermarkTables)[number], number | null> };
