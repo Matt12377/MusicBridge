@@ -125,7 +125,25 @@ export async function createArchiveOperation(archive: OwnedArchive, id: string, 
   const directory = { ...await authorizeSourceDirectory(absolute), id };
   if (directory.path !== absolute) return fail();
   if (prior) {
-    if (await readText(path.join(absolute, 'Intent.json')) !== intent || await readText(path.join(absolute, 'Manifest.json')) !== manifest) return fail();
+    // 若进程在创建操作目录后、写齐初始化文件前中断，允许按同一合法 operationId 幂等补齐缺失项；
+    // 已有文件内容冲突仍严格拒绝，绝不覆盖冲突证据。
+    let wroteAny = false;
+    for (const [name, expected] of [['Intent.json', intent], ['Manifest.json', manifest]] as const) {
+      try {
+        if (await readText(path.join(absolute, name)) !== expected) return fail();
+      } catch (error) {
+        if (!missing(error)) throw error;
+        await writeExclusive(directory, name, expected);
+        wroteAny = true;
+      }
+    }
+    try {
+      await mkdir(path.join(absolute, 'Staging'), { mode: 0o700 });
+      wroteAny = true;
+    } catch (error) {
+      if (!exists(error)) throw error;
+    }
+    if (wroteAny) { await sync(directory); await sync(archive.operations); }
   } else {
     await writeExclusive(directory, 'Intent.json', intent); await writeExclusive(directory, 'Manifest.json', manifest);
     await mkdir(path.join(absolute, 'Staging'), { mode: 0o700 }); await sync(directory); await sync(archive.operations);

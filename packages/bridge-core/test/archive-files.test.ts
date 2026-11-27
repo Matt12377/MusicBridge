@@ -150,3 +150,19 @@ test('持久初始化意图可在文件已完成但 DB 未登记时恢复同一 
   assert.deepEqual(second, first); assert.equal((await readdir(parentPath)).length, 1);
   await assert.rejects(api.initializePlannedArchiveRoot(api.planArchiveRootInitialization(parent, plan.id), protectedRoots, true));
 });
+
+test('A08 回归：创建归档操作目录后尚未写 Intent/Manifest/Staging 即中断时，同意图可幂等补齐且冲突意图仍拒绝', async t => {
+  const f = await setup(t);
+  const interruptedId = randomUUID();
+  const opDir = path.join(f.archive.operations.path, interruptedId);
+  await mkdir(opDir, { mode: 0o700 });
+  const recovered = await createArchiveOperation(f.archive, interruptedId, [f.input], f.lineage);
+  assert.equal(recovered.id, interruptedId);
+  assert.deepEqual((await readdir(opDir)).sort(), ['INTENT_WRITTEN.json', 'Intent.json', 'Manifest.json', 'Staging']);
+  await stageArchiveOperation(recovered, f.signal);
+  await verifyArchiveStaging(recovered, f.signal);
+  await promoteArchiveOperation(recovered, f.signal);
+  await markArchivePhase(recovered, 'DB_COMMITTED');
+  await finalizeArchiveOperation(recovered, f.signal);
+  await assert.rejects(createArchiveOperation(f.archive, interruptedId, [{ ...f.input, name: 'conflict.wav' }], f.lineage));
+});

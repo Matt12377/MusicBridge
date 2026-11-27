@@ -139,13 +139,11 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             return Err(Failure("PARSE_FAILED"));
         }
         let h = reader.range(pos, 8)?; let n = u64::from(le32(&h, 4)); let start = pos + 8;
-        let next = if start.checked_add(n).is_some_and(|e| e <= limit) { start + n }
-            else if &h[..4] == b"data" && technical.is_some() && start < limit { limit }
-            else { return Err(Failure("PARSE_FAILED")); };
+        let next = end(start, n, limit)?;
         if &h[..4] == b"fmt " {
             if technical.is_some() || n < 16 { return Err(Failure("PARSE_FAILED")); }
             let f = reader.range(start, n.min(40) as usize)?;
-            let tag = le16(&f, 0); let channels = le16(&f, 2); let rate = le32(&f, 4); let bits = le16(&f, 14); align = u64::from(le16(&f, 12));
+            let tag = le16(&f, 0); let channels = le16(&f, 2); let rate = le32(&f, 4); let byte_rate = u64::from(le32(&f, 8)); let bits = le16(&f, 14); align = u64::from(le16(&f, 12));
             if channels == 0 || channels > 64 || rate == 0 || rate > 1_000_000_000 || bits > 64 { return Err(Failure("PARSE_FAILED")); }
             if n != 16 && (n < 18 || u64::from(le16(&f, 16)) + 18 > n) { return Err(Failure("PARSE_FAILED")); }
             let (codec, lossless) = if tag == 1 { ("PCM", Some(true)) } else if tag == 3 { ("IEEE_FLOAT", Some(true)) }
@@ -158,8 +156,9 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             if lossless == Some(true) {
                 let valid = if tag == 0xfffe { le16(&f, 18) } else { bits };
                 let expected_align = u64::from(channels) * u64::from(bits) / 8;
-                if align == 0 { align = expected_align; }
+                let expected_byte_rate = u64::from(rate).checked_mul(expected_align).ok_or(Failure("PARSE_FAILED"))?;
                 if bits < 8 || bits % 8 != 0 || valid == 0 || valid > bits || align != expected_align
+                    || byte_rate != expected_byte_rate
                     || codec == "IEEE_FLOAT" && (bits != 32 && bits != 64 || valid != bits) { return Err(Failure("PARSE_FAILED")); }
                 if tag == 0xfffe && le32(&f, 20) != 0 && le32(&f, 20).count_ones() != u32::from(channels) { return Err(Failure("PARSE_FAILED")); }
             }
@@ -169,6 +168,7 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             if fact_samples.unwrap_or(0) == 0 { fact_samples = Some(le32(&reader.range(start, 4)?, 0)); }
         } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += next - start; data_sizes.push(next - start); }
         else if &h[..4] == b"LIST" && n == 0 { wave_tag_lists.push(pos); }
+        else if &h[..4] == b"LIST" && n < 4 { return Err(Failure("PARSE_FAILED")); }
         else if &h[..4] == b"LIST" && n >= 4 && reader.range(start, 4)? == b"INFO" {
             if n <= reader.budget.single_allocation_bytes as u64 {
                 wave_tag_lists.push(pos); wave_info_ranges.push((start, n as usize));
@@ -180,7 +180,7 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
     if pos != limit || !data { return Err(Failure("PARSE_FAILED")); }
     let mut technical = technical.ok_or(Failure("PARSE_FAILED"))?;
     if technical.lossless == Some(true) {
-        if align == 0 || audio_bytes < align { return Err(Failure("PARSE_FAILED")); }
+        if align == 0 || audio_bytes < align || data_sizes.iter().any(|size| *size % align != 0) { return Err(Failure("PARSE_FAILED")); }
         technical.duration_seconds = Some((audio_bytes / align) as f64 / f64::from(technical.sample_rate_hz));
     } else if let Some(samples) = fact_samples.filter(|samples| *samples > 0) {
         // 未知编码只沿真实fact样本数给出时长，不从数据长度猜PCM或赋予无损资格。

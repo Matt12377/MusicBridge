@@ -2564,6 +2564,11 @@ export class BridgeController {
         await starting;
         this.guardOwner(owner);
         owner.preparing = false;delete owner.queueAdmission;
+        // 跳过不可用曲目后把最终生效的 queueIndex 持久化到 SQLite，防止重启恢复到被跳过的旧项。
+        if (candidate !== index) {
+          await this.persistQueue(this.queue, candidate).catch(() => undefined);
+          this.guardOwner(owner);
+        }
         if (skippedError) {
           this.lastPlaybackError = skippedError.code;
           this.lastPlaybackIssue = this.issueForError(skippedError);
@@ -2588,6 +2593,9 @@ export class BridgeController {
     }
 
     this.queueIndex = this.queue.length > 0 ? this.queue.length - 1 : -1;
+    if (this.queueIndex !== index) {
+      await this.persistQueue(this.queue, this.queueIndex).catch(() => undefined);
+    }
     this.queueProjectionDirty = true;
     this.clearActiveResources();
     this.playbackState = 'idle';
