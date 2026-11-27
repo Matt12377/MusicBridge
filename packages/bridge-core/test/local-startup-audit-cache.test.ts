@@ -9,6 +9,8 @@ import { createCollectionRepository } from '../src/collection/repository.js';
 import { captureLocalCatalogAuditState, verifyLocalCatalogDatabase } from '../src/collection/local-catalog-store.js';
 import { captureLocalScanAuditState, verifyLocalScanDatabase } from '../src/collection/local-scan-store.js';
 import { readLocalStartupAuditCache, restoreLocalStartupAuditCache, saveLocalStartupAuditCache, captureLocalStartupAuditForActor, acceptLocalStartupAuditFromOwner } from '../src/collection/local-startup-audit-cache.js';
+import { SCAN_ORIGIN_INDEX_MAX_BYTES } from '../src/collection/local-scan-origin-index.js';
+import { authorizeSourceDirectory } from '../src/recording/source-files.js';
 import { prepareOwnedDatasetDomain, type DatasetDomain } from '../src/collection/dataset-domain.js';
 import { createMobileSqlWorker } from '../src/collection/local-album-browser/mobile-sql-worker.js';
 import { readLibraryOperationLine } from '../src/shared/library-operation-log.js';
@@ -247,4 +249,35 @@ test('实际Owner冷准备：ZIP会话推进后才保存缓存，首代和重启
       await rm(directory, { recursive: true, force: true });
     }
   }
+});
+
+test('启动核验缓存：水位前置比对在账本推进时免整库指纹快拒，非水位表变更仍核完整指纹', async t => {
+  assert.equal(SCAN_ORIGIN_INDEX_MAX_BYTES, 128 * 1024 * 1024);
+  const f = await fixture(t);
+  assert.equal(await saveLocalStartupAuditCache(f.db, f.file, { implementationVersion: version }), true);
+  // 真实账本写入推进 local_catalog_ledger.max(rowid)，读取缓存应毫秒级拒绝且不触发整库备份指纹。
+  const media = path.join(f.directory, 'media-root');
+  await mkdir(media);
+  const source = f.repository.sources.authorize(randomUUID(), await authorizeSourceDirectory(media));
+  f.repository.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: source.id, role: 'library' });
+  const ledgerLines: string[] = [];
+  const spy = t.mock.method(console, 'info', (line: string) => { ledgerLines.push(line); });
+  assert.equal(await readLocalStartupAuditCache(f.file, { implementationVersion: version }), undefined);
+  assert.equal(
+    ledgerLines.map(readLibraryOperationLine).filter(e => e?.action === 'startup.audit-fingerprint' && e.state === 'start').length,
+    0,
+    '账本水位已变化时不应再执行整库备份与 SHA-256 指纹',
+  );
+  // 重新核验并保存新水位缓存后，仅修改非水位表仍须经由完整指纹校验拒绝。
+  verifyLocalCatalogDatabase(f.db); verifyLocalScanDatabase(f.db);
+  assert.equal(await saveLocalStartupAuditCache(f.db, f.file, { implementationVersion: version }), true);
+  f.db.prepare("UPDATE physical_sequences SET next_value=next_value+1 WHERE format='cassette'").run();
+  const nonWatermarkLines: string[] = [];
+  spy.mock.mockImplementation((line: string) => { nonWatermarkLines.push(line); });
+  assert.equal(await readLocalStartupAuditCache(f.file, { implementationVersion: version }), undefined);
+  assert.equal(
+    nonWatermarkLines.map(readLibraryOperationLine).filter(e => e?.action === 'startup.audit-fingerprint' && e.state === 'start').length,
+    1,
+    '非水位表变更仍须落回完整内容指纹校验',
+  );
 });

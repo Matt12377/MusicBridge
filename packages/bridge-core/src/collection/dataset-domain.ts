@@ -14,7 +14,7 @@ import { createMobilePreparedCache } from '../mobile/prepared-cache.js';
 import type { MobileDsdDomainOptions, MobilePreparedCache } from '../mobile/prepared-cache-types.js';
 import { isMobileOwnerPrivateRequest } from '../mobile/owner-protocol.js';
 import {materializeMBEdition,materializeLocalAlbumQueue,materializeLocalSearchQueue} from './mb-queue-materializer.js';
-import { createLocalArtistSearchService } from './local-artist-search.js';
+import { createLocalArtistSearchService, LocalArtistSearchError } from './local-artist-search.js';
 import { createArtistMetadataBackfillCoordinator, type ArtistMetadataBackfillCoordinator } from './local-artist-metadata-backfill.js';
 import { createLocalSourceTickets } from './local-source-tickets.js';
 import {createLocalRelocationCoordinator} from './local-relocation-coordinator.js';
@@ -207,6 +207,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       if(context?.retry){completedScanSnapshots.retry(job.jobId);return;}
       completedScanSnapshots.captureCompleted(job.jobId);
       await recoverArtistMetadataAfterScan(job);
+      scheduleLocalArtistsWarm(1500);
     }}:{}),
     ...(sourceProjection ? {projection:sourceProjection}:{}),...(test?.scanMetadataReader ? {reader:test.scanMetadataReader}:{})});
   /** 原目录操作command关联一次扫描；旧回执只查询当前job，不重放parser或恢复旧运行。 */
@@ -262,13 +263,43 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     beforeRefresh: async () => { await artistBackfill?.suspend(); },
     // resume只归还临时借用；自动启动仍只由本代Main-ready设置，人工暂停保持。
     afterRefresh: () => { if(!closing && !workbenchLife.signal.aborted)artistBackfill?.resume(); } });
+  const canBackgroundWarmArtists = Boolean(options.collectionDatasetIdentity && options.artistSearchDirectory && options.onBackgroundFatal && !test);
+  let artistWarmTimer: ReturnType<typeof setTimeout> | undefined;
+  function cancelLocalArtistsWarm(): void {
+    if (artistWarmTimer !== undefined) { clearTimeout(artistWarmTimer); artistWarmTimer = undefined; }
+  }
+  function scheduleLocalArtistsWarm(delayMs: number): void {
+    if (!canBackgroundWarmArtists || closing || workbenchLife.signal.aborted) return;
+    cancelLocalArtistsWarm();
+    const timer = setTimeout(() => {
+      if (artistWarmTimer === timer) artistWarmTimer = undefined;
+      if (closing || workbenchLife.signal.aborted || !scanBootReady) return;
+      if (mobileWarmPending || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
+        || (artistBackfill?.isActive() ?? false) || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy()) {
+        scheduleLocalArtistsWarm(3000);
+        return;
+      }
+      const started = performance.now();
+      logLibraryOperation('library', 'artists.background-warm', 'start');
+      void localArtists.refresh().then(
+        () => logLibraryOperation('library', 'artists.background-warm', 'complete', { elapsedMs: performance.now() - started }),
+        error => logLibraryOperation('library', 'artists.background-warm', closing ? 'cancelled' : 'skipped',
+          { code: error instanceof LocalArtistSearchError ? error.code : 'UNAVAILABLE', elapsedMs: performance.now() - started }),
+      );
+    }, delayMs);
+    timer.unref();
+    artistWarmTimer = timer;
+  }
   artistBackfill = options.collectionDatasetIdentity && options.projection && !test ? createArtistMetadataBackfillCoordinator({
     collection, directory: options.artistSearchDirectory ?? null, assertCurrent: artistCurrent,
     // PREPARING 已结束本次 dispatch，客户端仍会重试；保留这段间隔，避免索引刚完成就被补读再次推进水位。
     isBusy: () => catalogBackfillHolds > 0 || mobileWarmPending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy(),
     read: (candidate, signal) => localScan.privateReadArtistMetadata(candidate, signal),
-    onState: state => logLibraryOperation('library', 'artists.metadata-backfill', state.phase === 'needs-attention' ? 'error' : 'complete',
-      { code: state.phase.toUpperCase().replaceAll('-', '_'), count: state.succeeded, total: state.succeeded + state.failed + state.pending }),
+    onState: state => {
+      logLibraryOperation('library', 'artists.metadata-backfill', state.phase === 'needs-attention' ? 'error' : 'complete',
+        { code: state.phase.toUpperCase().replaceAll('-', '_'), count: state.succeeded, total: state.succeeded + state.failed + state.pending });
+      if (state.phase === 'completed') scheduleLocalArtistsWarm(500);
+    },
   }) : undefined;
   function startMobilePreparation(): Promise<void> {
     if (mobileWarmFlight) return mobileWarmFlight;
@@ -281,6 +312,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       // 自动恢复仍在独立准备完成后启动，避免本代启动自己推进准备快照。
       if (options.collectionDatasetIdentity && options.projection) localScan.privateStartRecovery();
       logLibraryOperation('library', 'startup.mobile-prepare', 'complete', { elapsedMs: performance.now() - started });
+      scheduleLocalArtistsWarm(1500);
     }).catch(error => {
       mobileWarmFailed = true;
       logLibraryOperation('library', 'startup.mobile-prepare', closing ? 'cancelled' : 'error',
@@ -1420,7 +1452,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     failureForError(id, error, command) { return (options.failureForError ?? failureForError)(id, error, command ?? 'commandOutbox.context'); },
     close(beforeConnectionClose) {
       if (closed) return closed;
-      closing = true; localTickets.seal(); sourceReads?.seal();
+      closing = true; cancelLocalArtistsWarm(); localTickets.seal(); sourceReads?.seal();
       closed = (async () => {
         const failures: unknown[] = [];
         const stop = async (stage: LibraryShutdownStage, operation: () => unknown) => { try { await runLibraryShutdownStep(stage, operation); } catch (error) { failures.push(error); } };

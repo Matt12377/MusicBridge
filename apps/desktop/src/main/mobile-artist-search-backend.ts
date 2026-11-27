@@ -274,13 +274,15 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     const value = coreArtist(captured<ArtistCatalogArtist>(raw));
     if (value.source !== 'local') return fail(503, 'BUSY');
     // 代表专辑只贡献原有封面引用；不由人物名字生成另一套封面或音乐身份。
-    try {
-      const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation: 'albums', offset: 0, limit: 1 }));
-      if (albums.items[0]) {
-        const representative = await album(albums.items[0], principal, signal);
-        if (representative.artworkId !== undefined) value.artworkId = representative.artworkId;
-      }
-    } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
+    if (value.albumCount > 0) {
+      try {
+        const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation: 'albums', offset: 0, limit: 1 }));
+        if (albums.items[0]) {
+          const representative = await album(albums.items[0], principal, signal);
+          if (representative.artworkId !== undefined) value.artworkId = representative.artworkId;
+        }
+      } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
+    }
     if (enrich && value.linkedNeteaseId !== undefined) {
       try {
         const page = await directory(principal, { kind: 'artists', query: '', artistId: value.linkedNeteaseId,

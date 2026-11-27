@@ -340,3 +340,51 @@ test('4.1 跨IPC错误码精确映射为409/404/可重试503，不误降级为�
     });
   }
 });
+
+test('4.1 本地艺人列表跳过零专辑艺人的代表专辑查询，有专辑艺人仍返回代表封面', async t => {
+  const f = fixture(t);
+  const ZERO_ALBUM_ARTIST = `local-artist:${'d'.repeat(64)}`;
+  const albumQueries: string[] = [];
+  const summary: LocalAlbumSummary = { id: ALBUM, kind: 'source-directory', rootId: ROOT, editionId: null,
+    title: 'Music Album', artists: ['合成人物'], year: null, versionLabel: null, trackCount: IDS.length,
+    representativeTrackId: IDS[0]!, revision: '1', artworkAvailable: true, statuses: [] };
+  const album: MobileAlbum = { id: ALBUM_ID, title: 'Music Album', artists: ['合成人物'], source: 'local', editionLabel: '',
+    trackCount: IDS.length, artworkId: ARTWORK };
+  const artistsList: ArtistCatalogArtist[] = [
+    { id: ARTIST, name: '合成人物', source: 'local', albumCount: 1, trackCount: 3, linkState: 'unlinked' },
+    { id: ZERO_ALBUM_ARTIST, name: '单曲艺人', source: 'local', albumCount: 0, trackCount: 2, linkState: 'unlinked' },
+  ];
+  const localBackend = createMobileArtistSearchBackend({
+    auth: {
+      async authenticate() { return principal('device.A'); },
+      async assertCurrent() {},
+    },
+    catalog: {
+      async getAlbum() { return album; },
+      async getTrack() { throw new Error('unused'); },
+    },
+    artists: {
+      async listArtists(q) { return { ...q, ...page(artistsList, q.offset, q.limit, 'r1') }; },
+      async getArtist() { throw new Error('unused'); },
+      async listArtistAlbums(q) { albumQueries.push(q.artistId); return { ...q, ...page(q.artistId === ARTIST ? [summary] : [], q.offset, q.limit, 'r1') }; },
+      async listArtistTracks() { throw new Error('unused'); },
+      async search() { throw new Error('unused'); },
+      async suggest() { return { keywords: [] }; },
+      async artistMatches() { return []; },
+      async bindArtist() { throw new Error('unused'); },
+      async playLocalSelection() { throw new Error('unused'); },
+    },
+    async assertCatalogCurrent() {},
+    async providerDirectory() { throw new Error('unused'); },
+    cursorKey: new Uint8Array(32).fill(8),
+  });
+  t.after(() => localBackend.close());
+  const reply = await localBackend.dispatch(f.input('/mobile/v1/library/artists?limit=20'));
+  assert.equal(reply.status, 200);
+  const body = JSON.parse(new TextDecoder().decode(reply.body)) as MobileArtistPage;
+  assert.equal(body.items.length, 2);
+  assert.equal(body.items[0]!.artworkId, ARTWORK);
+  assert.equal(body.items[1]!.id, ZERO_ALBUM_ARTIST);
+  assert.equal(body.items[1]!.artworkId, undefined);
+  assert.deepEqual(albumQueries, [ARTIST], 'albumCount=0 的艺人不应触发额外的 listArtistAlbums 查询');
+});

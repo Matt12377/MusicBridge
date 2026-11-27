@@ -328,7 +328,7 @@ export function createLocalArtistSearchService(options: {
             if (offset + page.items.length >= page.total) break;
             if (!page.items.length) return fail('UNAVAILABLE');
           }
-          await yieldSlice(true);
+          const pause = yieldSlice(); if (pause) await pause;
         }
         for (const id of touchedAlbums) {
           check();

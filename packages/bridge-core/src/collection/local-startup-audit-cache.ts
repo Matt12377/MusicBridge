@@ -11,8 +11,10 @@ import { logLibraryOperation } from '../shared/library-operation-log.js';
 
 declare const __MUSIC_BRIDGE_LOCAL_AUDIT_VERSION__: string;
 const magic = Buffer.from('MOUSA_LOCAL_AUDIT_V1\n');
-const maximumPayload = 128 * 1024 * 1024;
+const maximumPayload = 192 * 1024 * 1024;
 const maximumHeader = 4096;
+const watermarkTables = ['local_catalog_ledger', 'local_scan_batches', 'local_scan_file_state', 'local_artwork_ledger'] as const;
+type DatabaseWatermarks = { schema: number; tables: Record<(typeof watermarkTables)[number], number | null> };
 const hash = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const digestPattern = /^[a-f0-9]{64}$/u;
 type FileStamp = { device: string; inode: string; size: string; modified: string; changed: string };
@@ -61,6 +63,20 @@ function point(db: DatabaseSync): Point {
   const value = db.prepare('SELECT total_changes() changes,(SELECT data_version FROM pragma_data_version) version,(SELECT schema_version FROM pragma_schema_version) schema,(SELECT user_version FROM pragma_user_version) userVersion').get();
   if (!value || !['changes', 'version', 'schema', 'userVersion'].every(key => Number.isSafeInteger(value[key]) && Number(value[key]) >= 0)) throw new Error('核验缓存的数据库水位无效。');
   return { changes: Number(value.changes), version: Number(value.version), schema: Number(value.schema), userVersion: Number(value.userVersion) };
+}
+function readDatabaseWatermarks(db: DatabaseSync): DatabaseWatermarks {
+  const schema = Number(db.prepare('PRAGMA schema_version').get()?.schema_version);
+  const present = new Set(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_catalog_ledger','local_scan_batches','local_scan_file_state','local_artwork_ledger')").all()
+      .map(row => String(row.name)),
+  );
+  const tables = {} as DatabaseWatermarks['tables'];
+  for (const table of watermarkTables) {
+    if (!present.has(table)) { tables[table] = null; continue; }
+    const value = db.prepare(`SELECT coalesce(max(rowid), 0) n FROM ${table}`).get()?.n;
+    tables[table] = typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  return { schema: Number.isSafeInteger(schema) && schema >= 0 ? schema : -1, tables };
 }
 function locations(file: string) {
   if (!path.isAbsolute(file) || file === ':memory:') throw new Error('核验缓存只适用于本机工作库。');
@@ -173,6 +189,7 @@ export async function readLocalStartupAuditCache(file: string, options: LocalSta
     db.prepare('SELECT count(*) FROM sqlite_master').get();
     const before = databaseStamp(file), initial = point(db);
     if (initial.userVersion !== 34) throw new Error('核验缓存的数据库版本已变化。');
+    if (header.watermarks !== undefined && !same(header.watermarks, readDatabaseWatermarks(db))) throw new Error('工作库水位已变化。');
     await ensureDirectory(directory);
     const actual = await fingerprint(db, directory);
     db.exec('ROLLBACK');
@@ -239,12 +256,13 @@ export async function saveLocalStartupAuditCache(db: DatabaseSync, file: string,
     const before = databaseStamp(file);
     if (!same(capturedStamp, before)) throw new Error('捕获核验状态后工作库物理水位已变化。');
     if (reusable && !same(reusable.databaseStamp, before)) throw new Error('原已核内容锚点在保存前已变化。');
+    const watermarks = readDatabaseWatermarks(db);
     const actual = reusable ? reusable.fingerprint : await fingerprint(db, directory);
     if (!same(initial, point(db)) || !same(before, databaseStamp(file))) throw new Error('工作库在生成核验快照时已变化。');
     db.exec('ROLLBACK'); transaction = false;
     if (!same(initial, point(db))) throw new Error('工作库在快照之后已推进。');
     const header = Buffer.from(JSON.stringify({ schema: 1, implementation, runtime: runtime(), path: hash(file), device: before.database.device,
-      inode: before.database.inode, fingerprint: actual, bytes: payload.length, payloadSha256 }));
+      inode: before.database.inode, fingerprint: actual, bytes: payload.length, payloadSha256, watermarks }));
     const length = Buffer.alloc(4); length.writeUInt32BE(header.length);
     const bytes = Buffer.concat([magic, length, header, payload]);
     temporary = path.join(directory, 'audit-' + randomUUID() + '.new');
