@@ -39,7 +39,7 @@ import { commitLocalFacts, rollbackLocalFacts, LocalFactsCommitFatal } from '../
 import { createHash, randomUUID } from 'node:crypto';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { albumCatalogRevision, albumScanRevision } from './local-album-browser/owner-store.js';
-import { approveLocalAlbumScanDelta, invalidateLocalAlbumScanDelta, discardLocalAlbumScanDelta, localAlbumScanPoint, captureLocalAlbumCaptureWrite, type LocalAlbumCaptureWrite, type LocalAlbumScanDelta, type LocalAlbumScanPoint } from './local-album-browser/scan-delta.js';
+import { approveLocalAlbumScanDelta, invalidateLocalAlbumScanDelta, discardLocalAlbumScanDelta, localAlbumScanPoint, localAlbumScanScopeOrigin, captureLocalAlbumCaptureWrite, type LocalAlbumCaptureWrite, type LocalAlbumScanDelta, type LocalAlbumScanPoint } from './local-album-browser/scan-delta.js';
 import { publishLocalAuditWritePoint, currentLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
 import { createLocalAlbumMobileStructureSqlReader, createLocalAlbumSqlReader, createLocalAlbumSqlObservationHistory, continueReadonlyQueueObservationHistory, isCurrentLocalAlbumSqlReader, localAlbumSqlScopeFingerprint, readWithLocalAlbumSqlErrors, localAlbumOrganizationDirectoryBoundaries } from './local-album-browser/sql-read.js';
 import type { LocalAlbumSqlScope, LocalAlbumLyricsInventory, LocalAlbumLibraryOrganization, LocalAlbumSqlIssueReadOptions, LocalAlbumSqlMobileQuery, LocalAlbumSqlMobilePage, LocalAlbumSqlObservationHistory, LocalAlbumSqlObservationPoint } from './local-album-browser/sql-types.js';
@@ -1487,13 +1487,19 @@ export function createLocalCatalogStore(access: Access) {
     observationHistory: LocalAlbumSqlObservationHistory | undefined
     inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory']; readActive: LocalAlbumSqlScope['assertReadActive']; scope: LocalAlbumSqlScope; reader: ReturnType<typeof createLocalAlbumSqlReader>
   }>()
+  const mobileStructureReaders = new WeakMap<DatabaseSync, {
+    projection: SourceWritesProjection; fingerprint: string; barrier: string
+    observationHistory: LocalAlbumSqlObservationHistory | undefined
+    inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory']; readActive: LocalAlbumSqlScope['assertReadActive']; scope: LocalAlbumSqlScope
+    scanOrigin: ReturnType<typeof localAlbumScanScopeOrigin>
+    reader: ReturnType<typeof createLocalAlbumMobileStructureSqlReader>
+  }>()
   // 资源库存只变展示修订时，仍由同一实际DB与原Source投影作者提供相同闭包；不能拿新lambda冒充同作者。
   const albumSqlAuthors = new WeakMap<DatabaseSync, {
     projection: SourceWritesProjection; source: Parameters<typeof createLocalAlbumSqlReader>[1]; codec: Parameters<typeof createLocalAlbumSqlReader>[2]
     observationHistory: LocalAlbumSqlObservationHistory | undefined
   }>()
-  /** 原guard及Source证明仍逐次执行；只复用同连接、同完整scope和同SQL水位的SELECT作者。 */
-  function albumReader(db: DatabaseSync, scope: LocalAlbumSqlScope) {
+  function albumReadContext(db: DatabaseSync, scope: LocalAlbumSqlScope) {
     const projection = sourceProjectionFor(db), fingerprint = localAlbumSqlScopeFingerprint(scope)
     const observed = localCatalogLibraryObservationSourceForDatabase(db), observationHistory = observed?.observationHistory
     const projectionSql = projection.fullRaw.size === 0 ? unanchoredLibraryProjection : observed?.projectionSql ?? libraryProjection
@@ -1501,20 +1507,46 @@ export function createLocalCatalogStore(access: Access) {
     const version = db.prepare('PRAGMA data_version').get()?.data_version
     const schema = db.prepare('PRAGMA schema_version').get()?.schema_version
     if (![changes, version, schema].every(value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)) return corrupt()
-    const barrier = JSON.stringify([changes, version, schema, db.isTransaction]), saved = albumReaders.get(db)
-    if (saved && saved.projection === projection && saved.observationHistory === observationHistory && saved.fingerprint === fingerprint && saved.barrier === barrier
-      && saved.inventory === scope.lyricsInventory && saved.artworkInventory === scope.artworkInventory && saved.readActive === scope.assertReadActive && isCurrentLocalAlbumSqlReader(db, saved.reader)) return saved.reader
+    const barrier = JSON.stringify([changes, version, schema, db.isTransaction])
+    return { projection, fingerprint, observed, observationHistory, projectionSql, barrier }
+  }
+  function albumSqlAuthor(db: DatabaseSync, context: ReturnType<typeof albumReadContext>) {
     let author = albumSqlAuthors.get(db)
-    if (!author || author.projection !== projection || author.observationHistory !== observationHistory || author.source.projectionSql !== projectionSql) {
-      author = { projection, observationHistory, source: { ...(observed ?? {projectionSql:libraryProjection}), projectionSql, sourceLookup: trackId => {
-        const value = projection.fullRaw.get(trackId); return value ? { ordinal: value.ledgerOrdinal, fields: value.fields } : undefined
+    if (!author || author.projection !== context.projection || author.observationHistory !== context.observationHistory || author.source.projectionSql !== context.projectionSql) {
+      author = { projection: context.projection, observationHistory: context.observationHistory, source: { ...(context.observed ?? { projectionSql: libraryProjection }), projectionSql: context.projectionSql, sourceLookup: trackId => {
+        const value = context.projection.fullRaw.get(trackId); return value ? { ordinal: value.ledgerOrdinal, fields: value.fields } : undefined
       } }, codec: { track: readTrack, asset: readAsset, versionTokens: libraryVersionTokens, boundedRow,
         scanState: (rootId, relative) => readLocalAlbumScanState(db, rootId, relative, access.conflict),
         scanStateProjected: (rootId, relative, data, count, assetRootId, assetRelative) => readLocalAlbumScanStateProjected(db, rootId, relative, data, count, assetRootId, assetRelative, access.conflict), cue: readLocalAlbumCueSnapshot } }
       albumSqlAuthors.set(db, author)
     }
+    return author
+  }
+  function sameScanOrigin(left: ReturnType<typeof localAlbumScanScopeOrigin>, right: ReturnType<typeof localAlbumScanScopeOrigin>): boolean {
+    if (left === right) return true
+    return !!left && !!right && left.owner === right.owner && left.stable === right.stable
+      && left.revision === right.revision && left.catalog === right.catalog && left.scan === right.scan
+      && left.readonlyActor === right.readonlyActor
+  }
+  /** 原guard及Source证明仍逐次执行；只复用同连接、同完整scope和同SQL水位的SELECT作者。 */
+  function albumReader(db: DatabaseSync, scope: LocalAlbumSqlScope) {
+    const context = albumReadContext(db, scope), saved = albumReaders.get(db)
+    if (saved && saved.projection === context.projection && saved.observationHistory === context.observationHistory && saved.fingerprint === context.fingerprint && saved.barrier === context.barrier
+      && saved.inventory === scope.lyricsInventory && saved.artworkInventory === scope.artworkInventory && saved.readActive === scope.assertReadActive && isCurrentLocalAlbumSqlReader(db, saved.reader)) return saved.reader
+    const author = albumSqlAuthor(db, context)
     const reader = createLocalAlbumSqlReader(db, author.source, author.codec, scope)
-    albumReaders.set(db, { projection, observationHistory, fingerprint, barrier, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory, readActive: scope.assertReadActive, scope, reader })
+    albumReaders.set(db, { projection: context.projection, observationHistory: context.observationHistory, fingerprint: context.fingerprint, barrier: context.barrier, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory, readActive: scope.assertReadActive, scope, reader })
+    return reader
+  }
+  /** 移动结构读复用同连接、同完整scope、同scanOrigin和同SQL水位的structureOnly作者，保留有序位置索引与预编译语句。 */
+  function mobileStructureReader(db: DatabaseSync, scope: LocalAlbumSqlScope) {
+    const context = albumReadContext(db, scope), scanOrigin = localAlbumScanScopeOrigin(scope), saved = mobileStructureReaders.get(db)
+    if (saved && saved.projection === context.projection && saved.observationHistory === context.observationHistory && saved.fingerprint === context.fingerprint && saved.barrier === context.barrier
+      && saved.inventory === scope.lyricsInventory && saved.artworkInventory === scope.artworkInventory && saved.readActive === scope.assertReadActive
+      && sameScanOrigin(saved.scanOrigin, scanOrigin) && isCurrentLocalAlbumSqlReader(db, saved.reader)) return saved.reader
+    const author = albumSqlAuthor(db, context)
+    const reader = createLocalAlbumMobileStructureSqlReader(db, author.source, author.codec, scope)
+    mobileStructureReaders.set(db, { projection: context.projection, observationHistory: context.observationHistory, fingerprint: context.fingerprint, barrier: context.barrier, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory, readActive: scope.assertReadActive, scope, scanOrigin, reader })
     return reader
   }
 
@@ -2942,10 +2974,7 @@ export function createLocalCatalogStore(access: Access) {
     privateAlbumBrowserMobileStructure(request: import('./local-album-browser/sql-types.js').LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope) {
       return access.read(db => {
         // 原完整核验与作者都属于本连接；不接受外来 WeakMap 句柄或库存作者。
-        albumReader(db, scope)
-        const author = albumSqlAuthors.get(db)
-        if (!author) return corrupt()
-        return createLocalAlbumMobileStructureSqlReader(db, author.source, author.codec, scope).queryMobile(request)
+        return mobileStructureReader(db, scope).queryMobile(request)
       })
     },
     privateAlbumBrowserSourceMember(request: import('./local-album-browser/source-member-identity.js').LocalAlbumSourceMemberRequest, scope: LocalAlbumSqlScope) {

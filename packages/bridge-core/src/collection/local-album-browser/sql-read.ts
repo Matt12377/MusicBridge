@@ -159,9 +159,10 @@ const sameAuthor = (left: SqlAuthor, right: SqlAuthor): boolean => left.length =
 interface DerivedEntry { barrier: string; author: SqlAuthor; inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory']; snapshot: DerivedSnapshot | null }
 const derivedSnapshots = new WeakMap<DatabaseSync, DerivedEntry>()
 /** 卡片全集只保摘要和每组一个读图索引；不持有全曲目、问题或图片。 */
+interface CompactOrder { key: string; keys: readonly string[]; offsets: readonly number[]; total: number; bytes: number }
 interface CompactSnapshot { groups: Map<string, string>; bytes: number; byDirectory?: Map<string, string[]>; byAlbumKey?: Map<string, string[]> }
 interface ScanCacheOrigin { point: LocalAlbumScanPoint; origin: LocalAlbumScanScopeOrigin; base: string }
-interface CompactEntry extends Omit<DerivedEntry, 'snapshot'> { rootId: string | null; snapshot: CompactSnapshot | null; scan?: ScanCacheOrigin }
+interface CompactEntry extends Omit<DerivedEntry, 'snapshot'> { rootId: string | null; snapshot: CompactSnapshot | null; scan?: ScanCacheOrigin; mobileOrder?: CompactOrder }
 const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
 // 此独立预算只覆盖摘要、键和三ID候选；按字符串四倍及Map开销预留临时JSON拼包。
 // 不提高原Derived、capture、DTO、图片或成员读取上限；超界保存弃缓存哨兵，不能返回缓存前缀。
@@ -319,13 +320,12 @@ type MobileSqlRow = LocalAlbumSqlMobileRow | MobileStructureRow
 type MobileSqlPage = { revision: string; total: number; items: readonly MobileSqlRow[] }
 
 export function createLocalAlbumSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: LocalAlbumSqlCodec, scope: LocalAlbumSqlScope) {
-  const reader = createSqlReader(db, source, codec, scope, false)
-  return reader as Omit<typeof reader, 'queryMobile'> & { queryMobile(request: LocalAlbumSqlMobileQuery): LocalAlbumSqlMobilePage }
+  const { fullReader } = createSqlReader(db, source, codec, scope, false)
+  return fullReader as Omit<typeof fullReader, 'queryMobile'> & { queryMobile(request: LocalAlbumSqlMobileQuery): LocalAlbumSqlMobilePage }
 }
 /** 专用移动候选不生成旧 LocalAlbumSummary，也不读取库存或歌词。 */
 export function createLocalAlbumMobileStructureSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: LocalAlbumSqlCodec, scope: LocalAlbumSqlScope) {
-  const reader = createSqlReader(db, source, codec, scope, true)
-  return { queryMobile: (request: LocalAlbumSqlMobileQuery): MobileStructurePage => reader.queryMobile(request) as MobileStructurePage }
+  return createSqlReader(db, source, codec, scope, true).structureReader
 }
 function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: LocalAlbumSqlCodec, scope: LocalAlbumSqlScope, structureOnly: boolean) {
   localAlbumSqlScopeFingerprint(scope)
@@ -452,7 +452,11 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   install('mb_album_group_hash', (rootId, albumKey) => typeof rootId === 'string' && roots.has(rootId) && opaque(albumKey) ? hash([rootId, albumKey]) : unavailable())
   // 输入只由固定SQL的json_object/json_array构造；按完整编码字节分层hash，不生成全库JS对象。
   install('mb_album_fact_digest', value => createHash('sha256').update(String(value)).digest('hex'))
-  install('mb_album_match', (title, artists, year, version, label, query) => [title, ...JSON.parse(String(artists)), year ?? '', version ?? '', label].join(' ').toLocaleLowerCase('zh').includes(String(query).toLocaleLowerCase('zh')) ? 1 : 0)
+  install('mb_album_match', (title, artists, year, version, label, query) => {
+    const needle = String(query)
+    if (needle === '') return 1
+    return [title, ...JSON.parse(String(artists)), year ?? '', version ?? '', label].join(' ').toLocaleLowerCase('zh').includes(needle.toLocaleLowerCase('zh')) ? 1 : 0
+  })
   const scanPayload = (state: ReturnType<LocalAlbumSqlCodec['scanState']>): string => JSON.stringify(state ? { rootId: state.libraryRootId, relative: state.relative, outcome: state.outcome, assetId: state.assetId, trackId: state.trackId, embedded: !!state.readFacts?.coverEvidence.length, revision: hash([state.signature, state.parserVersion, state.failureCode, state.readFacts?.coverEvidence ?? []]), signature: state.signature, metadataFailed: state.failureCode === 'PARSE_FAILED' } : null)
   install('mb_album_scan', (rootId, relative) => cached(JSON.stringify(['scan', rootId, relative]), () => scanPayload(codec.scanState(String(rootId), String(relative)))))
   if (codec.scanStateProjected) install('mb_album_scan_projected', (rootId, relative, data, count, assetRootId, assetRelative) => cached(JSON.stringify(['scan', rootId, relative]),
@@ -750,6 +754,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   let operationStartupPoint: CompactStartupPoint | undefined
   let operationMembership: ReturnType<typeof createLocalAlbumArtworkMembershipIssuer> | undefined
   let operationCompact: CompactEntry | undefined, operationCue: CueEntry | undefined
+  let operationCompactOrder: { snapshot: CompactSnapshot; order: CompactOrder } | undefined
   function scanCacheOrigin(): ScanCacheOrigin | undefined {
     const origin=localAlbumScanScopeOrigin(scope)
     return origin&&operationScanPoint ? {origin,point:operationScanPoint,base:operationScanBase}:undefined
@@ -796,6 +801,12 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (operationCompact) compactSnapshots.set(db, operationCompact)
       if (operationCue) cueSnapshots.set(db, operationCue)
       if (operationQueryIndex) retainQueryIndex(operationQueryIndex)
+      if (operationCompactOrder) {
+        const published = compactSnapshots.get(db)
+        if (published && published.barrier === operationStructureBarrier && published.snapshot === operationCompactOrder.snapshot) {
+          published.mobileOrder = operationCompactOrder.order
+        }
+      }
       publishCompactStartupWitness()
       return result
     } catch (error) {
@@ -824,7 +835,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (failure instanceof LocalAlbumReadError) throw failure
       return unavailable()
     }
-    finally { operationMembership?.close(); operationMembership=undefined; aggregates.clear(); smallCache.clear(); smallBytes = 0; operationBarrier = ''; operationStructureBarrier = ''; lastStructureBarrier = ''; operationScanBase='';lastScanBase='';operationScanPoint=undefined;lastScanPoint=undefined;operationStartupPoint=undefined;operationCompact=undefined;operationCue=undefined;operationQueryIndex=undefined }
+    finally { operationMembership?.close(); operationMembership=undefined; aggregates.clear(); smallCache.clear(); smallBytes = 0; operationBarrier = ''; operationStructureBarrier = ''; lastStructureBarrier = ''; operationScanBase='';lastScanBase='';operationScanPoint=undefined;lastScanPoint=undefined;operationStartupPoint=undefined;operationCompact=undefined;operationCue=undefined;operationQueryIndex=undefined;operationCompactOrder=undefined }
   }
   function structureAlbum(row: Record<string, unknown>): MobileStructureAlbum {
     const value: MobileStructureAlbum = { id: String(row.album_key), rootId: String(row.root_id),
@@ -1187,7 +1198,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       assertReadActive();const bytes=Buffer.byteLength(payload),keyBytes=Buffer.byteLength(key);value.bytes+=bytes+keyBytes;allocation+=bytes*4+512+keyBytes*2
       if(value.bytes>COMPACT_MAX_BYTES||allocation>COMPACT_MAX_ALLOCATION)return false}
     assertReadActive()
-    operationCompact={...previous,barrier:operationStructureBarrier,snapshot:value,scan:current}
+    const { mobileOrder: _staleOrder, ...previousWithoutOrder } = previous
+    operationCompact={...previousWithoutOrder,barrier:operationStructureBarrier,snapshot:value,scan:current}
     operationCue={...oldCue,barrier:operationStructureBarrier,snapshot:cue}
     logLibraryOperation('cache','albums.compact-groups','miss',{code:'COMPACT_SCAN_DELTA',count:dirty.size,total:value.groups.size,bytes:value.bytes,elapsedMs:performance.now()-started})
     return true
@@ -1657,18 +1669,44 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       function mobileOrder(compact: CompactSnapshot): { keys: readonly string[]; offsets: readonly number[] } | null {
         if (request.trackId !== null || request.kind === 'members' && request.query !== '') return null
         const key = JSON.stringify(['mobile-order', request.query, request.rootId, request.albumKey, request.editionId, request.groupHash])
+        const unfiltered = request.query === '' && request.rootId === null && request.albumKey === null && request.editionId === null && request.groupHash === null
         const saved = queryIndex?.key === key && queryIndex.structureBarrier === operationStructureBarrier ? queryIndex : undefined
         if (saved) {
           const currentCounts = { ...params, orderedTotal: saved.total, mobileGlobalTotal: compact.groups.size }
           if (readTotal('SELECT @orderedTotal total,@mobileGlobalTotal global_total', currentCounts) !== saved.total) return changed()
           return { keys: saved.keys, offsets: saved.offsets ?? (saved.offsets = JSON.parse(saved.counts) as number[]) }
         }
-        const where = `${groupWhere} AND mb_album_match(g.title,g.artists,g.year,g.version_label,g.source_label,@query)=1`
+        if (unfiltered) {
+          const entry = operationCompact ?? compactSnapshots.get(db)
+          const cachedOrder = entry && entry.snapshot === compact && entry.barrier === operationStructureBarrier
+            && sameAuthor(entry.author, initialAuthor) && entry.inventory === scope.lyricsInventory
+            && entry.artworkInventory === scope.artworkInventory && entry.mobileOrder?.key === key
+            ? entry.mobileOrder : undefined
+          if (cachedOrder) {
+            const currentCounts = { ...params, orderedTotal: cachedOrder.total, mobileGlobalTotal: compact.groups.size }
+            if (readTotal('SELECT @orderedTotal total,@mobileGlobalTotal global_total', currentCounts) !== cachedOrder.total) return changed()
+            operationQueryIndex = { key, keys: cachedOrder.keys, counts: '', offsets: cachedOrder.offsets, total: cachedOrder.total, bytes: cachedOrder.bytes, structureBarrier: operationStructureBarrier }
+            return { keys: cachedOrder.keys, offsets: cachedOrder.offsets }
+          }
+        }
         const values = { ...params, compactRows: `[${mobileRows(compact).join(',')}]`, mobileGlobalTotal: compact.groups.size }
-        // 全scope容量与自然排序首次仍由原SQLite证明；不以局部分组数量替代全局上限。
-        const total = readTotal(`${compactFactsSql()} SELECT count(*) total,@mobileGlobalTotal global_total FROM group_facts g WHERE ${where}`, values)
-        const row = statement(`${compactFactsSql()} SELECT json_group_array(json_array(root_id,album_key,track_count)) ordered_keys FROM
-          (SELECT g.root_id,g.album_key,g.track_count FROM group_facts g WHERE ${where} ORDER BY ${order} LIMIT ${COMPACT_MAX_GROUPS + 1})`).get(values)
+        // 全scope容量与自然排序首次仍由原SQLite证明；只提取筛选与排序列，单次扫描完成count与有序键。
+        const orderSql = unfiltered
+          ? `WITH group_facts AS MATERIALIZED(SELECT json_extract(value,'$.root_id') root_id,json_extract(value,'$.album_key') album_key,json_extract(value,'$.title') title,json_extract(value,'$.track_count') track_count FROM json_each(@compactRows))
+            SELECT count(*) total,@mobileGlobalTotal global_total,
+              coalesce((SELECT json_group_array(json_array(root_id,album_key,track_count)) FROM (SELECT g.root_id,g.album_key,g.track_count FROM group_facts g ORDER BY ${order} LIMIT ${COMPACT_MAX_GROUPS + 1})),'[]') ordered_keys
+            FROM group_facts g`
+          : `WITH group_facts AS MATERIALIZED(SELECT json_extract(value,'$.root_id') root_id,json_extract(value,'$.album_key') album_key,json_extract(value,'$.edition_id') edition_id,json_extract(value,'$.title') title,json_extract(value,'$.artists') artists,json_extract(value,'$.year') year,json_extract(value,'$.version_label') version_label,json_extract(value,'$.source_label') source_label,json_extract(value,'$.track_count') track_count FROM json_each(@compactRows)),
+              matched_groups AS MATERIALIZED(SELECT g.root_id,g.album_key,g.title,g.track_count FROM group_facts g WHERE ${groupWhere} AND mb_album_match(g.title,g.artists,g.year,g.version_label,g.source_label,@query)=1)
+            SELECT count(*) total,@mobileGlobalTotal global_total,
+              coalesce((SELECT json_group_array(json_array(root_id,album_key,track_count)) FROM (SELECT g.root_id,g.album_key,g.track_count FROM matched_groups g ORDER BY ${order} LIMIT ${COMPACT_MAX_GROUPS + 1})),'[]') ordered_keys
+            FROM matched_groups g`
+        const row = statement(orderSql).get(values)
+        const globalTotal = Number(row?.global_total)
+        if (!Number.isSafeInteger(globalTotal) || globalTotal < 0) return unavailable()
+        if (globalTotal > 300_000) return limited()
+        const total = Number(row?.total)
+        if (!Number.isSafeInteger(total) || total < 0) return unavailable()
         if (!row || typeof row.ordered_keys !== 'string' || Buffer.byteLength(row.ordered_keys) > QUERY_PAGE_MAX_BYTES) return null
         const pairs: unknown = JSON.parse(row.ordered_keys)
         if (!dense(pairs, COMPACT_MAX_GROUPS) || pairs.length !== total) return unavailable()
@@ -1686,6 +1724,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         // 高频单封面地址不挤走整库分页的位置索引；其候选本就只有少数行。
         if (request.rootId === null && request.albumKey === null && request.editionId === null && request.groupHash === null) {
           operationQueryIndex = { key, keys, counts, offsets, total, bytes, structureBarrier: operationStructureBarrier }
+          if (unfiltered) operationCompactOrder = { snapshot: compact, order: { key, keys, offsets, total, bytes } }
         }
         return { keys, offsets }
       }
@@ -2194,13 +2233,15 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       })
     }
   }
-  const reader = { queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
+  const fullReader = { queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
+  const structureReader = { queryMobile: (request: LocalAlbumSqlMobileQuery): MobileStructurePage => queryMobile(request) as MobileStructurePage }
+  const current: object = structureOnly ? structureReader : fullReader
   installedAuthors.set(db, { author: initialAuthor, scope: initialScope, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory })
-  currentReaders.set(db, reader)
+  currentReaders.set(db, current)
   compactStartupCaptures.set(db, () => {
     const witness = compactStartupWitnesses.get(db), entry = compactSnapshots.get(db), installed = installedAuthors.get(db)
     if (operationBarrier || !witness || !entry?.snapshot || witness.entry !== entry || witness.structureOnly !== structureOnly
-      || currentReaders.get(db) !== reader || !installed || !sameAuthor(installed.author, initialAuthor)
+      || currentReaders.get(db) !== current || !installed || !sameAuthor(installed.author, initialAuthor)
       || !sameAuthor(initialAuthor, readAuthor()) || !sameAuthor(entry.author, initialAuthor)
       || entry.inventory !== scope.lyricsInventory || entry.artworkInventory !== scope.artworkInventory
       || db.isTransaction && !readOnlyConnection || witness.scope !== compactStartupScope()) return undefined
@@ -2212,5 +2253,5 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     if (!sameCompactStartupPoint(point, compactStartupPoint(db)) || !currentCompactStartupPoint(db, witness.point, point) || state.scope !== compactStartupScope()) return undefined
     return state
   })
-  return reader
+  return { fullReader, structureReader }
 }

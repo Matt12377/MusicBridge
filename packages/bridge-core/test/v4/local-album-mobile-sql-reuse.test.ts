@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync, StatementSync } from 'node:sqlite'
 import * as dto from '@music-bridge/contracts'
-import { createLocalAlbumSqlReader } from '../../src/collection/local-album-browser/sql-read.js'
+import { createLocalAlbumMobileStructureSqlReader, createLocalAlbumSqlReader, isCurrentLocalAlbumSqlReader } from '../../src/collection/local-album-browser/sql-read.js'
+import { createCollectionRepository } from '../../src/collection/repository.js'
 import { LocalAlbumReadError } from '../../src/collection/local-album-browser/grouping.js'
 import { extractVersionTokens } from '../../src/library/local-name-rules.js'
 import type { LocalAlbumTrackFact } from '../../src/collection/local-album-browser/types.js'
@@ -550,4 +551,75 @@ test('手机有序位置索引在末屏障失败后不发布，数据变化后�
   const remaining = reader.queryMobile(mobile({ limit: 100, offset: 2 }))
   assert.equal(remaining.total, 5)
   assert.deepEqual([...first.items, ...remaining.items].map(row => row.album.title), ['Album 1', 'Album 2', 'Album 6', 'Album 10', 'Other 3'])
+})
+
+test('createLocalAlbumMobileStructureSqlReader 注册为当前reader，store连续移动分页复用有序索引并在变更后失效', t => {
+  const f = fixture(t)
+  const structure = createLocalAlbumMobileStructureSqlReader(f.db, {
+    projectionSql: `WITH source_full AS(SELECT json_extract(value,'$.trackId') track_id,json_extract(value,'$.ordinal') ordinal,json_extract(value,'$.fields') fields FROM json_each(@sourceRaw)),candidates AS (
+      SELECT t.rowid ordinal,t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,
+      ${[...dto.LOCAL_METADATA_TEXT_FIELDS, ...dto.LOCAL_METADATA_ARTIST_FIELDS].flatMap(field => [`NULL raw_${field}`, `NULL effective_${field}`]).join(',')}
+      FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id WHERE @root IS NULL OR a.root_id=@root)`,
+  }, {
+    track(row) { const value: unknown = JSON.parse(String(row.data)); assert.ok(dto.isLocalTrack(value)); return value },
+    asset(row) { const value: unknown = JSON.parse(String(row.data)); assert.ok(dto.isAudioAsset(value)); return value },
+    versionTokens() { return [] },
+    boundedRow() {},
+    scanState: () => null,
+    cue(raw) { return JSON.parse(String(raw)) as LocalAlbumSqlCueStored },
+  }, f.scope)
+  assert.equal(isCurrentLocalAlbumSqlReader(f.db, structure), true, '结构reader本身必须注册为当前SQL作者')
+  assert.equal(isCurrentLocalAlbumSqlReader(f.db, f.reader), false, '结构reader注册后必须撤销旧完整reader')
+
+  const repository = createCollectionRepository({ filePath: ':memory:' })
+  t.after(() => repository.close())
+  const source = repository.sources.authorize(id(5001), { path: '/synthetic/mobile-structure-reuse', dev: '1', ino: '1', label: '合成来源', authorized: true })
+  const root = repository.localCatalog.registerRoot({ commandId: id(5002), sourceRootId: source.id, role: 'library' })
+  const trackIds: string[] = []
+  for (let i = 1; i <= 4; i++) {
+    const asset = repository.localCatalog.registerAsset({ commandId: id(5100 + i), libraryRootId: root.id, expectedRootRevision: root.revision,
+      relative: `专辑${i}/${i}.flac`, sha256: null, sampleFrames: null, timebaseHz: null })
+    const track = repository.localCatalog.createTrack({ commandId: id(5200 + i), assetId: asset.id, segment: null })
+    trackIds.push(track.id)
+    repository.localCatalog.observeMetadata({ commandId: id(5300 + i), trackId: track.id, source: 'synthetic', parserVersion: 'reuse-v1',
+      fields: { title: `曲目${i}`, artist: '合成艺人', album: `Album ${i}` } })
+  }
+  const makeScope = (revision: string): LocalAlbumSqlScope => ({
+    revision,
+    roots: [{ root: repository.localCatalog.root(root.id), label: '合成来源', availability: 'ONLINE' }],
+  })
+  const db = repository.localCatalog.privateRead(conn => conn)
+  const sqlExecutions: string[] = []
+  const origPrepare = DatabaseSync.prototype.prepare
+  const stmtOwners = new WeakMap<StatementSync, DatabaseSync>()
+  const trackedPrepare = function (this: DatabaseSync, sql: string) { const s = origPrepare.call(this, sql); stmtOwners.set(s, this); return s }
+  Object.defineProperty(trackedPrepare, 'length', { value: origPrepare.length }); t.mock.method(DatabaseSync.prototype, 'prepare', trackedPrepare)
+  for (const method of ['get', 'all', 'iterate'] as const) {
+    const orig = StatementSync.prototype[method]
+    const tracked = function (this: StatementSync, ...args: unknown[]) {
+      if (stmtOwners.get(this) === db) sqlExecutions.push(this.sourceSQL)
+      return Reflect.apply(orig, this, args)
+    }
+    Object.defineProperty(tracked, 'length', { value: orig.length }); t.mock.method(StatementSync.prototype, method, tracked)
+  }
+
+  // 首次预热建立 Compact 与有序位置索引。
+  const warm = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ limit: 1 }), makeScope('rev-1'))
+  assert.equal(warm.total, 4)
+  sqlExecutions.length = 0
+
+  // 连续跨页与成员查询复用同一结构reader与有序索引，不得再次扫描全库 json_each(@compactRows) 重新排序计数。
+  const page1 = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ offset: 0, limit: 2 }), makeScope('rev-1'))
+  const page2 = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ offset: 2, limit: 2 }), makeScope('rev-1'))
+  const members1 = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ kind: 'members', offset: 0, limit: 2 }), makeScope('rev-1'))
+  assert.deepEqual([...page1.items, ...page2.items].map(row => row.album.title), ['Album 1', 'Album 2', 'Album 3', 'Album 4'])
+  assert.equal(members1.total, 4); assert.equal(members1.items.length, 2)
+  assert.equal(sqlExecutions.filter(sql => sql.includes('FROM json_each(@compactRows)') && sql.includes('SELECT count(*) total')).length, 0,
+    '连续移动结构分页不得反复重建reader或重扫全库摘要排序')
+
+  // 真实元数据写入后必须失效缓存并返回新标题。
+  repository.localCatalog.observeMetadata({ commandId: id(5400), trackId: trackIds[0]!, source: 'synthetic', parserVersion: 'reuse-v2',
+    fields: { title: '曲目1', artist: '合成艺人', album: 'Album 0 Updated' } })
+  const updated = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ offset: 0, limit: 4 }), makeScope('rev-2'))
+  assert.equal(updated.items[0]!.album.title, 'Album 0 Updated')
 })

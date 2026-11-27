@@ -1369,6 +1369,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       pendingDispatches.add(pending); return pending.finally(() => pendingDispatches.delete(pending));
     },
     mobileMain(request) {
+      artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
       const pending = Promise.resolve().then(() => {
         if (request.kind === 'playback-activity') {
           if (!isMobileOwnerPrivateRequest(request) || request.datasetId !== identity.datasetId) return {
@@ -1396,7 +1397,10 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         };
         return mobileSources.dispatch(request.request);
       });
-      pendingDispatches.add(pending); return pending.finally(() => pendingDispatches.delete(pending));
+      pendingDispatches.add(pending); return pending.finally(() => {
+        artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
+        pendingDispatches.delete(pending);
+      });
     },
     dispatchSourceWritesMain(request,actor) {
       assertOpen();const pending=Promise.resolve().then<unknown>(()=>{switch(request.command){case 'localSourceWrites.attachOriginal':return localSourceWrites.attachOriginal(request.payload,actor);case 'localSourceWrites.challenge':return localSourceWrites.challenge(request.payload,actor);case 'localSourceWrites.executeGranted':return localSourceWrites.executeGranted(request.payload,actor);}});pendingDispatches.add(pending);return pending.finally(()=>pendingDispatches.delete(pending));
