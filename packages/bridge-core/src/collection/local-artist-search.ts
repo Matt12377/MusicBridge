@@ -453,34 +453,73 @@ export function createLocalArtistSearchService(options: {
     if (!isLocalArtistTrackItem(item)) return fail('UNAVAILABLE'); return item;
   }
   const page = <T>(offset: number, limit: number, total: number, revision: string, items: T[]) => ({ offset, limit, total, revision, hasMore: offset + items.length < total, items });
+  const MAX_QUERY_CACHE = 48;
+  let queryCacheRevision: string | null = null;
+  const queryCache = new Map<string, unknown>();
+  function clearQueryCache(): void { queryCache.clear(); queryCacheRevision = null; }
+  function cachedQuery<T>(revision: string, key: string, compute: () => T): T {
+    if (queryCacheRevision !== revision) { queryCache.clear(); queryCacheRevision = revision; }
+    const hit = queryCache.get(key);
+    if (hit !== undefined) {
+      queryCache.delete(key);
+      queryCache.set(key, hit);
+      return structuredClone(hit) as T;
+    }
+    const value = compute();
+    if (queryCache.size >= MAX_QUERY_CACHE) {
+      const oldest = queryCache.keys().next().value;
+      if (oldest !== undefined) queryCache.delete(oldest);
+    }
+    queryCache.set(key, structuredClone(value));
+    return value;
+  }
+  function pagedTotal(db: DatabaseSync, rows: readonly Row[], offset: number, from: string, values: Record<string, SQLInputValue>): number {
+    if (rows.length > 0) return Number(rows[0]!._total);
+    if (offset === 0) return 0;
+    return Number(db.prepare(`SELECT count(*) n ${from}`).get(values)!.n);
+  }
   function findArtists(request: ArtistQuery): LocalArtistPage {
-    const { db, revision } = current(), where = searchWhere(request.query);
-    const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}`;
-    const total = Number(db.prepare(`SELECT count(*) n ${from}`).get(where.values)!.n);
-    // 原文匹配层仍优先；同层完整原名、全拼或首字母优先，不拆复合名或改变分词召回。
-    // 艺人 full 存同一姓名的带空格及紧凑全拼；去空格后须与完整紧凑拼音的两份全等。
-    const exact = fold(request.query), exactOrder = exact ? `CASE WHEN d.original=@artistExact
-      OR replace(d.full,' ','')=(@artistCompact||@artistCompact) OR d.initials=@artistExact THEN 0 ELSE 1 END,` : '';
-    const items = db.prepare(`SELECT a.* ${from} ORDER BY ${where.orderPrefix}${exactOrder}a.sort_key,a.name,a.id LIMIT @limit OFFSET @offset`)
-      .all({ ...where.values, ...(exact ? { artistExact: exact, artistCompact: exact.replaceAll(' ', '') } : {}), limit: request.limit, offset: request.offset }).map(artistRow);
-    const result = { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
-    if (!isLocalArtistPage(result)) return fail('UNAVAILABLE'); return result;
+    const { db, revision } = current();
+    return cachedQuery(revision, JSON.stringify(['artists', request.query, request.offset, request.limit]), () => {
+      const where = searchWhere(request.query);
+      const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}`;
+      // 原文匹配层仍优先；同层完整原名、全拼或首字母优先，不拆复合名或改变分词召回。
+      // 艺人 full 存同一姓名的带空格及紧凑全拼；去空格后须与完整紧凑拼音的两份全等。
+      const exact = fold(request.query), exactOrder = exact ? `CASE WHEN d.original=@artistExact
+        OR replace(d.full,' ','')=(@artistCompact||@artistCompact) OR d.initials=@artistExact THEN 0 ELSE 1 END,` : '';
+      const rows = db.prepare(`SELECT a.*, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}${exactOrder}a.sort_key,a.name,a.id LIMIT @limit OFFSET @offset`)
+        .all({ ...where.values, ...(exact ? { artistExact: exact, artistCompact: exact.replaceAll(' ', '') } : {}), limit: request.limit, offset: request.offset });
+      const total = pagedTotal(db, rows, request.offset, from, where.values);
+      const items = rows.map(artistRow);
+      const result = { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
+      if (!isLocalArtistPage(result)) return fail('UNAVAILABLE'); return result;
+    });
   }
   function findAlbums(request: ArtistQuery) {
-    const { db, revision } = current(), where = searchWhere(request.query);
-    const from = `FROM albums a JOIN documents d ON d.kind='album' AND d.id=a.id WHERE ${where.sql}`;
-    const total = Number(db.prepare(`SELECT count(*) n ${from}`).get(where.values)!.n);
-    const items = db.prepare(`SELECT a.payload ${from} ORDER BY ${where.orderPrefix}json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`).all({ ...where.values, limit: request.limit, offset: request.offset }).map(row => {
-      const album: unknown = JSON.parse(String(row.payload)); if (!isLocalAlbumSummary(album)) return fail('UNAVAILABLE'); return album;
+    const { db, revision } = current();
+    return cachedQuery(revision, JSON.stringify(['albums', request.query, request.offset, request.limit]), () => {
+      const where = searchWhere(request.query);
+      const from = `FROM albums a JOIN documents d ON d.kind='album' AND d.id=a.id WHERE ${where.sql}`;
+      const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
+        .all({ ...where.values, limit: request.limit, offset: request.offset });
+      const total = pagedTotal(db, rows, request.offset, from, where.values);
+      const items = rows.map(row => {
+        const album: unknown = JSON.parse(String(row.payload)); if (!isLocalAlbumSummary(album)) return fail('UNAVAILABLE'); return album;
+      });
+      return { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
     });
-    return { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
   }
   function findTracks(request: ArtistQuery) {
-    const { db, revision } = current(), where = searchWhere(request.query);
-    const from = `FROM tracks t JOIN documents d ON d.kind='track' AND d.id=t.id WHERE ${where.sql}`;
-    const total = Number(db.prepare(`SELECT count(*) n ${from}`).get(where.values)!.n);
-    const items = db.prepare(`SELECT t.id,t.payload ${from} ORDER BY ${where.orderPrefix}json_extract(t.payload,'$.metadata.title'),t.id LIMIT @limit OFFSET @offset`).all({ ...where.values, limit: request.limit, offset: request.offset }).map(row => trackItem(db, row));
-    return { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
+    const { db, revision } = current();
+    return cachedQuery(revision, JSON.stringify(['tracks', request.query, request.offset, request.limit]), () => {
+      const where = searchWhere(request.query);
+      const from = `FROM tracks t JOIN documents d ON d.kind='track' AND d.id=t.id WHERE ${where.sql}`;
+      const rows = db.prepare(`SELECT t.id, t.payload, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}json_extract(t.payload,'$.metadata.title'),t.id LIMIT @limit OFFSET @offset`)
+        .all({ ...where.values, limit: request.limit, offset: request.offset });
+      const total = pagedTotal(db, rows, request.offset, from, where.values);
+      const items = rows.map(row => trackItem(db, row));
+      return { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
+    });
   }
   return {
     refresh,
@@ -489,6 +528,7 @@ export function createLocalArtistSearchService(options: {
     /** 只撤销派生水位；下一次原作者快照完整替换索引，主库和旧资料不变。 */
     async rebuild(): Promise<void> {
       await refreshTask?.catch(() => undefined); assertCurrent();
+      clearQueryCache();
       open().prepare("DELETE FROM state WHERE key='source'").run(); await refresh();
     },
     async queryArtists(request: ArtistQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistPage> {
@@ -504,18 +544,20 @@ export function createLocalArtistSearchService(options: {
     async queryArtistAlbums(request: LocalArtistAlbumsQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistAlbumsPage> {
       if (!isLocalArtistAlbumsQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current(); artistExists(db, request.artistId);
       const values = { artist: request.artistId, relation: request.relation }, from = 'FROM artist_albums r JOIN albums a ON a.id=r.album_id WHERE r.artist_id=@artist AND r.relation=@relation';
-      const total = Number(db.prepare(`SELECT count(*) n ${from}`).get(values)!.n);
-      const items = db.prepare(`SELECT a.payload ${from} ORDER BY json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
-        .all({ ...values, limit: request.limit, offset: request.offset }).map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
+      const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
+        .all({ ...values, limit: request.limit, offset: request.offset });
+      const total = pagedTotal(db, rows, request.offset, from, values);
+      const items = rows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
       const result = { ...request, ...page(request.offset, request.limit, total, revision, items) };
       if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE'); return result;
     },
     async queryArtistTracks(request: LocalArtistTracksQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistTracksPage> {
       if (!isLocalArtistTracksQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current(); artistExists(db, request.artistId);
       const from = 'FROM track_artists r JOIN tracks t ON t.id=r.track_id WHERE r.artist_id=@artist', values = { artist: request.artistId };
-      const total = Number(db.prepare(`SELECT count(*) n ${from}`).get(values)!.n);
-      const items = db.prepare(`SELECT t.id,t.payload ${from} ORDER BY json_extract(t.payload,'$.metadata.title'),t.id LIMIT @limit OFFSET @offset`)
-        .all({ ...values, limit: request.limit, offset: request.offset }).map(row => trackItem(db, row));
+      const rows = db.prepare(`SELECT t.id, t.payload, count(*) OVER() AS _total ${from} ORDER BY json_extract(t.payload,'$.metadata.title'),t.id LIMIT @limit OFFSET @offset`)
+        .all({ ...values, limit: request.limit, offset: request.offset });
+      const total = pagedTotal(db, rows, request.offset, from, values);
+      const items = rows.map(row => trackItem(db, row));
       const result = { ...request, ...page(request.offset, request.limit, total, revision, items) };
       if (!isLocalArtistTracksPage(result)) return fail('UNAVAILABLE'); return result;
     },
@@ -530,7 +572,7 @@ export function createLocalArtistSearchService(options: {
         .map(row => ({ rootId: String(row.root_id), albumKey: String(row.album_key) }));
     },
     async close(): Promise<void> {
-      if (closed) return; closed = true; lifetime.abort();
+      if (closed) return; closed = true; lifetime.abort(); clearQueryCache();
       await refreshTask?.catch(() => undefined); database?.close(); database = undefined;
     },
   };

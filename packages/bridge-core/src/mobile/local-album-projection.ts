@@ -336,57 +336,111 @@ export function createMobileLocalAlbumProjection(options: {
     }
     const items: Array<MobileAlbum | MobileTrack> = [];
     try {
-      for (let index = 0; index < request.ids.length; index++) {
-        check();
-        const id = request.ids[index]!;
-        let item: MobileAlbum | MobileTrack;
-        if (request.kind === 'albums') {
-          const value = await header(id); check(); item = guarded(() => album(value.row, value.legacyEditionId));
-        } else {
-          const identity = parseMobileTrackId(id, datasetId); if (!identity) return missing();
-          const member = guarded(() => {
-            const result = localAlbums.privateMobile.memberIdentity?.({ trackId: identity.trackId,
-              groupHash: identity.kind === 'canonical' ? identity.groupHash : null, editionId: identity.kind === 'legacy' ? identity.editionId : null });
-            if (result === undefined || result === null) return null;
-            if (identity.kind === 'legacy') {
-              if (result.legacyGroupCount !== 0 && result.legacyGroupCount !== 1) return changed();
-              if (result.legacyGroupCount !== 1) return missing();
-            }
-            if (result.items.length > 1) return changed();
-            if (result.items.length !== 1) return missing();
-            const fact = result.items[0]!;
-            if (fact.fact.summary.track.id !== identity.trackId || fact.groupHash !== mobileGroupHash(fact.rootId, fact.albumKey)
-              || (identity.kind === 'canonical' ? fact.groupHash !== identity.groupHash : fact.editionId !== identity.editionId)) return changed();
-            return fact;
-          });
-          if (member === null) {
-            // 窄证明不足仍读原精确成员；生产在隔离SQL中执行，不能阻塞原Owner重建整库。
-            const value = await exactTrack(id); check();
-            const parts = guarded(() => withParametersFrame(() => {
-              const original = catalogTraceStep('owner.item.detail', () => detailFor(value.row, value.legacyEditionId), index + 1);
-              return prepareTrackParts(value.row, value.row.member?.fact.relative, original, enabled, value.legacyEditionId, index + 1);
-            }));
-            item = await resolveTrackPartsAsync(parts, check);
-          } else {
-            const temporaryBytes = retain(member);
-            try {
-              const value = await header(identity.kind === 'canonical' ? mobileAlbumId(datasetId, member.rootId, member.albumKey)
-                : `la:${datasetId}:${identity.editionId}`);
-              check();
-              const parts = guarded(() => {
-                if (value.row.groupHash !== member.groupHash || value.row.album.rootId !== member.rootId
-                  || value.row.album.id !== member.albumKey || value.row.album.editionId !== member.editionId) return changed();
-                // await后从真实Owner重读detail和资格，不能把窄成员当完整投影行。
-                const detail = detailForMember(member.rootId, member.editionId, member.fact, member.editionLink, value.legacyEditionId);
-                return withParametersFrame(() => prepareTrackParts(value.row, member.fact.relative, detail, enabled, value.legacyEditionId, index + 1));
-              });
-              item = await resolveTrackPartsAsync(parts, check);
-            } finally { release(temporaryBytes); }
-          }
+      if (request.kind === 'albums') {
+        for (let index = 0; index < request.ids.length; index++) {
+          check();
+          const id = request.ids[index]!;
+          const value = await header(id); check();
+          const item = guarded(() => album(value.row, value.legacyEditionId));
+          if (item.id !== id) return changed();
+          retain(item); items.push(item);
+          if (index + 1 < request.ids.length) await yieldOwner();
         }
-        if (item.id !== id) return changed();
-        retain(item); items.push(item);
-        if (index + 1 < request.ids.length) await yieldOwner();
+      } else {
+        type ParsedTrackId = NonNullable<ReturnType<typeof parseMobileTrackId>>;
+        type MemberFact = NonNullable<ReturnType<NonNullable<typeof localAlbums.privateMobile.memberIdentity>>>['items'][number];
+        interface TrackSelectionEntry {
+          index: number;
+          id: string;
+          identity: ParsedTrackId;
+          member: MemberFact | null;
+          value?: SelectedGroup;
+        }
+        const entries: TrackSelectionEntry[] = [];
+        let temporaryMemberBytes = 0;
+        try {
+          for (let index = 0; index < request.ids.length; index++) {
+            check();
+            const id = request.ids[index]!;
+            const identity = parseMobileTrackId(id, datasetId); if (!identity) return missing();
+            const member = guarded(() => {
+              const result = localAlbums.privateMobile.memberIdentity?.({ trackId: identity.trackId,
+                groupHash: identity.kind === 'canonical' ? identity.groupHash : null, editionId: identity.kind === 'legacy' ? identity.editionId : null });
+              if (result === undefined || result === null) return null;
+              if (identity.kind === 'legacy') {
+                if (result.legacyGroupCount !== 0 && result.legacyGroupCount !== 1) return changed();
+                if (result.legacyGroupCount !== 1) return missing();
+              }
+              if (result.items.length > 1) return changed();
+              if (result.items.length !== 1) return missing();
+              const fact = result.items[0]!;
+              if (fact.fact.summary.track.id !== identity.trackId || fact.groupHash !== mobileGroupHash(fact.rootId, fact.albumKey)
+                || (identity.kind === 'canonical' ? fact.groupHash !== identity.groupHash : fact.editionId !== identity.editionId)) return changed();
+              return fact;
+            });
+            if (member !== null) temporaryMemberBytes += retain(member);
+            entries.push({ index, id, identity, member });
+          }
+          // 保留一次事件循环让出，确保扫描/主库并发变更及前台调度在读取头与校验前立即可见。
+          if (entries.length > 1) { await yieldOwner(); check(); }
+          for (const entry of entries) {
+            check();
+            if (entry.member === null) {
+              // 窄证明不足仍读原精确成员；生产在隔离SQL中执行，不能阻塞原Owner重建整库。
+              entry.value = await exactTrack(entry.id);
+            } else {
+              entry.value = await header(entry.identity.kind === 'canonical'
+                ? mobileAlbumId(datasetId, entry.member.rootId, entry.member.albumKey)
+                : `la:${datasetId}:${entry.identity.editionId}`);
+            }
+            check();
+          }
+          const prepared: Array<{ id: string; parts: PreparedTrackParts }> = guarded(() => withParametersFrame(() =>
+            entries.map(entry => {
+              const value = entry.value!;
+              if (entry.member === null) {
+                const original = catalogTraceStep('owner.item.detail', () => detailFor(value.row, value.legacyEditionId), entry.index + 1);
+                return { id: entry.id, parts: prepareTrackParts(value.row, value.row.member?.fact.relative, original, enabled, value.legacyEditionId, entry.index + 1) };
+              }
+              if (value.row.groupHash !== entry.member.groupHash || value.row.album.rootId !== entry.member.rootId
+                || value.row.album.id !== entry.member.albumKey || value.row.album.editionId !== entry.member.editionId) return changed();
+              // await后从真实Owner重读detail和资格，不能把窄成员当完整投影行。
+              const detail = detailForMember(entry.member.rootId, entry.member.editionId, entry.member.fact, entry.member.editionLink, value.legacyEditionId);
+              return { id: entry.id, parts: prepareTrackParts(value.row, entry.member.fact.relative, detail, enabled, value.legacyEditionId, entry.index + 1) };
+            }),
+          ));
+          release(temporaryMemberBytes);
+          temporaryMemberBytes = 0;
+          const resolved = new Array<MobileTrack>(prepared.length);
+          if (options.playbackAvailableAsync && enabled && prepared.length > 1) {
+            const AVAILABILITY_CONCURRENCY = 8;
+            let cursor = 0, firstError: unknown = null, hasError = false;
+            await Promise.all(Array.from({ length: Math.min(AVAILABILITY_CONCURRENCY, prepared.length) }, async () => {
+              while (cursor < prepared.length && !hasError) {
+                const idx = cursor++;
+                try {
+                  const item = await resolveTrackPartsAsync(prepared[idx]!.parts, check);
+                  if (item.id !== prepared[idx]!.id) changed();
+                  resolved[idx] = item;
+                } catch (error) {
+                  if (!hasError) { hasError = true; firstError = error; }
+                  return;
+                }
+              }
+            }));
+            if (hasError) throw firstError;
+          } else {
+            for (let index = 0; index < prepared.length; index++) {
+              check();
+              const item = await resolveTrackPartsAsync(prepared[index]!.parts, check);
+              if (item.id !== prepared[index]!.id) return changed();
+              resolved[index] = item;
+            }
+          }
+          for (const item of resolved) { retain(item); items.push(item); }
+        } finally {
+          if (temporaryMemberBytes > 0) release(temporaryMemberBytes);
+        }
       }
       check();
       return { datasetId, ownerEpoch, sourceRevision: initial, libraryRevision: start, kind: request.kind, items };

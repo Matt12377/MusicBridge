@@ -1,5 +1,5 @@
 import { Resolver } from 'node:dns/promises';
-import { request as httpsRequest, type RequestOptions } from 'node:https';
+import { Agent as HttpsAgent, request as httpsRequest, type RequestOptions } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
@@ -31,7 +31,7 @@ export interface MobileArtworkTransportLeaves {
   request?(options: RequestOptions, respond: (message: IncomingMessage) => void): ClientRequest;
 }
 
-/** 对图片使用保守公网集合；映射/过渡IPv6不作为绕过IPv4检查的入口。 */
+/** 对图片使用保守公网集合；映射/过渡IPv6不作为绕过IPv4检查的入口。与音频流 upstream-policy 一致，允许桌面 TUN Fake-IP(198.18.0.0/15) 且仍要求 *.music.126.net 严格 TLS 证书校验。 */
 export function mobileArtworkPublicAddress(address: string, family: 4 | 6): boolean {
   if (typeof address !== 'string' || address.length > 64 || isIP(address) !== family) return false;
   if (family === 4) {
@@ -39,7 +39,7 @@ export function mobileArtworkPublicAddress(address: string, family: 4 | 6): bool
     return !(a === 0 || a === 10 || a === 127 || a >= 224 || a === 100 && b >= 64 && b <= 127
       || a === 169 && b === 254 || a === 172 && b >= 16 && b <= 31
       || a === 192 && (b === 168 || b === 0 && (c === 0 || c === 2) || b === 88 && c === 99)
-      || a === 198 && (b === 18 || b === 19 || b === 51 && c === 100) || a === 203 && b === 0 && c === 113);
+      || a === 198 && b === 51 && c === 100 || a === 203 && b === 0 && c === 113);
   }
   if (address.includes('.') || address.includes('%')) return false;
   const halves = address.toLowerCase().split('::');
@@ -81,8 +81,29 @@ async function resolveAddress(host: string, signal: AbortSignal, create: () => M
   } finally { signal.removeEventListener('abort', abort); abort(); }
 }
 
+let sharedArtworkHttpsAgent: HttpsAgent | undefined;
+function productionArtworkHttpsAgent(): HttpsAgent {
+  // 生产每跳仍先做公网DNS验证并固定到(公网IP, 443, servername)；复用已验证目标的TLS连接避免每张封面重复冷握手。
+  sharedArtworkHttpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: 8, maxFreeSockets: 4, keepAliveMsecs: 30_000 });
+  return sharedArtworkHttpsAgent;
+}
+
+const serverIdentityCheckers = new Map<string, NonNullable<RequestOptions['checkServerIdentity']>>();
+function serverIdentityChecker(hostname: string): NonNullable<RequestOptions['checkServerIdentity']> {
+  // Node 的 https.Agent.getName 会按 checkServerIdentity 函数引用分池；按规范化主机名复用同一函数引用才能命中 keep-alive 连接池。
+  const existing = serverIdentityCheckers.get(hostname);
+  if (existing) return existing;
+  const checker: NonNullable<RequestOptions['checkServerIdentity']> = (_host, certificate) => checkServerIdentity(hostname, certificate);
+  if (serverIdentityCheckers.size >= 32) {
+    const oldest = serverIdentityCheckers.keys().next().value;
+    if (oldest !== undefined) serverIdentityCheckers.delete(oldest);
+  }
+  serverIdentityCheckers.set(hostname, checker);
+  return checker;
+}
+
 function pinnedResponse(url: URL, address: { address: string; family: 4 | 6 }, signal: AbortSignal,
-  request: NonNullable<MobileArtworkTransportLeaves['request']>): Promise<Response> {
+  request: NonNullable<MobileArtworkTransportLeaves['request']>, agent: RequestOptions['agent']): Promise<Response> {
   signal.throwIfAborted();
   return new Promise<Response>((resolve, reject) => {
     let outgoing: ClientRequest | undefined, incoming: IncomingMessage | undefined, responded = false;
@@ -96,9 +117,9 @@ function pinnedResponse(url: URL, address: { address: string; family: 4 | 6 }, s
     signal.addEventListener('abort', abort, { once: true });
     try {
       outgoing = request({ protocol: 'https:', hostname: address.address, family: address.family, port: 443,
-        path: url.pathname + url.search, method: 'GET', agent: false,
+        path: url.pathname + url.search, method: 'GET', agent,
         servername: url.hostname, rejectUnauthorized: true,
-        checkServerIdentity: (_host, certificate) => checkServerIdentity(url.hostname, certificate),
+        checkServerIdentity: serverIdentityChecker(url.hostname),
         headers: { Host: url.hostname, Accept: 'image/jpeg,image/png', 'Accept-Encoding': 'identity' },
         maxHeaderSize: 16 * 1024,
       }, message => {
@@ -164,7 +185,8 @@ export function createMobileArtworkFetch(leaves: MobileArtworkTransportLeaves = 
     try {
       const address = await resolveAddress(host, signal, leaves.resolver ?? (() => new Resolver()));
       signal.throwIfAborted();
-      return await pinnedResponse(url, address, signal, leaves.request ?? httpsRequest);
+      const agent = leaves.request === undefined ? productionArtworkHttpsAgent() : false;
+      return await pinnedResponse(url, address, signal, leaves.request ?? httpsRequest, agent);
     } catch (error) { throw error instanceof MobileServiceError ? error : unavailable(); }
   };
 }

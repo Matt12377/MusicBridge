@@ -11,9 +11,17 @@ import { currentScanOriginIndex } from '../../src/collection/local-scan-origin-i
 import { verifyLocalScanDatabase, type ScanPreparedBatch, type ScanPreparedItem } from '../../src/collection/local-scan-store.js';
 import { createMobileOwnerService } from '../../src/mobile/owner-service.js';
 import { createMobileLocalAlbumProjection } from '../../src/mobile/local-album-projection.js';
+import { createLocalArtistSearchService } from '../../src/collection/local-artist-search.js';
+import { createActualMobileNeteasePorts } from '../../src/netease/mobile-actual-ports.js';
+import { captureMobileContentRequest } from '../../src/mobile/content-protocol.js';
+import { projectMobileReadResponse } from '../../src/netease/mobile-read-response.js';
 import { NeteaseRequestScheduler } from '../../src/netease/request-scheduler.js';
 import { authorizeSourceDirectory, readonlySourceCatalogFileAvailable, readonlySourceCatalogFileAvailableAsync } from '../../src/recording/source-files.js';
 import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-library.js';
+import { MOBILE_OPERATION_TABLE } from '@music-bridge/contracts';
+import type { NeteaseMobileReadPort, NeteaseMobileReadRequest } from '../../src/netease/types.js';
+import { mobileTrackId } from '../../src/mobile/local-album-identity.js';
+import { MobileServiceError } from '../../src/mobile/types.js';
 
 function tmpBase(): string {
   const dir = process.env.TMPDIR;
@@ -258,4 +266,181 @@ test('NeteaseRequestScheduler interactive 优先级支持 6 并发并保留 2 �
     await new Promise<void>(resolve => setImmediate(resolve));
   }
   await Promise.all([...interactiveJobs, ...playbackJobs]);
+});
+
+test('mobile-actual-ports 每日推荐并发拉取 song-detail 与 streams，且榜单详情并发为 5', async t => {
+  let detailStarted!: () => void, releaseDetail!: () => void;
+  const detailBegan = new Promise<void>(resolve => { detailStarted = resolve; });
+  const detailHeld = new Promise<void>(resolve => { releaseDetail = resolve; });
+  let streamsCalled = 0, activePlaylistDetails = 0, peakChartDetails = 0;
+  const chartRelease: Array<() => void> = [];
+  const song = (id: string) => ({ id, name: `合成曲${id}`, ar: [{ id: '17', name: '合成艺人' }], al: { id: '5', name: '合成专辑' }, dt: 120_000, alia: [] });
+  const client: NeteaseMobileReadPort = {
+    configured: true,
+    async mobileAccount() { return { accountId: '700', providerEpoch: 'epoch-1' }; },
+    onMobileAccountInvalidated: () => () => {},
+    async awaitMobileQuiet() {},
+    async mobileRead(req: NeteaseMobileReadRequest) {
+      if (req.operation === 'daily') {
+        return { providerEpoch: 'epoch-1', response: projectMobileReadResponse({ body: { code: 200, data: { dailySongs: [{ id: '11' }, { id: '12' }] } } }, 'daily') };
+      }
+      if (req.operation === 'song-detail') {
+        detailStarted();
+        await detailHeld;
+        return { providerEpoch: 'epoch-1', response: projectMobileReadResponse({ body: { code: 200, songs: req.ids.map(song) } }, 'song-detail') };
+      }
+      if (req.operation === 'streams') {
+        streamsCalled++;
+        return { providerEpoch: 'epoch-1', response: projectMobileReadResponse({ body: { code: 200, data: req.ids.map(id => ({
+          id, code: 200, freeTrialInfo: null, md5: 'a'.repeat(32), size: 123456, expi: 300,
+          url: `https://synthetic-audio.invalid/${id}.flac`, level: 'hires', type: 'flac', br: 1_000_000,
+        })) } }, 'streams') };
+      }
+      if (req.operation === 'charts') {
+        const list = Array.from({ length: 10 }, (_, idx) => ({ id: String(100 + idx) }));
+        return { providerEpoch: 'epoch-1', response: projectMobileReadResponse({ body: { code: 200, list } }, 'charts') };
+      }
+      if (req.operation === 'playlist-detail') {
+        activePlaylistDetails++;
+        peakChartDetails = Math.max(peakChartDetails, activePlaylistDetails);
+        await new Promise<void>(resolve => { chartRelease.push(resolve); setTimeout(resolve, 10); });
+        activePlaylistDetails--;
+        return { providerEpoch: 'epoch-1', response: projectMobileReadResponse({ body: { code: 200, playlist: {
+          id: req.id, name: `合成榜单${req.id}`, trackCount: 1, trackIds: [{ id: '11' }],
+        } } }, 'playlist-detail') };
+      }
+      throw new Error(`unexpected op ${req.operation}`);
+    },
+  };
+  const actual = createActualMobileNeteasePorts({
+    client, serverId: 's1', datasetId: 'd1', ownerEpoch: 'o1',
+    identityKey32: new Uint8Array(32).fill(9), now: () => 1_700_000_000_000,
+    async assertCurrent() {},
+  });
+  t.after(async () => { releaseDetail(); for (const fn of chartRelease) fn(); await actual.close(); });
+  const account = await actual.account.current(new AbortController().signal);
+  assert.ok(account);
+  const scope = { serverId: 's1', datasetId: 'd1', ownerEpoch: 'o1', deviceId: 'dev1', deviceEpoch: 1, accessGeneration: 1, ...account };
+
+  const dailyPromise = actual.provider.read({
+    operation: 'getNeteaseDailyRecommendations', scope,
+    request: captureMobileContentRequest('getNeteaseDailyRecommendations', { path: MOBILE_OPERATION_TABLE.getNeteaseDailyRecommendations.path, pathParameters: {}, query: {}, body: null }),
+    offset: 0, limit: 100, expectedRevision: null, signal: new AbortController().signal,
+  });
+  await detailBegan;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(streamsCalled, 1, 'song-detail 未返回前 streams 必须已并行启动');
+  releaseDetail();
+  const daily = await dailyPromise;
+  assert.equal((daily.body as { items: MobileTrack[] }).items.length, 2);
+
+  const charts = await actual.provider.read({
+    operation: 'listNeteaseCharts', scope,
+    request: captureMobileContentRequest('listNeteaseCharts', { path: MOBILE_OPERATION_TABLE.listNeteaseCharts.path, pathParameters: {}, query: { limit: 10 }, body: null }),
+    offset: 0, limit: 10, expectedRevision: null, signal: new AbortController().signal,
+  });
+  assert.equal((charts.body as { items: unknown[] }).items.length, 10);
+  assert.equal(peakChartDetails, 5, 'listNeteaseCharts 应以并发 5 批量获取榜单详情');
+});
+
+test('selected(tracks) 以有界并发执行异步文件可用性校验并保持顺序与变更围栏', async t => {
+  const directory = await mkdtemp(path.join(tmpBase(), 'selected-concurrent-avail-'));
+  const dbFile = path.join(directory, 'catalog.sqlite');
+  const repository = createCollectionRepository({ filePath: dbFile });
+  const datasetId = randomUUID(), ownerEpoch = randomUUID();
+  const seeded = await seedMobileSqlWaveLibrary(repository, datasetId, path.join(directory, 'source'), false,
+    Array.from({ length: 16 }, (_, i) => `合集${String(i).padStart(2, '0')}/01.wav`));
+  let current = true;
+  const assertCurrent = () => { if (!current) throw new MobileServiceError(409, 'SOURCE_CHANGED'); };
+  const service = createLocalAlbumOwnerService({
+    repository, datasetId, assertCurrent,
+    readRootViews: async () => [{ root: repository.localCatalog.root(seeded.rootId), label: '合成来源', availability: 'ONLINE' as const }],
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+  });
+  t.after(async () => { service.close(); repository.close(); await rm(directory, { recursive: true, force: true }); });
+  await service.privateMobile.refresh();
+  const groups = service.privateMobile.current({ kind: 'groups', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null });
+  const trackIds = groups.items.map(row => mobileTrackId(datasetId, row.album.representativeTrackId!, row.groupHash)).reverse();
+  const revision = service.privateMobile.revision();
+
+  let activeChecks = 0, peakChecks = 0;
+  const projection = createMobileLocalAlbumProjection({
+    collection: repository, localAlbums: service, datasetId, ownerEpoch, assertCurrent,
+    playbackAvailable: () => true,
+    async playbackAvailableAsync() {
+      activeChecks++;
+      peakChecks = Math.max(peakChecks, activeChecks);
+      await new Promise<void>(resolve => setTimeout(resolve, 8));
+      activeChecks--;
+      return true;
+    },
+  });
+
+  const result = await projection.selected({ kind: 'tracks', ids: trackIds, sourceRevision: revision, serverId: 's1', catalogPlaybackEnabled: true });
+  assert.deepEqual(result.items.map(item => item.id), trackIds, '并发校验后必须严格保持输入顺序');
+  assert.ok(result.items.every(item => 'availability' in item && item.availability === 'available'));
+  assert.ok(peakChecks >= 4 && peakChecks <= 8, `并发可用性检查峰值应在 4..8 之间，实际为 ${peakChecks}`);
+  assert.equal(activeChecks, 0);
+
+  // 并发检查期间如发生状态失效，必须拒绝且不泄漏挂起计数。
+  let tripped = false;
+  const failingProjection = createMobileLocalAlbumProjection({
+    collection: repository, localAlbums: service, datasetId, ownerEpoch, assertCurrent,
+    playbackAvailable: () => true,
+    async playbackAvailableAsync() {
+      activeChecks++;
+      await new Promise<void>(resolve => setTimeout(resolve, 5));
+      if (!tripped) { tripped = true; current = false; }
+      activeChecks--;
+      return true;
+    },
+  });
+  await assert.rejects(
+    failingProjection.selected({ kind: 'tracks', ids: trackIds, sourceRevision: revision, serverId: 's1', catalogPlaybackEnabled: true }),
+    error => error instanceof MobileServiceError && error.code === 'SOURCE_CHANGED',
+  );
+  assert.equal(activeChecks, 0, '失败路径必须等待全部在途异步文件校验收口');
+});
+
+test('local-artist-search 单次窗口计数正确处理越界 offset，且版本化查询缓存隔离修改并在换代后失效', async t => {
+  const directory = await mkdtemp(path.join(tmpBase(), 'artist-search-window-cache-'));
+  const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
+  const datasetId = randomUUID();
+  const seeded = await seedMobileSqlWaveLibrary(repository, datasetId, path.join(directory, 'source'), false,
+    ['甲/01.wav', '乙/02.wav', '丙/03.wav']);
+  const service = createLocalAlbumOwnerService({
+    repository, datasetId, assertCurrent() {},
+    readRootViews: async () => [{ root: repository.localCatalog.root(seeded.rootId), label: '合成来源', availability: 'ONLINE' as const }],
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+  });
+  const search = createLocalArtistSearchService({ directory: path.join(directory, 'search'), collection: repository, localAlbums: service, assertCurrent() {} });
+  t.after(async () => { await search.close(); service.close(); repository.close(); await rm(directory, { recursive: true, force: true }); });
+  await search.refresh();
+
+  const first = await search.search({ query: '', offset: 0, limit: 2 });
+  assert.equal(first.tracks.total, 3);
+  assert.equal(first.tracks.items.length, 2);
+  assert.equal(first.tracks.hasMore, true);
+
+  // 越界 offset 时 rows 为空，回退计数仍须返回真实 total=3。
+  const pastEnd = await search.search({ query: '', offset: 10, limit: 2 });
+  assert.equal(pastEnd.tracks.total, 3);
+  assert.equal(pastEnd.tracks.items.length, 0);
+  assert.equal(pastEnd.tracks.hasMore, false);
+
+  // 返回对象为独立克隆，外部修改不得污染同修订缓存。
+  const mutatedTitle = first.tracks.items[0]!.metadata.title;
+  first.tracks.items[0]!.metadata.title = '被调用方篡改的标题';
+  const second = await search.search({ query: '', offset: 0, limit: 2 });
+  assert.equal(second.tracks.items[0]!.metadata.title, mutatedTitle);
+
+  // 变更原库元数据触发修订变化后，缓存立即失效并返回最新标题。
+  repository.localCatalog.observeMetadata({
+    commandId: randomUUID(), trackId: seeded.trackIds[0]!, source: 'synthetic', parserVersion: 'cache-invalidation-v1',
+    fields: { title: '修订更新后的真实标题' },
+  });
+  await service.privateMobile.refresh();
+  const updated = await search.search({ query: '修订更新后的真实标题', offset: 0, limit: 10 });
+  assert.equal(updated.tracks.total, 1);
+  assert.equal(updated.tracks.items[0]!.metadata.title, '修订更新后的真实标题');
 });

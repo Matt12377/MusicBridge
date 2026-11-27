@@ -200,10 +200,12 @@ test('封面生产transport选择：只连接首批已验IP，DNS随后变化不
 
 test('封面生产transport选择：私网/保留/IPv4映射IPv6及混合解析全拒，原生连接数为零', async () => {
   const blocked4 = ['0.0.0.0','10.0.0.1','100.64.0.1','127.0.0.1','169.254.169.254','172.16.0.1','192.168.1.1',
-    '192.0.0.1','192.0.2.1','198.18.0.1','198.51.100.1','203.0.113.1','224.0.0.1','255.255.255.255'];
+    '192.0.0.1','192.0.2.1','198.51.100.1','203.0.113.1','224.0.0.1','255.255.255.255'];
   const blocked6 = ['::','::1','fc00::1','fe80::1','ff02::1','::ffff:127.0.0.1','::ffff:10.0.0.1','::ffff:7f00:1',
     '0:0:0:0:0:ffff:7f00:1','64:ff9b::7f00:1','2001::7f00:1','2001:db8::1','2002:7f00:1::','3fff::1'];
   assert.ok(mobileArtworkPublicAddress('8.8.8.8',4)); assert.ok(mobileArtworkPublicAddress('2606:4700:4700::1111',6));
+  // 与音频流 upstream-policy 一致，允许桌面 TUN Fake-IP(198.18.0.0/15)，同时继续强制严格 TLS 证书校验。
+  assert.ok(mobileArtworkPublicAddress('198.18.0.102',4));
   for (const [family, values] of [[4,blocked4],[6,blocked6]] as const) for (const address of values) {
     assert.equal(mobileArtworkPublicAddress(address,family),false);
     const native = nativeFixture(); const transport = createMobileArtworkFetch({ request:native.request, resolver:()=>({

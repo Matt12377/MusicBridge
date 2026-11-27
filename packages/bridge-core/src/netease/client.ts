@@ -5,6 +5,8 @@ import { SnapshotReadFlights } from './read-snapshot-cache.js';
 import { projectMobileReadResponse } from './mobile-read-response.js';
 import { assertNeteaseRequestCurrent, MAX_NETEASE_REQUEST_TIMEOUT_MS, NeteaseRequestScheduler, waitNeteaseRequest } from './request-scheduler.js';
 import { traceProviderApi } from '../diagnostics/performance-instrumentation.js';
+import { Agent as HttpAgent } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import { createRequire } from 'node:module';
 import { BridgeError } from '../shared/errors.js';
 import {
@@ -249,10 +251,53 @@ interface NeteaseApiModule {
   personal_fm?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
 }
 
+const NETEASE_AXIOS_POOLED = Symbol.for('music-bridge.netease.axios-pooled');
+let sharedNeteaseHttpAgent: HttpAgent | undefined;
+let sharedNeteaseHttpsAgent: HttpsAgent | undefined;
+
+function sharedNeteaseAgents(): { httpAgent: HttpAgent; httpsAgent: HttpsAgent } {
+  sharedNeteaseHttpAgent ??= new HttpAgent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 30_000 });
+  sharedNeteaseHttpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: 16, maxFreeSockets: 8, keepAliveMsecs: 30_000 });
+  return { httpAgent: sharedNeteaseHttpAgent, httpsAgent: sharedNeteaseHttpsAgent };
+}
+
+function installNeteaseAxiosConnectionPool(requireFromClient: NodeRequire): void {
+  try {
+    const requestModulePath = requireFromClient.resolve('@neteasecloudmusicapienhanced/api/util/request');
+    const requireFromSdk = createRequire(requestModulePath);
+    const axiosExport = requireFromSdk('axios') as {
+      default?: {
+        interceptors?: { request?: { use?: (fn: (config: Record<string, unknown>) => Record<string, unknown>) => void } };
+        [NETEASE_AXIOS_POOLED]?: boolean;
+      };
+      interceptors?: { request?: { use?: (fn: (config: Record<string, unknown>) => Record<string, unknown>) => void } };
+      [NETEASE_AXIOS_POOLED]?: boolean;
+    };
+    const axiosInstance = axiosExport?.default ?? axiosExport;
+    if (!axiosInstance?.interceptors?.request?.use || axiosInstance[NETEASE_AXIOS_POOLED]) return;
+    axiosInstance[NETEASE_AXIOS_POOLED] = true;
+    const agents = sharedNeteaseAgents();
+    axiosInstance.interceptors.request.use((config) => {
+      // 固定SDK的util/request.js每次请求都new独立Agent导致keep-alive失效并重复冷TLS握手；
+      // 仅替换默认HttpAgent/HttpsAgent，绝不覆盖自定义代理(PacProxyAgent/tunnel)。
+      if (config && typeof config === 'object') {
+        if (config.httpAgent instanceof HttpAgent && config.httpAgent.constructor === HttpAgent) {
+          config.httpAgent = agents.httpAgent;
+        }
+        if (config.httpsAgent instanceof HttpsAgent && config.httpsAgent.constructor === HttpsAgent) {
+          config.httpsAgent = agents.httpsAgent;
+        }
+      }
+      return config;
+    });
+  } catch { /* 测试替身或精简环境缺少SDK依赖时不阻断加载。 */ }
+}
+
 function loadApi(): NeteaseApiModule {
   enforceNeteaseSafetyEnvironment(process.env);
   const require = createRequire(import.meta.url);
   const provider = require('@neteasecloudmusicapienhanced/api') as NeteaseApiModule;
+  installNeteaseAxiosConnectionPool(require);
   const wrapped = new Map<PropertyKey, unknown>();
   // 固定SDK仅支持query.timeout；无signal透传入口，不能把本地取消冒充物理abort。
   return new Proxy(provider, { get(target, property, receiver) {

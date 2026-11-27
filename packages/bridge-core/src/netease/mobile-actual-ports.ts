@@ -548,10 +548,14 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     remember(scope,rawId,entry);return entry;
     });
   }
-  async function directorySongs(scope:MobileNeteaseScope,raw:MobileRecord[],signal:AbortSignal):Promise<MobileTrack[]> {
-    const metadata=providerSync('mapping',()=>raw.map(song=>songMaterial(song))),ids=raw.map(song=>providerId(song.id));
-    const streams=await mediaBatch(scope,ids,signal);await current(scope,'acquire',signal,false);
-    return directorySongTracks(scope,raw,metadata,ids,streams);
+  async function directorySongsByIds(scope:MobileNeteaseScope,ids:string[],signal:AbortSignal):Promise<MobileTrack[]> {
+    if(ids.length===0){await current(scope,'acquire',signal,false);return[];}
+    const [detail,streams]=await knownTrackReads(signal,async()=>{
+      const raw=await songs(scope,ids,signal),metadata=providerSync('mapping',()=>raw.map(song=>songMaterial(song))),mappedIds=raw.map(song=>providerId(song.id));
+      return{raw,metadata,ids:mappedIds};
+    },()=>mediaBatch(scope,ids,signal));
+    await current(scope,'acquire',signal,false);
+    return directorySongTracks(scope,detail.raw,detail.metadata,detail.ids,streams);
   }
   function directorySongTracks(scope:MobileNeteaseScope,raw:MobileRecord[],metadata:MobileJsonValue[],ids:string[],streams:DirectoryMedia[]):MobileTrack[]{
     return providerSync('mapping',()=>raw.map((song,index)=>{
@@ -576,9 +580,9 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     await current(scope,'acquire',signal,false);
     return directorySongTracks(scope,detail.raw,detail.metadata,detail.ids,streams)[0]!;
   }
-  async function mapTwo<T,R>(items: readonly T[], action: (value:T)=>Promise<R>): Promise<R[]> {
+  async function mapBounded<T,R>(items: readonly T[], concurrency: number, action: (value:T)=>Promise<R>): Promise<R[]> {
     const output = new Array<R>(items.length); let at=0;
-    await Promise.all(Array.from({length:Math.min(2,items.length)},async()=>{while(at<items.length){const index=at++;output[index]=await action(items[index]!);}}));return output;
+    await Promise.all(Array.from({length:Math.min(concurrency,items.length)},async()=>{while(at<items.length){const index=at++;output[index]=await action(items[index]!);}}));return output;
   }
   async function trackId(scope: MobileNeteaseScope, publicId: string, signal: AbortSignal): Promise<TrackEntry> {
     const rawId=originalId('nt',publicId);
@@ -712,7 +716,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     }return busy();
   }
   async function pageTracks(scope:MobileNeteaseScope,ids:string[],signal:AbortSignal,albumId?:string):Promise<MobileTrack[]>{
-    const tracks=await directorySongs(scope,await songs(scope,ids,signal),signal);if(albumId&&tracks.some(track=>track.albumId!==albumId))return changed();return tracks;
+    const tracks=await directorySongsByIds(scope,ids,signal);if(albumId&&tracks.some(track=>track.albumId!==albumId))return changed();return tracks;
   }
   function page(input: {offset:number;limit:number},total:number): {start:number;end:number;next:number|null} {
     if(!mobileInteger(input.offset,0,total)||!mobileInteger(input.limit,1,100))return invalid();const end=Math.min(total,input.offset+input.limit);
@@ -828,7 +832,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
           const ids=providerSync('mapping',()=>{const feed=rows(kind==='chart'?upstream.list:upstream.result,kind==='chart'?100:RECOMMENDED_CANDIDATES),values=feed.map(v=>id(kind==='chart'?'nch':'np',v.id));if(new Set(values).size!==values.length)return changed();return values;});
           // 本批推荐固定最多10候选；超量拒绝，完整资格化后供容量10单页或更小容量严格分页。
           const rejected:{first?:MobileRecord}={};
-          const qualified=kind==='playlist'?(await mapTwo(ids,publicId=>recommendedCollection(scope,publicId,signal,
+          const qualified=kind==='playlist'?(await mapBounded(ids,2,publicId=>recommendedCollection(scope,publicId,signal,
             body=>{if(publicId===ids[0])rejected.first=body;})))
             .filter((value):value is CollectionState=>value!==null):null;
           if(qualified!==null&&ids.length>0&&qualified.length===0){
@@ -839,7 +843,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
           const revision='nr:'+digest('NETEASE_COLLECTION_FEED',qualified===null?[kind,ids]:[kind,RECOMMENDED_POLICY,RECOMMENDED_CANDIDATES,qualified.map(value=>value.collection)]);
           if(input.expectedRevision!==null&&input.expectedRevision!==revision)return changed();
           const p=page(input,qualified?.length??ids.length);nextOffset=p.next;
-          const selected=qualified===null?await mapTwo(ids.slice(p.start,p.end),publicId=>collectionState(scope,publicId,kind,signal)):qualified.slice(p.start,p.end);
+          const selected=qualified===null?await mapBounded(ids.slice(p.start,p.end),5,publicId=>collectionState(scope,publicId,kind,signal)):qualified.slice(p.start,p.end);
           body={accountDomain:scope.accountDomain,feedRevision:revision,items:selected.map(v=>v.collection),nextCursor:null};ctx=context(scope,revision,{limit:input.limit,pageOffset:input.offset});break;
         }
         case 'listNeteaseNewAlbums':{
@@ -851,7 +855,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
           const upstream=await api(scope,{operation:isDaily?'daily':'personal-fm'},signal);
           const raw=isDaily?(mobileRecord(upstream.data)?upstream.data.dailySongs:undefined):upstream.data;
           const ids=providerSync('mapping',()=>{const list=rows(raw,100),values=list.map(v=>providerId(v.id));if(new Set(values).size!==values.length)return changed();return values;});
-          const items=await directorySongs(scope,await songs(scope,ids,signal),signal);
+          const items=await directorySongsByIds(scope,ids,signal);
           if(isDaily){const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(clock()));
             const part=(name:string)=>parts.find(p=>p.type===name)?.value??busy(),date=`${part('year')}-${part('month')}-${part('day')}`;
             const revision='nr:'+digest('NETEASE_DAILY',[scope.accountDomain,date,items]);body={source:'netease',recommendationDate:date,timeZone:'Asia/Shanghai',feedRevision:revision,items};ctx=context(scope,revision);}
