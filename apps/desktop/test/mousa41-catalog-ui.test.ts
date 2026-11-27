@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { LocalAlbumSummary, LocalArtistSummary, Page, TrackSummary } from '@music-bridge/contracts'
 import { groupCatalogArtists, localArtistItem, neteaseArtistItem, roonCatalogItem, type CatalogItem, type CatalogPage } from '../src/renderer/src/composables/catalog/catalog-presentation.js'
-import { createLocalArtistArtworkLoader, pickRepresentativeLocalAlbums } from '../src/renderer/src/composables/catalog/local-artist-artwork.js'
+import {
+  createLocalArtistArtworkLoader,
+  extractArtistLookupCandidates,
+  isUsablePortraitUrl,
+  pickRepresentativeLocalAlbums,
+} from '../src/renderer/src/composables/catalog/local-artist-artwork.js'
 import { useCatalogExperience, type CatalogDataPort } from '../src/renderer/src/composables/catalog/useCatalogExperience.js'
 import { readCatalogPlaybackPrefix, readCatalogRoonPlaybackPrefix } from '../src/renderer/src/composables/catalog/catalog-playback-selection.js'
 import { sidebarSearchKeyAction } from '../src/renderer/src/components/sidebar/sidebar-search-model.js'
@@ -180,7 +185,13 @@ test('4.1 Roon搜索后页保持原epoch，换代拒绝组队', async () => {
   await assert.rejects(readCatalogRoonPlaybackPrefix(async window => ({ ...await load(window), sourceEpoch: window.offset ? 'epoch-b' : 'epoch-a' }), 'selected'), /上下文已变化/u)
 })
 
-test('4.1 本地艺术家代表封面：优先可用专辑并回退参与合辑，支持LRU缓存、离屏跳过与瞬态重试', async () => {
+test('4.1 本地艺术家头像：优先Roon真实头像→网易云真实头像→自有专辑封面，零专辑不贴合辑图且过滤占位图与乱码', async () => {
+  assert.deepEqual(extractArtistLookupCandidates('???&???'), [])
+  assert.deepEqual(extractArtistLookupCandidates('[捌零音乐WWW.PT80.COM]陈绮贞'), ['陈绮贞', '[捌零音乐WWW.PT80.COM]陈绮贞'])
+  assert.deepEqual(extractArtistLookupCandidates('A-Lin (黃麗玲)'), ['A-Lin (黃麗玲)', 'A-Lin', '黃麗玲'])
+  assert.equal(isUsablePortraitUrl('https://p1.music.126.net/6y-UleORITEDbvrOLV0Q8A==/5639395138885805.jpg'), false)
+  assert.equal(isUsablePortraitUrl('https://p2.music.126.net/real-portrait/123456.jpg'), true)
+
   const rootId = '22222222-2222-4222-8222-222222222222'
   const mkAlbum = (id: string, artworkAvailable: boolean, artworkState: 'available' | 'missing' | 'unknown'): LocalAlbumSummary => ({
     id, kind: 'source-directory', rootId, editionId: null, title: id, artists: ['合成艺人'], year: null, versionLabel: null,
@@ -191,62 +202,105 @@ test('4.1 本地艺术家代表封面：优先可用专辑并回退参与合辑�
   const readyAlbum = mkAlbum('alb-ready', true, 'available')
   assert.deepEqual(pickRepresentativeLocalAlbums([missingAlbum, unknownAlbum, readyAlbum]).map(a => a.id), ['alb-ready', 'alb-unknown'])
 
-  const albumQueries: Array<{ artistId: string; relation: string }> = []
-  const artworkQueries: string[] = []
-  let failTransient = false
+  const memStore = new Map<string, string>()
+  const storage = {
+    getItem: (k: string) => memStore.get(k) ?? null,
+    setItem: (k: string, v: string) => { memStore.set(k, v) },
+    removeItem: (k: string) => { memStore.delete(k) },
+  }
+  const roonRef = 'musicbridge-v2-image-11111111-1111-4111-8111-111111111111'
+  const roonMissingRef = 'musicbridge-v2-image-22222222-2222-4222-8222-222222222222'
+  const neteaseRealUrl = 'https://p2.music.126.net/real-portrait/alin.jpg'
+  const neteaseBlankUrl = 'https://p1.music.126.net/6y-UleORITEDbvrOLV0Q8A==/5639395138885805.jpg'
+
+  let roonListCalls = 0, neteaseCalls = 0, albumCalls = 0, releasedProbes = 0, neteaseAuthFail = false
   const hold = gate<void>()
-  const artistOwn: LocalArtistSummary = { id: `local-artist:${'1'.repeat(64)}`, name: '自有专辑艺人', source: 'local', albumCount: 2, trackCount: 5 }
-  const artistAppears: LocalArtistSummary = { id: `local-artist:${'2'.repeat(64)}`, name: '合辑参与艺人', source: 'local', albumCount: 0, trackCount: 3 }
-  const artistTransient: LocalArtistSummary = { id: `local-artist:${'3'.repeat(64)}`, name: '瞬态重试艺人', source: 'local', albumCount: 1, trackCount: 1 }
-  const artistDropped: LocalArtistSummary = { id: `local-artist:${'4'.repeat(64)}`, name: '离屏跳过艺人', source: 'local', albumCount: 1, trackCount: 1 }
+  const artistRoon: LocalArtistSummary = { id: `local-artist:${'1'.repeat(64)}`, name: '张学友', source: 'local', albumCount: 10, trackCount: 50 }
+  const artistNetease: LocalArtistSummary = { id: `local-artist:${'2'.repeat(64)}`, name: 'A-Lin (黃麗玲)', source: 'local', albumCount: 5, trackCount: 30 }
+  const artistOwnAlbumFallback: LocalArtistSummary = { id: `local-artist:${'3'.repeat(64)}`, name: '冷门自有专辑艺人', source: 'local', albumCount: 1, trackCount: 5 }
+  const artistZeroAlbum: LocalArtistSummary = { id: `local-artist:${'4'.repeat(64)}`, name: '合辑路人艺人', source: 'local', albumCount: 0, trackCount: 1 }
+  const artistDropped: LocalArtistSummary = { id: `local-artist:${'5'.repeat(64)}`, name: '离屏跳过艺人', source: 'local', albumCount: 1, trackCount: 1 }
 
   const loader = createLocalArtistArtworkLoader({
     maxConcurrency: 1,
+    storage,
     port: () => ({
+      async listRoonArtists(p) {
+        roonListCalls++
+        if (roonListCalls === 1) await hold.promise
+        return {
+          ...p, total: 2, hasMore: false, sourceEpoch: 'ep1',
+          items: [
+            { reference: 'musicbridge-v2-entity-11111111-1111-4111-8111-111111111111', kind: 'artist', title: '张学友', artworkReference: roonRef },
+            { reference: 'musicbridge-v2-entity-22222222-2222-4222-8222-222222222222', kind: 'artist', title: 'A-Lin', artworkReference: roonMissingRef },
+          ],
+        }
+      },
+      async acquireRoonArtwork(reference) {
+        if (reference === roonMissingRef) throw new Error('[ROON_IMAGE_UNAVAILABLE] 无图')
+        return { url: 'blob:roon-portrait', release() { releasedProbes++ }, invalidate() {} }
+      },
+      async searchNeteaseArtists(query, p) {
+        neteaseCalls++
+        if (neteaseAuthFail) throw new Error('[AUTH_REQUIRED] 需要登录')
+        if (query === 'A-Lin') {
+          return {
+            ...p, total: 2, hasMore: false,
+            items: [
+              { id: '10', name: 'A-Lin', artworkUrl: neteaseBlankUrl },
+              { id: '11', name: 'A-Lin', artworkUrl: neteaseRealUrl },
+            ],
+          }
+        }
+        return { ...p, total: 0, hasMore: false, items: [] }
+      },
       async listArtistAlbums(q) {
-        albumQueries.push({ artistId: q.artistId, relation: q.relation })
-        if (q.artistId === artistOwn.id && q.relation === 'albums') {
-          await hold.promise
+        albumCalls++
+        if (q.artistId === artistOwnAlbumFallback.id && q.relation === 'albums') {
           return { ...q, revision: 'r1', total: 2, hasMore: false, items: [missingAlbum, readyAlbum] }
-        }
-        if (q.artistId === artistAppears.id && q.relation === 'appearsOn') {
-          return { ...q, revision: 'r1', total: 1, hasMore: false, items: [readyAlbum] }
-        }
-        if (q.artistId === artistTransient.id && q.relation === 'albums') {
-          return { ...q, revision: 'r1', total: 1, hasMore: false, items: [readyAlbum] }
         }
         return { ...q, revision: 'r1', total: 0, hasMore: false, items: [] }
       },
       async getLocalAlbumArtwork(req) {
-        artworkQueries.push(req.albumKey)
-        if (failTransient) return { ...req, image: null, status: 'source-unavailable' }
         const grid = { mime: 'image/jpeg' as const, bytes: 12, sha256: 'a'.repeat(64), width: 256, height: 256, dataUrl: `data:image/jpeg;base64,${req.albumKey}` }
         return { ...req, image: { original: { mime: 'image/jpeg', bytes: 12, sha256: 'a'.repeat(64), width: 256, height: 256 }, display: grid }, grid, status: 'ready' }
       },
     }),
   })
 
-  // 并发为 1：第一个任务占位，第二个离屏取消任务应在队列中直接丢弃而不触发任何 IPC。
+  // 1) Roon 命中真实头像 + 离屏取消任务不消费 IPC
   let droppedVisible = true
-  const ownFlight = loader.load(artistOwn, () => true)
+  const roonFlight = loader.load(artistRoon, () => true)
   const droppedFlight = loader.load(artistDropped, () => droppedVisible)
   droppedVisible = false
   hold.resolve()
-  assert.equal(await ownFlight, 'data:image/jpeg;base64,alb-ready')
+  assert.deepEqual(await roonFlight, { kind: 'roon', reference: roonRef })
   assert.equal(await droppedFlight, undefined)
-  assert.equal(albumQueries.some(q => q.artistId === artistDropped.id), false, '离屏排队项不应触发 IPC')
-  assert.equal(loader.peek(artistOwn), 'data:image/jpeg;base64,alb-ready')
+  assert.equal(releasedProbes, 1, '探测租约应立即归还由组件接管')
+  assert.equal(albumCalls, 0, 'Roon 命中头像时不应回退读本地专辑')
 
-  // albumCount=0 的艺人直接走 appearsOn，不浪费 albums 查询。
-  assert.equal(await loader.load(artistAppears, () => true), 'data:image/jpeg;base64,alb-ready')
-  assert.deepEqual(albumQueries.filter(q => q.artistId === artistAppears.id).map(q => q.relation), ['appearsOn'])
+  // 2) Roon 无图时自动回退网易云，跳过网易云灰色剪影占位图，命中真实头像并持久化
+  assert.deepEqual(await loader.load(artistNetease, () => true), { kind: 'url', url: neteaseRealUrl })
+  assert.equal(albumCalls, 0)
+  // 重建 loader 实例，应直接从 localStorage 同步命中持久化头像（0 网络请求）
+  const secondLoader = createLocalArtistArtworkLoader({ storage, port: () => { throw new Error('命中持久化不应调用网络') } })
+  assert.deepEqual(secondLoader.peek(artistNetease), { kind: 'url', url: neteaseRealUrl })
 
-  // 瞬态 source-unavailable 不写入负缓存，恢复后可成功读取；clear() 清空缓存。
-  failTransient = true
-  assert.equal(await loader.load(artistTransient, () => true), undefined)
-  assert.equal(loader.peek(artistTransient), undefined)
-  failTransient = false
-  assert.equal(await loader.load(artistTransient, () => true), 'data:image/jpeg;base64,alb-ready')
-  loader.clear()
-  assert.equal(loader.peek(artistOwn), undefined)
+  // 3) Roon 与网易云均无头像：有自有专辑则回退自有专辑封面；零自有专辑返回 none（不贴合辑封面）
+  assert.deepEqual(await loader.load(artistOwnAlbumFallback, () => true), { kind: 'url', url: 'data:image/jpeg;base64,alb-ready' })
+  const albumCallsBeforeZero = albumCalls
+  assert.deepEqual(await loader.load(artistZeroAlbum, () => true), { kind: 'none' })
+  assert.equal(albumCalls, albumCallsBeforeZero, '零自有专辑艺人不应读取合辑封面冒充头像')
+
+  // 4) 网易云 AUTH_REQUIRED 后暂停调用，clear('netease') 后恢复
+  loader.clear('all')
+  neteaseAuthFail = true
+  const authBefore = neteaseCalls
+  await loader.load({ id: `local-artist:${'6'.repeat(64)}`, name: '测试艺人甲', source: 'local', albumCount: 0, trackCount: 1 }, () => true)
+  await loader.load({ id: `local-artist:${'7'.repeat(64)}`, name: '测试艺人乙', source: 'local', albumCount: 0, trackCount: 1 }, () => true)
+  assert.equal(neteaseCalls, authBefore + 1, 'AUTH_REQUIRED 后应暂停网易云查询避免刷接口')
+  neteaseAuthFail = false
+  loader.clear('netease')
+  await loader.load({ id: `local-artist:${'8'.repeat(64)}`, name: '测试艺人丙', source: 'local', albumCount: 0, trackCount: 1 }, () => true)
+  assert.equal(neteaseCalls, authBefore + 2, '登录后 clear(netease) 应恢复网易云头像查询')
 })

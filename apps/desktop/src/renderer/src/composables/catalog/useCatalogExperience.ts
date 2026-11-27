@@ -328,8 +328,9 @@ export function useCatalogExperience(port: CatalogDataPort) {
     waiters.cancel(undefined, source)
     sourceEpoch[source]++
     for (const kind of catalogKinds) { Object.assign(searchSections[source][kind], emptyCatalogSection(), { error: query.value ? '来源已变化，请重新读取。' : '' }); Object.assign(previewSections[source][kind], emptyCatalogSection()) }
+    clearSharedLocalArtistArtworkCache(source)
     if (source === 'netease') previewKeywords.value = []
-    if (source === 'local') { clearSharedLocalArtistArtworkCache(); previewPreparationExpired.value = false; Object.assign(previewPreparing, { artists: false, albums: false, tracks: false }); artistGeneration++; Object.assign(library, emptyCatalogSection()); if (detail.value?.item.source === 'local') closeDetail() }
+    if (source === 'local') { previewPreparationExpired.value = false; Object.assign(previewPreparing, { artists: false, albums: false, tracks: false }); artistGeneration++; Object.assign(library, emptyCatalogSection()); if (detail.value?.item.source === 'local') closeDetail() }
     else if (detail.value?.item.source === source) closeDetail()
   }
   function stopArtists(): void { waiters.cancel('library'); artistGeneration++; library.loading = false; library.preparing = false }
