@@ -2,6 +2,7 @@ import { Worker, type WorkerOptions } from 'node:worker_threads';
 import { AsyncResource } from 'node:async_hooks';
 import { lstatSync } from 'node:fs';
 import { LocalAlbumReadError } from './grouping.js';
+import { MobileServiceError } from '../../mobile/types.js';
 import type { LocalAlbumSqlMobileQuery, LocalAlbumSqlScope } from './sql-types.js';
 import { isMobileStructurePage, type MobileStructurePage } from './mobile-structure.js';
 import { isArtistIndexCandidatePage, type ArtistIndexCandidatePage } from './artist-index-candidates.js';
@@ -191,7 +192,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
         rolledBack: false, auditPhase: 0, terminal: false, poll: undefined, done, assertCurrent };
       active = job;
       const currentJob = job;
-      currentJob.poll = setInterval(() => { try { assertCurrent(); } catch { currentJob.failure ??= changed(); Atomics.store(currentJob.cancellation, 0, 1); } }, 25);
+      currentJob.poll = setInterval(() => { try { assertCurrent(); } catch (error) { currentJob.failure ??= (error instanceof MobileServiceError || error instanceof LocalAlbumReadError) ? error : changed(); Atomics.store(currentJob.cancellation, 0, 1); } }, 25);
       try {
         const current = ensureActor();
         if (current.exited || mobileSqlFileIdentity(options.databaseFile) !== current.fileIdentity) throw fail();

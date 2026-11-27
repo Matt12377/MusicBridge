@@ -204,6 +204,7 @@ async function fixture(t: TestContext) {
         const context = { datasetId: domain.datasetId, epoch }
         let result: unknown
         if (command === 'scanReadAcquire') result = admission.acquire(context)
+        else if (command === 'scanReadBudget') result = admission.budget(context)
         else if (command === 'scanReadWatchRevocation') result = await admission.watchRevocation(context, (payload as { permitId: string }).permitId)
         else if (command === 'scanReadRelease') result = admission.release(context, (payload as { permitId: string }).permitId)
         else throw new Error('此自有夹具不提供 Roon/Provider 投影。')

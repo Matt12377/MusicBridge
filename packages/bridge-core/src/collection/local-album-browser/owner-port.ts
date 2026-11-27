@@ -9,6 +9,7 @@ import { Buffer } from 'node:buffer'
 import * as dto from '@music-bridge/contracts'
 import type { CollectionRepository } from '../repository.js'
 import { isLocalAlbumPrivateRelative, LocalAlbumReadError } from './grouping.js'
+import { MobileServiceError } from '../../mobile/types.js'
 import type { LocalAlbumArtworkReadContext, LocalAlbumArtworkReadResult, LocalAlbumGroup, LocalAlbumInspectRequest, LocalAlbumIssue, LocalAlbumNameEnhancementFact } from './types.js'
 import type { LocalAlbumArtworkInventory, LocalAlbumInventoryRead, LocalAlbumSqlArtworkObservation, LocalAlbumSqlMobileQuery, LocalAlbumSqlPort, LocalAlbumSqlScope, LocalAlbumLyricsInventory, LocalAlbumLibraryOrganization } from './sql-types.js'
 import { MAX_LOCAL_ALBUM_ARTWORK_OBSERVATIONS } from './artwork-observation-store.js'
@@ -189,6 +190,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
   }
   async function protect<T>(action: () => Promise<T>): Promise<T> {
     try { return await action() } catch (error) {
+      if (error instanceof MobileServiceError) throw error
       localAlbumReject(error, error instanceof LocalAlbumReadError ? error.code : 'UNAVAILABLE')
       if (error instanceof LocalAlbumReadError) throw error
       return unavailable()
@@ -203,8 +205,11 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       return { ...page, revision: current.revision }
     })
   }
-  function captureMobileScope(signal?: AbortSignal) {
-    const assertSignal = () => { if (signal?.aborted) changed() }
+  function captureMobileScope(signal?: AbortSignal, deadlineAtMs?: number) {
+    const assertSignal = () => {
+      if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000)
+      if (signal?.aborted) changed()
+    }
     const captured = withInventoryRead(() => {
       assertSignal()
       const current = scope(false)
@@ -240,9 +245,9 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       }
     }
   }
-  async function readMobileStructure(request: LocalAlbumSqlMobileQuery): Promise<MobileProjectionPage> {
+  async function readMobileStructure(request: LocalAlbumSqlMobileQuery, readOptions?: { signal?: AbortSignal; deadlineAtMs?: number }): Promise<MobileProjectionPage> {
     if (!mobileSql) return unavailable()
-    const captured = captureMobileScope()
+    const captured = captureMobileScope(readOptions?.signal, readOptions?.deadlineAtMs)
     const { assertCapturedFrame, assertCaptured } = captured
     const page = await mobileSql.read(request, captured.current, assertCaptured)
     // await只跨纯候选与原Owner水位；库存作者始终在新的同步frame中读取。
@@ -303,7 +308,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       return result
     }) } : {}),
     ...(mobileSql ? { prepare: () => protect(prepareMobileStructure),
-      structure: (request: LocalAlbumSqlMobileQuery) => protect(() => readMobileStructure(request)), closeStructure: () => mobileSql.close() } : {}),
+      structure: (request: LocalAlbumSqlMobileQuery, readOptions?: { signal?: AbortSignal; deadlineAtMs?: number }) => protect(() => readMobileStructure(request, readOptions)), closeStructure: () => mobileSql.close() } : {}),
     ...(indexSql ? { indexRead: (request: LocalAlbumSqlMobileQuery, signal?: AbortSignal) => protect(() => readArtistIndex(request, signal)),
       closeIndex: () => indexSql.close() } : {}),
     refresh: (): Promise<void> => protect(refresh),

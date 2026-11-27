@@ -472,8 +472,14 @@ export function createMobileLocalAlbumProjection(options: {
     if (request.expectedRevision !== null && request.expectedRevision !== start) return changed();
     const readPage = async (filter: LocalAlbumSqlMobileQuery): Promise<MobileProjectionPage> => {
       checkDeadline();
-      try { const page = await structure(filter); checkDeadline(); return guarded(() => page); }
-      catch (error) { return guarded(() => { throw error; }); }
+      try {
+        const page = await structure(filter, request.deadlineAtMs !== undefined ? { deadlineAtMs: request.deadlineAtMs } : undefined);
+        checkDeadline();
+        return guarded(() => page);
+      } catch (error) {
+        if (error instanceof MobileServiceError) throw error;
+        return guarded(() => { throw error; });
+      }
     };
     const one = async (filter: LocalAlbumSqlMobileQuery): Promise<{ row: MobileProjectionRow; revision: string }> => {
       const page = await readPage({ ...filter, offset: 0, limit: 2 });
@@ -551,24 +557,31 @@ export function createMobileLocalAlbumProjection(options: {
           };
           const output = new Array<MobileTrack>(parts.length);
           const concurrency = Math.min(16, parts.length);
-          let next = 0, firstError: unknown = null, hasError = false;
-          // 并发上限 16，任一项出错后仍等待全部已派发文件句柄安全关闭再统一抛出。
+          let next = 0, filled = 0, firstError: unknown = null, hasError = false;
+          // 并发上限 16，任一项（含截止时间过期）出错后仍等待全部已派发文件句柄安全关闭再统一抛出，杜绝稀疏空位页。
           const workers = Array.from({ length: concurrency }, async () => {
             while (!hasError && next < parts.length) {
-              checkDeadline();
               const index = next++;
               try {
+                checkDeadline();
                 await waitForPlayback();
                 checkDeadline();
                 output[index] = await resolveTrackPartsAsync(parts[index]!);
+                filled += 1;
               } catch (error) {
                 if (!hasError) { hasError = true; firstError = error; }
                 return;
               }
             }
           });
-          await Promise.allSettled(workers);
+          const settled = await Promise.allSettled(workers);
+          for (const entry of settled) {
+            if (entry.status === 'rejected' && !hasError) { hasError = true; firstError = entry.reason; }
+          }
           if (hasError) throw firstError;
+          if (filled !== parts.length || output.some(item => item === undefined)) {
+            throw new MobileServiceError(503, 'BUSY', true, 1000);
+          }
           items = output;
         } else {
           items = guarded(() => parts.map(part => {

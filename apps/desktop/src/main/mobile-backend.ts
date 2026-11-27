@@ -167,6 +167,8 @@ export function createMobileBackend(options: {
       try {
       mobileCapabilitySync('main.current', () => { current(); if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY'); });
       const { operation, request } = input;
+      const catalogDeadlineAtMs = Date.now() + 10_000;
+      const catalogReadBudget = { deadlineAtMs: catalogDeadlineAtMs, signal: input.signal };
       let principal: MobilePrincipal | null = null, body: unknown = null, status = 200, neteasePlayback = false;
       let providerTrackBeforeSend: (()=>Promise<void>) | undefined;
       let providerAlbumBeforeSend: (()=>Promise<void>) | undefined;
@@ -184,14 +186,14 @@ export function createMobileBackend(options: {
         case 'getCapabilities':
           neteasePlayback = playback?.enabled && contentPort ? await observeMobileOwnerLoadTrace('main', 'main.initial-qualification', () => mobileCapabilityAsync('main.initial-qualification', () => contentPort.neteasePlaybackQualified(principal!, input.signal))) : false;
           body = playback?.enabled ? { ...capabilities, localPlayback: true, neteasePlayback, qualityProfiles: ['auto', 'lossless'] } : capabilities; break;
-        case 'listAlbums': body = await catalog.listAlbums(request.query as MobileSearchQuery, principal!); break;
+        case 'listAlbums': body = await catalog.listAlbums(request.query as MobileSearchQuery, principal!, catalogReadBudget); break;
         case 'getAlbum': {
           const albumId = request.pathParameters.albumId!;
           if (albumId.startsWith('na:')) {
             if (!contentPort) throw new MobileServiceError(404, 'RESOURCE_REVOKED');
             const selected = await contentPort.album(principal!, albumId, input.signal);
             body = selected.album; providerAlbumBeforeSend = selected.beforeSend;
-          } else body = await catalog.getAlbum(albumId, principal!);
+          } else body = await catalog.getAlbum(albumId, principal!, catalogReadBudget);
           break;
         }
         case 'listTracks': {
@@ -203,8 +205,8 @@ export function createMobileBackend(options: {
               items: selected.page.items.map(track => track.availability === 'available' ? { ...track, availability: 'unavailable' as const } : track) };
             providerAlbumBeforeSend = selected.beforeSend;
           } else body = await (options.privateProviderDiagnostics === true
-          ? mobileContentDiagnosticAsync('main.catalog.tracks.read', () => catalog.listTracks(request.query as MobileSearchQuery, principal!))
-          : catalog.listTracks(request.query as MobileSearchQuery, principal!));
+          ? mobileContentDiagnosticAsync('main.catalog.tracks.read', () => catalog.listTracks(request.query as MobileSearchQuery, principal!, catalogReadBudget))
+          : catalog.listTracks(request.query as MobileSearchQuery, principal!, catalogReadBudget));
           break;
         }
         case 'getTrack': {
@@ -216,7 +218,7 @@ export function createMobileBackend(options: {
             const selected=await contentPort.track(principal!,trackId,input.signal);providerTrackBeforeSend=selected.beforeSend;
             // 详情可显示真实音频；正式播放后端未激活时仍不授予可播资格。
             body=selected.track.availability==='available'&&playback?.enabled!==true?{...selected.track,availability:'unavailable'}:selected.track;
-          }else body=await catalog.getTrack(trackId,principal!);
+          }else body=await catalog.getTrack(trackId,principal!,catalogReadBudget);
           break;
         }
         case 'getArtwork': {
@@ -268,16 +270,18 @@ export function createMobileBackend(options: {
           if (await contentPort.neteasePlaybackQualified(principal!, input.signal) !== neteasePlayback) throw new MobileServiceError(409, 'SOURCE_CHANGED');
         }));
         if (operation === 'listAlbums' && body && typeof body === 'object' && 'libraryRevision' in body) {
+          if (input.signal.aborted || Date.now() >= catalogDeadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
           await owner({ kind: 'catalog', datasetId: options.datasetId, request: { operation: 'listAlbums', serverId: options.serverId,
             offset: 0, limit: 1, q: '', albumId: null, itemId: null, expectedRevision: String(body.libraryRevision),
+            deadlineAtMs: catalogDeadlineAtMs,
             ...(playback?.enabled === true ? { catalogPlaybackEnabled: true } : {}) } });
         }
         if (operation === 'listTracks' && !providerAlbumBeforeSend) {
-          if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY', true, 1000);
-          // 外部文件变化可能不改数据库修订，重核原查询同一页的实际可用性。
+          if (input.signal.aborted || Date.now() >= catalogDeadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+          // 外部文件变化可能不改数据库修订，沿用同一请求剩余预算重核原查询同一页的实际可用性。
           const latest = await (options.privateProviderDiagnostics === true
-            ? mobileContentDiagnosticAsync('main.catalog.tracks.beforeSend', () => catalog.listTracks(request.query as MobileSearchQuery, principal!))
-            : catalog.listTracks(request.query as MobileSearchQuery, principal!));
+            ? mobileContentDiagnosticAsync('main.catalog.tracks.beforeSend', () => catalog.listTracks(request.query as MobileSearchQuery, principal!, catalogReadBudget))
+            : catalog.listTracks(request.query as MobileSearchQuery, principal!, catalogReadBudget));
           const previous = body as typeof latest;
           if (!same({ items: latest.items, libraryRevision: latest.libraryRevision, hasNext: latest.nextCursor !== null },
             { items: previous.items, libraryRevision: previous.libraryRevision, hasNext: previous.nextCursor !== null })) throw new MobileServiceError(409, 'SOURCE_CHANGED');
@@ -285,7 +289,8 @@ export function createMobileBackend(options: {
         if(providerTrackBeforeSend)await providerTrackBeforeSend();
         if(providerAlbumBeforeSend)await providerAlbumBeforeSend();
         if (operation === 'getAlbum'&&!providerAlbumBeforeSend || operation === 'getTrack'&&!providerTrackBeforeSend) {
-          const latest = operation === 'getAlbum' ? await catalog.getAlbum(request.pathParameters.albumId!, principal!) : await catalog.getTrack(request.pathParameters.trackId!, principal!);
+          if (input.signal.aborted || Date.now() >= catalogDeadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+          const latest = operation === 'getAlbum' ? await catalog.getAlbum(request.pathParameters.albumId!, principal!, catalogReadBudget) : await catalog.getTrack(request.pathParameters.trackId!, principal!, catalogReadBudget);
           if (!same(latest, body)) throw new MobileServiceError(409, 'SOURCE_CHANGED');
         }
         // 已持久确认的同 key/body 只核原回执；撤销或后续轮换不能晚发旧 token。

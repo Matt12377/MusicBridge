@@ -138,35 +138,46 @@ export function createMobileCatalogService(options: {
     return { operation, serverId: p.serverId, deviceId: p.deviceId, datasetId: p.datasetId, accountDomain: p.accountDomain,
       deviceEpoch: p.deviceEpoch, generation: p.generation, source: 'local', sort: 'OWNER_LOCAL_ORDER_V1', filter, albumId, limit: query.limit ?? 50 };
   }
-  async function page(operation: 'listAlbums' | 'listTracks', query: MobileSearchQuery, rawPrincipal: MobilePrincipal): Promise<MobileAlbumPage | MobileTrackPage> {
+  async function page(operation: 'listAlbums' | 'listTracks', query: MobileSearchQuery, rawPrincipal: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }): Promise<MobileAlbumPage | MobileTrackPage> {
+    const checkBudget = (): void => {
+      if (readOptions?.signal?.aborted) throw new MobileServiceError(503, 'BUSY', true, 1000);
+      if (readOptions?.deadlineAtMs !== undefined && Date.now() >= readOptions.deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+    };
     const privateTracks = options.privateDiagnostics === true && operation === 'listTracks';
     const assertCurrent = () => privateTracks ? mobileContentDiagnosticAsync('main.catalog.tracks.auth', () => current(rawPrincipal)) : current(rawPrincipal);
-    const p = principal(rawPrincipal); await assertCurrent();
+    const p = principal(rawPrincipal); checkBudget(); await assertCurrent(); checkBudget();
     const selection = search(query, operation), scope = queryScope(selection, operation, p);
     const previous = selection.cursor === undefined ? null
       : (selection.cursor.startsWith('mc1.') ? legacyCursor : cursor).open(selection.cursor, scope);
     const request: MobileOwnerCatalogRequest = { operation, serverId: options.serverId, offset: previous?.offset ?? 0, limit: scope.limit,
-      q: (selection.q ?? '').trim(), albumId: scope.albumId, itemId: null, expectedRevision: previous?.libraryRevision ?? null };
+      q: (selection.q ?? '').trim(), albumId: scope.albumId, itemId: null, expectedRevision: previous?.libraryRevision ?? null,
+      ...(readOptions?.deadlineAtMs !== undefined ? { deadlineAtMs: readOptions.deadlineAtMs } : {}) };
     const raw = await (privateTracks ? mobileContentDiagnosticAsync('main.catalog.tracks.owner', () => options.port.read(request)) : options.port.read(request));
+    checkBudget();
     const value = privateTracks ? mobileContentDiagnosticSync('main.catalog.tracks.snapshot', () => snapshot(raw, request)) : snapshot(raw, request);
-    await assertCurrent();
+    await assertCurrent(); checkBudget();
     if (previous !== null && previous.ownerEpoch !== value.ownerEpoch) return fail(409, 'SOURCE_CHANGED');
     const nextOffset = value.offset + value.items.length;
     if (!mobileInteger(nextOffset)) return fail(503, 'CONTENT_LIMIT_EXCEEDED');
     const nextCursor = nextOffset < value.total ? cursor.issue({ ...scope, ownerEpoch: value.ownerEpoch, libraryRevision: value.libraryRevision, offset: nextOffset }) : null;
     const reply = { items: value.items, nextCursor, libraryRevision: value.libraryRevision };
     if (mobileUtf8Bytes(mobileCanonicalJson(reply as unknown as Parameters<typeof mobileCanonicalJson>[0])) > MOBILE_API_RESPONSE_MAX_BYTES) return fail(503, 'CONTENT_LIMIT_EXCEEDED');
-    await assertCurrent();
+    await assertCurrent(); checkBudget();
     return reply as MobileAlbumPage | MobileTrackPage;
   }
-  async function detail(operation: 'getAlbum' | 'getTrack', id: string, rawPrincipal: MobilePrincipal): Promise<MobileAlbum | MobileTrack> {
-    principal(rawPrincipal); await current(rawPrincipal);
+  async function detail(operation: 'getAlbum' | 'getTrack', id: string, rawPrincipal: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }): Promise<MobileAlbum | MobileTrack> {
+    const checkBudget = (): void => {
+      if (readOptions?.signal?.aborted) throw new MobileServiceError(503, 'BUSY', true, 1000);
+      if (readOptions?.deadlineAtMs !== undefined && Date.now() >= readOptions.deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+    };
+    principal(rawPrincipal); checkBudget(); await current(rawPrincipal); checkBudget();
     if (!isMobileId(id)) return fail(400, 'INVALID_REQUEST');
-    const request: MobileOwnerCatalogRequest = { operation, serverId: options.serverId, offset: 0, limit: 1, q: '', albumId: null, itemId: id, expectedRevision: null };
-    const value = snapshot(await options.port.read(request), request); await current(rawPrincipal);
+    const request: MobileOwnerCatalogRequest = { operation, serverId: options.serverId, offset: 0, limit: 1, q: '', albumId: null, itemId: id, expectedRevision: null,
+      ...(readOptions?.deadlineAtMs !== undefined ? { deadlineAtMs: readOptions.deadlineAtMs } : {}) };
+    const value = snapshot(await options.port.read(request), request); checkBudget(); await current(rawPrincipal); checkBudget();
     if (value.total === 0) return fail(404, 'SOURCE_CHANGED');
     if (value.total !== 1 || value.items.length !== 1) return fail(409, 'SOURCE_CHANGED');
-    const item = value.items[0]!; await current(rawPrincipal); return item;
+    const item = value.items[0]!; await current(rawPrincipal); checkBudget(); return item;
   }
   async function selected(query: MobileCatalogSelectedQuery, rawPrincipal: MobilePrincipal, signal?: AbortSignal): Promise<Array<MobileAlbum | MobileTrack>> {
     const check = (): void => { if (signal?.aborted) return fail(503, 'BUSY'); };
@@ -190,10 +201,10 @@ export function createMobileCatalogService(options: {
   }
   return {
     selected,
-    listAlbums: (query: MobileSearchQuery, p: MobilePrincipal) => page('listAlbums', query, p) as Promise<MobileAlbumPage>,
-    getAlbum: (id: string, p: MobilePrincipal) => detail('getAlbum', id, p) as Promise<MobileAlbum>,
-    listTracks: (query: MobileSearchQuery, p: MobilePrincipal) => page('listTracks', query, p) as Promise<MobileTrackPage>,
-    getTrack: (id: string, p: MobilePrincipal) => detail('getTrack', id, p) as Promise<MobileTrack>,
+    listAlbums: (query: MobileSearchQuery, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => page('listAlbums', query, p, readOptions) as Promise<MobileAlbumPage>,
+    getAlbum: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => detail('getAlbum', id, p, readOptions) as Promise<MobileAlbum>,
+    listTracks: (query: MobileSearchQuery, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => page('listTracks', query, p, readOptions) as Promise<MobileTrackPage>,
+    getTrack: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => detail('getTrack', id, p, readOptions) as Promise<MobileTrack>,
     async artwork(id: string, rawPrincipal: MobilePrincipal): Promise<MobileOwnerArtworkSnapshot> {
       principal(rawPrincipal); await current(rawPrincipal);
       if (!isMobileId(id)) return fail(400, 'INVALID_REQUEST');

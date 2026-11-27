@@ -44,7 +44,7 @@ export const MOBILE_HTTPS_LIMITS = Object.freeze({
   headerBytes: 16 * 1024, headers: 64, urlBytes: 4096,
   bodyMs: 5000, headersMs: 10_000, requestMs: 15_000,
   handshakeMs: 10_000, startMs: 5000, closeMs: 1000,
-  responseWriteMs: 5000, connections: 32, concurrentRequests: 16, concurrentArtworkRequests: 8,
+  responseWriteMs: 5000, connections: 32, concurrentRequests: 16, concurrentArtworkRequests: 8, concurrentPlaybackControlRequests: 16,
 })
 
 export interface MobileHttpsServerOptions {
@@ -260,7 +260,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
     })
   } catch { throw new MobileHttpsServerError('INVALID_TLS_IDENTITY') }
   const hosts = new Set(requestedHosts), sockets = new Set<Duplex>(), active = new Set<AbortController>()
-  const controls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>()
+  const controls = new Set<AbortController>(), playbackControls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>()
   const handlers = new Set<Promise<void>>(), mediaCleanup = new Set<Promise<void>>()
   const socketGate = createMobileHttpSocketGate()
   let closed = false, listeningPort = 0, startFlight: Promise<MobileHttpsListening> | undefined, closeFlight: Promise<void> | undefined
@@ -470,13 +470,16 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
         }
         const isMedia = operation === 'getMediaAsset' || operation === 'headMediaAsset'
         const isArtwork = operation === 'getArtwork'
+        const isPlaybackControl = (MOBILE002_OPERATIONS as readonly string[]).includes(operation) && !isMedia
         const ranges = headers.filter(([name]) => name.toLowerCase() === 'range')
         const boundedRead = operation === 'getMediaAsset' && request.method === 'GET' && ranges.length === 1
           && !headers.some(([name]) => name.toLowerCase() === 'if-range') && boundedMobileMediaReadRange(ranges[0]![1])
         const processAcceptedRequest = async () => {
-        // 封面请求独立占用 artwork 通道，避免刷封面时挤占控制、认证与主动目录的 16 个槽位导致 429 BUSY。
-        const lane = isMedia ? media : isArtwork ? artwork : controls
-        const laneLimit = isArtwork ? MOBILE_HTTPS_LIMITS.concurrentArtworkRequests : MOBILE_HTTPS_LIMITS.concurrentRequests
+        // 封面与播放控制各自独立占用通道，避免刷封面或目录分页重试挤占切歌/建资源槽位导致 429 BUSY。
+        const lane = isMedia ? media : isArtwork ? artwork : isPlaybackControl ? playbackControls : controls
+        const laneLimit = isArtwork ? MOBILE_HTTPS_LIMITS.concurrentArtworkRequests
+          : isPlaybackControl ? MOBILE_HTTPS_LIMITS.concurrentPlaybackControlRequests
+          : MOBILE_HTTPS_LIMITS.concurrentRequests
         if (lane.size >= laneLimit) throw serviceFailure(429, isMedia ? 'RESOURCE_BUSY' : 'BUSY')
         lane.add(controller)
         socketTurn=socketGate.enter(request.socket,controller.signal)
@@ -595,7 +598,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           aborted: controller.signal.aborted, headersSent: response.headersSent, writableFinished: response.writableFinished,
         }))
         clearTimeout(deadline); active.delete(controller)
-        controls.delete(controller); media.delete(controller); artwork.delete(controller)
+        controls.delete(controller); playbackControls.delete(controller); media.delete(controller); artwork.delete(controller)
         request.removeListener('aborted', cancel); response.removeListener('close', peerClose)
         options.preparationProbe?.finish(capabilityContext, { failed: rangeFailed, finished: response.writableFinished,
           httpStatus: response.headersSent ? response.statusCode : null })

@@ -626,6 +626,10 @@ export class CoreSupervisor {
       (input.kind === 'catalog' || input.kind === 'catalog-selected') && input.request.deadlineAtMs === undefined
         ? ({ ...input, request: { ...input.request, deadlineAtMs: Date.now() + LIBRARY_REQUEST_TIMEOUT_MS } } as MobileOwnerPrivateRequest)
         : input
+    const rpcTimeoutMs =
+      (effectiveInput.kind === 'catalog' || effectiveInput.kind === 'catalog-selected') && effectiveInput.request.deadlineAtMs !== undefined
+        ? Math.max(1, Math.min(LIBRARY_REQUEST_TIMEOUT_MS, effectiveInput.request.deadlineAtMs - Date.now()))
+        : LIBRARY_REQUEST_TIMEOUT_MS
     const original: MobileCorePrivateCall = { type: 'mobile-main-request', id: callId, request: effectiveInput, ...(trace ? { ownerLoadTrace: trace.ordinal } : {}), ...(catalogTrace ? { catalogTrace } : {}) }
     const wire = encodeMobileSealedCoreRequest(original)
     const call: MobileCorePrivateCall = { ...original, request: structuredClone(effectiveInput) }
@@ -634,7 +638,7 @@ export class CoreSupervisor {
       return catalogTraceAsync('main.owner-await', async () => {
         const result = await new Promise<MobileOwnerPrivateResult>((resolve, reject) => {
       // 仅媒体纯读保留同一个原RPC；HTTP资格由唯一Range总闸终止，物理32槽等原回包。
-      const timer = mediaBudget ? undefined : setTimeout(() => { note('main.timeout', 'timeout'); this.mobilePending.delete(call.id); reject(new MobileAuthPersistenceError('unknown')) }, LIBRARY_REQUEST_TIMEOUT_MS)
+      const timer = mediaBudget ? undefined : setTimeout(() => { note('main.timeout', 'timeout'); this.mobilePending.delete(call.id); reject(new MobileAuthPersistenceError('unknown')) }, rpcTimeoutMs)
       this.mobilePending.set(call.id, { call, timer, reject, resolve, ...(trace ? { trace } : {}),
         ...(mediaBudget ? { mediaRead: { budget: mediaBudget, port, generation } } : {}) })
       let postAttempted = false
