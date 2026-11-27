@@ -243,6 +243,40 @@ test('启动Compact纯状态：新作者绑定完整摘要，零成员保留且�
   assert.ok(captureLocalAlbumStartupState(f.db))
 })
 
+test('启动Compact纯状态：含membership投影的候选可被无artworkInventory读者复用，反向严格回退重建', t => {
+  const first = track(1, '已有封面/01.flac', undefined, { embedded: true }), second = track(2, '待核封面/01.flac')
+  const f = fixture(t, { tracks: [first, second] })
+  let projectedCalls = 0
+  const projectedInventory = {
+    revision: () => 'inventory-projected-1',
+    read: () => 'unknown' as const,
+    readPersisted: () => null,
+    readPersistedProjected: () => { projectedCalls++; return 'available' as const },
+  }
+  const ownerOriginal = f.reader({ artworkInventory: projectedInventory }).queryAlbums(query())
+  const ownerState = deserialize(serialize(captureLocalAlbumStartupState(f.db)))
+  assert.ok(ownerState)
+  assert.equal(restoreLocalAlbumStartupState(f.db, ownerState), true)
+  let builds = 0
+  observeSqlExecutions615(t, f.db, execution => { if (execution.phase === 'before' && !execution.step && execution.sql.includes('mb_album_compact_groups')) builds++ })
+  const indexReader = f.reader()
+  const indexAlbums = indexReader.queryAlbums(query())
+  const indexMobile = indexReader.queryMobile({ kind: 'groups', offset: 0, limit: 20, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.equal(builds, 0, '无 artworkInventory 的 artist-index 读者应直接复用 Owner 的 Compact 启动候选')
+  assert.equal(indexAlbums.total, ownerOriginal.total)
+  assert.equal(indexMobile.total, ownerOriginal.total)
+  assert.equal(indexAlbums.items.find(album => album.representativeTrackId === second.summary.track.id)!.artworkState, 'unknown')
+
+  // 反向：无 membership_digest 的纯候选不可被需要 readPersistedProjected 的读者复用
+  const plainState = deserialize(serialize(captureLocalAlbumStartupState(f.db)))
+  assert.ok(plainState)
+  assert.equal(restoreLocalAlbumStartupState(f.db, plainState), true)
+  const rebuilt = f.reader({ artworkInventory: projectedInventory }).queryAlbums(query())
+  assert.equal(builds, 1, '缺少 membership_digest 的候选必须回退全库重建，不能丢失持久封面投影')
+  assert.equal(rebuilt.total, ownerOriginal.total)
+  assert.ok(projectedCalls > 0)
+})
+
 for (const mode of ['根状态', '来源修订', '名称修订', '组织与数据集', '歌词修订'] as const) test(`启动Compact失配：${mode}变化回到原完整分组`, t => {
   const f = fixture(t, { tracks: [track(1, '待核目录/01.flac')] }), stateBefore = f.reader().queryAlbums(query())
   const state = captureLocalAlbumStartupState(f.db); assert.ok(state)

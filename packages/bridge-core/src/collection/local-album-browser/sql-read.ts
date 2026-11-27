@@ -529,11 +529,13 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   const packed = `json_object('id',t.id,'asset_id',t.asset_id,'data',t.data,'asset_record_id',a.id,'root_id',a.root_id,'source_root_id',a.source_root_id,'relative',a.relative,'sha256',a.sha256,'asset_data',a.data,${fields.flatMap(field => [`'raw_${field}',m.raw_${field}`, `'effective_${field}',m.effective_${field}`]).join(',')})`
   const factColumns = `t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,${fields.flatMap(field => [`m.raw_${field}`, `m.effective_${field}`]).join(',')}`
   const representativePacked = packed.replaceAll('t.', 'representative_track.').replaceAll('a.', 'representative_asset.').replaceAll('m.', 'representative_metadata.')
-  const membershipSql = scope.artworkInventory?.readPersistedProjected ? `CASE WHEN i.edition_id IS NULL AND m.representative_track_id IS NOT NULL THEN
+  const hasMembership = Boolean(scope.artworkInventory?.readPersistedProjected)
+  const membershipExpression = `CASE WHEN i.edition_id IS NULL AND m.representative_track_id IS NOT NULL THEN
     (SELECT mb_album_membership(${representativePacked},i.root_id) FROM local_catalog_tracks representative_track
       JOIN local_catalog_assets representative_asset ON representative_asset.id=representative_track.asset_id
       JOIN source_metadata representative_metadata ON representative_metadata.id=representative_track.id
-      WHERE representative_track.id=m.representative_track_id) ELSE NULL END` : 'NULL'
+      WHERE representative_track.id=m.representative_track_id) ELSE NULL END`
+  const membershipSql = hasMembership ? membershipExpression : 'NULL'
   const selection = hasTable('local_artwork_selections') ? `LEFT JOIN local_artwork_selections art ON art.edition_id=l.edition_id AND json_extract(art.data,'$.candidate') IS NOT NULL` : `LEFT JOIN (SELECT NULL edition_id,NULL data) art ON 0`
   const selectedRevision = `CASE WHEN art.data IS NOT NULL THEN json_array(l.edition_id,json_extract(art.data,'$.revision')) ELSE NULL END`
   // 复用同一次SQL已由原codec核过的相同位置；未覆盖或SQL NULL仍走原resolver。
@@ -596,7 +598,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   const eventDirectory = (root:string,directory:string):string => organized
     ? `CASE WHEN mb_album_organization(${root})='album' THEN '' WHEN mb_album_organization(${root})='artist' THEN coalesce((SELECT b.directory FROM organization_boundaries b WHERE b.root_id=${root} AND b.physical_directory=${directory}),mb_album_event_boundary(${root},${directory})) ELSE ${directory} END`
     : directory
-  const factsSql = `${projection},
+  const buildFactsSql = (membership: string): string => `${projection},
     source_metadata AS MATERIALIZED(SELECT c.id,${fields.flatMap(field => [`c.raw_${field}`, `c.effective_${field}`]).join(',')} FROM candidates c WHERE mb_album_root(c.root_id)=1
       AND (@root IS NULL OR c.root_id=@root) AND ${directoryGuard('c.relative')}),
     ${sourceRowsSql},
@@ -645,10 +647,11 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       i.directory='' AND coalesce(m.track_count,0)>0 AND coalesce(mb_album_organization(i.root_id),'')<>'album' loose_audio,coalesce(m.track_named_audio,0) track_named_audio,
       CASE WHEN mb_album_online(i.root_id)=1 THEN coalesce(m.lyrics_presence,0) ELSE 0 END lyrics_presence,
       mb_album_online(i.root_id)=1 AND coalesce(m.track_count,0)>0 AND m.lyrics_presence=1 missing_lyrics,
-      m.representative_track_id,${membershipSql} membership_digest,
+      m.representative_track_id,${membership} membership_digest,
       mb_album_digest(CASE WHEN mb_album_organization_revision(i.root_id) IS NULL THEN json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision) ELSE json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision,mb_album_organization_revision(i.root_id)) END) revision,
       mb_album_root_label(i.root_id) source_label,mb_album_online(i.root_id) online FROM identities i LEFT JOIN local_catalog_editions ed ON ed.id=i.edition_id LEFT JOIN member_summary m ON m.album_key=i.album_key LEFT JOIN event_summary e ON e.album_key=i.album_key)
   `
+  const factsSql = buildFactsSql(membershipSql)
   const artworkOverlay = (base: string, where = '1'): string => `artwork_observations AS(SELECT json_extract(value,'$.albumKey') album_key,json_extract(value,'$.rootId') root_id,json_extract(value,'$.state') state FROM json_each(@artwork)),
     artwork_states AS MATERIALIZED(SELECT b.*,coalesce(mb_album_artwork_state(b.album_key,b.root_id,b.edition_id,b.representative_track_id,b.membership_digest),o.state) current_artwork_state FROM ${base} b
       LEFT JOIN artwork_observations o ON o.album_key=b.album_key AND o.root_id=b.root_id AND b.online=1 WHERE ${where}),
@@ -679,13 +682,15 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return hash(organizationFacts.length?[...original,organizationFacts]:original)
   }
   const initialScope = scopeFingerprint()
-  let startupPlan: string | undefined
+  let startupPlan: string | undefined, startupMembershipPlan: string | undefined
   // 不含连接水位、函数身份或封面库存；根在线状态和歌词仍属于结构，必须精确匹配。
-  function compactStartupScope(): string {
+  function compactStartupScope(withMembership = hasMembership): string {
     const lyricsRevision = scope.lyricsInventory?.revision() ?? null
     if (lyricsRevision !== null && !opaque(lyricsRevision)) return unavailable()
-    startupPlan ??= hash([COMPACT_STARTUP_IMPLEMENTATION, structureOnly, compactGroupSql()])
-    return hash([startupPlan, scope.revision, scope.roots, names, organizationFacts,
+    const plan = withMembership
+      ? (startupMembershipPlan ??= hash([COMPACT_STARTUP_IMPLEMENTATION, structureOnly, compactGroupSql(true)]))
+      : (startupPlan ??= hash([COMPACT_STARTUP_IMPLEMENTATION, structureOnly, compactGroupSql(false)]))
+    return hash([plan, scope.revision, scope.roots, names, organizationFacts,
       source.projectionSql, source.sourceRaw ?? null, !!source.sourceLookup, lyricsRevision])
   }
   let lastStructureBarrier = '', lastScanBase = ''
@@ -989,9 +994,10 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return previous.rootId === selectedRoot || previous.rootId === null && previous.snapshot !== null ? previous : undefined
   }
   function cachedCompact(rootId: string | null): CompactSnapshot | null { return compactEntry(rootId)?.snapshot ?? null }
-  function compactGroupSql(): string {
+  function compactGroupSql(includeMembership = hasMembership): string {
     const index = ['id', 'asset_record_id', 'relation_id'].map(column => `'${column}',p.${column}`).join(',')
-    return `${factsSql}, compact_choices AS MATERIALIZED(SELECT root_id,album_key,min(directory) physical_min,max(directory) physical_max,
+    const baseFacts = includeMembership === hasMembership ? factsSql : buildFactsSql(includeMembership ? membershipExpression : 'NULL')
+    return `${baseFacts}, compact_choices AS MATERIALIZED(SELECT root_id,album_key,min(directory) physical_min,max(directory) physical_max,
       coalesce(min(sequence) FILTER(WHERE has_artwork=1),min(sequence)) selected_sequence FROM members GROUP BY root_id,album_key)
       SELECT json_object(${compactGroupColumns.map(column => `'${column}',g.${column}`).join(',')},
         'physical_directory',CASE WHEN g.edition_id IS NULL AND c.physical_min=c.physical_max THEN c.physical_min ELSE NULL END,
@@ -1006,9 +1012,13 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     compactStartupCandidates.delete(db)
     let matched = false
     try {
+      // 无 readPersistedProjected 的读者（如 artist-index worker）不消费 membership_digest，可安全复用 Owner 带 membership_digest 的纯候选；
+      // 反向（无 membership_digest -> 需要 readPersistedProjected）仍严格拒绝，避免丢失持久封面投影。
+      const scopeMatched = candidate.state.scope === compactStartupScope()
+        || (!hasMembership && candidate.state.scope === compactStartupScope(true))
       if (operationCompact || compactSnapshots.has(db) || !operationStartupPoint
         || !currentCompactStartupPoint(db, candidate.point, operationStartupPoint)
-        || candidate.state.structureOnly !== structureOnly || candidate.state.scope !== compactStartupScope()
+        || candidate.state.structureOnly !== structureOnly || !scopeMatched
         || candidate.state.rootId !== null && !roots.has(candidate.state.rootId)) return
       for (const [key, payload] of candidate.snapshot.groups) {
         assertReadActive()
