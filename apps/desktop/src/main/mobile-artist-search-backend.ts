@@ -274,12 +274,18 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     const value = coreArtist(captured<ArtistCatalogArtist>(raw));
     if (value.source !== 'local') return fail(503, 'BUSY');
     // 代表专辑只贡献原有封面引用；不由人物名字生成另一套封面或音乐身份。
-    if (value.albumCount > 0) {
+    const relations: Array<'albums' | 'appearsOn'> = value.albumCount > 0
+      ? (value.trackCount > 0 ? ['albums', 'appearsOn'] : ['albums'])
+      : (value.trackCount > 0 ? ['appearsOn'] : []);
+    for (const relation of relations) {
       try {
-        const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation: 'albums', offset: 0, limit: 1 }));
-        if (albums.items[0]) {
-          const representative = await album(albums.items[0], principal, signal);
-          if (representative.artworkId !== undefined) value.artworkId = representative.artworkId;
+        const albums = captured<LocalPage<LocalAlbumSummary>>(await options.artists.listArtistAlbums({ artistId: value.id, relation, offset: 0, limit: 6 }));
+        const candidate = albums.items.find(item => item.artworkState !== 'missing' && (item.artworkAvailable || item.artworkState === 'available'))
+          ?? albums.items.find(item => item.artworkState !== 'missing')
+          ?? albums.items[0];
+        if (candidate) {
+          const representative = await album(candidate, principal, signal);
+          if (representative.artworkId !== undefined) { value.artworkId = representative.artworkId; break; }
         }
       } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
     }

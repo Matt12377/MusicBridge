@@ -341,18 +341,24 @@ test('4.1 跨IPC错误码精确映射为409/404/可重试503，不误降级为�
   }
 });
 
-test('4.1 本地艺人列表跳过零专辑艺人的代表专辑查询，有专辑艺人仍返回代表封面', async t => {
+test('4.1 本地艺人列表优先可用自有专辑封面，零自有专辑回退参与合辑，空曲目艺人跳过查询', async t => {
   const f = fixture(t);
-  const ZERO_ALBUM_ARTIST = `local-artist:${'d'.repeat(64)}`;
-  const albumQueries: string[] = [];
+  const APPEARS_ONLY_ARTIST = `local-artist:${'d'.repeat(64)}`;
+  const EMPTY_ARTIST = `local-artist:${'e'.repeat(64)}`;
+  const MISSING_ALBUM = `directory-${'c'.repeat(64)}`;
+  const albumQueries: Array<{ artistId: string; relation: string }> = [];
+  const missingSummary: LocalAlbumSummary = { id: MISSING_ALBUM, kind: 'source-directory', rootId: ROOT, editionId: null,
+    title: 'Missing Cover Album', artists: ['合成人物'], year: null, versionLabel: null, trackCount: 1,
+    representativeTrackId: IDS[0]!, revision: '1', artworkAvailable: false, artworkState: 'missing', statuses: [] };
   const summary: LocalAlbumSummary = { id: ALBUM, kind: 'source-directory', rootId: ROOT, editionId: null,
     title: 'Music Album', artists: ['合成人物'], year: null, versionLabel: null, trackCount: IDS.length,
-    representativeTrackId: IDS[0]!, revision: '1', artworkAvailable: true, statuses: [] };
+    representativeTrackId: IDS[0]!, revision: '1', artworkAvailable: true, artworkState: 'available', statuses: [] };
   const album: MobileAlbum = { id: ALBUM_ID, title: 'Music Album', artists: ['合成人物'], source: 'local', editionLabel: '',
     trackCount: IDS.length, artworkId: ARTWORK };
   const artistsList: ArtistCatalogArtist[] = [
-    { id: ARTIST, name: '合成人物', source: 'local', albumCount: 1, trackCount: 3, linkState: 'unlinked' },
-    { id: ZERO_ALBUM_ARTIST, name: '单曲艺人', source: 'local', albumCount: 0, trackCount: 2, linkState: 'unlinked' },
+    { id: ARTIST, name: '合成人物', source: 'local', albumCount: 2, trackCount: 3, linkState: 'unlinked' },
+    { id: APPEARS_ONLY_ARTIST, name: '单曲艺人', source: 'local', albumCount: 0, trackCount: 2, linkState: 'unlinked' },
+    { id: EMPTY_ARTIST, name: '空艺人', source: 'local', albumCount: 0, trackCount: 0, linkState: 'unlinked' },
   ];
   const localBackend = createMobileArtistSearchBackend({
     auth: {
@@ -366,7 +372,12 @@ test('4.1 本地艺人列表跳过零专辑艺人的代表专辑查询，有专�
     artists: {
       async listArtists(q) { return { ...q, ...page(artistsList, q.offset, q.limit, 'r1') }; },
       async getArtist() { throw new Error('unused'); },
-      async listArtistAlbums(q) { albumQueries.push(q.artistId); return { ...q, ...page(q.artistId === ARTIST ? [summary] : [], q.offset, q.limit, 'r1') }; },
+      async listArtistAlbums(q) {
+        albumQueries.push({ artistId: q.artistId, relation: q.relation });
+        const items = q.artistId === ARTIST && q.relation === 'albums' ? [missingSummary, summary]
+          : q.artistId === APPEARS_ONLY_ARTIST && q.relation === 'appearsOn' ? [summary] : [];
+        return { ...q, ...page(items, q.offset, q.limit, 'r1') };
+      },
       async listArtistTracks() { throw new Error('unused'); },
       async search() { throw new Error('unused'); },
       async suggest() { return { keywords: [] }; },
@@ -382,9 +393,14 @@ test('4.1 本地艺人列表跳过零专辑艺人的代表专辑查询，有专�
   const reply = await localBackend.dispatch(f.input('/mobile/v1/library/artists?limit=20'));
   assert.equal(reply.status, 200);
   const body = JSON.parse(new TextDecoder().decode(reply.body)) as MobileArtistPage;
-  assert.equal(body.items.length, 2);
+  assert.equal(body.items.length, 3);
   assert.equal(body.items[0]!.artworkId, ARTWORK);
-  assert.equal(body.items[1]!.id, ZERO_ALBUM_ARTIST);
-  assert.equal(body.items[1]!.artworkId, undefined);
-  assert.deepEqual(albumQueries, [ARTIST], 'albumCount=0 的艺人不应触发额外的 listArtistAlbums 查询');
+  assert.equal(body.items[1]!.id, APPEARS_ONLY_ARTIST);
+  assert.equal(body.items[1]!.artworkId, ARTWORK);
+  assert.equal(body.items[2]!.id, EMPTY_ARTIST);
+  assert.equal(body.items[2]!.artworkId, undefined);
+  assert.deepEqual(albumQueries, [
+    { artistId: ARTIST, relation: 'albums' },
+    { artistId: APPEARS_ONLY_ARTIST, relation: 'appearsOn' },
+  ], '零自有专辑艺人应直接查 appearsOn 而不浪费 albums 查询，空艺人零查询');
 });

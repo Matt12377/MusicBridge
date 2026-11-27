@@ -3,6 +3,7 @@ import type { LocalArtistSummary, LocalSearchPlayContext } from '@music-bridge/c
 import type { SidebarSearchSuggestion } from '../../components/sidebar/sidebar-search-model.js'
 import { readPublicIpcErrorCode } from '../../roonLibraryMessages.js'
 import { catalogPreparationMessage, createCatalogPreparationWaiters } from './catalog-preparation-wait.js'
+import { clearSharedLocalArtistArtworkCache } from './local-artist-artwork.js'
 import { catalogKinds, catalogSources, groupCatalogArtists, interleaveCatalogItems, localArtistItem, mergeCatalogPage,
   type CatalogCategory, type CatalogItem, type CatalogKind, type CatalogPage, type CatalogSource } from './catalog-presentation.js'
 
@@ -328,7 +329,7 @@ export function useCatalogExperience(port: CatalogDataPort) {
     sourceEpoch[source]++
     for (const kind of catalogKinds) { Object.assign(searchSections[source][kind], emptyCatalogSection(), { error: query.value ? '来源已变化，请重新读取。' : '' }); Object.assign(previewSections[source][kind], emptyCatalogSection()) }
     if (source === 'netease') previewKeywords.value = []
-    if (source === 'local') { previewPreparationExpired.value = false; Object.assign(previewPreparing, { artists: false, albums: false, tracks: false }); artistGeneration++; Object.assign(library, emptyCatalogSection()); if (detail.value?.item.source === 'local') closeDetail() }
+    if (source === 'local') { clearSharedLocalArtistArtworkCache(); previewPreparationExpired.value = false; Object.assign(previewPreparing, { artists: false, albums: false, tracks: false }); artistGeneration++; Object.assign(library, emptyCatalogSection()); if (detail.value?.item.source === 'local') closeDetail() }
     else if (detail.value?.item.source === source) closeDetail()
   }
   function stopArtists(): void { waiters.cancel('library'); artistGeneration++; library.loading = false; library.preparing = false }
@@ -354,7 +355,7 @@ export function useCatalogExperience(port: CatalogDataPort) {
     }
     resumeSearch()
   }
-  function dispose(): void { disposed = true; generation++; previewGeneration++; detailGeneration++; artistGeneration++; matchGeneration++; waiters.dispose() }
+  function dispose(): void { disposed = true; generation++; previewGeneration++; detailGeneration++; artistGeneration++; matchGeneration++; waiters.dispose(); clearSharedLocalArtistArtworkCache() }
   return { query, draft, category, sourceFilter, artistSource, searchSections, selectedSources, artistCards, albumItems, trackItems, library, artistQuery, libraryCards,
     detail, suggestions, previewPending, previewMessage, previewKeywords, bindingOpen, matches, matchQuery, matchesLoading, matchesPreparing, matchError, bindingBusy, bindingError, preparationMessage: catalogPreparationMessage,
     search, readSearch, preview, invalidatePreview, previewItem, localPlaybackContext, loadArtists, stopArtists, activateWorkspace, suspendWorkspace, resumeSearch, selectSource, captureReturnLocation, closeDetail, openDetail, readDetailSection, openBinding, closeBinding, loadMatches, bind, refreshProfile, invalidateSource, dispose }
