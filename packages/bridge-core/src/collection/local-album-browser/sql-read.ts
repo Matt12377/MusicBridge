@@ -812,8 +812,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     } catch (error) {
       let failure = error, retain = false
       const rejectedClaim = error instanceof LocalAlbumReadError && artworkClaimMismatches.delete(error)
-      if (rejectedClaim && operationBarrier) {
-        // 请求修订不匹配本身不是信任证明；拒绝路径也必须重新通过真实完整末屏障。
+      const rejectedInput = error instanceof LocalAlbumReadError && error.code === 'INVALID_REQUEST'
+      if ((rejectedClaim || rejectedInput) && operationBarrier) {
+        // 请求修订不匹配或输入参数拒绝本身不是信任证明；拒绝路径也必须重新通过真实完整末屏障。
         try {
           if (readBarrier() === operationBarrier) {
             assertReadActive()
@@ -824,7 +825,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           } else failureCode = 'READ_BARRIER_CHANGED'
         } catch (barrierError) { failure = barrierError; failureCode = 'READ_BARRIER_FAILED' }
       }
-      if (retain) logLibraryOperation('cache', 'albums.read-cache', 'hit', { code: 'ARTWORK_CLAIM_STALE' })
+      if (retain) logLibraryOperation('cache', 'albums.read-cache', 'hit', { code: rejectedInput ? 'INVALID_REQUEST_RETAINED' : 'ARTWORK_CLAIM_STALE' })
       else {
         clearQueryPages(failureCode)
         derivedSnapshots.delete(db); compactSnapshots.delete(db); cueSnapshots.delete(db); currentReaders.delete(db)

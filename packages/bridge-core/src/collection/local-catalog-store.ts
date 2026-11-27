@@ -2972,7 +2972,7 @@ export function createLocalCatalogStore(access: Access) {
       });
     },
     privateAlbumBrowserMobileStructure(request: import('./local-album-browser/sql-types.js').LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope) {
-      return access.read(db => {
+      return readWithLocalAlbumSqlErrors(access.read, db => {
         // 原完整核验与作者都属于本连接；不接受外来 WeakMap 句柄或库存作者。
         return mobileStructureReader(db, scope).queryMobile(request)
       })

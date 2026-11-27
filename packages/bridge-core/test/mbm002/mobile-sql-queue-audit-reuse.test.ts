@@ -199,3 +199,19 @@ test('队列证明捕获后才发生外部提交：当次拒绝并撤销SAB，�
   assert.equal(f.audits(), 2, '旧job的撤销SAB必须强制同Actor重新全审，不能留下复用资格。');
   assert.equal(f.workers(), 1, '不得靠替换Actor绕过旧job撤销验证。');
 });
+
+test('旧/未知 rootId 触发 INVALID_REQUEST 时保留同水位只读审计与 Compact，不触发全库重审风暴', { timeout: 20_000 }, async t => {
+  const f = await fixture(t), initial = await f.read();
+  assert.equal(f.audits(), 1);
+  await assert.rejects(
+    f.service.privateMobile.structure!({ ...query, rootId: randomUUID(), limit: 2 }),
+    error => error instanceof Error && Object.getOwnPropertyDescriptor(error, 'code')?.value === 'INVALID_REQUEST',
+  );
+  const after = await f.read();
+  assert.deepEqual(after, initial);
+  assert.equal(f.audits(), 1, '纯参数拒绝且物理水位未变时，不得丢弃已验证只读审计触发全库重审。');
+  assert.equal(f.workers(), 1);
+  const events = await f.closeLogs();
+  assert.deepEqual(events.map(event => event.code).sort(), ['CATALOG', 'SCAN'],
+    'INVALID_REQUEST 后不得重置 scopeComponents 触发重复水印重算。');
+});

@@ -140,23 +140,36 @@ function runJob(input: Input, databaseFile: string, fileIdentity: string): void 
     if (!same(snapshot, point()) || mobileSqlFileIdentity(databaseFile) !== fileIdentity) throw changed();
     assertCurrent(); succeeded = true;
   } catch (error) {
-    preparedScope = undefined;
     const sqliteErrCode = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'errcode')?.value : undefined;
     const isTransientSqliteLock = sqliteErrCode === 5 || sqliteErrCode === 6
       || error instanceof Error && /database is (?:locked|busy)/iu.test(error.message);
     if (error instanceof LocalAlbumReadError) code = error.code;
     else if (isTransientSqliteLock) code = 'UNAVAILABLE';
     else fatal = true;
+    if (code !== 'INVALID_REQUEST') preparedScope = undefined;
   } finally {
     try { if (transaction) { db!.exec('ROLLBACK'); transaction = false; rolledBack = true; stage('rollback'); } }
     catch { fatal = true; succeeded = false; }
+    let preserveInvalidRequest = false;
     try {
       if (db && snapshot && (!same(snapshot, point()) || mobileSqlFileIdentity(databaseFile) !== fileIdentity)) {
         invalidate(); succeeded = false; code = 'SNAPSHOT_CHANGED';
       }
       if (succeeded) assertCurrent();
-    } catch (error) { succeeded = false; if (error instanceof LocalAlbumReadError && error.code === 'SNAPSHOT_CHANGED') code = error.code; else fatal = true; }
-    if (!succeeded) { invalidate(); completedJob = undefined; }
+      else if (!fatal && rolledBack && code === 'INVALID_REQUEST' && snapshot && audited && same(audited, snapshot)) {
+        // 纯输入参数拒绝（如已移除旧 rootId）在回滚后重新确认物理水位、文件身份与未撤销 SAB，保留已验证只读审计与摘要。
+        assertCurrent();
+        preserveInvalidRequest = true;
+      }
+    } catch (error) {
+      succeeded = false; preserveInvalidRequest = false;
+      if (error instanceof LocalAlbumReadError && error.code === 'SNAPSHOT_CHANGED') code = error.code;
+      else fatal = true;
+    }
+    if (!succeeded) {
+      if (!preserveInvalidRequest) invalidate();
+      completedJob = undefined;
+    }
     else completedJob = { id: input.jobId, cancellation: jobCancellation! };
     active = undefined; jobCancellation = undefined;
   }

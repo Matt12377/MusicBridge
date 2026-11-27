@@ -617,6 +617,18 @@ test('createLocalAlbumMobileStructureSqlReader 注册为当前reader，store连�
   assert.equal(sqlExecutions.filter(sql => sql.includes('FROM json_each(@compactRows)') && sql.includes('SELECT count(*) total')).length, 0,
     '连续移动结构分页不得反复重建reader或重扫全库摘要排序')
 
+  // 无效/已移除 rootId 的 INVALID_REQUEST 在通过完整末屏障后不得淘汰 Compact 或有序索引。
+  assert.throws(
+    () => repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ rootId: id(99999), limit: 2 }), makeScope('rev-1')),
+    { code: 'INVALID_REQUEST' },
+  )
+  sqlExecutions.length = 0
+  const afterInvalid = repository.localCatalog.privateAlbumBrowserMobileStructure(mobile({ offset: 0, limit: 2 }), makeScope('rev-1'))
+  assert.deepEqual(afterInvalid.items.map(row => row.album.title), ['Album 1', 'Album 2'])
+  assert.equal(sqlExecutions.filter(sql => sql.includes('source_rows AS')).length, 0, 'INVALID_REQUEST 不得淘汰已验证 Compact')
+  assert.equal(sqlExecutions.filter(sql => sql.includes('FROM json_each(@compactRows)') && sql.includes('SELECT count(*) total')).length, 0,
+    'INVALID_REQUEST 不得淘汰已验证有序位置索引')
+
   // 真实元数据写入后必须失效缓存并返回新标题。
   repository.localCatalog.observeMetadata({ commandId: id(5400), trackId: trackIds[0]!, source: 'synthetic', parserVersion: 'reuse-v2',
     fields: { title: '曲目1', artist: '合成艺人', album: 'Album 0 Updated' } })
