@@ -413,7 +413,7 @@ export function createMobileLocalAlbumProjection(options: {
           temporaryMemberBytes = 0;
           const resolved = new Array<MobileTrack>(prepared.length);
           if (options.playbackAvailableAsync && enabled && prepared.length > 1) {
-            const AVAILABILITY_CONCURRENCY = 8;
+            const AVAILABILITY_CONCURRENCY = 16;
             let cursor = 0, firstError: unknown = null, hasError = false;
             await Promise.all(Array.from({ length: Math.min(AVAILABILITY_CONCURRENCY, prepared.length) }, async () => {
               while (cursor < prepared.length && !hasError) {
@@ -544,9 +544,9 @@ export function createMobileLocalAlbumProjection(options: {
             }
           };
           const output = new Array<MobileTrack>(parts.length);
-          const concurrency = Math.min(8, parts.length);
+          const concurrency = Math.min(16, parts.length);
           let next = 0, firstError: unknown = null, hasError = false;
-          // 并发上限 8，任一项出错后仍等待全部已派发文件句柄安全关闭再统一抛出。
+          // 并发上限 16，任一项出错后仍等待全部已派发文件句柄安全关闭再统一抛出。
           const workers = Array.from({ length: concurrency }, async () => {
             while (!hasError && next < parts.length) {
               const index = next++;

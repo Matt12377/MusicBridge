@@ -300,7 +300,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
         } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
       }
       return picks;
-    });
+    }, 12);
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
     for (const picks of candidatesByArtist) {
@@ -381,10 +381,10 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     const checked = captureMobileArtist(value);
     return checked.ok ? checked.value : fail(503, 'BUSY');
   }
-  async function mapBounded<T, U>(items: readonly T[], transform: (item: T) => Promise<U>): Promise<U[]> {
+  async function mapBounded<T, U>(items: readonly T[], transform: (item: T) => Promise<U>, concurrency = 4): Promise<U[]> {
     const output: U[] = new Array(items.length);
     let next = 0;
-    await Promise.all(Array.from({ length: Math.min(4, items.length) }, async () => {
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
       while (next < items.length) { const index = next++; output[index] = await transform(items[index]!); }
     }));
     return output;

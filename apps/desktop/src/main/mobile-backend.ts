@@ -47,6 +47,34 @@ export function createMobileBackend(options: {
   let responseOrigin = 'https://127.0.0.1';
   let playback: ReturnType<typeof createMobilePlaybackBackend> | undefined;
   const revocations = new Map<string, Set<Promise<void>>>();
+  const resizedArtworkCacheEnabled = options.environment === 'production';
+  const resizedArtworkCache = new Map<string, Uint8Array>();
+  let resizedArtworkCacheBytes = 0;
+  const MAX_RESIZED_ARTWORK_ENTRIES = 512;
+  const MAX_RESIZED_ARTWORK_BYTES = 32 * 1024 * 1024;
+  function getResizedArtwork(cacheKey: string): Uint8Array | undefined {
+    if (!resizedArtworkCacheEnabled) return undefined;
+    const hit = resizedArtworkCache.get(cacheKey);
+    if (!hit) return undefined;
+    resizedArtworkCache.delete(cacheKey);
+    resizedArtworkCache.set(cacheKey, hit);
+    return new Uint8Array(hit);
+  }
+  function putResizedArtwork(cacheKey: string, value: Uint8Array): void {
+    if (!resizedArtworkCacheEnabled || value.byteLength > MAX_RESIZED_ARTWORK_BYTES) return;
+    const prev = resizedArtworkCache.get(cacheKey);
+    if (prev) { resizedArtworkCache.delete(cacheKey); resizedArtworkCacheBytes -= prev.byteLength; }
+    while (resizedArtworkCache.size >= MAX_RESIZED_ARTWORK_ENTRIES || resizedArtworkCacheBytes + value.byteLength > MAX_RESIZED_ARTWORK_BYTES) {
+      const oldest = resizedArtworkCache.keys().next().value;
+      if (oldest === undefined) break;
+      const victim = resizedArtworkCache.get(oldest)!;
+      resizedArtworkCache.delete(oldest);
+      resizedArtworkCacheBytes -= victim.byteLength;
+    }
+    const stored = new Uint8Array(value);
+    resizedArtworkCache.set(cacheKey, stored);
+    resizedArtworkCacheBytes += stored.byteLength;
+  }
   const same = (a: unknown, b: unknown): boolean => mobileCanonicalJson(a as MobileJsonValue) === mobileCanonicalJson(b as MobileJsonValue);
   const current = (): void => { if (closed) throw new MobileServiceError(503, 'BUSY'); options.assertCurrent(); };
   const contentPort = (() => {
@@ -194,12 +222,18 @@ export function createMobileBackend(options: {
         case 'getArtwork': {
           if (request.pathParameters.artworkId!.startsWith('naw:')) {
             if (!contentPort) throw new MobileServiceError(404, 'RESOURCE_REVOKED');
-            const selected = await contentPort.artwork(principal!, request.pathParameters.artworkId!, input.signal);
+            const artworkId = request.pathParameters.artworkId!;
+            const selected = await contentPort.artwork(principal!, artworkId, input.signal);
             const size = Number(request.query.size ?? '256') as 96 | 256 | 512;
-            const bytes = options.resizeArtwork(selected.bytes, size, true);
-            if (!(bytes instanceof Uint8Array) || bytes.length < 4 || bytes.length > 1024 * 1024
-              || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9)
-              throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED');
+            const cacheKey = `naw|${artworkId}|${selected.revision}|${size}`;
+            let bytes = getResizedArtwork(cacheKey);
+            if (!bytes) {
+              bytes = options.resizeArtwork(selected.bytes, size, true);
+              if (!(bytes instanceof Uint8Array) || bytes.length < 4 || bytes.length > 1024 * 1024
+                || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9)
+                throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED');
+              putResizedArtwork(cacheKey, bytes);
+            }
             return { status: 200, headers: [['Content-Type', 'image/jpeg'], ['Content-Length', String(bytes.length)],
               ['Cache-Control', 'private, no-store']], body: new Uint8Array(bytes), beforeSend: async () => {
                 current(); input.signal.throwIfAborted(); await auth.assertCurrent(principal!);
@@ -207,8 +241,13 @@ export function createMobileBackend(options: {
               } };
           }
           const selected = await catalog.artwork(request.pathParameters.artworkId!, principal!), size = Number(request.query.size ?? '256') as 96 | 256 | 512;
-          const bytes = options.resizeArtwork(selected.bytes, size);
-          if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 2 * 1024 * 1024) throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED');
+          const localCacheKey = `local|${selected.artworkId}|${selected.libraryRevision}|${selected.selectionRevision}|${size}`;
+          let bytes = getResizedArtwork(localCacheKey);
+          if (!bytes) {
+            bytes = options.resizeArtwork(selected.bytes, size);
+            if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 2 * 1024 * 1024) throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED');
+            putResizedArtwork(localCacheKey, bytes);
+          }
           return { status: 200, headers: [['Content-Type', 'image/jpeg'], ['Content-Length', String(bytes.length)], ['Cache-Control', 'private, no-store']], body: new Uint8Array(bytes),
             beforeSend: async () => { current(); const latest = await catalog.artwork(selected.artworkId, principal!);
               if (latest.libraryRevision !== selected.libraryRevision || latest.selectionRevision !== selected.selectionRevision) throw new MobileServiceError(409, 'SOURCE_CHANGED');
@@ -318,6 +357,7 @@ export function createMobileBackend(options: {
     close(): Promise<void> {
       if (!closeFlight) {
         closed = true;
+        resizedArtworkCache.clear(); resizedArtworkCacheBytes = 0;
         closeFlight = (async () => {
           const failures: unknown[] = [];
           try { await artistSearchBackend?.close(); } catch (error) { failures.push(error); }

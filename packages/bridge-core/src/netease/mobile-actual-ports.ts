@@ -29,7 +29,7 @@ import { mobileNeteaseSongAlbum, mobileNeteaseAlbumRegistration, mobileNeteaseSo
 import { captureMobileCapabilityContext, mobileCapabilityReject, mobileCapabilitySync, type MobileCapabilityStage } from '../mobile/capability-trace.js';
 
 const REQUEST_MS = 10_000, CLOSE_MS = 10_000, ACCOUNT_MS = 10_000, TRACKS = 256, CACHE_MS = 30_000;
-const MAX_OPERATIONS = 16, MAX_COLLECTION_TRACKS = 10_000, MAX_FEED = 1000;
+const MAX_OPERATIONS = 64, MAX_COLLECTION_TRACKS = 10_000, MAX_FEED = 1000;
 const RECOMMENDED_CANDIDATES = 10, RECOMMENDED_POLICY = 'recommended-bounded-v1';
 const invalid = (): never => { throw new MobileServiceError(400, 'INVALID_REQUEST'); };
 const changed = (): never => { throw new MobileServiceError(409, 'SOURCE_CHANGED'); };
@@ -311,7 +311,8 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       reason === 'auth-expired' ? 'RESOURCE_REVOKED' : 'BUSY'));
   }
   const artwork = createMobileNeteaseArtwork({ key: Buffer.from(createHmac('sha256', key).update('NETEASE_ARTWORK').digest()),
-    serverId, datasetId, ownerEpoch, namespace, ...(options.artworkFetch ? { fetch: options.artworkFetch } : {}) });
+    serverId, datasetId, ownerEpoch, namespace,
+    ...(options.artworkFetch ? { fetch: options.artworkFetch } : { cache: { maxEntries: 512, maxBytes: 64 * 1024 * 1024, ttlMs: 15 * 60_000, maxConcurrent: 12, maxQueue: 64, now } }) });
   const clock = (): number => { const v = now(); return mobileInteger(v) ? v : busy(); };
   const ready = (): void => { if (closed || fatal) return busy(); };
   function loginMissing(): void {

@@ -56,7 +56,7 @@ import type {
   NeteaseRequestOptions,
   NeteaseMobileReadRequest, NeteaseMobileAccountSnapshot, NeteaseMobileRawSnapshot, NeteaseMobileAccountInvalidation,
 } from './types.js';
-import { mobileDataSnapshot } from '@music-bridge/contracts';
+import { mobileCanonicalJson, mobileDataSnapshot } from '@music-bridge/contracts';
 import {
   parseLoginStatusResponse,
   parseQrCheckResponse,
@@ -180,6 +180,8 @@ interface NeteaseClientOptions {
   snapshotReadTimeoutMs?: number;
   requestMaximumQueued?: number;
   requestTimeoutMs?: number;
+  /** 生产自动开启移动端只读响应短缓存与单飞去重；测试注入合成 api 时默认关闭。 */
+  mobileReadCache?: boolean;
 }
 
 function boundedCacheOption(value: number | undefined, maximum: number): number {
@@ -339,6 +341,9 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
   private readonly snapshotCacheTtlMs: number;
   private accountCache: { id: string; bornAt: number; expiresAt: number } | undefined;
   private latestAccountLoad: object | undefined;
+  private readonly mobileReadCacheEnabled: boolean;
+  private readonly mobileReadCache = new Map<string, { value: NeteaseMobileRawSnapshot; expiresAt: number }>();
+  private readonly mobileReadFlights = new Map<string, Promise<NeteaseMobileRawSnapshot>>();
 
   constructor(
     cookie: string | undefined,
@@ -411,6 +416,7 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     this.snapshotCacheTtlMs = boundedCacheOption(options.snapshotCacheTtlMs, SNAPSHOT_CACHE_TTL_MS);
     this.maximumPlaylistReadSubscribers = boundedCacheOption(options.snapshotReadMaximumSubscribers, 256);
     this.snapshotReads = new SnapshotReadFlights(boundedCacheOption(options.snapshotReadMaximumFlights, 32), boundedCacheOption(options.snapshotReadMaximumSubscribers, 256), boundedCacheOption(options.snapshotReadTimeoutMs, 10_000));
+    this.mobileReadCacheEnabled = options.mobileReadCache ?? (api === undefined);
   }
 
   get configured(): boolean {
@@ -547,15 +553,56 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
       default: throw this.libraryApiUnavailable();
     }
     assertNeteaseRequestCurrent(options,current);
+    const cacheTtlMs = this.mobileReadCacheEnabled ? mobileReadCacheTtlMs(request.operation) : 0;
+    const cacheKey = cacheTtlMs > 0 ? `${generation}:${mobileCanonicalJson(request as unknown as import('@music-bridge/contracts').MobileJsonValue)}` : null;
+    if (cacheKey !== null) {
+      const cached = this.mobileReadCache.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAt > this.now()) {
+          this.mobileReadCache.delete(cacheKey);
+          this.mobileReadCache.set(cacheKey, cached);
+          return cached.value;
+        }
+        this.mobileReadCache.delete(cacheKey);
+      }
+      const existingFlight = this.mobileReadFlights.get(cacheKey);
+      if (existingFlight) {
+        return waitNeteaseRequest(existingFlight, options, current, this.requestScheduler.timeoutMs);
+      }
+    }
     const method = this.api[name]; if (!method) throw this.libraryApiUnavailable();
-    const response = await (method as (p: Record<string, unknown>, o: NeteaseRequestOptions) => ApiResponse)(params, options);
-    assertNeteaseRequestCurrent(options,current);
-    let responseBody: unknown;
-    try { responseBody = projectMobileReadResponse(response, request.operation); }
-    catch { throw this.libraryApiUnavailable(); }
-    const snapshot = mobileDataSnapshot(responseBody, { requestBytes: 16_384, responseBytes: 2 * 1024 * 1024, depth: 32, nodes: 65_536, extensionBytes: 2 * 1024 * 1024 });
-    if (!snapshot.ok) throw this.libraryApiUnavailable();
-    return Object.freeze({ providerEpoch: this.mobileProviderEpoch(), response: snapshot.value });
+    const executeRead = async (execOptions: NeteaseRequestOptions): Promise<NeteaseMobileRawSnapshot> => {
+      const response = await (method as (p: Record<string, unknown>, o: NeteaseRequestOptions) => ApiResponse)(params, execOptions);
+      assertNeteaseRequestCurrent(execOptions,current);
+      let responseBody: unknown;
+      try { responseBody = projectMobileReadResponse(response, request.operation); }
+      catch { throw this.libraryApiUnavailable(); }
+      const snapshot = mobileDataSnapshot(responseBody, { requestBytes: 16_384, responseBytes: 2 * 1024 * 1024, depth: 32, nodes: 65_536, extensionBytes: 2 * 1024 * 1024 });
+      if (!snapshot.ok) throw this.libraryApiUnavailable();
+      const frozen: NeteaseMobileRawSnapshot = Object.freeze({ providerEpoch: this.mobileProviderEpoch(), response: snapshot.value });
+      if (cacheKey !== null && current() && mobileReadResponseCacheable(snapshot.value)) {
+        this.mobileReadCache.delete(cacheKey);
+        if (this.mobileReadCache.size >= 512) {
+          const oldest = this.mobileReadCache.keys().next().value;
+          if (oldest !== undefined) this.mobileReadCache.delete(oldest);
+        }
+        this.mobileReadCache.set(cacheKey, { value: frozen, expiresAt: this.now() + cacheTtlMs });
+      }
+      return frozen;
+    };
+    if (cacheKey === null) return executeRead(options);
+    // 单飞共享不绑定首个调用方的局部 signal，避免首个请求取消时中断仍在等待的并发页面请求。
+    const sharedOptions: NeteaseRequestOptions = {
+      ...(options.priority === undefined ? {} : { priority: options.priority }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    };
+    this.mobileOptions.add(sharedOptions);
+    const flight = executeRead(sharedOptions).finally(() => {
+      if (this.mobileReadFlights.get(cacheKey) === flight) this.mobileReadFlights.delete(cacheKey);
+    });
+    this.mobileReadFlights.set(cacheKey, flight);
+    void flight.catch(() => undefined);
+    return waitNeteaseRequest(flight, options, current, this.requestScheduler.timeoutMs);
   }
 
   async createQr(): Promise<{ key: string; qrImage: string }> {
@@ -1048,6 +1095,7 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
 
   private clearSnapshotCaches(): void {
     this.snapshotReads.clear(); this.playlistBases.clear(); this.latestBaseLoads.clear(); this.playlistCacheBytes = 0; this.accountCache = undefined; this.latestAccountLoad = undefined;
+    this.mobileReadCache.clear(); this.mobileReadFlights.clear();
   }
 
   private async readPlaylistBase(playlistId: string, cookie: string, generation: number): Promise<PlaylistBase> {
@@ -1155,6 +1203,39 @@ function pageOf<T>(items: readonly T[], page: PageRequest, total: number): Page<
     total: boundedTotal,
     hasMore: page.offset + items.length < boundedTotal,
   };
+}
+
+function mobileReadCacheTtlMs(operation: NeteaseMobileReadRequest['operation']): number {
+  switch (operation) {
+    case 'playlist-detail':
+    case 'album':
+    case 'artist-profile':
+    case 'artist-songs':
+    case 'artist-albums':
+    case 'song-detail':
+    case 'lyrics':
+      return 120_000;
+    case 'recommended-playlists':
+    case 'charts':
+    case 'new-albums':
+    case 'daily':
+    case 'user-playlists':
+    case 'directory-search':
+      return 60_000;
+    case 'streams':
+      return 30_000;
+    case 'stream':
+    case 'personal-fm':
+      return 0;
+  }
+}
+
+function mobileReadResponseCacheable(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const data = record.data && typeof record.data === 'object' && !Array.isArray(record.data) ? record.data as Record<string, unknown> : null;
+  const code = record.code ?? data?.code;
+  return code === 200;
 }
 
 function providerRecord(value: unknown): Record<string, unknown> {

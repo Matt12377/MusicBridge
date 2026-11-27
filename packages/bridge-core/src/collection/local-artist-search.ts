@@ -453,7 +453,7 @@ export function createLocalArtistSearchService(options: {
     if (!isLocalArtistTrackItem(item)) return fail('UNAVAILABLE'); return item;
   }
   const page = <T>(offset: number, limit: number, total: number, revision: string, items: T[]) => ({ offset, limit, total, revision, hasMore: offset + items.length < total, items });
-  const MAX_QUERY_CACHE = 48;
+  const MAX_QUERY_CACHE = 256;
   let queryCacheRevision: string | null = null;
   const queryCache = new Map<string, unknown>();
   function clearQueryCache(): void { queryCache.clear(); queryCacheRevision = null; }
@@ -542,14 +542,21 @@ export function createLocalArtistSearchService(options: {
       await refreshForRead(mode); const { db } = current(); return artistRow(artistExists(db, artistId));
     },
     async queryArtistAlbums(request: LocalArtistAlbumsQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistAlbumsPage> {
-      if (!isLocalArtistAlbumsQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current(); artistExists(db, request.artistId);
-      const values = { artist: request.artistId, relation: request.relation }, from = 'FROM artist_albums r JOIN albums a ON a.id=r.album_id WHERE r.artist_id=@artist AND r.relation=@relation';
-      const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
-        .all({ ...values, limit: request.limit, offset: request.offset });
-      const total = pagedTotal(db, rows, request.offset, from, values);
-      const items = rows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
-      const result = { ...request, ...page(request.offset, request.limit, total, revision, items) };
-      if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE'); return result;
+      if (!isLocalArtistAlbumsQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current();
+      const compute = (): LocalArtistAlbumsPage => {
+        artistExists(db, request.artistId);
+        const values = { artist: request.artistId, relation: request.relation }, from = 'FROM artist_albums r JOIN albums a ON a.id=r.album_id WHERE r.artist_id=@artist AND r.relation=@relation';
+        const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
+          .all({ ...values, limit: request.limit, offset: request.offset });
+        const total = pagedTotal(db, rows, request.offset, from, values);
+        const items = rows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
+        const result = { ...request, ...page(request.offset, request.limit, total, revision, items) };
+        if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE'); return result;
+      };
+      if (request.offset === 0 && request.limit <= 6) {
+        return cachedQuery(revision, JSON.stringify(['artist-albums', request.artistId, request.relation, request.limit]), compute);
+      }
+      return compute();
     },
     async queryArtistTracks(request: LocalArtistTracksQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistTracksPage> {
       if (!isLocalArtistTracksQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current(); artistExists(db, request.artistId);

@@ -308,7 +308,7 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
       if (scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED');
       const result = await exchange({ ...base(), action: 'artwork', operation: 'read', scope, artworkId, expectedRevision: null }, signal);
       if (result.action !== 'artwork' || result.kind !== 'artwork') throw new MobileAuthPersistenceError('unknown');
-      return { bytes: result.bytes, contentType: result.contentType, beforeSend: async () => {
+      return { bytes: result.bytes, contentType: result.contentType, revision: result.revision, beforeSend: async () => {
         current(); signal.throwIfAborted();
         const latest = await scopeForIdentity(identity, signal);
         if (!sameMobileContentScope(scope, latest.scope)) throw new MobileServiceError(409, 'SOURCE_CHANGED');

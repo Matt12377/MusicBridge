@@ -52,15 +52,144 @@ function thumbnailRequestURL(raw: string): string {
   url.search = [...retainedThumbnailQuery(url), 'param=512y512'].join('&');
   return url.href;
 }
+export interface MobileNeteaseArtworkCacheOptions {
+  maxEntries?: number;
+  maxBytes?: number;
+  ttlMs?: number;
+  maxConcurrent?: number;
+  maxQueue?: number;
+  now?: () => number;
+}
 /** 图片标识只含有界来源身份与MAC；URL、header和凭据始终留在Core。 */
 export function createMobileNeteaseArtwork(options: {
   key: Uint8Array; serverId: string; datasetId: string; ownerEpoch: string; namespace: string;
   /** 仅合成transport测试注入；生产逐跳执行公网DNS及CDN验证。 */
   fetch?: GatewayFetch;
+  /** 生产启用代际/范围绑定的有界内存缓存、URL复用与在途合并；测试省略时保持原逐次无缓存行为。 */
+  cache?: MobileNeteaseArtworkCacheOptions;
 }) {
   const key = Buffer.from(options.key), active = new Set<AbortController>();
   const fetchImage = options.fetch ?? createMobileArtworkFetch();
+  const cacheConfig = options.cache ? {
+    maxEntries: options.cache.maxEntries ?? 512,
+    maxBytes: options.cache.maxBytes ?? 64 * 1024 * 1024,
+    ttlMs: options.cache.ttlMs ?? 15 * 60_000,
+    maxConcurrent: options.cache.maxConcurrent ?? 12,
+    maxQueue: options.cache.maxQueue ?? 64,
+    now: options.cache.now ?? Date.now,
+  } : null;
+  const maxConcurrent = cacheConfig?.maxConcurrent ?? 4;
+  const maxQueue = cacheConfig?.maxQueue ?? 0;
+  const boundUrls = new Map<string, string>();
+  const MAX_BOUND_URLS = 4096;
+  interface CachedImage { revision: string; contentType: 'image/png' | 'image/jpeg'; bytes: Uint8Array; expiresAt: number }
+  const imageCache = new Map<string, CachedImage>();
+  let imageCacheBytes = 0;
+  interface InflightDownload {
+    controller: AbortController;
+    waiters: number;
+    promise: Promise<MobileNeteaseArtworkData>;
+  }
+  const inflight = new Map<string, InflightDownload>();
+  const queue: Array<{ grant(): void; cancel(): void }> = [];
   let generation = 0, closed = false;
+  function clearCaches(): void {
+    boundUrls.clear();
+    imageCache.clear();
+    imageCacheBytes = 0;
+    inflight.clear();
+    while (queue.length) queue.shift()!.cancel();
+  }
+  function rememberBoundUrl(artworkId: string, url: string): void {
+    if (!cacheConfig) return;
+    boundUrls.delete(artworkId);
+    if (boundUrls.size >= MAX_BOUND_URLS) {
+      const oldest = boundUrls.keys().next().value;
+      if (oldest !== undefined) boundUrls.delete(oldest);
+    }
+    boundUrls.set(artworkId, url);
+  }
+  function getCachedImage(artworkId: string): CachedImage | undefined {
+    if (!cacheConfig) return undefined;
+    const hit = imageCache.get(artworkId);
+    if (!hit) return undefined;
+    if (hit.expiresAt <= cacheConfig.now()) {
+      imageCache.delete(artworkId);
+      imageCacheBytes -= hit.bytes.byteLength;
+      return undefined;
+    }
+    imageCache.delete(artworkId);
+    imageCache.set(artworkId, hit);
+    return hit;
+  }
+  function putCachedImage(artworkId: string, entry: MobileNeteaseArtworkData): void {
+    if (!cacheConfig || entry.bytes.byteLength > cacheConfig.maxBytes) return;
+    const prev = imageCache.get(artworkId);
+    if (prev) { imageCache.delete(artworkId); imageCacheBytes -= prev.bytes.byteLength; }
+    while (imageCache.size >= cacheConfig.maxEntries || imageCacheBytes + entry.bytes.byteLength > cacheConfig.maxBytes) {
+      const oldest = imageCache.keys().next().value;
+      if (oldest === undefined) break;
+      const victim = imageCache.get(oldest)!;
+      imageCache.delete(oldest);
+      imageCacheBytes -= victim.bytes.byteLength;
+    }
+    const stored: CachedImage = {
+      revision: entry.revision,
+      contentType: entry.contentType,
+      bytes: new Uint8Array(entry.bytes),
+      expiresAt: cacheConfig.now() + cacheConfig.ttlMs,
+    };
+    imageCache.set(artworkId, stored);
+    imageCacheBytes += stored.bytes.byteLength;
+  }
+  function acquireSlot(signal: AbortSignal): Promise<AbortController> {
+    signal.throwIfAborted();
+    if (active.size < maxConcurrent) {
+      const controller = new AbortController();
+      active.add(controller);
+      return Promise.resolve(controller);
+    }
+    if (maxQueue <= 0 || queue.length >= maxQueue) return Promise.reject(unavailable());
+    return new Promise<AbortController>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => signal.removeEventListener('abort', onAbort);
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = queue.indexOf(waiter);
+        if (idx >= 0) queue.splice(idx, 1);
+        cleanup();
+        reject(signal.reason ?? unavailable());
+      };
+      const waiter = {
+        grant() {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (closed || signal.aborted) { reject(signal.reason ?? unavailable()); releaseSlot(undefined); return; }
+          const controller = new AbortController();
+          active.add(controller);
+          resolve(controller);
+        },
+        cancel() {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(unavailable());
+        },
+      };
+      queue.push(waiter);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+  }
+  function releaseSlot(controller: AbortController | undefined): void {
+    if (controller) active.delete(controller);
+    while (active.size < maxConcurrent && queue.length > 0) {
+      const next = queue.shift()!;
+      next.grant();
+    }
+  }
   const diagnosed = new WeakSet<object>();
   function reject(stage: MobileCapabilityStage, error: Error): never {
     try {
@@ -206,31 +335,93 @@ export function createMobileNeteaseArtwork(options: {
     }
     return reject('provider.artwork.download.redirect', unavailable());
   }
+  async function fetchFresh(scope: MobileNeteaseScope, artworkId: string, signal: AbortSignal,
+    resolve: (kind: MobileNeteaseArtworkKind, item: string, signal: AbortSignal) => Promise<unknown>): Promise<MobileNeteaseArtworkData> {
+    const controller = await acquireSlot(signal);
+    const abort = () => controller.abort();
+    signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
+    try {
+      const own = generation, binding = material(scope, artworkId);
+      const knownUrl = cacheConfig ? boundUrls.get(artworkId) : undefined;
+      let selected: { url: string; own: number };
+      if (knownUrl !== undefined && artworkIdentityDigest(knownUrl) === binding.digest) {
+        selected = { url: knownUrl, own };
+      } else {
+        selected = await source(scope, artworkId, controller.signal, resolve);
+        if (cacheConfig && own === generation && !closed) rememberBoundUrl(artworkId, selected.url);
+      }
+      const image = await download(selected.url, controller.signal);
+      controller.signal.throwIfAborted(); if (closed || selected.own !== generation) return reject('provider.artwork.generation', changed());
+      const digest = createHash('sha256').update(image.bytes).digest('hex');
+      const result: MobileNeteaseArtworkData = { artworkId, revision: 'nar:' + hash(JSON.stringify([artworkId, digest])), ...image };
+      if (cacheConfig && own === generation && !closed) putCachedImage(artworkId, result);
+      return result;
+    } finally { releaseSlot(controller); signal.removeEventListener('abort', abort); }
+  }
   async function read(scope: MobileNeteaseScope, artworkId: string, signal: AbortSignal,
     resolve: (kind: MobileNeteaseArtworkKind, item: string, signal: AbortSignal) => Promise<unknown>): Promise<MobileNeteaseArtworkData> {
-      if (active.size >= 4) throw unavailable();
-      const controller = new AbortController(), abort = () => controller.abort();
-      active.add(controller); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-      try {
-        const selected = await source(scope, artworkId, controller.signal, resolve), image = await download(selected.url, controller.signal);
-        controller.signal.throwIfAborted(); if (closed || selected.own !== generation) return reject('provider.artwork.generation', changed());
-        const digest = createHash('sha256').update(image.bytes).digest('hex');
-        return { artworkId, revision: 'nar:' + hash(JSON.stringify([artworkId, digest])), ...image };
-      } finally { active.delete(controller); signal.removeEventListener('abort', abort); }
+    if (!cacheConfig) return fetchFresh(scope, artworkId, signal, resolve);
+    material(scope, artworkId);
+    signal.throwIfAborted();
+    const cached = getCachedImage(artworkId);
+    if (cached) return { artworkId, revision: cached.revision, contentType: cached.contentType, bytes: new Uint8Array(cached.bytes) };
+    let flight = inflight.get(artworkId);
+    if (!flight) {
+      const own = generation;
+      const sharedController = new AbortController();
+      const created: InflightDownload = {
+        controller: sharedController,
+        waiters: 0,
+        promise: fetchFresh(scope, artworkId, sharedController.signal, resolve).finally(() => {
+          if (inflight.get(artworkId) === created) inflight.delete(artworkId);
+        }),
+      };
+      // 仅当同一代际仍有效时挂入共享表；后台异常由等待者接管。
+      if (own === generation && !closed) inflight.set(artworkId, created);
+      void created.promise.catch(() => undefined);
+      flight = created;
+    }
+    const ownedFlight = flight;
+    ownedFlight.waiters++;
+    return new Promise<MobileNeteaseArtworkData>((resolveWaiter, rejectWaiter) => {
+      let done = false;
+      const finish = (err?: unknown, data?: MobileNeteaseArtworkData) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener('abort', onAbort);
+        ownedFlight.waiters--;
+        if (ownedFlight.waiters <= 0) ownedFlight.controller.abort();
+        if (err !== undefined) rejectWaiter(err);
+        else resolveWaiter({ ...data!, bytes: new Uint8Array(data!.bytes) });
+      };
+      const onAbort = () => finish(signal.reason ?? unavailable());
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) { onAbort(); return; }
+      ownedFlight.promise.then(data => finish(undefined, data), err => finish(err));
+    });
   }
   return {
     bind(scope: MobileNeteaseScope, kind: MobileNeteaseArtworkKind, item: string, raw: unknown): string | undefined {
       const url = mobileNeteaseArtworkURL(raw);
       if (closed || !sameScope(scope) || !url || !/^[1-9][0-9]{0,31}$/u.test(item)) return undefined;
-      const digest = artworkIdentityDigest(url); return `naw:${options.namespace}:${kind}:${item}:${digest}:${mac(scope, kind, item, digest)}`;
+      const digest = artworkIdentityDigest(url);
+      const artworkId = `naw:${options.namespace}:${kind}:${item}:${digest}:${mac(scope, kind, item, digest)}`;
+      rememberBoundUrl(artworkId, url);
+      return artworkId;
     },
     read,
     async assert(scope: MobileNeteaseScope, artworkId: string, signal: AbortSignal,
       resolve: (kind: MobileNeteaseArtworkKind, item: string, signal: AbortSignal) => Promise<unknown>) {
+      if (cacheConfig) {
+        material(scope, artworkId);
+        signal.throwIfAborted();
+        const cached = getCachedImage(artworkId);
+        if (cached) return cached.revision;
+      }
       // 不假定同URL的上游字节永远不变；发送前再读同一有界来源并比较原实际字节修订。
       return (await read(scope, artworkId, signal, resolve)).revision;
     },
-    invalidate() { generation++; for (const controller of active) controller.abort(); },
-    close() { closed = true; generation++; for (const controller of active) controller.abort(); key.fill(0); },
+    invalidate() { generation++; for (const controller of active) controller.abort(); clearCaches(); },
+    close() { closed = true; generation++; for (const controller of active) controller.abort(); clearCaches(); key.fill(0); },
   };
 }

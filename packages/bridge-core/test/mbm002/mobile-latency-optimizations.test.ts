@@ -13,6 +13,10 @@ import { createMobileOwnerService } from '../../src/mobile/owner-service.js';
 import { createMobileLocalAlbumProjection } from '../../src/mobile/local-album-projection.js';
 import { createLocalArtistSearchService } from '../../src/collection/local-artist-search.js';
 import { createActualMobileNeteasePorts } from '../../src/netease/mobile-actual-ports.js';
+import { createMobileNeteaseArtwork } from '../../src/netease/mobile-artwork.js';
+import { NeteaseClient } from '../../src/netease/client.js';
+import { createMobileContentRuntime } from '../../src/mobile/content-runtime.js';
+import type { DatasetOwnerEndpoint } from '../../src/collection/dataset-owner-protocol.js';
 import { captureMobileContentRequest } from '../../src/mobile/content-protocol.js';
 import { projectMobileReadResponse } from '../../src/netease/mobile-read-response.js';
 import { NeteaseRequestScheduler } from '../../src/netease/request-scheduler.js';
@@ -379,7 +383,7 @@ test('selected(tracks) 以有界并发执行异步文件可用性校验并保持
   const result = await projection.selected({ kind: 'tracks', ids: trackIds, sourceRevision: revision, serverId: 's1', catalogPlaybackEnabled: true });
   assert.deepEqual(result.items.map(item => item.id), trackIds, '并发校验后必须严格保持输入顺序');
   assert.ok(result.items.every(item => 'availability' in item && item.availability === 'available'));
-  assert.ok(peakChecks >= 4 && peakChecks <= 8, `并发可用性检查峰值应在 4..8 之间，实际为 ${peakChecks}`);
+  assert.ok(peakChecks >= 4 && peakChecks <= 16, `并发可用性检查峰值应在 4..16 之间，实际为 ${peakChecks}`);
   assert.equal(activeChecks, 0);
 
   // 并发检查期间如发生状态失效，必须拒绝且不泄漏挂起计数。
@@ -443,4 +447,125 @@ test('local-artist-search 单次窗口计数正确处理越界 offset，且版�
   const updated = await search.search({ query: '修订更新后的真实标题', offset: 0, limit: 10 });
   assert.equal(updated.tracks.total, 1);
   assert.equal(updated.tracks.items[0]!.metadata.title, '修订更新后的真实标题');
+});
+
+test('createMobileNeteaseArtwork 生产缓存：复用已签 URL、合并在途下载、排队不丢图且换代即清空', async t => {
+  const scope = {
+    serverId: 's1', datasetId: 'd1', ownerEpoch: 'o1', deviceId: 'dev1', deviceEpoch: 1,
+    accessGeneration: 1, accountDomain: 'nc:700', providerEpoch: 'ne:1',
+  };
+  const jpeg = new Uint8Array([0xff, 0xd8, 1, 2, 3, 4, 0xff, 0xd9]);
+  let now = 1_700_000_000_000, fetches = 0, resolves = 0, activeFetches = 0, peakFetches = 0;
+  const service = createMobileNeteaseArtwork({
+    key: new Uint8Array(32).fill(5), serverId: 's1', datasetId: 'd1', ownerEpoch: 'o1', namespace: 'ns1',
+    cache: { maxEntries: 64, maxBytes: 4 * 1024 * 1024, ttlMs: 60_000, maxConcurrent: 4, maxQueue: 32, now: () => now },
+    fetch: async () => {
+      fetches++; activeFetches++; peakFetches = Math.max(peakFetches, activeFetches);
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+      activeFetches--;
+      return new Response(jpeg, { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': String(jpeg.length) } });
+    },
+  });
+  t.after(() => service.close());
+
+  const id1 = service.bind(scope, 'p', '101', 'https://p1.music.126.net/cover-101.jpg')!;
+  const resolveUrl = async () => { resolves++; return 'https://p1.music.126.net/cover-101.jpg'; };
+  // 8 个并发请求同一张封面合并为 1 次 CDN 下载，且直接复用 bind 阶段已验 URL（0 次 API 解析）。
+  const coalesced = await Promise.all(Array.from({ length: 8 }, () => service.read(scope, id1, new AbortController().signal, resolveUrl)));
+  assert.equal(fetches, 1);
+  assert.equal(resolves, 0);
+  assert.ok(coalesced.every(item => item.revision === coalesced[0]!.revision));
+  // beforeSend 的 assert 命中缓存，不产生第二次 CDN 下载或 API 调用。
+  const rev = await service.assert(scope, id1, new AbortController().signal, resolveUrl);
+  assert.equal(rev, coalesced[0]!.revision);
+  assert.equal(fetches, 1);
+  assert.equal(resolves, 0);
+
+  // 12 张不同封面超出 4 并发时排队等待而非直接 503 BUSY。
+  const distinctIds = Array.from({ length: 12 }, (_, idx) => service.bind(scope, 'p', String(200 + idx), `https://p1.music.126.net/cover-${idx}.jpg`)!);
+  const batch = await Promise.all(distinctIds.map((id, idx) => service.read(scope, id, new AbortController().signal, async () => `https://p1.music.126.net/cover-${idx}.jpg`)));
+  assert.equal(batch.length, 12);
+  assert.equal(peakFetches, 4);
+  assert.equal(fetches, 13);
+
+  // TTL 过期后重新拉取。
+  now += 61_000;
+  await service.read(scope, id1, new AbortController().signal, resolveUrl);
+  assert.equal(fetches, 14);
+
+  // invalidate 立即清空缓存并拒绝旧代际 artworkId。
+  service.invalidate();
+  await assert.rejects(service.read(scope, id1, new AbortController().signal, resolveUrl), error => error instanceof MobileServiceError && error.status === 409);
+});
+
+test('NeteaseClient mobileReadCache 合并并发与短时缓存只读目录，不缓存播放流并在换代后清空', async () => {
+  let now = 1_700_000_000_000, playlistCalls = 0, streamCalls = 0;
+  const api = {
+    async song_detail() { return { body: { code: 200, songs: [] } }; },
+    async song_url_v1() { streamCalls++; return { body: { code: 200, data: [{ id: '1', code: 200, url: 'https://m7.music.126.net/1.flac', md5: 'a'.repeat(32), size: 1000, expi: 300 }] } }; },
+    async playlist_detail() {
+      playlistCalls++;
+      await new Promise<void>(resolve => setTimeout(resolve, 10));
+      return { body: { code: 200, playlist: { id: '9', name: '合成歌单', trackCount: 0, trackIds: [] } } };
+    },
+    async login_qr_key() { return { body: { code: 200 } }; },
+    async login_qr_create() { return { body: { code: 200 } }; },
+    async login_qr_check() { return { body: { code: 200 } }; },
+    async login_status() { return { body: { code: 200 } }; },
+    async logout() { return { body: { code: 200 } }; },
+  };
+  const client = new NeteaseClient('cookie-1', api, async () => {}, { now: () => now, mobileReadCache: true });
+
+  // 并发两次相同的 playlist-detail 合并为 1 次上游调用，随后再次读取直接命中缓存。
+  const [a, b] = await Promise.all([
+    client.mobileRead({ operation: 'playlist-detail', id: '9' }),
+    client.mobileRead({ operation: 'playlist-detail', id: '9' }),
+  ]);
+  assert.equal(playlistCalls, 1);
+  assert.deepEqual(a, b);
+  await client.mobileRead({ operation: 'playlist-detail', id: '9' });
+  assert.equal(playlistCalls, 1);
+
+  // stream（播放直链）永不缓存。
+  await client.mobileRead({ operation: 'stream', id: '1', quality: 'hires' });
+  await client.mobileRead({ operation: 'stream', id: '1', quality: 'hires' });
+  assert.equal(streamCalls, 2);
+
+  // 切换凭据后立即清空缓存。
+  client.setCredential('cookie-2');
+  await client.mobileRead({ operation: 'playlist-detail', id: '9' });
+  assert.equal(playlistCalls, 2);
+});
+
+test('createMobileContentRuntime 相同 scope 重复请求跳过冗余 Owner updateScope，变更或换代后重新同步', async t => {
+  const datasetId = randomUUID(), epoch = randomUUID(), serverId = 'scope.dedup.synthetic';
+  let ownerUpdates = 0;
+  const owner: DatasetOwnerEndpoint = {
+    async prepare() { return { datasetId, epoch }; },
+    async mobileMain(input) {
+      assert.equal(input.kind, 'content');
+      if (input.request.action === 'initialize') return { kind: 'content-initialized', datasetId, ownerEpoch: epoch, serverId };
+      if (input.request.action === 'invalidateScope') return { kind: 'content-scope-invalidated', datasetId, ownerEpoch: epoch, scopeKind: input.request.kind };
+      if (input.request.action === 'updateScope') {
+        ownerUpdates++;
+        return { kind: 'content-scope-updated', datasetId, ownerEpoch: epoch, scope: input.request.scope };
+      }
+      throw new Error('unexpected owner action');
+    },
+    async dispatch() { throw new Error('unexpected'); }, async commitBoot() {}, async close() {},
+  };
+  const client: NeteaseMobileReadPort = {
+    configured: false, async mobileAccount() { return null; },
+    async mobileRead() { throw new Error('unexpected'); }, onMobileAccountInvalidated: () => () => {}, async awaitMobileQuiet() {},
+  };
+  const runtime = createMobileContentRuntime({ owner, netease: client, assertCurrent() {} });
+  t.after(() => runtime.close());
+  await runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'initialize', serverId, datasetId, key: new Uint8Array(32).fill(4) }, new AbortController().signal);
+  const principal = { serverId, datasetId, deviceId: 'dev.same', deviceEpoch: 1, accessGeneration: 1 };
+  await runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'scope', principal }, new AbortController().signal);
+  await runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'scope', principal }, new AbortController().signal);
+  await runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'scope', principal }, new AbortController().signal);
+  assert.equal(ownerUpdates, 1, '同一设备未变化的 scope 不应重复触发 Owner updateScope IPC');
+  await runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'scope', principal: { ...principal, accessGeneration: 2 } }, new AbortController().signal);
+  assert.equal(ownerUpdates, 2, 'accessGeneration 递增后必须立即同步 Owner scope');
 });

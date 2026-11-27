@@ -195,8 +195,10 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       const latest = await mobileCapabilityAsync('core.scope.account.second', () => state.actual.account.current(signal)); current(signal);
       if ((latest?.accountDomain ?? `local:${scope.datasetId}`) !== scope.accountDomain
         || (latest?.providerEpoch ?? null) !== scope.providerEpoch) throw changed();
-      await mobileCapabilityAsync('core.scope.owner.update', () => result({ action: 'updateScope', scope }, 'content-scope-updated', signal));
-      current(signal); scopes.set(scope.deviceId, scope); registeredDevices.add(scope.deviceId);
+      if (!previous || !sameMobileContentScope(previous, scope)) {
+        await mobileCapabilityAsync('core.scope.owner.update', () => result({ action: 'updateScope', scope }, 'content-scope-updated', signal));
+        current(signal); scopes.set(scope.deviceId, scope); registeredDevices.add(scope.deviceId);
+      }
     }, signal));
     await mobileCapabilityAsync('core.scope.assert', () => assertScope(scope, 'acquire', signal)); return scope;
   }
