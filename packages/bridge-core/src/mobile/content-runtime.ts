@@ -75,6 +75,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
     result: ProviderWaitResult | null; waiters: Set<(result: ProviderWaitResult) => void>;
   }>();
   let providerFatal: unknown;
+  let neteaseFatal: unknown;
   function current(signal?: AbortSignal): void {
     if (closed || signal?.aborted || providerFatal !== undefined) throw busy();
     options.assertCurrent();
@@ -246,6 +247,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       const own = binding;
       try {
         if (own.source === 'netease') {
+          if (neteaseFatal !== undefined) throw busy();
           await state.actual.resolveSelection(scope, { trackId: request.selection.trackId,
             versionId: request.selection.versionId, contentRevision: request.selection.contentRevision }, signal);
           const prepared = await own.port!.prepare(request.selection, signal);
@@ -257,7 +259,11 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
         return { source: own.source, result: own.prepared };
       } catch (error) {
         // 即使prepare迟到，原resourceId仍留墓碑，不能复活或借新请求释放容量。
-        void release(own, handle).catch(() => { providerFatal = busy(); }); throw error;
+        // 网易云流释放异常只隔离到网易云来源，不得毒化本地音乐库播放。
+        void release(own, handle).catch(() => {
+          if (own.source === 'netease') neteaseFatal = busy();
+          else providerFatal = busy();
+        }); throw error;
       }
     }
     if (!binding) {
@@ -555,7 +561,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
     content: { dispatch: input => ready(input.signal).content.dispatch(input) },
     neteasePlaybackQualified: async (scope, signal) => {
       await assertScope(scope, 'acquire', signal); const state = ready(signal);
-      return scope.providerEpoch !== null && state.actual.qualified && state.networkSources.qualified;
+      return neteaseFatal === undefined && scope.providerEpoch !== null && state.actual.qualified && state.networkSources.qualified;
     },
   });
   return {

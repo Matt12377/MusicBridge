@@ -32,6 +32,16 @@ export interface MobileNeteaseHttpStreamsOptions {
   fetch?: GatewayFetch;
   /** 仅可信组合根显式开启；不输出上游地址、头部、异常正文或业务身份。 */
   privateDiagnostics?: boolean;
+  /** 生产流优化参数；默认生产（未注入 fetch）开启，注入 fetch 测试默认关闭以保持原单块合同。 */
+  streaming?: Readonly<{
+    readAheadBytes?: number;
+    initialReadAheadBytes?: number;
+    probeReadAheadBytes?: number;
+    verifyFreshnessMs?: number;
+    renewReuseMs?: number;
+    readTimeoutMs?: number;
+    tolerantAbortCancel?: boolean;
+  }>;
 }
 export interface MobileNeteaseHttpStreams {
   readonly qualified: boolean;
@@ -164,11 +174,17 @@ function captureSource(raw: MobileNeteaseHttpSource): CapturedHttpSource {
 interface Reader {
   id: string; controller: AbortController; pending: Promise<Uint8Array> | null; flights: Set<Promise<unknown>>; closed: boolean; closing: Promise<void> | null;
 }
+interface BufferedChunk { start: number; bytes: Uint8Array }
+interface PrefetchState { start: number; end: number; promise: Promise<BufferedChunk | null> }
 interface LeaseRecord {
   id: string; kind: 'probe' | 'lease'; scope: MobileNeteaseScope; source: CapturedHttpSource;
   selection: Readonly<MobileTrackSelection> | null; controller: AbortController; born: number; expires: number;
   etag: string | null; dateValidator: DateValidator | null; vendorDigest: VendorDigestValidator | null; neteaseObject: NeteaseObjectValidator | null;
   observed: Readonly<MobileNeteaseObservedAudio> | null;
+  lastVerifiedAtMs: number | null;
+  activeChunk: BufferedChunk | null;
+  nextChunk: BufferedChunk | null;
+  prefetch: PrefetchState | null;
   pending: Set<Promise<unknown>>; readers: Map<string, Reader>; closing: Promise<void> | null; released: boolean;
   failure: MobileServiceError | null;
 }
@@ -177,6 +193,16 @@ interface LeaseRecord {
 export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreamsOptions): MobileNeteaseHttpStreams {
   const now = options.now ?? Date.now, fence = options.assertCurrent, refresh = options.refresh;
   const injectedTransport = options.fetch !== undefined, transport = options.fetch ?? fetch;
+  const prodStreaming = !injectedTransport;
+  const readAheadBytes = options.streaming?.readAheadBytes ?? (prodStreaming ? 1_048_576 : 0);
+  const initialReadAheadBytes = options.streaming?.initialReadAheadBytes ?? (prodStreaming ? 524_288 : 0);
+  const probeReadAheadBytes = options.streaming?.probeReadAheadBytes ?? (prodStreaming ? 65_536 : 0);
+  const verifyFreshnessMs = options.streaming?.verifyFreshnessMs ?? (prodStreaming ? 15_000 : 0);
+  const renewReuseMs = options.streaming?.renewReuseMs ?? (prodStreaming ? 15_000 : 0);
+  const readTimeoutMs = options.streaming?.readTimeoutMs ?? (prodStreaming ? 15_000 : READ_MS);
+  const tolerantAbortCancel = options.streaming?.tolerantAbortCancel ?? prodStreaming;
+  const maxUpstreamRangeBytes = Math.max(65_536, readAheadBytes, initialReadAheadBytes, probeReadAheadBytes);
+  const verifiedPublicHosts = new Map<string, number>();
   const records = new Set<LeaseRecord>(), readerOwners = new Map<string, LeaseRecord>();
   const diagnosedContexts = new WeakSet<object>();
   function diagnose(reason: AudioProbeRejection, error: MobileServiceError, response?: Response,
@@ -262,17 +288,34 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
   function track<T>(r: LeaseRecord, work: Promise<T>): Promise<T> {
     r.pending.add(work); void work.finally(() => r.pending.delete(work)).catch(() => undefined); return work;
   }
+  function clearBuffers(r: LeaseRecord): void {
+    r.activeChunk = null; r.nextChunk = null; r.prefetch = null;
+  }
+  async function resolveSafeTarget(url: string): Promise<string> {
+    const normalized = assertSafeAudioUrl(url);
+    if (injectedTransport) return normalized;
+    const host = new URL(normalized).hostname.toLowerCase();
+    const verifiedAt = verifiedPublicHosts.get(host);
+    if (verifiedAt !== undefined && clock() - verifiedAt < 30_000) return normalized;
+    const resolved = (await assertPublicHttpsUrl(normalized)).toString();
+    if (verifiedPublicHosts.size >= 128) verifiedPublicHosts.delete(verifiedPublicHosts.keys().next().value!);
+    verifiedPublicHosts.set(host, clock());
+    return resolved;
+  }
   async function fetchRange(r: LeaseRecord, init: RequestInit): Promise<Readonly<{ response: Response; target: string; neteaseObjectTarget: boolean }>> {
     // 生产沿原 HTTPS/public-DNS 和五次重定向准入，但不能吞掉中间 body 的关闭失败。
     // 测试 transport 只代替实际网络，不代替下面的 Range/身份/quiet 验证。
     let url = r.source.upstreamUrl, objectTarget = r.source.neteaseObjectTarget;
     for (let redirects = 0; redirects <= 5; redirects++) {
       init.signal?.throwIfAborted();
-      const target = injectedTransport ? assertSafeAudioUrl(url) : (await assertPublicHttpsUrl(url)).toString();
+      const target = await resolveSafeTarget(url);
       const response = await transport(target, { ...init, redirect: 'manual' });
       if (![301,302,303,307,308].includes(response.status)) return { response, target, neteaseObjectTarget: objectTarget && neteaseObjectTarget(target) };
       const location = response.headers.get('location');
-      if (response.body) { try { await response.body.cancel(); } catch { throw nonquiet(r); } }
+      if (response.body) {
+        try { await response.body.cancel(); }
+        catch { if (!(tolerantAbortCancel && (init.signal?.aborted || r.controller.signal.aborted))) throw nonquiet(r); }
+      }
       if (!location) return unsupported('redirect-location-missing');
       if (redirects === 5) return unsupported('redirect-limit');
       try { objectTarget = neteaseObjectTarget(location, target); url = assertSafeAudioUrl(new URL(location, target).toString()); }
@@ -281,8 +324,8 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
     return unsupported('redirect-limit');
   }
   /** Caller 超时不把实际 fetch/reader 从 pending 删除，迟到响应仍必须取消并静止。 */
-  function boundedRange(r: LeaseRecord, start: number, length: number, signal: AbortSignal, read?: Reader): Promise<Uint8Array> {
-    if (!mobileInteger(start) || !mobileInteger(length, 1, 65_536) || !Number.isSafeInteger(start + length) || start + length > r.source.size) return Promise.reject(new MobileServiceError(400, 'INVALID_REQUEST'));
+  function fetchUpstreamRange(r: LeaseRecord, start: number, length: number, signal: AbortSignal, read?: Reader, timeoutMs = readTimeoutMs): Promise<Uint8Array> {
+    if (!mobileInteger(start) || !mobileInteger(length, 1, maxUpstreamRangeBytes) || !Number.isSafeInteger(start + length) || start + length > r.source.size) return Promise.reject(new MobileServiceError(400, 'INVALID_REQUEST'));
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal.addEventListener('abort', abort, { once: true }); r.controller.signal.addEventListener('abort', abort, { once: true });
@@ -292,7 +335,7 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
       onAbort = () => reject(new MobileServiceError(503, 'BUSY', true, 1000));
       controller.signal.addEventListener('abort', onAbort, { once: true });
       if (controller.signal.aborted) onAbort();
-      timer = setTimeout(abort, READ_MS);
+      timer = setTimeout(abort, timeoutMs);
     });
     const raw = track(r, (async () => {
       let reader: ReadableStreamDefaultReader<Uint8Array> | null = null, complete = false;
@@ -380,11 +423,11 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
           out.set(value, at); at += value.byteLength;
         }
         if (at !== length) return sourceChanged(() => 'body.length');
-        await current(r, controller.signal); return out;
+        await current(r, controller.signal); r.lastVerifiedAtMs = clock(); return out;
       } finally {
         if (reader) {
           try { if (!complete) await reader.cancel(); }
-          catch { throw nonquiet(r); }
+          catch { if (!(tolerantAbortCancel && (controller.signal.aborted || r.controller.signal.aborted))) throw nonquiet(r); }
           finally { reader.releaseLock(); }
         }
       }
@@ -397,6 +440,86 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
     }).catch(() => undefined);
     return Promise.race([raw, refusal]);
   }
+  function maybePrefetch(r: LeaseRecord, nextStart: number): void {
+    if (readAheadBytes <= 0 || r.kind !== 'lease' || r.observed === null || r.released || r.closing || r.controller.signal.aborted) return;
+    if (nextStart >= r.source.size) return;
+    if (r.nextChunk?.start === nextStart || r.prefetch?.start === nextStart) return;
+    const nextLength = Math.min(readAheadBytes, r.source.size - nextStart);
+    const state: PrefetchState = { start: nextStart, end: nextStart + nextLength, promise: Promise.resolve(null) };
+    r.prefetch = state;
+    state.promise = fetchUpstreamRange(r, nextStart, nextLength, r.controller.signal, undefined, Math.max(readTimeoutMs, 15_000)).then(bytes => {
+      const chunk: BufferedChunk = { start: nextStart, bytes };
+      if (r.prefetch === state && !r.released && !r.closing && !r.controller.signal.aborted) {
+        r.nextChunk = chunk; r.prefetch = null;
+      }
+      return chunk;
+    }, () => {
+      if (r.prefetch === state) r.prefetch = null;
+      return null;
+    });
+  }
+  function waitWithAbort<T>(work: Promise<T>, signal: AbortSignal, leaseSignal: AbortSignal): Promise<T> {
+    if (signal.aborted || leaseSignal.aborted) return Promise.reject(new MobileServiceError(503, 'BUSY', true, 1000));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new MobileServiceError(503, 'BUSY', true, 1000));
+      signal.addEventListener('abort', onAbort, { once: true });
+      leaseSignal.addEventListener('abort', onAbort, { once: true });
+      void work.then(value => {
+        signal.removeEventListener('abort', onAbort); leaseSignal.removeEventListener('abort', onAbort); resolve(value);
+      }, error => {
+        signal.removeEventListener('abort', onAbort); leaseSignal.removeEventListener('abort', onAbort); reject(error);
+      });
+    });
+  }
+  async function boundedRange(r: LeaseRecord, start: number, length: number, signal: AbortSignal, read?: Reader): Promise<Uint8Array> {
+    if (!mobileInteger(start) || !mobileInteger(length, 1, 65_536) || !Number.isSafeInteger(start + length) || start + length > r.source.size) return fail(400, 'INVALID_REQUEST');
+    const buffering = r.kind === 'probe' ? probeReadAheadBytes > 0 : (readAheadBytes > 0 || initialReadAheadBytes > 0);
+    if (!buffering) return fetchUpstreamRange(r, start, length, signal, read);
+    await current(r, signal);
+    const sliceFrom = (chunk: BufferedChunk | null): Uint8Array | null => {
+      if (!chunk || start < chunk.start || start + length > chunk.start + chunk.bytes.byteLength) return null;
+      return chunk.bytes.slice(start - chunk.start, start - chunk.start + length);
+    };
+    const triggerPrefetch = (chunk: BufferedChunk): void => {
+      if (r.kind === 'lease' && r.observed !== null && read !== undefined && length >= 4096) {
+        maybePrefetch(r, chunk.start + chunk.bytes.byteLength);
+      }
+    };
+    const tryServeFromBuffers = (): Uint8Array | null => {
+      const hitActive = sliceFrom(r.activeChunk);
+      if (hitActive) { triggerPrefetch(r.activeChunk!); return hitActive; }
+      const hitNext = sliceFrom(r.nextChunk);
+      if (hitNext) { r.activeChunk = r.nextChunk; r.nextChunk = null; triggerPrefetch(r.activeChunk!); return hitNext; }
+      if (r.activeChunk && r.nextChunk
+        && start >= r.activeChunk.start && start < r.activeChunk.start + r.activeChunk.bytes.byteLength
+        && r.nextChunk.start === r.activeChunk.start + r.activeChunk.bytes.byteLength
+        && start + length <= r.nextChunk.start + r.nextChunk.bytes.byteLength) {
+        const firstCount = r.activeChunk.start + r.activeChunk.bytes.byteLength - start;
+        const out = new Uint8Array(length);
+        out.set(r.activeChunk.bytes.subarray(start - r.activeChunk.start, r.activeChunk.bytes.byteLength), 0);
+        out.set(r.nextChunk.bytes.subarray(0, length - firstCount), firstCount);
+        r.activeChunk = r.nextChunk; r.nextChunk = null; triggerPrefetch(r.activeChunk!); return out;
+      }
+      return null;
+    };
+    const immediate = tryServeFromBuffers();
+    if (immediate) return immediate;
+    if (r.prefetch && ((start >= r.prefetch.start && start + length <= r.prefetch.end)
+      || (r.activeChunk && start >= r.activeChunk.start && start < r.activeChunk.start + r.activeChunk.bytes.byteLength
+        && r.prefetch.start === r.activeChunk.start + r.activeChunk.bytes.byteLength && start + length <= r.prefetch.end))) {
+      await waitWithAbort(r.prefetch.promise, signal, r.controller.signal);
+      await current(r, signal);
+      const afterPrefetch = tryServeFromBuffers();
+      if (afterPrefetch) return afterPrefetch;
+    }
+    const targetWindow = r.kind === 'probe' ? probeReadAheadBytes : (initialReadAheadBytes > 0 ? initialReadAheadBytes : readAheadBytes);
+    const windowLength = Math.min(Math.max(length, targetWindow), r.source.size - start);
+    const fetched = await fetchUpstreamRange(r, start, windowLength, signal, read);
+    const chunk: BufferedChunk = { start, bytes: fetched };
+    r.activeChunk = chunk; r.nextChunk = null;
+    triggerPrefetch(chunk);
+    return fetched.byteLength === length ? fetched : fetched.slice(0, length);
+  }
   function make(scopeRaw: MobileNeteaseScope, sourceRaw: MobileNeteaseHttpSource, kind: LeaseRecord['kind'], selection: Readonly<MobileTrackSelection> | null): LeaseRecord {
     ready(); const scope = captureMobileNeteaseScope(scopeRaw), source = captureSource(sourceRaw);
     assertMobileNeteaseAccount(scope, source.account);
@@ -404,6 +527,7 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
     const born = clock(), expires = Math.min(source.expiresAtMs, born + LEASE_MS);
     if (expires <= born) return fail(410, 'RESOURCE_EXPIRED');
     const r: LeaseRecord = { id: randomUUID(), kind, scope, source, selection, born, expires, etag: null, dateValidator: null, vendorDigest: null, neteaseObject: null, observed: null,
+      lastVerifiedAtMs: null, activeChunk: null, nextChunk: null, prefetch: null,
       controller: new AbortController(), pending: new Set(), readers: new Map(), closing: null, released: false, failure: null };
     records.add(r); return r;
   }
@@ -414,8 +538,8 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
       if (error instanceof MobileServiceError && error.code === 'UNSUPPORTED_FORMAT') diagnose('parser', error);
       throw error;
     }
-    // 与头部独立的远端单字节 Range；不是由首请求成功或非零长度推导 seek。
-    await boundedRange(r, r.source.size - 1, 1, signal); await current(r, signal);
+    // 与头部独立的远端单字节 Range；不是由首请求成功或非零长度推导 seek，也不覆盖首部预读缓存。
+    await fetchUpstreamRange(r, r.source.size - 1, 1, signal); await current(r, signal);
     r.observed = facts; return facts;
   }
   function closeReader(r: LeaseRecord, reader: Reader): Promise<void> {
@@ -427,12 +551,12 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
   }
   function release(r: LeaseRecord): Promise<void> {
     if (r.closing) return r.closing; if (r.released) return Promise.resolve();
-    r.controller.abort();
+    r.controller.abort(); clearBuffers(r);
     const work = (async () => {
       await Promise.all([...r.readers.values()].map(reader => closeReader(r, reader)));
       while (r.pending.size) await Promise.allSettled([...r.pending]);
       if (r.failure) throw r.failure;
-      r.released = true; records.delete(r);
+      r.released = true; records.delete(r); clearBuffers(r);
       for (const id of r.readers.keys()) if (readerOwners.get(id) === r) readerOwners.delete(id);
       r.readers.clear();
     })();
@@ -464,16 +588,26 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
     const selection = r.selection!;
     const lease = {
       account: r.source.account, selection, sourceIdentity: r.source.sourceIdentity, size: r.source.size, expiresAtMs: r.expires, rangeSupported: true,
-      async verify(signal: AbortSignal): Promise<void> { await current(r, signal); await boundedRange(r, 0, 1, signal); await current(r, signal); },
+      async verify(signal: AbortSignal): Promise<void> {
+        await current(r, signal);
+        if (verifyFreshnessMs > 0 && r.lastVerifiedAtMs !== null && clock() - r.lastVerifiedAtMs < verifyFreshnessMs) return;
+        await fetchUpstreamRange(r, 0, 1, signal);
+        await current(r, signal);
+      },
       async renew(signal: AbortSignal): Promise<Readonly<{ expiresAtMs: number }>> {
         await current(r, signal);
+        if (renewReuseMs > 0 && r.lastVerifiedAtMs !== null
+          && clock() - r.born < renewReuseMs && clock() - r.lastVerifiedAtMs < renewReuseMs
+          && r.expires - clock() > 60_000) {
+          return Object.freeze({ expiresAtMs: r.expires });
+        }
         const fresh = captureSource(await refresh(r.scope, selection, signal)); await current(r, signal);
         assertMobileNeteaseAccount(r.scope, fresh.account);
         if (canonical(fresh.account) !== canonical(r.source.account) || fresh.sourceIdentity !== r.source.sourceIdentity
           || fresh.size !== r.source.size || r.vendorDigest && fresh.contentDigest?.value !== r.vendorDigest.value
           || r.neteaseObject && (fresh.contentDigest?.value !== r.neteaseObject.value || !fresh.neteaseObjectTarget)) return fail(409, 'SOURCE_CHANGED');
         // 新URL允许更新；原强ETag、独立强日期或专属内容指纹围栏及实际音频头必须保持。
-        const before = r.source; r.source = fresh;
+        const before = r.source; r.source = fresh; clearBuffers(r);
         try {
           const facts = await observe(r, signal);
           if (!r.observed || canonical(facts) !== canonical(originalObserved)) return fail(409, 'SOURCE_CHANGED');
@@ -482,7 +616,7 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
           await current(r, signal); r.expires = next;
           // 初始准入描述符保持不可变；renew返回新真实期限，避免并发read把续租认成身份变异。
           return Object.freeze({ expiresAtMs: next });
-        } catch (error) { r.source = before; throw error; }
+        } catch (error) { r.source = before; clearBuffers(r); throw error; }
       },
       async read(readId: string, start: number, maxBytes: number, signal: AbortSignal): Promise<Uint8Array> {
         await current(r, signal); const reader = readRecord(r, readId);
@@ -519,7 +653,7 @@ export function createMobileNeteaseHttpStreams(options: MobileNeteaseHttpStreams
       try { const observed = await observe(r, signal); return { lease: leaseObject(r), observed }; }
       catch (error) { await release(r); throw error; }
     },
-    invalidateAccount() { for (const r of records) { r.controller.abort(); void release(r).catch(() => undefined); } },
+    invalidateAccount() { verifiedPublicHosts.clear(); for (const r of records) { clearBuffers(r); r.controller.abort(); void release(r).catch(() => undefined); } },
     close() {
       if (closeOperation) return closeOperation; closed = true;
       closeOperation = Promise.all([...records].map(r => release(r))).then(() => { if (fatal) return fail(503, 'BUSY'); });

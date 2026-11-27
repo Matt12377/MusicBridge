@@ -82,6 +82,8 @@ export interface ActualMobileNeteasePortsOptions {
   fetch?: GatewayFetch;
   artworkFetch?: GatewayFetch;
   privateProviderDiagnostics?: boolean;
+  /** 仅生产/专项测试开启短窗观测缓存复用；注入 fetch 测试默认关闭以保原有逐次上游重读断言。 */
+  reuseObservedTrackCache?: boolean;
 }
 export interface ActualMobileNeteaseAlbumPage {
   account: Readonly<MobileNeteaseAccount>; album: Readonly<MobileUIAlbumRecord>; items: readonly MobileTrack[];
@@ -110,7 +112,7 @@ interface ResolvedMedia { source: Readonly<MobileNeteaseHttpSource>; md5: string
 type DirectoryMedia = { media: ResolvedMedia; unavailable: null } | { media: null; unavailable: 'permission'|'preview'|'url-missing' };
 interface TrackEntry {
   account: Readonly<MobileNeteaseAccount>; track: Readonly<MobileTrack>; observed: Readonly<MobileNeteaseObservedAudio>;
-  mediaBase: string; metadata: MobileJsonValue; born: number;
+  mediaBase: string; metadata: MobileJsonValue; born: number; stream: ResolvedMedia;
 }
 interface AlbumState { raw: MobileRecord; album: Readonly<MobileUIAlbumRecord>; songs: MobileRecord[]; revision: string }
 interface CollectionState { collection: Readonly<MobileDiscoveryCollectionRecord>; ids: string[]; revision: string; diagnostic: CollectionDiagnostic | null }
@@ -445,10 +447,20 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       throw failure;
     }
   }
+  const reuseObservedTrackCache = options.reuseObservedTrackCache ?? (options.fetch === undefined);
+  const TRACK_REUSE_MS = 15_000;
   const cacheKey = (scope: MobileNeteaseScope, rawId: string) => canonical([scope.accountDomain,scope.providerEpoch,rawId]);
   function remember(scope: MobileNeteaseScope, rawId: string, entry: TrackEntry): void {
     const k = cacheKey(scope,rawId); trackCache.delete(k);
     if (trackCache.size >= TRACKS) trackCache.delete(trackCache.keys().next().value!); trackCache.set(k,entry);
+  }
+  function freshTrackEntry(scope: MobileNeteaseScope, rawId: string): TrackEntry | null {
+    if (!reuseObservedTrackCache || !cachedAccount) return null;
+    const entry = trackCache.get(cacheKey(scope, rawId));
+    if (!entry || clock() - entry.born >= TRACK_REUSE_MS) return null;
+    if (canonical(entry.account) !== canonical(cachedAccount.value)) return null;
+    if (entry.stream.source.expiresAtMs <= clock() + 30_000) return null;
+    return entry;
   }
   function resolvedMedia(rawId: string, row: MobileRecord): ResolvedMedia {
     if (typeof row.md5 !== 'string' || !/^[a-fA-F0-9]{32}(?![\s\S])/u.test(row.md5)
@@ -545,7 +557,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       ...songAlbumBinding(scope,rawId,album),editionLabel:text(material.editionLabel,true),observed,availability:'available',
       ...(artworkId ? { artworkId } : {})});
     const checked = mobileCatalogResponseSnapshot('track',facts.track); if(!checked.ok)return busy();
-    const entry:TrackEntry={account:stream.source.account,track:freeze(checked.value),observed,mediaBase:stream.source.sourceIdentity,metadata,born:clock()};
+    const entry:TrackEntry={account:stream.source.account,track:freeze(checked.value),observed,mediaBase:stream.source.sourceIdentity,metadata,born:clock(),stream};
     remember(scope,rawId,entry);return entry;
     });
   }
@@ -574,6 +586,8 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
   }
   async function directoryTrackId(scope:MobileNeteaseScope,publicId:string,signal:AbortSignal):Promise<MobileTrack>{
     const rawId=originalId('nt',publicId);
+    const cached=freshTrackEntry(scope,rawId);
+    if(cached){await current(scope,'acquire',signal,false);return cached.track;}
     const [detail,streams]=await knownTrackReads(signal,async()=>{
       const raw=await songs(scope,[rawId],signal),metadata=providerSync('mapping',()=>raw.map(song=>songMaterial(song))),ids=raw.map(song=>providerId(song.id));
       return{raw,metadata,ids};
@@ -587,6 +601,8 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
   }
   async function trackId(scope: MobileNeteaseScope, publicId: string, signal: AbortSignal): Promise<TrackEntry> {
     const rawId=originalId('nt',publicId);
+    const cached=freshTrackEntry(scope,rawId);
+    if(cached){await current(scope,'acquire',signal,false);return cached;}
     const [detail,stream]=await knownTrackReads(signal,async()=>{
       const values=await songs(scope,[rawId],signal),song=values[0]!,metadata=providerSync('mapping',()=>songMaterial(song)),id=providerId(song.id);
       return{song,metadata,id};
@@ -597,8 +613,16 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     const selection = captureMobileNeteaseSelection(selectionRaw), entry = await trackId(scope,selection.trackId,signal);
     if(!mobileTrackSelectionEquals(selection,{trackId:entry.track.id,source:entry.track.source,versionId:entry.track.versionId,contentRevision:entry.track.contentRevision}))return sourceConsistencyChanged(()=>selectionStage('exact',selection,{trackId:entry.track.id,source:entry.track.source,versionId:entry.track.versionId,contentRevision:entry.track.contentRevision}));return entry;
   }
-  async function refreshSource(scope: MobileNeteaseScope, selection: Readonly<MobileTrackSelection>, signal: AbortSignal): Promise<MobileNeteaseHttpSource> {
-    const rawId = originalId('nt',selection.trackId); let entry=trackCache.get(cacheKey(scope,rawId));
+  async function refreshSource(scope: MobileNeteaseScope, selection: Readonly<MobileTrackSelection>, signal: AbortSignal, allowCached = false): Promise<MobileNeteaseHttpSource> {
+    const rawId = originalId('nt',selection.trackId);
+    if(allowCached){
+      const cached=freshTrackEntry(scope,rawId);
+      if(cached&&mobileTrackSelectionEquals(selection,{trackId:cached.track.id,source:cached.track.source,versionId:cached.track.versionId,contentRevision:cached.track.contentRevision})){
+        await current(scope,'lease',signal,false);
+        return cached.stream.source;
+      }
+    }
+    let entry=trackCache.get(cacheKey(scope,rawId));
     if(!entry||clock()-entry.born>=CACHE_MS||entry.track.versionId!==selection.versionId||entry.track.contentRevision!==selection.contentRevision)entry=await exactTrack(scope,selection,signal);
     const [detail,stream]=await Promise.all([songs(scope,[rawId],signal),media(scope,rawId,signal)]);
     if(canonical(songMaterial(detail[0]!))!==canonical(entry.metadata)||stream.source.sourceIdentity!==entry.mediaBase)return sourceConsistencyChanged(()=>
@@ -606,7 +630,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     return stream.source;
   }
   const http = createMobileNeteaseHttpStreams({assertCurrent:async(scope,stage)=>{await current(scope,stage,new AbortController().signal,false);},
-    refresh:(scope,selection,signal)=>run(scope,signal,(s,owned)=>refreshSource(s,selection,owned),'lease'),now,
+    refresh:(scope,selection,signal)=>run(scope,signal,(s,owned)=>refreshSource(s,selection,owned,false),'lease'),now,
     privateDiagnostics:options.privateProviderDiagnostics===true,...(options.fetch?{fetch:options.fetch}:{})});
   const unsubscribe=client.onMobileAccountInvalidated(event=>{accountGeneration++;cachedAccount=null;trackCache.clear();http.invalidateAccount();
     missingAccountUntil=0;artwork.invalidate();
@@ -922,7 +946,7 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       ||typeof captured.resourceId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?![\s\S])/u.test(captured.resourceId))return invalid();
     const capturedScope=captureMobileNeteaseScope(captured.scope),capturedSelection=captureMobileNeteaseSelection(captured.selection);
     let cleanup:(()=>Promise<void>)|null=null;try{return await run(capturedScope,signal,async(scope,owned)=>{
-    const selection=capturedSelection,source=await refreshSource(scope,selection,owned);
+    const selection=capturedSelection,source=await refreshSource(scope,selection,owned,true);
     const opened=await http.openFromSource(scope,source,selection,owned);cleanup=()=>opened.lease.release();const entry=trackCache.get(cacheKey(scope,originalId('nt',selection.trackId)));
     if(!entry||canonical(entry.observed)!==canonical(opened.observed)){await opened.lease.release();return sourceConsistencyChanged(()=>entry?'provider.source.open.observed':'provider.source.open.cache-missing');}return opened.lease;
   },'lease');}catch(error){if(cleanup){const closeLease=cleanup as ()=>Promise<void>;await closeLease();}throw error;}}};

@@ -54,6 +54,52 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
   if (init.action !== 'initialize') throw new MobileServiceError(400, 'INVALID_REQUEST');
   const key = init.key, privateProviderDiagnostics = init.privateProviderDiagnostics;
   const active = new Map<string, { request: MobileContentCoreRequest; controller: AbortController; flight: Promise<Success> }>();
+  const MAX_ARTWORK_INFLIGHT = 6, MAX_ARTWORK_QUEUE = 64;
+  let artworkInflight = 0;
+  const artworkWaiters: { wake(): void; reject(error: Error): void }[] = [];
+  function acquireArtworkSlot(signal: AbortSignal): Promise<() => void> {
+    if (closing || signal.aborted) return Promise.reject(busy());
+    const release = () => {
+      artworkInflight = Math.max(0, artworkInflight - 1);
+      while (artworkInflight < MAX_ARTWORK_INFLIGHT && artworkWaiters.length > 0) {
+        const next = artworkWaiters.shift()!;
+        next.wake();
+      }
+    };
+    if (artworkInflight < MAX_ARTWORK_INFLIGHT) {
+      artworkInflight++;
+      let released = false;
+      return Promise.resolve(() => { if (!released) { released = true; release(); } });
+    }
+    if (artworkWaiters.length >= MAX_ARTWORK_QUEUE) return Promise.reject(busy());
+    return new Promise<() => void>((resolve, reject) => {
+      let settled = false;
+      const cleanupWaiter = () => { signal.removeEventListener('abort', onAbort); };
+      const waiter = {
+        wake() {
+          if (settled) return;
+          settled = true; cleanupWaiter();
+          if (closing || signal.aborted) { reject(busy()); return; }
+          artworkInflight++;
+          let released = false;
+          resolve(() => { if (!released) { released = true; release(); } });
+        },
+        reject(error: Error) {
+          if (settled) return;
+          settled = true; cleanupWaiter();
+          reject(error);
+        },
+      };
+      const onAbort = () => {
+        const index = artworkWaiters.indexOf(waiter);
+        if (index >= 0) artworkWaiters.splice(index, 1);
+        waiter.reject(busy());
+      };
+      artworkWaiters.push(waiter);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+  }
   type CleanupEntry = {
     request: MobileContentCoreRequest;
     snapshotId: string | null;
@@ -304,18 +350,27 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
       } };
     },
     async artwork(principal: MobilePrincipal, artworkId: string, signal: AbortSignal) {
-      const identity = mobileContentPrincipalFields(principal), selected = await scopeForIdentity(identity, signal), scope = selected.scope;
-      if (scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED');
-      const result = await exchange({ ...base(), action: 'artwork', operation: 'read', scope, artworkId, expectedRevision: null }, signal);
+      const releaseSlot = await acquireArtworkSlot(signal);
+      let result: Success, scope: Readonly<MobileContentScope>, identity: Readonly<MobileContentMainPrincipal>;
+      try {
+        identity = mobileContentPrincipalFields(principal);
+        const selected = await scopeForIdentity(identity, signal);
+        scope = selected.scope;
+        if (scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED');
+        result = await exchange({ ...base(), action: 'artwork', operation: 'read', scope, artworkId, expectedRevision: null }, signal);
+      } finally { releaseSlot(); }
       if (result.action !== 'artwork' || result.kind !== 'artwork') throw new MobileAuthPersistenceError('unknown');
       return { bytes: result.bytes, contentType: result.contentType, revision: result.revision, beforeSend: async () => {
-        current(); signal.throwIfAborted();
-        const latest = await scopeForIdentity(identity, signal);
-        if (!sameMobileContentScope(scope, latest.scope)) throw new MobileServiceError(409, 'SOURCE_CHANGED');
-        const checked = await exchange({ ...base(), action: 'artwork', operation: 'revalidate', scope,
-          artworkId, expectedRevision: result.revision }, signal);
-        if (checked.action !== 'artwork' || checked.kind !== 'artwork-validated') throw new MobileAuthPersistenceError('unknown');
-        current(); signal.throwIfAborted();
+        const releaseValidate = await acquireArtworkSlot(signal);
+        try {
+          current(); signal.throwIfAborted();
+          const latest = await scopeForIdentity(identity, signal);
+          if (!sameMobileContentScope(scope, latest.scope)) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+          const checked = await exchange({ ...base(), action: 'artwork', operation: 'revalidate', scope,
+            artworkId, expectedRevision: result.revision }, signal);
+          if (checked.action !== 'artwork' || checked.kind !== 'artwork-validated') throw new MobileAuthPersistenceError('unknown');
+          current(); signal.throwIfAborted();
+        } finally { releaseValidate(); }
       } };
     },
     async resolveScope(principal: MobilePrincipal, signal: AbortSignal): Promise<Readonly<MobileContentScope>> {
@@ -372,6 +427,7 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
     close(): Promise<void> {
       if (closeFlight) return closeFlight;
       closing = true; closeDeadlineAt = performance.now() + closeMs; key.fill(0);
+      for (const waiter of artworkWaiters.splice(0)) waiter.reject(busy());
       for (const snapshot of held.values()) void snapshot.cancel().catch(() => {});
       for (const pending of active.values()) if (pending.request.action !== 'cancel' && pending.request.action !== 'invalidate-device') pending.controller.abort(busy());
       const quiet = (async () => {
