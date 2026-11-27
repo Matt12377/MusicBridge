@@ -341,7 +341,7 @@ export function createCollectionRepository(options: { filePath: string; stagingR
         const queryIndexesCreated = ensureLocalCatalogQueryIndexes(db);
         if (queryIndexesCreated) options.beforeCommit?.('ensure-local-catalog-query-indexes');
         startupStage('versions', () => verifyVersionDistributionDatabase(db));
-        startupStage('recording-records', () => verifyRecordingRecordDatabase(db));
+        startupStage('recording-records', () => verifyRecordingRecordDatabase(db, { scopedForeignKeyCheck: true }));
         startupStage('recording-workspace', () => verifyRecordingWorkspaceDatabase(db));
         startupStage('provenance', () => verifyCommercialProvenanceDatabase(db));
         startupStage('output-barriers', () => verifyOutputRunBarrierDatabase(db));
@@ -350,7 +350,7 @@ export function createCollectionRepository(options: { filePath: string; stagingR
         startupStage('reference-zips', () => verifyReferenceCatalogZipDatabase(db));
         startupStage('recording-page-search', () => verifyRecordingRecordPageSearch(db));
         startupStage('preparation-sessions', () => verifyPreparationZipSessionDatabase(db));
-        startupStage('recording-prints', () => recoverRecordingPrints(db));
+        startupStage('recording-prints', () => recoverRecordingPrints(db, { scopedForeignKeyCheck: true }));
         // 同事务未提交DDL不保证已改变物理文件戳；实际补建时必须完整重核，不能给旧候选重盖新schema点。
         startupAuditReused = runLocalLibraryStartupAudit({
           db,
@@ -360,7 +360,7 @@ export function createCollectionRepository(options: { filePath: string; stagingR
         });
         startupStage('queue', () => verifyMBQueueDatabase(db, false));
         const publishScanAudit = startupStage('scan-recovery', () => recoverLocalScanJobs(db, 'cold-open'));
-        const attemptCandidate = startupStage('attempt-recovery', () => recoverRecordingAttempts(db, new Date().toISOString(), options.beforeCommit ? undefined : attemptAudit));
+        const attemptCandidate = startupStage('attempt-recovery', () => recoverRecordingAttempts(db, new Date().toISOString(), options.beforeCommit ? undefined : attemptAudit, { scopedForeignKeyCheck: true }));
         options.beforeCommit?.('recover-recording-attempts');
         if(options.beforeCommit)db.exec('COMMIT');else commitLocalCatalogStartupAudit(db);
         publishScanAudit();

@@ -104,21 +104,29 @@ function artwork(db:DatabaseSync,snapshot:dto.RecordingArtworkSnapshot,objects:P
  const v=snapshot.version,row=db.prepare('SELECT data FROM master_artwork_versions WHERE id=?').get(v.id);if(!row||!same(JSON.parse(String(row.data)),v)||masterId&&v.masterVersionId!==masterId)printFail();
  const object=objects.get(v.sha256);if(object.size!==v.size||object.width!==v.width||object.height!==v.height||object.mime!==v.mimeType)printFail();
 }
+const printForeignKeyTables = [
+ 'master_artwork_versions', 'master_artwork_current', 'recording_print_requests',
+ 'recording_print_jobs', 'recording_print_events', 'recording_print_artifacts',
+] as const;
+function hasPrintForeignKeyViolation(db: DatabaseSync, scoped: boolean): boolean {
+ if (!scoped) return Boolean(db.prepare('PRAGMA foreign_key_check').get());
+ return printForeignKeyTables.some(table => Boolean(db.prepare(`PRAGMA foreign_key_check(${table})`).get()));
+}
 /** 只读闭包校验；不依赖record-store，防止完成登记的循环导入。 */
-export function verifyRecordingPrintDatabase(db:DatabaseSync):void {
- verifyPrintDatabase(db,plainObjects(db));
+export function verifyRecordingPrintDatabase(db:DatabaseSync, options?: { scopedForeignKeyCheck?: boolean }):void {
+ verifyPrintDatabase(db,plainObjects(db),options?.scopedForeignKeyCheck === true);
 }
 /** 仅供Attempt已BEGIN IMMEDIATE、无await/写入的单次审计；返回/异常即销毁，不跨调用复用。 */
 export function verifyRecordingPrintSnapshot(db:DatabaseSync,budget:RecordingPrintSnapshotBudget={},certificate?:ObjectAuditCertificateSession):void {
  const objects=snapshotObjects(db,budget,certificate);
- try{verifyPrintDatabase(db,objects);}finally{objects.clear();}
+ try{verifyPrintDatabase(db,objects,false);}finally{objects.clear();}
 }
-function verifyPrintDatabase(db:DatabaseSync,objectAccess:PrintObjectAccessor):void {
+function verifyPrintDatabase(db:DatabaseSync,objectAccess:PrintObjectAccessor,scopedForeignKeyCheck=false):void {
  try{
   const schema=db.prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'recording_print*' OR name GLOB 'master_artwork*'").all();
   const versionedSchema = schema.length === printSchema.length && schema.every(row => printSchema.includes(String(row.sql)));
   const validSchema = versionedSchema || schema.length === legacyPrintSchema.length && schema.every(row => legacyPrintSchema.includes(String(row.sql)));
-  if(!validSchema||db.prepare('PRAGMA foreign_key_check').get())printFail();checkPrintBudgets(db);
+  if(!validSchema||hasPrintForeignKeyViolation(db, scopedForeignKeyCheck))printFail();checkPrintBudgets(db);
   const objects=new Set<string>();
   for(const row of db.prepare('SELECT * FROM master_artwork_versions ORDER BY master_id,sequence').iterate()){
    const version=printParse(row.data,dto.isMasterArtworkVersion);if(version.id!==row.id||version.masterVersionId!==row.master_id||version.sequence!==row.sequence||version.sha256!==row.sha256)printFail();

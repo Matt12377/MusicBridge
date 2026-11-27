@@ -79,7 +79,8 @@ async function openRepository(file: string, required: boolean, check: () => void
     try {
       inspection.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;');
       const version = Number(inspection.prepare('PRAGMA user_version').get()?.user_version);
-      if (!Number.isInteger(version) || version < 1 || version > 34 || !startupAudit && (inspection.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || inspection.prepare('PRAGMA foreign_key_check').all().length)) unavailable();
+      // 当前 schema 34 在紧随其后的工作库 BEGIN IMMEDIATE 事务中会完整执行 PRAGMA integrity_check/foreign_key_check，避免冷启重复扫整库。
+      if (!Number.isInteger(version) || version < 1 || version > 34 || !startupAudit && version < 34 && (inspection.prepare('PRAGMA integrity_check').get()?.integrity_check !== 'ok' || inspection.prepare('PRAGMA foreign_key_check').all().length)) unavailable();
       if (version >= 8 && !startupAudit) verifyVersionDistributionDatabase(inspection);
       if (version >= 25) verifyOutputRunBarrierDatabase(inspection);
       if (version >= 26) verifyPreparationZipDatabase(inspection);

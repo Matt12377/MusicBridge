@@ -281,3 +281,21 @@ test('启动核验缓存：水位前置比对在账本推进时免整库指纹�
     '非水位表变更仍须落回完整内容指纹校验',
   );
 });
+
+test('零写入逻辑页指纹：保存与读取不创建临时snapshot副本，新增WAL页与checkpoint前后指纹一致', async t => {
+  const f = await fixture(t);
+  const { readdir } = await import('node:fs/promises');
+  // 插入多行扩展 WAL 新页（尚未 checkpoint 到主库文件），再校验并保存。
+  f.db.exec("UPDATE preparation_zip_session SET epoch=epoch+1 WHERE id=1");
+  verifyLocalCatalogDatabase(f.db); verifyLocalScanDatabase(f.db);
+  assert.equal(await saveLocalStartupAuditCache(f.db, f.file, { implementationVersion: version }), true);
+  const cacheDir = path.dirname(f.cache);
+  assert.equal((await readdir(cacheDir)).some(name => name.startsWith('snapshot-')), false, '零写入指纹不应生成临时 snapshot-*.sqlite');
+  const beforeCheckpoint = await readLocalStartupAuditCache(f.file, { implementationVersion: version });
+  assert.ok(beforeCheckpoint);
+  f.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  const afterCheckpoint = await readLocalStartupAuditCache(f.file, { implementationVersion: version });
+  assert.ok(afterCheckpoint);
+  assert.equal(afterCheckpoint.fingerprint, beforeCheckpoint.fingerprint, 'WAL checkpoint 前后逻辑页指纹必须逐字节一致');
+  assert.equal((await readdir(cacheDir)).some(name => name.startsWith('snapshot-')), false);
+});

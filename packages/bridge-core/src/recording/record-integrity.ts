@@ -106,23 +106,30 @@ export function recordingReservationMatchesPlan(db: DatabaseSync, physicalId: st
   return dto.isRerecordPermit(permit) && permit.state==='consumed' && permit.mediaPlanId===planId && permit.mediaPlanRevision===mediaRevision;
 }
 
+const recordForeignKeyTables = [
+  'recording_records', 'recording_record_current', 'recording_record_events', 'recording_record_permits',
+] as const;
+function hasRecordForeignKeyViolation(db: DatabaseSync, scoped: boolean): boolean {
+  if (!scoped) return Boolean(db.prepare('PRAGMA foreign_key_check').get());
+  return recordForeignKeyTables.some(table => Boolean(db.prepare(`PRAGMA foreign_key_check(${table})`).get()));
+}
 /** 不依赖处置服务：按不可变事件/首次完成/许可闭包核验，不通过修复生成合法历史。 */
-export function verifyRecordingRecordDatabase(db: DatabaseSync): void {
-  verifyRecordDatabase(db);
+export function verifyRecordingRecordDatabase(db: DatabaseSync, options?: { scopedForeignKeyCheck?: boolean }): void {
+  verifyRecordDatabase(db, undefined, undefined, options?.scopedForeignKeyCheck === true);
 }
 export type RecordingRecordSnapshotBudget = RecordingPrintSnapshotBudget;
 /** Attempt事务审计专用：局部Print结果在本次同步调用结束前丢弃，公开校验不启用。 */
 export function verifyRecordingRecordSnapshot(db: DatabaseSync, budget: RecordingRecordSnapshotBudget = {}, certificate?: ObjectAuditCertificateSession): void {
   if (!db.isTransaction) return recordFail('INVALID_REQUEST');
-  verifyRecordDatabase(db,budget,certificate);
+  verifyRecordDatabase(db,budget,certificate,false);
 }
-function verifyRecordDatabase(db: DatabaseSync, snapshotBudget?: RecordingRecordSnapshotBudget, certificate?: ObjectAuditCertificateSession): void {
+function verifyRecordDatabase(db: DatabaseSync, snapshotBudget?: RecordingRecordSnapshotBudget, certificate?: ObjectAuditCertificateSession, scopedForeignKeyCheck = false): void {
   try {
     const objects=db.prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'recording_record*'").all();
     if (objects.length!==recordSchema.length || objects.some(row=>!recordSchema.includes(String(row.sql)))) return recordFail();
-    if (db.prepare('SELECT 1 FROM recording_record_write_guard').get() || db.prepare('PRAGMA foreign_key_check').get()) return recordFail();
+    if (db.prepare('SELECT 1 FROM recording_record_write_guard').get() || hasRecordForeignKeyViolation(db, scopedForeignKeyCheck)) return recordFail();
     checkRecordingRecordBudgets(db);
-    if(Number(db.prepare('PRAGMA user_version').get()?.user_version)>=21||certificate?.requiresPrintAudit){if(snapshotBudget)verifyRecordingPrintSnapshot(db,snapshotBudget,certificate);else verifyRecordingPrintDatabase(db);}
+    if(Number(db.prepare('PRAGMA user_version').get()?.user_version)>=21||certificate?.requiresPrintAudit){if(snapshotBudget)verifyRecordingPrintSnapshot(db,snapshotBudget,certificate);else verifyRecordingPrintDatabase(db, scopedForeignKeyCheck ? { scopedForeignKeyCheck: true } : undefined);}
     const latestAttempts=new Map<string,LatestAttemptRow>();
     for(const row of db.prepare('SELECT physical_id,id,revision,status FROM recording_attempts ORDER BY rowid').iterate())latestAttempts.set(String(row.physical_id),row as LatestAttemptRow);
     const referencedVisuals=new Set<string>();

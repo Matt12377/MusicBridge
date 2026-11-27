@@ -267,12 +267,12 @@ export function createRecordingAttemptAudit({ maxBytes = MAX_AUDIT_BYTES, maxEnt
     } catch { releaseActiveSavepoint(db); }
     return token;
   }
-  function fullVerify(db: DatabaseSync, maximumBytes: number): { token: RecordingAttemptBudgetToken; baseline: AttemptBudgetBaseline } {
+  function fullVerify(db: DatabaseSync, maximumBytes: number, scopedForeignKeyCheck = false): { token: RecordingAttemptBudgetToken; baseline: AttemptBudgetBaseline } {
     releaseActiveSavepoint(db);
     const epoch = Object.freeze({}); epochs.set(db, epoch);
     const run = new AttemptAuditRun(snapshots.get(db), maxBytes, maxEntries);
     try {
-      const baseline = verifyAttemptDatabase(db, run); snapshots.set(db, run.next);
+      const baseline = verifyAttemptDatabase(db, run, scopedForeignKeyCheck); snapshots.set(db, run.next);
       return { token: issueToken(db, baseline, maximumBytes, epoch), baseline };
     } catch (error) { snapshots.delete(db); epochs.delete(db); appendCertificates.delete(db); throw error; }
   }
@@ -504,11 +504,11 @@ export function createRecordingAttemptAudit({ maxBytes = MAX_AUDIT_BYTES, maxEnt
       appendCertificates.delete(db);
       return fullVerify(db, maximumBytes).token;
     },
-    beginRecovery(db: DatabaseSync, maximumBytes = MAX_ATTEMPT_DATABASE_BYTES): RecordingAttemptRecoverySession {
+    beginRecovery(db: DatabaseSync, maximumBytes = MAX_ATTEMPT_DATABASE_BYTES, scopedForeignKeyCheck = false): RecordingAttemptRecoverySession {
       if (!Number.isSafeInteger(maximumBytes) || maximumBytes < MAX_ATTEMPT_BYTES * 5 || maximumBytes > MAX_ATTEMPT_DATABASE_BYTES) return attemptFail('INVALID_REQUEST');
       releaseActiveSavepoint(db); appendCertificates.delete(db);
       const appendEpoch = Object.freeze({}); pendingAppendEpochs.set(db, appendEpoch);
-      const verified = fullVerify(db, maximumBytes), prior = captureBaseline(db, verified.baseline, maximumBytes);
+      const verified = fullVerify(db, maximumBytes, scopedForeignKeyCheck), prior = captureBaseline(db, verified.baseline, maximumBytes);
       let candidateIssued = false;
       return {
         token: verified.token,
@@ -611,11 +611,12 @@ export function createRecordingAttemptAudit({ maxBytes = MAX_AUDIT_BYTES, maxEnt
   };
 }
 
+const attemptForeignKeyTables = ['recording_attempts', 'recording_attempt_events', 'recording_attempt_receipts'] as const;
 /** 纯只读：验证schema、预算、每条事件可重演、当前头及命令回执的同版本守恒。 */
 export function verifyRecordingAttemptDatabase(db: DatabaseSync): void {
   verifyAttemptDatabase(db);
 }
-function verifyAttemptDatabase(db: DatabaseSync, audit?: AttemptAuditRun): AttemptBudgetBaseline {
+function verifyAttemptDatabase(db: DatabaseSync, audit?: AttemptAuditRun, scopedForeignKeyCheck = false): AttemptBudgetBaseline {
   try {
     const statement = (sql: string) => audit?.statement(db, sql) ?? db.prepare(sql);
     const objects = statement("SELECT sql FROM sqlite_schema WHERE name GLOB 'recording_attempt*'").all();
@@ -643,7 +644,10 @@ function verifyAttemptDatabase(db: DatabaseSync, audit?: AttemptAuditRun): Attem
       bytes += tableBytes;
       if (table === 'recording_attempts') attempts = count; else if (table === 'recording_attempt_events') events = count; else receipts = count;
     }
-    if (bytes > MAX_ATTEMPT_DATABASE_BYTES || statement('PRAGMA foreign_key_check').get()) return attemptFail();
+    const fkViolation = scopedForeignKeyCheck
+      ? attemptForeignKeyTables.some(table => Boolean(statement(`PRAGMA foreign_key_check(${table})`).get()))
+      : Boolean(statement('PRAGMA foreign_key_check').get());
+    if (bytes > MAX_ATTEMPT_DATABASE_BYTES || fkViolation) return attemptFail();
     let active = 0;
     for (const row of statement('SELECT * FROM recording_attempts ORDER BY id').iterate()) {
       const current = parseAttempt(row.data), auditedPlan = audit?.plan(db, String(row.plan_id)), plan = auditedPlan?.plan ?? attemptPlan(db, String(row.plan_id));

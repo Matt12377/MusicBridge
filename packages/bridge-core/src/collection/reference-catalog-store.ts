@@ -165,10 +165,18 @@ function snapshotData(db: DatabaseSync, id: string, context?: VerificationContex
   context?.snapshots.set(id, value); return value;
 }
 
+const referenceForeignKeyTables = [
+  'reference_catalog_revisions', 'reference_catalog_heads', 'reference_catalog_matches', 'reference_catalog_snapshots',
+] as const;
+function hasReferenceForeignKeyViolation(db: DatabaseSync, includeZipReceipts: boolean): boolean {
+  for (const table of referenceForeignKeyTables) if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) return true;
+  return includeZipReceipts && Boolean(db.prepare('PRAGMA foreign_key_check(reference_source_zip_receipts)').get());
+}
+
 /** 备份校验只读复用；不迁移、不修复、不改变当前指针或快照。 */
 export function verifyReferenceCatalogDatabase(db: DatabaseSync): void {
   const context = verificationContext(); verifyDatabase(db, context); verifyModels(db, context);
-  if (db.prepare('PRAGMA foreign_key_check').all().length) return corrupt();
+  if (hasReferenceForeignKeyViolation(db, false)) return corrupt();
 }
 function verifyDatabase(db: DatabaseSync, context: VerificationContext): void {
   for (const [name, sql] of Object.entries(tables)) if (db.prepare('SELECT sql FROM sqlite_master WHERE type=? AND name=?').get('table', name)?.sql !== sql) return corrupt();
@@ -221,7 +229,7 @@ export function verifyReferenceCatalogZipDatabase(db: DatabaseSync): void {
   const context = verificationContext(); verifyDatabase(db, context);
   for (const row of db.prepare('SELECT id FROM reference_source_zip_receipts').iterate()) sourceZipReceiptData(db, String(row.id), context);
   verifyModels(db, context);
-  if (db.prepare('PRAGMA foreign_key_check').all().length) return corrupt();
+  if (hasReferenceForeignKeyViolation(db, true)) return corrupt();
 }
 
 interface Access {

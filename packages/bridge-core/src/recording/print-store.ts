@@ -55,12 +55,14 @@ export function migrateRecordingPrintVersions(db:DatabaseSync):void {
  verifyRecordingPrintDatabase(db);
 }
 /** 仅新Core启动/隔离恢复调用。先校验历史，再恢复打印，不触碰任何录音或输出。 */
-export function recoverRecordingPrints(db:DatabaseSync):void{
- verifyRecordingPrintDatabase(db);
+export function recoverRecordingPrints(db:DatabaseSync, options?: { scopedForeignKeyCheck?: boolean }):void{
+ verifyRecordingPrintDatabase(db, options);
+ let recovered = false;
  for(const row of db.prepare("SELECT id FROM recording_print_jobs WHERE json_extract(data,'$.state')='rendering'").all()){
   const previous=printJob(db,String(row.id));append(db,{...previous,state:'pending',revision:previous.revision+1,updatedAt:now()},'recover');
+  recovered = true;
  }
- verifyRecordingPrintDatabase(db);
+ if (recovered) verifyRecordingPrintDatabase(db, options);
 }
 export function createRecordingPrintStore(access:Access){
  const objectCertificates=access.objectCertificates??createObjectAuditCertificateManager(access.beforeCommit!==undefined);

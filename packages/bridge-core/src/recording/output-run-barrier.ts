@@ -111,7 +111,8 @@ export function verifyOutputRunBarrierDatabase(db: DatabaseSync): void {
   try {
     const objects = db.prepare("SELECT sql FROM sqlite_schema WHERE name GLOB 'output_run_*' AND sql IS NOT NULL").all().map(row => String(row.sql));
     if (objects.length !== schema.length || objects.some(sql => !schema.includes(sql as typeof schema[number]))) return fail();
-    if (db.prepare('PRAGMA foreign_key_check').get()) return fail();
+    if (db.prepare('PRAGMA foreign_key_check(output_run_legacy_attempts)').get()
+      || db.prepare('PRAGMA foreign_key_check(output_run_barrier_events)').get()) return fail();
     const legacy = db.prepare('SELECT count(*) n,COALESCE(sum(length(attempt_id)+length(status)+length(head_sha256)+length(terminal_event_hash)),0) bytes FROM output_run_legacy_attempts').get()!;
     const events = db.prepare('SELECT count(*) n,COALESCE(sum(length(attempt_id)+length(side)+length(run_id)+length(phase)+length(plan_content_hash)+length(audio_sha256)+length(at)+COALESCE(length(reason),0)),0) bytes FROM output_run_barrier_events').get()!;
     if (Number(legacy.n) > 10_000 || Number(legacy.bytes) > 2_000_000 || Number(events.n) > 40_000 || Number(events.bytes) > 12_000_000) return fail();

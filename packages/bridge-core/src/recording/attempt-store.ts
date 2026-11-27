@@ -74,8 +74,8 @@ function append(db: DatabaseSync, before: dto.RecordingAttempt | undefined, afte
 }
 
 /** 调用方拥有事务；必须先验证，绝不以恢复事件掩盖损坏头或历史。 */
-export function recoverRecordingAttempts(db: DatabaseSync, at: string, sharedAudit?: AttemptAudit): RecordingAttemptAppendCandidate | null {
-  const audit = sharedAudit ?? createRecordingAttemptAudit(), session = audit.beginRecovery(db);
+export function recoverRecordingAttempts(db: DatabaseSync, at: string, sharedAudit?: AttemptAudit, options?: { scopedForeignKeyCheck?: boolean }): RecordingAttemptAppendCandidate | null {
+  const audit = sharedAudit ?? createRecordingAttemptAudit(), session = audit.beginRecovery(db, MAX_ATTEMPT_DATABASE_BYTES, options?.scopedForeignKeyCheck === true);
   for (const row of db.prepare("SELECT data FROM recording_attempts WHERE status='in-progress'").all()) {
     const before = parseAttempt(row.data), event = { type: 'recover', at: at < before.updatedAt ? before.updatedAt : at } as const;
     const after = replayAttemptEvent(before.id, attemptPlan(db, before.planVersionId), before, event);
