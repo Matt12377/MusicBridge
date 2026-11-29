@@ -25,6 +25,10 @@ export function createLocalAlbumOwnerRuntime(options: {
   let background: LocalAlbumArtworkBackground | undefined
   let foregroundReads = 0, foregroundQuietUntilMs = 0
   let playbackReads = 0, playbackQuietUntilMs = 0
+  // 移动端持续播放（尤其是 192kHz 高码率分块 Range 拉流）块间间隔常大于 100ms；
+  // 给后台封面发现单独 5 秒让步窗口，避免每两块音频之间抢占 Owner 线程与 SMB NAS。
+  let artworkBackgroundQuietUntilMs = 0
+  const MOBILE_PLAYBACK_ARTWORK_QUIET_MS = 5_000
   let closed = false
   const controlLeases = new Map<string, { release(): void; timer: ReturnType<typeof setTimeout> }>()
   // 仅同Owner的RAM调度提示，不授予读权限；旧token只能归还自身一次。
@@ -42,10 +46,12 @@ export function createLocalAlbumOwnerRuntime(options: {
     if (closed) return () => {}
     const releaseForeground = beginMobileActivity()
     playbackReads++
+    artworkBackgroundQuietUntilMs = Math.max(artworkBackgroundQuietUntilMs, performance.now() + MOBILE_PLAYBACK_ARTWORK_QUIET_MS)
     let released = false
     return () => {
       if (released) return
       released = true; playbackReads--; playbackQuietUntilMs = performance.now() + 100
+      artworkBackgroundQuietUntilMs = Math.max(artworkBackgroundQuietUntilMs, performance.now() + MOBILE_PLAYBACK_ARTWORK_QUIET_MS)
       releaseForeground()
     }
   }
@@ -137,7 +143,7 @@ export function createLocalAlbumOwnerRuntime(options: {
   const queue = options.repository.privateLocalAlbumArtworkQueue
   if (options.datasetId && options.projection && queue) background = createLocalAlbumArtworkBackground({
     datasetId: options.datasetId, queue, assertCurrent: options.assertCurrent,
-    isForegroundBusy: () => foregroundReads > 0 || performance.now() < foregroundQuietUntilMs,
+    isForegroundBusy: () => foregroundReads > 0 || performance.now() < foregroundQuietUntilMs || performance.now() < artworkBackgroundQuietUntilMs,
     ...(options.isBackfillBusy ? { isBackfillBusy: options.isBackfillBusy } : {}),
     async readAdmission(signal) {
       const result = await options.projection!.call('scanReadStatus', {}, { signal })
