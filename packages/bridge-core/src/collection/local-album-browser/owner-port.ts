@@ -308,6 +308,10 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       return result
     }) } : {}),
     ...(mobileSql ? { prepare: () => protect(prepareMobileStructure),
+      isPrepared: (): boolean => {
+        try { return withInventoryRead(() => mobileSql.isPrepared(readRevision())) }
+        catch { return false }
+      },
       structure: (request: LocalAlbumSqlMobileQuery, readOptions?: { signal?: AbortSignal; deadlineAtMs?: number }) => protect(() => readMobileStructure(request, readOptions)), closeStructure: () => mobileSql.close() } : {}),
     ...(indexSql ? { indexRead: (request: LocalAlbumSqlMobileQuery, signal?: AbortSignal) => protect(() => readArtistIndex(request, signal)),
       closeIndex: () => indexSql.close() } : {}),

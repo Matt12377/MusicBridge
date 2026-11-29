@@ -11,7 +11,7 @@ import { SourceWritesError } from './local-source-writes-journal.js';
 import { LocalRelocationError } from './local-relocation-journal.js';
 import { traceDatabase } from '../diagnostics/performance-instrumentation.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
-import { saveLocalStartupAuditCache, captureLocalStartupAuditForActor, type PreparedLocalStartupAudit } from './local-startup-audit-cache.js';
+import { saveLocalStartupAuditCache, captureLocalStartupAuditForActor, captureLiveLocalAuditForActor, type PreparedLocalStartupAudit, type LiveLocalAuditHandoff } from './local-startup-audit-cache.js';
 import { runLocalLibraryStartupAudit } from './local-library-startup-audit.js';
 import { isDatasetCollectionModels, isDatasetLargeCollectionModels, MAX_DATASET_COLLECTION_MODELS, MAX_DATASET_LARGE_COLLECTION_MODELS } from './dataset-owner-protocol.js';
 import { createRecordingPrintStore, migrateRecordingPrints, migrateRecordingPrintVersions, recoverRecordingPrints, type RecordingPrintStore } from '../recording/print-store.js';
@@ -134,6 +134,7 @@ export interface CollectionRepository {
   /** 只保存原连接已核实的派生状态，不签发Source许可。 */
   privateSaveStartupAuditCache?(): Promise<boolean>;
   privateCaptureStartupAudit?(): PreparedLocalStartupAudit | undefined;
+  privateCaptureLiveAudit?(): LiveLocalAuditHandoff | undefined;
   readonly privateStartupAuditReused?: boolean;
   close(): void;
 }
@@ -818,6 +819,10 @@ export function createCollectionRepository(options: { filePath: string; stagingR
     privateCaptureStartupAudit() {
       if (closed || !database || activeSnapshots || options.beforeCommit) return undefined;
       return captureLocalStartupAuditForActor(database, options.filePath);
+    },
+    privateCaptureLiveAudit() {
+      if (closed || !database || activeSnapshots || options.beforeCommit) return undefined;
+      return captureLiveLocalAuditForActor(database, options.filePath);
     },
     async privateSaveStartupAuditCache() {
       if (closed || !database || activeSnapshots || options.beforeCommit) return false;

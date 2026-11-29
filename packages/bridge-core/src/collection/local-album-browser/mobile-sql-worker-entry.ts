@@ -9,7 +9,7 @@ import { mobileSqlFileIdentity } from './mobile-sql-worker.js';
 import { isMobileStructurePage } from './mobile-structure.js';
 import { isArtistIndexCandidatePage } from './artist-index-candidates.js';
 import { isCommandOutboxDatasetId } from '@music-bridge/contracts';
-import { readLocalStartupAuditCache, restoreLocalStartupAuditCache, acceptLocalStartupAuditFromOwner, type PreparedLocalStartupAudit } from '../local-startup-audit-cache.js';
+import { readLocalStartupAuditCache, restoreLocalStartupAuditCache, acceptLocalStartupAuditFromOwner, restoreLiveLocalAuditFromOwner, type PreparedLocalStartupAudit } from '../local-startup-audit-cache.js';
 import type { LocalAlbumLyricsInventory, LocalAlbumSqlMobileQuery, LocalAlbumSqlScope } from './sql-types.js';
 import { logLibraryOperation } from '../../shared/library-operation-log.js';
 
@@ -20,7 +20,7 @@ const exact = (value: unknown, keys: readonly string[]): value is Record<string,
   && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const warmQuery: LocalAlbumSqlMobileQuery = { kind: 'groups', offset: 0, limit: 1, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null };
 type Point = { changes: number; version: number; schema: number; userVersion: number };
-type Input = { jobId: number; kind: 'prepare' | 'read'; scope: LocalAlbumSqlScope & { lyricsRevision?: string }; request: LocalAlbumSqlMobileQuery | null; cancellation: SharedArrayBuffer; queueFromJob: number | null };
+type Input = { jobId: number; kind: 'prepare' | 'read'; scope: LocalAlbumSqlScope & { lyricsRevision?: string }; request: LocalAlbumSqlMobileQuery | null; cancellation: SharedArrayBuffer; queueFromJob: number | null; liveAudit?: unknown };
 const same = (left: Point, right: Point) => left.changes === right.changes && left.version === right.version && left.schema === right.schema && left.userVersion === right.userVersion;
 let db: DatabaseSync | undefined, cancellation: Int32Array | undefined;
 let active: Input | undefined, jobCancellation: Int32Array | undefined, audited: Point | undefined, preparedScope: string | undefined;
@@ -89,7 +89,8 @@ function runJob(input: Input, databaseFile: string, fileIdentity: string): void 
     }
     if (!audited || !same(audited, snapshot)) {
       invalidate(); stage('audit-begin');
-      const reused = restoreLocalStartupAuditCache(db, databaseFile, startupAudit);
+      const reused = restoreLocalStartupAuditCache(db, databaseFile, startupAudit)
+        || restoreLiveLocalAuditFromOwner(db, databaseFile, input.liveAudit);
       startupAudit = undefined;
       if (!reused) verifyLocalCatalogDatabase(db, assertCurrent);
       assertCurrent(); stage('audit-catalog');
@@ -204,7 +205,10 @@ try {
     port.on('message', (message: unknown) => {
       if (closing) return;
       if (exact(message, ['type']) && message.type === 'close') { shutdown(false); return; }
-      if (!exact(message, ['type', 'jobId', 'kind', 'scope', 'request', 'cancellation', 'queueFromJob']) || message.type !== 'job'
+      const jobFields = message && typeof message === 'object' && Object.hasOwn(message, 'liveAudit')
+        ? ['type', 'jobId', 'kind', 'scope', 'request', 'cancellation', 'queueFromJob', 'liveAudit']
+        : ['type', 'jobId', 'kind', 'scope', 'request', 'cancellation', 'queueFromJob'];
+      if (!exact(message, jobFields) || message.type !== 'job'
         || message.queueFromJob !== null && (!Number.isSafeInteger(message.queueFromJob) || Number(message.queueFromJob) < 1 || Number(message.queueFromJob) >= Number(message.jobId))
         || message.jobId !== lastJobId + 1 || !['prepare', 'read'].includes(String(message.kind)) || active
         || !(message.cancellation instanceof SharedArrayBuffer) || message.cancellation.byteLength !== 4

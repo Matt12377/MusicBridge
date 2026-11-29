@@ -8,7 +8,7 @@ import { isMobileStructurePage, type MobileStructurePage } from './mobile-struct
 import { isArtistIndexCandidatePage, type ArtistIndexCandidatePage } from './artist-index-candidates.js';
 import { isCommandOutboxDatasetId } from '@music-bridge/contracts';
 import { catalogTraceEvent } from '../../mobile/catalog-private-trace.js';
-import type { PreparedLocalStartupAudit } from '../local-startup-audit-cache.js';
+import type { PreparedLocalStartupAudit, LiveLocalAuditHandoff } from '../local-startup-audit-cache.js';
 
 export interface MobileSqlWorkerOptions {
   databaseFile: string;
@@ -20,6 +20,8 @@ export interface MobileSqlWorkerOptions {
   queueAudit?: { capture(scope: LocalAlbumSqlScope): object | undefined; continues(before: object, after: object): boolean };
   /** 只由原Owner同步捕获的已核纯锚点；不是Source权限或请求输入。 */
   captureStartupAudit?: () => PreparedLocalStartupAudit | undefined;
+  /** 只在Actor首次独立审计通过且主库经Owner合法推进后，同步捕获当前已核纯快照以跳过全库重核。 */
+  captureLiveAudit?: () => LiveLocalAuditHandoff | undefined;
 }
 export function mobileSqlFileIdentity(file: string): string {
   const stat = lstatSync(file, { bigint: true });
@@ -60,6 +62,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   const isExpectedPage = (value: unknown): value is SqlPage => indexDatasetId ? isArtistIndexCandidatePage(value) : isMobileStructurePage(value);
   let closed = false, fatal: Error | undefined, actor: Actor | undefined, active: Job | undefined;
   let sequence = 0, closeFlight: Promise<void> | undefined, reserved = false;
+  let preparedRevision: string | undefined;
   const waiters: Array<{ start(): void; reject(error: unknown): void }> = [];
   let completedAudit: { actor: Actor; jobId: number; token: object } | undefined;
   const idle: Array<() => void> = [];
@@ -201,10 +204,14 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
         const queueFromJob = queueToken && previous?.actor === current && options.queueAudit?.continues(previous.token, queueToken)
           ? previous.jobId : null;
         completedAudit = undefined;
+        // 仅当 Actor 已完成首次独立审计且无法走队列连续链时，尝试同步交付当前 Owner 活审计纯快照。
+        const liveAudit = current.hasAudited && queueFromJob === null ? (() => {
+          try { return options.captureLiveAudit?.(); } catch { return undefined; }
+        })() : undefined;
         // 令牌仅留在Owner；wire只关联该Actor上一项已成功完成且未撤销的作业。
         if (queueToken) job.queueToken = queueToken;
         catalogTraceEvent('owner.sql.admission', 'ok', { count: 1 });
-        current.worker.postMessage({ type: 'job', jobId: job.id, kind, scope: plainScope, request: request ?? null, cancellation: job.cancellation.buffer, queueFromJob });
+        current.worker.postMessage({ type: 'job', jobId: job.id, kind, scope: plainScope, request: request ?? null, cancellation: job.cancellation.buffer, queueFromJob, ...(liveAudit ? { liveAudit } : {}) });
       } catch {
         rejectActor();
         if (!actor) { job.failure ??= fatal ?? fail(); finishJob(job); }
@@ -217,6 +224,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
       if (!actor || mobileSqlFileIdentity(options.databaseFile) !== actor.fileIdentity) throw changed();
       if (kind === 'read' && !job.page) throw fail();
       if (job.queueToken) completedAudit = { actor, jobId: job.id, token: job.queueToken };
+      preparedRevision = scope.revision;
       successful = true;
       catalogTraceEvent('owner.sql.worker', 'ok', { count: job.page?.items.length ?? 0 });
       return job.page as Page | undefined;
@@ -232,6 +240,9 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
     async prepare(scope: LocalAlbumSqlScope, assertCurrent: () => void): Promise<void> { await execute('prepare', scope, assertCurrent); },
     async read(request: LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope, assertCurrent: () => void): Promise<Page> {
       return (await execute('read', scope, assertCurrent, request))!;
+    },
+    isPrepared(revision: string): boolean {
+      return !closed && !fatal && !!actor && !actor.exited && preparedRevision === revision;
     },
     close(): Promise<void> {
       if (closeFlight) return closeFlight;

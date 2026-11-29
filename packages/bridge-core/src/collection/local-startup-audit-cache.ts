@@ -32,6 +32,12 @@ export interface PreparedLocalStartupAudit {
   scan: unknown;
   compact: unknown;
 }
+export interface LiveLocalAuditHandoff {
+  databaseStamp: DatabaseStamp;
+  catalog: unknown;
+  scan: unknown;
+  compact: unknown;
+}
 export interface LocalStartupAuditCacheOptions { implementationVersion?: string }
 type AuditState = Pick<PreparedLocalStartupAudit, 'catalog' | 'scan' | 'compact'>;
 type SavedAnchor = Omit<PreparedLocalStartupAudit, keyof AuditState> & { file: string; point: Point };
@@ -116,6 +122,44 @@ export function captureLocalStartupAuditForActor(db: DatabaseSync, file: string,
     if (!anchorCurrent(db, file, anchor, implementation) || !same(anchor.cacheStamp, cacheStamp(locations(file).cache))) throw new Error('交付期间原锚点已变化。');
     return result;
   } catch { return undefined; }
+}
+/** 同一已核 Owner 连接在合法写（如扫描批次提交）后，向同进程只读 Actor 交付当前有界纯审计快照，避免在短请求内重跑全库核验。 */
+export function captureLiveLocalAuditForActor(db: DatabaseSync, file: string): LiveLocalAuditHandoff | undefined {
+  if (file === ':memory:' || db.isTransaction) return undefined;
+  try {
+    const before = databaseStamp(file), initial = point(db);
+    const state = captureState(db);
+    if (!state) return undefined;
+    const result = copyLocalAuditSnapshotData({ databaseStamp: before, ...state }) as LiveLocalAuditHandoff;
+    if (!same(initial, point(db)) || !same(before, databaseStamp(file))) return undefined;
+    return result;
+  } catch { return undefined; }
+}
+/** 只在只读 Actor 事务中物理水位与 Owner 交付瞬间逐项一致时恢复；任一偏差立即回退全库核验。 */
+export function restoreLiveLocalAuditFromOwner(db: DatabaseSync, file: string, input: unknown): boolean {
+  if (input === undefined) return false;
+  try {
+    const value = copyLocalAuditSnapshotData(input) as LiveLocalAuditHandoff;
+    const fields = ['databaseStamp', 'catalog', 'scan', 'compact'];
+    if (!db.isTransaction || !value || typeof value !== 'object'
+      || Reflect.ownKeys(value).length !== fields.length || !fields.every(key => Object.hasOwn(value, key))
+      || !same(value.databaseStamp, databaseStamp(file))) return false;
+    if (!restoreLocalCatalogAuditState(db, value.catalog) || !restoreLocalScanAuditState(db, value.scan)) {
+      throw new Error('活审计状态未完整恢复。');
+    }
+    restoreLocalAlbumStartupState(db, undefined);
+    if (value.compact !== null && !restoreLocalAlbumStartupState(db, value.compact)) {
+      throw new Error('专辑纯缓存状态无效。');
+    }
+    if (!same(value.databaseStamp, databaseStamp(file))) throw new Error('恢复期间数据库物理水位已变化。');
+    logLibraryOperation('library', 'worker.audit-live-reuse', 'complete', { code: 'OWNER_LIVE_MATCH' });
+    return true;
+  } catch {
+    clearLocalCatalogAuditState(db);
+    clearLocalScanAuditState(db);
+    restoreLocalAlbumStartupState(db, undefined);
+    return false;
+  }
 }
 /** Worker启动数据只接受原Owner的有界纯快照；实际作业事务还会再次核对物理水位。 */
 export function acceptLocalStartupAuditFromOwner(file: string, input: unknown, options: LocalStartupAuditCacheOptions = {}): PreparedLocalStartupAudit | undefined {

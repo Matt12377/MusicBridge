@@ -120,6 +120,7 @@ export function createLocalAlbumOwnerRuntime(options: {
   const localAlbums = { ...publicService,
     privateMobile: {
       ...(service.privateMobile.prepare ? { prepare: () => foreground(() => service.privateMobile.prepare!()) } : {}),
+      ...(service.privateMobile.isPrepared ? { isPrepared: () => service.privateMobile.isPrepared!() } : {}),
       ...(service.privateMobile.memberIdentity ? { memberIdentity: (...args: Parameters<NonNullable<typeof service.privateMobile.memberIdentity>>) => foregroundSync(() => service.privateMobile.memberIdentity!(...args)) } : {}),
       ...(service.privateMobile.structure ? { structure: (...args: Parameters<NonNullable<typeof service.privateMobile.structure>>) => foreground(() => service.privateMobile.structure!(...args)) } : {}),
       ...(service.privateMobile.indexRead ? { indexRead: (...args: Parameters<NonNullable<typeof service.privateMobile.indexRead>>) => foreground(() => service.privateMobile.indexRead!(...args)) } : {}),
