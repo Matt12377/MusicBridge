@@ -51,6 +51,7 @@ interface SourceRecord {
   prepared: MobilePlaybackPreparedSource | MobilePlaybackPreparingSource | null; dsd: MobileDsdSourceAccess | null; cached: boolean; failure: SourceFailure | null;
   preparation: Promise<MobilePlaybackPreparedSource | MobilePlaybackPreparingSource> | null; closing: Promise<void> | null;
   readers: Set<ReadRecord>; releasePreparationActivity?: () => void;
+  verifiedSelectionRevision: string | null; verifiedRootId: string | null; verifiedRootRevision: string | null;
 }
 
 /** 仅转换原 Scanner 真正报告的编码词汇；扩展名不创造音频参数。 */
@@ -120,7 +121,8 @@ export function createMobileOwnerSourceService(options: {
     if (records.size >= MAX_RECORDS) return busy();
     const record: SourceRecord = { handle, selection: null, fingerprint: null, state: 'released', explicitRelease: true,
       controller: new AbortController(), lane: null, attempt: 0, capture: null, fence: null, releaseHold: null,
-      lease: null, prepared: null, dsd: null, cached: false, failure: null, preparation: null, closing: null, readers: new Set() };
+      lease: null, prepared: null, dsd: null, cached: false, failure: null, preparation: null, closing: null, readers: new Set(),
+      verifiedSelectionRevision: null, verifiedRootId: null, verifiedRootRevision: null };
     records.set(handle, record); return record;
   }
   function selected(selection: MobilePlaybackSourceRequest) {
@@ -154,11 +156,33 @@ export function createMobileOwnerSourceService(options: {
     if (!record.lane || record.lane.record !== record || record.lane.attempt !== record.attempt) return fail(409, 'SOURCE_CHANGED');
     if (!record.capture || !record.fence?.current) return fail(409, 'SOURCE_CHANGED');
   }
+  function selectionRevision(): string {
+    return directory
+      ? options.localAlbums!.privateMobile.revision()
+      : `${collection.localCatalog.privateAlbumBrowserRevision()}:${collection.localScan.privateAlbumBrowserRevision()}`;
+  }
   function current(record: SourceRecord, preparing = false): void {
     currentLease(record, preparing);
     if (!mobileRangeWindowCoreFacts(() => tickets.revalidate(record.capture!.ticketId))) return fail(409, 'SOURCE_CHANGED');
-    try { selected(record.selection!); }
-    catch (error) { if (error instanceof SourceError && error.failure.status === 404) return fail(409, 'SOURCE_CHANGED'); throw error; }
+    try {
+      if (record.verifiedSelectionRevision !== null && record.verifiedRootId !== null && record.verifiedRootRevision !== null) {
+        const currentRevision = selectionRevision();
+        const root = collection.localCatalog.root(record.verifiedRootId);
+        if (currentRevision === record.verifiedSelectionRevision && root.role === 'library' && root.revision === record.verifiedRootRevision) {
+          return;
+        }
+      }
+      const detail = selected(record.selection!);
+      record.verifiedSelectionRevision = selectionRevision();
+      record.verifiedRootId = detail.asset.libraryRootId;
+      record.verifiedRootRevision = detail.asset.rootRevision;
+    } catch (error) {
+      record.verifiedSelectionRevision = null;
+      record.verifiedRootId = null;
+      record.verifiedRootRevision = null;
+      if (error instanceof SourceError && error.failure.status === 404) return fail(409, 'SOURCE_CHANGED');
+      throw error;
+    }
   }
   function permission(record: SourceRecord): ConfirmedLocalSession {
     return { sessionId: record.handle, attempt: record.attempt, isConfirmed() {
@@ -193,6 +217,7 @@ export function createMobileOwnerSourceService(options: {
       record.releaseHold?.(); record.releaseHold = null;
       if (record.capture) tickets.release(record.capture.ticketId);
       record.capture = null; record.fence = null;
+      record.verifiedSelectionRevision = null; record.verifiedRootId = null; record.verifiedRootRevision = null;
       if (record.lane?.record === record) record.lane.record = null;
       record.lane = null; record.lease = null; record.prepared = null; record.state = 'released';
       // 失败prepare直到原真实FD/claims全部收口才让后台取得新准入。
