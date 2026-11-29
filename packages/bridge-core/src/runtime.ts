@@ -396,7 +396,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const roonIntegration = createRoonIntegrationDiagnostics(diagnostics);
   let localDiagnosticSequence = 0;
   const registry = new StreamRegistry();
-  const netease = new NeteaseClient(config.neteaseCookie);
+  const netease = new NeteaseClient(config.neteaseCookie, undefined, undefined, {
+    requestMaximumActive: 14,
+    requestMaximumInteractive: 10,
+    requestMaximumQueued: 64,
+  });
   const qrLogin = new QrLoginStateMachine(netease);
   if (netease.configured) qrLogin.markAuthorized();
   // 仅原生停止的闭集阶段进入既有导出ring；其余Adapter日志保持原通道。

@@ -2,10 +2,11 @@ import { BridgeError } from '../shared/errors.js';
 import type { NeteaseRequestOptions } from './types.js';
 
 export const MAX_NETEASE_REQUEST_TIMEOUT_MS = 10_000;
-const MAXIMUM_ACTIVE_REQUESTS = 8;
-const MAXIMUM_INTERACTIVE_REQUESTS = 6;
+const DEFAULT_MAXIMUM_ACTIVE_REQUESTS = 8;
+const DEFAULT_MAXIMUM_INTERACTIVE_REQUESTS = 6;
 const MAXIMUM_BACKGROUND_REQUESTS = 2;
-const MAXIMUM_QUEUED_REQUESTS = 32;
+const MAXIMUM_QUEUED_REQUESTS = 64;
+const DEFAULT_MAXIMUM_QUEUED_REQUESTS = 32;
 
 export function boundedRequestTimeout(value: number | undefined, fallback = MAX_NETEASE_REQUEST_TIMEOUT_MS): number {
   return value !== undefined && Number.isSafeInteger(value) && value > 0
@@ -66,18 +67,25 @@ interface RequestJob {
   finish(error?: unknown, value?: unknown): void;
 }
 
-/** 播放与后台共用八个物理槽位；后台最多两个，库读取的独立三十二槽位不进入这里。 */
+/** 播放与后台共用物理槽位；后台最多两个，交互并发受上限约束并始终为播放预留专用槽位。 */
 export class NeteaseRequestScheduler {
   private readonly queue: RequestJob[] = [];
   private readonly active = new Set<RequestJob>();
   private activeBackground = 0;
   readonly timeoutMs: number;
   private readonly maximumQueued: number;
+  private readonly maximumActive: number;
+  private readonly maximumInteractive: number;
 
-  constructor(options: { maximumQueued?: number; timeoutMs?: number } = {}) {
+  constructor(options: { maximumQueued?: number; timeoutMs?: number; maximumActive?: number; maximumInteractive?: number } = {}) {
     this.timeoutMs = boundedRequestTimeout(options.timeoutMs);
     this.maximumQueued = options.maximumQueued !== undefined && Number.isSafeInteger(options.maximumQueued) && options.maximumQueued > 0
-      ? Math.min(options.maximumQueued, MAXIMUM_QUEUED_REQUESTS) : MAXIMUM_QUEUED_REQUESTS;
+      ? Math.min(options.maximumQueued, MAXIMUM_QUEUED_REQUESTS) : DEFAULT_MAXIMUM_QUEUED_REQUESTS;
+    this.maximumActive = options.maximumActive !== undefined && Number.isSafeInteger(options.maximumActive) && options.maximumActive >= 4
+      ? Math.min(options.maximumActive, 16) : DEFAULT_MAXIMUM_ACTIVE_REQUESTS;
+    const maxAllowedInteractive = Math.max(2, this.maximumActive - 2);
+    this.maximumInteractive = options.maximumInteractive !== undefined && Number.isSafeInteger(options.maximumInteractive) && options.maximumInteractive >= 2
+      ? Math.min(options.maximumInteractive, maxAllowedInteractive) : Math.min(DEFAULT_MAXIMUM_INTERACTIVE_REQUESTS, maxAllowedInteractive);
   }
 
   run<T>(operation: (timeoutMs: number) => Promise<T>, options: NeteaseRequestOptions, isCurrent: () => boolean): Promise<T> {
@@ -122,15 +130,15 @@ export class NeteaseRequestScheduler {
   }
 
   private canStart(priority: RequestJob['priority']): boolean {
-    if (this.active.size >= MAXIMUM_ACTIVE_REQUESTS) return false;
+    if (this.active.size >= this.maximumActive) return false;
     if (priority === 'playback') return true;
-    // 移动端交互浏览最多占用 6 槽，始终为播放预留至少 2 个立即可用的并发槽。
-    if (priority === 'interactive') return this.active.size < MAXIMUM_INTERACTIVE_REQUESTS;
+    // 移动端交互浏览最多占用 maximumInteractive 槽，始终为播放预留至少 2 个立即可用的并发槽。
+    if (priority === 'interactive') return this.active.size < this.maximumInteractive;
     return this.activeBackground < MAXIMUM_BACKGROUND_REQUESTS;
   }
 
   private drain(): void {
-    while (this.queue.length && this.active.size < MAXIMUM_ACTIVE_REQUESTS) {
+    while (this.queue.length && this.active.size < this.maximumActive) {
       const playback = this.queue.findIndex(job => job.priority === 'playback');
       if (playback >= 0 && this.canStart('playback')) {
         const job = this.queue.splice(playback, 1)[0]!;

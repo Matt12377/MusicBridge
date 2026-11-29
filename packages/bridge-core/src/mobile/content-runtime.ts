@@ -531,7 +531,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       mobileCapabilitySync('core.initialize.assemble', () => {
         actual = createActualMobileNeteasePorts({ client: options.netease, serverId: input.serverId,
           datasetId: input.datasetId, ownerEpoch: binding.epoch, identityKey32: child('PROVIDER_IDENTITY'), assertCurrent: fence,
-          ...(options.streamFetch ? { fetch: options.streamFetch } : {}),
+          ...(options.streamFetch ? { fetch: options.streamFetch } : { recommendedConcurrency: 6, chartsConcurrency: 8 }),
           ...(options.artworkFetch ? { artworkFetch: options.artworkFetch } : {}),
           privateProviderDiagnostics: input.privateProviderDiagnostics === true });
         const catalog = createMobileNeteaseCatalogService({ port: actual.catalog,

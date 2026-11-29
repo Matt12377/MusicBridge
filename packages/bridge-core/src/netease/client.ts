@@ -180,6 +180,8 @@ interface NeteaseClientOptions {
   snapshotReadTimeoutMs?: number;
   requestMaximumQueued?: number;
   requestTimeoutMs?: number;
+  requestMaximumActive?: number;
+  requestMaximumInteractive?: number;
   /** 生产自动开启移动端只读响应短缓存与单飞去重；测试注入合成 api 时默认关闭。 */
   mobileReadCache?: boolean;
 }
@@ -355,6 +357,8 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     this.requestScheduler = new NeteaseRequestScheduler({
       ...(options.requestMaximumQueued === undefined ? {} : { maximumQueued: options.requestMaximumQueued }),
       ...(options.requestTimeoutMs === undefined ? {} : { timeoutMs: options.requestTimeoutMs }),
+      ...(options.requestMaximumActive === undefined ? {} : { maximumActive: options.requestMaximumActive }),
+      ...(options.requestMaximumInteractive === undefined ? {} : { maximumInteractive: options.requestMaximumInteractive }),
     });
     const providerApi = api ?? loadApi();
     const traced = process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? traceProviderApi(providerApi) : providerApi;
@@ -1214,16 +1218,16 @@ function mobileReadCacheTtlMs(operation: NeteaseMobileReadRequest['operation']):
     case 'artist-albums':
     case 'song-detail':
     case 'lyrics':
-      return 120_000;
+      return 300_000;
     case 'recommended-playlists':
     case 'charts':
     case 'new-albums':
     case 'daily':
     case 'user-playlists':
     case 'directory-search':
-      return 60_000;
+      return 180_000;
     case 'streams':
-      return 30_000;
+      return 90_000;
     case 'stream':
     case 'personal-fm':
       return 0;

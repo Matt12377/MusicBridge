@@ -84,6 +84,9 @@ export interface ActualMobileNeteasePortsOptions {
   privateProviderDiagnostics?: boolean;
   /** 仅生产/专项测试开启短窗观测缓存复用；注入 fetch 测试默认关闭以保原有逐次上游重读断言。 */
   reuseObservedTrackCache?: boolean;
+  /** 生产可提升发现页推荐歌单/榜单详情的受控并发度；默认保持 2 / 5 兼容既有单测峰值断言。 */
+  recommendedConcurrency?: number;
+  chartsConcurrency?: number;
 }
 export interface ActualMobileNeteaseAlbumPage {
   account: Readonly<MobileNeteaseAccount>; album: Readonly<MobileUIAlbumRecord>; items: readonly MobileTrack[];
@@ -403,11 +406,17 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     assertMobileNeteaseAccount(scope, account); if (!client.configured) throw new MobileServiceError(403, 'RESOURCE_REVOKED');
     await fence(scope, effectiveStage); signal.throwIfAborted(); ready(); return scope;
   }
-  async function api(scope: MobileNeteaseScope, request: NeteaseMobileReadRequest, signal: AbortSignal): Promise<MobileRecord> {
+  const recommendedConcurrency = options.recommendedConcurrency !== undefined && Number.isSafeInteger(options.recommendedConcurrency) && options.recommendedConcurrency >= 1
+    ? Math.min(options.recommendedConcurrency, 8) : 2;
+  const chartsConcurrency = options.chartsConcurrency !== undefined && Number.isSafeInteger(options.chartsConcurrency) && options.chartsConcurrency >= 1
+    ? Math.min(options.chartsConcurrency, 10) : 5;
+  async function api(scope: MobileNeteaseScope, request: NeteaseMobileReadRequest, signal: AbortSignal,
+    priorityOverride?: 'playback' | 'interactive' | 'background'): Promise<MobileRecord> {
     await current(scope, 'acquire', signal);
     const streaming = request.operation === 'stream' || request.operation === 'streams';
     const phase = streaming ? 'stream' : request.operation === 'song-detail' ? 'song-detail' : 'feed';
-    const raw = await providerStep(phase, () => client.mobileRead(request,{signal,timeoutMs:REQUEST_MS,priority:streaming?'playback':'interactive'}));
+    const priority = priorityOverride ?? (streaming ? 'playback' : 'interactive');
+    const raw = await providerStep(phase, () => client.mobileRead(request,{signal,timeoutMs:REQUEST_MS,priority}));
     await current(scope, 'acquire', signal, false); if (raw.providerEpoch !== scope.providerEpoch) return changed();
     return providerSync(phase, () => response(raw.response));
   }
@@ -654,8 +663,9 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     const album=albumRecord(scope,raw,values),revision='nr:'+digest('NETEASE_ALBUM',[album,values.map(songMaterial)]);return{raw,album,songs:values,revision};
     });
   }
-  async function collectionState(scope: MobileNeteaseScope, publicId: string, kind: 'playlist'|'chart', signal: AbortSignal, observed?: MobileRecord): Promise<CollectionState> {
-    const rawId=originalId(kind==='chart'?'nch':'np',publicId), body=observed??await api(scope,{operation:'playlist-detail',id:rawId},signal);
+  async function collectionState(scope: MobileNeteaseScope, publicId: string, kind: 'playlist'|'chart', signal: AbortSignal, observed?: MobileRecord,
+    priorityOverride?: 'interactive' | 'background'): Promise<CollectionState> {
+    const rawId=originalId(kind==='chart'?'nch':'np',publicId), body=observed??await api(scope,{operation:'playlist-detail',id:rawId},signal,priorityOverride);
     return providerSync('mapping', () => {
     const p=mappingSync('provider.content.mapping.collection-identity',()=>{if(!mobileRecord(body.playlist)||providerId(body.playlist.id)!==rawId)return changed();return body.playlist;});
     if(!Array.isArray(p.trackIds))return mappingFailure('provider.content.collection.track-ids-missing');
@@ -673,8 +683,8 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
     });
   }
   async function recommendedCollection(scope: MobileNeteaseScope, publicId: string, signal: AbortSignal,
-    onInvalid: (body: MobileRecord) => void): Promise<CollectionState | null> {
-    const rawId=originalId('np',publicId),body=await api(scope,{operation:'playlist-detail',id:rawId},signal);
+    onInvalid: (body: MobileRecord) => void, priorityOverride?: 'interactive' | 'background'): Promise<CollectionState | null> {
+    const rawId=originalId('np',publicId),body=await api(scope,{operation:'playlist-detail',id:rawId},signal,priorityOverride);
     // 只隔离本次已通过API/账户围栏的局部数据；网络、登录、取消和投影错误均不捕获。
     // 预检不修补计数或成员；合格者仍交原collectionState生成真实同次修订。
     const p=body.playlist,nativeId=(value:unknown):string|null=>typeof value==='string'&&/^[1-9][0-9]{0,31}(?![\s\S])/u.test(value)
@@ -853,22 +863,24 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
         }
         case 'listNeteaseRecommendedPlaylists':case 'listNeteaseCharts':{
           const kind=input.operation==='listNeteaseCharts'?'chart':'playlist';
-          const upstream=await api(scope,kind==='chart'?{operation:'charts'}:{operation:'recommended-playlists',limit:RECOMMENDED_CANDIDATES},signal);
+          // 续页（offset > 0）属于后台补齐，降级为 background 避免阻塞用户点击歌单/专辑雷达或首屏加载。
+          const pagePriority = input.offset > 0 ? 'background' : 'interactive';
+          const upstream=await api(scope,kind==='chart'?{operation:'charts'}:{operation:'recommended-playlists',limit:RECOMMENDED_CANDIDATES},signal,pagePriority);
           const ids=providerSync('mapping',()=>{const feed=rows(kind==='chart'?upstream.list:upstream.result,kind==='chart'?100:RECOMMENDED_CANDIDATES),values=feed.map(v=>id(kind==='chart'?'nch':'np',v.id));if(new Set(values).size!==values.length)return changed();return values;});
           // 本批推荐固定最多10候选；超量拒绝，完整资格化后供容量10单页或更小容量严格分页。
           const rejected:{first?:MobileRecord}={};
-          const qualified=kind==='playlist'?(await mapBounded(ids,2,publicId=>recommendedCollection(scope,publicId,signal,
-            body=>{if(publicId===ids[0])rejected.first=body;})))
+          const qualified=kind==='playlist'?(await mapBounded(ids,recommendedConcurrency,publicId=>recommendedCollection(scope,publicId,signal,
+            body=>{if(publicId===ids[0])rejected.first=body;},pagePriority)))
             .filter((value):value is CollectionState=>value!==null):null;
           if(qualified!==null&&ids.length>0&&qualified.length===0){
             // 非空feed全部失格时，用同次第一项原详情保留原严格错误及闭集首因，不重读API。
-            if(rejected.first)await collectionState(scope,ids[0]!,'playlist',signal,rejected.first);
+            if(rejected.first)await collectionState(scope,ids[0]!,'playlist',signal,rejected.first,pagePriority);
             return changed();
           }
           const revision='nr:'+digest('NETEASE_COLLECTION_FEED',qualified===null?[kind,ids]:[kind,RECOMMENDED_POLICY,RECOMMENDED_CANDIDATES,qualified.map(value=>value.collection)]);
           if(input.expectedRevision!==null&&input.expectedRevision!==revision)return changed();
           const p=page(input,qualified?.length??ids.length);nextOffset=p.next;
-          const selected=qualified===null?await mapBounded(ids.slice(p.start,p.end),5,publicId=>collectionState(scope,publicId,kind,signal)):qualified.slice(p.start,p.end);
+          const selected=qualified===null?await mapBounded(ids.slice(p.start,p.end),chartsConcurrency,publicId=>collectionState(scope,publicId,kind,signal,undefined,pagePriority)):qualified.slice(p.start,p.end);
           body={accountDomain:scope.accountDomain,feedRevision:revision,items:selected.map(v=>v.collection),nextCursor:null};ctx=context(scope,revision,{limit:input.limit,pageOffset:input.offset});break;
         }
         case 'listNeteaseNewAlbums':{
