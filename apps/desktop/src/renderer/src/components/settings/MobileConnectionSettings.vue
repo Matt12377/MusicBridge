@@ -10,10 +10,21 @@ const busy = ref(false), message = ref(''), permit = ref<{ pairingSecret: string
 const labels = { off: '已关闭', starting: '启动中', ready: '可配对', closing: '关闭中', failed: '连接未就绪' }
 const connection = computed(() => settings.value?.connection ? JSON.stringify(settings.value.connection, null, 2) : '')
 const tailscalePath = computed(() => settings.value?.connectionPaths?.paths.find(value => value.kind === 'tailscale'))
+const tailscaleReady = computed(() => settings.value?.tailscaleState === 'ready' && !!tailscalePath.value)
 const tailscaleHost = computed(() => tailscalePath.value ? new URL(tailscalePath.value.baseURL).hostname : '')
-const tailscaleIPEntry = computed(() => tailscalePath.value && Number(new URL(tailscalePath.value.baseURL).port || 443) === MOBILE_CONNECTION_DEFAULT_PORT)
+const tailscalePort = computed(() => tailscalePath.value ? Number(new URL(tailscalePath.value.baseURL).port || 443) : null)
+const tailscaleIPEntry = computed(() => tailscaleReady.value && tailscalePort.value === MOBILE_CONNECTION_DEFAULT_PORT)
+const tailscaleConnection = computed(() => tailscalePath.value && settings.value?.connectionPaths
+  ? JSON.stringify({
+      schemaVersion: 1,
+      serverId: settings.value.connectionPaths.serverId,
+      baseURL: tailscalePath.value.baseURL,
+      certificatePEM: tailscalePath.value.certificatePEM,
+      certificateSha256: tailscalePath.value.certificateSha256,
+    }, null, 2)
+  : '')
 const tailscaleLabels = { off: '未开启', unavailable: '尚未就绪', ready: '服务可用', failed: '入口暂不可用' }
-let active = true, generation = 0, expiry: ReturnType<typeof setTimeout> | undefined
+let active = true, generation = 0, expiry: ReturnType<typeof setTimeout> | undefined, pollTimer: ReturnType<typeof setInterval> | undefined
 function clearPermit() { clearTimeout(expiry); permit.value = null }
 async function refresh() {
   const own = ++generation
@@ -56,8 +67,14 @@ async function revoke(deviceId: string) {
   finally { if (active) busy.value = false }
 }
 async function copy(value: string) { try { await navigator.clipboard.writeText(value); message.value = '已复制。' } catch { message.value = '复制未完成，可直接选择下面的文本。' } }
-onMounted(() => { if (capable) void refresh() })
-onUnmounted(() => { active = false; generation++; clearPermit() })
+onMounted(() => {
+  if (!capable) return
+  void refresh()
+  pollTimer = setInterval(() => {
+    if (active && !busy.value && settings.value?.enabled) void refresh()
+  }, 5000)
+})
+onUnmounted(() => { active = false; generation++; clearPermit(); if (pollTimer) { clearInterval(pollTimer); pollTimer = undefined } })
 </script>
 
 <template>
@@ -81,10 +98,10 @@ onUnmounted(() => { active = false; generation++; clearPermit() })
         <div v-if="settings.host !== '127.0.0.1'" class="setting-row tailscale-entry" data-mobile-tailscale-entry>
           <div class="row-copy"><h4>Tailscale</h4>
             <p v-if="tailscaleIPEntry">在 iPhone 的“连接电脑 → Tailscale”中输入这个 IP，再填写这台 Mac 自动显示的六位验证码。已配对设备切换路径无需重复配对。</p>
-            <p v-else-if="tailscalePath">当前 Tailscale 服务使用自定义端口，请使用高级连接入口。仅输入 IP 的入口使用标准端口 45391。</p>
+            <p v-else-if="tailscaleReady && tailscalePath">当前 Tailscale 服务使用自定义端口 {{ tailscalePort }}，请点击右侧“复制 Tailscale 资料”，并在 iPhone 的“高级连接”中导入。仅输入 IP 的入口固定使用标准端口 45391。</p>
             <p v-else>请在这台 Mac 上保持 Tailscale 运行；iPhone 也需接入同一 Tailscale 网络。局域网连接不受影响。</p>
           </div>
-          <div class="row-actions tailscale-actions"><span class="status-badge" :class="{ 'is-ready': !!tailscalePath }" role="status">{{ tailscalePath ? '服务可用' : tailscaleLabels[settings.tailscaleState ?? 'unavailable'] }}</span><code v-if="tailscaleHost" class="tailscale-host">{{ tailscaleHost }}</code><button v-if="tailscaleIPEntry" type="button" class="secondary-button" @click="copy(tailscaleHost)">复制 IP</button></div>
+          <div class="row-actions tailscale-actions"><span class="status-badge" :class="{ 'is-ready': tailscaleReady }" role="status">{{ tailscaleReady ? '服务可用' : tailscaleLabels[settings.tailscaleState ?? 'unavailable'] }}</span><code v-if="tailscaleReady && tailscaleHost" class="tailscale-host">{{ tailscaleIPEntry ? tailscaleHost : `${tailscaleHost}:${tailscalePort}` }}</code><button v-if="tailscaleIPEntry" type="button" class="secondary-button" @click="copy(tailscaleHost)">复制 IP</button><button v-else-if="tailscaleReady && tailscaleConnection" type="button" class="secondary-button" @click="copy(tailscaleConnection)">复制 Tailscale 资料</button></div>
         </div>
         <details class="settings-disclosure">
           <summary>旧版客户端配对</summary>

@@ -105,3 +105,50 @@ test('auxiliary can provide a verified LAN path when the explicitly configured p
   assert.equal(f.manager.state, 'ready'); assert.equal(f.bindings.size, 2); assert.equal(f.added[0]!.baseURL, 'https://10.99.0.1:45391');
   assert.equal(f.added[0]!.serverId, f.primary.serverId); await f.assertPrimaryUnchanged();
 });
+
+test('auxiliary Tailscale certificate rotates automatically when expired while preserving serverId and primary', async t => {
+  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const directory = await mkdtemp(path.join(parent, 'mousa-aux-expiry-')), key = randomBytes(32);
+  const protector: MobileSecretProtector = {
+    encryptString(value) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
+      const bytes = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), bytes]); },
+    decryptString(value) { const cipher = createDecipheriv('aes-256-gcm', key, value.subarray(0, 12)); cipher.setAuthTag(value.subarray(12, 28));
+      return Buffer.concat([cipher.update(value.subarray(28)), cipher.final()]).toString('utf8'); },
+  };
+  const rootOptions = { directory: path.join(directory, 'identity'), hosts: ['10.99.0.1'], secretProtector: protector };
+  const root = await loadOrCreateMobileIdentity(rootOptions);
+  const primary: MobilePublicConnectionConfiguration = { schemaVersion: 1, serverId: root.serverId, baseURL: 'https://10.99.0.1:45391',
+    certificatePEM: root.certificatePEM, certificateSha256: root.certificateSha256 };
+  let clock = Date.now(), factories = 0;
+  const added: MobilePublicConnectionConfiguration[] = [], closed: string[] = [];
+  const manager = createMobileAuxiliaryListener({
+    primary, directory: path.join(directory, 'endpoints'), protector,
+    addresses: () => ['127.0.0.1', '10.99.0.1', '100.100.100.10'],
+    probeTailscale: async () => '100.100.100.10',
+    assertCurrent() {},
+    now: () => clock,
+    loadRootIdentity: () => loadOrCreateMobileIdentity(rootOptions),
+    add: connection => { added.push(connection); },
+    remove: () => {},
+    createServer(input) {
+      factories++;
+      const cert = new X509Certificate(input.tls.cert);
+      const baseURL = `https://${input.host}:${input.port}`;
+      const certificateSha256 = createHash('sha256').update(cert.raw).digest('hex');
+      return {
+        async start() { return { baseUrl: baseURL, certificateSha256 }; },
+        async close() { closed.push(baseURL); },
+      };
+    },
+  });
+  t.after(async () => { await manager.close().catch(() => {}); root.authKey.fill(0); key.fill(0); await rm(directory, { recursive: true, force: true }); });
+  await manager.start();
+  assert.equal(manager.state, 'ready'); assert.equal(factories, 1);
+  // 推进时钟超过 365 天有效期，触发在线复查与退役重签
+  clock = Date.parse(new X509Certificate(added[0]!.certificatePEM).validTo) + 1000;
+  await manager.reconcile();
+  assert.equal(manager.state, 'ready');
+  assert.equal(closed.length, 1);
+  assert.equal(factories, 2);
+  assert.equal(added[1]!.serverId, root.serverId);
+});

@@ -254,6 +254,10 @@ export async function loadOrCreateMobileIdentity(options: MobileTlsIdentityOptio
       if (options.rotateOnExpiry && error instanceof MobileTlsIdentityError && error.code === 'IDENTITY_INVALID') {
         const subject = await readIdentityForRotation(file, protector, hosts)
         if (!subject) throw error
+        if (shared && (subject.serverId !== shared.serverId || !timingSafeEqual(subject.authKey, shared.authKey))) {
+          subject.authKey.fill(0)
+          throw error
+        }
         rotatedSubject = subject; rotating = true
       } else throw error
     }

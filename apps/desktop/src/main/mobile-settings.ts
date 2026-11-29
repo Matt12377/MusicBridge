@@ -69,11 +69,39 @@ export function createMobileConnectionSettings(options: {
       onCancel(requestId: string): void }): Promise<void>;
     dismiss(requestId: string): void;
   };
+  /** 测试可控的主接口恢复轮询间隔；生产默认 5000ms（退避至 30000ms）。 */
+  recoveryIntervalMs?: number;
 }) {
   if (!path.isAbsolute(options.directory) || options.directory.includes('\0')) throw new Error('移动连接存储位置无效。');
   let pref: Preference = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: defaultPort };
   let state: MobileConnectionSettings['state'] = 'off', epoch = 0, closing = false, queued = 0;
   let serial = Promise.resolve(), closeFlight: Promise<void> | undefined, stopFlight: Promise<void> | undefined;
+  let waitingForHost = false, recoveryAttempt = 0;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  const baseRecoveryMs = Math.max(20, options.recoveryIntervalMs ?? 5_000);
+  function clearRecovery(): void {
+    if (recoveryTimer !== undefined) { clearTimeout(recoveryTimer); recoveryTimer = undefined; }
+    recoveryAttempt = 0;
+  }
+  function scheduleRecovery(): void {
+    if (closing || !pref.enabled || active || stopFlight || !waitingForHost || recoveryTimer !== undefined) return;
+    const delayMs = Math.min(30_000, baseRecoveryMs * (1 << Math.min(recoveryAttempt, 3)));
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = undefined;
+      if (closing || !pref.enabled || active || stopFlight || !waitingForHost) return;
+      if (!options.isCoreReady() || !hosts().includes(pref.host)) {
+        recoveryAttempt++;
+        scheduleRecovery();
+        return;
+      }
+      void exclusive(async () => {
+        if (closing || !pref.enabled || active || stopFlight || !waitingForHost) return;
+        try { await start(); }
+        catch { state = 'failed'; recoveryAttempt++; scheduleRecovery(); }
+      }).catch(() => {});
+    }, delayMs);
+    recoveryTimer.unref();
+  }
   let active: { epoch: number; server: ReturnType<typeof createMobileHttpsServer>; service: ReturnType<typeof createMobileBackend>;
     pairing?: PairingBootstrap; connection: NonNullable<MobileConnectionSettings['connection']>;
     connections: Map<string, MobilePublicConnectionConfiguration>; auxiliary: ReturnType<typeof createMobileAuxiliaryListener> } | undefined;
@@ -113,7 +141,13 @@ export function createMobileConnectionSettings(options: {
     return pending;
   }
   async function start(): Promise<void> {
-    if (closing || !pref.enabled || !options.isCoreReady() || !hosts().includes(pref.host)) return busy();
+    if (closing || !pref.enabled) return busy();
+    if (!options.isCoreReady() || !hosts().includes(pref.host)) {
+      waitingForHost = true;
+      return busy();
+    }
+    waitingForHost = false;
+    clearRecovery();
     const generation = ++epoch; state = 'starting';
     const datasetId = await options.currentDataset();
     if (!isMobileId(datasetId) || generation !== epoch || closing || !options.isCoreReady()) return busy();
@@ -242,6 +276,13 @@ export function createMobileConnectionSettings(options: {
   }
   return {
     get: async (): Promise<MobileConnectionSettings> => {
+      if (!active && pref.enabled && waitingForHost && !closing && !stopFlight && options.isCoreReady() && hosts().includes(pref.host)) {
+        await exclusive(async () => {
+          if (closing || !pref.enabled || active || stopFlight || !waitingForHost) return;
+          try { await start(); }
+          catch { state = 'failed'; scheduleRecovery(); }
+        }).catch(() => {});
+      }
       const own = active;
       if (!own || state !== 'ready' && state !== 'failed') return snapshot();
       try {
@@ -255,10 +296,10 @@ export function createMobileConnectionSettings(options: {
       if (!closed(value, ['enabled', 'host', 'port']) || !preference({ schemaVersion: 1, ...value }) || !hosts().includes(String(value.host))) return Promise.reject(new Error('请选择本机私有地址和有效端口。'));
       const intent = { schemaVersion: 1, enabled: value.enabled, host: value.host, port: value.port } as Preference;
       return exclusive(async () => {
-        if (closing) return busy(); state = 'closing'; await stop();
+        if (closing) return busy(); waitingForHost = false; clearRecovery(); state = 'closing'; await stop();
         try { await save(intent); } catch { state = 'failed'; return busy(); } pref = intent;
         if (!pref.enabled) { state = 'off'; return snapshot(); }
-        try { await start(); } catch { state = 'failed'; }
+        try { await start(); } catch { state = 'failed'; if (waitingForHost) scheduleRecovery(); }
         const own = active;
         const currentState: string = state;
         if (own && currentState === 'ready' && !closing) {
@@ -296,17 +337,18 @@ export function createMobileConnectionSettings(options: {
           const value: unknown = JSON.parse(bytes); if (!preference(value)) throw new Error('偏好无效。'); pref = value;
         } catch { pref = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: defaultPort }; }
         finally { await handle?.close().catch(() => {}); }
-        if (pref.enabled) { try { await start(); } catch { state = 'failed'; } }
+        if (pref.enabled) { try { await start(); } catch { state = 'failed'; if (waitingForHost) scheduleRecovery(); } }
       });
     },
     suspend(): void {
       // 同步封住旧请求；随后关闭自有 listener/Auth。只恢复原明确信任偏好。
+      waitingForHost = false; clearRecovery();
       epoch++; state = pref.enabled ? 'failed' : 'off'; void exclusive(stop).catch(() => {});
     },
-    resume(): void { if (pref.enabled && !closing) void exclusive(async () => { await stop(); try { await start(); } catch { state = 'failed'; } }).catch(() => {}); },
+    resume(): void { if (pref.enabled && !closing) void exclusive(async () => { await stop(); try { await start(); } catch { state = 'failed'; if (waitingForHost) scheduleRecovery(); } }).catch(() => {}); },
     close(): Promise<void> {
       if (closeFlight) return closeFlight;
-      closing = true; epoch++; state = 'closing';
+      closing = true; waitingForHost = false; clearRecovery(); epoch++; state = 'closing';
       // 关闭不占普通请求额度，必须等待已接纳的设置操作并回收同一组资源。
       closeFlight = serial.catch(() => {}).then(async () => { await stop(); state = 'off'; });
       return closeFlight;

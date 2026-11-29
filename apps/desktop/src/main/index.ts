@@ -3082,7 +3082,15 @@ async function bootstrap(): Promise<void> {
   artistCatalogService = createArtistCatalogService({ supervisor,
     directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'artist-catalog') })
   const pairingPrompts = !isStartupTest && !isUiE2e
-    ? createMobilePairingPromptCoordinator({ getWindow: () => mainWindow }) : undefined
+    ? createMobilePairingPromptCoordinator({
+        getWindow: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) return mainWindow
+          if (quitAfterCoreShutdown) return undefined
+          return createWindow(supervisor)
+        },
+        focusApp: () => app.focus({ steal: true }),
+        rejectWhenDisplaying: true,
+      }) : undefined
   mobilePairingPrompts = pairingPrompts
   mobileConnectionSettings = createMobileConnectionSettings({ directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'mobile-connection'),
     artistCatalog: artistCatalogService,

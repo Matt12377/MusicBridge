@@ -1,4 +1,5 @@
 import type { BrowserWindow, MessageBoxOptions, MessageBoxReturnValue } from 'electron'
+import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
 
 export interface MobilePairingPrompt {
   requestId: string
@@ -20,11 +21,14 @@ interface Entry {
   timer: ReturnType<typeof setTimeout>
   silent: boolean
 }
-const unavailable = () => new Error('配对提示当前无法显示。')
+const unavailable = () => new MobileServiceError(503, 'BUSY', true, 2_000)
+const busyDisplaying = () => new MobileServiceError(503, 'BUSY', true, 5_000)
 
 /** 只由 Main 持有码；原生 sheet 串行呈现，请求身份与有效期互不覆盖。 */
 export function createMobilePairingPromptCoordinator(options: {
   getWindow(): PromptWindow | undefined
+  focusApp?: () => void
+  rejectWhenDisplaying?: boolean
   showMessageBox?: ShowMessageBox
   now?: () => number
 }) {
@@ -58,6 +62,7 @@ export function createMobilePairingPromptCoordinator(options: {
         .then(({ dialog }) => { if (!current(entry)) return { response: 0 }; return dialog.showMessageBox(parent as BrowserWindow, value) }))
       if (entry.parent.isMinimized()) entry.parent.restore()
       if (!entry.parent.isVisible()) entry.parent.show()
+      options.focusApp?.()
       entry.parent.focus()
       await show(entry.parent, { type: 'info', title: 'Mousa 配对', message: '在 iPhone 输入验证码',
         detail: entry.deviceName + '\n\n' + entry.code + '\n\n请只在你刚刚发起配对的设备上输入。验证码到期后自动关闭。',
@@ -87,6 +92,7 @@ export function createMobilePairingPromptCoordinator(options: {
           || typeof input.code !== 'string' || !/^[0-9]{6}$/u.test(input.code) || typeof input.onCancel !== 'function'
           || !Number.isSafeInteger(input.expiresAtMs) || input.expiresAtMs <= now() || input.expiresAtMs - now() > 24 * 60 * 60 * 1000
           || !(parent = options.getWindow()) || parent.isDestroyed()) return Promise.reject(unavailable())
+        if (options.rejectWhenDisplaying && displaying) return Promise.reject(busyDisplaying())
       } catch { return Promise.reject(unavailable()) }
       const entry: Entry = { requestId: input.requestId, deviceName: input.deviceName, code: input.code,
         expiresAtMs: input.expiresAtMs, onCancel: input.onCancel, parent, controller: new AbortController(), silent: false,

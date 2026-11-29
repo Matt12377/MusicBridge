@@ -26,29 +26,34 @@ export function captureMobileTailscaleAddress(status: unknown, localAddresses: r
 let preferredExecutable: string | undefined;
 
 /** Read-only external prerequisite probe: no login, up, install, configuration, or shell invocation. */
-export async function detectMobileTailscaleAddress(localAddresses: readonly string[]): Promise<string | null> {
+export async function detectMobileTailscaleAddress(localAddresses: readonly string[], options?: { candidates?: readonly string[] }): Promise<string | null> {
   if (!localAddresses.some(address => mobileConnectionAddressKind(address) === 'tailscale')) return null;
   // Only the fixed executable name is resolved in the trusted Main process environment, never from phone input.
-  const candidates = [...new Set([
+  const customCandidates = options?.candidates;
+  const candidates = (customCandidates ? [...new Set(customCandidates)] : [...new Set([
     ...(preferredExecutable ? [preferredExecutable] : []),
     '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
     path.join(os.homedir(), 'Applications/Tailscale.app/Contents/MacOS/Tailscale'),
     '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale',
     ...(process.env.PATH ?? '').split(path.delimiter).filter(value => path.isAbsolute(value)).map(value => path.join(value, 'tailscale')),
-  ])].slice(0, 24);
+  ])]).slice(0, 24);
   let attempts = 0;
   for (const executable of candidates) {
     if (attempts >= 3) break;
     try { await access(executable, constants.X_OK); } catch { continue; }
     attempts++;
     const status = await new Promise<unknown>(resolve => {
-      execFile(executable, ['status', '--json'], { timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
+      // macOS Tailscale.app 打包版在无 TTY（如 Finder 启动）下默认可能进入 GUI 分支；显式启用 TAILSCALE_BE_CLI=1 强制 CLI 输出。
+      execFile(executable, ['status', '--json'], {
+        timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true, encoding: 'utf8',
+        env: { ...process.env, TAILSCALE_BE_CLI: '1' },
+      }, (error, stdout) => {
         if (error) { resolve(null); return; }
         try { resolve(JSON.parse(stdout) as unknown); } catch { resolve(null); }
       });
     });
     const address = captureMobileTailscaleAddress(status, localAddresses);
-    if (address) { preferredExecutable = executable; return address; }
+    if (address) { if (!customCandidates) preferredExecutable = executable; return address; }
   }
   return null;
 }

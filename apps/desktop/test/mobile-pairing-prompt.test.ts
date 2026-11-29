@@ -87,3 +87,31 @@ test('配对原生提示：排队期间父窗口销毁时只取消待显示请�
   f.destroy(); f.coordinator.dismiss('request-a'); await turn()
   assert.equal(f.shows.length, 1); assert.deepEqual(f.cancels, ['request-b']); await f.coordinator.stop()
 })
+
+test('配对原生提示：rejectWhenDisplaying 开启时已有弹窗展示中拒绝第二台设备并发入队并返回可重试 503，同时唤醒应用', async () => {
+  let focused = 0
+  const shows: { resolve(value: { response: number }): void }[] = []
+  const parent = { isDestroyed: () => false, isMinimized: () => false, isVisible: () => true, restore() {}, show() {}, focus() {} }
+  const coordinator = createMobilePairingPromptCoordinator({
+    getWindow: () => parent,
+    focusApp: () => { focused++ },
+    rejectWhenDisplaying: true,
+    now: () => 1000,
+    showMessageBox: (_w, value) => new Promise(resolve => {
+      shows.push({ resolve })
+      value.signal!.addEventListener('abort', () => resolve({ response: 0 }), { once: true })
+    }),
+  })
+  await coordinator.show({ requestId: 'req-1', code: '111111', deviceName: 'iPhone 1', expiresAtMs: 6000, onCancel() {} })
+  assert.equal(focused, 1)
+  assert.equal(shows.length, 1)
+  await assert.rejects(
+    coordinator.show({ requestId: 'req-2', code: '222222', deviceName: 'iPhone 2', expiresAtMs: 6000, onCancel() {} }),
+    (error: unknown) => !!error && typeof error === 'object' && 'status' in error && error.status === 503 && 'retryable' in error && error.retryable === true,
+  )
+  coordinator.dismiss('req-1')
+  await turn()
+  await coordinator.show({ requestId: 'req-2', code: '222222', deviceName: 'iPhone 2', expiresAtMs: 6000, onCancel() {} })
+  assert.equal(shows.length, 2)
+  await coordinator.stop()
+})

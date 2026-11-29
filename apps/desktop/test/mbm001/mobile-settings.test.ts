@@ -200,3 +200,67 @@ test('设置关闭失败：重复关闭或重新开启不能遗忘原未静止�
     await assert.rejects(f.settings.close());
   });
 });
+
+test('开机主地址晚到：restore 时接口或核心未就绪，就绪后自动恢复并启动监听', async t => {
+  const realPrivateHost = Object.values(os.networkInterfaces()).flatMap(entries => entries ?? [])
+    .find(entry => entry.family === 'IPv4' && !entry.internal
+      && (/^10\./.test(entry.address) || /^192\.168\./.test(entry.address) || /^172\.(1[6-9]|2\d|3[01])\./.test(entry.address)))?.address;
+  const host = realPrivateHost ?? '127.0.0.1';
+  const ipv4 = (address: string, internal = false): NetworkInterfaceInfo => ({ address, netmask: '255.255.255.0', family: 'IPv4',
+    mac: '00:00:00:00:00:00', internal, cidr: `${address}/24` });
+  let present = true;
+  let coreReady = true;
+  const interfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    lo0: [ipv4('127.0.0.1', true)],
+    ...(realPrivateHost && present ? { en0: [ipv4(realPrivateHost, false)] } : {}),
+  }));
+  syncBuiltinESMExports();
+  t.after(() => { interfaces.mock.restore(); syncBuiltinESMExports(); });
+
+  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const directory = mkdtempSync(path.join(parent, 'mousa-late-host-'));
+  const key = randomBytes(32), datasetId = 'ds:late-host-test';
+  const protector = {
+    encryptString(value: string) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
+      const bytes = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), bytes]); },
+    decryptString(value: Buffer) { const cipher = createDecipheriv('aes-256-gcm', key, value.subarray(0, 12)); cipher.setAuthTag(value.subarray(12, 28));
+      return Buffer.concat([cipher.update(value.subarray(28)), cipher.final()]).toString('utf8'); },
+  };
+  let auth: MobileSealedState = { kind: 'missing', datasetId, revision: 0 };
+  const makeSettings = () => createMobileConnectionSettings({
+    directory, environment: 'development', protector, recoveryIntervalMs: 40,
+    isCoreReady: () => coreReady, currentDataset: async () => datasetId, resizeArtwork: bytes => bytes,
+    async requestOwner(input): Promise<MobileOwnerPrivateResult> {
+      if (input.kind === 'load') return structuredClone(auth);
+      if (input.kind === 'playback-load') return { kind: 'missing', datasetId, revision: 0 };
+      if (input.kind === 'save') {
+        auth = { kind: 'sealed', datasetId, revision: auth.revision + 1, commitId: input.request.commitId, sealed: new Uint8Array(input.request.sealed) };
+        return { kind: 'saved', datasetId, revision: auth.revision, commitId: auth.commitId };
+      }
+      throw new Error('unexpected');
+    },
+  });
+  const port = await unusedLoopbackPort();
+  const s1 = makeSettings();
+  const started = await s1.configure({ enabled: true, host, port });
+  assert.equal(started.state, 'ready');
+  await s1.close();
+
+  // 模拟重启时主地址尚未上线（若当前主机无非回环私网 IPv4，则模拟核心尚未就绪）
+  if (realPrivateHost) present = false; else coreReady = false;
+  const s2 = makeSettings();
+  t.after(async () => { await s2.close().catch(() => {}); key.fill(0); await rm(directory, { recursive: true, force: true }); });
+  await s2.restore();
+  assert.equal((await s2.get()).state, 'failed');
+
+  // 接口/核心稍后上线：自动退避恢复应无需手动重新开关即恢复 ready
+  present = true; coreReady = true;
+  const deadline = Date.now() + 3000;
+  let recovered = await s2.get();
+  while (recovered.state !== 'ready' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    recovered = await s2.get();
+  }
+  assert.equal(recovered.state, 'ready');
+  assert.equal(recovered.connection?.baseURL, `https://${host}:${port}`);
+});
