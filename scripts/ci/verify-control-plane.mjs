@@ -180,7 +180,8 @@ try {
 } catch {
   fail('package-json-invalid')
 }
-if (typeof packageVersion !== 'string' || !/^0\.1\.0-beta\.[0-9]+$/.test(packageVersion)) {
+// 5.0 是已冻结的正式版，历史 Beta 候选沿用原校验。
+if (packageVersion !== '5.0.0' && (typeof packageVersion !== 'string' || !/^0\.1\.0-beta\.[0-9]+$/.test(packageVersion))) {
   fail('package-version-shape-invalid')
 }
 const releaseNotes = readText('RELEASE_NOTES.md')

@@ -678,7 +678,7 @@ export class RoonAudioInputAdapter implements RoonPort {
     this.roon = this.sdk.createApi({
       extension_id: this.extensionId,
       display_name: this.displayName,
-      display_version: '0.1.0-beta.2',
+      display_version: '5.0.0',
       publisher: this.displayName,
       email: 'local-only@example.invalid',
       website: 'https://github.com/RoonLabs/roon-connect-stream-example',
