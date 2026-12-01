@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "main": "dist/main/index.js",
-  "productName": "Music Bridge for Roon",
+  "productName": "Mousa",
   "scripts": {
     "prebuild": "corepack pnpm@10.17.1 --filter @music-bridge/contracts run build",
     "build": "corepack pnpm@10.17.1 --filter @music-bridge/contracts run build && corepack pnpm@10.17.1 --filter @music-bridge/bridge-core run build && node ../../native/media-worker/scripts/stage.mjs && node scripts/native-cue-package.mjs --capture-build && node scripts/native-local-audio-tags-package.mjs --capture-build && node scripts/native-local-audio-tags-package.mjs --capture-watch-build && electron-vite build --mode production && node scripts/native-cue-package.mjs --seal-build && node scripts/native-local-audio-tags-package.mjs --seal-build && node scripts/native-local-audio-tags-package.mjs --seal-watch-build",
@@ -62,7 +62,7 @@
     "vue-tsc": "3.0.6"
   },
   "build": {
-    "appId": "com.musicbridge.roon",
+    "appId": "com.musicbridge.mousa.desktop",
     "artifactName": "Mousa-${version}-${arch}.${ext}",
     "directories": {
       "output": "release",
@@ -97,7 +97,8 @@
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "CFBundleDisplayName": "Mousa",
-        "CFBundleDevelopmentRegion": "en"
+        "CFBundleDevelopmentRegion": "en",
+        "NSLocalNetworkUsageDescription": "Mousa 需要访问本地网络来发现并连接 Roon Server，并在你开启手机连接时提供音乐服务。"
       }
     },
     "dmg": {

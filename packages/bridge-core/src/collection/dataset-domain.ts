@@ -1624,7 +1624,9 @@ export async function prepareOwnedDatasetDomain(options: OwnedDatasetDomainOptio
       } catch { outputRunRecovery = { safe: false, pendingRuns: 0, reason: 'OUTPUT_RUN_UNVERIFIED' }; }
     }
     const common: DatasetDomainOptions = {
-      mobileSqlWorker: { databaseFile: dataset.databaseFile, captureStartupAudit: () => dataset.repository.privateCaptureStartupAudit?.(), captureLiveAudit: () => dataset.repository.privateCaptureLiveAudit?.(), ...(options.mobileSqlWorkerEntry ? { entry: options.mobileSqlWorkerEntry } : {}), ...(options.mobileSqlWorkerFactory ? { workerFactory: options.mobileSqlWorkerFactory } : {}) },
+      mobileSqlWorker: { databaseFile: dataset.databaseFile, captureStartupAudit: () => dataset.repository.privateCaptureStartupAudit?.(),
+        captureLiveAudit: () => dataset.repository.privateCaptureLiveAudit?.(), readAuditStamp: () => dataset.repository.readonlySnapshotStamp(),
+        ...(options.mobileSqlWorkerEntry ? { entry: options.mobileSqlWorkerEntry } : {}), ...(options.mobileSqlWorkerFactory ? { workerFactory: options.mobileSqlWorkerFactory } : {}) },
       ...(options.assertAlbumReadActive ? { assertAlbumReadActive: options.assertAlbumReadActive } : {}),
       ...(options.onBackgroundFatal ? { onBackgroundFatal: options.onBackgroundFatal } : {}),
       ...(options.localScanReadProfile ? { localScanReadProfile: options.localScanReadProfile } : {}),

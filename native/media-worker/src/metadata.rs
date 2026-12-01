@@ -90,7 +90,14 @@ impl Tags {
         for tag in tags {
             for item in tag.items() {
                 self.text(item.description(), reader)?;
+                // 歌词由专用读取器按歌词预算提取，曲库扫描只取曲名、艺人等目录字段。
+                let lyric = match item.key() {
+                    ItemKey::Lyrics => true,
+                    ItemKey::Unknown(key) => key.eq_ignore_ascii_case("SYNCEDLYRICS") || key.eq_ignore_ascii_case("UNSYNCEDLYRICS"),
+                    _ => false,
+                };
                 match item.value() {
+                    ItemValue::Text(_) if lyric => {},
                     ItemValue::Text(value) | ItemValue::Locator(value) => self.text(value, reader)?,
                     ItemValue::Binary(value) => if value.len() > reader.budget.single_allocation_bytes { return Err(Failure("BUDGET_EXCEEDED")); },
                 }

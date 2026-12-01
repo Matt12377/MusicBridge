@@ -10,6 +10,8 @@ import { isCommandOutboxDatasetId } from '@music-bridge/contracts';
 import { catalogTraceEvent } from '../../mobile/catalog-private-trace.js';
 import type { PreparedLocalStartupAudit, LiveLocalAuditHandoff } from '../local-startup-audit-cache.js';
 
+type OwnerAuditStamp = { dataVersion: number; totalChanges: number };
+
 export interface MobileSqlWorkerOptions {
   databaseFile: string;
   /** 桌面打包入口显式指定相邻产物；普通Core编译仍使用本模块相邻.js。 */
@@ -22,6 +24,8 @@ export interface MobileSqlWorkerOptions {
   captureStartupAudit?: () => PreparedLocalStartupAudit | undefined;
   /** 只在Actor首次独立审计通过且主库经Owner合法推进后，同步捕获当前已核纯快照以跳过全库重核。 */
   captureLiveAudit?: () => LiveLocalAuditHandoff | undefined;
+  /** 同一 Owner 连接的写入计数，仅用于决定是否值得复制活快照。 */
+  readAuditStamp?: () => OwnerAuditStamp;
 }
 export function mobileSqlFileIdentity(file: string): string {
   const stat = lstatSync(file, { bigint: true });
@@ -65,6 +69,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   let preparedRevision: string | undefined;
   const waiters: Array<{ start(): void; reject(error: unknown): void }> = [];
   let completedAudit: { actor: Actor; jobId: number; token: object } | undefined;
+  let lastOwnerStamp: OwnerAuditStamp | undefined;
   const idle: Array<() => void> = [];
   const notifyIdle = () => { if (!reserved && waiters.length === 0) while (idle.length) idle.shift()!(); };
   const pump = () => { if (!reserved && !closed && !fatal) waiters.shift()?.start(); notifyIdle(); };
@@ -204,8 +209,13 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
         const queueFromJob = queueToken && previous?.actor === current && options.queueAudit?.continues(previous.token, queueToken)
           ? previous.jobId : null;
         completedAudit = undefined;
-        // 仅当 Actor 已完成首次独立审计且无法走队列连续链时，尝试同步交付当前 Owner 活审计纯快照。
-        const liveAudit = current.hasAudited && queueFromJob === null ? (() => {
+        // 连续只读作业沿用 Actor 自己核验过的快照。Actor 仍会在每次事务内独立比对水位。
+        let ownerStamp: OwnerAuditStamp | undefined;
+        try { ownerStamp = options.readAuditStamp?.(); } catch { /* 无法取样时仍尝试原活快照交接。 */ }
+        const ownerUnchanged = ownerStamp && lastOwnerStamp && ownerStamp.dataVersion === lastOwnerStamp.dataVersion
+          && ownerStamp.totalChanges === lastOwnerStamp.totalChanges;
+        lastOwnerStamp = ownerStamp;
+        const liveAudit = current.hasAudited && queueFromJob === null && !ownerUnchanged ? (() => {
           try { return options.captureLiveAudit?.(); } catch { return undefined; }
         })() : undefined;
         // 令牌仅留在Owner；wire只关联该Actor上一项已成功完成且未撤销的作业。
@@ -229,7 +239,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
       catalogTraceEvent('owner.sql.worker', 'ok', { count: job.page?.items.length ?? 0 });
       return job.page as Page | undefined;
     } finally {
-      if (!successful) { completedAudit = undefined; if (job) Atomics.store(job.cancellation, 0, 1); }
+      if (!successful) { lastOwnerStamp = undefined; completedAudit = undefined; if (job) Atomics.store(job.cancellation, 0, 1); }
       if (job?.poll) clearInterval(job.poll);
       if (active === job) active = undefined;
       release();

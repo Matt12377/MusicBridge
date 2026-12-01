@@ -31,11 +31,16 @@ set -euo pipefail
 
 rollback_sha="${ROLLBACK_SHA:?}"
 run_id="${RUN_ID:?}"
-base="$HOME/Library/Application Support/Music Bridge for Roon"
+product="Mousa"
+support="$HOME/Library/Application Support"
+if [[ ! -d "$support/$product/releases/$rollback_sha" && -d "$support/Music Bridge for Roon/releases/$rollback_sha" ]]; then
+  product="Music Bridge for Roon"
+fi
+base="$support/$product"
 releases="$base/releases"
 current="$base/current"
 target="$releases/$rollback_sha"
-target_app="$target/Music Bridge for Roon.app"
+target_app="$target/$product.app"
 metadata="$target/.musicbridge-desktop-release"
 old_target=""
 old_was_running=0
@@ -45,12 +50,12 @@ switched=0
 
 release_pids() {
   local release_dir="$1"
-  ps -axo pid=,command= | awk -v prefix="$release_dir/Music Bridge for Roon.app/" '$0 !~ /awk/ && index($0, prefix) {print $1}'
+  ps -axo pid=,command= | awk -v prefix="$release_dir/$product.app/" '$0 !~ /awk/ && index($0, prefix) {print $1}'
 }
 
 start_release() {
   local release_dir="$1"
-  open "$release_dir/Music Bridge for Roon.app" >/dev/null 2>&1
+  open "$release_dir/$product.app" >/dev/null 2>&1
 }
 
 stop_release() {
@@ -118,7 +123,7 @@ elif [[ -e "$current" ]]; then
 fi
 
 if [[ -n "$old_target" ]]; then
-  [[ -d "$old_target/Music Bridge for Roon.app" ]] || { printf '%s\n' OLD_RELEASE_MISSING >&2; exit 52; }
+  [[ -d "$old_target/$product.app" ]] || { printf '%s\n' OLD_RELEASE_MISSING >&2; exit 52; }
   old_pids="$(release_pids "$old_target")"
   if [[ -n "$old_pids" ]]; then
     old_was_running=1
@@ -190,7 +195,7 @@ if [[ "$#" -ne 0 ]]; then
   exit 2
 fi
 
-APP_PATH="${DESKTOP_APP_PATH:-$REPO_ROOT/apps/desktop/release/mac-arm64/Music Bridge for Roon.app}"
+APP_PATH="${DESKTOP_APP_PATH:-$REPO_ROOT/apps/desktop/release/mac-arm64/Mousa.app}"
 if [[ "$APP_PATH" != /* ]]; then
   APP_PATH="$REPO_ROOT/$APP_PATH"
 fi
@@ -347,11 +352,11 @@ app_asar_sha256="${APP_ASAR_SHA256:?}"
 remote_archive="${REMOTE_ARCHIVE:?}"
 run_id="${RUN_ID:?}"
 
-base="$HOME/Library/Application Support/Music Bridge for Roon"
+base="$HOME/Library/Application Support/Mousa"
 releases="$base/releases"
 current="$base/current"
 release_dir="$releases/$commit_sha"
-release_app="$release_dir/Music Bridge for Roon.app"
+release_app="$release_dir/Mousa.app"
 metadata="$release_dir/.musicbridge-desktop-release"
 incoming="$base/.incoming-desktop-$commit_sha-$run_id"
 
@@ -391,12 +396,12 @@ remove_exact_tree() {
 
 release_pids() {
   local target="$1"
-  ps -axo pid=,command= | awk -v prefix="$target/Music Bridge for Roon.app/" '$0 !~ /awk/ && index($0, prefix) {print $1}'
+  ps -axo pid=,command= | awk -v prefix="$target/Mousa.app/" '$0 !~ /awk/ && index($0, prefix) {print $1}'
 }
 
 start_release() {
   local target="$1"
-  open "$target/Music Bridge for Roon.app" >/dev/null 2>&1
+  open "$target/Mousa.app" >/dev/null 2>&1
 }
 
 stop_release() {
@@ -518,7 +523,7 @@ else
   mkdir "$incoming"
   incoming_created=1
   ditto -x -k "$remote_archive" "$incoming"
-  candidate="$incoming/Music Bridge for Roon.app"
+  candidate="$incoming/Mousa.app"
   [[ -d "$candidate" && ! -L "$candidate" ]] || { printf '%s\n' BUNDLE_APP_MISSING >&2; exit 34; }
   [[ -f "$candidate/Contents/Resources/app.asar" && ! -L "$candidate/Contents/Resources/app.asar" ]] || { printf '%s\n' BUNDLE_ASAR_MISSING >&2; exit 35; }
   remote_asar_sha="$(shasum -a 256 "$candidate/Contents/Resources/app.asar" | awk '{print $1}')"
@@ -535,7 +540,7 @@ else
 fi
 
 if [[ -n "$old_target" ]]; then
-  [[ -d "$old_target/Music Bridge for Roon.app" ]] || { printf '%s\n' OLD_RELEASE_MISSING >&2; exit 37; }
+  [[ -d "$old_target/Mousa.app" ]] || { printf '%s\n' OLD_RELEASE_MISSING >&2; exit 37; }
   old_pids="$(release_pids "$old_target")"
   if [[ -n "$old_pids" ]]; then
     old_was_running=1

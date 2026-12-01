@@ -3,6 +3,7 @@ import childProcess, { type ChildProcess } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import test, { type TestContext } from 'node:test';
 import { deflateSync } from 'node:zlib';
+import { flac, id3Frame, uslt, wave } from './helpers/embedded-lyrics-fixture.js';
 import { DEFAULT_METADATA_READ_BUDGET, RUST_MEDIA_METADATA_PARSER_VERSION } from '../src/library/metadata-reader-types.js';
 import { createRustMediaWorkerPool, resolveRustMediaWorkerBinary, type RustMediaWorkerPool,
   type RustMetadataReadResult, type RustImageVariant } from '../src/library/rust-media-worker.js';
@@ -148,6 +149,21 @@ test('真实常驻 Worker 读取合成 WAV 标签与 PCM 技术信息', { timeou
     assert.ok(firstResult.performance && Object.values(firstResult.performance).every(value => Number.isFinite(value) && value >= 0));
     assert.equal(children.length, 1); const child = children[0]!;
     assert.ok(child.child.pid && child.child.pid > 0); assert.equal(child.closed, false, '健康成功不退出常驻进程');
+  });
+});
+
+test('长内嵌歌词不占用曲目文本字段额度，普通长标题仍受限', async t => {
+  await withPool(t, async pool => {
+    const lyrics = '合成歌词'.repeat(1000);
+    const title = '合成曲目';
+    const wav = wave([id3Frame('TIT2', Buffer.concat([Buffer.from([3]), Buffer.from(title)])), id3Frame('USLT', uslt(lyrics))]);
+    for (const source of [wav, ...['LYRICS','UNSYNCEDLYRICS','SYNCEDLYRICS'].map(key => flac([`TITLE=${title}`, `${key}=${lyrics}`]))]) {
+      const result = ok(await pool.readMetadata(memorySource(source.bytes).input));
+      assert.equal(result.fields.title, title);
+    }
+    const result = await pool.readMetadata(memorySource(flac([`TITLE=${lyrics}`]).bytes).input);
+    assert.equal(result.status, 'failure');
+    if (result.status === 'failure') assert.equal(result.code, 'BUDGET_EXCEEDED');
   });
 });
 

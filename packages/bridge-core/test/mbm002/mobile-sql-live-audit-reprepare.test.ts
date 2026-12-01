@@ -51,10 +51,12 @@ test('Owner 活审计交接：扫描/元数据写入后移动 SQL Worker 直接�
   const repo = createCollectionRepository({ filePath: dbFile });
   const liveReuseEvents: string[] = [];
   const stages: string[] = [];
+  let handoffCount = 0;
 
   const worker = createMobileSqlWorker({
     databaseFile: dbFile,
-    captureLiveAudit: () => repo.privateCaptureLiveAudit?.(),
+    readAuditStamp: () => repo.readonlySnapshotStamp(),
+    captureLiveAudit: () => { handoffCount++; return repo.privateCaptureLiveAudit?.(); },
     workerFactory: options => {
       const child = new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url), {
         ...options,
@@ -97,6 +99,10 @@ test('Owner 活审计交接：扫描/元数据写入后移动 SQL Worker 直接�
   await worker.prepare({ revision: rev1, roots: rootViews }, () => {});
   assert.equal(worker.isPrepared(rev1), true);
   assert.equal(liveReuseEvents.length, 0, '首次启动必须走独立核验而非活交接。');
+  for (let page = 0; page < 3; page++) {
+    await worker.read(mobileQuery, { revision: rev1, roots: rootViews }, () => {});
+  }
+  assert.equal(handoffCount, 0, '连续读取未变化的曲库不能重复复制整份审计快照。');
 
   // 模拟扫描/元数据提交推进主库水位
   repo.localCatalog.observeMetadata({
@@ -117,6 +123,7 @@ test('Owner 活审计交接：扫描/元数据写入后移动 SQL Worker 直接�
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.equal(liveReuseEvents.length, 1, '已首次核验的 Worker 在 Owner 合法写后应复用活审计快照。');
+  assert.equal(handoffCount, 1);
   assert.equal(stages.filter(stage => stage === 'audit-begin').length, 2);
 
   // 外部连接偷偷修改数据库文件时，restoreLiveLocalAuditFromOwner 与 captureLiveLocalAuditForActor 均应拒绝复用

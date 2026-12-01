@@ -40,21 +40,24 @@ export interface LocalScanSettingsStore {
 /** 所有源根共用可信组合指定的真实读取槽；排队不打开文件，也不提前取得 Core 许可。 */
 export function createScanReaderTurn(concurrency: 1 | 2 | 8 = 2) {
   if (![1, 2, 8].includes(concurrency)) throw new Error('扫描读取槽预算无效。');
-  let active = 0, closing = false;
+  let active = 0, limit = concurrency, closing = false;
   const waiters: { signal: AbortSignal; resolve(): void; reject(error: unknown): void; abort(): void }[] = [];
   const cancelled = (): Error => { const error = new Error('扫描读取已停止。'); error.name = 'AbortError'; return error; };
-  function advance(): void {
-    --active;
-    while (!closing && active < concurrency && waiters.length) {
+  function dispatchWaiters(): void {
+    while (!closing && active < limit && waiters.length) {
       const next = waiters.shift()!; next.signal.removeEventListener('abort', next.abort);
       if (next.signal.aborted) next.reject(cancelled());
       else { ++active; next.resolve(); }
     }
   }
   return {
+    setLimit(value: 1 | 2 | 8): void {
+      limit = value < concurrency ? value : concurrency;
+      dispatchWaiters();
+    },
     async consume<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
       if (closing || signal.aborted) throw cancelled();
-      if (active >= concurrency) {
+      if (active >= limit) {
         if (waiters.length >= 2400) throw new Error('专辑调度超过100个源根的有限等待预算。');
         await new Promise<void>((resolve, reject) => {
           const next = { signal, resolve, reject, abort: () => {
@@ -65,7 +68,7 @@ export function createScanReaderTurn(concurrency: 1 | 2 | 8 = 2) {
         });
       } else ++active;
       try { if (closing || signal.aborted) throw cancelled(); return await operation(); }
-      finally { advance(); }
+      finally { --active; dispatchWaiters(); }
     },
     close() { closing = true; for (const next of waiters.splice(0)) { next.signal.removeEventListener('abort', next.abort); next.reject(cancelled()); } },
     inspect: () => ({ occupied: active > 0, active, waiting: waiters.length, closing, readerConcurrency: concurrency }),

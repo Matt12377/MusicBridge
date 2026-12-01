@@ -183,10 +183,10 @@ import { mkdir, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// 内部名称决定既有资料目录和保险库钥匙身份；展示更名不改变它。
-const APPLICATION_NAME = 'Music Bridge for Roon'
 const DISPLAY_NAME = 'Mousa'
-app.setName(APPLICATION_NAME)
+// 正式版的资料和钥匙串使用独立身份，开发入口继续使用原开发资料。
+app.setName(app.isPackaged ? DISPLAY_NAME : 'Music Bridge for Roon')
+if (app.isPackaged) delete process.env.NETEASE_COOKIE
 
 import { migrateRoonConfig } from './config-migration.js'
 import {
@@ -2797,19 +2797,14 @@ async function prepareCoreDataDirectory(): Promise<{
 }> {
   const dataDirectory = path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'data')
   await mkdir(dataDirectory, { recursive: true, mode: 0o700 })
-  const result = await migrateRoonConfig(isStartupTest || isUiE2e ? { mode: 'synthetic-test' } : {
-    legacyPath: path.join(
-      app.getPath('home'),
-      'Library',
-      'Application Support',
-      'MusicBridgeAgent',
-      'data',
-      'config.json',
-    ),
-    targetPath: path.join(dataDirectory, 'config.json'),
-  })
-  if (result.status === 'invalid') {
-    throw new Error('Roon configuration migration failed')
+  if (!app.isPackaged) {
+    const result = await migrateRoonConfig(isStartupTest || isUiE2e ? { mode: 'synthetic-test' } : {
+      legacyPath: path.join(app.getPath('home'), 'Library', 'Application Support', 'MusicBridgeAgent', 'data', 'config.json'),
+      targetPath: path.join(dataDirectory, 'config.json'),
+    })
+    if (result.status === 'invalid') {
+      throw new Error('旧 Roon 配置迁移失败')
+    }
   }
   return {
     dataDirectory,

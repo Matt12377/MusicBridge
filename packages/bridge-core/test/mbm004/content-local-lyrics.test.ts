@@ -37,6 +37,16 @@ test('本地歌词：精确同stem完整LRC保留重复时间戳并按时间排�
   assert.deepEqual(physicalResourceLocks.combinedSnapshot(), baseline, '完整读和发送前重读均已释放真实物理/命名保护。');
 });
 
+test('本地歌词：带 id 标签的 LRC 返回同步正文，发送前复核仍然通过', async t => {
+  const f = await ownerFixture(t);
+  await writeFile(sidecar(f), '[id:fixture-1]\r\n[ti:测试曲]\r\n[ar:测试者]\r\n[00:01.50]第一行\r\n[00:03.00]第二行\r\n');
+  const proof = await read(f);
+  assert.equal(proof.lyrics.status, 'ready');
+  assert.equal(proof.lyrics.synchronized, true);
+  assert.deepEqual(proof.lyrics.lines.map(row => [row.startMs, row.text]), [[1500, '第一行'], [3000, '第二行']]);
+  await proof.beforeSend();
+});
+
 test('本地歌词：读取器接受目录已核实的mt身份，并保持精确内容修订', async t => {
   const f = await ownerFixture(t);
   await writeFile(sidecar(f), '[00:01]自有正文\n', { flag: 'wx', mode: 0o600 });

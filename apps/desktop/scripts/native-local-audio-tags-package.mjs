@@ -2,6 +2,7 @@ import { lstat, realpath, open } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { personalizeMousaLaunchers } from './mac-launcher-identity.mjs'
 // 原build先完成bridge-core编译；打包与Owner共用同一纯watch字节规则，不能放宽CUE的Mach-O闭集。
 import { validateLibraryWatchArtifactBytes, LIBRARY_WATCH_FILES } from '../../../packages/bridge-core/dist/library/fsevents-library-monitor.js'
 import {
@@ -262,7 +263,11 @@ export default async function afterPack(context) {
   nativeAssert(typeof product === 'string' && product.length > 0 && product.length <= 120 && !/[\/\\\x00-\x1f]/u.test(product) && product !== '.' && product !== '..')
   const appDirectory = await realpath(context.packager.info.appDir)
   const resourcesDirectory = path.join(await nativeDirectory(context.appOutDir), `${product}.app/Contents/Resources`)
-  return verifyPackagedNativeResources({ resourcesDirectory, appDirectory })
+  const resources = await verifyPackagedNativeResources({ resourcesDirectory, appDirectory })
+  if (context.packager.appInfo.id === 'com.musicbridge.mousa.desktop') {
+    await personalizeMousaLaunchers(path.dirname(resourcesDirectory), appDirectory, product, context.packager.appInfo.id)
+  }
+  return resources
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const directory = path.dirname(path.dirname(fileURLToPath(import.meta.url)))

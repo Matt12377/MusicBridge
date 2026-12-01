@@ -31,11 +31,15 @@ async function fixture(t: test.TestContext, count: number, hooks: {
   beforeRead?(input: MetadataReadInput, index: number, signal?: AbortSignal): Promise<void>;
   lifecycle?(event: MetadataReaderLifecycle): void;
   actualConcurrency?: 1 | 2 | 8;
+  albums?: number;
 } = {}) {
   const original = await audioFixture(t), directory = path.join(original.directory, 'playback-priority-media');
   await mkdir(directory, { mode: 0o700 }); const bytes = await original.bytes('core-flac'), digest = sha256(bytes), files: string[] = [];
   for (let index = 0; index < count; ++index) {
-    const relative = `controlled-${String(index).padStart(4, '0')}.flac`; files.push(relative);
+    const filename = `controlled-${String(index).padStart(4, '0')}.flac`;
+    const relative = hooks.albums ? path.join(`专辑-${index % hooks.albums}`, filename) : filename;
+    await mkdir(path.dirname(path.join(directory, relative)), { recursive: true, mode: 0o700 });
+    files.push(relative);
     await writeFile(path.join(directory, relative), bytes, { flag: 'wx', mode: 0o600 });
   }
   const repository = createCollectionRepository({ filePath: path.join(original.directory, 'playback-priority.sqlite') }), datasetId = randomUUID();
@@ -98,6 +102,18 @@ async function fixture(t: test.TestContext, count: number, hooks: {
     quiet() { if (observationError) throw observationError; assertRustMetadataReadsQuiet(events); assert.equal(live.size, 0); assert.equal(admission.resourceCounts().permits, 0); },
   };
 }
+
+test('多个专辑在播放期间共享一个读取许可，首批能够提交且没有因争抢而暂停', async t => {
+  const f = await fixture(t, 12, { albums: 3, beforeRead: () => delay(5) });
+  const job = f.start();
+  await f.coordinator.privateWait(job.jobId);
+  const result = f.coordinator.get(job.jobId);
+  assert.equal(result.phase, 'completed');
+  assert.deepEqual(result.progress, { visited: '12', accepted: '12', rejected: '0' });
+  assert.equal(f.inspect().deferredAcquires, 0);
+  assert.equal(f.inspect().maximumReads, 1);
+  f.quiet();
+});
 
 test('播放预算真实Rust：原冻结八槽按一槽持续提交，128项尾部未读完时已有可查事实且不自取消', { timeout: 60_000 }, async t => {
   const entered = deferred(), tail = deferred();

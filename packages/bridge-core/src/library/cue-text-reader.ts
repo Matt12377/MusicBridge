@@ -22,7 +22,7 @@ export type CueReadResult<TAssetReference extends CueOwnerAssetReference> =
   { status: 'ok'; albumTitle?: string; albumPerformer?: string; tracks: CueTrackFact<TAssetReference>[] }
   | { status: 'failure'; code: CueReadFailure };
 interface PendingTrack<T> { trackNumber: number; assetReference: T; fileOrdinal: number;
-  index00Frames: number | null; index01Frames: number | null; title?: string; performer?: string }
+  index00Frames: number | null; index01Frames: number | null; lastSubIndex?: number; lastSubFrames?: number; title?: string; performer?: string }
 
 /** 有界解码 CUE 文本字节：优先严格 UTF-8，其次带 BOM 的 UTF-16，最后严格 GB18030（兼容中文 GBK）。 */
 export function decodeCueBytes(input: Uint8Array): string | null {
@@ -88,7 +88,7 @@ export function parseCueText<TAssetReference extends CueOwnerAssetReference>(inp
       timebase: 'cue-cd-frames', framesPerSecond: 75, index00Frames: current.index00Frames, index01Frames: current.index01Frames,
       endFrames: null, ...(current.title !== undefined ? { title: current.title } : {}),
       ...(current.performer !== undefined ? { performer: current.performer } : {}), evidence: 'cue-text-declared', playback: 'NOT_VERIFIED' });
-    lastIndex = current.index01Frames; current = undefined; ++fileTracks; return undefined;
+    lastIndex = current.lastSubFrames ?? current.index01Frames; current = undefined; ++fileTracks; return undefined;
   };
   for (const raw of text.split(/\r\n|\n|\r/u)) {
     const line = raw.trim(); if (!line) continue;
@@ -119,6 +119,11 @@ export function parseCueText<TAssetReference extends CueOwnerAssetReference>(inp
       current = { trackNumber: number, assetReference: asset, fileOrdinal, index00Frames: null, index01Frames: null };
       lastTrackNumber = number; continue;
     }
+    if (verb === 'FLAGS') {
+      if (!current) return bad('MALFORMED');
+      if (argument !== 'DCP') return bad('UNSUPPORTED_DIRECTIVE');
+      continue;
+    }
     if (verb === 'INDEX') {
       if (!current) return bad('MALFORMED');
       const match = /^([0-9]{2})[ \t]+([0-9]{2,3}):([0-9]{2}):([0-9]{2})$/u.exec(argument); if (!match) return bad('MALFORMED');
@@ -130,7 +135,13 @@ export function parseCueText<TAssetReference extends CueOwnerAssetReference>(inp
         if (current.index00Frames !== null || current.index01Frames !== null) return bad('MALFORMED'); current.index00Frames = cueFrames;
       } else if (index === 1) {
         if (current.index01Frames !== null) return bad('MALFORMED'); current.index01Frames = cueFrames;
-      } else return bad('UNSUPPORTED_DIRECTIVE');
+      } else {
+        // INDEX 02–99 是同一曲目内的位置。验证其顺序，仅 INDEX 01 作为曲目起点返回。
+        if (current.index01Frames === null || index !== (current.lastSubIndex ?? 1) + 1 ||
+          cueFrames <= (current.lastSubFrames ?? current.index01Frames)) return bad('MALFORMED');
+        current.lastSubIndex = index;
+        current.lastSubFrames = cueFrames;
+      }
       continue;
     }
     if (verb === 'TITLE' || verb === 'PERFORMER') {

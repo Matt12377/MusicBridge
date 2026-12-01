@@ -80,8 +80,8 @@ test('合成迁移模式在取得任何配置路径之前跳过，不读取或�
   assert.equal(pathReads, 0)
 })
 
-for (const mode of ['startup', 'ui'] as const) {
-  test(`${mode}合成启动实际prepare函数不解析home、不迁移旧配置`, async t => {
+for (const mode of ['startup', 'ui', 'packaged'] as const) {
+  test(`${mode} 启动只在本应用的资料目录准备数据`, async t => {
     const root = await makeTempRoot()
     t.after(() => rm(root, { recursive: true, force: true }))
     const userData = path.join(root, 'isolated-user-data')
@@ -95,9 +95,10 @@ for (const mode of ['startup', 'ui'] as const) {
     const migrationCalls: Parameters<typeof migrateRoonConfig>[0][] = []
     const result = await runInNewContext(compiled + '\nprepareCoreDataDirectory()', {
       isStartupTest: mode === 'startup', isUiE2e: mode === 'ui',
-      syntheticUserDataDirectory: userData,
+      syntheticUserDataDirectory: mode === 'packaged' ? undefined : userData,
       startupTestConfiguration: { userDataDirectory: userData, uiE2eUserDataDirectory: userData },
       app: {
+        isPackaged: mode === 'packaged',
         setPath() { assert.fail('prepare 不得在 ready 后切换用户路径') },
         getPath(name: string) {
           if (name === 'home') { ++homeReads; throw new Error('合成启动禁止解析用户home') }
@@ -109,9 +110,11 @@ for (const mode of ['startup', 'ui'] as const) {
       CredentialVault: class { constructor(readonly options: { filePath: string }) {} },
     }) as { dataDirectory: string; credentialVault: { options: { filePath: string } } }
     assert.equal(homeReads, 0)
-    assert.equal(migrationCalls.length, 1)
-    assert.deepEqual(Object.keys(migrationCalls[0]!), ['mode'])
-    assert.equal((migrationCalls[0] as { mode?: string }).mode, 'synthetic-test')
+    assert.equal(migrationCalls.length, mode === 'packaged' ? 0 : 1)
+    if (mode !== 'packaged') {
+      assert.deepEqual(Object.keys(migrationCalls[0]!), ['mode'])
+      assert.equal((migrationCalls[0] as { mode?: string }).mode, 'synthetic-test')
+    }
     assert.equal(result.dataDirectory, path.join(userData, 'data'))
     assert.equal(result.credentialVault.options.filePath, path.join(userData, 'data', 'netease.credential'))
     await assert.rejects(lstat(path.join(userData, 'data', 'config.json')), { code: 'ENOENT' })

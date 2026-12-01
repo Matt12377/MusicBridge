@@ -256,6 +256,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       fatal = new ScanFatal('原Core扫描预算回执无效；禁止猜测并发或读取Source。'); throw fatal;
     }
     if (result.concurrency === 0) throw new ScanYield('deferred');
+    // 所有专辑与任务共用 Core 的实时读取额度。只限制新读取，在途读取仍按原协议归还许可。
+    readerTurn.setLimit(result.concurrency);
     return Math.min(maximum, result.concurrency) as 1 | 2 | 8;
   }
   async function consumeReadTurn<T>(job: ScanJobRecord, signal: AbortSignal, consume: () => Promise<T>): Promise<T> {

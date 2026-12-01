@@ -105,10 +105,21 @@ test('MBRS003 CUE同FILE相同或倒序INDEX01拒绝', () => {
   failed(join(base, 'TRACK 02 AUDIO', 'INDEX 01 00:00:00'), 'MALFORMED');
   failed(join('FILE "a.flac" WAVE', 'TRACK 01 AUDIO', 'INDEX 01 00:00:10', 'TRACK 02 AUDIO', 'INDEX 01 00:00:09'), 'MALFORMED');
 });
-test('MBRS003 CUE重复INDEX00/01与未支持INDEX02明确拒绝', () => {
+test('CUE 重复、跳号、倒序和跨轨越界的索引仍拒绝', () => {
   failed(join(base, 'INDEX 01 00:00:10'), 'MALFORMED');
   failed(join('FILE "a.flac" WAVE', 'TRACK 01 AUDIO', 'INDEX 00 00:00:00', 'INDEX 00 00:00:01', 'INDEX 01 00:00:02'), 'MALFORMED');
-  failed(join(base, 'INDEX 02 00:00:10'), 'UNSUPPORTED_DIRECTIVE');
+  for (const tail of [['INDEX 03 00:00:10'], ['INDEX 02 00:00:10','INDEX 02 00:00:11'],
+    ['INDEX 02 00:00:10','INDEX 03 00:00:09'], ['INDEX 02 00:00:10','TRACK 02 AUDIO','INDEX 01 00:00:09']]) {
+    failed(join(base,...tail), 'MALFORMED');
+  }
+  failed(join('FILE "a.flac" WAVE', 'TRACK 01 AUDIO', 'INDEX 02 00:00:10'), 'MALFORMED');
+});
+test('DCP 和轨内子索引保留原 TRACK 分界与每文件的 75 帧时基', () => {
+  const source = join('FILE "a.flac" WAVE','TRACK 01 AUDIO','FLAGS DCP','INDEX 01 00:00:00',
+    'INDEX 02 00:03:14','INDEX 03 00:04:05','TRACK 02 AUDIO','INDEX 00 00:07:00','INDEX 01 00:08:17',
+    'FILE "b.flac" WAVE','TRACK 03 AUDIO','FLAGS DCP','INDEX 01 00:00:00');
+  assert.deepEqual(good(parseCueText(source, bindings)).tracks.map(t=>[t.trackNumber,t.fileOrdinal,t.index00Frames,t.index01Frames]),
+    [[1,1,null,0],[2,1,525,617],[3,2,null,0]]);
 });
 test('MBRS003 CUEINDEX00不得晚于01、回到前track之前或声明顺序倒置', () => {
   const prefix = join('FILE "a.flac" WAVE', 'TRACK 01 AUDIO');
@@ -140,7 +151,8 @@ test('MBRS003 CUEFILE名512字节边界明确，不依靠扩展名确认codec', 
 test('MBRS003 CUE未知语义不静默归零，数据TRACK/PREGAP/POSTGAP明确未支持', () => {
   failed(join(base, 'PREGAP 00:00:10'), 'UNSUPPORTED_DIRECTIVE'); failed(join(base, 'POSTGAP 00:00:10'), 'UNSUPPORTED_DIRECTIVE');
   failed(join('FILE "a.flac" WAVE', 'TRACK 01 MODE1/2352', 'INDEX 01 00:00:00'), 'UNSUPPORTED_DIRECTIVE');
-  failed(join(base, 'FLAGS DCP'), 'UNSUPPORTED_DIRECTIVE');
+  failed(join(base, 'FLAGS UNKNOWN'), 'UNSUPPORTED_DIRECTIVE');
+  failed(join('FLAGS DCP', base), 'MALFORMED');
   assert.equal(good(parseCueText(join('REM synthetic note', base), bindings)).tracks.length, 1);
 });
 test('MBRS003 CUE控制字节和隐藏Unicode行分隔不能逃避语法或行预算', () => {
