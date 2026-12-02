@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { mkdtemp, mkdir, readFile, writeFile, stat } from 'node:fs/promises'
@@ -14,15 +15,15 @@ const axe = await readFile(createRequire(import.meta.url).resolve('axe-core/axe.
 let app: ElectronApplication | undefined, page: Page, directory: string
 async function launch(): Promise<void> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
-  page = await app.firstWindow(); await page.waitForLoadState('domcontentloaded')
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')], 'mock'), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function reloadRenderer(): Promise<void> {
   await page.reload({ waitUntil: 'domcontentloaded' })
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const current = app; app = undefined; await current?.close().catch(() => undefined) }
 test.beforeEach(async () => { test.setTimeout(120_000); directory = await mkdtemp(path.join(os.tmpdir(), 'musicbridge-ui-e2e-outbox-')); await mkdir(test.info().outputDir, { recursive: true }); await writeFile(test.info().outputPath('synthetic-user-data-path.txt'), directory); await launch() })
@@ -43,7 +44,7 @@ async function armReceiptFailure(mode: 'throw' | 'kill'): Promise<void> {
     }
   }, mode)
 }
-async function openOutbox() { await page.getByRole('button', { name: '打开设置' }).click(); await page.getByRole('tab', { name: '应用', exact: true }).click(); await page.getByRole('button', { name: '未确认操作', exact: true }).click(); const panel = page.getByRole('dialog', { name: '未确认操作', exact: true }); await expect(panel).toBeVisible(); return panel }
+async function openOutbox() { await page.getByRole('button', { name: '打开设置' }).click(); await page.getByRole('tab', { name: /^高级/u }).click(); await page.getByRole('button', { name: '未确认操作', exact: true }).click(); const panel = page.getByRole('dialog', { name: '未确认操作', exact: true }); await expect(panel).toBeVisible(); return panel }
 
 for (const mode of ['throw', 'kill'] as const) {
   test(`V3 outbox：${mode === 'kill' ? '真实Main SIGKILL' : '回执落盘失败与Renderer刷新'}后无自动投递，人工原命令恢复不重复库存`, async () => {

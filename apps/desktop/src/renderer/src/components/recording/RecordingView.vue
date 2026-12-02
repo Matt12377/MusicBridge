@@ -222,6 +222,22 @@ const reservedCopy = computed(() => {
 const intendedCopy = computed(() => currentPhysicalId.value ? physicalDetails.value[currentPhysicalId.value]?.copy : undefined)
 const workbenchProjection = computed(() => projectWorkbenchSegment(workbenchSpec.value, trackIds.value))
 const visibleTracks = computed(() => workbenchProjection.value.trackIds.map(id => tracks.value.find(track => track.id === id)).filter((track): track is MasterDraft['tracks'][number] => !!track))
+const sourceBindings = computed(() => new Map(sourceSnapshot.value?.tracks.map(item => [item.trackId, item.binding] as const)))
+function trackDuration(track: MasterDraft['tracks'][number]): number | undefined {
+  const binding = sourceBindings.value.get(track.id)
+  return binding?.sourceLockEligible ? binding.technical.durationMs : track.metadata.durationMs
+}
+const programDurationLabel = computed(() => {
+  if (!visibleTracks.value.length) return '尚未选曲'
+  let total = 0, estimated = false
+  for (const track of visibleTracks.value) {
+    const ms = trackDuration(track)
+    if (ms === undefined) return '部分曲目时长待核实'
+    total += ms
+    if (!sourceBindings.value.get(track.id)?.sourceLockEligible) estimated = true
+  }
+  return `本盘曲目${estimated ? '约' : '合计'} ${duration(total)}（不含留白）`
+})
 const sideA = computed(() => workbenchSpec.value.format === 'dat' ? visibleTracks.value : visibleTracks.value.slice(0, workbenchSpec.value.splitAfter))
 const sideB = computed(() => workbenchSpec.value.format === 'dat' ? [] : visibleTracks.value.slice(workbenchSpec.value.splitAfter))
 const workbenchSides = computed(() => workbenchSpec.value.format === 'dat' ? [{ name: 'Program', tracks: sideA.value }] : [{ name: 'A', tracks: sideA.value }, { name: 'B', tracks: sideB.value }])
@@ -469,7 +485,7 @@ async function nextAction(action: RecordingNextAction): Promise<void> {
 }
 function sourceLabel(id: string): string {
   if (workflowState.value.status !== 'ready') return workflowState.value.status === 'error' ? '源状态读取失败' : '源状态尚未读取完成'
-  const binding = sourceSnapshot.value?.tracks.find(t => t.trackId === id)?.binding
+  const binding = sourceBindings.value.get(id)
   if (!binding) return '仅有音乐引用 · 未绑定文件'
   if (binding.availability === 'SOURCE_ROOT_OFFLINE') return '源目录离线 · 绑定仍保留'
   if (binding.availability === 'CONTENT_CHANGED') return '文件内容已变化 · 锁定失效'
@@ -638,7 +654,7 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
             <section class="workbench-card" aria-labelledby="music-sides-title">
               <div class="section-heading"><div><h4 id="music-sides-title">音乐与 {{ workbenchSpec.format === 'dat' ? '连续节目' : 'A/B 分面' }}</h4><p>调整曲序或移动分面，连播曲目会一起移动。</p></div><button data-recording-return-focus="picker-add" type="button" :disabled="blocked || dirty || !!workbenchSpec.distribution" @click="openPicker">添加音乐</button></div>
               <fieldset :disabled="blocked" class="draft-fields"><legend class="sr-only">编辑制作信息</legend><label>制作标题<input v-model="title" maxlength="240" required></label><label>节目类型<select v-model="programType"><option v-for="(label, value) in types" :key="value" :value="value">{{ label }}</option></select></label></fieldset>
-              <p class="estimate-note">预计时长 {{ duration(draft.estimatedDurationMs) }}。{{ selectedPlan?.sourceBasis === 'verified-sources' ? '所选规划使用已验证源时长。' : '选定音源文件后会重新计算。' }}</p>
+              <p class="estimate-note">{{ programDurationLabel }}</p>
               <div v-if="workbenchSpec.distribution" class="workbench-distribution" role="status">
                 <p v-if="workbenchProjection.invalid">旧分盘曲序与当前完整母版已不一致；下方展示完整母版，不把旧盘内容或容量当成当前事实。</p>
                 <p v-else>当前只展示第 {{ (workbenchProjection.segmentIndex ?? 0) + 1 }} / {{ workbenchProjection.segmentCount }} 盘的 {{ workbenchProjection.trackIds.length }} 首；完整母版共 {{ tracks.length }} 首。旧组、其他盘、预留与冻结历史均未改变。</p>
@@ -654,7 +670,7 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
                   <ol class="side-tracks">
                     <li v-for="(track, index) in side.tracks" :key="track.id">
                       <span class="track-index">{{ String(index + 1).padStart(2, '0') }}</span>
-                      <div class="track-copy"><strong>{{ track.metadata.title }}</strong><small>{{ [track.metadata.artist, track.metadata.album, track.metadata.version].filter(Boolean).join(' · ') || '版本元数据待核实' }}</small><small>{{ sourceLabel(track.id) }} · {{ duration(track.metadata.durationMs) }}</small>
+                      <div class="track-copy"><strong>{{ track.metadata.title }}</strong><small>{{ [track.metadata.artist, track.metadata.album, track.metadata.version].filter(Boolean).join(' · ') || '版本元数据待核实' }}</small><small>{{ sourceLabel(track.id) }} · {{ duration(trackDuration(track)) }}</small>
                         <div class="track-actions">
                           <button type="button" :disabled="blocked || !!workbenchSpec.distribution" :aria-label="'上移 ' + track.metadata.title" @click="moveGroup(track.id, { direction: -1 })">上移</button>
                           <button type="button" :disabled="blocked || !!workbenchSpec.distribution" :aria-label="'下移 ' + track.metadata.title" @click="moveGroup(track.id, { direction: 1 })">下移</button>

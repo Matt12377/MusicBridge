@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -16,10 +17,10 @@ let app: ElectronApplication | undefined, page: Page, directory: string
 
 async function launch(): Promise<void> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
-  page = await app.firstWindow(); await page.waitForLoadState('domcontentloaded')
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')], 'mock'), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const current = app; app = undefined; await current?.close().catch(() => undefined) }
 test.beforeEach(async () => {
@@ -195,7 +196,7 @@ test('V3完成度：真实回执丢失冷启不重放，人工恢复幂等，sch
   expect(await page.evaluate(() => window.musicBridge.getCommandOutbox())).toEqual(pending)
   // 重载以 DOM、首页及 Core 就绪为屏障，装饰图片的 load 不参与回执恢复合同。
   await page.reload({ waitUntil: 'domcontentloaded' }); await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
   expect(await page.evaluate(() => window.musicBridge.getCommandOutbox())).toEqual(pending)
   expect((await page.evaluate(request => window.musicBridge.listWantEntries(request), { page: paging })).total).toBe(2)
   const recovered = await page.evaluate(id => window.musicBridge.retryCommandOutbox({ id, userConfirmed: true }), pending.entries[0]!.id)

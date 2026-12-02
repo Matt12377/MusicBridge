@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -14,10 +15,10 @@ const axe = await readFile(createRequire(import.meta.url).resolve('axe-core/axe.
 let app: ElectronApplication | undefined, page: Page, directory: string
 async function launch() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
-  page = await app.firstWindow(); await page.waitForLoadState('domcontentloaded')
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')], 'mock'), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close() { const current = app; app = undefined; await current?.close().catch(() => undefined) }
 test.beforeEach(async () => { test.setTimeout(120_000); directory = await mkdtemp(path.join(os.tmpdir(), 'musicbridge-ui-e2e-catalog-')); await mkdir(test.info().outputDir, { recursive: true }); await writeFile(test.info().outputPath('synthetic-user-data-path.txt'), directory); await launch() })
@@ -142,7 +143,7 @@ test('V3参考目录：原资料登记回执落盘失败后冷启不重发，人
   expect(await page.evaluate(() => window.musicBridge.getCommandOutbox())).toEqual(before)
   expect((await page.evaluate(() => window.musicBridge.listReferenceSources({ offset: 0, limit: 25 }))).total).toBe(1)
   await page.getByRole('button', { name: '打开设置' }).click()
-  await page.getByRole('tab', { name: '应用', exact: true }).click()
+  await page.getByRole('tab', { name: /^高级/u }).click()
   await page.getByRole('button', { name: '未确认操作', exact: true }).click()
   const panel = page.getByRole('dialog', { name: '未确认操作', exact: true }), row = panel.locator(`[data-outbox-id="${before.entries[0]!.id}"]`)
   await expect(row.getByText('登记参考资料版本', { exact: true })).toBeVisible()

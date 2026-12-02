@@ -423,6 +423,16 @@ test('同一规划更新后只核对这次选择，历史布局保留而不会�
   assert.doesNotMatch(view.text(), /尚未取得工作库持久回执/u)
 })
 
+test('工作台以已核实文件补足缺失的曲长，曲目合计不计入分面留白', async t => {
+  const f = selectedContextFixture(), base = draft(firstId)
+  const view = await mounted(t, { ...f.api, async getMasterDraft() {
+    return { ...base, estimatedDurationMs: undefined, tracks: base.tracks.map(track => ({ ...track, metadata: { title: track.metadata.title } })) }
+  } }, focusDocument(), { actualTemplate: true })
+  await view.invoke('open', firstId)
+  assert.match(view.text(), /本盘曲目合计 0:01（不含留白）/u)
+  assert.match(view.text(), /精确源已验证 · 0:01/u)
+})
+
 test('媒体页选盘保存失败可原样重试，收到回执后错误随之消失', async t => {
   const f = selectedContextFixture(), selections: unknown[] = []
   const view = await mounted(t, { ...f.api,
