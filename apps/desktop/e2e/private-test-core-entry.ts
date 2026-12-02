@@ -131,7 +131,7 @@ function syntheticAttemptProvider(device: RecordingDeviceSelectionBroker, gateB:
 
 interface ParentPortLike { once(event: 'message', listener: (message: { ports?: readonly UtilityPort[] }) => void): unknown }
 /** 两个构建入口以静态参数分权；正式Core与生产环境均没有选择器。 */
-export function startPrivateTestCore(mode: 'plan-only' | 'full-synthetic'): void {
+export function startPrivateTestCore(mode: 'plan-only' | 'full-synthetic', entryUrl: string): void {
   const parent = (process as typeof process & { parentPort?: ParentPortLike }).parentPort
   if (process.env.MUSIC_BRIDGE_UI_E2E !== '1' || process.env.MUSIC_BRIDGE_CORE_TEST_MODE !== '1' || !parent) {
     process.exitCode = 1
@@ -145,7 +145,7 @@ export function startPrivateTestCore(mode: 'plan-only' | 'full-synthetic'): void
     try {
       const device = syntheticSelection(fullBinding)
       const gateB = mode === 'full-synthetic' ? syntheticGateB(device, fullBinding) : undefined
-      const entryDirectory = path.dirname(fileURLToPath(import.meta.url))
+      const entryDirectory = path.dirname(fileURLToPath(entryUrl))
       const converterRoot = bundledConverterRoot(process.env, { platform: process.platform, arch: process.arch,
         entryDirectory, resourcesDirectory: process.resourcesPath })
       const converter = converterRoot && __MUSIC_BRIDGE_FFMPEG_MANIFEST_SHA256__

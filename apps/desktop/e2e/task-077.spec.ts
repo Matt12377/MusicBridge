@@ -15,7 +15,7 @@ const axe = await readFile(createRequire(import.meta.url).resolve('axe-core/axe.
 let app: ElectronApplication | undefined, page: Page, directory: string
 async function launch(): Promise<void> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')], 'mock'), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
   page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
   await waitForCoreReady(page)

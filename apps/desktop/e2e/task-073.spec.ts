@@ -91,7 +91,7 @@ test('V3固定原生输出检查：真实Plan到只读FD与PCM守恒，取消先
   expect(await page.evaluate(id => window.musicBridge.getCollectionModel(id, { offset: 0, limit: 25 }), f.media.reservation!.modelId)).toEqual(inventory)
   expect((await page.evaluate(id => window.musicBridge.getRecordingPlanVersion(id), plan.id)).plan).toEqual(plan)
   const preflight = await page.evaluate(planVersionId => window.musicBridge.preflightRecordingPlan({ readId: crypto.randomUUID(), planVersionId }), plan.id)
-  expect(preflight.checks.find(c => c.category === 'backend')).toMatchObject({ state: 'not-run', code: 'BACKEND_NOT_CERTIFIED' }); expect(preflight.formalReady).toBe(false)
+  expect(preflight.checks.find(c => c.category === 'backend')).toMatchObject({ state: 'blocked', code: 'BACKEND_NOT_CERTIFIED' }); expect(preflight.formalReady).toBe(false)
   await page.evaluate(request => window.musicBridge.releaseMediaPlan(request), { commandId: randomUUID(), planId: f.media.id, expectedRevision: f.media.revision, userConfirmed: true as const })
   await expect(page.evaluate(request => window.musicBridge.checkRecordingOutput(request), { ...request, runId: randomUUID() })).rejects.toThrow(/INVENTORY_CONFLICT/u)
   await close(); await launch(true)

@@ -53,7 +53,6 @@ async function seedCollection(blankCount = 29): Promise<void> {
 async function filterState(state: string): Promise<void> {
   const form = page.getByRole('form', { name: '筛选磁带收藏' })
   await form.getByRole('combobox', { name: '收藏状态', exact: true }).selectOption(state)
-  await form.getByRole('button', { name: '筛选', exact: true }).click()
 }
 
 async function seedReferenceImage(): Promise<void> {
@@ -98,7 +97,11 @@ async function assertCollectionWallGeometry(): Promise<void> {
   const geometry = await grid.evaluate(element => {
     const collection = element.closest<HTMLElement>('.collection-view')!, scroll = collection.closest<HTMLElement>('.content-scroll')!
     const collectionStyle = getComputedStyle(collection), scrollStyle = getComputedStyle(scroll), style = getComputedStyle(element)
-    const boxes = [...element.querySelectorAll<HTMLElement>('.inventory-tile')].map(tile => { const box = tile.getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, right: box.right } })
+    const boxes = [...element.querySelectorAll<HTMLElement>('.inventory-tile')].map(tile => {
+      const box = tile.getBoundingClientRect()
+      // 以布局位置比较同行。指针悬停时单卡有 2px 的上浮效果。
+      return { x: box.x, y: tile.offsetTop, width: box.width, right: box.right }
+    })
     const media = [...element.querySelectorAll<HTMLElement>('.inventory-card-media')].map(item => { const box = item.getBoundingClientRect(); return { width: box.width, height: box.height } })
     const images = [...element.querySelectorAll<HTMLImageElement>('.inventory-card-photo img')].map(image => {
       const box = image.getBoundingClientRect(), frame = image.closest<HTMLElement>('.inventory-card-media')!.getBoundingClientRect()
@@ -198,6 +201,9 @@ test('收藏原型：状态筛选跨分页、墙与库存切换以及详情返�
   expect(totals).toEqual({ blank: 29, 'needs-review': 3, identified: 31, recorded: 2 })
   await writeFile(test.info().outputPath('stock-state-totals.json'), `${JSON.stringify(totals, null, 2)}\n`)
 
+  const filterToggle = page.getByRole('button', { name: '筛选条件', exact: true })
+  await expect(filterToggle).toHaveAttribute('aria-expanded', 'false')
+  await filterToggle.click()
   await filterState('blank')
   const pagination = page.getByRole('navigation', { name: '收藏分页', exact: true })
   await expect(page.locator('.inventory-card')).toHaveCount(24)
@@ -239,10 +245,10 @@ test('收藏原型：状态筛选跨分页、墙与库存切换以及详情返�
   await expect(page.locator('.collection-list-tools')).toContainText('筛选结果 · 31 个型号')
   await expect(pagination).toContainText('1 / 2')
   const filters = page.getByRole('form', { name: '筛选磁带收藏' })
+  await filters.getByRole('combobox', { name: '年代', exact: true }).selectOption('1990')
   await page.getByRole('textbox', { name: '关键词', exact: true }).fill('合成型号')
   await filters.getByRole('combobox', { name: '品牌', exact: true }).fill('合成收藏品牌')
-  await filters.getByRole('combobox', { name: '年代', exact: true }).selectOption('1990')
-  await filters.getByRole('button', { name: '筛选', exact: true }).click()
+  await filters.getByRole('button', { name: '应用筛选', exact: true }).click()
   await expect(page.locator('.inventory-card')).toHaveCount(9)
   await expect(page.locator('.collection-list-tools')).toContainText('筛选结果 · 9 个型号')
   await expect(pagination).toHaveCount(0)
@@ -272,8 +278,8 @@ test('收藏原型：浅深色全宽响应式墙、720 窄窗长型号、滚动�
   expect((await page.evaluate(() => window.musicBridge.listCollection({ offset: 0, limit: 100 }))).total).toBe(9)
 
   await page.getByRole('button', { name: '打开设置', exact: true }).click()
-  await page.getByRole('tab', { name: '应用', exact: true }).click()
-  await page.getByRole('radio', { name: /深色/u }).check()
+  await page.getByRole('tab', { name: /^通用/u }).click()
+  await page.getByRole('group', { name: '主题', exact: true }).getByRole('radio', { name: /^深色/u }).check()
   await openCollection()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await expect.poll(() => page.evaluate(() => document.documentElement.classList.contains('appearance-changing'))).toBe(false)

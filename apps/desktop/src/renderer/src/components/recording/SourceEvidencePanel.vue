@@ -100,6 +100,7 @@ function close(): void { if (!busy.value) { if (!props.inline) dialog.value?.clo
 function handleEscape(event: KeyboardEvent): void {
   if (props.inline && !event.defaultPrevented && !(event.target as HTMLElement | null)?.closest?.('dialog[open]')) {
     event.preventDefault()
+    event.stopPropagation()
     close()
   }
 }
