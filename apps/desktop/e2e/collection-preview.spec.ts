@@ -94,6 +94,13 @@ async function assertNoHorizontalOverflow(): Promise<void> {
 async function assertCollectionWallGeometry(): Promise<void> {
   const grid = page.locator('.inventory-grid')
   await expect(grid).toBeVisible()
+  // 切换主题会重新挂载封面；在浏览器完成解码后再量取原图尺寸。
+  await expect.poll(() => grid.locator('.inventory-card-photo img').evaluateAll(images =>
+    images.filter(element => {
+      const image = element as HTMLImageElement
+      return !image.complete || image.naturalWidth === 0 || image.naturalHeight === 0
+    }).length,
+  )).toBe(0)
   const geometry = await grid.evaluate(element => {
     const collection = element.closest<HTMLElement>('.collection-view')!, scroll = collection.closest<HTMLElement>('.content-scroll')!
     const collectionStyle = getComputedStyle(collection), scrollStyle = getComputedStyle(scroll), style = getComputedStyle(element)
