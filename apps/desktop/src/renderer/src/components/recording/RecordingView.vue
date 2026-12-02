@@ -362,14 +362,14 @@ watch(() => props.reservationNavigation, target => {
   if (mounted) void openReservationNavigation(target)
 })
 async function refreshWorkflow(): Promise<void> { if (draft.value) await workflow.refresh() }
-const workspaceSelectionKeys = ['planId', 'layoutId', 'path', 'preparationId', 'preparedId'] as const
 function workspaceSelectionConfirmed(expected: RecordingWorkspaceSelection, draftId: string): boolean {
   const state = workspace.state, stored = state.context
   return state.status === 'ready' && !state.pending && !state.writing && state.draftId === draftId
-    && stored?.draftId === draftId && workspaceSelectionKeys.every(key => stored.selection[key] === expected[key])
+    && stored?.draftId === draftId && Object.entries(expected).every(([key, value]) => stored.selection[key as keyof RecordingWorkspaceSelection] === value)
 }
 async function confirmCurrentWorkspaceSelection(label: string, patch: Partial<RecordingWorkspaceSelection> = {}): Promise<boolean> {
   const draftId = draft.value?.id, token = generation
+  if (workspace.state.status === 'error') return false
   if (!draftId || workspace.state.status !== 'ready' || workflow.state.status !== 'ready') {
     notice.value = `本次${label}的工作上下文尚未读取完成，请先重新读取。`; return false
   }
@@ -388,10 +388,7 @@ async function confirmCurrentWorkspaceSelection(label: string, patch: Partial<Re
     preparationId: selection.preparationId, preparedId: selection.preparedId }
   await workspace.choose(expected)
   if (!alive || token !== generation || draft.value?.id !== draftId) return false
-  if (!workspaceSelectionConfirmed(expected, draftId)) {
-    notice.value = `本次${label}的选择尚未取得工作库持久回执；请重试原保存操作或重新读取，不能仅凭界面选中继续。`; return false
-  }
-  return true
+  return workspaceSelectionConfirmed(expected, draftId)
 }
 async function closeSources(): Promise<void> { const trackId = sourceTrackId.value; sourceTrackId.value = ''; recordPage('workbench'); await refreshAfterClose(sourceOpener, () => viewRoot.value?.querySelector<HTMLElement>(`[data-recording-return-focus="source-${trackId}"]`) ?? undefined) }
 async function closeMediaPlanning(): Promise<void> { mediaPlanning.value = false; recordPage('workbench'); await refreshAfterClose(mediaOpener, () => viewRoot.value?.querySelector<HTMLElement>('[data-recording-return-focus="media-main"]') ?? undefined) }
@@ -411,11 +408,11 @@ async function mediaSelected(planId: string | null): Promise<void> {
   if (workflow.state.selection.planId !== (planId ?? undefined)) {
     notice.value = '所选规划不属于当前制作或事实已变化；不会改选最新规划。'; return
   }
-  await workspace.choose({ planId: planId ?? undefined })
+  // 本次只选规划。原布局和版本可能仍保存在工作库，需在之后的步骤中重新确认。
+  const selection = { planId: planId ?? undefined }
+  await workspace.choose(selection)
   if (!alive || token !== generation || sequence !== mediaSelectionSequence || draft.value?.id !== draftId) return
-  if (!workspaceSelectionConfirmed(workflow.state.selection, draftId)) {
-    notice.value = '本次选盘尚未取得工作库持久回执；请重试原保存操作或重新读取。'; return
-  }
+  if (!workspaceSelectionConfirmed(selection, draftId)) return
   if (dirty.value || draft.value.revision !== draftRevision || JSON.stringify(workbenchSpec.value) !== specAtStart) {
     notice.value = '规划选择已保存；保留你刚修改的草稿和分面，请完成保存后再核对。'
     return
@@ -426,7 +423,7 @@ async function mediaSelected(planId: string | null): Promise<void> {
 async function closeMasterVersions(): Promise<void> { masterVersions.value = false; recordPage('workbench'); await refreshAfterClose(versionsOpener, () => viewRoot.value?.querySelector<HTMLElement>('[data-recording-return-focus="versions"]') ?? undefined) }
 async function selectWorkflow(selection: Partial<RecordingWorkflowSelection>): Promise<void> {
   if (blocked.value || dirty.value || splitDirty.value || workspace.state.status !== 'ready') return
-  ++mediaSelectionSequence
+  const sequence = ++mediaSelectionSequence
   const draftId = draft.value?.id, draftRevision = draft.value?.revision, token = generation
   workflow.select(selection)
   const accepted: Partial<RecordingWorkspaceSelection> = {}
@@ -435,11 +432,8 @@ async function selectWorkflow(selection: Partial<RecordingWorkflowSelection>): P
   }
   if (!Object.keys(accepted).length || !draftId) return
   await workspace.choose(accepted)
-  if (!alive || token !== generation || draft.value?.id !== draftId) return
-  if (!workspaceSelectionConfirmed(workflow.state.selection, draftId)) {
-    notice.value = '本次版本选择尚未取得工作库持久回执；请重试原保存操作或重新读取。'
-    return
-  }
+  if (!alive || token !== generation || sequence !== mediaSelectionSequence || draft.value?.id !== draftId) return
+  if (!workspaceSelectionConfirmed(accepted, draftId)) return
   if (Object.hasOwn(accepted, 'planId') && accepted.planId && workflow.state.selection.planId === accepted.planId) {
     // 保存选择期间的新编辑仍归用户所有，迟到回执不能覆盖它们。
     if (dirty.value || splitDirty.value || draft.value.revision !== draftRevision) {
@@ -607,6 +601,11 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
 
     <template v-else-if="!studioToolsOpen">
       <p v-if="leaveGuardNotice" class="workspace-message error" role="alert">{{ leaveGuardNotice }}</p>
+      <div v-if="draft && workspaceState.status === 'error'" role="alert" class="workspace-message error">
+        <p>{{ workspaceState.error }}</p>
+        <button v-if="workspaceState.pending" type="button" :disabled="workspaceState.writing" @click="workspace.retry()">重试原保存操作</button>
+        <button v-if="page === 'workbench'" type="button" :disabled="loading" @click="open(draft.id)">重新读取制作</button>
+      </div>
       <MasterSourcePicker v-if="picker" :draft="draft" :busy="saving" :pending="!!pending" :error="error" inline @close="closePicker" @confirm="append" @retry="retry" />
 
       <section v-else-if="page === 'my-work'" class="recording-home" aria-labelledby="my-work-title">
@@ -632,7 +631,6 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
       <section v-else-if="page === 'workbench' && draft" class="workbench" aria-labelledby="workbench-title">
         <h3 id="workbench-title" class="sr-only">{{ draft.title }}的制作工作台</h3>
         <p v-if="workspaceState.status === 'loading'" role="status" class="workspace-message">正在读取上次保存的工作位置与版本选择…</p>
-        <div v-else-if="workspaceState.status === 'error'" role="alert" class="workspace-message error"><p>{{ workspaceState.error }}</p><button v-if="workspaceState.pending" type="button" :disabled="workspaceState.writing" @click="workspace.retry()">重试原保存操作</button><button type="button" :disabled="loading" @click="open(draft.id)">重新读取制作</button></div>
         <p v-else-if="workspaceState.writing" role="status" class="workspace-message">正在保存制作进度…</p>
         <div v-if="staleFields.length" class="workspace-message stale" role="status"><strong>部分选择已变更，请重新确认</strong><ul><li v-for="(item, index) in staleFields" :key="item.field + index">{{ staleText(item) }}</li></ul></div>
         <div class="workbench-columns">

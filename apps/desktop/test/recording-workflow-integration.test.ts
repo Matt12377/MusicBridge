@@ -404,6 +404,47 @@ test('MBR-002：真实工作台未知保存重读保留原命令，离页锁与�
   assert.doesNotMatch(view.text(), /private/u)
 })
 
+test('同一规划更新后只核对这次选择，历史布局保留而不会误报选盘缺少回执', async t => {
+  const f = selectedContextFixture()
+  let revision = 1
+  const view = await mounted(t, { ...f.api, async listMediaPlans() {
+    const result = await f.api.listMediaPlans()
+    return { ...result, plans: result.plans.map(plan => ({ ...plan, revision })) }
+  } }, focusDocument(), { actualTemplate: true })
+  await view.invoke('open', firstId)
+  await selectStoredContext(view, f.ids, 'prep')
+  revision++
+  await view.invoke('mediaChanged', { draftId: firstId, id: f.ids.plan })
+  const workspace = view.setup.workspaceState as { context: { selection: Record<string, string> }; pending?: unknown }
+  assert.equal(workspace.context.selection.planId, f.ids.plan)
+  assert.equal(workspace.context.selection.layoutId, f.ids.layout)
+  assert.equal(workspace.pending, undefined)
+  assert.equal((view.setup.workflowState as { selection: { layoutId?: string } }).selection.layoutId, undefined)
+  assert.doesNotMatch(view.text(), /尚未取得工作库持久回执/u)
+})
+
+test('媒体页选盘保存失败可原样重试，收到回执后错误随之消失', async t => {
+  const f = selectedContextFixture(), selections: unknown[] = []
+  const view = await mounted(t, { ...f.api,
+    async putRecordingWorkspaceContext(request: Parameters<typeof f.api.putRecordingWorkspaceContext>[0]) {
+      if (request.selection.planId) {
+        selections.push(structuredClone(request))
+        if (selections.length === 1) throw new Error('模拟回执丢失')
+      }
+      return f.api.putRecordingWorkspaceContext(request)
+    },
+  }, focusDocument(), { actualTemplate: true })
+  await view.invoke('open', firstId)
+  await view.invoke('openMediaPlanning')
+  await view.invoke('mediaSelected', f.ids.plan)
+  assert.equal(view.setup.workspaceUnsaved, true)
+  assert.match(view.text(), /重试原保存操作/u)
+  await view.click('重试原保存操作')
+  assert.deepEqual(selections, [selections[0], selections[0]])
+  assert.equal(view.setup.workspaceUnsaved, false)
+  assert.doesNotMatch(view.text(), /尚未取得工作库持久回执|重试原保存操作|尚未保存/u)
+})
+
 test('工作上下文写入悬挂时顶部我的制作同样不能绕过回执', async t => {
   const f = apiFixture(), physicalId = 'MB-C-00022'
   let settle!: (context: { draftId: string; draftRevision: number; contextRevision: number; selection: { selectedPhysicalId: string }; pagePosition: string; staleReasons: never[] }) => void
