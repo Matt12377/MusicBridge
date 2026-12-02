@@ -1,3 +1,17 @@
+<script lang="ts">
+import { shallowReactive } from 'vue'
+
+interface SourceOperation {
+  run: () => Promise<unknown>
+  waiting: boolean
+  opensPicker: boolean
+  jobId?: string
+  confirmedBindingId?: string
+}
+// 工作库身份固定于本次窗口加载。仅保留仍待回执的命令，让重开同一曲目也不能重复提交。
+const sourceOperations = shallowReactive(new Map<string, SourceOperation>())
+</script>
+
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { DraftSourceSnapshot, SourceRoot, SourceAcquisition, SourceFailure, SourceCandidateScan, SourceCandidateStopReason } from '@music-bridge/contracts'
@@ -8,9 +22,10 @@ const heading = ref<HTMLHeadingElement>()
 const LocalLegacyLinksPanel = defineAsyncComponent(() => import('../legacy/LocalLegacyLinksPanel.vue'))
 const localLinksReady = computed(() => ['readLocalLegacyLinks', 'historyLocalLegacyLinks', 'previewLocalLegacyLink', 'confirmLocalLegacyLink', 'revokeLocalLegacyLink', 'undoLocalLegacyLink'].every(name => typeof (api as unknown as Record<string, unknown>)[name] === 'function'))
 const roots = shallowRef<readonly SourceRoot[]>([]), snapshot = shallowRef<DraftSourceSnapshot>()
-const rootId = ref(''), acquisition = ref<SourceAcquisition>('userFileBind'), confirmed = ref(false), busy = ref(false), error = ref(''), revokeId = ref('')
+const rootId = ref(''), acquisition = ref<SourceAcquisition>('userFileBind'), confirmed = ref(false), error = ref(''), revokeId = ref('')
 const scan = shallowRef<SourceCandidateScan>(), selectedCandidateId = ref(''), candidatePage = ref(0)
-const pending = shallowRef<() => Promise<unknown>>()
+const scope = computed(() => `${props.draftId}/${props.trackId}`)
+const pending = computed(() => sourceOperations.get(scope.value))
 const track = computed(() => snapshot.value?.tracks.find(t => t.trackId === props.trackId))
 const binding = computed(() => track.value?.binding)
 const running = computed(() => track.value?.jobs.some(job => job.state === 'running') === true)
@@ -18,7 +33,7 @@ const scanMatches = computed(() => scan.value?.rootId === rootId.value && scan.v
 const scanSelectable = computed(() => scanMatches.value && (scan.value?.state === 'completed' || scan.value?.state === 'truncated'))
 const candidatePages = computed(() => Math.max(1, Math.ceil((scan.value?.candidates.length ?? 0) / 20)))
 const visibleCandidates = computed(() => scan.value?.candidates.slice(candidatePage.value * 20, (candidatePage.value + 1) * 20) ?? [])
-const blocked = computed(() => busy.value || !!pending.value)
+const blocked = computed(() => !!pending.value)
 const availability = { ONLINE: '文件在线', SOURCE_ROOT_OFFLINE: '源目录离线', MISSING: '文件丢失', CONTENT_CHANGED: '内容已变化，旧校验失效', REVOKED: '目录授权已撤销' }
 const states = { running: '正在只读校验', completed: '校验完成', failed: '校验失败', cancelled: '已取消', interrupted: '重启中断，请重新选择文件' }
 const failures: Record<SourceFailure, string> = { SOURCE_ROOT_OFFLINE: '源目录离线', MISSING: '文件丢失', CONTENT_CHANGED: '读取期间或校验后文件已变化', REVOKED: '目录授权已撤销', OUTSIDE_ROOT: '路径越界或包含符号链接', UNSUPPORTED: '格式或技术参数暂不支持', LIMIT_EXCEEDED: '文件或读取时间超过限制', IO_ERROR: '文件读取或保存失败', CANCELLED: '用户取消', DRAFT_CHANGED: '草稿曲目或绑定已改变', HASH_MISMATCH: '文件 Hash 不同，不能作为原内容重新定位', CANDIDATE_CHANGED: '候选文件与扫描时不同，未建立绑定' }
@@ -32,6 +47,11 @@ async function refresh(): Promise<void> {
     if (!alive) return
     const previous = binding.value
     roots.value = nextRoots.roots; snapshot.value = nextSnapshot
+    // 只接受本次命令的任务或此次确认的绑定。历史校验记录不能解除新操作的等待。
+    const operation = pending.value
+    const acceptedJob = operation?.jobId && track.value?.jobs.some(job => job.id === operation.jobId)
+    const acceptedConfirmation = binding.value?.userConfirmed && binding.value.id === operation?.confirmedBindingId
+    if (operation && (acceptedJob || acceptedConfirmation)) sourceOperations.delete(scope.value)
     if (!roots.value.some(root => root.id === rootId.value && root.availability === 'ONLINE')) rootId.value = roots.value.find(root => root.availability === 'ONLINE')?.id ?? ''
     if (previous?.id !== binding.value?.id || binding.value?.availability !== 'ONLINE') confirmed.value = false
   } catch { if (alive) error.value = '源资料暂时无法读取。原文件和已存证据不会被清空。' }
@@ -49,23 +69,35 @@ async function refreshScan(): Promise<void> {
   } catch { /* 保留上次扫描快照；下一轮继续查回执。 */ }
 }
 async function poll(): Promise<void> { await refresh(); await refreshScan(); if (alive) timer = setTimeout(() => { void poll() }, running.value || scan.value?.state === 'running' ? 800 : 3000) }
-async function retry(): Promise<void> {
-  if (!pending.value || busy.value) return
-  busy.value = true; error.value = ''
-  try { await pending.value(); if (alive) { pending.value = undefined; confirmed.value = false; await refresh() } }
-  catch (cause) {
-    if (alive) {
-      if (/\[(INVALID_IPC_REQUEST|INVENTORY_CONFLICT|NOT_READY)\]/u.test(cause instanceof Error ? cause.message : '')) { pending.value = undefined; error.value = '操作未接受，请检查目录、文件及草稿后重新选择。' }
-      else error.value = '回执尚未确认。可重试原操作，或关闭后查看已保存的任务状态。'
+async function submit(operation: SourceOperation): Promise<void> {
+  const key = scope.value
+  const attempt = { ...operation, waiting: true }
+  sourceOperations.set(key, attempt)
+  error.value = ''
+  try {
+    await attempt.run()
+    if (sourceOperations.get(key) !== attempt) return
+    sourceOperations.delete(key)
+    if (alive && scope.value === key) { confirmed.value = false; void refresh() }
+  } catch (cause) {
+    if (sourceOperations.get(key) !== attempt) return
+    if (/\[(INVALID_IPC_REQUEST|INVENTORY_CONFLICT|NOT_READY)\]/u.test(cause instanceof Error ? cause.message : '')) {
+      sourceOperations.delete(key)
+      if (alive && scope.value === key) error.value = '操作未接受，请检查目录、文件及草稿后重新选择。'
+    } else {
+      sourceOperations.set(key, { ...attempt, waiting: false })
     }
-  } finally { if (alive) busy.value = false }
+  }
 }
-function mutate(operation: () => Promise<unknown>): void { if (blocked.value) return; pending.value = operation; void retry() }
-function authorize(): void { const id = crypto.randomUUID(); mutate(() => api.chooseRecordingSourceRoot(id)) }
+function retry(): void { if (pending.value && !pending.value.waiting) void submit(pending.value) }
+function mutate(run: () => Promise<unknown>, options: Partial<Pick<SourceOperation, 'opensPicker' | 'jobId' | 'confirmedBindingId'>> = {}): void {
+  if (!blocked.value) void submit({ run, waiting: true, opensPicker: false, ...options })
+}
+function authorize(): void { const id = crypto.randomUUID(); mutate(() => api.chooseRecordingSourceRoot(id), { opensPicker: true }) }
 function choose(relocate = false): void {
   if (!rootId.value || running.value) return
   const request = { commandId: crypto.randomUUID(), draftId: props.draftId, trackId: props.trackId, rootId: rootId.value, acquisition: acquisition.value, ...(relocate && binding.value ? { relocateBindingId: binding.value.id } : {}) }
-  mutate(() => api.chooseRecordingSource(request))
+  mutate(() => api.chooseRecordingSource(request), { opensPicker: true, jobId: request.commandId })
 }
 function startCandidateScan(): void {
   if (!rootId.value || blocked.value || running.value) return
@@ -82,21 +114,21 @@ function chooseCandidate(): void {
   if (!scanSelectable.value || !selectedCandidateId.value || running.value) return
   const request = { commandId: crypto.randomUUID(), draftId: props.draftId, trackId: props.trackId, rootId: rootId.value, acquisition: acquisition.value,
     candidate: { scanId: scan.value!.id, candidateId: selectedCandidateId.value, expectedDraftRevision: props.draftRevision } }
-  mutate(() => api.selectRecordingSourceCandidate(request))
+  mutate(() => api.selectRecordingSourceCandidate(request), { jobId: request.commandId })
 }
 function confirm(): void {
   if (!confirmed.value || !binding.value) return
   const request = { commandId: crypto.randomUUID(), id: binding.value.id, draftId: props.draftId, trackId: props.trackId, userConfirmed: true as const }
-  mutate(() => api.confirmRecordingSource(request))
+  mutate(() => api.confirmRecordingSource(request), { confirmedBindingId: request.id })
 }
 function recheck(): void {
   if (!binding.value) return
   const request = { commandId: crypto.randomUUID(), id: binding.value.id, draftId: props.draftId, trackId: props.trackId, userConfirmed: true as const }
-  mutate(() => api.recheckRecordingSource(request))
+  mutate(() => api.recheckRecordingSource(request), { jobId: request.commandId })
 }
 function revoke(): void { const request = { commandId: crypto.randomUUID(), id: revokeId.value }; mutate(() => api.revokeRecordingSourceRoot(request)); revokeId.value = '' }
 function cancel(id: string): void { const request = { commandId: crypto.randomUUID(), id }; mutate(() => api.cancelRecordingSourceJob(request)) }
-function close(): void { if (!busy.value) { if (!props.inline) dialog.value?.close(); emit('close') } }
+function close(): void { if (!props.inline) dialog.value?.close(); emit('close') }
 function handleEscape(event: KeyboardEvent): void {
   if (props.inline && !event.defaultPrevented && !(event.target as HTMLElement | null)?.closest?.('dialog[open]')) {
     event.preventDefault()
@@ -110,8 +142,10 @@ onBeforeUnmount(() => { alive = false; if (timer) clearTimeout(timer); if (!prop
 
 <template>
   <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="source-panel" :class="{ 'is-inline': inline }" aria-labelledby="source-panel-title" @cancel.prevent="close" @keydown.esc="handleEscape">
-    <header><div><p class="kicker">只读源验证</p><h2 id="source-panel-title" ref="heading" tabindex="-1">实际源文件</h2><p>{{ title }}</p></div><button :disabled="busy" @click="close">关闭</button></header>
+    <header><div><p class="kicker">只读源验证</p><h2 id="source-panel-title" ref="heading" tabindex="-1">实际源文件</h2><p>{{ title }}</p></div><button @click="close">关闭</button></header>
     <p class="intro">Roon 信息用于选曲，不代表已取得音频。只读取你明确授权目录中的文件，不改写原件。</p>
+    <p v-if="pending?.waiting" role="status" class="muted">正在等待操作回执。{{ pending.opensPicker ? '如有系统选择窗口，请在其中选择或取消。' : '' }}可以先关闭此页，已接受的任务会继续。</p>
+    <p v-else-if="pending" role="alert" class="error">回执尚未确认。可重试原操作，或关闭后查看已保存的任务状态。 <button @click="retry">重试原操作</button></p>
     <section aria-labelledby="source-roots-heading"><div class="section-heading"><h3 id="source-roots-heading">源目录</h3><button :disabled="blocked" @click="authorize">授权一个源目录</button></div>
       <p v-if="!roots.length" class="muted">尚未授权任何目录。不会自动扫描音乐库。</p>
       <ul class="root-list"><li v-for="root in roots" :key="root.id"><div><strong>{{ root.label }}</strong><small>{{ availability[root.availability] }}</small></div><button v-if="root.authorized" :disabled="blocked" :aria-label="`撤销目录授权 ${root.label}`" @click="revokeId = root.id">撤销授权</button></li></ul>
@@ -145,7 +179,7 @@ onBeforeUnmount(() => { alive = false; if (timer) clearTimeout(timer); if (!prop
     <LocalLegacyLinksPanel v-if="binding && localLinksReady" :context="{ key: { kind: 'draft-source', draftId, draftTrackId: trackId, sourceBindingId: binding.id }, revision: draftRevision, title }" />
     <p v-else-if="binding" role="status">本地关联服务尚未就绪。已存源证据、原源文件入口和冻结历史仍保留。</p>
     <section v-if="track?.jobs.length" aria-labelledby="source-jobs-heading"><h3 id="source-jobs-heading">校验记录</h3><ul class="jobs"><li v-for="job in track.jobs" :key="job.id"><div><strong>{{ states[job.state] }}</strong><small v-if="job.failure">{{ failures[job.failure] }}</small><small>任务 {{ job.id }}</small></div><button v-if="job.state === 'running'" :disabled="blocked" @click="cancel(job.id)">取消校验</button></li></ul></section>
-    <p v-if="error" class="error" role="alert">{{ error }} <button v-if="pending" :disabled="busy" @click="retry">重试原操作</button><button v-else :disabled="busy" @click="error = ''; refresh()">刷新源资料</button></p>
+    <p v-if="error" class="error" role="alert">{{ error }} <button @click="error = ''; refresh()">刷新源资料</button></p>
     <footer>文件绑定不会占用磁带、操作 Roon 播放或开始正式录音。关闭此面板后，后台校验继续。</footer>
   </component>
 </template>
