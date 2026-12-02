@@ -25,6 +25,16 @@ export const MAX_PLAYBACK_QUEUE_ITEMS = 5_000
 
 export const PLAYBACK_SOURCE_PREFERENCES = ['smart', 'netease', 'roon'] as const
 export type PlaybackSourcePreference = (typeof PLAYBACK_SOURCE_PREFERENCES)[number]
+/** 直出录带只允许暂停自己启动的队列项和输出区域。 */
+export interface RecordingPlaybackTarget { zoneId: string; trackId: string; entryId: string }
+export function isRecordingPlaybackTarget(value: unknown): value is RecordingPlaybackTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const target = value as Partial<RecordingPlaybackTarget>
+  return Object.keys(value).length === 3 && typeof target.zoneId === 'string' && target.zoneId.trim().length > 0 &&
+    target.zoneId.length <= 128 && typeof target.trackId === 'string' && /^[0-9]{1,39}$/u.test(target.trackId) &&
+    typeof target.entryId === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(target.entryId)
+}
+
 export type PlaybackResolvedSource = Exclude<PlaybackSourcePreference, 'smart'> | 'local_file'
 
 export type PlaybackState =

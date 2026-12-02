@@ -4,7 +4,7 @@ import type { BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { lstat, mkdir, mkdtemp, open, rename, rm } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isReferenceCatalogKey, parseReferenceSourcePack, type SourcePack } from '@music-bridge/contracts';
+import { isReferenceCatalogKey, parseReferenceSourcePack, type SourcePack, type CassetteArchiveReadProgress } from '@music-bridge/contracts';
 import { readVerifiedZipEntries, type ZipBudget, type ZipEntryReceipt, type ZipReceipt } from '../recording/verified-zip.js';
 
 /** 完整档案与旧 4 MiB、单 JSON 的资料 ZIP 入口分开，预算覆盖已审计的 r3 原包。 */
@@ -50,7 +50,7 @@ const MAX_RECEIPT_BYTES = 32 * 1024 ** 2;
 const bytesHash = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 function fail(code: CassetteArchiveError['code']): never { throw new CassetteArchiveError(code); }
-function abort(signal: AbortSignal): void { if (signal.aborted) fail('CANCELLED'); }
+function abort(signal?: AbortSignal): void { if (signal?.aborted) fail('CANCELLED'); }
 function object(value: unknown): Record<string, unknown> { return record(value) ? value : fail('INVALID_DATA'); }
 function text(value: unknown): string { return typeof value === 'string' ? value : fail('INVALID_DATA'); }
 function key(value: unknown): string { return isReferenceCatalogKey(value) ? value : fail('INVALID_DATA'); }
@@ -145,7 +145,7 @@ async function writeBytes(directory: string, path: string, bytes: Buffer): Promi
 async function writeJson(directory: string, path: string, value: unknown): Promise<ContentReceipt> {
   return writeBytes(directory, path, Buffer.from(JSON.stringify(value), 'utf8'));
 }
-async function copyContainer(sourcePath: string, directory: string, signal: AbortSignal): Promise<{ handle: FileHandle; fingerprint: Fingerprint; sha256: string }> {
+async function copyContainer(sourcePath: string, directory: string, signal: AbortSignal, onProgress?: (progress: CassetteArchiveReadProgress) => void): Promise<{ handle: FileHandle; fingerprint: Fingerprint; sha256: string }> {
   const source = await regularHandle(resolve(sourcePath));
   let target: FileHandle | undefined;
   try {
@@ -154,6 +154,7 @@ async function copyContainer(sourcePath: string, directory: string, signal: Abor
     target = await open(join(directory, 'container.zip'), 'wx+', 0o600);
     const digest = createHash('sha256'), buffer = Buffer.allocUnsafe(1024 * 1024);
     let offset = 0;
+    onProgress?.({ stage: 'copying', completed: 0, total: before.size });
     while (offset < before.size) {
       abort(signal);
       const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, before.size - offset), offset);
@@ -166,6 +167,7 @@ async function copyContainer(sourcePath: string, directory: string, signal: Abor
         written += result.bytesWritten;
       }
       digest.update(chunk); offset += bytesRead;
+      onProgress?.({ stage: 'copying', completed: offset, total: before.size });
     }
     const sourcePathAfter = await lstat(resolve(sourcePath), { bigint: true });
     if (sourcePathAfter.isSymbolicLink() || !sourcePathAfter.isFile() || !sameFingerprint(before, fingerprint(sourcePathAfter))
@@ -214,7 +216,7 @@ function summary(value: unknown, sha256: string): CassetteArchiveSummary {
     missingPrimaryCount: data.missingPrimaryCount as number, realPhotoCount: data.realPhotoCount as number, opaqueDisplayCount: data.opaqueDisplayCount as number };
 }
 
-async function generateIndex(directory: string, root: string, entries: readonly StoredEntry[], sha256: string, zipBytes: number): Promise<LoadedCassetteArchive> {
+async function generateIndex(directory: string, root: string, entries: readonly StoredEntry[], sha256: string, zipBytes: number, signal: AbortSignal): Promise<LoadedCassetteArchive> {
   const byPath = new Map(entries.filter(entry => entry.kind === 'file').map(entry => [entry.name, entry]));
   const read = async (path: string): Promise<unknown> => {
     const name = root + path, entry = byPath.get(name);
@@ -296,7 +298,10 @@ async function generateIndex(directory: string, root: string, entries: readonly 
   const rawPack = JSON.stringify(normalized);
   if (!parseReferenceSourcePack(rawPack)) fail('INVALID_DATA');
   const records: Record<string, ContentReceipt> = Object.create(null) as Record<string, ContentReceipt>;
-  for (const [id, data] of rich) records[id] = await writeJson(directory, references[id]!.recordPath, data);
+  for (const [id, data] of rich) {
+    abort(signal);
+    records[id] = await writeJson(directory, references[id]!.recordPath, data);
+  }
   const index = { references, assets };
   const indexReceipt = await writeJson(directory, 'index.json', index);
   const packReceipt = await writeBytes(directory, 'source-pack.json', Buffer.from(rawPack));
@@ -312,24 +317,29 @@ async function generateIndex(directory: string, root: string, entries: readonly 
 }
 
 /** 只在应用自有 staging 中复制和解包；完整校验后一次 rename 发布不可变 SHA 目录。 */
-export async function prepareCassetteArchive(options: { archivePath: string; archiveRoot: string; signal?: AbortSignal }): Promise<LoadedCassetteArchive> {
+export async function prepareCassetteArchive(options: { archivePath: string; archiveRoot: string; signal?: AbortSignal; onProgress?: (progress: CassetteArchiveReadProgress) => void }): Promise<LoadedCassetteArchive> {
   const signal = options.signal ?? new AbortController().signal;
   abort(signal);
   if (!isAbsolute(options.archiveRoot) || !isAbsolute(options.archivePath)) fail('UNAVAILABLE');
   const archiveRoot = resolve(options.archiveRoot);
+  const verify = (sha256: string) => {
+    options.onProgress?.({ stage: 'verifying' });
+    return loadCassetteArchive(archiveRoot, sha256, signal);
+  };
   await ensureRealDirectories(archiveRoot);
   await realDirectories(archiveRoot);
   const directory = await mkdtemp(join(archiveRoot, '.cassette-stage-'));
   const owned = await lstat(directory, { bigint: true });
   let moved = false;
   try {
-    const copied = await copyContainer(options.archivePath, directory, signal);
+    const copied = await copyContainer(options.archivePath, directory, signal, options.onProgress);
     let root: string | undefined;
     const fingerprints = new Map<string, Fingerprint>();
     let archiveReceipt: ZipReceipt;
     try {
       const existing = await lstat(join(archiveRoot, copied.sha256)).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error));
-      if (existing) return await loadCassetteArchive(archiveRoot, copied.sha256);
+      if (existing) return await verify(copied.sha256);
+      options.onProgress?.({ stage: 'extracting', completed: 0 });
       archiveReceipt = await readVerifiedZipEntries(copied.handle, CASSETTE_ARCHIVE_BUDGET, signal, async (entry, chunks) => {
         const prefix = `${entry.name.split('/')[0]!}/`;
         if (!root) root = prefix;
@@ -339,6 +349,7 @@ export async function prepareCassetteArchive(options: { archivePath: string; arc
           await mkdir(target, { recursive: true, mode: 0o700 });
           for await (const _ of chunks) { /* 空目录仍消费到 EOF。 */ }
           fingerprints.set(entry.name, fingerprint(await lstat(target, { bigint: true })));
+          options.onProgress?.({ stage: 'extracting', completed: fingerprints.size });
           return;
         }
         await mkdir(dirname(target), { recursive: true, mode: 0o700 });
@@ -353,27 +364,29 @@ export async function prepareCassetteArchive(options: { archivePath: string; arc
             }
           }
           fingerprints.set(entry.name, fingerprint(await handle.stat({ bigint: true })));
+          options.onProgress?.({ stage: 'extracting', completed: fingerprints.size });
         } finally { await handle.close(); }
       });
     } finally { await copied.handle.close(); }
     if (!root || archiveReceipt.sha256 !== copied.sha256) fail('CONTENT_CHANGED');
     const entries: StoredEntry[] = archiveReceipt.entries.map(entry => ({ ...entry, fingerprint: fingerprints.get(entry.name)! }));
     if (entries.some(entry => !entry.fingerprint)) fail('INVALID_DATA');
-    await generateIndex(directory, root, entries, archiveReceipt.sha256, archiveReceipt.size);
+    options.onProgress?.({ stage: 'indexing' });
+    await generateIndex(directory, root, entries, archiveReceipt.sha256, archiveReceipt.size, signal);
     abort(signal);
     const destination = join(archiveRoot, archiveReceipt.sha256);
     try {
       // 非空不可变目录不可被 rename 覆盖；并发相同 SHA 发布者共用已核档案。
       const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? undefined : Promise.reject(error));
-      if (existing) return await loadCassetteArchive(archiveRoot, archiveReceipt.sha256);
+      if (existing) return await verify(archiveReceipt.sha256);
       await rename(directory, destination);
       moved = true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error;
-      return await loadCassetteArchive(archiveRoot, archiveReceipt.sha256);
+      return await verify(archiveReceipt.sha256);
     }
-    return await loadCassetteArchive(archiveRoot, archiveReceipt.sha256);
+    return await verify(archiveReceipt.sha256);
   } catch (error) {
     if (signal.aborted) fail('CANCELLED');
     if (error instanceof CassetteArchiveError) throw error;
@@ -388,7 +401,8 @@ export async function prepareCassetteArchive(options: { archivePath: string; arc
 }
 
 /** 重载只读验证来源绑定、生成文件 SHA 和原始条目身份；不反复全量解压 3.3 GiB。 */
-export async function loadCassetteArchive(archiveRoot: string, sha256: string): Promise<LoadedCassetteArchive> {
+export async function loadCassetteArchive(archiveRoot: string, sha256: string, signal?: AbortSignal): Promise<LoadedCassetteArchive> {
+  abort(signal);
   hash(sha256);
   if (!isAbsolute(archiveRoot)) fail('UNAVAILABLE');
   const directory = join(resolve(archiveRoot), sha256);
@@ -412,6 +426,7 @@ export async function loadCassetteArchive(archiveRoot: string, sha256: string): 
   let expandedBytes = 0;
   // lstat 不重读图像字节，保留每个已实际 CRC/SHA 核过的原始条目的 inode、尺寸和时间戳封印。
   for (const entry of entries) {
+    abort(signal);
     const name = text(entry.name), isDirectory = entry.kind === 'directory';
     if (entry.kind !== 'file' && !isDirectory || !name.startsWith(root)) fail('INVALID_DATA');
     const path = safeRelative(name.replace(/\/$/u, '')), expected = storedFingerprint(entry.fingerprint);
@@ -441,6 +456,7 @@ export async function loadCassetteArchive(archiveRoot: string, sha256: string): 
   const originalItems = new Map(originalPack.items.map(item => [item.referenceId, item]));
   // 原始 SourcePack 与主图关系小于完整档案；每次导入核对它们，不凭生成 index 自证身份。
   for (const item of pack.items) {
+    abort(signal);
     const baseline = originalItems.get(item.referenceId), choice = originalPrimary.get(item.referenceId);
     if (!baseline || !choice || baseline.image.kind !== 'none' || item.image.kind !== 'none'
       || JSON.stringify({ ...item, archive: undefined }) !== JSON.stringify(baseline)
@@ -459,6 +475,7 @@ export async function loadCassetteArchive(archiveRoot: string, sha256: string): 
     assets[id] = { path, sha256: entry.sha256, contentType: mime(path), role: text(asset.role), origin: asset.origin as CassetteArchiveAsset['origin'], caption: text(asset.caption), source: publicSource(asset.source) };
   }
   for (const item of pack.items) {
+    abort(signal);
     if (!Object.hasOwn(referenceData, item.referenceId) || !Object.hasOwn(recordReceipts, item.referenceId)) fail('INVALID_DATA');
     const ref = object(referenceData[item.referenceId]), storedRecord = receipt(recordReceipts[item.referenceId]);
     const primaryAssetId = ref.primaryAssetId === null ? null : key(ref.primaryAssetId);

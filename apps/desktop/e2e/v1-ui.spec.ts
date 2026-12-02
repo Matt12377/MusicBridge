@@ -1,6 +1,7 @@
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { runStartupProcess } from '../scripts/startup-gate-process.mjs'
 import { openCollectionView, selectModelPage } from './collection-navigation.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { connectLibraryReadFixtures } from './library-read-fixtures.js'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import type { AxeResults } from 'axe-core'
@@ -492,7 +493,9 @@ test.beforeEach(async () => {
     cwd: desktopRoot,
     env: electronEnvironment(environment),
   })
-  page = await electronApp.firstWindow()
+  page = await waitForMainWindow(electronApp)
+  // 读取夹具包装正式处理器，必须等主窗口完成注册后安装。
+  await waitForCoreReady(page)
   await connectLibraryReadFixtures(electronApp)
   if (test.info().title.includes('V3 Logic 工作区')) {
     await mkdir(test.info().outputDir, { recursive: true })
@@ -1441,7 +1444,7 @@ test('V3 收藏与录音分开，收藏视图支持键盘、搜索返回和收�
   await expect(collection).toHaveAttribute('aria-expanded', 'true')
   const group = page.getByRole('group', { name: '实物收藏分类', exact: true })
   await expect(group).toBeVisible()
-  const tapes = group.getByRole('button', { name: '收藏音乐库', exact: true })
+  const tapes = group.getByRole('button', { name: '磁带收藏', exact: true })
   const music = group.getByRole('button', { name: '实体音乐库', exact: true })
   await expect(tapes).toHaveAttribute('aria-current', 'page')
   // 两库是原生侧栏按钮，Enter 与 Space 都必须导航并保留焦点。
@@ -1455,7 +1458,7 @@ test('V3 收藏与录音分开，收藏视图支持键盘、搜索返回和收�
   await tapes.focus(); await tapes.press('Enter')
   await expect(tapes).toBeFocused()
   await expect(tapes).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByRole('region', { name: '收藏音乐库', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: '磁带收藏', exact: true })).toBeVisible()
   await music.focus(); await music.press('Space')
   await expect(music).toBeFocused()
   await expect(music).toHaveAttribute('aria-current', 'page')
@@ -1535,7 +1538,7 @@ test('V3 页面在桌面和最小窗口无横向溢出，未接入状态与无�
       if (view === 'collection') await openCollectionView(page, 'tapes')
       else await page.locator('[data-sidebar-source="recording"]').click()
       if (view === 'collection') {
-        await expect(page.getByRole('region', { name: '收藏音乐库', exact: true }).getByText('还没有磁带库存', { exact: true })).toBeVisible()
+        await expect(page.getByRole('region', { name: '磁带收藏', exact: true }).getByText('还没有磁带库存', { exact: true })).toBeVisible()
         await expect(page.getByRole('button', { name: '添加磁带', exact: true })).toBeEnabled()
       }
       expect(await page.locator('.content-scroll').evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
@@ -1555,6 +1558,8 @@ test('V3 页面在桌面和最小窗口无横向溢出，未接入状态与无�
 })
 
 test('V3 真实库存录入、实例化与刷新后数量保持一致', async () => {
+  test.setTimeout(90_000)
+  await waitForCoreReady(page)
   await openCollectionView(page, 'tapes')
   await expect(page.getByRole('button', { name: '添加磁带', exact: true })).toBeEnabled()
   await page.getByRole('button', { name: '添加磁带', exact: true }).click()

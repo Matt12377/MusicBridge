@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { openCollectionView, selectModelPage } from './collection-navigation.js'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
@@ -16,10 +17,10 @@ const axe = await readFile(createRequire(import.meta.url).resolve('axe-core/axe.
 let app: ElectronApplication | undefined, page: Page, directory: string
 async function launch(): Promise<void> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
-  page = await app.firstWindow(); await page.waitForLoadState('domcontentloaded')
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const running = app; app = undefined; await running?.close() }
 test.beforeEach(async () => {
@@ -88,7 +89,7 @@ test('V3档案界面明确选择实体和处置，空态与读取故障分开、
   await page.locator('[data-sidebar-source="recording"]').click()
   const trigger = page.getByRole('button', { name: '录音档案', exact: true }); await trigger.click()
   const panel = page.getByTestId('recording-records-panel')
-  await expect(panel).toContainText('暂无符合条件的录音档案；这不表示实体不存在。')
+  await expect(panel).toContainText('没有找到录音。')
   await expect(page.getByTestId('recording-record-detail')).toHaveCount(0)
   await panel.getByLabel('实体编号', { exact: true }).fill(copy.physicalId!)
   await panel.getByRole('button', { name: '查看实体历史', exact: true }).click()
@@ -112,7 +113,7 @@ test('V3档案界面明确选择实体和处置，空态与读取故障分开、
   await app!.evaluate(({ ipcMain }) => { ipcMain.removeHandler('recordingRecords:list'); ipcMain.handle('recordingRecords:list', () => { throw new Error('/private/synthetic-record-list-error') }) })
   await panel.getByRole('button', { name: '搜索录音档案', exact: true }).click()
   await expect(panel.getByRole('alert').first()).toBeVisible()
-  await expect(panel).not.toContainText('暂无符合条件的录音档案；这不表示实体不存在。')
+  await expect(panel).not.toContainText('没有找到录音。')
   await expect(panel).not.toContainText('/private/')
   await panel.getByRole('button', { name: '关闭录音档案', exact: true }).click(); await expect(trigger).toBeFocused()
   // 双库必须导航至同一实体；读取故障不影响明确的历史入口，也不复制库存。

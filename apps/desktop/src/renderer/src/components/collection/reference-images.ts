@@ -141,12 +141,31 @@ export async function loadHistoricalCassetteCatalogs(api: ReferenceCatalogPublic
   return result
 }
 
+export function cassetteSearchTerms(query: string): string[] {
+  return query.normalize('NFKC').trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
+}
+
+export function matchesCassetteTerms(terms: readonly string[], fields: readonly string[]): boolean {
+  const searchable = fields.join(' ').normalize('NFKC').toLocaleLowerCase()
+  return terms.every(term => searchable.includes(term))
+}
+
 export function filterCassetteCatalog(items: readonly PublishedCassetteReference[], filter: { query: string; brand: string; iec: string }): PublishedCassetteReference[] {
-  const terms = filter.query.normalize('NFKC').trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean)
+  const terms = cassetteSearchTerms(filter.query)
   return items.filter(({ reference: item }) => (!filter.brand || item.brand === filter.brand)
     && (!filter.iec || item.iec === filter.iec)
-    && terms.every(term => [item.referenceId, item.brand, item.model, item.series, item.edition, item.era ?? '', item.notes, ...item.pages]
-      .join(' ').normalize('NFKC').toLocaleLowerCase().includes(term)))
+    && matchesCassetteTerms(terms, [item.referenceId, item.brand, item.model, item.series, item.edition, item.era ?? '', item.notes, ...item.pages]))
+}
+
+/** 数字版次本身不能证明原书年标；完整档案返回后才使用印刷标题的年份。 */
+export function cassetteEditionCaption(reference: CanonicalReference, bookYear?: string | null): string {
+  const edition = reference.edition.trim()
+  const parts: string[] = []
+  if (bookYear !== undefined) parts.push(bookYear ? `原书年代标注 ${bookYear}` : '原书年份未标注')
+  else if (reference.era) parts.push(`资料年代 ${reference.era}`)
+  else if (!reference.archive) parts.push('资料年代未知')
+  if (edition && edition !== bookYear) parts.push(`版次 ${edition}`)
+  return parts.join(' · ') || '版次未知'
 }
 
 export const cassetteModelGroupKey = (reference: CanonicalReference): string => JSON.stringify([reference.brand, reference.model, reference.series, reference.iec])

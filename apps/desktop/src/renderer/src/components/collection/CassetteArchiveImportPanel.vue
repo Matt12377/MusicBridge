@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, triggerRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue'
 import { createCassetteArchiveImportController } from './cassette-catalog-controller'
 
 const emit = defineEmits<{ close: []; imported: [] }>()
@@ -8,7 +8,33 @@ const controller = createCassetteArchiveImportController({ api: window.musicBrid
   onChange: () => triggerRef(state), onImported: () => emit('imported') })
 const state = shallowRef(controller.state)
 onMounted(() => dialog.value?.showModal())
-onBeforeUnmount(() => controller.dispose())
+const elapsed = ref(0)
+let timer: ReturnType<typeof setInterval> | undefined
+watch(() => state.value.busy, busy => {
+  clearInterval(timer)
+  elapsed.value = 0
+  if (!busy) return
+  const started = Date.now()
+  timer = setInterval(() => {
+    elapsed.value = Math.floor((Date.now() - started) / 1000)
+    void controller.refreshProgress()
+  }, 1000)
+}, { flush: 'sync' })
+onBeforeUnmount(() => { clearInterval(timer); controller.dispose() })
+const phase = computed(() => state.value.progress?.stage)
+const descriptions = {
+  choosing: '请在文件选择窗口选择完整 ZIP',
+  copying: '正在读取 ZIP 并计算校验值',
+  extracting: '正在展开并核对档案文件',
+  indexing: '正在整理磁带条目和图片索引',
+  verifying: '正在核对已保存的档案与索引',
+  baseline: '正在比对当前目录，准备版次预览',
+  cancelling: '正在停止预览并收尾',
+  publishing: '正在发布版次，等待资料库确认',
+}
+const elapsedLabel = computed(() => elapsed.value < 60 ? `${elapsed.value} 秒` : `${Math.floor(elapsed.value / 60)} 分 ${elapsed.value % 60} 秒`)
+const mib = (bytes: number) => (bytes / 1048576).toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+
 function close(): void { if (!state.value.busy) emit('close') }
 </script>
 
@@ -17,7 +43,12 @@ function close(): void { if (!state.value.busy) emit('close') }
     <header><div><p class="eyebrow">磁带资料 · 完整来源包</p><h2 id="cassette-import-title">导入完整磁带资料 ZIP</h2></div><button type="button" :disabled="state.busy" @click="close">关闭</button></header>
     <p>原书资料、主辅图与照片参考一起导入参考目录。已有库存与关联保留；资料条目不会自动变成“我的磁带”。</p>
     <button class="choose-file" type="button" :disabled="state.busy || !!state.pendingRequest" @click="controller.pickArchive()">{{ state.preview ? '重新选择完整 ZIP' : '选择完整 ZIP' }}</button>
-    <p v-if="state.busy" role="status">正在处理资料包，请稍候…</p>
+    <div v-if="state.busy && state.progress && phase" class="archive-progress">
+      <p role="status" aria-live="polite">{{ descriptions[phase] }}</p>
+      <p class="archive-elapsed">已用 {{ elapsedLabel }}<template v-if="state.progress.stage === 'copying'"> · 已读取 {{ mib(state.progress.completed) }} / {{ mib(state.progress.total) }} MiB</template><template v-else-if="state.progress.stage === 'extracting'"> · 已展开 {{ state.progress.completed.toLocaleString() }} 个条目</template></p>
+      <progress v-if="state.progress.stage === 'copying'" aria-label="ZIP 读取进度" :value="state.progress.completed" :max="state.progress.total"></progress>
+      <button v-if="phase !== 'choosing' && phase !== 'publishing'" type="button" :disabled="phase === 'cancelling'" @click="controller.cancelPreview()">取消预览</button>
+    </div>
     <p v-if="state.error" class="feedback error" role="alert">{{ state.error }}</p>
     <p v-if="state.notice" class="feedback" role="status">{{ state.notice }}</p>
 
@@ -52,6 +83,7 @@ function close(): void { if (!state.value.busy) emit('close') }
 .cassette-import::backdrop { background: #0009; } header, .actions { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; } .actions { justify-content: flex-start; flex-wrap: wrap; }
 h2 { margin: 0; font-size: 23px; } h3 { margin: 0 0 8px; font-size: 16px; } p { color: var(--mb-text-secondary); } .eyebrow { margin: 0 0 6px; color: var(--mb-accent); font-size: 12px; }
 button { min-height: 44px; padding: 9px 13px; border: 1px solid var(--mb-glass-border); border-radius: 8px; background: var(--mb-glass-clear); color: var(--mb-text-primary); font: inherit; cursor: pointer; } button:disabled { opacity: .5; cursor: default; } .primary { border-color: var(--mb-accent); color: var(--mb-accent); font-weight: 650; }
+.archive-progress { margin: 16px 0; } .archive-progress p { margin: 4px 0; } .archive-progress [role=status] { font-weight: 650; color: var(--mb-text-primary); } .archive-progress progress { display: block; width: 100%; margin: 8px 0; accent-color: var(--mb-accent); } .archive-elapsed { font-variant-numeric: tabular-nums; }
 .preview, .feedback { padding: 18px; margin: 18px 0; border: 1px solid var(--mb-glass-border); border-radius: 10px; background: var(--mb-glass-clear); } .error { border-left: 3px solid var(--mb-accent); }
 .summary-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 18px 0; } dt { color: var(--mb-text-secondary); font-size: 12px; } dd { margin: 4px 0 0; font-size: 24px; font-variant-numeric: tabular-nums; }
 details { margin: 14px 0; } summary { min-height: 36px; cursor: pointer; } code { overflow-wrap: anywhere; font-size: 11px; }

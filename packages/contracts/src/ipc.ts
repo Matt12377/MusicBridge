@@ -404,7 +404,7 @@ export interface IpcCommandPayloads extends LocalArtistCommandPayloads, LocalRel
     qualityPreference: PlaybackQualityPreference;
     rendererClickAtMs?: number;
   };
-  'playback.pause': Record<string, never>;
+  'playback.pause': { target?: import('./playback.js').RecordingPlaybackTarget };
   'playback.resume': Record<string, never>;
   'playback.seek': { positionMs: number };
   'roon.volume.get': Record<string, never>;

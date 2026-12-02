@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -59,6 +59,22 @@ test('v0.2设备包非null构建pin绑定精确文件；旧包、缺包与篡改
   await assert.rejects(verifyNativeOutputDevicePackage(x.app), 'candidate不得与helper真实Hash漂移')
 })
 
+test('成品复核实际输出助手和收据资源，缺件或额外签名均阻断交付', async t => {
+  const x = await fixture(t)
+  await x.writeManifest(x.manifest)
+  const captured = await captureNativeOutputDevice(x.app)
+  await writeFile(path.join(x.app, 'dist/main/output-device-build.json'), JSON.stringify(captured))
+  const resources = path.join(x.app, 'Resources'), deviceRoot = path.join(resources, 'output-device/darwin-arm64')
+  await mkdir(path.dirname(deviceRoot), { recursive: true })
+  await cp(x.root, deviceRoot, { recursive: true })
+  assert.equal(await verifyNativeOutputDevicePackage(x.app, resources), x.root)
+  await writeFile(path.join(deviceRoot, 'GateBComplete.json.sig'), Buffer.alloc(64))
+  await assert.rejects(verifyNativeOutputDevicePackage(x.app, resources))
+  await rm(path.join(deviceRoot, 'GateBComplete.json.sig'))
+  await rm(path.join(deviceRoot, 'bin/output-device-helper'))
+  await assert.rejects(verifyNativeOutputDevicePackage(x.app, resources))
+})
+
 test('缺包编译为null，后来加入的包不能获得准入', async t => {
   const app = await realpath(await mkdtemp(path.join(os.tmpdir(), 'musicbridge-output-device-null-')))
   t.after(() => rm(app, { recursive: true, force: true }))
@@ -102,6 +118,18 @@ test('仅干净且源码与manifest一致的Git树产生真实候选；dirty不�
   assert.equal(captured.candidate.sourceSha256, sourceSha256)
   assert.equal(captured.candidate.manifestSha256, captured.manifestSha256)
   assert.equal(captured.candidate.helperSha256, manifest.files.helper.sha256)
+  const mirror = await realpath(await mkdtemp(path.join(os.tmpdir(), 'musicbridge-device-mirror-')))
+  t.after(() => rm(mirror, { recursive: true, force: true }))
+  await cp(project, mirror, { recursive: true, filter: name => path.basename(name) !== '.git' })
+  const mirroredApp = path.join(mirror, 'apps/desktop')
+  assert.deepEqual((await captureNativeOutputDevice(mirroredApp, project)).candidate, captured.candidate,
+    '标准外置副本的完整内容与干净提交一致时取得同一身份')
+  await writeFile(path.join(mirror, '未登记的录音规则.ts'), '有额外输入')
+  assert.equal((await captureNativeOutputDevice(mirroredApp, project)).candidate, null)
+  await rm(path.join(mirror, '未登记的录音规则.ts'))
+  await writeFile(path.join(mirror, '.gitignore'), 'node_modules/\n')
+  assert.equal((await captureNativeOutputDevice(mirroredApp, project)).candidate, null,
+    '非 helper 文件的字节差异也不能获得原提交身份')
   await writeFile(path.join(root, 'manifest.json'), `${JSON.stringify({ ...manifest, sourceSha256: 'b'.repeat(64) })}\n`)
   const mismatched = await captureNativeOutputDevice(app)
   assert.notEqual(mismatched.manifestSha256, captured.manifestSha256)

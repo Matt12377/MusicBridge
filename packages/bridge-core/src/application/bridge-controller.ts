@@ -1972,11 +1972,23 @@ export class BridgeController {
     });
   }
 
-  async pause(): Promise<BridgeState> {
+  async pause(target?: import('@music-bridge/contracts').RecordingPlaybackTarget): Promise<BridgeState> {
     return this.enqueueControl(async () => {
       const owner = this.owner;
       const generation = this.playbackGeneration;
       const options = this.ownerOptions(owner);
+      if (target) {
+        const checkTarget = () => {
+          if (owner) this.guardOwner(owner);
+          this.guardControl(owner, generation);
+          if (this.activeRoonPlayback?.zoneId !== target.zoneId || this.activeRoonPlayback.track.id !== target.trackId ||
+              this.dependencies.roon.getState().selectedZoneId !== target.zoneId || this.queue[this.queueIndex]?.entryId !== target.entryId)
+            throw new BridgeError('BAD_REQUEST', '输出区域或当前曲目已变化。', { httpStatus: 409 });
+        };
+        checkTarget();
+        options.expectedZoneId = target.zoneId;
+        options.assertCurrent = checkTarget;
+      }
       const snapshot = this.getPlaybackState();
       if (
         (!this.activePlayback && !this.activeRoonPlayback) ||

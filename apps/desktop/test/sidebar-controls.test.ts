@@ -67,7 +67,7 @@ test('主导航按指定顺序排列，收藏只指向 Roon，歌单独立折叠
   assert.ok(collection > 0)
   entries.push({ index: collection, source: 'collection', label: '实物收藏' })
   const sources = entries.sort((a, b) => a.index - b.index).map(entry => [entry.source, entry.label])
-  assert.deepEqual(sources, [['home','主页'],['roon-albums','专辑'],['roon-artists','艺术家'],['roon-genres','流派'],['local-library','本地音乐'],['coverdrop','CoverDrop'],['roon-favorites','收藏'],['collection','实物收藏'],['recording','录音']])
+  assert.deepEqual(sources, [['home','主页'],['roon-albums','专辑'],['roon-artists','艺术家'],['roon-genres','流派'],['local-library','本地音乐'],['coverdrop','CoverDrop'],['roon-favorites','收藏'],['personal-playlists','个人歌单'],['collection','实物收藏'],['recording','录音']])
   assert.ok(source.indexOf('<SidebarPlaylistList') > source.indexOf('source="recording"'))
   assert.ok(source.indexOf('<SidebarSettingsFooter') > source.indexOf('</nav>'))
 })
@@ -111,7 +111,7 @@ test('收藏分类即使文字被窄窗样式隐藏仍保留独立按钮名称',
   const f = await mount(t, 'MusicSidebar', { expanded: true, activeSource: { type: 'collection' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false })
   for (const expanded of [true, false]) {
     f.props.expanded = expanded; await f.tick()
-    assert.deepEqual(f.byClass('sidebar-collection-child').map(child => child.props['aria-label']), ['收藏音乐库', '实体音乐库'])
+    assert.deepEqual(f.byClass('sidebar-collection-child').map(child => child.props['aria-label']), ['磁带收藏', '实体音乐库'])
   }
 })
 

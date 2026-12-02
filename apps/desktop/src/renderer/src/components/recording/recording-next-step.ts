@@ -117,7 +117,7 @@ export function getRecordingNextStep(input: {
     const binding = facts.sources.tracks.find(value => value.trackId === track.id)?.binding
     const availability = { SOURCE_ROOT_OFFLINE: '源目录离线', MISSING: '源文件缺失', CONTENT_CHANGED: '源文件内容已变化', REVOKED: '源目录授权已撤销', ONLINE: '源文件待确认' }
     if (!binding || !binding.sourceLockEligible || !binding.userConfirmed || binding.availability !== 'ONLINE' || !binding.technical.sampleFrames || binding.technical.frameEvidence !== 'container-declared') {
-      return next(1, binding ? availability[binding.availability] : '需要实际源文件', `${track.metadata.title}：请绑定、校验并明确确认实际文件和帧数。Roon 或收藏关系不能代替源证据。`, '处理曲目源文件', { type: 'source', trackId: track.id })
+      return next(1, binding ? availability[binding.availability] : '需要实际源文件', `为《${track.metadata.title}》选择对应的音频文件。确认版本和时长后，就能计算这盘磁带的分面。`, '核对音源文件', { type: 'source', trackId: track.id })
     }
   }
   const plan = facts.plans.plans.find(value => value.id === selected.planId)

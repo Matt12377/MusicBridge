@@ -147,7 +147,7 @@ test('归档原书图可作为同型号候选，缺主图与非法资产不补�
 
 test('完整ZIP选择只预览，确认后绑定原预览和dataset，未知回执仅恢复同一命令', async () => {
   const requests: unknown[] = []
-  const api: CassetteCatalogApi = { pickCassetteArchive: async () => preview, importCassetteArchive: async request => { requests.push(request); if (requests.length === 1) throw new Error('OUTBOX_UNKNOWN'); return revision() }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
+  const api: CassetteCatalogApi = { controlCassettePreview: async () => null, pickCassetteArchive: async () => preview, importCassetteArchive: async request => { requests.push(request); if (requests.length === 1) throw new Error('OUTBOX_UNKNOWN'); return revision() }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
   let imported = 0
   const controller = createCassetteArchiveImportController({ api, onImported: () => imported++ })
   await controller.importArchive(true); await controller.pickArchive(); await controller.importArchive(false)
@@ -169,9 +169,47 @@ test('完整ZIP选择只预览，确认后绑定原预览和dataset，未知回�
   assert.match(controller.state.notice, /未创建磁带库存/u)
 })
 
+test('预览阶段展示实际进度，取消后原有预览仍可发布，发布期间保持原命令', async t => {
+  let finish!: (value: CassetteArchivePreview | null) => void, operation: string | undefined
+  let resolvePublish!: (detail: CatalogRevisionDetail) => void
+  const api: CassetteCatalogApi = {
+    pickCassetteArchive: async id => { operation = id; return new Promise(resolve => { finish = resolve }) },
+    controlCassettePreview: async ({ id, action }) => {
+      assert.equal(id, operation)
+      if (action === 'cancel') { finish(null); return { stage: 'cancelling' } }
+      return { stage: 'copying', completed: 128, total: 1024 }
+    },
+    importCassetteArchive: () => new Promise(resolve => { resolvePublish = resolve }),
+    getCassetteReferenceDetail: async () => { throw Error('本测试不请求详情') },
+  }
+  const mounted = await mountScript(t, 'CassetteArchiveImportPanel.vue', {}, api, true)
+  const controller = mounted.instance.setupState.controller as ReturnType<typeof createCassetteArchiveImportController>
+  let pending = controller.pickArchive()
+  await controller.refreshProgress()
+  assert.deepEqual(controller.state.progress, { stage: 'copying', completed: 128, total: 1024 })
+  await mounted.settle()
+  assert.match(mounted.text(), /正在读取 ZIP 并计算校验值/u)
+  assert.equal(mounted.elements('progress')[0]?.props.max, 1024)
+  assert.match(mounted.text(), /取消预览/u)
+  finish(preview); await pending
+  pending = controller.pickArchive()
+  await controller.cancelPreview(); await pending
+  assert.equal(controller.state.preview?.summary.sha256, preview.summary.sha256)
+  assert.match(controller.state.notice, /已取消/u)
+  pending = controller.importArchive(true)
+  assert.deepEqual(controller.state.progress, { stage: 'publishing' })
+  await mounted.settle()
+  assert.match(mounted.text(), /正在发布版次/u)
+  assert.doesNotMatch(mounted.text(), /取消预览/u)
+  await controller.cancelPreview()
+  assert.equal(controller.state.busy, true)
+  resolvePublish(revision()); await pending
+  assert.equal(controller.state.busy, false)
+})
+
 test('导入单飞，关闭后迟到回执不更新局部状态或触发目录导航', async () => {
   let resolve!: (value: CatalogRevisionDetail) => void, writes = 0, imported = 0
-  const api: CassetteCatalogApi = { pickCassetteArchive: async () => preview, importCassetteArchive: async () => { writes++; return new Promise<CatalogRevisionDetail>(done => { resolve = done }) }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
+  const api: CassetteCatalogApi = { controlCassettePreview: async () => null, pickCassetteArchive: async () => preview, importCassetteArchive: async () => { writes++; return new Promise<CatalogRevisionDetail>(done => { resolve = done }) }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
   const controller = createCassetteArchiveImportController({ api, onImported: () => imported++ })
   await controller.pickArchive()
   const pending = controller.importArchive(true)
@@ -184,7 +222,7 @@ test('导入单飞，关闭后迟到回执不更新局部状态或触发目录�
 
 test('取消重新选择保留原预览；选择失败不暴露Main文件路径', async () => {
   let picks = 0
-  const api: CassetteCatalogApi = { pickCassetteArchive: async () => { picks++; if (picks === 1) return preview; if (picks === 2) return null; throw new Error('/Users/private/file.zip') }, importCassetteArchive: async () => { throw new Error('NOT_USED') }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
+  const api: CassetteCatalogApi = { controlCassettePreview: async () => null, pickCassetteArchive: async () => { picks++; if (picks === 1) return preview; if (picks === 2) return null; throw new Error('/Users/private/file.zip') }, importCassetteArchive: async () => { throw new Error('NOT_USED') }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
   const controller = createCassetteArchiveImportController({ api })
   await controller.pickArchive(); const selected = controller.state.preview
   await controller.pickArchive(); assert.equal(controller.state.preview, selected)
@@ -205,7 +243,8 @@ async function mountScript(t: test.TestContext, file: string, props: Record<stri
   const inventory = { catalog: vue.shallowRef(), detail: vue.shallowRef(), filter: vue.ref({}), loading: vue.ref(false), saving: vue.ref(false), refreshing: vue.ref(false),
     error: vue.ref(''), notice: vue.ref(''), pending: vue.shallowRef(), blocked: vue.computed(() => false),
     load: async () => {}, closeModel: () => {}, openModel: async () => {}, retry: async () => false, mutate: async () => false, addPhoto: async () => {} }
-  const modules: Record<string, unknown> = { vue, '@music-bridge/contracts': contracts, './reference-images': referenceImages,
+  const modules: Record<string, unknown> = {
+    './inventory-csv': await import('../src/renderer/src/components/collection/inventory-csv.js'), vue, '@music-bridge/contracts': contracts, './reference-images': referenceImages,
     '../../composables/useCollection': { useCollection: () => inventory },
     './reference-catalog-controller': referenceController, './collection-display': { collectionModelLabel: () => '' },
     './cassette-catalog-controller': { createCassetteArchiveImportController },
@@ -240,6 +279,53 @@ test('实际关联审核面板接收资料条目后只读定位当前来源与re
   assert.equal(state.source?.id, sourceId)
   assert.equal(mounted.instance.setupState.referenceId, 'tape-0')
   assert.equal(state.pendingLabel, undefined)
+})
+
+test('关联审核按品牌、型号、版次逐词匹配，清空后还原第一页与未知条目', async t => {
+  const rows = Array.from({ length: 31 }, (_, index) => ({
+    ...reference(index, index < 28 ? 'TDK' : 'SONY'), model: index < 30 ? 'SA' : 'Metal',
+    edition: index === 26 ? '1990' : String(1900 + index), era: null,
+  }))
+  const f = catalogFixture(rows)
+  const mounted = await mountScript(t, 'ReferenceCatalogPanel.vue', {
+    initialSelection: { sourceId, referenceId: 'tape-26', step: 'review' },
+  }, f.api)
+  await mounted.settle()
+  const setup = mounted.instance.setupState
+  const matched = () => (setup.reviewEntries as { referenceId: string }[]).map(entry => entry.referenceId)
+  assert.equal(matched().length, 31)
+  setup.reviewOffset = 25
+  setup.reviewQuery = 'ＴＤＫ　SA'; await mounted.settle()
+  assert.equal(matched().length, 28)
+  assert.equal((setup.reviewPage as unknown[]).length, 25)
+  assert.equal(setup.reviewOffset, 0)
+  setup.reviewQuery = 'ＳＡ   tdk 1990'; await mounted.settle()
+  assert.deepEqual(matched(), ['tape-26'])
+  setup.reviewQuery = '无此品牌'; await mounted.settle(); assert.deepEqual(matched(), [])
+  setup.reviewQuery = ''; await mounted.settle()
+  assert.equal(matched().length, 31)
+  assert.equal(setup.referenceId, 'tape-26')
+})
+
+test('年份随对应版次的原书回执显示，数字版次不推断年份，未知资料可在未筛选列表打开', async t => {
+  const row = { ...reference(0), model: 'SA', edition: '1990', era: null, archive: { sha256, primaryAssetId: null } }
+  const other = { ...reference(1), era: null, edition: '1990' }
+  const items = await loadPublishedCassetteCatalog(catalogFixture([row, other]).api)
+  const first = items.find(item => item.reference.referenceId === row.referenceId)!
+  const last = items.find(item => item.reference.referenceId === other.referenceId)!
+  const mounted = await mountScript(t, 'CassetteCatalogView.vue', { items, loading: false, error: '' }, {}, true)
+  const setup = mounted.instance.setupState
+  setup.selectedKey = `${revisionId}/${row.referenceId}`; await mounted.settle()
+  assert.match(mounted.text(), /版次 1990/u)
+  assert.doesNotMatch(mounted.text(), /原书年份未知/u)
+  ;(setup.rememberBookYear as (item: PublishedCassetteReference, year: string | null) => void)(first, '1990')
+  await mounted.settle()
+  assert.match(mounted.text(), /原书年代标注 1990/u)
+  assert.doesNotMatch(mounted.text(), /1990 · 版次 1990/u)
+  setup.selectedKey = `${revisionId}/${other.referenceId}`; await mounted.settle()
+  assert.match(mounted.text(), /资料年代未知 · 版次 1990/u)
+  assert.doesNotMatch(mounted.text(), /原书年代标注 1990/u)
+  assert.equal(referenceImages.cassetteEditionCaption(last.reference, null), '原书年份未标注 · 版次 1990')
 })
 
 test('实际完整详情组件切换条目时旧全文回执不能覆盖新条目，年份保持原书证据', async t => {
@@ -322,7 +408,7 @@ test('资料详情添加收藏只预填已知品牌型号和IEC，实物年份�
 
 test('实际完整ZIP预览展示同ID资料字段更新数量和完整ID，兼容旧delta没有更新字段', async t => {
   const updated = { ...preview, expectedCurrentRevisionId: revisionId, delta: { ...preview.delta, addedReferenceIds: [], retainedReferenceIds: ['tape-0'], updatedReferenceIds: ['tape-0'] } }
-  const api: CassetteCatalogApi = { pickCassetteArchive: async () => updated, importCassetteArchive: async () => { throw new Error('NOT_USED') }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
+  const api: CassetteCatalogApi = { controlCassettePreview: async () => null, pickCassetteArchive: async () => updated, importCassetteArchive: async () => { throw new Error('NOT_USED') }, getCassetteReferenceDetail: async () => { throw new Error('NOT_USED') } }
   const mounted = await mountScript(t, 'CassetteArchiveImportPanel.vue', {}, api, true)
   const controller = mounted.instance.setupState.controller as ReturnType<typeof createCassetteArchiveImportController>
   await controller.pickArchive(); await mounted.settle()

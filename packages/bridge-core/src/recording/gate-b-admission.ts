@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -9,6 +9,8 @@ import { DEVICE_OUTPUT_BACKEND_ID, DEVICE_OUTPUT_BACKEND_VERSION, DEVICE_OUTPUT_
 const GATE_B_SCOPES = Array.from({ length: 15 }, (_, index) => `B-${String(index + 1).padStart(2, '0')}`);
 /** 仅能经独立审计、代码复审和重新构建添加。当前没有真实完整Gate B记录。 */
 const PRODUCTION_TRUSTED_COMPLETE_RECORD_SHA256: readonly string[] = Object.freeze([]);
+/** 候选冻结前通过代码评审登记独立验收方的 Ed25519 公钥（SPKI DER，Base64）。 */
+const PRODUCTION_GATE_B_SIGNERS: readonly string[] = Object.freeze([]);
 const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
 const gitHash = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{40}$/u.test(value);
@@ -133,13 +135,21 @@ async function readPinnedRegularFile(file: string, signal: AbortSignal): Promise
  * 输入缺失/被替换/过期、只含B15或观测漂移都返回null，不签发任何新认证。
  */
 export async function readTrustedGateBRecord(input: {
-  file: string; trustedHashes: readonly string[]; candidate: GateBCandidateIdentity; now: number; signal: AbortSignal;
+  file: string; trustedHashes: readonly string[]; trustedSigners?: readonly string[]; candidate: GateBCandidateIdentity; now: number; signal: AbortSignal;
 }): Promise<{ record: GateBCompleteRecord; recordSha256: string } | null> {
-  if (!input.trustedHashes.length || !input.trustedHashes.every(hash) || !validCandidate(input.candidate) || !Number.isFinite(input.now)) return null;
+  if ((!input.trustedHashes.length && !input.trustedSigners?.length) || !input.trustedHashes.every(hash) || !validCandidate(input.candidate) || !Number.isFinite(input.now)) return null;
   const bytes = await readPinnedRegularFile(input.file, input.signal);
   if (!bytes) return null;
   const recordSha256 = sha256(bytes);
-  if (!input.trustedHashes.includes(recordSha256)) return null;
+  if (!input.trustedHashes.includes(recordSha256)) {
+    const signature = await readPinnedRegularFile(input.file + '.sig', input.signal);
+    if (!signature || signature.length !== 64 || !input.trustedSigners?.some(encoded => {
+      try {
+        const key = createPublicKey({ key: Buffer.from(encoded, 'base64'), format: 'der', type: 'spki' });
+        return key.asymmetricKeyType === 'ed25519' && verify(null, bytes, key, signature);
+      } catch { return false; }
+    })) return null;
+  }
   const record = parseGateBCompleteRecord(bytes);
   if (!record || record.candidate.commit !== input.candidate.commit || record.candidate.tree !== input.candidate.tree
     || record.candidate.sourceSha256 !== input.candidate.sourceSha256
@@ -181,7 +191,12 @@ export function matchGateBAdmission(input: {
     drainAlgorithmId: record.drainAlgorithmId, drain: structuredClone(record.drain) };
 }
 
-/** 生产信任根当前为空；仅重新审计、更新源码白名单并重建后才可接入完整记录。 */
+/** 打包和运行时共用同一生产信任根。私钥、环境变量、IPC 均不参与信任根选择。 */
+export function readProductionGateBRecord(file: string, candidate: GateBCandidateIdentity, now: number, signal: AbortSignal) {
+  return readTrustedGateBRecord({ file, candidate, now, signal,
+    trustedHashes: PRODUCTION_TRUSTED_COMPLETE_RECORD_SHA256, trustedSigners: PRODUCTION_GATE_B_SIGNERS });
+}
+
 export function createProductionGateBAdmission(options: {
   recordPath: string; candidate: GateBCandidateIdentity | null;
   observeExact(uid: string, signal: AbortSignal): Promise<GateBLiveObservation | null>;
@@ -192,7 +207,7 @@ export function createProductionGateBAdmission(options: {
     async verify(plan, signal) {
       signal.throwIfAborted();
       if (!candidate) return null;
-      const trusted = await readTrustedGateBRecord({ file: recordPath, trustedHashes: PRODUCTION_TRUSTED_COMPLETE_RECORD_SHA256, candidate, now: now(), signal });
+      const trusted = await readProductionGateBRecord(recordPath, candidate, now(), signal);
       if (!trusted) return null;
       const observed = await observeExact(trusted.record.route.uid, signal);
       signal.throwIfAborted();

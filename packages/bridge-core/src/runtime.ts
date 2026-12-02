@@ -233,7 +233,7 @@ export interface CoreRuntime {
     quality: PlaybackQualityPreference,
     rendererClickAtMs?: number,
   ): Promise<PlaybackSnapshot>;
-  playbackPause(): Promise<PlaybackSnapshot>;
+  playbackPause(target?: import('@music-bridge/contracts').RecordingPlaybackTarget): Promise<PlaybackSnapshot>;
   playbackResume(): Promise<PlaybackSnapshot>;
   getVolume(): VolumeSnapshot;
   setVolume(request: VolumeRequest): Promise<VolumeSnapshot>;
@@ -1517,8 +1517,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       await controller.stop();
       return readPlayback();
     },
-    async playbackPause() {
-      await controller.pause();
+    async playbackPause(target) {
+      await controller.pause(target);
       return readPlayback();
     },
     async playbackResume() {

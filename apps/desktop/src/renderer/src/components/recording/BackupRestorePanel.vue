@@ -7,6 +7,7 @@ const api = window.musicBridge, dialog = ref<HTMLDialogElement>()
 const overview = shallowRef<BackupOverview>({ roots: [], jobs: [], activations: [] })
 const busy = ref(false), loading = ref(true), error = ref('')
 const pending = shallowRef<() => Promise<unknown>>()
+const choosingRoot = ref(false)
 const blocked = computed(() => busy.value || !!pending.value)
 const backupRootId = ref(''), sourceRootId = ref(''), restoreRootId = ref(''), mode = ref<BackupMode | ''>('')
 const backupConfirmed = ref(false), restoreConfirmed = ref(false), activationConfirmed = ref(false)
@@ -74,17 +75,24 @@ async function retry(): Promise<void> {
   busy.value = true; error.value = ''; if (pendingActivation.value) void refresh()
   try {
     await pending.value()
-    if (alive) { pending.value = undefined; pendingActivation.value = false; backupConfirmed.value = false; restoreConfirmed.value = false; activationConfirmed.value = false; await refresh() }
+    if (alive) { pending.value = undefined; choosingRoot.value = false; pendingActivation.value = false; backupConfirmed.value = false; restoreConfirmed.value = false; activationConfirmed.value = false; await refresh() }
   } catch (cause) {
     if (!alive) return
-    if (/\[(INVENTORY_CONFLICT|INVALID_IPC_REQUEST)\]/u.test(cause instanceof Error ? cause.message : '')) {
-      pending.value = undefined; pendingActivation.value = false; backupConfirmed.value = false; restoreConfirmed.value = false; activationConfirmed.value = false
-      error.value = '请求未被接受，请重新确认目录授权、备份范围和校验状态。'; await refresh()
+    if (/\[(INVENTORY_CONFLICT|BACKUP_CONFLICT|INVALID_IPC_REQUEST)\]/u.test(String(cause))) {
+      pending.value = undefined; choosingRoot.value = false; pendingActivation.value = false; backupConfirmed.value = false; restoreConfirmed.value = false; activationConfirmed.value = false
+      error.value = '请求未被接受。请选择工作库、音源与归档目录以外的独立位置，再核对备份或恢复选项。'; await refresh()
+    } else if (choosingRoot.value) {
+      pending.value = undefined
+      choosingRoot.value = false
+      await refresh()
+      error.value = '目录授权未确认。请查看已授权目录，或另选一个与工作库、音源和归档分开的独立位置。'
     } else error.value = '操作回执尚未确认，请重试原操作；不会重复创建副本或再次切换已激活的工作库。'
   } finally { if (alive) busy.value = false }
 }
 function mutate(operation: () => Promise<unknown>): void { if (blocked.value) return; pending.value = operation; void retry() }
 function choose(kind: BackupRootKind): void {
+  if (blocked.value) return
+  choosingRoot.value = true
   const request = { commandId: crypto.randomUUID(), kind }
   mutate(async () => {
     const root = await api.chooseBackupRoot(request)

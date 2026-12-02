@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import type { CollectionCopyDetail, DraftProgramType, MasterDraft, MasterDraftResult, MasterDraftSummary, Page, AppendMasterDraftRequest, ExecutionMode, MediaPlan, MediaLayoutSpec, RecordingWorkspacePagePosition, RecordingWorkspaceSelection, RecordingWorkspaceStaleReason } from '@music-bridge/contracts'
 import BackupRestorePanel from './BackupRestorePanel.vue'
+import RecordingDiscardDialog from './RecordingDiscardDialog.vue'
 import MediaPlanningPanel from './MediaPlanningPanel.vue'
 import MasterVersionsPanel from './MasterVersionsPanel.vue'
 import PreparationPanel from './PreparationPanel.vue'
@@ -22,12 +23,30 @@ import { projectWorkbenchSegment, releaseWorkbenchDistribution } from './recordi
 import { createRecordingWorkspaceController } from './recording-workspace-controller.js'
 import type { RecordingPhysicalSelection, RecordingReservationNavigation } from '../collection/collection-recording-navigation'
 const props = withDefaults(defineProps<{ reloadRequired?: boolean; initialPhysical?: RecordingPhysicalSelection; reservationNavigation?: RecordingReservationNavigation }>(), { reloadRequired: false })
-const emit = defineEmits<{ 'open-collection': [physicalId?: string]; 'initial-physical-consumed': []; 'reservation-navigation-consumed': []; 'reload-required': [] }>()
+const emit = defineEmits<{ 'open-collection': [physicalId?: string]; 'initial-physical-consumed': []; 'reservation-navigation-consumed': []; 'reload-required': []; 'studio-activity': [active: boolean] }>()
 type RecordingPage = 'my-work' | 'workbench' | 'source' | 'media' | 'versions' | 'logic' | 'prepared' | 'assets' | 'plan' | 'archive' | 'backup'
 const page = ref<RecordingPage>('my-work')
 const moveError = ref('')
 const recordsOpen = ref(false), recordsTrigger = ref<HTMLButtonElement>()
 const studioToolsOpen = ref(false)
+const studioTrigger = ref<HTMLButtonElement>()
+const studioHeading = ref<HTMLElement>()
+const studioPanel = ref<{ canLeave(): boolean } | null>(null)
+function studioCanClose(): boolean {
+  if (studioPanel.value?.canLeave() !== false) return true
+  leaveGuardNotice.value = '请先停止当前输出，再离开录带工具。'
+  return false
+}
+async function toggleStudio(): Promise<void> {
+  if (!studioCanClose()) return
+  studioToolsOpen.value = !studioToolsOpen.value
+  leaveGuardNotice.value = ''
+  await nextTick()
+  ;(studioToolsOpen.value ? studioHeading.value : studioTrigger.value)?.focus()
+}
+function chooseStudioTool(tab: 'calibration' | 'direct-deck'): void {
+  if (studioCanClose()) { studioToolsTab.value = tab; leaveGuardNotice.value = '' }
+}
 const studioToolsTab = ref<'calibration' | 'direct-deck'>('calibration')
 type LeaveGuard = { canLeave(): boolean; leaveBlockReason(): string | null }
 const recordsPanel = ref<LeaveGuard | null>(null), recordingPlanPanel = ref<LeaveGuard | null>(null)
@@ -70,6 +89,7 @@ const currentPhysicalId = computed(() => workspaceState.value.selection.selected
 const workspaceUnsaved = computed(() => !!workspaceState.value.pending || workspaceState.value.writing)
 const leaveGuardNotice = ref('')
 function canLeave(): boolean {
+  if (studioToolsOpen.value && !studioCanClose()) return false
   if (recordingPlan.value && recordingPlanPanel.value?.canLeave() !== true) { leaveGuardNotice.value = recordingPlanPanel.value?.leaveBlockReason() ?? '当前正式输出或命令回执尚未收口；请保留计划页。'; return false }
   if (recordsOpen.value && recordsPanel.value?.canLeave() !== true) { leaveGuardNotice.value = recordsPanel.value?.leaveBlockReason() ?? '录音档案中的设备运行尚未安全收口。'; return false }
   if (reloadRequired.value) return true
@@ -105,6 +125,7 @@ const nextStep = computed(() => {
 })
 const catalog = shallowRef<Page<MasterDraftSummary>>(), draft = shallowRef<MasterDraft>()
 const loading = ref(false), saving = ref(false), picker = ref(false), error = ref(''), notice = ref(''), discarding = ref(false)
+const mediaPanel = ref<InstanceType<typeof MediaPlanningPanel>>()
 const mediaPlanning = ref(false), masterVersions = ref(false)
 const initialMediaPlanId = ref<string>(), initialVersionPlanId = ref<string>()
 const initialMediaSpec = shallowRef<MediaLayoutSpec>()
@@ -229,7 +250,7 @@ function physicalDescription(id: string): string {
   if (!copy) return physicalRead.value === 'loading' ? '正在核对实时单盘资料' : '单盘资料未确认'
   return `${copy.lengthMinutes ?? '容量未知'} 分钟 · ${copy.packaging === 'opened' ? '已拆封' : copy.packaging === 'sealed' ? '未拆封' : '包装未知'} · ${copy.usage === 'reserved' ? '已预留' : copy.available ? '库存可用性仍需复核' : '当前不可用于新预留'}`
 }
-const types = { compilation: 'Compilation · 精选', concert: 'Concert · 演出', continuous: 'Continuous Program · 连续节目' }
+const types = { compilation: '精选辑', concert: '现场演出', continuous: '连续节目' }
 const duration = (ms: number | undefined): string => ms === undefined ? '时长待核实' : `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`
 let alive = true, generation = 0
 function resetSubpages(): void {
@@ -543,29 +564,31 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
   <section ref="viewRoot" class="recording-view" data-component="RecordingView" aria-labelledby="recording-heading">
     <header class="recording-heading">
       <div>
-        <p class="recording-kicker">{{ page === 'workbench' && draft ? '当前制作' : '录音' }}</p>
+        <p v-if="page === 'workbench' && draft" class="recording-kicker">当前制作</p>
         <h2 id="recording-heading">{{ page === 'workbench' && draft ? draft.title : '录音' }}</h2>
-        <p class="recording-subtitle">{{ page === 'workbench' && draft ? `${draft.trackCount} 首 · ${types[draft.programType]} · 草稿修订 ${draft.revision}` : '从音乐、分面与这一盘磁带开始；每一步都能回到同一份制作。' }}</p>
+        <p class="recording-subtitle">{{ page === 'workbench' && draft ? `${draft.trackCount} 首 · ${types[draft.programType]} · 草稿修订 ${draft.revision}` : '制作磁带、继续草稿或查找已完成的录音。' }}</p>
       </div>
       <nav class="recording-topnav" aria-label="录音页面">
-        <button type="button" :aria-current="page === 'my-work' ? 'page' : undefined" :disabled="blocked || workspaceUnsaved || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page)" @click="back()">我的制作</button>
-        <button v-if="draft" type="button" :aria-current="page === 'workbench' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || page !== 'workbench' || dirty || splitDirty" @click="recordPage('workbench')">制作工作台</button>
-        <button ref="recordsTrigger" type="button" :aria-current="page === 'archive' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openRecords">录音档案</button>
-        <button type="button" :aria-pressed="studioToolsOpen" :disabled="reloadRequired" @click="studioToolsOpen = !studioToolsOpen">校准与直出录带</button>
-        <button ref="backupTrigger" type="button" :aria-current="page === 'backup' ? 'page' : undefined" :disabled="reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openBackup">备份与恢复</button>
+        <button type="button" :aria-current="page === 'my-work' ? 'page' : undefined" :disabled="studioToolsOpen || blocked || workspaceUnsaved || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page)" @click="back()">我的制作</button>
+        <button v-if="draft" type="button" :aria-current="page === 'workbench' ? 'page' : undefined" :disabled="studioToolsOpen || reloadRequired || picker || reservationNavigationLoading || !['workbench', 'media'].includes(page) || (page === 'media' ? mediaPanel?.closeBlocked : dirty || splitDirty)" @click="page === 'media' ? mediaPanel?.requestClose() : recordPage('workbench')">制作工作台</button>
+        <button ref="recordsTrigger" type="button" :aria-current="page === 'archive' ? 'page' : undefined" :disabled="studioToolsOpen || reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openRecords">录音档案</button>
+        <button ref="studioTrigger" type="button" :aria-expanded="studioToolsOpen" aria-controls="recording-studio-tools" :disabled="blocked || picker || dirty || splitDirty || !['workbench', 'my-work'].includes(page)" @click="toggleStudio">录带工具</button>
+        <button ref="backupTrigger" type="button" :aria-current="page === 'backup' ? 'page' : undefined" :disabled="studioToolsOpen || reloadRequired || picker || reservationNavigationLoading || !['my-work', 'workbench'].includes(page) || dirty || splitDirty" @click="openBackup">备份与恢复</button>
       </nav>
     </header>
 
-    <section v-if="studioToolsOpen && !reloadRequired" class="studio-tools-drawer" aria-label="校准与本机直出录带工具">
+    <section v-if="studioToolsOpen && !reloadRequired" id="recording-studio-tools" class="studio-tools-drawer" @keydown.esc.stop="toggleStudio" aria-label="校准与本机直出录带工具">
+      <h3 ref="studioHeading" tabindex="-1">录带工具</h3>
+      <p v-if="leaveGuardNotice" role="alert">{{ leaveGuardNotice }}</p>
       <div class="studio-tools-bar">
-        <div class="studio-tools-tabs" role="tablist">
-          <button type="button" role="tab" :aria-selected="studioToolsTab === 'calibration'" :class="{ 'is-active': studioToolsTab === 'calibration' }" @click="studioToolsTab = 'calibration'">卡座校准信号</button>
-          <button type="button" role="tab" :aria-selected="studioToolsTab === 'direct-deck'" :class="{ 'is-active': studioToolsTab === 'direct-deck' }" @click="studioToolsTab = 'direct-deck'">本机直出录带</button>
+        <div class="studio-tools-tabs" role="group" aria-label="选择录带工具">
+          <button type="button" :aria-pressed="studioToolsTab === 'calibration'" :class="{ 'is-active': studioToolsTab === 'calibration' }" @click="chooseStudioTool('calibration')">校准声卡</button>
+          <button type="button" :aria-pressed="studioToolsTab === 'direct-deck'" :class="{ 'is-active': studioToolsTab === 'direct-deck' }" @click="chooseStudioTool('direct-deck')">Roon 直出录带</button>
         </div>
-        <button type="button" @click="studioToolsOpen = false">收起工具箱</button>
+        <button type="button" @click="toggleStudio">收起工具箱</button>
       </div>
-      <RecordingCalibrationPanel v-if="studioToolsTab === 'calibration'" />
-      <RecordingDirectDeckPanel v-else :draft="draft" :sides="workbenchSides" />
+      <RecordingCalibrationPanel ref="studioPanel" @activity="emit('studio-activity', $event)" v-if="studioToolsTab === 'calibration'" />
+      <RecordingDirectDeckPanel ref="studioPanel" @activity="emit('studio-activity', $event)" v-else :draft="draft" :sides="workbenchSides" />
     </section>
 
     <section v-if="pendingReservationNavigation" class="workspace-message" aria-label="这盘的制作定位">
@@ -582,16 +605,17 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
       <p v-if="reloading" role="status">正在重新加载窗口…</p>
     </section>
 
-    <template v-else>
+    <template v-else-if="!studioToolsOpen">
       <p v-if="leaveGuardNotice" class="workspace-message error" role="alert">{{ leaveGuardNotice }}</p>
       <MasterSourcePicker v-if="picker" :draft="draft" :busy="saving" :pending="!!pending" :error="error" inline @close="closePicker" @confirm="append" @retry="retry" />
 
       <section v-else-if="page === 'my-work'" class="recording-home" aria-labelledby="my-work-title">
         <div v-if="pendingPhysicalIntent" class="physical-intent" role="status"><strong>已从实物收藏带入 {{ pendingPhysicalIntent.physicalId }}</strong><p>这只是本次想用的磁带；请先选一份制作，再核对实时库存、分面容量并明确预留。</p><button type="button" @click="cancelPhysicalIntent">取消本次选盘意图</button></div>
-        <div class="page-intro">
-          <div><p class="recording-kicker">MY WORK</p><h3 id="my-work-title">我的制作</h3><p>继续已有草稿，或从 Roon 选一张专辑、几首歌。选曲不会播放、预留磁带或启动录音。</p></div>
-          <button class="recording-primary" data-recording-return-focus="picker-new" type="button" :disabled="blocked" @click="openPicker">新建制作</button>
+        <div class="page-intro studio-cover">
+          <div><h3 id="my-work-title">制作一盘磁带</h3><p>选一张专辑，或把喜欢的曲目编成自己的 A、B 面。</p></div>
+          <button class="recording-primary" data-recording-return-focus="picker-new" type="button" :disabled="blocked" @click="openPicker"><span aria-hidden="true">＋</span> 新建制作</button>
         </div>
+        <div class="draft-list-heading"><h3>我的制作</h3><span v-if="catalog">{{ catalog.total }} 份草稿</span></div>
         <p v-if="loading" role="status">正在读取已保存的制作…</p>
         <div v-if="catalog?.items.length" class="draft-grid">
           <button v-for="item in catalog.items" :key="item.id" class="draft-card" type="button" :disabled="loading" @click="open(item.id)">
@@ -601,22 +625,22 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
             <span class="card-action">继续制作 →</span>
           </button>
         </div>
-        <p v-else-if="catalog && !loading" class="empty-note">还没有制作。先选音乐，后续可以随时回来继续。</p>
+        <p v-else-if="catalog && !loading" class="empty-note">还没有保存的制作。选好第一批曲目后，草稿会出现在这里。</p>
         <nav v-if="catalog && catalog.total > catalog.limit" class="pagination" aria-label="制作分页"><button :disabled="loading || !catalog.offset" @click="list(Math.max(0, catalog.offset - 12))">上一页</button><span>{{ catalog.offset + 1 }}–{{ catalog.offset + catalog.items.length }} / {{ catalog.total }}</span><button :disabled="loading || !catalog.hasMore" @click="list(catalog.offset + 12)">下一页</button></nav>
       </section>
 
       <section v-else-if="page === 'workbench' && draft" class="workbench" aria-labelledby="workbench-title">
         <h3 id="workbench-title" class="sr-only">{{ draft.title }}的制作工作台</h3>
         <p v-if="workspaceState.status === 'loading'" role="status" class="workspace-message">正在读取上次保存的工作位置与版本选择…</p>
-        <div v-else-if="workspaceState.status === 'error'" role="alert" class="workspace-message error"><p>{{ workspaceState.error }}</p><button v-if="workspaceState.pending" type="button" :disabled="workspaceState.writing" @click="workspace.retry()">重试原保存操作</button><button type="button" :disabled="loading" @click="open(draft.id)">重新读取工作库（保留未决回执）</button></div>
-        <p v-else-if="workspaceState.writing" role="status" class="workspace-message">正在保存本次选择与页面位置；尚未取得持久回执。</p>
-        <div v-if="staleFields.length" class="workspace-message stale" role="status"><strong>已存引用需要复核</strong><ul><li v-for="(item, index) in staleFields" :key="item.field + index">{{ staleText(item) }}</li></ul></div>
+        <div v-else-if="workspaceState.status === 'error'" role="alert" class="workspace-message error"><p>{{ workspaceState.error }}</p><button v-if="workspaceState.pending" type="button" :disabled="workspaceState.writing" @click="workspace.retry()">重试原保存操作</button><button type="button" :disabled="loading" @click="open(draft.id)">重新读取制作</button></div>
+        <p v-else-if="workspaceState.writing" role="status" class="workspace-message">正在保存制作进度…</p>
+        <div v-if="staleFields.length" class="workspace-message stale" role="status"><strong>部分选择已变更，请重新确认</strong><ul><li v-for="(item, index) in staleFields" :key="item.field + index">{{ staleText(item) }}</li></ul></div>
         <div class="workbench-columns">
           <div class="workbench-main">
             <section class="workbench-card" aria-labelledby="music-sides-title">
-              <div class="section-heading"><div><h4 id="music-sides-title">音乐与 {{ workbenchSpec.format === 'dat' ? '连续节目' : 'A/B 分面' }}</h4><p>按组调整曲序与分面，连播组一起移动。保存草稿后重新估算，旧冻结版本不会被改写。</p></div><button data-recording-return-focus="picker-add" type="button" :disabled="blocked || dirty || !!workbenchSpec.distribution" @click="openPicker">添加音乐</button></div>
+              <div class="section-heading"><div><h4 id="music-sides-title">音乐与 {{ workbenchSpec.format === 'dat' ? '连续节目' : 'A/B 分面' }}</h4><p>调整曲序或移动分面，连播曲目会一起移动。</p></div><button data-recording-return-focus="picker-add" type="button" :disabled="blocked || dirty || !!workbenchSpec.distribution" @click="openPicker">添加音乐</button></div>
               <fieldset :disabled="blocked" class="draft-fields"><legend class="sr-only">编辑制作信息</legend><label>制作标题<input v-model="title" maxlength="240" required></label><label>节目类型<select v-model="programType"><option v-for="(label, value) in types" :key="value" :value="value">{{ label }}</option></select></label></fieldset>
-              <p class="estimate-note">草稿时长 {{ duration(draft.estimatedDurationMs) }}；未知时长不按零计算。{{ selectedPlan?.sourceBasis === 'verified-sources' ? '所选规划使用已验证源时长。' : '未锁源时仅为 Roon 约值，正式冻结仍须精确文件证据。' }}</p>
+              <p class="estimate-note">预计时长 {{ duration(draft.estimatedDurationMs) }}。{{ selectedPlan?.sourceBasis === 'verified-sources' ? '所选规划使用已验证源时长。' : '选定音源文件后会重新计算。' }}</p>
               <div v-if="workbenchSpec.distribution" class="workbench-distribution" role="status">
                 <p v-if="workbenchProjection.invalid">旧分盘曲序与当前完整母版已不一致；下方展示完整母版，不把旧盘内容或容量当成当前事实。</p>
                 <p v-else>当前只展示第 {{ (workbenchProjection.segmentIndex ?? 0) + 1 }} / {{ workbenchProjection.segmentCount }} 盘的 {{ workbenchProjection.trackIds.length }} 首；完整母版共 {{ tracks.length }} 首。旧组、其他盘、预留与冻结历史均未改变。</p>
@@ -637,7 +661,7 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
                           <button type="button" :disabled="blocked || !!workbenchSpec.distribution" :aria-label="'上移 ' + track.metadata.title" @click="moveGroup(track.id, { direction: -1 })">上移</button>
                           <button type="button" :disabled="blocked || !!workbenchSpec.distribution" :aria-label="'下移 ' + track.metadata.title" @click="moveGroup(track.id, { direction: 1 })">下移</button>
                           <button v-if="workbenchSpec.format === 'cassette'" type="button" :disabled="blocked || !!workbenchSpec.distribution" @click="moveGroup(track.id, { side: side.name === 'A' ? 'B' : 'A' })">移至 {{ side.name === 'A' ? 'B' : 'A' }} 面</button>
-                          <button type="button" :data-recording-return-focus="'source-' + track.id" :disabled="blocked || dirty" @click="openSource(track.id)">处理源</button>
+                          <button type="button" :data-recording-return-focus="'source-' + track.id" :disabled="blocked || dirty || splitDirty" @click="openSource(track.id)">核对音源</button>
                           <button type="button" :disabled="blocked" @click="play(track.id)">试听</button>
                           <button type="button" :disabled="blocked || !!workbenchSpec.distribution" :aria-label="'移除 ' + track.metadata.title" @click="removeTrack(track.id)">移除</button>
                         </div>
@@ -647,24 +671,24 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
                   <p v-if="!side.tracks.length" class="empty-note">这一面还没有曲目。</p>
                 </article>
               </div>
-              <div class="workbench-actions"><button type="button" :disabled="blocked || !dirty || !title.trim()" @click="save">保存标题与曲序</button><button type="button" :disabled="blocked || !dirty" @click="open(draft.id)">撤销未保存的曲目修改</button><button type="button" class="recording-primary" data-recording-return-focus="media-main" :disabled="blocked || dirty || !draft.trackCount" @click="openMediaPlanning(workflowState.selection.planId)">估算分面与选带</button></div>
-              <p v-if="dirty || splitDirty" role="status" class="estimate-note">当前工作台有未保存改动。{{ dirty ? '先保存标题与曲序；' : '' }}分面变化还需在“估算分面与选带”中由当前库存重新计算并保存。</p>
+              <div class="workbench-actions"><button type="button" :disabled="blocked || !dirty || !title.trim()" @click="save">保存标题与曲序</button><button type="button" :disabled="blocked || (!dirty && !splitDirty)" @click="open(draft.id)">撤销未保存的标题、曲序与分面</button><button type="button" class="recording-primary" data-recording-return-focus="media-main" :disabled="blocked || dirty || !draft.trackCount" @click="openMediaPlanning(workflowState.selection.planId)">估算分面与选带</button></div>
+              <p v-if="dirty || splitDirty" role="status" class="estimate-note">{{ dirty ? '请先保存标题与曲序。' : '' }}{{ splitDirty ? '请在“估算分面与选带”中重新计算并保存分面。' : '' }}保存后即可继续核对音源、版本与设备。</p>
             </section>
           </div>
           <aside class="workbench-aside" aria-label="这次制作的状态">
             <RecordingNextStep :state="workflowState" :next-step="nextStep" :disabled="blocked || dirty || splitDirty || workspaceState.status !== 'ready'" @action="nextAction" @select="selectWorkflow" />
             <section class="context-card"><div class="section-heading"><h4>这盘实物</h4><button type="button" data-recording-return-focus="media-copy" :disabled="blocked || dirty" @click="openMediaPlanning(workflowState.selection.planId)">更换或预留</button></div><p v-if="currentPhysicalId">本次想用：<strong>{{ currentPhysicalId }}</strong><br>{{ physicalDescription(currentPhysicalId) }}；选择意图不是预留。</p><p v-if="selectedPlan?.reservation">规划已预留：<strong>{{ selectedPlan.reservation.physicalId }}</strong><br>{{ physicalDescription(selectedPlan.reservation.physicalId) }}；切换须先明确释放。</p><p v-else>尚未预留。先看逐面容量，再选择合规的现有库存。</p><p v-if="currentPhysicalId && selectedPlan?.reservation && currentPhysicalId !== selectedPlan.reservation.physicalId" class="workbench-warning">本次想用的磁带与规划现有预留不同；不会自动释放或换带。</p><button v-if="currentPhysicalId" type="button" :disabled="blocked || workspaceState.status !== 'ready'" @click="workspace.choose({ selectedPhysicalId: undefined })">清除本次选盘意图</button><small v-if="selectedPlan">{{ selectedPlan.sourceBasis === 'verified-sources' ? '基于已验证源时长' : selectedPlan.sourceBasis === 'roon-estimate' ? '基于 Roon 约值，须复算' : '源不可用，不能正式冻结' }} · 规划 {{ selectedPlan.id.slice(0, 8) }}</small></section>
-            <section class="context-card"><h4>制作方式与设备</h4><p>{{ workflowState.selection.path === 'direct' ? '原音制作 / Direct' : workflowState.selection.path === 'logic' ? 'Logic 工作区' : workflowState.selection.path === 'prep' ? '使用已确认 PREP' : '选择冻结布局后再决定本次路径' }}</p><p>录音设备与本次参数在执行准备中核对；选曲与估算不会接管设备。</p><button type="button" data-recording-return-focus="execution-main" :disabled="blocked || dirty" @click="openExecution()">录音参数与执行资产</button></section>
-            <details class="context-card extra-steps"><summary>版本、Logic 与计划</summary><div class="extra-actions"><button type="button" data-recording-return-focus="versions" :disabled="blocked || dirty" @click="openMasterVersions(workflowState.selection.planId)">母版与版本</button><button ref="preparationTrigger" type="button" data-recording-return-focus="logic" :disabled="blocked || dirty" @click="openPreparation(workflowState.selection.layoutId)">Logic 工作区</button><button ref="preparedTrigger" type="button" data-recording-return-focus="prepared" :disabled="blocked || dirty" @click="openPrepared(workflowState.selection.preparationId)">Render 与 PREP</button><button ref="executionTrigger" type="button" data-recording-return-focus="execution" :disabled="blocked || dirty" @click="openExecution()">执行资产</button><button ref="recordingPlanTrigger" type="button" data-recording-return-focus="plan" :disabled="blocked || dirty" @click="openRecordingPlan()">计划与预检</button></div></details>
+            <section class="context-card"><h4>制作方式与设备</h4><p>{{ workflowState.selection.path === 'direct' ? '原音制作 / Direct' : workflowState.selection.path === 'logic' ? 'Logic 工作区' : workflowState.selection.path === 'prep' ? '使用已确认 PREP' : '选择冻结布局后再决定本次路径' }}</p><p>录音设备与本次参数在执行准备中核对；选曲与估算不会接管设备。</p><button type="button" data-recording-return-focus="execution-main" :disabled="blocked || dirty || splitDirty" @click="openExecution()">录音参数与执行资产</button></section>
+            <details class="context-card extra-steps"><summary>版本、Logic 与计划</summary><div class="extra-actions"><button type="button" data-recording-return-focus="versions" :disabled="blocked || dirty || splitDirty" @click="openMasterVersions(workflowState.selection.planId)">母版与版本</button><button ref="preparationTrigger" type="button" data-recording-return-focus="logic" :disabled="blocked || dirty || splitDirty" @click="openPreparation(workflowState.selection.layoutId)">Logic 工作区</button><button ref="preparedTrigger" type="button" data-recording-return-focus="prepared" :disabled="blocked || dirty || splitDirty" @click="openPrepared(workflowState.selection.preparationId)">Render 与 PREP</button><button ref="executionTrigger" type="button" data-recording-return-focus="execution" :disabled="blocked || dirty || splitDirty" @click="openExecution()">执行资产</button><button ref="recordingPlanTrigger" type="button" data-recording-return-focus="plan" :disabled="blocked || dirty || splitDirty" @click="openRecordingPlan()">计划与预检</button></div></details>
           </aside>
         </div>
-        <div v-if="discarding" class="discard"><p>离开会放弃当前未保存的标题、曲序或分面草稿；已保存的规划与历史版本不变。</p><button @click="back(true)">放弃未保存修改并返回我的制作</button><button @click="discarding = false">继续编辑</button></div>
+        <RecordingDiscardDialog v-if="discarding" title="放弃工作台上的修改？" description="返回我的制作会放弃当前未保存的标题、曲序和分面。已经保存的规划和历史版本都会保留。" discard-label="放弃未保存修改并返回我的制作" @keep="discarding = false" @discard="back(true)" />
       </section>
 
       <section v-else class="recording-subpage" aria-label="制作子页面">
         <div class="subpage-return"><strong>{{ draft ? '制作工作台 / 当前步骤' : '录音 / 当前步骤' }}</strong><span v-if="draft">{{ draft.title }}</span></div>
         <SourceEvidencePanel v-if="draft && page === 'source' && sourceTrackId" :draft-id="draft.id" :draft-revision="draft.revision" :track-id="sourceTrackId" :title="draft.tracks.find(t => t.id === sourceTrackId)?.metadata.title ?? '曲目'" inline @close="closeSources" />
-        <MediaPlanningPanel v-if="draft && page === 'media' && mediaPlanning" :draft="draft" :initial-plan-id="initialMediaPlanId" :initial-split-after="initialMediaSplitAfter" :initial-spec="initialMediaSpec" :initial-physical-id="currentPhysicalId" inline @changed="mediaChanged" @selected="mediaSelected" @close="closeMediaPlanning" />
+        <MediaPlanningPanel ref="mediaPanel" v-if="draft && page === 'media' && mediaPlanning" :draft="draft" :initial-plan-id="initialMediaPlanId" :initial-split-after="initialMediaSplitAfter" :initial-spec="initialMediaSpec" :initial-physical-id="currentPhysicalId" inline @changed="mediaChanged" @selected="mediaSelected" @close="closeMediaPlanning" />
         <MasterVersionsPanel v-if="draft && page === 'versions' && masterVersions" :draft="draft" :initial-plan-id="initialVersionPlanId" inline @close="closeMasterVersions" @prepare="openPreparation" />
         <PreparationPanel v-if="draft && page === 'logic' && preparation" :draft="draft" :initial-layout-id="preparationLayoutId" inline @close="closePreparation" @import-render="openPrepared" />
         <PreparedPanel v-if="draft && page === 'prepared' && prepared" :draft="draft" :initial-preparation-id="preparedId" inline @close="closePrepared" />
@@ -677,7 +701,7 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
       <p v-if="loading && page !== 'my-work'" role="status">正在读取制作…</p>
       <p v-if="notice" class="recording-feedback" role="status">{{ notice }}</p>
       <p v-if="error && !picker" class="recording-feedback error" role="alert">{{ error }} <button v-if="pending" :disabled="saving" @click="retry">重试原操作</button><button v-else :disabled="loading" @click="error = ''; draft ? open(draft.id) : list()">重新读取</button></p>
-      <footer class="recording-footer"><p>选曲、估算和试听都不会开始正式录音。</p><button type="button" :disabled="reloadRequired || picker || !['my-work', 'workbench'].includes(page) || dirty || splitDirty || workspaceUnsaved" @click="emit('open-collection', currentPhysicalId)">查看实物收藏 →</button></footer>
+      <footer v-if="!picker && ['my-work', 'workbench'].includes(page)" class="recording-footer"><button type="button" :disabled="reloadRequired || picker || !['my-work', 'workbench'].includes(page) || dirty || splitDirty || workspaceUnsaved" @click="emit('open-collection', currentPhysicalId)">前往实物收藏 →</button></footer>
     </template>
   </section>
 </template>
@@ -776,11 +800,29 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .recording-footer{align-items:center;margin-top:26px;padding-top:16px;border-top:1px solid var(--mb-glass-border)}
 .recording-footer p{margin:0}
 .recording-footer button{background:transparent;border-color:transparent;color:var(--mb-accent)}
-.dataset-reload,.discard{margin:24px 0;padding:20px;border:1px solid var(--mb-accent);border-radius:12px;background:var(--mb-bg-base)}
-.dataset-reload p,.discard p{color:var(--mb-text-secondary);font-size:14px;line-height:1.75}
+.dataset-reload{margin:24px 0;padding:20px;border:1px solid var(--mb-accent);border-radius:12px;background:var(--mb-bg-base)}
+.dataset-reload p{color:var(--mb-text-secondary);font-size:14px;line-height:1.75}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 @media(max-width:1180px){.workbench-columns{grid-template-columns:minmax(0,1fr) 260px}.side-grid{grid-template-columns:1fr}}
 @media(max-width:850px){.recording-view{padding:22px 18px}.recording-heading,.page-intro{align-items:flex-start;flex-direction:column}.workbench-columns{grid-template-columns:1fr}.workbench-aside{grid-template-columns:repeat(2,minmax(0,1fr))}.workbench-aside :deep(.recording-next-step){grid-column:1/-1}}
 @media(max-width:600px){.workbench-card,.context-card,.recording-subpage{padding:16px}.workbench-aside,.draft-fields{grid-template-columns:1fr}.side-grid{grid-template-columns:1fr}.recording-topnav{width:100%}.recording-topnav button{flex:1 1 auto}.recording-footer{align-items:flex-start;flex-direction:column}}
 @media(prefers-reduced-motion:reduce){button:active:not(:disabled){transform:none}}
+.studio-cover.page-intro {
+  display: flex; align-items: flex-start; justify-content: center; flex-direction: column; gap: 16px;
+  min-height: clamp(190px, 22vw, 280px); padding: clamp(22px, 4vw, 56px); box-sizing: border-box;
+  background: linear-gradient(90deg, rgb(13 27 23 / 76%), rgb(13 27 23 / 30%) 48%, transparent 76%), url('../../assets/recording-studio.webp') center / cover;
+  border-radius: 18px; overflow: hidden; color: #fffaf1;
+}
+.studio-cover.page-intro h3 { font-size: clamp(24px, 3vw, 41px); font-weight: 650; letter-spacing: -.045em; line-height: 1.2; }
+.studio-cover.page-intro p { max-width: 29ch; color: #f2eee4; font-size: 14px; line-height: 1.7; }
+.studio-cover .recording-primary { background: #f6edda; border-color: transparent; color: #29342a; padding-inline: 18px; }
+.studio-cover .recording-primary:hover:not(:disabled) { background: #fffaf0; color: #152b22; }
+.studio-cover .recording-primary:focus-visible { outline-color: white; }
+.draft-list-heading { display:flex; align-items:baseline; gap:12px; margin:28px 0 14px; }
+.draft-list-heading h3 { margin:0; font-size:20px; }
+.draft-list-heading span { color:var(--mb-text-secondary); font-size:12px; }
+.draft-card { border-radius:14px; border-top:3px solid var(--mb-accent); min-height:150px; }
+.empty-note { margin:0; padding:24px; border:1px dashed var(--mb-glass-border); border-radius:14px; }
+@media(max-width:600px){.studio-cover.page-intro { background-position: 60% center; padding:20px; }.studio-cover.page-intro p { max-width:18ch; }}
+.recording-footer {justify-content:flex-end;}
 </style>

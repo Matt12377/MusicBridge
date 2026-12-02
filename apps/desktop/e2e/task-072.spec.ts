@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Page, type Locator } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -14,10 +15,10 @@ const axe = await readFile(createRequire(import.meta.url).resolve('axe-core/axe.
 let app: ElectronApplication | undefined, page: Page, directory: string
 async function launch(): Promise<void> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
-  app = await electron.launch({ args: testElectronArguments([path.join(root, 'e2e/private-core-main-wrapper.mjs')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
-  page = await app.firstWindow(); await page.waitForLoadState('domcontentloaded')
+  app = await electron.launch({ args: testElectronArguments([path.join(root, 'e2e/private-core-main-wrapper.mjs')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+  page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const running = app; app = undefined; await running?.close() }
 test.beforeEach(async () => {
@@ -84,14 +85,14 @@ test('V3正式计划：实际链路冻结当前参数、原命令重试、冷启
   await expect(panel.getByRole('button', { name: '重试原冻结操作', exact: true })).toBeVisible()
   await expect(panel.getByRole('button', { name: '关闭计划与预检', exact: true })).toBeDisabled()
   await panel.getByRole('button', { name: '重试原冻结操作', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '重新执行只读预检', exact: true })).toBeVisible()
+  await expect(panel.getByRole('button', { name: '检查录音准备', exact: true })).toBeVisible()
   const history = await page.evaluate(id => window.musicBridge.listRecordingPlans(id), f.draft.draftId)
   expect(history.versions).toHaveLength(1)
   const frozen = history.versions[0]!
   expect(frozen.profileSnapshot.settings.effective.recordLevel).toBe('冻结前本次新电平')
   expect(frozen.execution.compiledSettings.effective.recordLevel).toBe('合成初始电平')
   expect(frozen.retentionPolicy).toBe('f01-permanent-execution-v1'); expect(frozen.formalReady).toBe(false)
-  await panel.getByRole('button', { name: '重新执行只读预检', exact: true }).click()
+  await panel.getByRole('button', { name: '检查录音准备', exact: true }).click()
   await expect(panel).toContainText('BACKEND_NOT_CERTIFIED')
   const check = await page.evaluate(request => window.musicBridge.preflightRecordingPlan(request), { readId: randomUUID(), planVersionId: frozen.id })
   expect(check.checks.filter(c => c.category !== 'backend').every(c => c.state === 'passed')).toBe(true)
@@ -110,11 +111,11 @@ test('V3正式计划：实际链路冻结当前参数、原命令重试、冷启
   await close(); await launch(); await openDraft('计划与预检合成草稿'); await openPlanContext(f); await page.getByRole('button', { name: '计划与预检', exact: true }).click()
   panel = page.getByTestId('recording-plan-panel')
   await expect(panel.getByLabel('本次执行资产', { exact: true })).toHaveValue('')
-  await expect(panel.getByRole('button', { name: '重新执行只读预检', exact: true })).toHaveCount(0)
+  await expect(panel.getByRole('button', { name: '检查录音准备', exact: true })).toHaveCount(0)
   await panel.getByRole('button', { name: '查看计划第 1 版', exact: true }).click()
   await expect(panel).toContainText('冻结前本次新电平'); await expect(panel).not.toContainText('冻结后的新会话')
   await page.evaluate(request => window.musicBridge.releaseMediaPlan(request), { commandId: randomUUID(), planId: f.media.id, expectedRevision: f.media.revision, userConfirmed: true as const })
-  await panel.getByRole('button', { name: '重新执行只读预检', exact: true }).click()
+  await panel.getByRole('button', { name: '检查录音准备', exact: true }).click()
   await expect(panel).toContainText('COPY_UNAVAILABLE'); await expect(panel).toContainText('BACKEND_NOT_CERTIFIED')
   expect((await page.evaluate(id => window.musicBridge.getRecordingPlanVersion(id), frozen.id)).plan).toEqual(frozen)
   expect(await readFile(f.sourceFile)).toEqual(f.bytes)

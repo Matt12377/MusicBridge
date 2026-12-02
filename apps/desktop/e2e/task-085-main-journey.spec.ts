@@ -3,7 +3,7 @@ import { _electron as electron, expect, test, type ElectronApplication, type Pag
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { e2eTemporaryRoot } from './temporary-root.js'
 import { privatePlanOutputBackend, seedRecordingPlan, selectDirectRecordingContext } from './task-072-workflows.js'
 
@@ -19,7 +19,7 @@ async function launch(): Promise<void> {
   page = await waitForMainWindow(app)
   await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const running = app; app = undefined; await running?.close() }
 test.beforeEach(async () => {
@@ -85,8 +85,8 @@ test('外审主流程正式IPC：干净工作库源→草稿→母版/布局→S
   await page.getByRole('button', { name: '计划与预检', exact: true }).click()
   const panel = page.getByTestId('recording-plan-panel')
   await panel.getByRole('button', { name: '查看计划第 1 版', exact: true }).click()
-  await panel.getByRole('button', { name: '重新执行只读预检', exact: true }).click()
-  await expect(panel).toContainText('BACKEND_NOT_CERTIFIED')
+  await panel.getByRole('button', { name: '检查录音准备', exact: true }).click()
+  await expect(panel).toContainText('这套输出设备和软件版本尚未完成实机验证')
   await expect(page.getByTestId('recording-attempt-panel').getByRole('button', { name: '开始正式录音', exact: true })).toBeDisabled()
   await page.screenshot({ path: test.info().outputPath('main-journey-default-gate-b-blocked.png') })
   const workspace = await page.evaluate(id => window.musicBridge.getRecordingWorkspaceContext(id), f.draft.draftId)

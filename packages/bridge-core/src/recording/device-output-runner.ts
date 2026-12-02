@@ -113,12 +113,14 @@ export async function startDeviceOutputRun(pin: PinnedDeviceOutputHelper, input:
     failure ??= safe(cause); local.abort(failure);
     if (immediate) { kill(); return; }
     if (stopping) return;
-    stopping = true; writeControl('cancel'); stopTimer = setTimeout(kill, stopMs);
+    stopping = true;
+    if (!terminal) writeControl('cancel');
+    stopTimer ??= setTimeout(kill, stopMs);
   };
   // spawn已把同一打开文件描述继承给子进程；父副本仅close，绝不LOCK_UN。
   void closeLease().catch(() => fail(err('UNAVAILABLE'), true));
   const handle: DeviceOutputRunHandle = {
-    async stop() { if (!childClosed && !terminal) fail(err('CANCELLED')); },
+    async stop() { if (!childClosed) fail(err('CANCELLED')); },
     async close() { if (!childClosed && !terminal) fail(err('CANCELLED')); await closed; },
   };
   const progress = (event: DeviceOutputEvent): void => callbacks.onProgress({ suppliedFrames: event.suppliedFrames,
@@ -131,6 +133,11 @@ export async function startDeviceOutputRun(pin: PinnedDeviceOutputHelper, input:
     try { pcm.write(chunk, error => { cleanup(); error ? reject(err('UNAVAILABLE')) : resolve(); }); }
     catch { cleanup(); reject(err('UNAVAILABLE')); }
   });
+  const observeTerminal = (event: DeviceOutputEvent): void => {
+    terminal = event;
+    // 完成回执到达后仍须等待进程退出；失去响应时按停止时限收口。
+    stopTimer ??= setTimeout(() => fail(err('TIMEOUT'), true), stopMs);
+  };
   const onStdout = (chunk: Buffer) => {
     if (childClosed) return;
     stdoutBytes += chunk.length;
@@ -141,7 +148,7 @@ export async function startDeviceOutputRun(pin: PinnedDeviceOutputHelper, input:
         // 取消后仍需验证原生终态，才能区分真实Stop ACK与仅child.close的静止。
         // 失败路径不再发布可能迟到的进度、EOF或候选drain。
         if (failure) {
-          if (event.kind === 6 || event.kind === 7 || event.kind === 8) terminal = event;
+          if (event.kind === 6 || event.kind === 7 || event.kind === 8) observeTerminal(event);
           continue;
         }
         if (event.kind === 2) {
@@ -158,7 +165,7 @@ export async function startDeviceOutputRun(pin: PinnedDeviceOutputHelper, input:
         } else if (event.kind === 9) progress(event);
         else if (event.kind === 4) { progress(event); callbacks.onSourceEof(); }
         else if (event.kind === 5) { progress(event); callbacks.onDrainObserved(); }
-        else if (event.kind === 6 || event.kind === 7 || event.kind === 8) terminal = event;
+        else if (event.kind === 6 || event.kind === 7 || event.kind === 8) observeTerminal(event);
       }
     } catch (cause) { fail(cause instanceof DeviceOutputRunError ? cause : err('PROTOCOL'), true); }
   };

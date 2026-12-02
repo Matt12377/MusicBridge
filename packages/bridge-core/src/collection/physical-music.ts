@@ -1,3 +1,4 @@
+import { jpegGeometry } from '../library/artwork-image.js';
 import { formalRecordingMusicSelect, getRecordingCopyProjection } from '../recording/record-projections.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
@@ -66,6 +67,11 @@ export function createPhysicalMusicRepository(access: Access): PhysicalMusicRepo
     if (!isCommercialCopy(result)) return unavailable();
     return result;
   }
+  function insertPhoto(db: DatabaseSync, releaseId: string, bytes: Buffer, hash: string, image: CollectionPhotoImage): string {
+    const id = randomUUID();
+    db.prepare('INSERT INTO music_photos VALUES (?,?,?,?,?,?)').run(id, releaseId, bytes, hash, image.width, image.height);
+    return id;
+  }
   function transaction(action: string, request: { commandId: string }, valid: boolean, fn: (db: DatabaseSync) => MusicMutationResult): MusicMutationResult {
     if (!valid) return conflict('音乐资料请求无效，请检查字段、曲目和编号。');
     return read(db => {
@@ -127,6 +133,16 @@ export function createPhysicalMusicRepository(access: Access): PhysicalMusicRepo
           if (request.release.quantity < assigned) return conflict('发行数量不能低于已赋予永久身份的实物数量。');
           db.prepare('UPDATE music_releases SET data=?,revision=revision+1 WHERE id=?').run(JSON.stringify(request.release), id);
         } else db.prepare('INSERT INTO music_releases VALUES (?,?,1)').run(id, JSON.stringify(request.release));
+        if (request.coverPhoto) {
+          const image = request.coverPhoto;
+          const encoded = image.dataUrl.slice(23), bytes = Buffer.from(encoded, 'base64');
+          if (bytes.length > 1048576 || bytes.toString('base64') !== encoded) return conflict('封面照片编码无效。');
+          let size;
+          try { size = jpegGeometry(bytes); } catch { return conflict('封面照片不是完整的 JPEG。'); }
+          if (size.width !== image.width || size.height !== image.height) return conflict('封面照片尺寸不一致。');
+          const photoId = insertPhoto(db, id, bytes, createHash('sha256').update(bytes).digest('hex'), image);
+          return { id, photoId };
+        }
         detail(db, id); return { id };
       });
     },
@@ -193,7 +209,7 @@ export function createPhysicalMusicRepository(access: Access): PhysicalMusicRepo
         const prior = db.prepare('SELECT id FROM music_photos WHERE release_id=? AND content_hash=?').get(request.id, hash);
         if (prior) return { id: request.id, photoId: String(prior.id) };
         if (current.photos.length >= 24) return conflict('每个发行版最多保存 24 张实物照片。');
-        const id = randomUUID(); db.prepare('INSERT INTO music_photos VALUES (?,?,?,?,?,?)').run(id, request.id, bytes, hash, request.image.width, request.image.height);
+        const id = insertPhoto(db, request.id, bytes, hash, request.image);
         db.prepare('UPDATE music_releases SET revision=revision+1 WHERE id=?').run(request.id);
         return { id: request.id, photoId: id };
       });

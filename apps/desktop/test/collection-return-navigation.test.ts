@@ -38,6 +38,7 @@ async function mounted(t: test.TestContext) {
   }
   const window = { musicBridge: { getCollectionCopy: () => new Promise(resolve => { finishCopy = resolve }) } }
   const stubs: Record<string, unknown> = {
+    './inventory-csv': await import('../src/renderer/src/components/collection/inventory-csv.js'),
     './collection-display': { collectionModelLabel: () => '' },
     './reference-images': { loadPublishedCassetteCatalog: async () => [], referenceImagesForModel: () => [] },
     '../../composables/useCollection': { useCollection: () => inventory },

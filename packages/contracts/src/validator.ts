@@ -118,6 +118,7 @@ import { isRoonDiagnosticStage } from './diagnostics.js';
 import type { FavoriteEntityDescriptor, FavoriteKind, FavoriteRecord } from './favorites.js';
 import { MATCH_STATES, type PublicTrackMatchResult } from './matching.js';
 import type { PublicAggregatedSearchResult } from './aggregated-search.js';
+import { isRecordingPlaybackTarget } from './playback.js';
 import { isValidRoonImageBinary, roonTrackIdFromReference } from './roon.js';
 
 export type ValidationResult<T> =
@@ -1320,6 +1321,7 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (command === 'lyrics.get') return isLyricsPayload(payload);
   if (command === 'lyrics.display.update') return isRoonDisplayLyricsEvent(payload);
   if (command === 'lyrics.match.select') return isLyricsMatchSelectionPayload(payload);
+  if (command === 'playback.pause') return isRecord(payload) && (Object.keys(payload).length === 0 || hasOnlyKeys(payload, ['target']) && isRecordingPlaybackTarget(payload.target));
   if (command === 'playback.play') return isPlaybackPlayPayload(payload);
   if (command === 'playback.replaceQueue') return isPlaybackReplaceQueuePayload(payload);
   if (command === 'playback.appendQueue' || command === 'playback.insertNext') {

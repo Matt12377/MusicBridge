@@ -2,12 +2,14 @@
 import { collectionModelLabel } from '../collection/collection-display'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { CollectionCopy, CollectionDetail, MasterDraft, MediaCandidate, MediaCandidateReason, MediaLayoutSpec, MediaPlan, MediaPreview, ReserveMediaRequest } from '@music-bridge/contracts'
+import RecordingDiscardDialog from './RecordingDiscardDialog.vue'
 import CollectionPhoto from '../collection/CollectionPhoto.vue'
 import { assignedTrackIds, distributionBoundaries, makeDistribution } from './media-distribution-editor'
 const props = defineProps<{ draft: MasterDraft; initialPlanId?: string; initialSplitAfter?: number; initialSpec?: MediaLayoutSpec; initialPhysicalId?: string; inline?: boolean }>()
 const emit = defineEmits<{ close: []; changed: [plan: MediaPlan]; selected: [planId: string | null] }>()
 const api = window.musicBridge
 const dialog = ref<HTMLDialogElement>(), plans = shallowRef<readonly MediaPlan[]>([]), plan = shallowRef<MediaPlan>()
+const closeButton = ref<HTMLButtonElement>()
 const preview = shallowRef<MediaPreview>(), selected = shallowRef<MediaCandidate>()
 const copyDetail = shallowRef<CollectionDetail>(), selectedCopy = shallowRef<CollectionCopy>()
 const copyOffset = ref(0), copyLoading = ref(false), copyError = ref(''), initialCopy = shallowRef<CollectionCopy>()
@@ -53,10 +55,13 @@ function setRule(id: string, key: 'keepWithNext' | 'sideOpener' | 'sideCloser' |
     error.value = '此曲之后已有分盘边界。请先移除边界，再设置“与下一首保持相邻”。'
     return
   }
-  const rules = spec.value.rules.filter(r => r.trackId !== id)
-  const rule = { ...spec.value.rules.find(r => r.trackId === id), trackId: id, [key]: value }
-  if (value === undefined || value === '') delete rule[key]
-  spec.value.rules = [...rules, rule]
+  const rules = [...spec.value.rules]
+  const index = rules.findIndex(rule => rule.trackId === id)
+  const rule = { ...rules[index], trackId: id, [key]: value }
+  if (value === undefined || value === '' || value === false) delete rule[key]
+  if (index >= 0) rules.splice(index, 1)
+  if (Object.keys(rule).length > 1) rules.splice(index >= 0 ? index : rules.length, 0, rule)
+  spec.value.rules = rules
 }
 function beginDistribution(): void {
   if (blocked.value || allTrackIds.value.length < 2) return
@@ -191,6 +196,13 @@ function requestSelectPlan(id: string): void {
   if (unsavedSpec.value) { selectionPrompt.value = id; return }
   void selectPlan(id, true)
 }
+function choosePlan(event: Event): void {
+  const select = event.currentTarget as HTMLSelectElement
+  const requested = select.value
+  // 切换需要确认时，列表仍显示实际正在编辑的规划。
+  select.value = planId.value
+  requestSelectPlan(requested)
+}
 function confirmSelection(): void {
   const id = selectionPrompt.value
   selectionPrompt.value = null
@@ -263,24 +275,38 @@ function close(force = false): void {
   if (!props.inline) dialog.value?.close()
   emit('close')
 }
-onMounted(async () => { await nextTick(); if (!props.inline) dialog.value?.showModal(); void load() })
+function inlineEscape(event: KeyboardEvent): void {
+  if (!props.inline || event.defaultPrevented || document.querySelector('dialog:modal')) return
+  event.preventDefault()
+  event.stopPropagation()
+  close()
+}
+const closeBlocked = computed(() => busy.value || !!pending.value)
+defineExpose({ requestClose: close, closeBlocked })
+onMounted(async () => {
+  await nextTick()
+  if (props.inline) closeButton.value?.focus()
+  else dialog.value?.showModal()
+  void load()
+})
 onBeforeUnmount(() => { alive = false; ++generation; ++copyGeneration; if (!props.inline) dialog.value?.close() })
 </script>
 
 <template>
-  <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="media-panel" :class="{ 'is-inline': inline }" aria-labelledby="media-panel-title" @cancel.prevent="close()">
-    <header><div><p class="kicker">录音准备 · 02</p><h2 id="media-panel-title">分面与选择磁带</h2><p>{{ draft.title }}</p></div><button :disabled="busy || !!pending" @click="close()">关闭</button></header>
+  <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="media-panel" :class="{ 'is-inline': inline }" aria-labelledby="media-panel-title" @cancel.self.prevent="close()" @keydown.esc="inlineEscape">
+    <header><div><p class="kicker">录音准备 · 02</p><h2 id="media-panel-title">分面与选择磁带</h2><p>{{ draft.title }}</p></div><button ref="closeButton" type="button" :disabled="closeBlocked" @click="close()">关闭</button></header>
+    <p v-if="closeBlocked" role="status" class="warning">{{ busy ? '正在确认本次操作，回执到达后即可返回。' : '上一次操作的回执尚未确认，请重试以恢复退出。' }} <button v-if="!busy" type="button" @click="retry">重试并核对回执</button></p>
     <p class="intro">先按曲长规划，再从现有库存中选择。浏览不占库存，明确预留才分配一盘；此处不冻结母版，也不操作录音设备。</p>
     <div v-if="initialPhysicalId" class="physical-intent" role="status"><strong>本次想用的单盘 {{ initialPhysicalId }}</strong><p>{{ initialCopy ? `实时状态：${initialCopy.available && ['blank', 'erased'].includes(initialCopy.usage) ? '可参与候选核对' : '目前不可用于新预留'} · 副本修订 ${initialCopy.revision}` : '正在核对永久 ID 与当前副本状态；旧页面的修订不作为预留依据。' }}</p><p v-if="plan?.reservation && plan.reservation.physicalId !== initialPhysicalId" class="warning">这份规划已预留 {{ plan.reservation.physicalId }}；不会自动释放或改用带入的单盘。</p><button type="button" :disabled="blocked || !preview || copyLoading" @click="initialPhysicalApplied = false; resolveInitialPhysical()">重新核对这盘</button></div>
-    <label v-if="plans.length">已存规划<select :value="planId" :disabled="blocked" @change="requestSelectPlan(($event.target as HTMLSelectElement).value)"><option value="">未选已存规划；清空选择会计算单盘新规划</option><option v-for="item in plans" :key="item.id" :value="item.id">{{ item.spec.distribution ? `组 ${item.spec.distribution.groupId.slice(0, 8)} · 第 ${item.spec.distribution.segmentIndex + 1} 盘` : '单盘' }} · {{ item.id.slice(0, 8) }} · {{ item.reservation?.physicalId ?? '未预留' }}</option></select></label>
+    <label v-if="plans.length">已存规划<select :value="planId" :disabled="blocked" @change="choosePlan"><option value="">未选已存规划；清空选择会计算单盘新规划</option><option v-for="item in plans" :key="item.id" :value="item.id">{{ item.spec.distribution ? `组 ${item.spec.distribution.groupId.slice(0, 8)} · 第 ${item.spec.distribution.segmentIndex + 1} 盘` : '单盘' }} · {{ item.id.slice(0, 8) }} · {{ item.reservation?.physicalId ?? '未预留' }}</option></select></label>
     <button v-if="plan" type="button" :disabled="blocked" @click="requestSelectPlan(plan.id)">将这份已存规划明确设为当前盘</button>
-    <div v-if="selectionPrompt !== null" class="confirmation" role="alert"><p>当前设置尚未保存。切换只放弃页面草稿，不修改或释放原规划。</p><button type="button" :disabled="blocked" @click="confirmSelection">放弃未保存设置并切换</button><button type="button" :disabled="blocked" @click="selectionPrompt = null">继续编辑</button></div>
+    <RecordingDiscardDialog v-if="selectionPrompt !== null" title="切换正在编辑的规划？" description="切换会放弃本页未保存的设置，原规划和预留都会保留。" discard-label="放弃未保存设置并切换" @keep="selectionPrompt = null" @discard="confirmSelection" />
     <section aria-labelledby="media-distribution-title"><h3 id="media-distribution-title">分盘组</h3>
       <p class="muted">完整母版保持 {{ draft.tracks.length }} 首与原曲序；每盘单独规划、选带和保存。切换盘不自动保存、预留、释放或开始录音。</p>
       <button v-if="!spec.distribution && draft.tracks.length > 1" type="button" :disabled="blocked" @click="beginDistribution">新建多盘分配</button>
       <div v-if="spec.distribution"><p class="muted">组 {{ spec.distribution.groupId.slice(0, 8) }} · 当前第 {{ spec.distribution.segmentIndex + 1 }} / {{ spec.distribution.segmentSpecs.length }} 盘 · 本盘 {{ currentTracks.length }} 首。{{ groupLocked ? '此组已有已存规划：分盘边界与全局过渡规则已锁定。' : '尚未保存分盘组，可调整边界。' }}</p>
         <ol class="disk-list"><li v-for="(segment, index) in spec.distribution.segmentSpecs" :key="index"><strong>第 {{ index + 1 }} 盘 · {{ segment.trackIds.length }} 首</strong><small>{{ segment.trackIds.map(trackTitle).join(' → ') }}</small><span v-if="index === spec.distribution.segmentIndex" class="fit">当前编辑盘</span><div class="disk-actions"><button v-for="item in groupPlans.filter(value => value.spec.distribution?.segmentIndex === index)" :key="item.id" type="button" :disabled="blocked" @click="requestSelectPlan(item.id)">明确选择已存 {{ item.id.slice(0, 8) }}{{ item.reservation ? ` · ${item.reservation.physicalId}` : '' }}</button><button type="button" :disabled="blocked" @click="requestNewSegment(index)">拟新规划</button></div></li></ol>
-        <div v-if="segmentPrompt !== null" class="confirmation" role="alert"><p>当前盘设置尚未保存。切到另一盘只保留组边界，当前盘个别设置将放弃；已存规划不变。</p><button type="button" :disabled="blocked" @click="prepareNewSegment(segmentPrompt!); segmentPrompt = null">放弃当前盘未保存设置</button><button type="button" :disabled="blocked" @click="segmentPrompt = null">继续编辑</button></div>
+        <RecordingDiscardDialog v-if="segmentPrompt !== null" title="切换正在编辑的磁带？" description="将保留分盘边界，放弃这盘磁带未保存的个别设置。已保存的规划会保留。" discard-label="放弃当前盘未保存设置" @keep="segmentPrompt = null" @discard="prepareNewSegment(segmentPrompt!); segmentPrompt = null" />
         <div v-if="!groupLocked" class="boundary-list" aria-label="分盘边界"><label v-for="(track, index) in draft.tracks.slice(0, -1)" :key="track.id" class="check"><input type="checkbox" :checked="boundaries.includes(index + 1)" :disabled="blocked || !!spec.rules.find(rule => rule.trackId === track.id)?.keepWithNext || boundaries.includes(index + 1) && boundaries.length === 1" @change="toggleBoundary(index + 1)">在第 {{ index + 1 }} 首《{{ track.metadata.title }}》之后分盘</label></div>
         <div class="actions"><button type="button" :disabled="blocked" @click="beginDistribution">重新分盘为新组和新规划</button><button type="button" :disabled="blocked" @click="resetToSinglePlan">放弃当前编辑，改为单盘新规划</button></div>
       </div>
@@ -324,7 +350,7 @@ onBeforeUnmount(() => { alive = false; ++generation; ++copyGeneration; if (!prop
         <button type="button" :disabled="blocked || !canReserve || selected.status !== 'recommended' || selected.reservableCount < 1" @click="selectedCopy = undefined; confirmed = false">改为自动分配可用库存</button>
         <label class="check"><input v-model="confirmed" type="checkbox" :disabled="blocked || !canReserve || selected.status !== 'recommended' || !!selectedCopy && !canReserveCopy">我确认{{ selectedCopy ? `预留指定的 ${selectedCopy.physicalId}` : '自动分配并预留一盘可用库存' }}，暂不开始录音</label><div class="actions"><button class="primary" :disabled="blocked || !confirmed || !canReserve || selected.status !== 'recommended' || !!selectedCopy && !canReserveCopy" @click="reserve">{{ selectedCopy ? '确认预留这盘' : '确认自动分配预留' }}</button><button :disabled="blocked" @click="selected = undefined; selectedCopy = undefined; confirmed = false">取消选择</button></div></div>
     </section>
-    <div v-if="discarding" class="confirmation" role="alert"><p>当前分面设置尚未保存。离开只放弃页面草稿，不删除已存规划或预留。</p><button type="button" @click="close(true)">放弃未保存分面并返回工作台</button><button type="button" @click="discarding = false">继续编辑</button></div>
+    <RecordingDiscardDialog v-if="discarding" title="放弃未保存的分面设置？" description="返回工作台会放弃这次在选带页修改的设置。已经保存的规划和磁带预留都会保留。" discard-label="放弃未保存分面并返回工作台" @keep="discarding = false" @discard="close(true)" />
     <p v-if="loading" role="status">正在核对分面和库存…</p><p v-if="notice" class="fit" role="status">{{ notice }}</p><p v-if="error" class="warning" role="alert">{{ error }} <button v-if="pending" :disabled="busy" @click="retry">重试原操作</button><button v-else :disabled="blocked" @click="plan ? calculate() : load()">重试读取</button></p>
     <footer>未保存的设置离开后放弃，已保存规划与预留保留。估算和预留都不等于版本冻结或输出许可；帧级编译在执行准备中处理，正式输出取决于当前真实准入检查。</footer>
   </component>

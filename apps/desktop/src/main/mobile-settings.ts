@@ -24,7 +24,7 @@ import { createMobilePairingBootstrapHttp } from './mobile-pairing-bootstrap-htt
 import { createMobileConnectionHttpBackend } from './mobile-connection-http.js';
 import { createMobileAuxiliaryListener } from './mobile-auxiliary-listener.js';
 import type { createMobileBonjourPublisher } from './mobile-bonjour.js';
-import type { MobileCollectionReadPort } from './mobile-collection-backend.js';
+import type { MobileCollectionPort } from './mobile-collection-backend.js';
 import type { MobileRoonRemotePort } from './mobile-roon-remote-backend.js';
 
 type PairingBootstrap = ReturnType<typeof createMobilePairingBootstrap>;
@@ -51,7 +51,7 @@ export function createMobileConnectionSettings(options: {
   artistCatalog?: ReturnType<typeof createArtistCatalogService>;
   currentDataset(): Promise<string>;
   requestOwner(request: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult>;
-  collectionPort?: MobileCollectionReadPort;
+  collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
   isCoreReady(): boolean;

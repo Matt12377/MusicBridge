@@ -162,6 +162,33 @@ test('入口拒绝符号链接 ZIP 与符号链接档案根，不跟随它们写
   assert.deepEqual(await readdir(actual), []);
 });
 
+test('校验呈现真实字节和解包条目，可在预览取消并清理 staging；已缓存档案仍可使用', async t => {
+  const f = await fixture(t);
+  for (const stage of ['copying', 'extracting', 'indexing']) {
+    const controller = new AbortController();
+    await assert.rejects(prepareCassetteArchive({ ...f, signal: controller.signal, onProgress(progress) {
+      if (progress.stage === stage) controller.abort();
+    } }), error('CANCELLED'));
+    assert.deepEqual(await readdir(f.archiveRoot), []);
+  }
+  const stages = new Set<string>();
+  let copied = 0, entries = 0;
+  const first = await prepareCassetteArchive({ ...f, onProgress(progress) {
+    stages.add(progress.stage);
+    if (progress.stage === 'copying') { assert.equal(progress.total, f.bytes.length); assert.ok(progress.completed >= copied); copied = progress.completed; }
+    if (progress.stage === 'extracting') { assert.ok(progress.completed >= entries); entries = progress.completed; }
+  } });
+  assert.equal(copied, f.bytes.length);
+  assert.ok(entries > 0);
+  assert.deepEqual([...stages], ['copying', 'extracting', 'indexing', 'verifying']);
+  const interrupted = new AbortController();
+  await assert.rejects(prepareCassetteArchive({ ...f, signal: interrupted.signal, onProgress(progress) {
+    if (progress.stage === 'verifying') interrupted.abort();
+  } }), error('CANCELLED'));
+  assert.deepEqual(await readdir(f.archiveRoot), [first.summary.sha256]);
+  assert.deepEqual((await loadCassetteArchive(f.archiveRoot, first.summary.sha256)).summary, first.summary);
+});
+
 test('取消与坏 ZIP 不发布半成品，自己的临时目录全部清理', async t => {
   const f = await fixture(t), controller = new AbortController(); controller.abort();
   await assert.rejects(prepareCassetteArchive({ ...f, signal: controller.signal }), error('CANCELLED'));

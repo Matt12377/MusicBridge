@@ -96,3 +96,24 @@ test('只读受信来源逐次核对文件身份、编译期Hash、候选/期限
   assert.equal(await production.verify(null, signal), null);
   assert.equal(observed, 0);
 });
+
+test('独立签发的完整收据绑定原始字节、冻结候选和有效期', async t => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const keys = generateKeyPairSync('ed25519');
+  const signer = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const folder = await mkdtemp(path.join(os.tmpdir(), 'musicbridge-gate-b-signature-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const file = path.join(folder, 'GateBComplete.json'), record = syntheticCompleteRecord(), raw = bytes(record);
+  const request = { file, trustedHashes: [], trustedSigners: [signer], candidate, now: syntheticNow, signal: new AbortController().signal };
+  await writeFile(file, raw);
+  assert.equal(await readTrustedGateBRecord(request), null);
+  await writeFile(file + '.sig', sign(null, raw, keys.privateKey));
+  assert.equal((await readTrustedGateBRecord(request))?.recordSha256, digest(raw));
+  assert.equal(await readTrustedGateBRecord({ ...request, candidate: { ...candidate, tree: '1'.repeat(40) } }), null);
+  assert.equal(await readTrustedGateBRecord({ ...request, now: Date.parse(record.validUntil) }), null);
+  await writeFile(file + '.sig', sign(null, raw, generateKeyPairSync('ed25519').privateKey));
+  assert.equal(await readTrustedGateBRecord(request), null);
+  await writeFile(file + '.sig', sign(null, raw, keys.privateKey));
+  await writeFile(file, Buffer.concat([raw, Buffer.from(' ')]));
+  assert.equal(await readTrustedGateBRecord(request), null);
+});

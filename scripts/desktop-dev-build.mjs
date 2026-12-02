@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { cleanRecordingRevision } from '../apps/desktop/scripts/native-output-device-package.mjs';
 
 const schema = 'musicbridge.desktop-development-build.v2';
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -24,9 +25,12 @@ export function desktopDevBuildInputs(build, env = process.env) {
   const environment = Object.keys(env).filter(key => key.startsWith('VITE_') || key.endsWith('_BUILD')
     || key.startsWith('CARGO_PROFILE_')
     || ['NODE_ENV', 'NODE_OPTIONS', 'ESBUILD_BINARY_PATH', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTUP_TOOLCHAIN', 'CARGO_INCREMENTAL'].includes(key)).sort().map(key => [key, env[key]]);
+  // 有设备助手时，纯文档提交或工作树变脏也会改变主进程内嵌的候选身份。
+  const recordingRevision = build.inputRows.some(row => row.path === 'apps/desktop/native/output-device/darwin-arm64/manifest.json')
+    ? cleanRecordingRevision(build.sourceRoot) : null;
   return {
-    inputHash: build.state.inputHash,
-    backendInputHash: digest(JSON.stringify(build.inputRows.filter(row => !row.path.startsWith('apps/desktop/src/renderer/')))),
+    inputHash: digest(JSON.stringify([build.state.inputHash, recordingRevision])),
+    backendInputHash: digest(JSON.stringify([build.inputRows.filter(row => !row.path.startsWith('apps/desktop/src/renderer/')), recordingRevision])),
     coreInputHash: digest(JSON.stringify(build.inputRows.filter(row => !row.path.startsWith('apps/desktop/src/')))),
     environmentHash: digest(JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch, environment })),
   };

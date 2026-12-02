@@ -6,7 +6,7 @@ import path from 'node:path'
 import type { TestContext } from 'node:test'
 import { recordingRecordFixture } from '../../../packages/bridge-core/test/helpers/recording-record-fixture.js'
 import { createRecordingRecordCoordinator } from '../../../packages/bridge-core/src/recording/record-coordinator.js'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { e2eTemporaryRoot } from './temporary-root.js'
 
 const desktopRoot = path.resolve(import.meta.dirname, '..')
@@ -49,7 +49,7 @@ async function launch(): Promise<void> {
   page.on('pageerror', () => networkEvidence.pageErrors++)
   await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 
 test.beforeEach(async () => {
@@ -113,7 +113,7 @@ test('J13 正式 App 按合成历史档案生成选图、自定义尺寸和逐�
     await page.locator('[data-sidebar-source="recording"]').click()
     await page.getByRole('button', { name: '录音档案', exact: true }).click()
     await page.getByRole('button', { name: `查看录音档案 ${recordingId}`, exact: true }).click()
-    await page.getByRole('button', { name: 'J-Card 与印刷文件', exact: true }).click()
+    await page.getByRole('button', { name: '制作盒卡与 PDF', exact: true }).click()
     const panel = page.getByTestId('recording-print-panel')
     await expect(panel).toBeVisible()
     await panel.getByRole('checkbox', { name: /我确认仅按本次历史事实生成或重试打印请求/u }).check()

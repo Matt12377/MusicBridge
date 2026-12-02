@@ -4,6 +4,7 @@ import type { DraftSourceSnapshot, SourceRoot, SourceAcquisition, SourceFailure,
 const props = defineProps<{ draftId: string; draftRevision: number; trackId: string; title: string; inline?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const api = window.musicBridge, dialog = ref<HTMLDialogElement>()
+const heading = ref<HTMLHeadingElement>()
 const LocalLegacyLinksPanel = defineAsyncComponent(() => import('../legacy/LocalLegacyLinksPanel.vue'))
 const localLinksReady = computed(() => ['readLocalLegacyLinks', 'historyLocalLegacyLinks', 'previewLocalLegacyLink', 'confirmLocalLegacyLink', 'revokeLocalLegacyLink', 'undoLocalLegacyLink'].every(name => typeof (api as unknown as Record<string, unknown>)[name] === 'function'))
 const roots = shallowRef<readonly SourceRoot[]>([]), snapshot = shallowRef<DraftSourceSnapshot>()
@@ -96,13 +97,19 @@ function recheck(): void {
 function revoke(): void { const request = { commandId: crypto.randomUUID(), id: revokeId.value }; mutate(() => api.revokeRecordingSourceRoot(request)); revokeId.value = '' }
 function cancel(id: string): void { const request = { commandId: crypto.randomUUID(), id }; mutate(() => api.cancelRecordingSourceJob(request)) }
 function close(): void { if (!busy.value) { if (!props.inline) dialog.value?.close(); emit('close') } }
-onMounted(async () => { await nextTick(); if (!props.inline) dialog.value?.showModal(); void poll() })
+function handleEscape(event: KeyboardEvent): void {
+  if (props.inline && !event.defaultPrevented && !(event.target as HTMLElement | null)?.closest?.('dialog[open]')) {
+    event.preventDefault()
+    close()
+  }
+}
+onMounted(async () => { await nextTick(); if (!props.inline) dialog.value?.showModal(); heading.value?.focus?.({ preventScroll: true }); void poll() })
 onBeforeUnmount(() => { alive = false; if (timer) clearTimeout(timer); if (!props.inline) dialog.value?.close() })
 </script>
 
 <template>
-  <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="source-panel" :class="{ 'is-inline': inline }" aria-labelledby="source-panel-title" @cancel.prevent="close">
-    <header><div><p class="kicker">只读源验证</p><h2 id="source-panel-title">实际源文件</h2><p>{{ title }}</p></div><button :disabled="busy" @click="close">关闭</button></header>
+  <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="source-panel" :class="{ 'is-inline': inline }" aria-labelledby="source-panel-title" @cancel.prevent="close" @keydown.esc="handleEscape">
+    <header><div><p class="kicker">只读源验证</p><h2 id="source-panel-title" ref="heading" tabindex="-1">实际源文件</h2><p>{{ title }}</p></div><button :disabled="busy" @click="close">关闭</button></header>
     <p class="intro">Roon 信息用于选曲，不代表已取得音频。只读取你明确授权目录中的文件，不改写原件。</p>
     <section aria-labelledby="source-roots-heading"><div class="section-heading"><h3 id="source-roots-heading">源目录</h3><button :disabled="blocked" @click="authorize">授权一个源目录</button></div>
       <p v-if="!roots.length" class="muted">尚未授权任何目录。不会自动扫描音乐库。</p>

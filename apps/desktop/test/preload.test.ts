@@ -464,6 +464,7 @@ test('Preload exposes only sanitized business methods', async () => {
     'adjustSpreadsheetInventory',
     'listSpreadsheetAdjustments',
     'pickCassetteArchive',
+    'controlCassettePreview',
     'importCassetteArchive',
     'getCassetteReferenceDetail',
     'registerReferenceSource',

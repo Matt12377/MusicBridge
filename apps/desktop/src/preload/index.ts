@@ -117,7 +117,7 @@ contextBridge.exposeInMainWorld(
     () => invokePerformance('playback:get-state'),
     (trackId: string, qualityPreference: string, rendererClickAtMs?: number) =>
       invokePerformance('playback:play', trackId, qualityPreference, rendererClickAtMs),
-    () => invokePerformance('playback:pause'),
+    target => target ? invokePerformance('playback:pause', target) : invokePerformance('playback:pause'),
     () => invokePerformance('playback:resume'),
     () => invokePerformance('playback:stop'),
     () => invokePerformance('playback:next'),
@@ -355,7 +355,8 @@ contextBridge.exposeInMainWorld(
     },
     {
       registerReferenceSource: request => outbox.submit('referenceCatalog.registerSource', request),
-      pickCassetteArchive: () => invokePerformance('cassetteCatalog:pick-archive'),
+      pickCassetteArchive: id => invokePerformance('cassetteCatalog:pick-archive', id),
+      controlCassettePreview: request => invokePerformance('cassetteCatalog:control-preview', request),
       importCassetteArchive: request => outbox.submit('referenceCatalog.importArchive', request),
       getCassetteReferenceDetail: request => invokePerformance('cassetteCatalog:detail', request),
       previewReferenceSourceZip: request => invokePerformance('referenceCatalog:previewSourceZip', request),

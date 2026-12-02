@@ -41,7 +41,7 @@ const emit = defineEmits<{
 
 const sourceScroll = ref<HTMLElement | null>(null)
 const collectionExpanded = ref(false)
-const collectionViews = [{ id: 'tapes', label: '收藏音乐库', icon: 'cassette' }, { id: 'music', label: '实体音乐库', icon: 'vinyl' }] as const
+const collectionViews = [{ id: 'tapes', label: '磁带收藏', icon: 'cassette' }, { id: 'music', label: '实体音乐库', icon: 'vinyl' }] as const
 function toggleCollection(): void {
   if (!props.expanded) { emit('toggle'); collectionExpanded.value = true }
   else if (isSourceSelected('collection') && !props.settingsActive) { collectionExpanded.value = !collectionExpanded.value; return }

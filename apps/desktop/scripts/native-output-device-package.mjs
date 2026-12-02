@@ -36,8 +36,8 @@ async function regularBytes(file, limit, executable = false) {
   } finally { await handle.close() }
 }
 
-async function inspectPackage(appDirectory) {
-  const root = bundleRoot(appDirectory), bytes = await regularBytes(path.join(root, 'manifest.json'), 64 * 1024)
+async function inspectPackage(root) {
+  const bytes = await regularBytes(path.join(root, 'manifest.json'), 64 * 1024)
   const manifest = JSON.parse(bytes)
   if (!keys(manifest, ['schemaVersion', 'platform', 'arch', 'protocolVersion', 'backendId', 'backendVersion', 'mode', 'drainAlgorithmId', 'sourceSha256', 'files'])
     || manifest.schemaVersion !== 1 || manifest.platform !== 'darwin' || manifest.arch !== 'arm64'
@@ -51,12 +51,22 @@ async function inspectPackage(appDirectory) {
 }
 
 function git(root, args) {
-  const result = spawnSync('git', args, { cwd: root, encoding: null, maxBuffer: 16 * 1024 * 1024, timeout: 10_000 })
+  const result = spawnSync('git', ['--no-optional-locks', ...args], { cwd: root, encoding: null, maxBuffer: 16 * 1024 * 1024, timeout: 10_000 })
   return result.status === 0 && !result.error ? result.stdout : null
 }
 
+/** 读取真实工作树的当前提交，开发缓存与设备候选共用同一判定。 */
+export function cleanRecordingRevision(root) {
+  const top = git(root, ['rev-parse', '--show-toplevel'])?.toString().trim()
+  if (top !== root) return null
+  const commit = git(root, ['rev-parse', '--verify', 'HEAD'])?.toString().trim()
+  if (!gitHash(commit)) return null
+  const status = git(root, ['status', '--porcelain=v1', '--untracked-files=all'])
+  return status?.length === 0 ? commit : null
+}
+
 /** 只用当前源码真实字节与已提交Git树构造候选；dirty树的普通Replica包仍可使用。 */
-async function candidateFor(appDirectory, identity) {
+async function candidateFor(appDirectory, identity, sourceRoot) {
   try {
     const root = path.resolve(appDirectory, '../..')
     if (path.join(root, 'apps/desktop') !== appDirectory || await realpath(root) !== root) return null
@@ -68,13 +78,23 @@ async function candidateFor(appDirectory, identity) {
     const sourceBytes = await Promise.all(sourceFiles.map(name => readFile(path.join(root, name))))
     const sourceSha256 = digest(sourceFiles.map((name, index) => `${name}\0${digest(sourceBytes[index])}\n`).join(''))
     if (sourceSha256 !== identity.manifest.sourceSha256) return null
-    const top = git(root, ['rev-parse', '--show-toplevel'])?.toString().trim()
-    const status = git(root, ['status', '--porcelain=v1', '--untracked-files=all'])
-    const commit = git(root, ['rev-parse', 'HEAD'])?.toString().trim()
-    const tree = git(root, ['rev-parse', 'HEAD^{tree}'])?.toString().trim()
-    if (top !== root || !status || status.length || !gitHash(commit) || !gitHash(tree)) return null
+    // 源目录只是定位提示；候选的提交、树和字节均须独立查证。
+    const origin = sourceRoot ?? root
+    if (!path.isAbsolute(origin) || await realpath(origin) !== origin) return null
+    const commit = cleanRecordingRevision(origin)
+    if (!commit) return null
+    if (root !== origin) {
+      const gitDirectory = git(origin, ['rev-parse', '--absolute-git-dir'])?.toString().trim()
+      if (!gitDirectory) return null
+      const mirror = ['--git-dir', gitDirectory, '--work-tree', root]
+      const tracked = git(root, [...mirror, 'diff', '--no-ext-diff', '--no-textconv', '--quiet', commit, '--'])
+      const others = git(root, [...mirror, 'ls-files', '--others', '--exclude-standard', '-z'])
+      if (!tracked || others?.length !== 0) return null
+    }
+    const tree = git(origin, ['rev-parse', commit + '^{tree}'])?.toString().trim()
+    if (!gitHash(tree)) return null
     for (let index = 0; index < sourceFiles.length; index++) {
-      const committed = git(root, ['show', `HEAD:${sourceFiles[index]}`])
+      const committed = git(origin, ['show', commit + ':' + sourceFiles[index]])
       if (!committed || !committed.equals(sourceBytes[index])) return null
     }
     return { commit, tree, sourceSha256, manifestSha256: identity.manifestSha256,
@@ -83,19 +103,24 @@ async function candidateFor(appDirectory, identity) {
 }
 
 /** 缺包只在构建当刻记录null；候选身份必须来自干净Git树和当前源码。 */
-export async function captureNativeOutputDevice(appDirectory) {
+export async function captureNativeOutputDevice(appDirectory, sourceRoot = process.env.MOUSA_RECORDING_BUILD_SOURCE) {
   try {
-    const identity = await inspectPackage(appDirectory)
+    const identity = await inspectPackage(bundleRoot(appDirectory))
     return { schemaVersion: 1, manifestSha256: identity.manifestSha256,
-      candidate: await candidateFor(appDirectory, identity) }
+      candidate: await candidateFor(appDirectory, identity, sourceRoot) }
   } catch (error) {
     if (error.code === 'ENOENT') return { schemaVersion: 1, manifestSha256: null, candidate: null }
     return invalid()
   }
 }
 
-/** 打包前复核独立v0.2设备包；旧0.1 synthetic-only 包绝不能混用。 */
-export async function verifyNativeOutputDevicePackage(appDirectory) {
+async function optionalReceiptFile(file, limit) {
+  try { await lstat(file) } catch (error) { if (error.code === 'ENOENT') return null; throw error }
+  return regularBytes(file, limit)
+}
+
+/** 核对构建固定的设备助手，打包后再对照实际交付的助手和认证记录。 */
+export async function verifyNativeOutputDevicePackage(appDirectory, packagedResources) {
   try {
     const metadata = JSON.parse(await regularBytes(path.join(appDirectory, 'dist/main/output-device-build.json'), 1024))
     if (!keys(metadata, ['schemaVersion', 'manifestSha256', 'candidate']) || metadata.schemaVersion !== 1
@@ -107,11 +132,28 @@ export async function verifyNativeOutputDevicePackage(appDirectory) {
       try { await lstat(root) } catch (error) { if (error.code === 'ENOENT') return undefined; throw error }
       return invalid()
     }
-    const identity = await inspectPackage(appDirectory)
+    const identity = await inspectPackage(root)
     if (identity.manifestSha256 !== metadata.manifestSha256) return invalid()
     if (metadata.candidate && (metadata.candidate.manifestSha256 !== identity.manifestSha256
       || metadata.candidate.sourceSha256 !== identity.manifest.sourceSha256
       || metadata.candidate.helperSha256 !== identity.manifest.files.helper.sha256)) return invalid()
+    const recordPath = path.join(root, 'GateBComplete.json')
+    const record = await optionalReceiptFile(recordPath, 256 * 1024)
+    const signature = await optionalReceiptFile(recordPath + '.sig', 64)
+    if (record || signature) {
+      if (!metadata.candidate || !record) return invalid()
+      const { readProductionGateBRecord } = await import('../../../packages/bridge-core/dist/recording/gate-b-admission.js')
+      const trusted = await readProductionGateBRecord(recordPath, metadata.candidate, Date.now(), new AbortController().signal)
+      if (!trusted || trusted.recordSha256 !== digest(record)) return invalid()
+    }
+    if (packagedResources) {
+      const actual = await inspectPackage(path.join(packagedResources, 'output-device/darwin-arm64'))
+      if (actual.manifestSha256 !== metadata.manifestSha256) return invalid()
+      for (const [name, expected, limit] of [['GateBComplete.json', record, 256 * 1024], ['GateBComplete.json.sig', signature, 64]]) {
+        const packed = await optionalReceiptFile(path.join(actual.root, name), limit)
+        if (expected ? !packed?.equals(expected) : packed !== null) return invalid()
+      }
+    }
     return root
   } catch { return invalid() }
 }

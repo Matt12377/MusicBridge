@@ -396,7 +396,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           controls.add(controller)
           socketTurn = socketGate.enter(request.socket, controller.signal)
           await withAbort(socketTurn.ready, controller.signal)
-          const body = await readBody(request, headers, controller.signal, 0)
+          const body = await readBody(request, headers, controller.signal, request.method === 'POST' ? MOBILE_JSON_REQUEST_MAX_BYTES : 0)
           bodyConsumed = true
           const reply = await withAbort(options.collection.dispatch({
             method: request.method ?? '',

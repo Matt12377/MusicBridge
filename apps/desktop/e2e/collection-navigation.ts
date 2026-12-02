@@ -5,7 +5,7 @@ export async function openCollectionView(page: Page, view: 'tapes' | 'music'): P
   const group = page.getByRole('group', { name: '实物收藏分类', exact: true })
   if (!await group.isVisible()) await page.locator('[data-sidebar-source="collection"]').click()
   await expect(group).toBeVisible()
-  const label = view === 'tapes' ? '收藏音乐库' : '实体音乐库'
+  const label = view === 'tapes' ? '磁带收藏' : '实体音乐库'
   const button = group.getByRole('button', { name: label, exact: true })
   await button.click()
   await expect(button).toHaveAttribute('aria-current', 'page')

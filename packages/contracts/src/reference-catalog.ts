@@ -1,5 +1,11 @@
 import { isCollectionId, isCollectionPhotoImage, type CollectionPhotoImage } from './collection.js';
 
+/** ZIP 选择后的只读工作量。数量分别是已复制字节和已解包条目。 */
+export type CassetteArchiveReadProgress =
+  | { stage: 'copying'; completed: number; total: number }
+  | { stage: 'extracting'; completed: number }
+  | { stage: 'indexing' | 'verifying' };
+
 export const MAX_REFERENCE_SOURCE_PACK_BYTES = 1_048_576;
 /** C11 只接受一个根目录 JSON 的有界容器；原 ZIP 仅在预览/确认时短暂校验，不长期归档。 */
 export const MAX_REFERENCE_SOURCE_ZIP_BYTES = 4 * 1024 * 1024;

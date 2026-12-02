@@ -89,7 +89,7 @@ if (process.argv.includes('--mb-private-owner-load-trace')) mobilePreparationPro
 import { assertPackagedRouteDiagnosticEnvironment, createPackagedRouteMainProbe } from './packaged-route-main-probe.js'
 import { assertPackagedRendererDiagnosticEnvironment, createPackagedRendererMainProbe } from './packaged-renderer-main-probe.js'
 import { observePackagedRendererIpc } from './packaged-renderer-ipc-observer.js'
-import { isVolumeRequest } from '@music-bridge/contracts'
+import { isRecordingPlaybackTarget, isVolumeRequest } from '@music-bridge/contracts'
 import { normalizeRoonDisplayUrl } from '@music-bridge/contracts'
 import { RoonDisplayConnection } from './roon-display-connection.js'
 import { installRecordingPrintHandlers } from './recording-print-ipc.js'
@@ -170,6 +170,7 @@ import {
   validateIpcEvent,
   isCollectionId,
   isCollectionReceiveRequest,
+  isMusicMutationResult,
   isCollectionMaterializeRequest,
   isCollectionUpdateCopyRequest,
   isCollectionPolicyRequest,
@@ -2360,8 +2361,11 @@ function registerIpcHandlers(
       })
     })
   })
-  registerPerformanceHandler('playback:pause', (event) =>
-    invokeCore(event, () => supervisor.request('playback.pause', {})),
+  registerPerformanceHandler('playback:pause', (event, target?: unknown) =>
+    invokeCore(event, () => {
+      if (target !== undefined && !isRecordingPlaybackTarget(target)) return publicIpcFailure('INVALID_IPC_REQUEST', '录带输出身份无效')
+      return supervisor.request('playback.pause', target ? { target } : {})
+    }),
   )
   registerPerformanceHandler('playback:resume', (event) =>
     invokeCore(event, () => supervisor.request('playback.resume', {})),
@@ -3103,6 +3107,12 @@ async function bootstrap(): Promise<void> {
     currentDataset: async () => (await supervisor.request('commandOutbox.context', {})).datasetId,
     requestOwner: request => supervisor.requestMobileMain(request), isCoreReady: () => supervisor.status === 'ready' && !quitAfterCoreShutdown,
     collectionPort: {
+      async importPhoto(datasetId, request) {
+        if (!commandOutbox) throw new Error('实体音乐库尚未就绪');
+        const receipt = await commandOutbox.submit({ command: 'physicalMusic.saveRelease', datasetId, payload: request }, { retryConfirmed: true })
+        if (!isMusicMutationResult(receipt.result)) throw new Error('实体音乐入库回执无效')
+        return receipt.result
+      },
       listTapes: (page, filter) => supervisor.request('collection.list', { page, ...(filter ? { filter } : {}) }),
       listPhysicalMusic: (page, filter) => supervisor.request('physicalMusic.list', { page, ...(filter ? { filter } : {}) }),
       listWants: (page) => supervisor.request('collectionProgress.wants', { page, active: true }),

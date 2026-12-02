@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { randomUUID } from 'node:crypto'
 import { createCassetteCatalogService, installCassetteCatalogHandlers } from '../src/main/cassette-catalog-service.js'
 import { cassetteAssetUrl } from '../src/shared/cassette-catalog.js'
 
@@ -9,12 +10,14 @@ test('完整档案选择与资料详情先核可信发送者，不接受Renderer
   installCassetteCatalogHandlers<{ trusted: boolean }>({
     handle: (channel, handler) => handlers.set(channel, handler),
     requireTrusted: event => { if (!event.trusted) throw new Error('非可信窗口') },
-    service: { pick: async () => { picks++; return null }, detail: async () => { details++; throw new Error('/private/secret') },
+    service: { controlPreview: () => null, pick: async () => { picks++; return null }, detail: async () => { details++; throw new Error('/private/secret') },
       image: async () => new Response(null) },
   })
   await assert.rejects(async () => handlers.get('cassetteCatalog:pick-archive')!({ trusted: false }), /非可信窗口/u)
   await assert.rejects(async () => handlers.get('cassetteCatalog:detail')!({ trusted: false }, {}), /非可信窗口/u)
   await assert.rejects(async () => handlers.get('cassetteCatalog:pick-archive')!({ trusted: true }, { path: '/private/secret' }), /请求无效/u)
+  assert.throws(() => handlers.get('cassetteCatalog:control-preview')!({ trusted: false }, { id: randomUUID(), action: 'status' }), /非可信窗口/u)
+  assert.throws(() => handlers.get('cassetteCatalog:control-preview')!({ trusted: true }, { id: '../原档', action: 'cancel' }), /无效/u)
   assert.equal(picks, 0)
   assert.equal(details, 0)
   assert.equal(await handlers.get('cassetteCatalog:pick-archive')!({ trusted: true }), null)
@@ -54,4 +57,21 @@ test('取消完整档案选择不会读取Core或创建目录', async () => {
   assert.equal(await service.pick(), null)
   assert.equal(requests, 0)
   assert.equal(roots, 0)
+})
+
+
+test('预览取消只作用于当前选择，过期的状态查询和取消都不影响下次选择', async () => {
+  let chose!: (file: string) => void
+  const service = createCassetteCatalogService({
+    dataDirectory: () => undefined, chooseArchive: () => new Promise(resolve => { chose = resolve }),
+    request: async () => { throw new Error('取消的操作不读取资料库') },
+  })
+  const id = randomUUID()
+  const pending = service.pick(id)
+  assert.deepEqual(service.controlPreview({ id, action: 'status' }), { stage: 'choosing' })
+  assert.equal(service.controlPreview({ id: randomUUID(), action: 'cancel' }), null)
+  assert.deepEqual(service.controlPreview({ id, action: 'cancel' }), { stage: 'cancelling' })
+  chose('合成文件')
+  assert.equal(await pending, null)
+  assert.equal(service.controlPreview({ id, action: 'status' }), null)
 })

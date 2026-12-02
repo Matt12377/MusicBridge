@@ -330,7 +330,7 @@ test('主建议的保存和分面按钮实际可点击；子页顶栏与侧栏�
   await view.click('估算并保存分面')
   assert.equal(view.setup.page, 'media')
   assert.equal(view.button('我的制作').props.disabled, true)
-  assert.equal(view.button('制作工作台').props.disabled, true)
+  assert.ok(!view.button('制作工作台').props.disabled, '选带页允许通过工作台入口请求受保护的返回')
   assert.equal(view.button('录音档案').props.disabled, true)
   await view.navigate('collection')
   assert.equal(view.all().some(item => item.props['data-component'] === 'RecordingView'), true, '侧栏不得卸载未保存的分面步骤')
@@ -396,7 +396,7 @@ test('MBR-002：真实工作台未知保存重读保留原命令，离页锁与�
   await view.invoke('open', firstId); await view.tick()
   assert.equal(view.setup.workspaceUnsaved, true); assert.equal((view.exposed.canLeave as () => boolean)(), false)
   const original = puts[0]
-  await view.click('重新读取工作库（保留未决回执）')
+  await view.click('重新读取制作')
   assert.equal(view.setup.workspaceUnsaved, true); assert.equal((view.exposed.canLeave as () => boolean)(), false)
   assert.equal(view.button('我的制作').props.disabled, true)
   assert.equal(puts.length, 1, '重读不能自动重放原保存或产生新写命令')

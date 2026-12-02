@@ -39,3 +39,12 @@ export async function waitForMainWindow<Page extends WindowPage>(application: Wi
     next = await following
   }
 }
+
+/** 新窗口先于 Core 就绪，只有启动阶段的 NOT_READY 可以等待重试。 */
+export async function waitForCoreReady(page: import('@playwright/test').Page): Promise<void> {
+  const { expect } = await import('@playwright/test')
+  await expect.poll(async () => {
+    try { return (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime }
+    catch (error) { if (error instanceof Error && error.message.includes('[NOT_READY]')) return 'starting'; throw error }
+  }, { timeout: 30_000 }).toBe('ready')
+}

@@ -15,7 +15,7 @@ import type { MobileContentCoreRequest, MobileContentCoreResponse } from '../../
 import { createMainMobileContentPort, type MobileContentCancelRecheck } from './mobile-content-port.js';
 import { createMobileContentBackend } from './mobile-content-backend.js';
 import { createMobilePlaylistManageBackend, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
-import { createMobileCollectionBackend, type MobileCollectionBackend, type MobileCollectionReadPort } from './mobile-collection-backend.js';
+import { createMobileCollectionBackend, type MobileCollectionBackend, type MobileCollectionPort } from './mobile-collection-backend.js';
 import { createMobileRoonRemoteBackend, type MobileRoonRemoteBackend, type MobileRoonRemotePort } from './mobile-roon-remote-backend.js';
 
 export type Mobile003Operation = 'getUIContentCapabilities';
@@ -36,7 +36,7 @@ export function createMobileBackend(options: {
   enableContent?: boolean;
   privateProviderDiagnostics?: boolean;
   privateCloseDiagnostics?: boolean;
-  collectionPort?: MobileCollectionReadPort;
+  collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
 }) {
@@ -126,7 +126,7 @@ export function createMobileBackend(options: {
   }) : undefined;
   const collectionBackend: MobileCollectionBackend | undefined = options.collectionPort ? createMobileCollectionBackend({
     auth: rawAuth,
-    port: options.collectionPort,
+    port: options.collectionPort, datasetId: options.datasetId,
     assertCurrent: current,
   }) : undefined;
   const roonRemoteBackend: MobileRoonRemoteBackend | undefined = options.roonRemotePort ? createMobileRoonRemoteBackend({

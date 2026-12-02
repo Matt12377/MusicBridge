@@ -68,19 +68,19 @@ onBeforeUnmount(() => { disposed = true; controller.dispose() })
 </script>
 <template>
   <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="records" :class="{ 'is-inline': inline }" aria-label="录音档案" data-testid="recording-records-panel" @cancel.prevent="close" @close="close">
-    <header class="heading"><div><p class="muted">记录与实体认知</p><h2 ref="heading" tabindex="-1">录音档案</h2></div><button type="button" :disabled="state.sending || !!state.pending" @click="close">关闭录音档案</button></header>
+    <header class="heading"><div><h2 ref="heading" tabindex="-1">录音档案</h2></div><button type="button" :disabled="state.sending || !!state.pending" @click="close">关闭录音档案</button></header>
     <p v-if="navigationError" role="alert">{{ navigationError }}</p>
-    <p class="notice">历史完成记录与实体当前内容分开保存。本页不播放、不认证 Gate B、不生成演示档案；重录也不增加实物数量。</p>
+    <p class="notice">按标题、曲目或磁带编号找回一次录音。打开档案可以查看分面、回听和制作盒卡。</p>
     <form @submit.prevent="search">
       <label>搜索录音档案<input v-model="filter.query" maxlength="240" placeholder="编号、母版、曲目、艺术家…"></label>
       <details><summary>更多档案筛选</summary><div class="fields"><label>艺术家<input v-model="filter.artist" maxlength="240"></label><label>曲目<input v-model="filter.track" maxlength="240"></label><label>母版<input v-model="filter.master" maxlength="240"></label><label>介质品牌<input v-model="filter.mediaBrand" maxlength="240"></label><label>介质系列<input v-model="filter.mediaSeries" maxlength="240"></label><label>设备参数<input v-model="filter.equipment" maxlength="240"></label><label>完成日期起（UTC）<input v-model="filter.completedFrom" type="date"></label><label>完成日期止（UTC）<input v-model="filter.completedTo" type="date"></label></div></details>
       <button type="submit" :disabled="state.listPhase === 'loading'">搜索录音档案</button>
     </form>
-    <section aria-label="按实体编号查看"><h3>没有完成档案，也能查看实体历史</h3><form class="fields" @submit.prevent="historyLookup"><label>编号介质<select v-model="medium"><option value="">纯数字编号请先选择</option><option value="C">卡带</option><option value="D">DAT</option></select></label><label>实体编号<input v-model="physical" maxlength="16" placeholder="427 / C-0427 / MB-C-00427"></label><button type="submit">查看实体历史</button></form><p v-if="physicalError" role="alert">{{ physicalError }}</p></section>
+    <section aria-label="按实体编号查看"><h3>按磁带编号查历史</h3><form class="fields" @submit.prevent="historyLookup"><label>编号介质<select v-model="medium"><option value="">纯数字编号请先选择</option><option value="C">卡带</option><option value="D">DAT</option></select></label><label>实体编号<input v-model="physical" maxlength="16" placeholder="427 / C-0427 / MB-C-00427"></label><button type="submit">查看实体历史</button></form><p v-if="physicalError" role="alert">{{ physicalError }}</p></section>
     <section aria-label="档案列表" aria-live="polite">
       <p v-if="state.listPhase === 'loading'">正在读取录音档案…</p><p v-if="state.listError" role="alert">{{ state.listError }}</p>
-      <template v-if="state.page"><p v-if="!state.page.total">暂无符合条件的录音档案；这不表示实体不存在。</p><p v-else>共 {{ state.page.total }} 份 · 每页最多 25 份，请明确选择。</p>
-        <ol class="record-list"><li v-for="item in state.page.items" :key="item.id"><h4>{{ item.title }}</h4><p>{{ item.physicalId }} · {{ item.artist || '艺术家未知' }} · {{ item.mediaBrand || '历史品牌未知' }} {{ item.mediaSeries }} · {{ item.completedAt }}</p><button type="button" :aria-label="`查看录音档案 ${item.id}`" :disabled="!!state.detail && !detailCanLeave" @click="act(() => selectRecord(item.id))">查看录音档案 {{ item.id }}</button></li></ol>
+      <template v-if="state.page"><p v-if="!state.page.total">没有找到录音。试试其他关键词，也可以按磁带编号查历史。</p><p v-else>共 {{ state.page.total }} 份 · 每页 25 份</p>
+        <ol class="record-list"><li v-for="item in state.page.items" :key="item.id"><h4>{{ item.title }}</h4><p>{{ item.physicalId }} · {{ item.artist || '艺术家未知' }} · {{ item.mediaBrand || '历史品牌未知' }} {{ item.mediaSeries }} · {{ item.completedAt }}</p><button type="button" :aria-label="`查看录音档案 ${item.id}`" :disabled="!!state.detail && !detailCanLeave" @click="act(() => selectRecord(item.id))">打开档案 →</button></li></ol>
         <nav class="actions" aria-label="录音档案分页"><button type="button" :disabled="state.page.offset === 0 || state.listPhase === 'loading'" @click="act(() => controller.refresh(state.page!.offset - 25))">上一页档案</button><button type="button" :disabled="!state.page.hasMore || state.listPhase === 'loading'" @click="act(() => controller.refresh(state.page!.offset + 25))">下一页档案</button></nav>
       </template>
     </section>

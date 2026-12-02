@@ -25,7 +25,7 @@ class FakeProcess extends EventEmitter {
   readonly pcm = new PassThrough(); readonly stdio = [this.stdin, this.stdout, this.stderr, this.pcm];
   readonly runId: string; private header = Buffer.alloc(0); private sequence = 0;
   private runRequested = false; private framesReceived = 0; private closed = false;
-  constructor(runId: string, private readonly options: { prematureSuccess?: boolean; afterClose?: () => void } = {}) {
+  constructor(runId: string, private readonly options: { prematureSuccess?: boolean; afterClose?: () => void; holdAfterTerminal?: () => void } = {}) {
     super(); this.runId = runId;
     this.stdin.on('data', (chunk: Buffer) => {
       this.header = Buffer.concat([this.header, chunk]);
@@ -56,6 +56,7 @@ class FakeProcess extends EventEmitter {
       this.send(4, 8, 8, 16, { started: true, eof: true });
       this.send(5, 8, 8, 16, { started: true, eof: true, drained: true });
       this.send(6, 8, 8, 16, { started: true, eof: true, drained: true, stop: true, destroy: true });
+      if (this.options.holdAfterTerminal) { this.options.holdAfterTerminal(); return; }
       queueMicrotask(() => { this.closed = true; this.emit('close', 0); this.options.afterClose?.(); });
     });
   }
@@ -143,6 +144,28 @@ test('Runner 只在 helper 终态+child.close+pin复核后发布完成，并从�
   assert.deepEqual(progress, [0, 8, 8, 8, 8]);
   assert.deepEqual(phases, ['eof', 'drain-candidate', 'closed-cleanup', 'closed-complete']);
 });
+
+for (const stopped of [false, true]) {
+  test('终态后子进程卡住须在停止时限内收口，用户停止=' + stopped, async t => {
+    const pin = await makePin(), runId = randomUUID();
+    let terminalSeen!: () => void, finish!: (outcome: string) => void;
+    const terminal = new Promise<void>(resolve => { terminalSeen = resolve; });
+    const outcome = new Promise<string>(resolve => { finish = resolve; });
+    const child = new FakeProcess(runId, { holdAfterTerminal: terminalSeen });
+    const handle = await startDeviceOutputRun(pin, {
+      header: header(runId), reader: reader(), signal: new AbortController().signal, checkOperation() {},
+      callbacks: { onProgress() {}, onSourceEof() {}, onDrainObserved() {}, onCleanup() {},
+        onComplete() { finish('已完成'); }, onFailure(error) { finish(error.code); } },
+    }, { launch: () => child as unknown as ChildProcess, stopTimeoutMs: 25 });
+    // 无论旧实现是否挂起，测试都在独立窗口内结算并回收替身。
+    const guard = setTimeout(() => { finish('未按时关闭'); child.kill(); }, 1000);
+    t.after(() => clearTimeout(guard));
+    await terminal;
+    if (stopped) await handle.stop();
+    assert.equal(await outcome, stopped ? 'CANCELLED' : 'TIMEOUT');
+    await handle.close();
+  });
+}
 
 test('Runner 拒绝 helper 伪终态：Core 供帧未完成时不得发布成功', async () => {
   const pin = await makePin(), runId = randomUUID();

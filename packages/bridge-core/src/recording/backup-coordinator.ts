@@ -3,7 +3,7 @@ import { mkdir, statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { BACKUP_INDEX_ISSUE_DETAIL_LIMIT, BACKUP_INDEX_MISSING_FACTS, isActivateRestoredDataset, type ActivateRestoredDataset, type RestoreActivationView, type AuthorizeBackupRoot, type StartBackupJob, type BackupJobView, type BackupSummary, type BackupJobIssue } from '@music-bridge/contracts';
 import type { CollectionRepository } from '../collection/repository.js';
-import { archiveDigest, previewArchiveRoot } from './archive-files.js';
+import { ArchiveFileError, archiveDigest, previewArchiveRoot } from './archive-files.js';
 import { authorizeSourceDirectory, type RootCapability } from './source-files.js';
 import { BackupError, checkBackupRoot, readBackupText } from './backup-files.js';
 import { createArchiveBackup, verifyArchiveBackup, type ArchiveBackupManifest, type ArchiveContentBinding } from './backup-package.js';
@@ -19,6 +19,15 @@ export function createBackupCoordinator(options: { store: BackupWorkflowStore; r
   let tail = Promise.resolve(), closed = false, closing: Promise<void> | undefined;
   store.recoverInterrupted();
   const conflict = (): never => { throw new BackupWorkflowError('BACKUP_CONFLICT'); };
+  async function validateSelection(directory: string): Promise<void> {
+    try { await previewArchiveRoot(directory, protectedRoots()) }
+    catch (error) {
+      // 目录被拒绝发生在授权回执写入前，可以明确通知用户重新选择。
+      if (error instanceof ArchiveFileError && error.code === 'ARCHIVE_INPUT_INVALID') return conflict()
+      throw error
+    }
+  }
+
   const protectedRoots = (): RootCapability[] => [...options.privateRoot ? [options.privateRoot] : [], ...options.contentBinding?.protectedRoots ?? [], ...options.protectedRoots ?? [], ...repository.sources.roots(), ...repository.preparations.destinations(), ...repository.archive.candidates().map(c => c.parent)];
   function root(id: string): RootCapability { const value = store.root(id); if (!value.view.authorized || !value.capability.authorized) return conflict(); return value.capability; }
   function zipFile(id: string): ArchiveBackupZipFile { const value = store.root(id); if (!value.view.authorized || value.view.kind !== 'backup-source' || value.view.format !== 'zip' || !value.zipFile) return conflict(); return value.zipFile; }
@@ -159,11 +168,11 @@ export function createBackupCoordinator(options: { store: BackupWorkflowStore; r
       if (request.format === 'zip') {
         if (request.kind !== 'backup-source') return conflict();
         const zip = await authorizeArchiveBackupZipFile(request.absolutePath);
-        await previewArchiveRoot(zip.parent.path, protectedRoots());
+        await validateSelection(zip.parent.path);
         return store.authorize({ commandId: request.commandId, kind: request.kind, format: 'zip' }, zip.parent, zip);
       }
       const capability = { ...await authorizeSourceDirectory(request.absolutePath), id: randomUUID() };
-      await previewArchiveRoot(capability.path, protectedRoots());
+      await validateSelection(capability.path);
       return store.authorize({ commandId: request.commandId, kind: request.kind }, capability);
     },
     start(request: StartBackupJob): BackupJobView {

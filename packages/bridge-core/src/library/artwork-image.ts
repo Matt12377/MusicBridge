@@ -175,7 +175,7 @@ function pngGeometry(bytes: Buffer): Geometry {
   return invalid()
 }
 
-function jpegGeometry(bytes: Buffer): Geometry {
+export function jpegGeometry(bytes: Buffer): Geometry {
   if (bytes[0] !== 255 || bytes[1] !== 216) return invalid()
   let offset = 2, parts = 0, scans = 0, metadataBytes = 0, restartInterval = 0
   let size: Geometry | undefined, progressive = false

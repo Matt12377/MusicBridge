@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test'
 import type { BackupJobView, CollectionCounts, CollectionDetail, RecordingReplicaInspection } from '@music-bridge/contracts'
 import { recordingRecordFixture } from '../../../packages/bridge-core/test/helpers/recording-record-fixture.js'
 import { createRecordingRecordCoordinator } from '../../../packages/bridge-core/src/recording/record-coordinator.js'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 
 const desktopRoot = path.resolve(import.meta.dirname, '..')
 const pageRequest = { offset: 0, limit: 25 }
@@ -138,11 +138,11 @@ test('V3同数据集7盘：幂等Completed、Replica历史核验、真实J-Card�
   async function launch() {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !/^(MUSIC_BRIDGE_|NETEASE_|ROON_)/u.test(key))) as Record<string, string>
     // 此链只验合成业务，使用Chromium内存钥匙串；真实系统钥匙串/普通Quit另列R021，不以此PASS替代。
-    app = await electron.launch({ timeout: 150_000, args: testElectronArguments([path.join(desktopRoot, 'dist/main/index.js')], 'mock'), cwd: desktopRoot, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
+    app = await electron.launch({ timeout: 150_000, args: testElectronArguments([path.join(desktopRoot, 'dist/main/index.js')], 'mock'), cwd: desktopRoot, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
     expect(await app.evaluate(({ app, session }) => ({ userData: app.getPath('userData'), sessionData: app.getPath('sessionData'), storage: session.defaultSession.getStoragePath() }))).toEqual({ userData: directory, sessionData: directory, storage: directory })
     page = await waitForMainWindow(app)
     await expect(page.locator('#home-heading')).toBeVisible()
-    await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime, { timeout: 30_000 }).toBe('ready')
+    await waitForCoreReady(page)
   }
   async function chooseDirectory(folder: string, kind: 'backup-destination' | 'restore-destination') {
     // 唯一原生替身只返回本测试创建的目录；不替换任何IPC、Core、备份或渲染处理器。
@@ -330,7 +330,7 @@ test('V3同数据集7盘：幂等Completed、Replica历史核验、真实J-Card�
     await expect(page.locator('[data-testid="dataset-reload-required"]')).toBeVisible({ timeout: 60_000 })
     const activation = (await page.evaluate(() => window.musicBridge.getBackupOverview())).activations.find(item => item.state === 'active')!
     expect(activation).toMatchObject({ state: 'active', restoreJobId: restored.id, previousId: null, contentIncluded: true })
-    await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime, { timeout: 30_000 }).toBe('ready')
+    await waitForCoreReady(page)
     const scopeAfter = (await page.evaluate(() => window.musicBridge.getCommandOutbox())).datasetId
     expect(scopeAfter).not.toBe(scopeBefore)
     // 激活不迁移旧窗口权限；先证实旧上下文被拒绝，再显式加载新工作库上下文。

@@ -80,7 +80,8 @@ try {
     invalidateDesktopDevBuild(build);
     const buildStarted = performance.now();
     const script = { renderer: 'build:dev:renderer', desktop: 'build:dev:desktop', full: 'build:dev' }[plan];
-    await pnpm('--filter', '@music-bridge/desktop', 'run', script);
+    await run('corepack', ['pnpm@10.17.1', '--filter', '@music-bridge/desktop', 'run', script],
+      { env: { ...process.env, MOUSA_RECORDING_BUILD_SOURCE: paths.sourceRoot } });
     finishDesktopDevBuild(build, inputs);
     console.log('开发构建完成：' + ((performance.now() - buildStarted) / 1000).toFixed(2) + ' 秒。');
   }

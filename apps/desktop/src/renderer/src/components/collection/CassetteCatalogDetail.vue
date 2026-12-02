@@ -6,7 +6,7 @@ import CollectionReferenceImage from './CollectionReferenceImage.vue'
 import { hasReferenceImage, type PublishedCassetteReference, type ReferenceCatalogSelection } from './reference-images'
 
 const props = defineProps<{ item: PublishedCassetteReference }>()
-const emit = defineEmits<{ close: []; review: [selection: ReferenceCatalogSelection]; openModel: [modelId: string]; receive: [reference: CanonicalReference] }>()
+const emit = defineEmits<{ bookYear: [item: PublishedCassetteReference, year: string | null]; close: []; review: [selection: ReferenceCatalogSelection]; openModel: [modelId: string]; receive: [reference: CanonicalReference] }>()
 const heading = ref<HTMLHeadingElement>()
 const archiveDetail = shallowRef<CassetteReferenceDetail>()
 const loading = ref(false), error = ref('')
@@ -45,6 +45,7 @@ async function loadDetail(): Promise<void> {
     if (alive && generation === readGeneration) {
       if (detail.referenceId !== current.referenceId) throw new Error('REFERENCE_ID_CHANGED')
       archiveDetail.value = detail
+      emit('bookYear', props.item, detail.bookYearLabel)
     }
   } catch { if (alive && generation === readGeneration) error.value = '完整原书资料暂时无法读取。已发布条目与库存关联保留，请重试。' }
   finally { if (alive && generation === readGeneration) loading.value = false }
@@ -64,7 +65,8 @@ onBeforeUnmount(() => { alive = false; readGeneration++ })
       <dl class="metadata">
         <div><dt>品牌 / 系列</dt><dd>{{ reference.brand }} / {{ reference.series || '系列未提供' }}</dd></div>
         <div><dt>资料版次</dt><dd>{{ reference.edition || '版次未提供' }}</dd></div>
-        <div><dt>原书年代标注</dt><dd>{{ archiveDetail?.bookYearLabel ?? reference.era ?? '未提供' }}</dd></div>
+        <div v-if="reference.archive"><dt>原书年代标注</dt><dd>{{ archiveDetail ? archiveDetail.bookYearLabel ?? '原书年份未标注' : loading ? '正在读取' : '暂未读取' }}</dd></div>
+        <div v-if="reference.era || !reference.archive"><dt>资料年代</dt><dd>{{ reference.era || '未知' }}</dd></div>
         <div><dt>带型 / 时长</dt><dd>{{ reference.iec === 'unknown' ? '带型未知' : reference.iec === 'dat' ? 'DAT' : `IEC ${reference.iec}` }} · {{ reference.lengths.length ? `${reference.lengths.join(' / ')} 分钟` : '时长未知' }}</dd></div>
         <div><dt>原书来源页</dt><dd>{{ reference.pages.join('、') || '页码未提供' }}</dd></div>
         <div><dt>资料来源</dt><dd>{{ archiveDetail?.bookTitle || item.source.title }} · {{ archiveDetail?.sourceVersion || item.source.sourceVersion }}</dd></div>
@@ -76,18 +78,22 @@ onBeforeUnmount(() => { alive = false; readGeneration++ })
     <p v-if="error" class="error" role="alert">{{ error }} <button type="button" @click="loadDetail">重试完整资料</button></p>
     <section v-if="archiveDetail" class="evidence" aria-label="版次与时长依据"><h3>资料依据</h3><p>版次依据：{{ archiveDetail.editionBasis || '未提供' }}</p><p>时长依据：{{ archiveDetail.lengthsEvidence || '未提供' }}</p><p v-if="archiveDetail.missingPrimaryReason">缺主图原因：{{ archiveDetail.missingPrimaryReason }}</p></section>
     <template v-if="archiveDetail">
-      <section v-for="(section, index) in archiveDetail.sections" :key="index" class="transcription"><h3>{{ section.title || '原书资料' }}</h3><p>{{ section.text }}</p></section>
+      <section v-for="(section, index) in archiveDetail.sections.filter(part => !part.technical)" :key="index" class="transcription"><h3>{{ section.title || '原书资料' }}</h3><p>{{ section.text }}</p></section>
       <section v-if="bookAssets.length" aria-label="原书辅助图"><h3>原书辅助图</h3><div class="asset-gallery"><figure v-for="asset in bookAssets" :key="asset.id"><img :src="assetUrl(asset)" :alt="`${reference.brand} ${reference.model} 原书辅助图：${asset.caption}`" loading="lazy"><figcaption>{{ asset.caption || '原书辅助图' }}<small>原书资料 · {{ asset.source || item.source.title }}</small></figcaption></figure></div></section>
       <section aria-label="真实照片参考"><h3>真实照片参考</h3><p>用于核对外观，不代表当前拥有，也不替代我的实物照片。</p><div v-if="photoAssets.length" class="asset-gallery"><figure v-for="asset in photoAssets" :key="asset.id"><img :src="assetUrl(asset)" :alt="`${reference.brand} ${reference.model} 真实照片参考：${asset.caption}`" loading="lazy"><figcaption>{{ asset.caption || '真实照片参考' }}<small>照片来源：{{ asset.source || '来源未提供' }}</small></figcaption></figure></div><p v-else>此条目没有已归档的真实照片参考。</p></section>
       <section v-if="displayAssets.length" aria-label="展示用素材"><h3>展示用素材</h3><p>这些图片用于展示，保留独立来源；原书图仍按原样保留。</p><div class="asset-gallery"><figure v-for="asset in displayAssets" :key="asset.id"><img :src="assetUrl(asset)" :alt="`${reference.brand} ${reference.model} 展示用素材：${asset.caption}`" loading="lazy"><figcaption>{{ asset.caption || '展示用素材' }}<small>展示素材 · {{ asset.source || '来源未提供' }}</small></figcaption></figure></div></section>
       <section v-if="archiveDetail.unknownFields.length" class="evidence" aria-label="保留的未知信息"><h3>仍未知的信息</h3><ul><li v-for="(field, index) in archiveDetail.unknownFields" :key="index">{{ field }}</li></ul></section>
     </template>
     <section v-else-if="!reference.archive && reference.notes" class="transcription"><h3>资料说明</h3><p>{{ reference.notes }}</p></section>
+    <details v-if="archiveDetail?.sections.some(part => part.technical)" class="transcription"><summary>查看原始来源字段</summary>
+      <section v-for="section in archiveDetail.sections.filter(part => part.technical)" :key="section.title"><h3>{{ section.title }}</h3><pre>{{ section.text }}</pre></section>
+    </details>
     <section class="associations" aria-label="已有库存关联"><h3>已有库存关联</h3><p v-if="!linkedModels.length">尚未关联已有库存。可以在参考目录里逐条核对，不会自动创建库存。</p><div v-else class="linked-models"><button v-for="match in linkedModels" :key="`${match.modelId}-${match.status}`" type="button" @click="match.modelId && emit('openModel', match.modelId)">{{ matchLabel(match.status) }} · 查看已有型号</button></div><p v-if="linkedModels.some(match => match.status !== 'confirmed')">候选与待复核关联保留未知状态，不计为明确拥有。</p></section>
   </section>
 </template>
 
 <style scoped>
+.transcription pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .cassette-detail { color: var(--collection-text); font-size: 13px; line-height: 1.75; } header { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 16px; margin: 18px 0 24px; } h2 { margin: 0; font-size: 28px; line-height: 1.4; letter-spacing: -.035em; } h3 { margin: 0 0 12px; font-size: 17px; } p, figcaption { color: var(--collection-muted); } .eyebrow { margin: 0 0 5px; font-size: 12px; }
 button { min-height: 42px; padding: 9px 13px; border: 1px solid var(--collection-line); border-radius: 8px; background: var(--collection-surface); color: var(--collection-text); font: inherit; cursor: pointer; } .back { padding-inline: 0; border: 0; background: transparent; color: var(--collection-accent); }
 .detail-actions { display: flex; gap: 10px; flex-wrap: wrap; } .primary { color: var(--collection-accent); border-color: var(--collection-accent); font-weight: 650; }
@@ -98,4 +104,5 @@ button { min-height: 42px; padding: 9px 13px; border: 1px solid var(--collection
 .asset-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 24px; } .asset-gallery img { display: block; width: 100%; max-height: 440px; object-fit: contain; border-radius: 8px; background: var(--collection-media); } small { display: block; margin-top: 4px; overflow-wrap: anywhere; } .linked-models { display: flex; gap: 10px; flex-wrap: wrap; } .error { border-left: 3px solid var(--collection-accent); padding: 10px 14px; }
 :where(button, h2):focus-visible { outline: 2px solid var(--collection-accent); outline-offset: 3px; } button:active { transform: scale(.98); }
 @container (max-width: 700px) { .overview { grid-template-columns: minmax(0, 1fr); gap: 20px; } h2 { font-size: 25px; } }
+#cassette-detail-title { scroll-margin-block-start: 64px; }
 </style>

@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import path from 'node:path'
-import { isReferenceCatalogKey, type CatalogHistory, type CatalogRevisionPreview } from '@music-bridge/contracts'
+import { isCollectionId, isReferenceCatalogKey, type CatalogHistory, type CatalogRevisionPreview } from '@music-bridge/contracts'
 import {
   prepareCassetteArchive, loadCassetteArchive, getCassetteArchiveRecord, getCassetteArchiveAsset,
   type LoadedCassetteArchive,
 } from '../../../../packages/bridge-core/src/collection/cassette-archive.js'
-import { cassetteAssetUrl, type CassetteArchivePreview, type CassetteReferenceDetail } from '../shared/cassette-catalog.js'
+import { cassetteAssetUrl, type CassetteArchivePreview, type CassetteReferenceDetail, type CassettePreviewProgress, type CassettePreviewControl } from '../shared/cassette-catalog.js'
 import type { CoreSupervisor } from './core-supervisor.js'
 
 type JsonRecord = Record<string, unknown>
@@ -22,8 +22,14 @@ export async function projectCassetteReference(archive: LoadedCassetteArchive, r
   const source = await getCassetteArchiveRecord(archive, referenceId), info = record(source.r3_information)
   const linked = archive.index.references[referenceId]
   if (!linked) return fail()
-  const sections: { title: string; text: string }[] = []
-  const add = (title: string, value: unknown) => { const content = text(value); if (content) sections.push({ title, text: content }) }
+  const sections: Array<CassetteReferenceDetail['sections'][number]> = []
+  const add = (title: string, value: unknown, technical = false) => {
+    const content = text(value)
+    if (content) sections.push({ title, text: content, ...(technical ? { technical: true as const } : {}) })
+  }
+  const prose = (raw: unknown): string => (Array.isArray(raw) ? raw : [raw])
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0).join('\n')
+  const labels: Record<string, string> = { materials: '磁性材料', construction: '带壳与结构', features: '特性', intended_use: '用途', edition_changes: '版次变化', other_specs: '其他规格' }
   add('资料摘要', info.summary_zh)
   if (Array.isArray(info.source_transcriptions)) for (const raw of info.source_transcriptions) {
     const panel = record(raw)
@@ -33,18 +39,23 @@ export async function projectCassetteReference(archive: LoadedCassetteArchive, r
   }
   if (info.body_coverage_category === 'source_has_no_product_body') add('资料覆盖说明', '来源未提供该型号的独立产品正文；原始区域与来源信息已保留。')
   else if (info.body_coverage_category === 'shared_context_only') add('资料覆盖说明', '此条目仅关联共享背景正文，来源未提供独立产品正文。')
-  add('共享背景资料', info.shared_context_summaries_zh)
-  add('历史背景与出处', info.history_context_claims)
-  add('r3 资料纠正', info.availability_correction)
-  add('字段值与来源依据', info.fields)
-  add('型号字段依据', source.field_basis)
+  if (Array.isArray(info.shared_context_summaries_zh)) {
+    add('共享背景资料', prose(info.shared_context_summaries_zh.map(item => record(item).summary_zh)))
+  }
+  for (const [key, label] of Object.entries(labels)) {
+    add(label, prose(record(record(info.fields)[key]).value))
+  }
+  add('历史背景与出处', info.history_context_claims, true)
+  add('r3 资料纠正', info.availability_correction, true)
+  add('字段值与来源依据', info.fields, true)
+  add('型号字段依据', source.field_basis, true)
   add('原书文字证据', Array.isArray(source.source_records) ? source.source_records.map(raw => {
     const item = record(raw), original = record(item.raw_source_record)
     return { source_record_id: item.source_record_id, source_page_id: original.source_page_id,
       printed_page_label: original.printed_page_label, evidence: original.evidence, notes: original.notes }
-  }) : undefined)
-  add('来源备注', source.notes)
-  add('阅读范围与限制', { reading_status: info.reading_status, body_coverage_category: info.body_coverage_category, production_year_claim_policy: info.production_year_claim_policy })
+  }) : undefined, true)
+  add('来源备注', prose(source.notes))
+  add('阅读范围与限制', { reading_status: info.reading_status, body_coverage_category: info.body_coverage_category, production_year_claim_policy: info.production_year_claim_policy }, true)
   const assetIds = [...new Set([
     ...linked.assetIds.map(id => Object.hasOwn(archive.index.assets, `${id}:original`) ? `${id}:original` : id),
     ...linked.realPhotoIds, ...linked.opaqueDisplayIds,
@@ -80,7 +91,7 @@ export function createCassetteCatalogService(options: {
   chooseArchive: () => Promise<string | null>
   request: CoreSupervisor['request']
 }) {
-  let selecting = false
+  let active: { id?: string; controller: AbortController; progress: CassettePreviewProgress } | undefined
   const root = () => { const directory = options.dataDirectory(); if (!directory || !path.isAbsolute(directory)) return fail(); return path.join(directory, 'reference-archives') }
   const archives = new Map<string, { seal: string; archive: Promise<LoadedCassetteArchive> }>()
   async function archiveFor(sha256: string): Promise<LoadedCassetteArchive> {
@@ -95,21 +106,38 @@ export function createCassetteCatalogService(options: {
     try { return await archive } catch (error) { archives.delete(key); throw error }
   }
   return {
-    async pick(): Promise<CassetteArchivePreview | null> {
-      if (selecting) throw new Error('磁带资料档案正在校验，请等本次预览完成。')
-      selecting = true
+    controlPreview(request: CassettePreviewControl): CassettePreviewProgress | null {
+      if (!active || request.id !== active.id) return null
+      if (request.action === 'cancel') {
+        active.controller.abort()
+        active.progress = { stage: 'cancelling' }
+      }
+      return active.progress
+    },
+    async pick(id?: string): Promise<CassetteArchivePreview | null> {
+      if (active) throw new Error('磁带资料档案正在校验，请等本次预览完成。')
+      const controller = new AbortController()
+      const job = active = { ...(id ? { id } : {}), controller, progress: { stage: 'choosing' } as CassettePreviewProgress }
       try {
         const selected = await options.chooseArchive()
-        if (!selected) return null
+        if (!selected || controller.signal.aborted) return null
         const context = await options.request('commandOutbox.context', {})
-        const archive = await prepareCassetteArchive({ archivePath: selected, archiveRoot: root() })
+        const archive = await prepareCassetteArchive({ archivePath: selected, archiveRoot: root(), signal: controller.signal,
+          onProgress(progress) { if (!controller.signal.aborted) job.progress = progress } })
+        if (controller.signal.aborted) return null
+        job.progress = { stage: 'baseline' }
         const history: CatalogHistory = await options.request('referenceCatalog.history', { bookId: archive.summary.bookId, offset: 0, limit: 25 })
+        if (controller.signal.aborted) return null
         const preview: CatalogRevisionPreview = await options.request('referenceCatalog.previewArchive', {
           archiveSha256: archive.summary.sha256, expectedDatasetId: context.datasetId, expectedCurrentRevisionId: history.currentRevisionId,
         })
+        if (controller.signal.aborted) return null
         return { summary: archive.summary, datasetId: context.datasetId, expectedCurrentRevisionId: preview.expectedCurrentRevisionId,
           baselineFingerprint: preview.baselineFingerprint, delta: preview.delta }
-      } finally { selecting = false }
+      } catch (error) {
+        if (controller.signal.aborted) return null
+        throw error
+      } finally { active = undefined }
     },
     async detail(value: unknown): Promise<CassetteReferenceDetail> {
       const request = record(value)
@@ -148,11 +176,17 @@ export function installCassetteCatalogHandlers<E>(options: {
 }): void {
   options.handle('cassetteCatalog:pick-archive', async (event, value) => {
     options.requireTrusted(event)
-    if (value !== undefined) throw new Error('磁带资料选择请求无效。')
-    try { return await options.service.pick() } catch (error) {
+    if (value !== undefined && !isCollectionId(value)) throw new Error('磁带资料选择请求无效。')
+    try { return await options.service.pick(value) } catch (error) {
       if (error instanceof Error && /(?:INVENTORY_CONFLICT|CONFLICT|STALE)/u.test(error.message)) throw new Error('目录基线或型号身份发生变化，请核对映射后重新预览。')
       throw new Error('完整磁带资料档案校验或预览失败；已有目录、库存和输入档案保留。')
     }
+  })
+  options.handle('cassetteCatalog:control-preview', (event, value) => {
+    options.requireTrusted(event)
+    const request = record(value)
+    if (Object.keys(request).length !== 2 || !isCollectionId(request.id) || (request.action !== 'status' && request.action !== 'cancel')) throw new Error('资料预览操作无效。')
+    return options.service.controlPreview({ id: request.id, action: request.action })
   })
   options.handle('cassetteCatalog:detail', async (event, value) => {
     options.requireTrusted(event)

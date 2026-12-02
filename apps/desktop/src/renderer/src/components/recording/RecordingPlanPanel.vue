@@ -4,7 +4,6 @@ import type { MasterDraft, RecordingPreflightCheck, RecordingSessionOverrides } 
 import { createRecordingPlanController, type RecordingPlanContext } from './recording-plan-controller'
 import RecordingOutputPanel from './RecordingOutputPanel.vue'
 import RecordingAttemptPanel from './RecordingAttemptPanel.vue'
-import RecordingCalibrationPanel from './RecordingCalibrationPanel.vue'
 
 const props = defineProps<{ draft: MasterDraft; initialContext?: RecordingPlanContext; inline?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -25,7 +24,7 @@ const history = computed(() => state.value.versions.slice(historyPage.value * 12
 const modes = { direct: 'Direct 编译', 'direct-converted': 'Direct 转换', 'prepared-reference': 'PREP 原件引用', 'prepared-derivative': 'PREP 独立派生' }
 const categories: Record<RecordingPreflightCheck['category'], string> = { versions: '母版与布局版本', sources: '实际源文件', execution: '执行资产', archive: '归档完整性', 'physical-copy': '实体副本与预留', capacity: '时间线与容量', profile: '参数与设备兼容', backend: '输出后端 Gate B' }
 const reasons: Record<string, string> = {
-  VERSION_MISMATCH: '冻结版本或谱系不一致', SOURCE_INVALID: '实际源文件或授权不可用', EXECUTION_INVALID: '执行资产完整性未通过', ARCHIVE_INVALID: '归档文件或授权不可用', COPY_UNAVAILABLE: '实体副本或预留不可用', CAPACITY_EXCEEDED: '容量不足', PROFILE_MISMATCH: '参数或格式不一致', COMPATIBILITY_UNCONFIRMED: '设备兼容尚未确认', BACKEND_NOT_CERTIFIED: '输出后端尚未获得 Gate B 认证', NOT_CHECKED: '本项尚未核验', READ_FAILED: '本项读取失败',
+  VERSION_MISMATCH: '冻结版本或谱系不一致', SOURCE_INVALID: '实际源文件或授权不可用', EXECUTION_INVALID: '执行资产完整性未通过', ARCHIVE_INVALID: '归档文件或授权不可用', COPY_UNAVAILABLE: '实体副本或预留不可用', CAPACITY_EXCEEDED: '容量不足', PROFILE_MISMATCH: '参数或格式不一致', COMPATIBILITY_UNCONFIRMED: '设备兼容尚未确认', BACKEND_NOT_CERTIFIED: '这套输出设备和软件版本尚未完成实机验证。你可以继续编辑制作。', NOT_CHECKED: '本项尚未核验', READ_FAILED: '本项读取失败',
 }
 const short = (value: string) => value.slice(-8)
 const sourcePolicy = (value: string) => value === 'preserve-exact-sources' ? '已明确复制精确曲目源' : '曲目源仍依赖外部引用'
@@ -61,7 +60,7 @@ onBeforeUnmount(() => { controller.dispose(); if (!props.inline) dialog.value?.c
   <component :is="inline ? 'section' : 'dialog'" ref="dialog" class="recording-plan-panel" :class="{ 'is-inline': inline }" data-testid="recording-plan-panel" aria-labelledby="recording-plan-title" @cancel.prevent="close">
     <header class="heading"><div><p class="kicker">{{ draft.title }} · 计划身份与只读预检</p><h3 id="recording-plan-title">计划与预检</h3></div><button type="button" :disabled="closeBlocked" @click="close">关闭计划与预检</button></header>
     <p v-if="!attemptLeave.canLeave" role="alert">{{ attemptLeave.reason ?? '当前正式输出或命令回执尚未收口，请保留本页核对。' }}</p>
-    <div class="boundary" role="note"><strong>计划冻结不等于正式输出资格。</strong><p>冻结只保存本次计划身份和参数快照，不开始录音、不播放、不改变库存使用状态。设备选择与预检均需针对当前事实；开始正式输出时 Core 会再次核验 Gate B。</p></div>
+    <div class="boundary" role="note"><strong>先保存计划，再检查能否开录。</strong><p>这里会核对磁带、音源文件和输出设备。检查通过后，你仍需手动开始。</p></div>
     <details class="retention"><summary>已确认的 F-01 保留政策</summary><p>成功的实际执行音频及谱系永久保留，PREP 原始 Render 永久保留。原始曲目源按明确的归档政策处理；失败或取消不自动删除文件。完整备份包含归档音频；缺少依赖时不承诺能够重建。</p><p>旧记录仍保留当时的事实，本次计划记录 f01-permanent-execution-v1。</p></details>
     <fieldset :disabled="blocked">
       <legend>1 · 明确选择本次输出设备</legend>
@@ -104,12 +103,11 @@ onBeforeUnmount(() => { controller.dispose(); if (!props.inline) dialog.value?.c
     </section>
     <section v-if="state.version" class="preflight" aria-labelledby="plan-preflight-title">
       <h4 id="plan-preflight-title">4 · 只读预检</h4><p>当前选择：计划第 {{ state.version.sequence }} 版 · {{ state.version.id }}。每次检查当前文件、授权、实体预留与兼容事实，不改写冻结快照。</p>
-      <button type="button" :disabled="blocked" @click="controller.preflight">重新执行只读预检</button>
-      <p v-if="!state.preflight">需预检；尚无本次正式输出资格事实。</p>
-      <div v-else role="status"><p><strong>{{ state.preflight.formalReady ? '本次预检就绪；开始时仍须复核' : '本次预检阻断正式输出' }}</strong> · Gate B {{ state.preflight.gateB }} · 核验时间 {{ state.preflight.checkedAt }}</p><ul class="checks"><li v-for="check in state.preflight.checks" :key="check.category"><strong>{{ categories[check.category] }}</strong>：{{ check.state === 'passed' ? '本次核验通过' : check.state === 'blocked' ? '阻断' : '尚未完成' }}<span v-if="check.code"> · {{ reasons[check.code] ?? check.code }}（{{ check.code }}）</span></li></ul></div>
+      <button type="button" :disabled="blocked" @click="controller.preflight">检查录音准备</button>
+      <p v-if="!state.preflight">点「检查录音准备」，查看是否可以开始。</p>
+      <div v-else role="status"><p><strong>{{ state.preflight.formalReady ? '本次预检就绪；开始时仍须复核' : '暂时无法开录，请查看下方待处理项' }}</strong></p><ul class="checks"><li v-for="check in state.preflight.checks" :key="check.category"><strong>{{ categories[check.category] }}</strong>：{{ check.state === 'passed' ? '本次核验通过' : check.state === 'blocked' ? '待处理' : '尚未完成' }}<span v-if="check.code"> · {{ reasons[check.code] ?? check.code }}</span></li></ul><details v-if="state.preflight.checks.some(check => check.code)"><summary>查看诊断代码</summary><ul><li v-for="check in state.preflight.checks.filter(item => item.code)" :key="check.category">{{ categories[check.category] }} · <code>{{ check.code }}</code></li></ul></details></div>
     </section>
     <RecordingOutputPanel :plan="state.version" />
-    <details class="retention"><summary>卡座校准信号发生器（315Hz / 400Hz / 1kHz / 10kHz / 粉白噪声 &amp; 电平表）</summary><RecordingCalibrationPanel /></details>
     <RecordingAttemptPanel ref="attemptPanel" :plan="state.version" @leave-state="onAttemptLeave" />
     <p v-if="leaveError" role="alert">{{ leaveError }}</p>
     <div v-if="state.reading" role="status"><p>正在只读核验计划资料；完整文件核验可能需要一些时间。</p><button v-if="state.readId" type="button" :disabled="state.cancelling" @click="controller.cancelRead">{{ state.cancelling ? '正在取消读取…' : '取消本次只读核验' }}</button></div>

@@ -21,7 +21,7 @@ export interface MaterializeCommercialCopyRequest { commandId: string; releaseId
 export interface SaveCommercialCopyDetailsRequest { commandId: string; copyId: string; expectedRevision: number; details: CommercialCopyDetails; userConfirmed: true }
 export interface AssignCommercialCopyPhotoRequest { commandId: string; copyId: string; photoId: string; expectedRevision: number; action: 'attach' | 'detach'; userConfirmed: true }
 export interface MusicFilter { query?: string; kind?: MusicKind }
-export interface SaveReleaseRequest { commandId: string; id?: string; expectedRevision?: number; release: CommercialRelease }
+export interface SaveReleaseRequest { commandId: string; id?: string; expectedRevision?: number; release: CommercialRelease; coverPhoto?: CollectionPhotoImage }
 export interface SaveLegacyRequest { commandId: string; physicalId: string; expectedRevision: number; content: MusicContent }
 export interface MusicMutationResult { id: string; photoId?: string; copyId?: string }
 export interface AddMusicPhotoRequest { commandId: string; id: string; image: CollectionPhotoImage }
@@ -66,7 +66,7 @@ export function isCommercialRelease(v: unknown): v is CommercialRelease {
     && (v.tracks as MusicTrack[]).every(t => v.format === 'cd' ? t.side === undefined && (t.disc ?? 1) <= Number(v.discCount ?? 1) : t.side !== undefined && t.disc === undefined);
 }
 export function isMusicFilter(v: unknown): v is MusicFilter { return record(v) && keys(v, ['query', 'kind']) && (v.query === undefined || text(v.query, true)) && (v.kind === undefined || kinds.includes(String(v.kind))); }
-export function isSaveReleaseRequest(v: unknown): v is SaveReleaseRequest { return record(v) && keys(v, ['commandId', 'id', 'expectedRevision', 'release']) && isCollectionId(v.commandId) && isCommercialRelease(v.release) && (v.id === undefined ? v.expectedRevision === undefined : isCollectionId(v.id) && integer(v.expectedRevision)); }
+export function isSaveReleaseRequest(v: unknown): v is SaveReleaseRequest { return record(v) && keys(v, ['commandId', 'id', 'expectedRevision', 'release', 'coverPhoto']) && isCollectionId(v.commandId) && isCommercialRelease(v.release) && (v.coverPhoto === undefined || v.id === undefined && isCollectionPhotoImage(v.coverPhoto)) && (v.id === undefined ? v.expectedRevision === undefined : isCollectionId(v.id) && integer(v.expectedRevision)); }
 export function isMaterializeCommercialCopyRequest(v: unknown): v is MaterializeCommercialCopyRequest { return record(v) && keys(v, ['commandId', 'releaseId', 'expectedRevision', 'userConfirmed']) && isCollectionId(v.commandId) && isCollectionId(v.releaseId) && integer(v.expectedRevision) && v.userConfirmed === true; }
 export function isCommercialCopyDetails(v: unknown): v is CommercialCopyDetails { return record(v) && keys(v, ['location', 'condition', 'purchaseInfo']) && ['location', 'condition', 'purchaseInfo'].every(key => v[key] === undefined || text(v[key], true, key === 'purchaseInfo' ? 1000 : 240)); }
 export function isSaveCommercialCopyDetailsRequest(v: unknown): v is SaveCommercialCopyDetailsRequest { return record(v) && keys(v, ['commandId', 'copyId', 'expectedRevision', 'details', 'userConfirmed']) && isCollectionId(v.commandId) && isCollectionId(v.copyId) && integer(v.expectedRevision) && isCommercialCopyDetails(v.details) && v.userConfirmed === true; }

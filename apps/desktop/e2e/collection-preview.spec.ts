@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { CanonicalReference } from '@music-bridge/contracts'
 import { e2eTemporaryRoot } from './temporary-root.js'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 
 const desktopRoot = path.resolve(import.meta.dirname, '..')
 const longName = '超长型号名称用于验证完整品牌型号仍可辨认以及窄窗口能够换行'.repeat(3)
@@ -162,7 +162,7 @@ test.beforeEach(async () => {
   page.setDefaultTimeout(15_000)
   await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
   expect(await app.evaluate(({ app }) => app.getPath('userData'))).toBe(userData)
   await setContentSize(1440, 900)
 })
@@ -335,7 +335,7 @@ test('收藏原型：浅深色全宽响应式墙、720 窄窗长型号、滚动�
   const editor = page.getByRole('dialog', { name: '添加实体音乐', exact: true })
   await expect(editor).toBeVisible()
   await editor.getByRole('button', { name: '关闭音乐录入', exact: true }).click()
-  await page.getByRole('group', { name: '实物收藏分类', exact: true }).getByRole('button', { name: '收藏音乐库', exact: true }).click()
+  await page.getByRole('group', { name: '实物收藏分类', exact: true }).getByRole('button', { name: '磁带收藏', exact: true }).click()
   await expect(cards).toHaveCount(9)
   expect((await page.evaluate(() => window.musicBridge.listCollection({ offset: 0, limit: 100 }))).total).toBe(9)
 })

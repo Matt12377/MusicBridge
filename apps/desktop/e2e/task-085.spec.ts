@@ -2,7 +2,7 @@ import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { mkdtemp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { openCollectionView, selectModelPage } from './collection-navigation.js'
 import { e2eTemporaryRoot } from './temporary-root.js'
 
@@ -61,7 +61,7 @@ async function launch(): Promise<void> {
   await captureGeometry('00-startup-home')
   await page.screenshot({ path: test.info().outputPath('00-startup-home.png') })
   process.stdout.write('TASK085_STAGE=core-ready\n')
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 
 test.beforeEach(async () => {
@@ -139,7 +139,7 @@ test('正式 App：指定单盘进入确切制作、明确预留与释放后回�
   await page.locator('.context-card').filter({ hasText: '这盘实物' }).scrollIntoViewIfNeeded()
   await page.screenshot({ path: test.info().outputPath('02b-recording-reservation-context-light-1440.png'), scale: 'css' })
 
-  await page.getByRole('button', { name: '查看实物收藏 →', exact: true }).click()
+  await page.getByRole('button', { name: '前往实物收藏 →', exact: true }).click()
   await expect(copyRow).toBeVisible()
   await expect(copyRow).toHaveAttribute('data-returned-copy', 'true')
   await expect(copyRow.getByRole('button', { name: '这盘的制作', exact: true })).toBeVisible()
@@ -157,8 +157,18 @@ test('正式 App：指定单盘进入确切制作、明确预留与释放后回�
   await media.getByRole('button', { name: '确认取消预留', exact: true }).click()
   await expect.poll(async () => (await copy()).copy.usage).toBe('blank')
   expect((await copy()).copy.reservationOwner).toBeUndefined()
+  const layout = media.getByRole('combobox', { name: '已存规划' })
+  const leadIn = media.getByLabel('每面开头留白', { exact: false })
+  await leadIn.fill('1000')
+  await layout.selectOption('')
+  const switchPlan = page.getByRole('alertdialog', { name: '切换正在编辑的规划？' })
+  await expect(switchPlan).toBeInViewport()
+  await switchPlan.getByRole('button', { name: '继续编辑' }).click()
+  await expect(layout).toHaveValue(planId)
+  await expect(leadIn).toHaveValue('1000')
+  await leadIn.fill('0')
   await media.getByRole('button', { name: '关闭', exact: true }).click()
-  await page.getByRole('button', { name: '查看实物收藏 →', exact: true }).click()
+  await page.getByRole('button', { name: '前往实物收藏 →', exact: true }).click()
   await expect(copyRow).toHaveAttribute('data-returned-copy', 'true')
   await expect(copyRow.getByRole('button', { name: '用于本次录音', exact: true })).toBeVisible()
   const detail = await page.evaluate(id => window.musicBridge.getCollectionModel(id, { offset: 0, limit: 20 }), fixture.modelId)
@@ -166,7 +176,7 @@ test('正式 App：指定单盘进入确切制作、明确预留与释放后回�
   expect(detail.copies.total).toBe(1)
   expect((await page.evaluate(() => window.musicBridge.getRecordingOutputStatus()))).toMatchObject({ deviceAccess: 'not-authorized', gateB: 'NOT_RUN', formalReady: false })
   await page.getByRole('button', { name: '打开设置', exact: true }).click()
-  await page.getByRole('tab', { name: '应用', exact: true }).click()
+  await page.locator('[data-settings-category="application"]').click()
   await page.getByRole('radio', { name: /深色/u }).check()
   expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark')
   await page.locator('[data-sidebar-source="collection"]').click()
@@ -187,7 +197,7 @@ test('正式 App：指定单盘进入确切制作、明确预留与释放后回�
   await page.screenshot({ path: test.info().outputPath('06b-recording-context-dark-720.png'), scale: 'css' })
   expect(await page.locator('.recording-view').evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
   await page.locator('.content-scroll').evaluate(element => { element.scrollTop = element.scrollHeight })
-  const returnToCollection = page.getByRole('button', { name: '查看实物收藏 →', exact: true })
+  const returnToCollection = page.getByRole('button', { name: '前往实物收藏 →', exact: true })
   await returnToCollection.scrollIntoViewIfNeeded()
   const returnBounds = await returnToCollection.boundingBox(), playerBounds = await page.locator('.global-player').boundingBox()
   expect(returnBounds).not.toBeNull(); expect(playerBounds).not.toBeNull()
@@ -205,4 +215,107 @@ test('正式 App：指定单盘进入确切制作、明确预留与释放后回�
   await writeFile(test.info().outputPath('network-evidence.json'), JSON.stringify({ ...networkEvidence,
     policy: 'Electron defaultSession rejects all HTTP(S) before first window; exact synthetic cover/avatar URL requests are redirected to embedded local SVG bytes, so no external socket is required.',
   }, null, 2))
+})
+
+test('选带返回工作台：无改动直接退出，有改动时在视口内确认并保留键盘焦点', async () => {
+  await setNativeContentSize(980, 700, false)
+  const draftId = await page.evaluate(async () => {
+    const api = window.musicBridge
+    const albums = await api.searchPhysicalRoonAlbums('', { offset: 0, limit: 5 })
+    const tracks = await api.getRoonAlbumTracks(albums.items[0]!.reference, { offset: 0, limit: 10 })
+    const draft = await api.appendMasterDraft({ commandId: crypto.randomUUID(), title: '选带退出测试', programType: 'compilation',
+      references: tracks.items.map(track => track.reference), userConfirmed: true })
+    return draft.draftId
+  })
+  await page.locator('[data-sidebar-source="recording"]').click()
+  await page.locator('.draft-card').filter({ hasText: '选带退出测试' }).click()
+  const open = page.locator('.workbench-main').getByRole('button', { name: '估算分面与选带', exact: true })
+  const media = page.locator('.media-panel')
+  const close = media.getByRole('button', { name: '关闭', exact: true })
+  const setting = media.getByLabel('每面开头留白', { exact: false })
+  await open.click()
+  await close.click()
+  await expect(media).toHaveCount(0)
+  await expect(open).toBeFocused()
+
+  await open.click()
+  await setting.fill('2000')
+  await close.click()
+  const confirm = page.getByRole('alertdialog', { name: '放弃未保存的分面设置？' })
+  const keep = confirm.getByRole('button', { name: '继续编辑', exact: true })
+  await expect(confirm).toBeInViewport({ ratio: 0.99 })
+  await page.screenshot({ path: test.info().outputPath('选带退出确认.png') })
+  await expect(keep).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(confirm).toHaveCount(0)
+  await expect(close).toBeFocused()
+  await expect(setting).toHaveValue('2000')
+
+  await setting.fill('0')
+  await setting.press('Escape')
+  await expect(media).toHaveCount(0)
+  await expect(open).toBeFocused()
+  await open.click()
+  await setting.fill('3000')
+  await setting.press('Escape')
+  await expect(keep).toBeFocused()
+  await keep.click()
+  await expect(setting).toHaveValue('3000')
+  const workbenchTab = page.getByRole('button', { name: '制作工作台', exact: true })
+  await workbenchTab.click()
+  await confirm.getByRole('button', { name: '放弃未保存分面并返回工作台' }).click()
+  await expect(media).toHaveCount(0)
+  await expect(workbenchTab).toBeFocused()
+  expect((await page.evaluate(id => window.musicBridge.listMediaPlans(id), draftId)).plans).toHaveLength(0)
+  await open.click()
+  await expect(setting).toHaveValue('0')
+  await media.locator('summary').filter({ hasText: '逐曲' }).click()
+  const openerRule = media.getByRole('checkbox', { name: '本面首曲' }).first()
+  await openerRule.check()
+  await openerRule.uncheck()
+  await close.click()
+  await expect(media).toHaveCount(0)
+  await expect(open).toBeFocused()
+
+  const title = page.getByRole('textbox', { name: '制作标题' })
+  await title.fill('暂未保存的测试标题')
+  const myWork = page.getByRole('button', { name: '我的制作', exact: true })
+  await myWork.click()
+  const leave = page.getByRole('alertdialog', { name: '放弃工作台上的修改？' })
+  await expect(leave).toBeInViewport({ ratio: 0.99 })
+  await page.keyboard.press('Escape')
+  await expect(title).toHaveValue('暂未保存的测试标题')
+  await myWork.click()
+  await leave.getByRole('button', { name: '放弃未保存修改并返回我的制作' }).click()
+  await expect(page.locator('.draft-card').filter({ hasText: '选带退出测试' })).toBeVisible()
+})
+
+test('合成空工作库备份面板只读返回与禁用保护', async () => {
+  await page.locator('[data-sidebar-source="recording"]').click()
+  const trigger = page.getByRole('button', { name: '备份与恢复', exact: true })
+  await trigger.click()
+  const panel = page.locator('.backup-panel')
+  await expect(panel).toBeVisible()
+  await expect(panel.getByRole('button', { name: '确认并开始备份' })).toBeDisabled()
+  await expect(panel.getByRole('button', { name: '校验所选备份' })).toBeDisabled()
+  await expect(panel.getByRole('button', { name: '确认并隔离恢复' })).toBeDisabled()
+  await expect(panel.getByRole('button', { name: '确认停止播放并切换工作库' })).toBeDisabled()
+  await app!.evaluate(({ dialog }) => { dialog.showOpenDialog = (async () => ({ canceled: true, filePaths: [] })) as typeof dialog.showOpenDialog })
+  await panel.getByRole('button', { name: '选择备份目标目录' }).click()
+  await expect(panel.getByLabel('备份目标')).toHaveValue('')
+  await panel.getByRole('button', { name: '选择已有备份目录' }).click()
+  await expect(panel.getByLabel('待检查备份')).toHaveValue('')
+  await panel.getByRole('button', { name: '选择隔离恢复目标目录' }).click()
+  await expect(panel.getByLabel('隔离恢复目标')).toHaveValue('')
+  await panel.getByRole('button', { name: '刷新备份恢复状态' }).click()
+  await expect(panel.getByText('尚无备份或恢复任务。')).toBeVisible()
+  await app!.evaluate(({ dialog }, directory) => {
+    dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [directory] })) as typeof dialog.showOpenDialog
+  }, userData)
+  await panel.getByRole('button', { name: '选择备份目标目录' }).click()
+  await expect(panel.getByRole('alert')).toContainText('独立位置')
+  await expect(panel.getByRole('button', { name: '重试备份恢复原操作' })).toHaveCount(0)
+
+  await panel.getByRole('button', { name: '返回录音' }).click()
+  await expect(panel).toHaveCount(0)
 })

@@ -133,7 +133,7 @@ async function mounted(t: test.TestContext, api: c.RecordingRecordsPublicApi, pr
   const app = renderer.createApp({ setup: () => () => vue.h(component, { ...props, ref: panel, onClose: () => { closed++ } }) }); app.mount(root); unmount = () => app.unmount()
   const tick = async () => { await new Promise<void>(done => setImmediate(done)); await vue.nextTick() }; await tick()
   const all = (current = root): Host[] => [current, ...current.children.flatMap(child => all(child))], text = (current = root): string => current.text + current.children.map(child => text(child)).join(' ')
-  const button = (label: string) => { const value = all().find(n => n.tag === 'button' && text(n).trim() === label); assert.ok(value, label); return value }
+  const button = (label: string) => { const value = all().find(n => n.tag === 'button' && (n.props['aria-label'] === label || text(n).trim() === label)); assert.ok(value, label); return value }
   const click = async (label: string) => { const target = button(label); assert.notEqual(target.props.disabled, true, label); target.focus(); await (target.props.onClick as (e: unknown) => unknown)({ currentTarget: target }); await tick() }
   const field = async (label: string, value: string) => { const parent = all().find(n => n.tag === 'label' && text(n).trim().startsWith(label)); assert.ok(parent, label); const target = all(parent).find(n => n.tag === 'input' || n.tag === 'select'); assert.ok(target); const update = target.props['onUpdate:modelValue'] as ((v: string) => void) | undefined; update?.(value); const handler = target.props[target.tag === 'select' ? 'onChange' : 'onInput'] as ((event: unknown) => void) | undefined; if (handler) handler({ target: { value } }); await tick() }
   const confirm = async () => { const target = all().find(n => n.tag === 'input' && n.props.type === 'checkbox'); assert.ok(target); (target.props.onChange as (event: unknown) => void)({ target: { checked: true } }); await tick() }
@@ -142,7 +142,7 @@ async function mounted(t: test.TestContext, api: c.RecordingRecordsPublicApi, pr
 
 test('真实SFC空态/明确编号介质/无默认选择且无播放和认证入口', async t => {
   const f = fixture(); f.api.listRecordingRecords = async () => ({ items: [], offset: 0, limit: 25, total: 0, hasMore: false })
-  const p = await mounted(t, f.api); assert.match(p.text(), /暂无符合条件的录音档案；这不表示实体不存在/u); assert.match(p.text(), /不认证 Gate B/u)
+  const p = await mounted(t, f.api); assert.match(p.text(), /没有找到录音/u); assert.equal(p.all().some(n => n.tag === 'button' && /认证|开始录音/u.test(p.text(n))), false)
   assert.equal(p.all().some(n => n.props['data-testid'] === 'recording-record-detail'), false); await p.field('实体编号', '427')
   const form = p.all().find(n => n.tag === 'form' && p.text(n).includes('查看实体历史')); assert.ok(form); await (form.props.onSubmit as (e: unknown) => unknown)({ preventDefault() {} }); await p.tick(); assert.match(p.text(), /必须明确选择/u); assert.equal(f.calls.some(x => x.name === 'history'), false)
 })
@@ -178,7 +178,7 @@ test('档案详情安全时允许离开；Replica 核验未收口时搜索、切
   const p = await mounted(t, api)
   await p.click('查看录音档案 ' + id(50))
   assert.equal(p.canLeave(), true, '已挂载且没有运行的详情应允许离开')
-  await p.click('Digital Replica')
+  await p.click('回听录音副本')
   assert.equal(p.canLeave(), true)
   const checking = (p.button('核验历史音频').props.onClick as () => Promise<void>)()
   await p.tick()
@@ -216,7 +216,7 @@ test('Replica 启动回执未知时上层保留页面，精确 Stop 证明未启
     async getRecordingReplicaRun() { return { run: null } },
   })
   const p = await mounted(t, api)
-  await p.click('查看录音档案 ' + id(50)); await p.click('Digital Replica'); await p.click('核验历史音频')
+  await p.click('查看录音档案 ' + id(50)); await p.click('回听录音副本'); await p.click('核验历史音频')
   await p.field('音频版本', 'actual-execution'); await p.field('播放面／节目', 'A')
   const begin = (p.button('播放所选历史音频').props.onClick as () => Promise<void>)()
   await p.tick()
@@ -238,7 +238,7 @@ test('Replica 启动回执未知时上层保留页面，精确 Stop 证明未启
 
 test('真实SFC未分类来源不改称历史登记，未实现JCard明确区分未提供', async t => {
   const f = fixture(); f.detail.record.media.origin = 'unclassified'; f.detail.plan.physicalCopy.origin = 'unclassified'
-  const p = await mounted(t, f.api); await p.click('查看录音档案 ' + id(50)); assert.match(p.text(), /未分类/u); assert.match(p.text(), /J-Card：尚未实现/u)
+  const p = await mounted(t, f.api); await p.click('查看录音档案 ' + id(50)); assert.match(p.text(), /未分类/u); assert.match(p.text(), /J-Card：当时的版本未保存此项/u)
 })
 
 test('确认成功后切换同实体档案的旧详情也不得恢复旧revision', async () => {

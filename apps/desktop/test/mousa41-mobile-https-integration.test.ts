@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import test, { after, before, type TestContext } from 'node:test';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, mkdtemp, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { request as httpsRequest } from 'node:https';
 import type { IncomingHttpHeaders } from 'node:http';
 import path from 'node:path';
 import {
   captureMobileArtist, captureMobileArtistPage, decodeMobileResponse, isMobileErrorEnvelope,
-  type ArtistCatalogArtist, type ArtistQuery, type ArtistSearchCatalogPublicApi,
+  type CanonicalReference, type ArtistCatalogArtist, type ArtistQuery, type ArtistSearchCatalogPublicApi,
 } from '@music-bridge/contracts';
 import { createMobileBackend } from '../src/main/mobile-backend.js';
+import type { MobileCollectionPort } from '../src/main/mobile-collection-backend.js';
+import { createCollectionRepository } from '../../../packages/bridge-core/src/collection/repository.js';
 import type { MobileArtistSearchBackend } from '../src/main/mobile-artist-search-backend.js';
 import { createMobileHttpsServer } from '../src/main/mobile-https-server.js';
 import { loadOrCreateMobileIdentity, type MobileTlsIdentity } from '../src/main/mobile-tls-identity.js';
@@ -87,7 +89,7 @@ function page<T>(items: readonly T[], request: { offset: number; limit: number }
   return { items: selected, offset: request.offset, limit: request.limit, total: items.length,
     hasMore: request.offset + selected.length < items.length, revision };
 }
-async function fixture(t: TestContext, linked: string | null = null) {
+async function fixture(t: TestContext, linked: string | null = null, collectionPort?: MobileCollectionPort) {
   const state = { revision: 'revision.1', linked, searchFailure: null as Error | null,
     hold: null as ReturnType<typeof deferred> | null, entered: deferred(),
     searchGates: new Map<string, { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> }>() };
@@ -128,7 +130,7 @@ async function fixture(t: TestContext, linked: string | null = null) {
   }
   const key = randomBytes(32), servers: ReturnType<typeof createMobileHttpsServer>[] = [];
   const service = createMobileBackend({ serverId: identity.serverId, datasetId: DATASET, authKey: key,
-    displayName: '合成艺术家搜索桥', environment: 'development', requestOwner, artists, assertCurrent() {},
+    displayName: '合成艺术家搜索桥', environment: 'development', requestOwner, artists, ...(collectionPort ? { collectionPort } : {}), assertCurrent() {},
     resizeArtwork() { throw new Error('合成目录没有图片字节。'); } });
   t.after(() => cleanup([() => { state.hold?.resolve(); for (const gate of state.searchGates.values()) gate.release.resolve(); },
     ...servers.map(server => () => server.close()), () => service.close(),
@@ -139,12 +141,80 @@ async function fixture(t: TestContext, linked: string | null = null) {
   assert.ok(service.artistSearchBackend);
   async function listen(artistSearch: MobileArtistSearchBackend | null = service.artistSearchBackend!) {
     const server = createMobileHttpsServer({ tls: { key: identity.privateKeyPEM, cert: identity.certificatePEM },
-      host: '127.0.0.1', port: 0, backend: service.backend, ...(artistSearch ? { artistSearch } : {}) });
+      host: '127.0.0.1', port: 0, backend: service.backend, ...(artistSearch ? { artistSearch } : {}),
+      ...(service.collectionBackend ? { collection: service.collectionBackend } : {}) });
     servers.push(server); return { server, ...await server.start() };
   }
   return { service, state, calls, pair, listen };
 }
 const SEARCH = '/mobile/v1/search/artists?q=%E5%90%88%E6%88%90&source=local&limit=2';
+
+test('手机通过 HTTPS 上传实体封面，重试后仍是一笔收藏，撤销配对后禁止写入', async t => {
+  const owner = createCollectionRepository({ filePath: path.join(directory, 'photo-intake.sqlite') });
+  t.after(() => owner.close());
+  const unused = async (): Promise<never> => { throw new Error('此测试不读取其他收藏。'); };
+  const f = await fixture(t, null, {
+    importPhoto: async (datasetId, request) => { assert.equal(datasetId, DATASET); return owner.music.saveRelease(request); },
+    listPhysicalMusic: async (page, filter) => owner.music.list(page, filter),
+    listTapes: unused, listWants: unused, listRecordings: unused, getRecording: unused,
+  });
+  const { baseUrl } = await f.listen();
+  const route = '/mobile/v1/collection/music';
+  const listing = await http(baseUrl, route, { token: f.pair.accessToken });
+  assert.equal(listing.status, 200);
+  assert.equal(JSON.parse(listing.body.toString()).datasetId, DATASET);
+  const bytes = await readFile(new URL('../../../packages/bridge-core/test/fixtures/mbrs012-source/owned-cover-16.jpg', import.meta.url));
+  const coverPhoto = { width: 16, height: 16, dataUrl: 'data:image/jpeg;base64,' + bytes.toString('base64') };
+  const body = { commandId: randomUUID(), release: { title: '测试专辑', artist: '测试艺人', format: 'cd', quantity: 1, tracks: [], completeness: 'basic' }, coverPhoto };
+  const target = route + '/photo-import?datasetId=' + DATASET;
+  const post = { method: 'POST', body, headers: ['Idempotency-Key', body.commandId] };
+  errorReply(await http(baseUrl, target, post), 401, 'UNAUTHORIZED');
+  const receipt = await http(baseUrl, target, { ...post, token: f.pair.accessToken });
+  assert.equal(receipt.status, 200);
+  const retry = await http(baseUrl, target, { ...post, token: f.pair.accessToken });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(parsed(retry), parsed(receipt));
+  assert.deepEqual(owner.music.photo(JSON.parse(receipt.body.toString()).photoId), coverPhoto);
+  assert.equal(owner.music.list({ offset: 0, limit: 10 }).total, 1);
+  await f.service.auth.revokeDevice(f.pair.deviceId);
+  errorReply(await http(baseUrl, target, { ...post, token: f.pair.accessToken }), 401, 'UNAUTHORIZED');
+});
+
+test('iPhone 的求购列表使用核心支持的页长，可以沿实际条数翻到末页', async t => {
+  const owner = createCollectionRepository({ filePath: path.join(directory, 'mobile-wants.sqlite') });
+  t.after(() => owner.close());
+  const bookId = 'mobile-wants';
+  const items: CanonicalReference[] = Array.from({ length: 26 }, (_, index) => ({
+    referenceId: `ref-${index}`, bookId, brand: '合成品牌', series: '测试系列', model: `型号${index}`, edition: '1990',
+    lengths: [90], iec: 'II', era: '1990', image: { kind: 'none' }, pages: ['1'], notes: '', confidence: 'high',
+  }));
+  const rawPack = JSON.stringify({ schemaVersion: 1, bookId, title: '求购目录', sourceVersion: 'v1', items });
+  const source = owner.catalog.registerSource({ commandId: randomUUID(), rawPack, userConfirmed: true,
+    packHash: createHash('sha256').update(rawPack).digest('hex') });
+  const request = { sourceId: source.id, expectedCurrentRevisionId: null, items, mappings: [] };
+  const preview = owner.catalog.previewRevision(request);
+  const { revision } = owner.catalog.publishRevision({ ...request, commandId: randomUUID(), baselineFingerprint: preview.baselineFingerprint, userConfirmed: true });
+  const expected = items.map(item => owner.collectionProgress.saveWant({ revisionId: revision.id, referenceId: item.referenceId, commandId: randomUUID(),
+    id: null, expectedVersion: 0, priority: 'normal', preferredCondition: '', notes: '', targetLengthMinutes: null,
+    packagingTarget: '', priceTarget: null, userConfirmed: true }).id);
+  const unused = async (): Promise<never> => { throw Error('此测试仅读取求购。'); };
+  const f = await fixture(t, null, { listWants: async page => owner.collectionProgress.wants({ page, active: true }),
+    listTapes: unused, listPhysicalMusic: unused, importPhoto: unused, listRecordings: unused, getRecording: unused });
+  const { baseUrl } = await f.listen();
+  const getPage = async (query: string) => {
+    const reply = await http(baseUrl, '/mobile/v1/collection/wants' + query, { token: f.pair.accessToken });
+    assert.equal(reply.status, 200);
+    return JSON.parse(reply.body.toString()) as { limit: number; total: number; hasMore: boolean; items: { id: string }[] };
+  };
+  const first = await getPage('?offset=0&limit=60');
+  assert.equal(first.total, 26);
+  assert.equal(first.items.length, 25);
+  assert.equal(first.hasMore, true);
+  const last = await getPage(`?limit=60&offset=${first.items.length}`);
+  assert.equal(last.hasMore, false);
+  assert.deepEqual([...first.items, ...last.items].map(item => item.id), expected);
+  assert.deepEqual(await getPage(''), first);
+});
 
 test('4.1 真实 HTTPS 显式挂载艺术家与搜索，原 server/capabilities 路由继续可用', { timeout: 10_000 }, async t => {
   const f = await fixture(t), h = await f.listen();

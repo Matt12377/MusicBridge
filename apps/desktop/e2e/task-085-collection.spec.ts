@@ -1,3 +1,4 @@
+import { waitForCoreReady } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
@@ -49,7 +50,7 @@ async function launch(): Promise<void> {
   page.setDefaultTimeout(15_000)
   await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const current = app; app = undefined; await current?.close().catch(() => undefined) }
 async function inventoryTotal(): Promise<number> {
@@ -198,6 +199,29 @@ async function expectOverall(panel: Locator, total: number, owned: number, missi
   await expect(cells.nth(4)).toContainText(`${wanted} 型号`)
 }
 
+test('库存表导入关闭后恢复焦点且不产生页面错误', async () => {
+  userDataDirectory = await mkdtemp(path.join(e2eTemporaryRoot(), 'musicbridge-ui-e2e-collection-'))
+  await launch()
+  try {
+    await openCollection()
+    const errors: string[] = []
+    page.on('pageerror', error => errors.push(error.message))
+    const trigger = page.getByRole('button', { name: '库存表导入', exact: true })
+    const dialog = page.getByRole('dialog', { name: '库存表非破坏导入' })
+    await trigger.click()
+    await expect(dialog).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(trigger).toBeFocused()
+    await trigger.click()
+    await expect(dialog).toBeVisible()
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(dialog).toBeHidden()
+    await expect(trigger).toBeFocused()
+    expect(errors).toEqual([])
+  } finally { await close() }
+})
+
 test('TASK-085 J03/J04/C11：库存表原行到目录合并拆分、求购快照与同库冷启', async () => {
   test.setTimeout(360_000)
   userDataDirectory = await mkdtemp(path.join(e2eTemporaryRoot(), 'musicbridge-ui-e2e-collection-'))
@@ -221,7 +245,7 @@ test('TASK-085 J03/J04/C11：库存表原行到目录合并拆分、求购快照
     expect(contrast(lightButton.primary.color, lightButton.primary.background)).toBeGreaterThanOrEqual(4.5)
     await page.screenshot({ path: test.info().outputPath('collection-action-light-1440.png'), scale: 'css' })
     await page.getByRole('button', { name: '打开设置', exact: true }).click()
-    await page.getByRole('tab', { name: '应用', exact: true }).click()
+    await page.locator('[data-settings-category="application"]').click()
     await page.getByRole('radio', { name: /深色/u }).check()
     await openCollection()
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
@@ -234,7 +258,7 @@ test('TASK-085 J03/J04/C11：库存表原行到目录合并拆分、求购快照
     await writeFile(test.info().outputPath('collection-theme-button-evidence.json'), `${JSON.stringify({ bundle, lightButton, darkButton,
       lightContrast: contrast(lightButton.primary.color, lightButton.primary.background), darkContrast: contrast(darkButton.primary.color, darkButton.primary.background) }, null, 2)}\n`)
     await page.getByRole('button', { name: '打开设置', exact: true }).click()
-    await page.getByRole('tab', { name: '应用', exact: true }).click()
+    await page.locator('[data-settings-category="application"]').click()
     await page.getByRole('radio', { name: /浅色/u }).check()
     await openCollection()
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
@@ -363,7 +387,9 @@ test('TASK-085 J03/J04/C11：库存表原行到目录合并拆分、求购快照
       { fromReferenceIds: ['c'], toReferenceIds: ['c'] },
       { fromReferenceIds: ['d'], toReferenceIds: ['d'] },
     ], '合并 1 · 拆分 0')
-    await expect(reference.locator('section[aria-labelledby="reference-review-title"]')).toContainText('merged')
+    const mergedRow = reference.getByRole('row').filter({ hasText: '合并型号' })
+    await expect(mergedRow).toContainText('已拥有')
+    await expect(mergedRow).toContainText('已确认关联')
     await selectReferenceSource(reference)
     const splitItems = [
       { ...merged, referenceId: 'left', model: '拆分左' },

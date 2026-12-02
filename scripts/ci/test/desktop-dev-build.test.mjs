@@ -43,6 +43,27 @@ function fixture() {
   };
 }
 
+test('工作树的录音候选身份变化会重编主进程，防止普通开发包复用旧认证', () => {
+  const f = fixture();
+  try {
+    f.writeSource('apps/desktop/native/output-device/darwin-arm64/manifest.json', '{}');
+    execFileSync('git', ['add', '-A'], { cwd: f.source });
+    const commit = message => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      'commit', '-qm', message], { cwd: f.source });
+    commit('冻结候选');
+    let build = f.refresh();
+    finishDesktopDevBuild(build, desktopDevBuildInputs(build, {}));
+    f.writeSource('验收.md', '新增观察');
+    build = f.refresh();
+    assert.equal(planDesktopDevBuild(build, desktopDevBuildInputs(build, {})), 'desktop');
+    finishDesktopDevBuild(build, desktopDevBuildInputs(build, {}));
+    execFileSync('git', ['add', '-A'], { cwd: f.source });
+    commit('记录观察');
+    build = f.refresh();
+    assert.equal(planDesktopDevBuild(build, desktopDevBuildInputs(build, {})), 'desktop');
+  } finally { f.cleanup(); }
+});
+
 test('未改动复用产物；仅修改或删除界面文件时只重建 Renderer', () => {
   const f = fixture();
   try {

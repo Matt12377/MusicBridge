@@ -2,6 +2,7 @@ import type { Page } from './library.js';
 import { isCollectionId } from './collection.js';
 import { isCatalogCompletion, isCatalogSnapshotEntry, isReferenceCatalogKey, MAX_CATALOG_REFERENCES, MAX_CATALOG_MATCHES, type CatalogCompletion, type CatalogMatch } from './reference-catalog.js';
 
+export const MAX_COLLECTION_PROGRESS_PAGE_SIZE = 25;
 export const MAX_WANT_TARGETS_PER_REFERENCE = 100;
 export const MAX_COLLECTION_PROGRESS_WANTS = 5_000;
 export const MAX_COLLECTION_PROGRESS_BYTES = 8 * 1024 * 1024;
@@ -98,7 +99,7 @@ export function isWantEntry(v: unknown): v is WantEntry {
     && isReferenceCatalogKey(v.referenceId) && labels(v) && targetFields(v) && timestamp(v.createdAt) && timestamp(v.updatedAt) && v.updatedAt >= v.createdAt;
 }
 export function isWantEntryView(v: unknown): v is WantEntryView { return record(v) && keys(v, ['entry', 'needsReview']) && isWantEntry(v.entry) && typeof v.needsReview === 'boolean'; }
-export function isCollectionProgressPageRequest(v: unknown): v is CollectionProgressPageRequest { return record(v) && keys(v, ['offset', 'limit']) && integer(v.offset) && integer(v.limit, 1, 25); }
+export function isCollectionProgressPageRequest(v: unknown): v is CollectionProgressPageRequest { return record(v) && keys(v, ['offset', 'limit']) && integer(v.offset) && integer(v.limit, 1, MAX_COLLECTION_PROGRESS_PAGE_SIZE); }
 export function isListWantEntriesRequest(v: unknown): v is ListWantEntriesRequest {
   return record(v) && keys(v, ['page', 'bookId', 'revisionId', 'referenceId', 'active']) && isCollectionProgressPageRequest(v.page)
     && (v.bookId === undefined || isReferenceCatalogKey(v.bookId)) && (v.revisionId === undefined || isCollectionId(v.revisionId))
@@ -155,7 +156,7 @@ function metricsFields(v: Record<string, unknown>): v is Record<string, unknown>
     && brands.every(brand => sameCounts(brand.counts, byBrand.get(brand.brand)!));
 }
 function page<T>(v: unknown, guard: (v: unknown) => v is T): v is Page<T> {
-  return record(v) && keys(v, ['items', 'total', 'offset', 'limit', 'hasMore']) && integer(v.total) && integer(v.offset) && integer(v.limit, 1, 25)
+  return record(v) && keys(v, ['items', 'total', 'offset', 'limit', 'hasMore']) && integer(v.total) && integer(v.offset) && integer(v.limit, 1, MAX_COLLECTION_PROGRESS_PAGE_SIZE)
     && array(v.items, guard, v.limit) && v.items.length === Math.min(v.limit, Math.max(0, v.total - v.offset))
     && v.hasMore === (v.offset + v.items.length < v.total) && budget(v);
 }

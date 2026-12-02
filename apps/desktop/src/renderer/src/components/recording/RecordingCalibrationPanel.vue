@@ -29,9 +29,14 @@ const channelOptions: readonly { value: ChannelMode; label: string }[] = [
   { value: 'phase-invert', label: '左右反相 (L / -R)' },
 ]
 
+const emit = defineEmits<{ activity: [active: boolean] }>()
+let unsubscribePlayback: (() => void) | undefined
 const running = ref(false)
+const starting = ref(false)
+watch(() => running.value || starting.value, active => emit('activity', active), { flush: 'sync' })
+defineExpose({ canLeave: () => !running.value && !starting.value })
 const signal = ref<SignalKind>('400')
-const levelDb = ref(-10)
+const levelDb = ref(-20)
 const channelMode = ref<ChannelMode>('stereo')
 const outputDevices = ref<OutputDeviceOption[]>([])
 const selectedSinkId = ref('')
@@ -118,10 +123,10 @@ function applyGains(smooth = true): void {
   const rFactor = channelMode.value === 'left' ? 0 : channelMode.value === 'phase-invert' ? -1 : 1
   gainLeft.gain.cancelScheduledValues(now)
   gainRight.gain.cancelScheduledValues(now)
-  masterGain.gain.cancelScheduledValues(now)
   gainLeft.gain.setTargetAtTime(lFactor, now, ramp)
   gainRight.gain.setTargetAtTime(rFactor, now, ramp)
   if (signal.value !== 'pulse-1k') {
+    masterGain.gain.cancelScheduledValues(now)
     masterGain.gain.setTargetAtTime(amp, now, ramp)
   }
 }
@@ -197,21 +202,31 @@ function attachSource(): void {
 
 async function applySinkDevice(ctx: AudioContext): Promise<void> {
   const sinkCtx = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> }
-  if (typeof sinkCtx.setSinkId !== 'function') return
-  try {
-    await sinkCtx.setSinkId(selectedSinkId.value)
-  } catch {
-    error.value = '无法切换到所选输出设备，已使用系统默认音频输出。'
+  if (!selectedSinkId.value) throw new Error('请先选择校准输出设备。')
+  if (!sinkCtx.setSinkId) {
+    if (selectedSinkId.value !== 'default') throw new Error('此系统无法使用指定声卡。')
+    return
   }
+  const requested = selectedSinkId.value === 'default' ? '' : selectedSinkId.value
+  await sinkCtx.setSinkId(requested)
+  if ('sinkId' in ctx && ctx.sinkId !== requested) throw new Error('所选声卡未生效。')
 }
 
 let alive = true
 let startGeneration = 0
 
 async function startSignal(): Promise<void> {
+  if (running.value || starting.value || !selectedSinkId.value) return
+  starting.value = true
   const gen = ++startGeneration
   error.value = ''
   try {
+    const playback = await window.musicBridge.getPlaybackState()
+    if (gen !== startGeneration || !alive) return
+    if (playback.state !== 'idle' && playback.state !== 'paused') {
+      error.value = '请先暂停播放器，再开启校准信号。'
+      return
+    }
     if (!audioCtx) {
       const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
       audioCtx = new AudioCtor()
@@ -234,7 +249,7 @@ async function startSignal(): Promise<void> {
       merger.connect(audioCtx.destination)
     }
     const ctx = audioCtx
-    if (selectedSinkId.value) await applySinkDevice(ctx)
+    await applySinkDevice(ctx)
     if (!alive || gen !== startGeneration || audioCtx !== ctx) return
     if (ctx.state === 'suspended') await ctx.resume()
     if (!alive || gen !== startGeneration || audioCtx !== ctx) return
@@ -244,13 +259,18 @@ async function startSignal(): Promise<void> {
     if (rafId !== null) cancelAnimationFrame(rafId)
     rafId = requestAnimationFrame(updateMeters)
   } catch {
-    if (alive && gen === startGeneration) error.value = '无法启动音频测试信号，请检查浏览器或系统音频输出权限。'
-    stopSignal()
+    if (alive && gen === startGeneration) {
+      error.value = '所选输出设备无法使用。请检查连接并重新选择声卡。'
+      stopSignal()
+    }
+  } finally {
+    if (gen === startGeneration) starting.value = false
   }
 }
 
 function stopSignal(): void {
   startGeneration++
+  starting.value = false
   running.value = false
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null }
   if (audioCtx && masterGain) {
@@ -258,9 +278,7 @@ function stopSignal(): void {
     masterGain.gain.cancelScheduledValues(now)
     masterGain.gain.setTargetAtTime(0, now, 0.01)
   }
-  setTimeout(() => {
-    if (!running.value) stopSourceOnly()
-  }, 45)
+  stopSourceOnly()
   leftRmsDb.value = -60
   rightRmsDb.value = -60
   leftPeakDb.value = -60
@@ -280,7 +298,7 @@ async function refreshAudioDevices(): Promise<void> {
     const proto = typeof AudioContext !== 'undefined' ? (AudioContext.prototype as unknown as { setSinkId?: unknown }) : undefined
     sinkSupported.value = typeof proto?.setSinkId === 'function'
   } catch {
-    // Ignore device enumeration restriction
+    outputDevices.value = []
   }
 }
 
@@ -290,13 +308,29 @@ watch(signal, () => {
 watch([levelDb, channelMode], () => {
   if (running.value) applyGains(true)
 })
-watch(selectedSinkId, () => {
-  if (audioCtx && running.value) void applySinkDevice(audioCtx)
+function devicesChanged(): void {
+  if (running.value || starting.value) {
+    stopSignal()
+    error.value = '音频设备已变化，校准已停止。请重新确认输出。'
+  }
+  selectedSinkId.value = ''
+  void refreshAudioDevices()
+}
+onMounted(() => {
+  unsubscribePlayback = window.musicBridge.onCoreEvent(event => {
+    if ((running.value || starting.value) && event.event === 'playback.changed' &&
+        !['idle', 'paused'].includes(event.payload.state.state)) {
+      stopSignal()
+      error.value = '播放器已开始输出，校准信号已停止。'
+    }
+  })
+  void refreshAudioDevices()
+  navigator.mediaDevices?.addEventListener('devicechange', devicesChanged)
 })
-
-onMounted(() => { void refreshAudioDevices() })
 onBeforeUnmount(() => {
+  navigator.mediaDevices?.removeEventListener('devicechange', devicesChanged)
   alive = false
+  unsubscribePlayback?.()
   stopSignal()
   if (audioCtx) {
     void audioCtx.close().catch(() => {})
@@ -309,18 +343,18 @@ onBeforeUnmount(() => {
   <section class="cal-panel" data-testid="recording-calibration-panel" aria-labelledby="cal-panel-title">
     <header class="cal-header">
       <div>
-        <p class="cal-kicker">TAPE DECK CALIBRATION</p>
-        <h4 id="cal-panel-title">卡座校准信号发生器 &amp; 双声道电平表</h4>
-        <p class="cal-sub">用于录音前校准磁带灵敏度、偏磁（Bias）、Dolby 参考电平与磁头方位角；采用 15ms 软淡入淡出防爆音。</p>
+        <h4 id="cal-panel-title">校准卡座电平</h4>
+        <p class="cal-sub">选择连接卡座的声卡，与卡座的输入电平表对照调整。</p>
       </div>
       <div class="cal-power">
         <button
           type="button"
           class="cal-toggle"
+          :disabled="!selectedSinkId || starting"
           :class="{ 'is-live': running }"
           @click="running ? stopSignal() : startSignal()"
         >
-          {{ running ? '停止信号输出' : '开启测试信号' }}
+          {{ starting ? '正在连接声卡…' : running ? '停止信号输出' : '开启测试信号' }}
         </button>
       </div>
     </header>
@@ -359,12 +393,13 @@ onBeforeUnmount(() => {
           <input v-model.number="levelDb" type="range" min="-40" max="0" step="0.5" aria-label="输出电平精细调节">
         </div>
 
-        <label v-if="sinkSupported && outputDevices.length" class="cal-field">
+        <label class="cal-field">
           <span>校准输出声卡</span>
           <div class="cal-device-row">
-            <select v-model="selectedSinkId">
-              <option value="">跟随系统默认音频输出</option>
-              <option v-for="dev in outputDevices" :key="dev.deviceId" :value="dev.deviceId">{{ dev.label }}</option>
+            <select v-model="selectedSinkId" :disabled="running || starting">
+              <option disabled value="">选择要校准的输出</option>
+              <option value="default">系统默认输出</option>
+              <option v-for="dev in outputDevices.filter(device => sinkSupported && device.deviceId && device.deviceId !== 'default')" :key="dev.deviceId" :value="dev.deviceId">{{ dev.label }}</option>
             </select>
             <button type="button" class="cal-refresh" @click="refreshAudioDevices">刷新</button>
           </div>
@@ -373,7 +408,7 @@ onBeforeUnmount(() => {
 
       <div class="cal-meters" aria-label="实时双声道电平表">
         <div class="cal-meters-head">
-          <strong>实时输出电平（dBFS）</strong>
+          <strong>生成信号电平（dBFS）</strong>
           <button type="button" class="cal-reset" @click="resetPeaks">清除峰值保持</button>
         </div>
 

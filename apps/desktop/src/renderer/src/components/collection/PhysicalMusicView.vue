@@ -116,7 +116,7 @@ onUnmounted(() => { active = false; ++generation })
       <PhysicalRelations @physical="open" @busy="relationsBusy = $event" />
     </template>
     <template v-else>
-      <header class="page-head"><div><p class="eyebrow">实体音乐 / 收藏</p><h2>音乐，也有实体的一面。</h2><p>CD、商业原版与自录作品各自保留身份；自录内容引用同一盘库存，不再入库一次。</p></div><div class="music-header-tools">
+      <header class="page-head"><div><h2>实体音乐库</h2><p>查找 CD、预录磁带和自己录制的作品。</p></div><div class="music-header-tools">
       <form class="filters" aria-label="筛选实体音乐" @submit.prevent="load(0)"><label class="search-filter"><span class="sr-only">搜索音乐</span><input v-model.trim="query" maxlength="240" placeholder="搜索专辑或艺术家…"></label><label class="kind-filter"><span class="sr-only">介质类别</span><select v-model="kind"><option value="">全部实体音乐</option><option v-for="(label, key) in labels" :key="key" :value="key">{{ label }}</option></select></label><button :disabled="loading">筛选音乐</button></form>
         <button class="primary" aria-label="添加实体音乐" :disabled="saving || !!pending || relationsBusy || !catalog" @click="create"><span aria-hidden="true">＋</span> 添加实体音乐</button></div></header>
 

@@ -105,6 +105,7 @@ const recordingReloadRequired = ref(false)
 const recordingInitialPhysical = ref<RecordingPhysicalSelection>()
 const recordingReservationNavigation = ref<RecordingReservationNavigation>()
 const collectionReturnLocation = ref<CollectionReturnLocation>()
+const studioOutputActive = ref(false)
 const recordingViewRef = ref<{ canLeave: () => boolean; navigationContextKey: () => string } | null>(null)
 const collectionViewRef = ref<{ canLeave: () => boolean; leaveBlockReason: () => string | null } | null>(null)
 const coreState = ref<PublicBridgeState | null>(null)
@@ -2127,6 +2128,7 @@ onUnmounted(() => {
           :reload-required="recordingReloadRequired"
           :initial-physical="recordingInitialPhysical"
           :reservation-navigation="recordingReservationNavigation"
+          @studio-activity="studioOutputActive = $event"
           @initial-physical-consumed="recordingInitialPhysical = undefined"
           @reservation-navigation-consumed="recordingReservationNavigation = undefined"
           @reload-required="recordingReloadRequired = true"
@@ -2449,6 +2451,7 @@ onUnmounted(() => {
     </div>
 
     <BottomPlayer
+      :inert="studioOutputActive"
       :clock-identity="playbackClockIdentity"
       :playback-ready="playbackSyncStatus === 'ready'"
       v-if="!isImmersiveNowPlaying"

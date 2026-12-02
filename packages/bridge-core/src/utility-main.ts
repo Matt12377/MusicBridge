@@ -470,7 +470,7 @@ async function dispatch(
         (request.payload as { rendererClickAtMs?: number }).rendererClickAtMs,
       );
     case 'playback.pause':
-      return runtime.playbackPause();
+      return runtime.playbackPause((request.payload as { target?: import('@music-bridge/contracts').RecordingPlaybackTarget }).target);
     case 'playback.resume':
       return runtime.playbackResume();
     case 'roon.volume.get': return runtime.getVolume();

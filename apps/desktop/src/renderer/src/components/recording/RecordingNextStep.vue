@@ -31,7 +31,7 @@ defineExpose({ focusContext })
   <section class="recording-next-step" data-testid="recording-next-step" aria-labelledby="recording-next-title">
     <div class="next-summary">
       <div class="next-copy">
-        <p class="next-kicker">下一步 · {{ String(nextStep.step).padStart(2, '0') }}</p>
+        <p class="next-kicker">下一步</p>
         <h3 id="recording-next-title">{{ nextStep.title }}</h3>
         <p id="recording-next-description" :role="state.status === 'error' ? 'alert' : 'status'">{{ nextStep.description }}</p>
       </div>

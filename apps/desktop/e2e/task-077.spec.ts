@@ -1,5 +1,5 @@
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
-import { waitForMainWindow } from './main-window.js'
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdtemp, mkdir, writeFile, realpath, readFile, readdir } from 'node:fs/promises'
@@ -18,7 +18,7 @@ async function launch(): Promise<void> {
   app = await electron.launch({ args: testElectronArguments([path.join(root, 'dist/main/index.js')]), cwd: root, env: { ...env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory } })
   page = await waitForMainWindow(app); await page.waitForLoadState('domcontentloaded')
   await expect(page.locator('#home-heading')).toBeVisible()
-  await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
+  await waitForCoreReady(page)
 }
 async function close(): Promise<void> { const running = app; app = undefined; await running?.close() }
 test.beforeEach(async () => {
@@ -86,7 +86,7 @@ test('Completed持久任务在真实App冷启自动生成PDF，公开八API保�
     await page.locator('[data-sidebar-source="recording"]').click()
     await page.getByRole('button', { name: '录音档案', exact: true }).click()
     await page.getByRole('button', { name: `查看录音档案 ${recordingId}`, exact: true }).click()
-    await page.getByRole('button', { name: 'J-Card 与印刷文件', exact: true }).click()
+    await page.getByRole('button', { name: '制作盒卡与 PDF', exact: true }).click()
     const panel = page.getByTestId('recording-print-panel')
     await expect(panel).toBeVisible()
     await panel.getByRole('button', { name: `查看印刷文件 ${artifactId}`, exact: true }).click()
@@ -144,7 +144,7 @@ test('真实schema20旧档案启动不自动补建，用户明确后补由运行
   await page.locator('[data-sidebar-source="recording"]').click()
   await page.getByRole('button', { name: '录音档案', exact: true }).click()
   await page.getByRole('button', { name: `查看录音档案 ${recordingId}`, exact: true }).click()
-  const trigger = page.getByRole('button', { name: 'J-Card 与印刷文件', exact: true }); await trigger.click()
+  const trigger = page.getByRole('button', { name: '制作盒卡与 PDF', exact: true }); await trigger.click()
   const panel = page.getByTestId('recording-print-panel')
   await expect(panel).toContainText('此旧档案没有完成时自动打印请求')
   const create = panel.getByRole('button', { name: '依据现有历史事实补建基础卡片', exact: true })

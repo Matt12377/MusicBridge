@@ -6,5 +6,6 @@ export interface NativeOutputDeviceBuildMetadata {
   candidate: GateBCandidateIdentity | null
 }
 
-export function captureNativeOutputDevice(appDirectory: string): Promise<NativeOutputDeviceBuildMetadata>
-export function verifyNativeOutputDevicePackage(appDirectory: string): Promise<string | undefined>
+export function cleanRecordingRevision(root: string): string | null
+export function captureNativeOutputDevice(appDirectory: string, sourceRoot?: string): Promise<NativeOutputDeviceBuildMetadata>
+export function verifyNativeOutputDevicePackage(appDirectory: string, packagedResources?: string): Promise<string | undefined>

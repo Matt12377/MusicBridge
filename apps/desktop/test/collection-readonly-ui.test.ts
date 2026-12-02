@@ -84,7 +84,7 @@ test('真实收藏模板的列表与详情都有普通刷新入口，未知保�
   const detail = ref<unknown>(), blocked = ref(false), loading = ref(false), refreshing = ref(false)
   let refreshCalls = 0
   const context = {
-    recordPhysicalId: undefined, leaveError: '', selectedView: 'tapes', views: [{ id: 'tapes', label: '收藏音乐库' }],
+    recordPhysicalId: undefined, leaveError: '', selectedView: 'tapes', views: [{ id: 'tapes', label: '磁带收藏' }],
     error: '', notice: '', pending: undefined, receiving: false, returnLocationStale: false, returnLocation: null,
     detail, blocked, loading, refreshing, saving: false, referenceCandidates: () => [], musicNavigation: 0,
     filterDraft: { query: '', brand: '', decade: '', stockState: '' }, brandSuggestions: [], hasFilter: false,

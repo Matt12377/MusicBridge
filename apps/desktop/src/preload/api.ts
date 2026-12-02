@@ -92,6 +92,7 @@ export const DEFAULT_REMOTE_CORE_STATE: RemoteCoreTunnelState = {
 export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalWorkbenchPublicApi, LocalWorkbenchLyricsPublicApi, LocalRelocationPlanPublicApi, LocalSourceWritesPublicApi, LocalLegacyLinksPublicApi, LocalOrganizerPublicApi, LocalArtworkPublicApi, LocalLibraryPublicApi, Partial<LibraryReadPublicApi>, CollectionReadonlyPublicApi, RecordingWorkspacePublicApi, RecordingPrintsPublicApi, RecordingReplicaPublicApi, RecordingDeviceSelectionPublicApi, RecordingRecordsPublicApi, RecordingAttemptsPublicApi, RecordingOutputPublicApi, RecordingPlansPublicApi, CollectionProgressPublicApi, SpreadsheetImportPublicApi, ReferenceCatalogPublicApi, CommandOutboxPublicApi, RecordingBackupsPublicApi, RecordingArchivePublicApi, RecordingProfilesPublicApi, RecordingExecutionPublicApi, PreparedPublicApi, PreparationPublicApi, PreparationZipPublicApi, MasterVersionsPublicApi, MediaPlanningPublicApi, RecordingSourcesPublicApi, SourceCandidatesPublicApi, CollectionPublicApi, PhysicalMusicPublicApi, PhysicalLinksPublicApi, MasterDraftsPublicApi {
   performanceDiagnostics?: import('../shared/performance-transport.js').PerformanceInteractionDiagnostics
   pickCassetteArchive: CassetteCatalogApi['pickCassetteArchive']
+  controlCassettePreview: CassetteCatalogApi['controlCassettePreview']
   importCassetteArchive: CassetteCatalogApi['importCassetteArchive']
   getCassetteReferenceDetail: CassetteCatalogApi['getCassetteReferenceDetail']
   getVolume: () => Promise<VolumeSnapshot>
@@ -156,7 +157,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
     quality: PlaybackQualityPreference,
     rendererClickAtMs?: number,
   ) => Promise<PlaybackSnapshot>
-  pause: () => Promise<PlaybackSnapshot>
+  pause: (target?: import('@music-bridge/contracts').RecordingPlaybackTarget) => Promise<PlaybackSnapshot>
   resume: () => Promise<PlaybackSnapshot>
   stop: () => Promise<PlaybackSnapshot>
   next: () => Promise<PlaybackSnapshot>
@@ -298,6 +299,7 @@ export const PUBLIC_API_KEYS = [
   'adjustSpreadsheetInventory',
   'listSpreadsheetAdjustments',
   'pickCassetteArchive',
+  'controlCassettePreview',
   'importCassetteArchive',
   'getCassetteReferenceDetail',
   'registerReferenceSource',
@@ -530,7 +532,7 @@ export function createPreloadApi(
     quality: PlaybackQualityPreference,
     rendererClickAtMs?: number,
   ) => Promise<PlaybackSnapshot>,
-  pause: () => Promise<PlaybackSnapshot>,
+  pause: (target?: import('@music-bridge/contracts').RecordingPlaybackTarget) => Promise<PlaybackSnapshot>,
   resume: () => Promise<PlaybackSnapshot>,
   stop: () => Promise<PlaybackSnapshot>,
   next: () => Promise<PlaybackSnapshot>,
@@ -770,6 +772,7 @@ export function createPreloadApi(
     ...(recordingExecutionApi ?? { listExecutionAssets: collectionUnavailable, previewExecutionAsset: collectionUnavailable, startExecutionAsset: collectionUnavailable, getExecutionJob: collectionUnavailable, cancelExecutionJob: collectionUnavailable, cancelExecutionRead: collectionUnavailable, verifyExecutionAsset: collectionUnavailable }),
     ...(spreadsheetImportApi ?? { chooseSpreadsheetWorkbook: collectionUnavailable, listSpreadsheetSources: collectionUnavailable, getSpreadsheetSource: collectionUnavailable, getSpreadsheetSourceRows: collectionUnavailable, previewSpreadsheetImport: collectionUnavailable, applySpreadsheetImport: collectionUnavailable, getSpreadsheetImportRevision: collectionUnavailable, listSpreadsheetImportHistory: collectionUnavailable, previewSpreadsheetAdjustment: collectionUnavailable, adjustSpreadsheetInventory: collectionUnavailable, listSpreadsheetAdjustments: collectionUnavailable }),
     pickCassetteArchive: referenceCatalogApi?.pickCassetteArchive ?? collectionUnavailable,
+    controlCassettePreview: referenceCatalogApi?.controlCassettePreview ?? collectionUnavailable,
     importCassetteArchive: referenceCatalogApi?.importCassetteArchive ?? collectionUnavailable,
     getCassetteReferenceDetail: referenceCatalogApi?.getCassetteReferenceDetail ?? collectionUnavailable,
     ...(referenceCatalogApi ?? { registerReferenceSource: collectionUnavailable, previewReferenceSourceZip: collectionUnavailable, registerReferenceSourceZip: collectionUnavailable, listReferenceSourceZipReceipts: collectionUnavailable, listReferenceSources: collectionUnavailable, getReferenceSource: collectionUnavailable, previewCatalogRevision: collectionUnavailable, publishCatalogRevision: collectionUnavailable, getCatalogRevision: collectionUnavailable, setCatalogMatch: collectionUnavailable, getCatalogSnapshot: collectionUnavailable, getCatalogHistory: collectionUnavailable }),

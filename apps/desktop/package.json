@@ -152,7 +152,9 @@
         "to": "output-device/darwin-arm64",
         "filter": [
           "manifest.json",
-          "bin/output-device-helper"
+          "bin/output-device-helper",
+          "GateBComplete.json",
+          "GateBComplete.json.sig"
         ]
       },
       {

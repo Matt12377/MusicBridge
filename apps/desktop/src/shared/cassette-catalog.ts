@@ -1,4 +1,4 @@
-import type { CatalogRevisionDelta, CatalogRevisionDetail, ImportReferenceArchiveCatalogRequest } from '@music-bridge/contracts'
+import type { CassetteArchiveReadProgress, CatalogRevisionDelta, CatalogRevisionDetail, ImportReferenceArchiveCatalogRequest } from '@music-bridge/contracts'
 
 /** 资料档案只通过来源身份和逻辑资产 ID 访问，不公开本地文件路径。 */
 export interface CassetteArchiveSummary {
@@ -40,13 +40,17 @@ export interface CassetteReferenceDetail {
   editionBasis: string
   lengthsEvidence: string
   missingPrimaryReason: string | null
-  sections: readonly { title: string; text: string }[]
+  sections: readonly { title: string; text: string; technical?: true }[]
   assets: readonly CassetteReferenceAsset[]
   unknownFields: readonly string[]
 }
 
+export type CassettePreviewProgress = CassetteArchiveReadProgress | { stage: 'choosing' | 'baseline' | 'cancelling' }
+export interface CassettePreviewControl { id: string; action: 'status' | 'cancel' }
+
 export interface CassetteCatalogApi {
-  pickCassetteArchive(): Promise<CassetteArchivePreview | null>
+  pickCassetteArchive(id?: string): Promise<CassetteArchivePreview | null>
+  controlCassettePreview(request: CassettePreviewControl): Promise<CassettePreviewProgress | null>
   importCassetteArchive(request: ImportReferenceArchiveCatalogRequest): Promise<CatalogRevisionDetail>
   getCassetteReferenceDetail(request: { sha256: string; referenceId: string }): Promise<CassetteReferenceDetail>
 }
