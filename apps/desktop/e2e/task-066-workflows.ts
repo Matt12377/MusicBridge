@@ -1,3 +1,4 @@
+import { waitForCoreReady, waitForMainWindow } from './main-window.js'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { mkdtemp, readFile, rm, mkdir, readdir, writeFile } from 'node:fs/promises'
@@ -157,7 +158,8 @@ export async function verifyBackupRestoreWorkflow({ session, electronEntry, desk
     const oldDatabasePath = path.join(diagnosticDirectory, 'data', 'collection.v1.sqlite')
     const preLaunchDatabaseBytes = await readFile(oldDatabasePath)
     await writeFile(test.info().outputPath('old-database-before-second-launch.sha256'), createHash('sha256').update(preLaunchDatabaseBytes).digest('hex'))
-    session.electronApp = electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: environment }); session.page = page = await electronApp.firstWindow()
+    session.electronApp = electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: environment }); session.page = page = await waitForMainWindow(electronApp)
+    await waitForCoreReady(page)
     await page.setViewportSize({ width: 720, height: 800 })
     await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
     expect(await page.evaluate(() => window.musicBridge.getBackupOverview())).toEqual(history)
@@ -251,7 +253,8 @@ export async function verifyBackupRestoreWorkflow({ session, electronEntry, desk
     await activationPanel.getByText('已切换到恢复工作库；旧库保留，播放不会自动恢复。', { exact: true }).scrollIntoViewIfNeeded()
     await page.screenshot({ path: test.info().outputPath('restored-dataset-active-720.png') })
     await electronApp.close()
-    session.electronApp = electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: environment }); session.page = page = await electronApp.firstWindow()
+    session.electronApp = electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: environment }); session.page = page = await waitForMainWindow(electronApp)
+    await waitForCoreReady(page)
     await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getCoreHealth())).runtime).toBe('ready')
     expect((await page.evaluate(() => window.musicBridge.getBackupOverview())).activations).toEqual(activated)
     expect((await page.evaluate(() => window.musicBridge.listCollection({ offset: 0, limit: 100 }))).items.map(item => item.id)).toEqual([retainedStock.modelId])

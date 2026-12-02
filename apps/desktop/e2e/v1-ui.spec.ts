@@ -70,6 +70,11 @@ function sidebarSearch() {
   return page.getByRole('searchbox', { name: '搜索歌曲或歌手' })
 }
 
+async function waitForRestoredWindow(): Promise<void> {
+  page = await waitForMainWindow(electronApp)
+  await waitForCoreReady(page)
+}
+
 async function expandRecordingDetails(): Promise<void> {
   const details = page.locator('.extra-steps')
   if (!await details.evaluate(element => (element as HTMLDetailsElement).open)) await details.locator(':scope > summary').click()
@@ -1468,12 +1473,14 @@ test('V3 收藏与录音分开，收藏视图支持键盘、搜索返回和收�
   await expect(page.locator('[data-component="RecordingView"]')).toBeVisible()
   await expect(page.locator('[data-component="CollectionView"]')).toHaveCount(0)
   await expect(page.getByRole('button', { name: '新建制作', exact: true })).toBeEnabled()
-  await expect(page.getByText('继续已有草稿，或从 Roon 选一张专辑、几首歌。选曲不会播放、预留磁带或启动录音。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: '制作一盘磁带', exact: true }).getByText('选一张专辑，或把喜欢的曲目编成自己的 A、B 面。', { exact: true })).toBeVisible()
   await collection.click()
   await expect(music).toHaveAttribute('aria-current', 'page')
-  await sidebarSearch().fill('synthetic')
+  const search = page.getByRole('combobox', { name: '搜索歌曲、专辑或艺术家', exact: true })
+  await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.locator('.view-search')).toBeVisible()
-  await sidebarSearch().press('Escape')
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click()
   await expect(page.getByRole('region', { name: '实体音乐库', exact: true })).toBeVisible()
 
   await page.getByRole('button', { name: '收起侧栏' }).click()
@@ -1484,14 +1491,16 @@ test('V3 收藏与录音分开，收藏视图支持键盘、搜索返回和收�
   await expect(page.locator('.music-sidebar')).toHaveCount(1)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: /^(概览|设备|Overview|Equipment)$/ })).toHaveCount(0)
-  await page.getByRole('button', { name: '查看实物收藏 →', exact: true }).click()
+  await page.getByRole('button', { name: '前往实物收藏 →', exact: true }).click()
   await openCollectionView(page, 'tapes')
   await expect(tapes).toHaveAttribute('aria-current', 'page')
   await expect(collection).toHaveAttribute('aria-expanded', 'true')
 })
 
 test('V3 导航不触发播放变更 IPC，保留正在播放的曲目、队列和 Zone', async () => {
-  await sidebarSearch().fill('synthetic')
+  const search = page.getByRole('combobox', { name: '搜索歌曲、专辑或艺术家', exact: true })
+  await search.fill('synthetic')
+  await search.press('Enter')
   await page.getByRole('button', { name: /^播放 Synthetic Track 1(?: · .+)?$/ }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
   await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getPlaybackState())).state).toBe('playing')
@@ -1515,10 +1524,10 @@ test('V3 导航不触发播放变更 IPC，保留正在播放的曲目、队列�
   await page.locator('[data-sidebar-source="recording"]').click()
   await expect(page.locator('[data-component="RecordingView"]')).toBeVisible()
   await expect(page.locator('.global-player')).toBeVisible()
-  await page.getByRole('button', { name: '查看实物收藏 →', exact: true }).click()
+  await page.getByRole('button', { name: '前往实物收藏 →', exact: true }).click()
   await sourceButton('home').click()
-  await expect(sidebarSearch()).toHaveValue('synthetic')
-  const restoredSearch = page.getByRole('region', { name: 'synthetic', exact: true })
+  await expect(search).toHaveValue('synthetic')
+  const restoredSearch = page.getByRole('region', { name: '搜索结果', exact: true })
   await expect(restoredSearch.getByRole('heading', { name: 'synthetic', exact: true })).toBeVisible()
   await expect(restoredSearch.getByRole('button', { name: /^播放 Synthetic Track 1(?: · .+)?$/ })).toBeVisible()
   const after = await page.evaluate(() => window.musicBridge.getPlaybackState())
@@ -1609,7 +1618,7 @@ test('V3 真实库存录入、实例化与刷新后数量保持一致', async ()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE
   electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) })
-  page = await electronApp.firstWindow()
+  await waitForRestoredWindow()
   await openCollectionView(page, 'tapes')
   await page.getByRole('button', { name: /合成品牌 库存验收磁带/ }).click()
   await selectModelPage(page, '概览')
@@ -1780,9 +1789,9 @@ test('V3 实物照片原生导入、代表图与重启持久化，不预分配�
   await expect(card.locator('.collection-photo')).toBeInViewport()
   await expect.poll(() => card.locator('img').evaluate(el => (el as HTMLImageElement).naturalWidth)).toBe(1200)
   await page.getByRole('textbox', { name: '关键词', exact: true }).fill('不会命中的筛选')
-  await page.getByRole('button', { name: '筛选', exact: true }).click()
+  await page.getByRole('form', { name: '搜索我的磁带' }).getByRole('button', { name: '搜索', exact: true }).click()
   await expect(page.getByText('没有符合筛选的型号', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '清除', exact: true }).click()
+  await page.getByRole('button', { name: '清除筛选', exact: true }).click()
   await expect(card).toBeVisible()
   await page.screenshot({ path: test.info().outputPath('photos-wall.png') })
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -1791,7 +1800,7 @@ test('V3 实物照片原生导入、代表图与重启持久化，不预分配�
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE
   electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) })
-  page = await electronApp.firstWindow()
+  await waitForRestoredWindow()
   await openCollectionView(page, 'tapes')
   await page.getByRole('button', { name: /照片验收品牌 照片验收型号/ }).click()
   expect((await detail()).model.featuredPhoto!.id).toBe(selected)
@@ -1934,7 +1943,7 @@ test('V3 实体音乐库录入原版 CD，重启后仍在且不改变空白库�
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE
   electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) })
-  page = await electronApp.firstWindow()
+  await waitForRestoredWindow()
   await openCollectionView(page, 'music')
   const card = page.getByRole('button', { name: /原版 CD · 2 张 合成唱片/ })
   await card.click()
@@ -2058,7 +2067,7 @@ test('V3 Roon 关联闭环：取消、确认、矩阵、双向导航与重启重
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory, MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY: '1' }
   delete environment.NETEASE_COOKIE
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   expect((await page.evaluate(id => window.musicBridge.getDigitalRuntime(id), digitalId)).status).toBe('needs-resolution')
   await enterPhysical()
   await page.getByRole('button', { name: '查看数字关联详情', exact: true }).click()
@@ -2168,7 +2177,7 @@ test('V3 录音选曲草稿：取消不写入、跨专辑选曲、排序与重�
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click()
   await page.locator('.draft-card').filter({ hasText: '跨专辑私人精选' }).click()
   const restored = await page.evaluate(id => window.musicBridge.getMasterDraft(id), id)
@@ -2205,8 +2214,8 @@ test('V3 录音选曲源绑定入口不要求默认目录授权', async () => {
   })
   await page.locator('[data-sidebar-source="recording"]').click()
   await page.locator('.draft-card').filter({ hasText: '源验证入口' }).click()
-  await expect(page.getByRole('button', { name: '处理源', exact: true }).first()).toBeEnabled()
-  await page.getByRole('button', { name: '处理源', exact: true }).first().click()
+  await expect(page.getByRole('button', { name: '核对音源', exact: true }).first()).toBeEnabled()
+  await page.getByRole('button', { name: '核对音源', exact: true }).first().click()
   await expect(page.locator('section.source-panel.is-inline')).toBeVisible()
   await expect(page.getByRole('button', { name: '授权一个源目录', exact: true })).toBeEnabled()
   expect(saved.trackIds).toHaveLength(1)
@@ -2224,7 +2233,7 @@ test('V3 录音选曲源验证：原生选择到 SQLite、人工确认、离线�
     return window.musicBridge.appendMasterDraft({ commandId: crypto.randomUUID(), title: '实际源验证合成', programType: 'compilation', references: [tracks.items[0]!.reference], userConfirmed: true })
   })
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '实际源验证合成' }).click()
-  const trigger = page.getByRole('button', { name: '处理源', exact: true }).first(); await trigger.click()
+  const trigger = page.getByRole('button', { name: '核对音源', exact: true }).first(); await trigger.click()
   const panel = page.locator('section.source-panel.is-inline')
   expect((await page.evaluate(() => window.musicBridge.listRecordingSourceRoots())).roots).toEqual([])
   await electronApp.evaluate(({ dialog }) => { dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] }) })
@@ -2237,16 +2246,18 @@ test('V3 录音选曲源验证：原生选择到 SQLite、人工确认、离线�
   await electronApp.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }) }, sourceFile)
   await loseNextOutboxReceipt(electronApp, 'recordingSources.choose', '合成校验回执丢失')
   await panel.getByRole('button', { name: '选择文件并校验', exact: true }).click()
-  await expect(panel.getByRole('button', { name: '重试原操作', exact: true })).toBeVisible()
-  await panel.getByRole('button', { name: '重试原操作', exact: true }).click()
   await expect(panel.getByText('source-e2e.wav', { exact: true })).toBeVisible()
+  // 原操作的校验任务已经落库，丢失传输回执后应恢复同一份结果。
+  await expect(panel.getByRole('button', { name: '重试原操作', exact: true })).toHaveCount(0)
+  const jobsBeforeConfirm = (await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId)).tracks[0]!.jobs
+  expect(jobsBeforeConfirm).toHaveLength(1)
   await expect(panel.getByRole('button', { name: '确认曲目对应', exact: true })).toBeDisabled()
   await panel.getByLabel('我已核对这份文件对应「合成关联曲目」', { exact: true }).check()
   await panel.getByRole('button', { name: '确认曲目对应', exact: true }).click()
   await expect(panel.getByRole('status').filter({ hasText: '源验证条件已满足' })).toBeVisible()
   expect((await page.evaluate(id => window.musicBridge.getMasterDraft(id), saved.draftId)).sourceLockEligible).toBe(true)
   expect((await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId)).sourceLockEligible).toBe(true)
-  expect((await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId)).tracks[0]!.jobs).toHaveLength(1)
+  expect((await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId)).tracks[0]!.jobs.map(job => job.id)).toEqual([jobsBeforeConfirm[0]!.id])
   expect(JSON.stringify(await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId))).not.toContain(sourceRoot)
   expect(await readFile(sourceFile)).toEqual(bytes)
   for (const size of [{ width: 1440, height: 900 }, { width: 720, height: 480 }]) {
@@ -2263,7 +2274,7 @@ test('V3 录音选曲源验证：原生选择到 SQLite、人工确认、离线�
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '实际源验证合成' }).click()
   expect((await page.evaluate(id => window.musicBridge.getDraftSources(id), saved.draftId)).sourceLockEligible).toBe(true)
   expect((await page.evaluate(() => window.musicBridge.listCollection({ offset: 0, limit: 20 }))).total).toBe(0)
@@ -2327,7 +2338,7 @@ test('V3 分面与库存：浏览不写入，明确预留、取消与冷启动�
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.ELECTRON_RUN_AS_NODE
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   expect((await page.evaluate(id => window.musicBridge.getRecordingWorkspaceContext(id), fixture.draftId))?.selection.planId).toBe(reservedPlans[0]!.id)
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '分面预留合成' }).click()
   await page.locator('.workbench-main').getByRole('button', { name: '估算分面与选带', exact: true }).click()
@@ -2452,7 +2463,7 @@ test('V3 母版冻结：正式 IPC 复核源、回执重试、帧级历史与冷
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '版本冻结合成' }).click()
   await expandRecordingDetails(); await page.locator('.extra-steps').getByRole('button', { name: '母版与版本', exact: true }).click()
   await expect(page.getByText('查看布局 L1', { exact: true })).toBeVisible()
@@ -2722,7 +2733,7 @@ test('V3 Logic 工作区：原生授权、确认复制、回执重试、Finder �
   expect(mainExceptions).toEqual([])
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_UI_E2E_OFFLINE: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   captureMainLifecycle(electronApp)
   await electronApp.evaluate(() => { process.on('uncaughtExceptionMonitor', error => { process.stdout.write('TASK078_UNCAUGHT ' + JSON.stringify({ message: error.message, stack: error.stack }) + '\n') }) })
   observePage(page)
@@ -2764,7 +2775,7 @@ test('V3 Logic 工作区：原生授权、确认复制、回执重试、Finder �
     return { request, datasetId, rejection, preRestartStatus: receipt.status }
   }, history.workspaces[0]!.id)
   await electronApp.close()
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   observePage(page)
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: 'Logic 工作区合成' }).click()
   // 第二次退出时仍在 Logic 子页；冷启应恢复同一页与原回执，而不是回到工作台重新选择。
@@ -2899,7 +2910,7 @@ for (const emptyB of [false, true]) test(`V3 PREP：原始 Render 保存、人�
   await panel.getByRole('button', { name: '关闭', exact: true }).click(); await expect(trigger).toBeFocused()
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }; delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: 'PREP 合成草稿' }).click(); await expandRecordingDetails(); await page.locator('.extra-steps').getByRole('button', { name: 'Render 与 PREP', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'PREP 1', exact: true })).toBeVisible(); expect(await page.evaluate(id => window.musicBridge.listPrepared(id), draft.draftId)).toEqual(history)
   await page.locator('section.prepared-panel.is-inline').getByRole('button', { name: '关闭', exact: true }).click()
@@ -3106,7 +3117,7 @@ test('V3 执行资产：Profile 与本次参数、明确编译、回执重试和
   }
   await panel.getByRole('button', { name: '关闭', exact: true }).click(); await expect(trigger).toBeFocused(); await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }; delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '执行资产合成草稿' }).click(); await page.getByRole('button', { name: '录音参数与执行资产', exact: true }).click()
   await expect(page.getByRole('heading', { name: '执行资产 1', exact: true })).toBeVisible(); expect(await page.evaluate(id => window.musicBridge.listExecutionAssets(id), draft.draftId)).toEqual(history)
   await page.getByRole('button', { name: '归档此执行资产', exact: true }).click()
@@ -3235,10 +3246,11 @@ test('V3 执行资产固定原生构建：真实转换、文件验证与冷启�
   await electronApp.close()
   const environment: NodeJS.ProcessEnv = { ...process.env, MUSIC_BRIDGE_UI_E2E: '1', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_BUNDLED_CONVERTER_GATE: '1', MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: diagnosticDirectory }
   delete environment.NETEASE_COOKIE; delete environment.MUSIC_BRIDGE_SYNTHETIC_ROON_LIBRARY
-  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); page = await electronApp.firstWindow()
+  electronApp = await electron.launch({ args: testElectronArguments([electronEntry]), cwd: desktopRoot, env: electronEnvironment(environment) }); await waitForRestoredWindow()
   await page.locator('[data-sidebar-source="recording"]').click(); await page.locator('.draft-card').filter({ hasText: '固定原生构建合成草稿' }).click()
-  await page.getByRole('button', { name: '录音参数与执行资产', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '执行资产 1', exact: true })).toBeVisible()
+  const restoredPanel = page.locator('section.execution-panel.is-inline')
+  await expect(restoredPanel.getByRole('heading', { name: '录音参数与执行资产', exact: true })).toBeVisible()
+  await expect(restoredPanel.getByRole('heading', { name: '执行资产 1', exact: true })).toBeVisible()
   expect(await page.evaluate(id => window.musicBridge.listExecutionAssets(id), draft.draftId)).toEqual(history)
   await page.getByRole('button', { name: '重新验证此资产', exact: true }).click()
   await expect(page.getByText('本次文件验证通过', { exact: true })).toBeVisible()
