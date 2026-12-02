@@ -142,6 +142,14 @@ test('生产owner在同一持久dataset重启后沿用身份与业务数据；te
   t.after(() => second.close());
   assert.equal(second.datasetId, identity); assert.equal(second.collection.list(page).total, 1);
   assert.equal(second.recordingDeviceSelection, undefined);
+  const candidates = { version: 1, id: randomUUID(), command: 'recordingDevice.candidates', payload: {}, expectedDatasetId: identity } as const;
+  assert.deepEqual(await second.dispatch(candidates), {
+    candidates: [], selected: null, blockedReason: 'NO_DEVICE_CATALOG', deviceOpened: false, gateB: 'NOT_RUN', formalReady: false,
+  });
+  await assert.rejects(second.dispatch({ ...candidates, expectedDatasetId: randomUUID() }), /工作库/u);
+  const { expectedDatasetId: _scope, ...unscoped } = candidates;
+  await assert.rejects(second.dispatch(unscoped), /工作库/u);
+  await assert.rejects(second.dispatch({ ...candidates, command: 'recordingDevice.select', payload: { endpointId: 'synthetic' } }), { code: 'NO_DEVICE_CATALOG' });
   await second.commitBoot(); await second.close();
 });
 

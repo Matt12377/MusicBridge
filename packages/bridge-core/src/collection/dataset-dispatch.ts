@@ -8,7 +8,7 @@ import {isLocalRelocationCommand,isLocalRelocationInternalCommand} from '@music-
 import { isScanPreparedBatch } from './local-scan-store.js';
 import { loadCassetteArchive } from './cassette-archive.js';
 import { isLocalScanCommand, isLocalScanInternalCommand, isLocalCatalogCommand, isLocalCatalogInternalCommand, validateIpcRequest, validateIpcInternalRequest } from '@music-bridge/contracts';
-import { IPC_VERSION, isCommandOutboxExecute, type IpcCommand, type IpcCommandPayloads, type IpcRequest } from '@music-bridge/contracts';
+import { IPC_VERSION, isCommandOutboxExecute, type IpcCommand, type IpcCommandPayloads, type IpcRequest, type RecordingDeviceCandidates } from '@music-bridge/contracts';
 import { CollectionError, type CollectionRepository } from './repository.js';
 import { BridgeError } from '../shared/errors.js';
 import { RecordingReplicaError } from '../recording/replica-error.js';
@@ -318,7 +318,8 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
     case 'recordingReplica.get': return recordingReplicaFor(runtime).get(request.payload as IpcCommandPayloads['recordingReplica.get']);
     case 'recordingReplica.stop': return recordingReplicaFor(runtime).stop(request.payload as IpcCommandPayloads['recordingReplica.stop']);
     case 'recordingReplica.control': return recordingReplicaFor(runtime).control(request.payload as IpcCommandPayloads['recordingReplica.control']);
-    case 'recordingDevice.candidates': return recordingDeviceFor(runtime).list();
+    case 'recordingDevice.candidates': return runtime.recordingDeviceSelection?.list()
+      ?? { candidates: [], selected: null, blockedReason: 'NO_DEVICE_CATALOG', deviceOpened: false, gateB: 'NOT_RUN', formalReady: false } satisfies RecordingDeviceCandidates;
     case 'recordingDevice.select': return recordingDeviceFor(runtime).select(request.payload as IpcCommandPayloads['recordingDevice.select']);
     case 'recordingRecords.list': return recordingRecordsFor(runtime).list(request.payload as IpcCommandPayloads['recordingRecords.list']);
     case 'recordingRecords.get': return recordingRecordsFor(runtime).get(request.payload as IpcCommandPayloads['recordingRecords.get']);

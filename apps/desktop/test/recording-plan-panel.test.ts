@@ -88,6 +88,29 @@ test('实际SFC读取失败展示alert和重试，不显示空历史结论', asy
   assert.ok(panel.all().some(node => node.props.role === 'alert')); assert.match(panel.text(), /读取失败/u); assert.doesNotMatch(panel.text(), /尚无已冻结计划|private/u)
   assert.equal(panel.button('刷新计划资料').props.disabled, false)
 })
+test('设备目录读取失败可单独重试，四种已知阻断显示中文原因并保持设备未选', async t => {
+  const f = fixture()
+  const outcomes = [
+    ['NO_DEVICE_CATALOG', '当前工作库的输出设备目录不可用'],
+    ['NO_CANDIDATES', '没有可用的输出设备'],
+    ['HELPER_UNAVAILABLE', '输出设备助手未就绪'],
+    ['OUTPUT_RUN_UNVERIFIED', '上次输出尚未确认安全停止'],
+  ] as const
+  let reads = 0
+  const panel = await mounted(t, { ...f.api, async listRecordingDeviceCandidates() {
+    if (!reads++) throw new Error('模拟 IPC 断开')
+    return { candidates: [], selected: null, blockedReason: outcomes[reads - 2]![0], deviceOpened: false, gateB: 'NOT_RUN', formalReady: false }
+  } })
+  assert.match(panel.text(), /设备候选读取失败/u)
+  for (const [code, explanation] of outcomes) {
+    await panel.click('重新读取设备候选')
+    assert.ok(panel.text().includes(explanation))
+    assert.ok(!panel.text().includes(code))
+    assert.doesNotMatch(panel.text(), /设备候选读取失败/u)
+    assert.equal(panel.all().find(node => node.props.id === 'plan-output-device')?.props.disabled, true)
+  }
+  assert.deepEqual(f.calls, [])
+})
 test('无设备子面板常驻接收明确历史版本，未选择时不自动绑定首份计划', async t => {
   const f = fixture(), panel = await mounted(t, f.api)
   const output = () => panel.all().find(node => node.props['data-testid'] === 'output-panel-embedding')

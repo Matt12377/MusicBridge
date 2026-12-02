@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import type { MasterDraft, RecordingPreflightCheck, RecordingSessionOverrides } from '@music-bridge/contracts'
+import type { MasterDraft, RecordingDeviceBlockReason, RecordingPreflightCheck, RecordingSessionOverrides } from '@music-bridge/contracts'
 import { createRecordingPlanController, type RecordingPlanContext } from './recording-plan-controller'
 import RecordingOutputPanel from './RecordingOutputPanel.vue'
 import RecordingAttemptPanel from './RecordingAttemptPanel.vue'
@@ -22,6 +22,12 @@ const shown = computed(() => state.value.proposal ?? state.value.version)
 const settings = computed(() => shown.value?.profileSnapshot.settings)
 const history = computed(() => state.value.versions.slice(historyPage.value * 12, (historyPage.value + 1) * 12))
 const modes = { direct: 'Direct 编译', 'direct-converted': 'Direct 转换', 'prepared-reference': 'PREP 原件引用', 'prepared-derivative': 'PREP 独立派生' }
+const deviceBlockMessages: Record<RecordingDeviceBlockReason, string> = {
+  NO_DEVICE_CATALOG: '当前工作库的输出设备目录不可用。可在下方查看独立的无设备检查。',
+  NO_CANDIDATES: '没有可用的输出设备。请连接或启用声卡后重新读取。',
+  HELPER_UNAVAILABLE: '输出设备助手未就绪。请核对 Mousa 安装是否完整后重新读取。',
+  OUTPUT_RUN_UNVERIFIED: '上次输出尚未确认安全停止。请先核对运行记录，再重新读取设备候选。',
+}
 const categories: Record<RecordingPreflightCheck['category'], string> = { versions: '母版与布局版本', sources: '实际源文件', execution: '执行资产', archive: '归档完整性', 'physical-copy': '实体副本与预留', capacity: '时间线与容量', profile: '参数与设备兼容', backend: '输出后端 Gate B' }
 const reasons: Record<string, string> = {
   VERSION_MISMATCH: '冻结版本或谱系不一致', SOURCE_INVALID: '实际源文件或授权不可用', EXECUTION_INVALID: '执行资产完整性未通过', ARCHIVE_INVALID: '归档文件或授权不可用', COPY_UNAVAILABLE: '实体副本或预留不可用', CAPACITY_EXCEEDED: '容量不足', PROFILE_MISMATCH: '参数或格式不一致', COMPATIBILITY_UNCONFIRMED: '设备兼容尚未确认', BACKEND_NOT_CERTIFIED: '这套输出设备和软件版本尚未完成实机验证。你可以继续编辑制作。', NOT_CHECKED: '本项尚未核验', READ_FAILED: '本项读取失败',
@@ -68,7 +74,7 @@ onBeforeUnmount(() => { controller.dispose(); if (!props.inline) dialog.value?.c
       <p v-if="state.deviceStatus === 'unread' || state.deviceStatus === 'loading'" role="status">正在读取输出设备候选；尚未打开设备。</p>
       <p v-else-if="state.deviceStatus === 'error'" role="alert">{{ state.deviceError }}</p>
       <template v-else-if="state.deviceCandidates">
-        <p v-if="state.deviceCandidates.blockedReason" role="status">设备候选暂不可用：{{ state.deviceCandidates.blockedReason }}；没有自动改用默认输出。</p>
+        <p v-if="state.deviceCandidates.blockedReason" role="status">{{ deviceBlockMessages[state.deviceCandidates.blockedReason] }}</p>
         <label for="plan-output-device">本次输出端点</label>
         <select id="plan-output-device" :value="state.outputSelection?.endpointId ?? ''" :disabled="state.selectingDevice || !state.deviceCandidates.candidates.some(item => item.available)" @change="selectDevice"><option value="">请明确选择一个可用端点</option><option v-for="candidate in state.deviceCandidates.candidates" :key="candidate.endpointId" :value="candidate.endpointId" :disabled="!candidate.available">{{ candidate.label }}{{ candidate.available ? '' : '（当前不可用）' }}</option></select>
         <p v-if="state.outputSelection" class="muted">本次选择 {{ state.outputSelection.endpointId }} · 代际 {{ short(state.outputSelection.selectionGeneration) }}。此选择本身不代表 Gate B 已认证。</p>
