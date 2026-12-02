@@ -136,8 +136,23 @@ function handleEscape(event: KeyboardEvent): void {
     close()
   }
 }
-onMounted(async () => { await nextTick(); if (!props.inline) dialog.value?.showModal(); heading.value?.focus?.({ preventScroll: true }); void poll() })
-onBeforeUnmount(() => { alive = false; if (timer) clearTimeout(timer); if (!props.inline) dialog.value?.close() })
+function handlePageEscape(event: KeyboardEvent): void {
+  // 点击说明文字或操作按钮消失后，键盘事件可能直接落在页面上。
+  if (event.key === 'Escape' && event.target === document.body && !document.querySelector('dialog[open]')) handleEscape(event)
+}
+onMounted(async () => {
+  if (props.inline && typeof document !== 'undefined') document.addEventListener('keydown', handlePageEscape)
+  await nextTick()
+  if (!props.inline) dialog.value?.showModal()
+  heading.value?.focus?.({ preventScroll: true })
+  void poll()
+})
+onBeforeUnmount(() => {
+  alive = false
+  if (timer) clearTimeout(timer)
+  if (props.inline && typeof document !== 'undefined') document.removeEventListener('keydown', handlePageEscape)
+  if (!props.inline) dialog.value?.close()
+})
 </script>
 
 <template>
