@@ -1358,7 +1358,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const sourceCandidates = createSourceCandidateService({ store: collection.sources, drafts: collection.drafts, sources });
   const mediaPlanning = createMediaPlanningCoordinator({ store: collection.media, drafts: collection.drafts, sources });
   const masterVersions = createMasterVersionsCoordinator({ store: collection.versions, mediaStore: collection.media, media: mediaPlanning, drafts: collection.drafts, sourceStore: collection.sources, sources });
-  const preparation = createPreparationCoordinator({ store: collection.preparations, sourceStore: collection.sources, sources });
+  const preparation = createPreparationCoordinator({ store: collection.preparations, sourceStore: collection.sources, sources, ...(options.recordingConverter ? { converter: options.recordingConverter } : {}) });
   const preparationZips = createPreparationZipCoordinator({
     store: collection.preparationZips, preparations: collection.preparations, datasetId: identity.datasetId, assertDataset,
     protectedRoots: () => [...collection.sources.roots(), ...collection.preparations.destinations(), ...collection.archive.candidates().map(candidate => candidate.parent), ...collection.archive.operations().flatMap(operation => operation.owned ? [operation.owned.archive.root] : []), ...(options.backupContentBinding?.protectedRoots ?? []), ...(options.backupPrivateRoot ? [options.backupPrivateRoot] : [])],

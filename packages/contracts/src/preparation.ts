@@ -4,8 +4,8 @@ import { isDraftText } from './master-drafts.js';
 export interface PreviewPreparationRequest { layoutVersionId: string; destinationId: string }
 export interface StartPreparationRequest extends PreviewPreparationRequest { commandId: string; proposalFingerprint: string; userConfirmed: true }
 export interface PreparationDestination { id: string; label: string; authorized: boolean }
-export interface PreparationProposal { draftId: string; masterVersionId: string; layoutVersionId: string; destinationId: string; contentHash: string; timelineHash: string; trackCount: number; bytes: number; proposalFingerprint: string; executionReady: false }
-export type PreparationFailure = 'SOURCE_INVALID' | 'DESTINATION_INVALID' | 'IO_ERROR' | 'DISK_FULL' | 'CANCELLED';
+export interface PreparationProposal { draftId: string; masterVersionId: string; layoutVersionId: string; destinationId: string; contentHash: string; timelineHash: string; trackCount: number; bytes: number; dsdWorkingCopies?: number; proposalFingerprint: string; executionReady: false }
+export type PreparationFailure = 'SOURCE_INVALID' | 'DESTINATION_INVALID' | 'CONVERSION_REQUIRED' | 'IO_ERROR' | 'DISK_FULL' | 'CANCELLED';
 export interface PreparationJob { id: string; draftId: string; layoutVersionId: string; destinationId: string; state: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'; completedTracks: number; totalTracks: number; workspaceId?: string; failure?: PreparationFailure }
 /** 完成只证明导出时副本完整；用户可以编辑，后续 PREP 导入必须独立验证。 */
 export interface PreparationWorkspace { id: string; draftId: string; masterVersionId: string; layoutVersionId: string; destinationId: string; createdAt: string; manifestHash: string; trackCount: number; bytes: number; kind: 'logic-working-copy'; executionReady: false }
@@ -29,13 +29,13 @@ export function isPreparationDestination(v: unknown): v is PreparationDestinatio
 export function isPreviewPreparationRequest(v: unknown): v is PreviewPreparationRequest { return record(v) && keys(v, ['layoutVersionId', 'destinationId']) && isCollectionId(v.layoutVersionId) && isCollectionId(v.destinationId); }
 export function isStartPreparationRequest(v: unknown): v is StartPreparationRequest { return record(v) && keys(v, ['layoutVersionId', 'destinationId', 'commandId', 'proposalFingerprint', 'userConfirmed']) && isCollectionId(v.layoutVersionId) && isCollectionId(v.destinationId) && isCollectionId(v.commandId) && typeof v.proposalFingerprint === 'string' && /^[a-f0-9]{64}$/u.test(v.proposalFingerprint) && v.userConfirmed === true; }
 export function isPreparationProposal(v: unknown): v is PreparationProposal {
-  return record(v) && keys(v, ['draftId','masterVersionId','layoutVersionId','destinationId','contentHash','timelineHash','trackCount','bytes','proposalFingerprint','executionReady']) && ['draftId','masterVersionId','layoutVersionId','destinationId'].every(k => isCollectionId(v[k])) && hash(v.contentHash) && hash(v.timelineHash) && hash(v.proposalFingerprint) && integer(v.trackCount, 1, 200) && integer(v.bytes, 1, 200 * 68_719_476_736) && v.executionReady === false;
+  return record(v) && keys(v, ['draftId','masterVersionId','layoutVersionId','destinationId','contentHash','timelineHash','trackCount','bytes','dsdWorkingCopies','proposalFingerprint','executionReady']) && ['draftId','masterVersionId','layoutVersionId','destinationId'].every(k => isCollectionId(v[k])) && hash(v.contentHash) && hash(v.timelineHash) && hash(v.proposalFingerprint) && integer(v.trackCount, 1, 200) && (v.dsdWorkingCopies === undefined || integer(v.dsdWorkingCopies, 1, v.trackCount)) && integer(v.bytes, 1, 200 * 68_719_476_736) && v.executionReady === false;
 }
 export function isPreparationJob(v: unknown): v is PreparationJob {
   if (!record(v) || !keys(v, ['id','draftId','layoutVersionId','destinationId','state','completedTracks','totalTracks','workspaceId','failure']) || !['id','draftId','layoutVersionId','destinationId'].every(k => isCollectionId(v[k])) || !integer(v.totalTracks, 1, 200) || !integer(v.completedTracks, 0, v.totalTracks)) return false;
   if (v.state === 'completed') return isCollectionId(v.workspaceId) && v.completedTracks === v.totalTracks && v.failure === undefined;
   if (v.workspaceId !== undefined) return false;
-  if (v.state === 'failed') return ['SOURCE_INVALID','DESTINATION_INVALID','IO_ERROR','DISK_FULL'].includes(String(v.failure));
+  if (v.state === 'failed') return ['SOURCE_INVALID','DESTINATION_INVALID','CONVERSION_REQUIRED','IO_ERROR','DISK_FULL'].includes(String(v.failure));
   if (v.state === 'cancelled') return v.failure === 'CANCELLED';
   return ['running','interrupted'].includes(String(v.state)) && v.failure === undefined;
 }

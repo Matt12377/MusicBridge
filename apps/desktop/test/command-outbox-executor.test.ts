@@ -85,6 +85,9 @@ for (const spec of nativeCases) {
     assert.equal(f.picks.length, 1)
     assert.equal(f.picks[0]?.title, spec.title)
     assert.deepEqual(f.picks[0]?.properties, spec.properties)
+    if (spec.command === 'recordingSources.choose') {
+      assert.deepEqual(f.picks[0]?.filters?.[0]?.extensions, ['wav', 'wave', 'flac', 'aiff', 'aif', 'dsf', 'dff'])
+    }
     const write = f.calls.find((call) => call.command === spec.write)!
     assert.equal(write.expectedDatasetId, datasetId)
     assert.deepEqual(write.payload, spec.command === 'recordingSources.choose' ? { selection: spec.payload, absolutePath: selectedPath } : { ...spec.payload, absolutePath: selectedPath })

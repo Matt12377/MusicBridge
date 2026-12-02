@@ -1065,7 +1065,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const sourceCandidates = options.collectionRepository && sources ? createSourceCandidateService({ store: options.collectionRepository.sources, drafts: options.collectionRepository.drafts, sources }) : undefined;
   const mediaPlanning = options.collectionRepository ? createMediaPlanningCoordinator({ store: options.collectionRepository.media, drafts: options.collectionRepository.drafts, ...(sources ? { sources } : {}) }) : undefined;
   const masterVersions = options.collectionRepository && sources && mediaPlanning ? createMasterVersionsCoordinator({ store: options.collectionRepository.versions, mediaStore: options.collectionRepository.media, media: mediaPlanning, drafts: options.collectionRepository.drafts, sourceStore: options.collectionRepository.sources, sources }) : undefined;
-  const preparation = options.collectionRepository && sources ? createPreparationCoordinator({ store: options.collectionRepository.preparations, sourceStore: options.collectionRepository.sources, sources }) : undefined;
+  const preparation = options.collectionRepository && sources ? createPreparationCoordinator({ store: options.collectionRepository.preparations, sourceStore: options.collectionRepository.sources, sources, ...(options.recordingConverter ? { converter: options.recordingConverter } : {}) }) : undefined;
   const preparationZips = options.collectionRepository && options.collectionDatasetIdentity ? createPreparationZipCoordinator({
     store: options.collectionRepository.preparationZips,
     preparations: options.collectionRepository.preparations,

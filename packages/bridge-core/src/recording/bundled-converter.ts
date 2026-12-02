@@ -24,7 +24,9 @@ export async function loadBundledConverter(root: string, expectedHash: string | 
     const m: unknown = JSON.parse(bytes.toString('utf8'));
     if (!object(m) || !keys(m, ['schemaVersion','platform','arch','minimumMacOS','sourceSha256','license','build']) || m.schemaVersion !== 1 || m.platform !== 'darwin' || m.arch !== 'arm64' || m.minimumMacOS !== '13.0' || m.sourceSha256 !== ffmpegBuildPolicy.source.sha256 || m.license !== 'LGPL-2.1-or-later' || !object(m.build)) return conversionFail('BACKEND_CHANGED');
     const b = m.build;
-    if (!keys(b, ['version','ffmpeg','ffprobe','dependencies','components']) || b.version !== '8.1.2' || !Array.isArray(b.dependencies) || b.dependencies.length !== ffmpegBuildPolicy.libraries.length || !Array.isArray(b.components) || b.components.length !== ffmpegBuildPolicy.libraries.length) return conversionFail('BACKEND_CHANGED');
+    const expectedKeys = ['version','ffmpeg','ffprobe','dependencies','components'];
+    if (b.dsd64Recording === true) expectedKeys.push('dsd64Recording');
+    if (!keys(b, expectedKeys) || b.version !== '8.1.2' || !Array.isArray(b.dependencies) || b.dependencies.length !== ffmpegBuildPolicy.libraries.length || !Array.isArray(b.components) || b.components.length !== ffmpegBuildPolicy.libraries.length) return conversionFail('BACKEND_CHANGED');
     function binary(value: unknown, relative: string) {
       if (!object(value) || !keys(value, ['path','sha256','versionSha256']) || value.path !== relative || !hash(value.sha256) || !hash(value.versionSha256)) return conversionFail('BACKEND_CHANGED');
       return { path: path.join(root, relative), sha256: value.sha256, versionSha256: value.versionSha256 };
@@ -35,7 +37,7 @@ export async function loadBundledConverter(root: string, expectedHash: string | 
       if (!object(pin) || !keys(pin, ['id','path','sha256']) || pin.path !== `lib/${library.id}` || !hash(pin.sha256) || !object(component) || !keys(component, ['name','version']) || component.version !== library.version) return conversionFail('BACKEND_CHANGED');
       return { id: library.id, path: path.join(root, `lib/${library.id}`), sha256: pin.sha256 };
     });
-    const build: PinnedFfmpegBuild = { version: '8.1.2', ffmpeg: binary(b.ffmpeg, 'bin/ffmpeg'), ffprobe: binary(b.ffprobe, 'bin/ffprobe'), dependencies, components: ffmpegBuildPolicy.libraries.map(l => ({ name: l.name, version: l.version })) };
+    const build: PinnedFfmpegBuild = { version: '8.1.2', ...(b.dsd64Recording === true ? { dsd64Recording: true } : {}), ffmpeg: binary(b.ffmpeg, 'bin/ffmpeg'), ffprobe: binary(b.ffprobe, 'bin/ffprobe'), dependencies, components: ffmpegBuildPolicy.libraries.map(l => ({ name: l.name, version: l.version })) };
     for (const pin of [build.ffmpeg, build.ffprobe, ...dependencies]) await verifyConverterFile(pin, check);
     return createFfmpegConverter(build);
   } catch { return conversionFail('BACKEND_UNAVAILABLE'); }

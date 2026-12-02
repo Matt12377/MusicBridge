@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
-  isCollectionId, isSourceAction, isStartSourceCandidateScan, isSelectSourceCandidate,
+  isCollectionId, isRecordingSourceExtension, isSourceAction, isStartSourceCandidateScan, isSelectSourceCandidate,
   type SelectSourceCandidate, type SourceCandidate, type SourceCandidateScan, type SourceCandidateStopReason,
   type SourceAction, type StartSourceCandidateScan,
 } from '@music-bridge/contracts';
@@ -12,7 +12,6 @@ import { readonlySourceCandidateMetadata, readonlySourceDirectoryEntries, source
 import type { SourceStore, CandidateFileConstraint } from './source-store.js';
 
 const MAX_ENTRIES = 3000, MAX_DEPTH = 6, MAX_RESULTS = 200, MAX_SCAN_MS = 5000, MAX_SESSIONS = 16, SESSION_TTL_MS = 10 * 60_000, MAX_ACCEPTED_IDS = 4096;
-const extensions = new Set(['wav', 'wave', 'flac', 'aiff', 'aif']);
 const invalid = (message: string): never => { throw new BridgeError('BAD_REQUEST', message, { httpStatus: 400 }); };
 const fingerprint = (value: unknown): string => JSON.stringify(value);
 const rawOrder = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -121,10 +120,10 @@ export function createSourceCandidateService({ store, drafts, sources, checkRoot
         }
         if (!entry.isFile()) continue;
         const extension = path.extname(entry.name).slice(1).toLowerCase();
-        if (!extensions.has(extension)) continue;
+        if (!isRecordingSourceExtension(extension)) continue;
         try {
           const metadata = await inspect(root, relative);
-          const item: SourceCandidate = { id: randomUUID(), fileName: cleanPart(entry.name).slice(0, 240), relativeLabel: label(relative), extension: extension as SourceCandidate['extension'], size: metadata.size, modifiedAt: metadata.modifiedAt };
+          const item: SourceCandidate = { id: randomUUID(), fileName: cleanPart(entry.name).slice(0, 240), relativeLabel: label(relative), extension, size: metadata.size, modifiedAt: metadata.modifiedAt };
           candidates.push({ item, private: { relative, constraint: { fileSignature: metadata.signature, directoryIds: metadata.directoryIds, rootDev: root.dev, rootIno: root.ino } } });
           // 结果预算是硬上限，必须覆盖此前的深度软截断。
           if (candidates.length >= MAX_RESULTS) { stopReason = 'RESULT_LIMIT'; return; }

@@ -16,7 +16,7 @@ const layout = computed(() => versions.value?.layouts.find(l => l.id === layoutI
 const master = computed(() => versions.value?.masters.find(m => m.id === layout.value?.masterVersionId))
 const ready = computed(() => !!layout.value && destination.value?.authorized === true)
 const size = (bytes: number): string => bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : bytes < 1024 ** 3 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB` : `${(bytes / 1024 ** 3).toFixed(2)} GiB`
-const failure = { SOURCE_INVALID: '源文件已变化、离线或授权失效，请重新校验源。', DESTINATION_INVALID: '目标目录身份、归属或授权已失效，请重新选择目标。', IO_ERROR: '读取或保存失败，请检查源与目标目录。', DISK_FULL: '目标空间不足，请释放空间或选择其他目录。', CANCELLED: '本次复制已取消。' }
+const failure = { SOURCE_INVALID: '源文件已变化、离线或授权失效，请重新校验源。', DESTINATION_INVALID: '目标目录身份、归属或授权已失效，请重新选择目标。', CONVERSION_REQUIRED: 'DSD64 工作副本转换未通过，请核对音源并确认应用内的录音转换器完整。', IO_ERROR: '读取或保存失败，请检查源与目标目录。', DISK_FULL: '目标空间不足，请释放空间或选择其他目录。', CANCELLED: '本次复制已取消。' }
 const jobLabel = (job: PreparationJob): string => job.state === 'completed' ? '工作区已生成。请在 Logic 中手动导入工作副本。' : job.state === 'running' ? `正在复制与复核：${job.completedTracks} / ${job.totalTracks} 首` : job.state === 'interrupted' ? '上次任务已中断，未自动重放复制；请检查已有目录并重新预览。' : job.failure ? failure[job.failure] : '工作区未完成，请刷新。'
 let alive = true, generation = 0, timer: ReturnType<typeof setTimeout> | undefined
 watch([layoutId, destinationId], () => { ++generation; proposal.value = undefined; confirmed.value = false })
@@ -59,7 +59,7 @@ async function preview(): Promise<void> {
   if (blocked.value || !ready.value) return
   const token = ++generation; loading.value = true; error.value = ''; proposal.value = undefined; confirmed.value = false
   try { const result = await api.previewPreparation({ layoutVersionId: layoutId.value, destinationId: destinationId.value }); if (alive && token === generation) proposal.value = result }
-  catch { if (alive && token === generation) error.value = '无法准备此工作区。请确认源仍可用且已授权，目标不在源目录内，并核对所选冻结布局。' }
+  catch { if (alive && token === generation) error.value = '无法准备此工作区。请核对源与目标的授权及所选冻结布局。DSD64 音源需要应用内的录音转换器。' }
   finally { if (alive) loading.value = false }
 }
 function start(): void {
@@ -98,7 +98,8 @@ onBeforeUnmount(() => { alive = false; ++generation; if (timer) clearTimeout(tim
       <p v-else class="muted">未选择冻结布局，不会以第一条或最新版本代替本次制作。</p>
       <button class="primary" :disabled="blocked || !ready" @click="preview">预览工作区</button>
       <div v-if="proposal" class="proposal">
-        <h3>准备交给 Logic</h3><p>{{ proposal.trackCount }} 首独立工作副本 · 音频 {{ size(proposal.bytes) }}，另需少量清单空间</p>
+        <h3>准备交给 Logic</h3><p>{{ proposal.trackCount }} 首独立工作副本 · 源音频共 {{ size(proposal.bytes) }}</p>
+        <p v-if="proposal.dsdWorkingCopies">{{ proposal.dsdWorkingCopies }} 首 DSD64 将转换为 96 kHz、24 位立体声 WAV，供 Logic 编辑。来源记录将保留原始文件的身份、转换参数和生成文件的校验值。</p>
         <ul><li>Sources：逐份读取源并校验副本 Hash</li><li>Tracklist / SourceLineage：冻结曲序与源绑定身份</li><li>Manifest：版本身份与 Planned Timeline</li><li>Bounce Targets：{{ layout?.spec.format === 'cassette' ? 'A、B 输出目录' : 'Program 输出目录' }}，由你在 Logic 中导出</li></ul>
         <p class="muted">这些是工作副本，不是已验证的 PREP、执行资产或归档。后续导回必须重新校验，不能凭文件名或本次导出记录直接录音。</p>
         <label class="check"><input v-model="confirmed" type="checkbox" :disabled="blocked">我确认生成独立工作副本；不修改源文件，不自动控制 Logic</label>

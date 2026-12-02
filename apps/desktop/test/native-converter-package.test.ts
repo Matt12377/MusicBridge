@@ -30,13 +30,18 @@ test('打包准入绑定应用编译时清单，拒绝缺包、内容漂移、�
     const dependencies = ['avcodec.62','avfilter.11','avformat.62','avutil.60','swresample.6'].map(name => ({ id: `lib${name}.dylib`, path: `lib/lib${name}.dylib`, sha256: hash(`lib/lib${name}.dylib`) }))
     for (const pin of [...Object.values(programs), ...dependencies]) await writeFile(path.join(bundle, pin.path), pin.path)
     const source = '固定的合成源码，仅用于打包测试'
-    const manifest = { schemaVersion: 1, platform: 'darwin', arch: 'arm64', sourceSha256: hash(source), build: { ...programs, dependencies } }
+    const manifest = { schemaVersion: 1, platform: 'darwin', arch: 'arm64', sourceSha256: hash(source), build: { dsd64Recording: true, ...programs, dependencies } }
     await writeFile(path.join(bundle, 'manifest.json'), JSON.stringify(manifest))
     for (const name of ['COPYING.LGPLv2.1','LICENSE.md','NOTICE.txt','BUILD.json']) await writeFile(path.join(bundle, 'legal', name), name)
     await writeFile(path.join(bundle, 'legal/ffmpeg-8.1.2.tar.xz'), source)
     const captured = await captureNativeConverter(root)
     await writeFile(path.join(dist, 'converter-build.json'), JSON.stringify(captured))
     assert.equal(await verifyNativeConverterPackage(root), bundle)
+    await writeFile(path.join(bundle, 'manifest.json'), JSON.stringify({ ...manifest, build: { ...programs, dependencies } }))
+    await writeFile(path.join(dist, 'converter-build.json'), JSON.stringify(await captureNativeConverter(root)))
+    await assert.rejects(verifyNativeConverterPackage(root), /DSD64/u)
+    await writeFile(path.join(bundle, 'manifest.json'), JSON.stringify(manifest))
+    await writeFile(path.join(dist, 'converter-build.json'), JSON.stringify(captured))
     const priorDiscovery = process.env.CSC_IDENTITY_AUTO_DISCOVERY
     process.env.CSC_IDENTITY_AUTO_DISCOVERY = 'false'
     try {

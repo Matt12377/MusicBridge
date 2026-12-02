@@ -1,12 +1,17 @@
 import { isCollectionId } from './collection.js';
 import { isSourceAction, isSourceSelection, type SourceAction, type SourceJob, type SourceSelection } from './source-evidence.js';
 
+export const RECORDING_SOURCE_EXTENSIONS = Object.freeze(['wav', 'wave', 'flac', 'aiff', 'aif', 'dsf', 'dff'] as const);
+export function isRecordingSourceExtension(value: unknown): value is (typeof RECORDING_SOURCE_EXTENSIONS)[number] {
+  return RECORDING_SOURCE_EXTENSIONS.some(extension => extension === value);
+}
+
 /** 候选只是路径/文件名线索，不能作为已验证源或版本对应的证据。 */
 export interface SourceCandidate {
   id: string;
   fileName: string;
   relativeLabel: string;
-  extension: 'wav' | 'wave' | 'flac' | 'aiff' | 'aif';
+  extension: (typeof RECORDING_SOURCE_EXTENSIONS)[number];
   size: number;
   modifiedAt: string;
 }
@@ -46,7 +51,7 @@ export function isSelectSourceCandidate(v: unknown): v is SelectSourceCandidate 
 export function isSourceCandidate(v: unknown): v is SourceCandidate {
   return record(v) && keys(v, ['id', 'fileName', 'relativeLabel', 'extension', 'size', 'modifiedAt'])
     && isCollectionId(v.id) && safeLabel(v.fileName) && !/[\\/]/u.test(v.fileName) && safeLabel(v.relativeLabel)
-    && ['wav', 'wave', 'flac', 'aiff', 'aif'].includes(String(v.extension))
+    && isRecordingSourceExtension(v.extension)
     && typeof v.size === 'number' && Number.isSafeInteger(v.size) && v.size >= 1 && v.size <= 68_719_476_736 && date(v.modifiedAt);
 }
 export function isSourceCandidateScan(v: unknown): v is SourceCandidateScan {

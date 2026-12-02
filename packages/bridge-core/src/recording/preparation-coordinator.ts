@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { isCollectionId, isSourceAction, isPreviewPreparationRequest, isStartPreparationRequest, type PreparationDestination, type PreviewPreparationRequest, type StartPreparationRequest, type PreparationJob, type PreparationFailure, type SourceTechnical } from '@music-bridge/contracts';
+import { isCollectionId, isRecordingDsd64, isSourceAction, isPreviewPreparationRequest, isStartPreparationRequest, type AudioConversionReceipt, type PreparationDestination, type PreviewPreparationRequest, type StartPreparationRequest, type PreparationJob, type PreparationFailure, type SourceTechnical } from '@music-bridge/contracts';
 import { BridgeError } from '../shared/errors.js';
 import type { SourceStore } from './source-store.js';
 import type { SourceEvidenceService } from './source-evidence.js';
@@ -8,10 +8,17 @@ import type { PreparationStore, PreparationInput, StoredPreparationJob } from '.
 import { mediaFingerprint } from './media-store.js';
 import { verifyFrozenDistribution } from './version-distribution.js';
 import { sourceFileAvailability, SourceFileError } from './source-files.js';
-import { authorizePreparationDestination, assertPreparationOutsideSources, createPreparationDirectory, checkPreparationOwnership, copyPreparationFile, writePreparationFile, publishPreparation, verifyPublishedPreparation, PreparationFileError, type PreparationOutput } from './preparation-files.js';
+import { authorizePreparationDestination, assertPreparationOutsideSources, createPreparationDirectory, checkPreparationOwnership, copyPreparationFile, convertPreparationSource, writePreparationFile, publishPreparation, verifyPublishedPreparation, PreparationFileError, type PreparationOutput } from './preparation-files.js';
+import { AudioConversionError, type FfmpegConverter } from './audio-converter.js';
+import { logicDsdWorkingFormat, logicWorkingExtension } from './logic-working-copy.js';
 const invalid = (message = '工作区提案已失效，请重新预览并确认。'): never => { throw new BridgeError('BAD_REQUEST', message, { httpStatus: 400 }); };
 const publicDestination = (root: { id: string; label: string; authorized: boolean }): PreparationDestination => ({ id: root.id, label: root.label, authorized: root.authorized });
-export function createPreparationCoordinator({ store, sourceStore, sources, copy = copyPreparationFile, afterPublish }: { store: PreparationStore; sourceStore: SourceStore; sources: SourceEvidenceService; copy?: typeof copyPreparationFile; afterPublish?: () => Promise<void> }) {
+function conversionFailure(error: AudioConversionError): PreparationFailure {
+  if (error.code === 'DISK_FULL' || error.code === 'IO_ERROR' || error.code === 'CANCELLED') return error.code;
+  if (['INPUT_CHANGED', 'HASH_MISMATCH', 'SOURCE_UNAVAILABLE'].includes(error.code)) return 'SOURCE_INVALID';
+  return 'CONVERSION_REQUIRED';
+}
+export function createPreparationCoordinator({ store, sourceStore, sources, converter, copy = copyPreparationFile, afterPublish }: { store: PreparationStore; sourceStore: SourceStore; sources: SourceEvidenceService; converter?: FfmpegConverter; copy?: typeof copyPreparationFile; afterPublish?: () => Promise<void> }) {
   let closed = false;
   const destinationRevoked = new Set<(id: string) => void>();
   const active = new Map<string, { destinationId: string; roots: readonly string[]; controller: AbortController; promise: Promise<void> }>();
@@ -55,8 +62,13 @@ export function createPreparationCoordinator({ store, sourceStore, sources, copy
     const current = await authorizePreparationDestination(destination.path, sourceStore.roots());
     if (current.dev !== destination.dev || current.ino !== destination.ino) throw new PreparationFileError();
     const tracks = selectedTracks({ master, layout });
-    const proposal = { draftId: master.draftId, masterVersionId: master.id, layoutVersionId: layout.id, destinationId: destination.id, contentHash: master.contentHash, timelineHash: layout.timelineHash, trackCount: tracks.length, bytes: tracks.reduce((sum, t) => sum + t.source.size, 0), proposalFingerprint: '', executionReady: false as const };
-    proposal.proposalFingerprint = mediaFingerprint({ proposal, destination });
+    const dsdTracks = tracks.filter(track => isRecordingDsd64(track.source.technical));
+    const plans = dsdTracks.map(track => {
+      if (!converter) return invalid('生成 DSD64 的 Logic 工作副本需要随应用提供的录音转换器。');
+      return converter.plan(track.source, logicDsdWorkingFormat);
+    });
+    const proposal = { draftId: master.draftId, masterVersionId: master.id, layoutVersionId: layout.id, destinationId: destination.id, contentHash: master.contentHash, timelineHash: layout.timelineHash, trackCount: tracks.length, bytes: tracks.reduce((sum, t) => sum + t.source.size, 0), ...(dsdTracks.length ? { dsdWorkingCopies: dsdTracks.length } : {}), proposalFingerprint: '', executionReady: false as const };
+    proposal.proposalFingerprint = mediaFingerprint({ proposal, destination, ...(plans.length ? { conversions: plans } : {}) });
     const result = { master, layout, destination, proposal }; await checkSources(result); return result;
   }
   function launch(job: StoredPreparationJob): PreparationJob {
@@ -71,15 +83,25 @@ export function createPreparationCoordinator({ store, sourceStore, sources, copy
         const owned = await createPreparationDirectory(job.input.destination, job.public.id, job.input.layout.spec.format);
         store.update(job.public.id, { owned });
         const checkDestination = (): void => { if (!store.destination(job.public.destinationId).authorized) throw new PreparationFileError(); assertPreparationOutsideSources([owned.root.path, ...owned.directories.map(d => d.path)], sourceStore.roots()); };
-        const files: PreparationOutput[] = [], lineage: { trackId: string; sourceBindingId: string; workingCopy: string; sha256: string; size: number; technical: SourceTechnical }[] = [];
+        const files: PreparationOutput[] = [], lineage: { trackId: string; sourceBindingId: string; workingCopy: string; sha256: string; size: number; technical: SourceTechnical; conversion?: AudioConversionReceipt }[] = [];
+        const conversions: Record<string, AudioConversionReceipt> = {};
         const selectedBindings = bindings(job.input);
         for (const [index, { track, binding }] of selectedBindings.entries()) {
           controller.signal.throwIfAborted(); checkDestination();
-          const container = track.source.technical.container.toLowerCase(), extension = /wav|wave/u.test(container) ? 'wav' : /aiff/u.test(container) ? 'aiff' : /flac/u.test(container) ? 'flac' : invalid('源容器不支持工作副本。');
+          const extension = logicWorkingExtension(track.source.technical) ?? invalid('源容器不支持工作副本。');
           const relative = `Sources/${String(index + 1).padStart(3, '0')}.${extension}`;
-          files.push(await copy(owned, relative, sourceStore.root(binding.rootId), binding.relative, track.source, controller.signal));
+          const root = sourceStore.root(binding.rootId);
+          let conversion: AudioConversionReceipt | undefined;
+          if (isRecordingDsd64(track.source.technical)) {
+            if (!converter) return invalid('缺少录音转换器，无法生成 DSD64 工作副本。');
+            conversion = await convertPreparationSource(owned, relative, converter.plan(track.source, logicDsdWorkingFormat), { root, relative: binding.relative }, converter, controller.signal, checkDestination);
+            conversions[track.trackId] = conversion;
+            files.push({ relative, sha256: conversion.audio.sha256, size: conversion.audio.size });
+          } else {
+            files.push(await copy(owned, relative, root, binding.relative, track.source, controller.signal));
+          }
           checkDestination();
-          lineage.push({ trackId: track.trackId, sourceBindingId: binding.id, workingCopy: relative, sha256: track.source.sha256, size: track.source.size, technical: track.source.technical });
+          lineage.push({ trackId: track.trackId, sourceBindingId: binding.id, workingCopy: relative, sha256: track.source.sha256, size: track.source.size, technical: track.source.technical, ...(conversion ? { conversion } : {}) });
           store.update(job.public.id, { files: [...files] }, index + 1);
         }
         const json = (v: unknown): Buffer => Buffer.from(JSON.stringify(v, null, 2) + '\n');
@@ -93,9 +115,10 @@ export function createPreparationCoordinator({ store, sourceStore, sources, copy
         files.push(await writePreparationFile(owned, 'README.txt', Buffer.from(job.input.layout.distribution
           ? 'Logic 本盘工作副本\nSources 与曲单只包含本盘曲目；完整母版身份保留在 Manifest 中。请手动导入 Sources，并按 Planned Timeline 安排本盘曲序及留白。Bounce Targets 仅是输出位置，不表示已经生成或验证渲染音频。工作副本可以编辑；再导入 MusicBridge 时必须重新校验。原件保持只读。本目录不是归档或执行资产。\n'
           : 'Logic 工作副本\n请手动导入 Sources，并按 Planned Timeline 安排曲序及留白。Bounce Targets 仅是输出位置，不表示已经生成或验证渲染音频。工作副本可以编辑；再导入 MusicBridge 时必须重新校验。原件保持只读。本目录不是归档或执行资产。\n')));
-        const manifest = json({ schemaVersion: 1, kind: 'logic-working-copy', operationId: job.public.id, masterVersionId: job.input.master.id, layoutVersionId: job.input.layout.id, contentHash: job.input.master.contentHash, timelineHash: job.input.layout.timelineHash, plannedTimeline: job.input.layout.timeline, files, executionReady: false });
+        const converted = Object.keys(conversions).length ? { conversions } : {};
+        const manifest = json({ schemaVersion: 1, kind: 'logic-working-copy', operationId: job.public.id, masterVersionId: job.input.master.id, layoutVersionId: job.input.layout.id, contentHash: job.input.master.contentHash, timelineHash: job.input.layout.timelineHash, plannedTimeline: job.input.layout.timeline, files, ...converted, executionReady: false });
         // 先持久化发布意图，再写最终清单；冷启动可验证确切归属及 Hash 后补回执。
-        store.update(job.public.id, { files, manifestHash: createHash('sha256').update(manifest).digest('hex') });
+        store.update(job.public.id, { files, ...converted, manifestHash: createHash('sha256').update(manifest).digest('hex') });
         await checkSources(job.input); controller.signal.throwIfAborted(); checkDestination();
         const manifestHash = await publishPreparation(owned, files, manifest, controller.signal); published = true;
         await afterPublish?.(); await checkSources(job.input); controller.signal.throwIfAborted();
@@ -104,7 +127,7 @@ export function createPreparationCoordinator({ store, sourceStore, sources, copy
         if (!closed) store.finish(job.public.id);
       } catch (error) {
         if (!closed) {
-          const failure: PreparationFailure | undefined = controller.signal.reason === 'SOURCE_REVOKED' ? 'SOURCE_INVALID' : controller.signal.reason === 'DESTINATION_REVOKED' ? 'DESTINATION_INVALID' : controller.signal.aborted ? 'CANCELLED' : error instanceof SourceFileError ? 'SOURCE_INVALID' : error instanceof PreparationFileError ? 'DESTINATION_INVALID' : published ? undefined : error instanceof Error && 'code' in error && error.code === 'ENOSPC' ? 'DISK_FULL' : 'IO_ERROR';
+          const failure: PreparationFailure | undefined = controller.signal.reason === 'SOURCE_REVOKED' ? 'SOURCE_INVALID' : controller.signal.reason === 'DESTINATION_REVOKED' ? 'DESTINATION_INVALID' : controller.signal.aborted ? 'CANCELLED' : error instanceof SourceFileError ? 'SOURCE_INVALID' : error instanceof PreparationFileError ? 'DESTINATION_INVALID' : error instanceof AudioConversionError ? conversionFailure(error) : published ? undefined : error instanceof Error && 'code' in error && error.code === 'ENOSPC' ? 'DISK_FULL' : 'IO_ERROR';
           try { store.fail(job.public.id, failure); } catch { pendingFailures.set(job.public.id, failure); }
         }
       } finally { active.delete(job.public.id); }

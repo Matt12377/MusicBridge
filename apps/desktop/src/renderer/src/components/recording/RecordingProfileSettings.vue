@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
+  RECORDING_PCM_24_96_STEREO,
   effectiveRecordingSettings,
   isRecordingProfileContent,
   isRecordingSessionOverrides,
@@ -208,6 +209,7 @@ onBeforeUnmount(() => { alive = false })
           <label class="check"><input v-model="form.compatibility.confirmed" type="checkbox">我已确认上述介质兼容性</label>
         </fieldset>
         <h4>计划执行格式</h4>
+        <button type="button" @click="Object.assign(form.executionFormat, RECORDING_PCM_24_96_STEREO)">使用 24 位 / 96 kHz 立体声转换预设</button>
         <div class="fields">
           <label>采样率（Hz）<input v-model.number="form.executionFormat.sampleRate" type="number" min="8000" max="384000" step="1" required></label>
           <label>声道<select v-model="form.executionFormat.channelCount"><option :value="1">单声道</option><option :value="2">立体声</option></select></label>

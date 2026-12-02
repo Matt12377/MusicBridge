@@ -30,6 +30,24 @@ const receipt = {
   formalReady: false,
 };
 
+test('DSD64 的原始一位时钟与解码后平面浮点 PCM 分别保存，并准确约束帧数及时长', () => {
+  for (const [container, decoder] of [['DSF', 'dsd_lsbf_planar'], ['DSF', 'dsd_msbf_planar'], ['DFF', 'dsd_msbf']]) {
+    const technical = { ...plan.input.technical, container, codec: 'DSD', sampleRate: 2_822_400, sampleFrames: 2_822_400, bitsPerSample: 1 };
+    const processing = { ...plan.processing, parameters: [{ name: 'dsd-decoder', value: 'ffmpeg-dsd2pcm' }, { name: 'dsd-decimation', value: 8 }] };
+    const dsd = { ...receipt, plan: { ...plan, input: { ...plan.input, technical }, processing },
+      decoded: { ...receipt.decoded, codec: decoder, sampleRate: 352_800, frameCount: 352_800, sampleFormat: 'fltp' } };
+    assert.equal(contracts.isAudioConversionReceipt(dsd), true);
+    assert.equal(contracts.isAudioConversionReceipt({ ...dsd, plan: { ...dsd.plan, processing: plan.processing } }), false);
+    for (const decoded of [{ ...dsd.decoded, frameCount: 352_799 }, { ...dsd.decoded, sampleRate: 2_822_400 },
+      { ...dsd.decoded, codec: 'flac' }, { ...dsd.decoded, sampleFormat: 's32' }]) {
+      assert.equal(contracts.isAudioConversionReceipt({ ...dsd, decoded }), false);
+    }
+    for (const other of [{ ...technical, sampleRate: 5_644_800 }, { ...technical, sampleFrames: 2_822_399 }, { ...technical, bitsPerSample: 8 }]) {
+      assert.equal(contracts.isAudioConversionPlan({ ...dsd.plan, input: { ...dsd.plan.input, technical: other } }), false);
+    }
+  }
+});
+
 test('执行格式的枚举必须是字符串，不接受可强制转字符串的数组', () => {
   assert.equal(contracts.isExecutionFormat(format), true);
   for (const key of ['internalProcessingPrecision','outputSampleFormat','ditherPolicy','channelMapping'] as const) {

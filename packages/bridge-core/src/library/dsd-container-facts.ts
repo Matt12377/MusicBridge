@@ -3,6 +3,8 @@ export interface DsdContainerFacts {
   container: 'DSF' | 'DFF'; codec: 'DSD'; sampleRateHz: number; bitsPerSample: 1;
   channels: number; durationSeconds: number; oneBitSamples: number; dataOffset: number; dataBytes: number;
   bitOrder: 'lsbf-planar' | 'msbf-planar' | 'msbf-interleaved';
+  /** DSDIFF 的 CHNL 顺序。录音输出据此确认左右声道。 */
+  channelIds?: readonly string[];
   /** 仅元数据token适配使用，原头与pad已实际验界；不改变源长度或音频样本数。 */
   paddedChunkHeaders?: readonly { at: number; payloadBytes: number }[];
 }
@@ -69,6 +71,7 @@ export async function readDsdContainerFacts(size: number,
   if (safe(view(first).getBigUint64(4)) !== size - 12) fail();
   let chunks = 0, version = false, properties = false, rate: number | undefined, channels: number | undefined;
   let compression = false, dataOffset: number | undefined, dataBytes: number | undefined;
+  let channelIds: string[] | undefined;
   const paddedChunkHeaders: {at:number;payloadBytes:number}[] = [];
   const chunk = async (at: number, end: number) => {
     if (++chunks > 2_048) fail('BUDGET_EXCEEDED');
@@ -107,6 +110,7 @@ export async function readDsdContainerFacts(size: number,
             if (!/^[\x20-\x7e]{4}$/u.test(id) || seen.has(id)) fail();
             seen.add(id);
           }
+          channelIds = [...seen];
         } else if (s.id === 'CMPR') {
           if (compression || s.n < 5 || s.n > 260) fail();
           const v = await read(s.payload,s.n);
@@ -124,10 +128,10 @@ export async function readDsdContainerFacts(size: number,
     } else if (c.id === 'DST ' || c.id === 'DSTI') fail('UNSUPPORTED');
     at = c.next;
   }
-  if (at !== size || !version || !properties || rate === undefined || channels === undefined
+  if (at !== size || !version || !properties || rate === undefined || channels === undefined || channelIds === undefined
     || dataOffset === undefined || dataBytes === undefined || dataBytes % channels !== 0) fail();
   const samples = dataBytes * 8 / channels;
   if (!Number.isSafeInteger(samples) || samples < 8) fail();
   return {container:'DFF',codec:'DSD',sampleRateHz:rate,bitsPerSample:1,channels,
-    durationSeconds:samples/rate,oneBitSamples:samples,dataOffset,dataBytes,bitOrder:'msbf-interleaved',paddedChunkHeaders};
+    durationSeconds:samples/rate,oneBitSamples:samples,dataOffset,dataBytes,bitOrder:'msbf-interleaved',channelIds,paddedChunkHeaders};
 }

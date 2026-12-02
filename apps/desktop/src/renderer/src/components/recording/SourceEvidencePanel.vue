@@ -132,9 +132,9 @@ onBeforeUnmount(() => { alive = false; if (timer) clearTimeout(timer); if (!prop
           <div class="actions"><button :disabled="blocked || running || !selectedCandidateId" @click="chooseCandidate">选择候选并开始完整校验</button></div>
           <p class="muted">请先比对文件名、路径线索、大小和时间。完整校验成功后仍须单独确认曲目对应；这里不会自动生成 Exact 或可冻结的源资格。</p>
         </template>
-        <p v-else-if="scanSelectable" class="muted">此范围没有可列出的 WAV、FLAC 或 AIFF 候选，可继续手动选择文件。</p>
+        <p v-else-if="scanSelectable" class="muted">此范围没有可列出的 WAV、FLAC、AIFF、DSF 或 DFF 候选，可继续手动选择文件。</p>
       </div>
-      <p class="muted">当前支持 WAV、FLAC、AIFF 无损头部探测，最大 64 GiB、读取最长 15 分钟、头部最多 16 MiB。其他格式和 DSD 转换尚未支持；未进行逐帧解码验证。</p>
+      <p class="muted">支持 WAV、FLAC、AIFF，以及双声道 DSD64（2.8224 MHz）的 DSF 和未压缩 DFF。每个文件最多 64 GiB，校验限时 15 分钟。此步核对文件哈希与容器声明的时长。</p>
     </section>
     <section v-if="binding" class="evidence" aria-labelledby="source-binding-heading"><h3 id="source-binding-heading">文件证据</h3><strong>{{ binding.fileName }}</strong><p>{{ availability[binding.availability] }} · {{ binding.acquisition === 'roonDesktopExport' ? 'Roon 桌面导出' : '手动绑定' }} · 仅外部引用，未归档</p>
       <dl><div><dt>技术参数</dt><dd>{{ binding.technical.container }} / {{ binding.technical.codec }} · {{ binding.technical.sampleRate }} Hz · {{ binding.technical.bitsPerSample ?? '未知' }} bit · {{ binding.technical.channels }} 声道</dd></div><div><dt>实际时长</dt><dd>{{ (binding.technical.durationMs / 1000).toFixed(3) }} 秒</dd></div><div><dt>完整 SHA-256</dt><dd class="hash">{{ binding.sha256 }}</dd></div><div><dt>文件修改时间</dt><dd>{{ new Date(binding.modifiedAt).toLocaleString() }}</dd></div><div><dt>校验快照</dt><dd>{{ new Date(binding.verifiedAt).toLocaleString() }} · {{ binding.size.toLocaleString() }} 字节</dd></div></dl>

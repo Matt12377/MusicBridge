@@ -1,5 +1,6 @@
 import type { OpenDialogOptions } from 'electron'
 import {
+  RECORDING_SOURCE_EXTENSIONS,
   isCommandOutboxDispatchResult,
   isCommandOutboxExecute,
   isCommandOutboxRequest,
@@ -82,7 +83,7 @@ export function createCommandOutboxExecutor(options: {
         const context = await supervisor.requestInternal('recordingSources.context', { id: selection.rootId }, scope)
         const absolutePath = await pick({ title: selection.relocateBindingId ? '重新定位相同内容' : '选择实际音频文件',
           message: '只能选择已授权目录内的普通文件。选择后只读校验，不会开始录音。', defaultPath: context.absolutePath,
-          properties: ['openFile'], filters: [{ name: '无损源音频', extensions: ['wav', 'wave', 'flac', 'aiff', 'aif'] }] })
+          properties: ['openFile'], filters: [{ name: '无损源音频', extensions: [...RECORDING_SOURCE_EXTENSIONS] }] })
         return absolutePath === null ? null : supervisor.requestInternal('recordingSources.start', { selection, absolutePath }, scope)
       }
       case 'recordingPreparation.chooseDestination': {

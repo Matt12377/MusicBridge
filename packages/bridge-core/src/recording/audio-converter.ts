@@ -1,6 +1,6 @@
 import type { FileHandle } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { isAudioConversionSource, isAudioConversionPlan, isAudioConversionReceipt, isAudioConverterIdentity, type AudioConversionSource, type AudioConversionPlan, type AudioConversionReceipt, type AudioConverterIdentity, type ExecutionFormat } from '@music-bridge/contracts';
+import { isAudioConversionSource, isAudioConversionPlan, isAudioConversionReceipt, isAudioConverterIdentity, isRecordingDsd64, type AudioConversionSource, type AudioConversionPlan, type AudioConversionReceipt, type AudioConverterIdentity, type ExecutionFormat } from '@music-bridge/contracts';
 import { mediaFingerprint } from './media-store.js';
 import { withVerifiedReadonlySource, SourceFileError, type RootCapability } from './source-files.js';
 import { inspectConversionOutput } from './execution-wave.js';
@@ -10,6 +10,7 @@ export { AudioConversionError } from './conversion-process.js';
 
 /** 私有、预先核定的构建清单；不是从用户可选路径自动信任一个转换器。 */
 export interface PinnedFfmpegBuild {
+  dsd64Recording?: true;
   ffmpeg: ConverterFilePin & { versionSha256: string };
   ffprobe: ConverterFilePin & { versionSha256: string };
   dependencies: readonly (ConverterFilePin & { id: string })[];
@@ -20,11 +21,14 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 const label = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,79}$/u.test(value);
 
-function inputFormat(source: AudioConversionSource): { demuxer: string; codec: string; sampleFormat: AudioConversionReceipt['decoded']['sampleFormat'] } {
+function inputFormat(source: AudioConversionSource): { demuxer: string; codecs: readonly string[]; sampleFormat: AudioConversionReceipt['decoded']['sampleFormat'] } {
   const t = source.technical, bits = t.bitsPerSample;
-  if (t.container === 'FLAC' && t.codec === 'FLAC' && [16,24,32].includes(bits ?? 0)) return { demuxer: 'flac', codec: 'flac', sampleFormat: bits === 16 ? 's16' : 's32' };
-  if ((t.container === 'WAVE' || t.container === 'AIFF') && t.codec === 'PCM' && [16,24,32].includes(bits ?? 0)) return { demuxer: t.container === 'WAVE' ? 'wav' : 'aiff', codec: `pcm_s${bits}${t.container === 'WAVE' ? 'le' : 'be'}`, sampleFormat: bits === 16 ? 's16' : 's32' };
-  if (t.container === 'WAVE' && t.codec === 'IEEE_FLOAT' && (bits === 32 || bits === 64)) return { demuxer: 'wav', codec: `pcm_f${bits}le`, sampleFormat: bits === 32 ? 'flt' : 'dbl' };
+  if (isRecordingDsd64(t)) return t.container === 'DSF'
+    ? { demuxer: 'dsf', codecs: ['dsd_lsbf_planar', 'dsd_msbf_planar'], sampleFormat: 'fltp' }
+    : { demuxer: 'iff', codecs: ['dsd_msbf'], sampleFormat: 'fltp' };
+  if (t.container === 'FLAC' && t.codec === 'FLAC' && [16,24,32].includes(bits ?? 0)) return { demuxer: 'flac', codecs: ['flac'], sampleFormat: bits === 16 ? 's16' : 's32' };
+  if ((t.container === 'WAVE' || t.container === 'AIFF') && t.codec === 'PCM' && [16,24,32].includes(bits ?? 0)) return { demuxer: t.container === 'WAVE' ? 'wav' : 'aiff', codecs: [`pcm_s${bits}${t.container === 'WAVE' ? 'le' : 'be'}`], sampleFormat: bits === 16 ? 's16' : 's32' };
+  if (t.container === 'WAVE' && t.codec === 'IEEE_FLOAT' && (bits === 32 || bits === 64)) return { demuxer: 'wav', codecs: [`pcm_f${bits}le`], sampleFormat: bits === 32 ? 'flt' : 'dbl' };
   return conversionFail('UNSUPPORTED_CONVERSION');
 }
 function argumentsFor(plan: AudioConversionPlan): { parameters: AudioConversionPlan['processing']['parameters']; filter?: string; codec: string; demuxer: string } {
@@ -36,6 +40,7 @@ function argumentsFor(plan: AudioConversionPlan): { parameters: AudioConversionP
     { name: 'precision', value: f.internalProcessingPrecision }, { name: 'mapping', value: f.channelMapping },
   ];
   const codec = f.outputSampleFormat.replace('pcm-', 'pcm_');
+  if (isRecordingDsd64(plan.input.technical)) parameters.push({ name: 'dsd-decoder', value: 'ffmpeg-dsd2pcm' }, { name: 'dsd-decimation', value: 8 });
   if (f.internalProcessingPrecision === 'integer-bit-copy') return { parameters, codec, demuxer: input.demuxer };
   const internal = f.internalProcessingPrecision === 'float64' ? 'dblp' : 'fltp';
   const output = f.outputSampleFormat === 'pcm-f32le' ? 'flt' : bits === 16 ? 's16' : 's32';
@@ -57,6 +62,7 @@ export function createFfmpegConverter(configuration: PinnedFfmpegBuild, options:
   if (!isAudioConverterIdentity(identity) || !identity.components.some(c => c.name === 'libswresample' && c.version === '6.3.102')) return conversionFail('INVALID_INPUT');
   function plan(source: unknown, format: ExecutionFormat): AudioConversionPlan {
     if (!isAudioConversionSource(source)) return conversionFail('INVALID_INPUT');
+    if (isRecordingDsd64(source.technical) && !build.dsd64Recording) return conversionFail('UNSUPPORTED_CONVERSION');
     const value: AudioConversionPlan = { schemaVersion: 1, input: structuredClone(source), format: structuredClone(format), converter: structuredClone(identity), processing: { sourceExtent: 'whole-input', inputStreamIndex: 0, gain: 'unchanged', timestampCompensation: 'disabled', parameters: [] }, formalReady: false };
     if (!isAudioConversionPlan(value)) return conversionFail('INVALID_INPUT');
     value.processing.parameters = argumentsFor(value).parameters;
@@ -138,7 +144,10 @@ export function createFfmpegConverter(configuration: PinnedFfmpegBuild, options:
 }
 
 async function decode(handle: FileHandle, source: AudioConversionSource, demuxer: string, executable: string, check: () => void): Promise<AudioConversionReceipt['decoded']> {
-  const expected = inputFormat(source); let frames = 0, stream = false;
+  const expected = inputFormat(source);
+  const decimation = isRecordingDsd64(source.technical) ? 8 : 1;
+  const frameCount = source.technical.sampleFrames / decimation, sampleRate = source.technical.sampleRate / decimation;
+  let frames = 0, codec: string | undefined;
   const args = ['-v','error','-err_detect','explode','-protocol_whitelist','fd','-f',demuxer,'-fd','3','-select_streams','a:0','-show_streams','-show_frames','-show_entries','stream=codec_name,sample_rate,channels,sample_fmt:frame=nb_samples,sample_fmt,channels','-of','compact=p=1:nk=0','fd:'];
   await runConverterProcess(executable, args, [handle.fd], check, 'DECODE_FAILED', line => {
     const [kind, ...parts] = line.split('|'), values: Record<string,string> = {};
@@ -147,13 +156,13 @@ async function decode(handle: FileHandle, source: AudioConversionSource, demuxer
     if (kind === 'frame') {
       const count = Number(values.nb_samples);
       if (!Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(frames + count)) return conversionFail('DECODE_FAILED');
-      frames += count; if (frames > source.technical.sampleFrames) return conversionFail('FRAME_MISMATCH');
+      frames += count; if (frames > frameCount) return conversionFail('FRAME_MISMATCH');
     } else if (kind === 'stream') {
-      if (stream || values.codec_name !== expected.codec || values.sample_rate !== String(source.technical.sampleRate)) return conversionFail('DECODE_FAILED');
-      stream = true;
+      if (codec || !values.codec_name || !expected.codecs.includes(values.codec_name) || values.sample_rate !== String(sampleRate)) return conversionFail('DECODE_FAILED');
+      codec = values.codec_name;
     } else return conversionFail('DECODE_FAILED');
   });
-  if (!stream || frames !== source.technical.sampleFrames) return conversionFail('FRAME_MISMATCH');
-  return { codec: expected.codec, sampleRate: source.technical.sampleRate, channelCount: source.technical.channels as 1 | 2, sampleFormat: expected.sampleFormat, frameCount: frames, wholeInputConsumed: true };
+  if (!codec || frames !== frameCount) return conversionFail('FRAME_MISMATCH');
+  return { codec, sampleRate, channelCount: source.technical.channels as 1 | 2, sampleFormat: expected.sampleFormat, frameCount: frames, wholeInputConsumed: true };
 }
 export type FfmpegConverter = ReturnType<typeof createFfmpegConverter>;

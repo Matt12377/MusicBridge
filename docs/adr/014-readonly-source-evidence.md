@@ -16,7 +16,7 @@ Core 检查 Root 身份、路径点段、目录归属、全部中间组件和最
 
 完整 Hash 最多处理 64 GiB，循环读取期限 15 分钟；取消停止后续读取并拒绝结果，不承诺强行终止操作系统中已经挂起的网络文件 I/O。头部缓存最多 16 MiB、技术块遍历最多 2048 个。仅将有界 WAV fmt/data、AIFF COMM/SSND、FLAC STREAMINFO 技术块交给固定 music-metadata 11.15.0（MIT）；用户标签、封面和文本不进入解析器。WAV 时长由真实边界内数据块的帧数和采样率计算，避免 Buffer 探测器按缓存长度裁短时长。
 
-首批支持标准 PCM/IEEE float WAV、未压缩 AIFF 和 FLAC 技术探测。RF64、扩展 WAV、AIFF-C、ALAC、MP3、DSD 及尚未支持的转换明确阻断。完整 Hash 证明已读取的文件字节；技术头部探测不等于逐帧解码、音频载荷 Hash 或声学指纹验证。后续执行编译需实际解码并校验输出，不能把当前技术探测当作已完成执行认证。
+支持标准 PCM/IEEE float WAV、未压缩 AIFF 和 FLAC 技术探测。DSF 与 DSDIFF 使用同一只读文件句柄核验容器块边界，仅接收 2.8224 MHz 双声道 DSD64。DSF 支持两种位序，按每声道的整字节一位采样数计算时长，忽略末块填充。DSDIFF 要求未压缩 DSD 及按左右排列的声道。RF64、扩展 WAV、AIFF-C、ALAC、MP3、DST 和其它 DSD 配置仍会阻断。完整 Hash 证明已读取的文件字节，执行编译另行解码并校验输出。
 
 公开绑定分别提供 Acquisition、Verification、Preservation、Availability、修改时间、校验时间和人工确认状态。当前 Preservation 仅 externalReferenceOnly，不宣称音频已被归档。SourceLockEligible 是当前可访问、身份未变且技术/Hash/映射齐备的展示条件；它不是已冻结状态。最终 Freeze/编译必须再次核对完整输入 Hash。
 

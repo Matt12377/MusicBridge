@@ -91,6 +91,16 @@ export async function writePreparationFile(owned: OwnedPreparation, relative: st
 export async function copyPreparationFile(owned: OwnedPreparation, relative: string, root: RootCapability, source: string, expected: { sha256: string; size: number }, signal: AbortSignal): Promise<PreparationOutput> {
   return output(owned, relative, handle => copyReadonlySource(root, source, expected, handle, signal));
 }
+/** Logic 只接收新工作区内的可编辑副本，原件由转换器用只读 FD 和完整哈希重新核验。 */
+export async function convertPreparationSource(owned: OwnedPreparation, relative: string, plan: AudioConversionPlan, location: { root: RootCapability; relative: string }, converter: FfmpegConverter, signal: AbortSignal, check: () => void): Promise<AudioConversionReceipt> {
+  if (owned.purpose !== undefined || !/^Sources\/[0-9]{3}\.wav$/u.test(relative)) return fail();
+  let receipt: AudioConversionReceipt | undefined;
+  await output(owned, relative, async handle => {
+    receipt = await converter.convert(plan, location, handle, signal, check);
+    return receipt.audio;
+  });
+  return receipt ?? fail();
+}
 async function verifyOutput(owned: OwnedPreparation, file: PreparationOutput, signal: AbortSignal): Promise<void> {
   if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 68_719_476_736) return fail();
   await checkPreparationOwnership(owned); const absolute = outputPath(owned, file.relative);

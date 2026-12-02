@@ -175,6 +175,47 @@ test('Gate A-02：真实编码的合成 FLAC 与 AIFF 均只探测技术块，�
   }
 });
 
+test('DSD64 原件的时长按单声道一位采样数计算，DSF 末块填充与位序不改变规格', async t => {
+  const f = await fixture(t);
+  const samples = new URL('./fixtures/mbrs003/dsd/', import.meta.url);
+  const dsf = await readFile(new URL('synthetic-balanced-dsd64.dsf', samples));
+  const padded = Buffer.from(dsf);
+  padded.writeBigUInt64LE(24_576n, 64);
+  padded.writeUInt32LE(8, 60);
+  const dff = await readFile(new URL('synthetic-balanced-dsd64.dff', samples));
+  for (const [file, container, frames] of [[dsf, 'DSF', 32_768], [padded, 'DSF', 24_576], [dff, 'DFF', 32_768]] as const) {
+    await writeFile(f.file, file);
+    const selection = f.selection();
+    f.service.start(selection, f.file);
+    await f.service.idle();
+    const binding = (await f.service.snapshot(selection.draftId)).tracks[0]!.binding!;
+    assert.deepEqual(binding.technical, { container, codec: 'DSD', sampleRate: 2_822_400, bitsPerSample: 1, channels: 2,
+      lossless: true, sampleFrames: frames, durationMs: Math.round(frames / 2_822_400 * 1000), frameEvidence: 'container-declared' });
+    assert.equal(binding.sha256, createHash('sha256').update(file).digest('hex'));
+    assert.equal(binding.sourceLockEligible, false);
+  }
+});
+
+test('录音 DSD 拒绝未准入的时钟、声道、DST、损坏块与不是整字节的样本数', async t => {
+  const f = await fixture(t), root = f.repository.sources.root(f.root.id);
+  const samples = new URL('./fixtures/mbrs003/dsd/', import.meta.url);
+  const dsf = await readFile(new URL('synthetic-balanced-dsd64.dsf', samples));
+  const dff = await readFile(new URL('synthetic-balanced-dsd64.dff', samples));
+  const unsupported: Array<[Buffer, (bytes: Buffer) => void]> = [
+    [dsf, b => b.writeUInt32LE(5_644_800, 56)], [dsf, b => b.writeBigUInt64LE(32_767n, 64)],
+    [dsf, b => b.writeBigUInt64LE(65_536n, 64)], [dsf, b => b.writeUInt32LE(3, 52)],
+    [dff, b => b.write('DST ', b.lastIndexOf('DSD '))], [dff, b => b.write('DST ', b.indexOf('CMPR') + 12)],
+    [dff, b => b.write('SRGTSLFT', b.indexOf('SLFT'))],
+  ];
+  for (const [source, change] of unsupported) {
+    const bytes = Buffer.from(source);
+    change(bytes);
+    await writeFile(f.file, bytes);
+    await assert.rejects(probeReadonlySource(root, path.basename(f.file), new AbortController().signal),
+      (error: unknown) => error instanceof SourceFileError && error.code === 'UNSUPPORTED');
+  }
+});
+
 test('完成事务中断回滚绑定，源文件和既有草稿不变', async t => {
   const f = await fixture(t); await f.service.close(); f.repository.close();
   const repository = createCollectionRepository({ filePath: f.filePath, beforeCommit: action => { if (action === 'complete-source-probe') throw new Error('合成提交中断'); } });

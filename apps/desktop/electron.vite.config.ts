@@ -1,4 +1,4 @@
-import { defineConfig } from 'electron-vite'
+import { defineConfig, type UserConfig } from 'electron-vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { captureNativeConverter } from './scripts/native-converter-package.mjs'
@@ -18,7 +18,7 @@ const rustBuild = await captureNativeRust(currentDirectory)
 const mediaWorkerBuild = await captureNativeMediaWorker(currentDirectory, { requireRelease: false })
 const localAuditImplementation = await captureLocalAuditImplementation(path.resolve(currentDirectory, '../..'))
 
-export default defineConfig(async ({ mode }) => {
+export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   // electron-vite 在加载配置模块时临时写入源码目录；进入工厂后该文件已移除，可以核验真实提交。
   const outputDeviceBuild = await captureNativeOutputDevice(currentDirectory)
   return {

@@ -1,6 +1,12 @@
 import { isExecutionFormat, type ExecutionFormat } from './execution-audio.js';
 import { isSourceTechnical, type SourceTechnical } from './source-evidence.js';
 
+export const RECORDING_PCM_24_96_STEREO = Object.freeze({
+  sampleRate: 96000, channelCount: 2, channelLayout: 'stereo', internalProcessingPrecision: 'float64',
+  outputSampleFormat: 'pcm-s24le', resamplerImplementation: 'ffmpeg-swr', resamplerVersion: '6.3.102',
+  ditherPolicy: 'none', channelMapping: 'identity',
+} as const);
+
 /** 构建身份不是认证结论；可执行路径只留在 Core。 */
 export interface AudioConverterIdentity {
   id: string;
@@ -36,7 +42,7 @@ export interface AudioConversionReceipt {
     codec: string;
     sampleRate: number;
     channelCount: 1 | 2;
-    sampleFormat: 'u8' | 's16' | 's32' | 'flt' | 'dbl';
+    sampleFormat: 'u8' | 's16' | 's32' | 'flt' | 'fltp' | 'dbl';
     frameCount: number;
     wholeInputConsumed: true;
   };
@@ -50,6 +56,13 @@ const integer = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is n
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const label = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,79}$/u.test(v);
 const one = (v: unknown, options: readonly string[]): boolean => typeof v === 'string' && options.includes(v);
+
+/** DSD 以每声道的 1 位样本计帧；FFmpeg 解码后的每帧对应八个原始样本。 */
+export function isRecordingDsd64(t: SourceTechnical): boolean {
+  return (t.container === 'DSF' || t.container === 'DFF') && t.codec === 'DSD' && t.lossless
+    && t.channels === 2 && t.sampleRate === 2_822_400 && t.bitsPerSample === 1
+    && t.frameEvidence === 'container-declared' && integer(t.sampleFrames, 8) && t.sampleFrames % 8 === 0;
+}
 
 export function isAudioConverterIdentity(v: unknown): v is AudioConverterIdentity {
   return record(v) && keys(v, ['id','version','binarySha256','buildSha256','components'])
@@ -69,6 +82,7 @@ export function isAudioConversionPlan(v: unknown): v is AudioConversionPlan {
     || v.schemaVersion !== 1 || v.formalReady !== false || !isAudioConversionSource(v.input)
     || !isExecutionFormat(v.format) || !isAudioConverterIdentity(v.converter) || !record(v.processing)) return false;
   const p = v.processing, source = v.input.technical, f = v.format;
+  if ((source.codec === 'DSD' || source.container === 'DSF' || source.container === 'DFF') && !isRecordingDsd64(source)) return false;
   if (!keys(p, ['sourceExtent','inputStreamIndex','gain','timestampCompensation','parameters'])
     || p.sourceExtent !== 'whole-input' || p.inputStreamIndex !== 0 || p.gain !== 'unchanged'
     || p.timestampCompensation !== 'disabled' || !Array.isArray(p.parameters) || p.parameters.length > 32
@@ -98,8 +112,14 @@ export function isAudioConversionReceipt(v: unknown): v is AudioConversionReceip
   const d = v.decoded, a = v.audio, source = v.plan.input.technical, format = v.plan.format;
   if (!keys(d, ['codec','sampleRate','channelCount','sampleFormat','frameCount','wholeInputConsumed'])
     || !label(d.codec) || !integer(d.sampleRate, 1, 50_000_000) || d.channelCount !== source.channels
-    || !one(d.sampleFormat, ['u8','s16','s32','flt','dbl']) || !integer(d.frameCount, 1)
-    || d.wholeInputConsumed !== true || d.sampleRate !== source.sampleRate || d.frameCount !== source.sampleFrames) return false;
+    || !integer(d.frameCount, 1) || d.wholeInputConsumed !== true) return false;
+  if (isRecordingDsd64(source)) {
+    const codecs = source.container === 'DSF' ? ['dsd_lsbf_planar', 'dsd_msbf_planar'] : ['dsd_msbf'];
+    const parameters = v.plan.processing.parameters;
+    if (!parameters.some(p => p.name === 'dsd-decoder' && p.value === 'ffmpeg-dsd2pcm')
+      || !parameters.some(p => p.name === 'dsd-decimation' && p.value === 8)
+      || !one(d.codec, codecs) || d.sampleFormat !== 'fltp' || d.sampleRate !== source.sampleRate / 8 || d.frameCount !== source.sampleFrames / 8) return false;
+  } else if (!one(d.sampleFormat, ['u8','s16','s32','flt','dbl']) || d.sampleRate !== source.sampleRate || d.frameCount !== source.sampleFrames) return false;
   if (!keys(a, ['sha256','pcmSha256','size','dataOffset','frameCount']) || !hash(a.sha256) || !hash(a.pcmSha256)
     || !integer(a.size, 44, 0xffffffff + 8) || !integer(a.dataOffset, 20, a.size) || !integer(a.frameCount, 1)
     || !durationConsistent(d.frameCount, d.sampleRate, a.frameCount, format.sampleRate)) return false;

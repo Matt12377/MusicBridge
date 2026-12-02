@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isSourceCandidateScan } from '@music-bridge/contracts';
 import { createCollectionRepository } from '../src/collection/repository.js';
 import { createSourceCandidateService } from '../src/recording/source-candidates.js';
 import { createSourceEvidenceService } from '../src/recording/source-evidence.js';
@@ -37,6 +38,8 @@ function select(f: Awaited<ReturnType<typeof fixture>>, scanId: string, candidat
 test('R08：扫描只给清洗后的相对线索，跳过链接，选择后才完整校验且不自动确认', async t => {
   const f = await fixture(t), nested = path.join(f.source, 'sub'); await mkdir(nested);
   await writeFile(path.join(nested, 'b.flac'), '并非有效音频');
+  await writeFile(path.join(nested, '待校验.DSF'), '只有文件名，无源证据');
+  await writeFile(path.join(nested, '待校验.dff'), '只有文件名，无源证据');
   await writeFile(path.join(f.source, 'x\ny.wav'), '合成候选一'); await writeFile(path.join(f.source, 'x_y.wav'), '合成候选二');
   await symlink(f.file, path.join(f.source, 'symlink.wav'));
   await symlink(nested, path.join(f.source, 'linked-directory'));
@@ -46,6 +49,8 @@ test('R08：扫描只给清洗后的相对线索，跳过链接，选择后才�
   assert.equal(scan.state, 'completed'); assert.ok(scan.skippedSymlinks >= 2); assert.ok(scan.skippedUnreadable >= 1);
   assert.deepEqual(scan.candidates.map(item => item.relativeLabel), [...scan.candidates.map(item => item.relativeLabel)].sort());
   assert.equal(scan.candidates.filter(item => item.fileName === 'x_y.wav').length, 2);
+  assert.equal(isSourceCandidateScan(scan), true);
+  assert.deepEqual(scan.candidates.filter(item => item.fileName.startsWith('待校验')).map(item => item.extension).sort(), ['dff', 'dsf']);
   assert.equal(new Set(scan.candidates.map(item => item.id)).size, scan.candidates.length);
   assert.ok(!JSON.stringify(scan).includes(f.source)); assert.ok(!JSON.stringify(scan).includes(f.directory));
   assert.ok(!scan.candidates.some(item => item.fileName === 'hard.wav' || item.fileName === 'symlink.wav'));

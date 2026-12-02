@@ -32,6 +32,7 @@ export async function verifyNativeConverterPackage(appDirectory) {
   if (digest(bytes) !== metadata.manifestSha256) throw new Error('原生包与应用编译时的构建身份不一致。')
   const manifest = JSON.parse(bytes)
   if (manifest.schemaVersion !== 1 || manifest.platform !== 'darwin' || manifest.arch !== 'arm64') throw new Error('原生包的平台不符合当前打包目标。')
+  if (manifest.build?.dsd64Recording !== true) throw new Error('录音转换器缺少已验证的 DSD64 能力，请从固定 FFmpeg 源码重新构建。')
   const pins = [manifest.build.ffmpeg, manifest.build.ffprobe, ...manifest.build.dependencies]
   const allowed = ['bin/ffmpeg', 'bin/ffprobe', ...['avcodec.62','avfilter.11','avformat.62','avutil.60','swresample.6'].map(name => `lib/lib${name}.dylib`)]
   if (pins.length !== allowed.length || new Set(pins.map(pin => pin.path)).size !== allowed.length) throw new Error('原生包文件集合不完整。')

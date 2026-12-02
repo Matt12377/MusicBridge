@@ -14,6 +14,7 @@ import { isVersionProposal, isVersionHistory, type MediaLayoutSpec } from '@musi
 const page = { offset: 0, limit: 20 };
 const spec: MediaLayoutSpec = { format: 'cassette', splitAfter: 2, leadInMs: 1000, tailMs: 1000, defaultGapMs: 5000, rules: [], compatibility: { confirmed: true, cassetteTypes: ['II'], dat: true } };
 export interface RecordingFixtureOptions {
+  sourceFile?: { name: string; bytes: Buffer };
   stockQuantities?: { sealedBlank: number; openedBlank: number; legacyUsed: number; unclassified: number };
   afterReceive?: (repository: CollectionRepository) => void;
   /** 容量基准保留自建合成文件；仍关闭全部服务与数据库。 */
@@ -25,7 +26,7 @@ function audio() {
 export async function preparationFixture(t: test.TestContext, options: RecordingFixtureOptions & { probe?: typeof probeReadonlySource; beforeCommit?: (action: string) => void; format?: 'cassette' | 'dat'; emptyB?: boolean } = {}) {
   const layoutSpec = options.format === 'dat' ? { ...spec, format: 'dat' as const, splitAfter: 0 } : options.emptyB ? { ...spec, splitAfter: 3 } : spec;
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'musicbridge-version-'))), sourcePath = path.join(directory, 'private-source');
-  await mkdir(sourcePath); const file = path.join(sourcePath, 'fixture.wav'); await writeFile(file, audio());
+  await mkdir(sourcePath); const file = path.join(sourcePath, options.sourceFile?.name ?? 'fixture.wav'); await writeFile(file, options.sourceFile?.bytes ?? audio());
   const filePath = path.join(directory, 'collection.sqlite');
   const repository = createCollectionRepository({ filePath, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
   const sources = createSourceEvidenceService({ store: repository.sources, drafts: repository.drafts });

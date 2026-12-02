@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { isCollectionId, isMasterVersion, isLayoutVersion, type MasterVersion, type LayoutVersion, type PreparationHistory, type PreparationJob, type PreparationWorkspace, type PreparationProposal, type StartPreparationRequest, type PreparationFailure } from '@music-bridge/contracts';
 import type { RootCapability } from './source-files.js';
+import type { AudioConversionReceipt } from '@music-bridge/contracts';
 import type { OwnedPreparation, PreparationOutput } from './preparation-files.js';
 import { mediaFingerprint } from './media-store.js';
 import { verifyFrozenDistribution } from './version-distribution.js';
@@ -18,7 +19,7 @@ CREATE TRIGGER preparation_ledger_no_delete BEFORE DELETE ON preparation_ledger 
 PRAGMA user_version=9;
 `;
 export interface PreparationInput { master: MasterVersion; layout: LayoutVersion; destination: RootCapability; proposal: PreparationProposal }
-export interface StoredPreparationJob { public: PreparationJob; request: StartPreparationRequest; input: PreparationInput; createdAt: string; owned?: OwnedPreparation; files: readonly PreparationOutput[]; manifestHash?: string }
+export interface StoredPreparationJob { public: PreparationJob; request: StartPreparationRequest; input: PreparationInput; createdAt: string; owned?: OwnedPreparation; files: readonly PreparationOutput[]; conversions?: Record<string, AudioConversionReceipt>; manifestHash?: string }
 interface Access { read<T>(fn: (db: DatabaseSync) => T): T; conflict(message: string): never; beforeCommit?: (action: string) => void }
 export function createPreparationStore({ read, conflict, beforeCommit }: Access) {
   const get = <T>(db: DatabaseSync, table: string, id: string): T | undefined => { const row = db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id); return row ? JSON.parse(String(row.data)) as T : undefined; };
@@ -65,14 +66,15 @@ export function createPreparationStore({ read, conflict, beforeCommit }: Access)
         save(db, result); record(db, request.commandId, fp, request.commandId); return result;
       });
     },
-    update(id: string, patch: Pick<Partial<StoredPreparationJob>, 'owned' | 'files' | 'manifestHash'>, completedTracks?: number): StoredPreparationJob {
+    update(id: string, patch: Pick<Partial<StoredPreparationJob>, 'owned' | 'files' | 'conversions' | 'manifestHash'>, completedTracks?: number): StoredPreparationJob {
       return transaction('progress-preparation', db => { const current = job(db, id); if (current.public.state !== 'running') return current; const result = { ...current, ...patch, public: { ...current.public, ...(completedTracks === undefined ? {} : { completedTracks }) } }; save(db, result); return result; });
     },
     finish(id: string): PreparationJob {
       return transaction('finish-preparation', db => {
         const current = job(db, id); if (!['running', 'interrupted'].includes(current.public.state)) return current.public;
         if (!current.owned || !current.manifestHash || current.public.completedTracks !== current.public.totalTracks) return conflict('工作区发布证据不完整。');
-        const p = current.input.proposal, workspace: PreparationWorkspace = { id, draftId: p.draftId, masterVersionId: p.masterVersionId, layoutVersionId: p.layoutVersionId, destinationId: p.destinationId, createdAt: current.createdAt, manifestHash: current.manifestHash, trackCount: p.trackCount, bytes: p.bytes, kind: 'logic-working-copy', executionReady: false };
+        const audioBytes = current.files.filter(file => file.relative.startsWith('Sources/')).reduce((sum, file) => sum + file.size, 0);
+        const p = current.input.proposal, workspace: PreparationWorkspace = { id, draftId: p.draftId, masterVersionId: p.masterVersionId, layoutVersionId: p.layoutVersionId, destinationId: p.destinationId, createdAt: current.createdAt, manifestHash: current.manifestHash, trackCount: p.trackCount, bytes: audioBytes, kind: 'logic-working-copy', executionReady: false };
         db.prepare('INSERT INTO preparation_workspaces VALUES (?,?,?)').run(id, p.draftId, JSON.stringify(workspace));
         current.public = { ...current.public, state: 'completed', workspaceId: id }; save(db, current); return current.public;
       });

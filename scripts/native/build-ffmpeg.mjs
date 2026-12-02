@@ -48,7 +48,14 @@ const programs={};for(const name of ['ffmpeg','ffprobe']){
 const protocols=await run('protocols',path.join(output,'bin/ffmpeg'),['-hide_banner','-protocols']);
 if(protocols.split('\n').map(l=>l.trim()).filter(l=>l&&!['Supported file protocols:','Input:','Output:','fd'].includes(l)).length)throw new Error('程序暴露了非 FD 协议。');
 await run('license',path.join(output,'bin/ffmpeg'),['-L']);
-const manifest={schemaVersion:1,platform:'darwin',arch:'arm64',minimumMacOS:'13.0',sourceSha256:ffmpegBuildPolicy.source.sha256,license:'LGPL-2.1-or-later',build:{version:'8.1.2',...programs,dependencies:ffmpegBuildPolicy.libraries.map(l=>({id:l.id,path:'lib/'+l.id,sha256:files.find(f=>f.relative==='lib/'+l.id).sha256})),components:ffmpegBuildPolicy.libraries.map(l=>({name:l.name,version:l.version}))}};
+for (const binary of ['ffmpeg', 'ffprobe']) {
+  for (const [list, required] of [['demuxers', ['dsf', 'iff']], ['decoders', ['dsd_lsbf_planar', 'dsd_msbf_planar', 'dsd_msbf']]]) {
+    const capabilities = await run(binary+'-'+list, path.join(output,'bin',binary), ['-hide_banner','-'+list]);
+    const names = new Set(capabilities.split('\n').map(line => line.trim().split(/\s+/u)[1]));
+    if (required.some(name => !names.has(name))) throw new Error(binary+' 缺少录音使用的 DSD 格式或解码器。');
+  }
+}
+const manifest={schemaVersion:1,platform:'darwin',arch:'arm64',minimumMacOS:'13.0',sourceSha256:ffmpegBuildPolicy.source.sha256,license:'LGPL-2.1-or-later',build:{version:'8.1.2',dsd64Recording:true,...programs,dependencies:ffmpegBuildPolicy.libraries.map(l=>({id:l.id,path:'lib/'+l.id,sha256:files.find(f=>f.relative==='lib/'+l.id).sha256})),components:ffmpegBuildPolicy.libraries.map(l=>({name:l.name,version:l.version}))}};
 await copyFile(archive,path.join(output,'legal/ffmpeg-8.1.2.tar.xz'));
 for(const name of ['COPYING.LGPLv2.1','LICENSE.md'])await copyFile(path.join(source,name),path.join(output,'legal',name));
 await writeFile(path.join(output,'legal/BUILD.json'),JSON.stringify({source:ffmpegBuildPolicy.source,configure:args,sourceChanges:'none',signing:'ad-hoc-local-candidate-not-release',linkage:files},null,2)+'\n');

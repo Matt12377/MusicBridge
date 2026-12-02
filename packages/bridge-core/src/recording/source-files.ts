@@ -12,6 +12,7 @@ import { captureSourceNamespace, acquireSourceNamespaceRead, SourceNamespaceCapt
   type SourceNamespaceReadClaims, type SourceNamespaceHeldObservation } from '../stream/source-namespace-claims.js';
 import { parseBuffer } from 'music-metadata';
 import { isSourceTechnical, type SourceTechnical, type SourceFailure, type SourceAvailability } from '@music-bridge/contracts';
+import { DsdContainerError, readDsdContainerFacts } from '../library/dsd-container-facts.js';
 import { sourcePlaybackExpectedSignature, sourceRemountProofMatchesRoot, type SourceRemountProof } from './source-remount-proof.js';
 
 export class SourceFileError extends Error { constructor(readonly code: SourceFailure) { super(code); } }
@@ -219,6 +220,32 @@ function technicalHeader(prefix: Buffer, size: number): { bytes: Buffer; mimeTyp
     offset += 8 + length + (length % 2);
   }
   return fail('LIMIT_EXCEEDED');
+}
+
+async function probeSourceTechnical(prefix: Buffer, size: number, readAt: (at: number, length: number) => Promise<Uint8Array>): Promise<SourceTechnical> {
+  const magic = prefix.subarray(0, 4).toString('latin1');
+  let technical: unknown;
+  if (magic === 'DSD ' || magic === 'FRM8') {
+    const facts = await readDsdContainerFacts(size, readAt).catch(error => {
+      if (error instanceof DsdContainerError) return fail(error.code === 'BUDGET_EXCEEDED' ? 'LIMIT_EXCEEDED' : 'UNSUPPORTED');
+      throw error;
+    });
+    if (facts.sampleRateHz !== 2_822_400 || facts.channels !== 2) return fail('UNSUPPORTED');
+    if (facts.container === 'DFF' && !['SLFT,SRGT', 'MLFT,MRGT'].includes(facts.channelIds?.join(',') ?? '')) return fail('UNSUPPORTED');
+    // 精确帧数是每个声道的 1-bit 采样数。DSF 末块的填充字节不能延长时间线。
+    technical = { container: facts.container, codec: facts.codec, sampleRate: facts.sampleRateHz, channels: facts.channels,
+      bitsPerSample: facts.bitsPerSample, durationMs: Math.round(facts.durationSeconds * 1000), lossless: true,
+      sampleFrames: facts.oneBitSamples, frameEvidence: 'container-declared' };
+  } else {
+    const header = technicalHeader(prefix, size);
+    const metadata = await parseBuffer(header.bytes, { mimeType: header.mimeType, size: header.virtualSize }, { skipCovers: true, skipPostHeaders: true }).catch(() => fail('UNSUPPORTED'));
+    const f = metadata.format;
+    technical = { container: f.container, codec: f.codec, sampleRate: f.sampleRate, channels: f.numberOfChannels,
+      durationMs: f.sampleRate === undefined ? undefined : Math.round(header.sampleFrames / f.sampleRate * 1000), lossless: f.lossless, sampleFrames: header.sampleFrames, frameEvidence: 'container-declared',
+      ...(f.bitsPerSample ? { bitsPerSample: f.bitsPerSample } : {}) };
+  }
+  if (!isSourceTechnical(technical) || !technical.lossless) return fail('UNSUPPORTED');
+  return technical;
 }
 export async function authorizeSourceDirectory(absolutePath: string): Promise<Omit<RootCapability, 'id'>> {
   if (!path.isAbsolute(absolutePath) || absolutePath.includes('\0') || absolutePath.split(path.sep).some(part => part === '..' || part === '.')) return fail('OUTSIDE_ROOT');
@@ -696,7 +723,7 @@ export async function probeReadonlySource(root: RootCapability, relative: string
     const before = await handle.stat({ bigint: true });
     if (signature(before) !== signature(first.info) || signature((await checkedFile(root, relative)).info) !== signature(before)) return fail('CONTENT_CHANGED');
     const hash = createHash('sha256'), chunk = Buffer.allocUnsafe(1024 * 1024);
-    // 探测最多取前 16 MiB；超大头部或需要文件尾才能探测的格式明确拒绝。
+    // 常规音频头最多缓存前 16 MiB。DSD 还按容器边界定位技术块，不解析标签载荷。
     const prefix = Buffer.alloc(Math.min(Number(before.size), 16 * 1024 * 1024));
     let offset = 0; const deadline = Date.now() + 15 * 60_000;
     while (offset < Number(before.size)) {
@@ -708,13 +735,14 @@ export async function probeReadonlySource(root: RootCapability, relative: string
       offset += bytesRead;
     }
     checkAbort();
-    const header = technicalHeader(prefix, Number(before.size));
-    const metadata = await parseBuffer(header.bytes, { mimeType: header.mimeType, size: header.virtualSize }, { skipCovers: true, skipPostHeaders: true }).catch(() => fail('UNSUPPORTED'));
-    const f = metadata.format;
-    const technical = { container: f.container, codec: f.codec, sampleRate: f.sampleRate, channels: f.numberOfChannels,
-      durationMs: f.sampleRate === undefined ? undefined : Math.round(header.sampleFrames / f.sampleRate * 1000), lossless: f.lossless, sampleFrames: header.sampleFrames, frameEvidence: 'container-declared',
-      ...(f.bitsPerSample ? { bitsPerSample: f.bitsPerSample } : {}) };
-    if (!isSourceTechnical(technical) || !technical.lossless) return fail('UNSUPPORTED');
+    const technical = await probeSourceTechnical(prefix, Number(before.size), async (at, length) => {
+      checkAbort(); if (Date.now() > deadline) return fail('LIMIT_EXCEEDED');
+      if (at + length <= prefix.length) return prefix.subarray(at, at + length);
+      const bytes = Buffer.alloc(length);
+      const result = await handle.read(bytes, 0, length, at);
+      if (result.bytesRead !== length) return fail('CONTENT_CHANGED');
+      return bytes;
+    });
     checkAbort();
     if (signature(await handle.stat({ bigint: true })) !== signature(before) || signature((await checkedFile(root, relative)).info) !== signature(before)) return fail('CONTENT_CHANGED');
     return { sha256: hash.digest('hex'), size: Number(before.size), signature: signature(before), modifiedAt: new Date(Number(before.mtimeNs / 1_000_000n)).toISOString(), verifiedAt: new Date().toISOString(), technical };

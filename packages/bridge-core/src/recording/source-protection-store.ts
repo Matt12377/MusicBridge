@@ -5,6 +5,7 @@ import * as dto from '@music-bridge/contracts';
 import { sourceFingerprint, type StoredBinding } from './source-store.js';
 import { mediaFingerprint } from './media-store.js';
 import { verifyFrozenDistribution } from './version-distribution.js';
+import { logicDsdWorkingFormat, logicWorkingExtension } from './logic-working-copy.js';
 import { retainedRenderManifest } from './prepared-store.js';
 import { parseRecordingPlan } from './plan-integrity.js';
 import { executionPublicationComplete, type StoredExecutionJob } from './execution-store.js';
@@ -187,12 +188,20 @@ export function createSourceProtectionStore(access: Access) {
           if (!distribution || !Array.isArray(value.files) || value.files.length !== tracks.length + 3 || tracks.length !== value.public.totalTracks
             || !['SourceLineage.json','Tracklist.tsv','README.txt'].every(name => (value.files as unknown[]).some(file => object(file) && file.relative === name))) unknown('FROZEN_LINEAGE_UNKNOWN');
           else {
+            const dsdCount = tracks.filter(track => track && dto.isRecordingDsd64(track.source.technical)).length;
+            const conversions = object(value.conversions) ? value.conversions : undefined;
+            if (dsdCount ? !conversions || Object.keys(conversions).length !== dsdCount : value.conversions !== undefined) unknown('FROZEN_LINEAGE_UNKNOWN');
             for (const [index, track] of tracks.entries()) {
-              const file = value.files[index], container = track?.source.technical.container.toLowerCase();
-              const extension = container && /wav|wave/u.test(container) ? 'wav' : container && /aiff/u.test(container) ? 'aiff' : container && /flac/u.test(container) ? 'flac' : null;
-              if (!track || !extension || !object(file) || file.relative !== `Sources/${String(index + 1).padStart(3,'0')}.${extension}` || file.sha256 !== track.source.sha256 || file.size !== track.source.size) unknown('FROZEN_LINEAGE_UNKNOWN');
+              const file = value.files[index], extension = track && logicWorkingExtension(track.source.technical);
+              if (!track || !extension || !object(file) || file.relative !== `Sources/${String(index + 1).padStart(3,'0')}.${extension}`) { unknown('FROZEN_LINEAGE_UNKNOWN'); continue; }
+              if (dto.isRecordingDsd64(track.source.technical)) {
+                const receipt = conversions?.[track.trackId];
+                if (!dto.isAudioConversionReceipt(receipt) || receipt.planHash !== mediaFingerprint(receipt.plan)
+                  || mediaFingerprint(receipt.plan.input) !== mediaFingerprint(track.source) || mediaFingerprint(receipt.plan.format) !== mediaFingerprint(logicDsdWorkingFormat)
+                  || file.sha256 !== receipt.audio.sha256 || file.size !== receipt.audio.size) unknown('FROZEN_LINEAGE_UNKNOWN');
+              } else if (file.sha256 !== track.source.sha256 || file.size !== track.source.size) unknown('FROZEN_LINEAGE_UNKNOWN');
             }
-            const manifest = Buffer.from(JSON.stringify({schemaVersion:1,kind:'logic-working-copy',operationId:row.id,masterVersionId:value.input.master.id,layoutVersionId:value.input.layout.id,contentHash:value.input.master.contentHash,timelineHash:value.input.layout.timelineHash,plannedTimeline:value.input.layout.timeline,files:value.files,executionReady:false},null,2)+'\n');
+            const manifest = Buffer.from(JSON.stringify({schemaVersion:1,kind:'logic-working-copy',operationId:row.id,masterVersionId:value.input.master.id,layoutVersionId:value.input.layout.id,contentHash:value.input.master.contentHash,timelineHash:value.input.layout.timelineHash,plannedTimeline:value.input.layout.timeline,files:value.files,...(conversions ? { conversions } : {}),executionReady:false},null,2)+'\n');
             if (createHash('sha256').update(manifest).digest('hex') !== value.manifestHash) unknown('FROZEN_LINEAGE_UNKNOWN');
           }
         }
