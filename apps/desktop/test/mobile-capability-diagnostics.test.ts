@@ -134,10 +134,10 @@ test('UI能力旁注逐项对应Main实际声明，Provider可用、需登录和
   });
 });
 
-test('能力诊断：原初始化并发等待和拒绝缓存绑定首次RPC，复用不增发也不换原错误', { concurrency: false }, async t => {
+test('能力诊断：认证拒绝保持绑定首次RPC，并发和后来请求均不重发', { concurrency: false }, async t => {
   const entered = deferred(), release = deferred(), reused = deferred(), output = trace();
   const calls: MobileContentCoreRequest[] = [], keys: Uint8Array[] = [];
-  const denied = new MobileAuthPersistenceError('not-sent');
+  const denied = new MobileServiceError(403, 'RESOURCE_REVOKED');
   let initializes = 0;
   const rpc = createMobileContentRpcPort({
     async initialize(value) { initializes++; keys.push(value.key); entered.resolve(); await release.promise; throw denied; },
@@ -162,8 +162,8 @@ test('能力诊断：原初始化并发等待和拒绝缓存绑定首次RPC，�
   const a = await firstError, b = await secondError;
   const c = await withMobileCapabilityContext(contexts[2], () => port.scopeForIdentity(principal, new AbortController().signal))
     .then(() => { throw new Error('原拒绝缓存不得自动重试。'); }, (error: unknown) => error);
-  assert.ok(a instanceof MobileServiceError); assert.equal(a.code, 'BUSY');
-  assert.equal(Object.getOwnPropertyDescriptor(a, 'outcome')?.value, 'not-sent');
+  assert.ok(a instanceof MobileServiceError); assert.equal(a.code, 'RESOURCE_REVOKED');
+  assert.equal(Object.getOwnPropertyDescriptor(a, 'outcome')?.value, undefined);
   assert.equal(a, b); assert.equal(a, c); assert.equal(initializes, 1); assert.equal(calls.length, 1);
   assert.equal(calls[0]!.action, 'initialize'); assert.equal(keys.every(key => key.every(byte => byte === 0)), true);
   const initHash = mobileCapabilityRequestSha('content', calls[0]!.id), rows = output.collector.snapshot().records;
@@ -174,6 +174,37 @@ test('能力诊断：原初始化并发等待和拒绝缓存绑定首次RPC，�
   }
   assert.equal(rows.filter(row => row.component === 'main' && row.stage === 'content.rpc.initialize' && row.phase === 'begin').length, 1);
   assert.equal(output.lines.join('').includes(calls[0]!.id), false);
+});
+
+test('初始化暂时繁忙时并发请求同享一次失败，下一次用户读取可恢复', async t => {
+  const entered = deferred(), release = deferred();
+  let attempts = 0;
+  const rpc = createMobileContentRpcPort({
+    async initialize() {
+      if (++attempts === 1) {
+        entered.resolve();
+        await release.promise;
+        throw new MobileAuthPersistenceError('not-sent');
+      }
+    },
+    async resolveScope(p) { return { ...p, ownerEpoch: 'owner.fixture', accountDomain: 'local:' + DATASET, providerEpoch: null }; },
+    assertScope() {}, async invalidateDevice() {},
+    content: { async dispatch() { throw new Error('本例只读取作用域'); } }, async source() { throw new Error('本例不读音频'); },
+  });
+  const port = createMainMobileContentPort({ serverId: SERVER, datasetId: DATASET, key: new Uint8Array(32).fill(73),
+    assertCurrent() {}, requestRpc: (request, signal) => rpc.request(request, signal) });
+  t.after(() => allCleanup([() => release.resolve(), () => port.close(), () => rpc.close()]));
+  const scope = () => port.scopeForIdentity(principal, new AbortController().signal);
+  const first = scope();
+  await entered.promise;
+  const second = scope();
+  release.resolve();
+  const results = await Promise.allSettled([first, second]);
+  assert.ok(results.every(row => row.status === 'rejected' && row.reason instanceof MobileServiceError && row.reason.status === 503));
+  assert.equal(attempts, 1);
+  assert.equal((await scope()).scope.ownerEpoch, 'owner.fixture');
+  assert.equal((await scope()).scope.datasetId, DATASET);
+  assert.equal(attempts, 2);
 });
 
 test('能力诊断：原Main认证与发送前首拒保持错误身份，sink故障不改成功或资格调用次数', { concurrency: false }, async t => {

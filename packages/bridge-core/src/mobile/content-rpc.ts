@@ -422,6 +422,13 @@ function isReadOnlyContentRpc(expected: Pick<MobileContentCoreRequest, 'id' | 'a
   return false;
 }
 
+/** 仅用于同一身份的下一次初始化；未知的持久化结果和授权变更继续封闭。 */
+export function canRetryMobileContentInitialization(error: unknown): boolean {
+  if (error instanceof MobileAuthPersistenceError) return error.outcome === 'not-sent';
+  if (!(error instanceof MobileServiceError) || Object.getOwnPropertyDescriptor(error, 'outcome')?.value === 'unknown') return false;
+  return error.status === 503 && error.code === 'BUSY' || error.status === 429 && error.code === 'RESOURCE_BUSY';
+}
+
 export function mobileContentRpcFailure(expected: Pick<MobileContentCoreRequest, 'id' | 'action'> & { operation?: unknown }, error: unknown): MobileContentCoreFailure {
   const outcome = error instanceof MobileAuthPersistenceError ? error.outcome
     : error instanceof MobileServiceError && ['not-sent', 'unknown'].includes(String(Object.getOwnPropertyDescriptor(error, 'outcome')?.value))

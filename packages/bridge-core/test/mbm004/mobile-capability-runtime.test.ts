@@ -12,6 +12,7 @@ import { mobileCapabilityRequestSha, snapshotMobileCapabilityTrace } from '../..
 // 真实runtime/RPC/账号适配器；Owner与账号SDK是有限合成端口，不访问DB、Provider或HTTP。
 function fixture(t: TestContext, options: {
   initializeOwner?: () => Promise<void>;
+  prepareEpoch?(): string;
   account?: NeteaseMobileReadPort['mobileAccount'];
   release?(): void;
 } = {}) {
@@ -19,7 +20,7 @@ function fixture(t: TestContext, options: {
   const key = new Uint8Array(32).fill(7);
   const calls = { prepare: 0, initialize: 0, update: 0, account: 0, read: 0, quiet: 0 };
   const owner: DatasetOwnerEndpoint = {
-    async prepare() { calls.prepare++; return { datasetId, epoch }; },
+    async prepare() { calls.prepare++; return { datasetId, epoch: options.prepareEpoch?.() ?? epoch }; },
     async mobileMain(request) {
       assert.equal(request.kind, 'content'); assert.equal(request.datasetId, datasetId);
       if (request.kind !== 'content') throw new Error('本例不应读取媒体或其他Owner域。');
@@ -55,7 +56,7 @@ function fixture(t: TestContext, options: {
     action: 'initialize', serverId, datasetId, key: new Uint8Array(key) }, new AbortController().signal);
   return { runtime, initialize, calls, serverId, datasetId };
 }
-function failed(response: MobileContentCoreResponse, id: string, action: 'initialize' | 'scope', outcome: 'not-sent' | null) {
+function failed(response: MobileContentCoreResponse, id: string, action: 'initialize' | 'scope', outcome: 'not-sent' | 'unknown' | null) {
   assert.deepEqual(response, { type: 'mobile-content-core-response', id, action,
     kind: 'error', status: 503, code: 'BUSY', retryable: false, outcome });
 }
@@ -67,11 +68,11 @@ function rows(id: string) {
     cleanup: snapshot.cleanupFailures.filter(row => row.component === 'core' && row.requestSha256 === sha) };
 }
 
-test('MBM能力诊断：Core初始化原拒绝缓存复用pending和rejected且不重发', async t => {
+test('MBM能力诊断：Core初始化结果未知时复用原失败并保持身份', async t => {
   let entered!: () => void, release!: () => void;
   const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
   const held = new Promise<void>(resolve => { release = resolve; });
-  const original = new MobileContentPersistenceError('not-sent');
+  const original = new MobileContentPersistenceError('unknown');
   const f = fixture(t, { release, async initializeOwner() { entered(); await held; throw original; } });
   const firstId = randomUUID(), pendingId = randomUUID(), rejectedId = randomUUID();
   const first = f.initialize(firstId); await enteredPromise;
@@ -81,16 +82,16 @@ test('MBM能力诊断：Core初始化原拒绝缓存复用pending和rejected且�
   assert.ok(rows(pendingId).records.some(row => row.stage === 'core.rpc.initialize.cache'
     && row.initState === 'reuse-pending' && row.relatedSha256 === rows(firstId).sha));
   release();
-  failed(await first, firstId, 'initialize', 'not-sent');
-  failed(await pending, pendingId, 'initialize', 'not-sent');
-  failed(await f.initialize(rejectedId), rejectedId, 'initialize', 'not-sent');
+  failed(await first, firstId, 'initialize', 'unknown');
+  failed(await pending, pendingId, 'initialize', 'unknown');
+  failed(await f.initialize(rejectedId), rejectedId, 'initialize', 'unknown');
   assert.deepEqual(f.calls, { prepare: 1, initialize: 1, update: 0, account: 0, read: 0, quiet: 0 });
   const firstTrace = rows(firstId), rejectedTrace = rows(rejectedId);
   for (const state of ['new-pending', 'rejected']) assert.ok(firstTrace.records.some(row =>
     row.stage === 'core.rpc.initialize.cache' && row.initState === state && row.relatedSha256 === firstTrace.sha));
   assert.equal(firstTrace.first.length, 1);
   assert.equal(firstTrace.first[0]!.stage, 'core.initialize.owner.initialize');
-  assert.equal(firstTrace.first[0]!.code, 'BUSY'); assert.equal(firstTrace.first[0]!.outcome, 'not-sent');
+  assert.equal(firstTrace.first[0]!.code, 'BUSY'); assert.equal(firstTrace.first[0]!.outcome, 'unknown');
   assert.equal(firstTrace.first[0]!.aborted, false);
   assert.ok(rejectedTrace.records.some(row => row.stage === 'core.rpc.initialize.cache'
     && row.initState === 'reuse-rejected' && row.relatedSha256 === firstTrace.sha));
@@ -102,6 +103,31 @@ test('MBM能力诊断：Core初始化原拒绝缓存复用pending和rejected且�
   }
   await f.runtime.close();
   assert.deepEqual(f.calls, { prepare: 1, initialize: 1, update: 0, account: 0, read: 0, quiet: 0 });
+});
+
+test('Owner 暂忙后仅同一密钥和曲库能再次初始化，成功后维持原绑定', async t => {
+  let n = 0;
+  const f = fixture(t, { async initializeOwner() { if (++n === 1) throw new MobileServiceError(503, 'BUSY'); } });
+  const first = randomUUID();
+  failed(await f.initialize(first), first, 'initialize', null);
+  const foreign = await f.runtime.request({ type: 'mobile-content-core-request', id: randomUUID(), action: 'initialize',
+    serverId: f.serverId, datasetId: f.datasetId, key: new Uint8Array(32).fill(8) }, new AbortController().signal);
+  assert.ok('code' in foreign && foreign.code === 'SOURCE_CHANGED');
+  const later = randomUUID(), reused = randomUUID();
+  assert.deepEqual(await f.initialize(later), { type: 'mobile-content-core-response', id: later, action: 'initialize', ok: true });
+  assert.deepEqual(await f.initialize(reused), { type: 'mobile-content-core-response', id: reused, action: 'initialize', ok: true });
+  assert.equal(f.calls.initialize, 2);
+});
+
+test('Owner 暂忙后若代次发生变化，旧端口不能沿用新 Owner', async t => {
+  let epoch = randomUUID();
+  const f = fixture(t, { prepareEpoch: () => epoch, async initializeOwner() { throw new MobileContentPersistenceError('not-sent'); } });
+  const first = randomUUID();
+  failed(await f.initialize(first), first, 'initialize', 'not-sent');
+  epoch = randomUUID();
+  const retry = await f.initialize();
+  assert.ok('code' in retry && retry.code === 'SOURCE_CHANGED');
+  assert.equal(f.calls.initialize, 1);
 });
 
 test('MBM能力诊断：首次scope账号早拒保原阶段且不调用Owner更新与后续资格', async t => {

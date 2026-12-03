@@ -8,7 +8,7 @@ import { captureMobileContentScope, type MobileContentPort, type MobileContentSc
 import { assertMobileContentRequestScope, sameMobileContentScope } from './content-service.js';
 import {
   captureMobileContentCoreRequest, captureMobileContentCoreResponse, captureMobileContentMainPrincipal,
-  mobileContentPrincipalMatches, mobileContentRpcClosed, mobileContentRpcFailure, MOBILE_CONTENT_RPC_BOUNDS,
+  mobileContentPrincipalMatches, mobileContentRpcClosed, mobileContentRpcFailure, canRetryMobileContentInitialization, MOBILE_CONTENT_RPC_BOUNDS,
   captureMobileContentObservedTrack, mobileContentTrackFingerprint,
   captureMobileContentAlbumBody, mobileContentAlbumFingerprint,
   mobileContentLateSourceRequest, mobileContentLateResponseAllowed,
@@ -129,7 +129,7 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
     'listNeteaseRecommendedPlaylists','getNeteaseLikedPlaylist','listNeteaseLikedPlaylistTracks','getNeteaseDiscoveryCollectionTracks']);
   let identity: { serverId: string; datasetId: string; keyHash: string } | undefined;
   let initialization: { serverId: string; datasetId: string; keyHash: string; flight: Promise<void> } | undefined;
-  let initializationTrace: { state: 'pending' | 'fulfilled' | 'rejected'; requestSha256: string | null } | undefined;
+  let initializationTrace: { state: 'pending' | 'fulfilled' | 'rejected'; retryable: boolean; requestSha256: string | null } | undefined;
   const current = (signal: AbortSignal): void => { if (closing || signal.aborted) throw busy(); };
   const response = <A extends MobileContentCoreRequest['action']>(request: { id: string; action: A }) =>
     ({ type: 'mobile-content-core-response' as const, id: request.id, action: request.action });
@@ -170,10 +170,14 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
         mobileCapabilityCache('core.rpc.initialize.cache', 'reuse-fulfilled', initializationTrace?.requestSha256 ?? null);
         return { ...response(request), ok: true };
       }
-      const reused = initialization !== undefined;
-      if (!initialization) {
+      if (initialization && (initialization.serverId !== request.serverId || initialization.datasetId !== request.datasetId || initialization.keyHash !== keyHash)) {
+        request.key.fill(0);
+        throw changed();
+      }
+      const reused = initialization !== undefined && !initializationTrace?.retryable;
+      if (!initialization || initializationTrace?.retryable) {
         const key = new Uint8Array(request.key);
-        const trace: NonNullable<typeof initializationTrace> = { state: 'pending', requestSha256: mobileCapabilityRequestSha('content', request.id) };
+        const trace: NonNullable<typeof initializationTrace> = { state: 'pending', retryable: false, requestSha256: mobileCapabilityRequestSha('content', request.id) };
         initializationTrace = trace;
         const flight = Promise.resolve().then(async () => {
           try {
@@ -183,6 +187,7 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
               privateRequestDiagnostics = request.privateProviderDiagnostics === true; }
             finally { key.fill(0); }
           } catch (error) {
+            trace.retryable = canRetryMobileContentInitialization(error);
             trace.state = 'rejected'; mobileCapabilityCache('core.rpc.initialize.cache', 'rejected', trace.requestSha256); throw error;
           }
           trace.state = 'fulfilled'; mobileCapabilityCache('core.rpc.initialize.cache', 'fulfilled', trace.requestSha256);
@@ -191,12 +196,12 @@ export function createMobileContentRpcPort(options: MobileContentRpcPortOptions)
         mobileCapabilityCache('core.rpc.initialize.cache', 'new-pending', trace.requestSha256);
       }
       request.key.fill(0);
-      if (initialization.serverId !== request.serverId || initialization.datasetId !== request.datasetId || initialization.keyHash !== keyHash) throw changed();
       if (reused) {
         const state = initializationTrace?.state;
         mobileCapabilityCache('core.rpc.initialize.cache', state === 'rejected' ? 'reuse-rejected' : state === 'fulfilled' ? 'reuse-fulfilled' : 'reuse-pending', initializationTrace?.requestSha256 ?? null);
       }
-      await mobileCapabilityAsync('core.rpc.initialize.wait', () => initialization!.flight); current(signal);
+      const flight = initialization.flight;
+      await mobileCapabilityAsync('core.rpc.initialize.wait', () => flight); current(signal);
       return { ...response(request), ok: true };
     }
     if (request.action === 'dispatch') mobileContentDiagnosticSync('core.dispatch.scope.before', () => boundIdentity(request));

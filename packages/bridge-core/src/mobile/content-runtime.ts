@@ -511,13 +511,17 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       current(signal);
       if (!options.owner.mobileMain) throw busy();
       const binding = await mobileCapabilityAsync('core.initialize.owner.prepare', () => options.owner.prepare()); current(signal);
-      if (binding.datasetId !== input.datasetId) throw changed();
+      if (binding.datasetId !== input.datasetId || identity && (identity.serverId !== input.serverId || identity.ownerEpoch !== binding.epoch)) throw changed();
+      if (actual && content && networkSources) return;
       identity = { serverId: input.serverId, datasetId: binding.datasetId, ownerEpoch: binding.epoch };
+      const derive = (label: string) => new Uint8Array(hkdfSync('sha256', input.key, Buffer.alloc(0), `MusicBridge:MBM004:${label}:1`, 32));
       function child(label: string): Uint8Array {
-        const value = new Uint8Array(hkdfSync('sha256', input.key, Buffer.alloc(0), `MusicBridge:MBM004:${label}:1`, 32));
-        keys.push(value); return value;
+        const value = derive(label); keys.push(value); return value;
       }
-      await mobileCapabilityAsync('core.initialize.owner.initialize', () => result({ action: 'initialize', serverId: input.serverId, datasetId: input.datasetId, key: child('OWNER_STORE') }, 'content-initialized', signal));
+      const ownerKey = derive('OWNER_STORE');
+      try {
+        await mobileCapabilityAsync('core.initialize.owner.initialize', () => result({ action: 'initialize', serverId: input.serverId, datasetId: input.datasetId, key: ownerKey }, 'content-initialized', signal));
+      } finally { ownerKey.fill(0); }
       mobileCapabilitySync('core.initialize.assemble', () => {
         actual = createActualMobileNeteasePorts({ client: options.netease, serverId: input.serverId,
           datasetId: input.datasetId, ownerEpoch: binding.epoch, identityKey32: child('PROVIDER_IDENTITY'), assertCurrent: fence,

@@ -9,7 +9,7 @@ import { captureMobileContentScope, type MobileContentOperation, type MobileCont
 import { sameMobileContentScope } from '../../../../packages/bridge-core/src/mobile/content-service.js';
 import {
   captureMobileContentCoreRequest, captureMobileContentCoreResponse, captureMobileContentMainPrincipal,
-  mobileContentPrincipalFields, mobileContentRpcFailure, throwMobileContentRpcFailure, MOBILE_CONTENT_RPC_BOUNDS,
+  mobileContentPrincipalFields, mobileContentRpcFailure, throwMobileContentRpcFailure, canRetryMobileContentInitialization, MOBILE_CONTENT_RPC_BOUNDS,
   type MobileContentCoreRequest, type MobileContentCoreResponse, type MobileContentCoreFailure, type MobileContentMainPrincipal,
 } from '../../../../packages/bridge-core/src/mobile/content-rpc.js';
 import type { MobileOwnerSourceRequest, MobileOwnerSourceResult } from '../../../../packages/bridge-core/src/mobile/source-protocol.js';
@@ -232,20 +232,24 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
       const context = captureMobileCapabilityContext();
       initializationSha = mobileCapabilityRequestSha('content', request.id);
       mobileCapabilityCache('content.initialize.cache', 'new-pending', initializationSha);
-      initialization = exchange(request, new AbortController().signal).then(result => {
+      initializationState = 'pending';
+      const flight = exchange(request, new AbortController().signal).then(result => {
         if (result.action !== 'initialize' || result.ok !== true) throw new MobileAuthPersistenceError('unknown');
       });
-      // 仅旁观原Promise；拒绝仍留在原缓存，不清理、不替换，也不增发initialize。
-      void initialization.then(() => {
+      initialization = flight;
+      // 同批等待者共享原结果；暂态失败只允许之后到达的请求重新启动一次初始化。
+      void flight.then(() => {
         initializationState = 'fulfilled';
         withMobileCapabilityContext(context, () => mobileCapabilityCache('content.initialize.cache', 'fulfilled', initializationSha));
-      }, () => {
+      }, error => {
         initializationState = 'rejected';
         withMobileCapabilityContext(context, () => mobileCapabilityCache('content.initialize.cache', 'rejected', initializationSha));
+        if (initialization === flight && canRetryMobileContentInitialization(error)) initialization = undefined;
       });
     } else mobileCapabilityCache('content.initialize.cache', initializationState === 'pending' ? 'reuse-pending'
       : initializationState === 'fulfilled' ? 'reuse-fulfilled' : 'reuse-rejected', initializationSha);
-    await observeMobileOwnerLoadTrace('main', 'main.content.initialize', () => mobileCapabilityAsync('content.initialize.wait', () => initialization!)); current(); signal.throwIfAborted();
+    const flight = initialization;
+    await observeMobileOwnerLoadTrace('main', 'main.content.initialize', () => mobileCapabilityAsync('content.initialize.wait', () => flight)); current(); signal.throwIfAborted();
   }
   async function scopeForIdentity(input: Readonly<MobileContentMainPrincipal>, signal: AbortSignal) {
     const principal = captureMobileContentMainPrincipal(input); remember(principal);
