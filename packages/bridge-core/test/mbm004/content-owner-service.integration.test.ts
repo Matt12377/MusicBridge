@@ -109,6 +109,17 @@ test('内容Owner：隔离目录等待期间并发提交仍按原CAS拒绝旧状
     snapshot(committed!).reply);
 });
 
+test('内容Owner：尚未收藏本地专辑也可读全部曲目以发起首次单曲收藏', async t => {
+  const f = await ownerFixture(t), initial = await getFavorite(f);
+  const result = snapshot(await f.dispatch({ action: 'dispatch', operation: 'listFavoriteAlbumTracks', scope: f.scope,
+    request: { path: `/mobile/v1/ui/favorites/albums/${encodeURIComponent(f.track.albumId)}/tracks`,
+      pathParameters: { albumId: f.track.albumId }, query: { source: 'local', accountDomain: f.scope.accountDomain,
+        favoritesRevision: initial.favoritesRevision }, body: null } }));
+  const body = result.reply.body as { favorite: unknown; items: MobileTrack[] };
+  assert.equal(body.favorite, null);
+  assert.ok(body.items.some(track => track.id === f.track.id));
+});
+
 test('内容Owner：收藏曲目隔离读取期间内容修订改变拒绝旧页', async t => {
   const f = await ownerFixture(t), initial = await getFavorite(f);
   const favorite = favoriteBody(await f.dispatch(albumWrite(f, initial.favoritesRevision)));
@@ -242,21 +253,25 @@ test('内容Owner：Provider整专两阶段101曲分页只取计划页，来源�
   assert.equal((final.reply.body as { nextCursor: string | null }).nextCursor, null);
 });
 
-test('内容Owner：Provider单曲收藏计划只接受精确选择，不拿整专首页替代', async t => {
+test('内容Owner：Provider无收藏和仅单曲收藏都按整专顺序分页，星标独立', async t => {
   const f = await ownerFixture(t); await providerScope(f);
   const initial = await getFavorite(f, 'netease.album', 'netease');
+  async function readFirstPage(revision: string) {
+    const request = providerRequest(f, revision);
+    const plan = await f.dispatch({ action: 'plan-read', scope: f.scope, operation: 'listFavoriteAlbumTracks', request });
+    if (plan.kind !== 'content-read-plan') throw new Error('缺少专辑曲目读取计划。');
+    assert.equal(plan.selections, null);
+    const page = { planId: plan.planId, scope: f.scope, album: providerAlbum(), offset: 0, limit: 100, total: 101,
+      sourceRevision: 'provider.collection.1', items: Array.from({ length: 100 }, (_, i) => providerTrack(i)) };
+    const result = snapshot(await f.dispatch({ action: 'dispatch', scope: f.scope, operation: 'listFavoriteAlbumTracks', request, providerPage: page }));
+    return result.reply.body as { favorite: { favoriteTracks: unknown[] } | null; items: MobileTrack[]; nextCursor: string | null };
+  }
+  const empty = await readFirstPage(initial.favoritesRevision);
+  assert.equal(empty.favorite, null); assert.equal(empty.items.length, 100); assert.ok(empty.nextCursor);
   const favorite = favoriteBody(await f.dispatch(trackWrite(f, initial.favoritesRevision, true, 'provider.track', providerTrack(100), providerAlbum())));
-  assert.equal(favorite.favorite?.albumFavorite, false);
-  const request = providerRequest(f, favorite.favoritesRevision), plan = await f.dispatch({ action: 'plan-read', scope: f.scope,
-    operation: 'listFavoriteAlbumTracks', request });
-  assert.equal(plan.kind, 'content-read-plan'); if (plan.kind !== 'content-read-plan') throw new Error('缺少单曲计划。');
-  assert.deepEqual(plan.selections, safeExpected([selected(providerTrack(100))])); assert.equal(plan.total, 1);
-  const page = { planId: plan.planId, scope: f.scope, album: providerAlbum(), offset: 0, limit: 100, total: 1,
-    sourceRevision: 'provider.track-set.1', items: [providerTrack(0)] };
-  failure(await f.dispatch({ action: 'dispatch', scope: f.scope, operation: 'listFavoriteAlbumTracks', request, providerPage: page }), 'SOURCE_CHANGED', 409);
-  const accepted = snapshot(await f.dispatch({ action: 'dispatch', scope: f.scope, operation: 'listFavoriteAlbumTracks', request,
-    providerPage: { ...page, items: [providerTrack(100)] } }));
-  assert.deepEqual((accepted.reply.body as { items: MobileTrack[] }).items, safeExpected([providerTrack(100)]));
+  const partial = await readFirstPage(favorite.favoritesRevision);
+  assert.deepEqual(partial.favorite?.favoriteTracks, safeExpected([selected(providerTrack(100))]));
+  assert.deepEqual(partial.items, empty.items); assert.ok(partial.nextCursor);
 });
 
 test('内容Owner：Scope刷新撤销围栏阻断旧快照，原持久回执仍可由当前权限读取', async t => {

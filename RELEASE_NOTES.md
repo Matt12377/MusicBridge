@@ -1,4 +1,8 @@
-# Music Bridge for Roon `0.1.0-beta.1`
+# Mousa / Music Bridge for Roon 版本记录
+
+## 5.1.0（Mousa 5.1）
+
+此版本从 5.0 播放里程碑继续开发，累计交付桌面录音工作台、实体收藏与配套 iOS 拍照入库改进。Mac 移动接口按完整专辑分页返回曲目和收藏状态；本地歌词支持带 hash、sign、qq、total 元数据行的 LRC。iOS 配套构建号为 146。原有 `v5.0` 标签和构建 144 用于回退。
 
 ## 5.0.0（Mousa 5.0）· 2026 年 12 月 1 日
 

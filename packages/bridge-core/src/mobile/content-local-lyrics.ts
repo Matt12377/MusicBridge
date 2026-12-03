@@ -63,7 +63,7 @@ export function createMobileContentLocalLyrics(options: {
     for (const raw of rawLines) {
       const line = raw.trim(); if (!line) continue;
       // 已知 LRC 元数据是完整独立行；不把未知 bracket 或坏时间戳当作 missing。
-      if (/^\[(?:ar|al|ti|au|by|re|ve|id):[^\]\r\n]*\]$/iu.test(line)) continue;
+      if (/^\[(?:ar|al|ti|au|by|re|ve|id|hash|sign|qq|total):[^\]\r\n]*\]$/iu.test(line)) continue;
       const shift = /^\[offset:([+-]?\d{1,8})\]$/iu.exec(line);
       if (shift) { if (offsetSeen) return unavailable(); offsetSeen = true; offset = Number(shift[1]); continue; }
       const starts: number[] = []; let remaining = line;

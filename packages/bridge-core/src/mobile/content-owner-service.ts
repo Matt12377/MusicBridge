@@ -394,13 +394,12 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     if (fields(req.request).favoritesRevision !== value.favoritesRevision) return changed();
     const query = pageQuery(req.operation, req.request, req.scope), token = fields(req.request).cursor;
     const claim = token ? cursor!.open(token, query) : null;
-    const offset = claim?.offset ?? 0, f = favorite(value, 'netease', req.request.pathParameters.albumId!);
-    if (!f) throw new MobileServiceError(404, 'SOURCE_CHANGED');
-    const planId = randomUUID(), selections = f.albumFavorite ? null : f.favoriteTracks.slice(offset, offset + query.limit);
+    const offset = claim?.offset ?? 0;
+    const planId = randomUUID();
     const result: MobileContentOwnerReadPlan = freeze({ kind: 'content-read-plan', datasetId, ownerEpoch, planId,
       scope: req.scope, operation: req.operation, requestHash: requestHash(req), albumId: req.request.pathParameters.albumId!,
       offset, limit: query.limit, revision: value.favoritesRevision, expectedRevision: claim?.revision ?? null,
-      selections, total: f.albumFavorite ? null : f.favoriteTracks.length });
+      selections: null, total: null });
     plans.set(planId, { expiresAt: clock() + MOBILE_CONTENT_OWNER_SNAPSHOT_TTL_MS, scope: req.scope,
       request: req.request, requestHash: result.requestHash, plan: result, query });
     return result;
@@ -411,10 +410,8 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     if (!held || !page || !same(held.scope, req.scope) || held.requestHash !== requestHash(req)
       || held.plan.revision !== value.favoritesRevision || page.offset !== held.plan.offset || page.limit !== held.plan.limit) return changed();
     checkScope(req.scope);
-    const f = favorite(value, 'netease', held.plan.albumId); if (!f) return changed();
-    if (held.plan.selections !== null && (page.total !== held.plan.total
-      || page.items.some((item, i) => !mobileTrackSelectionEquals(pick(item), held.plan.selections![i]!)))) return changed();
-    if (f.albumFavorite && page.album.trackCount !== page.total) return changed();
+    const f = favorite(value, 'netease', held.plan.albumId);
+    if (page.album.id !== held.plan.albumId || page.album.trackCount !== page.total) return changed();
     const revision = `mp:${hash([value.favoritesRevision, page.sourceRevision])}`;
     if (held.plan.expectedRevision !== null && held.plan.expectedRevision !== revision) return changed();
     const next = nextCursor(held.query, page.offset, page.items.length, page.total, revision);
@@ -445,21 +442,19 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
       const albumId = req.request.pathParameters.albumId!, f = favorite(value, 'local', albumId);
       const cursorRevision = `mp:${hash([value.favoritesRevision, library])}`;
       const offset = pageOffset(query, fields(req.request).cursor, cursorRevision);
-      let items: MobileTrack[], total: number;
-      if (f?.albumFavorite) {
-        const page = await catalogRead({ operation: 'listTracks', offset, limit: query.limit, q: '', albumId,
-          itemId: null, expectedRevision: library }, req.scope);
-        items = page.items.map(item => { const result = mobileCatalogResponseSnapshot('track', item); if (!result.ok) return unavailable(); return result.value; }); total = page.total;
-      } else {
-        const favorites = f?.favoriteTracks ?? []; total = favorites.length;
-        items = [];
-        for (const selection of favorites.slice(offset, offset + query.limit)) items.push((await localTrack(selection, req.scope)).track);
-      }
+      // 收藏状态只决定星标；未收藏和部分收藏时也须按专辑顺序返回全部曲目。
+      const page = await catalogRead({ operation: 'listTracks', offset, limit: query.limit, q: '', albumId,
+        itemId: null, expectedRevision: library }, req.scope);
+      const items = page.items.map(item => {
+        const result = mobileCatalogResponseSnapshot('track', item);
+        if (!result.ok) return unavailable();
+        return result.value;
+      });
       if (libraryRevision() !== library) return changed();
       if (domain(req.scope).value.favoritesRevision !== value.favoritesRevision) return changed();
       return snapshot(req, { status: 200, category: 'success', body: { accountDomain: req.scope.accountDomain,
         favoritesRevision: value.favoritesRevision, identity: { source: 'local', albumId }, favorite: f,
-        items, nextCursor: nextCursor(query, offset, items.length, total, cursorRevision) } },
+        items, nextCursor: nextCursor(query, offset, items.length, page.total, cursorRevision) } },
       pageContext(req.scope, query, value.favoritesRevision, offset, fields(req.request).cursor),
       { domainRevision: value.favoritesRevision, libraryRevision: library });
     }

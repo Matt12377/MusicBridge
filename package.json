@@ -1,6 +1,6 @@
 {
   "name": "music-bridge-for-roon",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
   "description": "Local proof of concept: NetEase Cloud Music account playback into a selected Roon zone through Roon Audio Input.",
   "type": "module",

@@ -624,7 +624,7 @@ test('Roon extension metadata identifies the beta candidate without the POC suff
     {
       extensionId: 'com.musicbridgeforroon.netease.poc',
       displayName: 'Music Bridge for Roon',
-      displayVersion: '5.0.0',
+      displayVersion: '5.1.0',
     },
   );
   await adapter.stop();

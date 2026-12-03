@@ -426,21 +426,13 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       }
       const facts = await providerFacts(input);
       let page: import('./owner-content-protocol.js').MobileContentProviderPage | undefined;
-      let favoritePage: { revision: string; total: number } | undefined;
       if (operation === 'listFavoriteAlbumTracks' && input.request.query.source === 'netease') {
         const request = input.request as MobileRequestMap['listFavoriteAlbumTracks'];
         const plan = await result({ action: 'plan-read', scope, operation, request }, 'content-read-plan', signal);
-        if (plan.selections === null) {
-          const raw = await state.actual.resolveAlbumTracks(scope, plan.albumId, { offset: plan.offset, limit: plan.limit }, signal);
-          page = { planId: plan.planId, scope, album: raw.album, items: [...raw.items], offset: raw.offset,
-            limit: raw.limit, total: raw.total, sourceRevision: raw.revision };
-        } else {
-          const album = (await state.actual.catalog.album(scope, plan.albumId, signal)).album;
-          const items = await exactPage(scope, plan.selections, signal);
-          favoritePage = { revision: plan.revision, total: plan.total! };
-          page = { planId: plan.planId, scope, album, items, offset: plan.offset, limit: plan.limit,
-            total: plan.total!, sourceRevision: `nfp:${hash([album, favoritePage.revision, favoritePage.total])}` };
-        }
+        if (plan.selections !== null || plan.total !== null) throw changed();
+        const raw = await state.actual.resolveAlbumTracks(scope, plan.albumId, { offset: plan.offset, limit: plan.limit }, signal);
+        page = { planId: plan.planId, scope, album: raw.album, items: [...raw.items], offset: raw.offset,
+          limit: raw.limit, total: raw.total, sourceRevision: raw.revision };
       }
       await assertScope(scope, 'acquire', signal);
       let response: Extract<MobileContentOwnerResult, { kind: 'content-snapshot' }>;
@@ -474,9 +466,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
           // 原专辑页的顺序、完整源revision及分页身份必须保持；只收藏单曲的页也核原metadata。
           const latestAlbum = (await state.actual.catalog.album(scope, page.album.id, signal)).album;
           if (canonical(latestAlbum) !== canonical(page.album)) throw changed();
-          if (favoritePage) {
-            if (`nfp:${hash([latestAlbum, favoritePage.revision, favoritePage.total])}` !== page.sourceRevision) throw changed();
-          } else await state.actual.assertAlbumRevision(scope, page.album.id, page.sourceRevision, signal);
+          await state.actual.assertAlbumRevision(scope, page.album.id, page.sourceRevision, signal);
         }
         await result({ action: 'revalidate', scope, snapshotId: response.snapshotId }, 'content-revalidated', signal);
         await assertScope(scope, 'acquire', signal);

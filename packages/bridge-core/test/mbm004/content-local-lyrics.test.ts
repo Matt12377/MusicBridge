@@ -206,3 +206,12 @@ test('本地歌词：真实登记但未扫描的分段不借整文件stem歌词�
   assert.equal(result.kind, 'content-error'); if (result.kind === 'content-error') assert.equal(result.code, 'BUSY');
   await sourceUnchanged(f);
 });
+
+test('本地歌词：常见来源元数据不阻断同步歌词', async t => {
+  const f = await ownerFixture(t);
+  await writeFile(sidecar(f), '[id:synthetic]\n[hash:abc]\n[sign:]\n[qq:0]\n[total:12345]\n[00:01.25]合成第一句\n[00:03.00]合成第二句\n');
+  const proof = await read(f);
+  assert.equal(proof.lyrics.status, 'ready');
+  assert.deepEqual(proof.lyrics.lines.map(row => [row.startMs, row.text]), [[1250, '合成第一句'], [3000, '合成第二句']]);
+  await proof.beforeSend(); await sourceUnchanged(f);
+});
