@@ -47,7 +47,8 @@ async function realDirectoryFixture(t: TestContext) {
   const projection: DatasetProjectionPort = {
     async call<C extends DatasetProjectionCommand>(command: C, payload: DatasetProjectionCommandPayloads[C]): Promise<DatasetProjectionCommandResults[C]> {
       let value: unknown;
-      if (command === 'scanReadAcquire') value = admission.acquire(context);
+      if (command === 'scanReadBudget') value = admission.budget(context);
+      else if (command === 'scanReadAcquire') value = admission.acquire(context);
       else if (command === 'scanReadWatchRevocation') value = await admission.watchRevocation(context, (payload as { permitId: string }).permitId);
       else if (command === 'scanReadRelease') value = admission.release(context, (payload as { permitId: string }).permitId);
       else throw new Error('目录内容测试只接原扫描准入，不提供Provider或假事实。');
@@ -177,7 +178,9 @@ test('目录内容：mt单曲收藏写入、成员回读与取消沿同一真实
     const favorite = first.reply.body as MobileFavoriteAlbumState;
     assert.deepEqual(plain(favorite.favorite?.favoriteTracks), [selected(track)]);
     const read = snapshot(await c.dispatch(favoriteTracks(c, track.albumId, favorite.favoritesRevision)));
-    assert.deepEqual((read.reply.body as { items: MobileTrack[] }).items, [track]);
+    const page = read.reply.body as { favorite: { favoriteTracks: unknown[] }; items: MobileTrack[] };
+    assert.deepEqual(plain(page.favorite.favoriteTracks), [selected(track)]);
+    assert.deepEqual(page.items, c.tracks.filter(item => item.albumId === track.albumId));
     const removed = snapshot(await c.dispatch(trackWrite(c, track, favorite.favoritesRevision, 'canonical.track.off', false)));
     assert.equal((removed.reply.body as MobileFavoriteAlbumState).favorite, null);
   });
@@ -314,8 +317,12 @@ test('目录内容：canonical提交UNKNOWN维持冻结，原commit对账与回�
 test('目录内容：历史lt收藏与歌单持久态在新目录接线后仍可回读', { concurrency: false }, async t => {
   let oldTrack: MobileTrack, oldFavorite: MobileFavoriteAlbumState, oldPlaylist: MobilePersonalPlaylistReceipt;
   await withDomain(t, async c => {
-    const favorites = snapshot(await c.dispatch(favoriteTracks(c, oldTrack!.albumId, oldFavorite!.favoritesRevision))).reply.body as { items: MobileTrack[] };
-    assert.deepEqual(plain(favorites.items.map(selected)), [selected(oldTrack!)]);
+    const favorites = snapshot(await c.dispatch(favoriteTracks(c, oldTrack!.albumId, oldFavorite!.favoritesRevision))).reply.body as {
+      favorite: { favoriteTracks: unknown[] }; items: MobileTrack[] };
+    assert.deepEqual(plain(favorites.favorite.favoriteTracks), [selected(oldTrack!)]);
+    assert.ok(favorites.items.some(item => item.id === oldTrack!.id));
+    assert.ok(favorites.items.every(item => item.albumId === oldTrack!.albumId));
+    assert.equal(favorites.items.length, oldFavorite!.favorite!.album.trackCount);
     const members = snapshot(await c.dispatch(playlistTracks(c, oldPlaylist!.playlist))).reply.body as { items: MobileTrack[] };
     assert.deepEqual(plain(members.items.map(selected)), [selected(oldTrack!)]);
     const absent = c.f.scanned.find(value => !c.f.repository.localCatalog.trackDetail(value.track.id).editions.length)!;
