@@ -48,11 +48,13 @@ const selectedAlbumIds = ref<ReadonlySet<string>>(new Set(props.state.selectedAl
 const selectedAlbums = computed(() => props.state.items.filter(album => selectedAlbumIds.value.has(album.id)))
 const canOpenBatch = computed(() => props.managementAvailable && selectedAlbums.value.length > 0 && selectedAlbums.value.length <= LOCAL_ALBUM_BATCH_LIMIT && !props.state.initialLoading && !props.state.refreshing)
 const filters: readonly LocalAlbumFilter[] = ['all', ...LOCAL_ALBUM_STATUSES]
-type QuickAlbumViewFilter = 'all' | 'missing-artwork' | 'dsd' | 'hires' | 'flac' | 'wav'
-const quickFilter = ref<QuickAlbumViewFilter>(props.state.filter === 'missing-artwork' ? 'missing-artwork' : 'all')
+type QuickAlbumViewFilter = 'all' | 'missing-artwork' | 'missing-lyrics' | 'dsd' | 'hires' | 'flac' | 'wav'
+const isLibraryQuickFilter = (value: string): value is 'missing-artwork' | 'missing-lyrics' => value === 'missing-artwork' || value === 'missing-lyrics'
+const quickFilter = ref<QuickAlbumViewFilter>(isLibraryQuickFilter(props.state.filter) ? props.state.filter : 'all')
 const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string }[] = [
   { value: 'all', label: '全部格式' },
   { value: 'missing-artwork', label: '仅缺封面' },
+  { value: 'missing-lyrics', label: '仅缺同步歌词' },
   { value: 'dsd', label: 'DSD / SACD' },
   { value: 'hires', label: 'Hi-Res 高解析' },
   { value: 'flac', label: 'FLAC' },
@@ -60,6 +62,7 @@ const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string 
 ]
 function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter): boolean {
   if (mode === 'all') return true
+  if (mode === 'missing-lyrics') return props.state.filter === mode || album.statuses.includes(mode)
   if (mode === 'missing-artwork') {
     if (props.state.filter === 'missing-artwork') return true
     const art = props.state.artwork[album.id]
@@ -76,9 +79,9 @@ function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter
 const displayedAlbums = computed(() => quickFilter.value === 'all' ? props.state.items : props.state.items.filter(album => matchesQuickFilter(album, quickFilter.value)))
 function selectQuickFilter(mode: QuickAlbumViewFilter): void {
   quickFilter.value = mode
-  if (mode === 'missing-artwork') {
-    if (props.state.filter !== 'missing-artwork') setFilter('missing-artwork')
-  } else if (props.state.filter === 'missing-artwork') {
+  if (isLibraryQuickFilter(mode)) {
+    if (props.state.filter !== mode) setFilter(mode)
+  } else if (isLibraryQuickFilter(props.state.filter)) {
     setFilter('all')
   }
 }
@@ -96,8 +99,8 @@ function submitSearch(filter = props.state.filter): void {
 }
 function setFilter(filter: LocalAlbumFilter): void {
   if (!props.readAvailable || props.state.filter === filter) return
-  if (filter === 'missing-artwork') quickFilter.value = 'missing-artwork'
-  else if (quickFilter.value === 'missing-artwork') quickFilter.value = 'all'
+  if (isLibraryQuickFilter(filter)) quickFilter.value = filter
+  else if (isLibraryQuickFilter(quickFilter.value)) quickFilter.value = 'all'
   emit('search', { query: props.state.query, rootId: props.state.rootId, filter })
 }
 function selectAlbum(album: LocalAlbumSummary, event: MouseEvent): void {
@@ -165,8 +168,8 @@ watch(() => props.state.scrollTop, (top, previous) => {
 watch(() => props.state.query, value => { queryDraft.value = value })
 watch(() => props.state.rootId, value => { rootDraft.value = value ?? '' })
 watch(() => props.state.filter, value => {
-  if (value === 'missing-artwork') quickFilter.value = 'missing-artwork'
-  else if (quickFilter.value === 'missing-artwork') quickFilter.value = 'all'
+  if (isLibraryQuickFilter(value)) quickFilter.value = value
+  else if (isLibraryQuickFilter(quickFilter.value)) quickFilter.value = 'all'
 })
 watch([() => props.state.query, () => props.state.rootId, () => props.state.filter], () => clearSelection())
 watch([() => props.state.items, () => props.state.initialLoading, () => props.state.refreshing], () => {
@@ -218,7 +221,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <label class="local-album-root-filter"><span class="visually-hidden">专辑来源目录</span><select v-model="rootDraft" :disabled="!props.readAvailable" aria-label="专辑来源目录"><option value="">全部已加入目录</option><option v-for="item in props.roots" :key="item.root.id" :value="item.root.id">{{ item.label }} · {{ rootLabels[item.availability] }}</option></select></label><button type="submit" class="secondary-button" :disabled="!props.readAvailable">搜索</button>
       </form>
       <div v-if="props.showControls" class="local-album-filters" role="group" aria-label="本地专辑筛选"><button v-for="filter in filters" :key="filter" type="button" class="text-button local-album-filter" :class="{ 'is-selected': props.state.filter === filter }" :aria-pressed="props.state.filter === filter" :disabled="!props.readAvailable" @click="setFilter(filter)">{{ LOCAL_ALBUM_FILTER_LABELS[filter] }} <span v-if="props.state.loaded">{{ props.state.counts[filter] }}</span></button></div>
-      <div v-if="props.state.loaded && (props.state.items.length || props.state.filter !== 'all' || quickFilter !== 'all')" class="local-album-quick-filters" role="group" aria-label="格式与封面快捷筛选">
+      <div v-if="props.state.loaded && (props.state.items.length || props.state.filter !== 'all' || quickFilter !== 'all')" class="local-album-quick-filters" role="group" aria-label="音乐库快捷筛选">
         <button
           v-for="opt in quickFilterOptions"
           :key="opt.value"
