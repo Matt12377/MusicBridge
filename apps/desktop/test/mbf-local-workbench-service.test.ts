@@ -220,6 +220,24 @@ test('捕获、工作库、TTL及字节预算围栏拒绝候选复用，不签�
   assert.equal(limited.service.inspect().artworkCandidates, 0)
 })
 
+test('批量封面逐张释放临时副本，别的捕获和在途计划仍可重试', async t => {
+  const f = await fixture(t, {maxCandidates: 2})
+  for (let index = 0; index < 5; index++) {
+    await f.ask('localWorkbench.artwork.import', inputRequest())
+    assert.deepEqual(await f.ask('localWorkbench.artwork.local', {...fileRequest, releaseCandidates: true}), [])
+    assert.equal(f.service.inspect().artworkCandidates, 0)
+  }
+  const candidate = await f.ask('localWorkbench.artwork.import', inputRequest())
+  await f.ask('localWorkbench.artwork.local', {...fileRequest, capture: {...reference, readToken: 'other-token'}, releaseCandidates: true})
+  const plan = await f.ask('localWorkbench.artwork.preview', {...fileRequest, candidateId: candidate.candidateId})
+  await f.ask('localWorkbench.artwork.local', {...fileRequest, releaseCandidates: true})
+  assert.equal(f.service.inspect().artworkCandidates, 1)
+  const request = original(plan), saved = await f.ask('localWorkbench.plan.apply', request)
+  await f.ask('localWorkbench.artwork.local', {...fileRequest, releaseCandidates: true})
+  assert.equal(f.service.inspect().artworkCandidates, 0)
+  assert.deepEqual(await f.ask('localWorkbench.plan.receipt', request), saved)
+})
+
 test('格式与能力按真实资格判断，离线和未接入不会生成假候选或触发transport', async t => {
   const f = await fixture(t)
   f.setAvailability('offline')

@@ -1,3 +1,4 @@
+import { isLocalCueSourceOutputPrecisionQualified, type LocalCueSourceEncoding } from './local-library-workbench/cue-plan.js'
 import { constants } from 'node:fs';
 import { mkdir, open, lstat, realpath, link, unlink, type FileHandle } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,14 +34,14 @@ export interface LocalCueOutputActorOptions {
 const failed = (): never => { throw new Error('CUE原命令、来源或独立输出许可已改变。'); };
 const equal = (a:unknown,b:unknown):boolean => cueOutputCanonical(a) === cueOutputCanonical(b);
 const resource = (value:import('node:fs').BigIntStats):string => String(value.dev)+':'+String(value.ino);
-function outputProfile(format:CueFormatId,probe:{sampleFormat:string;bitsPerSample:number}):CuePcmProfile{
+function outputProfile(format:CueFormatId,probe:LocalCueSourceEncoding):CuePcmProfile{
+  if (!isLocalCueSourceOutputPrecisionQualified(probe,format)) return failed();
   const floating=probe.sampleFormat.startsWith('flt')||probe.sampleFormat.startsWith('dbl');
   if(format==='pcm-wav'||format==='pcm-aiff'){
     if(floating){if(probe.bitsPerSample!==32)return failed();return 'f32';}
     if(probe.bitsPerSample<=16)return 's16';if(probe.bitsPerSample<=24)return 's24';if(probe.bitsPerSample===32)return 's32';return failed();
   }
-  // 当前三种整型无损后端的资格是24bit；超出资格整计划拒绝，不静默降低精度。
-  if(['flac','alac','wavpack'].includes(format)&&(floating||probe.bitsPerSample>24))return failed();
+  // 编码与预览使用同一精度资格；WMA 的浮点解码结果允许量化为 24 位 FLAC。
   return 's24';
 }
 async function digest(handle:FileHandle, maximum = 256*1024*1024, signal?:AbortSignal):Promise<{sha256:string;bytes:number;dev:string;ino:string}> {
@@ -200,7 +201,7 @@ export function createLocalCueOutputActor(options:LocalCueOutputActorOptions){
           try{
             const input=await freshInput(path.join(source.root.path,source.relative),file.handle);
             try{await options.native.encode({source:input,target:stage,demuxer:source.demuxer,format:capture.format!.codec as CueFormatId,startFrame:track.startFrame,
-                profile:outputProfile(capture.format!.codec,probe),
+                profile:outputProfile(capture.format!.codec,{codec:probe.codec,demuxer:source.demuxer,sampleFormat:probe.sampleFormat,bitsPerSample:probe.bitsPerSample}),
                 frameCount:track.frameCount,sampleRate:track.sampleRate,channels:source.channels,sourceClaim:claim,targetClaim:claim},signal);}
             finally{await close(input);}
             const values:LocalAudioTagValues={};

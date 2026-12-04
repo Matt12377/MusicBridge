@@ -98,7 +98,7 @@ async function mountSettings(t: test.TestContext, appAncestor = false, options: 
     const environment = { currentView: 'settings', ...props, localLibrary: { relocationPlans: undefined }, coreState: null, zoneLifecycleStatus: 'empty',
       desktopReadReady: options.servicesState !== 'starting' && options.servicesState !== 'unavailable', settingsServicesState: servicesState,
       startupFailed: options.servicesState === 'unavailable', preparationViewTitle: '设置',
-      refreshLocalBrowserViews: () => updated.push('refresh'), openAlbumWorkbench: (request: unknown) => organized.push(request),
+      refreshLocalBrowserViews: () => updated.push('refresh'), navigateSource: (request: unknown) => organized.push(request),
       commandOutboxTrigger: vue.ref(null), commandOutboxOpen: outboxOpen, navigate: unexpected,
       ...Object.fromEntries(['beginQrLogin', 'cancelQrLogin', 'logout', 'refreshAccountProfile', 'setSelectedQuality', 'selectZone', 'loadZones', 'startRemoteCore', 'stopRemoteCore', 'reconnectRemoteCore', 'updateRemoteAutoStart', 'updateRemoteSshTarget'].map(name => [name, unexpected])) }
     root = vue.defineComponent({ components: { SettingsView: component }, setup: () => environment, render: parentRendering.exports.render })
@@ -225,7 +225,7 @@ test('原App设置祖链保留updated和organize任务，并将操作记录slot�
   await f.click(f.find(element => element.props['data-settings-action'] === 'updated'))
   assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [])
   await f.click(f.find(element => element.props['data-settings-action'] === 'organize'))
-  assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [{ action: 'overview' }])
+  assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [{ type: 'coverdrop' }])
   await f.select('advanced')
   const outbox = f.find(element => element.props.class === 'command-outbox-entry'); assert.ok(outbox)
   await f.click(outbox); assert.equal(f.outboxOpen.value, true)

@@ -118,17 +118,27 @@ export async function finishArtworkBatch(header: ArtworkBatchHeader): Promise<vo
 }
 export async function artworkBinding(api: Api, datasetId: string, album: BatchAlbum): Promise<{ request: LocalWorkbenchArtworkRequest; members: string }> {
   // 目录重开、盘点或其他专辑保存可改变全库修订。按原根和不透明专辑 ID 重新取得本张的当前修订。
-  const detail = await api.getLocalAlbumTracks({ albumKey: album.id, rootId: album.rootId, offset: 0, limit: 1 })
+  const detail = await api.getLocalAlbumTracks({ albumKey: album.id, rootId: album.rootId, offset: 0, limit: 100 })
   const fresh = detail.album
   if (fresh.id !== album.id || fresh.rootId !== album.rootId || fresh.title !== album.title || fresh.year !== album.year
     || fresh.versionLabel !== album.versionLabel || JSON.stringify(fresh.artists) !== JSON.stringify(album.artists)) throw new Error('专辑或版本资料已变化，请重新核对。')
+  const membersIds = detail.items.map(item => item.facts.track.id)
+  while (membersIds.length < detail.total) {
+    const page = await api.getLocalAlbumTracks({albumKey: album.id, rootId: album.rootId, offset: membersIds.length, limit: 100})
+    if (page.album.revision !== fresh.revision || page.total !== detail.total || !page.items.length) throw new Error('曲目列表已变化，请重新核对。')
+    membersIds.push(...page.items.map(item => item.facts.track.id))
+  }
+  if (!membersIds.length || membersIds.length !== detail.total || new Set(membersIds).size !== membersIds.length) throw new Error('无法核对原专辑的完整曲目。')
   const read = await api.localLibraryManagement('library.album.capture', { albumId: album.id, rootId: album.rootId, revision: fresh.revision })
   const captured = read.albums[0]
   if (read.datasetId !== datasetId || read.albums.length !== 1 || captured?.capture.albumId !== album.id) throw new Error('原专辑或版本已经变化，请重新核对。')
   if (captured.availability !== 'online') throw new Error('源目录离线，请恢复连接后重试。')
-  const bytes = new TextEncoder().encode(JSON.stringify([album.rootId, album.id, [...captured.album.trackIds].sort()]))
+  const bytes = new TextEncoder().encode(JSON.stringify([album.rootId, album.id, membersIds.sort()]))
   const members = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
   return { request: { datasetId, capture: { ...captured.capture } }, members }
+}
+export async function releaseBatchArtwork(api: Api, request: LocalWorkbenchArtworkRequest): Promise<void> {
+  await api.findLocalWorkbenchArtwork({...request, releaseCandidates: true})
 }
 export async function artworkOptions(api: Api, binding: LocalWorkbenchArtworkRequest, source: BatchSource, query: string, country: string, file?: File): Promise<readonly LocalWorkbenchArtworkCandidate[]> {
   if (source === 'local') return api.findLocalWorkbenchArtwork(binding)
@@ -159,19 +169,21 @@ export async function applyArtworkRow(api: Api, datasetId: string, row: ArtworkB
   }
   if (!row.choice || !['ready','failed'].includes(row.state)) return row
   const { request: binding, members } = await artworkBinding(api, datasetId, row.album)
-  if (row.choice.members && row.choice.members !== members) throw new Error('这张专辑的曲目已变化，请重新核对封面。')
-  const choice = row.choice, file = choice.source === 'file' ? await batchFile(row) : undefined
-  const candidates = await artworkOptions(api, binding, choice.source, choice.query, choice.country, file)
-  const candidate = candidates.find(item => item.albumId === row.album.id && item.contentSha256 === choice.hash)
-  if (!candidate) throw new Error('此前选中的图片已变化，请重新选图。')
-  const plan = await api.previewLocalWorkbenchArtwork({ ...binding, candidateId: candidate.candidateId })
-  if (plan.state !== 'ready' || plan.albumIds.length !== 1 || plan.albumIds[0] !== row.album.id || plan.datasetId !== datasetId) throw new Error(plan.blockers[0] || '此专辑尚不能保存。')
-  const request: LocalWorkbenchApplyRequest = { commandId: crypto.randomUUID(), datasetId, planId: plan.planId, expectedRevision: plan.revision,
-    planHash: plan.planHash, contextFingerprint: plan.contextFingerprint, kind: 'artwork' }
-  const sending: ArtworkBatchRow = { ...row, request, state: 'sending', message: '正在保存。' }
-  await persist(sending)
   try {
-    const result = settleArtworkRow(sending, await api.applyLocalWorkbenchPlan(request))
-    await persist(result); return result
-  } catch { return sending }
+    if (row.choice.members && row.choice.members !== members) throw new Error('这张专辑的曲目已变化，请重新核对封面。')
+    const choice = row.choice, file = choice.source === 'file' ? await batchFile(row) : undefined
+    const candidates = await artworkOptions(api, binding, choice.source, choice.query, choice.country, file)
+    const candidate = candidates.find(item => item.albumId === row.album.id && item.contentSha256 === choice.hash)
+    if (!candidate) throw new Error('此前选中的图片已变化，请重新选图。')
+    const plan = await api.previewLocalWorkbenchArtwork({ ...binding, candidateId: candidate.candidateId })
+    if (plan.state !== 'ready' || plan.albumIds.length !== 1 || plan.albumIds[0] !== row.album.id || plan.datasetId !== datasetId) throw new Error(plan.blockers[0] || '此专辑尚不能保存。')
+    const request: LocalWorkbenchApplyRequest = { commandId: crypto.randomUUID(), datasetId, planId: plan.planId, expectedRevision: plan.revision,
+      planHash: plan.planHash, contextFingerprint: plan.contextFingerprint, kind: 'artwork' }
+    const sending: ArtworkBatchRow = { ...row, request, state: 'sending', message: '正在保存。' }
+    await persist(sending)
+    try {
+      const result = settleArtworkRow(sending, await api.applyLocalWorkbenchPlan(request))
+      await persist(result); return result
+    } catch { return sending }
+  } finally { await releaseBatchArtwork(api, binding) }
 }

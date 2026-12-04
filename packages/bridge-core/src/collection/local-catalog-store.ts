@@ -43,7 +43,7 @@ import { approveLocalAlbumScanDelta, invalidateLocalAlbumScanDelta, discardLocal
 import { publishLocalAuditWritePoint, currentLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
 import { createLocalAlbumMobileStructureSqlReader, createLocalAlbumSqlReader, createLocalAlbumSqlObservationHistory, continueReadonlyQueueObservationHistory, isCurrentLocalAlbumSqlReader, localAlbumSqlScopeFingerprint, readWithLocalAlbumSqlErrors, localAlbumOrganizationDirectoryBoundaries } from './local-album-browser/sql-read.js';
 import type { LocalAlbumSqlScope, LocalAlbumLyricsInventory, LocalAlbumLibraryOrganization, LocalAlbumSqlIssueReadOptions, LocalAlbumSqlMobileQuery, LocalAlbumSqlMobilePage, LocalAlbumSqlObservationHistory, LocalAlbumSqlObservationPoint } from './local-album-browser/sql-types.js';
-import { LocalAlbumReadError } from './local-album-browser/grouping.js';
+import { LocalAlbumReadError, localEditionAlbumKey } from './local-album-browser/grouping.js';
 import { isLocalAlbumBackgroundCandidateQuery, type LocalAlbumBackgroundCandidateQuery } from './local-album-browser/artwork-background-candidates.js';
 import { readLocalAlbumScanState, readLocalAlbumScanStateProjected, readLocalAlbumCueSnapshot, isScanCommittedBatch, isScanFileState } from './local-scan-store.js';
 import type { LocalWorkbenchMetadataProvenanceFact } from './local-library-workbench/read-service.js';
@@ -210,6 +210,12 @@ function auditStateProjection(value: unknown, empty: object, maps: readonly stri
   return maps.every(field => value[field] instanceof Map) && sets.every(field => value[field] instanceof Set)
     && arrays.every(field => Array.isArray(value[field]));
 }
+function validWorkbenchArchivePin(value: unknown, datasetId: unknown, highWater: number): boolean {
+  return auditStateRecord(value, ['datasetId','firstOrdinal','lastOrdinal','revision','transactionId','snapshotHash'])
+    && value.datasetId === datasetId && dto.isCollectionId(value.transactionId) && typeof value.snapshotHash === 'string' && /^[a-f0-9]{64}$/u.test(value.snapshotHash)
+    && auditStateInteger(value.revision) && value.revision > 0 && auditStateInteger(value.lastOrdinal, highWater)
+    && auditStateInteger(value.firstOrdinal, value.lastOrdinal) && value.firstOrdinal > 0;
+}
 function validCatalogAuditState(value: unknown, highWater: number): value is LocalCatalogAuditState {
   if (!auditStateRecord(value, ['schema', 'rows', 'bytes', 'legacy', 'sourceWrites', 'relocation', 'workbench', 'observationHistory'])
     || value.schema !== 1 || !(value.rows instanceof Map) || value.rows.size !== Object.keys(tables).length
@@ -228,7 +234,15 @@ function validCatalogAuditState(value: unknown, highWater: number): value is Loc
   for (const domain of domains) for (const [datasetId, projection] of workbench[domain] as Map<unknown, unknown>) {
     if (!dto.isCommandOutboxDatasetId(datasetId) || !record(projection) || projection.datasetId !== datasetId || !auditStateInteger(projection.highWater, highWater)) return false;
     switch (domain) {
-      case 'workbench': if (!auditStateRecord(projection, ['datasetId', 'revision', 'snapshot', 'highWater', 'pending']) || !auditStateInteger(projection.revision) || projection.pending !== null) return false; break;
+      case 'workbench': {
+        if (!auditStateRecord(projection, ['datasetId','revision','snapshot','highWater','pending','lastSnapshot','archived','archivedCommands','archivedCandidates'])
+          || !auditStateInteger(projection.revision) || projection.pending !== null || !(projection.archived instanceof Map)
+          || !(projection.archivedCommands instanceof Set) || !(projection.archivedCandidates instanceof Set)
+          || (projection.lastSnapshot === null ? projection.revision !== 0 : !validWorkbenchArchivePin(projection.lastSnapshot, projection.datasetId, highWater))) return false;
+        for (const [id,pin] of projection.archived) if (!dto.isLocalWorkbenchIdentity(id) || !validWorkbenchArchivePin(pin,projection.datasetId,highWater)) return false;
+        for (const ids of [projection.archivedCommands,projection.archivedCandidates]) for (const id of ids) if (!dto.isLocalWorkbenchIdentity(id)) return false;
+        break;
+      }
       case 'lyrics': if (!auditStateRecord(projection, ['datasetId', 'highWater', 'latest', 'inventory', 'jobOrigins', 'pending']) || !['latest', 'inventory', 'jobOrigins'].every(name => projection[name] instanceof Map) || projection.pending !== null) return false; break;
       case 'cue': if (!auditStateRecord(projection, ['datasetId', 'highWater', 'output']) || !auditStateRecord(projection.output, ['latest', 'pending']) || !(projection.output.latest instanceof Map) || projection.output.pending !== null) return false; break;
       case 'scanSettings': if (!auditStateRecord(projection, ['datasetId', 'highWater', 'settings', 'commands', 'jobs']) || !record(projection.settings) || !(projection.commands instanceof Map) || !(projection.jobs instanceof Map)) return false; break;
@@ -2203,7 +2217,10 @@ export function createLocalCatalogStore(access: Access) {
       const retired=records.filter((record):record is LocalLibraryManagementBindingRecord=>record.kind==='binding'&&!record.active);
       if(retired.length){
         const candidates=new Set<string>(),editions=new Set<string>();
-        for(const projection of a.workbench.values())for(const entry of projection.snapshot?.entries??[])for(const artwork of entry.capture.artwork??[])candidates.add(artwork.candidateId);
+        for(const projection of a.workbench.values()){
+          for(const id of projection.archivedCandidates)candidates.add(id);
+          for(const entry of projection.snapshot?.entries??[])for(const artwork of entry.capture.artwork??[])candidates.add(artwork.candidateId);
+        }
         for(const link of legacyProjectionFor(db).links.values())if(link.state==='active'&&link.endpoints.kind==='legacy-edition')editions.add(link.endpoints.localEditionId);
         for(const binding of retired)pruneLocalLibraryArtworkCacheInTransaction(db,binding.libraryId,{candidates,editions});
       }
@@ -2415,6 +2432,12 @@ export function createLocalCatalogStore(access: Access) {
           const selected=capture.artwork!.find(v=>v.albumId===album.albumId)!,commandId=randomUUID(),value=applyLocalWorkbenchArtworkInTransaction(db,{commandId,editionId,capture:selected,...(branded?.remote?{remoteSource:branded.remote}:{})});changed+=value.changes;artworks.push({albumId:album.albumId,editionId,commandId,selection:value.selection})
         }
       }
+      if (plan.kind === 'artwork') record.receipt.items = record.receipt.items.map(item => {
+        const selected = artworks.find(artwork => artwork.albumId === item.albumId)
+        const album = capture.albums.find(album => album.albumId === item.albumId)
+        if (!selected || !album) return corrupt()
+        return {...item, savedAlbumKey: localEditionAlbumKey(album.rootId,selected.editionId)}
+      })
       record.mutations=mutations;record.editionUpdates=editions;record.artwork=artworks;record.provenance=provenance
       const candidate=copyWorkbenchAudit(a),events=createLocalWorkbenchMBOnlyEvents(record),counts=new Map(certificate.rows);let bytes=certificate.bytes
       for(const row of events.map(localWorkbenchMBOnlyLedgerRow)){if(db.prepare('SELECT 1 FROM local_catalog_ledger WHERE command_id=?').get(row.command_id!))throw new LocalLyricsError('CONFLICT');db.prepare('INSERT INTO local_catalog_ledger VALUES(?,?,?,?,?,?)').run(row.command_id!,row.fingerprint!,row.operation!,row.request!,row.result!,row.created_at!);const saved=db.prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE command_id=?').get(row.command_id!)!;boundedRow(saved);projectWorkbenchRow(candidate,saved);changed++;bytes+=rowBytes(saved);counts.set('local_catalog_ledger',counts.get('local_catalog_ledger')!+1);checkBudget('local_catalog_ledger行数',counts.get('local_catalog_ledger')!,rowBudgets.local_catalog_ledger);checkBudget('目录总文本字节',bytes,maxCatalogTextBytes)}
@@ -2473,6 +2496,33 @@ export function createLocalCatalogStore(access: Access) {
     privateLyricsPhysicalCompareAndSwap:lyricsPhysicalCompareAndSwap,
     privateLyricsPhysicalCommitPublication:lyricsPhysicalCommitPublication,
     privateScanSettingsStore:scanSettingsStore,
+    privateWorkbenchArchive(datasetId:string){
+      const read = <T>(fn:(db:DatabaseSync, projection:LocalWorkbenchJournalProjection|undefined)=>T) => {
+        assertWorkbenchDataset(datasetId)
+        return access.read(db => { const value=fn(db,workbenchProjectionFor(db).workbench.get(datasetId)); assertWorkbenchDataset(datasetId); return value })
+      }
+      return {
+        find(planId:string){ return read((db, projection) => {
+          const pin=projection?.archived.get(planId)
+          if (!pin) return null
+          // 沿原事务的连续行重放，重新校验分块、摘要、计划和回执，不复制大图到常驻索引。
+          const original=emptyLocalWorkbenchJournalProjection(datasetId)
+          original.revision=pin.revision-1
+          for (const row of db.prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE rowid BETWEEN ? AND ? ORDER BY rowid').iterate(pin.firstOrdinal,pin.lastOrdinal)) {
+            boundedRow(row)
+            const event=readLocalWorkbenchJournalEvent(row)
+            if(event.transactionId!==pin.transactionId || event.snapshotHash!==pin.snapshotHash) return corrupt()
+            projectLocalWorkbenchJournalEvent(original,event,Number(row._ledger_rowid))
+          }
+          assertLocalWorkbenchJournalComplete(original)
+          const entry=original.snapshot?.entries.find(item=>item.plan.planId===planId)
+          if (!entry || original.revision!==pin.revision || entry.plan.kind!=='artwork' || entry.receipt?.state!=='succeeded') return corrupt()
+          return structuredClone(entry)
+        })},
+        hasCommand(commandId:string){ return read((_db,projection)=>projection?.archivedCommands.has(commandId)??false) },
+        ids(){ return read((_db,projection)=>[...(projection?.archived.keys()??[])]) },
+      }
+    },
     privateWorkbenchSnapshot(datasetId:string){assertWorkbenchDataset(datasetId);return access.read(db=>{const a=workbenchProjectionFor(db),p=a.workbench.get(datasetId);assertWorkbenchDataset(datasetId);return p?.snapshot?structuredClone(p.snapshot):null})},
     privateWorkbenchCompareAndSwap(datasetId:string,expectedRevision:number,events:readonly LocalWorkbenchJournalEvent[]):void{
       assertWorkbenchDataset(datasetId);access.read(db=>{lockUnknownLocalAuditWritePrefix(db); db.exec('BEGIN IMMEDIATE');try{

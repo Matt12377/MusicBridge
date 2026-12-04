@@ -949,14 +949,20 @@ watch(() => workbenchLyrics.session.value, session => {
   if (session) lyricsSessionScopes.set(session.sessionId, { ...session.scope })
 }, { flush: 'sync' })
 watch(() => workbench.operations.value, operations => {
+  const updates:Promise<void>[] = []
   const retained = new Set<string>(); let changed = false
   for (const operation of operations) for (const item of operation.receipt?.items ?? []) {
     const key = JSON.stringify([operation.request.datasetId, operation.request.commandId, item.itemId]); retained.add(key)
-    if (operation.request.datasetId === workbenchLibrary.state.value?.datasetId && operation.state !== 'unknown'
-      && item.state === 'applied' && !refreshedWorkbenchItems.has(key)) { refreshedWorkbenchItems.add(key); changed = true }
+    if (operation.request.datasetId === (workbench.readback.value?.datasetId ?? workbenchLibrary.state.value?.datasetId) && operation.state !== 'unknown'
+      && item.state === 'applied' && !refreshedWorkbenchItems.has(key)) {
+      refreshedWorkbenchItems.add(key); changed = true
+      if (item.savedAlbumKey && operation.plan.kind==='artwork') {
+        updates.push(albumBrowser.followSavedArtwork(item.albumId,item.savedAlbumKey),coverDropBrowser.followSavedArtwork(item.albumId,item.savedAlbumKey))
+      }
+    }
   }
   refreshedWorkbenchItems = new Set([...refreshedWorkbenchItems].filter(key => retained.has(key)))
-  if (changed) void refreshLocalLibraryFromWorkbench()
+  if (changed) void Promise.all(updates).then(refreshLocalLibraryFromWorkbench)
 })
 watch(() => workbenchLyrics.saveOperations.value, operations => {
   const retained = new Set<string>(), sessions = new Set<string>(); let changed = false
@@ -2101,7 +2107,7 @@ onUnmounted(() => {
         :playlists="playlists"
         :playlist-state="playlistState"
         :source-scroll-top="sidebar.sourceScrollTop.value"
-        :settings-active="currentView === 'settings'"
+        :settings-active="currentView === 'settings' || currentView === 'coverdrop'"
         :collection-view="collectionView"
         @toggle="sidebar.toggleExpanded"
         @navigate="navigateCatalogSource"

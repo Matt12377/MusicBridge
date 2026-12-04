@@ -941,6 +941,23 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
     const latest = state.selectedAlbum?.id === album.id ? state.selectedAlbum : state.items.find(item => item.id === album.id && item.rootId === album.rootId) ?? album
     await ensureArtwork(latest, true)
   }
+  async function followSavedArtwork(originalId: string, savedAlbumKey: string): Promise<void> {
+    const original=state.selectedAlbum
+    if (!original || original.id!==originalId || !state.active || disposed || !/^edition-[a-f0-9]{64}$/u.test(savedAlbumKey)) return
+    if (original.id===savedAlbumKey) { await refreshAlbum(true); return }
+    const generation=++detailGeneration
+    const request={albumKey:savedAlbumKey,rootId:original.rootId,offset:0,limit:trackPageSize}
+    try {
+      const reply=await options.api.queryAlbumTracks(request)
+      if (!currentDetail(generation,original) || !isLocalAlbumTrackPage(reply,request,reply.album)) return
+      const page=immutable(reply),target=state.returnTarget
+      observeRevisions([page.album])
+      publish({selectedAlbum:page.album,tracks:page.items,trackTotal:page.total,tracksHasMore:page.hasMore,
+        returnTarget:target && target.albumKey===originalId ? Object.freeze({...target,albumKey:savedAlbumKey}) : target,
+        detailStatus:page.total?'ready':'empty',detailLoading:false,detailRefreshing:false,detailStale:false,detailError:'',detailRefreshError:'',detailLoadMoreError:''})
+      await ensureArtwork(page.album,true)
+    } catch { if (currentDetail(generation,original)) publish({detailStale:true,detailRefreshError:'封面已保存，暂时未能刷新当前专辑。'}) }
+  }
   async function invalidateArtwork(albumKey?: string): Promise<void> {
     if (disposed) return
     if (albumKey !== undefined && !opaqueIdentity(albumKey)) return
@@ -948,7 +965,7 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
     else { cancelArtworkRequests(); clearCachedArtwork(); detailArtwork = undefined }
     publish({ artworkInvalidation: Object.freeze({ epoch: ++artworkInvalidationEpoch, albumKey: albumKey ?? null }), stale: state.loaded,
       ...(state.selectedAlbum && (!albumKey || state.selectedAlbum.id === albumKey) ? { detailStale: true } : {}) })
-    await Promise.all([refresh(), state.selectedAlbum && (!albumKey || state.selectedAlbum.id === albumKey) ? refreshAlbum() : Promise.resolve()])
+    await Promise.all([refresh(), state.selectedAlbum && (!albumKey || state.selectedAlbum.id === albumKey) ? refreshAlbum(true) : Promise.resolve()])
   }
   async function activate(): Promise<void> {
     if (disposed || state.active) return
@@ -972,6 +989,6 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
   }
   function dispose(): void { if (disposed) return; deactivate(); disposed = true; progressivePass = undefined; clearCachedArtwork(); publish() }
   return { getSnapshot: () => state, activate, deactivate, dispose, setScope, search, setFilter, setRoot, refresh, loadMore: () => readGallery('more'),
-    openAlbum, openAlbumReference, closeAlbum: () => clearDetail(true), refreshAlbum, loadMoreTracks: () => readDetail('more'), setSelectedAlbums, setScrollTop, artworkFor, setArtworkWindow, ensureArtwork, retryArtwork, invalidateArtwork,
+    openAlbum, openAlbumReference, closeAlbum: () => clearDetail(true), refreshAlbum, loadMoreTracks: () => readDetail('more'), setSelectedAlbums, setScrollTop, artworkFor, setArtworkWindow, ensureArtwork, retryArtwork, invalidateArtwork, followSavedArtwork,
     getArtworkCacheUsage: () => ({ entries: artworkCache.size, bytes: [...artworkCache.values()].reduce((total, entry) => total + entry.bytes, detailArtwork?.bytes ?? 0), running: artworkRunning, queued: artworkQueue.length }) }
 }

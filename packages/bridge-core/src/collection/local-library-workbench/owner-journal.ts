@@ -1,6 +1,6 @@
 import { types as nodeTypes } from 'node:util'
 import { isLocalWorkbenchAlbumCapture } from './name-proposal.js'
-import { isLocalAlbumPrivateRelative } from '../local-album-browser/grouping.js'
+import { isLocalAlbumPrivateRelative, localEditionAlbumKey } from '../local-album-browser/grouping.js'
 import { isLocalWorkbenchPlanCapture, assertLocalWorkbenchCapturedPlan } from './plan-registry.js'
 import { freezeLocalWorkbenchValue, isLocalWorkbenchDenseArray, type LocalWorkbenchPlanCapture } from './types.js'
 import { LOCAL_CUE_OUTPUT_OPERATION, cueOutputCanonical, isLocalCueOutputEvent, projectLocalCueOutputEvent, type LocalCueOutputEvent, type LocalCueOutputProjection } from '../local-cue-output-protocol.js'
@@ -207,12 +207,24 @@ interface Common {
 export type LocalWorkbenchJournalEvent =
   | (Common & { kind: 'snapshot-chunk'; index: number; payload: string })
   | (Common & { kind: 'snapshot-commit' })
+export interface LocalWorkbenchArchivePin {
+  datasetId: string
+  firstOrdinal: number
+  lastOrdinal: number
+  revision: number
+  transactionId: string
+  snapshotHash: string
+}
 export interface LocalWorkbenchJournalProjection {
+  lastSnapshot: LocalWorkbenchArchivePin | null
+  archived: Map<string, LocalWorkbenchArchivePin>
+  archivedCommands: Set<string>
+  archivedCandidates: Set<string>
   datasetId: string
   revision: number
   snapshot: LocalWorkbenchRegistrySnapshot | null
   highWater: number
-  pending: { common: Common; chunks: readonly Uint8Array[]; bytes: number } | null
+  pending: { common: Common; chunks: readonly Uint8Array[]; bytes: number; firstOrdinal: number } | null
 }
 function common(value: Common): Common {
   const { eventId, datasetId, transactionId, expectedRevision, revision, snapshotHash, bytes, chunks } = value
@@ -261,7 +273,7 @@ export function createLocalWorkbenchSnapshotEvents(snapshot: LocalWorkbenchRegis
 }
 export function emptyLocalWorkbenchJournalProjection(datasetId: string): LocalWorkbenchJournalProjection {
   if (!dto.isCommandOutboxDatasetId(datasetId)) return invalid()
-  return { datasetId, revision: 0, snapshot: null, highWater: 0, pending: null }
+  return { datasetId, revision: 0, snapshot: null, highWater: 0, pending: null, lastSnapshot: null, archived: new Map(), archivedCommands: new Set(), archivedCandidates: new Set() }
 }
 export function copyLocalWorkbenchJournalProjection(value: LocalWorkbenchJournalProjection): LocalWorkbenchJournalProjection { return structuredClone(value) }
 /** 按原ledger顺序复核；不丢弃坏尾部或把未commit分块当已持久计划。 */
@@ -271,12 +283,12 @@ export function projectLocalWorkbenchJournalEvent(projection: LocalWorkbenchJour
   if (event.kind === 'snapshot-chunk') {
     if (event.index === 0) {
       if (projection.pending) return invalid()
-      projection.pending = { common: common(event), chunks: [], bytes: 0 }
+      projection.pending = { common: common(event), chunks: [], bytes: 0, firstOrdinal: ordinal }
     }
     const pending = projection.pending
     if (!pending || !sameTransaction(pending.common, event) || event.index !== pending.chunks.length) return invalid()
     const bytes = new Uint8Array(Buffer.from(event.payload, 'base64'))
-    projection.pending = { common: pending.common, chunks: [...pending.chunks, bytes], bytes: pending.bytes + bytes.length }
+    projection.pending = { ...pending, chunks: [...pending.chunks, bytes], bytes: pending.bytes + bytes.length }
     projection.highWater = ordinal; return
   }
   const pending = projection.pending
@@ -286,6 +298,21 @@ export function projectLocalWorkbenchJournalEvent(projection: LocalWorkbenchJour
   let snapshot: unknown
   try { snapshot = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { return invalid() }
   if (!isLocalWorkbenchRegistrySnapshot(snapshot, projection.datasetId) || snapshot.revision !== event.revision) return invalid()
+  const current = new Set(snapshot.entries.map(entry => entry.plan.planId))
+  for (const entry of snapshot.entries) {
+    if (projection.archived.has(entry.plan.planId) || entry.original && projection.archivedCommands.has(entry.original.commandId)
+      || entry.cancellation && projection.archivedCommands.has(entry.cancellation.cancelCommandId)) return invalid()
+  }
+  for (const previous of projection.snapshot?.entries ?? []) {
+    if (current.has(previous.plan.planId)) continue
+    if (previous.plan.kind !== 'artwork' || previous.receipt?.state !== 'succeeded' || !previous.original || !projection.lastSnapshot) return invalid()
+    projection.archived.set(previous.plan.planId, projection.lastSnapshot)
+    projection.archivedCommands.add(previous.original.commandId)
+    for (const item of previous.capture.artwork ?? []) projection.archivedCandidates.add(item.candidateId)
+    if (previous.cancellation) projection.archivedCommands.add(previous.cancellation.cancelCommandId)
+  }
+  projection.lastSnapshot = {datasetId: event.datasetId, revision: event.revision, transactionId: event.transactionId,
+    snapshotHash: event.snapshotHash, firstOrdinal: pending.firstOrdinal, lastOrdinal: ordinal}
   projection.snapshot = snapshot; projection.revision = event.revision; projection.pending = null; projection.highWater = ordinal
 }
 export function assertLocalWorkbenchJournalComplete(projection: LocalWorkbenchJournalProjection): void { if (projection.pending) return invalid() }
@@ -308,6 +335,7 @@ export function readLocalWorkbenchJournalEvent(row: Record<string, unknown>): Lo
   return event
 }
 export interface LocalWorkbenchOwnerJournalPort {
+  privateWorkbenchArchive?(datasetId: string): NonNullable<LocalWorkbenchRegistryPersistence['archive']>
   /** 原Owner guarded读取并验证完整journal/CAS链，返回深复制。 */
   privateWorkbenchSnapshot(datasetId: string): LocalWorkbenchRegistrySnapshot | null
   /** 原Owner一个BEGIN IMMEDIATE内核CAS、追加全部事件和commit，原预算/提交fatal规则继续适用。 */
@@ -317,6 +345,7 @@ export interface LocalWorkbenchOwnerJournalPort {
 export function createLocalWorkbenchOwnerPersistence(datasetId: string, catalog: LocalWorkbenchOwnerJournalPort): LocalWorkbenchRegistryPersistence {
   if (!dto.isCommandOutboxDatasetId(datasetId) || !catalog?.privateWorkbenchSnapshot || !catalog.privateWorkbenchCompareAndSwap) return invalid()
   return {
+    ...(catalog.privateWorkbenchArchive ? {archive: catalog.privateWorkbenchArchive(datasetId)} : {}),
     async load(requested) {
       if (requested !== datasetId) return invalid()
       const snapshot = catalog.privateWorkbenchSnapshot(datasetId)
@@ -685,6 +714,11 @@ export function isLocalWorkbenchMBOnlyRecord(value:unknown):value is LocalWorkbe
   const tracks=value.capture.albums.flatMap(a=>a.members.map(m=>m.trackId));if(tracks.length>10000||tracks.some(id=>id===null)||new Set(tracks).size!==tracks.length)return false
   if(value.plan.kind==='ai'&&(value.provenance.length!==tracks.length||new Set(value.provenance.map(p=>(p as {trackId:string}).trackId)).size!==tracks.length||value.provenance.some(p=>!tracks.includes((p as {trackId:string}).trackId))||value.artwork.length||value.mutations.length!==tracks.length||value.mutations.some(m=>(m as LocalWorkbenchMBOnlyMutation).operation!=='override-metadata')))return false
   if(new Set(value.editionUpdates.map(e=>(e as {before:dto.AlbumEdition}).before.id)).size!==value.editionUpdates.length||value.plan.kind!=='ai'&&value.editionUpdates.length)return false
+  for (const item of value.receipt.items) if (item.savedAlbumKey) {
+    const saved = (value.artwork as LocalWorkbenchMBOnlyRecord['artwork']).find(art => art.albumId === item.albumId)
+    const album = value.capture.albums.find(album => album.albumId === item.albumId)
+    if (!saved || !album || item.savedAlbumKey !== localEditionAlbumKey(album.rootId,saved.editionId)) return false
+  }
   if(value.plan.kind==='ai'){const plan=value.plan as Extract<dto.LocalWorkbenchPlan,{kind:'ai'}>;for(const p of value.provenance as LocalWorkbenchMBOnlyRecord['provenance']){const album=value.capture.albums.find(album=>album.members.some(member=>member.trackId===p.trackId))!,item=plan.items.find(item=>item.albumId===album.albumId)!;for(const change of item.changes)if(change.after!==change.before&&(p.fields[change.field as 'artist'|'album']!==change.after||p.sources[change.field==='artist'?'artistName':'albumName']!==(value.origin==='Human'?'manual':'workbench-ai')))return false}
     for(const update of value.editionUpdates as LocalWorkbenchMBOnlyRecord['editionUpdates'])if(update.before.title===update.after.title||!value.capture.albums.some(album=>album.editionId===update.before.id&&plan.items.some(item=>item.albumId===album.albumId&&item.changes.some(change=>change.field==='album'&&change.after!==change.before&&change.after===update.after.title))))return false}
   if(value.plan.kind==='artwork'&&(value.provenance.length||value.artwork.length!==value.capture.albums.length))return false

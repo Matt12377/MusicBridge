@@ -65,6 +65,7 @@ export interface LocalWorkbenchNativeChooser {
 export interface LocalWorkbenchOwnerPorts {
   read: Pick<LocalWorkbenchReadService, 'readAlbums' | 'resolveCapture' | 'prepareNameSuggestion' | 'completeNameSuggestion'
     | 'prepareNamePreview' | 'prepareArtworkPreview'> & {
+      releaseCapture?(request: dto.LocalWorkbenchArtworkRequest, context: ReadContext): OwnerValue<null>
       cancelNamePreparation(preparationId: string): OwnerValue<ReturnType<LocalWorkbenchReadService['cancelNamePreparation']>>
     }
   registry: Pick<LocalWorkbenchPlanRegistry, 'issuePlan' | 'apply' | 'readOriginalReceipt' | 'cancel'> & {
@@ -477,6 +478,22 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
         return readback
       }
       case 'localWorkbench.artwork.local': {
+        if (request.payload.releaseCandidates) {
+          const {datasetId, capture} = request.payload
+          const matches = (entry: {binding: Binding}) => entry.binding.datasetId === datasetId && same(entry.binding.capture, capture)
+          const held = new Set([...planArtworkRefs.values()].flatMap(refs => [...refs]))
+          let retained = false
+          for (const [id, entry] of artworks) if (matches(entry)) {
+            if (held.has(id)) retained = true
+            else artworks.delete(id)
+          }
+          for (const [id, entry] of searchPreviews) if (matches(entry)) searchPreviews.delete(id)
+          if (!retained && ![...names.values()].some(matches)) {
+            await owner.read.releaseCapture?.({datasetId, capture}, context)
+            captureRoots.delete(captureKey(datasetId, capture))
+          }
+          return []
+        }
         requireAvailable((await capability(context)).capabilities['artwork-local'], '本地封面读取尚未接入。')
         const resolved = await resolve(request.payload, context); requireOnline(resolved)
         const copies = await owner.readLocalArtwork(resolved, context); check(context)
@@ -734,11 +751,17 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
         if(plan.kind==='cue')await options.directoryAuthorization?.enter(request,context,plan.target.choiceId)
         const receipt = await owner.registry.apply(request.payload)
         if (!dto.isLocalWorkbenchReceipt(receipt, request.payload, plan)) return invalid('原应用回执与冻结计划条目不一致。')
+        if (plan.kind === 'artwork' && receipt?.state === 'succeeded') {
+          planArtworkRefs.delete(plan.planId); planNameRefs.delete(plan.planId); planRoots.delete(plan.planId)
+        }
         return receipt
       }
       case 'localWorkbench.plan.receipt': {
         const plan = await originalPlan(request.payload), receipt = await owner.registry.readOriginalReceipt(request.payload)
         if (receipt !== null && !dto.isLocalWorkbenchReceipt(receipt, request.payload, plan)) return invalid('原查询回执与冻结计划条目不一致。')
+        if (plan.kind === 'artwork' && receipt?.state === 'succeeded') {
+          planArtworkRefs.delete(plan.planId); planNameRefs.delete(plan.planId); planRoots.delete(plan.planId)
+        }
         return receipt
       }
       case 'localWorkbench.plan.cancel': {
@@ -774,6 +797,7 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
     return task
   }
   function requestReferences(request:LocalWorkbenchMainRequest):dto.LocalWorkbenchCapture[]{
+    if (request.command === 'localWorkbench.artwork.local' && request.payload.releaseCandidates) return []
     const payload=request.payload as unknown as {capture?:dto.LocalWorkbenchCapture;captures?:readonly dto.LocalWorkbenchCapture[]}
     return payload.capture?[payload.capture]:payload.captures?[...payload.captures]:[]
   }
@@ -1263,6 +1287,7 @@ export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMai
   const owner:LocalWorkbenchOwnerPorts={
     read:{
       readAlbums:(request,context={})=>call('read.albums',request,context),
+      releaseCapture:(request,context)=>call('read.releaseCapture',request,context),
       resolveCapture:(request,context={})=>call('read.resolveCapture',request,context),
       prepareNameSuggestion:(request,context={})=>call('read.prepareNameSuggestion',request,context),
       completeNameSuggestion:(preparationId,response,context={})=>call('read.completeNameSuggestion',{preparationId,response},context),
@@ -1277,7 +1302,7 @@ export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMai
       cancel:request=>call('registry.cancel',request),
       getPlan:planId=>call('registry.getPlan',{planId}),
       readArtworkCapture:request=>call('registry.readArtworkCapture',request),
-      operations:()=>call('registry.operations',{}),
+      operations:()=>call('registry.operations',{pendingOnly:true}),
     },
     async readCapabilities(context) {
       const capabilities = await call('capabilities.read',{},context)

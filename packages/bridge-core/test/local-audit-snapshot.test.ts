@@ -268,7 +268,8 @@ test('审计快照：目录缺失、损坏、预算超限和未完成投影统�
   const incomplete = roundtrip(states.catalog);
   incomplete.workbench.scanSettings.clear();
   incomplete.workbench.workbench.set(f.identity.datasetId, { datasetId: f.identity.datasetId, revision: 1, snapshot: null,
-    highWater: 0, pending: { common: {} as never, chunks: [], bytes: 0 } });
+    highWater: 0, lastSnapshot: null, archived: new Map(), archivedCommands: new Set(), archivedCandidates: new Set(),
+    pending: { common: {} as never, chunks: [], bytes: 0, firstOrdinal: 1 } });
   invalid.push(incomplete);
   const brokenHistory = roundtrip(states.catalog);
   const candidates = brokenHistory.observationHistory!.byTrack!.get(f.track.id); assert.ok(candidates);

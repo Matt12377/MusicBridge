@@ -178,6 +178,12 @@ export interface LocalWorkbenchRegistrySnapshot {
 }
 /** save必须由唯一Owner原子持久化/CAS；command先落账才允许真实writer开始。 */
 export interface LocalWorkbenchRegistryPersistence {
+  /** 已完成的封面计划仍由原日志保存，可按原命令和计划身份取回。 */
+  archive?: {
+    find(planId: string): LocalWorkbenchRegistryEntry | null
+    hasCommand(commandId: string): boolean
+    ids(): readonly string[]
+  }
   load(datasetId: string): Promise<LocalWorkbenchRegistrySnapshot | null>
   save(snapshot: Readonly<LocalWorkbenchRegistrySnapshot>, expectedRevision: number): Promise<void>
 }

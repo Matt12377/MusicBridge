@@ -57,7 +57,7 @@ export interface LocalCueSourceEncoding {
   sampleFormat: string
   bitsPerSample: number
 }
-/** MPC原本为有损编码；24bit FLAC只保存其实际解码结果，不宣称恢复原音质。 */
+/** WMA 的有损解码支持量化为 24 位 FLAC。无损浮点源和高精度整数源继续校验原精度。 */
 export function isLocalCueSourceOutputPrecisionQualified(source: LocalCueSourceEncoding, output: LocalCueFormatQualification['codec']): boolean {
   if (['mp3', 'vorbis', 'opus'].includes(output)) return true
   if (output === 'flac' && source.demuxer === 'asf' && ['wmav1', 'wmav2'].includes(source.codec) && source.sampleFormat === 'fltp') return true

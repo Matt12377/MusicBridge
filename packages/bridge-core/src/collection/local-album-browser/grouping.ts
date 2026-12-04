@@ -101,6 +101,7 @@ export function validateLocalAlbumSnapshot(snapshot: unknown, budget: LocalAlbum
 const parent = (relative: string): string => relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : ''
 const basename = (relative: string): string => relative.slice(relative.lastIndexOf('/') + 1)
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export const localEditionAlbumKey = (rootId: string, editionId: string): string => 'edition-' + hash([rootId,editionId])
 const safeLabel = (value: string, fallback: string): string => dto.isLocalCatalogText(value) ? value : fallback
 const ordinal = (value: string | undefined): number | null => {
   const number = /^(?:[1-9]\d*)(?:\/[1-9]\d*)?$/u.test(value?.trim() ?? '') ? Number(value!.trim().split('/')[0]) : NaN
@@ -121,7 +122,7 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
   const drafts = new Map<string, Draft>(), byDirectory = new Map<string, Set<string>>(), byAsset = new Map<string, Set<string>>()
   const directoryKey = (rootId: string, directory: string): string => JSON.stringify([rootId, directory])
   function draft(rootId: string, directory: string | null, edition: dto.AlbumEdition | null, identityTitle = '', version: readonly string[] = []): Draft {
-    const id = edition ? `edition-${hash([rootId, edition.id])}` : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
+    const id = edition ? localEditionAlbumKey(rootId, edition.id) : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
     let value = drafts.get(id)
     if (!value) { value = { id, rootId, directory, edition, identityTitle, members: [], memberIds: new Set(), issues: [], rejectedFiles: [], revisions: [], cueAssets: new Set(), failedNameDirectories: new Set(), unsplitCue: false, nameFailed: false, readFailed: false }; drafts.set(id, value) }
     return value

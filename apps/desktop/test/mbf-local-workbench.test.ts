@@ -693,7 +693,7 @@ test('封面拖入：File字节不可用时只复用同次已快照的HTTPS或da
     assert.ok('text' in original); assert.equal(original.text, text); assert.equal(original.datasetId, value.readback.value!.datasetId); assert.deepEqual(original.capture, value.focusedAlbum.value!.capture)
     assert.deepEqual(readKinds, ['text/uri-list', 'text/plain'], '两个文本必须在File await前各读取一次，不能借后续drag或clipboard')
     assert.equal(value.selectedArtworkId.value, value.artworkCandidates.value.at(-1)?.candidateId); assert.equal(value.plan.value, null); assert.equal(applied.length, 0)
-    assert.match(value.notice.value, /候选已读取/u)
+    assert.match(value.notice.value, /新封面已暂存/u)
   }
 })
 

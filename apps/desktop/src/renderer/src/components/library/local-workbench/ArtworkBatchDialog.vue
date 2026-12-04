@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { LocalAlbumFilter, LocalWorkbenchArtworkCandidate } from '@music-bridge/contracts'
-import { applyArtworkRow, artworkBinding, artworkOptions, batchAlbum, batchHeader, batchRows, enumerateArtworkBatch, finishArtworkBatch, saveBatchRow, startArtworkBatch, suggestedArtwork,
+import { applyArtworkRow, artworkBinding, artworkOptions, batchAlbum, batchHeader, batchRows, enumerateArtworkBatch, finishArtworkBatch, releaseBatchArtwork, saveBatchRow, startArtworkBatch, suggestedArtwork,
   type ArtworkBatchHeader, type ArtworkBatchRow, type ArtworkSuggestion, type BatchAlbum, type BatchSource, type BatchState } from '../../../composables/application/local-library-workbench/artwork-batch.js'
 
 const props = defineProps<{ datasetId: string; rootId: string | null; selected: readonly BatchAlbum[]; filter: LocalAlbumFilter; query: string; filteredCount: number }>()
@@ -13,15 +13,16 @@ const edit = shallowRef<ArtworkBatchRow>(), query = ref(''), country = ref('CN')
 const optionMembers = ref('')
 const optionSource = ref<BatchSource>('local'), optionQuery = ref(''), optionCountry = ref(''), optionFile = shallowRef<File>(), inspecting = ref(false)
 const fileInput = ref<HTMLInputElement>(), returnFocus = ref<HTMLButtonElement>(), confirmDiscard = ref(false)
-const stateLabels: Record<BatchState, string> = { review: '待选图', ready: '待保存', skipped: '已跳过', sending: '待核对回执', applied: '已保存', failed: '失败' }
+const stateLabels: Record<BatchState, string> = { review: '待选图', ready: '待保存', skipped: '已跳过', sending: '待核对回执', applied: '已保存', failed: '保存失败' }
 const counts = computed(() => {
   const out = { review: 0, ready: 0, skipped: 0, sending: 0, applied: 0, failed: 0 }
   for (const row of rows.value) out[row.state]++
   return out
 })
+const lookupFailed = computed(() => rows.value.filter(row => row.lookup === 'failed').length)
 const visible = computed(() => rows.value.slice(page.value * limit, (page.value + 1) * limit))
 let alive = true, generation = 0
-function message(error: unknown) { return error instanceof Error ? error.message : '此步未完成，请重试。' }
+function message(error: unknown) { return error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/u, '') : '此步未完成，请重试。' }
 function setRow(row: ArtworkBatchRow) {
   const next = rows.value.slice()
   if (next[row.index]?.batch !== row.batch) return
@@ -71,15 +72,21 @@ async function lookup(source: BatchSource, file?: File) {
   if (!row) return
   const search = query.value.trim(), region = country.value
   inspecting.value = true; options.value = []; error.value = ''; status.value = '正在查找候选…'
+  let temporary: Awaited<ReturnType<typeof artworkBinding>> | undefined
   try {
-    const {request: binding, members} = await artworkBinding(window.musicBridge, props.datasetId, row.album)
+    temporary = await artworkBinding(window.musicBridge, props.datasetId, row.album)
+    const {request: binding, members} = temporary
     const found = await artworkOptions(window.musicBridge, binding, source, search, region, file)
     if (!alive || owner !== generation) return
     optionMembers.value = members; optionSource.value = source; optionFile.value = file; optionQuery.value = search; optionCountry.value = region
     options.value = found.filter(item => item.albumId === row.album.id && item.contentSha256)
     status.value = options.value.length ? '请核对版本并选择封面。' : '未找到候选。可以换搜索词、选本机图片或跳过。'
   } catch (failure) { if (owner === generation) { error.value = message(failure); status.value = '' } }
-  finally { if (owner === generation) inspecting.value = false }
+  finally {
+    try { if (temporary) await releaseBatchArtwork(window.musicBridge, temporary.request) }
+    catch (failure) { if (owner === generation) error.value = message(failure) }
+    if (owner === generation) inspecting.value = false
+  }
 }
 function pickFile(event: Event) { const el = event.target as HTMLInputElement, file = el.files?.[0]; el.value = ''; if (file) void lookup('file', file) }
 async function findForBatch(retry: boolean) {
@@ -89,24 +96,26 @@ async function findForBatch(retry: boolean) {
     for (const row of work) {
       if (!alive || stop.value) break
       status.value = '正在查找 ' + (processed + 1) + ' / ' + work.length + ' · ' + row.album.title
+      let binding: Awaited<ReturnType<typeof artworkBinding>> | undefined
       try {
-        const binding = await artworkBinding(window.musicBridge, props.datasetId, row.album)
+        binding = await artworkBinding(window.musicBridge, props.datasetId, row.album)
         const search = [...row.album.artists, row.album.title, row.album.versionLabel].filter(Boolean).join(' ').slice(0, 256)
         let source: BatchSource = 'local'
         let found = await artworkOptions(window.musicBridge, binding.request, source, search, country.value)
         if (!found.length) { source = 'online'; found = await artworkOptions(window.musicBridge, binding.request, source, search, country.value) }
+        const members = binding.members
         const choices = await Promise.allSettled(found.filter(item => item.albumId === row.album.id).slice(0, 4)
-          .map(item => suggestedArtwork(item, { source, query: search, country: country.value, members: binding.members })))
+          .map(item => suggestedArtwork(item, { source, query: search, country: country.value, members })))
         const suggestions = choices.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : [])
         const next: ArtworkBatchRow = { ...row, suggestions, lookup: suggestions.length ? 'found' : 'empty', message: suggestions.length ? '有 ' + suggestions.length + ' 张候选待核对。' : '没有候选，可换词搜索或选本机图片。' }
         await saveBatchRow(next); setRow(next)
       } catch (failure) {
         const next: ArtworkBatchRow = { ...row, lookup: 'failed', message: message(failure) }
         await saveBatchRow(next); setRow(next)
-      }
+      } finally { if (binding) await releaseBatchArtwork(window.musicBridge, binding.request) }
       processed++
     }
-    status.value = '本次查找了 ' + processed + ' 张专辑。'
+    status.value = '本次查找了 ' + processed + ' 张专辑，找到候选 ' + rows.value.filter(row => row.lookup === 'found').length + ' 张，无候选 ' + rows.value.filter(row => row.lookup === 'empty').length + ' 张，查找失败 ' + lookupFailed.value + ' 张。'
   })
 }
 async function chooseSuggestion(suggestion: ArtworkSuggestion) {
@@ -182,7 +191,7 @@ async function finish() {
       <div v-if="!options.length && edit.suggestions?.length" class="batch-candidates"><button v-for="item in edit.suggestions" :key="item.hash" :disabled="busy" @click="chooseSuggestion(item)"><img :src="item.thumbnail" :alt="item.label"><strong>选用 {{ item.label }}</strong><small>{{ item.width }} × {{ item.height }}</small></button></div>
       <div class="batch-candidates"><button v-for="item in options" :key="item.candidateId" :disabled="busy" @click="choose(item)"><img v-if="item.previewUrl" :src="item.previewUrl" :alt="item.label"><strong>选用 {{ item.label }}</strong><small>{{ item.width }} × {{ item.height }} · {{ item.sourceLabel }}</small></button></div>
     </section>
-    <template v-else><p class="batch-counts"><span v-for="(label, key) in stateLabels" :key="key">{{ label }} {{ counts[key] }}</span></p>
+    <template v-else><p class="batch-counts"><span>查找失败 {{ lookupFailed }}</span><span v-for="(label, key) in stateLabels" :key="key">{{ label }} {{ counts[key] }}</span></p>
       <div class="batch-tools"><button v-if="rows.some(row => row.state === 'review' && !row.lookup)" :disabled="busy" @click="findForBatch(false)">为待选专辑查找候选</button><button v-if="rows.some(row => row.state === 'review' && row.lookup === 'failed')" :disabled="busy" @click="findForBatch(true)">重试查找失败的专辑</button><button class="primary-button" :disabled="busy || !counts.ready" @click="apply('ready')">保存到 Mousa（{{ counts.ready }}）</button><button v-if="counts.failed" :disabled="busy" @click="apply('failed')">只重试失败项（{{ counts.failed }}）</button><button v-if="counts.sending" :disabled="busy" @click="apply('sending')">核对原回执（{{ counts.sending }}）</button><button v-if="busy" @click="stop = true">处理完当前项后停止</button></div>
       <ol class="batch-albums" :start="page * limit + 1"><li v-for="row in visible" :key="row.album.id"><div><strong>{{ row.album.title }}</strong><small>{{ [...row.album.artists, row.album.year, row.album.versionLabel].filter(Boolean).join(' · ') }}</small><small v-if="row.choice">{{ row.choice.label }}</small><small v-if="row.message">{{ row.message }}</small></div><span>{{ stateLabels[row.state] }}</span><button v-if="row.state !== 'sending' && row.state !== 'applied'" :disabled="busy" @click="review(row, $event)">{{ row.choice ? '换图' : '选图' }}</button><button v-if="row.state !== 'sending' && row.state !== 'applied'" :disabled="busy" @click="skip(row)">{{ row.state === 'skipped' ? '恢复' : '跳过' }}</button></li></ol>
       <footer><button :disabled="!page" @click="page--">上一页</button><span>第 {{ page + 1 }} / {{ Math.ceil(rows.length / limit) || 1 }} 页</span><button :disabled="(page + 1) * limit >= rows.length" @click="page++">下一页</button><button :disabled="busy || !!counts.sending" @click="confirmDiscard = true">结束批次</button></footer>

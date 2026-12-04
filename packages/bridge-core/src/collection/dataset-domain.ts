@@ -1225,6 +1225,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         value = await workbenchRead!.readAlbums(request.payload, context);
         if(!libraryManagement)throw new DatasetWorkbenchWireError('NOT_READY');
         await libraryManagement.rememberAlbumReadback(value,context);break;
+      case 'read.releaseCapture': value = workbenchRead!.releaseCapture(request.payload); break;
       case 'read.resolveCapture': value = await workbenchRead!.resolveCapture(request.payload, context); break;
       case 'read.prepareNameSuggestion': value = await workbenchRead!.prepareNameSuggestion(request.payload, context); break;
       case 'read.completeNameSuggestion': value = await workbenchRead!.completeNameSuggestion(request.payload.preparationId, request.payload.response, context); break;
@@ -1256,7 +1257,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       case 'registry.cancel': value = await registry.cancel(request.payload); break;
       case 'registry.getPlan': value = registry.getPlan(request.payload.planId); break;
       case 'registry.readArtworkCapture': value = registry.readArtworkCapture(request.payload); break;
-      case 'registry.operations': value = registry.operations(); break;
+      case 'registry.operations': value = registry.operations(request.payload.pendingOnly===true); break;
       case 'finder.locate': {
         const resolved = await workbenchRead!.resolveCapture(request.payload, context);
         const member = resolved.group.members.find(row => row.fact.summary.track.id === resolved.group.summary.representativeTrackId);

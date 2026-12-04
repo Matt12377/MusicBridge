@@ -705,7 +705,7 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   if (!value.candidates.every(candidate => dto.isLocalLyricsCandidateDetail({candidate,body:'核验候选'}))) return false
   const candidates = value.candidates as unknown as dto.LocalLyricsCandidate[]
   if (new Set(candidates.map(row => row.candidateId)).size !== candidates.length || !value.tracks.every(track => {
-    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources']) || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
+    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources'],['plainSidecar']) || track.plainSidecar !== undefined && typeof track.plainSidecar !== 'boolean' || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
       || !stateResult(track.presence,['unknown','false','true']) || !stateResult(track.match,['existing','whole-track','recommended','review','not-found','failed','unknown']) || !idsResult(track.candidateIds)
       || track.selectedCandidateId !== null && (!dto.isLocalLyricsId(track.selectedCandidateId) || !track.candidateIds.includes(track.selectedCandidateId)) || !arrayResult(track.sources,5)) return false
     return track.candidateIds.every(id => candidates.some(row => row.candidateId === id && row.trackId === track.trackId))
@@ -721,7 +721,8 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   return true
 }
 function lyricsJobResult(value: unknown, datasetId: string): value is dto.LocalLyricsJobSnapshot {
-  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry'])
+  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry','trackCounts'])
+    || value.trackCounts !== undefined && !dto.isLocalLyricsTrackCounts(value.trackCounts)
     || !dto.isLocalLyricsId(value.jobId) || !dto.isLocalLyricsLibraryRequest(value.library) || value.library.datasetId !== datasetId
     || !stateResult(value.state,['queued','running','stopped','complete','partial','unknown','failed'])
     || !['totalAlbums','processedAlbums','savedAlbums','sidecars','embedded','inspectionFailures','revision'].every(key=>naturalResult(value[key]))
@@ -921,7 +922,7 @@ export function createDatasetWorkbenchAssembler(meta:DatasetWorkbenchMeta,lane:'
 
 /** 原工作台私有端点与Main就绪确认，不加入IpcCommand或公开39命令。 */
 export const DATASET_WORKBENCH_OWNER_COMMANDS = [
-  'read.albums','read.resolveCapture','read.prepareNameSuggestion','read.completeNameSuggestion',
+  'read.albums','read.resolveCapture','read.releaseCapture','read.prepareNameSuggestion','read.completeNameSuggestion',
   'read.prepareNamePreview','read.prepareArtworkPreview','read.cancelNamePreparation',
   'registry.issuePlan','registry.apply','registry.readOriginalReceipt','registry.cancel',
   'registry.getPlan','registry.readArtworkCapture','registry.operations',
@@ -932,6 +933,7 @@ export interface DatasetWorkbenchOwnerPayloads {
   /** 仅真实Main装配完成后确认；Owner只开启原后台调度，不取得Source许可。 */
   'lifecycle.mainReady': Record<string,never>
   'read.albums': dto.LocalWorkbenchReadRequest
+  'read.releaseCapture': dto.LocalWorkbenchArtworkRequest
   'read.resolveCapture': dto.LocalWorkbenchArtworkRequest
   'read.prepareNameSuggestion': dto.LocalWorkbenchAiRequest
   'read.completeNameSuggestion': {preparationId:string;response:{backend:dto.LocalAiBackend;content:string}}
@@ -945,7 +947,7 @@ export interface DatasetWorkbenchOwnerPayloads {
   'registry.cancel': dto.LocalWorkbenchCancelRequest
   'registry.getPlan': {planId:string}
   'registry.readArtworkCapture': {datasetId:string;planId:string;candidateId:string}
-  'registry.operations': Record<string,never>
+  'registry.operations': {pendingOnly?: true}
   'capabilities.read': Record<string,never>
   'finder.locate': dto.LocalWorkbenchArtworkRequest
   'artwork.readLocal': dto.LocalWorkbenchArtworkRequest
@@ -956,6 +958,7 @@ export interface DatasetWorkbenchOwnerPayloads {
 export interface DatasetWorkbenchOwnerResults {
   'lifecycle.mainReady': true
   'read.albums': dto.LocalWorkbenchReadback
+  'read.releaseCapture': null
   'read.resolveCapture': Readonly<LocalWorkbenchResolvedReadCapture>
   'read.prepareNameSuggestion': Readonly<LocalWorkbenchNamePreparation>
   'read.completeNameSuggestion': LocalNameProposalResult
@@ -1037,7 +1040,7 @@ export function isDatasetWorkbenchOwnerRequest(value:unknown):value is DatasetWo
   const p=value.payload
   switch(value.command){
     case 'read.albums':return dto.isLocalWorkbenchReadRequest(p)
-    case 'finder.locate':case 'read.resolveCapture':case 'artwork.readLocal':return dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.local',p)
+    case 'finder.locate':case 'read.releaseCapture':case 'read.resolveCapture':case 'artwork.readLocal':return dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.file',p)
     case 'read.prepareNameSuggestion':return dto.isLocalWorkbenchCommandPayload('localWorkbench.ai.suggest',p)
     case 'read.completeNameSuggestion':return ownResult(p,['preparationId','response'])&&dto.isLocalWorkbenchIdentity(p.preparationId)
       &&ownResult(p.response,['backend','content'])&&['ollama','vllm','cloud'].includes(String(p.response.backend))
@@ -1051,7 +1054,8 @@ export function isDatasetWorkbenchOwnerRequest(value:unknown):value is DatasetWo
     case 'registry.cancel':return dto.isLocalWorkbenchCommandPayload('localWorkbench.plan.cancel',p)
     case 'registry.getPlan':return ownResult(p,['planId'])&&dto.isLocalWorkbenchIdentity(p.planId)
     case 'registry.readArtworkCapture':return ownResult(p,['datasetId','planId','candidateId'])&&[p.datasetId,p.planId,p.candidateId].every(dto.isLocalWorkbenchIdentity)
-    case 'registry.operations':case 'capabilities.read':case 'lifecycle.mainReady':return ownResult(p,[])
+    case 'registry.operations':return ownResult(p,[]) || ownResult(p,['pendingOnly']) && p.pendingOnly===true
+    case 'capabilities.read':case 'lifecycle.mainReady':return ownResult(p,[])
     case 'cue.preparePreview':return ownResult(p,['request','target'])&&dto.isLocalCueSplitInput(p.request)&&ownResult(p.target,['target','revision'])
       &&dto.isLocalCueOutputTarget(p.target.target)&&dto.isLocalWorkbenchIdentity(p.target.revision)
       &&p.request.target.choiceId===p.target.target.choiceId&&p.request.target.label===p.target.target.label
@@ -1068,6 +1072,7 @@ export function isDatasetWorkbenchOwnerResult<C extends DatasetWorkbenchOwnerCom
     case 'finder.locate':return ownResult(value,['filePath','device','inode']) && typeof value.filePath === 'string'
       && value.filePath.startsWith('/') && value.filePath.length <= 8192 && !/[\u0000-\u001f]/u.test(value.filePath)
       && typeof value.device === 'string' && /^\d+$/u.test(value.device) && typeof value.inode === 'string' && /^\d+$/u.test(value.inode)
+    case 'read.releaseCapture':return value===null
     case 'read.resolveCapture':return wbResolved(value,payload as dto.LocalWorkbenchArtworkRequest,datasetId)
     case 'read.prepareNameSuggestion':return ownResult(value,['preparationId','backend','systemPrompt','userPrompt'])&&dto.isLocalWorkbenchIdentity(value.preparationId)
       &&ownResult(p,['datasetId','capture','backend'])&&value.backend===p.backend&&typeof value.systemPrompt==='string'&&typeof value.userPrompt==='string'

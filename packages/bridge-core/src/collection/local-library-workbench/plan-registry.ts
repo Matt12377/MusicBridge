@@ -207,9 +207,16 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
     catch { poisoned = true; throw new LocalWorkbenchPlanError('PERSISTENCE_FAILED', '原命令持久结果尚未确认，未继续派发执行。') }
     snapshot = next
   }
+  function findEntry(planId: string) {
+    return snapshot.entries.find(item => item.plan.planId === planId) ?? options.persistence.archive?.find(planId) ?? null
+  }
+  function usedCommand(commandId: string) {
+    return snapshot.entries.some(item => item.original?.commandId === commandId || item.cancellation?.cancelCommandId === commandId)
+      || options.persistence.archive?.hasCommand(commandId)
+  }
   function entryFor(request: LocalWorkbenchApplyRequest): LocalWorkbenchRegistryEntry {
     if (!isLocalWorkbenchApplyRequest(request)) throw new LocalWorkbenchPlanError('INVALID_REQUEST', '原命令请求不符合闭集合同。')
-    const entry = snapshot.entries.find(item => item.plan.planId === request.planId)
+    const entry = findEntry(request.planId)
     if (!entry || !requestMatchesPlan(request, entry.plan)) throw new LocalWorkbenchPlanError('INVALID_REQUEST', '原命令与冻结计划的修订/哈希/上下文不一致。')
     return entry
   }
@@ -224,12 +231,13 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
       if (!isLocalWorkbenchDataRecord(draft, ['kind', 'scope', 'albumIds', 'state', 'blockers', 'items', ...variant]))
         throw new LocalWorkbenchPlanError('INVALID_PLAN', '纯计划含未知或隐藏字段，未采纳额外能力。')
       const planId = makePlanId()
-      if (!isLocalWorkbenchIdentity(planId) || snapshot.entries.some(entry => entry.plan.planId === planId)) throw new LocalWorkbenchPlanError('INVALID_PLAN', '冻结计划身份无法建立。')
+      if (!isLocalWorkbenchIdentity(planId) || findEntry(planId)) throw new LocalWorkbenchPlanError('INVALID_PLAN', '冻结计划身份无法建立。')
       const value = { ...draft, datasetId: capture.datasetId, planId, revision: '1', contextFingerprint: digest(capture),
         expiresAt: new Date(now() + ttlMs).toISOString(), planHash: '0'.repeat(64) } as LocalWorkbenchPlan
       assertLocalWorkbenchCapturedPlan(value, capture)
       value.planHash = planDigest(value)
-      await commit([...snapshot.entries, { plan: value, capture: clone(capture), original: null, receipt: null, cancellation: null }])
+      const active = options.persistence.archive ? snapshot.entries.filter(entry => entry.plan.kind !== 'artwork' || entry.receipt?.state !== 'succeeded') : snapshot.entries
+      await commit([...active, { plan: value, capture: clone(capture), original: null, receipt: null, cancellation: null }])
       return freezeLocalWorkbenchValue(clone(value))
     })
   }
@@ -272,7 +280,7 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
         if (!requestEqual(request, entry.original)) throw new LocalWorkbenchPlanError('ALREADY_DISPATCHED', '此计划已保存原命令，不能重签或重复派发。')
         return { entry: clone(entry), start: false }
       }
-      if (snapshot.entries.some(item => item.original?.commandId === request.commandId || item.cancellation?.cancelCommandId === request.commandId))
+      if (usedCommand(request.commandId))
         throw new LocalWorkbenchPlanError('INVALID_REQUEST', '命令身份已经用于其他原操作。')
       const claimed = resources(entry.capture)
       if (snapshot.entries.some(item => unresolved(item) && [...resources(item.capture)].some(resource => claimed.has(resource))))
@@ -312,7 +320,7 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
         return { start: false, entry: clone(entry) }
       }
       if (!unresolved(entry)) return { start: false, entry: clone(entry) }
-      if (snapshot.entries.some(item => item.original?.commandId === request.cancelCommandId || item.cancellation?.cancelCommandId === request.cancelCommandId))
+      if (usedCommand(request.cancelCommandId))
         throw new LocalWorkbenchPlanError('INVALID_REQUEST', '取消命令身份已经用于其他原操作。')
       await commit(snapshot.entries.map(item => item.plan.planId === entry.plan.planId ? { ...item, cancellation: clone(request) } : item))
       return { start: true, entry: clone(entry) }
@@ -324,14 +332,15 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
     return isLocalWorkbenchReceipt(receipt, request.original, accepted.entry.plan) ? settle(request.original, receipt)
       : currentReceipt(request.original)
   }
-  function operations(): readonly LocalWorkbenchOperation[] {
-    return freezeLocalWorkbenchValue(snapshot.entries.filter((entry): entry is LocalWorkbenchRegistryEntry & { original: LocalWorkbenchApplyRequest } => entry.original !== null)
+  function operations(pendingOnly = false): readonly LocalWorkbenchOperation[] {
+    const entries = pendingOnly ? snapshot.entries.filter(unresolved) : [...(options.persistence.archive?.ids() ?? []).map(id => findEntry(id)!), ...snapshot.entries]
+    return freezeLocalWorkbenchValue(entries.filter((entry): entry is LocalWorkbenchRegistryEntry & { original: LocalWorkbenchApplyRequest } => entry.original !== null)
       .map(entry => ({ request: clone(entry.original), plan: clone(entry.plan), receipt: clone(entry.receipt), state: state(entry) })))
   }
   function readArtworkCapture(request: { datasetId: string; planId: string; candidateId: string }): Readonly<LocalWorkbenchFrozenArtwork> | null {
     if (!isLocalWorkbenchDataRecord(request, ['datasetId', 'planId', 'candidateId']) || !Object.values(request).every(isLocalWorkbenchIdentity)
       || request.datasetId !== options.datasetId) return null
-    const entry = snapshot.entries.find(value => value.plan.planId === request.planId && value.plan.kind === 'artwork')
+    const entry = findEntry(request.planId)
     const artwork = entry?.capture.artwork?.find(value => value.candidateId === request.candidateId)
     const captured = artwork && entry?.capture.albums.find(value => value.albumId === artwork.albumId)
     if (!entry || !artwork || !captured) return null
@@ -341,7 +350,7 @@ export async function createLocalWorkbenchPlanRegistry(options: LocalWorkbenchRe
   }
   return {
     issuePlan, apply, readOriginalReceipt, cancel, operations, readArtworkCapture,
-    getPlan: (planId: string): LocalWorkbenchPlan | null => { const value = snapshot.entries.find(entry => entry.plan.planId === planId)?.plan; return value ? freezeLocalWorkbenchValue(clone(value)) : null },
+    getPlan: (planId: string): LocalWorkbenchPlan | null => { const value = findEntry(planId)?.plan; return value ? freezeLocalWorkbenchValue(clone(value)) : null },
     inspect: (): Readonly<LocalWorkbenchRegistrySnapshot> => freezeLocalWorkbenchValue(clone(snapshot)),
   }
 }

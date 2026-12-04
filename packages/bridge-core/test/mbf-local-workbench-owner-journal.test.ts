@@ -211,6 +211,33 @@ test('真实冻结大捕获分块遵守原ledger64KiB，完整commit后恢复同
   assert.notEqual(artwork.image.original.sha256, artwork.image.display.sha256)
 })
 
+test('批量封面的成功回执按原日志归档，重开仍能核对原图并拒绝重复派发', async t => {
+  const host=await managementFixture(t), datasetId=host.identity.datasetId
+  const example=(await largeSnapshot()).entries[0]!, capture={...example.capture,datasetId}
+  const draft:LocalWorkbenchPlanDraft={kind:'artwork',scope:'MB_ONLY',relationship:'create-on-apply',state:'ready',albumIds:example.plan.albumIds,items:example.plan.items,blockers:[]}
+  let writes=0
+  const writer:LocalWorkbenchProtectedWriter={
+    revalidate:async()=>({valid:true}),readOriginalReceipt:async()=>null,
+    async apply(request,plan){ writes++; return {datasetId,commandId:request.commandId,planId:plan.planId,planHash:plan.planHash,state:'succeeded',message:null,
+      items:plan.items.map(item=>({albumId:item.albumId,itemId:item.itemId,label:item.label,state:'applied',message:null}))} },
+  }
+  const open=()=>createLocalWorkbenchPlanRegistry({datasetId,writer,persistence:createLocalWorkbenchOwnerPersistence(datasetId,host.catalog)})
+  const registry=await open(), plan=await registry.issuePlan(draft,capture)
+  const request:dto.LocalWorkbenchApplyRequest={datasetId,kind:'artwork',planId:plan.planId,planHash:plan.planHash,commandId:randomUUID(),expectedRevision:plan.revision,contextFingerprint:plan.contextFingerprint}
+  const receipt=await registry.apply(request), next=await registry.issuePlan(draft,capture)
+  assert.deepEqual(registry.inspect().entries.map(entry=>entry.plan.planId),[next.planId])
+  host.cold()
+  const restored=await open()
+  assert.deepEqual(restored.getPlan(plan.planId),plan)
+  assert.equal(restored.readArtworkCapture({datasetId,planId:plan.planId,candidateId:'candidate-a'})?.artwork.originalBase64,capture.artwork![0]!.originalBase64)
+  assert.deepEqual(await restored.readOriginalReceipt(request),receipt)
+  assert.deepEqual(await restored.apply(request),receipt)
+  assert.deepEqual(restored.operations(true),[])
+  assert.equal(restored.operations().length,1)
+  await assert.rejects(restored.apply({...request,planId:next.planId,planHash:next.planHash,expectedRevision:next.revision,contextFingerprint:next.contextFingerprint}),/命令身份已经用于其他/u)
+  assert.equal(writes,1)
+})
+
 test('缺commit、缺块、乱序和重复不能当持久成功，不修尾部或跳过CAS', async () => {
   const events = createLocalWorkbenchSnapshotEvents(await largeSnapshot(), 0)
   const incomplete = emptyLocalWorkbenchJournalProjection(datasetId)
@@ -383,7 +410,7 @@ function managementRead(f:Awaited<ReturnType<typeof managementFixture>>,kind:Loc
   const omitted=structuredClone(capture);omitted.key=randomUUID();omitted.original.captureId=omitted.key
   omitted.original.albums=omitted.original.albums.slice(0,1);omitted.original.albumRefs=omitted.original.albumRefs.slice(0,1);omitted.originalSha256=localLibraryManagementDigest(omitted.original)
   assert.throws(()=>f.catalog.privateLibraryManagementCompareAndSwap(f.identity,[{record:omitted,expectedRevision:null}]),/遗漏专辑|分页/u)
-  const subset=structuredClone(capture),r=subset.original.albums[0]!.resolved;subset.key=randomUUID();subset.original.captureId=subset.key;r.capture.members=r.capture.members.slice(0,1);r.group.members=r.group.members.slice(0,1);r.group.summary.trackCount=1;r.provenance=r.provenance.slice(0,1)
+  const subset=structuredClone(capture),r=subset.original.albums[0]!.resolved;subset.key=randomUUID();subset.original.captureId=subset.key;r.capture.members=r.capture.members.slice(0,1);r.group.members=r.group.members.slice(0,1);r.group.summary.trackCount=1;if(r.group.summary.lyricsStats)r.group.summary.lyricsStats.unchecked=1;r.provenance=r.provenance.slice(0,1)
   r.capture.revision=localLibraryManagementDigest([r.group.summary.revision,f.root,r.directoryFacts,r.provenance,r.capture.members,r.capture.nameSources]);subset.originalSha256=localLibraryManagementDigest(subset.original)
   assert.throws(()=>f.catalog.privateLibraryManagementCompareAndSwap(f.identity,[{record:subset,expectedRevision:null}]),/遗漏完整成员/u)
   const stale=structuredClone(capture);stale.original.catalogRevision='stale-watermark';stale.originalSha256=localLibraryManagementDigest(stale.original)
@@ -591,7 +618,7 @@ test('Registry552实际CAS失败poisoned之后相同完整回执仍拒，冷恢�
  test('Library冷开拒绝自洽缺成员capture与不完整尾帧，保留原SQLite不修尾',async t=>{
   for(const incomplete of [false,true]){
     const f=await managementFixture(t),capture=await f.capture();const originalKey=capture.key
-    if(!incomplete){const r=capture.original.albums[0]!.resolved;r.capture.members=r.capture.members.slice(0,1);r.group.members=r.group.members.slice(0,1);r.group.summary.trackCount=1;r.provenance=r.provenance.slice(0,1);r.capture.revision=localLibraryManagementDigest([r.group.summary.revision,f.root,r.directoryFacts,r.provenance,r.capture.members,r.capture.nameSources]);capture.originalSha256=localLibraryManagementDigest(capture.original)}
+    if(!incomplete){const r=capture.original.albums[0]!.resolved;r.capture.members=r.capture.members.slice(0,1);r.group.members=r.group.members.slice(0,1);r.group.summary.trackCount=1;if(r.group.summary.lyricsStats)r.group.summary.lyricsStats.unchecked=1;r.provenance=r.provenance.slice(0,1);r.capture.revision=localLibraryManagementDigest([r.group.summary.revision,f.root,r.directoryFacts,r.provenance,r.capture.members,r.capture.nameSources]);capture.originalSha256=localLibraryManagementDigest(capture.original)}
     const events=createLocalLibraryManagementBatchEvents([{record:capture,previous:null}]);f.close();const raw=new DatabaseSync(f.file)
     try{for(const event of incomplete?events.slice(0,-1):events){const row=localLibraryManagementLedgerRow(event);raw.prepare('INSERT INTO local_catalog_ledger VALUES(?,?,?,?,?,?)').run(row.command_id!,row.fingerprint!,row.operation!,row.request!,row.result!,row.created_at!)}}finally{raw.close()}
     const before=await readFile(f.file);assert.throws(()=>{f.cold();managementRead(f,'capture',capture.key)});assert.deepEqual(await readFile(f.file),before);assert.ok(originalKey)

@@ -180,8 +180,8 @@ try {
 } catch {
   fail('package-json-invalid')
 }
-// 保留已冻结的 5.0 播放基线，同时验证 5.1 增量版本。
-if (!['5.0.0', '5.1.0'].includes(packageVersion) && (typeof packageVersion !== 'string' || !/^0\.1\.0-beta\.[0-9]+$/.test(packageVersion))) {
+// 保留已冻结的 5.0 播放基线，验证后续累计版本。
+if (!['5.0.0', '5.1.0', '5.2.0'].includes(packageVersion) && (typeof packageVersion !== 'string' || !/^0\.1\.0-beta\.[0-9]+$/.test(packageVersion))) {
   fail('package-version-shape-invalid')
 }
 const releaseNotes = readText('RELEASE_NOTES.md')

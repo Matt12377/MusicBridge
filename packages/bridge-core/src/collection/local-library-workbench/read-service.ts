@@ -403,6 +403,14 @@ export function createLocalWorkbenchReadService(options: LocalWorkbenchReadServi
     fresh.forEach(lease => leases.set(lease.capture.readToken, lease))
     return freezeLocalWorkbenchValue(structuredClone(result))
   }
+  function releaseCapture(request: dto.LocalWorkbenchArtworkRequest): null {
+    check()
+    if (request.datasetId !== options.datasetId || !dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.file', request)) return invalid()
+    const token = request.capture.readToken, lease = leases.get(token)
+    if (lease && lease.capture.albumId !== request.capture.albumId) return changed()
+    if (lease && !frozenLeases.has(token)) leases.delete(token)
+    return null
+  }
   async function resolveCapture(request: dto.LocalWorkbenchArtworkRequest, context: LocalWorkbenchReadContext = {}): Promise<Readonly<LocalWorkbenchResolvedReadCapture>> {
     check(context); prune()
     if (!dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.local', request) || request.datasetId !== options.datasetId) throw new LocalWorkbenchPlanError('INVALID_REQUEST', '原读取引用不属于当前工作库。')
@@ -586,7 +594,7 @@ export function createLocalWorkbenchReadService(options: LocalWorkbenchReadServi
     for(const [id,proposal]of proposals)if(removed.has(proposal.lease.capture.readToken))proposals.delete(id)
   }
   function close(): void { closed = true; leases.clear(); frozenLeases.clear(); preparations.clear(); proposals.clear() }
-  const service={ inspectRoot(capture:{albumId:string;readToken:string}):string{check();prune();const original=leases.get(capture.readToken);if(!original||original.capture.albumId!==capture.albumId||catalog.privateLibraryManagementRootAvailable?.(original.capture.rootId)===false)return changed();return original.capture.rootId},readAlbums, readAlbumTarget, readAlbumTargets, readUnleasedAlbum, invalidateRoot, resolveCapture, prepareNameSuggestion, completeNameSuggestion, prepareNamePreview, prepareArtworkPreview, resolveCueFacts, cancelNamePreparation, close,
+  const service={ inspectRoot(capture:{albumId:string;readToken:string}):string{check();prune();const original=leases.get(capture.readToken);if(!original||original.capture.albumId!==capture.albumId||catalog.privateLibraryManagementRootAvailable?.(original.capture.rootId)===false)return changed();return original.capture.rootId},readAlbums, readAlbumTarget, readAlbumTargets, readUnleasedAlbum, invalidateRoot, resolveCapture, releaseCapture, prepareNameSuggestion, completeNameSuggestion, prepareNamePreview, prepareArtworkPreview, resolveCueFacts, cancelNamePreparation, close,
     inspect: () => ({ captures: leases.size, preparations: preparations.size, candidates: proposals.size }) }
   frozenReadMembers.set(service,async(albumId,rootId)=>{
     check();const group=await options.localAlbums.inspectAlbum({albumKey:albumId,rootId});check()

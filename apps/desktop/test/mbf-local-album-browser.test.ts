@@ -53,6 +53,19 @@ function api(albums: readonly LocalAlbumSummary[], changes: Partial<LocalAlbumBr
   return { queryAlbums: async request => page(request, albums), queryAlbumTracks: async request => { const selected = albums.find(value => value.id === request.albumKey && value.rootId === request.rootId); assert.ok(selected); return trackPage(request, selected) },
     getArtwork: async request => ({ ...artworkTuple(request), image: image() }), ...changes }
 }
+test('当前位置随已保存的封面回执切换到新发行，只更新原先打开的专辑', async t => {
+  const before=album(1,{id:'directory-original',kind:'source-directory',editionId:null,artworkAvailable:false,statuses:['missing-artwork']})
+  const after=album(1,{id:'edition-'+'c'.repeat(64)}),other=album(2)
+  const model=createLocalAlbumBrowserModel({api:api([before,after,other])});t.after(model.dispose)
+  await model.activate();await model.openAlbum(before,{scrollTop:130})
+  await model.followSavedArtwork(before.id,after.id)
+  assert.equal(model.getSnapshot().selectedAlbum?.id,after.id)
+  assert.equal(model.getSnapshot().returnTarget?.scrollTop,130)
+  assert.equal(model.artworkFor(after).status,'ready')
+  await model.openAlbum(other);await model.followSavedArtwork(before.id,after.id)
+  assert.equal(model.getSnapshot().selectedAlbum?.id,other.id)
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void
   const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail })

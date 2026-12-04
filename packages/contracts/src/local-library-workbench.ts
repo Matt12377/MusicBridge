@@ -147,6 +147,7 @@ export interface LocalWorkbenchApplyRequest {
 }
 export type LocalWorkbenchResultState = 'applied' | 'not-written' | 'failed' | 'unknown' | 'cancelled'
 export interface LocalWorkbenchItemResult {
+  savedAlbumKey?: string
   itemId: string
   albumId: string
   label: string
@@ -233,7 +234,7 @@ export type LocalWorkbenchCommand = typeof LOCAL_WORKBENCH_COMMANDS[number]
 export interface LocalWorkbenchCommandPayloads {
   'localWorkbench.capabilities': Record<string, never>
   'localWorkbench.read': LocalWorkbenchReadRequest
-  'localWorkbench.artwork.local': LocalWorkbenchArtworkRequest
+  'localWorkbench.artwork.local': LocalWorkbenchArtworkRequest & { releaseCandidates?: true }
   'localWorkbench.artwork.search': LocalWorkbenchArtworkSearchRequest
   'localWorkbench.artwork.file': LocalWorkbenchArtworkRequest
   'localWorkbench.artwork.import': LocalWorkbenchArtworkImportRequest
@@ -282,7 +283,7 @@ export interface LocalWorkbenchPublicApi {
   cancelLocalWorkbenchRead(request: LocalWorkbenchCancelReadRequest): Promise<LocalWorkbenchCancelReadReply>
   localWorkbenchCapabilities(): Promise<LocalWorkbenchCapabilitiesReply>
   readLocalWorkbenchAlbums(request: LocalWorkbenchReadRequest): Promise<LocalWorkbenchReadback>
-  findLocalWorkbenchArtwork(request: LocalWorkbenchArtworkRequest): Promise<readonly LocalWorkbenchArtworkCandidate[]>
+  findLocalWorkbenchArtwork(request: LocalWorkbenchCommandPayloads['localWorkbench.artwork.local']): Promise<readonly LocalWorkbenchArtworkCandidate[]>
   searchLocalWorkbenchArtwork(request: LocalWorkbenchArtworkSearchRequest): Promise<LocalWorkbenchArtworkSearchReply>
   chooseLocalWorkbenchArtwork(request: LocalWorkbenchArtworkRequest): Promise<LocalWorkbenchArtworkCandidate | null>
   importLocalWorkbenchArtwork(request: LocalWorkbenchArtworkImportRequest): Promise<LocalWorkbenchArtworkCandidate>
@@ -411,7 +412,7 @@ export function isLocalWorkbenchReceipt(value: unknown, request?: LocalWorkbench
     || !['commandId', 'datasetId', 'planId'].every(key => isLocalWorkbenchIdentity(value[key])) || !hash(value.planHash)
     || !['succeeded', 'partial', 'failed', 'unknown', 'running', 'cancelled'].includes(String(value.state))
     || value.message !== null && !isLocalWorkbenchText(value.message) || !dense(value.items, LOCAL_WORKBENCH_MAX_ITEMS) || !value.items.length) return false
-  if (!value.items.every(item => closed(item, ['itemId', 'albumId', 'label', 'state', 'message']) && isLocalWorkbenchIdentity(item.itemId)
+  if (!value.items.every(item => closed(item, ['itemId', 'albumId', 'label', 'state', 'message'], ['savedAlbumKey']) && (!Object.hasOwn(item,'savedAlbumKey') || typeof item.savedAlbumKey==='string' && /^edition-[a-f0-9]{64}$/u.test(item.savedAlbumKey) && item.state==='applied' && (!plan || plan.kind==='artwork') && (!request || request.kind==='artwork')) && isLocalWorkbenchIdentity(item.itemId)
     && isLocalWorkbenchIdentity(item.albumId) && isLocalWorkbenchText(item.label) && ['applied', 'not-written', 'failed', 'unknown', 'cancelled'].includes(String(item.state))
     && (item.message === null || isLocalWorkbenchText(item.message))) || new Set(value.items.map(item => (item as LocalWorkbenchItemResult).itemId)).size !== value.items.length) return false
   const items = value.items as unknown as LocalWorkbenchItemResult[]
@@ -501,7 +502,8 @@ export function isLocalWorkbenchCommandPayload<K extends LocalWorkbenchCommand>(
   switch (command) {
     case 'localWorkbench.capabilities': case 'localWorkbench.cue.target': return closed(value, [])
     case 'localWorkbench.read': return isLocalWorkbenchReadRequest(value)
-    case 'localWorkbench.artwork.local': case 'localWorkbench.artwork.file': return artworkRequest(value)
+    case 'localWorkbench.artwork.local': return artworkRequest(value) || closed(value, ['datasetId','capture','releaseCandidates']) && value.releaseCandidates === true && artworkRequest({ datasetId: value.datasetId, capture: value.capture })
+    case 'localWorkbench.artwork.file': return artworkRequest(value)
     case 'localWorkbench.artwork.search': return closed(value, ['datasetId', 'capture', 'query', 'sourceId'], ['country', 'webAction','deferPreviews','previewId'])
       && (!Object.hasOwn(value,'deferPreviews') || value.deferPreviews === true && !Object.hasOwn(value,'previewId') && !Object.hasOwn(value,'webAction'))
       && (!Object.hasOwn(value,'previewId') || isLocalWorkbenchIdentity(value.previewId) && !Object.hasOwn(value,'webAction'))

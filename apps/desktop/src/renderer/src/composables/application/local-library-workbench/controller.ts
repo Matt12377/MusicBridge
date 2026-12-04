@@ -476,6 +476,7 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
     // 只撤销尚未派发的封面草稿；歌词、AI、原图和原请求继续保留。
     selectedArtworkId.value = null; comparisonIds.value = []
     if (plan.value?.kind === 'artwork') clearPreview()
+    notice.value = '已撤销待保存封面。'
   }
   function toggleComparison(candidateId: string): void {
     if (busy.value || !visibleArtworkCandidates.value.some(value => value.candidateId === candidateId)) return
