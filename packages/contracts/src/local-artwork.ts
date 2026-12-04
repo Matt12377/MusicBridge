@@ -18,12 +18,24 @@ export interface CoverArtArchiveSource {
   releaseUrl:string; front:boolean; approved:boolean; musicBrainzMetadataLicense:'CC0-core'; imageRights:'unverified';
   imageVariant:'original'; policyVersion:'2026-10-07-caa-personal-v1';
 }
-export type LocalArtworkRemoteSource = CommonsArtworkSource | CoverArtArchiveSource;
+export interface WorkbenchArtworkSource {
+  provider: 'itunes' | 'douban'
+  catalogIdentity: string
+  imageSha256: string
+  imageRights: 'unverified'
+  policyVersion: 'workbench-personal-v1'
+}
+export function isWorkbenchArtworkSource(v: unknown): v is WorkbenchArtworkSource {
+  return isLocalArtworkRecord(v, ['provider', 'catalogIdentity', 'imageSha256', 'imageRights', 'policyVersion'])
+    && (v.provider === 'itunes' || v.provider === 'douban') && typeof v.catalogIdentity === 'string' && /^[a-f0-9]{64}$/u.test(v.catalogIdentity)
+    && typeof v.imageSha256 === 'string' && /^[a-f0-9]{64}$/u.test(v.imageSha256) && v.imageRights === 'unverified' && v.policyVersion === 'workbench-personal-v1'
+}
+export type LocalArtworkRemoteSource = CommonsArtworkSource | CoverArtArchiveSource | WorkbenchArtworkSource;
 export type LocalArtworkSearchProvider = 'cover-art-archive-v1' | 'commons-cc0-v1';
 export interface SearchLocalArtworkCandidates { target:LocalArtworkTarget; query:string; provider?:LocalArtworkSearchProvider }
 export interface LocalArtworkCandidate extends LocalArtworkImage {
   id: string; editionId: string; origin: LocalArtworkOrigin; sourceIdentity: string; sourceLabel: string;
-  provider: 'local-readonly-v1' | LocalArtworkSearchProvider; license: 'user-supplied' | 'CC0-1.0' | 'rights-unverified'; expiresAt: string; remoteSource?: LocalArtworkRemoteSource;
+  provider: 'local-readonly-v1' | LocalArtworkSearchProvider | WorkbenchArtworkSource['provider']; license: 'user-supplied' | 'CC0-1.0' | 'rights-unverified'; expiresAt: string; remoteSource?: LocalArtworkRemoteSource;
 }
 export interface LocalArtworkSelection {
   id: string; editionId: string; revision: string; mode: 'manual' | 'local-default'; candidate: LocalArtworkCandidate | null;
@@ -78,7 +90,7 @@ export function isCoverArtArchiveSource(v:unknown):v is CoverArtArchiveSource {
     && (v.country===null || typeof v.country==='string' && /^[A-Z]{2}$/u.test(v.country)) && v.releaseUrl===`https://musicbrainz.org/release/${v.releaseId}`
     && typeof v.front==='boolean' && typeof v.approved==='boolean' && v.musicBrainzMetadataLicense==='CC0-core' && v.imageRights==='unverified' && v.imageVariant==='original' && v.policyVersion==='2026-10-07-caa-personal-v1';
 }
-export function isLocalArtworkRemoteSource(v:unknown):v is LocalArtworkRemoteSource { return isCommonsArtworkSource(v) || isCoverArtArchiveSource(v); }
+export function isLocalArtworkRemoteSource(v:unknown):v is LocalArtworkRemoteSource { return isCommonsArtworkSource(v) || isCoverArtArchiveSource(v) || isWorkbenchArtworkSource(v); }
 export function isLocalArtworkSearchRequest(v:unknown):v is SearchLocalArtworkCandidates {
   return (isLocalArtworkRecord(v,['target','query']) || isLocalArtworkRecord(v,['target','query','provider'])) && isLocalArtworkTarget(v.target) && isLocalArtworkQuery(v.query)
     && (!Object.hasOwn(v,'provider') || v.provider==='commons-cc0-v1' || v.provider==='cover-art-archive-v1');
@@ -103,7 +115,7 @@ export function isLocalArtworkCandidate(v: unknown): v is LocalArtworkCandidate 
   return (isLocalArtworkRecord(v, ['id', 'editionId', 'origin', 'sourceIdentity', 'sourceLabel', 'provider', 'license', 'expiresAt', 'original', 'display']) || isLocalArtworkRecord(v, ['id', 'editionId', 'origin', 'sourceIdentity', 'sourceLabel', 'provider', 'license', 'expiresAt', 'original', 'display','remoteSource']))
     && isCollectionId(v.id) && isCollectionId(v.editionId) && ['local-independent', 'embedded', 'manual','provider'].includes(v.origin as string)
     && typeof v.sourceIdentity === 'string' && /^[a-f0-9]{64}$/u.test(v.sourceIdentity) && isLocalCatalogText(v.sourceLabel)
-    && (v.origin === 'provider' ? (v.provider === 'commons-cc0-v1' && v.license === 'CC0-1.0' && isCommonsArtworkSource(v.remoteSource) || v.provider==='cover-art-archive-v1' && v.license==='rights-unverified' && isCoverArtArchiveSource(v.remoteSource)) : v.provider === 'local-readonly-v1' && v.license === 'user-supplied' && !Object.hasOwn(v,'remoteSource')) && typeof v.expiresAt === 'string'
+    && (v.origin === 'provider' ? (v.provider === 'commons-cc0-v1' && v.license === 'CC0-1.0' && isCommonsArtworkSource(v.remoteSource) || v.provider==='cover-art-archive-v1' && v.license==='rights-unverified' && isCoverArtArchiveSource(v.remoteSource) || isWorkbenchArtworkSource(v.remoteSource) && v.remoteSource.provider === v.provider && v.license === 'rights-unverified' && info(v.original) && v.original.sha256 === v.remoteSource.imageSha256) : v.provider === 'local-readonly-v1' && v.license === 'user-supplied' && !Object.hasOwn(v,'remoteSource')) && typeof v.expiresAt === 'string'
     && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(v.expiresAt) && Number.isFinite(Date.parse(v.expiresAt))
     && info(v.original) && info(v.display, true);
 }
@@ -163,7 +175,7 @@ export function isLocalArtworkCommandPayload(c: LocalArtworkCommand, v: unknown)
     case 'localArtwork.readCandidates': return isLocalArtworkRecord(v, ['target', 'lookupId']) && isLocalArtworkTarget(v.target) && isCollectionId(v.lookupId);
     case 'localArtwork.cancelLookup': return isLocalArtworkRecord(v, ['lookupId']) && isCollectionId(v.lookupId);
     case 'localArtwork.stage': return (isLocalArtworkRecord(v, ['target', 'origin', 'sourceIdentity', 'sourceLabel', 'image']) || isLocalArtworkRecord(v, ['target', 'origin', 'sourceIdentity', 'sourceLabel', 'image','remoteSource'])) && isLocalArtworkTarget(v.target)
-      && ['local-independent', 'embedded', 'manual','provider'].includes(v.origin as string) && (v.origin === 'provider' ? isLocalArtworkRemoteSource(v.remoteSource) : !Object.hasOwn(v,'remoteSource')) && typeof v.sourceIdentity === 'string' && /^[a-f0-9]{64}$/u.test(v.sourceIdentity)
+      && ['local-independent', 'embedded', 'manual','provider'].includes(v.origin as string) && (v.origin === 'provider' ? isCommonsArtworkSource(v.remoteSource) || isCoverArtArchiveSource(v.remoteSource) : !Object.hasOwn(v,'remoteSource')) && typeof v.sourceIdentity === 'string' && /^[a-f0-9]{64}$/u.test(v.sourceIdentity)
       && isLocalCatalogText(v.sourceLabel) && isLocalArtworkImage(v.image);
   }
 }

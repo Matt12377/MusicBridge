@@ -1,75 +1,98 @@
 import { randomUUID } from 'node:crypto'
 import { isLocalLyricsCommandPayload, isLocalLyricsCandidateDetail } from '@music-bridge/contracts'
 import type { LocalLyricsSession, LocalLyricsQueryRequest, LocalLyricsSelectionRequest, LocalLyricsDetailRequest, LocalLyricsCandidateDetail, LocalLyricsSaveRequest, LocalLyricsReceiptRequest, LocalLyricsSessionRequest, LocalLyricsSaveReceipt, LocalLyricsDiscardRequest } from '@music-bridge/contracts'
-import { LocalLyricsProviderSession } from './providers.js'
+import { LocalLyricsProviderSession, LocalLyricsSourcePool } from './providers.js'
 import type { LocalLyricsResolvedCandidate } from './providers.js'
 import { LocalLyricsError, checkLyricsCapture, lyricsClone, lyricsDigest, lyricsCanonical, lyricsPresence, lyricsScopeKey } from './types.js'
 import type { LocalLyricsPorts, LocalLyricsCapture, LocalLyricsSelectedBody } from './types.js'
 import { LocalLyricsSaveCoordinator, assertLocalLyricsSaveRecord } from './save-coordinator.js'
 
-interface SessionEntry { capture: LocalLyricsCapture; view: LocalLyricsSession; candidates: Map<string, LocalLyricsResolvedCandidate>; controller: AbortController; work: Promise<void>; commandIds: Set<string>; joinFailed:boolean }
+interface SessionEntry { capture: LocalLyricsCapture; view: LocalLyricsSession; candidates: Map<string, LocalLyricsResolvedCandidate>; controller: AbortController; work: Promise<void>; commandIds: Set<string>; joinFailed:boolean; batch: boolean; trackId?: string }
 export class LocalLyricsService {
   private readonly sessions = new Map<string, SessionEntry>()
   readonly saves: LocalLyricsSaveCoordinator
+  private readonly pool: LocalLyricsSourcePool
   private closed = false
   private readonly retiredLibraries=new Set<string>()
   private readonly preparing=new Map<Promise<LocalLyricsSession>,string>()
-  constructor(private readonly ports: LocalLyricsPorts) { this.saves = new LocalLyricsSaveCoordinator(ports, id => this.selected(id)) }
-  async query(request: LocalLyricsQueryRequest,parent?:AbortSignal):Promise<LocalLyricsSession>{
+  constructor(private readonly ports: LocalLyricsPorts) { this.pool = new LocalLyricsSourcePool(() => ports.lifecycle.now()); this.saves = new LocalLyricsSaveCoordinator(ports, id => this.selected(id)) }
+  async query(request: LocalLyricsQueryRequest,parent?:AbortSignal, prepared?: LocalLyricsCapture):Promise<LocalLyricsSession>{
     if(!isLocalLyricsCommandPayload('localLyrics.query',request))throw new LocalLyricsError('INVALID')
     if(this.retiredLibraries.has(request.scope.libraryId))throw new LocalLyricsError('CLOSED')
-    const work=this.queryOriginal(request,parent);this.preparing.set(work,request.scope.libraryId)
+    const work=this.queryOriginal(request,parent,prepared);this.preparing.set(work,request.scope.libraryId)
     try{return await work}finally{this.preparing.delete(work)}
   }
-  private async queryOriginal(request: LocalLyricsQueryRequest, parent?: AbortSignal): Promise<LocalLyricsSession> {
+  private async queryOriginal(request: LocalLyricsQueryRequest, parent?: AbortSignal, prepared?: LocalLyricsCapture): Promise<LocalLyricsSession> {
     if (!isLocalLyricsCommandPayload('localLyrics.query', request)) throw new LocalLyricsError('INVALID')
     this.ports.lifecycle.assertAccepting()
     if (this.closed||this.retiredLibraries.has(request.scope.libraryId)) throw new LocalLyricsError('CLOSED')
     for (const [id, s] of this.sessions) if (s.view.state === 'stale' || s.view.state === 'cancelled') this.sessions.delete(id)
-    if (this.sessions.size >= 32) throw new LocalLyricsError('BUDGET')
-    const c = await this.ports.capture.capture(request.scope); checkLyricsCapture(c)
+    if (this.sessions.size >= 32) {
+      const idle = [...this.sessions].find(([, entry]) => entry.batch && entry.view.state === 'ready' && !entry.joinFailed)
+      if (!idle) throw new LocalLyricsError('BUDGET')
+      this.sessions.delete(idle[0])
+    }
+    const c = prepared ?? await this.ports.capture.capture(request.scope); checkLyricsCapture(c)
     await this.ports.capture.assertCurrent(c)
     if (this.closed||this.retiredLibraries.has(request.scope.libraryId)) throw new LocalLyricsError('CLOSED')
     if (lyricsScopeKey(c.scope) !== lyricsScopeKey(request.scope)) throw new LocalLyricsError('STALE')
+    const targets = request.trackId === undefined ? c.tracks : c.tracks.filter(track => track.trackId === request.trackId)
+    if (request.trackId !== undefined && targets.length !== 1) throw new LocalLyricsError('NOT_FOUND')
     const pending = await this.ports.journal.pendingSaves(c.scope)
     for (const r of pending) assertLocalLyricsSaveRecord(r)
     const controller = new AbortController(), sessionId = randomUUID()
     const onAbort = (): void => controller.abort()
     parent?.addEventListener('abort', onAbort, { once: true }); if (parent?.aborted) controller.abort()
-    const view: LocalLyricsSession = { sessionId, scope: lyricsClone(c.scope), state: 'querying', candidates: [], pendingOperations: pending.filter(r => !r.discarded).map(r => ({ request: lyricsClone(r.intent.request), receipt: lyricsClone(r.receipt) })), tracks: c.tracks.map(t => ({ trackId: t.trackId, title: t.title, presence: lyricsPresence(t.lrc, t.embedded), match: t.wholeTrack ? 'whole-track' : lyricsPresence(t.lrc, t.embedded) === 'true' ? 'existing' : 'unknown', candidateIds: [], selectedCandidateId: null, sources: [] })) }
-    const entry: SessionEntry = { capture: c, view, candidates: new Map(), controller, work: Promise.resolve(), commandIds: new Set(),joinFailed:false }
+    const view: LocalLyricsSession = { sessionId, scope: lyricsClone(c.scope), state: 'querying', candidates: [], pendingOperations: pending.filter(r => !r.discarded && (request.trackId === undefined || r.intent.selected.every(item => item.track.trackId === request.trackId))).map(r => ({ request: lyricsClone(r.intent.request), receipt: lyricsClone(r.receipt) })), tracks: targets.map(t => ({ trackId: t.trackId, title: t.title, presence: lyricsPresence(t.lrc, t.embedded), match: t.wholeTrack ? 'whole-track' : lyricsPresence(t.lrc, t.embedded) === 'true' ? 'existing' : 'unknown', candidateIds: [], selectedCandidateId: null, sources: [] })) }
+    const entry: SessionEntry = { capture: c, view, candidates: new Map(), controller, work: Promise.resolve(), commandIds: new Set(),joinFailed:false, batch: prepared !== undefined, ...(request.trackId ? { trackId: request.trackId } : {}) }
     this.sessions.set(sessionId, entry)
     entry.work = this.runQuery(entry).finally(() => parent?.removeEventListener('abort', onAbort))
     void entry.work.catch(() => { /* 公开状态已闭集处理，不暴露Provider异常。 */ })
     return lyricsClone(view)
   }
+  private async inspectTracks(capture: LocalLyricsCapture, signal: AbortSignal, trackId?: string) {
+    if (!this.ports.capture.prepareQuery) return
+    const original = lyricsClone(capture.tracks), rows = await this.ports.capture.prepareQuery(capture, signal, trackId)
+    if (signal.aborted) throw new LocalLyricsError('CLOSED')
+    const byId = new Map(rows.map(row => [row.trackId, row]))
+    if (rows.length !== original.length || byId.size !== original.length || lyricsCanonical(original) !== lyricsCanonical(capture.tracks)
+      || original.some(track => byId.get(track.trackId)?.fileRevision !== track.fileRevision)
+      || rows.some(row => !['unknown','false','true'].includes(row.lrc) || !['unknown','false','true'].includes(row.embedded))) throw new LocalLyricsError('STALE')
+    capture.tracks = original.map(track => ({ ...track, lrc: byId.get(track.trackId)!.lrc, embedded: byId.get(track.trackId)!.embedded }))
+    checkLyricsCapture(capture); await this.ports.capture.assertCurrent(capture)
+    return rows
+  }
+  async prepareBatch(scope: LocalLyricsQueryRequest['scope'], signal: AbortSignal): Promise<LocalLyricsCapture> {
+    const capture = await this.ports.capture.capture(scope)
+    checkLyricsCapture(capture); await this.ports.capture.assertCurrent(capture)
+    await this.inspectTracks(capture, signal)
+    return capture
+  }
   private async runQuery(s: SessionEntry): Promise<void> {
     const provider = new LocalLyricsProviderSession(this.ports.providers, () => this.ports.lifecycle.now())
     try {
-      if(this.ports.capture.prepareQuery){
-        const original=lyricsClone(s.capture.tracks),rows=await this.ports.capture.prepareQuery(s.capture,s.controller.signal)
-        if(s.controller.signal.aborted){s.view.state='cancelled';return}
-        const byId=new Map(rows.map(row=>[row.trackId,row]))
-        if(rows.length!==original.length||byId.size!==original.length||lyricsCanonical(original)!==lyricsCanonical(s.capture.tracks)
-          ||original.some(track=>byId.get(track.trackId)?.fileRevision!==track.fileRevision)
-          ||rows.some(row=>!['unknown','false','true'].includes(row.lrc)||!['unknown','false','true'].includes(row.embedded)))throw new LocalLyricsError('STALE')
-        s.capture.tracks=original.map(track=>({...track,lrc:byId.get(track.trackId)!.lrc,embedded:byId.get(track.trackId)!.embedded}))
-        checkLyricsCapture(s.capture);await this.ports.capture.assertCurrent(s.capture)
-        s.view.tracks=s.view.tracks.map(track=>{const current=s.capture.tracks.find(value=>value.trackId===track.trackId)!,presence=lyricsPresence(current.lrc,current.embedded)
-          return {...track,presence,match:current.wholeTrack?'whole-track':presence==='true'?'existing':'unknown'}})
-      }
-      for (const [index, track] of s.capture.tracks.entries()) {
+      const checked = !s.batch ? await this.inspectTracks(s.capture, s.controller.signal, s.trackId) : undefined
+      const plain = new Set(checked?.filter(row => row.plainSidecar).map(row => row.trackId))
+      if (s.controller.signal.aborted) { s.view.state = 'cancelled'; return }
+      const observed = new Map(s.capture.tracks.map(track => [track.trackId, track]))
+      s.view.tracks = s.view.tracks.map(item => {
+        const track = observed.get(item.trackId)!, presence = lyricsPresence(track.lrc, track.embedded)
+        return { ...item, ...(plain.has(item.trackId) ? { plainSidecar: true } : {}), presence, match: track.wholeTrack ? 'whole-track' : presence === 'true' ? 'existing' : 'unknown' }
+      })
+      const byTrackId = new Map(s.capture.tracks.map(track => [track.trackId, track]))
+      for (const [index, target] of s.view.tracks.entries()) {
+        const track = byTrackId.get(target.trackId)!
         if (s.controller.signal.aborted) { s.view.state = 'cancelled'; return }
         if (track.wholeTrack || lyricsPresence(track.lrc, track.embedded) === 'true') continue
         if (!s.capture.online) continue
-        const r = await provider.track(track, s.controller.signal)
+        const r = await provider.track({ ...track, ...s.capture.queries?.get(track.trackId) }, s.controller.signal, s.batch ? this.pool : undefined)
         await this.ports.capture.assertCurrent(s.capture)
         if (s.controller.signal.aborted) { s.view.state = 'cancelled'; return }
         const candidates = r.candidates.sort((a, b) => b.view.score - a.view.score)
         for (const c of candidates) s.candidates.set(c.view.candidateId, c)
         const top = candidates[0]
-        const match = top ? top.view.score >= 95 && (candidates[1]?.view.score ?? -1) < top.view.score ? 'recommended' : 'review' : r.sources.every(p => p.state === 'ok') ? 'not-found' : r.sources.some(p => p.state === 'budget' || p.state === 'unavailable') ? 'unknown' : 'failed'
-        s.view.tracks = s.view.tracks.map((t, i) => i === index ? { ...t, candidateIds: candidates.map(c => c.view.candidateId), match, sources: r.sources } : t)
+        const match = top ? top.view.score >= 95 && candidates.every(candidate => candidate.view.score < top.view.score || candidate.body === top.body) ? 'recommended' : 'review' : r.sources.every(p => p.state === 'ok') ? 'not-found' : r.sources.some(p => p.state === 'budget' || p.state === 'unavailable') ? 'unknown' : 'failed'
+        s.view.tracks = s.view.tracks.map((t, i) => i === index ? { ...t, candidateIds: candidates.map(c => c.view.candidateId), match, selectedCandidateId: match === 'recommended' && top ? top.view.candidateId : null, sources: r.sources } : t)
       }
       await this.ports.capture.assertCurrent(s.capture)
       s.view.candidates = [...s.candidates.values()].map(c => c.view)

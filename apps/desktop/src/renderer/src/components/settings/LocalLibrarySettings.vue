@@ -184,6 +184,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
       <p v-if="readError" role="alert">{{readError}}</p>
       <p v-if="actionError" role="alert">{{actionError}}</p>
       <p v-if="props.workspace?.error.value" role="alert">{{props.workspace.error.value}}</p>
+      <p v-if="props.workspace?.snapshotProgress.value" role="status">{{ props.workspace.snapshotProgress.value }}</p>
       <p v-if="props.workspace?.notice.value" role="status">{{props.workspace.notice.value}}</p>
     </div>
 
@@ -232,7 +233,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
       <button v-if="props.workspace" type="button" class="quiet-button refresh-library" :disabled="busy||props.workspace.busy.value" @click="props.workspace.read()">刷新完整库状态</button>
     </section>
 
-    <section v-if="props.workspace" class="library-organize" aria-label="封面与音乐整理"><div><h4>整理音乐与补充封面</h4><p class="settings-note">缺少封面时，可手动选图或批量补图。扫描不会自动联网匹配。</p></div><button type="button" :disabled="!props.workspace.state.value?.libraries.length||props.workspace.addingLibrary.value||props.workspace.pending.value" @click="emit('organize')">打开整理与补图工作台</button></section>
+    <section v-if="props.workspace" class="library-organize" aria-label="封面与音乐整理"><div><h4>整理音乐与补充封面</h4><p class="settings-note">缺少封面时，可手动选图或批量补图。扫描不会自动联网匹配。</p></div><button type="button" :disabled="props.workspace.addingLibrary.value||props.workspace.pending.value" @click="emit('organize')">打开 CoverDrop 工作台</button></section>
 
     <section class="advanced-tools" aria-label="音乐库高级工具">
       <div class="advanced-heading"><h4>高级工具</h4><p class="settings-note">需要调整目录、恢复记录或找回文件时再展开。</p></div>

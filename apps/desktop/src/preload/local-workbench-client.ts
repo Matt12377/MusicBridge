@@ -45,7 +45,7 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   if (!value.candidates.every(candidate => dto.isLocalLyricsCandidateDetail({candidate,body:'核验候选'}))) return false
   const candidates = value.candidates as unknown as dto.LocalLyricsCandidate[]
   if (new Set(candidates.map(row => row.candidateId)).size !== candidates.length || !value.tracks.every(track => {
-    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources']) || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
+    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources'],['plainSidecar']) || track.plainSidecar !== undefined && typeof track.plainSidecar !== 'boolean' || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
       || !stateResult(track.presence,['unknown','false','true']) || !stateResult(track.match,['existing','whole-track','recommended','review','not-found','failed','unknown']) || !idsResult(track.candidateIds)
       || track.selectedCandidateId !== null && (!dto.isLocalLyricsId(track.selectedCandidateId) || !track.candidateIds.includes(track.selectedCandidateId)) || !arrayResult(track.sources,5)) return false
     return track.candidateIds.every(id => candidates.some(row => row.candidateId === id && row.trackId === track.trackId))
@@ -61,7 +61,8 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   return true
 }
 function lyricsJobResult(value: unknown, datasetId: string): value is dto.LocalLyricsJobSnapshot {
-  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry'])
+  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry','trackCounts'])
+    || value.trackCounts !== undefined && !dto.isLocalLyricsTrackCounts(value.trackCounts)
     || !dto.isLocalLyricsId(value.jobId) || !dto.isLocalLyricsLibraryRequest(value.library) || value.library.datasetId !== datasetId
     || !stateResult(value.state,['queued','running','stopped','complete','partial','unknown','failed'])
     || !['totalAlbums','processedAlbums','savedAlbums','sidecars','embedded','inspectionFailures','revision'].every(key=>naturalResult(value[key]))

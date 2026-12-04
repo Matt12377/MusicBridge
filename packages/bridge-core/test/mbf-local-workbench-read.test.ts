@@ -1077,13 +1077,17 @@ test('CD01捕获同域：结构化角色的名称增强与container仍沿原完�
 /** 只计真实SQLite执行；不替代结果、Source身份或原历史codec。 */
 function captureHistoryQueries(t:import('node:test').TestContext){
   const statements=new WeakMap<StatementSync,string>(),reads:{sql:string;bindings:unknown[]}[]=[]
-  const prepare=DatabaseSync.prototype.prepare,all=StatementSync.prototype.all
+  const prepare=DatabaseSync.prototype.prepare,all=StatementSync.prototype.all,get=StatementSync.prototype.get
   t.mock.method(DatabaseSync.prototype,'prepare',function(this:DatabaseSync,sql:string){const statement=prepare.call(this,sql);statements.set(statement,sql.replace(/\s+/gu,' ').trim());return statement})
+  t.mock.method(StatementSync.prototype,'get',function(this:StatementSync,...bindings:unknown[]){
+    const sql=statements.get(this);if(sql==='SELECT o.data FROM local_catalog_observations o WHERE o.track_id=? AND o.rowid=?')reads.push({sql,bindings})
+    return Reflect.apply(get,this,bindings)
+  })
   t.mock.method(StatementSync.prototype,'all',function(this:StatementSync,...bindings:unknown[]){
     const sql=statements.get(this);if(sql?.startsWith('SELECT o.data FROM local_catalog_observations o WHERE o.track_id=?'))reads.push({sql,bindings})
     return Reflect.apply(all,this,bindings)
   })
-  return {reads,clear(){reads.length=0},correlated(){return reads.filter(r=>r.sql.includes('EXISTS(SELECT 1 FROM local_catalog_ledger l')&&r.sql.includes('l.rowid<?'))},indexed(){return reads.filter(r=>r.sql.includes('o.rowid IN ('))}}
+  return {reads,clear(){reads.length=0},correlated(){return reads.filter(r=>r.sql.includes('EXISTS(SELECT 1 FROM local_catalog_ledger l')&&r.sql.includes('l.rowid<?'))},indexed(){return reads.filter(r=>r.sql.includes('o.rowid IN (')||r.sql.endsWith('AND o.rowid=?'))}}
 }
 function captureHistoryDropUpdate(db:DatabaseSync,name:'local_catalog_observations_no_update'|'local_catalog_ledger_no_update',change:()=>void){
   const sql=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name)?.sql;assert.equal(typeof sql,'string')

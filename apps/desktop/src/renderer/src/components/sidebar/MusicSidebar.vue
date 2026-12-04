@@ -103,7 +103,6 @@ onMounted(restoreSourceScroll)
         <SidebarNavRow source="roon-artists" label="艺术家" icon="people" :expanded="expanded" :selected="isSourceSelected('roon-artists')" @select="selectSource({ type: 'roon-artists' })" />
         <SidebarNavRow source="roon-genres" label="流派" icon="collection" :expanded="expanded" :selected="isSourceSelected('roon-genres')" @select="selectSource({ type: 'roon-genres' })" />
         <SidebarNavRow source="local-library" label="本地音乐" icon="collection" :expanded="expanded" :selected="isSourceSelected('local-library')" @select="selectSource({ type: 'local-library' })" />
-        <SidebarNavRow source="coverdrop" label="CoverDrop" icon="vinyl" :expanded="expanded" :selected="isSourceSelected('coverdrop')" @select="selectSource({ type: 'coverdrop' })" />
         <SidebarNavRow source="roon-favorites" label="收藏" icon="bookmark" :expanded="expanded" :selected="isSourceSelected('roon-favorites')" @select="selectSource({ type: 'roon-favorites' })" />
         <SidebarNavRow source="personal-playlists" label="个人歌单" icon="music-list" :expanded="expanded" :selected="isSourceSelected('personal-playlists')" @select="selectSource({ type: 'personal-playlists' })" />
         <button type="button" class="sidebar-nav-row sidebar-collection-toggle" :class="{ selected: isSourceSelected('collection') }" data-sidebar-source="collection"

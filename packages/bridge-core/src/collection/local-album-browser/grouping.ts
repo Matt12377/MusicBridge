@@ -199,6 +199,7 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
     const audioFormats = mergeLocalAlbumAudioFormats(ordered.map(member => classifyLocalAlbumTrackFormats(member.fact.relative, member.fact.rawMetadata.album, rawVersion(member.fact))))
     const summary: dto.LocalAlbumSummary = { id: value.id, kind: value.edition ? 'edition' : 'source-directory', rootId: value.rootId, editionId: value.edition?.id ?? null, title: safeLabel(title, '来源目录'),
       artists, year: years.length === 1 ? years[0]! : null, versionLabel, sourceLabel: safeLabel(roots.get(value.rootId)!.label, '本地来源'),
+      lyricsStats: {missing:0,unchecked:members.length,online:roots.get(value.rootId)!.availability==='ONLINE',checkedAt:null},
       trackCount: members.length, representativeTrackId: members[0]?.fact.summary.track.id ?? null, revision, artworkAvailable: hasArtwork, artworkState,
       ...(audioFormats.length ? { audioFormats } : {}), statuses: groupStatuses }
     if (!dto.isLocalAlbumSummary(summary)) return invalid()

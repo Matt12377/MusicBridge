@@ -231,7 +231,7 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
     log(job, start, "container-check", "正在检查媒体容器");
     let container = formats::inspect(reader, job.dsd_metadata_enabled, job.cue_input_metadata_enabled, artwork)?;
     let mut tags = Tags::default(); let mut technical = container.facts.clone();
-    if container.name == "TAK" || container.name == "TTA" {
+    if matches!(container.name, "TAK" | "TTA" | "ASF") {
         if artwork { return Err(Failure("UNSUPPORTED")); }
     } else if container.file_type.is_none() {
         log(job, start, "parse", "正在解析媒体标签");
@@ -293,10 +293,10 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
     }
     let evidence: Vec<Value> = tags.pictures.into_iter().map(|picture| json!({"mime":picture.mime,"bytes":picture.bytes.len(),
         "sha256":format!("{:x}", Sha256::digest(&picture.bytes)),"evidence":"encoded-bytes-magic-and-digest"})).collect();
-    if container.name != "TAK" && container.name != "TTA" {
+    if !matches!(container.name, "TAK" | "TTA" | "ASF") {
         tags.fields.entry("artists".to_owned()).or_insert_with(|| Value::Array(Vec::new()));
         tags.fields.entry("albumArtists".to_owned()).or_insert_with(|| Value::Array(Vec::new()));
     }
-    Ok(json!({"status":"ok","parserVersion":if container.name == "TAK" || container.name == "TTA" {CUE_PARSER_VERSION} else {PARSER_VERSION},
+    Ok(json!({"status":"ok","parserVersion":if matches!(container.name, "TAK" | "TTA" | "ASF") {CUE_PARSER_VERSION} else {PARSER_VERSION},
         "fields":tags.fields,"technical":technical.ok_or(Failure("PARSE_FAILED"))?,"coverEvidence":evidence,"readEvidence":reader.evidence()}))
 }

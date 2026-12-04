@@ -180,7 +180,7 @@ import {
 } from '@music-bridge/contracts'
 import { pickCollectionPhoto, CollectionPhotoImportError } from './collection-photos'
 import { appendFileSync, chmodSync } from 'node:fs'
-import { mkdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -1466,7 +1466,15 @@ function createCurrentLocalWorkbenchResources(author: LocalWorkbenchRootMainAuth
     async openExternal(url, context) { await assertCurrent(); if (!checkedWeb(url) || context.signal.aborted) throw new Error('整理网页来源或原请求无效。'); await shell.openExternal(url.href); await assertCurrent(); if(context.signal.aborted)throw new Error('原外部打开结果已撤销。') },
   })
   webCreated=true
-  const service = createLocalWorkbenchService({ directoryAuthorization:directoryBridge, owner: createLocalWorkbenchTransportOwner(author), names, artwork, navigation, nativeChooser,
+  const service = createLocalWorkbenchService({ directoryAuthorization:directoryBridge, owner: createLocalWorkbenchTransportOwner(author, async (file, context) => {
+      await assertCurrent()
+      const stat = await lstat(file.filePath,{bigint:true})
+      if (context.signal.aborted || !stat.isFile() || String(stat.dev) !== file.device || String(stat.ino) !== file.inode
+        || await realpath(file.filePath) !== file.filePath) throw new Error('专辑的原文件已移动，请刷新后重试。')
+      await assertCurrent()
+      if (context.signal.aborted) throw new Error('原专辑已关闭。')
+      shell.showItemInFolder(file.filePath)
+    }), names, artwork, navigation, nativeChooser,
     artworkSources: { aggregate: { kind: 'provider', source: 'douban-itunes' }, douban: { kind: 'provider', source: 'douban' }, itunes: { kind: 'provider', source: 'itunes' },
       'google-web': { kind: 'web', source: 'google-images' }, 'bing-web': { kind: 'web', source: 'bing-images' }, 'douban-web': { kind: 'web', source: 'douban-web' } }, decode: bytes => nativeImage.createFromBuffer(bytes) })
   resourcesCreated=true

@@ -1,3 +1,4 @@
+import { parseLocalPlaybackLrc } from '../../library/local-timed-lyrics.js'
 import { isLocalLyricsCommandPayload, isLocalLyricsSafeText, isLocalLyricsScope, LOCAL_LYRICS_LIMITS, LOCAL_LYRICS_SOURCES } from '@music-bridge/contracts'
 import type { LocalLyricsSaveRequest, LocalLyricsReceiptRequest, LocalLyricsSaveReceipt, LocalLyricsWriteState } from '@music-bridge/contracts'
 import { LocalLyricsError, lyricsClone, lyricsDigest, lyricsCanonical } from './types.js'
@@ -51,7 +52,7 @@ export class LocalLyricsSaveCoordinator {
       if (r.intent.scope.datasetId !== capture.scope.datasetId || r.intent.scope.libraryId !== capture.scope.libraryId || r.intent.scope.albumId !== capture.scope.albumId) throw new LocalLyricsError('CONFLICT')
       if (!r.discarded && r.intent.request.commandId !== request.commandId && (r.receipt.state !== 'complete' || !r.physicalClosed || r.receipt.snapshot === 'failed' || r.receipt.snapshot === 'pending')) throw new LocalLyricsError('IN_FLIGHT')
     }
-    if (!selected.length) throw new LocalLyricsError('INVALID')
+    if (!selected.length || selected.some(item => parseLocalPlaybackLrc(Buffer.from(item.body, 'utf8')).status !== 'ready')) throw new LocalLyricsError('INVALID')
     if (request.embed && selected.some(s => s.track.format !== 'wav' && s.track.format !== 'flac')) throw new LocalLyricsError('INVALID')
     const draft = { request: lyricsClone(request), scope: lyricsClone(capture.scope), captureFingerprint: capture.fingerprint, selected: lyricsClone(selected) }
     const record: LocalLyricsSaveRecord = {

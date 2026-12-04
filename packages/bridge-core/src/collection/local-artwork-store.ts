@@ -220,7 +220,7 @@ export function applyLocalWorkbenchArtworkInTransaction(db:DatabaseSync,input:{c
   if(frozen.origin==='provider'&&!dto.isLocalArtworkRemoteSource(input.remoteSource)||frozen.origin!=='provider'&&input.remoteSource!==undefined)return failure()
   const remote=input.remoteSource,sourceIdentity=hash(JSON.stringify([frozen.sourceIdentity??null,frozen.candidateId,frozen.image.original.sha256]))
   const chosen:dto.LocalArtworkCandidate={id:randomUUID(),editionId:input.editionId,origin:frozen.origin,sourceIdentity,sourceLabel:frozen.sourceLabel,
-    provider:frozen.origin==='provider'?dto.isCommonsArtworkSource(remote)?'commons-cc0-v1':'cover-art-archive-v1':'local-readonly-v1',
+    provider:frozen.origin==='provider'?dto.isWorkbenchArtworkSource(remote)?remote.provider:dto.isCommonsArtworkSource(remote)?'commons-cc0-v1':'cover-art-archive-v1':'local-readonly-v1',
     license:frozen.origin==='provider'?dto.isCommonsArtworkSource(remote)?'CC0-1.0':'rights-unverified':'user-supplied',expiresAt:new Date(Date.now()+10*60_000).toISOString(),...structuredClone(frozen.image),...(remote?{remoteSource:structuredClone(remote)}:{})}
   candidate(JSON.stringify(chosen));db.prepare('INSERT INTO local_artwork_candidates VALUES(?,?,?,?,?)').run(chosen.id,chosen.editionId,chosen.display.bytes,JSON.stringify(chosen),chosen.expiresAt)
   const row=db.prepare('SELECT data FROM local_artwork_selections WHERE edition_id=?').get(input.editionId),old=row?selection(row.data):null

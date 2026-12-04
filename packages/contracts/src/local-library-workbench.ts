@@ -62,6 +62,8 @@ export interface LocalWorkbenchArtworkCandidate {
   origin: 'local-independent' | 'embedded' | 'manual' | 'provider'
   sourceLabel: string
   previewUrl: string | null
+  /** 规范全尺寸图片内容摘要，用于重开批次后核对同一选择。 */
+  contentSha256?: string
   width: number
   height: number
   licenseLabel: string
@@ -187,13 +189,14 @@ export interface LocalWorkbenchReadRequest { albums: readonly LocalWorkbenchAlbu
 export interface LocalWorkbenchArtworkRequest { datasetId: string; capture: LocalWorkbenchCapture }
 export type LocalWorkbenchWebAction = 'navigate' | 'refresh' | 'external'
 export interface LocalWorkbenchWebActions { navigate: LocalWorkbenchAvailability; refresh: LocalWorkbenchAvailability; external: LocalWorkbenchAvailability }
-export interface LocalWorkbenchArtworkSearchRequest extends LocalWorkbenchArtworkRequest { query: string; sourceId: string; country?: string; webAction?: LocalWorkbenchWebAction }
+export interface LocalWorkbenchArtworkSearchRequest extends LocalWorkbenchArtworkRequest { query: string; sourceId: string; country?: string; webAction?: LocalWorkbenchWebAction; deferPreviews?: true; previewId?: string }
 export interface LocalWorkbenchArtworkSourceOutcome {
   source: 'douban' | 'itunes' | 'web'; country: string | null
   status: 'ready' | 'failed' | 'opened'; candidateCount: number; previewFailureCount: number
   truncated: boolean; message: string | null
 }
 export interface LocalWorkbenchArtworkSearchReply {
+  pendingPreviews?: readonly {id:string;label:string;source:'itunes'|'douban'}[]
   candidates: readonly LocalWorkbenchArtworkCandidate[]
   sources: readonly LocalWorkbenchArtworkSourceOutcome[]
 }
@@ -208,7 +211,7 @@ export interface LocalWorkbenchAiPreviewRequest {
   selections: readonly { albumId: string; candidateId: string }[]
 }
 export interface LocalWorkbenchCancelRequest { original: LocalWorkbenchApplyRequest; cancelCommandId: string }
-export interface LocalWorkbenchExistingRequest { action: LocalWorkbenchExistingAction; albums: readonly LocalWorkbenchAlbumRef[] }
+export interface LocalWorkbenchExistingRequest { action: LocalWorkbenchExistingAction; albums: readonly LocalWorkbenchAlbumRef[]; finderCapture?: LocalWorkbenchArtworkRequest }
 export type LocalWorkbenchExistingReply = { opened: true } | { opened: false; reason: string }
 export interface LocalWorkbenchCapabilitiesReply {
   capabilities: Partial<Record<LocalWorkbenchCapability, LocalWorkbenchAvailability>>
@@ -340,7 +343,8 @@ export function isLocalWorkbenchPreviewImage(value: unknown): value is string | 
   return value === null || typeof value === 'string' && value.length <= 1_500_000 && /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/u.test(value)
 }
 export function isLocalWorkbenchArtworkCandidate(value: unknown, albumId?: string): value is LocalWorkbenchArtworkCandidate {
-  return closed(value, ['candidateId', 'albumId', 'label', 'origin', 'sourceLabel', 'previewUrl', 'width', 'height', 'licenseLabel'], ['reason'])
+  return closed(value, ['candidateId', 'albumId', 'label', 'origin', 'sourceLabel', 'previewUrl', 'width', 'height', 'licenseLabel'], ['reason', 'contentSha256'])
+    && (!Object.hasOwn(value, 'contentSha256') || typeof value.contentSha256 === 'string' && /^[a-f0-9]{64}$/u.test(value.contentSha256))
     && isLocalWorkbenchIdentity(value.candidateId) && isLocalWorkbenchIdentity(value.albumId) && (albumId === undefined || value.albumId === albumId)
     && isLocalWorkbenchText(value.label) && ['local-independent', 'embedded', 'manual', 'provider'].includes(String(value.origin))
     && isLocalWorkbenchText(value.sourceLabel) && isLocalWorkbenchText(value.licenseLabel) && isLocalWorkbenchPreviewImage(value.previewUrl)
@@ -498,7 +502,9 @@ export function isLocalWorkbenchCommandPayload<K extends LocalWorkbenchCommand>(
     case 'localWorkbench.capabilities': case 'localWorkbench.cue.target': return closed(value, [])
     case 'localWorkbench.read': return isLocalWorkbenchReadRequest(value)
     case 'localWorkbench.artwork.local': case 'localWorkbench.artwork.file': return artworkRequest(value)
-    case 'localWorkbench.artwork.search': return closed(value, ['datasetId', 'capture', 'query', 'sourceId'], ['country', 'webAction'])
+    case 'localWorkbench.artwork.search': return closed(value, ['datasetId', 'capture', 'query', 'sourceId'], ['country', 'webAction','deferPreviews','previewId'])
+      && (!Object.hasOwn(value,'deferPreviews') || value.deferPreviews === true && !Object.hasOwn(value,'previewId') && !Object.hasOwn(value,'webAction'))
+      && (!Object.hasOwn(value,'previewId') || isLocalWorkbenchIdentity(value.previewId) && !Object.hasOwn(value,'webAction'))
       && isLocalWorkbenchIdentity(value.datasetId) && isLocalWorkbenchCapture(value.capture)
       && isLocalWorkbenchText(value.query, false, 256) && value.query.trim().length > 0 && isLocalWorkbenchIdentity(value.sourceId)
       && (!Object.hasOwn(value, 'country') || typeof value.country === 'string' && /^[A-Z]{2}$/u.test(value.country))
@@ -517,7 +523,9 @@ export function isLocalWorkbenchCommandPayload<K extends LocalWorkbenchCommand>(
     case 'localWorkbench.cue.preview': return isLocalCueSplitInput(value)
     case 'localWorkbench.plan.apply': case 'localWorkbench.plan.receipt': return isLocalWorkbenchApplyRequest(value)
     case 'localWorkbench.plan.cancel': return closed(value, ['original', 'cancelCommandId']) && isLocalWorkbenchApplyRequest(value.original) && isLocalWorkbenchIdentity(value.cancelCommandId) && value.cancelCommandId !== value.original.commandId
-    case 'localWorkbench.existing.open': return closed(value, ['action', 'albums']) && (LOCAL_WORKBENCH_EXISTING_ACTIONS as readonly unknown[]).includes(value.action) && isLocalWorkbenchReadRequest({ albums: value.albums })
+    case 'localWorkbench.existing.open': return closed(value, ['action', 'albums'], ['finderCapture'])
+      && (value.finderCapture === undefined || value.action === 'finder' && artworkRequest(value.finderCapture) && Array.isArray(value.albums)
+        && value.albums.length === 1 && value.albums[0]?.albumId === value.finderCapture.capture.albumId) && (LOCAL_WORKBENCH_EXISTING_ACTIONS as readonly unknown[]).includes(value.action) && isLocalWorkbenchReadRequest({ albums: value.albums })
   }
   return false
 }
@@ -562,7 +570,10 @@ export function isLocalWorkbenchReadResult<K extends LocalWorkbenchReadCommand>(
 }
 
 export function isLocalWorkbenchArtworkSearchReply(value: unknown, albumId?: string): value is LocalWorkbenchArtworkSearchReply {
-  return closed(value, ['candidates', 'sources']) && dense(value.candidates, 100)
+  return closed(value, ['candidates', 'sources'],['pendingPreviews']) && dense(value.candidates, 100)
+    && (value.pendingPreviews === undefined || dense(value.pendingPreviews,100) && value.pendingPreviews.every(item => closed(item,['id','label','source'])
+      && isLocalWorkbenchIdentity(item.id) && isLocalWorkbenchText(item.label) && ['itunes','douban'].includes(String(item.source)))
+      && new Set(value.pendingPreviews.map(item => (item as {id:string}).id)).size === value.pendingPreviews.length)
     && value.candidates.every(item => isLocalWorkbenchArtworkCandidate(item, albumId))
     && new Set(value.candidates.map(item => item.candidateId)).size === value.candidates.length
     && dense(value.sources, 2) && value.sources.length > 0

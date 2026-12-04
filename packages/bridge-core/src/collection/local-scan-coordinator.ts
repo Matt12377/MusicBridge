@@ -28,7 +28,7 @@ const CUE_PARSER='cue-text-75fps/mbrs003-v1';
 const PARSER = RUST_MEDIA_METADATA_PARSER_VERSION;
 const DISCOVERY_TARGET_BYTES = 1024 * 1024, SCAN_FLUSH_MS = 250, SCAN_FLUSH_ITEMS = 16;
 const DISCOVERY_DIRECTORY_HANDLES = 8;
-const cueAudio = /\.(ogg|oga|opus|wv|ape|tta|mpc|mpp|mp\+|tak)$/iu;
+const cueAudio = /\.(ogg|oga|opus|wv|ape|tta|mpc|mpp|mp\+|tak|asf|wma)$/iu;
 const audio = /\.(flac|mp3|m4a|mp4|aac|wav|wave|aif|aiff)$/iu;
 const dsdAudio = /\.(dsf|dff)$/iu;
 class ScanYield extends Error { constructor(readonly reason: 'media-busy'|'admission-closed'|'deferred'|'control') { super(reason); } }
@@ -328,11 +328,11 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
   function metadataFitsJob(job: ScanJobRecord, result: Extract<MetadataReadResult, { status: 'ok' }>): boolean {
     if (!cueInputJob(job)) return (result.parserVersion === METADATA_PARSER_VERSION || result.parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION)
       && ['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF'].includes(result.technical.container);
-    return ['TTA','TAK'].includes(result.technical.container) ? result.parserVersion === CUE_HEADER_METADATA_PARSER_VERSION
+    return ['TTA','TAK','ASF'].includes(result.technical.container) ? result.parserVersion === CUE_HEADER_METADATA_PARSER_VERSION
       : result.parserVersion === METADATA_PARSER_VERSION || result.parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION;
   }
   function itemParser(job: ScanJobRecord, relative: string, container?: string): string {
-    return cueInputJob(job) && (container === undefined ? /\.(tta|tak)$/iu.test(relative) : ['TTA','TAK'].includes(container))
+    return cueInputJob(job) && (container === undefined ? /\.(tta|tak|asf|wma)$/iu.test(relative) : ['TTA','TAK','ASF'].includes(container))
       ? CUE_HEADER_METADATA_PARSER_VERSION : RUST_MEDIA_METADATA_PARSER_VERSION;
   }
   function rememberEmbeddedDirectory(jobId:string,directory:string):void {

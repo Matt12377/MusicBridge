@@ -5,6 +5,8 @@ import { calculateVirtualWindow } from '../../../composables/virtualWindow.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
+  repairAvailable?: boolean
+  lyricsPresence?: ReadonlyMap<string, 'true' | 'false' | 'unknown'>
   playableTrackIds: ReadonlySet<string>
   busy?: boolean
   initialLoading?: boolean
@@ -19,6 +21,7 @@ const emit = defineEmits<{
   'play-next': [track: TrackSummary]
   'open-track': [track: TrackSummary]
   'load-more': []
+  'repair-lyrics': [trackId: string]
 }>()
 // 本地专辑专用实高；不改变公共TrackTable的84px虚拟滚动合同。
 const ROW_HEIGHT = 54
@@ -53,6 +56,11 @@ function request(action:'play'|'queue'|'play-next'|'open-track',track:TrackSumma
   else if (action === 'queue') emit('queue',track)
   else if (action === 'play-next') emit('play-next',track)
   else emit('open-track',track)
+}
+function repairLyrics(track: TrackSummary): void {
+  if (!props.repairAvailable || !props.playableTrackIds.has(track.id)) return
+  closeMenu()
+  emit('repair-lyrics', track.id)
 }
 function positionMenu(track:TrackSummary,trigger:HTMLElement,x:number,y:number): void {
   contextTrigger=trigger;contextTrackId.value=track.id
@@ -128,7 +136,8 @@ onUnmounted(()=>{
       <div v-if="isVirtualized" aria-hidden="true" :style="{ height: `${virtualWindow.topSpacer}px` }"></div>
       <div v-for="entry in rows" :key="entry.track.id" class="local-album-track-row" :class="{ 'is-playable': canRequest(entry.track) }" role="row" :aria-rowindex="entry.index + 2" :tabindex="props.busy ? -1 : 0" :aria-disabled="props.busy ? 'true' : undefined" @dblclick="request('play', entry.track)" @keydown="rowKey($event, entry.track)" @contextmenu="openMenu($event, entry.track)">
         <span class="local-album-track-number" role="cell" :title="entry.track.version"><span>{{ entry.index + 1 }}</span><button type="button" class="local-album-track-play" :disabled="!canRequest(entry.track)" :aria-label="`播放 ${entry.track.title}`" @click.stop="request('play', entry.track)" @dblclick.stop><i class="bi bi-play-fill" aria-hidden="true"></i></button></span>
-        <span class="local-album-track-title" role="cell" :title="[entry.track.title,entry.track.version].filter(Boolean).join(' · ')">{{ entry.track.title }}</span>
+        <span class="local-album-track-title" role="cell" :title="[entry.track.title,entry.track.version].filter(Boolean).join(' · ')"><span>{{ entry.track.title }}</span>
+          <button v-if="props.repairAvailable && props.playableTrackIds.has(entry.track.id) && props.lyricsPresence?.get(entry.track.id) !== 'true'" type="button" class="track-lyrics-action" :aria-label="`给 ${entry.track.title} ${props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词'}`" @dblclick.stop @click.stop="repairLyrics(entry.track)">{{ props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词' }}</button></span>
         <span class="local-album-track-duration" role="cell">{{ duration(entry.track.durationMs) }}</span>
         <span class="local-album-track-controls" role="cell"><button type="button" class="row-action row-action-more local-album-track-more" :aria-label="`打开 ${entry.track.title} 的更多操作`" aria-haspopup="menu" :aria-expanded="contextTrackId === entry.track.id" @click.stop="openMenu($event, entry.track)" @dblclick.stop><i class="bi bi-three-dots" aria-hidden="true"></i></button></span>
       </div>
@@ -146,6 +155,7 @@ onUnmounted(()=>{
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play', contextTrack)"><i class="bi bi-play-fill" aria-hidden="true"></i> 播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play-next', contextTrack)"><i class="bi bi-skip-end" aria-hidden="true"></i> 下一首播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
+        <button v-if="props.repairAvailable && props.playableTrackIds.has(contextTrack.id)" type="button" role="menuitem" @click="repairLyrics(contextTrack)">查找这首歌的歌词</button>
         <button type="button" class="local-album-track-detail" role="menuitem" :aria-label="`查看 ${contextTrack.title} 的版本与文件详情`" @click="request('open-track', contextTrack)"><i class="bi bi-info-circle" aria-hidden="true"></i> 版本与文件详情</button>
       </div>
     </Teleport>
@@ -163,6 +173,7 @@ onUnmounted(()=>{
 .local-album-track-row.is-playable:is(:hover,:focus-visible) .local-album-track-number > span { display: none; }
 .local-album-track-row.is-playable:is(:hover,:focus-within) .local-album-track-play { opacity: 1; }
 .local-album-track-play:focus-visible { outline: 2px solid var(--mb-accent); border-radius: 6px; }
+.track-lyrics-action { margin-inline-start: 8px; color: var(--mb-accent); background: transparent; border: 0; padding: 4px 6px; border-radius: 4px; font-size: 12px; cursor: pointer; }
 .local-album-track-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; line-height: 20px; }
 .local-album-track-duration { color: var(--mb-text-secondary); text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
 .local-album-track-controls { display: flex; justify-content: center; }

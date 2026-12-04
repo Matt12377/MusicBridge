@@ -16,6 +16,7 @@ import { createSettingsNavigation, type SettingsCategory } from '../../composabl
 import { zoneLifecycleLabel, type ZoneLifecycleStatus } from '../../zone-lifecycle.js'
 
 const props = defineProps<{
+  studioOpen?: boolean
   workbenchLibrary?: LocalWorkbenchLibrary
   localRelocationSession?: ReturnType<typeof useLocalRelocationPlans>
   servicesState?: 'starting' | 'ready' | 'unavailable'
@@ -38,6 +39,7 @@ const emit = defineEmits<{
   updated: []
   'scan-observed': []
   'organize-library': []
+  'close-studio': []
   'begin-login': []
   'cancel-login': []
   logout: []
@@ -65,6 +67,7 @@ const {
   visibleCategories,
 } = createSettingsNavigation(settingsBuildMode)
 
+watch(() => props.studioOpen, open => { if (open) selectCategory('library') }, { immediate: true })
 // 仅保留当前已准入页的表单；断连后切到另一页不能借用旧页资格挂载新查询者。
 const admittedServiceCategory = ref<SettingsCategory | null>(null)
 watch([servicesReady, activeCategory], ([ready, category]) => {
@@ -179,7 +182,11 @@ onMounted(() => {
 <template>
   <section class="view view-settings settings-view settings-redesign" aria-labelledby="settings-heading">
     <header class="settings-page-heading"><div><p class="section-kicker">Mousa</p><h2 id="settings-heading">设置</h2></div><span class="settings-version" v-if="props.appInfo">{{ props.appInfo.version }}<span v-if="settingsBuildMode === 'development'"> · 开发版</span></span></header>
-    <div class="settings-shell">
+    <div v-if="props.studioOpen" id="settings-pane-library" class="settings-studio" aria-label="音乐库的 CoverDrop 工作台">
+      <button type="button" class="back-link" @click="emit('close-studio')">‹ 返回音乐库设置</button>
+      <slot name="coverdrop" />
+    </div>
+    <div v-else class="settings-shell">
       <aside class="settings-navigation">
         <nav class="settings-category-tabs" role="tablist" aria-label="设置分类" aria-orientation="vertical" @keydown="onKeydown">
           <button v-for="category in visibleCategories" :id="'settings-tab-' + category" :key="category" type="button" role="tab"
@@ -285,5 +292,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.settings-studio { display: grid; grid-template-rows: auto minmax(360px, 1fr); min-width: 0; min-height: min(650px, 74vh); gap: 10px; }
+.settings-studio > .back-link { justify-self: start; }
 .settings-service-controls { display: grid; gap: inherit; min-width: 0; margin: 0; padding: 0; border: 0; }
 </style>

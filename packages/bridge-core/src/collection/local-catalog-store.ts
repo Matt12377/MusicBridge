@@ -2513,8 +2513,8 @@ export function createLocalCatalogStore(access: Access) {
         appendWorkbenchRows(db,a,events.map(localLyricsJournalLedgerRow),'local-lyrics:cas')
       }catch(error){rollbackLocalFacts(db,error,access.onLocalFactsFatal)}})
     },
-    privateLyricsTrackFacts(datasetId:string,trackId:string,rootId:string,fileRevision:string):{lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence}{
-      assertWorkbenchDataset(datasetId);return access.read(db=>{const audited=workbenchProjectionFor(db),fact=audited.lyrics.get(datasetId)?.inventory.get(trackId);return fact&&fact.rootId===rootId&&fact.fileRevision===fileRevision?{lrc:fact.lrc,embedded:fact.embedded}:{lrc:'unknown',embedded:'unknown'}})
+    privateLyricsTrackFacts(datasetId:string,trackId:string,rootId:string,fileRevision:string):{lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence;checkedAt?:string;plainSidecar?:boolean}{
+      assertWorkbenchDataset(datasetId);return access.read(db=>{const audited=workbenchProjectionFor(db),fact=audited.lyrics.get(datasetId)?.inventory.get(trackId);return fact&&fact.rootId===rootId&&fact.fileRevision===fileRevision?{lrc:fact.lrc,embedded:fact.embedded,...(fact.checkedAt?{checkedAt:fact.checkedAt}:{}),...(fact.plainSidecar?{plainSidecar:true}:{})}:{lrc:'unknown',embedded:'unknown'}})
     },
     privateLyricsInventoryRevision(datasetId:string):string{assertWorkbenchDataset(datasetId);return access.read(db=>String(workbenchProjectionFor(db).lyrics.get(datasetId)?.highWater??0))},
     /** 仅独立只读索引作业使用已审计账本；不绑定或伪造 Domain 身份，不授予 Source/写权限。 */
@@ -2552,6 +2552,18 @@ export function createLocalCatalogStore(access: Access) {
       })
     },
     privateWithLyricsInventoryRead: withLyricsInventoryRead,
+    privateLyricsInventoryDetails(datasetId:string,trackId:string,rootId:string,fileRevision:string) {
+      const current = lyricsInventoryReadScope
+      if (!current?.assertActive) assertWorkbenchDataset(datasetId)
+      return access.read(db => {
+        if (current) checkLyricsInventoryRead(current,db,datasetId)
+        const audit = workbenchAudits.get(db); if (!audit) return corrupt()
+        const fact = audit.lyrics.get(datasetId)?.inventory.get(trackId)
+        return fact && fact.rootId === rootId && fact.fileRevision === fileRevision
+          ? { presence: fact.presence, ...(fact.checkedAt ? {checkedAt:fact.checkedAt} : {}), ...(fact.plainSidecar ? {plainSidecar:true} : {}) }
+          : { presence:'unknown' as const }
+      })
+    },
     privateLyricsInventoryRead(datasetId:string,trackId:string,rootId:string,fileRevision:string):dto.LocalLyricsPresence{
       // 只有原同步scope的稳定撤销作者才省去逐曲FS；scope外、无SAB及显式事务沿原完整guard。
       const current = lyricsInventoryReadScope

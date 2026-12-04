@@ -7,6 +7,8 @@ import type { TestContext } from 'node:test'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as publicContracts from '@music-bridge/contracts'
+import * as artworkBatch from '../../src/renderer/src/composables/application/local-library-workbench/artwork-batch.js'
+import * as localSourceWrites from '../../src/renderer/src/composables/application/useLocalSourceWrites.js'
 import * as workbenchController from '../../src/renderer/src/composables/application/local-library-workbench/controller.js'
 import * as localAlbumPresentation from '../../src/renderer/src/components/library/local-browser/presentation.js'
 import * as localRelocationPlans from '../../src/renderer/src/composables/application/useLocalRelocationPlans.js'
@@ -111,6 +113,8 @@ export async function mountVueSfc(t: TestContext, file: string, initial: Record<
         const source = path.resolve(path.dirname(sourceFile), name.slice(0, -3) + '.ts')
         // 使用真实ESM模块实例；SFC的CJS宿主不能递归require仅提供ESM入口的合同。
         const hostDirectory = path.dirname(fileURLToPath(import.meta.url))
+        if (source === path.resolve(hostDirectory,'../../src/renderer/src/composables/application/local-library-workbench/artwork-batch.ts')) return artworkBatch
+        if (source === path.resolve(hostDirectory,'../../src/renderer/src/composables/application/useLocalSourceWrites.ts')) return localSourceWrites
         if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/local-library-workbench/controller.ts')) return workbenchController
         if (source === path.resolve(hostDirectory, '../../src/renderer/src/components/library/local-browser/presentation.ts')) return localAlbumPresentation
         if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/useLocalRelocationPlans.ts')) return localRelocationPlans

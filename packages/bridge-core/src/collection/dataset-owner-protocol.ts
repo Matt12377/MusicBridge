@@ -925,7 +925,7 @@ export const DATASET_WORKBENCH_OWNER_COMMANDS = [
   'read.prepareNamePreview','read.prepareArtworkPreview','read.cancelNamePreparation',
   'registry.issuePlan','registry.apply','registry.readOriginalReceipt','registry.cancel',
   'registry.getPlan','registry.readArtworkCapture','registry.operations',
-  'capabilities.read','artwork.readLocal','cue.preparePreview','existing.open','lifecycle.mainReady',
+  'capabilities.read','artwork.readLocal','finder.locate','cue.preparePreview','existing.open','lifecycle.mainReady',
 ] as const
 export type DatasetWorkbenchOwnerCommand = typeof DATASET_WORKBENCH_OWNER_COMMANDS[number]
 export interface DatasetWorkbenchOwnerPayloads {
@@ -947,6 +947,7 @@ export interface DatasetWorkbenchOwnerPayloads {
   'registry.readArtworkCapture': {datasetId:string;planId:string;candidateId:string}
   'registry.operations': Record<string,never>
   'capabilities.read': Record<string,never>
+  'finder.locate': dto.LocalWorkbenchArtworkRequest
   'artwork.readLocal': dto.LocalWorkbenchArtworkRequest
   /** target仅原Main许可的公开描述/修订，Domain仍须持有实际Native作者回调。 */
   'cue.preparePreview': {request:dto.LocalCueSplitInput;target:{target:dto.LocalCueOutputTarget;revision:string}}
@@ -971,6 +972,7 @@ export interface DatasetWorkbenchOwnerResults {
   'capabilities.read': dto.LocalWorkbenchCapabilitiesReply
   'artwork.readLocal': dto.LocalArtworkSourceCopies
   'cue.preparePreview': {draft:Extract<LocalWorkbenchPlanDraft,{kind:'cue'}>;capture:LocalWorkbenchPlanCapture}
+  'finder.locate': {filePath:string;device:string;inode:string}
   'existing.open': dto.LocalWorkbenchExistingReply
 }
 export type DatasetWorkbenchOwnerRequest = {[C in DatasetWorkbenchOwnerCommand]:{command:C;payload:DatasetWorkbenchOwnerPayloads[C]}}[DatasetWorkbenchOwnerCommand]
@@ -1035,7 +1037,7 @@ export function isDatasetWorkbenchOwnerRequest(value:unknown):value is DatasetWo
   const p=value.payload
   switch(value.command){
     case 'read.albums':return dto.isLocalWorkbenchReadRequest(p)
-    case 'read.resolveCapture':case 'artwork.readLocal':return dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.local',p)
+    case 'finder.locate':case 'read.resolveCapture':case 'artwork.readLocal':return dto.isLocalWorkbenchCommandPayload('localWorkbench.artwork.local',p)
     case 'read.prepareNameSuggestion':return dto.isLocalWorkbenchCommandPayload('localWorkbench.ai.suggest',p)
     case 'read.completeNameSuggestion':return ownResult(p,['preparationId','response'])&&dto.isLocalWorkbenchIdentity(p.preparationId)
       &&ownResult(p.response,['backend','content'])&&['ollama','vllm','cloud'].includes(String(p.response.backend))
@@ -1063,6 +1065,9 @@ export function isDatasetWorkbenchOwnerResult<C extends DatasetWorkbenchOwnerCom
   const p:unknown=payload
   switch(command){
     case 'read.albums':return dto.isLocalWorkbenchReadback(value,payload as dto.LocalWorkbenchReadRequest)&&value.datasetId===datasetId
+    case 'finder.locate':return ownResult(value,['filePath','device','inode']) && typeof value.filePath === 'string'
+      && value.filePath.startsWith('/') && value.filePath.length <= 8192 && !/[\u0000-\u001f]/u.test(value.filePath)
+      && typeof value.device === 'string' && /^\d+$/u.test(value.device) && typeof value.inode === 'string' && /^\d+$/u.test(value.inode)
     case 'read.resolveCapture':return wbResolved(value,payload as dto.LocalWorkbenchArtworkRequest,datasetId)
     case 'read.prepareNameSuggestion':return ownResult(value,['preparationId','backend','systemPrompt','userPrompt'])&&dto.isLocalWorkbenchIdentity(value.preparationId)
       &&ownResult(p,['datasetId','capture','backend'])&&value.backend===p.backend&&typeof value.systemPrompt==='string'&&typeof value.userPrompt==='string'

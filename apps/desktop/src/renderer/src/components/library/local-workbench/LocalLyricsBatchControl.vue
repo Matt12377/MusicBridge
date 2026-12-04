@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import LyricsWritePermission from './LyricsWritePermission.vue'
+import { ref, computed } from 'vue'
 import LocalLyricsReview from './LocalLyricsReview.vue'
 import type { LocalWorkbenchLyrics } from '../../../composables/application/local-library-workbench/lyrics.js'
 import type { LocalWorkbenchLyricsResultKey, LocalWorkbenchLyricsResultInspection } from '../../../composables/application/local-library-workbench/types.js'
 import type { LocalLyricsJobSnapshot, LocalLyricsJobStartRequest } from '@music-bridge/contracts'
+const allowFileWrite = ref(false)
 const props = defineProps<{ model: LocalWorkbenchLyrics; libraryNames?: Readonly<Record<string, string>>; inspection?: LocalWorkbenchLyricsResultInspection | null }>()
 const emit = defineEmits<{ inspect: [key: LocalWorkbenchLyricsResultKey]; 'close-inspection': [] }>()
 const states = { queued: '排队', running: '正在保存', stopped: '已停止，可恢复', complete: '已完成', partial: '部分完成', unknown: '原结果未确认', failed: '失败' }
@@ -33,9 +35,11 @@ function inspect(key: LocalWorkbenchLyricsResultKey): void {
   <section class="workbench-section" aria-label="全库歌词批次">
     <h3>整个音乐库的缺词</h3><p>任务涵盖明确库的所有已扫描专辑，搜索、筛选与当前页不会缩小范围。已有歌词及整轨跳过，歧义保留待核对。</p>
     <label v-if="model.availableLibraries.value.length">歌词批次的完整库<select :value="model.library.value?.libraryId ?? ''" :disabled="model.pending.value || !!model.originalJob.value && !model.canNewBatch.value" @change="model.chooseLibrary(($event.target as HTMLSelectElement).value)"><option value="" disabled>明确选择一个库</option><option v-for="library in model.availableLibraries.value" :key="library.libraryId" :value="library.libraryId">{{ libraryNames?.[library.libraryId] ?? '所选音乐库' }}</option></select></label>
-    <button type="button" :disabled="!model.library.value || model.batchBusy.value || model.pending.value || !!model.originalJob.value" @click="model.startBatch()">获取并保存全库缺词</button>
+    <LyricsWritePermission @change="allowFileWrite = $event; model.writePermission.value = $event" />
+    <button type="button" :disabled="!allowFileWrite || !model.library.value || model.batchBusy.value || model.pending.value || !!model.originalJob.value" @click="model.startBatch()">获取并保存全库缺词</button>
     <button v-if="model.originalJob.value" type="button" :disabled="model.batchBusy.value" @click="model.batchAction('read')">查询原批次</button>
     <template v-if="model.job.value">
+      <p v-if="model.job.value.trackCounts">曲目进度 · 已有 {{ model.job.value.trackCounts.existing }} · 已补 {{ model.job.value.trackCounts.saved }} · 待选 {{ model.job.value.trackCounts.review }} · 失败 {{ model.job.value.trackCounts.failed }} · 待检查 {{ model.job.value.trackCounts.pending + model.job.value.trackCounts.unknown }}</p>
       <p role="status">{{ states[model.job.value.state] }} · 已处理 {{ model.job.value.processedAlbums }} / {{ model.job.value.totalAlbums }} 张 · 已保存 {{ model.job.value.savedAlbums }} 张 · LRC {{ model.job.value.sidecars }} · 内嵌 {{ model.job.value.embedded }}</p>
       <button v-if="model.job.value.state === 'running' || model.job.value.state === 'queued'" type="button" :disabled="model.batchBusy.value" @click="model.batchAction('stop')">停止全库批次</button>
       <button v-if="model.job.value.state === 'stopped'" type="button" :disabled="model.batchBusy.value" @click="model.batchAction('resume')">从原断点恢复</button>

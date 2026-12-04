@@ -224,6 +224,7 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
     || typeof options.decode !== 'function' || !options.artworkSources
     || !Number.isSafeInteger(ttl) || ttl < 1000 || ttl > 30 * 60_000 || !Number.isSafeInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 512
     || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 64 * 1024 * 1024) return invalid('整理工作台需要完整的原 Owner、真实 transport 与原生许可端口。')
+  const searchPreviews = new Map<string,{binding:Binding;query:string;sourceId:string;country:string;label:string;source:'itunes'|'douban';expires:number}>()
   const artworks = new Map<string, ArtworkEntry>(), names = new Map<string, NameEntry>(), targets = new Map<string, TargetEntry>()
   const active = new Set<LibraryReadFlight>(), writes = new Set<Promise<unknown>>()
   const privateArtworkReads = new Set<Promise<LocalWorkbenchPrivateArtwork>>()
@@ -412,8 +413,13 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
       originalBase64: Buffer.from(normalized.compatibleOriginalBytes).toString('base64'),
       origin: info.origin, sourceLabel, licenseLabel: safeLabel(info.licenseLabel, '来源未提供授权信息'), input: { ...normalized.input },
       ...(info.sourceIdentity ? { sourceIdentity: info.sourceIdentity } : {}) }
+    const source = info.privateSource
+    if (info.origin === 'provider' && source && (source.source === 'itunes' || source.source === 'douban')) {
+      artifact.providerSource = { provider: source.source, catalogIdentity: digest([source.source, source.providerId ?? source.imageUrl.href]),
+        imageSha256: artifact.image.original.sha256, imageRights: 'unverified', policyVersion: 'workbench-personal-v1' }
+    }
     const result: dto.LocalWorkbenchArtworkCandidate = { candidateId, albumId: bound.capture.albumId, label: safeLabel(info.label, sourceLabel), origin: artifact.origin,
-      sourceLabel, previewUrl: artifact.image.display.dataUrl, width: artifact.image.original.width, height: artifact.image.original.height,
+      sourceLabel, contentSha256: artifact.image.original.sha256, previewUrl: artifact.image.display.dataUrl, width: artifact.image.original.width, height: artifact.image.original.height,
       licenseLabel: artifact.licenseLabel, ...(normalized.conversionLabel ? { reason: normalized.conversionLabel } : {}) }
     if (!isLocalWorkbenchArtworkCapture(artifact) || !dto.isLocalWorkbenchArtworkCandidate(result, bound.capture.albumId)
       || normalized.compatibleOriginalBytes.length !== artifact.image.original.bytes
@@ -516,13 +522,40 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
         requireAvailable(available.capabilities['artwork-search'],'封面搜索尚未接入。')
         requireAvailable(available.artworkSources.find(item=>item.id===request.payload.sourceId)?.availability,'所选封面来源尚未接入。')
         const country = request.payload.country ?? route.country ?? 'CN'
-        const found = await artworkOperation(options.artwork.search({ query: request.payload.query, source: route.source, country, limit: 100 }, context.signal),resolved.capture.rootId,context)
+        const lookup = request.payload, captureBinding = binding(resolved)
+        if (lookup.previewId) {
+          const pending = searchPreviews.get(lookup.previewId)
+          if (!pending || pending.expires <= Date.now() || !same(pending.binding,captureBinding) || pending.query !== lookup.query
+            || pending.sourceId !== lookup.sourceId || pending.country !== country) return invalid('候选预览已过期，请重新搜索。')
+          const physical = await artworkOperation(options.artwork.readCandidate(lookup.previewId,context.signal),resolved.capture.rootId,context)
+          const normalized = await normalizeImportedLocalArtworkInWorker(physical.bytes,context.signal)
+          if (!same(normalized.image, physical.normalized) || !same(binding(await resolve(lookup,context)),captureBinding)) return invalid('候选图片已变化。')
+          const image = entry(resolved,normalized,{origin:'provider',label:pending.label,sourceLabel:physical.source.sourceLabel,
+            licenseLabel:'来源未提供授权信息',privateSource:physical.source})
+          remember([image],'artwork')
+          return {candidates:[image.public],sources:[{source:pending.source,country:pending.source==='itunes'?country:null,status:'ready',
+            candidateCount:1,previewFailureCount:0,truncated:false,message:null}]}
+        }
+        const found = await artworkOperation(options.artwork.search({ query: lookup.query, source: route.source, country, limit: 100,
+          ...(lookup.deferPreviews ? {deferPreviews:true} : {}) }, context.signal),resolved.capture.rootId,context)
         check(context)
         const batch: ArtworkEntry[] = []
         const sources: dto.LocalWorkbenchArtworkSourceOutcome[] = found.sources.map(item => ({ source: item.source,
           country: item.source === 'itunes' ? country : null, status: item.status, candidateCount: item.candidateCount,
           previewFailureCount: item.previewFailureCount, truncated: item.truncated,
           message: item.status === 'failed' ? '此来源搜索未完成，可单独重试。' : item.previewFailureCount ? '部分预览读取失败，可单独重试此来源。' : null }))
+        if (lookup.deferPreviews) {
+          if (!same(binding(await resolve(lookup,context)),captureBinding)) return invalid()
+          const pendingPreviews: NonNullable<dto.LocalWorkbenchArtworkSearchReply['pendingPreviews']>[number][] = []
+          const now = Date.now()
+          for (const [id,item] of searchPreviews) if (item.expires <= now) searchPreviews.delete(id)
+          for (const candidate of found.candidates.slice(0,100)) if (candidate.source === 'itunes' || candidate.source === 'douban') {
+            if (searchPreviews.size >= 512) searchPreviews.delete(searchPreviews.keys().next().value!)
+            searchPreviews.set(candidate.candidateId,{binding:captureBinding,query:lookup.query,sourceId:lookup.sourceId,country,label:candidate.label,source:candidate.source,expires:now+180000})
+            pendingPreviews.push({id:candidate.candidateId,label:candidate.label,source:candidate.source})
+          }
+          return {candidates:[],sources,pendingPreviews}
+        }
         for (const candidate of found.candidates) {
           if (candidate.width < 1 || candidate.height < 1 || !candidate.previewUrl) continue
           if (batch.length >= 100) { const outcome = sources.find(item => item.source === candidate.source); if (outcome) outcome.truncated = true; continue }
@@ -690,7 +723,9 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
         const prepared = await owner.prepareCuePreview(request.payload, selected.permission, context); check(context); checkPlanCapture(prepared, resolved)
         if (prepared.draft.kind !== 'cue' || !same(prepared.draft.target, request.payload.target)
           || !same(prepared.capture.target, { ...request.payload.target, revision: selected.permission.revision })
-          || prepared.capture.format?.formatId !== request.payload.outputFormat
+          || (request.payload.outputFormat === 'auto'
+            ? !available.cueFormats.some(format => format.id !== 'auto' && format.availability.available && format.id === prepared.capture.format?.formatId)
+            : prepared.capture.format?.formatId !== request.payload.outputFormat)
           || !same(prepared.capture.cueSheets?.map(item => [item.albumId, item.cueId]), request.payload.cueSelections.map(item => [item.albumId, item.cueId]))) return invalid('CUE 预览未冻结同一来源、格式和独立目标。')
         return issuePlan(prepared,context)
       }
@@ -856,6 +891,7 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
         ||[...physicalReads].some(record=>record.datasetId===original.datasetId&&record.rootId===libraryId&&!record.closed))throw new Error('原库producer/body/FD物理闭口未确认。')
       if(isTrackedLocalArtworkProviders(options.artwork))options.artwork.retireLibrary({datasetId:original.datasetId,libraryId})
       const keep=new Set([...planArtworkRefs.values()].flatMap(refs=>[...refs]))
+      for(const [id,item] of searchPreviews) if(item.binding.datasetId===original.datasetId&&item.binding.rootId===libraryId)searchPreviews.delete(id)
       for(const [id,entry]of artworks)if(entry.binding.datasetId===original.datasetId&&entry.binding.rootId===libraryId&&!keep.has(id))artworks.delete(id)
       const keepNames=new Set([...planNameRefs.values()].flatMap(refs=>[...refs]))
       for(const [id,entry]of names)if(entry.binding.datasetId===original.datasetId&&entry.binding.rootId===libraryId&&!keepNames.has(id))names.delete(id)
@@ -884,7 +920,7 @@ export function createLocalWorkbenchService(options: LocalWorkbenchServiceOption
       await Promise.allSettled([...privateArtworkReads])
       const outcomes = await Promise.allSettled([...targets.values()].map(item => item.permission.close()).concat(options.names.close()))
       if (outcomes.some(item => item.status === 'rejected')) throw new Error('整理目标许可关闭尚未确认。')
-      closed = true; artworks.clear(); names.clear(); targets.clear()
+      closed = true; searchPreviews.clear(); artworks.clear(); names.clear(); targets.clear()
     })()
     return closingService
   }
@@ -933,7 +969,7 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   if (!value.candidates.every(candidate => dto.isLocalLyricsCandidateDetail({candidate,body:'核验候选'}))) return false
   const candidates = value.candidates as unknown as dto.LocalLyricsCandidate[]
   if (new Set(candidates.map(row => row.candidateId)).size !== candidates.length || !value.tracks.every(track => {
-    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources']) || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
+    if (!ownResult(track,['trackId','title','presence','match','candidateIds','selectedCandidateId','sources'],['plainSidecar']) || track.plainSidecar !== undefined && typeof track.plainSidecar !== 'boolean' || !dto.isLocalLyricsId(track.trackId) || !dto.isLocalLyricsSafeText(track.title,2048)
       || !stateResult(track.presence,['unknown','false','true']) || !stateResult(track.match,['existing','whole-track','recommended','review','not-found','failed','unknown']) || !idsResult(track.candidateIds)
       || track.selectedCandidateId !== null && (!dto.isLocalLyricsId(track.selectedCandidateId) || !track.candidateIds.includes(track.selectedCandidateId)) || !arrayResult(track.sources,5)) return false
     return track.candidateIds.every(id => candidates.some(row => row.candidateId === id && row.trackId === track.trackId))
@@ -949,7 +985,8 @@ function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
   return true
 }
 function lyricsJobResult(value: unknown, datasetId: string): value is dto.LocalLyricsJobSnapshot {
-  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry'])
+  if (!ownResult(value,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'],['originalEntry','trackCounts'])
+    || value.trackCounts !== undefined && !dto.isLocalLyricsTrackCounts(value.trackCounts)
     || !dto.isLocalLyricsId(value.jobId) || !dto.isLocalLyricsLibraryRequest(value.library) || value.library.datasetId !== datasetId
     || !stateResult(value.state,['queued','running','stopped','complete','partial','unknown','failed'])
     || !['totalAlbums','processedAlbums','savedAlbums','sidecars','embedded','inspectionFailures','revision'].every(key=>naturalResult(value[key]))
@@ -1209,7 +1246,7 @@ export function createLocalWorkbenchManagementBoundary<E>(options: LocalWorkbenc
 
 
 /** 原18项Main OwnerPorts的有限装配；Provider/Native writer仍须由Root安装真实作者。 */
-export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMainAuthor): LocalWorkbenchOwnerPorts {
+export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMainAuthor, reveal?: (file: DatasetWorkbenchOwnerResults['finder.locate'], context: LocalWorkbenchMainContext) => Promise<void>): LocalWorkbenchOwnerPorts {
   if(!mainAuthorBinding(author.binding)||typeof author.requestOwner!=='function')return mainBoundaryFailure('NOT_READY','原整理Owner端点未安装。')
   const binding=author.binding
   async function call<C extends DatasetWorkbenchOwnerCommand>(command:C,payload:DatasetWorkbenchOwnerPayloads[C],context?:{signal?:AbortSignal;datasetId?:string},deadlineAtMs=performance.now()+2000):Promise<DatasetWorkbenchOwnerResults[C]> {
@@ -1242,7 +1279,11 @@ export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMai
       readArtworkCapture:request=>call('registry.readArtworkCapture',request),
       operations:()=>call('registry.operations',{}),
     },
-    readCapabilities:context=>call('capabilities.read',{},context),
+    async readCapabilities(context) {
+      const capabilities = await call('capabilities.read',{},context)
+      if (reveal) capabilities.existingActions.finder = {available:true}
+      return capabilities
+    },
     readLocalArtwork:(resolved,context)=>call('artwork.readLocal',{datasetId:resolved.datasetId,capture:{albumId:resolved.capture.albumId,readToken:resolved.capture.readToken}},context),
     async prepareCuePreview(request,target,context){
       const deadlineAtMs=performance.now()+2000
@@ -1254,7 +1295,20 @@ export function createLocalWorkbenchTransportOwner(author: LocalWorkbenchRootMai
       if(performance.now()>=deadlineAtMs||context.signal.aborted)return mainBoundaryFailure('TIMEOUT','原分轨预览回复已迟到。')
       return result
     },
-    openExisting:(request,context)=>call('existing.open',request,context),
+    async openExisting(request,context) {
+      if (request.action !== 'finder' || !reveal) return call('existing.open',request,context)
+      if (request.albums.length !== 1) return {opened:false,reason:'请选择一张专辑以在 Finder 中查看。'}
+      let target = request.finderCapture
+      if (!target) {
+        const read = await call('read.albums',{albums:request.albums},context)
+        if (read.albums[0]?.availability !== 'online') return {opened:false,reason:'此专辑的来源目前离线。'}
+        target = {datasetId:read.datasetId,capture:read.albums[0].capture}
+      }
+      if (target.datasetId !== binding.datasetId || target.capture.albumId !== request.albums[0]!.albumId) return {opened:false,reason:'原专辑已改变。'}
+      const file = await call('finder.locate',target,context)
+      await reveal(file,context)
+      return {opened:true}
+    },
   }
   transportOwnerInstances.add(owner);return owner
 }

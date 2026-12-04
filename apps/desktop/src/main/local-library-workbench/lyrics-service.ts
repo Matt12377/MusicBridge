@@ -216,6 +216,7 @@ interface ProviderOperation {author:LocalWorkbenchRootMainAuthor;binding:Readonl
 export function createLocalLyricsMainProviderBridge(options:{currentAuthor():LocalWorkbenchRootMainAuthor|undefined;transport?:(url:URL,signal:AbortSignal)=>Promise<CommonsTransportResponse>;now?:()=>number}){
   const operations=new Map<string,ProviderOperation>(),privateCandidates=new Map<string,{author:LocalWorkbenchRootMainAuthor;source:dto.LocalLyricsSource;id:string;key:string|null;expiresAtMs:number}>(),transport=options.transport??nativeLyricsTransport,clock=options.now??Date.now
   let closed=false
+  const coolingUntil = new Map<dto.LocalLyricsSource, number>()
   function live(context:LocalLyricsProviderMainContext):LocalWorkbenchRootMainAuthor{const author=options.currentAuthor();if(closed||!author||!sameBinding(author.binding,context.binding)||context.signal.aborted||performance.now()>=context.deadlineAtMs)return providerFail('NOT_READY');return author}
   function scoped(id:string,author:LocalWorkbenchRootMainAuthor):ProviderOperation{const op=operations.get(id);if(!op||op.author!==author||!sameBinding(op.binding,author.binding))return providerFail('NOT_READY');return op}
   function normalizedSearch(source:dto.LocalLyricsSource,body:unknown,author:LocalWorkbenchRootMainAuthor):unknown{
@@ -230,9 +231,16 @@ export function createLocalLyricsMainProviderBridge(options:{currentAuthor():Loc
   }
   async function fetchBody(source:dto.LocalLyricsSource,operation:'search'|'body',input:LocalLyricsProviderQuery|{id:string},author:LocalWorkbenchRootMainAuthor,signal:AbortSignal):Promise<Buffer>{
     let actual=input,key:string|undefined
+    if ((coolingUntil.get(source) ?? 0) > clock()) return providerFail('BUDGET')
     if(operation==='body'&&['qq','kugou','kuwo'].includes(source)){const item=privateCandidates.get((input as{id:string}).id);if(!item||item.author!==author||item.source!==source)return providerFail('NOT_READY');actual={id:item.id};key=item.key??undefined}
     const url=localLyricsProviderUrl(source,operation,actual,key),response=await transport(url,signal)
     try{
+      if (response.statusCode === 429 || response.statusCode === 503 && response.headers['retry-after'] !== undefined) {
+        const retry = response.headers['retry-after']
+        const ms = typeof retry === 'string' ? (/^\d+$/u.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - clock()) : NaN
+        coolingUntil.set(source, clock() + (Number.isFinite(ms) ? Math.max(1000, Math.min(ms, 300000)) : 30000))
+        return providerFail('BUDGET')
+      }
       if(response.statusCode!==200)return providerFail('HTTP_STATUS')
       const encoding=response.headers['content-encoding'];if(encoding!==undefined&&encoding!=='identity')return providerFail('INVALID_RESPONSE')
       const size=response.headers['content-length'];if(size!==undefined&&(typeof size!=='string'||!/^[0-9]+$/u.test(size)||!Number.isSafeInteger(Number(size))||Number(size)>MAX_PROVIDER_BYTES))return providerFail('BUDGET')

@@ -17,12 +17,12 @@ function journeyFixture(t: import('node:test').TestContext, beforeLeave?: Parame
   t.after(() => { journey.dispose(); browse.dispose(); search.dispose() })
   return { journey, search }
 }
-test('实际Sidebar只新增一个独立CoverDrop，原本地音乐与设置入口仍在同一永久侧栏', async t => {
+test('永久侧栏保留本地音乐与设置，完整 CoverDrop 由设置进入', async t => {
   const events: unknown[] = []
   const host = await mountVueSfc(t, new URL('../src/renderer/src/components/sidebar/MusicSidebar.vue', import.meta.url).pathname, { expanded: true, activeSource: { type: 'local-library' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false, onNavigate: (v: unknown) => events.push(v) })
   const buttons = host.all().filter(v => v.props['data-sidebar-source'] === 'coverdrop')
-  assert.equal(buttons.length, 1); await host.dispatch(buttons[0], 'onClick')
-  assert.deepEqual(events, [{ type: 'coverdrop' }]); assert.match(host.text(), /本地音乐/u); assert.match(host.text(), /设置/u)
+  assert.equal(buttons.length, 0)
+  assert.deepEqual(events, []); assert.match(host.text(), /本地音乐/u); assert.match(host.text(), /设置/u)
 })
 test('Sidebar Settings Search共用Save门禁，阻断时不改搜索或来源，恢复精确最后意图', async t => {
   const pending = ref(false), model = useLocalLibraryWorkbench({ ports: {}, saveParticipants: [{ pending, locked: ref(false), save: async () => { pending.value = false; return true }, discard: () => { pending.value = false; return true } }] }); t.after(model.dispose)

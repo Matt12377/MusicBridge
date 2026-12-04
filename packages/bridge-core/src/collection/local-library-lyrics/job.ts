@@ -1,7 +1,7 @@
 import { isLocalLyricsCommandPayload, isLocalLyricsJobOriginalEntry } from '@music-bridge/contracts'
 import type { LocalLyricsJobStartRequest, LocalLyricsJobSnapshot, LocalLyricsJobRetryRequest } from '@music-bridge/contracts'
 import { LocalLyricsError, lyricsClone, lyricsDigest, lyricsAbort, lyricsLibraryKey } from './types.js'
-import type { LocalLyricsPorts, LocalLyricsJobRecord, LocalLyricsJobEntry, LocalLyricsLibraryCapture } from './types.js'
+import type { LocalLyricsPorts, LocalLyricsJobRecord, LocalLyricsJobEntry, LocalLyricsJobWork, LocalLyricsCapture, LocalLyricsLibraryCapture } from './types.js'
 import type { LocalLyricsService } from './service.js'
 
 /** 单库全部已扫描专辑；原commandId即jobId，丢响应后read不产生第二批任务。 */
@@ -10,6 +10,7 @@ export class LocalLyricsJob {
   private readonly accepting = new Map<string, Promise<LocalLyricsJobSnapshot>>()
   private readonly acceptingLibraries=new Map<string,string>()
   private readonly retiredLibraries=new Set<string>()
+  private readonly writes = new WeakMap<LocalLyricsJobRecord, Promise<void>>()
   private readonly restarting = new Set<string>()
   private closed = false
   constructor(private readonly ports: LocalLyricsPorts, private readonly service: LocalLyricsService) {}
@@ -42,7 +43,16 @@ export class LocalLyricsJob {
     await this.ports.capture.assertLibraryCurrent(c)
     if (!Number.isFinite(c.deadlineAtMs) || this.ports.lifecycle.now() >= c.deadlineAtMs) throw new LocalLyricsError('BUDGET')
   }
-  private async persist(r: LocalLyricsJobRecord): Promise<void> { const revision = r.snapshot.revision; r.snapshot.revision++; await this.ports.journal.checkpoint(lyricsClone(r), revision) }
+  private persist(r: LocalLyricsJobRecord): Promise<void> {
+    const next = (this.writes.get(r) ?? Promise.resolve()).then(async () => {
+      const revision = r.snapshot.revision, snapshot = lyricsClone(r)
+      snapshot.snapshot.revision = revision + 1
+      await this.ports.journal.checkpoint(snapshot, revision)
+      r.snapshot.revision = revision + 1
+    })
+    this.writes.set(r, next)
+    return next
+  }
   private launch(r: LocalLyricsJobRecord, c: LocalLyricsLibraryCapture, retry: Set<string> | null): void {
     const deadline = lyricsAbort(undefined, c.deadlineAtMs - this.ports.lifecycle.now())
     if (this.closed) deadline.controller.abort()
@@ -77,8 +87,43 @@ export class LocalLyricsJob {
     r.snapshot.unknownAlbumIds = r.entries.filter(e => e.state === 'unknown').map(e => e.scope.albumId)
     r.snapshot.sidecars = r.entries.reduce((sum, e) => sum + e.sidecars, 0)
     r.snapshot.embedded = r.entries.reduce((sum, e) => sum + e.embedded, 0)
+    if (r.entries.some(entry => entry.tracks)) {
+      const counts = { existing: 0, saved: 0, review: 0, failed: 0, unknown: 0, pending: 0 }
+      for (const entry of r.entries) for (const track of entry.tracks ?? []) counts[track.existing && track.state === 'saved' ? 'existing' : track.state]++
+      r.snapshot.trackCounts = counts
+    }
   }
   private async process(r: LocalLyricsJobRecord, entry: LocalLyricsJobEntry, signal: AbortSignal, retry: boolean): Promise<void> {
+    if (!entry.tracks && entry.saveRequest) return this.processOne(r, entry, signal, retry)
+    const prepared = await this.service.prepareBatch(entry.scope, signal)
+    const identity = (track: LocalLyricsCapture['tracks'][number]) => lyricsDigest(JSON.stringify([track.trackId, track.fileRevision, track.metadataRevision, prepared.queries?.get(track.trackId) ?? [track.title,track.artist]]))
+    if (!entry.tracks) {
+      entry.tracks = prepared.tracks.map(track => ({ scope: lyricsClone(entry.scope), trackId: track.trackId, identity: identity(track), existing: false,
+        state: 'pending', saveRequest: null, sessionId: null, unresolved: null, sidecars: 0, embedded: 0 }))
+      await this.persist(r)
+    }
+    const current = new Map(prepared.tracks.map(track => [track.trackId, track]))
+    for (const row of entry.tracks) {
+      if (signal.aborted) return
+      const track = current.get(row.trackId)
+      if (!track) { row.state = 'unknown'; continue }
+      if (!row.saveRequest && row.identity !== identity(track)) { row.state = 'pending'; row.identity = identity(track); row.existing = false }
+      if (row.state === 'saved' || row.state === 'review' || !retry && row.state === 'failed') continue
+      if (!row.saveRequest && (track.wholeTrack || track.lrc === 'true' || track.embedded === 'true')) { row.existing = true; row.state = 'saved' }
+      else {
+        try { await this.processOne(r, row, signal, retry, { trackId: row.trackId, capture: prepared }) }
+        catch { if (signal.aborted) return; row.state = row.saveRequest ? 'unknown' : 'failed'; r.snapshot.inspectionFailures++ }
+      }
+      this.recount(r); await this.persist(r)
+      if (row.state === 'unknown' && row.saveRequest) break
+    }
+    const representative = entry.tracks.find(row => row.state === 'unknown') ?? entry.tracks.find(row => row.state === 'failed')
+      ?? entry.tracks.find(row => row.state === 'review') ?? entry.tracks.find(row => row.saveRequest) ?? entry.tracks[0]
+    entry.state = representative?.state ?? 'saved'
+    entry.unresolved = representative?.unresolved ?? null; entry.sessionId = representative?.sessionId ?? null; entry.saveRequest = representative?.saveRequest ?? null
+    entry.sidecars = entry.tracks.reduce((n, row) => n + row.sidecars, 0); entry.embedded = entry.tracks.reduce((n, row) => n + row.embedded, 0)
+  }
+  private async processOne(r: LocalLyricsJobRecord, entry: LocalLyricsJobWork, signal: AbortSignal, retry: boolean, target?: { trackId: string; capture: LocalLyricsCapture }): Promise<void> {
     if (entry.saveRequest !== null) {
       // 一旦原写入intent已登记，cold/resume只查原id；只有明确failed允许显式retry。
       const original = { sessionId: entry.saveRequest.sessionId, commandId: entry.saveRequest.commandId }
@@ -93,7 +138,7 @@ export class LocalLyricsJob {
       entry.state = !receipt || receipt.state === 'unknown' || receipt.state === 'running' ? 'unknown' : receipt.state === 'complete' && receipt.snapshot !== 'failed' && receipt.snapshot !== 'pending' ? entry.unresolved ?? 'saved' : 'failed'
       return
     }
-    const accepted = await this.service.query({ scope: entry.scope }, signal)
+    const accepted = await this.service.query({ scope: entry.scope, ...(target ? { trackId: target.trackId } : {}) }, signal, target?.capture)
     entry.sessionId = accepted.sessionId; await this.persist(r)
     await this.service.wait(accepted.sessionId)
     if (signal.aborted) return
@@ -106,7 +151,7 @@ export class LocalLyricsJob {
     const unknown = session.tracks.some(t => t.match === 'unknown')
     entry.unresolved = needsReview ? 'review' : failed ? 'failed' : unknown ? 'unknown' : null
     if (!selected) { entry.state = needsReview ? 'review' : failed ? 'failed' : unknown ? 'unknown' : 'saved'; if (failed) r.snapshot.inspectionFailures++; return }
-    entry.saveRequest = { commandId: lyricsDigest(`${r.snapshot.jobId}:${entry.scope.albumId}`).slice(0, 40), sessionId: session.sessionId, embed: r.embed }
+    entry.saveRequest = { commandId: lyricsDigest(JSON.stringify([r.snapshot.jobId, entry.scope.albumId, target?.trackId ?? null])).slice(0, 40), sessionId: session.sessionId, embed: r.embed }
     await this.persist(r)
     await this.service.save(entry.saveRequest)
     await this.service.saves.wait(entry.saveRequest.commandId)
@@ -120,18 +165,24 @@ export class LocalLyricsJob {
     try {
       if (!r.enumerationComplete) { r.entries = await this.enumerate(c); r.snapshot.totalAlbums = r.entries.length; r.enumerationComplete = true }
       r.snapshot.state = 'running'; await this.persist(r)
-      for (const entry of r.entries) {
-        if (signal.aborted) break
-        if (retry ? !retry.has(entry.scope.albumId) : entry.state !== 'pending' && entry.state !== 'unknown') continue
-        await this.assert(c)
-        try { await this.process(r, entry, signal, retry !== null) } catch { if (!signal.aborted) { entry.state = entry.saveRequest ? 'unknown' : 'failed'; r.snapshot.inspectionFailures++ } }
-        this.recount(r); await this.persist(r)
+      const work = r.entries.filter(entry => retry ? retry.has(entry.scope.albumId) : entry.state === 'pending' || entry.state === 'unknown')
+      let cursor = 0
+      const worker = async () => {
+        while (!signal.aborted && cursor < work.length) {
+          const entry = work[cursor++]!
+          await this.assert(c)
+          try { await this.process(r, entry, signal, retry !== null) }
+          catch { if (!signal.aborted) { entry.state = entry.saveRequest ? 'unknown' : 'failed'; r.snapshot.inspectionFailures++ } }
+          this.recount(r); await this.persist(r)
+        }
       }
+      const workers = await Promise.allSettled(Array.from({length: Math.min(3, work.length)}, worker))
+      if (workers.some(result => result.status === 'rejected')) throw new LocalLyricsError('STALE')
       this.recount(r)
       r.snapshot.state = signal.aborted ? 'stopped' : r.entries.every(e => e.state === 'saved') ? 'complete' : r.entries.some(e => e.state === 'unknown') ? 'unknown' : 'partial'
     } catch { r.snapshot.state = signal.aborted ? 'stopped' : 'failed' }
     finally {
-      if (signal.aborted) for (const e of r.entries) { if (e.sessionId) await this.service.cancel({ sessionId: e.sessionId }).catch(() => {}); if (e.saveRequest) await this.service.saves.stop(e.saveRequest.commandId) }
+      if (signal.aborted) for (const e of r.entries.flatMap<LocalLyricsJobWork>(entry => entry.tracks ?? [entry])) { if (e.sessionId) await this.service.cancel({ sessionId: e.sessionId }).catch(() => {}); if (e.saveRequest) await this.service.saves.stop(e.saveRequest.commandId) }
       await this.persist(r)
     }
   }
@@ -153,7 +204,7 @@ export class LocalLyricsJob {
     const runner = this.running.get(jobId); runner?.controller.abort()
     const record = await this.ports.journal.readJob(jobId)
     if (!record) throw new LocalLyricsError('NOT_FOUND')
-    for (const e of record.entries) { if (e.sessionId) await this.service.cancel({ sessionId: e.sessionId }).catch(() => {}); if (e.saveRequest) await this.service.saves.stop(e.saveRequest.commandId) }
+    for (const e of record.entries.flatMap<LocalLyricsJobWork>(entry => entry.tracks ?? [entry])) { if (e.sessionId) await this.service.cancel({ sessionId: e.sessionId }).catch(() => {}); if (e.saveRequest) await this.service.saves.stop(e.saveRequest.commandId) }
     await runner?.work
     return (await this.read(jobId))!
   }

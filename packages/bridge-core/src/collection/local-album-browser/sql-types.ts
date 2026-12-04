@@ -25,6 +25,7 @@ export interface LocalAlbumArtworkInventory {
   readPersistedProjected?(projection: LocalAlbumArtworkMembershipProjection): 'available' | 'missing' | null | undefined
 }
 export interface LocalAlbumLyricsInventory {
+  details?(trackId: string, rootId: string, fileRevision: string): { presence: 'unknown' | 'false' | 'true'; checkedAt?: string; plainSidecar?: boolean }
   revision(): string; read(trackId: string, rootId: string, fileRevision: string): 'unknown' | 'false' | 'true'
   /** 仅原Owner同步纯库存读；不保存跨await、跨operation的身份或许可。 */
   withRead?: LocalAlbumInventoryRead

@@ -29,6 +29,7 @@ export interface LocalAlbumSummary {
   /** 尚未实读与确认为缺图分开；省略时沿用旧布尔语义。 */
   artworkState?: 'available' | 'missing' | 'unknown' | 'source-unavailable'
   /** 全组全部有词才true；未观察/离线/修订过期为unknown，不能按搜索候选判定。 */
+  lyricsStats?: { missing: number; unchecked: number; online: boolean; checkedAt: string | null }
   lyricsPresence?: 'unknown' | 'false' | 'true'
   /** 由组内真实文件扩展名与高解析/DSD标记汇总的音频格式集合，供前端格式筛选使用。 */
   audioFormats?: readonly LocalAlbumAudioFormat[]
@@ -60,6 +61,8 @@ export interface LocalAlbumVersionedPage {
 
 /** 保留原轨道、资产、元数据及版本事实，界面只向旧入口发出 facts.track.id。 */
 export interface LocalAlbumTrackItem {
+  plainSidecar?: boolean
+  lyricsPresence?: 'unknown' | 'false' | 'true'
   facts: LocalLibraryTrackDetail
   disc: number | null
   trackNumber: number | null
@@ -145,7 +148,11 @@ function audioFormats(value: unknown): boolean {
   return dense(value, LOCAL_ALBUM_AUDIO_FORMATS.length) && value.every(format => (LOCAL_ALBUM_AUDIO_FORMATS as readonly unknown[]).includes(format)) && new Set(value).size === value.length
 }
 export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary {
-  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'artworkPrepared', 'audioFormats'])) return false
+  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'lyricsStats', 'artworkPrepared', 'audioFormats'])) return false
+  const stats = value.lyricsStats
+  if (stats !== undefined && (!closed(stats,['missing','unchecked','online','checkedAt']) || !natural(stats.missing) || !natural(stats.unchecked)
+    || !natural(value.trackCount) || stats.missing + stats.unchecked > value.trackCount || typeof stats.online !== 'boolean'
+    || stats.checkedAt !== null && (typeof stats.checkedAt !== 'string' || !Number.isFinite(Date.parse(stats.checkedAt))))) return false
   return opaqueIdentity(value.id) && isCollectionId(value.rootId) && natural(value.trackCount)
     && (value.trackCount === 0 ? value.representativeTrackId === null : isCollectionId(value.representativeTrackId))
     && (value.kind === 'edition' ? isCollectionId(value.editionId) : value.kind === 'source-directory' && value.editionId === null)
@@ -157,7 +164,7 @@ export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary 
     && (!Object.hasOwn(value, 'audioFormats') || audioFormats(value.audioFormats))
     && (!Object.hasOwn(value, 'artworkState') || ['available','missing','unknown','source-unavailable'].includes(String(value.artworkState)))
     && (!Object.hasOwn(value, 'lyricsPresence') || ['unknown', 'false', 'true'].includes(String(value.lyricsPresence)))
-    && (value.lyricsPresence === undefined || (value.statuses as unknown[]).includes('missing-lyrics') === (value.lyricsPresence === 'false'))
+    && (value.lyricsPresence === undefined || (value.statuses as unknown[]).includes('missing-lyrics') === (value.lyricsPresence === 'false' || !!stats && stats.online === false && Number(stats.missing) > 0))
     && (value.artworkState === 'unknown' || value.artworkState === 'source-unavailable'
       ? value.artworkAvailable === false && !(value.statuses as unknown[]).includes('has-artwork') && !(value.statuses as unknown[]).includes('missing-artwork')
       : (value.artworkState === undefined || value.artworkState === (value.artworkAvailable ? 'available' : 'missing'))
@@ -178,7 +185,8 @@ export function isLocalAlbumPage(value: unknown, request: LocalAlbumQuery): valu
     && payloadBound(value)
 }
 export function isLocalAlbumTrackItem(value: unknown): value is LocalAlbumTrackItem {
-  return closed(value, ['facts', 'disc', 'trackNumber', 'sequence', 'statuses']) && isLocalLibraryTrackDetail(value.facts)
+  return closed(value, ['facts', 'disc', 'trackNumber', 'sequence', 'statuses'], ['lyricsPresence','plainSidecar']) && (value.plainSidecar === undefined || typeof value.plainSidecar === 'boolean') && isLocalLibraryTrackDetail(value.facts)
+    && (!Object.hasOwn(value, 'lyricsPresence') || ['unknown','false','true'].includes(String(value.lyricsPresence)))
     && (value.disc === null || natural(value.disc, 1_000_000) && value.disc > 0)
     && (value.trackNumber === null || natural(value.trackNumber, 1_000_000) && value.trackNumber > 0)
     && natural(value.sequence) && statuses(value.statuses)

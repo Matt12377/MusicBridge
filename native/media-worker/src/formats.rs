@@ -58,6 +58,10 @@ pub fn inspect(reader: &mut RemoteReader<'_>, dsd_enabled: bool, cue_enabled: bo
         if !artwork && !dsd_enabled { return Err(Failure("UNSUPPORTED")); }
         return dsd(reader);
     }
+    if header.starts_with(&ASF_HEADER) {
+        if !cue_enabled || artwork { return Err(Failure("UNSUPPORTED")); }
+        return asf_audio(reader, &header);
+    }
     if header.starts_with(b"fLaC") {
         let mut container = simple("FLAC", FileType::Flac);
         let stream = reader.range(at + 4, 38)?;
@@ -321,6 +325,55 @@ fn ape(reader: &mut RemoteReader<'_>) -> Result<Container> {
     reader.range(audio_at, 8)?; reader.range(audio_end - 1, 1)?;
     let samples = u64::from(frames - 1) * u64::from(blocks) + u64::from(final_blocks);
     Ok(Container { name: "APE", file_type: Some(FileType::Ape), facts: Some(facts("APE", "APE", Some(true), rate, channels as u8, Some(bits as u8), Some(samples as f64 / f64::from(rate)))), id3_ranges: vec![], wave_tag_lists: vec![], wave_tail_padding: false, wave_info_ranges: vec![] })
+}
+
+// ASF 对象以 GUID 和小端长度为界。只读取文件头与音频格式，不扫描音频数据。
+const ASF_HEADER: [u8; 16] = [0x30,0x26,0xb2,0x75,0x8e,0x66,0xcf,0x11,0xa6,0xd9,0x00,0xaa,0x00,0x62,0xce,0x6c];
+const ASF_FILE: [u8; 16] = [0xa1,0xdc,0xab,0x8c,0x47,0xa9,0xcf,0x11,0x8e,0xe4,0x00,0xc0,0x0c,0x20,0x53,0x65];
+const ASF_STREAM: [u8; 16] = [0x91,0x07,0xdc,0xb7,0xb7,0xa9,0xcf,0x11,0x8e,0xe6,0x00,0xc0,0x0c,0x20,0x53,0x65];
+const ASF_AUDIO: [u8; 16] = [0x40,0x9e,0x69,0xf8,0x4d,0x5b,0xcf,0x11,0xa8,0xfd,0x00,0x80,0x5f,0x5c,0x44,0x2b];
+
+fn asf_audio(reader: &mut RemoteReader<'_>, head: &[u8]) -> Result<Container> {
+    if head.len() < 30 { return Err(Failure("PARSE_FAILED")); }
+    let limit = le64(head, 16);
+    let count = le32(head, 24);
+    if limit < 30 || limit > reader.size || count == 0 { return Err(Failure("PARSE_FAILED")); }
+    if count > 2048 || limit > 16 * 1024 * 1024 { return Err(Failure("BUDGET_EXCEEDED")); }
+    let mut next = 30;
+    let mut duration = None;
+    let mut stream = None;
+    for _ in 0..count {
+        reader.check()?;
+        let at = next;
+        end(at, 24, limit)?;
+        let object = reader.range(at, 24)?;
+        let size = le64(&object, 16);
+        if size < 24 { return Err(Failure("PARSE_FAILED")); }
+        next = end(at, size, limit)?;
+        if object.starts_with(&ASF_FILE) {
+            if size < 104 || duration.is_some() { return Err(Failure("PARSE_FAILED")); }
+            let file = reader.range(at + 24, 80)?;
+            let play = le64(&file, 40) as f64 / 10_000_000.0 - le64(&file, 56) as f64 / 1000.0;
+            if play <= 0.0 { return Err(Failure("PARSE_FAILED")); }
+            duration = Some(play);
+        } else if object.starts_with(&ASF_STREAM) {
+            // CUE 整轨要求唯一、未加密的音频流。多流 ASF 由用户自行选择音轨后再导入。
+            if size < 94 || stream.is_some() { return Err(Failure("UNSUPPORTED")); }
+            let info = reader.range(at + 24, 70)?;
+            if !info.starts_with(&ASF_AUDIO) || le16(&info, 48) & 0x8000 != 0 { return Err(Failure("UNSUPPORTED")); }
+            let format_bytes = u64::from(le32(&info, 40));
+            if format_bytes < 16 || 78 + format_bytes + u64::from(le32(&info, 44)) > size { return Err(Failure("PARSE_FAILED")); }
+            let codec = match le16(&info, 54) { 0x0160 => "wmav1", 0x0161 => "wmav2", _ => return Err(Failure("UNSUPPORTED")) };
+            let channels = le16(&info, 56);
+            let rate = le32(&info, 58);
+            if channels == 0 || channels > 8 || !(8000..=192000).contains(&rate) { return Err(Failure("PARSE_FAILED")); }
+            stream = Some((codec, rate, channels as u8));
+        }
+    }
+    let (codec, rate, channels) = stream.ok_or(Failure("UNSUPPORTED"))?;
+    if next != limit || duration.is_none() { return Err(Failure("PARSE_FAILED")); }
+    Ok(Container { name: "ASF", file_type: None, facts: Some(facts("ASF", codec, Some(false), rate, channels, None, duration)),
+        id3_ranges: vec![], wave_tag_lists: vec![], wave_tail_padding: false, wave_info_ranges: vec![] })
 }
 
 fn tta(reader: &mut RemoteReader<'_>) -> Result<Container> {

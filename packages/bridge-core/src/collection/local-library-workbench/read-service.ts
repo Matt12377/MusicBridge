@@ -871,11 +871,15 @@ export function createLocalLibraryManagementRuntime(options:LocalLibraryManageme
       if(scope.datasetId!==datasetId||scope.libraryId!==value.library.libraryId||scope.captureId!==value.library.captureId)return changed()
       const {resolved}=await readFrozenAlbum(scope),tracks=resolved.capture.members.filter(m=>m.trackId!==null)
       if(!tracks.length)return 'unknown'
-      let missing=false
-      for(const member of tracks){if(member.fileRevision===null)return 'unknown';const actual=catalog.privateLyricsTrackFacts(datasetId,member.trackId!,scope.libraryId,member.fileRevision)
-        const presence=actual.lrc==='true'||actual.embedded==='true'?'true':actual.lrc==='unknown'||actual.embedded==='unknown'?'unknown':'false'
-        if(presence==='unknown')return 'unknown';if(presence==='false')missing=true}
-      return missing?'false':'true'},
+      let unchecked=false
+      for(const member of tracks){
+        if(member.fileRevision===null){unchecked=true;continue}
+        const actual=catalog.privateLyricsTrackFacts(datasetId,member.trackId!,scope.libraryId,member.fileRevision)
+        if(actual.lrc==='true'||actual.embedded==='true')continue
+        if(actual.lrc==='false'&&actual.embedded==='false')return 'false'
+        unchecked=true
+      }
+      return unchecked?'unknown':'true'},
   }
   async function importConfirm(original:Extract<LocalLibraryManagementOriginalOperation,{command:'library.import.confirm'}>,context:LocalWorkbenchReadContext):Promise<dto.LocalLibraryManagementOperation> {
     const previous=knownOperation(original)

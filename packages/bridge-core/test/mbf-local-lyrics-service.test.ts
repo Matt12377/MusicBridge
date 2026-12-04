@@ -100,6 +100,41 @@ test('歌词等分歧义必须review且选择候选仍零写', async t => {
   assert.deepEqual([f.calls.journal, f.calls.writer, f.calls.snapshot], [0, 0, 0])
 })
 
+test('按单曲查询只投影和匹配指定曲目，保存也只包含这首', async t => {
+  const f = fixture(); t.after(() => f.service.close())
+  f.capture.tracks = [...f.capture.tracks, { ...f.capture.tracks[0]!, trackId: 'other', title: '另外一首' }]
+  const searched = new Set<string>()
+  const request = f.ports.providers.request
+  f.ports.providers.request = async (...args) => {
+    if (args[1] === 'search' && 'title' in args[2]) searched.add(args[2].title)
+    return request(...args)
+  }
+  await assert.rejects(f.service.query({ scope: f.scope, trackId: 'foreign' }))
+  const s = await f.service.query({ scope: f.scope, trackId: 'track' }); await f.service.wait(s.sessionId)
+  const view = await f.service.readSession({ sessionId: s.sessionId })
+  assert.deepEqual([...searched], ['歌曲'])
+  assert.deepEqual(view.tracks.map(track => track.trackId), ['track'])
+  assert.equal(view.tracks[0]!.selectedCandidateId, view.candidates[0]!.candidateId)
+  await f.service.save({ sessionId: s.sessionId, commandId: 'one-track', embed: false })
+  await f.service.saves.wait('one-track')
+  assert.deepEqual(f.saves.get('one-track')!.intent.selected.map(s => s.track.trackId), ['track'])
+})
+
+test('只有纯文本的来源不会被标成同步歌词候选', async t => {
+  const f = fixture(); t.after(() => f.service.close())
+  const request = f.ports.providers.request
+  f.ports.providers.request = async (...args) => {
+    const data = await request(...args)
+    if (args[0] !== 'lrclib') return data
+    const [record] = JSON.parse(Buffer.from(data).toString('utf8'))
+    return raw([{ ...record, syncedLyrics: null, plainLyrics: '没有任何时间戳的文字' }])
+  }
+  const s = await f.service.query({ scope: f.scope }); await f.service.wait(s.sessionId)
+  const view = await f.service.readSession({ sessionId: s.sessionId })
+  assert.deepEqual(view.candidates, [])
+  assert.equal(view.tracks[0]!.selectedCandidateId, null)
+})
+
 import {randomUUID,createHash} from 'node:crypto'
 import {mkdtemp,mkdir,writeFile,readFile,stat} from 'node:fs/promises'
 import path from 'node:path'

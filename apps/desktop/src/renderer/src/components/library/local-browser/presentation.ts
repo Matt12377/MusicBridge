@@ -14,10 +14,11 @@ export const LOCAL_ALBUM_FILTER_LABELS: Readonly<Record<LocalAlbumFilter, string
 }
 
 export interface LocalAlbumWorkbenchRequest {
-  action: 'overview' | 'artwork' | 'ai' | 'cue' | 'organize'
+  action: 'overview' | 'artwork' | 'ai' | 'cue' | 'organize' | 'lyrics'
   albumId?: string
   editionId?: string
   trackId?: string
+  artworkDrop?: AlbumArtworkDrop
 }
 
 export const LOCAL_ALBUM_BATCH_LIMIT = LOCAL_WORKBENCH_MAX_ALBUMS
@@ -61,6 +62,21 @@ export function localAlbumWorkbenchRequest(album: LocalAlbumSummary, action: Loc
     action,
     albumId: album.id,
     ...(album.editionId ? { editionId: album.editionId } : {}),
-    ...(trackId || album.representativeTrackId ? { trackId: trackId || album.representativeTrackId! } : {}),
+    ...(trackId ? { trackId } : action !== 'lyrics' && album.representativeTrackId ? { trackId: album.representativeTrackId } : {}),
   }
+}
+
+export type AlbumArtworkDrop = { file: File } | { text: string } | { error: string }
+/** 浏览器只在 drop 回调期间开放拖放内容，先保留用户明确选中的对象。 */
+export function albumArtworkDrop(event: DragEvent): AlbumArtworkDrop {
+  const transfer = event.dataTransfer
+  if (transfer?.files.length === 1) {
+    const file = transfer.files[0]!
+    if (file.size > 0 && file.size <= 4 * 1024 * 1024) return { file }
+    return { error: '请选择一张 4 MB 以内的封面图片。' }
+  }
+  if (transfer?.files.length) return { error: '每次请为这张专辑拖入一张图片。' }
+  const text = (transfer?.getData('text/uri-list') || transfer?.getData('text/plain') || '').split(/\r?\n/u).find(line => line.trim() && !line.startsWith('#'))?.trim()
+  if (text && (text.toLowerCase().startsWith('https://') || text.toLowerCase().startsWith('data:image/'))) return { text }
+  return { error: '请拖入图片文件或 HTTPS 图片地址。' }
 }

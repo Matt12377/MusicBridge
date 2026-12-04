@@ -6,7 +6,7 @@ import { freezeLocalWorkbenchValue, isLocalWorkbenchDenseArray, type LocalWorkbe
 import { LOCAL_CUE_OUTPUT_OPERATION, cueOutputCanonical, isLocalCueOutputEvent, projectLocalCueOutputEvent, type LocalCueOutputEvent, type LocalCueOutputProjection } from '../local-cue-output-protocol.js'
 import { LOCAL_SCAN_SETTINGS_OPERATION, LOCAL_SCAN_DEFAULT_SETTINGS, isLocalScanSettingsEvent, localScanSettingsFingerprint, type LocalScanSettingsEvent, type LocalScanSettings, type LocalScanFrozenSettings } from '../local-scan-settings.js'
 import { assertLocalLyricsSaveRecord } from '../local-library-lyrics/save-coordinator.js'
-import { LocalLyricsError, lyricsCanonical, lyricsDigest, lyricsPresence, type LocalLyricsSaveRecord, type LocalLyricsJobRecord, type LocalLyricsInventoryObservation, type LocalLyricsCapture } from '../local-library-lyrics/types.js'
+import { LocalLyricsError, lyricsCanonical, lyricsDigest, lyricsPresence, type LocalLyricsSaveRecord, type LocalLyricsJobRecord, type LocalLyricsJobWork, type LocalLyricsJobTrack, type LocalLyricsInventoryObservation, type LocalLyricsCapture } from '../local-library-lyrics/types.js'
 import type { LocalLyricsScope } from '@music-bridge/contracts'
 import type { LocalAlbumLyricsInventory } from '../local-album-browser/sql-types.js'
 import { METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION } from '../../library/metadata-reader-types.js'
@@ -364,7 +364,7 @@ export interface LocalLyricsStateDelta {
 }
 export interface LocalLyricsJournalProjection {
   datasetId: string; highWater: number; latest: Map<string,LocalLyricsRecordIndex>
-  inventory: Map<string,{rootId:string;fileRevision:string;lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence;presence:dto.LocalLyricsPresence}>
+  inventory: Map<string,{rootId:string;fileRevision:string;lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence;presence:dto.LocalLyricsPresence;checkedAt?:string;plainSidecar?:boolean}>
   jobOrigins:Map<string,{request:dto.LocalLyricsSaveRequest;scope:dto.LocalLyricsScope;origin:LocalLyricsJobOrigin}>
   pending: null | {common:Omit<LyricsCommon,'eventId'>;firstOrdinal:number;parts:Uint8Array[];bytes:number}
 }
@@ -380,17 +380,28 @@ export function localLyricsRecordIdentity(kind:LocalLyricsRecordKind,value:Local
   }
   if(kind==='job'){
     const r=value as LocalLyricsJobRecord,s=r.snapshot
-    if(!exact(r,['snapshot','embed','watermark','deadlineAtMs','enumerationComplete','entries']) || !exact(s,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision'])
+    if(!exact(r,['snapshot','embed','watermark','deadlineAtMs','enumerationComplete','entries']) || !exact(s,['jobId','library','state','totalAlbums','processedAlbums','savedAlbums','reviewAlbumIds','failedAlbumIds','unknownAlbumIds','sidecars','embedded','inspectionFailures','revision',...(s.trackCounts===undefined?[]:['trackCounts'])]) || s.trackCounts !== undefined && !dto.isLocalLyricsTrackCounts(s.trackCounts)
       || !dto.isLocalLyricsLibraryRequest(s.library) || !dto.isLocalLyricsId(s.jobId) || !['queued','running','stopped','complete','partial','unknown','failed'].includes(s.state)
       || typeof r.embed!=='boolean' || typeof r.enumerationComplete!=='boolean' || !dto.isLocalLyricsId(r.watermark) || !Number.isFinite(r.deadlineAtMs)
       || ![s.totalAlbums,s.processedAlbums,s.savedAlbums,s.sidecars,s.embedded,s.inspectionFailures,s.revision].every(x=>integer(x,0,Number.MAX_SAFE_INTEGER))
       || !Array.isArray(r.entries) || r.entries.length>10000 || new Set(r.entries.map(x=>x.scope.albumId)).size!==r.entries.length
       || s.processedAlbums>s.totalAlbums || s.savedAlbums>s.processedAlbums || r.enumerationComplete && r.entries.length!==s.totalAlbums) return lyricsInvalid()
     for(const e of r.entries){
-      if(!exact(e,['scope','state','saveRequest','sessionId','unresolved','sidecars','embedded']) || !dto.isLocalLyricsScope(e.scope) || e.scope.datasetId!==s.library.datasetId || e.scope.libraryId!==s.library.libraryId
+      if(!exact(e,['scope','state','saveRequest','sessionId','unresolved','sidecars','embedded',...(e.tracks===undefined?[]:['tracks'])]) || !dto.isLocalLyricsScope(e.scope) || e.scope.datasetId!==s.library.datasetId || e.scope.libraryId!==s.library.libraryId
         || !['pending','saved','review','failed','unknown'].includes(e.state) || ![null,'review','failed','unknown'].includes(e.unresolved)
         || !integer(e.sidecars,0,10000) || !integer(e.embedded,0,10000) || e.sessionId!==null&&!dto.isLocalLyricsId(e.sessionId)
         || e.saveRequest!==null&&(!dto.isLocalLyricsCommandPayload('localLyrics.save',e.saveRequest)||e.saveRequest.sessionId!==e.sessionId)) return lyricsInvalid()
+    }
+    for (const entry of r.entries) {
+      if (entry.tracks === undefined) continue
+      if (!Array.isArray(entry.tracks) || entry.tracks.length > 10000 || new Set(entry.tracks.map((row: LocalLyricsJobTrack) => row.trackId)).size !== entry.tracks.length) return lyricsInvalid()
+      for (const row of entry.tracks) {
+        if (!exact(row,['scope','state','sessionId','saveRequest','unresolved','sidecars','embedded','trackId','identity','existing']) || !dto.isLocalLyricsId(row.trackId)
+          || !hex(row.identity) || typeof row.existing !== 'boolean' || lyricsCanonical(row.scope) !== lyricsCanonical(entry.scope)
+          || !['pending','saved','review','failed','unknown'].includes(row.state) || ![null,'review','failed','unknown'].includes(row.unresolved)
+          || !integer(row.sidecars,0,1) || !integer(row.embedded,0,1) || row.sessionId !== null && !dto.isLocalLyricsId(row.sessionId)
+          || row.saveRequest !== null && (!dto.isLocalLyricsCommandPayload('localLyrics.save',row.saveRequest) || row.saveRequest.sessionId !== row.sessionId)) return lyricsInvalid()
+      }
     }
     for(const ids of [s.reviewAlbumIds,s.failedAlbumIds,s.unknownAlbumIds]) if(!Array.isArray(ids)||new Set(ids).size!==ids.length||ids.some(id=>!r.entries.some(e=>e.scope.albumId===id)))return lyricsInvalid()
     return {datasetId:s.library.datasetId,key:s.jobId,revision:s.revision,immutableHash:lyricsDigest(lyricsCanonical([s.jobId,s.library,r.embed,r.watermark,r.deadlineAtMs])),scope:null,pending:false}
@@ -398,7 +409,7 @@ export function localLyricsRecordIdentity(kind:LocalLyricsRecordKind,value:Local
   const r=value as LocalLyricsInventoryRecord
   if(!exact(r,['scope','captureFingerprint','revision','observations']) || !dto.isLocalLyricsScope(r.scope) || !hex(r.captureFingerprint) || !integer(r.revision,0,Number.MAX_SAFE_INTEGER)
     || !Array.isArray(r.observations) || r.observations.length>10000 || new Set(r.observations.map(x=>x.trackId)).size!==r.observations.length
-    || r.observations.some(x=>!exact(x,['trackId','fileRevision','lrc','embedded'])||!dto.isCollectionId(x.trackId)||!dto.isLocalCatalogRevision(x.fileRevision)||!['unknown','false','true'].includes(x.lrc)||!['unknown','false','true'].includes(x.embedded))) return lyricsInvalid()
+    || r.observations.some(x=>!exact(x,['trackId','fileRevision','lrc','embedded',...(x.checkedAt===undefined?[]:['checkedAt']),...(x.plainSidecar===undefined?[]:['plainSidecar'])]) || x.checkedAt!==undefined && (typeof x.checkedAt!=='string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(x.checkedAt) || !Number.isFinite(Date.parse(x.checkedAt))) || x.plainSidecar!==undefined && typeof x.plainSidecar!=='boolean'||!dto.isCollectionId(x.trackId)||!dto.isLocalCatalogRevision(x.fileRevision)||!['unknown','false','true'].includes(x.lrc)||!['unknown','false','true'].includes(x.embedded))) return lyricsInvalid()
   return {datasetId:r.scope.datasetId,key:lyricsDigest(lyricsCanonical([r.scope.libraryId,r.scope.albumId])),revision:r.revision,immutableHash:'',scope:r.scope,pending:false}
 }
 export function isLocalLyricsJournalEvent(value:unknown):value is LocalLyricsJournalEvent {
@@ -473,12 +484,12 @@ export function projectLocalLyricsJournalEvent(p:LocalLyricsJournalProjection,ev
   p.latest.set(lyricsIndexKey(event.recordKind,event.key),index)
   if(event.recordKind==='job'){
     const job=decoded as LocalLyricsJobRecord,origin:LocalLyricsJobOrigin={jobId:job.snapshot.jobId,originalJobRequestSha256:lyricsDigest(lyricsCanonical({commandId:job.snapshot.jobId,library:job.snapshot.library,embed:job.embed})),library:job.snapshot.library,watermark:job.watermark,phase:job.snapshot.state};
-    const entries=job.entries.filter(e=>e.saveRequest!==null);
+    const entries=job.entries.flatMap<LocalLyricsJobWork>(e=>e.tracks??[e]).filter(e=>e.saveRequest!==null);
     for(const e of entries){const old=p.jobOrigins.get(e.saveRequest!.commandId);if(old&&(old.origin.jobId!==origin.jobId||lyricsCanonical(old.request)!==lyricsCanonical(e.saveRequest)||lyricsCanonical(old.scope)!==lyricsCanonical(e.scope)))return lyricsInvalid();}
     for(const [key,value] of p.jobOrigins)if(value.origin.jobId===job.snapshot.jobId)p.jobOrigins.delete(key);
     for(const e of entries)p.jobOrigins.set(e.saveRequest!.commandId,{request:structuredClone(e.saveRequest!),scope:structuredClone(e.scope),origin:structuredClone(origin)});
   }
-  if(event.recordKind==='inventory')for(const row of (decoded as LocalLyricsInventoryRecord).observations)p.inventory.set(row.trackId,{rootId:(decoded as LocalLyricsInventoryRecord).scope.libraryId,fileRevision:row.fileRevision,lrc:row.lrc,embedded:row.embedded,presence:lyricsPresence(row.lrc,row.embedded)})
+  if(event.recordKind==='inventory')for(const row of (decoded as LocalLyricsInventoryRecord).observations)p.inventory.set(row.trackId,{rootId:(decoded as LocalLyricsInventoryRecord).scope.libraryId,fileRevision:row.fileRevision,lrc:row.lrc,embedded:row.embedded,presence:lyricsPresence(row.lrc,row.embedded),...(row.checkedAt?{checkedAt:row.checkedAt}:{}),...(row.plainSidecar?{plainSidecar:true}:{})})
   p.pending=null;p.highWater=ordinal
   // delta已完整验证并投影；不是完整intent DTO，避免伪造省略正文的record。
   return event.encoding==='save-state-v1'?null:decoded as LocalLyricsDurableRecord
@@ -854,7 +865,7 @@ function libraryScanFile(value: unknown): value is import('../local-scan-facts.j
     const f = value.readFacts
     if (!isLocalWorkbenchDataRecord(f,['technical','coverEvidence','readEvidence'])
       || !isLocalWorkbenchDataRecord(f.technical,['container','codec','lossless','sampleRateHz','channels','bitsPerSample','durationSeconds','evidence'])
-      || !['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF','OGG','WAVPACK','APE','TTA','MPC','TAK'].includes(String(f.technical.container)) || !dto.isLocalCatalogText(f.technical.codec)
+      || !['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF','OGG','WAVPACK','APE','TTA','MPC','TAK','ASF'].includes(String(f.technical.container)) || !dto.isLocalCatalogText(f.technical.codec)
       || !(f.technical.lossless === null || typeof f.technical.lossless === 'boolean')
       || !libraryFinite(f.technical.sampleRateHz) || f.technical.sampleRateHz === 0 || !libraryFinite(f.technical.channels) || f.technical.channels === 0
       || !(f.technical.bitsPerSample === null || libraryFinite(f.technical.bitsPerSample))
@@ -863,7 +874,7 @@ function libraryScanFile(value: unknown): value is import('../local-scan-facts.j
         && ['image/png','image/jpeg'].includes(String(c.mime)) && integer(c.bytes,1,4*1024*1024) && hex(c.sha256) && c.evidence === 'encoded-bytes-magic-and-digest')
       || !isLocalWorkbenchDataRecord(f.readEvidence,['bytesRead','readCalls','maxReadBytes','allocationBytes','elapsedMs','wholeAudioHash','wholeAudioDecode'])) return false
     if (['OGG','WAVPACK','APE','MPC'].includes(String(f.technical.container)) && value.parserVersion !== METADATA_PARSER_VERSION
-      || ['TTA','TAK'].includes(String(f.technical.container)) && value.parserVersion !== CUE_HEADER_METADATA_PARSER_VERSION) return false
+      || ['TTA','TAK','ASF'].includes(String(f.technical.container)) && value.parserVersion !== CUE_HEADER_METADATA_PARSER_VERSION) return false
     if (['DSF','DFF'].includes(String(f.technical.container)) && (f.technical.codec !== 'DSD' || f.technical.lossless !== true || f.technical.bitsPerSample !== 1
       || ![2822400,3072000,5644800,6144000,11289600,12288000,22579200,24576000].includes(Number(f.technical.sampleRateHz))
       || !integer(f.technical.channels,1,6) || !libraryFinite(f.technical.durationSeconds) || f.technical.durationSeconds === 0)) return false

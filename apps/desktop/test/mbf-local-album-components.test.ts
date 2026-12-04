@@ -133,7 +133,7 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
 test('本地专辑浏览的搜索和原七类筛选按读取事实派发，缺图入口保留准确身份', async t => {
   const searches: unknown[] = [], actions: unknown[] = []
   const f = await mounted(t, 'LocalAlbumBrowser.vue', { state: snapshot(), roots: [libraryRoot], onSearch: (request: unknown) => searches.push(request), onWorkbench: (request: unknown) => actions.push(request) })
-  assert.equal(f.all().filter(el => el.props['aria-pressed'] !== undefined).length, 9)
+  assert.equal(f.all().filter(el => el.props['aria-pressed'] !== undefined && String(el.props.class).includes('local-album-filter')).length, 9)
   await f.input(f.all().find(el => el.props.id === 'local-album-search-query'), '明确版本')
   const form = f.all().find(el => el.props.role === 'search')!; form.props.onSubmit(f.event(form)); await f.settle()
   assert.deepEqual(searches[0], { query: '明确版本', rootId: null, filter: 'all' })
@@ -141,7 +141,7 @@ test('本地专辑浏览的搜索和原七类筛选按读取事实派发，缺�
   assert.deepEqual(searches[1], { query: '', rootId: null, filter: 'track-named-audio' })
   await f.click(f.all().find(el => el.type === 'button' && f.text(el).startsWith('缺歌词')))
   assert.deepEqual(searches[2], { query: '', rootId: null, filter: 'missing-lyrics' })
-  await f.click(f.all().find(el => el.props['aria-label'] === '为 合成专辑 1 选择封面'))
+  await f.click(f.all().find(el => /^为 合成专辑 1 (?:查找|补)封面$/u.test(String(el.props['aria-label']))))
   assert.deepEqual(actions, [{ action: 'artwork', albumId: 'local-album-1', editionId: id(101), trackId: id(1001) }])
 })
 
@@ -405,7 +405,7 @@ test('普通单击仍进专辑，Cmd/Ctrl和Shift多选保留CUE/零曲目及批
     { albumKey: 'local-album-3', rootId: libraryRoot.root.id, revision: '3', kind: 'edition', title: '合成专辑 3', artists: ['合成作者'], editionId: id(103), representativeTrackId: id(1003) },
   ] }])
   assert.deepEqual(plays, []); assert.deepEqual(singleActions, [])
-  await f.click(f.all().find(el => el.props['aria-label'] === '为 合成专辑 1 选择封面'))
+  await f.click(f.all().find(el => /^为 合成专辑 1 (?:查找|补)封面$/u.test(String(el.props['aria-label']))))
   assert.deepEqual(singleActions, [{ action: 'artwork', albumId: 'local-album-1', editionId: id(101), trackId: id(1001) }])
 })
 

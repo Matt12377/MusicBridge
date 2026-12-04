@@ -143,7 +143,7 @@ function retryBackgroundPage(): void {
   if (!props.state.active || !props.readAvailable || !props.state.hasMore || props.state.initialLoading || props.state.refreshing || props.state.loadingMore) return
   emit('load-more')
 }
-function requestWorkbench(request: LocalAlbumWorkbenchRequest): void { if (props.showControls && props.managementAvailable) emit('workbench', request) }
+function requestWorkbench(request: LocalAlbumWorkbenchRequest): void { if (props.managementAvailable && (props.showControls || request.action === 'artwork' || request.action === 'lyrics')) emit('workbench', request) }
 function clearSearch(): void { queryDraft.value = ''; submitSearch() }
 async function restoreGallery(generation: number): Promise<void> {
   await nextTick()

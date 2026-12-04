@@ -250,3 +250,11 @@ test('歌词同步scope：实际Domain无SAB保旧逐曲guard，关闭或安装�
     if (closing) await closing
   }
 })
+
+test('专辑的缺词筛选保留已确认缺词与尚待检查并存的专辑', async t => {
+  const f = await fixture(t, 3), { owner } = f.domain()
+  assert.deepEqual(f.rows.map((_, index) => f.read(index)), ['true', 'false', 'unknown'])
+  const result = await owner.localAlbums!.queryAlbums({ ...query, filter: 'missing-lyrics' })
+  assert.equal(result.total, 1)
+  assert.equal(result.items[0]?.lyricsPresence, 'false')
+})

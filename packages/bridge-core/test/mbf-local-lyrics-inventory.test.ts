@@ -20,7 +20,9 @@ function fixture() {
 }
 test('歌词库存持久真实unknown false true而不是候选命中事实', async () => {
   const f = fixture()
-  assert.equal(await f.inventory.observe(f.scope), 'unknown'); assert.equal(f.control.persisted, 1)
+  assert.equal(await f.inventory.observe(f.scope), 'false', '已确认缺词不应被另一首未检查遮住'); assert.equal(f.control.persisted, 1)
+  f.facts[0]!.lrc = 'unknown'; assert.equal(await f.inventory.observe(f.scope), 'unknown')
+  f.facts[0]!.lrc = 'false'
   f.facts[1]!.lrc = 'false'; assert.equal(await f.inventory.observe(f.scope), 'false')
   f.facts.forEach(r => { r.embedded = 'true' }); assert.equal(await f.inventory.observe(f.scope), 'true')
 })

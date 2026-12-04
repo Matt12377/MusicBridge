@@ -249,7 +249,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const albumRuntime = createLocalAlbumOwnerRuntime({ repository: collection,
     ...(options.mobileSqlWorker ? { mobileSqlWorker: options.mobileSqlWorker } : {}), ...(options.collectionDatasetIdentity ? { datasetId: identity.datasetId } : {}), ...(sourceProjection ? { projection: sourceProjection } : {}),
     ...(options.assertAlbumReadActive ? { assertReadActive: options.assertAlbumReadActive } : {}),
-    lyricsInventory:{revision:()=>collection.localCatalog.privateLyricsInventoryRevision(identity.datasetId),
+    lyricsInventory:{details:(trackId,rootId,fileRevision)=>collection.localCatalog.privateLyricsInventoryDetails(identity.datasetId,trackId,rootId,fileRevision),revision:()=>collection.localCatalog.privateLyricsInventoryRevision(identity.datasetId),
       read:(trackId,rootId,fileRevision)=>collection.localCatalog.privateLyricsInventoryRead(identity.datasetId,trackId,rootId,fileRevision),
       ...(options.collectionDatasetIdentity && albumReadActive ? { withRead: <T>(read: () => T): T => collection.localCatalog.privateWithLyricsInventoryRead(identity.datasetId, read, () => {
         if (closing || !scanBootReady || options.assertAlbumReadActive !== albumReadActive) throw new CollectionError('INVENTORY_UNAVAILABLE', '歌词库存原Owner已停止或读取作者已变化。')
@@ -728,7 +728,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     await assertDirectory(entry,physical);assertWorkbench();entry.approval=proof;entry.ui=structuredClone(ui);return entry.root;
   }
   function cueDemuxer(relative:string):CueInputDemuxer {
-    const extension=path.extname(relative).toLowerCase(),value:Record<string,CueInputDemuxer>={'.wav':'wav','.wave':'wav','.aif':'aiff','.aiff':'aiff','.flac':'flac','.mp3':'mp3','.ogg':'ogg','.oga':'ogg','.opus':'ogg','.wv':'wv','.m4a':'mov','.mp4':'mov','.ape':'ape','.tta':'tta','.mpc':'mpc','.mpp':'mpc','.mp+':'mpc','.tak':'tak'};
+    const extension=path.extname(relative).toLowerCase(),value:Record<string,CueInputDemuxer>={'.wav':'wav','.wave':'wav','.aif':'aiff','.aiff':'aiff','.flac':'flac','.mp3':'mp3','.ogg':'ogg','.oga':'ogg','.opus':'ogg','.wv':'wv','.m4a':'mov','.mp4':'mov','.ape':'ape','.tta':'tta','.mpc':'mpc','.mpp':'mpc','.mp+':'mpc','.tak':'tak','.wma':'asf','.asf':'asf'};
     const demuxer=value[extension];if(!demuxer)throw new LocalWorkbenchPlanError('UNQUALIFIED_FORMAT','该CUE源未取得实际解码格式资格。');return demuxer;
   }
   async function sourceSha(fd:FileHandle,signal:AbortSignal):Promise<string>{
@@ -1237,6 +1237,10 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       case 'registry.issuePlan': {
         value = await registry.issuePlan(request.payload.draft, request.payload.capture);
         if (value.kind === 'ai') workbenchWriter!.originRoutes.registerAiPreviewPlan(value.planId);
+        if (value.kind === 'artwork') {
+          const artwork = request.payload.capture.artwork?.[0];
+          if (artwork?.providerSource) workbenchWriter!.originRoutes.registerProviderArtworkPlan(value.planId, artwork.providerSource);
+        }
         break;
       }
       case 'registry.apply': {
@@ -1253,6 +1257,20 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       case 'registry.getPlan': value = registry.getPlan(request.payload.planId); break;
       case 'registry.readArtworkCapture': value = registry.readArtworkCapture(request.payload); break;
       case 'registry.operations': value = registry.operations(); break;
+      case 'finder.locate': {
+        const resolved = await workbenchRead!.resolveCapture(request.payload, context);
+        const member = resolved.group.members.find(row => row.fact.summary.track.id === resolved.group.summary.representativeTrackId);
+        if (resolved.availability !== 'online' || !member) throw new DatasetWorkbenchWireError('NOT_READY');
+        const asset = member.fact.summary.asset, source = collection.sources.root(asset.sourceRootId);
+        const fact = resolved.directoryFacts.files.find(row => row.currentRelative === member.fact.relative && row.value.assetId === asset.id);
+        if (!source.authorized || !fact || fact.value.outcome !== 'accepted') throw new DatasetWorkbenchWireError('NOT_READY');
+        const filePath = path.resolve(source.path,member.fact.relative);
+        if (!filePath.startsWith(source.path.endsWith(path.sep) ? source.path : source.path+path.sep) || await realpath(filePath) !== filePath) throw new DatasetWorkbenchWireError('NOT_READY');
+        const physical = await readonlySourceCandidateMetadata(source,member.fact.relative), stat = await lstat(filePath,{bigint:true});
+        if (!stat.isFile() || physical.signature !== fact.value.signature) throw new DatasetWorkbenchWireError('NOT_READY');
+        await workbenchRead!.resolveCapture(request.payload,context);
+        value = {filePath,device:String(stat.dev),inode:String(stat.ino)}; break;
+      }
       case 'artwork.readLocal': {
         const resolved = await workbenchRead!.resolveCapture(request.payload, context), group = resolved.group;
         const source = await albumRuntime.artwork.readSources({ request: { albumKey: group.summary.id, rootId: group.summary.rootId, editionId: group.summary.editionId,

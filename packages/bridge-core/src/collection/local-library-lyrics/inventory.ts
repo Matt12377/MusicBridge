@@ -18,7 +18,7 @@ export class LocalLyricsInventory {
     await this.ports.inventory.persist(c, rows)
     const facts = rows.map(r => lyricsPresence(r.lrc, r.embedded))
     if (!facts.length) return 'unknown'
-    return facts.every(x => x === 'true') && facts.length > 0 ? 'true' : facts.some(x => x === 'unknown') ? 'unknown' : 'false'
+    return facts.includes('false') ? 'false' : facts.includes('unknown') ? 'unknown' : 'true'
   }
   async page(request: LocalLyricsInventoryRequest): Promise<LocalLyricsInventoryPage> {
     if (!isLocalLyricsCommandPayload('localLyrics.inventory', request)) throw new LocalLyricsError('INVALID')

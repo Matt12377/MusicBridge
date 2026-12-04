@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import LyricsWritePermission from './LyricsWritePermission.vue'
+import { ref, computed } from 'vue'
 import type { LocalWorkbenchLyrics } from '../../../composables/application/local-library-workbench/lyrics.js'
 import type { LocalWorkbenchLyricsResultInspection } from '../../../composables/application/local-library-workbench/types.js'
-const props = defineProps<{ model: LocalWorkbenchLyrics; inspection?: LocalWorkbenchLyricsResultInspection | null }>()
+const allowFileWrite = ref(false)
+const props = defineProps<{ model: LocalWorkbenchLyrics; trackId?: string; inspection?: LocalWorkbenchLyricsResultInspection | null }>()
 const sources = { netease: '网易云', qq: 'QQ音乐', kugou: '酷狗', kuwo: '酷我', lrclib: 'LRCLIB' }
 const presence = { unknown: '本地状态未知', false: '本地缺词', true: '已有本地歌词' }
 const states = { 'not-requested': '未请求', pending: '处理中', saved: '已保存', existing: '原文件已存在', failed: '失败', unknown: '未确认', cancelled: '已取消' }
@@ -44,9 +46,10 @@ function readResult(commandId: string): void { if (resultActionsAvailable.value)
   </section>
   <section v-else class="workbench-section" aria-label="专辑歌词工作台">
     <h3>查询与选择歌词</h3>
-    <p>候选不代表本地已有歌词。选择后明确保存同名LRC；WAV/FLAC可同时嵌入受保护副本，原标签、图片与音频保持。</p>
+    <LyricsWritePermission @change="allowFileWrite = $event; model.writePermission.value = $event" />
+    <p>先预览带时间的歌词，选好后保存同名 .lrc 文件。已有文件会保留。</p>
     <div class="workbench-controls">
-      <button type="button" :disabled="!model.scope.value || model.busy.value || model.pending.value" @click="model.query()">查询此专辑缺词</button>
+      <button type="button" :disabled="!model.scope.value || model.busy.value || model.pending.value" @click="model.query(props.trackId)">{{ props.trackId ? '查找这首歌的歌词' : '查询此专辑缺词' }}</button>
       <button v-if="model.session.value?.state === 'querying'" type="button" :disabled="model.locked.value" @click="model.cancelQuery()">停止查询</button>
       <button v-if="model.session.value" type="button" :disabled="model.busy.value" @click="model.refreshSession()">读取查询状态</button>
       <label><input v-model="model.embed.value" type="checkbox" :disabled="model.locked.value || !!model.originalSave.value">保存LRC后嵌入WAV/FLAC歌词</label>
@@ -55,7 +58,7 @@ function readResult(commandId: string): void { if (resultActionsAvailable.value)
     <p v-if="model.session.value?.state === 'querying'" role="status">正在读取五来源候选…</p>
     <article v-for="track in model.session.value?.tracks ?? []" :key="track.trackId" class="workbench-review-item">
       <h4>{{ track.title }}</h4><p>{{ presence[track.presence] }} · {{ matches[track.match] }}</p>
-      <ul aria-label="独立歌词来源结果"><li v-for="source in track.sources" :key="source.source">{{ sources[source.source] }} · {{ source.state === 'ok' ? '已返回' : source.state === 'failed' ? '失败' : source.state === 'budget' ? '超出读取限制' : source.state === 'cancelled' ? '已停止' : '暂不可用' }}</li></ul>
+      <p v-if="track.plainSidecar">已有纯文本歌词，没有可播放的时间戳。原文件会保留。</p><ul aria-label="独立歌词来源结果"><li v-for="source in track.sources" :key="source.source">{{ sources[source.source] }} · {{ source.state === 'ok' ? '已返回' : source.state === 'failed' ? '失败' : source.state === 'budget' ? '超出读取限制' : source.state === 'cancelled' ? '已停止' : '暂不可用' }}</li></ul>
       <div v-for="candidate in model.session.value?.candidates.filter(value => value.trackId === track.trackId) ?? []" :key="candidate.candidateId" class="workbench-controls">
         <label><input type="radio" :name="`lyrics-${track.trackId}`" :checked="track.selectedCandidateId === candidate.candidateId" :disabled="model.locked.value || model.busy.value || !!model.originalSave.value" @change="model.select(track.trackId, candidate.candidateId)">{{ sources[candidate.source] }} · {{ candidate.title }}<span v-if="nonempty(candidate.artist)"> · {{ candidate.artist }}</span><span v-if="nonempty(candidate.album)"> · {{ candidate.album }}</span> · {{ versions[candidate.version] }} · {{ candidate.language }}<span v-if="candidate.durationMs !== null"> · {{ Math.round(candidate.durationMs / 1000) }} 秒</span></label>
         <button type="button" @click="model.preview(candidate.candidateId)">预览正文</button>
@@ -63,7 +66,7 @@ function readResult(commandId: string): void { if (resultActionsAvailable.value)
       <button v-if="track.selectedCandidateId" type="button" :disabled="model.locked.value || !!model.originalSave.value" @click="model.select(track.trackId, null)">撤销此曲目选择</button>
     </article>
     <section v-if="model.detail.value" aria-label="歌词正文预览"><h4>{{ model.detail.value.candidate.title }} · {{ sources[model.detail.value.candidate.source] }}</h4><p><span v-if="nonempty(model.detail.value.candidate.artist)">{{ model.detail.value.candidate.artist }}</span><span v-if="nonempty(model.detail.value.candidate.album)"> · {{ model.detail.value.candidate.album }}</span><span v-if="model.detail.value.candidate.durationMs !== null"> · {{ Math.round(model.detail.value.candidate.durationMs / 1000) }} 秒</span></p><pre :key="JSON.stringify([model.session.value?.sessionId, model.detail.value.candidate.candidateId])" class="workbench-lyrics-body">{{ model.detail.value.body }}</pre></section>
-    <p v-if="model.selectedCount.value">已明确选择 {{ model.selectedCount.value }} 首；已有同名LRC不会被覆盖。</p>
+    <p v-if="model.selectedCount.value">已选 {{ model.selectedCount.value }} 首；已有同名LRC不会被覆盖。</p>
     <ul v-if="model.saveOperations.value.length" aria-label="原歌词持久操作">
       <li v-for="operation in model.saveOperations.value" :key="operation.request.commandId">
         {{ operation.request.sessionId }} · {{ operation.request.commandId }} · {{ operation.request.embed ? 'LRC与内嵌' : '仅LRC' }} · {{ saves[operation.receipt.state] }}

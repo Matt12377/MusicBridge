@@ -218,11 +218,11 @@ export function useLocalWorkbenchLyrics(options: {
     try { const next = await request('localLyrics.session.read', { sessionId: s.sessionId }); if (acceptSession(next, target, owner)) scheduleSession(owner) }
     catch { if (current(owner)) message() }
   }
-  async function query(): Promise<void> {
+  async function query(trackId?: string): Promise<void> {
     if (busy.value || pending.value || !scope.value || disposed) return
     const target = copy(scope.value), owner = ++generation
     busy.value = true; error.value = ''; detail.value = null; session.value = null; originalSave.value = null; receipt.value = null; saveOperations.value = []
-    try { const value = await request('localLyrics.query', { scope: target }); if (acceptSession(value, target, owner)) scheduleSession(owner) }
+    try { const value = await request('localLyrics.query', trackId === undefined ? { scope: target } : { scope: target, trackId }); if (acceptSession(value, target, owner)) scheduleSession(owner) }
     catch { if (current(owner)) message() }
     finally { if (current(owner)) busy.value = false }
   }
@@ -281,8 +281,10 @@ export function useLocalWorkbenchLyrics(options: {
     finally { writing.value = false }
     return saveOperations.value.every(row => row.discarded || saved(row.receipt))
   }
+  const writePermission = ref<boolean | null>(null)
   async function save(): Promise<boolean> {
     if (originalSave.value) return readOriginal()
+    if (writePermission.value === false) { error.value = '请先允许源文件写入，再保存歌词。'; return false }
     const s = session.value
     if (locked.value || busy.value || !s || s.state !== 'ready' || !selectedCount.value || disposed) return false
     const original = Object.freeze({ sessionId: s.sessionId, commandId: id(), embed: embed.value })
@@ -409,7 +411,7 @@ export function useLocalWorkbenchLyrics(options: {
     if (resultInspection.value && !originalResultKeyCurrent(resultInspection.value.key)) invalidateResultInspection()
   }, { flush: 'sync' })
   function dispose(): void { generation++; detailGeneration++; inventoryGeneration++; inventorySelectionGeneration++; invalidateResultInspection(); stopResultWatch(); clearTimeout(timer); disposed = true }
-  return { scope, library, availableLibraries, session, detail, receipt, originalSave, saveOperations, job, originalJob, jobHistory, canNewBatch, inventory, embed, error, notice,
+  return { writePermission, scope, library, availableLibraries, session, detail, receipt, originalSave, saveOperations, job, originalJob, jobHistory, canNewBatch, inventory, embed, error, notice,
     busy, writing, batchBusy, pending, locked, selectedCount, inventoryFilter, inventoryOffset,
     bind, setLibraries, chooseLibrary, query, refreshSession, preview, select, save, readOriginal, selectOriginal, retryFailed, retrySnapshot, cancelQuery, discard,
     startBatch, batchAction, newBatch, readJobHistory, readInventory, resultInspection, inspectOriginalResult, closeResultInspection, previewResultCandidate, readResultReceipt,

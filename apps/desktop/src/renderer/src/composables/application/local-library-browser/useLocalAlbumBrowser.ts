@@ -47,6 +47,8 @@ export function useLocalAlbumBrowserPages(options: LocalAlbumBrowserOptions) {
 }
 
 export interface CoverDropPageIntent {
+  artworkDrop?: LocalAlbumWorkbenchRequest['artworkDrop']
+  trackId?: string
   action: LocalAlbumWorkbenchRequest['action']
   albums: readonly LocalAlbumWorkbenchBatchTarget[]
   /** 原浏览回复的显示快照，仅用于详情读口，不参与写入许可。 */

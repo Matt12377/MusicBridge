@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { LOCAL_LYRICS_LIMITS, LOCAL_LYRICS_SOURCES } from '@music-bridge/contracts'
-import { LocalLyricsProviderSession, parseLocalLyricsSearch, parseLocalLyricsBody, localLyricsMatchScore } from '../src/collection/local-library-lyrics/providers.js'
+import { LocalLyricsSourcePool, LocalLyricsProviderSession, parseLocalLyricsSearch, parseLocalLyricsBody, localLyricsMatchScore } from '../src/collection/local-library-lyrics/providers.js'
 import type { LocalLyricsTrackCapture, LocalLyricsProviderTransportPort } from '../src/collection/local-library-lyrics/types.js'
 const raw = (v: unknown): Uint8Array => Buffer.from(JSON.stringify(v))
 const track: LocalLyricsTrackCapture = { trackId: 'track', title: '歌曲', artist: '艺人', album: '专辑', language: 'zh', version: 'original', durationMs: 120000, wholeTrack: false, format: 'flac', rootRevision: 'r', fileRevision: 'f', locationRevision: 'l', metadataRevision: 'm', lrc: 'false', embedded: 'false' }
@@ -111,7 +111,8 @@ test('跳过无词仍共享每源12总60及1MiB raw与64KiB正文边界',async()
   const session=new LocalLyricsProviderSession(port,()=>0),first=await session.track(track,new AbortController().signal);assert.equal(first.candidates.length,60);for(const source of LOCAL_LYRICS_SOURCES)assert.equal(first.candidates.filter(c=>c.view.source===source).length,12);assert.equal(joins.length,5);const before=calls.length;
   assert.deepEqual((await session.track({...track,trackId:'second'},new AbortController().signal)).sources.map(s=>s.state),Array(5).fill('budget'));assert.equal(calls.length,before);
   for(const size of [LOCAL_LYRICS_LIMITS.bodyBytes,LOCAL_LYRICS_LIMITS.bodyBytes+1]){
-    const body='a'.repeat(size);const limited:LocalLyricsProviderTransportPort={async request(source,operation,input){if(operation==='search')return raw(searches(source,source==='qq'?2:0));return raw('id'in input&&input.id==='mid-0'?{code:-1901}:{code:0,lyric:Buffer.from(body).toString('base64')})},async join(){}};
+    const prefix='[00:01.00]歌词\n[ar:', suffix=']'
+    const body=prefix+'a'.repeat(size-Buffer.byteLength(prefix+suffix))+suffix;const limited:LocalLyricsProviderTransportPort={async request(source,operation,input){if(operation==='search')return raw(searches(source,source==='qq'?2:0));return raw('id'in input&&input.id==='mid-0'?{code:-1901}:{code:0,lyric:Buffer.from(body).toString('base64')})},async join(){}};
     const r=await new LocalLyricsProviderSession(limited,()=>0).track(track,new AbortController().signal);assert.equal(r.candidates.length,size===LOCAL_LYRICS_LIMITS.bodyBytes?1:0);if(r.candidates.length)assert.equal(Buffer.byteLength(r.candidates[0]!.body),size);else assert.equal(r.sources.find(s=>s.source==='qq')!.state,'failed');
   }
   const search=raw(searches('qq',2)),empty={code:-1901,padding:''};empty.padding='x'.repeat(LOCAL_LYRICS_LIMITS.sourceRawBytes-search.byteLength-raw(empty).byteLength);let bodyCalls=0;
@@ -151,3 +152,30 @@ test('非有限wall或已失效不足1ms的context在私有transport前拒绝，
   try{assert.deepEqual((await new LocalLyricsProviderSession(port,()=>now).track(track,new AbortController().signal)).sources.map(s=>s.state),Array(5).fill('budget'));assert.equal(requests,0);}finally{clock.mock.restore()}
   const legacy:LocalLyricsProviderTransportPort={async request(source,operation,_input,_signal){return raw(fixtures[source][operation])},async join(){}};assert.equal((await new LocalLyricsProviderSession(legacy,()=>0).track(track,new AbortController().signal)).candidates.length,5);
 });
+
+
+test('繁简与再版匹配、串烧时长和文件名补全均受同录音身份约束', async () => {
+  const {lyricSearchText,lyricFileQuery,sameLyricTitle} = await import('../src/collection/local-library-lyrics/lyrics-query-identity.js')
+  assert.equal(lyricSearchText('林俊傑 學不會 樹上唱歌'), '林俊杰 学不会 树上唱歌')
+  assert.equal(sameLyricTitle('学不会','學不會',false,null),true)
+  assert.equal(sameLyricTitle('Medley','甲 / 乙',true,900),true)
+  assert.equal(sameLyricTitle('Medley','甲 / 乙',false,900),false)
+  assert.equal(sameLyricTitle('Medley','甲 / 乙',true,1800),false)
+  assert.equal(sameLyricTitle('Medley','甲 / 乙 (Live)',true,500),false)
+  const input={title:'Track 03',artist:'未知',albumArtist:'郭静',fileName:'03 - [郭静] 心墙.flac',durationMs:152000,whole:false,trackNumber:3}
+  assert.deepEqual(lyricFileQuery(input),{title:'心墙',artist:'郭静'})
+  assert.deepEqual(lyricFileQuery({...input,trackNumber:4}),{title:input.title,artist:input.artist})
+  assert.deepEqual(lyricFileQuery({...input,whole:true}),{title:input.title,artist:input.artist})
+})
+test('全库调度收到首个可信同步歌词后让出其余来源，冷却路不会立即再请求',async()=>{
+  let now=0
+  const pool=new LocalLyricsSourcePool(()=>now), seen:string[]=[]
+  const session=new LocalLyricsProviderSession({async request(source,op) {seen.push(source);return raw(fixtures[source][op])},async join(){}},()=>now)
+  const first=await session.track(track,new AbortController().signal,pool)
+  assert.ok(first.candidates.length);assert.equal(new Set(seen).size,1)
+  const cold=new LocalLyricsSourcePool(()=>now), signal=new AbortController().signal, attempts:string[]=[]
+  const none=async(source:typeof LOCAL_LYRICS_SOURCES[number])=>{attempts.push(source);return {source,state:'budget' as const,candidates:[]}}
+  await cold.dispatch(signal,none);assert.equal(attempts.length,5)
+  await cold.dispatch(signal,none);assert.equal(attempts.length,5)
+  now+=16000;await cold.dispatch(signal,none);assert.equal(attempts.length,10)
+})

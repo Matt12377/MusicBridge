@@ -64,7 +64,7 @@ function checkedRustResult(value: MetadataReadResult, input: MetadataWorkerInput
     || technical.bitsPerSample!==1 || ![2822400,3072000,5644800,6144000,11289600,12288000,22579200,24576000].includes(technical.sampleRateHz)
     || technical.channels>6 || !nonnegative(technical.durationSeconds) || technical.durationSeconds===0))return false;
   if(value.parserVersion===CUE_HEADER_METADATA_PARSER_VERSION)return input.cueInputMetadataEnabled===true
-    && ['TTA','TAK'].includes(technical.container) && Object.keys(value.fields).length===0 && value.coverEvidence.length===0;
+    && ['TTA','TAK','ASF'].includes(technical.container) && Object.keys(value.fields).length===0 && value.coverEvidence.length===0;
   return value.parserVersion===RUST_MEDIA_METADATA_PARSER_VERSION && (['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF'].includes(technical.container)
     || input.cueInputMetadataEnabled===true && ['OGG','WAVPACK','APE','MPC'].includes(technical.container));
 }

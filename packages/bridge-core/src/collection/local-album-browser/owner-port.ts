@@ -392,6 +392,8 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
         const page = sql.privateAlbumBrowserMembers(request, current); noteReadTiming('owner.sql.tracks', 'ok')
         const factsStartedAtMs = performance.now()
         let detailMs = 0, parametersMs = 0, compareMs = 0
+        const storedInventory = options.lyricsInventory
+        const inventory = current.roots.find(view => view.root.id === request.rootId)?.availability === 'ONLINE' ? options.lyricsInventory : undefined
         const items: dto.LocalAlbumTrackItem[] = page.items.map(member => {
           let startedAtMs = performance.now()
           const detail = catalog.trackDetail(member.fact.summary.track.id), summary = member.fact.summary
@@ -401,7 +403,9 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
           compareMs += performance.now() - startedAtMs; startedAtMs = performance.now()
           const fileParameters = scan.privateDisplayFileParameters(detail.track.id, detail.asset)
           parametersMs += performance.now() - startedAtMs
-          return { facts: { ...detail, fileParameters }, disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
+          const lyricsPresence = inventory?.read(detail.track.id, request.rootId, detail.asset.fileRevision)
+          const detailLyrics = storedInventory?.details?.(detail.track.id, request.rootId, detail.asset.fileRevision)
+          return { ...(detailLyrics?.plainSidecar ? {plainSidecar:true} : {}), ...(lyricsPresence ? { lyricsPresence } : {}), facts: { ...detail, fileParameters }, disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
       })
       for (const [action, elapsedMs] of [['albums.track-details', detailMs], ['albums.file-parameters', parametersMs], ['albums.track-compare', compareMs]] as const)
         logLibraryOperation('library', action, 'complete', { elapsedMs, count: items.length, slowAfterMs: 50 })

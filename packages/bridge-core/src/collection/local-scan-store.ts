@@ -239,7 +239,7 @@ const finiteNonnegative = (v: unknown): v is number => typeof v === 'number' && 
 export function isScanReadFacts(v: unknown): v is ScanReadFacts {
   if (!record(v) || !closed(v, ['technical', 'coverEvidence', 'readEvidence']) || !record(v.technical)
     || !closed(v.technical, ['container', 'codec', 'lossless', 'sampleRateHz', 'channels', 'bitsPerSample', 'durationSeconds', 'evidence'])
-    || typeof v.technical.container !== 'string' || !['FLAC', 'MPEG', 'MP4', 'WAVE', 'AIFF', 'DSF', 'DFF', 'OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK'].includes(v.technical.container)
+    || typeof v.technical.container !== 'string' || !['FLAC', 'MPEG', 'MP4', 'WAVE', 'AIFF', 'DSF', 'DFF', 'OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK','ASF'].includes(v.technical.container)
     || !text(v.technical.codec) || !(v.technical.lossless === null || typeof v.technical.lossless === 'boolean')
     || !finiteNonnegative(v.technical.sampleRateHz) || v.technical.sampleRateHz === 0 || !finiteNonnegative(v.technical.channels) || v.technical.channels === 0
     || !(v.technical.bitsPerSample === null || finiteNonnegative(v.technical.bitsPerSample))
@@ -269,7 +269,7 @@ function scanItemMatchesParser(item: ScanPreparedItem, parserVersion: unknown): 
   if (![METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION].includes(item.parserVersion as typeof METADATA_PARSER_VERSION | typeof CUE_HEADER_METADATA_PARSER_VERSION | typeof RUST_MEDIA_METADATA_PARSER_VERSION)) return false;
   // 拒收没有成功解析事实；复用仍由原签名、原parser和同SQL资产原件独立核验。
   if (container === undefined) return item.readFacts === null;
-  return ['TTA', 'TAK'].includes(container) ? item.parserVersion === CUE_HEADER_METADATA_PARSER_VERSION
+  return ['TTA', 'TAK','ASF'].includes(container) ? item.parserVersion === CUE_HEADER_METADATA_PARSER_VERSION
     : item.parserVersion === METADATA_PARSER_VERSION || item.parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION;
 }
 export function isScanPreparedItem(v: unknown): v is ScanPreparedItem {

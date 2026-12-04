@@ -411,11 +411,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       Number(directCount),Number(numberedSiblings),Number(trackSiblings))
   })
   install('mb_album_lyrics', (trackId, rootId, fileRevision) => {
-    if (!scope.lyricsInventory || typeof fileRevision !== 'string' || roots.get(String(rootId))?.availability !== 'ONLINE') return 0
+    if (!scope.lyricsInventory || typeof fileRevision !== 'string') return 0
+    if (roots.get(String(rootId))?.availability !== 'ONLINE') {
+      const last = scope.lyricsInventory.details?.(String(trackId), String(rootId), fileRevision)
+      return last?.presence === 'false' ? 1 : last?.presence === 'true' ? 2 : 0
+    }
     const observed = scope.lyricsInventory.read(String(trackId), String(rootId), fileRevision)
     if (!['unknown', 'false', 'true'].includes(observed)) return unavailable()
     return observed === 'true' ? 2 : observed === 'false' ? 1 : 0
   })
+  install('mb_album_lyrics_checked', (trackId,rootId,revision) => typeof revision === 'string'
+    ? scope.lyricsInventory?.details?.(String(trackId),String(rootId),revision)?.checkedAt ?? null : null)
   install('mb_album_parent', value => typeof value === 'string' && isLocalAlbumPrivateRelative(value) ? parent(value) : unavailable())
   install('mb_album_basename', value => basename(String(value)))
   install('mb_album_trim', value => typeof value === 'string' ? value.trim() : '')
@@ -570,6 +576,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
+      ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
       mb_album_fact_digest(${packed}) source_digest FROM source_metadata m JOIN local_catalog_tracks t ON t.id=m.id JOIN local_catalog_assets a ON a.id=t.asset_id),
     organization_paths(root_id,directory) AS(SELECT DISTINCT root_id,physical_directory FROM source_audio
       WHERE mb_album_organization(root_id)='artist' AND mb_album_directory_depth(physical_directory)<=64
@@ -594,6 +601,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
+      ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
       mb_album_fact_digest(${packed}) source_digest FROM source_metadata m JOIN local_catalog_tracks t ON t.id=m.id JOIN local_catalog_assets a ON a.id=t.asset_id)`
   const eventDirectory = (root:string,directory:string):string => organized
     ? `CASE WHEN mb_album_organization(${root})='album' THEN '' WHEN mb_album_organization(${root})='artist' THEN coalesce((SELECT b.directory FROM organization_boundaries b WHERE b.root_id=${root} AND b.physical_directory=${directory}),mb_album_event_boundary(${root},${directory})) ELSE ${directory} END`
@@ -613,11 +621,11 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
     member_evidence AS(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
       mb_album_track_formats(relative,raw_album,versions) audio_formats,
-      relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,
+      relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,lyrics_checked,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,
       mb_album_fact_digest(json_array(source_digest,json(relation_data),selected_revision,json(scan_json))) member_digest FROM prepared),
     members AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,raw_album,effective_artist,effective_album,effective_year,versions,audio_formats,
-      relation_id,edition_id,album_key,disc,track_number,track_named_audio,has_artwork,member_digest,lyrics_presence,
+      relation_id,edition_id,album_key,disc,track_number,track_named_audio,has_artwork,member_digest,lyrics_presence,lyrics_checked,
       ROW_NUMBER() OVER(PARTITION BY album_key ORDER BY coalesce(disc,1000001),coalesce(track_number,1000001),coalesce(relation_sequence,1000001),sort_relative,id) sequence FROM member_evidence),
     directories AS(SELECT root_id,directory,count(DISTINCT album_key) n,max(edition_id IS NOT NULL) has_edition,min(album_key) only_key FROM members GROUP BY root_id,directory),
     scan_files AS MATERIALIZED(${scanFiles}),
@@ -635,7 +643,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     events AS(SELECT * FROM directory_events UNION ALL SELECT root_id,directory,album_key,json_extract(payload,'$.revision'),0,NOT json_extract(payload,'$.alreadySplit'),0,json_object('kind','cue','relative',json_extract(payload,'$.relative'),'status',json_extract(payload,'$.status')) FROM cue_members UNION ALL SELECT * FROM name_events),
     seeds AS(SELECT album_key,root_id,edition_id,CASE WHEN edition_id IS NULL THEN directory ELSE NULL END directory,mb_album_trim(raw_album) raw_album FROM members UNION ALL SELECT album_key,root_id,NULL,directory,'' FROM events),
     identities AS(SELECT album_key,root_id,max(edition_id) edition_id,CASE WHEN max(edition_id) IS NOT NULL THEN NULL ELSE min(directory) END directory,max(raw_album) raw_album FROM seeds GROUP BY album_key),
-    member_summary AS(SELECT album_key,count(*) track_count,count(DISTINCT id) distinct_tracks,mb_album_artists(effective_artist ORDER BY sequence) artists,mb_album_consensus(effective_album) album_title,mb_album_consensus(effective_year) year,mb_album_versions(versions ORDER BY sequence) version_label,mb_album_formats(audio_formats) audio_formats,max(has_artwork) has_artwork,max(track_named_audio) track_named_audio,min(lyrics_presence) lyrics_presence,
+    member_summary AS(SELECT album_key,count(*) track_count,count(DISTINCT id) distinct_tracks,mb_album_artists(effective_artist ORDER BY sequence) artists,mb_album_consensus(effective_album) album_title,mb_album_consensus(effective_year) year,mb_album_versions(versions ORDER BY sequence) version_label,mb_album_formats(audio_formats) audio_formats,max(has_artwork) has_artwork,max(track_named_audio) track_named_audio,CASE WHEN max(lyrics_presence=1)=1 THEN 1 ELSE min(lyrics_presence) END lyrics_presence,sum(lyrics_presence=1) missing_tracks,sum(lyrics_presence=0) unchecked_tracks,max(lyrics_checked) checked_at,
       min(CASE WHEN sequence=1 THEN id END) representative_track_id,mb_album_hash(member_digest ORDER BY sequence) fingerprint FROM members GROUP BY album_key),
     event_summary AS(SELECT album_key,max(metadata_issue) metadata_issue,max(cue_unsplit) cue_unsplit,max(name_failed) name_failed,mb_album_hash(json_array(directory,revision,metadata_issue,cue_unsplit,name_failed) ORDER BY directory,revision) fingerprint FROM events GROUP BY album_key),
     group_facts AS MATERIALIZED(SELECT i.*,coalesce(m.track_count,0) track_count,coalesce(m.distinct_tracks,0) distinct_tracks,CASE WHEN i.edition_id IS NULL AND mb_album_organization(i.root_id) IN ('artist','album') AND coalesce(m.artists,'[]')='[]' AND mb_album_artist_fallback(i.root_id)<>'' THEN json_array(mb_album_artist_fallback(i.root_id)) ELSE coalesce(m.artists,'[]') END artists,
@@ -646,7 +654,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       mb_album_digest(json_array(i.album_key,i.root_id,mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,mb_album_organization_revision(i.root_id))) artwork_source_revision,
       i.directory='' AND coalesce(m.track_count,0)>0 AND coalesce(mb_album_organization(i.root_id),'')<>'album' loose_audio,coalesce(m.track_named_audio,0) track_named_audio,
       CASE WHEN mb_album_online(i.root_id)=1 THEN coalesce(m.lyrics_presence,0) ELSE 0 END lyrics_presence,
-      mb_album_online(i.root_id)=1 AND coalesce(m.track_count,0)>0 AND m.lyrics_presence=1 missing_lyrics,
+      coalesce(m.track_count,0)>0 AND m.lyrics_presence=1 missing_lyrics,
+      coalesce(m.missing_tracks,0) missing_tracks,coalesce(m.unchecked_tracks,0) unchecked_tracks,m.checked_at checked_at,
       m.representative_track_id,${membership} membership_digest,
       mb_album_digest(CASE WHEN mb_album_organization_revision(i.root_id) IS NULL THEN json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision) ELSE json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision,mb_album_organization_revision(i.root_id)) END) revision,
       mb_album_root_label(i.root_id) source_label,mb_album_online(i.root_id) online FROM identities i LEFT JOIN local_catalog_editions ed ON ed.id=i.edition_id LEFT JOIN member_summary m ON m.album_key=i.album_key LEFT JOIN event_summary e ON e.album_key=i.album_key)
@@ -859,13 +868,14 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     const available = Number(row.has_artwork) === 1, artworkState = available ? 'available' : Number(row.online) !== 1 ? 'source-unavailable' : Number(row.missing_artwork) === 1 ? 'missing' : 'unknown'
     const audioFormats = typeof row.audio_formats === 'string' ? JSON.parse(row.audio_formats) as dto.LocalAlbumAudioFormat[] : []
     const value: dto.LocalAlbumSummary = { id: String(row.album_key), kind: row.edition_id === null ? 'source-directory' : 'edition', rootId: String(row.root_id), editionId: row.edition_id === null ? null : String(row.edition_id), title: dto.isLocalCatalogText(row.title) ? row.title : '来源目录', artists: JSON.parse(String(row.artists)), year: row.year === null ? null : String(row.year), versionLabel: row.version_label === null ? null : String(row.version_label), sourceLabel: dto.isLocalCatalogText(row.source_label) ? row.source_label : '本地来源', trackCount: Number(row.track_count), representativeTrackId: row.representative_track_id === null ? null : String(row.representative_track_id), revision: String(row.revision), artworkAvailable: available, artworkState,
+      lyricsStats: {missing: Number(row.missing_tracks), unchecked: Number(row.unchecked_tracks), online: Number(row.online) === 1, checkedAt: typeof row.checked_at === 'string' ? row.checked_at : null},
       lyricsPresence: Number(row.lyrics_presence) === 2 ? 'true' : Number(row.lyrics_presence) === 1 ? 'false' : 'unknown',
       ...(audioFormats.length ? { audioFormats } : {}),
       statuses: statuses.filter((_, index) => Number(row[statusColumns[index]!]) === 1) }
     if (!dto.isLocalAlbumSummary(value)) return unavailable(); return value
   }
   install('mb_album_page_item', raw => JSON.stringify(summary(JSON.parse(String(raw)) as Record<string, unknown>)))
-  const publicSummaryColumns = ['album_key','edition_id','root_id','title','artists','year','version_label','audio_formats','source_label','track_count','distinct_tracks','representative_track_id','revision','online','lyrics_presence',...statusColumns]
+  const publicSummaryColumns = ['album_key','edition_id','root_id','title','artists','year','version_label','audio_formats','source_label','track_count','distinct_tracks','representative_track_id','revision','online','lyrics_presence','missing_tracks','unchecked_tracks','checked_at',...statusColumns]
   const pageFactJoins = `JOIN source_metadata m ON m.id=p.id JOIN local_catalog_tracks t ON t.id=p.id JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id ${selection}`
   const memberIndexColumns = ['id','asset_record_id','root_id','album_key','relation_id','directory','disc','track_number','sequence','cue_member','has_artwork',...(organized ? ['name_failed_member'] : [])]
   const cueMember = `EXISTS(SELECT 1 FROM cue_members c JOIN json_each(c.payload,'$.audioAssetIds') a WHERE c.album_key=p.album_key AND a.value=p.asset_record_id AND NOT json_extract(c.payload,'$.alreadySplit'))

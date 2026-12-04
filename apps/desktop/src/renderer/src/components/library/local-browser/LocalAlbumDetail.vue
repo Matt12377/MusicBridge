@@ -6,7 +6,7 @@ import type { LocalAlbumArtworkState, LocalAlbumSummary, LocalAlbumTrackItem } f
 import { localAlbumTrackPresentation } from '../../../composables/application/local-library-browser/presentation.js'
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { localAlbumIdentity, localAlbumIssueLabel, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
+import { albumArtworkDrop, localAlbumIdentity, localAlbumIssueLabel, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
@@ -32,6 +32,7 @@ const props = withDefaults(defineProps<{
   loadMoreError: '', stale: false, playbackPending: false, readAvailable: true,
   managementAvailable: true, showManagementActions: true, sourceUnavailable: false, sourceStatus: '目录状态暂未读取', backLabel: '本地专辑',
 })
+const trackLyrics = computed(() => new Map(props.tracks.map(item => [item.facts.track.id, item.lyricsPresence ?? 'unknown'] as const)))
 const emit = defineEmits<{
   back: []
   play: [trackId: string]
@@ -67,9 +68,10 @@ function requestPlayback(action: 'play' | 'queue' | 'play-next', trackId: string
   else emit('play-next', trackId)
 }
 function openTrack(trackId: string): void { if (itemsById.value.has(trackId)) emit('open-track', trackId) }
-function requestWorkbench(action: LocalAlbumWorkbenchRequest['action']): void {
-  if (!props.showManagementActions || !props.managementAvailable) return
-  emit('workbench', localAlbumWorkbenchRequest(props.album, action))
+function requestWorkbench(action: LocalAlbumWorkbenchRequest['action'], trackId?: string): void {
+  if (!props.managementAvailable || props.sourceUnavailable || props.stale || (!props.showManagementActions && action !== 'artwork' && action !== 'lyrics')) return
+  if (trackId && !itemsById.value.has(trackId)) return
+  emit('workbench', localAlbumWorkbenchRequest(props.album, action, trackId))
 }
 function retryArtwork(): void {
   if (!canRetryArtwork.value) return
@@ -131,21 +133,23 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
   <section class="roon-album-detail-view local-album-detail" aria-labelledby="local-album-detail-heading" @keydown.esc.stop.prevent="emit('back')">
     <button type="button" class="back-link" @click="emit('back')"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ props.backLabel }}</button>
     <div class="roon-album-detail-hero">
-      <div class="local-album-detail-cover">
+      <div class="local-album-detail-cover" @dragover.prevent @drop.stop.prevent="props.managementAvailable && !props.stale && !props.sourceUnavailable && emit('workbench', { ...localAlbumWorkbenchRequest(props.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })">
         <LocalAlbumArtwork :key="imageRetry" class="roon-artwork roon-album-detail-art" :artwork="props.artwork" :identity-key="artworkIdentity" :trace-key="desktopArtworkKey(artworkIdentity)" :source-state="artworkCoverage" :alt="`${props.album.title} 封面`" eager @image-error="imageFailed = true" />
         <button v-if="artworkError" type="button" class="secondary-button local-detail-cover-retry" :disabled="!canRetryArtwork" @click="retryArtwork">重试封面</button>
-        <button v-else-if="props.showManagementActions && (artworkCoverage === 'missing' || artworkCoverage === 'unknown' || props.artwork?.status === 'missing')" type="button" class="secondary-button local-detail-cover-retry" :disabled="!props.managementAvailable" @click="requestWorkbench('artwork')">{{ artworkCoverage === 'unknown' ? '查找封面' : '选择封面' }}</button>
+        <button v-else-if="props.managementAvailable && (artworkCoverage === 'missing' || artworkCoverage === 'unknown' || props.artwork?.status === 'missing')" type="button" class="secondary-button local-detail-cover-retry" :disabled="!props.managementAvailable" @click="requestWorkbench('artwork')">{{ artworkCoverage === 'unknown' ? '查找封面' : '补封面' }}</button>
       </div>
       <div class="roon-album-detail-copy">
         <div class="local-album-detail-heading">
           <h2 id="local-album-detail-heading" ref="heading" tabindex="-1">{{ props.album.title }}</h2>
           <p class="lede">{{ props.album.artists.join('、') || '未提供专辑艺术家' }}</p>
           <p class="roon-album-detail-meta">{{ localAlbumIdentity(props.album) }} · {{ props.total || props.album.trackCount }} 首</p>
+          <p v-if="props.album.lyricsStats" class="roon-album-detail-meta">同步歌词 · 缺 {{ props.album.lyricsStats.missing }} 首 · 待检查 {{ props.album.lyricsStats.unchecked }} 首<span v-if="!props.album.lyricsStats.online"> · 来源离线，{{ props.album.lyricsStats.checkedAt ? '最近检查于 ' + new Date(props.album.lyricsStats.checkedAt).toLocaleString('zh-CN') : '显示上次已知状态，检查时间未记录' }}</span></p>
           <p class="local-album-source-status" role="status">{{ props.sourceStatus }}<span v-if="props.stale"> · 正在显示上次成功读取的详情</span></p>
         </div>
         <div class="local-album-detail-controls">
           <div class="button-row local-album-detail-actions">
             <button type="button" class="primary-button" :disabled="!firstPlayableId || props.initialLoading" @click="requestPlayback('play', firstPlayableId)"><i class="bi bi-play-fill" aria-hidden="true"></i> {{ props.playbackPending ? '正在准备播放…' : '播放首曲' }}</button>
+            <button v-if="props.managementAvailable && !props.sourceUnavailable" type="button" class="secondary-button" :disabled="props.stale" @click="requestWorkbench('lyrics')">补齐本专辑缺词</button>
             <button v-if="props.showManagementActions" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('overview')"><i class="bi bi-sliders" aria-hidden="true"></i> 整理这张专辑</button>
             <button type="button" class="secondary-button" :disabled="sendingToRecording || !props.tracks.length" @click="sendAlbumToRecordingDraft"><i class="bi bi-vinyl" aria-hidden="true"></i> {{ sendingToRecording ? '正在发送…' : '发送到录音草稿' }}</button>
           </div>
@@ -159,7 +163,7 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
     </div>
 
     <p v-if="props.error || props.refreshError" class="persistent-error" role="alert">{{ props.error || props.refreshError }} <button type="button" class="inline-action" :disabled="props.initialLoading" @click="emit('retry')">重试曲目读取</button></p>
-    <LocalAlbumTrackList v-if="!props.error || props.tracks.length" :key="artworkIdentity" :tracks="tracks" :playable-track-ids="playableTrackIds" :busy="playbackLocked" :initial-loading="props.initialLoading" :loading-more="props.loadingMore" :has-more="props.hasMore" :total="props.total" :load-more-error="props.loadMoreError" @play="requestPlayback('play', $event.id)" @queue="requestPlayback('queue', $event.id)" @play-next="requestPlayback('play-next', $event.id)" @open-track="openTrack($event.id)" @load-more="emit('load-more')" />
+    <LocalAlbumTrackList v-if="!props.error || props.tracks.length" :key="artworkIdentity" :tracks="tracks" :repair-available="props.managementAvailable && !props.sourceUnavailable && !props.stale" :lyrics-presence="trackLyrics" @repair-lyrics="requestWorkbench('lyrics', $event)" :playable-track-ids="playableTrackIds" :busy="playbackLocked" :initial-loading="props.initialLoading" :loading-more="props.loadingMore" :has-more="props.hasMore" :total="props.total" :load-more-error="props.loadMoreError" @play="requestPlayback('play', $event.id)" @queue="requestPlayback('queue', $event.id)" @play-next="requestPlayback('play-next', $event.id)" @open-track="openTrack($event.id)" @load-more="emit('load-more')" />
 
     <details class="local-album-tools">
       <summary>{{ props.showManagementActions ? '版本、来源与整理工具' : '版本与来源' }}</summary>

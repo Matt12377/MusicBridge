@@ -10,7 +10,7 @@ export type MetadataParserVersion = typeof METADATA_PARSER_VERSION | typeof RUST
 /** Node 私有原始标签事实；不是公开 LocalMetadata 的真实性或512字符准入证明。 */
 export interface MetadataRawFields { title?: string; artist?: string; album?: string; year?: string; disc?: string; track?: string; albumArtist?: string; artists?: string[]; albumArtists?: string[] }
 export interface MetadataTechnical {
-  container: 'FLAC' | 'MPEG' | 'MP4' | 'WAVE' | 'AIFF' | 'DSF' | 'DFF' | 'OGG' | 'WAVPACK' | 'APE' | 'TTA' | 'MPC' | 'TAK'; codec: string;
+  container: 'FLAC' | 'MPEG' | 'MP4' | 'WAVE' | 'AIFF' | 'DSF' | 'DFF' | 'OGG' | 'WAVPACK' | 'APE' | 'TTA' | 'MPC' | 'TAK' | 'ASF'; codec: string;
   lossless: boolean | null; sampleRateHz: number; channels: number;
   bitsPerSample: number | null; durationSeconds: number | null;
   evidence: 'bounded-parser-reported';

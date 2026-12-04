@@ -127,7 +127,7 @@ function checkedEvidence(value: unknown, budget: MetadataReadBudget): MetadataRe
 function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
   const found = Object.keys(value); return found.length === keys.length && found.every(key => keys.includes(key));
 }
-const CONTAINERS = ['FLAC', 'MPEG', 'MP4', 'WAVE', 'AIFF', 'DSF', 'DFF', 'OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK'] as const;
+const CONTAINERS = ['FLAC', 'MPEG', 'MP4', 'WAVE', 'AIFF', 'DSF', 'DFF', 'OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK','ASF'] as const;
 function checkedMetadata(value: unknown, input: RustMetadataReadInput, budget: MetadataReadBudget): RustMetadataReadResult {
   if (!record(value) || !exactKeys(value, ['status', 'parserVersion', 'fields', 'technical', 'coverEvidence', 'readEvidence'])
     || value['status'] !== 'ok' || !record(value['fields']) || !record(value['technical']) || !Array.isArray(value['coverEvidence'])) throw new RustMediaWorkerError('WORKER_FAILED');
@@ -156,8 +156,8 @@ function checkedMetadata(value: unknown, input: RustMetadataReadInput, budget: M
     || facts['evidence'] !== 'bounded-parser-reported') throw new RustMediaWorkerError('WORKER_FAILED');
   const container = facts['container'] as MetadataTechnical['container'];
   if (['DSF', 'DFF'].includes(container) && (!input.dsdMetadataEnabled || facts['codec'] !== 'DSD' || facts['bitsPerSample'] !== 1 || facts['lossless'] !== true)
-    || ['OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK'].includes(container) && !input.cueInputMetadataEnabled) throw new RustMediaWorkerError('WORKER_FAILED');
-  const headerOnly = container === 'TTA' || container === 'TAK';
+    || ['OGG', 'WAVPACK', 'APE', 'TTA', 'MPC', 'TAK','ASF'].includes(container) && !input.cueInputMetadataEnabled) throw new RustMediaWorkerError('WORKER_FAILED');
+  const headerOnly = container === 'TTA' || container === 'TAK' || container === 'ASF';
   if (value['parserVersion'] !== (headerOnly ? CUE_HEADER_METADATA_PARSER_VERSION : RUST_MEDIA_METADATA_PARSER_VERSION)
     || headerOnly && (Object.keys(raw).length !== 0 || value['coverEvidence'].length !== 0)) throw new RustMediaWorkerError('WORKER_FAILED');
   let coverTotal = 0;

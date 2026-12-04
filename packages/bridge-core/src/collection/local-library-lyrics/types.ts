@@ -10,12 +10,12 @@ export interface LocalLyricsTrackCapture {
   format: 'wav' | 'flac' | 'other'; rootRevision: string; fileRevision: string
   locationRevision: string; metadataRevision: string; lrc: LocalLyricsPresence; embedded: LocalLyricsPresence
 }
-export interface LocalLyricsCapture { scope: LocalLyricsScope; authorityRef: object; epoch: string; fingerprint: string; tracks: readonly LocalLyricsTrackCapture[]; online: boolean }
+export interface LocalLyricsCapture { queries?: ReadonlyMap<string, { title: string; artist: string }>; scope: LocalLyricsScope; authorityRef: object; epoch: string; fingerprint: string; tracks: readonly LocalLyricsTrackCapture[]; online: boolean }
 export interface LocalLyricsLibraryCapture { library: LocalLyricsLibraryRequest; authorityRef: object; watermark: string; deadlineAtMs: number }
 export interface LocalLyricsCapturePort {
   capture(scope: LocalLyricsScope, originalCommandId?: string): Promise<LocalLyricsCapture>
   /** query受理后才执行完整物理盘点；仅同authorityRef原捕获，完成前不能select/save。 */
-  prepareQuery?(capture:LocalLyricsCapture,signal:AbortSignal):Promise<readonly LocalLyricsInventoryObservation[]>
+  prepareQuery?(capture:LocalLyricsCapture,signal:AbortSignal,trackId?:string):Promise<readonly LocalLyricsInventoryObservation[]>
   assertCurrent(capture: LocalLyricsCapture, originalCommandId?: string): Promise<void>
   captureLibrary(library: LocalLyricsLibraryRequest): Promise<LocalLyricsLibraryCapture>
   assertLibraryCurrent(capture: LocalLyricsLibraryCapture): Promise<void>
@@ -34,7 +34,12 @@ export interface LocalLyricsProviderTransportPort {
 export interface LocalLyricsSelectedBody { track: LocalLyricsTrackCapture; candidateId: string; source: LocalLyricsSource; body: string; sha256: string }
 export interface LocalLyricsSaveIntent { request: LocalLyricsSaveRequest; scope: LocalLyricsScope; captureFingerprint: string; selected: readonly LocalLyricsSelectedBody[]; fingerprint: string }
 export interface LocalLyricsSaveRecord { intent: LocalLyricsSaveIntent; receipt: LocalLyricsSaveReceipt; revision: number; physicalClosed: boolean; discarded: boolean }
-export interface LocalLyricsJobEntry { scope: LocalLyricsScope; state: 'pending' | 'saved' | 'review' | 'failed' | 'unknown'; saveRequest: LocalLyricsSaveRequest | null; sessionId: string | null; unresolved: 'review' | 'failed' | 'unknown' | null; sidecars: number; embedded: number }
+export interface LocalLyricsJobWork {
+  scope: LocalLyricsScope; state: 'pending' | 'saved' | 'review' | 'failed' | 'unknown'; saveRequest: LocalLyricsSaveRequest | null
+  sessionId: string | null; unresolved: 'review' | 'failed' | 'unknown' | null; sidecars: number; embedded: number
+}
+export interface LocalLyricsJobTrack extends LocalLyricsJobWork { trackId: string; identity: string; existing: boolean }
+export interface LocalLyricsJobEntry extends LocalLyricsJobWork { tracks?: LocalLyricsJobTrack[] }
 export interface LocalLyricsJobRecord { snapshot: LocalLyricsJobSnapshot; embed: boolean; watermark: string; deadlineAtMs: number; enumerationComplete: boolean; entries: readonly LocalLyricsJobEntry[] }
 export interface LocalLyricsJournalPort {
   readSave(commandId: string): Promise<LocalLyricsSaveRecord | null>
@@ -59,7 +64,7 @@ export interface LocalLyricsPendingCoverPort {
   readOriginal(capture: LocalLyricsCapture, commandId: string): Promise<LocalLyricsWriteState | null>
   hasPending(capture: LocalLyricsCapture): Promise<boolean>
 }
-export interface LocalLyricsInventoryObservation { trackId: string; lrc: LocalLyricsPresence; embedded: LocalLyricsPresence; fileRevision: string }
+export interface LocalLyricsInventoryObservation { checkedAt?: string; plainSidecar?: boolean; trackId: string; lrc: LocalLyricsPresence; embedded: LocalLyricsPresence; fileRevision: string }
 export interface LocalLyricsInventoryPort {
   inspect(capture: LocalLyricsCapture, signal: AbortSignal): Promise<readonly LocalLyricsInventoryObservation[]>
   /** 同一个原capture/CAS；删除或换库必须拒绝，不得创建被删除的库。 */

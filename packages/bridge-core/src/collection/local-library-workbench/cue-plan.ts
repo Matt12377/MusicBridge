@@ -60,6 +60,7 @@ export interface LocalCueSourceEncoding {
 /** MPC原本为有损编码；24bit FLAC只保存其实际解码结果，不宣称恢复原音质。 */
 export function isLocalCueSourceOutputPrecisionQualified(source: LocalCueSourceEncoding, output: LocalCueFormatQualification['codec']): boolean {
   if (['mp3', 'vorbis', 'opus'].includes(output)) return true
+  if (output === 'flac' && source.demuxer === 'asf' && ['wmav1', 'wmav2'].includes(source.codec) && source.sampleFormat === 'fltp') return true
   return /^(flt|dbl)/u.test(source.sampleFormat)
     ? source.bitsPerSample === 32 && ['pcm-wav', 'pcm-aiff'].includes(output)
     : source.bitsPerSample <= (['pcm-wav', 'pcm-aiff'].includes(output) ? 32 : 24)

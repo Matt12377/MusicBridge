@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumArtworkWindow, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import { createGridArtworkCache, GRID_ARTWORK_DECODED_BYTES, type GridArtworkSource } from '../../../composables/application/local-library-browser/grid-artwork-cache.js'
 import { useGridWindow } from '../../../composables/useGridWindow.js'
+import { albumArtworkDrop } from './presentation.js'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
 import { localAlbumIdentity, localAlbumIssueLabel, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
 
@@ -186,7 +187,7 @@ function retryArtwork(album: LocalAlbumSummary): void {
   emit('retry-artwork', album)
 }
 function requestWorkbench(request: LocalAlbumWorkbenchRequest): void {
-  if (!props.showManagementActions || !props.managementAvailable) return
+  if (!props.managementAvailable || (!props.showManagementActions && request.action !== 'artwork')) return
   emit('workbench', request)
 }
 function requestMore(manual = false): void {
@@ -287,13 +288,13 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
   <template v-else>
     <div ref="root" v-bind="grid.attrs.value" :style="grid.rootStyle.value" class="roon-album-grid local-album-grid" aria-label="本地专辑" :aria-busy="props.initialLoading || props.refreshing || props.loadingMore" @focusin="grid.onFocusIn" @focusout="grid.onFocusOut" @keydown="grid.onKeydown">
       <div v-for="{ item: album, index, style } in grid.rendered.value" :key="album.id" :data-grid-index="index" :style="style" class="local-album-grid-entry">
-        <button type="button" class="roon-album-card" :class="{ 'is-selected': props.selectedAlbumIds?.has(album.id) }" :data-local-album-id="album.id" :aria-label="`查看 ${album.title}，${localAlbumIdentity(album)}${props.selectedAlbumIds?.has(album.id) ? '，已选择' : ''}`" @click="emit('select', album, $event)">
+        <button type="button" class="roon-album-card" :class="{ 'is-selected': props.selectedAlbumIds?.has(album.id) }" :data-local-album-id="album.id" @dragover.prevent @drop.stop.prevent="props.managementAvailable && requestWorkbench({ ...localAlbumWorkbenchRequest(album, 'artwork'), artworkDrop: albumArtworkDrop($event) })" :aria-label="`查看 ${album.title}，${localAlbumIdentity(album)}${props.selectedAlbumIds?.has(album.id) ? '，已选择' : ''}`" @click="emit('select', album, $event)">
           <LocalAlbumArtwork :key="`${album.id}:${imageRetries[album.id] ?? 0}`" class="roon-artwork roon-album-art" :artwork="displayedArtworkFor(album)" :identity-key="requestIdentity(album)" :trace-key="desktopArtworkKey(requestIdentity(album))" :source-state="artworkCoverage(album)" :alt="`${album.title} 封面`" eager @image-error="onImageError(album, $event)" @image-load="onImageLoad(album, $event)" />
           <span class="roon-album-copy"><strong :title="album.title">{{ album.title }}</strong><small>{{ album.artists.join('、') || '未提供专辑艺术家' }}</small><small :title="localAlbumIdentity(album)">{{ localAlbumIdentity(album) }}</small><small v-if="localAlbumIssueLabel(album.statuses)" class="local-album-issue" :title="localAlbumIssueLabel(album.statuses)">{{ localAlbumIssueLabel(album.statuses) }}</small></span>
         </button>
         <button v-if="props.selectedAlbumIds" type="button" class="secondary-button local-album-select-action" role="checkbox" :aria-checked="props.selectedAlbumIds.has(album.id)" :aria-label="`${props.selectedAlbumIds.has(album.id) ? '取消选择' : '选择'} ${album.title}，${localAlbumIdentity(album)}`" :title="props.selectedAlbumIds.has(album.id) ? '取消选择这张专辑' : '选择这张专辑；Shift 连续选择'" @click.stop="emit('toggle-selection', album, $event)"><i :class="props.selectedAlbumIds.has(album.id) ? 'bi bi-check2-square' : 'bi bi-square'" aria-hidden="true"></i></button>
         <button v-if="hasImageError(album) || needsExplicitRetry(album)" type="button" class="secondary-button local-album-cover-action" :disabled="!canRetryArtwork(album)" :aria-label="`重试读取 ${album.title} 的封面`" @click="retryArtwork(album)">重试封面</button>
-        <button v-else-if="props.showManagementActions && (artworkCoverage(album) === 'missing' || artworkCoverage(album) === 'unknown' || artworkFor(album).status === 'missing')" type="button" class="secondary-button local-album-cover-action" :disabled="!props.managementAvailable" :aria-label="`为 ${album.title} ${artworkCoverage(album) === 'unknown' ? '查找或选择' : '选择'}封面`" @click="requestWorkbench(localAlbumWorkbenchRequest(album, 'artwork'))">{{ artworkCoverage(album) === 'unknown' ? '查找封面' : '选择封面' }}</button>
+        <button v-else-if="props.managementAvailable && (artworkCoverage(album) === 'missing' || artworkCoverage(album) === 'unknown' || artworkFor(album).status === 'missing')" type="button" class="secondary-button local-album-cover-action" :disabled="!props.managementAvailable" :aria-label="`为 ${album.title} ${artworkCoverage(album) === 'unknown' ? '查找' : '补'}封面`" @click="requestWorkbench(localAlbumWorkbenchRequest(album, 'artwork'))">{{ artworkCoverage(album) === 'unknown' ? '查找封面' : '补封面' }}</button>
       </div>
     </div>
     <div v-if="props.hasMore || props.reconciling" ref="sentinel" class="roon-library-more" :class="{ 'local-album-page-sentinel': !props.showPageStatus }" :aria-live="props.showPageStatus ? 'polite' : undefined">

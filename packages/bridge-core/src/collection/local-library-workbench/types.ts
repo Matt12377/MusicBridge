@@ -116,6 +116,7 @@ export interface LocalWorkbenchArtworkCapture {
   sourceLabel: string
   licenseLabel: string
   sourceIdentity?: string
+  providerSource?: import('@music-bridge/contracts').WorkbenchArtworkSource
   input?: { mime: 'image/png' | 'image/jpeg' | 'image/tiff' | 'image/webp'; bytes: number; sha256: string; converted: boolean }
 }
 /** Main/Core私有精确计划读取；公开候选ID和读取结果都不构成文件权限。 */

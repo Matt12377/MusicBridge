@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { useLocalSourceWrites } from '../src/renderer/src/composables/application/useLocalSourceWrites.js'
 import test from 'node:test'
 import * as publicContracts from '@music-bridge/contracts'
 import { readFileSync } from 'node:fs'
@@ -364,7 +365,7 @@ test('工作台原图片与分轨格式完整列出资格，只有Main明确合�
   await value.lookupArtwork('drop', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/tiff', label: '合成.tiff' })
   assert.deepEqual(imports, []); assert.match(value.error.value, /资格尚未接入/u)
   await value.lookupArtwork('drop', { bytes: new Uint8Array([1, 2, 3]), mime: 'image/webp', label: '合成.webp' })
-  assert.deepEqual(imports, ['image/webp']); assert.equal(value.selectedArtworkId.value, null); assert.equal(value.plan.value, null)
+  assert.deepEqual(imports, ['image/webp']); assert.equal(value.selectedArtworkId.value, artwork().candidateId); assert.equal(value.plan.value, null)
 })
 
 test('工作台图片展示拒绝任意网络URL；声明不可用端口即使存在函数也不调用', async t => {
@@ -384,15 +385,15 @@ test('封面聚合保留各来源失败和预览失败，独立iTunes重试保�
     artworkSources: ['douban-itunes', 'douban', 'itunes'].map(id => ({ id, kind: id === 'douban-itunes' ? 'aggregate' : 'provider', label: id, availability: { available: true } })),
     searchArtworkCandidates: async request => {
       searches.push({ sourceId: request.sourceId, country: request.country })
-      return { candidates: [artwork()], sources: request.sourceId === 'itunes' ? [{ source: 'itunes', country: request.country ?? 'US', status: 'ready', candidateCount: 1, previewFailureCount: 0, truncated: false, message: null }] : [
-        { source: 'douban', country: null, status: 'failed', candidateCount: 0, previewFailureCount: 0, truncated: false, message: '合成来源失败' },
-        { source: 'itunes', country: request.country ?? 'US', status: 'ready', candidateCount: 2, previewFailureCount: 1, truncated: true, message: '合成预览失败' },
-      ] }
+      const retried = searches.filter(item => item.sourceId==='itunes').length>1
+      return { candidates: request.sourceId==='itunes'?[artwork()]:[], sources: request.sourceId==='itunes'
+        ? [{source:'itunes',country:request.country??'US',status:'ready',candidateCount:retried?1:2,previewFailureCount:retried?0:1,truncated:!retried,message:retried?null:'合成预览失败'}]
+        : [{source:'douban',country:null,status:'failed',candidateCount:0,previewFailureCount:0,truncated:false,message:'合成来源失败'}] }
     },
   })); t.after(value.dispose); await value.open({ action: 'artwork', albums: [a] })
   await value.lookupArtwork('search', { sourceId: 'douban-itunes', query: '合成名称', country: 'JP' })
   assert.equal(value.artworkOutcomes.value[1]?.previewFailureCount, 1); await value.retryArtworkSource('itunes', 'JP')
-  assert.deepEqual(searches, [{ sourceId: 'douban-itunes', country: 'JP' }, { sourceId: 'itunes', country: 'JP' }])
+  assert.deepEqual(searches, [{ sourceId: 'douban', country: 'JP' }, { sourceId: 'itunes', country: 'JP' }, { sourceId: 'itunes', country: 'JP' }])
   assert.equal(value.artworkOutcomes.value.find(v => v.source === 'douban')?.status, 'failed'); assert.equal(value.artworkOutcomes.value.find(v => v.source === 'itunes')?.previewFailureCount, 0)
 })
 
@@ -414,7 +415,7 @@ test('真实工作台拖入HTTPS与粘贴data URI只发Main规范化合同，路
   await host.dispatch(zone, 'onPaste', { clipboardData: { files: [], getData: (kind: string) => kind === 'text/plain' ? image : '' } })
   assert.deepEqual(imported.map(request => 'text' in request ? request.text : null), ['https://example.invalid/explicit-cover.png', image])
   for (const text of ['file:///synthetic/cover.png', 'https://synthetic:synthetic@example.invalid/cover.png']) await value.lookupArtwork('drop', { text, label: '合成非法地址' })
-  assert.equal(imported.length, 2); assert.equal(applied.length, 0); assert.equal(value.selectedArtworkId.value, null)
+  assert.equal(imported.length, 2); assert.equal(applied.length, 0); assert.equal(value.selectedArtworkId.value, artwork().candidateId)
 })
 
 /** 合成SSR直接消费正式组件；不开App、不挂载mounted、不联网、不写编译产物。 */
@@ -427,6 +428,8 @@ function rendererComponent(url: URL): Component {
     // 合同包只有ESM入口；沿现有SFC host使用真实命名空间，不改生产exports或validator。
     if (name === '@music-bridge/contracts') return publicContracts
     if (name.endsWith('/SafeArtwork.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/SafeArtwork.vue', import.meta.url)) }
+    if (name.endsWith('/LyricsWritePermission.vue')) return {__esModule:true,default:rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LyricsWritePermission.vue',import.meta.url))}
+    if (name.endsWith('/useLocalSourceWrites.js')) return {useLocalSourceWrites}
     if (name.endsWith('/LocalAiReview.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalAiReview.vue', import.meta.url)) }
     if (name.endsWith('/LocalLyricsReview.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsReview.vue', import.meta.url)) }
     if (name.endsWith('/LocalLyricsBatchControl.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsBatchControl.vue', import.meta.url)) }
@@ -671,7 +674,7 @@ test('名称查询462：复制拒绝保编辑词与明确失败，越界组合�
 });
 
 // 直接派发正式SFC事件，Main端口为受控合同夹具；不证明Main抓图、解码、账号或原生拖放。
-test('封面拖入：File字节不可用时只复用同次已快照的HTTPS或data URI，原候选仍需明确选择', async t => {
+test('封面拖入：File字节不可用时只复用同次已快照的HTTPS或data URI，原候选直接暂存并等待明确保存', async t => {
   const imported: import('@music-bridge/contracts').LocalWorkbenchArtworkImportRequest[] = [], applied: unknown[] = []
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); return { ...artwork(request.capture.albumId), candidateId: 'fallback-candidate-' + imported.length } }, applyPlan: async request => { applied.push(request); return receipt(request, artworkPlan()) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] })
@@ -689,7 +692,7 @@ test('封面拖入：File字节不可用时只复用同次已快照的HTTPS或da
     const original = imported[before]!
     assert.ok('text' in original); assert.equal(original.text, text); assert.equal(original.datasetId, value.readback.value!.datasetId); assert.deepEqual(original.capture, value.focusedAlbum.value!.capture)
     assert.deepEqual(readKinds, ['text/uri-list', 'text/plain'], '两个文本必须在File await前各读取一次，不能借后续drag或clipboard')
-    assert.equal(value.selectedArtworkId.value, null); assert.equal(value.plan.value, null); assert.equal(applied.length, 0)
+    assert.equal(value.selectedArtworkId.value, value.artworkCandidates.value.at(-1)?.candidateId); assert.equal(value.plan.value, null); assert.equal(applied.length, 0)
     assert.match(value.notice.value, /候选已读取/u)
   }
 })
@@ -768,7 +771,7 @@ test('封面网页拖图：同次空文本drop传原引用，paste不借网页�
   await host.dispatch(zone(), 'onPaste', { clipboardData: transfer() }); assert.equal(imported.length, 1)
   await host.dispatch(zone(), 'onDrop', { dataTransfer: transfer([new File([new Uint8Array([1, 2])], '原图片.jpg', { type: 'image/jpeg' })]) })
   assert.equal(imported.length, 2); assert.ok('bytes' in imported[1]!); assert.equal('webCaptureId' in imported[1]!, false)
-  assert.equal(value.selectedArtworkId.value, null); assert.equal(value.plan.value, null); assert.equal(value.operations.value.length, 0)
+  assert.equal(value.selectedArtworkId.value, value.artworkCandidates.value.at(-1)?.candidateId); assert.equal(value.plan.value, null); assert.equal(value.operations.value.length, 0)
 })
 
 test('CD21实际Renderer网页按钮按分别availability走原search/capture，external不借navigate且不改候选计划', async t => {
@@ -836,11 +839,12 @@ test('原版四来源Tabs保持原顺序与真实聚合web身份，切换零look
     else { assert.ok(web); assert.equal(web.props['data-musicbridge-artwork-web-identity'], JSON.stringify([originalRead!.datasetId, originalRead!.albums[0]!.capture.albumId, originalRead!.albums[0]!.capture.readToken])) }
   }
   for (let index = 0; index < replicaSourceTabIds.length; index++) {
-    await host.dispatch(tabs()[index], 'onClick'); assert.equal(searches.length, index)
+    const before = searches.length
+    await host.dispatch(tabs()[index], 'onClick'); assert.equal(searches.length, before)
     await host.dispatch(form, 'onSubmit')
-    assert.equal(searches.length, index + 1)
-    assert.deepEqual(searches[index], { datasetId: originalRead!.datasetId, capture: originalRead!.albums[0]!.capture,
-      query: '原Tabs查询', sourceId: replicaSourceTabIds[index], country: 'JP' })
+    const ids = index === 0 ? value.artworkSources.value.filter(source=>source.kind==='provider' && source.availability.available).map(source=>source.id) : [replicaSourceTabIds[index]]
+    assert.deepEqual(searches.slice(before), ids.map(sourceId=>({datasetId:originalRead!.datasetId,capture:originalRead!.albums[0]!.capture,
+      query:'原Tabs查询',sourceId,country:'JP',...(index===0?{deferPreviews:true}:{})})))
   }
   assert.equal(value.readback.value, originalRead); assert.equal(commands(), 0); assert.equal(value.operations.value.length, 0)
 })
@@ -917,6 +921,6 @@ test('共享工作台默认仍用完整来源select，额外Provider可选且沿
   ;(select.props['onUpdate:modelValue'] as (sourceId: string) => void)('douban'); await host.settle(); assert.equal(searches.length, 0)
   await host.dispatch(form, 'onSubmit')
   assert.deepEqual(searches, [{ datasetId: originalRead!.datasetId, capture: originalRead!.albums[0]!.capture,
-    query: [a.artist, a.title].join(' '), sourceId: 'douban', country: 'US' }])
+    query: [a.artist, a.title].join(' '), sourceId: 'douban', country: 'US', deferPreviews: true }])
   assert.equal(value.readback.value, originalRead); assert.equal(commands(), 0); assert.equal(value.plan.value, null); assert.equal(value.operations.value.length, 0)
 })

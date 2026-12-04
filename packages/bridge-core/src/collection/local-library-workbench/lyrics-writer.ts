@@ -1,3 +1,4 @@
+import { parseLocalPlaybackLrc } from '../../library/local-timed-lyrics.js'
 import { createHash } from 'node:crypto'
 import * as dto from '@music-bridge/contracts'
 import type { DatasetIdentity } from '../../recording/dataset-identity.js'
@@ -64,6 +65,7 @@ export function createLocalWorkbenchLyricsWriter(options:LocalWorkbenchLyricsWri
     identity.assertCurrent();options.assertAccepting();if(closing||signal.aborted)throw new LocalLyricsError('CLOSED')
     assertSourceWritesMainActor(options.mainActor)
     const binding=original(kind,intent,selected)
+    if (!parseLocalPlaybackLrc(Buffer.from(selected.body, 'utf8')).lines.length) throw new LocalLyricsError('CONFLICT')
     if(retry){const before=await sourceFiles.readOriginal(binding);if(before?.state!=='failed')throw new LocalLyricsError('IN_FLIGHT')}
     try{
     const operation=await (retry?sourceFiles.prepareFailedRetry(binding,intent,selected,options.mainActor,signal):sourceFiles.prepare(binding,intent,selected,options.mainActor,signal))

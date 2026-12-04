@@ -9,7 +9,7 @@ export const LOCAL_LYRICS_LIMITS = Object.freeze({
 export type LocalLyricsPresence = 'unknown' | 'false' | 'true'
 export type LocalLyricsVersion = 'original' | 'live' | 'remix' | 'instrumental' | 'unknown'
 export interface LocalLyricsScope { datasetId: string; libraryId: string; albumId: string; captureId: string }
-export interface LocalLyricsQueryRequest { scope: LocalLyricsScope }
+export interface LocalLyricsQueryRequest { scope: LocalLyricsScope; trackId?: string }
 export interface LocalLyricsSelectionRequest { sessionId: string; trackId: string; candidateId: string | null }
 export interface LocalLyricsDetailRequest { sessionId: string; candidateId: string }
 export interface LocalLyricsSaveRequest { sessionId: string; commandId: string; embed: boolean }
@@ -25,6 +25,7 @@ export interface LocalLyricsCandidate {
 export interface LocalLyricsCandidateDetail { candidate: LocalLyricsCandidate; body: string }
 export interface LocalLyricsSourceResult { source: LocalLyricsSource; state: 'ok' | 'failed' | 'unavailable' | 'budget' | 'cancelled' }
 export interface LocalLyricsTrackView {
+  plainSidecar?: boolean
   trackId: string; title: string; presence: LocalLyricsPresence
   match: 'existing' | 'whole-track' | 'recommended' | 'review' | 'not-found' | 'failed' | 'unknown'
   candidateIds: readonly string[]; selectedCandidateId: string | null
@@ -52,7 +53,13 @@ export interface LocalLyricsJobOriginalEntry {
   scope: LocalLyricsScope; sessionId: string | null; saveRequest: LocalLyricsSaveRequest | null
 }
 export interface LocalLyricsJobRetryRequest { jobId: string; albumIds: readonly string[] }
+export type LocalLyricsTrackCounts = Record<'existing' | 'saved' | 'review' | 'failed' | 'pending' | 'unknown', number>
+export function isLocalLyricsTrackCounts(value: unknown): value is LocalLyricsTrackCounts {
+  const keys = ['existing', 'saved', 'review', 'failed', 'pending', 'unknown']
+  return own(value, keys) && keys.every(key => typeof value[key] === 'number' && Number.isSafeInteger(value[key]) && Number(value[key]) >= 0)
+}
 export interface LocalLyricsJobSnapshot {
+  trackCounts?: LocalLyricsTrackCounts
   jobId: string; library: LocalLyricsLibraryRequest
   state: 'queued' | 'running' | 'stopped' | 'complete' | 'partial' | 'unknown' | 'failed'
   totalAlbums: number; processedAlbums: number; savedAlbums: number
@@ -117,7 +124,7 @@ export function isLocalLyricsLibraryRequest(v: unknown): v is LocalLyricsLibrary
 export function isLocalLyricsCommandPayload(command: LocalLyricsCommand, v: unknown): boolean {
   try {
     switch (command) {
-      case 'localLyrics.query': return own(v, ['scope']) && isLocalLyricsScope(v.scope)
+      case 'localLyrics.query': return (own(v, ['scope']) || own(v, ['scope', 'trackId']) && isLocalLyricsId(v.trackId)) && isLocalLyricsScope(v.scope)
       case 'localLyrics.detail': return own(v, ['sessionId', 'candidateId']) && isLocalLyricsId(v.sessionId) && isLocalLyricsId(v.candidateId)
       case 'localLyrics.select': return own(v, ['sessionId', 'trackId', 'candidateId']) && isLocalLyricsId(v.sessionId) && isLocalLyricsId(v.trackId) && (v.candidateId === null || isLocalLyricsId(v.candidateId))
       case 'localLyrics.cancel': case 'localLyrics.session.read': return own(v, ['sessionId']) && isLocalLyricsId(v.sessionId)

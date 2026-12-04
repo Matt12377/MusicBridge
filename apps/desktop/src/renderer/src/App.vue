@@ -246,6 +246,8 @@ const workbenchPorts = shallowReactive<LocalWorkbenchPorts>({})
 const workbench = useLocalLibraryWorkbench({ ports: workbenchPorts, saveParticipants: [workbenchLibrary, workbenchLyrics, { pending: localLibrary.maintenanceLocked, locked: localLibrary.maintenanceLocked, save: async () => false, discard: () => !localLibrary.maintenanceLocked.value }] })
 const localLibraryViewMode = ref<'albums' | 'tracks'>('albums'), workbenchEntryError = ref(''), workbenchOpening = ref(false)
 const localLibrarySelectedTrackId = ref<string | null>(null)
+const inlineRepair = shallowRef<{ action: 'artwork' | 'lyrics'; trackId?: string; albumId: string } | null>(null)
+let repairTrigger: HTMLElement | null = null
 const localLibraryViewRef = ref<{ returnMaintenanceFocus(): void } | null>(null), coverDropViewRef = ref<{ returnMaintenanceFocus(): void; openManagementPanel(action: string): void; isManagementOpen(): boolean } | null>(null)
 let maintenanceUiGeneration = 0
 let maintenanceUiOpened: { action: LocalWorkbenchExistingAction; datasetId: string; generation: number; albums: string; target: unknown } | null = null
@@ -823,7 +825,8 @@ async function loadWorkspace(): Promise<boolean> {
   try { return await workspaceLoading } finally { workspaceLoading = null }
 }
 async function captureWorkbenchTargets(intent: CoverDropPageIntent): Promise<void> {
-  if (currentView.value !== 'coverdrop') return
+  const origin = currentView.value
+  if (origin !== 'coverdrop' && !(origin === 'local-library' && inlineRepair.value)) return
   const { albums: targets, action } = intent
   const owner = ++workbenchOpenGeneration
   workbenchOpening.value = true; workbenchEntryError.value = ''
@@ -836,7 +839,7 @@ async function captureWorkbenchTargets(intent: CoverDropPageIntent): Promise<voi
   let failureStage: keyof typeof readFailureMessages = 'initialization'
   try {
     if (!await loadWorkspace()) throw new Error('整理入口尚未就绪。')
-    if (owner !== workbenchOpenGeneration || currentView.value !== 'coverdrop') return
+    if (owner !== workbenchOpenGeneration || currentView.value !== origin) return
     const datasetId = workbenchLibrary.state.value?.datasetId
     if (!datasetId) throw new Error('工作库读取尚未确认。')
     if (!targets.length) {
@@ -845,7 +848,7 @@ async function captureWorkbenchTargets(intent: CoverDropPageIntent): Promise<voi
       failureStage = 'context'
       const selected = workbenchLibrary.selectedLibraryIds.value.length > 0
       const capture = await workbenchLibrary.captureLibraries()
-      if (owner !== workbenchOpenGeneration || currentView.value !== 'coverdrop') return
+      if (owner !== workbenchOpenGeneration || currentView.value !== origin) return
       if (workbenchLibrary.state.value?.datasetId !== datasetId || capture && capture.datasetId !== datasetId || selected && !capture) throw new Error('音乐库读取尚未确认。')
       if (capture?.lyricsLibraries.length === 1) workbenchLyrics.bind(null, capture.lyricsLibraries[0]!)
       return
@@ -856,18 +859,32 @@ async function captureWorkbenchTargets(intent: CoverDropPageIntent): Promise<voi
     const captured = descriptors.length === 1
       ? await window.musicBridge.localLibraryManagement('library.album.capture', descriptors[0]!)
       : await window.musicBridge.localLibraryManagement('library.albums.capture', { albums: descriptors })
-    if (owner !== workbenchOpenGeneration || currentView.value !== 'coverdrop') return
+    if (owner !== workbenchOpenGeneration || currentView.value !== origin) return
     if (captured.datasetId !== datasetId || workbenchLibrary.state.value?.datasetId !== datasetId) throw new Error('完整专辑所属工作库已变化。')
     const albums = captured.albums.map(value => value.album)
     failureStage = 'workspace'
-    await workbench.open({ action, albums }, captured)
-    if (owner !== workbenchOpenGeneration || currentView.value !== 'coverdrop') return
+    await workbench.open({ action: action === 'lyrics' ? 'overview' : action, albums }, captured)
+    if (owner !== workbenchOpenGeneration || currentView.value !== origin) return
     if (!workbench.isOpen.value || workbench.readback.value?.datasetId !== datasetId
       || workbench.readback.value.snapshotId !== captured.snapshotId) throw new Error('完整专辑读取尚未确认。')
     failureStage = 'context'
     if (workbenchLibrary.state.value?.datasetId !== datasetId) throw new Error('音乐库读取尚未确认。')
     // 专辑已有作者的完整readToken；打开它不预先捕获整个音乐库。
     bindWorkbenchLyrics()
+    if (action === 'artwork' && intent.artworkDrop) {
+      const drop = intent.artworkDrop
+      if ('error' in drop) workbench.error.value = drop.error
+      else if ('text' in drop) await workbench.lookupArtwork('drop', { text: drop.text, label: '拖入的封面' })
+      else {
+        const bytes = new Uint8Array(await drop.file.arrayBuffer())
+        if (owner !== workbenchOpenGeneration || currentView.value !== origin) return
+        await workbench.lookupArtwork('drop', { bytes, mime: drop.file.type, label: drop.file.name })
+      }
+    }
+    if (action === 'lyrics') {
+      workbench.setAction('lyrics')
+      await workbenchLyrics.query(intent.trackId)
+    }
   } catch { if (owner === workbenchOpenGeneration) {
     workbenchEntryError.value = readFailureMessages[failureStage]
     workbench.error.value = workbenchEntryError.value
@@ -881,8 +898,29 @@ function openAlbumWorkbench(request: LocalAlbumWorkbenchRequest): void {
   const browser = currentView.value === 'coverdrop' ? coverDropBrowser : albumBrowser
   const album = browser.items.value.find(value => value.id === request.albumId) ?? (browser.selectedAlbum.value?.id === request.albumId ? browser.selectedAlbum.value : null)
   if (!album) { ++workbenchOpenGeneration; workbenchOpening.value = false; workbenchEntryError.value = '所选专辑当前不在读取结果中，请刷新后重新打开。'; return }
-  coverDropPageEntry.request({ albums: [{ albumKey: album.id, rootId: album.rootId, revision: album.revision, kind: album.kind, title: album.title, artists: album.artists, editionId: album.editionId, representativeTrackId: album.representativeTrackId }], action: request.action, focusedAlbum: album })
+  const intent: CoverDropPageIntent = { albums: [{ albumKey: album.id, rootId: album.rootId, revision: album.revision, kind: album.kind, title: album.title, artists: album.artists, editionId: album.editionId, representativeTrackId: album.representativeTrackId }], action: request.action, focusedAlbum: album, trackId: request.trackId, ...(request.artworkDrop ? { artworkDrop: request.artworkDrop } : {}) }
+  if (currentView.value === 'local-library' && (request.action === 'lyrics' || request.action === 'artwork')) {
+    const repair = { action: request.action, albumId: album.id, trackId: request.trackId } as const
+    const open = () => {
+      repairTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      inlineRepair.value = repair
+      void captureWorkbenchTargets(intent)
+    }
+    if (workbench.requestLeave(open)) open()
+    return
+  }
+  coverDropPageEntry.request(intent)
 }
+watch(() => currentView.value === 'local-library',active => {
+  if (!active && inlineRepair.value) { inlineRepair.value = null; repairTrigger = null }
+})
+watch(() => workbench.isOpen.value, (open, previous) => {
+  if (!open && previous && inlineRepair.value) {
+    inlineRepair.value = null
+    void refreshLocalBrowserViews()
+    void nextTick(() => { if (repairTrigger?.isConnected) repairTrigger.focus({ preventScroll: true }); repairTrigger = null })
+  }
+})
 function openAlbumWorkbenchBatch(request: LocalAlbumWorkbenchBatchRequest): void {
   const browser = currentView.value === 'coverdrop' ? coverDropBrowser : albumBrowser, first = request.albums[0]
   const focusedAlbum = browser.items.value.find(value => value.id === first?.albumKey && value.rootId === first.rootId && value.revision === first.revision)
@@ -963,7 +1001,11 @@ function localMaintenanceOpened(action: Exclude<LocalWorkbenchExistingAction, 'f
     && localLibrary.relocationPlans.mode.value === action && localLibrary.relocationPlans.context.value?.datasetId === datasetId && !localLibrary.relocationPlans.contextFailed.value && !localLibrary.relocationPlans.datasetChanged.value
 }
 async function openOriginalMaintenance(action: LocalWorkbenchExistingAction, albums: readonly LocalWorkbenchAlbumRef[]): Promise<{ opened: true } | { opened: false; reason: string }> {
-  if (action === 'finder') return window.musicBridge.openLocalWorkbenchExisting({ action, albums })
+  if (action === 'finder') {
+    const page = workbench.readback.value, album = workbench.focusedAlbum.value
+    if (!page || !album || albums.length !== 1 || albums[0]?.albumId !== album.capture.albumId) return {opened:false,reason:'请重新打开要查看的专辑。'}
+    return window.musicBridge.openLocalWorkbenchExisting({action, albums, finderCapture:{datasetId:page.datasetId,capture:{...album.capture}}})
+  }
   const datasetId = workbenchLibrary.state.value?.datasetId, owner = maintenanceUiGeneration, selection = JSON.stringify(albums)
   const current = () => !!datasetId && currentView.value === 'coverdrop' && workbench.isOpen.value && !!coverDropViewRef.value
     && maintenanceUiGeneration === owner && workbenchLibrary.state.value?.datasetId === datasetId && JSON.stringify(workbench.albums.value) === selection
@@ -2111,7 +2153,6 @@ onUnmounted(() => {
 
         <LocalLibraryView @open-settings="navigate('settings')" :scan-jobs="initialScanJobs" :scan-status-error="initialScanStatusError" @updated="refreshLocalBrowserViews" v-else-if="currentView === 'local-library'" ref="localLibraryViewRef" v-model:view-mode="localLibraryViewMode" v-model:selected-track-id="localLibrarySelectedTrackId" :album-back-label="catalogAlbumNavigation.backLabel.value" @back-album="catalogAlbumNavigation.back" @select-album="catalogAlbumNavigation.clear" :workbench-entry-error="workbenchEntryError" :workbench-opening="workbenchOpening" external-relocation-dialog external-maintenance-dialogs external-session-lifecycle :browser="albumBrowser" :workspace="workbenchLibrary" @workbench="openAlbumWorkbench" @workbench-batch="openAlbumWorkbenchBatch" :session="localLibrary" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" />
 
-        <CoverDropView v-else-if="currentView === 'coverdrop'" ref="coverDropViewRef" :workbench-entry-error="workbenchEntryError" :workbench-opening="workbenchOpening" :session="localLibrary" :browser="coverDropBrowser" :workspace="workbenchLibrary" :model="workbench" :lyrics="workbenchLyrics" :lyrics-inspection="workbenchLyrics.resultInspection.value" :library-inspection="libraryResultInspection" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" @workbench="openAlbumWorkbench" @workbench-batch="openAlbumWorkbenchBatch" @inspect-lyrics-result="inspectLyricsResult" @close-lyrics-inspection="closeLyricsResultInspection" @inspect-library-result="inspectLibraryResult" @close-library-inspection="closeLibraryResultInspection" @updated="refreshLocalBrowserViews" />
 
         <CollectionView
           v-else-if="currentView === 'collection'"
@@ -2387,14 +2428,15 @@ onUnmounted(() => {
         />
 
         <SettingsView
-          v-else-if="currentView === 'settings'"
+          v-else-if="currentView === 'settings' || currentView === 'coverdrop'"
+          :studio-open="currentView === 'coverdrop'" @close-studio="navigate('settings')"
           :app-info="appInfo"
           :services-state="settingsServicesState"
           :workbench-library="workbenchLibrary"
           :local-relocation-session="localLibrary.relocationPlans"
           @updated="refreshLocalBrowserViews"
           @scan-observed="requestInitialScanRefresh(false)"
-          @organize-library="openAlbumWorkbench({ action: 'overview' })"
+          @organize-library="navigateSource({ type: 'coverdrop' })"
           :auth-state="authState"
           :account-state="accountState"
           :zones="zones"
@@ -2421,6 +2463,9 @@ onUnmounted(() => {
           @update:remote-auto-start="updateRemoteAutoStart"
           @update:remote-ssh-target="updateRemoteSshTarget"
         >
+          <template #coverdrop>
+            <CoverDropView ref="coverDropViewRef" :workbench-entry-error="workbenchEntryError" :workbench-opening="workbenchOpening" :session="localLibrary" :browser="coverDropBrowser" :workspace="workbenchLibrary" :model="workbench" :lyrics="workbenchLyrics" :lyrics-inspection="workbenchLyrics.resultInspection.value" :library-inspection="libraryResultInspection" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" @workbench="openAlbumWorkbench" @workbench-batch="openAlbumWorkbenchBatch" @inspect-lyrics-result="inspectLyricsResult" @close-lyrics-inspection="closeLyricsResultInspection" @inspect-library-result="inspectLibraryResult" @close-library-inspection="closeLibraryResultInspection" @updated="refreshLocalBrowserViews" />
+          </template>
           <template #application-tools>
             <button ref="commandOutboxTrigger" type="button" class="command-outbox-entry" aria-haspopup="dialog" @click="commandOutboxOpen = true">未确认操作</button>
           </template>
@@ -2481,7 +2526,7 @@ onUnmounted(() => {
       <button v-else-if="playbackFailureMessage" type="button" class="text-button" @click="navigate('diagnostics')">查看诊断</button>
       <button v-else type="button" class="text-button" aria-label="关闭播放请求提示" @click="catalogPlaybackRecovery.message.value = ''">关闭</button>
     </aside>
-    <LocalLibraryWorkbench v-if="currentView !== 'coverdrop' && (workbench.isOpen.value || workbench.leavePrompt.value)" :model="workbench" :lyrics="workbenchLyrics" :workspace="workbenchLibrary" :lyrics-inspection="workbenchLyrics.resultInspection.value" :library-inspection="libraryResultInspection"
+    <LocalLibraryWorkbench v-if="currentView !== 'coverdrop' && (workbench.isOpen.value || workbench.leavePrompt.value)" :repair="inlineRepair" :model="workbench" :lyrics="workbenchLyrics" :workspace="workbenchLibrary" :lyrics-inspection="workbenchLyrics.resultInspection.value" :library-inspection="libraryResultInspection"
       @inspect-lyrics-result="inspectLyricsResult" @close-lyrics-inspection="closeLyricsResultInspection" @inspect-library-result="inspectLibraryResult" @close-library-inspection="closeLibraryResultInspection">
       <template #library><LocalLibrarySettings :workspace="workbenchLibrary" :relocation-session="localLibrary.relocationPlans" management-only @updated="refreshLocalBrowserViews" @scan-observed="requestInitialScanRefresh(false)" @organize="openAlbumWorkbench({ action: 'overview' })" /><section aria-label="全库智能名称解析"><button type="button" :disabled="workbenchLibrary.pending.value || !!workbenchLibrary.originalJob.value || !workbenchLibrary.selectedLibraryIds.value.length" @click="workbenchLibrary.startAi(workbenchLibrary.settings.value?.backend ?? 'ollama')">为选中整个库的缺封面专辑批量解析名称</button></section></template>
     </LocalLibraryWorkbench>

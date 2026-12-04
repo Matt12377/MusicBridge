@@ -10,6 +10,7 @@ import type {
 } from '@music-bridge/contracts'
 
 export interface LocalLibraryWorkspaceApi {
+  queryLocalAlbumsVersioned?: (query: import('@music-bridge/contracts').LocalAlbumQuery) => Promise<import('@music-bridge/contracts').LocalAlbumVersionedPage>
   localLibraryManagement<C extends LocalLibraryManagementMainCommand>(command: C, payload: LocalLibraryManagementMainPayloads[C]): Promise<LocalLibraryManagementMainResults[C]>
   localNameSettings<C extends LocalNameSettingsCommand>(command: C, payload: LocalNameSettingsPayloads[C]): Promise<LocalNameSettingsResults[C]>
 }
@@ -43,6 +44,8 @@ const importPreparationFailureMessage = '文件夹准备未完成，尚未提交
 
 /** 全库捕获来自唯一Owner；UI页、搜索和选中100项不充作全库水位。 */
 export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceApi; makeCommandId?: () => string; storage?: Pick<Storage, 'getItem' | 'setItem'>; onChanged?: () => void; canChangeLibrary?: () => boolean }) {
+  const snapshotProgress = ref('')
+  let snapshotGeneration = 0
   const state = shallowRef<LocalLibraryManagementReadback | null>(null), capture = shallowRef<LocalLibraryCompleteCapture | null>(null)
   const selectedLibraryIds = ref<readonly string[]>([]), importChoice = shallowRef<LocalLibraryImportChoice | null>(null), role = ref<LocalLibraryRole>('catalog')
   const operations = shallowRef<readonly LocalLibraryManagementOperation[]>([]), originals = shallowRef<readonly OriginalMutation[]>([])
@@ -347,7 +350,35 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
   async function confirmImport(): Promise<boolean> { if (locked.value || disposed) return false; return importChoice.value ? mutate('library.import.confirm', { commandId: id(), choiceId: importChoice.value.choiceId, role: role.value }) : false }
   async function rename(libraryId: string, name: string): Promise<boolean> { if (locked.value || disposed) return false; return mutate('library.rename', { commandId: id(), libraryId, name: name.trim() }) }
   async function remove(ids = selectedLibraryIds.value): Promise<boolean> { if (locked.value || disposed) return false; return mutate('library.remove', { commandId: id(), libraryIds: [...ids] }) }
-  async function snapshot(libraryId: string, operation: 'load' | 'retry'): Promise<boolean> { if (locked.value || disposed) return false; return mutate(`library.snapshot.${operation}`, { commandId: id(), libraryId }) }
+  async function snapshot(libraryId: string, operation: 'load' | 'retry'): Promise<boolean> {
+    if (locked.value || disposed) return false
+    const serial = ++snapshotGeneration, datasetId = state.value?.datasetId
+    const latest = state.value?.libraries.find(library => library.libraryId === libraryId)?.latestSnapshotId
+    const active = () => !disposed && serial === snapshotGeneration && state.value?.datasetId === datasetId
+    snapshotProgress.value = operation === 'load' ? '正在核对上次扫描快照…' : '正在重试保存原快照…'
+    const applied = await mutate(operation === 'load' ? 'library.snapshot.load' : 'library.snapshot.retry', {commandId:id(),libraryId})
+    if (!active()) return applied
+    if (!applied || !options.api.queryLocalAlbumsVersioned || operation === 'retry') {
+      snapshotProgress.value = applied ? (operation === 'retry' ? '原快照已保存。' : '上次扫描快照已加载。') : '快照操作结果尚未确认。'
+      return applied
+    }
+    let read = 0, revision: string | undefined
+    try {
+      for (;;) {
+        const page = await options.api.queryLocalAlbumsVersioned({rootId:libraryId,query:'',filter:'all',offset:read,limit:100})
+        if (!active()) return false
+        if (latest !== state.value?.libraries.find(library => library.libraryId === libraryId)?.latestSnapshotId
+          || (revision !== undefined && revision !== page.revision)) throw new Error()
+        revision = page.revision
+        read += page.page.items.length
+        snapshotProgress.value = '快照已加载，正在读取目录中的专辑 ' + read + ' / ' + page.page.total
+        if (!page.page.hasMore && read === page.page.total) break
+        if (!page.page.hasMore || !page.page.items.length) throw new Error()
+      }
+      snapshotProgress.value = '上次扫描快照已加载，已读取 ' + read + ' 张专辑。'
+    } catch { if(active()) snapshotProgress.value = '快照已加载。专辑列表发生变化，请刷新查看。' }
+    return applied
+  }
   async function watchLibrary(libraryId: string, enabled: boolean): Promise<boolean> { if (locked.value || disposed) return false; return mutate('library.watch.set', { commandId: id(), libraryId, enabled }) }
   async function readOriginal(commandId: string): Promise<void> {
     if (writing.value || !originals.value.some(v => v.payload.commandId === commandId) || disposed) return
@@ -515,7 +546,7 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
   function dispose(): void { disposed = true; generation++ }
   return { state, capture, selectedLibraryIds, importChoice, role, operations, originals, job, originalJob, jobOffset,
     settings, settingsDraft, originalNameSave, scanConcurrency, nameDirty, busy, readFailed, writing, addingLibrary, addFeedback, removeFeedback, confirmedRemovedLibraryIds, error, notice, pending, locked, selectionLocked, unresolved,
-    read, selectLibrary, selectLibraries, selectLibraryAt, captureLibraries, prepareImport, addMusicLibrary, beginNativeImport, confirmImport, rename, remove, snapshot, watchLibrary, readOriginal,
+    snapshotProgress, read, selectLibrary, selectLibraries, selectLibraryAt, captureLibraries, prepareImport, addMusicLibrary, beginNativeImport, confirmImport, rename, remove, snapshot, watchLibrary, readOriginal,
     readNameSettings, editName, saveNameSettings, configureCloudKey, save, discard, startAi, startCue, startAllCue, jobAction, retryAllFailed, newBatch, dispose }
 }
 export type LocalWorkbenchLibrary = ReturnType<typeof useLocalWorkbenchLibrary>

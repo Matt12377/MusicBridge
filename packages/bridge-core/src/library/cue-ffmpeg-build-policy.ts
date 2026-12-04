@@ -35,17 +35,17 @@ export const CUE_FFMPEG_CONFIGURE = Object.freeze([
   '--disable-coreimage', '--disable-appkit', '--disable-avfoundation',
   '--enable-avcodec', '--enable-avformat', '--enable-avfilter', '--enable-swresample',
   '--enable-libmp3lame', '--enable-libvorbis', '--enable-libopus',
-  '--enable-protocol=fd', '--enable-demuxer=flac,mp3,ogg,wv,wav,aiff,mov,ape,tta,mpc,mpc8,tak',
+  '--enable-protocol=fd', '--enable-demuxer=flac,mp3,ogg,wv,wav,aiff,mov,ape,tta,mpc,mpc8,tak,asf',
   '--enable-muxer=flac,mp3,ogg,wv,wav,aiff,ipod,null,pcm_s16le,pcm_s24le,pcm_s32le',
   '--enable-parser=flac,mpegaudio,opus,vorbis,tak',
-  '--enable-decoder=flac,alac,mp3float,vorbis,opus,wavpack,ape,tta,mpc7,mpc8,tak,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be',
+  '--enable-decoder=flac,alac,mp3float,vorbis,opus,wavpack,ape,tta,mpc7,mpc8,tak,wmav1,wmav2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be',
   '--enable-encoder=flac,alac,libmp3lame,libvorbis,libopus,wavpack,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be',
   '--enable-filter=aresample,aformat,anull,atrim,asetpts,pan,abuffer,abuffersink',
   '--install-name-dir=@rpath', '--extra-cflags=-mmacosx-version-min=13.0',
   '--extra-ldflags=-mmacosx-version-min=13.0 -Wl,-rpath,@executable_path/../lib',
 ] as const)
 /** 独立CUE输入闭集；新增解码不增加公开输出编码或网络协议。 */
-export const CUE_INPUT_DEMUXERS = Object.freeze(['wav', 'aiff', 'flac', 'mp3', 'ogg', 'wv', 'mov', 'ape', 'tta', 'mpc', 'mpc8', 'tak'] as const)
+export const CUE_INPUT_DEMUXERS = Object.freeze(['wav', 'aiff', 'flac', 'mp3', 'ogg', 'wv', 'mov', 'ape', 'tta', 'mpc', 'mpc8', 'tak', 'asf'] as const)
 export const CUE_NATIVE_STAGE_MS = 180000
 export const CUE_NATIVE_WHOLE_MS = 480000
 export const CUE_NATIVE_RAW_BYTES = 16 * 1024 * 1024

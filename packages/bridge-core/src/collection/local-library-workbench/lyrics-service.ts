@@ -1,4 +1,6 @@
+import { lyricFileQuery } from '../local-library-lyrics/lyrics-query-identity.js'
 import * as dto from '@music-bridge/contracts'
+import { parseLocalPlaybackLrc } from '../../library/local-timed-lyrics.js'
 import type { DatasetIdentity } from '../../recording/dataset-identity.js'
 import { assertLocalWorkbenchCatalogOwner, type LocalCatalogStore } from '../local-catalog-store.js'
 import type { CollectionRepository } from '../repository.js'
@@ -102,7 +104,7 @@ export interface LocalWorkbenchLyricsServiceOptions {
   observeOriginalCapture?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>):Promise<void|readonly LocalLyricsInventoryObservation[]>
   /** 生产作者只回读同SQL持久原组，冷恢复不靠过期lease或另签readToken。 */
   resolveOriginalCapture?(scope:dto.LocalLyricsScope):Promise<{resolved:Readonly<LocalWorkbenchResolvedReadCapture>;fingerprint?:string}>
-  prepareQuery?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal):Promise<readonly LocalLyricsInventoryObservation[]>
+  prepareQuery?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,trackId?:string):Promise<readonly LocalLyricsInventoryObservation[]>
   /** 只供原save/snapshot显式重试，不将旧capture替换成新readToken或新范围。 */
   resolveSavedCapture?(scope:dto.LocalLyricsScope,originalCommandId:string):Promise<{resolved:Readonly<LocalWorkbenchResolvedReadCapture>;fingerprint:string}>
   /** 自身变化仅按这条原command的真实CLOSED publication解释。 */
@@ -135,6 +137,7 @@ export function createLocalWorkbenchLyricsService(options:LocalWorkbenchLyricsSe
     if(resolved.datasetId!==datasetId||resolved.capture.albumId!==scope.albumId||resolved.group.summary.id!==scope.albumId
       ||resolved.capture.rootId!==scope.libraryId||resolved.capture.readToken!==readToken)throw new LocalLyricsError('STALE')
     const byTrack=new Map(resolved.group.members.map(m=>[m.fact.summary.track.id,m]))
+    const queries = new Map<string, { title: string; artist: string }>()
     const tracks=resolved.capture.members.flatMap(m=>{
       if(m.trackId===null)return []
       const group=byTrack.get(m.trackId)
@@ -143,13 +146,17 @@ export function createLocalWorkbenchLyricsService(options:LocalWorkbenchLyricsSe
       const technical=file?.value.readFacts?.technical
       const presence=options.catalog.privateLyricsTrackFacts(datasetId,m.trackId,scope.libraryId,m.fileRevision)
       const title=m.title??'',artist=m.artist??'',album=m.album??''
+      const durationMs = technical?.durationSeconds == null ? null : Math.round(technical.durationSeconds * 1000)
+      const whole = group.fact.summary.track.segment !== null || resolved.group.summary.statuses.includes('cue-unsplit')
+      queries.set(m.trackId, lyricFileQuery({ title, artist, albumArtist: group.fact.summary.metadata.albumArtist,
+        fileName: m.fileName, trackNumber: group.trackNumber, durationMs, whole }))
       return [{trackId:m.trackId,title,artist,album,language:'',version:version(title),durationMs:technical?.durationSeconds===null||technical?.durationSeconds===undefined?null:Math.round(technical.durationSeconds*1000),
         wholeTrack:group.fact.summary.track.segment!==null||resolved.group.summary.statuses.includes('cue-unsplit'),format:technical?.container==='FLAC'?'flac' as const:technical?.container==='WAVE'?'wav' as const:'other' as const,
         rootRevision:m.rootRevision,fileRevision:m.fileRevision,locationRevision:m.locationRevision,metadataRevision:m.metadataRevision,lrc:presence.lrc,embedded:presence.embedded}]
     })
     if(tracks.length!==resolved.group.members.length)throw new LocalLyricsError('STALE')
     const fingerprint=frozen?.fingerprint??lyricsDigest(lyricsCanonical([options.ownerEpoch,resolved.datasetRevision,resolved.capture]))
-    const authorityRef=Object.freeze({}),value:LocalLyricsCapture={scope:structuredClone(scope),authorityRef,epoch:options.ownerEpoch,fingerprint,tracks,online:resolved.availability==='online'}
+    const authorityRef=Object.freeze({}),value:LocalLyricsCapture={scope:structuredClone(scope),authorityRef,epoch:options.ownerEpoch,fingerprint,tracks,queries,online:resolved.availability==='online'}
     checkLyricsCapture(value);captures.set(authorityRef,{resolved,readToken,fingerprint,...(!saved||originalCommandId===undefined?{}:{originalCommandId})})
     if(!saved){const observed=await options.observeOriginalCapture?.(value,resolved);check()
       if(observed){const rows=new Map(observed.map(row=>[row.trackId,row]));if(observed.length!==tracks.length||rows.size!==tracks.length||tracks.some(track=>rows.get(track.trackId)?.fileRevision!==track.fileRevision))throw new LocalLyricsError('STALE')
@@ -168,7 +175,7 @@ export function createLocalWorkbenchLyricsService(options:LocalWorkbenchLyricsSe
   }
   const ports:LocalLyricsPorts={
     capture:{capture,assertCurrent,
-      ...(options.prepareQuery?{async prepareQuery(value:LocalLyricsCapture,signal:AbortSignal){await assertCurrent(value);const rows=await options.prepareQuery!(value,original(value).resolved,signal);check();if(signal.aborted)throw new LocalLyricsError('CLOSED');await assertCurrent(value);return rows}}:{}),
+      ...(options.prepareQuery?{async prepareQuery(value:LocalLyricsCapture,signal:AbortSignal,trackId?:string){await assertCurrent(value);const rows=await options.prepareQuery!(value,original(value).resolved,signal,trackId);check();if(signal.aborted)throw new LocalLyricsError('CLOSED');await assertCurrent(value);return rows}}:{}),
       async captureLibrary(library){check();if(!dto.isLocalLyricsLibraryRequest(library)||library.datasetId!==datasetId)throw new LocalLyricsError('STALE');const value=await options.library.capture(library);check();if(lyricsCanonical(value.library)!==lyricsCanonical(library)||!Number.isFinite(value.deadlineAtMs)||value.deadlineAtMs<=now())throw new LocalLyricsError('STALE');await options.library.assertCurrent(value);return value},
       async assertLibraryCurrent(value){check();if(value.library.datasetId!==datasetId)throw new LocalLyricsError('STALE');await options.library.assertCurrent(value);check()},
       async libraryPage(value,cursor){check();await options.library.assertCurrent(value);const page=await options.library.page(value,cursor);check();await options.library.assertCurrent(value);return page}},
@@ -335,8 +342,9 @@ export function createLocalWorkbenchRootLyricsRuntime(options:LocalWorkbenchRoot
         resourceIndex:record.resources.findIndex(r=>r.rootId===a.sourceRootId&&r.relative===g.fact.relative)}
     });return captureLocalLyricsPhysicalGroup({members,resources})
   }
-  async function readResource(root:RootCapability,relative:string,signal:AbortSignal,expected?:LocalLyricsPhysicalResource|null){
+  async function readResource(root:RootCapability,relative:string,signal:AbortSignal,expected?:LocalLyricsPhysicalResource|null,inspectLyrics=true){
     const commandId=randomUUID(),claimId=randomUUID();let pin:LocalLyricsPhysicalResource|null=null,embedded:dto.LocalLyricsPresence='unknown',lrc:dto.LocalLyricsPresence='unknown'
+    let plainSidecar = false
     await withReadonlySourcePublicationClaims([{root,relative,...(expected?{expectedSignature:expected.signature}:{})}],signal,async(verify,files)=>{
       const file=files[0]!;checkSignal(signal);const info=await file.handle.stat({bigint:true})
       if(info.size<1n||info.size>BigInt(LOCAL_LYRICS_PHYSICAL_LIMITS.sourceBytes))throw new LocalLyricsError('BUDGET')
@@ -344,9 +352,10 @@ export function createLocalWorkbenchRootLyricsRuntime(options:LocalWorkbenchRoot
       while(offset<Number(info.size)){checkSignal(signal);const {bytesRead}=await file.handle.read(chunk,0,Math.min(chunk.length,Number(info.size)-offset),offset);if(!bytesRead)throw new LocalLyricsError('STALE');h.update(chunk.subarray(0,bytesRead));offset+=bytesRead}
       await verify();pin={rootId:root.id,relative,sha256:h.digest('hex'),bytes:offset,signature:rootSignature(info),birthtimeNs:String(info.birthtimeNs),permissionMode:String(info.mode&0o7777n),uid:String(info.uid),gid:String(info.gid),dev:String(info.dev),ino:String(info.ino)}
       if(expected&&!rootSame(expected,pin))throw new LocalLyricsError('STALE')
+      if (!inspectLyrics) return
       const resolvedFormat=inspectingFormat.get(root.id+'\0'+relative)
       if(resolvedFormat){const receipt=await options.tags.run({fd:file.handle.fd,commandId,claimId,assertCurrent:async()=>{checkSignal(signal);await verify()}},resolvedFormat,null,signal);await options.tags.join(commandId)
-        if(receipt.exitCode!==0||!receipt.pidClosed||!receipt.actorFdsClosed)throw new LocalLyricsError('CLOSED');embedded=typeof receipt.values.LYRICS==='string'&&receipt.values.LYRICS.trim()?'true':'false'}
+        if(receipt.exitCode!==0||!receipt.pidClosed||!receipt.actorFdsClosed)throw new LocalLyricsError('CLOSED');embedded=typeof receipt.values.LYRICS==='string'&&parseLocalPlaybackLrc(Buffer.from(receipt.values.LYRICS,'utf8')).status==='ready'?'true':'false'}
       const dot=relative.lastIndexOf('.'),sidecar=dot>relative.lastIndexOf('/')?relative.slice(0,dot)+'.lrc':null
       if(sidecar!==null){
         let exists=true;try{const stat=await lstat(path.join(root.path,sidecar),{bigint:true});if(!stat.isFile()||stat.isSymbolicLink())throw new LocalLyricsError('STALE')}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')exists=false;else throw error}
@@ -354,26 +363,32 @@ export function createLocalWorkbenchRootLyricsRuntime(options:LocalWorkbenchRoot
         else await withReadonlySourcePublicationClaims([{root,relative:sidecar}],signal,async(verifyLrc,held)=>{
           const handle=held[0]!.handle,stat=await handle.stat({bigint:true});if(stat.size>BigInt(dto.LOCAL_LYRICS_LIMITS.bodyBytes))throw new LocalLyricsError('BUDGET')
           const raw=Buffer.alloc(Number(stat.size));let at=0;while(at<raw.length){checkSignal(signal);const read=await handle.read(raw,at,raw.length-at,at);if(!read.bytesRead)throw new LocalLyricsError('STALE');at+=read.bytesRead}
-          const text=new TextDecoder('utf-8',{fatal:true}).decode(raw);await verifyLrc();lrc=text.trim()?'true':'false'
+          await verifyLrc();lrc=parseLocalPlaybackLrc(raw).status==='ready'?'true':'false'
+          plainSidecar = lrc === 'false' && raw.length > 0 && raw.toString('utf8').trim().length > 0
         })
       }
       await verify();checkSignal(signal)
-    },()=>options.tags.join(commandId));return {pin,lrc,embedded}
+    },()=>options.tags.join(commandId));return {pin,lrc,embedded,plainSidecar}
   }
   // 格式来自原Owner完整scan readFacts，不接受Renderer给出的格式或路径。
   const inspectingFormat=new Map<string,LocalAudioTagFormat|null>()
-  async function inspect(resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,expected?:readonly LocalLyricsRootResource[]){
-    checkSignal(signal);const resources:LocalLyricsRootResource[]=[],values=new Map<string,{lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence}>()
+  async function inspect(resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,expected?:readonly LocalLyricsRootResource[],inspectDetails=false,trackId?:string){
+    checkSignal(signal)
+    const resources:LocalLyricsRootResource[]=[],values=new Map<string,Pick<LocalLyricsInventoryObservation,'lrc'|'embedded'|'checkedAt'|'plainSidecar'>>()
+    const selected = trackId && resolved.group.members.find(member => member.fact.summary.track.id === trackId)
+    if (trackId && !selected) throw new LocalLyricsError('STALE')
+    const checkedAt = new Date().toISOString()
     for(const location of sourceLocations(resolved)){
       const key=location.rootId+'\0'+location.relative,fact=resolved.directoryFacts.files.find(f=>f.currentRelative===location.relative),technical=fact?.value.readFacts?.technical
       inspectingFormat.set(key,rootTagFormat(technical?.container,technical?.codec))
-      let observed:{pin:LocalLyricsPhysicalResource|null;lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence}={pin:null,lrc:'unknown',embedded:'unknown'}
-      try{if(resolved.availability==='online')observed=await readResource(await sourceRoot(location.rootId),location.relative,signal,expected?.find(r=>r.rootId===location.rootId&&r.relative===location.relative)?.pin)}
+      const inspectFile = !selected || (location.relative === selected.fact.relative && location.rootId === selected.fact.summary.asset.sourceRootId)
+      let observed:{pin:LocalLyricsPhysicalResource|null;lrc:dto.LocalLyricsPresence;embedded:dto.LocalLyricsPresence;plainSidecar?:boolean}={pin:null,lrc:'unknown',embedded:'unknown'}
+      try{if(resolved.availability==='online')observed=await readResource(await sourceRoot(location.rootId),location.relative,signal,expected?.find(r=>r.rootId===location.rootId&&r.relative===location.relative)?.pin,inspectFile)}
       catch(error){if(error instanceof SourcePublicationUnverified||signal.aborted||error instanceof LocalLyricsError&&['CLOSED','STALE'].includes(error.code))throw error}
       if(observed.pin&&fact&&observed.pin.signature!==fact.value.signature)throw new LocalLyricsError('STALE')
-      resources.push({...location,pin:observed.pin});values.set(key,{lrc:observed.lrc,embedded:observed.embedded})
+      resources.push({...location,pin:observed.pin});values.set(key,{lrc:observed.lrc,embedded:observed.embedded,...(inspectDetails && inspectFile && observed.pin ? {checkedAt,plainSidecar: !!observed.plainSidecar} : {})})
     }
-    const observations=resolved.group.members.map(m=>{const value=values.get(m.fact.summary.asset.sourceRootId+'\0'+m.fact.relative)!;return {trackId:m.fact.summary.track.id,fileRevision:m.fact.summary.asset.fileRevision,...value}})
+    const observations=resolved.group.members.map(m=>{const value=trackId && m.fact.summary.track.id!==trackId ? catalog.privateLyricsTrackFacts(identity.datasetId,m.fact.summary.track.id,resolved.capture.rootId,m.fact.summary.asset.fileRevision) : values.get(m.fact.summary.asset.sourceRootId+'\0'+m.fact.relative)!;return {trackId:m.fact.summary.track.id,fileRevision:m.fact.summary.asset.fileRevision,...value}})
     checkSignal(signal);return {resources,observations}
   }
   async function observe(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>){
@@ -382,21 +397,30 @@ export function createLocalWorkbenchRootLyricsRuntime(options:LocalWorkbenchRoot
     originalReferences.set(capture.authorityRef,{resolved,managementCapture:f.managementCapture,fingerprint:capture.fingerprint,scope:structuredClone(capture.scope)})
     // 本阶段仅核原SQL，query不用等Native完成才获得原sessionId。
   }
-  async function prepareQuery(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal){
+  async function prepareQuery(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,trackId?:string){
     const reference=originalReferences.get(capture.authorityRef)
     if(!reference||capture.epoch!==options.ownerEpoch||reference.fingerprint!==capture.fingerprint||!rootSame(reference.scope,capture.scope)||!rootSame(reference.resolved,resolved))throw new LocalLyricsError('STALE')
     await frozen(capture.scope);checkSignal(signal)
     const old=catalog.privateLyricsRootRead(identity,'original-capture',rootKey(capture.scope)),current=old?reconcile(old):undefined
-    const collected=await tracked(capture.scope.libraryId,signal,s=>inspect(current?.resolved??resolved,s,current?.resources));checkSignal(signal)
-    if(old)return collected.observations
-    const record:LocalLyricsRootCaptureRecord={schema:1,kind:'original-capture',datasetId:identity.datasetId,key:rootKey(capture.scope),revision:1,scope:structuredClone(capture.scope),ownerEpoch:options.ownerEpoch,
-      fingerprint:capture.fingerprint,resolved:structuredClone(resolved),managementCapture:reference.managementCapture,resources:collected.resources,observations:collected.observations}
-    const existing=catalog.privateLyricsRootRead(identity,'original-capture',record.key)
-    if(existing){if(!rootSame(existing.resolved,record.resolved)||!rootSame(existing.resources,record.resources)||existing.fingerprint!==record.fingerprint)throw new LocalLyricsError('STALE')}
-    else catalog.privateLyricsRootCompareAndSwap(identity,record,null)
-    if(!rootSame(catalog.privateLyricsRootRead(identity,'original-capture',record.key),existing??record))throw new LocalLyricsError('STALE')
+    const collected=await tracked(capture.scope.libraryId,signal,s=>inspect(current?.resolved??resolved,s,current?.resources,true,trackId));checkSignal(signal)
+    if(!old){
+      const record:LocalLyricsRootCaptureRecord={schema:1,kind:'original-capture',datasetId:identity.datasetId,key:rootKey(capture.scope),revision:1,scope:structuredClone(capture.scope),ownerEpoch:options.ownerEpoch,
+        fingerprint:capture.fingerprint,resolved:structuredClone(resolved),managementCapture:reference.managementCapture,resources:collected.resources,observations:collected.observations.map(({trackId,fileRevision,lrc,embedded}) => ({trackId,fileRevision,lrc,embedded}))}
+      const existing=catalog.privateLyricsRootRead(identity,'original-capture',record.key)
+      if(existing){if(!rootSame(existing.resolved,record.resolved)||!rootSame(existing.resources,record.resources)||existing.fingerprint!==record.fingerprint)throw new LocalLyricsError('STALE')}
+      else catalog.privateLyricsRootCompareAndSwap(identity,record,null)
+      if(!rootSame(catalog.privateLyricsRootRead(identity,'original-capture',record.key),existing??record))throw new LocalLyricsError('STALE')
+    }
     const inventoryKey=lyricsDigest(lyricsCanonical([capture.scope.libraryId,capture.scope.albumId])),prior=catalog.privateLyricsRecord(identity.datasetId,'inventory',inventoryKey) as LocalLyricsInventoryRecord|null
-    catalog.privateLyricsCompareAndSwap(identity.datasetId,'inventory',{scope:structuredClone(capture.scope),captureFingerprint:capture.fingerprint,revision:prior?prior.revision+1:0,observations:collected.observations},prior?.revision??null)
+    // 检查结果相同就复用原核验时间，避免同一首歌被反复打开时刷新整库的目录修订。
+    const previous = new Map(prior?.observations.map(row => [row.trackId,row]))
+    for (const row of collected.observations) {
+      const known = previous.get(row.trackId)
+      if (known?.checkedAt && known.fileRevision === row.fileRevision && known.lrc === row.lrc && known.embedded === row.embedded
+        && !!known.plainSidecar === !!row.plainSidecar) row.checkedAt = known.checkedAt
+    }
+    if(!prior || prior.captureFingerprint!==capture.fingerprint || !rootSame(prior.observations,collected.observations))
+      catalog.privateLyricsCompareAndSwap(identity.datasetId,'inventory',{scope:structuredClone(capture.scope),captureFingerprint:capture.fingerprint,revision:prior?prior.revision+1:0,observations:collected.observations},prior?.revision??null)
     return collected.observations
   }
   function intentFor(commandId:string,scope:dto.LocalLyricsScope){const value=catalog.privateLyricsRecord(identity.datasetId,'save',commandId) as LocalLyricsSaveRecord|null

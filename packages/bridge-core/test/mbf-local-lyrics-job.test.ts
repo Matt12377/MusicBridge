@@ -63,7 +63,7 @@ test('歌词job停止实际abort并join在途请求且保完整checkpoint', asyn
   const waiting = new Promise<void>(resolve => { const prior = f.ports.providers.request; f.ports.providers.request = (...args) => { resolve(); return prior(...args) } })
   await waiting
   const result = await f.jobs.stop(accepted.jobId)
-  assert.equal(result.state, 'stopped'); assert.equal(result.totalAlbums, 3); assert.equal(f.calls.writer, 0); assert.equal(f.calls.joined, 5)
+  assert.equal(result.state, 'stopped'); assert.equal(result.totalAlbums, 3); assert.equal(f.calls.writer, 0); assert.ok(f.calls.provider >= 1 && f.calls.provider <= 3); assert.equal(f.calls.joined, f.calls.provider)
 })
 test('歌词job原UNKNOWN跨cold resume只查原写入id不重新Provider或writer', async t => {
   const f = jobFixture(); t.after(async () => { await f.jobs.close(); await f.service.close() })
@@ -104,8 +104,10 @@ test('歌词job迟到成功回执保未选曲review与每专辑计数不重复',
   await f.jobs.resume('late-job'); await f.jobs.wait('late-job')
   const result = await f.jobs.read('late-job')
   assert.equal(result?.savedAlbums, 0); assert.equal(result?.sidecars, 3)
-  assert.deepEqual([f.calls.provider, f.calls.writer], before)
+  assert.equal(f.calls.writer, before[1]); assert.equal(result?.trackCounts?.review, 3)
+  const settled = [f.calls.provider, f.calls.writer]
   await f.jobs.resume('late-job'); await f.jobs.wait('late-job')
+  assert.deepEqual([f.calls.provider, f.calls.writer], settled)
   assert.equal((await f.jobs.read('late-job'))?.sidecars, 3)
 })
 test('歌词job原整体期限与watermark不因resume重置', async t => {

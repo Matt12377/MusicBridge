@@ -102,7 +102,7 @@ export function installLocalArtworkHandlers<E>(options: {
       const found=await provider.search(query,entry.abort.signal); alive(); let result=publicContext(context);
       if (found.length>2) throw new Error('远程封面候选超出预算。');
       for (const item of found) {
-        if (!(providerId==='commons-cc0-v1'?dto.isCommonsArtworkSource(item.source):dto.isCoverArtArchiveSource(item.source)) || item.bytes.length>dto.LOCAL_ARTWORK_INPUT_BYTES) throw new Error('远程封面来源无效。');
+        if (dto.isWorkbenchArtworkSource(item.source) || !(providerId==='commons-cc0-v1'?dto.isCommonsArtworkSource(item.source):dto.isCoverArtArchiveSource(item.source)) || item.bytes.length>dto.LOCAL_ARTWORK_INPUT_BYTES) throw new Error('远程封面来源无效。');
         const sourceIdentity=createHash('sha256').update(JSON.stringify([item.source,createHash('sha256').update(item.bytes).digest('hex')])).digest('hex');
         const label=dto.isCommonsArtworkSource(item.source) ? `Wikimedia Commons · ${item.source.title.slice(0,470)}` : `Cover Art Archive · ${item.source.releaseTitle.slice(0,240)} · ${item.source.artist.slice(0,200)}`;
         try { result=await stage(datasetId,target,item.bytes,'provider',sourceIdentity,label,alive,item.source,entry.abort.signal); }

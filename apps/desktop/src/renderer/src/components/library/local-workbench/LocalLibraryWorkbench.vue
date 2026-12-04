@@ -11,7 +11,7 @@ import type { LocalWorkbenchLibrary } from '../../../composables/application/loc
 import { localWorkbenchExistingActionLabels, localWorkbenchFieldLabels, localWorkbenchResultLabels, type LocalWorkbenchController } from '../../../composables/application/local-library-workbench/controller.js'
 import type { LocalWorkbenchPane, LocalWorkbenchExistingAction, LocalWorkbenchLyricsResultKey, LocalWorkbenchLyricsResultInspection, LocalWorkbenchLibraryResultKey, LocalWorkbenchLibraryResultInspection } from '../../../composables/application/local-library-workbench/types.js'
 
-const props = withDefaults(defineProps<{ model: LocalWorkbenchController; lyrics?: LocalWorkbenchLyrics; workspace?: LocalWorkbenchLibrary; lyricsInspection?: LocalWorkbenchLyricsResultInspection | null; libraryInspection?: LocalWorkbenchLibraryResultInspection | null; presentation?: 'dialog' | 'page'; artworkSourcePresentation?: 'select' | 'original-tabs' }>(), { presentation: 'dialog', artworkSourcePresentation: 'select' })
+const props = withDefaults(defineProps<{ model: LocalWorkbenchController; lyrics?: LocalWorkbenchLyrics; workspace?: LocalWorkbenchLibrary; lyricsInspection?: LocalWorkbenchLyricsResultInspection | null; libraryInspection?: LocalWorkbenchLibraryResultInspection | null; repair?: { action: 'artwork' | 'lyrics'; albumId: string; trackId?: string } | null; presentation?: 'dialog' | 'page'; artworkSourcePresentation?: 'select' | 'original-tabs' }>(), { presentation: 'dialog', artworkSourcePresentation: 'select' })
 const emit = defineEmits<{ close: []; 'inspect-lyrics-result': [key: LocalWorkbenchLyricsResultKey]; 'close-lyrics-inspection': []; 'inspect-library-result': [key: LocalWorkbenchLibraryResultKey]; 'close-library-inspection': [] }>()
 const dialog = ref<HTMLElement>(), heading = ref<HTMLElement>()
 const currentDialog = (): HTMLDialogElement | null => props.presentation === 'dialog' && dialog.value?.tagName === 'DIALOG' ? dialog.value as HTMLDialogElement : null
@@ -187,12 +187,13 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
   <component :is="props.presentation === 'page' ? 'section' : 'dialog'" ref="dialog" class="local-library-workbench" :class="{ 'is-page': props.presentation === 'page' }" aria-labelledby="local-workbench-title" aria-describedby="local-workbench-target" tabindex="-1" @cancel.prevent="close">
     <slot name="header" :artwork-query="artworkQuery" :copy-query="copyQuery" :copy-notice="copyNotice">
     <header class="workbench-header">
-      <div><p class="workbench-muted">本地音乐 · 整理工作台</p><h2 id="local-workbench-title" ref="heading" tabindex="-1">{{ model.albums.value.length === 0 ? '音乐库整理' : model.albums.value.length === 1 ? model.albums.value[0]?.title || '专辑整理' : '选中专辑的整理' }}</h2></div>
+      <div><p class="workbench-muted">{{ props.repair ? (props.repair.action === 'lyrics' ? '本地音乐 · 补歌词' : '本地音乐 · 补封面') : '本地音乐 · 整理工作台' }}</p><h2 id="local-workbench-title" ref="heading" tabindex="-1">{{ model.albums.value.length === 0 ? '音乐库整理' : model.albums.value.length === 1 ? model.albums.value[0]?.title || '专辑整理' : '选中专辑的整理' }}</h2></div>
       <button type="button" class="secondary-button" aria-label="关闭本地整理工作台" @click="close">关闭</button>
     </header>
     </slot>
-    <p id="local-workbench-target" class="workbench-muted">{{ model.albums.value.length ? '此次明确选择 ' + model.albums.value.length + ' 张专辑。' : '整库任务使用下方明确选择的音乐库。' }}{{ model.phase.value }}。</p>
-    <slot name="navigation"><nav class="workbench-navigation" aria-label="专辑整理功能">
+    <p v-if="props.repair" id="local-workbench-target" class="workbench-muted">{{ props.repair.action === 'lyrics' ? (props.repair.trackId ? '只处理当前这一首歌。' : '只处理本专辑缺失的同步歌词。') : '选好封面后保存到 Mousa。' }}</p>
+    <p v-else id="local-workbench-target" class="workbench-muted">{{ model.albums.value.length ? '此次明确选择 ' + model.albums.value.length + ' 张专辑。' : '整库任务使用下方明确选择的音乐库。' }}{{ model.phase.value }}。</p>
+    <slot name="navigation"><nav v-if="!props.repair" class="workbench-navigation" aria-label="专辑整理功能">
       <button v-for="page in pages" :key="page.id" type="button" class="secondary-button" :aria-pressed="model.action.value === page.id" :disabled="model.busy.value" @click="model.setAction(page.id)">{{ page.label }}</button>
     </nav></slot>
     <div v-if="model.albums.value.length > 1 && model.action.value === 'artwork'" class="workbench-controls">
@@ -273,7 +274,8 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
           <div class="workbench-controls"><button type="button" class="secondary-button" :aria-pressed="model.selectedArtworkId.value === candidate.candidateId" :disabled="model.mutationLocked.value" @click="model.selectArtwork(candidate.candidateId)">选择候选</button><button type="button" class="secondary-button" :aria-pressed="model.comparisonIds.value.includes(candidate.candidateId)" :disabled="model.busy.value" @click="model.toggleComparison(candidate.candidateId)">比较</button></div>
         </article>
       </div>
-      <p v-if="!model.visibleArtworkCandidates.value.length" class="workbench-muted">尚未读取可比较的候选。</p>
+      <ul v-if="model.pendingPreviews.value.some(item=>item.albumId===model.focusedAlbumId.value)" aria-label="候选图片加载进度"><li v-for="item in model.pendingPreviews.value.filter(row=>row.albumId===model.focusedAlbumId.value)" :key="item.id">{{ item.label }} · {{ item.failed ? '图片未加载，可重试此来源' : '缩略图加载中…' }}</li></ul>
+      <p v-if="!model.visibleArtworkCandidates.value.length && !model.pendingPreviews.value.length" class="workbench-muted">尚未读取可比较的候选。</p>
       <div v-if="model.comparisonCandidates.value.length" class="workbench-comparison" aria-label="封面候选比较">
         <figure v-for="candidate in model.comparisonCandidates.value" :key="candidate.candidateId"><SafeArtwork :src="candidate.previewUrl ?? undefined" :alt="candidate.label" class="roon-artwork workbench-comparison-image" /><figcaption>{{ candidate.label }} · {{ candidate.width }} × {{ candidate.height }}<br />{{ candidate.sourceLabel }}</figcaption></figure>
       </div>
@@ -315,7 +317,7 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
       <p v-else class="workbench-muted">配置读取暂不可用。</p>
       <div class="workbench-maintenance-grid"><div v-for="item in libraryActions" :key="item"><button type="button" class="secondary-button" :disabled="model.mutationLocked.value || !model.existingAvailability(item).available" @click="model.openExisting(item)">{{ localWorkbenchExistingActionLabels[item] }}</button><p class="workbench-muted">{{ availabilityReason(item) }}</p></div></div>
     </details>
-    <template v-if="model.action.value === 'lyrics' && props.lyrics"><slot name="lyrics"><LocalLyricsReview :model="props.lyrics" /></slot></template>
+    <template v-if="model.action.value === 'lyrics' && props.lyrics"><slot name="lyrics"><LocalLyricsReview :model="props.lyrics" :track-id="props.repair?.trackId" /></slot></template>
     <section v-if="model.action.value === 'library'" aria-label="完整音乐库工作台"><slot name="library" /><LocalLyricsBatchControl v-if="props.lyrics" :model="props.lyrics" :library-names="libraryNames" :inspection="props.lyricsInspection" @inspect="emit('inspect-lyrics-result', $event)" @close-inspection="emit('close-lyrics-inspection')" /></section>
     <section v-if="workspace?.originalJob.value" class="workbench-section" aria-label="原全库名称与分轨任务">
       <h3>{{ workspace.originalJob.value.command === 'library.cue.start' ? '全库分轨任务' : '全库名称解析任务' }}</h3>

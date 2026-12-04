@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
   isLocalWorkbenchApplyRequest, isLocalWorkbenchCommandPayload, isLocalWorkbenchIdentity, isLocalWorkbenchPlan, isLocalWorkbenchReceipt,
-  isLocalWorkbenchText, isLocalArtworkImage, type LocalWorkbenchApplyRequest, type LocalWorkbenchCancelRequest, type LocalWorkbenchOperation,
+  isLocalWorkbenchText, isLocalArtworkImage, isWorkbenchArtworkSource, type LocalWorkbenchApplyRequest, type LocalWorkbenchCancelRequest, type LocalWorkbenchOperation,
   LOCAL_ARTWORK_INPUT_BYTES, LOCAL_ARTWORK_DISPLAY_BYTES, type LocalArtworkImageInfo, type LocalWorkbenchPlan, type LocalWorkbenchReceipt,
 } from '@music-bridge/contracts'
 import { isLocalCueAudioProbe, isLocalCueFormatQualification } from './cue-plan.js'
@@ -53,7 +53,7 @@ function imageBytesMatch(base64: unknown, info: LocalArtworkImageInfo, maxBytes:
       && bytes.subarray(-12).equals(Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]))
 }
 export function isLocalWorkbenchArtworkCapture(value: unknown): value is LocalWorkbenchArtworkCapture {
-  if (!isLocalWorkbenchDataRecord(value, ['albumId', 'candidateId', 'revision', 'image', 'originalBase64', 'origin', 'sourceLabel', 'licenseLabel'], ['sourceIdentity', 'input'])
+  if (!isLocalWorkbenchDataRecord(value, ['albumId', 'candidateId', 'revision', 'image', 'originalBase64', 'origin', 'sourceLabel', 'licenseLabel'], ['sourceIdentity', 'input', 'providerSource'])
     || ![value.albumId, value.candidateId, value.revision].every(isLocalWorkbenchIdentity)
     || !['local-independent', 'embedded', 'manual', 'provider'].includes(String(value.origin)) || !isLocalWorkbenchText(value.sourceLabel) || !isLocalWorkbenchText(value.licenseLabel)
     || Object.hasOwn(value, 'sourceIdentity') && !isLocalWorkbenchIdentity(value.sourceIdentity)) return false
@@ -62,6 +62,7 @@ export function isLocalWorkbenchArtworkCapture(value: unknown): value is LocalWo
     || !isLocalWorkbenchDataRecord(image.display, ['mime', 'bytes', 'sha256', 'width', 'height', 'dataUrl']) || !isLocalArtworkImage(image)) return false
   if (!imageBytesMatch(value.originalBase64, image.original, LOCAL_ARTWORK_INPUT_BYTES)
     || !imageBytesMatch(image.display.dataUrl.slice(23), image.display, LOCAL_ARTWORK_DISPLAY_BYTES)) return false
+  if (Object.hasOwn(value, 'providerSource') && (value.origin !== 'provider' || !isWorkbenchArtworkSource(value.providerSource) || value.providerSource.imageSha256 !== image.original.sha256)) return false
   const input = value.input
   return !Object.hasOwn(value, 'input') || isLocalWorkbenchDataRecord(input, ['mime', 'bytes', 'sha256', 'converted'])
     && ['image/png', 'image/jpeg', 'image/tiff', 'image/webp'].includes(String(input.mime)) && typeof input.bytes === 'number'

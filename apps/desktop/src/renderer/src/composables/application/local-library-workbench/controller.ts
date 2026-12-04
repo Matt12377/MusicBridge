@@ -73,6 +73,8 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
   const loading = ref(false), lookingUp = ref(false), suggesting = ref(false), previewing = ref(false)
   const applying = ref(false), readingReceipt = ref(false), cancellingApplication = ref(false), delegating = ref(false)
   const artworkCandidates = shallowRef<readonly LocalWorkbenchArtworkCandidate[]>([])
+  let searchGeneration = 0
+  const pendingPreviews = ref<{id:string;label:string;albumId:string;failed:boolean}[]>([])
   const artworkOutcomes = shallowRef<readonly LocalWorkbenchArtworkSourceOutcome[]>([]), artworkCountry = ref('US'), lastArtworkQuery = ref('')
   const webWindows=new Map<string,{datasetId:string;capture:string;query:string}>(),lastArtworkSourceId=ref('')
   const selectedArtworkId = ref<string | null>(null), comparisonIds = shallowRef<readonly string[]>([])
@@ -288,7 +290,7 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
     if (isOpen.value && !requestLeave(() => { void open(request, captured) })) return
     cancelPreparation(); receiptReadSequence++; applying.value = readingReceipt.value = cancellingApplication.value = delegating.value = false
     isOpen.value = true; action.value = request.action; error.value = ''; notice.value = ''
-    readback.value = null; plan.value = null; artworkOutcomes.value = []; artworkCandidates.value = []; selectedArtworkId.value = null; comparisonIds.value = []
+    readback.value = null; plan.value = null; pendingPreviews.value = []; artworkOutcomes.value = []; artworkCandidates.value = []; selectedArtworkId.value = null; comparisonIds.value = []
     selectedArtworkDispatch.value = null
     resultCommandId.value = null
     aiResults.value = []; cueTarget.value = null; cueSelections.value = {}
@@ -384,6 +386,48 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
       let values: readonly LocalWorkbenchArtworkCandidate[] = []
       if (kind === 'local') values = await ports.findArtworkCandidates!(request, ctx)
       else if (kind === 'search') {
+        const routes = artworkSources.value.filter(source => source.kind === 'provider' && source.availability.available)
+        const picked = artworkSources.value.find(source => source.id === input?.sourceId)
+        const providers = picked?.kind === 'aggregate' ? routes : picked?.kind === 'provider' ? [picked] : []
+        if (providers.length) {
+          const query = input!.query!.trim(), country = (input!.country ?? artworkCountry.value).toUpperCase(), serial = ++searchGeneration
+          const albumId = album.album.albumId
+          const visible = () => current(owner) && serial === searchGeneration && focusedAlbumId.value === albumId && !ctx.signal.aborted
+          lastArtworkQuery.value = query; lastArtworkSourceId.value = input!.sourceId!
+          pendingPreviews.value = []
+          if (picked?.kind === 'aggregate') artworkOutcomes.value = []
+          const outcomes = await Promise.allSettled(providers.map(async source => {
+            const args = { ...request,sourceId:source.id,query,country }
+            const reply = await ports.searchArtworkCandidates!({...args,deferPreviews:true},ctx)
+            if (!visible()) return
+            if (!isLocalWorkbenchArtworkSearchReply(reply,albumId)) throw new Error('来源返回的候选没有通过核对。')
+            mergeArtwork(reply.candidates,albumId)
+            artworkOutcomes.value = freeze(copy([...artworkOutcomes.value.filter(old => !reply.sources.some(item => item.source === old.source)),...reply.sources]))
+            const previews = reply.pendingPreviews ?? []
+            pendingPreviews.value.push(...previews.map(item => ({id:item.id,label:item.label,albumId,failed:false})))
+            let next = 0
+            // 每张图片独立回显，较慢的图不阻止查看或保存已到的候选。
+            const loadImages = async () => {
+              while (visible() && next < previews.length) {
+                const item = previews[next++]!
+                try {
+                  const image = await ports.searchArtworkCandidates!({...args,previewId:item.id},ctx)
+                  if (!visible()) return
+                  if (!isLocalWorkbenchArtworkSearchReply(image,albumId) || image.candidates.length !== 1) throw new Error()
+                  mergeArtwork(image.candidates,albumId)
+                  pendingPreviews.value = pendingPreviews.value.filter(row => row.id !== item.id)
+                } catch {
+                  if (!visible()) return
+                  const row = pendingPreviews.value.find(row => row.id === item.id)
+                  if (row) row.failed = true
+                }
+              }
+            }
+            void Promise.all(Array.from({length:Math.min(3,previews.length)},loadImages))
+          }))
+          if (visible()) notice.value = outcomes.some(result => result.status === 'rejected') ? '部分来源未返回，已取得的候选可继续使用。' : '已取得搜索结果，点选图片可预览与保存。'
+          return
+        }
         const reply = await ports.searchArtworkCandidates!({ ...request, query: input!.query!.trim(), sourceId: input!.sourceId!, country: (input!.country ?? artworkCountry.value).toUpperCase(), ...(input?.webAction?{webAction:input.webAction}:{}) }, ctx)
         if (!current(owner)) return
         if (!isLocalWorkbenchArtworkSearchReply(reply, album.album.albumId)) throw new Error('独立来源结果无效')
@@ -406,6 +450,12 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
           : { ...request, bytes: input!.bytes!.slice(), mime: input!.mime!, label: input!.label! }, ctx)]
       if (!current(owner)) return
       mergeArtwork(values, album.album.albumId); clearPreview()
+      if ((kind === 'file' || kind === 'drop') && values.length === 1) {
+        selectedArtworkDispatch.value = null
+        selectedArtworkId.value = values[0]!.candidateId
+        notice.value = '新封面已暂存。确认后保存到 Mousa，也可以撤销。'
+        return
+      }
       notice.value = values.length ? '候选已读取；选择和预览后再明确保存。' : kind === 'file' ? '已取消选图，当前封面保留。' : '此来源没有返回可用候选，当前封面保留。'
     } catch (value) { if (current(owner)) error.value = safeFailure(value, '封面候选读取失败，当前封面与已有候选保留。') }
     finally { if (current(owner)) lookingUp.value = false }
@@ -717,7 +767,7 @@ export function useLocalLibraryWorkbench(options: LocalWorkbenchOptions) {
     leavePrompt, leaveLocked, savingAll, discarding, hasPendingChanges, canLeave, requestLeave, continueEditing, discardBeforeLeave, saveBeforeLeave, savePending, discardPending,
     isOpen, action, albums, readback, focusedAlbumId, focusedAlbum, error, notice, busy, loading, lookingUp, suggesting, previewing,
     applying, readingReceipt, cancellingApplication, mutationLocked, unresolvedOperations, phase, canApply, canRevokeArtwork, plan, operations, activeOperation, resultOperation,
-    artworkOutcomes, artworkCountry, lastArtworkQuery, retryArtworkSource, artworkCandidates, visibleArtworkCandidates, selectedArtworkId, selectedArtwork, comparisonIds, comparisonCandidates, artworkSources, artworkImportFormats,
+    pendingPreviews, artworkOutcomes, artworkCountry, lastArtworkQuery, retryArtworkSource, artworkCandidates, visibleArtworkCandidates, selectedArtworkId, selectedArtwork, comparisonIds, comparisonCandidates, artworkSources, artworkImportFormats,
     aiResults, aiBackend, backendOptions, aiCompleted, selectedAiCount, cueSelections, cueFormat, cueTarget, cueFormats,
     availability, existingAvailability, open, openLibrary, read, close, dispose, cancelPreparation, setAction, focusAlbum,
     lookupArtwork, webArtworkAvailability, selectArtwork, revokeArtwork, toggleComparison, previewArtwork, setAiBackend, requestAiSuggestions, selectAiCandidate, previewAi,

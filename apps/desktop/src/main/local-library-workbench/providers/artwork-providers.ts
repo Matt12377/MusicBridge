@@ -35,6 +35,7 @@ export interface LocalArtworkSourceOutcome {
   error: string | null
 }
 export interface LocalArtworkProviderSearch {
+  deferPreviews?: boolean
   query: string
   source?: LocalArtworkSearchSource
   country?: string
@@ -430,15 +431,21 @@ export function createLocalArtworkProviders(options: LocalArtworkProvidersOption
           outcomes.push({ source: provider, status: 'ready', candidateCount: accepted.length, previewFailureCount: 0, truncated: accepted.length < result.value.length, error: null })
           stored.push(...accepted.map(item => make(item,signal)))
         }
-        for (const candidate of stored) {
-          checkSignal(signal)
-          try { await load(candidate, signal) }
-          catch (error) {
+        if (request.deferPreviews) return {candidates: stored.map(item => cloneCandidate(item.public)), sources: outcomes}
+        let index = 0
+        const readNextPreview = async () => {
+          while (index < stored.length) {
+            const candidate = stored[index++]!
             checkSignal(signal)
-            candidate.public = { ...candidate.public, reason: safeProviderError(error, signal).message }
-            outcomes.find(outcome => outcome.source === candidate.source.source)!.previewFailureCount++
+            try { await load(candidate, signal) }
+            catch (error) {
+              checkSignal(signal)
+              candidate.public = { ...candidate.public, reason: safeProviderError(error, signal).message }
+              outcomes.find(outcome => outcome.source === candidate.source.source)!.previewFailureCount++
+            }
           }
         }
+        await Promise.all(Array.from({length: Math.min(3, stored.length)}, readNextPreview))
         return { candidates: stored.map(item => cloneCandidate(item.public)), sources: outcomes }
       })
     },
