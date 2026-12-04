@@ -454,5 +454,13 @@ onUnmounted(() => { active = false; generation++; stopDirectoryDrop?.(); for(con
 @media (hover:hover) and (pointer:fine) { .coverdrop-library:hover,.coverdrop-library-menu button:not(:disabled):hover,.coverdrop-detail-tools button:not(:disabled):hover { background:var(--cd-hover); } }
 @media (max-width:1050px) { .coverdrop-workspace { grid-template-columns:180px minmax(0,1fr); } .coverdrop-header-actions small { max-width:160px; text-align:right; } .coverdrop-management-host { grid-template-columns:120px minmax(0,1fr); gap:12px; } }
 @media (max-width:760px) { .coverdrop-workspace { grid-template-columns:140px minmax(0,1fr); margin:0; } .coverdrop-album-header { flex-wrap:wrap; padding:16px; } .coverdrop-album-cover { width:140px; height:140px; } .coverdrop-track-actions { flex-direction:column; } }
+@media (max-height:740px) {
+  .coverdrop-library-header { padding:8px 12px; gap:10px; }
+  .coverdrop-library-header h2 { font-size:18px; }
+  .coverdrop-library-header p, .coverdrop-library-header p.coverdrop-stat { margin-top:2px; }
+  .coverdrop-header-actions { flex-direction:row; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
+  .coverdrop-header-actions small { flex-basis:100%; text-align:right; }
+  .coverdrop-filter-bar { margin-top:6px; margin-bottom:var(--mb-player-clearance); }
+}
 @media (prefers-reduced-motion:reduce) { .coverdrop-workspace :deep(*) { scroll-behavior:auto; transition:none; animation:none; } }
 </style>

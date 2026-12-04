@@ -180,11 +180,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="view view-settings settings-view settings-redesign" aria-labelledby="settings-heading">
+  <section class="view view-settings settings-view settings-redesign" :class="{ 'settings-with-studio': props.studioOpen }" aria-labelledby="settings-heading">
     <header class="settings-page-heading"><div><p class="section-kicker">Mousa</p><h2 id="settings-heading">设置</h2></div><span class="settings-version" v-if="props.appInfo">{{ props.appInfo.version }}<span v-if="settingsBuildMode === 'development'"> · 开发版</span></span></header>
     <div v-if="props.studioOpen" id="settings-pane-library" class="settings-studio" aria-label="音乐库的 CoverDrop 工作台">
       <button type="button" class="back-link" @click="emit('close-studio')">‹ 返回音乐库设置</button>
-      <slot name="coverdrop" />
+      <div class="settings-studio-content"><slot name="coverdrop" /></div>
     </div>
     <div v-else class="settings-shell">
       <aside class="settings-navigation">
@@ -292,7 +292,13 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.settings-studio { display: grid; grid-template-rows: auto minmax(360px, 1fr); min-width: 0; min-height: min(650px, 74vh); gap: 10px; }
+.settings-redesign.settings-with-studio { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; width: 100%; max-width: none; margin: 0; padding: 8px clamp(10px, 2vw, 24px) 0; box-sizing: border-box; overflow: hidden; }
+.settings-with-studio .settings-page-heading { flex: 0 0 auto; margin-bottom: 4px; }
+.settings-studio { flex: 1; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; gap: 8px; }
+.settings-studio-content { display: flex; min-width: 0; min-height: 0; }
+@media (max-height: 740px) {
+  .settings-with-studio .settings-page-heading { position: absolute; width: 1px; height: 1px; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); }
+}
 .settings-studio > .back-link { justify-self: start; }
 .settings-service-controls { display: grid; gap: inherit; min-width: 0; margin: 0; padding: 0; border: 0; }
 </style>
