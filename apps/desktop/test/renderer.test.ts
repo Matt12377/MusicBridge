@@ -274,8 +274,8 @@ test('Renderer uses the clean-room player landmarks without importing the refere
     assert.match(source, new RegExp(landmark))
   }
   assert.match(source, /data-ui-reference=["']simple-music-player-2["']/)
-  // 按完整运行时名称匹配，不能把 cachedArtists 中的 dArt 误判为 Dart。
-  const referenceRuntime = /\b(?:flutter|dart|pocketbase|download-manager)\b/i
+  // 录音指标 Wow & Flutter 可以显示，外部运行时不可被导入。
+  const referenceRuntime = /(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['"][^'"]*\b(?:flutter|dart|pocketbase|download-manager)\b[^'"]*['"]/i
   for (const forbidden of ["import 'flutter'", "import('dart:ffi')", "import PocketBase from 'pocketbase'", "import 'download-manager'"]) assert.match(forbidden, referenceRuntime)
   assert.doesNotMatch(source, referenceRuntime)
   // V3 可以说明 Core 的转换器身份，但 Renderer 不得引入转换器运行时。
@@ -533,7 +533,7 @@ test('Provider and native Roon progress seek only through an explicitly seekable
   const playback = await applicationSource('usePlaybackSession.ts')
   const nowPlaying = await readFile(path.resolve('src/renderer/src/components/NowPlayingView.vue'), 'utf8')
 
-  assert.match(app, /:seek-allowed="selectedZone\?\.seekAllowed === true && playbackSyncStatus === 'ready'"/)
+  assert.match(app, /:seek-allowed="selectedZone\?\.seekAllowed === true && playbackSyncStatus === 'ready' && localPlaybackSeekAllowed\(playbackState, selectedZone\?\.zoneId\)"/)
   assert.match(nowPlaying, /seekAllowed: boolean/)
   assert.match(nowPlaying, /:disabled="!props\.seekAllowed \|\| !props\.currentTrack \|\| durationMs <= 0"/)
   assert.doesNotMatch(playback, /playbackState\.value\s*=\s*\{\s*\.\.\.snapshot,\s*positionMs:\s*result\.positionMs\s*\}/)

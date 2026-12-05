@@ -134,7 +134,7 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
     let limit = end(at + 8, u64::from(le32(&h, 4)), reader.size)?;
     let mut pos = at + 12; let mut technical = None; let mut audio_bytes = 0u64; let mut data_sizes = vec![]; let mut data = false; let mut align = 0u64;
     let mut fact_samples = None;
-    let mut wave_tag_lists = vec![]; let mut wave_tail_padding = false; let mut wave_info_ranges = vec![];
+    let mut id3_ranges = vec![]; let mut wave_tag_lists = vec![]; let mut wave_tail_padding = false; let mut wave_info_ranges = vec![];
     for _ in 0..4096 {
         if pos >= limit { break; }
         if limit - pos < 8 {
@@ -171,6 +171,10 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             if n < 4 { return Err(Failure("PARSE_FAILED")); }
             if fact_samples.unwrap_or(0) == 0 { fact_samples = Some(le32(&reader.range(start, 4)?, 0)); }
         } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += next - start; data_sizes.push(next - start); }
+        else if matches!(&h[..4], b"ID3 " | b"id3 ") && n > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) as u64 {
+            // Lofty 会先分配整个 RIFF 标签块；超过单次预算时改用逐帧读取。
+            id3_ranges.push((start, n as usize)); wave_tag_lists.push(pos);
+        }
         else if &h[..4] == b"LIST" && n == 0 { wave_tag_lists.push(pos); }
         else if &h[..4] == b"LIST" && n < 4 { return Err(Failure("PARSE_FAILED")); }
         else if &h[..4] == b"LIST" && n >= 4 && reader.range(start, 4)? == b"INFO" {
@@ -190,7 +194,7 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
         // 未知编码只沿真实fact样本数给出时长，不从数据长度猜PCM或赋予无损资格。
         technical.duration_seconds = Some(f64::from(samples) / f64::from(technical.sample_rate_hz));
     }
-    Ok(Container { name: "WAVE", file_type: Some(FileType::Wav), facts: Some(technical), id3_ranges: vec![], wave_tag_lists, wave_tail_padding, wave_info_ranges })
+    Ok(Container { name: "WAVE", file_type: Some(FileType::Wav), facts: Some(technical), id3_ranges, wave_tag_lists, wave_tail_padding, wave_info_ranges })
 }
 
 fn aiff(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> {

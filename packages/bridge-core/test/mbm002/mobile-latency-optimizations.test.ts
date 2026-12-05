@@ -555,7 +555,7 @@ test('createMobileContentRuntime 相同 scope 重复请求跳过冗余 Owner upd
     async dispatch() { throw new Error('unexpected'); }, async commitBoot() {}, async close() {},
   };
   const client: NeteaseMobileReadPort = {
-    configured: false, async mobileAccount() { return null; },
+    configured: false, async mobileAccount() { throw new Error("未配置的账号不应被读取"); },
     async mobileRead() { throw new Error('unexpected'); }, onMobileAccountInvalidated: () => () => {}, async awaitMobileQuiet() {},
   };
   const runtime = createMobileContentRuntime({ owner, netease: client, assertCurrent() {} });

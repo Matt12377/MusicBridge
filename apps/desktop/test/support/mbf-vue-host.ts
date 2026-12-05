@@ -2,24 +2,11 @@ import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import type { TestContext } from 'node:test'
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import * as publicContracts from '@music-bridge/contracts'
-import * as artworkBatch from '../../src/renderer/src/composables/application/local-library-workbench/artwork-batch.js'
-import * as localSourceWrites from '../../src/renderer/src/composables/application/useLocalSourceWrites.js'
-import * as workbenchController from '../../src/renderer/src/composables/application/local-library-workbench/controller.js'
-import * as localAlbumPresentation from '../../src/renderer/src/components/library/local-browser/presentation.js'
-import * as localRelocationPlans from '../../src/renderer/src/composables/application/useLocalRelocationPlans.js'
-import * as localAlbumBrowserTypes from '../../src/renderer/src/composables/application/local-library-browser/types.js'
-import * as localLibraryScanControl from '../../src/renderer/src/composables/application/local-library-browser/scan-control.js'
-import * as gridArtworkCache from '../../src/renderer/src/composables/application/local-library-browser/grid-artwork-cache.js'
-import * as gridWindow from '../../src/renderer/src/composables/useGridWindow.js'
-import * as desktopArtworkTrace from '../../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
-import * as libraryOperationLog from '../../../../packages/bridge-core/src/shared/library-operation-log.js'
-import { calculateVirtualWindow } from '../../src/renderer/src/composables/virtualWindow.js'
-
 /** 实际 SFC + Vue renderer 的行为宿主；不代替浏览器几何、native 解码或真实 IPC。 */
 export interface VueHostNode {
   type: string
@@ -96,42 +83,31 @@ export async function mountVueSfc(t: TestContext, file: string, initial: Record<
     return element
   }
   const modules = new Map<string, import('vue').Component>()
-  const load = (sourceFile: string): import('vue').Component => {
+  const load = async (sourceFile: string): Promise<import('vue').Component> => {
     const cached = modules.get(sourceFile); if (cached) return cached
     const { descriptor } = parse(readFileSync(sourceFile, 'utf8')), script = compileScript(descriptor, { id: sourceFile })
     const template = compileTemplate({ id: sourceFile, filename: sourceFile, source: descriptor.template!.content, compilerOptions: { bindingMetadata: script.bindings } })
     assert.deepEqual(template.errors, [])
     const localRequire = createRequire(sourceFile), module = { exports: {} as { default: import('vue').Component } }, rendering = { exports: {} as { render: (...args: any[]) => any } }
-    const imports = (name: string) => {
-      if (name === 'vue') return vue
-      // 合同包只公开ESM入口，使用真实命名空间，不经CJS解析也不改公开exports。
-      if (name === '@music-bridge/contracts') return publicContracts
-      if (name.endsWith('RoonArtwork.vue')) return { default: { render: () => vue.h('span') } }
-      if (name.endsWith('.vue')) return { default: load(path.resolve(path.dirname(sourceFile), name)) }
-      if (name.endsWith('/virtualWindow.js')) return { calculateVirtualWindow }
-      if (name.startsWith('.') && name.endsWith('.js')) {
-        const source = path.resolve(path.dirname(sourceFile), name.slice(0, -3) + '.ts')
-        // 使用真实ESM模块实例；SFC的CJS宿主不能递归require仅提供ESM入口的合同。
-        const hostDirectory = path.dirname(fileURLToPath(import.meta.url))
-        if (source === path.resolve(hostDirectory,'../../src/renderer/src/composables/application/local-library-workbench/artwork-batch.ts')) return artworkBatch
-        if (source === path.resolve(hostDirectory,'../../src/renderer/src/composables/application/useLocalSourceWrites.ts')) return localSourceWrites
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/local-library-workbench/controller.ts')) return workbenchController
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/components/library/local-browser/presentation.ts')) return localAlbumPresentation
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/useLocalRelocationPlans.ts')) return localRelocationPlans
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/local-library-browser/types.ts')) return localAlbumBrowserTypes
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/local-library-browser/scan-control.ts')) return localLibraryScanControl
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/application/local-library-browser/grid-artwork-cache.ts')) return gridArtworkCache
-        if (source === path.resolve(hostDirectory, '../../src/renderer/src/composables/useGridWindow.ts')) return gridWindow
-        if (source === path.resolve(hostDirectory, '../../../../packages/bridge-core/src/shared/desktop-artwork-trace.ts')) return desktopArtworkTrace
-        if (source === path.resolve(hostDirectory, '../../../../packages/bridge-core/src/shared/library-operation-log.ts')) return libraryOperationLog
-        if (existsSync(source)) return localRequire(source)
-      }
-      return localRequire(name)
-    }
     const compile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
+    const scriptCode = compile(script.content), templateCode = compile(template.code)
+    const namespaces = new Map<string, unknown>([['vue', vue], ['@music-bridge/contracts', publicContracts]])
+    // 让真实的 TS 依赖按 ESM 装载；同步执行的 SFC 只消费已解析的命名空间。
+    const imports = ts.preProcessFile(scriptCode + '\n' + templateCode, true, true).importedFiles
+    for (const { fileName } of imports) {
+      if (!fileName.startsWith('.') || namespaces.has(fileName)) continue
+      const target = path.resolve(path.dirname(sourceFile), fileName)
+      if (fileName.endsWith('RoonArtwork.vue')) namespaces.set(fileName, { default: { render: () => vue.h('span') } })
+      else if (fileName.endsWith('.vue')) namespaces.set(fileName, { default: await load(target) })
+      else {
+        const source = target.replace(/\.js$/, '.ts')
+        if (existsSync(source)) namespaces.set(fileName, await import(pathToFileURL(source).href))
+      }
+    }
+    const resolve = (name: string) => namespaces.has(name) ? namespaces.get(name) : localRequire(name)
     const window = { innerWidth: 1200, innerHeight: 900, addEventListener() {}, removeEventListener() {} }
-    new Function('require', 'module', 'exports', 'document', 'window', compile(script.content))(imports, module, module.exports, document, window)
-    new Function('require', 'module', 'exports', compile(template.code))(imports, rendering, rendering.exports)
+    new Function('require', 'module', 'exports', 'document', 'window', scriptCode)(resolve, module, module.exports, document, window)
+    new Function('require', 'module', 'exports', templateCode)(resolve, rendering, rendering.exports)
     const component = { ...module.exports.default, render: rendering.exports.render }; modules.set(sourceFile, component); return component
   }
   const remove = (element: VueHostNode) => { if (element.parent) element.parent.children.splice(element.parent.children.indexOf(element), 1); element.parent = null }
@@ -142,7 +118,7 @@ export async function mountVueSfc(t: TestContext, file: string, initial: Record<
     insert: (element, parent, anchor) => { remove(element); element.parent = parent; const at = anchor ? parent.children.indexOf(anchor) : -1; parent.children.splice(at < 0 ? parent.children.length : at, 0, element) },
     remove, parentNode: element => element.parent, nextSibling: element => element.parent?.children[element.parent.children.indexOf(element) + 1] ?? null,
   })
-  const props = vue.shallowReactive(initial), host = node('root'), slots = options.slots?.(vue), component = load(file)
+  const props = vue.shallowReactive(initial), host = node('root'), slots = options.slots?.(vue), component = await load(file)
   const app = renderer.createApp({ render: () => vue.h(component, props, slots) })
   app.mount(host); t.after(() => app.unmount())
   const text = (element: VueHostNode = host): string => element.text + element.children.map(child => text(child)).join('')

@@ -71,7 +71,7 @@ test('实际Main应用壳仅注册两个独立IPC，先于窗口/Owner启动，�
     registerPerformanceHandler: (channel: string, handler: (event: unknown, ...args: unknown[]) => unknown) => handlers.set(channel, handler),
     isTrustedRendererSender, publicIpcFailure: (code: string) => { throw new Error(code) }, nativeTheme, appInfo: () => info,
   })
-  assert.deepEqual([...handlers.keys()].sort(), ['app:get-info', 'app:set-appearance-theme'])
+  assert.deepEqual([...handlers.keys()].sort(), ['app:get-info', 'app:get-login-item', 'app:set-appearance-theme', 'app:set-login-item'])
   const valid = { sender: contents, senderFrame: frame }
   for (const event of [{ ...valid, sender: { ...contents } }, { ...valid, senderFrame: { ...frame } }, { ...valid, senderFrame: null }, { ...valid, senderFrame: { url: 'https://outside.invalid/' } }]) {
     for (const channel of handlers.keys()) assert.throws(() => handlers.get(channel)!(event, 'dark'), /NOT_READY/u)

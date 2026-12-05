@@ -918,7 +918,8 @@ export function createLocalLibraryManagementRuntime(options:LocalLibraryManageme
       if(actual.receipt.state==='succeeded')return actual.receipt
       if(!previous&&root===undefined&&error instanceof LocalWorkbenchPlanError&&actual.receipt.state==='running'){
         const message=typeof error.message==='string'&&dto.isLocalWorkbenchText(error.message,false,1024)?error.message:'目录添加未完成。'
-        const next={...structuredClone(actual),revision:actual.revision+1,receipt:{...actual.receipt,state:'failed' as const,message}}
+        const state=error.code==='DIRECTORY_CHOICE_CANCELLED'?'cancelled':'failed'
+        const next:LocalLibraryManagementOperationRecord={...structuredClone(actual),revision:actual.revision+1,receipt:{...actual.receipt,state,message}}
         write(next,actual.revision);return next.receipt
       }
       if(actual.receipt.state!=='unknown'){const next={...structuredClone(actual),revision:actual.revision+1,receipt:{...actual.receipt,state:'unknown' as const}};write(next,actual.revision);return next.receipt}

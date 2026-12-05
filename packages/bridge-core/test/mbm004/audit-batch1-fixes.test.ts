@@ -59,6 +59,7 @@ test('B03: 只读内容 RPC 保留 retryable=true 与 retryAfterMs，写操作�
   assert.equal(readFail.retryable, true);
   assert.equal(readFail.retryAfterMs, 1000);
   const parsed = captureMobileContentCoreResponse(readFail, readReq);
+  assert.ok('kind' in parsed);
   assert.equal(parsed.kind, 'error');
   if (parsed.kind === 'error') {
     assert.equal(parsed.retryable, true);

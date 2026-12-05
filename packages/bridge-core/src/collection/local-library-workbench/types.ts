@@ -187,7 +187,7 @@ export interface LocalWorkbenchRegistryPersistence {
   load(datasetId: string): Promise<LocalWorkbenchRegistrySnapshot | null>
   save(snapshot: Readonly<LocalWorkbenchRegistrySnapshot>, expectedRevision: number): Promise<void>
 }
-export type LocalWorkbenchPlanFailure = 'INVALID_CAPTURE' | 'INVALID_PLAN' | 'INVALID_REQUEST' | 'CHANGED' | 'EXPIRED'
+export type LocalWorkbenchPlanFailure = 'INVALID_CAPTURE' | 'INVALID_PLAN' | 'INVALID_REQUEST' | 'CHANGED' | 'EXPIRED' | 'DIRECTORY_CHOICE_CANCELLED'
   | 'UNQUALIFIED_FORMAT' | 'PCM_NOT_READ' | 'CUE_INVALID' | 'ORIGINAL_RECEIPT_REQUIRED' | 'ALREADY_DISPATCHED' | 'PERSISTENCE_FAILED' | 'CANCEL_UNAVAILABLE'
 export class LocalWorkbenchPlanError extends Error {
   constructor(readonly code: LocalWorkbenchPlanFailure, readonly publicMessage: string) { super(publicMessage); this.name = 'LocalWorkbenchPlanError' }

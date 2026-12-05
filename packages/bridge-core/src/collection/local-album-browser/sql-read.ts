@@ -619,7 +619,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       json_extract(l.data,'$.sequence') relation_sequence
       FROM scan_evidence s
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
-    member_evidence AS(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
+    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
       mb_album_track_formats(relative,raw_album,versions) audio_formats,
       relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,lyrics_checked,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,

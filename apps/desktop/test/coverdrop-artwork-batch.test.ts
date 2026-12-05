@@ -21,7 +21,7 @@ test('当前筛选包括未打开页面与同名再版，期间曲库变化时�
   await assert.rejects(enumerateArtworkBatch({async queryLocalAlbumsVersioned(query){return {...page(query),revision:query.offset?'v2':'v1'}}},scope,()=>true),/发生变化/u)
 })
 test('中断后只核对原命令，其他专辑回执不算本张保存成功',async()=>{
-  const original={datasetId:randomUUID(),commandId:randomUUID(),planId:randomUUID(),kind:'artwork' as const,expectedRevision:1,contextFingerprint:'e'.repeat(64),planHash:'a'.repeat(64)}
+  const original={datasetId:randomUUID(),commandId:randomUUID(),planId:randomUUID(),kind:'artwork' as const,expectedRevision:'1',contextFingerprint:'e'.repeat(64),planHash:'a'.repeat(64)}
   const row:ArtworkBatchRow={batch:'current',index:0,album:rows[0]!,state:'sending',request:original,message:''}
   const receipt={...original,state:'complete',items:[{albumId:row.album.id,state:'applied'}]} as unknown as LocalWorkbenchReceipt
   assert.equal(settleArtworkRow(row,{...receipt,commandId:randomUUID()}).state,'sending')

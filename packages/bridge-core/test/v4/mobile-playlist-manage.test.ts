@@ -142,11 +142,12 @@ test('applyMobilePlaylistManageMutation 支持重命名编辑、移除单曲与�
   if (reordered.reply.kind !== 'receipt') throw new Error('expected receipt');
   assert.equal(reordered.reply.receipt.playlist.coverArtworkId, 'art-2');
 
+  const reorderedRevision = reordered.reply.receipt.playlist.playlistRevision;
   // 非法排列（重复/缺失）必须拒绝
   assert.throws(() => applyMobilePlaylistManageMutation(reordered.state, scope, {
     kind: 'reorder-tracks',
     playlistId: 'pl-1',
-    expectedRevision: reordered.reply.receipt.playlist.playlistRevision,
+    expectedRevision: reorderedRevision,
     orderedSelections: [
       { trackId: track2.id, source: 'local', versionId: track2.versionId, contentRevision: track2.contentRevision },
       { trackId: track2.id, source: 'local', versionId: track2.versionId, contentRevision: track2.contentRevision },

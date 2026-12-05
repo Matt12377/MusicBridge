@@ -25,34 +25,19 @@ import type { DatasetOwnerEndpoint, DatasetProjectionCommand, DatasetProjectionC
 
 function makeSilentRoon(): RoonPort {
   const state: RoonState = {
-    paired: true,
-    coreId: 'audit-core',
-    coreName: 'Audit Core',
-    selectedZoneId: 'zone-1',
-    zones: [{
-      id: 'zone-1',
-      name: 'Audit Zone',
-      state: 'playing',
-      outputs: [{ id: 'out-1', name: 'Out' }],
-      isPauseAllowed: true,
-      isPlayAllowed: true,
-      isSeekAllowed: true,
-    }],
+    status: 'ready', coreName: 'Audit Core', selectedZoneId: 'zone-1', selectedZoneName: 'Audit Zone',
+    transportState: 'playing', canPause: true, canResume: true,
   };
   return {
-    start() {},
+    async start() {},
     async shutdown() {},
     getState: () => state,
-    selectZone() {},
-    subscribe: () => () => {},
-    subscribeTime: () => () => {},
     setTerminalHandler() {},
-    async play() { return { sessionId: 'sess-1' }; },
+    async play() {},
     async pause() {},
     async resume() {},
     async stop() {},
     async seek() {},
-    async setVolume() {},
   };
 }
 
@@ -84,8 +69,9 @@ test('A07 回归：队列跳过不可用项播放下一项后，持久化 curren
     async isTrackLiked() { return { liked: false }; },
     async likeTrack(_id: string, liked: boolean) { return { liked }; },
     async getUserPlaylists() { return []; },
-    async getPlaylistTracks() { return { id: '1', name: 'P', trackCount: 0, tracks: { items: [], offset: 0, limit: 10, total: 0, hasMore: false } }; },
-    async getAccountInfo() { return { loggedIn: true }; },
+    async getPlaylist() { return { id: '1', name: 'P', trackCount: 0, tracks: { items: [], offset: 0, limit: 10, total: 0, hasMore: false } }; },
+    async getPublicAccountProfile() { return { displayName: '合成用户' }; },
+    async getDailyRecommendations() { return { dayKey: '2026-08-22', tracks: [] }; },
     async getTrack(trackId: string) {
       return { id: trackId, title: `Track ${trackId}`, artists: ['Audit'], album: 'Album', durationMs: 120_000 };
     },
@@ -103,7 +89,6 @@ test('A07 回归：队列跳过不可用项播放下一项后，持久化 curren
         expiresInSeconds: 60,
       };
     },
-    async getLyric() { return { lrc: '' }; },
   };
 
   const localSources: DatasetOwnerEndpoint = {
@@ -140,7 +125,7 @@ test('A07 回归：队列跳过不可用项播放下一项后，持久化 curren
   const state = controller.getPlaybackState();
   assert.equal(state.queue.index, 1);
   const persisted = repository.mbQueue.load(datasetId);
-  assert.ok(persisted, '预期队列已持久化到 SQLite');
+  assert.ok(persisted && 'entries' in persisted, '预期队列已持久化到 SQLite 并可正常读取');
   assert.equal(persisted.entries.length, 2);
   assert.equal(persisted.currentEntryId, persisted.entries[1]!.entryId, '持久化 currentEntryId 应为跳过后的实际生效项');
 });

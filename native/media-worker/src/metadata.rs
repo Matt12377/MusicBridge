@@ -9,6 +9,8 @@ use std::time::Instant;
 
 #[path = "wave_tag_view.rs"]
 mod wave_tag_view;
+#[path = "wave_id3.rs"]
+mod wave_id3;
 
 const CUE_PARSER_VERSION: &str = "musicbridge-cue-header/mbrs003-v1";
 struct EncodedPicture { bytes: Vec<u8>, mime: &'static str }
@@ -43,18 +45,19 @@ impl Tags {
         }
         Ok(())
     }
-    fn picture(&mut self, data: &[u8], reader: &mut RemoteReader<'_>, artwork: bool) -> Result<()> {
-        // 数量预算按实际遇到的图片计算，未知编码即使省略证据也必须占用名额。
-        self.picture_count = self.picture_count.saturating_add(1);
-        let next_bytes = self.cover_bytes.saturating_add(data.len()); reader.check()?;
+    fn admit_picture(&mut self, size: usize, reader: &mut RemoteReader<'_>, artwork: bool) -> Result<bool> {
+        self.picture_count += 1;
+        reader.check()?;
         let total_limit = if artwork { 8 * 1024 * 1024 } else { reader.budget.cover_bytes };
-        let over_budget = data.len() > reader.budget.cover_bytes || next_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 };
-        if over_budget {
-            // 单张或额外画册图超预算（且非小预算测试）时跳过该图，不拒收整首音频或中断其余合规图片。
-            if reader.budget.cover_bytes >= 1024 * 1024 { return Ok(()); }
-            return Err(Failure("BUDGET_EXCEEDED"));
+        let next_bytes = self.cover_bytes.saturating_add(size);
+        if size > reader.budget.cover_bytes || next_bytes > total_limit || self.picture_count > if artwork { 3 } else { 8 } {
+            return if reader.budget.cover_bytes >= 1024 * 1024 { Ok(false) } else { Err(Failure("BUDGET_EXCEEDED")) };
         }
         self.cover_bytes = next_bytes;
+        Ok(true)
+    }
+    fn picture(&mut self, data: &[u8], reader: &mut RemoteReader<'_>, artwork: bool) -> Result<()> {
+        if !self.admit_picture(data.len(), reader, artwork)? { return Ok(()); }
         if let Some(mime) = picture_mime(data) { reader.reserve(data.len())?; self.pictures.push(EncodedPicture { bytes: data.to_vec(), mime }); }
         Ok(())
     }
@@ -164,6 +167,16 @@ fn id3_picture(bytes: &[u8], old: bool) -> Result<&[u8]> {
     }
     Err(Failure("BUDGET_EXCEEDED"))
 }
+fn apply_id3_text(id: &[u8], value: &[u8], tags: &mut Tags, reader: &mut RemoteReader<'_>) -> Result<()> {
+    let text = id3_text(value)?;
+    tags.text(&text, reader)?;
+    let key = match id { b"TIT2" | b"TT2" => Some("title"), b"TPE1" | b"TP1" => Some("artist"), b"TPE2" | b"TP2" => Some("albumArtist"), b"TALB" | b"TAL" => Some("album"), b"TYER" | b"TDRC" | b"TYE" => Some("year"), b"TRCK" | b"TRK" => Some("track"), b"TPOS" | b"TPA" => Some("disc"), _ => None };
+    if let Some(key) = key {
+        if key == "artist" || key == "albumArtist" { tags.artist_value(key, &text, reader)?; }
+        else { let text = if key == "track" || key == "disc" { text.split('/').next().unwrap_or("").to_owned() } else if key == "year" { text.chars().take(4).collect() } else { text.replace('\0', "/") }; tags.field(key, text, reader)?; }
+    }
+    Ok(())
+}
 fn read_id3(reader: &mut RemoteReader<'_>, at: u64, bytes: usize, tags: &mut Tags, artwork: bool, include_pictures: bool) -> Result<()> {
     let header = reader.range(at, 10)?;
     if !header.starts_with(b"ID3") || ![2,3,4].contains(&header[3]) || header[4] == 255 { return Err(Failure("UNSUPPORTED")); }
@@ -192,12 +205,7 @@ fn read_id3(reader: &mut RemoteReader<'_>, at: u64, bytes: usize, tags: &mut Tag
         let raw = &body[position..next]; let data = if version == 4 && (flag & 2 != 0 || flags & 128 != 0) { unsync(raw) } else { raw.to_vec() };
         let value = if version == 4 && flag & 1 != 0 { if data.len() < 4 { return Err(Failure("PARSE_FAILED")); } formats::syncsafe(&data[..4])?; &data[4..] } else { &data };
         if id[0] == b'T' {
-            let text = id3_text(value)?; tags.text(&text, reader)?;
-            let key = match id { b"TIT2" | b"TT2" => Some("title"), b"TPE1" | b"TP1" => Some("artist"), b"TPE2" | b"TP2" => Some("albumArtist"), b"TALB" | b"TAL" => Some("album"), b"TYER" | b"TDRC" | b"TYE" => Some("year"), b"TRCK" | b"TRK" => Some("track"), b"TPOS" | b"TPA" => Some("disc"), _ => None };
-            if let Some(key) = key {
-                if key == "artist" || key == "albumArtist" { tags.artist_value(key, &text, reader)?; }
-                else { let text = if key == "track" || key == "disc" { text.split('/').next().unwrap_or("").to_owned() } else if key == "year" { text.chars().take(4).collect() } else { text.replace('\0', "/") }; tags.field(key, text, reader)?; }
-            }
+            apply_id3_text(id, value, tags, reader)?;
         } else if include_pictures && (id == b"APIC" || id == b"PIC") { tags.picture(id3_picture(value, id == b"PIC")?, reader, artwork)?; }
         position = next;
         if count == 16_383 { return Err(Failure("BUDGET_EXCEEDED")); }
@@ -247,6 +255,9 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
         apply_global_options(GlobalOptions::new().allocation_limit(reader.budget.single_allocation_bytes)
             .preserve_format_specific_items(false).use_custom_resolvers(false));
         // WAVE技术事实只取此前完整fmt/GUID的有界校验；Lofty优先Strict，WAVE遇非标标签自动降级Relaxed。
+        for &(at, size) in &container.id3_ranges {
+            wave_id3::read(reader, at, size, &mut tags, artwork, artwork || job.include_embedded_artwork)?;
+        }
         let kind = container.file_type.unwrap();
         let read_properties = !artwork && container.name != "WAVE";
         let max_junk = if kind == FileType::Mpeg { 65_536 } else { 1024 };

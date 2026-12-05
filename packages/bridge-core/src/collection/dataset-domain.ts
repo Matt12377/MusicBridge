@@ -1086,7 +1086,8 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
           if(!operation||operation.record.original.command!=='library.import.confirm'
             ||lyricsPhysicalDigest(operation.record.original.request)!==lyricsPhysicalDigest(request))throw new LocalWorkbenchPlanError('CHANGED','导入必须先持久受理同一原命令。');
           const entry=approvedDirectories.get(request.choiceId);
-          if(!entry?.active||entry.ownerClosed||entry.binding.kind!=='library')throw new LocalWorkbenchPlanError('CHANGED','原目录选择已消费或撤销。');
+          if(!entry?.active||entry.ownerClosed)throw new LocalWorkbenchPlanError('DIRECTORY_CHOICE_CANCELLED','文件夹选择已取消或过期，请重新选择。');
+          if(entry.binding.kind!=='library')throw new LocalWorkbenchPlanError('CHANGED','所选目录用途与音乐库不符。');
           const ui:SourceWorkbenchDirectoryUi={family:'management',command:'library.import.confirm',commandId:request.commandId,
             requestSha256:datasetWorkbenchSha(datasetWorkbenchJson({command:'library.import.confirm',payload:request}))};
           const ownerContext=managementContexts.get(context);

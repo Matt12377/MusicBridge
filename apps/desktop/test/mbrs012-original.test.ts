@@ -20,7 +20,7 @@ test('012原选图捕获实际PNG bytes并绑定唯一候选；留存失败仍�
   })
   try {
     const original = new Uint8Array(bytes), result = await handlers.get('localArtwork:import')!({}, { datasetId, target, bytes: original }) as LocalArtworkContext
-    assert.equal(result.candidates.length, 1); assert.equal(attached.length, 1); assert.equal(attached[0]!.candidateId, id(30)); assert.deepEqual(attached[0]!.bytes, original)
+    assert.equal(result.candidates.length, 1); assert.equal(attached.length, 1); assert.equal(attached[0]!.candidateId, id(30)); assert.deepEqual([...attached[0]!.bytes], [...original])
     assert.notEqual(attached[0]!.bytes.buffer, original.buffer); assert.equal(attached[0]!.original.sha256, createHash('sha256').update(original).digest('hex')); assert.equal(attached[0]!.original.mime, 'image/png'); assert.equal(result.candidates[0]!.display.mime, 'image/jpeg'); assert.equal(result.sourceFilesWrite, 'OFF')
   } finally { control.close() }
 })

@@ -4,6 +4,10 @@ import { validateIpcRequest, validateIpcResponseForCommand } from '@music-bridge
 import { BridgeController } from '../../src/application/bridge-controller.js';
 import { createTestBridgeRuntime } from '../../src/runtime.js';
 
+import { StreamRegistry } from '../../src/stream/registry.js';
+import { StreamGateway } from '../../src/stream/gateway.js';
+import { createLogger } from '../../src/shared/logger.js';
+
 function isValidModeResult(result: unknown): boolean {
   return validateIpcResponseForCommand({ version: 1, id: 'r1', ok: true, result }, 'playback.setMode').ok;
 }
@@ -35,8 +39,10 @@ test('synthetic runtime 支持切换 shuffle 与 repeatMode 并通过契约校�
 });
 
 test('BridgeController 正确维护 shuffle/repeatMode 状态与队列边界能力', async () => {
+  const logger = createLogger('error'), registry = new StreamRegistry();
+  const gateway = new StreamGateway({ host: '127.0.0.1', port: 0, publicBaseUrl: 'http://127.0.0.1:0', registry, logger });
   const controller = new BridgeController({
-    logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
+    logger, gateway, registry,
     roon: {
       getState: () => ({ status: 'ready', selectedZoneId: 'zone-1', zones: [], canPause: true, canResume: true }),
       setTerminalHandler: () => {},
@@ -45,7 +51,6 @@ test('BridgeController 正确维护 shuffle/repeatMode 状态与队列边界能�
       stop: async () => {},
     } as never,
     netease: { configured: true } as never,
-    registry: { size: 0 } as never,
   });
 
   const initial = controller.getPlaybackState();

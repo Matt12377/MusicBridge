@@ -347,7 +347,7 @@ test('4.1双设备认证：相同刷新key跨设备隔离，刷新及退出不�
   await f.auth.assertDeviceCurrent(second.deviceId, 1);
 });
 
-test('4.1双设备长期容量复现：30天历史先占满2MiB字节预算，两台正常refresh都返回BUSY', async t => {
+test('4.1双设备长期容量复现：历史回执接近2MiB时两台仍能续期，旧凭据失效', async t => {
   const f = authFixture(t), one = await f.pair('installation.first'), two = await f.pair('installation.second');
   const first = await f.auth.refresh({ refreshToken: one.refreshToken }, 'first.rotate');
   const second = await f.auth.refresh({ refreshToken: two.refreshToken }, 'second.rotate');
@@ -358,9 +358,13 @@ test('4.1双设备长期容量复现：30天历史先占满2MiB字节预算，�
     '两台每15分钟刷新，旧记录仍未达到30天清理期。');
   f.advance(15 * 60_000 + 1);
   const saves = f.state.saves;
-  await assert.rejects(f.auth.refresh({ refreshToken: first.refreshToken }, 'first.next'), busy);
-  await assert.rejects(f.auth.refresh({ refreshToken: second.refreshToken }, 'second.next'), busy);
-  assert.equal(f.state.saves, saves, '容量拒绝必须保持原持久状态，不能偷偷重签或补写。');
+  const nextOne = await f.auth.refresh({ refreshToken: first.refreshToken }, 'first.next');
+  const nextTwo = await f.auth.refresh({ refreshToken: second.refreshToken }, 'second.next');
+  assert.equal((await f.auth.authenticate(nextOne.accessToken)).deviceId, one.deviceId);
+  assert.equal((await f.auth.authenticate(nextTwo.accessToken)).deviceId, two.deviceId);
+  assert.deepEqual(await f.auth.refresh({ refreshToken: first.refreshToken }, 'first.next'), nextOne);
+  assert.deepEqual(await f.auth.refresh({ refreshToken: second.refreshToken }, 'second.next'), nextTwo);
+  assert.equal(f.state.saves, saves + 2, '两次轮换各写一次，重试复用原回执。');
   await assert.rejects(f.auth.authenticate(first.accessToken), denied);
   await assert.rejects(f.auth.authenticate(second.accessToken), denied);
   assert.ok(await f.auth.serverInfo(), '这是可读取的合法满容量状态，不是密文校验fatal。');

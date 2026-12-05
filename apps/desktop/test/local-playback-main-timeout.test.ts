@@ -52,10 +52,12 @@ test('MBF001-A：本地点播超过两秒的原回执仍正常接收，原select
   assert.equal(f.port.sent.filter(message=>(message as {command?:string}).command==='localCatalog.prepare').length,1);
 });
 
-test('MBF001-A：普通目录请求保留两秒期限，失败不提升为播放成功',async t=>{
+test('MBF001-A：普通目录读取在十秒到期，失败不提升为播放成功',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});const f=await harness(t);
-  const pending=f.supervisor.request('localCatalog.asset',{assetId:randomUUID()},f.datasetId).catch(error=>error);
-  t.mock.timers.tick(2001);await flush();
+  let settled=false;
+  const pending=f.supervisor.request('localCatalog.asset',{assetId:randomUUID()},f.datasetId).catch(error=>error).finally(()=>{settled=true});
+  t.mock.timers.tick(9999);await flush();assert.equal(settled,false);
+  t.mock.timers.tick(2);await flush();
   const result:unknown=await pending;assert.ok(result instanceof CoreIpcError);assert.equal(result.code,'TIMEOUT');
 });
 
