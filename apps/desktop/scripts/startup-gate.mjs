@@ -66,7 +66,6 @@ try {
       ...(coreRestartCredentialRecoveryGate
         ? {
             MUSIC_BRIDGE_CORE_RESTART_CREDENTIAL_RECOVERY_GATE: '1',
-            MUSIC_BRIDGE_CORE_CRASH_DELAY_MS: '250',
           }
         : {}),
     }

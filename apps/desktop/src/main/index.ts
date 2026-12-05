@@ -2575,9 +2575,9 @@ function buildCoreEnvironment(localCorePorts?: LocalCorePorts, mode = coreMode):
     ...(coreDataDirectory !== undefined ? { dataDirectory: coreDataDirectory } : {}),
     ...(remoteStreamPort !== undefined ? { remoteStreamPort } : {}),
   })
-  // arm 只由 Main 的真实双崩溃分支派生，原 Core allowlist 不继承父环境标志。
+  // 两个合成故障场景都在首轮真正就绪后触发；不接受父环境自行指定触发方式。
   if (
-    isCoreCrashGate
+    (isCoreCrashGate || isCoreRestartCredentialRecoveryGate)
     && environment.NODE_ENV === 'test'
     && environment.MUSIC_BRIDGE_CORE_TEST_MODE === '1'
     && environment.MUSIC_BRIDGE_CORE_CRASH_PROBE === '1'
@@ -2662,6 +2662,7 @@ function createCoreSupervisor(
     onEvent?: (event: TypedIpcEvent) => void
     onLifecycle?: (event: CoreSupervisorLifecycle) => void
     onCrashGateArm?: (arm: () => boolean) => void
+    repeatCrashOnRestart?: boolean
   } = {},
 ): CoreSupervisor {
   coreDataDirectory = dataDirectory
@@ -2780,7 +2781,7 @@ function createCoreSupervisor(
       // 该 ready 已经过 Main onReady 和 compact seed；初轮等真正进入 Gate 才 arm。
       if (event.event === 'ready') {
         readyCrashChild = currentCollectionChild
-        if (crashGateEntered) armCurrentCrashChild()
+        if (crashGateEntered && options.repeatCrashOnRestart) armCurrentCrashChild()
       } else if (event.event === 'exit' || event.event === 'failed' || event.event === 'stopped') {
         readyCrashChild = undefined
         currentCollectionChild = undefined
@@ -2853,8 +2854,9 @@ async function waitForCoreRestartCredentialRecovery(
   supervisor: CoreSupervisor,
   credentialVault: CredentialVault,
 ): Promise<boolean> {
-  const deadline = Date.now() + 5_000
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 20_000
+  while (performance.now() < deadline) {
+    if (supervisor.status === 'failed' || supervisor.status === 'stopped' || supervisor.restarts > 1) return false
     if (supervisor.restarts === 1 && supervisor.status === 'ready') {
       try {
         if (await waitForProviderConfigured(supervisor, credentialVault)) return true
@@ -2920,7 +2922,10 @@ async function bootstrap(): Promise<void> {
   let armInitialCrashGate: (() => boolean) | undefined
   const crashGateLifecycle: Array<{ event: 'spawn' | 'ready' | 'exit'; code?: number }> = []
   supervisor = createCoreSupervisor(prepared.dataDirectory, {
-    ...(isCoreCrashGate ? { onCrashGateArm: (arm: () => boolean) => { armInitialCrashGate = arm } } : {}),
+    ...(isCoreCrashGate || isCoreRestartCredentialRecoveryGate ? {
+      onCrashGateArm: (arm: () => boolean) => { armInitialCrashGate = arm },
+      repeatCrashOnRestart: isCoreCrashGate,
+    } : {}),
     onReady: async client => {
       lifecycleProbe.mark('core-ready-received')
       await startRecordingPrintWorker(client)
@@ -2946,7 +2951,7 @@ async function bootstrap(): Promise<void> {
       if (event.event === 'spawn') lifecycleProbe.mark('core-spawn')
       else if (event.event === 'ready') lifecycleProbe.mark('supervisor-ready')
       else if (event.event === 'exit') lifecycleProbe.mark('core-exit', event.code)
-      if (isCoreCrashGate && (event.event === 'spawn' || event.event === 'ready' || event.event === 'exit') && crashGateLifecycle.length < 7) {
+      if ((isCoreCrashGate || isCoreRestartCredentialRecoveryGate) && (event.event === 'spawn' || event.event === 'ready' || event.event === 'exit') && crashGateLifecycle.length < 7) {
         crashGateLifecycle.push({ event: event.event, ...(event.event === 'exit' ? { code: event.code } : {}) })
       }
       if (event.event === 'ready') void bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
@@ -3058,10 +3063,10 @@ async function bootstrap(): Promise<void> {
   remoteCoreStartup?.assertCurrent()
   initialProvisioningComplete = true
   if (isCoreRestartCredentialRecoveryGate) {
-    const passed = await waitForCoreRestartCredentialRecovery(
-      supervisor,
-      prepared.credentialVault,
-    )
+    const initialLoginReady = supervisor.restarts === 0 && await waitForProviderConfigured(supervisor, prepared.credentialVault)
+    const passed = initialLoginReady && armInitialCrashGate?.() === true
+      && await waitForCoreRestartCredentialRecovery(supervisor, prepared.credentialVault)
+      && crashGateLifecycle.some(event => event.event === 'exit' && event.code === 71)
     await prepared.credentialVault.delete().catch(() => undefined)
     await supervisor.shutdown()
     writeDiagnosticStdout(
