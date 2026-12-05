@@ -103,9 +103,10 @@ run('ts-main-read-boundary', process.execPath, ['--import', 'tsx', '--test', '--
   'test/rust-readonly-main-boundary.test.ts'], path.join(root, 'packages/bridge-core'));
 run('desktop-core-host-adapter', process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1',
   'test/rust-core-host.test.ts'], path.join(root, 'apps/desktop'));
-const mainHostBuildRoot = path.join(directory, 'isolated-host');
+const mainHostApp = path.join(directory, 'isolated-host');
+const mainHostBuildRoot = path.join(mainHostApp, 'dist');
 run('main-host-isolated-build', process.execPath, ['apps/desktop/scripts/rust-main-host-gate.mjs',
-  '--mode=build', '--output=' + mainHostBuildRoot], root, {
+  '--mode=build', '--output=' + mainHostApp], root, {
   MUSIC_BRIDGE_RUST_BINARY: binary, MUSIC_BRIDGE_RUST_SHA256: binarySha256,
 });
 run('main-background-components', process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1',
@@ -122,10 +123,11 @@ run('ts-collection-ui-read-boundary', process.execPath, ['--import', 'tsx', '--t
   'test/rust-readonly-collection-ui.test.ts'], path.join(root, 'packages/bridge-core'));
 run('node-collection-ui-purity', process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1',
   'test/rust-collection-ui-node-purity.test.ts'], path.join(root, 'packages/bridge-core'));
-const collectionHostBuildRoot = path.join(directory, 'isolated-collection-host');
+const collectionHostApp = path.join(directory, 'isolated-collection-host');
+const collectionHostBuildRoot = path.join(collectionHostApp, 'dist');
 // 跨平台 Rust Gate 证明专用类型与静态隔离构建；真实 Electron 与完整报告验收另列严格 Gate。
 run('collection-host-isolated-build', process.execPath, ['apps/desktop/scripts/rust-collection-host-gate.mjs',
-  '--mode=build', '--output=' + collectionHostBuildRoot], root, {
+  '--mode=build', '--output=' + collectionHostApp], root, {
   MUSIC_BRIDGE_RUST_BINARY: binary, MUSIC_BRIDGE_RUST_SHA256: binarySha256,
 });
 const cost = JSON.parse(fs.readFileSync(costReport, 'utf8'));

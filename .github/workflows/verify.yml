@@ -144,6 +144,19 @@ jobs:
           test "$(stat -f '%d' /Volumes/LifeWeave)" != "$(stat -f '%d' /)"
           mkdir -p /Volumes/LifeWeave/Developer/CommandLine/tmp
 
+      - name: 为启动检查准备实际媒体读取程序
+        if: needs.line.outputs.line == 'current'
+        shell: bash
+        working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
+        run: |
+          set -euo pipefail
+          node native/media-worker/scripts/build.mjs
+          node native/media-worker/scripts/stage.mjs
+          platform="$(node -p 'process.platform + "-" + process.arch')"
+          worker="$PWD/native/media-worker/bin/$platform/musicbridge-media-worker"
+          test -x "$worker"
+          printf 'MB_MEDIA_WORKER_BINARY=%s\n' "$worker" >> "$GITHUB_ENV"
+
       - name: Verify platform-independent workspace (typecheck, unit tests, build; no Electron)
         env:
           NODE_OPTIONS: --max-old-space-size=4096

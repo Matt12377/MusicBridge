@@ -4,8 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { verifiedElectronExecution } from './electron-identity.mjs'
-import { captureNativeCue, sealNativeCueBuild } from './native-cue-package.mjs'
-import { captureNativeLocalAudioTags, captureNativeLibraryWatch, sealNativeLocalAudioTagsBuild, sealNativeLibraryWatchBuild } from './native-local-audio-tags-package.mjs'
+import { captureWorkbenchNativeBuild, sealWorkbenchNativeBuild } from './workbench-native-build.mjs'
 import { runStartupProcess } from './startup-gate-process.mjs'
 import { parseTestKeychainMode, testElectronArguments } from './test-keychain.mjs'
 
@@ -42,9 +41,7 @@ let exitCode = 0
 
 try {
   // 与正式build保持同一捕获/封口：vite会清空dist，不能丢失必需metadata或重认旁边的新包。
-  await captureNativeCue(desktopRoot)
-  await captureNativeLocalAudioTags(desktopRoot)
-  await captureNativeLibraryWatch(desktopRoot)
+  await captureWorkbenchNativeBuild(desktopRoot)
   const buildResult = await runStartupProcess(commandPath('electron-vite'), ['build', '--mode', mode], {
     cwd: desktopRoot, env: process.env, output: 'inherit', exitTimeoutMs: 120_000,
   })
@@ -53,9 +50,7 @@ try {
     console.error(`DESKTOP_BUILD_REASON=${buildResult.failure ?? 'process-exit'}`)
     exitCode = 1
   } else {
-    await sealNativeCueBuild(desktopRoot)
-    await sealNativeLocalAudioTagsBuild(desktopRoot)
-    await sealNativeLibraryWatchBuild(desktopRoot)
+    await sealWorkbenchNativeBuild(desktopRoot)
     const childEnvironment = {
       ...process.env,
       MUSIC_BRIDGE_STARTUP_TEST: '1',
