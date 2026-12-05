@@ -9,11 +9,19 @@ const diagnosticStages = new Set([
   'startup.owner.prepare', 'startup.owner.commit', 'startup.runtime.gateway', 'startup.runtime.roon',
   'startup.runtime.control', 'startup.provider-auth', 'startup.bootstrap', 'workbench.main-bind.create',
   'workbench.main-bind.attach', 'workbench.main-bind.activate', 'workbench.main-bind.health',
+  'startup.gate.application','startup.gate.dataset','startup.gate.core','startup.gate.workbench','startup.gate.credentials',
+  'startup.gate.mobile','startup.gate.handlers','startup.gate.window','startup.gate.renderer',
 ])
 const diagnosticStates = new Set(['start', 'complete', 'error', 'cancelled', 'skipped'])
 const diagnosticCodes = new Set(['TIMEOUT', 'NOT_READY', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EACCES',
   'CONFIG_INVALID', 'UNKNOWN', 'WORKER_FAILED', 'INVALID_IPC_RESPONSE', 'INTERNAL_ERROR',
   'PREFERENCE_ACCEPTED', 'PREFERENCE_UNAVAILABLE', 'PREFERENCE_TIMEOUT', 'FINAL_READY'])
+diagnosticCodes.add('SCRIPT_REJECTED')
+for (const operation of ['PING', 'HEALTH', 'STATE']) {
+  for (const reason of ['NOT_READY', 'TIMEOUT', 'INTERNAL_ERROR', 'INVALID_IPC_RESPONSE', 'REJECTED', 'INVALID_RESULT']) {
+    diagnosticCodes.add(operation + '_' + reason)
+  }
+}
 const gateMarkers = new Set(['DESKTOP_STARTUP_READY', 'DESKTOP_STARTUP_FAIL', 'CORE_CRASH_GATE_FAIL',
   'CORE_RESTART_CREDENTIAL_RECOVERY_GATE_FAIL', 'CREDENTIAL_VAULT_GATE_FAIL'])
 const shutdownPhases = new Set(['stop_display', 'seal_artwork_ipc', 'seal_source_writes_ipc', 'seal_relocation_ipc',
@@ -26,7 +34,7 @@ const shutdownCodes = new Set(['NOT_READY', 'OUTBOX_SCOPE_MISMATCH', 'TIMEOUT', 
 
 // 每条管道独立分行，只保留已知步骤和错误码。原文、异常、路径和环境均不进入失败摘要。
 function createFailureEvidence() {
-  const result = { lastStage: 'none', firstError: 'none', marker: 'none', shutdown: 'none' }
+  const result = { lastStage: 'none', firstError: 'none', gateError: 'none', marker: 'none', shutdown: 'none' }
   function reader() {
     let line = '', discard = false
     return chunk => {
@@ -54,6 +62,7 @@ function createFailureEvidence() {
                 const stage = [action, state, ...(diagnosticCodes.has(code) ? [code] : [])].join('/')
                 result.lastStage = stage
                 if (state === 'error' && result.firstError === 'none') result.firstError = stage
+                if (state === 'error' && action.startsWith('startup.gate.')) result.gateError = stage
               }
             } catch { /* 非结构化旁注不参与判断。 */ }
           }

@@ -124,14 +124,15 @@ test('失败诊断只保留固定步骤和错误码，分段或超长的自由�
   const first = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.owner.prepare', state: 'error', code: 'TIMEOUT', path: '/private-value' })
   const last = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.bootstrap', state: 'complete', code: 'private-value' })
   const shutdown = 'MUSICBRIDGE_SHUTDOWN_STAGE ' + JSON.stringify({ firstFailure: { phase: 'close_outbox', code: 'TIMEOUT' }, secret: 'private-value' })
+  const gate = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.gate.renderer', state: 'error', code: 'PING_TIMEOUT' })
   const source = [
     "process.stderr.write('private-value\\n')",
     'process.stdout.write(' + JSON.stringify(first.slice(0, 24)) + ')',
-    'setTimeout(() => { process.stdout.write(' + JSON.stringify(first.slice(24) + '\n' + last + '\n' + 'x'.repeat(4200) + last + '\n' + shutdown + '\nDESKTOP_STARTUP_FAIL\n') + '); process.exitCode = 1 }, 10)',
+    'setTimeout(() => { process.stdout.write(' + JSON.stringify(first.slice(24) + '\n' + gate + '\n' + last + '\n' + 'x'.repeat(4200) + last + '\n' + shutdown + '\nDESKTOP_STARTUP_FAIL\n') + '); process.exitCode = 1 }, 10)',
   ].join('\n')
   const result = await runFixture(source, { onFailureEvidence: value => snapshots.push(value) })
   assert.equal(result.failure, 'process-exit')
-  assert.deepEqual(snapshots, [{ lastStage: 'startup.bootstrap/complete', firstError: 'startup.owner.prepare/error/TIMEOUT', marker: 'DESKTOP_STARTUP_FAIL', shutdown: 'close_outbox/failed/TIMEOUT' }])
+  assert.deepEqual(snapshots, [{ lastStage: 'startup.bootstrap/complete', firstError: 'startup.owner.prepare/error/TIMEOUT', gateError: 'startup.gate.renderer/error/PING_TIMEOUT', marker: 'DESKTOP_STARTUP_FAIL', shutdown: 'close_outbox/failed/TIMEOUT' }])
   await runFixture("process.stdout.write('DESKTOP_STARTUP_READY')", { onFailureEvidence: value => snapshots.push(value) })
   assert.equal(snapshots.length, 1)
 })

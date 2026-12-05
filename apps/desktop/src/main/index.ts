@@ -291,6 +291,7 @@ const isCoreCrashGate = startupTestConfiguration.coreCrashGate
 const isCredentialVaultGate = startupTestConfiguration.credentialVaultGate
 const isCoreRestartCredentialRecoveryGate =
   startupTestConfiguration.coreRestartCredentialRecoveryGate
+let startupGatePhase: 'application' | 'dataset' | 'core' | 'workbench' | 'credentials' | 'mobile' | 'handlers' | 'window' = 'application'
 const electronColdStartStage: ElectronColdStartStage | undefined =
   startupTestConfiguration.electronColdStartStage
 const isElectronColdStartGate = electronColdStartStage !== undefined
@@ -2518,10 +2519,18 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       if (isStartupTest && !isCoreCrashGate && !quitAfterCoreShutdown && !window.isDestroyed() && supervisor.status === 'ready') {
         void window.webContents
           .executeJavaScript(
-            'Promise.all([window.musicBridge.pingCore(), window.musicBridge.getCoreHealth(), window.musicBridge.getCoreState()])',
+            `Promise.all(['pingCore','getCoreHealth','getCoreState'].map(async method => {
+              try { return { value: await window.musicBridge[method]() } }
+              catch (error) {
+                const message = typeof error?.message === 'string' ? error.message : ''
+                const code = message.match(/\\[(NOT_READY|TIMEOUT|INTERNAL_ERROR|INVALID_IPC_RESPONSE)\\]/)?.[1]
+                return { failure: code || 'REJECTED' }
+              }
+            }))`,
           )
           .then((result: unknown) => {
-            const [ping, health, state] = Array.isArray(result) ? result : []
+            const replies: Array<{ value?: unknown; failure?: unknown }> = Array.isArray(result) ? result : []
+            const [ping, health, state] = replies.map(reply => reply?.value)
             const healthValid = validateIpcEvent({
               version: IPC_VERSION,
               event: 'core.health',
@@ -2539,6 +2548,12 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
               ping.pong === true &&
               healthValid &&
               stateValid
+            if (!passed) {
+              const index = !ping || typeof ping !== 'object' || !('pong' in ping) || ping.pong !== true ? 0 : !healthValid ? 1 : 2
+              const failure = replies[index]?.failure
+              const reason = typeof failure === 'string' && ['NOT_READY','TIMEOUT','INTERNAL_ERROR','INVALID_IPC_RESPONSE','REJECTED'].includes(failure) ? failure : 'INVALID_RESULT'
+              logLibraryOperation('library', 'startup.gate.renderer', 'error', { code: ['PING','HEALTH','STATE'][index] + '_' + reason })
+            }
             writeDiagnosticStdout(`${passed ? 'DESKTOP_STARTUP_READY' : 'DESKTOP_STARTUP_FAIL'}\n`)
             if (passed) {
               setTimeout(() => app.quit(), 25)
@@ -2547,6 +2562,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
             }
           })
           .catch(() => {
+            logLibraryOperation('library', 'startup.gate.renderer', 'error', { code: 'SCRIPT_REJECTED' })
             writeDiagnosticStdout('DESKTOP_STARTUP_FAIL\n')
             app.exit(1)
           })
@@ -2900,6 +2916,7 @@ async function bootstrap(): Promise<void> {
     ;(globalThis as typeof globalThis & { __musicBridgeUiE2eNetworkEvidence?: UiE2eNetworkEvidence }).__musicBridgeUiE2eNetworkEvidence = evidence
   }
 
+  if (isStartupTest) startupGatePhase = 'dataset'
   const prepared = await prepareCoreDataDirectory()
   lifecycleProbe.mark('data-prepared')
   if (isCredentialVaultGate && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
@@ -3012,6 +3029,7 @@ async function bootstrap(): Promise<void> {
     await prepared.credentialVault.save('v'.repeat(32))
   }
   registerAppShellHandlers()
+  if (isStartupTest) startupGatePhase = 'core'
   // 专用无窗口Gate保持原入口；普通应用先读取同源偏好，再激活唯一首代Core。
   let earlyWindow: BrowserWindow | undefined
   if (!packagedRouteProbe && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
@@ -3027,6 +3045,7 @@ async function bootstrap(): Promise<void> {
     startup.assertCurrent()
   } else await supervisor.start()
   remoteCoreStartup?.assertCurrent()
+  if (isStartupTest) startupGatePhase = 'workbench'
   await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
   remoteCoreStartup?.assertCurrent()
   if (packagedRouteProbe) {
@@ -3048,6 +3067,7 @@ async function bootstrap(): Promise<void> {
       supervisor.request('auth.setCredential', { credential }),
     clearCredential: () => supervisor.request('auth.clearCredential', {}),
   }
+  if (isStartupTest) startupGatePhase = 'credentials'
   if (electronColdStartStage === 'restore') {
     await restoreProviderCredential({ vault: prepared.credentialVault, core: credentialCore })
   } else if (!packagedRendererProbe) {
@@ -3091,6 +3111,7 @@ async function bootstrap(): Promise<void> {
     else app.exit(1)
     return
   }
+  if (isStartupTest) startupGatePhase = 'mobile'
   artistCatalogService = createArtistCatalogService({ supervisor,
     directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'artist-catalog') })
   const pairingPrompts = !isStartupTest && !isUiE2e
@@ -3184,7 +3205,14 @@ async function bootstrap(): Promise<void> {
     } })
   if (!isStartupTest && !isUiE2e) await mobileConnectionSettings.restore()
   remoteCoreStartup?.assertCurrent()
+  if (isStartupTest) startupGatePhase = 'handlers'
   registerIpcHandlers(supervisor, prepared.credentialVault)
+  // 合成冷启动会紧接着退出；先等刚登记的工作台资源完成同一轮绑定，再从窗口核验三个真实接口。
+  if (isStartupTest) {
+    startupGatePhase = 'workbench'
+    await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
+    startupGatePhase = 'window'
+  }
   const window = earlyWindow ?? createWindow(supervisor)
   createTray(supervisor)
   if (remoteCoreStartup) {
@@ -3232,6 +3260,10 @@ void bootstrap().catch(error => {
   remoteCoreStartup?.fail(error)
   if (quitAfterCoreShutdown) return
   if (cancelled) { app.quit(); return }
+  if (isStartupTest) {
+    const code = error instanceof CoreIpcError ? error.code : 'UNKNOWN'
+    logLibraryOperation('library', 'startup.gate.' + startupGatePhase, 'error', { code })
+  }
   writeDiagnosticStderr('DESKTOP_STARTUP_FAIL\n')
   if (mainWindow && !mainWindow.isDestroyed() && !isStartupTest && !isUiE2e && !isCoreCrashGate && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
     mainWindow.webContents.send('core:event', { version: IPC_VERSION, event: 'diagnostic.notice', payload: {
