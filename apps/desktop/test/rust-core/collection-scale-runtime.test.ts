@@ -33,7 +33,8 @@ test('默认startup与六诊断profile须由原Main guard在同一os.tmpdir内�
  const {mkdtempSync,realpathSync}=await import('node:fs'),path=await import('node:path'),os=await import('node:os')
  const {readStartupTestConfiguration,initializeStartupTestPaths}=await import('../../src/main/startup-test-config.js')
  const {COLLECTION_SCALE_PROFILE_PREFIXES}=await import('../../scripts/collection-scale-runtime.mjs')
- const temp=mkdtempSync(path.join(fixtureTemporaryRoot(),'startup-guard-')),previous=process.env.TMPDIR
+ const directory=mkdtempSync(path.join(fixtureTemporaryRoot(),'mb-scale-path-test-'))
+ const temp=mkdtempSync(path.join(directory,'startup-guard-')),previous=process.env.TMPDIR
  try { process.env.TMPDIR=temp;assert.equal(realpathSync(os.tmpdir()),realpathSync(temp))
   for(const [kind,prefix] of Object.entries(COLLECTION_SCALE_PROFILE_PREFIXES)){
    const profile=mkdtempSync(path.join(temp,prefix)),defaultRun=kind==='default-node'
