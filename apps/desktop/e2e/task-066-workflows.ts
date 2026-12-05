@@ -55,10 +55,11 @@ export async function loseNextOutboxReceipt(
 
 export async function verifyInactiveWindowRestore(session: Task066E2eSession): Promise<void> {
   const { electronApp, page } = session
-  const search = page.getByRole('searchbox', { name: '搜索歌曲或歌手' })
+  const search = page.getByRole('combobox', { name: '搜索歌曲、专辑或艺术家', exact: true })
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByText('Synthetic Track 1', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '播放 Synthetic Track 1 · Synthetic Artist', exact: true }).click()
+  await page.getByRole('region', { name: '搜索结果', exact: true }).getByRole('button', { name: '播放 Synthetic Track 1', exact: true }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
   await expect.poll(async () => (await page.evaluate(() => window.musicBridge.getPlaybackState())).state).toBe('playing')
 
