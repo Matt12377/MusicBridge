@@ -20,23 +20,44 @@ function summary({ ref, revision }: Entry) {
     series: ref.series, edition: ref.edition, era: ref.era, iec: ref.iec, cover: coverID(ref) }
 }
 
+function sameProductName(model: CollectionModel, ref: CanonicalReference, name: string) {
+  if ((model.format === 'dat') !== (ref.iec === 'dat')) return false
+  if (model.tapeType !== 'unknown' && ref.iec !== 'unknown' && ref.iec !== model.tapeType) return false
+  return [{ brand: ref.brand, model: ref.model }, ...(ref.imageAliases ?? [])]
+    .some(alias => fold(alias.brand) === fold(model.brand) && fold(alias.model) === fold(name))
+}
+
+/** 有些购买表把颜色、首版或分钟数写在型号后面。只把有依据的后缀作为检索提示。 */
+function annotatedProductName(model: CollectionModel) {
+  const name = model.name.normalize('NFKC').trim()
+  const note = /^(.+?)\s*\(\s*(?:首版|初版|black|white|red|purple|blue|green|yellow|pink|silver|gold|[黑白红紫蓝绿黄粉银金]色?)\s*\)$/iu.exec(name)
+  if (note) return { name: note[1]!, minutes: null }
+  const duration = /^(.*?[a-z])[-\s]*(\d{2,3})\s*(?:min|分钟)?$/iu.exec(name)
+  if (duration && model.lengths.includes(Number(duration[2]))) {
+    return { name: duration[1]!, minutes: Number(duration[2]) }
+  }
+  return undefined
+}
+
 /** 已确认的关联优先。名称匹配只作型号参考，不能据此在库存里登记版次。 */
 export function referencesForPurchasedTape(model: CollectionModel, entries: Entry[], purchaseVersions: readonly string[] = []) {
   const confirmed = entries.filter(e => e.matches.some(m => m.modelId === model.id && m.status === 'confirmed'))
   if (confirmed.length) return { match: 'confirmed', entries: confirmed }
-  const candidates = entries.filter(({ ref, matches }) => {
-    if (matches.some(m => m.modelId === model.id && m.status === 'candidate')) return true
-    if ((model.format === 'dat') !== (ref.iec === 'dat') || (model.tapeType !== 'unknown' && ref.iec !== 'unknown' && ref.iec !== model.tapeType)) return false
-    return [{ brand: ref.brand, model: ref.model }, ...(ref.imageAliases ?? [])]
-      .some(alias => fold(alias.brand) === fold(model.brand) && fold(alias.model) === fold(model.name))
-  })
+  let candidates = entries.filter(({ ref, matches }) => sameProductName(model, ref, model.name)
+    || matches.some(m => m.modelId === model.id && m.status === 'candidate'))
+  const exactName = candidates.length > 0
+  if (!exactName) {
+    const alternate = annotatedProductName(model)
+    if (alternate) candidates = entries.filter(({ ref }) => sameProductName(model, ref, alternate.name)
+      && (alternate.minutes === null || ref.lengths.includes(alternate.minutes)))
+  }
   const editions = candidates.filter(({ ref }) => (model.year !== null || Boolean(model.edition))
     && (model.year === null || [ref.edition, ref.era].includes(String(model.year)))
     && (!model.edition || fold(model.edition) === fold(ref.edition)))
-  if (editions.length) return { match: 'edition', entries: editions }
+  if (editions.length) return { match: exactName ? 'edition' : 'model', entries: editions }
   const years = purchaseVersions.map(fold)
-  const fromSheet = candidates.filter(({ref}) => [ref.edition,ref.era ?? ''].some(v => v && years.includes(fold(v))))
-  if (fromSheet.length) return {match:'edition', entries:fromSheet}
+  const fromSheet = candidates.filter(({ ref }) => [ref.edition, ref.era ?? ''].some(v => v && years.includes(fold(v))))
+  if (fromSheet.length) return { match: exactName ? 'edition' : 'model', entries: fromSheet }
   return { match: candidates.length ? 'model' : 'none', entries: candidates }
 }
 
