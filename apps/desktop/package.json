@@ -16,7 +16,7 @@
     "pretest:unit": "corepack pnpm@10.17.1 --filter @music-bridge/contracts run build",
     "test:unit": "node --import tsx --test test/*.test.ts",
     "pretest:electron": "corepack pnpm@10.17.1 --filter @music-bridge/contracts run build",
-    "test:electron": "node --import tsx --test electron-gate/*.test.ts",
+    "test:electron": "node --import tsx --test --test-concurrency=1 electron-gate/*.test.ts",
     "pretest:security": "corepack pnpm@10.17.1 --filter @music-bridge/contracts run build",
     "test:security": "node --import tsx --test test/security.test.ts test/ipc-security.test.ts test/csp.test.ts test/protocol.test.ts test/preload.test.ts test/credential-provisioning.test.ts test/credential-vault.test.ts",
     "build:dev": "corepack pnpm@10.17.1 --filter @music-bridge/bridge-core run build:dev && corepack pnpm@10.17.1 run build:dev:desktop",
