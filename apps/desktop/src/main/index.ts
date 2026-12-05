@@ -2517,16 +2517,17 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       collectionReadonlyProbe?.observeWindow(window)
       collectionScaleProbe?.observeWindow(window)
       if (isStartupTest && !isCoreCrashGate && !quitAfterCoreShutdown && !window.isDestroyed() && supervisor.status === 'ready') {
+        // 和首页一样先读连接状态，等此窗口的 preload 收到启动回执，再检查三个后台接口。
         void window.webContents
           .executeJavaScript(
-            `Promise.all(['pingCore','getCoreHealth','getCoreState'].map(async method => {
+            `window.musicBridge.getRemoteCoreState().then(() => Promise.all(['pingCore','getCoreHealth','getCoreState'].map(async method => {
               try { return { value: await window.musicBridge[method]() } }
               catch (error) {
                 const message = typeof error?.message === 'string' ? error.message : ''
                 const code = message.match(/\\[(NOT_READY|TIMEOUT|INTERNAL_ERROR|INVALID_IPC_RESPONSE)\\]/)?.[1]
                 return { failure: code || 'REJECTED' }
               }
-            }))`,
+            })))`,
           )
           .then((result: unknown) => {
             const replies: Array<{ value?: unknown; failure?: unknown }> = Array.isArray(result) ? result : []
