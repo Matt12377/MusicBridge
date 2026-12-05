@@ -119,6 +119,22 @@ test('无marker的构建模式也等待close且保持继承输出选项', async 
   assert.equal(result.failure, null); assert.equal(result.closed, true)
 })
 
+test('失败诊断只保留固定步骤和错误码，分段或超长的自由文本不会泄漏', async () => {
+  const snapshots: unknown[] = []
+  const first = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.owner.prepare', state: 'error', code: 'TIMEOUT', path: '/private-value' })
+  const last = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.bootstrap', state: 'complete', code: 'private-value' })
+  const source = [
+    "process.stderr.write('private-value\\n')",
+    'process.stdout.write(' + JSON.stringify(first.slice(0, 24)) + ')',
+    'setTimeout(() => { process.stdout.write(' + JSON.stringify(first.slice(24) + '\n' + last + '\n' + 'x'.repeat(2100) + last + '\nDESKTOP_STARTUP_FAIL\n') + '); process.exitCode = 1 }, 10)',
+  ].join('\n')
+  const result = await runFixture(source, { onFailureEvidence: value => snapshots.push(value) })
+  assert.equal(result.failure, 'process-exit')
+  assert.deepEqual(snapshots, [{ lastStage: 'startup.bootstrap/complete', firstError: 'startup.owner.prepare/error/TIMEOUT', marker: 'DESKTOP_STARTUP_FAIL' }])
+  await runFixture("process.stdout.write('DESKTOP_STARTUP_READY')", { onFailureEvidence: value => snapshots.push(value) })
+  assert.equal(snapshots.length, 1)
+})
+
 test('正式入口接入有限helper、保留各Gate marker且不删除证据或打印原始stderr', async () => {
   const source = await readFile(new URL('../scripts/startup-gate.mjs', import.meta.url), 'utf8')
   assert.match(source, /runStartupProcess/u); assert.match(source, /output: 'inherit'/u)

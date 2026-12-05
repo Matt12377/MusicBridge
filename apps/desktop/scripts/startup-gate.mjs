@@ -86,10 +86,14 @@ try {
       cwd: desktopRoot, env: childEnvironment,
       // 完整正常收尾的56条闭集阶段证据约68KiB；保留有限总预算而不截断或过滤收尾证据。
       readyMarker: 'DESKTOP_STARTUP_READY', expectedMarker, outputLimitBytes: 128 * 1024,
+      onFailureEvidence: ({ lastStage, firstError, marker }) => {
+        console.error(`DESKTOP_STARTUP_STAGE=${lastStage} FIRST_ERROR=${firstError} CHILD_MARKER=${marker}`)
+      },
     })
     if (result.failure || !result.markerSeen || !result.closed || result.code !== 0 || result.signal !== null) {
       console.error(`DESKTOP_STARTUP_FAIL=${mode}`)
       console.error(`DESKTOP_STARTUP_REASON=${result.failure ?? 'process-exit'}`)
+      console.error(`DESKTOP_STARTUP_EXIT=${result.code ?? result.signal ?? 'unknown'} EXPECTED_MARKER=${expectedMarker} OBSERVED=${result.markerSeen}`)
       if (result.failure?.endsWith('-timeout')) console.error('DESKTOP_STARTUP_TIMEOUT=true')
       exitCode = 1
     } else {
