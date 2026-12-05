@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import * as captureFs from 'node:fs'
 import { createHash } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,6 +34,31 @@ test('MBR002：崩溃Gate等真实failed终态，慢重启不被固定墙钟采�
   assert.equal(await wait(() => ({ status: 'failed', restarts: 0, lifecycle }), { timeoutMs: 20, pollMs: 2 }), false)
   assert.equal(await wait(() => ({ status: 'failed', restarts: 2, lifecycle }), { timeoutMs: 20, pollMs: 2 }), false)
   assert.equal(await wait(() => ({ status: 'ready', restarts: 1, lifecycle }), { timeoutMs: 10, pollMs: 2 }), false)
+})
+
+test('双崩溃检查在整组启动期限内等待慢重启，逾期仍须失败', async t => {
+  const { waitForCoreCrashFailure } = await import('../src/main/core-crash-gate.js')
+  type Observation = import('../src/main/core-crash-gate.js').CoreCrashGateObservation
+  const starting: Observation = { status: 'starting', restarts: 1, lifecycle: [
+    { event: 'spawn' }, { event: 'ready' }, { event: 'exit', code: 71 }, { event: 'spawn' },
+  ] }
+  const failed: Observation = { status: 'failed', restarts: 1, lifecycle: [...starting.lifecycle, { event: 'ready' }, { event: 'exit', code: 71 }] }
+  let now = 0, state = starting
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = waitForCoreCrashFailure(() => state)
+  now = 11_000
+  t.mock.timers.tick(25)
+  await Promise.resolve()
+  state = failed
+  now = 12_000
+  t.mock.timers.tick(25)
+  assert.equal(await result, true)
+
+  const stalled = waitForCoreCrashFailure(() => starting)
+  now += 30_001
+  t.mock.timers.tick(25)
+  assert.equal(await stalled, false)
 })
 
 test('MBR002：crash标记从spawn即收集，早到标记也需真实close与成功退出码', async () => {
