@@ -67,7 +67,7 @@ function sourceButton(source: 'home' | 'roon-favorites') {
 }
 
 function sidebarSearch() {
-  return page.getByRole('searchbox', { name: '搜索歌曲或歌手' })
+  return page.getByRole('combobox', { name: '搜索歌曲、专辑或艺术家', exact: true })
 }
 
 async function waitForRestoredWindow(): Promise<void> {
@@ -178,14 +178,17 @@ test('六项修复：收藏封面与打开播放、专辑播放全部、零专�
           const player = document.querySelector('.global-player')!, rect = player.getBoundingClientRect(), style = getComputedStyle(player)
           const children = [...player.querySelectorAll('button,input')].map(e => e.getBoundingClientRect())
           const center = (selector: string) => { const r = document.querySelector(selector)!.getBoundingClientRect(); return r.top + r.height / 2 }
-          return { background: style.backgroundColor, blur: style.backdropFilter, padding: getComputedStyle(document.querySelector('[aria-labelledby="roon-favorites-heading"]')!).paddingBottom,
+          return { background: style.backgroundImage, blur: style.backdropFilter, padding: getComputedStyle(document.querySelector('[aria-labelledby="roon-favorites-heading"]')!).paddingBottom,
             art: document.querySelector('.favorite-entity-art')!.getBoundingClientRect().width,
             overflow: document.documentElement.scrollWidth > innerWidth,
             fits: children.every(r => r.left >= rect.left && r.right <= rect.right + 1 && r.top >= rect.top && r.bottom <= rect.bottom + 1),
             center: rect.top + rect.height / 2, trackCenter: center('.player-track'), metaCenter: center('.player-meta') }
         })
-        expect(layout.background).toMatch(/rgba\(.+, 0\.[0-6]/)
-        expect(layout.blur).toContain('blur(24px)')
+        expect(layout.background).toContain('linear-gradient(')
+        const opacity = [...layout.background.matchAll(/rgba\([^)]+, ([\d.]+)\)/g)].map(match => Number(match[1]))
+        expect(opacity.length).toBeGreaterThanOrEqual(2)
+        expect(opacity.every(alpha => alpha > 0 && alpha < 0.7)).toBe(true)
+        expect(layout.blur).toContain('blur(14px)')
         expect(layout.padding).toBe('24px'); expect(layout.art).toBeGreaterThanOrEqual(180)
         expect(layout.overflow).toBe(false); expect(layout.fits).toBe(true)
         if (width > 1350) { expect(Math.abs(layout.center - layout.trackCenter)).toBeLessThan(3); expect(Math.abs(layout.center - layout.metaCenter)).toBeLessThan(3) }
@@ -197,9 +200,9 @@ test('六项修复：收藏封面与打开播放、专辑播放全部、零专�
       reduce: matchMedia('(prefers-reduced-transparency: reduce)').matches,
       normal: matchMedia('(prefers-reduced-transparency: no-preference)').matches,
     }))).toEqual({ reduce: true, normal: false })
-    for (const [theme, background] of [['light', 'rgb(245, 242, 247)'], ['dark', 'rgb(48, 52, 64)']] as const) {
+    for (const theme of ['light', 'dark'] as const) {
       await page.evaluate(value => { document.documentElement.dataset.theme = value }, theme)
-      await expect(page.locator('.global-player')).toHaveCSS('background-color', background)
+      await expect(page.locator('.global-player')).toHaveCSS('background-color', 'rgb(117, 124, 128)')
       await expect(page.locator('.global-player')).toHaveCSS('backdrop-filter', 'none')
     }
   } finally {
@@ -216,6 +219,7 @@ test('六项修复：收藏封面与打开播放、专辑播放全部、零专�
   await page.getByRole('button', { name: '取消收藏 收藏验收艺人', exact: true }).click()
   await expect(page.getByRole('heading', { name: '还没有喜欢的艺术家', exact: true })).toBeVisible()
   await page.locator('[data-sidebar-source="roon-artists"]').click()
+  await page.getByRole('navigation', { name: '艺术家音乐库' }).getByRole('button', { name: 'Roon', exact: true }).click()
   await expect(page.locator('.roon-album-card')).toHaveCount(2)
   await expect(page.getByText('零专辑艺人', { exact: true })).toHaveCount(0)
   await expect(page.getByText('未知专辑数艺人', { exact: true })).toBeVisible()
@@ -226,8 +230,15 @@ test('六项修复：收藏封面与打开播放、专辑播放全部、零专�
   await page.getByRole('button', { name: '加载更多曲目', exact: true }).click()
   await expect(page.locator('.roon-track-row')).toHaveCount(26)
   await page.locator('.content-scroll').evaluate(e => { e.scrollTop = e.scrollHeight })
-  const gap = await page.evaluate(() => document.querySelector('.global-player')!.getBoundingClientRect().top - document.querySelector('.roon-track-row:last-child')!.getBoundingClientRect().bottom)
-  expect(gap).toBeGreaterThanOrEqual(0); expect(gap).toBeLessThan(80)
+  const lastTrack = page.locator('.roon-track-row').last()
+  await expect(lastTrack).toBeInViewport({ ratio: 1 })
+  const clearance = await lastTrack.evaluate(row => {
+    const player = document.querySelector('.global-player')!
+    return { gap: player.getBoundingClientRect().top - row.getBoundingClientRect().bottom,
+      reserved: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--mb-player-clearance')) }
+  })
+  expect(clearance.gap).toBeGreaterThanOrEqual(0)
+  expect(clearance.gap).toBeLessThanOrEqual(clearance.reserved)
 })
 
 test('读取生命周期：实际页面离开取消原读取，返回使用新身份且拒绝旧结果', async () => {
@@ -284,17 +295,22 @@ test('读取生命周期：实际页面离开取消原读取，返回使用新�
   await expect(page.getByText('返回后的当前专辑', { exact: true })).toBeVisible()
 })
 
+function settingsTab(label: string) {
+  return page.getByRole('tablist', { name: '设置分类' }).getByRole('tab')
+    .filter({ has: page.getByText(label, { exact: true }) })
+}
+
 async function openAccountSettings() {
   await page.locator('.music-sidebar').getByRole('button', { name: '打开设置', exact: true }).click()
   await expect(page.getByRole('heading', { name: '设置', exact: true }).first()).toBeVisible()
-  const accountTab = page.getByRole('tab', { name: '账户', exact: true })
+  const accountTab = settingsTab('账户')
   if (await accountTab.isVisible()) await accountTab.click()
 }
 
 async function openDiagnostics() {
   await page.locator('.music-sidebar').getByRole('button', { name: '打开设置', exact: true }).click()
-  await page.getByRole('tab', { name: '应用', exact: true }).click()
-  await page.getByRole('button', { name: '打开诊断 →', exact: true }).click()
+  await settingsTab('高级').click()
+  await page.getByRole('button', { name: '打开诊断', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Diagnostics', exact: true }).first()).toBeVisible()
 }
 
@@ -429,7 +445,7 @@ test('Roon Display 歌词设置校验、来源显示与断连清词', async () =
     ipcMain.handle('lyrics:display:configure', (_event, url: string) => { state = { url, status: url ? 'connected' : 'disabled' }; return state; });
   });
   await page.getByRole('button', { name: '打开设置', exact: true }).click();
-  await page.getByRole('tab', { name: 'Roon', exact: true }).click();
+  await settingsTab('播放').click();
   const input = page.getByLabel('Web Display 地址', { exact: true });
   await input.fill('https://example.com/display/');
   await page.getByRole('button', { name: '保存并连接', exact: true }).click();
@@ -438,9 +454,9 @@ test('Roon Display 歌词设置校验、来源显示与断连清词', async () =
   await page.getByRole('button', { name: '保存并连接', exact: true }).click();
   await expect(page.locator('.roon-display-settings [role="status"]')).toHaveText('已连接');
   for (const theme of ['light', 'dark'] as const) {
-    await page.getByRole('tab', { name: '应用', exact: true }).click();
+    await settingsTab('通用').click();
     await page.locator(`input[name="appearance-theme"][value="${theme}"]`).check();
-    await page.getByRole('tab', { name: 'Roon', exact: true }).click();
+    await settingsTab('播放').click();
     await page.locator('.roon-display-settings').screenshot({ path: test.info().outputPath(`roon-display-settings-${theme}.png`), animations: 'disabled' });
   }
   await page.getByRole('button', { name: '停用，恢复网易云匹配', exact: true }).click();
@@ -752,27 +768,25 @@ test('Settings 与 Bottom Player 共享 Core 断连的 Zone 状态', async () =>
   await page.keyboard.press('Escape')
 
   await openAccountSettings()
-  await page.getByRole('tab', { name: 'Roon', exact: true }).click()
-  await expect(page.locator('.settings-pane:visible').getByRole('definition').filter({
-    hasText: /^Core 已断开$/,
-  })).toBeVisible()
+  await settingsTab('设备与连接').click()
+  await expect(page.getByRole('tabpanel').getByRole('paragraph').filter({ hasText: /^Core 已断开$/u })).toBeVisible()
 })
 
 test('Settings 可手动刷新已连接 Core 的 Zone 列表', async () => {
   await reloadWithZones([])
   await openAccountSettings()
-  await page.getByRole('tab', { name: 'Roon', exact: true }).click()
+  await settingsTab('设备与连接').click()
   const roonPane = page.locator('.settings-pane:visible')
-  await expect(roonPane.getByRole('definition').filter({ hasText: /^没有可用播放设备$/ })).toBeVisible()
+  await expect(roonPane.getByRole('paragraph').filter({ hasText: /^没有可用播放设备$/ })).toBeVisible()
 
   await replaceZoneList([{ zoneId: 'manual-zone', displayName: 'Manual Zone', selected: false }])
-  await roonPane.getByRole('button', { name: '刷新播放设备', exact: true }).click()
+  await roonPane.getByRole('button', { name: '刷新设备', exact: true }).click()
 
-  await expect(roonPane.getByLabel('播放设备', { exact: true }).getByRole('option', {
+  await expect(roonPane.getByLabel('当前设备', { exact: true }).getByRole('option', {
     name: 'Manual Zone',
     exact: true,
   })).toHaveCount(1)
-  await expect(roonPane.getByRole('definition').filter({ hasText: /^尚未选择播放设备$/ })).toBeVisible()
+  await expect(roonPane.getByRole('paragraph').filter({ hasText: /^尚未选择播放设备$/ })).toBeVisible()
 })
 
 test('v5 Home、设置 Footer、Settings、每日推荐和 Renderer isolation', async ({}, testInfo) => {
@@ -826,30 +840,36 @@ test('v5 Home、设置 Footer、Settings、每日推荐和 Renderer isolation', 
   await expect(page.getByRole('region', { name: '歌单', exact: true })).toBeVisible()
   await expect(page.getByRole('navigation', { name: '音乐来源' }).getByRole('button', { name: /Synthetic Playlist/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /Synthetic Zone|选择播放设备/ })).toBeVisible()
-  await expect(playerQualityButton()).toContainText('自动')
-  await expect(page.getByRole('button', { name: '播放当前歌曲' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '播放当前歌曲' })).toBeDisabled()
+  await page.locator('.daily-recommendation-tile').and(page.getByRole('button', { name: '播放 Synthetic Track 1', exact: true })).click()
+  await page.getByRole('button', { name: '退出全屏播放' }).click()
   await playerQualityButton().click()
   const qualityPopover = page.getByRole('dialog', { name: '下次播放音质' })
   await expect(qualityPopover).toBeVisible()
   await expect(qualityPopover.getByRole('listbox', { name: '可选音质' })).toBeVisible()
+  await expect(qualityPopover.getByRole('option', { selected: true })).toContainText('自动')
   await page.keyboard.press('End')
   await page.keyboard.press('Enter')
-  await expect(playerQualityButton()).toContainText('Hi-Res')
+  await playerQualityButton().click()
+  await expect(qualityPopover.getByRole('option', { selected: true })).toContainText('Hi-Res')
+  await page.keyboard.press('Escape')
   await openAccountSettings()
-  await expect(page.getByRole('tab', { name: '账户', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: '播放', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: 'Roon', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: '应用', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: '高级', exact: true })).toBeVisible()
-  for (const category of ['账户', '播放', 'Roon', '应用', '高级']) {
-    await page.getByRole('tab', { name: category, exact: true }).click()
+  await expect(settingsTab('账户')).toBeVisible()
+  await expect(settingsTab('播放')).toBeVisible()
+  await expect(settingsTab('设备与连接')).toBeVisible()
+  await expect(settingsTab('通用')).toBeVisible()
+  await expect(settingsTab('高级')).toBeVisible()
+  for (const category of ['通用', '音乐库', '播放', '设备与连接', '账户', '高级']) {
+    await settingsTab(category).click()
     await expect(page.locator('.settings-pane:visible')).toHaveCount(1)
     await page.screenshot({ path: path.join(os.tmpdir(), 'musicbridge-v1-settings-' + category + '.png') })
   }
-  await page.getByRole('tab', { name: '播放', exact: true }).click()
+  await settingsTab('播放').click()
   await expect(page.locator('#quality-select')).toHaveValue('hires')
   await page.locator('#quality-select').selectOption('standard')
-  await expect(playerQualityButton()).toContainText('Standard')
+  await playerQualityButton().click()
+  await expect(qualityPopover.getByRole('option', { selected: true })).toContainText('Standard')
+  await page.keyboard.press('Escape')
   await sourceButton('home').click()
   for (const name of ['Home', 'Search', 'Library', 'Now Playing', 'Queue', 'Settings', 'Diagnostics']) {
     await expect(page.getByRole('navigation', { name: '音乐来源' }).getByRole('button', { name, exact: true })).toHaveCount(0)
@@ -929,18 +949,19 @@ test('v5 Home、设置 Footer、Settings、每日推荐和 Renderer isolation', 
   await page.setViewportSize({ width: 1440, height: 900 })
 
   await openAccountSettings()
-  await page.getByRole('tab', { name: '高级', exact: true }).click()
+  await settingsTab('高级').click()
+  await page.locator('summary').filter({ hasText: 'SSH 回退' }).click()
   await expect(page.locator('[data-remote-core-settings]')).toBeVisible()
-  await expect(page.locator('[data-remote-core-settings]')).toContainText('开发启动时自动连接（默认关闭）')
-  await expect(page.getByRole('button', { name: '启动远程 Core' })).toBeVisible()
-  await page.getByRole('tab', { name: '账户', exact: true }).click()
+  await expect(page.locator('[data-remote-core-settings]')).toContainText('SSH 不会在启动时自动启用')
+  await expect(page.getByRole('button', { name: '启用 SSH 回退', exact: true })).toBeVisible()
+  await settingsTab('账户').click()
   await expect(page.locator('.account-settings-hero')).toContainText('Synthetic Listener')
-  await expect(page.getByText('公开资料只包含昵称和头像')).toBeVisible()
+  await expect(page.locator('.account-settings-copy').getByText('已连接', { exact: true })).toBeVisible()
   await expect.poll(() => page.locator('.account-settings-avatar img').evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
   await page.screenshot({ path: syntheticSettingsScreenshotPath })
   expect((await stat(syntheticSettingsScreenshotPath)).size).toBeGreaterThan(20_000)
   await page.getByRole('button', { name: '刷新账户' }).click()
-  await expect(page.getByText('已连接 · 公开资料只包含昵称和头像')).toBeVisible()
+  await expect(page.locator('.account-settings-copy').getByText('已连接', { exact: true })).toBeVisible()
 
   page.once('dialog', (dialog) => void dialog.accept())
   await page.getByRole('button', { name: '退出登录' }).click()
@@ -962,8 +983,8 @@ test('v5 Home、设置 Footer、Settings、每日推荐和 Renderer isolation', 
   await expect(page.getByRole('region', { name: '每日推荐' })).toContainText('需要网易云登录')
 
   await page.locator('.music-sidebar').getByRole('button', { name: '打开设置', exact: true }).click()
-  await page.getByRole('tab', { name: 'Roon', exact: true }).click()
-  await expect(page.locator('.settings-pane-roon .settings-status-pill')).toContainText('已连接')
+  await settingsTab('设备与连接').click()
+  await expect(page.locator('#settings-pane-roon .settings-status-pill')).toContainText('已连接')
 
   await sidebarSearch().focus()
   await page.keyboard.press('Meta+L')
@@ -1018,41 +1039,45 @@ test('合成登录过期后清空账户与每日推荐', async () => {
 test('search, library pagination, playlist detail, queue controls and lyrics states', async () => {
   const search = sidebarSearch()
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByText('Synthetic Track 1', { exact: true })).toBeVisible()
-  const searchView = page.locator('.view-search')
-  await expect(searchView.getByRole('heading', { name: '艺人', exact: true })).toBeVisible()
-  await expect(searchView.getByRole('heading', { name: '单曲', exact: true })).toBeVisible()
+  const searchView = page.getByRole('region', { name: '搜索结果', exact: true })
+  await expect(searchView.getByRole('heading', { name: '艺术家', exact: true })).toBeVisible()
+  await expect(searchView.getByRole('heading', { name: '歌曲', exact: true })).toBeVisible()
   await expect(searchView.getByRole('heading', { name: '专辑', exact: true })).toBeVisible()
   await expect(searchView.getByText('歌单', { exact: true })).toHaveCount(0)
-  await searchView.locator('.search-artist-card .artist-primary').first().click()
-  await expect(searchView.getByText('艺人详情', { exact: true })).toBeVisible()
+  await searchView.getByRole('button', { name: /^打开 .+ 的艺术家详情$/u }).first().click()
+  await expect(searchView.locator('.catalog-detail-hero .section-kicker').filter({ hasText: /艺术家$/u })).toBeVisible()
   await expect(searchView.getByRole('table', { name: '歌曲列表' })).toBeVisible()
-  await searchView.getByRole('button', { name: '返回搜索结果' }).click()
-  await expect(searchView.getByRole('heading', { name: '艺人', exact: true })).toBeVisible()
-  await searchView.locator('.search-album-card').first().click()
-  await expect(searchView.getByText('专辑详情', { exact: true })).toBeVisible()
-  await searchView.getByRole('button', { name: '返回搜索结果' }).click()
+  await searchView.getByRole('button', { name: /返回搜索结果/u }).click()
+  await expect(searchView.getByRole('heading', { name: '艺术家', exact: true })).toBeVisible()
+  await searchView.locator('button.catalog-album-card').first().click()
+  await expect(searchView.locator('.catalog-detail-hero .section-kicker').filter({ hasText: /专辑$/u })).toBeVisible()
+  await searchView.getByRole('button', { name: /返回搜索结果/u }).click()
   for (const query of ['青花瓷', '周杰伦', '张学友']) {
     await search.fill(query)
-    await expect(searchView.getByRole('heading', { name: '艺人', exact: true })).toBeVisible()
+    await search.press('Enter')
+    await expect(searchView.getByRole('heading', { name: '艺术家', exact: true })).toBeVisible()
     await expect(searchView.getByRole('heading', { name: '专辑', exact: true })).toBeVisible()
   }
   await search.fill('无结果字符串')
-  await expect(searchView.getByText('没有匹配的艺人', { exact: true })).toBeVisible()
-  await expect(searchView.getByText('没有匹配的专辑', { exact: true })).toBeVisible()
+  await search.press('Enter')
+  await expect(searchView.getByText('没有可显示的艺术家', { exact: true })).toBeVisible()
+  await expect(searchView.getByText('没有可显示的专辑', { exact: true })).toBeVisible()
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByText('Synthetic Track 1', { exact: true })).toBeVisible()
-  await expect(page.locator('.search-song-preview .search-song-art').first()).toBeVisible()
-  await expect.poll(async () => searchView.locator('.search-result-section h3').allTextContents()).toEqual(['艺人', '专辑', '单曲'])
+  await expect(searchView.locator('.track-row .track-art').first()).toBeVisible()
+  await expect.poll(async () => searchView.locator('.catalog-result-section h3').allTextContents()).toEqual(['艺术家', '专辑', '歌曲'])
   await page.screenshot({ path: syntheticSearchScreenshotPath })
   expect((await stat(syntheticSearchScreenshotPath)).size).toBeGreaterThan(20_000)
-  await expect(searchView.locator('.search-song')).toHaveCount(6)
-  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '单曲', exact: true }).click()
+  await expect(searchView.locator('.track-row')).toHaveCount(6)
+  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '歌曲', exact: true }).click()
   const searchTrack21 = page.getByText('Synthetic Track 21', { exact: true })
-  // 滚动会触发分页观察器；等待结果，不与正在被加载状态替换的按钮抢点击。
-  await page.locator('.content-scroll').evaluate((element) => { element.scrollTop = element.scrollHeight })
+  await searchView.getByRole('button', { name: '加载更多网易云歌曲', exact: true }).click()
   await expect(searchTrack21).toBeVisible()
   await search.fill('另一首歌')
+  await search.press('Enter')
   await expect.poll(() => page.locator('.content-scroll').evaluate((element) => element.scrollTop)).toBe(0)
 
   await page.keyboard.press('Meta+2')
@@ -1077,7 +1102,8 @@ test('search, library pagination, playlist detail, queue controls and lyrics sta
   await expect.poll(() => page.locator('.content-scroll').evaluate((element) => element.scrollTop)).toBe(playlistScrollTop)
 
   await search.fill('synthetic')
-  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '单曲', exact: true }).click()
+  await search.press('Enter')
+  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '歌曲', exact: true }).click()
   await expect(searchView.getByRole('table', { name: '歌曲列表' }).getByText('Synthetic Track 1', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^播放 Synthetic Track 1(?: · .+)?$/ }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
@@ -1090,22 +1116,26 @@ test('search, library pagination, playlist detail, queue controls and lyrics sta
   await page.getByRole('button', { name: '退出全屏播放' }).click()
   await expect(page.locator('.global-player')).toBeVisible()
   await page.getByRole('button', { name: '打开播放队列' }).click()
-  await expect(page.locator('.playback-inspector').getByText('0 首', { exact: true })).toBeVisible()
+  const queueInspector = page.getByRole('complementary', { name: '播放队列检查器' })
+  await expect(queueInspector.getByText('119 首', { exact: true })).toBeVisible()
+  await expect(queueInspector.getByRole('button', { name: /02 Synthetic Track 2 封面/u })).toBeVisible()
   await page.getByRole('button', { name: '关闭播放检查器' }).click()
   await page.getByRole('button', { name: '打开正在播放' }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
   await page.getByRole('button', { name: '退出全屏播放' }).click()
   await search.fill('synthetic')
-  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '单曲', exact: true }).click()
+  await search.press('Enter')
+  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '歌曲', exact: true }).click()
   await page.getByRole('button', { name: /^播放 Synthetic Track 2(?: · .+)?$/ }).click()
   await expect(page.getByText('Midnight finds us wide awake', { exact: true }).first()).toBeVisible()
   await page.getByRole('button', { name: '退出全屏播放' }).click()
 
   await openAccountSettings()
-  await page.getByRole('tab', { name: '播放', exact: true }).click()
+  await settingsTab('播放').click()
   await page.locator('#quality-select').selectOption('hires')
   await search.fill('synthetic')
-  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '单曲', exact: true }).click()
+  await search.press('Enter')
+  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '歌曲', exact: true }).click()
   await page.getByRole('button', { name: /^播放 Synthetic Track 1(?: · .+)?$/ }).click()
   await expect(page.locator('.now-playing-quality-next')).toHaveCount(0)
   const actualQualityButton = page.getByRole('button', { name: /来源返回音质/ })
@@ -1120,7 +1150,8 @@ test('search, library pagination, playlist detail, queue controls and lyrics sta
   await page.getByRole('button', { name: '退出全屏播放' }).click()
 
   await search.fill('synthetic')
-  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '单曲', exact: true }).click()
+  await search.press('Enter')
+  await searchView.getByRole('navigation', { name: '搜索分类' }).getByRole('button', { name: '歌曲', exact: true }).click()
   await expect(page.getByText('Synthetic Track 2', { exact: true }).last()).toBeVisible()
   await page.getByRole('button', { name: '打开 Synthetic Track 2 的更多操作', exact: true }).click()
   await page.getByRole('menuitem', { name: '加入队列' }).click()
@@ -1140,6 +1171,7 @@ test('search, library pagination, playlist detail, queue controls and lyrics sta
 test('TASK-037 Now Playing geometry, real queue names and full collection loading', async () => {
   const search = sidebarSearch()
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByText('Synthetic Track 1', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^播放 Synthetic Track 1(?: · .+)?$/ }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
@@ -1182,7 +1214,7 @@ test('TASK-037 Now Playing geometry, real queue names and full collection loadin
 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.getByRole('button', { name: '退出全屏播放' }).click()
-  const songResults = page.locator('[aria-labelledby="search-tracks-heading"]')
+  const songResults = page.locator('.catalog-result-section').filter({ has: page.getByRole('heading', { name: '歌曲', exact: true }) })
   await songResults.getByRole('button', { name: '查看全部 →', exact: true }).click()
   await expect(songResults.getByRole('table', { name: '歌曲列表' })).toBeVisible()
   await songResults.getByRole('button', { name: '打开 Synthetic Track 2 的更多操作', exact: true }).click()
@@ -1217,6 +1249,7 @@ test('Now Playing 歌词保留多行上下文并标记当前焦点', async () =>
   await page.setViewportSize({ width: 1440, height: 900 })
   const search = sidebarSearch()
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByText('Synthetic Track 2', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^播放 Synthetic Track 2(?: · .+)?$/ }).click()
   await expect(page.locator('.now-playing-fullscreen')).toBeVisible()
@@ -1385,8 +1418,9 @@ test('Music Source Sidebar supports source recovery, Zone Popover and collapsed 
 
   const search = sidebarSearch()
   await search.fill('synthetic')
+  await search.press('Enter')
   await expect(page.getByRole('heading', { name: 'synthetic', exact: true }).first()).toBeVisible()
-  await search.press('Escape')
+  await page.getByRole('button', { name: '清除搜索', exact: true }).click()
   await expect(page.getByRole('heading', { name: '收藏', exact: true }).first()).toBeVisible()
   await expect(sourceButton('roon-favorites')).toHaveAttribute('aria-current', 'page')
 
@@ -1400,7 +1434,7 @@ test('Music Source Sidebar supports source recovery, Zone Popover and collapsed 
 
   await page.getByRole('button', { name: '收起侧栏' }).click()
   await expect(page.locator('.music-sidebar')).toHaveClass(/is-collapsed/)
-  await expect(page.getByRole('button', { name: '搜索歌曲或歌手 (⌘L)', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '搜索歌曲、专辑或艺术家 (⌘L)', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '歌单', exact: true }).click()
   await expect(page.getByRole('dialog', { name: '歌单' }).getByText('Synthetic Playlist', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '歌单', exact: true }).click()
@@ -3291,7 +3325,8 @@ test('搜索原生曲目连续点击只派发一次播放，失败后可以重�
     })
   })
   await sidebarSearch().fill('synthetic')
-  await page.locator('.search-album-card').filter({ hasText: '合成原生专辑' }).click()
+  await sidebarSearch().press('Enter')
+  await page.getByRole('button', { name: '合成原生专辑 · Roon', exact: true }).click()
   const play = page.getByRole('button', { name: '播放 合成原生歌曲', exact: true })
   await expect(play).toBeVisible()
   await play.evaluate(button => {
@@ -3424,7 +3459,8 @@ test('Roon 自动续播事件更新底栏及正在播放页，不残留第一首
   await page.getByRole('button', { name: '退出全屏播放' }).click()
   await expect(page.locator('.global-player')).toContainText('Roon 队列外歌曲')
   await expect(page.locator('.global-player')).not.toContainText('本地第一首')
-  await expect(page.locator('.global-player')).toContainText('3:30')
+  const progress = page.locator('.global-player').getByRole('slider', { name: '播放栏进度', exact: true })
+  await expect(progress).toHaveAttribute('aria-valuetext', / \/ 3:30$/u)
   await expect(page.locator('.global-player').getByRole('button', { name: '上一首', exact: true })).toBeEnabled()
   await expect(page.locator('.global-player').getByRole('button', { name: '下一首', exact: true })).toBeEnabled()
   await expect(page.locator('.home-view').getByRole('button', { name: '播放 Roon 队列外歌曲', exact: true })).toHaveCount(0)
