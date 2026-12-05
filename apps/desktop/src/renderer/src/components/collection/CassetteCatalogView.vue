@@ -10,6 +10,7 @@ const props = defineProps<{ items: readonly PublishedCassetteReference[]; loadin
 const emit = defineEmits<{ refresh: []; importArchive: []; selectScope: [scope: string]; manage: [selection?: ReferenceCatalogSelection]; openModel: [modelId: string]; receive: [reference: CanonicalReference] }>()
 const query = ref(''), brand = ref(''), iec = ref(''), offset = ref(0), selectedKey = ref('')
 const selectedBrand = ref(''), selectedModelKey = ref('')
+const browseMode = ref<'brands' | 'editions'>('brands')
 const heading = ref<HTMLHeadingElement>()
 const pageSize = 48
 const itemKey = (item: PublishedCassetteReference) => `${item.revisionId}/${item.reference.referenceId}`
@@ -27,34 +28,50 @@ const currentBrand = computed(() => groups.value.find(group => group.brand === s
 const currentModel = computed(() => currentBrand.value?.models.find(group => group.key === selectedModelKey.value))
 const selected = computed(() => props.items.find(item => itemKey(item) === selectedKey.value))
 const hasFilter = computed(() => !!(query.value.trim() || brand.value || iec.value))
-const visibleRows = computed(() => hasFilter.value ? filtered.value : currentModel.value?.items ?? [])
+const visibleRows = computed(() => {
+  if (hasFilter.value) return filtered.value
+  if (currentModel.value) return currentModel.value.items
+  return !currentBrand.value && browseMode.value === 'editions' ? props.items : []
+})
 const page = computed(() => visibleRows.value.slice(offset.value, offset.value + pageSize))
 const breadcrumbBrand = computed(() => selected.value?.reference.brand ?? currentBrand.value?.brand)
 const breadcrumbModel = computed(() => selected.value ? groups.value.find(group => group.brand === selected.value!.reference.brand)?.models.find(group => group.key === cassetteModelGroupKey(selected.value!.reference)) : currentModel.value)
 const missingPrimaryCount = computed(() => props.items.filter(item => !hasReferenceImage(item.reference)).length)
 let detailOrigin: HTMLElement | undefined
-function brandPreview(group: CassetteCatalogBrandGroup): CanonicalReference {
+function brandPreview(group: CassetteCatalogBrandGroup): PublishedCassetteReference {
   for (const model of group.models) {
     const image = model.items.find(item => hasReferenceImage(item.reference))
-    if (image) return image.reference
+    if (image) return image
   }
-  return group.models[0]!.items[0]!.reference
+  return group.models[0]!.items[0]!
 }
+const brandCards = computed(() => groups.value.map(group => ({ group, preview: brandPreview(group) })))
+const featured = computed(() => brandCards.value
+  .filter(card => hasReferenceImage(card.preview.reference))
+  .sort((a, b) => b.group.referenceCount - a.group.referenceCount)
+  .slice(0, 3))
 function focusHeading(): void { void nextTick(() => { heading.value?.focus({ preventScroll: true }); heading.value?.scrollIntoView({ block: 'start', behavior: 'auto' }) }) }
 function openDetail(item: PublishedCassetteReference): void { detailOrigin = document.activeElement as HTMLElement; selectedKey.value = itemKey(item) }
 function closeDetail(): void {
   const key = selectedKey.value; selectedKey.value = ''
-  void nextTick(() => { const target = detailOrigin?.isConnected ? detailOrigin : document.querySelector<HTMLElement>(`[data-catalog-reference="${key}"]`); (target ?? heading.value)?.focus({ preventScroll: true }) })
+  void nextTick(() => {
+    const origin = detailOrigin?.dataset?.catalogOrigin
+    const target = detailOrigin?.isConnected ? detailOrigin : Array.from(document.querySelectorAll<HTMLElement>('[data-catalog-reference]'))
+      .find(element => element.dataset.catalogReference === key && element.dataset.catalogOrigin === origin)
+    const focusTarget = target ?? heading.value
+    focusTarget?.focus()
+  })
 }
 function clearFilters(): void { query.value = ''; brand.value = ''; iec.value = '' }
-function showBrands(): void { clearFilters(); selectedKey.value = ''; selectedBrand.value = ''; selectedModelKey.value = ''; offset.value = 0; focusHeading() }
+function showBrands(): void { clearFilters(); browseMode.value = 'brands'; selectedKey.value = ''; selectedBrand.value = ''; selectedModelKey.value = ''; offset.value = 0; focusHeading() }
+function setBrowseMode(mode: 'brands' | 'editions'): void { browseMode.value = mode; offset.value = 0 }
 function showBrand(value: string): void { clearFilters(); selectedKey.value = ''; selectedBrand.value = value; selectedModelKey.value = ''; offset.value = 0; focusHeading() }
 function showModel(group: CassetteCatalogModelGroup): void { clearFilters(); selectedKey.value = ''; selectedBrand.value = group.brand; selectedModelKey.value = group.key; offset.value = 0; focusHeading() }
 const iecLabel = (value: string) => value === 'unknown' ? '带型未知' : value === 'dat' ? 'DAT' : `IEC ${value}`
 const groupPreview = (group: CassetteCatalogModelGroup) => group.items.find(item => hasReferenceImage(item.reference)) ?? group.items[0]!
 function ownershipLabel(item: PublishedCassetteReference): string {
   return item.historical ? item.current?.state === 'owned' ? '旧版关联 · 当前库存' : item.current?.state === 'missing' ? '旧版已核对缺少' : '旧版拥有情况未知'
-    : item.current?.state === 'owned' ? '已确认拥有' : item.current?.state === 'missing' ? '已核对缺少' : '拥有情况未知'
+    : item.current?.state === 'owned' ? `我的库存 · ${item.current.stockCount} 盘` : item.current?.state === 'missing' ? '已核对缺少' : '拥有情况未知'
 }
 function selectScope(event: Event): void { emit('selectScope', (event.target as HTMLSelectElement).value) }
 watch(() => props.scope, () => { showBrands() })
@@ -63,42 +80,147 @@ watch(visibleRows, items => { if (offset.value >= items.length) offset.value = 0
 </script>
 
 <template>
-  <div v-if="scopes && scopes.length > 1" class="catalog-scope"><label><span>资料版次</span><select :value="scope || 'current'" :disabled="loading" @change="selectScope"><option v-for="entry in scopes" :key="entry.key" :value="entry.key">{{ entry.label }} · {{ entry.count }} 条</option></select></label></div>
-  <p v-if="historyLoading" role="status">正在读取保留的旧资料…</p>
+  <p v-if="historyLoading" role="status">正在读取旧版资料…</p>
   <p v-if="historyError" class="error" role="alert">{{ historyError }}</p>
-  <nav v-if="breadcrumbBrand || hasFilter" class="catalog-breadcrumb" aria-label="磁带资料层级"><button type="button" @click="showBrands">全部品牌</button><template v-if="breadcrumbBrand"><span aria-hidden="true">/</span><button type="button" @click="showBrand(breadcrumbBrand)">{{ breadcrumbBrand }}</button></template><template v-if="breadcrumbModel"><span aria-hidden="true">/</span><button type="button" @click="showModel(breadcrumbModel)">{{ breadcrumbModel.model }} · {{ iecLabel(breadcrumbModel.iec) }}</button></template><template v-if="selected"><span aria-hidden="true">/</span><span>{{ editionCaption(selected) }}</span></template><template v-else-if="hasFilter"><span aria-hidden="true">/</span><span>搜索结果</span></template></nav>
+  <nav v-if="breadcrumbBrand || hasFilter" class="catalog-breadcrumb" aria-label="磁带资料层级">
+    <button type="button" @click="showBrands">全部品牌</button>
+    <template v-if="breadcrumbBrand"><span aria-hidden="true">/</span><button type="button" @click="showBrand(breadcrumbBrand)">{{ breadcrumbBrand }}</button></template>
+    <template v-if="breadcrumbModel"><span aria-hidden="true">/</span><button type="button" @click="showModel(breadcrumbModel)">{{ breadcrumbModel.model }} · {{ iecLabel(breadcrumbModel.iec) }}</button></template>
+    <template v-if="selected"><span aria-hidden="true">/</span><span>{{ editionCaption(selected) }}</span></template>
+    <template v-else-if="hasFilter"><span aria-hidden="true">/</span><span>搜索结果</span></template>
+  </nav>
   <CassetteCatalogDetail v-if="selected" :item="selected" @book-year="rememberBookYear" @close="closeDetail" @review="emit('manage', $event)" @open-model="emit('openModel', $event)" @receive="emit('receive', $event)" />
   <section v-else class="cassette-catalog" aria-labelledby="cassette-catalog-title">
-    <header class="catalog-heading"><div><h2 id="cassette-catalog-title" ref="heading" tabindex="-1">{{ hasFilter ? '磁带资料搜索' : currentModel ? `${currentModel.brand} ${currentModel.model}` : currentBrand ? `${currentBrand.brand} 型号` : '全部磁带资料' }}</h2><p>{{ hasFilter ? '搜索结果可直接查看具体资料，无需逐层查找。' : currentModel ? '按原书标注年份与版次查看；未知年代也保留独立资料入口。' : currentBrand ? '选择型号，再看不同原书年份与版次的资料。' : '按品牌浏览磁带图鉴，或搜索型号和版次。' }}</p></div><div class="catalog-actions"><button type="button" :disabled="loading" @click="emit('refresh')">{{ loading ? '读取中…' : '刷新资料' }}</button><button type="button" @click="emit('manage')">参考目录与版次</button><button v-if="items.length || loading || error" class="primary" type="button" aria-haspopup="dialog" @click="emit('importArchive')">导入完整资料 ZIP</button></div></header>
-    <form v-if="items.length || hasFilter" class="catalog-filters" aria-label="搜索全部磁带资料" @submit.prevent="offset = 0"><label class="query"><span>关键词</span><input v-model="query" maxlength="120" placeholder="品牌、型号、版次、原书说明…"></label><label><span>品牌</span><select v-model="brand"><option value="">所有品牌</option><option v-for="value in brands" :key="value" :value="value">{{ value }}</option></select></label><label><span>带型</span><select v-model="iec"><option value="">所有带型</option><option v-for="value in ['I', 'II', 'III', 'IV']" :key="value" :value="value">IEC {{ value }}</option><option value="dat">DAT</option><option value="unknown">带型未知</option></select></label><button v-if="hasFilter" type="button" @click="clearFilters">清除筛选</button></form>
-    <div v-if="items.length || hasFilter" class="catalog-summary"><p>{{ hasFilter ? `筛选结果 ${filtered.length} / ${items.length}` : currentModel ? `${currentModel.items.length} 条原书年份 / 版次资料` : currentBrand ? `${currentBrand.models.length} 组型号 · ${currentBrand.referenceCount} 条资料` : `${groups.length} 个品牌 · 已发布 ${items.length} 条磁带资料` }}<span v-if="missingPrimaryCount"> · 全目录 {{ missingPrimaryCount }} 条主图尚缺</span></p><p>资料与我的库存分别管理</p></div>
-    <p v-if="loading" role="status">正在读取已发布磁带资料…</p><p v-if="error" class="error" role="alert">{{ error }} <button type="button" @click="emit('refresh')">重试资料</button></p>
-    <div v-if="!hasFilter && !currentBrand && groups.length" class="catalog-grid brand-grid"><article v-for="group in groups" :key="group.brand" class="catalog-tile"><button class="catalog-card brand-card" type="button" @click="showBrand(group.brand)"><div class="brand-media" aria-hidden="true"><CollectionReferenceImage :reference="brandPreview(group)" /></div><div class="brand-copy"><strong>{{ group.brand }}</strong><span>{{ group.models.length }} 组型号 · {{ group.referenceCount }} 条磁带资料</span></div></button></article></div>
-    <div v-else-if="!hasFilter && currentBrand && !currentModel" class="catalog-grid"><article v-for="group in currentBrand.models" :key="group.key" class="catalog-tile"><button class="catalog-card" type="button" @click="showModel(group)"><div class="catalog-card-media"><CollectionReferenceImage :reference="groupPreview(group).reference" /><span class="image-source">{{ hasReferenceImage(groupPreview(group).reference) ? '原书资料示例图' : '主图尚缺 · 资料组保留' }}</span></div><div class="catalog-card-body"><strong>{{ group.model }}</strong><span>{{ iecLabel(group.iec) }} · {{ group.series || '系列未提供' }}</span><small>{{ group.items.length }} 条原书年份 / 版次资料</small></div></button></article></div>
-    <div v-else-if="page.length" class="catalog-grid"><article v-for="item in page" :key="itemKey(item)" class="catalog-tile"><button class="catalog-card" type="button" :data-catalog-reference="itemKey(item)" @click="openDetail(item)"><div class="catalog-card-media"><CollectionReferenceImage :reference="item.reference" /><span class="image-source">{{ hasReferenceImage(item.reference) ? '原书资料图' : '主图尚缺' }}</span></div><div class="catalog-card-body"><strong>{{ item.reference.brand }} {{ item.reference.model }}</strong><span>{{ editionCaption(item) }} · {{ iecLabel(item.reference.iec) }}</span><small>{{ item.source.title }} · {{ item.reference.pages.join('、') || '页码未提供' }}</small><span class="ownership">{{ ownershipLabel(item) }}</span></div></button></article></div>
-    <div v-else-if="!loading && !error" class="catalog-empty"><h3>{{ hasFilter ? '没有符合筛选的磁带资料' : '尚未发布磁带资料' }}</h3><p>{{ hasFilter ? '换个关键词、品牌或带型试试。' : '导入完整磁带资料 ZIP 后即可浏览原书资料、图片与来源。已有库存仍保留在“我的磁带”。' }}</p><button v-if="hasFilter" type="button" @click="clearFilters">清除筛选</button><button v-else class="primary" type="button" @click="emit('importArchive')">导入完整资料 ZIP</button></div>
-    <nav v-if="visibleRows.length > pageSize" class="catalog-pagination" aria-label="磁带资料分页"><button type="button" :disabled="offset === 0" @click="offset = Math.max(0, offset - pageSize)">上一页</button><span>{{ Math.floor(offset / pageSize) + 1 }} / {{ Math.ceil(visibleRows.length / pageSize) }}</span><button type="button" :disabled="offset + pageSize >= visibleRows.length" @click="offset += pageSize">下一页</button></nav>
+    <header class="catalog-heading" :class="{ 'gallery-heading': !hasFilter && !currentBrand && featured.length }">
+      <div class="heading-copy">
+        <h2 id="cassette-catalog-title" ref="heading" tabindex="-1">{{ hasFilter ? '磁带资料搜索' : currentModel ? currentModel.model : currentBrand ? currentBrand.brand : '磁带图鉴' }}</h2>
+        <p v-if="hasFilter">找到 <b>{{ filtered.length }}</b> 条资料</p>
+        <p v-else-if="currentModel">{{ currentModel.brand }} · {{ iecLabel(currentModel.iec) }} · {{ currentModel.items.length }} 个版次</p>
+        <p v-else-if="currentBrand">{{ currentBrand.models.length }} 组型号 · {{ currentBrand.referenceCount }} 条资料</p>
+        <dl v-else-if="items.length" class="catalog-counts">
+          <div><dt>品牌</dt><dd>{{ groups.length }}</dd></div>
+          <div><dt>资料条目</dt><dd>{{ items.length }}</dd></div>
+          <div><dt>已有主图</dt><dd>{{ items.length - missingPrimaryCount }}</dd></div>
+        </dl>
+      </div>
+      <div v-if="!hasFilter && !currentBrand && featured.length" class="featured" aria-label="打开磁带资料">
+        <button v-for="{ preview } in featured" :key="itemKey(preview)" type="button" data-catalog-origin="featured" :data-catalog-reference="itemKey(preview)"
+          :aria-label="`查看 ${preview.reference.brand} ${preview.reference.model} 资料`" @click="openDetail(preview)">
+          <span class="featured-image" aria-hidden="true"><CollectionReferenceImage :reference="preview.reference" /></span>
+          <span class="featured-caption">{{ preview.reference.brand }} <strong>{{ preview.reference.model }}</strong></span>
+        </button>
+      </div>
+    </header>
+
+    <form v-if="items.length || hasFilter" class="catalog-filters" aria-label="搜索全部磁带资料" @submit.prevent="offset = 0">
+      <label class="query"><span>搜索图鉴</span><input v-model="query" type="search" maxlength="120" placeholder="品牌、型号、版次或原书说明"></label>
+      <label><span>品牌</span><select v-model="brand"><option value="">所有品牌</option><option v-for="value in brands" :key="value" :value="value">{{ value }}</option></select></label>
+      <label><span>带型</span><select v-model="iec"><option value="">所有带型</option><option v-for="value in ['I', 'II', 'III', 'IV']" :key="value" :value="value">IEC {{ value }}</option><option value="dat">DAT</option><option value="unknown">带型未知</option></select></label>
+      <button v-if="hasFilter" type="button" @click="clearFilters">清除筛选</button>
+    </form>
+    <div class="catalog-tools">
+      <div v-if="items.length && !currentBrand && !hasFilter" class="views" role="group" aria-label="图鉴浏览方式">
+        <button type="button" :aria-pressed="browseMode === 'brands'" @click="setBrowseMode('brands')">按品牌</button>
+        <button type="button" :aria-pressed="browseMode === 'editions'" @click="setBrowseMode('editions')">全部版次</button>
+      </div>
+      <div class="catalog-actions">
+        <label v-if="scopes && scopes.length > 1" class="catalog-scope"><span>资料版次</span><select :value="scope || 'current'" :disabled="loading" @change="selectScope"><option v-for="entry in scopes" :key="entry.key" :value="entry.key">{{ entry.label }} · {{ entry.count }} 条</option></select></label>
+        <button type="button" :disabled="loading" @click="emit('refresh')">{{ loading ? '读取中…' : '刷新资料' }}</button>
+        <button type="button" @click="emit('manage')">参考目录与版次</button>
+        <button v-if="items.length || loading || error" type="button" aria-haspopup="dialog" @click="emit('importArchive')">导入完整资料 ZIP</button>
+      </div>
+    </div>
+    <p v-if="loading" role="status">正在读取已发布磁带资料…</p>
+    <p v-if="error" class="error" role="alert">{{ error }} <button type="button" @click="emit('refresh')">重试资料</button></p>
+
+    <div v-if="!hasFilter && !currentBrand && browseMode === 'brands' && groups.length" class="catalog-grid brand-grid">
+      <button v-for="{ group, preview } in brandCards" :key="group.brand" class="catalog-card" type="button" @click="showBrand(group.brand)">
+        <span class="catalog-card-media" aria-hidden="true"><CollectionReferenceImage :reference="preview.reference" /></span>
+        <span class="catalog-card-body"><strong>{{ group.brand }}</strong><span>{{ group.models.length }} 组型号 · {{ group.referenceCount }} 条资料</span></span>
+      </button>
+    </div>
+    <div v-else-if="!hasFilter && currentBrand && !currentModel" class="catalog-grid">
+      <button v-for="group in currentBrand.models" :key="group.key" class="catalog-card" type="button" @click="showModel(group)">
+        <span class="catalog-card-media" aria-hidden="true"><CollectionReferenceImage :reference="groupPreview(group).reference" /></span>
+        <span class="catalog-card-body"><strong>{{ group.model }}</strong><span>{{ iecLabel(group.iec) }} · {{ group.items.length }} 个版次</span><small v-if="group.series && group.series !== group.model">{{ group.series }}</small></span>
+      </button>
+    </div>
+    <div v-else-if="page.length" class="catalog-grid">
+      <button v-for="item in page" :key="itemKey(item)" class="catalog-card" type="button" :data-catalog-reference="itemKey(item)" @click="openDetail(item)">
+        <span class="catalog-card-media" aria-hidden="true"><CollectionReferenceImage :reference="item.reference" /></span>
+        <span class="catalog-card-body"><small>{{ item.reference.brand }} · {{ iecLabel(item.reference.iec) }}</small><strong>{{ item.reference.model }}</strong><span>{{ editionCaption(item) }}</span><span v-if="item.current && item.current.state !== 'unknown'" class="ownership">{{ ownershipLabel(item) }}</span></span>
+      </button>
+    </div>
+    <div v-else-if="!loading && !error" class="catalog-empty">
+      <h3>{{ hasFilter ? '没有符合筛选的磁带资料' : '尚未发布磁带资料' }}</h3>
+      <p>{{ hasFilter ? '试试其他型号，或清除已有筛选。' : '导入磁带资料包，开始按品牌和型号浏览。购买记录可以在「我的磁带」导入。' }}</p>
+      <button v-if="hasFilter" type="button" @click="clearFilters">清除筛选</button>
+      <button v-else type="button" @click="emit('importArchive')">导入完整资料 ZIP</button>
+    </div>
+    <nav v-if="visibleRows.length > pageSize" class="catalog-pagination" aria-label="磁带资料分页">
+      <button type="button" :disabled="offset === 0" @click="offset = Math.max(0, offset - pageSize); focusHeading()">上一页</button>
+      <span>{{ Math.floor(offset / pageSize) + 1 }} / {{ Math.ceil(visibleRows.length / pageSize) }}</span>
+      <button type="button" :disabled="offset + pageSize >= visibleRows.length" @click="offset += pageSize; focusHeading()">下一页</button>
+    </nav>
   </section>
 </template>
 
 <style scoped>
-.catalog-scope { max-width: 360px; margin-bottom: 14px; }
-.cassette-catalog { min-width: 0; color: var(--collection-text); font-size: 13px; line-height: 1.7; } .catalog-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 20px; margin: 20px 0 24px; } .catalog-kicker { margin: 0 0 6px; color: var(--collection-accent); font-size: 11px; letter-spacing: .1em; } h2 { margin: 0; font-size: 28px; line-height: 1.4; letter-spacing: -.035em; } h3 { margin: 0; font-size: 19px; } p { color: var(--collection-muted); } .catalog-heading p:last-child { margin: 10px 0 0; }
-.catalog-breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin: 0 0 14px; color: var(--collection-muted); font-size: 12px; } .catalog-breadcrumb button { min-height: 32px; padding: 4px 3px; border: 0; background: transparent; color: var(--collection-accent); } .catalog-card.brand-card { gap: 12px; padding: 24px; min-height: 170px; justify-content: center; } .brand-card > strong { font-size: 27px; line-height: 1.3; } .brand-card > span, .brand-card > small { color: var(--collection-muted); font-size: 12px; }
-.catalog-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; } button { min-height: 42px; padding: 9px 13px; border: 1px solid var(--collection-line); border-radius: 8px; background: var(--collection-surface); color: var(--collection-text); font: inherit; cursor: pointer; } button:disabled { opacity: .5; cursor: default; } .primary { border-color: var(--collection-accent); color: var(--collection-accent); font-weight: 650; }
-.catalog-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; } label { display: grid; gap: 5px; flex: 1 1 140px; min-width: 0; } label.query { flex: 3 1 300px; } label > span { font-size: 12px; color: var(--collection-muted); } input, select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 42px; padding: 9px 12px; border: 1px solid var(--collection-line); border-radius: 8px; background: var(--collection-surface); color: var(--collection-text); font: inherit; } input::placeholder { color: var(--collection-muted); }
-.catalog-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; margin: 14px 0 18px; font-size: 12px; } .catalog-summary p { margin: 0; }
-.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 28px; } .catalog-tile { min-width: 0; border: 1px solid var(--collection-line); border-radius: 13px; background: var(--collection-surface); overflow: hidden; } .catalog-card { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; }
-.catalog-card-media { position: relative; width: 100%; aspect-ratio: 8 / 5; background: var(--collection-media); overflow: hidden; } .catalog-card-media :deep(.reference-image) { height: 100%; min-height: 0; background: transparent; } .image-source { position: absolute; right: 9px; bottom: 7px; padding: 2px 5px; border-radius: 3px; background: var(--collection-surface); color: var(--collection-muted); font-size: 10px; } .catalog-card-body { box-sizing: border-box; display: grid; gap: 6px; width: 100%; padding: 12px; } .catalog-card-body strong { font-size: 16px; line-height: 1.4; overflow-wrap: anywhere; } .catalog-card-body > span, small { font-size: 12px; color: var(--collection-muted); overflow-wrap: anywhere; } small { font-size: 11px; } .catalog-card-body .ownership { color: var(--collection-accent); font-size: 11px; }
-.catalog-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 260px; padding: 28px; border: 1px dashed var(--collection-line); border-radius: 12px; text-align: center; background: var(--collection-subtle); } .catalog-empty p { max-width: 480px; } .catalog-pagination { display: flex; justify-content: center; align-items: center; gap: 20px; margin: 24px 0 0; } .error { border-left: 3px solid var(--collection-accent); padding: 10px 14px; }
-:where(button, input, select, h2):focus-visible { outline: 2px solid var(--collection-accent); outline-offset: 3px; } .catalog-card:focus-visible { outline-offset: -4px; } button:active:not(:disabled) { transform: scale(.98); } @media (hover: hover) and (pointer: fine) { .catalog-tile:hover { border-color: var(--collection-accent); } }
-@container (max-width: 820px) { .catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; } } @container (max-width: 480px) { .catalog-grid { grid-template-columns: minmax(0, 1fr); } .catalog-actions { width: 100%; } h2 { font-size: 25px; } }
-.catalog-heading {margin:22px 0 18px;}
-.catalog-card.brand-card { padding:0; gap:0; min-height:0; }
-.brand-media {width:100%; aspect-ratio:2.3; overflow:hidden; background:var(--collection-media);}
-.brand-media :deep(.reference-image) {min-height:0; background:transparent;}
-.brand-media :deep(img) {width:100%; height:100%; object-fit:contain;}
-.brand-copy {display:grid; gap:5px; padding:12px 15px 16px;}
-.brand-grid {grid-template-columns:repeat(auto-fill,minmax(min(176px,100%),1fr)); gap:16px;}
-.catalog-empty {min-height:160px; padding:22px;}
+.cassette-catalog { min-width: 0; color: var(--collection-text); font-size: 13px; line-height: 1.5; }
+button, input, select { min-height: 38px; padding: 7px 12px; border: 1px solid var(--collection-line); border-radius: 8px; background: var(--collection-surface); color: var(--collection-text); font: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.catalog-heading { margin: 18px 0 22px; }
+h2 { margin: 0; font-size: clamp(27px, 4cqi, 42px); line-height: 1.15; letter-spacing: -.035em; scroll-margin-top: 68px; }
+h3 { margin: 0; font-size: 20px; }
+.heading-copy > p, .catalog-empty p { color: var(--collection-muted); }
+.gallery-heading { display: grid; grid-template-columns: minmax(150px, .85fr) minmax(0, 1.35fr); align-items: center; gap: clamp(18px, 4cqi, 48px); padding: clamp(18px, 3.4cqi, 40px); border: 1px solid var(--collection-line); border-radius: 16px; background: linear-gradient(120deg, var(--collection-surface), var(--mb-accent-soft)); }
+.catalog-counts { display: flex; flex-wrap: wrap; gap: 10px 22px; margin: 20px 0 0; }
+.catalog-counts > div { display: flex; flex-direction: column-reverse; }
+.catalog-counts dt, .featured-caption, .catalog-card-body small { color: var(--collection-muted); font-size: 12px; }
+.catalog-counts dd { margin: 0; font-size: 22px; font-variant-numeric: tabular-nums; font-weight: 640; }
+.featured { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: clamp(6px, 1.4cqi, 16px); }
+.featured button { background: transparent; border: 0; min-width: 0; padding: 0; text-align: left; }
+.featured-image { display: block; height: clamp(78px, 12cqi, 145px); }
+.featured-image :deep(.reference-image), .catalog-card-media :deep(.reference-image) { min-height: 0; height: 100%; background: transparent; }
+.featured-image :deep(img) { filter: drop-shadow(0 2px 3px rgb(0 0 0 / .16)); }
+.featured-caption { display: block; margin-top: 8px; overflow-wrap: anywhere; text-align: center; line-height: 1.35; }
+.featured-caption strong { color: var(--collection-text); font-weight: 600; }
+.catalog-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.catalog-filters label { flex: 1 1 105px; }
+.catalog-filters .query { flex: 3 1 210px; }
+label { display: grid; gap: 5px; min-width: 0; }
+label > span { color: var(--collection-muted); font-size: 12px; }
+input, select { width: 100%; min-width: 0; box-sizing: border-box; }
+.catalog-tools, .catalog-actions, .views, .catalog-breadcrumb, .catalog-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.catalog-tools { justify-content: space-between; margin: 18px 0 16px; }
+.catalog-actions { margin-left: auto; }
+.catalog-actions button, .catalog-breadcrumb button { min-height: 34px; padding: 5px 8px; border-color: transparent; background: transparent; color: var(--collection-muted); }
+.catalog-scope { display: flex; align-items: center; gap: 5px; }
+.catalog-scope select { width: auto; max-width: 200px; }
+.views { gap: 2px; padding: 3px; border-radius: 9px; background: var(--collection-media); }
+.views button { min-height: 32px; border: 0; background: transparent; }
+.views button[aria-pressed="true"] { background: var(--collection-surface); color: var(--collection-accent); box-shadow: 0 1px 3px rgb(0 0 0 / .13); font-weight: 650; }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(194px, 100%), 1fr)); gap: 16px; }
+.catalog-card { display: flex; flex-direction: column; align-items: stretch; min-width: 0; overflow: hidden; padding: 0; border: 1px solid var(--collection-line); border-radius: 12px; text-align: left; }
+.catalog-card-media { display: block; box-sizing: border-box; width: 100%; aspect-ratio: 1.85; padding: 12px; background: var(--collection-media); }
+.catalog-card-body { display: grid; gap: 4px; padding: 13px 15px 15px; overflow-wrap: anywhere; }
+.catalog-card-body strong { font-size: 19px; line-height: 1.25; }
+.catalog-card-body > span { color: var(--collection-muted); font-size: 12px; }
+.catalog-card-body .ownership { color: var(--collection-accent); }
+.catalog-breadcrumb { margin: 9px 0; color: var(--collection-muted); }
+.catalog-breadcrumb button { color: var(--collection-accent); }
+.catalog-empty { padding: 36px 20px; border: 1px dashed var(--collection-line); border-radius: 12px; text-align: center; }
+.catalog-pagination { justify-content: center; margin-top: 22px; }
+.error { color: var(--collection-text); }
+:where(button, input, select):focus-visible { outline: 2px solid var(--collection-accent); outline-offset: 2px; }
+@media (hover: hover) { .catalog-card:hover { border-color: var(--collection-accent); } .featured button:hover .featured-caption, .catalog-actions button:hover { color: var(--collection-accent); } }
+@media (prefers-reduced-motion: no-preference) { .catalog-card { transition: border-color 140ms ease-out; } }
+@container (max-width: 620px) {
+  .gallery-heading { grid-template-columns: 1fr; gap: 16px; }
+  .gallery-heading .heading-copy { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  .catalog-counts { margin: 0; gap: 12px; } .catalog-counts dd { font-size: 18px; }
+  .catalog-grid { grid-template-columns: repeat(auto-fill, minmax(min(145px, 100%), 1fr)); gap: 10px; }
+  .catalog-actions { margin-left: 0; } .catalog-card-media { padding: 8px; }
+}
 </style>

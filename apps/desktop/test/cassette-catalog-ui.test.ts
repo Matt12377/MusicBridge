@@ -384,6 +384,24 @@ test('实际资料浏览组件层级可回退，搜索结果直接打开具体re
   assert.equal(setup.breadcrumbBrand, 'TDK')
 })
 
+test('图鉴的全部版次跨品牌分页，切回品牌后仍能单独打开具体型号', async t => {
+  const rows = Array.from({ length: 52 }, (_, i) => reference(i, i % 2 ? 'SONY' : 'TDK'))
+  const items = await loadPublishedCassetteCatalog(catalogFixture(rows).api)
+  const mounted = await mountScript(t, 'CassetteCatalogView.vue', { items, loading: false, error: '' }, {})
+  const state = mounted.instance.setupState
+  const select = state.setBrowseMode as (mode: 'brands' | 'editions') => void
+  select('editions')
+  assert.equal((state.visibleRows as PublishedCassetteReference[]).length, 52)
+  assert.equal((state.page as PublishedCassetteReference[]).length, 48)
+  state.offset = 48
+  assert.equal((state.page as PublishedCassetteReference[]).length, 4)
+  select('brands')
+  assert.equal(state.offset, 0)
+  assert.deepEqual(state.visibleRows, [])
+  ;(state.showBrand as (name: string) => void)('SONY')
+  assert.equal((state.currentBrand as { referenceCount: number }).referenceCount, 26)
+})
+
 test('资料详情添加收藏只预填已知品牌型号和IEC，实物年份、版次、数量必须按原校验保存', async t => {
   const known = { ...reference(), edition: '1988', era: '1988', confidence: 'high' as const }
   const prefill = collectionPrefillForReference(known), saved: unknown[] = []
