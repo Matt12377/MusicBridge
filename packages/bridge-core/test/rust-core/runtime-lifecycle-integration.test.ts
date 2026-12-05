@@ -51,7 +51,11 @@ async function fixture(t: test.TestContext, settings: Omit<RustUtilityFixtureCon
     ports.port1.postMessage(input);
     await until(() => responses.some(value => value.id === input.id) || exitCode !== undefined, `公共${input.command}回执`);
     const response = responses.find(value => value.id === input.id); assert.ok(response, 'Core退出不能冒充公共成功回执。');
-    assert.equal(validateIpcResponseForCommand(response, input.command).ok, true); return response;
+    assert.equal(validateIpcResponseForCommand(response, input.command).ok, true);
+    if (input.command === 'core.shutdown' && response.ok) {
+      ports.port1.postMessage({ version: 1, type: 'musicbridge.core-shutdown-received', requestId: input.id });
+    }
+    return response;
   }
   async function oracle(input: IpcRequest) {
     const id = randomUUID(); worker.postMessage({ type: 'fixture.oracle', id, request: input });

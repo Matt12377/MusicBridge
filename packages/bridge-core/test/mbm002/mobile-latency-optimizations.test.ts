@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -30,7 +31,7 @@ import { MobileServiceError } from '../../src/mobile/types.js';
 function tmpBase(): string {
   const dir = process.env.TMPDIR;
   assert.ok(dir && path.isAbsolute(dir));
-  if (process.platform === 'darwin') assert.ok(path.resolve(dir).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(dir), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   return dir;
 }
 
@@ -555,7 +556,7 @@ test('createMobileContentRuntime 相同 scope 重复请求跳过冗余 Owner upd
     async dispatch() { throw new Error('unexpected'); }, async commitBoot() {}, async close() {},
   };
   const client: NeteaseMobileReadPort = {
-    configured: false, async mobileAccount() { return null; },
+    configured: false, async mobileAccount() { throw new Error("未配置的账号不应被读取"); },
     async mobileRead() { throw new Error('unexpected'); }, onMobileAccountInvalidated: () => () => {}, async awaitMobileQuiet() {},
   };
   const runtime = createMobileContentRuntime({ owner, netease: client, assertCurrent() {} });

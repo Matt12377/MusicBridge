@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -24,7 +25,7 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 
 /** 真实HTTPS、wire、Main、播放业务guard和状态Worker；Owner/来源/认证叶全为合成，不接真实账号。 */
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, 'playback-feature-')), key = randomBytes(32);
   let stored: MobileSealedState = { kind: 'missing', datasetId: DATASET, revision: 0 }, revoked = false, authCalls = 0, saves = 0, prepares = 0, controls = 0;
   let holdVerify = false;

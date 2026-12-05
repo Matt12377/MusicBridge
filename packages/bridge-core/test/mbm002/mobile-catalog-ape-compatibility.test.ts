@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import { mobileCatalogResponseSnapshot, type MobileTrack } from '@music-bridge/c
 
 /** 真实SQLite、来源签名与原提交证明，只有技术解析事实是明确的合成输入；不解析真实APE或调用Provider。 */
 async function fixture(t: TestContext, count = 201) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'catalog-ape-')), media = path.join(directory, 'media'); await mkdir(media);
   const repository = createCollectionRepository({ filePath: path.join(directory, 'collection.sqlite') });
   const sourceRoot = await authorizeSourceDirectory(media), source = repository.sources.authorize(randomUUID(), sourceRoot);

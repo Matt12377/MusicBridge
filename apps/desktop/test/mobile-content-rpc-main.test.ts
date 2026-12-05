@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash, hkdfSync, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -540,7 +541,7 @@ test('Supervisor仅将当前Core闭集记录交独立resource槽；毒字段、�
   withMobileCapabilityContext(core, () => mobileCapabilityReject('provider.source.prepare.audio-read', new MobileServiceError(409, 'SOURCE_CHANGED')));
   let callbacks = 0;
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/mobile-resource-core-fixture.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', startupTimeoutMs: 20,
+    cwd: fixtureTemporaryRoot(), startupTimeoutMs: 20,
     onMobileCapabilityTrace(record) { callbacks++; probe.acceptCoreTrace(record); if (callbacks === 1) throw new Error('合成旁注接收故障'); },
     dependencies: { createChannel: () => { const channel = { port1: new Port(), port2: new Port() }; channels.push(channel); return channel; },
       fork: () => { const child = new Child(); children.push(child); return child; } } });
@@ -562,7 +563,7 @@ test('Supervisor仅将当前Core闭集记录交独立resource槽；毒字段、�
 test('实际Supervisor只按原id/action/generation回应；UNKNOWN占位直至原quiet ACK，不继承重启nonce', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] }); const channels: { port1: Port; port2: Port }[] = [], children: Child[] = [];
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/mobile-content-fixture-entry.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', startupTimeoutMs: 20, dependencies: {
+    cwd: fixtureTemporaryRoot(), startupTimeoutMs: 20, dependencies: {
       createChannel: () => { const channel = { port1: new Port(), port2: new Port() }; channels.push(channel); return channel; },
       fork: () => { const child = new Child(); children.push(child); return child; } } });
   t.after(async () => { t.mock.timers.reset(); await supervisor.shutdown(); });
@@ -592,7 +593,7 @@ test('关闭复核的Supervisor守卫：同代原cancel nonce与目标全同才�
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const channels: { port1: Port; port2: Port }[] = [], children: Child[] = [];
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/mobile-close-recheck-fixture.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', dependencies: {
+    cwd: fixtureTemporaryRoot(), dependencies: {
       createChannel: () => { const value = { port1: new Port(), port2: new Port() }; channels.push(value); return value; },
       fork: () => { const value = new Child(); children.push(value); return value; } } });
   t.after(async () => { t.mock.timers.reset(); await supervisor.shutdown(); });

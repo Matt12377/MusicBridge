@@ -25,6 +25,7 @@ export default defineConfig({
     rollupOptions: { input: {
       index: entry('src/main/index.ts'), core: entry('src/main/core-entry.ts'), 'dataset-owner': entry('src/main/dataset-owner-entry.ts'),
       'spreadsheet-worker': entry('../../packages/bridge-core/src/collection/spreadsheet-worker.ts'),
+      'mobile-sql-worker-entry': entry('../../packages/bridge-core/src/collection/local-album-browser/mobile-sql-worker-entry.ts'),
       'private-rust-collection-node': entry('e2e/private-rust-collection-node-entry.ts'),
       'private-rust-collection-core-100': entry('e2e/private-rust-collection-core-100-entry.ts'),
       'private-rust-collection-core-2000': entry('e2e/private-rust-collection-core-2000-entry.ts'),

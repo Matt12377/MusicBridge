@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -83,7 +84,7 @@ async function harness(t: TestContext, late: Late = 'success', mutation?: () => 
   const core = new MemoryPort('core'), main = new MemoryPort('main'); main.peer = core; core.peer = main;
   const children: MemoryChild[] = [];
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/synthetic-core-never-executed.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', dependencies: {
+    cwd: fixtureTemporaryRoot(), dependencies: {
       createChannel: () => ({ port1: core, port2: main }), fork: () => { const child = new MemoryChild(); children.push(child); return child; },
     } });
   const state = { runtime: 'ready' as const, roon: 'disconnected' as const, provider: 'missing' as const,

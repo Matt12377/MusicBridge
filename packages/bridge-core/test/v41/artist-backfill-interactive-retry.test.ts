@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -25,7 +26,7 @@ const result = (): MetadataReadResult => ({ status: 'ok', parserVersion: RUST_ME
 /** 生产 Domain、原索引与真实合成账本；只替换 FD 标签读取和每批数量，不接真实库或 Provider。 */
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'mousa41-artist-retry-'));
   const file = path.join(directory, 'catalog.sqlite'), collection = createCollectionRepository({ filePath: file });
   collection.localCatalog.roots();

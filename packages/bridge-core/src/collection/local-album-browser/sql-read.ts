@@ -364,6 +364,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       return typeof ordinal === 'number' && Number.isSafeInteger(ordinal) && ordinal > 0 ? ordinal > anchor ? 1 : 0 : null
     } catch { return null }
   })
+  // 未取得观察索引时独立读取同一账本，不把整段历史查询展开到每一个专辑子查询。
+  install('mb_album_observation_committed', (id, anchorText) => {
+    if (anchorText === null) return 1
+    const anchor = observationRowId(anchorText)
+    if (typeof id !== 'string' || anchor === undefined) return unavailable()
+    return Number(cached(JSON.stringify(['observation',id,anchorText]), () => {
+      const row = statement(`SELECT 1 FROM local_catalog_ledger WHERE rowid>? AND operation='observe-metadata'
+        AND CAST(json_extract(result,'$.id') AS TEXT)=? LIMIT 1`).get(anchor,id)
+      return row ? '1' : '0'
+    }))
+  })
   install('mb_album_root', value => typeof value === 'string' && roots.has(value) ? 1 : 0)
   install('mb_album_root_view', value => JSON.stringify(roots.get(String(value)) ?? null))
   install('mb_album_root_label', value => roots.get(String(value))?.label ?? '本地来源')
@@ -572,12 +583,10 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   // 详情再按当页真实ID取同一标签屏障和原行，不能用卡片汇总代替原facts。
   // 扫描证据按基础来源身份在关系展开前计算；窄行保留原resolver及完整payload。
   // 每个真实关系只计算一次分组键；三列屏障保留无关系行及全部活动关系，不提前分页。
-  const sourceRowsSql = organized ? `source_audio AS MATERIALIZED(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,mb_album_parent(a.relative) physical_directory,mb_album_sort(a.relative) sort_relative,
-      m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
-      mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
-      ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
-      ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
-      mb_album_fact_digest(${packed}) source_digest FROM source_metadata m JOIN local_catalog_tracks t ON t.id=m.id JOIN local_catalog_assets a ON a.id=t.asset_id),
+  // 目录递归独立编译一次，避免 SQLite 为专辑成员、扫描、CUE 和名称反复展开同一棵树。
+  const boundarySql = `${projection},
+    source_audio AS MATERIALIZED(SELECT c.root_id,c.asset_record_id,mb_album_parent(c.relative) physical_directory
+      FROM candidates c WHERE c.root_id=@root AND ${directoryGuard('c.relative')}),
     organization_paths(root_id,directory) AS(SELECT DISTINCT root_id,physical_directory FROM source_audio
       WHERE mb_album_organization(root_id)='artist' AND mb_album_directory_depth(physical_directory)<=64
       UNION SELECT root_id,mb_album_directory_parent(directory) FROM organization_paths WHERE directory<>''),
@@ -594,18 +603,38 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         mb_album_boundary(p.root_id,p.directory,f.direct_count,coalesce(g.numbered_siblings,0),coalesce(g.track_siblings,0)),p.depth+1
       FROM organization_boundary_steps p JOIN organization_directory_facts f ON f.root_id=p.root_id AND f.physical_directory=p.directory
       LEFT JOIN organization_siblings g ON g.root_id=f.root_id AND g.parent_directory=f.parent_directory
-      WHERE p.depth<64 AND mb_album_boundary(p.root_id,p.directory,f.direct_count,coalesce(g.numbered_siblings,0),coalesce(g.track_siblings,0))<>p.directory),
-    organization_boundaries AS MATERIALIZED(SELECT root_id,physical_directory,min(directory) directory FROM organization_boundary_steps GROUP BY root_id,physical_directory),
-    source_rows AS(SELECT a.*,CASE WHEN mb_album_organization(a.root_id)='album' THEN '' ELSE coalesce(b.directory,a.physical_directory) END directory
-      FROM source_audio a LEFT JOIN organization_boundaries b ON b.root_id=a.root_id AND b.physical_directory=a.physical_directory)` : `source_rows AS(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,mb_album_parent(a.relative) directory,mb_album_sort(a.relative) sort_relative,
+      WHERE p.depth<64 AND mb_album_boundary(p.root_id,p.directory,f.direct_count,coalesce(g.numbered_siblings,0),coalesce(g.track_siblings,0))<>p.directory)
+    SELECT physical_directory,min(directory) directory FROM organization_boundary_steps GROUP BY physical_directory`
+  const operationBoundaries = new Map<string, { hint: string | null; directories: Map<string,string> }>()
+  if (organized) install('mb_album_observed_boundary', (root, physical, hint) => {
+    if (!operationBarrier || typeof root !== 'string' || !roots.has(root) || organizations.get(root)?.role !== 'artist'
+      || typeof physical !== 'string' || (hint !== null && typeof hint !== 'string')) return unavailable()
+    let index = operationBoundaries.get(root)
+    if (!index || index.hint !== hint) {
+      const directories = new Map<string,string>()
+      for (const row of statement(boundarySql).iterate({ ...rootBindings(root), hintDirectory: hint })) {
+        assertReadActive()
+        if (typeof row.physical_directory !== 'string' || typeof row.directory !== 'string') return unavailable()
+        directories.set(row.physical_directory,row.directory)
+      }
+      index = { hint, directories }
+      operationBoundaries.set(root,index)
+    }
+    return index.directories.get(physical) ?? null
+  })
+  const organizedDirectory = (root: string, physical: string, fallback: string): string => organized
+    ? `CASE mb_album_organization(${root}) WHEN 'album' THEN '' WHEN 'artist' THEN
+      coalesce(mb_album_observed_boundary(${root},${physical},@hintDirectory),${fallback}) ELSE ${physical} END`
+    : physical
+  const sourceRowsSql = `source_rows AS ${organized ? 'MATERIALIZED' : ''}(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,
+      ${organizedDirectory('a.root_id','mb_album_parent(a.relative)','mb_album_parent(a.relative)')} directory,mb_album_sort(a.relative) sort_relative,
       m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
       ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
       mb_album_fact_digest(${packed}) source_digest FROM source_metadata m JOIN local_catalog_tracks t ON t.id=m.id JOIN local_catalog_assets a ON a.id=t.asset_id)`
-  const eventDirectory = (root:string,directory:string):string => organized
-    ? `CASE WHEN mb_album_organization(${root})='album' THEN '' WHEN mb_album_organization(${root})='artist' THEN coalesce((SELECT b.directory FROM organization_boundaries b WHERE b.root_id=${root} AND b.physical_directory=${directory}),mb_album_event_boundary(${root},${directory})) ELSE ${directory} END`
-    : directory
+  const eventDirectory = (root: string, directory: string): string =>
+    organizedDirectory(root,directory,`mb_album_event_boundary(${root},${directory})`)
   const buildFactsSql = (membership: string): string => `${projection},
     source_metadata AS MATERIALIZED(SELECT c.id,${fields.flatMap(field => [`c.raw_${field}`, `c.effective_${field}`]).join(',')} FROM candidates c WHERE mb_album_root(c.root_id)=1
       AND (@root IS NULL OR c.root_id=@root) AND ${directoryGuard('c.relative')}),
@@ -619,7 +648,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       json_extract(l.data,'$.sequence') relation_sequence
       FROM scan_evidence s
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
-    member_evidence AS(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
+    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
       mb_album_track_formats(relative,raw_album,versions) audio_formats,
       relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,lyrics_checked,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,
@@ -850,7 +879,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (failure instanceof LocalAlbumReadError) throw failure
       return unavailable()
     }
-    finally { operationMembership?.close(); operationMembership=undefined; aggregates.clear(); smallCache.clear(); smallBytes = 0; operationBarrier = ''; operationStructureBarrier = ''; lastStructureBarrier = ''; operationScanBase='';lastScanBase='';operationScanPoint=undefined;lastScanPoint=undefined;operationStartupPoint=undefined;operationCompact=undefined;operationCue=undefined;operationQueryIndex=undefined;operationCompactOrder=undefined }
+    finally { operationBoundaries.clear(); operationMembership?.close(); operationMembership=undefined; aggregates.clear(); smallCache.clear(); smallBytes = 0; operationBarrier = ''; operationStructureBarrier = ''; lastStructureBarrier = ''; operationScanBase='';lastScanBase='';operationScanPoint=undefined;lastScanPoint=undefined;operationStartupPoint=undefined;operationCompact=undefined;operationCue=undefined;operationQueryIndex=undefined;operationCompactOrder=undefined }
   }
   function structureAlbum(row: Record<string, unknown>): MobileStructureAlbum {
     const value: MobileStructureAlbum = { id: String(row.album_key), rootId: String(row.root_id),
@@ -2172,15 +2201,16 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null, ...request }
       // 同一真实SELECT共享原全根CTE；目标、总数与两类有序页仍在本次完整前后屏障内核验。
       const row = statement(`${targetSql}, ${issuesCte}, ${rejectedCte},
-        current_group AS MATERIALIZED(SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId),
-        current_issues AS MATERIALIZED(SELECT category,ordinal,issue_json FROM issues WHERE album_key=@albumKey AND root_id=@rootId),
-        current_rejected AS MATERIALIZED(SELECT relative,revision FROM rejected_files WHERE album_key=@albumKey AND root_id=@rootId),
-        issue_page AS MATERIALIZED(SELECT category,ordinal,issue_json FROM current_issues ORDER BY category,ordinal,issue_json LIMIT @limit OFFSET @offset),
-        rejected_page AS MATERIALIZED(SELECT relative,revision FROM current_rejected ORDER BY relative LIMIT @limit OFFSET @offset)
-        SELECT g.*,(SELECT count(*) FROM current_issues) total,(SELECT count(*) FROM current_rejected) rejected_total,
-          coalesce((SELECT json_group_array(json(issue_json) ORDER BY category,ordinal,issue_json) FROM issue_page),'[]') issues_json,
-          coalesce((SELECT json_group_array(json_object('relative',relative,'revision',revision) ORDER BY relative) FROM rejected_page),'[]') rejected_json
-        FROM current_group g /* mb_album_issues_page */`).get(params)
+        issue_result AS(SELECT count(*) total,
+          json_group_array(json(issue_json) ORDER BY position) FILTER (WHERE position>@offset AND position<=@offset+@limit) issues_json
+          FROM (SELECT issue_json,row_number() OVER (ORDER BY category,ordinal,issue_json) position
+            FROM issues WHERE album_key=@albumKey AND root_id=@rootId)),
+        rejected_result AS(SELECT count(*) rejected_total,
+          json_group_array(json_object('relative',relative,'revision',revision) ORDER BY position) FILTER (WHERE position>@offset AND position<=@offset+@limit) rejected_json
+          FROM (SELECT relative,revision,row_number() OVER (ORDER BY relative) position
+            FROM rejected_files WHERE album_key=@albumKey AND root_id=@rootId))
+        SELECT g.*,i.total,r.rejected_total,i.issues_json,r.rejected_json
+        FROM groups g CROSS JOIN issue_result i CROSS JOIN rejected_result r WHERE g.album_key=@albumKey AND g.root_id=@rootId /* mb_album_issues_page */`).get(params)
       if (!row) return changed()
       if (!opaque(row.artwork_source_revision)) return unavailable()
       summary(row)

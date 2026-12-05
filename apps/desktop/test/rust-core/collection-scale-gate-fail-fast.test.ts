@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync } from 'node:fs'
@@ -112,7 +113,7 @@ for (const [label, mutate] of Object.entries(faults)) test(`受控冷启关闭�
 function evidenceCheckDirectory(): string {
   const temporary = process.env.TMPDIR
   assert.ok(typeof temporary === 'string')
-  assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   return mkdtempSync(path.join(temporary, 'collection-scale-check-'))
 }
 function tapSummary(field?: 'fail' | 'cancelled' | 'skipped'): string {

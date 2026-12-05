@@ -1,3 +1,5 @@
+import { LocalCatalogBudgetError, copyLocalAuditSnapshotData, catalogIntegrityProofs, readCatalogIntegrityPoint, sourceWritesAudits, relocationAudits, type RootRelinkReceipt, type WorkbenchAudit, workbenchAudits } from './local-catalog-audit-state.js';
+export { LocalCatalogBudgetError, hasCurrentCatalogIntegrityCheck, copyLocalAuditSnapshotData, sourceWritesProjectionForDatabase, lyricsPhysicalPublicationsForDatabase, relocationProjectionForDatabase } from './local-catalog-audit-state.js';
 import { LOCAL_LYRICS_ROOT_OPERATION, emptyLocalLyricsRootProjection, copyLocalLyricsRootProjection, assertLocalLyricsRootComplete, captureLocalLyricsRootRecord, assertLocalLyricsRootTransition, createLocalLyricsRootEvents, localLyricsRootLedgerRow, readLocalLyricsRootEvent, projectLocalLyricsRootEvent, type LocalLyricsRootProjection, type LocalLyricsRootRecord, type LocalLyricsRootRecordKind, type LocalLyricsRootRecordMap } from './local-library-workbench/owner-journal.js';
 import { LOCAL_LIBRARY_MANAGEMENT_OPERATION, captureLocalLibraryManagementRecord, captureLocalLibraryManagementOwnerRecord, localLibraryManagementDigest,
   emptyLocalLibraryManagementProjection, copyLocalLibraryManagementProjection, assertLocalLibraryManagementComplete,
@@ -52,7 +54,7 @@ import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as dto from '@music-bridge/contracts';
 import { readSourceRootForDatabase, type SourceStore } from '../recording/source-store.js';
-import { CollectionError } from './repository.js';
+import { CollectionError } from './collection-error.js';
 import type { RootCapability } from '../recording/source-files.js';
 import { extractVersionTokens } from '../library/local-name-rules.js';
 import { readProjectedLocalMetadata } from '../library/local-artist-fields.js';
@@ -90,33 +92,9 @@ const rowBudgets: Readonly<Record<Table, number>> = {
 const maxRowTextBytes = 64 * 1024, maxCatalogTextBytes = 16 * 1024 * 1024 * 1024;
 // 单次集合读预算与全目录容量独立；SQL多取一行判超限，在解析前拒绝。
 const maxCatalogReadRows = 200;
-export class LocalCatalogBudgetError extends Error {
-  constructor(readonly domain: string, readonly actual: number, readonly limit: number) {
-    super(`本地目录资源预算超限：${domain}为${actual}，预算${limit}；现有数据保留，需要明确扩容方案。`);
-    this.name = 'LocalCatalogBudgetError';
-  }
-}
 interface AuditCertificate { rows: ReadonlyMap<Table, number>; bytes: number; dataVersion: number }
 // 仅缓存同连接完整核验产生的资源计数；实体、定位、权限和回执始终读取SQLite原事实。
 const audits = new WeakMap<DatabaseSync, AuditCertificate>();
-interface IntegrityPoint { changes: number; version: number; schema: number; userVersion: number; foreignKeys: number }
-const catalogIntegrityProofs = new WeakMap<DatabaseSync, IntegrityPoint>();
-function readCatalogIntegrityPoint(db: DatabaseSync): IntegrityPoint | undefined {
-  if (!db.isTransaction) return undefined;
-  const row = db.prepare('SELECT total_changes() changes,(SELECT data_version FROM pragma_data_version) version,(SELECT schema_version FROM pragma_schema_version) schema,(SELECT user_version FROM pragma_user_version) userVersion,(SELECT foreign_keys FROM pragma_foreign_keys) foreignKeys').get();
-  if (!row) return undefined;
-  const point: IntegrityPoint = { changes: Number(row.changes), version: Number(row.version), schema: Number(row.schema), userVersion: Number(row.userVersion), foreignKeys: Number(row.foreignKeys) };
-  if (Object.values(point).some(v => !Number.isSafeInteger(v) || v < 0) || point.foreignKeys !== 1) return undefined;
-  return point;
-}
-/** 仅在同一保护事务且 SQLite 水位完全未变时向同事务扫描核验共享刚刚通过的整库 integrity/fk 证明。 */
-export function hasCurrentCatalogIntegrityCheck(db: DatabaseSync): boolean {
-  const saved = catalogIntegrityProofs.get(db);
-  if (!saved || !db.isTransaction) return false;
-  const current = readCatalogIntegrityPoint(db);
-  return !!current && current.changes === saved.changes && current.version === saved.version
-    && current.schema === saved.schema && current.userVersion === saved.userVersion && current.foreignKeys === saved.foreignKeys;
-}
 const auditStatePoints = new WeakMap<DatabaseSync, { certificate: AuditCertificate; point: LocalAlbumScanPoint; writes: LocalAuditWritePoint }>();
 function publishCatalogAudit(db: DatabaseSync, certificate: AuditCertificate, fullyVerified = false): void {
   audits.set(db, certificate);
@@ -138,12 +116,6 @@ export function continueReadonlyQueueCatalogAudit(db: DatabaseSync, previousVers
   if (saved) { continueReadonlyQueueObservationHistory(db, saved.handle, saved.point, point); saved.point = point }
 }
 const legacyAudits = new WeakMap<DatabaseSync, LegacyLinksProjection | 'BUDGET_EXCEEDED'>();
-const sourceWritesAudits=new WeakMap<DatabaseSync,SourceWritesProjection>();
-const relocationAudits = new WeakMap<DatabaseSync, RelocationProjection>();
-interface RootRelinkReceipt {commandId:string;ledgerSequence:string;requestFingerprint:string;request:RelinkLibraryRoot;result:dto.LibraryRoot;beforeRoot?:dto.LibraryRoot}
-interface WorkbenchAudit {highWater:number; rootRelinks:Map<string,RootRelinkReceipt>;workbench:Map<string,LocalWorkbenchJournalProjection>; lyrics:Map<string,LocalLyricsJournalProjection>;cue:Map<string,LocalCueOwnerProjection>;scanSettings:Map<string,LocalScanSettingsOwnerProjection>;mbOnly:Map<string,LocalWorkbenchMBOnlyProjection>;lyricsPhysical:Map<string,LocalLyricsPhysicalProjection>;management:Map<string,LocalLibraryManagementProjection>;lyricsRoot:Map<string,LocalLyricsRootProjection>}
-const workbenchAudits=new WeakMap<DatabaseSync,WorkbenchAudit>();
-
 /** 只由原完整核验及其合法增量产生；持久层必须另外绑定实际数据库内容指纹。 */
 export interface LocalCatalogAuditState {
   schema: 1;
@@ -154,48 +126,6 @@ export interface LocalCatalogAuditState {
   relocation: RelocationProjection;
   workbench: WorkbenchAudit;
   observationHistory: LibraryManagementObservationHistory | null;
-}
-/** 内存候选也只接纳有界纯数据；不复制连接、函数、访问器、端口或活权限品牌。 */
-export function copyLocalAuditSnapshotData<T>(input: T): T {
-  const seen = new Set<object>(), active = new Set<object>();
-  let allocation = 0, nodes = 0;
-  const reject = (): never => { throw new Error('本地审计快照不是完整的有界纯数据。'); };
-  function visit(value: unknown, depth: number): void {
-    if (++nodes > 2_000_000 || depth > 128) return reject();
-    allocation += 16;
-    if (typeof value === 'string') allocation += value.length * 2;
-    else if (typeof value === 'number') { if (!Number.isFinite(value)) return reject(); }
-    else if (typeof value === 'bigint') { if (value < -9223372036854775808n || value > 9223372036854775807n) return reject(); allocation += 16; }
-    else if (value !== null && typeof value === 'object') {
-      if (active.has(value)) return reject();
-      if (seen.has(value)) return;
-      seen.add(value); active.add(value); allocation += 64;
-      const prototype = Object.getPrototypeOf(value);
-      if (prototype === Map.prototype || prototype === Set.prototype) {
-        if (Reflect.ownKeys(value).length) return reject();
-        if (value instanceof Map) for (const [key, entry] of value) { allocation += 48; visit(key, depth + 1); visit(entry, depth + 1); }
-        else if (value instanceof Set) for (const entry of value) { allocation += 32; visit(entry, depth + 1); }
-        else return reject();
-      } else {
-        const array = Array.isArray(value);
-        if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return reject();
-        const descriptors = Object.getOwnPropertyDescriptors(value), names = Reflect.ownKeys(descriptors);
-        if (array && names.length !== value.length + 1) return reject();
-        for (const name of names) {
-          if (typeof name !== 'string') return reject();
-          const descriptor = descriptors[name]!;
-          if (array && name === 'length') continue;
-          if (!descriptor.enumerable || !Object.hasOwn(descriptor, 'value')
-            || array && (!/^(0|[1-9][0-9]*)$/u.test(name) || Number(name) >= value.length)) return reject();
-          allocation += name.length * 2 + 16; visit(descriptor.value, depth + 1);
-        }
-      }
-      active.delete(value);
-    } else if (value !== null && value !== undefined && typeof value !== 'boolean') return reject();
-    if (allocation > 128 * 1024 * 1024) return reject();
-  }
-  visit(input, 0);
-  return structuredClone(input);
 }
 function auditStateRecord(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -311,17 +241,6 @@ export function restoreLocalCatalogAuditState(db: DatabaseSync, value: unknown):
   } catch { clearLocalCatalogAuditState(db); return false; }
 }
 
-/** 只供原扫描冷核/参数证据；不签grant、不暴露数据库给服务。 */
-export function sourceWritesProjectionForDatabase(db:DatabaseSync):SourceWritesProjection|undefined{return sourceWritesAudits.get(db);}
-/** 独立LYRICS来源证明；不会转换成TAGS计划或铸造Source许可。 */
-export function lyricsPhysicalPublicationsForDatabase(db:DatabaseSync):readonly {publication:LocalLyricsPhysicalPublication;record:LocalLyricsPhysicalRecord;sequence:number}[]{
-  const result:{publication:LocalLyricsPhysicalPublication;record:LocalLyricsPhysicalRecord;sequence:number}[]=[];
-  for(const p of workbenchAudits.get(db)?.lyricsPhysical.values()??[])for(const item of p.records.values())
-    if(item.publication&&item.publicationSequence!==null)result.push({publication:item.publication,record:item.record,sequence:item.publicationSequence});
-  return result.sort((a,b)=>a.sequence-b.sequence);
-}
-/** 原Scanner只消费已经由目录账本完整冷核的本域事实；此投影不能铸造读取能力。 */
-export function relocationProjectionForDatabase(db: DatabaseSync): RelocationProjection | undefined { return relocationAudits.get(db); }
 const dataVersion = (db: DatabaseSync): number => Number(db.prepare('PRAGMA data_version').get()?.data_version);
 const checkBudget = (domain: string, actual: number, limit: number): void => { if (actual > limit) throw new LocalCatalogBudgetError(domain, actual, limit); };
 const indexes = [
@@ -522,12 +441,28 @@ const libraryObservationCurrent = `CASE
   WHEN EXISTS(SELECT 1 FROM (SELECT l.operation,l.result FROM local_catalog_ledger l WHERE l.rowid>sf.ordinal ORDER BY l.rowid LIMIT 1) first_observation
     WHERE first_observation.operation='observe-metadata' AND json_extract(first_observation.result,'$.id')=o.id) THEN 1
   ELSE EXISTS(SELECT 1 FROM library_current_observations current_observation WHERE current_observation.id=o.id AND current_observation.source_ordinal=sf.ordinal) END`;
-const libraryRaw = (field: string, indexed = false, anchored = true) => `COALESCE((SELECT json_extract(o.data,'$.fields.${field}') FROM local_catalog_observations o WHERE o.track_id=t.id AND json_type(o.data,'$.fields.${field}') IS NOT NULL AND ${!anchored ? '1' : indexed ? `COALESCE(mb_album_observation_after(t.id,CAST(o.rowid AS TEXT),sf.ordinal),${libraryObservationCurrent})` : libraryObservationCurrent} ORDER BY o.rowid DESC LIMIT 1),json_extract(sf.fields,'$.${field}'))`;
+const libraryRaw = (field: string) => `COALESCE((SELECT json_extract(o.data,'$.fields.${field}') FROM local_catalog_observations o WHERE o.track_id=t.id AND json_type(o.data,'$.fields.${field}') IS NOT NULL AND ${libraryObservationCurrent} ORDER BY o.rowid DESC LIMIT 1),json_extract(sf.fields,'$.${field}'))`;
+type AlbumObservations = 'unanchored' | 'anchored' | 'indexed';
+function albumObservationJoin(mode: AlbumObservations): string {
+  // Source 的序号来自 SQLite 整数或 JS 数值，传十进制文本以保留整个 SQLite 行号范围。
+  const committed = 'mb_album_observation_committed(o.id,CAST(CAST(sf.ordinal AS INTEGER) AS TEXT))';
+  const current = { unanchored: '1', anchored: committed,
+    indexed: `COALESCE(mb_album_observation_after(t.id,CAST(o.rowid AS TEXT),sf.ordinal),${committed})` }[mode];
+  // 逐曲逐字段取最后一次出现的值。保留字符串与数组的原类型，也保留来源锚点中未被观察覆盖的字段。
+  return `CROSS JOIN json_each(json_array((SELECT json_group_object(field,json(encoded)) FROM (
+    SELECT f.key field,CASE WHEN f.type IN ('array','object') THEN f.value
+      WHEN f.type IN ('null','true','false') THEN f.type ELSE json_quote(f.value) END encoded,
+      row_number() OVER (PARTITION BY f.key ORDER BY o.rowid DESC) precedence
+    FROM local_catalog_observations o CROSS JOIN json_each(o.data,'$.fields') f WHERE o.track_id=t.id AND ${current}
+  ) WHERE precedence=1))) observed`;
+}
 // 只保本次SELECT的观察ID/序号；原六字段仍分别按观察行号取最后存在值。
 // 放在candidates内部，原移动目录source_marks改写后仍只消费本次选中的Source行。
 // 后缀账本扫描一次且只物化候选ID；不缓存权限、Source判断或跨请求的历史映射。
 // 后继首行已正向证明时不构造集合；未命中仍核完整后缀，不能把首行不匹配当作不存在。
-const libraryProjectionSql = (indexed = false, anchored = true) => `WITH source_full AS (SELECT CAST(json_extract(value,'$.trackId') AS TEXT) track_id,CAST(json_extract(value,'$.ordinal') AS INTEGER) ordinal,json_extract(value,'$.fields') fields FROM json_each(@sourceRaw)),candidates AS (
+const libraryProjectionSql = (album?: AlbumObservations) => {
+  const raw = album ? (field: string) => `COALESCE(json_extract(observed.value,'$.${field}'),json_extract(sf.fields,'$.${field}'))` : libraryRaw;
+  return `WITH source_full AS (SELECT CAST(json_extract(value,'$.trackId') AS TEXT) track_id,CAST(json_extract(value,'$.ordinal') AS INTEGER) ordinal,json_extract(value,'$.fields') fields FROM json_each(@sourceRaw)),candidates AS (
   WITH library_anchor_observations AS MATERIALIZED(SELECT o.id,sf.ordinal source_ordinal FROM source_full sf
     CROSS JOIN local_catalog_observations o ON o.track_id=sf.track_id WHERE sf.ordinal IS NOT NULL),
   library_observation_events AS MATERIALIZED(SELECT l.rowid ordinal,json_extract(l.result,'$.id') id FROM local_catalog_ledger l
@@ -538,14 +473,17 @@ const libraryProjectionSql = (indexed = false, anchored = true) => `WITH source_
   SELECT t.rowid ordinal,t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,
   ${libraryFields.flatMap(field => {
     const scalar = field === 'artists' ? 'artist' : field === 'albumArtists' ? 'albumArtist' : null;
-    const effective = `COALESCE(json_extract(v.data,'$.fields.${field}'),${libraryRaw(field,indexed,anchored)})`;
-    return [`${libraryRaw(field,indexed,anchored)} raw_${field}`, `${scalar ? `CASE WHEN json_type(v.data,'$.fields.${scalar}') IS NOT NULL AND json_type(v.data,'$.fields.${field}') IS NULL THEN NULL ELSE ${effective} END` : effective} effective_${field}`];
+    const effective = `COALESCE(json_extract(v.data,'$.fields.${field}'),${raw(field)})`;
+    return [`${raw(field)} raw_${field}`, `${scalar ? `CASE WHEN json_type(v.data,'$.fields.${scalar}') IS NOT NULL AND json_type(v.data,'$.fields.${field}') IS NULL THEN NULL ELSE ${effective} END` : effective} effective_${field}`];
   }).join(',')}
-  FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_overrides v ON v.track_id=t.id LEFT JOIN source_full sf ON sf.track_id=t.id WHERE (@root IS NULL OR a.root_id=@root))`;
+  FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_overrides v ON v.track_id=t.id LEFT JOIN source_full sf ON sf.track_id=t.id
+  ${album ? albumObservationJoin(album) : ''} WHERE (@root IS NULL OR a.root_id=@root))`;
+};
 export const localCatalogLibraryProjectionSql = libraryProjectionSql();
-const libraryProjection = localCatalogLibraryProjectionSql, indexedLibraryProjection = libraryProjectionSql(true);
+const libraryProjection = localCatalogLibraryProjectionSql, albumReadProjection = libraryProjectionSql('anchored'),
+  indexedLibraryProjection = libraryProjectionSql('indexed');
 // 原Source审计明确没有任何标签锚时，全部观察均有效；只在私有Reader选择，不绕过Source/数据库守卫。
-const unanchoredLibraryProjection = libraryProjectionSql(false, false);
+const unanchoredLibraryProjection = libraryProjectionSql('unanchored');
 function observationHistoryPoint(db:DatabaseSync):LocalAlbumSqlObservationPoint {
   const row=db.prepare('SELECT total_changes() AS changes,(SELECT data_version FROM pragma_data_version) AS version,(SELECT schema_version FROM pragma_schema_version) AS schema').get();
   if(![row?.changes,row?.version,row?.schema].every(value=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0)||typeof db.isTransaction!=='boolean')return corrupt();
@@ -1516,7 +1454,7 @@ export function createLocalCatalogStore(access: Access) {
   function albumReadContext(db: DatabaseSync, scope: LocalAlbumSqlScope) {
     const projection = sourceProjectionFor(db), fingerprint = localAlbumSqlScopeFingerprint(scope)
     const observed = localCatalogLibraryObservationSourceForDatabase(db), observationHistory = observed?.observationHistory
-    const projectionSql = projection.fullRaw.size === 0 ? unanchoredLibraryProjection : observed?.projectionSql ?? libraryProjection
+    const projectionSql = projection.fullRaw.size === 0 ? unanchoredLibraryProjection : observed?.projectionSql ?? albumReadProjection
     const changes = db.prepare('SELECT total_changes() n').get()?.n
     const version = db.prepare('PRAGMA data_version').get()?.data_version
     const schema = db.prepare('PRAGMA schema_version').get()?.schema_version
@@ -2129,7 +2067,7 @@ export function createLocalCatalogStore(access: Access) {
         ||(saved.scope.nameEnhancements??[]).some(item=>selectedRoots.has(item.rootId)))return null;
       return {reader:saved.reader,roles,current:true};
     }
-    const reader=createLocalAlbumSqlReader(db,{projectionSql:libraryProjection,sourceLookup:trackId=>{const value=source.fullRaw.get(trackId);return value?{ordinal:value.ledgerOrdinal,fields:value.fields}:undefined;}},
+    const reader=createLocalAlbumSqlReader(db,{projectionSql:albumReadProjection,sourceLookup:trackId=>{const value=source.fullRaw.get(trackId);return value?{ordinal:value.ledgerOrdinal,fields:value.fields}:undefined;}},
       {track:readTrack,asset:readAsset,versionTokens:libraryVersionTokens,boundedRow,scanState:(rootId,relative)=>readLocalAlbumScanState(db,rootId,relative,access.conflict),
         scanStateProjected:(rootId,relative,data,count,assetRootId,assetRelative)=>readLocalAlbumScanStateProjected(db,rootId,relative,data,count,assetRootId,assetRelative,access.conflict),cue:readLocalAlbumCueSnapshot},{revision:capture.original.watermark,roots,...(libraryOrganizations.length?{libraryOrganizations}: {})});
     return {reader,roles,current:false};

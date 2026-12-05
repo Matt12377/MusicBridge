@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -24,7 +25,7 @@ const coldPair=(file:string)=>{const db=new DatabaseSync(file);try{return pair(d
 /** 原真实Repository、审批Source账本、完整Scan批和catalog组织，全部位于外置合成目录。 */
 async function fixture(t:test.TestContext,{members=2,beforeCommit}:{members?:number;beforeCommit?:(action:string)=>void}={}){
   const temporary=process.env.TMPDIR
-  assert.ok(temporary); assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(temporary); assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temporary,'mbf-capture-delta-')),media=path.join(directory,'source'),file=path.join(directory,'catalog.sqlite')
   await mkdir(media);await mkdir(path.join(media,'专辑'))
   const repository=createCollectionRepository({filePath:file,...(beforeCommit?{beforeCommit}:{})}),datasetId=randomUUID();let alive=true

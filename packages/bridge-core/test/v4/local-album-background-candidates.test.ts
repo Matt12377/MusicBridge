@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -37,7 +38,7 @@ const builds = (events: readonly LibraryOperationEvent[]): number => events.filt
 async function fixture(t: TestContext, count = 63) {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'album-background-candidates-'))
   const repository = createCollectionRepository({ filePath: path.join(directory, 'collection.sqlite') }), datasetId = randomUUID()
   const views: dto.LocalRootView[] = [], organizations: LocalAlbumLibraryOrganization[] = []

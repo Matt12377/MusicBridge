@@ -54,6 +54,9 @@ export function rustGateSources(root) {
     ...sourceFiles(path.join(root, 'apps/desktop/e2e')).filter(file => /\/(?:private-rust-|rust-main-host|rust-collection-host)/.test(file)),
     path.join(root, 'apps/desktop/electron-gate/rust-main-host.test.ts'),
     path.join(root, 'apps/desktop/scripts/rust-main-host-gate.mjs'),
+    path.join(root, 'apps/desktop/scripts/workbench-native-build.mjs'),
+    path.join(root, 'apps/desktop/scripts/native-cue-package.mjs'),
+    path.join(root, 'apps/desktop/scripts/native-local-audio-tags-package.mjs'),
     path.join(root, 'apps/desktop/electron-gate/rust-collection-host.test.ts'),
     path.join(root, 'apps/desktop/scripts/rust-collection-host-gate.mjs'),
   ].sort().map(file => ({ path: path.relative(root, file), sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex') }));

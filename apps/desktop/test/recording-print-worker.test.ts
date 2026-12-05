@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -147,9 +148,8 @@ async function originalBeforeQuitFixture(name: string, controls: Partial<Record<
   assert.equal((transpiled.diagnostics ?? []).some(item => item.category === ts.DiagnosticCategory.Error), false)
   const base = await fs.realpath(process.env.MUSIC_BRIDGE_QUIT_PRIVATE_RESULT_ROOT ?? os.tmpdir())
   if (process.platform === 'darwin' && !['true', '1'].includes(process.env.CI ?? '')) {
-    assert.ok(base.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), '本机合成退出原件必须保存在外置LifeWeave')
-    const [volume, parent] = await Promise.all([fs.stat('/Volumes/LifeWeave'), fs.stat('/Volumes')])
-    assert.notEqual(volume.dev, parent.dev, 'LifeWeave未实际挂载，不能建立同名本机目录')
+    assert.ok(isFixturePath(base, '/Volumes/LifeWeave/Developer/CommandLine/'), '本机合成退出原件必须保存在外置LifeWeave')
+    fixtureTemporaryRoot()
   }
   await fs.access(base, constants.W_OK)
   const resultRoot = await fs.mkdtemp(path.join(base, 'mb-quit-original-handler-'))

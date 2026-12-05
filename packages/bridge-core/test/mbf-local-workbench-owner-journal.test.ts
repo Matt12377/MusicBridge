@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs'
 import { lyricsPhysicalDigest, localLyricsPhysicalOperationId, type LocalLyricsPhysicalRecord, type LocalLyricsPhysicalGroup } from '../src/library/lyrics-source-format.js'
 import { localLyricsIntentFingerprint } from '../src/collection/local-library-lyrics/save-coordinator.js'
 import type { LocalLyricsSaveIntent, LocalLyricsSelectedBody } from '../src/collection/local-library-lyrics/types.js'
@@ -36,7 +37,7 @@ import type { DatasetWorkbenchExecutionContext, DatasetWorkbenchRequest } from '
 
 /** 463只装配实际Root/同Owner SQLite/合成文件；扫描种子是已核私有准备批，未装配Main或Native。 */
 async function removalFactoryFixture463(t:import('node:test').TestContext,readersOptions493:{hold?:boolean;failure?:'UNKNOWN'|'TIMEOUT';legacyIndex?:number;subjectRole?:LocalLibraryManagementBindingRecord['role']}={}){
-  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(isFixturePath(temporary,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temporary,'library-remove463-')),file=path.join(directory,'collection.sqlite'),identityFile=path.join(directory,'identity.sqlite')
   await mkdir(path.join(directory,'staging'),{mode:0o700})
   let fault=false,casCalls=0,sourceSafetyCloses=0,relinkFault=false
@@ -319,7 +320,7 @@ test('持久适配器必须提供同Owner CAS，失败不返回成功，不换�
 /** 本组只开新鲜合成SQLite/文本文件；扫描事实来自受控输入，不宣称真实音频解析或Main授权。 */
 type ManagementScanFormat540 = { parserVersion: string; technical: NonNullable<ScanPreparedItem['readFacts']>['technical'] }
 async function managementFixture(t:import('node:test').TestContext,{albums=2,tracks=2,scanFormats540}: {albums?:number;tracks?:number;scanFormats540?:readonly ManagementScanFormat540[]}={}) {
-  const temp=process.env.TMPDIR;assert.ok(temp);assert.ok(temp.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temp=process.env.TMPDIR;assert.ok(temp);assert.ok(isFixturePath(temp,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temp,'library417-'))
   await mkdir(directory+'/source',{mode:0o700});await mkdir(directory+'/staging',{mode:0o700})
   let alive=true,failCommit=false,closed=0,failureCalls=0,failWorkbenchCommit552=false
@@ -1022,7 +1023,7 @@ test('Source关闭重核565：坏Source账本与未解SourceSafety实际FD均拒
 
 test('CD01角色候选：真实DatasetIdentity同SQL四角色绑定冷读保持旧记录并拒未知角色', async t => {
   const temp=process.env.TMPDIR
-  assert.ok(temp?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(isFixturePath(temp,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temp!,'cd01-role-'))
   await mkdir(path.join(directory,'staging'),{mode:0o700})
   const file=path.join(directory,'collection.v1.sqlite')
@@ -1077,7 +1078,7 @@ test('CD01角色候选：真实DatasetIdentity同SQL四角色绑定冷读保持�
 test('CD01 FD结构守卫：完整回显核原根与两层闭集，重复键及伪闭口拒绝且JSON不授Native品牌',async t=>{
   const {constants}=await import('node:fs'),{open}=await import('node:fs/promises')
   const probe=await import('../src/library/fsevents-library-monitor.js')
-  const temp=process.env.TMPDIR;assert.ok(temp?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temp=process.env.TMPDIR;assert.ok(isFixturePath(temp,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temp!,'cd01-fd-parser-')),child=path.join(directory,'专辑甲');await mkdir(child,{mode:0o700})
   const rootFd=await open(directory,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW),childFd=await open(child,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW)
   t.after(async()=>{await childFd.close();await assert.rejects(childFd.stat(),{code:'EBADF'});await rootFd.close();await assert.rejects(rootFd.stat(),{code:'EBADF'})})
@@ -1114,7 +1115,7 @@ test('CD01真实目录：已取消选择零登记，同原Main FD注册仅有界
   const {constants}=await import('node:fs'),fs=await import('node:fs/promises'),{MessageChannel}=await import('node:worker_threads')
   const authority=await import('../src/collection/source-writes-authority.js'),probe=await import('../src/library/fsevents-library-monitor.js')
   const {createCueSyntheticWave}=await import('../src/library/local-cue-format-qualification.js')
-  const temp=process.env.TMPDIR;assert.ok(temp?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temp=process.env.TMPDIR;assert.ok(isFixturePath(temp,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temp!,'cd01-directory-')),media=path.join(directory,'自有歌手'),album=path.join(media,'专辑甲'),outside=path.join(directory,'不在批准根')
   await mkdir(album,{recursive:true,mode:0o700});await mkdir(outside,{mode:0o700})
   const bytes=createCueSyntheticWave(4800).wave;await writeFile(path.join(album,'01.wav'),bytes,{flag:'wx',mode:0o600});await writeFile(path.join(outside,'外部.wav'),bytes,{flag:'wx',mode:0o600})
@@ -1297,7 +1298,7 @@ async function organizationDomainFixture528(t:import('node:test').TestContext,ac
   type OwnerCommand=import('../src/collection/dataset-owner-protocol.js').DatasetWorkbenchOwnerCommand
   type OwnerPayloads=import('../src/collection/dataset-owner-protocol.js').DatasetWorkbenchOwnerPayloads
   type OwnerResults=import('../src/collection/dataset-owner-protocol.js').DatasetWorkbenchOwnerResults
-  const temporary=process.env.TMPDIR;assert.ok(temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temporary=process.env.TMPDIR;assert.ok(isFixturePath(temporary,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temporary!,'organization528-')),sourceDirectory=path.join(directory,'自有来源'),albumDirectory=path.join(sourceDirectory,'原专辑')
   await mkdir(albumDirectory,{recursive:true,mode:0o700});await mkdir(path.join(directory,'staging'),{mode:0o700})
   const wave=createCueSyntheticWave(4800).wave,sourceFile=path.join(albumDirectory,'01.wav');await writeFile(sourceFile,wave,{flag:'wx',mode:0o600})
@@ -1476,7 +1477,7 @@ test('Library规范串560：Owner full-v1多chunk整件SHA与冷SQL一致，改r
 /** 570仅修新增大范围夹具的准备批；200上限/真实checkpoint及原scan验证均不放宽。 */
 async function libraryHeaderScanFixture570(t:import('node:test').TestContext,albums:number){
   const {isScanPreparedBatch}=await import('../src/collection/local-scan-store.js')
-  const temp=process.env.TMPDIR;assert.ok(temp?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temp=process.env.TMPDIR;assert.ok(isFixturePath(temp,'/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(temp!,'library-header570-'))
   await mkdir(directory+'/source',{mode:0o700});await mkdir(directory+'/staging',{mode:0o700})
   const file=directory+'/catalog.sqlite',dataId=randomUUID();let alive=true

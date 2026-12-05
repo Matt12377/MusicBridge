@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { chmod, copyFile, mkdir, mkdtemp, readFile } from 'node:fs/promises'
@@ -9,7 +10,7 @@ import { DEFAULT_METADATA_READ_BUDGET } from '../../../packages/bridge-core/src/
 
 async function fixture() {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(temporary && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const binary = process.env.MB_MEDIA_WORKER_BINARY
   assert.ok(binary, '回归需要已构建的真实 Rust Worker')
   const bytes = await readFile(binary), binarySha256 = createHash('sha256').update(bytes).digest('hex')

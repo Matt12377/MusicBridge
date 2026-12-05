@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createCipheriv, createDecipheriv, createHash, createPrivateKey, randomBytes, X509Certificate } from 'node:crypto';
@@ -11,7 +12,7 @@ import { createMobileAuxiliaryListener } from '../src/main/mobile-auxiliary-list
 // Real encrypted identities/certificates, controlled listeners and prerequisite probe; no VPN, real socket or account evidence.
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 async function fixture(t: test.TestContext, primaryHost = '10.99.0.1') {
-  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const parent = process.platform === 'darwin' ? fixtureTemporaryRoot() : path.resolve(os.tmpdir());
   const directory = await mkdtemp(path.join(parent, 'mousa-aux-listener-')), key = randomBytes(32);
   const protector: MobileSecretProtector = {
     encryptString(value) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);
@@ -107,7 +108,7 @@ test('auxiliary can provide a verified LAN path when the explicitly configured p
 });
 
 test('auxiliary Tailscale certificate rotates automatically when expired while preserving serverId and primary', async t => {
-  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const parent = process.platform === 'darwin' ? fixtureTemporaryRoot() : path.resolve(os.tmpdir());
   const directory = await mkdtemp(path.join(parent, 'mousa-aux-expiry-')), key = randomBytes(32);
   const protector: MobileSecretProtector = {
     encryptString(value) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);

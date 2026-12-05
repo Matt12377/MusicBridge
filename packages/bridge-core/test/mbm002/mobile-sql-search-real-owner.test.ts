@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-libra
 
 test('真实合成Repository与持久SQL Worker的热成员搜索保留原Owner完整DTO及写后修订', { timeout: 20_000 }, async t => {
   const temporary = process.env.TMPDIR;
-  if (typeof temporary !== 'string' || !temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成搜索库必须使用外置临时目录。');
+  if (typeof temporary !== 'string' || !isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成搜索库必须使用外置临时目录。');
   const directory = await mkdtemp(path.join(temporary, 'mobile-sql-search-owner-')), databaseFile = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: databaseFile }), datasetId = randomUUID(), ownerEpoch = randomUUID();
   const logs: NonNullable<ReturnType<typeof readLibraryOperationLine>>[] = [], exits: number[] = [];

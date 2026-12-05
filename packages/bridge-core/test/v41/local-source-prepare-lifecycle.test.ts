@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -45,7 +46,7 @@ function register(registry: StreamRegistry, descriptor: PreparedLocalSource, aut
 /** 只挂起本测试文件的真实 open 返回或初次 FD stat；不打开用户媒体，不启动 HTTP。 */
 async function fixture(t: TestContext, held: 'open' | 'verify' | 'none') {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await promises.mkdtemp(path.join(temporary, 'mousa41-local-source-prepare-'));
   const absolute = path.join(directory, '仅自有测试字节.wav'), bytes = Buffer.from('只读准备生命周期合成字节');
   await promises.writeFile(absolute, bytes, { mode: 0o600, flag: 'wx' });

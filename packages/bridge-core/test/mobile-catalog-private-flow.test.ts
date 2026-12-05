@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -33,7 +34,7 @@ class LoopPort implements CoreMessagePort {
   postMessage(value:unknown){const copy=structuredClone(value);this.transform(copy);this.sent.push(copy);queueMicrotask(()=>{if(!this.closed&&!this.peer.closed)this.peer.listener?.({data:copy});});}
 }
 async function fixture(t:TestContext, enabled=true) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory=fs.mkdtempSync(path.join(process.env.TMPDIR!,'catalog-private-flow-'));fs.chmodSync(directory,0o700);
   let mode='good',calls=0,queries=0,kills=0,forwarding=false,sinkFails=false;
   const root={id:ROOT,sourceRootId:SOURCE,role:'library' as const,revision:'1'};

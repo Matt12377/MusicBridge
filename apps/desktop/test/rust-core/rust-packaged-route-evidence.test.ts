@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { acceptRustPackagedRouteEvidence } from '../helpers/rust-packaged-route-evidence.js'
@@ -18,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { readFile, writeFile, mkdtemp, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 
-const external = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const external = fixtureTemporaryRoot()
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
 async function actualInput() {
   const reportFile = process.env.MUSIC_BRIDGE_RUST_PACKAGED_ROUTE_REPORT

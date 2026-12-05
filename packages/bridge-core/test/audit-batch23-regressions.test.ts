@@ -66,13 +66,14 @@ test('CUE 解析：支持 GB18030 中文编码、CATALOG/ISRC/SONGWRITER 与 FIL
   const raw = Buffer.concat([asciiPrefix, gbkAlbum, mid, gbkTrack, suffix]);
   const text = decodeCueBytes(raw);
   assert.ok(text);
-  const parsed = parseCueText(raw, new Map([['disc.flac', ['asset-1']]]));
+  const asset = { assetId: 'asset-1', libraryRootId: 'library-1', sourceRootId: 'root-1', rootRevision: '1', fileRevision: '1', locationRevision: '1' };
+  const parsed = parseCueText(raw, new Map([['disc.flac', [asset]]]));
   assert.equal(parsed.status, 'ok');
   if (parsed.status === 'ok') {
     assert.equal(parsed.albumTitle, '中文专辑');
     assert.equal(parsed.tracks.length, 1);
     assert.equal(parsed.tracks[0]!.title, '中文曲目');
-    assert.equal(parsed.tracks[0]!.assetReference, 'asset-1');
+    assert.equal(parsed.tracks[0]!.assetReference, asset);
   }
 });
 
@@ -282,7 +283,7 @@ test('后台封面任务：艺人补读活跃时自动让步，不触发高频�
     readRootViews: async () => [],
     readRevision: () => 'rev-1',
     isBackfillBusy: () => backfillBusy,
-    queryCandidates: async () => { queryCalls++; return { items: [], total: 0, hasMore: false }; },
+    queryCandidates: async request => { queryCalls++; return { ...request, items: [], total: 0, hasMore: false }; },
     getArtwork: async req => ({ ...req, image: null }),
   });
   bg.start();

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -19,7 +20,7 @@ const vectors: Array<{ online: boolean; raw: boolean; ram: 'available' | 'missin
   { online: true, raw: true, ram: 'missing', persisted: null, expected: 'missing' },
 ];
 async function fixture(t: test.TestContext, vector: typeof vectors[number]) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mac72-artwork-')), file = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: file });
   const datasetId = randomUUID(), ownerEpoch = randomUUID();

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -59,7 +60,7 @@ const metadata = (): MetadataReadResult => ({ status: 'ok', parserVersion: RUST_
 async function fixture(t: TestContext, relatives: string[], blockAfter = Infinity) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp'));
   assert.ok((await lstat(temporary)).isDirectory());
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-scan-discovery-')), media = path.join(directory, 'media');
   await mkdir(media);

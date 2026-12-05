@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -19,7 +20,7 @@ import { createLocalAlbumBrowserModel } from '../../src/renderer/src/composables
 test('80,000条实际提交记录：扫描尚未完成时首100张可浏览，8000张逐页收敛且成长专辑详情可读', { timeout: 240_000 }, async t => {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary)); assert.equal(await realpath(temporary), temporary)
-  assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'progressive-library-80000-')); await chmod(directory, 0o700)
   const media = path.join(directory, 'owned-empty-source'), file = path.join(directory, 'collection.sqlite')
   await mkdir(media, { mode: 0o700 })

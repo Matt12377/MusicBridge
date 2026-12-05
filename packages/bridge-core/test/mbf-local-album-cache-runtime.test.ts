@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -27,7 +28,7 @@ const query = { query: '', rootId: null, filter: 'all' as const, offset: 0, limi
 const request = (album: dto.LocalAlbumSummary): dto.LocalAlbumArtworkRequest => ({ albumKey: album.id, rootId: album.rootId, editionId: album.editionId, representativeTrackId: album.representativeTrackId, revision: album.revision })
 async function fixture(t: test.TestContext, options: { unsupportedAudio?: boolean } = {}) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成资料须用外置临时目录。')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成资料须用外置临时目录。')
   const directory = await mkdtemp(path.join(temporary, 'mbf-album-cache-runtime-')), media = path.join(directory, 'media'), work = path.join(directory, 'work.sqlite')
   await mkdir(path.join(media, 'album'), { recursive: true })
   const audio = options.unsupportedAudio ? Buffer.from('unsupported-synthetic-container') : await readFile(new URL('./fixtures/mbrs003/audio/fixtures/core-wav.wav', import.meta.url))

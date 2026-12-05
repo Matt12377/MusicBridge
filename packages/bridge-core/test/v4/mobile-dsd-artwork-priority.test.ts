@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { mock, type TestContext } from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -20,7 +21,7 @@ const cacheModule = process.env.MB_ACTIVITY_CACHE_MODULE ?? new URL('../../src/m
 const { createMobilePreparedCache } = await import(cacheModule) as typeof import('../../src/mobile/prepared-cache.js');
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 async function fixture(t: TestContext, unknownQuiet = false, succeeds = false) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const dir = await mkdtemp(path.join(process.env.TMPDIR!, 'mobile-dsd-priority-')), entered = deferred(), finish = deferred(), released = deferred();
   let count = 0, begins = 0, writer: FileHandle | undefined;
   const outputBytes = Buffer.alloc(64, 7);

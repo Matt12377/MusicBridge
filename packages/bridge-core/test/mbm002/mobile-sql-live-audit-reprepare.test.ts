@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -21,7 +22,7 @@ const mobileQuery: LocalAlbumSqlMobileQuery = {
 
 function externalTmpDir(): string {
   const temporary = process.env.TMPDIR;
-  if (typeof temporary !== 'string' || !temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
+  if (typeof temporary !== 'string' || !isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
     throw new Error('合成测试库只能写外置临时根。');
   }
   return temporary;
@@ -90,6 +91,7 @@ test('Owner 活审计交接：扫描/元数据写入后移动 SQL Worker 直接�
     repository: repo,
     assertCurrent: () => {},
     readRootViews: async () => rootViews,
+    readArtwork: async () => { throw new Error('目录查询不应读取封面'); },
   });
   t.after(() => service.close());
   await service.privateMobile.refresh();
@@ -168,6 +170,7 @@ test('大库变更后目录读 10 秒超时且未预热时转入后台无超时�
 
   const domain = await prepareOwnedDatasetDomain({
     dataDirectory: dir,
+    projection: { async call() { throw new Error('读取移动目录不应请求音频投影'); } },
     epoch: randomUUID(),
     testMode: true,
     mobileSqlWorkerFactory: options => new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url), {

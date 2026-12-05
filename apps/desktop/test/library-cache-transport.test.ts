@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { LibraryReadCommand, LibraryReadRequest, IpcCommandResults } from '@music-bridge/contracts'
@@ -54,7 +55,7 @@ class Child implements CoreChildProcess {
 test('005刷新：真实Supervisor将readonlymode复制到Utility消息，不改变普通context', async () => {
   const port = new Port(), child = new Child()
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/合成Core.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', requestTimeoutMs: 10, startupTimeoutMs: 1_000,
+    cwd: fixtureTemporaryRoot(), requestTimeoutMs: 10, startupTimeoutMs: 1_000,
     dependencies: { createChannel: () => ({ port1: new Port(), port2: port }), fork: () => child } })
   const started = supervisor.start()
   port.receive({ version: 1, event: 'core.ready', payload: { state: { runtime: 'ready', roon: 'disconnected', provider: 'missing', activeStreamCount: 0, activePlaybackPresent: false } } })

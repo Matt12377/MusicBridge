@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -14,7 +15,7 @@ import type { LocalAlbumLibraryOrganization } from '../src/collection/local-albu
 
 async function fixture(t: test.TestContext, count = 1) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('组织投影回归必须使用外置任务临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('组织投影回归必须使用外置任务临时目录')
   const directory = await mkdtemp(path.join(temporary, 'mbf-organizations-')), file = path.join(directory, 'work.sqlite')
   const repository = createCollectionRepository({ filePath: file })
   repository.list({ offset: 0, limit: 1 })

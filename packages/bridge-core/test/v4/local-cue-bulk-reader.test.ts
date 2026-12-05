@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -12,8 +13,8 @@ import { freshBulkCueReader, freshLegacyCueReader } from '../helpers/fresh-cue-b
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(temporary && path.isAbsolute(temporary) && (temporary === '/Volumes/LifeWeave/Developer/CommandLine/tmp'
-    || temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')));
+  assert.ok(temporary && path.isAbsolute(temporary) && (temporary === fixtureTemporaryRoot()
+    || isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')));
   assert.ok((await lstat(temporary)).isDirectory()); assert.equal(await realpath(temporary), path.resolve(temporary));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-cue-bulk-'));
   const root = { ...await authorizeSourceDirectory(directory), id: randomUUID() };

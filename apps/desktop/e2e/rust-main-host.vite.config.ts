@@ -25,6 +25,7 @@ export default defineConfig({
     rollupOptions: { input: {
       index: entry('src/main/index.ts'), core: entry('src/main/core-entry.ts'), 'dataset-owner': entry('src/main/dataset-owner-entry.ts'),
       'spreadsheet-worker': entry('../../packages/bridge-core/src/collection/spreadsheet-worker.ts'),
+      'mobile-sql-worker-entry': entry('../../packages/bridge-core/src/collection/local-album-browser/mobile-sql-worker-entry.ts'),
       'private-rust-core': entry('e2e/private-rust-core-entry.ts'), 'private-rust-node': entry('e2e/private-rust-node-entry.ts'),
       'private-rust-core-2000': entry('e2e/private-rust-core-2000-entry.ts'), 'private-rust-core-5000': entry('e2e/private-rust-core-5000-entry.ts'),
     // 多入口共享 core-host 的 import.meta.url 仍与生产 Owner 入口同目录。

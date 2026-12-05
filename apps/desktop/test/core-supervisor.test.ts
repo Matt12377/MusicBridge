@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -1480,7 +1481,7 @@ type FenceProducer493=Parameters<CoreSupervisor['configurePrivateWorkbenchReader
 type FenceContext493=Parameters<FenceProducer493>[1]
 /** Main/Owner启动帧和child为受控组件，源通道与producer持有的FD是真实Node资源；不称实际Electron/Main factory。 */
 async function fenceHarness493(t:import('node:test').TestContext,options:{held?:boolean;failure?:boolean}={}){
-  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await fenceMkdtemp493(path493.join(temporary,'main-readers493-')),file=path493.join(directory,'controlled-reader.txt');await fenceWriteFile493(file,'自有Main读取资源493',{flag:'wx',mode:0o600})
   const fd=await fenceOpen493(file,fenceFsConstants493.O_RDONLY),channel=new FenceMessageChannel493(),owner=fencePort493(channel.port1),mainSource=fencePort493(channel.port2),actor=fenceActor493(owner)
   const source=new FenceCorePort493(mainSource),main=new FakePort(),child=new FakeChild(),datasetId=randomUUID(),epoch=randomUUID(),gate=warm469Deferred<void>(),entered=warm469Deferred<{q:FenceRequest493;context:FenceContext493}>()
@@ -2024,7 +2025,7 @@ const albumOsWebp=()=>Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+J
 
 /** 真实MessageChannel、生产Main adapter和Rust池；不再伪造已取消的逐图系统转换进程。 */
 test('WebP普通专辑入口：实际Utility→Main往返沿同原2s，真实Rust转换JPEG并保源身份与任务收口',async t=>{
-  const temporary=process.env.TMPDIR;if(!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw Error('原图片组件必须使用外置临时根')
+  const temporary=process.env.TMPDIR;if(!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw Error('原图片组件必须使用外置临时根')
   const directory=await albumOsTemp(albumOsPath.join(temporary,'album-webp-main-')),privateRoot=albumOsPath.join(directory,'captured');await albumOsMkdir(privateRoot,{mode:0o700})
   const raw=albumOsWebp(),deadlines:number[]=[]
   const adapter=createLocalArtworkImportNormalizer({privateRoot,

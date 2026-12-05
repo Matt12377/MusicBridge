@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -19,8 +20,8 @@ const busy = (error: unknown): boolean => error !== null && typeof error === 'ob
 async function fixture(t: TestContext, observeWorker = false) {
   const client = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_CLIENT;
   const entry = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
-  assert.ok(typeof client === 'string' && client.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), '需外置本候选真实client编译产物。');
-  assert.ok(typeof entry === 'string' && entry.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), '需外置本候选真实Worker编译入口。');
+  assert.ok(typeof client === 'string' && isFixturePath(client, '/Volumes/LifeWeave/Developer/CommandLine/'), '需外置本候选真实client编译产物。');
+  assert.ok(typeof entry === 'string' && isFixturePath(entry, '/Volumes/LifeWeave/Developer/CommandLine/'), '需外置本候选真实Worker编译入口。');
   const { createMobilePlaybackStateCodec } = await import(pathToFileURL(client).href) as { createMobilePlaybackStateCodec: Factory };
   let exit: Promise<number> | undefined;
   const port = createMobilePlaybackStateCodec(observeWorker ? { workerFactory() {

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -22,7 +23,7 @@ import type { ScanPreparedBatch, ScanPreparedItem } from '../src/collection/loca
 
 async function fixture(t: test.TestContext, beforeCommit?: (action: string) => void) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('修订验证必须采用外置任务临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('修订验证必须采用外置任务临时目录')
   const directory = await mkdtemp(path.join(temporary, 'mbf-album-revision-')), media = path.join(directory, 'media'), file = path.join(directory, 'work.sqlite')
   await mkdir(media)
   const repository = createCollectionRepository({ filePath: file, ...(beforeCommit ? { beforeCommit } : {}) })

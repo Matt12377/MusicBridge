@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash,randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ const request=(command:IpcRequest['command'],payload:unknown,datasetId:string):I
 async function until(check:()=>boolean){const deadline=performance.now()+5000;while(!check()){if(performance.now()>deadline)throw new Error('实际生命周期证据未及时到达');await new Promise<void>(resolve=>setImmediate(resolve));}}
 function deferred<T>(){let resolve!:(value:T)=>void;const promise=new Promise<T>(yes=>{resolve=yes});return {promise,resolve}}
 async function fixture(t:test.TestContext,killDispatch=false){
- const external='/Volumes/LifeWeave/Developer/CommandLine/tmp';assert.ok(os.tmpdir()===external||os.tmpdir().startsWith(external+path.sep));assert.notEqual((await stat('/Volumes/LifeWeave')).dev,(await stat('/')).dev);
+ const external=fixtureTemporaryRoot();assert.ok(os.tmpdir()===external||os.tmpdir().startsWith(external+path.sep));assert.notEqual((await stat('/Volumes/LifeWeave')).dev,(await stat('/')).dev);
  const directory=await mkdtemp(path.join(os.tmpdir(),'rust014-optional-'));const worker=new Worker(new URL('../helpers/dataset-owner-version-fixture.ts',import.meta.url),{execArgv:['--import',new URL('../../node_modules/tsx/dist/loader.mjs',import.meta.url).pathname],workerData:{dataDirectory:directory}});
  let nodeExit:number|undefined;worker.once('exit',code=>{nodeExit=code});const fatals:string[]=[],source=createDatasetOwnerClient({worker,onFatal:code=>fatals.push(code)});const observations:RustSidecarObservation[]=[];let killed=false;let factories=0;const calls={prepare:0,boot:0,close:0,probe:0,export:0,dispatch:0};
  let heldExport:ReturnType<typeof deferred<void>>|undefined,releaseExport:(()=>void)|undefined,exportEntered=false;

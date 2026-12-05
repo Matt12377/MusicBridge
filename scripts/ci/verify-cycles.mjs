@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import path from 'node:path'
 import process from 'node:process'
 
@@ -30,8 +31,10 @@ function resolveImport(from, specifier) {
 
 const graph = new Map()
 for (const file of files) {
-  const source = fs.readFileSync(file, 'utf8')
-  const imports = [...source.matchAll(/(?:from|import\()\s*['"]([^'"]+)['"]/g)]
+  const contents = fs.readFileSync(file, 'utf8')
+  // 类型依赖会在构建时擦除；以实际加载的模块检查循环，保留副作用导入。
+  const source = file.endsWith('.ts') ? stripTypeScriptTypes(contents, { mode: 'transform' }) : contents
+  const imports = [...source.matchAll(/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?)['"]([^'"]+)['"]/g)]
     .map((match) => resolveImport(file, match[1]))
     .filter((value) => value !== undefined)
   graph.set(file, imports)

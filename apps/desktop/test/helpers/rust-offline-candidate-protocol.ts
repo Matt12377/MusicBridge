@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import childProcess, { type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -23,7 +24,7 @@ export const OFFLINE_PROTOCOL_FILTERS: readonly CollectionFilter[] = Object.free
   { stockState: 'recorded' }, { stockState: 'needs-review' }, { stockState: 'identified' },
   { query: '合成', decade: 1900, stockState: 'needs-review' },
 ])
-const external = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const external = fixtureTemporaryRoot()
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
 const reject = (): never => { throw Object.assign(new Error('候选协议配置未准入。'), { code: 'RUST_OFFLINE_PROTOCOL_REJECTED' }) }
 let active = false

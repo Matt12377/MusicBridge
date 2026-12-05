@@ -8,7 +8,7 @@ import { createMobileContentRuntime } from '../../src/mobile/content-runtime.js'
 import type { DatasetOwnerEndpoint } from '../../src/collection/dataset-owner-protocol.js';
 import type { MobileNeteaseScope } from '../../src/mobile/netease-source-types.js';
 import type { GatewayFetch } from '../../src/stream/upstream-policy.js';
-import type { NeteaseMobileReadPort } from '../../src/netease/types.js';
+import type { NeteaseMobileReadPort, NeteaseMobileAccountInvalidation } from '../../src/netease/types.js';
 import { MobileServiceError } from '../../src/mobile/types.js';
 
 const scope: MobileNeteaseScope = {
@@ -228,7 +228,7 @@ test('actual-ports reuseObservedTrackCache eliminates duplicate API/probe RTTs a
   let songDetailCalls = 0;
   let streamApiCalls = 0;
   let probeRanges = 0;
-  let invalidateListener: ((event: Readonly<{ previousEpoch: string | null; currentEpoch: string | null; reason: 'cookie-updated' | 'cookie-cleared' | 'account-changed' }>) => void) | null = null;
+  const listeners = new Set<(event: NeteaseMobileAccountInvalidation) => void>();
 
   const client: NeteaseMobileReadPort = {
     configured: true,
@@ -253,7 +253,7 @@ test('actual-ports reuseObservedTrackCache eliminates duplicate API/probe RTTs a
       }
       throw new Error(`unexpected op: ${req.operation}`);
     },
-    onMobileAccountInvalidated(listener) { invalidateListener = listener; return () => { invalidateListener = null; }; },
+    onMobileAccountInvalidated(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async awaitMobileQuiet() {},
   };
 
@@ -337,8 +337,8 @@ test('actual-ports reuseObservedTrackCache eliminates duplicate API/probe RTTs a
     await lease.release();
 
     // 4. Account invalidation clears cache immediately
-    assert.ok(invalidateListener);
-    invalidateListener({ previousEpoch: 'provider-cache-1', currentEpoch: 'provider-cache-1', reason: 'cookie-updated' });
+    assert.equal(listeners.size, 1);
+    for (const listener of listeners) listener({ previousProviderEpoch: 'provider-cache-1', nextProviderEpoch: 'provider-cache-1' });
     await ports.readObservedTrack(activeScope, dirTrack.id, null, new AbortController().signal);
     assert.equal(songDetailCalls, beforeSongs + 2);
     assert.equal(streamApiCalls, beforeStreams + 2);
@@ -352,7 +352,7 @@ test('content-runtime isolates NetEase prepare failure from local playback', asy
   const audio = { codec: 'flac' as const, container: 'flac' as const, sampleRateHz: 48_000, bitsPerSample: 24, channels: 2 };
   const owner: DatasetOwnerEndpoint = {
     async prepare() { return { datasetId, epoch: ownerEpoch }; },
-    async mobileMain(req) {
+    async mobileMain(req: Parameters<NonNullable<DatasetOwnerEndpoint['mobileMain']>>[0]) {
       if (req.kind === 'content') {
         if (req.request.action === 'initialize') return { kind: 'content-initialized', serverId, datasetId, ownerEpoch };
         if (req.request.action === 'updateScope') return { kind: 'content-scope-updated', datasetId, ownerEpoch, scope: req.request.scope };
@@ -373,7 +373,8 @@ test('content-runtime isolates NetEase prepare failure from local playback', asy
             },
           };
         }
-        return { kind: 'mobile-source-ack', operation: req.request.operation, handle: req.request.handle, readId: null, quiet: true };
+        if (req.request.operation === 'verify' || req.request.operation === 'renew' || req.request.operation === 'release')
+          return { kind: 'mobile-source-ack', operation: req.request.operation, handle: req.request.handle, readId: null, quiet: true };
       }
       throw new Error(`unexpected owner req: ${JSON.stringify(req)}`);
     },

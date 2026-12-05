@@ -21,7 +21,10 @@ permissions:
   contents: read
 
 jobs:
+  line:
+    uses: ./.github/workflows/ci-line.yml
   macos-electron-gate:
+    needs: line
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -49,22 +52,23 @@ jobs:
           node-version: 22.x
 
       - name: V3.9 完整集成精确身份准入
+        if: needs.line.outputs.line == 'archive'
         id: v39-complete
         run: node scripts/ci/v39-integration-002-admission.mjs --workflow-guard
 
       - name: V3.9 Tape组合精确身份准入
         id: v39-integration
-        if: steps.v39-complete.outputs.integrationMode != 'qualified'
+        if: needs.line.outputs.line == 'archive' && (steps.v39-complete.outputs.integrationMode != 'qualified')
         run: node scripts/ci/v39-integration-admission.mjs --workflow-guard
 
       - name: CI报告元数据精确身份与原软件复用准入
         id: ci-metadata
-        if: steps.v39-complete.outputs.integrationMode != 'qualified' && (steps.v39-integration.outputs.integrationMode != 'qualified')
+        if: needs.line.outputs.line == 'archive' && (steps.v39-complete.outputs.integrationMode != 'qualified' && (steps.v39-integration.outputs.integrationMode != 'qualified'))
         run: node scripts/ci/ci-report-metadata-admission.mjs --workflow-guard
 
       - name: CI修复精确身份与原软件复用准入
         id: ci-repair
-        if: steps.v39-complete.outputs.integrationMode != 'qualified' && (steps.v39-integration.outputs.integrationMode != 'qualified' && steps.ci-metadata.outputs.repairMode != 'reuse-s165')
+        if: needs.line.outputs.line == 'archive' && (steps.v39-complete.outputs.integrationMode != 'qualified' && (steps.v39-integration.outputs.integrationMode != 'qualified' && steps.ci-metadata.outputs.repairMode != 'reuse-s165'))
         run: node scripts/ci/ci-report-mirror-admission.mjs --workflow-guard
 
       - name: 复用165已封存产品软件证据
@@ -76,7 +80,7 @@ jobs:
 
       - name: 判定本次精确父Source产品CI复用
         id: ci-mode
-        if: (steps.v39-complete.outputs.integrationMode == 'qualified' && steps.v39-complete.outputs.integrationRole == 'report' || steps.v39-integration.outputs.integrationMode == 'qualified' && steps.v39-integration.outputs.integrationRole == 'report')
+        if: needs.line.outputs.line == 'archive' && ((steps.v39-complete.outputs.integrationMode == 'qualified' && steps.v39-complete.outputs.integrationRole == 'report' || steps.v39-integration.outputs.integrationMode == 'qualified' && steps.v39-integration.outputs.integrationRole == 'report'))
         run: node scripts/ci/report-only-admission.mjs
 
       - name: 复用本次精确父Source产品软件证据
@@ -87,6 +91,10 @@ jobs:
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'
         working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
         run: corepack pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
+
+      - name: 准备当前发行线的桌面原生工具
+        if: needs.line.outputs.line == 'current'
+        uses: ./.github/actions/desktop-native
 
       - name: Prepare fresh Core fixed Worker before existing Electron gates
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'
@@ -209,6 +217,11 @@ jobs:
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'
         working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
         run: node apps/desktop/scripts/prepare-electron-identity.mjs
+
+      - name: 将已核验的媒体工作器加入桌面启动测试
+        if: needs.line.outputs.line == 'current'
+        working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
+        run: node native/media-worker/scripts/stage.mjs
 
       - name: Electron startup, crash/restart, safeStorage vault and credential recovery gates
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'

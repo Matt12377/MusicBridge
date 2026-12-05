@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,7 +25,7 @@ function fixture(t: TestContext, limits: Partial<MobilePlaybackLimits> = {}) {
   const base = historyFixture(t, { maxReceipts: 3, maxStoredSessions: 2, maxLiveSessions: 2,
     maxStoredResources: 2, maxLiveResources: 2, ...limits });
   const directory = mkdtempSync(path.join(tmpdir(), 'musicbridge-history-archive-'));
-  if (process.platform === 'darwin') assert.ok(directory.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(directory, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const legacy = createMobileSealedStateStore({ directory, datasetId: DATASET, namespace: 'playback', assertCurrent() {} });
   const persistence: MobileAuthPersistence = { async load(id) { return legacy.load(id); }, async save(value) { return legacy.save(value); } };
   let store: ReturnType<typeof createMobilePlaybackHistoryOwnerStore> | undefined;

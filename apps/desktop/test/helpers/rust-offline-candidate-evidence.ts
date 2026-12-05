@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync, readdirSync, readlinkSync } from 'node:fs'
 import path from 'node:path'
@@ -7,7 +8,7 @@ import { isDatasetVersionedCollectionSnapshot } from '../../../../packages/bridg
 import { filterCollectionSnapshot, projectCollectionFilter } from '../../../../packages/bridge-core/src/rust-core/collection-query.js'
 import { OFFLINE_PROTOCOL_FILTERS } from './rust-offline-candidate-protocol.js'
 
-const external = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const external = fixtureTemporaryRoot()
 const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value)
 const commit = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value)
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')

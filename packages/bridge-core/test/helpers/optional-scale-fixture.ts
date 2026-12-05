@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, stat } from 'node:fs/promises';
@@ -70,7 +71,7 @@ export async function createScaleOwner(t: test.TestContext, amount: number, opti
   directory?: string; trustedLarge?: boolean; killDispatch?: boolean;
   onCostObservation?: (value: RustReadonlyCostObservation) => void;
 } = {}) {
-  const external = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  const external = fixtureTemporaryRoot();
   assert.ok(os.tmpdir() === external || os.tmpdir().startsWith(external + path.sep));
   assert.notEqual((await stat('/Volumes/LifeWeave')).dev, (await stat('/')).dev);
   const directory = options.directory ?? await mkdtemp(path.join(os.tmpdir(), 'rust015-scale-'));

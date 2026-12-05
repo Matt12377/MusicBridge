@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -44,7 +45,7 @@ async function request<T>(command: string, body: unknown, action: () => T | Prom
 async function fixture(t: TestContext, options: { tracks?: number; embedded?: boolean; trackNamed?: boolean } = {}) {
   installNativeScanObserver626(t)
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('扫描证据测试必须采用外置任务临时目录。')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('扫描证据测试必须采用外置任务临时目录。')
   const directory = await mkdtemp(path.join(temporary, 'mbf-scan-evidence-')), media = path.join(directory, '自有合成来源')
   await mkdir(media, { mode: 0o700 })
   const repository = createCollectionRepository({ filePath: path.join(directory, 'work.sqlite') })

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { EventEmitter, once } from 'node:events';
@@ -17,7 +18,7 @@ import * as trace from '../../src/mobile/range-window-observer.js';
 /** 原Client/Worker端函数＋真实MessageChannel/合成自有FD；不冒称数据库、独立Worker或手机实播。 */
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/'));
   const directory = await mkdtemp(path.join(temporary, 'owner-range-'));
   const filename = path.join(directory, 'synthetic.wav');
   const bytes = Buffer.from(Array.from({ length: 4 * 65536 }, (_, index) => index % 251));

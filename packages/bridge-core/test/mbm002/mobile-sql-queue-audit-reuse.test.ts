@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -16,7 +17,7 @@ const query = { kind: 'groups' as const, offset: 0, limit: 25, query: '', rootId
   albumKey: null, trackId: null, editionId: null, groupHash: null };
 
 async function fixture(t: test.TestContext, relatives?: readonly string[]) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mobile-queue-audit-'));
   const databaseFile = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: databaseFile });

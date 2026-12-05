@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import fs from 'node:fs';
@@ -292,8 +293,8 @@ test('能力诊断：真实HTTPS仅普通capabilities激活，原安全回执non
   let directory = '', server: ReturnType<typeof createMobileHttpsServer> | undefined;
   t.after(() => allCleanup([() => server?.close(), () => { write.mock.restore(); syncBuiltinESMExports(); },
     async () => { if (directory) await rm(directory, { recursive: true, force: true }); }]));
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir());
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成TLS材料必须使用外置目录。');
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir());
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成TLS材料必须使用外置目录。');
   directory = await mkdtemp(path.join(parent, 'mobile-capability-diagnostics-'));
   const key = randomBytes(32);
   const identity = await loadOrCreateMobileIdentity({ directory: path.join(directory, 'identity'), hosts: ['127.0.0.1'], secretProtector: {
@@ -392,8 +393,8 @@ test('能力诊断：真实HTTPS仅普通capabilities激活，原安全回执non
 
 test('能力诊断：原私有导出保留合法帧及旧证据，毒字段与getter整件拒绝且零新文件', { concurrency: false }, async t => {
   const f = await backendFixture(t), output = trace(), context = createMobileCapabilityContext(randomUUID(), 'main', 'http', null, undefined, output.write);
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir());
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成导出必须使用外置临时目录。');
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir());
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成导出必须使用外置临时目录。');
   const directory = await mkdtemp(path.join(parent, 'mobile-capability-export-'));
   t.after(() => allCleanup([() => closeMobileCapabilityContext(context), () => rm(directory, { recursive: true, force: true })]));
   const reply = await withMobileCapabilityContext(context, () => f.service.backend.dispatch(input(f.pair.accessToken)));

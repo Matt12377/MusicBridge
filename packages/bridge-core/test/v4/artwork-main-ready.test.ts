@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -46,7 +47,7 @@ function clock(t: TestContext) {
 async function fixture(t: TestContext, albums = 1, holdAcquire = false) {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'artwork-main-ready-')), media = path.join(directory, '自有合成空目录')
   await mkdir(media)
   const heldPath = path.join(directory, '反向回调自有文件.bin')

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -247,7 +248,7 @@ function electronTree(manifest: ElectronManifest): void {
   assert.equal(manifest.implicitDownload, false); assert.equal(manifest.installerExecuted, false)
   assert.ok(path.isAbsolute(manifest.root))
   const root = realpathSync(manifest.root)
-  assert.ok(root.startsWith('/Volumes/LifeWeave/'), 'Electron必须在已核实外置卷。')
+  assert.ok(isFixturePath(root, '/Volumes/LifeWeave/'), 'Electron必须在已核实外置卷。')
   assert.equal(manifest.entries.length, 275, '完整 Electron 文件/链接数量错误。'); assert.equal(manifest.fileCount, 275)
   assert.equal(new Set(manifest.entries.map(entry => entry.path)).size, manifest.entries.length)
   function collect(treeRoot: string): ElectronEntry[] {
@@ -270,7 +271,7 @@ function electronTree(manifest: ElectronManifest): void {
   }
   const order = (entries: ElectronEntry[]) => [...entries].sort((a, b) => a.path.localeCompare(b.path, 'en'))
   assert.deepEqual(order(manifest.entries), order(collect(root)), '完整 Electron 文件/链接身份漂移。')
-  assert.ok(realpathSync(manifest.sourceRoot).startsWith('/Volumes/LifeWeave/'), 'Electron复制源必须在外置卷。')
+  assert.ok(isFixturePath(realpathSync(manifest.sourceRoot), '/Volumes/LifeWeave/'), 'Electron复制源必须在外置卷。')
   assert.deepEqual(order(manifest.entries), order(collect(realpathSync(manifest.sourceRoot))), 'Electron复制源身份漂移。')
   within(root, manifest.executable.path, 'Electron executable')
   assert.equal(manifest.executable.sha256, electronPin, 'Electron固定pin错误。')
@@ -286,7 +287,7 @@ export function verifyHumanSessionIdentity(options: { driverManifestPath: string
   if (options.driverManifestSha256 !== undefined) assert.equal(sha256, options.driverManifestSha256, 'driver manifest身份漂移。')
   const driver = JSON.parse(readFileSync(manifestPath, 'utf8')) as DriverManifest
   assert.equal(driver.schemaVersion, 1); assert.equal(driver.task, 'RUST-010'); assert.equal(driver.baseSha, baseSha)
-  assert.ok(path.isAbsolute(driver.sourceRoot) && realpathSync(driver.sourceRoot).startsWith('/Volumes/LifeWeave/'), '源码根不在外置卷。')
+  assert.ok(path.isAbsolute(driver.sourceRoot) && isFixturePath(realpathSync(driver.sourceRoot), '/Volumes/LifeWeave/'), '源码根不在外置卷。')
   assert.equal(realpathSync(driver.sourceRoot), realpathSync(repository), 'manifest不是当前driver源码树。')
   assert.equal((JSON.parse(readFileSync(path.join(driver.sourceRoot, 'package.json'), 'utf8')) as { packageManager?: string }).packageManager, 'pnpm@10.17.1', '固定pnpm声明不符。')
   files(driver.sourceRoot, driver.sources, '新driver源码')

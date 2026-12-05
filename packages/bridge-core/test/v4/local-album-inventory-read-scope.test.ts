@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { Buffer } from 'node:buffer'
@@ -35,7 +36,7 @@ function record(): LocalAlbumDisplayCacheRecord {
 }
 async function directory(t: TestContext): Promise<string> {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp'))
   const result = await fsp.mkdtemp(path.join(temporary, 'inventory-read-scope-'))
   t.after(() => fsp.rm(result, { recursive: true, force: true }))
   return result

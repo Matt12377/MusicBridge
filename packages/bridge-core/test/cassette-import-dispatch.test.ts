@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -5,7 +6,7 @@ import { createCollectionRepository } from '../src/collection/repository.js';
 import { dispatchDatasetCommand, type DatasetDispatchTarget } from '../src/collection/dataset-dispatch.js';
 
 test('档案预览与确认均拒绝预览后切换资料库，不读旧档案或写新库', async t => {
-  const repository = createCollectionRepository({ filePath: ':memory:', stagingRoot: '/Volumes/LifeWeave/Developer/CommandLine/tmp' });
+  const repository = createCollectionRepository({ filePath: ':memory:', stagingRoot: fixtureTemporaryRoot() });
   t.after(() => repository.close());
   const expectedDatasetId = randomUUID(), currentDatasetId = randomUUID();
   const runtime = { collection: repository, commandOutbox: { context: () => ({ datasetId: currentDatasetId }) } } as DatasetDispatchTarget;

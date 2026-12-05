@@ -466,11 +466,13 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
   assert.equal(jpeg.subarray(0, 3).toString('hex'), 'ffd8ff');
   assert.equal(webp.subarray(0, 4).toString('ascii'), 'RIFF'); assert.equal(webp.subarray(8, 12).toString('ascii'), 'WEBP');
 
-  type Picture = Readonly<{ mime: string; data: Buffer; description?: string }>;
+  type Picture = Readonly<{ mime: string; data: Buffer; description?: string; utf16?: boolean }>;
   const wave = (pictures: readonly Picture[]): Buffer => {
     const apic = pictures.map((picture, index) => {
-      const payload = Buffer.concat([Buffer.from([3]), Buffer.from(picture.mime, 'ascii'), Buffer.from([0, 3]),
-        Buffer.from(picture.description ?? `合成可选封面 ${index}`, 'utf8'), Buffer.from([0]), picture.data]);
+      const text = picture.description ?? `合成可选封面 ${index}`;
+      const description = picture.utf16 ? Buffer.from('\uFEFF' + text, 'utf16le') : Buffer.from(text, 'utf8');
+      const payload = Buffer.concat([Buffer.from([picture.utf16 ? 1 : 3]), Buffer.from(picture.mime, 'ascii'), Buffer.from([0, 3]),
+        description, Buffer.alloc(picture.utf16 ? 2 : 1), picture.data]);
       return Buffer.concat([Buffer.from('APIC', 'ascii'), syncsafe(payload.length), Buffer.alloc(2), payload]);
     });
     // 空 LIST 之后的 APIC 不得吞掉后续 ID3 title/artist 或 INFO album；原 PCM 音频块保持不变。
@@ -478,11 +480,14 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
     const tag = Buffer.concat([Buffer.from('ID3', 'ascii'), Buffer.from([4, 0, 0]), syncsafe(body.length), body]);
     return riff([format(false), chunk('data', pcm), chunk('LIST', Buffer.alloc(0)), chunk('ID3 ', tag), info({ IPRD: expectedTags.album })]);
   };
-  const coverLimit = 4 * 1024 * 1024;
-  const budgetFailures = {
-    'unknown-cover-size.wav': wave([{ mime: 'image/png', data: Buffer.alloc(coverLimit + 1, 0x41) }]),
+  const coverLimit = DEFAULT_METADATA_READ_BUDGET.coverBytes;
+  const optionalCovers = {
+    'unknown-cover-size.wav': wave([{ mime: 'image/png', data: Buffer.alloc(coverLimit + 1, 0x41) },
+      { mime: 'image/png', data: png, description: 'a'.repeat(3800), utf16: true }]),
     'unknown-cover-total.wav': wave([0x42, 0x43].map(byte => ({ mime: 'image/png', data: Buffer.alloc(coverLimit / 2 + 1, byte) }))),
     'unknown-cover-count.wav': wave(Array.from({ length: 9 }, (_, index) => ({ mime: 'image/png', data: Buffer.from(`未知图片 ${index}`, 'utf8') }))),
+  };
+  const invalidDescription = {
     'unknown-cover-text.wav': wave([{ mime: 'image/png', data: unknown, description: 'x'.repeat(4097) }]),
   };
   const f = await fixture(t, {
@@ -490,7 +495,7 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
     'mixed-cover.wav': wave([{ mime: 'image/jpeg', data: png }, { mime: 'image/png', data: webp },
       { mime: 'image/png', data: jpeg }, { mime: 'image/jpeg', data: unknown }]),
     'eight-unknown-covers.wav': wave(Array.from({ length: 8 }, (_, index) => ({ mime: 'image/png', data: Buffer.from(`未知图片 ${index}`, 'utf8') }))),
-    ...budgetFailures, 'valid-after-covers.wav': wave([{ mime: 'image/png', data: png }, { mime: 'image/jpeg', data: jpeg }]),
+    ...optionalCovers, ...invalidDescription, 'valid-after-covers.wav': wave([{ mime: 'image/png', data: png }, { mime: 'image/jpeg', data: jpeg }]),
   });
   const actual = openedReader(f), beforeClaims = f.m.locks.physicalResourceLocks.combinedSnapshot();
   const audio = { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz: sampleRate, channels,
@@ -507,11 +512,18 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
   assert.equal(mixed.parserVersion, NEW_PARSER);
   const eight = success(await actual.read('eight-unknown-covers.wav'));
   assert.deepEqual(eight.fields, expectedFields); assert.deepEqual(eight.technical, audio);
-  assert.deepEqual(eight.coverEvidence, [], '8张未知图片仍可省略证据，第9张必须触发原数量预算');
-  for (const relative of Object.keys(budgetFailures)) {
-    const result = await actual.read(relative); assert.equal(result.status, 'failure');
-    if (result.status === 'failure') assert.equal(result.code, 'BUDGET_EXCEEDED', '省略未支持图片不能省略其原大小、总量、数量或文本预算');
+  assert.deepEqual(eight.coverEvidence, [], '8张未知图片仍可省略证据，第9张仍受数量预算约束');
+  for (const relative of Object.keys(optionalCovers)) {
+    const read = await actual.read(relative);
+    assert.equal(read.status, 'ok', relative);
+    const result = success(read);
+    assert.deepEqual(result.fields, expectedFields); assert.deepEqual(result.technical, audio);
+    assert.deepEqual(result.coverEvidence, relative === 'unknown-cover-size.wav' ? evidence.slice(0, 1) : []);
+    assert.ok(result.readEvidence.bytesRead < 1024 * 1024, '跳过可选大图时不应读取其整段数据');
   }
+  const description = await actual.read('unknown-cover-text.wav');
+  assert.equal(description.status, 'failure');
+  if (description.status === 'failure') assert.equal(description.code, 'BUDGET_EXCEEDED');
   const after = success(await actual.read('valid-after-covers.wav'));
   assert.deepEqual(after.fields, expectedFields); assert.deepEqual(after.technical, audio); assert.deepEqual(after.coverEvidence, evidence);
   assert.equal(after.parserVersion, NEW_PARSER);

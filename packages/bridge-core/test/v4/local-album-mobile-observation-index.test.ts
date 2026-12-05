@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {createHash} from 'node:crypto'
@@ -128,7 +129,7 @@ test('32MiB共享结构超限即全局fallback，不因118k真实首观察提高
 })
 
 test('Source关闭临时只读冷核不能发布跨事务作者',t=>{
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory=mkdtempSync(path.join(process.env.TMPDIR!,'observation-closing-')),file=path.join(directory,'synthetic.sqlite')
   const f=largeMobileFixture({databasePath:file,groups:1,members:1,singles:0,observations:true,auditedHistory:true});t.after(()=>{f.close();rmSync(directory,{recursive:true,force:true})});f.verifyHistory()
   const access={read<T>(read:(db:DatabaseSync)=>T){return read(f.db)},sources:{root(){return {authorized:true} as never}},conflict(message:string):never{throw new Error(message)}}
@@ -166,7 +167,7 @@ test('启动COMMIT恰一次衔接；rollback/提交失败/恢复写及旁注失�
 })
 
 test('启动作者在外部连接写或新schema后失活，原SQL继续读取新鲜事实',t=>{
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory=mkdtempSync(path.join(process.env.TMPDIR!,'observation-external-')),file=path.join(directory,'synthetic.sqlite')
   const f=largeMobileFixture({databasePath:file,groups:1,members:1,singles:0,observations:true,auditedHistory:true});t.after(()=>{f.close();rmSync(directory,{recursive:true,force:true})})
   f.db.exec('BEGIN');f.verifyHistory();catalog.commitLocalCatalogStartupAudit(f.db);const old=indexedSource(f)
@@ -177,7 +178,7 @@ test('启动作者在外部连接写或新schema后失活，原SQL继续读取�
 })
 
 test('原repository测试钩子冷开不迁移作者；无钩子正常冷开可以激活',t=>{
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory=mkdtempSync(path.join(process.env.TMPDIR!,'observation-startup-')),file=path.join(directory,'synthetic.sqlite');t.after(()=>rmSync(directory,{recursive:true,force:true}))
   const first=createCollectionRepository({filePath:file});try{assert.ok(first.localCatalog.privateRead(db=>observationSource(db)))}finally{first.close()}
   let hooks=0;const hooked=createCollectionRepository({filePath:file,requireCurrentSchema:true,beforeCommit(action){assert.equal(action,'recover-recording-attempts');hooks++}})

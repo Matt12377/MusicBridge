@@ -87,7 +87,8 @@ const relative = (v: unknown): v is string => typeof v === 'string' && v.length 
   && !v.startsWith('/') && v.split('/').every(p => p !== '' && p !== '.' && p !== '..');
 const state = (v: unknown): v is LocalOrganizerState => typeof v === 'string' && ['DRAFT', 'BLOCKED', 'CONFIRMED', 'EXECUTING', 'COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED', 'RECOVERY_REQUIRED', 'ROLLED_BACK'].includes(v);
 const issue = (v: unknown): v is string | null => v === null || typeof v === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/u.test(v);
-const metadata = (v: unknown): v is LocalMetadata => organizerRecord(v, [], LOCAL_ORGANIZER_FIELDS) && isLocalMetadata(v);
+// 快照保留本地目录的完整合法多人标签；可编辑 patch 仍限于 LOCAL_ORGANIZER_FIELDS。
+const metadata = (v: unknown): v is LocalMetadata => organizerRecord(v, [], [...LOCAL_ORGANIZER_FIELDS, 'albumArtist', 'artists', 'albumArtists']) && isLocalMetadata(v);
 const overlay = (v: unknown): v is OrganizerOverlay => organizerRecord(v, ['fields', 'annotations']) && metadata(v.fields) && isLocalMetadataAnnotations(v.annotations);
 const change = (v: unknown): v is OrganizerFieldChange => organizerRecord(v, ['action']) && v.action === 'clear'
   || organizerRecord(v, ['action', 'value']) && v.action === 'set' && isLocalCatalogText(v.value, true);

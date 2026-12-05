@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { request as httpsRequest } from 'node:https';
@@ -96,7 +97,7 @@ test('connection identify probes share a bounded global rate budget across both 
 });
 
 test('connection extension is wired to real pinned TLS, rejects alternate request targets, and never enters legacy dispatch', async t => {
-  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const parent = process.platform === 'darwin' ? fixtureTemporaryRoot() : path.resolve(os.tmpdir());
   const directory = await mkdtemp(path.join(parent, 'mousa-connection-https-')), key = randomBytes(32);
   const identity = await loadOrCreateMobileIdentity({ directory: path.join(directory, 'identity'), hosts: ['127.0.0.1'], secretProtector: {
     encryptString(value) {

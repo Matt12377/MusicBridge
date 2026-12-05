@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Buffer } from 'node:buffer'
@@ -28,7 +29,7 @@ function record(mark: number, side: 16 | 32 = 16, padding = 0): LocalAlbumDispla
   } }
 }
 function fixture(t: test.TestContext) {
-  const temporary = process.env.TMPDIR, allowed = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+  const temporary = process.env.TMPDIR, allowed = fixtureTemporaryRoot()
   assert.ok(temporary && path.isAbsolute(temporary) && (path.resolve(temporary) === allowed || path.resolve(temporary).startsWith(allowed + '/')), '合成缓存测试仅允许外置任务TMPDIR')
   const directory = mkdtempSync(path.join(temporary, 'mbf-display-cache-')), file = path.join(directory, 'cache.sqlite'), primary = path.join(directory, 'primary.sqlite')
   const closers: Array<() => void> = []

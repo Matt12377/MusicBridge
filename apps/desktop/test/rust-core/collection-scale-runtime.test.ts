@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { validateCollectionScaleRunOptions, parseCollectionScaleEvent, collectionScalePriorClosed } from '../../scripts/collection-scale-runtime.mjs'
@@ -29,10 +30,11 @@ test('未知事件、错actor和嵌套访问器不能借外层JSON字段准入',
 
 // 执行原Main早期配置/路径初始化，模拟真实runner给予的TMPDIR；不启动Electron。
 test('默认startup与六诊断profile须由原Main guard在同一os.tmpdir内准入', async()=>{
- const {mkdtempSync,mkdirSync,realpathSync}=await import('node:fs'),path=await import('node:path'),os=await import('node:os')
+ const {mkdtempSync,realpathSync}=await import('node:fs'),path=await import('node:path'),os=await import('node:os')
  const {readStartupTestConfiguration,initializeStartupTestPaths}=await import('../../src/main/startup-test-config.js')
  const {COLLECTION_SCALE_PROFILE_PREFIXES}=await import('../../scripts/collection-scale-runtime.mjs')
- const directory='/Volumes/LifeWeave/Developer/CommandLine/tmp/mb-rust-core-015-i0qxwbi7/author-c';mkdirSync(directory,{recursive:true,mode:0o700});const temp=mkdtempSync(path.join(directory,'startup-guard-')),previous=process.env.TMPDIR
+ const directory=mkdtempSync(path.join(fixtureTemporaryRoot(),'mb-scale-path-test-'))
+ const temp=mkdtempSync(path.join(directory,'startup-guard-')),previous=process.env.TMPDIR
  try { process.env.TMPDIR=temp;assert.equal(realpathSync(os.tmpdir()),realpathSync(temp))
   for(const [kind,prefix] of Object.entries(COLLECTION_SCALE_PROFILE_PREFIXES)){
    const profile=mkdtempSync(path.join(temp,prefix)),defaultRun=kind==='default-node'

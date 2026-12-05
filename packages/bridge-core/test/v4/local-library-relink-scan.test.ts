@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -20,7 +21,7 @@ after(closeRustMediaWorkerPool);
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   assert.ok((await lstat(temporary)).isDirectory());
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-relink-scan-'));
   const media = path.join(directory, 'media'), targetDirectory = path.join(directory, 'new-mount');

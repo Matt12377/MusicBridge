@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -22,7 +23,7 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-source-budget-')), media = path.join(directory, 'media');
   const relative = '合成专辑/同名内层/song.wav', coverRelative = '合成专辑/同名内层/cover.png';
   await mkdir(path.dirname(path.join(media, relative)), { recursive: true });

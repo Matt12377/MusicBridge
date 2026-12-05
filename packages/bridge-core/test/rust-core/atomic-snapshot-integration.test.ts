@@ -121,7 +121,12 @@ test('实际冷启动复用合法v7持久工作库身份，Node导出与Rust读�
   // 只在新合成库已关闭后装入合法历史身份，验证既有存储bind复用规则。
   const datasetId = '22222222-2222-7222-8222-222222222222';
   const db = new DatabaseSync(path.join(first.directory, 'backup-maintenance.v1.sqlite'));
-  try { db.prepare("UPDATE dataset_identities SET dataset_id=? WHERE slot='default'").run(datasetId); }
+  try {
+    db.exec('BEGIN');
+    db.prepare("UPDATE dataset_identities SET dataset_id=? WHERE slot='default'").run(datasetId);
+    db.prepare("UPDATE dataset_volume_identities SET dataset_id=? WHERE slot='default'").run(datasetId);
+    db.exec('COMMIT');
+  }
   finally { db.close(); }
   const f = await fixture(t, first.directory); assert.equal(f.identity.datasetId, datasetId); await f.owner.commitBoot();
   const rust = await createRustReadonlyDatasetEndpointFromOwner({ binary, owner: f.owner }); t.after(() => rust.close());

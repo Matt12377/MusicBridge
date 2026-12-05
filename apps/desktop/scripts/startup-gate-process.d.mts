@@ -9,6 +9,8 @@ export interface StartupProcessOptions {
   killGraceMs?: number
   closeTimeoutMs?: number
   outputLimitBytes?: number
+  /** 失败时只提供固定枚举组成的启动阶段，不公开子进程原文。 */
+  onFailureEvidence?: (evidence: { lastStage: string; firstError: string; gateError: string; marker: string; shutdown: string }) => void
   /** 仅受控合成双崩溃探针，原文保存于私有目录，不进入返回摘要。 */
   rawCaptureDirectory?: string
 }

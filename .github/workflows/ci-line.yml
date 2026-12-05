@@ -1,0 +1,23 @@
+name: 识别待验证版本
+on:
+  workflow_call:
+    outputs:
+      line:
+        description: 当前主干或历史专题
+        value: ${{ jobs.classify.outputs.line }}
+permissions:
+  contents: read
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    outputs:
+      line: ${{ steps.release.outputs.line }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: release
+        run: node scripts/ci/release-line.mjs
+      - name: 核对主干与历史专题分流
+        if: steps.release.outputs.line == 'current'
+        run: node --test scripts/ci/test/release-line.test.mjs

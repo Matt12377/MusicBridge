@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
@@ -326,7 +327,7 @@ import {createLocalSourceWritesService} from '../../src/collection/local-source-
 
 /** 470只使用原SourceWrites工厂/SQLite与自有FLAC；初始Scan是受控事实，不冒充Scanner/Main/Native资格。 */
 async function sourceWritesFixture470(t:import('node:test').TestContext){
-  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  const temporary=process.env.TMPDIR;assert.ok(temporary);assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory=await mkdtemp(path.join(temporary,'source-library470-')),file=path.join(directory,'catalog.sqlite'),datasetId=randomUUID();
   const manifestBytes=await readFile(new URL('../fixtures/mbrs012-source/manifest.json',import.meta.url));assert.equal(digest(manifestBytes),'5a3621481eb22801c020589b393c3a1ffa32e3d132766ea6e8db6e33fa47714b');
   const manifest=JSON.parse(manifestBytes.toString('utf8')) as {synthetic:boolean;allContentOwned:boolean;realLibraryUsed:boolean;files:{file:string;bytes:number;sha256:string}[]};

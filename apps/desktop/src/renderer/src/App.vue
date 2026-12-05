@@ -911,9 +911,6 @@ function openAlbumWorkbench(request: LocalAlbumWorkbenchRequest): void {
   }
   coverDropPageEntry.request(intent)
 }
-watch(() => currentView.value === 'local-library',active => {
-  if (!active && inlineRepair.value) { inlineRepair.value = null; repairTrigger = null }
-})
 watch(() => workbench.isOpen.value, (open, previous) => {
   if (!open && previous && inlineRepair.value) {
     inlineRepair.value = null
@@ -1288,6 +1285,13 @@ const {
   openTapeCollection, clearSearch, updateSearchQuery, returnFromRoonDetail,
   returnToSearch, selectAggregatedRoonItem: selectAggregatedRoonItemInJourney,
 } = journey
+
+watch(() => currentView.value === 'local-library', active => {
+  if (!active && inlineRepair.value) {
+    inlineRepair.value = null
+    repairTrigger = null
+  }
+})
 
 const preparationViewTitle = computed(() => ({
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',

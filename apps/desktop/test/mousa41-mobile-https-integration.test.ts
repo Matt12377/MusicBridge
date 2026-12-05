@@ -1,8 +1,9 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, before, type TestContext } from 'node:test';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request as httpsRequest } from 'node:https';
 import type { IncomingHttpHeaders } from 'node:http';
 import path from 'node:path';
@@ -26,9 +27,7 @@ const ARTIST = `local-artist:${'a'.repeat(64)}`;
 let directory = '', identity: MobileTlsIdentity;
 const protectorKey = randomBytes(32);
 before(async () => {
-  const [volume, root] = await Promise.all([stat('/Volumes/LifeWeave'), stat('/')]);
-  assert.ok(volume.isDirectory() && volume.dev !== root.dev, 'TLS 合成材料必须位于已挂载的外置卷。');
-  const temporaryRoot = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  const temporaryRoot = fixtureTemporaryRoot();
   await access(temporaryRoot, constants.W_OK);
   directory = await mkdtemp(path.join(temporaryRoot, 'mousa41-https-'));
   identity = await loadOrCreateMobileIdentity({ directory: path.join(directory, 'identity'), hosts: ['127.0.0.1'], secretProtector: {

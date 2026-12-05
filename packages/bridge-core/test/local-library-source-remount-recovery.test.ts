@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -20,7 +21,7 @@ const evidence = (mountSourceSha256 = share): SourceSmbMountEvidence => ({ versi
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'library-source-remount-')), filePath = path.join(directory, 'collection.sqlite');
   let db: DatabaseSync | undefined, beforeRemountCommit: (() => void) | undefined;
   const repository = createCollectionRepository({ filePath, beforeCommit(action) {

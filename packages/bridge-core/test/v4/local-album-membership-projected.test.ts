@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { Buffer } from 'node:buffer'
@@ -43,7 +44,7 @@ function record(): LocalAlbumDisplayCacheRecord {
 }
 async function fixture(t: TestContext, role?: dto.LocalLibraryRole) {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp'))
   const directory = await fsp.mkdtemp(path.join(temporary, 'album-membership-projected-')), filePath = path.join(directory, 'collection.sqlite')
   const repository = createCollectionRepository({ filePath }), datasetId = randomUUID(), revocation = createDatasetOwnerReadRevocation()
   const views: dto.LocalRootView[] = [], organizations: LocalAlbumLibraryOrganization[] = [], jobs = new Map<number, dto.ScanJobRecord>()

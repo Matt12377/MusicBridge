@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -12,7 +13,7 @@ async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
   assert.equal(await realpath(temporary), temporary);
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'library-startup-audit-service-'));
   const filePath = path.join(directory, 'collection.sqlite');
   const repository = createCollectionRepository({ filePath });

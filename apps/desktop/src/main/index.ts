@@ -291,6 +291,7 @@ const isCoreCrashGate = startupTestConfiguration.coreCrashGate
 const isCredentialVaultGate = startupTestConfiguration.credentialVaultGate
 const isCoreRestartCredentialRecoveryGate =
   startupTestConfiguration.coreRestartCredentialRecoveryGate
+let startupGatePhase: 'application' | 'dataset' | 'core' | 'workbench' | 'credentials' | 'mobile' | 'handlers' | 'window' = 'application'
 const electronColdStartStage: ElectronColdStartStage | undefined =
   startupTestConfiguration.electronColdStartStage
 const isElectronColdStartGate = electronColdStartStage !== undefined
@@ -2516,12 +2517,21 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       collectionReadonlyProbe?.observeWindow(window)
       collectionScaleProbe?.observeWindow(window)
       if (isStartupTest && !isCoreCrashGate && !quitAfterCoreShutdown && !window.isDestroyed() && supervisor.status === 'ready') {
+        // 和首页一样先读连接状态，等此窗口的 preload 收到启动回执，再检查三个后台接口。
         void window.webContents
           .executeJavaScript(
-            'Promise.all([window.musicBridge.pingCore(), window.musicBridge.getCoreHealth(), window.musicBridge.getCoreState()])',
+            `window.musicBridge.getRemoteCoreState().then(() => Promise.all(['pingCore','getCoreHealth','getCoreState'].map(async method => {
+              try { return { value: await window.musicBridge[method]() } }
+              catch (error) {
+                const message = typeof error?.message === 'string' ? error.message : ''
+                const code = message.match(/\\[(NOT_READY|TIMEOUT|INTERNAL_ERROR|INVALID_IPC_RESPONSE)\\]/)?.[1]
+                return { failure: code || 'REJECTED' }
+              }
+            })))`,
           )
           .then((result: unknown) => {
-            const [ping, health, state] = Array.isArray(result) ? result : []
+            const replies: Array<{ value?: unknown; failure?: unknown }> = Array.isArray(result) ? result : []
+            const [ping, health, state] = replies.map(reply => reply?.value)
             const healthValid = validateIpcEvent({
               version: IPC_VERSION,
               event: 'core.health',
@@ -2539,6 +2549,12 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
               ping.pong === true &&
               healthValid &&
               stateValid
+            if (!passed) {
+              const index = !ping || typeof ping !== 'object' || !('pong' in ping) || ping.pong !== true ? 0 : !healthValid ? 1 : 2
+              const failure = replies[index]?.failure
+              const reason = typeof failure === 'string' && ['NOT_READY','TIMEOUT','INTERNAL_ERROR','INVALID_IPC_RESPONSE','REJECTED'].includes(failure) ? failure : 'INVALID_RESULT'
+              logLibraryOperation('library', 'startup.gate.renderer', 'error', { code: ['PING','HEALTH','STATE'][index] + '_' + reason })
+            }
             writeDiagnosticStdout(`${passed ? 'DESKTOP_STARTUP_READY' : 'DESKTOP_STARTUP_FAIL'}\n`)
             if (passed) {
               setTimeout(() => app.quit(), 25)
@@ -2547,6 +2563,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
             }
           })
           .catch(() => {
+            logLibraryOperation('library', 'startup.gate.renderer', 'error', { code: 'SCRIPT_REJECTED' })
             writeDiagnosticStdout('DESKTOP_STARTUP_FAIL\n')
             app.exit(1)
           })
@@ -2575,9 +2592,9 @@ function buildCoreEnvironment(localCorePorts?: LocalCorePorts, mode = coreMode):
     ...(coreDataDirectory !== undefined ? { dataDirectory: coreDataDirectory } : {}),
     ...(remoteStreamPort !== undefined ? { remoteStreamPort } : {}),
   })
-  // arm 只由 Main 的真实双崩溃分支派生，原 Core allowlist 不继承父环境标志。
+  // 两个合成故障场景都在首轮真正就绪后触发；不接受父环境自行指定触发方式。
   if (
-    isCoreCrashGate
+    (isCoreCrashGate || isCoreRestartCredentialRecoveryGate)
     && environment.NODE_ENV === 'test'
     && environment.MUSIC_BRIDGE_CORE_TEST_MODE === '1'
     && environment.MUSIC_BRIDGE_CORE_CRASH_PROBE === '1'
@@ -2662,6 +2679,7 @@ function createCoreSupervisor(
     onEvent?: (event: TypedIpcEvent) => void
     onLifecycle?: (event: CoreSupervisorLifecycle) => void
     onCrashGateArm?: (arm: () => boolean) => void
+    repeatCrashOnRestart?: boolean
   } = {},
 ): CoreSupervisor {
   coreDataDirectory = dataDirectory
@@ -2780,7 +2798,7 @@ function createCoreSupervisor(
       // 该 ready 已经过 Main onReady 和 compact seed；初轮等真正进入 Gate 才 arm。
       if (event.event === 'ready') {
         readyCrashChild = currentCollectionChild
-        if (crashGateEntered) armCurrentCrashChild()
+        if (crashGateEntered && options.repeatCrashOnRestart) armCurrentCrashChild()
       } else if (event.event === 'exit' || event.event === 'failed' || event.event === 'stopped') {
         readyCrashChild = undefined
         currentCollectionChild = undefined
@@ -2853,8 +2871,9 @@ async function waitForCoreRestartCredentialRecovery(
   supervisor: CoreSupervisor,
   credentialVault: CredentialVault,
 ): Promise<boolean> {
-  const deadline = Date.now() + 5_000
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 20_000
+  while (performance.now() < deadline) {
+    if (supervisor.status === 'failed' || supervisor.status === 'stopped' || supervisor.restarts > 1) return false
     if (supervisor.restarts === 1 && supervisor.status === 'ready') {
       try {
         if (await waitForProviderConfigured(supervisor, credentialVault)) return true
@@ -2898,6 +2917,7 @@ async function bootstrap(): Promise<void> {
     ;(globalThis as typeof globalThis & { __musicBridgeUiE2eNetworkEvidence?: UiE2eNetworkEvidence }).__musicBridgeUiE2eNetworkEvidence = evidence
   }
 
+  if (isStartupTest) startupGatePhase = 'dataset'
   const prepared = await prepareCoreDataDirectory()
   lifecycleProbe.mark('data-prepared')
   if (isCredentialVaultGate && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
@@ -2920,7 +2940,10 @@ async function bootstrap(): Promise<void> {
   let armInitialCrashGate: (() => boolean) | undefined
   const crashGateLifecycle: Array<{ event: 'spawn' | 'ready' | 'exit'; code?: number }> = []
   supervisor = createCoreSupervisor(prepared.dataDirectory, {
-    ...(isCoreCrashGate ? { onCrashGateArm: (arm: () => boolean) => { armInitialCrashGate = arm } } : {}),
+    ...(isCoreCrashGate || isCoreRestartCredentialRecoveryGate ? {
+      onCrashGateArm: (arm: () => boolean) => { armInitialCrashGate = arm },
+      repeatCrashOnRestart: isCoreCrashGate,
+    } : {}),
     onReady: async client => {
       lifecycleProbe.mark('core-ready-received')
       await startRecordingPrintWorker(client)
@@ -2946,7 +2969,7 @@ async function bootstrap(): Promise<void> {
       if (event.event === 'spawn') lifecycleProbe.mark('core-spawn')
       else if (event.event === 'ready') lifecycleProbe.mark('supervisor-ready')
       else if (event.event === 'exit') lifecycleProbe.mark('core-exit', event.code)
-      if (isCoreCrashGate && (event.event === 'spawn' || event.event === 'ready' || event.event === 'exit') && crashGateLifecycle.length < 7) {
+      if ((isCoreCrashGate || isCoreRestartCredentialRecoveryGate) && (event.event === 'spawn' || event.event === 'ready' || event.event === 'exit') && crashGateLifecycle.length < 7) {
         crashGateLifecycle.push({ event: event.event, ...(event.event === 'exit' ? { code: event.code } : {}) })
       }
       if (event.event === 'ready') void bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
@@ -3007,6 +3030,7 @@ async function bootstrap(): Promise<void> {
     await prepared.credentialVault.save('v'.repeat(32))
   }
   registerAppShellHandlers()
+  if (isStartupTest) startupGatePhase = 'core'
   // 专用无窗口Gate保持原入口；普通应用先读取同源偏好，再激活唯一首代Core。
   let earlyWindow: BrowserWindow | undefined
   if (!packagedRouteProbe && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
@@ -3022,6 +3046,7 @@ async function bootstrap(): Promise<void> {
     startup.assertCurrent()
   } else await supervisor.start()
   remoteCoreStartup?.assertCurrent()
+  if (isStartupTest) startupGatePhase = 'workbench'
   await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
   remoteCoreStartup?.assertCurrent()
   if (packagedRouteProbe) {
@@ -3043,6 +3068,7 @@ async function bootstrap(): Promise<void> {
       supervisor.request('auth.setCredential', { credential }),
     clearCredential: () => supervisor.request('auth.clearCredential', {}),
   }
+  if (isStartupTest) startupGatePhase = 'credentials'
   if (electronColdStartStage === 'restore') {
     await restoreProviderCredential({ vault: prepared.credentialVault, core: credentialCore })
   } else if (!packagedRendererProbe) {
@@ -3058,10 +3084,10 @@ async function bootstrap(): Promise<void> {
   remoteCoreStartup?.assertCurrent()
   initialProvisioningComplete = true
   if (isCoreRestartCredentialRecoveryGate) {
-    const passed = await waitForCoreRestartCredentialRecovery(
-      supervisor,
-      prepared.credentialVault,
-    )
+    const initialLoginReady = supervisor.restarts === 0 && await waitForProviderConfigured(supervisor, prepared.credentialVault)
+    const passed = initialLoginReady && armInitialCrashGate?.() === true
+      && await waitForCoreRestartCredentialRecovery(supervisor, prepared.credentialVault)
+      && crashGateLifecycle.some(event => event.event === 'exit' && event.code === 71)
     await prepared.credentialVault.delete().catch(() => undefined)
     await supervisor.shutdown()
     writeDiagnosticStdout(
@@ -3086,6 +3112,7 @@ async function bootstrap(): Promise<void> {
     else app.exit(1)
     return
   }
+  if (isStartupTest) startupGatePhase = 'mobile'
   artistCatalogService = createArtistCatalogService({ supervisor,
     directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'artist-catalog') })
   const pairingPrompts = !isStartupTest && !isUiE2e
@@ -3179,7 +3206,14 @@ async function bootstrap(): Promise<void> {
     } })
   if (!isStartupTest && !isUiE2e) await mobileConnectionSettings.restore()
   remoteCoreStartup?.assertCurrent()
+  if (isStartupTest) startupGatePhase = 'handlers'
   registerIpcHandlers(supervisor, prepared.credentialVault)
+  // 合成冷启动会紧接着退出；先等刚登记的工作台资源完成同一轮绑定，再从窗口核验三个真实接口。
+  if (isStartupTest) {
+    startupGatePhase = 'workbench'
+    await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
+    startupGatePhase = 'window'
+  }
   const window = earlyWindow ?? createWindow(supervisor)
   createTray(supervisor)
   if (remoteCoreStartup) {
@@ -3206,6 +3240,9 @@ async function bootstrap(): Promise<void> {
   if (isCoreCrashGate) {
     const armed = armInitialCrashGate?.() === true
     const passed = armed && await waitForCoreCrashFailure(() => ({ status: supervisor.status, restarts: supervisor.restarts, lifecycle: crashGateLifecycle }))
+    if (!passed) logLibraryOperation('library', 'startup.gate.core', 'error', {
+      code: armed ? 'CRASH_' + supervisor.status.toUpperCase() : 'CRASH_NOT_ARMED', count: supervisor.restarts,
+    })
     writeDiagnosticStdout(`${passed ? 'CORE_CRASH_GATE_PASS' : 'CORE_CRASH_GATE_FAIL'}\n`)
     if (passed) app.quit()
     else app.exit(1)
@@ -3227,6 +3264,10 @@ void bootstrap().catch(error => {
   remoteCoreStartup?.fail(error)
   if (quitAfterCoreShutdown) return
   if (cancelled) { app.quit(); return }
+  if (isStartupTest) {
+    const code = error instanceof CoreIpcError ? error.code : 'UNKNOWN'
+    logLibraryOperation('library', 'startup.gate.' + startupGatePhase, 'error', { code })
+  }
   writeDiagnosticStderr('DESKTOP_STARTUP_FAIL\n')
   if (mainWindow && !mainWindow.isDestroyed() && !isStartupTest && !isUiE2e && !isCoreCrashGate && !isCoreRestartCredentialRecoveryGate && !isElectronColdStartGate) {
     mainWindow.webContents.send('core:event', { version: IPC_VERSION, event: 'diagnostic.notice', payload: {

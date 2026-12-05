@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -20,7 +21,7 @@ const item = (id: string): CanonicalReference => ({
 });
 interface FixtureOptions { change?: (files: Map<string, Buffer>) => void; bytes?: Buffer }
 async function fixture(t: test.TestContext, options: FixtureOptions = {}) {
-  const temporaryRoot = path.resolve(os.tmpdir()), externalRoot = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  const temporaryRoot = path.resolve(os.tmpdir()), externalRoot = fixtureTemporaryRoot();
   if (process.platform === 'darwin' && temporaryRoot !== externalRoot && !temporaryRoot.startsWith(`${externalRoot}/`)) throw new Error('磁带档案测试必须使用 LifeWeave 外置 TMPDIR。');
   const directory = await mkdtemp(path.join(temporaryRoot, 'musicbridge-cassette-archive-'));
   t.after(async () => rm(directory, { recursive: true, force: true }));

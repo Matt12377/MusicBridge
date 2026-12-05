@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -164,7 +165,7 @@ test('resource领取时钟失败及入槽异常仅计resourceContextFaults，旧
 });
 
 test('资源槽与首8个Range沿既有Main私有0600导出，两个Range闭集继续拒绝未知字段', async t => {
-  const root = process.env.TMPDIR ?? ''; assert.ok(root.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  const root = process.env.TMPDIR ?? ''; assert.ok(isFixturePath(root, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const directory = await mkdtemp(path.join(root, 'mobile-resource-diagnostics-')); t.after(() => rm(directory, { recursive: true, force: true }));
   const probe = createMobilePreparationProbe({ enabled: true, ...clock }); probe.arm(); const resource = claim(probe), pair = rpc(probe, resource);
   withMobileCapabilityContext(pair.core, () => mobileCapabilityReject('provider.source.prepare.audio-facts.codec', denied())); finish(probe, resource);

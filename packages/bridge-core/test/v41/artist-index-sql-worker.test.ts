@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,7 +24,7 @@ const rejectedSnapshot = (error: unknown) => error instanceof LocalAlbumReadErro
 
 // 真实只读线程与合成扫描/歌词账本；不连接正式库、Provider、App 或设备。
 async function fixture(t: test.TestContext, fault = 'normal') {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'artist-index-worker-')), databaseFile = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: databaseFile });
   repository.localCatalog.roots();

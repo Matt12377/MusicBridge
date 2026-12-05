@@ -25,7 +25,7 @@ impl<R: Read + Seek> Read for WaveTagView<'_, R> {
             if offset >= end { break; }
             let from = begin.max(offset);
             let to = end.min(offset + 4);
-            // Lofty 无条件拒绝 size<4 的 LIST；仅把已核 size==0 的占位标识映射为同长 JUNK。
+            // Lofty 无条件拒绝 size<4 的 LIST；已单独解析的标签与空占位在这里映射为同长 JUNK。
             buffer[(from - begin) as usize..(to - begin) as usize]
                 .copy_from_slice(&b"JUNK"[(from - offset) as usize..(to - offset) as usize]);
         }

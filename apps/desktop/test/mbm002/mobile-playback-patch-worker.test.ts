@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +10,7 @@ import type { PlaybackStorageWithBase,EncodedPlaybackStorage,PlaybackStoragePatc
 import { playbackCopy } from '../../../../packages/bridge-core/src/mobile/playback-state.js';
 
 test('真实Worker小回包：默认512MiB三轮session/UNKNOWN/202/ready与旧整树回包逐字节相同，记录IPC复合耗时',{timeout:120000},async t=>{
-  const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&entry.startsWith('/Volumes/LifeWeave/'));
+  const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&isFixturePath(entry, '/Volumes/LifeWeave/'));
   const port=createMobilePlaybackStateCodec({workerUrl:pathToFileURL(entry)});t.after(()=>port.close());
   let state=capacityHistory({sessions:39,resources:580,receipts:1231}),encoded=await port.encode(state,deltaContext(state)) as PlaybackStorageWithBase<EncodedPlaybackStorage>,serial=0;
   const rows:{round:number;phase:string;fullMs:number;patchMs:number;fullTreeNodes:number;patchTreeNodes:number;format:string}[]=[];

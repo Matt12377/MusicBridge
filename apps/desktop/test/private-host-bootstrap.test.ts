@@ -1,3 +1,4 @@
+import { validatePrivateBootstrap } from '../e2e/private-rust-bootstrap.mjs'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -68,7 +69,7 @@ function wrapper(filename: typeof wrappers[number], observer: unknown, observerP
   const received: Forwarded[] = []
   // 只执行完整真实箭头；绕开Electron启动及末尾dynamic import，闭包仅注入真实箭头使用的转交和观察端口。
   const forward = runInNewContext(`(${arrow})`, {
-    Object, Array,
+    Object, Array, validatePrivateBootstrap,
     channel: { port1: observer, port2: observerPeer },
     post(data: unknown, ports: unknown[]) { received.push({ data, ports }) },
   }, { filename }) as (data: unknown, ports: unknown[]) => void
@@ -92,6 +93,7 @@ async function host(filename: typeof hosts[number]) {
   // 全部模块依赖都是局部对象；实际process、child_process和Worker都不会被赋值、启动或转交。
   const childProcess = { spawn(): never { throw new Error('本用例不得启动真实子进程。') } }
   const requireMock = (name: string): unknown => {
+    if (name === './private-rust-bootstrap.mjs') return { validatePrivateBootstrap }
     if (name === 'node:child_process') return childProcess
     if (name === 'node:crypto') return { randomUUID: () => '00000000-0000-4000-8000-000000000001' }
     if (name === 'node:worker_threads') return { Worker: class { constructor() { throw new Error('本用例不得创建真实Worker。') } } }
@@ -148,6 +150,9 @@ async function assertValidHost(filename: typeof hosts[number], data: BootstrapMe
 
 function invalidMessages(): { name: string; data: unknown }[] {
   return [
+    { name: '不完整的工作台工具清单', data: { ...message(), localWorkbenchNative: { cue: null, tags: null } } },
+    { name: '意外装载工作台工具', data: { ...message(), localWorkbenchNative: { cue: null, tags: { root: '/fixture' }, watch: null } } },
+    { name: '额外工作台字段', data: { ...message(), localWorkbenchNative: { cue: null, tags: null, watch: null, extra: true } } },
     { name: '错误搬迁标记', data: { ...message(), relocationMainPort: 'local-relocation-main-port-v2' } },
     { name: '空搬迁标记', data: { ...message(), relocationMainPort: null } },
     { name: '未知消息字段', data: { ...message(), sourceWritesPort: true } },
@@ -192,7 +197,7 @@ function assertUnobservedPorts(ports: unknown[]): void {
 for (const filename of wrappers) {
   test(`${filename}：当前三生产口及独立观察口原样转交`, () => {
     const observer = port('观察'), production = [port('公共'), port('源写'), port('搬迁')]
-    const fixture = wrapper(filename, observer), data = Object.freeze(message(true, true))
+    const fixture = wrapper(filename, observer), data = Object.freeze({ ...message(true, true), localWorkbenchNative: { cue: null, tags: null, watch: null } })
     fixture.forward(data, production)
     assertExactForward(fixture.received, data, [...production, observer])
     assert.equal(production.length, 3)
@@ -243,7 +248,7 @@ for (const filename of wrappers) {
 
 for (const filename of hosts) {
   test(`${filename}：两次真实parent回调接受当前三生产口且仅剥离尾观察口`, async () => {
-    await assertValidHost(filename, Object.freeze(message(true, true)), [port('公共'), port('源写'), port('搬迁')])
+    await assertValidHost(filename, Object.freeze({ ...message(true, true), localWorkbenchNative: { cue: null, tags: null, watch: null } }), [port('公共'), port('源写'), port('搬迁')])
   })
 
   test(`${filename}：旧Node总二/三口与relocation-only总三口保持合法`, async () => {

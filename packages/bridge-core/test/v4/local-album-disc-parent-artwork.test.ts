@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -54,7 +55,7 @@ async function fixture(t: test.TestContext, options: {
   directories?: readonly string[]; images?: Readonly<Record<string, 'parent' | 'child'>>; embedded?: boolean; role?: 'catalog' | 'artist'; rootLeaf?: string
 } = {}) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('子碟封面Gate必须采用外置临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('子碟封面Gate必须采用外置临时目录')
   const directory = await fs.mkdtemp(path.join(temporary, 'mb-disc-cover-')), media = path.join(directory, options.rootLeaf ?? 'media'), work = path.join(directory, 'collection.sqlite')
   await fs.mkdir(media)
   const parentImage = await fs.readFile(new URL('../fixtures/mbrs012-source/owned-cover-16.jpg', import.meta.url))

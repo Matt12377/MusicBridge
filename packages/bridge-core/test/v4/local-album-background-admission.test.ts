@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { EventEmitter } from 'node:events'
@@ -30,7 +31,7 @@ const request = (album: dto.LocalAlbumSummary): dto.LocalAlbumArtworkRequest => 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'artwork-admission-')), datasetId = randomUUID(), rootId = randomUUID()
   const queue = createLocalAlbumArtworkQueue({ filePath: path.join(directory, 'queue.sqlite') })
   assert.equal(queue.available, true)

@@ -216,7 +216,12 @@ test('实际v3空库零上传与合法v7工作库5000身份保持', { timeout: 3
   assert.equal(processes.frames.filter(frame => frame.operation === 'appendSnapshot').length, 0); await empty.close(); await first.close();
   const datasetId = '22222222-2222-7222-8222-222222222222';
   const db = new DatabaseSync(path.join(first.directory, 'backup-maintenance.v1.sqlite'));
-  try { db.prepare("UPDATE dataset_identities SET dataset_id=? WHERE slot='default'").run(datasetId); } finally { db.close(); }
+  try {
+    db.exec('BEGIN');
+    db.prepare("UPDATE dataset_identities SET dataset_id=? WHERE slot='default'").run(datasetId);
+    db.prepare("UPDATE dataset_volume_identities SET dataset_id=? WHERE slot='default'").run(datasetId);
+    db.exec('COMMIT');
+  } finally { db.close(); }
   const f = await fixture(t, { directory: first.directory }); assert.equal(f.identity.datasetId, datasetId); seedRustCollection(f.database, 5_000);
   const rust = await createRustReadonlyDatasetEndpointFromOwner({ binary, owner: f.owner, snapshotProfile: 'v3-5000' }); t.after(() => rust.close());
   assert.deepEqual(await rust.prepare(), f.identity); const ipc = list(datasetId, { stockState: 'recorded' });

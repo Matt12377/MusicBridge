@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -45,7 +46,7 @@ test('bulk-v2 共享池：父环境默认仍两路，已有/关闭中的池不�
 
 test('bulk-v2 真实 Owner：八路 Reader/Rust/FD 同时进入，关闭等实际 quiet 与自然退出，冷恢复仍原 v2 八路', { timeout: 45_000 }, async t => {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   assert.ok((await lstat(temporary)).isDirectory());
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-bulk-v2-')), media = path.join(directory, 'media'), dataDirectory = path.join(directory, 'data');
   await mkdir(media, { mode: 0o700 }); await mkdir(dataDirectory, { mode: 0o700 });

@@ -39,7 +39,9 @@ export function verifyRustElectronHosts(manifestPath, { root, runDirectory, plat
   for (const source of manifest.sources) requireFact(digestFile(dataFile(root, source.path)) === source.sha256, 'Rust成功后源码改变：' + source.path);
   const hostRoots = {};
   for (const [field, name, task] of [['mainUiHostBuild', 'isolated-host', 'RUST-008'], ['collectionUiHostBuild', 'isolated-collection-host', 'RUST-009']]) {
-    const buildRoot = path.join(runDirectory, name), record = manifest[field];
+    const appDirectory = path.join(runDirectory, name), record = manifest[field];
+    // 历史收据的产物直接在隔离目录中；新构建沿用桌面程序的 dist/main 目录。
+    const buildRoot = record?.path === path.join(appDirectory, 'artifact-manifest.json') ? appDirectory : path.join(appDirectory, 'dist');
     requireFact(record && record.path === path.join(buildRoot, 'artifact-manifest.json') && sha(record.sha256), '两宿主必须属于同一成功run。');
     const artifactBytes = readFileSync(dataFile(buildRoot, 'artifact-manifest.json'));
     requireFact(hash(artifactBytes) === record.sha256, '宿主manifest字节改变。');

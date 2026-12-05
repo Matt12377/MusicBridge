@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -11,7 +12,7 @@ import { localLibraryManagementDigest, type LocalLibraryManagementBindingRecord,
 
 async function fixture(t: test.TestContext) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('Source 空值回归必须使用外置任务临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('Source 空值回归必须使用外置任务临时目录')
   const directory = await mkdtemp(path.join(temporary, 'mbf-source-null-')), media = path.join(directory, '自有目录'), file = path.join(directory, 'work.sqlite')
   await mkdir(media)
   const repository = createCollectionRepository({ filePath: file }); repository.list({ offset: 0, limit: 1 })

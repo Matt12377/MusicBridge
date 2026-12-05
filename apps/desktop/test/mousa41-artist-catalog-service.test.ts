@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -32,7 +33,7 @@ const failed = (code: string) => Object.assign(new Error('合成来源异常'), 
 type Handler = (payload: any) => unknown
 
 async function fixture(t: test.TestContext, overrides: Partial<Record<IpcCommand, Handler>> = {}) {
-  const directory = await mkdtemp('/Volumes/LifeWeave/Developer/CommandLine/tmp/mousa41-artist-catalog-test-')
+  const directory = await mkdtemp(fixtureTemporaryRoot() + "/mousa41-artist-catalog-test-")
   const state = { datasetId: dataset, now: 1000 }
   const calls: { command: IpcCommand; payload: any; datasetId?: string }[] = []
   const handlers: Partial<Record<IpcCommand, Handler>> = {

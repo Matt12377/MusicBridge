@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -43,7 +44,7 @@ function projection(datasetId: string, bulkV2 = false) {
 async function fixture(t: TestContext, holdReads = false, options: { bulkV2?: boolean; tracks?: number } = {}) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const info = await lstat(temporary); assert.ok(info.isDirectory() && !info.isSymbolicLink());
   assert.equal(await realpath(temporary), path.resolve(temporary));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-scan-launch-settings-')), media = path.join(directory, 'audio');

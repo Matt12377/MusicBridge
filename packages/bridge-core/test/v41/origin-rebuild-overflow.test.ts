@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { mock, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +27,7 @@ const expected = { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz
   channels: 2, bitsPerSample: 16, durationMs: 1000, evidence: 'bounded-parser-reported' };
 
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'origin-overflow-'));
   const media = path.join(directory, '合成空来源'), filePath = path.join(directory, 'collection.sqlite');
   await mkdir(media);

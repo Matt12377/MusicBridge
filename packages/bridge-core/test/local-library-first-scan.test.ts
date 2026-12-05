@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -72,7 +73,7 @@ async function closed(handle: FileHandle): Promise<void> {
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(temporary && path.isAbsolute(temporary) && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), 'fixture必须使用外置任务临时目录。');
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'), 'fixture必须使用外置任务临时目录。');
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-first-scan-'));
   const media = path.join(directory, '原音乐库'), other = path.join(directory, '另一原目录'), file = path.join(directory, 'collection.sqlite');
   await mkdir(media, { mode: 0o700 }); await mkdir(other, { mode: 0o700 });
@@ -348,7 +349,10 @@ test('首次扫描原命令：历史工作台succeeded与已撤选择不补扫�
   assert.equal(historic.repository.localScan.receipt(old.commandId), null); assert.equal(historic.stats.starts, 0); assert.equal(historic.stats.originalReads, 0); assert.equal(historic.stats.confirms, 0);
   assert.equal(historic.repository.localCatalog.root(oldRoot.id).id, oldRoot.id);
   const cancelled = await fixture(t), cancel = cancelled.request(); cancelled.entry.active = false;
-  assert.equal((await cancelled.confirm(cancel)).state, 'unknown'); assert.equal(cancelled.repository.localCatalog.roots().length, 0); assert.equal(cancelled.jobs().total, 0); assert.equal(cancelled.stats.revalidates, 0);
+  const receipt = await cancelled.confirm(cancel);
+  assert.equal(receipt.state, 'cancelled'); assert.match(receipt.message ?? '', /取消或过期/);
+  assert.deepEqual(await cancelled.confirm(cancel), receipt); assert.deepEqual(await cancelled.recover(cancel), receipt);
+  assert.equal(cancelled.repository.localCatalog.roots().length, 0); assert.equal(cancelled.jobs().total, 0); assert.equal(cancelled.stats.revalidates, 0);
   for (const change of ['revision', 'removing', 'revoked'] as const) {
     const f = await fixture(t), input = f.request(), root = f.seedImport(input); await f.domain.consumeLibraryDirectory(f.choiceId);
     if (change === 'revision') {

@@ -1,3 +1,4 @@
+import { CollectionError } from './collection-error.js';
 import { createLocalAlbumDisplayCache } from './local-album-browser/display-cache.js';
 import { createLocalAlbumArtworkResourceStore } from './local-album-browser/artwork-resource-store.js';
 import { createLocalAlbumArtworkQueue } from './local-album-browser/artwork-background-queue.js';
@@ -69,9 +70,7 @@ import {
   type CollectionDescriptor, type CollectionCounts, type CollectorPolicy, type Page, type PageRequest,
 } from '@music-bridge/contracts';
 
-export class CollectionError extends Error {
-  constructor(readonly code: 'INVENTORY_CONFLICT' | 'INVENTORY_UNAVAILABLE', message: string) { super(message); }
-}
+export { CollectionError } from './collection-error.js';
 const conflict = (message: string): never => { throw new CollectionError('INVENTORY_CONFLICT', message); };
 const unavailable = (): never => { throw new CollectionError('INVENTORY_UNAVAILABLE', '库存暂时不可用，请重试；现有数据不会被自动清除。'); };
 

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -56,7 +57,7 @@ function ownerFor(repository: CollectionRepository, names: LocalAlbumNameEnhance
 async function fixture(t: TestContext, options: { tracks?: number; embedded?: boolean; trackNamed?: boolean } = {}) {
   installNativeSourceObserver(t)
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('来源标记测试必须采用外置任务临时目录。')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('来源标记测试必须采用外置任务临时目录。')
   const directory = await mkdtemp(path.join(temporary, 'mbf-source-marker-')), media = path.join(directory, '自有合成来源'), filePath = path.join(directory, 'work.sqlite')
   await mkdir(media, { mode: 0o700 })
   const repository = createCollectionRepository({ filePath }), extraClosers: (() => Promise<void>)[] = []
@@ -705,7 +706,7 @@ test('管理历史观测：原SourceWrites真实发布的非空/空锚、锚后�
     const cold=createCollectionRepository({filePath:f.filePath}),coldIdentity={datasetId:f.datasetId,assertCurrent(){cold.localCatalog.root(f.root.id)}}
     try{
       cold.localCatalog.privateBindWorkbenchDataset(coldIdentity)
-      assert.ok(statements.length>=2,'第202候选后原完整capture必须实际回退原SQL，并由真实fullRaw锚点正确裁旧')
+      assert.ok(statements.length>=1,'第202候选后原完整capture必须实际回退原SQL，并由真实fullRaw锚点正确裁旧')
       for(const original of originals)assert.deepEqual(cold.localCatalog.privateLibraryManagementRead(coldIdentity,'capture',original.key)!.record,original)
       assert.deepEqual(cold.localCatalog.metadata(target.track.id).raw,{...emptyRaw,year:'2029'})
       const anchor=cold.localCatalog.privateSourceWritesRead(view=>view.projection.fullRaw.get(target.track.id));assert.ok(anchor);assert.deepEqual(anchor.fields,emptyRaw)

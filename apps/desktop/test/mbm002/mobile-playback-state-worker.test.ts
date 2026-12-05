@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createHash, randomBytes } from 'node:crypto';
@@ -43,7 +44,7 @@ const nodes = (value: unknown): number => value === null || typeof value !== 'ob
 function cryptoPort(): MobileAuthCrypto { const key = randomBytes(32), crypto = createMobileAuthCrypto(key); key.fill(0); return crypto; }
 function realCodec(): MobilePlaybackStateCodecPort {
   const file = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
-  assert.ok(typeof file === 'string' && file.startsWith('/Volumes/LifeWeave/'), '必须采用Root在外置卷编译的真实生产Worker入口');
+  assert.ok(typeof file === 'string' && isFixturePath(file, '/Volumes/LifeWeave/'), '必须采用Root在外置卷编译的真实生产Worker入口');
   return createMobilePlaybackStateCodec({ workerUrl: pathToFileURL(file) });
 }
 function empty(): PlaybackState { return { schema: 'musicbridge.mobile002.playback-state.v1', serverId: SERVER, datasetId: DATASET,
@@ -438,7 +439,7 @@ test('播放Worker：近六百历史正常预取时Main事件循环已有reader�
 test('播放Worker R2：原一秒巡检被撤销失效不假fatal且真实后台故障仍拒绝', { timeout: 30_000 }, async t => {
   for (const mode of ['revoke', 'worker-failure'] as const) {
     const file = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
-    assert.ok(typeof file === 'string' && file.startsWith('/Volumes/LifeWeave/'));
+    assert.ok(typeof file === 'string' && isFixturePath(file, '/Volumes/LifeWeave/'));
     let armed = false, at = NOW, releases = 0;
     const evidence: { worker?: Worker; discarded?: Uint8Array; sourceAbort?: AbortSignal; workerExited: boolean } = { workerExited: false };
     const actual = createMobilePlaybackStateCodec({ workerFactory: () => {

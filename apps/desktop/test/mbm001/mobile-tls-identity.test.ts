@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, X509Certificate } from 'node:crypto'
@@ -26,8 +27,8 @@ function protector(): MobileSecretProtector {
   }
 }
 async function fixture(t: test.TestContext): Promise<MobileTlsIdentityOptions> {
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir())
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir())
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
   const owned = await mkdtemp(path.join(parent, 'mbm001-tls-'))
   t.after(() => rm(owned, { recursive: true, force: true }))
   return { directory: path.join(owned, 'identity'), hosts: ['127.0.0.1'], secretProtector: protector() }

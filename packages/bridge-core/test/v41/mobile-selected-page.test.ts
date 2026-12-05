@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +16,7 @@ import { MobileServiceError, type MobileOwnerCatalogSelectedRequest, type Mobile
 import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-library.js';
 
 async function fixture(t: test.TestContext, count = 3, isolated = false, withCatalogRead?: <T>(action: () => Promise<T>) => Promise<T>) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'selected-page-'));
   const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
   const datasetId = randomUUID(), ownerEpoch = randomUUID();

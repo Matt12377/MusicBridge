@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from 'node:crypto';
@@ -252,8 +253,8 @@ test('移动准备首因：成功能力回包才开启窗口，保留会话资�
   assert.throws(() => withMobileCapabilityContext(hostileContext, () => mobilePreparationSync('preparation.auth.capture', () => { throw hostile; })), failure => failure === hostile);
   finish(hostileProbe, hostileContext, true); assert.equal(getters, 0); assert.equal(first(hostileProbe, hostileContext)?.code, 'UNKNOWN');
 
-  const parent = process.env.TMPDIR ?? '/Volumes/LifeWeave/Developer/CommandLine/tmp';
-  if (!parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须存于外置LifeWeave。');
+  const parent = process.env.TMPDIR ?? fixtureTemporaryRoot();
+  if (!isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须存于外置LifeWeave。');
   const directory = await mkdtemp(path.join(parent, 'mobile-preparation-fixture-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const key = randomBytes(32), tls = await loadOrCreateMobileIdentity({ directory: path.join(directory, 'identity'), hosts: ['127.0.0.1'], secretProtector: {

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -80,7 +81,7 @@ async function loadModules() {
   const checked: BoundFile[] = []
   const mainModule = process.env.MUSIC_BRIDGE_REAL_OWNER_MAIN_TEST_MODULE
   assert.ok(typeof mainModule === 'string' && path.isAbsolute(mainModule)
-    && mainModule.startsWith('/Volumes/LifeWeave/Developer/CommandLine/') && mainModule.endsWith('.mjs'),
+    && isFixturePath(mainModule, '/Volumes/LifeWeave/Developer/CommandLine/') && mainModule.endsWith('.mjs'),
   '必须提供本轮外置编译的真实Main工厂，不能从TS源码目录寻找未构建的Worker。')
   const qualifiedMainModule: string = mainModule
   const mainBytes = await wholeFile(qualifiedMainModule)

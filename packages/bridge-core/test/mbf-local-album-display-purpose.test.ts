@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -50,7 +51,7 @@ function target(repository: ReturnType<typeof createCollectionRepository>, album
 
 test('DISPLAY_PURPOSE原Reader：冷PNG显示可读，candidate仍拒；混合两槽与重获用途保留，真FD闭后释放', { timeout: 10_000 }, async t => {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成资料必须使用外置临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成资料必须使用外置临时目录')
   const directory = await mkdtemp(path.join(temporary, 'mbf-display-purpose-')), media = path.join(directory, 'media'), file = path.join(directory, 'work.sqlite')
   let repository: ReturnType<typeof createCollectionRepository> | undefined
   let artwork: ReturnType<typeof createLocalAlbumArtworkReader> | undefined

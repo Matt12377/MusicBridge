@@ -43,7 +43,12 @@ export function dispatchCounts(snapshot: HostSnapshot) {
 }
 export function naturalResources(snapshot: HostSnapshot, children: number, largeModels?: number) {
   const observations = snapshot.observations
-  for (const name of ['node.spawn', 'node.prepare', 'node.boot', 'node.bootComplete', 'node.close', 'node.closed', 'node.exit']) assert.equal(count(snapshot, name), 1, name)
+  for (const name of ['node.spawn', 'node.prepare', 'node.prepared', 'node.boot', 'node.bootComplete', 'node.close', 'node.closed', 'node.exit']) assert.equal(count(snapshot, name), 1, name)
+  const prepare = observations.find(value => value.event === 'node.prepare')!
+  const prepared = observations.find(value => value.event === 'node.prepared')!
+  assert.equal(typeof prepare.requestId, 'string')
+  assert.equal(prepared.requestId, prepare.requestId)
+  assert.ok(prepare.sequence < prepared.sequence)
   assert.equal(observations.find(value => value.event === 'node.exit')!.code, 0)
   assert.equal(count(snapshot, 'rust.spawn'), children); assert.equal(count(snapshot, 'rust.exit'), children)
   const childResources = observations.filter(value => value.event === 'rust.spawn').map(spawn => {

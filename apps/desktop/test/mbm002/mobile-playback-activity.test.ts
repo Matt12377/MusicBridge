@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test,{after,type TestContext} from 'node:test';
 import threads,{type WorkerOptions} from 'node:worker_threads';
@@ -10,7 +11,7 @@ import type { createMainMobileContentPort } from '../../src/main/mobile-content-
 import { captureCodecContext } from '../../src/main/mobile-playback-state-codec-protocol.js';
 import { MOBILE_PLAYBACK_DEFAULT_LIMITS } from '../../../../packages/bridge-core/src/mobile/playback-types.js';
 
-const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&entry.startsWith('/Volumes/LifeWeave/'));
+const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&isFixturePath(entry, '/Volumes/LifeWeave/'));
 const baseline=process.env.MUSIC_BRIDGE_PLAYBACK_MAIN_BASELINE;
 if(baseline)assert.ok(baseline.includes('/mac33-source/apps/desktop/src/main/mobile-playback-backend.ts'));
 let observeJob:((operation:string)=>void)|undefined;

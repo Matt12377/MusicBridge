@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync, StatementSync } from 'node:sqlite'
@@ -292,7 +293,7 @@ test('封面预览只冻结真实规范副本，无发行先预览；零Track或
 /** 426仅同一个新鲜合成SQLite和受控文本扫描输入；没有真实音乐、网络或Native许可。 */
 async function runtime426(t:import('node:test').TestContext,{albums=3,rawNames,legacy=false}:{albums?:number;rawNames?:{artist:string;album:string};legacy?:boolean}={}){
   const setupStartedAt=performance.now()
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory=await mkdtemp(path.join(process.env.TMPDIR!,'runtime426-'));await mkdir(directory+'/source',{mode:0o700});await mkdir(directory+'/stage',{mode:0o700})
   const datasetId=randomUUID(),file=directory+'/catalog.sqlite';let alive=true,serial=0,confirms=0,originalReads=0,watchClosed=0,active=true,failWatch=false
   const identity={datasetId,assertCurrent(){assert.ok(alive)}}

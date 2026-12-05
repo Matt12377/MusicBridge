@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { IPC_VERSION } from '@music-bridge/contracts';
@@ -32,7 +33,7 @@ async function fixture(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const channels: { port1: Port; port2: Port }[] = [], children: Child[] = [];
   const supervisor = new CoreSupervisor({ entryPath: '/Volumes/LifeWeave/Developer/CommandLine/tmp/mobile-range-wire-synthetic.js',
-    cwd: '/Volumes/LifeWeave/Developer/CommandLine/tmp', startupTimeoutMs: 20, dependencies: {
+    cwd: fixtureTemporaryRoot(), startupTimeoutMs: 20, dependencies: {
       createChannel() { const channel = { port1: new Port(), port2: new Port() }; channels.push(channel); return channel; },
       fork() { const child = new Child(); children.push(child); return child; } } });
   t.after(async () => { t.mock.timers.reset(); await supervisor.shutdown(); });

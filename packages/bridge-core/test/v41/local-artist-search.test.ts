@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
@@ -18,7 +19,7 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function temporaryDirectory(): string {
   const root = process.env.TMPDIR ?? path.join(process.env.DEV_BUILD_ROOT ?? '/Volumes/LifeWeave/Developer/CommandLine', 'tmp');
-  assert.ok(path.resolve(root).startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  assert.ok(isFixturePath(path.resolve(root), '/Volumes/LifeWeave/Developer/CommandLine/'));
   mkdirSync(root, { recursive: true }); return mkdtempSync(path.join(root, 'mousa41-artist-index-'));
 }
 function fixture(directory: string | null = null) {

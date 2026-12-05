@@ -11,7 +11,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { _electron as electron, type ElectronApplication, type Page as ElectronPage } from '@playwright/test'
 import type { CollectionModel, Page } from '@music-bridge/contracts'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
-import { waitForMainWindow } from '../e2e/main-window.js'
+import { waitForCoreReady, waitForMainWindow } from '../e2e/main-window.js'
+import { seedCollectionHost } from '../test/helpers/rust-collection-host-seed.js'
 import { buildRoot, manifest, manifestPath, manifestSha256, count, dispatchCounts, naturalResources, scrubbedEnvironment, until, type HostSnapshot, type HostObservation } from '../test/helpers/rust-main-background-evidence.js'
 
 interface MainEvidence { observations: HostObservation[]; main: Record<string, unknown>[]; final: HostSnapshot; coreExit: number; rustConfigured: boolean }
@@ -27,8 +28,10 @@ async function control(application: ElectronApplication, operation: string, para
   }, { operation, parameters })
 }
 async function launch(t: test.TestContext, rust: boolean) {
-  const tick = performance.now()
   const directory = await mkdtemp(path.join(os.tmpdir(), 'musicbridge-ui-e2e-rust-main-'))
+  // 先写完并关闭合成库，再计启动时间；Core 就绪期间只读已准备好的 100 个型号。
+  await seedCollectionHost(directory, 100)
+  const tick = performance.now()
   const application = await electron.launch({ executablePath: electronExecutable, args: testElectronArguments([path.join(buildRoot, 'main', rust ? 'private-rust-main-wrapper.mjs' : 'private-rust-node-main-wrapper.mjs')], 'mock'),
     cwd: path.resolve('.'), timeout: 60_000,
     env: Object.fromEntries(Object.entries(scrubbedEnvironment({ MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR: directory, MUSIC_BRIDGE_UI_E2E_LIFECYCLE_TRACE: '1' })).filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
@@ -59,7 +62,7 @@ async function launch(t: test.TestContext, rust: boolean) {
   let page: ElectronPage
   try {
     page = await waitForMainWindow(application)
-    await page.waitForFunction(async () => (await window.musicBridge.getCoreHealth()).runtime === 'ready')
+    await waitForCoreReady(page)
     await until(async () => count(await control(application, 'status') as HostSnapshot, 'node.claimComplete') >= 2, '真实 Main 默认打印worker两次实际领取', 30_000)
   } catch (error) { t.diagnostic(`真实Electron启动日志：${processOutput}`); throw error }
   const runtimeVersions = await application.evaluate(() => ({ node: process.versions.node, electron: process.versions.electron, chrome: process.versions.chrome }))
@@ -76,6 +79,7 @@ test('真实 Electron 生产 Main 默认 Node：后台初始化零 Rust/零私�
   assert.ok(snapshot.observations.filter(value => value.event === 'node.dispatch' && value.command === 'commandOutbox.context').length >= 2)
   assert.ok(snapshot.observations.filter(value => value.event === 'node.claimComplete' && value.leaseNull).length >= 2)
   const page = await f.page.evaluate(() => window.musicBridge.listCollection({ offset: 0, limit: 100 }))
+  assert.equal(page.total, 100)
   assert.deepEqual(page, await control(f.application, 'oracleList'))
   const evidence = await f.close()
   reports.push({ scenario: 'default-node-real-Main', directory: f.directory, models: page.total, nullClaimCount: count(evidence.final, 'node.claimComplete'),

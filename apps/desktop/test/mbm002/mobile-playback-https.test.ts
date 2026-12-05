@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { before, after } from 'node:test'
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
@@ -19,8 +20,8 @@ import type { MobileMediaReply, MobileMediaReader } from '../../src/main/mobile-
 /** 实际TLS+真实HTTPS门面+原wire codec；backend/reader受控，不冒充Owner/FD/设备证据。 */
 let identity: MobileTlsIdentity, owned = ''
 before(async () => {
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir())
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir())
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
   owned = await mkdtemp(path.join(parent, 'mbm002-playback-route-'))
   const key = randomBytes(32)
   identity = await loadOrCreateMobileIdentity({ directory: path.join(owned, 'identity'), hosts: ['127.0.0.1'], secretProtector: {
