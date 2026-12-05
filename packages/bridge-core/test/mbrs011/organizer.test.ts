@@ -176,3 +176,24 @@ test('011未知COMMIT不落伪成功或伪失败，封口旧owner；实际SQLite
     assert.equal((await cold.confirm(request)).state, recovered.state); await cold.close(); repository.close();
   });
 });
+
+test('批量年份整理保留多人原始标签，确认和重开不修改音频', async t => {
+  const f = await catalogFixture(t), service = serviceFor(f), tracks = f.tracks.slice(0, 2)
+  const raw = { title: '合成曲目', artist: '合成甲', artists: ['合成甲', '合成乙'], albumArtists: ['合成发行歌手'] }
+  for (const track of tracks) f.repository.localCatalog.observeMetadata({ commandId: randomUUID(), trackId: track.id, source: 'synthetic', parserVersion: '多人标签验收', fields: raw })
+  const names = ['一.wav', '二.wav'], before = await Promise.all(names.map(name => readFile(path.join(f.media, name))))
+  const request = previewFor(tracks.map(track => track.id), { fields: { year: { action: 'set', value: '2026' } } })
+  const plan = await service.preview(request)
+  assert.equal(plan.items.length, 2)
+  for (const item of plan.items) assert.deepEqual(item.raw, raw)
+  assert.equal((await service.confirm(confirmation(plan))).state, 'COMPLETED')
+  for (const track of tracks) {
+    const metadata = f.repository.localCatalog.metadata(track.id)
+    assert.deepEqual(metadata.raw, raw); assert.equal(metadata.effective.year, '2026'); assert.deepEqual(metadata.effective.artists, raw.artists)
+  }
+  assert.deepEqual(await Promise.all(names.map(name => readFile(path.join(f.media, name)))), before)
+  await service.close(); f.repository.close()
+  const reopened = createCollectionRepository({ filePath: path.join(f.directory, 'collection.sqlite') })
+  for (const track of tracks) { const metadata = reopened.localCatalog.metadata(track.id); assert.deepEqual(metadata.raw, raw); assert.equal(metadata.effective.year, '2026') }
+  reopened.close()
+})

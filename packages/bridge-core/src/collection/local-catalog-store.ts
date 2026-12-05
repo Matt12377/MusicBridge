@@ -441,12 +441,28 @@ const libraryObservationCurrent = `CASE
   WHEN EXISTS(SELECT 1 FROM (SELECT l.operation,l.result FROM local_catalog_ledger l WHERE l.rowid>sf.ordinal ORDER BY l.rowid LIMIT 1) first_observation
     WHERE first_observation.operation='observe-metadata' AND json_extract(first_observation.result,'$.id')=o.id) THEN 1
   ELSE EXISTS(SELECT 1 FROM library_current_observations current_observation WHERE current_observation.id=o.id AND current_observation.source_ordinal=sf.ordinal) END`;
-const libraryRaw = (field: string, indexed = false, anchored = true) => `COALESCE((SELECT json_extract(o.data,'$.fields.${field}') FROM local_catalog_observations o WHERE o.track_id=t.id AND json_type(o.data,'$.fields.${field}') IS NOT NULL AND ${!anchored ? '1' : indexed ? `COALESCE(mb_album_observation_after(t.id,CAST(o.rowid AS TEXT),sf.ordinal),${libraryObservationCurrent})` : libraryObservationCurrent} ORDER BY o.rowid DESC LIMIT 1),json_extract(sf.fields,'$.${field}'))`;
+const libraryRaw = (field: string) => `COALESCE((SELECT json_extract(o.data,'$.fields.${field}') FROM local_catalog_observations o WHERE o.track_id=t.id AND json_type(o.data,'$.fields.${field}') IS NOT NULL AND ${libraryObservationCurrent} ORDER BY o.rowid DESC LIMIT 1),json_extract(sf.fields,'$.${field}'))`;
+type AlbumObservations = 'unanchored' | 'anchored' | 'indexed';
+function albumObservationJoin(mode: AlbumObservations): string {
+  // Source 的序号来自 SQLite 整数或 JS 数值，传十进制文本以保留整个 SQLite 行号范围。
+  const committed = 'mb_album_observation_committed(o.id,CAST(CAST(sf.ordinal AS INTEGER) AS TEXT))';
+  const current = { unanchored: '1', anchored: committed,
+    indexed: `COALESCE(mb_album_observation_after(t.id,CAST(o.rowid AS TEXT),sf.ordinal),${committed})` }[mode];
+  // 逐曲逐字段取最后一次出现的值。保留字符串与数组的原类型，也保留来源锚点中未被观察覆盖的字段。
+  return `CROSS JOIN json_each(json_array((SELECT json_group_object(field,json(encoded)) FROM (
+    SELECT f.key field,CASE WHEN f.type IN ('array','object') THEN f.value
+      WHEN f.type IN ('null','true','false') THEN f.type ELSE json_quote(f.value) END encoded,
+      row_number() OVER (PARTITION BY f.key ORDER BY o.rowid DESC) precedence
+    FROM local_catalog_observations o CROSS JOIN json_each(o.data,'$.fields') f WHERE o.track_id=t.id AND ${current}
+  ) WHERE precedence=1))) observed`;
+}
 // 只保本次SELECT的观察ID/序号；原六字段仍分别按观察行号取最后存在值。
 // 放在candidates内部，原移动目录source_marks改写后仍只消费本次选中的Source行。
 // 后缀账本扫描一次且只物化候选ID；不缓存权限、Source判断或跨请求的历史映射。
 // 后继首行已正向证明时不构造集合；未命中仍核完整后缀，不能把首行不匹配当作不存在。
-const libraryProjectionSql = (indexed = false, anchored = true) => `WITH source_full AS (SELECT CAST(json_extract(value,'$.trackId') AS TEXT) track_id,CAST(json_extract(value,'$.ordinal') AS INTEGER) ordinal,json_extract(value,'$.fields') fields FROM json_each(@sourceRaw)),candidates AS (
+const libraryProjectionSql = (album?: AlbumObservations) => {
+  const raw = album ? (field: string) => `COALESCE(json_extract(observed.value,'$.${field}'),json_extract(sf.fields,'$.${field}'))` : libraryRaw;
+  return `WITH source_full AS (SELECT CAST(json_extract(value,'$.trackId') AS TEXT) track_id,CAST(json_extract(value,'$.ordinal') AS INTEGER) ordinal,json_extract(value,'$.fields') fields FROM json_each(@sourceRaw)),candidates AS (
   WITH library_anchor_observations AS MATERIALIZED(SELECT o.id,sf.ordinal source_ordinal FROM source_full sf
     CROSS JOIN local_catalog_observations o ON o.track_id=sf.track_id WHERE sf.ordinal IS NOT NULL),
   library_observation_events AS MATERIALIZED(SELECT l.rowid ordinal,json_extract(l.result,'$.id') id FROM local_catalog_ledger l
@@ -457,14 +473,17 @@ const libraryProjectionSql = (indexed = false, anchored = true) => `WITH source_
   SELECT t.rowid ordinal,t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,
   ${libraryFields.flatMap(field => {
     const scalar = field === 'artists' ? 'artist' : field === 'albumArtists' ? 'albumArtist' : null;
-    const effective = `COALESCE(json_extract(v.data,'$.fields.${field}'),${libraryRaw(field,indexed,anchored)})`;
-    return [`${libraryRaw(field,indexed,anchored)} raw_${field}`, `${scalar ? `CASE WHEN json_type(v.data,'$.fields.${scalar}') IS NOT NULL AND json_type(v.data,'$.fields.${field}') IS NULL THEN NULL ELSE ${effective} END` : effective} effective_${field}`];
+    const effective = `COALESCE(json_extract(v.data,'$.fields.${field}'),${raw(field)})`;
+    return [`${raw(field)} raw_${field}`, `${scalar ? `CASE WHEN json_type(v.data,'$.fields.${scalar}') IS NOT NULL AND json_type(v.data,'$.fields.${field}') IS NULL THEN NULL ELSE ${effective} END` : effective} effective_${field}`];
   }).join(',')}
-  FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_overrides v ON v.track_id=t.id LEFT JOIN source_full sf ON sf.track_id=t.id WHERE (@root IS NULL OR a.root_id=@root))`;
+  FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_overrides v ON v.track_id=t.id LEFT JOIN source_full sf ON sf.track_id=t.id
+  ${album ? albumObservationJoin(album) : ''} WHERE (@root IS NULL OR a.root_id=@root))`;
+};
 export const localCatalogLibraryProjectionSql = libraryProjectionSql();
-const libraryProjection = localCatalogLibraryProjectionSql, indexedLibraryProjection = libraryProjectionSql(true);
+const libraryProjection = localCatalogLibraryProjectionSql, albumReadProjection = libraryProjectionSql('anchored'),
+  indexedLibraryProjection = libraryProjectionSql('indexed');
 // 原Source审计明确没有任何标签锚时，全部观察均有效；只在私有Reader选择，不绕过Source/数据库守卫。
-const unanchoredLibraryProjection = libraryProjectionSql(false, false);
+const unanchoredLibraryProjection = libraryProjectionSql('unanchored');
 function observationHistoryPoint(db:DatabaseSync):LocalAlbumSqlObservationPoint {
   const row=db.prepare('SELECT total_changes() AS changes,(SELECT data_version FROM pragma_data_version) AS version,(SELECT schema_version FROM pragma_schema_version) AS schema').get();
   if(![row?.changes,row?.version,row?.schema].every(value=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0)||typeof db.isTransaction!=='boolean')return corrupt();
@@ -1435,7 +1454,7 @@ export function createLocalCatalogStore(access: Access) {
   function albumReadContext(db: DatabaseSync, scope: LocalAlbumSqlScope) {
     const projection = sourceProjectionFor(db), fingerprint = localAlbumSqlScopeFingerprint(scope)
     const observed = localCatalogLibraryObservationSourceForDatabase(db), observationHistory = observed?.observationHistory
-    const projectionSql = projection.fullRaw.size === 0 ? unanchoredLibraryProjection : observed?.projectionSql ?? libraryProjection
+    const projectionSql = projection.fullRaw.size === 0 ? unanchoredLibraryProjection : observed?.projectionSql ?? albumReadProjection
     const changes = db.prepare('SELECT total_changes() n').get()?.n
     const version = db.prepare('PRAGMA data_version').get()?.data_version
     const schema = db.prepare('PRAGMA schema_version').get()?.schema_version
@@ -2048,7 +2067,7 @@ export function createLocalCatalogStore(access: Access) {
         ||(saved.scope.nameEnhancements??[]).some(item=>selectedRoots.has(item.rootId)))return null;
       return {reader:saved.reader,roles,current:true};
     }
-    const reader=createLocalAlbumSqlReader(db,{projectionSql:libraryProjection,sourceLookup:trackId=>{const value=source.fullRaw.get(trackId);return value?{ordinal:value.ledgerOrdinal,fields:value.fields}:undefined;}},
+    const reader=createLocalAlbumSqlReader(db,{projectionSql:albumReadProjection,sourceLookup:trackId=>{const value=source.fullRaw.get(trackId);return value?{ordinal:value.ledgerOrdinal,fields:value.fields}:undefined;}},
       {track:readTrack,asset:readAsset,versionTokens:libraryVersionTokens,boundedRow,scanState:(rootId,relative)=>readLocalAlbumScanState(db,rootId,relative,access.conflict),
         scanStateProjected:(rootId,relative,data,count,assetRootId,assetRelative)=>readLocalAlbumScanStateProjected(db,rootId,relative,data,count,assetRootId,assetRelative,access.conflict),cue:readLocalAlbumCueSnapshot},{revision:capture.original.watermark,roots,...(libraryOrganizations.length?{libraryOrganizations}: {})});
     return {reader,roles,current:false};

@@ -218,6 +218,11 @@ jobs:
         working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
         run: node apps/desktop/scripts/prepare-electron-identity.mjs
 
+      - name: 将已核验的媒体工作器加入桌面启动测试
+        if: needs.line.outputs.line == 'current'
+        working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
+        run: node native/media-worker/scripts/stage.mjs
+
       - name: Electron startup, crash/restart, safeStorage vault and credential recovery gates
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'
         shell: bash

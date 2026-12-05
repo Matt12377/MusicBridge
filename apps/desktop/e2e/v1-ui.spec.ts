@@ -518,10 +518,15 @@ test.beforeEach(async () => {
   // 读取夹具包装正式处理器，必须等主窗口完成注册后安装。
   await waitForCoreReady(page)
   await connectLibraryReadFixtures(electronApp)
+  const startupExceptions: string[] = []
   if (test.info().title.includes('V3 Logic 工作区')) {
     await mkdir(test.info().outputDir, { recursive: true })
-    page.on('pageerror', error => process.stdout.write(`J09_STARTUP_PAGEERROR=${error.message}\n`))
-    page.on('console', message => { if (message.type() === 'error') process.stdout.write(`J09_STARTUP_CONSOLE=${message.text()}\n`) })
+    page.on('pageerror', error => startupExceptions.push(error.message))
+    page.on('console', message => {
+      if (message.type() !== 'error') return
+      if (/^(?:ReferenceError|TypeError):/u.test(message.text())) startupExceptions.push(message.text())
+      process.stdout.write(`J09_STARTUP_CONSOLE=${message.text()}\n`)
+    })
     page.on('response', response => { if (response.status() >= 400) process.stdout.write(`J09_STARTUP_HTTP=${response.status()} ${response.url()}\n`) })
   }
   if (!test.info().title.includes('V3 Logic 工作区')) {
@@ -557,6 +562,7 @@ test.beforeEach(async () => {
     }, null, 2))
   }
   await expect(page.locator('#home-heading')).toBeVisible()
+  expect(startupExceptions, '启动时的页面脚本错误').toEqual([])
 })
 
 test.afterEach(async () => {

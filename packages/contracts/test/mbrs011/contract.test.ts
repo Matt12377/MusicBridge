@@ -48,3 +48,16 @@ test('011注记仅typed MB overlay，分组引用明确版本且无重复，plan
   assert.equal(isLocalMetadataAnnotations({ edition_note: '冻结字段不是overlay DTO' }), false);
   const p = organizerPlanFixture(); p.items[0]!.after.fields.title = 'x'.repeat(5000); assert.equal(isLocalOrganizerPlan(p), false);
 });
+
+test('整理快照保留合法多人标签，编辑 patch 仍只接受原六字段并拒绝未知字段', () => {
+  const plan = organizerPlanFixture()
+  plan.items[0]!.raw = { title: '合成曲目', albumArtist: '合成发行歌手', artists: ['合成甲', '合成乙'], albumArtists: ['合成发行歌手'] }
+  plan.items[0]!.before.fields = { artists: ['原多人'] }
+  plan.items[0]!.after.fields = { artists: ['原多人'], year: '2026' }
+  assert.equal(isLocalOrganizerPlan(plan), true)
+  const bad = structuredClone(plan) as typeof plan & { items: Array<{ raw: Record<string, unknown> }> }
+  bad.items[0]!.raw.secretExtra = '不允许'
+  assert.equal(isLocalOrganizerPlan(bad), false)
+  const request = { commandId: randomUUID(), scope: 'MB_ONLY', target: { mode: 'single', trackId: plan.items[0]!.trackId }, patch: { fields: { albumArtist: { action: 'set', value: '不应开放编辑' } } } }
+  assert.equal(isLocalOrganizerCommandPayload('localOrganizer.preview', request), false)
+})

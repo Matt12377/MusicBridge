@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs'
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -55,7 +56,7 @@ function ownerFor(repository: CollectionRepository, labels: readonly { rootId: s
 async function fixture(t: TestContext) {
   installMarkerObserver(t)
   const temporary = process.env.MBF_GROUP_MARKERS_EVIDENCE_DIR ?? process.env.TMPDIR
-  assert.ok(temporary && temporary.startsWith(externalTemporaryRoot), '分组标记测试只采用外置任务临时目录')
+  assert.ok(temporary && isFixturePath(temporary,externalTemporaryRoot), '分组标记测试只采用外置任务临时目录')
   const base = await lstat(temporary); assert.ok(base.isDirectory() && !base.isSymbolicLink()); assert.equal(await realpath(temporary), temporary.replace(/\/$/u, ''))
   const directory = await mkdtemp(path.join(temporary, 'mbf-group-markers-')), filePath = path.join(directory, 'work.sqlite')
   const repository = createCollectionRepository({ filePath }), roots: OwnedRoot[] = [], labels: { rootId: string; label: string }[] = [], names: LocalAlbumNameEnhancementFact[] = []
@@ -302,7 +303,7 @@ async function saveEvidence(f: Awaited<ReturnType<typeof fixture>>, reads: ReadC
 if (replayPath) {
   test('MBF分组标记：同库只读冷开逐字节复读gallery/find/member/inspect及digest', { concurrency: false }, async t => {
     installMarkerObserver(t)
-    assert.ok(path.isAbsolute(replayPath) && replayPath.startsWith(externalTemporaryRoot)); assert.equal(path.basename(replayPath), 'manifest.json')
+    assert.ok(path.isAbsolute(replayPath) && isFixturePath(replayPath,externalTemporaryRoot)); assert.equal(path.basename(replayPath), 'manifest.json')
     const info = await lstat(replayPath); assert.ok(info.isFile() && !info.isSymbolicLink()); assert.equal(await realpath(replayPath), replayPath)
     const directory = path.dirname(replayPath), manifestBytes = await readFile(replayPath), manifest = JSON.parse(manifestBytes.toString('utf8')) as EvidenceManifest
     assert.equal(manifest.schema, 'mbf-group-markers.same-owned-library.v1'); assert.equal(manifest.owned, true); assert.equal(manifest.databasePath, path.join(directory, 'work.sqlite'))
