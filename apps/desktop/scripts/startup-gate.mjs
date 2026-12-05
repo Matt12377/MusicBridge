@@ -85,8 +85,8 @@ try {
       cwd: desktopRoot, env: childEnvironment,
       // 完整正常收尾的56条闭集阶段证据约68KiB；保留有限总预算而不截断或过滤收尾证据。
       readyMarker: 'DESKTOP_STARTUP_READY', expectedMarker, outputLimitBytes: 128 * 1024,
-      onFailureEvidence: ({ lastStage, firstError, marker }) => {
-        console.error(`DESKTOP_STARTUP_STAGE=${lastStage} FIRST_ERROR=${firstError} CHILD_MARKER=${marker}`)
+      onFailureEvidence: ({ lastStage, firstError, marker, shutdown }) => {
+        console.error(`DESKTOP_STARTUP_STAGE=${lastStage} FIRST_ERROR=${firstError} CHILD_MARKER=${marker} SHUTDOWN=${shutdown}`)
       },
     })
     if (result.failure || !result.markerSeen || !result.closed || result.code !== 0 || result.signal !== null) {

@@ -16,20 +16,37 @@ const diagnosticCodes = new Set(['TIMEOUT', 'NOT_READY', 'EADDRINUSE', 'EADDRNOT
   'PREFERENCE_ACCEPTED', 'PREFERENCE_UNAVAILABLE', 'PREFERENCE_TIMEOUT', 'FINAL_READY'])
 const gateMarkers = new Set(['DESKTOP_STARTUP_READY', 'DESKTOP_STARTUP_FAIL', 'CORE_CRASH_GATE_FAIL',
   'CORE_RESTART_CREDENTIAL_RECOVERY_GATE_FAIL', 'CREDENTIAL_VAULT_GATE_FAIL'])
+const shutdownPhases = new Set(['stop_display', 'seal_artwork_ipc', 'seal_source_writes_ipc', 'seal_relocation_ipc',
+  'close_artist_catalog', 'remote_stop', 'mobile_close', 'prepare_name', 'prepare_lyrics', 'prepare_reads',
+  'prepare_normalizer', 'prepare_media_worker', 'owner_shutdown', 'join_name', 'join_lyrics_grant', 'join_lyrics_provider',
+  'join_directory', 'join_readers', 'revoke_author', 'close_management', 'close_legacy', 'close_assembly',
+  'close_lyrics_main', 'close_lyrics_provider', 'close_name', 'core_shutdown_complete', 'close_outbox', 'flush_core_evidence'])
+const shutdownStates = new Set(['pending', 'completed', 'failed'])
+const shutdownCodes = new Set(['NOT_READY', 'OUTBOX_SCOPE_MISMATCH', 'TIMEOUT', 'INVALID_IPC_RESPONSE', 'INTERNAL_ERROR', 'CHANGED', 'CLOSED', 'UNKNOWN'])
 
 // 每条管道独立分行，只保留已知步骤和错误码。原文、异常、路径和环境均不进入失败摘要。
 function createFailureEvidence() {
-  const result = { lastStage: 'none', firstError: 'none', marker: 'none' }
+  const result = { lastStage: 'none', firstError: 'none', marker: 'none', shutdown: 'none' }
   function reader() {
     let line = '', discard = false
     return chunk => {
       for (const part of chunk.toString('utf8').split(/(?<=\n)/u)) {
         if (!discard) line += part
-        if (line.length > 2048) { line = ''; discard = true }
+        if (line.length > 4096) { line = ''; discard = true }
         if (!part.endsWith('\n')) continue
         if (!discard) {
           const value = line.trimEnd()
           if (gateMarkers.has(value)) result.marker = value
+          if (value.startsWith('MUSICBRIDGE_SHUTDOWN_STAGE ')) {
+            try {
+              const { phase, status, firstFailure } = JSON.parse(value.slice('MUSICBRIDGE_SHUTDOWN_STAGE '.length))
+              if (firstFailure && shutdownPhases.has(firstFailure.phase) && shutdownCodes.has(firstFailure.code)) {
+                result.shutdown = [firstFailure.phase, 'failed', firstFailure.code].join('/')
+              } else if (shutdownPhases.has(phase) && shutdownStates.has(status)) {
+                result.shutdown = [phase, status].join('/')
+              }
+            } catch { /* 只识别固定的退出阶段。 */ }
+          }
           if (value.startsWith('[MB_LIBRARY_OPERATION] ')) {
             try {
               const { action, state, code } = JSON.parse(value.slice('[MB_LIBRARY_OPERATION] '.length))
