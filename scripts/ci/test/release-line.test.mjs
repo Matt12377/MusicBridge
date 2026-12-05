@@ -9,7 +9,7 @@ test('5.2 主干、修复分支与发布标签都运行当前检查', () => {
     assert.equal(releaseLine('.', { GITHUB_SHA: commit('HEAD'), GITHUB_REF_NAME: ref }), 'current')
   }
 })
-test('历史专题名和旧提交继续使用原身份检查，错误提交拒绝运行', () => {
+test('历史专题名继续使用原身份检查，错误提交拒绝运行', () => {
   assert.equal(releaseLine('.', { GITHUB_REF_NAME: 'main', GITHUB_HEAD_REF: 'codex/v39-integration-002' }), 'archive')
   assert.throws(() => releaseLine('.', { GITHUB_SHA: 'a'.repeat(40) }), /提交不一致/)
 })

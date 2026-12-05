@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import { closeRustMediaWorkerPool } from '../../../packages/bridge-core/src/library/rust-media-worker.js'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -255,7 +256,7 @@ interface ObservedImageCall {
 /** 只观察真实 processImage，门闩最多延迟原 Promise 交付1秒，成功值和失败对象均原样返回。 */
 async function rustNormalizerComponent(t: test.TestContext, hold = false) {
   const temporary = process.env.TMPDIR
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '组件必须使用批准的外置临时根')
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '组件必须使用批准的外置临时根')
   const directory = await mkdtemp(path.join(temporary, 'artwork-memory-rust-'))
   const pool = getRustMediaWorkerPool(), processImage = pool.processImage
   const calls: ObservedImageCall[] = [], roots: string[] = [], ownedFiles: string[] = []

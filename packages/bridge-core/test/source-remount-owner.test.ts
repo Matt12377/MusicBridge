@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -25,7 +26,7 @@ function firstTrack(page: MobileOwnerPrivateResult) {
 /** 自有 PCM 原件和原扫描提交；仅旧挂载 dev 是合成历史输入，另外四项全部取当前真实 stat。 */
 async function fixture(t: test.TestContext) {
   const temporary = process.env.TMPDIR;
-  if (typeof temporary !== 'string' || !temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成重挂载库只能使用外置临时目录。');
+  if (typeof temporary !== 'string' || !isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成重挂载库只能使用外置临时目录。');
   const directory = await mkdtemp(path.join(temporary, 'source-remount-owner-')), media = path.join(directory, '合成来源');
   const databaseFile = path.join(directory, 'collection.sqlite'), datasetId = randomUUID(), ownerEpoch = randomUUID();
   const owners: Array<{ close(): Promise<void> }> = [];

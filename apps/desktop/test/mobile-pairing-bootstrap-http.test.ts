@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
@@ -22,7 +23,7 @@ import { loadOrCreateMobileIdentity, type MobileTlsIdentity } from '../src/main/
 let identity: MobileTlsIdentity, owned = '';
 before(async () => {
   const parent = process.env.TMPDIR;
-  if (!parent?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成构建材料必须使用外置目录。');
+  if (!isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成构建材料必须使用外置目录。');
   owned = await mkdtemp(path.join(parent, 'mousa-pairing-https-'));
   const key = randomBytes(32);
   identity = await loadOrCreateMobileIdentity({ directory: path.join(owned, 'identity'), hosts: ['127.0.0.1'], secretProtector: {

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import fs from 'node:fs';
@@ -24,7 +25,7 @@ function request<O extends MobileOperationId>(operation: O, requestPath: string,
   assert.ok(decoded.ok); return decoded.value;
 }
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, 'duration-main-')); fs.chmodSync(directory, 0o700);
   const f = unknownDurationFixture(); f.setDuration(389, null);
   Object.assign(f.collection, { privateMobileDataDirectory: () => directory });
@@ -48,7 +49,7 @@ async function fixture(t: TestContext) {
 
 /** 仅loopback合成TLS；证书、配对与密钥均在当前外置临时目录生成。 */
 async function httpsFixture(t: TestContext, backend: Parameters<typeof createMobileHttpsServer>[0]['backend']) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, 'duration-https-')), key = randomBytes(32);
   const identity = await loadOrCreateMobileIdentity({ directory, hosts: ['127.0.0.1'], secretProtector: {
     encryptString(value) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv);

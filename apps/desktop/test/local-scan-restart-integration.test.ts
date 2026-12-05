@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -79,7 +80,7 @@ if (!isMainThread) {
   test('V4：冷恢复 running/0 扫描后真实 Owner 与读取许可在 supervisor 重启时关闭', { timeout: 20_000 }, async t => {
     const temporary = process.env.TMPDIR
     assert.ok(temporary && path.isAbsolute(temporary))
-    if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+    if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
     assert.ok((await lstat(temporary)).isDirectory())
     const directory = await mkdtemp(path.join(temporary, 'musicbridge-scan-restart-'))
     const evidence = path.join(directory, 'owner-events.jsonl'), media = path.join(directory, 'media'), dataDirectory = path.join(directory, 'data')

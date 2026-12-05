@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, symlinkSync } from 'node:fs'
@@ -187,7 +188,7 @@ test('真实完整产物bytes不可漂移', () => {
 })
 test('组件node_modules真实链接指向另一路径直接拒绝，原组件链接保持只读', () => {
   const temporaryRoot = process.env.TMPDIR
-  assert.ok(typeof temporaryRoot === 'string' && temporaryRoot.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), '受控链接负例必须在本轮外置tmp。')
+  assert.ok(typeof temporaryRoot === 'string' && isFixturePath(temporaryRoot, '/Volumes/LifeWeave/Developer/CommandLine/'), '受控链接负例必须在本轮外置tmp。')
   const fixture = mkdtempSync(path.join(temporaryRoot, 'human-runtime-link-refusal-'))
   symlinkSync(path.join(original.identity.driverManifest.sourceRoot, 'node_modules'), path.join(fixture, 'node_modules'), 'dir')
   assert.throws(() => verifyHumanRuntimeLinks({ sourceRoot: original.identity.driverManifest.sourceRoot, componentOutput: fixture }), /链接目标漂移/)

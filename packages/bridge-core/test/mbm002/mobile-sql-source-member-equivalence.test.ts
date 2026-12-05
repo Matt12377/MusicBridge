@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -16,7 +17,7 @@ const query = (trackId: string): LocalAlbumSqlMobileQuery => ({ kind:'members',o
   albumKey:null,trackId,editionId:null,groupHash:null });
 async function fixture(t: test.TestContext, role: dto.LocalLibraryRole | null = null,
   relatives = ['合成专辑/1.wav','合成专辑/2.wav'], twoRoots = false) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mac72-source-member-'));
   const repository = createCollectionRepository({filePath:path.join(directory,'catalog.sqlite')});
   const datasetId = randomUUID(), ownerEpoch = randomUUID(), media = path.join(directory,'合成来源');

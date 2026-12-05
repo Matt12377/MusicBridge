@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
@@ -21,7 +22,7 @@ import type { createMainMobileContentPort } from '../../src/main/mobile-content-
 
 const codecEntry = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
 const codecSHA = process.env.MB_MAC69_CODEC_ENTRY_SHA256;
-assert.ok(codecEntry?.startsWith('/Volumes/LifeWeave/'));
+assert.ok(isFixturePath(codecEntry, '/Volumes/LifeWeave/'));
 assert.match(codecSHA ?? '', /^[a-f0-9]{64}$/u);
 assert.equal(createHash('sha256').update(readFileSync(codecEntry!)).digest('hex'), codecSHA);
 const OriginalWorker = threads.Worker;
@@ -93,7 +94,7 @@ type HoldPhase = 'open' | 'initial' | 'before-read' | 'after-read' | 'before-wri
 interface ClientResult { ok: boolean; status: number; bytes: Buffer }
 /** 真实TLS入口、Main/Service组合、Supervisor原RPC和真实codec线程；只替换Owner/源的叶端口。 */
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = mkdtempSync(path.join(process.env.TMPDIR!, 'mac69-media-budget-')), key = randomBytes(32);
   const owner = new ControlledPort(), child = new ControlledChild();
   const supervisor = new CoreSupervisor({ entryPath: path.join(directory, 'not-executed-core.cjs'), cwd: directory,

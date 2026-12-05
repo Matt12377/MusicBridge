@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
@@ -163,7 +164,7 @@ test('积压达到64项后拒绝继续入队，到期quit仍可撤销积压并�
 test('Main同类VM无动态import回调会真实拒绝；内建模块监听仍写真实before-quit收据', async () => {
   await assert.rejects(runInNewContext('(async () => { await import("node:fs") })()'), /dynamic import callback/i)
   const temporaryRoot = process.env.TMPDIR
-  assert.ok(temporaryRoot?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), '生命周期VM验证只能写本轮外置tmp。')
+  assert.ok(isFixturePath(temporaryRoot, '/Volumes/LifeWeave/Developer/CommandLine/'), '生命周期VM验证只能写本轮外置tmp。')
   const directory = mkdtempSync(path.join(temporaryRoot!, 'human-builtin-lifecycle-')), file = path.join(directory, 'lifecycle.json')
   const boundary = { sessionId: 'vm-boundary', installedBeforeVisible: true }, app = new EventEmitter()
   const install = runInNewContext(`(${installMainLifecycleObserver.toString()})`, { process, __rust010ScopeBoundary: boundary })
@@ -249,7 +250,7 @@ test('临时注册方法被其他调用方接管时拒绝覆盖，单次launch�
   assert.equal(target.on, replacement); assert.equal(fixture.evidence.restored, false)
 })
 test('launch及原Main启动等待窗口的真实OS SIGINT保留原监听并落failed，只在稳定后受控quit一次', async () => {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory = mkdtempSync(path.join(process.env.TMPDIR!, 'human-launch-signal-')), script = path.join(directory, 'signal-test.mjs'), receiptPath = path.join(directory, 'failed.json')
   const driverUrl = new URL('../../scripts/rust-collection-human-session.ts', import.meta.url).href
   writeFileSync(script, `import assert from 'node:assert/strict';import{runInNewContext}from'node:vm';import{writeFileSync}from'node:fs';

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -72,7 +73,7 @@ async function closed(handle: FileHandle): Promise<void> {
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(temporary && path.isAbsolute(temporary) && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'), 'fixture必须使用外置任务临时目录。');
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'), 'fixture必须使用外置任务临时目录。');
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-first-scan-'));
   const media = path.join(directory, '原音乐库'), other = path.join(directory, '另一原目录'), file = path.join(directory, 'collection.sqlite');
   await mkdir(media, { mode: 0o700 }); await mkdir(other, { mode: 0o700 });

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-libra
 
 test('首次艺人索引沿原目录摘要读取成员，不能逐页重复整库SQL', { timeout: 30_000 }, async t => {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'mousa41-artist-real-owner-'));
   const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
   const datasetId = randomUUID();

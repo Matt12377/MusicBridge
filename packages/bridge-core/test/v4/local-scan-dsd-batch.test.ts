@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +14,7 @@ import type { DatasetProjectionPort, DatasetProjectionCommand, DatasetProjection
 test('V4：含 CUE 的资料库可分批保存 DSF/DFF，冷重开保留原扫描与 DSD 事实', { timeout: 30_000 }, async t => {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary);
-  assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-dsd-batch-')), media = path.join(directory, 'media');
   await mkdir(media);
   const original = Buffer.from('合成文件仅供扫描入库合同验证');

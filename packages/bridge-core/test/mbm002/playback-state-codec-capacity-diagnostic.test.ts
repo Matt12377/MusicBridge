@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
@@ -156,7 +157,7 @@ try {
 
 test('容量数字旁注：真实Worker仅由显式boolean启用，父flag传递且默认或字符串不开启', { timeout: 60_000 }, () => {
   for (const name of ['MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY', 'MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_CLIENT'])
-    assert.ok(process.env[name]?.startsWith('/Volumes/LifeWeave/'), '测试必须由外置runner编译本次真实生产entry/client');
+    assert.ok(isFixturePath(process.env[name], '/Volumes/LifeWeave/'), '测试必须由外置runner编译本次真实生产entry/client');
   const state = pendingHistory(), results: { bytes: number; sha256: string }[] = [];
   for (const mode of ['default', 'flag', 'string']) {
     const run = spawnSync(process.execPath, ['--input-type=module', '--eval', child], {

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -18,7 +19,7 @@ export const DISPLAY_EXPECTED: dto.FileAudioParameters = { container: 'FLAC', co
 export async function displayMemoFixture(t: TestContext, width = 12,
   factories = { createCollectionRepository, createLocalAlbumOwnerService, createMobileLocalAlbumProjection }) {
   const temporary = process.env.TMPDIR;
-  assert.ok(temporary && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(temporary && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'scan-display-page-memo-'));
   const media = path.join(directory, '合成空来源'); await mkdir(media);
   const repository = factories.createCollectionRepository({ filePath: path.join(directory, 'collection.sqlite') });

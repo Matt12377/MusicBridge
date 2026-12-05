@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -103,7 +104,7 @@ class LoopPort implements CoreMessagePort {
 }
 async function fixture(t: TestContext, enabled: boolean) {
   const parent = process.env.TMPDIR;
-  assert.ok(typeof parent === 'string' && parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(typeof parent === 'string' && isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(parent, 'owner-load-flow-')); fs.chmodSync(directory, 0o700);
   const channels = new MessageChannel(), worker = new EventEmitter();
   Object.assign(worker, { postMessage(value: unknown) { channels.port1.postMessage(value); } });

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ const query: MobileOwnerCatalogRequest = { operation: 'listAlbums', serverId: 's
 async function fixture(t: test.TestContext, fault?: 'audit' | 'snapshot-without-change', seedContentEdition = false,
   auditPause?: 'catalog-ledger' | 'scan-file-state') {
   const temporary = process.env.TMPDIR;
-  if (typeof temporary !== 'string' || !temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
+  if (typeof temporary !== 'string' || !isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
     throw new Error('合成启动库只能写外置临时根。');
   }
   const directory = await mkdtemp(path.join(temporary, 'mobile-sql-startup-'));

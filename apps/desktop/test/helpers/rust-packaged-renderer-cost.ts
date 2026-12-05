@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
@@ -36,7 +37,7 @@ export function rendererOnlyData(value: unknown, depth = 0, visiting = new Set<o
   visiting.delete(value)
 }
 export function rendererExternalPath(value: unknown): asserts value is string {
-  rendererCheck(typeof value === 'string' && value.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')
+  rendererCheck(typeof value === 'string' && isFixturePath(value, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')
     && path.resolve(value) === value && value.length <= 1024 && !value.includes('\0'))
 }
 export function rendererBytesAt(file: unknown, limit = 64 * 1024 * 1024, executable = false, allowEmpty = false): Buffer {

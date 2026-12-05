@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,8 +61,8 @@ function waveWithPicture(png: Buffer): Buffer {
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary === '/Volumes/LifeWeave/Developer/CommandLine/tmp'
-    || temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '本机合成资料必须使用外置临时目录');
+  if (process.platform === 'darwin') assert.ok(temporary === fixtureTemporaryRoot()
+    || isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '本机合成资料必须使用外置临时目录');
   const directory = await fs.mkdtemp(path.join(temporary, 'musicbridge-artwork-failures-')), media = path.join(directory, 'media');
   await fs.mkdir(media, { mode: 0o700 });
   const png = picture(), audio = waveWithPicture(png), audioPath = path.join(media, 'song.wav');

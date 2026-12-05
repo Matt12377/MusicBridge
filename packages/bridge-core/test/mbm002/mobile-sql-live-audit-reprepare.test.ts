@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -21,7 +22,7 @@ const mobileQuery: LocalAlbumSqlMobileQuery = {
 
 function externalTmpDir(): string {
   const temporary = process.env.TMPDIR;
-  if (typeof temporary !== 'string' || !temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
+  if (typeof temporary !== 'string' || !isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) {
     throw new Error('合成测试库只能写外置临时根。');
   }
   return temporary;

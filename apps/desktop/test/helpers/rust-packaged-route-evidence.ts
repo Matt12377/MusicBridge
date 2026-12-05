@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, realpathSync, readdirSync, readlinkSync } from 'node:fs'
 import path from 'node:path'
@@ -9,7 +10,7 @@ import { PACKAGED_ROUTE_FILTER_MATRIX } from '../../src/main/packaged-route-main
 
 const kinds = ['default-node', 'node-diagnostic', 'rust-diagnostic', 'pin-rejected'] as const
 type Kind = typeof kinds[number]
-const external = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const external = fixtureTemporaryRoot()
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
 const sha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value)
 const commit = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value)

@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { once } from 'node:events';
@@ -32,7 +33,7 @@ async function worker(t: TestContext, data: unknown) {
 
 /** 受控Owner事实＋原SourceService/物理FD＋真实Worker；不是Scanner、SQLite或手机证据。 */
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'source-owned-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   // 真正的PCM WAVE；所有生产物理身份与文件长度检查均作用于这一个自有文件。

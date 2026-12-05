@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -20,7 +21,7 @@ const artworkDrop = 'DROP TABLE local_artwork_selections; DROP TABLE local_artwo
 async function directory(t: TestContext) {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const value = await mkdtemp(path.join(temporary, 'startup-single-verify-'))
   t.after(() => rm(value, { recursive: true, force: true }))
   return value

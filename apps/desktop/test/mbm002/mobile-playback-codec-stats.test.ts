@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
@@ -8,7 +9,7 @@ import { capacityHistory, capacityLogicalBoundary, CAPACITY_SERVER as serverId, 
 
 test('真实Worker同次Stats：默认512MiB保留8 UNKNOWN和1m近界逐引用计费，畸形字符串仍BUSY且线程继续', { timeout: 90_000 }, async t => {
   const entry = process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
-  assert.ok(entry?.startsWith('/Volumes/LifeWeave/'), '必须采用Root编译的真实生产入口');
+  assert.ok(isFixturePath(entry, '/Volumes/LifeWeave/'), '必须采用Root编译的真实生产入口');
   const port = createMobilePlaybackStateCodec({ workerUrl: pathToFileURL(entry!) }); t.after(() => port.close());
   const context = (state: ReturnType<typeof capacityHistory>): MobilePlaybackStateCodecContext => ({ serverId, datasetId, responseOrigin,
     generation: 'stats.synthetic.generation', revision: state.revision, commitId: state.commitId, limits });

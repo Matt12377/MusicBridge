@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -30,7 +31,7 @@ import { MobileServiceError } from '../../src/mobile/types.js';
 function tmpBase(): string {
   const dir = process.env.TMPDIR;
   assert.ok(dir && path.isAbsolute(dir));
-  if (process.platform === 'darwin') assert.ok(path.resolve(dir).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(path.resolve(dir), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   return dir;
 }
 

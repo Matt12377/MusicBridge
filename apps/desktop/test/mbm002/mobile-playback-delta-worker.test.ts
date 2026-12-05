@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +10,7 @@ import { capacityHistory,capacityLogicalBoundary,CAPACITY_SERVER as SERVER,CAPAC
 import { deltaCreate,deltaPublish,deltaSession,deltaCandidate,deltaContext } from '../../../../packages/bridge-core/test/mbm002/playback-state-delta-fixture.js';
 
 test('真实Worker增量：默认512MiB新增session/UNKNOWN/202/ready逐字节等价，近1m及错误资格拒绝后自然关闭',{timeout:120000},async t=>{
-  const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&entry.startsWith('/Volumes/LifeWeave/'));
+  const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;assert.ok(typeof entry==='string'&&isFixturePath(entry, '/Volumes/LifeWeave/'));
   const port=createMobilePlaybackStateCodec({workerUrl:pathToFileURL(entry)});t.after(()=>port.close());
   let state=capacityHistory(),encoded=await port.encode(state,deltaContext(state)) as PlaybackStorageWithBase<EncodedPlaybackStorage>;
   for(const [index,phase]of ['session','create','preparing','ready'].entries()){

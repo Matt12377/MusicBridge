@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after, type TestContext } from 'node:test'
 import { Buffer } from 'node:buffer'
@@ -44,7 +45,7 @@ function record(relative = 'album/song.wav', signature = '1:2:3:4:5'): LocalAlbu
 const binding = (albumKey = 'directory-one'): LocalAlbumArtworkResourceBinding => ({ datasetId, rootId, albumKey, authority: hash('授权'), membership: hash('成员'), editionId: null, representativeTrackId: null })
 async function directory(t: TestContext) {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp'))
   const target = await fs.mkdtemp(path.join(temporary, 'artwork-resource-test-'))
   t.after(() => fs.rm(target, { recursive: true, force: true }))
   return target

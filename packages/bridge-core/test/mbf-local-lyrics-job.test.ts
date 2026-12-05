@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { LocalLyricsService } from '../src/collection/local-library-lyrics/service.js'
@@ -125,7 +126,7 @@ test('UI04原entry：同实际DatasetIdentity与SQLite原job冷回读只投影�
     import('node:fs/promises'), import('node:path'), import('../src/collection/repository.js'), import('../src/recording/backup-workflow-store.js'),
   ])
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const directory = await mkdtemp(path.join(await realpath(temporary), 'ui04-lyrics-original-')), file = path.join(directory, 'catalog.sqlite'), stateFile = path.join(directory, 'identity.sqlite')
   let repository = createCollectionRepository({ filePath: file }), state = createBackupWorkflowStore({ filePath: stateFile })
   repository.localCatalog.roots(); let identity = state.datasetIdentities.bind('default', file, false); repository.localCatalog.privateBindWorkbenchDataset(identity)

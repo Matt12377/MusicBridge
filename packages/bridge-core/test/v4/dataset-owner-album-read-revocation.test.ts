@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { Worker, MessageChannel } from 'node:worker_threads'
@@ -17,7 +18,7 @@ const immediate = (): Promise<void> => new Promise(resolve => setImmediate(resol
 /** 真Worker、实际Client/Worker协议、SQLite与测试自有FD；领域仅为受控Gate，不冒充正式Source许可。 */
 async function fixture(t: TestContext, phase: Phase) {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(temporary === '/Volumes/LifeWeave/Developer/CommandLine/tmp' || temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(temporary === fixtureTemporaryRoot() || isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'album-read-revocation-'))
   const sourcePath = path.join(directory, 'owned-source.bin'); await writeFile(sourcePath, Buffer.from('测试自有FD必须实际关闭'), { flag: 'wx', mode: 0o600 })
   const revocation = createDatasetOwnerReadRevocation(), gate = new Int32Array(new SharedArrayBuffer(4))

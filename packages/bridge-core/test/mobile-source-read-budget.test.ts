@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +12,7 @@ import { mobileLocalContentDigest, mobileTrackId } from '../src/mobile/local-alb
 import { seedMobileSqlWaveLibrary } from './helpers/mobile-sql-owned-wave-library.js';
 
 async function fixture(t: test.TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mousa-source-read-'));
   const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
   const datasetId = randomUUID(), ownerEpoch = randomUUID(), media = path.join(directory, '合成来源');

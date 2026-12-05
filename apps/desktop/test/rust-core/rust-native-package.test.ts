@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import { before, test } from 'node:test'
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, symlink, writeFile, link } from 'node:fs/promises'
@@ -15,7 +16,7 @@ before(async () => {
   assert.equal(process.platform, 'darwin', '本专项必须在真实 macOS 运行，不以 skip 替代。')
   assert.equal(process.arch, 'arm64', '本专项必须在真实 arm64 运行。')
   const tmp = await realpath(os.tmpdir())
-  assert.ok(tmp.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(tmp, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   assert.notEqual((await lstat('/Volumes/LifeWeave')).dev, (await lstat('/')).dev)
   const input = process.env.MUSIC_BRIDGE_RUST_RESOURCE_TEST_BINARY
   assert.ok(input && path.isAbsolute(input), '专项必须明确提供既有真实 Rust binary，不下载或编译替代。')

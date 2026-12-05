@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -21,7 +22,7 @@ after(() => closeRustMediaWorkerPool())
 const query: dto.LocalAlbumQuery = { query: '', rootId: null, filter: 'all', offset: 0, limit: 60 }
 async function fixture(t: test.TestContext, expectedArtworkCloseFailure?: RegExp, isBusy: () => boolean = () => false) {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成测试必须采用外置任务临时目录')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成测试必须采用外置任务临时目录')
   const directory = await mkdtemp(path.join(temporary, 'mbf-album-owner-')), media = path.join(directory, 'media'), file = path.join(directory, 'work.sqlite')
   await mkdir(path.join(media, 'one'), { recursive: true }); await mkdir(path.join(media, 'two'), { recursive: true })
   const audio = await readFile(new URL('./fixtures/mbrs003/audio/fixtures/core-wav.wav', import.meta.url))
@@ -395,7 +396,7 @@ function assertActualCoverFdsClosed(held: Awaited<ReturnType<typeof holdActualCo
 }
 
 test('专辑真实FD闭口证明：未关闭源拒绝，原close完成后不同文件复用仍可核验', async t => {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mbf-cover-fd-proof-'))
   let source: FileHandle | undefined, proof: ReturnType<typeof observeActualFileClose> | undefined, replacementFd: number | undefined
   t.after(async () => {

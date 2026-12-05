@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import {connect as tlsConnect} from 'node:tls'
 import {once} from 'node:events'
 import {Socket} from 'node:net'
@@ -24,8 +25,8 @@ import { loadOrCreateMobileIdentity, type MobileTlsIdentity } from '../../src/ma
 /** 实际 TLS/HTTP/原 wire decoder，backend 是受控叶接口，不声称实际 Owner/Auth 服务采用。 */
 let identity: MobileTlsIdentity, owned = ''
 before(async () => {
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir())
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir())
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
   owned = await mkdtemp(path.join(parent, 'mbm001-https-'))
   const key = randomBytes(32)
   identity = await loadOrCreateMobileIdentity({ directory: path.join(owned, 'identity'), hosts: ['127.0.0.1'], secretProtector: {

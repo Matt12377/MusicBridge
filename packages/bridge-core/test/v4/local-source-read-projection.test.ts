@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -178,7 +179,7 @@ test('Owner 来源 FIFO：授予在封口或代次变化后返回，必须收回
 test('Owner 来源 FIFO：已提交前缀的真实扫描排队时封口，暂停后冷恢复同任务且 checkpoint 不跳过', { timeout: 20_000 }, async t => {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-fifo-scan-close-')), media = path.join(directory, 'media'), file = path.join(directory, 'collection.sqlite');
   await mkdir(path.join(media, '专辑'), { recursive: true });
   const relatives = Array.from({ length: 40 }, (_, index) => `专辑/曲目${String(index).padStart(2, '0')}.wav`);

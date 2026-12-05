@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -27,7 +28,7 @@ function deferred() { let resolve!: () => void; const promise = new Promise<void
 // 只用外置合成目录、真实Repository/账本、原DatasetIdentityStore和真实SAB；不接Native、Provider、正式库或NAS。
 async function fixture(t: TestContext, count = 12) {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp'))
   const directory = await mkdtemp(path.join(temporary, 'lyrics-inventory-scope-')), media = path.join(directory, '合成空来源')
   await mkdir(media)
   const filePath = path.join(directory, 'collection.sqlite'), repository = createCollectionRepository({ filePath })

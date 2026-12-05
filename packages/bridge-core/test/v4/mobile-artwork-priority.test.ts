@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import { LocalFileSourcePool, AssetLease } from '../../src/stream/local-file-sou
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const dir = await mkdtemp(path.join(process.env.TMPDIR!, 'mobile-artwork-priority-')), media = path.join(dir, 'media'); await mkdir(media);
   // 只有解析器使用合成端口；FD、签名、批次和SQLite均走原生产链。
   const bytes = Buffer.alloc(2048); bytes.write('RIFF'); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVE', 8); await writeFile(path.join(media, 'source.wav'), bytes);

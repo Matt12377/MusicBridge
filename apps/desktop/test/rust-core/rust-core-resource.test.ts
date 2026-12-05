@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { before } from 'node:test'
 import { constants } from 'node:fs'
@@ -8,7 +9,7 @@ import path from 'node:path'
 import { resolveRustCoreResource, type RustCoreResourceOptions } from '../../src/main/rust-core-resource.js'
 import { createRustResourceManifest, RUST_RESOURCE_RELATIVE_ROOT, RUST_BINARY_RELATIVE_PATH } from '../../scripts/rust-native-package.mjs'
 
-const stage = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const stage = fixtureTemporaryRoot()
 const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
 let root: string, signedBinary: string
 

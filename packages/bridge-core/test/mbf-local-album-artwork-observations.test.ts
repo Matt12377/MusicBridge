@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -10,7 +11,7 @@ import type { LocalAlbumSqlArtworkObservation } from '../src/collection/local-al
 // 紧凑派生事实和真实独立SQLite；仅自有JPEG夹具，不创建音乐库或读取真实来源，不代表大规模性能测试。
 test('MBF封面计数：图片实际淘汰不删紧凑事实，关闭重开及scope清理保持隔离', async t => {
   const temporary = process.env.TMPDIR
-  if (!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成观察库须使用外置临时目录。')
+  if (!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')) throw new Error('合成观察库须使用外置临时目录。')
   const directory = await mkdtemp(path.join(temporary, 'mbf-artwork-observations-'))
   let store: ReturnType<typeof createLocalAlbumArtworkObservationStore> | undefined, display: ReturnType<typeof createLocalAlbumDisplayCache> | undefined
   t.after(async () => {

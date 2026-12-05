@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import fs from 'node:fs';
@@ -243,7 +244,7 @@ test('详情192上限、迟到Core与清理仍归原槽；未知/伪造父链及
 });
 
 test('真实loopback HTTPS详情401重放及Core409进入各自有限槽，并由原0600正式导出校验v3', async t => {
-  const temporary = process.env.TMPDIR ?? ''; assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  const temporary = process.env.TMPDIR ?? ''; assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const directory = await mkdtemp(path.join(temporary, 'track-preparation-fixture-')); t.after(() => rm(directory, { recursive: true, force: true }));
   // 仅合成开发身份；不读取任何用户证书、保险库或账号。
   const key = randomBytes(32); t.after(() => key.fill(0));

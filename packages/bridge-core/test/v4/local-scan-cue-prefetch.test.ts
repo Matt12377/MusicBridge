@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -31,8 +32,8 @@ type Lifecycle = CueSidecarBulkLifecycle | CueSidecarLifecycle;
 /** 仅内容解析port使用合成音频事实；授权、CUE真实Worker/FD、持久发现、SQL、Core票据和冻结账本均为原实现。 */
 async function fixture(t: TestContext, cap: 1 | 2 | 8 = 8, cues = 9) {
   const temporary = process.env.TMPDIR;
-  assert.ok(temporary && path.isAbsolute(temporary) && (temporary === '/Volumes/LifeWeave/Developer/CommandLine/tmp'
-    || temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/')));
+  assert.ok(temporary && path.isAbsolute(temporary) && (temporary === fixtureTemporaryRoot()
+    || isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/')));
   assert.ok((await lstat(temporary)).isDirectory()); assert.equal(await realpath(temporary), path.resolve(temporary));
   const directory = await mkdtemp(path.join(temporary, 'musicbridge-cue-prefetch-')), media = path.join(directory, 'media'); await mkdir(media);
   await writeFile(path.join(media, 'disc.wav'), Buffer.from('合成解析port输入'), { flag: 'wx', mode: 0o600 });

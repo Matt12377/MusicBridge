@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -20,7 +21,7 @@ const image: dto.LocalArtworkImage = { original: info, display: { ...info, dataU
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR
-  assert.ok(temporary && path.isAbsolute(temporary) && path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(temporary && path.isAbsolute(temporary) && isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await fs.mkdtemp(path.join(temporary, 'selected-artwork-')), media = path.join(directory, 'media'), filePath = path.join(directory, 'collection.sqlite')
   await fs.mkdir(media, { mode: 0o700 })
   const repository = createCollectionRepository({ filePath }), datasetId = randomUUID()

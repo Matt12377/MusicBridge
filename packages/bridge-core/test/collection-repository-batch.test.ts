@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, stat } from 'node:fs/promises';
@@ -18,7 +19,7 @@ const receipt = (overrides: Partial<CollectionReceiveRequest> = {}): CollectionR
 });
 
 async function fixture(t: test.TestContext) {
-  const externalRoot = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  const externalRoot = fixtureTemporaryRoot();
   if (process.platform === 'darwin' && path.resolve(temporaryRoot) !== externalRoot && !path.resolve(temporaryRoot).startsWith(`${externalRoot}/`)) {
     throw new Error('本机库存测试必须使用LifeWeave外置TMPDIR。');
   }

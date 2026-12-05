@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -25,7 +26,7 @@ const success = (): MetadataReadResult => ({ status: 'ok', parserVersion: RUST_M
 
 async function fixture(t: TestContext, count = 2) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'mousa41-backfill-active-')), file = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: file }); repository.list({ offset: 0, limit: 1 });
   const state = createBackupWorkflowStore({ filePath: path.join(directory, 'identity.sqlite') });
@@ -181,7 +182,7 @@ test('Reader自身排队期间撤库，原只读FD入口也会拒绝打开阶段
 });
 
 test('未提供数据集快照能力的领域仍拒绝重试完成快照', async t => {
-  const temporary = process.env.TMPDIR; assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  const temporary = process.env.TMPDIR; assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(temporary, 'mousa41-no-snapshot-'));
   const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
   const state = createBackupWorkflowStore({ filePath: path.join(directory, 'workflow.sqlite') });

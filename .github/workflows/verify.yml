@@ -189,8 +189,8 @@ jobs:
           const current=read(path.join(root,'native/library-watch/fsevents-helper.cpp'));
           const manifest=JSON.parse(read(path.join(temporary,'musicbridge-verify-watch-bundle/manifest.json')));
           if(!source.equals(current)||source.length!==manifest.source.bytes||digest(source)!==manifest.source.sha256)throw new Error('实际监听编译输入与当前CPP不符。');
-          const legal=path.join(app,'native/library-watch/darwin-arm64/legal');fs.mkdirSync(legal,{mode:0o700});
-          fs.writeFileSync(path.join(legal,'fsevents-helper.cpp'),source,{flag:'wx',mode:0o600});
+          const legalSource=path.join(app,'native/library-watch/darwin-arm64/legal/fsevents-helper.cpp');
+          if(!read(legalSource).equals(source))throw new Error('监听构建包内的源码与本次编译输入不符。');
           // 仅本次mirror的非Source构建输入；原生产build自行capture、逐叶校验与seal，不手写build metadata。
           fs.appendFileSync(path.join(root,'.git/info/exclude'),'\n/apps/desktop/native/cue-ffmpeg/\n/apps/desktop/native/local-audio-tags/\n/apps/desktop/native/library-watch/\n');
           console.log('三份当前原Native输入已供给；build身份由本次standard production build生成。');

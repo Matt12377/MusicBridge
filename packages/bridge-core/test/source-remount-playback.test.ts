@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -10,7 +11,7 @@ import { createSourceRemountProof, isSourceRemountProof, sourceRemountProofMatch
 import { openMobileDsdSource, verifyMobileDsdSource, closeMobileDsdSource, mobileDsdSourceIdentity } from '../src/mobile/dsd-converter.js';
 
 async function fixture(t: test.TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'source-remount-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
   const relative='音频.wav', file=path.join(directory,relative), bytes=Buffer.alloc(96);

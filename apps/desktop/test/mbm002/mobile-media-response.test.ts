@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { before, after } from 'node:test'
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
@@ -277,8 +278,8 @@ test('002已过期/预取消/释放失败拒绝且安全错误不包含底层私
 
 let identity: MobileTlsIdentity, owned = ''
 before(async () => {
-  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : os.tmpdir())
-  if (process.platform === 'darwin' && !parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
+  const parent = process.env.TMPDIR ?? (process.platform === 'darwin' ? fixtureTemporaryRoot() : os.tmpdir())
+  if (process.platform === 'darwin' && !isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/')) throw new Error('合成材料必须使用外置目录。')
   owned = await mkdtemp(path.join(parent, 'mbm002-media-https-'))
   const key = randomBytes(32)
   identity = await loadOrCreateMobileIdentity({ directory: path.join(owned, 'identity'), hosts: ['127.0.0.1'], secretProtector: {

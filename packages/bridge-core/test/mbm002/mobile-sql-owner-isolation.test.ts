@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -16,7 +17,7 @@ const query = (q = '不存在的合成检索'): MobileOwnerCatalogRequest => ({ 
 
 async function fixture(t: test.TestContext, completeLibrary = false) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '合成数据库只能写外置临时根。');
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'), '合成数据库只能写外置临时根。');
   const directory = await mkdtemp(path.join(temporary, 'mac72-mobile-sql-'));
   const buffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 7), gate = new Int32Array(buffer);
   const channel = new MessageChannel(), events: Array<{ type: string; [key: string]: unknown }> = [];

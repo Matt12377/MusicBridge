@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createCipheriv, createDecipheriv, randomBytes, X509Certificate } from 'node:crypto'
@@ -22,7 +23,7 @@ function protector(): MobileSecretProtector {
   }
 }
 async function fixture(t: test.TestContext) {
-  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir())
+  const parent = process.platform === 'darwin' ? fixtureTemporaryRoot() : path.resolve(os.tmpdir())
   const directory = await mkdtemp(path.join(parent, 'mousa-tail-tls-'))
   t.after(async () => {
     assert.equal(path.dirname(path.resolve(directory)), parent)

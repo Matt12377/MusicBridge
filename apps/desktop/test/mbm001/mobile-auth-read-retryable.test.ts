@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { before, after, type TestContext } from 'node:test';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -17,7 +18,7 @@ const SERVER = 'server.auth-read-fixture', DATASET = 'dataset.auth-read-fixture'
 let identity: MobileTlsIdentity, owned = '';
 before(async () => {
   const temporaryRoot = process.env.TMPDIR;
-  if (!temporaryRoot?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/')) {
+  if (!isFixturePath(temporaryRoot, '/Volumes/LifeWeave/Developer/CommandLine/')) {
     throw new Error('合成TLS材料必须保存在外置工作目录。');
   }
   owned = await mkdtemp(path.join(temporaryRoot, 'auth-read-retry-'));

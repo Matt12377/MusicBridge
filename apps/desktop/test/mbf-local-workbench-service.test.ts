@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import { createLocalWorkbenchManagementBoundary, createLocalWorkbenchMainAssembly, type LocalWorkbenchRootMainAuthor, type LocalWorkbenchRootMainRequest, type LocalWorkbenchMainPreparationContext } from '../src/main/local-library-workbench/service.js'
 import { createLocalLyricsMainService, createLocalLyricsMainProviderBridge, type LocalLyricsProviderMainContext } from '../src/main/local-library-workbench/lyrics-service.js'
 import { lyricsPhysicalDigest, type LocalLyricsPhysicalBinding } from '../../../packages/bridge-core/src/library/lyrics-source-format.js'
@@ -804,7 +805,7 @@ class Directory418Port implements SourceWritesUtilityPort {
 const directory418Ui=():SourceWorkbenchDirectoryUi=>captureSourceWorkbenchDirectoryUi({family:'management',command:'library.import.prepare',commandId:null,requestSha256:lyricsPhysicalDigest({command:'library.import.prepare',payload:{}})})
 function directory418Binding(ui=directory418Ui()):SourceWorkbenchDirectoryBinding{const now=Date.now();return captureSourceWorkbenchDirectoryBinding({datasetId:main407Dataset,ownerEpoch:main407Epoch,childGeneration:1,kind:ui.family==='management'?'library':'cue',choiceId:randomUUID(),revision:'a'.repeat(64),issuedAtMs:now,expiresAtMs:now+600000,originalUi:ui})}
 function directory418Reply(q:SourceWorkbenchDirectoryRequest,physical:SourceWorkbenchDirectoryPhysical|null,decision:SourceWorkbenchDirectoryReply['decision']='approved'):SourceWorkbenchDirectoryReply{return captureSourceWorkbenchDirectoryReply({version:1,type:'workbench-directory-reply',purpose:'WORKBENCH_DIRECTORY',requestId:q.requestId,sequence:q.sequence,authorityId:q.authorityId,command:q.command,binding:q.binding,ui:q.ui,requestSha256:lyricsPhysicalDigest(q),decision,nonce:decision==='approved'?randomUUID():null,validUntilMs:decision==='approved'?q.binding.expiresAtMs:null,physical:decision==='approved'?physical:null})}
-async function directory418Path(label:string){const parent=process.env.TMPDIR;if(!parent?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw Error('418隔离目录必须在外置LifeWeave');return mkdtemp(path.join(parent,label+'-'))}
+async function directory418Path(label:string){const parent=process.env.TMPDIR;if(!isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw Error('418隔离目录必须在外置LifeWeave');return mkdtemp(path.join(parent,label+'-'))}
 
 async function directory418Fixture(t:test.TestContext,includeDomain=true){
   const directory=await directory418Path('directory418'),library=path.join(directory,'library'),target=path.join(directory,'target');await mkdir(library);await mkdir(target)

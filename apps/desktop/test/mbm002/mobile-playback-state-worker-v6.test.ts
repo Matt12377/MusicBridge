@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -13,7 +14,7 @@ import { MOBILE_PLAYBACK_DEFAULT_LIMITS as limits } from '../../../../packages/b
 // 合成全历史；真实本代production entry，没有真实Owner数据或凭据。
 test('v6 Worker：512/64/4与空环境下冷读及session/UNKNOWN/publish真实补丁等价，关闭等待实际退出', {timeout:120_000}, async t => {
   const entry=process.env.MUSIC_BRIDGE_PLAYBACK_CODEC_TEST_ENTRY;
-  assert.ok(typeof entry==='string'&&entry.startsWith('/Volumes/LifeWeave/'));
+  assert.ok(typeof entry==='string'&&isFixturePath(entry, '/Volumes/LifeWeave/'));
   const file=entry;
   let worker:Worker|undefined, exited:number|undefined;
   const port=createMobilePlaybackStateCodec({workerFactory:()=>{

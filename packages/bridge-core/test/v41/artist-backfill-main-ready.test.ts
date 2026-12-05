@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +16,7 @@ async function fixture(t: TestContext, deferredBoot = true) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const temporary = path.join(process.env.DEV_BUILD_ROOT ?? '/Volumes/LifeWeave/Developer/CommandLine', 'tmp');
   assert.ok(path.isAbsolute(temporary));
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp'));
   await mkdir(temporary, { recursive: true });
   const directory = await mkdtemp(path.join(temporary, 'mousa41-backfill-main-ready-'));
   const datasetId = randomUUID();

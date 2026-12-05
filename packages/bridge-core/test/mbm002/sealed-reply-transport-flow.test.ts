@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -28,7 +29,7 @@ class NativePort implements CoreMessagePort {
   postMessage(value: unknown) { this.port.postMessage(value); }
 }
 async function fixture(t: TestContext) {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, 'sealed-transport-')); fs.chmodSync(directory, 0o700);
   const ownerChannel = new MessageChannel(), worker = new EventEmitter(), reasons: string[] = [];
   Object.assign(worker, { postMessage(value: unknown) { ownerChannel.port1.postMessage(value); } });

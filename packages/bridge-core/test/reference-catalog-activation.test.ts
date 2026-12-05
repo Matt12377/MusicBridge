@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, stat } from 'node:fs/promises';
@@ -22,7 +23,7 @@ function publish(repository: ReturnType<typeof createCollectionRepository>, sour
   return repository.catalog.publishRevision({ ...request, commandId: randomUUID(), baselineFingerprint: preview.baselineFingerprint, userConfirmed: true });
 }
 async function fixture(t: test.TestContext, size = 80, modelCount = 0, zip = false) {
-  const externalRoot = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  const externalRoot = fixtureTemporaryRoot();
   const temporaryRoot = path.resolve(os.tmpdir());
   if (process.platform === 'darwin' && temporaryRoot !== externalRoot && !temporaryRoot.startsWith(`${externalRoot}/`)) {
     throw new Error('本机目录校验测试必须使用 LifeWeave 外置 TMPDIR。');

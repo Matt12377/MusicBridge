@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
@@ -15,7 +16,7 @@ import { readLibraryOperationLine } from '../../src/shared/library-operation-log
 
 const query: LocalAlbumSqlMobileQuery = { kind: 'members', offset: 0, limit: 10, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null };
 async function fixture(t: test.TestContext, fault = 'normal') {
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'mobile-sql-actor-')), databaseFile = path.join(directory, 'catalog.sqlite');
   const repository = createCollectionRepository({ filePath: databaseFile }), datasetId = randomUUID();
   const seeded = await seedMobileSqlWaveLibrary(repository, datasetId, path.join(directory, '受控来源'));

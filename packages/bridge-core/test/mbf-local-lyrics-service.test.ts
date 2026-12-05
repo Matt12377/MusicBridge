@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { LocalLyricsService } from '../src/collection/local-library-lyrics/service.js'
@@ -149,7 +150,7 @@ import {createCueSyntheticWave} from '../src/library/local-cue-format-qualificat
 
 /** 同一个受控SQLite与自有源目录；这些纯SQL例不自签Native或Source写许可。 */
 async function rootJournal430(t:import('node:test').TestContext){
-  assert.ok(process.env.TMPDIR?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'))
+  assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/'))
   const dir=await mkdtemp(path.join(process.env.TMPDIR!,'lyrics-root430-'));for(const name of ['source','stage'])await mkdir(path.join(dir,name),{mode:0o700})
   const datasetId=randomUUID(),epoch=randomUUID(),file=dir+'/catalog.sqlite';let alive=true
   const identity={datasetId,assertCurrent(){assert.ok(alive)}};let repository=createCollectionRepository({filePath:file,stagingRoot:dir+'/stage'})

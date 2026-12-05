@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -30,7 +31,7 @@ const realOpen = fs.openSync, realClose = fs.closeSync;
 /** 合成目录/事实端口只验证调度；物理资格仍实际打开外盘自建WAVE文件，绝不读取用户媒体。 */
 function fixture(t: TestContext, count = 101) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const directory = fs.mkdtempSync(path.join(temporary, 'mac60-catalog-'));
   fs.chmodSync(directory, 0o700);
   const media = path.join(directory, 'media'), state = path.join(directory, 'state');

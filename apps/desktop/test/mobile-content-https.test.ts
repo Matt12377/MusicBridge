@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { before, after } from 'node:test';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
@@ -20,7 +21,7 @@ interface Row { operationId:string;role:string;context:string;method:string;path
   request:{headers:MobileHeaderPairs;query:MobileHeaderPairs;body:BodyFile|null};response:{status:number;body:BodyFile} }
 let identity:MobileTlsIdentity, owned='', manifest:{cases:Row[];contexts:Record<string,MobileWireCodecContext>};
 const fixtures=new URL('../../../packages/contracts/mobile/fixtures/',import.meta.url);
-before(async()=>{const parent=process.env.TMPDIR??os.tmpdir();if(process.platform==='darwin'&&!parent.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw new Error('测试必须使用外置临时目录。');
+before(async()=>{const parent=process.env.TMPDIR??os.tmpdir();if(process.platform==='darwin'&&!isFixturePath(parent, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw new Error('测试必须使用外置临时目录。');
   owned=await mkdtemp(path.join(parent,'mbm004-https-'));const key=randomBytes(32);
   identity=await loadOrCreateMobileIdentity({directory:path.join(owned,'identity'),hosts:['127.0.0.1'],secretProtector:{
     encryptString(value){const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,iv),body=Buffer.concat([cipher.update(value,'utf8'),cipher.final()]);return Buffer.concat([iv,cipher.getAuthTag(),body]);},

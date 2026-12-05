@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict'
 import test, { before } from 'node:test'
 import { createHash } from 'node:crypto'
@@ -15,7 +16,7 @@ before(async () => {
   const temporary = process.env.TMPDIR
   assert.ok(temporary && path.isAbsolute(temporary), '测试必须显式使用外置临时根。')
   const canonical = await realpath(temporary)
-  assert.ok(canonical === '/Volumes/LifeWeave/Developer/CommandLine/tmp' || canonical.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(canonical === fixtureTemporaryRoot() || isFixturePath(canonical, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   assert.equal((await lstat(canonical)).dev, (await lstat('/Volumes/LifeWeave')).dev)
   assert.notEqual((await lstat('/Volumes/LifeWeave')).dev, (await lstat('/')).dev)
   root = await mkdtemp(path.join(canonical, 'packaged-bootstrap-'))

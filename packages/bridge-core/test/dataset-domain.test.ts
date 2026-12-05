@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -237,7 +238,7 @@ async function artwork715Display():Promise<artwork715Dto.LocalArtworkImage> {
 }
 /** 两轨来自已封自有FLAC；hasArtwork由实际提取的coverEvidence经原scan SQL产生。 */
 async function artworkDomainFixture715(t:test.TestContext,coveredIndex:number=1){
-  const temporary=process.env.TMPDIR;assert.ok(temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  const temporary=process.env.TMPDIR;assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory=await mkdtemp(path.join(temporary!,'artwork-domain715-')),media=path.join(directory,'source'),albumDirectory=path.join(media,'两轨专辑');
   await artwork715Mkdir(albumDirectory,{recursive:true,mode:0o700});await artwork715Mkdir(path.join(directory,'staging'),{mode:0o700});
   const rawManifest=await artwork715ReadFile(new URL('./fixtures/mbrs003/audio/manifest.json',import.meta.url));assert.equal(artwork715Sha(rawManifest),'5e4157b8fa3428a82def6c128e5e60dce3cc90186b804d835c9be8e957c8feb1');

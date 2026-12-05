@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, chmodSync, rmSync } from 'node:fs';
 import path from 'node:path';
@@ -54,7 +55,7 @@ function channel<I, O>(handler: (value: I) => Promise<O>) {
 
 async function fixture(t: TestContext) {
   const temporary = process.env.TMPDIR;
-  assert.ok(typeof temporary === 'string' && temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  assert.ok(typeof temporary === 'string' && isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const directory = mkdtempSync(path.join(temporary, 'mac61-precise-')); chmodSync(directory, 0o700);
   const repository = createCollectionRepository({ filePath: path.join(directory, 'collection.sqlite') });
   const domain = createTestDatasetDomain({ collectionRepository: repository,

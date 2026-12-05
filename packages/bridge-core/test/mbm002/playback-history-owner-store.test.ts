@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
@@ -54,7 +55,7 @@ function initialState(): PlaybackState {
 }
 function fixture(t: TestContext, seed = true) {
   const directory = mkdtempSync(path.join(tmpdir(), 'musicbridge-history-owner-'));
-  if (process.platform === 'darwin') assert.ok(directory.startsWith('/Volumes/LifeWeave/Developer/CommandLine/'));
+  if (process.platform === 'darwin') assert.ok(isFixturePath(directory, '/Volumes/LifeWeave/Developer/CommandLine/'));
   const key = new Uint8Array(Array.from({ length: 32 }, (_, index) => index + 1)), crypto = createMobileAuthCrypto(key); key.fill(0);
   const legacy = createMobileSealedStateStore({ directory, datasetId: DATASET, namespace: 'playback', assertCurrent() {} });
   const original = initialState();
