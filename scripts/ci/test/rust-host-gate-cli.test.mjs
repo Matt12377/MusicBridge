@@ -8,12 +8,14 @@ import vm from 'node:vm';
 for (const [name, modes] of [['rust-main-host-gate.mjs', ['build', 'components', 'electron']], ['rust-collection-host-gate.mjs', ['build', 'electron', 'acceptance']]]) {
   const source = readFileSync(new URL('../../../apps/desktop/scripts/' + name, import.meta.url), 'utf8');
   const cli = source.slice(source.indexOf('const values ='), source.indexOf('const storage ='));
-  function parse(args) { return JSON.parse(JSON.stringify(vm.runInNewContext('(function(){\n' + cli + '\nreturn { output, mode }; })()', { assert, path, process: { argv: ['node', name, ...args] } }))); }
+  function parse(args) { return JSON.parse(JSON.stringify(vm.runInNewContext('(function(){\n' + cli + '\nreturn { appDirectory, output, mode }; })()', { assert, path, process: { argv: ['node', name, ...args] } }))); }
   test(name + '默认与显式build同义，唯一模式各可解析', () => {
-    const output = path.join(process.env.TMPDIR, 'musicbridge-cli-new-host');
-    assert.deepEqual(parse(['--output=' + output]), { output, mode: 'build' });
-    assert.deepEqual(parse(['--output=' + output, '--mode=build']), { output, mode: 'build' });
-    for (const mode of modes) assert.equal(parse(['--output=' + output, '--mode=' + mode]).mode, mode);
+    const appDirectory = path.join(process.env.TMPDIR, 'musicbridge-cli-new-host');
+    const output = path.join(appDirectory, 'dist');
+    assert.deepEqual(parse(['--output=' + appDirectory]), { appDirectory, output, mode: 'build' });
+    for (const mode of modes) {
+      assert.deepEqual(parse(['--output=' + appDirectory, '--mode=' + mode]), { appDirectory, output, mode });
+    }
     assert.doesNotMatch(source, /mode\s*===\s*['"]all['"]/u);
     assert.doesNotMatch(source.match(/用法[^\n]+/u)?.[0] ?? '', /\|all/u);
     for (const mode of modes) assert.match(source, new RegExp("if \\(mode === '" + mode + "'\\)"));
@@ -22,7 +24,12 @@ for (const [name, modes] of [['rust-main-host-gate.mjs', ['build', 'components',
     const output = path.join(process.env.TMPDIR, 'musicbridge-cli-new-host');
     for (const mode of ['all', 'unknown', name.startsWith('rust-main') ? 'acceptance' : 'components']) assert.throws(() => parse(['--output=' + output, '--mode=' + mode]));
     assert.throws(() => parse(['--mode=build'])); assert.throws(() => parse(['--output=' + output, '--mode=build', '--unexpected=true']));
-    assert.ok(source.indexOf('const storage =') < source.indexOf('await mkdir(output)'));
+    const firstWrite = source.search(/await\s+mkdir\(/u);
+    assert.ok(firstWrite > 0);
+    for (const directory of ['appDirectory', 'output']) {
+      const validation = source.indexOf('storage.check(' + directory + ')');
+      assert.ok(validation >= 0 && validation < firstWrite, '必须先验证目录再写入：' + directory);
+    }
   });
 }
 test('现有完整Rust producer保持两显式build，CLI修整不引入第二pipeline', () => {
