@@ -3326,7 +3326,7 @@ test('搜索原生曲目连续点击只派发一次播放，失败后可以重�
   })
   await sidebarSearch().fill('synthetic')
   await sidebarSearch().press('Enter')
-  await page.locator('.search-album-card').filter({ hasText: '合成原生专辑' }).click()
+  await page.getByRole('button', { name: '合成原生专辑 · Roon', exact: true }).click()
   const play = page.getByRole('button', { name: '播放 合成原生歌曲', exact: true })
   await expect(play).toBeVisible()
   await play.evaluate(button => {
@@ -3459,7 +3459,8 @@ test('Roon 自动续播事件更新底栏及正在播放页，不残留第一首
   await page.getByRole('button', { name: '退出全屏播放' }).click()
   await expect(page.locator('.global-player')).toContainText('Roon 队列外歌曲')
   await expect(page.locator('.global-player')).not.toContainText('本地第一首')
-  await expect(page.locator('.global-player')).toContainText('3:30')
+  const progress = page.locator('.global-player').getByRole('slider', { name: '播放栏进度', exact: true })
+  await expect(progress).toHaveAttribute('aria-valuetext', / \/ 3:30$/u)
   await expect(page.locator('.global-player').getByRole('button', { name: '上一首', exact: true })).toBeEnabled()
   await expect(page.locator('.global-player').getByRole('button', { name: '下一首', exact: true })).toBeEnabled()
   await expect(page.locator('.home-view').getByRole('button', { name: '播放 Roon 队列外歌曲', exact: true })).toHaveCount(0)
