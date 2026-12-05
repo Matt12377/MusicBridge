@@ -5,7 +5,7 @@ use crate::protocol::{Failure, RemoteReader, Result};
 // RIFF 已核实整块边界。先读帧头；不支持的图片或超限图片只占配额，不读取其主体。
 fn read_picture(reader: &mut RemoteReader<'_>, at: u64, size: usize, tags: &mut Tags, artwork: bool, old: bool) -> Result<()> {
     if size == 0 { return Ok(()); }
-    let prefix = reader.range(at, size.min(reader.budget.text_field_bytes + 272))?;
+    let prefix = reader.range(at, size.min(2 * reader.budget.text_field_bytes + 272))?;
     let encoding = prefix[0];
     let desc = if old { 5 } else {
         let Some(end) = prefix.iter().skip(1).take(256).position(|b| *b == 0) else { return Ok(()); };

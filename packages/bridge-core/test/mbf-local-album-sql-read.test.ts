@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../scripts/ci/test-storage-paths.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -345,7 +346,7 @@ test('启动Compact候选：restore之后发生SQL写，或首读末屏障失败
 
 for (const mode of ['持久缓存', 'Owner可信RAM'] as const) test(`启动Compact真实Repository交接：${mode}经过ZIP推进及prepare保存后首屏跳过完整分组`, async t => {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(path.resolve(temporary) === '/Volumes/LifeWeave/Developer/CommandLine/tmp' || path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(path.resolve(temporary) === '/Volumes/LifeWeave/Developer/CommandLine/tmp' || isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'mbf-compact-startup-')), media = path.join(directory, '自有合成来源'), file = path.join(directory, 'work.sqlite')
   await mkdir(media)
   const sourceRepository = createCollectionRepository({ filePath: file }), owners: ReturnType<typeof createLocalAlbumOwnerService>[] = []
@@ -526,7 +527,7 @@ test('精确页缓存：catalog及scan写入和rollback及schema水位变化均�
 
 test('精确页缓存：外部commit由data_version失效，命中后水位变化仍拒绝本次返回', async t => {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary))
-  if (process.platform === 'darwin') assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'album-page-cache-')), file = path.join(directory, 'synthetic.sqlite')
   const value = track(1, '连接/01.flac'), f = fixture(t, { tracks: [value], databasePath: file }), reader = f.reader(), request = query()
   const other = new DatabaseSync(file)
@@ -970,7 +971,7 @@ test('MBF SQL：原guard内只封送实际闭集code，未知与原预算异常�
 
 test('MBF SQL 原guard接入：真实Repository在缺图观察后保留稳定来源封面请求，原未知错误仍安全拒绝',async t=>{
   const temporary=process.env.TMPDIR
-  if(!temporary?.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw new Error('本测试须使用外置任务临时目录。')
+  if(!isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))throw new Error('本测试须使用外置任务临时目录。')
   const directory=await mkdtemp(path.join(temporary,'mbf-album-sql-guard-')),sourceDir=path.join(directory,'自有合成来源')
   await mkdir(sourceDir)
   let unknownFailure=false,artworkCalls=0
@@ -1748,7 +1749,7 @@ test('有序页索引：主库write、事务rollback与schema改变均完整重�
 })
 
 test('有序页索引：另一真实SQLite连接commit由data_version丢弃全集纯输出', async t => {
-  const temporary=process.env.TMPDIR;assert.ok(temporary&&path.isAbsolute(temporary));if(process.platform==='darwin')assert.ok(temporary.startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  const temporary=process.env.TMPDIR;assert.ok(temporary&&path.isAbsolute(temporary));if(process.platform==='darwin')assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory=await mkdtemp(path.join(temporary,'ordered-album-pages-')),file=path.join(directory,'synthetic.sqlite')
   const values=Array.from({length:13},(_,index)=>track(index+1,`外部${index+1}/01.flac`)),f=fixture(t,{tracks:values,databasePath:file}),other=new DatabaseSync(file)
   t.after(async()=>{if(other.isOpen)other.close();if(f.db.isOpen)f.db.close();await rm(directory,{recursive:true})})

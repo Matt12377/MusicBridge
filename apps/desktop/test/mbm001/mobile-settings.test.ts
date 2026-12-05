@@ -1,3 +1,4 @@
+import { fixtureTemporaryRoot } from '../../../../scripts/ci/test-storage-paths.mjs'
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -217,7 +218,7 @@ test('开机主地址晚到：restore 时接口或核心未就绪，就绪后自
   syncBuiltinESMExports();
   t.after(() => { interfaces.mock.restore(); syncBuiltinESMExports(); });
 
-  const parent = process.platform === 'darwin' ? '/Volumes/LifeWeave/Developer/CommandLine/tmp' : path.resolve(os.tmpdir());
+  const parent = process.platform === 'darwin' ? fixtureTemporaryRoot() : path.resolve(os.tmpdir());
   const directory = mkdtempSync(path.join(parent, 'mousa-late-host-'));
   const key = randomBytes(32), datasetId = 'ds:late-host-test';
   const protector = {

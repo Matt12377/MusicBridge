@@ -1,3 +1,4 @@
+import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs'
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -24,7 +25,7 @@ const rejected = (relative: string): ScanPreparedItem => ({ relative, signature:
 
 async function fixture(t: TestContext) {
   const storage = buildStoragePolicy(), temporary = storage.check(process.env.TMPDIR!, { mustExist: true })
-  assert.ok(path.resolve(temporary).startsWith('/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
+  assert.ok(isFixturePath(path.resolve(temporary), '/Volumes/LifeWeave/Developer/CommandLine/tmp/'))
   const directory = await mkdtemp(path.join(temporary, 'mb-scan-one-call-codec-')); storage.check(directory, { mustExist: true })
   const sourceDirectory = path.join(directory, '合成空来源'); await mkdir(sourceDirectory)
   const file = path.join(directory, 'collection.sqlite')

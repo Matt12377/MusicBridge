@@ -1,0 +1,83 @@
+name: 准备桌面原生工具
+description: 核验固定的源码、签名和构建清单
+runs:
+  using: composite
+  steps:
+    - name: 下载并核验固定版本源码与发布签名
+      shell: bash
+      working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}/packages/bridge-core
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = 'arm64'
+        node --import tsx/esm --input-type=module <<'NODE'
+        import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+        import { createHash } from 'node:crypto';
+        import path from 'node:path';
+        import { CUE_NATIVE_SOURCE_INPUTS } from './src/library/cue-ffmpeg-build-policy.ts';
+        const root=path.join(process.env.RUNNER_TEMP,'musicbridge-verify-native-inputs');
+        mkdirSync(root,{mode:0o700});
+        const rows=[...CUE_NATIVE_SOURCE_INPUTS,
+          {archive:'taglib-2.3.2.tar.gz',url:'https://taglib.org/releases/taglib-2.3.2.tar.gz',bytes:1799985,sha256:'3ca2d8afaa7f1cf7f6ed10e511ebc368bfacd6dcaa3dbfa690b89e502e8963dc'},
+          {archive:'ffmpeg-8.1.2.tar.xz.asc',url:'https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz.asc',bytes:520,sha256:'0a0963fccd70597838073f3e31b20f4a4d8cc2b5e577472c9a5a1f22624246f8'},
+          {archive:'ffmpeg-devel.asc',url:'https://ffmpeg.org/ffmpeg-devel.asc',bytes:1709,sha256:'397b3becedcd5a98769967ff1ff8501ddc89f8368b8f766e4701377d7dbaabe5'}];
+        const began=performance.now();
+        for(const row of rows){
+          if(performance.now()-began>=180000)throw new Error('固定Native输入整体期限已到。');
+          const file=path.join(root,row.archive);let bytes;
+          if(existsSync(file))bytes=readFileSync(file);
+          else{
+            const response=await fetch(row.url,{signal:AbortSignal.timeout(30000)});if(!response.ok)throw new Error('官方固定输入请求失败。');
+            const reader=response.body.getReader(),chunks=[];let length=0;
+            try{while(true){const part=await reader.read();if(part.done)break;length+=part.value.length;
+              if(length>row.bytes)throw new Error('固定输入长度超过原记录。');chunks.push(Buffer.from(part.value));}}
+            finally{await reader.cancel();}
+            bytes=Buffer.concat(chunks,length);
+            if(bytes.length!==row.bytes||createHash('sha256').update(bytes).digest('hex')!==row.sha256)throw new Error('固定输入全SHA/长度不符。');
+            writeFileSync(file,bytes,{flag:'wx',mode:0o600});
+          }
+          if(bytes.length!==row.bytes||createHash('sha256').update(bytes).digest('hex')!==row.sha256)throw new Error('已有固定输入不符。');
+        }
+        NODE
+        mkdir -m 700 "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp"
+        gpg --homedir "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp" --batch --no-autostart --import "$RUNNER_TEMP/musicbridge-verify-native-inputs/ffmpeg-devel.asc" > "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp-import.log" 2>&1
+        gpg --homedir "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp" --batch --no-autostart --status-fd 1 --verify "$RUNNER_TEMP/musicbridge-verify-native-inputs/ffmpeg-8.1.2.tar.xz.asc" "$RUNNER_TEMP/musicbridge-verify-native-inputs/ffmpeg-8.1.2.tar.xz" > "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp-verify.log" 2>&1
+        grep -F '[GNUPG:] VALIDSIG FCF986EA15E6E293A5644F10B4322F04D67658D8 ' "$RUNNER_TEMP/musicbridge-verify-native-inputs/pgp-verify.log"
+
+    - name: 构建 CUE、标签与目录监听工具
+      shell: bash
+      working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}/packages/bridge-core
+      run: |
+        set -euo pipefail
+        node --import tsx/esm ../../scripts/native/build-cue-ffmpeg.mjs "$RUNNER_TEMP/musicbridge-verify-native-inputs/ffmpeg-8.1.2.tar.xz" "$RUNNER_TEMP/musicbridge-verify-native-inputs/libogg-1.3.6.tar.xz" "$RUNNER_TEMP/musicbridge-verify-native-inputs/libvorbis-1.3.7.tar.xz" "$RUNNER_TEMP/musicbridge-verify-native-inputs/opus-1.6.1.tar.gz" "$RUNNER_TEMP/musicbridge-verify-native-inputs/lame-4.0.tar.gz" "$RUNNER_TEMP/musicbridge-verify-cue-bundle" "$RUNNER_TEMP/musicbridge-verify-cue-build"
+        node --import tsx/esm ../../scripts/native/build-local-audio-tags.mjs "$RUNNER_TEMP/musicbridge-verify-native-inputs/taglib-2.3.2.tar.gz" "$RUNNER_TEMP/musicbridge-verify-tags-bundle" "$RUNNER_TEMP/musicbridge-verify-tags-build"
+
+    - name: 将已核验的工具放入本次桌面构建
+      shell: bash
+      working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}/packages/bridge-core
+      run: |
+        set -euo pipefail
+        node ../../scripts/native/build-library-watch.mjs "$RUNNER_TEMP/musicbridge-verify-watch-bundle" "$RUNNER_TEMP/musicbridge-verify-watch-build"
+        node --input-type=module <<'NODE'
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import { createHash } from 'node:crypto';
+        const root=path.resolve('../..'), app=path.join(root,'apps/desktop'), temporary=process.env.RUNNER_TEMP;
+        const packages=[['musicbridge-verify-cue-bundle','cue-ffmpeg'],['musicbridge-verify-tags-bundle','local-audio-tags'],['musicbridge-verify-watch-bundle','library-watch']];
+        const read=file=>fs.readFileSync(file), digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+        for(const [source,name] of packages){
+          const from=path.join(temporary,source),target=path.join(app,'native',name,'darwin-arm64');
+          if(fs.existsSync(target))throw new Error('当前Source Native输入目录必须新建。');
+          fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});
+          fs.cpSync(from,target,{recursive:true,dereference:false,errorOnExist:true,force:false});
+          if(!read(path.join(from,'manifest.json')).equals(read(path.join(target,'manifest.json'))))throw new Error('原Native manifest复制漂移。');
+        }
+        const source=read(path.join(temporary,'musicbridge-verify-watch-build','fsevents-helper.cpp'));
+        const current=read(path.join(root,'native/library-watch/fsevents-helper.cpp'));
+        const manifest=JSON.parse(read(path.join(temporary,'musicbridge-verify-watch-bundle/manifest.json')));
+        if(!source.equals(current)||source.length!==manifest.source.bytes||digest(source)!==manifest.source.sha256)throw new Error('实际监听编译输入与当前CPP不符。');
+        const legalSource=path.join(app,'native/library-watch/darwin-arm64/legal/fsevents-helper.cpp');
+        if(!read(legalSource).equals(source))throw new Error('监听构建包内的源码与本次编译输入不符。');
+        // 仅本次mirror的非Source构建输入；原生产build自行capture、逐叶校验与seal，不手写build metadata。
+        fs.appendFileSync(path.join(root,'.git/info/exclude'),'\n/apps/desktop/native/cue-ffmpeg/\n/apps/desktop/native/local-audio-tags/\n/apps/desktop/native/library-watch/\n');
+        console.log('三份当前原Native输入已供给；build身份由本次standard production build生成。');
+        NODE

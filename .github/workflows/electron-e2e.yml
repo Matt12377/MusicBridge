@@ -92,6 +92,10 @@ jobs:
         working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}
         run: corepack pnpm@10.17.1 install --frozen-lockfile --ignore-scripts
 
+      - name: 准备当前发行线的桌面原生工具
+        if: needs.line.outputs.line == 'current'
+        uses: ./.github/actions/desktop-native
+
       - name: Prepare fresh Core fixed Worker before existing Electron gates
         if: steps.ci-metadata.outputs.repairMode != 'reuse-s165' && steps.ci-repair.outputs.repairMode != 'reuse-s165' && steps.ci-mode.outputs.mode != 'report-only'
         working-directory: ${{ env.MUSIC_BRIDGE_BUILD_WORKSPACE }}

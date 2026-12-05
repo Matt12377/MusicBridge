@@ -466,11 +466,13 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
   assert.equal(jpeg.subarray(0, 3).toString('hex'), 'ffd8ff');
   assert.equal(webp.subarray(0, 4).toString('ascii'), 'RIFF'); assert.equal(webp.subarray(8, 12).toString('ascii'), 'WEBP');
 
-  type Picture = Readonly<{ mime: string; data: Buffer; description?: string }>;
+  type Picture = Readonly<{ mime: string; data: Buffer; description?: string; utf16?: boolean }>;
   const wave = (pictures: readonly Picture[]): Buffer => {
     const apic = pictures.map((picture, index) => {
-      const payload = Buffer.concat([Buffer.from([3]), Buffer.from(picture.mime, 'ascii'), Buffer.from([0, 3]),
-        Buffer.from(picture.description ?? `合成可选封面 ${index}`, 'utf8'), Buffer.from([0]), picture.data]);
+      const text = picture.description ?? `合成可选封面 ${index}`;
+      const description = picture.utf16 ? Buffer.from('\uFEFF' + text, 'utf16le') : Buffer.from(text, 'utf8');
+      const payload = Buffer.concat([Buffer.from([picture.utf16 ? 1 : 3]), Buffer.from(picture.mime, 'ascii'), Buffer.from([0, 3]),
+        description, Buffer.alloc(picture.utf16 ? 2 : 1), picture.data]);
       return Buffer.concat([Buffer.from('APIC', 'ascii'), syncsafe(payload.length), Buffer.alloc(2), payload]);
     });
     // 空 LIST 之后的 APIC 不得吞掉后续 ID3 title/artist 或 INFO album；原 PCM 音频块保持不变。
@@ -480,7 +482,8 @@ test('本地 WAV 可选封面：误标 WebP 不拒整份元数据、PNG/JPEG 证
   };
   const coverLimit = DEFAULT_METADATA_READ_BUDGET.coverBytes;
   const optionalCovers = {
-    'unknown-cover-size.wav': wave([{ mime: 'image/png', data: Buffer.alloc(coverLimit + 1, 0x41) }, { mime: 'image/png', data: png }]),
+    'unknown-cover-size.wav': wave([{ mime: 'image/png', data: Buffer.alloc(coverLimit + 1, 0x41) },
+      { mime: 'image/png', data: png, description: 'a'.repeat(3800), utf16: true }]),
     'unknown-cover-total.wav': wave([0x42, 0x43].map(byte => ({ mime: 'image/png', data: Buffer.alloc(coverLimit / 2 + 1, byte) }))),
     'unknown-cover-count.wav': wave(Array.from({ length: 9 }, (_, index) => ({ mime: 'image/png', data: Buffer.from(`未知图片 ${index}`, 'utf8') }))),
   };
