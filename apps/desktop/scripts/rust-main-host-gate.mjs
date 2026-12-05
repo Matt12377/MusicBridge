@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { buildStoragePolicy } from './build-storage-root.mjs'
-import { captureWorkbenchNativeBuild, sealWorkbenchNativeBuild } from './workbench-native-build.mjs'
+import { buildWorkbenchTestHost } from './workbench-native-build.mjs'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -38,15 +38,13 @@ if (mode === 'build') {
   assert.equal(existsSync(appDirectory), false, '保留旧产物，新的隔离构建必须采用新目录。')
   await mkdir(appDirectory, { mode: 0o700 })
   await mkdir(output, { mode: 0o700 })
-  await captureWorkbenchNativeBuild(appDirectory)
   await run([process.execPath, path.join(desktop, 'node_modules/typescript/bin/tsc'), '--noEmit', '-p', 'e2e/rust-main-host.tsconfig.json'])
   const binaryPath = process.env.MUSIC_BRIDGE_RUST_BINARY ?? '', binarySha256 = process.env.MUSIC_BRIDGE_RUST_SHA256 ?? ''
   assert.ok(path.isAbsolute(binaryPath) && /^[a-f0-9]{64}$/.test(binarySha256))
   assert.equal(hash(await readFile(binaryPath)), binarySha256)
   const sourceSha = (await run(['git', 'rev-parse', 'HEAD'], true)).trim()
   const sources = hostGateSources(repository, 'RUST-008')
-  await run([path.join(desktop, 'node_modules/.bin/electron-vite'), 'build', '--config', 'e2e/rust-main-host.vite.config.ts', '--mode', 'production'])
-  await sealWorkbenchNativeBuild(appDirectory)
+  await buildWorkbenchTestHost({ appDirectory, desktop, config: 'e2e/rust-main-host.vite.config.ts', run })
   for (const name of ['private-rust-main-wrapper.mjs', 'private-rust-node-main-wrapper.mjs', 'private-rust-main-host-wrapper.mjs']) {
     await copyFile(path.join(desktop, 'e2e', name), path.join(output, 'main', name))
   }

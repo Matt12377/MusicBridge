@@ -4,7 +4,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import electron from 'electron'
-import { captureWorkbenchNativeBuild, sealWorkbenchNativeBuild } from './workbench-native-build.mjs'
+import { captureNativeCue, sealNativeCueBuild } from './native-cue-package.mjs'
+import { captureNativeLocalAudioTags, captureNativeLibraryWatch, sealNativeLocalAudioTagsBuild, sealNativeLibraryWatchBuild } from './native-local-audio-tags-package.mjs'
 import { runStartupProcess } from './startup-gate-process.mjs'
 import { parseTestKeychainMode, testElectronArguments } from './test-keychain.mjs'
 
@@ -93,12 +94,16 @@ const vaultPath = path.join(userDataDirectory, 'data', 'netease.credential')
 let passed = false
 
 try {
-  await captureWorkbenchNativeBuild(desktopRoot)
+  await captureNativeCue(desktopRoot)
+  await captureNativeLocalAudioTags(desktopRoot)
+  await captureNativeLibraryWatch(desktopRoot)
   const build = await runStartupProcess(commandPath('electron-vite'), ['build', '--mode', 'development'], {
     cwd: desktopRoot, env: process.env, output: 'inherit', exitTimeoutMs: 120_000,
   })
   requireClosedSuccess(build, 'build')
-  await sealWorkbenchNativeBuild(desktopRoot)
+  await sealNativeCueBuild(desktopRoot)
+  await sealNativeLocalAudioTagsBuild(desktopRoot)
+  await sealNativeLibraryWatchBuild(desktopRoot)
 
   const first = await runElectronStage('seed', userDataDirectory)
   requireClosedSuccess(first, 'seed')
