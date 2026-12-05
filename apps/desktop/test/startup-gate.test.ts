@@ -119,6 +119,24 @@ test('无marker的构建模式也等待close且保持继承输出选项', async 
   assert.equal(result.failure, null); assert.equal(result.closed, true)
 })
 
+test('失败诊断只保留固定步骤和错误码，分段或超长的自由文本不会泄漏', async () => {
+  const snapshots: unknown[] = []
+  const first = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.owner.prepare', state: 'error', code: 'TIMEOUT', path: '/private-value' })
+  const last = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.bootstrap', state: 'complete', code: 'private-value' })
+  const shutdown = 'MUSICBRIDGE_SHUTDOWN_STAGE ' + JSON.stringify({ firstFailure: { phase: 'close_outbox', code: 'TIMEOUT' }, secret: 'private-value' })
+  const gate = '[MB_LIBRARY_OPERATION] ' + JSON.stringify({ action: 'startup.gate.renderer', state: 'error', code: 'PING_TIMEOUT' })
+  const source = [
+    "process.stderr.write('private-value\\n')",
+    'process.stdout.write(' + JSON.stringify(first.slice(0, 24)) + ')',
+    'setTimeout(() => { process.stdout.write(' + JSON.stringify(first.slice(24) + '\n' + gate + '\n' + last + '\n' + 'x'.repeat(4200) + last + '\n' + shutdown + '\nDESKTOP_STARTUP_FAIL\n') + '); process.exitCode = 1 }, 10)',
+  ].join('\n')
+  const result = await runFixture(source, { onFailureEvidence: value => snapshots.push(value) })
+  assert.equal(result.failure, 'process-exit')
+  assert.deepEqual(snapshots, [{ lastStage: 'startup.bootstrap/complete', firstError: 'startup.owner.prepare/error/TIMEOUT', gateError: 'startup.gate.renderer/error/PING_TIMEOUT', marker: 'DESKTOP_STARTUP_FAIL', shutdown: 'close_outbox/failed/TIMEOUT' }])
+  await runFixture("process.stdout.write('DESKTOP_STARTUP_READY')", { onFailureEvidence: value => snapshots.push(value) })
+  assert.equal(snapshots.length, 1)
+})
+
 test('正式入口接入有限helper、保留各Gate marker且不删除证据或打印原始stderr', async () => {
   const source = await readFile(new URL('../scripts/startup-gate.mjs', import.meta.url), 'utf8')
   assert.match(source, /runStartupProcess/u); assert.match(source, /output: 'inherit'/u)
@@ -434,7 +452,7 @@ test('Source3崩溃Gate拒绝两spawn零ready、错误71与乱序，不把bootst
 })
 
 // 执行 Main 原createCoreSupervisor闭包，替换原生fork依赖；不复制arm实现或启动App。
-function mainCrashArmFixture(enabled: boolean) {
+function mainCrashArmFixture(enabled: boolean, repeatCrashOnRestart = true) {
   const source = readFileSync(new URL('../src/main/index.ts', import.meta.url), 'utf8')
   const start = source.indexOf('function createCoreSupervisor('), end = source.indexOf('async function prepareCoreDataDirectory(', start)
   assert.ok(start >= 0 && end > start)
@@ -451,7 +469,7 @@ function mainCrashArmFixture(enabled: boolean) {
   }
   const compiled = ts.transpileModule(source.slice(start, end) + '\nexports.create = createCoreSupervisor', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
   runInNewContext(compiled, sandbox)
-  exports.create!('/synthetic/data', enabled ? { onCrashGateArm: (value: () => boolean) => { arm = value } } : {})
+  exports.create!('/synthetic/data', enabled ? { repeatCrashOnRestart, onCrashGateArm: (value: () => boolean) => { arm = value } } : {})
   const fork = () => configuration.dependencies.fork('/synthetic/core.js', [], { cwd: '/synthetic/data', env: {}, stdio: 'ignore', serviceName: '合成Core' })
   return { children, configuration, fork, arm: () => arm }
 }
@@ -470,7 +488,19 @@ test('Source3 Main闭包初轮等真实ready和Gate入口，重启只arm当前ch
   fixture.configuration.onLifecycle({ event: 'failed' }); assert.equal(arm(), false)
 })
 
-test('Source3 Main普通和旧credentialRecovery闭包不发布arm或发送私有消息', () => {
+test('凭据恢复只让首代已就绪的后台退出一次，重建的后台保持可用', () => {
+  const fixture = mainCrashArmFixture(true, false), initial = fixture.fork(), arm = fixture.arm()!
+  assert.equal(arm(), false)
+  fixture.configuration.onLifecycle({ event: 'ready' })
+  assert.equal(arm(), true)
+  assert.equal(initial.posts.length, 1)
+  fixture.configuration.onLifecycle({ event: 'exit', code: 71 })
+  const replacement = fixture.fork()
+  fixture.configuration.onLifecycle({ event: 'ready' })
+  assert.deepEqual(replacement.posts, [])
+})
+
+test('普通启动不发布或发送故障测试消息', () => {
   const fixture = mainCrashArmFixture(false), child = fixture.fork()
   fixture.configuration.onLifecycle({ event: 'ready' }); assert.equal(fixture.arm(), undefined); assert.deepEqual(child.posts, [])
 })

@@ -342,9 +342,9 @@ test('Source3 armed标志仅由Main显式受控选项派生，父环境注入不
     assert.equal(Object.hasOwn(ordinary, 'MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED'), false);
     const notSelected = mainCoreEnvironment(parent, { startupTest: true, uiE2e: true, coreCrashGate: false });
     assert.equal(Object.hasOwn(notSelected, 'MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED'), false);
-    const legacy = mainCoreEnvironment(parent, { startupTest: true, uiE2e: false, coreCrashGate: false, credentialRecoveryGate: true });
-    assert.equal(Object.hasOwn(legacy, 'MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED'), false);
-    assert.equal(legacy.MUSIC_BRIDGE_CORE_CRASH_PROBE, '1');
+    const recovery = mainCoreEnvironment(parent, { startupTest: true, uiE2e: false, coreCrashGate: false, credentialRecoveryGate: true });
+    assert.equal(recovery.MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED, '1');
+    assert.equal(recovery.MUSIC_BRIDGE_CORE_CRASH_PROBE, '1');
   }
 })
 
@@ -360,8 +360,8 @@ test('Source3 development与production UI受控crash均明确要求arm，不转�
   }
 })
 
-test('Source3旧credentialRecovery的250ms自动probe环境保持原样', () => {
-  assert.deepEqual(mainCoreEnvironment({ MUSIC_BRIDGE_CORE_CRASH_DELAY_MS: '250', MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED: '1' },
+test('凭据恢复必须等首代登录可用后才允许触发故障', () => {
+  assert.deepEqual(mainCoreEnvironment({},
     { startupTest: true, uiE2e: false, coreCrashGate: false, credentialRecoveryGate: true }),
-  { MUSIC_BRIDGE_LIBRARY_READ_TRACE: '0', NODE_ENV: 'test', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_CORE_CRASH_PROBE: '1', MUSIC_BRIDGE_CORE_CRASH_DELAY_MS: '250' })
+  { MUSIC_BRIDGE_LIBRARY_READ_TRACE: '0', NODE_ENV: 'test', MUSIC_BRIDGE_CORE_TEST_MODE: '1', MUSIC_BRIDGE_CORE_CRASH_PROBE: '1', MUSIC_BRIDGE_CORE_CRASH_PROBE_ARM_REQUIRED: '1' })
 })

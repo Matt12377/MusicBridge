@@ -432,14 +432,23 @@ test('Main真实bootstrap拒绝处理：Quit中的取消不调用app.exit，窗�
   }
 })
 
-test('Main实际earlyWindow先完成document时，旧启动Gate只在最终bootstrap后执行一次', async () => {
+test('启动窗口收到 Main 和 preload 两份就绪回执后才检查三个后台接口一次', async () => {
   const source = await readFile(new URL('../src/main/index.ts', import.meta.url), 'utf8')
   const begin = source.indexOf('function createWindow('), end = source.indexOf('\nfunction buildCoreEnvironment', begin)
-  const ready = deferred(), calls: string[] = []
+  const ready = deferred(), preloadReady = deferred(), calls: string[] = []
   class Window extends EventEmitter {
     readonly webContents = Object.assign(new EventEmitter(), {
       id: 7, mainFrame: { url: 'musicbridge://app/index.html' },
-      setWindowOpenHandler() {}, async executeJavaScript() { calls.push('execute'); return [{ pong: true }, health, health] },
+      setWindowOpenHandler() {},
+      async executeJavaScript(script: string) {
+        calls.push('execute')
+        return runInNewContext(script, { window: { musicBridge: {
+          async getRemoteCoreState() { calls.push('wait-preload'); await preloadReady.promise; return { status: 'stopped' } },
+          async pingCore() { calls.push('ping'); return { pong: true } },
+          async getCoreHealth() { calls.push('health'); return health },
+          async getCoreState() { calls.push('state'); return health },
+        } } })
+      },
     })
     isDestroyed() { return false }
     async loadURL() { return undefined }
@@ -455,13 +464,15 @@ test('Main实际earlyWindow先完成document时，旧启动Gate只在最终boots
     getWindowOpenDecision: () => ({ action: 'deny' }), lifecycleProbe: { mark() {} },
     RENDERER_SCHEME: 'musicbridge', RENDERER_HOST: 'app', RENDERER_ENTRY_PATH: '/index.html',
     IPC_VERSION, validateIpcEvent, setTimeout(_work: unknown, ms: number) { assert.equal(ms, 25); calls.push('quit-scheduled') },
-    app: { exit() { calls.push('unexpected-exit') } },
+    app: { exit() { calls.push('unexpected-exit') } }, logLibraryOperation,
   })
   const supervisor = { status: 'starting' }
   const window = result.create!(supervisor, { nonce, bindWindow() {}, waitUntilReady: () => ready.promise })
   window.webContents.emit('did-finish-load'); await turn(); assert.deepEqual(calls, [])
   supervisor.status = 'ready'; ready.resolve(); await turn()
-  assert.deepEqual(calls, ['observe-window', 'execute', 'DESKTOP_STARTUP_READY', 'quit-scheduled'])
+  assert.deepEqual(calls, ['observe-window', 'execute', 'wait-preload'])
+  preloadReady.resolve(); await turn()
+  assert.deepEqual(calls, ['observe-window', 'execute', 'wait-preload', 'ping', 'health', 'state', 'DESKTOP_STARTUP_READY', 'quit-scheduled'])
   window.webContents.emit('did-finish-load'); await turn(); assert.equal(calls.filter(value => value === 'execute').length, 1)
 })
 

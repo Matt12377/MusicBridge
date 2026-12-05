@@ -4,6 +4,76 @@ import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
 
+const diagnosticStages = new Set([
+  'media.bootstrap', 'startup.preference', 'startup.local.ports', 'startup.utility.bootstrap',
+  'startup.owner.prepare', 'startup.owner.commit', 'startup.runtime.gateway', 'startup.runtime.roon',
+  'startup.runtime.control', 'startup.provider-auth', 'startup.bootstrap', 'workbench.main-bind.create',
+  'workbench.main-bind.attach', 'workbench.main-bind.activate', 'workbench.main-bind.health',
+  'startup.gate.application','startup.gate.dataset','startup.gate.core','startup.gate.workbench','startup.gate.credentials',
+  'startup.gate.mobile','startup.gate.handlers','startup.gate.window','startup.gate.renderer',
+])
+const diagnosticStates = new Set(['start', 'complete', 'error', 'cancelled', 'skipped'])
+const diagnosticCodes = new Set(['TIMEOUT', 'NOT_READY', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EACCES',
+  'CONFIG_INVALID', 'UNKNOWN', 'WORKER_FAILED', 'INVALID_IPC_RESPONSE', 'INTERNAL_ERROR',
+  'PREFERENCE_ACCEPTED', 'PREFERENCE_UNAVAILABLE', 'PREFERENCE_TIMEOUT', 'FINAL_READY'])
+diagnosticCodes.add('SCRIPT_REJECTED')
+for (const operation of ['PING', 'HEALTH', 'STATE']) {
+  for (const reason of ['NOT_READY', 'TIMEOUT', 'INTERNAL_ERROR', 'INVALID_IPC_RESPONSE', 'REJECTED', 'INVALID_RESULT']) {
+    diagnosticCodes.add(operation + '_' + reason)
+  }
+}
+const gateMarkers = new Set(['DESKTOP_STARTUP_READY', 'DESKTOP_STARTUP_FAIL', 'CORE_CRASH_GATE_FAIL',
+  'CORE_RESTART_CREDENTIAL_RECOVERY_GATE_FAIL', 'CREDENTIAL_VAULT_GATE_FAIL'])
+const shutdownPhases = new Set(['stop_display', 'seal_artwork_ipc', 'seal_source_writes_ipc', 'seal_relocation_ipc',
+  'close_artist_catalog', 'remote_stop', 'mobile_close', 'prepare_name', 'prepare_lyrics', 'prepare_reads',
+  'prepare_normalizer', 'prepare_media_worker', 'owner_shutdown', 'join_name', 'join_lyrics_grant', 'join_lyrics_provider',
+  'join_directory', 'join_readers', 'revoke_author', 'close_management', 'close_legacy', 'close_assembly',
+  'close_lyrics_main', 'close_lyrics_provider', 'close_name', 'core_shutdown_complete', 'close_outbox', 'flush_core_evidence'])
+const shutdownStates = new Set(['pending', 'completed', 'failed'])
+const shutdownCodes = new Set(['NOT_READY', 'OUTBOX_SCOPE_MISMATCH', 'TIMEOUT', 'INVALID_IPC_RESPONSE', 'INTERNAL_ERROR', 'CHANGED', 'CLOSED', 'UNKNOWN'])
+
+// 每条管道独立分行，只保留已知步骤和错误码。原文、异常、路径和环境均不进入失败摘要。
+function createFailureEvidence() {
+  const result = { lastStage: 'none', firstError: 'none', gateError: 'none', marker: 'none', shutdown: 'none' }
+  function reader() {
+    let line = '', discard = false
+    return chunk => {
+      for (const part of chunk.toString('utf8').split(/(?<=\n)/u)) {
+        if (!discard) line += part
+        if (line.length > 4096) { line = ''; discard = true }
+        if (!part.endsWith('\n')) continue
+        if (!discard) {
+          const value = line.trimEnd()
+          if (gateMarkers.has(value)) result.marker = value
+          if (value.startsWith('MUSICBRIDGE_SHUTDOWN_STAGE ')) {
+            try {
+              const { phase, status, firstFailure } = JSON.parse(value.slice('MUSICBRIDGE_SHUTDOWN_STAGE '.length))
+              if (firstFailure && shutdownPhases.has(firstFailure.phase) && shutdownCodes.has(firstFailure.code)) {
+                result.shutdown = [firstFailure.phase, 'failed', firstFailure.code].join('/')
+              } else if (shutdownPhases.has(phase) && shutdownStates.has(status)) {
+                result.shutdown = [phase, status].join('/')
+              }
+            } catch { /* 只识别固定的退出阶段。 */ }
+          }
+          if (value.startsWith('[MB_LIBRARY_OPERATION] ')) {
+            try {
+              const { action, state, code } = JSON.parse(value.slice('[MB_LIBRARY_OPERATION] '.length))
+              if (diagnosticStages.has(action) && diagnosticStates.has(state)) {
+                const stage = [action, state, ...(diagnosticCodes.has(code) ? [code] : [])].join('/')
+                result.lastStage = stage
+                if (state === 'error' && result.firstError === 'none') result.firstError = stage
+                if (state === 'error' && action.startsWith('startup.gate.')) result.gateError = stage
+              }
+            } catch { /* 非结构化旁注不参与判断。 */ }
+          }
+        }
+        line = ''; discard = false
+      }
+    }
+  }
+  return { stdout: reader(), stderr: reader(), result }
+}
+
 function privateSyntheticCapture(directory, env, expectedMarker, output, limit) {
   const flags = ['MUSIC_BRIDGE_UI_E2E', 'MUSIC_BRIDGE_STARTUP_TEST', 'MUSIC_BRIDGE_CORE_TEST_MODE', 'MUSIC_BRIDGE_CORE_CRASH_GATE']
   if (typeof directory !== 'string' || directory.length > 1024 || !path.isAbsolute(directory)
@@ -89,7 +159,7 @@ function privateSyntheticCapture(directory, env, expectedMarker, output, limit) 
 // 只拥有本次spawn的直接子进程；不扫描PID、不终止进程组或其他应用。
 export function runStartupProcess(command, args, options = {}) {
   const {
-    cwd, env = process.env, output = 'capture', readyMarker, expectedMarker, rawCaptureDirectory,
+    cwd, env = process.env, output = 'capture', readyMarker, expectedMarker, rawCaptureDirectory, onFailureEvidence,
     startupTimeoutMs = 30_000, exitTimeoutMs = 30_000,
     killGraceMs = 1_000, closeTimeoutMs = 2_000, outputLimitBytes = 65_536,
   } = options
@@ -101,6 +171,7 @@ export function runStartupProcess(command, args, options = {}) {
 
   return new Promise(resolve => {
     let child, settled = false, exited = false, code = null, signal = null, failure = null, capture
+    const evidence = typeof onFailureEvidence === 'function' ? createFailureEvidence() : undefined
     let ready = !readyMarker, markerSeen = !expectedMarker, bytes = 0, tail = ''
     let deadline, escalation, cleanup, closeDeadline
     const tailLength = Math.max(readyMarker?.length ?? 0, expectedMarker?.length ?? 0) - 1
@@ -116,6 +187,9 @@ export function runStartupProcess(command, args, options = {}) {
       if (capture) {
         try { capture.finish({ code, signal, closed, ready, markerSeen, failure }) }
         catch { failure = 'capture-error' }
+      }
+      if (failure && evidence) {
+        try { onFailureEvidence(evidence.result) } catch { /* 诊断不改变子进程结果。 */ }
       }
       // 默认和显式捕获都保留原六字段；私有原文只写入专用文件。
       resolve({ code, signal, closed, ready, markerSeen, failure })
@@ -150,6 +224,7 @@ export function runStartupProcess(command, args, options = {}) {
       if (failure) return
       bytes += chunk.length
       if (bytes > outputLimitBytes) { fail('output-limit'); return }
+      evidence?.[stdout ? 'stdout' : 'stderr'](chunk)
       if (!stdout) return
       const text = tail + chunk.toString('utf8')
       if (!ready && text.includes(readyMarker)) { ready = true; armDeadline() }
