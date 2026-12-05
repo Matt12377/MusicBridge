@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -11,8 +12,22 @@ const hostedFlags = () => process.env.GITHUB_ACTIONS === 'true' && process.env.R
 function hostedPolicy() {
   if (!hostedFlags()) return undefined
   const workspace = process.env.GITHUB_WORKSPACE
-  if (!workspace || !path.isAbsolute(workspace) || realpathSync(workspace) !== repositoryRoot || realpathSync(repositoryRoot) !== repositoryRoot) throw new Error('Hosted工作区身份与媒体 Worker 源码不一致。')
-  return buildStoragePolicy()
+  const policy = buildStoragePolicy()
+  if (!workspace || !path.isAbsolute(workspace) || realpathSync(workspace) !== workspace
+    || realpathSync(repositoryRoot) !== repositoryRoot) throw new Error('Hosted 工作区未通过真实路径检查。')
+  if (workspace === repositoryRoot) return policy
+  const mirror = process.env.MUSIC_BRIDGE_BUILD_WORKSPACE
+  if (mirror !== repositoryRoot || path.basename(mirror) !== 'workspace') throw new Error('媒体 Worker 未运行在本次受验镜像内。')
+  policy.check(mirror, { mustExist: true })
+  const receiptPath = policy.check(path.join(path.dirname(mirror), 'BUILD_WORKSPACE_MIRROR_PREPARATION.json'), { mustExist: true, kind: 'file' })
+  const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'))
+  const head = directory => execFileSync('git', ['--no-replace-objects', '-C', directory, 'rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' }).trim()
+  if (receipt.schema !== 'musicbridge.build-workspace-mirror.v1' || receipt.status !== 'SOURCE_PINNED_CLEAN_GIT_MIRROR_PREPARED'
+    || receipt.source !== workspace || receipt.destination !== mirror || !/^[a-f0-9]{40}$/u.test(process.env.GITHUB_SHA ?? '')
+    || [receipt.sourceIdentity?.head, receipt.mirrorIdentity?.head, head(workspace), head(mirror)].some(value => value !== process.env.GITHUB_SHA)) {
+    throw new Error('媒体 Worker 镜像与本次检出提交不一致。')
+  }
+  return policy
 }
 function directoryChain(target, anchor) {
   const device = statSync(anchor).dev
