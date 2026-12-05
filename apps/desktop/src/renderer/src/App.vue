@@ -911,9 +911,6 @@ function openAlbumWorkbench(request: LocalAlbumWorkbenchRequest): void {
   }
   coverDropPageEntry.request(intent)
 }
-watch(() => currentView.value === 'local-library',active => {
-  if (!active && inlineRepair.value) { inlineRepair.value = null; repairTrigger = null }
-})
 watch(() => workbench.isOpen.value, (open, previous) => {
   if (!open && previous && inlineRepair.value) {
     inlineRepair.value = null
@@ -1431,6 +1428,10 @@ function selectAggregatedRoonItem(item: RoonLibraryItem): void {
 }
 
 watch(currentView, (view, previous) => {
+  if (previous === 'local-library' && view !== previous && inlineRepair.value) {
+    inlineRepair.value = null
+    repairTrigger = null
+  }
   if (view !== previous) { catalogActionGeneration++; catalogActionPending.value = false }
   const localPage = view === 'local-library' || view === 'coverdrop', previousLocalPage = previous === 'local-library' || previous === 'coverdrop'
   beginInitialAlbumContext(view, view === 'coverdrop' || view === 'local-library' && localLibraryViewMode.value === 'albums')
