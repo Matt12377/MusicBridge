@@ -45,7 +45,7 @@ if (mode === 'build') {
   const sourceSha = (await run(['git', 'rev-parse', 'HEAD'], true)).trim()
   const sources = hostGateSources(repository, 'RUST-008')
   await buildWorkbenchTestHost({ appDirectory, desktop, config: 'e2e/rust-main-host.vite.config.ts', run })
-  for (const name of ['private-rust-main-wrapper.mjs', 'private-rust-node-main-wrapper.mjs', 'private-rust-main-host-wrapper.mjs']) {
+  for (const name of ['private-rust-bootstrap.mjs', 'private-rust-main-wrapper.mjs', 'private-rust-node-main-wrapper.mjs', 'private-rust-main-host-wrapper.mjs']) {
     await copyFile(path.join(desktop, 'e2e', name), path.join(output, 'main', name))
   }
   await writeFile(path.join(output, 'package.json'), '{"type":"module","private":true}\n')

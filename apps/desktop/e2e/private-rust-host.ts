@@ -1,3 +1,4 @@
+import { validatePrivateBootstrap } from './private-rust-bootstrap.mjs'
 import childProcess from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
@@ -20,15 +21,8 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
   if (!parent) throw new Error('隔离宿主缺少可信父端口。')
   function validateBootstrap(event: { data: unknown; ports: PrivatePort[] }): void {
     const { data, ports } = event
-    if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new Error('隔离宿主启动消息无效。')
-    const message = data as Record<string, unknown>
-    if (message.type !== 'musicbridge.core.port'
-      || Object.keys(message).some(key => !['type', 'playbackEventProtocol', 'relocationMainPort'].includes(key))
-      || (message.playbackEventProtocol !== undefined && message.playbackEventProtocol !== 'compact-v1')
-      || (message.relocationMainPort !== undefined && message.relocationMainPort !== 'local-relocation-main-port-v1')) {
-      throw new Error('隔离宿主启动消息无效。')
-    }
-    const hasRelocationPort = message.relocationMainPort === 'local-relocation-main-port-v1'
+    validatePrivateBootstrap(data)
+    const hasRelocationPort = data.relocationMainPort === 'local-relocation-main-port-v1'
     if (!Array.isArray(ports) || !(hasRelocationPort ? [3, 4] : [2, 3]).includes(ports.length)
       || Array.from(ports).some(port => typeof port !== 'object' || port === null || Array.isArray(port))
       || new Set(ports).size !== ports.length) throw new Error('隔离宿主启动端口集合无效。')

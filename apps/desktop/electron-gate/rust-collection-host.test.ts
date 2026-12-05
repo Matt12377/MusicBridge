@@ -9,7 +9,7 @@ import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { _electron as electron, type ElectronApplication, type Page, type Locator } from '@playwright/test'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
-import { waitForMainWindow } from '../e2e/main-window.js'
+import { waitForCoreReady, waitForMainWindow } from '../e2e/main-window.js'
 import { seedCollectionHost } from '../test/helpers/rust-collection-host-seed.js'
 import { buildRoot, manifest, manifestPath, manifestSha256, sha256, count, naturalResources, scrubbedEnvironment, until, type HostSnapshot, type HostObservation } from '../test/helpers/rust-collection-host-evidence.js'
 
@@ -49,6 +49,7 @@ for (const [rust, models] of [[false,100],[true,100],[true,2000],[true,5000]] as
     }
     t.after(async () => { if (!closed) { t.diagnostic(output); await close() } })
     const page = await waitForMainWindow(application)
+    await waitForCoreReady(page)
     await page.locator('[data-sidebar-source="collection"]').waitFor()
     await until(async () => count(await status(),'node.claimComplete') >= 2,'真实1500ms worker初始两次空领取')
     const initial = await status()
