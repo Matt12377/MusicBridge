@@ -439,7 +439,13 @@ test('Main实际earlyWindow先完成document时，旧启动Gate只在最终boots
   class Window extends EventEmitter {
     readonly webContents = Object.assign(new EventEmitter(), {
       id: 7, mainFrame: { url: 'musicbridge://app/index.html' },
-      setWindowOpenHandler() {}, async executeJavaScript() { calls.push('execute'); return [{ pong: true }, health, health] },
+      setWindowOpenHandler() {},
+      async executeJavaScript(script: string) {
+        calls.push('execute')
+        return runInNewContext(script, { window: { musicBridge: {
+          async pingCore() { return { pong: true } }, async getCoreHealth() { return health }, async getCoreState() { return health },
+        } } })
+      },
     })
     isDestroyed() { return false }
     async loadURL() { return undefined }
@@ -455,7 +461,7 @@ test('Main实际earlyWindow先完成document时，旧启动Gate只在最终boots
     getWindowOpenDecision: () => ({ action: 'deny' }), lifecycleProbe: { mark() {} },
     RENDERER_SCHEME: 'musicbridge', RENDERER_HOST: 'app', RENDERER_ENTRY_PATH: '/index.html',
     IPC_VERSION, validateIpcEvent, setTimeout(_work: unknown, ms: number) { assert.equal(ms, 25); calls.push('quit-scheduled') },
-    app: { exit() { calls.push('unexpected-exit') } },
+    app: { exit() { calls.push('unexpected-exit') } }, logLibraryOperation,
   })
   const supervisor = { status: 'starting' }
   const window = result.create!(supervisor, { nonce, bindWindow() {}, waitUntilReady: () => ready.promise })
