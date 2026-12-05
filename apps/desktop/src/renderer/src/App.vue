@@ -2102,6 +2102,7 @@ onUnmounted(() => {
       <MusicSidebar
         v-if="!isImmersiveNowPlaying"
         :expanded="sidebar.expanded.value"
+        :version="appInfo?.version"
         :active-source="sidebar.activeSource.value"
         :search-query="catalog.draft.value"
         search-label="搜索歌曲、专辑或艺术家"

@@ -60,6 +60,21 @@ async function mount(t: test.TestContext, name: string, initial: Record<string, 
 
 const playlists = [{ id: '301', name: '合成歌单', trackCount: 2 }]
 
+test('展开侧栏后，Mousa 旁随应用信息显示当前版本', async t => {
+  const f = await mount(t, 'SidebarHeader', { expanded: true })
+  const version = () => f.byClass('sidebar-brand-version')[0]?.text
+  assert.equal(version(), undefined)
+  f.props.version = '2.3.4'
+  await f.tick()
+  assert.equal(version(), '2.3.4')
+  f.props.expanded = false
+  await f.tick()
+  assert.equal(version(), undefined)
+  f.props.expanded = true
+  await f.tick()
+  assert.equal(version(), '2.3.4')
+})
+
 test('主导航按指定顺序排列，收藏只指向 Roon，歌单独立折叠', async () => {
   const source = await readFile(new URL('../src/renderer/src/components/sidebar/MusicSidebar.vue', import.meta.url), 'utf8')
   const entries = [...source.matchAll(/<SidebarNavRow source="([^"]+)" label="([^"]+)"/g)].map(match => ({ index: match.index, source: match[1], label: match[2] }))

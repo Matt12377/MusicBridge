@@ -12,6 +12,7 @@ import type { SidebarSearchSuggestion } from './sidebar-search-model.js'
 
 const props = defineProps<{
   expanded: boolean
+  version?: string
   activeSource: SidebarSource
   searchQuery: string
   searchLabel?: string
@@ -93,7 +94,7 @@ onMounted(restoreSourceScroll)
 
 <template>
   <aside class="music-sidebar" :class="{ 'is-collapsed': !expanded }" data-component="MusicSidebar">
-    <SidebarHeader :expanded="expanded" @toggle="emit('toggle')" />
+    <SidebarHeader :expanded="expanded" :version="version" @toggle="emit('toggle')" />
     <SidebarSearch :model-value="searchQuery" :label="searchLabel" :expanded="expanded" :suggestions="searchSuggestions" :pending="searchPending" :message="searchMessage" @update:model-value="emit('update:searchQuery', $event)" @clear-search="emit('clear-search')" @suggest-query="emit('suggest-query', $event)" @submit-query="emit('submit-query', $event)" @select-suggestion="emit('select-suggestion', $event)" @expand="requestExpand" />
 
     <nav ref="sourceScroll" class="sidebar-source-scroll" aria-label="音乐来源" @scroll="emit('scroll-source', ($event.target as HTMLElement).scrollTop)">

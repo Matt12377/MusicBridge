@@ -34,6 +34,7 @@
 .sidebar-header { height: 45px; flex-basis: 45px; padding: 0 12px 24px; }
 .sidebar-brand { font-size: 18px; font-weight: 750; letter-spacing: -.7px; }
 .sidebar-brand strong { font-weight: inherit; }
+.sidebar-brand-version { margin-inline-start: 6px; color: var(--mb-text-secondary); font-size: 12px; font-weight: 500; letter-spacing: normal; }
 .sidebar-collapse-button { position: relative; width: 22px; height: 22px; border: 0; box-shadow: none; background: none; font-size: 10px; letter-spacing: 1px; color: var(--mb-accent); }
 .sidebar-collapse-button .sidebar-brand-mark { display: block; }
 .sidebar-collapse-button svg { display: none; }
