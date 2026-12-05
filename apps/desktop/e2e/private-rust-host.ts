@@ -125,7 +125,6 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
       rawOwner = client
       const wrapped: NonNullable<typeof rawOwner> = {
         ...client,
-        async prepare() { observe('node.prepare'); const identity = await client.prepare(); observe('node.prepared', { identity }); return identity },
         async commitBoot() {
           observe('node.boot'); await client.commitBoot()
           const identity = await client.prepare()
@@ -168,6 +167,17 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
     createWorker(entry, options) {
       const worker = new Worker(entry, options)
       observe('node.spawn', { threadId: worker.threadId, hostPid: process.pid, nodeVersion: process.version, entry: 'production-dataset-owner.js' })
+      // prepare() 也供页面读取缓存身份；只记录 Worker 实际收到的准备请求和对应回执。
+      const post = worker.postMessage.bind(worker)
+      worker.postMessage = (message, transfer) => {
+        post(message, transfer)
+        if (message?.type === 'request' && message.operation === 'prepare') observe('node.prepare', { requestId: message.requestId })
+      }
+      worker.on('message', message => {
+        if (message?.type === 'response' && message.operation === 'prepare' && message.ok) {
+          observe('node.prepared', { requestId: message.requestId, identity: message.result })
+        }
+      })
       worker.once('exit', code => observe('node.exit', { code }))
       return worker
     },
