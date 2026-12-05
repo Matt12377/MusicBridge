@@ -1286,6 +1286,13 @@ const {
   returnToSearch, selectAggregatedRoonItem: selectAggregatedRoonItemInJourney,
 } = journey
 
+watch(() => currentView.value === 'local-library', active => {
+  if (!active && inlineRepair.value) {
+    inlineRepair.value = null
+    repairTrigger = null
+  }
+})
+
 const preparationViewTitle = computed(() => ({
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
@@ -1428,10 +1435,6 @@ function selectAggregatedRoonItem(item: RoonLibraryItem): void {
 }
 
 watch(currentView, (view, previous) => {
-  if (previous === 'local-library' && view !== previous && inlineRepair.value) {
-    inlineRepair.value = null
-    repairTrigger = null
-  }
   if (view !== previous) { catalogActionGeneration++; catalogActionPending.value = false }
   const localPage = view === 'local-library' || view === 'coverdrop', previousLocalPage = previous === 'local-library' || previous === 'coverdrop'
   beginInitialAlbumContext(view, view === 'coverdrop' || view === 'local-library' && localLibraryViewMode.value === 'albums')
