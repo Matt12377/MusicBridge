@@ -3240,6 +3240,9 @@ async function bootstrap(): Promise<void> {
   if (isCoreCrashGate) {
     const armed = armInitialCrashGate?.() === true
     const passed = armed && await waitForCoreCrashFailure(() => ({ status: supervisor.status, restarts: supervisor.restarts, lifecycle: crashGateLifecycle }))
+    if (!passed) logLibraryOperation('library', 'startup.gate.core', 'error', {
+      code: armed ? 'CRASH_' + supervisor.status.toUpperCase() : 'CRASH_NOT_ARMED', count: supervisor.restarts,
+    })
     writeDiagnosticStdout(`${passed ? 'CORE_CRASH_GATE_PASS' : 'CORE_CRASH_GATE_FAIL'}\n`)
     if (passed) app.quit()
     else app.exit(1)

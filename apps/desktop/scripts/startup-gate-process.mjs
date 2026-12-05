@@ -15,7 +15,8 @@ const diagnosticStages = new Set([
 const diagnosticStates = new Set(['start', 'complete', 'error', 'cancelled', 'skipped'])
 const diagnosticCodes = new Set(['TIMEOUT', 'NOT_READY', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EACCES',
   'CONFIG_INVALID', 'UNKNOWN', 'WORKER_FAILED', 'INVALID_IPC_RESPONSE', 'INTERNAL_ERROR',
-  'PREFERENCE_ACCEPTED', 'PREFERENCE_UNAVAILABLE', 'PREFERENCE_TIMEOUT', 'FINAL_READY'])
+  'PREFERENCE_ACCEPTED', 'PREFERENCE_UNAVAILABLE', 'PREFERENCE_TIMEOUT', 'FINAL_READY',
+  'CRASH_STARTING', 'CRASH_READY', 'CRASH_STOPPED', 'CRASH_FAILED', 'CRASH_NOT_ARMED'])
 diagnosticCodes.add('SCRIPT_REJECTED')
 for (const operation of ['PING', 'HEALTH', 'STATE']) {
   for (const reason of ['NOT_READY', 'TIMEOUT', 'INTERNAL_ERROR', 'INVALID_IPC_RESPONSE', 'REJECTED', 'INVALID_RESULT']) {
