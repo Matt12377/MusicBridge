@@ -9,7 +9,7 @@ import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { _electron as electron, type ElectronApplication, type Page, type Locator } from '@playwright/test'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
-import { waitForMainWindow } from '../e2e/main-window.js'
+import { waitForCoreReady, waitForMainWindow } from '../e2e/main-window.js'
 import { seedCollectionHost } from '../test/helpers/rust-collection-host-seed.js'
 import { buildRoot, manifest, manifestPath, manifestSha256, sha256, count, naturalResources, scrubbedEnvironment, until, type HostSnapshot, type HostObservation } from '../test/helpers/rust-collection-host-evidence.js'
 
@@ -49,6 +49,7 @@ for (const [rust, models] of [[false,100],[true,100],[true,2000],[true,5000]] as
     }
     t.after(async () => { if (!closed) { t.diagnostic(output); await close() } })
     const page = await waitForMainWindow(application)
+    await waitForCoreReady(page)
     await page.locator('[data-sidebar-source="collection"]').waitFor()
     await until(async () => count(await status(),'node.claimComplete') >= 2,'真实1500ms worker初始两次空领取')
     const initial = await status()
@@ -107,8 +108,9 @@ for (const [rust, models] of [[false,100],[true,100],[true,2000],[true,5000]] as
     await act('page','click',page.getByRole('navigation',{name:'收藏分页'}).getByRole('button',{name:'下一页',exact:true}))
     await act('page','click',page.getByRole('navigation',{name:'收藏分页'}).getByRole('button',{name:'上一页',exact:true}))
     await act('filter','fill',page.getByPlaceholder('搜索品牌、型号、版次…'),'SA 90%')
-    await act('filter','click',button('筛选'))
+    await act('filter','click',collection.getByRole('form',{name:'搜索我的磁带'}).getByRole('button',{name:'搜索',exact:true}))
     await act('filter','click',button('清除'))
+    await act('filter','click',button('筛选条件'))
     await act('filter','selectOption',collection.locator('.state-filter select'),'needs-review')
     await act('filter','click',button('清除'))
     await act('filter','selectOption',collection.locator('#collection-filters select').first(),'1990')

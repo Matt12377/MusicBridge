@@ -1,3 +1,4 @@
+import { validatePrivateBootstrap } from './private-rust-bootstrap.mjs'
 import childProcess from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
@@ -20,15 +21,8 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
   if (!parent) throw new Error('隔离宿主缺少可信父端口。')
   function validateBootstrap(event: { data: unknown; ports: PrivatePort[] }): void {
     const { data, ports } = event
-    if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new Error('隔离宿主启动消息无效。')
-    const message = data as Record<string, unknown>
-    if (message.type !== 'musicbridge.core.port'
-      || Object.keys(message).some(key => !['type', 'playbackEventProtocol', 'relocationMainPort'].includes(key))
-      || (message.playbackEventProtocol !== undefined && message.playbackEventProtocol !== 'compact-v1')
-      || (message.relocationMainPort !== undefined && message.relocationMainPort !== 'local-relocation-main-port-v1')) {
-      throw new Error('隔离宿主启动消息无效。')
-    }
-    const hasRelocationPort = message.relocationMainPort === 'local-relocation-main-port-v1'
+    validatePrivateBootstrap(data)
+    const hasRelocationPort = data.relocationMainPort === 'local-relocation-main-port-v1'
     if (!Array.isArray(ports) || !(hasRelocationPort ? [3, 4] : [2, 3]).includes(ports.length)
       || Array.from(ports).some(port => typeof port !== 'object' || port === null || Array.isArray(port))
       || new Set(ports).size !== ports.length) throw new Error('隔离宿主启动端口集合无效。')
@@ -131,7 +125,6 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
       rawOwner = client
       const wrapped: NonNullable<typeof rawOwner> = {
         ...client,
-        async prepare() { observe('node.prepare'); const identity = await client.prepare(); observe('node.prepared', { identity }); return identity },
         async commitBoot() {
           observe('node.boot'); await client.commitBoot()
           const identity = await client.prepare()
@@ -174,6 +167,17 @@ export async function startPrivateDesktopHost(rust: boolean, models: number, lar
     createWorker(entry, options) {
       const worker = new Worker(entry, options)
       observe('node.spawn', { threadId: worker.threadId, hostPid: process.pid, nodeVersion: process.version, entry: 'production-dataset-owner.js' })
+      // prepare() 也供页面读取缓存身份；只记录 Worker 实际收到的准备请求和对应回执。
+      const post = worker.postMessage.bind(worker)
+      worker.postMessage = (message, transfer) => {
+        post(message, transfer)
+        if (message?.type === 'request' && message.operation === 'prepare') observe('node.prepare', { requestId: message.requestId })
+      }
+      worker.on('message', message => {
+        if (message?.type === 'response' && message.operation === 'prepare' && message.ok) {
+          observe('node.prepared', { requestId: message.requestId, identity: message.result })
+        }
+      })
       worker.once('exit', code => observe('node.exit', { code }))
       return worker
     },

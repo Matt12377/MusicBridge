@@ -1,3 +1,4 @@
+import { validatePrivateBootstrap } from './private-rust-bootstrap.mjs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MessageChannelMain, utilityProcess } from 'electron'
@@ -36,13 +37,7 @@ export async function startPrivateMainHost(rust) {
     control.start()
     const post = child.postMessage.bind(child)
     child.postMessage = (message, ports) => {
-      if (typeof message !== 'object' || message === null || Array.isArray(message)
-        || message.type !== 'musicbridge.core.port'
-        || Object.keys(message).some(key => !['type', 'playbackEventProtocol', 'relocationMainPort'].includes(key))
-        || (message.playbackEventProtocol !== undefined && message.playbackEventProtocol !== 'compact-v1')
-        || (message.relocationMainPort !== undefined && message.relocationMainPort !== 'local-relocation-main-port-v1')) {
-        throw new Error('隔离宿主启动消息无效。')
-      }
+      validatePrivateBootstrap(message)
       const hasRelocationPort = message.relocationMainPort === 'local-relocation-main-port-v1'
       if (!Array.isArray(ports) || ports.length !== (hasRelocationPort ? 3 : 2)
         || Array.from(ports).some(port => typeof port !== 'object' || port === null || Array.isArray(port))

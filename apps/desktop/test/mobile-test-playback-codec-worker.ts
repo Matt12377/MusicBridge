@@ -6,10 +6,11 @@ import path from 'node:path';
 import { after, before } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import threads, { type WorkerOptions } from 'node:worker_threads';
+import { fixtureTemporaryRoot } from '../../../scripts/ci/test-storage-paths.mjs';
+import { buildStoragePolicy } from '../scripts/build-storage-root.mjs';
 import { PLAYBACK_CODEC_PROTOCOL } from '../src/main/mobile-playback-state-codec-protocol.js';
 
 const EXTERNAL_VOLUME = '/Volumes/LifeWeave';
-const EXTERNAL_TEMPORARY = EXTERNAL_VOLUME + '/Developer/CommandLine/tmp';
 const COMPILER_VERSION = '0.28.2';
 const repository = fileURLToPath(new URL('../../../', import.meta.url));
 const sourceEntry = fileURLToPath(new URL('../src/main/mobile-playback-state-worker-entry.ts', import.meta.url));
@@ -50,16 +51,10 @@ function inside(parent: string, child: string): boolean {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 function temporaryDirectory(): string {
-  // 先验证真实挂载与既有TMPDIR，绝不创建同名卷或回落本机临时目录。
-  assert.equal(realpathSync(EXTERNAL_VOLUME), EXTERNAL_VOLUME, '真实Worker测试必须使用已挂载LifeWeave卷。');
-  const volume = statSync(EXTERNAL_VOLUME);
-  assert.ok(volume.isDirectory());
-  assert.notEqual(volume.dev, statSync(path.dirname(EXTERNAL_VOLUME)).dev, 'LifeWeave不是独立挂载卷。');
-  const requested = process.env.TMPDIR ?? EXTERNAL_TEMPORARY;
-  assert.ok(path.isAbsolute(requested), '真实Worker测试TMPDIR必须为外置绝对路径。');
-  const parent = realpathSync(requested), approved = realpathSync(EXTERNAL_TEMPORARY);
-  assert.ok(inside(approved, parent), '真实Worker测试TMPDIR不在批准的外置临时根内。');
-  assert.ok(statSync(parent).isDirectory()); assert.equal(statSync(parent).dev, volume.dev);
+  const storage = buildStoragePolicy();
+  const approved = storage.check(fixtureTemporaryRoot(), { mustExist: true });
+  const parent = storage.check(process.env.TMPDIR ?? approved, { mustExist: true });
+  assert.ok(inside(approved, parent), '真实Worker测试TMPDIR不在本次批准的临时根内。');
   accessSync(parent, constants.R_OK | constants.W_OK | constants.X_OK);
   const directory = mkdtempSync(path.join(parent, 'mobile-main-codec-')); chmodSync(directory, 0o700);
   return directory;

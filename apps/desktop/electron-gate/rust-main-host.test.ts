@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { _electron as electron, type ElectronApplication, type Page as ElectronPage } from '@playwright/test'
 import type { CollectionModel, Page } from '@music-bridge/contracts'
 import { testElectronArguments } from '../scripts/test-keychain.mjs'
-import { waitForMainWindow } from '../e2e/main-window.js'
+import { waitForCoreReady, waitForMainWindow } from '../e2e/main-window.js'
 import { buildRoot, manifest, manifestPath, manifestSha256, count, dispatchCounts, naturalResources, scrubbedEnvironment, until, type HostSnapshot, type HostObservation } from '../test/helpers/rust-main-background-evidence.js'
 
 interface MainEvidence { observations: HostObservation[]; main: Record<string, unknown>[]; final: HostSnapshot; coreExit: number; rustConfigured: boolean }
@@ -59,7 +59,7 @@ async function launch(t: test.TestContext, rust: boolean) {
   let page: ElectronPage
   try {
     page = await waitForMainWindow(application)
-    await page.waitForFunction(async () => (await window.musicBridge.getCoreHealth()).runtime === 'ready')
+    await waitForCoreReady(page)
     await until(async () => count(await control(application, 'status') as HostSnapshot, 'node.claimComplete') >= 2, '真实 Main 默认打印worker两次实际领取', 30_000)
   } catch (error) { t.diagnostic(`真实Electron启动日志：${processOutput}`); throw error }
   const runtimeVersions = await application.evaluate(() => ({ node: process.versions.node, electron: process.versions.electron, chrome: process.versions.chrome }))
