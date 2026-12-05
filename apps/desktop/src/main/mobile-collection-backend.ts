@@ -8,6 +8,8 @@ import {
 } from '@music-bridge/contracts';
 import { MobileServiceError, type MobileAuthService } from '../../../../packages/bridge-core/src/mobile/types.js';
 
+import type { createMobileCassetteCatalog } from './mobile-cassette-catalog.js';
+
 export interface MobileCollectionBackend {
   dispatch(input: {
     method: string;
@@ -21,6 +23,7 @@ export interface MobileCollectionBackend {
 }
 
 export interface MobileCollectionPort {
+  cassettes?: ReturnType<typeof createMobileCassetteCatalog>;
   importPhoto(datasetId: string, request: SaveReleaseRequest): Promise<MusicMutationResult>;
   listTapes(page: { offset: number; limit: number }, filter?: CollectionFilter): Promise<Page<CollectionModel>>;
   listPhysicalMusic(page: { offset: number; limit: number }, filter?: MusicFilter): Promise<Page<MusicEntry>>;
@@ -30,6 +33,8 @@ export interface MobileCollectionPort {
 }
 
 const TAPES_PATH = '/mobile/v1/collection/tapes';
+const CATALOG_PATH = '/mobile/v1/collection/cassette-catalog';
+const CASSETTE_READS = new Set([CATALOG_PATH, CATALOG_PATH + '/detail', CATALOG_PATH + '/image', TAPES_PATH + '/detail']);
 const MUSIC_PATH = '/mobile/v1/collection/music';
 const WANTS_PATH = '/mobile/v1/collection/wants';
 const RECORDINGS_PATH = '/mobile/v1/collection/recordings';
@@ -38,7 +43,7 @@ const RECORDING_DETAIL_RE = /^\/mobile\/v1\/collection\/recordings\/([^/]+)$/u;
 export function isMobileCollectionRequest(method: string, pathname: string): boolean {
   if (method === 'POST') return pathname === MUSIC_PATH + '/photo-import';
   if (method !== 'GET') return false;
-  return pathname === TAPES_PATH
+  return CASSETTE_READS.has(pathname) || pathname === TAPES_PATH
     || pathname === MUSIC_PATH
     || pathname === WANTS_PATH
     || pathname === RECORDINGS_PATH
@@ -147,6 +152,22 @@ export function createMobileCollectionBackend(options: {
       }
       const query = parseQueryMap(input.query);
 
+      if (CASSETTE_READS.has(input.path)) {
+        const catalog = options.port.cassettes;
+        if (!catalog) throw new MobileServiceError(503, 'BUSY');
+        const dataset = options.datasetId;
+        if (query.size !== input.query.length) throw new MobileServiceError(400, 'INVALID_REQUEST');
+        if ((input.path !== CATALOG_PATH || query.has('datasetId')) && query.get('datasetId') !== dataset)
+          throw new MobileServiceError(409, 'SOURCE_CHANGED');
+        if (input.path === CATALOG_PATH) {
+          return reply(await catalog.list(dataset, parsePage(query, 50), cleanText(query.get('q')), cleanText(query.get('brand')), cleanText(query.get('iec'))));
+        }
+        if (input.path === TAPES_PATH + '/detail') return reply(await catalog.ownedDetail(dataset, query));
+        if (input.path === CATALOG_PATH + '/detail') return reply(await catalog.detail(dataset, query));
+        const bytes = await catalog.image(dataset, query);
+        return { status: 200, headers: [['Content-Type','image/jpeg'], ['Content-Length',String(bytes.byteLength)], ['Cache-Control','no-store']] as MobileHeaderPairs, body: bytes, beforeSend: assertCurrent };
+      }
+
       if (input.path === TAPES_PATH) {
         const page = parsePage(query, 60);
         const q = cleanText(query.get('q'));
@@ -159,7 +180,10 @@ export function createMobileCollectionBackend(options: {
           ? { ...(q ? { query: q } : {}), ...(brand ? { brand } : {}), ...(stockState ? { stockState } : {}) }
           : undefined;
         const result = await options.port.listTapes(page, filter);
+        const versions = query.get('withVersions') === '1' && options.port.cassettes
+          ? await options.port.cassettes.purchaseVersions(options.datasetId) : undefined;
         const items = result.items.map((model) => ({
+          ...(versions ? { purchaseVersions: versions.get(model.id) ?? [] } : {}),
           id: model.id,
           brand: model.brand,
           name: model.name,
@@ -178,6 +202,7 @@ export function createMobileCollectionBackend(options: {
           unknown: model.counts.unknown,
         }));
         return reply({
+          datasetId: options.datasetId,
           offset: result.offset,
           limit: result.limit,
           total: result.total,

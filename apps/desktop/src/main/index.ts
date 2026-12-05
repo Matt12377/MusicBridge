@@ -110,6 +110,7 @@ import { installPreparationZipHandlers } from './recording-preparation-zip-ipc.j
 import { installRecordingOutputReads } from './recording-output-ipc.js'
 import { installCollectionProgressReads } from './collection-progress-ipc.js'
 import { installReferenceCatalogReads } from './reference-catalog-ipc.js'
+import { createMobileCassetteCatalog } from './mobile-cassette-catalog.js'
 import { createCassetteCatalogService, installCassetteCatalogHandlers } from './cassette-catalog-service.js'
 import { installSpreadsheetImportReads } from './spreadsheet-import-ipc.js'
 import { createCommandOutboxStore } from './command-outbox-store.js'
@@ -3142,6 +3143,7 @@ async function bootstrap(): Promise<void> {
     currentDataset: async () => (await supervisor.request('commandOutbox.context', {})).datasetId,
     requestOwner: request => supervisor.requestMobileMain(request), isCoreReady: () => supervisor.status === 'ready' && !quitAfterCoreShutdown,
     collectionPort: {
+      cassettes: createMobileCassetteCatalog({ request: (name, payload) => supervisor.request(name, payload), archive: () => cassetteCatalogService, decode: bytes => nativeImage.createFromBuffer(bytes) }),
       async importPhoto(datasetId, request) {
         if (!commandOutbox) throw new Error('实体音乐库尚未就绪');
         const receipt = await commandOutbox.submit({ command: 'physicalMusic.saveRelease', datasetId, payload: request }, { retryConfirmed: true })

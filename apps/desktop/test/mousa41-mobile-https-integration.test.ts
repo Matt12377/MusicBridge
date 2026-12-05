@@ -179,6 +179,35 @@ test('手机通过 HTTPS 上传实体封面，重试后仍是一笔收藏，撤�
   errorReply(await http(baseUrl, target, { ...post, token: f.pair.accessToken }), 401, 'UNAUTHORIZED');
 });
 
+test('手机图鉴、已购版次和照片都经过同一配对与资料库校验', async t => {
+  const unused = async (): Promise<never> => { throw Error('无关操作'); };
+  const id = randomUUID(), revision = randomUUID();
+  const ref = {bookId:'book', revision, referenceId:'LH-1987',brand:'合成',model:'LH',series:'LH',edition:'1987',era:null,iec:'I' as const,cover:'cover'};
+  const bytes = await readFile(new URL('../../../packages/bridge-core/test/fixtures/mbrs012-source/owned-cover-16.jpg', import.meta.url));
+  const f = await fixture(t, null, {
+    importPhoto:unused,listTapes:unused,listWants:unused,listRecordings:unused,getRecording:unused,listPhysicalMusic:unused,
+    cassettes:{
+      purchaseVersions:async () => new Map([[id,['1987']]]),
+      list:async (dataset, page, search) => {assert.equal(search,'LH');return {datasetId:dataset,...page,total:1,hasMore:false,brands:['合成'],items:[ref]};},
+      detail:async () => ({item:ref,lengths:[90],yearLabel:'1987',sections:[{title:'资料摘要',text:'型号介绍'}],missingPrimary:null,photos:[]}),
+      ownedDetail:async (dataset, query) => {assert.equal(query.get('modelId'),id);return {datasetId:dataset,modelId:id,match:'edition',references:[ref],photos:[]};},
+      image:async () => new Uint8Array(bytes),
+    },
+  });
+  const { baseUrl } = await f.listen();
+  const base = '/mobile/v1/collection/cassette-catalog';
+  assert.equal((await http(baseUrl,base)).status,401);
+  const fetch = (path:string) => http(baseUrl,path,{token:f.pair.accessToken});
+  const list = await fetch(base+'?q=LH');
+  assert.equal(list.status,200); assert.deepEqual(JSON.parse(list.body.toString()).items,[ref]);
+  const owned = await fetch('/mobile/v1/collection/tapes/detail?datasetId='+DATASET+'&modelId='+id);
+  assert.equal(owned.status,200); assert.equal(JSON.parse(owned.body.toString()).references[0].edition,'1987');
+  assert.equal((await fetch(base+'/image?datasetId=another')).status,409);
+  assert.equal((await http(baseUrl,base+'/image?datasetId='+DATASET)).status,401);
+  const photo = await fetch(base+'/image?datasetId='+DATASET+'&assetId=cover');
+  assert.equal(photo.status,200); assert.equal(photo.headers['content-type'],'image/jpeg'); assert.deepEqual(photo.body,bytes);
+});
+
 test('iPhone 的求购列表使用核心支持的页长，可以沿实际条数翻到末页', async t => {
   const owner = createCollectionRepository({ filePath: path.join(directory, 'mobile-wants.sqlite') });
   t.after(() => owner.close());
