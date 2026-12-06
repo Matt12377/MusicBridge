@@ -953,6 +953,70 @@
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 
+/* Apple Music 专属：本地音乐不规则正方形可缩放可拖拽画廊墙满屏舞台 */
+:root[data-ui-style='apple'] .content-scroll:has(.local-album-mosaic-stage) {
+  overflow: hidden;
+  padding-bottom: 0 !important;
+  display: flex;
+  flex-direction: column;
+}
+:root[data-ui-style='apple'] .local-library-view:has(.local-album-mosaic-stage) {
+  width: 100% !important;
+  max-width: none !important;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 !important;
+  margin: 0;
+}
+:root[data-ui-style='apple'] .local-album-browser:has(.local-album-mosaic-stage),
+:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) .local-album-quick-filters {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 12px 20px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(31, 31, 31, 0.94);
+  z-index: 6;
+}
+:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) .local-album-background-status {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 4px 20px;
+  min-height: 26px;
+  font-size: 11px;
+  background: #1f1f1f;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+:root[data-ui-style='apple'] .local-library-view .quick-filter-chip {
+  min-height: 28px;
+  min-width: 0;
+  padding: 4px 11px;
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: rgba(235, 235, 245, 0.72);
+}
+:root[data-ui-style='apple'] .local-library-view .quick-filter-chip:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+:root[data-ui-style='apple'] .local-library-view .quick-filter-chip.is-active {
+  border-color: rgba(250, 45, 72, 0.72);
+  background: rgba(250, 45, 72, 0.16);
+  color: #ff455f;
+}
+:root[data-ui-style='apple'] .local-library-view .apple-mosaic-return-chip {
+  margin-left: auto;
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
 /* Apple Music 全屏播放页 & 景深大歌词（保留完整沉浸体验） */
 :root[data-ui-style='apple'] .now-playing-fullscreen {
   background: radial-gradient(circle at 24% 28%, rgba(250, 45, 72, 0.14), transparent 56%);

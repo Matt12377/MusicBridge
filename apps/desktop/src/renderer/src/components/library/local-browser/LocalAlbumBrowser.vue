@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalRootView } from '@music-bridge/contracts'
 import type { LocalAlbumArtworkWindow, LocalAlbumBrowserSnapshot, LocalAlbumFilter, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import { LOCAL_ALBUM_STATUSES } from '../../../composables/application/local-library-browser/types.js'
+import { appearanceKey } from '../../../appearance.js'
 import LocalAlbumGrid from './LocalAlbumGrid.vue'
+import LocalAlbumMosaicCanvas from './LocalAlbumMosaicCanvas.vue'
 import LocalAlbumDetail from './LocalAlbumDetail.vue'
 import { LOCAL_ALBUM_FILTER_LABELS, LOCAL_ALBUM_BATCH_LIMIT, localAlbumWorkbenchBatchRequest, type LocalAlbumWorkbenchRequest, type LocalAlbumWorkbenchBatchRequest } from './presentation.js'
 
@@ -42,7 +44,12 @@ const emit = defineEmits<{
   'workbench-batch': [request: LocalAlbumWorkbenchBatchRequest]
 }>()
 const root = ref<HTMLElement | null>(null), searchInput = ref<HTMLInputElement | null>(null)
-const grid = ref<InstanceType<typeof LocalAlbumGrid> | null>(null), detail = ref<InstanceType<typeof LocalAlbumDetail> | null>(null)
+const grid = ref<{ focusAlbum(albumId: string): boolean; refresh(): void } | null>(null), detail = ref<InstanceType<typeof LocalAlbumDetail> | null>(null)
+const appearance = inject(appearanceKey, undefined)
+const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const appleWallMode = ref<'mosaic' | 'grid'>('mosaic')
+const useAppleMosaic = computed(() => isAppleStyle.value && !props.showControls && appleWallMode.value === 'mosaic')
+const mosaicScopeKey = computed(() => `${props.state.rootId ?? ''}|${props.state.filter}|${quickFilter.value}|${props.state.query}`)
 const queryDraft = ref(props.state.query), rootDraft = ref(props.state.rootId ?? '')
 const selectedAlbumIds = ref<ReadonlySet<string>>(new Set(props.state.selectedAlbumIds ?? [])), selectionMessage = ref('')
 const selectedAlbums = computed(() => props.state.items.filter(album => selectedAlbumIds.value.has(album.id)))
@@ -235,6 +242,12 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
           {{ opt.label }}
         </button>
         <span v-if="quickFilter !== 'all'" class="quick-filter-count">{{ quickFilter === 'missing-artwork' && props.state.filter === 'missing-artwork' ? `共 ${props.state.total} 张缺封面` : `当前匹配 ${displayedAlbums.length} / ${props.state.items.length} 张` }}</span>
+        <button
+          v-if="isAppleStyle && !props.showControls && appleWallMode === 'grid'"
+          type="button"
+          class="quick-filter-chip apple-mosaic-return-chip"
+          @click="appleWallMode = 'mosaic'"
+        >画廊墙</button>
       </div>
       <div v-if="props.showControls" class="local-album-result-summary" aria-live="polite"><span v-if="props.state.loaded">{{ props.state.total }} 张专辑<span v-if="props.state.query"> · “{{ props.state.query }}”</span></span><span v-if="props.state.initialLoading || props.state.refreshing" role="status">正在读取…</span><span v-if="props.state.stale">正在显示上次成功读取的结果</span><span v-if="!props.managementAvailable">整理工作台尚未接入</span></div>
       <div v-if="props.showControls && selectedAlbums.length" class="local-album-selection-bar" role="group" aria-label="已选择的本地专辑"><span role="status" aria-live="polite">已选择 {{ selectedAlbums.length }} 张专辑</span><button type="button" class="secondary-button" :disabled="!canOpenBatch" @click="requestBatch"><i class="bi bi-sliders" aria-hidden="true"></i> 批量整理</button><button type="button" class="text-button" @click="clearSelection(true)">取消选择</button></div>
@@ -252,7 +265,40 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         <span v-else>封面检查进度 {{ props.state.backgroundArtwork.completed }} / {{ props.state.backgroundArtwork.total }}</span>
         <span v-if="props.state.loadMoreError" class="persistent-error" role="alert">{{ props.state.loadMoreError }} <button type="button" class="inline-action" :disabled="!props.state.active || !props.readAvailable || props.state.initialLoading || props.state.refreshing || props.state.loadingMore" @click="retryBackgroundPage">重试载入专辑</button></span>
       </div>
-      <LocalAlbumGrid ref="grid" :albums="displayedAlbums" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all' || quickFilter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
+      <LocalAlbumMosaicCanvas
+        v-if="useAppleMosaic"
+        ref="grid"
+        :albums="displayedAlbums"
+        :scope-key="mosaicScopeKey"
+        :empty-title="props.emptyTitle"
+        :empty-copy="props.emptyCopy"
+        :show-management-actions="props.showControls"
+        :artwork="props.state.artwork"
+        :artwork-invalidation="props.state.artworkInvalidation"
+        :active="props.state.active && !props.state.selectedAlbum"
+        :loaded="props.state.loaded"
+        :initial-loading="props.state.initialLoading"
+        :refreshing="props.state.refreshing"
+        :reconciling="props.state.reconciling"
+        :loading-more="props.state.loadingMore"
+        :has-more="props.state.hasMore"
+        :total="props.state.total"
+        :error="props.state.error"
+        :load-more-error="props.state.loadMoreError"
+        :searching="!!props.state.query"
+        :filtering="props.state.filter !== 'all' || quickFilter !== 'all'"
+        :read-available="props.readAvailable"
+        :management-available="props.managementAvailable"
+        @select="selectAlbum"
+        @retry="emit('retry')"
+        @load-more="emit('load-more')"
+        @artwork-window="updateArtworkWindow"
+        @ensure-artwork="emit('ensure-artwork', $event)"
+        @retry-artwork="emit('retry-artwork', $event)"
+        @workbench="requestWorkbench"
+        @switch-grid="appleWallMode = 'grid'"
+      />
+      <LocalAlbumGrid v-else ref="grid" :albums="displayedAlbums" :selected-album-ids="props.showControls ? selectedAlbumIds : undefined" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-management-actions="props.showControls" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all' || quickFilter !== 'all'" :read-available="props.readAvailable" :management-available="props.managementAvailable" @select="selectAlbum" @toggle-selection="toggleSelection" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
     </div>
     <LocalAlbumDetail v-if="props.state.selectedAlbum" ref="detail" :back-label="props.backLabel" :show-management-actions="props.showControls" :album="props.state.selectedAlbum" :tracks="props.state.tracks" :artwork="props.state.artwork[props.state.selectedAlbum.id]" :total="props.state.trackTotal" :has-more="props.state.tracksHasMore" :initial-loading="props.state.detailLoading" :loading-more="props.state.detailLoadingMore" :error="props.state.detailError" :refresh-error="props.state.detailRefreshError" :load-more-error="props.state.detailLoadMoreError" :stale="props.state.detailStale" :playback-pending="props.playbackPending" :read-available="props.readAvailable" :management-available="props.managementAvailable" :source-unavailable="sourceUnavailable" :source-status="sourceStatus" @back="emit('back')" @play="emit('play', $event)" @queue="emit('queue', $event)" @play-next="emit('play-next', $event)" @open-track="emit('open-track', $event)" @retry="emit('retry-detail')" @load-more="emit('load-more-tracks')" @retry-artwork="emit('retry-artwork', $event)" @workbench="requestWorkbench" />
   </section>
