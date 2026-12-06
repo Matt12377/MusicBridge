@@ -5,7 +5,7 @@ import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumA
 import { createGridArtworkCache, GRID_ARTWORK_DECODED_BYTES, type GridArtworkSource } from '../../../composables/application/local-library-browser/grid-artwork-cache.js'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
 import { albumArtworkDrop, localAlbumIdentity, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
-import { IncrementalMosaicPacker, queryMosaicViewport, type MosaicLayoutResult, type MosaicTile } from './mosaicLayout.js'
+import { IncrementalMosaicPacker, MOSAIC_UNIT_PX, queryMosaicVisible, type MosaicLayoutResult, type MosaicTile } from './mosaicLayout.js'
 
 const props = withDefaults(defineProps<{
   albums: readonly LocalAlbumSummary[]
@@ -46,46 +46,36 @@ const emit = defineEmits<{
   'switch-grid': []
 }>()
 
-const MIN_SCALE = 0.24
 const MAX_SCALE = 2.4
-const DEFAULT_SCALE = 0.92
+const DEFAULT_SCALE = 0.96
 const DRAG_THRESHOLD = 5
+/** 对齐 model.ts 的 128 项前台封面窗口（计入四边半露方块余量），确保任意分辨率下视口内每一张可见封面都稳定出图。 */
+const MAX_VISIBLE_ARTWORK_BUDGET = 96
 
 const stageEl = ref<HTMLElement | null>(null)
 const worldEl = ref<HTMLElement | null>(null)
 const isDragging = ref(false)
-const hasInteracted = ref(false)
 const zoomPercent = ref(Math.round(DEFAULT_SCALE * 100))
 
-// 增量画廊排布器（同前缀追加分页时已有坐标零跳动）
+// 增量无缝中心扩展拼画排布器（支持 9,753+ 专辑，已排布坐标永不跳动）
 const packer = new IncrementalMosaicPacker()
-const layout = shallowRef<MosaicLayoutResult>({ tiles: [], bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0 } })
+const layout = shallowRef<MosaicLayoutResult>({
+  tiles: [],
+  bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0, width: 0, height: 0, centerX: 0, centerY: 0, totalTileArea: 0 },
+})
 const albumById = computed(() => new Map(props.albums.map(album => [album.id, album])))
 
 function artworkCoverage(album: LocalAlbumSummary): NonNullable<LocalAlbumSummary['artworkState']> {
   return album.artworkState ?? (album.artworkAvailable ? 'available' : 'missing')
 }
 
-watch(
-  () => props.albums,
-  albums => {
-    layout.value = packer.sync(albums.map(album => ({
-      id: album.id,
-      hasArtwork: artworkCoverage(album) !== 'missing',
-    })))
-    syncViewportSnapshot(true)
-    void nextTick(maybeRequestMore)
-  },
-  { immediate: true },
-)
-
-// 相机物理状态（GPU transform 直出，零整树重排）
+// 相机物理状态（世界原点 (0,0) 通过 CSS left:50%; top:50% 精准锚定在视口正中央）
 let camX = 0
-let camY = -18
+let camY = 0
 let camScale = DEFAULT_SCALE
-let targetX = camX
-let targetY = camY
-let targetScale = camScale
+let targetX = 0
+let targetY = 0
+let targetScale = DEFAULT_SCALE
 let velX = 0
 let velY = 0
 let animFrame = 0
@@ -103,8 +93,11 @@ let lastPointerY = 0
 let lastPointerTime = 0
 let justDraggedUntil = 0
 
-// 视口虚拟裁剪快照（在拖动/缩放时节流同步，停稳立即刷满）
-const viewportSnapshot = ref({ x: camX, y: camY, scale: camScale, width: 1100, height: 720 })
+// 视口可见区域快照（仅用于确定真正落在屏幕内的专辑）
+const viewportSnapshot = ref({ x: 0, y: 0, scale: DEFAULT_SCALE, width: 1100, height: 720 })
+// 舞台实测居中且相机停稳后才发封面请求：既不按假尺寸预读，拖拽缩放飞过屏幕的图也不浪费加载
+const artworkLoadReady = ref(false)
+let artworkSettleTimer: ReturnType<typeof setTimeout> | undefined
 let snapshotTimer: ReturnType<typeof setTimeout> | undefined
 let lastSnapshotAt = 0
 let resizeObserver: ResizeObserver | undefined
@@ -119,30 +112,78 @@ function stageSize(): { width: number; height: number } {
   }
 }
 
+/** 动态最小缩放：按面积+四边周长二次方程精确约束可见封面数 ≤ 124，任何屏幕下 100% 满屏出图；小曲库居中全览。 */
+function effectiveMinScale(): number {
+  const { tiles, bounds } = layout.value
+  const { width, height } = stageSize()
+  if (!tiles.length || bounds.width <= 0 || bounds.height <= 0) return 0.42
+  if (tiles.length <= MAX_VISIBLE_ARTWORK_BUDGET) {
+    const fit = Math.min((width - 48) / bounds.width, (height - 110) / bounds.height)
+    return Math.min(0.92, Math.max(0.28, fit))
+  }
+  const avgArea = Math.max(MOSAIC_UNIT_PX * MOSAIC_UNIT_PX * 1.4, bounds.totalTileArea / tiles.length)
+  const avgSide = Math.sqrt(avgArea)
+  const perim = width + height
+  const area = Math.max(1, width * height)
+  const u = (-perim + Math.sqrt(perim * perim + 4 * area * (MAX_VISIBLE_ARTWORK_BUDGET - 1))) / (2 * area)
+  const budgetScale = 1 / (u * avgSide)
+  return Math.min(1.35, Math.max(0.28, budgetScale))
+}
+
 function applyWorldTransform(): void {
   const el = worldEl.value
   if (!el) return
-  el.style.transform = `translate3d(calc(50% + ${camX.toFixed(1)}px), calc(50% + ${camY.toFixed(1)}px), 0) scale(${camScale.toFixed(4)})`
+  el.style.transform = `translate3d(${camX.toFixed(1)}px, ${camY.toFixed(1)}px, 0) scale(${camScale.toFixed(4)})`
   const pct = Math.round(camScale * 100)
   if (zoomPercent.value !== pct) zoomPercent.value = pct
 }
 
+/** 精确边界约束：画幅小于视口时严格锁定正中央；大于视口时四边贴齐，绝不露半屏黑空。 */
 function clampTargetToBounds(): void {
   const b = layout.value.bounds
-  if (b.width <= 0 || b.height <= 0) return
+  if (b.width <= 0 || b.height <= 0) {
+    targetX = 0
+    targetY = 0
+    return
+  }
   const { width, height } = stageSize()
-  // 允许把最边缘专辑轻松拖到视口中心附近，同时留出底部播放器净空，不至于拖丢到虚空
-  const padX = Math.max(140, width * 0.22)
-  const padTop = Math.max(110, height * 0.18)
-  const padBottom = Math.max(170, height * 0.28)
-  const minPanX = -b.maxX * targetScale - width / 2 + padX
-  const maxPanX = -b.minX * targetScale + width / 2 - padX
-  const minPanY = -b.maxY * targetScale - height / 2 + padTop
-  const maxPanY = -b.minY * targetScale + height / 2 - padBottom
-  if (minPanX <= maxPanX) targetX = Math.min(maxPanX, Math.max(minPanX, targetX))
-  else targetX = -(b.minX + b.maxX) * 0.5 * targetScale
-  if (minPanY <= maxPanY) targetY = Math.min(maxPanY, Math.max(minPanY, targetY))
-  else targetY = -(b.minY + b.maxY) * 0.5 * targetScale - 18
+  const scaledW = b.width * targetScale
+  const scaledH = b.height * targetScale
+  const bottomPlayerClearance = 82
+
+  if (scaledW <= width) {
+    targetX = -b.centerX * targetScale
+  } else {
+    const minPanX = width / 2 - b.maxX * targetScale
+    const maxPanX = -width / 2 - b.minX * targetScale
+    targetX = Math.min(maxPanX, Math.max(minPanX, targetX))
+  }
+
+  if (scaledH <= height - bottomPlayerClearance) {
+    targetY = -b.centerY * targetScale - bottomPlayerClearance * 0.25
+  } else {
+    const minPanY = height / 2 - bottomPlayerClearance - b.maxY * targetScale
+    const maxPanY = -height / 2 - b.minY * targetScale
+    targetY = Math.min(maxPanY, Math.max(minPanY, targetY))
+  }
+}
+
+function markCameraMoving(): void {
+  artworkLoadReady.value = false
+  if (artworkSettleTimer !== undefined) {
+    clearTimeout(artworkSettleTimer)
+    artworkSettleTimer = undefined
+  }
+}
+
+function scheduleArtworkSettle(delayMs = 90): void {
+  if (artworkSettleTimer !== undefined) clearTimeout(artworkSettleTimer)
+  artworkSettleTimer = setTimeout(() => {
+    artworkSettleTimer = undefined
+    if (!disposed && !isDragging.value) {
+      artworkLoadReady.value = true
+    }
+  }, delayMs)
 }
 
 function syncViewportSnapshot(immediate = false): void {
@@ -156,12 +197,22 @@ function syncViewportSnapshot(immediate = false): void {
     }
     lastSnapshotAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
     const { width, height } = stageSize()
+    const prev = viewportSnapshot.value
+    if (
+      Math.abs(camX - prev.x) < 0.5 &&
+      Math.abs(camY - prev.y) < 0.5 &&
+      Math.abs(camScale - prev.scale) < 0.0005 &&
+      Math.abs(width - prev.width) < 1 &&
+      Math.abs(height - prev.height) < 1
+    ) {
+      return
+    }
     viewportSnapshot.value = { x: camX, y: camY, scale: camScale, width, height }
   }
-  if (immediate || now - lastSnapshotAt >= 75) {
+  if (immediate || now - lastSnapshotAt >= 64) {
     flush()
   } else if (snapshotTimer === undefined) {
-    snapshotTimer = setTimeout(flush, 75)
+    snapshotTimer = setTimeout(flush, 64)
   }
 }
 
@@ -173,11 +224,10 @@ function stepCamera(now: number): void {
 
   let moving = false
   if (!isDragging.value) {
-    // 惯性滑行衰减
     if (Math.hypot(velX, velY) > 12) {
       targetX += velX * dt
       targetY += velY * dt
-      const friction = Math.pow(0.915, dt * 60)
+      const friction = Math.pow(0.91, dt * 60)
       velX *= friction
       velY *= friction
       clampTargetToBounds()
@@ -188,7 +238,6 @@ function stepCamera(now: number): void {
     }
   }
 
-  // 平滑相机跟随（滚轮缩放 / 复位 / 边界回弹）
   const lerp = isDragging.value ? 1 : Math.min(1, 1 - Math.exp(-16 * dt))
   camX += (targetX - camX) * lerp
   camY += (targetY - camY) * lerp
@@ -213,11 +262,12 @@ function stepCamera(now: number): void {
     animFrame = requestAnimationFrame(stepCamera)
   } else {
     lastFrameTime = 0
-    maybeRequestMore()
+    scheduleArtworkSettle(40)
   }
 }
 
 function kickCamera(): void {
+  markCameraMoving()
   if (!animFrame && typeof requestAnimationFrame === 'function') {
     lastFrameTime = typeof performance !== 'undefined' ? performance.now() : 0
     animFrame = requestAnimationFrame(stepCamera)
@@ -225,8 +275,17 @@ function kickCamera(): void {
 }
 
 function zoomAroundPoint(nextScale: number, focalX: number, focalY: number): void {
-  const clamped = Math.min(MAX_SCALE, Math.max(MIN_SCALE, nextScale))
-  if (Math.abs(clamped - targetScale) < 0.0005) return
+  const minScale = effectiveMinScale()
+  const clamped = Math.min(MAX_SCALE, Math.max(minScale, nextScale))
+  if (Math.abs(clamped - targetScale) < 0.0005) {
+    const prevX = targetX
+    const prevY = targetY
+    clampTargetToBounds()
+    if (Math.abs(targetX - prevX) > 0.25 || Math.abs(targetY - prevY) > 0.25) {
+      kickCamera()
+    }
+    return
+  }
   const ratio = clamped / targetScale
   targetX = focalX - (focalX - targetX) * ratio
   targetY = focalY - (focalY - targetY) * ratio
@@ -234,7 +293,6 @@ function zoomAroundPoint(nextScale: number, focalX: number, focalY: number): voi
   velX = 0
   velY = 0
   clampTargetToBounds()
-  hasInteracted.value = true
   kickCamera()
 }
 
@@ -246,7 +304,6 @@ function onWheel(event: WheelEvent): void {
   const focalX = event.clientX - (rect.left + rect.width / 2)
   const focalY = event.clientY - (rect.top + rect.height / 2)
   const deltaY = event.deltaMode === 1 ? event.deltaY * 18 : event.deltaMode === 2 ? event.deltaY * 240 : event.deltaY
-  // 触控板捏合（ctrlKey）与鼠标滚轮均平滑缩放画布
   const sensitivity = event.ctrlKey ? 0.011 : 0.0022
   const factor = Math.exp(-Math.max(-260, Math.min(260, deltaY)) * sensitivity)
   zoomAroundPoint(targetScale * factor, focalX, focalY)
@@ -276,7 +333,7 @@ function onPointerMove(event: PointerEvent): void {
     if (Math.hypot(dxFromStart, dyFromStart) < DRAG_THRESHOLD) return
     dragCaptured = true
     isDragging.value = true
-    hasInteracted.value = true
+    markCameraMoving()
     stageEl.value?.setPointerCapture?.(event.pointerId)
     lastPointerX = event.clientX
     lastPointerY = event.clientY
@@ -298,7 +355,6 @@ function onPointerMove(event: PointerEvent): void {
   camX = targetX
   camY = targetY
 
-  // 平滑速度用于释放后的惯性滑行
   const instVx = Math.max(-2400, Math.min(2400, dx / dt))
   const instVy = Math.max(-2400, Math.min(2400, dy / dt))
   velX = velX * 0.55 + instVx * 0.45
@@ -325,33 +381,33 @@ function endDrag(event: PointerEvent): void {
   }
 }
 
-function resetCamera(): void {
+function centerAtScale(scale: number, instant = false): void {
+  const b = layout.value.bounds
+  const clamped = Math.min(MAX_SCALE, Math.max(effectiveMinScale(), scale))
   velX = 0
   velY = 0
-  targetX = 0
-  targetY = -18
-  targetScale = DEFAULT_SCALE
+  targetScale = clamped
+  targetX = -b.centerX * clamped
+  targetY = -b.centerY * clamped
   clampTargetToBounds()
-  kickCamera()
+  if (instant) {
+    camScale = targetScale
+    camX = targetX
+    camY = targetY
+    applyWorldTransform()
+    syncViewportSnapshot(true)
+    if (stageEl.value) artworkLoadReady.value = true
+  } else {
+    kickCamera()
+  }
 }
 
-function fitAllCamera(): void {
-  const b = layout.value.bounds
-  if (b.width <= 0 || b.height <= 0) {
-    resetCamera()
-    return
-  }
-  const { width, height } = stageSize()
-  const usableW = Math.max(240, width - 84)
-  const usableH = Math.max(220, height - 150)
-  const fitScale = Math.min(1.05, Math.max(MIN_SCALE, Math.min(usableW / b.width, usableH / b.height)))
-  velX = 0
-  velY = 0
-  targetScale = fitScale
-  targetX = -(b.minX + b.maxX) * 0.5 * fitScale
-  targetY = -(b.minY + b.maxY) * 0.5 * fitScale - 24
-  hasInteracted.value = true
-  kickCamera()
+function resetCamera(): void {
+  centerAtScale(DEFAULT_SCALE, false)
+}
+
+function zoomOutToMinCenter(): void {
+  centerAtScale(effectiveMinScale(), false)
 }
 
 function stepZoom(multiplier: number): void {
@@ -386,15 +442,45 @@ function onTileClick(album: LocalAlbumSummary, event: MouseEvent): void {
   emit('select', album, event)
 }
 
-// 筛选切换时平滑回到中心
+watch(
+  () => props.albums,
+  (albums, previous) => {
+    const wasEmpty = !previous || previous.length === 0
+    layout.value = packer.sync(albums.map(album => ({
+      id: album.id,
+      hasArtwork: artworkCoverage(album) !== 'missing',
+    })))
+    if (wasEmpty && albums.length > 0) {
+      centerAtScale(DEFAULT_SCALE, true)
+    } else if (albums.length > 0) {
+      const minScale = effectiveMinScale()
+      const scaleChanged = targetScale < minScale
+      if (scaleChanged) {
+        targetScale = minScale
+        camScale = Math.max(camScale, minScale)
+      }
+      const prevX = targetX
+      const prevY = targetY
+      clampTargetToBounds()
+      if (scaleChanged || Math.abs(targetX - prevX) > 0.5 || Math.abs(targetY - prevY) > 0.5) {
+        camX = targetX
+        camY = targetY
+        applyWorldTransform()
+        syncViewportSnapshot(true)
+      }
+    }
+  },
+  { immediate: true },
+)
+
 watch(() => props.scopeKey, () => {
-  resetCamera()
+  centerAtScale(DEFAULT_SCALE, false)
 })
 
-// 视口裁剪：仅挂载屏幕内及近邻预取专辑
-const visibleSlice = computed(() => {
+// 严格视口裁剪：仅挂载与请求真正落在屏幕可见矩形内的专辑，屏幕外零挂载、零读图
+const visibleTiles = computed<readonly MosaicTile[]>(() => {
   const snap = viewportSnapshot.value
-  const safeScale = Math.max(MIN_SCALE, snap.scale)
+  const safeScale = Math.max(0.2, snap.scale)
   const halfW = snap.width / 2
   const halfH = snap.height / 2
   const rect = {
@@ -403,67 +489,18 @@ const visibleSlice = computed(() => {
     minY: (-halfH - snap.y) / safeScale,
     maxY: (halfH - snap.y) / safeScale,
   }
-  const overscan = Math.min(540, 280 / safeScale)
-  return queryMosaicViewport(layout.value.tiles, rect, overscan, 120, 48)
+  return queryMosaicVisible(layout.value.tiles, rect)
 })
 
-const renderedTiles = computed<readonly MosaicTile[]>(() => [
-  ...visibleSlice.value.visible,
-  ...visibleSlice.value.nearby,
-])
+const showStaticCaption = computed(() => viewportSnapshot.value.scale >= 1.28)
 
-const showStaticCaption = computed(() => viewportSnapshot.value.scale >= 1.24)
-
-// 自动分页载入：当画布缩小或拖近已载入边界时自动继续加载后续专辑
-let automaticPageRequest: string | null = null
-function requestMore(manual = false): void {
-  if (
-    disposed || !props.active || !props.readAvailable || !props.loaded || !props.hasMore ||
-    props.initialLoading || props.refreshing || props.loadingMore || (!manual && !!props.loadMoreError)
-  ) return
-  const boundary = JSON.stringify([
-    props.albums.length,
-    props.albums[0] && requestIdentity(props.albums[0]),
-    props.albums.at(-1) && requestIdentity(props.albums.at(-1)!),
-  ])
-  if (!manual && automaticPageRequest === boundary) return
-  automaticPageRequest = boundary
-  emit('load-more')
-}
-
-function maybeRequestMore(): void {
-  if (!props.hasMore || !props.albums.length) return
-  const snap = viewportSnapshot.value
-  const safeScale = Math.max(MIN_SCALE, snap.scale)
-  const b = layout.value.bounds
-  const viewMinX = (-snap.width / 2 - snap.x) / safeScale
-  const viewMaxX = (snap.width / 2 - snap.x) / safeScale
-  const viewMinY = (-snap.height / 2 - snap.y) / safeScale
-  const viewMaxY = (snap.height / 2 - snap.y) / safeScale
-  const margin = 320 / safeScale
-  const nearEdge =
-    viewMinX <= b.minX + margin ||
-    viewMaxX >= b.maxX - margin ||
-    viewMinY <= b.minY + margin ||
-    viewMaxY >= b.maxY - margin
-  if (nearEdge) requestMore()
-}
-
-watch(
-  () => [props.active, props.readAvailable, props.loaded, props.hasMore, props.initialLoading, props.refreshing, props.loadingMore, props.loadMoreError, props.albums.length, viewportSnapshot.value],
-  () => {
-    if (!props.active || !props.readAvailable || props.initialLoading || props.refreshing) automaticPageRequest = null
-    maybeRequestMore()
-  },
-)
-
-// 封面加载窗口与内存预算缓存（与 LocalAlbumGrid 共享同一安全合同）
+// 封面加载窗口与内存预算缓存（只针对 visibleTiles，nearby 恒为空 []，不预读屏幕外任何图片）
 const thumbnailRevision = ref(0)
 const thumbnails = createGridArtworkCache({ onChange: () => { thumbnailRevision.value++ } })
 type DisplayedImageEvent = Readonly<{ identityKey: string | undefined; src: string }>
 const failedImages = ref<Record<string, { identityKey: string; src: string }>>({})
 const imageRetries = ref<Record<string, number>>({})
-const automaticRequests = ref(new Map<string, { identity: string; observed: boolean; priority: number; failed: boolean }>())
+const automaticRequests = ref(new Map<string, { identity: string; observed: boolean; failed: boolean }>())
 let observedInvalidationEpoch = 0
 const idleArtwork: LocalAlbumArtworkState = { status: 'idle', dataUrl: null, error: '', canRetry: false }
 
@@ -481,18 +518,12 @@ const artworkWindow = computed<LocalAlbumArtworkWindow>(() => {
   if (!props.active || !props.readAvailable) return { visible: [], nearby: [] }
   const map = albumById.value
   const visible: LocalAlbumSummary[] = []
-  for (const tile of visibleSlice.value.visible) {
+  for (const tile of visibleTiles.value) {
     const album = map.get(tile.id)
     if (album) visible.push(album)
-    if (visible.length >= 120) break
+    if (visible.length >= 128) break
   }
-  const nearby: LocalAlbumSummary[] = []
-  for (const tile of visibleSlice.value.nearby) {
-    const album = map.get(tile.id)
-    if (album) nearby.push(album)
-    if (visible.length + nearby.length >= 128) break
-  }
-  return { visible, nearby }
+  return { visible, nearby: [] }
 })
 
 const thumbnailDimension = computed(() => {
@@ -502,11 +533,10 @@ const thumbnailDimension = computed(() => {
 
 const displayPlan = ref<{ routes: ReadonlyMap<string, number>; dimension: number }>({ routes: new Map(), dimension: 384 })
 watch(
-  () => JSON.stringify([thumbnailDimension.value, ...renderedTiles.value.map(tile => tile.id)]),
+  () => JSON.stringify([thumbnailDimension.value, ...visibleTiles.value.map(tile => tile.id)]),
   () => {
     const map = albumById.value
-    const entries = renderedTiles.value.map(tile => map.get(tile.id)).filter((item): item is LocalAlbumSummary => !!item)
-    const visibleIds = new Set(visibleSlice.value.visible.map(tile => tile.id))
+    const entries = visibleTiles.value.map(tile => map.get(tile.id)).filter((item): item is LocalAlbumSummary => !!item)
     const previous = displayPlan.value.routes
     const dimension = [512, 384, 256, 128].find(size => size <= thumbnailDimension.value && size * size * 4 * Math.max(1, entries.length) <= GRID_ARTWORK_DECODED_BYTES) ?? 128
     const fallbackBytes = dimension * dimension * 4
@@ -520,7 +550,6 @@ watch(
       return { item, identity, bytes, eligible: !!source || image.status === 'idle' || image.status === 'loading' }
     }).sort((left, right) =>
       Number(left.bytes > fallbackBytes) - Number(right.bytes > fallbackBytes) ||
-      Number(visibleIds.has(right.item.id)) - Number(visibleIds.has(left.item.id)) ||
       Number((previous.get(right.identity) ?? 0) > 0) - Number((previous.get(left.identity) ?? 0) > 0),
     )
     for (const candidate of candidates) {
@@ -540,7 +569,7 @@ watch(
 const directGridAlbums = computed<ReadonlySet<string>>(() => {
   const map = albumById.value
   const ids = new Set<string>()
-  for (const tile of renderedTiles.value) {
+  for (const tile of visibleTiles.value) {
     const item = map.get(tile.id)
     if (!item) continue
     const source = persistentGrid(artworkFor(item))
@@ -567,11 +596,10 @@ function syncThumbnails(): void {
   if (!props.readAvailable) { thumbnails.setWindow([]); return }
   if (!props.active) return
   const map = albumById.value
-  const visibleIds = new Set(visibleSlice.value.visible.map(tile => tile.id))
   const sources: GridArtworkSource[] = []
   let reserved = 0
   let fallbackSlots = 0
-  for (const tile of renderedTiles.value) {
+  for (const tile of visibleTiles.value) {
     const album = map.get(tile.id)
     if (!album) continue
     const image = artworkFor(album)
@@ -580,7 +608,7 @@ function syncThumbnails(): void {
     else fallbackSlots++
     if (image.status !== 'ready' || directGridAlbums.value.has(album.id)) continue
     const source = image.grid ?? (image.display && image.dataUrl ? { ...image.display, dataUrl: image.dataUrl } : null)
-    if (source) sources.push({ identity: requestIdentity(album), dataUrl: source.dataUrl, display: source, visible: visibleIds.has(album.id) })
+    if (source) sources.push({ identity: requestIdentity(album), dataUrl: source.dataUrl, display: source, visible: true })
   }
   thumbnails.setWindow(sources, displayPlan.value.dimension, fallbackSlots, Math.max(0, GRID_ARTWORK_DECODED_BYTES - reserved))
 }
@@ -591,7 +619,7 @@ watch(
     props.readAvailable,
     props.artworkInvalidation?.epoch ?? 0,
     displayPlan.value,
-    ...renderedTiles.value.map(tile => {
+    ...visibleTiles.value.map(tile => {
       const album = albumById.value.get(tile.id)
       if (!album) return tile.id
       const art = artworkFor(album)
@@ -650,19 +678,24 @@ function requestWorkbench(request: LocalAlbumWorkbenchRequest): void {
   emit('workbench', request)
 }
 
+// 仅在画面停稳后，向后端请求当前可见屏幕内的缺失封面；屏幕外零请求
 watch(
   () => [
     props.active,
     props.readAvailable,
+    artworkLoadReady.value,
     props.artworkInvalidation?.epoch ?? 0,
-    ...artworkWindow.value.visible.map(item => `visible:${requestIdentity(item)}:${props.artwork[item.id]?.status ?? 'idle'}`),
-    ...artworkWindow.value.nearby.map(item => `nearby:${requestIdentity(item)}:${props.artwork[item.id]?.status ?? 'idle'}`),
+    ...artworkWindow.value.visible.map(item => `${requestIdentity(item)}:${props.artwork[item.id]?.status ?? 'idle'}`),
   ],
   () => {
+    if (!props.active || !props.readAvailable) {
+      if (automaticRequests.value.size > 0) automaticRequests.value = new Map()
+      emit('artwork-window', { visible: [], nearby: [] })
+      return
+    }
+    if (!artworkLoadReady.value) return
     const win = artworkWindow.value
-    const interested = [...win.visible, ...win.nearby]
-    const visibleIds = new Set(interested.map(item => item.id))
-    const actuallyVisible = new Set(win.visible.map(item => item.id))
+    const visibleIds = new Set(win.visible.map(item => item.id))
     const next = new Map(automaticRequests.value)
     const pending: LocalAlbumSummary[] = []
     let changed = false
@@ -673,24 +706,22 @@ watch(
       if (invalidation.albumKey === null) { changed ||= next.size > 0; next.clear() }
       else changed = next.delete(invalidation.albumKey) || changed
     }
-    for (const item of interested) {
+    for (const item of win.visible) {
       const identity = requestIdentity(item)
       const previous = next.get(item.id)
       const status = artworkFor(item).status
       const observed = status !== 'idle'
-      const priority = actuallyVisible.has(item.id) ? 0 : 1
       if (previous && previous.identity === identity) {
         const failed = status === 'error' ? true : status === 'ready' || status === 'missing' ? false : previous.failed
-        if (previous.priority === 1 && priority === 0 && !failed && !hasImageError(item) && (status === 'idle' || status === 'ready')) pending.push(item)
-        if (priority !== previous.priority || failed !== previous.failed || (observed && !previous.observed)) {
-          next.set(item.id, { identity, observed: previous.observed || observed, priority, failed })
+        if (failed !== previous.failed || (observed && !previous.observed)) {
+          next.set(item.id, { identity, observed: previous.observed || observed, failed })
           changed = true
         }
         continue
       }
-      next.set(item.id, { identity, observed, priority, failed: status === 'error' })
+      next.set(item.id, { identity, observed, failed: status === 'error' })
       changed = true
-      if (status === 'idle' || status === 'ready' || status === 'missing') pending.push(item)
+      if (status === 'idle' && artworkCoverage(item) !== 'missing') pending.push(item)
     }
     if (changed) automaticRequests.value = next
     emit('artwork-window', win)
@@ -703,18 +734,22 @@ function attachStage(el: HTMLElement | null): void {
   resizeObserver?.disconnect()
   resizeObserver = undefined
   if (!el) return
-  clampTargetToBounds()
-  applyWorldTransform()
-  syncViewportSnapshot(true)
+  centerAtScale(targetScale, true)
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
+      const minScale = effectiveMinScale()
+      if (targetScale < minScale) {
+        targetScale = minScale
+        camScale = minScale
+      }
       clampTargetToBounds()
+      camX = targetX
+      camY = targetY
       applyWorldTransform()
       syncViewportSnapshot(true)
     })
     resizeObserver.observe(el)
   }
-  maybeRequestMore()
 }
 
 watch(stageEl, el => {
@@ -733,6 +768,7 @@ onUnmounted(() => {
   disposed = true
   if (animFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(animFrame)
   if (snapshotTimer !== undefined) clearTimeout(snapshotTimer)
+  if (artworkSettleTimer !== undefined) clearTimeout(artworkSettleTimer)
   resizeObserver?.disconnect()
   thumbnails.dispose()
   emit('artwork-window', { visible: [], nearby: [] })
@@ -746,6 +782,7 @@ function focusAlbum(albumId: string): boolean {
 }
 
 function refresh(): void {
+  clampTargetToBounds()
   applyWorldTransform()
   syncViewportSnapshot(true)
 }
@@ -764,8 +801,7 @@ defineExpose({ focusAlbum, refresh })
   <div v-else-if="!props.albums.length" class="empty-state roon-library-state" role="status">
     <i class="bi bi-disc empty-glyph" aria-hidden="true"></i><h3>{{ props.searching || props.filtering ? '没有匹配的专辑' : props.emptyTitle || (props.loaded ? '本地音乐库还没有专辑' : '尚未读取本地专辑') }}</h3>
     <p>{{ props.searching || props.filtering ? (props.hasMore ? '当前已载入页面中没有匹配项，可继续加载后续专辑或切换筛选条件。' : '换一个关键词或筛选条件，查看其他专辑。') : props.emptyCopy || (props.loaded ? '在整理工作台加入目录并读取音乐后，专辑会显示在这里。' : '重新读取后可查看已有专辑。') }}</p>
-    <button v-if="props.hasMore && (props.searching || props.filtering)" type="button" class="secondary-button" :disabled="!props.active || !props.readAvailable || props.loadingMore || props.initialLoading || props.refreshing" @click="requestMore(true)">{{ props.loadingMore ? '正在加载更多专辑…' : '加载更多专辑' }}</button>
-    <button v-else-if="!props.loaded" type="button" class="secondary-button" @click="emit('retry')">重新读取</button>
+    <button v-if="!props.loaded" type="button" class="secondary-button" @click="emit('retry')">重新读取</button>
   </div>
   <div
     v-else
@@ -774,7 +810,7 @@ defineExpose({ focusAlbum, refresh })
     :class="{ 'is-dragging': isDragging, 'is-zoomed-in': showStaticCaption }"
     tabindex="0"
     role="region"
-    aria-label="本地专辑可缩放画廊封面墙"
+    aria-label="本地专辑无缝正方形画廊封面墙"
     @wheel="onWheel"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
@@ -785,11 +821,11 @@ defineExpose({ focusAlbum, refresh })
   >
     <div ref="worldEl" class="mosaic-world">
       <div
-        v-for="tile in renderedTiles"
+        v-for="tile in visibleTiles"
         :key="tile.id"
         class="mosaic-tile"
         :class="`is-tier-${tile.tier}`"
-        :style="{ left: `${tile.x}px`, top: `${tile.y}px`, width: `${tile.size}px`, height: `${tile.size}px` }"
+        :style="{ left: `${tile.x}px`, top: `${tile.y}px`, width: `${tile.size + 1}px`, height: `${tile.size + 1}px` }"
       >
         <template v-if="albumById.get(tile.id)">
           <button
@@ -840,26 +876,14 @@ defineExpose({ focusAlbum, refresh })
 
     <!-- 右上角极简 Apple Dark 画布控制胶囊 -->
     <div class="mosaic-hud" role="toolbar" aria-label="画廊画布控制">
+      <span class="mosaic-hud-count" :title="`当前视口仅加载 ${visibleTiles.length} 张 / 共 ${Math.max(props.albums.length, props.total)} 张专辑`">{{ visibleTiles.length }} / {{ Math.max(props.albums.length, props.total) }}</span>
+      <span class="mosaic-hud-sep" aria-hidden="true"></span>
       <button type="button" class="mosaic-hud-btn" aria-label="缩小封面" title="缩小封面 (-)" @click="stepZoom(1 / 1.24)">−</button>
-      <button type="button" class="mosaic-hud-zoom" aria-label="重置缩放到 100%" title="复位居中 (0)" @click="resetCamera">{{ zoomPercent }}%</button>
+      <button type="button" class="mosaic-hud-zoom" aria-label="复位居中" title="复位居中 (0)" @click="resetCamera">{{ zoomPercent }}%</button>
       <button type="button" class="mosaic-hud-btn" aria-label="放大封面" title="放大封面 (+)" @click="stepZoom(1.24)">＋</button>
       <span class="mosaic-hud-sep" aria-hidden="true"></span>
-      <button type="button" class="mosaic-hud-action" title="缩放以全览当前已载入画廊" @click="fitAllCamera">全览</button>
+      <button type="button" class="mosaic-hud-action" title="缩放到最广居中视野" @click="zoomOutToMinCenter">最广</button>
       <button type="button" class="mosaic-hud-action" title="切回常规网格视图" @click="emit('switch-grid')">网格</button>
-      <button
-        v-if="props.hasMore && !props.loadingMore"
-        type="button"
-        class="mosaic-hud-action is-accent"
-        title="继续载入更多本地专辑到画廊"
-        @click="requestMore(true)"
-      >+ 更多</button>
-      <span v-else-if="props.loadingMore" class="mosaic-hud-status">载入中…</span>
-    </div>
-
-    <!-- 左下角轻提示（首次交互后淡化，不打扰欣赏） -->
-    <div class="mosaic-hint" :class="{ 'is-quiet': hasInteracted }" aria-hidden="true">
-      <span>按住拖拽平移 · 滚轮缩放封面数量与大小 · 双击复位</span>
-      <span v-if="props.total > 0" class="mosaic-hint-count">{{ props.albums.length }} / {{ props.total }}</span>
     </div>
   </div>
 </template>
@@ -881,20 +905,10 @@ defineExpose({ focusAlbum, refresh })
 .local-album-mosaic-stage.is-dragging {
   cursor: grabbing;
 }
-/* 四周柔和暗角，让画廊封面漂浮在深邃 Apple 黑空间里 */
-.local-album-mosaic-stage::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 4;
-  background:
-    linear-gradient(180deg, rgba(31, 31, 31, 0.45) 0%, transparent 6%, transparent 86%, rgba(31, 31, 31, 0.72) 100%),
-    linear-gradient(90deg, rgba(31, 31, 31, 0.35) 0%, transparent 4%, transparent 96%, rgba(31, 31, 31, 0.35) 100%);
-}
 .mosaic-world {
   position: absolute;
-  inset: 0;
+  left: 50%;
+  top: 50%;
   width: 0;
   height: 0;
   transform-origin: 0 0;
@@ -916,63 +930,72 @@ defineExpose({ focusAlbum, refresh })
   padding: 0;
   margin: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: 0 !important;
   overflow: hidden;
-  background: #28282b;
+  background: #242427;
   color: #ffffff;
   cursor: inherit;
   text-align: left;
-  box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.5),
-    0 2px 6px rgba(0, 0, 0, 0.32),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.14);
-  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 220ms ease;
-}
-.mosaic-tile.is-tier-sm .mosaic-tile-button {
-  border-radius: 7px;
-}
-.mosaic-tile.is-tier-xl .mosaic-tile-button {
-  border-radius: 11px;
+  box-shadow: none;
+  transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 200ms ease;
 }
 .local-album-mosaic-stage:not(.is-dragging) .mosaic-tile-button:hover {
-  transform: scale(1.045);
-  box-shadow:
-    0 22px 48px rgba(0, 0, 0, 0.68),
-    0 0 0 1px rgba(255, 255, 255, 0.28);
+  transform: scale(1.04);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.28);
 }
 .mosaic-tile-button:focus-visible {
   outline: 2px solid #fa2d48;
-  outline-offset: 4px;
+  outline-offset: -2px;
 }
 .mosaic-tile-art {
   width: 100%;
   height: 100%;
   display: block;
+  background: #242427;
+  border-radius: 0 !important;
 }
+.mosaic-tile-art :deep(.safe-artwork),
+.mosaic-tile-art :deep(.local-album-artwork),
+.mosaic-tile-art :deep(.local-album-safe-artwork),
 .mosaic-tile-art :deep(img) {
   width: 100%;
   height: 100%;
+  border-radius: 0 !important;
   object-fit: cover;
+  display: block;
   -webkit-user-drag: none;
   pointer-events: none;
+}
+.mosaic-tile-art.is-loading::after {
+  border-radius: 0 !important;
+}
+.mosaic-tile-art :deep(.local-album-artwork-error) {
+  border-radius: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border: 0;
+  background: rgba(20, 20, 24, 0.78);
+  font-size: 10px;
+  padding: 3px 5px;
 }
 .mosaic-tile-caption {
   position: absolute;
   inset: auto 0 0 0;
   z-index: 3;
   display: grid;
-  gap: 2px;
-  padding: 28px 10px 9px;
-  background: linear-gradient(180deg, rgba(16, 16, 18, 0) 0%, rgba(16, 16, 18, 0.7) 48%, rgba(14, 14, 16, 0.94) 100%);
+  gap: 1px;
+  padding: 24px 8px 7px;
+  background: linear-gradient(180deg, rgba(16, 16, 18, 0) 0%, rgba(16, 16, 18, 0.72) 48%, rgba(12, 12, 14, 0.94) 100%);
   opacity: 0;
   transform: translateY(4px);
   pointer-events: none;
-  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: opacity 150ms ease, transform 170ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 .mosaic-tile-caption strong {
   font-size: 12px;
   font-weight: 600;
-  line-height: 1.28;
+  line-height: 1.25;
   color: #ffffff;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -993,46 +1016,52 @@ defineExpose({ focusAlbum, refresh })
 }
 .mosaic-cover-action {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 6px;
+  right: 6px;
   z-index: 4;
-  min-height: 26px !important;
+  min-height: 24px !important;
   min-width: 0 !important;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  background: rgba(24, 24, 28, 0.84) !important;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  background: rgba(24, 24, 28, 0.86) !important;
   border: 1px solid rgba(255, 255, 255, 0.18) !important;
   color: #ffffff !important;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   opacity: 0;
-  transition: opacity 150ms ease, background-color 140ms ease;
+  transition: opacity 140ms ease, background-color 140ms ease;
 }
 .mosaic-tile:hover .mosaic-cover-action,
 .mosaic-tile:focus-within .mosaic-cover-action {
   opacity: 1;
 }
 .mosaic-cover-action:hover {
-  background: rgba(46, 46, 52, 0.94) !important;
+  background: rgba(48, 48, 54, 0.96) !important;
 }
 
 /* 右上角极简控制条 */
 .mosaic-hud {
   position: absolute;
   top: 12px;
-  right: 18px;
-  z-index: 10;
+  right: 16px;
+  z-index: 40;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 6px;
+  padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(36, 36, 40, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(30, 30, 34, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.13);
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.44);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+}
+.mosaic-hud-count {
+  padding: 0 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(235, 235, 245, 0.64);
 }
 .mosaic-hud button {
   min-height: 26px !important;
@@ -1040,7 +1069,7 @@ defineExpose({ focusAlbum, refresh })
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.86);
+  color: rgba(255, 255, 255, 0.88);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -1062,53 +1091,16 @@ defineExpose({ focusAlbum, refresh })
   min-width: 44px !important;
   padding: 0 6px;
   font-variant-numeric: tabular-nums;
-  color: rgba(235, 235, 245, 0.72) !important;
+  color: rgba(235, 235, 245, 0.76) !important;
 }
 .mosaic-hud-action {
   padding: 0 9px;
-}
-.mosaic-hud-action.is-accent {
-  color: #fa2d48 !important;
-  font-weight: 600;
 }
 .mosaic-hud-sep {
   width: 1px;
   height: 14px;
   margin: 0 3px;
   background: rgba(255, 255, 255, 0.12);
-}
-.mosaic-hud-status {
-  padding: 0 8px;
-  font-size: 11px;
-  color: rgba(235, 235, 245, 0.56);
-}
-
-/* 左下角轻提示（避开底部悬浮播放器） */
-.mosaic-hint {
-  position: absolute;
-  left: 20px;
-  bottom: 92px;
-  z-index: 6;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  background: rgba(30, 30, 34, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  color: rgba(235, 235, 245, 0.62);
-  font-size: 11px;
-  pointer-events: none;
-  transition: opacity 420ms ease;
-}
-.mosaic-hint.is-quiet {
-  opacity: 0.34;
-}
-.mosaic-hint-count {
-  color: rgba(255, 255, 255, 0.8);
-  font-variant-numeric: tabular-nums;
 }
 
 @media (prefers-reduced-motion: reduce) {

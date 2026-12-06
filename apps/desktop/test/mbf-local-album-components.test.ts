@@ -11,6 +11,8 @@ import type { LocalAlbumBrowserSnapshot, LocalAlbumSummary, LocalAlbumTrackItem 
 import * as albumTypes from '../src/renderer/src/composables/application/local-library-browser/types.js'
 import * as albumFacts from '../src/renderer/src/composables/application/local-library-browser/presentation.js'
 import * as albumUi from '../src/renderer/src/components/library/local-browser/presentation.js'
+import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
+import * as appearanceModule from '../src/renderer/src/appearance.js'
 import * as desktopArtworkTrace from '../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
 import * as libraryOperationLog from '../../../packages/bridge-core/src/shared/library-operation-log.js'
 import * as gridArtworkCache from '../src/renderer/src/composables/application/local-library-browser/grid-artwork-cache.js'
@@ -93,6 +95,8 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
       if (name.endsWith('.vue')) return { default: load(path.resolve(path.dirname(file), name)) }
       const resolved = path.resolve(path.dirname(file), name)
       if (resolved.endsWith('/components/library/local-browser/presentation.js')) return albumUi
+      if (resolved.endsWith('/components/library/local-browser/mosaicLayout.js')) return mosaicLayout
+      if (resolved.endsWith('/renderer/src/appearance.js')) return appearanceModule
       if (resolved.endsWith('/composables/application/local-library-browser/presentation.js')) return albumFacts
       if (resolved.endsWith('/composables/application/local-library-browser/types.js')) return albumTypes
       if (resolved.endsWith('/shared/desktop-artwork-trace.js')) return desktopArtworkTrace
