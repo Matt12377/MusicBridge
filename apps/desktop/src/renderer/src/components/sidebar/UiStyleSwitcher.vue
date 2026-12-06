@@ -80,7 +80,7 @@ function cycleStyle(): void {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.24));
   background: var(--mb-frosted-control, rgba(255, 255, 255, 0.28));
   overflow: hidden;
@@ -91,10 +91,10 @@ function cycleStyle(): void {
   bottom: 3px;
   left: 3px;
   width: calc((100% - 6px) / 3);
-  border-radius: 7px;
+  border-radius: 9px;
   background: var(--mb-glass-strong, rgba(255, 255, 255, 0.82));
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
-  transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1), background-color 180ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  transition: transform 240ms cubic-bezier(0.23, 1, 0.32, 1), background-color 180ms ease, box-shadow 200ms ease;
   pointer-events: none;
 }
 .ui-style-segment {
@@ -104,17 +104,21 @@ function cycleStyle(): void {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
-  min-height: 28px;
+  height: 30px;
+  min-height: 30px;
   padding: 0 4px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 9px;
   background: transparent;
   color: var(--mb-text-secondary);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: color 160ms ease;
+}
+.ui-style-segment:hover:not(.is-active) {
+  color: var(--mb-text-primary);
 }
 .ui-style-segment.is-active {
   color: var(--mb-text-primary);

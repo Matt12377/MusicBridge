@@ -1,15 +1,28 @@
 /* ==========================================================================
-   Mousa 三风格主题与动效引擎 (Classic / Apple Music / Suno Studio)
-   - 默认原版（无 data-ui-style）零覆盖，100% 保持原界面像素与布局不动。
+   Mousa 三风格主题与高质感动效引擎 v2 (Classic / Apple Music / Suno Studio)
+   - 默认原版（无 data-ui-style）100% 零覆盖，严格保持原界面像素与布局不动。
    - 仅在 :root[data-ui-style='apple'] 与 :root[data-ui-style='suno'] 下生效。
-   - 所有动效严格走 GPU transform/opacity，并响应 prefers-reduced-motion 与页面后台暂停。
+   - 菜单栏弹簧透明水滴（Liquid Droplet）、3D 轻量视差卡片、母带级波形、景深歌词、
+     液态玻璃悬浮播放舱均严格走 GPU transform/opacity，并响应 prefers-reduced-motion。
    ========================================================================== */
 
 /* ---------- 通用基础：默认原版下隐藏新增装饰节点 ---------- */
-.mb-live-eq { display: none; }
-.now-playing-art-stage { display: contents; }
-.now-playing-art-halo { display: none; }
-.player-track-title-row { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mb-live-eq,
+.sidebar-liquid-drop,
+.now-playing-art-halo,
+.now-playing-art-aura,
+.now-playing-art-glint {
+  display: none;
+}
+.now-playing-art-stage {
+  display: contents;
+}
+.player-track-title-row {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .now-playing-progress-track.is-waveform-backed {
   position: relative;
   height: 1px;
@@ -20,37 +33,67 @@
 }
 
 /* ---------- 设置页三风格预览卡片（所有风格下均可见） ---------- */
-.appearance-subheading { margin-top: 22px; }
+.appearance-subheading {
+  margin-top: 22px;
+}
 .appearance-style-options {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  max-width: 820px;
+  max-width: 840px;
 }
 .appearance-swatch.is-style-classic {
   background: linear-gradient(130deg, #e9cddc, #efe5df 55%, #cddce9);
 }
 .appearance-swatch.is-style-apple {
-  background: radial-gradient(circle at 22% 24%, rgba(250, 35, 59, 0.34), transparent 55%),
-              radial-gradient(circle at 82% 76%, rgba(94, 156, 255, 0.28), transparent 52%),
-              linear-gradient(135deg, #f7f7fa, #ececf2);
+  background:
+    radial-gradient(circle at 22% 24%, rgba(250, 35, 59, 0.36), transparent 55%),
+    radial-gradient(circle at 82% 76%, rgba(94, 156, 255, 0.3), transparent 52%),
+    linear-gradient(135deg, #f8f8fb, #ebebf2);
 }
-.appearance-swatch.is-style-apple::before { background: rgba(255, 255, 255, 0.65); border-color: rgba(0, 0, 0, 0.08); }
-.appearance-swatch.is-style-apple span { background: linear-gradient(90deg, #fa233b, #ff5d7a); border-radius: 6px; }
-.appearance-swatch.is-style-apple i { background: rgba(255, 255, 255, 0.88); border-radius: 999px; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12); }
+.appearance-swatch.is-style-apple::before {
+  background: rgba(255, 255, 255, 0.68);
+  border-color: rgba(0, 0, 0, 0.08);
+}
+.appearance-swatch.is-style-apple span {
+  background: linear-gradient(90deg, #fa233b, #ff5d7a);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(250, 35, 59, 0.26);
+}
+.appearance-swatch.is-style-apple i {
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: 999px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.14), inset 0 1px 0 #ffffff;
+}
 
 .appearance-swatch.is-style-suno {
-  background: radial-gradient(circle at 20% 22%, rgba(255, 107, 43, 0.45), transparent 54%),
-              radial-gradient(circle at 84% 78%, rgba(255, 46, 147, 0.38), transparent 56%),
-              linear-gradient(135deg, #0b0b0f, #171720);
+  background:
+    radial-gradient(circle at 22% 22%, rgba(255, 107, 43, 0.48), transparent 52%),
+    radial-gradient(circle at 82% 78%, rgba(255, 46, 147, 0.42), transparent 54%),
+    radial-gradient(circle at 50% 50%, rgba(124, 58, 237, 0.24), transparent 62%),
+    linear-gradient(135deg, #09090e, #151520);
 }
-.appearance-swatch.is-style-suno::before { background: rgba(16, 16, 22, 0.85); border-color: rgba(255, 255, 255, 0.12); }
-.appearance-swatch.is-style-suno span { background: linear-gradient(90deg, #ffb800, #ff6b2b, #ff2e93); border-radius: 6px; box-shadow: 0 0 12px rgba(255, 107, 43, 0.5); }
-.appearance-swatch.is-style-suno i { background: linear-gradient(90deg, rgba(255, 184, 0, 0.65), rgba(255, 46, 147, 0.65)); border-radius: 999px; }
+.appearance-swatch.is-style-suno::before {
+  background: rgba(14, 14, 22, 0.72);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+.appearance-swatch.is-style-suno span {
+  background: linear-gradient(90deg, #ffb800, #ff6b2b, #ff2e93);
+  border-radius: 6px;
+  box-shadow: 0 0 16px rgba(255, 107, 43, 0.55);
+}
+.appearance-swatch.is-style-suno i {
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.22), rgba(255, 184, 0, 0.45), rgba(255, 46, 147, 0.4));
+  border-radius: 999px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
 
 @media (max-width: 960px) {
-  .appearance-style-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .appearance-style-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
-/* ---------- 实时律动频谱指示器（Apple & Suno 启用） ---------- */
+/* ---------- 通用强化：实时律动频谱 & 侧栏透明水滴基础几何（Apple & Suno 启用） ---------- */
 :root[data-ui-style] .player-track-title-row {
   display: inline-flex;
   align-items: center;
@@ -77,42 +120,116 @@
   border-radius: 999px;
   transform-origin: bottom;
   transform: scaleY(0.28);
-  transition: transform 180ms ease;
+  transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(1) { animation: mb-eq-1 760ms ease-in-out infinite; }
-:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(2) { animation: mb-eq-2 640ms ease-in-out 110ms infinite; }
-:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(3) { animation: mb-eq-3 820ms ease-in-out 210ms infinite; }
-:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(4) { animation: mb-eq-4 700ms ease-in-out 60ms infinite; }
-:root[data-motion-paused='true'] .mb-live-eq i { animation-play-state: paused !important; }
+:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(1) { animation: mb-eq-1 740ms ease-in-out infinite; }
+:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(2) { animation: mb-eq-2 620ms ease-in-out 100ms infinite; }
+:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(3) { animation: mb-eq-3 800ms ease-in-out 190ms infinite; }
+:root[data-ui-style] .mb-live-eq[data-playing='true'] i:nth-child(4) { animation: mb-eq-4 680ms ease-in-out 55ms infinite; }
+:root[data-motion-paused='true'] .mb-live-eq i {
+  animation-play-state: paused !important;
+}
+
+/* 菜单栏光学透明水滴（弹簧物理跟随悬停菜单行） */
+:root[data-ui-style] .sidebar-source-scroll {
+  position: relative;
+}
+:root[data-ui-style] .sidebar-liquid-drop {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  border-radius: 13px;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: center center;
+  will-change: transform, opacity;
+  overflow: hidden;
+  transition: opacity 165ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+:root[data-ui-style] .sidebar-liquid-drop[data-active='true'] {
+  opacity: 1;
+}
+:root[data-ui-style] .sidebar-liquid-drop-specular {
+  position: absolute;
+  top: 1px;
+  left: 7px;
+  right: 7px;
+  height: 44%;
+  border-radius: 999px;
+  pointer-events: none;
+}
+:root[data-ui-style] .sidebar-liquid-drop-caustic {
+  position: absolute;
+  bottom: 1px;
+  left: 9px;
+  right: 9px;
+  height: 48%;
+  border-radius: 999px;
+  pointer-events: none;
+}
+:root[data-ui-style] .sidebar-nav-row,
+:root[data-ui-style] .sidebar-playlist-row {
+  position: relative;
+  z-index: 1;
+  border-radius: 12px;
+  transition: color 150ms ease, background-color 150ms ease, box-shadow 180ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+:root[data-ui-style] .sidebar-nav-row .sidebar-icon,
+:root[data-ui-style] .sidebar-playlist-row .sidebar-playlist-art {
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), color 150ms ease, filter 180ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  :root[data-ui-style]:not([data-motion-input='keyboard']) .sidebar-nav-row:hover,
+  :root[data-ui-style]:not([data-motion-input='keyboard']) .sidebar-playlist-row:hover {
+    background: transparent !important;
+  }
+  :root[data-ui-style]:not([data-motion-input='keyboard']) .sidebar-nav-row:hover .sidebar-icon,
+  :root[data-ui-style]:not([data-motion-input='keyboard']) .sidebar-playlist-row:hover .sidebar-playlist-art {
+    transform: scale(1.1);
+  }
+}
+
+/* 通用歌词上下影院级柔边羽化遮罩 */
+:root[data-ui-style] .now-playing-lyrics .lyrics-lines {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 12%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 12%, #000 84%, transparent 100%);
+}
+
+/* 通用按钮按压触感反馈 */
+:root[data-ui-style][data-motion-input='pointer'] :is(.primary-button, .secondary-button, .text-button, .now-playing-back, .now-playing-quality-button, .lyrics-match-trigger, .transport-button, .home-cover-play, .player-play-button, .player-control-button, .player-mode-icon, .player-inspector-button, .player-zone-button):active:not(:disabled) {
+  transform: scale(0.95) !important;
+}
 
 /* ==========================================================================
-   STYLE 2: APPLE MUSIC (Spatial Liquid Glass · 支持浅色 / 深色双模式)
+   STYLE 2: APPLE MUSIC (Spatial Liquid Glass · 浅色 / 深色双模式)
    ========================================================================== */
 :root[data-ui-style='apple'] {
-  --mb-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --mb-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
   --mb-accent: #fa233b;
   --mb-accent-hover: #e01830;
   --mb-player-accent: #fa233b;
   --mb-player-accent-hover: #ff3b52;
-  --mb-accent-soft: rgba(250, 35, 59, 0.14);
+  --mb-accent-soft: rgba(250, 35, 59, 0.13);
   --mb-on-accent: #ffffff;
-  --mb-bg-deep: #f5f5f7;
-  --mb-bg-base: #f5f5f7;
+  --mb-bg-deep: #f4f4f7;
+  --mb-bg-base: #f4f4f7;
   --mb-bg-elevated: rgba(255, 255, 255, 0.78);
   --mb-bg-surface: rgba(255, 255, 255, 0.66);
   --mb-text-primary: #1d1d1f;
-  --mb-text-secondary: #6e6e73;
+  --mb-text-secondary: #636369;
   --mb-text-tertiary: #86868b;
   --mb-divider: rgba(0, 0, 0, 0.08);
-  --mb-glass-border: rgba(255, 255, 255, 0.68);
-  --mb-glass-regular: rgba(255, 255, 255, 0.58);
-  --mb-glass-medium: rgba(255, 255, 255, 0.76);
+  --mb-glass-border: rgba(255, 255, 255, 0.74);
+  --mb-glass-regular: rgba(255, 255, 255, 0.6);
+  --mb-glass-medium: rgba(255, 255, 255, 0.78);
   --mb-glass-strong: rgba(255, 255, 255, 0.92);
-  --mb-frosted-plane: rgba(248, 248, 250, 0.68);
+  --mb-frosted-plane: rgba(248, 248, 252, 0.62);
   --mb-frosted-control: rgba(0, 0, 0, 0.05);
-  --mb-content-glass: rgba(255, 255, 255, 0.68);
+  --mb-content-glass: rgba(255, 255, 255, 0.66);
   --mb-glass-shadow: 0 18px 46px rgba(0, 0, 0, 0.08);
-  --mb-ambient-wash: rgba(246, 246, 250, 0.74);
+  --mb-ambient-wash: rgba(246, 246, 250, 0.72);
 }
 
 :root[data-ui-style='apple'][data-theme='dark'] {
@@ -121,103 +238,195 @@
   --mb-accent-hover: #ff5175;
   --mb-player-accent: #ff375f;
   --mb-player-accent-hover: #ff5b7c;
-  --mb-accent-soft: rgba(255, 55, 95, 0.18);
-  --mb-bg-deep: #111113;
-  --mb-bg-base: #111113;
-  --mb-bg-elevated: rgba(34, 34, 38, 0.78);
-  --mb-bg-surface: rgba(28, 28, 32, 0.68);
+  --mb-accent-soft: rgba(255, 55, 95, 0.17);
+  --mb-bg-deep: #101014;
+  --mb-bg-base: #101014;
+  --mb-bg-elevated: rgba(34, 34, 40, 0.76);
+  --mb-bg-surface: rgba(28, 28, 34, 0.64);
   --mb-text-primary: #f5f5f7;
-  --mb-text-secondary: rgba(235, 235, 245, 0.66);
+  --mb-text-secondary: rgba(235, 235, 245, 0.68);
   --mb-text-tertiary: rgba(235, 235, 245, 0.44);
   --mb-divider: rgba(255, 255, 255, 0.09);
-  --mb-glass-border: rgba(255, 255, 255, 0.14);
-  --mb-glass-regular: rgba(28, 28, 32, 0.62);
-  --mb-glass-medium: rgba(34, 34, 40, 0.78);
-  --mb-glass-strong: rgba(44, 44, 50, 0.92);
-  --mb-frosted-plane: rgba(22, 22, 26, 0.66);
+  --mb-glass-border: rgba(255, 255, 255, 0.16);
+  --mb-glass-regular: rgba(28, 28, 34, 0.62);
+  --mb-glass-medium: rgba(34, 34, 42, 0.78);
+  --mb-glass-strong: rgba(42, 42, 50, 0.92);
+  --mb-frosted-plane: rgba(20, 20, 26, 0.58);
   --mb-frosted-control: rgba(255, 255, 255, 0.08);
-  --mb-content-glass: rgba(24, 24, 28, 0.68);
-  --mb-glass-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
-  --mb-ambient-wash: rgba(16, 16, 20, 0.74);
+  --mb-content-glass: rgba(24, 24, 30, 0.64);
+  --mb-glass-shadow: 0 24px 60px rgba(0, 0, 0, 0.48);
+  --mb-ambient-wash: rgba(14, 14, 18, 0.72);
 }
 
 /* Apple Music 动态空间封面流光背景 */
 :root[data-ui-style='apple'] .album-ambient .ambient-image-frame img {
-  filter: blur(72px) saturate(1.75) brightness(1.04);
+  filter: blur(74px) saturate(1.8) brightness(1.04);
   transform: scale(1.24);
   animation: apple-ambient-drift 26s ease-in-out infinite alternate;
 }
 :root[data-ui-style='apple'][data-theme='dark'] .album-ambient .ambient-image-frame img {
-  filter: blur(80px) saturate(1.85) brightness(0.68);
+  filter: blur(82px) saturate(1.9) brightness(0.62);
 }
 :root[data-ui-style='apple'][data-motion-paused='true'] .album-ambient .ambient-image-frame img {
   animation-play-state: paused;
 }
 
-/* Apple Music 侧栏：macOS Sequoia 液态毛玻璃 */
+/* Apple Music 侧栏 + 晶透水滴透镜 */
 :root[data-ui-style='apple'] .music-sidebar {
   background: var(--mb-frosted-plane);
-  backdrop-filter: blur(34px) saturate(190%);
-  -webkit-backdrop-filter: blur(34px) saturate(190%);
+  backdrop-filter: blur(36px) saturate(200%);
+  -webkit-backdrop-filter: blur(36px) saturate(200%);
   border-right: 1px solid var(--mb-divider);
+}
+:root[data-ui-style='apple'] .sidebar-brand strong {
+  letter-spacing: -0.04em;
+  font-weight: 780;
+}
+:root[data-ui-style='apple'] .sidebar-brand-version {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--mb-frosted-control);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+:root[data-ui-style='apple'] .sidebar-liquid-drop {
+  background:
+    radial-gradient(125% 180% at var(--drop-mx, 50%) var(--drop-my, 24%),
+      rgba(255, 255, 255, 0.88) 0%,
+      rgba(255, 255, 255, 0.46) 44%,
+      rgba(255, 255, 255, 0.24) 76%,
+      rgba(255, 255, 255, 0.56) 100%);
+  backdrop-filter: blur(12px) saturate(210%) brightness(1.06);
+  -webkit-backdrop-filter: blur(12px) saturate(210%) brightness(1.06);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1.5px 2px rgba(250, 35, 59, 0.14),
+    0 8px 20px rgba(0, 0, 0, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.05);
+}
+:root[data-ui-style='apple'] .sidebar-liquid-drop-specular {
+  background: radial-gradient(60% 120% at var(--drop-mx, 50%) 0%, rgba(255, 255, 255, 0.94) 0%, rgba(255, 255, 255, 0.22) 52%, transparent 80%);
+}
+:root[data-ui-style='apple'] .sidebar-liquid-drop-caustic {
+  background: radial-gradient(58% 110% at var(--drop-mx, 50%) 100%, rgba(250, 35, 59, 0.16) 0%, rgba(94, 156, 255, 0.12) 50%, transparent 82%);
+}
+:root[data-ui-style='apple'][data-theme='dark'] .sidebar-liquid-drop {
+  background:
+    radial-gradient(125% 180% at var(--drop-mx, 50%) var(--drop-my, 24%),
+      rgba(255, 255, 255, 0.24) 0%,
+      rgba(255, 255, 255, 0.09) 42%,
+      rgba(255, 255, 255, 0.03) 74%,
+      rgba(255, 255, 255, 0.12) 100%);
+  backdrop-filter: blur(10px) saturate(230%) brightness(1.22) contrast(1.06);
+  -webkit-backdrop-filter: blur(10px) saturate(230%) brightness(1.22) contrast(1.06);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow:
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.62),
+    inset 0 -1.5px 2px rgba(170, 214, 255, 0.26),
+    0 10px 26px rgba(0, 0, 0, 0.44);
+}
+:root[data-ui-style='apple'][data-theme='dark'] .sidebar-liquid-drop-specular {
+  background: radial-gradient(58% 120% at var(--drop-mx, 50%) 0%, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.14) 48%, transparent 78%);
+}
+:root[data-ui-style='apple'][data-theme='dark'] .sidebar-liquid-drop-caustic {
+  background: radial-gradient(56% 110% at var(--drop-mx, 50%) 100%, rgba(255, 92, 130, 0.24) 0%, rgba(130, 196, 255, 0.18) 52%, transparent 82%);
 }
 :root[data-ui-style='apple'] .sidebar-nav-row,
 :root[data-ui-style='apple'] .sidebar-playlist-row {
-  border-radius: 10px;
   font-weight: 560;
-  transition: transform 160ms var(--mb-ease-spring), background-color 140ms ease, color 140ms ease;
 }
 :root[data-ui-style='apple'] .sidebar-nav-row.selected,
 :root[data-ui-style='apple'] .sidebar-playlist-row.selected,
 :root[data-ui-style='apple'] .sidebar-settings-button.selected {
   background: var(--mb-accent-soft);
   color: var(--mb-accent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mb-accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mb-accent) 22%, transparent);
+}
+:root[data-ui-style='apple'] .sidebar-settings-button {
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px;
+  transition: transform 160ms var(--mb-ease-spring), border-color 180ms ease, box-shadow 200ms ease, background-color 160ms ease;
+}
+:root[data-ui-style='apple'] .sidebar-settings-button:hover {
+  border-color: var(--mb-glass-border);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.65), 0 8px 20px rgba(0, 0, 0, 0.1);
 }
 :root[data-ui-style='apple'] .ui-style-thumb[data-style='apple'] {
   background: linear-gradient(135deg, #fa233b, #ff4765);
-  box-shadow: 0 4px 12px rgba(250, 35, 59, 0.34);
+  box-shadow: 0 4px 14px rgba(250, 35, 59, 0.36);
 }
-:root[data-ui-style='apple'] .ui-style-segment.is-active { color: #ffffff; }
-:root[data-ui-style='apple'] .ui-style-segment.is-active .ui-style-dot { background: #ffffff; box-shadow: none; }
+:root[data-ui-style='apple'] .ui-style-segment.is-active {
+  color: #ffffff;
+}
+:root[data-ui-style='apple'] .ui-style-segment.is-active .ui-style-dot {
+  background: #ffffff;
+  box-shadow: none;
+}
 
 /* Apple Music 悬浮液态玻璃播放岛 */
 :root[data-ui-style='apple'] .global-player.is-reference-player {
   --player-foreground: #1d1d1f;
   --player-muted: rgba(29, 29, 31, 0.44);
-  height: 64px;
-  min-height: 64px;
+  height: 66px;
+  min-height: 66px;
+  padding: 0 16px;
   border-radius: 999px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.82), rgba(246, 246, 250, 0.72));
-  border: 1px solid rgba(255, 255, 255, 0.82);
-  backdrop-filter: blur(36px) saturate(210%);
-  -webkit-backdrop-filter: blur(36px) saturate(210%);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  transition: transform 240ms var(--mb-ease-spring), box-shadow 240ms ease;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84), rgba(244, 244, 250, 0.72));
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(38px) saturate(215%);
+  -webkit-backdrop-filter: blur(38px) saturate(215%);
+  box-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.12),
+    0 2px 8px rgba(0, 0, 0, 0.05),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96);
+  transition: transform 220ms var(--mb-ease-spring), box-shadow 220ms ease;
 }
 :root[data-ui-style='apple'][data-theme='dark'] .global-player.is-reference-player {
   --player-foreground: #f5f5f7;
-  --player-muted: rgba(245, 245, 247, 0.44);
-  background: linear-gradient(180deg, rgba(44, 44, 52, 0.78), rgba(26, 26, 32, 0.72));
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --player-muted: rgba(245, 245, 247, 0.46);
+  background: linear-gradient(180deg, rgba(44, 44, 54, 0.74), rgba(24, 24, 30, 0.68));
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 24px 56px rgba(0, 0, 0, 0.52),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.28);
 }
 :root[data-ui-style='apple'] .global-player.is-reference-player:hover {
   transform: translateY(-2px);
+}
+:root[data-ui-style='apple'] .global-player.is-reference-player .player-idle-brand {
+  color: rgba(29, 29, 31, 0.36);
+}
+:root[data-ui-style='apple'][data-theme='dark'] .global-player.is-reference-player .player-idle-brand {
+  color: rgba(245, 245, 247, 0.42);
 }
 :root[data-ui-style='apple'] .global-player.is-reference-player .player-track small {
   color: var(--mb-text-secondary);
 }
 :root[data-ui-style='apple'] .global-player.is-reference-player .player-art {
-  width: 42px;
-  height: 42px;
-  flex-basis: 42px;
-  border-radius: 9px;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  width: 44px;
+  height: 44px;
+  flex-basis: 44px;
+  border-radius: 10px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.16);
   transition: transform 220ms var(--mb-ease-spring);
 }
 :root[data-ui-style='apple'] .global-player.is-reference-player .player-track:hover .player-art {
   transform: scale(1.06);
+}
+:root[data-ui-style='apple'] .global-player.is-reference-player .player-controls button:hover:not(:disabled),
+:root[data-ui-style='apple'] .global-player.is-reference-player .player-inspector-button:hover:not(:disabled),
+:root[data-ui-style='apple'] .global-player.is-reference-player .player-zone-button:hover {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.65);
+  box-shadow: inset 0 1px 1px #ffffff, 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+:root[data-ui-style='apple'][data-theme='dark'] .global-player.is-reference-player .player-controls button:hover:not(:disabled),
+:root[data-ui-style='apple'][data-theme='dark'] .global-player.is-reference-player .player-inspector-button:hover:not(:disabled),
+:root[data-ui-style='apple'][data-theme='dark'] .global-player.is-reference-player .player-zone-button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.4), 0 6px 16px rgba(0, 0, 0, 0.34);
 }
 :root[data-ui-style='apple'] .global-player.is-reference-player .player-controls button.player-mode-icon:not(.is-active) {
   color: var(--mb-text-secondary);
@@ -235,7 +444,7 @@
   background: linear-gradient(180deg, #ff5175, #fa233b);
 }
 
-/* Apple Music 全屏播放页 & 封面弹簧呼吸 */
+/* Apple Music 全屏播放页 & 3D 视差封面呼吸 */
 :root[data-ui-style='apple'] .now-playing-fullscreen {
   background: radial-gradient(circle at 24% 28%, color-mix(in srgb, var(--mb-accent) 16%, transparent), transparent 55%);
 }
@@ -246,27 +455,46 @@
   position: relative;
   width: min(100%, clamp(300px, 29vw, 480px));
   aspect-ratio: 1;
+  perspective: 1100px;
 }
 :root[data-ui-style='apple'] .now-playing-art {
   width: 100%;
   height: 100%;
-  border-radius: 20px;
-  transform: scale(0.91);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.18);
-  transition: transform 520ms cubic-bezier(0.22, 1.18, 0.36, 1), box-shadow 520ms ease;
+  border-radius: 22px;
+  transform: scale(0.91) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  transition: transform 480ms cubic-bezier(0.22, 1.15, 0.36, 1), box-shadow 480ms ease;
+}
+:root[data-ui-style='apple'] .now-playing-art-stage[data-tilting='true'] .now-playing-art {
+  transition: transform 110ms linear, box-shadow 300ms ease;
 }
 :root[data-ui-style='apple'] .now-playing-fullscreen[data-playing='true'] .now-playing-art {
-  transform: scale(1);
-  box-shadow: 0 34px 86px rgba(0, 0, 0, 0.34), 0 0 60px color-mix(in srgb, var(--mb-accent) 18%, transparent);
+  transform: scale(1) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  box-shadow: 0 36px 88px rgba(0, 0, 0, 0.34), 0 0 64px color-mix(in srgb, var(--mb-accent) 18%, transparent);
+}
+:root[data-ui-style='apple'] .now-playing-art-glint {
+  display: block;
+  position: absolute;
+  inset: 0;
+  border-radius: 22px;
+  background: radial-gradient(280px circle at var(--art-gx, 30%) var(--art-gy, 20%), rgba(255, 255, 255, 0.24), transparent 62%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 260ms ease;
+}
+:root[data-ui-style='apple'] .now-playing-art-stage[data-tilting='true'] .now-playing-art-glint {
+  opacity: 1;
 }
 :root[data-ui-style='apple'] .now-playing-back,
 :root[data-ui-style='apple'] .now-playing-quality-button,
 :root[data-ui-style='apple'] .lyrics-match-trigger {
   border-radius: 999px;
-  backdrop-filter: blur(22px) saturate(180%);
-  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(185%);
+  -webkit-backdrop-filter: blur(22px) saturate(185%);
   border: 1px solid var(--mb-glass-border);
   background: var(--mb-glass-regular);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
 }
 :root[data-ui-style='apple'] .transport-button-primary {
   background: var(--mb-accent);
@@ -319,14 +547,14 @@
 }
 :root[data-ui-style='apple'] .now-playing-lyrics .lyrics-lines:hover .lyrics-line:not(.active) {
   filter: blur(0);
-  opacity: 0.72;
+  opacity: 0.74;
 }
 :root[data-ui-style='apple'] .now-playing-lyrics .lyrics-line:hover {
   opacity: 1 !important;
   color: var(--mb-text-primary);
 }
 
-/* Apple Music 首页 / 曲库 / 收藏库：杂志级画廊质感与动效 */
+/* Apple Music 首页 / 曲库 / 收藏库：修复卡片内边距 + 杂志级液态玻璃画廊 */
 :root[data-ui-style='apple'] :is(.home-browse-header h2, .collection-view h2, .roon-album-detail-copy h2) {
   letter-spacing: -0.03em;
   font-weight: 780;
@@ -334,9 +562,9 @@
 :root[data-ui-style='apple'] .section-kicker {
   color: var(--mb-accent);
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
 }
-:root[data-ui-style='apple'] :is(.primary-button) {
+:root[data-ui-style='apple'] .primary-button {
   background: var(--mb-accent);
   color: #ffffff;
   border-radius: 999px;
@@ -344,38 +572,65 @@
   box-shadow: 0 8px 22px color-mix(in srgb, var(--mb-accent) 32%, transparent);
   transition: transform 180ms var(--mb-ease-spring), box-shadow 180ms ease;
 }
-:root[data-ui-style='apple'] :is(.primary-button):hover:not(:disabled) {
+:root[data-ui-style='apple'] .primary-button:hover:not(:disabled) {
   transform: translateY(-1px) scale(1.02);
-  box-shadow: 0 12px 28px color-mix(in srgb, var(--mb-accent) 42%, transparent);
+  box-shadow: 0 12px 28px color-mix(in srgb, var(--mb-accent) 44%, transparent);
+}
+:root[data-ui-style='apple'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .playlist-card, .favorite-entity-card) {
+  box-sizing: border-box;
+  padding: 11px 11px 14px;
+  align-content: start;
+}
+:root[data-ui-style='apple'] .catalog-artist-card {
+  box-sizing: border-box;
+  padding: 16px 12px 14px;
 }
 :root[data-ui-style='apple'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card) {
-  border-radius: 16px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 18px;
   background: var(--mb-bg-surface);
   border: 1px solid var(--mb-glass-border);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.65);
   transition: transform 240ms var(--mb-ease-spring), box-shadow 260ms ease, border-color 180ms ease;
 }
-:root[data-ui-style='apple'] :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art, .playlist-art, .catalog-card-media img, .cover) {
+:root[data-ui-style='apple'][data-theme='dark'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card) {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+:root[data-ui-style='apple'] :is(.home-cover-frame, .home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art:not(.is-artist), .playlist-art, .catalog-card-media, .catalog-artwork:not(.circular)) {
+  border-radius: 12px;
+  overflow: hidden;
+}
+:root[data-ui-style='apple'] :is(.favorite-entity-art.is-artist, .catalog-artwork.circular) {
+  border-radius: 50%;
+  overflow: hidden;
+}
+:root[data-ui-style='apple'] :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art:not(.is-artist), .playlist-art, .catalog-card-media img, .cover) {
   border-radius: 12px;
   transform: scale(1) !important;
+  transition: transform 340ms var(--mb-ease-spring);
+}
+:root[data-ui-style='apple'] :is(.home-cover-art img, .daily-recommendation-art img, .roon-album-art img, .playlist-art img, .favorite-entity-art img, .catalog-artwork img) {
   transition: transform 360ms var(--mb-ease-spring);
 }
 :root[data-ui-style='apple'] .home-cover-play {
   background: rgba(250, 35, 59, 0.92);
   color: #ffffff;
-  box-shadow: 0 10px 24px rgba(250, 35, 59, 0.38);
-  transform: translateY(4px) scale(0.86);
-  transition: transform 220ms var(--mb-ease-spring), opacity 180ms ease;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  box-shadow: 0 10px 24px rgba(250, 35, 59, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  transform: translateY(6px) scale(0.86);
+  transition: transform 200ms var(--mb-ease-spring), opacity 160ms ease;
 }
 @media (hover: hover) and (pointer: fine) {
   :root[data-ui-style='apple']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card):hover {
-    transform: translateY(-5px) scale(1.012);
-    box-shadow: 0 18px 38px rgba(0, 0, 0, 0.14), 0 0 0 1px color-mix(in srgb, var(--mb-accent) 22%, transparent);
+    transform: perspective(900px) translateY(-5px) rotateX(var(--card-rx, 0deg)) rotateY(var(--card-ry, 0deg));
+    box-shadow: 0 18px 38px rgba(0, 0, 0, 0.14), 0 0 0 1px color-mix(in srgb, var(--mb-accent) 24%, transparent);
   }
-  :root[data-ui-style='apple']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .favorite-entity-card, .playlist-card, .catalog-card):hover :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art, .playlist-art, .catalog-card-media img) {
-    transform: scale(1.045) !important;
+  :root[data-ui-style='apple']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card):hover :is(.home-cover-art img, .daily-recommendation-art img, .roon-album-art img, .favorite-entity-art img, .playlist-art img, .catalog-card-media img, .catalog-artwork img) {
+    transform: scale(1.06);
   }
   :root[data-ui-style='apple']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile):hover .home-cover-play {
     transform: translateY(0) scale(1);
@@ -383,223 +638,465 @@
   }
 }
 :root[data-ui-style='apple'][data-theme='dark'] .player-volume-panel {
-  background: rgba(34, 34, 42, 0.94);
-  border-color: rgba(255, 255, 255, 0.14);
-  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.56);
+  background: rgba(30, 30, 38, 0.92);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.58);
 }
-:root[data-ui-style='apple'][data-theme='dark'] :is(.sidebar-nav-row:hover, .sidebar-playlist-row:hover, .sidebar-settings-button:hover, .player-track-button:hover, .player-quality-button:hover, .player-zone-button:hover, .player-inspector-button:hover, .player-control-button:hover:not(:disabled), .secondary-button:hover) {
+:root[data-ui-style='apple'][data-theme='dark'] :is(.sidebar-settings-button:hover, .player-track-button:hover, .player-quality-button:hover, .secondary-button:hover) {
   background: rgba(255, 255, 255, 0.1);
 }
 :root[data-ui-style='apple'] :is(.track-row, .roon-track-row, .home-recent-row) {
-  border-radius: 10px;
-  transition: background-color 140ms ease, transform 160ms var(--mb-ease-spring);
+  padding-inline: 14px;
+  border-radius: 12px;
+  transition: background-color 140ms ease, box-shadow 160ms ease, transform 160ms var(--mb-ease-spring);
 }
 :root[data-ui-style='apple'] :is(.track-row, .roon-track-row, .home-recent-row):hover {
   background: var(--mb-accent-soft);
 }
 
 /* ==========================================================================
-   STYLE 3: SUNO STUDIO (Neon Obsidian Audio Studio · 锁定曜石黑金流光)
+   STYLE 3: SUNO STUDIO v2 (Obsidian Liquid Glass Audio Studio · 深度工艺版)
    ========================================================================== */
 :root[data-ui-style='suno'] {
   color-scheme: dark;
-  --mb-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --mb-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
   --suno-gold: #ffb800;
   --suno-orange: #ff6b2b;
   --suno-pink: #ff2e93;
-  --suno-gradient: linear-gradient(110deg, #ffb800 0%, #ff6b2b 50%, #ff2e93 100%);
-  --mb-bg-deep: #09090b;
-  --mb-bg-base: #09090b;
-  --mb-bg-elevated: #121217;
-  --mb-bg-surface: #15151c;
-  --mb-text-primary: #fafafa;
-  --mb-text-secondary: #a1a1b0;
-  --mb-text-tertiary: #717182;
-  --mb-accent: #ff6b2b;
-  --mb-accent-hover: #ff844b;
-  --mb-player-accent: #ff6b2b;
-  --mb-player-accent-hover: #ffb800;
-  --mb-accent-soft: rgba(255, 107, 43, 0.16);
-  --mb-on-accent: #09090b;
+  --suno-violet: #8b5cf6;
+  --suno-gradient: linear-gradient(112deg, #ffc43d 0%, #ff6b2b 52%, #ff2e93 100%);
+  --mb-bg-deep: #07070b;
+  --mb-bg-base: #08080c;
+  --mb-bg-elevated: rgba(18, 18, 26, 0.8);
+  --mb-bg-surface: rgba(21, 21, 30, 0.64);
+  --mb-text-primary: #fafafe;
+  --mb-text-secondary: #a8a8ba;
+  --mb-text-tertiary: #75758a;
+  --mb-accent: #ff7438;
+  --mb-accent-hover: #ff8f57;
+  --mb-player-accent: #ff7438;
+  --mb-player-accent-hover: #ffc43d;
+  --mb-accent-soft: rgba(255, 116, 56, 0.16);
+  --mb-on-accent: #09090d;
   --mb-success: #34d399;
   --mb-warning: #fbbf24;
   --mb-danger: #fb7185;
   --mb-divider: rgba(255, 255, 255, 0.08);
-  --mb-glass-border: rgba(255, 255, 255, 0.1);
-  --mb-glass-highlight: rgba(255, 184, 0, 0.18);
-  --mb-glass-clear: rgba(255, 255, 255, 0.04);
-  --mb-glass-regular: rgba(18, 18, 24, 0.78);
-  --mb-glass-medium: rgba(22, 22, 30, 0.88);
-  --mb-glass-strong: rgba(28, 28, 38, 0.96);
-  --mb-frosted-plane: rgba(11, 11, 15, 0.86);
-  --mb-frosted-control: rgba(255, 255, 255, 0.06);
-  --mb-content-glass: rgba(14, 14, 19, 0.82);
-  --mb-glass-shadow: 0 24px 64px rgba(0, 0, 0, 0.62);
-  --mb-scrim: rgba(4, 4, 7, 0.82);
-  --mb-ambient-wash: rgba(9, 9, 11, 0.82);
+  --mb-glass-border: rgba(255, 255, 255, 0.12);
+  --mb-glass-highlight: rgba(255, 255, 255, 0.28);
+  --mb-glass-clear: rgba(255, 255, 255, 0.045);
+  --mb-glass-regular: rgba(16, 16, 24, 0.66);
+  --mb-glass-medium: rgba(20, 20, 30, 0.78);
+  --mb-glass-strong: rgba(24, 24, 34, 0.9);
+  --mb-frosted-plane: rgba(10, 10, 16, 0.56);
+  --mb-frosted-control: rgba(255, 255, 255, 0.065);
+  --mb-content-glass: rgba(18, 18, 26, 0.6);
+  --mb-glass-shadow: 0 24px 64px rgba(0, 0, 0, 0.64);
+  --mb-scrim: rgba(4, 4, 8, 0.82);
+  --mb-ambient-wash: rgba(8, 8, 12, 0.74);
 }
 
-/* Suno 暗夜剧场双流光背景 */
+/* Suno 暗夜星云呼吸背景（让封面色彩柔和透出，为透明水滴提供真实折射底色） */
 :root[data-ui-style='suno'] .album-ambient {
-  background: #09090b;
+  background: #07070b;
 }
 :root[data-ui-style='suno'] .album-ambient .ambient-image-frame img {
-  filter: blur(88px) saturate(2.05) brightness(0.42) contrast(1.15);
+  filter: blur(88px) saturate(2.15) brightness(0.54) contrast(1.14);
   transform: scale(1.26);
-  animation: suno-ambient-breathe 22s ease-in-out infinite alternate;
+  animation: suno-ambient-breathe 24s ease-in-out infinite alternate;
 }
 :root[data-ui-style='suno'] .album-ambient-wash,
 :root[data-ui-style='suno'] .album-ambient.has-cover .album-ambient-wash {
   background:
-    radial-gradient(620px circle at 16% 12%, rgba(255, 107, 43, 0.16), transparent 60%),
-    radial-gradient(560px circle at 86% 84%, rgba(255, 46, 147, 0.14), transparent 58%),
-    linear-gradient(180deg, rgba(9, 9, 11, 0.72) 0%, rgba(9, 9, 11, 0.9) 100%);
+    radial-gradient(680px circle at 14% 12%, rgba(255, 112, 46, 0.22), transparent 58%),
+    radial-gradient(620px circle at 88% 82%, rgba(255, 46, 147, 0.18), transparent 58%),
+    radial-gradient(540px circle at 52% 48%, rgba(124, 58, 237, 0.12), transparent 62%),
+    linear-gradient(180deg, rgba(8, 8, 13, 0.54) 0%, rgba(7, 7, 11, 0.84) 100%);
 }
 :root[data-ui-style='suno'][data-motion-paused='true'] .album-ambient .ambient-image-frame img {
   animation-play-state: paused;
 }
+:root[data-ui-style='suno'] .content-scroll {
+  background: transparent;
+}
 
-/* Suno 侧栏：曜石工作台导航 */
+/* ==========================================================================
+   Suno 侧栏：烟熏晶透曜石玻璃 + 招牌透明水滴（Liquid Droplet）划过动效
+   ========================================================================== */
 :root[data-ui-style='suno'] .music-sidebar {
-  background: linear-gradient(180deg, rgba(13, 13, 18, 0.94), rgba(9, 9, 12, 0.96));
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 1px 0 0 rgba(255, 107, 43, 0.06);
+  background: linear-gradient(180deg, rgba(14, 14, 22, 0.58) 0%, rgba(8, 8, 13, 0.66) 100%);
+  backdrop-filter: blur(42px) saturate(200%);
+  -webkit-backdrop-filter: blur(42px) saturate(200%);
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset -1px 0 0 rgba(255, 255, 255, 0.06),
+    12px 0 40px rgba(0, 0, 0, 0.36);
 }
-:root[data-ui-style='suno'] .sidebar-search-field,
-:root[data-ui-style='suno'] .sidebar-search-field:focus-within,
-:root[data-ui-style='suno'] .sidebar-settings-button,
-:root[data-ui-style='suno'] .secondary-button,
-:root[data-ui-style='suno'] .collection-tabs {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.12);
-  color: #fafafa;
+:root[data-ui-style='suno'] .sidebar-brand strong {
+  background: linear-gradient(95deg, #ffffff 0%, #ffe8c8 56%, #ff9966 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-weight: 800;
+  letter-spacing: -0.04em;
 }
-:root[data-ui-style='suno'] .sidebar-search-field:focus-within {
-  border-color: rgba(255, 107, 43, 0.55);
-  box-shadow: 0 0 0 2px rgba(255, 107, 43, 0.16);
+:root[data-ui-style='suno'] .sidebar-brand-version {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 226, 188, 0.82);
+  font-size: 10px;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
-:root[data-ui-style='suno'] :is(.sidebar-settings-button:hover, .secondary-button:hover, .player-track-button:hover, .player-quality-button:hover, .player-zone-button:hover, .player-inspector-button:hover, .player-control-button:hover:not(:disabled)) {
-  background: rgba(255, 255, 255, 0.1);
+:root[data-ui-style='suno'] .sidebar-collapse-button {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: rgba(255, 226, 188, 0.82);
+  transition: background-color 160ms ease, box-shadow 180ms ease, transform 160ms var(--mb-ease-spring);
 }
-:root[data-ui-style='suno'] .player-volume-panel {
-  background: rgba(18, 18, 25, 0.96);
-  border-color: rgba(255, 140, 66, 0.24);
-  color: #fafafa;
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72);
+:root[data-ui-style='suno'] .sidebar-collapse-button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.56), 0 4px 14px rgba(0, 0, 0, 0.35);
+  color: #ffffff;
 }
-:root[data-ui-style='suno'] .content-scroll,
-:root[data-ui-style='suno'] .sidebar-source-scroll,
-:root[data-ui-style='suno'] .queue-upcoming-viewport {
-  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+
+/* Suno 透明水滴透镜本体（光学折射 + 弯月面顶部高光 + 暖金底缘焦散） */
+:root[data-ui-style='suno'] .sidebar-liquid-drop {
+  background:
+    radial-gradient(125% 180% at var(--drop-mx, 50%) var(--drop-my, 24%),
+      rgba(255, 255, 255, 0.28) 0%,
+      rgba(255, 255, 255, 0.11) 34%,
+      rgba(255, 255, 255, 0.035) 68%,
+      rgba(255, 255, 255, 0.13) 100%);
+  backdrop-filter: blur(10px) saturate(245%) brightness(1.3) contrast(1.08);
+  -webkit-backdrop-filter: blur(10px) saturate(245%) brightness(1.3) contrast(1.08);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow:
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.78),
+    inset 0 -1.5px 2px rgba(255, 198, 134, 0.36),
+    inset 1px 0 2px rgba(255, 255, 255, 0.24),
+    inset -1px 0 2px rgba(255, 112, 178, 0.22),
+    0 12px 28px rgba(0, 0, 0, 0.48),
+    0 2px 6px rgba(0, 0, 0, 0.28),
+    0 0 22px rgba(255, 140, 66, 0.14);
 }
-:root[data-ui-style='suno'] dialog::backdrop {
-  background: rgba(4, 4, 8, 0.72);
+:root[data-ui-style='suno'] .sidebar-liquid-drop[data-pressed='true'] {
+  border-color: rgba(255, 255, 255, 0.48);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.88),
+    inset 0 -1.5px 2.5px rgba(255, 184, 96, 0.48),
+    0 6px 16px rgba(0, 0, 0, 0.44),
+    0 0 26px rgba(255, 116, 56, 0.24);
 }
+:root[data-ui-style='suno'] .sidebar-liquid-drop-specular {
+  background: radial-gradient(
+    56% 120% at var(--drop-mx, 50%) 0%,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(255, 255, 255, 0.18) 44%,
+    transparent 76%
+  );
+}
+:root[data-ui-style='suno'] .sidebar-liquid-drop-caustic {
+  background: radial-gradient(
+    56% 110% at var(--drop-mx, 50%) 100%,
+    rgba(255, 206, 136, 0.38) 0%,
+    rgba(255, 86, 152, 0.16) 50%,
+    transparent 80%
+  );
+}
+
 :root[data-ui-style='suno'] .sidebar-nav-row,
 :root[data-ui-style='suno'] .sidebar-playlist-row {
-  border-radius: 10px;
-  color: #a1a1b0;
-  transition: transform 160ms var(--mb-ease-spring), background-color 150ms ease, color 150ms ease;
+  color: rgba(226, 226, 240, 0.74);
+  font-weight: 540;
 }
 :root[data-ui-style='suno'] .sidebar-nav-row:hover,
 :root[data-ui-style='suno'] .sidebar-playlist-row:hover {
-  background: rgba(255, 255, 255, 0.06);
   color: #ffffff;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
+}
+:root[data-ui-style='suno'] .sidebar-nav-row:hover .sidebar-icon {
+  color: #ffe2b3;
+  filter: drop-shadow(0 0 8px rgba(255, 184, 90, 0.55));
 }
 :root[data-ui-style='suno'] .sidebar-nav-row.selected,
-:root[data-ui-style='suno'] .sidebar-playlist-row.selected,
+:root[data-ui-style='suno'] .sidebar-playlist-row.selected {
+  color: #ffffff;
+  font-weight: 640;
+  background: linear-gradient(95deg, rgba(255, 116, 56, 0.18) 0%, rgba(255, 46, 147, 0.08) 65%, rgba(255, 255, 255, 0.04) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 0 0 1px rgba(255, 146, 76, 0.24);
+}
+:root[data-ui-style='suno'] .sidebar-nav-row.selected::before,
+:root[data-ui-style='suno'] .sidebar-playlist-row.selected::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--suno-gradient);
+  box-shadow: 0 0 12px rgba(255, 116, 56, 0.85);
+}
+:root[data-ui-style='suno'] .sidebar-nav-row.selected .sidebar-icon {
+  color: #ffc46b;
+}
+
+/* 键盘焦点或减少动态时的静态透明水滴回退 */
+:root[data-ui-style='suno'][data-motion-input='keyboard'] .sidebar-nav-row:hover,
+:root[data-ui-style='suno'] .sidebar-nav-row:focus-visible,
+:root[data-ui-style='suno'] .sidebar-playlist-row:focus-visible {
+  background: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 0 0 1px rgba(255, 184, 96, 0.45);
+  outline: none;
+}
+
+/* 侧栏搜索框与设置按钮（同样带透明水滴交互） */
+:root[data-ui-style='suno'] .sidebar-search-field,
+:root[data-ui-style='suno'] .sidebar-search-field:focus-within {
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #fafafa;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 180ms ease;
+}
+:root[data-ui-style='suno'] .sidebar-search-field:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+:root[data-ui-style='suno'] .sidebar-search-field:focus-within {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 140, 66, 0.56);
+  box-shadow: 0 0 0 3px rgba(255, 116, 56, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+:root[data-ui-style='suno'] .sidebar-settings-button {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ececf4;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  transition: transform 160ms var(--mb-ease-spring), border-color 180ms ease, box-shadow 200ms ease, background-color 180ms ease;
+}
+:root[data-ui-style='suno'] .sidebar-settings-button::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(120px circle at var(--spot-x, 50%) var(--spot-y, 20%), rgba(255, 255, 255, 0.28), rgba(255, 184, 96, 0.08) 48%, transparent 74%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 180ms ease;
+}
+:root[data-ui-style='suno'] .sidebar-settings-button > * {
+  position: relative;
+  z-index: 1;
+}
+:root[data-ui-style='suno'] .sidebar-settings-button:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.34);
+  backdrop-filter: blur(12px) saturate(230%) brightness(1.18);
+  -webkit-backdrop-filter: blur(12px) saturate(230%) brightness(1.18);
+  box-shadow:
+    inset 0 1.5px 1.5px rgba(255, 255, 255, 0.72),
+    inset 0 -1.5px 2px rgba(255, 184, 96, 0.3),
+    0 10px 24px rgba(0, 0, 0, 0.44);
+}
+:root[data-ui-style='suno'] .sidebar-settings-button:hover::before {
+  opacity: 1;
+}
 :root[data-ui-style='suno'] .sidebar-settings-button.selected {
   color: #ffffff;
-  background: linear-gradient(90deg, rgba(255, 107, 43, 0.22), rgba(255, 46, 147, 0.1));
-  box-shadow: inset 2px 0 0 #ff6b2b, inset 0 0 0 1px rgba(255, 107, 43, 0.26);
+  background: linear-gradient(95deg, rgba(255, 116, 56, 0.22), rgba(255, 46, 147, 0.12));
+  border-color: rgba(255, 152, 82, 0.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
+
+/* 三风格切换胶囊在 Suno 下的精细光学玻璃感 */
 :root[data-ui-style='suno'] .ui-style-segmented {
   background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 :root[data-ui-style='suno'] .ui-style-thumb[data-style='suno'] {
   background: var(--suno-gradient);
-  box-shadow: 0 4px 16px rgba(255, 107, 43, 0.45);
+  box-shadow:
+    0 4px 16px rgba(255, 107, 43, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.52);
 }
 :root[data-ui-style='suno'] .ui-style-segment.is-active {
-  color: #09090b;
-  font-weight: 750;
+  color: #09090d;
+  font-weight: 760;
 }
 :root[data-ui-style='suno'] .ui-style-segment.is-active .ui-style-dot {
-  background: #09090b;
+  background: #09090d;
   box-shadow: none;
 }
 
-/* Suno 底部控制舱播放条 */
+/* ==========================================================================
+   Suno 底部悬浮液态玻璃播放舱（修复图标比例 + 透明水滴按钮 + 霓虹进度轨）
+   ========================================================================== */
 :root[data-ui-style='suno'] .global-player.is-reference-player {
-  --player-foreground: #fafafa;
+  --player-foreground: #fafafe;
   --player-muted: rgba(255, 255, 255, 0.44);
-  height: 66px;
-  min-height: 66px;
-  border-radius: 20px;
-  background: linear-gradient(135deg, rgba(20, 20, 27, 0.92), rgba(12, 12, 17, 0.94));
-  border: 1px solid rgba(255, 140, 66, 0.24);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  position: fixed;
+  isolation: isolate;
+  height: 68px;
+  min-height: 68px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(24, 24, 34, 0.72) 0%, rgba(12, 12, 19, 0.8) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(38px) saturate(225%);
+  -webkit-backdrop-filter: blur(38px) saturate(225%);
   box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.7),
-    0 0 32px rgba(255, 107, 43, 0.12),
-    inset 0 1px 0 rgba(255, 184, 0, 0.24);
-  transition: transform 220ms var(--mb-ease-spring), border-color 200ms ease, box-shadow 220ms ease;
+    0 26px 64px rgba(0, 0, 0, 0.72),
+    0 0 38px rgba(255, 107, 43, 0.14),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.34),
+    inset 0 -1px 1.5px rgba(255, 168, 92, 0.22);
+  transition: transform 220ms var(--mb-ease-spring), border-color 200ms ease, box-shadow 240ms ease;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(240px circle at var(--spot-x, 50%) var(--spot-y, 0%), rgba(255, 255, 255, 0.14), rgba(255, 146, 76, 0.05) 48%, transparent 72%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 220ms ease;
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player:hover {
   transform: translateY(-2px);
-  border-color: rgba(255, 107, 43, 0.44);
+  border-color: rgba(255, 255, 255, 0.28);
   box-shadow:
-    0 28px 66px rgba(0, 0, 0, 0.78),
-    0 0 40px rgba(255, 107, 43, 0.2),
-    inset 0 1px 0 rgba(255, 184, 0, 0.36);
+    0 30px 72px rgba(0, 0, 0, 0.78),
+    0 0 46px rgba(255, 107, 43, 0.22),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.46),
+    inset 0 -1px 2px rgba(255, 184, 96, 0.32);
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player:hover::before {
+  opacity: 1;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player > * {
+  position: relative;
+  z-index: 1;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-idle-brand {
+  background: var(--suno-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 14px rgba(255, 107, 43, 0.45));
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-art {
   width: 44px;
   height: 44px;
   flex-basis: 44px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 0 18px rgba(255, 107, 43, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), 0 0 18px rgba(255, 107, 43, 0.22);
+  transition: transform 220ms var(--mb-ease-spring);
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-track:hover .player-art {
+  transform: scale(1.06);
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-track-button:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-controls {
+  gap: 8px;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-control-button,
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-mode-icon,
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-inspector-button,
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-zone-button {
+  width: 34px;
+  min-width: 34px;
+  max-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  border-radius: 999px;
+  transition: transform 160ms var(--mb-ease-spring), background-color 150ms ease, box-shadow 180ms ease, color 150ms ease;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-control-button .player-reference-icon,
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-meta .player-reference-icon {
+  width: 22px;
+  height: 22px;
+}
+/* 播放栏水滴圆形悬浮微珠 */
+:root[data-ui-style='suno'] .global-player.is-reference-player :is(.player-control-button, .player-mode-icon, .player-inspector-button, .player-zone-button, .player-quality-button):hover:not(:disabled) {
+  background: radial-gradient(circle at 50% 25%, rgba(255, 255, 255, 0.24), rgba(255, 255, 255, 0.07) 70%);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.65),
+    inset 0 -1px 1px rgba(255, 184, 96, 0.3),
+    0 6px 16px rgba(0, 0, 0, 0.38);
+  color: #ffffff;
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-play-button {
-  width: 40px;
-  height: 40px;
-  min-height: 40px;
+  width: 42px;
+  height: 42px;
+  min-height: 42px;
   border-radius: 999px;
   background: var(--suno-gradient);
-  color: #09090b !important;
-  box-shadow: 0 0 22px rgba(255, 107, 43, 0.55);
+  color: #09090d !important;
+  box-shadow:
+    0 0 24px rgba(255, 107, 43, 0.55),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.58);
   transition: transform 160ms var(--mb-ease-spring), box-shadow 200ms ease;
+}
+:root[data-ui-style='suno'] .global-player.is-reference-player .player-play-button .player-reference-icon {
+  width: 22px;
+  height: 22px;
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-play-button:hover:not(:disabled) {
   background: var(--suno-gradient);
   transform: scale(1.08);
-  box-shadow: 0 0 30px rgba(255, 46, 147, 0.6);
+  box-shadow:
+    0 0 32px rgba(255, 46, 147, 0.62),
+    0 0 18px rgba(255, 184, 0, 0.45),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.72);
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-play-button[data-playing='true']::before {
   content: '';
-  border-color: rgba(255, 184, 0, 0.65);
-  box-shadow: 0 0 24px rgba(255, 107, 43, 0.5);
-  animation: mb-playback-breathe 2.8s ease-in-out infinite;
+  border-color: rgba(255, 196, 86, 0.7);
+  box-shadow: 0 0 24px rgba(255, 107, 43, 0.54);
+  animation: mb-playback-breathe 2.6s ease-in-out infinite;
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-controls button.player-mode-icon.is-active {
-  color: #ffb800;
+  color: #ffc43d;
+  filter: drop-shadow(0 0 8px rgba(255, 184, 0, 0.55));
 }
 :root[data-ui-style='suno'] .global-player.is-reference-player .player-timeline input::-webkit-slider-runnable-track {
-  background: linear-gradient(to right, #ffb800 0%, #ff6b2b calc(var(--progress) * 0.65), #ff2e93 var(--progress), rgba(255, 255, 255, 0.16) var(--progress));
+  background: linear-gradient(to right, #ffc43d 0%, #ff6b2b calc(var(--progress) * 0.65), #ff2e93 var(--progress), rgba(255, 255, 255, 0.16) var(--progress));
 }
 :root[data-ui-style='suno'] .mb-live-eq i {
-  background: linear-gradient(180deg, #ffb800 0%, #ff6b2b 55%, #ff2e93 100%);
-  box-shadow: 0 0 8px rgba(255, 107, 43, 0.55);
+  background: linear-gradient(180deg, #ffd15c 0%, #ff6b2b 54%, #ff2e93 100%);
+  box-shadow: 0 0 10px rgba(255, 107, 43, 0.62);
 }
 
-/* Suno 全屏暗夜舞台 & 旋转霓虹光环封面 */
+/* ==========================================================================
+   Suno 全屏沉浸剧场 & 柔和星云双光晕 + 3D 视差封面 + 影院聚光大歌词
+   ========================================================================== */
 :root[data-ui-style='suno'] .now-playing-fullscreen {
   background:
-    radial-gradient(760px circle at 24% 44%, rgba(255, 107, 43, 0.16), transparent 62%),
-    radial-gradient(640px circle at 78% 26%, rgba(255, 46, 147, 0.14), transparent 58%);
+    radial-gradient(760px circle at 22% 46%, rgba(255, 107, 43, 0.18), transparent 60%),
+    radial-gradient(660px circle at 80% 24%, rgba(255, 46, 147, 0.15), transparent 58%),
+    radial-gradient(560px circle at 54% 88%, rgba(124, 58, 237, 0.12), transparent 60%);
 }
 :root[data-ui-style='suno'] .now-playing-art-stage {
   display: grid;
@@ -609,88 +1106,176 @@
   width: min(100%, clamp(300px, 29vw, 480px));
   aspect-ratio: 1;
   isolation: isolate;
+  perspective: 1100px;
 }
+/* 圆形有机双星云光晕，彻底替代生硬旋转方块 */
 :root[data-ui-style='suno'] .now-playing-art-halo {
   display: block;
   position: absolute;
-  inset: -14px;
-  border-radius: 28px;
-  z-index: -1;
-  background: conic-gradient(from 0deg, #ffb800, #ff6b2b, #ff2e93, #7c3aed, #ffb800);
-  filter: blur(28px);
+  inset: -14%;
+  border-radius: 50%;
+  z-index: -2;
+  background:
+    radial-gradient(circle at 28% 28%, rgba(255, 196, 61, 0.56), transparent 56%),
+    radial-gradient(circle at 74% 72%, rgba(255, 46, 147, 0.5), transparent 58%);
+  filter: blur(44px);
   opacity: 0.34;
+  transform: scale(0.92);
+  transition: opacity 480ms ease, transform 520ms var(--mb-ease-spring);
+}
+:root[data-ui-style='suno'] .now-playing-art-aura {
+  display: block;
+  position: absolute;
+  inset: -6%;
+  border-radius: 50%;
+  z-index: -1;
+  background:
+    radial-gradient(circle at 76% 24%, rgba(139, 92, 246, 0.42), transparent 54%),
+    radial-gradient(circle at 26% 78%, rgba(255, 107, 43, 0.46), transparent 56%);
+  filter: blur(34px);
+  opacity: 0.24;
   transform: scale(0.94);
-  transition: opacity 420ms ease, transform 480ms var(--mb-ease-spring);
+  transition: opacity 480ms ease, transform 520ms var(--mb-ease-spring);
 }
 :root[data-ui-style='suno'] .now-playing-fullscreen[data-playing='true'] .now-playing-art-halo {
-  opacity: 0.62;
-  transform: scale(1.02);
-  animation: suno-halo-spin 14s linear infinite;
+  opacity: 0.68;
+  animation: suno-orb-float-a 12s ease-in-out infinite alternate;
 }
-:root[data-ui-style='suno'][data-motion-paused='true'] .now-playing-art-halo {
+:root[data-ui-style='suno'] .now-playing-fullscreen[data-playing='true'] .now-playing-art-aura {
+  opacity: 0.56;
+  animation: suno-orb-float-b 15s ease-in-out infinite alternate;
+}
+:root[data-ui-style='suno'][data-motion-paused='true'] :is(.now-playing-art-halo, .now-playing-art-aura) {
   animation-play-state: paused !important;
 }
 :root[data-ui-style='suno'] .now-playing-art {
   width: 100%;
   height: 100%;
-  border-radius: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 32px 72px rgba(0, 0, 0, 0.78);
-  transform: scale(0.95);
-  transition: transform 460ms var(--mb-ease-spring), border-color 300ms ease;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 34px 78px rgba(0, 0, 0, 0.8),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  transform: scale(0.94) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  transition: transform 460ms var(--mb-ease-spring), border-color 300ms ease, box-shadow 460ms ease;
+}
+:root[data-ui-style='suno'] .now-playing-art-stage[data-tilting='true'] .now-playing-art {
+  transition: transform 110ms linear, border-color 240ms ease;
 }
 :root[data-ui-style='suno'] .now-playing-fullscreen[data-playing='true'] .now-playing-art {
-  transform: scale(1);
-  border-color: rgba(255, 184, 0, 0.42);
+  transform: scale(1) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  border-color: rgba(255, 204, 112, 0.42);
+  box-shadow:
+    0 38px 90px rgba(0, 0, 0, 0.84),
+    0 0 48px rgba(255, 107, 43, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+:root[data-ui-style='suno'] .now-playing-art-glint {
+  display: block;
+  position: absolute;
+  inset: 0;
+  border-radius: 22px;
+  background: radial-gradient(320px circle at var(--art-gx, 30%) var(--art-gy, 20%), rgba(255, 255, 255, 0.24), rgba(255, 196, 110, 0.08) 42%, transparent 68%);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: opacity 240ms ease;
+}
+:root[data-ui-style='suno'] .now-playing-art-stage[data-tilting='true'] .now-playing-art-glint {
+  opacity: 1;
 }
 :root[data-ui-style='suno'] .source-badge {
-  background: rgba(255, 107, 43, 0.18);
-  color: #ffba52;
-  border: 1px solid rgba(255, 184, 0, 0.34);
+  background: rgba(255, 116, 56, 0.16);
+  color: #ffc56c;
+  border: 1px solid rgba(255, 196, 86, 0.34);
   border-radius: 999px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 :root[data-ui-style='suno'] .now-playing-quality-button,
 :root[data-ui-style='suno'] .now-playing-back,
 :root[data-ui-style='suno'] .lyrics-match-trigger {
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #fafafa;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(20px) saturate(190%);
+  -webkit-backdrop-filter: blur(20px) saturate(190%);
+  color: #fafafe;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 8px 20px rgba(0, 0, 0, 0.34);
+  transition: transform 160ms var(--mb-ease-spring), background-color 160ms ease, border-color 160ms ease, box-shadow 180ms ease;
+}
+:root[data-ui-style='suno'] :is(.now-playing-quality-button, .now-playing-back, .lyrics-match-trigger):hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.38);
+  box-shadow: inset 0 1.5px 1px rgba(255, 255, 255, 0.65), 0 10px 26px rgba(0, 0, 0, 0.44);
+}
+:root[data-ui-style='suno'] .transport-button-secondary {
+  border-radius: 999px;
+  transition: transform 160ms var(--mb-ease-spring), background-color 160ms ease, box-shadow 180ms ease, color 160ms ease;
+}
+:root[data-ui-style='suno'] .transport-button-secondary:hover:not(:disabled) {
+  background: radial-gradient(circle at 50% 24%, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.06) 72%);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.6), 0 8px 20px rgba(0, 0, 0, 0.42);
+  color: #ffffff;
+}
+:root[data-ui-style='suno'] .transport-mode-button.is-active {
+  color: #ffc43d;
 }
 :root[data-ui-style='suno'] .transport-button-primary {
   background: var(--suno-gradient);
-  color: #09090b;
-  box-shadow: 0 12px 34px rgba(255, 107, 43, 0.5), 0 0 24px rgba(255, 46, 147, 0.32);
+  color: #09090d;
+  box-shadow:
+    0 12px 34px rgba(255, 107, 43, 0.54),
+    0 0 26px rgba(255, 46, 147, 0.34),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.56);
   transition: transform 180ms var(--mb-ease-spring), box-shadow 200ms ease;
 }
 :root[data-ui-style='suno'] .transport-button-primary:hover:not(:disabled) {
   transform: scale(1.08);
-  box-shadow: 0 16px 40px rgba(255, 107, 43, 0.65), 0 0 32px rgba(255, 46, 147, 0.42);
+  box-shadow:
+    0 16px 42px rgba(255, 107, 43, 0.68),
+    0 0 34px rgba(255, 46, 147, 0.46),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.72);
+}
+:root[data-ui-style='suno'] .now-playing-like {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: transform 200ms var(--mb-ease-spring), border-color 180ms ease, background-color 180ms ease, color 180ms ease;
+}
+:root[data-ui-style='suno'] .now-playing-like:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.36);
+  transform: scale(1.08);
 }
 :root[data-ui-style='suno'] .now-playing-like.is-liked {
-  color: #ff2e93;
-  text-shadow: 0 0 16px rgba(255, 46, 147, 0.72);
+  color: #ff3c9a;
+  border-color: rgba(255, 60, 154, 0.52);
+  background: rgba(255, 46, 147, 0.16);
+  text-shadow: 0 0 18px rgba(255, 46, 147, 0.78);
+  animation: mb-heart-pop 340ms var(--mb-ease-spring);
 }
 
 /* Suno 暗夜聚光大歌词 */
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line {
   position: relative;
-  padding-left: 18px;
-  font-size: clamp(22px, 2.25vw, 31px);
+  padding: 6px 14px 6px 20px;
+  border-radius: 14px;
+  font-size: clamp(22px, 2.28vw, 32px);
   font-weight: 720;
   letter-spacing: -0.02em;
   line-height: 1.32;
-  color: rgba(255, 255, 255, 0.34);
+  color: rgba(255, 255, 255, 0.32);
   transform-origin: left center;
-  transition: transform 380ms var(--mb-ease-spring), opacity 300ms ease, filter 300ms ease, color 260ms ease;
+  transition: transform 380ms var(--mb-ease-spring), opacity 300ms ease, filter 300ms ease, color 260ms ease, background-color 300ms ease;
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line::before {
   content: '';
   position: absolute;
-  left: 0;
-  top: 0.2em;
-  bottom: 0.2em;
-  width: 3px;
+  left: 4px;
+  top: 0.32em;
+  bottom: 0.32em;
+  width: 3.5px;
   border-radius: 999px;
   background: var(--suno-gradient);
   opacity: 0;
@@ -698,88 +1283,190 @@
   transition: transform 320ms var(--mb-ease-spring), opacity 260ms ease;
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line.active {
-  color: #fff6e6;
+  color: #fff8ec;
   opacity: 1;
   filter: blur(0);
-  transform: scale(1.045) translateX(6px);
-  text-shadow: 0 0 28px rgba(255, 107, 43, 0.55), 0 0 12px rgba(255, 184, 0, 0.35);
+  transform: scale(1.04) translateX(6px);
+  background: linear-gradient(90deg, rgba(255, 116, 56, 0.12), rgba(255, 46, 147, 0.04) 55%, transparent 88%);
+  text-shadow: 0 0 30px rgba(255, 116, 56, 0.56), 0 0 12px rgba(255, 196, 61, 0.36);
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line.active::before {
   opacity: 1;
   transform: scaleY(1);
-  box-shadow: 0 0 16px rgba(255, 107, 43, 0.85);
+  box-shadow: 0 0 16px rgba(255, 116, 56, 0.92);
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line[data-line-distance='1'] {
   opacity: 0.56;
-  color: rgba(255, 240, 224, 0.65);
+  color: rgba(255, 240, 224, 0.68);
   filter: blur(0.45px);
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line[data-line-distance='2'] {
   opacity: 0.34;
-  filter: blur(1px);
+  filter: blur(1.05px);
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-line:is([data-line-distance='3'], [data-line-distance='4'], [data-line-distance='5'], .lyrics-line-far) {
-  opacity: 0.18;
-  filter: blur(1.7px);
+  opacity: 0.17;
+  filter: blur(1.8px);
 }
 :root[data-ui-style='suno'] .now-playing-lyrics .lyrics-lines:hover .lyrics-line:not(.active) {
   filter: blur(0);
-  opacity: 0.76;
+  opacity: 0.78;
 }
 
-/* Suno 首页舞台 Hero + 指针追踪霓虹流光卡片（首页 / 曲库 / 收藏库） */
+/* ==========================================================================
+   Suno 首页舞台 Hero + 修复卡片内边距 + 3D 视差流光画廊（首页 / 曲库 / 收藏库）
+   ========================================================================== */
 :root[data-ui-style='suno'] .home-browse-header {
   position: relative;
-  padding: 26px 28px;
-  border-radius: 22px;
-  border: 1px solid rgba(255, 140, 66, 0.22);
-  background:
-    radial-gradient(480px circle at 10% 10%, rgba(255, 107, 43, 0.22), transparent 62%),
-    radial-gradient(420px circle at 92% 90%, rgba(255, 46, 147, 0.18), transparent 60%),
-    linear-gradient(135deg, rgba(22, 22, 30, 0.9), rgba(12, 12, 16, 0.94));
-  box-shadow: 0 22px 50px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 184, 0, 0.2);
+  isolation: isolate;
+  padding: 28px 32px;
+  border-radius: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(135deg, rgba(24, 22, 34, 0.72) 0%, rgba(12, 12, 18, 0.78) 100%);
+  backdrop-filter: blur(30px) saturate(190%);
+  -webkit-backdrop-filter: blur(30px) saturate(190%);
+  box-shadow:
+    0 24px 56px rgba(0, 0, 0, 0.54),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 146, 76, 0.14);
   overflow: hidden;
 }
-:root[data-ui-style='suno'] .home-browse-header h2 {
-  background: linear-gradient(95deg, #ffffff 0%, #ffe6c2 60%, #ff9366 100%);
+:root[data-ui-style='suno'] .home-browse-header > * {
+  position: relative;
+  z-index: 2;
+}
+:root[data-ui-style='suno'] .home-browse-header::before {
+  content: '';
+  position: absolute;
+  top: -60%;
+  left: -10%;
+  width: 55%;
+  height: 220%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 116, 56, 0.26), transparent 64%);
+  filter: blur(28px);
+  pointer-events: none;
+  z-index: 0;
+  animation: suno-hero-drift 16s ease-in-out infinite alternate;
+}
+:root[data-ui-style='suno'] .home-browse-header::after {
+  content: '';
+  position: absolute;
+  bottom: -65%;
+  right: -8%;
+  width: 50%;
+  height: 210%;
+  border-radius: 50%;
+  background:
+    radial-gradient(260px circle at var(--spot-x, 82%) var(--spot-y, 50%), rgba(255, 46, 147, 0.24), rgba(139, 92, 246, 0.12) 45%, transparent 72%);
+  filter: blur(24px);
+  pointer-events: none;
+  z-index: 1;
+}
+:root[data-ui-style='suno'][data-motion-paused='true'] .home-browse-header::before {
+  animation-play-state: paused;
+}
+:root[data-ui-style='suno'] .home-browse-header .section-kicker {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(255, 184, 0, 0.14);
+  border: 1px solid rgba(255, 196, 86, 0.3);
+  color: #ffca52;
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  font-weight: 700;
+  margin-bottom: 12px;
+}
+:root[data-ui-style='suno'] .home-browse-header h2,
+:root[data-ui-style='suno'] .view-heading h2 {
+  background: linear-gradient(95deg, #ffffff 0%, #fff0d8 58%, #ffa074 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.035em;
   font-weight: 800;
 }
 :root[data-ui-style='suno'] .section-kicker {
-  color: #ffb800;
-  letter-spacing: 0.08em;
+  color: #ffc43d;
+  letter-spacing: 0.1em;
   font-weight: 700;
 }
+:root[data-ui-style='suno'] .home-section-heading h3 {
+  letter-spacing: -0.025em;
+  font-weight: 740;
+}
 :root[data-ui-style='suno'] .primary-button {
+  position: relative;
+  overflow: hidden;
   background: var(--suno-gradient);
-  color: #09090b;
-  font-weight: 750;
+  color: #09090d;
+  font-weight: 760;
   border: 0;
   border-radius: 999px;
-  box-shadow: 0 10px 26px rgba(255, 107, 43, 0.36);
+  box-shadow:
+    0 10px 28px rgba(255, 107, 43, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
   transition: transform 180ms var(--mb-ease-spring), box-shadow 200ms ease;
 }
 :root[data-ui-style='suno'] .primary-button:hover:not(:disabled) {
   transform: translateY(-2px) scale(1.03);
-  box-shadow: 0 14px 34px rgba(255, 107, 43, 0.52), 0 0 24px rgba(255, 46, 147, 0.32);
+  box-shadow:
+    0 14px 36px rgba(255, 107, 43, 0.56),
+    0 0 26px rgba(255, 46, 147, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+:root[data-ui-style='suno'] .secondary-button {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: #f4f4fa;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  transition: transform 160ms var(--mb-ease-spring), background-color 160ms ease, border-color 160ms ease, box-shadow 180ms ease;
+}
+:root[data-ui-style='suno'] .secondary-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.56), 0 8px 20px rgba(0, 0, 0, 0.36);
 }
 :root[data-ui-style='suno'] .text-button {
-  color: #ffb800;
+  color: #ffc55c;
+  border-radius: 999px;
+  transition: color 150ms ease, background-color 150ms ease, transform 160ms var(--mb-ease-spring);
+}
+:root[data-ui-style='suno'] .text-button:hover:not(:disabled) {
+  color: #ffe3a3;
+  background: rgba(255, 184, 0, 0.1);
 }
 
-/* 统一 Suno 霓虹指针追踪卡片材质：覆盖首页、曲库、专辑墙、歌手墙、歌单、磁带图鉴与实体收藏 */
+/* 关键修复：为原本 padding:0 的所有音乐画廊卡片补齐精致内边距与 border-box */
+:root[data-ui-style='suno'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .playlist-card, .favorite-entity-card) {
+  box-sizing: border-box;
+  padding: 11px 11px 14px;
+  align-content: start;
+}
+:root[data-ui-style='suno'] .catalog-artist-card {
+  box-sizing: border-box;
+  padding: 16px 12px 14px;
+}
+
+/* 统一 Suno 烟熏液态玻璃 + 指针聚光 + 轻 3D 视差卡片 */
 :root[data-ui-style='suno'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card) {
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  border-radius: 16px;
-  background: linear-gradient(155deg, rgba(24, 24, 33, 0.92), rgba(14, 14, 20, 0.96));
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
-  transition: transform 240ms var(--mb-ease-spring), border-color 180ms ease, box-shadow 240ms ease;
+  border-radius: 18px;
+  background: linear-gradient(160deg, rgba(26, 26, 38, 0.62) 0%, rgba(14, 14, 22, 0.72) 100%);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  transition: transform 240ms var(--mb-ease-spring), border-color 180ms ease, box-shadow 260ms ease, background-color 200ms ease;
 }
 :root[data-ui-style='suno'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card) > * {
   position: relative;
@@ -790,87 +1477,216 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(280px circle at var(--spot-x, 50%) var(--spot-y, 20%), rgba(255, 107, 43, 0.24), rgba(255, 46, 147, 0.08) 46%, transparent 72%);
+  background: radial-gradient(280px circle at var(--spot-x, 50%) var(--spot-y, 18%), rgba(255, 132, 66, 0.24), rgba(255, 46, 147, 0.09) 46%, transparent 72%);
   opacity: 0;
   pointer-events: none;
   transition: opacity 220ms ease;
   z-index: 0;
 }
-:root[data-ui-style='suno'] :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art, .playlist-art, .catalog-card-media img, .cover) {
+:root[data-ui-style='suno'] :is(.home-cover-frame, .home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art:not(.is-artist), .playlist-art, .catalog-card-media, .catalog-artwork:not(.circular)) {
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.44), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+:root[data-ui-style='suno'] :is(.favorite-entity-art.is-artist, .catalog-artwork.circular) {
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.16);
+  transition: box-shadow 240ms ease;
+}
+:root[data-ui-style='suno'] :is(.catalog-artist-card, .favorite-entity-card):hover :is(.favorite-entity-art.is-artist, .catalog-artwork.circular) {
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.58), 0 0 0 2px rgba(255, 168, 86, 0.52), 0 0 24px rgba(255, 107, 43, 0.28);
+}
+:root[data-ui-style='suno'] :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art:not(.is-artist), .playlist-art, .catalog-card-media img, .cover) {
   border-radius: 12px;
   transform: scale(1) !important;
   transition: transform 360ms var(--mb-ease-spring), box-shadow 260ms ease;
 }
-:root[data-ui-style='suno'] .home-cover-play {
+:root[data-ui-style='suno'] :is(.home-cover-art img, .daily-recommendation-art img, .roon-album-art img, .playlist-art img, .favorite-entity-art img, .catalog-artwork img) {
+  transition: transform 380ms var(--mb-ease-spring);
+}
+:root[data-ui-style='suno'] .home-cover-copy,
+:root[data-ui-style='suno'] .daily-recommendation-copy {
+  margin-top: 11px;
+  padding-inline: 2px;
+}
+:root[data-ui-style='suno'] .home-cover-play,
+:root[data-ui-style='suno'] .playlist-card b {
   background: var(--suno-gradient);
-  color: #09090b;
-  box-shadow: 0 10px 26px rgba(255, 107, 43, 0.55);
-  transform: translateY(6px) scale(0.84);
-  transition: transform 220ms var(--mb-ease-spring), opacity 180ms ease;
+  color: #09090d;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  box-shadow:
+    0 10px 26px rgba(255, 107, 43, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  transform: translateY(7px) scale(0.84);
+  transition: transform 200ms var(--mb-ease-spring), opacity 160ms ease, box-shadow 180ms ease;
 }
 
-/* 收藏库 / 磁带图鉴专属：斜向金属光斑扫光动效 */
+/* 收藏库 / 磁带图鉴专属：斜向晶透金属扫光动效 */
 :root[data-ui-style='suno'] :is(.catalog-card, .inventory-tile, .music-card)::after {
   content: '';
   position: absolute;
   inset: -40% -80%;
-  background: linear-gradient(115deg, transparent 42%, rgba(255, 200, 110, 0.14) 50%, transparent 58%);
+  background: linear-gradient(115deg, transparent 42%, rgba(255, 224, 156, 0.16) 50%, transparent 58%);
   transform: translateX(-60%);
   pointer-events: none;
+  z-index: 2;
   transition: transform 620ms var(--mb-ease-spring);
 }
 :root[data-ui-style='suno'] :is(.catalog-card, .inventory-tile, .music-card):hover::after {
   transform: translateX(60%);
 }
 :root[data-ui-style='suno'] :is(.badge, .status-badge, .card-kind) {
-  background: rgba(255, 107, 43, 0.16);
-  color: #ffc56c;
-  border: 1px solid rgba(255, 184, 0, 0.26);
+  background: rgba(255, 116, 56, 0.16);
+  color: #ffc978;
+  border: 1px solid rgba(255, 196, 86, 0.28);
+  border-radius: 999px;
 }
 
 @media (hover: hover) and (pointer: fine) {
   :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card):hover {
-    transform: translateY(-6px);
-    border-color: rgba(255, 140, 66, 0.48);
-    box-shadow: 0 22px 44px rgba(0, 0, 0, 0.62), 0 0 28px rgba(255, 107, 43, 0.18);
+    transform: perspective(900px) translateY(-6px) rotateX(var(--card-rx, 0deg)) rotateY(var(--card-ry, 0deg));
+    border-color: rgba(255, 168, 96, 0.46);
+    box-shadow:
+      0 24px 48px rgba(0, 0, 0, 0.64),
+      0 0 30px rgba(255, 107, 43, 0.18),
+      inset 0 1px 0 rgba(255, 255, 255, 0.34);
   }
   :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card):hover::before {
     opacity: 1;
   }
-  :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .favorite-entity-card, .playlist-card, .catalog-card):hover :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .favorite-entity-art, .playlist-art, .catalog-card-media img) {
-    transform: scale(1.055) !important;
+  :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card):hover :is(.home-cover-art img, .daily-recommendation-art img, .roon-album-art img, .favorite-entity-art img, .playlist-art img, .catalog-card-media img, .catalog-artwork img) {
+    transform: scale(1.065);
   }
-  :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile):hover .home-cover-play {
+  :root[data-ui-style='suno']:not([data-motion-input='keyboard']) :is(.home-cover-card, .daily-recommendation-tile):hover .home-cover-play,
+  :root[data-ui-style='suno']:not([data-motion-input='keyboard']) .playlist-card:hover b {
     transform: translateY(0) scale(1);
     opacity: 1;
   }
 }
 
-/* Suno 曲库与最近播放行 + 面板统一曜石材质 */
-:root[data-ui-style='suno'] :is(.track-table-wrap, .roon-track-table, .settings-glass-panel, .empty-state, .search-result-section, .diagnostic-card, .sidebar-popover, .toolbar-status-popover, .track-context-menu, .playback-inspector) {
-  background: rgba(17, 17, 23, 0.88);
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.48);
-}
+/* ==========================================================================
+   Suno 曲库行 / 最近播放 / 队列 / 收藏库（磁带与实体音乐库）/ 面板统一液态玻璃
+   ========================================================================== */
 :root[data-ui-style='suno'] :is(.track-row, .roon-track-row, .home-recent-row) {
-  border-radius: 10px;
-  transition: background-color 140ms ease, transform 160ms var(--mb-ease-spring), box-shadow 160ms ease;
+  position: relative;
+  overflow: hidden;
+  padding-inline: 14px;
+  border-radius: 13px;
+  transition: background-color 150ms ease, box-shadow 180ms ease, border-color 160ms ease, transform 160ms var(--mb-ease-spring);
 }
 :root[data-ui-style='suno'] :is(.track-row, .roon-track-row, .home-recent-row):hover {
-  background: linear-gradient(90deg, rgba(255, 107, 43, 0.14), rgba(255, 46, 147, 0.06));
-  box-shadow: inset 2px 0 0 #ff6b2b;
+  background:
+    radial-gradient(240px circle at var(--spot-x, 22%) var(--spot-y, 50%), rgba(255, 255, 255, 0.14), rgba(255, 116, 56, 0.08) 54%, rgba(255, 255, 255, 0.03) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 2.5px 0 0 #ff7438,
+    0 8px 22px rgba(0, 0, 0, 0.34);
+}
+:root[data-ui-style='suno'] .home-recent-row {
+  background: rgba(20, 20, 30, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+:root[data-ui-style='suno'] .home-recent-row:hover .home-recent-play {
+  color: #ffc43d;
+  transform: scale(1.14);
+}
+
+/* 收藏库（磁带收藏 / 磁带图鉴 / 实体音乐库）深度融入 Suno 烟熏晶透玻璃 */
+:root[data-ui-style='suno'] .collection-view {
+  --collection-background: rgba(9, 9, 14, 0.38);
+  --collection-surface: rgba(20, 20, 30, 0.64);
+  --collection-media: rgba(12, 12, 18, 0.72);
+  --collection-subtle: rgba(255, 255, 255, 0.05);
+  --collection-line: rgba(255, 255, 255, 0.11);
+  --collection-accent: #ff7c42;
+  --collection-text: #fafafe;
+  --collection-muted: #a6a6b8;
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+}
+:root[data-ui-style='suno'] .collection-view .gallery-heading {
+  border-radius: 22px;
+  border-color: rgba(255, 255, 255, 0.14);
+  background:
+    radial-gradient(420px circle at var(--spot-x, 20%) var(--spot-y, 20%), rgba(255, 116, 56, 0.2), transparent 60%),
+    linear-gradient(135deg, rgba(24, 22, 34, 0.76), rgba(12, 12, 18, 0.82));
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+:root[data-ui-style='suno'] .collection-view .collection-add {
+  background: var(--suno-gradient);
+  border: 0;
+  color: #09090d;
+  border-radius: 999px;
+  box-shadow: 0 10px 26px rgba(255, 107, 43, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.52);
+}
+:root[data-ui-style='suno'] .collection-view .inventory-subviews button[aria-pressed='true'],
+:root[data-ui-style='suno'] .catalog-source-switch button[aria-pressed='true'],
+:root[data-ui-style='suno'] .catalog-source-filters button[aria-pressed='true'],
+:root[data-ui-style='suno'] .collection-tabs button[aria-selected='true'] {
+  background: var(--suno-gradient);
+  color: #09090d;
+  font-weight: 720;
+  box-shadow: 0 4px 14px rgba(255, 107, 43, 0.42);
+}
+:root[data-ui-style='suno'] .collection-tabs {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+/* 弹层、音量面板、队列栏、设置页、对话框统一烟熏液态玻璃 */
+:root[data-ui-style='suno'] :is(.settings-glass-panel, .empty-state, .diagnostic-card, .sidebar-popover, .toolbar-status-popover, .track-context-menu, .playback-inspector) {
+  background: rgba(16, 16, 24, 0.84);
+  backdrop-filter: blur(34px) saturate(195%);
+  -webkit-backdrop-filter: blur(34px) saturate(195%);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 22px 54px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+:root[data-ui-style='suno'] .player-volume-panel {
+  background: rgba(18, 18, 28, 0.9);
+  backdrop-filter: blur(34px) saturate(200%);
+  -webkit-backdrop-filter: blur(34px) saturate(200%);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #fafafe;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+:root[data-ui-style='suno'] .settings-redesign .settings-category-tabs button:not(.selected):hover {
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+}
+:root[data-ui-style='suno'] .settings-redesign button.primary-button {
+  background: var(--suno-gradient);
+  color: #09090d;
+  border-color: transparent;
+  font-weight: 740;
 }
 :root[data-ui-style='suno'] :is(.toast, dialog) {
-  color: #fafafa;
-  background: #14141c;
-  border-color: rgba(255, 140, 66, 0.28);
-  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.72);
+  color: #fafafe;
+  background: rgba(18, 18, 28, 0.94);
+  backdrop-filter: blur(30px) saturate(190%);
+  -webkit-backdrop-filter: blur(30px) saturate(190%);
+  border-color: rgba(255, 255, 255, 0.18);
+  box-shadow: 0 28px 76px rgba(0, 0, 0, 0.76), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+:root[data-ui-style='suno'] dialog::backdrop {
+  background: rgba(4, 4, 8, 0.74);
+  backdrop-filter: blur(10px);
+}
+:root[data-ui-style='suno'] .content-scroll,
+:root[data-ui-style='suno'] .sidebar-source-scroll,
+:root[data-ui-style='suno'] .queue-upcoming-viewport {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 
 /* ---------- 卡片入场级联微动效（Apple & Suno 专属） ---------- */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-ui-style] :is(.home-cover-wall, .daily-recommendation-grid, .roon-album-grid, .catalog-album-grid, .catalog-grid) > :nth-child(-n+12) {
-    animation: mb-card-reveal 360ms var(--mb-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)) backwards;
+    animation: mb-card-reveal 340ms var(--mb-ease-spring, cubic-bezier(0.23, 1, 0.32, 1)) backwards;
   }
   :root[data-ui-style] :is(.home-cover-wall, .daily-recommendation-grid, .roon-album-grid, .catalog-album-grid, .catalog-grid) > :nth-child(2) { animation-delay: 28ms; }
   :root[data-ui-style] :is(.home-cover-wall, .daily-recommendation-grid, .roon-album-grid, .catalog-album-grid, .catalog-grid) > :nth-child(3) { animation-delay: 56ms; }
@@ -891,16 +1707,29 @@
   100% { transform: scale(1.3) translate3d(1.8%, 1.5%, 0); }
 }
 @keyframes suno-ambient-breathe {
-  0% { transform: scale(1.24) rotate(-1deg); }
-  100% { transform: scale(1.34) rotate(1.5deg); }
+  0% { transform: scale(1.24) translate3d(-1%, -1%, 0) rotate(-0.8deg); }
+  100% { transform: scale(1.32) translate3d(1.4%, 1.2%, 0) rotate(1.2deg); }
 }
-@keyframes suno-halo-spin {
-  from { transform: scale(1.02) rotate(0deg); }
-  to { transform: scale(1.02) rotate(360deg); }
+@keyframes suno-orb-float-a {
+  0% { transform: scale(0.96) translate3d(-4%, -3%, 0); }
+  100% { transform: scale(1.06) translate3d(4%, 3%, 0); }
+}
+@keyframes suno-orb-float-b {
+  0% { transform: scale(1.04) translate3d(3%, -4%, 0); }
+  100% { transform: scale(0.95) translate3d(-3%, 4%, 0); }
+}
+@keyframes suno-hero-drift {
+  0% { transform: translate3d(-4%, -6%, 0) scale(0.96); }
+  100% { transform: translate3d(8%, 4%, 0) scale(1.06); }
 }
 @keyframes mb-card-reveal {
-  from { opacity: 0; transform: translateY(10px) scale(0.975); }
+  from { opacity: 0; transform: translateY(10px) scale(0.97); }
   to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes mb-heart-pop {
+  0% { transform: scale(0.86); }
+  50% { transform: scale(1.18); }
+  100% { transform: scale(1); }
 }
 
 @media (max-height: 760px) {
@@ -911,15 +1740,19 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :root[data-ui-style='suno'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .settings-glass-panel, .track-table-wrap, .roon-track-table) {
-    background: #13131a;
+  :root[data-ui-style='suno'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .settings-glass-panel, .home-browse-header, .collection-view) {
+    background: #13131b;
     backdrop-filter: none;
   }
   :root[data-ui-style='suno'] :is(.album-ambient-wash, .album-ambient.has-cover .album-ambient-wash) {
-    background: #09090b;
+    background: #09090d;
+  }
+  :root[data-ui-style='suno'] .sidebar-liquid-drop {
+    background: rgba(255, 255, 255, 0.14);
+    backdrop-filter: none;
   }
   :root[data-ui-style='apple'][data-theme='dark'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .settings-glass-panel) {
-    background: #1c1c20;
+    background: #1c1c22;
     backdrop-filter: none;
   }
 }
@@ -927,7 +1760,12 @@
 @media (prefers-reduced-motion: reduce) {
   :root[data-ui-style] .album-ambient .ambient-image-frame img,
   :root[data-ui-style] .now-playing-art-halo,
+  :root[data-ui-style] .now-playing-art-aura,
+  :root[data-ui-style] .home-browse-header::before,
   :root[data-ui-style] .mb-live-eq i {
     animation: none !important;
+  }
+  :root[data-ui-style] .sidebar-liquid-drop {
+    display: none !important;
   }
 }

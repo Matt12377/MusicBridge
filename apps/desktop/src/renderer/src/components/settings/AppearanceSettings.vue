@@ -4,8 +4,8 @@ import { appearanceKey, type UiStyle } from '../../appearance.js'
 const appearance = inject(appearanceKey)!
 const styleOptions: readonly { value: UiStyle; title: string; note: string }[] = [
   { value: 'classic', title: '原版 Mousa', note: '保持当前柔和磨砂与经典布局原样不动' },
-  { value: 'apple', title: 'Apple Music', note: '液态玻璃、封面流光与景深歌词（支持浅/深色）' },
-  { value: 'suno', title: 'Suno Studio', note: '曜石黑金声波工作台、律动波形与霓虹微光' },
+  { value: 'apple', title: 'Apple Music', note: '液态玻璃水滴导航、3D 封面流光与景深歌词（浅/深色）' },
+  { value: 'suno', title: 'Suno Studio', note: '烟熏曜石透明水滴菜单、母带级波形、星云舞台与 3D 视差卡片' },
 ]
 </script>
 

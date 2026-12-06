@@ -46,7 +46,8 @@ export function useGridWindow<T>(items: Readonly<Ref<readonly T[]>>, root: Ref<H
   const enabled = () => options.enabled?.() !== false
   const indices = computed(() => enabled() ? gridWindowIndices(rows.value, items.value.length, viewport.value.start, viewport.value.end, 2, focused.value) : items.value.map((_item, i) => i))
   const columnWidth = (index = 0) => trackWidths[index % layout.value.columns] ?? Math.max(1, (layout.value.width - (layout.value.columns - 1) * layout.value.columnGap) / layout.value.columns)
-  const measurementKey = (index: number) => `${columnWidth(index)}:${profiles.value[index]}`
+  const styleScope = () => typeof document === 'undefined' ? '' : (document.documentElement?.dataset?.uiStyle ?? 'classic')
+  const measurementKey = (index: number) => `${styleScope()}:${columnWidth(index)}:${profiles.value[index]}`
   const columnLeft = (index: number) => trackLefts[index % layout.value.columns] ?? Array.from({ length: index % layout.value.columns }, (_v, column) => columnWidth(column) + layout.value.columnGap).reduce((sum, value) => sum + value, 0)
   const rendered = computed(() => indices.value.map(index => {
     const row = Math.floor(index / layout.value.columns)

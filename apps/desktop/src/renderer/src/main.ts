@@ -25,42 +25,71 @@ async function mountPreparedApp(): Promise<void> {
   document.addEventListener('visibilitychange', updateMotionVisibility)
   updateMotionVisibility()
 
-  // 仅在 Apple / Suno 风格下启用指针光晕追踪，只更新悬停卡片自身坐标，避免触发根容器整树样式重算。
-  let activeSpotCard: HTMLElement | null = null
+  // 仅在 Apple / Suno 风格下启用指针光晕与轻 3D 视差追踪，只更新当前悬停元素自身，避免整树重算。
+  let activeSpotEl: HTMLElement | null = null
   let spotFrame = 0
   let pendingSpotX = 0
   let pendingSpotY = 0
-  const spotlightSelector = '.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card, .home-recent-row'
+  const tiltCardSelector = '.home-cover-card, .daily-recommendation-tile, .roon-album-card, .catalog-album-card, .catalog-artist-card, .favorite-entity-card, .playlist-card, .catalog-card, .inventory-tile, .music-card'
+  const spotlightSelector = `${tiltCardSelector}, .sidebar-settings-button, .home-recent-row, .track-row, .roon-track-row, .global-player.is-reference-player, .home-browse-header, .gallery-heading`
+  const clearSpot = (el: HTMLElement | null) => {
+    if (!el) return
+    el.style.removeProperty('--spot-x')
+    el.style.removeProperty('--spot-y')
+    el.style.removeProperty('--card-rx')
+    el.style.removeProperty('--card-ry')
+  }
   const flushSpotlight = () => {
     spotFrame = 0
-    if (!activeSpotCard) return
-    const rect = activeSpotCard.getBoundingClientRect()
+    if (!activeSpotEl) return
+    const rect = activeSpotEl.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
-    activeSpotCard.style.setProperty('--spot-x', `${pendingSpotX - rect.left}px`)
-    activeSpotCard.style.setProperty('--spot-y', `${pendingSpotY - rect.top}px`)
+    const localX = pendingSpotX - rect.left
+    const localY = pendingSpotY - rect.top
+    activeSpotEl.style.setProperty('--spot-x', `${localX.toFixed(1)}px`)
+    activeSpotEl.style.setProperty('--spot-y', `${localY.toFixed(1)}px`)
+    if (activeSpotEl.matches(tiltCardSelector)) {
+      const nx = Math.max(-1, Math.min(1, (localX / rect.width) * 2 - 1))
+      const ny = Math.max(-1, Math.min(1, (localY / rect.height) * 2 - 1))
+      activeSpotEl.style.setProperty('--card-rx', `${(-ny * 3.2).toFixed(2)}deg`)
+      activeSpotEl.style.setProperty('--card-ry', `${(nx * 3.6).toFixed(2)}deg`)
+    }
   }
   const onSpotlightMove = (event: PointerEvent) => {
     const uiStyle = motionRoot.dataset.uiStyle
-    if (uiStyle !== 'suno' && uiStyle !== 'apple') return
-    const target = event.target instanceof Element ? event.target.closest<HTMLElement>(spotlightSelector) : null
-    if (!target) {
-      if (activeSpotCard) {
-        activeSpotCard.style.removeProperty('--spot-x')
-        activeSpotCard.style.removeProperty('--spot-y')
-        activeSpotCard = null
+    if (uiStyle !== 'suno' && uiStyle !== 'apple') {
+      if (activeSpotEl) {
+        clearSpot(activeSpotEl)
+        activeSpotEl = null
       }
       return
     }
-    if (activeSpotCard && activeSpotCard !== target) {
-      activeSpotCard.style.removeProperty('--spot-x')
-      activeSpotCard.style.removeProperty('--spot-y')
+    const target = event.target instanceof Element ? event.target.closest<HTMLElement>(spotlightSelector) : null
+    if (!target) {
+      if (activeSpotEl) {
+        clearSpot(activeSpotEl)
+        activeSpotEl = null
+      }
+      return
     }
-    activeSpotCard = target
+    if (activeSpotEl && activeSpotEl !== target) {
+      clearSpot(activeSpotEl)
+    }
+    activeSpotEl = target
     pendingSpotX = event.clientX
     pendingSpotY = event.clientY
     if (!spotFrame) spotFrame = requestAnimationFrame(flushSpotlight)
   }
+  const onSpotlightLeave = () => {
+    if (spotFrame) {
+      cancelAnimationFrame(spotFrame)
+      spotFrame = 0
+    }
+    clearSpot(activeSpotEl)
+    activeSpotEl = null
+  }
   document.addEventListener('pointermove', onSpotlightMove, { passive: true })
+  document.addEventListener('pointerleave', onSpotlightLeave, { passive: true })
 
   let currentUiStyle: 'classic' | 'apple' | 'suno' = 'classic'
   const syncNativeTitlebar = (theme: 'light' | 'dark', uiStyle: 'classic' | 'apple' | 'suno') => {
@@ -85,7 +114,12 @@ async function mountPreparedApp(): Promise<void> {
       root.classList.add('appearance-changing')
       if (style === 'classic') delete root.dataset.uiStyle
       else root.dataset.uiStyle = style
-      requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('appearance-changing')))
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        root.classList.remove('appearance-changing')
+        if (typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+          window.dispatchEvent(new Event('resize'))
+        }
+      }))
       syncNativeTitlebar(theme, style)
     },
   })
@@ -95,6 +129,7 @@ async function mountPreparedApp(): Promise<void> {
     document.removeEventListener('keydown', keyboardMotion, true)
     document.removeEventListener('visibilitychange', updateMotionVisibility)
     document.removeEventListener('pointermove', onSpotlightMove)
+    document.removeEventListener('pointerleave', onSpotlightLeave)
     if (spotFrame) cancelAnimationFrame(spotFrame)
   })
   app.mount('#app')

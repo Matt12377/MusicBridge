@@ -43,7 +43,34 @@ const emit = defineEmits<{
 
 const appearance = inject(appearanceKey, undefined)
 const isSunoStyle = computed(() => appearance?.style.value === 'suno')
+const isStyledMode = computed(() => appearance?.style.value === 'suno' || appearance?.style.value === 'apple')
 const isPlaying = computed(() => props.playbackState?.state === 'playing')
+const artStageEl = ref<HTMLElement | null>(null)
+
+function onArtStagePointerMove(event: PointerEvent): void {
+  const el = artStageEl.value
+  if (!el || !isStyledMode.value) return
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const nx = Math.max(-1, Math.min(1, ((event.clientX - rect.left) / rect.width) * 2 - 1))
+  const ny = Math.max(-1, Math.min(1, ((event.clientY - rect.top) / rect.height) * 2 - 1))
+  el.style.setProperty('--art-rx', `${(-ny * 4.5).toFixed(2)}deg`)
+  el.style.setProperty('--art-ry', `${(nx * 5.2).toFixed(2)}deg`)
+  el.style.setProperty('--art-gx', `${((nx + 1) * 50).toFixed(1)}%`)
+  el.style.setProperty('--art-gy', `${((ny + 1) * 50).toFixed(1)}%`)
+  el.dataset.tilting = 'true'
+}
+
+function onArtStagePointerLeave(): void {
+  const el = artStageEl.value
+  if (!el) return
+  el.style.removeProperty('--art-rx')
+  el.style.removeProperty('--art-ry')
+  el.style.removeProperty('--art-gx')
+  el.style.removeProperty('--art-gy')
+  delete el.dataset.tilting
+}
 const qualityDetailsOpen = ref(false)
 const contextStatus = computed(() => roonQueueContextStatus(props.playbackState?.queue.context))
 const lyricsMatchOpen = ref(false)
@@ -159,9 +186,16 @@ const actualQualityDetail = computed(() => {
 
     <div class="now-playing-stage now-playing-immersive">
       <div class="now-playing-art-column">
-        <div class="now-playing-art-stage">
+        <div
+          ref="artStageEl"
+          class="now-playing-art-stage"
+          @pointermove="onArtStagePointerMove"
+          @pointerleave="onArtStagePointerLeave"
+        >
           <span class="now-playing-art-halo" aria-hidden="true"></span>
+          <span class="now-playing-art-aura" aria-hidden="true"></span>
           <TrackArtwork class="now-playing-art" :track="props.currentTrack" :alt="`${props.currentTrack?.title ?? ''} 封面`" :width="768" :height="768" eager />
+          <span class="now-playing-art-glint" aria-hidden="true"></span>
         </div>
         <div class="now-playing-copy">
           <div class="now-playing-track-heading">

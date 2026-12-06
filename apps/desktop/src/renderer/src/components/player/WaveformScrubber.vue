@@ -15,12 +15,12 @@ const emit = defineEmits<{
   cancel: []
 }>()
 
-const BAR_COUNT = 56
+const BAR_COUNT = 68
 const trackEl = ref<HTMLElement | null>(null)
 const hoverRatio = ref<number | null>(null)
 const dragging = ref(false)
 
-/** 基于曲目 ID 确定性生成自然音乐包络波形，每首歌都有独特稳定的声波轮廓。 */
+/** 基于曲目 ID 确定性生成类母带级动态音乐包络，每首歌拥有独特起伏结构。 */
 const bars = computed(() => {
   let hash = 2166136261
   const seed = props.trackSeed || 'mousa-suno-default'
@@ -28,14 +28,20 @@ const bars = computed(() => {
     hash ^= seed.charCodeAt(i)
     hash = Math.imul(hash, 16777619)
   }
+  const phaseA = ((hash >>> 0) % 628) / 100
+  const phaseB = (((hash >>> 8) & 0xff) / 255) * Math.PI * 2
   const result: number[] = []
   for (let i = 0; i < BAR_COUNT; i++) {
     hash = Math.imul(hash ^ (i * 2654435761), 1597334677)
     const rand = ((hash >>> 0) % 1000) / 1000
     const t = i / (BAR_COUNT - 1)
-    const phrase = 0.52 + 0.34 * Math.sin(t * Math.PI * 3.2 + (hash % 7)) * Math.sin(t * Math.PI)
-    const energy = 0.24 + 0.76 * (0.45 * phrase + 0.55 * rand)
-    result.push(Math.round(Math.min(1, Math.max(0.18, energy)) * 100))
+    // 渐入 → 主歌 → 副歌波峰 → 桥段 → 尾声淡出
+    const songArc = Math.sin(Math.pow(t, 0.85) * Math.PI)
+    const chorusA = Math.exp(-Math.pow((t - 0.34) / 0.14, 2)) * 0.34
+    const chorusB = Math.exp(-Math.pow((t - 0.72) / 0.16, 2)) * 0.42
+    const harmonic = 0.5 + 0.28 * Math.sin(t * Math.PI * 5 + phaseA) + 0.14 * Math.cos(t * Math.PI * 11 + phaseB)
+    const raw = (0.26 + 0.56 * songArc + chorusA + chorusB) * (0.48 * harmonic + 0.52 * (0.35 + rand * 0.65))
+    result.push(Math.round(Math.min(1, Math.max(0.16, raw)) * 100))
   }
   return result
 })
@@ -46,6 +52,25 @@ const displayRatio = computed(() => {
 })
 
 const activeBarIndex = computed(() => Math.min(BAR_COUNT - 1, Math.floor(displayRatio.value * BAR_COUNT)))
+
+function hoverMagnify(index: number): number {
+  if (hoverRatio.value === null) return 0
+  const pos = (index + 0.5) / BAR_COUNT
+  const dist = pos - hoverRatio.value
+  const sigma = 0.044
+  return Math.exp(-(dist * dist) / (2 * sigma * sigma))
+}
+
+function barStyle(height: number, index: number): Record<string, string> {
+  const boost = hoverMagnify(index)
+  const scaleY = boost > 0.03 ? (1 + boost * 0.34).toFixed(3) : '1'
+  return {
+    '--bar-h': `${height}%`,
+    '--bar-hover-scale': scaleY,
+    '--bar-boost': boost.toFixed(3),
+    '--bar-delay': `${(index % 5) * 110}ms`,
+  }
+}
 
 function ratioFromPointer(event: PointerEvent): number {
   const el = trackEl.value
@@ -117,7 +142,7 @@ function onKeydown(event: KeyboardEvent): void {
   <div
     ref="trackEl"
     class="suno-waveform-scrubber"
-    :class="{ 'is-playing': props.playing, 'is-disabled': props.disabled, 'is-dragging': dragging }"
+    :class="{ 'is-playing': props.playing, 'is-disabled': props.disabled, 'is-dragging': dragging, 'is-hovering': hoverRatio !== null }"
     role="slider"
     aria-label="拖动播放进度"
     :aria-valuemin="0"
@@ -139,15 +164,22 @@ function onKeydown(event: KeyboardEvent): void {
       :style="{ left: `${Math.min(92, Math.max(8, hoverRatio * 100))}%` }"
     >{{ formatHoverTime(hoverRatio) }}</span>
     <span
+      v-if="props.durationMs > 0"
+      class="suno-waveform-playhead"
+      :style="{ left: `${(displayRatio * 100).toFixed(3)}%` }"
+      aria-hidden="true"
+    ></span>
+    <span
       v-for="(height, index) in bars"
       :key="index"
       class="suno-waveform-bar"
       :class="{
         'is-played': index / BAR_COUNT <= displayRatio,
         'is-head': index === activeBarIndex && props.durationMs > 0,
-        'is-hover-near': hoverRatio !== null && Math.abs(index / BAR_COUNT - hoverRatio) < 0.06,
+        'is-head-trail': props.playing && props.durationMs > 0 && index < activeBarIndex && activeBarIndex - index <= 5,
+        'is-hover-zone': hoverRatio !== null && Math.abs((index + 0.5) / BAR_COUNT - hoverRatio) < 0.075,
       }"
-      :style="{ '--bar-h': `${height}%`, '--bar-delay': `${(index % 7) * 90}ms` }"
+      :style="barStyle(height, index)"
     ></span>
   </div>
 </template>
@@ -157,10 +189,10 @@ function onKeydown(event: KeyboardEvent): void {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2.5px;
-  height: 44px;
+  gap: 2px;
+  height: 50px;
   width: 100%;
-  padding: 6px 2px;
+  padding: 8px 2px;
   cursor: pointer;
   touch-action: none;
   user-select: none;
@@ -172,55 +204,85 @@ function onKeydown(event: KeyboardEvent): void {
 .suno-waveform-scrubber:focus-visible {
   outline: 2px solid #ffb800;
   outline-offset: 4px;
-  border-radius: 10px;
+  border-radius: 12px;
+}
+.suno-waveform-playhead {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(255, 245, 220, 0.96), #ffb800 50%, rgba(255, 46, 147, 0.9));
+  box-shadow: 0 0 12px rgba(255, 184, 0, 0.85), 0 0 22px rgba(255, 107, 43, 0.48);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 3;
 }
 .suno-waveform-bar {
   flex: 1 1 0;
   height: var(--bar-h);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.15);
   transform-origin: center;
-  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms ease, box-shadow 180ms ease;
+  transform: scaleY(var(--bar-hover-scale, 1));
+  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms ease, box-shadow 180ms ease;
 }
 .suno-waveform-bar.is-played {
-  background: linear-gradient(180deg, #ffb800 0%, #ff6b2b 52%, #ff2e93 100%);
-  box-shadow: 0 0 10px rgba(255, 107, 43, 0.36);
+  background: linear-gradient(180deg, #ffd15c 0%, #ff7a2e 50%, #ff2e93 100%);
+  box-shadow: 0 0 8px rgba(255, 107, 43, 0.3);
 }
-.suno-waveform-bar.is-hover-near {
-  transform: scaleY(1.18);
-  background: linear-gradient(180deg, #ffe08a 0%, #ff7a3c 55%, #ff4aa2 100%);
+.suno-waveform-bar.is-hover-zone {
+  background: linear-gradient(180deg, #fff1c2 0%, #ff9b4a 52%, #ff58a8 100%);
+  box-shadow: 0 0 12px rgba(255, 168, 76, 0.48);
 }
 .suno-waveform-scrubber.is-playing .suno-waveform-bar.is-head {
-  transform: scaleY(1.24);
-  background: #fff3d1;
-  box-shadow: 0 0 14px rgba(255, 184, 0, 0.85), 0 0 24px rgba(255, 46, 147, 0.45);
-  animation: suno-head-pulse 1.1s ease-in-out infinite;
+  background: #fff6dc;
+  box-shadow: 0 0 16px rgba(255, 200, 96, 0.9), 0 0 26px rgba(255, 46, 147, 0.45);
+  animation: suno-head-pulse 1.05s ease-in-out infinite;
 }
-.suno-waveform-scrubber.is-playing .suno-waveform-bar.is-played:nth-child(3n) {
-  animation: suno-bar-dance 1.6s ease-in-out var(--bar-delay) infinite;
+.suno-waveform-scrubber.is-playing .suno-waveform-bar.is-head-trail {
+  animation: suno-trail-breathe 1.2s ease-in-out var(--bar-delay) infinite;
+}
+:global(:root[data-motion-paused='true']) .suno-waveform-bar {
+  animation-play-state: paused !important;
 }
 .suno-waveform-tooltip {
   position: absolute;
-  top: -24px;
+  top: -30px;
   transform: translateX(-50%);
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  color: #0b0b0e;
-  background: linear-gradient(90deg, #ffb800, #ff6b2b);
-  box-shadow: 0 4px 14px rgba(255, 107, 43, 0.45);
+  letter-spacing: 0.02em;
+  color: #fff4df;
+  background: rgba(20, 18, 28, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  backdrop-filter: blur(16px) saturate(210%);
+  -webkit-backdrop-filter: blur(16px) saturate(210%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.48),
+    inset 0 -1px 1px rgba(255, 160, 76, 0.34),
+    0 8px 20px rgba(0, 0, 0, 0.48);
   pointer-events: none;
   white-space: nowrap;
+  z-index: 4;
+  transition: opacity 140ms ease, transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+@starting-style {
+  .suno-waveform-tooltip {
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px) scale(0.94);
+  }
 }
 @keyframes suno-head-pulse {
-  0%, 100% { transform: scaleY(1.12); opacity: 0.92; }
-  50% { transform: scaleY(1.3); opacity: 1; }
+  0%, 100% { opacity: 0.9; filter: brightness(1); }
+  50% { opacity: 1; filter: brightness(1.22); }
 }
-@keyframes suno-bar-dance {
-  0%, 100% { transform: scaleY(1); }
-  50% { transform: scaleY(0.84); }
+@keyframes suno-trail-breathe {
+  0%, 100% { filter: brightness(1); }
+  50% { filter: brightness(1.28); }
 }
 @media (prefers-reduced-motion: reduce) {
   .suno-waveform-bar { animation: none !important; transition: none !important; }
