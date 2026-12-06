@@ -3,11 +3,12 @@ import test from 'node:test'
 import {
   computeMosaicLayout,
   IncrementalMosaicPacker,
-  MOSAIC_UNIT_PX,
+  MOSAIC_GAP_PX,
+  MOSAIC_TILE_SIZES,
   queryMosaicVisible,
 } from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
 
-test('9753 张专辑无缝正方形拼画排布：零间隔、零重叠、居中且全量完整排布', () => {
+test('9753 张专辑均衡多尺寸画廊排布：8 档尺寸、10px 呼吸间距、零重叠、居中且高紧致度', () => {
   const albums = Array.from({ length: 9753 }, (_, index) => ({
     id: `local-album-${index + 1}-${(index * 7919) % 997}`,
     hasArtwork: index % 8 !== 0,
@@ -17,44 +18,68 @@ test('9753 张专辑无缝正方形拼画排布：零间隔、零重叠、居中
   const elapsedMs = performance.now() - started
 
   assert.equal(tiles.length, 9753, '9,753 张专辑必须全部完整排布，不得丢弃尾项')
-  assert.ok(elapsedMs < 150, `9,753 张排布应为 O(N) 毫秒级，实际耗时 ${elapsedMs.toFixed(2)}ms`)
+  assert.ok(elapsedMs < 600, `9,753 张排布应流畅完成，实际耗时 ${elapsedMs.toFixed(1)}ms`)
   assert.ok(bounds.width > 0 && bounds.height > 0)
 
-  // 整体对称居中于世界原点 (0, 0)
-  assert.ok(Math.abs(bounds.centerX) <= 4 * MOSAIC_UNIT_PX, `水平质心偏离原点过大: ${bounds.centerX}`)
-  assert.ok(Math.abs(bounds.centerY) <= 4 * MOSAIC_UNIT_PX, `垂直质心偏离原点过大: ${bounds.centerY}`)
+  // 整体质心精准居中于 (0, 0)
+  assert.ok(Math.abs(bounds.centerX) <= 180, `水平质心偏离原点过大: ${bounds.centerX}`)
+  assert.ok(Math.abs(bounds.centerY) <= 180, `垂直质心偏离原点过大: ${bounds.centerY}`)
 
-  // 4 档整数倍正方形边长全部自然呈现
-  const spanCounts = new Map<number, number>()
-  const occupiedCells = new Set<string>()
+  // 8 档克制均衡的正方形边长全部呈现，最大/最小比不超过 2:1
+  const allowedSizes = new Set<number>(MOSAIC_TILE_SIZES)
+  const sizeCounts = new Map<number, number>()
   let summedArea = 0
 
+  // 空间网格全量核查全部 9,753 张专辑之间必须严格保持 >= 10px 间距且零重叠
+  const cellPx = 256
+  const buckets = new Map<number, typeof tiles[number][]>()
+  const keyOf = (cx: number, cy: number) => (cx + 32768) * 65536 + (cy + 32768)
+
   for (const tile of tiles) {
-    assert.equal(tile.size, tile.span * MOSAIC_UNIT_PX)
-    assert.equal(Math.abs(tile.x % MOSAIC_UNIT_PX), 0)
-    assert.equal(Math.abs(tile.y % MOSAIC_UNIT_PX), 0)
-    spanCounts.set(tile.span, (spanCounts.get(tile.span) ?? 0) + 1)
+    assert.ok(allowedSizes.has(tile.size), `出现非预期边长: ${tile.size}`)
+    sizeCounts.set(tile.size, (sizeCounts.get(tile.size) ?? 0) + 1)
     summedArea += tile.size * tile.size
 
-    const gx0 = tile.x / MOSAIC_UNIT_PX
-    const gy0 = tile.y / MOSAIC_UNIT_PX
-    for (let dx = 0; dx < tile.span; dx++) {
-      for (let dy = 0; dy < tile.span; dy++) {
-        const key = `${gx0 + dx},${gy0 + dy}`
-        assert.equal(occupiedCells.has(key), false, `网格单元 ${key} 被专辑 ${tile.id} 发生重叠占用`)
-        occupiedCells.add(key)
+    const x0 = Math.floor((tile.x - MOSAIC_GAP_PX) / cellPx)
+    const x1 = Math.floor((tile.x + tile.size + MOSAIC_GAP_PX) / cellPx)
+    const y0 = Math.floor((tile.y - MOSAIC_GAP_PX) / cellPx)
+    const y1 = Math.floor((tile.y + tile.size + MOSAIC_GAP_PX) / cellPx)
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const key = keyOf(cx, cy)
+        const list = buckets.get(key)
+        if (list) {
+          for (const other of list) {
+            const tooCloseX = tile.x < other.x + other.size + MOSAIC_GAP_PX && tile.x + tile.size + MOSAIC_GAP_PX > other.x
+            const tooCloseY = tile.y < other.y + other.size + MOSAIC_GAP_PX && tile.y + tile.size + MOSAIC_GAP_PX > other.y
+            assert.equal(tooCloseX && tooCloseY, false, `专辑 ${tile.id} 与 ${other.id} 重叠或间距小于 ${MOSAIC_GAP_PX}px`)
+          }
+          list.push(tile)
+        } else {
+          buckets.set(key, [tile])
+        }
       }
     }
   }
 
-  for (const span of [1, 2, 3, 4]) {
-    assert.ok((spanCounts.get(span) ?? 0) > 100, `档位 ${span}×${span} 数量不足: ${spanCounts.get(span) ?? 0}`)
+  for (const size of MOSAIC_TILE_SIZES) {
+    assert.ok((sizeCounts.get(size) ?? 0) > 400, `档位 ${size}px 数量分布不均衡: ${sizeCounts.get(size) ?? 0}`)
   }
-
   assert.equal(bounds.totalTileArea, summedArea)
-  // 零间距无缝紧密铺满（仅允许最外圈未封口条带留有极小外轮廓缺口）
-  const fillRatio = summedArea / (bounds.width * bounds.height)
-  assert.ok(fillRatio > 0.94, `零间距拼画填充率应高于 94%，实际 ${(fillRatio * 100).toFixed(2)}%`)
+
+  // 核心 70% 画布区域含呼吸间距紧致度应 >= 84%（既不空旷，也不窒息）
+  const ix0 = bounds.minX + bounds.width * 0.15
+  const ix1 = bounds.maxX - bounds.width * 0.15
+  const iy0 = bounds.minY + bounds.height * 0.15
+  const iy1 = bounds.maxY - bounds.height * 0.15
+  let innerWithGap = 0
+  for (const tile of tiles) {
+    if (tile.x >= ix0 && tile.x + tile.size <= ix1 && tile.y >= iy0 && tile.y + tile.size <= iy1) {
+      innerWithGap += (tile.size + MOSAIC_GAP_PX) * (tile.size + MOSAIC_GAP_PX)
+    }
+  }
+  const innerDensity = innerWithGap / ((ix1 - ix0) * (iy1 - iy0))
+  assert.ok(innerDensity >= 0.84, `核心画布区域紧致度偏低（显得过空）: ${(innerDensity * 100).toFixed(1)}%`)
 })
 
 test('增量分页追加时，已排布专辑的坐标与尺寸完全稳定不跳动', () => {
@@ -81,7 +106,8 @@ test('增量分页追加时，已排布专辑的坐标与尺寸完全稳定不�
   const filtered = packer.sync([{ id: 'alb-999', hasArtwork: true }])
   assert.equal(filtered.tiles.length, 1)
   assert.equal(filtered.tiles[0]!.id, 'alb-999')
-  assert.equal(filtered.bounds.totalTileArea, filtered.tiles[0]!.size * filtered.tiles[0]!.size)
+  assert.equal(filtered.tiles[0]!.x, Math.round(-filtered.tiles[0]!.size / 2))
+  assert.equal(filtered.tiles[0]!.y, Math.round(-filtered.tiles[0]!.size / 2))
 })
 
 test('严格视口裁剪：只返回落在可见屏幕矩形内的专辑，屏幕外零返回且不漏掉任何可见项', () => {

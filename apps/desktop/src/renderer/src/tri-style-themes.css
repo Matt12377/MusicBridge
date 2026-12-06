@@ -953,14 +953,14 @@
   scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 
-/* Apple Music 专属：本地音乐不规则正方形可缩放可拖拽画廊墙满屏舞台 */
-:root[data-ui-style='apple'] .content-scroll:has(.local-album-mosaic-stage) {
+/* Apple Music 专属：本地音乐不规则正方形可缩放可拖拽画廊墙满屏舞台（仅画廊态生效，进专辑详情立即释放滚轮与边距） */
+:root[data-ui-style='apple'] .content-scroll:has(.local-album-browser.is-mosaic-active) {
   overflow: hidden;
   padding-bottom: 0 !important;
   display: flex;
   flex-direction: column;
 }
-:root[data-ui-style='apple'] .local-library-view:has(.local-album-mosaic-stage) {
+:root[data-ui-style='apple'] .local-library-view:has(.local-album-browser.is-mosaic-active) {
   width: 100% !important;
   max-width: none !important;
   flex: 1 1 auto;
@@ -970,14 +970,14 @@
   padding: 0 !important;
   margin: 0;
 }
-:root[data-ui-style='apple'] .local-album-browser:has(.local-album-mosaic-stage),
-:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) {
+:root[data-ui-style='apple'] .local-album-browser.is-mosaic-active,
+:root[data-ui-style='apple'] .local-album-browser.is-mosaic-active > .local-album-gallery {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
-:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) .local-album-quick-filters {
+:root[data-ui-style='apple'] .local-album-browser.is-mosaic-active .local-album-quick-filters {
   flex: 0 0 auto;
   margin: 0;
   padding: 12px 20px 10px;
@@ -985,7 +985,7 @@
   background: rgba(31, 31, 31, 0.94);
   z-index: 6;
 }
-:root[data-ui-style='apple'] .local-album-gallery:has(.local-album-mosaic-stage) .local-album-background-status {
+:root[data-ui-style='apple'] .local-album-browser.is-mosaic-active .local-album-background-status {
   flex: 0 0 auto;
   margin: 0;
   padding: 4px 20px;

@@ -159,7 +159,7 @@ async function restoreGallery(generation: number): Promise<void> {
   await nextTick()
   if (generation !== focusGeneration || props.state.selectedAlbum) return
   const sameScope = origin && origin.query === props.state.query && origin.rootId === props.state.rootId && origin.filter === props.state.filter
-  if (scrollRoot) scrollRoot.scrollTop = sameScope ? origin!.scrollTop : props.state.scrollTop
+  if (scrollRoot) scrollRoot.scrollTop = useAppleMosaic.value ? 0 : (sameScope ? origin!.scrollTop : props.state.scrollTop)
   grid.value?.refresh()
   if (sameScope && detailTrigger?.isConnected) { detailTrigger.focus({ preventScroll: true }); return }
   if (sameScope && grid.value?.focusAlbum(origin!.albumId)) return
@@ -219,7 +219,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
 </script>
 
 <template>
-  <section ref="root" class="local-album-browser" :class="{ view: !props.embedded, 'is-embedded': props.embedded }" :aria-labelledby="props.state.selectedAlbum ? 'local-album-detail-heading' : 'local-album-browser-heading'" :tabindex="props.showControls ? undefined : -1" data-testid="local-album-browser" @keydown.esc="clearSelection()">
+  <section ref="root" class="local-album-browser" :class="{ view: !props.embedded, 'is-embedded': props.embedded, 'is-mosaic-active': useAppleMosaic && !props.state.selectedAlbum }" :aria-labelledby="props.state.selectedAlbum ? 'local-album-detail-heading' : 'local-album-browser-heading'" :tabindex="props.showControls ? undefined : -1" data-testid="local-album-browser" @keydown.esc="clearSelection()">
     <div v-show="!props.state.selectedAlbum" class="local-album-gallery">
       <h2 v-if="!props.showControls" id="local-album-browser-heading" class="visually-hidden">本地音乐</h2>
       <header v-if="props.showControls" class="view-heading"><div :class="{ 'visually-hidden': props.embedded }"><p class="section-kicker">本地数字音乐</p><h2 id="local-album-browser-heading">本地音乐</h2><p class="lede">按专辑浏览已加入的音乐，保留版本与来源。</p></div><div class="button-row"><button type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench({ action: 'overview' })"><i class="bi bi-sliders" aria-hidden="true"></i> 整理工作台</button><button type="button" class="text-button" :disabled="props.state.initialLoading || props.state.refreshing || !props.readAvailable" @click="emit('retry')"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> {{ props.state.refreshing ? '正在刷新…' : '刷新' }}</button></div></header>
