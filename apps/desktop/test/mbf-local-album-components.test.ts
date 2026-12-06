@@ -12,6 +12,7 @@ import * as albumTypes from '../src/renderer/src/composables/application/local-l
 import * as albumFacts from '../src/renderer/src/composables/application/local-library-browser/presentation.js'
 import * as albumUi from '../src/renderer/src/components/library/local-browser/presentation.js'
 import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
+import * as mosaicArtworkStore from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
 import * as appearanceModule from '../src/renderer/src/appearance.js'
 import * as desktopArtworkTrace from '../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
 import * as libraryOperationLog from '../../../packages/bridge-core/src/shared/library-operation-log.js'
@@ -96,6 +97,7 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
       const resolved = path.resolve(path.dirname(file), name)
       if (resolved.endsWith('/components/library/local-browser/presentation.js')) return albumUi
       if (resolved.endsWith('/components/library/local-browser/mosaicLayout.js')) return mosaicLayout
+      if (resolved.endsWith('/components/library/local-browser/mosaicArtworkStore.js')) return mosaicArtworkStore
       if (resolved.endsWith('/renderer/src/appearance.js')) return appearanceModule
       if (resolved.endsWith('/composables/application/local-library-browser/presentation.js')) return albumFacts
       if (resolved.endsWith('/composables/application/local-library-browser/types.js')) return albumTypes

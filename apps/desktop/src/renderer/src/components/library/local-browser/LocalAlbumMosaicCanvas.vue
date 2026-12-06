@@ -5,6 +5,7 @@ import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumA
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
 import { albumArtworkDrop, localAlbumIdentity, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
 import { IncrementalMosaicPacker, MOSAIC_GAP_PX, MOSAIC_TILE_SIZES, queryMosaicVisible, type MosaicLayoutResult, type MosaicTile } from './mosaicLayout.js'
+import { mosaicArtworkStore } from './mosaicArtworkStore.js'
 
 const props = withDefaults(defineProps<{
   albums: readonly LocalAlbumSummary[]
@@ -49,14 +50,15 @@ const emit = defineEmits<{
 const MAX_SCALE = 1.4
 const DEFAULT_SCALE = 0.9
 const DRAG_THRESHOLD = 5
-/** 单次发往 model.ts 的活跃在途加载窗口（严守 128 项上限，完成后自动滑动接力下一批可见封面）。 */
+/** 发往 model.ts 的活跃窗口上限（严守 128 项限制）。 */
 const ACTIVE_FETCH_WINDOW = 120
-/** 全景最小缩放时允许同屏展示的最大封面数（在 32MB / 2048 项压缩缓存预算内全部出图不淘汰）。 */
+/** 每帧最多发起的冷读取数 & 同时保持的在途队列深度：既满载 8 路并发，又彻底消除一帧内同步 120 次 publish 造成的卡顿。 */
+const MAX_DISPATCH_PER_FRAME = 8
+const MAX_IN_FLIGHT_TARGET = 20
+/** 全景最小缩放时允许同屏展示的最大封面数（配合持久化 Blob 缓存可全量秒出不卸载）。 */
 const MAX_VISIBLE_PANORAMIC = 360
-/** 超过该可见数量且单格屏幕上小于 74px 时，自动切换 128px 轻量缩略图以节省显存，普通视图始终直出原网格高清图。 */
-const MINI_THUMB_THRESHOLD_COUNT = 120
-const MINI_THUMB_DIMENSION = 128
-const MINI_THUMB_MAX_ENTRIES = 480
+/** 首次读取偶发失败时的自动退避重试延迟（ms）：3 次自动重试后才需要用户手动重试。 */
+const AUTO_RETRY_DELAYS_MS = [450, 1400, 3200] as const
 
 const stageEl = ref<HTMLElement | null>(null)
 const worldEl = ref<HTMLElement | null>(null)
@@ -72,9 +74,43 @@ const layout = shallowRef<MosaicLayoutResult>({
 })
 const albumById = computed(() => new Map(props.albums.map(album => [album.id, album])))
 
+// 按专辑对象引用缓存 identity 与 traceKey，彻底消除渲染期重复 JSON.stringify 与哈希计算
+const identityMemo = new WeakMap<LocalAlbumSummary, { identity: string; traceKey: string | null }>()
+function albumMeta(album: LocalAlbumSummary): { identity: string; traceKey: string | null } {
+  let cached = identityMemo.get(album)
+  if (!cached) {
+    const identity = JSON.stringify([album.id, album.rootId, album.editionId, album.representativeTrackId, album.revision])
+    cached = { identity, traceKey: desktopArtworkKey(identity) }
+    identityMemo.set(album, cached)
+  }
+  return cached
+}
+
 function artworkCoverage(album: LocalAlbumSummary): NonNullable<LocalAlbumSummary['artworkState']> {
   return album.artworkState ?? (album.artworkAvailable ? 'available' : 'missing')
 }
+
+// 复用已就绪封面对象引用：单个封面加载完成时，其余 300+ 个已就绪子组件 prop 引用严格不变（===），跳过无效重渲染
+const readyArtworkStateByUrl = new Map<string, LocalAlbumArtworkState>()
+const idleArtwork: LocalAlbumArtworkState = Object.freeze({ status: 'idle', dataUrl: null, error: '', canRetry: false })
+const loadingArtwork: LocalAlbumArtworkState = Object.freeze({ status: 'loading', dataUrl: null, error: '', canRetry: false })
+const missingArtwork: LocalAlbumArtworkState = Object.freeze({ status: 'missing', dataUrl: null, error: '', canRetry: false })
+
+function stableReadyArtwork(url: string): LocalAlbumArtworkState {
+  let state = readyArtworkStateByUrl.get(url)
+  if (!state) {
+    state = Object.freeze({ status: 'ready', dataUrl: url, error: '', canRetry: false })
+    readyArtworkStateByUrl.set(url, state)
+  }
+  return state
+}
+
+// 持久化封面缓存订阅（跨页面与重开应用均常驻不卸载）
+const storeRevision = ref(0)
+const storeHydrated = ref(mosaicArtworkStore.isHydrated)
+const unsubscribeStore = mosaicArtworkStore.subscribe(() => {
+  storeRevision.value++
+})
 
 // 相机物理状态（世界原点 (0,0) 通过 CSS left:50%; top:50% 精准锚定在视口正中央）
 let camX = 0
@@ -127,7 +163,6 @@ function effectiveMinScale(): number {
   if (tiles.length <= MAX_VISIBLE_PANORAMIC) {
     return Math.min(0.9, Math.max(0.2, fitAll))
   }
-  // 估算平均单张占用面积（含 10px 呼吸间距及 10% 自然不规则空隙）
   const avgPureArea = Math.max(MOSAIC_TILE_SIZES[0] * MOSAIC_TILE_SIZES[0], bounds.totalTileArea / tiles.length)
   const avgSide = Math.sqrt(avgPureArea) + MOSAIC_GAP_PX * 1.15
   const perim = width + height
@@ -146,7 +181,7 @@ function applyWorldTransform(): void {
   if (zoomPercent.value !== pct) zoomPercent.value = pct
 }
 
-/** 精确边界约束：画幅小于视口时严格锁定正中央；大于视口时留白极小、四边紧贴不露半屏黑空。 */
+/** 精确边界约束：画幅小于视口时严格锁定正中央；大于视口时四边紧贴不露半屏黑空。 */
 function clampTargetToBounds(): void {
   const b = layout.value.bounds
   if (b.width <= 0 || b.height <= 0) {
@@ -351,7 +386,6 @@ function onPointerMove(event: PointerEvent): void {
   velY = velY * 0.55 + instVy * 0.45
 
   applyWorldTransform()
-  // 拖拽过程中持续以 65ms 节流同步视口，新进入屏幕的封面实时流式加载
   syncViewportSnapshot(false)
 }
 
@@ -472,7 +506,7 @@ watch(() => props.scopeKey, () => {
   centerAtScale(DEFAULT_SCALE, true)
 })
 
-// 严格视口裁剪：仅返回真正落在屏幕可见矩形内的专辑，并按距视口中心由近及远排序，实现由中心向外优雅铺开加载
+// 严格视口裁剪：仅返回真正落在屏幕可见矩形内的专辑，并按距视口中心由近及远排序
 const visibleTiles = computed<readonly MosaicTile[]>(() => {
   const snap = viewportSnapshot.value
   const safeScale = Math.max(0.18, snap.scale)
@@ -499,268 +533,393 @@ const isDenseZoom = computed(() => viewportSnapshot.value.scale < 0.52)
 const showStaticCaption = computed(() => viewportSnapshot.value.scale >= 1.15)
 const hoveredAlbum = computed(() => (hoveredAlbumId.value ? albumById.value.get(hoveredAlbumId.value) ?? null : null))
 
-// 全景微缩模式（同屏 > 120 张且单格 < 74px）轻量 128px 缩略图池；普通与放大视角始终直出原生网格高清图，杜绝 128px 发糊
-const miniThumbRevision = ref(0)
-const miniThumbUrls = new Map<string, string>()
-const miniThumbPending = new Set<string>()
-const miniThumbQueue: Array<{ key: string; dataUrl: string }> = []
-let miniThumbRunning = false
-
-function pruneMiniThumbs(keepKeys: ReadonlySet<string>): void {
-  if (miniThumbUrls.size <= MINI_THUMB_MAX_ENTRIES) return
-  for (const [key, url] of miniThumbUrls) {
-    if (miniThumbUrls.size <= MINI_THUMB_MAX_ENTRIES) break
-    if (keepKeys.has(key)) continue
-    miniThumbUrls.delete(key)
-    try { URL.revokeObjectURL(url) } catch { /* ignore */ }
-  }
-}
-
-function pumpMiniThumbs(): void {
-  if (disposed || miniThumbRunning || miniThumbQueue.length === 0) return
-  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined' || typeof URL.createObjectURL !== 'function') {
-    miniThumbQueue.length = 0
-    miniThumbPending.clear()
-    return
-  }
-  const job = miniThumbQueue.shift()!
-  miniThumbRunning = true
-  void (async () => {
-    try {
-      const comma = job.dataUrl.indexOf(',')
-      if (comma < 0) return
-      const binary = atob(job.dataUrl.slice(comma + 1))
-      const bytes = new Uint8Array(binary.length)
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }), {
-        resizeWidth: MINI_THUMB_DIMENSION,
-        resizeHeight: MINI_THUMB_DIMENSION,
-        resizeQuality: 'medium',
-      })
-      try {
-        if (disposed) return
-        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-        const ctx = canvas.getContext('2d')
-        if (!ctx) return
-        ctx.drawImage(bitmap, 0, 0)
-        const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.82 })
-        if (disposed) return
-        const url = URL.createObjectURL(blob)
-        miniThumbUrls.set(job.key, url)
-        miniThumbRevision.value++
-      } finally {
-        bitmap.close()
-      }
-    } catch {
-      // 转换失败时自动回退直接显示原图，不影响展示
-    } finally {
-      miniThumbPending.delete(job.key)
-      miniThumbRunning = false
-      if (!disposed && miniThumbQueue.length > 0) pumpMiniThumbs()
-    }
-  })()
-}
-
-function disposeMiniThumbs(): void {
-  miniThumbQueue.length = 0
-  miniThumbPending.clear()
-  for (const url of miniThumbUrls.values()) {
-    try { URL.revokeObjectURL(url) } catch { /* ignore */ }
-  }
-  miniThumbUrls.clear()
-}
-
-// 封面加载状态与自动请求去重（仅对 visibleTiles，nearby 恒为空 []，支持 > 120 张可见封面的滑动接力加载）
+// 封面加载失败追踪 + 自动退避重试（消除“首次加载不出需要点重试”）
 type DisplayedImageEvent = Readonly<{ identityKey: string | undefined; src: string }>
 const failedImages = ref<Record<string, { identityKey: string; src: string }>>({})
 const imageRetries = ref<Record<string, number>>({})
-const automaticRequests = ref(new Map<string, { identity: string; observed: boolean; failed: boolean }>())
+const autoRetryAttempts = ref<Record<string, number>>({})
+const autoRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const dispatchedThisWindow = new Map<string, number>()
+/** 追踪已发起加载的专辑 ID，即使在 IPC 返回前刚拖出屏幕外也能及时存入持久化缓存不丢失。 */
+const pendingCaptureIds = new Set<string>()
 let observedInvalidationEpoch = 0
-const idleArtwork: LocalAlbumArtworkState = { status: 'idle', dataUrl: null, error: '', canRetry: false }
+let lastEmittedWindowSignature = ''
+let pumpFrameId = 0
 
-function artworkFor(album: LocalAlbumSummary): LocalAlbumArtworkState {
-  return props.artwork[album.id] ?? idleArtwork
-}
-function requestIdentity(album: LocalAlbumSummary): string {
-  return JSON.stringify([album.id, album.rootId, album.editionId, album.representativeTrackId, album.revision])
+function clearAutoRetryTimer(identity: string): void {
+  const timer = autoRetryTimers.get(identity)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    autoRetryTimers.delete(identity)
+  }
 }
 
-/** 滑动接力加载窗口：优先把尚未完成（idle/loading）的中心可见封面放入 120 槽活跃窗；完成后留在 2048 项缓存中，自动接力下一批可见封面。 */
-const artworkWindow = computed<LocalAlbumArtworkWindow>(() => {
-  if (!props.active || !props.readAvailable || !stageReady.value) return { visible: [], nearby: [] }
-  const map = albumById.value
-  const pending: LocalAlbumSummary[] = []
-  const settled: LocalAlbumSummary[] = []
-  for (const tile of visibleTiles.value) {
-    const album = map.get(tile.id)
-    if (!album) continue
-    const status = artworkFor(album).status
-    const needsLoad = (status === 'idle' || status === 'loading') && artworkCoverage(album) !== 'missing'
-    if (needsLoad) {
-      if (pending.length < ACTIVE_FETCH_WINDOW) pending.push(album)
-    } else if (settled.length < ACTIVE_FETCH_WINDOW) {
-      settled.push(album)
+function clearAllAutoRetryTimers(): void {
+  for (const timer of autoRetryTimers.values()) clearTimeout(timer)
+  autoRetryTimers.clear()
+}
+
+function scheduleAutoRetry(album: LocalAlbumSummary, identity: string): void {
+  if (disposed || !props.active || !props.readAvailable) return
+  if (autoRetryTimers.has(identity)) return
+  const attempts = autoRetryAttempts.value[identity] ?? 0
+  if (attempts >= AUTO_RETRY_DELAYS_MS.length) return
+  const delayMs = AUTO_RETRY_DELAYS_MS[attempts]!
+  const timer = setTimeout(() => {
+    autoRetryTimers.delete(identity)
+    if (disposed || !props.active || !props.readAvailable) return
+    if (mosaicArtworkStore.has(identity)) return
+    const latest = albumById.value.get(album.id)
+    if (!latest || albumMeta(latest).identity !== identity) return
+    const currentStatus = props.artwork[latest.id]?.status ?? 'idle'
+    if (currentStatus === 'ready' || currentStatus === 'loading' || currentStatus === 'missing') return
+    autoRetryAttempts.value = { ...autoRetryAttempts.value, [identity]: attempts + 1 }
+    if (failedImages.value[latest.id]) {
+      const failures = { ...failedImages.value }
+      delete failures[latest.id]
+      failedImages.value = failures
     }
-  }
-  const visible = pending.length >= ACTIVE_FETCH_WINDOW
-    ? pending
-    : [...pending, ...settled.slice(0, ACTIVE_FETCH_WINDOW - pending.length)]
-  return { visible, nearby: [] }
-})
-
-function displayedArtworkFor(album: LocalAlbumSummary, tile: MosaicTile): LocalAlbumArtworkState {
-  const original = artworkFor(album)
-  const directUrl = original.grid?.dataUrl ?? original.dataUrl
-  if (original.status !== 'ready' || !directUrl) return original
-
-  const screenPx = tile.size * viewportSnapshot.value.scale
-  const useMini = visibleTiles.value.length > MINI_THUMB_THRESHOLD_COUNT && screenPx < 74
-  if (!useMini) {
-    // 常规与放大视野：始终直接渲染原生清晰网格图，绝不降采样成 128px 发糊
-    return directUrl === original.dataUrl ? original : { ...original, dataUrl: directUrl }
-  }
-
-  void miniThumbRevision.value
-  const thumbKey = `${requestIdentity(album)}:${original.grid?.sha256 ?? original.display?.sha256 ?? ''}`
-  const cached = miniThumbUrls.get(thumbKey)
-  if (cached) {
-    // 刷新 LRU 位置
-    miniThumbUrls.delete(thumbKey)
-    miniThumbUrls.set(thumbKey, cached)
-    return { ...original, dataUrl: cached }
-  }
-  if (!miniThumbPending.has(thumbKey) && directUrl.startsWith('data:image/jpeg;base64,')) {
-    miniThumbPending.add(thumbKey)
-    miniThumbQueue.push({ key: thumbKey, dataUrl: directUrl })
-    pumpMiniThumbs()
-  }
-  // 缩略图生成前先直接显示原图，零白屏闪烁
-  return directUrl === original.dataUrl ? original : { ...original, dataUrl: directUrl }
+    emit('retry-artwork', latest)
+  }, delayMs)
+  autoRetryTimers.set(identity, timer)
 }
 
+/** 响应工作台修改封面事件：同步失效持久化缓存并允许重新读取。 */
 watch(
-  () => visibleTiles.value,
-  tiles => {
-    if (miniThumbUrls.size <= MINI_THUMB_MAX_ENTRIES) return
-    const map = albumById.value
-    const keep = new Set<string>()
-    for (const tile of tiles) {
-      const album = map.get(tile.id)
-      if (!album) continue
-      const art = artworkFor(album)
-      keep.add(`${requestIdentity(album)}:${art.grid?.sha256 ?? art.display?.sha256 ?? ''}`)
+  () => props.artworkInvalidation?.epoch ?? 0,
+  epoch => {
+    const invalidation = props.artworkInvalidation
+    if (!invalidation || epoch === observedInvalidationEpoch) return
+    observedInvalidationEpoch = epoch
+    mosaicArtworkStore.invalidateAlbum(invalidation.albumKey)
+    if (invalidation.albumKey === null) {
+      dispatchedThisWindow.clear()
+      clearAllAutoRetryTimers()
+      autoRetryAttempts.value = {}
+      failedImages.value = {}
+    } else {
+      const album = albumById.value.get(invalidation.albumKey)
+      if (album) {
+        const { identity } = albumMeta(album)
+        dispatchedThisWindow.delete(identity)
+        clearAutoRetryTimer(identity)
+      }
     }
-    pruneMiniThumbs(keep)
+    scheduleArtworkPump()
   },
 )
 
-function hasImageError(album: LocalAlbumSummary, tile: MosaicTile): boolean {
-  const image = artworkFor(album)
-  const displayed = displayedArtworkFor(album, tile)
-  const failed = failedImages.value[album.id]
-  return displayed.status === 'error' || image.status === 'error' ||
-    (!!failed && failed.identityKey === requestIdentity(album) && failed.src === displayed.dataUrl)
-}
-function needsExplicitRetry(album: LocalAlbumSummary): boolean {
-  const request = automaticRequests.value.get(album.id)
-  return props.active && artworkCoverage(album) !== 'missing' && artworkFor(album).status === 'idle' &&
-    request?.identity === requestIdentity(album) && request?.observed === true
-}
-function canRetryArtwork(album: LocalAlbumSummary, tile: MosaicTile): boolean {
-  const image = displayedArtworkFor(album, tile)
-  return props.readAvailable && image.status !== 'loading' && (image.canRetry || needsExplicitRetry(album) || hasImageError(album, tile))
-}
-function currentImageEvent(album: LocalAlbumSummary, tile: MosaicTile, image: DisplayedImageEvent): boolean {
-  return image.identityKey === requestIdentity(album) && image.src === displayedArtworkFor(album, tile).dataUrl
-}
-function onImageError(album: LocalAlbumSummary, tile: MosaicTile, image: DisplayedImageEvent): void {
-  if (!currentImageEvent(album, tile, image)) return
-  failedImages.value = { ...failedImages.value, [album.id]: { identityKey: requestIdentity(album), src: image.src } }
-}
-function onImageLoad(album: LocalAlbumSummary, tile: MosaicTile, image: DisplayedImageEvent): void {
-  if (!currentImageEvent(album, tile, image) || failedImages.value[album.id]?.identityKey !== image.identityKey) return
-  const failures = { ...failedImages.value }
-  delete failures[album.id]
-  failedImages.value = failures
-}
-function retryArtwork(album: LocalAlbumSummary, tile: MosaicTile): void {
-  if (!canRetryArtwork(album, tile)) return
-  imageRetries.value = { ...imageRetries.value, [album.id]: (imageRetries.value[album.id] ?? 0) + 1 }
-  const failures = { ...failedImages.value }
-  delete failures[album.id]
-  failedImages.value = failures
-  const prefix = `${requestIdentity(album)}:`
-  for (const [key, url] of miniThumbUrls) {
-    if (key.startsWith(prefix)) {
-      miniThumbUrls.delete(key)
-      try { URL.revokeObjectURL(url) } catch { /* ignore */ }
+/** 每当 model.ts 有新封面加载成功，立刻转存至持久化 Blob 缓存（常驻内存 + 批量落盘 IndexedDB，永不卸载）。 */
+function ingestReadyArtwork(): boolean {
+  let savedAny = false
+  const artMap = props.artwork
+  const map = albumById.value
+  const tryCapture = (albumId: string): void => {
+    const album = map.get(albumId)
+    if (!album) {
+      pendingCaptureIds.delete(albumId)
+      return
+    }
+    const art = artMap[albumId]
+    if (!art) return
+    if (art.status === 'missing') {
+      pendingCaptureIds.delete(albumId)
+      return
+    }
+    if (art.status !== 'ready') return
+    const src = art.grid?.dataUrl ?? art.dataUrl
+    if (!src) return
+    const { identity } = albumMeta(album)
+    pendingCaptureIds.delete(albumId)
+    if (!mosaicArtworkStore.has(identity)) {
+      mosaicArtworkStore.saveFromDataUrl(identity, album.id, src)
+      clearAutoRetryTimer(identity)
+      dispatchedThisWindow.delete(identity)
+      savedAny = true
     }
   }
-  emit('retry-artwork', album)
+  for (const tile of visibleTiles.value) tryCapture(tile.id)
+  if (pendingCaptureIds.size > 0) {
+    for (const albumId of [...pendingCaptureIds]) tryCapture(albumId)
+  }
+  return savedAny
 }
+
+/** 按帧节拍调度当前可见未缓存封面的加载，避免一帧内同步 120 次 publish 阻塞主线程。 */
+function pumpVisibleArtwork(): void {
+  pumpFrameId = 0
+  if (disposed) return
+
+  if (!props.active || !props.readAvailable) {
+    if (lastEmittedWindowSignature !== '') {
+      lastEmittedWindowSignature = ''
+      emit('artwork-window', { visible: [], nearby: [] })
+    }
+    clearAllAutoRetryTimers()
+    return
+  }
+
+  // 先吸纳刚完成的封面到持久化缓存
+  if (ingestReadyArtwork()) {
+    storeRevision.value++
+  }
+
+  // 等真实舞台尺寸与持久化缓存水合完成后再发新 IPC，防止对已存磁盘的封面重复请求
+  if (!stageReady.value || !storeHydrated.value) return
+
+  const map = albumById.value
+  const artMap = props.artwork
+  const loadingVisible: LocalAlbumSummary[] = []
+  const idleVisible: LocalAlbumSummary[] = []
+  const visibleIdentities = new Set<string>()
+
+  for (const tile of visibleTiles.value) {
+    const album = map.get(tile.id)
+    if (!album) continue
+    const { identity } = albumMeta(album)
+    visibleIdentities.add(identity)
+
+    // 已持久缓存（内存/IndexedDB）的封面：0 IPC、不占活跃加载窗口
+    if (mosaicArtworkStore.has(identity)) {
+      clearAutoRetryTimer(identity)
+      continue
+    }
+
+    const coverage = artworkCoverage(album)
+    if (coverage === 'missing') continue
+
+    const status = artMap[album.id]?.status ?? 'idle'
+    if (status === 'ready') {
+      const src = artMap[album.id]?.grid?.dataUrl ?? artMap[album.id]?.dataUrl
+      if (src) {
+        mosaicArtworkStore.saveFromDataUrl(identity, album.id, src)
+        storeRevision.value++
+      }
+      clearAutoRetryTimer(identity)
+      continue
+    }
+    if (status === 'missing') {
+      clearAutoRetryTimer(identity)
+      continue
+    }
+    if (status === 'error') {
+      dispatchedThisWindow.delete(identity)
+      scheduleAutoRetry(album, identity)
+      continue
+    }
+    if (status === 'loading') {
+      loadingVisible.push(album)
+      continue
+    }
+    // status === 'idle'：哪怕之前在拖拽/滑窗中被 model.ts 取消回退为 idle，也自动重新排队，绝不卡死在“重试封面”
+    idleVisible.push(album)
+  }
+
+  // 清理已经离开屏幕的自动重试与投递记录
+  for (const identity of autoRetryTimers.keys()) {
+    if (!visibleIdentities.has(identity)) clearAutoRetryTimer(identity)
+  }
+  for (const identity of dispatchedThisWindow.keys()) {
+    if (!visibleIdentities.has(identity)) dispatchedThisWindow.delete(identity)
+  }
+
+  // 正在加载中的可见封面始终排在活跃窗口最前，绝不被新进 idle 封面挤掉取消
+  const activeWindowAlbums: LocalAlbumSummary[] = []
+  for (let i = 0; i < loadingVisible.length && activeWindowAlbums.length < ACTIVE_FETCH_WINDOW; i++) {
+    activeWindowAlbums.push(loadingVisible[i]!)
+  }
+  for (let i = 0; i < idleVisible.length && activeWindowAlbums.length < ACTIVE_FETCH_WINDOW; i++) {
+    activeWindowAlbums.push(idleVisible[i]!)
+  }
+
+  const windowSignature = activeWindowAlbums.map(a => albumMeta(a).identity).join('|')
+  if (windowSignature !== lastEmittedWindowSignature) {
+    lastEmittedWindowSignature = windowSignature
+    emit('artwork-window', { visible: activeWindowAlbums, nearby: [] })
+  }
+
+  // 节拍投递：每帧最多派发 8 个新请求、同时维持 ≤ 20 个在途，兼顾 8 路满速并发与 60fps 零卡顿
+  const now = performance.now()
+  const room = Math.max(0, MAX_IN_FLIGHT_TARGET - loadingVisible.length)
+  const dispatchBudget = Math.min(MAX_DISPATCH_PER_FRAME, room)
+  let dispatched = 0
+  for (let i = 0; i < idleVisible.length && dispatched < dispatchBudget; i++) {
+    const album = idleVisible[i]!
+    const { identity } = albumMeta(album)
+    // 防止同帧内或 model.ts 尚未同步快照前对同一专辑重复派发
+    const lastSent = dispatchedThisWindow.get(identity)
+    if (lastSent !== undefined && now - lastSent < 180) continue
+    dispatchedThisWindow.set(identity, now)
+    pendingCaptureIds.add(album.id)
+    emit('ensure-artwork', album)
+    dispatched++
+  }
+
+  // 若屏幕内还有更多待加载封面且仍有在途余量，平滑延至下一动画帧继续投递
+  if (dispatched === dispatchBudget && loadingVisible.length + dispatched < MAX_IN_FLIGHT_TARGET && idleVisible.length > dispatched) {
+    scheduleArtworkPump()
+  }
+}
+
+function scheduleArtworkPump(): void {
+  if (disposed || pumpFrameId) return
+  if (typeof requestAnimationFrame === 'function') {
+    pumpFrameId = requestAnimationFrame(pumpVisibleArtwork)
+  } else {
+    pumpVisibleArtwork()
+  }
+}
+
+// 在渲染前先把刚完成的封面转入 Blob 缓存，首帧即用 ObjectURL 直出，杜绝 dataUrl -> blob 二次解码闪动
+watch(
+  () => props.artwork,
+  () => {
+    if (ingestReadyArtwork()) {
+      storeRevision.value++
+    }
+    scheduleArtworkPump()
+  },
+)
+
+watch(
+  [
+    () => props.active,
+    () => props.readAvailable,
+    stageReady,
+    storeHydrated,
+    visibleTiles,
+    storeRevision,
+  ],
+  () => {
+    scheduleArtworkPump()
+  },
+  { immediate: true },
+)
+
+interface VisibleRenderItem {
+  readonly tile: MosaicTile
+  readonly album: LocalAlbumSummary
+  readonly identity: string
+  readonly traceKey: string | null
+  readonly sourceState: NonNullable<LocalAlbumSummary['artworkState']>
+  readonly artwork: LocalAlbumArtworkState
+  readonly showRetry: boolean
+  readonly canRetry: boolean
+  readonly showMissingAction: boolean
+  readonly missingActionLabel: string
+  readonly subtitle: string
+  readonly titleAttr: string
+  readonly ariaLabel: string
+}
+
+// 单遍预计算全部可见卡片展示数据：消除模板中每格 14 次 Map 查询与重复 JSON.stringify
+const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
+  void storeRevision.value
+  const map = albumById.value
+  const artMap = props.artwork
+  const failures = failedImages.value
+  const retryCounts = autoRetryAttempts.value
+  const dense = isDenseZoom.value
+  const canManage = props.managementAvailable
+  const canRead = props.readAvailable
+  const items: VisibleRenderItem[] = []
+
+  for (const tile of visibleTiles.value) {
+    const album = map.get(tile.id)
+    if (!album) continue
+    const { identity, traceKey } = albumMeta(album)
+    const sourceState = artworkCoverage(album)
+
+    // 优先命中常驻持久化封面缓存（IndexedDB / 内存 ObjectURL，永不卸载）
+    const cachedUrl = mosaicArtworkStore.get(identity)
+    let artwork: LocalAlbumArtworkState
+    if (cachedUrl) {
+      artwork = stableReadyArtwork(cachedUrl)
+    } else {
+      const raw = artMap[album.id]
+      if (raw?.status === 'ready') {
+        const directUrl = raw.grid?.dataUrl ?? raw.dataUrl
+        artwork = directUrl ? stableReadyArtwork(directUrl) : missingArtwork
+      } else if (raw?.status === 'error') {
+        const attempts = retryCounts[identity] ?? 0
+        // 仍在自动重试轮次内时平滑显示为加载态，避免误弹“重试封面”
+        artwork = attempts < AUTO_RETRY_DELAYS_MS.length ? loadingArtwork : raw
+      } else if (raw) {
+        artwork = raw
+      } else {
+        artwork = sourceState === 'missing' ? missingArtwork : idleArtwork
+      }
+    }
+
+    const failed = failures[album.id]
+    const decodeFailed = !!failed && failed.identityKey === identity && failed.src === artwork.dataUrl
+    const exhaustedError = !cachedUrl && (artwork.status === 'error' || decodeFailed)
+    const showRetry = !dense && exhaustedError
+    const canRetry = canRead && artwork.status !== 'loading' && (artwork.canRetry || exhaustedError)
+    const showMissingAction =
+      !dense &&
+      !showRetry &&
+      !cachedUrl &&
+      canManage &&
+      (sourceState === 'missing' || sourceState === 'unknown' || artwork.status === 'missing')
+
+    const subtitle = album.artists.join('、') || localAlbumIdentity(album)
+    items.push({
+      tile,
+      album,
+      identity,
+      traceKey,
+      sourceState,
+      artwork,
+      showRetry,
+      canRetry,
+      showMissingAction,
+      missingActionLabel: sourceState === 'unknown' ? '查找封面' : '补封面',
+      subtitle,
+      titleAttr: `${album.title} · ${subtitle}`,
+      ariaLabel: `查看 ${album.title}，${localAlbumIdentity(album)}`,
+    })
+  }
+  return items
+})
+
+function onImageError(item: VisibleRenderItem, image: DisplayedImageEvent): void {
+  if (image.identityKey !== item.identity || image.src !== item.artwork.dataUrl) return
+  // 若来自持久化缓存的 Blob 意外损坏，自动失效并静默重拉，无需用户干预
+  if (mosaicArtworkStore.has(item.identity)) {
+    mosaicArtworkStore.invalidateIdentity(item.identity, item.album.id)
+    storeRevision.value++
+    scheduleArtworkPump()
+    return
+  }
+  failedImages.value = { ...failedImages.value, [item.album.id]: { identityKey: item.identity, src: image.src } }
+  scheduleAutoRetry(item.album, item.identity)
+}
+
+function onImageLoad(item: VisibleRenderItem, image: DisplayedImageEvent): void {
+  if (image.identityKey !== item.identity || image.src !== item.artwork.dataUrl) return
+  if (failedImages.value[item.album.id]?.identityKey !== image.identityKey) return
+  const failures = { ...failedImages.value }
+  delete failures[item.album.id]
+  failedImages.value = failures
+}
+
+function retryArtwork(item: VisibleRenderItem): void {
+  if (!item.canRetry) return
+  clearAutoRetryTimer(item.identity)
+  mosaicArtworkStore.invalidateIdentity(item.identity, item.album.id)
+  dispatchedThisWindow.delete(item.identity)
+  imageRetries.value = { ...imageRetries.value, [item.album.id]: (imageRetries.value[item.album.id] ?? 0) + 1 }
+  const failures = { ...failedImages.value }
+  delete failures[item.album.id]
+  failedImages.value = failures
+  emit('retry-artwork', item.album)
+}
+
 function requestWorkbench(request: LocalAlbumWorkbenchRequest): void {
   if (!props.managementAvailable || (!props.showManagementActions && request.action !== 'artwork')) return
   emit('workbench', request)
 }
-
-// 实时仅加载当前屏幕可见专辑（支持拖动时即时出图 + 全景 >120 张滑动接力，屏幕外零请求）
-watch(
-  () => [
-    props.active,
-    props.readAvailable,
-    stageReady.value,
-    props.artworkInvalidation?.epoch ?? 0,
-    ...visibleTiles.value.map(tile => tile.id),
-    ...artworkWindow.value.visible.map(item => `${requestIdentity(item)}:${props.artwork[item.id]?.status ?? 'idle'}`),
-  ],
-  () => {
-    if (!props.active || !props.readAvailable) {
-      if (automaticRequests.value.size > 0) automaticRequests.value = new Map()
-      emit('artwork-window', { visible: [], nearby: [] })
-      return
-    }
-    if (!stageReady.value) return
-    const allVisibleIds = new Set(visibleTiles.value.map(tile => tile.id))
-    const win = artworkWindow.value
-    const next = new Map(automaticRequests.value)
-    const pending: LocalAlbumSummary[] = []
-    let changed = false
-    // 仅清理已经真正离开屏幕的专辑记录；仍在屏幕内已加载完的继续保留防淘汰循环
-    for (const id of next.keys()) {
-      if (!allVisibleIds.has(id)) {
-        next.delete(id)
-        changed = true
-      }
-    }
-    const invalidation = props.artworkInvalidation
-    if (invalidation && invalidation.epoch !== observedInvalidationEpoch) {
-      observedInvalidationEpoch = invalidation.epoch
-      if (invalidation.albumKey === null) { changed ||= next.size > 0; next.clear() }
-      else changed = next.delete(invalidation.albumKey) || changed
-    }
-    for (const item of win.visible) {
-      const identity = requestIdentity(item)
-      const previous = next.get(item.id)
-      const status = artworkFor(item).status
-      const observed = status !== 'idle'
-      if (previous && previous.identity === identity) {
-        const failed = status === 'error' ? true : status === 'ready' || status === 'missing' ? false : previous.failed
-        if (failed !== previous.failed || (observed && !previous.observed)) {
-          next.set(item.id, { identity, observed: previous.observed || observed, failed })
-          changed = true
-        }
-        continue
-      }
-      next.set(item.id, { identity, observed, failed: status === 'error' })
-      changed = true
-      if (status === 'idle' && artworkCoverage(item) !== 'missing') pending.push(item)
-    }
-    if (changed) automaticRequests.value = next
-    emit('artwork-window', win)
-    for (const item of pending) emit('ensure-artwork', item)
-  },
-  { immediate: true },
-)
 
 function attachStage(el: HTMLElement | null): void {
   resizeObserver?.disconnect()
@@ -812,14 +971,25 @@ watch(worldEl, el => {
 
 onMounted(() => {
   attachStage(stageEl.value)
+  if (!storeHydrated.value) {
+    void mosaicArtworkStore.hydrateAll().finally(() => {
+      if (disposed) return
+      storeHydrated.value = true
+      storeRevision.value++
+      scheduleArtworkPump()
+    })
+  }
 })
 
 onUnmounted(() => {
   disposed = true
+  unsubscribeStore()
+  clearAllAutoRetryTimers()
   if (animFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(animFrame)
+  if (pumpFrameId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pumpFrameId)
   if (snapshotTimer !== undefined) clearTimeout(snapshotTimer)
   resizeObserver?.disconnect()
-  disposeMiniThumbs()
+  // 注意：绝不清空 mosaicArtworkStore，确保切页返回与下次打开秒载全部已存封面、永不卸载
   emit('artwork-window', { visible: [], nearby: [] })
 })
 
@@ -841,6 +1011,7 @@ function refresh(): void {
   camY = targetY
   applyWorldTransform()
   syncViewportSnapshot(true)
+  scheduleArtworkPump()
 }
 
 defineExpose({ focusAlbum, refresh })
@@ -879,59 +1050,57 @@ defineExpose({ focusAlbum, refresh })
   >
     <div ref="worldEl" class="mosaic-world">
       <div
-        v-for="tile in visibleTiles"
-        :key="tile.id"
+        v-for="item in visibleRenderItems"
+        :key="item.tile.id"
         class="mosaic-tile"
-        :class="`is-tier-${tile.tier}`"
-        :style="{ left: `${tile.x}px`, top: `${tile.y}px`, width: `${tile.size}px`, height: `${tile.size}px` }"
-        @pointerenter="!isDragging && (hoveredAlbumId = tile.id)"
-        @pointerleave="hoveredAlbumId === tile.id && (hoveredAlbumId = null)"
+        :class="`is-tier-${item.tile.tier}`"
+        :style="{ left: `${item.tile.x}px`, top: `${item.tile.y}px`, width: `${item.tile.size}px`, height: `${item.tile.size}px` }"
+        @pointerenter="!isDragging && (hoveredAlbumId = item.tile.id)"
+        @pointerleave="hoveredAlbumId === item.tile.id && (hoveredAlbumId = null)"
       >
-        <template v-if="albumById.get(tile.id)">
-          <button
-            type="button"
-            class="mosaic-tile-button"
-            :data-local-album-id="tile.id"
-            :title="`${albumById.get(tile.id)!.title} · ${albumById.get(tile.id)!.artists.join('、') || localAlbumIdentity(albumById.get(tile.id)!)}`"
-            :aria-label="`查看 ${albumById.get(tile.id)!.title}，${localAlbumIdentity(albumById.get(tile.id)!)}`"
-            @dragover.prevent
-            @drop.stop.prevent="props.managementAvailable && requestWorkbench({ ...localAlbumWorkbenchRequest(albumById.get(tile.id)!, 'artwork'), artworkDrop: albumArtworkDrop($event) })"
-            @click="onTileClick(albumById.get(tile.id)!, $event)"
-          >
-            <LocalAlbumArtwork
-              :key="`${tile.id}:${imageRetries[tile.id] ?? 0}`"
-              class="mosaic-tile-art"
-              :artwork="displayedArtworkFor(albumById.get(tile.id)!, tile)"
-              :identity-key="requestIdentity(albumById.get(tile.id)!)"
-              :trace-key="desktopArtworkKey(requestIdentity(albumById.get(tile.id)!))"
-              :source-state="artworkCoverage(albumById.get(tile.id)!)"
-              :alt="`${albumById.get(tile.id)!.title} 封面`"
-              eager
-              @image-error="onImageError(albumById.get(tile.id)!, tile, $event)"
-              @image-load="onImageLoad(albumById.get(tile.id)!, tile, $event)"
-            />
-            <span v-if="!isDenseZoom" class="mosaic-tile-caption">
-              <strong :title="albumById.get(tile.id)!.title">{{ albumById.get(tile.id)!.title }}</strong>
-              <small>{{ albumById.get(tile.id)!.artists.join('、') || localAlbumIdentity(albumById.get(tile.id)!) }}</small>
-            </span>
-          </button>
-          <button
-            v-if="!isDenseZoom && (hasImageError(albumById.get(tile.id)!, tile) || needsExplicitRetry(albumById.get(tile.id)!))"
-            type="button"
-            class="secondary-button local-album-cover-action mosaic-cover-action"
-            :disabled="!canRetryArtwork(albumById.get(tile.id)!, tile)"
-            :aria-label="`重试读取 ${albumById.get(tile.id)!.title} 的封面`"
-            @click.stop="retryArtwork(albumById.get(tile.id)!, tile)"
-          >重试封面</button>
-          <button
-            v-else-if="!isDenseZoom && props.managementAvailable && (artworkCoverage(albumById.get(tile.id)!) === 'missing' || artworkCoverage(albumById.get(tile.id)!) === 'unknown' || artworkFor(albumById.get(tile.id)!).status === 'missing')"
-            type="button"
-            class="secondary-button local-album-cover-action mosaic-cover-action"
-            :disabled="!props.managementAvailable"
-            :aria-label="`为 ${albumById.get(tile.id)!.title} ${artworkCoverage(albumById.get(tile.id)!) === 'unknown' ? '查找' : '补'}封面`"
-            @click.stop="requestWorkbench(localAlbumWorkbenchRequest(albumById.get(tile.id)!, 'artwork'))"
-          >{{ artworkCoverage(albumById.get(tile.id)!) === 'unknown' ? '查找封面' : '补封面' }}</button>
-        </template>
+        <button
+          type="button"
+          class="mosaic-tile-button"
+          :data-local-album-id="item.tile.id"
+          :title="item.titleAttr"
+          :aria-label="item.ariaLabel"
+          @dragover.prevent
+          @drop.stop.prevent="props.managementAvailable && requestWorkbench({ ...localAlbumWorkbenchRequest(item.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })"
+          @click="onTileClick(item.album, $event)"
+        >
+          <LocalAlbumArtwork
+            :key="`${item.tile.id}:${imageRetries[item.tile.id] ?? 0}`"
+            class="mosaic-tile-art"
+            :artwork="item.artwork"
+            :identity-key="item.identity"
+            :trace-key="item.traceKey"
+            :source-state="item.sourceState"
+            :alt="`${item.album.title} 封面`"
+            eager
+            @image-error="onImageError(item, $event)"
+            @image-load="onImageLoad(item, $event)"
+          />
+          <span v-if="!isDenseZoom" class="mosaic-tile-caption">
+            <strong :title="item.album.title">{{ item.album.title }}</strong>
+            <small>{{ item.subtitle }}</small>
+          </span>
+        </button>
+        <button
+          v-if="item.showRetry"
+          type="button"
+          class="secondary-button local-album-cover-action mosaic-cover-action"
+          :disabled="!item.canRetry"
+          :aria-label="`重试读取 ${item.album.title} 的封面`"
+          @click.stop="retryArtwork(item)"
+        >重试封面</button>
+        <button
+          v-else-if="item.showMissingAction"
+          type="button"
+          class="secondary-button local-album-cover-action mosaic-cover-action"
+          :disabled="!props.managementAvailable"
+          :aria-label="`为 ${item.album.title} ${item.missingActionLabel}`"
+          @click.stop="requestWorkbench(localAlbumWorkbenchRequest(item.album, 'artwork'))"
+        >{{ item.missingActionLabel }}</button>
       </div>
     </div>
 
@@ -943,7 +1112,7 @@ defineExpose({ focusAlbum, refresh })
 
     <!-- 右上角极简 Apple Dark 画布控制胶囊 -->
     <div class="mosaic-hud" role="toolbar" aria-label="画廊画布控制">
-      <span class="mosaic-hud-count" :title="`当前视口实时加载 ${visibleTiles.length} 张 / 共 ${Math.max(props.albums.length, props.total)} 张专辑`">{{ visibleTiles.length }} / {{ Math.max(props.albums.length, props.total) }}</span>
+      <span class="mosaic-hud-count" :title="`当前视口 ${visibleRenderItems.length} 张 · 已本地缓存 ${mosaicArtworkStore.size} 张 / 共 ${Math.max(props.albums.length, props.total)} 张专辑`">{{ visibleRenderItems.length }} / {{ Math.max(props.albums.length, props.total) }}</span>
       <span class="mosaic-hud-sep" aria-hidden="true"></span>
       <button type="button" class="mosaic-hud-btn" aria-label="缩小封面" title="缩小封面 (-)" @click="stepZoom(1 / 1.24)">−</button>
       <button type="button" class="mosaic-hud-zoom" aria-label="复位居中" title="复位居中 (0)" @click="resetCamera">{{ zoomPercent }}%</button>

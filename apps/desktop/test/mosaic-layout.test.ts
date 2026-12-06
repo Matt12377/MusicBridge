@@ -7,6 +7,7 @@ import {
   MOSAIC_TILE_SIZES,
   queryMosaicVisible,
 } from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
+import { MosaicArtworkStore } from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
 
 test('9753 张专辑均衡多尺寸画廊排布：8 档尺寸、10px 呼吸间距、零重叠、居中且高紧致度', () => {
   const albums = Array.from({ length: 9753 }, (_, index) => ({
@@ -127,4 +128,33 @@ test('严格视口裁剪：只返回落在可见屏幕矩形内的专辑，屏�
       tile.y + tile.size > rect.minY
     assert.equal(visibleIds.has(tile.id), intersects, `专辑 ${tile.id} 可见性判定不准确`)
   }
+})
+
+test('画廊持久化封面缓存：存后常驻不卸载、按专辑或全量精准失效、无 IndexedDB 时安全水合', async () => {
+  const store = new MosaicArtworkStore()
+  const hydratedCount = await store.hydrateAll()
+  assert.equal(store.isHydrated, true)
+  assert.equal(hydratedCount, 0)
+
+  const sampleJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=='
+  const url1 = store.saveFromDataUrl('["alb-1","r1","e1","t1","rev1"]', 'alb-1', sampleJpeg)
+  const url2 = store.saveFromDataUrl('["alb-2","r1","e2","t2","rev1"]', 'alb-2', sampleJpeg)
+  assert.ok(url1.length > 0 && url2.length > 0)
+  assert.equal(store.size, 2)
+  // 同一 identity 重复写入必须复用原 URL 引用
+  assert.equal(store.saveFromDataUrl('["alb-1","r1","e1","t1","rev1"]', 'alb-1', sampleJpeg), url1)
+
+  // 单专辑失效仅清理目标专辑，不影响其余已存封面
+  let notified = 0
+  const unsub = store.subscribe(() => { notified++ })
+  store.invalidateAlbum('alb-1')
+  assert.equal(store.has('["alb-1","r1","e1","t1","rev1"]'), false)
+  assert.equal(store.has('["alb-2","r1","e2","t2","rev1"]'), true)
+  assert.equal(notified, 1)
+
+  // 全量失效清空所有条目
+  store.invalidateAlbum(null)
+  assert.equal(store.size, 0)
+  assert.equal(notified, 2)
+  unsub()
 })
