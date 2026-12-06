@@ -168,6 +168,8 @@ export function usePageJourney(options: PageJourneyOptions) {
     }
     if (view === 'local-library') sidebar.setActiveSource({ type: 'local-library' })
     if (view === 'coverdrop') sidebar.setActiveSource({ type: 'coverdrop' })
+    if (view === 'mousa-hearts') sidebar.setActiveSource({ type: 'mousa-hearts' })
+    if (view === 'mousa-daily35') sidebar.setActiveSource({ type: 'mousa-daily35' })
     if (canReadData() && view === 'liked' && !library.hasLikedItems()) {
       void library.loadLiked()
     }
@@ -190,6 +192,10 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'recording'
       case 'personal-playlists':
         return 'personal-playlists'
+      case 'mousa-hearts':
+        return 'mousa-hearts'
+      case 'mousa-daily35':
+        return 'mousa-daily35'
       case 'liked':
         return 'liked'
       case 'playlists':

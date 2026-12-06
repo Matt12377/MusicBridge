@@ -2215,6 +2215,41 @@ function registerIpcHandlers(
       })
     }),
   )
+  registerPerformanceHandler('mousaDaily35:hearts-list', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as Record<string, unknown>
+      return supervisor.request('mousaDaily35.heartsList', {
+        ...(typeof p.offset === 'number' ? { offset: p.offset } : {}),
+        ...(typeof p.limit === 'number' ? { limit: p.limit } : {}),
+        ...(typeof p.source === 'string' ? { source: p.source as import('@music-bridge/contracts').MousaHeartSourceKind | 'all' } : {}),
+        ...(typeof p.query === 'string' ? { query: p.query } : {}),
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:hearts-toggle', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('mousaDaily35.heartsToggle', payload as import('@music-bridge/contracts').MousaHeartToggleRequest)),
+  )
+  registerPerformanceHandler('mousaDaily35:hearts-sync', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { force?: boolean }
+      return supervisor.request('mousaDaily35.heartsSync', { ...(typeof p.force === 'boolean' ? { force: p.force } : {}) })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:get-issue', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { timeZone?: string; targetClient?: 'desktop' | 'mobile' | 'roon' }
+      return supervisor.request('mousaDaily35.getIssue', {
+        ...(typeof p.timeZone === 'string' ? { timeZone: p.timeZone } : {}),
+        targetClient: p.targetClient ?? 'desktop',
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:submit-feedback', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('mousaDaily35.submitFeedback', payload as import('@music-bridge/contracts').MousaDaily35CommandPayloads['mousaDaily35.submitFeedback'])),
+  )
+  registerPerformanceHandler('mousaDaily35:profile-summary', (event) =>
+    invokeCore(event, () => supervisor.request('mousaDaily35.getProfileSummary', {})),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )
@@ -3193,6 +3228,13 @@ async function bootstrap(): Promise<void> {
         }
         return { ok: false, message: '当前 Roon 区域暂不支持直接投送此曲目。' }
       },
+    },
+    daily35Port: {
+      listHearts: (request) => supervisor.request('mousaDaily35.heartsList', request),
+      toggleHeart: (request) => supervisor.request('mousaDaily35.heartsToggle', request),
+      getIssue: (request) => supervisor.request('mousaDaily35.getIssue', request),
+      submitFeedback: (request) => supervisor.request('mousaDaily35.submitFeedback', request),
+      getProfileSummary: () => supervisor.request('mousaDaily35.getProfileSummary', {}),
     },
     requestContentRpc: (request, signal, recheck) => supervisor.requestMobileContentMain(request, signal, recheck),
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',

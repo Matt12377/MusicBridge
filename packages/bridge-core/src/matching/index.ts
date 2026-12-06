@@ -22,6 +22,10 @@ const VERSION_MARKERS = [
   'demo',
   'acoustic',
   'karaoke',
+  'cantonese',
+  'mandarin',
+  'english',
+  'japanese',
   '纯音乐',
   '伴奏',
   '现场',
@@ -29,6 +33,12 @@ const VERSION_MARKERS = [
   '翻唱',
   '演奏',
   '演示',
+  '粤语',
+  '国语',
+  '英语',
+  '日语',
+  '台语',
+  '闽南语',
 ] as const;
 
 const MAX_CACHE_ENTRIES = 512;

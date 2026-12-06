@@ -1,4 +1,5 @@
 import { isLocalArtistCommand, isLocalArtistCommandPayload, isLocalArtistCommandResult } from './artist-catalog-api.js';
+import { isMousaDaily35Command, isMousaDaily35CommandPayload, isMousaDaily35CommandResult } from './mousa-daily35.js';
 import { isPreviewReferenceArchiveCatalogRequest, isImportReferenceArchiveCatalogRequest } from './reference-catalog.js';
 import { isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalArtworkCommandPayload, isLocalArtworkCommandResult } from './local-artwork.js';
 import { isLocalLegacyLinksCommand, isLocalLegacyLinksCommandPayload, isLocalLegacyLinksCommandResult, localLegacyRecord, localLegacyLinksDataSnapshot } from './local-legacy-links.js';
@@ -1061,6 +1062,7 @@ function isPlaylistDetail(value: unknown): value is PlaylistDetail {
 }
 
 function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
+  if (isMousaDaily35Command(command)) return isMousaDaily35CommandPayload(command, payload);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandPayload(command, payload);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandPayload(command, payload);
   if (isLocalArtworkCommand(command)) return isLocalArtworkCommandPayload(command,payload);
@@ -1715,6 +1717,7 @@ function isCommandResult(
   value: unknown,
   allowInternalResult = false,
 ): boolean {
+  if (isMousaDaily35Command(command)) return isMousaDaily35CommandResult(command, value);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandResult(command, value);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandResult(command, value);
   if (isLocalArtworkCommand(command)) return (allowInternalResult || !isLocalArtworkInternalCommand(command)) && isLocalArtworkCommandResult(command,value);

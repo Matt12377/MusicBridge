@@ -122,8 +122,9 @@ export type IpcResponse<TResult = unknown> =
 export type IpcEnvelope<T = unknown> = IpcRequest<T> | IpcResponse<T>;
 
 import type { LocalArtistCommandPayloads, LocalArtistCommandResults, NeteaseArtistProfile } from './artist-catalog-api.js';
+import type { MousaDaily35CommandPayloads, MousaDaily35CommandResults } from './mousa-daily35.js';
 
-export interface IpcCommandPayloads extends LocalArtistCommandPayloads, LocalRelocationPlanCommandPayloads, LocalSourceWritesCommandPayloads, LocalLegacyLinksCommandPayloads, LocalOrganizerCommandPayloads, LocalArtworkCommandPayloads, LocalCatalogCommandPayloads, LocalLibraryReadCommandPayloads, LocalScanCommandPayloads, LocalRelocationCommandPayloads {
+export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, LocalArtistCommandPayloads, LocalRelocationPlanCommandPayloads, LocalSourceWritesCommandPayloads, LocalLegacyLinksCommandPayloads, LocalOrganizerCommandPayloads, LocalArtworkCommandPayloads, LocalCatalogCommandPayloads, LocalLibraryReadCommandPayloads, LocalScanCommandPayloads, LocalRelocationCommandPayloads {
   'localCatalog.prepare': LocalPlayRequest;
   'localCatalog.playReceipt': LocalPlayRequest;
   'playback.localTarget': Record<string, never>;
@@ -422,7 +423,7 @@ export interface IpcCommandPayloads extends LocalArtistCommandPayloads, LocalRel
   'playback.insertNext': { items: readonly PlaybackQueueRequestItem[] };
 }
 
-export interface IpcCommandResults extends LocalArtistCommandResults, LocalRelocationPlanCommandResults, LocalSourceWritesCommandResults, LocalLegacyLinksCommandResults, LocalOrganizerCommandResults, LocalArtworkCommandResults, LocalCatalogCommandResults, LocalLibraryReadCommandResults, LocalScanCommandResults, LocalRelocationCommandResults {
+export interface IpcCommandResults extends MousaDaily35CommandResults, LocalArtistCommandResults, LocalRelocationPlanCommandResults, LocalSourceWritesCommandResults, LocalLegacyLinksCommandResults, LocalOrganizerCommandResults, LocalArtworkCommandResults, LocalCatalogCommandResults, LocalLibraryReadCommandResults, LocalScanCommandResults, LocalRelocationCommandResults {
   'localCatalog.prepare': LocalSourceUnsupported | LocalPlayAccepted;
   'localCatalog.playReceipt': import('./local-play-request.js').LocalPlayReceipt;
   'playback.localTarget': import('./local-play-request.js').LocalPlayTarget | null;

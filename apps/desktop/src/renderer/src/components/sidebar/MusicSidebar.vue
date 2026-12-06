@@ -322,6 +322,32 @@ onMounted(restoreSourceScroll)
         </div>
         <SidebarNavRow source="recording" label="录音" icon="record" :expanded="expanded" :selected="isSourceSelected('recording')" @select="selectSource({ type: 'recording' })" />
       </div>
+      <div class="sidebar-mousa-entries" role="group" aria-label="Mousa 个人推荐">
+        <button
+          type="button"
+          class="sidebar-nav-row sidebar-mousa-entry"
+          :class="{ selected: isSourceSelected('mousa-hearts') }"
+          data-sidebar-source="mousa-hearts"
+          aria-label="红心歌单"
+          :aria-current="isSourceSelected('mousa-hearts') ? 'page' : undefined"
+          :title="expanded ? undefined : '红心歌单'"
+          @click="selectSource({ type: 'mousa-hearts' })"
+        >
+          <SidebarIcon name="heart" /><span v-if="expanded" class="sidebar-row-label">红心歌单</span>
+        </button>
+        <button
+          type="button"
+          class="sidebar-nav-row sidebar-mousa-entry"
+          :class="{ selected: isSourceSelected('mousa-daily35') }"
+          data-sidebar-source="mousa-daily35"
+          aria-label="每日 35 首"
+          :aria-current="isSourceSelected('mousa-daily35') ? 'page' : undefined"
+          :title="expanded ? undefined : '每日 35 首'"
+          @click="selectSource({ type: 'mousa-daily35' })"
+        >
+          <SidebarIcon name="sparkles" /><span v-if="expanded" class="sidebar-row-label">每日 35 首</span>
+        </button>
+      </div>
       <SidebarPlaylistList :playlists="playlists" :expanded="expanded" :active-playlist-id="activeSource.type === 'playlist' ? activeSource.playlistId : undefined" :state="playlistState" @select="selectSource({ type: 'playlist', playlistId: $event })" @retry="emit('retry-playlists')" />
     </nav>
     <SidebarSettingsFooter :expanded="expanded" :active="settingsActive" @open="emit('settings')" />
@@ -331,4 +357,5 @@ onMounted(restoreSourceScroll)
 <style scoped>
 .collection-chevron { margin-left: auto; }
 .sidebar-collection-child { width: calc(100% - 14px); margin-left: 14px; padding-left: 17px; min-height: 34px; font-size: 12px; }
+.sidebar-mousa-entries { display: flex; flex-direction: column; gap: 2px; margin: 6px 0 2px; padding-top: 6px; border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08)); }
 </style>

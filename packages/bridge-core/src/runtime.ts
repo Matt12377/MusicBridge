@@ -29,6 +29,11 @@ import { createRecordingPlanCoordinator, type RecordingPlanCoordinator } from '.
 import { randomUUID } from 'node:crypto';
 import type { RoonDisplayLyricsEvent } from '@music-bridge/contracts';
 import { RoonDisplayLyricsStore } from './lyrics/roon-display-store.js';
+import {
+  createReadOnlyLocalCatalogReader,
+  MousaDaily35Service,
+  RecommendationsStore,
+} from './recommendations/index.js';
 import { createDatasetCommandBoundary, type DatasetIdentity } from './recording/dataset-identity.js';
 import type { ArchiveContentBinding } from './recording/backup-package.js';
 import type { RootCapability } from './recording/source-files.js';
@@ -213,6 +218,7 @@ export interface CoreRuntime {
   listFavorites(kind: FavoriteKind | undefined, page: PageRequest): Promise<FavoritePage>;
   checkFavorite(descriptor: FavoriteEntityDescriptor): Promise<{ favorite: boolean }>;
   setFavorite(descriptor: FavoriteEntityDescriptor, favorite: boolean): Promise<{ favorite: boolean; item?: FavoriteRecord }>;
+  mousaDaily35?: MousaDaily35Service;
   getLyrics(trackId: string): Promise<LyricsSnapshot>;
   updateRoonDisplayLyrics(event: RoonDisplayLyricsEvent): Promise<{ applied: boolean }>;
   getLocalLyricsMatch(): LocalLyricsMatchSnapshot;
@@ -299,6 +305,7 @@ export interface BridgeRuntimeOptions {
   onRoonImageShape?: (summary: RoonImageShapeSummary) => void;
   favoriteRepository?: LocalFavoriteRepository;
   lyricsMatchRepository?: LyricsMatchRepository;
+  recommendationsDbPath?: string;
 }
 
 function publicRoonStatus(
@@ -467,6 +474,32 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const favoriteRepository = options.favoriteRepository ?? createLocalFavoriteRepository(
     path.join(process.cwd(), '.musicbridge-favorites.json'),
   );
+  const recommendationsDbPath = options.recommendationsDbPath
+    ?? (options.favoriteRepository ? ':memory:' : path.join(process.cwd(), 'recommendations.v1.sqlite'));
+  let recommendationsStore: RecommendationsStore | undefined;
+  let mousaDaily35: MousaDaily35Service | undefined;
+  const resolveDaily35AccountDomain = (): string => {
+    if (!netease.configured) return 'local-default';
+    if (accountState.status === 'ready' && accountState.profile?.displayName) {
+      return `netease:${accountState.profile.displayName}`;
+    }
+    return 'netease-authorized';
+  };
+  try {
+    recommendationsStore = new RecommendationsStore(recommendationsDbPath);
+    const localCatalogReader = createReadOnlyLocalCatalogReader(path.join(process.cwd(), 'collection.v1.sqlite'));
+    mousaDaily35 = new MousaDaily35Service({
+      store: recommendationsStore,
+      getAccountDomain: resolveDaily35AccountDomain,
+      netease,
+      localFavorites: favoriteRepository,
+      localCatalog: localCatalogReader,
+      ...(options.now ? { now: options.now } : {}),
+    });
+  } catch {
+    recommendationsStore = undefined;
+    mousaDaily35 = undefined;
+  }
   const lyricsMatchRepository = options.lyricsMatchRepository ?? createLyricsMatchRepository();
   const matchCache = createMatchCache();
   let matchLibraryAvailable = roon.getLibraryService() !== undefined;
@@ -1297,6 +1330,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       shutdownFlight = Promise.resolve().then(async () => {
         try { await cleanup();if(sealFailed)throw sealError; }
         finally {
+          try { recommendationsStore?.close(); } catch { /* ignore */ }
           performanceMonitor.dispose();
           runtime = 'stopped';
           recordDiagnostic('info', 'core_shutdown', { state: runtime });
@@ -1416,7 +1450,29 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     aggregateSearch,
     getLikedTracks: (page) => withProviderRecovery(() => netease.getLikedTracks(page)),
     getTrackLikeStatus: (trackId) => withProviderRecovery(() => netease.isTrackLiked(trackId)),
-    likeTrack: (trackId, liked) => withProviderRecovery(() => netease.likeTrack(trackId, liked)),
+    likeTrack: async (trackId, liked) => {
+      const result = await withProviderRecovery(() => netease.likeTrack(trackId, liked));
+      if (mousaDaily35) {
+        try {
+          const meta = await netease.getTrack(trackId).catch(() => undefined);
+          await mousaDaily35.toggleHeart({
+            sourceKind: 'netease',
+            sourceEntityId: trackId,
+            entityLevel: 'track',
+            liked: result.liked,
+            title: meta?.title ?? `NetEase Track ${trackId}`,
+            artists: meta?.artists ?? ['未知艺人'],
+            ...(meta?.album !== undefined ? { album: meta.album } : {}),
+            ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+            ...(meta?.version !== undefined ? { version: meta.version } : {}),
+            ...(meta?.artworkUrl !== undefined ? { artworkUrl: meta.artworkUrl } : {}),
+          });
+        } catch {
+          // 推荐画像写入不阻断原红心操作
+        }
+      }
+      return result;
+    },
     matchLibraryTrack,
     getUserPlaylists: () => withProviderRecovery(() => netease.getUserPlaylists()),
     getPlaylist: (playlistId, page) =>
@@ -1631,8 +1687,27 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     async setFavorite(descriptor, favorite) {
       const item = await favoriteRepository.setFavorite(descriptor, favorite);
+      if (mousaDaily35 && (descriptor.kind === 'track' || descriptor.kind === 'album')) {
+        try {
+          await mousaDaily35.toggleHeart({
+            sourceKind: 'roon',
+            sourceEntityId: item?.favoriteId ?? `${descriptor.kind}:${descriptor.title}:${descriptor.artist ?? ''}`,
+            entityLevel: descriptor.kind,
+            liked: favorite,
+            title: descriptor.title,
+            artists: descriptor.artist ? [descriptor.artist] : descriptor.subtitle ? [descriptor.subtitle] : ['未知艺人'],
+            ...(descriptor.kind === 'album' ? { album: descriptor.title } : descriptor.album !== undefined ? { album: descriptor.album } : {}),
+            ...(descriptor.year !== undefined ? { year: descriptor.year } : {}),
+            ...(descriptor.durationMs !== undefined ? { durationMs: descriptor.durationMs } : {}),
+            ...(descriptor.version !== undefined ? { version: descriptor.version } : {}),
+          });
+        } catch {
+          // 推荐画像镜像不阻断原收藏操作
+        }
+      }
       return { favorite, ...(item !== undefined ? { item } : {}) };
     },
+    ...(mousaDaily35 ? { mousaDaily35 } : {}),
 
     listZones: () => roon.listZones().map((zone) => ({
       zoneId: zone.zone_id,
@@ -1689,6 +1764,12 @@ export function createTestBridgeRuntime(options: TestBridgeRuntimeOptions = {}):
   const accountMode = options.accountMode ?? 'ready'
   const syntheticAuthorized = options.authorized === true && accountMode !== 'expired'
   const favoriteRepository = createLocalFavoriteRepository()
+  const syntheticRecStore = new RecommendationsStore(':memory:')
+  const syntheticDaily35 = new MousaDaily35Service({
+    store: syntheticRecStore,
+    getAccountDomain: () => syntheticAuthorized ? 'netease:Synthetic Listener' : 'local-default',
+    localFavorites: favoriteRepository,
+  })
   const fixtureTracks: readonly TrackSummary[] = Array.from({ length: 120 }, (_, index) => ({
     id: String(1000 + index),
     title: `Synthetic Track ${index + 1}`,
@@ -2292,6 +2373,7 @@ export function createTestBridgeRuntime(options: TestBridgeRuntimeOptions = {}):
       const item = await favoriteRepository.setFavorite(descriptor, favorite);
       return { favorite, ...(item !== undefined ? { item } : {}) };
     },
+    mousaDaily35: syntheticDaily35,
     listZones: () => ({
       zones: [{ zoneId: fixtureZoneId, displayName: 'Synthetic Zone', seekAllowed:true, selected: selectedZoneId === fixtureZoneId }],
     }).zones,

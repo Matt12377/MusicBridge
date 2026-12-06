@@ -7,7 +7,7 @@ const icons = {
   previous: 'skip-start-fill', search: 'search', volume: 'volume-up', speaker: 'speaker', user: 'person',
   cassette: 'cassette', record: 'record-circle', settings: 'sliders', refresh: 'arrow-clockwise',
   vinyl: 'vinyl', people: 'people', collection: 'collection', bookmark: 'bookmark-heart',
-  'music-list': 'music-note-list',
+  'music-list': 'music-note-list', sparkles: 'stars',
 } as const
 withDefaults(defineProps<{ name: keyof typeof icons; size?: number }>(), { size: 16 })
 </script>

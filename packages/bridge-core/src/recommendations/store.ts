@@ -1,0 +1,1321 @@
+import { chmodSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  MousaDaily35Issue,
+  MousaDaily35Item,
+  MousaDaily35RecallChannel,
+  MousaDaily35SlotTier,
+  MousaFeedbackEventInput,
+  MousaHeartPlaylistEntry,
+  MousaHeartPlaylistPage,
+  MousaHeartSourceKind,
+  MousaHeartSourceState,
+  MousaRecordingLanguage,
+  MousaRecordingSourceRef,
+  MousaRecordingSummary,
+  MousaTasteProfileSummary,
+} from '@music-bridge/contracts';
+import { MOUSA_HEART_SOURCE_KINDS } from '@music-bridge/contracts';
+import { computeRecordingIdentity, primaryArtistKey } from './recording-identity.js';
+
+export interface StoredRecordingRow {
+  recordingId: string;
+  workKey: string;
+  title: string;
+  artists: string[];
+  album?: string;
+  year?: number;
+  durationMs?: number;
+  versionMarkers: string[];
+  language: MousaRecordingLanguage;
+  languageSource: string;
+  artworkUrl?: string;
+}
+
+export interface BackupCandidateRecord {
+  recordingId: string;
+  slotTier: MousaDaily35SlotTier;
+  seedRecordingId?: string;
+  seedTitle?: string;
+  recallChannels: MousaDaily35RecallChannel[];
+  reasonText: string;
+  evidenceTags?: string[];
+  score: number;
+}
+
+export interface StoredHeartSeed {
+  recording: MousaRecordingSummary;
+  entityLevel: 'track' | 'album';
+  firstObservedAt: number;
+  sourceLikedAt?: number;
+  updatedAt: number;
+  sources: MousaHeartSourceState[];
+}
+
+export interface LanguageFeedbackStats {
+  language: MousaRecordingLanguage;
+  listened: number;
+  hearted: number;
+  skipped: number;
+}
+
+export interface RecentActivityRecord {
+  recordingId: string;
+  title: string;
+  artists: string[];
+  effectiveListens: number;
+  replays: number;
+  lastOccurredAt: number;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 独立推荐与红心账本数据库（recommendations.v1.sqlite）。
+ * 与 collection.v1.sqlite（磁带库/本地曲库）完全隔离，绝不触碰磁带数据表。
+ */
+export class RecommendationsStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(private readonly dbPath: string) {
+    if (dbPath !== ':memory:') {
+      mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.initSchema();
+    if (dbPath !== ':memory:') {
+      try {
+        chmodSync(dbPath, 0o600);
+      } catch {
+        // Best-effort permission hardening on platforms/filesystems supporting POSIX modes
+      }
+    }
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS recording_identities (
+        recording_id TEXT PRIMARY KEY,
+        work_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        artists_json TEXT NOT NULL,
+        primary_artist_key TEXT NOT NULL,
+        album TEXT,
+        year INTEGER,
+        duration_ms INTEGER,
+        version_markers_json TEXT NOT NULL DEFAULT '[]',
+        language TEXT NOT NULL DEFAULT 'unknown',
+        language_source TEXT NOT NULL DEFAULT 'inferred',
+        artwork_url TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_rec_work_key ON recording_identities(work_key);
+      CREATE INDEX IF NOT EXISTS idx_rec_primary_artist ON recording_identities(primary_artist_key);
+
+      CREATE TABLE IF NOT EXISTS recording_sources (
+        recording_id TEXT NOT NULL REFERENCES recording_identities(recording_id) ON DELETE CASCADE,
+        source_kind TEXT NOT NULL,
+        source_entity_id TEXT NOT NULL,
+        playable INTEGER NOT NULL DEFAULT 1,
+        edition_label TEXT,
+        audio_format TEXT,
+        is_cue_segment INTEGER NOT NULL DEFAULT 0,
+        artwork_url TEXT,
+        track_id TEXT,
+        album_id TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (recording_id, source_kind, source_entity_id)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_rec_sources_lookup ON recording_sources(source_kind, source_entity_id);
+
+      CREATE TABLE IF NOT EXISTS heart_ledger (
+        account_domain TEXT NOT NULL,
+        recording_id TEXT NOT NULL REFERENCES recording_identities(recording_id) ON DELETE CASCADE,
+        source_kind TEXT NOT NULL,
+        source_entity_id TEXT NOT NULL,
+        entity_level TEXT NOT NULL DEFAULT 'track',
+        state TEXT NOT NULL DEFAULT 'active',
+        source_liked_at INTEGER,
+        first_observed_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        idempotency_key TEXT,
+        PRIMARY KEY (account_domain, recording_id, source_kind, source_entity_id, entity_level)
+      ) STRICT;
+
+      CREATE INDEX IF NOT EXISTS idx_heart_account_state ON heart_ledger(account_domain, entity_level, state, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS daily35_issues (
+        issue_id TEXT PRIMARY KEY,
+        account_domain TEXT NOT NULL,
+        recommendation_date TEXT NOT NULL,
+        time_zone TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'ready',
+        seed_count INTEGER NOT NULL DEFAULT 0,
+        target_count INTEGER NOT NULL DEFAULT 35,
+        index_version TEXT,
+        generated_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (account_domain, recommendation_date)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS daily35_items (
+        issue_id TEXT NOT NULL REFERENCES daily35_issues(issue_id) ON DELETE CASCADE,
+        slot_index INTEGER NOT NULL,
+        recording_id TEXT NOT NULL REFERENCES recording_identities(recording_id),
+        slot_tier TEXT NOT NULL,
+        seed_recording_id TEXT,
+        seed_title TEXT,
+        recall_channels_json TEXT NOT NULL DEFAULT '[]',
+        reason_text TEXT NOT NULL DEFAULT '',
+        evidence_tags_json TEXT,
+        replaced_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (issue_id, slot_index)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS daily35_backup_pool (
+        issue_id TEXT NOT NULL REFERENCES daily35_issues(issue_id) ON DELETE CASCADE,
+        rank_order INTEGER NOT NULL,
+        recording_id TEXT NOT NULL REFERENCES recording_identities(recording_id),
+        slot_tier TEXT NOT NULL,
+        seed_recording_id TEXT,
+        seed_title TEXT,
+        recall_channels_json TEXT NOT NULL DEFAULT '[]',
+        reason_text TEXT NOT NULL DEFAULT '',
+        evidence_tags_json TEXT,
+        score REAL NOT NULL DEFAULT 0,
+        consumed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (issue_id, rank_order)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS taste_events (
+        event_id TEXT PRIMARY KEY,
+        account_domain TEXT NOT NULL,
+        recording_id TEXT NOT NULL,
+        issue_id TEXT,
+        slot_index INTEGER,
+        event_type TEXT NOT NULL,
+        listened_ms INTEGER,
+        track_duration_ms INTEGER,
+        playback_origin TEXT NOT NULL DEFAULT 'other',
+        exclude_from_learning INTEGER NOT NULL DEFAULT 0,
+        interrupt_reason TEXT,
+        device_id TEXT,
+        idempotency_key TEXT,
+        occurred_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_taste_events_idem
+        ON taste_events(account_domain, idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_taste_events_account_time
+        ON taste_events(account_domain, occurred_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_taste_events_rec
+        ON taste_events(account_domain, recording_id, event_type);
+
+      CREATE TABLE IF NOT EXISTS blocked_recordings (
+        account_domain TEXT NOT NULL,
+        recording_id TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT 'user_dislike',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (account_domain, recording_id)
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS audio_feature_metadata (
+        recording_id TEXT PRIMARY KEY,
+        index_version TEXT NOT NULL,
+        sub_bass_ratio REAL,
+        mid_bass_ratio REAL,
+        upper_bass_ratio REAL,
+        bass_melody_score REAL,
+        kick_impact_score REAL,
+        detected_language TEXT,
+        language_confidence REAL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+    `);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  upsertRecordingWithSource(input: {
+    recordingId?: string | undefined;
+    title: string;
+    artists: readonly string[];
+    album?: string | undefined;
+    year?: number | undefined;
+    durationMs?: number | undefined;
+    version?: string | undefined;
+    explicitLanguage?: MousaRecordingLanguage | undefined;
+    artworkUrl?: string | undefined;
+    source: MousaRecordingSourceRef;
+    nowMs: number;
+  }): MousaRecordingSummary {
+    let resolvedRecordingId = input.recordingId;
+    if (!resolvedRecordingId) {
+      const knownSource = this.db
+        .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
+        .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;
+      if (knownSource?.recording_id) {
+        resolvedRecordingId = knownSource.recording_id;
+      }
+    }
+
+    const identity = computeRecordingIdentity({
+      ...(resolvedRecordingId !== undefined ? { confirmedRecordingId: resolvedRecordingId } : {}),
+      title: input.title,
+      artists: input.artists,
+      ...(input.album !== undefined ? { album: input.album } : {}),
+      ...(input.version !== undefined ? { version: input.version } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.explicitLanguage !== undefined ? { explicitLanguage: input.explicitLanguage } : {}),
+    });
+
+    const existing = this.db
+      .prepare('SELECT album, year, duration_ms, language, language_source, artwork_url FROM recording_identities WHERE recording_id = ?')
+      .get(identity.recordingId) as
+      | {
+          album: string | null;
+          year: number | null;
+          duration_ms: number | null;
+          language: string;
+          language_source: string;
+          artwork_url: string | null;
+        }
+      | undefined;
+
+    const mergedLanguage: MousaRecordingLanguage =
+      existing && existing.language !== 'unknown' && existing.language_source === 'user'
+        ? (existing.language as MousaRecordingLanguage)
+        : identity.language !== 'unknown'
+          ? identity.language
+          : ((existing?.language as MousaRecordingLanguage | undefined) ?? 'unknown');
+    const mergedLanguageSource =
+      existing && existing.language_source === 'user'
+        ? 'user'
+        : identity.language !== 'unknown'
+          ? 'explicit_meta'
+          : (existing?.language_source ?? 'inferred');
+
+    const mergedAlbum = input.album?.trim() || existing?.album || null;
+    const mergedYear = input.year ?? existing?.year ?? null;
+    const mergedDuration = input.durationMs ?? existing?.duration_ms ?? null;
+    const mergedArtwork = input.artworkUrl || input.source.artworkUrl || existing?.artwork_url || null;
+
+    this.db
+      .prepare(`
+        INSERT INTO recording_identities (
+          recording_id, work_key, title, artists_json, primary_artist_key,
+          album, year, duration_ms, version_markers_json, language, language_source, artwork_url, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(recording_id) DO UPDATE SET
+          album = COALESCE(excluded.album, recording_identities.album),
+          year = COALESCE(excluded.year, recording_identities.year),
+          duration_ms = COALESCE(excluded.duration_ms, recording_identities.duration_ms),
+          language = excluded.language,
+          language_source = excluded.language_source,
+          artwork_url = COALESCE(excluded.artwork_url, recording_identities.artwork_url),
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        identity.recordingId,
+        identity.workKey,
+        identity.canonicalTitle,
+        JSON.stringify(identity.artists),
+        primaryArtistKey(identity.artists),
+        mergedAlbum,
+        mergedYear,
+        mergedDuration,
+        JSON.stringify(identity.versionMarkers),
+        mergedLanguage,
+        mergedLanguageSource,
+        mergedArtwork,
+        input.nowMs,
+      );
+
+    this.db
+      .prepare(`
+        INSERT INTO recording_sources (
+          recording_id, source_kind, source_entity_id, playable,
+          edition_label, audio_format, is_cue_segment, artwork_url, track_id, album_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(recording_id, source_kind, source_entity_id) DO UPDATE SET
+          playable = excluded.playable,
+          edition_label = COALESCE(excluded.edition_label, recording_sources.edition_label),
+          audio_format = COALESCE(excluded.audio_format, recording_sources.audio_format),
+          is_cue_segment = excluded.is_cue_segment,
+          artwork_url = COALESCE(excluded.artwork_url, recording_sources.artwork_url),
+          track_id = COALESCE(excluded.track_id, recording_sources.track_id),
+          album_id = COALESCE(excluded.album_id, recording_sources.album_id),
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        identity.recordingId,
+        input.source.sourceKind,
+        input.source.sourceEntityId,
+        input.source.playable ? 1 : 0,
+        input.source.editionLabel ?? null,
+        input.source.audioFormat ?? null,
+        input.source.isCueSegment ? 1 : 0,
+        input.source.artworkUrl ?? null,
+        input.source.trackId ?? null,
+        input.source.albumId ?? null,
+        input.nowMs,
+      );
+
+    return this.getRecordingSummary(identity.recordingId)!;
+  }
+
+  getRecordingSummary(recordingId: string): MousaRecordingSummary | null {
+    const row = this.db
+      .prepare(`
+        SELECT recording_id, work_key, title, artists_json, album, year, duration_ms,
+               version_markers_json, language, artwork_url
+        FROM recording_identities WHERE recording_id = ?
+      `)
+      .get(recordingId) as
+      | {
+          recording_id: string;
+          work_key: string;
+          title: string;
+          artists_json: string;
+          album: string | null;
+          year: number | null;
+          duration_ms: number | null;
+          version_markers_json: string;
+          language: string;
+          artwork_url: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+
+    const sourceRows = this.db
+      .prepare(`
+        SELECT source_kind, source_entity_id, playable, edition_label, audio_format,
+               is_cue_segment, artwork_url, track_id, album_id
+        FROM recording_sources WHERE recording_id = ?
+        ORDER BY CASE source_kind WHEN 'local' THEN 0 WHEN 'roon' THEN 1 WHEN 'mobile' THEN 2 ELSE 3 END, updated_at DESC
+      `)
+      .all(recordingId) as Array<{
+        source_kind: string;
+        source_entity_id: string;
+        playable: number;
+        edition_label: string | null;
+        audio_format: string | null;
+        is_cue_segment: number;
+        artwork_url: string | null;
+        track_id: string | null;
+        album_id: string | null;
+      }>;
+
+    const sources: MousaRecordingSourceRef[] = sourceRows.map(s => ({
+      sourceKind: s.source_kind as MousaHeartSourceKind,
+      sourceEntityId: s.source_entity_id,
+      playable: s.playable === 1,
+      ...(s.edition_label ? { editionLabel: s.edition_label } : {}),
+      ...(s.audio_format ? { audioFormat: s.audio_format } : {}),
+      ...(s.is_cue_segment === 1 ? { isCueSegment: true } : {}),
+      ...(s.artwork_url ? { artworkUrl: s.artwork_url } : {}),
+      ...(s.track_id ? { trackId: s.track_id } : {}),
+      ...(s.album_id ? { albumId: s.album_id } : {}),
+    }));
+
+    return {
+      recordingId: row.recording_id,
+      workKey: row.work_key,
+      title: row.title,
+      artists: safeJsonParse<string[]>(row.artists_json, ['未知艺人']),
+      ...(row.album ? { album: row.album } : {}),
+      ...(row.year !== null ? { year: row.year } : {}),
+      ...(row.duration_ms !== null ? { durationMs: row.duration_ms } : {}),
+      versionMarkers: safeJsonParse<string[]>(row.version_markers_json, []),
+      language: row.language as MousaRecordingLanguage,
+      ...(row.artwork_url ? { artworkUrl: row.artwork_url } : {}),
+      sources,
+    };
+  }
+
+  /**
+   * 写入或取消某一来源的红心，幂等去重；不覆盖历史首次观察时间 first_observed_at。
+   */
+  setHeartSourceState(input: {
+    accountDomain: string;
+    recordingId: string;
+    sourceKind: MousaHeartSourceKind;
+    sourceEntityId: string;
+    entityLevel: 'track' | 'album';
+    liked: boolean;
+    sourceLikedAt?: number | undefined;
+    idempotencyKey?: string | undefined;
+    nowMs: number;
+  }): { aggregatedLiked: boolean; activeSources: MousaHeartSourceKind[]; entry?: MousaHeartPlaylistEntry } {
+    const existing = this.db
+      .prepare(`
+        SELECT first_observed_at, source_liked_at, state
+        FROM heart_ledger
+        WHERE account_domain = ? AND recording_id = ? AND source_kind = ? AND source_entity_id = ? AND entity_level = ?
+      `)
+      .get(
+        input.accountDomain,
+        input.recordingId,
+        input.sourceKind,
+        input.sourceEntityId,
+        input.entityLevel,
+      ) as { first_observed_at: number; source_liked_at: number | null; state: string } | undefined;
+
+    const nextState = input.liked ? 'active' : 'removed';
+    const firstObservedAt = existing?.first_observed_at ?? input.nowMs;
+    const sourceLikedAt = input.sourceLikedAt ?? existing?.source_liked_at ?? null;
+
+    this.db
+      .prepare(`
+        INSERT INTO heart_ledger (
+          account_domain, recording_id, source_kind, source_entity_id, entity_level,
+          state, source_liked_at, first_observed_at, updated_at, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_domain, recording_id, source_kind, source_entity_id, entity_level) DO UPDATE SET
+          state = excluded.state,
+          source_liked_at = COALESCE(excluded.source_liked_at, heart_ledger.source_liked_at),
+          updated_at = excluded.updated_at,
+          idempotency_key = COALESCE(excluded.idempotency_key, heart_ledger.idempotency_key)
+      `)
+      .run(
+        input.accountDomain,
+        input.recordingId,
+        input.sourceKind,
+        input.sourceEntityId,
+        input.entityLevel,
+        nextState,
+        sourceLikedAt,
+        firstObservedAt,
+        input.nowMs,
+        input.idempotencyKey ?? null,
+      );
+
+    // 单曲明确红心时自动解除对该录音的历史屏蔽
+    if (input.liked && input.entityLevel === 'track') {
+      this.db
+        .prepare('DELETE FROM blocked_recordings WHERE account_domain = ? AND recording_id = ?')
+        .run(input.accountDomain, input.recordingId);
+    }
+
+    return this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+  }
+
+  getAggregatedHeartState(
+    accountDomain: string,
+    recordingId: string,
+  ): { aggregatedLiked: boolean; activeSources: MousaHeartSourceKind[]; entry?: MousaHeartPlaylistEntry } {
+    const rows = this.db
+      .prepare(`
+        SELECT source_kind, source_entity_id, source_liked_at, first_observed_at, updated_at
+        FROM heart_ledger
+        WHERE account_domain = ? AND recording_id = ? AND entity_level = 'track' AND state = 'active'
+        ORDER BY updated_at DESC
+      `)
+      .all(accountDomain, recordingId) as Array<{
+        source_kind: string;
+        source_entity_id: string;
+        source_liked_at: number | null;
+        first_observed_at: number;
+        updated_at: number;
+      }>;
+
+    if (!rows.length) {
+      return { aggregatedLiked: false, activeSources: [] };
+    }
+
+    const sources: MousaHeartSourceState[] = rows.map(r => ({
+      sourceKind: r.source_kind as MousaHeartSourceKind,
+      sourceEntityId: r.source_entity_id,
+      ...(r.source_liked_at !== null ? { likedAt: r.source_liked_at } : {}),
+      firstObservedAt: r.first_observed_at,
+    }));
+    const activeSources = [...new Set(sources.map(s => s.sourceKind))];
+    const recording = this.getRecordingSummary(recordingId);
+    if (!recording) {
+      return { aggregatedLiked: true, activeSources };
+    }
+    return {
+      aggregatedLiked: true,
+      activeSources,
+      entry: {
+        recording,
+        sources,
+        firstObservedAt: Math.min(...rows.map(r => r.first_observed_at)),
+        updatedAt: Math.max(...rows.map(r => r.updated_at)),
+      },
+    };
+  }
+
+  /**
+   * 仅返回单曲红心（entity_level = 'track'）的聚合歌单分页；专辑级收藏不混入单曲红心。
+   */
+  listAggregatedHearts(input: {
+    accountDomain: string;
+    offset: number;
+    limit: number;
+    source?: MousaHeartSourceKind | 'all' | undefined;
+    query?: string | undefined;
+  }): MousaHeartPlaylistPage {
+    const allRows = this.db
+      .prepare(`
+        SELECT h.recording_id, h.source_kind, h.source_entity_id, h.source_liked_at,
+               h.first_observed_at, h.updated_at, r.title, r.artists_json, r.album
+        FROM heart_ledger h
+        JOIN recording_identities r ON r.recording_id = h.recording_id
+        WHERE h.account_domain = ? AND h.entity_level = 'track' AND h.state = 'active'
+        ORDER BY h.updated_at DESC
+      `)
+      .all(input.accountDomain) as Array<{
+        recording_id: string;
+        source_kind: string;
+        source_entity_id: string;
+        source_liked_at: number | null;
+        first_observed_at: number;
+        updated_at: number;
+        title: string;
+        artists_json: string;
+        album: string | null;
+      }>;
+
+    const grouped = new Map<
+      string,
+      {
+        recordingId: string;
+        sources: MousaHeartSourceState[];
+        firstObservedAt: number;
+        updatedAt: number;
+        searchHaystack: string;
+      }
+    >();
+
+    for (const row of allRows) {
+      let bucket = grouped.get(row.recording_id);
+      if (!bucket) {
+        bucket = {
+          recordingId: row.recording_id,
+          sources: [],
+          firstObservedAt: row.first_observed_at,
+          updatedAt: row.updated_at,
+          searchHaystack: `${row.title} ${row.artists_json} ${row.album ?? ''}`.toLocaleLowerCase(),
+        };
+        grouped.set(row.recording_id, bucket);
+      }
+      bucket.sources.push({
+        sourceKind: row.source_kind as MousaHeartSourceKind,
+        sourceEntityId: row.source_entity_id,
+        ...(row.source_liked_at !== null ? { likedAt: row.source_liked_at } : {}),
+        firstObservedAt: row.first_observed_at,
+      });
+      bucket.firstObservedAt = Math.min(bucket.firstObservedAt, row.first_observed_at);
+      bucket.updatedAt = Math.max(bucket.updatedAt, row.updated_at);
+    }
+
+    const sourceCounts: Record<MousaHeartSourceKind, number> = {
+      netease: 0,
+      local: 0,
+      mobile: 0,
+      roon: 0,
+    };
+    for (const bucket of grouped.values()) {
+      const seenKinds = new Set(bucket.sources.map(s => s.sourceKind));
+      for (const kind of MOUSA_HEART_SOURCE_KINDS) {
+        if (seenKinds.has(kind)) sourceCounts[kind] += 1;
+      }
+    }
+
+    const queryText = input.query?.trim().toLocaleLowerCase() ?? '';
+    const filtered = [...grouped.values()]
+      .filter(bucket => {
+        if (input.source && input.source !== 'all') {
+          if (!bucket.sources.some(s => s.sourceKind === input.source)) return false;
+        }
+        if (queryText && !bucket.searchHaystack.includes(queryText)) return false;
+        return true;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.recordingId.localeCompare(b.recordingId));
+
+    const total = filtered.length;
+    const sliced = filtered.slice(input.offset, input.offset + input.limit);
+    const items: MousaHeartPlaylistEntry[] = [];
+    for (const bucket of sliced) {
+      const recording = this.getRecordingSummary(bucket.recordingId);
+      if (!recording) continue;
+      items.push({
+        recording,
+        sources: bucket.sources,
+        firstObservedAt: bucket.firstObservedAt,
+        updatedAt: bucket.updatedAt,
+      });
+    }
+
+    return {
+      accountDomain: input.accountDomain,
+      total,
+      offset: input.offset,
+      limit: input.limit,
+      hasMore: input.offset + items.length < total,
+      sourceCounts,
+      items,
+    };
+  }
+
+  getActiveHeartSeeds(accountDomain: string): StoredHeartSeed[] {
+    const rows = this.db
+      .prepare(`
+        SELECT recording_id, source_kind, source_entity_id, entity_level,
+               source_liked_at, first_observed_at, updated_at
+        FROM heart_ledger
+        WHERE account_domain = ? AND state = 'active'
+        ORDER BY updated_at DESC
+      `)
+      .all(accountDomain) as Array<{
+        recording_id: string;
+        source_kind: string;
+        source_entity_id: string;
+        entity_level: string;
+        source_liked_at: number | null;
+        first_observed_at: number;
+        updated_at: number;
+      }>;
+
+    const byKey = new Map<string, StoredHeartSeed>();
+    for (const row of rows) {
+      const key = `${row.entity_level}:${row.recording_id}`;
+      let entry = byKey.get(key);
+      if (!entry) {
+        const recording = this.getRecordingSummary(row.recording_id);
+        if (!recording) continue;
+        entry = {
+          recording,
+          entityLevel: row.entity_level === 'album' ? 'album' : 'track',
+          firstObservedAt: row.first_observed_at,
+          ...(row.source_liked_at !== null ? { sourceLikedAt: row.source_liked_at } : {}),
+          updatedAt: row.updated_at,
+          sources: [],
+        };
+        byKey.set(key, entry);
+      }
+      entry.sources.push({
+        sourceKind: row.source_kind as MousaHeartSourceKind,
+        sourceEntityId: row.source_entity_id,
+        ...(row.source_liked_at !== null ? { likedAt: row.source_liked_at } : {}),
+        firstObservedAt: row.first_observed_at,
+      });
+      entry.firstObservedAt = Math.min(entry.firstObservedAt, row.first_observed_at);
+      entry.updatedAt = Math.max(entry.updatedAt, row.updated_at);
+    }
+    return [...byKey.values()];
+  }
+
+  /** 按外部全量快照同步某来源（如网易云红心列表）：新增补齐且仅记首次观察时间，已取消项标记 removed。 */
+  reconcileSourceSnapshot(input: {
+    accountDomain: string;
+    sourceKind: MousaHeartSourceKind;
+    entityLevel: 'track' | 'album';
+    activeEntities: ReadonlyMap<string, string>; // sourceEntityId -> recordingId
+    nowMs: number;
+  }): number {
+    const existingRows = this.db
+      .prepare(`
+        SELECT recording_id, source_entity_id, state
+        FROM heart_ledger
+        WHERE account_domain = ? AND source_kind = ? AND entity_level = ?
+      `)
+      .all(input.accountDomain, input.sourceKind, input.entityLevel) as Array<{
+        recording_id: string;
+        source_entity_id: string;
+        state: string;
+      }>;
+
+    let changed = 0;
+    const existingByEntity = new Map(existingRows.map(r => [r.source_entity_id, r]));
+
+    for (const [sourceEntityId, recordingId] of input.activeEntities.entries()) {
+      const prev = existingByEntity.get(sourceEntityId);
+      if (!prev || prev.state !== 'active') {
+        this.setHeartSourceState({
+          accountDomain: input.accountDomain,
+          recordingId,
+          sourceKind: input.sourceKind,
+          sourceEntityId,
+          entityLevel: input.entityLevel,
+          liked: true,
+          nowMs: input.nowMs,
+        });
+        changed += 1;
+      }
+    }
+
+    for (const row of existingRows) {
+      if (row.state === 'active' && !input.activeEntities.has(row.source_entity_id)) {
+        this.setHeartSourceState({
+          accountDomain: input.accountDomain,
+          recordingId: row.recording_id,
+          sourceKind: input.sourceKind,
+          sourceEntityId: row.source_entity_id,
+          entityLevel: input.entityLevel,
+          liked: false,
+          nowMs: input.nowMs,
+        });
+        changed += 1;
+      }
+    }
+    return changed;
+  }
+
+  getIssueByDate(accountDomain: string, recommendationDate: string): MousaDaily35Issue | null {
+    const row = this.db
+      .prepare(`
+        SELECT issue_id, account_domain, recommendation_date, time_zone, revision,
+               status, seed_count, target_count, index_version, generated_at
+        FROM daily35_issues
+        WHERE account_domain = ? AND recommendation_date = ?
+      `)
+      .get(accountDomain, recommendationDate) as
+      | {
+          issue_id: string;
+          account_domain: string;
+          recommendation_date: string;
+          time_zone: string;
+          revision: number;
+          status: string;
+          seed_count: number;
+          target_count: number;
+          index_version: string | null;
+          generated_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return this.hydrateIssue(row);
+  }
+
+  getLatestIssue(accountDomain: string): MousaDaily35Issue | null {
+    const row = this.db
+      .prepare(`
+        SELECT issue_id, account_domain, recommendation_date, time_zone, revision,
+               status, seed_count, target_count, index_version, generated_at
+        FROM daily35_issues
+        WHERE account_domain = ?
+        ORDER BY recommendation_date DESC, generated_at DESC
+        LIMIT 1
+      `)
+      .get(accountDomain) as
+      | {
+          issue_id: string;
+          account_domain: string;
+          recommendation_date: string;
+          time_zone: string;
+          revision: number;
+          status: string;
+          seed_count: number;
+          target_count: number;
+          index_version: string | null;
+          generated_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return this.hydrateIssue(row);
+  }
+
+  private hydrateIssue(row: {
+    issue_id: string;
+    account_domain: string;
+    recommendation_date: string;
+    time_zone: string;
+    revision: number;
+    status: string;
+    seed_count: number;
+    target_count: number;
+    index_version: string | null;
+    generated_at: number;
+  }): MousaDaily35Issue {
+    const itemRows = this.db
+      .prepare(`
+        SELECT slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
+               recall_channels_json, reason_text, evidence_tags_json, replaced_count
+        FROM daily35_items
+        WHERE issue_id = ?
+        ORDER BY slot_index ASC
+      `)
+      .all(row.issue_id) as Array<{
+        slot_index: number;
+        recording_id: string;
+        slot_tier: string;
+        seed_recording_id: string | null;
+        seed_title: string | null;
+        recall_channels_json: string;
+        reason_text: string;
+        evidence_tags_json: string | null;
+        replaced_count: number;
+      }>;
+
+    const items: MousaDaily35Item[] = [];
+    const tierCounts = { core: 0, adjacent: 0, explore: 0 };
+    for (const itemRow of itemRows) {
+      const recording = this.getRecordingSummary(itemRow.recording_id);
+      if (!recording) continue;
+      const heartState = this.getAggregatedHeartState(row.account_domain, itemRow.recording_id);
+      const tier = itemRow.slot_tier as MousaDaily35SlotTier;
+      tierCounts[tier] += 1;
+      const evidenceTags = safeJsonParse<string[] | undefined>(itemRow.evidence_tags_json, undefined);
+      items.push({
+        slotIndex: itemRow.slot_index,
+        recording,
+        slotTier: tier,
+        ...(itemRow.seed_recording_id ? { seedRecordingId: itemRow.seed_recording_id } : {}),
+        ...(itemRow.seed_title ? { seedTitle: itemRow.seed_title } : {}),
+        recallChannels: safeJsonParse<MousaDaily35RecallChannel[]>(itemRow.recall_channels_json, []),
+        reasonText: itemRow.reason_text,
+        aggregatedLiked: heartState.aggregatedLiked,
+        activeHeartSources: heartState.activeSources,
+        replacedCount: itemRow.replaced_count,
+        ...(evidenceTags?.length ? { evidenceTags } : {}),
+      });
+    }
+
+    return {
+      issueId: row.issue_id,
+      accountDomain: row.account_domain,
+      recommendationDate: row.recommendation_date,
+      timeZone: row.time_zone,
+      revision: row.revision,
+      status: row.status as MousaDaily35Issue['status'],
+      seedCount: row.seed_count,
+      targetCount: row.target_count,
+      generatedAt: row.generated_at,
+      ...(row.index_version ? { indexVersion: row.index_version } : {}),
+      tierCounts,
+      items,
+    };
+  }
+
+  saveIssue(input: {
+    issueId: string;
+    accountDomain: string;
+    recommendationDate: string;
+    timeZone: string;
+    status: MousaDaily35Issue['status'];
+    seedCount: number;
+    targetCount: number;
+    indexVersion?: string | undefined;
+    generatedAt: number;
+    items: readonly {
+      slotIndex: number;
+      recordingId: string;
+      slotTier: MousaDaily35SlotTier;
+      seedRecordingId?: string | undefined;
+      seedTitle?: string | undefined;
+      recallChannels: readonly MousaDaily35RecallChannel[];
+      reasonText: string;
+      evidenceTags?: readonly string[] | undefined;
+    }[];
+    backupPool: readonly BackupCandidateRecord[];
+  }): MousaDaily35Issue {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db
+        .prepare('SELECT issue_id FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
+        .get(input.accountDomain, input.recommendationDate) as { issue_id: string } | undefined;
+      if (existing) {
+        this.db.exec('ROLLBACK');
+        return this.getIssueByDate(input.accountDomain, input.recommendationDate)!;
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO daily35_issues (
+            issue_id, account_domain, recommendation_date, time_zone, revision,
+            status, seed_count, target_count, index_version, generated_at, updated_at
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.issueId,
+          input.accountDomain,
+          input.recommendationDate,
+          input.timeZone,
+          input.status,
+          input.seedCount,
+          input.targetCount,
+          input.indexVersion ?? null,
+          input.generatedAt,
+          input.generatedAt,
+        );
+
+      const insertItem = this.db.prepare(`
+        INSERT INTO daily35_items (
+          issue_id, slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
+          recall_channels_json, reason_text, evidence_tags_json, replaced_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `);
+      for (const item of input.items) {
+        insertItem.run(
+          input.issueId,
+          item.slotIndex,
+          item.recordingId,
+          item.slotTier,
+          item.seedRecordingId ?? null,
+          item.seedTitle ?? null,
+          JSON.stringify(item.recallChannels),
+          item.reasonText,
+          item.evidenceTags ? JSON.stringify(item.evidenceTags) : null,
+          input.generatedAt,
+        );
+      }
+
+      const insertBackup = this.db.prepare(`
+        INSERT INTO daily35_backup_pool (
+          issue_id, rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
+          recall_channels_json, reason_text, evidence_tags_json, score, consumed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      `);
+      input.backupPool.forEach((candidate, idx) => {
+        insertBackup.run(
+          input.issueId,
+          idx,
+          candidate.recordingId,
+          candidate.slotTier,
+          candidate.seedRecordingId ?? null,
+          candidate.seedTitle ?? null,
+          JSON.stringify(candidate.recallChannels),
+          candidate.reasonText,
+          candidate.evidenceTags ? JSON.stringify(candidate.evidenceTags) : null,
+          candidate.score,
+        );
+      });
+
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    return this.getIssueByDate(input.accountDomain, input.recommendationDate)!;
+  }
+
+  /**
+   * 明确屏蔽某录音：永久记入 blocked_recordings；若命中当日歌单槽位，仅原位替换受影响槽位并递增 revision。
+   */
+  blockRecordingAndReplaceSlot(input: {
+    accountDomain: string;
+    recordingId: string;
+    recommendationDate: string;
+    nowMs: number;
+  }): { issue?: MousaDaily35Issue; replacedSlots: number[] } {
+    this.db.exec('BEGIN IMMEDIATE');
+    const replacedSlots: number[] = [];
+    let touchedIssue = false;
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO blocked_recordings (account_domain, recording_id, reason, created_at)
+          VALUES (?, ?, 'user_dislike', ?)
+          ON CONFLICT(account_domain, recording_id) DO UPDATE SET created_at = excluded.created_at
+        `)
+        .run(input.accountDomain, input.recordingId, input.nowMs);
+
+      const issueRow = this.db
+        .prepare('SELECT issue_id, revision FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
+        .get(input.accountDomain, input.recommendationDate) as { issue_id: string; revision: number } | undefined;
+
+      if (issueRow) {
+        const matchingSlots = this.db
+          .prepare('SELECT slot_index, slot_tier, replaced_count FROM daily35_items WHERE issue_id = ? AND recording_id = ?')
+          .all(issueRow.issue_id, input.recordingId) as Array<{ slot_index: number; slot_tier: string; replaced_count: number }>;
+
+        if (matchingSlots.length > 0) {
+          touchedIssue = true;
+          const activeIds = new Set(
+            (this.db.prepare('SELECT recording_id FROM daily35_items WHERE issue_id = ?').all(issueRow.issue_id) as Array<{ recording_id: string }>).map(
+              r => r.recording_id,
+            ),
+          );
+          const blockedIds = this.getBlockedRecordingIds(input.accountDomain);
+          const backups = this.db
+            .prepare(`
+              SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
+                     recall_channels_json, reason_text, evidence_tags_json
+              FROM daily35_backup_pool
+              WHERE issue_id = ? AND consumed = 0
+              ORDER BY rank_order ASC
+            `)
+            .all(issueRow.issue_id) as Array<{
+              rank_order: number;
+              recording_id: string;
+              slot_tier: string;
+              seed_recording_id: string | null;
+              seed_title: string | null;
+              recall_channels_json: string;
+              reason_text: string;
+              evidence_tags_json: string | null;
+            }>;
+
+          for (const slot of matchingSlots) {
+            const pick =
+              backups.find(b => b.slot_tier === slot.slot_tier && !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id))
+              ?? backups.find(b => !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id));
+
+            if (pick) {
+              activeIds.add(pick.recording_id);
+              this.db
+                .prepare('UPDATE daily35_backup_pool SET consumed = 1 WHERE issue_id = ? AND rank_order = ?')
+                .run(issueRow.issue_id, pick.rank_order);
+              this.db
+                .prepare(`
+                  UPDATE daily35_items
+                  SET recording_id = ?, slot_tier = ?, seed_recording_id = ?, seed_title = ?,
+                      recall_channels_json = ?, reason_text = ?, evidence_tags_json = ?,
+                      replaced_count = replaced_count + 1, updated_at = ?
+                  WHERE issue_id = ? AND slot_index = ?
+                `)
+                .run(
+                  pick.recording_id,
+                  slot.slot_tier,
+                  pick.seed_recording_id,
+                  pick.seed_title,
+                  pick.recall_channels_json,
+                  pick.reason_text,
+                  pick.evidence_tags_json,
+                  input.nowMs,
+                  issueRow.issue_id,
+                  slot.slot_index,
+                );
+            } else {
+              // 备用池已空时移除该槽位，宁缺毋滥
+              this.db
+                .prepare('DELETE FROM daily35_items WHERE issue_id = ? AND slot_index = ?')
+                .run(issueRow.issue_id, slot.slot_index);
+            }
+            replacedSlots.push(slot.slot_index);
+          }
+
+          this.db
+            .prepare('UPDATE daily35_issues SET revision = revision + 1, updated_at = ? WHERE issue_id = ?')
+            .run(input.nowMs, issueRow.issue_id);
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    const refreshedIssue = touchedIssue ? this.getIssueByDate(input.accountDomain, input.recommendationDate) : null;
+    return {
+      ...(refreshedIssue ? { issue: refreshedIssue } : {}),
+      replacedSlots,
+    };
+  }
+
+  recordFeedbackEvent(input: {
+    eventId: string;
+    accountDomain: string;
+    event: MousaFeedbackEventInput;
+    nowMs: number;
+  }): { accepted: boolean } {
+    const excludeFromLearning =
+      input.event.excludeFromLearning === true
+      || input.event.playbackOrigin === 'recording-workbench'
+      || input.event.playbackOrigin === 'test-audition'
+      || input.event.eventType === 'system_interrupt';
+
+    try {
+      const result = this.db
+        .prepare(`
+          INSERT OR IGNORE INTO taste_events (
+            event_id, account_domain, recording_id, issue_id, slot_index, event_type,
+            listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
+            interrupt_reason, device_id, idempotency_key, occurred_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          input.eventId,
+          input.accountDomain,
+          input.event.recordingId,
+          input.event.issueId ?? null,
+          input.event.slotIndex ?? null,
+          input.event.eventType,
+          input.event.listenedMs ?? null,
+          input.event.trackDurationMs ?? null,
+          input.event.playbackOrigin ?? 'other',
+          excludeFromLearning ? 1 : 0,
+          input.event.interruptReason ?? null,
+          input.event.deviceId ?? null,
+          input.event.idempotencyKey ?? null,
+          input.event.occurredAt ?? input.nowMs,
+        );
+      return { accepted: Number(result.changes) > 0 };
+    } catch {
+      return { accepted: false };
+    }
+  }
+
+  getBlockedRecordingIds(accountDomain: string): Set<string> {
+    const rows = this.db
+      .prepare('SELECT recording_id FROM blocked_recordings WHERE account_domain = ?')
+      .all(accountDomain) as Array<{ recording_id: string }>;
+    return new Set(rows.map(r => r.recording_id));
+  }
+
+  /** 最近 cooldownDays 天内已在日榜曝光过的录音集合（默认 28 天冷却） */
+  getRecentRecommendedRecordingIds(accountDomain: string, cutoffMs: number): Set<string> {
+    const rows = this.db
+      .prepare(`
+        SELECT DISTINCT i.recording_id
+        FROM daily35_items i
+        JOIN daily35_issues d ON d.issue_id = i.issue_id
+        WHERE d.account_domain = ? AND d.generated_at >= ?
+      `)
+      .all(accountDomain, cutoffMs) as Array<{ recording_id: string }>;
+    return new Set(rows.map(r => r.recording_id));
+  }
+
+  /** 最近 14 天排除系统中断与录带/试音后的有效试听与回听统计 */
+  getRecentLearningActivity(accountDomain: string, cutoffMs: number): RecentActivityRecord[] {
+    const rows = this.db
+      .prepare(`
+        SELECT e.recording_id, r.title, r.artists_json,
+               SUM(CASE WHEN e.event_type = 'effective_listen' THEN 1 ELSE 0 END) AS listens,
+               SUM(CASE WHEN e.event_type = 'replay' THEN 1 ELSE 0 END) AS replays,
+               MAX(e.occurred_at) AS last_at
+        FROM taste_events e
+        JOIN recording_identities r ON r.recording_id = e.recording_id
+        WHERE e.account_domain = ?
+          AND e.exclude_from_learning = 0
+          AND e.occurred_at >= ?
+          AND e.event_type IN ('effective_listen', 'replay')
+        GROUP BY e.recording_id
+        ORDER BY (replays * 2 + listens) DESC, last_at DESC
+        LIMIT 40
+      `)
+      .all(accountDomain, cutoffMs) as Array<{
+        recording_id: string;
+        title: string;
+        artists_json: string;
+        listens: number;
+        replays: number;
+        last_at: number;
+      }>;
+
+    return rows.map(r => ({
+      recordingId: r.recording_id,
+      title: r.title,
+      artists: safeJsonParse<string[]>(r.artists_json, ['未知艺人']),
+      effectiveListens: r.listens,
+      replays: r.replays,
+      lastOccurredAt: r.last_at,
+    }));
+  }
+
+  /** 带试听分母的语种偏好统计（忽略 exclude_from_learning=1 及 system_interrupt） */
+  getLanguageFeedbackStats(accountDomain: string): LanguageFeedbackStats[] {
+    const rows = this.db
+      .prepare(`
+        SELECT r.language,
+               COUNT(DISTINCT CASE WHEN e.event_type IN ('effective_listen', 'replay', 'heart') THEN e.recording_id END) AS listened,
+               COUNT(DISTINCT CASE WHEN e.event_type = 'heart' THEN e.recording_id END) AS hearted,
+               COUNT(DISTINCT CASE WHEN e.event_type = 'manual_skip' THEN e.recording_id END) AS skipped
+        FROM taste_events e
+        JOIN recording_identities r ON r.recording_id = e.recording_id
+        WHERE e.account_domain = ? AND e.exclude_from_learning = 0
+        GROUP BY r.language
+      `)
+      .all(accountDomain) as Array<{
+        language: string;
+        listened: number;
+        hearted: number;
+        skipped: number;
+      }>;
+
+    return rows.map(r => ({
+      language: r.language as MousaRecordingLanguage,
+      listened: r.listened,
+      hearted: r.hearted,
+      skipped: r.skipped,
+    }));
+  }
+
+  getProfileSummary(accountDomain: string, indexVersion?: string): MousaTasteProfileSummary {
+    const heartCounts = this.db
+      .prepare(`
+        SELECT entity_level, COUNT(DISTINCT recording_id) AS cnt
+        FROM heart_ledger
+        WHERE account_domain = ? AND state = 'active'
+        GROUP BY entity_level
+      `)
+      .all(accountDomain) as Array<{ entity_level: string; cnt: number }>;
+
+    const activeTrackHearts = heartCounts.find(r => r.entity_level === 'track')?.cnt ?? 0;
+    const activeAlbumHearts = heartCounts.find(r => r.entity_level === 'album')?.cnt ?? 0;
+    const blockedRecordings = (
+      this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM blocked_recordings WHERE account_domain = ?')
+        .get(accountDomain) as { cnt: number }
+    ).cnt;
+    const totalEffectiveListens = (
+      this.db
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM taste_events
+          WHERE account_domain = ? AND exclude_from_learning = 0 AND event_type IN ('effective_listen', 'replay')
+        `)
+        .get(accountDomain) as { cnt: number }
+    ).cnt;
+
+    const langStats = this.getLanguageFeedbackStats(accountDomain).map(s => ({
+      language: s.language,
+      listened: s.listened,
+      hearted: s.hearted,
+      heartRate: s.listened > 0 ? Number((s.hearted / s.listened).toFixed(4)) : 0,
+    }));
+
+    const artistRows = this.db
+      .prepare(`
+        SELECT r.artists_json, COUNT(DISTINCT h.recording_id) AS cnt
+        FROM heart_ledger h
+        JOIN recording_identities r ON r.recording_id = h.recording_id
+        WHERE h.account_domain = ? AND h.state = 'active'
+        GROUP BY r.primary_artist_key
+        ORDER BY cnt DESC
+        LIMIT 12
+      `)
+      .all(accountDomain) as Array<{ artists_json: string; cnt: number }>;
+
+    const topArtists = artistRows.map(r => ({
+      artist: safeJsonParse<string[]>(r.artists_json, ['未知艺人'])[0] ?? '未知艺人',
+      weight: r.cnt,
+    }));
+
+    return {
+      accountDomain,
+      activeTrackHearts,
+      activeAlbumHearts,
+      blockedRecordings,
+      totalEffectiveListens,
+      languageStats: langStats,
+      topArtists,
+      ...(indexVersion ? { indexVersion } : {}),
+    };
+  }
+}

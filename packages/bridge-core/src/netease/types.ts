@@ -94,6 +94,10 @@ export interface NeteasePort {
   getPublicAccountProfile(): Promise<PublicAccountProfile>;
   getDailyRecommendations(): Promise<DailyRecommendationsSnapshot>;
   getLyrics?(trackId: string, options?: NeteaseRequestOptions): Promise<LyricsSnapshot>;
+  getSimilarTracks?(trackId: string): Promise<readonly TrackSummary[]>;
+  getSimilarArtists?(artistId: string): Promise<readonly ArtistSummary[]>;
+  getSimilarPlaylists?(trackId: string): Promise<readonly PlaylistSummary[]>;
+  getArtistTopTracks?(artistId: string): Promise<readonly TrackSummary[]>;
 }
 
 /** 仅可信移动适配器可用；调用者不能传 Cookie、URL、代理或任意 SDK 方法名。 */

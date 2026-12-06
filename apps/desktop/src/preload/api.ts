@@ -66,7 +66,23 @@ import type {
   PublicTrackMatchResult,
   PublicAggregatedSearchResult,
   TypedIpcEvent,
+  MousaDaily35CommandPayloads,
+  MousaDaily35Issue,
+  MousaFeedbackResult,
+  MousaHeartPlaylistPage,
+  MousaHeartToggleRequest,
+  MousaHeartToggleResult,
+  MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
+
+export interface MousaDaily35PublicApi {
+  listHearts: (request?: MousaDaily35CommandPayloads['mousaDaily35.heartsList']) => Promise<MousaHeartPlaylistPage>
+  toggleHeart: (request: MousaHeartToggleRequest) => Promise<MousaHeartToggleResult>
+  syncHearts: (request?: { force?: boolean }) => Promise<{ synced: number; totalActive: number }>
+  getIssue: (request?: MousaDaily35CommandPayloads['mousaDaily35.getIssue']) => Promise<MousaDaily35Issue>
+  submitFeedback: (request: MousaDaily35CommandPayloads['mousaDaily35.submitFeedback']) => Promise<MousaFeedbackResult>
+  getProfileSummary: () => Promise<MousaTasteProfileSummary>
+}
 
 export type AppCommand = 'show-queue'
 
@@ -178,6 +194,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   stopRemoteCore: () => Promise<RemoteCoreTunnelState>
   reconnectRemoteCore: () => Promise<RemoteCoreTunnelState>
   onRemoteCoreEvent: (listener: (state: RemoteCoreTunnelState) => void) => () => void
+  mousaDaily35?: MousaDaily35PublicApi
 }
 
 /** 可选的只读能力；旧客户端仍只暴露下面的固定具名入口。 */
@@ -696,6 +713,7 @@ export function createPreloadApi(
   loginItemApi?: { getLoginItemSettings: () => Promise<LoginItemSettings>; setLoginItemSettings: (openAtLogin: boolean) => Promise<LoginItemSettings> },
   setPlaybackMode?: (request: import('@music-bridge/contracts').PlaybackModeRequest) => Promise<PlaybackSnapshot>,
   personalContent?: (request: import('../main/desktop-personal-content.js').DesktopPersonalContentRequest) => Promise<import('../main/desktop-personal-content.js').DesktopPersonalContentResult>,
+  mousaDaily35Api?: MousaDaily35PublicApi,
 ): MusicBridgePublicApi {
   const collectionUnavailable = async (): Promise<never> => { throw new Error('库存服务暂时不可用') }
   const legacyUnavailable = async (): Promise<never> => { throw new Error('[NOT_READY] 本地关联服务尚未就绪，请重新读取；已有记录保留。') }
@@ -911,5 +929,6 @@ export function createPreloadApi(
     ...localLegacyApi,
     ...sourceApi,
     ...relocationApi,
+    ...(mousaDaily35Api ? { mousaDaily35: Object.freeze(mousaDaily35Api) } : {}),
   })
 }

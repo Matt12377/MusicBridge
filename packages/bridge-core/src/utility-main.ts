@@ -381,6 +381,46 @@ async function dispatch(
         (request.payload as { descriptor: Parameters<CoreRuntimeForIpc['setFavorite']>[0] }).descriptor,
         (request.payload as { favorite: boolean }).favorite,
       );
+    case 'mousaDaily35.heartsList': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '红心歌单服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartsList'];
+      return runtime.mousaDaily35.listHearts({
+        offset: p.offset,
+        limit: p.limit,
+        source: p.source,
+        query: p.query,
+      });
+    }
+    case 'mousaDaily35.heartsToggle': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '红心歌单服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartsToggle'];
+      return runtime.mousaDaily35.toggleHeart(p, { propagateToUpstream: p.sourceKind === 'netease' });
+    }
+    case 'mousaDaily35.heartsSync': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '红心歌单服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.heartsSync'];
+      return runtime.mousaDaily35.syncExternalHearts({ force: p.force });
+    }
+    case 'mousaDaily35.getIssue': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '每日 35 首服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.getIssue'];
+      return runtime.mousaDaily35.getDaily35Issue({
+        timeZone: p.timeZone,
+        targetClient: p.targetClient ?? 'desktop',
+      });
+    }
+    case 'mousaDaily35.submitFeedback': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '每日 35 首反馈服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.submitFeedback'];
+      return runtime.mousaDaily35.submitFeedback({
+        events: p.events,
+        timeZone: p.timeZone,
+      });
+    }
+    case 'mousaDaily35.getProfileSummary': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '口味画像服务未就绪', { httpStatus: 503 });
+      return runtime.mousaDaily35.getProfileSummary();
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':

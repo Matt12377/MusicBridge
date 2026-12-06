@@ -15,6 +15,7 @@ import type {
   RemoteCoreTunnelState,
   TrackSummary,
   LocalPlayAction, LocalPlayRequest, ArtistCatalogPlayRequest,
+  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
@@ -25,6 +26,9 @@ import HomeView from './components/HomeView.vue'
 import SafeArtwork from './components/SafeArtwork.vue'
 import NowPlayingView from './components/NowPlayingView.vue'
 import DailyRecommendationsView from './components/views/DailyRecommendationsView.vue'
+import MousaHeartsView from './components/views/MousaHeartsView.vue'
+import MousaDaily35View from './components/views/MousaDaily35View.vue'
+import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import SettingsView from './components/settings/SettingsView.vue'
 import PlaybackInspector from './components/inspector/PlaybackInspector.vue'
 import TrackTable from './components/media/TrackTable.vue'
@@ -1229,6 +1233,7 @@ const netease = useNeteaseLibrary({
     search.invalidateAccountScope()
     playback.invalidateCollectionOperation()
     recentTracks.value = []
+    mousaDaily35.resetOnAccountChange()
   },
   onError: recordActionError,
   accountMessage,
@@ -1295,6 +1300,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
+  'mousa-hearts': '红心歌单', 'mousa-daily35': '每日 35 首',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
   'roon-playlists': 'Roon 歌单', 'roon-favorites': '收藏', settings: '设置', queue: '播放队列',
@@ -1747,6 +1753,197 @@ function shufflePlayLiked(): void {
 
 async function playAllDailyRecommendations(): Promise<void> {
   await playback.playTracks(dailyRecommendations.value.tracks)
+}
+
+const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
+let mousaHeartsQueryTimer: ReturnType<typeof setTimeout> | undefined
+
+watch([currentView, desktopReadReady], ([view, ready]) => {
+  if (!ready) return
+  if (view === 'mousa-hearts') {
+    void mousaDaily35.loadHearts({ offset: 0 })
+  } else if (view === 'mousa-daily35') {
+    void mousaDaily35.loadDaily35()
+  }
+})
+
+watch(() => mousaDaily35.heartsSourceFilter.value, () => {
+  if (currentView.value === 'mousa-hearts' && desktopReadReady.value) {
+    void mousaDaily35.loadHearts({ offset: 0 })
+  }
+})
+
+watch(() => mousaDaily35.heartsQuery.value, () => {
+  if (mousaHeartsQueryTimer) clearTimeout(mousaHeartsQueryTimer)
+  if (currentView.value !== 'mousa-hearts' || !desktopReadReady.value) return
+  mousaHeartsQueryTimer = setTimeout(() => {
+    void mousaDaily35.loadHearts({ offset: 0 })
+  }, 220)
+})
+
+watch(
+  () => playbackState.value,
+  snapshot => {
+    if (!snapshot) return
+    if (snapshot.state === 'playing' && snapshot.positionMs > 0) {
+      mousaDaily35.observePlaybackProgress(snapshot.positionMs, snapshot.currentTrack?.durationMs)
+    }
+    if (snapshot.lastIssue?.code === 'ROON_TIMEOUT') {
+      mousaDaily35.recordSystemInterrupt('roon_timeout')
+    }
+  },
+)
+
+function recordingToNeteaseTrack(recording: MousaRecordingSummary): TrackSummary | null {
+  const neteaseSource = recording.sources.find(src => src.sourceKind === 'netease' && src.playable)
+  if (!neteaseSource) return null
+  return {
+    id: neteaseSource.sourceEntityId,
+    title: recording.title,
+    artists: [...recording.artists],
+    album: recording.album ?? '',
+    durationMs: recording.durationMs ?? 0,
+    ...(recording.artworkUrl ? { artworkUrl: recording.artworkUrl } : {}),
+  }
+}
+
+async function playMousaRecording(
+  recording: MousaRecordingSummary,
+  context: { origin: 'daily35' | 'heart-playlist'; issueId?: string; slotIndex?: number },
+): Promise<void> {
+  const neteaseTrack = recordingToNeteaseTrack(recording)
+  if (neteaseTrack) {
+    mousaDaily35.beginPlaybackSession({
+      recordingId: recording.recordingId,
+      origin: context.origin,
+      ...(context.issueId ? { issueId: context.issueId } : {}),
+      ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
+      ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
+    })
+    await playTrack(neteaseTrack)
+    return
+  }
+
+  const localSource = recording.sources.find(src => src.sourceKind === 'local' && src.playable && !src.isCueSegment)
+  if (localSource) {
+    try {
+      const [detail, target] = await Promise.all([
+        window.musicBridge.getLocalLibraryTrackDetail(localSource.sourceEntityId),
+        window.musicBridge.getLocalLibraryPlaybackTarget(),
+      ])
+      if (!target || !localWorkbenchDto.isLocalPlayTarget(target)) {
+        showToast('请先在顶部或设置中选择可用的 Roon 播放区域，再播放本地无损录音。')
+        return
+      }
+      const req: LocalPlayRequest = {
+        schema_version: '1.2',
+        request_id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `mousa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        route: 'roon_audio_input',
+        source_kind: 'local_file',
+        local_track_id: detail.track.id,
+        asset_id: detail.track.assetId,
+        expected_asset_revision: detail.asset.fileRevision,
+        target: { ...target },
+        action: 'PLAY_NOW',
+      }
+      mousaDaily35.beginPlaybackSession({
+        recordingId: recording.recordingId,
+        origin: context.origin,
+        ...(context.issueId ? { issueId: context.issueId } : {}),
+        ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
+        ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
+      })
+      await playback.playLocalLibrarySelection(req)
+      return
+    } catch (error) {
+      recordActionError(error)
+      return
+    }
+  }
+
+  showToast('该录音当前无可直播来源（未切分 CUE 或仅存元数据）。')
+}
+
+async function playMousaDaily35Item(item: MousaDaily35Item): Promise<void> {
+  await playMousaRecording(item.recording, {
+    origin: 'daily35',
+    ...(mousaDaily35.daily35Issue.value?.issueId ? { issueId: mousaDaily35.daily35Issue.value.issueId } : {}),
+    slotIndex: item.slotIndex,
+  })
+}
+
+async function playAllMousaRecordings(
+  recordings: readonly MousaRecordingSummary[],
+  origin: 'daily35' | 'heart-playlist',
+  shuffle: boolean,
+): Promise<void> {
+  if (!recordings.length) return
+  const list = [...recordings]
+  if (shuffle) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = list[i]!
+      list[i] = list[j]!
+      list[j] = tmp
+    }
+  }
+  const neteaseTracks = list
+    .map(recordingToNeteaseTrack)
+    .filter((t): t is TrackSummary => t !== null)
+  if (neteaseTracks.length) {
+    const firstRec = list.find(r => recordingToNeteaseTrack(r)?.id === neteaseTracks[0]!.id)
+    if (firstRec) {
+      mousaDaily35.beginPlaybackSession({
+        recordingId: firstRec.recordingId,
+        origin,
+        ...(origin === 'daily35' && mousaDaily35.daily35Issue.value?.issueId
+          ? { issueId: mousaDaily35.daily35Issue.value.issueId }
+          : {}),
+        ...(firstRec.durationMs ? { durationMs: firstRec.durationMs } : {}),
+      })
+    }
+    await playback.playTracks(neteaseTracks)
+    return
+  }
+  await playMousaRecording(list[0]!, { origin })
+}
+
+async function toggleMousaDaily35Heart(item: MousaDaily35Item): Promise<void> {
+  const preferredSource = item.recording.sources.find(s => s.sourceKind === 'netease')
+    ?? item.recording.sources.find(s => s.sourceKind === 'local')
+    ?? item.recording.sources[0]
+  if (!preferredSource) return
+  const versionLabel = item.recording.versionMarkers.join(' ')
+  await mousaDaily35.toggleHeart({
+    sourceKind: preferredSource.sourceKind,
+    sourceEntityId: preferredSource.sourceEntityId,
+    entityLevel: 'track',
+    liked: !item.aggregatedLiked,
+    title: item.recording.title,
+    artists: [...item.recording.artists],
+    ...(item.recording.album ? { album: item.recording.album } : {}),
+    ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
+    ...(item.recording.artworkUrl ? { artworkUrl: item.recording.artworkUrl } : {}),
+    ...(versionLabel ? { version: versionLabel } : {}),
+  })
+}
+
+async function unheartMousaSource(
+  entry: MousaHeartPlaylistEntry,
+  sourceKind: MousaHeartSourceKind,
+  sourceEntityId: string,
+): Promise<void> {
+  await mousaDaily35.toggleHeart({
+    sourceKind,
+    sourceEntityId,
+    entityLevel: 'track',
+    liked: false,
+    title: entry.recording.title,
+    artists: [...entry.recording.artists],
+    ...(entry.recording.album ? { album: entry.recording.album } : {}),
+  })
 }
 
 async function loadZones(): Promise<void> {
@@ -2221,6 +2418,43 @@ onUnmounted(() => {
           @queue="appendTrack"
           @play-all="playAllDailyRecommendations"
           @retry="refreshAccountProfile"
+        />
+
+        <MousaHeartsView
+          v-else-if="currentView === 'mousa-hearts'"
+          :page="mousaDaily35.heartsPage.value"
+          :loading="mousaDaily35.heartsLoading.value"
+          :syncing="mousaDaily35.heartsSyncing.value"
+          :error="mousaDaily35.heartsError.value"
+          :source-filter="mousaDaily35.heartsSourceFilter.value"
+          :query="mousaDaily35.heartsQuery.value"
+          @back="navigate('home')"
+          @update:source-filter="mousaDaily35.heartsSourceFilter.value = $event"
+          @update:query="mousaDaily35.heartsQuery.value = $event"
+          @sync="mousaDaily35.syncHearts()"
+          @open-daily35="navigateSource({ type: 'mousa-daily35' })"
+          @play="playMousaRecording($event, { origin: 'heart-playlist' })"
+          @play-all="playAllMousaRecordings(mousaDaily35.heartsPage.value.items.map(i => i.recording), 'heart-playlist', $event)"
+          @unheart-source="unheartMousaSource"
+          @load-more="mousaDaily35.loadHearts({ offset: mousaDaily35.heartsPage.value.items.length, append: true })"
+        />
+
+        <MousaDaily35View
+          v-else-if="currentView === 'mousa-daily35'"
+          :issue="mousaDaily35.daily35Issue.value"
+          :loading="mousaDaily35.daily35Loading.value"
+          :error="mousaDaily35.daily35Error.value"
+          :audition-exclude-mode="mousaDaily35.auditionExcludeMode.value"
+          @back="navigate('home')"
+          @refresh="mousaDaily35.loadDaily35()"
+          @sync-hearts="mousaDaily35.syncHearts()"
+          @open-hearts="navigateSource({ type: 'mousa-hearts' })"
+          @open-netease-daily="navigate('daily-recommendations')"
+          @toggle-audition-mode="mousaDaily35.setAuditionExcludeMode($event)"
+          @play="playMousaDaily35Item"
+          @play-all="playAllMousaRecordings((mousaDaily35.daily35Issue.value?.items ?? []).map(i => i.recording), 'daily35', $event)"
+          @toggle-heart="toggleMousaDaily35Heart"
+          @dislike="(recording, slotIndex) => mousaDaily35.dislikeRecording(recording, slotIndex)"
         />
 
         <section v-else-if="currentView === 'roon-albums'" class="view" aria-labelledby="roon-albums-heading">

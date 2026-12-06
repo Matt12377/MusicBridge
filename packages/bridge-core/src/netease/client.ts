@@ -253,6 +253,10 @@ interface NeteaseApiModule {
   album_new?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   toplist?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
   personal_fm?(params: Record<string, unknown>, options?: NeteaseRequestOptions): ApiResponse;
+  simi_song?(params: Record<string, unknown>): ApiResponse;
+  simi_artist?(params: Record<string, unknown>): ApiResponse;
+  simi_playlist?(params: Record<string, unknown>): ApiResponse;
+  artist_top_song?(params: Record<string, unknown>): ApiResponse;
 }
 
 const NETEASE_AXIOS_POOLED = Symbol.for('music-bridge.netease.axios-pooled');
@@ -900,6 +904,82 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
         'NetEase daily recommendations request failed',
         { cause: error, httpStatus: 503 },
       );
+    }
+  }
+
+  async getSimilarTracks(trackIdInput: string): Promise<readonly TrackSummary[]> {
+    const trackId = normalizeTrackId(trackIdInput);
+    const cookie = this.requireCookie();
+    const simiSong = this.api.simi_song;
+    if (!simiSong) return [];
+    try {
+      const response = await simiSong({ id: trackId, cookie });
+      const items = parseTrackSummaries(response);
+      this.rememberTracks(items);
+      return items;
+    } catch {
+      return [];
+    }
+  }
+
+  async getSimilarArtists(artistIdInput: string): Promise<readonly ArtistSummary[]> {
+    const artistId = normalizeTrackId(artistIdInput);
+    const cookie = this.requireCookie();
+    const simiArtist = this.api.simi_artist;
+    if (!simiArtist) return [];
+    try {
+      const response = await simiArtist({ id: artistId, cookie }) as { body?: { artists?: unknown[] }; artists?: unknown[] };
+      const rows = Array.isArray(response?.body?.artists)
+        ? response.body.artists
+        : Array.isArray(response?.artists)
+          ? response.artists
+          : [];
+      const result: ArtistSummary[] = [];
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as Record<string, unknown>;
+        const id = typeof r.id === 'number' && Number.isSafeInteger(r.id) && r.id > 0
+          ? String(r.id)
+          : typeof r.id === 'string' && /^\d+$/u.test(r.id) ? r.id : undefined;
+        const name = typeof r.name === 'string' && r.name.trim() ? r.name.trim() : undefined;
+        if (!id || !name) continue;
+        result.push({
+          id,
+          name,
+          ...(typeof r.picUrl === 'string' && r.picUrl.startsWith('http') ? { artworkUrl: r.picUrl.replace(/^http:/u, 'https:') } : {}),
+        });
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
+  async getSimilarPlaylists(trackIdInput: string): Promise<readonly PlaylistSummary[]> {
+    const trackId = normalizeTrackId(trackIdInput);
+    const cookie = this.requireCookie();
+    const simiPlaylist = this.api.simi_playlist;
+    if (!simiPlaylist) return [];
+    try {
+      const response = await simiPlaylist({ id: trackId, cookie });
+      return parsePlaylistSummaries(response);
+    } catch {
+      return [];
+    }
+  }
+
+  async getArtistTopTracks(artistIdInput: string): Promise<readonly TrackSummary[]> {
+    const artistId = normalizeTrackId(artistIdInput);
+    const cookie = this.requireCookie();
+    const artistTopSong = this.api.artist_top_song;
+    if (!artistTopSong) return [];
+    try {
+      const response = await artistTopSong({ id: artistId, cookie });
+      const items = parseTrackSummaries(response);
+      this.rememberTracks(items);
+      return items;
+    } catch {
+      return [];
     }
   }
 

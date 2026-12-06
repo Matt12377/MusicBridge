@@ -26,6 +26,7 @@ import { createMobileAuxiliaryListener } from './mobile-auxiliary-listener.js';
 import type { createMobileBonjourPublisher } from './mobile-bonjour.js';
 import type { MobileCollectionPort } from './mobile-collection-backend.js';
 import type { MobileRoonRemotePort } from './mobile-roon-remote-backend.js';
+import type { MobileDaily35Port } from './mobile-daily35-backend.js';
 
 type PairingBootstrap = ReturnType<typeof createMobilePairingBootstrap>;
 
@@ -53,6 +54,7 @@ export function createMobileConnectionSettings(options: {
   requestOwner(request: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult>;
   collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
+  daily35Port?: MobileDaily35Port;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
   isCoreReady(): boolean;
   resizeArtwork(bytes: Uint8Array, size: 96 | 256 | 512, providerInput?: true): Uint8Array;
@@ -165,6 +167,7 @@ export function createMobileConnectionSettings(options: {
       ...(options.requestContentRpc ? { enableContent: true, requestContentRpc: options.requestContentRpc } : {}),
       ...(options.collectionPort ? { collectionPort: options.collectionPort } : {}),
       ...(options.roonRemotePort ? { roonRemotePort: options.roonRemotePort } : {}),
+      ...(options.daily35Port ? { daily35Port: options.daily35Port } : {}),
       assertCurrent });
     const origin = `https://${pref.host}${pref.port === 443 ? '' : `:${pref.port}`}`;
     const pairing: PairingBootstrap | undefined = options.nearbyPairing ? createMobilePairingBootstrap({ auth: service.auth, serverId: identity.serverId,
@@ -189,7 +192,8 @@ export function createMobileConnectionSettings(options: {
       ...(service.contentBackend ? { content: service.contentBackend } : {}),
       ...(service.playlistManageBackend ? { playlistManage: service.playlistManageBackend } : {}),
       ...(service.collectionBackend ? { collection: service.collectionBackend } : {}),
-      ...(service.roonRemoteBackend ? { roonRemote: service.roonRemoteBackend } : {}), connection: connectionHttp };
+      ...(service.roonRemoteBackend ? { roonRemote: service.roonRemoteBackend } : {}),
+      ...(service.daily35Backend ? { daily35: service.daily35Backend } : {}), connection: connectionHttp };
     const createListener = (input: { host: string; port: number; tls: { key: string; cert: string } }) => createMobileHttpsServer({ ...sharedListenerOptions, ...input });
     const server = createListener({ tls: { key: identity.privateKeyPEM, cert: identity.certificatePEM }, host: pref.host, port: pref.port });
     const auxiliary = createMobileAuxiliaryListener({ primary, directory: path.join(options.directory, 'endpoint-identities'), protector: options.protector,

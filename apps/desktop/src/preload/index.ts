@@ -443,6 +443,14 @@ contextBridge.exposeInMainWorld(
     },
     (request) => invokePerformance('playback:set-mode', request),
     (request) => invokePerformance('desktop:personal-content', request),
+    {
+      listHearts: (request) => invokePerformance('mousaDaily35:hearts-list', request ?? {}),
+      toggleHeart: (request) => invokePerformance('mousaDaily35:hearts-toggle', request),
+      syncHearts: (request) => invokePerformance('mousaDaily35:hearts-sync', request ?? {}),
+      getIssue: (request) => invokePerformance('mousaDaily35:get-issue', request ?? {}),
+      submitFeedback: (request) => invokePerformance('mousaDaily35:submit-feedback', request),
+      getProfileSummary: () => invokePerformance('mousaDaily35:profile-summary', {}),
+    },
   ),
 )
 

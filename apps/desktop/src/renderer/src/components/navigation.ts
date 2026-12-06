@@ -8,6 +8,8 @@ export type ViewId =
   | 'search'
   | 'liked'
   | 'daily-recommendations'
+  | 'mousa-hearts'
+  | 'mousa-daily35'
   | 'playlists'
   | 'playlist-detail'
   | 'roon-albums'
@@ -32,6 +34,8 @@ export type SidebarSource =
   | { type: 'recording' }
   | { type: 'personal-playlists' }
   | { type: 'liked' }
+  | { type: 'mousa-hearts' }
+  | { type: 'mousa-daily35' }
   | { type: 'playlists' }
   | { type: 'playlist'; playlistId: string }
   | { type: 'roon-albums' }

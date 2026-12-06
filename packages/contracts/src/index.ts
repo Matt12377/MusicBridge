@@ -91,3 +91,4 @@ export * from './artist-catalog-api.js';
 export * from './mobile-artist-search.js';
 export * from './mobile-pairing-bootstrap.js';
 export * from './mobile-connection-paths.js';
+export * from './mousa-daily35.js';
