@@ -97,6 +97,20 @@ function onPointerCancel(): void {
 function onPointerLeave(): void {
   if (!dragging.value) hoverRatio.value = null
 }
+
+function onKeydown(event: KeyboardEvent): void {
+  if (props.disabled || props.durationMs <= 0) return
+  const step = Math.max(5000, Math.round(props.durationMs * 0.05))
+  const currentMs = Math.round(displayRatio.value * props.durationMs)
+  let nextMs: number | null = null
+  if (event.key === 'ArrowRight' || event.key === 'ArrowUp') nextMs = Math.min(props.durationMs, currentMs + step)
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') nextMs = Math.max(0, currentMs - step)
+  else if (event.key === 'Home') nextMs = 0
+  else if (event.key === 'End') nextMs = props.durationMs
+  if (nextMs === null) return
+  event.preventDefault()
+  emit('commit', nextMs)
+}
 </script>
 
 <template>
@@ -104,12 +118,20 @@ function onPointerLeave(): void {
     ref="trackEl"
     class="suno-waveform-scrubber"
     :class="{ 'is-playing': props.playing, 'is-disabled': props.disabled, 'is-dragging': dragging }"
-    aria-hidden="true"
+    role="slider"
+    aria-label="拖动播放进度"
+    :aria-valuemin="0"
+    :aria-valuemax="Math.max(1, props.durationMs)"
+    :aria-valuenow="Math.round(displayRatio * props.durationMs)"
+    :aria-valuetext="`${formatHoverTime(displayRatio)} / ${formatHoverTime(1)}`"
+    :aria-disabled="props.disabled || props.durationMs <= 0"
+    :tabindex="props.disabled || props.durationMs <= 0 ? -1 : 0"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
     @pointercancel="onPointerCancel"
     @pointerleave="onPointerLeave"
+    @keydown="onKeydown"
   >
     <span
       v-if="hoverRatio !== null && props.durationMs > 0"
@@ -146,6 +168,11 @@ function onPointerLeave(): void {
 .suno-waveform-scrubber.is-disabled {
   cursor: default;
   opacity: 0.55;
+}
+.suno-waveform-scrubber:focus-visible {
+  outline: 2px solid #ffb800;
+  outline-offset: 4px;
+  border-radius: 10px;
 }
 .suno-waveform-bar {
   flex: 1 1 0;

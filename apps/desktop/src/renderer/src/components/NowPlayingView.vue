@@ -181,7 +181,7 @@ const actualQualityDetail = computed(() => {
               @commit="commitSeekValue"
               @cancel="cancelSeek"
             />
-            <div class="now-playing-progress-track" :class="{ 'is-waveform-backed': isSunoStyle }" :style="{ '--progress-ratio': `${progressRatio * 100}%` }">
+            <div v-else class="now-playing-progress-track" :style="{ '--progress-ratio': `${progressRatio * 100}%` }">
               <span class="now-playing-progress-visual" aria-hidden="true"></span>
               <progress aria-label="播放进度" :max="Math.max(durationMs, 1)" :value="progressMs">{{ progressMs }}</progress>
               <input class="now-playing-progress-input" type="range" aria-label="拖动播放进度" :min="0" :max="Math.max(durationMs, 1)" :value="progressMs" :disabled="!props.seekAllowed || !props.currentTrack || durationMs <= 0" @input="previewSeek" @change="commitSeek" @pointercancel="cancelSeek" />
