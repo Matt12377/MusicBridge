@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalLyricsMatchSnapshot, LyricsSnapshot, PlaybackIssue, PlaybackSnapshot, TrackSummary } from '@music-bridge/contracts'
 import SidebarIcon from './sidebar/SidebarIcon.vue'
 import TrackArtwork from './TrackArtwork.vue'
 import LyricsLines from './LyricsLines.vue'
 import LocalLyricsMatchDrawer from './LocalLyricsMatchDrawer.vue'
+import WaveformScrubber from './player/WaveformScrubber.vue'
+import { appearanceKey } from '../appearance.js'
 import { createPlaybackClock } from './player/playbackClock.js'
 import { audioQualityDetails, playbackSourceLabel } from './player/details.js'
 import { roonQueueContextStatus } from '../roon-queue-context-status.js'
@@ -39,6 +41,9 @@ const emit = defineEmits<{
   'revoke-lyrics-match': []
 }>()
 
+const appearance = inject(appearanceKey, undefined)
+const isSunoStyle = computed(() => appearance?.style.value === 'suno')
+const isPlaying = computed(() => props.playbackState?.state === 'playing')
 const qualityDetailsOpen = ref(false)
 const contextStatus = computed(() => roonQueueContextStatus(props.playbackState?.queue.context))
 const lyricsMatchOpen = ref(false)
@@ -73,20 +78,26 @@ function readSeekValue(event: Event): number {
   const value = Number(target.value)
   return Number.isFinite(value) ? Math.max(0, Math.round(value)) : progressMs.value
 }
-function previewSeek(event: Event): void {
+function previewSeekValue(value: number): void {
   seeking.value = true
-  clock.preview(readSeekValue(event), performance.now()); progressMs.value = clock.read(performance.now())
+  clock.preview(Math.max(0, Math.round(value)), performance.now()); progressMs.value = clock.read(performance.now())
 }
-function commitSeek(event: Event): void {
+function commitSeekValue(value: number): void {
   if (!props.seekAllowed || durationMs.value <= 0) { cancelSeek(); return }
   seeking.value = false
-  const value = Math.min(readSeekValue(event), durationMs.value)
-  const token = clock.preview(value, performance.now())
+  const clamped = Math.min(Math.max(0, Math.round(value)), durationMs.value)
+  const token = clock.preview(clamped, performance.now())
   progressMs.value = clock.read(performance.now())
-  emit('seek', value, confirmed => {
+  emit('seek', clamped, confirmed => {
     if (disposed) return
     clock.settle(token, confirmed, performance.now()); progressMs.value = clock.read(performance.now())
   })
+}
+function previewSeek(event: Event): void {
+  previewSeekValue(readSeekValue(event))
+}
+function commitSeek(event: Event): void {
+  commitSeekValue(readSeekValue(event))
 }
 function cancelSeek(): void { seeking.value = false; clock.cancel(performance.now()); progressMs.value = clock.read(performance.now()) }
 function startProgressInterpolation(): void {
@@ -141,22 +152,36 @@ const actualQualityDetail = computed(() => {
 </script>
 
 <template>
-  <section class="now-playing-fullscreen" aria-labelledby="listening-heading">
+  <section class="now-playing-fullscreen" :data-playing="isPlaying" aria-labelledby="listening-heading">
     <header class="now-playing-header">
       <button type="button" class="now-playing-back" aria-label="退出全屏播放" @click="emit('back')"><span aria-hidden="true">←</span><span>返回</span></button>
     </header>
 
     <div class="now-playing-stage now-playing-immersive">
       <div class="now-playing-art-column">
-        <TrackArtwork class="now-playing-art" :track="props.currentTrack" :alt="`${props.currentTrack?.title ?? ''} 封面`" :width="768" :height="768" eager />
+        <div class="now-playing-art-stage">
+          <span class="now-playing-art-halo" aria-hidden="true"></span>
+          <TrackArtwork class="now-playing-art" :track="props.currentTrack" :alt="`${props.currentTrack?.title ?? ''} 封面`" :width="768" :height="768" eager />
+        </div>
         <div class="now-playing-copy">
           <div class="now-playing-track-heading">
-            <p class="section-kicker">正在播放</p>
+            <p class="section-kicker">正在播放 <span class="mb-live-eq" :data-playing="isPlaying" aria-hidden="true"><i></i><i></i><i></i><i></i></span></p>
             <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="props.currentTrack && props.trackLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': props.trackLikeState === 'liked' }" :disabled="props.trackLikeState === 'loading'" :aria-pressed="props.trackLikeState === 'liked'" aria-label="喜欢这首歌" @click="emit('toggle-like')">{{ props.trackLikeState === 'liked' ? '♥' : '♡' }}</button></div>
             <p class="artist-line">{{ props.currentTrack ? `${props.currentTrack.artists.join('、')} · ${props.currentTrack.album}` : '从歌曲列表选择内容开始。' }}</p>
           </div>
           <div class="now-playing-progress" aria-label="播放进度">
-            <div class="now-playing-progress-track" :style="{ '--progress-ratio': `${progressRatio * 100}%` }">
+            <WaveformScrubber
+              v-if="isSunoStyle"
+              :track-seed="props.currentTrack?.id ?? 'idle'"
+              :progress-ratio="progressRatio"
+              :duration-ms="durationMs"
+              :playing="isPlaying"
+              :disabled="!props.seekAllowed || !props.currentTrack || durationMs <= 0"
+              @preview="previewSeekValue"
+              @commit="commitSeekValue"
+              @cancel="cancelSeek"
+            />
+            <div class="now-playing-progress-track" :class="{ 'is-waveform-backed': isSunoStyle }" :style="{ '--progress-ratio': `${progressRatio * 100}%` }">
               <span class="now-playing-progress-visual" aria-hidden="true"></span>
               <progress aria-label="播放进度" :max="Math.max(durationMs, 1)" :value="progressMs">{{ progressMs }}</progress>
               <input class="now-playing-progress-input" type="range" aria-label="拖动播放进度" :min="0" :max="Math.max(durationMs, 1)" :value="progressMs" :disabled="!props.seekAllowed || !props.currentTrack || durationMs <= 0" @input="previewSeek" @change="commitSeek" @pointercancel="cancelSeek" />

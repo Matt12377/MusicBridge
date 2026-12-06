@@ -57,7 +57,10 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
         <button type="button" class="player-track player-track-button" aria-label="打开正在播放" @click="emit('open-now-playing')">
           <TrackArtwork class="player-art" :track="currentTrack" alt="" :width="96" :height="96" eager />
           <div class="player-track-copy">
-            <strong>{{ currentTrack.title }}</strong>
+            <strong class="player-track-title-row">
+              <span class="player-track-title-text">{{ currentTrack.title }}</span>
+              <span class="mb-live-eq" :data-playing="playbackState?.state === 'playing'" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            </strong>
             <small>{{ currentTrack.artists.join('、') }}<template v-if="currentTrack.album"> — {{ currentTrack.album }}</template></small>
             <span class="visually-hidden" aria-label="文件与来源音质参数">{{ playbackState?.source === 'local_file' ? audioQualityDetails(playbackState).file : qualityDetails(playbackState ?? {}) }}</span>
           </div>

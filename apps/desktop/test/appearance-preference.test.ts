@@ -30,3 +30,39 @@ test('本地存储不可用时仍能切换，异常不会阻断应用启动', ()
   assert.doesNotThrow(() => pref.select('dark'))
   assert.equal(pref.theme.value, 'dark')
 })
+
+test('界面风格默认原版，支持切换并持久化 apple 与 suno，非法值回退 classic', () => {
+  for (const [stored, expected] of [[null, 'classic'], ['classic', 'classic'], ['apple', 'apple'], ['suno', 'suno'], ['neon', 'classic']]) {
+    const applied: string[] = []
+    const pref = createAppearancePreference({
+      read: () => 'light',
+      write: () => {},
+      apply: () => {},
+      readStyle: () => stored,
+      writeStyle: () => {},
+      applyStyle: (style, theme) => applied.push(`${style}:${theme}`),
+    })
+    assert.equal(pref.style.value, expected)
+    assert.deepEqual(applied, [`${expected}:light`])
+  }
+
+  let storedStyle: string | null = null
+  const writtenStyles: string[] = []
+  const appliedStyles: string[] = []
+  const deps = {
+    read: () => 'light',
+    write: () => {},
+    apply: () => {},
+    readStyle: () => storedStyle,
+    writeStyle: (value: string) => { storedStyle = value; writtenStyles.push(value) },
+    applyStyle: (style: string, theme: string) => appliedStyles.push(`${style}:${theme}`),
+  }
+  const pref = createAppearancePreference(deps)
+  pref.selectStyle('apple')
+  pref.selectStyle('apple')
+  pref.select('dark')
+  pref.selectStyle('suno')
+  assert.deepEqual(writtenStyles, ['apple', 'suno'])
+  assert.deepEqual(appliedStyles, ['classic:light', 'apple:light', 'apple:dark', 'suno:dark'])
+  assert.equal(createAppearancePreference(deps).style.value, 'suno')
+})

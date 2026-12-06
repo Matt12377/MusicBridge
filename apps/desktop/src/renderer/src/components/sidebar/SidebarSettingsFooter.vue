@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import SidebarIcon from './SidebarIcon.vue'
+import UiStyleSwitcher from './UiStyleSwitcher.vue'
 
 const props = defineProps<{
   expanded: boolean
@@ -13,6 +14,7 @@ const emit = defineEmits<{
 
 <template>
   <footer class="sidebar-settings-footer" :class="{ 'is-collapsed': !props.expanded }">
+    <UiStyleSwitcher :expanded="props.expanded" />
     <button
       type="button"
       class="sidebar-settings-button"
