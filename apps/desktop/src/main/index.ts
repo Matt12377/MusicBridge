@@ -2458,10 +2458,10 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
   nativeTheme.themeSource = 'light'
   const window = new BrowserWindow({
     title: DISPLAY_NAME,
-    width: 960,
-    height: 640,
-    minWidth: 720,
-    minHeight: 480,
+    width: 1180,
+    height: 760,
+    minWidth: 960,
+    minHeight: 620,
     // E2E 默认不弹出原生窗口；后台仍渲染，保留截图和 DOM 键盘测试。
     show: !!collectionScaleProbe || !!collectionReadonlyProbe || !!packagedRendererProbe || !isStartupTest && !isUiE2e,
     backgroundColor: '#f2edf1',

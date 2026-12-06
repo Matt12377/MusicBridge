@@ -2,9 +2,9 @@
 import { LOCAL_ALBUM_TRACE_PREFIX, readLocalAlbumSafeMarker, copyLocalAlbumSafeTrace } from '../../shared/library-read-trace.js'
 import { logLibraryOperation } from '../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { restoreRemoteTarget, reconnectRemoteTarget } from './remote-core-preferences.js'
-import { APPEARANCE_STORAGE_KEY } from './appearance.js'
+import { APPEARANCE_STORAGE_KEY, appearanceKey } from './appearance.js'
 
 import type {
   PlaybackQualityPreference,
@@ -1722,6 +1722,29 @@ function appendAllPlaylist(): void {
   )
 }
 
+const appearancePreference = inject(appearanceKey, undefined)
+const isAppleUiStyle = computed(() => appearancePreference?.style.value === 'apple')
+
+function shuffleTracksAndPlay(items: readonly TrackSummary[] | undefined): void {
+  if (!items?.length) return
+  const shuffled = [...items]
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = shuffled[i]!
+    shuffled[i] = shuffled[j]!
+    shuffled[j] = tmp
+  }
+  void playback.playTracks(shuffled)
+}
+
+function shufflePlayPlaylist(): void {
+  shuffleTracksAndPlay(selectedPlaylist.value?.tracks.items)
+}
+
+function shufflePlayLiked(): void {
+  shuffleTracksAndPlay(likedPage.value.items)
+}
+
 async function playAllDailyRecommendations(): Promise<void> {
   await playback.playTracks(dailyRecommendations.value.tracks)
 }
@@ -2378,7 +2401,15 @@ onUnmounted(() => {
 
         <section v-else-if="currentView === 'liked'" class="view view-library view-liked" aria-labelledby="liked-heading">
           <div class="liked-hero">
-            <div class="view-heading"><div><p class="section-kicker">Mousa</p><h2 id="liked-heading">我喜欢的音乐</h2><p class="lede">{{ likedPage.total }} 首歌曲</p></div><div class="button-row"><button type="button" class="primary-button" :disabled="!likedPage.items.length" @click="playAllLiked">播放全部</button><button type="button" class="secondary-button" :disabled="!likedPage.items.length" @click="appendAllLiked">加入队列</button></div></div>
+            <div class="view-heading">
+              <div><p class="section-kicker">Mousa</p><h2 id="liked-heading">我喜欢的音乐</h2><p class="lede">{{ likedPage.total }} 首歌曲</p></div>
+              <div class="button-row apple-playlist-actions">
+                <button v-if="isAppleUiStyle" type="button" class="apple-circle-action" aria-label="随机播放" title="随机播放" :disabled="!likedPage.items.length" @click="shufflePlayLiked"><i class="bi bi-shuffle" aria-hidden="true"></i></button>
+                <button type="button" class="primary-button" :disabled="!likedPage.items.length" @click="playAllLiked"><i v-if="isAppleUiStyle" class="bi bi-play-fill" aria-hidden="true"></i>{{ isAppleUiStyle ? '播放' : '播放全部' }}</button>
+                <button v-if="isAppleUiStyle" type="button" class="apple-circle-action" aria-label="加入队列" title="加入队列" :disabled="!likedPage.items.length" @click="appendAllLiked"><i class="bi bi-music-note-list" aria-hidden="true"></i></button>
+                <button v-else type="button" class="secondary-button" :disabled="!likedPage.items.length" @click="appendAllLiked">加入队列</button>
+              </div>
+            </div>
           </div>
           <p v-if="likedError" class="persistent-error">{{ likedError === 'auth-required' ? '请先登录音乐服务，再打开我喜欢的音乐。' : likedError === 'auth-expired' ? '登录已过期，请从侧栏账户菜单重新登录。' : '我喜欢的音乐暂时不可用，请稍后重试。' }}<button type="button" class="inline-action" @click="loadLiked()">重试</button></p>
           <LibraryRefreshNotice :message="netease.likedRefreshError.value" @retry="loadLiked" />
@@ -2393,7 +2424,7 @@ onUnmounted(() => {
         </section>
 
         <section v-else-if="currentView === 'playlist-detail'" class="view view-playlist" aria-labelledby="playlist-heading">
-          <button type="button" class="back-link" @click="navigateSource({ type: 'playlists' })">← 所有歌单</button>
+          <button type="button" class="back-link" :aria-label="isAppleUiStyle ? '返回所有歌单' : undefined" @click="navigateSource({ type: 'playlists' })"><i v-if="isAppleUiStyle" class="bi bi-chevron-left" aria-hidden="true"></i><template v-else>← 所有歌单</template></button>
           <p v-if="playlistDetailError === 'auth-required'" class="persistent-error">请先登录音乐服务，再打开歌单。</p>
           <p v-else-if="playlistDetailError === 'auth-expired'" class="persistent-error">登录已过期，请从侧栏账户菜单重新登录。</p>
           <p v-else-if="playlistDetailError === 'generic'" class="persistent-error">歌单暂时无法加载，请稍后重试。</p>
@@ -2401,7 +2432,18 @@ onUnmounted(() => {
           <template v-else-if="selectedPlaylist">
             <div class="playlist-detail-hero">
               <SafeArtwork class="playlist-detail-art" :src="selectedPlaylist.artworkUrl" alt="" fallback="♫" />
-              <div class="playlist-detail-copy"><p class="section-kicker">歌单</p><h2 id="playlist-heading">{{ selectedPlaylist.name }}</h2><p class="lede">{{ selectedPlaylist.description || '来自你的音乐收藏。' }}</p><span class="playlist-count">{{ selectedPlaylist.trackCount }} 首歌曲</span><div class="button-row"><button type="button" class="primary-button" :disabled="!selectedPlaylist.tracks.items.length" @click="playAllPlaylist">播放全部</button><button type="button" class="secondary-button" :disabled="!selectedPlaylist.tracks.items.length" @click="appendAllPlaylist">加入队列</button></div></div>
+              <div class="playlist-detail-copy">
+                <p class="section-kicker">歌单</p>
+                <h2 id="playlist-heading">{{ selectedPlaylist.name }}</h2>
+                <p v-if="!isAppleUiStyle || selectedPlaylist.description" class="lede">{{ selectedPlaylist.description || '来自你的音乐收藏。' }}</p>
+                <span class="playlist-count">{{ selectedPlaylist.trackCount }} 首歌曲</span>
+                <div class="button-row apple-playlist-actions">
+                  <button v-if="isAppleUiStyle" type="button" class="apple-circle-action" aria-label="随机播放" title="随机播放" :disabled="!selectedPlaylist.tracks.items.length" @click="shufflePlayPlaylist"><i class="bi bi-shuffle" aria-hidden="true"></i></button>
+                  <button type="button" class="primary-button" :disabled="!selectedPlaylist.tracks.items.length" @click="playAllPlaylist"><i v-if="isAppleUiStyle" class="bi bi-play-fill" aria-hidden="true"></i>{{ isAppleUiStyle ? '播放' : '播放全部' }}</button>
+                  <button v-if="isAppleUiStyle" type="button" class="apple-circle-action" aria-label="加入队列" title="加入队列" :disabled="!selectedPlaylist.tracks.items.length" @click="appendAllPlaylist"><i class="bi bi-music-note-list" aria-hidden="true"></i></button>
+                  <button v-else type="button" class="secondary-button" :disabled="!selectedPlaylist.tracks.items.length" @click="appendAllPlaylist">加入队列</button>
+                </div>
+              </div>
             </div>
             <LibraryRefreshNotice :message="netease.playlistRefreshError.value" :legacy="!selectedPlaylist.snapshotVersion" :pending="playlistInitialLoading" @retry="retryPlaylist" />
             <TrackTable v-model:scroll-top="playlistTableScrollTop" :tracks="selectedPlaylist.tracks.items" :initial-loading="playlistInitialLoading" :loading-more="playlistLoadingMore" :load-more-error="playlistLoadMoreError" :total="selectedPlaylist.tracks.total" :has-more="selectedPlaylist.tracks.hasMore" empty-title="歌单为空" empty-copy="这个歌单暂时没有可显示的歌曲。" @play="playPlaylistTrack" @queue="appendTrack" @play-next="insertTrackNext" @load-more="playlistPageAt(selectedPlaylist.tracks.offset + selectedPlaylist.tracks.limit)" />

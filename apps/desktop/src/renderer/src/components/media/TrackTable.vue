@@ -54,13 +54,18 @@ const virtualScrollTop = ref(0)
 const virtualViewportHeight = ref(620)
 const VIRTUALIZATION_THRESHOLD = 200
 const TRACK_ROW_HEIGHT = 84
+const APPLE_TRACK_ROW_HEIGHT = 52
+const readIsAppleStyle = (): boolean => typeof document !== 'undefined' && document.documentElement?.dataset?.uiStyle === 'apple'
+const isAppleStyle = ref(readIsAppleStyle())
+const effectiveRowHeight = computed(() => (isAppleStyle.value && !props.rangeWindow ? APPLE_TRACK_ROW_HEIGHT : TRACK_ROW_HEIGHT))
+let styleObserver: MutationObserver | undefined
 const rowCount = computed(() => props.rangeWindow?.total ?? props.tracks.length)
 const isVirtualized = computed(() => props.rangeWindow !== undefined || props.tracks.length > VIRTUALIZATION_THRESHOLD)
 const virtualWindow = computed(() => calculateVirtualWindow(
   rowCount.value,
   virtualScrollTop.value,
   virtualViewportHeight.value,
-  TRACK_ROW_HEIGHT,
+  effectiveRowHeight.value,
 ))
 const renderedTracks = computed(() => isVirtualized.value
   ? props.tracks.slice(virtualWindow.value.start, virtualWindow.value.end)
@@ -157,6 +162,11 @@ function observeSentinel(): void {
 
 onMounted(() => {
   document.addEventListener('click', closeContextMenu)
+  isAppleStyle.value = readIsAppleStyle()
+  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+    styleObserver = new MutationObserver(() => { isAppleStyle.value = readIsAppleStyle() })
+    styleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ui-style'] })
+  }
   void nextTick(() => {
     restoreVirtualScroll()
     observeSentinel()
@@ -176,6 +186,7 @@ watch(() => [virtualWindow.value.start, virtualWindow.value.end, props.rangeWind
 }, { immediate: true })
 onUnmounted(() => {
   document.removeEventListener('click', closeContextMenu)
+  styleObserver?.disconnect()
   observer?.disconnect()
 })
 </script>
@@ -191,7 +202,11 @@ onUnmounted(() => {
     <div v-else ref="virtualViewport" class="track-table" :class="{ 'is-virtualized': isVirtualized, 'is-range-window': !!props.rangeWindow, 'track-table-no-artwork': !props.showArtwork, 'has-row-leading': !!$slots['row-leading'] }" role="table" aria-label="歌曲列表" :aria-colcount="$slots['row-leading'] ? 4 : 3" :aria-rowcount="props.rangeWindow ? rowCount + 1 : undefined" @scroll="onVirtualScroll">
       <div class="track-table-header" role="row">
         <span v-if="$slots['row-leading']" role="columnheader">选择</span>
-        <span role="columnheader">歌曲</span><span role="columnheader">时长</span><span role="columnheader">操作</span>
+        <span class="track-header-song" role="columnheader">歌曲</span>
+        <span class="track-header-artist" aria-hidden="true">艺人</span>
+        <span class="track-header-album" aria-hidden="true">专辑</span>
+        <span class="track-header-duration" role="columnheader">时长</span>
+        <span class="track-header-actions" role="columnheader">操作</span>
       </div>
       <div v-if="isVirtualized" aria-hidden="true" :style="{ height: `${virtualWindow.topSpacer}px` }"></div>
       <template v-for="entry in renderedRows" :key="entry.track?.id ?? `loading-${entry.index}`">
@@ -209,6 +224,7 @@ onUnmounted(() => {
         <span v-else class="track-index" aria-hidden="true"><span class="track-number">{{ entry.index + 1 }}</span><span class="track-play-mark">▶</span></span>
         <TrackArtwork v-if="props.showArtwork" class="track-art" :track="entry.track" alt="" aria-hidden="true" />
         <span class="track-copy" role="cell"><strong>{{ entry.track.title }}</strong><small>{{ entry.track.artists.join('、') }}<span v-if="entry.track.album" class="track-inline-album"> · {{ entry.track.album }}</span></small><span v-if="entry.track.version || props.matchStates?.[entry.track.id] === 'CONFIRMED' || props.matchStates?.[entry.track.id] === 'POSSIBLE'" class="track-quality-details"><span v-if="entry.track.version">{{ entry.track.version }}</span><span v-if="props.matchStates?.[entry.track.id] === 'CONFIRMED'" class="track-source-badge">Roon 已匹配</span><span v-else-if="props.matchStates?.[entry.track.id] === 'POSSIBLE'" class="track-source-badge is-muted" title="存在多个候选，保持 Provider 播放">Smart 匹配不唯一</span></span></span>
+        <span class="track-artist-col" aria-hidden="true">{{ entry.track.artists.join('、') }}</span>
         <span class="track-album" aria-hidden="true">{{ entry.track.album }}</span>
         <span class="track-duration" role="cell">{{ formatDuration(entry.track.durationMs) }}</span>
         <span class="row-actions" role="cell">
@@ -250,6 +266,7 @@ onUnmounted(() => {
 
 <style scoped>
 .track-table .track-table-header, .track-table .placeholder-cell { display: flex !important; position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.track-artist-col { display: none; }
 .track-table.is-range-window .track-row { height: 84px; min-height: 84px; grid-template-columns: 24px 64px minmax(0, 1fr) 60px 142px; }
 .track-table.is-range-window.track-table-no-artwork .track-row { grid-template-columns: 24px minmax(0, 1fr) 60px 142px; }
 .track-table.is-range-window.has-row-leading .track-row { grid-template-columns: 44px 64px minmax(0, 1fr) 60px 142px; }

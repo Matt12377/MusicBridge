@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed, inject, ref } from 'vue'
 import type { DailyRecommendationTrack } from '@music-bridge/contracts'
+import { appearanceKey } from '../../appearance.js'
 import SafeArtwork from '../SafeArtwork.vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
@@ -18,6 +20,18 @@ const emit = defineEmits<{
   'open-settings': []
   retry: []
 }>()
+
+const appearance = inject(appearanceKey, undefined)
+const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const dailyShelf = ref<HTMLElement | null>(null)
+const visibleDailyTracks = computed(() => isAppleStyle.value ? props.tracks.slice(0, 15) : props.tracks.slice(0, 5))
+
+function scrollDailyShelf(direction: -1 | 1): void {
+  const container = dailyShelf.value
+  if (!container || typeof container.scrollBy !== 'function') return
+  const step = Math.max(320, Math.round(container.clientWidth * 0.78))
+  container.scrollBy({ left: direction * step, behavior: 'smooth' })
+}
 
 function formatDayKey(dayKey: string): string {
   const parts = dayKey.split('-')
@@ -40,13 +54,18 @@ function formatDayKey(dayKey: string): string {
     </div>
 
     <div v-if="props.state === 'loading'" class="daily-recommendation-grid daily-recommendation-grid-loading" aria-label="正在读取每日推荐">
-      <span v-for="index in 5" :key="index" class="daily-recommendation-skeleton"></span>
+      <template v-if="isAppleStyle"><span v-for="index in 8" :key="index" class="daily-recommendation-skeleton"></span></template>
+      <template v-else><span v-for="index in 5" :key="index" class="daily-recommendation-skeleton"></span></template>
     </div>
-    <div v-else-if="props.tracks.length" class="daily-recommendation-grid" aria-label="每日推荐歌曲">
-      <button v-for="track in props.tracks.slice(0, 5)" :key="track.id" type="button" class="daily-recommendation-tile" :aria-label="'播放 ' + track.title" @click="emit('play', track)">
-        <span class="home-cover-frame"><SafeArtwork class="daily-recommendation-art" :src="track.artworkUrl" :alt="track.title + ' 封面'" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
-        <span class="daily-recommendation-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small><em v-if="track.recommendationReason" class="visually-hidden">{{ track.recommendationReason }}</em></span>
-      </button>
+    <div v-else-if="props.tracks.length" class="apple-shelf-wrap">
+      <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-prev" aria-label="向左滚动每日推荐" @click="scrollDailyShelf(-1)"><SidebarIcon name="chevron-left" :size="16" /></button>
+      <div ref="dailyShelf" class="daily-recommendation-grid" aria-label="每日推荐歌曲">
+        <button v-for="track in visibleDailyTracks" :key="track.id" type="button" class="daily-recommendation-tile" :aria-label="'播放 ' + track.title" @click="emit('play', track)">
+          <span class="home-cover-frame"><SafeArtwork class="daily-recommendation-art" :src="track.artworkUrl" :alt="track.title + ' 封面'" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
+          <span class="daily-recommendation-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small><em v-if="track.recommendationReason" class="visually-hidden">{{ track.recommendationReason }}</em></span>
+        </button>
+      </div>
+      <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-next" aria-label="向右滚动每日推荐" @click="scrollDailyShelf(1)"><SidebarIcon name="chevron-right" :size="16" /></button>
     </div>
     <div v-else-if="props.state === 'error'" class="daily-recommendation-message">
       <div><strong>每日推荐暂时不可用</strong><p>{{ props.error ?? '请稍后重试，登录状态不会因此丢失。' }}</p></div>

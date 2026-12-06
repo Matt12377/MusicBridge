@@ -22,6 +22,9 @@ import * as libraryOperationLog from '../../../packages/bridge-core/src/shared/l
 import * as gridArtworkCache from '../src/renderer/src/composables/application/local-library-browser/grid-artwork-cache.js'
 import * as gridDisplayBudget from '../src/renderer/src/composables/application/local-library-browser/grid-display-budget.js'
 import * as localAlbumWorkbenchPresentation from '../src/renderer/src/components/library/local-browser/presentation.js'
+import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
+import * as mosaicArtworkStore from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
+import * as appearanceModule from '../src/renderer/src/appearance.js'
 import * as gridWindow from '../src/renderer/src/composables/useGridWindow.js'
 import * as localArtwork from '../src/renderer/src/composables/application/useLocalArtwork.js'
 import * as localRelocation from '../src/renderer/src/composables/application/useLocalRelocationPlans.js'
@@ -89,6 +92,9 @@ async function mounted(t: test.TestContext, file: string, initial: Record<string
       if (name.endsWith('/local-library-browser/grid-artwork-cache.js')) return gridArtworkCache
       if (name.endsWith('/local-library-browser/grid-display-budget.js')) return gridDisplayBudget
       if (name.endsWith('/useGridWindow.js')) return gridWindow
+      if (name.endsWith('/appearance.js')) return appearanceModule
+      if (name === './mosaicLayout.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicLayout
+      if (name === './mosaicArtworkStore.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicArtworkStore
       if (name === './presentation.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return localAlbumWorkbenchPresentation
       return localRequire(name)
     }
