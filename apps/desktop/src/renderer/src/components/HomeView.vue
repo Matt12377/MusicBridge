@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, inject, ref } from 'vue'
 import type { DailyRecommendationTrack, TrackSummary } from '@music-bridge/contracts'
 import type { HomeRecommendationState } from '../composables/homeRecommendations.js'
 import type { ViewId } from './navigation.js'
+import { appearanceKey } from '../appearance.js'
 import DailyRecommendationsSection from './home/DailyRecommendationsSection.vue'
 import SafeArtwork from './SafeArtwork.vue'
 import SidebarIcon from './sidebar/SidebarIcon.vue'
@@ -33,6 +34,17 @@ const emit = defineEmits<{
   'retry-daily': []
 }>()
 
+const appearance = inject(appearanceKey, undefined)
+const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const likedShelf = ref<HTMLElement | null>(null)
+const playlistShelf = ref<HTMLElement | null>(null)
+
+function scrollShelf(container: HTMLElement | null, direction: -1 | 1): void {
+  if (!container || typeof container.scrollBy !== 'function') return
+  const step = Math.max(320, Math.round(container.clientWidth * 0.78))
+  container.scrollBy({ left: direction * step, behavior: 'smooth' })
+}
+
 const playlistCoverTracks = computed(() => props.playlistTracks)
 const likedErrorMessage = computed(() => {
   if (!props.likedError) return '请稍后重试。'
@@ -49,7 +61,7 @@ const likedErrorMessage = computed(() => {
     <header class="home-browse-header">
       <div>
         <p class="section-kicker">Mousa</p>
-        <h2 id="home-heading">{{ props.greeting }}</h2>
+        <h2 id="home-heading">{{ isAppleStyle ? '主页' : props.greeting }}</h2>
         <p class="lede">让音乐，为此刻添一点颜色。</p>
       </div>
     </header>
@@ -73,11 +85,15 @@ const likedErrorMessage = computed(() => {
         <button type="button" class="text-button" @click="emit('navigate', 'liked')">查看全部 →</button>
       </div>
       <div v-if="props.likedState === 'loading'" class="home-cover-wall home-cover-wall-loading" aria-label="正在读取收藏" aria-busy="true"><span v-for="index in 5" :key="index" class="home-cover-skeleton"></span></div>
-      <div v-else-if="props.likedState === 'ready' && props.likedTracks.length" class="home-cover-wall" aria-label="我喜欢的音乐封面">
-        <button v-for="track in props.likedTracks.slice(0, 12)" :key="track.id" type="button" class="home-cover-card" :aria-label="`播放 ${track.title}`" @click="emit('play', track)">
-          <span class="home-cover-frame"><SafeArtwork class="home-cover-art" :src="track.artworkUrl" :alt="`${track.title} 封面`" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
-          <span class="home-cover-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small></span>
-        </button>
+      <div v-else-if="props.likedState === 'ready' && props.likedTracks.length" class="apple-shelf-wrap">
+        <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-prev" aria-label="向左滚动我喜欢的音乐" @click="scrollShelf(likedShelf, -1)"><SidebarIcon name="chevron-left" :size="16" /></button>
+        <div ref="likedShelf" class="home-cover-wall" aria-label="我喜欢的音乐封面">
+          <button v-for="track in props.likedTracks.slice(0, 12)" :key="track.id" type="button" class="home-cover-card" :aria-label="`播放 ${track.title}`" @click="emit('play', track)">
+            <span class="home-cover-frame"><SafeArtwork class="home-cover-art" :src="track.artworkUrl" :alt="`${track.title} 封面`" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
+            <span class="home-cover-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small></span>
+          </button>
+        </div>
+        <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-next" aria-label="向右滚动我喜欢的音乐" @click="scrollShelf(likedShelf, 1)"><SidebarIcon name="chevron-right" :size="16" /></button>
       </div>
       <div v-else-if="props.likedState === 'unauthorized'" class="empty-collection"><span class="empty-glyph" aria-hidden="true">♫</span><div><strong>登录后查看收藏</strong><p>登录网易云后，你喜欢的音乐会出现在这里。</p></div><button type="button" class="secondary-button" @click="emit('open-settings')">去登录</button></div>
       <div v-else-if="props.likedState === 'error'" class="empty-collection"><span class="empty-glyph" aria-hidden="true">!</span><div><strong>收藏暂时不可用</strong><p>{{ likedErrorMessage }}</p></div><button type="button" class="secondary-button" @click="emit('navigate', 'liked')">重试</button></div>
@@ -90,11 +106,15 @@ const likedErrorMessage = computed(() => {
         <div class="home-section-actions"><span v-if="playlistCoverTracks.length" class="home-section-note">{{ playlistCoverTracks.length }} 首随机内容</span><button type="button" class="text-button" :disabled="props.playlistRecommendationsState === 'loading'" @click="emit('refreshPlaylists')">换一批 ↻</button><button type="button" class="text-button" @click="emit('navigate', 'playlists')">查看全部 →</button></div>
       </div>
       <div v-if="props.playlistRecommendationsState === 'loading'" class="home-cover-wall home-cover-wall-loading" aria-label="正在读取歌单歌曲"><span v-for="index in 12" :key="index" class="home-cover-skeleton"></span></div>
-      <div v-else-if="playlistCoverTracks.length" class="home-cover-wall" aria-label="我的歌单随机歌曲">
-        <button v-for="track in playlistCoverTracks.slice(0, 12)" :key="track.id" type="button" class="home-cover-card" :aria-label="`播放 ${track.title}`" @click="emit('play', track)">
-          <span class="home-cover-frame"><SafeArtwork class="home-cover-art" :src="track.artworkUrl" :alt="`${track.title} 封面`" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
-          <span class="home-cover-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small></span>
-        </button>
+      <div v-else-if="playlistCoverTracks.length" class="apple-shelf-wrap">
+        <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-prev" aria-label="向左滚动来自我的歌单" @click="scrollShelf(playlistShelf, -1)"><SidebarIcon name="chevron-left" :size="16" /></button>
+        <div ref="playlistShelf" class="home-cover-wall" aria-label="我的歌单随机歌曲">
+          <button v-for="track in playlistCoverTracks.slice(0, 12)" :key="track.id" type="button" class="home-cover-card" :aria-label="`播放 ${track.title}`" @click="emit('play', track)">
+            <span class="home-cover-frame"><SafeArtwork class="home-cover-art" :src="track.artworkUrl" :alt="`${track.title} 封面`" /><span class="home-cover-play" aria-hidden="true"><SidebarIcon name="play" :size="16" /></span></span>
+            <span class="home-cover-copy"><strong>{{ track.title }}</strong><small>{{ track.artists.join('、') }}</small></span>
+          </button>
+        </div>
+        <button v-if="isAppleStyle" type="button" class="apple-shelf-chevron is-next" aria-label="向右滚动来自我的歌单" @click="scrollShelf(playlistShelf, 1)"><SidebarIcon name="chevron-right" :size="16" /></button>
       </div>
       <div v-else class="empty-collection"><span class="empty-glyph" aria-hidden="true">♫</span><div><strong>歌单暂时没有可展示的歌曲</strong><p>稍后再刷新一次，主页会从你的歌单中随机抽取内容。</p></div><button type="button" class="secondary-button" @click="emit('refreshPlaylists')">重新读取</button></div>
     </section>

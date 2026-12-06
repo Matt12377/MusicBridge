@@ -61,7 +61,7 @@ function liquidDropEnabled(): boolean {
   if (typeof document === 'undefined' || typeof window === 'undefined') return false
   const root = document.documentElement
   const style = root?.dataset?.uiStyle
-  if (style !== 'suno' && style !== 'apple') return false
+  if (style !== 'suno') return false
   if (root?.dataset?.motionInput === 'keyboard') return false
   if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false
   return true

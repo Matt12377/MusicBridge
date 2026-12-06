@@ -57,7 +57,7 @@ async function mountPreparedApp(): Promise<void> {
   }
   const onSpotlightMove = (event: PointerEvent) => {
     const uiStyle = motionRoot.dataset.uiStyle
-    if (uiStyle !== 'suno' && uiStyle !== 'apple') {
+    if (uiStyle !== 'suno') {
       if (activeSpotEl) {
         clearSpot(activeSpotEl)
         activeSpotEl = null
@@ -93,7 +93,7 @@ async function mountPreparedApp(): Promise<void> {
 
   let currentUiStyle: 'classic' | 'apple' | 'suno' = 'classic'
   const syncNativeTitlebar = (theme: 'light' | 'dark', uiStyle: 'classic' | 'apple' | 'suno') => {
-    const nativeTheme = uiStyle === 'suno' ? 'dark' : theme
+    const nativeTheme = uiStyle === 'suno' || uiStyle === 'apple' ? 'dark' : theme
     void window.musicBridge.setAppearanceTheme(nativeTheme).catch(() => { /* 原生标题栏不可用不阻断内容主题。 */ })
   }
   const appearance = createAppearancePreference({
