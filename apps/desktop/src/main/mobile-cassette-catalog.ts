@@ -4,6 +4,7 @@ import {
 } from '@music-bridge/contracts'
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
 import { cassetteAssetUrl, cassettePageUrl, type CassetteBookMonograph } from '../shared/cassette-catalog.js'
+import { smartMatchCassetteReferences } from '../shared/cassette-match.js'
 import type { CoreSupervisor } from './core-supervisor.js'
 import type { createCassetteCatalogService } from './cassette-catalog-service.js'
 import type { PhotoDecoderImage } from './collection-photos.js'
@@ -58,10 +59,14 @@ export function referencesForPurchasedTape(model: CollectionModel, entries: Entr
   const years = purchaseVersions.map(fold)
   const fromSheet = candidates.filter(({ ref }) => [ref.edition, ref.era ?? ''].some(v => v && years.includes(fold(v))))
   if (fromSheet.length) return { match: exactName ? 'edition' : 'model', entries: fromSheet }
-  return { match: candidates.length ? 'model' : 'none', entries: candidates }
+  if (candidates.length) return { match: 'model', entries: candidates }
+  // 兜底：智能归一化匹配（版次年份写法/括号颜色后缀/时长后缀/品牌别名/带型容错），不修改用户库存数据
+  const smart = smartMatchCassetteReferences(model, entries, { requireImage: ref => coverID(ref) !== null })
+  return { match: smart.length ? 'model' : 'none', entries: smart }
 }
 
-type ArchiveServicePort = Pick<ReturnType<typeof createCassetteCatalogService>, 'detail' | 'image'> & Partial<Pick<ReturnType<typeof createCassetteCatalogService>, 'monograph' | 'pageImage'>>
+type ArchiveServicePort = Pick<ReturnType<typeof createCassetteCatalogService>, 'detail' | 'image'>
+  & Partial<Pick<ReturnType<typeof createCassetteCatalogService>, 'monograph' | 'pageImage' | 'builtinCatalog' | 'fallbackPrimaryAssetId'>>
 
 export function createMobileCassetteCatalog(options: {
   request: CoreSupervisor['request']
@@ -125,7 +130,21 @@ export function createMobileCassetteCatalog(options: {
       const d = await options.request('referenceCatalog.revision', { id: h.currentRevisionId })
       if (d.revision.bookId !== bookId || d.revision.id !== h.currentRevisionId) return changed()
       const matches = new Map(d.currentEntries.map(e => [e.referenceId, e.matches]))
-      for (const ref of d.revision.items) entries.push({ ref, revision: d.revision.id, matches: matches.get(ref.referenceId) ?? [] })
+      const svc = options.archive()
+      for (const rawRef of d.revision.items) {
+        let ref = rawRef
+        if (coverID(ref) === null && ref.archive?.sha256 && svc?.fallbackPrimaryAssetId) {
+          const fallbackAsset = await svc.fallbackPrimaryAssetId(ref.archive.sha256, ref.referenceId).catch(() => null)
+          if (fallbackAsset) ref = { ...ref, archive: { ...ref.archive, primaryAssetId: fallbackAsset } }
+        }
+        entries.push({ ref, revision: d.revision.id, matches: matches.get(ref.referenceId) ?? [] })
+      }
+    }
+    if (!entries.length) {
+      const builtin = await options.archive()?.builtinCatalog?.().catch(() => null)
+      if (builtin?.items.length) {
+        for (const ref of builtin.items) entries.push({ ref, revision: builtin.revisionId, matches: [] })
+      }
     }
     return entries.sort((a,b) => a.ref.brand.localeCompare(b.ref.brand, 'zh-CN') || a.ref.model.localeCompare(b.ref.model, 'zh-CN')
       || a.ref.edition.localeCompare(b.ref.edition, 'zh-CN', {numeric:true}) || a.ref.referenceId.localeCompare(b.ref.referenceId))
@@ -156,7 +175,7 @@ export function createMobileCassetteCatalog(options: {
   }
   async function entry(dataset: string, query: Map<string,string>) {
     const id = query.get('referenceId'), revision = query.get('revision'), book = query.get('bookId')
-    if (!isReferenceCatalogKey(id) || !isReferenceCatalogKey(book) || !isCollectionId(revision)) return invalid()
+    if (!isReferenceCatalogKey(id) || !isReferenceCatalogKey(book) || !(isCollectionId(revision) || revision === 'builtin-cassette-book-v1')) return invalid()
     const rows = await published(dataset)
     const row = rows.find(e => e.ref.bookId === book && e.ref.referenceId === id)
     if (!row) return missing()
@@ -217,6 +236,9 @@ export function createMobileCassetteCatalog(options: {
   }
   const photoBytes = (dataUrl: string) => Buffer.from(dataUrl.slice('data:image/jpeg;base64,'.length), 'base64')
   const resizeToJpeg = (bytes: Buffer, size: string) => {
+    if (size === 'large' && bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes.length <= 2 * 1024 * 1024) {
+      return new Uint8Array(bytes)
+    }
     const image = options.decode(bytes)
     const {width,height} = image.getSize()
     if (image.isEmpty() || !width || !height || width * height > 40_000_000) return missing()

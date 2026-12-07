@@ -22,6 +22,7 @@ import {
   type PublishedCassetteReference,
   type ReferenceCatalogSelection,
 } from './reference-images'
+import { canonicalBrandKey, stripCassetteModelDecorators } from '../../../../shared/cassette-match'
 
 const props = defineProps<{
   items: readonly PublishedCassetteReference[]
@@ -128,9 +129,11 @@ const ownershipIndex = computed(() => {
     const modelsByBrandName = new Map<string, CollectionModel[]>()
     for (const model of models) {
       if (model.counts.total <= 0) continue
-      const keys = new Set([
-        `${fold(model.brand)}::${fold(model.name)}`,
-        `${fold(model.brand)}::${fold(cleanOwnedModelName(model))}`,
+      const bKey = canonicalBrandKey(model.brand)
+      const keys = new Set<string>([
+        `${bKey}::${fold(model.name)}`,
+        `${bKey}::${fold(cleanOwnedModelName(model))}`,
+        ...stripCassetteModelDecorators(model.name).map(v => `${bKey}::${v}`),
       ])
       for (const k of keys) {
         const list = modelsByBrandName.get(k) ?? []
@@ -144,12 +147,15 @@ const ownershipIndex = computed(() => {
       const aliases = [{ brand: ref.brand, model: ref.model }, ...(ref.imageAliases ?? [])]
       const matched = new Set<CollectionModel>()
       for (const alias of aliases) {
-        const list = modelsByBrandName.get(`${fold(alias.brand)}::${fold(alias.model)}`)
-        if (!list) continue
-        for (const model of list) {
-          if ((model.format === 'dat') !== (ref.iec === 'dat')) continue
-          if (model.tapeType !== 'unknown' && ref.iec !== 'unknown' && ref.iec !== model.tapeType) continue
-          matched.add(model)
+        const bKey = canonicalBrandKey(alias.brand)
+        const nameKeys = new Set([fold(alias.model), ...stripCassetteModelDecorators(alias.model)])
+        for (const nKey of nameKeys) {
+          const list = modelsByBrandName.get(`${bKey}::${nKey}`)
+          if (!list) continue
+          for (const model of list) {
+            if ((model.format === 'dat') !== (ref.iec === 'dat')) continue
+            matched.add(model)
+          }
         }
       }
       if (matched.size) {

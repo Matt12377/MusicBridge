@@ -453,6 +453,7 @@ contextBridge.exposeInMainWorld(
     },
     {
       getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),
+      getBuiltinCatalog: () => invokePerformance('cassetteCatalog:builtin-catalog'),
     },
   ),
 )

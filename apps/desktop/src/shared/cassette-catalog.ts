@@ -1,4 +1,4 @@
-import type { CassetteArchiveReadProgress, CatalogRevisionDelta, CatalogRevisionDetail, ImportReferenceArchiveCatalogRequest } from '@music-bridge/contracts'
+import type { CanonicalReference, CassetteArchiveReadProgress, CatalogRevisionDelta, CatalogRevisionDetail, ImportReferenceArchiveCatalogRequest } from '@music-bridge/contracts'
 
 /** 资料档案只通过来源身份和逻辑资产 ID 访问，不公开本地文件路径。 */
 export interface CassetteArchiveSummary {
@@ -83,8 +83,17 @@ export interface CassetteBookMonograph {
   refMeta: Record<string, CassetteBookRefMeta>
 }
 
+export interface CassetteBuiltinCatalog {
+  sha256: string
+  bookId: string
+  revisionId: string
+  items: readonly CanonicalReference[]
+  monograph: CassetteBookMonograph
+}
+
 export interface CassetteBookPublicApi {
   getMonograph(request: { sha256: string }): Promise<CassetteBookMonograph | null>
+  getBuiltinCatalog?: () => Promise<CassetteBuiltinCatalog | null>
 }
 
 export interface CassetteReferenceDetail {

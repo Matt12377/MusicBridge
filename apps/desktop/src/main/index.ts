@@ -3188,6 +3188,13 @@ async function bootstrap(): Promise<void> {
         if (!isMusicMutationResult(receipt.result)) throw new Error('实体音乐入库回执无效')
         return receipt.result
       },
+      async importTapePhoto(datasetId, request) {
+        if (!commandOutbox) throw new Error('磁带收藏库尚未就绪');
+        const receipt = await commandOutbox.submit({ command: 'collection.addPhoto', datasetId, payload: request }, { retryConfirmed: true })
+        const res = receipt.result as { modelId?: string; photoId?: string } | undefined
+        if (!res || typeof res.modelId !== 'string' || typeof res.photoId !== 'string') throw new Error('磁带封面入库回执无效')
+        return { modelId: res.modelId, photoId: res.photoId }
+      },
       listTapes: (page, filter) => supervisor.request('collection.list', { page, ...(filter ? { filter } : {}) }),
       listPhysicalMusic: (page, filter) => supervisor.request('physicalMusic.list', { page, ...(filter ? { filter } : {}) }),
       listWants: (page) => supervisor.request('collectionProgress.wants', { page, active: true }),

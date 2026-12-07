@@ -10,7 +10,37 @@ import { referenceImageCaption, type IllustratedReference } from './reference-im
 import type { RecordingPhysicalSelection, RecordingReservationSelection } from './collection-recording-navigation'
 
 const props = withDefaults(defineProps<{ detail: CollectionDetail; busy: boolean; referenceCandidates?: readonly IllustratedReference[]; focusPhysicalId?: string }>(), { referenceCandidates: () => [], focusPhysicalId: '' })
-const emit = defineEmits<{ showRecords: [physicalId: string]; showRecording: [physicalId: string]; startRecording: [selection: RecordingPhysicalSelection]; openReservation: [selection: RecordingReservationSelection]; close: []; receive: []; page: [offset: number]; materialize: [request: CollectionMaterializeRequest]; updateCopy: [request: CollectionUpdateCopyRequest]; policy: [request: CollectionPolicyRequest]; addPhoto: [physicalId?: string]; changePhoto: [request: CollectionChangePhotoRequest] }>()
+const emit = defineEmits<{ showRecords: [physicalId: string]; showRecording: [physicalId: string]; startRecording: [selection: RecordingPhysicalSelection]; openReservation: [selection: RecordingReservationSelection]; close: []; receive: []; page: [offset: number]; materialize: [request: CollectionMaterializeRequest]; updateCopy: [request: CollectionUpdateCopyRequest]; policy: [request: CollectionPolicyRequest]; addPhoto: [physicalId?: string]; dropPhoto: [file: File]; changePhoto: [request: CollectionChangePhotoRequest] }>()
+const coverDragging = ref(false)
+const copyNotice = ref('')
+function onHeroDragOver(event: DragEvent): void {
+  if (props.busy) return
+  event.preventDefault()
+  coverDragging.value = true
+}
+function onHeroDragLeave(): void { coverDragging.value = false }
+function onHeroDrop(event: DragEvent): void {
+  event.preventDefault()
+  coverDragging.value = false
+  if (props.busy) return
+  const file = event.dataTransfer?.files?.[0]
+  if (file) emit('dropPhoto', file)
+}
+function onHeroPaste(event: ClipboardEvent): void {
+  if (props.busy) return
+  const file = [...(event.clipboardData?.files ?? [])].find(f => f.type.startsWith('image/'))
+  if (file) { event.preventDefault(); emit('dropPhoto', file) }
+}
+async function copySearchKeyword(): Promise<void> {
+  const query = `${props.detail.model.brand} ${props.detail.model.name} cassette tape`.trim()
+  try {
+    await navigator.clipboard.writeText(query)
+    copyNotice.value = `已复制「${query}」，找图后直接拖回左侧封面即可保存`
+    setTimeout(() => { if (alive) copyNotice.value = '' }, 4000)
+  } catch {
+    copyNotice.value = `请手动搜索：${query}`
+  }
+}
 const pages = [{ id: 'overview', label: '概览' }, { id: 'inventory', label: '我的库存' }, { id: 'copies', label: '实体磁带' }, { id: 'photos', label: '资料照片' }] as const
 type DetailPage = typeof pages[number]['id']
 const activePage = ref<DetailPage>('overview'), pageTabs = ref<HTMLElement>()
@@ -113,11 +143,22 @@ function state(copy: CollectionCopy): string {
   <section class="model-detail" aria-label="磁带型号详情">
     <div class="detail-toolbar"><button class="back" type="button" @click="emit('close')">← 返回收藏</button></div>
     <header class="detail-hero">
-      <div class="hero-media">
+      <div
+        class="hero-media"
+        :class="{ 'is-dragging': coverDragging }"
+        tabindex="0"
+        title="支持拖入图片文件或 ⌘V 粘贴图片直接设为封面"
+        @dragover="onHeroDragOver"
+        @dragleave="onHeroDragLeave"
+        @drop="onHeroDrop"
+        @paste="onHeroPaste"
+      >
         <CollectionPhotoView v-if="detail.model.featuredPhoto" :photo="detail.model.featuredPhoto" :alt="`${collectionModelLabel(detail.model)} 实物代表图`" />
         <CollectionReferenceImage v-else-if="referenceCandidates[0]" :reference="referenceCandidates[0]" />
         <div v-else class="hero-placeholder" aria-hidden="true"><span class="placeholder-shell"><i></i><i></i></span></div>
-        <span v-if="detail.model.featuredPhoto || referenceCandidates[0]" class="photo-label">{{ detail.model.featuredPhoto ? '实物照片' : '图鉴参考' }}</span>
+        <span v-if="coverDragging" class="hero-drop-overlay">松开图片即刻设为实拍封面</span>
+        <span v-else-if="detail.model.featuredPhoto || referenceCandidates[0]" class="photo-label">{{ detail.model.featuredPhoto ? '实物照片' : '图鉴参考' }}</span>
+        <span v-else class="photo-label">拖入或粘贴图片补图</span>
       </div>
       <div class="hero-body">
         <p class="eyebrow">我的书架 / {{ detail.model.year ?? '年代待确认' }}</p>
@@ -125,7 +166,12 @@ function state(copy: CollectionCopy): string {
         <p class="muted">{{ detail.model.edition || '版次待确认' }} · {{ detail.model.format === 'dat' ? 'DAT' : '卡式磁带' }} · {{ detail.model.tapeType === 'unknown' ? '类型待确认' : detail.model.tapeType === 'dat' ? '数字磁带' : `Type ${detail.model.tapeType}` }}</p>
         <p class="model-id">型号编号：{{ detail.model.id }}</p>
         <p v-if="!manualReceiveAllowed" class="muted">导入型号的资料尚待确认，不能通过普通入库补充。请从 Excel 导入历史核对源行，再单独确认数量更正。</p>
-        <button class="primary" type="button" :disabled="busy || !manualReceiveAllowed" @click="emit('receive')">补充库存</button>
+        <div class="hero-action-row">
+          <button class="primary" type="button" :disabled="busy || !manualReceiveAllowed" @click="emit('receive')">补充库存</button>
+          <button type="button" :disabled="busy || (detail.model.photoCount ?? 0) >= 24" @click="emit('addPhoto')">选择实拍封面</button>
+          <button type="button" @click="copySearchKeyword">复制搜图词</button>
+        </div>
+        <p v-if="copyNotice" class="muted copy-hint" role="status">{{ copyNotice }}</p>
       </div>
     </header>
     <nav ref="pageTabs" class="detail-nav" role="tablist" aria-label="型号详情页面">
@@ -238,6 +284,10 @@ function state(copy: CollectionCopy): string {
 .detail-hero{display:grid;grid-template-columns:280px minmax(0,1fr);gap:28px;align-items:center;margin-bottom:24px;padding:22px;border:1px solid var(--collection-line,var(--mb-glass-border));border-radius:16px;background:var(--collection-surface,var(--mb-bg-base))}
 .hero-media{height:186px;border-radius:12px;background:var(--collection-media,var(--mb-glass-clear));position:relative;overflow:hidden;padding:14px;box-sizing:border-box}
 .hero-media :deep(.collection-photo),.hero-media :deep(.reference-image){height:100%;background:transparent}
+.hero-media.is-dragging{outline:2px solid var(--collection-accent);outline-offset:2px}
+.hero-drop-overlay{position:absolute;inset:0;z-index:3;display:grid;place-items:center;padding:12px;text-align:center;background:rgba(16,16,20,.76);color:#fff;font-size:13px;font-weight:700;backdrop-filter:blur(4px)}
+.hero-action-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.copy-hint{margin-top:6px;font-size:12px;color:var(--collection-accent)}
 .hero-media :deep(img){filter:drop-shadow(0 8px 16px rgba(0,0,0,.28))}
 .photo-label{position:absolute;bottom:8px;right:10px;padding:2px 8px;border-radius:999px;background:rgba(18,18,22,.72);color:#fff;font-size:10.5px;font-weight:600;backdrop-filter:blur(6px)}
 .hero-body{min-width:0}

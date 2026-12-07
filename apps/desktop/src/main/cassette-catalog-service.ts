@@ -11,8 +11,9 @@ import {
   cassetteAssetUrl, cassettePageUrl,
   type CassetteArchivePreview, type CassetteBookBrandChapter, type CassetteBookEssay,
   type CassetteBookMonograph, type CassetteBookPageImage, type CassetteBookRefMeta,
-  type CassetteReferenceDetail, type CassettePreviewProgress, type CassettePreviewControl,
+  type CassetteBuiltinCatalog, type CassetteReferenceDetail, type CassettePreviewProgress, type CassettePreviewControl,
 } from '../shared/cassette-catalog.js'
+import { createBuiltinCassetteEncyclopedia, type BuiltinCassetteEncyclopedia } from './builtin-cassette-encyclopedia.js'
 import type { CoreSupervisor } from './core-supervisor.js'
 
 type JsonRecord = Record<string, unknown>
@@ -428,7 +429,9 @@ export function createCassetteCatalogService(options: {
   dataDirectory: () => string | undefined
   chooseArchive: () => Promise<string | null>
   request: CoreSupervisor['request']
+  builtin?: BuiltinCassetteEncyclopedia
 }) {
+  const builtin = options.builtin ?? createBuiltinCassetteEncyclopedia()
   let active: { id?: string; controller: AbortController; progress: CassettePreviewProgress } | undefined
   const root = () => { const directory = options.dataDirectory(); if (!directory || !path.isAbsolute(directory)) return fail(); return path.join(directory, 'reference-archives') }
   const archives = new Map<string, { seal: string; archive: Promise<LoadedCassetteArchive> }>()
@@ -486,14 +489,25 @@ export function createCassetteCatalogService(options: {
         throw error
       } finally { active = undefined }
     },
+    async builtinCatalog(): Promise<CassetteBuiltinCatalog | null> {
+      return builtin.getCatalog().catch(() => null)
+    },
+    async fallbackPrimaryAssetId(sha256: string, referenceId: string): Promise<string | null> {
+      if (!hash(sha256) || !isReferenceCatalogKey(referenceId)) return null
+      return builtin.getFallbackPrimaryAssetId(sha256, referenceId).catch(() => null)
+    },
     async detail(value: unknown): Promise<CassetteReferenceDetail> {
       const request = record(value)
       if (Object.keys(request).some(key => !['sha256', 'referenceId'].includes(key)) || !hash(request.sha256) || !isReferenceCatalogKey(request.referenceId)) return fail()
+      const embedded = await builtin.getDetail(request.sha256, request.referenceId).catch(() => null)
+      if (embedded) return embedded
       return projectCassetteReference(await archiveFor(request.sha256), request.referenceId)
     },
     async monograph(value: unknown): Promise<CassetteBookMonograph | null> {
       const request = record(value)
       if (Object.keys(request).some(key => key !== 'sha256') || !hash(request.sha256)) return null
+      const embedded = await builtin.getMonograph(request.sha256).catch(() => null)
+      if (embedded) return embedded
       try {
         const { key, seal } = await archiveSeal(request.sha256)
         const prior = monographs.get(key)
@@ -514,6 +528,12 @@ export function createCassetteCatalogService(options: {
         if (!match) return new Response(null, { status: 404 })
         const sha256 = match[1]!, assetId = decodeURIComponent(match[2]!)
         if (!isReferenceCatalogKey(assetId)) return new Response(null, { status: 404 })
+        const embedded = await builtin.readAsset(sha256, assetId).catch(() => null)
+        if (embedded) {
+          return new Response(method === 'HEAD' ? null : new Uint8Array(embedded.bytes), { headers: {
+            'Content-Type': embedded.contentType, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+          } })
+        }
         const asset = await getCassetteArchiveAsset(await archiveFor(sha256), assetId)
         const fd = await open(asset.path, constants.O_RDONLY | constants.O_NOFOLLOW)
         try {
@@ -536,6 +556,12 @@ export function createCassetteCatalogService(options: {
         if (!match) return new Response(null, { status: 404 })
         const sha256 = match[1]!, pageId = decodeURIComponent(match[2]!)
         if (!safePageId(pageId)) return new Response(null, { status: 404 })
+        const embedded = await builtin.readPage(sha256, pageId).catch(() => null)
+        if (embedded) {
+          return new Response(method === 'HEAD' ? null : new Uint8Array(embedded.bytes), { headers: {
+            'Content-Type': embedded.contentType, 'Cache-Control': 'public, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+          } })
+        }
         const { key, seal } = await archiveSeal(sha256)
         let cached = pageMaps.get(key)
         if (!cached || cached.seal !== seal) {
@@ -573,7 +599,7 @@ export function installCassetteCatalogHandlers<E>(options: {
   handle(channel: string, handler: (event: E, value?: unknown) => unknown): void
   requireTrusted(event: E): void
   service: Pick<ReturnType<typeof createCassetteCatalogService>, 'controlPreview' | 'pick' | 'detail' | 'image'>
-    & Partial<Pick<ReturnType<typeof createCassetteCatalogService>, 'monograph' | 'pageImage'>>
+    & Partial<Pick<ReturnType<typeof createCassetteCatalogService>, 'monograph' | 'pageImage' | 'builtinCatalog'>>
 }): void {
   options.handle('cassetteCatalog:pick-archive', async (event, value) => {
     options.requireTrusted(event)
@@ -596,5 +622,9 @@ export function installCassetteCatalogHandlers<E>(options: {
   options.handle('cassetteCatalog:book-monograph', async (event, value) => {
     options.requireTrusted(event)
     return options.service.monograph ? await options.service.monograph(value) : null
+  })
+  options.handle('cassetteCatalog:builtin-catalog', async (event) => {
+    options.requireTrusted(event)
+    return options.service.builtinCatalog ? await options.service.builtinCatalog() : null
   })
 }

@@ -48,3 +48,6 @@ apps/desktop/native/media-worker/
 /worktree/
 /local-materials/
 apps/desktop/test-results/
+
+# Built-in cassette encyclopedia staged at build time
+apps/desktop/resources/cassette-encyclopedia/

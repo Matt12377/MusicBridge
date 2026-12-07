@@ -1,5 +1,5 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import type { CollectionDetail, CollectionFilter, CollectionModel, CollectionMutationResult, Page } from '@music-bridge/contracts'
+import { MAX_COLLECTION_PHOTO_BYTES, type CollectionDetail, type CollectionFilter, type CollectionModel, type CollectionMutationResult, type CollectionPhotoImage, type Page } from '@music-bridge/contracts'
 import { beginCollectionScaleRead, observeCollectionScaleInvoke, finishCollectionScaleRead } from '../collection-scale-observation'
 
 const firstPage = { offset: 0, limit: 24 }
@@ -118,7 +118,62 @@ export function useCollection() {
       error.value = '照片未导入。请选择 25 MB、4000 万像素以内的有效 PNG / JPEG 普通文件；原文件未修改。'
     } finally { saving.value = false }
   }
+  async function encodeImageFileForCollection(file: File): Promise<CollectionPhotoImage> {
+    if (!file.type.startsWith('image/') || file.size < 4 || file.size > 25 * 1024 * 1024) {
+      throw new Error('请选择 25 MB 以内的有效图片文件（PNG / JPEG / WebP）。')
+    }
+    const url = URL.createObjectURL(file)
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image()
+        el.onload = () => resolve(el)
+        el.onerror = () => reject(new Error('图片解码失败，请换一张图片。'))
+        el.src = url
+      })
+      const nw = img.naturalWidth || img.width
+      const nh = img.naturalHeight || img.height
+      if (!nw || !nh || nw > 16000 || nh > 16000 || nw * nh > 40_000_000) {
+        throw new Error('图片尺寸超限，请选择 4000 万像素以内的图片。')
+      }
+      const scale = Math.min(1, 1200 / Math.max(nw, nh))
+      const width = Math.max(1, Math.round(nw * scale))
+      const height = Math.max(1, Math.round(nh * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('画布不可用，无法转换图片。')
+      ctx.fillStyle = '#1e1e22'
+      ctx.fillRect(0, 0, width, height)
+      ctx.drawImage(img, 0, 0, width, height)
+      for (const quality of [0.85, 0.72, 0.58]) {
+        const dataUrl = canvas.toDataURL('image/jpeg', quality)
+        const approxBytes = Math.ceil(((dataUrl.length - 23) * 3) / 4)
+        if (approxBytes <= MAX_COLLECTION_PHOTO_BYTES) {
+          return { width, height, dataUrl }
+        }
+      }
+      throw new Error('压缩后图片仍偏大，请先缩小后再拖入。')
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+  async function addPhotoFromFile(file: File, targetModelId?: string, physicalId?: string): Promise<void> {
+    if (saving.value || pending.value || refreshing.value) return
+    const modelId = targetModelId ?? detail.value?.model.id
+    if (!modelId) return
+    saving.value = true; error.value = ''; notice.value = ''
+    try {
+      const image = await encodeImageFileForCollection(file)
+      saving.value = false
+      if (!active) return
+      const request = { commandId: crypto.randomUUID(), modelId, image, ...(physicalId ? { physicalId } : {}) }
+      await mutate(() => window.musicBridge.addCollectionPhoto(request))
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : '拖入图片导入失败；原文件未修改。'
+    } finally { saving.value = false }
+  }
   onMounted(() => { void load() })
   onUnmounted(() => { active = false; ++listGeneration; ++detailGeneration; ++refreshGeneration })
-  return { catalog, detail, filter, loading, saving, refreshing, error, notice, pending, blocked: computed(() => saving.value || !!pending.value || refreshing.value), load, refresh, openModel, closeModel, mutate, retry, addPhoto }
+  return { catalog, detail, filter, loading, saving, refreshing, error, notice, pending, blocked: computed(() => saving.value || !!pending.value || refreshing.value), load, refresh, openModel, closeModel, mutate, retry, addPhoto, addPhotoFromFile }
 }

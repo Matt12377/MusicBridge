@@ -254,6 +254,15 @@
       {
         "from": "build/InfoPlist.strings",
         "to": "zh-Hans.lproj/InfoPlist.strings"
+      },
+      {
+        "from": "resources/cassette-encyclopedia",
+        "to": "cassette-encyclopedia",
+        "filter": [
+          "encyclopedia.json",
+          "assets/*",
+          "pages/*"
+        ]
       }
     ],
     "afterPack": "./scripts/native-local-audio-tags-package.mjs"

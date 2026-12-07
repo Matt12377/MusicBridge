@@ -1,6 +1,7 @@
 import {
-  isCollectionId, mobileCanonicalJson, isSaveReleaseRequest, parseMobileJson, MOBILE_CODEC_LIMITS,
+  isCollectionId, isCollectionAddPhotoRequest, mobileCanonicalJson, isSaveReleaseRequest, parseMobileJson, MOBILE_CODEC_LIMITS,
   MAX_COLLECTION_PROGRESS_PAGE_SIZE, MAX_RECORDING_RECORD_PAGE_SIZE,
+  type CollectionAddPhotoRequest, type CollectionMutationResult,
   type SaveReleaseRequest, type MusicMutationResult,
   type CollectionFilter, type CollectionModel, type MusicEntry, type MusicFilter,
   type Page, type RecordingRecordDetail, type RecordingRecordSummary, type WantEntryView,
@@ -26,6 +27,7 @@ export interface MobileCollectionPort {
   cassettes?: Pick<ReturnType<typeof createMobileCassetteCatalog>, 'purchaseVersions' | 'list' | 'detail' | 'ownedDetail' | 'image'>
     & Partial<Pick<ReturnType<typeof createMobileCassetteCatalog>, 'monograph' | 'pageImage' | 'resolveTapeCovers'>>;
   importPhoto(datasetId: string, request: SaveReleaseRequest): Promise<MusicMutationResult>;
+  importTapePhoto?(datasetId: string, request: CollectionAddPhotoRequest): Promise<CollectionMutationResult>;
   listTapes(page: { offset: number; limit: number }, filter?: CollectionFilter): Promise<Page<CollectionModel>>;
   listPhysicalMusic(page: { offset: number; limit: number }, filter?: MusicFilter): Promise<Page<MusicEntry>>;
   listWants(page: { offset: number; limit: number }): Promise<Page<WantEntryView>>;
@@ -42,7 +44,7 @@ const RECORDINGS_PATH = '/mobile/v1/collection/recordings';
 const RECORDING_DETAIL_RE = /^\/mobile\/v1\/collection\/recordings\/([^/]+)$/u;
 
 export function isMobileCollectionRequest(method: string, pathname: string): boolean {
-  if (method === 'POST') return pathname === MUSIC_PATH + '/photo-import';
+  if (method === 'POST') return pathname === MUSIC_PATH + '/photo-import' || pathname === TAPES_PATH + '/photo-import';
   if (method !== 'GET') return false;
   return CASSETTE_READS.has(pathname) || pathname === TAPES_PATH
     || pathname === MUSIC_PATH
@@ -142,9 +144,19 @@ export function createMobileCollectionBackend(options: {
         const keys = input.headers.filter(([name]) => name.toLowerCase() === 'idempotency-key');
         const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
         if (input.query.length !== 1 || input.query[0]![0] !== 'datasetId' || contentTypes.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentTypes[0]![1])
-          || !parsed.ok || !isSaveReleaseRequest(parsed.value) || !parsed.value.coverPhoto || parsed.value.id !== undefined
-          || keys.length !== 1 || keys[0]![1] !== parsed.value.commandId) throw new MobileServiceError(400, 'INVALID_REQUEST');
+          || !parsed.ok || keys.length !== 1) throw new MobileServiceError(400, 'INVALID_REQUEST');
         if (input.query[0]![1] !== options.datasetId) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+        if (input.path === TAPES_PATH + '/photo-import') {
+          if (!options.port.importTapePhoto) throw new MobileServiceError(503, 'BUSY');
+          if (!isCollectionAddPhotoRequest(parsed.value) || keys[0]![1] !== parsed.value.commandId) throw new MobileServiceError(400, 'INVALID_REQUEST');
+          await assertCurrent();
+          const result = await options.port.importTapePhoto(options.datasetId, parsed.value);
+          options.assertCurrent();
+          if (!isCollectionId(result.modelId) || !isCollectionId(result.photoId)) throw new MobileServiceError(503, 'BUSY');
+          return reply({ modelId: result.modelId, photoId: result.photoId });
+        }
+        if (!isSaveReleaseRequest(parsed.value) || !parsed.value.coverPhoto || parsed.value.id !== undefined
+          || keys[0]![1] !== parsed.value.commandId) throw new MobileServiceError(400, 'INVALID_REQUEST');
         await assertCurrent();
         const result = await options.port.importPhoto(options.datasetId, parsed.value);
         options.assertCurrent();
@@ -199,6 +211,7 @@ export function createMobileCollectionBackend(options: {
           return {
           ...(versions ? { purchaseVersions: versions.get(model.id) ?? [] } : {}),
           ...(coverRef ? { coverRef } : {}),
+          ...(model.featuredPhoto?.id ? { featuredPhotoId: model.featuredPhoto.id } : {}),
           id: model.id,
           brand: model.brand,
           name: model.name,

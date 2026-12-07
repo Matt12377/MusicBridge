@@ -3,7 +3,7 @@ import { inventoryCsv } from './inventory-csv'
 import { collectionModelLabel } from './collection-display'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { CanonicalReference, CollectionFilter, CollectionModel, CollectionReceiveRequest } from '@music-bridge/contracts'
-import { collectionPrefillForReference, loadPublishedCassetteCatalog, loadHistoricalCassetteCatalogs, referenceImagesForModel, type CollectionReferencePrefill, type PublishedCassetteReference, type HistoricalCassetteCatalog, type ReferenceCatalogSelection } from './reference-images'
+import { collectionPrefillForReference, loadCassetteCatalogWithBuiltin, loadHistoricalCassetteCatalogs, smartReferenceImagesForModel, type CollectionReferencePrefill, type PublishedCassetteReference, type HistoricalCassetteCatalog, type ReferenceCatalogSelection } from './reference-images'
 import CollectionReferenceImage from './CollectionReferenceImage.vue'
 import { useCollection } from '../../composables/useCollection'
 import CollectionReceiveDialog from './CollectionReceiveDialog.vue'
@@ -108,6 +108,8 @@ const { catalog, detail, filter, loading, saving, refreshing, error, notice, pen
 const tapeView = ref<'inventory' | 'catalog'>(props.returnLocation ? 'inventory' : 'catalog')
 function selectTapeView(view: 'inventory' | 'catalog'): void { if (!blocked.value && guardLeave()) tapeView.value = view }
 const inventoryView = ref<'wall' | 'inventory'>('wall')
+const onlyMissingCover = ref(false)
+const draggingModelId = ref<string | null>(null)
 const allOwnedModels = shallowRef<readonly CollectionModel[]>([])
 let ownedIndexRead = 0
 async function loadAllOwnedModels(): Promise<void> {
@@ -188,7 +190,7 @@ async function loadReferenceImages(): Promise<void> {
   const read = ++referenceRead
   referenceLoading.value = true; referenceError.value = ''; historyLoading.value = false; historyError.value = ''
   try {
-    const items = await loadPublishedCassetteCatalog(collectionApi)
+    const items = await loadCassetteCatalogWithBuiltin(collectionApi, collectionApi.cassetteBook)
     if (!alive || read !== referenceRead) return
     publishedReferences.value = items; updateReferenceCandidates(items, historicalCatalogs.value)
     referenceLoading.value = false
@@ -204,8 +206,29 @@ async function loadReferenceImages(): Promise<void> {
   catch { if (read === referenceRead) referenceError.value = '磁带参考资料暂时无法读取；已读取的目录、库存和实物照片保留。' }
   finally { if (read === referenceRead) referenceLoading.value = false }
 }
-const candidatesByModel = computed(() => new Map(catalog.value?.items.map(model => [model.id, referenceImagesForModel(model, referenceImages.value)])))
-const referenceCandidates = (model: CollectionModel) => candidatesByModel.value.get(model.id) ?? referenceImagesForModel(model, referenceImages.value)
+const candidatesByModel = computed(() => new Map(catalog.value?.items.map(model => [model.id, smartReferenceImagesForModel(model, referenceImages.value)])))
+const referenceCandidates = (model: CollectionModel) => candidatesByModel.value.get(model.id) ?? smartReferenceImagesForModel(model, referenceImages.value)
+const missingCoverCount = computed(() => (catalog.value?.items ?? []).filter(m => !m.featuredPhoto && !referenceCandidates(m).length).length)
+const visibleInventoryItems = computed(() => {
+  const items = catalog.value?.items ?? []
+  if (!onlyMissingCover.value) return items
+  return items.filter(m => !m.featuredPhoto && !referenceCandidates(m).length)
+})
+function onCardDragOver(modelId: string, event: DragEvent): void {
+  if (blocked.value) return
+  event.preventDefault()
+  draggingModelId.value = modelId
+}
+function onCardDragLeave(modelId: string): void {
+  if (draggingModelId.value === modelId) draggingModelId.value = null
+}
+function onCardDrop(modelId: string, event: DragEvent): void {
+  event.preventDefault()
+  draggingModelId.value = null
+  if (blocked.value) return
+  const file = event.dataTransfer?.files?.[0]
+  if (file) void inventory.addPhotoFromFile(file, modelId)
+}
 let restoreEpoch = 0, userFocusEpoch = 0, alive = true
 function noteUserFocusAction(): void { userFocusEpoch++ }
 onMounted(() => {
@@ -345,7 +368,7 @@ const views = [
         @show-records="showRecords" @show-recording="showRecording" @start-recording="startRecording" @open-reservation="openReservation" @close="closeModel" @receive="beginReceive(detail.model)" @page="inventory.openModel(detail.model.id, $event)"
         @materialize="request => inventory.mutate(() => collectionApi.materializeCollectionCopy(request))"
         @update-copy="request => inventory.mutate(() => collectionApi.updateCollectionCopy(request))"
-        @add-photo="inventory.addPhoto" @change-photo="request => inventory.mutate(() => collectionApi.changeCollectionPhoto(request))"
+        @add-photo="inventory.addPhoto" @drop-photo="file => inventory.addPhotoFromFile(file)" @change-photo="request => inventory.mutate(() => collectionApi.changeCollectionPhoto(request))"
         @policy="request => inventory.mutate(() => collectionApi.setCollectionPolicy(request))" />
       <PhysicalMusicView :key="musicNavigation" v-if="view.id === 'music'" :ref="bindMusicView" :requested-id="musicId" :active="selectedView === 'music'" @model="showModel" />
 
@@ -371,22 +394,24 @@ const views = [
         <div class="inventory-toolbar"><nav v-if="catalog?.total || hasFilter" class="inventory-subviews" aria-label="磁带收藏内容">
           <button type="button" :aria-pressed="inventoryView === 'wall'" @click="inventoryView = 'wall'">封面墙</button>
           <button type="button" :aria-pressed="inventoryView === 'inventory'" @click="inventoryView = 'inventory'">库存清册</button>
+          <button v-if="missingCoverCount > 0 || onlyMissingCover" type="button" class="missing-cover-pill" :aria-pressed="onlyMissingCover" @click="onlyMissingCover = !onlyMissingCover">仅看缺图 · {{ missingCoverCount }}</button>
         </nav>
 
-        <div class="collection-list-tools" :class="{ 'empty-tools': catalog && !catalog.total && !hasFilter }"><span v-if="catalog?.total || hasFilter">{{ hasFilter ? '筛选结果' : '已登记' }} · {{ catalog?.total ?? 0 }} 个型号</span></div></div>
+        <div class="collection-list-tools" :class="{ 'empty-tools': catalog && !catalog.total && !hasFilter }"><span v-if="catalog?.total || hasFilter">{{ hasFilter ? '筛选结果' : '已登记' }} · {{ catalog?.total ?? 0 }} 个型号 · 支持将图片直接拖到卡片上设为封面</span></div></div>
         <p v-if="loading" role="status" class="collection-status">正在读取库存…</p>
         <p v-if="referenceLoading" role="status" class="collection-status">正在读取图鉴封面…</p>
         <p v-else-if="referenceError" role="alert" class="collection-status">{{ referenceError }} <button type="button" @click="loadReferenceImages">重试参考图</button></p>
 
-        <div v-if="catalog?.items.length && inventoryView === 'wall'" class="inventory-grid">
-          <article v-for="model in catalog.items" :key="model.id" class="inventory-tile">
+        <div v-if="visibleInventoryItems.length && inventoryView === 'wall'" class="inventory-grid">
+          <article v-for="model in visibleInventoryItems" :key="model.id" class="inventory-tile" :class="{ 'is-drop-target': draggingModelId === model.id }" @dragover="onCardDragOver(model.id, $event)" @dragleave="onCardDragLeave(model.id)" @drop="onCardDrop(model.id, $event)">
             <button class="inventory-card" type="button" @click="openModel(model.id)">
-              <div class="inventory-card-media" :title="model.featuredPhoto ? '实物照片' : referenceCandidates(model).length ? '书籍参考 · 版次未核' : '实物照片待添加'">
+              <div class="inventory-card-media" :title="model.featuredPhoto ? '实物照片' : referenceCandidates(model).length ? '书籍参考 · 版次未核' : '实物照片待添加（支持直接拖入图片）'">
                 <span v-if="modelIecLabel(model)" class="shelf-badge iec" :class="modelIecTone(model)">{{ modelIecLabel(model) }}</span>
                 <span v-if="model.counts.total > 0" class="shelf-badge qty">×{{ model.counts.total }}</span>
                 <div v-if="model.featuredPhoto" class="inventory-card-photo"><CollectionPhoto :photo="model.featuredPhoto" :alt="`${collectionModelLabel(model)} 实物代表图`" /></div>
                 <div v-else-if="referenceCandidates(model).length" class="inventory-card-photo"><CollectionReferenceImage :reference="referenceCandidates(model)[0]!" /></div>
                 <div v-else class="inventory-placeholder" aria-hidden="true"><svg viewBox="0 0 240 155" fill="none"><rect x="12" y="10" width="216" height="136" rx="9" fill="var(--collection-media)" stroke="currentColor" stroke-width="2"/><rect x="35" y="34" width="170" height="75" rx="23" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-opacity=".3"/><circle cx="94" cy="78" r="14" fill="var(--collection-surface)" stroke="currentColor" stroke-opacity=".3"/><circle cx="146" cy="78" r="14" fill="var(--collection-surface)" stroke="currentColor" stroke-opacity=".3"/><circle cx="94" cy="78" r="6" fill="currentColor"/><circle cx="146" cy="78" r="6" fill="currentColor"/><path d="M53 137l8-16h118l8 16H53Z" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-opacity=".3"/></svg></div>
+                <span v-if="draggingModelId === model.id" class="drop-cover-overlay">松开设为封面</span>
               </div>
               <div class="inventory-card-body">
                 <span class="inventory-card-title">{{ collectionModelLabel(model) }}</span>
@@ -395,8 +420,8 @@ const views = [
             </button>
           </article>
         </div>
-        <div v-else-if="catalog?.items.length && inventoryView === 'inventory'" class="inventory-table-wrap" tabindex="0" aria-label="磁带库存表格滚动区">
-          <table class="inventory-table" aria-label="磁带库存"><thead><tr><th scope="col">型号 / 版次</th><th scope="col">拥有</th><th scope="col">未开封</th><th scope="col">已拆空白</th><th scope="col">已录音 / 待登记</th><th scope="col">已预留</th><th scope="col">待整理</th></tr></thead><tbody><tr v-for="model in catalog.items" :key="model.id"><th scope="row"><button type="button" @click="openModel(model.id)">{{ collectionModelLabel(model) }}</button><small>{{ model.edition || '版次待确认' }} · {{ modelStatus(model) }}</small></th><td>{{ model.counts.total }}</td><td>{{ model.counts.sealedBlank }}</td><td>{{ model.counts.openedBlank }}</td><td>{{ model.counts.recorded }} / {{ model.counts.legacyUsed }}</td><td>{{ model.counts.reserved }}</td><td>{{ model.counts.unknown }}</td></tr></tbody></table>
+        <div v-else-if="visibleInventoryItems.length && inventoryView === 'inventory'" class="inventory-table-wrap" tabindex="0" aria-label="磁带库存表格滚动区">
+          <table class="inventory-table" aria-label="磁带库存"><thead><tr><th scope="col">型号 / 版次</th><th scope="col">拥有</th><th scope="col">未开封</th><th scope="col">已拆空白</th><th scope="col">已录音 / 待登记</th><th scope="col">已预留</th><th scope="col">待整理</th></tr></thead><tbody><tr v-for="model in visibleInventoryItems" :key="model.id"><th scope="row"><button type="button" @click="openModel(model.id)">{{ collectionModelLabel(model) }}</button><small>{{ model.edition || '版次待确认' }} · {{ modelStatus(model) }}</small></th><td>{{ model.counts.total }}</td><td>{{ model.counts.sealedBlank }}</td><td>{{ model.counts.openedBlank }}</td><td>{{ model.counts.recorded }} / {{ model.counts.legacyUsed }}</td><td>{{ model.counts.reserved }}</td><td>{{ model.counts.unknown }}</td></tr></tbody></table>
         </div>
         <div v-if="catalog && !catalog.total && !loading" class="collection-empty" :class="{ 'first-inventory': !hasFilter }">
           <svg v-if="!hasFilter" class="collection-art" viewBox="0 0 220 150" fill="none" aria-hidden="true"><rect x="20" y="21" width="180" height="110" rx="12" stroke="currentColor"/><rect x="37" y="38" width="146" height="54" rx="7" stroke="currentColor"/><circle cx="66" cy="65" r="16" stroke="currentColor"/><circle cx="154" cy="65" r="16" stroke="currentColor"/><path d="M82 65h56M57 130l12-25h82l12 25" stroke="currentColor"/></svg>
@@ -537,4 +562,7 @@ h3 { margin: 0; font-size: 19px; font-weight: 650; }.collection-description { ma
 .inventory-card-photo :deep(img) { padding:10px; box-sizing:border-box; filter:drop-shadow(0 6px 12px rgba(0,0,0,.26)); transition:transform 180ms cubic-bezier(.23,1,.32,1); }
 .inventory-tile { border-radius:14px; transition:border-color 160ms cubic-bezier(.23,1,.32,1), transform 140ms ease; }
 .inventory-tile:hover .inventory-card-photo :deep(img) { transform:translateY(-2px) scale(1.025); }
+.inventory-tile.is-drop-target .inventory-card { border-color:var(--collection-accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--collection-accent) 40%,transparent); }
+.drop-cover-overlay { position:absolute; inset:0; z-index:4; display:grid; place-items:center; background:rgba(16,16,20,.72); color:#fff; font-size:13px; font-weight:700; backdrop-filter:blur(4px); }
+.missing-cover-pill[aria-pressed='true'] { border-color:var(--collection-accent); color:var(--collection-accent); background:color-mix(in srgb,var(--collection-accent) 14%,transparent); }
 </style>

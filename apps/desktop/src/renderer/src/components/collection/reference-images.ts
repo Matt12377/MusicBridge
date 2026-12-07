@@ -1,5 +1,6 @@
 import type { CanonicalReference, CatalogSnapshotEntry, CollectionDescriptor, ReferenceCatalogPublicApi, ReferenceSourceVersion } from '@music-bridge/contracts'
-import { cassetteAssetUrl } from '../../../../shared/cassette-catalog'
+import { cassetteAssetUrl, type CassetteBookPublicApi } from '../../../../shared/cassette-catalog'
+import { smartMatchCassetteReferences } from '../../../../shared/cassette-match'
 
 export type IllustratedReference = CanonicalReference & (
   { image: Extract<CanonicalReference['image'], { kind: 'reference' }> }
@@ -57,6 +58,72 @@ export function referenceImagesForModel(model: CollectionDescriptor, references:
     && (!model.edition || normalize(entry.edition) === normalize(model.edition))
     && (model.year === null || entry.edition === String(model.year) || entry.era === String(model.year)),
   ).sort((a, b) => a.edition.localeCompare(b.edition) || a.referenceId.localeCompare(b.referenceId))
+}
+
+/** 展示层智能图鉴配图：先跑严格匹配，未命中再启用版次年份/括号后缀/时长后缀/品牌别名智能归一化。 */
+export function smartReferenceImagesForModel(model: CollectionDescriptor, references: readonly CanonicalReference[]): IllustratedReference[] {
+  const strict = referenceImagesForModel(model, references)
+  if (strict.length) return strict
+  return smartMatchCassetteReferences(
+    model,
+    references.map(ref => ({ ref })),
+    { requireImage: hasReferenceImage },
+  ).map(entry => entry.ref as IllustratedReference)
+}
+
+/**
+ * 合并用户已发布目录与内置磁带典藏包：
+ * - 若本地库为空（如新装 Mac / M5 Ultra），直接无缝使用内置 692 款图鉴；
+ * - 若本地库已有数据（如 M2 Max），自动为缺失 primaryAssetId 的 16 款条目回填内置原书页主图。
+ */
+export async function loadCassetteCatalogWithBuiltin(
+  api: ReferenceCatalogPublicApi,
+  cassetteBook?: CassetteBookPublicApi,
+): Promise<readonly PublishedCassetteReference[]> {
+  const [published, builtin] = await Promise.all([
+    loadPublishedCassetteCatalog(api),
+    cassetteBook?.getBuiltinCatalog ? cassetteBook.getBuiltinCatalog().catch(() => null) : Promise.resolve(null),
+  ])
+  if (!published.length && builtin?.items.length) {
+    const builtinSource: ReferenceSourceVersion = {
+      id: builtin.revisionId,
+      bookId: builtin.bookId,
+      title: builtin.monograph.bookTitle,
+      sourceVersion: builtin.monograph.sourceVersion,
+      packHash: builtin.sha256,
+      itemCount: builtin.items.length,
+      createdAt: '2026-10-01T00:00:00.000Z',
+    }
+    return builtin.items.map(reference => ({
+      reference,
+      source: builtinSource,
+      revisionId: builtin.revisionId,
+      revisionSequence: 1,
+      previousRevisionId: null,
+    })).sort((a, b) => a.reference.brand.localeCompare(b.reference.brand, 'zh-CN')
+      || a.reference.model.localeCompare(b.reference.model, 'zh-CN', { numeric: true })
+      || a.reference.edition.localeCompare(b.reference.edition, 'zh-CN', { numeric: true })
+      || a.reference.referenceId.localeCompare(b.reference.referenceId))
+  }
+  if (!builtin?.items.length) return published
+  const builtinPrimary = new Map<string, { sha256: string; primaryAssetId: string }>()
+  for (const item of builtin.items) {
+    if (item.archive?.primaryAssetId) {
+      builtinPrimary.set(item.referenceId, { sha256: item.archive.sha256, primaryAssetId: item.archive.primaryAssetId })
+    }
+  }
+  return published.map(entry => {
+    if (hasReferenceImage(entry.reference)) return entry
+    const fallback = builtinPrimary.get(entry.reference.referenceId)
+    if (!fallback) return entry
+    return {
+      ...entry,
+      reference: {
+        ...entry.reference,
+        archive: { sha256: fallback.sha256, primaryAssetId: fallback.primaryAssetId },
+      },
+    }
+  })
 }
 
 export async function loadPublishedReferenceImages(api: ReferenceCatalogPublicApi): Promise<readonly CanonicalReference[]> {
