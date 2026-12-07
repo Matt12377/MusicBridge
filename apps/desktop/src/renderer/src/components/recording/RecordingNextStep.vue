@@ -31,14 +31,14 @@ defineExpose({ focusContext })
   <section class="recording-next-step" data-testid="recording-next-step" aria-labelledby="recording-next-title">
     <div class="next-summary">
       <div class="next-copy">
-        <p class="next-kicker">下一步</p>
+        <p class="next-kicker">步骤 {{ nextStep.step }} / 4 · 建议下一步</p>
         <h3 id="recording-next-title">{{ nextStep.title }}</h3>
         <p id="recording-next-description" :role="state.status === 'error' ? 'alert' : 'status'">{{ nextStep.description }}</p>
       </div>
       <button type="button" class="next-primary" data-recording-return-focus="next-action" data-testid="recording-next-action" :data-action="nextStep.action.type" :disabled="nextStep.disabled" aria-describedby="recording-next-description" @click="act">{{ nextStep.label }}</button>
     </div>
     <details v-if="choices" ref="contextDetails" class="next-details">
-      <summary>版本与关联详情 <span>按需展开并明确选择，不自动沿用最新版本</span></summary>
+      <summary>高级：切换规划 / 布局 / 制作路径 <span>按需展开并明确选择，不自动沿用旧版本</span></summary>
       <fieldset ref="context" class="next-context" :disabled="disabled || state.status !== 'ready'">
       <legend>本次工作上下文</legend>
       <p class="context-note">本次选择和页面位置保存在工作库；历史记录与库存不会因选择而改变。失效引用会保留原身份，需明确复核。</p>

@@ -12,6 +12,8 @@ import RecordingPlanPanel from './RecordingPlanPanel.vue'
 import RecordingRecordsPanel from './RecordingRecordsPanel.vue'
 import RecordingCalibrationPanel from './RecordingCalibrationPanel.vue'
 import RecordingDirectDeckPanel from './RecordingDirectDeckPanel.vue'
+import RecordingStudioOnboarding from './RecordingStudioOnboarding.vue'
+import RecordingProgressStepper from './RecordingProgressStepper.vue'
 import type { RecordingPlanContext } from './recording-plan-controller'
 import SourceEvidencePanel from './SourceEvidencePanel.vue'
 import RecordingNextStep from './RecordingNextStep.vue'
@@ -46,6 +48,19 @@ async function toggleStudio(): Promise<void> {
 }
 function chooseStudioTool(tab: 'calibration' | 'direct-deck'): void {
   if (studioCanClose()) { studioToolsTab.value = tab; leaveGuardNotice.value = '' }
+}
+async function openStudioTool(tab: 'calibration' | 'direct-deck'): Promise<void> {
+  if (blocked.value || picker.value || dirty.value || splitDirty.value || !['workbench', 'my-work'].includes(page.value)) return
+  if (studioToolsOpen.value) { chooseStudioTool(tab); return }
+  studioToolsTab.value = tab
+  await toggleStudio()
+}
+function handleStepperJump(target: 'media' | 'versions' | 'execution' | 'plan' | 'direct-deck' | 'calibration'): void {
+  if (target === 'direct-deck' || target === 'calibration') { void openStudioTool(target); return }
+  if (target === 'media') { openMediaPlanning(workflowState.value.selection.planId); return }
+  if (target === 'versions') { openMasterVersions(workflowState.value.selection.planId); return }
+  if (target === 'execution') { void openExecution(); return }
+  void openRecordingPlan()
 }
 const studioToolsTab = ref<'calibration' | 'direct-deck'>('calibration')
 type LeaveGuard = { canLeave(): boolean; leaveBlockReason(): string | null }
@@ -260,6 +275,22 @@ function sideBudget(name: string): string {
   const basis = selectedPlan.value?.sourceBasis === 'roon-estimate' ? ' · Roon 约值，须核精确源' : ' · 已验证源时长'
   const reservation = selectedPlan.value?.reservation ? '' : ' · 尚未预留'
   return `容量 ${duration(capacityMs)} · 已占 ${duration(side.durationMs)} · ${remainingMs < 0 ? `超出 ${duration(-remainingMs)}` : `余量 ${duration(remainingMs)}`}${basis}${reservation}`
+}
+function sideMeter(name: string): { percent: number; state: 'ok' | 'warn' | 'over'; label: string } {
+  const sideGroup = workbenchSides.value.find(s => s.name === name)
+  const tracksList = sideGroup?.tracks ?? []
+  const musicMs = tracksList.reduce((sum, t) => sum + (trackDuration(t) ?? 0), 0)
+  const gapMs = Math.max(0, tracksList.length - 1) * (workbenchSpec.value.defaultGapMs || 0)
+  const plannedSideMs = planEstimateCurrent.value ? selectedPlan.value?.layout.sides.find(s => s.name === name)?.durationMs : undefined
+  const usedMs = plannedSideMs ?? (musicMs + gapMs)
+  const copy = selectedPlan.value?.reservation ? reservedCopy.value : intendedCopy.value
+  const lengthMinutes = copy?.lengthMinutes ?? (workbenchSpec.value.format === 'dat' ? 60 : 60)
+  const capacityMs = lengthMinutes * 60_000 / (workbenchSpec.value.format === 'cassette' ? 2 : 1)
+  const rawPct = capacityMs > 0 ? Math.round((usedMs / capacityMs) * 100) : 0
+  const percent = Math.min(100, Math.max(0, rawPct))
+  const state: 'ok' | 'warn' | 'over' = rawPct > 100 ? 'over' : rawPct >= 90 ? 'warn' : 'ok'
+  const refTag = copy?.lengthMinutes ? `C${copy.lengthMinutes}` : workbenchSpec.value.format === 'dat' ? '参考 60m' : '参考 C60 半面'
+  return { percent, state, label: `${duration(usedMs)} / ${duration(capacityMs)}（${refTag} · ${rawPct}%）` }
 }
 function physicalDescription(id: string): string {
   const copy = physicalDetails.value[id]?.copy
@@ -630,6 +661,13 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
           <div><h3 id="my-work-title">制作一盘磁带</h3><p>选一张专辑，或把喜欢的曲目编成自己的 A、B 面。</p></div>
           <button class="recording-primary" data-recording-return-focus="picker-new" type="button" :disabled="blocked" @click="openPicker"><span aria-hidden="true">＋</span> 新建制作</button>
         </div>
+        <RecordingStudioOnboarding
+          :has-drafts="Boolean(catalog?.items.length)"
+          :disabled="blocked"
+          @new-draft="openPicker"
+          @open-direct-deck="openStudioTool('direct-deck')"
+          @open-calibration="openStudioTool('calibration')"
+        />
         <div class="draft-list-heading"><h3>我的制作</h3><span v-if="catalog">{{ catalog.total }} 份草稿</span></div>
         <p v-if="loading" role="status">正在读取已保存的制作…</p>
         <div v-if="catalog?.items.length" class="draft-grid">
@@ -649,6 +687,14 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
         <p v-if="workspaceState.status === 'loading'" role="status" class="workspace-message">正在读取上次保存的工作位置与版本选择…</p>
         <p v-else-if="workspaceState.writing" role="status" class="workspace-message">正在保存制作进度…</p>
         <div v-if="staleFields.length" class="workspace-message stale" role="status"><strong>部分选择已变更，请重新确认</strong><ul><li v-for="(item, index) in staleFields" :key="item.field + index">{{ staleText(item) }}</li></ul></div>
+        <RecordingProgressStepper
+          :current-step="nextStep.step"
+          :dirty="dirty"
+          :split-dirty="splitDirty"
+          :disabled="blocked"
+          :has-tracks="draft.trackCount > 0"
+          @jump="handleStepperJump"
+        />
         <div class="workbench-columns">
           <div class="workbench-main">
             <section class="workbench-card" aria-labelledby="music-sides-title">
@@ -666,6 +712,12 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
               <div class="side-grid">
                 <article v-for="side in workbenchSides" :key="side.name" class="side-card">
                   <header><div><span class="side-badge">{{ side.name }}</span><strong>{{ side.name === 'Program' ? '连续节目' : 'SIDE ' + side.name }}</strong></div><span>{{ sideEstimate(side.name) }}</span></header>
+                  <div class="side-meter-wrap" :aria-label="`${side.name} 面容量进度`">
+                    <div class="side-meter-track">
+                      <span class="side-meter-fill" :class="`is-${sideMeter(side.name).state}`" :style="{ width: sideMeter(side.name).percent + '%' }"></span>
+                    </div>
+                    <span class="side-meter-label">{{ sideMeter(side.name).label }}</span>
+                  </div>
                   <p class="side-budget" :class="{ 'is-over': sideBudget(side.name).includes('超出') }">{{ sideBudget(side.name) }}</p>
                   <ol class="side-tracks">
                     <li v-for="(track, index) in side.tracks" :key="track.id">
@@ -839,4 +891,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .empty-note { margin:0; padding:24px; border:1px dashed var(--mb-glass-border); border-radius:14px; }
 @media(max-width:600px){.studio-cover.page-intro { background-position: 60% center; padding:20px; }.studio-cover.page-intro p { max-width:18ch; }}
 .recording-footer {justify-content:flex-end;}
+.side-meter-wrap { padding:10px 15px 6px; display:grid; gap:5px; }
+.side-meter-track { height:6px; border-radius:999px; background:var(--mb-glass-clear); overflow:hidden; border:1px solid var(--mb-glass-border); }
+.side-meter-fill { display:block; height:100%; border-radius:999px; background:var(--mb-accent); transition:width 220ms cubic-bezier(.23,1,.32,1); }
+.side-meter-fill.is-warn { background:#f59e0b; }
+.side-meter-fill.is-over { background:#ef4444; }
+.side-meter-label { font-size:11px; color:var(--mb-text-secondary); font-variant-numeric:tabular-nums; }
 </style>

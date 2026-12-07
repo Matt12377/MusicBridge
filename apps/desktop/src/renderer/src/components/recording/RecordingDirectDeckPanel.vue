@@ -320,6 +320,12 @@ onBeforeUnmount(() => {
       选择连接卡座的播放区域。开始时会替换当前播放队列，请先暂停音乐并关闭循环。A 面结束后手动翻面。
     </p>
 
+    <ol class="deck-checklist" aria-label="直出录带三步指引">
+      <li><strong>① 选输出区</strong><span>选连接卡座的 DAC / Roon Zone</span></li>
+      <li><strong>② 确认面与留白</strong><span>默认预卷 5 秒，让你从容按卡座键</span></li>
+      <li><strong>③ 倒计时按 REC</strong><span>点击下方开始后，在倒计时内按下卡座 REC+PLAY</span></li>
+    </ol>
+
     <div v-if="!draft" class="deck-empty">
       请先在「我的制作」打开一份录音草稿，即可按 A/B 面播放到卡座。
     </div>
@@ -441,7 +447,12 @@ onBeforeUnmount(() => {
 .deck-kicker{margin:0 0 4px;font-size:11px;font-weight:700;letter-spacing:.08em;color:var(--mb-accent)}
 .deck-header h4{margin:0;font-size:17px}
 .deck-badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:650;background:var(--mb-accent-soft, rgba(39,116,73,.16));color:var(--mb-accent);border:1px solid var(--mb-glass-border)}
-.deck-note{margin:10px 0 16px;padding-left:12px;border-left:3px solid var(--mb-accent);font-size:12px;color:var(--mb-text-secondary);line-height:1.6}
+.deck-note{margin:10px 0 12px;padding-left:12px;border-left:3px solid var(--mb-accent);font-size:12px;color:var(--mb-text-secondary);line-height:1.6}
+.deck-checklist{list-style:none;margin:0 0 16px;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.deck-checklist li{padding:10px 12px;border:1px solid var(--mb-glass-border);border-radius:10px;background:var(--mb-bg-base);display:grid;gap:3px}
+.deck-checklist strong{font-size:12.5px;color:var(--mb-accent)}
+.deck-checklist span{font-size:11.5px;color:var(--mb-text-secondary);line-height:1.45}
+@media(max-width:780px){.deck-checklist{grid-template-columns:1fr}}
 .deck-empty{padding:16px;border-radius:10px;background:var(--mb-bg-base);font-size:13px;color:var(--mb-text-secondary)}
 .deck-config{display:grid;gap:12px;margin-bottom:16px}
 .deck-inline-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
