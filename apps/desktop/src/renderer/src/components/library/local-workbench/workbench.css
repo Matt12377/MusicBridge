@@ -25,11 +25,25 @@
 .local-library-workbench .workbench-section { padding: 20px 0; border-top: 1px solid var(--mb-glass-border); }
 .local-library-workbench .workbench-section > p, .local-library-workbench .workbench-section > .workbench-controls { margin-bottom: 14px; }
 .local-library-workbench .workbench-controls { align-items: end; margin: 12px 0; }
-.local-library-workbench :is(.secondary-button, .primary-button) {
-  box-sizing: border-box; min-height: 42px; padding: 9px 14px; border: 1px solid var(--mb-glass-border);
-  border-radius: 9px; background: var(--mb-frosted-control); color: var(--mb-text-primary); font: inherit; font-size: 13px; cursor: pointer;
+.local-library-workbench :is(button:not(.workbench-artwork-source-tab), .secondary-button, .primary-button) {
+  box-sizing: border-box; min-height: 36px; padding: 7px 13px; border: 1px solid var(--mb-glass-border);
+  border-radius: 9px; background: var(--mb-frosted-control); color: var(--mb-text-primary); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
-.local-library-workbench .primary-button { background: var(--mb-accent); color: var(--mb-on-accent); }
+.local-library-workbench :is(button:not(.workbench-artwork-source-tab), .secondary-button):hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--mb-accent) 40%, var(--mb-glass-border));
+  background: color-mix(in srgb, var(--mb-frosted-control) 80%, var(--mb-accent) 8%);
+}
+.local-library-workbench .primary-button {
+  background: var(--mb-accent); border-color: transparent; color: var(--mb-on-accent); font-weight: 600;
+}
+.local-library-workbench .primary-button:hover:not(:disabled) {
+  opacity: 0.92;
+}
+.local-library-workbench .workbench-section > button + button,
+.local-library-workbench .workbench-section li > button {
+  margin-left: 8px; margin-top: 6px;
+}
 .local-library-workbench :disabled { opacity: .55; cursor: not-allowed; }
 .local-library-workbench :is(button, input, select, summary):focus-visible { outline: 2px solid var(--mb-accent); outline-offset: 3px; }
 .local-library-workbench label { display: grid; gap: 7px; font-size: 13px; }

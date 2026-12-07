@@ -280,8 +280,11 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
         <figure v-for="candidate in model.comparisonCandidates.value" :key="candidate.candidateId"><SafeArtwork :src="candidate.previewUrl ?? undefined" :alt="candidate.label" class="roon-artwork workbench-comparison-image" /><figcaption>{{ candidate.label }} · {{ candidate.width }} × {{ candidate.height }}<br />{{ candidate.sourceLabel }}</figcaption></figure>
       </div>
       </div></div>
-      <button type="button" class="secondary-button" :disabled="model.mutationLocked.value || !model.selectedArtwork.value || !model.availability('artwork-preview').available" @click="model.previewArtwork()">预览保存此候选</button>
-      <button v-if="model.selectedArtworkId.value" type="button" class="secondary-button" :disabled="!model.canRevokeArtwork.value" @click="model.revokeArtwork()">撤销待保存封面</button>
+      <div class="workbench-artwork-actions-bar" :class="{ 'has-selection': !!model.selectedArtwork.value }">
+        <span v-if="model.selectedArtwork.value" class="workbench-selected-summary">已选候选：<strong>{{ model.selectedArtwork.value.label }}</strong>（{{ model.selectedArtwork.value.width }} × {{ model.selectedArtwork.value.height }}）</span>
+        <button type="button" :class="model.selectedArtwork.value ? 'primary-button' : 'secondary-button'" :disabled="model.mutationLocked.value || !model.selectedArtwork.value || !model.availability('artwork-preview').available" @click="model.previewArtwork()">预览保存此候选</button>
+        <button v-if="model.selectedArtworkId.value" type="button" class="secondary-button" :disabled="!model.canRevokeArtwork.value" @click="model.revokeArtwork()">撤销待保存封面</button>
+      </div>
       <p v-if="!model.availability('artwork-preview').available" class="workbench-muted">封面保存计划尚未接入，当前封面保留。</p>
     </section>
 
@@ -365,4 +368,7 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
 .local-library-workbench.is-page .workbench-artwork-results { display:block; grid-column:1; grid-row:1; min-width:0; }
 @media (max-width:760px) { .local-library-workbench.is-page .workbench-artwork-layout { grid-template-columns:minmax(0,1fr); } .local-library-workbench.is-page .workbench-artwork-sidebar { grid-column:1; grid-row:1; } .local-library-workbench.is-page .workbench-artwork-results { grid-column:1; grid-row:2; } }
 .local-library-workbench.is-page { position: static; inset: auto; width: 100%; max-width: none; max-height: none; margin: 0; padding: 0; overflow: visible; border: 0; border-radius: 0; box-shadow: none; background: transparent; color: inherit; }
+.workbench-artwork-actions-bar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-top:14px; padding:12px 14px; border-radius:12px; border:1px solid var(--mb-glass-border); background:var(--mb-glass-clear); }
+.workbench-artwork-actions-bar.has-selection { border-color:color-mix(in srgb,var(--mb-accent) 45%,var(--mb-glass-border)); background:var(--mb-accent-soft); }
+.workbench-selected-summary { font-size:12.5px; color:var(--mb-text-primary); margin-right:auto; }
 </style>

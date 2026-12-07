@@ -20,6 +20,7 @@ import * as gridArtworkCache from '../src/renderer/src/composables/application/l
 import * as gridDisplayBudget from '../src/renderer/src/composables/application/local-library-browser/grid-display-budget.js'
 import { useGridWindow } from '../src/renderer/src/composables/useGridWindow.js'
 import { calculateVirtualWindow } from '../src/renderer/src/composables/virtualWindow.js'
+import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import { installSyntheticDocumentRealm, syntheticRootNode } from './helpers/synthetic-dom-realm.js'
 
 const require = createRequire(import.meta.url), vue = require('vue') as typeof import('vue')
@@ -107,6 +108,7 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
       if (resolved.endsWith('/local-library-browser/grid-display-budget.js')) return gridDisplayBudget
       if (name.endsWith('/useGridWindow.js')) return { useGridWindow }
       if (name.endsWith('/virtualWindow.js')) return { calculateVirtualWindow }
+      if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       return localRequire(name)
     }
     const compile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText

@@ -44,7 +44,7 @@ const emit = defineEmits<{
   'retry-artwork': [album: LocalAlbumSummary]
   workbench: [request: LocalAlbumWorkbenchRequest]
 }>()
-const heading = ref<HTMLElement | null>(null), imageFailed = ref(false), imageRetry = ref(0)
+const heading = ref<HTMLElement | null>(null), imageFailed = ref(false), imageRetry = ref(0), coverDragging = ref(false)
 const playbackLocked = computed(() => props.playbackPending || props.initialLoading || props.sourceUnavailable || !props.readAvailable)
 const itemsById = computed(() => new Map(props.tracks.map(item => [item.facts.track.id, item])))
 const tracks = computed(() => props.tracks.map(item => {
@@ -133,8 +133,9 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
   <section class="roon-album-detail-view local-album-detail" aria-labelledby="local-album-detail-heading" @keydown.esc.stop.prevent="emit('back')">
     <button type="button" class="back-link" @click="emit('back')"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ props.backLabel }}</button>
     <div class="roon-album-detail-hero">
-      <div class="local-album-detail-cover" @dragover.prevent @drop.stop.prevent="props.managementAvailable && !props.stale && !props.sourceUnavailable && emit('workbench', { ...localAlbumWorkbenchRequest(props.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })">
+      <div class="local-album-detail-cover" :class="{ 'is-cover-dragging': coverDragging }" @dragover.prevent="coverDragging = props.managementAvailable && !props.stale && !props.sourceUnavailable" @dragleave="coverDragging = false" @drop.stop.prevent="coverDragging = false; props.managementAvailable && !props.stale && !props.sourceUnavailable && emit('workbench', { ...localAlbumWorkbenchRequest(props.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })">
         <LocalAlbumArtwork :key="imageRetry" class="roon-artwork roon-album-detail-art" :artwork="props.artwork" :identity-key="artworkIdentity" :trace-key="desktopArtworkKey(artworkIdentity)" :source-state="artworkCoverage" :alt="`${props.album.title} 封面`" eager @image-error="imageFailed = true" />
+        <span v-if="coverDragging" class="local-cover-drop-overlay" aria-hidden="true">松开图片即刻更换封面</span>
         <button v-if="artworkError" type="button" class="secondary-button local-detail-cover-retry" :disabled="!canRetryArtwork" @click="retryArtwork">重试封面</button>
         <button v-else-if="props.managementAvailable && (artworkCoverage === 'missing' || artworkCoverage === 'unknown' || props.artwork?.status === 'missing')" type="button" class="secondary-button local-detail-cover-retry" :disabled="!props.managementAvailable" @click="requestWorkbench('artwork')">{{ artworkCoverage === 'unknown' ? '查找封面' : '补封面' }}</button>
       </div>
@@ -178,6 +179,9 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 <style scoped>
 .local-album-detail { --local-album-cover-size: clamp(280px, 22cqw, 480px); width: 100%; max-width: none; min-width: 0; }
 .local-album-detail .roon-album-detail-hero { grid-template-columns: var(--local-album-cover-size) minmax(0, 1fr); gap: 36px; align-items: stretch; margin: 20px 0 24px; padding: 0; border: 0; }
+.local-album-detail-cover { position: relative; }
+.local-album-detail-cover.is-cover-dragging :deep(.roon-album-detail-art) { outline: 2.5px solid var(--mb-accent); outline-offset: 2px; }
+.local-cover-drop-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; border-radius: 12px; background: rgba(0, 0, 0, 0.62); color: #ffffff; font-size: 13px; font-weight: 650; backdrop-filter: blur(8px); pointer-events: none; }
 .local-album-detail-cover { position: relative; width: 100%; min-width: 0; align-self: start; }
 .local-album-detail .roon-album-detail-art { width: 100%; border-radius: 12px; }
 .local-detail-cover-retry { position: absolute; top: 8px; right: 8px; min-height: 44px; }
