@@ -32,6 +32,61 @@ export interface CassetteReferenceAsset {
   source: string | null
 }
 
+export interface CassetteBookPageImage {
+  pageId: string
+  printedPage: string
+  role: string
+  url: string
+}
+
+export interface CassetteBookEssay {
+  id: string
+  title: string
+  subtitle?: string
+  printedPages: string
+  body: string
+  pages: readonly CassetteBookPageImage[]
+  featuredBrand?: string
+  featuredModelQuery?: string
+}
+
+export interface CassetteBookBrandChapter {
+  brandKey: string
+  displayName: string
+  printedPage: string
+  summary: string
+  body: string
+  introPage: CassetteBookPageImage | null
+  chronologyPages: readonly CassetteBookPageImage[]
+  featureArticle: CassetteBookEssay | null
+}
+
+export interface CassetteBookRefMeta {
+  summary: string | null
+  printedPage: string | null
+  sourcePageId: string | null
+  pageUrl: string | null
+  bookYear: string | null
+}
+
+export interface CassetteBookMonograph {
+  sha256: string
+  bookTitle: string
+  bookSubtitle: string
+  sourceVersion: string
+  coverPage: CassetteBookPageImage | null
+  contentsPage: CassetteBookPageImage | null
+  preface: CassetteBookEssay | null
+  historyEssays: readonly CassetteBookEssay[]
+  featureArticles: readonly CassetteBookEssay[]
+  brandChapters: Record<string, CassetteBookBrandChapter>
+  refMeta: Record<string, CassetteBookRefMeta>
+}
+
+export interface CassetteBookPublicApi {
+  getMonograph(request: { sha256: string }): Promise<CassetteBookMonograph | null>
+}
+
 export interface CassetteReferenceDetail {
   referenceId: string
   bookTitle: string
@@ -43,6 +98,7 @@ export interface CassetteReferenceDetail {
   sections: readonly { title: string; text: string; technical?: true }[]
   assets: readonly CassetteReferenceAsset[]
   unknownFields: readonly string[]
+  sourcePages?: readonly CassetteBookPageImage[]
 }
 
 export type CassettePreviewProgress = CassetteArchiveReadProgress | { stage: 'choosing' | 'baseline' | 'cancelling' }
@@ -58,4 +114,9 @@ export interface CassetteCatalogApi {
 export function cassetteAssetUrl(sha256: string, assetId: string): string {
   if (!/^[0-9a-f]{64}$/u.test(sha256) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/u.test(assetId)) throw new Error('磁带资料图片身份无效。')
   return `musicbridge://app/reference-assets/${sha256}/${encodeURIComponent(assetId)}`
+}
+
+export function cassettePageUrl(sha256: string, pageId: string): string {
+  if (!/^[0-9a-f]{64}$/u.test(sha256) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(pageId)) throw new Error('磁带原书页码身份无效。')
+  return `musicbridge://app/reference-pages/${sha256}/${encodeURIComponent(pageId)}`
 }

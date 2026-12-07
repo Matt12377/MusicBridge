@@ -23,7 +23,8 @@ export interface MobileCollectionBackend {
 }
 
 export interface MobileCollectionPort {
-  cassettes?: ReturnType<typeof createMobileCassetteCatalog>;
+  cassettes?: Pick<ReturnType<typeof createMobileCassetteCatalog>, 'purchaseVersions' | 'list' | 'detail' | 'ownedDetail' | 'image'>
+    & Partial<Pick<ReturnType<typeof createMobileCassetteCatalog>, 'monograph' | 'pageImage' | 'resolveTapeCovers'>>;
   importPhoto(datasetId: string, request: SaveReleaseRequest): Promise<MusicMutationResult>;
   listTapes(page: { offset: number; limit: number }, filter?: CollectionFilter): Promise<Page<CollectionModel>>;
   listPhysicalMusic(page: { offset: number; limit: number }, filter?: MusicFilter): Promise<Page<MusicEntry>>;
@@ -34,7 +35,7 @@ export interface MobileCollectionPort {
 
 const TAPES_PATH = '/mobile/v1/collection/tapes';
 const CATALOG_PATH = '/mobile/v1/collection/cassette-catalog';
-const CASSETTE_READS = new Set([CATALOG_PATH, CATALOG_PATH + '/detail', CATALOG_PATH + '/image', TAPES_PATH + '/detail']);
+const CASSETTE_READS = new Set([CATALOG_PATH, CATALOG_PATH + '/detail', CATALOG_PATH + '/image', CATALOG_PATH + '/monograph', CATALOG_PATH + '/page-image', TAPES_PATH + '/detail']);
 const MUSIC_PATH = '/mobile/v1/collection/music';
 const WANTS_PATH = '/mobile/v1/collection/wants';
 const RECORDINGS_PATH = '/mobile/v1/collection/recordings';
@@ -157,10 +158,19 @@ export function createMobileCollectionBackend(options: {
         if (!catalog) throw new MobileServiceError(503, 'BUSY');
         const dataset = options.datasetId;
         if (query.size !== input.query.length) throw new MobileServiceError(400, 'INVALID_REQUEST');
-        if ((input.path !== CATALOG_PATH || query.has('datasetId')) && query.get('datasetId') !== dataset)
+        if ((input.path !== CATALOG_PATH && input.path !== CATALOG_PATH + '/monograph' || query.has('datasetId')) && query.get('datasetId') !== dataset)
           throw new MobileServiceError(409, 'SOURCE_CHANGED');
         if (input.path === CATALOG_PATH) {
           return reply(await catalog.list(dataset, parsePage(query, 50), cleanText(query.get('q')), cleanText(query.get('brand')), cleanText(query.get('iec'))));
+        }
+        if (input.path === CATALOG_PATH + '/monograph') {
+          if (!catalog.monograph) throw new MobileServiceError(404, 'INVALID_REQUEST');
+          return reply(await catalog.monograph(dataset) as unknown as MobileJsonValue);
+        }
+        if (input.path === CATALOG_PATH + '/page-image') {
+          if (!catalog.pageImage) throw new MobileServiceError(404, 'INVALID_REQUEST');
+          const bytes = await catalog.pageImage(dataset, query);
+          return { status: 200, headers: [['Content-Type','image/jpeg'], ['Content-Length',String(bytes.byteLength)], ['Cache-Control','no-store']] as MobileHeaderPairs, body: bytes, beforeSend: assertCurrent };
         }
         if (input.path === TAPES_PATH + '/detail') return reply(await catalog.ownedDetail(dataset, query));
         if (input.path === CATALOG_PATH + '/detail') return reply(await catalog.detail(dataset, query));
@@ -182,8 +192,13 @@ export function createMobileCollectionBackend(options: {
         const result = await options.port.listTapes(page, filter);
         const versions = query.get('withVersions') === '1' && options.port.cassettes
           ? await options.port.cassettes.purchaseVersions(options.datasetId) : undefined;
-        const items = result.items.map((model) => ({
+        const covers = options.port.cassettes?.resolveTapeCovers
+          ? await options.port.cassettes.resolveTapeCovers(options.datasetId, result.items).catch(() => undefined) : undefined;
+        const items = result.items.map((model) => {
+          const coverRef = covers?.get(model.id);
+          return {
           ...(versions ? { purchaseVersions: versions.get(model.id) ?? [] } : {}),
+          ...(coverRef ? { coverRef } : {}),
           id: model.id,
           brand: model.brand,
           name: model.name,
@@ -200,7 +215,8 @@ export function createMobileCollectionBackend(options: {
           legacyUsed: model.counts.legacyUsed,
           reserved: model.counts.reserved,
           unknown: model.counts.unknown,
-        }));
+        };
+        });
         return reply({
           datasetId: options.datasetId,
           offset: result.offset,

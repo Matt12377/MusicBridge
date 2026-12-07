@@ -3,7 +3,7 @@ import {
   type CanonicalReference, type CatalogRevisionDetail, type CollectionModel,
 } from '@music-bridge/contracts'
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
-import { cassetteAssetUrl } from '../shared/cassette-catalog.js'
+import { cassetteAssetUrl, cassettePageUrl, type CassetteBookMonograph } from '../shared/cassette-catalog.js'
 import type { CoreSupervisor } from './core-supervisor.js'
 import type { createCassetteCatalogService } from './cassette-catalog-service.js'
 import type { PhotoDecoderImage } from './collection-photos.js'
@@ -61,13 +61,16 @@ export function referencesForPurchasedTape(model: CollectionModel, entries: Entr
   return { match: candidates.length ? 'model' : 'none', entries: candidates }
 }
 
+type ArchiveServicePort = Pick<ReturnType<typeof createCassetteCatalogService>, 'detail' | 'image'> & Partial<Pick<ReturnType<typeof createCassetteCatalogService>, 'monograph' | 'pageImage'>>
+
 export function createMobileCassetteCatalog(options: {
   request: CoreSupervisor['request']
-  archive: () => Pick<ReturnType<typeof createCassetteCatalogService>, 'detail' | 'image'> | undefined
+  archive: () => ArchiveServicePort | undefined
   decode: (bytes: Buffer) => PhotoDecoderImage
 }) {
   // 同屏照片共享一次目录读取，不让每张缩略图都重新投影整本图鉴。
   let cache: { dataset: string; until: number; value: Promise<Entry[]> } | undefined
+  let ownedModelsCache: { dataset: string; until: number; value: Promise<CollectionModel[]> } | undefined
   // 只取实际入库行里的版次文字。表中的采购金额、日期和备注都不发给手机。
   let versionCache: { key: string; value: Promise<Map<string,string[]>> } | undefined
   async function purchaseVersions(dataset: string) {
@@ -134,6 +137,23 @@ export function createMobileCassetteCatalog(options: {
     void value.catch(() => { if (cache?.value === value) cache = undefined })
     return value
   }
+  async function readOwnedModels(): Promise<CollectionModel[]> {
+    const models: CollectionModel[] = []
+    for (let offset = 0;;) {
+      const page = await options.request('collection.list', { page: { offset, limit: 50 } })
+      models.push(...page.items)
+      offset += page.items.length
+      if (offset >= page.total || !page.items.length || offset >= 2000) break
+    }
+    return models
+  }
+  function ownedModels(dataset: string) {
+    if (ownedModelsCache?.dataset === dataset && ownedModelsCache.until > Date.now()) return ownedModelsCache.value
+    const value = readOwnedModels().catch(() => [] as CollectionModel[])
+    ownedModelsCache = { dataset, until: Date.now() + 5000, value }
+    void value.catch(() => { if (ownedModelsCache?.value === value) ownedModelsCache = undefined })
+    return value
+  }
   async function entry(dataset: string, query: Map<string,string>) {
     const id = query.get('referenceId'), revision = query.get('revision'), book = query.get('bookId')
     if (!isReferenceCatalogKey(id) || !isReferenceCatalogKey(book) || !isCollectionId(revision)) return invalid()
@@ -148,6 +168,43 @@ export function createMobileCassetteCatalog(options: {
     if (!service) throw new MobileServiceError(503, 'BUSY')
     return service
   }
+  async function primaryArchiveSha256(entries: readonly Entry[]): Promise<string | null> {
+    for (const item of entries) {
+      if (item.ref.archive?.sha256) return item.ref.archive.sha256
+    }
+    return null
+  }
+  async function readMonograph(entries: readonly Entry[]): Promise<CassetteBookMonograph | null> {
+    const sha256 = await primaryArchiveSha256(entries)
+    const svc = options.archive()
+    if (!sha256 || !svc?.monograph) return null
+    return svc.monograph({ sha256 }).catch(() => null)
+  }
+  function buildOwnershipByRef(entries: readonly Entry[], models: readonly CollectionModel[]): Map<string, { ownedCount: number; match: 'confirmed' | 'model' }> {
+    const map = new Map<string, { ownedCount: number; match: 'confirmed' | 'model' }>()
+    const modelById = new Map(models.map(m => [m.id, m]))
+    for (const entry of entries) {
+      let confirmedCount = 0
+      for (const m of entry.matches) {
+        if (m.status === 'confirmed') confirmedCount += modelById.get(m.modelId)?.counts.total ?? 1
+      }
+      if (confirmedCount > 0) {
+        map.set(entry.ref.referenceId, { ownedCount: confirmedCount, match: 'confirmed' })
+      }
+    }
+    for (const model of models) {
+      if (model.counts.total <= 0) continue
+      const matched = referencesForPurchasedTape(model, entries as Entry[])
+      if (matched.match === 'none' || !matched.entries.length) continue
+      for (const e of matched.entries) {
+        const cur = map.get(e.ref.referenceId)
+        if (cur?.match === 'confirmed') continue
+        const nextCount = (cur?.ownedCount ?? 0) + model.counts.total
+        map.set(e.ref.referenceId, { ownedCount: nextCount, match: matched.match === 'confirmed' ? 'confirmed' : 'model' })
+      }
+    }
+    return map
+  }
   async function details(ref: CanonicalReference) {
     return ref.archive ? archive().detail({ sha256: ref.archive.sha256, referenceId: ref.referenceId }) : undefined
   }
@@ -159,15 +216,130 @@ export function createMobileCassetteCatalog(options: {
     return d
   }
   const photoBytes = (dataUrl: string) => Buffer.from(dataUrl.slice('data:image/jpeg;base64,'.length), 'base64')
+  const resizeToJpeg = (bytes: Buffer, size: string) => {
+    const image = options.decode(bytes)
+    const {width,height} = image.getSize()
+    if (image.isEmpty() || !width || !height || width * height > 40_000_000) return missing()
+    const ratio = Math.min(1,(size === 'thumb' ? 280 : 1400) / Math.max(width,height))
+    const result = ratio === 1 ? image : image.resize({width:Math.max(1,Math.round(width*ratio)),height:Math.max(1,Math.round(height*ratio)),quality:'best'})
+    const data = result.toJPEG(82)
+    if (!data.length || data.length > 2 * 1024 * 1024) throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED')
+    return new Uint8Array(data)
+  }
   return {
     purchaseVersions,
+    async resolveTapeCovers(dataset: string, models: readonly CollectionModel[]) {
+      const entries = await published(dataset).catch(() => [] as Entry[])
+      const versions = await purchaseVersions(dataset).catch(() => new Map<string, string[]>())
+      const map = new Map<string, { bookId: string; revision: string; referenceId: string; cover: string }>()
+      for (const model of models) {
+        const res = referencesForPurchasedTape(model, entries, versions.get(model.id))
+        const picked = res.entries.find(e => coverID(e.ref) !== null)
+        if (picked) {
+          map.set(model.id, { bookId: picked.ref.bookId, revision: picked.revision, referenceId: picked.ref.referenceId, cover: 'cover' })
+        }
+      }
+      return map
+    },
+    async monograph(dataset: string) {
+      const [entries, models] = await Promise.all([published(dataset), ownedModels(dataset)])
+      const mono = await readMonograph(entries)
+      const iecCounts: Record<string, number> = { I: 0, II: 0, III: 0, IV: 0 }
+      const brandCounts = new Map<string, number>()
+      for (const { ref } of entries) {
+        if (ref.iec in iecCounts) iecCounts[ref.iec] = (iecCounts[ref.iec] ?? 0) + 1
+        brandCounts.set(ref.brand, (brandCounts.get(ref.brand) ?? 0) + 1)
+      }
+      const ownedByBrand = new Map<string, number>()
+      let ownedTapeTotal = 0
+      for (const model of models) {
+        ownedTapeTotal += model.counts.total
+        const key = model.brand.trim().toUpperCase()
+        if (key) ownedByBrand.set(key, (ownedByBrand.get(key) ?? 0) + model.counts.total)
+      }
+      const brandOrder = ['TDK', 'SONY', 'maxell', 'AXIA', 'FUJI', 'DENON', "That's"]
+      const brands = [...brandCounts.entries()]
+        .sort((a, b) => {
+          const ai = brandOrder.findIndex(x => x.toUpperCase() === a[0].toUpperCase())
+          const bi = brandOrder.findIndex(x => x.toUpperCase() === b[0].toUpperCase())
+          if (ai !== -1 || bi !== -1) return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi)
+          return b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')
+        })
+        .map(([brand, count]) => ({
+          brand,
+          count,
+          ownedCount: ownedByBrand.get(brand.toUpperCase()) ?? 0,
+        }))
+      const chapterList = mono ? Object.values(mono.brandChapters).map(ch => ({
+        brandKey: ch.brandKey,
+        displayName: ch.displayName,
+        printedPage: ch.printedPage,
+        summary: ch.summary,
+        body: ch.body,
+        introPageId: ch.introPage?.pageId ?? null,
+        chronologyPageIds: ch.chronologyPages.map(p => ({ pageId: p.pageId, printedPage: p.printedPage })),
+        featureArticleId: ch.featureArticle?.id ?? null,
+      })) : []
+      return {
+        datasetId: dataset,
+        bookTitle: mono?.bookTitle ?? '磁带·随身听 完全收藏手册',
+        bookSubtitle: mono?.bookSubtitle ?? 'CASSETTE TAPE COMPLETE BOOK',
+        coverPageId: mono?.coverPage?.pageId ?? null,
+        totalModels: entries.length,
+        totalBrands: brandCounts.size,
+        ownedModelCount: models.length,
+        ownedTapeTotal,
+        iecCounts,
+        brands,
+        preface: mono?.preface ? {
+          id: mono.preface.id,
+          title: mono.preface.title,
+          subtitle: mono.preface.subtitle ?? '',
+          printedPages: mono.preface.printedPages,
+          body: mono.preface.body,
+          pageIds: mono.preface.pages.map(p => p.pageId),
+        } : null,
+        historyEssays: (mono?.historyEssays ?? []).map(e => ({
+          id: e.id,
+          title: e.title,
+          subtitle: e.subtitle ?? '',
+          printedPages: e.printedPages,
+          body: e.body,
+          pageIds: e.pages.map(p => p.pageId),
+        })),
+        featureArticles: (mono?.featureArticles ?? []).map(e => ({
+          id: e.id,
+          title: e.title,
+          subtitle: e.subtitle ?? '',
+          printedPages: e.printedPages,
+          body: e.body,
+          pageIds: e.pages.map(p => p.pageId),
+          featuredBrand: e.featuredBrand ?? null,
+          featuredModelQuery: e.featuredModelQuery ?? null,
+        })),
+        brandChapters: chapterList,
+      }
+    },
     async list(dataset: string, page: {offset: number; limit: number}, search = '', brand = '', iec = '') {
-      const entries = await published(dataset)
+      const [entries, models] = await Promise.all([published(dataset), ownedModels(dataset)])
+      const mono = await readMonograph(entries)
+      const ownership = buildOwnershipByRef(entries, models)
       const terms = search.trim().split(/\s+/u).filter(Boolean).map(fold)
-      const rows = entries.filter(({ ref }) => (!brand || ref.brand === brand) && (!iec || ref.iec === iec)
+      const rows = entries.filter(({ ref }) => (!brand || fold(ref.brand) === fold(brand)) && (!iec || ref.iec === iec)
         && terms.every(t => [ref.brand, ref.model, ref.series, ref.edition, ref.era ?? '', ...(ref.imageAliases ?? []).map(a => a.model)].some(s => fold(s).includes(t))))
       return { datasetId: dataset, ...page, total: rows.length, hasMore: page.offset + page.limit < rows.length,
-        brands: [...new Set(entries.map(e => e.ref.brand))], items: rows.slice(page.offset, page.offset + page.limit).map(summary) }
+        brands: [...new Set(entries.map(e => e.ref.brand))],
+        items: rows.slice(page.offset, page.offset + page.limit).map(row => {
+          const own = ownership.get(row.ref.referenceId)
+          const meta = mono?.refMeta[row.ref.referenceId]
+          return {
+            ...summary(row),
+            ...(own ? { ownedCount: own.ownedCount, ownedMatch: own.match } : {}),
+            ...(meta?.bookYear ? { bookYear: meta.bookYear } : {}),
+            ...(meta?.summary ? { summary: meta.summary } : {}),
+            ...(meta?.sourcePageId ? { sourcePageId: meta.sourcePageId, printedPage: meta.printedPage } : {}),
+          }
+        }) }
     },
     async detail(dataset: string, query: Map<string,string>) {
       const row = await entry(dataset, query), ref = row.ref, d = await details(ref)
@@ -175,6 +347,7 @@ export function createMobileCassetteCatalog(options: {
         sections: d?.sections.filter(s => !s.technical).map(s => ({title:s.title, text:s.text}))
           ?? (ref.notes ? [{ title:'资料介绍',text:ref.notes }] : []),
         missingPrimary: d?.missingPrimaryReason ?? null,
+        ...(d?.sourcePages?.length ? { sourcePages: d.sourcePages.map(p => ({ pageId: p.pageId, printedPage: p.printedPage })) } : {}),
         photos: (d?.assets ?? []).filter(a => a.origin !== 'opaque-display' && a.id !== ref.archive?.primaryAssetId
           && a.id !== (ref.archive?.primaryAssetId ?? '') + ':original').map(a => ({ id:a.id, caption:a.caption, origin:a.origin })) }
     },
@@ -184,6 +357,17 @@ export function createMobileCassetteCatalog(options: {
       const result = referencesForPurchasedTape(d.model, entries, versions.get(d.model.id))
       return { datasetId: dataset, modelId:d.model.id, match: result.match, references:result.entries.map(summary),
         photos: (d.photos ?? []).filter(p => p.modelId === d.model.id).map(p => ({ id:p.id, caption:'我的实物照片', origin:'personal' })) }
+    },
+    async pageImage(dataset: string, query: Map<string,string>): Promise<Uint8Array> {
+      const pageId = query.get('pageId'), size = query.get('size') ?? 'large'
+      if (!pageId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(pageId) || !['thumb', 'large'].includes(size)) return invalid()
+      const entries = await published(dataset)
+      const sha256 = await primaryArchiveSha256(entries)
+      const svc = archive()
+      if (!sha256 || !svc.pageImage) return missing()
+      const res = await svc.pageImage(cassettePageUrl(sha256, pageId), 'GET')
+      if (!res.ok) return missing()
+      return resizeToJpeg(Buffer.from(await res.arrayBuffer()), size)
     },
     async image(dataset: string, query: Map<string,string>): Promise<Uint8Array> {
       const key = query.get('assetId'), size = query.get('size')
@@ -213,14 +397,7 @@ export function createMobileCassetteCatalog(options: {
           bytes = Buffer.from(await image.arrayBuffer())
         }
       }
-      const image = options.decode(bytes)
-      const {width,height} = image.getSize()
-      if (image.isEmpty() || !width || !height || width * height > 40_000_000) return missing()
-      const ratio = Math.min(1,(size === 'thumb' ? 280 : 1400) / Math.max(width,height))
-      const result = ratio === 1 ? image : image.resize({width:Math.max(1,Math.round(width*ratio)),height:Math.max(1,Math.round(height*ratio)),quality:'best'})
-      const data = result.toJPEG(82)
-      if (!data.length || data.length > 2 * 1024 * 1024) throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED')
-      return new Uint8Array(data)
+      return resizeToJpeg(bytes, size ?? 'thumb')
     },
   }
 }

@@ -451,6 +451,9 @@ contextBridge.exposeInMainWorld(
       submitFeedback: (request) => invokePerformance('mousaDaily35:submit-feedback', request),
       getProfileSummary: () => invokePerformance('mousaDaily35:profile-summary', {}),
     },
+    {
+      getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),
+    },
   ),
 )
 

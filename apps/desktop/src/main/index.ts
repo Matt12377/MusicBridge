@@ -773,6 +773,9 @@ async function installRendererProtocol(): Promise<void> {
       if (url.pathname.startsWith('/reference-assets/')) {
         return cassetteCatalogService ? await cassetteCatalogService.image(request.url, request.method) : new Response(null, { status: 404 })
       }
+      if (url.pathname.startsWith('/reference-pages/')) {
+        return cassetteCatalogService ? await cassetteCatalogService.pageImage(request.url, request.method) : new Response(null, { status: 404 })
+      }
       const assetPath = await getRendererAssetPath(rendererRoot, url.pathname)
       const body = request.method === 'HEAD' ? null : await readFile(assetPath)
       return new Response(body, {

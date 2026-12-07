@@ -105,9 +105,26 @@ function archiveImported(): void { catalogScope.value = 'current'; tapeView.valu
 const inventory = useCollection()
 const collectionApi = window.musicBridge
 const { catalog, detail, filter, loading, saving, refreshing, error, notice, pending, blocked } = inventory
-const tapeView = ref<'inventory' | 'catalog'>('inventory')
+const tapeView = ref<'inventory' | 'catalog'>(props.returnLocation ? 'inventory' : 'catalog')
 function selectTapeView(view: 'inventory' | 'catalog'): void { if (!blocked.value && guardLeave()) tapeView.value = view }
 const inventoryView = ref<'wall' | 'inventory'>('wall')
+const allOwnedModels = shallowRef<readonly CollectionModel[]>([])
+let ownedIndexRead = 0
+async function loadAllOwnedModels(): Promise<void> {
+  if (typeof collectionApi?.listCollection !== 'function') return
+  const read = ++ownedIndexRead
+  try {
+    const items: CollectionModel[] = []
+    for (let offset = 0;;) {
+      const page = await collectionApi.listCollection({ offset, limit: 100 })
+      if (!alive || read !== ownedIndexRead) return
+      items.push(...page.items)
+      offset += page.items.length
+      if (offset >= page.total || !page.items.length || offset >= 1200) break
+    }
+    if (alive && read === ownedIndexRead) allOwnedModels.value = items
+  } catch { /* 图鉴持有徽标为增强展示，读取失败时静默降级。 */ }
+}
 const reviewTotal = ref<number>()
 let reviewRead = 0
 async function loadReviewSummary(): Promise<void> {
@@ -118,7 +135,7 @@ async function loadReviewSummary(): Promise<void> {
     if (alive && read === reviewRead) reviewTotal.value = page.total
   } catch { /* 汇总不可用时保留库存入口，不把未读取写成零。 */ }
 }
-watch(catalog, () => { void loadReviewSummary() })
+watch(catalog, () => { void loadReviewSummary(); void loadAllOwnedModels() })
 const brandSuggestions = computed(() => [...new Set([
   ...(catalog.value?.items.map(model => model.brand.trim()) ?? []),
   ...referenceImages.value.map(item => item.brand.trim()),
@@ -128,6 +145,17 @@ function modelStatus(model: CollectionModel): string {
   if (!model.counts.total) return '暂无库存'
   return model.identification !== 'verified' || model.counts.unknown > 0 ? '尚待核实' : '已收藏'
 }
+function modelSummaryLine(model: CollectionModel): string {
+  const parts: string[] = []
+  if (model.year) parts.push(String(model.year))
+  const blank = model.counts.sealedBlank + model.counts.openedBlank
+  if (blank > 0) parts.push(`空白 ${blank}`)
+  if (model.counts.recorded > 0) parts.push(`已录 ${model.counts.recorded}`)
+  if (!parts.length) return model.edition || '年代待确认'
+  return parts.join(' · ')
+}
+const modelIecTone = (model: CollectionModel) => ['I', 'II', 'III', 'IV'].includes(model.tapeType) ? `tone-${model.tapeType.toLowerCase()}` : 'tone-other'
+const modelIecLabel = (model: CollectionModel) => model.format === 'dat' || model.tapeType === 'dat' ? 'DAT' : ['I', 'II', 'III', 'IV'].includes(model.tapeType) ? `IEC ${model.tapeType}` : ''
 let modelOrigin: HTMLElement | undefined
 function openModel(id: string): void { modelOrigin = document.activeElement as HTMLElement; tapeView.value = 'inventory'; void inventory.openModel(id) }
 function closeModel(): void { inventory.closeModel(); void nextTick(() => modelOrigin?.isConnected && modelOrigin.focus({ preventScroll: true })) }
@@ -183,10 +211,10 @@ function noteUserFocusAction(): void { userFocusEpoch++ }
 onMounted(() => {
   document.addEventListener('pointerdown', noteUserFocusAction, true)
   document.addEventListener('keydown', noteUserFocusAction, true)
-  void loadReferenceImages(); void restorePhysicalLocation()
+  void loadReferenceImages(); void loadAllOwnedModels(); void restorePhysicalLocation()
 })
 onBeforeUnmount(() => {
-  referenceRead++; reviewRead++; restoreEpoch++; alive = false
+  referenceRead++; reviewRead++; ownedIndexRead++; restoreEpoch++; alive = false
   document.removeEventListener('pointerdown', noteUserFocusAction, true)
   document.removeEventListener('keydown', noteUserFocusAction, true)
 })
@@ -281,12 +309,30 @@ const views = [
 
     <div v-for="view in views" v-show="selectedView === view.id" :id="`collection-panel-${view.id}`" :key="view.id"
       class="collection-panel" role="region" :aria-label="view.label">
-      <nav v-if="view.id === 'tapes'" class="inventory-subviews tape-subviews" aria-label="磁带资料与我的收藏">
-        <button type="button" :aria-pressed="tapeView === 'inventory'" :disabled="blocked" @click="selectTapeView('inventory')">我的磁带</button>
-        <button type="button" :aria-pressed="tapeView === 'catalog'" :disabled="blocked" @click="selectTapeView('catalog')">全部磁带资料</button>
-      </nav>
+      <div v-if="view.id === 'tapes'" class="tapes-topbar">
+        <nav class="inventory-subviews tape-subviews" aria-label="磁带资料与我的收藏">
+          <button type="button" :aria-pressed="tapeView === 'catalog'" :disabled="blocked" @click="selectTapeView('catalog')">磁带图鉴</button>
+          <button type="button" :aria-pressed="tapeView === 'inventory'" :disabled="blocked" @click="selectTapeView('inventory')">
+            我的磁带<span v-if="catalog?.total" class="tab-count">{{ catalog.total }}</span>
+          </button>
+        </nav>
+        <div class="tapes-topbar-actions">
+          <button class="collection-add" type="button" :disabled="blocked || !catalog" @click="beginReceive()"><span aria-hidden="true">＋</span> 登记磁带</button>
+          <details class="collection-tools-popover">
+            <summary>藏品工具 ⋯</summary>
+            <div class="tools-popover-list">
+              <button ref="progressTrigger" type="button" aria-label="完成度与求购" aria-haspopup="dialog" @click="openProgress()">收藏进度 / 求购</button>
+              <button ref="spreadsheetTrigger" type="button" aria-label="库存表导入" @click="spreadsheetOpen = true">导入库存表格</button>
+              <button type="button" :disabled="loading || blocked || exportingCsv || !catalog" @click="exportInventoryCsv">{{ exportingCsv ? '导出中…' : '导出库存 CSV' }}</button>
+              <button ref="referenceTrigger" type="button" @click="openReference()">参考目录与版次</button>
+              <button type="button" aria-haspopup="dialog" @click="openArchiveImport()">导入完整资料 ZIP</button>
+              <button type="button" :disabled="loading || blocked" @click="inventory.refresh()">{{ refreshing ? '刷新中…' : '刷新库存' }}</button>
+            </div>
+          </details>
+        </div>
+      </div>
       <p v-if="view.id === 'tapes' && tapeView === 'catalog' && notice" class="collection-status" role="status">{{ notice }}</p>
-      <CassetteCatalogView v-if="view.id === 'tapes' && tapeView === 'catalog'" :items="catalogReferences" :loading="referenceLoading" :error="referenceError" :scope="catalogScope" :scopes="catalogScopes" :history-loading="historyLoading" :history-error="historyError" @select-scope="selectCatalogScope" @refresh="loadReferenceImages" @manage="openReference" @import-archive="openArchiveImport" @open-model="openModel" @receive="beginReceiveFromReference" />
+      <CassetteCatalogView v-if="view.id === 'tapes' && tapeView === 'catalog'" :items="catalogReferences" :owned-models="allOwnedModels" :loading="referenceLoading" :error="referenceError" :scope="catalogScope" :scopes="catalogScopes" :history-loading="historyLoading" :history-error="historyError" @select-scope="selectCatalogScope" @refresh="loadReferenceImages" @manage="openReference" @import-archive="openArchiveImport" @open-model="openModel" @receive="beginReceiveFromReference" />
       <div v-if="view.id === 'tapes' && tapeView === 'inventory'" class="inventory-feedback" aria-live="polite">
         <p v-if="error" role="alert">{{ error }} <button v-if="pending && !receiving" :disabled="saving" @click="retry">重试原操作</button><button v-else-if="!pending" :disabled="loading || blocked" @click="inventory.refresh()">刷新库存</button></p>
         <p v-else-if="notice" role="status">{{ notice }} <button v-if="returnLocationStale" type="button" :disabled="relocating || blocked" @click="relocatePhysical">重新定位这盘</button></p>
@@ -305,8 +351,13 @@ const views = [
 
       <template v-if="view.id === 'tapes' && tapeView === 'inventory' && !detail">
         <header class="collection-heading">
-          <div><h2>我的磁带</h2><p>按型号查看手中的磁带，点开可查看每盘的状态和录音。</p></div>
-          <div class="collection-actions"><button class="reference-entry" type="button" :disabled="loading || blocked" @click="inventory.refresh()">{{ refreshing ? '刷新中…' : '刷新库存' }}</button><button ref="spreadsheetTrigger" class="reference-entry" type="button" aria-label="库存表导入" @click="spreadsheetOpen = true">导入库存</button><button class="reference-entry" type="button" :disabled="loading || blocked || exportingCsv || !catalog" @click="exportInventoryCsv">{{ exportingCsv ? '导出中…' : '导出 CSV' }}</button><button class="collection-add" type="button" :disabled="blocked || !catalog" @click="beginReceive()"><span aria-hidden="true">＋</span> 添加磁带</button></div>
+          <div>
+            <h2>我的磁带书架</h2>
+            <p>已收录 {{ catalog?.total ?? 0 }} 个磁带型号；点开卡片可查阅原书档案、持有长度与每盘录音状态。</p>
+          </div>
+          <div v-if="reviewTotal" class="collection-actions">
+            <button class="collection-review-entry" type="button" :disabled="loading" aria-label="待整理库存" title="未知库存仍计入拥有数量；整理不会自动确认版次或空白状态。" @click="reviewInventory">{{ reviewTotal }} 型号待整理 →</button>
+          </div>
         </header>
         <div v-if="catalog?.total || hasFilter" class="collection-header-tools"><form class="quick-search" aria-label="搜索我的磁带" @submit.prevent="applyFilter"><label class="collection-search"><span class="filter-label">关键词</span><input v-model.trim="filterDraft.query" maxlength="120" placeholder="搜索品牌、型号、版次…"></label><button type="submit" :disabled="loading">搜索</button><button type="button" :aria-expanded="filtersOpen" aria-controls="collection-filters" @click="filtersOpen = !filtersOpen">筛选条件{{ filter.brand || filter.decade || filter.stockState ? ' · 已选' : '' }}</button><button v-if="hasFilter" type="button" :disabled="loading" @click="clearFilter">清除</button></form>
         <form v-show="filtersOpen" id="collection-filters" class="inventory-filters" aria-label="筛选磁带收藏" @submit.prevent="applyFilter">
@@ -318,28 +369,28 @@ const views = [
           </div>
 
         <div class="inventory-toolbar"><nav v-if="catalog?.total || hasFilter" class="inventory-subviews" aria-label="磁带收藏内容">
-          <button type="button" :aria-pressed="inventoryView === 'wall'" @click="inventoryView = 'wall'">磁带墙</button>
-          <button type="button" :aria-pressed="inventoryView === 'inventory'" @click="inventoryView = 'inventory'">我的库存</button>
+          <button type="button" :aria-pressed="inventoryView === 'wall'" @click="inventoryView = 'wall'">封面墙</button>
+          <button type="button" :aria-pressed="inventoryView === 'inventory'" @click="inventoryView = 'inventory'">库存清册</button>
         </nav>
 
-        <div class="collection-list-tools" :class="{ 'empty-tools': catalog && !catalog.total && !hasFilter }"><span v-if="catalog?.total || hasFilter">{{ hasFilter ? '筛选结果' : '已登记' }} · {{ catalog?.total ?? 0 }} 个型号</span><div class="collection-list-actions"><button ref="progressTrigger" class="reference-entry" type="button" aria-label="完成度与求购" aria-haspopup="dialog" @click="openProgress()">收藏进度 / 求购</button><button v-if="reviewTotal" class="collection-review-entry" type="button" :disabled="loading" aria-label="待整理库存" title="未知库存仍计入拥有数量；整理不会自动确认版次或空白状态。" @click="reviewInventory">{{ reviewTotal }} 型号待整理 →</button><button ref="referenceTrigger" class="reference-entry" type="button" @click="openReference()">参考目录与版次</button></div></div></div>
+        <div class="collection-list-tools" :class="{ 'empty-tools': catalog && !catalog.total && !hasFilter }"><span v-if="catalog?.total || hasFilter">{{ hasFilter ? '筛选结果' : '已登记' }} · {{ catalog?.total ?? 0 }} 个型号</span></div></div>
         <p v-if="loading" role="status" class="collection-status">正在读取库存…</p>
-        <p v-if="referenceLoading" role="status" class="collection-status">正在读取书籍参考图…</p>
+        <p v-if="referenceLoading" role="status" class="collection-status">正在读取图鉴封面…</p>
         <p v-else-if="referenceError" role="alert" class="collection-status">{{ referenceError }} <button type="button" @click="loadReferenceImages">重试参考图</button></p>
 
         <div v-if="catalog?.items.length && inventoryView === 'wall'" class="inventory-grid">
           <article v-for="model in catalog.items" :key="model.id" class="inventory-tile">
             <button class="inventory-card" type="button" @click="openModel(model.id)">
-              <div class="inventory-card-media">
+              <div class="inventory-card-media" :title="model.featuredPhoto ? '实物照片' : referenceCandidates(model).length ? '书籍参考 · 版次未核' : '实物照片待添加'">
+                <span v-if="modelIecLabel(model)" class="shelf-badge iec" :class="modelIecTone(model)">{{ modelIecLabel(model) }}</span>
+                <span v-if="model.counts.total > 0" class="shelf-badge qty">×{{ model.counts.total }}</span>
                 <div v-if="model.featuredPhoto" class="inventory-card-photo"><CollectionPhoto :photo="model.featuredPhoto" :alt="`${collectionModelLabel(model)} 实物代表图`" /></div>
                 <div v-else-if="referenceCandidates(model).length" class="inventory-card-photo"><CollectionReferenceImage :reference="referenceCandidates(model)[0]!" /></div>
                 <div v-else class="inventory-placeholder" aria-hidden="true"><svg viewBox="0 0 240 155" fill="none"><rect x="12" y="10" width="216" height="136" rx="9" fill="var(--collection-media)" stroke="currentColor" stroke-width="2"/><rect x="35" y="34" width="170" height="75" rx="23" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-opacity=".3"/><circle cx="94" cy="78" r="14" fill="var(--collection-surface)" stroke="currentColor" stroke-opacity=".3"/><circle cx="146" cy="78" r="14" fill="var(--collection-surface)" stroke="currentColor" stroke-opacity=".3"/><circle cx="94" cy="78" r="6" fill="currentColor"/><circle cx="146" cy="78" r="6" fill="currentColor"/><path d="M53 137l8-16h118l8 16H53Z" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-opacity=".3"/></svg></div>
-                <span v-if="!model.featuredPhoto && !referenceCandidates(model).length" class="inventory-missing-photo">实物照片待添加</span>
-                <span class="inventory-photo-source">{{ model.featuredPhoto ? '实物照片' : referenceCandidates(model).length ? '书籍参考 · 版次未核' : '线稿占位 · 非实物照片' }}</span>
               </div>
               <div class="inventory-card-body">
                 <span class="inventory-card-title">{{ collectionModelLabel(model) }}</span>
-                <span class="inventory-card-top"><span class="inventory-card-year">{{ model.year ?? '年代待确认' }}</span><span class="inventory-card-state" :class="{ 'needs-review': modelStatus(model) === '尚待核实' }">{{ modelStatus(model) }}</span></span>
+                <span class="inventory-card-top"><span class="inventory-card-year">{{ modelSummaryLine(model) }}</span><span class="inventory-card-state" :class="{ 'needs-review': modelStatus(model) === '尚待核实' }">{{ modelStatus(model) }}</span></span>
               </div>
             </button>
           </article>
@@ -466,4 +517,24 @@ h3 { margin: 0; font-size: 19px; font-weight: 650; }.collection-description { ma
 .inventory-toolbar .collection-list-tools,.inventory-toolbar .collection-list-actions {gap:8px;flex-wrap:wrap;}
 .inventory-toolbar .collection-list-tools {flex:1 1 auto;}
 @container (max-width:540px) { .inventory-toolbar {align-items:flex-start;} }
+.tapes-topbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:14px; }
+.tapes-topbar-actions { display:flex; align-items:center; gap:8px; }
+.tapes-topbar .collection-add { min-height:36px; padding:7px 14px; border-radius:9px; font-size:12.5px; }
+.tab-count { display:inline-block; margin-left:5px; padding:1px 6px; border-radius:999px; font-size:11px; background:var(--collection-subtle); color:var(--collection-muted); font-variant-numeric:tabular-nums; }
+.collection-tools-popover { position:relative; }
+.collection-tools-popover summary { list-style:none; cursor:pointer; min-height:36px; display:inline-flex; align-items:center; padding:6px 12px; border:1px solid var(--collection-line); border-radius:9px; background:var(--collection-surface); color:var(--collection-text); font-size:12.5px; font-weight:600; }
+.collection-tools-popover summary::-webkit-details-marker { display:none; }
+.collection-tools-popover[open] .tools-popover-list { position:absolute; right:0; top:calc(100% + 6px); z-index:25; min-width:190px; display:grid; gap:2px; padding:6px; border:1px solid var(--collection-line); border-radius:12px; background:var(--collection-surface); box-shadow:0 18px 44px rgba(0,0,0,.44); }
+.tools-popover-list button { min-height:34px; padding:6px 10px; border:0; border-radius:7px; background:transparent; color:var(--collection-text); text-align:left; font-size:12.5px; }
+.tools-popover-list button:hover:not(:disabled) { background:var(--collection-subtle); color:var(--collection-accent); }
+.shelf-badge { position:absolute; top:8px; z-index:2; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; backdrop-filter:blur(8px); }
+.shelf-badge.iec { left:9px; background:rgba(18,18,22,.72); color:var(--collection-muted); border:1px solid rgba(255,255,255,.1); }
+.shelf-badge.iec.tone-i { color:#f0b27a; border-color:rgba(217,138,74,.38); }
+.shelf-badge.iec.tone-ii { color:#7db4ff; border-color:rgba(59,130,246,.38); }
+.shelf-badge.iec.tone-iii { color:#56dfa8; border-color:rgba(16,185,129,.38); }
+.shelf-badge.iec.tone-iv { color:#f0d592; border-color:rgba(212,175,99,.45); }
+.shelf-badge.qty { right:9px; background:color-mix(in srgb,var(--collection-accent) 88%,#000); color:#fff; font-variant-numeric:tabular-nums; }
+.inventory-card-photo :deep(img) { padding:10px; box-sizing:border-box; filter:drop-shadow(0 6px 12px rgba(0,0,0,.26)); transition:transform 180ms cubic-bezier(.23,1,.32,1); }
+.inventory-tile { border-radius:14px; transition:border-color 160ms cubic-bezier(.23,1,.32,1), transform 140ms ease; }
+.inventory-tile:hover .inventory-card-photo :deep(img) { transform:translateY(-2px) scale(1.025); }
 </style>

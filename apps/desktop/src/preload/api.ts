@@ -19,7 +19,7 @@ import type { RecordingOutputPublicApi } from '@music-bridge/contracts'
 import type { CollectionProgressPublicApi } from '@music-bridge/contracts'
 import type { SpreadsheetImportPublicApi } from '@music-bridge/contracts'
 import type { ReferenceCatalogPublicApi } from '@music-bridge/contracts'
-import type { CassetteCatalogApi } from '../shared/cassette-catalog.js'
+import type { CassetteBookPublicApi, CassetteCatalogApi } from '../shared/cassette-catalog.js'
 import type { CommandOutboxPublicApi } from '@music-bridge/contracts'
 import type { RecordingProfilesPublicApi, RecordingExecutionPublicApi, RecordingArchivePublicApi, RecordingBackupsPublicApi } from '@music-bridge/contracts'
 import type { PreparedPublicApi } from '@music-bridge/contracts'
@@ -195,6 +195,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   reconnectRemoteCore: () => Promise<RemoteCoreTunnelState>
   onRemoteCoreEvent: (listener: (state: RemoteCoreTunnelState) => void) => () => void
   mousaDaily35?: MousaDaily35PublicApi
+  cassetteBook?: CassetteBookPublicApi
 }
 
 /** 可选的只读能力；旧客户端仍只暴露下面的固定具名入口。 */
@@ -714,6 +715,7 @@ export function createPreloadApi(
   setPlaybackMode?: (request: import('@music-bridge/contracts').PlaybackModeRequest) => Promise<PlaybackSnapshot>,
   personalContent?: (request: import('../main/desktop-personal-content.js').DesktopPersonalContentRequest) => Promise<import('../main/desktop-personal-content.js').DesktopPersonalContentResult>,
   mousaDaily35Api?: MousaDaily35PublicApi,
+  cassetteBookApi?: CassetteBookPublicApi,
 ): MusicBridgePublicApi {
   const collectionUnavailable = async (): Promise<never> => { throw new Error('库存服务暂时不可用') }
   const legacyUnavailable = async (): Promise<never> => { throw new Error('[NOT_READY] 本地关联服务尚未就绪，请重新读取；已有记录保留。') }
@@ -930,5 +932,6 @@ export function createPreloadApi(
     ...sourceApi,
     ...relocationApi,
     ...(mousaDaily35Api ? { mousaDaily35: Object.freeze(mousaDaily35Api) } : {}),
+    ...(cassetteBookApi ? { cassetteBook: Object.freeze(cassetteBookApi) } : {}),
   })
 }
