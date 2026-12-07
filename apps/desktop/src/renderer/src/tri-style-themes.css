@@ -1455,11 +1455,21 @@
   max-width: none;
   padding: 20px 28px 140px;
 }
-:root[data-ui-style='apple'] .recording-view :is(.workbench-card, .context-card, .recording-subpage, .draft-card, .studio-tools-drawer) {
+:root[data-ui-style='apple'] .recording-view :is(.workbench-card, .context-card, .recording-subpage, .draft-card, .studio-tools-drawer, .deck-onboarding, .studio-stepper-bar, .deck-workflow-guide) {
   background: rgba(255, 255, 255, 0.035);
   border-color: rgba(255, 255, 255, 0.08);
   box-shadow: none;
   backdrop-filter: none;
+}
+:root[data-ui-style='apple'] :is(.coverdrop-workspace, .art-batch) {
+  --mb-accent: #fa2d48;
+  --mb-accent-soft: rgba(250, 45, 72, 0.14);
+}
+:root[data-ui-style='apple'] .cassette-book-dialog {
+  --collection-surface: #222226;
+  --collection-media: #18181b;
+  --collection-accent: #fa2d48;
+  --collection-line: rgba(255, 255, 255, 0.09);
 }
 :root[data-ui-style='apple'] .settings-redesign {
   width: min(1140px, calc(100% - 56px));
@@ -2741,6 +2751,29 @@
 :root[data-ui-style='suno'] .collection-tabs {
   background: rgba(255, 255, 255, 0.06);
   border-color: rgba(255, 255, 255, 0.12);
+}
+:root[data-ui-style='suno'] .recording-view {
+  --mb-accent: #ff7c42;
+  --mb-accent-hover: #ff9a63;
+  --mb-accent-soft: rgba(255, 124, 66, 0.16);
+  --mb-on-accent: #09090d;
+  --recording-card-bg: rgba(20, 20, 30, 0.72);
+}
+:root[data-ui-style='suno'] .recording-view :is(.deck-onboarding, .studio-stepper-bar, .deck-workflow-guide) {
+  background: rgba(18, 18, 28, 0.72);
+  border-color: rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+}
+:root[data-ui-style='suno'] :is(.coverdrop-workspace, .art-batch) {
+  --mb-accent: #ff7c42;
+  --mb-accent-soft: rgba(255, 124, 66, 0.16);
+}
+:root[data-ui-style='suno'] .cassette-book-dialog {
+  --collection-surface: rgba(18, 18, 28, 0.94);
+  --collection-media: rgba(10, 10, 16, 0.92);
+  --collection-accent: #ff7c42;
+  --collection-line: rgba(255, 255, 255, 0.14);
 }
 
 /* 弹层、音量面板、队列栏、设置页、对话框统一烟熏液态玻璃 */
