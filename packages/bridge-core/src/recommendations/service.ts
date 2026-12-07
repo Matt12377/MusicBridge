@@ -290,9 +290,13 @@ export class MousaDaily35Service {
     const accountDomain = this.resolveAccountDomain(options.accountDomain);
     const nowMs = this.now();
 
-    // 当用户操作的是网易云来源且请求传播时，先写入真实上游，成功后再落入推荐画像
+    // 当用户操作的是网易云来源且请求传播时，尽量同步上游，但上游限流或网络异常不应阻断 Mousa 红心账本落盘
     if (options.propagateToUpstream && request.sourceKind === 'netease' && this.netease?.configured) {
-      await this.netease.likeTrack(request.sourceEntityId, request.liked);
+      try {
+        await this.netease.likeTrack(request.sourceEntityId, request.liked);
+      } catch {
+        // 网易云上游偶发失败/风控时仍保留 Mousa 红心状态，避免手机或桌面红心自动回弹取消
+      }
     }
 
     const summary = this.store.upsertRecordingWithSource({

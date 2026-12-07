@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const props = defineProps<{
   trackSeed: string
@@ -19,6 +19,44 @@ const BAR_COUNT = 68
 const trackEl = ref<HTMLElement | null>(null)
 const hoverRatio = ref<number | null>(null)
 const dragging = ref(false)
+const beatPhase = ref(0)
+let rafId: number | undefined
+let lastBeatFrame = 0
+
+function stopBeatLoop(): void {
+  if (rafId !== undefined) {
+    cancelAnimationFrame(rafId)
+    rafId = undefined
+  }
+}
+
+function tickBeatLoop(now: number): void {
+  if (!props.playing) {
+    rafId = undefined
+    return
+  }
+  if (now - lastBeatFrame >= 32) {
+    lastBeatFrame = now
+    beatPhase.value = now / 1000
+  }
+  rafId = requestAnimationFrame(tickBeatLoop)
+}
+
+function syncBeatLoop(): void {
+  const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  if (props.playing && !reduced && typeof requestAnimationFrame === 'function') {
+    if (rafId === undefined) {
+      lastBeatFrame = 0
+      rafId = requestAnimationFrame(tickBeatLoop)
+    }
+  } else {
+    stopBeatLoop()
+  }
+}
+
+watch(() => props.playing, syncBeatLoop)
+onMounted(syncBeatLoop)
+onUnmounted(stopBeatLoop)
 
 /** 基于曲目 ID 确定性生成类母带级动态音乐包络，每首歌拥有独特起伏结构。 */
 const bars = computed(() => {
@@ -61,12 +99,28 @@ function hoverMagnify(index: number): number {
   return Math.exp(-(dist * dist) / (2 * sigma * sigma))
 }
 
+function liveBounceScale(index: number): number {
+  if (!props.playing) return 1
+  const t = beatPhase.value
+  const head = activeBarIndex.value
+  const dist = Math.abs(index - head)
+  const played = index / BAR_COUNT <= displayRatio.value
+  const kick = Math.pow(Math.max(0, Math.sin(t * 4.2)), 2.2)
+  const bandA = Math.sin(t * 7.6 + index * 0.56) * 0.24
+  const bandB = Math.cos(t * 11.2 - index * 0.84) * 0.14
+  const proximity = Math.exp(-(dist * dist) / 18)
+  const energy = played ? (0.72 + 0.52 * proximity) : (0.18 + 0.44 * proximity)
+  const lift = (bandA + bandB + kick * (dist <= 6 ? 0.36 : 0.16)) * energy
+  return Math.max(0.55, Math.min(1.42, 1 + lift))
+}
+
 function barStyle(height: number, index: number): Record<string, string> {
   const boost = hoverMagnify(index)
-  const scaleY = boost > 0.03 ? (1 + boost * 0.34).toFixed(3) : '1'
+  const hoverScale = boost > 0.03 ? 1 + boost * 0.34 : 1
+  const liveScale = liveBounceScale(index)
   return {
     '--bar-h': `${height}%`,
-    '--bar-hover-scale': scaleY,
+    '--bar-hover-scale': (hoverScale * liveScale).toFixed(3),
     '--bar-boost': boost.toFixed(3),
     '--bar-delay': `${(index % 5) * 110}ms`,
   }
@@ -225,7 +279,8 @@ function onKeydown(event: KeyboardEvent): void {
   background: rgba(255, 255, 255, 0.15);
   transform-origin: center;
   transform: scaleY(var(--bar-hover-scale, 1));
-  transition: transform 150ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms ease, box-shadow 180ms ease;
+  will-change: transform;
+  transition: transform 95ms linear, background-color 140ms ease, box-shadow 180ms ease;
 }
 .suno-waveform-bar.is-played {
   background: linear-gradient(180deg, #ffd15c 0%, #ff7a2e 50%, #ff2e93 100%);
