@@ -69,12 +69,12 @@ function toggleReason(slotIndex: number): void {
 
     <div class="playlist-detail-hero">
       <div class="playlist-detail-art mousa-daily35-hero-art">
-        <SafeArtwork v-if="heroArtwork" :src="heroArtwork" alt="Mousa 每日 35 首封面" />
+        <SafeArtwork v-if="heroArtwork" :src="heroArtwork" alt="Mousa 今日私藏封面" />
         <div v-else class="mousa-daily35-hero-glyph" aria-hidden="true"><span>35</span></div>
       </div>
       <div class="playlist-detail-copy">
         <p class="section-kicker">Mousa 个人推荐 · {{ props.issue?.recommendationDate ?? '今日' }}</p>
-        <h2 id="mousa-daily35-heading">每日 35 首</h2>
+        <h2 id="mousa-daily35-heading">今日私藏</h2>
         <span v-if="props.issue && props.issue.items.length" class="playlist-count">
           {{ props.issue.recommendationDate }} · 第 {{ props.issue.revision }} 版 · {{ props.issue.items.length }} 首
           （{{ props.issue.tierCounts.core }} 强匹配 · {{ props.issue.tierCounts.adjacent }} 相邻 · {{ props.issue.tierCounts.explore }} 探索）
@@ -82,13 +82,13 @@ function toggleReason(slotIndex: number): void {
         <span v-else class="playlist-count">红心驱动的跨源个人歌单，与网易云原日推独立运行</span>
 
         <div class="apple-playlist-actions mousa-hero-actions">
-          <button type="button" class="apple-circle-action" aria-label="随机播放每日 35 首" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
+          <button type="button" class="apple-circle-action" aria-label="随机播放今日私藏" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
             <i class="bi bi-shuffle" aria-hidden="true"></i>
           </button>
           <button type="button" class="primary-button" :disabled="!props.issue?.items.length" @click="emit('play-all', false)">
             <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
           </button>
-          <button type="button" class="apple-circle-action" aria-label="刷新今日 35 首" title="刷新" :disabled="props.loading" @click="emit('refresh')">
+          <button type="button" class="apple-circle-action" aria-label="刷新今日私藏" title="刷新" :disabled="props.loading" @click="emit('refresh')">
             <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
           </button>
           <button
@@ -116,12 +116,12 @@ function toggleReason(slotIndex: number): void {
 
     <div v-if="props.loading && !props.issue?.items.length" class="empty-state" role="status">
       <span class="loading-line"></span>
-      <p>正在根据你的红心画像编排今日 35 首…</p>
+      <p>正在根据你的红心画像编排今日私藏…</p>
     </div>
 
     <div v-else-if="!props.issue || props.issue.status === 'needs_seed'" class="empty-state">
       <span class="empty-glyph" aria-hidden="true"><i class="bi bi-heart"></i></span>
-      <h3>点亮第一颗红心即可生成今日 35 首</h3>
+      <h3>点亮第一颗红心即可生成今日私藏</h3>
       <p>哪怕只有一颗红心，Mousa 当天就能为你生成专属试听歌单；也可以直接同步已有的网易云与本地收藏。</p>
       <div class="mousa-empty-actions">
         <button type="button" class="primary-button" @click="emit('sync-hearts')">同步已有红心并出榜</button>
@@ -136,7 +136,7 @@ function toggleReason(slotIndex: number): void {
       <button type="button" class="secondary-button" @click="emit('refresh')">重新获取</button>
     </div>
 
-    <div v-else class="mousa-track-list" role="table" aria-label="Mousa 每日 35 首">
+    <div v-else class="mousa-track-list" role="table" aria-label="Mousa 今日私藏">
       <div class="mousa-daily-header" role="row">
         <span>#</span>
         <span>歌曲</span>

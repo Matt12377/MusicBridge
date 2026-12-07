@@ -1,8 +1,8 @@
 import { captureMobileDirectoryQuery, type MobileDirectoryQuery } from '../../../../packages/bridge-core/src/mobile/directory-rpc.js';
 import { observeMobileOwnerLoadTrace } from '../../../../packages/bridge-core/src/mobile/owner-load-trace.js';
 import { mobileRangeWindowRpc } from '../../../../packages/bridge-core/src/mobile/range-window-observer.js';
-import { randomUUID } from 'node:crypto';
-import { mobileCatalogRequestSnapshot, type MobileSearchQuery } from '@music-bridge/contracts';
+import { createHmac, hkdfSync, randomUUID } from 'node:crypto';
+import { mobileCanonicalJson, mobileCatalogRequestSnapshot, type MobileSearchQuery } from '@music-bridge/contracts';
 import { captureMobileCapabilityContext, createMobileCapabilityContext, withMobileCapabilityContext, mobileCapabilityAsync, mobileCapabilitySync, mobileCapabilityReject, mobileCapabilityCache, mobileCapabilityRequestSha, closeMobileCapabilityContext, observeMobileCapabilityTrace, mobileContentDiagnosticSync, type MobileCapabilityContext, type MobileCapabilityStage } from '../../../../packages/bridge-core/src/mobile/capability-trace.js';
 import { captureMobileContentReply } from '../../../../packages/bridge-core/src/mobile/content-protocol.js';
 import { captureMobileContentScope, type MobileContentOperation, type MobileContentPort, type MobileContentScope } from '../../../../packages/bridge-core/src/mobile/content-types.js';
@@ -53,6 +53,13 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
     ...(options.privateProviderDiagnostics ? { privateProviderDiagnostics: true as const } : {}) });
   if (init.action !== 'initialize') throw new MobileServiceError(400, 'INVALID_REQUEST');
   const key = init.key, privateProviderDiagnostics = init.privateProviderDiagnostics;
+  const providerIdentityKey = new Uint8Array(hkdfSync('sha256', key, Buffer.alloc(0), 'MusicBridge:MBM004:PROVIDER_IDENTITY:1', 32));
+  const neteaseNamespace = createHmac('sha256', Buffer.from(providerIdentityKey))
+    .update('MusicBridge:MBM004:NETEASE_NAMESPACE:1\0')
+    .update(mobileCanonicalJson([options.serverId, options.datasetId]))
+    .digest('hex')
+    .slice(0, 16);
+  providerIdentityKey.fill(0);
   const active = new Map<string, { request: MobileContentCoreRequest; controller: AbortController; flight: Promise<Success> }>();
   const MAX_ARTWORK_INFLIGHT = 6, MAX_ARTWORK_QUEUE = 64;
   let artworkInflight = 0;
@@ -312,6 +319,12 @@ export function createMainMobileContentPort(options: MainMobileContentPortOption
   };
   return {
     content,
+    neteaseTrackId(rawSongId: string): string {
+      const trimmed = rawSongId.trim();
+      const candidate = trimmed.startsWith('nt:') ? (trimmed.split(':').pop() ?? '') : trimmed;
+      if (!/^[1-9][0-9]{0,31}$/u.test(candidate)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+      return `nt:${neteaseNamespace}:${candidate}`;
+    },
     async directory(principal: MobilePrincipal, query: MobileDirectoryQuery, signal: AbortSignal) {
       const identity = mobileContentPrincipalFields(principal), { scope } = await scopeForIdentity(identity, signal);
       if (scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED');

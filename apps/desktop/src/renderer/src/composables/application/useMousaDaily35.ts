@@ -209,6 +209,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
         ...(input.version ? { version: input.version } : {}),
         ...(input.artworkUrl ? { artworkUrl: input.artworkUrl } : {}),
         ...(input.audioFormat ? { audioFormat: input.audioFormat } : {}),
+        ...(targetLiked ? {} : { clearAllSources: true }),
         idempotencyKey: `ui-heart:${entityKey}:${targetLiked ? 1 : 0}:${Date.now()}`,
       })
 
@@ -321,7 +322,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
         void api.submitFeedback({ events, timeZone }).catch(() => undefined)
       }
     } catch (error) {
-      daily35Error.value = error instanceof Error ? error.message : '读取每日 35 首失败'
+      daily35Error.value = error instanceof Error ? error.message : '读取今日私藏失败'
     } finally {
       daily35Loading.value = false
     }

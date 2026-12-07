@@ -136,11 +136,6 @@ export function createMobileBackend(options: {
     port: options.roonRemotePort,
     assertCurrent: current,
   }) : undefined;
-  const daily35Backend: MobileDaily35Backend | undefined = options.daily35Port ? createMobileDaily35Backend({
-    auth: rawAuth,
-    port: options.daily35Port,
-    assertCurrent: current,
-  }) : undefined;
   const port: MobileCatalogReadPort = {
     // 只在正式播放端已激活后申请目录资格；是否可播仍由原 Owner 核当前源事实。
     read: async request => await owner({ kind: 'catalog', datasetId: options.datasetId,
@@ -152,6 +147,63 @@ export function createMobileBackend(options: {
   const catalog = createMobileCatalogService({ port, auth, serverId: options.serverId, datasetId: options.datasetId,
     privateDiagnostics: options.privateProviderDiagnostics === true,
     cursorKey: new Uint8Array(createHmac('sha256', options.authKey).update('musicbridge-mobile-cursor-v1').digest()) });
+  const daily35Backend: MobileDaily35Backend | undefined = options.daily35Port ? createMobileDaily35Backend({
+    auth: rawAuth,
+    port: options.daily35Port,
+    assertCurrent: current,
+    async resolveTrack({ principal, sourceKind, sourceEntityId, title, signal }) {
+      if (sourceKind === 'netease') {
+        if (!contentPort) return null;
+        const publicId = contentPort.neteaseTrackId(sourceEntityId);
+        let releaseActivity: (() => void) | undefined;
+        try {
+          if (playback?.enabled) releaseActivity = await playback.acquireControlActivity(signal);
+          const selected = await contentPort.track(principal, publicId, signal);
+          const track = selected.track.availability === 'available' && playback?.enabled !== true
+            ? { ...selected.track, availability: 'unavailable' as const }
+            : selected.track;
+          const release = releaseActivity;
+          releaseActivity = undefined;
+          return {
+            track,
+            beforeSend: async () => {
+              try { await selected.beforeSend(); }
+              finally { release?.(); }
+            },
+          };
+        } catch (error) {
+          releaseActivity?.();
+          if (error instanceof MobileServiceError && (error.status === 404 || error.status === 403 || error.status === 400)) {
+            return null;
+          }
+          throw error;
+        }
+      }
+      if (sourceKind === 'local') {
+        const budget = { deadlineAtMs: Date.now() + 10_000, signal };
+        if (sourceEntityId.startsWith('mt:')) {
+          try {
+            const track = await catalog.getTrack(sourceEntityId, principal, budget);
+            return { track };
+          } catch {
+            return null;
+          }
+        }
+        const queryText = (title || sourceEntityId).trim();
+        if (!queryText) return null;
+        try {
+          const page = await catalog.listTracks({ q: queryText, source: 'local', limit: 30 }, principal, budget);
+          const exact = page.items.find(t =>
+            t.sourceItemId === sourceEntityId || t.id.includes(`:${sourceEntityId}:`),
+          );
+          if (exact) return { track: exact };
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
+  }) : undefined;
   const artistSearchBackend = options.artists ? createMobileArtistSearchBackend({ auth, catalog, artists: options.artists,
     cursorKey: new Uint8Array(createHmac('sha256', options.authKey).update('musicbridge-mobile-artist-search-v1').digest()),
     assertCurrent: current,

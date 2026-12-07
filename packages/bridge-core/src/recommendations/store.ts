@@ -522,6 +522,52 @@ export class RecommendationsStore {
     return this.getAggregatedHeartState(input.accountDomain, input.recordingId);
   }
 
+  listActiveHeartSourcesForRecording(
+    accountDomain: string,
+    recordingId: string,
+    entityLevel: 'track' | 'album',
+  ): Array<{ sourceKind: MousaHeartSourceKind; sourceEntityId: string }> {
+    const rows = this.db
+      .prepare(`
+        SELECT source_kind, source_entity_id
+        FROM heart_ledger
+        WHERE account_domain = ? AND recording_id = ? AND entity_level = ? AND state = 'active'
+      `)
+      .all(accountDomain, recordingId, entityLevel) as Array<{
+        source_kind: string;
+        source_entity_id: string;
+      }>;
+    return rows.map(r => ({
+      sourceKind: r.source_kind as MousaHeartSourceKind,
+      sourceEntityId: r.source_entity_id,
+    }));
+  }
+
+  clearAllHeartSourcesForRecording(input: {
+    accountDomain: string;
+    recordingId: string;
+    entityLevel: 'track' | 'album';
+    idempotencyKey?: string | undefined;
+    nowMs: number;
+  }): { aggregatedLiked: boolean; activeSources: MousaHeartSourceKind[]; entry?: MousaHeartPlaylistEntry } {
+    this.db
+      .prepare(`
+        UPDATE heart_ledger
+        SET state = 'removed',
+            updated_at = ?,
+            idempotency_key = COALESCE(?, idempotency_key)
+        WHERE account_domain = ? AND recording_id = ? AND entity_level = ? AND state = 'active'
+      `)
+      .run(
+        input.nowMs,
+        input.idempotencyKey ?? null,
+        input.accountDomain,
+        input.recordingId,
+        input.entityLevel,
+      );
+    return this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+  }
+
   getAggregatedHeartState(
     accountDomain: string,
     recordingId: string,

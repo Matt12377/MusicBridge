@@ -1301,7 +1301,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
-  'mousa-hearts': '红心歌单', 'mousa-daily35': '每日 35 首',
+  'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
   'roon-playlists': 'Roon 歌单', 'roon-favorites': '收藏', settings: '设置', queue: '播放队列',
@@ -1951,6 +1951,7 @@ async function toggleMousaDaily35Heart(item: MousaDaily35Item): Promise<void> {
     sourceEntityId: preferredSource.sourceEntityId,
     entityLevel: 'track',
     liked: !item.aggregatedLiked,
+    ...(item.aggregatedLiked ? { clearAllSources: true } : {}),
     title: item.recording.title,
     artists: [...item.recording.artists],
     ...(item.recording.album ? { album: item.recording.album } : {}),

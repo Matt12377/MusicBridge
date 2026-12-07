@@ -340,12 +340,12 @@ onMounted(restoreSourceScroll)
           class="sidebar-nav-row sidebar-mousa-entry"
           :class="{ selected: isSourceSelected('mousa-daily35') }"
           data-sidebar-source="mousa-daily35"
-          aria-label="每日 35 首"
+          aria-label="今日私藏"
           :aria-current="isSourceSelected('mousa-daily35') ? 'page' : undefined"
-          :title="expanded ? undefined : '每日 35 首'"
+          :title="expanded ? undefined : '今日私藏'"
           @click="selectSource({ type: 'mousa-daily35' })"
         >
-          <SidebarIcon name="sparkles" /><span v-if="expanded" class="sidebar-row-label">每日 35 首</span>
+          <SidebarIcon name="sparkles" /><span v-if="expanded" class="sidebar-row-label">今日私藏</span>
         </button>
       </div>
       <SidebarPlaylistList :playlists="playlists" :expanded="expanded" :active-playlist-id="activeSource.type === 'playlist' ? activeSource.playlistId : undefined" :state="playlistState" @select="selectSource({ type: 'playlist', playlistId: $event })" @retry="emit('retry-playlists')" />

@@ -84,7 +84,7 @@ function formatDuration(durationMs: number | undefined): string {
             <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> {{ props.syncing ? '同步中…' : '同步红心' }}
           </button>
           <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-daily35')">
-            <i class="bi bi-stars" aria-hidden="true"></i> 今日 35 首
+            <i class="bi bi-stars" aria-hidden="true"></i> 今日私藏
           </button>
         </div>
       </div>
@@ -125,7 +125,7 @@ function formatDuration(durationMs: number | undefined): string {
     <div v-else-if="!props.page.items.length" class="empty-state">
       <span class="empty-glyph" aria-hidden="true"><i class="bi bi-heart"></i></span>
       <h3>还没有红心歌曲</h3>
-      <p>在任意页面点亮第一颗红心，或同步你的网易云与本地收藏，当天即可解锁 Mousa 每日 35 首。</p>
+      <p>在任意页面点亮第一颗红心，或同步你的网易云与本地收藏，当天即可解锁 Mousa 今日私藏。</p>
       <button type="button" class="secondary-button" :disabled="props.syncing" @click="emit('sync')">同步已有红心</button>
     </div>
 

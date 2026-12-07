@@ -290,15 +290,6 @@ export class MousaDaily35Service {
     const accountDomain = this.resolveAccountDomain(options.accountDomain);
     const nowMs = this.now();
 
-    // 当用户操作的是网易云来源且请求传播时，尽量同步上游，但上游限流或网络异常不应阻断 Mousa 红心账本落盘
-    if (options.propagateToUpstream && request.sourceKind === 'netease' && this.netease?.configured) {
-      try {
-        await this.netease.likeTrack(request.sourceEntityId, request.liked);
-      } catch {
-        // 网易云上游偶发失败/风控时仍保留 Mousa 红心状态，避免手机或桌面红心自动回弹取消
-      }
-    }
-
     const summary = this.store.upsertRecordingWithSource({
       recordingId: request.recordingId,
       title: request.title,
@@ -321,17 +312,48 @@ export class MousaDaily35Service {
     });
 
     const entityLevel = request.entityLevel ?? 'track';
-    const state = this.store.setHeartSourceState({
-      accountDomain,
-      recordingId: summary.recordingId,
-      sourceKind: request.sourceKind,
-      sourceEntityId: request.sourceEntityId,
-      entityLevel,
-      liked: request.liked,
-      sourceLikedAt: request.sourceLikedAt,
-      idempotencyKey: request.idempotencyKey,
-      nowMs,
-    });
+    const shouldClearAll = !request.liked && request.clearAllSources === true;
+
+    // 收集需要同步到网易云上游的曲目 ID（跨源取消红心时，把该录音关联的活跃网易云红心一并取消）
+    if (options.propagateToUpstream && this.netease?.configured) {
+      const neteaseIdsToSync = new Set<string>();
+      if (request.sourceKind === 'netease') {
+        neteaseIdsToSync.add(request.sourceEntityId);
+      }
+      if (shouldClearAll) {
+        const activeRows = this.store.listActiveHeartSourcesForRecording(accountDomain, summary.recordingId, entityLevel);
+        for (const row of activeRows) {
+          if (row.sourceKind === 'netease') neteaseIdsToSync.add(row.sourceEntityId);
+        }
+      }
+      for (const neteaseId of neteaseIdsToSync) {
+        try {
+          await this.netease.likeTrack(neteaseId, request.liked);
+        } catch {
+          // 网易云上游偶发失败/风控时仍保留 Mousa 红心账本操作，避免手机或桌面红心回弹
+        }
+      }
+    }
+
+    const state = shouldClearAll
+      ? this.store.clearAllHeartSourcesForRecording({
+          accountDomain,
+          recordingId: summary.recordingId,
+          entityLevel,
+          idempotencyKey: request.idempotencyKey,
+          nowMs,
+        })
+      : this.store.setHeartSourceState({
+          accountDomain,
+          recordingId: summary.recordingId,
+          sourceKind: request.sourceKind,
+          sourceEntityId: request.sourceEntityId,
+          entityLevel,
+          liked: request.liked,
+          sourceLikedAt: request.sourceLikedAt,
+          idempotencyKey: request.idempotencyKey,
+          nowMs,
+        });
 
     if (entityLevel === 'track') {
       this.store.recordFeedbackEvent({

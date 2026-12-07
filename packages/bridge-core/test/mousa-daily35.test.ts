@@ -613,3 +613,45 @@ test('Case 9: Account switch strictly isolates hearts, daily issues, feedback, b
   assert.equal(bobService.getProfileSummary().accountDomain, 'netease:bob');
   store.close();
 });
+
+test('Case 10: Global unheart with clearAllSources removes both local and NetEase hearts and propagates upstream unlike', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const upstreamUnlikes: Array<{ trackId: string; liked: boolean }> = [];
+  const fake = createFakeNetease({
+    likedTracks: [makeTrack('60187', '天天看到你', '阿杜')],
+  });
+  fake.port.likeTrack = async (trackId, liked) => {
+    upstreamUnlikes.push({ trackId, liked });
+    return { liked };
+  };
+  const service = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'netease:1010',
+    netease: fake.port,
+    now: () => Date.UTC(2026, 11, 7, 3, 0, 0),
+  });
+
+  await service.syncExternalHearts({ force: true });
+  const before = await service.listHearts();
+  assert.equal(before.total, 1);
+
+  // Unheart from the local copy of the same recording with clearAllSources: true
+  const unheartRes = await service.toggleHeart(
+    {
+      sourceKind: 'local',
+      sourceEntityId: 'mt:ds:local-60187:hash',
+      entityLevel: 'track',
+      liked: false,
+      clearAllSources: true,
+      title: '天天看到你',
+      artists: ['阿杜'],
+      durationMs: 235_893,
+    },
+    { propagateToUpstream: true },
+  );
+  assert.equal(unheartRes.aggregatedLiked, false);
+  assert.deepEqual(unheartRes.activeSources, []);
+  assert.equal((await service.listHearts()).total, 0);
+  assert.deepEqual(upstreamUnlikes, [{ trackId: '60187', liked: false }]);
+  store.close();
+});

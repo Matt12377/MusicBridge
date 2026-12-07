@@ -3,10 +3,10 @@ import {
   isMousaHeartSourceKind,
   isMousaHeartToggleRequest,
   MOBILE_CODEC_LIMITS,
-  mobileCanonicalJson,
   parseMobileJson,
   type MobileHeaderPairs,
   type MobileJsonValue,
+  type MobileTrack,
   type MousaDaily35Issue,
   type MousaFeedbackEventInput,
   type MousaFeedbackResult,
@@ -16,7 +16,7 @@ import {
   type MousaHeartToggleResult,
   type MousaTasteProfileSummary,
 } from '@music-bridge/contracts';
-import { MobileServiceError, type MobileAuthService } from '../../../../packages/bridge-core/src/mobile/types.js';
+import { MobileServiceError, type MobileAuthService, type MobilePrincipal } from '../../../../packages/bridge-core/src/mobile/types.js';
 
 export interface MobileDaily35Backend {
   dispatch(input: {
@@ -43,10 +43,11 @@ const HEARTS_TOGGLE_PATH = '/mobile/v1/mousa/hearts/toggle';
 const DAILY35_PATH = '/mobile/v1/mousa/daily-35';
 const DAILY35_FEEDBACK_PATH = '/mobile/v1/mousa/daily-35/feedback';
 const PROFILE_PATH = '/mobile/v1/mousa/profile';
+const RESOLVE_TRACK_PATH = '/mobile/v1/mousa/resolve-track';
 
 export function isMobileDaily35Request(method: string, pathname: string): boolean {
   if (method === 'GET') {
-    return pathname === HEARTS_PATH || pathname === DAILY35_PATH || pathname === PROFILE_PATH;
+    return pathname === HEARTS_PATH || pathname === DAILY35_PATH || pathname === PROFILE_PATH || pathname === RESOLVE_TRACK_PATH;
   }
   if (method === 'POST') {
     return pathname === HEARTS_TOGGLE_PATH || pathname === DAILY35_FEEDBACK_PATH;
@@ -59,12 +60,13 @@ function encodeJsonReply(
   value: MobileJsonValue,
   beforeSend: () => Promise<void>,
 ): { status: number; headers: MobileHeaderPairs; body: Uint8Array; beforeSend: () => Promise<void> } {
-  const bytes = new TextEncoder().encode(mobileCanonicalJson(value));
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
   return {
     status,
     headers: [
       ['Content-Type', 'application/json; charset=utf-8'],
       ['Content-Length', String(bytes.byteLength)],
+      ['Cache-Control', 'private, no-store'],
     ],
     body: bytes,
     beforeSend,
@@ -90,6 +92,13 @@ function headerValue(headers: MobileHeaderPairs, name: string): string | undefin
 export function createMobileDaily35Backend(options: {
   auth: Pick<MobileAuthService, 'authenticate' | 'assertCurrent'>;
   port: MobileDaily35Port;
+  resolveTrack?(input: {
+    principal: MobilePrincipal;
+    sourceKind: MousaHeartSourceKind;
+    sourceEntityId: string;
+    title?: string;
+    signal: AbortSignal;
+  }): Promise<{ track: MobileTrack; beforeSend?: () => Promise<void> } | null>;
   assertCurrent(): void;
 }): MobileDaily35Backend {
   return {
@@ -134,6 +143,29 @@ export function createMobileDaily35Backend(options: {
       if (input.method === 'GET' && input.path === PROFILE_PATH) {
         const summary = await options.port.getProfileSummary();
         return encodeJsonReply(200, summary as unknown as MobileJsonValue, beforeSend);
+      }
+
+      if (input.method === 'GET' && input.path === RESOLVE_TRACK_PATH) {
+        if (!options.resolveTrack) throw new MobileServiceError(404, 'RESOURCE_REVOKED');
+        const rawKind = q.get('sourceKind');
+        const rawEntityId = q.get('sourceEntityId')?.trim() ?? '';
+        const title = q.get('title')?.trim().slice(0, 200) || undefined;
+        if (!rawKind || !isMousaHeartSourceKind(rawKind) || !rawEntityId || rawEntityId.length > 256) {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const resolved = await options.resolveTrack({
+          principal,
+          sourceKind: rawKind,
+          sourceEntityId: rawEntityId,
+          ...(title ? { title } : {}),
+          signal: input.signal,
+        });
+        if (!resolved) throw new MobileServiceError(404, 'RESOURCE_REVOKED');
+        const combinedBeforeSend = async () => {
+          if (resolved.beforeSend) await resolved.beforeSend();
+          await beforeSend();
+        };
+        return encodeJsonReply(200, resolved.track as unknown as MobileJsonValue, combinedBeforeSend);
       }
 
       if (input.method === 'POST' && input.path === HEARTS_TOGGLE_PATH) {

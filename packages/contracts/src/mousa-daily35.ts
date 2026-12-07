@@ -129,6 +129,8 @@ export interface MousaHeartToggleRequest {
   artworkUrl?: string;
   audioFormat?: string;
   isCueSegment?: boolean;
+  /** 全局红心按钮取消红心时置 true，同时清理该录音在所有来源的活跃红心。 */
+  clearAllSources?: boolean;
   idempotencyKey?: string;
   sourceLikedAt?: number;
 }
@@ -401,6 +403,7 @@ export function isMousaHeartToggleRequest(value: unknown): value is MousaHeartTo
     && isOptionalString(value.artworkUrl, 2048)
     && isOptionalString(value.audioFormat, 128)
     && (value.isCueSegment === undefined || typeof value.isCueSegment === 'boolean')
+    && (value.clearAllSources === undefined || typeof value.clearAllSources === 'boolean')
     && isOptionalString(value.idempotencyKey, 160)
     && isOptionalNonNegInt(value.sourceLikedAt);
 }
