@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 import type { RoonLibraryItem, RoonLibraryPage } from '@music-bridge/contracts'
 import RoonAlbumGrid from './RoonAlbumGrid.vue'
 import { qualityDetails } from './player/details.js'
 import RoonArtwork from './RoonArtwork.vue'
+import { mousaHeartKey, roonItemToHeartInput } from '../mousa-heart-context.js'
 
 const props = withDefaults(defineProps<{
   entity: RoonLibraryItem
@@ -38,6 +39,21 @@ const albumPage = computed<RoonLibraryPage>(() => ({
   total: albums.value.length,
   hasMore: false,
 }))
+
+const mousaHeart = inject(mousaHeartKey, undefined)
+
+function isRoonTrackHearted(track: RoonLibraryItem): boolean {
+  return mousaHeart ? mousaHeart.isHearted(roonItemToHeartInput(track)) : false
+}
+
+function isRoonTrackHeartPending(track: RoonLibraryItem): boolean {
+  return mousaHeart ? mousaHeart.isPending(roonItemToHeartInput(track)) : false
+}
+
+function toggleRoonTrackHeart(track: RoonLibraryItem): void {
+  if (!mousaHeart) return
+  void mousaHeart.toggleHeart(roonItemToHeartInput(track))
+}
 
 function formatDuration(durationMs: number | undefined): string {
   if (!durationMs || durationMs < 0) return '—'
@@ -75,7 +91,7 @@ function formatDuration(durationMs: number | undefined): string {
             <span class="roon-track-index">{{ track.trackNumber ?? index + 1 }}</span>
             <RoonArtwork class="roon-track-art" :reference="track.artworkReference" :alt="`${track.title} 封面`" :width="128" :height="128" /><span class="roon-track-copy"><strong>{{ track.title }}</strong><small>{{ track.artist || track.subtitle || track.album || '—' }}</small><span class="track-quality-details">{{ qualityDetails(track) }} · Roon<span v-if="track.album"> · {{ track.album }}</span></span></span>
             <span class="roon-track-duration">{{ formatDuration(track.durationMs) }}</span>
-            <span class="row-actions"><button type="button" class="row-action" :aria-label="`播放 ${track.title}`" @click.stop="emit('play', track)">▶</button><button type="button" class="row-action" :aria-label="`将 ${track.title} 加入队列`" @click.stop="emit('queue', track)">＋</button></span>
+            <span class="row-actions"><button v-if="mousaHeart" type="button" class="row-action row-action-heart" :class="{ 'is-liked': isRoonTrackHearted(track) }" :disabled="isRoonTrackHeartPending(track)" :aria-pressed="isRoonTrackHearted(track)" :aria-label="`${isRoonTrackHearted(track) ? '取消红心' : '加入红心歌单'} ${track.title}`" :title="isRoonTrackHearted(track) ? '已红心（点击取消）' : '加入红心歌单'" @dblclick.stop @click.stop="toggleRoonTrackHeart(track)"><i class="bi" :class="isRoonTrackHearted(track) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button><button type="button" class="row-action" :aria-label="`播放 ${track.title}`" @click.stop="emit('play', track)">▶</button><button type="button" class="row-action" :aria-label="`将 ${track.title} 加入队列`" @click.stop="emit('queue', track)">＋</button></span>
           </div>
         </div>
       </section>

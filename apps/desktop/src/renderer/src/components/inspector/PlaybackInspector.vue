@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, inject, ref } from 'vue'
 import type { PlaybackQueueItem, PlaybackSnapshot, TrackSummary } from '@music-bridge/contracts'
 import { qualityDetails, audioQualityDetails, mbQueueOwnershipStatus } from '../player/details.js'
 import TrackArtwork from '../TrackArtwork.vue'
 import { calculateVirtualWindow } from '../../composables/virtualWindow.js'
 import { roonQueueContextStatus } from '../../roon-queue-context-status.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../../mousa-heart-context.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -60,6 +61,25 @@ function onQueueScroll(event: Event): void {
   queueViewportHeight.value = target.clientHeight || queueViewportHeight.value
 }
 
+const mousaHeart = inject(mousaHeartKey, undefined)
+
+function queueHeartInput(track: TrackSummary | undefined, preferredSource?: string) {
+  if (!track) return null
+  const hint = preferredSource === 'local_file' ? 'local_file' : preferredSource === 'roon' ? 'roon' : undefined
+  return trackSummaryToHeartInput(track, hint)
+}
+
+function isQueueTrackHearted(track: TrackSummary | undefined, preferredSource?: string): boolean {
+  const input = queueHeartInput(track, preferredSource)
+  return Boolean(mousaHeart && input && mousaHeart.isHearted(input))
+}
+
+function toggleQueueTrackHeart(track: TrackSummary | undefined, preferredSource?: string): void {
+  const input = queueHeartInput(track, preferredSource)
+  if (!mousaHeart || !input) return
+  void mousaHeart.toggleHeart(input)
+}
+
 function entryTitle(item: PlaybackQueueItem): string {
   return item.track?.title ?? (item.preflight?.reason==='UNSUPPORTED_NATIVE_RESTORE'?'原生来源需重新选择':item.edition?.title ?? '待解析本地曲目')
 }
@@ -88,7 +108,18 @@ function entryAlbum(item: PlaybackQueueItem): string {
         <div v-if="currentEntry || props.currentTrack" class="queue-current">
           <TrackArtwork class="queue-current-art" :track="props.currentTrack ?? currentEntry?.track" :alt="`${props.currentTrack?.title ?? currentEntry?.track?.title ?? '当前歌曲'} 封面`" />
           <span>{{ props.playbackState?.state === 'playing' ? '正在播放' : props.playbackState?.state === 'paused' ? '已暂停' : '当前曲目' }}</span>
-          <strong>{{ props.currentTrack?.title ?? (currentEntry ? entryTitle(currentEntry) : '当前歌曲') }}</strong>
+          <div class="queue-current-title-row">
+            <strong>{{ props.currentTrack?.title ?? (currentEntry ? entryTitle(currentEntry) : '当前歌曲') }}</strong>
+            <button
+              v-if="mousaHeart && (props.currentTrack ?? currentEntry?.track)"
+              type="button"
+              class="row-action row-action-heart is-always-visible"
+              :class="{ 'is-liked': isQueueTrackHearted(props.currentTrack ?? currentEntry?.track, props.playbackState?.source) }"
+              :aria-pressed="isQueueTrackHearted(props.currentTrack ?? currentEntry?.track, props.playbackState?.source)"
+              :aria-label="isQueueTrackHearted(props.currentTrack ?? currentEntry?.track, props.playbackState?.source) ? '取消红心' : '加入红心歌单'"
+              @click.stop="toggleQueueTrackHeart(props.currentTrack ?? currentEntry?.track, props.playbackState?.source)"
+            ><i class="bi" :class="isQueueTrackHearted(props.currentTrack ?? currentEntry?.track, props.playbackState?.source) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button>
+          </div>
           <small>{{ props.currentTrack?.artists.join('、') ?? (currentEntry ? entryArtists(currentEntry) : '—') }} · {{ props.currentTrack?.album ?? (currentEntry ? entryAlbum(currentEntry) : '—') }}</small>
           <small v-if="props.playbackState?.requestedQuality && props.playbackState.source !== 'local_file'">本次请求 {{ props.qualityLabel(props.playbackState.requestedQuality) }} · 来源返回 {{ props.qualityLabel(props.playbackState.actualQuality) }}</small>
           <small>{{ evidenceDetails.file }}</small><small>{{ evidenceDetails.output }}</small><small>{{ evidenceDetails.evidence }}</small>
@@ -99,6 +130,15 @@ function entryAlbum(item: PlaybackQueueItem): string {
           <div v-for="entry in visibleUpcomingEntries" :key="entry.item.entryId ?? `${entry.item.trackId}-${entry.index}`" role="button" tabindex="0" class="queue-row" @keydown.enter="emit('play-queue-item', entry.item, entry.index)" @click="emit('play-queue-item', entry.item, entry.index)">
             <span>{{ String(entry.index + 1).padStart(2, '0') }}</span><TrackArtwork class="queue-row-art" :track="entry.item.track" :alt="`${entryTitle(entry.item)} 封面`" />
             <span class="queue-row-copy"><strong>{{ entryTitle(entry.item) }}</strong><small>{{ entryArtists(entry.item) }} · {{ entryAlbum(entry.item) }}</small><small v-if="entry.item.track?.artworkReference">{{ qualityDetails(entry.item.track ?? {}) }}</small></span>
+            <button
+              v-if="mousaHeart && entry.item.track"
+              type="button"
+              class="row-action row-action-heart"
+              :class="{ 'is-liked': isQueueTrackHearted(entry.item.track, entry.item.preferredSource) }"
+              :aria-pressed="isQueueTrackHearted(entry.item.track, entry.item.preferredSource)"
+              :aria-label="`${isQueueTrackHearted(entry.item.track, entry.item.preferredSource) ? '取消红心' : '加入红心歌单'} ${entryTitle(entry.item)}`"
+              @click.stop="toggleQueueTrackHeart(entry.item.track, entry.item.preferredSource)"
+            ><i class="bi" :class="isQueueTrackHearted(entry.item.track, entry.item.preferredSource) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button>
             <small v-if="entry.item.edition?.edition">{{ entry.item.edition.edition }}</small>
             <small v-if="entry.item.preflight?.state==='FAILED'" role="status">预检未通过，点击后明确重试</small>
             <span v-if="entry.item.entryId && !props.playbackState?.queue.context" class="queue-edit-actions" @click.stop @keydown.stop>

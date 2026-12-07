@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { MatchState, TrackSummary } from '@music-bridge/contracts'
 import TrackArtwork from '../TrackArtwork.vue'
 import { calculateVirtualWindow } from '../../composables/virtualWindow.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../../mousa-heart-context.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
@@ -46,7 +47,31 @@ const emit = defineEmits<{
   'visible-range': [start: number, end: number]
 }>()
 
+const mousaHeart = inject(mousaHeartKey, undefined)
 const contextTrack = ref<TrackSummary | null>(null)
+
+function heartInputFor(track: TrackSummary) {
+  return trackSummaryToHeartInput(track, props.rangeWindow ? 'local' : undefined)
+}
+
+function isTrackHearted(track: TrackSummary): boolean {
+  return mousaHeart ? mousaHeart.isHearted(heartInputFor(track)) : false
+}
+
+function isTrackHeartPending(track: TrackSummary): boolean {
+  return mousaHeart ? mousaHeart.isPending(heartInputFor(track)) : false
+}
+
+function toggleTrackHeart(track: TrackSummary): void {
+  if (!mousaHeart) return
+  void mousaHeart.toggleHeart(heartInputFor(track))
+}
+
+function toggleHeartFromContext(): void {
+  if (!contextTrack.value || !mousaHeart) return
+  void mousaHeart.toggleHeart(heartInputFor(contextTrack.value))
+  closeContextMenu()
+}
 const contextPosition = ref({ x: 0, y: 0 })
 const sentinel = ref<HTMLElement | null>(null)
 const virtualViewport = ref<HTMLElement | null>(null)
@@ -228,6 +253,18 @@ onUnmounted(() => {
         <span class="track-album" aria-hidden="true">{{ entry.track.album }}</span>
         <span class="track-duration" role="cell">{{ formatDuration(entry.track.durationMs) }}</span>
         <span class="row-actions" role="cell">
+          <button
+            v-if="mousaHeart"
+            type="button"
+            class="row-action row-action-heart"
+            :class="{ 'is-liked': isTrackHearted(entry.track) }"
+            :disabled="isTrackHeartPending(entry.track)"
+            :aria-pressed="isTrackHearted(entry.track)"
+            :aria-label="`${isTrackHearted(entry.track) ? '取消红心' : '加入红心歌单'} ${entry.track.title}`"
+            :title="isTrackHearted(entry.track) ? '已红心（点击取消）' : '加入红心歌单'"
+            @dblclick.stop
+            @click.stop="toggleTrackHeart(entry.track)"
+          ><i class="bi" :class="isTrackHearted(entry.track) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button>
           <button type="button" class="row-action" :disabled="!canRequest(entry.track, 'play')" :aria-label="`播放 ${entry.track.title}`" @click.stop="requestPlay(entry.track)">▶</button>
           <button type="button" class="row-action row-action-more" :aria-label="`打开 ${entry.track.title} 的更多操作`" @click.stop="showContextMenu($event, entry.track)">•••</button>
           <slot name="row-detail" :track="entry.track" />
@@ -257,6 +294,7 @@ onUnmounted(() => {
       @click.stop
     >
       <strong>{{ contextTrack.title }}</strong>
+      <button v-if="mousaHeart" type="button" role="menuitem" @click="toggleHeartFromContext">{{ isTrackHearted(contextTrack) ? '取消红心' : '加入红心歌单' }}</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play')" @click="playFromContext">播放</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play-next')" @click="playNextFromContext">下一首播放</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'queue')" @click="queueFromContext">加入队列</button>

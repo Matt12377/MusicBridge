@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import type {
   MousaDaily35Issue,
   MousaFeedbackEventInput,
+  MousaHeartPlaylistEntry,
   MousaHeartPlaylistPage,
   MousaHeartSourceKind,
   MousaHeartToggleRequest,
@@ -10,8 +11,29 @@ import type {
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
 import type { MousaDaily35PublicApi } from '../../../../preload/api.js'
+import {
+  inferHeartSourceKind,
+  normalizeHeartEntityId,
+  type MousaHeartProbe,
+  type MousaHeartToggleInput,
+} from '../../mousa-heart-context.js'
 
 const AUDITION_STORAGE_KEY = 'mousa.daily35.auditionExcludeMode'
+
+function normalizeTextKey(value: string | undefined): string {
+  return (value ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\-_()[\]【】（）·•.,'"!?/\\]+/gu, '')
+    .trim()
+}
+
+function makeTitleArtistKey(title: string | undefined, artists: readonly string[] | undefined): string | null {
+  const t = normalizeTextKey(title)
+  if (!t) return null
+  const a = normalizeTextKey(artists?.[0])
+  return a ? `${t}::${a}` : null
+}
 
 function readAuditionMode(): boolean {
   try {
@@ -41,6 +63,12 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
   const heartsSourceFilter = ref<MousaHeartSourceKind | 'all'>('all')
   const heartsQuery = ref('')
 
+  // 全站红心状态索引：按 sourceKind:entityId 与归一化 title::artist 双重匹配，让任意页面/播放栏都能 O(1) 显示红心
+  const heartedEntityKeys = ref<Set<string>>(new Set())
+  const heartedTitleArtistKeys = ref<Set<string>>(new Set())
+  const pendingHeartKeys = ref<Set<string>>(new Set())
+  let heartIndexLoaded = false
+
   const daily35Issue = ref<MousaDaily35Issue | null>(null)
   const daily35Loading = ref(false)
   const daily35Error = ref<string | null>(null)
@@ -69,6 +97,155 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     }
   }
 
+  function indexHeartEntries(entries: readonly MousaHeartPlaylistEntry[], replaceAll: boolean): void {
+    const nextEntities = replaceAll ? new Set<string>() : new Set(heartedEntityKeys.value)
+    const nextTitleArtists = replaceAll ? new Set<string>() : new Set(heartedTitleArtistKeys.value)
+    for (const entry of entries) {
+      const taKey = makeTitleArtistKey(entry.recording.title, entry.recording.artists)
+      if (taKey) nextTitleArtists.add(taKey)
+      for (const src of entry.sources) {
+        const cleanId = normalizeHeartEntityId(src.sourceKind, src.sourceEntityId)
+        nextEntities.add(`${src.sourceKind}:${cleanId}`)
+      }
+      for (const src of entry.recording.sources) {
+        const cleanId = normalizeHeartEntityId(src.sourceKind, src.sourceEntityId)
+        nextEntities.add(`${src.sourceKind}:${cleanId}`)
+      }
+    }
+    heartedEntityKeys.value = nextEntities
+    heartedTitleArtistKeys.value = nextTitleArtists
+  }
+
+  function isHearted(probe: MousaHeartProbe): boolean {
+    if (probe.sourceEntityId) {
+      const kind = probe.sourceKind ?? inferHeartSourceKind(probe.sourceEntityId)
+      const cleanId = normalizeHeartEntityId(kind, probe.sourceEntityId)
+      if (heartedEntityKeys.value.has(`${kind}:${cleanId}`)) return true
+    }
+    const taKey = makeTitleArtistKey(probe.title, probe.artists)
+    if (taKey && heartedTitleArtistKeys.value.has(taKey)) return true
+    return false
+  }
+
+  function pendingKeyFor(probe: MousaHeartProbe): string {
+    if (probe.sourceEntityId) {
+      const kind = probe.sourceKind ?? inferHeartSourceKind(probe.sourceEntityId)
+      return `${kind}:${normalizeHeartEntityId(kind, probe.sourceEntityId)}`
+    }
+    return makeTitleArtistKey(probe.title, probe.artists) ?? ''
+  }
+
+  function isPending(probe: MousaHeartProbe): boolean {
+    const key = pendingKeyFor(probe)
+    return Boolean(key && pendingHeartKeys.value.has(key))
+  }
+
+  async function preloadHeartIndex(force = false): Promise<void> {
+    const api = getApi()
+    if (!api) return
+    if (heartIndexLoaded && !force) return
+    heartIndexLoaded = true
+    try {
+      const collected: MousaHeartPlaylistEntry[] = []
+      let offset = 0
+      const limit = 200
+      for (let i = 0; i < 4; i += 1) {
+        const page = await api.listHearts({ offset, limit, source: 'all' })
+        collected.push(...page.items)
+        if (!page.hasMore || page.items.length === 0) break
+        offset += page.items.length
+      }
+      indexHeartEntries(collected, true)
+    } catch {
+      heartIndexLoaded = false
+    }
+  }
+
+  async function toggleTrackHeart(input: MousaHeartToggleInput): Promise<boolean | undefined> {
+    const api = getApi()
+    if (!api) return undefined
+    const sourceKind = input.sourceKind ?? inferHeartSourceKind(input.sourceEntityId)
+    const sourceEntityId = normalizeHeartEntityId(sourceKind, input.sourceEntityId)
+    const entityKey = `${sourceKind}:${sourceEntityId}`
+    const taKey = makeTitleArtistKey(input.title, input.artists)
+    if (pendingHeartKeys.value.has(entityKey)) return undefined
+
+    const currentlyLiked = isHearted({
+      sourceKind,
+      sourceEntityId,
+      title: input.title,
+      artists: input.artists,
+    })
+    const targetLiked = !currentlyLiked
+
+    const nextPending = new Set(pendingHeartKeys.value)
+    nextPending.add(entityKey)
+    pendingHeartKeys.value = nextPending
+
+    // 乐观更新本地索引，给用户零延迟红心反馈
+    const optimisticEntities = new Set(heartedEntityKeys.value)
+    const optimisticTA = new Set(heartedTitleArtistKeys.value)
+    if (targetLiked) {
+      optimisticEntities.add(entityKey)
+      if (taKey) optimisticTA.add(taKey)
+    } else {
+      optimisticEntities.delete(entityKey)
+      if (taKey) optimisticTA.delete(taKey)
+    }
+    heartedEntityKeys.value = optimisticEntities
+    heartedTitleArtistKeys.value = optimisticTA
+
+    try {
+      const result = await api.toggleHeart({
+        sourceKind,
+        sourceEntityId,
+        entityLevel: 'track',
+        liked: targetLiked,
+        title: input.title,
+        artists: input.artists.length ? [...input.artists] : ['未知艺人'],
+        ...(input.album ? { album: input.album } : {}),
+        ...(input.year ? { year: input.year } : {}),
+        ...(input.durationMs ? { durationMs: input.durationMs } : {}),
+        ...(input.version ? { version: input.version } : {}),
+        ...(input.artworkUrl ? { artworkUrl: input.artworkUrl } : {}),
+        ...(input.audioFormat ? { audioFormat: input.audioFormat } : {}),
+        idempotencyKey: `ui-heart:${entityKey}:${targetLiked ? 1 : 0}:${Date.now()}`,
+      })
+
+      if (daily35Issue.value) {
+        daily35Issue.value = {
+          ...daily35Issue.value,
+          items: daily35Issue.value.items.map(item =>
+            item.recording.recordingId === result.recordingId
+              ? {
+                  ...item,
+                  aggregatedLiked: result.aggregatedLiked,
+                  activeHeartSources: result.activeSources,
+                }
+              : item,
+          ),
+        }
+      }
+      if (result.aggregatedLiked && (!daily35Issue.value || daily35Issue.value.status === 'needs_seed')) {
+        void loadDaily35()
+      }
+      // 刷新全站红心索引，确保跨源合并状态与服务端完全一致
+      void preloadHeartIndex(true)
+      if (heartsPage.value.items.length > 0 || heartsSourceFilter.value !== 'all') {
+        void loadHearts({ offset: 0 })
+      }
+      return result.aggregatedLiked
+    } catch (error) {
+      // 回滚乐观更新
+      void preloadHeartIndex(true)
+      throw error
+    } finally {
+      const donePending = new Set(pendingHeartKeys.value)
+      donePending.delete(entityKey)
+      pendingHeartKeys.value = donePending
+    }
+  }
+
   async function loadHearts(options: { offset?: number; append?: boolean } = {}): Promise<void> {
     const api = getApi()
     if (!api) return
@@ -87,8 +264,14 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
           ...page,
           items: [...heartsPage.value.items, ...page.items],
         }
+        indexHeartEntries(page.items, false)
       } else {
         heartsPage.value = page
+        if (heartsSourceFilter.value === 'all' && !heartsQuery.value.trim() && !page.hasMore) {
+          indexHeartEntries(page.items, true)
+        } else {
+          indexHeartEntries(page.items, false)
+        }
       }
     } catch (error) {
       heartsError.value = error instanceof Error ? error.message : '读取红心歌单失败'
@@ -176,6 +359,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     if (result.aggregatedLiked && (!daily35Issue.value || daily35Issue.value.status === 'needs_seed')) {
       void loadDaily35()
     }
+    void preloadHeartIndex(true)
     await loadHearts({ offset: 0 })
   }
 
@@ -303,6 +487,10 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
 
   function resetOnAccountChange(): void {
     heartsPage.value = emptyHeartsPage()
+    heartedEntityKeys.value = new Set()
+    heartedTitleArtistKeys.value = new Set()
+    pendingHeartKeys.value = new Set()
+    heartIndexLoaded = false
     daily35Issue.value = null
     profileSummary.value = null
     impressionSentForIssue.clear()
@@ -323,6 +511,10 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     profileSummary,
     auditionExcludeMode,
     setAuditionExcludeMode,
+    isHearted,
+    isPending,
+    preloadHeartIndex,
+    toggleTrackHeart,
     loadHearts,
     syncHearts,
     loadDaily35,

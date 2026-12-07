@@ -693,3 +693,63 @@ img[hidden] { display: none; }
   .account-settings-hero { grid-row: auto; }
   .settings-card:first-child { grid-row: auto; }
 }
+
+/* 全站统一轻量红心按钮：已红心常亮苹果红，未红心仅在行悬停或焦点时优雅浮现，保持列表留白干净。 */
+.row-action-heart {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.56));
+  font-size: 14px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.14s ease;
+}
+.track-row:is(:hover, :focus-within) .row-action-heart,
+.roon-track-row:is(:hover, :focus-within) .row-action-heart,
+.queue-row:is(:hover, :focus-within) .row-action-heart,
+.search-song:is(:hover, :focus-within) .row-action-heart,
+.row-action-heart.is-liked,
+.row-action-heart.is-always-visible {
+  opacity: 1;
+}
+.row-action-heart:hover:not(:disabled) {
+  color: #fa243c;
+  background: rgba(250, 36, 60, 0.1);
+  transform: scale(1.08);
+}
+.row-action-heart:active:not(:disabled) {
+  transform: scale(0.9);
+}
+.row-action-heart.is-liked {
+  color: #fa243c;
+}
+.queue-current-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.search-song-heart {
+  flex: 0 0 auto;
+  margin-inline-end: 2px;
+}
+.now-playing-like {
+  display: inline-grid;
+  place-items: center;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s ease;
+}
+.now-playing-like.is-liked {
+  color: #fa243c;
+}
+.now-playing-like:active:not(:disabled) {
+  transform: scale(0.88);
+}
+

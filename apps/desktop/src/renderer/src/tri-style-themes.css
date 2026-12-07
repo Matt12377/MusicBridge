@@ -1270,7 +1270,7 @@
   clip-path: none !important;
   overflow: visible !important;
   display: grid !important;
-  grid-template-columns: 40px minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 34px;
+  grid-template-columns: 40px minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 66px;
   gap: 12px;
   align-items: center;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
@@ -1296,7 +1296,7 @@
   pointer-events: none;
 }
 :root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .track-row {
-  grid-template-columns: 40px minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 34px;
+  grid-template-columns: 40px minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 66px;
   gap: 12px;
   height: 52px;
   min-height: 52px;
@@ -1306,10 +1306,10 @@
   transition: background-color 120ms ease;
 }
 :root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading).track-table-no-artwork .track-row {
-  grid-template-columns: minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 34px;
+  grid-template-columns: minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 66px;
 }
 :root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading).track-table-no-artwork .track-table-header {
-  grid-template-columns: minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 34px;
+  grid-template-columns: minmax(180px, 1.45fr) minmax(110px, 0.85fr) minmax(120px, 0.95fr) 52px 66px;
 }
 :root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading).track-table-no-artwork .track-header-song {
   grid-column: 1;
@@ -1353,20 +1353,27 @@
   font-variant-numeric: tabular-nums;
 }
 :root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .row-actions {
-  opacity: 0.46;
-  width: 34px;
+  opacity: 1;
+  width: 66px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
 }
-:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .row-actions .row-action:not(.row-action-more) {
+:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .row-actions .row-action:not(.row-action-more):not(.row-action-heart) {
   display: none;
 }
-:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .track-row:hover .row-actions,
-:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .track-row:focus-within .row-actions {
+:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .row-actions .row-action-more {
+  opacity: 0.46;
+}
+:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .track-row:hover .row-actions .row-action-more,
+:root[data-ui-style='apple'] .track-table:not(.is-range-window):not(.has-row-leading) .track-row:focus-within .row-actions .row-action-more {
   opacity: 1;
 }
 
 /* Roon 曲目表同步 Apple 52px 扁平紧凑行高 */
 :root[data-ui-style='apple'] .roon-track-row {
-  grid-template-columns: 28px 40px minmax(0, 1fr) 56px 68px;
+  grid-template-columns: 28px 40px minmax(0, 1fr) 56px 104px;
   height: 52px;
   min-height: 52px;
   gap: 12px;

@@ -1,8 +1,18 @@
 <script setup lang="ts">
+import { inject } from 'vue'
 import type { TrackSummary } from '@music-bridge/contracts'
 import TrackArtwork from './TrackArtwork.vue'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
 defineProps<{ tracks: readonly TrackSummary[]; busy: boolean }>()
 const emit = defineEmits<{ play: [track: TrackSummary]; queue: [track: TrackSummary]; 'play-next': [track: TrackSummary] }>()
+const mousaHeart = inject(mousaHeartKey, undefined)
+function isPreviewHearted(track: TrackSummary): boolean {
+  return mousaHeart ? mousaHeart.isHearted(trackSummaryToHeartInput(track)) : false
+}
+function togglePreviewHeart(track: TrackSummary): void {
+  if (!mousaHeart) return
+  void mousaHeart.toggleHeart(trackSummaryToHeartInput(track))
+}
 </script>
 
 <template>
@@ -12,6 +22,15 @@ const emit = defineEmits<{ play: [track: TrackSummary]; queue: [track: TrackSumm
         <TrackArtwork class="search-song-art" :track="track" :alt="`${track.title} 封面`" />
         <span class="search-song-copy"><strong>{{ track.title }}</strong><span>{{ track.artists.join(' / ') }}</span><small>{{ track.album }}</small></span>
       </button>
+      <button
+        v-if="mousaHeart"
+        type="button"
+        class="row-action row-action-heart search-song-heart"
+        :class="{ 'is-liked': isPreviewHearted(track) }"
+        :aria-pressed="isPreviewHearted(track)"
+        :aria-label="`${isPreviewHearted(track) ? '取消红心' : '加入红心歌单'} ${track.title}`"
+        @click.stop="togglePreviewHeart(track)"
+      ><i class="bi" :class="isPreviewHearted(track) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button>
       <details class="search-song-menu">
         <summary :aria-label="`${track.title} 的更多操作`"><i class="bi bi-three-dots" aria-hidden="true"></i></summary>
         <div><button type="button" @click="emit('play-next', track)">下一首播放</button><button type="button" @click="emit('queue', track)">加入队列</button></div>

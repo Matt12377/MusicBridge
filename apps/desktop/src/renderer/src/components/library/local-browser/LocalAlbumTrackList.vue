@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { TrackSummary } from '@music-bridge/contracts'
 import { calculateVirtualWindow } from '../../../composables/virtualWindow.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../../../mousa-heart-context.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
@@ -34,6 +35,20 @@ const rows = computed(() => {
   return props.tracks.slice(start,end).map((track,index) => ({track,index:start+index}))
 })
 const contextTrackId = ref<string | null>(null)
+const mousaHeart = inject(mousaHeartKey, undefined)
+function localHeartInput(track: TrackSummary) {
+  return trackSummaryToHeartInput(track, 'local')
+}
+function isLocalTrackHearted(track: TrackSummary): boolean {
+  return mousaHeart ? mousaHeart.isHearted(localHeartInput(track)) : false
+}
+function isLocalTrackHeartPending(track: TrackSummary): boolean {
+  return mousaHeart ? mousaHeart.isPending(localHeartInput(track)) : false
+}
+function toggleLocalTrackHeart(track: TrackSummary): void {
+  if (!mousaHeart) return
+  void mousaHeart.toggleHeart(localHeartInput(track))
+}
 const contextTrack = computed(() => props.tracks.find(track => track.id === contextTrackId.value) ?? null)
 const contextMenu = ref<HTMLElement | null>(null), contextPosition = ref({x:0,y:0})
 let contextTrigger: HTMLElement | null = null, observer: IntersectionObserver | undefined, resizeObserver: ResizeObserver | undefined, disposed = false
@@ -139,7 +154,21 @@ onUnmounted(()=>{
         <span class="local-album-track-title" role="cell" :title="[entry.track.title,entry.track.version].filter(Boolean).join(' · ')"><span>{{ entry.track.title }}</span>
           <button v-if="props.repairAvailable && props.playableTrackIds.has(entry.track.id) && props.lyricsPresence?.get(entry.track.id) !== 'true'" type="button" class="track-lyrics-action" :aria-label="`给 ${entry.track.title} ${props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词'}`" @dblclick.stop @click.stop="repairLyrics(entry.track)">{{ props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词' }}</button></span>
         <span class="local-album-track-duration" role="cell">{{ duration(entry.track.durationMs) }}</span>
-        <span class="local-album-track-controls" role="cell"><button type="button" class="row-action row-action-more local-album-track-more" :aria-label="`打开 ${entry.track.title} 的更多操作`" aria-haspopup="menu" :aria-expanded="contextTrackId === entry.track.id" @click.stop="openMenu($event, entry.track)" @dblclick.stop><i class="bi bi-three-dots" aria-hidden="true"></i></button></span>
+        <span class="local-album-track-controls" role="cell">
+          <button
+            v-if="mousaHeart"
+            type="button"
+            class="row-action row-action-heart local-album-track-heart"
+            :class="{ 'is-liked': isLocalTrackHearted(entry.track) }"
+            :disabled="isLocalTrackHeartPending(entry.track)"
+            :aria-pressed="isLocalTrackHearted(entry.track)"
+            :aria-label="`${isLocalTrackHearted(entry.track) ? '取消红心' : '加入红心歌单'} ${entry.track.title}`"
+            :title="isLocalTrackHearted(entry.track) ? '已红心（点击取消）' : '加入红心歌单'"
+            @click.stop="toggleLocalTrackHeart(entry.track)"
+            @dblclick.stop
+          ><i class="bi" :class="isLocalTrackHearted(entry.track) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button>
+          <button type="button" class="row-action row-action-more local-album-track-more" :aria-label="`打开 ${entry.track.title} 的更多操作`" aria-haspopup="menu" :aria-expanded="contextTrackId === entry.track.id" @click.stop="openMenu($event, entry.track)" @dblclick.stop><i class="bi bi-three-dots" aria-hidden="true"></i></button>
+        </span>
       </div>
       <div v-if="isVirtualized" aria-hidden="true" :style="{ height: `${virtualWindow.bottomSpacer}px` }"></div>
       <div v-if="props.hasMore" ref="sentinel" class="local-album-track-more-pages" role="row"><div role="cell" :aria-colspan="4">
@@ -152,6 +181,7 @@ onUnmounted(()=>{
     <Teleport v-if="contextTrack" to="body">
       <div ref="contextMenu" class="track-context-menu local-album-track-menu" role="menu" aria-label="歌曲操作" :style="{ left: `${contextPosition.x}px`, top: `${contextPosition.y}px` }" @click.stop @keydown="menuKey">
         <strong>{{ contextTrack.title }}</strong>
+        <button v-if="mousaHeart" type="button" role="menuitem" @click="toggleLocalTrackHeart(contextTrack); closeMenu()"><i class="bi" :class="isLocalTrackHearted(contextTrack) ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i> {{ isLocalTrackHearted(contextTrack) ? '取消红心' : '加入红心歌单' }}</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play', contextTrack)"><i class="bi bi-play-fill" aria-hidden="true"></i> 播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play-next', contextTrack)"><i class="bi bi-skip-end" aria-hidden="true"></i> 下一首播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
@@ -166,7 +196,7 @@ onUnmounted(()=>{
 .local-album-track-list { width: 100%; min-width: 0; }
 .local-album-track-table { width: 100%; min-width: 0; }
 .local-album-track-table.is-virtualized { height: min(65vh, 648px); min-height: 216px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-.local-album-track-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) 64px 44px; align-items: center; gap: 12px; height: var(--local-track-row-height); min-height: var(--local-track-row-height); padding: 0 4px; border-bottom: 1px solid var(--mb-divider); color: var(--mb-text-primary); }
+.local-album-track-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) 64px 76px; align-items: center; gap: 12px; height: var(--local-track-row-height); min-height: var(--local-track-row-height); padding: 0 4px; border-bottom: 1px solid var(--mb-divider); color: var(--mb-text-primary); }
 .local-album-track-row:hover, .local-album-track-row:focus-within { background: var(--mb-glass-clear); }
 .local-album-track-number { position: relative; color: var(--mb-text-secondary); text-align: center; font-size: 13px; font-variant-numeric: tabular-nums; }
 .local-album-track-play { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); display: inline-flex; width: 32px; min-height: 44px; align-items: center; justify-content: center; opacity: 0; color: var(--mb-accent); background: transparent; font-size: 20px; }
@@ -176,8 +206,13 @@ onUnmounted(()=>{
 .track-lyrics-action { margin-inline-start: 8px; color: var(--mb-accent); background: transparent; border: 0; padding: 4px 6px; border-radius: 4px; font-size: 12px; cursor: pointer; }
 .local-album-track-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; line-height: 20px; }
 .local-album-track-duration { color: var(--mb-text-secondary); text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
-.local-album-track-controls { display: flex; justify-content: center; }
-.local-album-track-more { display: inline-flex; width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0; align-items: center; justify-content: center; color: var(--mb-text-secondary); background: transparent; font-size: 20px; }
+.local-album-track-controls { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+.local-album-track-heart { display: inline-flex; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; color: var(--mb-text-secondary); font-size: 14px; opacity: 0; cursor: pointer; transition: opacity 0.14s ease, color 0.14s ease, transform 0.14s ease; }
+.local-album-track-row:is(:hover, :focus-within) .local-album-track-heart,
+.local-album-track-heart.is-liked { opacity: 1; }
+.local-album-track-heart.is-liked { color: #fa243c; }
+.local-album-track-heart:hover:not(:disabled) { color: #fa243c; transform: scale(1.08); }
+.local-album-track-more { display: inline-flex; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0; align-items: center; justify-content: center; color: var(--mb-text-secondary); background: transparent; font-size: 20px; }
 .local-album-track-more-pages > div { display: flex; min-height: 56px; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: center; padding: 8px 0; color: var(--mb-text-secondary); font-size: 12px; }
 .local-album-track-state { min-height: 180px; }
 .local-album-track-state > i { font-size: 28px; }

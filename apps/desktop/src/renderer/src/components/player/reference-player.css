@@ -133,6 +133,36 @@
   line-height: 16px;
   font-weight: 500;
 }
+:root .global-player.is-reference-player .player-heart-button {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgb(255 255 255 / 62%);
+  font-size: 14px;
+  cursor: pointer;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s ease, background-color 0.16s ease;
+}
+:root .global-player.is-reference-player .player-heart-button:hover:not(:disabled) {
+  color: #fff;
+  background: rgb(255 255 255 / 10%);
+}
+:root .global-player.is-reference-player .player-heart-button:active:not(:disabled) {
+  transform: scale(0.88);
+}
+:root .global-player.is-reference-player .player-heart-button.is-liked {
+  color: #fa243c;
+}
+:root .global-player.is-reference-player .player-heart-button.is-liked:hover:not(:disabled) {
+  color: #ff455b;
+}
 :root .global-player.is-reference-player .player-quality-control { flex: 0 0 auto; min-width: 0; }
 :root .global-player.is-reference-player .player-quality-button {
   width: auto;

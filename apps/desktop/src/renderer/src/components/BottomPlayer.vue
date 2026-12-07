@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, inject } from 'vue'
 import { type PlaybackQualityPreference, type PlaybackSnapshot, type PublicRoonZone, type TrackSummary } from '@music-bridge/contracts'
 import PlayerProgress from './player/PlayerProgress.vue'
 import VolumeControl from './player/VolumeControl.vue'
@@ -8,8 +9,9 @@ import ZoneControl from './player/ZoneControl.vue'
 import TrackArtwork from './TrackArtwork.vue'
 import PlayerReferenceIcon from './player/PlayerReferenceIcon.vue'
 import type { ZoneLifecycleStatus } from '../zone-lifecycle.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
 
-defineProps<{
+const props = defineProps<{
   currentTrack?: TrackSummary
   playbackState: PlaybackSnapshot | null
   clockIdentity?: string
@@ -33,6 +35,33 @@ const emit = defineEmits<{
   'select-zone': [zoneId: string]
   'update:selected-quality': [quality: PlaybackQualityPreference]
 }>()
+
+const mousaHeart = inject(mousaHeartKey, undefined)
+
+const currentHeartInput = computed(() => {
+  if (!props.currentTrack) return null
+  const hint = props.playbackState?.source === 'local_file'
+    ? 'local_file'
+    : props.playbackState?.source === 'roon'
+      ? 'roon'
+      : 'netease'
+  return trackSummaryToHeartInput(props.currentTrack, hint)
+})
+
+const currentTrackHearted = computed(() => {
+  if (!mousaHeart || !currentHeartInput.value) return false
+  return mousaHeart.isHearted(currentHeartInput.value)
+})
+
+const currentTrackHeartPending = computed(() => {
+  if (!mousaHeart || !currentHeartInput.value) return false
+  return mousaHeart.isPending(currentHeartInput.value)
+})
+
+function onToggleCurrentHeart(): void {
+  if (!mousaHeart || !currentHeartInput.value) return
+  void mousaHeart.toggleHeart(currentHeartInput.value)
+}
 
 function repeatLabel(mode: PlaybackSnapshot['repeatMode'] | undefined): string {
   if (mode === 'all') return '列表循环（点击切换单曲循环）'
@@ -64,6 +93,19 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
             <small>{{ currentTrack.artists.join('、') }}<template v-if="currentTrack.album"> — {{ currentTrack.album }}</template></small>
             <span class="visually-hidden" aria-label="文件与来源音质参数">{{ playbackState?.source === 'local_file' ? audioQualityDetails(playbackState).file : qualityDetails(playbackState ?? {}) }}</span>
           </div>
+        </button>
+        <button
+          v-if="mousaHeart && currentHeartInput"
+          type="button"
+          class="player-heart-button"
+          :class="{ 'is-liked': currentTrackHearted }"
+          :disabled="currentTrackHeartPending"
+          :aria-pressed="currentTrackHearted"
+          :aria-label="currentTrackHearted ? '取消红心' : '加入红心歌单'"
+          :title="currentTrackHearted ? '已红心（点击取消 · ⇧⌘H）' : '加入红心歌单（⇧⌘H）'"
+          @click.stop="onToggleCurrentHeart"
+        >
+          <i class="bi" :class="currentTrackHearted ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i>
         </button>
         <QualityControl :actual-quality="playbackState?.actualQuality ?? 'unknown'" :selected-quality="selectedQuality" @update:selected-quality="emit('update:selected-quality', $event)" />
       </div>

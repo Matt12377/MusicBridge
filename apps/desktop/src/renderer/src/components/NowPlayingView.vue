@@ -10,6 +10,7 @@ import { appearanceKey } from '../appearance.js'
 import { createPlaybackClock } from './player/playbackClock.js'
 import { audioQualityDetails, playbackSourceLabel } from './player/details.js'
 import { roonQueueContextStatus } from '../roon-queue-context-status.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -45,6 +46,26 @@ const appearance = inject(appearanceKey, undefined)
 const isSunoStyle = computed(() => appearance?.style.value === 'suno')
 const isStyledMode = computed(() => appearance?.style.value === 'suno' || appearance?.style.value === 'apple')
 const isPlaying = computed(() => props.playbackState?.state === 'playing')
+const mousaHeart = inject(mousaHeartKey, undefined)
+const currentHeartInput = computed(() => (
+  props.currentTrack ? trackSummaryToHeartInput(props.currentTrack, props.playbackSource) : null
+))
+const effectiveLiked = computed(() => {
+  if (props.trackLikeState === 'liked') return true
+  if (mousaHeart && currentHeartInput.value) return mousaHeart.isHearted(currentHeartInput.value)
+  return false
+})
+const effectiveLikePending = computed(() => (
+  props.trackLikeState === 'loading' || Boolean(mousaHeart && currentHeartInput.value && mousaHeart.isPending(currentHeartInput.value))
+))
+const effectiveLikeAvailable = computed(() => Boolean(props.currentTrack && (mousaHeart || props.trackLikeAvailable)))
+function onNowPlayingHeartClick(): void {
+  if (mousaHeart && currentHeartInput.value) {
+    void mousaHeart.toggleHeart(currentHeartInput.value)
+    return
+  }
+  emit('toggle-like')
+}
 const artStageEl = ref<HTMLElement | null>(null)
 
 function onArtStagePointerMove(event: PointerEvent): void {
@@ -200,7 +221,7 @@ const actualQualityDetail = computed(() => {
         <div class="now-playing-copy">
           <div class="now-playing-track-heading">
             <p class="section-kicker">正在播放 <span class="mb-live-eq" :data-playing="isPlaying" aria-hidden="true"><i></i><i></i><i></i><i></i></span></p>
-            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="props.currentTrack && props.trackLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': props.trackLikeState === 'liked' }" :disabled="props.trackLikeState === 'loading'" :aria-pressed="props.trackLikeState === 'liked'" aria-label="喜欢这首歌" @click="emit('toggle-like')">{{ props.trackLikeState === 'liked' ? '♥' : '♡' }}</button></div>
+            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="effectiveLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': effectiveLiked }" :disabled="effectiveLikePending" :aria-pressed="effectiveLiked" :aria-label="effectiveLiked ? '取消红心' : '喜欢这首歌'" :title="effectiveLiked ? '已红心（⇧⌘H）' : '加入红心歌单（⇧⌘H）'" @click="onNowPlayingHeartClick"><i class="bi" :class="effectiveLiked ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button></div>
             <p class="artist-line">{{ props.currentTrack ? `${props.currentTrack.artists.join('、')} · ${props.currentTrack.album}` : '从歌曲列表选择内容开始。' }}</p>
           </div>
           <div class="now-playing-progress" aria-label="播放进度">

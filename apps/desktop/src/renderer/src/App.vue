@@ -2,7 +2,7 @@
 import { LOCAL_ALBUM_TRACE_PREFIX, readLocalAlbumSafeMarker, copyLocalAlbumSafeTrace } from '../../shared/library-read-trace.js'
 import { logLibraryOperation } from '../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 
-import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, provide, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { restoreRemoteTarget, reconnectRemoteTarget } from './remote-core-preferences.js'
 import { APPEARANCE_STORAGE_KEY, appearanceKey } from './appearance.js'
 
@@ -29,6 +29,7 @@ import DailyRecommendationsView from './components/views/DailyRecommendationsVie
 import MousaHeartsView from './components/views/MousaHeartsView.vue'
 import MousaDaily35View from './components/views/MousaDaily35View.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
+import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
 import PlaybackInspector from './components/inspector/PlaybackInspector.vue'
 import TrackTable from './components/media/TrackTable.vue'
@@ -1758,6 +1759,35 @@ async function playAllDailyRecommendations(): Promise<void> {
 const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
 let mousaHeartsQueryTimer: ReturnType<typeof setTimeout> | undefined
 
+provide(mousaHeartKey, {
+  isHearted: probe => mousaDaily35.isHearted(probe),
+  isPending: probe => mousaDaily35.isPending(probe),
+  async toggleHeart(input) {
+    try {
+      const liked = await mousaDaily35.toggleTrackHeart(input)
+      if (liked !== undefined) {
+        showToast(liked ? `已红心「${input.title}」` : `已取消「${input.title}」的红心`)
+      }
+      return liked
+    } catch (error) {
+      recordActionError(error)
+      return undefined
+    }
+  },
+})
+
+watch(desktopReadReady, ready => {
+  if (ready) {
+    void mousaDaily35.preloadHeartIndex()
+  }
+}, { immediate: true })
+
+watch(() => authState.value?.status, status => {
+  if (desktopReadReady.value && status === 'authorized') {
+    void mousaDaily35.preloadHeartIndex(true)
+  }
+})
+
 watch([currentView, desktopReadReady], ([view, ready]) => {
   if (!ready) return
   if (view === 'mousa-hearts') {
@@ -2083,6 +2113,20 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   if (event.shiftKey && key === 'q') {
     event.preventDefault()
     openQueue()
+    return
+  }
+  if (event.shiftKey && key === 'h') {
+    if (currentTrack.value) {
+      event.preventDefault()
+      const input = trackSummaryToHeartInput(currentTrack.value, playbackSource.value)
+      void mousaDaily35.toggleTrackHeart(input)
+        .then(liked => {
+          if (liked !== undefined) {
+            showToast(liked ? `已红心「${input.title}」` : `已取消「${input.title}」的红心`)
+          }
+        })
+        .catch(recordActionError)
+    }
     return
   }
   if (event.shiftKey) return
