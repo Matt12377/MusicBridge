@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import type {
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBucket,
@@ -68,6 +68,35 @@ const aliasModalOpen = ref(false)
 const newAliasInput = ref('')
 const newCanonicalInput = ref('')
 const aliasFilter = ref('')
+const topRef = ref<HTMLElement | null>(null)
+const detailPanelRef = ref<HTMLElement | null>(null)
+const detailPulse = ref(false)
+let detailPulseTimer: ReturnType<typeof setTimeout> | null = null
+
+function openBucketAndScroll(bucket: LibraryGovernanceBucket): void {
+  emit('select-bucket', bucket)
+  detailPulse.value = false
+  void nextTick(() => {
+    detailPanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    detailPulse.value = true
+    if (detailPulseTimer) clearTimeout(detailPulseTimer)
+    detailPulseTimer = setTimeout(() => {
+      detailPulse.value = false
+      detailPulseTimer = null
+    }, 900)
+  })
+}
+
+function scrollToTop(): void {
+  topRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function pendingCountForBucket(bucket: LibraryGovernanceBucket): number {
+  const h = props.health
+  if (!h) return 0
+  if (bucket === 'whole-disc-with-splits') return Math.max(0, h.wholeDiscWithSplitsTotal - h.wholeDiscMarkedCount)
+  return bucketCount(bucket)
+}
 
 const scoreTone = computed(() => {
   const s = props.health?.healthScore ?? 0
@@ -208,7 +237,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="view gov-view" aria-labelledby="gov-heading">
+  <section ref="topRef" class="view gov-view" aria-labelledby="gov-heading">
     <!-- 顶栏导航 -->
     <div class="gov-topbar">
       <button type="button" class="hub-back-pill" @click="emit('back')">
@@ -289,7 +318,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'overlapping-roots', 'is-clear': health.overlappingRootsCount === 0 }"
-        @click="emit('select-bucket', 'overlapping-roots')"
+        @click="openBucketAndScroll('overlapping-roots')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">01 · 目录去重</span>
@@ -308,7 +337,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'whole-disc-with-splits' || activeBucket === 'standalone-whole-disc', 'is-clear': wholeDiscUnmarked === 0 }"
-        @click="emit('select-bucket', 'whole-disc-with-splits')"
+        @click="openBucketAndScroll('whole-disc-with-splits')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">02 · 录音母带保护</span>
@@ -331,7 +360,12 @@ onMounted(() => {
           >
             预览并归类整轨
           </button>
-          <button type="button" class="gov-btn-subtle" @click="emit('select-bucket', 'standalone-whole-disc')">
+          <button
+            type="button"
+            class="gov-btn-subtle"
+            :class="{ 'is-selected': activeBucket === 'standalone-whole-disc' }"
+            @click="openBucketAndScroll('standalone-whole-disc')"
+          >
             查看 {{ health.standaloneWholeDiscCount }} 张纯整轨
           </button>
         </div>
@@ -341,7 +375,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'mojibake', 'is-clear': health.mojibakePendingCount === 0 }"
-        @click="emit('select-bucket', 'mojibake')"
+        @click="openBucketAndScroll('mojibake')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">03 · 编码无损修复</span>
@@ -370,7 +404,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'artist-aliases', 'is-clear': health.artistAliasPendingCount === 0 }"
-        @click="emit('select-bucket', 'artist-aliases')"
+        @click="openBucketAndScroll('artist-aliases')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">04 · 艺人规范词典</span>
@@ -402,7 +436,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'missing-metadata', 'is-clear': health.inferableMissingMetadataCount === 0 }"
-        @click="emit('select-bucket', 'missing-metadata')"
+        @click="openBucketAndScroll('missing-metadata')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">05 · 全格式标签补全</span>
@@ -472,7 +506,7 @@ onMounted(() => {
           'is-active': activeBucket === 'missing-artwork' || activeBucket === 'low-res-artwork' || activeBucket === 'non-square-artwork',
           'is-clear': health.artworkMissingCount === 0,
         }"
-        @click="emit('select-bucket', 'missing-artwork')"
+        @click="openBucketAndScroll('missing-artwork')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">07 · 视觉封面治理</span>
@@ -486,13 +520,13 @@ onMounted(() => {
           另有 {{ health.artworkLowResCount }} 张低清图、{{ health.artworkNonSquareCount }} 张非方图可选升级。
         </p>
         <div class="gov-card-actions" @click.stop>
-          <button type="button" class="gov-btn-subtle" @click="emit('select-bucket', 'missing-artwork')">
+          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'missing-artwork' }" @click="openBucketAndScroll('missing-artwork')">
             缺图 ({{ health.artworkMissingCount }})
           </button>
-          <button type="button" class="gov-btn-subtle" @click="emit('select-bucket', 'low-res-artwork')">
+          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'low-res-artwork' }" @click="openBucketAndScroll('low-res-artwork')">
             糊图 ({{ health.artworkLowResCount }})
           </button>
-          <button type="button" class="gov-btn-subtle" @click="emit('select-bucket', 'non-square-artwork')">
+          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'non-square-artwork' }" @click="openBucketAndScroll('non-square-artwork')">
             非方图 ({{ health.artworkNonSquareCount }})
           </button>
         </div>
@@ -502,7 +536,7 @@ onMounted(() => {
       <article
         class="gov-bucket-card"
         :class="{ 'is-active': activeBucket === 'rejected-files', 'is-clear': health.rejectedFilesCount === 0 }"
-        @click="emit('select-bucket', 'rejected-files')"
+        @click="openBucketAndScroll('rejected-files')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">08 · 扫描异常诊断</span>
@@ -519,7 +553,7 @@ onMounted(() => {
     </section>
 
     <!-- 明细核查工作台 -->
-    <section class="gov-detail-panel" aria-label="治理明细列表">
+    <section ref="detailPanelRef" class="gov-detail-panel" :class="{ 'is-just-focused': detailPulse }" aria-label="治理明细列表">
       <div class="gov-detail-tabs" role="tablist">
         <button
           v-for="b in bucketOrder"
@@ -550,13 +584,16 @@ onMounted(() => {
             @input="emit('search-issues', ($event.target as HTMLInputElement).value)"
           />
           <button
-            v-if="bucketMeta[activeBucket].fixKind && bucketCount(activeBucket) > 0"
+            v-if="bucketMeta[activeBucket].fixKind && pendingCountForBucket(activeBucket) > 0"
             type="button"
             class="gov-btn-primary"
             :disabled="previewLoading || applyingFix"
             @click="emit('open-preview', bucketMeta[activeBucket].fixKind!)"
           >
             预览并批量应用
+          </button>
+          <button type="button" class="gov-btn-ghost" @click="scrollToTop">
+            ↑ 回到总览
           </button>
         </div>
       </div>
@@ -699,6 +736,7 @@ onMounted(() => {
     </section>
 
     <!-- 弹窗 1：批量修复 Before -> After 预览确认 -->
+    <Teleport to="body">
     <div v-if="preview" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-preview')">
       <div class="gov-modal">
         <header class="gov-modal-head">
@@ -860,5 +898,6 @@ onMounted(() => {
         </div>
       </div>
     </div>
+    </Teleport>
   </section>
 </template>

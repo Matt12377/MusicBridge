@@ -3051,9 +3051,15 @@
 :root[data-ui-style='apple'] .gov-bucket-card:hover {
   border-color: rgba(250, 45, 72, 0.48);
 }
-:root[data-ui-style='apple'] .gov-bucket-card.is-active {
+:root[data-ui-style='apple'] .gov-bucket-card.is-active,
+:root[data-ui-style='apple'] .gov-detail-panel.is-just-focused {
   border-color: #fa2d48;
-  box-shadow: 0 0 0 2px rgba(250, 45, 72, 0.25);
+  box-shadow: 0 0 0 2px rgba(250, 45, 72, 0.28);
+}
+:root[data-ui-style='apple'] .gov-btn-subtle.is-selected {
+  background: rgba(250, 45, 72, 0.20);
+  border-color: rgba(250, 45, 72, 0.50);
+  color: #ff6b81;
 }
 :root[data-ui-style='apple'] .gov-score-inner {
   background: #1c1c20;
@@ -3112,9 +3118,15 @@
   border-color: rgba(255, 168, 96, 0.46);
   box-shadow: 0 16px 34px rgba(0, 0, 0, 0.56), 0 0 22px rgba(255, 107, 43, 0.16);
 }
-:root[data-ui-style='suno'] .gov-bucket-card.is-active {
+:root[data-ui-style='suno'] .gov-bucket-card.is-active,
+:root[data-ui-style='suno'] .gov-detail-panel.is-just-focused {
   border-color: #ff8c42;
-  box-shadow: 0 0 0 2px rgba(255, 140, 66, 0.28);
+  box-shadow: 0 0 0 2px rgba(255, 140, 66, 0.30);
+}
+:root[data-ui-style='suno'] .gov-btn-subtle.is-selected {
+  background: rgba(255, 140, 66, 0.22);
+  border-color: rgba(255, 168, 96, 0.52);
+  color: #ffd37a;
 }
 :root[data-ui-style='suno'] .gov-score-inner {
   background: #12121c;
