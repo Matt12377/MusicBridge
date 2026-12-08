@@ -1,4 +1,5 @@
 export {
+  detectActualAudioFormat,
   executeLosslessCueSplit,
   resolveCueSplitOutputSpec,
   sanitizeTrackFileName,

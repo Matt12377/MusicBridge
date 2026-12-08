@@ -94,7 +94,13 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         if (status.state !== 'running') {
           stopCueSplitPolling()
           if (status.state === 'completed') {
-            actionNotice.value = `批量无损分轨完成：成功 ${status.succeededDiscs} 张专辑、共生成 ${status.createdTracksTotal} 首单曲，原整轨已保留并标记为录音母带。`
+            if (status.failedDiscs > 0 && status.succeededDiscs === 0) {
+              actionError.value = `批量分轨未能完成（失败 ${status.failedDiscs} 张）：${status.error || '请单张预览确认 CUE 与音频格式'}`
+            } else if (status.failedDiscs > 0) {
+              actionNotice.value = `批量无损分轨完成：成功 ${status.succeededDiscs} 张（生成 ${status.createdTracksTotal} 首），另有 ${status.failedDiscs} 张失败（${status.error || '请单张排查'}）。`
+            } else {
+              actionNotice.value = `批量无损分轨完成：成功 ${status.succeededDiscs} 张专辑、共生成 ${status.createdTracksTotal} 首单曲，原整轨已保留并标记为录音母带。`
+            }
           } else if (status.state === 'stopped') {
             actionNotice.value = `已暂停批量无损分轨：已完成 ${status.succeededDiscs} 张专辑（生成 ${status.createdTracksTotal} 首单曲）。`
           }
@@ -372,7 +378,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   async function openCoverPicker(item: LibraryGovernanceIssueItem): Promise<void> {
     coverTarget.value = item
     coverOverwriteExisting.value = item.bucket !== 'missing-artwork'
-    const defaultQuery = [item.artist, item.album].filter(Boolean).join(' ').trim()
+    const defaultQuery = cleanFolderSearchGuess(item.relativePath, item.artist, item.album)
+      || [item.artist, item.album].filter(Boolean).join(' ').trim()
       || item.relativePath.split('/').filter(Boolean).slice(-2).join(' ')
     coverSearchQuery.value = defaultQuery
     coverCandidates.value = []
@@ -486,8 +493,15 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       cueSplitJob.value = status
       if (status.state === 'running') {
         ensureCueSplitPolling()
+      } else if (status.totalDiscs === 0) {
+        actionNotice.value = '当前没有待分轨的纯整轨专辑（已分轨的整轨均已归类为录音母带）。'
+        void loadHealth(true)
+      } else if (status.failedDiscs > 0 && status.succeededDiscs === 0) {
+        actionError.value = `批量分轨未能完成（失败 ${status.failedDiscs} 张）：${status.error || '请单张预览确认'}`
+        void loadHealth(true)
       } else {
-        actionNotice.value = '没有待分轨的纯整轨专辑。'
+        actionNotice.value = `批量无损分轨完成：成功 ${status.succeededDiscs} 张专辑、共生成 ${status.createdTracksTotal} 首单曲。`
+        void loadHealth(true)
       }
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '启动批量分轨失败'
@@ -508,17 +522,29 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   function cleanFolderSearchGuess(relativePath: string, artist?: string, album?: string): string {
     const cleanChunk = (s: string) => s
-      .replace(/[[【(（][^\]】)）]*[\]】)）]/gu, ' ')
-      .replace(/(?:^|\s)(?:19[5-9]\d|20[0-2]\d)[\s._\-]*/gu, ' ')
+      .replace(/[[【(（][^[\]】()（）]*[\]】)）]/gu, ' ')
+      .replace(/\.-\./gu, ' ')
+      .replace(/(?:^|[\s._\-])(?:19[5-9]\d|20[0-2]\d)(?:[\s._\-]+|$)/gu, ' ')
+      .replace(/(?:^|[\s._\-])(?:cd\s*\d+|disc\s*\d+|\d+\s*cd|hqcd[Ⅱ2]?|hq[Ⅱ2]|sacd|dsd\d*|k2hd|xrcd\d*|lpcd\d*|wav|flac|ape|hi-?res|24-?\d{2,3}|头版限量编号|限量版|纪念版|香港首版|台湾首版|港首版|粤语版|国语版|引进版|ep)(?=$|[\s._\-])/giu, ' ')
       .replace(/《|》/gu, ' ')
-      .replace(/\s+/gu, ' ')
+      .replace(/[\s._\-]+/gu, ' ')
       .trim()
-    const fromMeta = [artist, album].filter(Boolean).map(v => cleanChunk(v!)).filter(Boolean).join(' ').trim()
+    const cleanArtist = artist ? cleanChunk(artist) : ''
+    let cleanAlbum = album ? cleanChunk(album) : ''
+    if (/^(?:bonus\s*cd|bonus\s*disc|cd\s*\d+|disc\s*\d+|cdimage|image)$/iu.test(cleanAlbum)) {
+      cleanAlbum = ''
+    }
+    if (cleanArtist && cleanAlbum.toLowerCase().startsWith(cleanArtist.toLowerCase())) {
+      const stripped = cleanAlbum.slice(cleanArtist.length).trim()
+      if (stripped.length >= 1) cleanAlbum = stripped
+    }
+    const fromMeta = cleanArtist && cleanAlbum ? `${cleanArtist} ${cleanAlbum}`.trim() : ''
     if (fromMeta) return fromMeta
     const parts = relativePath.split('/').filter(Boolean)
-    const dirParts = parts.slice(0, -1).filter(p => !/^(?:cd\s*\d+|disc\s*\d+|wav|flac|ape)$/iu.test(p))
+    const dirParts = parts.filter(p => !/^(?:cd\s*\d+|disc\s*\d+|wav|flac|ape|bonus\s*cd|bonus\s*disc)$/iu.test(p) && !/\.(?:wav|flac|ape|mp3|dsf|dff)$/iu.test(p))
     const picked = dirParts.slice(-2).map(cleanChunk).filter(Boolean)
-    return [...new Set(picked)].join(' ').trim()
+    const fromDir = [...new Set(picked)].join(' ').trim()
+    return fromDir || [cleanArtist, cleanAlbum].filter(Boolean).join(' ').trim()
   }
 
   async function searchOnlineAlbums(query: string): Promise<void> {

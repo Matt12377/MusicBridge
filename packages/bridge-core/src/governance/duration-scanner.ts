@@ -8,16 +8,40 @@ export interface ParsedAudioHeader {
   channels?: number;
 }
 
-async function readHead(filePath: string, maxBytes = 65_536): Promise<{ buf: Buffer; fileSize: number } | null> {
+async function readAudioPayloadHead(
+  filePath: string,
+  maxBytes = 65_536,
+): Promise<{ buf: Buffer; fileSize: number; payloadOffset: number } | null> {
   let handle: fs.FileHandle | undefined;
   try {
     handle = await fs.open(filePath, 'r');
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size <= 0) return null;
-    const toRead = Math.min(stat.size, maxBytes);
+
+    // 自动跳过文件头部可能超过 64KB 的 ID3v2（含嵌入大封面）标签，最多跳过 3 层嵌套 ID3
+    let payloadOffset = 0;
+    const hdr10 = Buffer.allocUnsafe(10);
+    for (let layer = 0; layer < 3 && payloadOffset + 10 < stat.size; layer += 1) {
+      const { bytesRead: hRead } = await handle.read(hdr10, 0, 10, payloadOffset);
+      if (hRead < 10 || hdr10.subarray(0, 3).toString('ascii') !== 'ID3') break;
+      const flags = hdr10[5]!;
+      const id3Body =
+        ((hdr10[6]! & 0x7f) << 21)
+        | ((hdr10[7]! & 0x7f) << 14)
+        | ((hdr10[8]! & 0x7f) << 7)
+        | (hdr10[9]! & 0x7f);
+      const footerLen = (flags & 0x10) !== 0 ? 10 : 0;
+      const nextOffset = payloadOffset + 10 + id3Body + footerLen;
+      if (nextOffset <= payloadOffset || nextOffset >= stat.size) break;
+      payloadOffset = nextOffset;
+    }
+
+    const remaining = stat.size - payloadOffset;
+    const toRead = Math.min(remaining, maxBytes);
+    if (toRead <= 0) return null;
     const buf = Buffer.allocUnsafe(toRead);
-    const { bytesRead } = await handle.read(buf, 0, toRead, 0);
-    return { buf: buf.subarray(0, bytesRead), fileSize: stat.size };
+    const { bytesRead } = await handle.read(buf, 0, toRead, payloadOffset);
+    return { buf: buf.subarray(0, bytesRead), fileSize: stat.size, payloadOffset };
   } catch {
     return null;
   } finally {
@@ -29,7 +53,7 @@ async function readHead(filePath: string, maxBytes = 65_536): Promise<{ buf: Buf
   }
 }
 
-function parseWavHeader(buf: Buffer, fileSize: number): ParsedAudioHeader | null {
+function parseWavHeader(buf: Buffer, fileSize: number, payloadOffset = 0): ParsedAudioHeader | null {
   if (buf.length < 44) return null;
   const riff = buf.subarray(0, 4).toString('ascii');
   if ((riff !== 'RIFF' && riff !== 'RF64') || buf.subarray(8, 12).toString('ascii') !== 'WAVE') return null;
@@ -56,7 +80,7 @@ function parseWavHeader(buf: Buffer, fileSize: number): ParsedAudioHeader | null
     } else if (id === 'data') {
       dataSize = size === 0xffffffff && rf64DataSize > 0 ? rf64DataSize : size;
       // 某些工具写的 WAV data chunk 头超过实际文件余量，做合理钳位
-      const remaining = Math.max(0, fileSize - bodyStart);
+      const remaining = Math.max(0, fileSize - (payloadOffset + bodyStart));
       if (dataSize === 0 || dataSize > remaining + 4096) dataSize = remaining;
       break;
     }
@@ -64,7 +88,7 @@ function parseWavHeader(buf: Buffer, fileSize: number): ParsedAudioHeader | null
     if (advance <= 0 || bodyStart + advance > buf.length) {
       // 若 chunk 超过已读头部，跳过并估算
       if (id === 'data') {
-        dataSize = Math.max(0, fileSize - bodyStart);
+        dataSize = Math.max(0, fileSize - (payloadOffset + bodyStart));
         break;
       }
       offset = bodyStart + advance;
@@ -78,7 +102,7 @@ function parseWavHeader(buf: Buffer, fileSize: number): ParsedAudioHeader | null
     byteRate = Math.round(sampleRate * channels * (bitDepth / 8));
   }
   if (byteRate <= 0) return null;
-  if (dataSize <= 0) dataSize = Math.max(0, fileSize - 44);
+  if (dataSize <= 0) dataSize = Math.max(0, fileSize - payloadOffset - 44);
   const durationMs = Math.round((dataSize / byteRate) * 1000);
   if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > 24 * 3600 * 1000) return null;
   return {
@@ -223,7 +247,7 @@ function parseApeHeader(buf: Buffer): ParsedAudioHeader | null {
 const MPEG1_L3_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
 const MPEG1_SAMPLE_RATES = [44100, 48000, 32000, 0];
 
-function parseMp3Header(buf: Buffer, fileSize: number): ParsedAudioHeader | null {
+function parseMp3Header(buf: Buffer, fileSize: number, payloadOffset = 0): ParsedAudioHeader | null {
   let offset = 0;
   if (buf.length >= 10 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
     const id3Size =
@@ -233,7 +257,7 @@ function parseMp3Header(buf: Buffer, fileSize: number): ParsedAudioHeader | null
       | (buf[9]! & 0x7f);
     offset = 10 + id3Size;
   }
-  const scanEnd = Math.min(buf.length - 4, offset + 16_384);
+  const scanEnd = Math.min(buf.length - 4, offset + 32_768);
   for (let i = Math.max(0, offset); i < scanEnd; i += 1) {
     const b0 = buf[i]!;
     const b1 = buf[i + 1]!;
@@ -263,7 +287,7 @@ function parseMp3Header(buf: Buffer, fileSize: number): ParsedAudioHeader | null
         }
       }
     }
-    const audioBytes = Math.max(0, fileSize - i);
+    const audioBytes = Math.max(0, fileSize - (payloadOffset + i));
     const durationMs = Math.round((audioBytes * 8) / bitrateKbps);
     if (durationMs > 0 && durationMs < 24 * 3600 * 1000) {
       return { durationMs, sampleRate, channels };
@@ -293,32 +317,49 @@ function parseMp4Header(buf: Buffer): ParsedAudioHeader | null {
 }
 
 /**
- * 极速只读音频文件头解析器：仅读取前 64KB 头部字节，零音频解码、零写盘、绝不转码。
+ * 极速只读音频文件头解析器：自动跳过大于 64KB 的前置 ID3v2 封面标签，
+ * 按真实文件魔数优先分发（兼容错写扩展名的文件），仅读取 64KB 有效音频头，零解码、零写盘、绝不转码。
  */
 export async function parseAudioHeaderDuration(filePath: string): Promise<ParsedAudioHeader | null> {
-  const head = await readHead(filePath, 65_536);
+  const head = await readAudioPayloadHead(filePath, 65_536);
   if (!head) return null;
+  const { buf, fileSize, payloadOffset } = head;
+
+  // 1. 优先按真实文件魔数分发（兼容前置 ID3v2 的 WAV/FLAC 或扩展名写错为 .wav 的真实 FLAC）
+  if (buf.length >= 12) {
+    const m4 = buf.subarray(0, 4).toString('ascii');
+    if (m4 === 'fLaC') return parseFlacHeader(buf);
+    if ((m4 === 'RIFF' || m4 === 'RF64') && buf.subarray(8, 12).toString('ascii') === 'WAVE') {
+      return parseWavHeader(buf, fileSize, payloadOffset);
+    }
+    if (m4 === 'DSD ') return parseDsfHeader(buf);
+    if (m4 === 'FRM8') return parseDffHeader(buf, fileSize);
+    if (m4 === 'FORM') return parseAiffHeader(buf);
+    if (m4 === 'MAC ') return parseApeHeader(buf);
+  }
+
+  // 2. 回退到按扩展名解析（MP3 / M4A / MP4 等无固定 4 字节魔数的封装）
   const ext = path.extname(filePath).toLowerCase();
   switch (ext) {
     case '.wav':
     case '.wave':
-      return parseWavHeader(head.buf, head.fileSize);
+      return parseWavHeader(buf, fileSize, payloadOffset) ?? parseMp3Header(buf, fileSize, payloadOffset);
     case '.flac':
-      return parseFlacHeader(head.buf);
+      return parseFlacHeader(buf);
     case '.dsf':
-      return parseDsfHeader(head.buf);
+      return parseDsfHeader(buf);
     case '.dff':
-      return parseDffHeader(head.buf, head.fileSize);
+      return parseDffHeader(buf, fileSize);
     case '.aiff':
     case '.aif':
-      return parseAiffHeader(head.buf);
+      return parseAiffHeader(buf);
     case '.ape':
-      return parseApeHeader(head.buf);
+      return parseApeHeader(buf);
     case '.mp3':
-      return parseMp3Header(head.buf, head.fileSize);
+      return parseMp3Header(buf, fileSize, payloadOffset);
     case '.m4a':
     case '.mp4':
-      return parseMp4Header(head.buf);
+      return parseMp4Header(buf);
     default:
       return null;
   }

@@ -30,6 +30,7 @@ import type {
   PageRequest,
 } from '@music-bridge/contracts';
 import {
+  detectActualAudioFormat,
   executeLosslessCueSplit,
   resolveCueSplitOutputSpec,
   sanitizeTrackFileName,
@@ -229,6 +230,80 @@ function mostCommonNumber(counts: Map<number, number>, minRatio = 0.6): number |
   }
   if (bestKey === undefined || total === 0) return undefined;
   return bestVal / total >= minRatio ? bestKey : undefined;
+}
+
+function buildOnlineSearchQueries(rawQuery: string, artist?: string, album?: string): string[] {
+  const cleanChunk = (s: string): string => s
+    .replace(/[[【(（][^[\]】()（）]*[\]】)）]/gu, ' ')
+    .replace(/\.-\./gu, ' ')
+    .replace(/(?:^|[\s._\-])(?:19[5-9]\d|20[0-2]\d)(?:[\s._\-]+|$)/gu, ' ')
+    .replace(/(?:^|[\s._\-])(?:cd\s*\d+|disc\s*\d+|\d+\s*cd|hqcd[Ⅱ2]?|hq[Ⅱ2]|sacd|dsd\d*|k2hd|xrcd\d*|lpcd\d*|wav|flac|ape|hi-?res|24-?\d{2,3}|头版限量编号|限量版|纪念版|香港首版|台湾首版|港首版|粤语版|国语版|引进版|ep)(?=$|[\s._\-])/giu, ' ')
+    .replace(/《|》/gu, ' ')
+    .replace(/[\s._\-]+/gu, ' ')
+    .trim();
+
+  const out: string[] = [];
+  const push = (q: string) => {
+    const trimmed = q.replace(/\s+/gu, ' ').trim();
+    if (trimmed.length >= 1 && !out.some(x => x.toLowerCase() === trimmed.toLowerCase())) {
+      out.push(trimmed);
+    }
+  };
+
+  const cleanedRaw = cleanChunk(rawQuery);
+  if (cleanedRaw) push(cleanedRaw);
+
+  const cleanArt = artist ? cleanChunk(artist) : '';
+  let cleanAlb = album ? cleanChunk(album) : '';
+  if (cleanArt && cleanAlb.toLowerCase().startsWith(cleanArt.toLowerCase())) {
+    const stripped = cleanAlb.slice(cleanArt.length).trim();
+    if (stripped.length >= 1) cleanAlb = stripped;
+  }
+  if (cleanArt && cleanAlb) push(`${cleanArt} ${cleanAlb}`);
+  if (cleanAlb && cleanAlb.length >= 2) push(cleanAlb);
+  // 若清洗后仍是原始未清洗的词且与原输入不同，兜底保留前 2 个核心词
+  const tokens = (cleanedRaw || rawQuery.trim()).split(/\s+/u).filter(Boolean);
+  if (tokens.length >= 3) {
+    push(tokens.slice(0, 2).join(' '));
+  }
+  if (out.length === 0 && rawQuery.trim()) push(rawQuery.trim());
+  return out.slice(0, 3);
+}
+
+const AUDIO_FILE_EXT_RE = /\.(?:wav|wave|flac|ape|wv|aiff|aif|alac|m4a|mp3|dsf|dff|ogg|opus)$/iu;
+const NUMBERED_SINGLE_TRACK_RE = /^(?:\d{1,2}|[（(]\d{1,2}[)）])[\s._\-]+/u;
+
+function countDiskAudioFilesInDir(dirPath: string, cache: Map<string, number>): number {
+  const hit = cache.get(dirPath);
+  if (hit !== undefined) return hit;
+  let count = 0;
+  try {
+    for (const name of fs.readdirSync(dirPath)) {
+      if (name.startsWith('.')) continue;
+      if (AUDIO_FILE_EXT_RE.test(name)) count += 1;
+    }
+  } catch {
+    count = 0;
+  }
+  cache.set(dirPath, count);
+  return count;
+}
+
+function cueFileHasMultipleTracksSync(cueFullPath: string): boolean {
+  try {
+    const fd = fs.openSync(cueFullPath, 'r');
+    try {
+      const buf = Buffer.alloc(16_384);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      const text = buf.subarray(0, bytesRead).toString('latin1');
+      const matches = text.match(/\bTRACK\s+\d+\s+AUDIO\b/giu);
+      return (matches?.length ?? 0) >= 2;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 export interface LibraryGovernanceServiceOptions {
@@ -645,6 +720,7 @@ export class LibraryGovernanceService {
     let durationResolvedCount = 0;
     let durationMissingCount = 0;
     const seenDurationAsset = new Set<string>();
+    const diskAudioCountCache = new Map<string, number>();
 
     for (const t of rawTracks) {
       if (overlappedRootIds.has(t.rootId)) continue;
@@ -663,8 +739,10 @@ export class LibraryGovernanceService {
         ? path.basename(failedCue.relative, path.extname(failedCue.relative)).toLowerCase()
         : '';
       const looksLikeCdImageName = /^(?:cdimage|image|disc\s*\d+|cd\s*\d+)$/iu.test(baseNameLower);
+      const failedCueFullPath = failedCue && t.rootPath ? path.join(t.rootPath, failedCue.relative) : '';
       const isRescuedFailedCueWholeDisc = !t.isCueSegment && cueTrackCount < 2 && Boolean(failedCue)
-        && (totalInDir === 1 || looksLikeCdImageName || (failedCueStemLower.length > 0 && baseNameLower === failedCueStemLower));
+        && (totalInDir === 1 || looksLikeCdImageName || (failedCueStemLower.length > 0 && baseNameLower === failedCueStemLower))
+        && (totalInDir >= 2 || (failedCueFullPath.length > 0 && cueFileHasMultipleTracksSync(failedCueFullPath)));
       const isWholeDiscImage = (!t.isCueSegment && cueTrackCount >= 2) || isRescuedFailedCueWholeDisc;
 
       if (isWholeDiscImage) {
@@ -673,7 +751,12 @@ export class LibraryGovernanceService {
           rescuedCuePathByTrackId.set(t.trackId, failedCue.relative);
         }
         const effectiveSplits = isRescuedFailedCueWholeDisc ? Math.max(0, totalInDir - 1) : splitSiblings;
-        if (effectiveSplits >= 2) {
+        // 若扫描库尚未重扫，但磁盘目录上实际已有 >=2 个音频文件（刚分完轨）或已被标记为录音母带，归入「已有分轨整轨母带」而非滞留「纯整轨」
+        const diskAudioCount = effectiveSplits < 2 && t.rootPath
+          ? countDiskAudioFilesInDir(path.dirname(path.join(t.rootPath, t.relative)), diskAudioCountCache)
+          : 0;
+        const alreadySplitOrMastered = effectiveSplits >= 2 || diskAudioCount >= 2 || role === 'whole_disc_master';
+        if (alreadySplitOrMastered) {
           wholeDiscWithSplitsTotal += 1;
           const isMarked = role === 'whole_disc_master';
           if (isMarked) wholeDiscMarkedCount += 1;
@@ -687,6 +770,7 @@ export class LibraryGovernanceService {
           }
           const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
           const effAlbum = ov?.album ?? t.rawAlbum;
+          const shownSplits = Math.max(effectiveSplits, Math.max(0, diskAudioCount - 1));
           buckets['whole-disc-with-splits'].push({
             id: `wd:${t.trackId}`,
             bucket: 'whole-disc-with-splits',
@@ -700,9 +784,11 @@ export class LibraryGovernanceService {
             role,
             applied: isMarked,
             confidence: 0.99,
-            reason: isRescuedFailedCueWholeDisc
-              ? `已宽容救活失败 CUE（${failedCue?.failureCode}），同目录已有 ${effectiveSplits} 首分轨；保留原整轨供录音模块`
-              : `CUE 指向 ${cueTrackCount} 首且同目录已有 ${effectiveSplits} 首分轨；保留原文件供录音模块使用`,
+            reason: ov?.ruleSource === 'cue-split-mark-master' || ov?.ruleSource === 'virtual-cue-split-master'
+              ? `已完成无损分轨（目录共 ${Math.max(2, shownSplits)} 首分轨），原整轨已保护为录音母带`
+              : isRescuedFailedCueWholeDisc
+                ? `已宽容救活失败 CUE（${failedCue?.failureCode}），同目录已有 ${shownSplits} 首分轨；保留原整轨供录音模块`
+                : `CUE 指向 ${cueTrackCount} 首且同目录已有 ${shownSplits} 首分轨；保留原文件供录音模块使用`,
           });
         } else {
           standaloneWholeDiscCount += 1;
@@ -719,7 +805,7 @@ export class LibraryGovernanceService {
             ...(effArtist ? { artist: effArtist } : {}),
             ...(effAlbum ? { album: effAlbum } : {}),
             role,
-            applied: role === 'whole_disc_master',
+            applied: false,
             confidence: 0.95,
             reason: isRescuedFailedCueWholeDisc
               ? `已宽容救活失败 CUE（${failedCue?.failureCode}），支持自动重绑并无损分轨`
@@ -727,8 +813,9 @@ export class LibraryGovernanceService {
           });
         }
       } else if (!t.isCueSegment && totalInDir === 1 && !failedCue && t.rootPath) {
-        // 检测彻底无 .cue 文件的疑似大体积整轨（时长 >= 14 分钟，或体积 >= 150MB，或命名为 CDImage）
-        const cachedDurMs = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
+        // 检测彻底无 .cue 文件的疑似大体积整轨（排除已带 01/02 曲号前缀的普通大体积单曲）
+        const cachedDurVal = durations.get(t.assetId)?.durationMs;
+        const cachedDurMs = (cachedDurVal !== undefined && cachedDurVal > 0 ? cachedDurVal : undefined) ?? t.rawDurationMs;
         let fileSizeBytes = this.singleFileSizeCache.get(t.assetId);
         if (fileSizeBytes === undefined) {
           try {
@@ -738,10 +825,16 @@ export class LibraryGovernanceService {
           }
           this.singleFileSizeCache.set(t.assetId, fileSizeBytes);
         }
-        const isLargeWholeDisc = (cachedDurMs !== undefined && cachedDurMs >= 14 * 60 * 1000)
+        const looksLikeNumberedSingle = NUMBERED_SINGLE_TRACK_RE.test(baseNameLower)
+          && !looksLikeCdImageName
+          && !/整轨/u.test(baseNameLower)
+          && (cachedDurMs === undefined || cachedDurMs < 25 * 60 * 1000);
+        const isLargeWholeDisc = !looksLikeNumberedSingle && (
+          (cachedDurMs !== undefined && cachedDurMs >= 14 * 60 * 1000)
           || fileSizeBytes >= 150 * 1024 * 1024
-          || looksLikeCdImageName;
-        if (isLargeWholeDisc) {
+          || looksLikeCdImageName
+        );
+        if (isLargeWholeDisc && role !== 'whole_disc_master') {
           uncuedWholeDiscCount += 1;
           const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
           const effAlbum = ov?.album ?? t.rawAlbum;
@@ -757,7 +850,7 @@ export class LibraryGovernanceService {
             ...(effArtist ? { artist: effArtist } : {}),
             ...(effAlbum ? { album: effAlbum } : {}),
             role,
-            applied: role === 'whole_disc_master',
+            applied: false,
             confidence: 0.9,
             reason: `无 CUE 疑似整轨${sizeMb > 0 ? `（${sizeMb} MB）` : ''}；支持联网曲目表 + 静音谷底生成虚拟 CUE 分轨，或保留为录音母带`,
           });
@@ -775,13 +868,14 @@ export class LibraryGovernanceService {
       const curAlbum = ov?.album ?? t.rawAlbum;
       const curYear = ov?.year ?? t.rawYear;
 
-      // 统计时长（原库或 duration_cache）
+      // 统计时长（原库或 duration_cache；durationMs < 0 为已扫描且文件头损坏的哨兵，不再重复挂起扫头）
       const durCached: DurationCacheRecord | undefined = durations.get(t.assetId);
       const hasDuration = (t.rawDurationMs !== undefined && t.rawDurationMs > 0)
         || (durCached !== undefined && durCached.durationMs > 0);
+      const isCheckedUnreadable = !hasDuration && durCached !== undefined && durCached.durationMs < 0;
       if (hasDuration) {
         durationResolvedCount += 1;
-      } else {
+      } else if (!isCheckedUnreadable) {
         durationMissingCount += 1;
         if (!t.isCueSegment && t.rootPath && !seenDurationAsset.has(t.assetId)) {
           seenDurationAsset.add(t.assetId);
@@ -1467,6 +1561,13 @@ export class LibraryGovernanceService {
               });
             } else {
               skippedDelta += 1;
+              // 写入哨兵 -1，标记该文件头已扫描且无有效时长信息，避免扫描完成后永远卡在「继续后台扫描」
+              toPersist.push({
+                assetId: item.assetId,
+                relative: item.relative,
+                durationMs: -1,
+                scannedAt,
+              });
             }
           }
           if (toPersist.length > 0) {
@@ -1518,83 +1619,203 @@ export class LibraryGovernanceService {
     return { ...this.durationJobStatus };
   }
 
+  private async fetchPreviewDataUrl(url: string): Promise<string> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await this.fetchImpl(url, { signal: controller.signal });
+      if (!resp.ok) return url;
+      const ab = await resp.arrayBuffer();
+      if (ab.byteLength <= 0 || ab.byteLength > 600_000) return url;
+      const buf = Buffer.from(ab);
+      const info = inspectImageHeader(buf);
+      if (!info) return url;
+      return `data:${info.mime};base64,${buf.toString('base64')}`;
+    } catch {
+      return url;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async searchItunesCollectionSummaries(
+    term: string,
+    limit: number,
+  ): Promise<Array<{
+    collectionId: number;
+    collectionName: string;
+    artistName: string;
+    artworkUrl100?: string;
+    country: 'hk' | 'tw' | 'us';
+  }>> {
+    const fetchOneCountry = async (country: 'hk' | 'tw' | 'us') => {
+      const url = `https://itunes.apple.com/search?media=music&entity=album&limit=${limit}&country=${country}&term=${encodeURIComponent(term)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await this.fetchImpl(url, { signal: controller.signal });
+        if (!resp.ok) return [];
+        const json = await resp.json() as {
+          results?: Array<{
+            collectionId?: number;
+            collectionName?: string;
+            artistName?: string;
+            artworkUrl100?: string;
+          }>;
+        };
+        return (json.results ?? [])
+          .filter(r => typeof r.collectionId === 'number' && r.collectionId > 0)
+          .map(r => ({
+            collectionId: r.collectionId!,
+            collectionName: r.collectionName ?? term,
+            artistName: r.artistName ?? '',
+            ...(r.artworkUrl100 ? { artworkUrl100: r.artworkUrl100 } : {}),
+            country,
+          }));
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // Apple Music 港区/台区对华语与粤语专辑覆盖最全（country=cn 已长期返回空）
+    const [hk, tw] = await Promise.all([fetchOneCountry('hk'), fetchOneCountry('tw')]);
+    const merged: Array<{
+      collectionId: number;
+      collectionName: string;
+      artistName: string;
+      artworkUrl100?: string;
+      country: 'hk' | 'tw' | 'us';
+    }> = [];
+    const seenIds = new Set<number>();
+    for (const item of [...hk, ...tw]) {
+      if (seenIds.has(item.collectionId)) continue;
+      seenIds.add(item.collectionId);
+      merged.push(item);
+    }
+    if (merged.length === 0) {
+      const us = await fetchOneCountry('us');
+      for (const item of us) {
+        if (seenIds.has(item.collectionId)) continue;
+        seenIds.add(item.collectionId);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
   async searchAlbumCovers(input: {
     query: string;
     artist?: string | undefined;
     album?: string | undefined;
   }): Promise<readonly LibraryGovernanceCoverCandidate[]> {
-    const cleanQuery = input.query.trim();
-    if (!cleanQuery) return [];
-    const results: LibraryGovernanceCoverCandidate[] = [];
+    const queryVariants = buildOnlineSearchQueries(input.query, input.artist, input.album);
+    if (queryVariants.length === 0) return [];
+    const rawCandidates: LibraryGovernanceCoverCandidate[] = [];
     const seenUrls = new Set<string>();
 
-    // 1. iTunes Search API（免费、高分辨 1000×1000 方形官方专辑封面，华语覆盖极全）
-    try {
-      const url = `https://itunes.apple.com/search?media=music&entity=album&limit=10&country=cn&term=${encodeURIComponent(cleanQuery)}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      try {
-        const resp = await this.fetchImpl(url, { signal: controller.signal });
-        if (resp.ok) {
-          const json = await resp.json() as {
-            results?: Array<{
-              collectionId?: number;
-              collectionName?: string;
-              artistName?: string;
-              artworkUrl100?: string;
-            }>;
-          };
-          for (const item of json.results ?? []) {
-            if (!item.artworkUrl100) continue;
-            const highRes = item.artworkUrl100.replace(/100x100bb/u, '1000x1000bb');
-            const preview = item.artworkUrl100.replace(/100x100bb/u, '300x300bb');
+    for (const q of queryVariants) {
+      // 1. Apple Music / iTunes（港区 + 台区 + 美区兜底，1000×1000 官方高清方图）
+      const itunesItems = await this.searchItunesCollectionSummaries(q, 8);
+      for (const item of itunesItems) {
+        if (!item.artworkUrl100) continue;
+        const highRes = item.artworkUrl100.replace(/100x100bb/u, '1000x1000bb');
+        const preview = item.artworkUrl100.replace(/100x100bb/u, '300x300bb');
+        if (seenUrls.has(highRes)) continue;
+        seenUrls.add(highRes);
+        rawCandidates.push({
+          id: `itunes:${item.collectionId}`,
+          source: 'itunes',
+          sourceLabel: `Apple Music (${item.country.toUpperCase()})`,
+          albumName: item.collectionName,
+          artistName: item.artistName,
+          imageUrl: highRes,
+          previewUrl: preview,
+          width: 1000,
+          height: 1000,
+        });
+      }
+
+      // 2. 网易云音乐专辑检索（若已配置）
+      if (this.netease) {
+        try {
+          const page = await this.netease.searchAlbums(q, { limit: 8, offset: 0 });
+          for (const album of page.items) {
+            if (!album.artworkUrl) continue;
+            const highRes = album.artworkUrl.replace(/^http:\/\//u, 'https://');
             if (seenUrls.has(highRes)) continue;
             seenUrls.add(highRes);
-            results.push({
-              id: `itunes:${item.collectionId ?? results.length}`,
-              source: 'itunes',
-              sourceLabel: 'Apple Music / iTunes',
-              albumName: item.collectionName ?? cleanQuery,
-              artistName: item.artistName ?? '',
+            rawCandidates.push({
+              id: `netease:${album.id}`,
+              source: 'netease',
+              sourceLabel: '网易云音乐',
+              albumName: album.name,
+              artistName: album.artistName,
               imageUrl: highRes,
-              previewUrl: preview,
-              width: 1000,
-              height: 1000,
+              previewUrl: highRes.includes('?') ? highRes : `${highRes}?param=300y300`,
             });
           }
+        } catch {
+          // 网易云未登录或失败时静默降级
         }
-      } finally {
-        clearTimeout(timer);
       }
-    } catch {
-      // 网络失败时继续尝试网易云
+
+      // 3. Deezer 公共专辑库兜底（免密钥、1000×1000 官方封面，补全独立/内地/欧美发行）
+      if (rawCandidates.length < 4) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 7000);
+        try {
+          const resp = await this.fetchImpl(
+            `https://api.deezer.com/search/album?limit=6&q=${encodeURIComponent(q)}`,
+            { signal: ctrl.signal },
+          );
+          if (resp.ok) {
+            const json = await resp.json() as {
+              data?: Array<{
+                id?: number;
+                title?: string;
+                artist?: { name?: string };
+                cover_xl?: string;
+                cover_big?: string;
+                cover_medium?: string;
+              }>;
+            };
+            for (const alb of json.data ?? []) {
+              const highRes = alb.cover_xl || alb.cover_big;
+              if (!highRes || seenUrls.has(highRes)) continue;
+              seenUrls.add(highRes);
+              rawCandidates.push({
+                id: `deezer:${alb.id ?? rawCandidates.length}`,
+                source: 'deezer',
+                sourceLabel: 'Deezer',
+                albumName: alb.title || q,
+                artistName: alb.artist?.name || '',
+                imageUrl: highRes,
+                previewUrl: alb.cover_medium || highRes,
+                width: 1000,
+                height: 1000,
+              });
+            }
+          }
+        } catch {
+          // ignore Deezer network failure
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (rawCandidates.length >= 4) break;
     }
 
-    // 2. 网易云音乐专辑检索（若已配置）
-    if (this.netease) {
-      try {
-        const page = await this.netease.searchAlbums(cleanQuery, { limit: 8, offset: 0 });
-        for (const album of page.items) {
-          if (!album.artworkUrl) continue;
-          const highRes = album.artworkUrl.replace(/^http:\/\//u, 'https://');
-          if (seenUrls.has(highRes)) continue;
-          seenUrls.add(highRes);
-          results.push({
-            id: `netease:${album.id}`,
-            source: 'netease',
-            sourceLabel: '网易云音乐',
-            albumName: album.name,
-            artistName: album.artistName,
-            imageUrl: highRes,
-            previewUrl: highRes.includes('?') ? highRes : `${highRes}?param=300y300`,
-          });
-        }
-      } catch {
-        // 网易云未登录或失败时静默降级
-      }
-    }
-
-    return results;
+    // 在后端并行预取 300×300 缩略图为 data: URL，严格兼容桌面端 CSP 且确保弹窗即时出图
+    const limited = rawCandidates.slice(0, 12);
+    const hydrated = await Promise.all(limited.map(async cand => {
+      if (cand.source === 'netease' || cand.previewUrl.startsWith('data:')) return cand;
+      const previewDataUrl = await this.fetchPreviewDataUrl(cand.previewUrl);
+      return { ...cand, previewUrl: previewDataUrl };
+    }));
+    return hydrated;
   }
 
   async applyAlbumCover(input: {
@@ -1829,7 +2050,8 @@ export class LibraryGovernanceService {
     const overlays = this.store.getAllOverlays();
     const ov = overlays.get(trackId);
     const durations = this.store.getAllDurations();
-    let totalDurationMs = durations.get(track.assetId)?.durationMs ?? track.rawDurationMs;
+    const cachedDurVal = durations.get(track.assetId)?.durationMs;
+    let totalDurationMs = (cachedDurVal !== undefined && cachedDurVal > 0 ? cachedDurVal : undefined) ?? track.rawDurationMs;
     if (!totalDurationMs) {
       const parsedHeader = await parseAudioHeaderDuration(sourcePath);
       if (parsedHeader?.durationMs) totalDurationMs = parsedHeader.durationMs;
@@ -1839,7 +2061,8 @@ export class LibraryGovernanceService {
     const discArtist = canonicalizeArtist(cueData.albumPerformer || ov?.canonicalArtist || ov?.artist || track.rawArtist || '') || '未知艺人';
     const discYear = cueData.year ?? ov?.year ?? track.rawYear;
 
-    const spec = resolveCueSplitOutputSpec(track.audioFormat);
+    const actualFormat = await detectActualAudioFormat(sourcePath, track.audioFormat);
+    const spec = resolveCueSplitOutputSpec(actualFormat);
     const usedNames = new Set<string>();
     const plannedTracks: LibraryGovernanceCueSplitTrackPlan[] = [];
 
@@ -1886,7 +2109,7 @@ export class LibraryGovernanceService {
       sourceRelativePath: track.relative,
       cueRelativePath: cueData.cueRelativePath,
       targetDirRelative,
-      sourceFormat: track.audioFormat,
+      sourceFormat: actualFormat,
       outputFormat: spec.outputFormat,
       outputFormatLabel: spec.outputFormatLabel,
       album: discAlbum,
@@ -2075,147 +2298,213 @@ export class LibraryGovernanceService {
     artist?: string | undefined;
     album?: string | undefined;
   }): Promise<readonly LibraryGovernanceOnlineAlbumCandidate[]> {
-    const cleanQuery = input.query.trim();
-    if (!cleanQuery) return [];
+    const queryVariants = buildOnlineSearchQueries(input.query, input.artist, input.album);
+    if (queryVariants.length === 0) return [];
     const results: LibraryGovernanceOnlineAlbumCandidate[] = [];
     const seen = new Set<string>();
 
-    // 1. Apple Music / iTunes Search + Lookup（拿精确官方曲目顺序与每首毫秒时长）
-    try {
-      const searchUrl = `https://itunes.apple.com/search?media=music&entity=album&limit=6&country=cn&term=${encodeURIComponent(cleanQuery)}`;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      let collectionIds: number[] = [];
+    for (const q of queryVariants) {
+      // 1. Apple Music / iTunes（港区 + 台区 + 美区兜底）+ Lookup 精确官方曲目顺序与毫秒时长
       try {
-        const resp = await this.fetchImpl(searchUrl, { signal: controller.signal });
-        if (resp.ok) {
-          const json = await resp.json() as { results?: Array<{ collectionId?: number }> };
-          collectionIds = (json.results ?? [])
-            .map(r => r.collectionId)
-            .filter((id): id is number => typeof id === 'number' && id > 0)
-            .slice(0, 4);
-        }
-      } finally {
-        clearTimeout(timer);
-      }
+        const summaries = await this.searchItunesCollectionSummaries(q, 6);
+        const top = summaries.slice(0, 4);
+        if (top.length > 0) {
+          const lookups = await Promise.all(top.map(async sum => {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 8000);
+            try {
+              const resp = await this.fetchImpl(
+                `https://itunes.apple.com/lookup?id=${sum.collectionId}&entity=song&country=${sum.country}`,
+                { signal: ctrl.signal },
+              );
+              if (!resp.ok) return null;
+              const json = await resp.json() as {
+                results?: Array<{
+                  wrapperType?: string;
+                  collectionId?: number;
+                  collectionName?: string;
+                  artistName?: string;
+                  releaseDate?: string;
+                  artworkUrl100?: string;
+                  trackNumber?: number;
+                  discNumber?: number;
+                  trackName?: string;
+                  trackTimeMillis?: number;
+                }>;
+              };
+              const list = json.results ?? [];
+              const col = list.find(r => r.wrapperType === 'collection');
+              const songRows = list
+                .filter(r => r.wrapperType === 'track' && r.trackName)
+                .sort((a, b) => ((a.discNumber ?? 1) - (b.discNumber ?? 1)) || ((a.trackNumber ?? 0) - (b.trackNumber ?? 0)));
+              if (!col || songRows.length === 0) return null;
 
-      if (collectionIds.length > 0) {
-        const lookups = await Promise.all(collectionIds.map(async cid => {
-          const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 8000);
-          try {
-            const resp = await this.fetchImpl(
-              `https://itunes.apple.com/lookup?id=${cid}&entity=song&country=cn`,
-              { signal: ctrl.signal },
-            );
-            if (!resp.ok) return null;
-            const json = await resp.json() as {
-              results?: Array<{
-                wrapperType?: string;
-                collectionId?: number;
-                collectionName?: string;
-                artistName?: string;
-                releaseDate?: string;
-                artworkUrl100?: string;
-                trackNumber?: number;
-                discNumber?: number;
-                trackName?: string;
-                trackTimeMillis?: number;
-              }>;
-            };
-            const list = json.results ?? [];
-            const col = list.find(r => r.wrapperType === 'collection');
-            const songRows = list
-              .filter(r => r.wrapperType === 'track' && r.trackName)
-              .sort((a, b) => ((a.discNumber ?? 1) - (b.discNumber ?? 1)) || ((a.trackNumber ?? 0) - (b.trackNumber ?? 0)));
-            if (!col || songRows.length === 0) return null;
-
-            const tracks: LibraryGovernanceOnlineAlbumTrack[] = songRows.map((s, idx) => ({
-              trackNumber: idx + 1,
-              title: s.trackName!,
-              artist: s.artistName || col.artistName || '',
-              ...(typeof s.trackTimeMillis === 'number' && s.trackTimeMillis > 0 ? { durationMs: s.trackTimeMillis } : {}),
-            }));
-            const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
-              ? tracks.reduce((sum, tr) => sum + (tr.durationMs ?? 0), 0)
-              : undefined;
-            const yearParsed = col.releaseDate ? Number.parseInt(col.releaseDate.slice(0, 4), 10) : NaN;
-            const year = Number.isSafeInteger(yearParsed) && yearParsed >= 1950 && yearParsed <= 2035 ? yearParsed : undefined;
-            const candidate: LibraryGovernanceOnlineAlbumCandidate = {
-              id: `itunes:${cid}`,
-              source: 'itunes',
-              sourceLabel: 'Apple Music / iTunes',
-              albumName: col.collectionName || cleanQuery,
-              artistName: col.artistName || '',
-              ...(year !== undefined ? { year } : {}),
-              ...(col.artworkUrl100 ? { artworkUrl: col.artworkUrl100.replace(/100x100bb/u, '300x300bb') } : {}),
-              trackCount: tracks.length,
-              ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
-              tracks,
-            };
-            return candidate;
-          } catch {
-            return null;
-          } finally {
-            clearTimeout(t);
-          }
-        }));
-        for (const cand of lookups) {
-          if (!cand) continue;
-          const key = `itunes:${cand.id}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            results.push(cand);
-          }
-        }
-      }
-    } catch {
-      // 网络失败时继续尝试网易云
-    }
-
-    // 2. 网易云音乐专辑详情（华语/港台覆盖极全）
-    if (this.netease && this.netease.getAlbum) {
-      try {
-        const searchPage = await this.netease.searchAlbums(cleanQuery, { limit: 5, offset: 0 });
-        const details = await Promise.all(searchPage.items.slice(0, 4).map(async item => {
-          try {
-            const detail = await this.netease!.getAlbum!(item.id, { limit: 100, offset: 0 });
-            if (!detail.tracks.items.length) return null;
-            const tracks: LibraryGovernanceOnlineAlbumTrack[] = detail.tracks.items.map((tr, idx) => ({
-              trackNumber: idx + 1,
-              title: tr.title,
-              artist: tr.artists.join(' / ') || detail.artistName,
-              ...(typeof tr.durationMs === 'number' && tr.durationMs > 0 ? { durationMs: tr.durationMs } : {}),
-            }));
-            const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
-              ? tracks.reduce((sum, tr) => sum + (tr.durationMs ?? 0), 0)
-              : undefined;
-            const cand: LibraryGovernanceOnlineAlbumCandidate = {
-              id: `netease:${detail.id}`,
-              source: 'netease',
-              sourceLabel: '网易云音乐',
-              albumName: detail.name,
-              artistName: detail.artistName,
-              ...(detail.artworkUrl ? { artworkUrl: detail.artworkUrl.replace(/^http:\/\//u, 'https://') } : {}),
-              trackCount: tracks.length,
-              ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
-              tracks,
-            };
-            return cand;
-          } catch {
-            return null;
-          }
-        }));
-        for (const cand of details) {
-          if (!cand) continue;
-          if (!seen.has(cand.id)) {
-            seen.add(cand.id);
-            results.push(cand);
+              const tracks: LibraryGovernanceOnlineAlbumTrack[] = songRows.map((s, idx) => ({
+                trackNumber: idx + 1,
+                title: s.trackName!,
+                artist: s.artistName || col.artistName || '',
+                ...(typeof s.trackTimeMillis === 'number' && s.trackTimeMillis > 0 ? { durationMs: s.trackTimeMillis } : {}),
+              }));
+              const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
+                ? tracks.reduce((sumMs, tr) => sumMs + (tr.durationMs ?? 0), 0)
+                : undefined;
+              const yearParsed = col.releaseDate ? Number.parseInt(col.releaseDate.slice(0, 4), 10) : NaN;
+              const year = Number.isSafeInteger(yearParsed) && yearParsed >= 1950 && yearParsed <= 2035 ? yearParsed : undefined;
+              const thumbUrl = col.artworkUrl100 ? col.artworkUrl100.replace(/100x100bb/u, '300x300bb') : undefined;
+              const artworkUrl = thumbUrl ? await this.fetchPreviewDataUrl(thumbUrl) : undefined;
+              const candidate: LibraryGovernanceOnlineAlbumCandidate = {
+                id: `itunes:${sum.collectionId}`,
+                source: 'itunes',
+                sourceLabel: `Apple Music (${sum.country.toUpperCase()})`,
+                albumName: col.collectionName || q,
+                artistName: col.artistName || '',
+                ...(year !== undefined ? { year } : {}),
+                ...(artworkUrl ? { artworkUrl } : {}),
+                trackCount: tracks.length,
+                ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+                tracks,
+              };
+              return candidate;
+            } catch {
+              return null;
+            } finally {
+              clearTimeout(t);
+            }
+          }));
+          for (const cand of lookups) {
+            if (!cand) continue;
+            if (!seen.has(cand.id)) {
+              seen.add(cand.id);
+              results.push(cand);
+            }
           }
         }
       } catch {
-        // 网易云未登录或失败时静默降级
+        // 网络失败时继续尝试网易云 / Deezer
       }
+
+      // 2. 网易云音乐专辑详情（华语/港台覆盖极全）
+      if (this.netease && this.netease.getAlbum) {
+        try {
+          const searchPage = await this.netease.searchAlbums(q, { limit: 5, offset: 0 });
+          const details = await Promise.all(searchPage.items.slice(0, 4).map(async item => {
+            try {
+              const detail = await this.netease!.getAlbum!(item.id, { limit: 100, offset: 0 });
+              if (!detail.tracks.items.length) return null;
+              const tracks: LibraryGovernanceOnlineAlbumTrack[] = detail.tracks.items.map((tr, idx) => ({
+                trackNumber: idx + 1,
+                title: tr.title,
+                artist: tr.artists.join(' / ') || detail.artistName,
+                ...(typeof tr.durationMs === 'number' && tr.durationMs > 0 ? { durationMs: tr.durationMs } : {}),
+              }));
+              const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
+                ? tracks.reduce((sumMs, tr) => sumMs + (tr.durationMs ?? 0), 0)
+                : undefined;
+              const cand: LibraryGovernanceOnlineAlbumCandidate = {
+                id: `netease:${detail.id}`,
+                source: 'netease',
+                sourceLabel: '网易云音乐',
+                albumName: detail.name,
+                artistName: detail.artistName,
+                ...(detail.artworkUrl ? { artworkUrl: detail.artworkUrl.replace(/^http:\/\//u, 'https://') } : {}),
+                trackCount: tracks.length,
+                ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+                tracks,
+              };
+              return cand;
+            } catch {
+              return null;
+            }
+          }));
+          for (const cand of details) {
+            if (!cand) continue;
+            if (!seen.has(cand.id)) {
+              seen.add(cand.id);
+              results.push(cand);
+            }
+          }
+        } catch {
+          // 网易云未登录或失败时静默降级
+        }
+      }
+
+      // 3. Deezer 公共专辑曲目表兜底（精确提供每首秒级时长）
+      if (results.length < 3) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 7000);
+        try {
+          const resp = await this.fetchImpl(
+            `https://api.deezer.com/search/album?limit=4&q=${encodeURIComponent(q)}`,
+            { signal: ctrl.signal },
+          );
+          if (resp.ok) {
+            const json = await resp.json() as {
+              data?: Array<{ id?: number; title?: string; artist?: { name?: string }; cover_medium?: string }>;
+            };
+            const albumIds = (json.data ?? [])
+              .map(a => a.id)
+              .filter((id): id is number => typeof id === 'number' && id > 0)
+              .slice(0, 3);
+            const dzDetails = await Promise.all(albumIds.map(async aid => {
+              const c2 = new AbortController();
+              const t2 = setTimeout(() => c2.abort(), 7000);
+              try {
+                const r2 = await this.fetchImpl(`https://api.deezer.com/album/${aid}`, { signal: c2.signal });
+                if (!r2.ok) return null;
+                const d = await r2.json() as {
+                  id?: number;
+                  title?: string;
+                  release_date?: string;
+                  cover_medium?: string;
+                  artist?: { name?: string };
+                  tracks?: { data?: Array<{ title?: string; duration?: number; artist?: { name?: string } }> };
+                };
+                const rawTracks = d.tracks?.data ?? [];
+                if (!rawTracks.length) return null;
+                const tracks: LibraryGovernanceOnlineAlbumTrack[] = rawTracks.map((tr, idx) => ({
+                  trackNumber: idx + 1,
+                  title: tr.title || `Track ${idx + 1}`,
+                  artist: tr.artist?.name || d.artist?.name || '',
+                  ...(typeof tr.duration === 'number' && tr.duration > 0 ? { durationMs: tr.duration * 1000 } : {}),
+                }));
+                const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
+                  ? tracks.reduce((sumMs, tr) => sumMs + (tr.durationMs ?? 0), 0)
+                  : undefined;
+                const y = d.release_date ? Number.parseInt(d.release_date.slice(0, 4), 10) : NaN;
+                const year = Number.isSafeInteger(y) && y >= 1950 && y <= 2035 ? y : undefined;
+                const artworkUrl = d.cover_medium ? await this.fetchPreviewDataUrl(d.cover_medium) : undefined;
+                return {
+                  id: `deezer:${aid}`,
+                  source: 'deezer' as const,
+                  sourceLabel: 'Deezer',
+                  albumName: d.title || q,
+                  artistName: d.artist?.name || '',
+                  ...(year !== undefined ? { year } : {}),
+                  ...(artworkUrl ? { artworkUrl } : {}),
+                  trackCount: tracks.length,
+                  ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+                  tracks,
+                } satisfies LibraryGovernanceOnlineAlbumCandidate;
+              } catch {
+                return null;
+              } finally {
+                clearTimeout(t2);
+              }
+            }));
+            for (const cand of dzDetails) {
+              if (!cand || seen.has(cand.id)) continue;
+              seen.add(cand.id);
+              results.push(cand);
+            }
+          }
+        } catch {
+          // ignore Deezer network failure
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (results.length >= 3) break;
     }
 
     return results;
@@ -2235,8 +2524,9 @@ export class LibraryGovernanceService {
       throw new Error(`源整轨文件当前不可访问：${track.relative}`);
     }
 
-    const scan = await detectAudioSilenceValleys(sourcePath, track.audioFormat);
-    const spec = resolveCueSplitOutputSpec(track.audioFormat);
+    const actualFormat = await detectActualAudioFormat(sourcePath, track.audioFormat);
+    const scan = await detectAudioSilenceValleys(sourcePath, actualFormat);
+    const spec = resolveCueSplitOutputSpec(actualFormat);
     const canonicalizeArtist = this.buildCanonicalizer();
     const { tracks, gaplessWarningCount } = snapTracklistToSilenceValleys({
       album: input.album,
@@ -2256,7 +2546,7 @@ export class LibraryGovernanceService {
       trackId: input.trackId,
       sourceRelativePath: track.relative,
       targetDirRelative,
-      sourceFormat: track.audioFormat,
+      sourceFormat: actualFormat,
       outputFormat: spec.outputFormat,
       outputFormatLabel: spec.outputFormatLabel,
       album: input.album.albumName,

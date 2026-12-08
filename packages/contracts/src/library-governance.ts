@@ -165,7 +165,7 @@ export interface LibraryGovernanceBatchReceipt {
 
 export interface LibraryGovernanceCoverCandidate {
   id: string;
-  source: 'itunes' | 'netease';
+  source: 'itunes' | 'netease' | 'deezer';
   sourceLabel: string;
   albumName: string;
   artistName: string;
@@ -230,7 +230,7 @@ export interface LibraryGovernanceOnlineAlbumTrack {
 
 export interface LibraryGovernanceOnlineAlbumCandidate {
   id: string;
-  source: 'itunes' | 'netease';
+  source: 'itunes' | 'netease' | 'deezer';
   sourceLabel: string;
   albumName: string;
   artistName: string;

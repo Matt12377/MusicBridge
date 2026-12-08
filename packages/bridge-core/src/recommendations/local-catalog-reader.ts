@@ -132,7 +132,8 @@ function applyGovernanceOverlay(
     : track.artists;
   const album = overlay?.album ?? track.album;
   const year = overlay?.year ?? track.year;
-  const durationMs = track.durationMs ?? duration?.durationMs;
+  const cachedDurationMs = duration && duration.durationMs > 0 ? duration.durationMs : undefined;
+  const durationMs = track.durationMs ?? cachedDurationMs;
   // 优先使用治理侧库提取的独立版本徽章；若尚未批量提取，实时只读从路径/专辑名提取版本徽章
   let richEdition = overlay?.editionLabel;
   if (!richEdition) {

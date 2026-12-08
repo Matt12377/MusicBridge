@@ -17,6 +17,50 @@ export interface CueSplitAudioOutputSpec {
 }
 
 /**
+ * 探测文件真实的音频容器格式（跳过可能前置的 ID3v2 标签），
+ * 防止如“实际为 FLAC 却误命名成 .wav”的整轨文件因扩展名误判导致切片器失败。
+ * 真实 RIFF/RF64 WAV 始终识别为 WAV，绝不转 FLAC。
+ */
+export async function detectActualAudioFormat(sourcePath: string, fallbackFormat: string): Promise<string> {
+  let handle: fsp.FileHandle | undefined;
+  try {
+    handle = await fsp.open(sourcePath, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size < 12) return fallbackFormat.toUpperCase();
+    let offset = 0;
+    const hdr10 = Buffer.allocUnsafe(10);
+    for (let i = 0; i < 2 && offset + 10 < stat.size; i += 1) {
+      const { bytesRead } = await handle.read(hdr10, 0, 10, offset);
+      if (bytesRead < 10 || hdr10.subarray(0, 3).toString('ascii') !== 'ID3') break;
+      const flags = hdr10[5]!;
+      const bodyLen =
+        ((hdr10[6]! & 0x7f) << 21)
+        | ((hdr10[7]! & 0x7f) << 14)
+        | ((hdr10[8]! & 0x7f) << 7)
+        | (hdr10[9]! & 0x7f);
+      const next = offset + 10 + bodyLen + ((flags & 0x10) !== 0 ? 10 : 0);
+      if (next <= offset || next >= stat.size) break;
+      offset = next;
+    }
+    const magic = Buffer.allocUnsafe(12);
+    const { bytesRead } = await handle.read(magic, 0, 12, offset);
+    if (bytesRead >= 12) {
+      const m4 = magic.subarray(0, 4).toString('ascii');
+      if (m4 === 'fLaC') return 'FLAC';
+      if ((m4 === 'RIFF' || m4 === 'RF64') && magic.subarray(8, 12).toString('ascii') === 'WAVE') return 'WAV';
+      if (m4 === 'MAC ') return 'APE';
+      if (m4 === 'FORM' && (magic.subarray(8, 12).toString('ascii') === 'AIFF' || magic.subarray(8, 12).toString('ascii') === 'AIFC')) return 'AIFF';
+      if (m4 === 'wvpk') return 'WV';
+    }
+  } catch {
+    // ignore read failure and fall back to extension
+  } finally {
+    try { await handle?.close(); } catch { /* ignore */ }
+  }
+  return fallbackFormat.toUpperCase();
+}
+
+/**
  * 严格遵循用户铁律：
  * - WAV 整轨 -> WAV 原格式无损直切（绝不转 FLAC）
  * - FLAC 整轨 -> FLAC 原格式无损分轨
@@ -551,13 +595,23 @@ export async function executeLosslessCueSplit(input: {
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[];
   signal?: AbortSignal | undefined;
 }): Promise<{ outputFormat: 'WAV' | 'FLAC'; createdFiles: string[]; skippedExisting: string[] }> {
-  const spec = resolveCueSplitOutputSpec(input.sourceFormat);
-  if (spec.outputFormat === 'WAV' && (input.sourceFormat.toUpperCase() === 'WAV' || input.sourceFormat.toUpperCase() === 'WAVE')) {
+  const actualFormat = await detectActualAudioFormat(input.sourcePath, input.sourceFormat);
+  const spec = resolveCueSplitOutputSpec(actualFormat);
+  // 若预览阶段已决定输出扩展名（如 .wav 或 .flac），确保最终编码封装与计划文件名扩展名一致
+  const plannedExt = input.tracks[0]?.outputFileName.toLowerCase().endsWith('.flac') ? '.flac' : '.wav';
+  const alignedSpec: CueSplitAudioOutputSpec =
+    plannedExt === '.flac' && actualFormat === 'FLAC'
+      ? spec
+      : plannedExt === '.wav' && spec.outputFormat === 'FLAC'
+        ? { ...spec, outputFormat: 'WAV', outputExtension: '.wav' }
+        : spec;
+
+  if (alignedSpec.outputFormat === 'WAV' && actualFormat === 'WAV') {
     const direct = await splitPcmWavDirectly(input.sourcePath, input.targetDir, input.tracks, input.signal);
     if (direct) {
       return { outputFormat: 'WAV', ...direct };
     }
   }
-  const ffRes = await splitWithBundledCueFfmpeg(input.sourcePath, input.targetDir, spec, input.tracks, input.signal);
-  return { outputFormat: spec.outputFormat, ...ffRes };
+  const ffRes = await splitWithBundledCueFfmpeg(input.sourcePath, input.targetDir, alignedSpec, input.tracks, input.signal);
+  return { outputFormat: alignedSpec.outputFormat, ...ffRes };
 }

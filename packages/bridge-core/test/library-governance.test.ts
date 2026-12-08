@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   LibraryGovernanceService,
   LibraryGovernanceStore,
+  detectActualAudioFormat,
   detectAudioSilenceValleys,
   extractAlbumAndEdition,
   inferMissingTrackMetadata,
@@ -819,4 +820,145 @@ test('v5.6.0 审计回归：假名乱码与中点误伤、多碟盒装艺人、a
   // 一键撤回版本徽章批次
   service.undoBatch(edReceipt.batchId);
   assert.equal(store.getAllOverlays().get('t-sandy-wav')?.editionLabel, undefined, '撤回批次后版本徽章应清空');
+});
+
+test('v5.6.1 回归：超 64KB ID3v2 扫头与哨兵完结、HK/TW 多源搜图与曲目表、已分轨纯整轨剔除与 FLAC-in-WAV 魔数识别', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-v561-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. 构造前置 150KB ID3v2 标签的 WAV（模拟阿宝 WAV）与 FLAC（模拟好妹妹 FLAC）+ 错命名成 .wav 的真实 FLAC（模拟齐秦）
+  const makeId3v2Prefix = (bodySize: number): Buffer => {
+    const hdr = Buffer.alloc(10 + bodySize);
+    hdr.write('ID3', 0, 'ascii');
+    hdr[3] = 3; // ID3v2.3
+    hdr[4] = 0;
+    hdr[5] = 0;
+    hdr[6] = (bodySize >>> 21) & 0x7f;
+    hdr[7] = (bodySize >>> 14) & 0x7f;
+    hdr[8] = (bodySize >>> 7) & 0x7f;
+    hdr[9] = bodySize & 0x7f;
+    return hdr;
+  };
+  const bigId3 = makeId3v2Prefix(150_000);
+  const id3WavPath = path.join(tmp, 'id3-prefixed.wav');
+  fs.writeFileSync(id3WavPath, Buffer.concat([bigId3, makeMinimalWavBuffer(5, 44100, 2, 16)]));
+  const parsedId3Wav = await parseAudioHeaderDuration(id3WavPath);
+  assert.ok(parsedId3Wav && Math.abs(parsedId3Wav.durationMs - 5000) <= 50, `超 64KB ID3v2 前置 WAV 应精准解析时长: ${JSON.stringify(parsedId3Wav)}`);
+
+  const id3FlacPath = path.join(tmp, 'id3-prefixed.flac');
+  fs.writeFileSync(id3FlacPath, Buffer.concat([bigId3, makeMinimalFlacHeaderBuffer(44100, 2, 16, 180)]));
+  const parsedId3Flac = await parseAudioHeaderDuration(id3FlacPath);
+  assert.equal(parsedId3Flac?.durationMs, 180_000, '超 64KB ID3v2 前置 FLAC 应精准解析时长');
+
+  const fakeWavActuallyFlac = path.join(tmp, 'misnamed.wav');
+  fs.writeFileSync(fakeWavActuallyFlac, makeMinimalFlacHeaderBuffer(44100, 2, 16, 300));
+  assert.equal(await detectActualAudioFormat(fakeWavActuallyFlac, 'WAV'), 'FLAC', '真实内容为 fLaC 的 .wav 应识别为 FLAC');
+  const parsedMisnamed = await parseAudioHeaderDuration(fakeWavActuallyFlac);
+  assert.equal(parsedMisnamed?.durationMs, 300_000, '错写扩展名的 FLAC-in-WAV 亦应按魔数正确解析时长');
+
+  // 2. 损坏文件头（totalSamples=0）写入哨兵 -1，扫描完后 durationMissingCount 归 0 且不污染 local-catalog-reader
+  const musicRoot = path.join(tmp, '华语');
+  fs.mkdirSync(path.join(musicRoot, '陈奕迅/Live'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '邓紫棋/已分轨整轨'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '许巍/大单曲'), { recursive: true });
+
+  const corruptFlac = path.join(musicRoot, '陈奕迅/Live/01 broken.flac');
+  fs.writeFileSync(corruptFlac, makeMinimalFlacHeaderBuffer(44100, 2, 16, 0));
+  fs.writeFileSync(path.join(musicRoot, '邓紫棋/已分轨整轨/disc.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(musicRoot, '邓紫棋/已分轨整轨/01 泡沫.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(musicRoot, '邓紫棋/已分轨整轨/02 喜欢你.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(musicRoot, '许巍/大单曲/01 - 一天.flac'), makeMinimalFlacHeaderBuffer(44100, 2, 16, 900)); // 15min numbered single
+
+  const colPath = path.join(tmp, 'collection.v1.sqlite');
+  const govPath = path.join(tmp, 'library-governance.v1.sqlite');
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources (id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r1', 'sr1', JSON.stringify({ label: '华语' }));
+
+  const add = (id: string, aid: string, rel: string, fields: Record<string, unknown>) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(aid, 'r1', 'sr1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, aid, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({ fields }));
+  };
+  add('t-corrupt', 'a-corrupt', '陈奕迅/Live/01 broken.flac', { title: 'Broken', artists: ['陈奕迅'], album: 'Live', year: '2008' });
+  add('t-split-disc', 'a-split-disc', '邓紫棋/已分轨整轨/disc.wav', { title: 'Disc', artists: ['邓紫棋'], album: 'Xposed', year: '2012' });
+  colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('s1', 1, 'a-split-disc', '{}');
+  colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('s1', 2, 'a-split-disc', '{}');
+  add('t-xuwei', 'a-xuwei', '许巍/大单曲/01 - 一天.flac', { title: '一天', artists: ['许巍'], album: '一时', year: '2011' });
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+
+  // 3. 模拟多区 Apple Music (HK) 检索与缩略图 data: URL 化（绝不走已失效的 country=cn）
+  const seenFetchUrls: string[] = [];
+  const fakePng = makeMinimalPngBuffer(300, 300);
+  const fakeFetch: typeof fetch = (async (urlInput: string | URL | Request) => {
+    const u = String(urlInput);
+    seenFetchUrls.push(u);
+    assert.ok(!u.includes('country=cn'), `不得再请求失效的 country=cn 接口: ${u}`);
+    if (u.includes('itunes.apple.com/search') && u.includes('country=hk')) {
+      return new Response(JSON.stringify({
+        results: [{
+          collectionId: 74947622,
+          collectionName: '鐵幕誘惑',
+          artistName: '郭富城',
+          artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
+        }],
+      }), { status: 200 });
+    }
+    if (u.includes('itunes.apple.com/lookup') && u.includes('country=hk')) {
+      return new Response(JSON.stringify({
+        results: [
+          { wrapperType: 'collection', collectionId: 74947622, collectionName: '鐵幕誘惑', artistName: '郭富城', releaseDate: '1994-01-01T00:00:00Z', artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg' },
+          { wrapperType: 'track', trackNumber: 1, discNumber: 1, trackName: '鐵幕誘惑', artistName: '郭富城', trackTimeMillis: 245000 },
+          { wrapperType: 'track', trackNumber: 2, discNumber: 1, trackName: '痛哭', artistName: '郭富城', trackTimeMillis: 260000 },
+        ],
+      }), { status: 200 });
+    }
+    if (u.includes('mzstatic.com')) {
+      return new Response(new Uint8Array(fakePng), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [], data: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const service = new LibraryGovernanceService({ collectionDbPath: colPath, store, fetchImpl: fakeFetch });
+  const h1 = service.getHealthReport(true);
+  assert.equal(h1.standaloneWholeDiscCount, 0, '磁盘已有分轨的整轨目录不应滞留纯整轨桶');
+  assert.equal(h1.wholeDiscWithSplitsTotal, 1, '磁盘已有分轨的整轨应自动归入已有分轨整轨母带桶');
+  assert.equal(h1.uncuedWholeDiscCount, 0, '带 01 曲号前缀的 15 分钟大体积单曲不应误入无 CUE 整轨');
+
+  // 扫头跑完后损坏文件头应写哨兵 -1，durationMissingCount 归 0
+  service.startDurationScan();
+  await new Promise(r => setTimeout(r, 150));
+  const h2 = service.getHealthReport(true);
+  assert.equal(h2.durationMissingCount, 0, '扫完后损坏文件头已打哨兵，durationMissingCount 必须归 0 不再提示继续扫描');
+  const reader = createReadOnlyLocalCatalogReader(colPath, { governanceStore: store });
+  const brokenTrack = reader.listAllPlayableTracks!().find(tr => tr.trackId === 't-corrupt');
+  assert.equal(brokenTrack?.durationMs, undefined, '哨兵值 -1 绝不得泄漏到可播曲目的 durationMs');
+
+  // 清洗带年份/括号/WAV 噪音的查询并命中 HK Apple Music + 缩略图转 data: URL
+  const covers = await service.searchAlbumCovers({
+    query: '郭富城 1994-铁幕诱惑[华纳香港版][WAV]',
+    artist: '郭富城',
+    album: '1994-铁幕诱惑[华纳香港版][WAV]',
+  });
+  assert.ok(covers.length >= 1, '应命中 Apple Music HK 封面');
+  assert.ok(covers[0]!.previewUrl.startsWith('data:image/png;base64,'), '封面预览缩略图应内联为 CSP 安全的 data: URL');
+
+  const albums = await service.searchOnlineAlbums({ query: '郭富城 1994-铁幕诱惑[华纳香港版][WAV]' });
+  assert.equal(albums.length, 1);
+  assert.equal(albums[0]!.trackCount, 2);
+  assert.ok(albums[0]!.artworkUrl?.startsWith('data:image/png;base64,'));
+  assert.ok(seenFetchUrls.some(u => u.includes('country=hk') && decodeURIComponent(u).includes('郭富城 铁幕诱惑')));
 });

@@ -212,6 +212,9 @@ const formatEntries = computed(() => {
 })
 
 const durationPct = computed(() => {
+  if (props.durationJob?.state !== 'running' && props.health && props.health.durationMissingCount === 0) {
+    return 100
+  }
   const total = props.durationJob?.totalTracks ?? props.health?.effectivePlayableTracks ?? 0
   const cached = props.durationJob?.cachedCount ?? props.health?.durationResolvedCount ?? 0
   if (total <= 0) return 0
@@ -662,7 +665,12 @@ onMounted(() => {
           >
             暂停扫描（本次已解析 {{ durationJob.resolvedInRun.toLocaleString() }}）
           </button>
-          <span v-else class="gov-done-tag">全库时长已就绪</span>
+          <span v-else class="gov-done-tag">
+            全库时长已扫描完成
+            <template v-if="health.effectivePlayableTracks > health.durationResolvedCount">
+              （{{ (health.effectivePlayableTracks - health.durationResolvedCount).toLocaleString() }} 首文件头异常已跳过）
+            </template>
+          </span>
         </div>
       </article>
 
@@ -782,7 +790,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- 纯整轨批量分轨进度条 -->
+      <!-- 纯整轨批量分轨进度条与就地完成/报错提示 -->
       <div v-if="activeBucket === 'standalone-whole-disc' && cueSplitJob && cueSplitJob.state === 'running'" class="gov-split-progress-box">
         <div class="gov-split-progress-head">
           <strong>正在无损分轨：{{ cueSplitJob.currentDiscLabel || '准备中…' }}</strong>
@@ -790,6 +798,16 @@ onMounted(() => {
         </div>
         <div class="gov-progress-track">
           <div class="gov-progress-fill" :style="{ width: `${cueSplitBatchPct}%` }"></div>
+        </div>
+      </div>
+      <div v-else-if="activeBucket === 'standalone-whole-disc' && cueSplitJob && (cueSplitJob.state === 'completed' || cueSplitJob.state === 'stopped') && cueSplitJob.totalDiscs > 0" class="gov-split-progress-box">
+        <div class="gov-split-progress-head">
+          <strong>
+            {{ cueSplitJob.state === 'completed' ? '批量无损分轨已结束' : '批量无损分轨已暂停' }}：
+            成功 {{ cueSplitJob.succeededDiscs }} 张（生成 {{ cueSplitJob.createdTracksTotal }} 首）
+            <template v-if="cueSplitJob.failedDiscs > 0"> · 失败 {{ cueSplitJob.failedDiscs }} 张</template>
+          </strong>
+          <span v-if="cueSplitJob.error">{{ cueSplitJob.error }}</span>
         </div>
       </div>
 
