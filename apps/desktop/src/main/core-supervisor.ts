@@ -173,6 +173,8 @@ const PREPARED_FILE_REQUEST_TIMEOUT_MS = 35 * 60_000
 const LIBRARY_REQUEST_TIMEOUT_MS = 10_000
 const AUTH_REQUEST_TIMEOUT_MS = 20_000
 const PLAYBACK_REQUEST_TIMEOUT_MS = 60_000
+const GOVERNANCE_NETWORK_TIMEOUT_MS = 45_000
+const GOVERNANCE_HEAVY_TIMEOUT_MS = 10 * 60_000
 const RESTORE_ACTIVATION_TIMEOUT_MS = 30 * 60_000
 
 export class CoreSupervisor {
@@ -1079,6 +1081,10 @@ export class CoreSupervisor {
       ? PREPARED_FILE_REQUEST_TIMEOUT_MS
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         ? PLAYBACK_REQUEST_TIMEOUT_MS
+      : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth'].includes(command)
+        ? GOVERNANCE_HEAVY_TIMEOUT_MS
+      : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
+        ? GOVERNANCE_NETWORK_TIMEOUT_MS
       : command.startsWith('auth.') || command.startsWith('account.')
         ? AUTH_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||

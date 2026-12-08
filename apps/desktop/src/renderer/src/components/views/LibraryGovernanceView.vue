@@ -1132,6 +1132,7 @@ onMounted(() => {
             {{ coverSearching ? '搜索中…' : '搜索封面' }}
           </button>
         </form>
+        <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <label class="gov-overwrite-toggle">
           <input
@@ -1191,6 +1192,7 @@ onMounted(() => {
           <span>共切分：<strong>{{ cueSplitPreview.totalTracks }} 首单曲</strong></span>
           <span v-if="cueSplitPreview.alreadyExistingCount > 0">目录已存在（跳过不覆盖）：<strong>{{ cueSplitPreview.alreadyExistingCount }} 首</strong></span>
         </div>
+        <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <label class="gov-overwrite-toggle">
           <input
@@ -1242,6 +1244,7 @@ onMounted(() => {
           </div>
           <button type="button" class="gov-btn-ghost" :disabled="virtualCueApplying" @click="emit('close-virtual-cue')">关闭</button>
         </header>
+        <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <!-- 步骤 1：选择官方专辑曲目表 -->
         <template v-if="!virtualCuePlan">
@@ -1380,6 +1383,7 @@ onMounted(() => {
           </div>
           <button type="button" class="gov-btn-ghost" :disabled="folderAlignApplying" @click="emit('close-folder-align')">关闭</button>
         </header>
+        <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <template v-if="!folderAlignPreview">
           <form class="gov-cover-search-bar" @submit.prevent="emit('search-online-albums', folderAlignSearchQuery)">

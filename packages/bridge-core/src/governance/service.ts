@@ -1621,7 +1621,7 @@ export class LibraryGovernanceService {
 
   private async fetchPreviewDataUrl(url: string): Promise<string> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 3000);
     try {
       const resp = await this.fetchImpl(url, { signal: controller.signal });
       if (!resp.ok) return url;
@@ -1716,8 +1716,17 @@ export class LibraryGovernanceService {
     const seenUrls = new Set<string>();
 
     for (const q of queryVariants) {
-      // 1. Apple Music / iTunes（港区 + 台区 + 美区兜底，1000×1000 官方高清方图）
-      const itunesItems = await this.searchItunesCollectionSummaries(q, 8);
+      // 1 & 2. 并行检索 Apple Music（港/台/美区）与网易云（若已配置且 4 秒内返回），避免慢源阻塞快源
+      const [itunesItems, neteaseAlbums] = await Promise.all([
+        this.searchItunesCollectionSummaries(q, 8),
+        this.netease
+          ? Promise.race([
+              this.netease.searchAlbums(q, { limit: 8, offset: 0 }).then(p => p.items).catch(() => []),
+              new Promise<readonly AlbumSummary[]>(resolve => setTimeout(() => resolve([]), 4000)),
+            ])
+          : Promise.resolve<readonly AlbumSummary[]>([]),
+      ]);
+
       for (const item of itunesItems) {
         if (!item.artworkUrl100) continue;
         const highRes = item.artworkUrl100.replace(/100x100bb/u, '1000x1000bb');
@@ -1737,28 +1746,20 @@ export class LibraryGovernanceService {
         });
       }
 
-      // 2. 网易云音乐专辑检索（若已配置）
-      if (this.netease) {
-        try {
-          const page = await this.netease.searchAlbums(q, { limit: 8, offset: 0 });
-          for (const album of page.items) {
-            if (!album.artworkUrl) continue;
-            const highRes = album.artworkUrl.replace(/^http:\/\//u, 'https://');
-            if (seenUrls.has(highRes)) continue;
-            seenUrls.add(highRes);
-            rawCandidates.push({
-              id: `netease:${album.id}`,
-              source: 'netease',
-              sourceLabel: '网易云音乐',
-              albumName: album.name,
-              artistName: album.artistName,
-              imageUrl: highRes,
-              previewUrl: highRes.includes('?') ? highRes : `${highRes}?param=300y300`,
-            });
-          }
-        } catch {
-          // 网易云未登录或失败时静默降级
-        }
+      for (const album of neteaseAlbums) {
+        if (!album.artworkUrl) continue;
+        const highRes = album.artworkUrl.replace(/^http:\/\//u, 'https://');
+        if (seenUrls.has(highRes)) continue;
+        seenUrls.add(highRes);
+        rawCandidates.push({
+          id: `netease:${album.id}`,
+          source: 'netease',
+          sourceLabel: '网易云音乐',
+          albumName: album.name,
+          artistName: album.artistName,
+          imageUrl: highRes,
+          previewUrl: highRes.includes('?') ? highRes : `${highRes}?param=300y300`,
+        });
       }
 
       // 3. Deezer 公共专辑库兜底（免密钥、1000×1000 官方封面，补全独立/内地/欧美发行）
@@ -2306,8 +2307,8 @@ export class LibraryGovernanceService {
     for (const q of queryVariants) {
       // 1. Apple Music / iTunes（港区 + 台区 + 美区兜底）+ Lookup 精确官方曲目顺序与毫秒时长
       try {
-        const summaries = await this.searchItunesCollectionSummaries(q, 6);
-        const top = summaries.slice(0, 4);
+        const summaries = await this.searchItunesCollectionSummaries(q, 8);
+        const top = summaries.slice(0, 6);
         if (top.length > 0) {
           const lookups = await Promise.all(top.map(async sum => {
             const ctrl = new AbortController();
