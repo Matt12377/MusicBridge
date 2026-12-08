@@ -16,6 +16,7 @@ import { openMobileDsdSource, closeMobileDsdSource } from './dsd-converter.js';
 import { MobileDsdError, type MobilePreparedCache, type MobileDsdSourceAccess } from './prepared-cache-types.js';
 import { MobileServiceError, type MobileOwnerPrivateFailure } from './types.js';
 import { createMobileLocalAlbumProjection, type MobileLocalAlbums } from './local-album-projection.js';
+import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { mobileLocalContentDigest } from './local-album-identity.js';
 import { allocateOwnedSourceBytes } from './owned-source-bytes.js';
 
@@ -85,6 +86,7 @@ export function createMobileOwnerSourceService(options: {
   collection: CollectionRepository; tickets: ReturnType<typeof createLocalSourceTickets>;
   datasetId: string; ownerEpoch: string; assertCurrent(): void; preparedCache?: MobilePreparedCache;
   localAlbums?: MobileLocalAlbums;
+  governanceProjector?: GovernanceOverlayProjector;
   /** 同Owner内的调度提示；不能进入RPC或替代任何原授权。 */
   beginActivity?: () => () => void;
 }) {
@@ -243,7 +245,13 @@ export function createMobileOwnerSourceService(options: {
         || captured.facts.track.id !== detail.track.id || captured.facts.asset.id !== detail.asset.id
         || captured.facts.asset.fileRevision !== detail.asset.fileRevision || captured.facts.track.selectionRevision !== detail.track.selectionRevision) return fail(409, 'SOURCE_CHANGED');
       record.fence = new LocalSourceFence(captured.buffer); record.releaseHold = record.fence.retain();
-      const technical = audio(captured.fileParameters);
+      const effectiveFileParameters = captured.fileParameters && captured.fileParameters.durationMs === null && options.governanceProjector
+        ? (() => {
+          const cachedDur = options.governanceProjector.getCachedDurationMs(detail.asset.id);
+          return cachedDur !== undefined ? { ...captured.fileParameters, durationMs: cachedDur } : captured.fileParameters;
+        })()
+        : captured.fileParameters;
+      const technical = audio(effectiveFileParameters);
       current(record, true);
       if (isMobileDsdSourceAudio(technical.source)) {
         // 旧无采纳请求在任何缓存/converter 调用前明确拒绝，不产生新 mode 的 202。

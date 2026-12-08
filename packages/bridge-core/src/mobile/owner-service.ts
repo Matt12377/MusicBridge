@@ -11,6 +11,7 @@ import { createMobileSealedStateStore } from './sealed-state-store.js';
 import { createMobilePlaybackHistoryOwnerStore } from './playback-history-owner-store.js';
 import { catalogTraceStep, catalogTraceAsync, catalogTraceEvent } from './catalog-private-trace.js';
 import { createMobileLocalAlbumProjection, type MobileLocalAlbums } from './local-album-projection.js';
+import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { MobileAuthPersistenceError, MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCatalogRequest, type MobileOwnerCatalogSnapshot, type MobileOwnerPrivateRequest, type MobileOwnerPrivateResult } from './types.js';
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -26,6 +27,7 @@ interface MobileOwnerServiceOptions {
   isPlaybackBusy?: () => boolean;
   /** 同Owner前台调度：先确认扫描真正quiet；不取代目录或来源的任一校验。 */
   withCatalogRead?: <T>(action: () => Promise<T>, deadlineAtMs?: number) => Promise<T>;
+  governanceProjector?: GovernanceOverlayProjector;
 }
 export interface MobileOwnerLegacyService {
   dispatch(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult;

@@ -99,6 +99,7 @@ import { reconcileOutputRunRecovery } from '../recording/output-run-recovery.js'
 import { failureForError } from '../shared/ipc-failure.js';
 import { dispatchDatasetCommand, dispatchInternalDatasetCommand, dispatchLocalAlbumRead } from './dataset-dispatch.js';
 import type { DatasetServices } from './dataset-services.js';
+import { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { DatasetWorkbenchWireError, isDatasetWorkbenchOwnerRequest, isDatasetWorkbenchOwnerResult, isDatasetWorkbenchRequest, isDatasetWorkbenchResult, datasetWorkbenchJson, datasetWorkbenchSha,
     datasetNameOriginalStartSha256, DATASET_NAME_PROVIDER_CONTENT_BYTES, DatasetNameProviderBridgeError, type DatasetWorkbenchRequest, type DatasetWorkbenchResult, type DatasetWorkbenchExecutionContext, type DatasetWorkbenchOwnerRequest, type DatasetWorkbenchOwnerResult, type DatasetProjectionPort, type DatasetProjectionTicket, type OwnedDatasetDomain, type DatasetWorkbenchNativeConfiguration } from './dataset-owner-protocol.js';
 
@@ -119,6 +120,8 @@ export interface DatasetDomainOptions {
   localSourceEpoch?: string;
   /** 仅本机可重建派生索引；生产工厂按实际DatasetIdentity隔离。 */
   artistSearchDirectory?: string | null;
+  /** 非破坏性曲库治理侧库只读路径，供桌面曲库/搜索/手机端统一投影使用。 */
+  governanceDbPath?: string | null;
   collectionRepository: CollectionRepository;
   backupWorkflowStore: BackupWorkflowStore;
   collectionDatasetIdentity?: DatasetIdentity;
@@ -389,8 +392,10 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     checkRecovered();
     await artistBackfill.recoverAfterScan(recovered, checkRecovered);
   }
+  const governanceProjector = options.governanceDbPath ? new GovernanceOverlayProjector(options.governanceDbPath) : undefined;
   const mobileOwner = createMobileOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     localAlbums: albumRuntime.localAlbums, isPlaybackBusy: albumRuntime.isPlaybackBusy, dsdToPcmAvailable:()=>mobilePreparedCache?.qualified === true,
+    ...(governanceProjector ? { governanceProjector } : {}),
     withCatalogRead: async (action, deadlineAtMs) => {
       const checkDeadline = () => {
         if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
@@ -437,6 +442,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '内容 Owner 尚未 commitBoot。'); } });
   const mobileSources = createMobileOwnerSourceService({ collection, tickets: localTickets, datasetId: identity.datasetId,
     localAlbums: albumRuntime.localAlbums, beginActivity: albumRuntime.beginMobilePlaybackActivity, ...(mobilePreparedCache ? { preparedCache: mobilePreparedCache } : {}),
+    ...(governanceProjector ? { governanceProjector } : {}),
     ownerEpoch: options.localSourceEpoch ?? randomUUID(), assertCurrent: () => {
       assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '移动源 Owner 尚未 commitBoot。');
     } });
@@ -1418,6 +1424,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     readLyricsGrantOriginal,
     closeWorkbench,
     datasetId: identity.datasetId, collection, localScan, localRelocation, localRelocationPlans, localArtwork, localAlbums: albumRuntime.localAlbums, localArtists, localOrganizer, localLegacyLinks, localSourceWrites, commandOutbox, sources, sourceCandidates, mediaPlanning, masterVersions, preparation, preparationZips, prepared, execution, backups, archive,
+    ...(governanceProjector ? { governanceProjector } : {}),
     ...(recordingDeviceSelection ? { recordingDeviceSelection } : {}), recordingPlans, recordingOutput, recordingAttempts, recordingRecords, recordingPrints, recordingReplica, physicalLinks, masterDrafts, assertOpen,
     dispatch(request) {
       const artistInteraction = artistInteractiveCommands.has(request.command);
@@ -1654,6 +1661,7 @@ export async function prepareOwnedDatasetDomain(options: OwnedDatasetDomainOptio
       ...(options.localWorkbenchNative ? { localWorkbenchNative: options.localWorkbenchNative } : {}),
       localSourceEpoch: options.epoch, collectionRepository: dataset.repository, backupWorkflowStore: dataset.store,
       artistSearchDirectory: path.join(options.dataDirectory,'artist-search',dataset.datasetId),
+      governanceDbPath: path.join(options.dataDirectory, 'library-governance.v1.sqlite'),
       ...(options.sourceWritesMainActor ? { sourceWritesMainActor: options.sourceWritesMainActor } : {}),
       collectionDatasetIdentity: { datasetId: dataset.datasetId, assertCurrent: dataset.assertIdentity },
       backupPrivateRoot: dataset.privateRoot, ...(dataset.contentBinding ? { backupContentBinding: dataset.contentBinding } : {}),

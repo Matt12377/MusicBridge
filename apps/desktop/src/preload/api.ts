@@ -106,6 +106,23 @@ export interface LibraryGovernancePublicApi {
   applyVirtualCueSplit: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyVirtualCueSplit']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyVirtualCueSplit']>
   previewFolderAlign: (request: LibraryGovernanceCommandPayloads['libraryGovernance.previewFolderAlign']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.previewFolderAlign']>
   applyFolderAlign: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyFolderAlign']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyFolderAlign']>
+  listLocalCoverCandidates: (request: LibraryGovernanceCommandPayloads['libraryGovernance.listLocalCoverCandidates']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listLocalCoverCandidates']>
+  applyLocalAlbumCover: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyLocalAlbumCover']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyLocalAlbumCover']>
+  startArtworkBatch: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startArtworkBatch']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startArtworkBatch']>
+  stopArtworkBatch: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopArtworkBatch']>
+  getArtworkBatchStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getArtworkBatchStatus']>
+  updateTrackMetadata: (request: LibraryGovernanceCommandPayloads['libraryGovernance.updateTrackMetadata']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.updateTrackMetadata']>
+  revealInFinder: (request: LibraryGovernanceCommandPayloads['libraryGovernance.resolvePath']) => Promise<{ revealed: boolean; fullPath: string }>
+  buildSilenceOnlyVirtualCue: (request: LibraryGovernanceCommandPayloads['libraryGovernance.buildSilenceOnlyVirtualCue']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.buildSilenceOnlyVirtualCue']>
+  listMultiEditionGroups: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.listMultiEditionGroups']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listMultiEditionGroups']>
+  setPrimaryEdition: (request: LibraryGovernanceCommandPayloads['libraryGovernance.setPrimaryEdition']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.setPrimaryEdition']>
+  searchTrackLyrics: (request: LibraryGovernanceCommandPayloads['libraryGovernance.searchTrackLyrics']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.searchTrackLyrics']>
+  applyTrackLyrics: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyTrackLyrics']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyTrackLyrics']>
+  startLyricsBatch: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startLyricsBatch']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startLyricsBatch']>
+  stopLyricsBatch: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopLyricsBatch']>
+  getLyricsBatchStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getLyricsBatchStatus']>
+  exportSnapshot: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.exportSnapshot']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.exportSnapshot']>
+  importSnapshot: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.importSnapshot']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.importSnapshot']>
 }
 
 export interface MousaDaily35PublicApi {

@@ -5,7 +5,7 @@ import { readRoonDatasetPage, RoonPageCursorHistory } from '../../composables/ro
 export type SourcePickerApi = Pick<PhysicalLinksPublicApi, 'searchPhysicalRoonAlbums' | 'getCollectionMatrix' | 'getDigitalAlbum' | 'getDigitalRuntime'> & {
   getRoonAlbumTracks(reference: string, page: { offset: number; limit: number }): Promise<RoonLibraryPage>
 }
-export type SourceTab = 'roon' | 'relations'
+export type SourceTab = 'roon' | 'relations' | 'masters'
 export interface SourceSelection { item: RoonLibraryItem; albumReference: string; digitalId?: string; stale: boolean }
 export interface SourcePickerState {
   tab: SourceTab
@@ -41,10 +41,17 @@ export function relationSummary(detail: DigitalAlbumDetail) {
   }
   return result
 }
-export function sourceTabForKey(current: SourceTab, key: string): SourceTab | undefined {
-  if (key === 'Home') return 'roon'
-  if (key === 'End') return 'relations'
-  if (key === 'ArrowLeft' || key === 'ArrowRight') return current === 'roon' ? 'relations' : 'roon'
+export function sourceTabForKey(
+  current: SourceTab,
+  key: string,
+  order: readonly SourceTab[] = ['roon', 'relations'],
+): SourceTab | undefined {
+  if (!order.length) return undefined
+  if (key === 'Home') return order[0]
+  if (key === 'End') return order[order.length - 1]
+  const idx = order.indexOf(current)
+  if (key === 'ArrowRight') return order[(idx + 1 + order.length) % order.length]
+  if (key === 'ArrowLeft') return order[(idx - 1 + order.length) % order.length]
   return undefined
 }
 export function sourceRoonAvailability(event: TypedIpcEvent): boolean | undefined {

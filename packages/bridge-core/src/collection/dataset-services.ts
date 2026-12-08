@@ -27,6 +27,7 @@ import type { RecordingRecordCoordinator } from '../recording/record-coordinator
 import type { RecordingPrintCoordinator } from '../recording/print-coordinator.js';
 import type { RecordingReplicaCoordinator } from '../recording/replica-coordinator.js';
 import type { MasterDraftsCoordinator, ProjectedMasterDraftsCoordinator } from '../recording/drafts-coordinator.js';
+import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 
 /** 组合与派发共用领域类型；派发层不反向依赖组合工厂。 */
 export interface DatasetServices {
@@ -36,6 +37,7 @@ export interface DatasetServices {
   localArtwork: LocalArtworkService;
   localAlbums?: LocalAlbumOwnerService;
   localArtists?: import('./local-artist-search.js').LocalArtistSearchService;
+  governanceProjector?: GovernanceOverlayProjector;
   localOrganizer: LocalOrganizerService;
   localLegacyLinks: LocalLegacyLinksService;
   localSourceWrites: LocalSourceWritesService;

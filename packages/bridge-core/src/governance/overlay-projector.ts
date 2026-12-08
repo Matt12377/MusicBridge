@@ -1,0 +1,492 @@
+import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  isLocalCatalogText,
+  type LocalAlbumPage,
+  type LocalAlbumSummary,
+  type LocalAlbumTrackPage,
+  type LocalAlbumVersionedPage,
+  type LocalArtistAlbumsPage,
+  type LocalArtistPage,
+  type LocalArtistSearchResult,
+  type LocalArtistSummary,
+  type LocalArtistTracksPage,
+  type LocalLibraryQueryPage,
+  type LocalLibraryTrackDetail,
+  type LocalLibraryTrackSummary,
+  type LocalMetadata,
+} from '@music-bridge/contracts';
+import {
+  LibraryGovernanceStore,
+  normalizeArtistAliasKey,
+  type DurationCacheRecord,
+  type TrackGovernanceOverlayRecord,
+} from './store.js';
+
+function cleanCatalogText(raw: string | undefined | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim();
+  if (!cleaned) return undefined;
+  const bounded = cleaned.length > 512 ? cleaned.slice(0, 512).trim() : cleaned;
+  return isLocalCatalogText(bounded) ? bounded : undefined;
+}
+
+function dedupeCatalogTexts(items: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const clean = cleanCatalogText(raw);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+interface CachedGovernanceTables {
+  overlays: Map<string, TrackGovernanceOverlayRecord>;
+  durations: Map<string, DurationCacheRecord>;
+  aliasToCanonical: Map<string, string>;
+  canonicalToAliases: Map<string, string[]>;
+  pinnedPrimaryDirs: Set<string>;
+}
+
+/**
+ * 全链路非破坏性治理投影器：
+ * 在不改动 collection.v1.sqlite 原表结构与账本校验的前提下，将独立治理侧库
+ * （乱码修复、艺人合并、WAV 推断标签、多版本发烧徽章、64KB 时长、整轨母带标记）
+ * 统一实时投影至：
+ * - 桌面「全部本地曲库」专辑墙 & 专辑曲目详情
+ * - 桌面本地艺人列表 & 综合搜索（支持别名双向展开）
+ * - iPhone 手机端本地曲库（含 64KB 真实时长解锁 WAV 播放与版本徽章）
+ */
+export class GovernanceOverlayProjector {
+  private cached: CachedGovernanceTables | null = null;
+  private readonly store: LibraryGovernanceStore | null;
+  private readonly readOnlyDbPath: string | null;
+  private lastMtimeKey = '';
+  private lastStatCheckAt = 0;
+
+  constructor(storeOrDbPath: LibraryGovernanceStore | string) {
+    if (typeof storeOrDbPath === 'string') {
+      this.store = null;
+      this.readOnlyDbPath = storeOrDbPath;
+    } else {
+      this.store = storeOrDbPath;
+      this.readOnlyDbPath = null;
+    }
+  }
+
+  invalidate(): void {
+    this.cached = null;
+    this.lastMtimeKey = '';
+  }
+
+  private getTables(): CachedGovernanceTables {
+    if (this.store) {
+      if (this.cached) return this.cached;
+      const overlays = this.store.getAllOverlays();
+      const durations = this.store.getAllDurations();
+      const aliasToCanonical = new Map<string, string>();
+      const canonicalToAliases = new Map<string, string[]>();
+      for (const rule of this.store.listArtistAliases()) {
+        aliasToCanonical.set(rule.aliasKey, rule.canonicalName);
+        const canonKey = normalizeArtistAliasKey(rule.canonicalName);
+        if (canonKey) {
+          let list = canonicalToAliases.get(canonKey);
+          if (!list) {
+            list = [];
+            canonicalToAliases.set(canonKey, list);
+          }
+          if (!list.includes(rule.aliasDisplay)) list.push(rule.aliasDisplay);
+        }
+      }
+      const pinnedPrimaryDirs = this.store.getPinnedPrimaryDirKeys();
+      this.cached = { overlays, durations, aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs };
+      return this.cached;
+    }
+
+    // 跨线程只读模式（供 Dataset Owner Worker / iPhone 手机端投影只读跟随 WAL 变更，绝不加写锁）
+    const dbPath = this.readOnlyDbPath!;
+    const now = Date.now();
+    if (this.cached && now - this.lastStatCheckAt < 1500) {
+      return this.cached;
+    }
+    this.lastStatCheckAt = now;
+    let mtimeKey = '';
+    try {
+      const st = fs.statSync(dbPath);
+      let walMtime = 0;
+      try { walMtime = fs.statSync(`${dbPath}-wal`).mtimeMs; } catch { /* no wal */ }
+      mtimeKey = `${st.size}:${st.mtimeMs}:${walMtime}`;
+    } catch {
+      const empty: CachedGovernanceTables = {
+        overlays: new Map(),
+        durations: new Map(),
+        aliasToCanonical: new Map(),
+        canonicalToAliases: new Map(),
+        pinnedPrimaryDirs: new Set(),
+      };
+      this.cached = empty;
+      this.lastMtimeKey = '';
+      return empty;
+    }
+    if (this.cached && mtimeKey === this.lastMtimeKey) {
+      return this.cached;
+    }
+    const overlays = new Map<string, TrackGovernanceOverlayRecord>();
+    const durations = new Map<string, DurationCacheRecord>();
+    const aliasToCanonical = new Map<string, string>();
+    const canonicalToAliases = new Map<string, string[]>();
+    const pinnedPrimaryDirs = new Set<string>();
+    try {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 1500;');
+        const ovCols = (db.prepare('PRAGMA table_info(track_governance_overlay)').all() as Array<{ name: string }>).map(c => c.name);
+        const hasEdCol = ovCols.includes('edition_label');
+        for (const r of db.prepare('SELECT * FROM track_governance_overlay').all() as Array<Record<string, unknown>>) {
+          overlays.set(String(r.track_id), {
+            trackId: String(r.track_id),
+            role: (r.role === 'whole_disc_master' ? 'whole_disc_master' : 'playable_track'),
+            ...(typeof r.title === 'string' ? { title: r.title } : {}),
+            ...(typeof r.artist === 'string' ? { artist: r.artist } : {}),
+            ...(typeof r.canonical_artist === 'string' ? { canonicalArtist: r.canonical_artist } : {}),
+            ...(typeof r.album === 'string' ? { album: r.album } : {}),
+            ...(typeof r.year === 'number' ? { year: r.year } : {}),
+            ...(hasEdCol && typeof r.edition_label === 'string' ? { editionLabel: r.edition_label } : {}),
+            confidence: typeof r.confidence === 'number' ? r.confidence : 0,
+            ruleSource: typeof r.rule_source === 'string' ? r.rule_source : '',
+            updatedAt: typeof r.updated_at === 'number' ? r.updated_at : 0,
+          });
+        }
+        for (const r of db.prepare('SELECT asset_id, relative, duration_ms, scanned_at FROM duration_cache').all() as Array<Record<string, unknown>>) {
+          durations.set(String(r.asset_id), {
+            assetId: String(r.asset_id),
+            relative: String(r.relative ?? ''),
+            durationMs: Number(r.duration_ms ?? 0),
+            scannedAt: Number(r.scanned_at ?? 0),
+          });
+        }
+        for (const r of db.prepare('SELECT alias_key, alias_display, canonical_name FROM artist_alias_rules').all() as Array<Record<string, unknown>>) {
+          const aliasKey = String(r.alias_key ?? '');
+          const aliasDisplay = String(r.alias_display ?? '');
+          const canonicalName = String(r.canonical_name ?? '');
+          if (!aliasKey || !canonicalName) continue;
+          aliasToCanonical.set(aliasKey, canonicalName);
+          const ck = normalizeArtistAliasKey(canonicalName);
+          if (ck) {
+            let list = canonicalToAliases.get(ck);
+            if (!list) { list = []; canonicalToAliases.set(ck, list); }
+            if (aliasDisplay && !list.includes(aliasDisplay)) list.push(aliasDisplay);
+          }
+        }
+        try {
+          for (const r of db.prepare('SELECT root_id, relative_dir FROM album_primary_edition').all() as Array<Record<string, unknown>>) {
+            const rid = String(r.root_id ?? '');
+            const rdir = String(r.relative_dir ?? '');
+            if (rid && rdir) {
+              pinnedPrimaryDirs.add(`${rid}\0${rdir}`);
+              pinnedPrimaryDirs.add(rdir);
+            }
+          }
+        } catch {
+          // 旧版侧库尚无 album_primary_edition 表时忽略
+        }
+      } finally {
+        try { db.close(); } catch { /* ignore */ }
+      }
+    } catch {
+      // 侧库暂不可读时回退空视图，绝不阻断原曲库浏览
+    }
+    this.cached = { overlays, durations, aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs };
+    this.lastMtimeKey = mtimeKey;
+    return this.cached;
+  }
+
+  canonicalizeArtistName(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return raw;
+    const { aliasToCanonical } = this.getTables();
+    const hit = aliasToCanonical.get(normalizeArtistAliasKey(trimmed));
+    return hit ?? trimmed;
+  }
+
+  /** 将规范艺人名展开为原始别名列表，供本地搜索兼容「搜王菲也能命中文库原标王靖雯」 */
+  expandAliasSearchTerms(query: string): string[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const { aliasToCanonical, canonicalToAliases } = this.getTables();
+    const key = normalizeArtistAliasKey(trimmed);
+    const terms = new Set<string>([trimmed]);
+    const canonical = aliasToCanonical.get(key);
+    if (canonical) terms.add(canonical);
+    const canonKey = canonical ? normalizeArtistAliasKey(canonical) : key;
+    for (const alias of canonicalToAliases.get(canonKey) ?? []) {
+      terms.add(alias);
+    }
+    return [...terms].slice(0, 8);
+  }
+
+  isWholeDiscMaster(trackId: string): boolean {
+    return this.getTables().overlays.get(trackId)?.role === 'whole_disc_master';
+  }
+
+  getOverlay(trackId: string): TrackGovernanceOverlayRecord | undefined {
+    return this.getTables().overlays.get(trackId);
+  }
+
+  getCachedDurationMs(assetId: string): number | undefined {
+    const rec = this.getTables().durations.get(assetId);
+    return rec && rec.durationMs > 0 ? rec.durationMs : undefined;
+  }
+
+  isPinnedPrimaryDir(rootId: string, relativeDir: string): boolean {
+    const set = this.getTables().pinnedPrimaryDirs;
+    return set.has(`${rootId}\0${relativeDir}`) || set.has(relativeDir);
+  }
+
+  projectLocalMetadata(trackId: string, metadata: LocalMetadata): LocalMetadata {
+    const ov = this.getTables().overlays.get(trackId);
+    let changed = false;
+    const next: LocalMetadata = { ...metadata };
+
+    if (ov?.title) {
+      const clean = cleanCatalogText(ov.title);
+      if (clean && clean !== next.title) {
+        next.title = clean;
+        changed = true;
+      }
+    }
+    const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
+    if (governedArtist) {
+      if (next.artist !== governedArtist) {
+        next.artist = governedArtist;
+        changed = true;
+      }
+      if (next.artists && next.artists.length > 0) {
+        const mapped = dedupeCatalogTexts([governedArtist, ...next.artists.slice(1).map(a => this.canonicalizeArtistName(a))]);
+        if (mapped.length > 0) {
+          next.artists = mapped;
+          changed = true;
+        }
+      } else {
+        next.artists = [governedArtist];
+        changed = true;
+      }
+    } else if (next.artist || next.artists?.length) {
+      if (next.artist) {
+        const canon = cleanCatalogText(this.canonicalizeArtistName(next.artist));
+        if (canon && canon !== next.artist) {
+          next.artist = canon;
+          changed = true;
+        }
+      }
+      if (next.artists?.length) {
+        const mapped = dedupeCatalogTexts(next.artists.map(a => this.canonicalizeArtistName(a)));
+        if (mapped.length > 0 && mapped.join('\0') !== next.artists.join('\0')) {
+          next.artists = mapped;
+          changed = true;
+        }
+      }
+    }
+
+    if (ov?.album) {
+      const clean = cleanCatalogText(ov.album);
+      if (clean && clean !== next.album) {
+        next.album = clean;
+        changed = true;
+      }
+    }
+    if (ov?.year !== undefined) {
+      const yStr = String(ov.year);
+      if (next.year !== yStr && isLocalCatalogText(yStr)) {
+        next.year = yStr;
+        changed = true;
+      }
+    }
+    return changed ? next : metadata;
+  }
+
+  projectLocalAlbumSummary<T extends {
+    title: string;
+    artists: readonly string[];
+    versionLabel: string | null;
+    year?: string | null;
+    representativeTrackId?: string | null;
+  }>(album: T): T {
+    const ov = album.representativeTrackId ? this.getTables().overlays.get(album.representativeTrackId) : undefined;
+    let changed = false;
+    let title = album.title;
+    let artists = album.artists;
+    let year = album.year;
+    let versionLabel = album.versionLabel;
+
+    if (ov?.album) {
+      const clean = cleanCatalogText(ov.album);
+      if (clean && clean !== title) {
+        title = clean;
+        changed = true;
+      }
+    }
+    const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
+    if (governedArtist) {
+      const nextArtists = dedupeCatalogTexts([governedArtist, ...album.artists.slice(1).map(a => this.canonicalizeArtistName(a))]);
+      if (nextArtists.length > 0 && nextArtists.join('\0') !== artists.join('\0')) {
+        artists = nextArtists;
+        changed = true;
+      }
+    } else if (album.artists.length > 0) {
+      const nextArtists = dedupeCatalogTexts(album.artists.map(a => this.canonicalizeArtistName(a)));
+      if (nextArtists.length > 0 && nextArtists.join('\0') !== artists.join('\0')) {
+        artists = nextArtists;
+        changed = true;
+      }
+    }
+    if ('year' in album && ov?.year !== undefined && (!year || year.trim() === '')) {
+      const yStr = String(ov.year);
+      if (isLocalCatalogText(yStr)) {
+        year = yStr;
+        changed = true;
+      }
+    }
+    if (ov?.editionLabel) {
+      const cleanEd = cleanCatalogText(ov.editionLabel);
+      if (cleanEd && cleanEd !== versionLabel) {
+        versionLabel = cleanEd;
+        changed = true;
+      }
+    }
+
+    return changed ? { ...album, title, artists, ...(year !== undefined ? { year } : {}), versionLabel } : album;
+  }
+
+  projectLocalAlbumPage(page: LocalAlbumPage): LocalAlbumPage {
+    return {
+      ...page,
+      items: page.items.map(album => this.projectLocalAlbumSummary(album)),
+    };
+  }
+
+  projectLocalAlbumVersionedPage(vpage: LocalAlbumVersionedPage): LocalAlbumVersionedPage {
+    return {
+      ...vpage,
+      page: this.projectLocalAlbumPage(vpage.page),
+    };
+  }
+
+  projectLocalLibraryTrackSummary<T extends LocalLibraryTrackSummary>(item: T): T {
+    const nextMeta = this.projectLocalMetadata(item.track.id, item.metadata);
+    return nextMeta === item.metadata ? item : { ...item, metadata: nextMeta };
+  }
+
+  projectLocalLibraryTrackDetail(detail: LocalLibraryTrackDetail): LocalLibraryTrackDetail {
+    const nextEffective = this.projectLocalMetadata(detail.track.id, detail.metadata.effective);
+    let nextFileParams = detail.fileParameters;
+    if (nextFileParams && (nextFileParams.durationMs === null || nextFileParams.durationMs <= 0)) {
+      const cachedDur = this.getCachedDurationMs(detail.asset.id);
+      if (cachedDur !== undefined) {
+        nextFileParams = { ...nextFileParams, durationMs: cachedDur };
+      }
+    }
+    if (nextEffective === detail.metadata.effective && nextFileParams === detail.fileParameters) {
+      return detail;
+    }
+    return {
+      ...detail,
+      metadata: { ...detail.metadata, effective: nextEffective },
+      fileParameters: nextFileParams,
+    };
+  }
+
+  projectLocalAlbumTrackPage(page: LocalAlbumTrackPage): LocalAlbumTrackPage {
+    const album = this.projectLocalAlbumSummary(page.album);
+    const items = page.items.map(item => {
+      const facts = this.projectLocalLibraryTrackDetail(item.facts);
+      return facts === item.facts ? item : { ...item, facts };
+    });
+    return { ...page, album, items };
+  }
+
+  projectLocalCatalogQueryPage(page: LocalLibraryQueryPage): LocalLibraryQueryPage {
+    return {
+      ...page,
+      items: page.items.map(item => this.projectLocalLibraryTrackSummary(item)),
+    };
+  }
+
+  projectLocalArtistSummary(artist: LocalArtistSummary): LocalArtistSummary {
+    const canon = cleanCatalogText(this.canonicalizeArtistName(artist.name));
+    return canon && canon !== artist.name ? { ...artist, name: canon } : artist;
+  }
+
+  projectLocalArtistPage(page: LocalArtistPage): LocalArtistPage {
+    return {
+      ...page,
+      items: page.items.map(a => this.projectLocalArtistSummary(a)),
+    };
+  }
+
+  projectLocalArtistAlbumsPage(page: LocalArtistAlbumsPage): LocalArtistAlbumsPage {
+    return {
+      ...page,
+      items: page.items.map(a => this.projectLocalAlbumSummary(a)),
+    };
+  }
+
+  projectLocalArtistTracksPage(page: LocalArtistTracksPage): LocalArtistTracksPage {
+    return {
+      ...page,
+      items: page.items.map(t => this.projectLocalLibraryTrackSummary(t)),
+    };
+  }
+
+  projectLocalArtistSearchResult(result: LocalArtistSearchResult): LocalArtistSearchResult {
+    return {
+      ...result,
+      artists: this.projectLocalArtistPage(result.artists),
+      albums: {
+        ...result.albums,
+        items: result.albums.items.map(a => this.projectLocalAlbumSummary(a)),
+      },
+      tracks: {
+        ...result.tracks,
+        items: result.tracks.items.map(t => this.projectLocalLibraryTrackSummary(t)),
+      },
+    };
+  }
+
+  /** 供 iPhone 手机端本地曲库投影使用：同步修复乱码、规范艺人名、版本徽章与 64KB 真实时长 */
+  projectMobileTrackFields(input: {
+    trackId: string;
+    assetId: string;
+    title: string;
+    artists: readonly string[];
+    editionLabel: string;
+    durationMs: number | null;
+  }): {
+    title: string;
+    artists: string[];
+    editionLabel: string;
+    durationMs: number | null;
+  } {
+    const ov = this.getTables().overlays.get(input.trackId);
+    const title = cleanCatalogText(ov?.title) ?? input.title;
+    const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
+    const rawArtists = governedArtist
+      ? [governedArtist, ...input.artists.slice(1).map(a => this.canonicalizeArtistName(a))]
+      : input.artists.map(a => this.canonicalizeArtistName(a));
+    const artists = dedupeCatalogTexts(rawArtists);
+    const editionLabel = cleanCatalogText(ov?.editionLabel) ?? input.editionLabel;
+    const durationMs = (input.durationMs !== null && input.durationMs > 0)
+      ? input.durationMs
+      : (this.getCachedDurationMs(input.assetId) ?? null);
+    return {
+      title,
+      artists: artists.length > 0 ? artists : [...input.artists],
+      editionLabel,
+      durationMs,
+    };
+  }
+}

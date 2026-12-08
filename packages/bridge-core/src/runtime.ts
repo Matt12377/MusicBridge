@@ -35,6 +35,7 @@ import {
   RecommendationsStore,
 } from './recommendations/index.js';
 import {
+  GovernanceOverlayProjector,
   LibraryGovernanceService,
   LibraryGovernanceStore,
 } from './governance/index.js';
@@ -224,6 +225,7 @@ export interface CoreRuntime {
   setFavorite(descriptor: FavoriteEntityDescriptor, favorite: boolean): Promise<{ favorite: boolean; item?: FavoriteRecord }>;
   mousaDaily35?: MousaDaily35Service;
   libraryGovernance?: LibraryGovernanceService;
+  governanceProjector?: GovernanceOverlayProjector;
   getLyrics(trackId: string): Promise<LyricsSnapshot>;
   updateRoonDisplayLyrics(event: RoonDisplayLyricsEvent): Promise<{ applied: boolean }>;
   getLocalLyricsMatch(): LocalLyricsMatchSnapshot;
@@ -488,6 +490,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let recommendationsStore: RecommendationsStore | undefined;
   let mousaDaily35: MousaDaily35Service | undefined;
   let governanceStore: LibraryGovernanceStore | undefined;
+  let governanceProjector: GovernanceOverlayProjector | undefined;
   let libraryGovernance: LibraryGovernanceService | undefined;
   const resolveDaily35AccountDomain = (): string => {
     if (!netease.configured) return 'local-default';
@@ -498,8 +501,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   };
   try {
     governanceStore = new LibraryGovernanceStore(governanceDbPath);
+    governanceProjector = new GovernanceOverlayProjector(governanceStore);
   } catch {
     governanceStore = undefined;
+    governanceProjector = undefined;
   }
   try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
@@ -519,6 +524,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         netease,
         onGovernanceMutated: () => {
           localCatalogReader.invalidateCache?.();
+          governanceProjector?.invalidate();
         },
       });
     }
@@ -532,6 +538,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         collectionDbPath,
         store: governanceStore,
         netease,
+        onGovernanceMutated: () => {
+          governanceProjector?.invalidate();
+        },
       });
     } catch {
       libraryGovernance = undefined;
@@ -1748,6 +1757,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     ...(mousaDaily35 ? { mousaDaily35 } : {}),
     ...(libraryGovernance ? { libraryGovernance } : {}),
+    ...(governanceProjector ? { governanceProjector } : {}),
 
     listZones: () => roon.listZones().map((zone) => ({
       zoneId: zone.zone_id,

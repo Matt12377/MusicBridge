@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
+  GovernanceOverlayProjector,
   LibraryGovernanceService,
   LibraryGovernanceStore,
   detectActualAudioFormat,
@@ -943,7 +944,7 @@ test('v5.6.1 回归：超 64KB ID3v2 扫头与哨兵完结、HK/TW 多源搜图�
   await new Promise(r => setTimeout(r, 150));
   const h2 = service.getHealthReport(true);
   assert.equal(h2.durationMissingCount, 0, '扫完后损坏文件头已打哨兵，durationMissingCount 必须归 0 不再提示继续扫描');
-  const reader = createReadOnlyLocalCatalogReader(colPath, { governanceStore: store });
+  const reader = createReadOnlyLocalCatalogReader(colPath, store);
   const brokenTrack = reader.listAllPlayableTracks!().find(tr => tr.trackId === 't-corrupt');
   assert.equal(brokenTrack?.durationMs, undefined, '哨兵值 -1 绝不得泄漏到可播曲目的 durationMs');
 
@@ -961,4 +962,244 @@ test('v5.6.1 回归：超 64KB ID3v2 扫头与哨兵完结、HK/TW 多源搜图�
   assert.equal(albums[0]!.trackCount, 2);
   assert.ok(albums[0]!.artworkUrl?.startsWith('data:image/png;base64,'));
   assert.ok(seenFetchUrls.some(u => u.includes('country=hk') && decodeURIComponent(u).includes('郭富城 铁幕诱惑')));
+});
+
+test('v5.7.0 全链路治理闭环：全栈投影/手机64KB解锁/Track01桶/真实被拒码/本地封面提取与批处理/纯静音虚拟CUE/多版本首选锁定/LRCLIB歌词/双机NAS快照同步', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-v570-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, '华语');
+  const genDir = path.join(musicRoot, '邓紫棋/2009-18[WAV]');
+  const ed1Dir = path.join(musicRoot, '林忆莲/0[香港限量黑胶][WAV]');
+  const ed2Dir = path.join(musicRoot, '林忆莲/0[FLAC]');
+  const silentDiscDir = path.join(musicRoot, '胡德夫/无涯');
+  const coverDir = path.join(musicRoot, '陈百强/偏偏喜欢你');
+  fs.mkdirSync(genDir, { recursive: true });
+  fs.mkdirSync(ed1Dir, { recursive: true });
+  fs.mkdirSync(ed2Dir, { recursive: true });
+  fs.mkdirSync(silentDiscDir, { recursive: true });
+  fs.mkdirSync(path.join(coverDir, 'Scans'), { recursive: true });
+
+  // 构造文件：无名音轨、2 个独立版本专辑、含子目录 Scans/front.png 的封面目录、带静音谷底的 10 秒整轨 WAV
+  fs.writeFileSync(path.join(genDir, 'Track 01.wav'), makeMinimalWavBuffer(3, 8000, 1, 16));
+  fs.writeFileSync(path.join(genDir, 'Track 02.wav'), makeMinimalWavBuffer(3, 8000, 1, 16));
+  fs.writeFileSync(path.join(ed1Dir, '01 纤维.wav'), makeMinimalWavBuffer(4, 8000, 1, 16));
+  fs.writeFileSync(path.join(ed2Dir, '01 纤维.flac'), makeMinimalFlacHeaderBuffer(44100, 2, 16, 240));
+  fs.writeFileSync(path.join(coverDir, '01 偏偏喜欢你.wav'), makeMinimalWavBuffer(4, 8000, 1, 16));
+  fs.writeFileSync(path.join(coverDir, 'Scans', 'front.png'), makeMinimalPngBuffer(800, 800));
+
+  // 构造 9 秒 16-bit PCM WAV：[0-3s 响声] [3-4s 静音] [4-9s 响声] 用于离线纯静音谷底切分
+  const sr = 8000;
+  const totalSec = 9;
+  const pcmData = Buffer.alloc(sr * totalSec * 2);
+  for (let i = 0; i < sr * totalSec; i += 1) {
+    const sec = i / sr;
+    const isSilent = sec >= 3.0 && sec <= 4.0;
+    const sample = isSilent ? 0 : Math.round(Math.sin((2 * Math.PI * 440 * i) / sr) * 18000);
+    pcmData.writeInt16LE(sample, i * 2);
+  }
+  const wavHdr = Buffer.alloc(44);
+  wavHdr.write('RIFF', 0, 'ascii');
+  wavHdr.writeUInt32LE(36 + pcmData.length, 4);
+  wavHdr.write('WAVE', 8, 'ascii');
+  wavHdr.write('fmt ', 12, 'ascii');
+  wavHdr.writeUInt32LE(16, 16);
+  wavHdr.writeUInt16LE(1, 20);
+  wavHdr.writeUInt16LE(1, 22);
+  wavHdr.writeUInt32LE(sr, 24);
+  wavHdr.writeUInt32LE(sr * 2, 28);
+  wavHdr.writeUInt16LE(2, 32);
+  wavHdr.writeUInt16LE(16, 34);
+  wavHdr.write('data', 36, 'ascii');
+  wavHdr.writeUInt32LE(pcmData.length, 40);
+  fs.writeFileSync(path.join(silentDiscDir, 'CDImage.wav'), Buffer.concat([wavHdr, pcmData]));
+
+  const buildCollectionDb = (dbFile: string, idPrefix: string) => {
+    const db = new DatabaseSync(dbFile);
+    db.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    `);
+    db.prepare('INSERT INTO source_roots VALUES (?, ?)').run(`${idPrefix}sr1`, JSON.stringify({ path: musicRoot, label: '华语' }));
+    db.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run(`${idPrefix}r1`, `${idPrefix}sr1`, JSON.stringify({ label: '华语' }));
+    const add = (id: string, aid: string, rel: string, fields: Record<string, unknown>) => {
+      db.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(`${idPrefix}${aid}`, `${idPrefix}r1`, `${idPrefix}sr1`, rel, '{}');
+      db.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(`${idPrefix}${id}`, `${idPrefix}${aid}`, '{}');
+      db.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`${idPrefix}o-${id}`, `${idPrefix}${id}`, JSON.stringify({ fields }));
+    };
+    add('t-gen1', 'a-gen1', '邓紫棋/2009-18[WAV]/Track 01.wav', { title: 'Track 01', artists: ['G.E.M.'], album: '18' });
+    add('t-gen2', 'a-gen2', '邓紫棋/2009-18[WAV]/Track 02.wav', { title: 'Track 02', artists: ['G.E.M.'], album: '18' });
+    add('t-ed1', 'a-ed1', '林忆莲/0[香港限量黑胶][WAV]/01 纤维.wav', { title: '纤维', artists: ['林忆莲'], album: '0', year: '2018' });
+    add('t-ed2', 'a-ed2', '林忆莲/0[FLAC]/01 纤维.flac', { title: '纤维', artists: ['林忆莲'], album: '0', year: '2018' });
+    add('t-silent', 'a-silent', '胡德夫/无涯/CDImage.wav', { title: 'CDImage', artists: ['胡德夫'], album: '无涯' });
+    add('t-cov', 'a-cov', '陈百强/偏偏喜欢你/01 偏偏喜欢你.wav', { title: '偏偏喜欢你', artists: ['陈百强'], album: '偏偏喜欢你', durationMs: 211000 });
+
+    db.prepare('INSERT INTO local_scan_file_state VALUES (?, ?, ?)').run(
+      `${idPrefix}r1`,
+      '损坏/bad.flac',
+      JSON.stringify({ outcome: 'rejected', failureCode: 'PARSE_FAILED' }),
+    );
+    db.prepare('INSERT INTO local_scan_file_state VALUES (?, ?, ?)').run(
+      `${idPrefix}r1`,
+      '不支持/track.tak',
+      JSON.stringify({ outcome: 'rejected', failureCode: 'UNSUPPORTED' }),
+    );
+    db.close();
+  };
+
+  const colA = path.join(tmp, 'col-a.sqlite');
+  const artA = `${colA}.album-artwork-resources.sqlite`;
+  const govA = path.join(tmp, 'gov-a.sqlite');
+  buildCollectionDb(colA, 'm5-');
+
+  // 创建缺图封面绑定数据库
+  const artDb = new DatabaseSync(artA);
+  artDb.exec(`
+    CREATE TABLE local_album_artwork_resources (content_hash TEXT PRIMARY KEY, metadata TEXT NOT NULL);
+    CREATE TABLE local_album_artwork_bindings (root_id TEXT NOT NULL, album_key TEXT NOT NULL, representative_track_id TEXT, content_hash TEXT, evidence TEXT NOT NULL);
+  `);
+  artDb.prepare('INSERT INTO local_album_artwork_bindings VALUES (?, ?, ?, ?, ?)').run(
+    'm5-r1',
+    'directory-cov',
+    'm5-t-cov',
+    null,
+    '{}',
+  );
+  artDb.close();
+
+  const fakeFetch: typeof fetch = (async (urlInput: string | URL | Request) => {
+    const u = String(urlInput);
+    if (u.includes('lrclib.net/api/search')) {
+      return new Response(JSON.stringify([
+        {
+          id: 9001,
+          trackName: '偏偏喜欢你',
+          artistName: '陈百强',
+          albumName: '偏偏喜欢你',
+          duration: 211,
+          syncedLyrics: '[00:01.00]愁绪挥不去苦闷散不去\n[00:05.00]为何我心一片空虚\n',
+        },
+      ]), { status: 200 });
+    }
+    return new Response(JSON.stringify({ results: [], data: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const storeA = new LibraryGovernanceStore(govA);
+  t.after(() => storeA.close());
+  const svcA = new LibraryGovernanceService({ collectionDbPath: colA, store: storeA, fetchImpl: fakeFetch });
+
+  // 1. 体检：验证 Track 01 桶、真实 failureCode、多版本分组、缺词统计
+  const health = svcA.getHealthReport(true);
+  assert.equal(health.genericTrackDirsCount, 1, '应识别出 1 个无名音轨目录');
+  assert.equal(health.genericTrackCount, 2, '应识别出 2 首 Track 01/02 无名音轨');
+  assert.equal(health.rejectedByReason.PARSE_FAILED, 1, '被拒文件应提取真实 failureCode=PARSE_FAILED');
+  assert.equal(health.rejectedByReason.UNSUPPORTED, 1, '被拒文件应提取真实 failureCode=UNSUPPORTED');
+  assert.equal(health.multiEditionGroupsCount, 1, '应自动聚合林忆莲《0》的 2 个独立版本为 1 组多版本');
+  assert.equal(health.multiEditionAlbumsCount, 2);
+
+  // 2. 安全路径解析（供 Finder）与越界拦截
+  const resolved = svcA.resolvePath({ rootId: 'm5-r1', relativePath: '陈百强/偏偏喜欢你/01 偏偏喜欢你.wav' });
+  assert.equal(resolved.exists, true);
+  assert.throws(() => svcA.resolvePath({ rootId: 'm5-r1', relativePath: '../../etc/passwd' }));
+
+  // 3. 单条手工编辑标签 + 一键撤回
+  const editReceipt = svcA.updateTrackMetadata({
+    trackId: 'm5-t-gen1',
+    title: 'All About U',
+    artist: 'G.E.M.',
+    album: '18',
+    year: 2009,
+    editionLabel: '蜂鸟首版 · WAV',
+  });
+  assert.equal(editReceipt.affectedCount, 1);
+  assert.equal(storeA.getAllOverlays().get('m5-t-gen1')?.title, 'All About U');
+  assert.equal(storeA.getAllOverlays().get('m5-t-gen1')?.canonicalArtist, '邓紫棋', '手工保存 G.E.M. 应自动关联规范艺人名 邓紫棋');
+  svcA.undoBatch(editReceipt.batchId);
+  assert.equal(storeA.getAllOverlays().get('m5-t-gen1'), undefined, '单条手工编辑应支持一键撤回');
+
+  // 4. 全栈投影器（含只读 WAL 模式、别名双向检索、iPhone 64KB 时长解锁）
+  svcA.applyFix({ kind: 'normalize-artists' });
+  svcA.applyFix({ kind: 'extract-editions' });
+  storeA.upsertDurations([{ assetId: 'm5-a-ed1', relative: '林忆莲/0[香港限量黑胶][WAV]/01 纤维.wav', durationMs: 245000, scannedAt: Date.now() }]);
+  const roProjector = new GovernanceOverlayProjector(govA);
+  const expanded = roProjector.expandAliasSearchTerms('王菲');
+  assert.ok(expanded.includes('王靖雯'), `搜王菲应展开别名王靖雯: ${expanded.join(',')}`);
+  const mobileProj = roProjector.projectMobileTrackFields({
+    trackId: 'm5-t-ed1',
+    assetId: 'm5-a-ed1',
+    title: '纤维',
+    artists: ['林忆莲'],
+    editionLabel: '',
+    durationMs: null,
+  });
+  assert.equal(mobileProj.durationMs, 245000, 'iPhone 手机端应由 64KB 缓存解锁 WAV 真实时长');
+  assert.ok(mobileProj.editionLabel.includes('黑胶'), `iPhone 手机端应透出版本徽章: ${mobileProj.editionLabel}`);
+
+  // 5. 本地 Scans/ 封面候选发现 + 批量自动补齐高置信封面（优先本机提取，不依赖网络）
+  const localCands = await svcA.listLocalCoverCandidates({ rootId: 'm5-r1', relativeDir: '陈百强/偏偏喜欢你' });
+  assert.equal(localCands.length, 1);
+  assert.equal(localCands[0]!.source, 'local-folder');
+  assert.ok(localCands[0]!.previewUrl.startsWith('data:image/png;base64,'));
+  svcA.startArtworkBatch({ bucket: 'missing-artwork' });
+  await new Promise(r => setTimeout(r, 150));
+  const artJob = svcA.getArtworkBatchStatus();
+  assert.equal(artJob.state, 'completed');
+  assert.equal(artJob.localExtractedCount, 1, '批量补图应优先无损提取 Scans/front.png 写入 cover.png');
+  assert.equal(fs.existsSync(path.join(coverDir, 'cover.png')), true);
+
+  // 6. 离线纯静音谷底虚拟 CUE（无需联网曲目表即可切分）
+  const silentPlan = await svcA.buildSilenceOnlyVirtualCue({ trackId: 'm5-t-silent' });
+  assert.equal(silentPlan.tracks.length, 2, `9 秒含 1 段静音的 WAV 应检测出 2 段切点，实测: ${silentPlan.tracks.length}`);
+  assert.ok(silentPlan.tracks[1]!.startMs >= 2900 && silentPlan.tracks[1]!.startMs <= 4100);
+
+  // 7. 多版本发烧专辑：默认 WAV 黑胶优先，手动锁定 FLAC 首选版后权重 +1000 反超
+  const groupsBefore = svcA.listMultiEditionGroups({});
+  assert.equal(groupsBefore.total, 1);
+  assert.equal(groupsBefore.items[0]!.editions[0]!.primaryFormat, 'WAV');
+  const flacEd = groupsBefore.items[0]!.editions.find(e => e.primaryFormat === 'FLAC')!;
+  svcA.setPrimaryEdition({
+    groupKey: groupsBefore.items[0]!.groupKey,
+    rootId: flacEd.rootId,
+    relativeDir: flacEd.relativeDir,
+  });
+  const groupsAfter = svcA.listMultiEditionGroups({});
+  assert.equal(groupsAfter.items[0]!.editions[0]!.primaryFormat, 'FLAC', '锁定 FLAC 为首选版后应置顶');
+  assert.equal(groupsAfter.items[0]!.editions[0]!.isPinnedPrimary, true);
+  const readerA = createReadOnlyLocalCatalogReader(colA, storeA);
+  const pinnedTrack = readerA.listAllPlayableTracks!().find(tr => tr.trackId === 'm5-t-ed2')!;
+  const wavTrack = readerA.listAllPlayableTracks!().find(tr => tr.trackId === 'm5-t-ed1')!;
+  assert.equal(pinnedTrack.isPinnedPrimary, true);
+  assert.ok(audiophileEditionPriority(pinnedTrack) > audiophileEditionPriority(wavTrack), '锁定首选版在推荐排序权重应高于未锁定 WAV');
+
+  // 8. 同步歌词（LRCLIB 检索 + 写入 .lrc + 绝不覆盖已有）
+  const lrcCands = await svcA.searchTrackLyrics({ trackId: 'm5-t-cov' });
+  assert.equal(lrcCands.length, 1);
+  assert.equal(lrcCands[0]!.synced, true);
+  const lrcRes = await svcA.applyTrackLyrics({ trackId: 'm5-t-cov', lrcText: lrcCands[0]!.lrcText });
+  assert.equal(lrcRes.written, true);
+  assert.equal(fs.existsSync(path.join(coverDir, '01 偏偏喜欢你.lrc')), true);
+  await assert.rejects(() => svcA.applyTrackLyrics({ trackId: 'm5-t-cov', lrcText: 'overwrite' }), /已存在同名歌词/);
+
+  // 9. 双机共享盘治理快照同步（M5 Ultra 导出 -> M2 Max 完全不同的 SQLite ID 按相对路径精准重映射导入）
+  const expRes = await svcA.exportSnapshot({});
+  assert.equal(fs.existsSync(expRes.filePath), true);
+  assert.ok(expRes.overlaysCount >= 2);
+  assert.equal(expRes.primaryEditionsCount, 1);
+
+  const colB = path.join(tmp, 'col-b.sqlite');
+  const govB = path.join(tmp, 'gov-b.sqlite');
+  buildCollectionDb(colB, 'm2-');
+  const storeB = new LibraryGovernanceStore(govB);
+  t.after(() => storeB.close());
+  const svcB = new LibraryGovernanceService({ collectionDbPath: colB, store: storeB, fetchImpl: fakeFetch });
+  const impRes = await svcB.importSnapshot({});
+  assert.equal(impRes.matchedTracksCount, expRes.overlaysCount, '另一台 Mac 应按相对路径 100% 命中全部治理叠加层');
+  assert.equal(storeB.getAllOverlays().get('m2-t-gen1')?.canonicalArtist, '邓紫棋');
+  assert.equal(storeB.getAllDurations().get('m2-a-ed1')?.durationMs, 245000);
+  assert.equal(storeB.getAllPrimaryEditions().size, 1);
 });

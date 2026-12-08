@@ -6,10 +6,13 @@ export const LIBRARY_GOVERNANCE_BUCKETS = [
   'mojibake',
   'artist-aliases',
   'missing-metadata',
+  'generic-track-names',
   'edition-badges',
+  'multi-editions',
   'missing-artwork',
   'low-res-artwork',
   'non-square-artwork',
+  'missing-lyrics',
   'rejected-files',
 ] as const;
 export type LibraryGovernanceBucket = (typeof LIBRARY_GOVERNANCE_BUCKETS)[number];
@@ -89,8 +92,12 @@ export interface LibraryGovernanceHealthReport {
   missingAlbumCount: number;
   missingYearCount: number;
   inferableMissingMetadataCount: number;
+  genericTrackDirsCount: number;
+  genericTrackCount: number;
   editionPendingCount: number;
   editionTaggedCount: number;
+  multiEditionGroupsCount: number;
+  multiEditionAlbumsCount: number;
   governedOverlayCount: number;
   durationResolvedCount: number;
   durationMissingCount: number;
@@ -99,9 +106,13 @@ export interface LibraryGovernanceHealthReport {
   artworkLowResCount: number;
   artworkNonSquareCount: number;
   artworkOverridesCount: number;
+  missingLyricsCount: number;
+  lyricsFilledCount: number;
   rejectedFilesCount: number;
   rejectedByReason: Readonly<Record<string, number>>;
   durationJob: LibraryGovernanceDurationJobStatus;
+  artworkBatchJob?: LibraryGovernanceArtworkBatchJobStatus;
+  lyricsBatchJob?: LibraryGovernanceLyricsBatchJobStatus;
   recentBatches: readonly LibraryGovernanceBatchSummary[];
 }
 
@@ -165,12 +176,13 @@ export interface LibraryGovernanceBatchReceipt {
 
 export interface LibraryGovernanceCoverCandidate {
   id: string;
-  source: 'itunes' | 'netease' | 'deezer';
+  source: 'itunes' | 'netease' | 'deezer' | 'local-folder' | 'embedded';
   sourceLabel: string;
   albumName: string;
   artistName: string;
   imageUrl: string;
   previewUrl: string;
+  localFilePath?: string;
   width?: number;
   height?: number;
 }
@@ -319,6 +331,87 @@ export interface LibraryGovernanceCueSplitJobStatus {
   error?: string;
 }
 
+export interface LibraryGovernanceArtworkBatchJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  totalAlbums: number;
+  processedAlbums: number;
+  appliedCount: number;
+  localExtractedCount: number;
+  onlineMatchedCount: number;
+  skippedLowConfidence: number;
+  failedCount: number;
+  currentAlbumLabel?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LibraryGovernanceLyricsCandidate {
+  id: string;
+  source: 'lrclib' | 'netease';
+  sourceLabel: string;
+  title: string;
+  artist: string;
+  album?: string;
+  durationMs?: number;
+  synced: boolean;
+  lrcText: string;
+  previewLines: readonly string[];
+}
+
+export interface LibraryGovernanceLyricsBatchJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  totalTracks: number;
+  processedTracks: number;
+  writtenCount: number;
+  skippedCount: number;
+  failedCount: number;
+  currentTrackLabel?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LibraryGovernanceMultiEditionItem {
+  rootId: string;
+  relativeDir: string;
+  albumName: string;
+  editionLabel?: string;
+  primaryFormat: string;
+  formats: readonly string[];
+  trackCount: number;
+  priorityScore: number;
+  isAutoWinner: boolean;
+  isPinnedPrimary: boolean;
+}
+
+export interface LibraryGovernanceMultiEditionGroup {
+  groupKey: string;
+  canonicalArtist: string;
+  pureAlbum: string;
+  pinnedRelativeDir?: string;
+  editions: readonly LibraryGovernanceMultiEditionItem[];
+}
+
+export interface LibraryGovernanceMultiEditionPage {
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  items: readonly LibraryGovernanceMultiEditionGroup[];
+}
+
+export interface LibraryGovernanceSnapshotSyncResult {
+  filePath: string;
+  overlaysCount: number;
+  aliasesCount: number;
+  primaryEditionsCount: number;
+  durationsCount: number;
+  matchedTracksCount?: number;
+  unmatchedTracksCount?: number;
+  timestamp: number;
+}
+
 export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.getHealth',
   'libraryGovernance.listIssues',
@@ -333,8 +426,15 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.upsertArtistAlias',
   'libraryGovernance.deleteArtistAlias',
   'libraryGovernance.searchAlbumCovers',
+  'libraryGovernance.listLocalCoverCandidates',
   'libraryGovernance.applyAlbumCover',
+  'libraryGovernance.applyLocalAlbumCover',
+  'libraryGovernance.startArtworkBatch',
+  'libraryGovernance.stopArtworkBatch',
+  'libraryGovernance.getArtworkBatchStatus',
   'libraryGovernance.setTrackRole',
+  'libraryGovernance.updateTrackMetadata',
+  'libraryGovernance.resolvePath',
   'libraryGovernance.previewCueSplit',
   'libraryGovernance.splitWholeDisc',
   'libraryGovernance.startCueSplitBatch',
@@ -342,9 +442,19 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.getCueSplitBatchStatus',
   'libraryGovernance.searchOnlineAlbums',
   'libraryGovernance.buildVirtualCue',
+  'libraryGovernance.buildSilenceOnlyVirtualCue',
   'libraryGovernance.applyVirtualCueSplit',
   'libraryGovernance.previewFolderAlign',
   'libraryGovernance.applyFolderAlign',
+  'libraryGovernance.listMultiEditionGroups',
+  'libraryGovernance.setPrimaryEdition',
+  'libraryGovernance.searchTrackLyrics',
+  'libraryGovernance.applyTrackLyrics',
+  'libraryGovernance.startLyricsBatch',
+  'libraryGovernance.stopLyricsBatch',
+  'libraryGovernance.getLyricsBatchStatus',
+  'libraryGovernance.exportSnapshot',
+  'libraryGovernance.importSnapshot',
 ] as const;
 export type LibraryGovernanceCommand = (typeof LIBRARY_GOVERNANCE_COMMANDS)[number];
 
@@ -373,6 +483,7 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.upsertArtistAlias': { aliasDisplay: string; canonicalName: string };
   'libraryGovernance.deleteArtistAlias': { aliasKey: string };
   'libraryGovernance.searchAlbumCovers': { query: string; artist?: string; album?: string };
+  'libraryGovernance.listLocalCoverCandidates': { rootId: string; relativeDir: string };
   'libraryGovernance.applyAlbumCover': {
     rootId: string;
     relativeDir: string;
@@ -380,7 +491,32 @@ export interface LibraryGovernanceCommandPayloads {
     sourceLabel?: string;
     overwriteExisting?: boolean;
   };
+  'libraryGovernance.applyLocalAlbumCover': {
+    rootId: string;
+    relativeDir: string;
+    bytesBase64?: string;
+    localFilePath?: string;
+    imageUrl?: string;
+    sourceLabel?: string;
+    overwriteExisting?: boolean;
+  };
+  'libraryGovernance.startArtworkBatch': {
+    bucket?: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork';
+    overwriteExisting?: boolean;
+  };
+  'libraryGovernance.stopArtworkBatch': Record<string, never>;
+  'libraryGovernance.getArtworkBatchStatus': Record<string, never>;
   'libraryGovernance.setTrackRole': { trackId: string; role: LibraryGovernanceTrackRole };
+  'libraryGovernance.updateTrackMetadata': {
+    trackId: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    year?: number | null;
+    editionLabel?: string | null;
+    role?: LibraryGovernanceTrackRole;
+  };
+  'libraryGovernance.resolvePath': { rootId: string; relativePath: string };
   'libraryGovernance.previewCueSplit': { trackId: string };
   'libraryGovernance.splitWholeDisc': { trackId: string; markAsMaster?: boolean };
   'libraryGovernance.startCueSplitBatch': { trackIds?: readonly string[]; markAsMaster?: boolean };
@@ -388,6 +524,7 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.getCueSplitBatchStatus': Record<string, never>;
   'libraryGovernance.searchOnlineAlbums': { query: string; artist?: string; album?: string };
   'libraryGovernance.buildVirtualCue': { trackId: string; album: LibraryGovernanceOnlineAlbumCandidate };
+  'libraryGovernance.buildSilenceOnlyVirtualCue': { trackId: string };
   'libraryGovernance.applyVirtualCueSplit': {
     trackId: string;
     album: string;
@@ -413,6 +550,21 @@ export interface LibraryGovernanceCommandPayloads {
     relativeDir: string;
     album: LibraryGovernanceOnlineAlbumCandidate;
   };
+  'libraryGovernance.listMultiEditionGroups': { query?: string; offset?: number; limit?: number };
+  'libraryGovernance.setPrimaryEdition': {
+    groupKey: string;
+    rootId?: string;
+    relativeDir?: string;
+    editionLabel?: string;
+    clear?: boolean;
+  };
+  'libraryGovernance.searchTrackLyrics': { trackId: string; query?: string };
+  'libraryGovernance.applyTrackLyrics': { trackId: string; lrcText: string; overwriteExisting?: boolean };
+  'libraryGovernance.startLyricsBatch': { maxTracks?: number };
+  'libraryGovernance.stopLyricsBatch': Record<string, never>;
+  'libraryGovernance.getLyricsBatchStatus': Record<string, never>;
+  'libraryGovernance.exportSnapshot': { rootId?: string };
+  'libraryGovernance.importSnapshot': { rootId?: string };
 }
 
 export interface LibraryGovernanceCommandResults {
@@ -429,6 +581,7 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.upsertArtistAlias': { rule: LibraryGovernanceArtistAliasRule };
   'libraryGovernance.deleteArtistAlias': { deleted: boolean };
   'libraryGovernance.searchAlbumCovers': { candidates: readonly LibraryGovernanceCoverCandidate[] };
+  'libraryGovernance.listLocalCoverCandidates': { candidates: readonly LibraryGovernanceCoverCandidate[] };
   'libraryGovernance.applyAlbumCover': {
     applied: boolean;
     filePath: string;
@@ -436,7 +589,19 @@ export interface LibraryGovernanceCommandResults {
     height: number;
     dataUrl?: string;
   };
+  'libraryGovernance.applyLocalAlbumCover': {
+    applied: boolean;
+    filePath: string;
+    width: number;
+    height: number;
+    dataUrl?: string;
+  };
+  'libraryGovernance.startArtworkBatch': LibraryGovernanceArtworkBatchJobStatus;
+  'libraryGovernance.stopArtworkBatch': LibraryGovernanceArtworkBatchJobStatus;
+  'libraryGovernance.getArtworkBatchStatus': LibraryGovernanceArtworkBatchJobStatus;
   'libraryGovernance.setTrackRole': { trackId: string; role: LibraryGovernanceTrackRole };
+  'libraryGovernance.updateTrackMetadata': LibraryGovernanceBatchReceipt;
+  'libraryGovernance.resolvePath': { fullPath: string; exists: boolean };
   'libraryGovernance.previewCueSplit': LibraryGovernanceCueSplitPreview;
   'libraryGovernance.splitWholeDisc': LibraryGovernanceCueSplitReceipt;
   'libraryGovernance.startCueSplitBatch': LibraryGovernanceCueSplitJobStatus;
@@ -444,9 +609,19 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.getCueSplitBatchStatus': LibraryGovernanceCueSplitJobStatus;
   'libraryGovernance.searchOnlineAlbums': { candidates: readonly LibraryGovernanceOnlineAlbumCandidate[] };
   'libraryGovernance.buildVirtualCue': LibraryGovernanceVirtualCuePlan;
+  'libraryGovernance.buildSilenceOnlyVirtualCue': LibraryGovernanceVirtualCuePlan;
   'libraryGovernance.applyVirtualCueSplit': LibraryGovernanceCueSplitReceipt;
   'libraryGovernance.previewFolderAlign': LibraryGovernanceFolderAlignPreview;
   'libraryGovernance.applyFolderAlign': LibraryGovernanceBatchReceipt;
+  'libraryGovernance.listMultiEditionGroups': LibraryGovernanceMultiEditionPage;
+  'libraryGovernance.setPrimaryEdition': { groupKey: string; pinnedRelativeDir?: string };
+  'libraryGovernance.searchTrackLyrics': { candidates: readonly LibraryGovernanceLyricsCandidate[] };
+  'libraryGovernance.applyTrackLyrics': { written: boolean; lrcFilePath: string };
+  'libraryGovernance.startLyricsBatch': LibraryGovernanceLyricsBatchJobStatus;
+  'libraryGovernance.stopLyricsBatch': LibraryGovernanceLyricsBatchJobStatus;
+  'libraryGovernance.getLyricsBatchStatus': LibraryGovernanceLyricsBatchJobStatus;
+  'libraryGovernance.exportSnapshot': LibraryGovernanceSnapshotSyncResult;
+  'libraryGovernance.importSnapshot': LibraryGovernanceSnapshotSyncResult;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -514,6 +689,9 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
       return isNonEmptyString(payload.query, 300)
         && isOptionalString(payload.artist, 200)
         && isOptionalString(payload.album, 300);
+    case 'libraryGovernance.listLocalCoverCandidates':
+      return isNonEmptyString(payload.rootId, 160)
+        && typeof payload.relativeDir === 'string' && payload.relativeDir.length <= 2048;
     case 'libraryGovernance.applyAlbumCover':
       return isNonEmptyString(payload.rootId, 160)
         && typeof payload.relativeDir === 'string' && payload.relativeDir.length <= 2048
@@ -521,9 +699,37 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
         && /^https?:\/\//u.test(payload.imageUrl)
         && isOptionalString(payload.sourceLabel, 120)
         && (payload.overwriteExisting === undefined || typeof payload.overwriteExisting === 'boolean');
+    case 'libraryGovernance.applyLocalAlbumCover':
+      return isNonEmptyString(payload.rootId, 160)
+        && typeof payload.relativeDir === 'string' && payload.relativeDir.length <= 2048
+        && (
+          (typeof payload.bytesBase64 === 'string' && payload.bytesBase64.length > 0 && payload.bytesBase64.length <= 12_000_000)
+          || isNonEmptyString(payload.localFilePath, 4096)
+          || (isNonEmptyString(payload.imageUrl, 2048) && /^https?:\/\//u.test(payload.imageUrl))
+        )
+        && isOptionalString(payload.sourceLabel, 120)
+        && (payload.overwriteExisting === undefined || typeof payload.overwriteExisting === 'boolean');
+    case 'libraryGovernance.startArtworkBatch':
+      return (payload.bucket === undefined || ['missing-artwork', 'low-res-artwork', 'non-square-artwork'].includes(String(payload.bucket)))
+        && (payload.overwriteExisting === undefined || typeof payload.overwriteExisting === 'boolean');
+    case 'libraryGovernance.stopArtworkBatch':
+    case 'libraryGovernance.getArtworkBatchStatus':
+      return Reflect.ownKeys(payload).length === 0;
     case 'libraryGovernance.setTrackRole':
       return isNonEmptyString(payload.trackId, 256) && isLibraryGovernanceTrackRole(payload.role);
+    case 'libraryGovernance.updateTrackMetadata':
+      return isNonEmptyString(payload.trackId, 256)
+        && isOptionalString(payload.title, 300)
+        && isOptionalString(payload.artist, 200)
+        && isOptionalString(payload.album, 300)
+        && (payload.year === undefined || payload.year === null || (typeof payload.year === 'number' && Number.isSafeInteger(payload.year) && payload.year >= 1900 && payload.year <= 2100))
+        && (payload.editionLabel === undefined || payload.editionLabel === null || (typeof payload.editionLabel === 'string' && payload.editionLabel.length <= 200))
+        && (payload.role === undefined || isLibraryGovernanceTrackRole(payload.role));
+    case 'libraryGovernance.resolvePath':
+      return isNonEmptyString(payload.rootId, 160)
+        && typeof payload.relativePath === 'string' && payload.relativePath.length <= 2048;
     case 'libraryGovernance.previewCueSplit':
+    case 'libraryGovernance.buildSilenceOnlyVirtualCue':
       return isNonEmptyString(payload.trackId, 256);
     case 'libraryGovernance.splitWholeDisc':
       return isNonEmptyString(payload.trackId, 256)
@@ -559,6 +765,30 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
         && Array.isArray(payload.album.tracks)
         && payload.album.tracks.length >= 1
         && payload.album.tracks.length <= 200;
+    case 'libraryGovernance.listMultiEditionGroups':
+      return isOptionalString(payload.query, 200)
+        && isOptionalNonNegInt(payload.offset)
+        && (payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 100));
+    case 'libraryGovernance.setPrimaryEdition':
+      return isNonEmptyString(payload.groupKey, 300)
+        && isOptionalString(payload.rootId, 160)
+        && isOptionalString(payload.relativeDir, 2048)
+        && isOptionalString(payload.editionLabel, 200)
+        && (payload.clear === undefined || typeof payload.clear === 'boolean');
+    case 'libraryGovernance.searchTrackLyrics':
+      return isNonEmptyString(payload.trackId, 256) && isOptionalString(payload.query, 300);
+    case 'libraryGovernance.applyTrackLyrics':
+      return isNonEmptyString(payload.trackId, 256)
+        && isNonEmptyString(payload.lrcText, 200_000)
+        && (payload.overwriteExisting === undefined || typeof payload.overwriteExisting === 'boolean');
+    case 'libraryGovernance.startLyricsBatch':
+      return payload.maxTracks === undefined || (typeof payload.maxTracks === 'number' && Number.isSafeInteger(payload.maxTracks) && payload.maxTracks >= 1 && payload.maxTracks <= 50_000);
+    case 'libraryGovernance.stopLyricsBatch':
+    case 'libraryGovernance.getLyricsBatchStatus':
+      return Reflect.ownKeys(payload).length === 0;
+    case 'libraryGovernance.exportSnapshot':
+    case 'libraryGovernance.importSnapshot':
+      return isOptionalString(payload.rootId, 160);
   }
 }
 
@@ -580,9 +810,9 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
         && typeof value.totalCandidates === 'number'
         && Array.isArray(value.samples);
     case 'libraryGovernance.applyFix':
-      return isNonEmptyString(value.batchId, 160)
-        && isLibraryGovernanceFixKind(value.kind)
-        && typeof value.affectedCount === 'number';
+    case 'libraryGovernance.updateTrackMetadata':
+    case 'libraryGovernance.applyFolderAlign':
+      return isNonEmptyString(value.batchId, 160) && typeof value.affectedCount === 'number';
     case 'libraryGovernance.undoBatch':
       return isNonEmptyString(value.batchId, 160) && typeof value.revertedCount === 'number';
     case 'libraryGovernance.listBatches':
@@ -598,11 +828,19 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
     case 'libraryGovernance.deleteArtistAlias':
       return typeof value.deleted === 'boolean';
     case 'libraryGovernance.searchAlbumCovers':
+    case 'libraryGovernance.listLocalCoverCandidates':
       return Array.isArray(value.candidates);
     case 'libraryGovernance.applyAlbumCover':
+    case 'libraryGovernance.applyLocalAlbumCover':
       return typeof value.applied === 'boolean' && typeof value.filePath === 'string';
+    case 'libraryGovernance.startArtworkBatch':
+    case 'libraryGovernance.stopArtworkBatch':
+    case 'libraryGovernance.getArtworkBatchStatus':
+      return typeof value.state === 'string' && typeof value.totalAlbums === 'number';
     case 'libraryGovernance.setTrackRole':
       return isNonEmptyString(value.trackId, 256) && isLibraryGovernanceTrackRole(value.role);
+    case 'libraryGovernance.resolvePath':
+      return isNonEmptyString(value.fullPath, 4096) && typeof value.exists === 'boolean';
     case 'libraryGovernance.previewCueSplit':
       return isNonEmptyString(value.trackId, 256) && Array.isArray(value.tracks);
     case 'libraryGovernance.splitWholeDisc':
@@ -614,12 +852,26 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
     case 'libraryGovernance.searchOnlineAlbums':
       return Array.isArray(value.candidates);
     case 'libraryGovernance.buildVirtualCue':
+    case 'libraryGovernance.buildSilenceOnlyVirtualCue':
       return isNonEmptyString(value.trackId, 256) && Array.isArray(value.tracks);
     case 'libraryGovernance.applyVirtualCueSplit':
       return isNonEmptyString(value.trackId, 256) && Array.isArray(value.createdFiles);
     case 'libraryGovernance.previewFolderAlign':
       return typeof value.matchedCount === 'number' && Array.isArray(value.items);
-    case 'libraryGovernance.applyFolderAlign':
-      return isNonEmptyString(value.batchId, 160) && typeof value.affectedCount === 'number';
+    case 'libraryGovernance.listMultiEditionGroups':
+      return typeof value.total === 'number' && Array.isArray(value.items);
+    case 'libraryGovernance.setPrimaryEdition':
+      return isNonEmptyString(value.groupKey, 300);
+    case 'libraryGovernance.searchTrackLyrics':
+      return Array.isArray(value.candidates);
+    case 'libraryGovernance.applyTrackLyrics':
+      return typeof value.written === 'boolean' && typeof value.lrcFilePath === 'string';
+    case 'libraryGovernance.startLyricsBatch':
+    case 'libraryGovernance.stopLyricsBatch':
+    case 'libraryGovernance.getLyricsBatchStatus':
+      return typeof value.state === 'string' && typeof value.totalTracks === 'number';
+    case 'libraryGovernance.exportSnapshot':
+    case 'libraryGovernance.importSnapshot':
+      return isNonEmptyString(value.filePath, 4096) && typeof value.overlaysCount === 'number';
   }
 }

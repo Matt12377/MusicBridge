@@ -1081,7 +1081,7 @@ export class CoreSupervisor {
       ? PREPARED_FILE_REQUEST_TIMEOUT_MS
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         ? PLAYBACK_REQUEST_TIMEOUT_MS
-      : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth'].includes(command)
+      : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS

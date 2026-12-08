@@ -2381,6 +2381,64 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:apply-folder-align', (event, payload: unknown) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.applyFolderAlign', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyFolderAlign'])),
   )
+  registerPerformanceHandler('libraryGovernance:list-local-cover-candidates', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listLocalCoverCandidates', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listLocalCoverCandidates'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-local-album-cover', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyLocalAlbumCover', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyLocalAlbumCover'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-artwork-batch', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startArtworkBatch', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startArtworkBatch'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-artwork-batch', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopArtworkBatch', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:artwork-batch-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getArtworkBatchStatus', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:update-track-metadata', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.updateTrackMetadata', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.updateTrackMetadata'])),
+  )
+  registerPerformanceHandler('libraryGovernance:reveal-in-finder', (event, payload: unknown) =>
+    invokeCore(event, async () => {
+      const resolved = await supervisor.request('libraryGovernance.resolvePath', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.resolvePath'])
+      if (!resolved.exists) {
+        return { revealed: false, fullPath: resolved.fullPath }
+      }
+      shell.showItemInFolder(resolved.fullPath)
+      return { revealed: true, fullPath: resolved.fullPath }
+    }),
+  )
+  registerPerformanceHandler('libraryGovernance:build-silence-only-virtual-cue', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.buildSilenceOnlyVirtualCue', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.buildSilenceOnlyVirtualCue'])),
+  )
+  registerPerformanceHandler('libraryGovernance:list-multi-edition-groups', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listMultiEditionGroups', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listMultiEditionGroups'])),
+  )
+  registerPerformanceHandler('libraryGovernance:set-primary-edition', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.setPrimaryEdition', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.setPrimaryEdition'])),
+  )
+  registerPerformanceHandler('libraryGovernance:search-track-lyrics', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.searchTrackLyrics', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.searchTrackLyrics'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-track-lyrics', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyTrackLyrics', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyTrackLyrics'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-lyrics-batch', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startLyricsBatch', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startLyricsBatch'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-lyrics-batch', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopLyricsBatch', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:lyrics-batch-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getLyricsBatchStatus', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:export-snapshot', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.exportSnapshot', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.exportSnapshot'])),
+  )
+  registerPerformanceHandler('libraryGovernance:import-snapshot', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.importSnapshot', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.importSnapshot'])),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

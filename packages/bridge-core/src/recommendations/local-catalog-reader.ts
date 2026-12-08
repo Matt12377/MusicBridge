@@ -21,6 +21,7 @@ export interface LocalCatalogCandidateTrack {
   isCueSegment: boolean;
   playableDirect: boolean;
   editionLabel?: string;
+  isPinnedPrimary?: boolean;
   rootPath?: string;
   relativePath?: string;
   artworkContentHash?: string;
@@ -121,6 +122,7 @@ function applyGovernanceOverlay(
   track: LocalCatalogCandidateTrack,
   overlay: TrackGovernanceOverlayRecord | undefined,
   duration: DurationCacheRecord | undefined,
+  pinnedPrimaryDirs?: ReadonlySet<string>,
 ): LocalCatalogCandidateTrack | null {
   if (overlay?.role === 'whole_disc_master') {
     return null;
@@ -134,12 +136,18 @@ function applyGovernanceOverlay(
   const year = overlay?.year ?? track.year;
   const cachedDurationMs = duration && duration.durationMs > 0 ? duration.durationMs : undefined;
   const durationMs = track.durationMs ?? cachedDurationMs;
+  const relDirRaw = track.relativePath && track.relativePath.includes('/')
+    ? track.relativePath.slice(0, track.relativePath.lastIndexOf('/'))
+    : '';
+  const parentDirRaw = relDirRaw.includes('/') ? relDirRaw.slice(0, relDirRaw.lastIndexOf('/')) : '';
+  const isPinnedPrimary = Boolean(
+    pinnedPrimaryDirs
+    && ((relDirRaw && pinnedPrimaryDirs.has(relDirRaw)) || (parentDirRaw && pinnedPrimaryDirs.has(parentDirRaw))),
+  );
   // 优先使用治理侧库提取的独立版本徽章；若尚未批量提取，实时只读从路径/专辑名提取版本徽章
   let richEdition = overlay?.editionLabel;
   if (!richEdition) {
-    const relDir = track.relativePath && track.relativePath.includes('/')
-      ? track.relativePath.slice(0, track.relativePath.lastIndexOf('/')).replace(/\//gu, ' ')
-      : '';
+    const relDir = relDirRaw.replace(/\//gu, ' ');
     richEdition = extractAlbumAndEdition(`${relDir} ${album ?? ''}`, artists[0]).editionLabel;
   }
   const editionLabel = richEdition
@@ -153,6 +161,7 @@ function applyGovernanceOverlay(
     ...(year !== undefined ? { year } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(editionLabel ? { editionLabel } : {}),
+    ...(isPinnedPrimary ? { isPinnedPrimary: true } : {}),
   };
 }
 
@@ -196,18 +205,20 @@ export function createReadOnlyLocalCatalogReader(
     overlays: Map<string, TrackGovernanceOverlayRecord>;
     durations: Map<string, DurationCacheRecord>;
     artworkOverrides: Map<string, ArtworkOverrideRecord>;
+    pinnedPrimaryDirs: Set<string>;
   } {
     if (!governanceStore) {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
     }
     try {
       return {
         overlays: governanceStore.getAllOverlays(),
         durations: governanceStore.getAllDurations(),
         artworkOverrides: governanceStore.getAllArtworkOverrides(),
+        pinnedPrimaryDirs: governanceStore.getPinnedPrimaryDirKeys(),
       };
     } catch {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
     }
   }
 
@@ -480,6 +491,7 @@ export function createReadOnlyLocalCatalogReader(
             rawParsed,
             gov.overlays.get(row.id),
             gov.durations.get(row.asset_id),
+            gov.pinnedPrimaryDirs,
           );
           if (!parsed) continue;
           if (row.catalog_root_id && row.relative && gov.artworkOverrides.size > 0) {
@@ -533,7 +545,7 @@ export function createReadOnlyLocalCatalogReader(
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
             if (!rawParsed) continue;
-            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
+            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
             if (!parsed) continue;
             seen.add(row.id);
             results.push(parsed);
@@ -576,7 +588,7 @@ export function createReadOnlyLocalCatalogReader(
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
             if (!rawParsed) continue;
-            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
+            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
             if (!parsed) continue;
             if (parsed.artists.some(a => excludeArtists.has(a.toLocaleLowerCase()))) continue;
             seen.add(row.id);
@@ -621,7 +633,7 @@ export function createReadOnlyLocalCatalogReader(
           const row = rows[i]!;
           const rawParsed = parseTrackRow(row);
           if (!rawParsed) continue;
-          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
+          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
           if (parsed) results.push(parsed);
         }
         return results;

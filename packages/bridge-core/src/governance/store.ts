@@ -47,6 +47,14 @@ export interface ArtworkOverrideRecord {
   updatedAt: number;
 }
 
+export interface PrimaryEditionRecord {
+  groupKey: string;
+  rootId: string;
+  relativeDir: string;
+  editionLabel?: string;
+  updatedAt: number;
+}
+
 export function normalizeArtistAliasKey(raw: string): string {
   return raw
     .normalize('NFKC')
@@ -246,6 +254,15 @@ export class LibraryGovernanceStore {
         updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_art_root_dir ON artwork_overrides(root_id, relative_dir);
+
+      CREATE TABLE IF NOT EXISTS album_primary_edition (
+        group_key TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        edition_label TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_primary_dir ON album_primary_edition(root_id, relative_dir);
     `);
 
     // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 edition_label
@@ -333,11 +350,11 @@ export class LibraryGovernanceStore {
       artist?: string;
       canonicalArtist?: string;
       album?: string;
-      year?: number;
+      year?: number | null;
       language?: string;
       region?: string;
       editionKind?: string;
-      editionLabel?: string;
+      editionLabel?: string | null;
       confidence: number;
       ruleSource: string;
     }[];
@@ -377,10 +394,10 @@ export class LibraryGovernanceStore {
       for (const patch of options.patches) {
         const existing = selectExisting.get(patch.trackId) as Record<string, unknown> | undefined;
         snapshots.push({ trackId: patch.trackId, before: existing ? { ...existing } : null });
-        const strOrNull = (val: string | undefined, prev: unknown): string | null =>
-          val !== undefined ? val : (typeof prev === 'string' ? prev : null);
-        const numOrNull = (val: number | undefined, prev: unknown): number | null =>
-          val !== undefined ? val : (typeof prev === 'number' ? prev : null);
+        const strOrNull = (val: string | null | undefined, prev: unknown): string | null =>
+          val === null ? null : val !== undefined ? val : (typeof prev === 'string' ? prev : null);
+        const numOrNull = (val: number | null | undefined, prev: unknown): number | null =>
+          val === null ? null : val !== undefined ? val : (typeof prev === 'number' ? prev : null);
         upsert.run(
           patch.trackId,
           patch.role ?? (typeof existing?.role === 'string' ? existing.role : 'playable_track'),
@@ -644,5 +661,57 @@ export class LibraryGovernanceStore {
       rec.height,
       rec.updatedAt,
     );
+  }
+
+  getAllPrimaryEditions(): Map<string, PrimaryEditionRecord> {
+    const rows = this.db.prepare('SELECT * FROM album_primary_edition').all() as Array<{
+      group_key: string;
+      root_id: string;
+      relative_dir: string;
+      edition_label: string | null;
+      updated_at: number;
+    }>;
+    const map = new Map<string, PrimaryEditionRecord>();
+    for (const r of rows) {
+      map.set(r.group_key, {
+        groupKey: r.group_key,
+        rootId: r.root_id,
+        relativeDir: r.relative_dir,
+        ...(r.edition_label ? { editionLabel: r.edition_label } : {}),
+        updatedAt: r.updated_at,
+      });
+    }
+    return map;
+  }
+
+  getPinnedPrimaryDirKeys(): Set<string> {
+    const rows = this.db.prepare('SELECT root_id, relative_dir FROM album_primary_edition').all() as Array<{
+      root_id: string;
+      relative_dir: string;
+    }>;
+    const set = new Set<string>();
+    for (const r of rows) {
+      set.add(`${r.root_id}\0${r.relative_dir}`);
+      // 同时按相对目录名索引，便于不同机器或本地推荐路径比对
+      set.add(r.relative_dir);
+    }
+    return set;
+  }
+
+  setPrimaryEdition(rec: PrimaryEditionRecord): void {
+    this.db.prepare(`
+      INSERT INTO album_primary_edition (group_key, root_id, relative_dir, edition_label, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(group_key) DO UPDATE SET
+        root_id = excluded.root_id,
+        relative_dir = excluded.relative_dir,
+        edition_label = excluded.edition_label,
+        updated_at = excluded.updated_at
+    `).run(rec.groupKey, rec.rootId, rec.relativeDir, rec.editionLabel ?? null, rec.updatedAt);
+  }
+
+  clearPrimaryEdition(groupKey: string): boolean {
+    const info = this.db.prepare('DELETE FROM album_primary_edition WHERE group_key = ?').run(groupKey);
+    return Number(info.changes) > 0;
   }
 }

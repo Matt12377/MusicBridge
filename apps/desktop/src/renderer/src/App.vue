@@ -1774,6 +1774,41 @@ const libraryGovernance = useLibraryGovernance({
   },
 })
 const removingGovernanceRootId = ref('')
+const rescanningGovernanceLibrary = ref(false)
+async function rescanGovernanceLibrary(): Promise<void> {
+  if (rescanningGovernanceLibrary.value) return
+  rescanningGovernanceLibrary.value = true
+  try {
+    const roots = await window.musicBridge.listLocalLibraryRoots()
+    const onlineRoots = roots.filter(r => r.root.role === 'library' && r.availability === 'ONLINE')
+    if (onlineRoots.length === 0) {
+      showToast('当前没有在线的本地曲库目录可供增量重扫')
+      return
+    }
+    let started = 0
+    for (const entry of onlineRoots) {
+      try {
+        await window.musicBridge.localLibraryScan('localScan.start', {
+          commandId: crypto.randomUUID(),
+          libraryRootId: entry.root.id,
+          expectedRootRevision: entry.root.revision,
+        })
+        started += 1
+      } catch {
+        // 个别目录已在扫描中时继续触发其余目录
+      }
+    }
+    if (started > 0) {
+      showToast(`已启动 ${started} 个本地曲库目录的增量重扫，完成后将自动同步新分轨与新封面`)
+    } else {
+      showToast('本地曲库增量扫描已在进行中')
+    }
+  } catch (error) {
+    recordActionError(error)
+  } finally {
+    rescanningGovernanceLibrary.value = false
+  }
+}
 async function removeOverlappingGovernanceRoot(rootId: string): Promise<void> {
   if (!rootId || removingGovernanceRootId.value) return
   removingGovernanceRootId.value = rootId
@@ -2708,9 +2743,11 @@ onUnmounted(() => {
           :cover-target="libraryGovernance.coverTarget.value"
           :cover-search-query="libraryGovernance.coverSearchQuery.value"
           :cover-candidates="libraryGovernance.coverCandidates.value"
+          :local-cover-candidates="libraryGovernance.localCoverCandidates.value"
           :cover-searching="libraryGovernance.coverSearching.value"
           :cover-applying-url="libraryGovernance.coverApplyingUrl.value"
           :cover-overwrite-existing="libraryGovernance.coverOverwriteExisting.value"
+          :artwork-batch-job="libraryGovernance.artworkBatchJob.value"
           :duration-job="libraryGovernance.durationJob.value"
           :cue-split-preview="libraryGovernance.cueSplitPreview.value"
           :cue-split-preview-loading="libraryGovernance.cueSplitPreviewLoading.value"
@@ -2731,9 +2768,25 @@ onUnmounted(() => {
           :folder-align-preview="libraryGovernance.folderAlignPreview.value"
           :folder-align-loading="libraryGovernance.folderAlignLoading.value"
           :folder-align-applying="libraryGovernance.folderAlignApplying.value"
+          :manual-edit-target="libraryGovernance.manualEditTarget.value"
+          :manual-edit-saving="libraryGovernance.manualEditSaving.value"
+          :multi-edition-page="libraryGovernance.multiEditionPage.value"
+          :multi-edition-loading="libraryGovernance.multiEditionLoading.value"
+          :pinning-group-key="libraryGovernance.pinningGroupKey.value"
+          :lyrics-target="libraryGovernance.lyricsTarget.value"
+          :lyrics-search-query="libraryGovernance.lyricsSearchQuery.value"
+          :lyrics-candidates="libraryGovernance.lyricsCandidates.value"
+          :lyrics-searching="libraryGovernance.lyricsSearching.value"
+          :lyrics-applying-id="libraryGovernance.lyricsApplyingId.value"
+          :lyrics-overwrite-existing="libraryGovernance.lyricsOverwriteExisting.value"
+          :lyrics-batch-job="libraryGovernance.lyricsBatchJob.value"
+          :snapshot-sync-busy="libraryGovernance.snapshotSyncBusy.value"
+          :last-snapshot-sync="libraryGovernance.lastSnapshotSync.value"
+          :rescanning-library="rescanningGovernanceLibrary"
           :removing-root-id="removingGovernanceRootId"
           @back="navigateCatalogSource({ type: 'local-hub' })"
           @refresh="libraryGovernance.loadHealth(true)"
+          @rescan-library="rescanGovernanceLibrary"
           @select-bucket="libraryGovernance.selectBucket"
           @search-issues="libraryGovernance.searchIssues"
           @load-more="libraryGovernance.loadMoreIssues"
@@ -2744,7 +2797,7 @@ onUnmounted(() => {
           @start-duration-scan="libraryGovernance.startDurationScan"
           @stop-duration-scan="libraryGovernance.stopDurationScan"
           @load-artist-aliases="libraryGovernance.loadArtistAliases"
-          @add-artist-alias="p => libraryGovernance.addArtistAlias(p.aliasDisplay, p.canonicalName)"
+          @add-artist-alias="libraryGovernance.addArtistAlias($event.aliasDisplay, $event.canonicalName)"
           @remove-artist-alias="libraryGovernance.removeArtistAlias"
           @toggle-track-role="libraryGovernance.toggleTrackRole"
           @open-cover-picker="libraryGovernance.openCoverPicker"
@@ -2753,6 +2806,9 @@ onUnmounted(() => {
           @update:cover-overwrite-existing="libraryGovernance.coverOverwriteExisting.value = $event"
           @search-covers="libraryGovernance.searchCovers()"
           @apply-cover="libraryGovernance.applyCover"
+          @apply-custom-cover="libraryGovernance.applyCustomLocalCover"
+          @start-artwork-batch="libraryGovernance.startArtworkBatch"
+          @stop-artwork-batch="libraryGovernance.stopArtworkBatch"
           @remove-overlapping-root="removeOverlappingGovernanceRoot"
           @open-cue-split-preview="libraryGovernance.openCueSplitPreview"
           @close-cue-split-preview="libraryGovernance.closeCueSplitPreview"
@@ -2765,6 +2821,7 @@ onUnmounted(() => {
           @update:virtual-cue-search-query="libraryGovernance.virtualCueSearchQuery.value = $event"
           @search-online-albums="libraryGovernance.searchOnlineAlbums"
           @select-virtual-cue-album="libraryGovernance.selectVirtualCueAlbum"
+          @build-silence-only-virtual-cue="libraryGovernance.buildSilenceOnlyVirtualCue"
           @back-virtual-cue-albums="libraryGovernance.virtualCuePlan.value = null"
           @update:virtual-cue-write-file="libraryGovernance.virtualCueWriteFile.value = $event"
           @update:virtual-cue-mark-master="libraryGovernance.virtualCueMarkMaster.value = $event"
@@ -2775,6 +2832,22 @@ onUnmounted(() => {
           @select-folder-align-album="libraryGovernance.selectFolderAlignAlbum"
           @back-folder-align-albums="libraryGovernance.folderAlignPreview.value = null"
           @confirm-folder-align="libraryGovernance.confirmFolderAlign"
+          @reveal-in-finder="libraryGovernance.revealInFinder"
+          @open-manual-edit="libraryGovernance.openManualEdit"
+          @close-manual-edit="libraryGovernance.closeManualEdit"
+          @save-manual-edit="libraryGovernance.saveManualEdit"
+          @load-more-multi-editions="libraryGovernance.loadMoreMultiEditions"
+          @pin-primary-edition="libraryGovernance.pinPrimaryEdition($event.groupKey, $event.edition, $event.clear)"
+          @open-lyrics-modal="libraryGovernance.openLyricsModal"
+          @close-lyrics-modal="libraryGovernance.closeLyricsModal"
+          @update:lyrics-search-query="libraryGovernance.lyricsSearchQuery.value = $event"
+          @update:lyrics-overwrite-existing="libraryGovernance.lyricsOverwriteExisting.value = $event"
+          @search-lyrics="libraryGovernance.searchLyrics()"
+          @apply-lyrics="libraryGovernance.applyLyrics"
+          @start-lyrics-batch="libraryGovernance.startLyricsBatch()"
+          @stop-lyrics-batch="libraryGovernance.stopLyricsBatch"
+          @export-snapshot="libraryGovernance.exportGovernanceSnapshot()"
+          @import-snapshot="libraryGovernance.importGovernanceSnapshot()"
         />
 
         <RoonHubView

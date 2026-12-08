@@ -1,18 +1,26 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import type { AppendMasterDraftRequest, DraftProgramType, MasterDraft, RoonLibraryItem } from '@music-bridge/contracts'
+import type { AppendMasterDraftRequest, DraftProgramType, LibraryGovernanceIssuePage, MasterDraft, RoonLibraryItem } from '@music-bridge/contracts'
 import { nextRoonPageOffset } from '../../composables/roonLibraryPagination.js'
 import SourcePickerRelations from './SourcePickerRelations.vue'
 import { SourcePickerController, sourceRoonAvailability, sourceTabForKey, type SourceTab, type SourcePickerState } from './source-picker-controller'
 const props = defineProps<{ draft?: MasterDraft; busy: boolean; pending: boolean; error: string; inline?: boolean }>()
 const emit = defineEmits<{ close: []; retry: []; confirm: [request: AppendMasterDraftRequest] }>()
 const api = window.musicBridge
-const dialog = ref<HTMLDialogElement>(), title = ref('我的录音精选'), programType = ref<DraftProgramType>('compilation'), query = ref(''), relationQuery = ref(''), confirmed = ref(false)
+const dialog = ref<HTMLDialogElement>(), title = ref('我的录音精选'), programType = ref<DraftProgramType>('compilation'), query = ref(''), relationQuery = ref(''), masterQuery = ref(''), confirmed = ref(false)
 const controller = new SourcePickerController(api, value => { state.value = value })
 const state = shallowRef<SourcePickerState>(controller.state)
 const submitting = ref(false), blocked = computed(() => props.busy || props.pending || submitting.value)
 const selected = computed(() => state.value.selected), hasStaleSelection = computed(() => selected.value.some(item => item.stale))
-const tabs: readonly { id: SourceTab; label: string }[] = [{ id: 'roon', label: 'Roon 浏览' }, { id: 'relations', label: '已登记收藏关系' }]
+const mastersPage = shallowRef<LibraryGovernanceIssuePage | null>(null)
+const mastersLoading = ref(false)
+const mastersError = ref('')
+const tabs: readonly { id: SourceTab; label: string }[] = [
+  { id: 'roon', label: 'Roon 浏览' },
+  { id: 'relations', label: '已登记收藏关系' },
+  { id: 'masters', label: '本地整轨母带' },
+]
+const tabOrder: readonly SourceTab[] = ['roon', 'relations', 'masters']
 let alive = true, trigger: HTMLElement | null = null, unsubscribe: (() => void) | undefined, lastDigitalId = ''
 function focus(selector: string): void { if (alive) dialog.value?.querySelector<HTMLElement>(selector)?.focus() }
 async function loadAlbums(offset = 0): Promise<void> {
@@ -25,6 +33,36 @@ async function loadTracks(item: RoonLibraryItem, offset = 0): Promise<void> {
   if (state.value.tab === 'roon' && state.value.album?.reference === item.reference) focus('[data-tracks-heading]')
 }
 async function loadMatrix(offset = 0): Promise<void> { if (!blocked.value) await controller.loadMatrix(relationQuery.value.trim(), offset) }
+async function loadMasters(offset = 0): Promise<void> {
+  if (blocked.value) return
+  const gov = api.libraryGovernance
+  if (!gov) { mastersError.value = '本地曲库治理索引尚未就绪。'; return }
+  mastersLoading.value = true
+  mastersError.value = ''
+  try {
+    mastersPage.value = await gov.listIssues({
+      bucket: 'whole-disc-with-splits',
+      ...(masterQuery.value.trim() ? { query: masterQuery.value.trim() } : {}),
+      offset,
+      limit: 30,
+    })
+  } catch (err) {
+    mastersError.value = err instanceof Error ? err.message : '无法读取本地整轨母带索引'
+  } finally {
+    mastersLoading.value = false
+  }
+}
+async function revealMasterInFinder(rootId?: string, relativePath?: string): Promise<void> {
+  if (!rootId || !relativePath) return
+  try { await api.libraryGovernance?.revealInFinder?.({ rootId, relativePath }) } catch { /* ignore */ }
+}
+async function searchMasterInRoon(artist?: string, album?: string, fallback?: string): Promise<void> {
+  const search = [artist, album].filter(Boolean).join(' ').trim() || (fallback ?? '').trim()
+  if (!search) return
+  query.value = search
+  controller.setTab('roon')
+  await loadAlbums(0)
+}
 async function openDigital(id: string): Promise<void> {
   if (blocked.value) return
   lastDigitalId = id
@@ -43,9 +81,10 @@ async function changeTab(tab: SourceTab): Promise<void> {
   controller.setTab(tab)
   if (tab === 'relations' && !state.value.matrix && !state.value.digital) void loadMatrix()
   else if (tab === 'roon' && !state.value.albums) void loadAlbums()
+  else if (tab === 'masters' && !mastersPage.value) void loadMasters(0)
 }
 function tabKey(event: KeyboardEvent): void {
-  const tab = sourceTabForKey(state.value.tab, event.key)
+  const tab = sourceTabForKey(state.value.tab, event.key, tabOrder)
   if (!tab || blocked.value) return
   event.preventDefault()
   void changeTab(tab)
@@ -108,6 +147,30 @@ onUnmounted(() => { unsubscribe = undefined })
       <section v-for="tab in tabs" v-show="state.tab === tab.id" :id="`source-panel-${tab.id}`" :key="tab.id" role="tabpanel" :aria-labelledby="`source-tab-${tab.id}`">
         <template v-if="state.tab === tab.id">
           <SourcePickerRelations v-if="tab.id === 'relations' && !state.album" v-model:query="relationQuery" :state="state" :blocked="blocked" @load="loadMatrix" @open="openDigital" @tracks="relationTracks()" @back="backToMatrix" @refresh="state.digital && openDigital(state.digital.album.id)" />
+          <template v-else-if="tab.id === 'masters'">
+            <p>已原样保留的全部本地整轨母带（WAV / APE / FLAC + CUE），可一键定位源文件或跳至 Roon 搜索入稿。</p>
+            <form @submit.prevent="loadMasters(0)"><label>检索整轨母带<input v-model.trim="masterQuery" maxlength="240" placeholder="艺人、专辑或文件名"></label><button :disabled="mastersLoading">搜索母带</button></form>
+            <p v-if="mastersLoading" role="status">正在读取本地整轨母带索引…</p>
+            <p v-if="mastersError" role="alert">{{ mastersError }}</p>
+            <div v-if="mastersPage" class="masters-list">
+              <div v-for="item in mastersPage.items" :key="item.id" class="master-row">
+                <div class="master-info">
+                  <strong>{{ item.album || item.title }}</strong>
+                  <small>{{ [item.artist, item.audioFormat?.toUpperCase(), item.relativePath].filter(Boolean).join(' · ') }}</small>
+                </div>
+                <div class="master-actions">
+                  <button type="button" @click="searchMasterInRoon(item.artist, item.album, item.title)">在 Roon 搜此母带</button>
+                  <button v-if="item.rootId && item.relativePath" type="button" @click="revealMasterInFinder(item.rootId, item.relativePath)">Finder</button>
+                </div>
+              </div>
+              <p v-if="!mastersLoading && !mastersPage.items.length">没有匹配的本地整轨母带。</p>
+              <nav aria-label="本地整轨母带分页">
+                <small>共 {{ mastersPage.total }} 张母带</small>
+                <button type="button" :disabled="mastersLoading || mastersPage.offset === 0" @click="loadMasters(Math.max(0, mastersPage.offset - mastersPage.limit))">上一页</button>
+                <button type="button" :disabled="mastersLoading || mastersPage.offset + mastersPage.items.length >= mastersPage.total" @click="loadMasters(mastersPage.offset + mastersPage.limit)">下一页</button>
+              </nav>
+            </div>
+          </template>
           <template v-else-if="!state.album">
             <form @submit.prevent="loadAlbums()"><label>搜索专辑<input v-model.trim="query" maxlength="240" placeholder="专辑或艺术家"></label><button :disabled="state.loading">搜索 / 浏览</button></form>
             <div class="albums"><button v-for="item in state.albums?.items" :key="item.reference" class="album" :data-album-reference="item.reference" :aria-label="`查看曲目 ${item.title}`" @click="loadTracks(item)"><strong>{{ item.title }}</strong><small>{{ [item.artist, item.year, item.version].filter(Boolean).join(' · ') || '版本待核实' }}</small></button></div>
@@ -135,4 +198,8 @@ dialog{box-sizing:border-box;width:min(780px,calc(100vw - 32px));max-height:calc
 .source-picker.is-inline{position:static;display:block;box-sizing:border-box;width:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:transparent;overflow:visible}
 .source-picker.is-inline {padding:clamp(16px,2.4vw,30px);border:1px solid var(--mb-divider);border-radius:16px;background:var(--mb-glass-surface,var(--mb-bg-base));}
 .source-picker header h2 {margin:0;}
+.masters-list{display:flex;flex-direction:column;gap:10px;margin-top:12px}
+.master-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid var(--mb-glass-border);border-radius:10px;flex-wrap:wrap}
+.master-info{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.master-actions{display:flex;gap:8px;flex-wrap:wrap}
 </style>

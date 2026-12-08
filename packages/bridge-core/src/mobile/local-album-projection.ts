@@ -21,6 +21,7 @@ import { MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCa
   type MobileOwnerCatalogSelectedRequest, type MobileOwnerCatalogSelectedSnapshot } from './types.js';
 import { isMobileOwnerCatalogSelectedRequest } from './owner-protocol.js';
 import { projectMobileOwnerLocalTrack } from './catalog-service.js';
+import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 
 type ProjectionRow = LocalAlbumSqlMobileRow | MobileProjectionRow;
 type GroupHeader = Pick<ProjectionRow, 'album' | 'groupHash' | 'artworkSourceRevision'>;
@@ -40,6 +41,7 @@ export function createMobileLocalAlbumProjection(options: {
   localAlbums: MobileLocalAlbums; playbackAvailable?(detail: LocalLibraryTrackDetail): boolean;
   playbackAvailableAsync?(detail: LocalLibraryTrackDetail): Promise<boolean>;
   dsdToPcmAvailable?: () => boolean; isPlaybackBusy?: () => boolean;
+  governanceProjector?: GovernanceOverlayProjector;
 }) {
   const { collection, datasetId, ownerEpoch, localAlbums } = options;
   // 只约束跨yield暂存的纯准备量；超界回原同步整页，不改变任何公开容量。
@@ -145,7 +147,10 @@ export function createMobileLocalAlbumProjection(options: {
       : mobileArtworkId(datasetId, row.album.id, row.artworkSourceRevision);
   }
   function album(row: GroupHeader, legacyEditionId: string | null = null): MobileAlbum {
-    const artworkId = cover(row), summary = row.album;
+    const artworkId = cover(row);
+    const summary = options.governanceProjector
+      ? options.governanceProjector.projectLocalAlbumSummary(row.album)
+      : row.album;
     const result = mobileCatalogResponseSnapshot('album', {
       id: legacyEditionId === null ? mobileAlbumId(datasetId, summary.rootId, summary.id) : `la:${datasetId}:${legacyEditionId}`,
       title: summary.title, artists: [...summary.artists], source: 'local', editionLabel: summary.versionLabel ?? '',
@@ -185,13 +190,33 @@ export function createMobileLocalAlbumProjection(options: {
       const duration = ((end - start) * 1000n + rate / 2n) / rate;
       if (duration > BigInt(Number.MAX_SAFE_INTEGER)) return unavailable(); return Number(duration);
     }, rowOrdinal);
+    const rawArtists = localMetadataArtists(detail.metadata.effective);
+    const projectedMobile = options.governanceProjector
+      ? options.governanceProjector.projectMobileTrackFields({
+        trackId: detail.track.id,
+        assetId: detail.asset.id,
+        title,
+        artists: rawArtists,
+        editionLabel: row.album.versionLabel ?? '',
+        durationMs,
+      })
+      : { title, artists: rawArtists, editionLabel: row.album.versionLabel ?? '', durationMs };
+    const effectiveTitle = projectedMobile.title;
+    const effectiveArtists = projectedMobile.artists;
+    const effectiveEditionLabel = projectedMobile.editionLabel;
     // 没有准确时长时保留本地展示行，不补零、不按文件大小猜测，也不授予播放资格。
-    const duration = catalogTraceStep('owner.item.duration', () => durationMs, rowOrdinal);
-    const audio = catalogTraceStep('owner.item.audio-map', () => { const mapped = mapMobileFileAudioParameters(detail.fileParameters); if (!mapped.ok) return unavailable(); return mapped; }, rowOrdinal);
+    const duration = catalogTraceStep('owner.item.duration', () => projectedMobile.durationMs, rowOrdinal);
+    const effectiveFileParams = duration !== null && detail.fileParameters.durationMs === null
+      ? { ...detail.fileParameters, durationMs: duration }
+      : detail.fileParameters;
+    const detailForAvailability = effectiveFileParams === detail.fileParameters
+      ? detail
+      : { ...detail, fileParameters: effectiveFileParams };
+    const audio = catalogTraceStep('owner.item.audio-map', () => { const mapped = mapMobileFileAudioParameters(effectiveFileParams); if (!mapped.ok) return unavailable(); return mapped; }, rowOrdinal);
     const content = catalogTraceStep('owner.item.dto', () => mobileLocalContentDigest(datasetId, detail), rowOrdinal),
       artworkId = catalogTraceStep('owner.item.artwork', () => cover(row), rowOrdinal);
-    const rootId = row.album.rootId, albumKey = row.album.id, groupHash = row.groupHash, versionLabel = row.album.versionLabel;
-    retain?.({ detail, rootId, albumKey, groupHash, versionLabel, title, duration, audio: audio.value,
+    const rootId = row.album.rootId, albumKey = row.album.id, groupHash = row.groupHash, versionLabel = effectiveEditionLabel || row.album.versionLabel;
+    retain?.({ detail: detailForAvailability, rootId, albumKey, groupHash, versionLabel, title: effectiveTitle, duration, audio: audio.value,
       content, artworkId: artworkId ?? null, enabled, legacyEditionId, rowOrdinal });
     const checkAvailability = duration !== null && enabled;
     const build = (available: boolean): MobileTrack => {
@@ -199,28 +224,28 @@ export function createMobileLocalAlbumProjection(options: {
       if (legacyEditionId !== null) {
         const edition = detail.editions.find(value => value.id === legacyEditionId); if (!edition) return changed();
         // 旧引用保留公共mapper原有发行/修订守门；目录分支不向detail.editions补造关系。
-        return catalogTraceStep('owner.item.dto-validation', () => projectMobileOwnerLocalTrack({ detail, binding: {
+        return catalogTraceStep('owner.item.dto-validation', () => projectMobileOwnerLocalTrack({ detail: detailForAvailability, binding: {
           localTrackId: detail.track.id, assetId: detail.asset.id, fileRevision: detail.asset.fileRevision,
           selectionRevision: detail.track.selectionRevision, segmentId: segment?.id ?? null,
           editionId: legacyEditionId, editionRevision: edition.revision,
           trackId: `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`, sourceItemId: `ls:${datasetId}:${detail.asset.id}`,
           albumId: `la:${datasetId}:${legacyEditionId}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
-        }, projection: { title, artists: localMetadataArtists(detail.metadata.effective),
-          editionLabel: edition.edition, availability,
+        }, projection: { title: effectiveTitle, artists: effectiveArtists,
+          editionLabel: effectiveEditionLabel || edition.edition, availability,
           ...(artworkId === undefined ? {} : { artworkId }) } }), rowOrdinal);
       }
       const result = catalogTraceStep('owner.item.dto-validation', () => mobileCatalogResponseSnapshot('track', {
         id: legacyEditionId === null ? mobileTrackId(datasetId, detail.track.id, groupHash) : `lt:${datasetId}:${detail.track.id}:${legacyEditionId}`,
-        title, artists: localMetadataArtists(detail.metadata.effective),
+        title: effectiveTitle, artists: effectiveArtists,
         albumId: legacyEditionId === null ? mobileAlbumId(datasetId, rootId, albumKey) : `la:${datasetId}:${legacyEditionId}`,
         source: 'local', sourceItemId: `ls:${datasetId}:${detail.asset.id}`, versionId: `lv:${content}`, contentRevision: `lc:${content}`,
-        editionLabel: versionLabel ?? '', durationMs: duration, audio: audio.value,
+        editionLabel: effectiveEditionLabel, durationMs: duration, audio: audio.value,
         availability,
         ...(artworkId === undefined ? {} : { artworkId }),
       }), rowOrdinal);
       return catalogTraceStep('owner.item.dto', () => { if (!result.ok) return unavailable(); return result.value; }, rowOrdinal);
     };
-    return { detail, checkAvailability, rowOrdinal, build };
+    return { detail: detailForAvailability, checkAvailability, rowOrdinal, build };
   }
   function prepareTrack(row: ProjectionRow, enabled: boolean, legacyEditionId: string | null = null,
     rowOrdinal: number|null = null, retain?: (value: unknown) => void): () => MobileTrack {

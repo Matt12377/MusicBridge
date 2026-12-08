@@ -1,6 +1,7 @@
 import { onUnmounted, ref, shallowRef } from 'vue'
 import type {
   LibraryGovernanceArtistAliasRule,
+  LibraryGovernanceArtworkBatchJobStatus,
   LibraryGovernanceBucket,
   LibraryGovernanceCoverCandidate,
   LibraryGovernanceCueSplitJobStatus,
@@ -12,7 +13,13 @@ import type {
   LibraryGovernanceHealthReport,
   LibraryGovernanceIssueItem,
   LibraryGovernanceIssuePage,
+  LibraryGovernanceLyricsBatchJobStatus,
+  LibraryGovernanceLyricsCandidate,
+  LibraryGovernanceMultiEditionItem,
+  LibraryGovernanceMultiEditionPage,
   LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceSnapshotSyncResult,
+  LibraryGovernanceTrackRole,
   LibraryGovernanceVirtualCuePlan,
 } from '@music-bridge/contracts'
 import type { LibraryGovernancePublicApi } from '../../../../preload/api.js'
@@ -45,9 +52,11 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const coverTarget = shallowRef<LibraryGovernanceIssueItem | null>(null)
   const coverSearchQuery = ref('')
   const coverCandidates = shallowRef<readonly LibraryGovernanceCoverCandidate[]>([])
+  const localCoverCandidates = shallowRef<readonly LibraryGovernanceCoverCandidate[]>([])
   const coverSearching = ref(false)
   const coverApplyingUrl = ref('')
   const coverOverwriteExisting = ref(false)
+  const artworkBatchJob = shallowRef<LibraryGovernanceArtworkBatchJobStatus | null>(null)
 
   const durationJob = shallowRef<LibraryGovernanceDurationJobStatus | null>(null)
   const cueSplitPreview = shallowRef<LibraryGovernanceCueSplitPreview | null>(null)
@@ -67,15 +76,100 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const virtualCueWriteFile = ref(true)
   const virtualCueMarkMaster = ref(true)
 
-  // 无 CUE 已分轨目录 -> 在线专辑曲目表对齐状态
+  // 无 CUE 已分轨目录 / 无名音轨目录 -> 在线专辑曲目表对齐状态
   const folderAlignTarget = shallowRef<{ rootId: string; relativeDir: string; label: string } | null>(null)
   const folderAlignSearchQuery = ref('')
   const folderAlignPreview = shallowRef<LibraryGovernanceFolderAlignPreview | null>(null)
   const folderAlignSelectedAlbum = shallowRef<LibraryGovernanceOnlineAlbumCandidate | null>(null)
   const folderAlignLoading = ref(false)
   const folderAlignApplying = ref(false)
+
+  // 单条手工编辑标签状态
+  const manualEditTarget = shallowRef<LibraryGovernanceIssueItem | null>(null)
+  const manualEditSaving = ref(false)
+
+  // Roon 风格多版本发烧专辑分组与首选版本锁定状态
+  const multiEditionPage = shallowRef<LibraryGovernanceMultiEditionPage | null>(null)
+  const multiEditionLoading = ref(false)
+  const multiEditionQuery = ref('')
+  const pinningGroupKey = ref('')
+
+  // 同步歌词补齐（.lrc）状态
+  const lyricsTarget = shallowRef<LibraryGovernanceIssueItem | null>(null)
+  const lyricsSearchQuery = ref('')
+  const lyricsCandidates = shallowRef<readonly LibraryGovernanceLyricsCandidate[]>([])
+  const lyricsSearching = ref(false)
+  const lyricsApplyingId = ref('')
+  const lyricsOverwriteExisting = ref(false)
+  const lyricsBatchJob = shallowRef<LibraryGovernanceLyricsBatchJobStatus | null>(null)
+
+  // 双机共享 NAS 快照同步状态
+  const snapshotSyncBusy = ref(false)
+  const lastSnapshotSync = shallowRef<LibraryGovernanceSnapshotSyncResult | null>(null)
+
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let cueSplitPollTimer: ReturnType<typeof setInterval> | null = null
+  let artworkBatchPollTimer: ReturnType<typeof setInterval> | null = null
+  let lyricsBatchPollTimer: ReturnType<typeof setInterval> | null = null
+
+  function stopArtworkBatchPolling(): void {
+    if (artworkBatchPollTimer !== null) {
+      clearInterval(artworkBatchPollTimer)
+      artworkBatchPollTimer = null
+    }
+  }
+
+  function ensureArtworkBatchPolling(): void {
+    if (artworkBatchPollTimer !== null || !options.api) return
+    artworkBatchPollTimer = setInterval(async () => {
+      if (!options.api) { stopArtworkBatchPolling(); return }
+      try {
+        const status = await options.api.getArtworkBatchStatus()
+        artworkBatchJob.value = status
+        if (status.state !== 'running') {
+          stopArtworkBatchPolling()
+          if (status.state === 'completed') {
+            actionNotice.value = `批量自动补齐封面完成：成功写入 ${status.appliedCount} 张（本机提取 ${status.localExtractedCount} / 在线高置信 ${status.onlineMatchedCount}），低置信跳过 ${status.skippedLowConfidence} 张。`
+          } else if (status.state === 'stopped') {
+            actionNotice.value = `已暂停批量补图：本次已写入 ${status.appliedCount} 张封面。`
+          }
+          void loadHealth(true)
+          options.onMutated?.()
+        }
+      } catch {
+        stopArtworkBatchPolling()
+      }
+    }, 1500)
+  }
+
+  function stopLyricsBatchPolling(): void {
+    if (lyricsBatchPollTimer !== null) {
+      clearInterval(lyricsBatchPollTimer)
+      lyricsBatchPollTimer = null
+    }
+  }
+
+  function ensureLyricsBatchPolling(): void {
+    if (lyricsBatchPollTimer !== null || !options.api) return
+    lyricsBatchPollTimer = setInterval(async () => {
+      if (!options.api) { stopLyricsBatchPolling(); return }
+      try {
+        const status = await options.api.getLyricsBatchStatus()
+        lyricsBatchJob.value = status
+        if (status.state !== 'running') {
+          stopLyricsBatchPolling()
+          if (status.state === 'completed') {
+            actionNotice.value = `批量同步歌词补齐完成：写入 ${status.writtenCount} 首 .lrc，跳过 ${status.skippedCount} 首。`
+          } else if (status.state === 'stopped') {
+            actionNotice.value = `已暂停批量补齐歌词：本次已写入 ${status.writtenCount} 首 .lrc。`
+          }
+          void loadHealth(true)
+        }
+      } catch {
+        stopLyricsBatchPolling()
+      }
+    }, 1500)
+  }
 
   function stopCueSplitPolling(): void {
     if (cueSplitPollTimer !== null) {
@@ -157,6 +251,14 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       const report = await options.api.getHealth({ refresh })
       health.value = report
       durationJob.value = report.durationJob
+      if (report.artworkBatchJob) {
+        artworkBatchJob.value = report.artworkBatchJob
+        if (report.artworkBatchJob.state === 'running') ensureArtworkBatchPolling()
+      }
+      if (report.lyricsBatchJob) {
+        lyricsBatchJob.value = report.lyricsBatchJob
+        if (report.lyricsBatchJob.state === 'running') ensureLyricsBatchPolling()
+      }
       if (report.durationJob.state === 'running') {
         ensureDurationPolling()
       }
@@ -187,6 +289,9 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         if (firstWithItems) activeBucket.value = firstWithItems
       }
       await loadIssues(activeBucket.value, 0, issueQuery.value)
+      if (activeBucket.value === 'multi-editions') {
+        await loadMultiEditions(0, multiEditionQuery.value)
+      }
     } catch (err) {
       healthError.value = err instanceof Error ? err.message : '曲库体检加载失败'
     } finally {
@@ -222,11 +327,19 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   function selectBucket(bucket: LibraryGovernanceBucket): void {
     activeBucket.value = bucket
     issueQuery.value = ''
+    if (bucket === 'multi-editions') {
+      multiEditionQuery.value = ''
+      void loadMultiEditions(0, '')
+    }
     void loadIssues(bucket, 0, '')
   }
 
   function searchIssues(query: string): void {
     issueQuery.value = query
+    if (activeBucket.value === 'multi-editions') {
+      multiEditionQuery.value = query
+      void loadMultiEditions(0, query)
+    }
     void loadIssues(activeBucket.value, 0, query)
   }
 
@@ -383,14 +496,25 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       || item.relativePath.split('/').filter(Boolean).slice(-2).join(' ')
     coverSearchQuery.value = defaultQuery
     coverCandidates.value = []
-    if (defaultQuery) {
-      await searchCovers(defaultQuery)
+    localCoverCandidates.value = []
+    const tasks: Promise<unknown>[] = []
+    if (options.api && item.rootId) {
+      tasks.push(
+        options.api.listLocalCoverCandidates({ rootId: item.rootId, relativeDir: item.relativePath })
+          .then(res => { localCoverCandidates.value = res.candidates })
+          .catch(() => { localCoverCandidates.value = [] }),
+      )
     }
+    if (defaultQuery) {
+      tasks.push(searchCovers(defaultQuery))
+    }
+    await Promise.all(tasks)
   }
 
   function closeCoverPicker(): void {
     coverTarget.value = null
     coverCandidates.value = []
+    localCoverCandidates.value = []
     coverApplyingUrl.value = ''
   }
 
@@ -416,17 +540,26 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   async function applyCover(candidate: LibraryGovernanceCoverCandidate): Promise<void> {
     if (!options.api || !coverTarget.value || !coverTarget.value.rootId) return
-    coverApplyingUrl.value = candidate.imageUrl
+    coverApplyingUrl.value = candidate.id || candidate.imageUrl
     actionError.value = ''
     actionNotice.value = ''
     try {
-      const res = await options.api.applyAlbumCover({
-        rootId: coverTarget.value.rootId,
-        relativeDir: coverTarget.value.relativePath,
-        imageUrl: candidate.imageUrl,
-        sourceLabel: candidate.sourceLabel,
-        overwriteExisting: coverOverwriteExisting.value,
-      })
+      const isLocal = candidate.source === 'local-folder' || candidate.source === 'embedded'
+      const res = isLocal
+        ? await options.api.applyLocalAlbumCover({
+          rootId: coverTarget.value.rootId,
+          relativeDir: coverTarget.value.relativePath,
+          ...(candidate.localFilePath ? { localFilePath: candidate.localFilePath } : { bytesBase64: candidate.imageUrl }),
+          sourceLabel: candidate.sourceLabel,
+          overwriteExisting: coverOverwriteExisting.value,
+        })
+        : await options.api.applyAlbumCover({
+          rootId: coverTarget.value.rootId,
+          relativeDir: coverTarget.value.relativePath,
+          imageUrl: candidate.imageUrl,
+          sourceLabel: candidate.sourceLabel,
+          overwriteExisting: coverOverwriteExisting.value,
+        })
       actionNotice.value = `已将高清封面写入 ${res.filePath}（${res.width}×${res.height}），Mousa 与 Roon 均可直接识别。`
       closeCoverPicker()
       await loadHealth(true)
@@ -435,6 +568,63 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       actionError.value = err instanceof Error ? err.message : '写入封面失败'
     } finally {
       coverApplyingUrl.value = ''
+    }
+  }
+
+  async function applyCustomLocalCover(payload: { bytesBase64?: string; imageUrl?: string; sourceLabel?: string }): Promise<void> {
+    if (!options.api || !coverTarget.value || !coverTarget.value.rootId) return
+    coverApplyingUrl.value = '__custom__'
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const res = await options.api.applyLocalAlbumCover({
+        rootId: coverTarget.value.rootId,
+        relativeDir: coverTarget.value.relativePath,
+        ...(payload.bytesBase64 ? { bytesBase64: payload.bytesBase64 } : {}),
+        ...(payload.imageUrl ? { imageUrl: payload.imageUrl } : {}),
+        sourceLabel: payload.sourceLabel || '手动导入封面',
+        overwriteExisting: coverOverwriteExisting.value,
+      })
+      actionNotice.value = `已将自定义封面写入 ${res.filePath}（${res.width}×${res.height}），Mousa 与 Roon 均可直接识别。`
+      closeCoverPicker()
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '写入自定义封面失败'
+    } finally {
+      coverApplyingUrl.value = ''
+    }
+  }
+
+  async function startArtworkBatch(bucket: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork' = 'missing-artwork'): Promise<void> {
+    if (!options.api) return
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const status = await options.api.startArtworkBatch({
+        bucket,
+        overwriteExisting: bucket !== 'missing-artwork',
+      })
+      artworkBatchJob.value = status
+      if (status.state === 'running') {
+        ensureArtworkBatchPolling()
+      } else {
+        actionNotice.value = '当前分类下没有可自动补齐封面的专辑。'
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '启动批量补图失败'
+    }
+  }
+
+  async function stopArtworkBatch(): Promise<void> {
+    if (!options.api) return
+    try {
+      const status = await options.api.stopArtworkBatch()
+      artworkBatchJob.value = status
+      stopArtworkBatchPolling()
+      await loadHealth(true)
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '暂停批量补图失败'
     }
   }
 
@@ -627,10 +817,27 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  async function buildSilenceOnlyVirtualCue(): Promise<void> {
+    if (!options.api || !virtualCueTarget.value?.trackId) return
+    virtualCueBuilding.value = true
+    actionError.value = ''
+    try {
+      virtualCuePlan.value = await options.api.buildSilenceOnlyVirtualCue({
+        trackId: virtualCueTarget.value.trackId,
+      })
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '纯静音谷底扫描失败'
+    } finally {
+      virtualCueBuilding.value = false
+    }
+  }
+
   async function openFolderAlignModal(item: LibraryGovernanceIssueItem): Promise<void> {
     if (!item.rootId) return
     const idx = item.relativePath.lastIndexOf('/')
-    const relativeDir = idx >= 0 ? item.relativePath.slice(0, idx) : ''
+    const relativeDir = item.bucket === 'generic-track-names'
+      ? item.relativePath
+      : (idx >= 0 ? item.relativePath.slice(0, idx) : '')
     folderAlignTarget.value = {
       rootId: item.rootId,
       relativeDir,
@@ -696,9 +903,238 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  async function revealInFinder(item: { rootId?: string; relativePath?: string }): Promise<void> {
+    if (!options.api || !item.rootId || !item.relativePath) return
+    actionError.value = ''
+    try {
+      const res = await options.api.revealInFinder({ rootId: item.rootId, relativePath: item.relativePath })
+      if (!res.revealed) {
+        actionError.value = `磁盘路径当前不可访问（请确认硬盘或 NAS 已挂载）：${res.fullPath}`
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '无法在 Finder 中定位该文件'
+    }
+  }
+
+  function openManualEdit(item: LibraryGovernanceIssueItem): void {
+    if (!item.trackId) return
+    actionError.value = ''
+    manualEditTarget.value = item
+  }
+
+  function closeManualEdit(): void {
+    if (manualEditSaving.value) return
+    manualEditTarget.value = null
+  }
+
+  async function saveManualEdit(payload: {
+    trackId: string
+    title?: string
+    artist?: string
+    album?: string
+    year?: number | null
+    editionLabel?: string | null
+    role?: LibraryGovernanceTrackRole
+  }): Promise<void> {
+    if (!options.api || manualEditSaving.value) return
+    manualEditSaving.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const receipt = await options.api.updateTrackMetadata(payload)
+      manualEditTarget.value = null
+      actionNotice.value = `已保存「${receipt.title}」（写入独立治理库，支持一键撤回）。`
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '保存手工标签失败'
+    } finally {
+      manualEditSaving.value = false
+    }
+  }
+
+  async function loadMultiEditions(offset = 0, query = ''): Promise<void> {
+    if (!options.api) return
+    multiEditionLoading.value = true
+    try {
+      const page = await options.api.listMultiEditionGroups({
+        ...(query.trim() ? { query: query.trim() } : {}),
+        offset,
+        limit: 30,
+      })
+      if (offset > 0 && multiEditionPage.value) {
+        multiEditionPage.value = {
+          ...page,
+          items: [...multiEditionPage.value.items, ...page.items],
+        }
+      } else {
+        multiEditionPage.value = page
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '读取多版本专辑分组失败'
+    } finally {
+      multiEditionLoading.value = false
+    }
+  }
+
+  function loadMoreMultiEditions(): void {
+    const page = multiEditionPage.value
+    if (!page || !page.hasMore || multiEditionLoading.value) return
+    void loadMultiEditions(page.items.length, multiEditionQuery.value)
+  }
+
+  async function pinPrimaryEdition(groupKey: string, edition: LibraryGovernanceMultiEditionItem, clear = false): Promise<void> {
+    if (!options.api || pinningGroupKey.value) return
+    pinningGroupKey.value = groupKey
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      await options.api.setPrimaryEdition({
+        groupKey,
+        ...(clear ? { clear: true } : {
+          rootId: edition.rootId,
+          relativeDir: edition.relativeDir,
+          ...(edition.editionLabel ? { editionLabel: edition.editionLabel } : {}),
+        }),
+      })
+      actionNotice.value = clear
+        ? '已取消该专辑的首选版本锁定，恢复按发烧音质规格自动优选。'
+        : `已将「${edition.editionLabel || edition.primaryFormat}」锁定为首选版本（每日 35 首与 7 大纯本地频道将最优先推送此版本）。`
+      await loadMultiEditions(0, multiEditionQuery.value)
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '设置首选版本失败'
+    } finally {
+      pinningGroupKey.value = ''
+    }
+  }
+
+  async function openLyricsModal(item: LibraryGovernanceIssueItem): Promise<void> {
+    if (!item.trackId) return
+    lyricsTarget.value = item
+    lyricsCandidates.value = []
+    lyricsOverwriteExisting.value = false
+    actionError.value = ''
+    const q = [item.artist, item.title].filter(Boolean).join(' ').trim()
+    lyricsSearchQuery.value = q
+    await searchLyrics()
+  }
+
+  function closeLyricsModal(): void {
+    if (lyricsApplyingId.value) return
+    lyricsTarget.value = null
+    lyricsCandidates.value = []
+  }
+
+  async function searchLyrics(customQuery?: string): Promise<void> {
+    if (!options.api || !lyricsTarget.value?.trackId) return
+    lyricsSearching.value = true
+    actionError.value = ''
+    try {
+      const q = (customQuery ?? lyricsSearchQuery.value).trim()
+      const res = await options.api.searchTrackLyrics({
+        trackId: lyricsTarget.value.trackId,
+        ...(q ? { query: q } : {}),
+      })
+      lyricsCandidates.value = res.candidates
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '检索同步歌词失败'
+    } finally {
+      lyricsSearching.value = false
+    }
+  }
+
+  async function applyLyrics(candidate: LibraryGovernanceLyricsCandidate): Promise<void> {
+    if (!options.api || !lyricsTarget.value?.trackId) return
+    lyricsApplyingId.value = candidate.id
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const res = await options.api.applyTrackLyrics({
+        trackId: lyricsTarget.value.trackId,
+        lrcText: candidate.lrcText,
+        overwriteExisting: lyricsOverwriteExisting.value,
+      })
+      actionNotice.value = `已将同步歌词写入 ${res.lrcFilePath}。`
+      lyricsTarget.value = null
+      lyricsCandidates.value = []
+      await loadHealth(true)
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '写入歌词文件失败'
+    } finally {
+      lyricsApplyingId.value = ''
+    }
+  }
+
+  async function startLyricsBatch(maxTracks = 2000): Promise<void> {
+    if (!options.api) return
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const status = await options.api.startLyricsBatch({ maxTracks })
+      lyricsBatchJob.value = status
+      if (status.state === 'running') {
+        ensureLyricsBatchPolling()
+      } else {
+        actionNotice.value = '当前没有缺少 .lrc 同步歌词的曲目。'
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '启动批量补齐歌词失败'
+    }
+  }
+
+  async function stopLyricsBatch(): Promise<void> {
+    if (!options.api) return
+    try {
+      const status = await options.api.stopLyricsBatch()
+      lyricsBatchJob.value = status
+      stopLyricsBatchPolling()
+      await loadHealth(true)
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '暂停批量补齐歌词失败'
+    }
+  }
+
+  async function exportGovernanceSnapshot(rootId?: string): Promise<void> {
+    if (!options.api || snapshotSyncBusy.value) return
+    snapshotSyncBusy.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const res = await options.api.exportSnapshot(rootId ? { rootId } : {})
+      lastSnapshotSync.value = res
+      actionNotice.value = `已导出治理快照到共享盘：${res.filePath}（叠加层 ${res.overlaysCount.toLocaleString()} 条 · 时长 ${res.durationsCount.toLocaleString()} 条 · 别名 ${res.aliasesCount} 条 · 首选版 ${res.primaryEditionsCount} 组）。`
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '导出双机同步快照失败'
+    } finally {
+      snapshotSyncBusy.value = false
+    }
+  }
+
+  async function importGovernanceSnapshot(rootId?: string): Promise<void> {
+    if (!options.api || snapshotSyncBusy.value) return
+    snapshotSyncBusy.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const res = await options.api.importSnapshot(rootId ? { rootId } : {})
+      lastSnapshotSync.value = res
+      actionNotice.value = `已从共享盘同步导入治理快照：匹配 ${res.matchedTracksCount?.toLocaleString() ?? res.overlaysCount.toLocaleString()} 首叠加层 · ${res.durationsCount.toLocaleString()} 条时长 · ${res.primaryEditionsCount} 组首选版（支持一键撤回）。`
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '导入双机同步快照失败'
+    } finally {
+      snapshotSyncBusy.value = false
+    }
+  }
+
   onUnmounted(() => {
     stopDurationPolling()
     stopCueSplitPolling()
+    stopArtworkBatchPolling()
+    stopLyricsBatchPolling()
   })
 
   return {
@@ -720,9 +1156,11 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     coverTarget,
     coverSearchQuery,
     coverCandidates,
+    localCoverCandidates,
     coverSearching,
     coverApplyingUrl,
     coverOverwriteExisting,
+    artworkBatchJob,
     durationJob,
     cueSplitPreview,
     cueSplitPreviewLoading,
@@ -743,6 +1181,21 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     folderAlignPreview,
     folderAlignLoading,
     folderAlignApplying,
+    manualEditTarget,
+    manualEditSaving,
+    multiEditionPage,
+    multiEditionLoading,
+    multiEditionQuery,
+    pinningGroupKey,
+    lyricsTarget,
+    lyricsSearchQuery,
+    lyricsCandidates,
+    lyricsSearching,
+    lyricsApplyingId,
+    lyricsOverwriteExisting,
+    lyricsBatchJob,
+    snapshotSyncBusy,
+    lastSnapshotSync,
     loadHealth,
     selectBucket,
     searchIssues,
@@ -761,6 +1214,9 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     closeCoverPicker,
     searchCovers,
     applyCover,
+    applyCustomLocalCover,
+    startArtworkBatch,
+    stopArtworkBatch,
     openCueSplitPreview,
     closeCueSplitPreview,
     confirmCueSplit,
@@ -770,10 +1226,26 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     openVirtualCueWizard,
     closeVirtualCueWizard,
     selectVirtualCueAlbum,
+    buildSilenceOnlyVirtualCue,
     confirmVirtualCueSplit,
     openFolderAlignModal,
     closeFolderAlignModal,
     selectFolderAlignAlbum,
     confirmFolderAlign,
+    revealInFinder,
+    openManualEdit,
+    closeManualEdit,
+    saveManualEdit,
+    loadMultiEditions,
+    loadMoreMultiEditions,
+    pinPrimaryEdition,
+    openLyricsModal,
+    closeLyricsModal,
+    searchLyrics,
+    applyLyrics,
+    startLyricsBatch,
+    stopLyricsBatch,
+    exportGovernanceSnapshot,
+    importGovernanceSnapshot,
   }
 }

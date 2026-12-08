@@ -24,8 +24,15 @@ export {
   normalizeArtistAliasKey,
   type ArtworkOverrideRecord,
   type DurationCacheRecord,
+  type PrimaryEditionRecord,
   type TrackGovernanceOverlayRecord,
 } from './store.js';
+export { GovernanceOverlayProjector } from './overlay-projector.js';
+export {
+  extractEmbeddedCoverFromAudio,
+  inspectImageHeaderBuffer,
+  scanLocalCoverCandidates,
+} from './local-cover-extractor.js';
 export {
   generateStandardCueText,
   parseTolerantCueFile,

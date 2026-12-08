@@ -383,6 +383,7 @@ export function audiophileEditionPriority(track: {
   editionLabel?: string | undefined;
   album?: string | undefined;
   relativePath?: string | undefined;
+  isPinnedPrimary?: boolean | undefined;
 }): number {
   const fmt = (track.audioFormat ?? '').toUpperCase();
   let base = 5;
@@ -398,6 +399,7 @@ export function audiophileEditionPriority(track: {
   if (AUDIOPHILE_PRESSING_TIER1_RE.test(editionContext)) bonus += 15;
   else if (AUDIOPHILE_HIRES_RE.test(editionContext)) bonus += 10;
   else if (AUDIOPHILE_PRESSING_TIER2_RE.test(editionContext)) bonus += 6;
+  if (track.isPinnedPrimary) bonus += 1000;
 
   return base + bonus;
 }

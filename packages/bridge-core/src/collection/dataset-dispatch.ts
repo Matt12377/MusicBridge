@@ -30,10 +30,20 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
   const reader = runtime.localAlbums;
   if (!reader) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地专辑读取服务尚未就绪。');
   runtime.assertOpen?.();
+  const gov = runtime.governanceProjector;
   switch (request.command) {
-    case 'localAlbum.query': return reader.queryAlbums(request.payload);
-    case 'localAlbum.queryVersioned': return reader.queryVersionedAlbums(request.payload);
-    case 'localAlbum.tracks': return reader.queryAlbumTracks(request.payload);
+    case 'localAlbum.query': {
+      const res = await reader.queryAlbums(request.payload);
+      return gov ? gov.projectLocalAlbumPage(res) : res;
+    }
+    case 'localAlbum.queryVersioned': {
+      const res = await reader.queryVersionedAlbums(request.payload);
+      return gov ? gov.projectLocalAlbumVersionedPage(res) : res;
+    }
+    case 'localAlbum.tracks': {
+      const res = await reader.queryAlbumTracks(request.payload);
+      return gov ? gov.projectLocalAlbumTrackPage(res) : res;
+    }
     case 'localAlbum.artwork': return reader.getArtwork(request.payload);
   }
 }
@@ -236,15 +246,53 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
     case 'localCatalog.observeMetadata': return collectionFor(runtime).localCatalog.observeMetadata(request.payload as IpcCommandPayloads['localCatalog.observeMetadata']);
     case 'localCatalog.overrideMetadata': return collectionFor(runtime).localCatalog.overrideMetadata(request.payload as IpcCommandPayloads['localCatalog.overrideMetadata']);
     case 'localCatalog.pageTracks': return collectionFor(runtime).localCatalog.pageTracks(request.payload as IpcCommandPayloads['localCatalog.pageTracks']);
-    case 'localArtist.list': return artistsFor(runtime).queryArtists(request.payload as IpcCommandPayloads['localArtist.list'], 'interactive');
-    case 'localArtist.get': return artistsFor(runtime).artist((request.payload as IpcCommandPayloads['localArtist.get']).artistId, 'interactive');
-    case 'localArtist.albums': return artistsFor(runtime).queryArtistAlbums(request.payload as IpcCommandPayloads['localArtist.albums'], 'interactive');
-    case 'localArtist.tracks': return artistsFor(runtime).queryArtistTracks(request.payload as IpcCommandPayloads['localArtist.tracks'], 'interactive');
-    case 'localArtist.search': return artistsFor(runtime).search(request.payload as IpcCommandPayloads['localArtist.search'], 'interactive');
-    case 'localCatalog.queryTracks': return collectionFor(runtime).localCatalog.queryTracks(request.payload as IpcCommandPayloads['localCatalog.queryTracks']);
+    case 'localArtist.list': {
+      const res = await artistsFor(runtime).queryArtists(request.payload as IpcCommandPayloads['localArtist.list'], 'interactive');
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistPage(res) : res;
+    }
+    case 'localArtist.get': {
+      const res = await artistsFor(runtime).artist((request.payload as IpcCommandPayloads['localArtist.get']).artistId, 'interactive');
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistSummary(res) : res;
+    }
+    case 'localArtist.albums': {
+      const res = await artistsFor(runtime).queryArtistAlbums(request.payload as IpcCommandPayloads['localArtist.albums'], 'interactive');
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistAlbumsPage(res) : res;
+    }
+    case 'localArtist.tracks': {
+      const res = await artistsFor(runtime).queryArtistTracks(request.payload as IpcCommandPayloads['localArtist.tracks'], 'interactive');
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistTracksPage(res) : res;
+    }
+    case 'localArtist.search': {
+      const payload = request.payload as IpcCommandPayloads['localArtist.search'];
+      const gov = runtime.governanceProjector;
+      const primary = await artistsFor(runtime).search(payload, 'interactive');
+      if (!gov) return primary;
+      const projected = gov.projectLocalArtistSearchResult(primary);
+      // 若搜规范艺人名（如王菲/邓紫棋）或繁体别名未命中全部结果，尝试别名展开补充命中
+      if (projected.artists.items.length === 0 && projected.albums.items.length === 0 && projected.tracks.items.length === 0 && payload.query.trim()) {
+        const altTerms = gov.expandAliasSearchTerms(payload.query).filter(term => term.toLowerCase() !== payload.query.trim().toLowerCase());
+        for (const alt of altTerms.slice(0, 3)) {
+          try {
+            const altRes = await artistsFor(runtime).search({ ...payload, query: alt }, 'interactive');
+            if (altRes.artists.items.length > 0 || altRes.albums.items.length > 0 || altRes.tracks.items.length > 0) {
+              const altProjected = gov.projectLocalArtistSearchResult(altRes);
+              return { ...altProjected, query: payload.query };
+            }
+          } catch {
+            // ignore alias fallback error
+          }
+        }
+      }
+      return projected;
+    }
+    case 'localCatalog.queryTracks': {
+      const res = collectionFor(runtime).localCatalog.queryTracks(request.payload as IpcCommandPayloads['localCatalog.queryTracks']);
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalCatalogQueryPage(res) : res;
+    }
     case 'localCatalog.trackDetail': {
       const repository = collectionFor(runtime), detail = repository.localCatalog.trackDetail((request.payload as IpcCommandPayloads['localCatalog.trackDetail']).trackId);
-      return { ...detail, fileParameters: repository.localScan.privateDisplayFileParameters(detail.track.id, detail.asset) };
+      const full = { ...detail, fileParameters: repository.localScan.privateDisplayFileParameters(detail.track.id, detail.asset) };
+      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalLibraryTrackDetail(full) : full;
     }
     case 'localCatalog.root': return collectionFor(runtime).localCatalog.root((request.payload as IpcCommandPayloads['localCatalog.root']).rootId);
     case 'localCatalog.asset': return collectionFor(runtime).localCatalog.asset((request.payload as IpcCommandPayloads['localCatalog.asset']).assetId);
