@@ -380,7 +380,8 @@ const activeModule = computed<SidebarModuleId | null>(() => {
   if (props.settingsActive) return null
   const t = props.activeSource.type
   if (
-    t === 'local-library'
+    t === 'local-hub'
+    || t === 'local-library'
     || t === 'personal-playlists'
     || t === 'mousa-daily35'
     || t === 'mousa-hearts'
@@ -388,13 +389,14 @@ const activeModule = computed<SidebarModuleId | null>(() => {
     || t === 'coverdrop'
   ) return 'local'
   if (
-    t === 'roon-albums' || t === 'roon-album'
+    t === 'roon-hub'
+    || t === 'roon-albums' || t === 'roon-album'
     || t === 'roon-artists' || t === 'roon-artist'
     || t === 'roon-genres' || t === 'roon-genre'
     || t === 'roon-favorites'
     || t === 'roon-playlists' || t === 'roon-playlist'
   ) return 'roon'
-  if (t === 'playlist' || t === 'playlists' || t === 'liked') return 'netease'
+  if (t === 'netease-hub' || t === 'playlist' || t === 'playlists' || t === 'liked') return 'netease'
   if (t === 'collection') return 'collection'
   return null
 })
@@ -402,6 +404,7 @@ const activeModule = computed<SidebarModuleId | null>(() => {
 const localSubBadge = computed<string | null>(() => {
   if (activeModule.value !== 'local') return null
   const s = props.activeSource
+  if (s.type === 'local-hub') return null
   if (s.type === 'mousa-daily35') return '今日私藏'
   if (s.type === 'mousa-hearts') return '红心歌单'
   if (s.type === 'personal-playlists') return '个人歌单'
@@ -414,6 +417,7 @@ const localSubBadge = computed<string | null>(() => {
 const roonSubBadge = computed<string | null>(() => {
   if (activeModule.value !== 'roon') return null
   const t = props.activeSource.type
+  if (t === 'roon-hub') return null
   if (t === 'roon-albums' || t === 'roon-album') return '专辑'
   if (t === 'roon-artists' || t === 'roon-artist') return '艺术家'
   if (t === 'roon-genres' || t === 'roon-genre') return '流派'
@@ -423,6 +427,8 @@ const roonSubBadge = computed<string | null>(() => {
 
 const neteaseSubBadge = computed<string | null>(() => {
   if (activeModule.value !== 'netease') return null
+  if (props.activeSource.type === 'netease-hub') return null
+  if (props.activeSource.type === 'liked') return '喜欢'
   if (props.activeSource.type === 'playlist') {
     const found = props.playlists.find(p => p.id === (props.activeSource as { type: 'playlist'; playlistId: string }).playlistId)
     return found?.name ? found.name.slice(0, 6) : '歌单'
@@ -452,22 +458,18 @@ function selectCollectionView(view: 'tapes' | 'music'): void {
 
 function onPrimaryModuleClick(mod: SidebarModuleId): void {
   if (mod === 'local') {
-    selectSource({ type: 'local-library' })
+    selectSource({ type: 'local-hub' })
     return
   }
   if (mod === 'roon') {
-    selectSource({ type: 'roon-albums' })
+    selectSource({ type: 'roon-hub' })
     return
   }
-  if (mod === 'collection') {
-    selectSource({ type: 'collection' })
+  if (mod === 'netease') {
+    selectSource({ type: 'netease-hub' })
     return
   }
-  if (props.playlists.length > 0 && isModuleOpen('netease')) {
-    selectSource({ type: 'playlist', playlistId: props.playlists[0]!.id })
-  } else {
-    commitOpenModule('netease')
-  }
+  selectSource({ type: 'collection' })
 }
 
 function requestExpand(): void {
@@ -583,7 +585,7 @@ watch(() => props.expanded, () => {
             class="sidebar-nav-row sidebar-module-trigger"
             :class="{ selected: activeModule === 'local', 'is-accordion-open': isModuleOpen('local') }"
             data-sidebar-module="local"
-            data-sidebar-source="local-library"
+            data-sidebar-source="local-hub"
             aria-label="本地音乐"
             :aria-expanded="isModuleOpen('local')"
             aria-controls="sidebar-submenu-local"
@@ -694,7 +696,7 @@ watch(() => props.expanded, () => {
             class="sidebar-nav-row sidebar-module-trigger"
             :class="{ selected: activeModule === 'roon', 'is-accordion-open': isModuleOpen('roon') }"
             data-sidebar-module="roon"
-            data-sidebar-source="roon-albums"
+            data-sidebar-source="roon-hub"
             aria-label="Roon 曲库"
             :aria-expanded="isModuleOpen('roon')"
             aria-controls="sidebar-submenu-roon"
@@ -748,7 +750,7 @@ watch(() => props.expanded, () => {
             class="sidebar-nav-row sidebar-module-trigger"
             :class="{ selected: activeModule === 'netease', 'is-accordion-open': isModuleOpen('netease') }"
             data-sidebar-module="netease"
-            data-sidebar-source="playlists"
+            data-sidebar-source="netease-hub"
             :data-sidebar-playlist-state="playlistState"
             aria-label="网易云音乐"
             :aria-expanded="isModuleOpen('netease')"
@@ -774,6 +776,30 @@ watch(() => props.expanded, () => {
           >
             <div class="sidebar-inline-submenu-inner">
               <div class="sidebar-inline-netease" :data-sidebar-playlist-state="playlistState">
+                <div class="sidebar-inline-grid2 sidebar-inline-netease-shortcuts">
+                  <button
+                    type="button"
+                    class="sidebar-inline-tile"
+                    :class="{ selected: isSourceSelected('liked') }"
+                    data-inline-source="liked"
+                    :tabindex="isModuleOpen('netease') ? 0 : -1"
+                    @click="selectSource({ type: 'liked' })"
+                  >
+                    <SidebarIcon name="heart" :size="13" />
+                    <span>我喜欢的音乐</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="sidebar-inline-tile"
+                    :class="{ selected: isSourceSelected('netease-hub') }"
+                    data-inline-source="netease-hub"
+                    :tabindex="isModuleOpen('netease') ? 0 : -1"
+                    @click="selectSource({ type: 'netease-hub' })"
+                  >
+                    <SidebarIcon name="cloud" :size="13" />
+                    <span>全部总览</span>
+                  </button>
+                </div>
                 <div v-if="playlistState === 'loading'" class="sidebar-inline-playlists-scroll" aria-busy="true">
                   <span v-for="idx in 3" :key="idx" class="sidebar-playlist-skeleton"><i></i><b></b></span>
                 </div>

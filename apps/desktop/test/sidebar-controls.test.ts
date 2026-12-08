@@ -154,6 +154,25 @@ test('悬停实物收藏与网易云模块在侧栏内嵌展开，支持子项�
   assert.deepEqual(selections, ['playlist'])
 })
 
+test('点击侧栏一级模块打开对应模块总览页（Local / Roon / NetEase Hub），并在子页显示当前角标', async t => {
+  const selections: string[] = []
+  const f = await mount(t, 'MusicSidebar', {
+    expanded: true, activeSource: { type: 'local-hub' }, searchQuery: '', playlists, playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
+    onNavigate: (source: { type: string }) => selections.push(source.type),
+  })
+  assert.equal(f.byClass('sidebar-module-subpill').length, 0, '停留在模块总览页时不显示重复子页角标')
+  const trigger = (mod: string) => f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === mod)!
+  await f.click(trigger('local'))
+  await f.click(trigger('roon'))
+  await f.click(trigger('netease'))
+  await f.click(trigger('collection'))
+  assert.deepEqual(selections, ['local-hub', 'roon-hub', 'netease-hub', 'collection'])
+
+  f.props.activeSource = { type: 'mousa-daily35' }
+  await f.tick()
+  assert.equal(f.byClass('sidebar-module-subpill').length, 1, '进入子页后侧栏一级模块应显示所在子页角标')
+})
+
 test('收窄仅图标模式悬停时临时展开并显示内嵌二级菜单，移出自动缩回窄栏；设置页单点收藏直达', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const selections: string[] = []

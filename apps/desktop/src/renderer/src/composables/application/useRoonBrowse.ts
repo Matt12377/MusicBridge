@@ -651,8 +651,9 @@ export function useRoonBrowse(options: RoonBrowseOptions) {
   }
 
   function refreshVisibleRoonCollection(): void {
-    if (getView() === 'roon-favorites') favoriteResolutionEpoch.value += 1
-    if (getView() === 'roon-albums' && !roonAlbumsInitialLoading.value) void loadRoonAlbums()
+    if (getView() === 'roon-favorites' || getView() === 'roon-hub') favoriteResolutionEpoch.value += 1
+    if ((getView() === 'roon-albums' || getView() === 'roon-hub') && !roonAlbumsInitialLoading.value) void loadRoonAlbums()
+    if (getView() === 'roon-hub' && !favoritesInitialLoading.value) void loadFavorites()
     if (getView() === 'roon-artists' && options.isArtistPageActive?.() !== false && !roonArtistsInitialLoading.value) void loadRoonArtists()
     if (getView() === 'roon-genres' && !roonGenresInitialLoading.value) void loadRoonGenres()
     if (getView() === 'roon-playlists' && !roonPlaylistsInitialLoading.value) void loadRoonPlaylists()
@@ -681,8 +682,11 @@ export function useRoonBrowse(options: RoonBrowseOptions) {
 
   function suspendPageReads(destination: ViewId): void {
     const collections = { 'roon-albums': albumCollection, 'roon-artists': artistCollection, 'roon-genres': genreCollection, 'roon-playlists': playlistCollection }
-    for (const [view, collection] of Object.entries(collections)) if (view !== destination) collection.suspend()
-    if (destination !== 'roon-favorites') {
+    for (const [view, collection] of Object.entries(collections)) {
+      if (view === 'roon-albums' && destination === 'roon-hub') continue
+      if (view !== destination) collection.suspend()
+    }
+    if (destination !== 'roon-favorites' && destination !== 'roon-hub') {
       favoritesRequestGeneration += 1
       favoriteReads.cancelAll()
       favoritesInitialLoading.value = false; favoritesLoadingMore.value = false
@@ -692,7 +696,10 @@ export function useRoonBrowse(options: RoonBrowseOptions) {
 
   async function resumePageReads(view: ViewId): Promise<void> {
     if (disposed) return
-    if (view === 'roon-albums') await albumCollection.resume()
+    if (view === 'roon-albums' || view === 'roon-hub') {
+      await albumCollection.resume()
+      if (view === 'roon-hub' && pendingFavorite && !favoritesInitialLoading.value && !favoritesLoadingMore.value) await loadFavorites(pendingFavorite.kind, pendingFavorite.page)
+    }
     else if (view === 'roon-artists' && options.isArtistPageActive?.() !== false) await artistCollection.resume()
     else if (view === 'roon-genres') await genreCollection.resume()
     else if (view === 'roon-playlists') await playlistCollection.resume()

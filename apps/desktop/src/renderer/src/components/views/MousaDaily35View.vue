@@ -62,9 +62,9 @@ function toggleReason(slotIndex: number): void {
 
 <template>
   <section class="view view-playlist mousa-daily35-view" aria-labelledby="mousa-daily35-heading">
-    <button type="button" class="back-link" :aria-label="isAppleStyle ? '返回' : '返回主页'" @click="emit('back')">
+    <button type="button" class="back-link" :aria-label="isAppleStyle ? '返回' : '返回本地音乐'" @click="emit('back')">
       <i v-if="isAppleStyle" class="bi bi-chevron-left" aria-hidden="true"></i>
-      <template v-else>← 返回主页</template>
+      <template v-else>← 返回本地音乐</template>
     </button>
 
     <div class="playlist-detail-hero">

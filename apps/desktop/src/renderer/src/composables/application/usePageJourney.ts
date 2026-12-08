@@ -166,6 +166,9 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (view === 'home') {
       sidebar.setActiveSource({ type: 'home' })
     }
+    if (view === 'local-hub') sidebar.setActiveSource({ type: 'local-hub' })
+    if (view === 'roon-hub') sidebar.setActiveSource({ type: 'roon-hub' })
+    if (view === 'netease-hub') sidebar.setActiveSource({ type: 'netease-hub' })
     if (view === 'local-library') sidebar.setActiveSource({ type: 'local-library' })
     if (view === 'coverdrop') sidebar.setActiveSource({ type: 'coverdrop' })
     if (view === 'mousa-hearts') sidebar.setActiveSource({ type: 'mousa-hearts' })
@@ -179,12 +182,26 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (canReadData() && view === 'playlists' && !library.isPlaylistReady()) {
       void library.loadPlaylists()
     }
+    if (canReadData() && view === 'netease-hub') {
+      if (!library.isPlaylistReady()) void library.loadPlaylists()
+      if (!library.hasLikedItems()) void library.loadLiked()
+    }
+    if (canReadData() && view === 'roon-hub') {
+      if (!browse.roonAlbumsPage.value.items.length && !browse.roonAlbumsInitialLoading.value) void browse.loadRoonAlbums()
+      if (!browse.favoritesPage.value.items.length && !browse.favoritesInitialLoading.value) void browse.loadFavorites()
+    }
   }
 
   function viewForSource(source: SidebarSource): ViewId {
     switch (source.type) {
       case 'home':
         return 'home'
+      case 'local-hub':
+        return 'local-hub'
+      case 'roon-hub':
+        return 'roon-hub'
+      case 'netease-hub':
+        return 'netease-hub'
       case 'local-library':
         return 'local-library'
       case 'coverdrop':
@@ -254,6 +271,14 @@ export function usePageJourney(options: PageJourneyOptions) {
     navigate(destination, false, true)
     if (!canReadData()) return
     if (source.type === 'playlist') void library.loadPlaylist(source.playlistId)
+    if (source.type === 'roon-hub') {
+      if (!browse.roonAlbumsInitialLoading.value && (!browse.roonAlbumsPage.value.items.length || browse.roonAlbumsError.value)) void browse.loadRoonAlbums()
+      if (!browse.favoritesInitialLoading.value && !browse.favoritesPage.value.items.length) void browse.loadFavorites()
+    }
+    if (source.type === 'netease-hub') {
+      if (!library.isPlaylistReady()) void library.loadPlaylists()
+      if (!library.hasLikedItems()) void library.loadLiked()
+    }
     if (source.type === 'roon-albums') {
       if (!browse.roonAlbumsInitialLoading.value && (!browse.roonAlbumsPage.value.items.length || browse.roonAlbumsError.value)) void browse.loadRoonAlbums()
     }
@@ -315,6 +340,7 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (parent?.view === 'roon-artist-detail') return browse.selectedRoonArtist.value?.title ?? '艺术家'
     if (parent?.view === 'roon-artists') return '艺术家'
     if (parent?.view === 'roon-albums') return '专辑'
+    if (parent?.view === 'roon-hub') return 'Roon 曲库'
     if (parent?.view === 'roon-favorites') return '收藏'
     if (parent?.view === 'roon-genre-detail') return '流派'
     if (parent?.view === 'search') return '搜索结果'

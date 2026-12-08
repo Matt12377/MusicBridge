@@ -158,6 +158,9 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
       const limit = 200
       for (let i = 0; i < 4; i += 1) {
         const page = await api.listHearts({ offset, limit, source: 'all' })
+        if (i === 0 && heartsPage.value.items.length === 0 && heartsSourceFilter.value === 'all' && !heartsQuery.value.trim()) {
+          heartsPage.value = page
+        }
         collected.push(...page.items)
         if (!page.hasMore || page.items.length === 0) break
         offset += page.items.length

@@ -29,6 +29,9 @@ import DailyRecommendationsView from './components/views/DailyRecommendationsVie
 import MousaHeartsView from './components/views/MousaHeartsView.vue'
 import MousaDaily35View from './components/views/MousaDaily35View.vue'
 import MousaLocalChannelView from './components/views/MousaLocalChannelView.vue'
+import LocalMusicHubView from './components/views/LocalMusicHubView.vue'
+import RoonHubView from './components/views/RoonHubView.vue'
+import NeteaseHubView from './components/views/NeteaseHubView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
@@ -1301,6 +1304,7 @@ watch(() => currentView.value === 'local-library', active => {
 })
 
 const preparationViewTitle = computed(() => ({
+  'local-hub': '本地音乐', 'roon-hub': 'Roon 曲库', 'netease-hub': '网易云音乐',
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
   'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏', 'mousa-local-channel': '本地推荐歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
@@ -1791,7 +1795,12 @@ watch(() => authState.value?.status, status => {
 
 watch([currentView, desktopReadReady, () => sidebar.activeSource.value], ([view, ready, src]) => {
   if (!ready) return
-  if (view === 'mousa-hearts') {
+  if (view === 'home' || view === 'local-hub') {
+    void mousaDaily35.preloadHeartIndex()
+    if (!mousaDaily35.daily35Issue.value && !mousaDaily35.daily35Loading.value) {
+      void mousaDaily35.loadDaily35()
+    }
+  } else if (view === 'mousa-hearts') {
     void mousaDaily35.loadHearts({ offset: 0 })
   } else if (view === 'mousa-daily35') {
     void mousaDaily35.loadDaily35()
@@ -2035,6 +2044,41 @@ function selectLocalChannel(channelId: MousaLocalChannelId): void {
   if (desktopReadReady.value) {
     void mousaDaily35.loadLocalChannel(channelId)
   }
+}
+
+async function playLocalChannelFromHub(channelId: MousaLocalChannelId): Promise<void> {
+  navigateCatalogSource({ type: 'mousa-local-channel', channelId })
+  if (!desktopReadReady.value) return
+  await mousaDaily35.loadLocalChannel(channelId)
+  if (mousaDaily35.localChannelPlaylist.value?.channel.id === channelId && mousaDaily35.localChannelPlaylist.value.items.length) {
+    await playAllLocalChannelItems(false)
+  }
+}
+
+async function playDaily35FromHub(): Promise<void> {
+  if (!desktopReadReady.value) return
+  if (!mousaDaily35.daily35Issue.value?.items.length) {
+    await mousaDaily35.loadDaily35()
+  }
+  const items = mousaDaily35.daily35Issue.value?.items ?? []
+  if (!items.length) {
+    navigateCatalogSource({ type: 'mousa-daily35' })
+    return
+  }
+  await playAllMousaRecordings(items.map(i => i.recording), 'daily35', false)
+}
+
+async function playHeartsFromHub(): Promise<void> {
+  if (!desktopReadReady.value) return
+  if (!mousaDaily35.heartsPage.value.items.length) {
+    await mousaDaily35.loadHearts({ offset: 0 })
+  }
+  const items = mousaDaily35.heartsPage.value.items
+  if (!items.length) {
+    navigateCatalogSource({ type: 'mousa-hearts' })
+    return
+  }
+  await playAllMousaRecordings(items.map(i => i.recording), 'heart-playlist', false)
 }
 
 async function playAllMousaRecordings(
@@ -2550,6 +2594,8 @@ onUnmounted(() => {
           :daily-authenticated="authState.status === 'authorized'"
           :daily-error="dailyError"
           :greeting="greeting"
+          :daily35-count="mousaDaily35.daily35Issue.value?.items.length ?? 0"
+          :hearts-total="mousaDaily35.heartsPage.value.total"
           @navigate="navigate"
           @play="playTrack"
           @refresh-playlists="refreshHomeRecommendations"
@@ -2558,6 +2604,56 @@ onUnmounted(() => {
           @view-all-daily="navigate('daily-recommendations')"
           @open-settings="navigate('settings')"
           @retry-daily="refreshAccountProfile"
+          @open-daily35="navigateCatalogSource({ type: 'mousa-daily35' })"
+          @play-daily35="playDaily35FromHub"
+          @open-hearts="navigateCatalogSource({ type: 'mousa-hearts' })"
+          @play-hearts="playHeartsFromHub"
+          @open-local-channel="selectLocalChannel"
+          @open-local-hub="navigateCatalogSource({ type: 'local-hub' })"
+        />
+
+        <LocalMusicHubView
+          v-else-if="currentView === 'local-hub'"
+          :daily35-issue="mousaDaily35.daily35Issue.value"
+          :hearts-total="mousaDaily35.heartsPage.value.total"
+          :local-album-count="albumBrowser.snapshot.value.total || undefined"
+          @open-local-library="navigateCatalogSource({ type: 'local-library' })"
+          @open-personal-playlists="navigateCatalogSource({ type: 'personal-playlists' })"
+          @open-daily35="navigateCatalogSource({ type: 'mousa-daily35' })"
+          @play-daily35="playDaily35FromHub"
+          @open-hearts="navigateCatalogSource({ type: 'mousa-hearts' })"
+          @play-hearts="playHeartsFromHub"
+          @open-channel="selectLocalChannel"
+          @play-channel="playLocalChannelFromHub"
+        />
+
+        <RoonHubView
+          v-else-if="currentView === 'roon-hub'"
+          :albums-page="roonAlbumsPage"
+          :albums-loading="roonAlbumsInitialLoading"
+          :favorites-page="favoritesPage"
+          :favorites-loading="favoritesInitialLoading"
+          @open-albums="navigateCatalogSource({ type: 'roon-albums' })"
+          @open-artists="navigateCatalogSource({ type: 'roon-artists' })"
+          @open-genres="navigateCatalogSource({ type: 'roon-genres' })"
+          @open-favorites="navigateCatalogSource({ type: 'roon-favorites' })"
+          @select-album="openRoonLibraryItem"
+        />
+
+        <NeteaseHubView
+          v-else-if="currentView === 'netease-hub'"
+          :authenticated="authState.status === 'authorized'"
+          :playlists="playlists"
+          :playlist-state="playlistState"
+          :daily-day-key="dailyRecommendations.dayKey"
+          :daily-tracks="dailyRecommendations.tracks"
+          :liked-total="likedPage.total"
+          @open-daily="navigate('daily-recommendations')"
+          @play-all-daily="playAllDailyRecommendations"
+          @open-liked="navigateCatalogSource({ type: 'liked' })"
+          @select-playlist="playlist => navigateCatalogSource({ type: 'playlist', playlistId: playlist.id })"
+          @retry-playlists="loadPlaylists"
+          @open-settings="navigate('settings')"
         />
 
         <LocalLibraryView @open-settings="navigate('settings')" :scan-jobs="initialScanJobs" :scan-status-error="initialScanStatusError" @updated="refreshLocalBrowserViews" v-else-if="currentView === 'local-library'" ref="localLibraryViewRef" v-model:view-mode="localLibraryViewMode" v-model:selected-track-id="localLibrarySelectedTrackId" :album-back-label="catalogAlbumNavigation.backLabel.value" @back-album="catalogAlbumNavigation.back" @select-album="catalogAlbumNavigation.clear" :workbench-entry-error="workbenchEntryError" :workbench-opening="workbenchOpening" external-relocation-dialog external-maintenance-dialogs external-session-lifecycle :browser="albumBrowser" :workspace="workbenchLibrary" @workbench="openAlbumWorkbench" @workbench-batch="openAlbumWorkbenchBatch" :session="localLibrary" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" />
@@ -2606,7 +2702,7 @@ onUnmounted(() => {
           :error="mousaDaily35.heartsError.value"
           :source-filter="mousaDaily35.heartsSourceFilter.value"
           :query="mousaDaily35.heartsQuery.value"
-          @back="navigate('home')"
+          @back="navigateCatalogSource({ type: 'local-hub' })"
           @update:source-filter="mousaDaily35.heartsSourceFilter.value = $event"
           @update:query="mousaDaily35.heartsQuery.value = $event"
           @sync="mousaDaily35.syncHearts()"
@@ -2623,7 +2719,7 @@ onUnmounted(() => {
           :loading="mousaDaily35.daily35Loading.value"
           :error="mousaDaily35.daily35Error.value"
           :audition-exclude-mode="mousaDaily35.auditionExcludeMode.value"
-          @back="navigate('home')"
+          @back="navigateCatalogSource({ type: 'local-hub' })"
           @refresh="mousaDaily35.loadDaily35()"
           @sync-hearts="mousaDaily35.syncHearts()"
           @open-hearts="navigateSource({ type: 'mousa-hearts' })"
@@ -2642,7 +2738,7 @@ onUnmounted(() => {
           :loading="mousaDaily35.localChannelLoading.value"
           :error="mousaDaily35.localChannelError.value"
           :is-hearted="isLocalChannelItemHearted"
-          @back="navigateSource({ type: 'local-library' })"
+          @back="navigateCatalogSource({ type: 'local-hub' })"
           @select-channel="selectLocalChannel"
           @refresh="mousaDaily35.loadLocalChannel(mousaDaily35.activeLocalChannelId.value, true)"
           @play="playLocalChannelItem"
@@ -2653,6 +2749,7 @@ onUnmounted(() => {
         />
 
         <section v-else-if="currentView === 'roon-albums'" class="view" aria-labelledby="roon-albums-heading">
+          <button type="button" class="back-link" @click="navigateCatalogSource({ type: 'roon-hub' })">← 返回 Roon 曲库</button>
           <div class="view-heading">
             <div><p class="section-kicker">本地音乐库</p><h2 id="roon-albums-heading">专辑</h2><p class="lede">在本地专辑中搜索，不包含网易云结果。</p></div>
           </div>
@@ -2672,6 +2769,7 @@ onUnmounted(() => {
         </section>
 
         <section v-else-if="currentView === 'roon-artists'" class="view" aria-label="艺术家">
+          <button type="button" class="back-link" @click="navigateCatalogSource({ type: 'roon-hub' })">← 返回 Roon 曲库</button>
           <CatalogWorkspace :model="catalog" mode="artists" :read-ready="desktopReadReady" :busy="playbackStartPending || catalogActionPending || !!catalogLocalUnconfirmed" @select="openCatalogItem" @play="playCatalogItem($event)" @queue="playCatalogItem($event, 'APPEND_MB_QUEUE')" @next="playCatalogItem($event, 'PLAY_NEXT_MB_QUEUE')" @load-roon="loadRoonArtists()">
             <template #roon>
               <label class="catalog-roon-search"><span class="visually-hidden">搜索 Roon 艺术家</span><input type="search" :value="localArtistQuery" placeholder="搜索 Roon 艺术家" maxlength="200" @input="!($event as InputEvent).isComposing && setLocalArtistQuery(($event.target as HTMLInputElement).value)" @compositionend="setLocalArtistQuery(($event.target as HTMLInputElement).value)" /></label>
@@ -2682,6 +2780,7 @@ onUnmounted(() => {
         </section>
 
         <section v-else-if="currentView === 'roon-genres'" class="view" aria-labelledby="roon-genres-heading">
+          <button type="button" class="back-link" @click="navigateCatalogSource({ type: 'roon-hub' })">← 返回 Roon 曲库</button>
           <div class="view-heading"><div><p class="section-kicker">本地音乐库</p><h2 id="roon-genres-heading">流派</h2><p class="lede">选择流派后读取其中真实的专辑与曲目。</p></div></div>
           <LibraryRefreshNotice :message="browse.roonGenresRefreshError.value" @retry="retryRoonGenres" />
           <RoonEntityGrid
@@ -2720,6 +2819,7 @@ onUnmounted(() => {
         <PersonalPlaylistsView v-else-if="currentView === 'personal-playlists'" @open-recording="navigate('recording')" @toast="showToast" />
 
         <section v-else-if="currentView === 'roon-favorites'" class="view" aria-labelledby="roon-favorites-heading">
+          <button type="button" class="back-link" @click="navigateCatalogSource({ type: 'roon-hub' })">← 返回 Roon 曲库</button>
           <div class="view-heading"><div><p class="section-kicker">本地音乐库</p><h2 id="roon-favorites-heading">收藏</h2><p class="lede">收藏关系由 Mousa 本地保存，不会删除或移动 Roon Library 媒体。</p></div></div>
           <div class="button-row favorite-kind-tabs" role="tablist" aria-label="本地收藏分类">
             <button type="button" class="secondary-button" :class="{ 'is-selected': favoriteKind === 'track' }" role="tab" :aria-selected="favoriteKind === 'track'" @click="setFavoriteKind('track')">喜欢的歌曲</button>
@@ -2829,6 +2929,7 @@ onUnmounted(() => {
         </section>
 
         <section v-else-if="currentView === 'liked'" class="view view-library view-liked" aria-labelledby="liked-heading">
+          <button type="button" class="back-link" @click="navigateCatalogSource({ type: 'netease-hub' })">← 返回网易云音乐</button>
           <div class="liked-hero">
             <div class="view-heading">
               <div><p class="section-kicker">Mousa</p><h2 id="liked-heading">我喜欢的音乐</h2><p class="lede">{{ likedPage.total }} 首歌曲</p></div>
@@ -2853,7 +2954,7 @@ onUnmounted(() => {
         </section>
 
         <section v-else-if="currentView === 'playlist-detail'" class="view view-playlist" aria-labelledby="playlist-heading">
-          <button type="button" class="back-link" :aria-label="isAppleUiStyle ? '返回所有歌单' : undefined" @click="navigateSource({ type: 'playlists' })"><i v-if="isAppleUiStyle" class="bi bi-chevron-left" aria-hidden="true"></i><template v-else>← 所有歌单</template></button>
+          <button type="button" class="back-link" :aria-label="isAppleUiStyle ? '返回网易云音乐' : undefined" @click="navigateCatalogSource({ type: 'netease-hub' })"><i v-if="isAppleUiStyle" class="bi bi-chevron-left" aria-hidden="true"></i><template v-else>← 返回网易云音乐</template></button>
           <p v-if="playlistDetailError === 'auth-required'" class="persistent-error">请先登录音乐服务，再打开歌单。</p>
           <p v-else-if="playlistDetailError === 'auth-expired'" class="persistent-error">登录已过期，请从侧栏账户菜单重新登录。</p>
           <p v-else-if="playlistDetailError === 'generic'" class="persistent-error">歌单暂时无法加载，请稍后重试。</p>

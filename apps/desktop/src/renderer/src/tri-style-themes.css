@@ -2948,6 +2948,89 @@
   color: #ffd699;
 }
 
+/* ── Apple Music 模块总览页 & 首页私家精选条 ── */
+:root[data-ui-style='apple'] :is(.home-mousa-card, .hub-entry-card, .hub-feature-card, .hub-fav-chip, .home-channel-pill) {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.10);
+  color: #f5f5f7;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px rgba(255, 255, 255, 0.08);
+}
+:root[data-ui-style='apple'] :is(.home-mousa-card, .hub-entry-card, .hub-feature-card, .hub-fav-chip, .home-channel-pill):hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+:root[data-ui-style='apple'] .hub-feature-card.is-daily35 {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.18), rgba(255, 255, 255, 0.05));
+}
+:root[data-ui-style='apple'] .hub-feature-card.is-hearts,
+:root[data-ui-style='apple'] .hub-feature-card.is-netease-daily {
+  background: linear-gradient(135deg, rgba(250, 45, 72, 0.20), rgba(255, 255, 255, 0.05));
+}
+:root[data-ui-style='apple'] .hub-feature-card.is-netease-liked {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.20), rgba(255, 255, 255, 0.05));
+}
+:root[data-ui-style='apple'] .hub-feature-badge {
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: rgba(245, 245, 247, 0.92);
+}
+:root[data-ui-style='apple'] .hub-entry-icon {
+  background: rgba(250, 45, 72, 0.16);
+  color: #ff5c74;
+}
+:root[data-ui-style='apple'] .hub-pure-pill {
+  background: rgba(250, 45, 72, 0.16);
+  border-color: rgba(250, 45, 72, 0.35);
+  color: #ff6b81;
+}
+:root[data-ui-style='apple'] :is(.home-mousa-card-play, .hub-quick-play) {
+  background: #fa2d48;
+  color: #ffffff;
+}
+
+/* ── Suno Studio 模块总览页 & 首页私家精选条 ── */
+:root[data-ui-style='suno'] :is(.home-mousa-card, .hub-entry-card, .hub-feature-card, .hub-fav-chip, .home-channel-pill) {
+  background: linear-gradient(160deg, rgba(26, 26, 38, 0.68), rgba(14, 14, 22, 0.78));
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: #fafafe;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+:root[data-ui-style='suno'] :is(.home-mousa-card, .hub-entry-card, .hub-feature-card, .hub-fav-chip, .home-channel-pill):hover {
+  border-color: rgba(255, 168, 96, 0.44);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.56), 0 0 24px rgba(255, 107, 43, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+:root[data-ui-style='suno'] .hub-feature-card.is-daily35 {
+  background: linear-gradient(135deg, rgba(255, 184, 0, 0.18), rgba(18, 18, 28, 0.80));
+}
+:root[data-ui-style='suno'] .hub-feature-card.is-hearts,
+:root[data-ui-style='suno'] .hub-feature-card.is-netease-daily {
+  background: linear-gradient(135deg, rgba(255, 46, 147, 0.18), rgba(18, 18, 28, 0.80));
+}
+:root[data-ui-style='suno'] .hub-feature-card.is-netease-liked {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.20), rgba(18, 18, 28, 0.80));
+}
+:root[data-ui-style='suno'] .hub-feature-badge {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 210, 145, 0.18);
+  color: #ffe2a8;
+}
+:root[data-ui-style='suno'] .hub-entry-icon {
+  background: rgba(255, 124, 66, 0.16);
+  color: #ff9c5a;
+}
+:root[data-ui-style='suno'] .hub-pure-pill {
+  background: rgba(255, 184, 0, 0.14);
+  border-color: rgba(255, 196, 86, 0.34);
+  color: #ffd37a;
+}
+:root[data-ui-style='suno'] :is(.home-mousa-card-play, .hub-quick-play, .hub-cover-play) {
+  background: var(--suno-gradient);
+  color: #09090d;
+  box-shadow: 0 8px 22px rgba(255, 107, 43, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.62);
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root[data-ui-style] .album-ambient .ambient-image-frame img,
   :root[data-ui-style] .now-playing-art-halo,

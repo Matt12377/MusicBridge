@@ -2,6 +2,9 @@ import type { MousaLocalChannelId } from '@music-bridge/contracts'
 
 export type ViewId =
   | 'home'
+  | 'local-hub'
+  | 'roon-hub'
+  | 'netease-hub'
   | 'local-library'
   | 'coverdrop'
   | 'collection'
@@ -31,6 +34,9 @@ export type ViewId =
 
 export type SidebarSource =
   | { type: 'home' }
+  | { type: 'local-hub' }
+  | { type: 'roon-hub' }
+  | { type: 'netease-hub' }
   | { type: 'local-library' }
   | { type: 'coverdrop' }
   | { type: 'collection' }

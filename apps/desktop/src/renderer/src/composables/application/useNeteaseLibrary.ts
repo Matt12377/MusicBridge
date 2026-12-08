@@ -667,11 +667,11 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
       reads.playlist.cancelAll(); pendingPlaylistRequest = undefined
       playlistInitialLoading.value = false; playlistLoadingMore.value = false
     }
-    if (destination !== 'home' && destination !== 'liked') {
+    if (destination !== 'home' && destination !== 'liked' && destination !== 'netease-hub') {
       likedRequestGeneration += 1; reads.liked.cancelAll()
       likedInitialLoading.value = false; likedLoadingMore.value = false
     }
-    if (destination !== 'home' && destination !== 'daily-recommendations') {
+    if (destination !== 'home' && destination !== 'daily-recommendations' && destination !== 'netease-hub') {
       dailyOperation += 1; reads.daily.cancelAll()
       if (dailyState.value === 'loading') dailyState.value = dailyRecommendations.value.tracks.length ? 'ready' : 'empty'
     }
@@ -684,8 +684,8 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
   function resumePageReads(view: ViewId): void {
     if (disposed) return
     if (view === 'playlist-detail' && playlistRequest && !playlistInitialLoading.value && !playlistLoadingMore.value) void loadPlaylist(playlistRequest.id, playlistRequest.page)
-    if ((view === 'home' || view === 'liked') && likedRequest && !likedInitialLoading.value && !likedLoadingMore.value) void loadLiked(likedRequest)
-    if ((view === 'home' || view === 'daily-recommendations') && dailyPending && dailyState.value !== 'loading') void loadDailyRecommendations()
+    if ((view === 'home' || view === 'liked' || view === 'netease-hub') && likedRequest && !likedInitialLoading.value && !likedLoadingMore.value) void loadLiked(likedRequest)
+    if ((view === 'home' || view === 'daily-recommendations' || view === 'netease-hub') && dailyPending && dailyState.value !== 'loading') void loadDailyRecommendations()
     if (view === 'home' && homePending && homeRecommendationState.value !== 'loading') void loadHomeRecommendations()
   }
 

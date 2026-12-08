@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue'
-import type { DailyRecommendationTrack, TrackSummary } from '@music-bridge/contracts'
+import {
+  MOUSA_LOCAL_CHANNELS,
+  type DailyRecommendationTrack,
+  type MousaLocalChannelId,
+  type TrackSummary,
+} from '@music-bridge/contracts'
 import type { HomeRecommendationState } from '../composables/homeRecommendations.js'
 import type { ViewId } from './navigation.js'
 import { appearanceKey } from '../appearance.js'
@@ -21,6 +26,8 @@ const props = defineProps<{
   dailyAuthenticated: boolean
   dailyError?: string | null
   greeting: string
+  daily35Count?: number
+  heartsTotal?: number
 }>()
 
 const emit = defineEmits<{
@@ -32,6 +39,12 @@ const emit = defineEmits<{
   'view-all-daily': []
   'open-settings': []
   'retry-daily': []
+  'open-daily35': []
+  'play-daily35': []
+  'open-hearts': []
+  'play-hearts': []
+  'open-local-channel': [channelId: MousaLocalChannelId]
+  'open-local-hub': []
 }>()
 
 const appearance = inject(appearanceKey, undefined)
@@ -65,6 +78,81 @@ const likedErrorMessage = computed(() => {
         <p class="lede">让音乐，为此刻添一点颜色。</p>
       </div>
     </header>
+
+    <section class="home-mousa-strip" aria-labelledby="home-mousa-heading">
+      <div class="home-section-heading">
+        <div>
+          <p class="section-kicker">私家曲库 · 纯本地精选</p>
+          <h3 id="home-mousa-heading">今日私藏与本地频道</h3>
+        </div>
+        <button type="button" class="text-button" @click="emit('open-local-hub')">本地音乐全部 →</button>
+      </div>
+
+      <div class="home-mousa-pair">
+        <div
+          class="home-mousa-card is-daily35"
+          role="button"
+          tabindex="0"
+          data-home-mousa="daily35"
+          @click="emit('open-daily35')"
+          @keydown.enter.self="emit('open-daily35')"
+        >
+          <span class="home-mousa-card-icon"><SidebarIcon name="sparkles" :size="18" /></span>
+          <span class="home-mousa-card-copy">
+            <strong>今日私藏</strong>
+            <small>{{ props.daily35Count ? `今日已为你精选 ${props.daily35Count} 首跨源口味推荐` : '红心驱动的跨源每日专属推荐' }}</small>
+          </span>
+          <button
+            type="button"
+            class="home-mousa-card-play"
+            aria-label="播放今日私藏"
+            title="立即播放"
+            @click.stop="emit('play-daily35')"
+          >
+            <SidebarIcon name="play" :size="15" />
+          </button>
+        </div>
+
+        <div
+          class="home-mousa-card is-hearts"
+          role="button"
+          tabindex="0"
+          data-home-mousa="hearts"
+          @click="emit('open-hearts')"
+          @keydown.enter.self="emit('open-hearts')"
+        >
+          <span class="home-mousa-card-icon"><SidebarIcon name="heart" :size="18" /></span>
+          <span class="home-mousa-card-copy">
+            <strong>红心歌单</strong>
+            <small>{{ props.heartsTotal ? `已聚合 ${props.heartsTotal} 首本地、网易云与手机端红心` : '全源红心珍藏实时同步' }}</small>
+          </span>
+          <button
+            type="button"
+            class="home-mousa-card-play"
+            aria-label="播放红心歌单"
+            title="立即播放"
+            @click.stop="emit('play-hearts')"
+          >
+            <SidebarIcon name="play" :size="15" />
+          </button>
+        </div>
+      </div>
+
+      <div class="home-mousa-channels" role="list" aria-label="纯本地分类推荐频道">
+        <button
+          v-for="ch in MOUSA_LOCAL_CHANNELS"
+          :key="ch.id"
+          type="button"
+          role="listitem"
+          class="home-channel-pill"
+          :data-home-channel="ch.id"
+          @click="emit('open-local-channel', ch.id)"
+        >
+          <span class="home-channel-dot" :style="{ background: ch.accent }" aria-hidden="true"></span>
+          <span>{{ ch.title }}</span>
+        </button>
+      </div>
+    </section>
 
     <DailyRecommendationsSection
       :day-key="props.dailyDayKey"
