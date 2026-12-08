@@ -170,6 +170,9 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (view === 'coverdrop') sidebar.setActiveSource({ type: 'coverdrop' })
     if (view === 'mousa-hearts') sidebar.setActiveSource({ type: 'mousa-hearts' })
     if (view === 'mousa-daily35') sidebar.setActiveSource({ type: 'mousa-daily35' })
+    if (view === 'mousa-local-channel' && sidebar.activeSource.value.type !== 'mousa-local-channel') {
+      sidebar.setActiveSource({ type: 'mousa-local-channel', channelId: 'hk-tw-pop' })
+    }
     if (canReadData() && view === 'liked' && !library.hasLikedItems()) {
       void library.loadLiked()
     }
@@ -196,6 +199,8 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'mousa-hearts'
       case 'mousa-daily35':
         return 'mousa-daily35'
+      case 'mousa-local-channel':
+        return 'mousa-local-channel'
       case 'liked':
         return 'liked'
       case 'playlists':

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import test from 'node:test'
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc'
 import ts from 'typescript'
+import * as contracts from '@music-bridge/contracts'
 import * as sidebarSearchModel from '../src/renderer/src/components/sidebar/sidebar-search-model.js'
 
 const require = createRequire(import.meta.url)
@@ -21,6 +22,7 @@ async function mount(t: test.TestContext, name: string, initial: Record<string, 
   const renderModule = { exports: {} as { render: (...args: any[]) => any } }
   const load = (id: string) => {
     if (id === 'vue') return vue
+    if (id === '@music-bridge/contracts') return contracts
     if (id.endsWith('sidebar-search-model.js')) return sidebarSearchModel
     if (id.endsWith('SidebarPlaylistRow.vue')) return { default: vue.defineComponent({
       props: ['playlist', 'expanded', 'selected'], emits: ['select'],
@@ -75,59 +77,86 @@ test('展开侧栏后，Mousa 旁随应用信息显示当前版本', async t => 
   assert.equal(version(), '2.3.4')
 })
 
-test('主导航按指定顺序排列，收藏只指向 Roon，歌单独立折叠', async () => {
+test('模块化一级导航按 首页 + 5 大业务模块组织，设置固定底部', async () => {
   const source = await readFile(new URL('../src/renderer/src/components/sidebar/MusicSidebar.vue', import.meta.url), 'utf8')
-  const entries = [...source.matchAll(/<SidebarNavRow source="([^"]+)" label="([^"]+)"/g)].map(match => ({ index: match.index, source: match[1], label: match[2] }))
-  const collection = source.indexOf('data-sidebar-source="collection"')
-  assert.ok(collection > 0)
-  entries.push({ index: collection, source: 'collection', label: '实物收藏' })
-  const sources = entries.sort((a, b) => a.index - b.index).map(entry => [entry.source, entry.label])
-  assert.deepEqual(sources, [['home','主页'],['roon-albums','专辑'],['roon-artists','艺术家'],['roon-genres','流派'],['local-library','本地音乐'],['roon-favorites','收藏'],['personal-playlists','个人歌单'],['collection','实物收藏'],['recording','录音']])
-  assert.ok(source.indexOf('<SidebarPlaylistList') > source.indexOf('source="recording"'))
+  const moduleMatches = [...source.matchAll(/data-sidebar-module="([^"]+)"/g)].map(m => m[1])
+  assert.deepEqual(moduleMatches, ['local', 'roon', 'netease', 'collection'])
+  assert.ok(source.indexOf('source="home"') < source.indexOf('data-sidebar-module="local"'))
+  assert.ok(source.indexOf('source="recording"') > source.indexOf('data-sidebar-module="collection"'))
   assert.ok(source.indexOf('<SidebarSettingsFooter') > source.indexOf('</nav>'))
 })
 
-test('实物收藏展开组保留两个独立入口且子项点击不重复导航', async t => {
+test('悬停本地音乐模块丝滑弹出二级面板，覆盖曲库、今日私藏、红心歌单与 7 个纯本地分类频道', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const selections: Array<Record<string, unknown>> = []
+  const f = await mount(t, 'MusicSidebar', {
+    expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
+    onNavigate: (source: Record<string, unknown>) => selections.push(source),
+  })
+  const localTrigger = f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === 'local')
+  assert.ok(localTrigger, '缺少本地音乐模块入口')
+  localTrigger.props.onPointerenter({ currentTarget: localTrigger, clientX: 80, clientY: 160 })
+  t.mock.timers.tick(60)
+  await f.tick()
+
+  assert.equal(f.byClass('sidebar-flyout').length, 1)
+  assert.equal(f.byClass('sidebar-flyout')[0]?.parent?.type, 'body', '二级悬浮面板必须 Teleport 至 body 脱离裁剪')
+  const channels = f.byClass('sidebar-flyout-channel')
+  assert.deepEqual(
+    channels.map(c => c.props['data-flyout-channel']),
+    ['hk-tw-pop', 'cantopop', 'mandopop', 'jp-kr', 'western', 'live-audiophile', 'golden-8090'],
+  )
+  await f.click(channels[0])
+  assert.deepEqual(selections, [{ type: 'mousa-local-channel', channelId: 'hk-tw-pop' }])
+  assert.equal(f.byClass('sidebar-flyout').length, 0, '点击二级菜单项后自动收起悬浮面板')
+})
+
+test('悬停实物收藏与网易云模块弹出对应二级面板，支持子项导航且不重复触发父导航', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const selections: string[] = [], views: string[] = []
-  const f = await mount(t, 'MusicSidebar', { expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
-    onNavigate: (source: { type: string }) => selections.push(source.type), 'onNavigate-collection': (view: string) => views.push(view) })
-  await f.click(f.byClass('sidebar-collection-toggle')[0])
-  assert.deepEqual(selections, ['collection'])
-  f.props.activeSource = { type: 'collection' }; await f.tick()
+  const f = await mount(t, 'MusicSidebar', {
+    expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists, playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
+    onNavigate: (source: { type: string }) => selections.push(source.type),
+    'onNavigate-collection': (view: string) => views.push(view),
+  })
+  const colTrigger = f.byClass('sidebar-collection-toggle')[0]!
+  colTrigger.props.onPointerenter({ currentTarget: colTrigger, clientX: 80, clientY: 280 })
+  t.mock.timers.tick(60)
+  await f.tick()
+
   const children = f.byClass('sidebar-collection-child')
   assert.equal(children.length, 2)
-  assert.deepEqual(children.map(child => child.props['data-collection-view']), ['tapes', 'music'])
-  for (const child of children) await f.click(child)
-  assert.deepEqual(views, ['tapes', 'music'])
+  assert.deepEqual(children.map(c => c.props['data-collection-view']), ['tapes', 'music'])
+  await f.click(children[1])
+  assert.deepEqual(views, ['music'])
+  assert.deepEqual(selections, [])
+
+  // 悬停网易云音乐并点击歌单
+  const neteaseTrigger = f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === 'netease')!
+  neteaseTrigger.props.onPointerenter({ currentTarget: neteaseTrigger, clientX: 80, clientY: 240 })
+  t.mock.timers.tick(60)
+  await f.tick()
+  await f.click(f.byClass('test-playlist')[0])
+  assert.deepEqual(selections, ['playlist'])
+})
+
+test('设置页保留收藏来源时，单次点击实物收藏父按钮可立即返回收藏页且 Escape 关闭悬停面板', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const selections: string[] = []
+  const f = await mount(t, 'MusicSidebar', {
+    expanded: true, activeSource: { type: 'collection' }, collectionView: 'music', searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: true,
+    onNavigate: (source: { type: string }) => selections.push(source.type),
+  })
+  const colTrigger = f.byClass('sidebar-collection-toggle')[0]!
+  colTrigger.props.onPointerenter({ currentTarget: colTrigger, clientX: 80, clientY: 280 })
+  t.mock.timers.tick(60)
+  await f.tick()
+  assert.equal(f.byClass('sidebar-flyout').length, 1)
+  f.globalKeydown({ key: 'Escape', preventDefault() {} })
+  await f.tick()
+  assert.equal(f.byClass('sidebar-flyout').length, 0)
+  await f.click(colTrigger)
   assert.deepEqual(selections, ['collection'])
-  f.props.collectionView = 'music'; await f.tick()
-  assert.equal(f.byClass('sidebar-collection-child')[1]?.props['aria-current'], 'page')
-})
-
-test('设置保留收藏来源时，单次父按钮返回收藏且普通页仍可折叠', async t => {
-  for (const expanded of [true, false]) {
-    const selections: string[] = []; let toggles = 0
-    const f = await mount(t, 'MusicSidebar', { expanded, activeSource: { type: 'collection' }, collectionView: 'music', searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: true,
-      onNavigate: (source: { type: string }) => selections.push(source.type), onToggle: () => toggles++ })
-    const parent = () => f.byClass('sidebar-collection-toggle')[0]
-    await f.click(parent())
-    assert.deepEqual(selections, ['collection'], '设置页单次点击必须导航，不能只折叠分类')
-    assert.equal(toggles, expanded ? 0 : 1)
-    f.props.expanded = true; f.props.settingsActive = false; await f.tick()
-    assert.equal(parent()?.props['aria-expanded'], true)
-    assert.equal(f.byClass('sidebar-collection-child')[1]?.props['aria-current'], 'page')
-    await f.click(parent()); assert.equal(parent()?.props['aria-expanded'], false)
-    await f.click(parent()); assert.equal(parent()?.props['aria-expanded'], true)
-    assert.deepEqual(selections, ['collection'], '已在收藏页时折叠和展开不得重复导航')
-  }
-})
-
-test('收藏分类即使文字被窄窗样式隐藏仍保留独立按钮名称', async t => {
-  const f = await mount(t, 'MusicSidebar', { expanded: true, activeSource: { type: 'collection' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false })
-  for (const expanded of [true, false]) {
-    f.props.expanded = expanded; await f.tick()
-    assert.deepEqual(f.byClass('sidebar-collection-child').map(child => child.props['aria-label']), ['磁带收藏', '实体音乐库'])
-  }
 })
 
 test('歌单默认展开，折叠后移除列表，再展开仍可导航且不触发重试', async t => {

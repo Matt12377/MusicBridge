@@ -7,12 +7,15 @@ import type {
   MousaHeartSourceKind,
   MousaHeartToggleRequest,
   MousaHeartToggleResult,
+  MousaLocalChannelId,
+  MousaLocalChannelPlaylist,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts';
 import { MOUSA_DAILY35_TARGET_COUNT } from '@music-bridge/contracts';
 import type { LocalFavoriteRepository } from '../favorites/repository.js';
 import type { NeteasePort } from '../netease/types.js';
 import type { LocalCatalogRecallPort } from './local-catalog-reader.js';
+import { buildLocalChannelPlaylist } from './local-channel-recommender.js';
 import { generateDaily35Plan, type AudioIndexPort } from './recommender.js';
 import { RecommendationsStore } from './store.js';
 
@@ -85,6 +88,7 @@ export class MousaDaily35Service {
   private readonly localCatalog: LocalCatalogRecallPort | undefined;
   private readonly audioIndex: AudioIndexPort | undefined;
   private readonly now: () => number;
+  private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
   private readonly inFlightIssues = new Map<string, Promise<MousaDaily35Issue>>();
@@ -553,5 +557,70 @@ export class MousaDaily35Service {
   getProfileSummary(accountDomainOverride?: string): MousaTasteProfileSummary {
     const accountDomain = this.resolveAccountDomain(accountDomainOverride);
     return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion);
+  }
+
+  getLocalChannelPlaylist(options: {
+    channelId: MousaLocalChannelId;
+    refresh?: boolean | undefined;
+    targetCount?: number | undefined;
+    timeZone?: string | undefined;
+    accountDomain?: string | undefined;
+  }): MousaLocalChannelPlaylist {
+    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    const timeZone = resolveValidTimeZone(options.timeZone);
+    const nowMs = this.now();
+    const generatedDate = formatServiceDate(nowMs, timeZone);
+    const targetCount = options.targetCount ?? MOUSA_DAILY35_TARGET_COUNT;
+    const cacheKey = `${accountDomain}::${options.channelId}::${generatedDate}`;
+    const existing = this.localChannelCache.get(cacheKey);
+
+    if (existing && !options.refresh && existing.playlist.targetCount === targetCount) {
+      // 刷新最新红心状态后直接返回当日缓存（毫秒级切换频道）
+      const refreshedItems = existing.playlist.items.map(item => {
+        const state = this.store.getAggregatedHeartState(accountDomain, item.recording.recordingId);
+        return {
+          ...item,
+          aggregatedLiked: state.aggregatedLiked,
+          activeHeartSources: state.activeSources,
+        };
+      });
+      return { ...existing.playlist, items: refreshedItems };
+    }
+
+    const playableTracks = this.localCatalog?.listAllPlayableTracks?.() ?? [];
+    const profile = this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion);
+    const heartedArtistWeights = new Map<string, number>();
+    for (const entry of profile.topArtists) {
+      const k = entry.artist.normalize('NFKC').toLowerCase().replace(/[\s\-_()[\]【】（）·•.,'"!?/&+]+/gu, '').trim();
+      if (k) heartedArtistWeights.set(k, entry.weight);
+    }
+    const blockedRecordingIds = this.store.getBlockedRecordingIds(accountDomain);
+    const seedSalt = options.refresh ? (existing ? existing.seedSalt + 1 : 1) : 0;
+    const previousTrackIds = options.refresh && existing
+      ? new Set(existing.playlist.items.map(i => i.localTrackId))
+      : undefined;
+
+    const playlist = buildLocalChannelPlaylist({
+      channelId: options.channelId,
+      accountDomain,
+      generatedDate,
+      seedSalt,
+      targetCount,
+      nowMs,
+      playableTracks,
+      heartedArtistWeights,
+      blockedRecordingIds,
+      ...(previousTrackIds ? { previousTrackIds } : {}),
+      heartLookup: (recordingId) => {
+        const state = this.store.getAggregatedHeartState(accountDomain, recordingId);
+        return {
+          aggregatedLiked: state.aggregatedLiked,
+          activeHeartSources: state.activeSources,
+        };
+      },
+    });
+
+    this.localChannelCache.set(cacheKey, { playlist, seedSalt });
+    return playlist;
   }
 }

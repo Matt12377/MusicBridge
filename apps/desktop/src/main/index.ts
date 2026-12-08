@@ -2253,6 +2253,25 @@ function registerIpcHandlers(
   registerPerformanceHandler('mousaDaily35:profile-summary', (event) =>
     invokeCore(event, () => supervisor.request('mousaDaily35.getProfileSummary', {})),
   )
+  registerPerformanceHandler('mousaDaily35:local-channel', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        channelId?: unknown
+        refresh?: unknown
+        targetCount?: unknown
+        timeZone?: unknown
+      }
+      if (typeof p.channelId !== 'string') {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '缺少有效的本地推荐频道标识')
+      }
+      return supervisor.request('mousaDaily35.getLocalChannel', {
+        channelId: p.channelId as import('@music-bridge/contracts').MousaLocalChannelId,
+        ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
+        ...(typeof p.targetCount === 'number' ? { targetCount: p.targetCount } : {}),
+        ...(typeof p.timeZone === 'string' ? { timeZone: p.timeZone } : {}),
+      })
+    }),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

@@ -14,12 +14,15 @@ export interface LocalCatalogCandidateTrack {
   isCueSegment: boolean;
   playableDirect: boolean;
   editionLabel?: string;
+  rootPath?: string;
+  relativePath?: string;
 }
 
 export interface LocalCatalogRecallPort {
   findByArtists(artistNames: readonly string[], limit: number): LocalCatalogCandidateTrack[];
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
   sampleDeepCuts(limit: number, seedHash: number): LocalCatalogCandidateTrack[];
+  listAllPlayableTracks?(): readonly LocalCatalogCandidateTrack[];
 }
 
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -42,6 +45,7 @@ function parseTrackRow(row: {
   asset_id: string;
   track_data: string;
   relative: string;
+  root_path?: string | null;
   obs_data: string;
   override_data: string | null;
 }): LocalCatalogCandidateTrack | null {
@@ -94,6 +98,8 @@ function parseTrackRow(row: {
     // CUE 段落目前在直放链路中不可直接送播，标记为 false 供目标端可播门禁甄别
     playableDirect: !isCueSegment,
     editionLabel: audioFormat ? `本地 ${audioFormat}` : '本地原文件',
+    ...(row.root_path ? { rootPath: row.root_path } : {}),
+    ...(row.relative ? { relativePath: row.relative } : {}),
   };
 }
 
@@ -120,7 +126,76 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
     }
   }
 
+  let cachedPlayable: {
+    trackCount: number;
+    fetchedAt: number;
+    items: readonly LocalCatalogCandidateTrack[];
+  } | null = null;
+  const PLAYABLE_CACHE_TTL_MS = 5 * 60 * 1000;
+
   return {
+    listAllPlayableTracks() {
+      return withReadOnlyDb([], db => {
+        const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
+        const total = countRow?.cnt ?? 0;
+        const now = Date.now();
+        if (cachedPlayable && cachedPlayable.trackCount === total && now - cachedPlayable.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
+          return cachedPlayable.items;
+        }
+        if (total === 0) {
+          cachedPlayable = { trackCount: 0, fetchedAt: now, items: [] };
+          return [];
+        }
+
+        // 读取根目录路径映射（source_roots + local_catalog_roots），若表不存在则优雅降级
+        const rootPathByCatalogRootId = new Map<string, string>();
+        try {
+          const rootRows = db.prepare(`
+            SELECT lcr.id AS catalog_root_id, sr.data AS sr_data
+            FROM local_catalog_roots lcr
+            JOIN source_roots sr ON sr.id = lcr.source_root_id
+          `).all() as Array<{ catalog_root_id: string; sr_data: string }>;
+          for (const rr of rootRows) {
+            const parsed = safeJson<{ path?: string }>(rr.sr_data, {});
+            if (typeof parsed.path === 'string' && parsed.path.trim()) {
+              rootPathByCatalogRootId.set(rr.catalog_root_id, parsed.path.trim());
+            }
+          }
+        } catch {
+          // 精简测试库无 source_roots 表时跳过
+        }
+
+        const rows = db.prepare(`
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative, a.root_id AS catalog_root_id,
+                 o.data AS obs_data, ov.data AS override_data
+          FROM local_catalog_tracks t
+          JOIN local_catalog_assets a ON a.id = t.asset_id
+          JOIN local_catalog_observations o ON o.track_id = t.id
+          LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+        `).all() as Array<{
+          id: string;
+          asset_id: string;
+          track_data: string;
+          relative: string;
+          catalog_root_id?: string | null;
+          obs_data: string;
+          override_data: string | null;
+        }>;
+
+        const items: LocalCatalogCandidateTrack[] = [];
+        for (const row of rows) {
+          const parsed = parseTrackRow({
+            ...row,
+            root_path: row.catalog_root_id ? (rootPathByCatalogRootId.get(row.catalog_root_id) ?? null) : null,
+          });
+          if (!parsed || !parsed.playableDirect || parsed.isCueSegment) continue;
+          items.push(parsed);
+        }
+        cachedPlayable = { trackCount: total, fetchedAt: now, items };
+        return items;
+      });
+    },
+
     findByArtists(artistNames, limit) {
       const cleaned = [...new Set(artistNames.map(a => a.trim()).filter(a => a.length >= 2))].slice(0, 8);
       if (!cleaned.length || limit <= 0) return [];

@@ -177,7 +177,8 @@ test('Renderer exposes the v2 Music Source Sidebar information architecture', as
   for (const text of [
     'MusicSidebar.vue',
     'SidebarSearch.vue',
-    'SidebarPlaylistList.vue',
+    'SidebarPlaylistRow.vue',
+    'MousaLocalChannelView.vue',
     'ZonePopover.vue',
     'useLibrarySources',
     'useZoneSelection',

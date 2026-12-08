@@ -1,6 +1,6 @@
 {
   "name": "@music-bridge/desktop",
-  "version": "5.2.1",
+  "version": "5.2.2",
   "private": true,
   "type": "module",
   "main": "dist/main/index.js",
@@ -63,7 +63,7 @@
   },
   "build": {
     "appId": "com.musicbridge.mousa.desktop",
-    "buildVersion": "157",
+    "buildVersion": "158",
     "artifactName": "Mousa-${version}-${arch}.${ext}",
     "directories": {
       "output": "release",

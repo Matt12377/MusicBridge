@@ -423,6 +423,16 @@ async function dispatch(
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '口味画像服务未就绪', { httpStatus: 503 });
       return runtime.mousaDaily35.getProfileSummary();
     }
+    case 'mousaDaily35.getLocalChannel': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地推荐歌单服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalChannel'];
+      return runtime.mousaDaily35.getLocalChannelPlaylist({
+        channelId: p.channelId,
+        refresh: p.refresh,
+        targetCount: p.targetCount,
+        timeZone: p.timeZone,
+      });
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':

@@ -6,6 +6,8 @@ import type {
   MousaHeartPlaylistPage,
   MousaHeartSourceKind,
   MousaHeartToggleRequest,
+  MousaLocalChannelId,
+  MousaLocalChannelPlaylist,
   MousaPlaybackOrigin,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
@@ -72,6 +74,11 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
   const daily35Issue = ref<MousaDaily35Issue | null>(null)
   const daily35Loading = ref(false)
   const daily35Error = ref<string | null>(null)
+  const activeLocalChannelId = ref<MousaLocalChannelId>('hk-tw-pop')
+  const localChannelPlaylist = ref<MousaLocalChannelPlaylist | null>(null)
+  const localChannelLoading = ref(false)
+  const localChannelError = ref<string | null>(null)
+  let localChannelRequestSeq = 0
   const profileSummary = ref<MousaTasteProfileSummary | null>(null)
   const auditionExcludeMode = ref<boolean>(readAuditionMode())
 
@@ -217,6 +224,20 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
         daily35Issue.value = {
           ...daily35Issue.value,
           items: daily35Issue.value.items.map(item =>
+            item.recording.recordingId === result.recordingId
+              ? {
+                  ...item,
+                  aggregatedLiked: result.aggregatedLiked,
+                  activeHeartSources: result.activeSources,
+                }
+              : item,
+          ),
+        }
+      }
+      if (localChannelPlaylist.value) {
+        localChannelPlaylist.value = {
+          ...localChannelPlaylist.value,
+          items: localChannelPlaylist.value.items.map(item =>
             item.recording.recordingId === result.recordingId
               ? {
                   ...item,
@@ -486,6 +507,26 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     activeSession.value = null
   }
 
+  async function loadLocalChannel(channelId: MousaLocalChannelId, refresh = false): Promise<void> {
+    const api = getApi()
+    activeLocalChannelId.value = channelId
+    if (!api) return
+    const seq = ++localChannelRequestSeq
+    localChannelLoading.value = true
+    localChannelError.value = null
+    try {
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+      const playlist = await api.getLocalChannel({ channelId, refresh, timeZone })
+      if (seq !== localChannelRequestSeq) return
+      localChannelPlaylist.value = playlist
+    } catch (error) {
+      if (seq !== localChannelRequestSeq) return
+      localChannelError.value = error instanceof Error ? error.message : '无法加载本地分类推荐歌单。'
+    } finally {
+      if (seq === localChannelRequestSeq) localChannelLoading.value = false
+    }
+  }
+
   function resetOnAccountChange(): void {
     heartsPage.value = emptyHeartsPage()
     heartedEntityKeys.value = new Set()
@@ -493,6 +534,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     pendingHeartKeys.value = new Set()
     heartIndexLoaded = false
     daily35Issue.value = null
+    localChannelPlaylist.value = null
     profileSummary.value = null
     impressionSentForIssue.clear()
     activeSession.value = null
@@ -509,6 +551,10 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     daily35Issue,
     daily35Loading,
     daily35Error,
+    activeLocalChannelId,
+    localChannelPlaylist,
+    localChannelLoading,
+    localChannelError,
     profileSummary,
     auditionExcludeMode,
     setAuditionExcludeMode,
@@ -519,6 +565,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     loadHearts,
     syncHearts,
     loadDaily35,
+    loadLocalChannel,
     loadProfileSummary,
     toggleHeart,
     dislikeRecording,

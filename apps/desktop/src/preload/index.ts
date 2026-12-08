@@ -450,6 +450,7 @@ contextBridge.exposeInMainWorld(
       getIssue: (request) => invokePerformance('mousaDaily35:get-issue', request ?? {}),
       submitFeedback: (request) => invokePerformance('mousaDaily35:submit-feedback', request),
       getProfileSummary: () => invokePerformance('mousaDaily35:profile-summary', {}),
+      getLocalChannel: (request) => invokePerformance('mousaDaily35:local-channel', request),
     },
     {
       getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),

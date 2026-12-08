@@ -117,6 +117,9 @@ function createFakeLocalCatalog(tracks: readonly LocalCatalogCandidateTrack[]): 
     sampleDeepCuts(limit: number) {
       return tracks.slice(0, limit);
     },
+    listAllPlayableTracks() {
+      return tracks.filter(t => t.playableDirect && !t.isCueSegment);
+    },
   };
 }
 
@@ -653,5 +656,56 @@ test('Case 10: Global unheart with clearAllSources removes both local and NetEas
   assert.deepEqual(unheartRes.activeSources, []);
   assert.equal((await service.listHearts()).total, 0);
   assert.deepEqual(upstreamUnlikes, [{ trackId: '60187', liked: false }]);
+  store.close();
+});
+
+test('Case 11: Pure-local 7-channel recommender classifies HK-TW/Cantopop/Mandopop/JP-KR/Western/Live/80-90s without online tracks or CUE', () => {
+  const store = new RecommendationsStore(':memory:');
+  const localTracks: LocalCatalogCandidateTrack[] = [
+    { trackId: 'l-1', assetId: 'a-1', title: '海阔天空', artists: ['BEYOND'], album: '乐与怒', year: 1993, audioFormat: 'FLAC', isCueSegment: false, playableDirect: true, relativePath: 'Beyond/1993-乐与怒[香港首版]/01.flac' },
+    { trackId: 'l-2', assetId: 'a-2', title: '吻别', artists: ['张学友'], album: '吻别 国语', year: 1993, audioFormat: 'FLAC', isCueSegment: false, playableDirect: true, relativePath: '张学友/1993-吻别[台湾首版]/01.flac' },
+    { trackId: 'l-3', assetId: 'a-3', title: '月亮代表我的心', artists: ['邓丽君'], album: '岛国之情歌', year: 1983, audioFormat: 'WAV', isCueSegment: false, playableDirect: true, relativePath: '邓丽君/1983-经典/01.wav' },
+    { trackId: 'l-4', assetId: 'a-4', title: '渡口', artists: ['蔡琴'], album: '民歌蔡琴 XRCD', year: 1996, audioFormat: 'FLAC', isCueSegment: false, playableDirect: true, relativePath: '蔡琴/民歌蔡琴 XRCD/01.flac' },
+    { trackId: 'l-5', assetId: 'a-5', title: 'First Love', artists: ['宇多田ヒカル'], album: 'First Love', year: 1999, audioFormat: 'FLAC', isCueSegment: false, playableDirect: true, relativePath: '日韩/宇多田光/01.flac' },
+    { trackId: 'l-6', assetId: 'a-6', title: 'Hotel California (Live)', artists: ['Eagles'], album: 'Hell Freezes Over Live', year: 1994, audioFormat: 'FLAC', isCueSegment: false, playableDirect: true, relativePath: '欧美/Eagles/01.flac' },
+    { trackId: 'l-7', assetId: 'a-7', title: '一生何求', artists: ['陳百強'], album: '一生何求', year: 1989, audioFormat: 'DSF', isCueSegment: false, playableDirect: true, relativePath: '陈百强/1989-SACD/01.dsf' },
+    { trackId: 'l-cue', assetId: 'a-cue', title: '不可播CUE曲目', artists: ['BEYOND'], album: 'CUE', year: 1991, audioFormat: 'WAV', isCueSegment: true, playableDirect: false, relativePath: 'Beyond/cue.wav' },
+  ];
+  const service = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'local-default',
+    localCatalog: createFakeLocalCatalog(localTracks),
+    now: () => Date.UTC(2026, 11, 8, 2, 0, 0),
+  });
+
+  const canto = service.getLocalChannelPlaylist({ channelId: 'cantopop' });
+  assert.ok(canto.items.some(i => i.localTrackId === 'l-1'));
+  assert.ok(canto.items.some(i => i.localTrackId === 'l-7'));
+  assert.equal(canto.items.some(i => i.localTrackId === 'l-cue'), false, 'must exclude unsplit CUE');
+  assert.equal(canto.items.every(i => i.recording.sources.every(s => s.sourceKind === 'local')), true, 'strictly pure local');
+
+  const hktw = service.getLocalChannelPlaylist({ channelId: 'hk-tw-pop' });
+  assert.ok(hktw.items.some(i => i.localTrackId === 'l-2'));
+  assert.ok(hktw.items.some(i => i.localTrackId === 'l-3'));
+
+  const mando = service.getLocalChannelPlaylist({ channelId: 'mandopop' });
+  assert.ok(mando.items.some(i => i.localTrackId === 'l-2'));
+  assert.ok(mando.items.some(i => i.localTrackId === 'l-3'));
+
+  const jpkr = service.getLocalChannelPlaylist({ channelId: 'jp-kr' });
+  assert.deepEqual(jpkr.items.map(i => i.localTrackId), ['l-5']);
+
+  const western = service.getLocalChannelPlaylist({ channelId: 'western' });
+  assert.deepEqual(western.items.map(i => i.localTrackId), ['l-6']);
+
+  const live = service.getLocalChannelPlaylist({ channelId: 'live-audiophile' });
+  assert.ok(live.items.some(i => i.localTrackId === 'l-4'));
+  assert.ok(live.items.some(i => i.localTrackId === 'l-6'));
+
+  const era = service.getLocalChannelPlaylist({ channelId: 'golden-8090' });
+  assert.equal(era.items.length, 7);
+
+  const refreshed = service.getLocalChannelPlaylist({ channelId: 'golden-8090', refresh: true });
+  assert.equal(refreshed.seedSalt, 1);
   store.close();
 });

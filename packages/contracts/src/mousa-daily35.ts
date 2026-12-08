@@ -64,6 +64,109 @@ export type MousaInterruptReason = (typeof MOUSA_INTERRUPT_REASONS)[number];
 
 export const MOUSA_DAILY35_TARGET_COUNT = 35;
 
+export const MOUSA_LOCAL_CHANNEL_IDS = [
+  'hk-tw-pop',
+  'cantopop',
+  'mandopop',
+  'jp-kr',
+  'western',
+  'live-audiophile',
+  'golden-8090',
+] as const;
+export type MousaLocalChannelId = (typeof MOUSA_LOCAL_CHANNEL_IDS)[number];
+
+export interface MousaLocalChannelDescriptor {
+  id: MousaLocalChannelId;
+  title: string;
+  shortTitle: string;
+  subtitle: string;
+  badge: string;
+  accent: string;
+}
+
+export const MOUSA_LOCAL_CHANNELS: readonly MousaLocalChannelDescriptor[] = [
+  {
+    id: 'hk-tw-pop',
+    title: '港台流行',
+    shortTitle: '港台流行',
+    subtitle: '香港与台湾黄金流行曲库精选 · 纯本地无损',
+    badge: 'HK·TW',
+    accent: '#f43f5e',
+  },
+  {
+    id: 'cantopop',
+    title: '粤语经典',
+    shortTitle: '粤语经典',
+    subtitle: '香江金曲与红馆时代原声 · 纯本地无损',
+    badge: '粤语',
+    accent: '#f59e0b',
+  },
+  {
+    id: 'mandopop',
+    title: '国语精选',
+    shortTitle: '国语精选',
+    subtitle: '华语国语口碑专辑与抒情名作 · 纯本地无损',
+    badge: '国语',
+    accent: '#10b981',
+  },
+  {
+    id: 'jp-kr',
+    title: '日韩精选',
+    shortTitle: '日韩精选',
+    subtitle: '日系原盘与韩语流行精选 · 纯本地无损',
+    badge: '日韩',
+    accent: '#a855f7',
+  },
+  {
+    id: 'western',
+    title: '欧美精选',
+    shortTitle: '欧美精选',
+    subtitle: '欧美经典流行、摇滚与爵士 · 纯本地无损',
+    badge: '欧美',
+    accent: '#3b82f6',
+  },
+  {
+    id: 'live-audiophile',
+    title: '演唱会 / 发烧试音',
+    shortTitle: '现场·发烧',
+    subtitle: '现场实况、SACD/XRCD 与人声试音天碟 · 纯本地无损',
+    badge: 'Hi-Fi',
+    accent: '#ec4899',
+  },
+  {
+    id: 'golden-8090',
+    title: '80/90 年代金曲',
+    shortTitle: '80/90年代',
+    subtitle: '1980–1999 黄金时代原版录制 · 纯本地无损',
+    badge: '80·90s',
+    accent: '#eab308',
+  },
+] as const;
+
+export interface MousaLocalChannelTrackItem {
+  slotIndex: number;
+  recording: MousaRecordingSummary;
+  localTrackId: string;
+  assetId: string;
+  audioFormat?: string;
+  reasonText: string;
+  matchedSignals: readonly string[];
+  aggregatedLiked: boolean;
+  activeHeartSources: readonly MousaHeartSourceKind[];
+}
+
+export interface MousaLocalChannelPlaylist {
+  channel: MousaLocalChannelDescriptor;
+  accountDomain: string;
+  generatedDate: string;
+  seedSalt: number;
+  totalScanned: number;
+  totalMatched: number;
+  targetCount: number;
+  generatedAt: number;
+  items: readonly MousaLocalChannelTrackItem[];
+}
+
 export interface MousaRecordingSourceRef {
   sourceKind: MousaHeartSourceKind;
   sourceEntityId: string;
@@ -223,6 +326,7 @@ export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.getIssue',
   'mousaDaily35.submitFeedback',
   'mousaDaily35.getProfileSummary',
+  'mousaDaily35.getLocalChannel',
 ] as const;
 export type MousaDaily35Command = (typeof MOUSA_DAILY35_COMMANDS)[number];
 
@@ -245,6 +349,12 @@ export interface MousaDaily35CommandPayloads {
     targetClient?: 'desktop' | 'mobile' | 'roon';
   };
   'mousaDaily35.getProfileSummary': Record<string, never>;
+  'mousaDaily35.getLocalChannel': {
+    channelId: MousaLocalChannelId;
+    refresh?: boolean;
+    targetCount?: number;
+    timeZone?: string;
+  };
 }
 
 export interface MousaDaily35CommandResults {
@@ -254,6 +364,11 @@ export interface MousaDaily35CommandResults {
   'mousaDaily35.getIssue': MousaDaily35Issue;
   'mousaDaily35.submitFeedback': MousaFeedbackResult;
   'mousaDaily35.getProfileSummary': MousaTasteProfileSummary;
+  'mousaDaily35.getLocalChannel': MousaLocalChannelPlaylist;
+}
+
+export function isMousaLocalChannelId(value: unknown): value is MousaLocalChannelId {
+  return typeof value === 'string' && (MOUSA_LOCAL_CHANNEL_IDS as readonly string[]).includes(value);
 }
 
 export function isMousaHeartSourceKind(value: unknown): value is MousaHeartSourceKind {
@@ -429,6 +544,11 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
         && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon');
     case 'mousaDaily35.getProfileSummary':
       return Reflect.ownKeys(payload).length === 0;
+    case 'mousaDaily35.getLocalChannel':
+      return isMousaLocalChannelId(payload.channelId)
+        && (payload.refresh === undefined || typeof payload.refresh === 'boolean')
+        && (payload.targetCount === undefined || (typeof payload.targetCount === 'number' && Number.isSafeInteger(payload.targetCount) && payload.targetCount >= 1 && payload.targetCount <= 60))
+        && isOptionalString(payload.timeZone, 128);
   }
 }
 
@@ -466,5 +586,27 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
         && typeof value.totalEffectiveListens === 'number'
         && Array.isArray(value.languageStats)
         && Array.isArray(value.topArtists);
+    case 'mousaDaily35.getLocalChannel':
+      return isPlainRecord(value.channel)
+        && isMousaLocalChannelId(value.channel.id)
+        && isNonEmptyString(value.accountDomain, 160)
+        && isMousaDaily35Date(value.generatedDate)
+        && typeof value.seedSalt === 'number' && Number.isSafeInteger(value.seedSalt) && value.seedSalt >= 0
+        && typeof value.totalScanned === 'number' && Number.isSafeInteger(value.totalScanned) && value.totalScanned >= 0
+        && typeof value.totalMatched === 'number' && Number.isSafeInteger(value.totalMatched) && value.totalMatched >= 0
+        && typeof value.targetCount === 'number' && Number.isSafeInteger(value.targetCount) && value.targetCount >= 1
+        && typeof value.generatedAt === 'number' && Number.isSafeInteger(value.generatedAt) && value.generatedAt >= 0
+        && Array.isArray(value.items)
+        && value.items.every(item =>
+          isPlainRecord(item)
+          && typeof item.slotIndex === 'number' && Number.isSafeInteger(item.slotIndex) && item.slotIndex >= 0
+          && isRecordingSummary(item.recording)
+          && isNonEmptyString(item.localTrackId, 256)
+          && isNonEmptyString(item.assetId, 256)
+          && typeof item.reasonText === 'string' && item.reasonText.length <= 512
+          && Array.isArray(item.matchedSignals)
+          && typeof item.aggregatedLiked === 'boolean'
+          && Array.isArray(item.activeHeartSources) && item.activeHeartSources.every(isMousaHeartSourceKind),
+        );
   }
 }

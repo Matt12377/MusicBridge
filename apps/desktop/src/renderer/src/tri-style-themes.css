@@ -2881,7 +2881,7 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :root[data-ui-style='suno'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .settings-glass-panel, .home-browse-header, .collection-view) {
+  :root[data-ui-style='suno'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .sidebar-flyout, .settings-glass-panel, .home-browse-header, .collection-view) {
     background: #13131b;
     backdrop-filter: none;
   }
@@ -2892,10 +2892,92 @@
     background: rgba(255, 255, 255, 0.14);
     backdrop-filter: none;
   }
-  :root[data-ui-style='apple'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .settings-glass-panel) {
+  :root[data-ui-style='apple'] :is(.music-sidebar, .global-player, .global-player.is-reference-player, .playback-inspector, .sidebar-popover, .sidebar-flyout, .settings-glass-panel) {
     background: #252527;
     backdrop-filter: none;
   }
+}
+
+/* ── Apple Music Liquid Glass 二级悬浮面板 ── */
+:root[data-ui-style='apple'] .sidebar-module-trigger.is-flyout-open {
+  background: rgba(255, 255, 255, 0.09);
+}
+:root[data-ui-style='apple'] .sidebar-flyout {
+  background: rgba(30, 30, 34, 0.88);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #f5f5f7;
+  -webkit-backdrop-filter: blur(36px) saturate(1.35);
+  backdrop-filter: blur(36px) saturate(1.35);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), inset 0 1px rgba(255, 255, 255, 0.10);
+}
+:root[data-ui-style='apple'] .sidebar-flyout-kicker,
+:root[data-ui-style='apple'] .sidebar-flyout-hint {
+  color: rgba(235, 235, 245, 0.56);
+}
+:root[data-ui-style='apple'] .sidebar-flyout-divider {
+  background: rgba(255, 255, 255, 0.08);
+}
+:root[data-ui-style='apple'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.07);
+  color: #f5f5f7;
+}
+:root[data-ui-style='apple'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel, .sidebar-flyout-item):hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+:root[data-ui-style='apple'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel, .sidebar-flyout-item).selected {
+  background: rgba(250, 45, 72, 0.18);
+  border-color: rgba(250, 45, 72, 0.45);
+  color: #ff6b81;
+}
+:root[data-ui-style='apple'] .sidebar-flyout-playlists-scroll .sidebar-playlist-row {
+  color: #f5f5f7;
+}
+:root[data-ui-style='apple'] .sidebar-flyout-playlists-scroll .sidebar-playlist-row:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+/* ── Suno Studio 曜石黑金二级悬浮面板 ── */
+:root[data-ui-style='suno'] .sidebar-module-trigger.is-flyout-open {
+  background: rgba(255, 184, 0, 0.10);
+}
+:root[data-ui-style='suno'] .sidebar-flyout {
+  background: rgba(16, 16, 23, 0.92);
+  border-color: rgba(255, 210, 145, 0.16);
+  color: #f7f3eb;
+  -webkit-backdrop-filter: blur(34px) saturate(1.25);
+  backdrop-filter: blur(34px) saturate(1.25);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.62), inset 0 1px rgba(255, 224, 178, 0.12);
+}
+:root[data-ui-style='suno'] .sidebar-flyout-kicker {
+  color: rgba(255, 214, 158, 0.62);
+}
+:root[data-ui-style='suno'] .sidebar-flyout-hint {
+  color: rgba(255, 214, 158, 0.78);
+  background: rgba(255, 184, 0, 0.12);
+}
+:root[data-ui-style='suno'] .sidebar-flyout-divider {
+  background: rgba(255, 210, 145, 0.10);
+}
+:root[data-ui-style='suno'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel) {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 210, 145, 0.10);
+  color: #f7f3eb;
+}
+:root[data-ui-style='suno'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel, .sidebar-flyout-item):hover {
+  background: rgba(255, 184, 0, 0.12);
+  border-color: rgba(255, 184, 0, 0.24);
+}
+:root[data-ui-style='suno'] :is(.sidebar-flyout-tile, .sidebar-flyout-feature, .sidebar-flyout-channel, .sidebar-flyout-item).selected {
+  background: linear-gradient(135deg, rgba(255, 184, 0, 0.18), rgba(255, 107, 43, 0.18));
+  border-color: rgba(255, 184, 0, 0.44);
+  color: #ffd699;
+}
+:root[data-ui-style='suno'] .sidebar-flyout-playlists-scroll .sidebar-playlist-row {
+  color: #f7f3eb;
+}
+:root[data-ui-style='suno'] .sidebar-flyout-playlists-scroll .sidebar-playlist-row:hover {
+  background: rgba(255, 184, 0, 0.10);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -15,7 +15,7 @@ import type {
   RemoteCoreTunnelState,
   TrackSummary,
   LocalPlayAction, LocalPlayRequest, ArtistCatalogPlayRequest,
-  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaRecordingSummary,
+  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaLocalChannelId, MousaLocalChannelTrackItem, MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
@@ -28,6 +28,7 @@ import NowPlayingView from './components/NowPlayingView.vue'
 import DailyRecommendationsView from './components/views/DailyRecommendationsView.vue'
 import MousaHeartsView from './components/views/MousaHeartsView.vue'
 import MousaDaily35View from './components/views/MousaDaily35View.vue'
+import MousaLocalChannelView from './components/views/MousaLocalChannelView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
@@ -1301,7 +1302,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
-  'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏',
+  'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏', 'mousa-local-channel': '本地推荐歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
   'roon-playlists': 'Roon 歌单', 'roon-favorites': '收藏', settings: '设置', queue: '播放队列',
@@ -1788,12 +1789,21 @@ watch(() => authState.value?.status, status => {
   }
 })
 
-watch([currentView, desktopReadReady], ([view, ready]) => {
+watch([currentView, desktopReadReady, () => sidebar.activeSource.value], ([view, ready, src]) => {
   if (!ready) return
   if (view === 'mousa-hearts') {
     void mousaDaily35.loadHearts({ offset: 0 })
   } else if (view === 'mousa-daily35') {
     void mousaDaily35.loadDaily35()
+  } else if (view === 'mousa-local-channel') {
+    const channelId: MousaLocalChannelId = src.type === 'mousa-local-channel'
+      ? src.channelId
+      : mousaDaily35.activeLocalChannelId.value
+    if (mousaDaily35.localChannelPlaylist.value?.channel.id !== channelId && !mousaDaily35.localChannelLoading.value) {
+      void mousaDaily35.loadLocalChannel(channelId)
+    } else if (!mousaDaily35.localChannelPlaylist.value && !mousaDaily35.localChannelLoading.value) {
+      void mousaDaily35.loadLocalChannel(channelId)
+    }
   }
 })
 
@@ -1902,6 +1912,129 @@ async function playMousaDaily35Item(item: MousaDaily35Item): Promise<void> {
     ...(mousaDaily35.daily35Issue.value?.issueId ? { issueId: mousaDaily35.daily35Issue.value.issueId } : {}),
     slotIndex: item.slotIndex,
   })
+}
+
+let localChannelQueueGeneration = 0
+
+async function sendLocalChannelTrackAction(
+  item: MousaLocalChannelTrackItem,
+  action: 'PLAY_NOW' | 'APPEND_MB_QUEUE',
+): Promise<boolean> {
+  const [detail, target] = await Promise.all([
+    window.musicBridge.getLocalLibraryTrackDetail(item.localTrackId),
+    window.musicBridge.getLocalLibraryPlaybackTarget(),
+  ])
+  if (!target || !localWorkbenchDto.isLocalPlayTarget(target)) {
+    if (action === 'PLAY_NOW') {
+      showToast('请先在顶部或设置中选择可用的 Roon 播放区域，再播放本地无损录音。')
+    }
+    return false
+  }
+  const req: LocalPlayRequest = {
+    schema_version: '1.2',
+    request_id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `mousa-ch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    route: 'roon_audio_input',
+    source_kind: 'local_file',
+    local_track_id: detail.track.id,
+    asset_id: detail.track.assetId,
+    expected_asset_revision: detail.asset.fileRevision,
+    target: { ...target },
+    action,
+  }
+  if (action === 'PLAY_NOW') {
+    mousaDaily35.beginPlaybackSession({
+      recordingId: item.recording.recordingId,
+      origin: 'library',
+      ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
+    })
+  }
+  await playback.playLocalLibrarySelection(req)
+  return true
+}
+
+async function playLocalChannelItem(item: MousaLocalChannelTrackItem): Promise<void> {
+  localChannelQueueGeneration += 1
+  try {
+    await sendLocalChannelTrackAction(item, 'PLAY_NOW')
+  } catch (error) {
+    recordActionError(error)
+  }
+}
+
+async function queueLocalChannelItem(item: MousaLocalChannelTrackItem): Promise<void> {
+  try {
+    const ok = await sendLocalChannelTrackAction(item, 'APPEND_MB_QUEUE')
+    if (ok) showToast(`已加入播放队列：${item.recording.title}`)
+  } catch (error) {
+    recordActionError(error)
+  }
+}
+
+async function playAllLocalChannelItems(shuffle: boolean): Promise<void> {
+  const raw = mousaDaily35.localChannelPlaylist.value?.items ?? []
+  if (!raw.length) return
+  const list = [...raw]
+  if (shuffle) {
+    for (let i = list.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = list[i]!
+      list[i] = list[j]!
+      list[j] = tmp
+    }
+  }
+  const gen = ++localChannelQueueGeneration
+  try {
+    const started = await sendLocalChannelTrackAction(list[0]!, 'PLAY_NOW')
+    if (!started || gen !== localChannelQueueGeneration) return
+    // 首曲即刻起播，其余无损曲目在后台静默追加至播放队列
+    void (async () => {
+      for (const nextItem of list.slice(1)) {
+        if (gen !== localChannelQueueGeneration) return
+        try {
+          await sendLocalChannelTrackAction(nextItem, 'APPEND_MB_QUEUE')
+        } catch {
+          // 单首失效不影响后续曲目排队
+        }
+      }
+    })()
+  } catch (error) {
+    recordActionError(error)
+  }
+}
+
+function isLocalChannelItemHearted(item: MousaLocalChannelTrackItem): boolean {
+  return mousaDaily35.isHearted({
+    sourceKind: 'local',
+    sourceEntityId: item.localTrackId,
+    title: item.recording.title,
+    artists: item.recording.artists,
+  })
+}
+
+async function toggleLocalChannelItemHeart(item: MousaLocalChannelTrackItem): Promise<void> {
+  try {
+    await mousaDaily35.toggleTrackHeart({
+      sourceKind: 'local',
+      sourceEntityId: item.localTrackId,
+      title: item.recording.title,
+      artists: item.recording.artists,
+      ...(item.recording.album ? { album: item.recording.album } : {}),
+      ...(item.recording.year ? { year: item.recording.year } : {}),
+      ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
+      ...(item.audioFormat ? { audioFormat: item.audioFormat } : {}),
+    })
+  } catch (error) {
+    recordActionError(error)
+  }
+}
+
+function selectLocalChannel(channelId: MousaLocalChannelId): void {
+  navigateCatalogSource({ type: 'mousa-local-channel', channelId })
+  if (desktopReadReady.value) {
+    void mousaDaily35.loadLocalChannel(channelId)
+  }
 }
 
 async function playAllMousaRecordings(
@@ -2500,6 +2633,23 @@ onUnmounted(() => {
           @play-all="playAllMousaRecordings((mousaDaily35.daily35Issue.value?.items ?? []).map(i => i.recording), 'daily35', $event)"
           @toggle-heart="toggleMousaDaily35Heart"
           @dislike="(recording, slotIndex) => mousaDaily35.dislikeRecording(recording, slotIndex)"
+        />
+
+        <MousaLocalChannelView
+          v-else-if="currentView === 'mousa-local-channel'"
+          :channel-id="mousaDaily35.activeLocalChannelId.value"
+          :playlist="mousaDaily35.localChannelPlaylist.value"
+          :loading="mousaDaily35.localChannelLoading.value"
+          :error="mousaDaily35.localChannelError.value"
+          :is-hearted="isLocalChannelItemHearted"
+          @back="navigateSource({ type: 'local-library' })"
+          @select-channel="selectLocalChannel"
+          @refresh="mousaDaily35.loadLocalChannel(mousaDaily35.activeLocalChannelId.value, true)"
+          @play="playLocalChannelItem"
+          @play-all="playAllLocalChannelItems"
+          @queue-track="queueLocalChannelItem"
+          @toggle-heart="toggleLocalChannelItemHeart"
+          @open-local-library="navigateSource({ type: 'local-library' })"
         />
 
         <section v-else-if="currentView === 'roon-albums'" class="view" aria-labelledby="roon-albums-heading">

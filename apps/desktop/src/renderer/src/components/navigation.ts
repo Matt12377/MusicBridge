@@ -1,3 +1,5 @@
+import type { MousaLocalChannelId } from '@music-bridge/contracts'
+
 export type ViewId =
   | 'home'
   | 'local-library'
@@ -10,6 +12,7 @@ export type ViewId =
   | 'daily-recommendations'
   | 'mousa-hearts'
   | 'mousa-daily35'
+  | 'mousa-local-channel'
   | 'playlists'
   | 'playlist-detail'
   | 'roon-albums'
@@ -36,6 +39,7 @@ export type SidebarSource =
   | { type: 'liked' }
   | { type: 'mousa-hearts' }
   | { type: 'mousa-daily35' }
+  | { type: 'mousa-local-channel'; channelId: MousaLocalChannelId }
   | { type: 'playlists' }
   | { type: 'playlist'; playlistId: string }
   | { type: 'roon-albums' }
