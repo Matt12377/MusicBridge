@@ -34,6 +34,7 @@ import type { RoonDisplayLyricsEvent } from '@music-bridge/contracts';
 import { RoonDisplayLyricsStore } from './lyrics/roon-display-store.js';
 import {
   createReadOnlyLocalCatalogReader,
+  FileAudioIndexPort,
   MousaDaily35Service,
   RecommendationsStore,
 } from './recommendations/index.js';
@@ -557,15 +558,20 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         audioEngine.emitSnapshotNow();
       }
     : undefined;
+  let acousticIndex: FileAudioIndexPort | undefined;
   try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
     const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
+    const acousticIndexDir = path.join(path.dirname(recommendationsDbPath), 'recommendations-index');
+    acousticIndex = new FileAudioIndexPort(acousticIndexDir);
     mousaDaily35 = new MousaDaily35Service({
       store: recommendationsStore,
       getAccountDomain: resolveDaily35AccountDomain,
       netease,
       localFavorites: favoriteRepository,
       localCatalog: localCatalogReader,
+      audioIndex: acousticIndex,
+      allowDesktopCueSegments: true,
       ...(options.now ? { now: options.now } : {}),
     });
     if (governanceStore) {
@@ -1530,6 +1536,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         finally {
           try { await libraryGovernance?.shutdown(); } catch { /* ignore */ }
           try { governanceStore?.close(); } catch { /* ignore */ }
+          try { acousticIndex?.close(); } catch { /* ignore */ }
           try { recommendationsStore?.close(); } catch { /* ignore */ }
           performanceMonitor.dispose();
           runtime = 'stopped';

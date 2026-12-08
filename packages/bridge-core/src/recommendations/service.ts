@@ -46,6 +46,7 @@ export interface MousaDaily35ServiceOptions {
   getMobileFavoritesSnapshot?: (accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>;
   localCatalog?: LocalCatalogRecallPort;
   audioIndex?: AudioIndexPort;
+  allowDesktopCueSegments?: boolean;
   now?: () => number;
 }
 
@@ -91,6 +92,7 @@ export class MousaDaily35Service {
   private readonly getMobileFavoritesSnapshot: ((accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>) | undefined;
   private readonly localCatalog: LocalCatalogRecallPort | undefined;
   private readonly audioIndex: AudioIndexPort | undefined;
+  private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
 
@@ -106,6 +108,7 @@ export class MousaDaily35Service {
     this.getMobileFavoritesSnapshot = options.getMobileFavoritesSnapshot;
     this.localCatalog = options.localCatalog;
     this.audioIndex = options.audioIndex;
+    this.allowDesktopCueSegments = options.allowDesktopCueSegments ?? false;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -304,7 +307,7 @@ export class MousaDaily35Service {
     if (!resolver) return recording;
     const localSrc = recording.sources.find(s => s.sourceKind === 'local');
     if (!localSrc) return recording;
-    const hash = resolver(localSrc.sourceEntityId);
+    const hash = resolver(localSrc.parentTrackId ?? localSrc.sourceEntityId);
     return hash ? { ...recording, localArtworkHash: hash } : recording;
   }
 
@@ -424,9 +427,12 @@ export class MousaDaily35Service {
     const nowMs = this.now();
     const recommendationDate = formatServiceDate(nowMs, timeZone);
 
-    // 若当日已出榜，直接返回同一期、同修订号、同顺序（普通新增红心进下一期）
+    // 若当日已出榜：如果已带声学索引版本（或当前仍无声学索引），直接返回同一期同顺序；
+    // 仅当旧期无声学索引而本机刚刚接通新声学索引时，执行一次性原地升级。
+    const liveIndexVersion = this.audioIndex?.indexVersion;
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
-    if (existing) {
+    const shouldUpgradeUnindexed = Boolean(existing && !existing.indexVersion && liveIndexVersion);
+    if (existing && !shouldUpgradeUnindexed) {
       return this.enrichIssueArtwork(existing);
     }
 
@@ -467,6 +473,10 @@ export class MousaDaily35Service {
           nowMs - RECENT_ACTIVITY_DAYS * 86_400_000,
         );
         const languageStats = this.store.getLanguageFeedbackStats(accountDomain);
+        const granularFeedback = this.store.getGranularFeedbackSignals(
+          accountDomain,
+          nowMs - 30 * 86_400_000,
+        );
 
         const plan = await generateDaily35Plan({
           store: this.store,
@@ -475,9 +485,11 @@ export class MousaDaily35Service {
           seeds,
           recentActivity,
           languageStats,
+          granularFeedback,
           blockedIds,
           cooldownIds,
           targetClient: options.targetClient ?? 'desktop',
+          allowDesktopCueSegments: this.allowDesktopCueSegments,
           netease: this.netease,
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
@@ -514,6 +526,7 @@ export class MousaDaily35Service {
           seedCount: seeds.length,
           targetCount: MOUSA_DAILY35_TARGET_COUNT,
           indexVersion: plan.indexVersion,
+          replaceIfUnindexed: shouldUpgradeUnindexed,
           generatedAt: nowMs,
           items: plan.items,
           backupPool: plan.backupPool,
@@ -588,7 +601,27 @@ export class MousaDaily35Service {
 
   getProfileSummary(accountDomainOverride?: string): MousaTasteProfileSummary {
     const accountDomain = this.resolveAccountDomain(accountDomainOverride);
-    return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion);
+    let topGenres: Array<{ genre: string; weight: number }> | undefined;
+    if (this.audioIndex?.computeSeedGenreWeights) {
+      try {
+        const seeds = this.store.getActiveHeartSeeds(accountDomain);
+        const weights = this.audioIndex.computeSeedGenreWeights(
+          seeds.slice(0, 80).map(s => ({
+            recordingId: s.recording.recordingId,
+            title: s.recording.title,
+            artists: s.recording.artists,
+            ...(s.recording.album ? { album: s.recording.album } : {}),
+          })),
+        );
+        topGenres = [...weights.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([genre, weight]) => ({ genre, weight: Number(weight.toFixed(2)) }));
+      } catch {
+        topGenres = undefined;
+      }
+    }
+    return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres);
   }
 
   getLocalChannelPlaylist(options: {

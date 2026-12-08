@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { TrackSummary } from '@music-bridge/contracts';
 import type { NeteasePort } from '../src/netease/types.js';
 import { createReadOnlyLocalCatalogReader, type LocalCatalogCandidateTrack, type LocalCatalogRecallPort } from '../src/recommendations/local-catalog-reader.js';
+import { FileAudioIndexPort, computeFoldedArtistKey, computeFoldedWorkKey } from '../src/recommendations/audio-index.js';
 import { computeRecordingIdentity } from '../src/recommendations/recording-identity.js';
 import { MousaDaily35Service } from '../src/recommendations/service.js';
 import { RecommendationsStore } from '../src/recommendations/store.js';
@@ -776,6 +777,321 @@ test('Case 12: Read-only local artwork resolver maps tracks to album-artwork-res
     const expectedDataUrl = `data:image/jpeg;base64,${gridBytes.toString('base64')}`;
     assert.equal(batch.items[hashA], expectedDataUrl, 'returns fast grid thumbnail slice');
     assert.equal(batch.items['track:t2'], expectedDataUrl, 'resolves sibling trackId to grid thumbnail');
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function float32ToFloat16Bits(val: number): number {
+  const f32 = new Float32Array([val]);
+  const u32 = new Uint32Array(f32.buffer)[0]!;
+  const sign = (u32 >> 16) & 0x8000;
+  const exp = ((u32 >> 23) & 0xff) - 127 + 15;
+  const frac = (u32 >> 13) & 0x03ff;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | frac;
+}
+
+function writeTestAcousticBundle(rootDir: string, version: string): void {
+  const dim = 16;
+  const bundleDir = path.join(rootDir, version);
+  fs.mkdirSync(bundleDir, { recursive: true });
+
+  const makeVec = (axis: number, secondary = 0.0): number[] => {
+    const v = new Array<number>(dim).fill(0);
+    v[axis % dim] = 1.0;
+    if (secondary > 0) v[(axis + 1) % dim] = secondary;
+    const norm = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
+    return v.map(x => x / norm);
+  };
+
+  const tracks = [
+    {
+      sourceEntityId: '11111111-1111-4111-8111-111111111111',
+      localTrackId: '11111111-1111-4111-8111-111111111111',
+      assetId: '21111111-1111-4111-8111-111111111111',
+      isCue: 0,
+      title: '祝福',
+      artists: ['葉倩文'],
+      album: '祝福经典',
+      year: 1988,
+      genre: '粤语流行',
+      subGenres: ['华语抒情'],
+      vocalType: 'female_vocal',
+      moods: ['温暖抒情'],
+      labelHint: '宝丽金',
+      editionLabel: 'XRCD',
+      dr: 14.2,
+      vec: makeVec(0, 0.1),
+    },
+    {
+      sourceEntityId: 'cue:snap-1:2',
+      localTrackId: '11111111-1111-4111-8111-111111111112',
+      assetId: '21111111-1111-4111-8111-111111111112',
+      isCue: 1,
+      cueStart: 19343,
+      cueEnd: 40984,
+      cueHz: 75,
+      title: '秋去秋来',
+      artists: ['叶倩文'],
+      album: '秋去秋来 K2HD',
+      year: 1990,
+      genre: '粤语流行',
+      subGenres: ['华语抒情'],
+      vocalType: 'female_vocal',
+      moods: ['温暖抒情'],
+      labelHint: '华纳',
+      editionLabel: 'K2HD',
+      dr: 15.1,
+      vec: makeVec(0, 0.15),
+    },
+    {
+      sourceEntityId: '11111111-1111-4111-8111-111111111113',
+      localTrackId: '11111111-1111-4111-8111-111111111113',
+      assetId: '21111111-1111-4111-8111-111111111113',
+      isCue: 0,
+      title: '零时十分',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      year: 1988,
+      genre: '粤语流行',
+      subGenres: ['发烧人声'],
+      vocalType: 'female_vocal',
+      moods: ['温暖抒情'],
+      labelHint: '宝丽金',
+      editionLabel: 'SACD',
+      dr: 14.8,
+      vec: makeVec(0, 0.25),
+    },
+    {
+      sourceEntityId: '11111111-1111-4111-8111-111111111114',
+      localTrackId: '11111111-1111-4111-8111-111111111114',
+      assetId: '21111111-1111-4111-8111-111111111114',
+      isCue: 0,
+      title: '一生何求',
+      artists: ['陈百强'],
+      album: '一生何求 首版',
+      year: 1989,
+      genre: '粤语流行',
+      subGenres: ['华语抒情'],
+      vocalType: 'male_vocal',
+      moods: ['温暖抒情'],
+      labelHint: '宝丽金',
+      editionLabel: '珍藏首版',
+      dr: 13.8,
+      vec: makeVec(0, 0.2),
+    },
+    {
+      sourceEntityId: '11111111-1111-4111-8111-111111111115',
+      localTrackId: '11111111-1111-4111-8111-111111111115',
+      assetId: '21111111-1111-4111-8111-111111111115',
+      isCue: 0,
+      title: 'When I Look In Your Eyes',
+      artists: ['Diana Krall'],
+      album: 'When I Look In Your Eyes',
+      year: 1999,
+      genre: '爵士',
+      subGenres: ['发烧人声'],
+      vocalType: 'female_vocal',
+      moods: ['深夜静谧'],
+      labelHint: 'Verve',
+      editionLabel: 'MQA-CD',
+      dr: 15.6,
+      vec: makeVec(4, 0.1),
+    },
+  ];
+
+  const u16 = new Uint16Array(tracks.length * dim);
+  tracks.forEach((t, rowIdx) => {
+    for (let j = 0; j < dim; j += 1) {
+      u16[rowIdx * dim + j] = float32ToFloat16Bits(t.vec[j]!);
+    }
+  });
+  fs.writeFileSync(path.join(bundleDir, 'embeddings_fp16.bin'), Buffer.from(u16.buffer));
+
+  const db = new DatabaseSync(path.join(bundleDir, 'audio_features.v1.sqlite'));
+  db.exec(`
+    CREATE TABLE acoustic_tracks (
+      row_index INTEGER PRIMARY KEY,
+      source_entity_id TEXT NOT NULL,
+      recording_id TEXT NOT NULL,
+      work_key TEXT NOT NULL,
+      folded_work_key TEXT NOT NULL,
+      folded_artist_key TEXT NOT NULL,
+      local_track_id TEXT NOT NULL,
+      asset_id TEXT NOT NULL,
+      is_cue_segment INTEGER NOT NULL,
+      cue_start_frame INTEGER,
+      cue_end_frame INTEGER,
+      cue_timebase_hz INTEGER,
+      title TEXT NOT NULL,
+      artists_json TEXT NOT NULL,
+      album TEXT,
+      year INTEGER,
+      duration_ms INTEGER,
+      audio_format TEXT,
+      edition_label TEXT,
+      label_hint TEXT,
+      relative_path TEXT NOT NULL,
+      primary_genre TEXT NOT NULL,
+      sub_genres_json TEXT NOT NULL,
+      vocal_type TEXT NOT NULL,
+      mood_tags_json TEXT NOT NULL,
+      genre_confidence REAL NOT NULL,
+      genre_sources_json TEXT NOT NULL,
+      sub_bass_30_60 REAL NOT NULL,
+      bass_60_120 REAL NOT NULL,
+      low_mid_120_250 REAL NOT NULL,
+      sustained_bass_vs_kick REAL NOT NULL,
+      dynamic_range_db REAL NOT NULL,
+      loudness_lufs REAL NOT NULL,
+      spectral_centroid_hz REAL NOT NULL,
+      vocal_ratio REAL NOT NULL,
+      harmonic_ratio REAL NOT NULL,
+      onset_density REAL NOT NULL,
+      stereo_width REAL NOT NULL
+    );
+  `);
+  const ins = db.prepare(`INSERT INTO acoustic_tracks VALUES (${Array(38).fill('?').join(',')})`);
+  tracks.forEach((t, idx) => {
+    const id = computeRecordingIdentity({ title: t.title, artists: t.artists, album: t.album, durationMs: 240_000 });
+    ins.run(
+      idx,
+      t.sourceEntityId,
+      id.recordingId,
+      id.workKey,
+      computeFoldedWorkKey(t.title, t.artists),
+      computeFoldedArtistKey(t.artists),
+      t.localTrackId,
+      t.assetId,
+      t.isCue,
+      t.cueStart ?? null,
+      t.cueEnd ?? null,
+      t.cueHz ?? null,
+      t.title,
+      JSON.stringify(t.artists),
+      t.album,
+      t.year,
+      240_000,
+      'FLAC',
+      t.editionLabel,
+      t.labelHint,
+      `华语/${t.artists[0]}/${t.album}/${t.title}.flac`,
+      t.genre,
+      JSON.stringify(t.subGenres),
+      t.vocalType,
+      JSON.stringify(t.moods),
+      0.92,
+      JSON.stringify(['clap_audio', 'embedded_tag']),
+      0.08,
+      0.16,
+      0.19,
+      0.46,
+      t.dr,
+      -13.5,
+      1450,
+      0.55,
+      0.72,
+      0.08,
+      0.42,
+    );
+  });
+  db.close();
+
+  fs.writeFileSync(
+    path.join(bundleDir, 'manifest.json'),
+    JSON.stringify({ schemaVersion: 1, indexVersion: version, modelId: 'test-clap', embeddingDim: dim, trackCount: tracks.length }),
+  );
+  fs.writeFileSync(path.join(rootDir, 'current.json'), JSON.stringify({ version, dir: version }));
+}
+
+test('Case 14: FileAudioIndexPort bridges Traditional/Simplified NetEase hearts, unlocks whole-disc CUE for desktop only, and upgrades unindexed daily issue once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-acoustic-idx-'));
+  try {
+    writeTestAcousticBundle(dir, 'clap-dsp-test-v1');
+    const audioIndex = new FileAudioIndexPort(dir);
+    assert.equal(audioIndex.indexVersion, 'clap-dsp-test-v1');
+
+    const store = new RecommendationsStore(':memory:');
+    // Seed is Simplified '叶倩文 - 祝福' on NetEase; local bundle has Traditional '葉倩文 - 祝福'
+    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
+    const fakeNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
+
+    // First generate without acoustic index (simulates pre-upgrade issue today)
+    const oldService = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:acoustic-1',
+      netease: fakeNetease.port,
+      now: () => Date.UTC(2026, 11, 8, 2, 0, 0),
+    });
+    const fallbackSeed = makeTrack('9002', '漫步人生路', '邓丽君');
+    const fakeWithOne = createFakeNetease({
+      likedTracks: [neteaseSeed],
+      simiSongs: { '9001': [fallbackSeed] },
+    });
+    const preUpgradeService = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:acoustic-1',
+      netease: fakeWithOne.port,
+      now: () => Date.UTC(2026, 11, 8, 2, 0, 0),
+    });
+    const unindexedIssue = await preUpgradeService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(unindexedIssue.indexVersion, undefined);
+    assert.equal(unindexedIssue.revision, 1);
+    void oldService;
+
+    // Now mount FileAudioIndexPort with desktop CUE unlocked -> upgrades today's unindexed issue ONCE (revision 2)
+    const upgradedService = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:acoustic-1',
+      netease: fakeWithOne.port,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 8, 3, 0, 0),
+    });
+    const upgraded = await upgradedService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(upgraded.indexVersion, 'clap-dsp-test-v1');
+    assert.equal(upgraded.revision, 2);
+    const titles = upgraded.items.map(i => i.recording.title);
+    assert.ok(titles.includes('秋去秋来'), 'desktop native CUE segment with parentTrackId should be recommended');
+    assert.ok(titles.includes('一生何求'), 'acoustic neighbor + genre + label match should be recommended');
+    assert.ok(titles.includes('零时十分'), 'unheard sibling from hearted album should be recommended');
+
+    const cueItem = upgraded.items.find(i => i.recording.title === '秋去秋来');
+    assert.ok(cueItem?.recording.sources.some(s => s.isCueSegment && s.parentTrackId === '11111111-1111-4111-8111-111111111112' && s.cueStartFrame === 19343));
+    assert.equal(cueItem?.recording.primaryGenre, '粤语流行');
+
+    // Profile summary exposes calibrated topGenres
+    const profile = upgradedService.getProfileSummary();
+    assert.equal(profile.indexVersion, 'clap-dsp-test-v1');
+    assert.ok(profile.topGenres?.some(g => g.genre === '粤语流行'));
+
+    // Subsequent call today stays frozen at revision 2 (no churn)
+    const frozenAgain = await upgradedService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(frozenAgain.revision, 2);
+    assert.equal(frozenAgain.issueId, upgraded.issueId);
+
+    // Mobile client on a fresh day STILL excludes CUE-only tracks cleanly
+    const mobileIssue = await upgradedService.getDaily35Issue({
+      timeZone: 'Asia/Shanghai',
+      targetClient: 'mobile',
+    });
+    void mobileIssue;
+    const mobileService = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:acoustic-mobile-only',
+      netease: fakeWithOne.port,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 3, 0, 0),
+    });
+    const mob = await mobileService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
+    assert.ok(!mob.items.some(i => i.recording.title === '秋去秋来'), 'mobile must exclude CUE-only tracks');
+    assert.ok(mob.items.some(i => i.recording.title === '一生何求'), 'mobile retains direct lossless acoustic neighbors');
+
+    audioIndex.close();
     store.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

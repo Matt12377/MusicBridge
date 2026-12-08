@@ -2,13 +2,18 @@ import { createHash } from 'node:crypto';
 import type {
   MousaDaily35RecallChannel,
   MousaDaily35SlotTier,
-  MousaHeartSourceKind,
   MousaRecordingLanguage,
   MousaRecordingSourceRef,
   MousaRecordingSummary,
 } from '@music-bridge/contracts';
 import { MOUSA_DAILY35_TARGET_COUNT } from '@music-bridge/contracts';
 import type { NeteasePort, PlaylistSummary, TrackSummary } from '../netease/types.js';
+import type {
+  AcousticTrackRecord,
+  AudioIndexPort,
+  AudioNeighborHit,
+  AudioSeedRef,
+} from './audio-index.js';
 import type { LocalCatalogCandidateTrack, LocalCatalogRecallPort } from './local-catalog-reader.js';
 import { primaryArtistKey } from './recording-identity.js';
 import type {
@@ -19,16 +24,13 @@ import type {
   StoredHeartSeed,
 } from './store.js';
 
-export interface AudioNeighborHit {
-  recordingId: string;
-  similarity: number;
-  seedRecordingId: string;
-  evidenceTags?: string[];
-}
+export type { AudioIndexPort, AudioNeighborHit, AudioSeedRef, AcousticTrackRecord };
 
-export interface AudioIndexPort {
-  readonly indexVersion?: string;
-  queryNeighbors(seedRecordingIds: readonly string[], limit: number): Promise<readonly AudioNeighborHit[]>;
+export interface GranularFeedbackSignals {
+  artistFastSkips: ReadonlyMap<string, number>;
+  genreFastSkips: ReadonlyMap<string, number>;
+  genrePositiveListens: ReadonlyMap<string, number>;
+  recordingFastSkips: ReadonlySet<string>;
 }
 
 export interface CandidateDraft {
@@ -36,6 +38,10 @@ export interface CandidateDraft {
   recording: MousaRecordingSummary;
   seedRecordingId?: string;
   seedTitle?: string;
+  reasonDetail?: string;
+  labelHint?: string;
+  albumSiblingAnchor?: string;
+  dynamicRangeDb?: number;
   channels: Set<MousaDaily35RecallChannel>;
   channelRanks: Map<MousaDaily35RecallChannel, number>;
   evidenceTags: Set<string>;
@@ -123,21 +129,53 @@ function selectMultiClusterSeeds(seeds: readonly StoredHeartSeed[], maxSeeds = 8
 function isPlayableForTarget(
   recording: MousaRecordingSummary,
   targetClient: 'desktop' | 'mobile' | 'roon',
+  allowDesktopCueSegments: boolean,
 ): boolean {
   if (!recording.sources.length) return false;
   if (targetClient === 'roon') {
-    return recording.sources.some(s => s.playable || s.sourceKind === 'roon' || s.sourceKind === 'netease');
+    return recording.sources.some(s => (s.playable && !s.isCueSegment) || s.sourceKind === 'roon' || s.sourceKind === 'netease');
   }
-  // 桌面与手机直放链路：必须至少有一条可直接播放的音源（排除仅有未分轨 CUE 段落且无替代源的条目）
+  if (targetClient === 'desktop' && allowDesktopCueSegments) {
+    // 桌面 64-bit 原生 DAC/UPnP 链路支持精确帧起止的整轨 CUE 直放（仍要求 playable=true 且有父轨道坐标）
+    return recording.sources.some(
+      s => s.playable && (!s.isCueSegment || Boolean(s.parentTrackId)),
+    );
+  }
+  // 手机直放或未启用原生 CUE 时：必须至少有一条非 CUE 可直放音源
   return recording.sources.some(s => s.playable && !s.isCueSegment);
+}
+
+function isAudiophileEdition(recording: MousaRecordingSummary): boolean {
+  return recording.sources.some(s => {
+    const ed = `${s.editionLabel ?? ''} ${s.audioFormat ?? ''}`;
+    return /\b(sacd|xrcd|k2hd|mqa|shm|hi-?res|dsd|dsf|dff)\b|首版|发烧/iu.test(ed);
+  });
 }
 
 function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier): string {
   const seedRef = draft.seedTitle ? `「${draft.seedTitle}」` : '你的红心口味';
   if (draft.channels.has('audio-neighbor')) {
-    if (tier === 'explore') return `声音质感与${seedRef}有暗线联系 · 跨方向探索`;
-    if (tier === 'adjacent') return `声学特征呼应${seedRef} · 相邻兴趣延展`;
-    return `声音听感接近你的红心${seedRef}`;
+    const detail = draft.reasonDetail ? ` · ${draft.reasonDetail}` : '';
+    if (tier === 'explore') return `声音质感与${seedRef}有暗线联系${detail}`;
+    if (tier === 'adjacent') return `声学特征呼应${seedRef}${detail}`;
+    return `声音听感接近你的红心${seedRef}${detail}`;
+  }
+  if (draft.channels.has('album-label-sibling')) {
+    if (draft.albumSiblingAnchor) {
+      return `来自红心「${draft.albumSiblingAnchor}」同专辑未听曲目`;
+    }
+    if (draft.labelHint) {
+      return `同发烧厂牌「${draft.labelHint}」口碑录音 · 相邻延展`;
+    }
+    return `与${seedRef}同专辑/制作脉络的本地藏曲`;
+  }
+  if (draft.channels.has('acoustic-genre')) {
+    const g = draft.recording.primaryGenre;
+    if (g) {
+      return tier === 'explore'
+        ? `你偏好的「${g}」细分风格 · 本地低曝光深曲`
+        : `匹配你红心偏好的「${g}」流派与声学画像`;
+    }
   }
   if (draft.channels.has('netease-simi-song')) {
     return tier === 'explore'
@@ -176,23 +214,97 @@ export async function generateDaily35Plan(options: {
   seeds: readonly StoredHeartSeed[];
   recentActivity: readonly RecentActivityRecord[];
   languageStats: readonly LanguageFeedbackStats[];
+  granularFeedback?: GranularFeedbackSignals | undefined;
   blockedIds: ReadonlySet<string>;
   cooldownIds: ReadonlySet<string>;
   targetClient: 'desktop' | 'mobile' | 'roon';
+  allowDesktopCueSegments?: boolean | undefined;
   netease?: NeteasePort | undefined;
   localCatalog?: LocalCatalogRecallPort | undefined;
   audioIndex?: AudioIndexPort | undefined;
   nowMs: number;
 }): Promise<Daily35GenerationOutput> {
-  const { store, seeds, recentActivity, languageStats, blockedIds, cooldownIds, targetClient, netease, localCatalog, audioIndex, nowMs } = options;
+  const {
+    store,
+    seeds,
+    recentActivity,
+    languageStats,
+    granularFeedback,
+    blockedIds,
+    cooldownIds,
+    targetClient,
+    netease,
+    localCatalog,
+    audioIndex,
+    nowMs,
+  } = options;
+  const allowDesktopCue = targetClient === 'desktop' && options.allowDesktopCueSegments === true;
 
   const trackHeartRecordingIds = new Set(seeds.filter(s => s.entityLevel === 'track').map(s => s.recording.recordingId));
   const seedArtistKeys = new Set(seeds.map(s => primaryArtistKey(s.recording.artists)));
   const seedYears = seeds.map(s => s.recording.year).filter((y): y is number => y !== undefined);
   const selectedSeeds = selectMultiClusterSeeds(seeds, 8);
+  const acousticSeeds = selectMultiClusterSeeds(seeds, 20);
   const dateSeedHash = deterministicHash(`${options.accountDomain}:${options.recommendationDate}`);
 
   const candidates = new Map<string, CandidateDraft>();
+
+  const registerAcousticTrack = (
+    track: AcousticTrackRecord,
+    channel: MousaDaily35RecallChannel,
+    rank: number,
+    seed?: { recordingId?: string | undefined; title?: string | undefined },
+    opts?: {
+      explore?: boolean;
+      adjacent?: boolean;
+      tags?: readonly string[];
+      reasonDetail?: string;
+      labelHint?: string;
+      albumSiblingAnchor?: string;
+    },
+  ) => {
+    const sourceRef: MousaRecordingSourceRef = {
+      sourceKind: 'local',
+      sourceEntityId: track.sourceEntityId,
+      playable: true,
+      ...(track.editionLabel ? { editionLabel: track.editionLabel } : {}),
+      ...(track.audioFormat ? { audioFormat: track.audioFormat } : {}),
+      isCueSegment: track.isCueSegment,
+      ...(track.isCueSegment
+        ? {
+            parentTrackId: track.localTrackId,
+            ...(track.cueStartFrame !== undefined ? { cueStartFrame: track.cueStartFrame } : {}),
+            ...(track.cueEndFrame !== undefined ? { cueEndFrame: track.cueEndFrame } : {}),
+            ...(track.cueTimebaseHz !== undefined ? { cueTimebaseHz: track.cueTimebaseHz } : {}),
+          }
+        : {}),
+      trackId: track.localTrackId,
+    };
+    const summary = store.upsertRecordingWithSource({
+      recordingId: track.recordingId,
+      title: track.title,
+      artists: track.artists,
+      album: track.album,
+      year: track.year,
+      durationMs: track.durationMs,
+      primaryGenre: track.primaryGenre,
+      subGenres: track.subGenres,
+      vocalType: track.vocalType,
+      moodTags: track.moodTags,
+      genreConfidence: track.genreConfidence,
+      source: sourceRef,
+      nowMs,
+    });
+    mergeCandidate(summary, channel, rank, seed, {
+      ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
+      ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
+      ...(opts?.tags ? { tags: opts.tags } : {}),
+      ...(opts?.reasonDetail ? { reasonDetail: opts.reasonDetail } : {}),
+      ...(opts?.labelHint ? { labelHint: opts.labelHint } : {}),
+      ...(opts?.albumSiblingAnchor ? { albumSiblingAnchor: opts.albumSiblingAnchor } : {}),
+      dynamicRangeDb: track.dsp.dynamicRangeDb,
+    });
+  };
 
   const registerNeteaseTrack = (
     track: TrackSummary,
@@ -218,7 +330,17 @@ export async function generateDaily35Plan(options: {
       source: sourceRef,
       nowMs,
     });
-    mergeCandidate(summary, channel, rank, seed, opts);
+    mergeCandidate(
+      summary,
+      channel,
+      rank,
+      seed ? { recordingId: seed.recording.recordingId, title: seed.recording.title } : undefined,
+      {
+        ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
+        ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
+        ...(opts?.tag ? { tags: [opts.tag] } : {}),
+      },
+    );
   };
 
   const registerLocalTrack = (
@@ -246,27 +368,50 @@ export async function generateDaily35Plan(options: {
       source: sourceRef,
       nowMs,
     });
-    mergeCandidate(summary, channel, rank, seed, opts);
+    mergeCandidate(
+      summary,
+      channel,
+      rank,
+      seed ? { recordingId: seed.recording.recordingId, title: seed.recording.title } : undefined,
+      {
+        ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
+        ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
+        ...(opts?.tag ? { tags: [opts.tag] } : {}),
+      },
+    );
   };
 
   const mergeCandidate = (
     summary: MousaRecordingSummary,
     channel: MousaDaily35RecallChannel,
     rank: number,
-    seed?: StoredHeartSeed,
-    opts?: { explore?: boolean; adjacent?: boolean; tag?: string | undefined },
+    seed?: { recordingId?: string | undefined; title?: string | undefined },
+    opts?: {
+      explore?: boolean;
+      adjacent?: boolean;
+      tags?: readonly string[];
+      reasonDetail?: string;
+      labelHint?: string;
+      albumSiblingAnchor?: string;
+      dynamicRangeDb?: number;
+    },
   ) => {
     if (blockedIds.has(summary.recordingId)) return;
     // 用户已经红心的单曲种子不占新发现位置
     if (trackHeartRecordingIds.has(summary.recordingId)) return;
-    if (!isPlayableForTarget(summary, targetClient)) return;
+    if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
 
     let draft = candidates.get(summary.recordingId);
     if (!draft) {
       draft = {
         recordingId: summary.recordingId,
         recording: summary,
-        ...(seed ? { seedRecordingId: seed.recording.recordingId, seedTitle: seed.recording.title } : {}),
+        ...(seed?.recordingId ? { seedRecordingId: seed.recordingId } : {}),
+        ...(seed?.title ? { seedTitle: seed.title } : {}),
+        ...(opts?.reasonDetail ? { reasonDetail: opts.reasonDetail } : {}),
+        ...(opts?.labelHint ? { labelHint: opts.labelHint } : {}),
+        ...(opts?.albumSiblingAnchor ? { albumSiblingAnchor: opts.albumSiblingAnchor } : {}),
+        ...(opts?.dynamicRangeDb !== undefined ? { dynamicRangeDb: opts.dynamicRangeDb } : {}),
         channels: new Set(),
         channelRanks: new Map(),
         evidenceTags: new Set(),
@@ -276,8 +421,17 @@ export async function generateDaily35Plan(options: {
       };
       candidates.set(summary.recordingId, draft);
     } else {
-      // 更新合并后的多音源列表（例如本地 FLAC 与网易云共享推荐位）
       draft.recording = summary;
+      if (opts?.reasonDetail && !draft.reasonDetail) draft.reasonDetail = opts.reasonDetail;
+      if (opts?.labelHint && !draft.labelHint) draft.labelHint = opts.labelHint;
+      if (opts?.albumSiblingAnchor && !draft.albumSiblingAnchor) draft.albumSiblingAnchor = opts.albumSiblingAnchor;
+      if (opts?.dynamicRangeDb !== undefined && draft.dynamicRangeDb === undefined) {
+        draft.dynamicRangeDb = opts.dynamicRangeDb;
+      }
+      if (seed?.title && !draft.seedTitle) {
+        draft.seedTitle = seed.title;
+        if (seed.recordingId) draft.seedRecordingId = seed.recordingId;
+      }
     }
 
     draft.channels.add(channel);
@@ -287,28 +441,149 @@ export async function generateDaily35Plan(options: {
     }
     if (opts?.explore) draft.isExplorationCandidate = true;
     if (opts?.adjacent) draft.isAdjacentCandidate = true;
-    if (opts?.tag) draft.evidenceTags.add(opts.tag);
+    if (opts?.tags) {
+      for (const t of opts.tags) {
+        if (t) draft.evidenceTags.add(t);
+      }
+    }
   };
 
-  // --- 通道 1：可选声学向量近邻（批次 C 接入 FP16 索引后自动启用） ---
-  if (audioIndex && selectedSeeds.length > 0) {
+  // 汇总多簇声学种子（红心多簇 + 近 14 天高频回听临时强种子）
+  const allAcousticSeedRefs: AudioSeedRef[] = acousticSeeds.map(s => ({
+    recordingId: s.recording.recordingId,
+    title: s.recording.title,
+    artists: s.recording.artists,
+    ...(s.recording.album ? { album: s.recording.album } : {}),
+  }));
+  for (const act of recentActivity) {
+    if (act.replays >= 2 && !allAcousticSeedRefs.some(s => s.recordingId === act.recordingId)) {
+      allAcousticSeedRefs.push({
+        recordingId: act.recordingId,
+        title: act.title,
+        artists: act.artists,
+      });
+    }
+  }
+
+  // 计算用户红心 + 行为反馈校准后的流派偏好权重
+  const seedGenreWeights = new Map<string, number>();
+  if (audioIndex?.computeSeedGenreWeights && allAcousticSeedRefs.length > 0) {
+    try {
+      const rawWeights = audioIndex.computeSeedGenreWeights(allAcousticSeedRefs);
+      for (const [g, w] of rawWeights.entries()) {
+        seedGenreWeights.set(g, w);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (granularFeedback) {
+    for (const [g, pos] of granularFeedback.genrePositiveListens.entries()) {
+      seedGenreWeights.set(g, (seedGenreWeights.get(g) ?? 0) + pos * 0.45);
+    }
+    for (const [g, skips] of granularFeedback.genreFastSkips.entries()) {
+      const prev = seedGenreWeights.get(g) ?? 0;
+      if (prev > 0) {
+        seedGenreWeights.set(g, Math.max(0.05, prev * Math.max(0.45, 1 - skips * 0.12)));
+      }
+    }
+  }
+
+  const excludeForAcoustic = new Set<string>([...blockedIds, ...trackHeartRecordingIds]);
+
+  // --- 通道 1：多兴趣簇 CLAP + 8 维发烧物理 DSP 声学向量近邻 ---
+  if (audioIndex && allAcousticSeedRefs.length > 0) {
     try {
       const hits = await audioIndex.queryNeighbors(
-        selectedSeeds.map(s => s.recording.recordingId),
-        80,
+        allAcousticSeedRefs.map(s => s.recordingId),
+        84,
+        {
+          seeds: allAcousticSeedRefs,
+          allowCueSegments: allowDesktopCue,
+          excludeRecordingIds: excludeForAcoustic,
+        },
       );
       hits.forEach((hit, idx) => {
-        const rec = store.getRecordingSummary(hit.recordingId);
-        if (!rec) return;
-        const seed = selectedSeeds.find(s => s.recording.recordingId === hit.seedRecordingId);
-        mergeCandidate(rec, 'audio-neighbor', idx, seed, {
-          adjacent: idx >= 35,
-          explore: idx >= 60,
-          tag: hit.evidenceTags?.[0],
-        });
+        const seedMatch = acousticSeeds.find(s => s.recording.recordingId === hit.seedRecordingId);
+        const seedMeta = {
+          recordingId: hit.seedRecordingId,
+          title: hit.seedTitle ?? seedMatch?.recording.title,
+        };
+        if (hit.track) {
+          registerAcousticTrack(hit.track, 'audio-neighbor', idx, seedMeta, {
+            adjacent: idx >= 30 && idx < 62,
+            explore: idx >= 62,
+            ...(hit.evidenceTags ? { tags: hit.evidenceTags } : {}),
+            ...(hit.reasonDetail ? { reasonDetail: hit.reasonDetail } : {}),
+          });
+        } else {
+          const rec = store.getRecordingSummary(hit.recordingId);
+          if (!rec) return;
+          mergeCandidate(rec, 'audio-neighbor', idx, seedMeta, {
+            adjacent: idx >= 30 && idx < 62,
+            explore: idx >= 62,
+            ...(hit.evidenceTags ? { tags: hit.evidenceTags } : {}),
+            ...(hit.reasonDetail ? { reasonDetail: hit.reasonDetail } : {}),
+          });
+        }
       });
     } catch {
       // 声学索引不可用时不阻塞其他通道
+    }
+  }
+
+  // --- 通道 1b：四信号校准流派细分召回（替代粗放同年代兜底） ---
+  if (audioIndex?.queryByGenres && seedGenreWeights.size > 0) {
+    try {
+      const genreHits = audioIndex.queryByGenres(seedGenreWeights, {
+        limit: 42,
+        allowCueSegments: allowDesktopCue,
+        excludeArtists: seedArtistKeys,
+        excludeRecordingIds: excludeForAcoustic,
+        seedHash: dateSeedHash,
+      });
+      genreHits.forEach((tr, idx) => {
+        const tags = [tr.primaryGenre, ...(tr.editionLabel ? [tr.editionLabel] : []), ...(tr.isCueSegment ? ['整轨 CUE'] : [])];
+        registerAcousticTrack(tr, 'acoustic-genre', idx, undefined, {
+          adjacent: idx < 28,
+          explore: idx >= 28,
+          tags,
+        });
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // --- 通道 1c：红心同专辑未听曲目 + 同发烧厂牌（宝丽金/瑞鸣/雨林/ECM/DG 等）延展 ---
+  if (audioIndex?.queryAlbumAndLabelSiblings && allAcousticSeedRefs.length > 0) {
+    try {
+      const siblings = audioIndex.queryAlbumAndLabelSiblings(allAcousticSeedRefs, {
+        limit: 24,
+        allowCueSegments: allowDesktopCue,
+        excludeRecordingIds: excludeForAcoustic,
+      });
+      siblings.forEach((hit, idx) => {
+        const tags = [
+          hit.reasonKind === 'same_album' ? '同专辑遗珠' : `厂牌 ${hit.labelHint ?? ''}`.trim(),
+          hit.track.primaryGenre,
+          ...(hit.track.isCueSegment ? ['整轨 CUE'] : []),
+        ].filter(Boolean);
+        registerAcousticTrack(
+          hit.track,
+          'album-label-sibling',
+          idx,
+          { recordingId: hit.anchorRecordingId, title: hit.anchorTitle },
+          {
+            adjacent: true,
+            tags,
+            ...(hit.reasonKind === 'same_album' && hit.anchorTitle ? { albumSiblingAnchor: hit.anchorTitle } : {}),
+            ...(hit.reasonKind === 'same_label' && hit.labelHint ? { labelHint: hit.labelHint } : {}),
+          },
+        );
+      });
+    } catch {
+      // ignore
     }
   }
 
@@ -433,10 +708,12 @@ export async function generateDaily35Plan(options: {
       });
     });
 
+    // 若尚未挂载声学流派索引，保留同年代兜底；已有声学流派索引时缩小年代召回作为温和补充
+    const decadeLimit = seedGenreWeights.size > 0 ? 12 : 28;
     const decadeLocal = localCatalog.findByDecade(
       seedYears.length ? seedYears : [1995, 2005],
       seedArtistKeys,
-      28,
+      decadeLimit,
     );
     decadeLocal.forEach((track, idx) => {
       registerLocalTrack(track, 'local-library-meta', idx + 10, selectedSeeds[0], {
@@ -458,40 +735,82 @@ export async function generateDaily35Plan(options: {
   const langMultiplier = new Map<MousaRecordingLanguage, number>();
   for (const stat of languageStats) {
     if (stat.language === 'unknown' || stat.listened < 3) continue;
-    // 贝叶斯平滑：先验 0.25 权重 4，样本少时自动衰减
     const smoothedRate = (stat.hearted + 1) / (stat.listened + 4);
     const skipPenalty = stat.skipped > 0 ? Math.min(0.25, (stat.skipped / (stat.listened + 4)) * 0.3) : 0;
     langMultiplier.set(stat.language, 0.85 + smoothedRate * 0.65 - skipPenalty);
   }
 
-  // --- 多通道 RRF 融合打分 ---
+  // 归一化流派偏好分布 [0..1]
+  let maxGenreWeight = 0;
+  for (const w of seedGenreWeights.values()) {
+    if (w > maxGenreWeight) maxGenreWeight = w;
+  }
+
+  // --- 多通道 RRF 融合打分 + 细粒度 4 层微调 ---
   const scored: Array<{ draft: CandidateDraft; score: number }> = [];
   for (const draft of candidates.values()) {
     let rrf = 0;
     for (const [channel, rank] of draft.channelRanks.entries()) {
       const channelWeight =
-        channel === 'audio-neighbor' ? 1.45
-          : channel === 'netease-simi-song' ? 1.3
-            : channel === 'netease-simi-playlist' || channel === 'user-playlist-cooccurrence' ? 1.1
-              : channel === 'local-deep-cut' ? 0.75
-                : 1.0;
+        channel === 'audio-neighbor' ? 1.50
+          : channel === 'netease-simi-song' ? 1.30
+            : channel === 'acoustic-genre' ? 1.18
+              : channel === 'netease-simi-playlist' || channel === 'user-playlist-cooccurrence' ? 1.10
+                : channel === 'album-label-sibling' ? 1.08
+                  : channel === 'local-deep-cut' ? 0.75
+                    : 1.0;
       rrf += channelWeight / (RRF_K + rank + 1);
     }
 
-    // 近期活跃艺人微调（不覆盖长期多簇）
     const artistKey = primaryArtistKey(draft.recording.artists);
     const recentBoost = Math.min(0.012, (recentArtistBoost.get(artistKey) ?? 0) * 0.002);
-    // 带分母语种偏好微调
     const langBoost = langMultiplier.get(draft.recording.language) ?? 1.0;
-    // 本地高解析版本轻微加分（保留同录音融合优势）
+
+    // 细粒度流派偏好乘子
+    let genreMultiplier = 1.0;
+    if (draft.recording.primaryGenre && maxGenreWeight > 0) {
+      const gw = seedGenreWeights.get(draft.recording.primaryGenre) ?? 0;
+      genreMultiplier = 0.94 + 0.18 * (gw / maxGenreWeight);
+    }
+
+    // 细粒度负反馈（前 15 秒秒切惩罚该曲、艺人及对应流派）
+    let skipPenaltyFactor = 1.0;
+    if (granularFeedback) {
+      if (granularFeedback.recordingFastSkips.has(draft.recordingId)) {
+        skipPenaltyFactor *= 0.55;
+      }
+      const aSkips = granularFeedback.artistFastSkips.get(artistKey) ?? 0;
+      if (aSkips > 0) {
+        skipPenaltyFactor *= Math.max(0.76, 1 - aSkips * 0.06);
+      }
+      const gSkips = draft.recording.primaryGenre
+        ? (granularFeedback.genreFastSkips.get(draft.recording.primaryGenre) ?? 0)
+        : 0;
+      if (gSkips >= 2) {
+        skipPenaltyFactor *= Math.max(0.82, 1 - (gSkips - 1) * 0.04);
+      }
+    }
+
+    // 本地无损 + 高解析版次 / 高动态发烧加分
     const hasLocalLossless = draft.recording.sources.some(s => s.sourceKind === 'local' && s.playable);
     const losslessBonus = hasLocalLossless ? 1.06 : 1.0;
-    // 28 天冷却软惩罚（有新鲜候选时优先新鲜；候选极少时允许放宽）
+    const audiophileBonus =
+      isAudiophileEdition(draft.recording) || (draft.dynamicRangeDb !== undefined && draft.dynamicRangeDb >= 13.5)
+        ? 1.05
+        : 1.0;
+
     const cooldownFactor = cooldownIds.has(draft.recordingId) ? 0.15 : 1.0;
-    // 同日确定性微扰（确保同天固定排序、跨天有自然轮换）
     const tieBreak = (deterministicHash(`${options.recommendationDate}:${draft.recordingId}`) % 1000) * 1e-7;
 
-    const finalScore = (rrf + recentBoost) * langBoost * losslessBonus * cooldownFactor + tieBreak;
+    const finalScore =
+      (rrf + recentBoost)
+      * langBoost
+      * genreMultiplier
+      * skipPenaltyFactor
+      * losslessBonus
+      * audiophileBonus
+      * cooldownFactor
+      + tieBreak;
     draft.rawAffinity = finalScore;
     scored.push({ draft, score: finalScore });
   }
@@ -508,14 +827,17 @@ export async function generateDaily35Plan(options: {
     const isUnknownArtist = !seedArtistKeys.has(primaryArtistKey(draft.recording.artists));
     if (draft.isExplorationCandidate || (draft.channels.has('local-deep-cut') && isUnknownArtist)) {
       explorePool.push(entry);
-    } else if (draft.isAdjacentCandidate || (isUnknownArtist && (draft.channels.has('netease-simi-artist') || draft.channels.has('netease-simi-playlist')))) {
+    } else if (
+      draft.isAdjacentCandidate
+      || draft.channels.has('album-label-sibling')
+      || (isUnknownArtist && (draft.channels.has('netease-simi-artist') || draft.channels.has('netease-simi-playlist') || draft.channels.has('acoustic-genre')))
+    ) {
       adjacentPool.push(entry);
     } else {
       corePool.push(entry);
     }
   }
 
-  // 如果探索池/相邻池候选不足，从其余低曝光异艺人候选补充，保持真实分层比例
   const usedIds = new Set<string>();
   const artistCounts = new Map<string, number>();
 
@@ -547,7 +869,6 @@ export async function generateDaily35Plan(options: {
   const pickedAdjacent = pickFrom([adjacentPool, corePool, explorePool, scored], TARGET_ADJACENT, 'adjacent', true);
   const pickedExplore = pickFrom([explorePool, adjacentPool, scored], TARGET_EXPLORE, 'explore', true);
 
-  // 仅当严格软限制下不足 35 首时，先放宽软限制从剩余真实合格候选补足（绝不伪造或塞入不可播曲目）
   const relaxNeeded = () => MOUSA_DAILY35_TARGET_COUNT - (pickedCore.length + pickedAdjacent.length + pickedExplore.length);
   if (relaxNeeded() > 0) {
     pickedCore.push(...pickFrom([corePool, scored], Math.min(TARGET_CORE - pickedCore.length, relaxNeeded()), 'core', false));
@@ -564,21 +885,19 @@ export async function generateDaily35Plan(options: {
 
   // --- 槽位编排：前 10 首必含 >= 1 首探索位，探索位跨天自然轮换并穿插在前/中/后段 ---
   const totalSelected = pickedCore.length + pickedAdjacent.length + pickedExplore.length;
-  const rotationOffset = dayOfYear(options.recommendationDate) % 3; // 0, 1, 2
+  const rotationOffset = dayOfYear(options.recommendationDate) % 3;
   const desiredExplorePositions = [
-    3 + rotationOffset, // 前 10 首内（第 4/5/6 位）
+    3 + rotationOffset,
     10 + rotationOffset,
     17 + rotationOffset,
     24 + rotationOffset,
     31 + rotationOffset,
   ];
   const exploreSlotSet = new Set(desiredExplorePositions.filter(pos => pos < totalSelected));
-  // 若总数很少（如 7 首）且有探索曲，强制把第 1 首探索放到 min(4, totalSelected - 1) 位置
   if (totalSelected > 0 && pickedExplore.length > 0 && exploreSlotSet.size === 0) {
     exploreSlotSet.add(Math.min(4, totalSelected - 1));
   }
 
-  // 交替排布 core 与 adjacent，避免连续同一类堆在一起
   const nonExploreQueue: Array<{ draft: CandidateDraft; tier: MousaDaily35SlotTier; score: number }> = [];
   let ci = 0;
   let ai = 0;
@@ -609,10 +928,9 @@ export async function generateDaily35Plan(options: {
     ...(entry.draft.seedTitle ? { seedTitle: entry.draft.seedTitle } : {}),
     recallChannels: [...entry.draft.channels],
     reasonText: buildReasonText(entry.draft, entry.tier),
-    evidenceTags: [...entry.draft.evidenceTags],
+    evidenceTags: [...entry.draft.evidenceTags].slice(0, 6),
   }));
 
-  // 剩余候选保留至备用池（最多 60 条），用于用户屏蔽单曲时原位无缝补齐
   const backupPool: BackupCandidateRecord[] = [];
   for (const entry of scored) {
     if (usedIds.has(entry.draft.recordingId)) continue;
@@ -628,7 +946,7 @@ export async function generateDaily35Plan(options: {
       ...(entry.draft.seedTitle ? { seedTitle: entry.draft.seedTitle } : {}),
       recallChannels: [...entry.draft.channels],
       reasonText: buildReasonText(entry.draft, tier),
-      evidenceTags: [...entry.draft.evidenceTags],
+      evidenceTags: [...entry.draft.evidenceTags].slice(0, 6),
       score: entry.score,
     });
     if (backupPool.length >= 60) break;

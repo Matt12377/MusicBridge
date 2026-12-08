@@ -8,11 +8,21 @@ export interface LocalPlayAlbum {
   datasetId: string; albumKey: string; rootId: string; revision: string;
   kind: 'edition' | 'source-directory'; editionId: string | null; trackCount: number;
 }
+export interface LocalCueSegmentOverride {
+  segment_id: string;
+  start_frame: string;
+  end_frame_exclusive?: string;
+  timebase_hz: number;
+  title?: string;
+  artist?: string;
+  album?: string;
+}
 export interface LocalPlayRequest {
   schema_version: '1.2'; request_id: string; route: 'roon_audio_input'; source_kind: 'local_file';
   local_track_id: string; asset_id: string; expected_asset_revision: string; target: LocalPlayTarget; action: LocalPlayAction;
   album?: LocalPlayAlbum;
   context?: LocalSearchPlayContext;
+  cue_segment?: LocalCueSegmentOverride;
 }
 export interface LocalPlaybackIntent extends LocalPlayRequest {
   intent_generation: string; attempt_id: string;
@@ -49,17 +59,30 @@ export function isLocalSearchPlayContext(v: unknown): v is LocalSearchPlayContex
     : v.kind === 'search' && keys(v, ['kind','query','revision']) && typeof v.query === 'string' && [...v.query].length <= 256
       && !/[\u0000-\u001f\u007f]/u.test(v.query));
 }
+export function isLocalCueSegmentOverride(v: unknown): v is LocalCueSegmentOverride {
+  if (!record(v) || !keys(v, ['segment_id', 'start_frame', 'timebase_hz'], ['end_frame_exclusive', 'title', 'artist', 'album'])) return false;
+  if (!text(v.segment_id) || !isLocalPlayDecimal(v.start_frame)) return false;
+  if (typeof v.timebase_hz !== 'number' || !Number.isInteger(v.timebase_hz) || v.timebase_hz < 1 || v.timebase_hz > 1_000_000_000) return false;
+  if (Object.hasOwn(v, 'end_frame_exclusive')) {
+    if (!isLocalPlayDecimal(v.end_frame_exclusive) || BigInt(v.end_frame_exclusive) <= BigInt(v.start_frame)) return false;
+  }
+  if (Object.hasOwn(v, 'title') && !text(v.title)) return false;
+  if (Object.hasOwn(v, 'artist') && !text(v.artist)) return false;
+  if (Object.hasOwn(v, 'album') && !text(v.album)) return false;
+  return true;
+}
 const publicKeys = ['schema_version','request_id','route','source_kind','local_track_id','asset_id','expected_asset_revision','target','action'] as const;
 function publicFields(v: Record<string, unknown>): boolean {
   return v.schema_version === '1.2' && text(v.request_id) && v.route === 'roon_audio_input' && v.source_kind === 'local_file'
     && text(v.local_track_id) && text(v.asset_id) && isLocalPlayDecimal(v.expected_asset_revision) && isLocalPlayTarget(v.target)
     && (LOCAL_PLAY_ACTIONS as readonly unknown[]).includes(v.action)
     && (!Object.hasOwn(v,'album') || v.action === 'PLAY_NOW' && !Object.hasOwn(v,'context') && isLocalPlayAlbum(v.album))
-    && (!Object.hasOwn(v,'context') || v.action === 'PLAY_NOW' && !Object.hasOwn(v,'album') && isLocalSearchPlayContext(v.context));
+    && (!Object.hasOwn(v,'context') || v.action === 'PLAY_NOW' && !Object.hasOwn(v,'album') && isLocalSearchPlayContext(v.context))
+    && (!Object.hasOwn(v,'cue_segment') || isLocalCueSegmentOverride(v.cue_segment));
 }
-export const isLocalPlayRequest = (v: unknown): v is LocalPlayRequest => record(v) && keys(v, publicKeys, ['album','context']) && publicFields(v);
+export const isLocalPlayRequest = (v: unknown): v is LocalPlayRequest => record(v) && keys(v, publicKeys, ['album','context','cue_segment']) && publicFields(v);
 export function isLocalPlaybackIntent(v: unknown): v is LocalPlaybackIntent {
-  if (!record(v) || !keys(v, [...publicKeys,'intent_generation','attempt_id','segment','selection_revision','autoplay_after_restart'], ['album','context']) || !publicFields(v)) return false;
+  if (!record(v) || !keys(v, [...publicKeys,'intent_generation','attempt_id','segment','selection_revision','autoplay_after_restart'], ['album','context','cue_segment']) || !publicFields(v)) return false;
   const segment = v.segment;
   return isLocalPlayDecimal(v.intent_generation) && text(v.attempt_id) && isLocalPlayDecimal(v.selection_revision) && v.autoplay_after_restart === false
     && (segment === null || record(segment) && keys(segment, ['segment_id','start_frame','end_frame_exclusive','timebase_hz'])

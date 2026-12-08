@@ -38,8 +38,11 @@ function rootShape(v: unknown, expectedId: string): v is RootCapability {
     && typeof r.authorized === 'boolean' && typeof r.label === 'string' && r.label.length <= 256
     && (!Object.hasOwn(r, 'readonlyRemountProof') || sourceRemountProofMatchesRoot(r as unknown as RootCapability));
 }
-export type LocalFactSelection = Pick<LocalPlayRequest, 'local_track_id' | 'asset_id' | 'expected_asset_revision'>;
-function facts(repository: CollectionRepository, request: LocalFactSelection): LocalSourceFacts {
+export const OPEN_END_CUE_FRAME_SENTINEL = '9007199254740991';
+export type LocalFactSelection = Pick<LocalPlayRequest, 'local_track_id' | 'asset_id' | 'expected_asset_revision'> & {
+  cue_segment?: LocalPlayRequest['cue_segment'];
+};
+function facts(repository: CollectionRepository, request: LocalFactSelection, allowSegment = false): LocalSourceFacts {
   const track = repository.localCatalog.track(request.local_track_id);
   const locator = repository.localCatalog.privateAssetLocator(request.asset_id), asset = locator.asset;
   const root = repository.localCatalog.root(asset.libraryRootId), sourceRoot = repository.sources.root(root.sourceRootId);
@@ -60,8 +63,18 @@ function facts(repository: CollectionRepository, request: LocalFactSelection): L
       fileRevision: asset.fileRevision, rootRevision: root.revision, locationRevision: asset.locationRevision, selectionRevision: track.selectionRevision,
     };
   }
+  let resolvedSegment = track.segment === null ? null : { ...track.segment };
+  if (request.cue_segment) {
+    if (!allowSegment) return fail('SEGMENT_UNSUPPORTED');
+    resolvedSegment = {
+      id: track.id,
+      startFrame: request.cue_segment.start_frame,
+      endFrameExclusive: request.cue_segment.end_frame_exclusive ?? OPEN_END_CUE_FRAME_SENTINEL,
+      timebaseHz: request.cue_segment.timebase_hz,
+    };
+  }
   // 002的纯descriptor可以没有扫描观察；005取得FD资格时必须拒绝这种未证明输入。
-  return { track: { ...track, segment: track.segment === null ? null : { ...track.segment } }, asset: { ...asset }, root: { ...root }, sourceRoot: { ...sourceRoot }, relative: locator.relative,
+  return { track: { ...track, segment: resolvedSegment }, asset: { ...asset }, root: { ...root }, sourceRoot: { ...sourceRoot }, relative: locator.relative,
     ...(observation ? { observation } : {}) };
 }
 /** Owner只证明目录/观察事实，Core目标权威另由原Adapter与Controller绑定。 */
@@ -77,8 +90,9 @@ export function captureLocalFactsByIdentityReadonly(
   repository: CollectionRepository,
   options?: { allowSegment?: boolean },
 ): LocalSourceFacts {
-  const before = facts(repository, request), after = facts(repository, request);
-  if (after.track.segment !== null && options?.allowSegment !== true) return fail('SEGMENT_UNSUPPORTED');
+  const allowSegment = options?.allowSegment === true;
+  const before = facts(repository, request, allowSegment), after = facts(repository, request, allowSegment);
+  if (after.track.segment !== null && !allowSegment) return fail('SEGMENT_UNSUPPORTED');
   if (!same(before, after) || !after.observation) return fail('FACTS_CHANGED');
   return after;
 }
@@ -88,12 +102,14 @@ export function prepareLocalSourceReadonly(request: unknown, repository: Collect
   const captured = authority?.captureCurrentTarget();
   if (!captured) return { status: 'unsupported', reason: 'TARGET_AUTHORITY_UNAVAILABLE' };
   if (!isLocalPlayTarget(captured.target) || typeof captured.isCurrent !== 'function' || !sameTarget(captured.target,request.target) || captured.isCurrent() !== true) return fail('TARGET_CHANGED');
-  const target = { core_id: captured.target.core_id, zone_id: captured.target.zone_id }, before = facts(repository,request);
+  const target = { core_id: captured.target.core_id, zone_id: captured.target.zone_id };
+  const allowSegment = isAudioEngineLocalCoreId(target.core_id);
+  const before = facts(repository, request, allowSegment);
   if (previous && (!sameTarget(previous.target,target) || !same(previous.facts,before))) return fail('FACTS_CHANGED');
   const current = authority!.captureCurrentTarget();
   if (!current || !isLocalPlayTarget(current.target) || !sameTarget(target,current.target) || typeof current.isCurrent !== 'function'
     || current.isCurrent() !== true || captured.isCurrent() !== true) return fail('TARGET_CHANGED');
-  const after = facts(repository,request);
+  const after = facts(repository, request, allowSegment);
   if (!same(before,after)) return fail('FACTS_CHANGED');
   // 最终同步核验之后不yield；实际文件/卷/读权限仍由005另行证明。
   if (captured.isCurrent() !== true || current.isCurrent() !== true) return fail('TARGET_CHANGED');

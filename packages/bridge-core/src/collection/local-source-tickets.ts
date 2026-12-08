@@ -5,7 +5,7 @@ import { MetadataLeaseReleaseError } from '../recording/source-files.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { isFileAudioParameters, type LocalPlayRequest } from '@music-bridge/contracts';
-import { captureLocalFactsReadonly, captureLocalFactsByIdentityReadonly, type LocalFactSelection } from '../application/local-source-resolver.js';
+import { captureLocalFactsReadonly, captureLocalFactsByIdentityReadonly, OPEN_END_CUE_FRAME_SENTINEL, type LocalFactSelection } from '../application/local-source-resolver.js';
 import type { CollectionRepository } from './repository.js';
 import { LocalFactsFenceBusy, LocalSourceFence } from '../stream/local-source-fence.js';
 import { isLocalSourceCaptureResult, type LocalSourceCaptureResult } from './local-source-ticket-types.js';
@@ -48,16 +48,32 @@ export function createLocalSourceTickets(repository: CollectionRepository, epoch
         try {
           const rate = BigInt(facts.track.segment.timebaseHz);
           const start = BigInt(facts.track.segment.startFrame);
-          const end = BigInt(facts.track.segment.endFrameExclusive);
-          if (rate > 0n && end > start) {
-            const dur = ((end - start) * 1000n + rate / 2n) / rate;
-            if (dur <= BigInt(Number.MAX_SAFE_INTEGER)) resolvedDurationMs = Number(dur);
+          const isOpenEnd = facts.track.segment.endFrameExclusive === OPEN_END_CUE_FRAME_SENTINEL;
+          if (rate > 0n) {
+            const startMs = Number((start * 1000n + rate / 2n) / rate);
+            if (isOpenEnd) {
+              if (resolvedDurationMs !== undefined && resolvedDurationMs > startMs) {
+                resolvedDurationMs = resolvedDurationMs - startMs;
+              }
+            } else {
+              const end = BigInt(facts.track.segment.endFrameExclusive);
+              if (end > start) {
+                const dur = ((end - start) * 1000n + rate / 2n) / rate;
+                if (dur <= BigInt(Number.MAX_SAFE_INTEGER)) resolvedDurationMs = Number(dur);
+              }
+            }
           }
         } catch { /* keep fallback duration */ }
       }
+      const cueMeta = selection.kind === 'roon' ? selection.value.cue_segment : undefined;
+      const resolvedTitle = (cueMeta?.title?.trim() || effective.title || path.basename(facts.relative, path.extname(facts.relative))).slice(0, 512);
+      const resolvedArtists = cueMeta?.artist?.trim()
+        ? [cueMeta.artist.trim().slice(0, 256)]
+        : effective.artist ? [effective.artist] : [];
+      const resolvedAlbum = (cueMeta?.album?.trim() || effective.album || '').slice(0, 512);
       const fence = LocalSourceFence.create(), result: LocalSourceCaptureResult = {
         ticketId: randomUUID(), epoch, datasetId, buffer: fence.buffer, facts,
-        metadata: { id: facts.track.id, title: effective.title || path.basename(facts.relative,path.extname(facts.relative)), artists: effective.artist ? [effective.artist] : [], album: effective.album || '',
+        metadata: { id: facts.track.id, title: resolvedTitle, artists: resolvedArtists, album: resolvedAlbum,
           ...(resolvedDurationMs !== undefined ? { durationMs: resolvedDurationMs } : {}) },
         format: path.extname(facts.relative).slice(1).toLowerCase(),
         ...(fileParameters ? {fileParameters} : {}),

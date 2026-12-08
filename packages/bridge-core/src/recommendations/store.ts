@@ -251,6 +251,15 @@ export class RecommendationsStore {
         updated_at INTEGER NOT NULL
       ) STRICT;
     `);
+    this.ensureColumn('recording_identities', 'genre_meta_json', 'TEXT');
+    this.ensureColumn('recording_sources', 'cue_segment_json', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, sqlType: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some(c => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${sqlType}`);
+    }
   }
 
   close(): void {
@@ -268,6 +277,11 @@ export class RecommendationsStore {
     durationMs?: number | undefined;
     version?: string | undefined;
     explicitLanguage?: MousaRecordingLanguage | undefined;
+    primaryGenre?: string | undefined;
+    subGenres?: readonly string[] | undefined;
+    vocalType?: string | undefined;
+    moodTags?: readonly string[] | undefined;
+    genreConfidence?: number | undefined;
     artworkUrl?: string | undefined;
     source: MousaRecordingSourceRef;
     nowMs: number;
@@ -322,13 +336,22 @@ export class RecommendationsStore {
     const mergedYear = input.year ?? existing?.year ?? null;
     const mergedDuration = input.durationMs ?? existing?.duration_ms ?? null;
     const mergedArtwork = input.artworkUrl || input.source.artworkUrl || existing?.artwork_url || null;
+    const genreMetaJson = input.primaryGenre
+      ? JSON.stringify({
+          primaryGenre: input.primaryGenre,
+          ...(input.subGenres?.length ? { subGenres: [...input.subGenres].slice(0, 4) } : {}),
+          ...(input.vocalType ? { vocalType: input.vocalType } : {}),
+          ...(input.moodTags?.length ? { moodTags: [...input.moodTags].slice(0, 4) } : {}),
+          ...(typeof input.genreConfidence === 'number' ? { genreConfidence: input.genreConfidence } : {}),
+        })
+      : null;
 
     this.db
       .prepare(`
         INSERT INTO recording_identities (
           recording_id, work_key, title, artists_json, primary_artist_key,
-          album, year, duration_ms, version_markers_json, language, language_source, artwork_url, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          album, year, duration_ms, version_markers_json, language, language_source, artwork_url, genre_meta_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(recording_id) DO UPDATE SET
           album = COALESCE(excluded.album, recording_identities.album),
           year = COALESCE(excluded.year, recording_identities.year),
@@ -336,6 +359,7 @@ export class RecommendationsStore {
           language = excluded.language,
           language_source = excluded.language_source,
           artwork_url = COALESCE(excluded.artwork_url, recording_identities.artwork_url),
+          genre_meta_json = COALESCE(excluded.genre_meta_json, recording_identities.genre_meta_json),
           updated_at = excluded.updated_at
       `)
       .run(
@@ -351,15 +375,25 @@ export class RecommendationsStore {
         mergedLanguage,
         mergedLanguageSource,
         mergedArtwork,
+        genreMetaJson,
         input.nowMs,
       );
+
+    const cueSegJson = input.source.parentTrackId || input.source.cueStartFrame !== undefined
+      ? JSON.stringify({
+          ...(input.source.parentTrackId ? { parentTrackId: input.source.parentTrackId } : {}),
+          ...(input.source.cueStartFrame !== undefined ? { cueStartFrame: input.source.cueStartFrame } : {}),
+          ...(input.source.cueEndFrame !== undefined ? { cueEndFrame: input.source.cueEndFrame } : {}),
+          ...(input.source.cueTimebaseHz !== undefined ? { cueTimebaseHz: input.source.cueTimebaseHz } : {}),
+        })
+      : null;
 
     this.db
       .prepare(`
         INSERT INTO recording_sources (
           recording_id, source_kind, source_entity_id, playable,
-          edition_label, audio_format, is_cue_segment, artwork_url, track_id, album_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          edition_label, audio_format, is_cue_segment, artwork_url, track_id, album_id, cue_segment_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(recording_id, source_kind, source_entity_id) DO UPDATE SET
           playable = excluded.playable,
           edition_label = COALESCE(excluded.edition_label, recording_sources.edition_label),
@@ -368,6 +402,7 @@ export class RecommendationsStore {
           artwork_url = COALESCE(excluded.artwork_url, recording_sources.artwork_url),
           track_id = COALESCE(excluded.track_id, recording_sources.track_id),
           album_id = COALESCE(excluded.album_id, recording_sources.album_id),
+          cue_segment_json = COALESCE(excluded.cue_segment_json, recording_sources.cue_segment_json),
           updated_at = excluded.updated_at
       `)
       .run(
@@ -381,6 +416,7 @@ export class RecommendationsStore {
         input.source.artworkUrl ?? null,
         input.source.trackId ?? null,
         input.source.albumId ?? null,
+        cueSegJson,
         input.nowMs,
       );
 
@@ -391,7 +427,7 @@ export class RecommendationsStore {
     const row = this.db
       .prepare(`
         SELECT recording_id, work_key, title, artists_json, album, year, duration_ms,
-               version_markers_json, language, artwork_url
+               version_markers_json, language, artwork_url, genre_meta_json
         FROM recording_identities WHERE recording_id = ?
       `)
       .get(recordingId) as
@@ -406,6 +442,7 @@ export class RecommendationsStore {
           version_markers_json: string;
           language: string;
           artwork_url: string | null;
+          genre_meta_json: string | null;
         }
       | undefined;
     if (!row) return null;
@@ -413,7 +450,7 @@ export class RecommendationsStore {
     const sourceRows = this.db
       .prepare(`
         SELECT source_kind, source_entity_id, playable, edition_label, audio_format,
-               is_cue_segment, artwork_url, track_id, album_id
+               is_cue_segment, artwork_url, track_id, album_id, cue_segment_json
         FROM recording_sources WHERE recording_id = ?
         ORDER BY CASE source_kind WHEN 'local' THEN 0 WHEN 'roon' THEN 1 WHEN 'mobile' THEN 2 ELSE 3 END, updated_at DESC
       `)
@@ -427,26 +464,41 @@ export class RecommendationsStore {
         artwork_url: string | null;
         track_id: string | null;
         album_id: string | null;
+        cue_segment_json: string | null;
       }>;
 
     const sourceKindRank = (kind: string): number =>
       kind === 'local' ? 0 : kind === 'roon' ? 1 : kind === 'mobile' ? 2 : 3;
 
     const sources: MousaRecordingSourceRef[] = sourceRows
-      .map((s, idx) => ({
-        idx,
-        ref: {
-          sourceKind: s.source_kind as MousaHeartSourceKind,
-          sourceEntityId: s.source_entity_id,
-          playable: s.playable === 1,
-          ...(s.edition_label ? { editionLabel: s.edition_label } : {}),
-          ...(s.audio_format ? { audioFormat: s.audio_format } : {}),
-          ...(s.is_cue_segment === 1 ? { isCueSegment: true } : {}),
-          ...(s.artwork_url ? { artworkUrl: s.artwork_url } : {}),
-          ...(s.track_id ? { trackId: s.track_id } : {}),
-          ...(s.album_id ? { albumId: s.album_id } : {}),
-        } satisfies MousaRecordingSourceRef,
-      }))
+      .map((s, idx) => {
+        const cueMeta = s.cue_segment_json
+          ? safeJsonParse<{
+              parentTrackId?: string;
+              cueStartFrame?: number;
+              cueEndFrame?: number;
+              cueTimebaseHz?: number;
+            }>(s.cue_segment_json, {})
+          : {};
+        return {
+          idx,
+          ref: {
+            sourceKind: s.source_kind as MousaHeartSourceKind,
+            sourceEntityId: s.source_entity_id,
+            playable: s.playable === 1,
+            ...(s.edition_label ? { editionLabel: s.edition_label } : {}),
+            ...(s.audio_format ? { audioFormat: s.audio_format } : {}),
+            ...(s.is_cue_segment === 1 ? { isCueSegment: true } : {}),
+            ...(cueMeta.parentTrackId ? { parentTrackId: cueMeta.parentTrackId } : {}),
+            ...(typeof cueMeta.cueStartFrame === 'number' ? { cueStartFrame: cueMeta.cueStartFrame } : {}),
+            ...(typeof cueMeta.cueEndFrame === 'number' ? { cueEndFrame: cueMeta.cueEndFrame } : {}),
+            ...(typeof cueMeta.cueTimebaseHz === 'number' ? { cueTimebaseHz: cueMeta.cueTimebaseHz } : {}),
+            ...(s.artwork_url ? { artworkUrl: s.artwork_url } : {}),
+            ...(s.track_id ? { trackId: s.track_id } : {}),
+            ...(s.album_id ? { albumId: s.album_id } : {}),
+          } satisfies MousaRecordingSourceRef,
+        };
+      })
       .sort((a, b) => {
         const kr = sourceKindRank(a.ref.sourceKind) - sourceKindRank(b.ref.sourceKind);
         if (kr !== 0) return kr;
@@ -469,6 +521,16 @@ export class RecommendationsStore {
       })
       .map(entry => entry.ref);
 
+    const genreMeta = row.genre_meta_json
+      ? safeJsonParse<{
+          primaryGenre?: string;
+          subGenres?: string[];
+          vocalType?: string;
+          moodTags?: string[];
+          genreConfidence?: number;
+        }>(row.genre_meta_json, {})
+      : {};
+
     return {
       recordingId: row.recording_id,
       workKey: row.work_key,
@@ -479,6 +541,11 @@ export class RecommendationsStore {
       ...(row.duration_ms !== null ? { durationMs: row.duration_ms } : {}),
       versionMarkers: safeJsonParse<string[]>(row.version_markers_json, []),
       language: row.language as MousaRecordingLanguage,
+      ...(genreMeta.primaryGenre ? { primaryGenre: genreMeta.primaryGenre } : {}),
+      ...(genreMeta.subGenres?.length ? { subGenres: genreMeta.subGenres } : {}),
+      ...(genreMeta.vocalType ? { vocalType: genreMeta.vocalType } : {}),
+      ...(genreMeta.moodTags?.length ? { moodTags: genreMeta.moodTags } : {}),
+      ...(typeof genreMeta.genreConfidence === 'number' ? { genreConfidence: genreMeta.genreConfidence } : {}),
       ...(row.artwork_url ? { artworkUrl: row.artwork_url } : {}),
       sources,
     };
@@ -995,6 +1062,7 @@ export class RecommendationsStore {
     seedCount: number;
     targetCount: number;
     indexVersion?: string | undefined;
+    replaceIfUnindexed?: boolean | undefined;
     generatedAt: number;
     items: readonly {
       slotIndex: number;
@@ -1011,11 +1079,19 @@ export class RecommendationsStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db
-        .prepare('SELECT issue_id FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
-        .get(input.accountDomain, input.recommendationDate) as { issue_id: string } | undefined;
+        .prepare('SELECT issue_id, revision, index_version FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
+        .get(input.accountDomain, input.recommendationDate) as
+        | { issue_id: string; revision: number; index_version: string | null }
+        | undefined;
+      let nextRevision = 1;
       if (existing) {
-        this.db.exec('ROLLBACK');
-        return this.getIssueByDate(input.accountDomain, input.recommendationDate)!;
+        if (input.replaceIfUnindexed && !existing.index_version && input.indexVersion) {
+          nextRevision = existing.revision + 1;
+          this.db.prepare('DELETE FROM daily35_issues WHERE issue_id = ?').run(existing.issue_id);
+        } else {
+          this.db.exec('ROLLBACK');
+          return this.getIssueByDate(input.accountDomain, input.recommendationDate)!;
+        }
       }
 
       this.db
@@ -1023,13 +1099,14 @@ export class RecommendationsStore {
           INSERT INTO daily35_issues (
             issue_id, account_domain, recommendation_date, time_zone, revision,
             status, seed_count, target_count, index_version, generated_at, updated_at
-          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           input.issueId,
           input.accountDomain,
           input.recommendationDate,
           input.timeZone,
+          nextRevision,
           input.status,
           input.seedCount,
           input.targetCount,
@@ -1332,7 +1409,58 @@ export class RecommendationsStore {
     }));
   }
 
-  getProfileSummary(accountDomain: string, indexVersion?: string): MousaTasteProfileSummary {
+  /** 细粒度行为反馈统计（区分完整听完/回听 vs 前 15 秒秒切，按艺人/流派聚合，严格排除 exclude_from_learning=1） */
+  getGranularFeedbackSignals(accountDomain: string, cutoffMs: number): {
+    artistFastSkips: Map<string, number>;
+    genreFastSkips: Map<string, number>;
+    genrePositiveListens: Map<string, number>;
+    recordingFastSkips: Set<string>;
+  } {
+    const rows = this.db
+      .prepare(`
+        SELECT e.recording_id, r.primary_artist_key, r.genre_meta_json, e.event_type, e.listened_ms
+        FROM taste_events e
+        JOIN recording_identities r ON r.recording_id = e.recording_id
+        WHERE e.account_domain = ?
+          AND e.exclude_from_learning = 0
+          AND e.occurred_at >= ?
+          AND e.event_type IN ('manual_skip', 'effective_listen', 'replay', 'heart')
+      `)
+      .all(accountDomain, cutoffMs) as Array<{
+        recording_id: string;
+        primary_artist_key: string;
+        genre_meta_json: string | null;
+        event_type: string;
+        listened_ms: number | null;
+      }>;
+
+    const artistFastSkips = new Map<string, number>();
+    const genreFastSkips = new Map<string, number>();
+    const genrePositiveListens = new Map<string, number>();
+    const recordingFastSkips = new Set<string>();
+
+    for (const r of rows) {
+      const genre = r.genre_meta_json
+        ? safeJsonParse<{ primaryGenre?: string }>(r.genre_meta_json, {}).primaryGenre
+        : undefined;
+      if (r.event_type === 'manual_skip' && (r.listened_ms === null || r.listened_ms < 15_000)) {
+        recordingFastSkips.add(r.recording_id);
+        artistFastSkips.set(r.primary_artist_key, (artistFastSkips.get(r.primary_artist_key) ?? 0) + 1);
+        if (genre) genreFastSkips.set(genre, (genreFastSkips.get(genre) ?? 0) + 1);
+      } else if (r.event_type === 'effective_listen' || r.event_type === 'replay' || r.event_type === 'heart') {
+        const w = r.event_type === 'replay' ? 2 : r.event_type === 'heart' ? 1.5 : 1;
+        if (genre) genrePositiveListens.set(genre, (genrePositiveListens.get(genre) ?? 0) + w);
+      }
+    }
+
+    return { artistFastSkips, genreFastSkips, genrePositiveListens, recordingFastSkips };
+  }
+
+  getProfileSummary(
+    accountDomain: string,
+    indexVersion?: string,
+    topGenres?: readonly { genre: string; weight: number }[],
+  ): MousaTasteProfileSummary {
     const heartCounts = this.db
       .prepare(`
         SELECT entity_level, COUNT(DISTINCT recording_id) AS cnt
@@ -1390,6 +1518,7 @@ export class RecommendationsStore {
       totalEffectiveListens,
       languageStats: langStats,
       topArtists,
+      ...(topGenres && topGenres.length > 0 ? { topGenres: [...topGenres] } : {}),
       ...(indexVersion ? { indexVersion } : {}),
     };
   }

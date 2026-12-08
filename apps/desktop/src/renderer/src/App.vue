@@ -1953,30 +1953,30 @@ async function playMousaRecording(
   recording: MousaRecordingSummary,
   context: { origin: 'daily35' | 'heart-playlist'; issueId?: string; slotIndex?: number },
 ): Promise<void> {
+  const target = await window.musicBridge.getLocalLibraryPlaybackTarget().catch(() => null)
+  const isNativeAudioTarget = Boolean(
+    target && localWorkbenchDto.isLocalPlayTarget(target)
+    && (target.core_id === 'mousa-local-audio' || target.core_id === 'mousa-upnp'),
+  )
+  const directLocalSource = recording.sources.find(src => src.sourceKind === 'local' && src.playable && !src.isCueSegment)
+  const cueLocalSource = isNativeAudioTarget
+    ? recording.sources.find(src => src.sourceKind === 'local' && src.playable && src.isCueSegment && Boolean(src.parentTrackId))
+    : undefined
+  const preferredLocalSource = directLocalSource ?? cueLocalSource
   const neteaseTrack = recordingToNeteaseTrack(recording)
-  if (neteaseTrack) {
-    mousaDaily35.beginPlaybackSession({
-      recordingId: recording.recordingId,
-      origin: context.origin,
-      ...(context.issueId ? { issueId: context.issueId } : {}),
-      ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
-      ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
-    })
-    await playTrack(neteaseTrack)
-    return
-  }
 
-  const localSource = recording.sources.find(src => src.sourceKind === 'local' && src.playable && !src.isCueSegment)
-  if (localSource) {
+  // 在本机 USB DAC / UPnP（如 Aurender N200）下优先播本地无损或整轨 CUE，否则沿用网易云/本地单轨回退
+  const shouldUseLocalFirst = Boolean(preferredLocalSource && (isNativeAudioTarget || !neteaseTrack))
+  if (shouldUseLocalFirst && preferredLocalSource) {
     try {
-      const [detail, target] = await Promise.all([
-        window.musicBridge.getLocalLibraryTrackDetail(localSource.sourceEntityId),
-        window.musicBridge.getLocalLibraryPlaybackTarget(),
-      ])
       if (!target || !localWorkbenchDto.isLocalPlayTarget(target)) {
-        showToast('请先在顶部或设置中选择可用的 Roon 播放区域，再播放本地无损录音。')
+        showToast('请先在顶部或设置中选择可用的播放区域（USB DAC / UPnP / Roon），再播放本地无损录音。')
         return
       }
+      const trackIdForDetail = preferredLocalSource.isCueSegment && preferredLocalSource.parentTrackId
+        ? preferredLocalSource.parentTrackId
+        : preferredLocalSource.sourceEntityId
+      const detail = await window.musicBridge.getLocalLibraryTrackDetail(trackIdForDetail)
       const req: LocalPlayRequest = {
         schema_version: '1.2',
         request_id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -1989,6 +1989,21 @@ async function playMousaRecording(
         expected_asset_revision: detail.asset.fileRevision,
         target: { ...target },
         action: 'PLAY_NOW',
+        ...(preferredLocalSource.isCueSegment && preferredLocalSource.parentTrackId
+          ? {
+              cue_segment: {
+                segment_id: preferredLocalSource.sourceEntityId,
+                start_frame: String(preferredLocalSource.cueStartFrame ?? 0),
+                ...(preferredLocalSource.cueEndFrame !== undefined && preferredLocalSource.cueEndFrame > (preferredLocalSource.cueStartFrame ?? 0)
+                  ? { end_frame_exclusive: String(preferredLocalSource.cueEndFrame) }
+                  : {}),
+                timebase_hz: preferredLocalSource.cueTimebaseHz ?? 75,
+                title: recording.title,
+                ...(recording.artists[0] ? { artist: recording.artists[0] } : {}),
+                ...(recording.album ? { album: recording.album } : {}),
+              },
+            }
+          : {}),
       }
       mousaDaily35.beginPlaybackSession({
         recordingId: recording.recordingId,
@@ -2000,12 +2015,31 @@ async function playMousaRecording(
       await playback.playLocalLibrarySelection(req)
       return
     } catch (error) {
-      recordActionError(error)
-      return
+      if (!neteaseTrack) {
+        recordActionError(error)
+        return
+      }
     }
   }
 
-  showToast('该录音当前无可直播来源（未切分 CUE 或仅存元数据）。')
+  if (neteaseTrack) {
+    mousaDaily35.beginPlaybackSession({
+      recordingId: recording.recordingId,
+      origin: context.origin,
+      ...(context.issueId ? { issueId: context.issueId } : {}),
+      ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
+      ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
+    })
+    await playTrack(neteaseTrack)
+    return
+  }
+
+  if (recording.sources.some(src => src.sourceKind === 'local' && src.isCueSegment)) {
+    showToast('该曲为整轨 CUE 分轨，请在底栏切换至「本机 USB DAC」或「UPnP 网播」即可零拆轨直放。')
+    return
+  }
+
+  showToast('该录音当前无可直播来源（仅存元数据）。')
 }
 
 async function playMousaDaily35Item(item: MousaDaily35Item): Promise<void> {

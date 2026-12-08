@@ -233,12 +233,17 @@ function segmentBoundsMs(
   try {
     const rate = BigInt(segment.timebaseHz);
     const start = BigInt(segment.startFrame);
-    const end = BigInt(segment.endFrameExclusive);
-    if (rate <= 0n || end <= start) return {};
+    if (rate <= 0n) return {};
     const startMs = (start * 1000n + rate / 2n) / rate;
+    if (startMs > BigInt(Number.MAX_SAFE_INTEGER)) return {};
+    if (segment.endFrameExclusive === '9007199254740991') {
+      return { startMs: Number(startMs) };
+    }
+    const end = BigInt(segment.endFrameExclusive);
+    if (end <= start) return {};
     const endMs = (end * 1000n + rate / 2n) / rate;
-    if (startMs > BigInt(Number.MAX_SAFE_INTEGER) || endMs > BigInt(Number.MAX_SAFE_INTEGER)) {
-      return {};
+    if (endMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return { startMs: Number(startMs) };
     }
     return { startMs: Number(startMs), endMs: Number(endMs) };
   } catch {

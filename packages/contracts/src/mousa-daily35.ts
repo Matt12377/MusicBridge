@@ -17,6 +17,8 @@ export type MousaDaily35SlotTier = (typeof MOUSA_DAILY35_SLOT_TIERS)[number];
 
 export const MOUSA_DAILY35_RECALL_CHANNELS = [
   'audio-neighbor',
+  'acoustic-genre',
+  'album-label-sibling',
   'netease-simi-song',
   'netease-simi-artist',
   'netease-simi-playlist',
@@ -188,6 +190,10 @@ export interface MousaRecordingSourceRef {
   editionLabel?: string;
   audioFormat?: string;
   isCueSegment?: boolean;
+  parentTrackId?: string;
+  cueStartFrame?: number;
+  cueEndFrame?: number;
+  cueTimebaseHz?: number;
   artworkUrl?: string;
   trackId?: string;
   albumId?: string;
@@ -203,6 +209,11 @@ export interface MousaRecordingSummary {
   durationMs?: number;
   versionMarkers: readonly string[];
   language: MousaRecordingLanguage;
+  primaryGenre?: string;
+  subGenres?: readonly string[];
+  vocalType?: string;
+  moodTags?: readonly string[];
+  genreConfidence?: number;
   artworkUrl?: string;
   localArtworkHash?: string;
   sources: readonly MousaRecordingSourceRef[];
@@ -331,6 +342,10 @@ export interface MousaTasteProfileSummary {
     artist: string;
     weight: number;
   }[];
+  topGenres?: readonly {
+    genre: string;
+    weight: number;
+  }[];
   indexVersion?: string;
 }
 
@@ -445,6 +460,10 @@ function isRecordingSourceRef(value: unknown): value is MousaRecordingSourceRef 
     && isOptionalString(value.editionLabel, 256)
     && isOptionalString(value.audioFormat, 128)
     && (value.isCueSegment === undefined || typeof value.isCueSegment === 'boolean')
+    && isOptionalString(value.parentTrackId, 256)
+    && isOptionalNonNegInt(value.cueStartFrame)
+    && isOptionalNonNegInt(value.cueEndFrame)
+    && isOptionalNonNegInt(value.cueTimebaseHz)
     && isOptionalString(value.artworkUrl, 2048)
     && isOptionalString(value.trackId, 256)
     && isOptionalString(value.albumId, 256);
@@ -468,6 +487,11 @@ function isRecordingSummary(value: unknown): value is MousaRecordingSummary {
     && value.versionMarkers.every(m => typeof m === 'string' && m.length <= 64)
     && typeof value.language === 'string'
     && (MOUSA_RECORDING_LANGUAGES as readonly string[]).includes(value.language)
+    && isOptionalString(value.primaryGenre, 64)
+    && (value.subGenres === undefined || (Array.isArray(value.subGenres) && value.subGenres.length <= 8 && value.subGenres.every(g => typeof g === 'string' && g.length <= 64)))
+    && isOptionalString(value.vocalType, 32)
+    && (value.moodTags === undefined || (Array.isArray(value.moodTags) && value.moodTags.length <= 8 && value.moodTags.every(m => typeof m === 'string' && m.length <= 64)))
+    && (value.genreConfidence === undefined || (typeof value.genreConfidence === 'number' && Number.isFinite(value.genreConfidence) && value.genreConfidence >= 0 && value.genreConfidence <= 1))
     && isOptionalString(value.artworkUrl, 2048)
     && (value.localArtworkHash === undefined || isHex64(value.localArtworkHash))
     && Array.isArray(value.sources)
