@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type {
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBucket,
@@ -9,9 +9,12 @@ import type {
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
+  LibraryGovernanceFolderAlignPreview,
   LibraryGovernanceHealthReport,
   LibraryGovernanceIssueItem,
   LibraryGovernanceIssuePage,
+  LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceVirtualCuePlan,
 } from '@music-bridge/contracts'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
@@ -43,6 +46,20 @@ const props = defineProps<{
   cueSplittingTrackId: string
   cueSplitMarkAsMaster: boolean
   cueSplitJob: LibraryGovernanceCueSplitJobStatus | null
+  virtualCueTarget: LibraryGovernanceIssueItem | null
+  virtualCueSearchQuery: string
+  onlineAlbums: readonly LibraryGovernanceOnlineAlbumCandidate[]
+  onlineAlbumsLoading: boolean
+  virtualCuePlan: LibraryGovernanceVirtualCuePlan | null
+  virtualCueBuilding: boolean
+  virtualCueApplying: boolean
+  virtualCueWriteFile: boolean
+  virtualCueMarkMaster: boolean
+  folderAlignTarget: { rootId: string; relativeDir: string; label: string } | null
+  folderAlignSearchQuery: string
+  folderAlignPreview: LibraryGovernanceFolderAlignPreview | null
+  folderAlignLoading: boolean
+  folderAlignApplying: boolean
   removingRootId?: string
 }>()
 
@@ -75,6 +92,21 @@ const emit = defineEmits<{
   'confirm-cue-split': []
   'start-cue-split-batch': []
   'stop-cue-split-batch': []
+  'open-virtual-cue': [item: LibraryGovernanceIssueItem]
+  'close-virtual-cue': []
+  'update:virtualCueSearchQuery': [value: string]
+  'search-online-albums': [query: string]
+  'select-virtual-cue-album': [album: LibraryGovernanceOnlineAlbumCandidate]
+  'back-virtual-cue-albums': []
+  'update:virtualCueWriteFile': [value: boolean]
+  'update:virtualCueMarkMaster': [value: boolean]
+  'confirm-virtual-cue-split': [tracks: readonly { trackNumber: number; title: string; artist: string; startMs: number; endMs?: number }[]]
+  'open-folder-align': [item: LibraryGovernanceIssueItem]
+  'close-folder-align': []
+  'update:folderAlignSearchQuery': [value: string]
+  'select-folder-align-album': [album: LibraryGovernanceOnlineAlbumCandidate]
+  'back-folder-align-albums': []
+  'confirm-folder-align': []
 }>()
 
 const aliasModalOpen = ref(false)
@@ -85,6 +117,60 @@ const topRef = ref<HTMLElement | null>(null)
 const detailPanelRef = ref<HTMLElement | null>(null)
 const detailPulse = ref(false)
 let detailPulseTimer: ReturnType<typeof setTimeout> | null = null
+
+// 虚拟 CUE 可微调草稿行
+const editedVirtualTracks = ref<Array<{
+  trackNumber: number
+  title: string
+  artist: string
+  startTimeText: string
+  snapStatus: 'start' | 'snapped' | 'gapless-warning'
+  snapOffsetMs?: number
+  outputFileName: string
+}>>([])
+
+function parseTimeToMs(text: string): number {
+  const m = /^(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?$/u.exec(text.trim())
+  if (!m) return 0
+  const mins = Number.parseInt(m[1]!, 10)
+  const secs = Number.parseInt(m[2]!, 10)
+  const ms = m[3] ? Number.parseInt(m[3].padEnd(3, '0'), 10) : 0
+  return Math.max(0, mins * 60_000 + secs * 1000 + ms)
+}
+
+watch(() => props.virtualCuePlan, plan => {
+  if (!plan) {
+    editedVirtualTracks.value = []
+    return
+  }
+  editedVirtualTracks.value = plan.tracks.map(t => ({
+    trackNumber: t.trackNumber,
+    title: t.title,
+    artist: t.artist,
+    startTimeText: formatMs(t.startMs),
+    snapStatus: t.snapStatus,
+    ...(t.snapOffsetMs !== undefined ? { snapOffsetMs: t.snapOffsetMs } : {}),
+    outputFileName: t.outputFileName,
+  }))
+}, { immediate: true })
+
+function submitVirtualCueSplit(): void {
+  const plan = props.virtualCuePlan
+  if (!plan || !editedVirtualTracks.value.length) return
+  const tracks = editedVirtualTracks.value.map((row, idx) => {
+    const startMs = idx === 0 ? 0 : parseTimeToMs(row.startTimeText)
+    const nextRow = editedVirtualTracks.value[idx + 1]
+    const endMs = nextRow ? parseTimeToMs(nextRow.startTimeText) : plan.audioTotalDurationMs
+    return {
+      trackNumber: row.trackNumber,
+      title: row.title.trim() || `Track ${row.trackNumber}`,
+      artist: row.artist.trim() || plan.artist,
+      startMs,
+      ...(endMs > startMs ? { endMs } : {}),
+    }
+  })
+  emit('confirm-virtual-cue-split', tracks)
+}
 
 function openBucketAndScroll(bucket: LibraryGovernanceBucket): void {
   emit('select-bucket', bucket)
@@ -157,7 +243,11 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
   },
   'standalone-whole-disc': {
     label: '纯整轨专辑清单',
-    hint: '目录内仅含整轨+CUE（无分轨），可直接用于录音模块或按需保留。',
+    hint: '目录内含整轨+CUE（含自动宽容救活的失败 CUE），支持无损分轨并自动标记原整轨为录音母带。',
+  },
+  'uncued-whole-disc': {
+    label: '无 CUE 疑似整轨',
+    hint: '彻底无 .cue 文件的大体积整轨；支持联网曲目表 + 静音谷底生成虚拟 CUE 分轨，或保留为录音母带。',
   },
   mojibake: {
     label: 'GBK / Big5 编码乱码',
@@ -196,6 +286,7 @@ const bucketOrder: readonly LibraryGovernanceBucket[] = [
   'overlapping-roots',
   'whole-disc-with-splits',
   'standalone-whole-disc',
+  'uncued-whole-disc',
   'mojibake',
   'artist-aliases',
   'missing-metadata',
@@ -212,6 +303,7 @@ function bucketCount(bucket: LibraryGovernanceBucket): number {
     case 'overlapping-roots': return h.overlappingRootsCount
     case 'whole-disc-with-splits': return h.wholeDiscWithSplitsTotal
     case 'standalone-whole-disc': return h.standaloneWholeDiscCount
+    case 'uncued-whole-disc': return h.uncuedWholeDiscCount
     case 'mojibake': return h.mojibakePendingCount
     case 'artist-aliases': return h.artistAliasPendingCount
     case 'missing-metadata': return h.inferableMissingMetadataCount
@@ -363,7 +455,10 @@ onMounted(() => {
       <!-- 2. 整轨母带归类 -->
       <article
         class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'whole-disc-with-splits' || activeBucket === 'standalone-whole-disc', 'is-clear': wholeDiscUnmarked === 0 }"
+        :class="{
+          'is-active': activeBucket === 'whole-disc-with-splits' || activeBucket === 'standalone-whole-disc' || activeBucket === 'uncued-whole-disc',
+          'is-clear': wholeDiscUnmarked === 0,
+        }"
         @click="openBucketAndScroll('whole-disc-with-splits')"
       >
         <div class="gov-bucket-head">
@@ -372,10 +467,11 @@ onMounted(() => {
             {{ wholeDiscUnmarked > 0 ? `${wholeDiscUnmarked.toLocaleString()} 待归类` : '已归类' }}
           </span>
         </div>
-        <h3>整轨母带分离</h3>
+        <h3>整轨母带与无损分轨</h3>
         <p>
-          已有分轨的整轨共 {{ health.wholeDiscWithSplitsTotal.toLocaleString() }} 张（已归类 {{ health.wholeDiscMarkedCount.toLocaleString() }}），
-          另有 {{ health.standaloneWholeDiscCount.toLocaleString() }} 张纯整轨专辑完整保留。
+          已有分轨整轨 {{ health.wholeDiscWithSplitsTotal.toLocaleString() }} 张；纯整轨 {{ health.standaloneWholeDiscCount.toLocaleString() }} 张
+          <template v-if="health.rescuedCueCount > 0">（含宽容救活 {{ health.rescuedCueCount }} 张失败 CUE）</template>
+          <template v-if="health.uncuedWholeDiscCount > 0">；无 CUE 整轨 {{ health.uncuedWholeDiscCount }} 张</template>。
         </p>
         <div class="gov-card-actions" @click.stop>
           <button
@@ -393,7 +489,16 @@ onMounted(() => {
             :class="{ 'is-selected': activeBucket === 'standalone-whole-disc' }"
             @click="openBucketAndScroll('standalone-whole-disc')"
           >
-            查看 {{ health.standaloneWholeDiscCount }} 张纯整轨
+            纯整轨 ({{ health.standaloneWholeDiscCount }})
+          </button>
+          <button
+            v-if="health.uncuedWholeDiscCount > 0"
+            type="button"
+            class="gov-btn-subtle"
+            :class="{ 'is-selected': activeBucket === 'uncued-whole-disc' }"
+            @click="openBucketAndScroll('uncued-whole-disc')"
+          >
+            无 CUE 整轨 ({{ health.uncuedWholeDiscCount }})
           </button>
         </div>
       </article>
@@ -750,6 +855,34 @@ onMounted(() => {
               </button>
             </template>
 
+            <!-- 无 CUE 疑似整轨：联网生成虚拟 CUE 分轨 或 仅标为母带 -->
+            <template v-else-if="item.bucket === 'uncued-whole-disc' && item.trackId">
+              <button
+                type="button"
+                class="gov-btn-primary"
+                @click="emit('open-virtual-cue', item)"
+              >
+                联网生成虚拟 CUE 分轨
+              </button>
+              <button
+                type="button"
+                class="gov-btn-subtle"
+                @click="emit('toggle-track-role', item)"
+              >
+                {{ item.role === 'whole_disc_master' ? '恢复为单曲' : '仅标为母带' }}
+              </button>
+            </template>
+
+            <!-- 缺失标签：支持按在线专辑曲目表对齐整个目录 -->
+            <button
+              v-else-if="item.bucket === 'missing-metadata' && item.rootId"
+              type="button"
+              class="gov-btn-subtle"
+              @click="emit('open-folder-align', item)"
+            >
+              按在线曲目表对齐目录
+            </button>
+
             <!-- 已有分轨的整轨：单独切换角色 -->
             <button
               v-else-if="item.bucket === 'whole-disc-with-splits' && item.trackId"
@@ -1029,6 +1162,243 @@ onMounted(() => {
             {{ cueSplittingTrackId ? `正在无损切分 ${cueSplitPreview.totalTracks} 首 ${cueSplitPreview.outputFormat}…` : `开始无损分轨（输出 ${cueSplitPreview.outputFormat}）` }}
           </button>
         </footer>
+      </div>
+    </div>
+
+    <!-- 弹窗 5：无 CUE 整轨「联网曲目表 + 静音谷底 → 虚拟 CUE」工作室 -->
+    <div v-if="virtualCueTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-virtual-cue')">
+      <div class="gov-modal is-wide">
+        <header class="gov-modal-head">
+          <div>
+            <p class="section-kicker">虚拟 CUE 工作室 · 在线曲目表 + 静音谷底吸附</p>
+            <h3>{{ virtualCuePlan ? `${virtualCuePlan.album} — ${virtualCuePlan.artist}` : (virtualCueTarget.album || virtualCueTarget.title || virtualCueTarget.relativePath) }}</h3>
+            <p class="gov-modal-desc">源文件：{{ virtualCueTarget.relativePath }}</p>
+          </div>
+          <button type="button" class="gov-btn-ghost" :disabled="virtualCueApplying" @click="emit('close-virtual-cue')">关闭</button>
+        </header>
+
+        <!-- 步骤 1：选择官方专辑曲目表 -->
+        <template v-if="!virtualCuePlan">
+          <form class="gov-cover-search-bar" @submit.prevent="emit('search-online-albums', virtualCueSearchQuery)">
+            <input
+              type="search"
+              class="gov-search-input"
+              :value="virtualCueSearchQuery"
+              placeholder="输入 歌手 专辑名 检索官方曲目表与单曲时长…"
+              @input="emit('update:virtualCueSearchQuery', ($event.target as HTMLInputElement).value)"
+            />
+            <button type="submit" class="gov-btn-primary" :disabled="onlineAlbumsLoading">
+              {{ onlineAlbumsLoading ? '检索中…' : '检索曲目表' }}
+            </button>
+          </form>
+
+          <div class="gov-modal-body">
+            <div v-if="virtualCueBuilding" class="gov-empty-state">正在只读扫描整轨音频静音谷底并吸附官方曲目切点（大文件约需数秒）…</div>
+            <div v-else-if="onlineAlbumsLoading" class="gov-empty-state">正在从 Apple Music / 网易云拉取官方专辑曲目表…</div>
+            <div v-else-if="onlineAlbums.length === 0" class="gov-empty-state">暂未找到匹配专辑，可精简关键词（例如只留「歌手 专辑名」）重试。</div>
+            <div v-else class="gov-online-album-list">
+              <div v-for="alb in onlineAlbums" :key="alb.id" class="gov-online-album-row">
+                <img v-if="alb.artworkUrl" :src="alb.artworkUrl" :alt="alb.albumName" class="gov-online-album-thumb" />
+                <div class="gov-online-album-info">
+                  <strong>{{ alb.albumName }}</strong>
+                  <small>
+                    {{ alb.artistName }}
+                    <template v-if="alb.year"> · {{ alb.year }}</template>
+                    · {{ alb.trackCount }} 首
+                    <template v-if="alb.totalDurationMs"> · 总时长 {{ formatMs(alb.totalDurationMs) }}</template>
+                    · {{ alb.sourceLabel }}
+                  </small>
+                  <div class="gov-online-track-preview">
+                    {{ alb.tracks.slice(0, 5).map(t => `${t.trackNumber}.${t.title}`).join(' / ') }}
+                    <template v-if="alb.tracks.length > 5"> …</template>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="gov-btn-primary"
+                  :disabled="virtualCueBuilding"
+                  @click="emit('select-virtual-cue-album', alb)"
+                >
+                  扫描静音并生成虚拟 CUE
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- 步骤 2：静音谷底切点核对、手工微调与无损分轨 -->
+        <template v-else>
+          <div class="gov-preview-stats">
+            <span>输出：<strong>{{ virtualCuePlan.outputFormatLabel }}</strong></span>
+            <span>整轨实测：<strong>{{ formatMs(virtualCuePlan.audioTotalDurationMs) }}</strong></span>
+            <span v-if="virtualCuePlan.officialTotalDurationMs">
+              官方总长：<strong>{{ formatMs(virtualCuePlan.officialTotalDurationMs) }}</strong>
+              <template v-if="virtualCuePlan.durationDeltaMs !== undefined">（差 {{ Math.round(virtualCuePlan.durationDeltaMs / 1000) }} 秒）</template>
+            </span>
+            <span>静音谷底：<strong>{{ virtualCuePlan.silenceValleyCount }} 处</strong></span>
+          </div>
+
+          <p v-if="virtualCuePlan.gaplessWarningCount > 0" class="gov-banner is-error">
+            检测到 {{ virtualCuePlan.gaplessWarningCount }} 处切点附近无明显静音间隔（可能为 Live 演唱会或无缝连曲）。
+            你可以直接修改下方 MM:SS 起始时间，或取消分轨、把原整轨保留为录音母带。
+          </p>
+
+          <div class="gov-vcue-options">
+            <label class="gov-overwrite-toggle">
+              <input
+                type="checkbox"
+                :checked="virtualCueWriteFile"
+                :disabled="virtualCueApplying"
+                @change="emit('update:virtualCueWriteFile', ($event.target as HTMLInputElement).checked)"
+              />
+              <span>同步在原目录生成标准 UTF-8 <code>.cue</code> 文件（绝不覆盖已有文件）</span>
+            </label>
+            <label class="gov-overwrite-toggle">
+              <input
+                type="checkbox"
+                :checked="virtualCueMarkMaster"
+                :disabled="virtualCueApplying"
+                @change="emit('update:virtualCueMarkMaster', ($event.target as HTMLInputElement).checked)"
+              />
+              <span>分轨后自动将原整轨标为「整轨母带」（保留供录音模块）</span>
+            </label>
+          </div>
+
+          <div class="gov-modal-body">
+            <div v-for="(tr, idx) in editedVirtualTracks" :key="tr.trackNumber" class="gov-split-track-row">
+              <span class="gov-split-num">{{ String(tr.trackNumber).padStart(2, '0') }}</span>
+              <input v-model="tr.title" type="text" class="gov-inline-edit-title" :disabled="virtualCueApplying" />
+              <input
+                v-model="tr.startTimeText"
+                type="text"
+                class="gov-inline-edit-time"
+                :disabled="idx === 0 || virtualCueApplying"
+                title="切分起始时间 MM:SS"
+              />
+              <span
+                class="gov-snap-badge"
+                :class="tr.snapStatus === 'gapless-warning' ? 'is-warn' : 'is-ok'"
+              >
+                <template v-if="tr.snapStatus === 'start'">起始 00:00</template>
+                <template v-else-if="tr.snapStatus === 'snapped'">
+                  已吸附谷底{{ tr.snapOffsetMs !== undefined ? ` (${tr.snapOffsetMs >= 0 ? '+' : ''}${(tr.snapOffsetMs / 1000).toFixed(1)}s)` : '' }}
+                </template>
+                <template v-else>无明显静音</template>
+              </span>
+            </div>
+          </div>
+
+          <footer class="gov-modal-foot">
+            <button type="button" class="gov-btn-ghost" :disabled="virtualCueApplying" @click="emit('back-virtual-cue-albums')">← 重选专辑</button>
+            <button
+              type="button"
+              class="gov-btn-primary"
+              :disabled="virtualCueApplying"
+              @click="submitVirtualCueSplit"
+            >
+              {{ virtualCueApplying ? `正在按虚拟 CUE 无损分轨 ${editedVirtualTracks.length} 首…` : `确认按虚拟 CUE 无损分轨（输出 ${virtualCuePlan.outputFormat}）` }}
+            </button>
+          </footer>
+        </template>
+      </div>
+    </div>
+
+    <!-- 弹窗 6：无 CUE 已分轨目录 -> 按在线专辑曲目表对齐补全标签 -->
+    <div v-if="folderAlignTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-folder-align')">
+      <div class="gov-modal is-wide">
+        <header class="gov-modal-head">
+          <div>
+            <p class="section-kicker">目录曲目对齐 · 按序号与 64KB 真实时长校验</p>
+            <h3>{{ folderAlignPreview ? `${folderAlignPreview.albumName} — ${folderAlignPreview.artistName}` : folderAlignTarget.label }}</h3>
+            <p class="gov-modal-desc">目标专辑目录：{{ folderAlignTarget.label }}</p>
+          </div>
+          <button type="button" class="gov-btn-ghost" :disabled="folderAlignApplying" @click="emit('close-folder-align')">关闭</button>
+        </header>
+
+        <template v-if="!folderAlignPreview">
+          <form class="gov-cover-search-bar" @submit.prevent="emit('search-online-albums', folderAlignSearchQuery)">
+            <input
+              type="search"
+              class="gov-search-input"
+              :value="folderAlignSearchQuery"
+              placeholder="输入 歌手 专辑名 检索官方曲目表…"
+              @input="emit('update:folderAlignSearchQuery', ($event.target as HTMLInputElement).value)"
+            />
+            <button type="submit" class="gov-btn-primary" :disabled="onlineAlbumsLoading">
+              {{ onlineAlbumsLoading ? '检索中…' : '检索曲目表' }}
+            </button>
+          </form>
+
+          <div class="gov-modal-body">
+            <div v-if="folderAlignLoading" class="gov-empty-state">正在读取目录音轨时长并逐曲对齐…</div>
+            <div v-else-if="onlineAlbumsLoading" class="gov-empty-state">正在检索在线官方专辑曲目表…</div>
+            <div v-else-if="onlineAlbums.length === 0" class="gov-empty-state">暂未找到匹配专辑，可修改关键词重试。</div>
+            <div v-else class="gov-online-album-list">
+              <div v-for="alb in onlineAlbums" :key="alb.id" class="gov-online-album-row">
+                <img v-if="alb.artworkUrl" :src="alb.artworkUrl" :alt="alb.albumName" class="gov-online-album-thumb" />
+                <div class="gov-online-album-info">
+                  <strong>{{ alb.albumName }}</strong>
+                  <small>
+                    {{ alb.artistName }}
+                    <template v-if="alb.year"> · {{ alb.year }}</template>
+                    · {{ alb.trackCount }} 首 · {{ alb.sourceLabel }}
+                  </small>
+                  <div class="gov-online-track-preview">
+                    {{ alb.tracks.slice(0, 5).map(t => `${t.trackNumber}.${t.title}`).join(' / ') }}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="gov-btn-primary"
+                  :disabled="folderAlignLoading"
+                  @click="emit('select-folder-align-album', alb)"
+                >
+                  预览逐曲对齐
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="gov-preview-stats">
+            <span>本地曲目：<strong>{{ folderAlignPreview.localTrackCount }} 首</strong></span>
+            <span>官方曲目：<strong>{{ folderAlignPreview.officialTrackCount }} 首</strong></span>
+            <span>成功匹配：<strong>{{ folderAlignPreview.matchedCount }} 首</strong></span>
+          </div>
+
+          <div class="gov-modal-body">
+            <div v-for="m in folderAlignPreview.items" :key="m.trackId" class="gov-split-track-row">
+              <span class="gov-fmt-badge" :class="{ 'is-wav': m.audioFormat === 'WAV' }">{{ m.audioFormat }}</span>
+              <div class="gov-split-track-info">
+                <strong>
+                  <del v-if="m.currentTitle">{{ m.currentTitle }}</del>
+                  <span v-else class="gov-null-tag">无标题</span>
+                  <span class="gov-arrow"> → </span>
+                  <ins v-if="m.proposedTitle">{{ m.proposedTitle }}</ins>
+                  <span v-else>未匹配</span>
+                </strong>
+                <small>{{ m.relativePath }}</small>
+              </div>
+              <span class="gov-split-time">
+                本地 {{ formatMs(m.currentDurationMs) }} / 官方 {{ formatMs(m.officialDurationMs) }}
+                <template v-if="m.durationDeltaMs !== undefined">（差 {{ Math.round(m.durationDeltaMs / 1000) }}s）</template>
+              </span>
+            </div>
+          </div>
+
+          <footer class="gov-modal-foot">
+            <button type="button" class="gov-btn-ghost" :disabled="folderAlignApplying" @click="emit('back-folder-align-albums')">← 重选专辑</button>
+            <button
+              type="button"
+              class="gov-btn-primary"
+              :disabled="folderAlignApplying || folderAlignPreview.matchedCount === 0"
+              @click="emit('confirm-folder-align')"
+            >
+              {{ folderAlignApplying ? '正在写入治理库…' : `确认补全全部 ${folderAlignPreview.matchedCount} 首标签` }}
+            </button>
+          </footer>
+        </template>
       </div>
     </div>
     </Teleport>

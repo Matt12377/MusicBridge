@@ -8,9 +8,12 @@ import type {
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
+  LibraryGovernanceFolderAlignPreview,
   LibraryGovernanceHealthReport,
   LibraryGovernanceIssueItem,
   LibraryGovernanceIssuePage,
+  LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceVirtualCuePlan,
 } from '@music-bridge/contracts'
 import type { LibraryGovernancePublicApi } from '../../../../preload/api.js'
 
@@ -52,6 +55,25 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const cueSplittingTrackId = ref('')
   const cueSplitMarkAsMaster = ref(true)
   const cueSplitJob = shallowRef<LibraryGovernanceCueSplitJobStatus | null>(null)
+
+  // 无 CUE 整轨 -> 虚拟 CUE 向导状态
+  const virtualCueTarget = shallowRef<LibraryGovernanceIssueItem | null>(null)
+  const virtualCueSearchQuery = ref('')
+  const onlineAlbums = shallowRef<readonly LibraryGovernanceOnlineAlbumCandidate[]>([])
+  const onlineAlbumsLoading = ref(false)
+  const virtualCuePlan = shallowRef<LibraryGovernanceVirtualCuePlan | null>(null)
+  const virtualCueBuilding = ref(false)
+  const virtualCueApplying = ref(false)
+  const virtualCueWriteFile = ref(true)
+  const virtualCueMarkMaster = ref(true)
+
+  // 无 CUE 已分轨目录 -> 在线专辑曲目表对齐状态
+  const folderAlignTarget = shallowRef<{ rootId: string; relativeDir: string; label: string } | null>(null)
+  const folderAlignSearchQuery = ref('')
+  const folderAlignPreview = shallowRef<LibraryGovernanceFolderAlignPreview | null>(null)
+  const folderAlignSelectedAlbum = shallowRef<LibraryGovernanceOnlineAlbumCandidate | null>(null)
+  const folderAlignLoading = ref(false)
+  const folderAlignApplying = ref(false)
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let cueSplitPollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -482,6 +504,170 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  function cleanFolderSearchGuess(relativePath: string, artist?: string, album?: string): string {
+    const cleanChunk = (s: string) => s
+      .replace(/[[【(（][^\]】)）]*[\]】)）]/gu, ' ')
+      .replace(/(?:^|\s)(?:19[5-9]\d|20[0-2]\d)[\s._\-]*/gu, ' ')
+      .replace(/《|》/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim()
+    const fromMeta = [artist, album].filter(Boolean).map(v => cleanChunk(v!)).filter(Boolean).join(' ').trim()
+    if (fromMeta) return fromMeta
+    const parts = relativePath.split('/').filter(Boolean)
+    const dirParts = parts.slice(0, -1).filter(p => !/^(?:cd\s*\d+|disc\s*\d+|wav|flac|ape)$/iu.test(p))
+    const picked = dirParts.slice(-2).map(cleanChunk).filter(Boolean)
+    return [...new Set(picked)].join(' ').trim()
+  }
+
+  async function searchOnlineAlbums(query: string): Promise<void> {
+    if (!options.api || !query.trim()) return
+    onlineAlbumsLoading.value = true
+    actionError.value = ''
+    try {
+      const res = await options.api.searchOnlineAlbums({ query: query.trim() })
+      onlineAlbums.value = res.candidates
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '搜索在线专辑曲目表失败'
+    } finally {
+      onlineAlbumsLoading.value = false
+    }
+  }
+
+  async function openVirtualCueWizard(item: LibraryGovernanceIssueItem): Promise<void> {
+    virtualCueTarget.value = item
+    virtualCuePlan.value = null
+    virtualCueWriteFile.value = true
+    virtualCueMarkMaster.value = true
+    onlineAlbums.value = []
+    const guess = cleanFolderSearchGuess(item.relativePath, item.artist, item.album)
+    virtualCueSearchQuery.value = guess
+    if (guess) {
+      await searchOnlineAlbums(guess)
+    }
+  }
+
+  function closeVirtualCueWizard(): void {
+    if (virtualCueApplying.value) return
+    virtualCueTarget.value = null
+    virtualCuePlan.value = null
+    onlineAlbums.value = []
+  }
+
+  async function selectVirtualCueAlbum(album: LibraryGovernanceOnlineAlbumCandidate): Promise<void> {
+    if (!options.api || !virtualCueTarget.value?.trackId) return
+    virtualCueBuilding.value = true
+    actionError.value = ''
+    try {
+      virtualCuePlan.value = await options.api.buildVirtualCue({
+        trackId: virtualCueTarget.value.trackId,
+        album,
+      })
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '扫描静音谷底并生成虚拟 CUE 失败'
+    } finally {
+      virtualCueBuilding.value = false
+    }
+  }
+
+  async function confirmVirtualCueSplit(editedTracks: readonly { trackNumber: number; title: string; artist: string; startMs: number; endMs?: number }[]): Promise<void> {
+    if (!options.api || !virtualCuePlan.value || virtualCueApplying.value) return
+    virtualCueApplying.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const plan = virtualCuePlan.value
+      const receipt = await options.api.applyVirtualCueSplit({
+        trackId: plan.trackId,
+        album: plan.album,
+        artist: plan.artist,
+        ...(plan.year !== undefined ? { year: plan.year } : {}),
+        writeCueFile: virtualCueWriteFile.value,
+        markAsMaster: virtualCueMarkMaster.value,
+        tracks: editedTracks,
+      })
+      virtualCueTarget.value = null
+      virtualCuePlan.value = null
+      const cueNote = receipt.cueFilePath ? '，并已落盘标准 .cue 文件' : ''
+      const masterNote = receipt.markedAsMaster ? '，原整轨已自动标为录音母带' : ''
+      actionNotice.value = `虚拟 CUE 无损分轨完成：生成 ${receipt.createdFiles.length} 首 ${receipt.outputFormat}${cueNote}${masterNote}。`
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '虚拟 CUE 分轨失败'
+    } finally {
+      virtualCueApplying.value = false
+    }
+  }
+
+  async function openFolderAlignModal(item: LibraryGovernanceIssueItem): Promise<void> {
+    if (!item.rootId) return
+    const idx = item.relativePath.lastIndexOf('/')
+    const relativeDir = idx >= 0 ? item.relativePath.slice(0, idx) : ''
+    folderAlignTarget.value = {
+      rootId: item.rootId,
+      relativeDir,
+      label: relativeDir || item.relativePath,
+    }
+    folderAlignPreview.value = null
+    folderAlignSelectedAlbum.value = null
+    onlineAlbums.value = []
+    const guess = cleanFolderSearchGuess(item.relativePath, item.artist ?? item.proposedArtist, item.album ?? item.proposedAlbum)
+    folderAlignSearchQuery.value = guess
+    if (guess) {
+      await searchOnlineAlbums(guess)
+    }
+  }
+
+  function closeFolderAlignModal(): void {
+    if (folderAlignApplying.value) return
+    folderAlignTarget.value = null
+    folderAlignPreview.value = null
+    folderAlignSelectedAlbum.value = null
+    onlineAlbums.value = []
+  }
+
+  async function selectFolderAlignAlbum(album: LibraryGovernanceOnlineAlbumCandidate): Promise<void> {
+    if (!options.api || !folderAlignTarget.value) return
+    folderAlignLoading.value = true
+    folderAlignSelectedAlbum.value = album
+    actionError.value = ''
+    try {
+      folderAlignPreview.value = await options.api.previewFolderAlign({
+        rootId: folderAlignTarget.value.rootId,
+        relativeDir: folderAlignTarget.value.relativeDir,
+        album,
+      })
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '目录曲目对齐预览失败'
+    } finally {
+      folderAlignLoading.value = false
+    }
+  }
+
+  async function confirmFolderAlign(): Promise<void> {
+    if (!options.api || !folderAlignTarget.value || !folderAlignSelectedAlbum.value || folderAlignApplying.value) return
+    folderAlignApplying.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const receipt = await options.api.applyFolderAlign({
+        rootId: folderAlignTarget.value.rootId,
+        relativeDir: folderAlignTarget.value.relativeDir,
+        album: folderAlignSelectedAlbum.value,
+      })
+      folderAlignTarget.value = null
+      folderAlignPreview.value = null
+      folderAlignSelectedAlbum.value = null
+      actionNotice.value = `已完成「${receipt.title}」，对齐补全 ${receipt.affectedCount} 首曲目标签（支持一键撤回）。`
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '应用目录曲目对齐失败'
+    } finally {
+      folderAlignApplying.value = false
+    }
+  }
+
   onUnmounted(() => {
     stopDurationPolling()
     stopCueSplitPolling()
@@ -515,6 +701,20 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     cueSplittingTrackId,
     cueSplitMarkAsMaster,
     cueSplitJob,
+    virtualCueTarget,
+    virtualCueSearchQuery,
+    onlineAlbums,
+    onlineAlbumsLoading,
+    virtualCuePlan,
+    virtualCueBuilding,
+    virtualCueApplying,
+    virtualCueWriteFile,
+    virtualCueMarkMaster,
+    folderAlignTarget,
+    folderAlignSearchQuery,
+    folderAlignPreview,
+    folderAlignLoading,
+    folderAlignApplying,
     loadHealth,
     selectBucket,
     searchIssues,
@@ -538,5 +738,14 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     confirmCueSplit,
     startCueSplitBatch,
     stopCueSplitBatch,
+    searchOnlineAlbums,
+    openVirtualCueWizard,
+    closeVirtualCueWizard,
+    selectVirtualCueAlbum,
+    confirmVirtualCueSplit,
+    openFolderAlignModal,
+    closeFolderAlignModal,
+    selectFolderAlignAlbum,
+    confirmFolderAlign,
   }
 }

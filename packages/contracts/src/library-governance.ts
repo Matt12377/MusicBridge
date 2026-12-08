@@ -2,6 +2,7 @@ export const LIBRARY_GOVERNANCE_BUCKETS = [
   'overlapping-roots',
   'whole-disc-with-splits',
   'standalone-whole-disc',
+  'uncued-whole-disc',
   'mojibake',
   'artist-aliases',
   'missing-metadata',
@@ -75,6 +76,8 @@ export interface LibraryGovernanceHealthReport {
   wholeDiscWithSplitsTotal: number;
   wholeDiscMarkedCount: number;
   standaloneWholeDiscCount: number;
+  rescuedCueCount: number;
+  uncuedWholeDiscCount: number;
   mojibakePendingCount: number;
   mojibakeFixedCount: number;
   artistAliasPendingCount: number;
@@ -209,6 +212,92 @@ export interface LibraryGovernanceCueSplitReceipt {
   skippedExisting: readonly string[];
   markedAsMaster: boolean;
   batchId?: string;
+  cueFilePath?: string;
+}
+
+export interface LibraryGovernanceOnlineAlbumTrack {
+  trackNumber: number;
+  title: string;
+  artist: string;
+  durationMs?: number;
+}
+
+export interface LibraryGovernanceOnlineAlbumCandidate {
+  id: string;
+  source: 'itunes' | 'netease';
+  sourceLabel: string;
+  albumName: string;
+  artistName: string;
+  year?: number;
+  artworkUrl?: string;
+  trackCount: number;
+  totalDurationMs?: number;
+  tracks: readonly LibraryGovernanceOnlineAlbumTrack[];
+}
+
+export interface LibraryGovernanceVirtualCueTrackPlan {
+  trackNumber: number;
+  title: string;
+  artist: string;
+  album: string;
+  year?: number;
+  expectedStartMs: number;
+  startMs: number;
+  endMs?: number;
+  durationMs?: number;
+  officialDurationMs?: number;
+  snapStatus: 'start' | 'snapped' | 'gapless-warning';
+  snapOffsetMs?: number;
+  outputFileName: string;
+  alreadyExists: boolean;
+}
+
+export interface LibraryGovernanceVirtualCuePlan {
+  trackId: string;
+  sourceRelativePath: string;
+  targetDirRelative: string;
+  sourceFormat: string;
+  outputFormat: 'WAV' | 'FLAC';
+  outputFormatLabel: string;
+  album: string;
+  artist: string;
+  year?: number;
+  audioTotalDurationMs: number;
+  officialTotalDurationMs?: number;
+  durationDeltaMs?: number;
+  silenceValleyCount: number;
+  gaplessWarningCount: number;
+  tracks: readonly LibraryGovernanceVirtualCueTrackPlan[];
+}
+
+export interface LibraryGovernanceFolderTrackMatch {
+  trackId: string;
+  relativePath: string;
+  audioFormat: string;
+  currentTitle?: string;
+  currentArtist?: string;
+  currentAlbum?: string;
+  currentDurationMs?: number;
+  matchedTrackNumber?: number;
+  proposedTitle?: string;
+  proposedArtist?: string;
+  proposedAlbum?: string;
+  proposedYear?: number;
+  officialDurationMs?: number;
+  durationDeltaMs?: number;
+  matched: boolean;
+}
+
+export interface LibraryGovernanceFolderAlignPreview {
+  rootId: string;
+  relativeDir: string;
+  albumName: string;
+  artistName: string;
+  year?: number;
+  localTrackCount: number;
+  officialTrackCount: number;
+  matchedCount: number;
+  items: readonly LibraryGovernanceFolderTrackMatch[];
 }
 
 export interface LibraryGovernanceCueSplitJobStatus {
@@ -245,6 +334,11 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.startCueSplitBatch',
   'libraryGovernance.stopCueSplitBatch',
   'libraryGovernance.getCueSplitBatchStatus',
+  'libraryGovernance.searchOnlineAlbums',
+  'libraryGovernance.buildVirtualCue',
+  'libraryGovernance.applyVirtualCueSplit',
+  'libraryGovernance.previewFolderAlign',
+  'libraryGovernance.applyFolderAlign',
 ] as const;
 export type LibraryGovernanceCommand = (typeof LIBRARY_GOVERNANCE_COMMANDS)[number];
 
@@ -286,6 +380,33 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.startCueSplitBatch': { trackIds?: readonly string[]; markAsMaster?: boolean };
   'libraryGovernance.stopCueSplitBatch': Record<string, never>;
   'libraryGovernance.getCueSplitBatchStatus': Record<string, never>;
+  'libraryGovernance.searchOnlineAlbums': { query: string; artist?: string; album?: string };
+  'libraryGovernance.buildVirtualCue': { trackId: string; album: LibraryGovernanceOnlineAlbumCandidate };
+  'libraryGovernance.applyVirtualCueSplit': {
+    trackId: string;
+    album: string;
+    artist: string;
+    year?: number;
+    writeCueFile?: boolean;
+    markAsMaster?: boolean;
+    tracks: readonly {
+      trackNumber: number;
+      title: string;
+      artist: string;
+      startMs: number;
+      endMs?: number;
+    }[];
+  };
+  'libraryGovernance.previewFolderAlign': {
+    rootId: string;
+    relativeDir: string;
+    album: LibraryGovernanceOnlineAlbumCandidate;
+  };
+  'libraryGovernance.applyFolderAlign': {
+    rootId: string;
+    relativeDir: string;
+    album: LibraryGovernanceOnlineAlbumCandidate;
+  };
 }
 
 export interface LibraryGovernanceCommandResults {
@@ -315,6 +436,11 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.startCueSplitBatch': LibraryGovernanceCueSplitJobStatus;
   'libraryGovernance.stopCueSplitBatch': LibraryGovernanceCueSplitJobStatus;
   'libraryGovernance.getCueSplitBatchStatus': LibraryGovernanceCueSplitJobStatus;
+  'libraryGovernance.searchOnlineAlbums': { candidates: readonly LibraryGovernanceOnlineAlbumCandidate[] };
+  'libraryGovernance.buildVirtualCue': LibraryGovernanceVirtualCuePlan;
+  'libraryGovernance.applyVirtualCueSplit': LibraryGovernanceCueSplitReceipt;
+  'libraryGovernance.previewFolderAlign': LibraryGovernanceFolderAlignPreview;
+  'libraryGovernance.applyFolderAlign': LibraryGovernanceBatchReceipt;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -402,6 +528,31 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
     case 'libraryGovernance.stopCueSplitBatch':
     case 'libraryGovernance.getCueSplitBatchStatus':
       return Reflect.ownKeys(payload).length === 0;
+    case 'libraryGovernance.searchOnlineAlbums':
+      return isNonEmptyString(payload.query, 300)
+        && isOptionalString(payload.artist, 200)
+        && isOptionalString(payload.album, 300);
+    case 'libraryGovernance.buildVirtualCue':
+      return isNonEmptyString(payload.trackId, 256)
+        && isPlainRecord(payload.album)
+        && Array.isArray(payload.album.tracks)
+        && payload.album.tracks.length >= 1
+        && payload.album.tracks.length <= 200;
+    case 'libraryGovernance.applyVirtualCueSplit':
+      return isNonEmptyString(payload.trackId, 256)
+        && isNonEmptyString(payload.album, 300)
+        && isNonEmptyString(payload.artist, 200)
+        && Array.isArray(payload.tracks)
+        && payload.tracks.length >= 1
+        && payload.tracks.length <= 200;
+    case 'libraryGovernance.previewFolderAlign':
+    case 'libraryGovernance.applyFolderAlign':
+      return isNonEmptyString(payload.rootId, 160)
+        && typeof payload.relativeDir === 'string' && payload.relativeDir.length <= 2048
+        && isPlainRecord(payload.album)
+        && Array.isArray(payload.album.tracks)
+        && payload.album.tracks.length >= 1
+        && payload.album.tracks.length <= 200;
   }
 }
 
@@ -454,5 +605,15 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
     case 'libraryGovernance.stopCueSplitBatch':
     case 'libraryGovernance.getCueSplitBatchStatus':
       return typeof value.state === 'string' && typeof value.totalDiscs === 'number';
+    case 'libraryGovernance.searchOnlineAlbums':
+      return Array.isArray(value.candidates);
+    case 'libraryGovernance.buildVirtualCue':
+      return isNonEmptyString(value.trackId, 256) && Array.isArray(value.tracks);
+    case 'libraryGovernance.applyVirtualCueSplit':
+      return isNonEmptyString(value.trackId, 256) && Array.isArray(value.createdFiles);
+    case 'libraryGovernance.previewFolderAlign':
+      return typeof value.matchedCount === 'number' && Array.isArray(value.items);
+    case 'libraryGovernance.applyFolderAlign':
+      return isNonEmptyString(value.batchId, 160) && typeof value.affectedCount === 'number';
   }
 }

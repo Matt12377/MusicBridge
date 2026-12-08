@@ -2366,6 +2366,21 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:cue-split-batch-status', (event) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.getCueSplitBatchStatus', {})),
   )
+  registerPerformanceHandler('libraryGovernance:search-online-albums', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.searchOnlineAlbums', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.searchOnlineAlbums'])),
+  )
+  registerPerformanceHandler('libraryGovernance:build-virtual-cue', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.buildVirtualCue', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.buildVirtualCue'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-virtual-cue-split', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyVirtualCueSplit', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyVirtualCueSplit'])),
+  )
+  registerPerformanceHandler('libraryGovernance:preview-folder-align', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.previewFolderAlign', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.previewFolderAlign'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-folder-align', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyFolderAlign', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyFolderAlign'])),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

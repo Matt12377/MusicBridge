@@ -8,7 +8,9 @@ import test from 'node:test';
 import {
   LibraryGovernanceService,
   LibraryGovernanceStore,
+  detectAudioSilenceValleys,
   parseAudioHeaderDuration,
+  parseTolerantCueText,
   repairMojibake,
   resolveCueSplitOutputSpec,
 } from '../src/governance/index.js';
@@ -395,4 +397,173 @@ test('previewCueSplit & splitWholeDisc perform bit-exact PCM WAV lossless split 
   const second = await service.splitWholeDisc({ trackId: 't-xposed', markAsMaster: true });
   assert.equal(second.createdFiles.length, 0);
   assert.equal(second.skippedExisting.length, 3);
+});
+
+test('tolerant CUE parser rescues unbound/malformed CUEs, virtual CUE snaps to silence valleys, and folder align fills generic WAVs', async t => {
+  // 1. 宽容 CUE 解析：兼容非标指令、错写 FILE 名、缺引号
+  const parsedCue = parseTolerantCueText([
+    'REM GENRE Pop',
+    'REM DATE 2011',
+    'CATALOG 1234567890123',
+    'PERFORMER "王杰"',
+    'TITLE "浪子之声 CD1"',
+    'FILE "WrongName.ape" WAVE',
+    '  TRACK 01 AUDIO',
+    '    TITLE "一场游戏一场梦"',
+    '    INDEX 01 00:00:00',
+    '  TRACK 02 AUDIO',
+    '    TITLE "安妮',
+    '    INDEX 01 04:15:00',
+  ].join('\r\n'));
+  assert.ok(parsedCue);
+  assert.equal(parsedCue.year, 2011);
+  assert.equal(parsedCue.albumTitle, '浪子之声 CD1');
+  assert.equal(parsedCue.tracks.length, 2);
+  assert.equal(parsedCue.tracks[1]?.title, '安妮');
+  assert.equal(parsedCue.tracks[1]?.index01Frames, 4 * 60 * 75 + 15 * 75);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-vcue-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, '华语');
+  const vcueDir = path.join(musicRoot, '黄贯中', '2002-PLAY IT LOUD');
+  const alignDir = path.join(musicRoot, '陈百强', '1983-偏偏喜欢你');
+  fs.mkdirSync(vcueDir, { recursive: true });
+  fs.mkdirSync(alignDir, { recursive: true });
+
+  // 2. 合成 15 秒 16-bit 立体声 PCM WAV：0–4.5s 有声、4.5–5.5s 静音(中心5.0s)、5.5–9.5s 有声、9.5–10.5s 静音(中心10.0s)、10.5–15s 有声
+  const sr = 8000;
+  const wav15 = makeMinimalWavBuffer(15, sr, 2, 16);
+  const blockAlign = 4;
+  for (let f = 0; f < 15 * sr; f += 1) {
+    const sec = f / sr;
+    const isSilent = (sec >= 4.5 && sec <= 5.5) || (sec >= 9.5 && sec <= 10.5);
+    const val = isSilent ? 0 : ((f % 16 < 8) ? 16000 : -16000);
+    const pos = 44 + f * blockAlign;
+    wav15.writeInt16LE(val, pos);
+    wav15.writeInt16LE(val, pos + 2);
+  }
+  const vcueWavPath = path.join(vcueDir, 'CDImage.wav');
+  fs.writeFileSync(vcueWavPath, wav15);
+
+  // 检测静音谷底应精准锁定 5000ms 与 10000ms 两处
+  const scan = await detectAudioSilenceValleys(vcueWavPath, 'WAV');
+  assert.equal(scan.totalDurationMs, 15_000);
+  assert.equal(scan.valleys.length, 2);
+  assert.ok(Math.abs(scan.valleys[0]!.centerMs - 5000) <= 200);
+  assert.ok(Math.abs(scan.valleys[1]!.centerMs - 10_000) <= 200);
+
+  // 合成两首缺失标题的 01.wav / 02.wav 用于目录对齐测试
+  fs.writeFileSync(path.join(alignDir, '01.wav'), makeMinimalWavBuffer(2, 8000, 1, 8));
+  fs.writeFileSync(path.join(alignDir, '02.wav'), makeMinimalWavBuffer(3, 8000, 1, 8));
+
+  const collectionDbPath = path.join(tmp, 'collection.v1.sqlite');
+  const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+  const colDb = new DatabaseSync(collectionDbPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources (id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r1', 'sr1', JSON.stringify({ label: '华语' }));
+
+  const add = (id: string, aid: string, rel: string, fields: Record<string, unknown>) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(aid, 'r1', 'sr1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, aid, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({ fields }));
+  };
+  add('t-vcue', 'a-vcue', '黄贯中/2002-PLAY IT LOUD/CDImage.wav', {});
+  add('t-al1', 'a-al1', '陈百强/1983-偏偏喜欢你/01.wav', {});
+  add('t-al2', 'a-al2', '陈百强/1983-偏偏喜欢你/02.wav', {});
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govDbPath);
+  t.after(() => store.close());
+  const service = new LibraryGovernanceService({ collectionDbPath, store });
+
+  const health = service.getHealthReport(true);
+  assert.equal(health.uncuedWholeDiscCount, 1, '无 CUE 的 CDImage.wav 应被识别到无 CUE 整轨桶');
+
+  // 3. 虚拟 CUE 生成 + 静音吸附 + 落盘 .cue + 无损 WAV 分轨 + 自动标为母带
+  const officialAlbum = {
+    id: 'itunes:999',
+    source: 'itunes' as const,
+    sourceLabel: 'Apple Music / iTunes',
+    albumName: 'PLAY IT LOUD',
+    artistName: '黄贯中',
+    year: 2002,
+    trackCount: 3,
+    totalDurationMs: 15_000,
+    tracks: [
+      { trackNumber: 1, title: '初哥', artist: '黄贯中', durationMs: 4800 },
+      { trackNumber: 2, title: 'Lady', artist: '黄贯中', durationMs: 5300 },
+      { trackNumber: 3, title: '离开我吧', artist: '黄贯中', durationMs: 4900 },
+    ],
+  };
+  const plan = await service.buildVirtualCue({ trackId: 't-vcue', album: officialAlbum });
+  assert.equal(plan.silenceValleyCount, 2);
+  assert.equal(plan.gaplessWarningCount, 0);
+  assert.equal(plan.tracks[1]?.snapStatus, 'snapped');
+  assert.ok(Math.abs(plan.tracks[1]!.startMs - 5000) <= 200, '第 2 首切点应自动吸附到 5.0s 静音谷底');
+  assert.ok(Math.abs(plan.tracks[2]!.startMs - 10_000) <= 200, '第 3 首切点应自动吸附到 10.0s 静音谷底');
+
+  const splitRes = await service.applyVirtualCueSplit({
+    trackId: 't-vcue',
+    album: plan.album,
+    artist: plan.artist,
+    year: plan.year,
+    writeCueFile: true,
+    markAsMaster: true,
+    tracks: plan.tracks.map(tr => ({
+      trackNumber: tr.trackNumber,
+      title: tr.title,
+      artist: tr.artist,
+      startMs: tr.startMs,
+      ...(tr.endMs !== undefined ? { endMs: tr.endMs } : {}),
+    })),
+  });
+  assert.equal(splitRes.outputFormat, 'WAV');
+  assert.equal(splitRes.createdFiles.length, 3);
+  assert.equal(splitRes.markedAsMaster, true);
+  assert.ok(splitRes.cueFilePath && fs.existsSync(splitRes.cueFilePath), '应落盘标准 UTF-8 .cue');
+  assert.equal(store.getAllOverlays().get('t-vcue')?.role, 'whole_disc_master');
+
+  // 4. 目录曲目表对齐补全（01.wav / 02.wav）+ 一键撤回
+  const alignAlbum = {
+    id: 'itunes:888',
+    source: 'itunes' as const,
+    sourceLabel: 'Apple Music / iTunes',
+    albumName: '偏偏喜欢你',
+    artistName: '陳百強',
+    year: 1983,
+    trackCount: 2,
+    tracks: [
+      { trackNumber: 1, title: '偏偏喜欢你', artist: '陳百強', durationMs: 2000 },
+      { trackNumber: 2, title: '相思河畔', artist: '陳百強', durationMs: 3000 },
+    ],
+  };
+  const alignPreview = await service.previewFolderAlign({
+    rootId: 'r1',
+    relativeDir: '陈百强/1983-偏偏喜欢你',
+    album: alignAlbum,
+  });
+  assert.equal(alignPreview.matchedCount, 2);
+  assert.equal(alignPreview.items[0]?.proposedTitle, '偏偏喜欢你');
+  assert.equal(alignPreview.items[0]?.proposedArtist, '陈百强', '对齐时同步按别名词典规范为简体陈百强');
+  assert.equal(alignPreview.items[0]?.durationDeltaMs, 0);
+
+  const alignReceipt = await service.applyFolderAlign({
+    rootId: 'r1',
+    relativeDir: '陈百强/1983-偏偏喜欢你',
+    album: alignAlbum,
+  });
+  assert.equal(alignReceipt.affectedCount, 2);
+  assert.equal(store.getAllOverlays().get('t-al1')?.title, '偏偏喜欢你');
+  assert.equal(store.getAllOverlays().get('t-al2')?.title, '相思河畔');
 });

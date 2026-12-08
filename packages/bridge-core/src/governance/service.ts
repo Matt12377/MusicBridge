@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AlbumDetail,
   AlbumSummary,
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBatchReceipt,
@@ -16,11 +17,15 @@ import type {
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
+  LibraryGovernanceFolderAlignPreview,
   LibraryGovernanceHealthReport,
   LibraryGovernanceIssueItem,
   LibraryGovernanceIssuePage,
+  LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceOnlineAlbumTrack,
   LibraryGovernanceRootSummary,
   LibraryGovernanceTrackRole,
+  LibraryGovernanceVirtualCuePlan,
   Page,
   PageRequest,
 } from '@music-bridge/contracts';
@@ -39,9 +44,16 @@ import {
   type DurationCacheRecord,
   type TrackGovernanceOverlayRecord,
 } from './store.js';
+import { generateStandardCueText, parseTolerantCueFile } from './tolerant-cue-parser.js';
+import {
+  alignFolderTracksToAlbum,
+  detectAudioSilenceValleys,
+  snapTracklistToSilenceValleys,
+} from './virtual-cue-matcher.js';
 
 export interface GovernanceNeteaseAlbumSearchPort {
   searchAlbums(query: string, page: PageRequest): Promise<Page<AlbumSummary>>;
+  getAlbum?(albumId: string, page: PageRequest): Promise<AlbumDetail>;
 }
 
 interface RawRoot {
@@ -117,6 +129,7 @@ interface GovernanceSnapshot {
   durationTargets: Array<{ assetId: string; relative: string; fullPath: string }>;
   rootsById: Map<string, RawRoot>;
   tracksById: Map<string, RawTrack>;
+  rescuedCuePathByTrackId: Map<string, string>;
 }
 
 const SNAPSHOT_TTL_MS = 3 * 60 * 1000;
@@ -234,6 +247,7 @@ export class LibraryGovernanceService {
   private readonly fetchImpl: typeof fetch;
 
   private cachedSnapshot: GovernanceSnapshot | null = null;
+  private singleFileSizeCache = new Map<string, number>();
   private durationJobAbort = false;
   private durationJobPromise: Promise<void> | null = null;
   private durationJobStatus: LibraryGovernanceDurationJobStatus = {
@@ -333,6 +347,7 @@ export class LibraryGovernanceService {
     const rawRoots: RawRoot[] = [];
     const rawTracks: RawTrack[] = [];
     const cueAssetTrackCounts = new Map<string, number>();
+    const failedCueByDir = new Map<string, { relative: string; failureCode: string }>();
     const rejectedIssues: LibraryGovernanceIssueItem[] = [];
     const rejectedByReason: Record<string, number> = {};
 
@@ -395,6 +410,25 @@ export class LibraryGovernanceService {
         }
       } catch {
         // local_cue_tracks 不存在时跳过
+      }
+
+      // 捕获被原严格扫描器判失败的 .cue（UNBOUND_FILE / MALFORMED / UNSUPPORTED_DIRECTIVE）供宽容修复救活
+      try {
+        const failedRows = db.prepare(`
+          SELECT library_root_id, relative, json_extract(data, '$.item.failureCode') AS failure_code
+          FROM local_cue_sources
+          WHERE json_extract(data, '$.item.outcome') != 'succeeded'
+          ORDER BY rowid ASC
+        `).all() as Array<{ library_root_id: string; relative: string; failure_code: string | null }>;
+        for (const fr of failedRows) {
+          const dirKey = `${fr.library_root_id}\0${getRelativeDir(fr.relative)}`;
+          failedCueByDir.set(dirKey, {
+            relative: fr.relative,
+            failureCode: fr.failure_code || 'CUE_FAILED',
+          });
+        }
+      } catch {
+        // local_cue_sources 不存在时跳过
       }
 
       // 全量曲目
@@ -568,6 +602,7 @@ export class LibraryGovernanceService {
       'overlapping-roots': overlappingRootIssues,
       'whole-disc-with-splits': [],
       'standalone-whole-disc': [],
+      'uncued-whole-disc': [],
       mojibake: [],
       'artist-aliases': [],
       'missing-metadata': [],
@@ -582,12 +617,15 @@ export class LibraryGovernanceService {
     const pendingArtistPatches: GovernanceSnapshot['pendingArtistPatches'] = [];
     const pendingMissingMetaPatches: GovernanceSnapshot['pendingMissingMetaPatches'] = [];
     const durationTargets: GovernanceSnapshot['durationTargets'] = [];
+    const rescuedCuePathByTrackId = new Map<string, string>();
 
     let totalPrimaryTracks = 0;
     let effectivePlayableTracks = 0;
     let wholeDiscWithSplitsTotal = 0;
     let wholeDiscMarkedCount = 0;
     let standaloneWholeDiscCount = 0;
+    let rescuedCueCount = 0;
+    let uncuedWholeDiscCount = 0;
     let mojibakeFixedCount = 0;
     let artistAliasAppliedCount = 0;
     let missingTitleCount = 0;
@@ -604,14 +642,28 @@ export class LibraryGovernanceService {
 
       const ov: TrackGovernanceOverlayRecord | undefined = overlays.get(t.trackId);
       const cueTrackCount = cueAssetTrackCounts.get(t.assetId) ?? 0;
-      const isWholeDiscImage = !t.isCueSegment && cueTrackCount >= 2;
       const totalInDir = dirFileCount.get(t.dirKey) ?? 1;
       const wholeCountInDir = dirWholeDiscCount.get(t.dirKey) ?? 0;
       const splitSiblings = Math.max(0, totalInDir - wholeCountInDir);
       const role: LibraryGovernanceTrackRole = ov?.role ?? 'playable_track';
 
+      const failedCue = failedCueByDir.get(t.dirKey);
+      const baseNameLower = path.basename(t.relative, path.extname(t.relative)).toLowerCase();
+      const failedCueStemLower = failedCue
+        ? path.basename(failedCue.relative, path.extname(failedCue.relative)).toLowerCase()
+        : '';
+      const looksLikeCdImageName = /^(?:cdimage|image|disc\s*\d+|cd\s*\d+)$/iu.test(baseNameLower);
+      const isRescuedFailedCueWholeDisc = !t.isCueSegment && cueTrackCount < 2 && Boolean(failedCue)
+        && (totalInDir === 1 || looksLikeCdImageName || (failedCueStemLower.length > 0 && baseNameLower === failedCueStemLower));
+      const isWholeDiscImage = (!t.isCueSegment && cueTrackCount >= 2) || isRescuedFailedCueWholeDisc;
+
       if (isWholeDiscImage) {
-        if (splitSiblings >= 2) {
+        if (isRescuedFailedCueWholeDisc && failedCue) {
+          rescuedCueCount += 1;
+          rescuedCuePathByTrackId.set(t.trackId, failedCue.relative);
+        }
+        const effectiveSplits = isRescuedFailedCueWholeDisc ? Math.max(0, totalInDir - 1) : splitSiblings;
+        if (effectiveSplits >= 2) {
           wholeDiscWithSplitsTotal += 1;
           const isMarked = role === 'whole_disc_master';
           if (isMarked) wholeDiscMarkedCount += 1;
@@ -620,7 +672,7 @@ export class LibraryGovernanceService {
               trackId: t.trackId,
               role: 'whole_disc_master',
               confidence: 0.99,
-              ruleSource: 'cue-coexists-with-splits',
+              ruleSource: isRescuedFailedCueWholeDisc ? 'failed-cue-coexists-with-splits' : 'cue-coexists-with-splits',
             });
           }
           const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
@@ -638,7 +690,9 @@ export class LibraryGovernanceService {
             role,
             applied: isMarked,
             confidence: 0.99,
-            reason: `CUE 指向 ${cueTrackCount} 首且同目录已有 ${splitSiblings} 首分轨；保留原文件供录音模块使用`,
+            reason: isRescuedFailedCueWholeDisc
+              ? `已宽容救活失败 CUE（${failedCue?.failureCode}），同目录已有 ${effectiveSplits} 首分轨；保留原整轨供录音模块`
+              : `CUE 指向 ${cueTrackCount} 首且同目录已有 ${effectiveSplits} 首分轨；保留原文件供录音模块使用`,
           });
         } else {
           standaloneWholeDiscCount += 1;
@@ -657,7 +711,45 @@ export class LibraryGovernanceService {
             role,
             applied: role === 'whole_disc_master',
             confidence: 0.95,
-            reason: `独立整轨专辑（CUE 含 ${cueTrackCount} 首），可直接用于录音模块或保持原格式`,
+            reason: isRescuedFailedCueWholeDisc
+              ? `已宽容救活失败 CUE（${failedCue?.failureCode}），支持自动重绑并无损分轨`
+              : `独立整轨专辑（CUE 含 ${cueTrackCount} 首），支持无损分轨并标记为录音母带`,
+          });
+        }
+      } else if (!t.isCueSegment && totalInDir === 1 && !failedCue && t.rootPath) {
+        // 检测彻底无 .cue 文件的疑似大体积整轨（时长 >= 14 分钟，或体积 >= 150MB，或命名为 CDImage）
+        const cachedDurMs = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
+        let fileSizeBytes = this.singleFileSizeCache.get(t.assetId);
+        if (fileSizeBytes === undefined) {
+          try {
+            fileSizeBytes = fs.statSync(path.join(t.rootPath, t.relative)).size;
+          } catch {
+            fileSizeBytes = -1;
+          }
+          this.singleFileSizeCache.set(t.assetId, fileSizeBytes);
+        }
+        const isLargeWholeDisc = (cachedDurMs !== undefined && cachedDurMs >= 14 * 60 * 1000)
+          || fileSizeBytes >= 150 * 1024 * 1024
+          || looksLikeCdImageName;
+        if (isLargeWholeDisc) {
+          uncuedWholeDiscCount += 1;
+          const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+          const effAlbum = ov?.album ?? t.rawAlbum;
+          const sizeMb = fileSizeBytes > 0 ? Math.round(fileSizeBytes / (1024 * 1024)) : 0;
+          buckets['uncued-whole-disc'].push({
+            id: `ucwd:${t.trackId}`,
+            bucket: 'uncued-whole-disc',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            title: ov?.title ?? t.rawTitle ?? path.basename(t.relative),
+            ...(effArtist ? { artist: effArtist } : {}),
+            ...(effAlbum ? { album: effAlbum } : {}),
+            role,
+            applied: role === 'whole_disc_master',
+            confidence: 0.9,
+            reason: `无 CUE 疑似整轨${sizeMb > 0 ? `（${sizeMb} MB）` : ''}；支持联网曲目表 + 静音谷底生成虚拟 CUE 分轨，或保留为录音母带`,
           });
         }
       }
@@ -1003,6 +1095,8 @@ export class LibraryGovernanceService {
       wholeDiscWithSplitsTotal,
       wholeDiscMarkedCount,
       standaloneWholeDiscCount,
+      rescuedCueCount,
+      uncuedWholeDiscCount,
       mojibakePendingCount: buckets.mojibake.length,
       mojibakeFixedCount,
       artistAliasPendingCount: buckets['artist-aliases'].length,
@@ -1037,6 +1131,7 @@ export class LibraryGovernanceService {
       durationTargets,
       rootsById,
       tracksById: trackById,
+      rescuedCuePathByTrackId,
     };
     this.cachedSnapshot = snapshot;
     return snapshot;
@@ -1539,10 +1634,11 @@ export class LibraryGovernanceService {
       return aliasByKey.get(normalizeArtistAliasKey(c)) ?? c;
     };
 
-    const cueData = this.withReadOnlyDb<{
+    let cueData = this.withReadOnlyDb<{
       cueRelativePath: string;
       albumTitle?: string;
       albumPerformer?: string;
+      year?: number;
       tracks: Array<{ trackNumber: number; index01Frames: number; title?: string; performer?: string }>;
     } | null>(this.collectionDbPath, null, db => {
       const latest = db.prepare(
@@ -1588,8 +1684,43 @@ export class LibraryGovernanceService {
         : null;
     });
 
+    // 若原库 CUE 曾因 UNBOUND_FILE / GBK 编码 / 非标指令而失败，自动启用宽容 CUE 解析器从磁盘救活
     if (!cueData) {
-      throw new Error('该音轨没有可用的多曲 CUE 分轨索引表');
+      let candidateCueRel = snap.rescuedCuePathByTrackId.get(trackId);
+      let candidateCueFull = candidateCueRel ? path.resolve(track.rootPath, candidateCueRel) : '';
+      if (!candidateCueFull || !fs.existsSync(candidateCueFull)) {
+        try {
+          const entries = fs.readdirSync(targetDir);
+          const cueFile = entries.find(f => /\.cue$/iu.test(f));
+          if (cueFile) {
+            candidateCueFull = path.join(targetDir, cueFile);
+            candidateCueRel = targetDirRelative ? `${targetDirRelative}/${cueFile}` : cueFile;
+          }
+        } catch {
+          // ignore readdir failure
+        }
+      }
+      if (candidateCueFull && fs.existsSync(candidateCueFull)) {
+        const rescued = await parseTolerantCueFile(candidateCueFull);
+        if (rescued) {
+          cueData = {
+            cueRelativePath: candidateCueRel || path.basename(candidateCueFull),
+            ...(rescued.albumTitle ? { albumTitle: rescued.albumTitle } : {}),
+            ...(rescued.albumPerformer ? { albumPerformer: rescued.albumPerformer } : {}),
+            ...(rescued.year !== undefined ? { year: rescued.year } : {}),
+            tracks: rescued.tracks.map(t => ({
+              trackNumber: t.trackNumber,
+              index01Frames: t.index01Frames,
+              ...(t.title ? { title: t.title } : {}),
+              ...(t.performer ? { performer: t.performer } : {}),
+            })),
+          };
+        }
+      }
+    }
+
+    if (!cueData) {
+      throw new Error('该音轨没有可用的多曲 CUE 分轨索引表，可使用「生成虚拟 CUE」功能');
     }
 
     const overlays = this.store.getAllOverlays();
@@ -1603,7 +1734,7 @@ export class LibraryGovernanceService {
 
     const discAlbum = cleanText(cueData.albumTitle) || cleanText(ov?.album) || cleanText(track.rawAlbum) || path.basename(targetDir);
     const discArtist = canonicalizeArtist(cueData.albumPerformer || ov?.canonicalArtist || ov?.artist || track.rawArtist || '') || '未知艺人';
-    const discYear = ov?.year ?? track.rawYear;
+    const discYear = cueData.year ?? ov?.year ?? track.rawYear;
 
     const spec = resolveCueSplitOutputSpec(track.audioFormat);
     const usedNames = new Set<string>();
@@ -1821,5 +1952,437 @@ export class LibraryGovernanceService {
       };
     }
     return { ...this.cueSplitJobStatus };
+  }
+
+  private buildCanonicalizer(): (raw: string) => string {
+    const aliasByKey = new Map<string, string>();
+    for (const r of this.store.listArtistAliases()) {
+      aliasByKey.set(r.aliasKey, r.canonicalName);
+    }
+    return (raw: string): string => {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      const fixed = repairMojibake(trimmed)?.repaired ?? trimmed;
+      return aliasByKey.get(normalizeArtistAliasKey(fixed)) ?? fixed;
+    };
+  }
+
+  async searchOnlineAlbums(input: {
+    query: string;
+    artist?: string | undefined;
+    album?: string | undefined;
+  }): Promise<readonly LibraryGovernanceOnlineAlbumCandidate[]> {
+    const cleanQuery = input.query.trim();
+    if (!cleanQuery) return [];
+    const results: LibraryGovernanceOnlineAlbumCandidate[] = [];
+    const seen = new Set<string>();
+
+    // 1. Apple Music / iTunes Search + Lookup（拿精确官方曲目顺序与每首毫秒时长）
+    try {
+      const searchUrl = `https://itunes.apple.com/search?media=music&entity=album&limit=6&country=cn&term=${encodeURIComponent(cleanQuery)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let collectionIds: number[] = [];
+      try {
+        const resp = await this.fetchImpl(searchUrl, { signal: controller.signal });
+        if (resp.ok) {
+          const json = await resp.json() as { results?: Array<{ collectionId?: number }> };
+          collectionIds = (json.results ?? [])
+            .map(r => r.collectionId)
+            .filter((id): id is number => typeof id === 'number' && id > 0)
+            .slice(0, 4);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (collectionIds.length > 0) {
+        const lookups = await Promise.all(collectionIds.map(async cid => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 8000);
+          try {
+            const resp = await this.fetchImpl(
+              `https://itunes.apple.com/lookup?id=${cid}&entity=song&country=cn`,
+              { signal: ctrl.signal },
+            );
+            if (!resp.ok) return null;
+            const json = await resp.json() as {
+              results?: Array<{
+                wrapperType?: string;
+                collectionId?: number;
+                collectionName?: string;
+                artistName?: string;
+                releaseDate?: string;
+                artworkUrl100?: string;
+                trackNumber?: number;
+                discNumber?: number;
+                trackName?: string;
+                trackTimeMillis?: number;
+              }>;
+            };
+            const list = json.results ?? [];
+            const col = list.find(r => r.wrapperType === 'collection');
+            const songRows = list
+              .filter(r => r.wrapperType === 'track' && r.trackName)
+              .sort((a, b) => ((a.discNumber ?? 1) - (b.discNumber ?? 1)) || ((a.trackNumber ?? 0) - (b.trackNumber ?? 0)));
+            if (!col || songRows.length === 0) return null;
+
+            const tracks: LibraryGovernanceOnlineAlbumTrack[] = songRows.map((s, idx) => ({
+              trackNumber: idx + 1,
+              title: s.trackName!,
+              artist: s.artistName || col.artistName || '',
+              ...(typeof s.trackTimeMillis === 'number' && s.trackTimeMillis > 0 ? { durationMs: s.trackTimeMillis } : {}),
+            }));
+            const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
+              ? tracks.reduce((sum, tr) => sum + (tr.durationMs ?? 0), 0)
+              : undefined;
+            const yearParsed = col.releaseDate ? Number.parseInt(col.releaseDate.slice(0, 4), 10) : NaN;
+            const year = Number.isSafeInteger(yearParsed) && yearParsed >= 1950 && yearParsed <= 2035 ? yearParsed : undefined;
+            const candidate: LibraryGovernanceOnlineAlbumCandidate = {
+              id: `itunes:${cid}`,
+              source: 'itunes',
+              sourceLabel: 'Apple Music / iTunes',
+              albumName: col.collectionName || cleanQuery,
+              artistName: col.artistName || '',
+              ...(year !== undefined ? { year } : {}),
+              ...(col.artworkUrl100 ? { artworkUrl: col.artworkUrl100.replace(/100x100bb/u, '300x300bb') } : {}),
+              trackCount: tracks.length,
+              ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+              tracks,
+            };
+            return candidate;
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(t);
+          }
+        }));
+        for (const cand of lookups) {
+          if (!cand) continue;
+          const key = `itunes:${cand.id}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            results.push(cand);
+          }
+        }
+      }
+    } catch {
+      // 网络失败时继续尝试网易云
+    }
+
+    // 2. 网易云音乐专辑详情（华语/港台覆盖极全）
+    if (this.netease && this.netease.getAlbum) {
+      try {
+        const searchPage = await this.netease.searchAlbums(cleanQuery, { limit: 5, offset: 0 });
+        const details = await Promise.all(searchPage.items.slice(0, 4).map(async item => {
+          try {
+            const detail = await this.netease!.getAlbum!(item.id, { limit: 100, offset: 0 });
+            if (!detail.tracks.items.length) return null;
+            const tracks: LibraryGovernanceOnlineAlbumTrack[] = detail.tracks.items.map((tr, idx) => ({
+              trackNumber: idx + 1,
+              title: tr.title,
+              artist: tr.artists.join(' / ') || detail.artistName,
+              ...(typeof tr.durationMs === 'number' && tr.durationMs > 0 ? { durationMs: tr.durationMs } : {}),
+            }));
+            const totalDurationMs = tracks.every(tr => tr.durationMs !== undefined)
+              ? tracks.reduce((sum, tr) => sum + (tr.durationMs ?? 0), 0)
+              : undefined;
+            const cand: LibraryGovernanceOnlineAlbumCandidate = {
+              id: `netease:${detail.id}`,
+              source: 'netease',
+              sourceLabel: '网易云音乐',
+              albumName: detail.name,
+              artistName: detail.artistName,
+              ...(detail.artworkUrl ? { artworkUrl: detail.artworkUrl.replace(/^http:\/\//u, 'https://') } : {}),
+              trackCount: tracks.length,
+              ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+              tracks,
+            };
+            return cand;
+          } catch {
+            return null;
+          }
+        }));
+        for (const cand of details) {
+          if (!cand) continue;
+          if (!seen.has(cand.id)) {
+            seen.add(cand.id);
+            results.push(cand);
+          }
+        }
+      } catch {
+        // 网易云未登录或失败时静默降级
+      }
+    }
+
+    return results;
+  }
+
+  async buildVirtualCue(input: {
+    trackId: string;
+    album: LibraryGovernanceOnlineAlbumCandidate;
+  }): Promise<LibraryGovernanceVirtualCuePlan> {
+    const snap = this.getSnapshot(false);
+    const track = snap.tracksById.get(input.trackId);
+    if (!track) {
+      throw new Error('未找到对应的整轨曲目记录');
+    }
+    const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`源整轨文件当前不可访问：${track.relative}`);
+    }
+
+    const scan = await detectAudioSilenceValleys(sourcePath, track.audioFormat);
+    const spec = resolveCueSplitOutputSpec(track.audioFormat);
+    const canonicalizeArtist = this.buildCanonicalizer();
+    const { tracks, gaplessWarningCount } = snapTracklistToSilenceValleys({
+      album: input.album,
+      sourceFormat: track.audioFormat,
+      targetDir,
+      audioTotalDurationMs: scan.totalDurationMs,
+      valleys: scan.valleys,
+      canonicalizeArtist,
+    });
+
+    const officialTotalDurationMs = input.album.totalDurationMs;
+    const durationDeltaMs = officialTotalDurationMs !== undefined
+      ? Math.abs(scan.totalDurationMs - officialTotalDurationMs)
+      : undefined;
+
+    return {
+      trackId: input.trackId,
+      sourceRelativePath: track.relative,
+      targetDirRelative,
+      sourceFormat: track.audioFormat,
+      outputFormat: spec.outputFormat,
+      outputFormatLabel: spec.outputFormatLabel,
+      album: input.album.albumName,
+      artist: canonicalizeArtist(input.album.artistName) || '未知艺人',
+      ...(input.album.year !== undefined ? { year: input.album.year } : {}),
+      audioTotalDurationMs: scan.totalDurationMs,
+      ...(officialTotalDurationMs !== undefined ? { officialTotalDurationMs } : {}),
+      ...(durationDeltaMs !== undefined ? { durationDeltaMs } : {}),
+      silenceValleyCount: scan.valleys.length,
+      gaplessWarningCount,
+      tracks,
+    };
+  }
+
+  async applyVirtualCueSplit(input: {
+    trackId: string;
+    album: string;
+    artist: string;
+    year?: number | undefined;
+    writeCueFile?: boolean | undefined;
+    markAsMaster?: boolean | undefined;
+    tracks: readonly {
+      trackNumber: number;
+      title: string;
+      artist: string;
+      startMs: number;
+      endMs?: number | undefined;
+    }[];
+  }): Promise<LibraryGovernanceCueSplitReceipt> {
+    const snap = this.getSnapshot(false);
+    const track = snap.tracksById.get(input.trackId);
+    if (!track) throw new Error('未找到对应的整轨曲目记录');
+    const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`源整轨文件当前不可访问：${track.relative}`);
+    }
+
+    const spec = resolveCueSplitOutputSpec(track.audioFormat);
+    const canonicalizeArtist = this.buildCanonicalizer();
+    const discArtist = canonicalizeArtist(input.artist) || '未知艺人';
+    const sorted = [...input.tracks].sort((a, b) => a.startMs - b.startMs);
+    const usedNames = new Set<string>();
+
+    const plannedTracks: LibraryGovernanceCueSplitTrackPlan[] = sorted.map((tr, idx) => {
+      const next = sorted[idx + 1];
+      const startCdFrames = Math.max(0, Math.round((tr.startMs / 1000) * 75));
+      const endMs = next ? next.startMs : tr.endMs;
+      const endCdFrames = next ? Math.max(startCdFrames + 1, Math.round((next.startMs / 1000) * 75)) : undefined;
+      let fileName = sanitizeTrackFileName(tr.trackNumber || idx + 1, tr.title, spec.outputExtension);
+      let suffix = 2;
+      while (usedNames.has(fileName.toLowerCase())) {
+        const ext = spec.outputExtension;
+        fileName = `${fileName.slice(0, -ext.length)} (${suffix++})${ext}`;
+      }
+      usedNames.add(fileName.toLowerCase());
+      return {
+        trackNumber: tr.trackNumber || idx + 1,
+        title: tr.title,
+        artist: canonicalizeArtist(tr.artist || '') || discArtist,
+        album: input.album,
+        ...(input.year !== undefined ? { year: input.year } : {}),
+        startCdFrames,
+        ...(endCdFrames !== undefined ? { endCdFrames } : {}),
+        startMs: tr.startMs,
+        ...(endMs !== undefined ? { endMs } : {}),
+        outputFileName: fileName,
+        alreadyExists: fs.existsSync(path.join(targetDir, fileName)),
+      };
+    });
+
+    // 1. 可选生成并落盘标准 UTF-8 .cue（绝不覆盖已有 .cue）
+    let cueFilePath: string | undefined;
+    if (input.writeCueFile !== false) {
+      const audioBase = path.basename(sourcePath, path.extname(sourcePath));
+      const destCue = path.join(targetDir, `${audioBase}.cue`);
+      if (!fs.existsSync(destCue)) {
+        const cueText = generateStandardCueText({
+          audioFileName: path.basename(sourcePath),
+          album: input.album,
+          artist: discArtist,
+          year: input.year,
+          tracks: plannedTracks.map(t => ({
+            trackNumber: t.trackNumber,
+            title: t.title,
+            artist: t.artist,
+            startMs: t.startMs,
+          })),
+        });
+        const tmpCue = `${destCue}.mousa-tmp-${Date.now()}`;
+        await fsp.writeFile(tmpCue, cueText, 'utf8');
+        await fsp.rename(tmpCue, destCue);
+        cueFilePath = destCue;
+      }
+    }
+
+    // 2. 执行无损分轨（WAV -> WAV 逐采样直切，FLAC -> FLAC，APE -> WAV）
+    const execRes = await executeLosslessCueSplit({
+      sourcePath,
+      targetDir,
+      sourceFormat: track.audioFormat,
+      tracks: plannedTracks,
+    });
+
+    // 3. 自动将原整轨标为录音母带
+    const shouldMark = input.markAsMaster !== false;
+    let markedAsMaster = false;
+    let batchId: string | undefined;
+    if (shouldMark && execRes.createdFiles.length + execRes.skippedExisting.length >= plannedTracks.length) {
+      const receipt = this.store.applyOverlayBatch({
+        action: 'virtual-cue-split-master',
+        title: `虚拟 CUE 无损分轨并标为录音母带：${input.album}`,
+        patches: [{
+          trackId: input.trackId,
+          role: 'whole_disc_master',
+          album: input.album,
+          canonicalArtist: discArtist,
+          ...(input.year !== undefined ? { year: input.year } : {}),
+          confidence: 1.0,
+          ruleSource: 'virtual-cue-split-master',
+        }],
+      });
+      markedAsMaster = true;
+      batchId = receipt.batchId;
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    }
+
+    return {
+      trackId: input.trackId,
+      sourceRelativePath: track.relative,
+      targetDirRelative,
+      outputFormat: execRes.outputFormat,
+      createdFiles: execRes.createdFiles,
+      skippedExisting: execRes.skippedExisting,
+      markedAsMaster,
+      ...(batchId ? { batchId } : {}),
+      ...(cueFilePath ? { cueFilePath } : {}),
+    };
+  }
+
+  async previewFolderAlign(input: {
+    rootId: string;
+    relativeDir: string;
+    album: LibraryGovernanceOnlineAlbumCandidate;
+  }): Promise<LibraryGovernanceFolderAlignPreview> {
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const durations = this.store.getAllDurations();
+    const cleanDir = input.relativeDir.replace(/^\/+|\/+$/gu, '');
+    const targetDirKey = `${input.rootId}\0${cleanDir}`;
+
+    const folderTracks: RawTrack[] = [];
+    for (const t of snap.tracksById.values()) {
+      if (t.dirKey !== targetDirKey || t.isCueSegment) continue;
+      if (overlays.get(t.trackId)?.role === 'whole_disc_master') continue;
+      folderTracks.push(t);
+    }
+
+    // 即时补读该目录缺失的 64KB 时长以供精准时长比对
+    const enriched = await Promise.all(folderTracks.map(async t => {
+      const ov = overlays.get(t.trackId);
+      let durMs = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
+      if (!durMs && t.rootPath) {
+        const parsed = await parseAudioHeaderDuration(path.join(t.rootPath, t.relative));
+        if (parsed?.durationMs) durMs = parsed.durationMs;
+      }
+      return {
+        trackId: t.trackId,
+        relativePath: t.relative,
+        audioFormat: t.audioFormat,
+        currentTitle: ov?.title ?? t.rawTitle,
+        currentArtist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist,
+        currentAlbum: ov?.album ?? t.rawAlbum,
+        currentDurationMs: durMs,
+      };
+    }));
+
+    const canonicalizeArtist = this.buildCanonicalizer();
+    const items = alignFolderTracksToAlbum({
+      localTracks: enriched,
+      album: input.album,
+      canonicalizeArtist,
+    });
+
+    return {
+      rootId: input.rootId,
+      relativeDir: cleanDir,
+      albumName: input.album.albumName,
+      artistName: canonicalizeArtist(input.album.artistName) || '未知艺人',
+      ...(input.album.year !== undefined ? { year: input.album.year } : {}),
+      localTrackCount: items.length,
+      officialTrackCount: input.album.tracks.length,
+      matchedCount: items.filter(i => i.matched).length,
+      items,
+    };
+  }
+
+  async applyFolderAlign(input: {
+    rootId: string;
+    relativeDir: string;
+    album: LibraryGovernanceOnlineAlbumCandidate;
+  }): Promise<LibraryGovernanceBatchReceipt> {
+    const preview = await this.previewFolderAlign(input);
+    const patches = preview.items
+      .filter(i => i.matched && i.proposedTitle)
+      .map(i => ({
+        trackId: i.trackId,
+        title: i.proposedTitle!,
+        ...(i.proposedArtist ? { artist: i.proposedArtist, canonicalArtist: i.proposedArtist } : {}),
+        ...(i.proposedAlbum ? { album: i.proposedAlbum } : {}),
+        ...(i.proposedYear !== undefined ? { year: i.proposedYear } : {}),
+        confidence: 0.96,
+        ruleSource: 'online-album-align',
+      }));
+
+    const title = `在线曲目表对齐补全：${preview.albumName}`;
+    const receipt = this.store.applyOverlayBatch({
+      action: 'folder-album-align',
+      title,
+      patches,
+    });
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return {
+      batchId: receipt.batchId,
+      kind: 'infer-missing-metadata',
+      title,
+      affectedCount: receipt.affectedCount,
+      createdAt: receipt.createdAt,
+    };
   }
 }

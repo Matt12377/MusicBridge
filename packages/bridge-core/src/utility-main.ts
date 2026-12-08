@@ -551,6 +551,39 @@ async function dispatch(
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       return runtime.libraryGovernance.getCueSplitBatchStatus();
     }
+    case 'libraryGovernance.searchOnlineAlbums': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.searchOnlineAlbums'];
+      return { candidates: await runtime.libraryGovernance.searchOnlineAlbums({ query: p.query, artist: p.artist, album: p.album }) };
+    }
+    case 'libraryGovernance.buildVirtualCue': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.buildVirtualCue'];
+      return runtime.libraryGovernance.buildVirtualCue({ trackId: p.trackId, album: p.album });
+    }
+    case 'libraryGovernance.applyVirtualCueSplit': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.applyVirtualCueSplit'];
+      return runtime.libraryGovernance.applyVirtualCueSplit({
+        trackId: p.trackId,
+        album: p.album,
+        artist: p.artist,
+        year: p.year,
+        writeCueFile: p.writeCueFile,
+        markAsMaster: p.markAsMaster,
+        tracks: p.tracks,
+      });
+    }
+    case 'libraryGovernance.previewFolderAlign': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.previewFolderAlign'];
+      return runtime.libraryGovernance.previewFolderAlign({ rootId: p.rootId, relativeDir: p.relativeDir, album: p.album });
+    }
+    case 'libraryGovernance.applyFolderAlign': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.applyFolderAlign'];
+      return runtime.libraryGovernance.applyFolderAlign({ rootId: p.rootId, relativeDir: p.relativeDir, album: p.album });
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':

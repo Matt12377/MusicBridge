@@ -101,6 +101,11 @@ export interface LibraryGovernancePublicApi {
   startCueSplitBatch: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startCueSplitBatch']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startCueSplitBatch']>
   stopCueSplitBatch: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopCueSplitBatch']>
   getCueSplitBatchStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getCueSplitBatchStatus']>
+  searchOnlineAlbums: (request: LibraryGovernanceCommandPayloads['libraryGovernance.searchOnlineAlbums']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.searchOnlineAlbums']>
+  buildVirtualCue: (request: LibraryGovernanceCommandPayloads['libraryGovernance.buildVirtualCue']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.buildVirtualCue']>
+  applyVirtualCueSplit: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyVirtualCueSplit']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyVirtualCueSplit']>
+  previewFolderAlign: (request: LibraryGovernanceCommandPayloads['libraryGovernance.previewFolderAlign']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.previewFolderAlign']>
+  applyFolderAlign: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyFolderAlign']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyFolderAlign']>
 }
 
 export interface MousaDaily35PublicApi {

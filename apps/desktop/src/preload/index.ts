@@ -479,6 +479,11 @@ contextBridge.exposeInMainWorld(
       startCueSplitBatch: (request) => invokePerformance('libraryGovernance:start-cue-split-batch', request ?? {}),
       stopCueSplitBatch: () => invokePerformance('libraryGovernance:stop-cue-split-batch', {}),
       getCueSplitBatchStatus: () => invokePerformance('libraryGovernance:cue-split-batch-status', {}),
+      searchOnlineAlbums: (request) => invokePerformance('libraryGovernance:search-online-albums', request),
+      buildVirtualCue: (request) => invokePerformance('libraryGovernance:build-virtual-cue', request),
+      applyVirtualCueSplit: (request) => invokePerformance('libraryGovernance:apply-virtual-cue-split', request),
+      previewFolderAlign: (request) => invokePerformance('libraryGovernance:preview-folder-align', request),
+      applyFolderAlign: (request) => invokePerformance('libraryGovernance:apply-folder-align', request),
     },
   ),
 )

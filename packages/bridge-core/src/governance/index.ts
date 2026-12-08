@@ -23,3 +23,17 @@ export {
   type DurationCacheRecord,
   type TrackGovernanceOverlayRecord,
 } from './store.js';
+export {
+  generateStandardCueText,
+  parseTolerantCueFile,
+  parseTolerantCueText,
+  type TolerantCueResult,
+  type TolerantCueTrack,
+} from './tolerant-cue-parser.js';
+export {
+  alignFolderTracksToAlbum,
+  detectAudioSilenceValleys,
+  snapTracklistToSilenceValleys,
+  type SilenceScanResult,
+  type SilenceValley,
+} from './virtual-cue-matcher.js';
