@@ -86,32 +86,46 @@ test('模块化一级导航按 首页 + 5 大业务模块组织，设置固定�
   assert.ok(source.indexOf('<SidebarSettingsFooter') > source.indexOf('</nav>'))
 })
 
-test('悬停本地音乐模块丝滑弹出二级面板，覆盖曲库、今日私藏、红心歌单与 7 个纯本地分类频道', async t => {
+test('悬停本地音乐模块在侧栏内嵌展开二级菜单，覆盖曲库、今日私藏、红心歌单与 7 频道，移开侧栏自动缩回', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const selections: Array<Record<string, unknown>> = []
   const f = await mount(t, 'MusicSidebar', {
     expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
     onNavigate: (source: Record<string, unknown>) => selections.push(source),
   })
-  const localTrigger = f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === 'local')
-  assert.ok(localTrigger, '缺少本地音乐模块入口')
-  localTrigger.props.onPointerenter({ currentTarget: localTrigger, clientX: 80, clientY: 160 })
-  t.mock.timers.tick(60)
+  const aside = f.byClass('music-sidebar')[0]!
+  const localGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'local')!
+  const localSub = () => f.byClass('sidebar-inline-submenu').find(el => el.props['data-inline-module'] === 'local')!
+
+  assert.equal(localSub().props['aria-hidden'], true, '默认静止态二级菜单收起')
+  localGroup.props.onPointerenter({ clientX: 80, clientY: 160 })
+  t.mock.timers.tick(90)
   await f.tick()
 
-  assert.equal(f.byClass('sidebar-flyout').length, 1)
-  assert.equal(f.byClass('sidebar-flyout')[0]?.parent?.type, 'body', '二级悬浮面板必须 Teleport 至 body 脱离裁剪')
-  const channels = f.byClass('sidebar-flyout-channel')
+  assert.equal(localSub().props['aria-hidden'], false, '悬停后在侧栏内部展开')
+  assert.equal(f.byClass('sidebar-flyout').length, 0, '绝不使用右侧浮层遮挡主画布')
+  const channels = f.byClass('sidebar-inline-channel')
   assert.deepEqual(
-    channels.map(c => c.props['data-flyout-channel']),
+    channels.map(c => c.props['data-inline-channel']),
     ['hk-tw-pop', 'cantopop', 'mandopop', 'jp-kr', 'western', 'live-audiophile', 'golden-8090'],
   )
+
+  // 鼠标移出侧栏后自动缩回
+  aside.props.onPointerleave()
+  t.mock.timers.tick(220)
+  await f.tick()
+  assert.equal(localSub().props['aria-hidden'], true, '移开侧栏后自动缩回')
+
+  // 再次悬停并点击频道
+  localGroup.props.onPointerenter({ clientX: 80, clientY: 160 })
+  t.mock.timers.tick(90)
+  await f.tick()
   await f.click(channels[0])
   assert.deepEqual(selections, [{ type: 'mousa-local-channel', channelId: 'hk-tw-pop' }])
-  assert.equal(f.byClass('sidebar-flyout').length, 0, '点击二级菜单项后自动收起悬浮面板')
+  assert.equal(localSub().props['aria-hidden'], true, '点击二级菜单项后平滑缩回')
 })
 
-test('悬停实物收藏与网易云模块弹出对应二级面板，支持子项导航且不重复触发父导航', async t => {
+test('悬停实物收藏与网易云模块在侧栏内嵌展开，支持子项导航且不重复触发父导航', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const selections: string[] = [], views: string[] = []
   const f = await mount(t, 'MusicSidebar', {
@@ -119,9 +133,9 @@ test('悬停实物收藏与网易云模块弹出对应二级面板，支持子�
     onNavigate: (source: { type: string }) => selections.push(source.type),
     'onNavigate-collection': (view: string) => views.push(view),
   })
-  const colTrigger = f.byClass('sidebar-collection-toggle')[0]!
-  colTrigger.props.onPointerenter({ currentTarget: colTrigger, clientX: 80, clientY: 280 })
-  t.mock.timers.tick(60)
+  const colGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'collection')!
+  colGroup.props.onPointerenter({ clientX: 80, clientY: 280 })
+  t.mock.timers.tick(95)
   await f.tick()
 
   const children = f.byClass('sidebar-collection-child')
@@ -132,29 +146,40 @@ test('悬停实物收藏与网易云模块弹出对应二级面板，支持子�
   assert.deepEqual(selections, [])
 
   // 悬停网易云音乐并点击歌单
-  const neteaseTrigger = f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === 'netease')!
-  neteaseTrigger.props.onPointerenter({ currentTarget: neteaseTrigger, clientX: 80, clientY: 240 })
-  t.mock.timers.tick(60)
+  const neteaseGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'netease')!
+  neteaseGroup.props.onPointerenter({ clientX: 80, clientY: 240 })
+  t.mock.timers.tick(110)
   await f.tick()
   await f.click(f.byClass('test-playlist')[0])
   assert.deepEqual(selections, ['playlist'])
 })
 
-test('设置页保留收藏来源时，单次点击实物收藏父按钮可立即返回收藏页且 Escape 关闭悬停面板', async t => {
+test('收窄仅图标模式悬停时临时展开并显示内嵌二级菜单，移出自动缩回窄栏；设置页单点收藏直达', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const selections: string[] = []
   const f = await mount(t, 'MusicSidebar', {
-    expanded: true, activeSource: { type: 'collection' }, collectionView: 'music', searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: true,
+    expanded: false, activeSource: { type: 'collection' }, collectionView: 'music', searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: true,
     onNavigate: (source: { type: string }) => selections.push(source.type),
   })
+  const aside = () => f.byClass('music-sidebar')[0]!
+  const colGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'collection')!
   const colTrigger = f.byClass('sidebar-collection-toggle')[0]!
-  colTrigger.props.onPointerenter({ currentTarget: colTrigger, clientX: 80, clientY: 280 })
-  t.mock.timers.tick(60)
+
+  assert.ok(String(aside().props.class).includes('is-collapsed'))
+  aside().props.onPointerenter()
+  colGroup.props.onPointerenter({ clientX: 30, clientY: 280 })
+  t.mock.timers.tick(95)
   await f.tick()
-  assert.equal(f.byClass('sidebar-flyout').length, 1)
-  f.globalKeydown({ key: 'Escape', preventDefault() {} })
+
+  assert.ok(String(aside().props.class).includes('is-hover-peek'), '收窄模式悬停时应临时展开')
+  assert.equal(colTrigger.props['aria-expanded'], true)
+
+  aside().props.onPointerleave()
+  t.mock.timers.tick(220)
   await f.tick()
-  assert.equal(f.byClass('sidebar-flyout').length, 0)
+  assert.ok(String(aside().props.class).includes('is-collapsed'), '移开后自动缩回仅图标窄栏')
+  assert.equal(colTrigger.props['aria-expanded'], false)
+
   await f.click(colTrigger)
   assert.deepEqual(selections, ['collection'])
 })
