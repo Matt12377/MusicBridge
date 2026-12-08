@@ -41,6 +41,7 @@ const emit = defineEmits<{
   'scan-observed': []
   'organize-library': []
   'open-governance': []
+  'open-audio-dsp': []
   'close-studio': []
   'begin-login': []
   'cancel-login': []
@@ -58,6 +59,7 @@ const emit = defineEmits<{
 }>()
 
 const servicesReady = computed(() => (props.servicesState ?? 'ready') === 'ready')
+const audioEngineAvailable = computed(() => typeof window !== 'undefined' && Boolean(window.musicBridgeAudio))
 const servicesMessage = computed(() => props.servicesState === 'unavailable'
   ? '音乐服务暂不可用，已显示信息可能是上次状态。外观和应用信息仍可使用，也可以打开诊断。'
   : '音乐服务正在准备，此页会在就绪后自动更新。你可以先调整外观、查看应用信息或打开诊断。')
@@ -258,15 +260,26 @@ onMounted(() => {
             <div class="settings-row"><div class="settings-row-copy"><label class="settings-row-title" for="quality-select">音质偏好</label><p>在下一次开始播放时应用</p></div><select id="quality-select" :value="props.selectedQuality" @change="emit('update:selectedQuality', ($event.target as HTMLSelectElement).value as PlaybackQualityPreference)"><option value="auto">自动 · 最高可用音质</option><option value="standard">标准</option><option value="exhigh">超高</option><option value="lossless">无损</option><option value="hires">Hi-Res</option></select></div>
             <p class="settings-footnote">当前歌曲不会重新开始，实际音质可在播放栏查看。</p>
           </article>
-          <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="歌词连接操作"><RoonDisplaySettings /></fieldset>
+          <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="音频引擎与歌词连接操作">
+            <article v-if="audioEngineAvailable" class="settings-card settings-glass-panel">
+              <div class="settings-row">
+                <div class="settings-row-copy">
+                  <h4>64-bit 原生音频引擎与调音台</h4>
+                  <p>10 段参数均衡 (PEQ)、Fletcher-Munson 等响度、EBU R128 统一响度、REW 房间卷积、CoreAudio 独占直出与 UPnP 网播（Aurender N200）。</p>
+                </div>
+                <button type="button" class="primary-button" data-settings-action="open-audio-dsp" @click="emit('open-audio-dsp')">打开调音台</button>
+              </div>
+            </article>
+            <RoonDisplaySettings />
+          </fieldset>
         </div>
 
         <div v-else-if="activeCategory === 'roon'" id="settings-pane-roon" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-roon">
           <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="设备与手机连接操作">
           <article class="settings-card settings-glass-panel">
-            <div class="panel-heading"><div><h4>Roon 播放设备</h4><p>选择音乐要播放到哪里</p></div><span class="settings-status-pill" :class="'is-' + props.roonStatus">{{ roonStatusLabel(props.roonStatus) }}</span></div>
-            <div class="settings-row"><div class="settings-row-copy"><label class="settings-row-title" for="zone-select">当前设备</label><p>{{ props.selectedZone?.displayName ?? zoneLifecycleLabel(props.zoneStatus) }}</p></div><select id="zone-select" :value="props.selectedZone?.zoneId ?? ''" :disabled="props.zoneStatus === 'core-disconnected' || props.zoneStatus === 'loading' || props.zoneStatus === 'empty'" @change="emit('select-zone', ($event.target as HTMLSelectElement).value)"><option value="" disabled>{{ zoneLifecycleLabel(props.zoneStatus) }}</option><option v-for="zone in props.zones" :key="zone.zoneId" :value="zone.zoneId">{{ zone.displayName }}</option></select></div>
-            <div class="settings-card-footer"><span class="settings-footnote">设备由 Roon Core 提供</span><button type="button" class="text-button" :disabled="props.zoneStatus === 'core-disconnected' || props.zoneStatus === 'loading'" @click="emit('refresh-zones')">刷新设备</button></div>
+            <div class="panel-heading"><div><h4>播放设备与输出路由</h4><p>选择本机 CoreAudio DAC、局域网 UPnP 网播或 Roon Zone</p></div><span class="settings-status-pill" :class="'is-' + props.roonStatus">{{ roonStatusLabel(props.roonStatus) }}</span></div>
+            <div class="settings-row"><div class="settings-row-copy"><label class="settings-row-title" for="zone-select">当前设备</label><p>{{ props.selectedZone?.displayName ?? zoneLifecycleLabel(props.zoneStatus) }}</p></div><select id="zone-select" :value="props.selectedZone?.zoneId ?? ''" :disabled="(props.zoneStatus === 'core-disconnected' || props.zoneStatus === 'loading' || props.zoneStatus === 'empty') && props.zones.length === 0" @change="emit('select-zone', ($event.target as HTMLSelectElement).value)"><option value="" disabled>{{ zoneLifecycleLabel(props.zoneStatus) }}</option><option v-for="zone in props.zones" :key="zone.zoneId" :value="zone.zoneId">{{ zone.displayName }}</option></select></div>
+            <div class="settings-card-footer"><span class="settings-footnote">本机 DAC 与 UPnP 设备无需 Roon Core 即可直出</span><button type="button" class="text-button" :disabled="props.zoneStatus === 'loading'" @click="emit('refresh-zones')">刷新设备</button></div>
           </article>
           <MobileConnectionSettings />
           </fieldset>

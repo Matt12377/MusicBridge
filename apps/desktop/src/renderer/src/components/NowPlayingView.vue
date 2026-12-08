@@ -11,6 +11,7 @@ import { createPlaybackClock } from './player/playbackClock.js'
 import { audioQualityDetails, playbackSourceLabel } from './player/details.js'
 import { roonQueueContextStatus } from '../roon-queue-context-status.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
+import { useAudioEngine } from '../composables/useAudioEngine.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -38,11 +39,13 @@ const emit = defineEmits<{
   'cycle-repeat': []
   'toggle-like': []
   seek: [positionMs: number, settle: (positionMs?: number) => void]
+  'open-audio-dsp': []
   'select-lyrics-match': [matchSessionId: string, candidateId: string]
   'revoke-lyrics-match': []
 }>()
 
 const appearance = inject(appearanceKey, undefined)
+const audioEngine = useAudioEngine()
 const isSunoStyle = computed(() => appearance?.style.value === 'suno')
 const isStyledMode = computed(() => appearance?.style.value === 'suno' || appearance?.style.value === 'apple')
 const isPlaying = computed(() => props.playbackState?.state === 'playing')
@@ -251,6 +254,13 @@ const actualQualityDetail = computed(() => {
               :aria-label="props.playbackSource === 'local_file' ? evidenceDetails.file : `来源返回音质 ${props.qualityLabel(props.playbackState?.actualQuality)}`"
               @click="qualityDetailsOpen = !qualityDetailsOpen"
             ><span>{{ props.playbackSource === 'local_file' ? '文件' : '来源' }}</span>{{ qualityDetailsOpen ? actualQualityDetail : props.playbackSource === 'local_file' ? (props.playbackState?.local?.file_parameters?.container ?? '参数未知') : props.qualityLabel(props.playbackState?.actualQuality) }}<SidebarIcon name="chevron-down" :size="12" /></button>
+            <button
+              v-if="audioEngine.available.value"
+              type="button"
+              class="now-playing-quality-button"
+              aria-label="打开 64-bit 音频调音台"
+              @click="emit('open-audio-dsp')"
+            ><span>64-bit</span>{{ audioEngine.recordingPureDirectLocked.value ? '录音直通' : audioEngine.config.value.output.pureDirect ? 'Pure Direct' : audioEngine.isDspEngaged.value ? 'DSP 调音' : '调音台' }}</button>
           </div>
           <div v-if="qualityDetailsOpen || props.playbackSource === 'local_file'" class="artist-line now-playing-quality-details" aria-label="音质证据详情"><p>{{ evidenceDetails.file }}</p><p>{{ evidenceDetails.provider }}</p><p>{{ evidenceDetails.output }}</p><p>{{ evidenceDetails.evidence }}</p></div>
           <div class="transport-controls" aria-label="歌曲切换控制">

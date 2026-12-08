@@ -8,10 +8,12 @@ import { LOCAL_SCAN_COMMANDS } from './local-scan.js';
 import { LOCAL_CATALOG_COMMANDS, LOCAL_LIBRARY_READ_COMMANDS } from './local-catalog.js';
 import { MOUSA_DAILY35_COMMANDS } from './mousa-daily35.js';
 import { LIBRARY_GOVERNANCE_COMMANDS } from './library-governance.js';
+import { AUDIO_ENGINE_COMMANDS } from './audio-engine.js';
 // IPC 名称白名单独立于业务结果与诊断合同，避免互相依赖。
 export const IPC_COMMANDS = [
   ...MOUSA_DAILY35_COMMANDS,
   ...LIBRARY_GOVERNANCE_COMMANDS,
+  ...AUDIO_ENGINE_COMMANDS,
   ...LOCAL_ARTIST_COMMANDS,
   ...LOCAL_SOURCE_WRITES_COMMANDS,
   ...LOCAL_RELOCATION_PLAN_COMMANDS,
@@ -326,6 +328,7 @@ export const IPC_EVENTS = [
   'queue.changed',
   'lyrics.changed',
   'lyrics.match.changed',
+  'audioEngine.changed',
 ] as const;
 
 export type IpcEvent = (typeof IPC_EVENTS)[number];

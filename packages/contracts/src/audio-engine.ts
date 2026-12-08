@@ -1,0 +1,849 @@
+export const AUDIO_PEQ_FILTER_TYPES = [
+  'peaking',
+  'low_shelf',
+  'high_shelf',
+  'low_pass',
+  'high_pass',
+] as const;
+
+export type AudioPeqFilterType = (typeof AUDIO_PEQ_FILTER_TYPES)[number];
+
+export interface AudioPeqBand {
+  id: string;
+  enabled: boolean;
+  type: AudioPeqFilterType;
+  frequencyHz: number;
+  gainDb: number;
+  q: number;
+}
+
+export interface AudioPeqConfig {
+  enabled: boolean;
+  bands: readonly AudioPeqBand[];
+}
+
+export const AUDIO_LOUDNESS_MODES = ['scene_tier', 'volume_dynamic'] as const;
+export type AudioLoudnessMode = (typeof AUDIO_LOUDNESS_MODES)[number];
+
+export const AUDIO_LOUDNESS_TIERS = ['off', 'gentle', 'night'] as const;
+export type AudioLoudnessTier = (typeof AUDIO_LOUDNESS_TIERS)[number];
+
+export interface AudioLoudnessCurve {
+  bassFreqHz: number;
+  bassGainDb: number;
+  trebleFreqHz: number;
+  trebleGainDb: number;
+}
+
+export interface AudioLoudnessConfig {
+  enabled: boolean;
+  mode: AudioLoudnessMode;
+  /** 面向拧前级旋钮（如 ARC LS28）的场景分档模式。 */
+  tier: AudioLoudnessTier;
+  gentleCurve: AudioLoudnessCurve;
+  nightCurve: AudioLoudnessCurve;
+  /** 面向软件音量控制时的动态等响度参数。 */
+  referenceVolumeDb: number;
+  maxAttenuationDb: number;
+}
+
+export const AUDIO_HEADROOM_MODES = ['auto', 'manual'] as const;
+export type AudioHeadroomMode = (typeof AUDIO_HEADROOM_MODES)[number];
+
+export const AUDIO_DITHER_MODES = ['tpdf', 'rpdf', 'none'] as const;
+export type AudioDitherMode = (typeof AUDIO_DITHER_MODES)[number];
+
+export interface AudioHeadroomConfig {
+  mode: AudioHeadroomMode;
+  manualDb: number;
+  dither: AudioDitherMode;
+}
+
+export const AUDIO_VOLUME_LEVELING_MODES = ['auto', 'album', 'track'] as const;
+export type AudioVolumeLevelingMode = (typeof AUDIO_VOLUME_LEVELING_MODES)[number];
+
+export interface AudioVolumeLevelingConfig {
+  enabled: boolean;
+  mode: AudioVolumeLevelingMode;
+  targetLufs: number;
+  preventClipping: boolean;
+  /** 在线流媒体或尚未完成分析曲目的保守衰减保护，防止突然炸响。 */
+  neteaseFallbackGainDb: number;
+}
+
+export interface AudioConvolutionConfig {
+  enabled: boolean;
+  irFileId: string | null;
+  irDisplayName: string | null;
+  irSampleRateHz: number | null;
+  irChannels: number | null;
+  irFrames: number | null;
+  preGainDb: number;
+}
+
+export interface AudioOutputConfig {
+  /** 开启后 100% 旁路全部 DSP、PEQ、Loudness、卷积与统一响度，原生比特直通。 */
+  pureDirect: boolean;
+  /** CoreAudio Hog Mode 独占输出。 */
+  exclusiveMode: boolean;
+  /** CoreAudio Physical Integer Mode 整数直通协商。 */
+  integerMode: boolean;
+  /** macOS DSD over PCM (DoP) 封装透传。 */
+  dopEnabled: boolean;
+  /** 切换硬件采样率时的静音保护延迟（ms），防止 DAC 继电器爆音。 */
+  resyncDelayMs: number;
+  /** 最大输出采样率封顶；0 表示跟随设备原生上限，192000 可兼容 RME 硬件 Loudness。 */
+  maxSampleRateHz: 0 | 192000 | 384000 | 768000;
+  /** 软件数字音量（dB）；使用 ARC LS28 等硬件前级时默认 0 dB 满幅固定输出。 */
+  softwareVolumeDb: number;
+}
+
+export interface AudioDspConfig {
+  peq: AudioPeqConfig;
+  loudness: AudioLoudnessConfig;
+  headroom: AudioHeadroomConfig;
+  volumeLeveling: AudioVolumeLevelingConfig;
+  convolution: AudioConvolutionConfig;
+  output: AudioOutputConfig;
+}
+
+export interface AudioDspPreset {
+  id: string;
+  name: string;
+  description: string;
+  builtIn: boolean;
+  config: AudioDspConfig;
+  updatedAt: string;
+}
+
+export interface AudioCoreAudioDevice {
+  uid: string;
+  zoneId: string;
+  name: string;
+  manufacturer: string;
+  transportType: 'usb' | 'builtin' | 'thunderbolt' | 'hdmi' | 'virtual' | 'bluetooth' | 'other';
+  channels: number;
+  sampleRates: readonly number[];
+  activeSampleRate: number;
+  supportsIntegerMode: boolean;
+  supportsHogMode: boolean;
+  isDefault: boolean;
+}
+
+export interface AudioUpnpDevice {
+  udn: string;
+  zoneId: string;
+  friendlyName: string;
+  manufacturer: string;
+  modelName: string;
+  host: string;
+  port: number;
+  manual: boolean;
+  online: boolean;
+  supportsGapless: boolean;
+  supportsDsd: boolean;
+}
+
+export interface AudioSignalPathStage {
+  id: string;
+  label: string;
+  detail: string;
+  kind: 'source' | 'decode' | 'dsp' | 'transport' | 'output';
+  quality: 'lossless' | 'enhanced' | 'warning';
+}
+
+export interface AudioEngineTelemetry {
+  backend: 'idle' | 'roon' | 'coreaudio' | 'upnp';
+  zoneId: string | null;
+  deviceName: string | null;
+  state: 'idle' | 'preparing' | 'playing' | 'paused' | 'error';
+  inputFormat: string | null;
+  outputFormat: string | null;
+  inputSampleRateHz: number | null;
+  outputSampleRateHz: number | null;
+  bitPerfect: boolean;
+  exclusiveActive: boolean;
+  integerModeActive: boolean;
+  dopActive: boolean;
+  appliedLevelingDb: number;
+  appliedHeadroomDb: number;
+  peakDbLeft: number;
+  peakDbRight: number;
+  clippedSamples: number;
+  stages: readonly AudioSignalPathStage[];
+}
+
+export interface AudioLoudnessStatus {
+  totalTracks: number;
+  analyzedTracks: number;
+  pendingTracks: number;
+  albumCount: number;
+  scanning: boolean;
+  currentTrackTitle: string | null;
+}
+
+export interface AudioEngineSnapshot {
+  engineAvailable: boolean;
+  engineVersion: string | null;
+  activePresetId: string | null;
+  recordingPureDirectLocked?: boolean;
+  config: AudioDspConfig;
+  presets: readonly AudioDspPreset[];
+  devicePresetBindings: Readonly<Record<string, string>>;
+  coreAudioDevices: readonly AudioCoreAudioDevice[];
+  upnpDevices: readonly AudioUpnpDevice[];
+  telemetry: AudioEngineTelemetry;
+  loudnessStatus: AudioLoudnessStatus;
+}
+
+export interface AudioUpnpAddManualRequest {
+  host: string;
+  port?: number;
+  descriptionPath?: string;
+  displayName?: string;
+}
+
+export interface AudioSavePresetRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  config: AudioDspConfig;
+}
+
+export interface AudioBindDevicePresetRequest {
+  zoneId: string;
+  presetId: string | null;
+}
+
+export interface AudioConvolutionImportResult {
+  imported: boolean;
+  cancelled?: boolean;
+  config?: AudioConvolutionConfig;
+  error?: string;
+}
+
+export const AUDIO_ENGINE_INTERNAL_COMMANDS = [
+  'audioEngine.setConvolutionIr',
+] as const;
+
+export type AudioEngineInternalCommand = (typeof AUDIO_ENGINE_INTERNAL_COMMANDS)[number];
+
+export const AUDIO_ENGINE_COMMANDS = [
+  'audioEngine.getSnapshot',
+  'audioEngine.updateConfig',
+  'audioEngine.savePreset',
+  'audioEngine.deletePreset',
+  'audioEngine.applyPreset',
+  'audioEngine.bindDevicePreset',
+  'audioEngine.refreshDevices',
+  'audioEngine.discoverUpnp',
+  'audioEngine.addManualUpnp',
+  'audioEngine.removeManualUpnp',
+  'audioEngine.startLoudnessScan',
+  'audioEngine.stopLoudnessScan',
+  'audioEngine.resetClipCounter',
+  'audioEngine.clearConvolutionIr',
+  ...AUDIO_ENGINE_INTERNAL_COMMANDS,
+] as const;
+
+export type AudioEngineCommand = (typeof AUDIO_ENGINE_COMMANDS)[number];
+
+export interface AudioEngineCommandPayloads {
+  'audioEngine.getSnapshot': Record<string, never>;
+  'audioEngine.updateConfig': { config: AudioDspConfig };
+  'audioEngine.savePreset': AudioSavePresetRequest;
+  'audioEngine.deletePreset': { presetId: string };
+  'audioEngine.applyPreset': { presetId: string };
+  'audioEngine.bindDevicePreset': AudioBindDevicePresetRequest;
+  'audioEngine.refreshDevices': Record<string, never>;
+  'audioEngine.discoverUpnp': Record<string, never>;
+  'audioEngine.addManualUpnp': AudioUpnpAddManualRequest;
+  'audioEngine.removeManualUpnp': { udn: string };
+  'audioEngine.startLoudnessScan': Record<string, never>;
+  'audioEngine.stopLoudnessScan': Record<string, never>;
+  'audioEngine.resetClipCounter': Record<string, never>;
+  'audioEngine.clearConvolutionIr': Record<string, never>;
+  'audioEngine.setConvolutionIr': {
+    irFileId: string;
+    irDisplayName: string;
+    irSampleRateHz: number;
+    irChannels: number;
+    irFrames: number;
+  };
+}
+
+export interface AudioEngineCommandResults {
+  'audioEngine.getSnapshot': AudioEngineSnapshot;
+  'audioEngine.updateConfig': AudioEngineSnapshot;
+  'audioEngine.savePreset': AudioEngineSnapshot;
+  'audioEngine.deletePreset': AudioEngineSnapshot;
+  'audioEngine.applyPreset': AudioEngineSnapshot;
+  'audioEngine.bindDevicePreset': AudioEngineSnapshot;
+  'audioEngine.refreshDevices': AudioEngineSnapshot;
+  'audioEngine.discoverUpnp': AudioEngineSnapshot;
+  'audioEngine.addManualUpnp': AudioEngineSnapshot;
+  'audioEngine.removeManualUpnp': AudioEngineSnapshot;
+  'audioEngine.startLoudnessScan': AudioLoudnessStatus;
+  'audioEngine.stopLoudnessScan': AudioLoudnessStatus;
+  'audioEngine.resetClipCounter': AudioEngineTelemetry;
+  'audioEngine.clearConvolutionIr': AudioEngineSnapshot;
+  'audioEngine.setConvolutionIr': AudioEngineSnapshot;
+}
+
+export interface AudioEnginePublicApi {
+  getAudioEngineSnapshot: () => Promise<AudioEngineSnapshot>;
+  updateAudioDspConfig: (config: AudioDspConfig) => Promise<AudioEngineSnapshot>;
+  saveAudioDspPreset: (request: AudioSavePresetRequest) => Promise<AudioEngineSnapshot>;
+  deleteAudioDspPreset: (presetId: string) => Promise<AudioEngineSnapshot>;
+  applyAudioDspPreset: (presetId: string) => Promise<AudioEngineSnapshot>;
+  bindAudioDevicePreset: (request: AudioBindDevicePresetRequest) => Promise<AudioEngineSnapshot>;
+  refreshAudioDevices: () => Promise<AudioEngineSnapshot>;
+  discoverUpnpRenderers: () => Promise<AudioEngineSnapshot>;
+  addManualUpnpRenderer: (request: AudioUpnpAddManualRequest) => Promise<AudioEngineSnapshot>;
+  removeManualUpnpRenderer: (udn: string) => Promise<AudioEngineSnapshot>;
+  startLoudnessScan: () => Promise<AudioLoudnessStatus>;
+  stopLoudnessScan: () => Promise<AudioLoudnessStatus>;
+  resetAudioClipCounter: () => Promise<AudioEngineTelemetry>;
+  pickConvolutionIrFile: () => Promise<AudioConvolutionImportResult>;
+  clearConvolutionIrFile: () => Promise<AudioEngineSnapshot>;
+}
+
+export const DEFAULT_PEQ_FREQUENCIES = [
+  32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+] as const;
+
+export function createDefaultPeqBands(): AudioPeqBand[] {
+  return DEFAULT_PEQ_FREQUENCIES.map((freq, index) => ({
+    id: `band-${index + 1}`,
+    enabled: true,
+    type: index === 0 ? 'low_shelf' : index === DEFAULT_PEQ_FREQUENCIES.length - 1 ? 'high_shelf' : 'peaking',
+    frequencyHz: freq,
+    gainDb: 0,
+    q: index === 0 || index === DEFAULT_PEQ_FREQUENCIES.length - 1 ? 0.71 : 1.0,
+  }));
+}
+
+export function createDefaultAudioDspConfig(): AudioDspConfig {
+  return {
+    peq: {
+      enabled: false,
+      bands: createDefaultPeqBands(),
+    },
+    loudness: {
+      enabled: false,
+      mode: 'scene_tier',
+      tier: 'off',
+      gentleCurve: {
+        bassFreqHz: 85,
+        bassGainDb: 3.0,
+        trebleFreqHz: 9500,
+        trebleGainDb: 1.5,
+      },
+      nightCurve: {
+        bassFreqHz: 95,
+        bassGainDb: 6.0,
+        trebleFreqHz: 9000,
+        trebleGainDb: 3.0,
+      },
+      referenceVolumeDb: 0,
+      maxAttenuationDb: -40,
+    },
+    headroom: {
+      mode: 'auto',
+      manualDb: -3.0,
+      dither: 'tpdf',
+    },
+    volumeLeveling: {
+      enabled: false,
+      mode: 'auto',
+      targetLufs: -18,
+      preventClipping: true,
+      neteaseFallbackGainDb: -6,
+    },
+    convolution: {
+      enabled: false,
+      irFileId: null,
+      irDisplayName: null,
+      irSampleRateHz: null,
+      irChannels: null,
+      irFrames: null,
+      preGainDb: 0,
+    },
+    output: {
+      pureDirect: false,
+      exclusiveMode: true,
+      integerMode: true,
+      dopEnabled: true,
+      resyncDelayMs: 150,
+      maxSampleRateHz: 0,
+      softwareVolumeDb: 0,
+    },
+  };
+}
+
+export function createBuiltInAudioPresets(): AudioDspPreset[] {
+  const now = '2026-12-08T00:00:00.000Z';
+  const pureDirect = createDefaultAudioDspConfig();
+  pureDirect.output.pureDirect = true;
+
+  const warmBass = createDefaultAudioDspConfig();
+  warmBass.peq.enabled = true;
+  warmBass.peq.bands = createDefaultPeqBands().map((band) => {
+    if (band.frequencyHz === 32) return { ...band, frequencyHz: 45, gainDb: 2.2, q: 0.71 };
+    if (band.frequencyHz === 63) return { ...band, frequencyHz: 75, gainDb: 2.8, q: 0.85 };
+    if (band.frequencyHz === 125) return { ...band, gainDb: 1.2, q: 0.9 };
+    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 11000, gainDb: 1.0, q: 0.71 };
+    return band;
+  });
+  warmBass.loudness.enabled = true;
+  warmBass.loudness.mode = 'scene_tier';
+  warmBass.loudness.tier = 'gentle';
+  warmBass.volumeLeveling.enabled = true;
+  warmBass.volumeLeveling.mode = 'auto';
+  warmBass.volumeLeveling.targetLufs = -18;
+
+  const lateNight = createDefaultAudioDspConfig();
+  lateNight.peq.enabled = true;
+  lateNight.peq.bands = createDefaultPeqBands().map((band) => {
+    if (band.frequencyHz === 63) return { ...band, frequencyHz: 70, gainDb: 2.0, q: 0.8 };
+    if (band.frequencyHz === 8000) return { ...band, gainDb: 0.8, q: 0.9 };
+    return band;
+  });
+  lateNight.loudness.enabled = true;
+  lateNight.loudness.mode = 'scene_tier';
+  lateNight.loudness.tier = 'night';
+  lateNight.volumeLeveling.enabled = true;
+  lateNight.volumeLeveling.mode = 'auto';
+  lateNight.volumeLeveling.targetLufs = -20;
+
+  const vocalAir = createDefaultAudioDspConfig();
+  vocalAir.peq.enabled = true;
+  vocalAir.peq.bands = createDefaultPeqBands().map((band) => {
+    if (band.frequencyHz === 63) return { ...band, gainDb: 1.5, q: 0.8 };
+    if (band.frequencyHz === 2000) return { ...band, frequencyHz: 2400, gainDb: 1.2, q: 1.2 };
+    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 12000, gainDb: 1.8, q: 0.71 };
+    return band;
+  });
+  vocalAir.volumeLeveling.enabled = true;
+  vocalAir.volumeLeveling.targetLufs = -18;
+
+  return [
+    {
+      id: 'builtin-pure-direct',
+      name: 'Pure Direct 零染色直通',
+      description: '100% 旁路全部 DSP 与响度计算，独占位精确直出（适合磁带录带与纯原生对比）',
+      builtIn: true,
+      config: pureDirect,
+      updatedAt: now,
+    },
+    {
+      id: 'builtin-livingroom-warm',
+      name: '客厅温润低频包围感',
+      description: '温和托起 45–125 Hz 低频包围感 + 轻声 Loudness + EBU R128 (-18 LUFS) 统一响度',
+      builtIn: true,
+      config: warmBass,
+      updatedAt: now,
+    },
+    {
+      id: 'builtin-late-night',
+      name: '深夜小音量饱满',
+      description: '专为小音量拧前级设计：夜间强补 Loudness + -20 LUFS 平稳响度，防炸响',
+      builtIn: true,
+      config: lateNight,
+      updatedAt: now,
+    },
+    {
+      id: 'builtin-vocal-air',
+      name: '人声质感与高频空气感',
+      description: '轻微修饰中频润泽度与 12 kHz 泛音延伸，兼顾清晰线条与自然低频垫底',
+      builtIn: true,
+      config: vocalAir,
+      updatedAt: now,
+    },
+  ];
+}
+
+export function createEmptyAudioEngineTelemetry(): AudioEngineTelemetry {
+  return {
+    backend: 'idle',
+    zoneId: null,
+    deviceName: null,
+    state: 'idle',
+    inputFormat: null,
+    outputFormat: null,
+    inputSampleRateHz: null,
+    outputSampleRateHz: null,
+    bitPerfect: false,
+    exclusiveActive: false,
+    integerModeActive: false,
+    dopActive: false,
+    appliedLevelingDb: 0,
+    appliedHeadroomDb: 0,
+    peakDbLeft: -120,
+    peakDbRight: -120,
+    clippedSamples: 0,
+    stages: [],
+  };
+}
+
+export function createEmptyLoudnessStatus(): AudioLoudnessStatus {
+  return {
+    totalTracks: 0,
+    analyzedTracks: 0,
+    pendingTracks: 0,
+    albumCount: 0,
+    scanning: false,
+    currentTrackTitle: null,
+  };
+}
+
+// --- Runtime validators ---
+
+function rec(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
+
+function intIn(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function strIn(value: unknown, min: number, max: number): value is string {
+  return typeof value === 'string' && value.length >= min && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function nullableStr(value: unknown, max: number): value is string | null {
+  return value === null || strIn(value, 1, max);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) return false;
+  }
+  return true;
+}
+
+/** 严格仅放行 RFC1918 私有局域网 IPv4（禁止回环 127.0.0.0/8 与链路本地 169.254.0.0/16）。 */
+export function isStrictPrivateLanIpv4(host: string): boolean {
+  const trimmed = host.trim();
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(trimmed);
+  if (!match) return false;
+  const parts = match.slice(1).map((v) => Number(v));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const a = parts[0]!;
+  const b = parts[1]!;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function isAudioSignalPathStage(value: unknown): value is AudioSignalPathStage {
+  return (
+    rec(value) &&
+    hasOnlyKeys(value, ['id', 'label', 'detail', 'kind', 'quality']) &&
+    strIn(value.id, 1, 64) &&
+    strIn(value.label, 1, 128) &&
+    strIn(value.detail, 0, 256) &&
+    ['source', 'decode', 'dsp', 'transport', 'output'].includes(value.kind as string) &&
+    ['lossless', 'enhanced', 'warning'].includes(value.quality as string)
+  );
+}
+
+function isAudioDspPreset(value: unknown): value is AudioDspPreset {
+  return (
+    rec(value) &&
+    hasOnlyKeys(value, ['id', 'name', 'description', 'builtIn', 'config', 'updatedAt']) &&
+    strIn(value.id, 1, 128) &&
+    strIn(value.name, 1, 80) &&
+    typeof value.description === 'string' &&
+    value.description.length <= 240 &&
+    !/[\u0000-\u001f\u007f]/u.test(value.description) &&
+    typeof value.builtIn === 'boolean' &&
+    isAudioDspConfig(value.config) &&
+    strIn(value.updatedAt, 1, 64)
+  );
+}
+
+function isAudioCoreAudioDevice(value: unknown): value is AudioCoreAudioDevice {
+  return (
+    rec(value) &&
+    hasOnlyKeys(value, ['uid', 'zoneId', 'name', 'manufacturer', 'transportType', 'channels', 'sampleRates', 'activeSampleRate', 'supportsIntegerMode', 'supportsHogMode', 'isDefault']) &&
+    strIn(value.uid, 1, 256) &&
+    strIn(value.zoneId, 1, 256) &&
+    strIn(value.name, 1, 256) &&
+    typeof value.manufacturer === 'string' &&
+    value.manufacturer.length <= 256 &&
+    ['usb', 'builtin', 'thunderbolt', 'hdmi', 'virtual', 'bluetooth', 'other'].includes(value.transportType as string) &&
+    intIn(value.channels, 1, 128) &&
+    Array.isArray(value.sampleRates) &&
+    value.sampleRates.length <= 64 &&
+    value.sampleRates.every((r) => intIn(r, 8000, 1_536_000)) &&
+    intIn(value.activeSampleRate, 0, 1_536_000) &&
+    typeof value.supportsIntegerMode === 'boolean' &&
+    typeof value.supportsHogMode === 'boolean' &&
+    typeof value.isDefault === 'boolean'
+  );
+}
+
+function isAudioUpnpDevice(value: unknown): value is AudioUpnpDevice {
+  return (
+    rec(value) &&
+    hasOnlyKeys(value, ['udn', 'zoneId', 'friendlyName', 'manufacturer', 'modelName', 'host', 'port', 'manual', 'online', 'supportsGapless', 'supportsDsd']) &&
+    strIn(value.udn, 1, 256) &&
+    strIn(value.zoneId, 1, 256) &&
+    strIn(value.friendlyName, 1, 256) &&
+    typeof value.manufacturer === 'string' &&
+    value.manufacturer.length <= 256 &&
+    typeof value.modelName === 'string' &&
+    value.modelName.length <= 256 &&
+    strIn(value.host, 1, 128) &&
+    intIn(value.port, 1, 65535) &&
+    typeof value.manual === 'boolean' &&
+    typeof value.online === 'boolean' &&
+    typeof value.supportsGapless === 'boolean' &&
+    typeof value.supportsDsd === 'boolean'
+  );
+}
+
+function isDevicePresetBindings(value: unknown): value is Record<string, string> {
+  if (!rec(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > 128) return false;
+  return entries.every(([k, v]) => strIn(k, 1, 256) && strIn(v, 1, 128));
+}
+
+export function isAudioPeqBand(value: unknown): value is AudioPeqBand {
+  return (
+    rec(value) &&
+    strIn(value.id, 1, 64) &&
+    typeof value.enabled === 'boolean' &&
+    (AUDIO_PEQ_FILTER_TYPES as readonly unknown[]).includes(value.type) &&
+    finiteIn(value.frequencyHz, 10, 24000) &&
+    finiteIn(value.gainDb, -18, 18) &&
+    finiteIn(value.q, 0.1, 20)
+  );
+}
+
+export function isAudioLoudnessCurve(value: unknown): value is AudioLoudnessCurve {
+  return (
+    rec(value) &&
+    finiteIn(value.bassFreqHz, 30, 300) &&
+    finiteIn(value.bassGainDb, 0, 12) &&
+    finiteIn(value.trebleFreqHz, 2000, 18000) &&
+    finiteIn(value.trebleGainDb, 0, 10)
+  );
+}
+
+export function isAudioDspConfig(value: unknown): value is AudioDspConfig {
+  if (!rec(value)) return false;
+  const { peq, loudness, headroom, volumeLeveling, convolution, output } = value;
+  if (
+    !rec(peq) ||
+    typeof peq.enabled !== 'boolean' ||
+    !Array.isArray(peq.bands) ||
+    peq.bands.length > 16 ||
+    !peq.bands.every(isAudioPeqBand)
+  ) {
+    return false;
+  }
+  if (
+    !rec(loudness) ||
+    typeof loudness.enabled !== 'boolean' ||
+    !(AUDIO_LOUDNESS_MODES as readonly unknown[]).includes(loudness.mode) ||
+    !(AUDIO_LOUDNESS_TIERS as readonly unknown[]).includes(loudness.tier) ||
+    !isAudioLoudnessCurve(loudness.gentleCurve) ||
+    !isAudioLoudnessCurve(loudness.nightCurve) ||
+    !finiteIn(loudness.referenceVolumeDb, -30, 0) ||
+    !finiteIn(loudness.maxAttenuationDb, -80, -6)
+  ) {
+    return false;
+  }
+  if (
+    !rec(headroom) ||
+    !(AUDIO_HEADROOM_MODES as readonly unknown[]).includes(headroom.mode) ||
+    !finiteIn(headroom.manualDb, -24, 0) ||
+    !(AUDIO_DITHER_MODES as readonly unknown[]).includes(headroom.dither)
+  ) {
+    return false;
+  }
+  if (
+    !rec(volumeLeveling) ||
+    typeof volumeLeveling.enabled !== 'boolean' ||
+    !(AUDIO_VOLUME_LEVELING_MODES as readonly unknown[]).includes(volumeLeveling.mode) ||
+    !finiteIn(volumeLeveling.targetLufs, -26, -10) ||
+    typeof volumeLeveling.preventClipping !== 'boolean' ||
+    !finiteIn(volumeLeveling.neteaseFallbackGainDb, -18, 0)
+  ) {
+    return false;
+  }
+  if (
+    !rec(convolution) ||
+    typeof convolution.enabled !== 'boolean' ||
+    !nullableStr(convolution.irFileId, 128) ||
+    !nullableStr(convolution.irDisplayName, 256) ||
+    !(convolution.irSampleRateHz === null || intIn(convolution.irSampleRateHz, 8000, 768000)) ||
+    !(convolution.irChannels === null || (intIn(convolution.irChannels, 1, 4) && convolution.irChannels !== 3)) ||
+    !(convolution.irFrames === null || intIn(convolution.irFrames, 1, 4_000_000)) ||
+    !finiteIn(convolution.preGainDb, -24, 6)
+  ) {
+    return false;
+  }
+  if (
+    !rec(output) ||
+    typeof output.pureDirect !== 'boolean' ||
+    typeof output.exclusiveMode !== 'boolean' ||
+    typeof output.integerMode !== 'boolean' ||
+    typeof output.dopEnabled !== 'boolean' ||
+    !intIn(output.resyncDelayMs, 0, 1000) ||
+    ![0, 192000, 384000, 768000].includes(output.maxSampleRateHz as number) ||
+    !finiteIn(output.softwareVolumeDb, -80, 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isAudioEngineCommand(command: unknown): command is AudioEngineCommand {
+  return typeof command === 'string' && (AUDIO_ENGINE_COMMANDS as readonly string[]).includes(command);
+}
+
+export function isAudioEngineInternalCommand(command: unknown): command is AudioEngineInternalCommand {
+  return typeof command === 'string' && (AUDIO_ENGINE_INTERNAL_COMMANDS as readonly string[]).includes(command);
+}
+
+export function isAudioEngineCommandPayload(command: AudioEngineCommand, payload: unknown): boolean {
+  if (!rec(payload)) return false;
+  switch (command) {
+    case 'audioEngine.getSnapshot':
+    case 'audioEngine.refreshDevices':
+    case 'audioEngine.discoverUpnp':
+    case 'audioEngine.startLoudnessScan':
+    case 'audioEngine.stopLoudnessScan':
+    case 'audioEngine.resetClipCounter':
+    case 'audioEngine.clearConvolutionIr':
+      return Object.keys(payload).length === 0;
+    case 'audioEngine.setConvolutionIr':
+      return (
+        Object.keys(payload).length === 5 &&
+        strIn(payload.irFileId, 1, 128) &&
+        /^[a-zA-Z0-9._-]+$/u.test(payload.irFileId) &&
+        strIn(payload.irDisplayName, 1, 256) &&
+        intIn(payload.irSampleRateHz, 8000, 768000) &&
+        intIn(payload.irChannels, 1, 4) &&
+        payload.irChannels !== 3 &&
+        intIn(payload.irFrames, 1, 4_000_000)
+      );
+    case 'audioEngine.updateConfig':
+      return Object.keys(payload).length === 1 && isAudioDspConfig(payload.config);
+    case 'audioEngine.savePreset':
+      return (
+        hasOnlyKeys(payload, ['id', 'name', 'description', 'config']) &&
+        (payload.id === undefined || strIn(payload.id, 1, 128)) &&
+        strIn(payload.name, 1, 80) &&
+        payload.name.trim().length > 0 &&
+        (payload.description === undefined ||
+          (typeof payload.description === 'string' &&
+            payload.description.length <= 240 &&
+            !/[\u0000-\u001f\u007f]/u.test(payload.description))) &&
+        isAudioDspConfig(payload.config)
+      );
+    case 'audioEngine.deletePreset':
+    case 'audioEngine.applyPreset':
+      return Object.keys(payload).length === 1 && strIn(payload.presetId, 1, 128);
+    case 'audioEngine.bindDevicePreset':
+      return (
+        Object.keys(payload).length === 2 &&
+        strIn(payload.zoneId, 1, 256) &&
+        (payload.presetId === null || strIn(payload.presetId, 1, 128))
+      );
+    case 'audioEngine.addManualUpnp':
+      return (
+        hasOnlyKeys(payload, ['host', 'port', 'descriptionPath', 'displayName']) &&
+        strIn(payload.host, 7, 15) &&
+        isStrictPrivateLanIpv4(payload.host) &&
+        (payload.port === undefined || intIn(payload.port, 1, 65535)) &&
+        (payload.descriptionPath === undefined ||
+          (strIn(payload.descriptionPath, 1, 256) && payload.descriptionPath.startsWith('/'))) &&
+        (payload.displayName === undefined || strIn(payload.displayName, 1, 128))
+      );
+    case 'audioEngine.removeManualUpnp':
+      return Object.keys(payload).length === 1 && strIn(payload.udn, 1, 256);
+  }
+}
+
+export function isAudioEngineTelemetry(value: unknown): value is AudioEngineTelemetry {
+  return (
+    rec(value) &&
+    ['idle', 'roon', 'coreaudio', 'upnp'].includes(value.backend as string) &&
+    nullableStr(value.zoneId, 256) &&
+    nullableStr(value.deviceName, 256) &&
+    ['idle', 'preparing', 'playing', 'paused', 'error'].includes(value.state as string) &&
+    nullableStr(value.inputFormat, 256) &&
+    nullableStr(value.outputFormat, 256) &&
+    (value.inputSampleRateHz === null || intIn(value.inputSampleRateHz, 8000, 25_000_000)) &&
+    (value.outputSampleRateHz === null || intIn(value.outputSampleRateHz, 8000, 25_000_000)) &&
+    typeof value.bitPerfect === 'boolean' &&
+    typeof value.exclusiveActive === 'boolean' &&
+    typeof value.integerModeActive === 'boolean' &&
+    typeof value.dopActive === 'boolean' &&
+    finiteIn(value.appliedLevelingDb, -40, 24) &&
+    finiteIn(value.appliedHeadroomDb, -30, 0) &&
+    finiteIn(value.peakDbLeft, -144, 24) &&
+    finiteIn(value.peakDbRight, -144, 24) &&
+    intIn(value.clippedSamples, 0, Number.MAX_SAFE_INTEGER) &&
+    Array.isArray(value.stages) &&
+    value.stages.length <= 32 &&
+    value.stages.every(isAudioSignalPathStage)
+  );
+}
+
+export function isAudioLoudnessStatus(value: unknown): value is AudioLoudnessStatus {
+  return (
+    rec(value) &&
+    intIn(value.totalTracks, 0, 10_000_000) &&
+    intIn(value.analyzedTracks, 0, 10_000_000) &&
+    intIn(value.pendingTracks, 0, 10_000_000) &&
+    intIn(value.albumCount, 0, 1_000_000) &&
+    typeof value.scanning === 'boolean' &&
+    nullableStr(value.currentTrackTitle, 256)
+  );
+}
+
+export function isAudioEngineSnapshot(value: unknown): value is AudioEngineSnapshot {
+  return (
+    rec(value) &&
+    typeof value.engineAvailable === 'boolean' &&
+    nullableStr(value.engineVersion, 64) &&
+    nullableStr(value.activePresetId, 128) &&
+    (value.recordingPureDirectLocked === undefined || typeof value.recordingPureDirectLocked === 'boolean') &&
+    isAudioDspConfig(value.config) &&
+    Array.isArray(value.presets) &&
+    value.presets.length <= 64 &&
+    value.presets.every(isAudioDspPreset) &&
+    isDevicePresetBindings(value.devicePresetBindings) &&
+    Array.isArray(value.coreAudioDevices) &&
+    value.coreAudioDevices.length <= 64 &&
+    value.coreAudioDevices.every(isAudioCoreAudioDevice) &&
+    Array.isArray(value.upnpDevices) &&
+    value.upnpDevices.length <= 64 &&
+    value.upnpDevices.every(isAudioUpnpDevice) &&
+    isAudioEngineTelemetry(value.telemetry) &&
+    isAudioLoudnessStatus(value.loudnessStatus)
+  );
+}
+
+export function isAudioEngineCommandResult(command: AudioEngineCommand, result: unknown): boolean {
+  switch (command) {
+    case 'audioEngine.startLoudnessScan':
+    case 'audioEngine.stopLoudnessScan':
+      return isAudioLoudnessStatus(result);
+    case 'audioEngine.resetClipCounter':
+      return isAudioEngineTelemetry(result);
+    default:
+      return isAudioEngineSnapshot(result);
+  }
+}

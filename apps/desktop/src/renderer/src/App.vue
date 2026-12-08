@@ -21,6 +21,7 @@ import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
 import AlbumAmbientBackground from './components/AlbumAmbientBackground.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
+import AudioDspDrawer from './components/audio/AudioDspDrawer.vue'
 import { localPlaybackSeekAllowed } from './components/player/details.js'
 import HomeView from './components/HomeView.vue'
 import SafeArtwork from './components/SafeArtwork.vue'
@@ -1102,11 +1103,14 @@ function reacquireSourceArtwork(): void {
 }
 const zones = ref<readonly PublicRoonZone[]>([])
 const zonesLoading = ref(false)
+const audioDspOpen = ref(false)
+let lastAudioEngineDeviceFingerprint = ''
 const zoneRefreshCoordinator = createZoneRefreshCoordinator({
   load: async () => (await window.musicBridge.listZones()).zones,
   onZones: (nextZones) => { zones.value = nextZones },
   onLoading: (loading) => { zonesLoading.value = loading },
   onError: (error) => recordActionError(error),
+  hasLocalAudioZones: () => Boolean(window.musicBridgeAudio),
 })
 const selectedQuality = ref<PlaybackQualityPreference>('auto')
 const remoteCoreState = ref<RemoteCoreTunnelState>({
@@ -2547,6 +2551,13 @@ const lifecycle = useRendererLifecycle({
     }
     if (event.event === 'lyrics.changed') playback.onLyricsChanged(event.payload.state)
     if (event.event === 'lyrics.match.changed') playback.onLocalMatchChanged(event.payload.state)
+    if (event.event === 'audioEngine.changed') {
+      const fp = `${event.payload.state.coreAudioDevices.map(d => d.zoneId).join(',')}|${event.payload.state.upnpDevices.map(d => d.zoneId).join(',')}`
+      if (fp !== lastAudioEngineDeviceFingerprint) {
+        lastAudioEngineDeviceFingerprint = fp
+        void zoneRefreshCoordinator.refreshNow()
+      }
+    }
     if (event.event === 'diagnostic.notice') diagnosticNotice.value = event.payload
   },
   initialize: async read => {
@@ -3103,6 +3114,7 @@ onUnmounted(() => {
           @cycle-repeat="cycleRepeatMode"
           @toggle-like="toggleTrackLike"
           @seek="seekPlayback"
+          @open-audio-dsp="audioDspOpen = true"
           @select-lyrics-match="selectLocalLyricsMatch"
           @revoke-lyrics-match="revokeLocalLyricsMatch"
         />
@@ -3120,6 +3132,7 @@ onUnmounted(() => {
           @scan-observed="requestInitialScanRefresh(false)"
           @organize-library="navigateSource({ type: 'coverdrop' })"
           @open-governance="navigateCatalogSource({ type: 'library-governance' })"
+          @open-audio-dsp="audioDspOpen = true"
           :auth-state="authState"
           :account-state="accountState"
           :zones="zones"
@@ -3325,6 +3338,7 @@ onUnmounted(() => {
       @cycle-repeat="cycleRepeatMode"
       @open-now-playing="openNowPlaying"
       @open-queue="openQueue"
+      @open-audio-dsp="audioDspOpen = true"
       @select-zone="selectZone"
       @update:selected-quality="setSelectedQuality($event)"
     />
@@ -3345,6 +3359,13 @@ onUnmounted(() => {
     <LocalSourceWritesDialog v-if="LocalSourceWritesDialog && localLibrary.sourceWrites.isOpen.value" :session="localLibrary.sourceWrites" @open-outbox="commandOutboxOpen = true" @return-focus="returnLocalMaintenanceFocus" @mb-only="openSourceMbOnly" @reacquire="reacquireSourceArtwork" />
     <LocalRelocationDialog v-if="LocalRelocationDialog && localLibrary.relocationPlans.isOpen.value" :session="localLibrary.relocationPlans" />
     <CommandOutboxPanel v-if="commandOutboxOpen" @close="closeCommandOutbox" @overview="localLibrary.observeOutbox" />
+    <AudioDspDrawer
+      v-if="audioDspOpen"
+      :selected-zone="selectedZone"
+      @close="audioDspOpen = false"
+      @select-zone="selectZone"
+      @refresh-zones="loadZones"
+    />
 
   </main>
 </template>

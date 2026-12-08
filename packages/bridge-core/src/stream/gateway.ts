@@ -38,9 +38,16 @@ export type MediaExtension =
   | 'flac'
   | 'aac'
   | 'm4a'
+  | 'alac'
   | 'ogg'
   | 'opus'
   | 'wav'
+  | 'aif'
+  | 'aiff'
+  | 'dsf'
+  | 'dff'
+  | 'ape'
+  | 'caf'
   | 'unknown';
 
 type GatewayStageObserver = (stage: RoonGatewayStage) => void;
@@ -72,13 +79,29 @@ export function mediaExtensionForFormat(format: string | undefined): MediaExtens
     case 'aac':
       return 'aac';
     case 'm4a':
+    case 'mp4':
       return 'm4a';
+    case 'alac':
+      return 'alac';
     case 'ogg':
       return 'ogg';
     case 'opus':
       return 'opus';
     case 'wav':
+    case 'wave':
       return 'wav';
+    case 'aif':
+      return 'aif';
+    case 'aiff':
+      return 'aiff';
+    case 'dsf':
+      return 'dsf';
+    case 'dff':
+      return 'dff';
+    case 'ape':
+      return 'ape';
+    case 'caf':
+      return 'caf';
     default:
       return 'unknown';
   }
@@ -98,6 +121,7 @@ function fallbackContentTypeForFormat(format: string | undefined): string | unde
     case 'aac':
       return 'audio/aac';
     case 'm4a':
+    case 'alac':
       return 'audio/mp4';
     case 'ogg':
       return 'application/ogg';
@@ -105,6 +129,17 @@ function fallbackContentTypeForFormat(format: string | undefined): string | unde
       return 'audio/ogg';
     case 'wav':
       return 'audio/wav';
+    case 'aif':
+    case 'aiff':
+      return 'audio/aiff';
+    case 'dsf':
+      return 'audio/dsf';
+    case 'dff':
+      return 'audio/dff';
+    case 'ape':
+      return 'audio/ape';
+    case 'caf':
+      return 'audio/x-caf';
     case 'unknown':
       return undefined;
   }
@@ -294,7 +329,7 @@ export class StreamGateway {
       response.end(request.method === 'HEAD' ? undefined : ICON_PNG); return;
     }
     const local = /^\/local-stream\/([A-Za-z0-9_-]{43})$/u.exec(target);
-    const stream = /^\/stream\/([A-Za-z0-9_-]{43})\.(mp3|flac|aac|m4a|ogg|opus|wav|bin)$/u.exec(target);
+    const stream = /^\/stream\/([A-Za-z0-9_-]{43})\.(mp3|flac|aac|m4a|alac|ogg|opus|wav|aif|aiff|dsf|dff|ape|caf|bin)$/u.exec(target);
     if (!local && !stream) { response.writeHead(404); response.end(); return; }
     const diagnosticId = this.mediaDiagnosticId((local ?? stream)![1]!);
     try { this.options.logger.info('roon_media_request', { diagnosticId, routeClass: local ? 'local-file' : 'stream', method: request.method,
@@ -405,7 +440,12 @@ export class StreamGateway {
     });
   }
 
-  localStreamUrl(token: string, onStageChange?:GatewayStageObserver, diagnostic?:LocalMediaDiagnosticBinding): string {
+  localStreamUrl(
+    token: string,
+    onStageChange?: GatewayStageObserver,
+    diagnostic?: LocalMediaDiagnosticBinding,
+    options?: { preferLoopback?: boolean },
+  ): string {
     if (!/^[A-Za-z0-9_-]{43}$/u.test(token) || !this.options.registry.getLocal(token)) throw new BridgeError('STREAM_NOT_FOUND', '本地媒体租约不可用', { httpStatus: 404 });
     let localDiagnostic:LocalMediaDiagnosticBinding|undefined;
     try {
@@ -413,6 +453,9 @@ export class StreamGateway {
     } catch { /* 无合法私有绑定时保持原媒体行为。 */ }
     if(onStageChange || localDiagnostic)this.stageObservers.set(token,{...(onStageChange?{stage:onStageChange}:{}),...(localDiagnostic?{localDiagnostic}:{}),requestSequence:0,truncated:false});
     this.mediaDiagnosticId(token);
+    if (options?.preferLoopback) {
+      return `${this.localBaseUrl()}/local-stream/${token}`;
+    }
     return `${this.roonMediaOrigin() ?? this.options.localMediaNetwork?.advertisedBaseUrl ?? (this.options.remoteDevelopmentMode ? this.options.publicBaseUrl : this.localBaseUrl())}/local-stream/${token}`;
   }
   private async handleLocal(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
@@ -451,10 +494,14 @@ export class StreamGateway {
     token: string,
     format?: string,
     onStageChange?: GatewayStageObserver,
+    options?: { preferLoopback?: boolean },
   ): string {
     if (onStageChange) this.stageObservers.set(token, {stage:onStageChange,requestSequence:0,truncated:false});
     this.mediaDiagnosticId(token);
-    return `${this.roonMediaOrigin() ?? this.options.publicBaseUrl}/stream/${encodeURIComponent(token)}.${routeExtensionForFormat(format)}`;
+    const base = options?.preferLoopback
+      ? this.localBaseUrl()
+      : (this.roonMediaOrigin() ?? this.options.publicBaseUrl);
+    return `${base}/stream/${encodeURIComponent(token)}.${routeExtensionForFormat(format)}`;
   }
 
   clearStageObserver(token: string): void {
@@ -621,7 +668,7 @@ export class StreamGateway {
         return;
       }
 
-      const match = /^\/stream\/([A-Za-z0-9_-]+)\.(mp3|flac|aac|m4a|ogg|opus|wav|bin)$/.exec(
+      const match = /^\/stream\/([A-Za-z0-9_-]+)\.(mp3|flac|aac|m4a|alac|ogg|opus|wav|aif|aiff|dsf|dff|ape|caf|bin)$/.exec(
         requestUrl.pathname,
       );
       if (!match || (request.method !== 'GET' && request.method !== 'HEAD')) {

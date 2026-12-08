@@ -3,7 +3,8 @@ import { createMobileRangeWindowCoreReceiver } from './mobile/range-window-obser
 import { captureLocalAlbumContext, withLocalAlbumContext, runLocalAlbumContext, localAlbumPhase, localAlbumMatch, localAlbumReject, localAlbumRejectCode, emitLocalAlbumNodeTrace, type LocalAlbumNodeContext } from './shared/local-album-read-trace-node.js';
 import { isDatasetNameProviderCommand, captureDatasetNameProviderRequest, captureDatasetNameProviderReply, assertDatasetNameProviderReplyForRequest, DatasetNameProviderBridgeError, type DatasetNameProviderCommand, type DatasetNameProviderRequest } from './collection/dataset-owner-protocol.js';
 import { isDatasetWorkbenchNativeConfiguration, captureDatasetWorkbenchNativeConfiguration, type DatasetWorkbenchNativeConfiguration, isDatasetWorkbenchOwnerRequest, isDatasetWorkbenchOwnerResult, isDatasetWorkbenchOwnerScope, type DatasetWorkbenchOwnerRequest, type DatasetWorkbenchOwnerResult, type DatasetWorkbenchOwnerCommand, type DatasetWorkbenchOwnerPayloads, type DatasetWorkbenchOwnerResults, DATASET_WORKBENCH_BOUNDS, datasetWorkbenchRequestMs, datasetWorkbenchExecutionDeadline, isDatasetWorkbenchContextKind, isDatasetWorkbenchContext, isDatasetWorkbenchRequest, isDatasetWorkbenchResult, isDatasetWorkbenchFrame, datasetWorkbenchMeta, sameDatasetWorkbenchMeta, datasetWorkbenchJson, datasetWorkbenchSha, datasetWorkbenchFrames, datasetWorkbenchControl, createDatasetWorkbenchAssembler, DatasetWorkbenchWireError, type DatasetWorkbenchMeta, type DatasetWorkbenchRequest } from './collection/dataset-owner-protocol.js';
-import { isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalRelocationCommand, isLocalRelocationInternalCommand } from '@music-bridge/contracts';
+import { isAudioEngineCommand, isAudioEngineInternalCommand, isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalRelocationCommand, isLocalRelocationInternalCommand } from '@music-bridge/contracts';
+import { listLocalTracksForLoudness } from './audio-engine/local-loudness-candidates.js';
 import { isLocalCatalogCommand, isLocalCatalogInternalCommand, isLocalScanCommand, isLocalScanInternalCommand, validateIpcInternalRequest } from '@music-bridge/contracts';
 import { dispatchDatasetCommand, dispatchInternalDatasetCommand } from './collection/dataset-dispatch.js';
 import { createDatasetRoonProjectionGateway } from './collection/dataset-roon-projection.js';
@@ -43,8 +44,9 @@ import { readSpreadsheetFile, SpreadsheetReadError } from './collection/spreadsh
 import { parseSpreadsheetWorkbook, SpreadsheetParseError } from './collection/spreadsheet-parser.js';
 import { DatasetScopeError } from './recording/dataset-identity.js';
 import { createSyntheticRoonLibrary } from './roon/synthetic-library.js';
-import { appendFileSync, chmodSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import type { MessagePort } from 'node:worker_threads';
 import { createUtilitySourceWritesBridge, type SourceWritesUtilityPort } from './shared/source-writes-utility-port.js';
@@ -817,10 +819,60 @@ async function dispatch(
       return runtime.insertNextPlayback(
         (request.payload as { items: Parameters<CoreRuntimeForIpc['insertNextPlayback']>[0] }).items,
       );
+    case 'audioEngine.getSnapshot':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.getSnapshot();
+    case 'audioEngine.updateConfig': {
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['audioEngine.updateConfig'];
+      return runtime.audioEngine.updateConfig(p.config);
+    }
+    case 'audioEngine.savePreset':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.savePreset(request.payload as IpcCommandPayloads['audioEngine.savePreset']);
+    case 'audioEngine.deletePreset':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.deletePreset((request.payload as IpcCommandPayloads['audioEngine.deletePreset']).presetId);
+    case 'audioEngine.applyPreset':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.applyPreset((request.payload as IpcCommandPayloads['audioEngine.applyPreset']).presetId);
+    case 'audioEngine.bindDevicePreset':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.bindDevicePreset(request.payload as IpcCommandPayloads['audioEngine.bindDevicePreset']);
+    case 'audioEngine.setConvolutionIr':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.setConvolutionIr(request.payload as IpcCommandPayloads['audioEngine.setConvolutionIr']);
+    case 'audioEngine.clearConvolutionIr':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.clearConvolutionIr();
+    case 'audioEngine.refreshDevices':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.refreshDevices();
+    case 'audioEngine.discoverUpnp':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.discoverUpnp();
+    case 'audioEngine.addManualUpnp':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.addManualUpnp(request.payload as IpcCommandPayloads['audioEngine.addManualUpnp']);
+    case 'audioEngine.removeManualUpnp':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.removeManualUpnp((request.payload as IpcCommandPayloads['audioEngine.removeManualUpnp']).udn);
+    case 'audioEngine.startLoudnessScan':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.startLoudnessScan();
+    case 'audioEngine.stopLoudnessScan':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.stopLoudnessScan();
+    case 'audioEngine.resetClipCounter':
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      return runtime.audioEngine.resetClipCounter();
   }
 }
 
 function validateRoutedIpcRequest(runtime: CoreRuntimeForIpc, input: unknown) {
+  if (isRecord(input) && isAudioEngineCommand(input.command)) {
+    return isAudioEngineInternalCommand(input.command) ? validateIpcInternalRequest(input) : validateIpcRequest(input);
+  }
   if (isRecord(input) && (isLocalArtworkCommand(input.command) || isLocalCatalogCommand(input.command) || isLocalScanCommand(input.command) || isLocalRelocationCommand(input.command))) return isLocalArtworkInternalCommand(input.command) || isLocalCatalogInternalCommand(input.command) || isLocalScanInternalCommand(input.command) || isLocalRelocationInternalCommand(input.command) ? validateIpcInternalRequest(input) : validateIpcRequest(input);
   if (runtime.datasetOwnerEndpoint && isRecord(input) && isDatasetCommand(input.command) && isRecord(input.payload)) {
     // 仅用原core.ping合同核小信封；原领域命令和完整payload由owner再执行原完整validator。
@@ -1308,6 +1360,54 @@ async function admitRustReadonlyFactory(factory: RustReadonlyCoreFactory): Promi
   } finally { clearTimeout(timer); }
 }
 
+function resolveDefaultAudioEngineBinaryPath(): string | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    candidates.push(path.join(resourcesPath, 'audio-engine', 'darwin-arm64', 'bin', 'mousa-audio-engine'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '../../native/audio-engine/darwin-arm64/bin/mousa-audio-engine'),
+      path.resolve(here, '../../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine'),
+      path.resolve(here, '../../../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine'),
+    );
+  } catch { /* ignore */ }
+  candidates.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine'),
+    path.resolve(process.cwd(), 'native/audio-engine/darwin-arm64/bin/mousa-audio-engine'),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveDefaultCueFfmpegPath(): string | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    candidates.push(path.join(resourcesPath, 'cue-ffmpeg', 'darwin-arm64', 'bin', 'ffmpeg'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '../../native/cue-ffmpeg/darwin-arm64/bin/ffmpeg'),
+      path.resolve(here, '../../../apps/desktop/native/cue-ffmpeg/darwin-arm64/bin/ffmpeg'),
+      path.resolve(here, '../../../../apps/desktop/native/cue-ffmpeg/darwin-arm64/bin/ffmpeg'),
+    );
+  } catch { /* ignore */ }
+  candidates.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/cue-ffmpeg/darwin-arm64/bin/ffmpeg'),
+    '/Applications/Mousa.app/Contents/Resources/cue-ffmpeg/darwin-arm64/bin/ffmpeg',
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 export async function runCoreUtilityProcess(
   env: NodeJS.ProcessEnv = process.env,
   createRecordingConverter?: () => Promise<FfmpegConverter | undefined>,
@@ -1318,7 +1418,13 @@ export async function runCoreUtilityProcess(
   rustReadonlyCollection?: RustReadonlyCoreOptions,
   onRustReadonlyCoreController?: (controller: RustReadonlyCoreController) => void,
   createRustReadonlyCollection?: RustReadonlyCoreFactory,
-  trustedNetwork?: { readonly enableRoonLanMedia: true },
+  trustedNetwork?: {
+    readonly enableRoonLanMedia?: true;
+    readonly audioEngine?: {
+      readonly binaryPath: string | null;
+      readonly ffmpegPath?: string | null;
+    };
+  },
 ): Promise<void> {
   const traceEnabled = isLibraryReadTraceEnabled(env, env.NODE_ENV === 'development' && env.MUSIC_BRIDGE_CORE_TEST_MODE !== '1');
   const libraryReadTrace = traceEnabled ? createLibraryReadTraceWriter({ enabled: true, write: line => { process.stdout.write(line); } }) : undefined;
@@ -1496,6 +1602,18 @@ export async function runCoreUtilityProcess(
                 ...(env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE === 'profile-unavailable' || env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE === 'expired' ? { accountMode: env.MUSIC_BRIDGE_SYNTHETIC_ACCOUNT_MODE } : {}) })
             : createBridgeRuntime({ ...playbackOptions, onEvent, datasetOwnerEndpoint, localScanReadProfile: 'bulk-v2',
                 ...(trustedNetwork?.enableRoonLanMedia === true ? { enableRoonLanMedia: true } : {}),
+                ...(trustedNetwork?.audioEngine !== undefined || env.MUSIC_BRIDGE_MODE !== 'remote-core-development' ? {
+                  audioEngine: {
+                    binaryPath: trustedNetwork?.audioEngine !== undefined
+                      ? trustedNetwork.audioEngine.binaryPath
+                      : resolveDefaultAudioEngineBinaryPath(),
+                    ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
+                      ? trustedNetwork.audioEngine.ffmpegPath
+                      : resolveDefaultCueFfmpegPath(),
+                    dataDirectory,
+                    listLoudnessCandidates: (signal?: AbortSignal) => listLocalTracksForLoudness(dataDirectory, signal),
+                  },
+                } : {}),
                 lyricsMatchRepository: createLyricsMatchRepository({ filePath: path.join(dataDirectory, 'lyrics-matches.v1.json') }),
                 ...(onRoonTimeShape ? { onRoonTimeShape } : {}),
                 ...(onRoonBrowseShape ? { onRoonBrowseShape } : {}),
@@ -1558,6 +1676,18 @@ export async function runCoreUtilityProcess(
                 return createBridgeRuntime({
                   ...playbackOptions,
                   ...(trustedNetwork?.enableRoonLanMedia === true ? { enableRoonLanMedia: true } : {}),
+                  ...(trustedNetwork?.audioEngine !== undefined || env.MUSIC_BRIDGE_MODE !== 'remote-core-development' ? {
+                    audioEngine: {
+                      binaryPath: trustedNetwork?.audioEngine !== undefined
+                        ? trustedNetwork.audioEngine.binaryPath
+                        : resolveDefaultAudioEngineBinaryPath(),
+                      ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
+                        ? trustedNetwork.audioEngine.ffmpegPath
+                        : resolveDefaultCueFfmpegPath(),
+                      dataDirectory,
+                      listLoudnessCandidates: (signal?: AbortSignal) => listLocalTracksForLoudness(dataDirectory, signal),
+                    },
+                  } : {}),
                   ...(recordingConverter ? { recordingConverter } : {}),
                 ...(recordingOutputHelper ? { recordingOutputHelper } : {}),
                 ...(recordingDeviceOutputHelper ? { recordingDeviceOutputHelper } : {}),

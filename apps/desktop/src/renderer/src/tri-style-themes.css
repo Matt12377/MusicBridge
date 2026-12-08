@@ -217,6 +217,9 @@
   --mb-player-accent-hover: #ff4f67;
   --mb-accent-soft: rgba(250, 45, 72, 0.16);
   --mb-on-accent: #ffffff;
+  --mb-danger: #ff453a;
+  --mb-success: #30d158;
+  --mb-warning: #ff9f0a;
   --mb-bg-deep: #1f1f1f;
   --mb-bg-base: #1f1f1f;
   --mb-bg-elevated: #28282b;
@@ -1801,6 +1804,7 @@
   --mb-success: #34d399;
   --mb-warning: #fbbf24;
   --mb-danger: #fb7185;
+  --mb-loudness-curve: #38bdf8;
   --mb-divider: rgba(255, 255, 255, 0.08);
   --mb-glass-border: rgba(255, 255, 255, 0.12);
   --mb-glass-highlight: rgba(255, 255, 255, 0.28);

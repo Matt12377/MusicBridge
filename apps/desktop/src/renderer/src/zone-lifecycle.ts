@@ -15,12 +15,14 @@ export interface ZoneLifecycleInput {
 }
 
 export function resolveZoneLifecycleStatus(input: ZoneLifecycleInput): ZoneLifecycleStatus {
+  if (input.zoneCount > 0) {
+    return input.selected ? 'selected' : 'unselected'
+  }
   if (input.roonStatus === 'disconnected' || input.roonStatus === 'discovering') {
     return 'core-disconnected'
   }
   if (input.loading) return 'loading'
-  if (input.zoneCount === 0) return 'empty'
-  return input.selected ? 'selected' : 'unselected'
+  return 'empty'
 }
 
 const ZONE_LIFECYCLE_LABELS: Record<ZoneLifecycleStatus, string> = {
@@ -41,6 +43,8 @@ export interface ZoneRefreshCoordinatorOptions {
   onLoading: (loading: boolean) => void
   onError: (error: unknown) => void
   debounceMs?: number
+  /** When true, local CoreAudio DAC / UPnP zones stay available even if Roon Core is offline. */
+  hasLocalAudioZones?: () => boolean
 }
 
 export interface ZoneRefreshCoordinator {
@@ -97,8 +101,11 @@ export function createZoneRefreshCoordinator(
   return {
     refreshNow,
     handleCoreEvent(_event, roonStatus) {
-      if (roonStatus === 'disconnected' || roonStatus === 'discovering') clearZones()
-      else scheduleRefresh()
+      if ((roonStatus === 'disconnected' || roonStatus === 'discovering') && !options.hasLocalAudioZones?.()) {
+        clearZones()
+      } else {
+        scheduleRefresh()
+      }
     },
     handleRemoteCoreState(status) {
       if (status === 'ready') scheduleRefresh()

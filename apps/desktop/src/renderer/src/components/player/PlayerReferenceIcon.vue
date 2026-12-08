@@ -1,6 +1,6 @@
 <script setup lang="ts">
 withDefaults(defineProps<{
-  name: 'queue' | 'airplay' | 'volume' | 'previous' | 'next' | 'play' | 'pause' | 'shuffle' | 'repeat'
+  name: 'queue' | 'airplay' | 'volume' | 'previous' | 'next' | 'play' | 'pause' | 'shuffle' | 'repeat' | 'dsp'
   size?: number
 }>(), { size: 44 })
 </script>
@@ -30,6 +30,12 @@ withDefaults(defineProps<{
     </g>
     <g v-else-if="name === 'repeat'" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
       <path d="M9 27v-9a6 6 0 0 1 6-6h21m-6-6 6 6-6 6M35 17v9a6 6 0 0 1-6 6H8m6-6-6 6 6 6" />
+    </g>
+    <g v-else-if="name === 'dsp'" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M11 8v28M22 8v28M33 8v28" />
+      <circle cx="11" cy="17" r="4" fill="currentColor" />
+      <circle cx="22" cy="28" r="4" fill="currentColor" />
+      <circle cx="33" cy="14" r="4" fill="currentColor" />
     </g>
   </svg>
 </template>

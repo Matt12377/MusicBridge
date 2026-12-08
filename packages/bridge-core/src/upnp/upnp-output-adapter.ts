@@ -1,0 +1,870 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AudioDspConfig,
+  AudioEngineTelemetry,
+  AudioUpnpDevice,
+  LocalPlayTarget,
+  PublicRoonZone,
+  VolumeRequest,
+  VolumeSnapshot,
+} from '@music-bridge/contracts';
+import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
+import type { AudioDspStore } from '../audio-engine/dsp-store.js';
+import {
+  AudioEngineProcess,
+  countActivePeqBands,
+  rawToPublicTelemetry,
+  type NativeEngineRawTelemetry,
+} from '../audio-engine/engine-process.js';
+import type { LevelingGainResolver } from '../audio-engine/native-output-adapter.js';
+import type {
+  RoonNativePlaybackState,
+  RoonOperationOptions,
+  RoonPlayRequest,
+  RoonPlaybackObservation,
+  RoonPort,
+  RoonState,
+  RoonTerminalReason,
+  RoonTimeEvent,
+} from '../roon/types.js';
+import { BridgeError } from '../shared/errors.js';
+import type { Logger } from '../shared/logger.js';
+import {
+  discoverLanUpnpRenderers,
+  probeManualUpnpRenderer,
+  type DiscoveredUpnpRenderer,
+} from './ssdp-discovery.js';
+import { UpnpRendererClient } from './upnp-client.js';
+import { UpnpMediaServer } from './upnp-media-server.js';
+
+function mimeTypeForHint(hint: string): string {
+  switch (hint.toLowerCase().replace(/^\./u, '')) {
+    case 'flac': return 'audio/flac';
+    case 'wav':
+    case 'wave': return 'audio/wav';
+    case 'aif':
+    case 'aiff': return 'audio/aiff';
+    case 'm4a':
+    case 'alac': return 'audio/mp4';
+    case 'mp3': return 'audio/mpeg';
+    case 'aac': return 'audio/aac';
+    case 'dsf': return 'audio/x-dsf';
+    case 'dff': return 'audio/x-dff';
+    case 'ogg':
+    case 'opus': return 'audio/ogg';
+    default: return 'audio/flac';
+  }
+}
+
+function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr: boolean): boolean {
+  if (config.output.pureDirect) return false;
+  const peqActive = countActivePeqBands(config) > 0;
+  const loudActive =
+    config.loudness.enabled &&
+    (config.loudness.mode === 'volume_dynamic'
+      ? config.output.softwareVolumeDb < config.loudness.referenceVolumeDb - 0.1
+      : config.loudness.tier !== 'off');
+  const convActive = config.convolution.enabled && hasIr;
+  const levelActive = config.volumeLeveling.enabled && Math.abs(levelingDb) > 0.05;
+  const volActive = config.output.softwareVolumeDb < -0.1;
+  const rateCapActive = config.output.maxSampleRateHz > 0;
+  return peqActive || loudActive || convActive || levelActive || volActive || rateCapActive;
+}
+
+function requiresDecodedStream(request: RoonPlayRequest, formatHint: string): boolean {
+  // CUE segments or APE/WV/OGG/OPUS MUST be decoded into 24-bit WAV rather than raw whole-disc passthrough!
+  if ((request.segmentStartMs ?? 0) > 0 || (request.segmentEndMs ?? 0) > 0) return true;
+  const lower = formatHint.toLowerCase().replace(/^\./u, '');
+  return lower === 'ape' || lower === 'wv' || lower === 'ogg' || lower === 'opus';
+}
+
+export class UpnpOutputAdapter implements RoonPort {
+  private readonly mediaServer: UpnpMediaServer;
+  private devices: DiscoveredUpnpRenderer[] = [];
+  private selectedZoneId: string | undefined;
+  private activeToken: string | undefined;
+  private activeSessionId: string | undefined;
+  private activeGeneration = 0;
+  private activeRequest: RoonPlayRequest | undefined;
+  private activeLevelingDb = 0;
+  private activeUseDspStream = false;
+  private activeDspSeekOffsetMs = 0;
+  private transportState: RoonNativePlaybackState = 'stopped';
+  private revision = 0;
+  private positionMs = 0;
+  private cachedVolumeByUdn = new Map<string, { volume: number; muted: boolean }>();
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
+  private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
+  private telemetryChangeHandler: ((telemetry: AudioEngineTelemetry) => void) | undefined;
+  private devicesChangeHandler: (() => void) | undefined;
+  private detachListener: (() => void) | undefined;
+
+  constructor(
+    private readonly engine: AudioEngineProcess,
+    private readonly store: AudioDspStore,
+    private readonly logger: Logger,
+    private readonly levelingResolver?: LevelingGainResolver,
+    private readonly getEffectiveConfig?: () => AudioDspConfig,
+    private readonly getFfmpegPath?: () => string | null,
+  ) {
+    this.mediaServer = new UpnpMediaServer(engine, logger);
+    this.loadManualDevices();
+    this.detachListener = this.engine.addListener({
+      onTelemetry: (raw) => this.handleEngineTelemetry(raw),
+      onError: (sessionId, message) => this.handleEngineError(sessionId, message),
+    });
+  }
+
+  private effectiveConfig(): AudioDspConfig {
+    return this.getEffectiveConfig ? this.getEffectiveConfig() : this.store.getConfig();
+  }
+
+  reloadManualDevicesFromStore(): void {
+    this.loadManualDevices();
+    this.devicesChangeHandler?.();
+  }
+
+  private loadManualDevices(): void {
+    const manual = this.store.listManualUpnpDevices().map((d) => ({
+      ...d,
+      manual: true,
+      online: true,
+    }));
+    this.mergeDevices(manual);
+  }
+
+  private mergeDevices(incoming: readonly DiscoveredUpnpRenderer[]): void {
+    const byUdn = new Map<string, DiscoveredUpnpRenderer>();
+    for (const d of this.devices) byUdn.set(d.udn, d);
+    for (const d of incoming) {
+      const prev = byUdn.get(d.udn);
+      byUdn.set(d.udn, {
+        ...d,
+        manual: prev?.manual || d.manual,
+        online: true,
+      });
+    }
+    this.devices = [...byUdn.values()];
+  }
+
+  setTelemetryHandler(handler: (telemetry: AudioEngineTelemetry) => void): void {
+    this.telemetryChangeHandler = handler;
+  }
+
+  setDevicesChangeHandler(handler: () => void): void {
+    this.devicesChangeHandler = handler;
+  }
+
+  listUpnpDevices(): AudioUpnpDevice[] {
+    return this.devices.map((d) => ({
+      udn: d.udn,
+      zoneId: this.zoneIdForUdn(d.udn),
+      friendlyName: d.friendlyName,
+      manufacturer: d.manufacturer,
+      modelName: d.modelName,
+      host: d.host,
+      port: d.port,
+      manual: d.manual,
+      online: d.online,
+      supportsGapless: d.supportsGapless,
+      supportsDsd: d.supportsDsd,
+    }));
+  }
+
+  zoneIdForUdn(udn: string): string {
+    const clean = udn.replace(/^uuid:/iu, '').slice(0, 100);
+    return `mousa-upnp:${clean}`;
+  }
+
+  listZones(): PublicRoonZone[] {
+    return this.devices.map((d) => {
+      const zoneId = this.zoneIdForUdn(d.udn);
+      return {
+        zoneId,
+        displayName: `[UPnP 网播] ${d.friendlyName}`,
+        selected: zoneId === this.selectedZoneId,
+        seekAllowed: true, // Passthrough uses UPnP REL_TIME; DSP stream uses server-side stream re-open seek!
+      };
+    });
+  }
+
+  hasZone(zoneId: string): boolean {
+    return zoneId.startsWith('mousa-upnp:') && this.devices.some((d) => this.zoneIdForUdn(d.udn) === zoneId);
+  }
+
+  getSelectedDevice(): DiscoveredUpnpRenderer | undefined {
+    if (!this.selectedZoneId) return undefined;
+    return this.devices.find((d) => this.zoneIdForUdn(d.udn) === this.selectedZoneId);
+  }
+
+  selectZone(zoneId: string): void {
+    if (!this.hasZone(zoneId)) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', '找不到指定的 UPnP 网播设备', { httpStatus: 404 });
+    }
+    if (this.selectedZoneId !== zoneId) {
+      this.selectedZoneId = zoneId;
+      this.revision++;
+      const dev = this.getSelectedDevice();
+      if (dev?.renderingControlUrl) {
+        void this.refreshDeviceVolume(dev);
+      }
+    }
+  }
+
+  deselectZone(): void {
+    this.selectedZoneId = undefined;
+  }
+
+  private async refreshDeviceVolume(device: DiscoveredUpnpRenderer): Promise<void> {
+    if (!device.renderingControlUrl) return;
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const vol = await client.getVolume();
+    if (vol) {
+      this.cachedVolumeByUdn.set(device.udn, vol);
+    }
+  }
+
+  async discover(): Promise<AudioUpnpDevice[]> {
+    const found = await discoverLanUpnpRenderers();
+    this.mergeDevices(found);
+    this.devicesChangeHandler?.();
+    return this.listUpnpDevices();
+  }
+
+  async addManual(request: {
+    host: string;
+    port?: number;
+    descriptionPath?: string;
+    displayName?: string;
+  }): Promise<AudioUpnpDevice[]> {
+    const probed = await probeManualUpnpRenderer(request);
+    if (!probed) {
+      throw new BridgeError(
+        'BAD_REQUEST',
+        '无法在该局域网 IP 探测到 UPnP MediaRenderer（请确认 Aurender Conductor 已开启 Network Renderer）',
+        { httpStatus: 404 },
+      );
+    }
+    this.store.upsertManualUpnpDevice(probed);
+    this.mergeDevices([probed]);
+    this.devicesChangeHandler?.();
+    return this.listUpnpDevices();
+  }
+
+  removeManual(udn: string): AudioUpnpDevice[] {
+    this.store.removeManualUpnpDevice(udn);
+    const removedZoneId = this.zoneIdForUdn(udn);
+    this.devices = this.devices.filter((d) => d.udn !== udn);
+    if (this.selectedZoneId === removedZoneId) {
+      this.selectedZoneId = undefined;
+    }
+    this.devicesChangeHandler?.();
+    return this.listUpnpDevices();
+  }
+
+  pushLiveDspUpdate(config: AudioDspConfig): void {
+    if (!this.activeSessionId || !this.activeRequest) return;
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const levelingDb =
+      this.levelingResolver?.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true }) ?? this.activeLevelingDb;
+    this.activeLevelingDb = levelingDb;
+
+    const formatHint = this.resolveFormatHint(this.activeRequest);
+    const wantDspStream =
+      this.engine.isAvailable() &&
+      (requiresDecodedStream(this.activeRequest, formatHint) ||
+        isDspProcessingNeeded(config, levelingDb, irPath !== null));
+
+    // If user toggled Pure Direct <-> DSP mid-track, seamlessly switch passthrough <-> dsp-wav at current position!
+    if (wantDspStream !== this.activeUseDspStream && this.transportState === 'playing') {
+      void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
+        this.logger.warn('upnp_mode_switch_reopen_failed', {
+          message: err instanceof Error ? err.message : 'unknown',
+        });
+      });
+      return;
+    }
+    if (this.activeUseDspStream) {
+      this.engine.updateDsp(config, levelingDb, irPath);
+    }
+  }
+
+  private resolveFormatHint(request: RoonPlayRequest): string {
+    if (request.formatHint && request.formatHint.trim().length > 0) {
+      return request.formatHint.trim().replace(/^\./u, '').toLowerCase();
+    }
+    const extMatch = request.mediaUrl.match(/\.([a-z0-9]+)(?:$|\?)/iu);
+    return extMatch?.[1]?.toLowerCase() ?? 'flac';
+  }
+
+  captureLocalTarget(): { target: LocalPlayTarget; isCurrent(): boolean } | null {
+    if (!this.selectedZoneId) return null;
+    const capturedZone = this.selectedZoneId;
+    return {
+      target: { core_id: 'mousa-upnp', zone_id: capturedZone },
+      isCurrent: () => this.selectedZoneId === capturedZone,
+    };
+  }
+
+  setTerminalHandler(handler: (reason: RoonTerminalReason) => void): void {
+    this.terminalHandler = handler;
+  }
+
+  setTimeHandler(handler: (event: RoonTimeEvent) => void): void {
+    this.timeHandler = handler;
+  }
+
+  async start(): Promise<void> {
+    void this.discover().catch(() => {});
+  }
+
+  async stop(_options?: RoonOperationOptions): Promise<void> {
+    this.stopPolling();
+    const device = this.getSelectedDevice();
+    const prev = this.activeRequest;
+    const prevGen = this.activeGeneration;
+    if (this.activeToken) {
+      this.mediaServer.revokeStream(this.activeToken);
+      this.activeToken = undefined;
+    }
+    this.activeSessionId = undefined;
+    this.activeRequest = undefined;
+    this.activeUseDspStream = false;
+    this.activeDspSeekOffsetMs = 0;
+    this.transportState = 'stopped';
+    this.positionMs = 0;
+    this.revision++;
+    this.engine.stop();
+
+    if (device) {
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+      await client.stop().catch(() => {});
+    }
+    if (prev?.onLocalSession) {
+      prev.onLocalSession({
+        event: 'ENDED',
+        generation: prevGen,
+        isConfirmed: () => true,
+        isOwned: () => false,
+      });
+    }
+    const idle = createEmptyAudioEngineTelemetry();
+    this.engine.setTelemetry(idle);
+    this.telemetryChangeHandler?.(idle);
+  }
+
+  async shutdown(): Promise<void> {
+    await this.stop();
+    this.detachListener?.();
+    this.detachListener = undefined;
+    await this.mediaServer.shutdown();
+  }
+
+  private async reopenActiveStreamAt(relativePositionMs: number): Promise<void> {
+    const device = this.getSelectedDevice();
+    const request = this.activeRequest;
+    if (!device || !request || !this.activeSessionId) return;
+
+    this.stopPolling();
+    if (this.activeToken) {
+      this.mediaServer.revokeStream(this.activeToken);
+      this.activeToken = undefined;
+    }
+
+    const sessionId = randomUUID();
+    this.activeSessionId = sessionId;
+    const generation = this.activeGeneration;
+    const config = this.effectiveConfig();
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: true }) ?? this.activeLevelingDb;
+    this.activeLevelingDb = levelingDb;
+
+    const formatHint = this.resolveFormatHint(request);
+    const useDspStream =
+      this.engine.isAvailable() &&
+      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+    this.activeUseDspStream = useDspStream;
+    this.activeDspSeekOffsetMs = useDspStream ? Math.max(0, Math.round(relativePositionMs)) : 0;
+
+    const baseStartMs = (request.segmentStartMs ?? 0) + (useDspStream ? this.activeDspSeekOffsetMs : 0);
+    const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+
+    await this.mediaServer.ensureListeningForPeer(device.host);
+    const { token, publicUrl } = this.mediaServer.registerStream({
+      peerIp: device.host,
+      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      sourceLoopbackUrl: request.mediaUrl,
+      formatHint,
+      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
+      ...(ffmpegPath ? { ffmpegPath } : {}),
+      ...(baseStartMs > 0 ? { startPositionMs: baseStartMs } : {}),
+      ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
+      ...(useDspStream ? { dspConfig: config } : {}),
+      effectiveLevelingDb: levelingDb,
+      resolvedIrPath: irPath,
+      sessionId,
+    });
+    this.activeToken = token;
+
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    await client.setAvTransportUri(publicUrl, {
+      title: request.metadata.title,
+      artist: request.metadata.artists.join(' / '),
+      album: request.metadata.album,
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      seekable: !useDspStream,
+      ...(useDspStream ? { bitsPerSample: 24 } : {}),
+      channels: 2,
+    });
+    await client.play();
+    if (!useDspStream && relativePositionMs > 1_000) {
+      await client.seekMs(relativePositionMs).catch(() => {});
+    }
+    this.positionMs = Math.max(0, Math.round(relativePositionMs));
+    this.revision++;
+    this.startPolling(device, sessionId, generation);
+  }
+
+  async play(request: RoonPlayRequest): Promise<void> {
+    const device = this.getSelectedDevice();
+    if (!device) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', '请先选择 UPnP 网播设备', { httpStatus: 409 });
+    }
+    request.assertCurrent?.();
+
+    this.stopPolling();
+    if (this.activeToken) {
+      this.mediaServer.revokeStream(this.activeToken);
+      this.activeToken = undefined;
+    }
+
+    const sessionId = randomUUID();
+    const generation = ++this.activeGeneration;
+    this.activeSessionId = sessionId;
+    this.activeRequest = request;
+    this.transportState = 'loading';
+    this.positionMs = 0;
+    this.activeDspSeekOffsetMs = 0;
+    this.revision++;
+
+    const config = this.effectiveConfig();
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0;
+    this.activeLevelingDb = levelingDb;
+
+    const formatHint = this.resolveFormatHint(request);
+    const useDspStream =
+      this.engine.isAvailable() &&
+      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+    this.activeUseDspStream = useDspStream;
+    const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+
+    await this.mediaServer.ensureListeningForPeer(device.host);
+    const { token, publicUrl } = this.mediaServer.registerStream({
+      peerIp: device.host,
+      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      sourceLoopbackUrl: request.mediaUrl,
+      formatHint,
+      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
+      ...(ffmpegPath ? { ffmpegPath } : {}),
+      ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
+      ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
+      ...(useDspStream ? { dspConfig: config } : {}),
+      effectiveLevelingDb: levelingDb,
+      resolvedIrPath: irPath,
+      sessionId,
+    });
+    this.activeToken = token;
+
+    request.onDispatch?.();
+    request.onLocalSession?.({
+      event: 'DISPATCHED',
+      generation,
+      sessionId,
+      isConfirmed: () => this.activeSessionId === sessionId,
+      isOwned: () => this.activeSessionId === sessionId,
+    });
+
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    try {
+      await client.setAvTransportUri(publicUrl, {
+        title: request.metadata.title,
+        artist: request.metadata.artists.join(' / '),
+        album: request.metadata.album,
+        ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+        mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+        seekable: !useDspStream,
+        ...(useDspStream ? { bitsPerSample: 24 } : {}),
+        channels: 2,
+      });
+      request.onStartupStage?.('roon-session-began');
+      request.onLocalSession?.({
+        event: 'SESSION',
+        generation,
+        sessionId,
+        isConfirmed: () => this.activeSessionId === sessionId,
+        isOwned: () => this.activeSessionId === sessionId,
+      });
+      await client.play();
+    } catch (error) {
+      this.mediaServer.revokeStream(token);
+      this.activeToken = undefined;
+      this.activeSessionId = undefined;
+      this.activeRequest = undefined;
+      this.transportState = 'stopped';
+      throw new BridgeError(
+        'ROON_MEDIA_ERROR',
+        error instanceof Error ? error.message : 'UPnP 网播设备启动播放失败',
+        { httpStatus: 502 },
+      );
+    }
+
+    this.transportState = 'playing';
+    this.revision++;
+    request.onStartupStage?.('roon-playing');
+    request.onLocalSession?.({
+      event: 'PLAYING',
+      generation,
+      sessionId,
+      isConfirmed: () => this.activeSessionId === sessionId,
+      isOwned: () => this.activeSessionId === sessionId,
+    });
+
+    if (device.renderingControlUrl) {
+      void this.refreshDeviceVolume(device);
+    }
+
+    if (!useDspStream) {
+      const directTelemetry: AudioEngineTelemetry = {
+        backend: 'upnp',
+        zoneId: this.selectedZoneId ?? null,
+        deviceName: device.friendlyName,
+        state: 'playing',
+        inputFormat: `${formatHint.toUpperCase()} 原生无损源`,
+        outputFormat: `UPnP 原样无损直传 → ${device.friendlyName}`,
+        inputSampleRateHz: null,
+        outputSampleRateHz: null,
+        bitPerfect: true,
+        exclusiveActive: false,
+        integerModeActive: false,
+        dopActive: false,
+        appliedLevelingDb: 0,
+        appliedHeadroomDb: 0,
+        peakDbLeft: -120,
+        peakDbRight: -120,
+        clippedSamples: 0,
+        stages: [
+          { id: 'source', label: '音源输入', detail: `${formatHint.toUpperCase()} 无损文件/流`, kind: 'source', quality: 'lossless' },
+          { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: 'lossless' },
+          { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: 'lossless' },
+        ],
+      };
+      this.engine.setTelemetry(directTelemetry);
+      this.telemetryChangeHandler?.(directTelemetry);
+    }
+
+    this.startPolling(device, sessionId, generation);
+  }
+
+  async pause(_options?: RoonOperationOptions): Promise<void> {
+    const device = this.getSelectedDevice();
+    if (!device || !this.activeSessionId) return;
+    if (this.activeUseDspStream) this.engine.pause();
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    await client.pause();
+    this.transportState = 'paused';
+    this.revision++;
+    this.activeRequest?.onLocalSession?.({
+      event: 'PAUSED',
+      generation: this.activeGeneration,
+      sessionId: this.activeSessionId,
+      isConfirmed: () => true,
+      isOwned: () => true,
+    });
+  }
+
+  async resume(_options?: RoonOperationOptions): Promise<void> {
+    const device = this.getSelectedDevice();
+    if (!device || !this.activeSessionId) return;
+    if (this.activeUseDspStream) this.engine.resume();
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    await client.play();
+    this.transportState = 'playing';
+    this.revision++;
+    this.activeRequest?.onLocalSession?.({
+      event: 'PLAYING',
+      generation: this.activeGeneration,
+      sessionId: this.activeSessionId,
+      isConfirmed: () => true,
+      isOwned: () => true,
+    });
+  }
+
+  async seek(positionMs: number, _options?: RoonOperationOptions): Promise<void> {
+    const device = this.getSelectedDevice();
+    if (!device || !this.activeSessionId) return;
+    const clamped = Math.max(0, Math.round(positionMs));
+    if (this.activeUseDspStream) {
+      // Server-side seek for live DSP WAV stream (re-opens stream at target offset!)
+      await this.reopenActiveStreamAt(clamped);
+    } else {
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+      await client.seekMs(clamped);
+      this.positionMs = clamped;
+      this.revision++;
+    }
+    if (this.selectedZoneId) {
+      this.timeHandler?.({
+        positionMs: this.positionMs,
+        source: 'audio-input',
+        zoneId: this.selectedZoneId,
+        revision: this.revision,
+        playbackEpoch: this.activeGeneration,
+      });
+    }
+  }
+
+  getVolume(): VolumeSnapshot {
+    const device = this.getSelectedDevice();
+    if (!device) return { zoneId: '', outputs: [] };
+    if (!device.renderingControlUrl) {
+      return { zoneId: this.zoneIdForUdn(device.udn), outputs: [] };
+    }
+    const cached = this.cachedVolumeByUdn.get(device.udn) ?? { volume: 100, muted: false };
+    return {
+      zoneId: this.zoneIdForUdn(device.udn),
+      outputs: [
+        {
+          outputId: device.udn,
+          name: `${device.friendlyName}（UPnP 音量）`,
+          type: 'number',
+          min: 0,
+          max: 100,
+          step: 1,
+          value: cached.volume,
+          muted: cached.muted,
+        },
+      ],
+    };
+  }
+
+  async setVolume(request: VolumeRequest): Promise<VolumeSnapshot> {
+    const device = this.getSelectedDevice();
+    if (!device) return { zoneId: '', outputs: [] };
+    if (device.renderingControlUrl) {
+      const prev = this.cachedVolumeByUdn.get(device.udn) ?? { volume: 100, muted: false };
+      let nextVol = prev.volume;
+      if (request.how === 'absolute') {
+        nextVol = Math.max(0, Math.min(100, Math.round(request.value)));
+      } else if (request.how === 'relative') {
+        nextVol = Math.max(0, Math.min(100, Math.round(prev.volume + request.value)));
+      }
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+      await client.setVolume(nextVol).catch(() => {});
+      const muted = nextVol === 0;
+      if (muted !== prev.muted) {
+        await client.setMute(muted).catch(() => {});
+      }
+      this.cachedVolumeByUdn.set(device.udn, { volume: nextVol, muted });
+    }
+    return this.getVolume();
+  }
+
+  getSelectedZonePlaybackState(): RoonNativePlaybackState | undefined {
+    return this.selectedZoneId ? this.transportState : undefined;
+  }
+
+  getSelectedZonePlaybackObservation(): RoonPlaybackObservation | undefined {
+    if (!this.selectedZoneId) return undefined;
+    return {
+      revision: this.revision,
+      zoneId: this.selectedZoneId,
+      state: this.transportState,
+      positionMs: this.positionMs,
+      ...(this.activeRequest
+        ? {
+            nowPlaying: {
+              title: this.activeRequest.metadata.title,
+              artist: this.activeRequest.metadata.artists.join(' / '),
+              album: this.activeRequest.metadata.album,
+              ...(this.activeRequest.metadata.durationMs !== undefined ? { durationMs: this.activeRequest.metadata.durationMs } : {}),
+            },
+          }
+        : {}),
+      canNext: true,
+      canPrevious: true,
+    };
+  }
+
+  getActivePlaybackEpoch(): number | undefined {
+    return this.activeSessionId ? this.activeGeneration : undefined;
+  }
+
+  getState(): RoonState {
+    const device = this.getSelectedDevice();
+    return {
+      status: this.transportState === 'playing' ? 'playing' : this.transportState === 'paused' ? 'paused' : 'ready',
+      coreName: 'Mousa UPnP 局域网直推',
+      ...(device ? { selectedZoneId: this.zoneIdForUdn(device.udn), selectedZoneName: `[UPnP 网播] ${device.friendlyName}` } : {}),
+      transportState: this.transportState,
+      canPause: this.transportState === 'playing',
+      canResume: this.transportState === 'paused',
+    };
+  }
+
+  private startPolling(device: DiscoveredUpnpRenderer, sessionId: string, generation: number): void {
+    this.stopPolling();
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    let sawPlaying = false;
+    let consecutiveStopped = 0;
+
+    this.pollTimer = setInterval(() => {
+      if (this.activeSessionId !== sessionId) {
+        this.stopPolling();
+        return;
+      }
+      void (async () => {
+        try {
+          const [tInfo, pInfo] = await Promise.all([client.getTransportInfo(), client.getPositionInfo()]);
+          if (this.activeSessionId !== sessionId) return;
+
+          if (tInfo.state === 'PLAYING') {
+            sawPlaying = true;
+            consecutiveStopped = 0;
+            this.transportState = 'playing';
+            this.positionMs = this.activeUseDspStream
+              ? this.activeDspSeekOffsetMs + pInfo.relTimeMs
+              : pInfo.relTimeMs;
+            this.timeHandler?.({
+              positionMs: this.positionMs,
+              source: 'audio-input',
+              zoneId: this.zoneIdForUdn(device.udn),
+              revision: ++this.revision,
+              playbackEpoch: generation,
+              ...(this.activeRequest
+                ? {
+                    nowPlaying: {
+                      title: this.activeRequest.metadata.title,
+                      artist: this.activeRequest.metadata.artists.join(' / '),
+                      album: this.activeRequest.metadata.album,
+                      ...((pInfo.trackDurationMs || this.activeRequest.metadata.durationMs) !== undefined
+                        ? { durationMs: this.activeRequest.metadata.durationMs ?? pInfo.trackDurationMs }
+                        : {}),
+                    },
+                  }
+                : {}),
+            });
+          } else if (tInfo.state === 'PAUSED_PLAYBACK') {
+            if (this.transportState !== 'paused') {
+              this.transportState = 'paused';
+              this.revision++;
+              this.activeRequest?.onLocalSession?.({
+                event: 'PAUSED',
+                generation,
+                sessionId,
+                isConfirmed: () => true,
+                isOwned: () => true,
+              });
+            }
+          } else if (tInfo.state === 'STOPPED' || tInfo.state === 'NO_MEDIA_PRESENT') {
+            consecutiveStopped++;
+            if (sawPlaying || consecutiveStopped >= 6) {
+              this.stopPolling();
+              const req = this.activeRequest;
+              const expectedDur = req?.metadata.durationMs ?? pInfo.trackDurationMs ?? 0;
+              // Distinguish natural end (near track end) vs external user Stop on Aurender Conductor!
+              const reachedNaturalEnd =
+                sawPlaying && (expectedDur <= 0 || this.positionMs + 4_500 >= expectedDur);
+              const reason: RoonTerminalReason = !sawPlaying
+                ? 'media_error'
+                : reachedNaturalEnd
+                  ? 'ended'
+                  : 'stopped';
+              if (this.activeToken) {
+                this.mediaServer.revokeStream(this.activeToken);
+                this.activeToken = undefined;
+              }
+              this.activeSessionId = undefined;
+              this.activeRequest = undefined;
+              this.transportState = 'stopped';
+              this.revision++;
+              req?.onLocalSession?.({
+                event: 'ENDED',
+                generation,
+                sessionId,
+                isConfirmed: () => true,
+                isOwned: () => false,
+              });
+              this.terminalHandler?.(reason);
+            }
+          }
+        } catch (err) {
+          this.logger.debug('upnp_poll_transient_error', {
+            message: err instanceof Error ? err.message : 'unknown',
+          });
+        }
+      })();
+    }, 1_000);
+    this.pollTimer.unref();
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  private handleEngineTelemetry(raw: NativeEngineRawTelemetry): void {
+    if (raw.sessionId !== this.activeSessionId || !this.selectedZoneId) return;
+    const device = this.getSelectedDevice();
+    const config = this.effectiveConfig();
+    const patched: NativeEngineRawTelemetry = {
+      ...raw,
+      backend: 'upnp',
+      deviceName: device?.friendlyName ?? 'UPnP Renderer',
+    };
+    const pub = rawToPublicTelemetry(
+      patched,
+      this.selectedZoneId,
+      this.transportState === 'playing' ? 'playing' : 'paused',
+      config,
+    );
+    this.engine.setTelemetry(pub);
+    this.telemetryChangeHandler?.(pub);
+  }
+
+  private handleEngineError(sessionId: string, _message: string): void {
+    if (!this.activeSessionId || (sessionId !== '*' && sessionId !== this.activeSessionId)) return;
+    this.stopPolling();
+    const req = this.activeRequest;
+    const gen = this.activeGeneration;
+    const prevSid = this.activeSessionId;
+    if (this.activeToken) {
+      this.mediaServer.revokeStream(this.activeToken);
+      this.activeToken = undefined;
+    }
+    this.activeSessionId = undefined;
+    this.activeRequest = undefined;
+    this.transportState = 'stopped';
+    this.revision++;
+    req?.onLocalSession?.({
+      event: 'ENDED',
+      generation: gen,
+      sessionId: prevSid,
+      isConfirmed: () => true,
+      isOwned: () => false,
+    });
+    const errTel: AudioEngineTelemetry = {
+      ...this.engine.getTelemetry(),
+      state: 'error',
+    };
+    this.engine.setTelemetry(errTel);
+    this.telemetryChangeHandler?.(errTel);
+    this.terminalHandler?.('media_error');
+  }
+}

@@ -32,6 +32,8 @@ import { createLocalWorkbenchMainRecovery, type LocalWorkbenchMainRecovery } fro
 import { readDatasetWorkbenchNativeConfiguration } from './dataset-owner-bootstrap.js'
 import { createLocalWorkbenchService, createLocalWorkbenchNameMainBridge, createLocalWorkbenchMainAssembly, createLocalWorkbenchManagementBoundary, createLocalWorkbenchTransportOwner, LocalWorkbenchMainBoundaryError, type LocalWorkbenchOwnerPorts, type LocalWorkbenchRootMainAuthor } from './local-library-workbench/service.js'
 import { installLocalArtworkHandlers } from './local-artwork-ipc.js'
+import { installAudioEngineHandlers } from './audio-engine-ipc.js'
+import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
 import { createMobileBonjourPublisher } from './mobile-bonjour.js'
@@ -2439,6 +2441,27 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:import-snapshot', (event, payload: unknown) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.importSnapshot', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.importSnapshot'])),
   )
+  installAudioEngineHandlers({
+    handle: (channel, handler) => registerPerformanceHandler(channel, handler),
+    invokeCore,
+    requireTrusted: requireTrustedRenderer,
+    fail: (code, message) => publicIpcFailure(code, message),
+    supervisor,
+    getDataDirectory: () => coreDataDirectory ?? null,
+    resolveBinaryPath: () => resolveDesktopAudioEngineBinaryPath({ packaged: app.isPackaged }),
+    pickIrDialog: async (event) => {
+      const target = requireTrustedRenderer(event)
+      if (event.senderFrame !== target.webContents.mainFrame) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '仅允许主页面触发脉冲响应文件选择器。')
+      }
+      const res = await dialog.showOpenDialog(target, {
+        title: '选择 REW / 声学卷积脉冲响应 WAV 文件',
+        properties: ['openFile'],
+        filters: [{ name: 'WAV 脉冲响应音频', extensions: ['wav'] }],
+      })
+      return { canceled: res.canceled, filePaths: res.filePaths }
+    },
+  })
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )
@@ -2693,7 +2716,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       ...buildBrowserWindowWebPreferences(),
       ...(isUiE2e ? { backgroundThrottling: false } : {}),
       preload: path.join(currentDirectory, '../preload/index.cjs'),
-      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
+      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
     },
   })
   mainWindow = window
@@ -3393,6 +3416,9 @@ async function bootstrap(): Promise<void> {
       getVolume: () => supervisor.request('roon.volume.get', {}),
       setVolume: (request) => supervisor.request('roon.volume.set', request),
       getPlaybackState: () => supervisor.request('playback.getState', {}),
+      getAudioEngineSnapshot: () => supervisor.request('audioEngine.getSnapshot', {}).catch(() => null),
+      applyAudioPreset: (presetId) => supervisor.request('audioEngine.applyPreset', { presetId }),
+      updateAudioConfig: (config) => supervisor.request('audioEngine.updateConfig', { config }),
       pause: () => supervisor.request('playback.pause', {}),
       resume: () => supervisor.request('playback.resume', {}),
       next: () => supervisor.request('playback.next', {}),

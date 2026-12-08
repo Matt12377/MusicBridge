@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import type { LocalFileLyricsContext } from '../lyrics/coordinator.js';
 import { emptyLyricsSnapshot } from '../netease/lyrics.js';
@@ -220,6 +221,30 @@ const SKIPPABLE_QUEUE_ERRORS = new Set([
 const MAX_QUEUE_ITEMS = MAX_PLAYBACK_QUEUE_ITEMS;
 const QUEUE_HYDRATION_INLINE_LIMIT = 20;
 const QUEUE_HYDRATION_CONCURRENCY = 2;
+
+function isAudioEngineLocalCore(coreId: string | undefined): boolean {
+  return coreId === 'mousa-local-audio' || coreId === 'mousa-upnp';
+}
+
+function segmentBoundsMs(
+  segment: import('@music-bridge/contracts').LocalTrackSegment | null | undefined,
+): { startMs?: number; endMs?: number } {
+  if (!segment) return {};
+  try {
+    const rate = BigInt(segment.timebaseHz);
+    const start = BigInt(segment.startFrame);
+    const end = BigInt(segment.endFrameExclusive);
+    if (rate <= 0n || end <= start) return {};
+    const startMs = (start * 1000n + rate / 2n) / rate;
+    const endMs = (end * 1000n + rate / 2n) / rate;
+    if (startMs > BigInt(Number.MAX_SAFE_INTEGER) || endMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+      return {};
+    }
+    return { startMs: Number(startMs), endMs: Number(endMs) };
+  } catch {
+    return {};
+  }
+}
 
 function normalizeQueueItem(input: QueueInput): QueueItem {
   const preferenceInput = input.qualityPreference ?? input.quality;
@@ -808,7 +833,8 @@ export class BridgeController {
       current();const port=this.dependencies.localSources;if(!port?.materializeMBEdition)throw this.cancelled();
       const snapshot=await port.materializeMBEdition(request);current();
       if(snapshot.edition.id!==request.editionId||snapshot.edition.revision!==request.expectedRevision||snapshot.sources.length===0||snapshot.sources.length>MAX_QUEUE_ITEMS)throw this.cancelled();
-      if(snapshot.sources.some(source=>source.snapshot.segment!==null))throw new BridgeError('BAD_REQUEST','LOCAL_SEGMENT_UNSUPPORTED',{httpStatus:409});
+      const allowsSegments = isAudioEngineLocalCore(target?.target.core_id);
+      if(!allowsSegments && snapshot.sources.some(source=>source.snapshot.segment!==null))throw new BridgeError('BAD_REQUEST','LOCAL_SEGMENT_UNSUPPORTED',{httpStatus:409});
       const items:QueueItem[]=snapshot.sources.map(source=>({entryId:randomUUID(),trackId:source.snapshot.trackId,qualityPreference:'auto',resolvedSource:'local_file',local:localQueueIdentity(source),logicalSource:structuredClone(source),edition:{...snapshot.edition},preflight:{state:'NEEDS_REVALIDATION',reason:null}}));
       if(request.action==='PLAY_NOW'){
         await this.stopActive();current();const replacementId=randomUUID();await this.persistQueue(items,0,replacementId);this.queueId=replacementId;this.queue=items;this.queueIndex=0;this.queueProjectionDirty=true;current();await this.startQueueIndex(0,false,undefined,true);current();
@@ -974,7 +1000,8 @@ export class BridgeController {
         this.localGuardSuccess('ALBUM_MATERIALIZE');
         guardIntent();
         this.localGuardSync('ALBUM_VALIDATE',()=>{if(Date.now()>=expiresAtMs||this.localGuardRejects('targetMatch',!target.isCurrent())||this.localGuardRejects('sourceMatch',!port.isLocalSourceCurrent?.())||this.localGuardRejects('snapshotMatch',!isLocalAlbumQueueSnapshot(value,request)))throw this.cancelled();});
-        if((value as LocalSelectionQueueSnapshot).sources.some(source=>source.snapshot.segment!==null))return {status:'unsupported' as const,reason:'LOCAL_SEGMENT_UNSUPPORTED' as const};
+        const allowsSegments = isAudioEngineLocalCore(target.target.core_id);
+        if(!allowsSegments && (value as LocalSelectionQueueSnapshot).sources.some(source=>source.snapshot.segment!==null))return {status:'unsupported' as const,reason:'LOCAL_SEGMENT_UNSUPPORTED' as const};
         albumQueue=value as LocalSelectionQueueSnapshot;
       }
       // 票据仍只接收点击曲的原九字段；整组仅保存逻辑快照，按当前/下一曲原上限解析。
@@ -1346,9 +1373,24 @@ export class BridgeController {
       this.localPhase(owner,'SUBMITTING');this.notifyPlaybackChanged();
       this.localGuardSuccess('LEASE_REGISTER');
       let gatewayStage:RoonGatewayStage='none';
+      const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
+      const segBounds = segmentBoundsMs(capture.facts.track.segment);
+      const segSuffix = segBounds.startMs !== undefined || segBounds.endMs !== undefined
+        ? `@${segBounds.startMs ?? 0}-${segBounds.endMs ?? 0}`
+        : '';
+      const localFilePath = path.join(capture.facts.sourceRoot.path, capture.facts.relative);
+      const relativePath = `${capture.facts.relative.normalize('NFC')}${segSuffix}`;
+      const preferAlbumLeveling = this.shouldPreferAlbumLeveling(metadata.album);
       this.localGuardEnter('SDK_SUBMIT');
       await this.device(()=>{this.assertLocal(owner);return this.dependencies.roon.play({...this.ownerOptions(owner),mediaUrl:this.dependencies.gateway.localStreamUrl(registration!.token,stage=>{gatewayStage=stage;},
-        local.evidence?{diagnosticId:local.evidence.diagnosticId,isCurrent:()=>this.localCurrent(owner),isOwned:()=>local.session?.isConfirmed()===true && local.isOwned?.()===true}:undefined),iconUrl:this.dependencies.gateway.iconUrl(),metadata,
+        local.evidence?{diagnosticId:local.evidence.diagnosticId,isCurrent:()=>this.localCurrent(owner),isOwned:()=>local.session?.isConfirmed()===true && local.isOwned?.()===true}:undefined,
+        { preferLoopback }),iconUrl:this.dependencies.gateway.iconUrl(),metadata,
+        ...(capture.format ? { formatHint: capture.format } : {}),
+        localFilePath,
+        relativePath,
+        ...(segBounds.startMs !== undefined ? { segmentStartMs: segBounds.startMs } : {}),
+        ...(segBounds.endMs !== undefined ? { segmentEndMs: segBounds.endMs } : {}),
+        preferAlbumLeveling,
         ...(this.dependencies.localPlaybackDiagnostics ? {onLocalDiagnostic:this.dependencies.localPlaybackDiagnostics()} : {}),
         gatewayStage:()=>gatewayStage,
         onDispatch:()=>{this.assertLocal(owner);owner.dispatched=true;this.localObservation={...this.localObservation!,delivery_state:'UNKNOWN'};this.localPhase(owner,'AWAITING_ROON');},
@@ -2504,6 +2546,14 @@ export class BridgeController {
     return this.playbackGeneration;
   }
 
+  private shouldPreferAlbumLeveling(currentAlbum: string | undefined): boolean {
+    const album = currentAlbum?.trim().toLowerCase();
+    if (!album) return false;
+    const prevAlbum = this.queue[this.queueIndex - 1]?.track?.album?.trim().toLowerCase();
+    const nextAlbum = this.queue[this.queueIndex + 1]?.track?.album?.trim().toLowerCase();
+    return prevAlbum === album || nextAlbum === album;
+  }
+
   getState(): BridgeState {
     return {
       neteaseConfigured: this.dependencies.netease.configured,
@@ -2780,6 +2830,8 @@ export class BridgeController {
     };
 
     try {
+      const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
+      const preferAlbumLeveling = this.shouldPreferAlbumLeveling(metadata.album);
       await this.device(() => {
         this.guardOwner(owner);
         return this.dependencies.roon.play({
@@ -2791,9 +2843,12 @@ export class BridgeController {
           (stage) => {
             gatewayStage = stage;
           },
+          { preferLoopback },
         ),
         iconUrl: this.dependencies.gateway.iconUrl(),
         metadata,
+        ...(initialStream.format ? { formatHint: initialStream.format } : {}),
+        preferAlbumLeveling,
         gatewayStage: () => gatewayStage,
         ...(startupTrace
           ? {

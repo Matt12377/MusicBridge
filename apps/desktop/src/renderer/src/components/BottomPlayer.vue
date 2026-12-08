@@ -10,6 +10,7 @@ import TrackArtwork from './TrackArtwork.vue'
 import PlayerReferenceIcon from './player/PlayerReferenceIcon.vue'
 import type { ZoneLifecycleStatus } from '../zone-lifecycle.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
+import { useAudioEngine } from '../composables/useAudioEngine.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -32,11 +33,26 @@ const emit = defineEmits<{
   'cycle-repeat': []
   'open-now-playing': []
   'open-queue': []
+  'open-audio-dsp': []
   'select-zone': [zoneId: string]
   'update:selected-quality': [quality: PlaybackQualityPreference]
 }>()
 
 const mousaHeart = inject(mousaHeartKey, undefined)
+const audioEngine = useAudioEngine()
+const audioDspStatusClass = computed(() => {
+  if (audioEngine.telemetry.value.clippedSamples > 0) return 'is-clip'
+  if (audioEngine.config.value.output.pureDirect || audioEngine.recordingPureDirectLocked.value) return 'is-pure'
+  if (audioEngine.isDspEngaged.value) return 'is-engaged'
+  return ''
+})
+const audioDspTitle = computed(() => {
+  if (audioEngine.telemetry.value.clippedSamples > 0) return '打开 64-bit 音频调音台（检测到数字削波）'
+  if (audioEngine.recordingPureDirectLocked.value) return '打开 64-bit 音频调音台（录音锁定 Pure Direct）'
+  if (audioEngine.config.value.output.pureDirect) return '打开 64-bit 音频调音台（Pure Direct 纯直通）'
+  if (audioEngine.isDspEngaged.value) return '打开 64-bit 音频调音台（DSP 调音运行中）'
+  return '打开 64-bit 音频调音台（PEQ · 等响度 · 房间卷积）'
+})
 
 const currentHeartInput = computed(() => {
   if (!props.currentTrack) return null
@@ -147,8 +163,20 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
     </div>
 
     <div class="player-meta">
+      <button
+        v-if="audioEngine.available.value"
+        type="button"
+        class="player-inspector-button player-dsp-button"
+        :class="audioDspStatusClass"
+        aria-label="打开 64-bit 音频调音台"
+        :title="audioDspTitle"
+        @click="emit('open-audio-dsp')"
+      >
+        <PlayerReferenceIcon name="dsp" :size="24" />
+        <i v-if="audioDspStatusClass" class="player-dsp-dot" :class="audioDspStatusClass" aria-hidden="true"></i>
+      </button>
       <button type="button" class="player-inspector-button" aria-label="打开播放队列" @click="emit('open-queue')"><PlayerReferenceIcon name="queue" :size="26" /></button>
-      <ZoneControl :zones="zones" :selected-zone="selectedZone" :roon-status="roonStatus" :zone-status="zoneStatus" @select="emit('select-zone', $event)">
+      <ZoneControl :zones="zones" :selected-zone="selectedZone" :roon-status="roonStatus" :zone-status="zoneStatus" @select="emit('select-zone', $event)" @open-audio-dsp="emit('open-audio-dsp')">
         <template #icon><PlayerReferenceIcon name="airplay" :size="26" /></template>
       </ZoneControl>
       <VolumeControl :zone-id="selectedZone?.zoneId"><template #icon><PlayerReferenceIcon name="volume" :size="26" /></template></VolumeControl>
@@ -157,3 +185,27 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
 </template>
 
 <style src="./player/reference-player.css"></style>
+<style scoped>
+.player-dsp-button {
+  position: relative;
+}
+.player-dsp-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+.player-dsp-dot.is-pure {
+  background: var(--mb-success, #2ab673);
+}
+.player-dsp-dot.is-engaged {
+  background: var(--mb-accent);
+}
+.player-dsp-dot.is-clip {
+  background: var(--mb-danger, #ff453a);
+  box-shadow: 0 0 6px var(--mb-danger, #ff453a);
+}
+</style>

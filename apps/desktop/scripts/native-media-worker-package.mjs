@@ -36,9 +36,29 @@ export async function captureNativeMediaWorker(appDirectory, { requireRelease = 
   if (requireRelease && buildProfile !== 'release') throw new Error('开发版媒体 Worker 不能进入正式安装包，请先执行正式构建。');
   return { schemaVersion: 1, protocolVersion: 1, binarySha256: binary.sha256, platform: process.platform, arch: process.arch };
 }
+export async function captureNativeAudioEngine(appDirectory) {
+  if (process.platform !== 'darwin') return null;
+  const root = path.join(appDirectory, 'native', 'audio-engine', `${process.platform}-${process.arch}`);
+  const manifestRaw = await regular(path.join(root, 'manifest.json'), 16 * 1024);
+  const manifest = JSON.parse(manifestRaw.toString('utf8'));
+  if (
+    manifest.schemaVersion !== 1
+    || typeof manifest.binarySha256 !== 'string'
+    || !/^[a-f0-9]{64}$/u.test(manifest.binarySha256)
+  ) {
+    throw new Error('64-bit 原生音频引擎 manifest.json 校验失败，请重新运行 build-audio-engine.mjs。');
+  }
+  const bytes = await regular(path.join(root, 'bin', 'mousa-audio-engine'), 64 * 1024 * 1024);
+  if (digest(bytes) !== manifest.binarySha256) {
+    throw new Error('64-bit 原生音频引擎二进制 SHA-256 与 manifest 不一致，禁止打包。');
+  }
+  return { schemaVersion: 1, binarySha256: manifest.binarySha256 };
+}
+
 export default async function beforePack(context) {
   await cueBeforePack(context);
   const directory = await realpath(context.packager.info.appDir), actual = await captureNativeMediaWorker(directory);
   const compiled = JSON.parse(await readFile(path.join(directory, 'dist', 'main', 'media-worker-build.json'), 'utf8'));
   if (JSON.stringify(compiled) !== JSON.stringify(actual)) fail();
+  await captureNativeAudioEngine(directory);
 }

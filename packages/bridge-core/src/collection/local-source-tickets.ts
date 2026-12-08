@@ -37,14 +37,28 @@ export function createLocalSourceTickets(repository: CollectionRepository, epoch
       const facts = read(selection), effective = repository.localCatalog.metadata(facts.track.id).effective;
       const current = repository.localScan.privateCurrentFileState(facts.root.id, facts.relative)?.value;
       const technical = current?.outcome === 'accepted' && current.signature === facts.observation?.signature
-        && current.assetId === facts.asset.id && current.trackId === facts.track.id ? current.readFacts?.technical : undefined;
+        && current.assetId === facts.asset.id && (current.trackId === facts.track.id || facts.track.segment !== null) ? current.readFacts?.technical : undefined;
       const parameters = technical ? { container: technical.container, codec: technical.codec, lossless: technical.lossless, sampleRateHz: technical.sampleRateHz,
         channels: technical.channels, bitsPerSample: technical.bitsPerSample, durationMs: technical.durationSeconds === null ? null : Math.round(technical.durationSeconds * 1000), evidence: technical.evidence } : undefined;
       const fileParameters = isFileAudioParameters(parameters) ? parameters : undefined;
+      let resolvedDurationMs = fileParameters?.durationMs !== undefined && fileParameters.durationMs !== null
+        ? fileParameters.durationMs
+        : undefined;
+      if (facts.track.segment !== null) {
+        try {
+          const rate = BigInt(facts.track.segment.timebaseHz);
+          const start = BigInt(facts.track.segment.startFrame);
+          const end = BigInt(facts.track.segment.endFrameExclusive);
+          if (rate > 0n && end > start) {
+            const dur = ((end - start) * 1000n + rate / 2n) / rate;
+            if (dur <= BigInt(Number.MAX_SAFE_INTEGER)) resolvedDurationMs = Number(dur);
+          }
+        } catch { /* keep fallback duration */ }
+      }
       const fence = LocalSourceFence.create(), result: LocalSourceCaptureResult = {
         ticketId: randomUUID(), epoch, datasetId, buffer: fence.buffer, facts,
         metadata: { id: facts.track.id, title: effective.title || path.basename(facts.relative,path.extname(facts.relative)), artists: effective.artist ? [effective.artist] : [], album: effective.album || '',
-          ...(fileParameters?.durationMs !== undefined && fileParameters.durationMs !== null ? { durationMs: fileParameters.durationMs } : {}) },
+          ...(resolvedDurationMs !== undefined ? { durationMs: resolvedDurationMs } : {}) },
         format: path.extname(facts.relative).slice(1).toLowerCase(),
         ...(fileParameters ? {fileParameters} : {}),
       };

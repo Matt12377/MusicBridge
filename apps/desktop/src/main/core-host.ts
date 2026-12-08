@@ -8,6 +8,7 @@ import type { OptionalRustReadonlyManager } from '../../../../packages/bridge-co
 import { installCollectionReadonlyCoreBridge, type CollectionReadonlyCoreParent } from './collection-readonly-core-bridge.js'
 import { physicalResourceLocks } from '../../../../packages/bridge-core/src/stream/physical-resource-locks.js'
 import { createDatasetOwnerReadRevocation } from '../../../../packages/bridge-core/src/collection/dataset-owner-read-revocation.js'
+import { resolveDesktopAudioEngineBinaryPath, resolveDesktopCueFfmpegPath } from './audio-engine-binary.js'
 
 /** Rust 能力只由同进程可信源码显式传入，不从环境、父启动数据或公开 IPC 选择。 */
 export interface DesktopCoreHostOptions {
@@ -68,10 +69,16 @@ export function runDesktopCoreHost(options: DesktopCoreHostOptions = {}): Promis
     }
   }
   const args = [env, undefined, undefined, undefined, null, createDatasetOwner] as const
-  // 只由可信桌面入口启用已配对 Core 的 LAN 媒体，不从父环境或 Renderer 取权限。
+  // 只由可信桌面入口启用已配对 Core 的 LAN 媒体与 SHA-256 校验的 64-bit 原生音频引擎，不从父环境或 Renderer 取权限。
   if (env.MUSIC_BRIDGE_CORE_TEST_MODE !== '1' && env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development') {
     return run(...args, options.rustReadonlyCollection, options.onRustReadonlyCoreController, options.createRustReadonlyCollection,
-      { enableRoonLanMedia: true })
+      {
+        enableRoonLanMedia: true,
+        audioEngine: {
+          binaryPath: resolveDesktopAudioEngineBinaryPath(),
+          ffmpegPath: resolveDesktopCueFfmpegPath(),
+        },
+      })
   }
   // 原入口维持恰六参数；显式能力仍由 utility 的既有准入和清理规则处理。
   if (options.createRustReadonlyCollection !== undefined) {

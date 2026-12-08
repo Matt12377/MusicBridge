@@ -25,6 +25,9 @@ export class LocalSourcePreparationError extends Error {
 const fail = (code: LocalSourcePreparationError['code']): never => { throw new LocalSourcePreparationError(code); };
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const sameTarget = (a: LocalPlayTarget, b: LocalPlayTarget): boolean => a.core_id === b.core_id && a.zone_id === b.zone_id;
+export function isAudioEngineLocalCoreId(coreId: string | undefined): boolean {
+  return coreId === 'mousa-local-audio' || coreId === 'mousa-upnp';
+}
 function rootShape(v: unknown, expectedId: string): v is RootCapability {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
   const r = v as Record<string, unknown>, required = ['id','path','dev','ino','authorized','label'];
@@ -49,7 +52,8 @@ function facts(repository: CollectionRepository, request: LocalFactSelection): L
   const observed = repository.localScan.privateFileState(root.id, locator.relative)
     ? repository.localScan.privateCurrentFileState(root.id, locator.relative) : null;
   let observation: LocalSourceObservation | undefined;
-  if (observed?.value.outcome === 'accepted' && observed.value.assetId === asset.id && observed.value.trackId === track.id) {
+  if (observed?.value.outcome === 'accepted' && observed.value.assetId === asset.id
+    && (observed.value.trackId === track.id || track.segment !== null)) {
     const job = repository.localScan.get(observed.jobId);
     if (job.rootRevision === root.revision && job.sourceRootId === sourceRoot.id) observation = {
       signature: observed.value.signature, assetId: asset.id, trackId: track.id, libraryRootId: root.id, sourceRootId: sourceRoot.id,
@@ -63,12 +67,18 @@ function facts(repository: CollectionRepository, request: LocalFactSelection): L
 /** Owner只证明目录/观察事实，Core目标权威另由原Adapter与Controller绑定。 */
 export function captureLocalFactsReadonly(request: LocalPlayRequest, repository: CollectionRepository): LocalSourceFacts {
   if (!isLocalPlayRequest(request)) return fail('INVALID_REQUEST');
-  return captureLocalFactsByIdentityReadonly(request, repository);
+  return captureLocalFactsByIdentityReadonly(request, repository, {
+    allowSegment: isAudioEngineLocalCoreId(request.target.core_id),
+  });
 }
 /** 手机读取由真实目录身份授权，不构造家庭 Roon target 或动作。 */
-export function captureLocalFactsByIdentityReadonly(request: LocalFactSelection, repository: CollectionRepository): LocalSourceFacts {
+export function captureLocalFactsByIdentityReadonly(
+  request: LocalFactSelection,
+  repository: CollectionRepository,
+  options?: { allowSegment?: boolean },
+): LocalSourceFacts {
   const before = facts(repository, request), after = facts(repository, request);
-  if(after.track.segment!==null)return fail('SEGMENT_UNSUPPORTED');
+  if (after.track.segment !== null && options?.allowSegment !== true) return fail('SEGMENT_UNSUPPORTED');
   if (!same(before, after) || !after.observation) return fail('FACTS_CHANGED');
   return after;
 }

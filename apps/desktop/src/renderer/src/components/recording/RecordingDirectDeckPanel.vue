@@ -81,7 +81,9 @@ async function refreshZones(): Promise<void> {
   error.value = ''
   try {
     const result = await api.listZones()
-    zones.value = result.zones.map(z => ({ zoneId: z.zoneId, displayName: z.displayName, selected: !!z.selected }))
+    zones.value = result.zones
+      .filter(z => !z.zoneId.startsWith('mousa-dac:') && !z.zoneId.startsWith('mousa-upnp:'))
+      .map(z => ({ zoneId: z.zoneId, displayName: z.displayName, selected: !!z.selected }))
     if (!selectedZoneId.value || !zones.value.some(z => z.zoneId === selectedZoneId.value)) {
       selectedZoneId.value = ''
     }

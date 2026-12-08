@@ -50,6 +50,13 @@ export interface RoonPlayRequest extends RoonOperationOptions {
   mediaUrl: string;
   iconUrl: string;
   metadata: TrackMetadata;
+  /** 可选内部源提示（供原生音频引擎 / UPnP 使用，不进入公开 IPC）。 */
+  formatHint?: string;
+  localFilePath?: string;
+  relativePath?: string;
+  segmentStartMs?: number;
+  segmentEndMs?: number;
+  preferAlbumLeveling?: boolean;
   gatewayStage?: () => RoonGatewayStage;
   onStartupStage?: (stage: 'roon-session-began' | 'roon-playing') => void;
   /** 首个实际SDK写入前同步登记，取消或Zone变化时可以拒绝派发。 */
@@ -111,6 +118,8 @@ export interface RoonTimeEvent {
 
 export interface RoonPort {
   captureLocalTarget?(): {target: LocalPlayTarget; isCurrent(): boolean} | null;
+  /** 非 Roon 本机直出 / UPnP 后端应始终走 127.0.0.1 回环取流，避免受 Roon LAN 监听白名单阻断。 */
+  prefersLoopbackMedia?(): boolean;
   setTerminalHandler(handler: (reason: RoonTerminalReason) => void): void;
   setTimeHandler?(handler: (event: RoonTimeEvent) => void): void;
   start(): Promise<void>;

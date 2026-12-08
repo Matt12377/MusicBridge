@@ -26,7 +26,9 @@ export class LocalSourcePrepareInterrupted extends BridgeError {
   }
 }
 /** 固定事实的最小只读描述符；原 Roon 描述符仍满足此合同。 */
-export type ReadonlyLocalFileDescriptor = Pick<PreparedLocalSource, 'source_kind' | 'status' | 'facts'>;
+export type ReadonlyLocalFileDescriptor = Pick<PreparedLocalSource, 'source_kind' | 'status' | 'facts'> & {
+  target?: PreparedLocalSource['target'];
+};
 type OpenedSource = Awaited<ReturnType<typeof openLocalPlaybackReadonlySource>>;
 export class AssetLease {
   private stateValue: LocalLeaseState = 'PREPARED';
@@ -186,10 +188,12 @@ export class LocalFileSourcePool {
   }
   private async prepareInternal(descriptor: ReadonlyLocalFileDescriptor, authority: LocalLeaseAuthority, options: LocalReadonlyPrepareOptions, cleanupUnverified: () => boolean): Promise<AssetLease> {
     if (this.closing) throw new LocalFileLeaseError('CLOSED');
+    const segmentAllowed = descriptor.target?.core_id === 'mousa-local-audio' || descriptor.target?.core_id === 'mousa-upnp';
     if (!descriptor || descriptor.source_kind !== 'local_file' || descriptor.status !== 'prepared_descriptor' || !descriptor.facts
       || descriptor.facts.track.assetId !== descriptor.facts.asset.id || descriptor.facts.asset.rootRevision !== descriptor.facts.root.revision
       || descriptor.facts.asset.libraryRootId !== descriptor.facts.root.id || descriptor.facts.root.sourceRootId !== descriptor.facts.sourceRoot.id
-      || descriptor.facts.asset.sourceRootId !== descriptor.facts.sourceRoot.id || descriptor.facts.track.segment !== null) throw new LocalFileLeaseError('INVALID_DESCRIPTOR');
+      || descriptor.facts.asset.sourceRootId !== descriptor.facts.sourceRoot.id
+      || (descriptor.facts.track.segment !== null && !segmentAllowed)) throw new LocalFileLeaseError('INVALID_DESCRIPTOR');
     const { observation, asset, track, root, sourceRoot } = descriptor.facts;
     if (!observation || typeof observation.signature !== 'string' || observation.signature.length > 256
       || !/^(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30}):(0|[1-9][0-9]{0,31}|-[1-9][0-9]{0,30}):\d+:-?\d+:-?\d+$/u.test(observation.signature) || observation.assetId !== asset.id || observation.trackId !== track.id

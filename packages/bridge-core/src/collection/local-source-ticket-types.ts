@@ -24,7 +24,7 @@ export function isLocalSourceCaptureResult(v: unknown): v is LocalSourceCaptureR
   try { if (Buffer.byteLength(JSON.stringify({...v,buffer:undefined}), 'utf8') > 64 * 1024) return false; } catch { return false; }
   if (v.fileParameters !== undefined && !isFileAudioParameters(v.fileParameters)) return false;
   const f = v.facts;
-  if (!record(f) || !closed(f,['track','asset','root','sourceRoot','relative','observation']) || !isLocalTrack(f.track) || f.track.segment !== null || !isAudioAsset(f.asset) || !isLibraryRoot(f.root)
+  if (!record(f) || !closed(f,['track','asset','root','sourceRoot','relative','observation']) || !isLocalTrack(f.track) || !isAudioAsset(f.asset) || !isLibraryRoot(f.root)
     || !text(f.relative,4096) || path.isAbsolute(f.relative) || f.relative.split(/[\\/]/u).some(p => !p || p === '.' || p === '..')) return false;
   const s = f.sourceRoot, o = f.observation;
   if (!record(s) || !closed(s,['id','path','dev','ino','authorized','label'],['readonlyRemountProof']) || !text(s.id) || !text(s.path,4096) || !path.isAbsolute(s.path) || s.authorized !== true

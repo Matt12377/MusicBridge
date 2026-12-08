@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   mobileCanonicalJson, parseMobileJson, MOBILE_CODEC_LIMITS,
+  type AudioDspConfig, type AudioEngineSnapshot,
   type LocalPlayRequest, type PlaybackSnapshot, type VolumeRequest, type VolumeSnapshot,
   type MobileHeaderPairs, type MobileJsonValue,
 } from '@music-bridge/contracts';
@@ -38,14 +39,29 @@ export interface MobileRoonRemotePort {
   stop(): Promise<unknown>;
   playNeteaseTrack(trackId: string): Promise<unknown>;
   playLocalTrack(localTrackId: string): Promise<{ ok: boolean; message: string }>;
+  getAudioEngineSnapshot?(): Promise<AudioEngineSnapshot | null>;
+  applyAudioPreset?(presetId: string): Promise<AudioEngineSnapshot>;
+  updateAudioConfig?(config: AudioDspConfig): Promise<AudioEngineSnapshot>;
 }
 
 const STATE_PATH = '/mobile/v1/roon/state';
 const CONTROL_PATH = '/mobile/v1/roon/control';
+const AUDIO_ENGINE_STATE_PATH = '/mobile/v1/audio-engine/state';
+const AUDIO_ENGINE_PRESET_PATH = '/mobile/v1/audio-engine/preset';
+const AUDIO_ENGINE_LOUDNESS_PATH = '/mobile/v1/audio-engine/loudness';
+const AUDIO_ENGINE_PURE_DIRECT_PATH = '/mobile/v1/audio-engine/pure-direct';
 
 export function isMobileRoonRemoteRequest(method: string, pathname: string): boolean {
-  if (method === 'GET' && pathname === STATE_PATH) return true;
-  if (method === 'POST' && pathname === CONTROL_PATH) return true;
+  if (method === 'GET' && (pathname === STATE_PATH || pathname === AUDIO_ENGINE_STATE_PATH)) return true;
+  if (
+    method === 'POST' &&
+    (pathname === CONTROL_PATH ||
+      pathname === AUDIO_ENGINE_PRESET_PATH ||
+      pathname === AUDIO_ENGINE_LOUDNESS_PATH ||
+      pathname === AUDIO_ENGINE_PURE_DIRECT_PATH)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -63,11 +79,30 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 }
 
+function summarizeAudioEngine(ae: AudioEngineSnapshot | null | undefined) {
+  if (!ae) return null;
+  return {
+    available: ae.engineAvailable,
+    pureDirect: ae.config.output.pureDirect,
+    recordingPureDirectLocked: ae.recordingPureDirectLocked === true,
+    activePresetId: ae.activePresetId,
+    loudnessEnabled: ae.config.loudness.enabled,
+    loudnessMode: ae.config.loudness.mode,
+    loudnessTier: ae.config.loudness.tier,
+    backend: ae.telemetry.backend,
+    deviceName: ae.telemetry.deviceName,
+    outputFormat: ae.telemetry.outputFormat,
+    bitPerfect: ae.telemetry.bitPerfect,
+    presets: ae.presets.map((p) => ({ id: p.id, name: p.name, builtIn: p.builtIn })),
+  };
+}
+
 async function buildRemoteState(port: MobileRoonRemotePort) {
-  const [zonesRes, volumeRes, playbackRes] = await Promise.allSettled([
+  const [zonesRes, volumeRes, playbackRes, audioEngineRes] = await Promise.allSettled([
     port.listZones(),
     port.getVolume(),
     port.getPlaybackState(),
+    port.getAudioEngineSnapshot ? port.getAudioEngineSnapshot() : Promise.resolve(null),
   ]);
   const zones = zonesRes.status === 'fulfilled'
     ? zonesRes.value.zones.map((z) => ({
@@ -87,6 +122,7 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
     ? {
       supported: true,
       outputId: primaryOutput.outputId,
+      type: primaryOutput.type,
       value: primaryOutput.value ?? null,
       min: primaryOutput.min ?? 0,
       max: primaryOutput.max ?? 100,
@@ -97,6 +133,7 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
     : {
       supported: false,
       outputId: null,
+      type: null,
       value: null,
       min: null,
       max: null,
@@ -116,12 +153,17 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
     durationMs: typeof track?.durationMs === 'number' ? track.durationMs : null,
   };
 
+  const audioEngine = summarizeAudioEngine(
+    audioEngineRes.status === 'fulfilled' ? audioEngineRes.value : null,
+  );
+
   return {
     connected: zones.length > 0,
     selectedZoneId: selectedZone?.zoneId ?? null,
     zones,
     volume,
     playback,
+    audioEngine,
   };
 }
 
@@ -142,6 +184,83 @@ export function createMobileRoonRemoteBackend(options: {
       if (input.method === 'GET' && input.path === STATE_PATH) {
         const state = await buildRemoteState(options.port);
         return encodeJsonReply(200, state as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'GET' && input.path === AUDIO_ENGINE_STATE_PATH) {
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, (summarizeAudioEngine(ae) ?? { available: false }) as unknown as MobileJsonValue);
+      }
+
+      const applyAudioPresetAction = async (presetId: string): Promise<{ ok: boolean; message: string }> => {
+        if (!options.port.applyAudioPreset) {
+          return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        }
+        await options.port.applyAudioPreset(presetId);
+        return { ok: true, message: '已切换 64-bit 调音预设。' };
+      };
+
+      const setLoudnessTierAction = async (tier: 'off' | 'gentle' | 'night'): Promise<{ ok: boolean; message: string }> => {
+        if (!options.port.getAudioEngineSnapshot || !options.port.updateAudioConfig) {
+          return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        }
+        const snap = await options.port.getAudioEngineSnapshot();
+        if (!snap) return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        if (snap.recordingPureDirectLocked) {
+          return { ok: false, message: '录音母带输出中，已自动锁定 Pure Direct 旁路。' };
+        }
+        const next: AudioDspConfig = structuredClone(snap.config);
+        next.loudness.mode = 'scene_tier';
+        next.loudness.tier = tier;
+        next.loudness.enabled = tier !== 'off';
+        if (tier !== 'off') next.output.pureDirect = false;
+        await options.port.updateAudioConfig(next);
+        const label = tier === 'night' ? '深夜饱满' : tier === 'gentle' ? '轻声微补' : '关闭';
+        return { ok: true, message: `已切换等响度档位：${label}。` };
+      };
+
+      const setPureDirectAction = async (enabled: boolean): Promise<{ ok: boolean; message: string }> => {
+        if (!options.port.getAudioEngineSnapshot || !options.port.updateAudioConfig) {
+          return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        }
+        const snap = await options.port.getAudioEngineSnapshot();
+        if (!snap) return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        if (snap.recordingPureDirectLocked && !enabled) {
+          return { ok: false, message: '录音母带输出中，已自动锁定 Pure Direct 旁路。' };
+        }
+        const next: AudioDspConfig = structuredClone(snap.config);
+        next.output.pureDirect = enabled;
+        await options.port.updateAudioConfig(next);
+        return { ok: true, message: enabled ? '已开启 Pure Direct 纯直通。' : '已关闭 Pure Direct，恢复 64-bit DSP 调音。' };
+      };
+
+      if (input.method === 'POST' && input.path === AUDIO_ENGINE_PRESET_PATH) {
+        const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
+        if (!parsed.ok || !isPlainRecord(parsed.value) || typeof parsed.value.presetId !== 'string' || parsed.value.presetId.trim().length === 0 || parsed.value.presetId.length > 128) {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const res = await applyAudioPresetAction(parsed.value.presetId.trim());
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'POST' && input.path === AUDIO_ENGINE_LOUDNESS_PATH) {
+        const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
+        if (!parsed.ok || !isPlainRecord(parsed.value) || !['off', 'gentle', 'night'].includes(String(parsed.value.tier))) {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const res = await setLoudnessTierAction(parsed.value.tier as 'off' | 'gentle' | 'night');
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'POST' && input.path === AUDIO_ENGINE_PURE_DIRECT_PATH) {
+        const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
+        if (!parsed.ok || !isPlainRecord(parsed.value) || typeof parsed.value.enabled !== 'boolean') {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const res = await setPureDirectAction(parsed.value.enabled);
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
       }
 
       if (input.method === 'POST' && input.path === CONTROL_PATH) {
@@ -191,7 +310,34 @@ export function createMobileRoonRemoteBackend(options: {
               throw new MobileServiceError(400, 'INVALID_REQUEST');
             }
             await options.port.selectZone(body.zoneId.trim());
-            message = '已切换目标 Roon 播放区域。';
+            message = '已切换目标播放设备。';
+            break;
+          }
+          case 'applyPreset': {
+            if (typeof body.presetId !== 'string' || !body.presetId.trim() || body.presetId.length > 128) {
+              throw new MobileServiceError(400, 'INVALID_REQUEST');
+            }
+            const res = await applyAudioPresetAction(body.presetId.trim());
+            ok = res.ok;
+            message = res.message;
+            break;
+          }
+          case 'setLoudnessTier': {
+            if (!['off', 'gentle', 'night'].includes(String(body.loudnessTier))) {
+              throw new MobileServiceError(400, 'INVALID_REQUEST');
+            }
+            const res = await setLoudnessTierAction(body.loudnessTier as 'off' | 'gentle' | 'night');
+            ok = res.ok;
+            message = res.message;
+            break;
+          }
+          case 'setPureDirect': {
+            if (typeof body.pureDirect !== 'boolean') {
+              throw new MobileServiceError(400, 'INVALID_REQUEST');
+            }
+            const res = await setPureDirectAction(body.pureDirect);
+            ok = res.ok;
+            message = res.message;
             break;
           }
           case 'setVolume': {

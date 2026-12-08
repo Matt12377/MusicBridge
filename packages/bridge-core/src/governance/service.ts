@@ -357,6 +357,17 @@ export interface LibraryGovernanceServiceOptions {
   netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   onGovernanceMutated?: (() => void) | undefined;
   fetchImpl?: typeof fetch | undefined;
+  exportAudioSyncData?: (() => {
+    loudnessByRelative: Record<string, unknown>;
+    portableState: unknown;
+  }) | undefined;
+  importAudioSyncData?: ((
+    data: {
+      loudnessByRelative?: Record<string, unknown>;
+      portableState?: unknown;
+    },
+    resolveTrackByRelative: (relativePath: string) => { trackKey: string; albumKey: string; relativePath: string } | null,
+  ) => void) | undefined;
 }
 
 /**
@@ -372,6 +383,8 @@ export class LibraryGovernanceService {
   private readonly netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   private readonly onGovernanceMutated?: (() => void) | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly exportAudioSyncData?: LibraryGovernanceServiceOptions['exportAudioSyncData'];
+  private readonly importAudioSyncData?: LibraryGovernanceServiceOptions['importAudioSyncData'];
 
   private cachedSnapshot: GovernanceSnapshot | null = null;
   private singleFileSizeCache = new Map<string, number>();
@@ -432,6 +445,8 @@ export class LibraryGovernanceService {
     this.netease = options.netease;
     this.onGovernanceMutated = options.onGovernanceMutated;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.exportAudioSyncData = options.exportAudioSyncData;
+    this.importAudioSyncData = options.importAudioSyncData;
   }
 
   invalidate(): void {
@@ -4097,6 +4112,7 @@ export class LibraryGovernanceService {
       ...(p.editionLabel ? { editionLabel: p.editionLabel } : {}),
     }));
 
+    const audioSync = this.exportAudioSyncData?.();
     const exportedAt = Date.now();
     const payload = {
       version: 1 as const,
@@ -4105,6 +4121,10 @@ export class LibraryGovernanceService {
       aliases: customAliases,
       primaryEditions: pinnedList,
       durationsByRelative,
+      ...(audioSync ? {
+        audioLoudnessByRelative: audioSync.loudnessByRelative,
+        audioEnginePortableState: audioSync.portableState,
+      } : {}),
     };
 
     const destPath = path.join(root.path, GOVERNANCE_SNAPSHOT_FILENAME);
@@ -4149,6 +4169,8 @@ export class LibraryGovernanceService {
       aliases?: Array<{ aliasDisplay: string; canonicalName: string }>;
       primaryEditions?: Array<{ groupKey: string; relativeDir: string; editionLabel?: string }>;
       durationsByRelative?: Record<string, { durationMs: number; sampleRate?: number; bitDepth?: number; channels?: number }>;
+      audioLoudnessByRelative?: Record<string, unknown>;
+      audioEnginePortableState?: unknown;
     };
     if (parsed.version !== 1) {
       throw new Error('不支持的治理快照版本');
@@ -4243,6 +4265,42 @@ export class LibraryGovernanceService {
         updatedAt: now,
       });
       primaryEditionsCount += 1;
+    }
+
+    // 5. 同步 64-bit 音频引擎响度扫描库与便携自定义 EQ / UPnP 配置（跳过本机 CoreAudio UID 绑定）
+    if (this.importAudioSyncData && (parsed.audioLoudnessByRelative || parsed.audioEnginePortableState)) {
+      const trackByRel = new Map<string, RawTrack>();
+      for (const tr of snap.tracksById.values()) {
+        const normRel = tr.relative.normalize('NFC');
+        if (!trackByRel.has(normRel)) trackByRel.set(normRel, tr);
+      }
+      try {
+        this.importAudioSyncData(
+          {
+            ...(parsed.audioLoudnessByRelative ? { loudnessByRelative: parsed.audioLoudnessByRelative } : {}),
+            ...(parsed.audioEnginePortableState !== undefined ? { portableState: parsed.audioEnginePortableState } : {}),
+          },
+          (relKey: string) => {
+            const norm = relKey.normalize('NFC');
+            const atIdx = norm.lastIndexOf('@');
+            const baseRel = atIdx > 0 && /@\d+-\d+$/u.test(norm.slice(atIdx)) ? norm.slice(0, atIdx) : norm;
+            const tr = trackByRel.get(baseRel);
+            if (!tr) return null;
+            const albumName = (tr.rawAlbum ?? '').trim().toLowerCase();
+            const artistName = (tr.rawArtist ?? '').trim().toLowerCase();
+            const albumKey = albumName
+              ? `album:${albumName}|${artistName}`
+              : `dir:${path.join(tr.rootPath, getRelativeDir(tr.relative))}`;
+            return {
+              trackKey: `track:${tr.trackId}`,
+              albumKey,
+              relativePath: norm,
+            };
+          },
+        );
+      } catch {
+        // 音频引擎同步失败不阻断曲库治理导入
+      }
     }
 
     this.invalidate();

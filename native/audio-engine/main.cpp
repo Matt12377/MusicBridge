@@ -1,0 +1,920 @@
+#include "audio_decoder.hpp"
+#include "coreaudio_output.hpp"
+#include "dsp_pipeline.hpp"
+#include "json_util.hpp"
+#include "loudness_analyzer.hpp"
+#include "lpcm_stream_output.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace mousa::audio {
+namespace {
+
+constexpr const char* kEngineVersion = "2.0.0";
+
+std::mutex gStdoutMutex;
+std::atomic<bool> gTerminateRequested{false};
+
+void handleSignal(int) noexcept {
+  gTerminateRequested.store(true, std::memory_order_release);
+}
+
+void emitJsonLine(const std::string& line) {
+  std::lock_guard<std::mutex> lock(gStdoutMutex);
+  std::cout << line << '\n' << std::flush;
+}
+
+std::string serializeDevicesJson(const std::vector<CoreAudioDeviceInfo>& devices) {
+  std::ostringstream os;
+  os << '[';
+  for (size_t i = 0; i < devices.size(); ++i) {
+    const auto& d = devices[i];
+    if (i > 0) os << ',';
+    os << "{\"uid\":" << json::escape(d.uid)
+       << ",\"name\":" << json::escape(d.name)
+       << ",\"manufacturer\":" << json::escape(d.manufacturer)
+       << ",\"transportType\":" << json::escape(d.transportType)
+       << ",\"channels\":" << d.channels
+       << ",\"sampleRates\":[";
+    for (size_t r = 0; r < d.sampleRates.size(); ++r) {
+      if (r > 0) os << ',';
+      os << d.sampleRates[r];
+    }
+    os << "],\"activeSampleRate\":" << d.activeSampleRate
+       << ",\"supportsIntegerMode\":" << (d.supportsIntegerMode ? "true" : "false")
+       << ",\"supportsHogMode\":" << (d.supportsHogMode ? "true" : "false")
+       << ",\"isDefault\":" << (d.isDefault ? "true" : "false") << '}';
+  }
+  os << ']';
+  return os.str();
+}
+
+PeqFilterType parseFilterType(const std::string& s) {
+  if (s == "low_shelf") return PeqFilterType::LowShelf;
+  if (s == "high_shelf") return PeqFilterType::HighShelf;
+  if (s == "low_pass") return PeqFilterType::LowPass;
+  if (s == "high_pass") return PeqFilterType::HighPass;
+  return PeqFilterType::Peaking;
+}
+
+DspConfig parseDspConfig(const json::Value& obj) {
+  DspConfig cfg;
+  if (const auto* v = obj.get("pureDirect")) cfg.pureDirect = v->asBool(false);
+  if (const auto* v = obj.get("peqEnabled")) cfg.peqEnabled = v->asBool(false);
+  if (const auto* bands = obj.get("peqBands"); bands && bands->isArray()) {
+    for (const auto& b : bands->asArray()) {
+      PeqBandSpec spec;
+      if (const auto* x = b.get("enabled")) spec.enabled = x->asBool(true);
+      if (const auto* x = b.get("type")) spec.type = parseFilterType(x->asString("peaking"));
+      if (const auto* x = b.get("frequencyHz")) spec.frequencyHz = x->asDouble(1000.0);
+      if (const auto* x = b.get("gainDb")) spec.gainDb = x->asDouble(0.0);
+      if (const auto* x = b.get("q")) spec.q = x->asDouble(1.0);
+      cfg.peqBands.push_back(spec);
+    }
+  }
+  if (const auto* v = obj.get("loudnessEnabled")) cfg.loudnessEnabled = v->asBool(false);
+  if (const auto* v = obj.get("loudnessMode")) {
+    cfg.loudnessMode = (v->asString() == "volume_dynamic") ? LoudnessMode::VolumeDynamic : LoudnessMode::SceneTier;
+  }
+  if (const auto* v = obj.get("loudnessTier")) {
+    const auto s = v->asString();
+    cfg.loudnessTier = (s == "night") ? LoudnessTier::Night : (s == "gentle" ? LoudnessTier::Gentle : LoudnessTier::Off);
+  }
+  auto parseCurve = [](const json::Value* cv, LoudnessCurveSpec def) {
+    if (!cv || !cv->isObject()) return def;
+    if (const auto* x = cv->get("bassFreqHz")) def.bassFreqHz = x->asDouble(def.bassFreqHz);
+    if (const auto* x = cv->get("bassGainDb")) def.bassGainDb = x->asDouble(def.bassGainDb);
+    if (const auto* x = cv->get("trebleFreqHz")) def.trebleFreqHz = x->asDouble(def.trebleFreqHz);
+    if (const auto* x = cv->get("trebleGainDb")) def.trebleGainDb = x->asDouble(def.trebleGainDb);
+    return def;
+  };
+  cfg.gentleCurve = parseCurve(obj.get("gentleCurve"), cfg.gentleCurve);
+  cfg.nightCurve = parseCurve(obj.get("nightCurve"), cfg.nightCurve);
+  if (const auto* v = obj.get("referenceVolumeDb")) cfg.referenceVolumeDb = v->asDouble(0.0);
+  if (const auto* v = obj.get("maxAttenuationDb")) cfg.maxAttenuationDb = v->asDouble(-40.0);
+
+  if (const auto* v = obj.get("headroomMode")) {
+    cfg.headroomMode = (v->asString() == "manual") ? HeadroomMode::Manual : HeadroomMode::Auto;
+  }
+  if (const auto* v = obj.get("manualHeadroomDb")) cfg.manualHeadroomDb = v->asDouble(-3.0);
+  if (const auto* v = obj.get("ditherMode")) {
+    const auto s = v->asString();
+    cfg.ditherMode = (s == "none") ? DitherMode::None : (s == "rpdf" ? DitherMode::Rpdf : DitherMode::Tpdf);
+  }
+  if (const auto* v = obj.get("volumeLevelingGainDb")) cfg.volumeLevelingGainDb = v->asDouble(0.0);
+  if (const auto* v = obj.get("softwareVolumeDb")) cfg.softwareVolumeDb = v->asDouble(0.0);
+  if (const auto* v = obj.get("convolutionEnabled")) cfg.convolutionEnabled = v->asBool(false);
+  if (const auto* v = obj.get("convolutionIrPath")) cfg.convolutionIrPath = v->asString();
+  if (const auto* v = obj.get("convolutionPreGainDb")) cfg.convolutionPreGainDb = v->asDouble(0.0);
+  return cfg;
+}
+
+uint32_t applySampleRateCap(uint32_t srcRate, uint32_t capHz) noexcept {
+  if (capHz == 0 || srcRate <= capHz) return srcRate;
+  // Preserve 44.1k vs 48k integer family when downsampling to cap!
+  const bool family441 = (srcRate % 44100 == 0);
+  if (capHz == 48000) return family441 ? 44100 : 48000;
+  if (capHz == 96000) return family441 ? 88200 : 96000;
+  if (capHz == 192000) return family441 ? 176400 : 192000;
+  if (capHz == 384000) return family441 ? 352800 : 384000;
+  if (capHz == 768000) return family441 ? 705600 : 768000;
+  return capHz;
+}
+
+class AudioEngineDaemon {
+ public:
+  AudioEngineDaemon() = default;
+  ~AudioEngineDaemon() { stopPlayback(); }
+
+  struct PlayJob {
+    std::string sessionId;
+    std::string mediaUrl;
+    std::string formatHint;
+    std::string localFilePath;
+    std::string ffmpegPath;
+    std::string outputMode; // "coreaudio" | "lpcm-stream"
+    std::string deviceUid;
+    bool exclusiveMode = true;
+    bool integerMode = true;
+    bool dopEnabled = true;
+    uint32_t resyncDelayMs = 150;
+    uint32_t maxSampleRateHz = 0;
+    uint16_t lpcmPort = 0;
+    std::string lpcmStreamId;
+    uint64_t startPositionMs = 0;
+    uint64_t endPositionMs = 0;
+    bool hasDsp = false;
+    DspConfig dsp;
+  };
+
+  PlayJob parseJob(const json::Value& cmd) const {
+    PlayJob job;
+    job.sessionId = cmd.get("sessionId") ? cmd.get("sessionId")->asString() : "sess";
+    job.mediaUrl = cmd.get("mediaUrl") ? cmd.get("mediaUrl")->asString() : "";
+    job.formatHint = cmd.get("formatHint") ? cmd.get("formatHint")->asString() : "";
+    job.localFilePath = cmd.get("localFilePath") ? cmd.get("localFilePath")->asString() : "";
+    job.ffmpegPath = cmd.get("ffmpegPath") ? cmd.get("ffmpegPath")->asString() : "";
+    job.outputMode = cmd.get("outputMode") ? cmd.get("outputMode")->asString("coreaudio") : "coreaudio";
+    job.deviceUid = cmd.get("deviceUid") ? cmd.get("deviceUid")->asString("default") : "default";
+    job.exclusiveMode = cmd.get("exclusiveMode") ? cmd.get("exclusiveMode")->asBool(true) : true;
+    job.integerMode = cmd.get("integerMode") ? cmd.get("integerMode")->asBool(true) : true;
+    job.dopEnabled = cmd.get("dopEnabled") ? cmd.get("dopEnabled")->asBool(true) : true;
+    job.resyncDelayMs = cmd.get("resyncDelayMs") ? static_cast<uint32_t>(std::max<int64_t>(0, cmd.get("resyncDelayMs")->asInt64(150))) : 150;
+    job.maxSampleRateHz = cmd.get("maxSampleRateHz") ? static_cast<uint32_t>(std::max<int64_t>(0, cmd.get("maxSampleRateHz")->asInt64(0))) : 0;
+    job.lpcmPort = cmd.get("lpcmPort") ? static_cast<uint16_t>(std::clamp<int64_t>(cmd.get("lpcmPort")->asInt64(0), 0, 65535)) : 0;
+    job.lpcmStreamId = cmd.get("lpcmStreamId") ? cmd.get("lpcmStreamId")->asString() : job.sessionId;
+    job.startPositionMs = cmd.get("startPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("startPositionMs")->asInt64(0))) : 0;
+    job.endPositionMs = cmd.get("endPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("endPositionMs")->asInt64(0))) : 0;
+    if (const auto* dsp = cmd.get("dsp"); dsp && dsp->isObject()) {
+      job.hasDsp = true;
+      job.dsp = parseDspConfig(*dsp);
+    }
+    return job;
+  }
+
+  void handlePlay(const json::Value& cmd) {
+    stopPlayback();
+
+    PlayJob job = parseJob(cmd);
+    if (job.hasDsp) {
+      std::lock_guard<std::mutex> lock(dspMutex_);
+      dspConfig_ = job.dsp;
+      dsp_.updateConfig(dspConfig_);
+    }
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      nextGaplessJob_.reset();
+    }
+
+    stopFlag_.store(false, std::memory_order_release);
+    paused_.store(false, std::memory_order_release);
+    seekPendingMs_.store(-1, std::memory_order_release);
+    worker_ = std::thread([this, job = std::move(job)]() { runPlaybackLoop(job); });
+  }
+
+  // Enqueues the next track for true 0 ms CoreAudio Gapless handover (reusing Hog Mode & hardware clock!)
+  void handleQueueNext(const json::Value& cmd) {
+    PlayJob nextJob = parseJob(cmd);
+    std::lock_guard<std::mutex> lock(outMutex_);
+    nextGaplessJob_ = std::move(nextJob);
+  }
+
+  void handleUpdateDsp(const json::Value& cmd) {
+    const auto* dsp = cmd.get("dsp");
+    if (!dsp || !dsp->isObject()) return;
+    std::lock_guard<std::mutex> lock(dspMutex_);
+    dspConfig_ = parseDspConfig(*dsp);
+    dsp_.updateConfig(dspConfig_);
+  }
+
+  void handlePause() {
+    paused_.store(true, std::memory_order_release);
+    std::string sid;
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      if (activeCoreAudio_) activeCoreAudio_->setPaused(true);
+      sid = currentSessionId_;
+    }
+    if (!sid.empty()) emitState("paused", sid);
+  }
+
+  void handleResume() {
+    paused_.store(false, std::memory_order_release);
+    std::string sid;
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      if (activeCoreAudio_) activeCoreAudio_->setPaused(false);
+      sid = currentSessionId_;
+    }
+    if (!sid.empty()) emitState("playing", sid);
+  }
+
+  void handleSeek(uint64_t positionMs) {
+    seekPendingMs_.store(static_cast<int64_t>(positionMs), std::memory_order_release);
+  }
+
+  void handleResetClips() {
+    dsp_.resetClipCounter();
+  }
+
+  void stopPlayback() {
+    stopFlag_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      nextGaplessJob_.reset();
+      if (activeDecoder_) activeDecoder_->cancel();
+      if (activeLpcmOut_) activeLpcmOut_->cancel();
+    }
+    if (worker_.joinable()) worker_.join();
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      currentSessionId_.clear();
+    }
+  }
+
+ private:
+  void emitState(const std::string& state, const std::string& sessionId) {
+    std::ostringstream os;
+    os << "{\"event\":\"state\",\"sessionId\":" << json::escape(sessionId)
+       << ",\"state\":" << json::escape(state) << '}';
+    emitJsonLine(os.str());
+  }
+
+  void emitError(const std::string& sessionId, const std::string& message) {
+    std::ostringstream os;
+    os << "{\"event\":\"error\",\"sessionId\":" << json::escape(sessionId)
+       << ",\"message\":" << json::escape(message) << '}';
+    emitJsonLine(os.str());
+  }
+
+  void emitTelemetry(const PlayJob& job, const DecodedStreamInfo& info, uint64_t durationMs,
+                     const CoreAudioOpenFacts* caFacts, uint32_t outSampleRate, bool bitPerfect,
+                     bool dopActive, uint64_t positionMs) {
+    const auto t = dsp_.getTelemetry();
+    std::ostringstream os;
+    os << "{\"event\":\"telemetry\",\"sessionId\":" << json::escape(job.sessionId)
+       << ",\"backend\":" << json::escape(job.outputMode == "lpcm-stream" ? "upnp" : "coreaudio")
+       << ",\"deviceName\":" << json::escape(caFacts ? caFacts->deviceName : "UPnP Renderer")
+       << ",\"inputFormat\":" << json::escape(info.formatLabel + " " + std::to_string(info.sourceBitsPerSample) + "-bit / " +
+                                              std::to_string(info.sourceSampleRateHz) + " Hz")
+       << ",\"outputFormat\":" << json::escape(
+              job.outputMode == "lpcm-stream"
+                  ? ("24-bit LPCM / " + std::to_string(outSampleRate) + " Hz")
+                  : (dopActive
+                         ? ("DoP DSD (" + std::to_string(outSampleRate) + " Hz Integer)")
+                         : ((caFacts && caFacts->integerModeActive ? "CoreAudio Integer " : "CoreAudio Float ") +
+                            std::to_string(caFacts ? caFacts->bitsPerChannel : 32) + "-bit / " +
+                            std::to_string(outSampleRate) + " Hz")))
+       << ",\"inputSampleRateHz\":" << info.sourceSampleRateHz
+       << ",\"outputSampleRateHz\":" << outSampleRate
+       << ",\"durationMs\":" << durationMs
+       << ",\"positionMs\":" << positionMs
+       << ",\"bitPerfect\":" << (bitPerfect ? "true" : "false")
+       << ",\"exclusiveActive\":" << ((caFacts && caFacts->exclusiveActive) ? "true" : "false")
+       << ",\"integerModeActive\":" << ((caFacts && caFacts->integerModeActive) ? "true" : "false")
+       << ",\"dopActive\":" << (dopActive ? "true" : "false")
+       << ",\"peqActive\":" << ((dopActive ? false : t.peqActive) ? "true" : "false")
+       << ",\"loudnessActive\":" << ((dopActive ? false : t.loudnessActive) ? "true" : "false")
+       << ",\"convolutionActive\":" << ((dopActive ? false : t.convolutionActive) ? "true" : "false")
+       << ",\"appliedHeadroomDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedHeadroomDb)
+       << ",\"appliedLevelingDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedLevelingDb)
+       << ",\"peakDbLeft\":" << json::formatDouble(t.peakDbLeft)
+       << ",\"peakDbRight\":" << json::formatDouble(t.peakDbRight)
+       << ",\"clippedSamples\":" << t.clippedSamples << '}';
+    emitJsonLine(os.str());
+  }
+
+  void runPlaybackLoop(PlayJob initialJob) {
+    CoreAudioOutput sharedCaOut;
+    CoreAudioOpenFacts sharedCaFacts{};
+    bool caStarted = false;
+
+    struct SharedCaGuard {
+      AudioEngineDaemon* self;
+      CoreAudioOutput* ca;
+      ~SharedCaGuard() {
+        {
+          std::lock_guard<std::mutex> lock(self->outMutex_);
+          self->activeCoreAudio_ = nullptr;
+        }
+        ca->close();
+      }
+    } caGuard{this, &sharedCaOut};
+
+    std::optional<PlayJob> currentJob = std::move(initialJob);
+    while (currentJob.has_value() && !stopFlag_.load(std::memory_order_acquire) &&
+           !gTerminateRequested.load(std::memory_order_acquire)) {
+      const PlayJob job = std::move(*currentJob);
+      currentJob.reset();
+
+      if (job.hasDsp) {
+        std::lock_guard<std::mutex> lock(dspMutex_);
+        dspConfig_ = job.dsp;
+        dsp_.updateConfig(dspConfig_);
+      }
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        currentSessionId_ = job.sessionId;
+      }
+
+      const bool naturalEnd = runSingleTrack(job, sharedCaOut, sharedCaFacts, caStarted);
+      if (!naturalEnd || stopFlag_.load(std::memory_order_acquire) || gTerminateRequested.load(std::memory_order_acquire)) {
+        break;
+      }
+
+      // Check if a Gapless next track was queued before draining the CoreAudio ring!
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        if (nextGaplessJob_.has_value()) {
+          currentJob = std::move(nextGaplessJob_);
+          nextGaplessJob_.reset();
+        }
+      }
+
+      if (!currentJob.has_value()) {
+        // No Gapless next track: drain CoreAudio ring buffer cleanly while keeping telemetry & seek alive!
+        if (job.outputMode == "coreaudio" && sharedCaOut.isOpen()) {
+          if (!caStarted && sharedCaOut.bufferedFrames() > 0) {
+            sharedCaOut.start();
+            caStarted = true;
+          }
+          while (!stopFlag_.load(std::memory_order_acquire) &&
+                 !gTerminateRequested.load(std::memory_order_acquire) &&
+                 !sharedCaOut.hasHardwareError() &&
+                 sharedCaOut.bufferedFrames() > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          }
+          // Wait ~25ms for final HAL DMA buffer to finish playing out cleanly
+          if (!stopFlag_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          }
+        }
+      }
+
+      if (!stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
+        std::ostringstream os;
+        os << "{\"event\":\"ended\",\"sessionId\":" << json::escape(job.sessionId) << '}';
+        emitJsonLine(os.str());
+      }
+    }
+  }
+
+  // Returns true on natural EOF, false on stop/error.
+  bool runSingleTrack(const PlayJob& job, CoreAudioOutput& caOut, CoreAudioOpenFacts& caFacts, bool& startedAudio) {
+    emitState("preparing", job.sessionId);
+
+    auto decoder = std::make_unique<AudioDecoder>();
+    {
+      std::lock_guard<std::mutex> lock(outMutex_);
+      activeDecoder_ = decoder.get();
+    }
+    struct DecoderGuard {
+      AudioEngineDaemon* self;
+      ~DecoderGuard() {
+        std::lock_guard<std::mutex> lock(self->outMutex_);
+        self->activeDecoder_ = nullptr;
+      }
+    } decGuard{this};
+
+    std::string err;
+    if (!decoder->openLoopbackUrl(job.mediaUrl, job.formatHint, err, job.localFilePath, job.ffmpegPath)) {
+      if (!stopFlag_.load(std::memory_order_acquire)) emitError(job.sessionId, err);
+      return false;
+    }
+
+    if (job.startPositionMs > 0 || job.endPositionMs > 0) {
+      decoder->setSegmentBounds(job.startPositionMs, job.endPositionMs);
+    }
+
+    const auto info = decoder->info();
+    const uint64_t trackDurationMs = decoder->effectiveDurationMs();
+
+    auto wantDopNow = [&]() -> bool {
+      std::lock_guard<std::mutex> lock(dspMutex_);
+      return job.outputMode == "coreaudio" && info.isDsd && dspConfig_.pureDirect && job.dopEnabled &&
+             info.dopSampleRateHz > 0 && (job.maxSampleRateHz == 0 || info.dopSampleRateHz <= job.maxSampleRateHz);
+    };
+
+    bool useDop = wantDopNow();
+    uint32_t desiredRate = useDop
+                               ? info.dopSampleRateHz
+                               : applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
+
+    LpcmStreamOutput lpcmOut;
+    uint32_t actualOutRate = desiredRate;
+    bool activeDop = false;
+
+    auto openOrReuseCoreAudio = [&](bool dopFlag, uint32_t rateHz) -> bool {
+      CoreAudioOpenRequest caReq;
+      caReq.deviceUid = job.deviceUid;
+      caReq.targetSampleRateHz = rateHz;
+      caReq.exclusiveMode = job.exclusiveMode;
+      caReq.integerMode = job.integerMode;
+      caReq.dopMode = dopFlag;
+      caReq.resyncDelayMs = job.resyncDelayMs;
+
+      if (caOut.matchesOpenFormat(caReq)) {
+        // True Gapless reuse: zero stop, zero Hog Mode release, zero DAC relay click!
+        caFacts = caOut.facts();
+        actualOutRate = caFacts.actualSampleRateHz;
+        activeDop = caFacts.dopActive;
+        return true;
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        activeCoreAudio_ = nullptr;
+      }
+      caOut.close();
+      startedAudio = false;
+      if (!caOut.open(caReq, caFacts, err)) {
+        emitError(job.sessionId, err);
+        return false;
+      }
+      actualOutRate = caFacts.actualSampleRateHz;
+      activeDop = caFacts.dopActive;
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        activeCoreAudio_ = &caOut;
+      }
+      return true;
+    };
+
+    if (job.outputMode == "coreaudio") {
+      if (!openOrReuseCoreAudio(useDop, desiredRate)) return false;
+    } else {
+      // Close any previously open CoreAudio handle if switching to UPnP
+      if (caOut.isOpen()) {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        activeCoreAudio_ = nullptr;
+        caOut.close();
+        startedAudio = false;
+      }
+      const uint64_t segDurationMs = trackDurationMs;
+      const uint64_t estFrames = (segDurationMs > 0)
+                                     ? static_cast<uint64_t>(std::llround(
+                                           static_cast<double>(segDurationMs) * static_cast<double>(desiredRate) / 1000.0))
+                                     : 0ULL;
+      if (!lpcmOut.open(job.lpcmPort, job.lpcmStreamId, desiredRate, estFrames, true, err)) {
+        emitError(job.sessionId, err);
+        return false;
+      }
+      {
+        std::lock_guard<std::mutex> lock(outMutex_);
+        activeLpcmOut_ = &lpcmOut;
+      }
+      actualOutRate = desiredRate;
+    }
+
+    struct LpcmGuard {
+      AudioEngineDaemon* self;
+      LpcmStreamOutput* lpcm;
+      ~LpcmGuard() {
+        {
+          std::lock_guard<std::mutex> lock(self->outMutex_);
+          self->activeLpcmOut_ = nullptr;
+        }
+        lpcm->close();
+      }
+    } lpcmGuard{this, &lpcmOut};
+
+    MasteringResampler64 resampler;
+    if (!activeDop) {
+      resampler.configure(info.pcmSampleRateHz, actualOutRate);
+      dsp_.prepare(actualOutRate);
+      dsp_.resetState();
+    }
+
+    constexpr size_t kChunkFrames = 1024; // ~23 ms @ 44.1k -> ultra-low-latency PEQ/Loudness tuning!
+    std::vector<double> bufL(kChunkFrames);
+    std::vector<double> bufR(kChunkFrames);
+    std::vector<double> resL;
+    std::vector<double> resR;
+    std::vector<uint8_t> wireBytes(kChunkFrames * 16);
+    std::vector<int32_t> dopBuf(kChunkFrames * 2);
+
+    auto lastEmit = std::chrono::steady_clock::now();
+    uint64_t baseSeekMs = 0;
+    uint64_t playedAtSeek = (job.outputMode == "coreaudio") ? caOut.framesPlayed() : 0;
+
+    auto computeCurrentBitPerfect = [&]() -> bool {
+      if (activeDop) return true;
+      if (job.outputMode == "coreaudio") {
+        const bool isFloat = (caFacts.wireFormat == HalWireFormat::Float32);
+        return dsp_.isBitPerfectOutput(isFloat) && !resampler.active() && caFacts.exclusiveActive &&
+               caFacts.integerModeActive && caFacts.actualSampleRateHz == info.sourceSampleRateHz && !info.isDsd;
+      }
+      return dsp_.isBitPerfectOutput(false) && !resampler.active() && !info.isDsd;
+    };
+
+    auto currentPosMs = [&]() -> uint64_t {
+      if (job.outputMode == "coreaudio" && actualOutRate > 0) {
+        const uint64_t curPlayed = caOut.framesPlayed();
+        const uint64_t delta = (curPlayed >= playedAtSeek) ? (curPlayed - playedAtSeek) : 0;
+        return baseSeekMs + (delta * 1000ULL) / actualOutRate;
+      }
+      return decoder->currentPositionMs();
+    };
+
+    auto pushProcessedBlock = [&](double* procL, double* procR, size_t procFrames) -> bool {
+      if (procFrames == 0) return true;
+      dsp_.processInPlace(procL, procR, procFrames);
+
+      if (job.outputMode == "coreaudio") {
+        size_t bytesPerFrame = 8;
+        if (caFacts.wireFormat == HalWireFormat::Int32 || caFacts.wireFormat == HalWireFormat::Int24In32Lo) {
+          wireBytes.resize(procFrames * 8);
+          dsp_.quantizeToS32(procL, procR, procFrames, reinterpret_cast<int32_t*>(wireBytes.data()),
+                             caFacts.bitsPerChannel);
+          bytesPerFrame = 8;
+        } else if (caFacts.wireFormat == HalWireFormat::Int24Packed) {
+          wireBytes.resize(procFrames * 6);
+          dsp_.quantizeToS24Packed(procL, procR, procFrames, wireBytes.data());
+          bytesPerFrame = 6;
+        } else if (caFacts.wireFormat == HalWireFormat::Int16) {
+          wireBytes.resize(procFrames * 4);
+          dsp_.quantizeToS16(procL, procR, procFrames, reinterpret_cast<int16_t*>(wireBytes.data()));
+          bytesPerFrame = 4;
+        } else {
+          wireBytes.resize(procFrames * 8);
+          dsp_.quantizeToF32(procL, procR, procFrames, reinterpret_cast<float*>(wireBytes.data()));
+          bytesPerFrame = 8;
+        }
+
+        size_t written = 0;
+        while (written < procFrames && !stopFlag_.load(std::memory_order_acquire) &&
+               !gTerminateRequested.load(std::memory_order_acquire)) {
+          if (caOut.hasHardwareError()) {
+            emitError(job.sessionId, "音频硬件输出流发生异常中断");
+            return false;
+          }
+          // Remain responsive to Seek while waiting for ring space or paused!
+          if (seekPendingMs_.load(std::memory_order_acquire) >= 0) return true;
+          if (paused_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+          }
+          const size_t n = caOut.writeInterleavedBytes(wireBytes.data() + written * bytesPerFrame, procFrames - written);
+          written += n;
+          if (written < procFrames) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        return true;
+      }
+
+      wireBytes.resize(procFrames * 6);
+      dsp_.quantizeToS24Packed(procL, procR, procFrames, wireBytes.data());
+      if (!lpcmOut.writeS24Packed(wireBytes.data(), procFrames)) {
+        if (!stopFlag_.load(std::memory_order_acquire)) {
+          emitError(job.sessionId, "UPnP 音频流下游已断开");
+        }
+        return false;
+      }
+      return true;
+    };
+
+    emitState("playing", job.sessionId);
+    emitTelemetry(job, info, trackDurationMs, job.outputMode == "coreaudio" ? &caFacts : nullptr,
+                  actualOutRate, computeCurrentBitPerfect(), activeDop, baseSeekMs);
+
+    bool hitEof = false;
+    while (!stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
+      if (job.outputMode == "coreaudio" && caOut.hasHardwareError()) {
+        emitError(job.sessionId, "音频硬件输出流发生异常中断");
+        return false;
+      }
+
+      // Live Pure Direct <-> DSP switch on DSD source: cleanly reconfigure DoP <-> 64-bit FIR PCM at current position!
+      if (job.outputMode == "coreaudio" && info.isDsd) {
+        const bool shouldDop = wantDopNow();
+        if (shouldDop != activeDop) {
+          const uint64_t resumePos = currentPosMs();
+          useDop = shouldDop;
+          desiredRate = useDop ? info.dopSampleRateHz : applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
+          if (!openOrReuseCoreAudio(useDop, desiredRate)) return false;
+          decoder->seekMs(resumePos);
+          baseSeekMs = resumePos;
+          playedAtSeek = caOut.framesPlayed();
+          if (!activeDop) {
+            resampler.configure(info.pcmSampleRateHz, actualOutRate);
+            dsp_.prepare(actualOutRate);
+            dsp_.resetState();
+          }
+          emitTelemetry(job, info, trackDurationMs, &caFacts, actualOutRate, computeCurrentBitPerfect(), activeDop, baseSeekMs);
+        }
+      }
+
+      const int64_t seekReq = seekPendingMs_.exchange(-1, std::memory_order_acq_rel);
+      if (seekReq >= 0) {
+        if (decoder->seekMs(static_cast<uint64_t>(seekReq))) {
+          if (job.outputMode == "coreaudio") {
+            caOut.flushRing();
+            playedAtSeek = caOut.framesPlayed();
+          }
+          baseSeekMs = static_cast<uint64_t>(seekReq);
+          resampler.reset();
+          dsp_.resetState();
+          // Emit immediate telemetry even when paused so UI progress bar updates instantaneously!
+          emitTelemetry(job, info, trackDurationMs, job.outputMode == "coreaudio" ? &caFacts : nullptr,
+                        actualOutRate, computeCurrentBitPerfect(), activeDop, baseSeekMs);
+        }
+      }
+
+      if (paused_.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        continue;
+      }
+
+      // Keep post-DSP ring buffer near ~75 ms for ultra-snappy <80 ms real-time PEQ/Loudness tuning!
+      if (job.outputMode == "coreaudio" && caOut.bufferedFrames() >= caOut.targetPrefillFrames()) {
+        if (!startedAudio) {
+          if (!caOut.start()) {
+            emitError(job.sessionId, "启动 CoreAudio 硬件输出失败");
+            return false;
+          }
+          startedAudio = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
+      } else {
+        if (activeDop) {
+          const size_t got = decoder->readDopS32Frames(dopBuf.data(), kChunkFrames);
+          if (got == 0) {
+            hitEof = true;
+            break;
+          }
+          if (caFacts.wireFormat == HalWireFormat::Int32 || caFacts.wireFormat == HalWireFormat::Int24In32Lo) {
+            size_t written = 0;
+            while (written < got && !stopFlag_.load(std::memory_order_acquire)) {
+              if (seekPendingMs_.load(std::memory_order_acquire) >= 0) break;
+              if (paused_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+              }
+              const size_t n = caOut.writeInterleavedBytes(
+                  reinterpret_cast<const uint8_t*>(dopBuf.data() + written * 2), got - written);
+              written += n;
+              if (written < got) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+          } else if (caFacts.wireFormat == HalWireFormat::Int24Packed) {
+            wireBytes.resize(got * 6);
+            for (size_t i = 0; i < got * 2; ++i) {
+              const uint32_t w = static_cast<uint32_t>(dopBuf[i]);
+              wireBytes[i * 3 + 0] = static_cast<uint8_t>((w >> 8) & 0xFF);
+              wireBytes[i * 3 + 1] = static_cast<uint8_t>((w >> 16) & 0xFF);
+              wireBytes[i * 3 + 2] = static_cast<uint8_t>((w >> 24) & 0xFF);
+            }
+            size_t written = 0;
+            while (written < got && !stopFlag_.load(std::memory_order_acquire)) {
+              if (seekPendingMs_.load(std::memory_order_acquire) >= 0) break;
+              if (paused_.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+              }
+              const size_t n = caOut.writeInterleavedBytes(wireBytes.data() + written * 6, got - written);
+              written += n;
+              if (written < got) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+          }
+        } else {
+          const size_t got = decoder->readDoubleFrames(bufL.data(), bufR.data(), kChunkFrames);
+          if (got == 0) {
+            hitEof = true;
+            break;
+          }
+
+          double* procL = bufL.data();
+          double* procR = bufR.data();
+          size_t procFrames = got;
+
+          if (resampler.active()) {
+            resampler.process(bufL.data(), bufR.data(), got, resL, resR);
+            procL = resL.data();
+            procR = resR.data();
+            procFrames = resL.size();
+          }
+
+          if (!pushProcessedBlock(procL, procR, procFrames)) return false;
+        }
+
+        if (job.outputMode == "coreaudio" && !startedAudio && caOut.bufferedFrames() >= kChunkFrames) {
+          if (!caOut.start()) {
+            emitError(job.sessionId, "启动 CoreAudio 硬件输出失败");
+            return false;
+          }
+          startedAudio = true;
+        }
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now - lastEmit >= std::chrono::milliseconds(200)) {
+        lastEmit = now;
+        emitTelemetry(job, info, trackDurationMs, job.outputMode == "coreaudio" ? &caFacts : nullptr,
+                      actualOutRate, computeCurrentBitPerfect(), activeDop, currentPosMs());
+      }
+    }
+
+    // Natural EOF: flush MasteringResampler64 tail AND drain PartitionedConvolver64 4096-frame latency!
+    if (hitEof && !activeDop && !stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
+      if (resampler.active()) {
+        resampler.flush(resL, resR);
+        if (!resL.empty()) {
+          if (!pushProcessedBlock(resL.data(), resR.data(), resL.size())) return false;
+        }
+      }
+      const size_t convLat = dsp_.latencyFrames();
+      if (convLat > 0) {
+        std::vector<double> zL(kChunkFrames, 0.0), zR(kChunkFrames, 0.0);
+        size_t remaining = convLat;
+        while (remaining > 0 && !stopFlag_.load(std::memory_order_acquire)) {
+          const size_t take = std::min(remaining, kChunkFrames);
+          std::fill(zL.begin(), zL.begin() + static_cast<ptrdiff_t>(take), 0.0);
+          std::fill(zR.begin(), zR.begin() + static_cast<ptrdiff_t>(take), 0.0);
+          if (!pushProcessedBlock(zL.data(), zR.data(), take)) return false;
+          remaining -= take;
+        }
+      }
+    }
+
+    return hitEof;
+  }
+
+  std::mutex dspMutex_;
+  DspConfig dspConfig_;
+  DspPipeline64 dsp_;
+
+  std::mutex outMutex_;
+  CoreAudioOutput* activeCoreAudio_ = nullptr;
+  AudioDecoder* activeDecoder_ = nullptr;
+  LpcmStreamOutput* activeLpcmOut_ = nullptr;
+  std::string currentSessionId_;
+  std::optional<PlayJob> nextGaplessJob_;
+
+  std::atomic<bool> stopFlag_{false};
+  std::atomic<bool> paused_{false};
+  std::atomic<int64_t> seekPendingMs_{-1};
+  std::thread worker_;
+};
+
+int runAnalyzeLoudness(int argc, char** argv) {
+  const std::string filePath(argv[2]);
+  uint64_t startMs = 0;
+  uint64_t endMs = 0;
+  std::string ffmpegPath;
+  for (int i = 3; i + 1 < argc; i += 2) {
+    const std::string flag(argv[i]);
+    const std::string val(argv[i + 1]);
+    if (flag == "--start-ms") {
+      try { startMs = std::stoull(val); } catch (...) {}
+    } else if (flag == "--end-ms") {
+      try { endMs = std::stoull(val); } catch (...) {}
+    } else if (flag == "--ffmpeg") {
+      ffmpegPath = val;
+    }
+  }
+
+  AudioDecoder dec;
+  std::string err;
+  if (!dec.openLocalFile(filePath, err, ffmpegPath)) {
+    std::cout << "{\"ok\":false,\"error\":" << json::escape(err) << "}\n";
+    return 1;
+  }
+  if (startMs > 0 || endMs > 0) {
+    dec.setSegmentBounds(startMs, endMs);
+  }
+  const auto info = dec.info();
+  EbuR128Analyzer analyzer(info.pcmSampleRateHz, info.channels == 1);
+  constexpr size_t kChunk = 8192;
+  std::vector<double> l(kChunk), r(kChunk);
+  while (!gTerminateRequested.load(std::memory_order_acquire)) {
+    const size_t n = dec.readDoubleFrames(l.data(), r.data(), kChunk);
+    if (n == 0) break;
+    analyzer.process(l.data(), r.data(), n);
+  }
+  const auto res = analyzer.finalize();
+  const uint64_t durMs = (info.pcmSampleRateHz > 0)
+                             ? (res.totalFrames * 1000ULL) / info.pcmSampleRateHz
+                             : dec.effectiveDurationMs();
+  std::cout << "{\"ok\":true,\"integratedLufs\":" << json::formatDouble(res.integratedLufs)
+            << ",\"truePeakDbtp\":" << json::formatDouble(res.truePeakDbtp)
+            << ",\"sampleRateHz\":" << info.sourceSampleRateHz
+            << ",\"channels\":" << info.channels
+            << ",\"durationMs\":" << durMs << "}\n";
+  return 0;
+}
+
+int runInspectIr(const std::string& wavPath) {
+  WavIrData ir;
+  std::string err;
+  if (!loadWavImpulseResponse(wavPath, ir, err)) {
+    std::cout << "{\"ok\":false,\"error\":" << json::escape(err) << "}\n";
+    return 1;
+  }
+  std::cout << "{\"ok\":true,\"sampleRateHz\":" << ir.sampleRateHz
+            << ",\"channels\":" << ir.channels
+            << ",\"frames\":" << ir.ll.size()
+            << ",\"maxFreqGainDb\":" << json::formatDouble(ir.maxFreqGainDb) << "}\n";
+  return 0;
+}
+
+} // namespace
+} // namespace mousa::audio
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGTERM, mousa::audio::handleSignal);
+  std::signal(SIGINT, mousa::audio::handleSignal);
+
+  if (argc >= 2) {
+    const std::string arg1(argv[1]);
+    if (arg1 == "--list-devices") {
+      const auto devices = mousa::audio::listCoreAudioOutputDevices();
+      std::cout << "{\"ok\":true,\"version\":" << mousa::json::escape(mousa::audio::kEngineVersion)
+                << ",\"devices\":" << mousa::audio::serializeDevicesJson(devices) << "}\n";
+      return 0;
+    }
+    if (arg1 == "--analyze-loudness" && argc >= 3) {
+      return mousa::audio::runAnalyzeLoudness(argc, argv);
+    }
+    if (arg1 == "--inspect-ir" && argc >= 3) {
+      return mousa::audio::runInspectIr(argv[2]);
+    }
+  }
+
+  mousa::audio::AudioEngineDaemon daemon;
+  mousa::audio::emitJsonLine(std::string("{\"event\":\"ready\",\"version\":") +
+                             mousa::json::escape(mousa::audio::kEngineVersion) + "}");
+
+  std::string line;
+  while (!mousa::audio::gTerminateRequested.load(std::memory_order_acquire) && std::getline(std::cin, line)) {
+    if (line.empty()) continue;
+    mousa::json::Value cmd;
+    mousa::json::Parser parser(line);
+    if (!parser.parse(cmd) || !cmd.isObject()) continue;
+    const auto* opVal = cmd.get("op");
+    if (!opVal || !opVal->isString()) continue;
+    const std::string op = opVal->asString();
+
+    if (op == "ping") {
+      mousa::audio::emitJsonLine("{\"event\":\"pong\"}");
+    } else if (op == "list_devices") {
+      const auto devices = mousa::audio::listCoreAudioOutputDevices();
+      mousa::audio::emitJsonLine("{\"event\":\"devices\",\"devices\":" +
+                                 mousa::audio::serializeDevicesJson(devices) + "}");
+    } else if (op == "play") {
+      daemon.handlePlay(cmd);
+    } else if (op == "queue_next") {
+      daemon.handleQueueNext(cmd);
+    } else if (op == "update_dsp") {
+      daemon.handleUpdateDsp(cmd);
+    } else if (op == "pause") {
+      daemon.handlePause();
+    } else if (op == "resume") {
+      daemon.handleResume();
+    } else if (op == "seek") {
+      const auto pos = cmd.get("positionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("positionMs")->asInt64(0))) : 0ULL;
+      daemon.handleSeek(pos);
+    } else if (op == "stop") {
+      daemon.stopPlayback();
+      mousa::audio::emitJsonLine("{\"event\":\"stopped\"}");
+    } else if (op == "reset_clips") {
+      daemon.handleResetClips();
+    } else if (op == "shutdown") {
+      daemon.stopPlayback();
+      break;
+    }
+  }
+
+  daemon.stopPlayback();
+  return 0;
+}

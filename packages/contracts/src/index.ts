@@ -93,3 +93,4 @@ export * from './mobile-pairing-bootstrap.js';
 export * from './mobile-connection-paths.js';
 export * from './mousa-daily35.js';
 export * from './library-governance.js';
+export * from './audio-engine.js';

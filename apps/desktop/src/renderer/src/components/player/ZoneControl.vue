@@ -14,6 +14,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   select: [zoneId: string]
+  'open-audio-dsp': []
 }>()
 
 const { root, open, toggle, close, selectZone } = useZoneSelection((zoneId) => emit('select', zoneId))
@@ -33,6 +34,6 @@ const { root, open, toggle, close, selectZone } = useZoneSelection((zoneId) => e
       <span><strong>{{ selectedZone?.displayName ?? '选择播放设备' }}</strong><small>{{ zoneLifecycleLabel(zoneStatus) }}</small></span>
       <SidebarIcon name="chevron-down" :size="13" />
     </button>
-    <ZonePopover v-if="open" :zones="props.zones" :selected-zone="props.selectedZone" :roon-status="props.roonStatus" :zone-status="props.zoneStatus" @select="selectZone" @close="close" />
+    <ZonePopover v-if="open" :zones="props.zones" :selected-zone="props.selectedZone" :roon-status="props.roonStatus" :zone-status="props.zoneStatus" @select="selectZone" @open-audio-dsp="emit('open-audio-dsp')" @close="close" />
   </div>
 </template>

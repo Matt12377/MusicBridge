@@ -156,9 +156,9 @@ interface PendingRequest {
   accept?: (value: unknown) => void
 }
 
-/** 位置tick不能触发托盘的全队列读取。 */
+/** 位置tick与音频遥测tick不能触发托盘的全队列读取。 */
 export function shouldRefreshTrayForCoreEvent(event: TypedIpcEvent): boolean {
-  return event.event !== 'playback.progress'
+  return event.event !== 'playback.progress' && event.event !== 'audioEngine.changed'
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 2_000
@@ -1085,7 +1085,7 @@ export class CoreSupervisor {
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS
-      : command.startsWith('auth.') || command.startsWith('account.')
+      : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.')
         ? AUTH_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||
       command.startsWith('lyrics.') ||

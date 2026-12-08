@@ -1,0 +1,529 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  AudioCoreAudioDevice,
+  AudioDspConfig,
+  AudioEngineTelemetry,
+  LocalPlayTarget,
+  PublicRoonZone,
+  VolumeRequest,
+  VolumeSnapshot,
+} from '@music-bridge/contracts';
+import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
+import type {
+  RoonNativePlaybackState,
+  RoonOperationOptions,
+  RoonPlayRequest,
+  RoonPlaybackObservation,
+  RoonPort,
+  RoonState,
+  RoonTerminalReason,
+  RoonTimeEvent,
+} from '../roon/types.js';
+import { BridgeError } from '../shared/errors.js';
+import {
+  AudioEngineProcess,
+  rawToPublicTelemetry,
+  type NativeEngineRawTelemetry,
+} from './engine-process.js';
+import type { AudioDspStore } from './dsp-store.js';
+
+export interface LevelingGainResolver {
+  resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number;
+}
+
+export class NativeCoreAudioAdapter implements RoonPort {
+  private selectedZoneId: string | undefined;
+  private transportState: RoonNativePlaybackState = 'stopped';
+  private activeSessionId: string | undefined;
+  private activeGeneration = 0;
+  private revision = 0;
+  private positionMs = 0;
+  private activeRequest: RoonPlayRequest | undefined;
+  private activeLevelingDb = 0;
+  private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
+  private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
+  private telemetryChangeHandler: ((telemetry: AudioEngineTelemetry) => void) | undefined;
+  private configChangeHandler: (() => void) | undefined;
+  private detachListener: (() => void) | undefined;
+
+  constructor(
+    private readonly engine: AudioEngineProcess,
+    private readonly store: AudioDspStore,
+    private readonly levelingResolver?: LevelingGainResolver,
+    private readonly getEffectiveConfig?: () => AudioDspConfig,
+    private readonly getFfmpegPath?: () => string | null,
+  ) {
+    this.detachListener = this.engine.addListener({
+      onState: (sessionId, state) => this.handleEngineState(sessionId, state),
+      onTelemetry: (raw) => this.handleEngineTelemetry(raw),
+      onEnded: (sessionId) => this.handleEngineEnded(sessionId),
+      onError: (sessionId, message) => this.handleEngineError(sessionId, message),
+    });
+  }
+
+  private effectiveConfig(): AudioDspConfig {
+    return this.getEffectiveConfig ? this.getEffectiveConfig() : this.store.getConfig();
+  }
+
+  setTelemetryHandler(handler: (telemetry: AudioEngineTelemetry) => void): void {
+    this.telemetryChangeHandler = handler;
+  }
+
+  setConfigChangeHandler(handler: () => void): void {
+    this.configChangeHandler = handler;
+  }
+
+  listZones(): PublicRoonZone[] {
+    return this.engine.getDevices().map((dev) => ({
+      zoneId: dev.zoneId,
+      displayName: `[本机直出] ${dev.name}`,
+      selected: dev.zoneId === this.selectedZoneId,
+      seekAllowed: true,
+    }));
+  }
+
+  hasZone(zoneId: string): boolean {
+    return zoneId.startsWith('mousa-dac:') && this.engine.getDevices().some((d) => d.zoneId === zoneId);
+  }
+
+  selectZone(zoneId: string): void {
+    if (!this.hasZone(zoneId)) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', '找不到指定的本机音频设备', { httpStatus: 404 });
+    }
+    if (this.selectedZoneId !== zoneId) {
+      this.selectedZoneId = zoneId;
+      this.revision++;
+    }
+  }
+
+  deselectZone(): void {
+    this.selectedZoneId = undefined;
+  }
+
+  getSelectedDevice(): AudioCoreAudioDevice | undefined {
+    if (!this.selectedZoneId) return undefined;
+    return this.engine.getDevices().find((d) => d.zoneId === this.selectedZoneId);
+  }
+
+  pushLiveDspUpdate(config: AudioDspConfig): void {
+    if (!this.activeSessionId) return;
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const levelingDb = this.activeRequest
+      ? (this.levelingResolver?.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true }) ?? this.activeLevelingDb)
+      : this.activeLevelingDb;
+    this.activeLevelingDb = levelingDb;
+    this.engine.updateDsp(config, levelingDb, irPath);
+  }
+
+  /** Immediately stops playback & releases CoreAudio Hog Mode so Gate B Tape Recording has clean HAL access. */
+  async releaseHardwareForRecording(): Promise<void> {
+    if (this.activeSessionId || this.transportState !== 'stopped') {
+      await this.stop();
+    } else {
+      this.engine.stop();
+    }
+  }
+
+  captureLocalTarget(): { target: LocalPlayTarget; isCurrent(): boolean } | null {
+    if (!this.selectedZoneId) return null;
+    const capturedZone = this.selectedZoneId;
+    return {
+      target: { core_id: 'mousa-local-audio', zone_id: capturedZone },
+      isCurrent: () => this.selectedZoneId === capturedZone,
+    };
+  }
+
+  setTerminalHandler(handler: (reason: RoonTerminalReason) => void): void {
+    this.terminalHandler = handler;
+  }
+
+  setTimeHandler(handler: (event: RoonTimeEvent) => void): void {
+    this.timeHandler = handler;
+  }
+
+  async start(): Promise<void> {
+    await this.engine.refreshDevices();
+  }
+
+  async stop(_options?: RoonOperationOptions): Promise<void> {
+    const prev = this.activeRequest;
+    const prevGen = this.activeGeneration;
+    this.activeSessionId = undefined;
+    this.activeRequest = undefined;
+    this.transportState = 'stopped';
+    this.positionMs = 0;
+    this.revision++;
+    this.engine.stop();
+    if (prev?.onLocalSession) {
+      prev.onLocalSession({
+        event: 'ENDED',
+        generation: prevGen,
+        isConfirmed: () => true,
+        isOwned: () => false,
+      });
+    }
+    const idle = createEmptyAudioEngineTelemetry();
+    this.engine.setTelemetry(idle);
+    this.telemetryChangeHandler?.(idle);
+  }
+
+  async shutdown(): Promise<void> {
+    await this.stop();
+    this.detachListener?.();
+    this.detachListener = undefined;
+  }
+
+  async play(request: RoonPlayRequest): Promise<void> {
+    const device = this.getSelectedDevice();
+    if (!device) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', '请先选择本机音频输出设备', { httpStatus: 409 });
+    }
+    if (!this.engine.isAvailable()) {
+      throw new BridgeError('INTERNAL_ERROR', '原生音频引擎尚未就绪', { httpStatus: 503 });
+    }
+    request.assertCurrent?.();
+
+    const sessionId = randomUUID();
+    const generation = ++this.activeGeneration;
+    this.activeSessionId = sessionId;
+    this.activeRequest = request;
+    this.transportState = 'loading';
+    this.positionMs = 0;
+    this.revision++;
+
+    const config = this.effectiveConfig();
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0;
+    this.activeLevelingDb = levelingDb;
+
+    request.onDispatch?.();
+    request.onLocalSession?.({
+      event: 'DISPATCHED',
+      generation,
+      sessionId,
+      isConfirmed: () => this.activeSessionId === sessionId,
+      isOwned: () => this.activeSessionId === sessionId,
+    });
+
+    const extMatch = request.mediaUrl.match(/\.([a-z0-9]+)(?:$|\?)/iu);
+    const formatHint = request.formatHint?.trim().replace(/^\./u, '') || extMatch?.[1] || '';
+    const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+
+    // Register wait listener BEFORE sending play command so fast startup/error events are never missed!
+    let settled = false;
+    let resolveWait!: () => void;
+    let rejectWait!: (err: unknown) => void;
+    const waitPromise = new Promise<void>((resolve, reject) => {
+      resolveWait = resolve;
+      rejectWait = reject;
+    });
+
+    const cleanupWait = () => {
+      clearTimeout(timeout);
+      detach();
+      request.signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupWait();
+      rejectWait(new BridgeError('BAD_REQUEST', '播放已取消', { httpStatus: 409, details: { reason: 'operation_cancelled' } }));
+    };
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanupWait();
+      rejectWait(new BridgeError('ROON_TIMEOUT', '本机音频引擎启动超时', { httpStatus: 504 }));
+    }, 12_000);
+    timeout.unref();
+
+    const detach = this.engine.addListener({
+      onState: (sid, st) => {
+        if (settled || sid !== sessionId) return;
+        if (st === 'playing') {
+          settled = true;
+          cleanupWait();
+          resolveWait();
+        }
+      },
+      onError: (sid, msg) => {
+        if (settled || (sid !== '*' && sid !== sessionId)) return;
+        settled = true;
+        cleanupWait();
+        rejectWait(new BridgeError('ROON_MEDIA_ERROR', msg, { httpStatus: 502 }));
+      },
+      onStopped: () => {
+        if (settled || this.activeSessionId === sessionId) return;
+        settled = true;
+        cleanupWait();
+        rejectWait(new BridgeError('BAD_REQUEST', '播放已停止', { httpStatus: 409, details: { reason: 'operation_cancelled' } }));
+      },
+    });
+    request.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const started = await this.engine.play({
+      sessionId,
+      mediaUrl: request.mediaUrl,
+      formatHint,
+      ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
+      ...(ffmpegPath ? { ffmpegPath } : {}),
+      outputMode: 'coreaudio',
+      deviceUid: device.uid,
+      ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
+      ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
+      dsp: config,
+      effectiveLevelingDb: levelingDb,
+      resolvedIrPath: irPath,
+    });
+    if (!started) {
+      if (!settled) {
+        settled = true;
+        cleanupWait();
+      }
+      this.activeSessionId = undefined;
+      this.activeRequest = undefined;
+      this.transportState = 'stopped';
+      throw new BridgeError('ROON_MEDIA_ERROR', '无法启动本机原生音频输出', { httpStatus: 502 });
+    }
+
+    request.onStartupStage?.('roon-session-began');
+    request.onLocalSession?.({
+      event: 'SESSION',
+      generation,
+      sessionId,
+      isConfirmed: () => this.activeSessionId === sessionId,
+      isOwned: () => this.activeSessionId === sessionId,
+    });
+
+    await waitPromise;
+
+    request.onStartupStage?.('roon-playing');
+    request.onLocalSession?.({
+      event: 'PLAYING',
+      generation,
+      sessionId,
+      isConfirmed: () => this.activeSessionId === sessionId,
+      isOwned: () => this.activeSessionId === sessionId,
+    });
+  }
+
+  async pause(_options?: RoonOperationOptions): Promise<void> {
+    if (!this.activeSessionId) return;
+    this.engine.pause();
+    this.transportState = 'paused';
+    this.revision++;
+    this.activeRequest?.onLocalSession?.({
+      event: 'PAUSED',
+      generation: this.activeGeneration,
+      sessionId: this.activeSessionId,
+      isConfirmed: () => true,
+      isOwned: () => true,
+    });
+  }
+
+  async resume(_options?: RoonOperationOptions): Promise<void> {
+    if (!this.activeSessionId) return;
+    this.engine.resume();
+    this.transportState = 'playing';
+    this.revision++;
+    this.activeRequest?.onLocalSession?.({
+      event: 'PLAYING',
+      generation: this.activeGeneration,
+      sessionId: this.activeSessionId,
+      isConfirmed: () => true,
+      isOwned: () => true,
+    });
+  }
+
+  async seek(positionMs: number, _options?: RoonOperationOptions): Promise<void> {
+    if (!this.activeSessionId) return;
+    this.positionMs = Math.max(0, Math.round(positionMs));
+    this.revision++;
+    this.engine.seek(this.positionMs);
+    if (this.selectedZoneId) {
+      this.timeHandler?.({
+        positionMs: this.positionMs,
+        source: 'audio-input',
+        zoneId: this.selectedZoneId,
+        revision: this.revision,
+        playbackEpoch: this.activeGeneration,
+      });
+    }
+  }
+
+  getVolume(): VolumeSnapshot {
+    const dev = this.getSelectedDevice();
+    if (!dev) return { zoneId: '', outputs: [] };
+    const cfg = this.effectiveConfig();
+    if (cfg.output.pureDirect) {
+      return {
+        zoneId: dev.zoneId,
+        outputs: [],
+      };
+    }
+    return {
+      zoneId: dev.zoneId,
+      outputs: [
+        {
+          outputId: dev.uid,
+          name: `${dev.name}（数字电平 dB）`,
+          type: 'db',
+          min: -80,
+          max: 0,
+          step: 0.5,
+          value: cfg.output.softwareVolumeDb,
+          muted: cfg.output.softwareVolumeDb <= -79.5,
+        },
+      ],
+    };
+  }
+
+  async setVolume(request: VolumeRequest): Promise<VolumeSnapshot> {
+    const dev = this.getSelectedDevice();
+    if (!dev) return { zoneId: '', outputs: [] };
+    if (request.zoneId && request.zoneId !== dev.zoneId) return this.getVolume();
+    if (request.outputId && request.outputId !== dev.uid) return this.getVolume();
+
+    const cfg = this.effectiveConfig();
+    if (cfg.output.pureDirect) return this.getVolume();
+    let nextDb = cfg.output.softwareVolumeDb;
+    if (request.how === 'absolute') {
+      nextDb = Math.max(-80, Math.min(0, request.value));
+    } else if (request.how === 'relative') {
+      nextDb = Math.max(-80, Math.min(0, nextDb + request.value));
+    }
+    // Preserve activePresetId when adjusting software volume AND notify coordinator!
+    const updated = this.store.updateSoftwareVolume(nextDb);
+    this.pushLiveDspUpdate(updated);
+    this.configChangeHandler?.();
+    return this.getVolume();
+  }
+
+  getSelectedZonePlaybackState(): RoonNativePlaybackState | undefined {
+    return this.selectedZoneId ? this.transportState : undefined;
+  }
+
+  getSelectedZonePlaybackObservation(): RoonPlaybackObservation | undefined {
+    if (!this.selectedZoneId) return undefined;
+    return {
+      revision: this.revision,
+      zoneId: this.selectedZoneId,
+      state: this.transportState,
+      positionMs: this.positionMs,
+      ...(this.activeRequest
+        ? {
+            nowPlaying: {
+              title: this.activeRequest.metadata.title,
+              artist: this.activeRequest.metadata.artists.join(' / '),
+              album: this.activeRequest.metadata.album,
+              ...(this.activeRequest.metadata.durationMs !== undefined ? { durationMs: this.activeRequest.metadata.durationMs } : {}),
+            },
+          }
+        : {}),
+      canNext: true,
+      canPrevious: true,
+    };
+  }
+
+  getActivePlaybackEpoch(): number | undefined {
+    return this.activeSessionId ? this.activeGeneration : undefined;
+  }
+
+  getState(): RoonState {
+    const dev = this.getSelectedDevice();
+    return {
+      status: this.transportState === 'playing' ? 'playing' : this.transportState === 'paused' ? 'paused' : 'ready',
+      coreName: 'Mousa 本机音频引擎',
+      ...(dev ? { selectedZoneId: dev.zoneId, selectedZoneName: `[本机直出] ${dev.name}` } : {}),
+      transportState: this.transportState,
+      canPause: this.transportState === 'playing',
+      canResume: this.transportState === 'paused',
+    };
+  }
+
+  private handleEngineState(sessionId: string, state: 'preparing' | 'playing' | 'paused'): void {
+    if (sessionId !== this.activeSessionId) return;
+    this.transportState = state === 'preparing' ? 'loading' : state;
+    this.revision++;
+  }
+
+  private handleEngineTelemetry(raw: NativeEngineRawTelemetry): void {
+    if (raw.sessionId !== this.activeSessionId || !this.selectedZoneId) return;
+    this.positionMs = raw.positionMs;
+    const config = this.effectiveConfig();
+    const state: AudioEngineTelemetry['state'] =
+      this.transportState === 'playing'
+        ? 'playing'
+        : this.transportState === 'paused'
+          ? 'paused'
+          : this.transportState === 'loading'
+            ? 'preparing'
+            : 'idle';
+    const pub = rawToPublicTelemetry(raw, this.selectedZoneId, state, config);
+    this.engine.setTelemetry(pub);
+    this.telemetryChangeHandler?.(pub);
+
+    this.timeHandler?.({
+      positionMs: raw.positionMs,
+      source: 'audio-input',
+      zoneId: this.selectedZoneId,
+      revision: this.revision,
+      playbackEpoch: this.activeGeneration,
+      ...(this.activeRequest
+        ? {
+            nowPlaying: {
+              title: this.activeRequest.metadata.title,
+              artist: this.activeRequest.metadata.artists.join(' / '),
+              album: this.activeRequest.metadata.album,
+              ...((raw.durationMs || this.activeRequest.metadata.durationMs) !== undefined
+                ? { durationMs: raw.durationMs || this.activeRequest.metadata.durationMs! }
+                : {}),
+            },
+          }
+        : {}),
+    });
+  }
+
+  private handleEngineEnded(sessionId: string): void {
+    if (sessionId !== this.activeSessionId) return;
+    const req = this.activeRequest;
+    const gen = this.activeGeneration;
+    this.activeSessionId = undefined;
+    this.activeRequest = undefined;
+    this.transportState = 'stopped';
+    this.revision++;
+    req?.onLocalSession?.({
+      event: 'ENDED',
+      generation: gen,
+      sessionId,
+      isConfirmed: () => true,
+      isOwned: () => false,
+    });
+    this.terminalHandler?.('ended');
+  }
+
+  private handleEngineError(sessionId: string, _message: string): void {
+    if (!this.activeSessionId || (sessionId !== '*' && sessionId !== this.activeSessionId)) return;
+    const req = this.activeRequest;
+    const gen = this.activeGeneration;
+    const prevSid = this.activeSessionId;
+    this.activeSessionId = undefined;
+    this.activeRequest = undefined;
+    this.transportState = 'stopped';
+    this.revision++;
+    req?.onLocalSession?.({
+      event: 'ENDED',
+      generation: gen,
+      sessionId: prevSid,
+      isConfirmed: () => true,
+      isOwned: () => false,
+    });
+    const errTel: AudioEngineTelemetry = {
+      ...this.engine.getTelemetry(),
+      state: 'error',
+    };
+    this.engine.setTelemetry(errTel);
+    this.telemetryChangeHandler?.(errTel);
+    this.terminalHandler?.('media_error');
+  }
+}

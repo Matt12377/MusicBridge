@@ -1,3 +1,6 @@
+import { AudioEngineCoordinator } from './audio-engine/coordinator.js';
+import type { LoudnessScanCandidate, PortableLoudnessEntry } from './audio-engine/loudness-store.js';
+import type { PortableAudioEngineState } from './audio-engine/dsp-store.js';
 import { createScanReadAdmission, type ScanReadAdmission } from './library/scan-read-admission.js';
 import { createScanPlaybackBudget } from './library/scan-playback-budget.js';
 import { runLibraryShutdownStep } from './shared/library-shutdown-log.js';
@@ -156,6 +159,7 @@ export type CoreRuntimeEvent = TypedIpcEvent;
 
 export interface CoreRuntime {
   readonly datasetOwnerEndpoint?: DatasetOwnerEndpoint;
+  readonly audioEngine?: AudioEngineCoordinator;
   /** 仅可信Main私有消息；不增加Renderer或公开Control API。 */
   mobileContentRpc?(request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver): Promise<MobileContentCoreResponse>;
   /** 仅可信所有者元数据桥接使用，不属于公开IPC对象。 */
@@ -283,6 +287,13 @@ export interface BridgeRuntimeOptions {
   /** 仅可信 Owner 组合选择；不从 IPC、env 或用户设置取得容量。 */
   localScanReadProfile?: 'bulk-v2';
   localMediaNetwork?: import('./config/config.js').TrustedLocalMediaNetwork;
+  /** 仅可信桌面组合层注入原生音频引擎与 64-bit DSP 配置目录。 */
+  audioEngine?: {
+    binaryPath: string | null;
+    ffmpegPath?: string | null;
+    dataDirectory: string;
+    listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
+  };
   /** 仅可信桌面组合层启用；不读取环境、Renderer 或公开配置。 */
   enableRoonLanMedia?: boolean;
   datasetOwnerEndpoint?: DatasetOwnerEndpoint;
@@ -470,6 +481,23 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(options.onRoonBrowseShape ? { onBrowseShape: options.onRoonBrowseShape } : {}),
     ...(options.onRoonImageShape ? { onImageShape: options.onRoonImageShape } : {}),
   });
+  let emitAudioEngineSnapshot: (state: import('@music-bridge/contracts').AudioEngineSnapshot) => void = () => undefined;
+  let shouldYieldLoudnessScanFn: () => boolean = () => false;
+  const audioEngine = options.audioEngine
+    ? new AudioEngineCoordinator({
+        binaryPath: options.audioEngine.binaryPath,
+        ...(options.audioEngine.ffmpegPath !== undefined ? { ffmpegPath: options.audioEngine.ffmpegPath } : {}),
+        dataDirectory: options.audioEngine.dataDirectory,
+        roon,
+        logger,
+        ...(options.audioEngine.listLoudnessCandidates
+          ? { listLoudnessCandidates: options.audioEngine.listLoudnessCandidates }
+          : {}),
+        shouldYieldLoudnessScan: () => shouldYieldLoudnessScanFn(),
+        onSnapshotChanged: (state) => emitAudioEngineSnapshot(state),
+      })
+    : undefined;
+  const activeOutputPort = audioEngine ? audioEngine.outputPort : roon;
   const roonLibrary = createRoonPublicLibrary(
     () => roon.getLibraryService(),
     {
@@ -506,6 +534,29 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     governanceStore = undefined;
     governanceProjector = undefined;
   }
+  const exportAudioSyncData = audioEngine
+    ? () => ({
+        loudnessByRelative: audioEngine.loudnessStore.exportByRelativePath(),
+        portableState: audioEngine.store.exportPortableState(),
+      })
+    : undefined;
+  const importAudioSyncData = audioEngine
+    ? (
+        data: { loudnessByRelative?: Record<string, unknown>; portableState?: unknown },
+        resolveTrackByRelative: (relativePath: string) => { trackKey: string; albumKey: string; relativePath: string } | null,
+      ) => {
+        if (data.loudnessByRelative && typeof data.loudnessByRelative === 'object') {
+          audioEngine.loudnessStore.importByRelativePath(
+            data.loudnessByRelative as Record<string, PortableLoudnessEntry>,
+            (rel) => resolveTrackByRelative(rel)?.trackKey,
+          );
+        }
+        if (data.portableState && typeof data.portableState === 'object') {
+          audioEngine.store.importPortableState(data.portableState as Partial<PortableAudioEngineState>);
+        }
+        audioEngine.emitSnapshotNow();
+      }
+    : undefined;
   try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
     const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
@@ -526,6 +577,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           localCatalogReader.invalidateCache?.();
           governanceProjector?.invalidate();
         },
+        ...(exportAudioSyncData ? { exportAudioSyncData } : {}),
+        ...(importAudioSyncData ? { importAudioSyncData } : {}),
       });
     }
   } catch {
@@ -541,6 +594,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         onGovernanceMutated: () => {
           governanceProjector?.invalidate();
         },
+        ...(exportAudioSyncData ? { exportAudioSyncData } : {}),
+        ...(importAudioSyncData ? { importAudioSyncData } : {}),
       });
     } catch {
       libraryGovernance = undefined;
@@ -554,7 +609,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let observedRoonReadBusy = false;
   let observedRoonDisplayActivity = false;
   const sampleRoonReadBusy = () => {
-    const state = roon.getSelectedZonePlaybackState();
+    const state = activeOutputPort.getSelectedZonePlaybackState();
     if (state === 'playing' || state === 'loading') observedRoonReadBusy = true;
     else if (state === 'stopped') observedRoonReadBusy = false;
     // 暂停或观测丢失不证明已停止；初始从未活跃的离线来源仍可扫描。
@@ -593,7 +648,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     isLocalPlaybackAllowed: () => publishPlaybackEvents.getProtocol()?.protocol==='compact-v1',
     onReadPriorityChanged: () => { scanReadAdmission?.observe(); },
     netease,
-    roon,
+    roon: activeOutputPort,
     registry,
     gateway,
     logger,
@@ -697,24 +752,34 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
   });
   let runtime: PublicBridgeState['runtime'] = 'starting';
+  const selectZoneOrdered = async (zoneId: string): Promise<void> => {
+    await switchRoonZoneAfterStop({
+      hasActivePlayback: controller.hasPlaybackOwnership(),
+      stop: () => controller.stop(),
+      select: () => {
+        activeOutputPort.selectZone(zoneId);
+      },
+    });
+    if (audioEngine) {
+      await audioEngine.outputPort.stopInactiveBackends(zoneId);
+    }
+  };
   const control = new ControlServer({
     host: config.controlHost,
     port: config.controlPort,
     defaultQuality: config.defaultQuality,
     controller,
     roon: {
-      listZones: () => roon.listZones().map((zone) => ({
-        zoneId: zone.zone_id,
-        displayName: zone.display_name ?? zone.zone_id,
-        selected: zone.zone_id === controller.getState().roon.selectedZoneId,
-        ...(zone.is_seek_allowed !== undefined ? { seekAllowed: zone.is_seek_allowed === true } : {}),
-      })),
+      listZones: () => audioEngine
+        ? audioEngine.outputPort.listAllZones()
+        : roon.listZones().map((zone) => ({
+            zoneId: zone.zone_id,
+            displayName: zone.display_name ?? zone.zone_id,
+            selected: zone.zone_id === controller.getState().roon.selectedZoneId,
+            ...(zone.is_seek_allowed !== undefined ? { seekAllowed: zone.is_seek_allowed === true } : {}),
+          })),
       selectZone: async (zoneId) => {
-        await switchRoonZoneAfterStop({
-          hasActivePlayback: controller.hasPlaybackOwnership(),
-          stop: () => controller.stop(),
-          select: () => roon.selectZone(zoneId),
-        });
+        await selectZoneOrdered(zoneId);
         return toPublicBridgeState(controller.getState(), runtime);
       },
       browseRoonAlbums: (page) => roonLibrary.browseAlbums(page),
@@ -762,12 +827,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     if (observedRoonReadBusy || gateway.getActiveMediaReadCount() > 0) return { mode: 'blocked' };
     if (state === 'stopped') return { mode: 'idle' };
     if (state === undefined && !observedRoonDisplayActivity) {
-      const connection = roon.getState();
+      const connection = activeOutputPort.getState();
       if (!connection.selectedZoneId || !['ready', 'playing', 'paused'].includes(connection.status)) return { mode: 'idle' };
     }
     // 有活动后失观测、外部paused或未知Zone都不冒充已确认空闲。
     return { mode: 'blocked' };
   } });
+  shouldYieldLoudnessScanFn = () =>
+    controller.hasPlaybackOwnership()
+    || gateway.getActiveMediaReadCount() > 0
+    || (scanPlaybackBudget?.read() ?? 1) === 0;
   scanReadAdmission = createScanReadAdmission({ concurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2,
     getScanConcurrency: () => scanPlaybackBudget?.read() ?? 0,
     isBusy: () => (scanPlaybackBudget?.read() ?? 0) === 0,
@@ -776,7 +845,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     if (runtime !== 'ready' || shutdownStarted || controller.hasDisplayReadPriorityBlocker() !== false) return true;
     if (state === 'playing' || state === 'paused' || state === 'stopped') return false;
     if (state === undefined && !observedRoonDisplayActivity) {
-      const connection = roon.getState();
+      const connection = activeOutputPort.getState();
       // 冷启动未连或无Zone不阻本地图；已有活动后失观测不能冒充这个初始状态。
       return Boolean(connection.selectedZoneId && ['ready', 'playing', 'paused'].includes(connection.status));
     }
@@ -828,6 +897,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       }
     }
     options.onEvent?.(event);
+  };
+  emitAudioEngineSnapshot = (state) => {
+    emit({
+      version: 1,
+      event: 'audioEngine.changed',
+      payload: { state },
+    });
   };
   const publicState = (): PublicBridgeState =>
     toPublicBridgeState(controller.getState(), runtime);
@@ -1011,6 +1087,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   };
 
   resolveSmartSource = async (track: TrackSummary): Promise<SmartRoonResolution | undefined> => {
+    if (audioEngine && audioEngine.outputPort.getActiveKind() !== 'roon') return undefined;
     const zoneId = roon.getState().selectedZoneId;
     if (!zoneId) return undefined;
     const match = await matchLibraryTrack(track);
@@ -1064,7 +1141,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   });
   let lyrics!: LyricsCoordinator;
   const displayLyrics = new RoonDisplayLyricsStore(() => {
-    const observation = roon.getSelectedZonePlaybackObservation();
+    const observation = activeOutputPort.getSelectedZonePlaybackObservation();
     const identity = observation?.nowPlaying;
     if (!observation || !identity?.title || (observation.state !== 'playing' && observation.state !== 'paused')) return undefined;
     return { zoneId: observation.zoneId, track: {
@@ -1130,13 +1207,15 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       matchLibraryAvailable = libraryAvailable;
       matchCache.invalidate();
     }
-    controller.syncRoonTransportState();
-    controller.handleRoonPlaybackState(roon.getSelectedZonePlaybackState());
+    if (!audioEngine || audioEngine.outputPort.getActiveKind() === 'roon') {
+      controller.syncRoonTransportState();
+      controller.handleRoonPlaybackState(roon.getSelectedZonePlaybackState());
+    }
     const state = publicState();
     emit(eventWithState('roon.changed', state));
     emit(eventWithState('core.health', state));
   });
-  roon.setTimeHandler?.((event) => {
+  activeOutputPort.setTimeHandler?.((event) => {
     if (controller.updateRoonTime(event)) lyrics.updateRoonTime(event.positionMs);
   });
 
@@ -1188,12 +1267,49 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(gateB ? { gateB } : {}),
   }) : undefined;
   const recordingOutput = createRecordingOutputService({ ...(options.collectionRepository ? { store: options.collectionRepository.recordingPlans } : {}), ...(options.recordingOutputHelper ? { helper: options.recordingOutputHelper } : {}) });
-  const admissionProvider = devicePin && recordingDeviceSelection && gateB ? createFormalDeviceAttemptProvider({
+  let recordingPureDirectDepth = 0;
+  const acquireRecordingPureDirectLock = async (): Promise<() => Promise<void>> => {
+    recordingPureDirectDepth += 1;
+    if (recordingPureDirectDepth === 1 && audioEngine) {
+      await audioEngine.setRecordingPureDirectLock(true).catch(() => undefined);
+    }
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      recordingPureDirectDepth = Math.max(0, recordingPureDirectDepth - 1);
+      if (recordingPureDirectDepth === 0 && audioEngine) {
+        await audioEngine.setRecordingPureDirectLock(false).catch(() => undefined);
+      }
+    };
+  };
+  const rawAdmissionProvider = devicePin && recordingDeviceSelection && gateB ? createFormalDeviceAttemptProvider({
     pin: devicePin, deviceSelection: recordingDeviceSelection, gateB, outputRecoveryReady,
     ...(options.collectionDatasetIdentity && options.recordingLeaseDatabaseFile ? { leaseScope: {
       databaseFile: options.recordingLeaseDatabaseFile, datasetId: options.collectionDatasetIdentity.datasetId,
     } } : {}),
   }) : undefined;
+  const admissionProvider: RecordingAttemptAdmissionProvider | undefined = rawAdmissionProvider
+    ? {
+        authorize: req => rawAdmissionProvider.authorize(req),
+        start: async req => {
+          const releaseLock = await acquireRecordingPureDirectLock();
+          try {
+            const driver = await rawAdmissionProvider.start(req);
+            return {
+              stop: () => driver.stop(),
+              close: async () => {
+                try { await driver.close(); }
+                finally { await releaseLock(); }
+              },
+            };
+          } catch (error) {
+            await releaseLock();
+            throw error;
+          }
+        },
+      }
+    : undefined;
   recordingAttempts = options.collectionRepository ? createRecordingAttemptCoordinator({ store: options.collectionRepository.recordingAttempts,
     ...(admissionProvider ? { admissionProvider } : {}), assertReplicaIdle: () => recordingReplica?.assertExecutionIdle(), assertCurrent: () => {
     if (options.collectionDatasetIdentity) options.collectionDatasetIdentity.assertCurrent();
@@ -1209,9 +1325,37 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   }) : undefined;
   const recordingPrints = options.collectionRepository ? createRecordingPrintCoordinator({ store: options.collectionRepository.recordingPrints, assertCurrent: assertReplicaCurrent }) : undefined;
   const replicaInput = options.collectionRepository && recordingAttempts ? createRecordingReplicaInput({ repository: options.collectionRepository, assertCurrent: assertReplicaCurrent, ...(options.backupContentBinding ? { contentBinding: options.backupContentBinding } : {}) }) : undefined;
-  const replicaDeviceSession = replicaInput && devicePin && recordingDeviceSelection && recordingAttempts
+  const rawReplicaProvider = replicaInput && devicePin && recordingDeviceSelection && recordingAttempts
+    ? createReplicaDeviceOutputProvider({ pin: devicePin, deviceSelection: recordingDeviceSelection })
+    : undefined;
+  const wrappedReplicaProvider = rawReplicaProvider
+    ? {
+        verify: (value: Parameters<typeof rawReplicaProvider.verify>[0], signal: AbortSignal) =>
+          rawReplicaProvider.verify(value, signal),
+        start: async (request: Parameters<typeof rawReplicaProvider.start>[0]) => {
+          const releaseLock = await acquireRecordingPureDirectLock();
+          try {
+            const segment = await rawReplicaProvider.start(request);
+            return {
+              ...segment,
+              handle: {
+                ...segment.handle,
+                close: async () => {
+                  try { await segment.handle.close(); }
+                  finally { await releaseLock(); }
+                },
+              },
+            };
+          } catch (error) {
+            await releaseLock();
+            throw error;
+          }
+        },
+      }
+    : undefined;
+  const replicaDeviceSession = replicaInput && devicePin && recordingDeviceSelection && recordingAttempts && wrappedReplicaProvider
     ? createReplicaDeviceSessionCoordinator({ input: replicaInput,
-      provider: createReplicaDeviceOutputProvider({ pin: devicePin, deviceSelection: recordingDeviceSelection }),
+      provider: wrappedReplicaProvider,
       currentSelection: recordingDeviceSelection.current, assertCurrent: assertReplicaCurrent,
       assertAttemptIdle: () => recordingAttempts.assertExecutionIdle(), outputRecoveryReady }) : undefined;
   recordingReplica = replicaInput && recordingAttempts ? createRecordingReplicaCoordinator({
@@ -1249,7 +1393,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     await runLibraryShutdownStep('runtime.control', () => control.stop());
     removeControllerListener();
     let roonShutdownError: unknown;
-    try { await runLibraryShutdownStep('runtime.roon', () => roon.shutdown()); } catch (error) { roonShutdownError = error; }
+    try { await audioEngine?.shutdown(); } catch (error) { roonShutdownError ??= error; }
+    try { await runLibraryShutdownStep('runtime.roon', () => roon.shutdown()); } catch (error) { roonShutdownError ??= error; }
     try { await runLibraryShutdownStep('runtime.lyrics', () => lyrics.shutdown()); } catch (error) { roonShutdownError ??= error; }
     registry.revokeAll();
     await runLibraryShutdownStep('runtime.gateway', () => gateway.stop());
@@ -1260,7 +1405,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
 
   const diagnosticCounters = (): DiagnosticResourceCounters => {
     const controllerCounters = controller.getDiagnosticResourceCounters();
-    const roonCounters = roon.getDiagnosticResourceCounters?.() ?? {
+    const roonCounters = activeOutputPort.getDiagnosticResourceCounters?.() ?? {
       activeSessionCount: controllerCounters.activeSessionCount,
       listenerCount: 0,
       timerCount: 0,
@@ -1328,6 +1473,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     performance: performanceTrace,
     ...(options.datasetOwnerEndpoint ? { datasetOwnerEndpoint: options.datasetOwnerEndpoint } : {}),
+    ...(audioEngine ? { audioEngine } : {}),
     ...(mobileContent ? { mobileContentRpc: (request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver) => mobileContent.request(request, signal, onSettled) } : {}),
     getDatasetRoonLibrary: () => roonLibrary,
     getDatasetScanReadAdmission: () => scanReadAdmission!,
@@ -1339,7 +1485,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       runtime = 'starting';
       try {
         await traceLibraryStartup('runtime.gateway', () => gateway.start());
+        if (audioEngine) {
+          await audioEngine.outputPort.start();
+        }
         await traceLibraryStartup('runtime.roon', () => roon.start());
+        if (audioEngine) {
+          audioEngine.tryRestorePersistedZone();
+        }
         await traceLibraryStartup('runtime.control', () => control.start());
         runtime = 'ready';
         scanReadAdmission?.observe();
@@ -1611,8 +1763,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         throw error;
       }
     },
-    getVolume: () => roon.getVolume(),
-    setVolume: request => roon.setVolume(request),
+    getVolume: () => activeOutputPort.getVolume(),
+    setVolume: request => activeOutputPort.setVolume(request),
     async seekPlayback(positionMs: number): Promise<{ positionMs: number }> {
       await controller.seek(positionMs);
       return { positionMs: controller.getPlaybackState().positionMs };
@@ -1682,6 +1834,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     searchRoonLibrary: (query, page, kind) => roonLibrary.searchLibrary(query, page, kind),
     getRoonImage: (reference, options) => roonLibrary.getImage(reference, options),
     async playRoonTrack(reference, zoneId, queueReferences, contextHandle) {
+      if (zoneId.startsWith('mousa-dac:') || zoneId.startsWith('mousa-upnp:')) {
+        throw new BridgeError('BAD_REQUEST', 'Roon 曲库原生点播仅支持 Roon Zone；本地曲库与网易云音乐已支持本机直出与 UPnP 网播。', {
+          httpStatus: 409,
+        });
+      }
       if (contextHandle !== undefined) {
         if (queueReferences !== undefined || typeof contextHandle !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(contextHandle)) {
           throw new BridgeError('BAD_REQUEST', '播放上下文请求无效', { httpStatus: 400 });
@@ -1698,6 +1855,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       return { started: true as const };
     },
     async queueRoonTrack(reference, zoneId) {
+      if (zoneId.startsWith('mousa-dac:') || zoneId.startsWith('mousa-upnp:')) {
+        throw new BridgeError('BAD_REQUEST', 'Roon 曲库原生排队仅支持 Roon Zone。', {
+          httpStatus: 409,
+        });
+      }
       await controller.appendRoon({
         reference,
         zoneId,
@@ -1759,19 +1921,17 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(libraryGovernance ? { libraryGovernance } : {}),
     ...(governanceProjector ? { governanceProjector } : {}),
 
-    listZones: () => roon.listZones().map((zone) => ({
-      zoneId: zone.zone_id,
-      displayName: zone.display_name ?? zone.zone_id,
-      selected: zone.zone_id === controller.getState().roon.selectedZoneId,
-      ...(zone.is_seek_allowed !== undefined ? { seekAllowed: zone.is_seek_allowed === true } : {}),
-    })),
+    listZones: () => audioEngine
+      ? audioEngine.outputPort.listAllZones()
+      : roon.listZones().map((zone) => ({
+          zoneId: zone.zone_id,
+          displayName: zone.display_name ?? zone.zone_id,
+          selected: zone.zone_id === controller.getState().roon.selectedZoneId,
+          ...(zone.is_seek_allowed !== undefined ? { seekAllowed: zone.is_seek_allowed === true } : {}),
+        })),
 
     async selectZone(zoneId: string): Promise<PublicBridgeState> {
-      await switchRoonZoneAfterStop({
-        hasActivePlayback: controller.hasPlaybackOwnership(),
-        stop: () => controller.stop(),
-        select: () => roon.selectZone(zoneId),
-      });
+      await selectZoneOrdered(zoneId);
       const state = publicState();
       emit(eventWithState('roon.changed', state));
       emitHealth();
