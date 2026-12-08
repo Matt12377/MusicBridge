@@ -62,120 +62,28 @@ const roonViews = [
   { type: 'roon-favorites', label: 'Roon 收藏', icon: 'bookmark' },
 ] as const
 
-// ── 侧栏内嵌悬停展开手风琴（单展开互斥 + 防位移误触锁 + 收窄悬停临时展开）──
-const hoveredModule = ref<SidebarModuleId | null>(null)
-const hoverPeekExpanded = ref(false)
-const effectiveExpanded = computed(() => props.expanded || hoverPeekExpanded.value)
-
-let openTimer: ReturnType<typeof setTimeout> | null = null
-let closeTimer: ReturnType<typeof setTimeout> | null = null
-let peekTimer: ReturnType<typeof setTimeout> | null = null
-let switchLockUntil = 0
-let lockPointerX = 0
-let lockPointerY = 0
-let pointerX = 0
-let pointerY = 0
-
-function clearHoverTimers(): void {
-  if (openTimer) { clearTimeout(openTimer); openTimer = null }
-  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null }
-  if (peekTimer) { clearTimeout(peekTimer); peekTimer = null }
-}
+// ── 侧栏点击展开手风琴（方案 1：单展开互斥、点击进总览+常驻展开、绝不悬停乱弹/移出乱缩）──
+const openModule = ref<SidebarModuleId | null>(null)
+const effectiveExpanded = computed(() => props.expanded)
 
 function isModuleOpen(mod: SidebarModuleId): boolean {
-  return effectiveExpanded.value && hoveredModule.value === mod
+  return effectiveExpanded.value && openModule.value === mod
 }
 
-function commitOpenModule(mod: SidebarModuleId): void {
-  if (openTimer) { clearTimeout(openTimer); openTimer = null }
-  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null }
-  const switching = hoveredModule.value !== null && hoveredModule.value !== mod
-  if (!props.expanded) hoverPeekExpanded.value = true
-  hoveredModule.value = mod
-  if (switching) {
-    // 上方模块收起会让下方菜单项上移，锁住 260ms 防静止鼠标二次误触发
-    switchLockUntil = Date.now() + 260
-    lockPointerX = pointerX
-    lockPointerY = pointerY
-  }
+function toggleModuleOnly(mod: SidebarModuleId): void {
+  openModule.value = openModule.value === mod ? null : mod
 }
 
-function onAsidePointerEnter(): void {
-  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null }
-  if (!props.expanded && !hoverPeekExpanded.value) {
-    if (peekTimer) clearTimeout(peekTimer)
-    peekTimer = setTimeout(() => {
-      peekTimer = null
-      if (!props.expanded) hoverPeekExpanded.value = true
-    }, 80)
-  }
-}
-
-function onAsidePointerMove(event: PointerEvent): void {
-  pointerX = event.clientX
-  pointerY = event.clientY
+function isOnModuleHub(mod: SidebarModuleId): boolean {
+  if (props.settingsActive) return false
+  if (mod === 'local') return props.activeSource.type === 'local-hub'
+  if (mod === 'roon') return props.activeSource.type === 'roon-hub'
+  if (mod === 'netease') return props.activeSource.type === 'netease-hub'
+  return props.activeSource.type === 'collection'
 }
 
 function onAsidePointerLeave(): void {
   stopLiquidDrop()
-  if (openTimer) { clearTimeout(openTimer); openTimer = null }
-  if (peekTimer) { clearTimeout(peekTimer); peekTimer = null }
-  if (closeTimer) clearTimeout(closeTimer)
-  closeTimer = setTimeout(() => {
-    closeTimer = null
-    hoveredModule.value = null
-    hoverPeekExpanded.value = false
-  }, 210)
-}
-
-function onModuleGroupEnter(mod: SidebarModuleId, event?: PointerEvent | MouseEvent): void {
-  if (closeTimer) { clearTimeout(closeTimer); closeTimer = null }
-  if (event && typeof event.clientX === 'number' && typeof event.clientY === 'number') {
-    pointerX = event.clientX
-    pointerY = event.clientY
-  }
-  if (hoveredModule.value === mod) {
-    if (!props.expanded) hoverPeekExpanded.value = true
-    return
-  }
-
-  // 防 DOM 收起位移导致的“伪悬停”：若动画未结束且鼠标几乎未主动移动，则忽略本次进入
-  if (Date.now() < switchLockUntil) {
-    const moved = Math.hypot(pointerX - lockPointerX, pointerY - lockPointerY)
-    if (moved < 14) return
-  }
-
-  if (openTimer) clearTimeout(openTimer)
-  const delayMs = hoveredModule.value === null ? 85 : 105
-  openTimer = setTimeout(() => {
-    openTimer = null
-    commitOpenModule(mod)
-  }, delayMs)
-}
-
-function onModuleFocus(mod: SidebarModuleId): void {
-  commitOpenModule(mod)
-}
-
-function onDirectRowEnter(): void {
-  if (openTimer) { clearTimeout(openTimer); openTimer = null }
-  if (!hoveredModule.value) return
-  if (Date.now() < switchLockUntil) {
-    const moved = Math.hypot(pointerX - lockPointerX, pointerY - lockPointerY)
-    if (moved < 14) return
-  }
-  if (closeTimer) clearTimeout(closeTimer)
-  closeTimer = setTimeout(() => {
-    closeTimer = null
-    hoveredModule.value = null
-  }, 130)
-}
-
-function retractHoverImmediate(): void {
-  clearHoverTimers()
-  hoveredModule.value = null
-  hoverPeekExpanded.value = false
-  switchLockUntil = 0
 }
 
 // ── 菜单栏透明水滴引擎（Suno 风格保留）──
@@ -273,8 +181,6 @@ function scheduleDropFrame(): void {
 }
 
 function onNavPointerMove(event: PointerEvent): void {
-  pointerX = event.clientX
-  pointerY = event.clientY
   const nav = sourceScroll.value
   const el = liquidDrop.value
   if (!nav || !el || !el.dataset || !liquidDropEnabled()) {
@@ -447,31 +353,39 @@ function isLocalChannelSelected(channelId: MousaLocalChannelId): boolean {
   return props.activeSource.type === 'mousa-local-channel' && props.activeSource.channelId === channelId
 }
 
-// ── 导航与点击行为 ──
+// ── 导航与点击行为（单展开手风琴，常驻稳定）──
 function selectSource(source: SidebarSource): void {
-  retractHoverImmediate()
+  if (source.type === 'home' || source.type === 'recording') {
+    openModule.value = null
+  }
   emit('navigate', source)
 }
 
 function selectCollectionView(view: 'tapes' | 'music'): void {
-  retractHoverImmediate()
+  openModule.value = 'collection'
   emit('navigate-collection', view)
 }
 
+function hubSourceForModule(mod: SidebarModuleId): SidebarSource {
+  if (mod === 'local') return { type: 'local-hub' }
+  if (mod === 'roon') return { type: 'roon-hub' }
+  if (mod === 'netease') return { type: 'netease-hub' }
+  return { type: 'collection' }
+}
+
 function onPrimaryModuleClick(mod: SidebarModuleId): void {
-  if (mod === 'local') {
-    selectSource({ type: 'local-hub' })
+  const target = hubSourceForModule(mod)
+  if (!props.expanded) {
+    emit('navigate', target)
     return
   }
-  if (mod === 'roon') {
-    selectSource({ type: 'roon-hub' })
+  // 已停留在当前模块总览页且展开中：再点一次收起二级菜单；否则展开本模块（自动收起其他模块）并进入总览页
+  if (isOnModuleHub(mod) && openModule.value === mod) {
+    openModule.value = null
     return
   }
-  if (mod === 'netease') {
-    selectSource({ type: 'netease-hub' })
-    return
-  }
-  selectSource({ type: 'collection' })
+  openModule.value = mod
+  emit('navigate', target)
 }
 
 function requestExpand(): void {
@@ -488,29 +402,26 @@ function onGlobalKeydown(event: KeyboardEvent): void {
   if (event.metaKey && event.key === '\\') {
     event.preventDefault()
     emit('toggle')
-    return
-  }
-  if (event.key === 'Escape' && (hoveredModule.value || hoverPeekExpanded.value)) {
-    event.preventDefault()
-    retractHoverImmediate()
   }
 }
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
+  if (activeModule.value) openModule.value = activeModule.value
   restoreSourceScroll()
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
-  clearHoverTimers()
   stopLiquidDrop()
 })
 
+watch(activeModule, mod => {
+  openModule.value = mod
+})
 watch(() => props.activeSource, restoreSourceScroll)
 watch(() => props.expanded, () => {
   stopLiquidDrop()
-  retractHoverImmediate()
   restoreSourceScroll()
 })
 </script>
@@ -521,11 +432,8 @@ watch(() => props.expanded, () => {
     class="music-sidebar"
     :class="{
       'is-collapsed': !effectiveExpanded,
-      'is-hover-peek': !expanded && hoverPeekExpanded,
     }"
     data-component="MusicSidebar"
-    @pointerenter="onAsidePointerEnter"
-    @pointermove="onAsidePointerMove"
     @pointerleave="onAsidePointerLeave"
   >
     <SidebarHeader :expanded="effectiveExpanded" :version="version" @toggle="emit('toggle')" />
@@ -560,7 +468,7 @@ watch(() => props.expanded, () => {
       </span>
 
       <!-- 顶层直达：首页 -->
-      <div class="sidebar-direct-zone" @pointerenter="onDirectRowEnter">
+      <div class="sidebar-direct-zone">
         <SidebarNavRow
           source="home"
           label="首页"
@@ -573,14 +481,13 @@ watch(() => props.expanded, () => {
 
       <div class="sidebar-module-divider" role="separator" aria-hidden="true"></div>
 
-      <!-- 五大业务模块：侧栏内嵌悬停丝滑展开，移出自动缩回 -->
+      <!-- 五大业务模块：点击展开当前模块手风琴（单展开常驻、鼠标移出不缩回） -->
       <div class="sidebar-primary-navigation sidebar-module-list" aria-label="功能模块">
         <!-- 模块 1：本地音乐 -->
         <div
           class="sidebar-module-group"
           :class="{ 'is-open': isModuleOpen('local') }"
           data-sidebar-group="local"
-          @pointerenter="onModuleGroupEnter('local', $event)"
         >
           <button
             type="button"
@@ -593,13 +500,20 @@ watch(() => props.expanded, () => {
             aria-controls="sidebar-submenu-local"
             :aria-current="activeModule === 'local' ? 'page' : undefined"
             :title="effectiveExpanded ? undefined : '本地音乐'"
-            @focus="onModuleFocus('local')"
             @click="onPrimaryModuleClick('local')"
           >
             <SidebarIcon name="hdd" />
             <span v-if="effectiveExpanded" class="sidebar-row-label">本地音乐</span>
             <span v-if="effectiveExpanded && localSubBadge && !isModuleOpen('local')" class="sidebar-module-subpill">{{ localSubBadge }}</span>
-            <SidebarIcon v-if="effectiveExpanded" class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            <span
+              v-if="effectiveExpanded"
+              class="sidebar-module-arrow-hit"
+              data-sidebar-arrow="local"
+              role="presentation"
+              @click.stop="toggleModuleOnly('local')"
+            >
+              <SidebarIcon class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            </span>
           </button>
 
           <div
@@ -703,7 +617,6 @@ watch(() => props.expanded, () => {
           class="sidebar-module-group"
           :class="{ 'is-open': isModuleOpen('roon') }"
           data-sidebar-group="roon"
-          @pointerenter="onModuleGroupEnter('roon', $event)"
         >
           <button
             type="button"
@@ -716,13 +629,20 @@ watch(() => props.expanded, () => {
             aria-controls="sidebar-submenu-roon"
             :aria-current="activeModule === 'roon' ? 'page' : undefined"
             :title="effectiveExpanded ? undefined : 'Roon 曲库'"
-            @focus="onModuleFocus('roon')"
             @click="onPrimaryModuleClick('roon')"
           >
             <SidebarIcon name="vinyl" />
             <span v-if="effectiveExpanded" class="sidebar-row-label">Roon 曲库</span>
             <span v-if="effectiveExpanded && roonSubBadge && !isModuleOpen('roon')" class="sidebar-module-subpill">{{ roonSubBadge }}</span>
-            <SidebarIcon v-if="effectiveExpanded" class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            <span
+              v-if="effectiveExpanded"
+              class="sidebar-module-arrow-hit"
+              data-sidebar-arrow="roon"
+              role="presentation"
+              @click.stop="toggleModuleOnly('roon')"
+            >
+              <SidebarIcon class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            </span>
           </button>
 
           <div
@@ -757,7 +677,6 @@ watch(() => props.expanded, () => {
           class="sidebar-module-group"
           :class="{ 'is-open': isModuleOpen('netease') }"
           data-sidebar-group="netease"
-          @pointerenter="onModuleGroupEnter('netease', $event)"
         >
           <button
             type="button"
@@ -771,14 +690,21 @@ watch(() => props.expanded, () => {
             aria-controls="sidebar-submenu-netease"
             :aria-current="activeModule === 'netease' ? 'page' : undefined"
             :title="effectiveExpanded ? undefined : '网易云音乐'"
-            @focus="onModuleFocus('netease')"
             @click="onPrimaryModuleClick('netease')"
           >
             <SidebarIcon name="cloud" />
             <span v-if="effectiveExpanded" class="sidebar-row-label">网易云音乐</span>
             <span v-if="effectiveExpanded && neteaseSubBadge && !isModuleOpen('netease')" class="sidebar-module-subpill">{{ neteaseSubBadge }}</span>
             <span v-else-if="effectiveExpanded && playlists.length > 0 && !isModuleOpen('netease')" class="sidebar-module-count">{{ playlists.length }}</span>
-            <SidebarIcon v-if="effectiveExpanded" class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            <span
+              v-if="effectiveExpanded"
+              class="sidebar-module-arrow-hit"
+              data-sidebar-arrow="netease"
+              role="presentation"
+              @click.stop="toggleModuleOnly('netease')"
+            >
+              <SidebarIcon class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            </span>
           </button>
 
           <div
@@ -842,7 +768,6 @@ watch(() => props.expanded, () => {
           class="sidebar-module-group"
           :class="{ 'is-open': isModuleOpen('collection') }"
           data-sidebar-group="collection"
-          @pointerenter="onModuleGroupEnter('collection', $event)"
         >
           <button
             type="button"
@@ -855,13 +780,20 @@ watch(() => props.expanded, () => {
             aria-controls="sidebar-submenu-collection"
             :aria-current="activeModule === 'collection' ? 'page' : undefined"
             :title="effectiveExpanded ? undefined : '实物收藏'"
-            @focus="onModuleFocus('collection')"
             @click="onPrimaryModuleClick('collection')"
           >
             <SidebarIcon name="cassette" />
             <span v-if="effectiveExpanded" class="sidebar-row-label">实物收藏</span>
             <span v-if="effectiveExpanded && collectionSubBadge && !isModuleOpen('collection')" class="sidebar-module-subpill">{{ collectionSubBadge }}</span>
-            <SidebarIcon v-if="effectiveExpanded" class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            <span
+              v-if="effectiveExpanded"
+              class="sidebar-module-arrow-hit"
+              data-sidebar-arrow="collection"
+              role="presentation"
+              @click.stop="toggleModuleOnly('collection')"
+            >
+              <SidebarIcon class="sidebar-module-arrow" name="chevron-right" :size="12" />
+            </span>
           </button>
 
           <div
@@ -895,7 +827,7 @@ watch(() => props.expanded, () => {
         </div>
 
         <!-- 模块 5：录音工作台（直达，无二级） -->
-        <div @pointerenter="onDirectRowEnter">
+        <div>
           <SidebarNavRow
             source="recording"
             label="录音"
@@ -964,14 +896,27 @@ watch(() => props.expanded, () => {
   opacity: 0.45;
 }
 
-.sidebar-module-arrow {
+.sidebar-module-arrow-hit {
   margin-left: 4px;
-  opacity: 0.38;
-  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), opacity 160ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
 }
 
-.sidebar-module-trigger:not(:has(.sidebar-module-subpill)):not(:has(.sidebar-module-count)) .sidebar-module-arrow {
+.sidebar-module-arrow-hit:hover {
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.sidebar-module-trigger:not(:has(.sidebar-module-subpill)):not(:has(.sidebar-module-count)) .sidebar-module-arrow-hit {
   margin-left: auto;
+}
+
+.sidebar-module-arrow {
+  opacity: 0.42;
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), opacity 160ms ease;
 }
 
 .sidebar-module-trigger.is-accordion-open .sidebar-module-arrow {

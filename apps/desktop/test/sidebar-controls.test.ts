@@ -86,23 +86,22 @@ test('模块化一级导航按 首页 + 5 大业务模块组织，设置固定�
   assert.ok(source.indexOf('<SidebarSettingsFooter') > source.indexOf('</nav>'))
 })
 
-test('悬停本地音乐模块在侧栏内嵌展开二级菜单，覆盖曲库、今日私藏、红心歌单与 7 频道，移开侧栏自动缩回', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('点击本地音乐模块打开总览页并常驻展开二级菜单（含曲库治理与 7 频道），鼠标移出绝不自动缩回，再点可折叠', async t => {
   const selections: Array<Record<string, unknown>> = []
   const f = await mount(t, 'MusicSidebar', {
     expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
     onNavigate: (source: Record<string, unknown>) => selections.push(source),
   })
   const aside = f.byClass('music-sidebar')[0]!
-  const localGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'local')!
+  const trigger = (mod: string) => f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === mod)!
   const localSub = () => f.byClass('sidebar-inline-submenu').find(el => el.props['data-inline-module'] === 'local')!
 
-  assert.equal(localSub().props['aria-hidden'], true, '默认静止态二级菜单收起')
-  localGroup.props.onPointerenter({ clientX: 80, clientY: 160 })
-  t.mock.timers.tick(90)
-  await f.tick()
+  assert.equal(localSub().props['aria-hidden'], true, '首页默认静止态二级菜单收起')
 
-  assert.equal(localSub().props['aria-hidden'], false, '悬停后在侧栏内部展开')
+  // 点击本地音乐：进入总览页 + 常驻展开二级菜单
+  await f.click(trigger('local'))
+  assert.deepEqual(selections, [{ type: 'local-hub' }])
+  assert.equal(localSub().props['aria-hidden'], false, '点击后在侧栏内部常驻展开')
   assert.equal(f.byClass('sidebar-flyout').length, 0, '绝不使用右侧浮层遮挡主画布')
   const channels = f.byClass('sidebar-inline-channel')
   assert.deepEqual(
@@ -110,57 +109,56 @@ test('悬停本地音乐模块在侧栏内嵌展开二级菜单，覆盖曲库�
     ['hk-tw-pop', 'cantopop', 'mandopop', 'jp-kr', 'western', 'live-audiophile', 'golden-8090'],
   )
 
-  // 鼠标移出侧栏后自动缩回
+  // 鼠标移出侧栏后保持展开不缩回
   aside.props.onPointerleave()
-  t.mock.timers.tick(220)
   await f.tick()
-  assert.equal(localSub().props['aria-hidden'], true, '移开侧栏后自动缩回')
+  assert.equal(localSub().props['aria-hidden'], false, '移开侧栏后必须保持稳定不自动缩回')
 
-  // 再次悬停并点击频道
-  localGroup.props.onPointerenter({ clientX: 80, clientY: 160 })
-  t.mock.timers.tick(90)
-  await f.tick()
+  // 点击频道导航，二级菜单依然保持展开方便继续切换
   await f.click(channels[0])
-  assert.deepEqual(selections, [{ type: 'mousa-local-channel', channelId: 'hk-tw-pop' }])
-  assert.equal(localSub().props['aria-hidden'], true, '点击二级菜单项后平滑缩回')
+  assert.deepEqual(selections, [{ type: 'local-hub' }, { type: 'mousa-local-channel', channelId: 'hk-tw-pop' }])
+  assert.equal(localSub().props['aria-hidden'], false, '点击子项后保持展开以便快速切换同模块子页')
+
+  // 停留在 local-hub 时再次点击一级标题可手动收起
+  f.props.activeSource = { type: 'local-hub' }
+  await f.tick()
+  await f.click(trigger('local'))
+  assert.equal(localSub().props['aria-hidden'], true, '在总览页再次点击可手动折叠')
 })
 
-test('悬停实物收藏与网易云模块在侧栏内嵌展开，支持子项导航且不重复触发父导航', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('点击实物收藏与网易云模块按单展开手风琴互斥切换，支持子项导航且不重复触发父导航', async t => {
   const selections: string[] = [], views: string[] = []
   const f = await mount(t, 'MusicSidebar', {
     expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists, playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
     onNavigate: (source: { type: string }) => selections.push(source.type),
     'onNavigate-collection': (view: string) => views.push(view),
   })
-  const colGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'collection')!
-  colGroup.props.onPointerenter({ clientX: 80, clientY: 280 })
-  t.mock.timers.tick(95)
-  await f.tick()
+  const trigger = (mod: string) => f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === mod)!
+  const sub = (mod: string) => f.byClass('sidebar-inline-submenu').find(el => el.props['data-inline-module'] === mod)!
 
+  await f.click(trigger('collection'))
+  assert.equal(sub('collection').props['aria-hidden'], false)
   const children = f.byClass('sidebar-collection-child')
   assert.equal(children.length, 2)
   assert.deepEqual(children.map(c => c.props['data-collection-view']), ['tapes', 'music'])
   await f.click(children[1])
   assert.deepEqual(views, ['music'])
-  assert.deepEqual(selections, [])
+  assert.deepEqual(selections, ['collection'])
 
-  // 悬停网易云音乐并点击歌单
-  const neteaseGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'netease')!
-  neteaseGroup.props.onPointerenter({ clientX: 80, clientY: 240 })
-  t.mock.timers.tick(110)
-  await f.tick()
+  // 点击网易云音乐：自动收起实物收藏并展开网易云，再点击歌单
+  await f.click(trigger('netease'))
+  assert.equal(sub('collection').props['aria-hidden'], true, '切换模块自动收起上一个模块')
+  assert.equal(sub('netease').props['aria-hidden'], false)
   await f.click(f.byClass('test-playlist')[0])
-  assert.deepEqual(selections, ['playlist'])
+  assert.deepEqual(selections, ['collection', 'netease-hub', 'playlist'])
 })
 
-test('点击侧栏一级模块打开对应模块总览页（Local / Roon / NetEase Hub），并在子页显示当前角标', async t => {
+test('点击侧栏一级模块打开对应模块总览页（Local / Roon / NetEase Hub），折叠后子页显示当前角标', async t => {
   const selections: string[] = []
   const f = await mount(t, 'MusicSidebar', {
-    expanded: true, activeSource: { type: 'local-hub' }, searchQuery: '', playlists, playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
+    expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists, playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,
     onNavigate: (source: { type: string }) => selections.push(source.type),
   })
-  assert.equal(f.byClass('sidebar-module-subpill').length, 0, '停留在模块总览页时不显示重复子页角标')
   const trigger = (mod: string) => f.byClass('sidebar-module-trigger').find(el => el.props['data-sidebar-module'] === mod)!
   await f.click(trigger('local'))
   await f.click(trigger('roon'))
@@ -168,39 +166,30 @@ test('点击侧栏一级模块打开对应模块总览页（Local / Roon / NetEa
   await f.click(trigger('collection'))
   assert.deepEqual(selections, ['local-hub', 'roon-hub', 'netease-hub', 'collection'])
 
+  // 切到子页并手动点箭头折叠后，显示所在子页角标
   f.props.activeSource = { type: 'mousa-daily35' }
   await f.tick()
-  assert.equal(f.byClass('sidebar-module-subpill').length, 1, '进入子页后侧栏一级模块应显示所在子页角标')
+  const arrow = f.byClass('sidebar-module-arrow-hit').find(el => el.props['data-sidebar-arrow'] === 'local')!
+  arrow.props.onClick({ stopPropagation() {} })
+  await f.tick()
+  assert.equal(f.byClass('sidebar-module-subpill').length, 1, '手动折叠子页后侧栏一级模块应显示所在子页角标')
 })
 
-test('收窄仅图标模式悬停时临时展开并显示内嵌二级菜单，移出自动缩回窄栏；设置页单点收藏直达', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('收窄仅图标模式不随悬停乱弹，点击图标直达对应模块总览页', async t => {
   const selections: string[] = []
   const f = await mount(t, 'MusicSidebar', {
     expanded: false, activeSource: { type: 'collection' }, collectionView: 'music', searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: true,
     onNavigate: (source: { type: string }) => selections.push(source.type),
   })
   const aside = () => f.byClass('music-sidebar')[0]!
-  const colGroup = f.byClass('sidebar-module-group').find(el => el.props['data-sidebar-group'] === 'collection')!
   const colTrigger = f.byClass('sidebar-collection-toggle')[0]!
 
   assert.ok(String(aside().props.class).includes('is-collapsed'))
-  aside().props.onPointerenter()
-  colGroup.props.onPointerenter({ clientX: 30, clientY: 280 })
-  t.mock.timers.tick(95)
-  await f.tick()
-
-  assert.ok(String(aside().props.class).includes('is-hover-peek'), '收窄模式悬停时应临时展开')
-  assert.equal(colTrigger.props['aria-expanded'], true)
-
-  aside().props.onPointerleave()
-  t.mock.timers.tick(220)
-  await f.tick()
-  assert.ok(String(aside().props.class).includes('is-collapsed'), '移开后自动缩回仅图标窄栏')
   assert.equal(colTrigger.props['aria-expanded'], false)
 
   await f.click(colTrigger)
   assert.deepEqual(selections, ['collection'])
+  assert.ok(String(aside().props.class).includes('is-collapsed'), '收窄模式点击后仍保持稳定窄栏不乱弹')
 })
 
 test('歌单默认展开，折叠后移除列表，再展开仍可导航且不触发重试', async t => {
