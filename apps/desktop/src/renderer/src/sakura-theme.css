@@ -1498,6 +1498,71 @@
 }
 .gov-issue-actions {
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gov-split-progress-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(154, 118, 86, 0.18);
+  background: rgba(245, 158, 11, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gov-split-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+.gov-split-track-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(154, 118, 86, 0.13);
+  background: rgba(255, 255, 255, 0.72);
+}
+.gov-split-num {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.65;
+  width: 24px;
+  text-align: center;
+  flex-shrink: 0;
+}
+.gov-split-track-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gov-split-track-info strong {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gov-split-track-info small {
+  font-size: 11px;
+  color: var(--mb-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gov-split-time {
+  font-size: 11px;
+  color: var(--mb-text-secondary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .gov-load-more {
   display: flex;

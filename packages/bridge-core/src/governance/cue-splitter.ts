@@ -1,0 +1,563 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import type { LibraryGovernanceCueSplitTrackPlan } from '@music-bridge/contracts';
+
+const PCM_SUBFORMAT_GUID = Buffer.from([
+  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+  0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]);
+
+export interface CueSplitAudioOutputSpec {
+  outputFormat: 'WAV' | 'FLAC';
+  outputExtension: '.wav' | '.flac';
+  outputFormatLabel: string;
+  demuxer: string;
+}
+
+/**
+ * 严格遵循用户铁律：
+ * - WAV 整轨 -> WAV 原格式无损直切（绝不转 FLAC）
+ * - FLAC 整轨 -> FLAC 原格式无损分轨
+ * - APE / 其他无损整轨 -> WAV 无损 PCM（绝不转 FLAC）
+ */
+export function resolveCueSplitOutputSpec(sourceFormat: string): CueSplitAudioOutputSpec {
+  const upper = sourceFormat.toUpperCase();
+  if (upper === 'FLAC') {
+    return {
+      outputFormat: 'FLAC',
+      outputExtension: '.flac',
+      outputFormatLabel: 'FLAC 原格式无损分轨',
+      demuxer: 'flac',
+    };
+  }
+  if (upper === 'WAV' || upper === 'WAVE') {
+    return {
+      outputFormat: 'WAV',
+      outputExtension: '.wav',
+      outputFormatLabel: 'WAV 原格式逐采样无损直切（绝不转 FLAC）',
+      demuxer: 'wav',
+    };
+  }
+  const demuxerMap: Record<string, string> = {
+    APE: 'ape',
+    WV: 'wv',
+    AIFF: 'aiff',
+    AIF: 'aiff',
+    TTA: 'tta',
+    TAK: 'tak',
+  };
+  return {
+    outputFormat: 'WAV',
+    outputExtension: '.wav',
+    outputFormatLabel: `${upper} → WAV 无损 PCM 分轨（绝不转 FLAC）`,
+    demuxer: demuxerMap[upper] ?? 'wav',
+  };
+}
+
+export function sanitizeTrackFileName(trackNumber: number, title: string, ext: '.wav' | '.flac'): string {
+  const num = String(Math.max(1, trackNumber)).padStart(2, '0');
+  const cleaned = title
+    .normalize('NFC')
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/gu, '_')
+    .replace(/\s+/gu, ' ')
+    .replace(/[. ]+$/u, '')
+    .trim();
+  const base = `${num} ${cleaned || `Track ${num}`}`;
+  let bounded = '';
+  let bytes = 0;
+  for (const ch of base) {
+    const sz = Buffer.byteLength(ch, 'utf8');
+    if (bytes + sz > 180) break;
+    bounded += ch;
+    bytes += sz;
+  }
+  const safeStem = bounded.replace(/[. ]+$/u, '') || `${num} Track`;
+  return `${safeStem}${ext}`;
+}
+
+interface ParsedWavLayout {
+  channels: number;
+  sampleRate: number;
+  byteRate: number;
+  blockAlign: number;
+  bitsPerSample: number;
+  dataOffset: number;
+  dataSize: number;
+  totalSamples: number;
+}
+
+async function inspectPcmWavLayout(handle: fsp.FileHandle): Promise<ParsedWavLayout | null> {
+  const stat = await handle.stat();
+  if (!stat.isFile() || stat.size < 44) return null;
+  const headLen = Math.min(stat.size, 131_072);
+  const buf = Buffer.allocUnsafe(headLen);
+  const { bytesRead } = await handle.read(buf, 0, headLen, 0);
+  const view = buf.subarray(0, bytesRead);
+  if (view.length < 44) return null;
+
+  const riff = view.subarray(0, 4).toString('ascii');
+  if ((riff !== 'RIFF' && riff !== 'RF64') || view.subarray(8, 12).toString('ascii') !== 'WAVE') return null;
+
+  let offset = 12;
+  let isPcm = false;
+  let channels = 0;
+  let sampleRate = 0;
+  let byteRate = 0;
+  let blockAlign = 0;
+  let bitsPerSample = 0;
+  let rf64DataSize = 0;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  while (offset + 8 <= view.length) {
+    const id = view.subarray(offset, offset + 4).toString('ascii');
+    const size = view.readUInt32LE(offset + 4);
+    const body = offset + 8;
+
+    if (id === 'ds64' && body + 16 <= view.length) {
+      rf64DataSize = Number(view.readBigUInt64LE(body + 8));
+    } else if (id === 'fmt ' && body + 16 <= view.length) {
+      const audioFormat = view.readUInt16LE(body);
+      channels = view.readUInt16LE(body + 2);
+      sampleRate = view.readUInt32LE(body + 4);
+      byteRate = view.readUInt32LE(body + 8);
+      blockAlign = view.readUInt16LE(body + 12);
+      bitsPerSample = view.readUInt16LE(body + 14);
+      if (audioFormat === 1) {
+        isPcm = true;
+      } else if (audioFormat === 0xfffe && body + 40 <= view.length) {
+        const subFormat = view.subarray(body + 24, body + 40);
+        isPcm = subFormat.equals(PCM_SUBFORMAT_GUID);
+      }
+    } else if (id === 'data') {
+      dataOffset = body;
+      const declared = size === 0xffffffff && rf64DataSize > 0 ? rf64DataSize : size;
+      const remaining = Math.max(0, stat.size - body);
+      dataSize = declared > 0 && declared <= remaining ? declared : remaining;
+      break;
+    }
+
+    const advance = size + (size & 1);
+    if (advance <= 0 || body + advance > view.length) break;
+    offset = body + advance;
+  }
+
+  if (!isPcm || dataOffset < 0 || dataSize <= 0 || sampleRate <= 0 || channels <= 0 || blockAlign <= 0 || bitsPerSample <= 0) {
+    return null;
+  }
+  const totalSamples = Math.floor(dataSize / blockAlign);
+  if (totalSamples <= 0) return null;
+  return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize, totalSamples };
+}
+
+function buildRiffListInfoChunk(meta: {
+  title: string;
+  artist: string;
+  album: string;
+  trackNumber: number;
+  year?: number | undefined;
+}): Buffer {
+  const entries: Array<[string, string]> = [
+    ['INAM', meta.title],
+    ['IART', meta.artist],
+    ['IPRD', meta.album],
+    ['ITRK', String(meta.trackNumber)],
+  ];
+  if (meta.year !== undefined) {
+    entries.push(['ICRD', String(meta.year)]);
+  }
+  const parts: Buffer[] = [Buffer.from('INFO', 'ascii')];
+  for (const [tag, val] of entries) {
+    if (!val) continue;
+    const textBuf = Buffer.concat([Buffer.from(val, 'utf8'), Buffer.from([0])]);
+    const pad = textBuf.length & 1;
+    const hdr = Buffer.alloc(8);
+    hdr.write(tag, 0, 'ascii');
+    hdr.writeUInt32LE(textBuf.length, 4);
+    parts.push(hdr, textBuf);
+    if (pad) parts.push(Buffer.from([0]));
+  }
+  const body = Buffer.concat(parts);
+  const chunkHdr = Buffer.alloc(8);
+  chunkHdr.write('LIST', 0, 'ascii');
+  chunkHdr.writeUInt32LE(body.length, 4);
+  const trailingPad = body.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([chunkHdr, body, trailingPad]);
+}
+
+function encodeSynchsafe32(value: number): Buffer {
+  return Buffer.from([
+    (value >> 21) & 0x7f,
+    (value >> 14) & 0x7f,
+    (value >> 7) & 0x7f,
+    value & 0x7f,
+  ]);
+}
+
+function buildId3v23TextFrame(frameId: string, text: string): Buffer {
+  // ID3v2.3 UTF-16 with BOM (encoding = 0x01, BOM = 0xFF 0xFE) — Roon / TagLib / Windows / macOS 通用无乱码
+  const utf16 = Buffer.from(text, 'utf16le');
+  const payload = Buffer.concat([Buffer.from([0x01, 0xff, 0xfe]), utf16]);
+  const hdr = Buffer.alloc(10);
+  hdr.write(frameId, 0, 'ascii');
+  hdr.writeUInt32BE(payload.length, 4);
+  hdr.writeUInt16BE(0, 8);
+  return Buffer.concat([hdr, payload]);
+}
+
+function buildRiffId3Chunk(meta: {
+  title: string;
+  artist: string;
+  album: string;
+  trackNumber: number;
+  totalTracks: number;
+  year?: number | undefined;
+}): Buffer {
+  const frames: Buffer[] = [];
+  if (meta.title) frames.push(buildId3v23TextFrame('TIT2', meta.title));
+  if (meta.artist) frames.push(buildId3v23TextFrame('TPE1', meta.artist));
+  if (meta.album) frames.push(buildId3v23TextFrame('TALB', meta.album));
+  frames.push(buildId3v23TextFrame('TRCK', `${meta.trackNumber}/${meta.totalTracks}`));
+  if (meta.year !== undefined) frames.push(buildId3v23TextFrame('TYER', String(meta.year)));
+
+  const body = Buffer.concat(frames);
+  const id3Header = Buffer.concat([
+    Buffer.from('ID3', 'ascii'),
+    Buffer.from([3, 0, 0]), // ID3v2.3.0, flags=0
+    encodeSynchsafe32(body.length),
+  ]);
+  const id3Full = Buffer.concat([id3Header, body]);
+  const chunkHdr = Buffer.alloc(8);
+  chunkHdr.write('id3 ', 0, 'ascii');
+  chunkHdr.writeUInt32LE(id3Full.length, 4);
+  const pad = id3Full.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([chunkHdr, id3Full, pad]);
+}
+
+async function splitPcmWavDirectly(
+  sourcePath: string,
+  targetDir: string,
+  tracks: readonly LibraryGovernanceCueSplitTrackPlan[],
+  signal?: AbortSignal,
+): Promise<{ createdFiles: string[]; skippedExisting: string[] } | null> {
+  const srcHandle = await fsp.open(sourcePath, 'r');
+  try {
+    const layout = await inspectPcmWavLayout(srcHandle);
+    if (!layout) return null;
+
+    const createdFiles: string[] = [];
+    const skippedExisting: string[] = [];
+    const copyBuf = Buffer.allocUnsafe(1024 * 1024); // 1MB sequential buffer（SMB 吞吐最优）
+
+    for (const track of tracks) {
+      if (signal?.aborted) throw new Error('分轨任务已暂停');
+      const destPath = path.join(targetDir, track.outputFileName);
+      if (fs.existsSync(destPath)) {
+        skippedExisting.push(track.outputFileName);
+        continue;
+      }
+
+      const startSample = Math.max(
+        0,
+        Math.min(layout.totalSamples, Number((BigInt(track.startCdFrames) * BigInt(layout.sampleRate)) / 75n)),
+      );
+      const endSample = track.endCdFrames !== undefined
+        ? Math.max(startSample, Math.min(layout.totalSamples, Number((BigInt(track.endCdFrames) * BigInt(layout.sampleRate)) / 75n)))
+        : layout.totalSamples;
+      const sampleCount = endSample - startSample;
+      if (sampleCount <= 0) {
+        throw new Error(`第 ${track.trackNumber} 首「${track.title}」时间范围无效`);
+      }
+      const pcmBytes = sampleCount * layout.blockAlign;
+      const pcmPad = pcmBytes & 1;
+
+      const listChunk = buildRiffListInfoChunk({
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        trackNumber: track.trackNumber,
+        year: track.year,
+      });
+      const id3Chunk = buildRiffId3Chunk({
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        trackNumber: track.trackNumber,
+        totalTracks: tracks.length,
+        year: track.year,
+      });
+
+      const riffPayloadSize = 4 + 24 + 8 + pcmBytes + pcmPad + listChunk.length + id3Chunk.length;
+      if (riffPayloadSize > 0xffffffff) {
+        throw new Error(`单曲「${track.title}」超过标准 WAV 4GB 限制`);
+      }
+
+      const wavHdr = Buffer.alloc(44);
+      wavHdr.write('RIFF', 0, 'ascii');
+      wavHdr.writeUInt32LE(riffPayloadSize, 4);
+      wavHdr.write('WAVE', 8, 'ascii');
+      wavHdr.write('fmt ', 12, 'ascii');
+      wavHdr.writeUInt32LE(16, 16);
+      wavHdr.writeUInt16LE(1, 20); // PCM
+      wavHdr.writeUInt16LE(layout.channels, 22);
+      wavHdr.writeUInt32LE(layout.sampleRate, 24);
+      wavHdr.writeUInt32LE(layout.sampleRate * layout.blockAlign, 28);
+      wavHdr.writeUInt16LE(layout.blockAlign, 32);
+      wavHdr.writeUInt16LE(layout.bitsPerSample, 34);
+      wavHdr.write('data', 36, 'ascii');
+      wavHdr.writeUInt32LE(pcmBytes, 40);
+
+      const tmpPath = path.join(targetDir, `.${track.outputFileName}.mousa-split-${Date.now()}.tmp`);
+      let dstHandle: fsp.FileHandle | undefined;
+      try {
+        dstHandle = await fsp.open(tmpPath, 'w');
+        await dstHandle.write(wavHdr, 0, wavHdr.length, null);
+
+        let srcPos = layout.dataOffset + startSample * layout.blockAlign;
+        let remaining = pcmBytes;
+        while (remaining > 0) {
+          if (signal?.aborted) throw new Error('分轨任务已暂停');
+          const toRead = Math.min(copyBuf.length, remaining);
+          const { bytesRead } = await srcHandle.read(copyBuf, 0, toRead, srcPos);
+          if (bytesRead <= 0) break;
+          await dstHandle.write(copyBuf, 0, bytesRead, null);
+          srcPos += bytesRead;
+          remaining -= bytesRead;
+        }
+        if (remaining > 0) {
+          throw new Error(`读取整轨源数据不完整（剩余 ${remaining} 字节）`);
+        }
+        if (pcmPad) {
+          await dstHandle.write(Buffer.from([0]), 0, 1, null);
+        }
+        await dstHandle.write(listChunk, 0, listChunk.length, null);
+        await dstHandle.write(id3Chunk, 0, id3Chunk.length, null);
+        await dstHandle.sync();
+        await dstHandle.close();
+        dstHandle = undefined;
+
+        await fsp.rename(tmpPath, destPath);
+        createdFiles.push(track.outputFileName);
+      } catch (err) {
+        try { await dstHandle?.close(); } catch { /* ignore */ }
+        try { await fsp.unlink(tmpPath); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+
+    return { createdFiles, skippedExisting };
+  } finally {
+    try { await srcHandle.close(); } catch { /* ignore */ }
+  }
+}
+
+function locateBundledCueFfmpeg(): { ffmpeg: string; ffprobe: string } | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'cue-ffmpeg', 'darwin-arm64', 'bin'));
+  }
+  candidates.push(
+    '/Applications/Mousa.app/Contents/Resources/cue-ffmpeg/darwin-arm64/bin',
+    path.resolve(process.cwd(), 'native', 'cue-ffmpeg', 'darwin-arm64', 'bin'),
+  );
+  for (const dir of candidates) {
+    const ffmpeg = path.join(dir, 'ffmpeg');
+    const ffprobe = path.join(dir, 'ffprobe');
+    if (fs.existsSync(ffmpeg) && fs.existsSync(ffprobe)) {
+      return { ffmpeg, ffprobe };
+    }
+  }
+  return null;
+}
+
+function spawnFdProcess(
+  binary: string,
+  args: readonly string[],
+  fds: readonly number[],
+  signal?: AbortSignal,
+): Promise<{ stdout: Buffer; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const stdio: Array<'ignore' | 'pipe' | number> = ['ignore', 'pipe', 'pipe', ...fds];
+    const child = spawn(binary, [...args], { stdio });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+
+    const onAbort = () => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    child.on('error', err => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('close', code => {
+      signal?.removeEventListener('abort', onAbort);
+      const stderr = Buffer.concat(errChunks).toString('utf8').trim();
+      if (code === 0) {
+        resolve({ stdout: Buffer.concat(outChunks), stderr });
+      } else {
+        reject(new Error(stderr || `ffmpeg 退出码 ${code}`));
+      }
+    });
+  });
+}
+
+async function splitWithBundledCueFfmpeg(
+  sourcePath: string,
+  targetDir: string,
+  spec: CueSplitAudioOutputSpec,
+  tracks: readonly LibraryGovernanceCueSplitTrackPlan[],
+  signal?: AbortSignal,
+): Promise<{ createdFiles: string[]; skippedExisting: string[] }> {
+  const bins = locateBundledCueFfmpeg();
+  if (!bins) {
+    throw new Error('未找到内置签名版 cue-ffmpeg 引擎，无法切分非 PCM 整轨文件');
+  }
+
+  // 1. 通过 fd:3 探测源采样率、声道与位深（不传文件路径给 ffmpeg，严格兼容 --enable-protocol=fd）
+  let sampleRate = 44100;
+  let channels = 2;
+  let bitsPerSample = 16;
+  const probeHandle = await fsp.open(sourcePath, 'r');
+  try {
+    const { stdout } = await spawnFdProcess(
+      bins.ffprobe,
+      [
+        '-v', 'error',
+        '-protocol_whitelist', 'fd',
+        '-f', spec.demuxer,
+        '-fd', '3',
+        '-select_streams', 'a:0',
+        '-show_entries', 'stream=sample_rate,channels,sample_fmt,bits_per_raw_sample,bits_per_sample',
+        '-of', 'json',
+        'fd:',
+      ],
+      [probeHandle.fd],
+      signal,
+    );
+    const parsed = JSON.parse(stdout.toString('utf8')) as {
+      streams?: Array<{
+        sample_rate?: string;
+        channels?: number;
+        sample_fmt?: string;
+        bits_per_raw_sample?: string;
+        bits_per_sample?: number;
+      }>;
+    };
+    const st = parsed.streams?.[0];
+    if (st) {
+      const sr = Number.parseInt(String(st.sample_rate ?? ''), 10);
+      if (Number.isSafeInteger(sr) && sr > 0) sampleRate = sr;
+      if (typeof st.channels === 'number' && st.channels >= 1 && st.channels <= 8) channels = st.channels;
+      const rawBits = Number.parseInt(String(st.bits_per_raw_sample ?? ''), 10) || Number(st.bits_per_sample ?? 0);
+      if (rawBits > 0) bitsPerSample = rawBits;
+      else if (st.sample_fmt?.startsWith('s32')) bitsPerSample = 24;
+    }
+  } finally {
+    try { await probeHandle.close(); } catch { /* ignore */ }
+  }
+
+  const createdFiles: string[] = [];
+  const skippedExisting: string[] = [];
+
+  for (const track of tracks) {
+    if (signal?.aborted) throw new Error('分轨任务已暂停');
+    const destPath = path.join(targetDir, track.outputFileName);
+    if (fs.existsSync(destPath)) {
+      skippedExisting.push(track.outputFileName);
+      continue;
+    }
+
+    const startSample = Number((BigInt(track.startCdFrames) * BigInt(sampleRate)) / 75n);
+    const endSample = track.endCdFrames !== undefined
+      ? Number((BigInt(track.endCdFrames) * BigInt(sampleRate)) / 75n)
+      : undefined;
+    const atrimExpr = endSample !== undefined
+      ? `atrim=start_sample=${startSample}:end_sample=${endSample},asetpts=PTS-STARTPTS`
+      : `atrim=start_sample=${startSample},asetpts=PTS-STARTPTS`;
+
+    const codec = spec.outputFormat === 'FLAC'
+      ? 'flac'
+      : bitsPerSample <= 16
+        ? 'pcm_s16le'
+        : bitsPerSample <= 24
+          ? 'pcm_s24le'
+          : 'pcm_s32le';
+    const mux = spec.outputFormat === 'FLAC' ? 'flac' : 'wav';
+
+    const tmpPath = path.join(targetDir, `.${track.outputFileName}.mousa-split-${Date.now()}.tmp`);
+    const srcHandle = await fsp.open(sourcePath, 'r');
+    let dstHandle: fsp.FileHandle | undefined;
+    try {
+      dstHandle = await fsp.open(tmpPath, 'w');
+      const args: string[] = [
+        '-hide_banner', '-nostdin', '-v', 'error', '-y',
+        '-protocol_whitelist', 'fd',
+        '-f', spec.demuxer,
+        '-fd', '3', '-i', 'fd:',
+        '-map', '0:a:0',
+        '-map_metadata', '-1',
+        '-map_chapters', '-1',
+        '-af', atrimExpr,
+        '-ar', String(sampleRate),
+        '-ac', String(channels),
+        '-c:a', codec,
+        '-metadata', `title=${track.title}`,
+        '-metadata', `artist=${track.artist}`,
+        '-metadata', `album=${track.album}`,
+        '-metadata', `track=${track.trackNumber}/${tracks.length}`,
+        ...(track.year !== undefined ? ['-metadata', `date=${track.year}`] : []),
+        ...(mux === 'wav' ? ['-write_id3v2', '1'] : []),
+        '-f', mux,
+        '-fd', '4', 'fd:',
+      ];
+      await spawnFdProcess(bins.ffmpeg, args, [srcHandle.fd, dstHandle.fd], signal);
+      await dstHandle.sync();
+      await dstHandle.close();
+      dstHandle = undefined;
+
+      const stat = await fsp.stat(tmpPath);
+      if (stat.size < 100) {
+        throw new Error(`分轨文件「${track.outputFileName}」写入异常（${stat.size} 字节）`);
+      }
+      await fsp.rename(tmpPath, destPath);
+      createdFiles.push(track.outputFileName);
+    } catch (err) {
+      try { await dstHandle?.close(); } catch { /* ignore */ }
+      try { await fsp.unlink(tmpPath); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      try { await srcHandle.close(); } catch { /* ignore */ }
+    }
+  }
+
+  return { createdFiles, skippedExisting };
+}
+
+/**
+ * 执行整轨无损分轨（WAV 直接按采样点无损直切，FLAC/APE 走内置签名 cue-ffmpeg）。
+ * 绝不修改、绝不删除、绝不移动原整轨文件与 .cue 文件；绝不覆盖目录内已有同名分轨。
+ */
+export async function executeLosslessCueSplit(input: {
+  sourcePath: string;
+  targetDir: string;
+  sourceFormat: string;
+  tracks: readonly LibraryGovernanceCueSplitTrackPlan[];
+  signal?: AbortSignal | undefined;
+}): Promise<{ outputFormat: 'WAV' | 'FLAC'; createdFiles: string[]; skippedExisting: string[] }> {
+  const spec = resolveCueSplitOutputSpec(input.sourceFormat);
+  if (spec.outputFormat === 'WAV' && (input.sourceFormat.toUpperCase() === 'WAV' || input.sourceFormat.toUpperCase() === 'WAVE')) {
+    const direct = await splitPcmWavDirectly(input.sourcePath, input.targetDir, input.tracks, input.signal);
+    if (direct) {
+      return { outputFormat: 'WAV', ...direct };
+    }
+  }
+  const ffRes = await splitWithBundledCueFfmpeg(input.sourcePath, input.targetDir, spec, input.tracks, input.signal);
+  return { outputFormat: spec.outputFormat, ...ffRes };
+}

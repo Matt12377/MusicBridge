@@ -10,6 +10,7 @@ import {
   LibraryGovernanceStore,
   parseAudioHeaderDuration,
   repairMojibake,
+  resolveCueSplitOutputSpec,
 } from '../src/governance/index.js';
 import { createReadOnlyLocalCatalogReader } from '../src/recommendations/local-catalog-reader.js';
 
@@ -288,4 +289,110 @@ test('LibraryGovernanceService end-to-end non-destructive governance, catalog ov
   const afterHash = createHash('sha256').update(fs.readFileSync(collectionDbPath)).digest('hex');
   assert.equal(afterHash, beforeHash, 'collection.v1.sqlite 必须字节级零改动');
   assert.ok(fs.existsSync(path.join(albumDanny, '01 偏偏喜欢你.wav')), 'WAV 原文件必须完好无损');
+});
+
+test('previewCueSplit & splitWholeDisc perform bit-exact PCM WAV lossless split and auto-mark master', async t => {
+  assert.equal(resolveCueSplitOutputSpec('WAV').outputFormat, 'WAV', 'WAV 必须保持 WAV');
+  assert.equal(resolveCueSplitOutputSpec('APE').outputFormat, 'WAV', 'APE 必须无损解包为 WAV 而非 FLAC');
+  assert.equal(resolveCueSplitOutputSpec('FLAC').outputFormat, 'FLAC', 'FLAC 保持 FLAC');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-split-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, '华语');
+  const albumDir = path.join(musicRoot, '邓紫棋', '2012-Xposed');
+  fs.mkdirSync(albumDir, { recursive: true });
+
+  // 合成 3 秒 8000Hz 16-bit 立体声 PCM WAV（每 1 秒填入不同特征字节 0x11 / 0x22 / 0x33 以验证逐字节无损直切）
+  const sampleRate = 8000;
+  const channels = 2;
+  const bitDepth = 16;
+  const blockAlign = channels * (bitDepth / 8);
+  const bytesPerSec = sampleRate * blockAlign;
+  const totalData = bytesPerSec * 3;
+  const srcWav = makeMinimalWavBuffer(3, sampleRate, channels, bitDepth);
+  srcWav.fill(0x11, 44, 44 + bytesPerSec);
+  srcWav.fill(0x22, 44 + bytesPerSec, 44 + bytesPerSec * 2);
+  srcWav.fill(0x33, 44 + bytesPerSec * 2, 44 + totalData);
+  const srcWavPath = path.join(albumDir, 'CDImage.wav');
+  fs.writeFileSync(srcWavPath, srcWav);
+  const srcHashBefore = createHash('sha256').update(srcWav).digest('hex');
+
+  const collectionDbPath = path.join(tmp, 'collection.v1.sqlite');
+  const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+
+  const colDb = new DatabaseSync(collectionDbPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources (id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r1', 'sr1', JSON.stringify({ label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run('a-xposed', 'r1', 'sr1', '邓紫棋/2012-Xposed/CDImage.wav', '{}');
+  colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-xposed', 'a-xposed', '{}');
+  colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run('o1', 't-xposed', JSON.stringify({ fields: { title: 'CDImage', artist: 'G.E.M. 鄧紫棋', album: 'Xposed', year: '2012' } }));
+  colDb.prepare('INSERT INTO local_cue_sources VALUES (?, ?, ?, ?, ?, ?)').run(
+    'snap-1', 'sc-1', 'r1', '邓紫棋/2012-Xposed/CDImage.cue', 'b-1',
+    JSON.stringify({ item: { result: { albumTitle: 'Xposed', albumPerformer: 'G.E.M. 鄧紫棋' } } }),
+  );
+  const cueEntries = [
+    { trackNumber: 1, index01Frames: 0, title: '泡沫', performer: 'G.E.M. 鄧紫棋' },
+    { trackNumber: 2, index01Frames: 75, title: '下一秒', performer: 'G.E.M. 鄧紫棋' },
+    { trackNumber: 3, index01Frames: 150, title: '奇迹', performer: 'G.E.M. 鄧紫棋' },
+  ];
+  cueEntries.forEach((tr, idx) => {
+    colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('snap-1', idx, 'a-xposed', JSON.stringify(tr));
+  });
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govDbPath);
+  t.after(() => store.close());
+  const service = new LibraryGovernanceService({ collectionDbPath, store });
+
+  const preview = await service.previewCueSplit('t-xposed');
+  assert.equal(preview.outputFormat, 'WAV');
+  assert.equal(preview.totalTracks, 3);
+  assert.equal(preview.artist, '邓紫棋', '预览自动规范艺人名');
+  assert.equal(preview.tracks[0]?.outputFileName, '01 泡沫.wav');
+  assert.equal(preview.tracks[1]?.outputFileName, '02 下一秒.wav');
+  assert.equal(preview.tracks[2]?.outputFileName, '03 奇迹.wav');
+
+  const receipt = await service.splitWholeDisc({ trackId: 't-xposed', markAsMaster: true });
+  assert.equal(receipt.outputFormat, 'WAV');
+  assert.equal(receipt.createdFiles.length, 3);
+  assert.equal(receipt.markedAsMaster, true);
+  assert.ok(receipt.batchId, '自动标为母带应生成可撤回批次');
+
+  // 逐字节核验分轨 PCM 样本与原整轨 100% 一致，且带有 LIST INFO + ID3v2 中文标签与准确时长
+  const expectedFill = [0x11, 0x22, 0x33];
+  for (let i = 0; i < 3; i += 1) {
+    const outPath = path.join(albumDir, preview.tracks[i]!.outputFileName);
+    assert.ok(fs.existsSync(outPath), `分轨文件应存在: ${outPath}`);
+    const outBuf = fs.readFileSync(outPath);
+    assert.equal(outBuf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(outBuf.subarray(36, 40).toString('ascii'), 'data');
+    assert.equal(outBuf.readUInt32LE(40), bytesPerSec);
+    const pcmSlice = outBuf.subarray(44, 44 + bytesPerSec);
+    assert.ok(pcmSlice.every(b => b === expectedFill[i]!), `第 ${i + 1} 首 PCM 样本必须逐字节无损匹配`);
+    assert.ok(outBuf.indexOf(Buffer.from('LIST')) > 44, '应写入 RIFF LIST INFO 标签');
+    assert.ok(outBuf.indexOf(Buffer.from('id3 ')) > 44, '应写入 ID3v2.3 UTF-16 标签');
+    const dur = await parseAudioHeaderDuration(outPath);
+    assert.equal(dur?.durationMs, 1000, '单曲时长应为精确 1000ms');
+  }
+
+  // 原整轨文件必须字节级完好保留，且已被标记为整轨母带
+  const srcHashAfter = createHash('sha256').update(fs.readFileSync(srcWavPath)).digest('hex');
+  assert.equal(srcHashAfter, srcHashBefore, '原整轨 WAV 必须零修改完整保留供录音模块');
+  assert.equal(store.getAllOverlays().get('t-xposed')?.role, 'whole_disc_master');
+
+  // 再次执行分轨应跳过已有文件绝不覆盖
+  const second = await service.splitWholeDisc({ trackId: 't-xposed', markAsMaster: true });
+  assert.equal(second.createdFiles.length, 0);
+  assert.equal(second.skippedExisting.length, 3);
 });

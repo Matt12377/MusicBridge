@@ -4,6 +4,8 @@ import type {
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBucket,
   LibraryGovernanceCoverCandidate,
+  LibraryGovernanceCueSplitJobStatus,
+  LibraryGovernanceCueSplitPreview,
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
@@ -36,6 +38,11 @@ const props = defineProps<{
   coverApplyingUrl: string
   coverOverwriteExisting: boolean
   durationJob: LibraryGovernanceDurationJobStatus | null
+  cueSplitPreview: LibraryGovernanceCueSplitPreview | null
+  cueSplitPreviewLoading: boolean
+  cueSplittingTrackId: string
+  cueSplitMarkAsMaster: boolean
+  cueSplitJob: LibraryGovernanceCueSplitJobStatus | null
   removingRootId?: string
 }>()
 
@@ -62,6 +69,12 @@ const emit = defineEmits<{
   'search-covers': []
   'apply-cover': [candidate: LibraryGovernanceCoverCandidate]
   'remove-overlapping-root': [rootId: string]
+  'open-cue-split-preview': [item: LibraryGovernanceIssueItem]
+  'close-cue-split-preview': []
+  'update:cueSplitMarkAsMaster': [value: boolean]
+  'confirm-cue-split': []
+  'start-cue-split-batch': []
+  'stop-cue-split-batch': []
 }>()
 
 const aliasModalOpen = ref(false)
@@ -228,6 +241,20 @@ function formatTime(ts: number): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
+
+function formatMs(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '--:--'
+  const totalSec = Math.round(ms / 1000)
+  const m = Math.floor(totalSec / 60)
+  const s = totalSec % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+const cueSplitBatchPct = computed(() => {
+  const job = props.cueSplitJob
+  if (!job || job.totalDiscs <= 0) return 0
+  return Math.min(100, Math.round((job.processedDiscs / job.totalDiscs) * 100))
+})
 
 onMounted(() => {
   if (!props.health && !props.healthLoading) {
@@ -592,9 +619,37 @@ onMounted(() => {
           >
             预览并批量应用
           </button>
+          <button
+            v-if="activeBucket === 'standalone-whole-disc' && bucketCount('standalone-whole-disc') > 0 && cueSplitJob?.state !== 'running'"
+            type="button"
+            class="gov-btn-primary"
+            :disabled="cueSplitPreviewLoading || !!cueSplittingTrackId"
+            @click="emit('start-cue-split-batch')"
+          >
+            一键批量无损分轨并标为母带
+          </button>
+          <button
+            v-else-if="activeBucket === 'standalone-whole-disc' && cueSplitJob?.state === 'running'"
+            type="button"
+            class="gov-btn-subtle"
+            @click="emit('stop-cue-split-batch')"
+          >
+            暂停批量分轨（{{ cueSplitJob.processedDiscs }} / {{ cueSplitJob.totalDiscs }}）
+          </button>
           <button type="button" class="gov-btn-ghost" @click="scrollToTop">
             ↑ 回到总览
           </button>
+        </div>
+      </div>
+
+      <!-- 纯整轨批量分轨进度条 -->
+      <div v-if="activeBucket === 'standalone-whole-disc' && cueSplitJob && cueSplitJob.state === 'running'" class="gov-split-progress-box">
+        <div class="gov-split-progress-head">
+          <strong>正在无损分轨：{{ cueSplitJob.currentDiscLabel || '准备中…' }}</strong>
+          <span>{{ cueSplitJob.processedDiscs }} / {{ cueSplitJob.totalDiscs }} 张 · 已生成 {{ cueSplitJob.createdTracksTotal }} 首单曲</span>
+        </div>
+        <div class="gov-progress-track">
+          <div class="gov-progress-fill" :style="{ width: `${cueSplitBatchPct}%` }"></div>
         </div>
       </div>
 
@@ -676,9 +731,28 @@ onMounted(() => {
               {{ removingRootId === item.rootId ? '移除登记中…' : '移除重复子根（保留磁盘文件）' }}
             </button>
 
-            <!-- 整轨：单独切换角色 -->
+            <!-- 纯整轨：支持无损分轨并自动标为母带 + 手动切换角色 -->
+            <template v-else-if="item.bucket === 'standalone-whole-disc' && item.trackId">
+              <button
+                type="button"
+                class="gov-btn-primary"
+                :disabled="cueSplitPreviewLoading || cueSplittingTrackId === item.trackId || cueSplitJob?.state === 'running'"
+                @click="emit('open-cue-split-preview', item)"
+              >
+                {{ cueSplittingTrackId === item.trackId ? '分轨中…' : '无损分轨 → 母带' }}
+              </button>
+              <button
+                type="button"
+                class="gov-btn-subtle"
+                @click="emit('toggle-track-role', item)"
+              >
+                {{ item.role === 'whole_disc_master' ? '恢复为单曲' : '仅标为母带' }}
+              </button>
+            </template>
+
+            <!-- 已有分轨的整轨：单独切换角色 -->
             <button
-              v-else-if="(item.bucket === 'whole-disc-with-splits' || item.bucket === 'standalone-whole-disc') && item.trackId"
+              v-else-if="item.bucket === 'whole-disc-with-splits' && item.trackId"
               type="button"
               class="gov-btn-subtle"
               @click="emit('toggle-track-role', item)"
@@ -896,6 +970,65 @@ onMounted(() => {
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- 弹窗 4：纯整轨 CUE 无损分轨预览与确认 -->
+    <div v-if="cueSplitPreview" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-cue-split-preview')">
+      <div class="gov-modal is-wide">
+        <header class="gov-modal-head">
+          <div>
+            <p class="section-kicker">无损分轨预览 · 原整轨与 CUE 完整保留供录音模块</p>
+            <h3>{{ cueSplitPreview.album }} — {{ cueSplitPreview.artist }}</h3>
+            <p class="gov-modal-desc">
+              源文件：{{ cueSplitPreview.sourceRelativePath }}
+            </p>
+          </div>
+          <button type="button" class="gov-btn-ghost" :disabled="!!cueSplittingTrackId" @click="emit('close-cue-split-preview')">关闭</button>
+        </header>
+
+        <div class="gov-preview-stats">
+          <span>输出格式：<strong>{{ cueSplitPreview.outputFormatLabel }}</strong></span>
+          <span>共切分：<strong>{{ cueSplitPreview.totalTracks }} 首单曲</strong></span>
+          <span v-if="cueSplitPreview.alreadyExistingCount > 0">目录已存在（跳过不覆盖）：<strong>{{ cueSplitPreview.alreadyExistingCount }} 首</strong></span>
+        </div>
+
+        <label class="gov-overwrite-toggle">
+          <input
+            type="checkbox"
+            :checked="cueSplitMarkAsMaster"
+            :disabled="!!cueSplittingTrackId"
+            @change="emit('update:cueSplitMarkAsMaster', ($event.target as HTMLInputElement).checked)"
+          />
+          <span>分轨完成后自动将原整轨标记为「整轨母带」（保留原文件供录音模块，不混入日常推荐）</span>
+        </label>
+
+        <div class="gov-modal-body">
+          <div v-for="tr in cueSplitPreview.tracks" :key="tr.trackNumber" class="gov-split-track-row">
+            <span class="gov-split-num">{{ String(tr.trackNumber).padStart(2, '0') }}</span>
+            <div class="gov-split-track-info">
+              <strong>{{ tr.title }}</strong>
+              <small>{{ tr.outputFileName }}</small>
+            </div>
+            <span class="gov-split-time">
+              {{ formatMs(tr.startMs) }} – {{ formatMs(tr.endMs) }}
+              <template v-if="tr.durationMs"> ({{ formatMs(tr.durationMs) }})</template>
+            </span>
+            <span v-if="tr.alreadyExists" class="gov-applied-badge">已存在</span>
+          </div>
+        </div>
+
+        <footer class="gov-modal-foot">
+          <button type="button" class="gov-btn-ghost" :disabled="!!cueSplittingTrackId" @click="emit('close-cue-split-preview')">取消</button>
+          <button
+            type="button"
+            class="gov-btn-primary"
+            :disabled="!!cueSplittingTrackId"
+            @click="emit('confirm-cue-split')"
+          >
+            {{ cueSplittingTrackId ? `正在无损切分 ${cueSplitPreview.totalTracks} 首 ${cueSplitPreview.outputFormat}…` : `开始无损分轨（输出 ${cueSplitPreview.outputFormat}）` }}
+          </button>
+        </footer>
       </div>
     </div>
     </Teleport>

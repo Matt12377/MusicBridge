@@ -96,6 +96,11 @@ export interface LibraryGovernancePublicApi {
   searchAlbumCovers: (request: LibraryGovernanceCommandPayloads['libraryGovernance.searchAlbumCovers']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.searchAlbumCovers']>
   applyAlbumCover: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyAlbumCover']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyAlbumCover']>
   setTrackRole: (request: LibraryGovernanceCommandPayloads['libraryGovernance.setTrackRole']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.setTrackRole']>
+  previewCueSplit: (request: LibraryGovernanceCommandPayloads['libraryGovernance.previewCueSplit']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.previewCueSplit']>
+  splitWholeDisc: (request: LibraryGovernanceCommandPayloads['libraryGovernance.splitWholeDisc']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.splitWholeDisc']>
+  startCueSplitBatch: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startCueSplitBatch']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startCueSplitBatch']>
+  stopCueSplitBatch: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopCueSplitBatch']>
+  getCueSplitBatchStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getCueSplitBatchStatus']>
 }
 
 export interface MousaDaily35PublicApi {

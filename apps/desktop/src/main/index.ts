@@ -2351,6 +2351,21 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:set-track-role', (event, payload: unknown) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.setTrackRole', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.setTrackRole'])),
   )
+  registerPerformanceHandler('libraryGovernance:preview-cue-split', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.previewCueSplit', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.previewCueSplit'])),
+  )
+  registerPerformanceHandler('libraryGovernance:split-whole-disc', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.splitWholeDisc', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.splitWholeDisc'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-cue-split-batch', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startCueSplitBatch', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startCueSplitBatch'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-cue-split-batch', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopCueSplitBatch', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:cue-split-batch-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getCueSplitBatchStatus', {})),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

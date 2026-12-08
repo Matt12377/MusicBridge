@@ -528,6 +528,29 @@ async function dispatch(
       const p = request.payload as IpcCommandPayloads['libraryGovernance.setTrackRole'];
       return runtime.libraryGovernance.setTrackRole(p.trackId, p.role);
     }
+    case 'libraryGovernance.previewCueSplit': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.previewCueSplit'];
+      return runtime.libraryGovernance.previewCueSplit(p.trackId);
+    }
+    case 'libraryGovernance.splitWholeDisc': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.splitWholeDisc'];
+      return runtime.libraryGovernance.splitWholeDisc({ trackId: p.trackId, markAsMaster: p.markAsMaster });
+    }
+    case 'libraryGovernance.startCueSplitBatch': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.startCueSplitBatch'];
+      return runtime.libraryGovernance.startCueSplitBatch({ trackIds: p.trackIds, markAsMaster: p.markAsMaster });
+    }
+    case 'libraryGovernance.stopCueSplitBatch': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.stopCueSplitBatch();
+    }
+    case 'libraryGovernance.getCueSplitBatchStatus': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getCueSplitBatchStatus();
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':

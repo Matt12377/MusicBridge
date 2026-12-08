@@ -9,6 +9,10 @@ import type {
   LibraryGovernanceBatchSummary,
   LibraryGovernanceBucket,
   LibraryGovernanceCoverCandidate,
+  LibraryGovernanceCueSplitJobStatus,
+  LibraryGovernanceCueSplitPreview,
+  LibraryGovernanceCueSplitReceipt,
+  LibraryGovernanceCueSplitTrackPlan,
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
@@ -20,6 +24,11 @@ import type {
   Page,
   PageRequest,
 } from '@music-bridge/contracts';
+import {
+  executeLosslessCueSplit,
+  resolveCueSplitOutputSpec,
+  sanitizeTrackFileName,
+} from './cue-splitter.js';
 import { parseAudioHeaderDuration } from './duration-scanner.js';
 import { repairMojibake } from './mojibake.js';
 import { inferMissingTrackMetadata } from './path-metadata-parser.js';
@@ -107,6 +116,7 @@ interface GovernanceSnapshot {
   }>;
   durationTargets: Array<{ assetId: string; relative: string; fullPath: string }>;
   rootsById: Map<string, RawRoot>;
+  tracksById: Map<string, RawTrack>;
 }
 
 const SNAPSHOT_TTL_MS = 3 * 60 * 1000;
@@ -235,6 +245,17 @@ export class LibraryGovernanceService {
     skippedInRun: 0,
     updatedAt: Date.now(),
   };
+  private cueSplitAbortController: AbortController | null = null;
+  private cueSplitJobPromise: Promise<void> | null = null;
+  private cueSplitJobStatus: LibraryGovernanceCueSplitJobStatus = {
+    state: 'idle',
+    totalDiscs: 0,
+    processedDiscs: 0,
+    succeededDiscs: 0,
+    failedDiscs: 0,
+    createdTracksTotal: 0,
+    updatedAt: Date.now(),
+  };
 
   constructor(options: LibraryGovernanceServiceOptions) {
     this.collectionDbPath = options.collectionDbPath;
@@ -251,9 +272,17 @@ export class LibraryGovernanceService {
 
   async shutdown(): Promise<void> {
     this.durationJobAbort = true;
+    this.cueSplitAbortController?.abort();
     if (this.durationJobPromise) {
       try {
         await this.durationJobPromise;
+      } catch {
+        // ignore shutdown abort
+      }
+    }
+    if (this.cueSplitJobPromise) {
+      try {
+        await this.cueSplitJobPromise;
       } catch {
         // ignore shutdown abort
       }
@@ -350,11 +379,17 @@ export class LibraryGovernanceService {
 
       const rootById = new Map(rawRoots.map(r => [r.rootId, r]));
 
-      // CUE 引用的 asset_id 及被几首 CUE 曲目指向（>= 2 说明是整轨镜像文件）
+      // CUE 引用的 asset_id 及单张快照内被几首 CUE 曲目指向（>= 2 说明是整轨镜像，避免重扫叠加误判分轨 CUE）
       try {
-        const cueRows = db.prepare(
-          'SELECT asset_id, COUNT(*) AS cnt FROM local_cue_tracks GROUP BY asset_id',
-        ).all() as Array<{ asset_id: string; cnt: number }>;
+        const cueRows = db.prepare(`
+          SELECT asset_id, MAX(cnt) AS cnt
+          FROM (
+            SELECT snapshot_id, asset_id, COUNT(*) AS cnt
+            FROM local_cue_tracks
+            GROUP BY snapshot_id, asset_id
+          )
+          GROUP BY asset_id
+        `).all() as Array<{ asset_id: string; cnt: number }>;
         for (const cr of cueRows) {
           cueAssetTrackCounts.set(cr.asset_id, Number(cr.cnt) || 0);
         }
@@ -1001,6 +1036,7 @@ export class LibraryGovernanceService {
       pendingMissingMetaPatches,
       durationTargets,
       rootsById,
+      tracksById: trackById,
     };
     this.cachedSnapshot = snapshot;
     return snapshot;
@@ -1454,5 +1490,336 @@ export class LibraryGovernanceService {
       height: info.height,
       ...(dataUrl ? { dataUrl } : {}),
     };
+  }
+
+  private resolveSafeTrackPaths(track: RawTrack): { sourcePath: string; targetDir: string; targetDirRelative: string } {
+    if (!track.rootPath) {
+      throw new Error('未找到对应的本地曲库根目录路径');
+    }
+    const cleanRel = track.relative.replace(/^\/+/u, '');
+    if (cleanRel.split('/').some(seg => seg === '..')) {
+      throw new Error('非法的音频相对路径');
+    }
+    const normalizedRoot = path.resolve(track.rootPath);
+    const sourcePath = path.resolve(normalizedRoot, cleanRel);
+    const targetDir = path.dirname(sourcePath);
+    if (sourcePath !== normalizedRoot && !sourcePath.startsWith(`${normalizedRoot}${path.sep}`)) {
+      throw new Error('源音频路径越界，已拒绝操作');
+    }
+    if (targetDir !== normalizedRoot && !targetDir.startsWith(`${normalizedRoot}${path.sep}`)) {
+      throw new Error('输出专辑目录越界，已拒绝操作');
+    }
+    return { sourcePath, targetDir, targetDirRelative: getRelativeDir(cleanRel) };
+  }
+
+  async previewCueSplit(trackId: string): Promise<LibraryGovernanceCueSplitPreview> {
+    const snap = this.getSnapshot(false);
+    const track = snap.tracksById.get(trackId);
+    if (!track) {
+      throw new Error('未找到对应的整轨曲目记录');
+    }
+    const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error(`源整轨文件当前不可访问（请确认硬盘或 NAS 已挂载）：${track.relative}`);
+    }
+
+    const aliasByKey = new Map<string, string>();
+    for (const r of this.store.listArtistAliases()) {
+      aliasByKey.set(r.aliasKey, r.canonicalName);
+    }
+    const cleanText = (val: string | undefined): string => {
+      if (!val) return '';
+      const trimmed = val.trim();
+      if (!trimmed) return '';
+      return repairMojibake(trimmed)?.repaired ?? trimmed;
+    };
+    const canonicalizeArtist = (raw: string): string => {
+      const c = cleanText(raw);
+      if (!c) return '';
+      return aliasByKey.get(normalizeArtistAliasKey(c)) ?? c;
+    };
+
+    const cueData = this.withReadOnlyDb<{
+      cueRelativePath: string;
+      albumTitle?: string;
+      albumPerformer?: string;
+      tracks: Array<{ trackNumber: number; index01Frames: number; title?: string; performer?: string }>;
+    } | null>(this.collectionDbPath, null, db => {
+      const latest = db.prepare(
+        'SELECT snapshot_id FROM local_cue_tracks WHERE asset_id = ? ORDER BY rowid DESC LIMIT 1',
+      ).get(track.assetId) as { snapshot_id: string } | undefined;
+      if (!latest) return null;
+      const rows = db.prepare(
+        'SELECT ordinal, data FROM local_cue_tracks WHERE snapshot_id = ? AND asset_id = ? ORDER BY ordinal ASC',
+      ).all(latest.snapshot_id, track.assetId) as Array<{ ordinal: number; data: string }>;
+      if (rows.length < 2) return null;
+
+      let cueRelativePath = '';
+      let albumTitle: string | undefined;
+      let albumPerformer: string | undefined;
+      try {
+        const srcRow = db.prepare('SELECT relative, data FROM local_cue_sources WHERE id = ?').get(latest.snapshot_id) as {
+          relative: string;
+          data: string;
+        } | undefined;
+        if (srcRow) {
+          cueRelativePath = srcRow.relative;
+          const parsed = safeJson<{ item?: { result?: { albumTitle?: string; albumPerformer?: string } } }>(srcRow.data, {});
+          albumTitle = parsed.item?.result?.albumTitle;
+          albumPerformer = parsed.item?.result?.albumPerformer;
+        }
+      } catch {
+        // ignore missing local_cue_sources in minimal test DB
+      }
+
+      const cueTracks: Array<{ trackNumber: number; index01Frames: number; title?: string; performer?: string }> = [];
+      for (const r of rows) {
+        const d = safeJson<{ trackNumber?: number; index01Frames?: number; title?: string; performer?: string }>(r.data, {});
+        if (typeof d.index01Frames !== 'number' || !Number.isSafeInteger(d.index01Frames) || d.index01Frames < 0) continue;
+        cueTracks.push({
+          trackNumber: typeof d.trackNumber === 'number' && d.trackNumber > 0 ? d.trackNumber : r.ordinal + 1,
+          index01Frames: d.index01Frames,
+          ...(typeof d.title === 'string' ? { title: d.title } : {}),
+          ...(typeof d.performer === 'string' ? { performer: d.performer } : {}),
+        });
+      }
+      return cueTracks.length >= 2
+        ? { cueRelativePath, ...(albumTitle ? { albumTitle } : {}), ...(albumPerformer ? { albumPerformer } : {}), tracks: cueTracks }
+        : null;
+    });
+
+    if (!cueData) {
+      throw new Error('该音轨没有可用的多曲 CUE 分轨索引表');
+    }
+
+    const overlays = this.store.getAllOverlays();
+    const ov = overlays.get(trackId);
+    const durations = this.store.getAllDurations();
+    let totalDurationMs = durations.get(track.assetId)?.durationMs ?? track.rawDurationMs;
+    if (!totalDurationMs) {
+      const parsedHeader = await parseAudioHeaderDuration(sourcePath);
+      if (parsedHeader?.durationMs) totalDurationMs = parsedHeader.durationMs;
+    }
+
+    const discAlbum = cleanText(cueData.albumTitle) || cleanText(ov?.album) || cleanText(track.rawAlbum) || path.basename(targetDir);
+    const discArtist = canonicalizeArtist(cueData.albumPerformer || ov?.canonicalArtist || ov?.artist || track.rawArtist || '') || '未知艺人';
+    const discYear = ov?.year ?? track.rawYear;
+
+    const spec = resolveCueSplitOutputSpec(track.audioFormat);
+    const usedNames = new Set<string>();
+    const plannedTracks: LibraryGovernanceCueSplitTrackPlan[] = [];
+
+    for (let i = 0; i < cueData.tracks.length; i += 1) {
+      const ct = cueData.tracks[i]!;
+      const next = cueData.tracks[i + 1];
+      const title = cleanText(ct.title) || `Track ${String(ct.trackNumber).padStart(2, '0')}`;
+      const artist = canonicalizeArtist(ct.performer || '') || discArtist;
+
+      let fileName = sanitizeTrackFileName(ct.trackNumber, title, spec.outputExtension);
+      let suffix = 2;
+      while (usedNames.has(fileName.toLowerCase())) {
+        const ext = spec.outputExtension;
+        fileName = `${fileName.slice(0, -ext.length)} (${suffix++})${ext}`;
+      }
+      usedNames.add(fileName.toLowerCase());
+
+      const startMs = Math.round((ct.index01Frames / 75) * 1000);
+      const endCdFrames = next ? next.index01Frames : undefined;
+      const endMs = endCdFrames !== undefined ? Math.round((endCdFrames / 75) * 1000) : totalDurationMs;
+      const durationMs = endMs !== undefined && endMs > startMs ? endMs - startMs : undefined;
+      const alreadyExists = fs.existsSync(path.join(targetDir, fileName));
+
+      plannedTracks.push({
+        trackNumber: ct.trackNumber,
+        title,
+        artist,
+        album: discAlbum,
+        ...(discYear !== undefined ? { year: discYear } : {}),
+        startCdFrames: ct.index01Frames,
+        ...(endCdFrames !== undefined ? { endCdFrames } : {}),
+        startMs,
+        ...(endMs !== undefined ? { endMs } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        outputFileName: fileName,
+        alreadyExists,
+      });
+    }
+
+    return {
+      trackId,
+      assetId: track.assetId,
+      rootId: track.rootId,
+      sourceRelativePath: track.relative,
+      cueRelativePath: cueData.cueRelativePath,
+      targetDirRelative,
+      sourceFormat: track.audioFormat,
+      outputFormat: spec.outputFormat,
+      outputFormatLabel: spec.outputFormatLabel,
+      album: discAlbum,
+      artist: discArtist,
+      ...(discYear !== undefined ? { year: discYear } : {}),
+      totalTracks: plannedTracks.length,
+      alreadyExistingCount: plannedTracks.filter(t => t.alreadyExists).length,
+      isAlreadyMaster: ov?.role === 'whole_disc_master',
+      tracks: plannedTracks,
+    };
+  }
+
+  async splitWholeDisc(
+    input: { trackId: string; markAsMaster?: boolean | undefined },
+    signal?: AbortSignal,
+  ): Promise<LibraryGovernanceCueSplitReceipt> {
+    const preview = await this.previewCueSplit(input.trackId);
+    const snap = this.getSnapshot(false);
+    const track = snap.tracksById.get(input.trackId);
+    if (!track) throw new Error('未找到对应的整轨曲目记录');
+    const { sourcePath, targetDir, targetDirRelative } = this.resolveSafeTrackPaths(track);
+
+    const execRes = await executeLosslessCueSplit({
+      sourcePath,
+      targetDir,
+      sourceFormat: preview.sourceFormat,
+      tracks: preview.tracks,
+      signal,
+    });
+
+    const shouldMark = input.markAsMaster !== false;
+    let markedAsMaster = preview.isAlreadyMaster;
+    let batchId: string | undefined;
+
+    if (shouldMark && !markedAsMaster && execRes.createdFiles.length + execRes.skippedExisting.length >= preview.totalTracks) {
+      const receipt = this.store.applyOverlayBatch({
+        action: 'cue-split-mark-master',
+        title: `无损分轨并归类录音母带：${preview.album}`,
+        patches: [{
+          trackId: input.trackId,
+          role: 'whole_disc_master',
+          confidence: 1.0,
+          ruleSource: 'cue-split-master',
+        }],
+      });
+      markedAsMaster = true;
+      batchId = receipt.batchId;
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    }
+
+    return {
+      trackId: input.trackId,
+      sourceRelativePath: preview.sourceRelativePath,
+      targetDirRelative,
+      outputFormat: execRes.outputFormat,
+      createdFiles: execRes.createdFiles,
+      skippedExisting: execRes.skippedExisting,
+      markedAsMaster,
+      ...(batchId ? { batchId } : {}),
+    };
+  }
+
+  getCueSplitBatchStatus(): LibraryGovernanceCueSplitJobStatus {
+    return { ...this.cueSplitJobStatus };
+  }
+
+  startCueSplitBatch(input: { trackIds?: readonly string[] | undefined; markAsMaster?: boolean | undefined }): LibraryGovernanceCueSplitJobStatus {
+    if (this.cueSplitJobStatus.state === 'running') {
+      return { ...this.cueSplitJobStatus };
+    }
+    const snap = this.getSnapshot(false);
+    const allStandalone = snap.buckets['standalone-whole-disc'].filter(item => item.trackId && item.role !== 'whole_disc_master');
+    const filterSet = input.trackIds && input.trackIds.length > 0 ? new Set(input.trackIds) : null;
+    const targets = filterSet
+      ? allStandalone.filter(item => item.trackId && filterSet.has(item.trackId))
+      : allStandalone;
+
+    const now = Date.now();
+    this.cueSplitJobStatus = {
+      state: targets.length > 0 ? 'running' : 'completed',
+      totalDiscs: targets.length,
+      processedDiscs: 0,
+      succeededDiscs: 0,
+      failedDiscs: 0,
+      createdTracksTotal: 0,
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    if (targets.length === 0) {
+      return { ...this.cueSplitJobStatus };
+    }
+
+    const controller = new AbortController();
+    this.cueSplitAbortController = controller;
+    const markAsMaster = input.markAsMaster !== false;
+
+    this.cueSplitJobPromise = (async () => {
+      try {
+        for (const item of targets) {
+          if (controller.signal.aborted) {
+            this.cueSplitJobStatus = {
+              ...this.cueSplitJobStatus,
+              state: 'stopped',
+              updatedAt: Date.now(),
+            };
+            return;
+          }
+          const label = item.album || item.title || item.relativePath;
+          this.cueSplitJobStatus = {
+            ...this.cueSplitJobStatus,
+            currentDiscLabel: label,
+            updatedAt: Date.now(),
+          };
+          try {
+            const res = await this.splitWholeDisc({ trackId: item.trackId!, markAsMaster }, controller.signal);
+            this.cueSplitJobStatus = {
+              ...this.cueSplitJobStatus,
+              processedDiscs: this.cueSplitJobStatus.processedDiscs + 1,
+              succeededDiscs: this.cueSplitJobStatus.succeededDiscs + 1,
+              createdTracksTotal: this.cueSplitJobStatus.createdTracksTotal + res.createdFiles.length,
+              updatedAt: Date.now(),
+            };
+          } catch (err) {
+            if (controller.signal.aborted) {
+              this.cueSplitJobStatus = {
+                ...this.cueSplitJobStatus,
+                state: 'stopped',
+                updatedAt: Date.now(),
+              };
+              return;
+            }
+            this.cueSplitJobStatus = {
+              ...this.cueSplitJobStatus,
+              processedDiscs: this.cueSplitJobStatus.processedDiscs + 1,
+              failedDiscs: this.cueSplitJobStatus.failedDiscs + 1,
+              error: err instanceof Error ? err.message : String(err),
+              updatedAt: Date.now(),
+            };
+          }
+        }
+        this.cueSplitJobStatus = {
+          ...this.cueSplitJobStatus,
+          state: 'completed',
+          updatedAt: Date.now(),
+        };
+        this.invalidate();
+        this.onGovernanceMutated?.();
+      } finally {
+        this.cueSplitAbortController = null;
+        this.cueSplitJobPromise = null;
+      }
+    })();
+
+    return { ...this.cueSplitJobStatus };
+  }
+
+  stopCueSplitBatch(): LibraryGovernanceCueSplitJobStatus {
+    this.cueSplitAbortController?.abort();
+    if (this.cueSplitJobStatus.state === 'running') {
+      this.cueSplitJobStatus = {
+        ...this.cueSplitJobStatus,
+        state: 'stopped',
+        updatedAt: Date.now(),
+      };
+    }
+    return { ...this.cueSplitJobStatus };
   }
 }

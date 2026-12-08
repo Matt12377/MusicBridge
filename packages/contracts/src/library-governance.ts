@@ -166,6 +166,64 @@ export interface LibraryGovernanceCoverCandidate {
   height?: number;
 }
 
+export interface LibraryGovernanceCueSplitTrackPlan {
+  trackNumber: number;
+  title: string;
+  artist: string;
+  album: string;
+  year?: number;
+  startCdFrames: number;
+  endCdFrames?: number;
+  startMs: number;
+  endMs?: number;
+  durationMs?: number;
+  outputFileName: string;
+  alreadyExists: boolean;
+}
+
+export interface LibraryGovernanceCueSplitPreview {
+  trackId: string;
+  assetId: string;
+  rootId: string;
+  sourceRelativePath: string;
+  cueRelativePath: string;
+  targetDirRelative: string;
+  sourceFormat: string;
+  outputFormat: 'WAV' | 'FLAC';
+  outputFormatLabel: string;
+  album: string;
+  artist: string;
+  year?: number;
+  totalTracks: number;
+  alreadyExistingCount: number;
+  isAlreadyMaster: boolean;
+  tracks: readonly LibraryGovernanceCueSplitTrackPlan[];
+}
+
+export interface LibraryGovernanceCueSplitReceipt {
+  trackId: string;
+  sourceRelativePath: string;
+  targetDirRelative: string;
+  outputFormat: 'WAV' | 'FLAC';
+  createdFiles: readonly string[];
+  skippedExisting: readonly string[];
+  markedAsMaster: boolean;
+  batchId?: string;
+}
+
+export interface LibraryGovernanceCueSplitJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  totalDiscs: number;
+  processedDiscs: number;
+  succeededDiscs: number;
+  failedDiscs: number;
+  createdTracksTotal: number;
+  currentDiscLabel?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
+
 export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.getHealth',
   'libraryGovernance.listIssues',
@@ -182,6 +240,11 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.searchAlbumCovers',
   'libraryGovernance.applyAlbumCover',
   'libraryGovernance.setTrackRole',
+  'libraryGovernance.previewCueSplit',
+  'libraryGovernance.splitWholeDisc',
+  'libraryGovernance.startCueSplitBatch',
+  'libraryGovernance.stopCueSplitBatch',
+  'libraryGovernance.getCueSplitBatchStatus',
 ] as const;
 export type LibraryGovernanceCommand = (typeof LIBRARY_GOVERNANCE_COMMANDS)[number];
 
@@ -218,6 +281,11 @@ export interface LibraryGovernanceCommandPayloads {
     overwriteExisting?: boolean;
   };
   'libraryGovernance.setTrackRole': { trackId: string; role: LibraryGovernanceTrackRole };
+  'libraryGovernance.previewCueSplit': { trackId: string };
+  'libraryGovernance.splitWholeDisc': { trackId: string; markAsMaster?: boolean };
+  'libraryGovernance.startCueSplitBatch': { trackIds?: readonly string[]; markAsMaster?: boolean };
+  'libraryGovernance.stopCueSplitBatch': Record<string, never>;
+  'libraryGovernance.getCueSplitBatchStatus': Record<string, never>;
 }
 
 export interface LibraryGovernanceCommandResults {
@@ -242,6 +310,11 @@ export interface LibraryGovernanceCommandResults {
     dataUrl?: string;
   };
   'libraryGovernance.setTrackRole': { trackId: string; role: LibraryGovernanceTrackRole };
+  'libraryGovernance.previewCueSplit': LibraryGovernanceCueSplitPreview;
+  'libraryGovernance.splitWholeDisc': LibraryGovernanceCueSplitReceipt;
+  'libraryGovernance.startCueSplitBatch': LibraryGovernanceCueSplitJobStatus;
+  'libraryGovernance.stopCueSplitBatch': LibraryGovernanceCueSplitJobStatus;
+  'libraryGovernance.getCueSplitBatchStatus': LibraryGovernanceCueSplitJobStatus;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -318,6 +391,17 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
         && (payload.overwriteExisting === undefined || typeof payload.overwriteExisting === 'boolean');
     case 'libraryGovernance.setTrackRole':
       return isNonEmptyString(payload.trackId, 256) && isLibraryGovernanceTrackRole(payload.role);
+    case 'libraryGovernance.previewCueSplit':
+      return isNonEmptyString(payload.trackId, 256);
+    case 'libraryGovernance.splitWholeDisc':
+      return isNonEmptyString(payload.trackId, 256)
+        && (payload.markAsMaster === undefined || typeof payload.markAsMaster === 'boolean');
+    case 'libraryGovernance.startCueSplitBatch':
+      return (payload.trackIds === undefined || (Array.isArray(payload.trackIds) && payload.trackIds.length <= 2000 && payload.trackIds.every(id => isNonEmptyString(id, 256))))
+        && (payload.markAsMaster === undefined || typeof payload.markAsMaster === 'boolean');
+    case 'libraryGovernance.stopCueSplitBatch':
+    case 'libraryGovernance.getCueSplitBatchStatus':
+      return Reflect.ownKeys(payload).length === 0;
   }
 }
 
@@ -362,5 +446,13 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
       return typeof value.applied === 'boolean' && typeof value.filePath === 'string';
     case 'libraryGovernance.setTrackRole':
       return isNonEmptyString(value.trackId, 256) && isLibraryGovernanceTrackRole(value.role);
+    case 'libraryGovernance.previewCueSplit':
+      return isNonEmptyString(value.trackId, 256) && Array.isArray(value.tracks);
+    case 'libraryGovernance.splitWholeDisc':
+      return isNonEmptyString(value.trackId, 256) && Array.isArray(value.createdFiles);
+    case 'libraryGovernance.startCueSplitBatch':
+    case 'libraryGovernance.stopCueSplitBatch':
+    case 'libraryGovernance.getCueSplitBatchStatus':
+      return typeof value.state === 'string' && typeof value.totalDiscs === 'number';
   }
 }

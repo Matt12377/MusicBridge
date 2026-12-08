@@ -2712,6 +2712,11 @@ onUnmounted(() => {
           :cover-applying-url="libraryGovernance.coverApplyingUrl.value"
           :cover-overwrite-existing="libraryGovernance.coverOverwriteExisting.value"
           :duration-job="libraryGovernance.durationJob.value"
+          :cue-split-preview="libraryGovernance.cueSplitPreview.value"
+          :cue-split-preview-loading="libraryGovernance.cueSplitPreviewLoading.value"
+          :cue-splitting-track-id="libraryGovernance.cueSplittingTrackId.value"
+          :cue-split-mark-as-master="libraryGovernance.cueSplitMarkAsMaster.value"
+          :cue-split-job="libraryGovernance.cueSplitJob.value"
           :removing-root-id="removingGovernanceRootId"
           @back="navigateCatalogSource({ type: 'local-hub' })"
           @refresh="libraryGovernance.loadHealth(true)"
@@ -2735,6 +2740,12 @@ onUnmounted(() => {
           @search-covers="libraryGovernance.searchCovers()"
           @apply-cover="libraryGovernance.applyCover"
           @remove-overlapping-root="removeOverlappingGovernanceRoot"
+          @open-cue-split-preview="libraryGovernance.openCueSplitPreview"
+          @close-cue-split-preview="libraryGovernance.closeCueSplitPreview"
+          @update:cue-split-mark-as-master="libraryGovernance.cueSplitMarkAsMaster.value = $event"
+          @confirm-cue-split="libraryGovernance.confirmCueSplit"
+          @start-cue-split-batch="libraryGovernance.startCueSplitBatch"
+          @stop-cue-split-batch="libraryGovernance.stopCueSplitBatch"
         />
 
         <RoonHubView

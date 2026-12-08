@@ -3,6 +3,8 @@ import type {
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBucket,
   LibraryGovernanceCoverCandidate,
+  LibraryGovernanceCueSplitJobStatus,
+  LibraryGovernanceCueSplitPreview,
   LibraryGovernanceDurationJobStatus,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
@@ -45,7 +47,43 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const coverOverwriteExisting = ref(false)
 
   const durationJob = shallowRef<LibraryGovernanceDurationJobStatus | null>(null)
+  const cueSplitPreview = shallowRef<LibraryGovernanceCueSplitPreview | null>(null)
+  const cueSplitPreviewLoading = ref(false)
+  const cueSplittingTrackId = ref('')
+  const cueSplitMarkAsMaster = ref(true)
+  const cueSplitJob = shallowRef<LibraryGovernanceCueSplitJobStatus | null>(null)
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let cueSplitPollTimer: ReturnType<typeof setInterval> | null = null
+
+  function stopCueSplitPolling(): void {
+    if (cueSplitPollTimer !== null) {
+      clearInterval(cueSplitPollTimer)
+      cueSplitPollTimer = null
+    }
+  }
+
+  function ensureCueSplitPolling(): void {
+    if (cueSplitPollTimer !== null || !options.api) return
+    cueSplitPollTimer = setInterval(async () => {
+      if (!options.api) { stopCueSplitPolling(); return }
+      try {
+        const status = await options.api.getCueSplitBatchStatus()
+        cueSplitJob.value = status
+        if (status.state !== 'running') {
+          stopCueSplitPolling()
+          if (status.state === 'completed') {
+            actionNotice.value = `批量无损分轨完成：成功 ${status.succeededDiscs} 张专辑、共生成 ${status.createdTracksTotal} 首单曲，原整轨已保留并标记为录音母带。`
+          } else if (status.state === 'stopped') {
+            actionNotice.value = `已暂停批量无损分轨：已完成 ${status.succeededDiscs} 张专辑（生成 ${status.createdTracksTotal} 首单曲）。`
+          }
+          void loadHealth(true)
+          options.onMutated?.()
+        }
+      } catch {
+        stopCueSplitPolling()
+      }
+    }, 1500)
+  }
 
   function stopDurationPolling(): void {
     if (pollTimer !== null) {
@@ -369,8 +407,84 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  async function openCueSplitPreview(item: LibraryGovernanceIssueItem): Promise<void> {
+    if (!options.api || !item.trackId) return
+    cueSplitPreviewLoading.value = true
+    cueSplitMarkAsMaster.value = true
+    actionError.value = ''
+    try {
+      cueSplitPreview.value = await options.api.previewCueSplit({ trackId: item.trackId })
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '读取 CUE 分轨预览失败'
+    } finally {
+      cueSplitPreviewLoading.value = false
+    }
+  }
+
+  function closeCueSplitPreview(): void {
+    if (cueSplittingTrackId.value) return
+    cueSplitPreview.value = null
+  }
+
+  async function confirmCueSplit(): Promise<void> {
+    if (!options.api || !cueSplitPreview.value || cueSplittingTrackId.value) return
+    const targetTrackId = cueSplitPreview.value.trackId
+    const albumName = cueSplitPreview.value.album
+    cueSplittingTrackId.value = targetTrackId
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const receipt = await options.api.splitWholeDisc({
+        trackId: targetTrackId,
+        markAsMaster: cueSplitMarkAsMaster.value,
+      })
+      cueSplitPreview.value = null
+      const createdMsg = receipt.createdFiles.length > 0
+        ? `新生成 ${receipt.createdFiles.length} 首 ${receipt.outputFormat}`
+        : `目标目录已有全部 ${receipt.skippedExisting.length} 首分轨`
+      const masterMsg = receipt.markedAsMaster ? '，并已将原整轨自动标记为「整轨母带」（保留供录音模块）' : ''
+      actionNotice.value = `「${albumName}」无损分轨完成：${createdMsg}${masterMsg}。`
+      await loadHealth(true)
+      options.onMutated?.()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '无损分轨执行失败'
+    } finally {
+      cueSplittingTrackId.value = ''
+    }
+  }
+
+  async function startCueSplitBatch(): Promise<void> {
+    if (!options.api) return
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const status = await options.api.startCueSplitBatch({ markAsMaster: true })
+      cueSplitJob.value = status
+      if (status.state === 'running') {
+        ensureCueSplitPolling()
+      } else {
+        actionNotice.value = '没有待分轨的纯整轨专辑。'
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '启动批量分轨失败'
+    }
+  }
+
+  async function stopCueSplitBatch(): Promise<void> {
+    if (!options.api) return
+    try {
+      const status = await options.api.stopCueSplitBatch()
+      cueSplitJob.value = status
+      stopCueSplitPolling()
+      await loadHealth(true)
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '暂停批量分轨失败'
+    }
+  }
+
   onUnmounted(() => {
     stopDurationPolling()
+    stopCueSplitPolling()
   })
 
   return {
@@ -396,6 +510,11 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     coverApplyingUrl,
     coverOverwriteExisting,
     durationJob,
+    cueSplitPreview,
+    cueSplitPreviewLoading,
+    cueSplittingTrackId,
+    cueSplitMarkAsMaster,
+    cueSplitJob,
     loadHealth,
     selectBucket,
     searchIssues,
@@ -414,5 +533,10 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     closeCoverPicker,
     searchCovers,
     applyCover,
+    openCueSplitPreview,
+    closeCueSplitPreview,
+    confirmCueSplit,
+    startCueSplitBatch,
+    stopCueSplitBatch,
   }
 }

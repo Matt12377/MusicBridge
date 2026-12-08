@@ -474,6 +474,11 @@ contextBridge.exposeInMainWorld(
       searchAlbumCovers: (request) => invokePerformance('libraryGovernance:search-album-covers', request),
       applyAlbumCover: (request) => invokePerformance('libraryGovernance:apply-album-cover', request),
       setTrackRole: (request) => invokePerformance('libraryGovernance:set-track-role', request),
+      previewCueSplit: (request) => invokePerformance('libraryGovernance:preview-cue-split', request),
+      splitWholeDisc: (request) => invokePerformance('libraryGovernance:split-whole-disc', request),
+      startCueSplitBatch: (request) => invokePerformance('libraryGovernance:start-cue-split-batch', request ?? {}),
+      stopCueSplitBatch: () => invokePerformance('libraryGovernance:stop-cue-split-batch', {}),
+      getCueSplitBatchStatus: () => invokePerformance('libraryGovernance:cue-split-batch-status', {}),
     },
   ),
 )

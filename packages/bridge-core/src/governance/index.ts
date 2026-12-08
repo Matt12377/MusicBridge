@@ -1,3 +1,9 @@
+export {
+  executeLosslessCueSplit,
+  resolveCueSplitOutputSpec,
+  sanitizeTrackFileName,
+  type CueSplitAudioOutputSpec,
+} from './cue-splitter.js';
 export { parseAudioHeaderDuration, type ParsedAudioHeader } from './duration-scanner.js';
 export { hasRepairableMojibake, repairMojibake, type MojibakeRepairResult } from './mojibake.js';
 export {
