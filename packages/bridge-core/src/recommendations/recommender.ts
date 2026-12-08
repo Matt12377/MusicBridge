@@ -263,22 +263,33 @@ export async function generateDaily35Plan(options: {
       albumSiblingAnchor?: string;
     },
   ) => {
+    let resolvedTrackId = track.localTrackId;
+    if (localCatalog?.resolveByRelativePath && track.relativePath) {
+      const localHit = localCatalog.resolveByRelativePath(track.relativePath);
+      if (localHit) {
+        resolvedTrackId = localHit.trackId;
+      } else if (localCatalog.hasTrackId && !localCatalog.hasTrackId(track.localTrackId)) {
+        // Skip acoustic tracks whose NAS file is not present in this Mac's scanned collection
+        return;
+      }
+    }
+    const sourceEntityId = track.isCueSegment ? track.sourceEntityId : resolvedTrackId;
     const sourceRef: MousaRecordingSourceRef = {
       sourceKind: 'local',
-      sourceEntityId: track.sourceEntityId,
+      sourceEntityId,
       playable: true,
       ...(track.editionLabel ? { editionLabel: track.editionLabel } : {}),
       ...(track.audioFormat ? { audioFormat: track.audioFormat } : {}),
       isCueSegment: track.isCueSegment,
       ...(track.isCueSegment
         ? {
-            parentTrackId: track.localTrackId,
+            parentTrackId: resolvedTrackId,
             ...(track.cueStartFrame !== undefined ? { cueStartFrame: track.cueStartFrame } : {}),
             ...(track.cueEndFrame !== undefined ? { cueEndFrame: track.cueEndFrame } : {}),
             ...(track.cueTimebaseHz !== undefined ? { cueTimebaseHz: track.cueTimebaseHz } : {}),
           }
         : {}),
-      trackId: track.localTrackId,
+      trackId: resolvedTrackId,
     };
     const summary = store.upsertRecordingWithSource({
       recordingId: track.recordingId,
@@ -588,9 +599,50 @@ export async function generateDaily35Plan(options: {
   }
 
   // --- 通道 2：网易云纯物品图谱召回（严禁调用 getDailyRecommendations 个性日榜） ---
+  // 有界并发 + 严格 14s 总预算与单次 4.5s 超时隔离，防止网易云偶发慢响应拖爆桌面 45s IPC 超时
   if (netease?.configured) {
+    const NETEASE_RECALL_BUDGET_MS = 14_000;
+    const PER_CALL_MAX_MS = 4_500;
+    const neteaseDeadline = Date.now() + NETEASE_RECALL_BUDGET_MS;
+
+    const callNeteaseSafe = async <T>(fn: () => Promise<T>): Promise<T | null> => {
+      const remaining = neteaseDeadline - Date.now();
+      if (remaining <= 150) return null;
+      const cap = Math.min(PER_CALL_MAX_MS, remaining);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn().catch(() => null),
+          new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), cap);
+            if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+              timer.unref();
+            }
+          }),
+        ]);
+      } catch {
+        return null;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
+    const runBounded = async (tasks: ReadonlyArray<() => Promise<void>>, concurrency: number): Promise<void> => {
+      let nextIdx = 0;
+      const worker = async (): Promise<void> => {
+        while (nextIdx < tasks.length && Date.now() < neteaseDeadline) {
+          const i = nextIdx;
+          nextIdx += 1;
+          await tasks[i]!();
+        }
+      };
+      const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
+      await Promise.all(workers);
+    };
+
     const neteaseSeeds = selectedSeeds.filter(s => s.recording.sources.some(src => src.sourceKind === 'netease'));
     const neteaseSearchArtists = new Set<string>();
+    const tasks: Array<() => Promise<void>> = [];
 
     // 2a. simiSong + simiPlaylist（对前 5 颗有网易云 ID 的种子）
     for (const seed of neteaseSeeds.slice(0, 5)) {
@@ -598,21 +650,25 @@ export async function generateDaily35Plan(options: {
       if (!neteaseSource) continue;
 
       if (netease.getSimilarTracks) {
-        const similar = await netease.getSimilarTracks(neteaseSource.sourceEntityId);
-        similar.forEach((track, idx) => {
-          registerNeteaseTrack(track, 'netease-simi-song', idx, seed, {
-            adjacent: idx >= 4,
-            tag: '相似单曲',
+        tasks.push(async () => {
+          const similar = await callNeteaseSafe(() => netease.getSimilarTracks!(neteaseSource.sourceEntityId));
+          similar?.forEach((track, idx) => {
+            registerNeteaseTrack(track, 'netease-simi-song', idx, seed, {
+              adjacent: idx >= 4,
+              tag: '相似单曲',
+            });
           });
         });
       }
 
       if (netease.getSimilarPlaylists) {
-        const playlists = await netease.getSimilarPlaylists(neteaseSource.sourceEntityId);
-        for (const pl of playlists.slice(0, 2)) {
-          try {
-            const detail = await netease.getPlaylist(pl.id, { offset: 0, limit: 15 });
-            detail.tracks.items.forEach((track, idx) => {
+        tasks.push(async () => {
+          const playlists = await callNeteaseSafe(() => netease.getSimilarPlaylists!(neteaseSource.sourceEntityId));
+          if (!playlists?.length) return;
+          for (const pl of playlists.slice(0, 2)) {
+            if (Date.now() >= neteaseDeadline) break;
+            const detail = await callNeteaseSafe(() => netease.getPlaylist(pl.id, { offset: 0, limit: 15 }));
+            detail?.tracks.items.forEach((track, idx) => {
               const artistKnown = seedArtistKeys.has(primaryArtistKey(track.artists));
               registerNeteaseTrack(track, 'netease-simi-playlist', idx, seed, {
                 adjacent: !artistKnown && idx < 10,
@@ -620,10 +676,8 @@ export async function generateDaily35Plan(options: {
                 tag: '歌单共现',
               });
             });
-          } catch {
-            // 单个歌单读取失败继续其余通道
           }
-        }
+        });
       }
     }
 
@@ -632,23 +686,24 @@ export async function generateDaily35Plan(options: {
       const leadArtist = seed.recording.artists[0];
       if (!leadArtist || leadArtist === '未知艺人' || neteaseSearchArtists.has(leadArtist)) continue;
       neteaseSearchArtists.add(leadArtist);
-      try {
-        const artistPage = await netease.searchArtists(leadArtist, { offset: 0, limit: 2 });
-        const matchedArtist = artistPage.items[0];
-        if (!matchedArtist) continue;
+      tasks.push(async () => {
+        const artistPage = await callNeteaseSafe(() => netease.searchArtists(leadArtist, { offset: 0, limit: 2 }));
+        const matchedArtist = artistPage?.items[0];
+        if (!matchedArtist || Date.now() >= neteaseDeadline) return;
 
         if (netease.getArtistTopTracks) {
-          const topTracks = await netease.getArtistTopTracks(matchedArtist.id);
-          topTracks.slice(0, 10).forEach((track, idx) => {
+          const topTracks = await callNeteaseSafe(() => netease.getArtistTopTracks!(matchedArtist.id));
+          topTracks?.slice(0, 10).forEach((track, idx) => {
             registerNeteaseTrack(track, 'netease-artist-top', idx, seed, { tag: '艺人精选' });
           });
         }
-        if (netease.getSimilarArtists) {
-          const simiArtists = await netease.getSimilarArtists(matchedArtist.id);
+        if (netease.getSimilarArtists && Date.now() < neteaseDeadline) {
+          const simiArtists = await callNeteaseSafe(() => netease.getSimilarArtists!(matchedArtist.id));
+          if (!simiArtists?.length) return;
           for (const simi of simiArtists.slice(0, 3)) {
-            if (!netease.getArtistTopTracks) continue;
-            const simiTop = await netease.getArtistTopTracks(simi.id);
-            simiTop.slice(0, 5).forEach((track, idx) => {
+            if (!netease.getArtistTopTracks || Date.now() >= neteaseDeadline) break;
+            const simiTop = await callNeteaseSafe(() => netease.getArtistTopTracks!(simi.id));
+            simiTop?.slice(0, 5).forEach((track, idx) => {
               registerNeteaseTrack(track, 'netease-simi-artist', idx, seed, {
                 adjacent: idx < 3,
                 explore: idx >= 3,
@@ -657,35 +712,31 @@ export async function generateDaily35Plan(options: {
             });
           }
         }
-      } catch {
-        // 艺人检索失败不中断其余通道
-      }
+      });
     }
 
     // 2c. 用户自有歌单共现（抽样最多 3 个非空歌单）
-    try {
-      const userPlaylists: readonly PlaylistSummary[] = await netease.getUserPlaylists();
+    tasks.push(async () => {
+      const userPlaylists = await callNeteaseSafe(() => netease.getUserPlaylists());
+      if (!userPlaylists?.length) return;
       const nonEmpty = userPlaylists.filter(p => p.trackCount > 0);
       const startIdx = nonEmpty.length > 0 ? dateSeedHash % nonEmpty.length : 0;
       for (let i = 0; i < Math.min(3, nonEmpty.length); i += 1) {
+        if (Date.now() >= neteaseDeadline) break;
         const pl = nonEmpty[(startIdx + i) % nonEmpty.length]!;
-        try {
-          const offset = pl.trackCount > 20 ? (dateSeedHash + i * 7) % Math.max(1, pl.trackCount - 15) : 0;
-          const detail = await netease.getPlaylist(pl.id, { offset, limit: 15 });
-          detail.tracks.items.forEach((track, idx) => {
-            registerNeteaseTrack(track, 'user-playlist-cooccurrence', idx, selectedSeeds[0], {
-              adjacent: idx >= 6,
-              explore: idx >= 11,
-              tag: '我的歌单关联',
-            });
+        const offset = pl.trackCount > 20 ? (dateSeedHash + i * 7) % Math.max(1, pl.trackCount - 15) : 0;
+        const detail = await callNeteaseSafe(() => netease.getPlaylist(pl.id, { offset, limit: 15 }));
+        detail?.tracks.items.forEach((track, idx) => {
+          registerNeteaseTrack(track, 'user-playlist-cooccurrence', idx, selectedSeeds[0], {
+            adjacent: idx >= 6,
+            explore: idx >= 11,
+            tag: '我的歌单关联',
           });
-        } catch {
-          // 跳过单个失败歌单
-        }
+        });
       }
-    } catch {
-      // 用户歌单不可用时跳过
-    }
+    });
+
+    await runBounded(tasks, 4);
   }
 
   // --- 通道 3：近 7–14 天主动有效试听与回听扩展 ---

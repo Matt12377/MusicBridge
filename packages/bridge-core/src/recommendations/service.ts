@@ -302,17 +302,64 @@ export class MousaDaily35Service {
   }
 
   private enrichRecordingArtwork(recording: MousaRecordingSummary): MousaRecordingSummary {
-    if (recording.artworkUrl || recording.localArtworkHash) return recording;
-    const resolver = this.localCatalog?.resolveTrackArtworkHash;
-    if (!resolver) return recording;
-    const localSrc = recording.sources.find(s => s.sourceKind === 'local');
-    if (!localSrc) return recording;
-    const hash = resolver(localSrc.parentTrackId ?? localSrc.sourceEntityId);
-    return hash ? { ...recording, localArtworkHash: hash } : recording;
+    let sources = recording.sources;
+    let remappedArtworkHash: string | undefined;
+
+    // 跨机自愈：若持久化来源里记录的是另一台 Mac（如 M5 Ultra）生成的 UUID，
+    // 按声学索引中的 NAS relative_path 实时映射为本机 collection.v1.sqlite 的原生 trackId。
+    if (this.localCatalog?.hasTrackId && this.localCatalog?.resolveByRelativePath && (this.audioIndex?.lookupBySourceEntityId || this.audioIndex?.lookupTrackProfile)) {
+      let mutated = false;
+      const nextSources = recording.sources.map(src => {
+        if (src.sourceKind !== 'local') return src;
+        const effectiveTid = src.isCueSegment ? (src.parentTrackId ?? src.trackId) : (src.trackId ?? src.sourceEntityId);
+        if (!effectiveTid || this.localCatalog!.hasTrackId!(effectiveTid)) return src;
+        const profile = this.audioIndex!.lookupBySourceEntityId?.(src.sourceEntityId)
+          ?? this.audioIndex!.lookupTrackProfile?.({
+            recordingId: recording.recordingId,
+            title: recording.title,
+            artists: recording.artists,
+            ...(recording.album ? { album: recording.album } : {}),
+          });
+        if (!profile?.relativePath) return src;
+        const localHit = this.localCatalog!.resolveByRelativePath!(profile.relativePath);
+        if (!localHit) return src;
+        mutated = true;
+        if (!remappedArtworkHash && localHit.artworkContentHash) {
+          remappedArtworkHash = localHit.artworkContentHash;
+        }
+        return src.isCueSegment
+          ? { ...src, parentTrackId: localHit.trackId, trackId: localHit.trackId }
+          : { ...src, sourceEntityId: localHit.trackId, trackId: localHit.trackId };
+      });
+      if (mutated) sources = nextSources;
+    }
+
+    let localArtworkHash = recording.localArtworkHash;
+    if (!recording.artworkUrl && !localArtworkHash) {
+      if (remappedArtworkHash) {
+        localArtworkHash = remappedArtworkHash;
+      } else if (this.localCatalog?.resolveTrackArtworkHash) {
+        const localSrc = sources.find(s => s.sourceKind === 'local');
+        if (localSrc) {
+          localArtworkHash = this.localCatalog.resolveTrackArtworkHash(localSrc.parentTrackId ?? localSrc.sourceEntityId);
+        }
+      }
+    }
+
+    if (sources === recording.sources && localArtworkHash === recording.localArtworkHash) {
+      return recording;
+    }
+    return {
+      ...recording,
+      sources,
+      ...(localArtworkHash ? { localArtworkHash } : {}),
+    };
   }
 
   private enrichIssueArtwork(issue: MousaDaily35Issue): MousaDaily35Issue {
-    if (!issue.items.length || !this.localCatalog?.resolveTrackArtworkHash) return issue;
+    if (!issue.items.length || (!this.localCatalog?.resolveTrackArtworkHash && !this.localCatalog?.resolveByRelativePath)) {
+      return issue;
+    }
     return {
       ...issue,
       items: issue.items.map(item => ({
@@ -442,7 +489,20 @@ export class MousaDaily35Service {
 
     const job = (async (): Promise<MousaDaily35Issue> => {
       if (!options.skipExternalSync) {
-        await this.syncExternalHearts({ accountDomain });
+        let syncTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.syncExternalHearts({ accountDomain }).catch(() => undefined),
+            new Promise<void>(resolve => {
+              syncTimer = setTimeout(resolve, 8_000);
+              if (typeof syncTimer === 'object' && syncTimer !== null && 'unref' in syncTimer && typeof syncTimer.unref === 'function') {
+                syncTimer.unref();
+              }
+            }),
+          ]);
+        } finally {
+          if (syncTimer !== undefined) clearTimeout(syncTimer);
+        }
       }
       const seeds = this.store.getActiveHeartSeeds(accountDomain);
       if (seeds.length === 0) {

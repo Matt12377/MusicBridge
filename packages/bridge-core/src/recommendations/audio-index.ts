@@ -112,6 +112,7 @@ export interface AudioIndexPort {
     },
   ): readonly AlbumLabelSiblingHit[];
   lookupTrackProfile?(ref: AudioSeedRef): AcousticTrackRecord | null;
+  lookupBySourceEntityId?(sourceEntityId: string): AcousticTrackRecord | null;
   computeSeedGenreWeights?(seeds: readonly AudioSeedRef[]): Map<string, number>;
   close?(): void;
 }
@@ -643,6 +644,15 @@ export class FileAudioIndexPort implements AudioIndexPort {
       if (byWork) return hydrateRow(byWork);
     }
     return null;
+  }
+
+  lookupBySourceEntityId(sourceEntityId: string): AcousticTrackRecord | null {
+    const bundle = this.ensureLoaded();
+    if (!bundle || !sourceEntityId) return null;
+    const row = bundle.db
+      .prepare('SELECT * FROM acoustic_tracks WHERE source_entity_id = ? LIMIT 1')
+      .get(sourceEntityId) as RawAcousticRow | undefined;
+    return row ? hydrateRow(row) : null;
   }
 
   computeSeedGenreWeights(seeds: readonly AudioSeedRef[]): Map<string, number> {

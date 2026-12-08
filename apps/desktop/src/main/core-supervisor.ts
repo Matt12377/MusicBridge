@@ -174,6 +174,7 @@ const LIBRARY_REQUEST_TIMEOUT_MS = 10_000
 const AUTH_REQUEST_TIMEOUT_MS = 20_000
 const PLAYBACK_REQUEST_TIMEOUT_MS = 60_000
 const GOVERNANCE_NETWORK_TIMEOUT_MS = 45_000
+const DAILY35_NETWORK_TIMEOUT_MS = 90_000
 const GOVERNANCE_HEAVY_TIMEOUT_MS = 10 * 60_000
 const RESTORE_ACTIVATION_TIMEOUT_MS = 30 * 60_000
 
@@ -1083,6 +1084,8 @@ export class CoreSupervisor {
         ? PLAYBACK_REQUEST_TIMEOUT_MS
       : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
+      : command === 'mousaDaily35.getIssue' || command === 'mousaDaily35.heartsSync'
+        ? DAILY35_NETWORK_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS
       : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.')

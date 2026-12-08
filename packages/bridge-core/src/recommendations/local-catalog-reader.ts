@@ -32,6 +32,12 @@ export interface LocalCatalogRecallPort {
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
   sampleDeepCuts(limit: number, seedHash: number): LocalCatalogCandidateTrack[];
   listAllPlayableTracks?(): readonly LocalCatalogCandidateTrack[];
+  hasTrackId?(trackId: string): boolean;
+  resolveByRelativePath?(relativePath: string): {
+    trackId: string;
+    assetId: string;
+    artworkContentHash?: string;
+  } | null;
   resolveTrackArtworkHash?(trackId: string): string | undefined;
   getArtworkBatch?(request: {
     hashes?: readonly string[] | undefined;
@@ -345,10 +351,75 @@ export function createReadOnlyLocalCatalogReader(
     });
   }
 
+  let cachedRelativeIndex: {
+    trackCount: number;
+    fetchedAt: number;
+    trackIds: Set<string>;
+    byRelative: Map<string, { trackId: string; assetId: string }>;
+  } | null = null;
+
+  function loadRelativeIndex(): {
+    trackIds: Set<string>;
+    byRelative: Map<string, { trackId: string; assetId: string }>;
+  } {
+    const empty = { trackIds: new Set<string>(), byRelative: new Map<string, { trackId: string; assetId: string }>() };
+    return withReadOnlyDb(empty, db => {
+      const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
+      const total = countRow?.cnt ?? 0;
+      const now = Date.now();
+      if (cachedRelativeIndex && cachedRelativeIndex.trackCount === total && now - cachedRelativeIndex.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
+        return cachedRelativeIndex;
+      }
+      const trackIds = new Set<string>();
+      const byRelative = new Map<string, { trackId: string; assetId: string }>();
+      if (total > 0) {
+        const rows = db.prepare(`
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative
+          FROM local_catalog_tracks t
+          JOIN local_catalog_assets a ON a.id = t.asset_id
+        `).all() as Array<{ id: string; asset_id: string; track_data: string; relative: string }>;
+        for (const row of rows) {
+          trackIds.add(row.id);
+          if (!row.relative) continue;
+          const isSegment = row.track_data.includes('"segment":{');
+          const entry = { trackId: row.id, assetId: row.asset_id };
+          const nfc = row.relative.normalize('NFC');
+          if (!byRelative.has(row.relative) || !isSegment) {
+            byRelative.set(row.relative, entry);
+          }
+          if (nfc !== row.relative && (!byRelative.has(nfc) || !isSegment)) {
+            byRelative.set(nfc, entry);
+          }
+        }
+      }
+      cachedRelativeIndex = { trackCount: total, fetchedAt: now, trackIds, byRelative };
+      return cachedRelativeIndex;
+    });
+  }
+
   return {
     invalidateCache() {
       cachedPlayable = null;
       cachedArtworkBindings = null;
+      cachedRelativeIndex = null;
+    },
+
+    hasTrackId(trackId) {
+      if (!trackId) return false;
+      return loadRelativeIndex().trackIds.has(trackId);
+    },
+
+    resolveByRelativePath(relativePath) {
+      if (!relativePath) return null;
+      const idx = loadRelativeIndex();
+      const hit = idx.byRelative.get(relativePath) ?? idx.byRelative.get(relativePath.normalize('NFC'));
+      if (!hit) return null;
+      const artworkContentHash = resolveSingleTrackArtworkHash(hit.trackId);
+      return {
+        trackId: hit.trackId,
+        assetId: hit.assetId,
+        ...(artworkContentHash ? { artworkContentHash } : {}),
+      };
     },
 
     resolveTrackArtworkHash(trackId) {

@@ -1441,12 +1441,12 @@ def main() -> None:
         try:
             r = subprocess.run(["bash", str(sync_script), str(args.publish_dir), "m2max"], timeout=300, check=False)
             if r.returncode == 0:
-                # Prune older versioned dirs locally & remotely (keep 2 newest)
+                # Prune older versioned dirs locally (keep 3 newest for hot-reload margin)
                 dirs = sorted(
                     [p for p in args.publish_dir.glob("clap-dsp-v1-*") if p.is_dir()],
                     key=lambda p: p.name,
                 )
-                for old in dirs[:-2]:
+                for old in dirs[:-3]:
                     shutil.rmtree(old, ignore_errors=True)
             else:
                 print(f"      [warn] sync_to_m2max exited {r.returncode} (will retry next checkpoint)", flush=True)

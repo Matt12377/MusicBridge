@@ -1099,3 +1099,115 @@ test('Case 14: FileAudioIndexPort bridges Traditional/Simplified NetEase hearts,
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + CUE) and isolates failing NetEase calls', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-crossmac-'));
+  try {
+    writeTestAcousticBundle(dir, 'clap-dsp-crossmac-v1');
+    const audioIndex = new FileAudioIndexPort(dir);
+
+    // Simulate M2 Max local catalog: SAME relative_path strings as M5 Ultra's bundle,
+    // but completely different local_catalog_tracks.id UUIDs!
+    const colPath = path.join(dir, 'm2max-collection.v1.sqlite');
+    const col = new DatabaseSync(colPath);
+    col.exec(`
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT, source_root_id TEXT, relative TEXT, sha256 TEXT, data TEXT);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT, data TEXT);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT);
+    `);
+    const m2CueParentId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const m2DirectId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+    const m2SiblingId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('ma1', 'r1', 'sr1', '华语/叶倩文/秋去秋来 K2HD/秋去秋来.flac', 'h1', '{}');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('ma2', 'r1', 'sr1', '华语/陈百强/一生何求 首版/一生何求.flac', 'h2', '{}');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('ma3', 'r1', 'sr1', '华语/叶倩文/祝福经典/零时十分.flac', 'h3', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(m2CueParentId, 'ma1', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(m2DirectId, 'ma2', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(m2SiblingId, 'ma3', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(m2CueParentId, JSON.stringify({ fields: { title: '秋去秋来', artist: '叶倩文' } }));
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(m2DirectId, JSON.stringify({ fields: { title: '一生何求', artist: '陈百强' } }));
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(m2SiblingId, JSON.stringify({ fields: { title: '零时十分', artist: '叶倩文' } }));
+    col.close();
+
+    const m2Catalog = createReadOnlyLocalCatalogReader(colPath);
+    assert.equal(m2Catalog.hasTrackId?.('11111111-1111-4111-8111-111111111114'), false);
+    assert.equal(m2Catalog.hasTrackId?.(m2DirectId), true);
+
+    const store = new RecommendationsStore(':memory:');
+    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
+    const flakyNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
+    // Force NetEase simi calls to reject — must NOT break Daily 35 generation!
+    const throwingNetease: NeteasePort = {
+      ...flakyNetease.port,
+      async getSimilarTracks() { throw new Error('Simulated NetEase 502'); },
+      async getSimilarPlaylists() { throw new Error('Simulated NetEase timeout'); },
+    };
+
+    const m2Service = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:m2max-test',
+      netease: throwingNetease,
+      localCatalog: m2Catalog,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 4, 0, 0),
+    });
+
+    const issue = await m2Service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(issue.status, 'ready');
+    const directItem = issue.items.find(i => i.recording.title === '一生何求');
+    assert.ok(directItem, 'direct local acoustic hit present despite NetEase errors');
+    assert.equal(directItem.recording.sources[0]?.sourceEntityId, m2DirectId, 'direct trackId remapped to M2 Max native UUID');
+    assert.equal(directItem.recording.sources[0]?.trackId, m2DirectId);
+
+    const cueItem = issue.items.find(i => i.recording.title === '秋去秋来');
+    assert.ok(cueItem, 'whole-disc CUE hit present');
+    const cueSrc = cueItem.recording.sources.find(s => s.isCueSegment);
+    assert.equal(cueSrc?.sourceEntityId, 'cue:snap-1:2', 'CUE segment ID preserved');
+    assert.equal(cueSrc?.parentTrackId, m2CueParentId, 'CUE parentTrackId remapped to M2 Max native disc UUID');
+
+    // Also verify live self-healing of an ALREADY-SAVED issue containing foreign M5 Ultra UUIDs
+    const preHealStore = new RecommendationsStore(':memory:');
+    const foreignGenService = new MousaDaily35Service({
+      store: preHealStore,
+      getAccountDomain: () => 'netease:m2max-heal',
+      netease: throwingNetease,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 4, 0, 0),
+    });
+    const rawForeign = await foreignGenService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(
+      rawForeign.items.find(i => i.recording.title === '一生何求')?.recording.sources[0]?.sourceEntityId,
+      '11111111-1111-4111-8111-111111111114',
+    );
+    // Now read same persisted DB on M2 Max with m2Catalog mounted -> self-heals on read!
+    const healedReaderService = new MousaDaily35Service({
+      store: preHealStore,
+      getAccountDomain: () => 'netease:m2max-heal',
+      netease: throwingNetease,
+      localCatalog: m2Catalog,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 4, 5, 0),
+    });
+    const healed = await healedReaderService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(
+      healed.items.find(i => i.recording.title === '一生何求')?.recording.sources[0]?.sourceEntityId,
+      m2DirectId,
+      'persisted foreign direct UUID healed on read',
+    );
+    assert.equal(
+      healed.items.find(i => i.recording.title === '秋去秋来')?.recording.sources.find(s => s.isCueSegment)?.parentTrackId,
+      m2CueParentId,
+      'persisted foreign CUE parentTrackId healed on read',
+    );
+
+    audioIndex.close();
+    store.close();
+    preHealStore.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
