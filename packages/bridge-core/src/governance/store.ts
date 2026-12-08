@@ -19,6 +19,7 @@ export interface TrackGovernanceOverlayRecord {
   language?: string;
   region?: string;
   editionKind?: string;
+  editionLabel?: string;
   confidence: number;
   ruleSource: string;
   batchId?: string;
@@ -196,6 +197,7 @@ export class LibraryGovernanceStore {
         language TEXT,
         region TEXT,
         edition_kind TEXT,
+        edition_label TEXT,
         confidence REAL NOT NULL DEFAULT 1.0,
         rule_source TEXT NOT NULL DEFAULT 'manual',
         batch_id TEXT,
@@ -245,6 +247,12 @@ export class LibraryGovernanceStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_art_root_dir ON artwork_overrides(root_id, relative_dir);
     `);
+
+    // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 edition_label
+    const cols = this.db.prepare('PRAGMA table_info(track_governance_overlay)').all() as Array<{ name: string }>;
+    if (!cols.some(c => c.name === 'edition_label')) {
+      this.db.exec('ALTER TABLE track_governance_overlay ADD COLUMN edition_label TEXT;');
+    }
   }
 
   private seedBuiltinArtistAliases(): void {
@@ -286,6 +294,7 @@ export class LibraryGovernanceStore {
       language: string | null;
       region: string | null;
       edition_kind: string | null;
+      edition_label: string | null;
       confidence: number;
       rule_source: string;
       batch_id: string | null;
@@ -304,6 +313,7 @@ export class LibraryGovernanceStore {
         ...(r.language !== null ? { language: r.language } : {}),
         ...(r.region !== null ? { region: r.region } : {}),
         ...(r.edition_kind !== null ? { editionKind: r.edition_kind } : {}),
+        ...(r.edition_label !== null ? { editionLabel: r.edition_label } : {}),
         confidence: r.confidence,
         ruleSource: r.rule_source,
         ...(r.batch_id !== null ? { batchId: r.batch_id } : {}),
@@ -327,6 +337,7 @@ export class LibraryGovernanceStore {
       language?: string;
       region?: string;
       editionKind?: string;
+      editionLabel?: string;
       confidence: number;
       ruleSource: string;
     }[];
@@ -341,8 +352,8 @@ export class LibraryGovernanceStore {
     const upsert = this.db.prepare(`
       INSERT INTO track_governance_overlay (
         track_id, role, title, artist, canonical_artist, album, year,
-        language, region, edition_kind, confidence, rule_source, batch_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        language, region, edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(track_id) DO UPDATE SET
         role = excluded.role,
         title = excluded.title,
@@ -353,6 +364,7 @@ export class LibraryGovernanceStore {
         language = excluded.language,
         region = excluded.region,
         edition_kind = excluded.edition_kind,
+        edition_label = excluded.edition_label,
         confidence = excluded.confidence,
         rule_source = excluded.rule_source,
         batch_id = excluded.batch_id,
@@ -380,6 +392,7 @@ export class LibraryGovernanceStore {
           strOrNull(patch.language, existing?.language),
           strOrNull(patch.region, existing?.region),
           strOrNull(patch.editionKind, existing?.edition_kind),
+          strOrNull(patch.editionLabel, existing?.edition_label),
           patch.confidence,
           patch.ruleSource,
           batchId,
@@ -411,8 +424,8 @@ export class LibraryGovernanceStore {
     const restore = this.db.prepare(`
       INSERT OR REPLACE INTO track_governance_overlay (
         track_id, role, title, artist, canonical_artist, album, year,
-        language, region, edition_kind, confidence, rule_source, batch_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        language, region, edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
@@ -433,6 +446,7 @@ export class LibraryGovernanceStore {
             (b.language as string | null) ?? null,
             (b.region as string | null) ?? null,
             (b.edition_kind as string | null) ?? null,
+            (b.edition_label as string | null) ?? null,
             typeof b.confidence === 'number' ? b.confidence : 1.0,
             String(b.rule_source ?? 'manual'),
             (b.batch_id as string | null) ?? null,

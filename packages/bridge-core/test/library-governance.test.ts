@@ -9,12 +9,19 @@ import {
   LibraryGovernanceService,
   LibraryGovernanceStore,
   detectAudioSilenceValleys,
+  extractAlbumAndEdition,
+  inferMissingTrackMetadata,
   parseAudioHeaderDuration,
   parseTolerantCueText,
   repairMojibake,
   resolveCueSplitOutputSpec,
 } from '../src/governance/index.js';
 import { createReadOnlyLocalCatalogReader } from '../src/recommendations/local-catalog-reader.js';
+import {
+  audiophileEditionPriority,
+  buildLocalChannelPlaylist,
+} from '../src/recommendations/local-channel-recommender.js';
+import { RecommendationsStore } from '../src/recommendations/store.js';
 
 function makeMinimalWavBuffer(durationSec = 2, sampleRate = 8000, channels = 1, bitDepth = 8): Buffer {
   const byteRate = sampleRate * channels * (bitDepth / 8);
@@ -566,4 +573,250 @@ test('tolerant CUE parser rescues unbound/malformed CUEs, virtual CUE snaps to s
   assert.equal(alignReceipt.affectedCount, 2);
   assert.equal(store.getAllOverlays().get('t-al1')?.title, '偏偏喜欢你');
   assert.equal(store.getAllOverlays().get('t-al2')?.title, '相思河畔');
+});
+
+test('v5.6.0 审计回归：假名乱码与中点误伤、多碟盒装艺人、accepted CUE 误判与 Roon 多版本发烧优选', async t => {
+  // 1. 乱码回归：独立中点不吞 ASCII 字母；GB18030 日文假名正确还原不跌入 Big5
+  assert.equal(repairMojibake('No More·No War·So Boss'), null, '英文间隔号 · 不得被误判为 GBK 乱码');
+  assert.equal(repairMojibake('¤Ä¤°¤Ê¤¤')?.repaired, 'つぐない');
+  assert.equal(repairMojibake('¥¢¥«¥·¥¢¤ÎÃÎ')?.repaired, 'アカシアの梦');
+  assert.equal(repairMojibake('Ò¹¤Î¥Õ¥¨¥ê©`¥Ü©`¥È')?.repaired, '夜のフエリーボート');
+
+  // 2. 多碟合集子目录推断：艺人取顶层目录 dirs[0]，不取盒装专辑目录名
+  const boxInfer = inferMissingTrackMetadata({
+    relativePath: '邓紫棋/2015-百变天后3CD[白天鹅音像]/百变天后CD1/01 What have u dorle.wav',
+  });
+  assert.ok(boxInfer);
+  assert.equal(boxInfer.artist, '邓紫棋');
+  assert.equal(boxInfer.year, 2015);
+  assert.ok(boxInfer.album && !boxInfer.album.includes('CD1'), `专辑不应落入子碟目录: ${boxInfer.album}`);
+
+  // 3. Roon 风格多版本徽章提取：保留单字符专辑名 0 与独立版次徽章
+  const edVinyl = extractAlbumAndEdition('2018 林忆莲《0》[香港限量黑胶版] [WAV]', '林忆莲');
+  assert.equal(edVinyl.pureAlbum, '0');
+  assert.equal(edVinyl.editionLabel, '香港限量黑胶版');
+  assert.equal(edVinyl.year, 2018);
+
+  const edHiRes = extractAlbumAndEdition('[Hires]林忆莲 - 0 2024 24-96', '林忆莲');
+  assert.equal(edHiRes.pureAlbum, '0');
+  assert.equal(edHiRes.editionLabel, 'Hi-Res 24-96');
+  assert.equal(edHiRes.year, 2024);
+
+  const edK2hd = extractAlbumAndEdition('1991 林忆莲《野花 K2HD》[日本限量版] [WAV]', '林忆莲');
+  assert.equal(edK2hd.pureAlbum, '野花');
+  assert.ok(edK2hd.editionLabel?.includes('K2HD'));
+  assert.ok(edK2hd.editionLabel?.includes('日本限量版'));
+
+  const edDsd = extractAlbumAndEdition('林忆莲 Wild Flower野花[DSD]', '林忆莲');
+  assert.equal(edDsd.editionLabel, 'DSD');
+
+  // 4. 服务层端到端回归：
+  //    a) accepted CUE（如单曲版）绝不再落入 standalone-whole-disc
+  //    b) 已写入的历史错误 mojibake / box-set artist 覆盖自动重校
+  //    c) Roon 多版本林忆莲《0》保留各自专辑目录并提取 edition_label + 发烧版推荐优选
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-v56-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const musicRoot = path.join(tmp, '华语');
+  fs.mkdirSync(path.join(musicRoot, '邓紫棋/2015-百变天后3CD[白天鹅音像]/百变天后CD1'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '林忆莲/2018 林忆莲《0》[香港限量黑胶版] [WAV]'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '林忆莲/[Hires]林忆莲 - 0 2024 24-96'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '林忆莲/2024_0'), { recursive: true });
+  fs.mkdirSync(path.join(musicRoot, '草蜢/1995-单曲版'), { recursive: true });
+
+  fs.writeFileSync(path.join(musicRoot, '邓紫棋/2015-百变天后3CD[白天鹅音像]/百变天后CD1/01 What have u dorle.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(musicRoot, '林忆莲/2018 林忆莲《0》[香港限量黑胶版] [WAV]/03.纤维.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(musicRoot, '林忆莲/[Hires]林忆莲 - 0 2024 24-96/03 纤维.flac'), makeMinimalFlacHeaderBuffer());
+  fs.writeFileSync(path.join(musicRoot, '林忆莲/2024_0/03 纤维.flac'), makeMinimalFlacHeaderBuffer());
+  fs.writeFileSync(path.join(musicRoot, '草蜢/1995-单曲版/01 No More.flac'), makeMinimalFlacHeaderBuffer());
+
+  const collectionDbPath = path.join(tmp, 'collection.v1.sqlite');
+  const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+  const colDb = new DatabaseSync(collectionDbPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources (id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r1', 'sr1', JSON.stringify({ label: '华语' }));
+
+  const add = (id: string, aid: string, rel: string, fields: Record<string, unknown>) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(aid, 'r1', 'sr1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, aid, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({ fields }));
+  };
+
+  // 草蜢正常中点 + 单曲 accepted CUE（不应被视为失败 CUE 纯整轨）
+  add('t-dot', 'a-dot', '草蜢/1995-单曲版/01 No More.flac', {
+    title: 'No More·No War·So Boss',
+    artists: ['草蜢'],
+    album: '单曲版',
+    year: '1995',
+  });
+  colDb.prepare('INSERT INTO local_cue_sources VALUES (?, ?, ?, ?, ?, ?)').run(
+    'cue-ok',
+    'sc-ok',
+    'r1',
+    '草蜢/1995-单曲版/single.cue',
+    'b1',
+    JSON.stringify({ outcome: 'accepted' }),
+  );
+  // 邓丽君日文假名乱码
+  add('t-kana', 'a-kana', '邓丽君/1985-演唱会/01.mp3', {
+    title: '¤Ä¤°¤Ê¤¤',
+    artists: ['邓丽君'],
+    album: '演唱会',
+    year: '1985',
+  });
+  // 邓紫棋多碟合集 WAV
+  add('t-box', 'a-box', '邓紫棋/2015-百变天后3CD[白天鹅音像]/百变天后CD1/01 What have u dorle.wav', {});
+  // 林忆莲《0》3 个独立版本
+  add('t-sandy-wav', 'a-sandy-wav', '林忆莲/2018 林忆莲《0》[香港限量黑胶版] [WAV]/03.纤维.wav', {
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0 [香港限量黑胶版]',
+    year: 2018,
+  });
+  add('t-sandy-hires', 'a-sandy-hires', '林忆莲/[Hires]林忆莲 - 0 2024 24-96/03 纤维.flac', {
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0 (2024版)',
+    year: 2024,
+  });
+  add('t-sandy-flac', 'a-sandy-flac', '林忆莲/2024_0/03 纤维.flac', {
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0',
+    year: 2024,
+  });
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govDbPath);
+  t.after(() => store.close());
+
+  // 预置旧版 v5.5 写坏的历史治理覆盖记录
+  store.applyOverlayBatch({
+    action: 'repair-mojibake',
+    title: '旧版乱码批',
+    patches: [
+      { trackId: 't-dot', title: 'No More種o War稴o Boss', ruleSource: 'mojibake-repair', confidence: 0.99 },
+      { trackId: 't-kana', title: '勾什卅中', ruleSource: 'mojibake-repair', confidence: 0.98 },
+    ],
+  });
+  store.applyOverlayBatch({
+    action: 'infer-missing-metadata',
+    title: '旧版多碟艺人批',
+    patches: [
+      {
+        trackId: 't-box',
+        title: 'What have u dorle',
+        artist: '2015-百变天后3CD[白天鹅音像]',
+        album: '百变天后CD1',
+        ruleSource: 'path-sibling-infer',
+        confidence: 0.85,
+      },
+    ],
+  });
+
+  const service = new LibraryGovernanceService({ collectionDbPath, store });
+  const h1 = service.getHealthReport(true);
+  assert.equal(h1.standaloneWholeDiscCount, 0, 'outcome=accepted 的 CUE 目录绝不应误报为纯整轨');
+  assert.equal(h1.mojibakePendingCount, 2, '应自动检出 2 条历史错误乱码记录等待重校');
+  assert.equal(h1.inferableMissingMetadataCount, 1, '应自动检出多碟合集错误艺人等待重校');
+  assert.ok(h1.editionPendingCount >= 2, '林忆莲《0》香港限量黑胶版与 Hi-Res 24-96 应进入版本徽章待提取桶');
+
+  // 执行自动重校 + 提取版本徽章
+  service.applyFix({ kind: 'repair-mojibake' });
+  service.applyFix({ kind: 'infer-missing-metadata' });
+  const edReceipt = service.applyFix({ kind: 'extract-editions' });
+  assert.ok(edReceipt.affectedCount >= 2);
+
+  const overlays = store.getAllOverlays();
+  assert.equal(overlays.get('t-dot')?.title, 'No More·No War·So Boss', '历史误伤的中点标题应无损还原');
+  assert.equal(overlays.get('t-kana')?.title, 'つぐない', '历史误判的 Big5 假名应自动重校为正确日文');
+  assert.equal(overlays.get('t-box')?.artist, '邓紫棋', '历史盒装艺人名应重校为邓紫棋');
+  assert.equal(overlays.get('t-sandy-wav')?.editionLabel, '香港限量黑胶版');
+  assert.equal(overlays.get('t-sandy-hires')?.editionLabel, 'Hi-Res 24-96 · 2024版');
+  assert.equal(overlays.get('t-sandy-wav')?.album, undefined, '提取版本徽章绝不覆盖原专辑名');
+
+  // 5. 发烧友多版本优选：香港限量黑胶版 WAV > Hi-Res 24-96 FLAC > 普通 FLAC
+  const reader = createReadOnlyLocalCatalogReader(collectionDbPath, { governanceStore: store });
+  const tracks = reader.listAllPlayableTracks!();
+  const sandyTracks = tracks.filter(tr => tr.title === '纤维');
+  assert.equal(sandyTracks.length, 3, '曲库读取层保留全部 3 个独立版本曲目');
+
+  const pWav = audiophileEditionPriority(sandyTracks.find(tr => tr.trackId === 't-sandy-wav')!);
+  const pHiRes = audiophileEditionPriority(sandyTracks.find(tr => tr.trackId === 't-sandy-hires')!);
+  const pFlac = audiophileEditionPriority(sandyTracks.find(tr => tr.trackId === 't-sandy-flac')!);
+  assert.ok(pWav > pHiRes && pHiRes > pFlac, `权重应满足 WAV黑胶(${pWav}) > Hi-Res FLAC(${pHiRes}) > 普通FLAC(${pFlac})`);
+
+  // 纯本地频道去重自动选中 香港限量黑胶版 WAV 并展示版本徽章
+  const playlist = buildLocalChannelPlaylist({
+    channelId: 'hk-tw-pop',
+    accountDomain: 'test',
+    generatedDate: '2026-12-08',
+    seedSalt: 1,
+    targetCount: 10,
+    nowMs: Date.now(),
+    playableTracks: sandyTracks,
+    heartedArtistWeights: new Map(),
+    blockedRecordingIds: new Set(),
+    heartLookup: () => ({ aggregatedLiked: false, activeHeartSources: [] }),
+  });
+  assert.equal(playlist.items.length, 1, '同曲 3 个版本在推荐频道内应自动去重为 1 首');
+  assert.equal(playlist.items[0]?.localTrackId, 't-sandy-wav', '应优选香港限量黑胶版 WAV');
+  assert.ok(playlist.items[0]?.reasonText.includes('香港限量黑胶版'), `推荐理由应透出真实版本徽章: ${playlist.items[0]?.reasonText}`);
+
+  // 每日 35 首存储层 recording_sources 排序同样把 WAV 黑胶母带置顶为首选主音源
+  const recStore = new RecommendationsStore(path.join(tmp, 'recs.v1.sqlite'));
+  t.after(() => recStore.close());
+  const now = Date.now();
+  // 故意先插入普通 FLAC、再插 WAV 黑胶、再插 Hi-Res FLAC（让 Hi-Res updated_at 最新）
+  recStore.upsertRecordingWithSource({
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0',
+    source: { sourceKind: 'local', sourceEntityId: 't-sandy-flac', playable: true, audioFormat: 'FLAC', trackId: 't-sandy-flac' },
+    nowMs: now,
+  });
+  recStore.upsertRecordingWithSource({
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0',
+    source: {
+      sourceKind: 'local',
+      sourceEntityId: 't-sandy-wav',
+      playable: true,
+      audioFormat: 'WAV',
+      editionLabel: '香港限量黑胶版 · WAV',
+      trackId: 't-sandy-wav',
+    },
+    nowMs: now + 1,
+  });
+  const summary = recStore.upsertRecordingWithSource({
+    title: '纤维',
+    artists: ['林忆莲'],
+    album: '0',
+    source: {
+      sourceKind: 'local',
+      sourceEntityId: 't-sandy-hires',
+      playable: true,
+      audioFormat: 'FLAC',
+      editionLabel: 'Hi-Res 24-96 · FLAC',
+      trackId: 't-sandy-hires',
+    },
+    nowMs: now + 2,
+  });
+  assert.equal(summary.sources[0]?.sourceEntityId, 't-sandy-wav', '每日35首主音源应自动优选香港限量黑胶版 WAV');
+  assert.equal(summary.sources[1]?.sourceEntityId, 't-sandy-hires', '次选应为 Hi-Res 24-96 FLAC');
+  assert.equal(summary.sources[2]?.sourceEntityId, 't-sandy-flac', '末选应为普通 FLAC');
+
+  // 一键撤回版本徽章批次
+  service.undoBatch(edReceipt.batchId);
+  assert.equal(store.getAllOverlays().get('t-sandy-wav')?.editionLabel, undefined, '撤回批次后版本徽章应清空');
 });

@@ -162,6 +162,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
           'mojibake',
           'artist-aliases',
           'missing-metadata',
+          'edition-badges',
           'missing-artwork',
           'standalone-whole-disc',
           'rejected-files',
@@ -172,6 +173,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
           if (b === 'mojibake') return report.mojibakePendingCount > 0
           if (b === 'artist-aliases') return report.artistAliasPendingCount > 0
           if (b === 'missing-metadata') return report.inferableMissingMetadataCount > 0
+          if (b === 'edition-badges') return report.editionPendingCount > 0
           if (b === 'missing-artwork') return report.artworkMissingCount > 0
           if (b === 'standalone-whole-disc') return report.standaloneWholeDiscCount > 0
           return report.rejectedFilesCount > 0

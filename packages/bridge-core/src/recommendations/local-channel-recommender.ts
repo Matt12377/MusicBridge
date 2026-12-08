@@ -213,11 +213,12 @@ export function classifyTrackForLocalChannel(
       if (isMainland && !isTwSg && !isHkBilingual && !isCantoPrimary) score = 0;
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score <= 0) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals[0] ?? '港台流行'} · ${track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损'}`,
+        reasonText: `${signals[0] ?? '港台流行'} · ${badge}`,
       };
     }
 
@@ -244,11 +245,12 @@ export function classifyTrackForLocalChannel(
       }
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score < 0.55) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals[0] ?? '粤语经典'} · ${track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损'}`,
+        reasonText: `${signals[0] ?? '粤语经典'} · ${badge}`,
       };
     }
 
@@ -267,11 +269,12 @@ export function classifyTrackForLocalChannel(
       if (isCantoPrimary && !hasMandarinMark) score = 0;
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score < 0.55) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals[0] ?? '国语精选'} · ${track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损'}`,
+        reasonText: `${signals[0] ?? '国语精选'} · ${badge}`,
       };
     }
 
@@ -289,11 +292,12 @@ export function classifyTrackForLocalChannel(
         score = 0;
       }
       if (score < 0.7) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals[0] ?? '日韩精选'} · ${track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损'}`,
+        reasonText: `${signals[0] ?? '日韩精选'} · ${badge}`,
       };
     }
 
@@ -312,11 +316,12 @@ export function classifyTrackForLocalChannel(
         if (!inWesternPath) score = 0;
       }
       if (score < 0.7) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals[0] ?? '欧美精选'} · ${track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损'}`,
+        reasonText: `${signals[0] ?? '欧美精选'} · ${badge}`,
       };
     }
 
@@ -331,11 +336,12 @@ export function classifyTrackForLocalChannel(
       if (isAudiophileArtist) { score += 0.75; signals.push('人声试音代表'); }
       if (isHiResFmt && score > 0) { score += 0.15; signals.push(`高规格 ${fmt}`); }
       if (score < 0.7) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel;
       return {
         matched: true,
         confidence: Math.min(1, score),
         signals,
-        reasonText: `${signals.slice(0, 2).join(' · ')}`,
+        reasonText: badge ? `${signals[0] ?? '发烧母带'} · ${badge}` : `${signals.slice(0, 2).join(' · ')}`,
       };
     }
 
@@ -350,7 +356,8 @@ export function classifyTrackForLocalChannel(
       }
       const decadeLabel = year < 1990 ? `${year} · 80 年代金曲` : `${year} · 90 年代金曲`;
       signals.push(decadeLabel);
-      if (track.audioFormat) signals.push(`本地 ${track.audioFormat}`);
+      if (track.editionLabel) signals.push(track.editionLabel);
+      else if (track.audioFormat) signals.push(`本地 ${track.audioFormat}`);
       return {
         matched: true,
         confidence: track.year !== undefined ? 1.0 : 0.85,
@@ -361,13 +368,38 @@ export function classifyTrackForLocalChannel(
   }
 }
 
-function formatPriority(audioFormat: string | undefined): number {
-  const fmt = (audioFormat ?? '').toUpperCase();
-  if (fmt === 'DSF' || fmt === 'DFF' || fmt === 'DSD') return 5;
-  if (fmt === 'WAV' || fmt === 'AIFF' || fmt === 'AIF') return 4;
-  if (fmt === 'FLAC' || fmt === 'ALAC' || fmt === 'APE' || fmt === 'WV') return 3;
-  if (fmt === 'M4A' || fmt === 'AAC') return 2;
-  return 1;
+const AUDIOPHILE_PRESSING_TIER1_RE = /(?:黑胶|黑膠|母带|母帶|母盘|k2hd|xrcd|sacd|24k金碟|t113|银圈|銀圈|胶圈|膠圈|shm-cd|lpcd|hqcd|首版|头版|頭版|日本限量版)/iu;
+const AUDIOPHILE_HIRES_RE = /(?:hi-?res|24[\s-]*192|24[\s-]*96|24[\s-]*88|24bit)/iu;
+const AUDIOPHILE_PRESSING_TIER2_RE = /(?:第二版|复刻|復刻|remaster(?:ed)?|珍藏|限量)/iu;
+
+/**
+ * 发烧友多版本优选权重：
+ * 同一首歌存在多个本地版本时（如 林忆莲《0》香港限量黑胶版 WAV vs Hi-Res 24-96 FLAC vs 普通 FLAC），
+ * 严格按用户偏好排序：WAV 原盘/母带 > DSD > AIFF > Hi-Res FLAC > 普通 FLAC > 有损；
+ * 同格式内再优先黑胶母带/K2HD/24K金碟/首版/Hi-Res。
+ */
+export function audiophileEditionPriority(track: {
+  audioFormat?: string | undefined;
+  editionLabel?: string | undefined;
+  album?: string | undefined;
+  relativePath?: string | undefined;
+}): number {
+  const fmt = (track.audioFormat ?? '').toUpperCase();
+  let base = 5;
+  if (fmt === 'WAV' || fmt === 'WAVE') base = 50;
+  else if (fmt === 'DSF' || fmt === 'DFF' || fmt === 'DSD') base = 45;
+  else if (fmt === 'AIFF' || fmt === 'AIF') base = 40;
+  else if (fmt === 'FLAC') base = 32;
+  else if (fmt === 'ALAC' || fmt === 'APE' || fmt === 'WV') base = 24;
+  else if (fmt === 'M4A' || fmt === 'AAC') base = 12;
+
+  const editionContext = `${track.editionLabel ?? ''} ${track.album ?? ''} ${track.relativePath ?? ''}`;
+  let bonus = 0;
+  if (AUDIOPHILE_PRESSING_TIER1_RE.test(editionContext)) bonus += 15;
+  else if (AUDIOPHILE_HIRES_RE.test(editionContext)) bonus += 10;
+  else if (AUDIOPHILE_PRESSING_TIER2_RE.test(editionContext)) bonus += 6;
+
+  return base + bonus;
 }
 
 function deterministicHash(input: string): number {
@@ -427,15 +459,15 @@ export function buildLocalChannelPlaylist(options: BuildLocalChannelOptions): Mo
 
     const primaryArtistKey = normKey(track.artists[0] ?? '未知艺人') || 'unknown';
     const artistAffinity = options.heartedArtistWeights.get(primaryArtistKey) ?? 0;
-    const fmtRank = formatPriority(track.audioFormat);
+    const fmtRank = audiophileEditionPriority(track);
     const jitter = deterministicHash(`${seedBase}|${track.trackId}`);
     const repeatPenalty = options.previousTrackIds?.has(track.trackId) ? -0.45 : 0;
 
-    // 综合得分 = 分类置信度 + 口味画像温和加权 + 音质轻加权 + 当日确定性洗牌
+    // 综合得分 = 分类置信度 + 口味画像温和加权 + 发烧版本优先轻加权 + 当日确定性洗牌
     const score =
       classification.confidence * 0.42
       + Math.min(0.32, artistAffinity * 0.14)
-      + (fmtRank / 5) * 0.08
+      + (fmtRank / 65) * 0.10
       + jitter * 0.58
       + repeatPenalty;
 

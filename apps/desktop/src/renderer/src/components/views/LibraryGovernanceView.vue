@@ -264,6 +264,11 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
     hint: '覆盖 WAV / FLAC / DFF / APE，绝不将 WAV 转 FLAC，所有补全写入独立治理库。',
     fixKind: 'infer-missing-metadata',
   },
+  'edition-badges': {
+    label: '多版本发烧徽章',
+    hint: '按 Roon 理念保留各独立版本专辑目录，自动提取版次/母带徽章（如 香港限量黑胶版、K2HD、Hi-Res 24-96、DSD），并用于推荐优选。',
+    fixKind: 'extract-editions',
+  },
   'missing-artwork': {
     label: '缺失专辑封面',
     hint: '优先 100% 补齐缺图专辑，写入标准 cover.jpg（不覆盖已有图片），Roon 同步识别。',
@@ -290,6 +295,7 @@ const bucketOrder: readonly LibraryGovernanceBucket[] = [
   'mojibake',
   'artist-aliases',
   'missing-metadata',
+  'edition-badges',
   'missing-artwork',
   'low-res-artwork',
   'non-square-artwork',
@@ -307,6 +313,7 @@ function bucketCount(bucket: LibraryGovernanceBucket): number {
     case 'mojibake': return h.mojibakePendingCount
     case 'artist-aliases': return h.artistAliasPendingCount
     case 'missing-metadata': return h.inferableMissingMetadataCount
+    case 'edition-badges': return h.editionPendingCount
     case 'missing-artwork': return h.artworkMissingCount
     case 'low-res-artwork': return h.artworkLowResCount
     case 'non-square-artwork': return h.artworkNonSquareCount
@@ -564,22 +571,32 @@ onMounted(() => {
         </div>
       </article>
 
-      <!-- 5. 缺失标签智能补全（含 WAV） -->
+      <!-- 5. 缺失标签智能补全与多版本徽章（含 WAV） -->
       <article
         class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'missing-metadata', 'is-clear': health.inferableMissingMetadataCount === 0 }"
-        @click="openBucketAndScroll('missing-metadata')"
+        :class="{
+          'is-active': activeBucket === 'missing-metadata' || activeBucket === 'edition-badges',
+          'is-clear': health.inferableMissingMetadataCount === 0 && health.editionPendingCount === 0,
+        }"
+        @click="openBucketAndScroll(health.inferableMissingMetadataCount > 0 ? 'missing-metadata' : 'edition-badges')"
       >
         <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">05 · 全格式标签补全</span>
-          <span class="gov-count-pill" :class="health.inferableMissingMetadataCount > 0 ? 'is-warn' : 'is-good'">
-            {{ health.inferableMissingMetadataCount > 0 ? `${health.inferableMissingMetadataCount.toLocaleString()} 首可补全` : '已补齐' }}
+          <span class="gov-bucket-kicker">05 · 全格式标签与多版本</span>
+          <span class="gov-count-pill" :class="health.inferableMissingMetadataCount > 0 || health.editionPendingCount > 0 ? 'is-warn' : 'is-good'">
+            <template v-if="health.inferableMissingMetadataCount > 0">
+              {{ health.inferableMissingMetadataCount.toLocaleString() }} 首待补/重校
+            </template>
+            <template v-else-if="health.editionPendingCount > 0">
+              {{ health.editionPendingCount.toLocaleString() }} 首待标版本
+            </template>
+            <template v-else>已补齐</template>
           </span>
         </div>
-        <h3>缺失曲名 / 艺人 / 专辑 / 年份</h3>
+        <h3>缺失标签补全 &amp; 多版本徽章</h3>
         <p>
           缺曲名 {{ health.missingTitleCount.toLocaleString() }} · 缺艺人 {{ health.missingArtistCount.toLocaleString() }} ·
-          缺专辑 {{ health.missingAlbumCount.toLocaleString() }} · 缺年份 {{ health.missingYearCount.toLocaleString() }}（WAV 原文件无损治理）。
+          缺专辑 {{ health.missingAlbumCount.toLocaleString() }} · 缺年份 {{ health.missingYearCount.toLocaleString() }}
+          <template v-if="health.editionTaggedCount > 0"> · 已标版本 {{ health.editionTaggedCount.toLocaleString() }}</template>（WAV 原文件无损治理）。
         </p>
         <div class="gov-card-actions" @click.stop>
           <button
@@ -590,6 +607,24 @@ onMounted(() => {
             @click="emit('open-preview', 'infer-missing-metadata')"
           >
             预览并补全标签
+          </button>
+          <button
+            v-if="health.editionPendingCount > 0"
+            type="button"
+            :class="health.inferableMissingMetadataCount > 0 ? 'gov-btn-subtle' : 'gov-btn-primary'"
+            :disabled="previewLoading || applyingFix"
+            @click="emit('open-preview', 'extract-editions')"
+          >
+            提取版本徽章 ({{ health.editionPendingCount.toLocaleString() }})
+          </button>
+          <button
+            v-if="health.editionPendingCount > 0 || health.editionTaggedCount > 0"
+            type="button"
+            class="gov-btn-subtle"
+            :class="{ 'is-selected': activeBucket === 'edition-badges' }"
+            @click="openBucketAndScroll('edition-badges')"
+          >
+            查看版本 ({{ health.editionPendingCount.toLocaleString() }})
           </button>
         </div>
       </article>
@@ -779,13 +814,16 @@ onMounted(() => {
               <span v-if="item.artworkWidth && item.artworkHeight" class="gov-dim-badge">
                 {{ item.artworkWidth }}×{{ item.artworkHeight }}
               </span>
+              <span v-if="item.editionLabel" class="gov-dim-badge">
+                {{ item.editionLabel }}
+              </span>
             </div>
 
             <div class="gov-issue-path">{{ item.relativePath }}</div>
 
             <!-- Before -> After 字段对照 -->
             <div
-              v-if="item.proposedTitle || item.proposedArtist || item.proposedAlbum || item.proposedYear !== undefined"
+              v-if="item.proposedTitle || item.proposedArtist || item.proposedAlbum || item.proposedYear !== undefined || item.proposedEditionLabel"
               class="gov-diff-strip"
             >
               <span v-if="item.proposedTitle" class="gov-diff-item">
@@ -815,6 +853,13 @@ onMounted(() => {
                 <span v-else class="gov-null-tag">空</span>
                 <span class="gov-arrow">→</span>
                 <ins>{{ item.proposedYear }}</ins>
+              </span>
+              <span v-if="item.proposedEditionLabel" class="gov-diff-item">
+                <em>版本</em>
+                <del v-if="item.editionLabel">{{ item.editionLabel }}</del>
+                <span v-else class="gov-null-tag">空</span>
+                <span class="gov-arrow">→</span>
+                <ins>{{ item.proposedEditionLabel }}</ins>
               </span>
             </div>
 
@@ -979,6 +1024,9 @@ onMounted(() => {
               </span>
               <span v-if="s.proposedYear !== undefined" class="gov-diff-item">
                 <em>年份</em> <del v-if="s.year !== undefined">{{ s.year }}</del><span v-else class="gov-null-tag">空</span> → <ins>{{ s.proposedYear }}</ins>
+              </span>
+              <span v-if="s.proposedEditionLabel" class="gov-diff-item">
+                <em>版本</em> <del v-if="s.editionLabel">{{ s.editionLabel }}</del><span v-else class="gov-null-tag">空</span> → <ins>{{ s.proposedEditionLabel }}</ins>
               </span>
               <span v-if="preview.kind === 'mark-whole-disc-masters'" class="gov-diff-item">
                 <em>角色</em> <del>日常单曲</del> → <ins>整轨母带（录音保留）</ins>

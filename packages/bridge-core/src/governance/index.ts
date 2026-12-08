@@ -7,8 +7,10 @@ export {
 export { parseAudioHeaderDuration, type ParsedAudioHeader } from './duration-scanner.js';
 export { hasRepairableMojibake, repairMojibake, type MojibakeRepairResult } from './mojibake.js';
 export {
+  extractAlbumAndEdition,
   inferEditionAndClassification,
   inferMissingTrackMetadata,
+  type ExtractedAlbumEdition,
   type InferredTrackMetadata,
 } from './path-metadata-parser.js';
 export {

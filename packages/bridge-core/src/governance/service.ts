@@ -36,7 +36,7 @@ import {
 } from './cue-splitter.js';
 import { parseAudioHeaderDuration } from './duration-scanner.js';
 import { repairMojibake } from './mojibake.js';
-import { inferMissingTrackMetadata } from './path-metadata-parser.js';
+import { extractAlbumAndEdition, inferMissingTrackMetadata } from './path-metadata-parser.js';
 import {
   LibraryGovernanceStore,
   normalizeArtistAliasKey,
@@ -123,6 +123,13 @@ interface GovernanceSnapshot {
     language?: string;
     region?: string;
     editionKind?: string;
+    editionLabel?: string;
+    confidence: number;
+    ruleSource: string;
+  }>;
+  pendingEditionPatches: Array<{
+    trackId: string;
+    editionLabel: string;
     confidence: number;
     ruleSource: string;
   }>;
@@ -412,12 +419,12 @@ export class LibraryGovernanceService {
         // local_cue_tracks 不存在时跳过
       }
 
-      // 捕获被原严格扫描器判失败的 .cue（UNBOUND_FILE / MALFORMED / UNSUPPORTED_DIRECTIVE）供宽容修复救活
+      // 捕获被原严格扫描器拒收的 .cue（outcome = 'rejected'，排除已成功解析为 'accepted' 的单曲 CUE）
       try {
         const failedRows = db.prepare(`
           SELECT library_root_id, relative, json_extract(data, '$.item.failureCode') AS failure_code
           FROM local_cue_sources
-          WHERE json_extract(data, '$.item.outcome') != 'succeeded'
+          WHERE json_extract(data, '$.item.outcome') = 'rejected'
           ORDER BY rowid ASC
         `).all() as Array<{ library_root_id: string; relative: string; failure_code: string | null }>;
         for (const fr of failedRows) {
@@ -468,7 +475,7 @@ export class LibraryGovernanceService {
         const rawArtist = rawArtists[0] ?? pick('artist') ?? pick('albumArtist');
         const rawTitle = pick('title');
         const rawAlbum = pick('album');
-        const yearStr = pick('year');
+        const yearStr = pick('year') ?? (typeof fields.year === 'number' && Number.isFinite(fields.year) ? String(Math.round(fields.year)) : undefined);
         const yearNum = yearStr ? Number.parseInt(yearStr.slice(0, 4), 10) : NaN;
         const rawYear = Number.isSafeInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100 ? yearNum : undefined;
         const durRaw = fields.durationMs ?? fields.duration_ms;
@@ -606,6 +613,7 @@ export class LibraryGovernanceService {
       mojibake: [],
       'artist-aliases': [],
       'missing-metadata': [],
+      'edition-badges': [],
       'missing-artwork': [],
       'low-res-artwork': [],
       'non-square-artwork': [],
@@ -616,6 +624,7 @@ export class LibraryGovernanceService {
     const pendingMojibakePatches: GovernanceSnapshot['pendingMojibakePatches'] = [];
     const pendingArtistPatches: GovernanceSnapshot['pendingArtistPatches'] = [];
     const pendingMissingMetaPatches: GovernanceSnapshot['pendingMissingMetaPatches'] = [];
+    const pendingEditionPatches: GovernanceSnapshot['pendingEditionPatches'] = [];
     const durationTargets: GovernanceSnapshot['durationTargets'] = [];
     const rescuedCuePathByTrackId = new Map<string, string>();
 
@@ -628,6 +637,7 @@ export class LibraryGovernanceService {
     let uncuedWholeDiscCount = 0;
     let mojibakeFixedCount = 0;
     let artistAliasAppliedCount = 0;
+    let editionTaggedCount = 0;
     let missingTitleCount = 0;
     let missingArtistCount = 0;
     let missingAlbumCount = 0;
@@ -783,9 +793,48 @@ export class LibraryGovernanceService {
         }
       }
 
-      // 乱码检测
+      // 乱码检测（含对历史 mojibake-repair 批次的自动复校：纠正旧版把日文假名落到 Big5 或英文间隔点误改的记录）
       if (ov?.ruleSource === 'mojibake-repair') {
-        mojibakeFixedCount += 1;
+        const reTitle = repairMojibake(t.rawTitle);
+        const reArtist = repairMojibake(t.rawArtist);
+        const reAlbum = repairMojibake(t.rawAlbum);
+        const expectedTitle = reTitle ? reTitle.repaired : t.rawTitle;
+        const expectedArtist = reArtist ? reArtist.repaired : t.rawArtist;
+        const expectedAlbum = reAlbum ? reAlbum.repaired : t.rawAlbum;
+        const titleNeedsFix = ov.title !== undefined && expectedTitle !== undefined && ov.title !== expectedTitle;
+        const artistNeedsFix = ov.artist !== undefined && expectedArtist !== undefined && ov.artist !== expectedArtist;
+        const albumNeedsFix = ov.album !== undefined && expectedAlbum !== undefined && ov.album !== expectedAlbum;
+
+        if (titleNeedsFix || artistNeedsFix || albumNeedsFix) {
+          pendingMojibakePatches.push({
+            trackId: t.trackId,
+            ...(titleNeedsFix ? { title: expectedTitle } : {}),
+            ...(artistNeedsFix ? { artist: expectedArtist } : {}),
+            ...(albumNeedsFix ? { album: expectedAlbum } : {}),
+            confidence: 0.99,
+            ruleSource: 'mojibake-repair',
+          });
+          buckets.mojibake.push({
+            id: `moji-recal:${t.trackId}`,
+            bucket: 'mojibake',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            ...(ov.title ? { title: ov.title } : {}),
+            ...(ov.artist ? { artist: ov.artist } : {}),
+            ...(ov.album ? { album: ov.album } : {}),
+            ...(titleNeedsFix ? { proposedTitle: expectedTitle } : {}),
+            ...(artistNeedsFix ? { proposedArtist: expectedArtist } : {}),
+            ...(albumNeedsFix ? { proposedAlbum: expectedAlbum } : {}),
+            confidence: 0.99,
+            reason: !reTitle && titleNeedsFix
+              ? '复校历史乱码误判：英文间隔点误改，恢复原始干净标题'
+              : '复校历史乱码：修正为准确的 GB18030 日文假名 / 中文还原',
+          });
+        } else {
+          mojibakeFixedCount += 1;
+        }
       } else {
         const repTitle = repairMojibake(curTitle);
         const repArtist = repairMojibake(curArtist);
@@ -855,13 +904,17 @@ export class LibraryGovernanceService {
         }
       }
 
-      // 缺失元数据检测 & 路径+同专辑共识推断（覆盖 WAV / FLAC / DFF / APE 全部格式）
+      // 缺失元数据检测 & 路径+同专辑共识推断（含对历史多碟盒装误把专辑目录当艺人的自动复校）
+      const staleBoxArtist = ov?.ruleSource === 'path-sibling-infer'
+        && typeof ov.artist === 'string'
+        && (/[[\]【】《》]|\d{4}|\b\d*cd\b|\bwav\b|\bflac\b|\bdsd\b|\bsacd\b|\bdts\b/iu.test(ov.artist) || ov.artist.length > 20);
+
       if (!curTitle) missingTitleCount += 1;
-      if (!curArtist) missingArtistCount += 1;
+      if (!curArtist || staleBoxArtist) missingArtistCount += 1;
       if (!curAlbum) missingAlbumCount += 1;
       if (curYear === undefined) missingYearCount += 1;
 
-      if (!curTitle || !curArtist || !curAlbum || curYear === undefined) {
+      if (!curTitle || !curArtist || !curAlbum || curYear === undefined || staleBoxArtist) {
         const consensusArtist = dirArtists.get(t.dirKey) ? mostCommonString(dirArtists.get(t.dirKey)!) : undefined;
         const consensusAlbum = dirAlbums.get(t.dirKey) ? mostCommonString(dirAlbums.get(t.dirKey)!) : undefined;
         const consensusYear = dirYears.get(t.dirKey) ? mostCommonNumber(dirYears.get(t.dirKey)!) : undefined;
@@ -870,7 +923,7 @@ export class LibraryGovernanceService {
           rootPath: t.rootPath,
           relativePath: t.relative,
           currentTitle: curTitle,
-          currentArtist: curArtist,
+          currentArtist: staleBoxArtist ? undefined : curArtist,
           currentAlbum: curAlbum,
           currentYear: curYear,
           siblingConsensus: {
@@ -880,27 +933,70 @@ export class LibraryGovernanceService {
           },
         });
         if (inferred) {
-          // 如果推断出的艺人命中了别名规则，直接同步规整为规范艺人名
           let finalProposedArtist = inferred.artist;
           if (finalProposedArtist) {
             const matchedRule = aliasByKey.get(normalizeArtistAliasKey(finalProposedArtist));
             if (matchedRule) finalProposedArtist = matchedRule.canonicalName;
           }
-          pendingMissingMetaPatches.push({
+          // 若是历史盒装误判复校但新推断艺人相同则跳过
+          if (!staleBoxArtist || (finalProposedArtist && finalProposedArtist !== ov?.artist)) {
+            pendingMissingMetaPatches.push({
+              trackId: t.trackId,
+              ...(inferred.title ? { title: inferred.title } : {}),
+              ...(finalProposedArtist ? { artist: finalProposedArtist } : {}),
+              ...(inferred.album ? { album: inferred.album } : {}),
+              ...(inferred.year !== undefined ? { year: inferred.year } : {}),
+              ...(inferred.language ? { language: inferred.language } : {}),
+              ...(inferred.region ? { region: inferred.region } : {}),
+              ...(inferred.editionKind ? { editionKind: inferred.editionKind } : {}),
+              ...(inferred.editionLabel ? { editionLabel: inferred.editionLabel } : {}),
+              confidence: inferred.confidence,
+              ruleSource: 'path-sibling-infer',
+            });
+            buckets['missing-metadata'].push({
+              id: `meta:${t.trackId}`,
+              bucket: 'missing-metadata',
+              trackId: t.trackId,
+              rootId: t.rootId,
+              relativePath: t.relative,
+              audioFormat: t.audioFormat,
+              ...(curTitle ? { title: curTitle } : {}),
+              ...(curArtist ? { artist: curArtist } : {}),
+              ...(curAlbum ? { album: curAlbum } : {}),
+              ...(curYear !== undefined ? { year: curYear } : {}),
+              ...(inferred.title ? { proposedTitle: inferred.title } : {}),
+              ...(finalProposedArtist ? { proposedArtist: finalProposedArtist } : {}),
+              ...(inferred.album ? { proposedAlbum: inferred.album } : {}),
+              ...(inferred.year !== undefined ? { proposedYear: inferred.year } : {}),
+              ...(inferred.language ? { proposedLanguage: inferred.language } : {}),
+              ...(inferred.region ? { proposedRegion: inferred.region } : {}),
+              ...(inferred.editionKind ? { proposedEdition: inferred.editionKind } : {}),
+              ...(inferred.editionLabel ? { proposedEditionLabel: inferred.editionLabel } : {}),
+              confidence: inferred.confidence,
+              reason: staleBoxArtist
+                ? `复校历史多碟套装误判：将盒装目录名修正为顶层艺人「${finalProposedArtist}」`
+                : inferred.reasons.join('、'),
+            });
+          }
+        }
+      }
+
+      // Roon 风格发烧版本徽章检测（保留用户精细标注的香港首版/黑胶/K2HD/24-96/DSD等版本属性）
+      if (ov?.editionLabel) {
+        editionTaggedCount += 1;
+      } else {
+        const dirText = getRelativeDir(t.relative).replace(/\//gu, ' ');
+        const extractedEd = extractAlbumAndEdition(`${dirText} ${curAlbum ?? ''}`, curArtist);
+        if (extractedEd.editionLabel) {
+          pendingEditionPatches.push({
             trackId: t.trackId,
-            ...(inferred.title ? { title: inferred.title } : {}),
-            ...(finalProposedArtist ? { artist: finalProposedArtist } : {}),
-            ...(inferred.album ? { album: inferred.album } : {}),
-            ...(inferred.year !== undefined ? { year: inferred.year } : {}),
-            ...(inferred.language ? { language: inferred.language } : {}),
-            ...(inferred.region ? { region: inferred.region } : {}),
-            ...(inferred.editionKind ? { editionKind: inferred.editionKind } : {}),
-            confidence: inferred.confidence,
-            ruleSource: 'path-sibling-infer',
+            editionLabel: extractedEd.editionLabel,
+            confidence: 0.97,
+            ruleSource: 'edition-badge-extract',
           });
-          buckets['missing-metadata'].push({
-            id: `meta:${t.trackId}`,
-            bucket: 'missing-metadata',
+          buckets['edition-badges'].push({
+            id: `ed:${t.trackId}`,
+            bucket: 'edition-badges',
             trackId: t.trackId,
             rootId: t.rootId,
             relativePath: t.relative,
@@ -908,16 +1004,9 @@ export class LibraryGovernanceService {
             ...(curTitle ? { title: curTitle } : {}),
             ...(curArtist ? { artist: curArtist } : {}),
             ...(curAlbum ? { album: curAlbum } : {}),
-            ...(curYear !== undefined ? { year: curYear } : {}),
-            ...(inferred.title ? { proposedTitle: inferred.title } : {}),
-            ...(finalProposedArtist ? { proposedArtist: finalProposedArtist } : {}),
-            ...(inferred.album ? { proposedAlbum: inferred.album } : {}),
-            ...(inferred.year !== undefined ? { proposedYear: inferred.year } : {}),
-            ...(inferred.language ? { proposedLanguage: inferred.language } : {}),
-            ...(inferred.region ? { proposedRegion: inferred.region } : {}),
-            ...(inferred.editionKind ? { proposedEdition: inferred.editionKind } : {}),
-            confidence: inferred.confidence,
-            reason: inferred.reasons.join('、'),
+            proposedEditionLabel: extractedEd.editionLabel,
+            confidence: 0.97,
+            reason: `从文件夹/专辑名识别独立发烧版本徽章「${extractedEd.editionLabel}」（不改动原专辑名，用于展示与推荐优选）`,
           });
         }
       }
@@ -1106,6 +1195,8 @@ export class LibraryGovernanceService {
       missingAlbumCount,
       missingYearCount,
       inferableMissingMetadataCount: buckets['missing-metadata'].length,
+      editionPendingCount: buckets['edition-badges'].length,
+      editionTaggedCount,
       governedOverlayCount: overlays.size,
       durationResolvedCount,
       durationMissingCount,
@@ -1128,6 +1219,7 @@ export class LibraryGovernanceService {
       pendingMojibakePatches,
       pendingArtistPatches,
       pendingMissingMetaPatches,
+      pendingEditionPatches,
       durationTargets,
       rootsById,
       tracksById: trackById,
@@ -1199,8 +1291,13 @@ export class LibraryGovernanceService {
         break;
       case 'infer-missing-metadata':
         items = snap.buckets['missing-metadata'];
-        title = '按路径与同专辑共识补全缺失标签（含 WAV / DFF / FLAC）';
-        description = '保持 WAV 等原始无损格式不动，仅在独立治理库中补全缺失的曲名、艺人、专辑与年份，用于精准展示与分类推荐。';
+        title = '按路径与同专辑共识补全缺失标签（含历史盒装艺人复校）';
+        description = '保持 WAV 等原始无损格式不动，仅在独立治理库中补全缺失的曲名、艺人、专辑、年份与发烧版本徽章。';
+        break;
+      case 'extract-editions':
+        items = snap.buckets['edition-badges'];
+        title = '提取 Roon 风格独立发烧版本徽章（保留多版本差异）';
+        description = '从你精心命名的文件夹与专辑名中提取独立版本徽章（如 香港限量黑胶版、K2HD、24K金碟、Hi-Res 24-96、DSD），绝不合并原专辑，并赋能推荐系统按 WAV/母带 优先挑选版本。';
         break;
     }
 
@@ -1244,10 +1341,16 @@ export class LibraryGovernanceService {
           : snap.pendingArtistPatches;
         break;
       case 'infer-missing-metadata':
-        title = '智能补全缺失曲目元数据';
+        title = '智能补全缺失曲目元数据（含套装艺人复校）';
         patches = filterSet
           ? snap.pendingMissingMetaPatches.filter(p => filterSet.has(p.trackId))
           : snap.pendingMissingMetaPatches;
+        break;
+      case 'extract-editions':
+        title = '提取独立发烧版本徽章（多版本区分）';
+        patches = filterSet
+          ? snap.pendingEditionPatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingEditionPatches;
         break;
     }
 

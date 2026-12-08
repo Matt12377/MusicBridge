@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { extractAlbumAndEdition } from '../governance/path-metadata-parser.js';
 import type {
   ArtworkOverrideRecord,
   DurationCacheRecord,
@@ -132,6 +133,17 @@ function applyGovernanceOverlay(
   const album = overlay?.album ?? track.album;
   const year = overlay?.year ?? track.year;
   const durationMs = track.durationMs ?? duration?.durationMs;
+  // 优先使用治理侧库提取的独立版本徽章；若尚未批量提取，实时只读从路径/专辑名提取版本徽章
+  let richEdition = overlay?.editionLabel;
+  if (!richEdition) {
+    const relDir = track.relativePath && track.relativePath.includes('/')
+      ? track.relativePath.slice(0, track.relativePath.lastIndexOf('/')).replace(/\//gu, ' ')
+      : '';
+    richEdition = extractAlbumAndEdition(`${relDir} ${album ?? ''}`, artists[0]).editionLabel;
+  }
+  const editionLabel = richEdition
+    ? (track.audioFormat ? `${richEdition} · ${track.audioFormat}` : richEdition)
+    : track.editionLabel;
   return {
     ...track,
     title,
@@ -139,6 +151,7 @@ function applyGovernanceOverlay(
     ...(album ? { album } : {}),
     ...(year !== undefined ? { year } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(editionLabel ? { editionLabel } : {}),
   };
 }
 

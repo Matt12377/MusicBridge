@@ -18,6 +18,7 @@ import type {
 } from '@music-bridge/contracts';
 import { MOUSA_HEART_SOURCE_KINDS } from '@music-bridge/contracts';
 import { computeRecordingIdentity, primaryArtistKey } from './recording-identity.js';
+import { audiophileEditionPriority } from './local-channel-recommender.js';
 
 export interface StoredRecordingRow {
   recordingId: string;
@@ -428,17 +429,45 @@ export class RecommendationsStore {
         album_id: string | null;
       }>;
 
-    const sources: MousaRecordingSourceRef[] = sourceRows.map(s => ({
-      sourceKind: s.source_kind as MousaHeartSourceKind,
-      sourceEntityId: s.source_entity_id,
-      playable: s.playable === 1,
-      ...(s.edition_label ? { editionLabel: s.edition_label } : {}),
-      ...(s.audio_format ? { audioFormat: s.audio_format } : {}),
-      ...(s.is_cue_segment === 1 ? { isCueSegment: true } : {}),
-      ...(s.artwork_url ? { artworkUrl: s.artwork_url } : {}),
-      ...(s.track_id ? { trackId: s.track_id } : {}),
-      ...(s.album_id ? { albumId: s.album_id } : {}),
-    }));
+    const sourceKindRank = (kind: string): number =>
+      kind === 'local' ? 0 : kind === 'roon' ? 1 : kind === 'mobile' ? 2 : 3;
+
+    const sources: MousaRecordingSourceRef[] = sourceRows
+      .map((s, idx) => ({
+        idx,
+        ref: {
+          sourceKind: s.source_kind as MousaHeartSourceKind,
+          sourceEntityId: s.source_entity_id,
+          playable: s.playable === 1,
+          ...(s.edition_label ? { editionLabel: s.edition_label } : {}),
+          ...(s.audio_format ? { audioFormat: s.audio_format } : {}),
+          ...(s.is_cue_segment === 1 ? { isCueSegment: true } : {}),
+          ...(s.artwork_url ? { artworkUrl: s.artwork_url } : {}),
+          ...(s.track_id ? { trackId: s.track_id } : {}),
+          ...(s.album_id ? { albumId: s.album_id } : {}),
+        } satisfies MousaRecordingSourceRef,
+      }))
+      .sort((a, b) => {
+        const kr = sourceKindRank(a.ref.sourceKind) - sourceKindRank(b.ref.sourceKind);
+        if (kr !== 0) return kr;
+        if (a.ref.sourceKind === 'local') {
+          if (a.ref.playable !== b.ref.playable) return a.ref.playable ? -1 : 1;
+          const pr =
+            audiophileEditionPriority({
+              audioFormat: b.ref.audioFormat,
+              editionLabel: b.ref.editionLabel,
+              album: row.album ?? undefined,
+            })
+            - audiophileEditionPriority({
+              audioFormat: a.ref.audioFormat,
+              editionLabel: a.ref.editionLabel,
+              album: row.album ?? undefined,
+            });
+          if (pr !== 0) return pr;
+        }
+        return a.idx - b.idx;
+      })
+      .map(entry => entry.ref);
 
     return {
       recordingId: row.recording_id,

@@ -6,6 +6,7 @@ export const LIBRARY_GOVERNANCE_BUCKETS = [
   'mojibake',
   'artist-aliases',
   'missing-metadata',
+  'edition-badges',
   'missing-artwork',
   'low-res-artwork',
   'non-square-artwork',
@@ -18,6 +19,7 @@ export const LIBRARY_GOVERNANCE_FIX_KINDS = [
   'repair-mojibake',
   'normalize-artists',
   'infer-missing-metadata',
+  'extract-editions',
 ] as const;
 export type LibraryGovernanceFixKind = (typeof LIBRARY_GOVERNANCE_FIX_KINDS)[number];
 
@@ -87,6 +89,8 @@ export interface LibraryGovernanceHealthReport {
   missingAlbumCount: number;
   missingYearCount: number;
   inferableMissingMetadataCount: number;
+  editionPendingCount: number;
+  editionTaggedCount: number;
   governedOverlayCount: number;
   durationResolvedCount: number;
   durationMissingCount: number;
@@ -119,6 +123,8 @@ export interface LibraryGovernanceIssueItem {
   proposedLanguage?: string;
   proposedRegion?: string;
   proposedEdition?: string;
+  editionLabel?: string;
+  proposedEditionLabel?: string;
   confidence?: number;
   reason: string;
   detail?: string;
