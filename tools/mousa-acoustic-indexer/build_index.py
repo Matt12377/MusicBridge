@@ -1439,7 +1439,7 @@ def main() -> None:
         if not sync_script.is_file():
             return
         try:
-            r = subprocess.run(["bash", str(sync_script), str(args.publish_dir), "m2max"], timeout=120, check=False)
+            r = subprocess.run(["bash", str(sync_script), str(args.publish_dir), "m2max"], timeout=300, check=False)
             if r.returncode == 0:
                 # Prune older versioned dirs locally & remotely (keep 2 newest)
                 dirs = sorted(
@@ -1501,6 +1501,7 @@ def main() -> None:
         t_run = time.perf_counter()
         ok_new = 0
         fail_new = 0
+        last_published_ok = 0
         batch_size = 32
         insert_sql = """
             INSERT OR REPLACE INTO indexed_tracks VALUES (
@@ -1576,7 +1577,8 @@ def main() -> None:
                         f"rate={rate:.0f} tracks/hr, elapsed={elapsed:.1f}s)",
                         flush=True,
                     )
-                if args.publish_every > 0 and ok_new > 0 and (ok_new % args.publish_every) < batch_size and (start + batch_size) < len(todo):
+                if args.publish_every > 0 and (ok_new - last_published_ok) >= args.publish_every and (start + batch_size) < len(todo):
+                    last_published_ok = ok_new
                     tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
                     manifest = publish_index_bundle(state_con, args.publish_dir, tag)
                     print(f"      [checkpoint publish] {tag} ({manifest['trackCount']} tracks)", flush=True)
