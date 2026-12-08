@@ -1,14 +1,21 @@
 <script setup lang="ts">
+import { computed, inject } from 'vue'
 import {
   MOUSA_LOCAL_CHANNELS,
   type MousaDaily35Issue,
+  type MousaHeartPlaylistPage,
   type MousaLocalChannelId,
+  type MousaLocalChannelPreview,
 } from '@music-bridge/contracts'
+import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import CoverMosaic from '../media/CoverMosaic.vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
 const props = defineProps<{
   daily35Issue: MousaDaily35Issue | null
+  heartsPage: MousaHeartPlaylistPage
   heartsTotal: number
+  channelPreviews: Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>>
   localAlbumCount?: number
   personalPlaylistCount?: number
 }>()
@@ -23,6 +30,43 @@ const emit = defineEmits<{
   'open-channel': [channelId: MousaLocalChannelId]
   'play-channel': [channelId: MousaLocalChannelId]
 }>()
+
+const mousaArtwork = inject(mousaArtworkKey, undefined)
+
+const daily35Srcs = computed<string[]>(() => {
+  const items = props.daily35Issue?.items ?? []
+  return mousaArtwork?.resolveRecordings(items.map(i => i.recording), 4)
+    ?? items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
+})
+
+const heartsSrcs = computed<string[]>(() => {
+  const items = props.heartsPage.items
+  return mousaArtwork?.resolveRecordings(items.map(i => i.recording), 4)
+    ?? items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
+})
+
+const libraryPreviewSrcs = computed<string[]>(() => {
+  if (!mousaArtwork) return []
+  const hashes: string[] = []
+  for (const ch of MOUSA_LOCAL_CHANNELS) {
+    const preview = props.channelPreviews[ch.id]
+    if (preview?.artworkHashes.length) {
+      hashes.push(...preview.artworkHashes)
+      if (hashes.length >= 8) break
+    }
+  }
+  return mousaArtwork.resolveHashes(hashes, 4)
+})
+
+function channelCoverSrcs(channelId: MousaLocalChannelId): string[] {
+  const preview = props.channelPreviews[channelId]
+  if (!preview?.artworkHashes.length || !mousaArtwork) return []
+  return mousaArtwork.resolveHashes(preview.artworkHashes, 4)
+}
+
+function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined {
+  return props.channelPreviews[channelId]?.totalMatched
+}
 </script>
 
 <template>
@@ -35,14 +79,17 @@ const emit = defineEmits<{
       </div>
     </header>
 
-    <!-- 区域 1：核心入口 + 私人精选（四卡全景） -->
+    <!-- 区域 1：核心入口 + 私人精选（四卡全景 + 真实封面拼贴） -->
     <section class="hub-section" aria-labelledby="local-hub-core-heading">
       <div class="hub-section-head">
         <h3 id="local-hub-core-heading">曲库与私人精选</h3>
       </div>
       <div class="hub-bento-grid">
         <button type="button" class="hub-entry-card is-library" data-hub-action="local-library" @click="emit('open-local-library')">
-          <span class="hub-entry-icon"><SidebarIcon name="folder" :size="20" /></span>
+          <span v-if="libraryPreviewSrcs.length" class="hub-entry-thumb">
+            <CoverMosaic :srcs="libraryPreviewSrcs" alt="本地曲库封面" />
+          </span>
+          <span v-else class="hub-entry-icon"><SidebarIcon name="folder" :size="20" /></span>
           <span class="hub-entry-copy">
             <strong>全部本地曲库</strong>
             <small>{{ props.localAlbumCount ? `已收录 ${props.localAlbumCount} 张本地专辑 · 扫描与元数据管理` : '浏览本机无损专辑、文件夹扫描与封面管理' }}</small>
@@ -66,9 +113,19 @@ const emit = defineEmits<{
               <SidebarIcon name="play" :size="15" />
             </button>
           </div>
-          <div class="hub-feature-body">
-            <strong>今日私藏</strong>
-            <p>{{ props.daily35Issue?.items.length ? `${props.daily35Issue.recommendationDate} · 已为你精选 ${props.daily35Issue.items.length} 首` : '红心驱动的专属口味推荐，每天准时更新' }}</p>
+          <div class="hub-feature-row">
+            <span class="hub-feature-thumb">
+              <CoverMosaic
+                :srcs="daily35Srcs"
+                alt="今日私藏封面"
+                fallback-gradient="linear-gradient(135deg, #2a2430 0%, #f59e0b 100%)"
+                fallback-icon="sparkles"
+              />
+            </span>
+            <div class="hub-feature-body">
+              <strong>今日私藏</strong>
+              <p>{{ props.daily35Issue?.items.length ? `${props.daily35Issue.recommendationDate} · 已为你精选 ${props.daily35Issue.items.length} 首` : '红心驱动的专属口味推荐，每天准时更新' }}</p>
+            </div>
           </div>
         </div>
 
@@ -79,15 +136,25 @@ const emit = defineEmits<{
               <SidebarIcon name="play" :size="15" />
             </button>
           </div>
-          <div class="hub-feature-body">
-            <strong>红心歌单</strong>
-            <p>{{ props.heartsTotal > 0 ? `已汇聚 ${props.heartsTotal} 首红心珍藏 · 双端实时同步` : '汇总你在本地、网易云与手机端的所有红心歌曲' }}</p>
+          <div class="hub-feature-row">
+            <span class="hub-feature-thumb">
+              <CoverMosaic
+                :srcs="heartsSrcs"
+                alt="红心歌单封面"
+                fallback-gradient="linear-gradient(135deg, #fa2d48 0%, #9b1c3c 100%)"
+                fallback-icon="heart"
+              />
+            </span>
+            <div class="hub-feature-body">
+              <strong>红心歌单</strong>
+              <p>{{ props.heartsTotal > 0 ? `已汇聚 ${props.heartsTotal} 首红心珍藏 · 双端实时同步` : '汇总你在本地、网易云与手机端的所有红心歌曲' }}</p>
+            </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 区域 2：7 大纯本地分类推荐频道封面墙 -->
+    <!-- 区域 2：7 大纯本地分类推荐频道封面墙（真实 2×2 本机无损封面拼贴） -->
     <section class="hub-section" aria-labelledby="local-hub-channels-heading">
       <div class="hub-section-head">
         <div>
@@ -108,7 +175,15 @@ const emit = defineEmits<{
           @keydown.enter.self="emit('open-channel', ch.id)"
         >
           <div class="hub-channel-cover" :style="{ background: `linear-gradient(135deg, #1b1d24 0%, ${ch.accent} 100%)` }">
-            <span class="hub-channel-cover-badge">{{ ch.badge }}</span>
+            <CoverMosaic
+              v-if="channelCoverSrcs(ch.id).length"
+              class="hub-channel-cover-mosaic"
+              :srcs="channelCoverSrcs(ch.id)"
+              :alt="`${ch.title} 封面`"
+              :fallback-gradient="`linear-gradient(135deg, #1b1d24 0%, ${ch.accent} 100%)`"
+            />
+            <span class="hub-channel-cover-scrim" :class="{ 'has-art': channelCoverSrcs(ch.id).length > 0 }" aria-hidden="true"></span>
+            <span class="hub-channel-cover-badge" :style="{ '--ch-accent': ch.accent }">{{ ch.badge }}</span>
             <strong class="hub-channel-cover-title">{{ ch.shortTitle }}</strong>
             <button
               type="button"
@@ -122,7 +197,10 @@ const emit = defineEmits<{
           </div>
           <div class="hub-channel-meta">
             <strong>{{ ch.title }}</strong>
-            <small>{{ ch.subtitle }}</small>
+            <small>
+              <template v-if="channelMatchedCount(ch.id)">本机匹配 {{ channelMatchedCount(ch.id) }} 首 · 纯本地无损</template>
+              <template v-else>{{ ch.subtitle }}</template>
+            </small>
           </div>
         </div>
       </div>

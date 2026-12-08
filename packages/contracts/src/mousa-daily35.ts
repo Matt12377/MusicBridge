@@ -167,6 +167,20 @@ export interface MousaLocalChannelPlaylist {
   items: readonly MousaLocalChannelTrackItem[];
 }
 
+export interface MousaLocalChannelPreview {
+  channelId: MousaLocalChannelId;
+  totalMatched: number;
+  artworkHashes: readonly string[];
+}
+
+export interface MousaLocalChannelPreviewsResult {
+  channels: readonly MousaLocalChannelPreview[];
+}
+
+export interface MousaLocalArtworkBatchResult {
+  items: Readonly<Record<string, string>>;
+}
+
 export interface MousaRecordingSourceRef {
   sourceKind: MousaHeartSourceKind;
   sourceEntityId: string;
@@ -190,6 +204,7 @@ export interface MousaRecordingSummary {
   versionMarkers: readonly string[];
   language: MousaRecordingLanguage;
   artworkUrl?: string;
+  localArtworkHash?: string;
   sources: readonly MousaRecordingSourceRef[];
 }
 
@@ -327,6 +342,8 @@ export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.submitFeedback',
   'mousaDaily35.getProfileSummary',
   'mousaDaily35.getLocalChannel',
+  'mousaDaily35.getLocalChannelPreviews',
+  'mousaDaily35.getLocalArtworkBatch',
 ] as const;
 export type MousaDaily35Command = (typeof MOUSA_DAILY35_COMMANDS)[number];
 
@@ -355,6 +372,13 @@ export interface MousaDaily35CommandPayloads {
     targetCount?: number;
     timeZone?: string;
   };
+  'mousaDaily35.getLocalChannelPreviews': {
+    timeZone?: string;
+  };
+  'mousaDaily35.getLocalArtworkBatch': {
+    hashes?: readonly string[];
+    trackIds?: readonly string[];
+  };
 }
 
 export interface MousaDaily35CommandResults {
@@ -365,6 +389,8 @@ export interface MousaDaily35CommandResults {
   'mousaDaily35.submitFeedback': MousaFeedbackResult;
   'mousaDaily35.getProfileSummary': MousaTasteProfileSummary;
   'mousaDaily35.getLocalChannel': MousaLocalChannelPlaylist;
+  'mousaDaily35.getLocalChannelPreviews': MousaLocalChannelPreviewsResult;
+  'mousaDaily35.getLocalArtworkBatch': MousaLocalArtworkBatchResult;
 }
 
 export function isMousaLocalChannelId(value: unknown): value is MousaLocalChannelId {
@@ -424,6 +450,10 @@ function isRecordingSourceRef(value: unknown): value is MousaRecordingSourceRef 
     && isOptionalString(value.albumId, 256);
 }
 
+function isHex64(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
+}
+
 function isRecordingSummary(value: unknown): value is MousaRecordingSummary {
   if (!isPlainRecord(value)) return false;
   return isNonEmptyString(value.recordingId, 160)
@@ -439,6 +469,7 @@ function isRecordingSummary(value: unknown): value is MousaRecordingSummary {
     && typeof value.language === 'string'
     && (MOUSA_RECORDING_LANGUAGES as readonly string[]).includes(value.language)
     && isOptionalString(value.artworkUrl, 2048)
+    && (value.localArtworkHash === undefined || isHex64(value.localArtworkHash))
     && Array.isArray(value.sources)
     && value.sources.every(isRecordingSourceRef);
 }
@@ -549,6 +580,11 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
         && (payload.refresh === undefined || typeof payload.refresh === 'boolean')
         && (payload.targetCount === undefined || (typeof payload.targetCount === 'number' && Number.isSafeInteger(payload.targetCount) && payload.targetCount >= 1 && payload.targetCount <= 60))
         && isOptionalString(payload.timeZone, 128);
+    case 'mousaDaily35.getLocalChannelPreviews':
+      return isOptionalString(payload.timeZone, 128);
+    case 'mousaDaily35.getLocalArtworkBatch':
+      return (payload.hashes === undefined || (Array.isArray(payload.hashes) && payload.hashes.length <= 48 && payload.hashes.every(isHex64)))
+        && (payload.trackIds === undefined || (Array.isArray(payload.trackIds) && payload.trackIds.length <= 48 && payload.trackIds.every(id => isNonEmptyString(id, 256))));
   }
 }
 
@@ -607,6 +643,21 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
           && Array.isArray(item.matchedSignals)
           && typeof item.aggregatedLiked === 'boolean'
           && Array.isArray(item.activeHeartSources) && item.activeHeartSources.every(isMousaHeartSourceKind),
+        );
+    case 'mousaDaily35.getLocalChannelPreviews':
+      return Array.isArray(value.channels)
+        && value.channels.length <= MOUSA_LOCAL_CHANNELS.length
+        && value.channels.every(ch =>
+          isPlainRecord(ch)
+          && isMousaLocalChannelId(ch.channelId)
+          && typeof ch.totalMatched === 'number' && Number.isSafeInteger(ch.totalMatched) && ch.totalMatched >= 0
+          && Array.isArray(ch.artworkHashes) && ch.artworkHashes.length <= 8 && ch.artworkHashes.every(isHex64),
+        );
+    case 'mousaDaily35.getLocalArtworkBatch':
+      return isPlainRecord(value.items)
+        && Object.entries(value.items).every(([k, v]) =>
+          k.length > 0 && k.length <= 300
+          && typeof v === 'string' && v.startsWith('data:image/') && v.length <= 450_000,
         );
   }
 }

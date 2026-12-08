@@ -8,6 +8,8 @@ import type {
   MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
+import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
 const props = defineProps<{
@@ -31,10 +33,19 @@ const emit = defineEmits<{
 }>()
 
 const appearance = inject(appearanceKey, undefined)
+const mousaArtwork = inject(mousaArtworkKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 const expandedSlot = ref<number | null>(null)
 
-const heroArtwork = computed(() => props.issue?.items[0]?.recording.artworkUrl)
+const heroMosaicSrcs = computed<string[]>(() => {
+  const items = props.issue?.items ?? []
+  if (mousaArtwork) return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
+  return items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
+})
+
+function itemArtworkSrc(item: MousaDaily35Item): string | undefined {
+  return mousaArtwork?.resolveRecording(item.recording) ?? item.recording.artworkUrl
+}
 
 function tierLabel(tier: MousaDaily35SlotTier): string {
   if (tier === 'core') return '强匹配'
@@ -69,7 +80,13 @@ function toggleReason(slotIndex: number): void {
 
     <div class="playlist-detail-hero">
       <div class="playlist-detail-art mousa-daily35-hero-art">
-        <SafeArtwork v-if="heroArtwork" :src="heroArtwork" alt="Mousa 今日私藏封面" />
+        <CoverMosaic
+          v-if="heroMosaicSrcs.length"
+          :srcs="heroMosaicSrcs"
+          alt="Mousa 今日私藏封面"
+          fallback-gradient="linear-gradient(135deg, #222228 0%, #fa2d48 100%)"
+          fallback-text="35"
+        />
         <div v-else class="mousa-daily35-hero-glyph" aria-hidden="true"><span>35</span></div>
       </div>
       <div class="playlist-detail-copy">
@@ -159,7 +176,7 @@ function toggleReason(slotIndex: number): void {
         >
           <span class="mousa-slot-num" role="cell">{{ item.slotIndex + 1 }}</span>
           <div class="mousa-track-song" role="cell">
-            <SafeArtwork class="mousa-track-art" :src="item.recording.artworkUrl" :alt="`${item.recording.title} 封面`" />
+            <SafeArtwork class="mousa-track-art" :src="itemArtworkSrc(item)" :alt="`${item.recording.title} 封面`" />
             <div class="mousa-track-meta">
               <div class="mousa-title-line">
                 <strong>{{ item.recording.title }}</strong>

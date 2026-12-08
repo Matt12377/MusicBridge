@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import type { DailyRecommendationTrack, PlaylistSummary } from '@music-bridge/contracts'
+import { computed } from 'vue'
+import type { DailyRecommendationTrack, PlaylistSummary, TrackSummary } from '@music-bridge/contracts'
+import CoverMosaic from '../media/CoverMosaic.vue'
 import NeteasePlaylistGrid from '../NeteasePlaylistGrid.vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
@@ -9,6 +11,7 @@ const props = defineProps<{
   playlistState: 'loading' | 'ready' | 'error'
   dailyDayKey: string
   dailyTracks: readonly DailyRecommendationTrack[]
+  likedTracks: readonly TrackSummary[]
   likedTotal: number
 }>()
 
@@ -20,6 +23,14 @@ const emit = defineEmits<{
   'retry-playlists': []
   'open-settings': []
 }>()
+
+const dailyMosaicSrcs = computed<string[]>(() =>
+  props.dailyTracks.map(t => t.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 8),
+)
+
+const likedMosaicSrcs = computed<string[]>(() =>
+  props.likedTracks.map(t => t.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 8),
+)
 </script>
 
 <template>
@@ -41,7 +52,7 @@ const emit = defineEmits<{
       <button type="button" class="primary-button" @click="emit('open-settings')">前往登录</button>
     </div>
 
-    <!-- 顶部精选双卡：网易云每日推荐 + 我喜欢的音乐 -->
+    <!-- 顶部精选双卡：网易云每日推荐 + 我喜欢的音乐（真实 2×2 封面拼贴） -->
     <section class="hub-section" aria-labelledby="netease-hub-featured-heading">
       <div class="hub-section-head">
         <h3 id="netease-hub-featured-heading">精选直达</h3>
@@ -61,9 +72,19 @@ const emit = defineEmits<{
               <SidebarIcon name="play" :size="15" />
             </button>
           </div>
-          <div class="hub-feature-body">
-            <strong>网易云每日推荐</strong>
-            <p>{{ props.dailyTracks.length ? `今日已更新 ${props.dailyTracks.length} 首在线推荐` : '来自网易云官方每日歌单推荐' }}</p>
+          <div class="hub-feature-row">
+            <span class="hub-feature-thumb">
+              <CoverMosaic
+                :srcs="dailyMosaicSrcs"
+                alt="网易云每日推荐封面"
+                fallback-gradient="linear-gradient(135deg, #2a1d24 0%, #ef4444 100%)"
+                fallback-icon="sparkles"
+              />
+            </span>
+            <div class="hub-feature-body">
+              <strong>网易云每日推荐</strong>
+              <p>{{ props.dailyTracks.length ? `今日已更新 ${props.dailyTracks.length} 首在线推荐` : '来自网易云官方每日歌单推荐' }}</p>
+            </div>
           </div>
         </div>
 
@@ -72,9 +93,19 @@ const emit = defineEmits<{
             <span class="hub-feature-badge"><SidebarIcon name="heart" :size="14" /> 网易云收藏</span>
             <span class="hub-entry-arrow" aria-hidden="true">→</span>
           </div>
-          <div class="hub-feature-body">
-            <strong>我喜欢的音乐</strong>
-            <p>{{ props.likedTotal > 0 ? `共 ${props.likedTotal} 首网易云红心曲目` : '浏览你在网易云收藏的全部红心歌曲' }}</p>
+          <div class="hub-feature-row">
+            <span class="hub-feature-thumb">
+              <CoverMosaic
+                :srcs="likedMosaicSrcs"
+                alt="我喜欢的音乐封面"
+                fallback-gradient="linear-gradient(135deg, #4c1d95 0%, #ec4899 100%)"
+                fallback-icon="heart"
+              />
+            </span>
+            <div class="hub-feature-body">
+              <strong>我喜欢的音乐</strong>
+              <p>{{ props.likedTotal > 0 ? `共 ${props.likedTotal} 首网易云红心曲目` : '浏览你在网易云收藏的全部红心歌曲' }}</p>
+            </div>
           </div>
         </div>
       </div>

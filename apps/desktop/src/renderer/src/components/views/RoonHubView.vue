@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { FavoritePage, RoonLibraryItem, RoonLibraryPage } from '@music-bridge/contracts'
+import { computed } from 'vue'
+import type { FavoritePage, FavoriteRecord, RoonLibraryItem, RoonLibraryPage } from '@music-bridge/contracts'
 import RoonArtwork from '../RoonArtwork.vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
@@ -17,6 +18,25 @@ const emit = defineEmits<{
   'open-favorites': []
   'select-album': [album: RoonLibraryItem]
 }>()
+
+const firstAlbumArtworkRef = computed(() =>
+  props.albumsPage.items.find(a => Boolean(a.artworkReference))?.artworkReference,
+)
+
+const albumArtByTitle = computed(() => {
+  const map = new Map<string, string>()
+  for (const album of props.albumsPage.items) {
+    if (album.artworkReference && album.title) {
+      map.set(album.title.trim().toLowerCase(), album.artworkReference)
+    }
+  }
+  return map
+})
+
+function favoriteArtworkRef(fav: FavoriteRecord): string | undefined {
+  const albumTitle = (fav.album || fav.title || '').trim().toLowerCase()
+  return albumTitle ? albumArtByTitle.value.get(albumTitle) : undefined
+}
 
 const roonEntries = [
   { id: 'albums', title: '专辑', subtitle: '按专辑封面浏览完整 Roon 曲库', icon: 'vinyl' as const },
@@ -57,7 +77,10 @@ function onEntryClick(id: (typeof roonEntries)[number]['id']): void {
           :data-roon-hub-entry="entry.id"
           @click="onEntryClick(entry.id)"
         >
-          <span class="hub-entry-icon"><SidebarIcon :name="entry.icon" :size="19" /></span>
+          <span v-if="entry.id === 'albums' && firstAlbumArtworkRef" class="hub-entry-thumb">
+            <RoonArtwork class="hub-entry-roon-art" :reference="firstAlbumArtworkRef" alt="Roon 专辑封面" />
+          </span>
+          <span v-else class="hub-entry-icon"><SidebarIcon :name="entry.icon" :size="19" /></span>
           <span class="hub-entry-copy">
             <strong>{{ entry.title }}</strong>
             <small>
@@ -130,7 +153,10 @@ function onEntryClick(id: (typeof roonEntries)[number]['id']): void {
           class="hub-fav-chip"
           @click="emit('open-favorites')"
         >
-          <SidebarIcon name="bookmark" :size="13" />
+          <span v-if="favoriteArtworkRef(fav)" class="hub-fav-thumb">
+            <RoonArtwork class="hub-fav-roon-art" :reference="favoriteArtworkRef(fav)" :alt="fav.title" />
+          </span>
+          <SidebarIcon v-else name="bookmark" :size="13" />
           <span>{{ fav.title }}</span>
           <small v-if="fav.subtitle">{{ fav.subtitle }}</small>
         </button>

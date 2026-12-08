@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref } from 'vue'
 const isRoonAlbumReference = (v: unknown): v is string => typeof v === 'string' && /^musicbridge-v2-entity-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(v)
 import type {
   MobileFavoriteAlbumRecord,
@@ -7,11 +7,20 @@ import type {
   MobileTrack,
   MobileTrackSelection,
 } from '@music-bridge/contracts'
+import { mousaArtworkKey } from '../mousa-artwork-context.js'
+import SafeArtwork from './SafeArtwork.vue'
 
 const emit = defineEmits<{
   'open-recording': []
   toast: [message: string]
 }>()
+
+const mousaArtwork = inject(mousaArtworkKey, undefined)
+
+function personalTrackArtwork(track: MobileTrack): string | undefined {
+  if (!mousaArtwork || track.source !== 'local') return undefined
+  return mousaArtwork.resolveTrackId(track.sourceItemId || track.id)
+}
 
 const activeTab = ref<'playlists' | 'favorites'>('playlists')
 const loading = ref(false)
@@ -539,6 +548,7 @@ onMounted(() => {
             <ol v-else class="track-order-list">
               <li v-for="(track, index) in playlistTracks" :key="`${track.source}:${track.id}:${track.versionId}`" class="track-order-row">
                 <span class="row-num">{{ index + 1 }}</span>
+                <SafeArtwork class="personal-track-thumb" :src="personalTrackArtwork(track)" :alt="`${track.title} 封面`" />
                 <div class="row-main">
                   <strong>{{ track.title }}</strong>
                   <small>{{ track.artists.join(' / ') || '未知艺人' }} · {{ track.editionLabel }}</small>
@@ -606,7 +616,9 @@ onMounted(() => {
 .detail-title-group p { margin: 0; }
 .confirm-banner { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--mb-danger, #e55); background: color-mix(in srgb, #e55 10%, transparent); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .track-order-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
-.track-order-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto auto; align-items: center; gap: 12px; padding: 10px 8px; border-bottom: 1px solid var(--mb-glass-border); }
+.track-order-row { display: grid; grid-template-columns: 28px 36px minmax(0, 1fr) auto auto auto; align-items: center; gap: 12px; padding: 10px 8px; border-bottom: 1px solid var(--mb-glass-border); }
+.personal-track-thumb { width: 36px; height: 36px; border-radius: 6px; overflow: hidden; flex: 0 0 36px; }
+.personal-track-thumb :deep(img) { width: 100%; height: 100%; object-fit: cover; display: block; }
 .row-num, .row-dur { color: var(--mb-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .row-main { display: grid; gap: 2px; min-width: 0; }
 .row-main strong, .row-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

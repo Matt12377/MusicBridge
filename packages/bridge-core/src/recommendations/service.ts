@@ -7,11 +7,15 @@ import type {
   MousaHeartSourceKind,
   MousaHeartToggleRequest,
   MousaHeartToggleResult,
+  MousaLocalArtworkBatchResult,
   MousaLocalChannelId,
   MousaLocalChannelPlaylist,
+  MousaLocalChannelPreview,
+  MousaLocalChannelPreviewsResult,
+  MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts';
-import { MOUSA_DAILY35_TARGET_COUNT } from '@music-bridge/contracts';
+import { MOUSA_DAILY35_TARGET_COUNT, MOUSA_LOCAL_CHANNEL_IDS } from '@music-bridge/contracts';
 import type { LocalFavoriteRepository } from '../favorites/repository.js';
 import type { NeteasePort } from '../netease/types.js';
 import type { LocalCatalogRecallPort } from './local-catalog-reader.js';
@@ -278,13 +282,41 @@ export class MousaDaily35Service {
     if (options.autoSync !== false) {
       await this.syncExternalHearts({ accountDomain });
     }
-    return this.store.listAggregatedHearts({
+    const page = this.store.listAggregatedHearts({
       accountDomain,
       offset: options.offset ?? 0,
       limit: Math.min(200, Math.max(1, options.limit ?? 50)),
       source: options.source ?? 'all',
       query: options.query,
     });
+    return {
+      ...page,
+      items: page.items.map(entry => ({
+        ...entry,
+        recording: this.enrichRecordingArtwork(entry.recording),
+      })),
+    };
+  }
+
+  private enrichRecordingArtwork(recording: MousaRecordingSummary): MousaRecordingSummary {
+    if (recording.artworkUrl || recording.localArtworkHash) return recording;
+    const resolver = this.localCatalog?.resolveTrackArtworkHash;
+    if (!resolver) return recording;
+    const localSrc = recording.sources.find(s => s.sourceKind === 'local');
+    if (!localSrc) return recording;
+    const hash = resolver(localSrc.sourceEntityId);
+    return hash ? { ...recording, localArtworkHash: hash } : recording;
+  }
+
+  private enrichIssueArtwork(issue: MousaDaily35Issue): MousaDaily35Issue {
+    if (!issue.items.length || !this.localCatalog?.resolveTrackArtworkHash) return issue;
+    return {
+      ...issue,
+      items: issue.items.map(item => ({
+        ...item,
+        recording: this.enrichRecordingArtwork(item.recording),
+      })),
+    };
   }
 
   async toggleHeart(
@@ -395,7 +427,7 @@ export class MousaDaily35Service {
     // 若当日已出榜，直接返回同一期、同修订号、同顺序（普通新增红心进下一期）
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
     if (existing) {
-      return existing;
+      return this.enrichIssueArtwork(existing);
     }
 
     const flightKey = `${accountDomain}::${recommendationDate}`;
@@ -497,7 +529,7 @@ export class MousaDaily35Service {
 
     this.inFlightIssues.set(flightKey, job);
     try {
-      return await job;
+      return this.enrichIssueArtwork(await job);
     } finally {
       if (this.inFlightIssues.get(flightKey) === job) {
         this.inFlightIssues.delete(flightKey);
@@ -622,5 +654,46 @@ export class MousaDaily35Service {
 
     this.localChannelCache.set(cacheKey, { playlist, seedSalt });
     return playlist;
+  }
+
+  getLocalChannelPreviews(options: {
+    timeZone?: string | undefined;
+    accountDomain?: string | undefined;
+  } = {}): MousaLocalChannelPreviewsResult {
+    const channels: MousaLocalChannelPreview[] = [];
+    for (const channelId of MOUSA_LOCAL_CHANNEL_IDS) {
+      const playlist = this.getLocalChannelPlaylist({
+        channelId,
+        timeZone: options.timeZone,
+        accountDomain: options.accountDomain,
+      });
+      const distinctHashes: string[] = [];
+      const seen = new Set<string>();
+      for (const item of playlist.items) {
+        const hash = item.recording.localArtworkHash;
+        if (hash && !seen.has(hash)) {
+          seen.add(hash);
+          distinctHashes.push(hash);
+          if (distinctHashes.length >= 4) break;
+        }
+      }
+      channels.push({
+        channelId,
+        totalMatched: playlist.totalMatched,
+        artworkHashes: distinctHashes,
+      });
+    }
+    return { channels };
+  }
+
+  getLocalArtworkBatch(options: {
+    hashes?: readonly string[] | undefined;
+    trackIds?: readonly string[] | undefined;
+  }): MousaLocalArtworkBatchResult {
+    const items = this.localCatalog?.getArtworkBatch?.({
+      hashes: options.hashes,
+      trackIds: options.trackIds,
+    }) ?? {};
+    return { items };
   }
 }

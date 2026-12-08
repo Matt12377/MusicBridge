@@ -16,6 +16,7 @@ export interface LocalCatalogCandidateTrack {
   editionLabel?: string;
   rootPath?: string;
   relativePath?: string;
+  artworkContentHash?: string;
 }
 
 export interface LocalCatalogRecallPort {
@@ -23,6 +24,11 @@ export interface LocalCatalogRecallPort {
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
   sampleDeepCuts(limit: number, seedHash: number): LocalCatalogCandidateTrack[];
   listAllPlayableTracks?(): readonly LocalCatalogCandidateTrack[];
+  resolveTrackArtworkHash?(trackId: string): string | undefined;
+  getArtworkBatch?(request: {
+    hashes?: readonly string[] | undefined;
+    trackIds?: readonly string[] | undefined;
+  }): Record<string, string>;
 }
 
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -130,10 +136,173 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
     trackCount: number;
     fetchedAt: number;
     items: readonly LocalCatalogCandidateTrack[];
+    trackArtworkById: ReadonlyMap<string, string>;
   } | null = null;
   const PLAYABLE_CACHE_TTL_MS = 5 * 60 * 1000;
 
+  const artworkResourcesPath = collectionDbPath ? `${collectionDbPath}.album-artwork-resources.sqlite` : '';
+  let cachedArtworkBindings: {
+    fetchedAt: number;
+    trackToHash: Map<string, string>;
+    dirToHash: Map<string, string>;
+  } | null = null;
+
+  function withReadOnlyArtworkDb<T>(fallback: T, fn: (db: DatabaseSync) => T): T {
+    if (!artworkResourcesPath || !existsSync(artworkResourcesPath)) return fallback;
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(artworkResourcesPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 1000;');
+      return fn(db);
+    } catch {
+      return fallback;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  function loadArtworkBindings(): { trackToHash: Map<string, string>; dirToHash: Map<string, string> } {
+    const now = Date.now();
+    if (cachedArtworkBindings && now - cachedArtworkBindings.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
+      return cachedArtworkBindings;
+    }
+    const trackToHash = new Map<string, string>();
+    const dirToHash = new Map<string, string>();
+    withReadOnlyArtworkDb(undefined, db => {
+      const rows = db.prepare(
+        'SELECT root_id, representative_track_id, content_hash, evidence FROM local_album_artwork_bindings WHERE content_hash IS NOT NULL',
+      ).all() as Array<{
+        root_id: string;
+        representative_track_id: string | null;
+        content_hash: string;
+        evidence: string;
+      }>;
+      for (const row of rows) {
+        if (typeof row.content_hash !== 'string' || row.content_hash.length !== 64) continue;
+        if (row.representative_track_id) {
+          trackToHash.set(row.representative_track_id, row.content_hash);
+        }
+        const ev = safeJson<{
+          independent?: Array<{ relative?: string }>;
+          embedded?: { relative?: string } | null;
+        }>(row.evidence, {});
+        const rels: string[] = [];
+        if (Array.isArray(ev.independent)) {
+          for (const item of ev.independent) {
+            if (typeof item?.relative === 'string' && item.relative.length > 0) rels.push(item.relative);
+          }
+        }
+        if (typeof ev.embedded?.relative === 'string' && ev.embedded.relative.length > 0) {
+          rels.push(ev.embedded.relative);
+        }
+        for (const rel of rels) {
+          const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+          dirToHash.set(`${row.root_id}\0${dir}`, row.content_hash);
+        }
+      }
+    });
+    cachedArtworkBindings = { fetchedAt: now, trackToHash, dirToHash };
+    return cachedArtworkBindings;
+  }
+
+  function matchArtworkHash(
+    bindings: { trackToHash: Map<string, string>; dirToHash: Map<string, string> },
+    trackId: string,
+    rootId: string | null | undefined,
+    relative: string | null | undefined,
+  ): string | undefined {
+    const direct = bindings.trackToHash.get(trackId);
+    if (direct) return direct;
+    if (!rootId || !relative) return undefined;
+    const dir = relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : '';
+    const byDir = bindings.dirToHash.get(`${rootId}\0${dir}`);
+    if (byDir) return byDir;
+    const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+    if (parentDir) {
+      return bindings.dirToHash.get(`${rootId}\0${parentDir}`);
+    }
+    return undefined;
+  }
+
+  function resolveSingleTrackArtworkHash(trackId: string): string | undefined {
+    if (!trackId) return undefined;
+    if (cachedPlayable) {
+      const fromCached = cachedPlayable.trackArtworkById.get(trackId);
+      if (fromCached) return fromCached;
+    }
+    const bindings = loadArtworkBindings();
+    const direct = bindings.trackToHash.get(trackId);
+    if (direct) return direct;
+    if (bindings.dirToHash.size === 0) return undefined;
+    return withReadOnlyDb(undefined, db => {
+      const row = db.prepare(`
+        SELECT a.root_id AS catalog_root_id, a.relative
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        WHERE t.id = ?
+      `).get(trackId) as { catalog_root_id?: string | null; relative?: string | null } | undefined;
+      if (!row) return undefined;
+      return matchArtworkHash(bindings, trackId, row.catalog_root_id, row.relative);
+    });
+  }
+
   return {
+    resolveTrackArtworkHash(trackId) {
+      return resolveSingleTrackArtworkHash(trackId);
+    },
+
+    getArtworkBatch(request) {
+      const result: Record<string, string> = {};
+      const requestedHashes = new Set<string>();
+      for (const h of request.hashes ?? []) {
+        if (/^[0-9a-f]{64}$/u.test(h)) requestedHashes.add(h);
+      }
+      const trackToResolvedHash = new Map<string, string>();
+      for (const tid of request.trackIds ?? []) {
+        const hash = resolveSingleTrackArtworkHash(tid);
+        if (hash) {
+          trackToResolvedHash.set(tid, hash);
+          requestedHashes.add(hash);
+        }
+      }
+      const uniqueHashes = [...requestedHashes].slice(0, 64);
+      if (!uniqueHashes.length) return result;
+
+      const dataUrlByHash = new Map<string, string>();
+      withReadOnlyArtworkDb(undefined, db => {
+        const stmt = db.prepare('SELECT metadata, jpeg FROM local_album_artwork_resources WHERE content_hash = ?');
+        for (const hash of uniqueHashes) {
+          const row = stmt.get(hash) as { metadata: string; jpeg: Uint8Array } | undefined;
+          if (!row?.jpeg || !(row.jpeg instanceof Uint8Array) || row.jpeg.byteLength === 0) continue;
+          const meta = safeJson<{
+            display?: { bytes?: number; mime?: string };
+            grid?: { bytes?: number; mime?: string } | null;
+          }>(row.metadata, {});
+          const displayBytes = typeof meta.display?.bytes === 'number' && meta.display.bytes > 0 ? meta.display.bytes : 0;
+          const hasGrid = Boolean(meta.grid && displayBytes > 0 && displayBytes < row.jpeg.byteLength);
+          const slice = hasGrid ? row.jpeg.subarray(displayBytes) : row.jpeg;
+          if (slice.byteLength === 0 || slice.byteLength > 320_000) continue;
+          const mime = (hasGrid ? meta.grid?.mime : meta.display?.mime) || 'image/jpeg';
+          const dataUrl = `data:${mime};base64,${Buffer.from(slice).toString('base64')}`;
+          dataUrlByHash.set(hash, dataUrl);
+        }
+      });
+
+      for (const h of request.hashes ?? []) {
+        const url = dataUrlByHash.get(h);
+        if (url) result[h] = url;
+      }
+      for (const [tid, hash] of trackToResolvedHash.entries()) {
+        const url = dataUrlByHash.get(hash);
+        if (url) result[`track:${tid}`] = url;
+      }
+      return result;
+    },
+
     listAllPlayableTracks() {
       return withReadOnlyDb([], db => {
         const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
@@ -143,9 +312,11 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
           return cachedPlayable.items;
         }
         if (total === 0) {
-          cachedPlayable = { trackCount: 0, fetchedAt: now, items: [] };
+          cachedPlayable = { trackCount: 0, fetchedAt: now, items: [], trackArtworkById: new Map() };
           return [];
         }
+
+        const bindings = loadArtworkBindings();
 
         // 读取根目录路径映射（source_roots + local_catalog_roots），若表不存在则优雅降级
         const rootPathByCatalogRootId = new Map<string, string>();
@@ -183,15 +354,21 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
         }>;
 
         const items: LocalCatalogCandidateTrack[] = [];
+        const trackArtworkById = new Map<string, string>();
         for (const row of rows) {
           const parsed = parseTrackRow({
             ...row,
             root_path: row.catalog_root_id ? (rootPathByCatalogRootId.get(row.catalog_root_id) ?? null) : null,
           });
           if (!parsed || !parsed.playableDirect || parsed.isCueSegment) continue;
+          const artHash = matchArtworkHash(bindings, row.id, row.catalog_root_id, row.relative);
+          if (artHash) {
+            parsed.artworkContentHash = artHash;
+            trackArtworkById.set(row.id, artHash);
+          }
           items.push(parsed);
         }
-        cachedPlayable = { trackCount: total, fetchedAt: now, items };
+        cachedPlayable = { trackCount: total, fetchedAt: now, items, trackArtworkById };
         return items;
       });
     },

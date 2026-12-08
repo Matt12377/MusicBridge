@@ -498,6 +498,7 @@ export function buildLocalChannelPlaylist(options: BuildLocalChannelOptions): Mo
       ...(cand.track.durationMs !== undefined ? { durationMs: cand.track.durationMs } : {}),
       versionMarkers: cand.versionMarkers,
       language: cand.language,
+      ...(cand.track.artworkContentHash ? { localArtworkHash: cand.track.artworkContentHash } : {}),
       sources: [
         {
           sourceKind: 'local',

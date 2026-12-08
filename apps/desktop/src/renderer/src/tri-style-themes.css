@@ -3030,6 +3030,13 @@
   color: #09090d;
   box-shadow: 0 8px 22px rgba(255, 107, 43, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.62);
 }
+:root[data-ui-style='apple'] :is(.home-mousa-card-thumb, .hub-entry-thumb, .hub-feature-thumb),
+:root[data-ui-style='suno'] :is(.home-mousa-card-thumb, .hub-entry-thumb, .hub-feature-thumb) {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.44), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+:root[data-ui-style='suno'] .hub-channel-cover {
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.52), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
 
 @media (prefers-reduced-motion: reduce) {
   :root[data-ui-style] .album-ambient .ambient-image-frame img,

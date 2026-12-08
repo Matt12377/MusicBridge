@@ -8,6 +8,7 @@ import type {
   MousaHeartToggleRequest,
   MousaLocalChannelId,
   MousaLocalChannelPlaylist,
+  MousaLocalChannelPreview,
   MousaPlaybackOrigin,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
@@ -78,6 +79,9 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
   const localChannelPlaylist = ref<MousaLocalChannelPlaylist | null>(null)
   const localChannelLoading = ref(false)
   const localChannelError = ref<string | null>(null)
+  const localChannelPreviews = ref<Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>>>({})
+  let localChannelPreviewsLoaded = false
+  let localChannelPreviewsInFlight: Promise<void> | null = null
   let localChannelRequestSeq = 0
   const profileSummary = ref<MousaTasteProfileSummary | null>(null)
   const auditionExcludeMode = ref<boolean>(readAuditionMode())
@@ -522,12 +526,55 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
       const playlist = await api.getLocalChannel({ channelId, refresh, timeZone })
       if (seq !== localChannelRequestSeq) return
       localChannelPlaylist.value = playlist
+      const distinctHashes: string[] = []
+      const seen = new Set<string>()
+      for (const item of playlist.items) {
+        const hash = item.recording.localArtworkHash
+        if (hash && !seen.has(hash)) {
+          seen.add(hash)
+          distinctHashes.push(hash)
+          if (distinctHashes.length >= 4) break
+        }
+      }
+      localChannelPreviews.value = {
+        ...localChannelPreviews.value,
+        [channelId]: {
+          channelId,
+          totalMatched: playlist.totalMatched,
+          artworkHashes: distinctHashes,
+        },
+      }
     } catch (error) {
       if (seq !== localChannelRequestSeq) return
       localChannelError.value = error instanceof Error ? error.message : '无法加载本地分类推荐歌单。'
     } finally {
       if (seq === localChannelRequestSeq) localChannelLoading.value = false
     }
+  }
+
+  async function loadLocalChannelPreviews(force = false): Promise<void> {
+    const api = getApi()
+    if (!api?.getLocalChannelPreviews) return
+    if (localChannelPreviewsLoaded && !force) return
+    if (localChannelPreviewsInFlight) return localChannelPreviewsInFlight
+    const job = (async () => {
+      try {
+        const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+        const res = await api.getLocalChannelPreviews({ timeZone })
+        const next: Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>> = {}
+        for (const ch of res.channels) {
+          next[ch.channelId] = ch
+        }
+        localChannelPreviews.value = next
+        localChannelPreviewsLoaded = true
+      } catch {
+        // 封面预览读取失败静默降级为渐变色卡片
+      }
+    })().finally(() => {
+      if (localChannelPreviewsInFlight === job) localChannelPreviewsInFlight = null
+    })
+    localChannelPreviewsInFlight = job
+    return job
   }
 
   function resetOnAccountChange(): void {
@@ -538,6 +585,8 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     heartIndexLoaded = false
     daily35Issue.value = null
     localChannelPlaylist.value = null
+    localChannelPreviews.value = {}
+    localChannelPreviewsLoaded = false
     profileSummary.value = null
     impressionSentForIssue.clear()
     activeSession.value = null
@@ -558,6 +607,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     localChannelPlaylist,
     localChannelLoading,
     localChannelError,
+    localChannelPreviews,
     profileSummary,
     auditionExcludeMode,
     setAuditionExcludeMode,
@@ -569,6 +619,7 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     syncHearts,
     loadDaily35,
     loadLocalChannel,
+    loadLocalChannelPreviews,
     loadProfileSummary,
     toggleHeart,
     dislikeRecording,

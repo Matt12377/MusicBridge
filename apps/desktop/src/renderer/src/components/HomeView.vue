@@ -4,12 +4,15 @@ import {
   MOUSA_LOCAL_CHANNELS,
   type DailyRecommendationTrack,
   type MousaLocalChannelId,
+  type MousaLocalChannelPreview,
   type TrackSummary,
 } from '@music-bridge/contracts'
 import type { HomeRecommendationState } from '../composables/homeRecommendations.js'
 import type { ViewId } from './navigation.js'
 import { appearanceKey } from '../appearance.js'
+import { mousaArtworkKey } from '../mousa-artwork-context.js'
 import DailyRecommendationsSection from './home/DailyRecommendationsSection.vue'
+import CoverMosaic from './media/CoverMosaic.vue'
 import SafeArtwork from './SafeArtwork.vue'
 import SidebarIcon from './sidebar/SidebarIcon.vue'
 
@@ -28,6 +31,9 @@ const props = defineProps<{
   greeting: string
   daily35Count?: number
   heartsTotal?: number
+  daily35Covers?: readonly string[]
+  heartsCovers?: readonly string[]
+  channelPreviews?: Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>>
 }>()
 
 const emit = defineEmits<{
@@ -48,9 +54,16 @@ const emit = defineEmits<{
 }>()
 
 const appearance = inject(appearanceKey, undefined)
+const mousaArtwork = inject(mousaArtworkKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 const likedShelf = ref<HTMLElement | null>(null)
 const playlistShelf = ref<HTMLElement | null>(null)
+
+function channelThumbSrc(channelId: MousaLocalChannelId): string | undefined {
+  const hashes = props.channelPreviews?.[channelId]?.artworkHashes
+  if (!hashes?.length || !mousaArtwork) return undefined
+  return mousaArtwork.resolveHashes(hashes, 1)[0]
+}
 
 function scrollShelf(container: HTMLElement | null, direction: -1 | 1): void {
   if (!container || typeof container.scrollBy !== 'function') return
@@ -97,7 +110,14 @@ const likedErrorMessage = computed(() => {
           @click="emit('open-daily35')"
           @keydown.enter.self="emit('open-daily35')"
         >
-          <span class="home-mousa-card-icon"><SidebarIcon name="sparkles" :size="18" /></span>
+          <span class="home-mousa-card-thumb">
+            <CoverMosaic
+              :srcs="props.daily35Covers ?? []"
+              alt="今日私藏封面"
+              fallback-gradient="linear-gradient(135deg, #2a2430 0%, #f59e0b 100%)"
+              fallback-icon="sparkles"
+            />
+          </span>
           <span class="home-mousa-card-copy">
             <strong>今日私藏</strong>
             <small>{{ props.daily35Count ? `今日已为你精选 ${props.daily35Count} 首跨源口味推荐` : '红心驱动的跨源每日专属推荐' }}</small>
@@ -121,7 +141,14 @@ const likedErrorMessage = computed(() => {
           @click="emit('open-hearts')"
           @keydown.enter.self="emit('open-hearts')"
         >
-          <span class="home-mousa-card-icon"><SidebarIcon name="heart" :size="18" /></span>
+          <span class="home-mousa-card-thumb">
+            <CoverMosaic
+              :srcs="props.heartsCovers ?? []"
+              alt="红心歌单封面"
+              fallback-gradient="linear-gradient(135deg, #fa2d48 0%, #9b1c3c 100%)"
+              fallback-icon="heart"
+            />
+          </span>
           <span class="home-mousa-card-copy">
             <strong>红心歌单</strong>
             <small>{{ props.heartsTotal ? `已聚合 ${props.heartsTotal} 首本地、网易云与手机端红心` : '全源红心珍藏实时同步' }}</small>
@@ -148,7 +175,15 @@ const likedErrorMessage = computed(() => {
           :data-home-channel="ch.id"
           @click="emit('open-local-channel', ch.id)"
         >
-          <span class="home-channel-dot" :style="{ background: ch.accent }" aria-hidden="true"></span>
+          <img
+            v-if="channelThumbSrc(ch.id)"
+            class="home-channel-thumb"
+            :src="channelThumbSrc(ch.id)"
+            alt=""
+            loading="lazy"
+            decoding="async"
+          />
+          <span v-else class="home-channel-dot" :style="{ background: ch.accent }" aria-hidden="true"></span>
           <span>{{ ch.title }}</span>
         </button>
       </div>

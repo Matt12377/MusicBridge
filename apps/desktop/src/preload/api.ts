@@ -72,7 +72,9 @@ import type {
   MousaHeartPlaylistPage,
   MousaHeartToggleRequest,
   MousaHeartToggleResult,
+  MousaLocalArtworkBatchResult,
   MousaLocalChannelPlaylist,
+  MousaLocalChannelPreviewsResult,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
 
@@ -84,6 +86,8 @@ export interface MousaDaily35PublicApi {
   submitFeedback: (request: MousaDaily35CommandPayloads['mousaDaily35.submitFeedback']) => Promise<MousaFeedbackResult>
   getProfileSummary: () => Promise<MousaTasteProfileSummary>
   getLocalChannel: (request: MousaDaily35CommandPayloads['mousaDaily35.getLocalChannel']) => Promise<MousaLocalChannelPlaylist>
+  getLocalChannelPreviews: (request?: MousaDaily35CommandPayloads['mousaDaily35.getLocalChannelPreviews']) => Promise<MousaLocalChannelPreviewsResult>
+  getLocalArtworkBatch: (request: MousaDaily35CommandPayloads['mousaDaily35.getLocalArtworkBatch']) => Promise<MousaLocalArtworkBatchResult>
 }
 
 export type AppCommand = 'show-queue'

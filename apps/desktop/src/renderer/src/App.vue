@@ -34,6 +34,7 @@ import RoonHubView from './components/views/RoonHubView.vue'
 import NeteaseHubView from './components/views/NeteaseHubView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
+import { createMousaArtworkResolver, mousaArtworkKey } from './mousa-artwork-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
 import PlaybackInspector from './components/inspector/PlaybackInspector.vue'
 import TrackTable from './components/media/TrackTable.vue'
@@ -1137,6 +1138,7 @@ const roonGridScopeEpoch = ref(0)
 function invalidatePageCaches(sources: readonly CatalogSource[] = ['local', 'netease', 'roon']): void {
   for (const source of sources) { catalog.invalidateSource(source); catalogData.cancelSource(source) }
   catalogActionGeneration++; catalogActionPending.value = false
+  if (sources.includes('local')) mousaArtwork.reset()
   pageCacheEpoch++; pageCache.clear()
   roonGridScopeEpoch.value++
   roonArtworkCache.clear()
@@ -1762,7 +1764,19 @@ async function playAllDailyRecommendations(): Promise<void> {
 }
 
 const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
+const mousaArtwork = createMousaArtworkResolver(() => window.musicBridge.mousaDaily35)
 let mousaHeartsQueryTimer: ReturnType<typeof setTimeout> | undefined
+
+provide(mousaArtworkKey, mousaArtwork)
+
+const homeDaily35Covers = computed<string[]>(() => {
+  const items = mousaDaily35.daily35Issue.value?.items ?? []
+  return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
+})
+const homeHeartsCovers = computed<string[]>(() => {
+  const items = mousaDaily35.heartsPage.value.items
+  return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
+})
 
 provide(mousaHeartKey, {
   isHearted: probe => mousaDaily35.isHearted(probe),
@@ -1784,6 +1798,12 @@ provide(mousaHeartKey, {
 watch(desktopReadReady, ready => {
   if (ready) {
     void mousaDaily35.preloadHeartIndex()
+    if (currentView.value === 'home' || currentView.value === 'local-hub') {
+      void mousaDaily35.loadLocalChannelPreviews()
+      if (!mousaDaily35.daily35Issue.value && !mousaDaily35.daily35Loading.value) {
+        void mousaDaily35.loadDaily35()
+      }
+    }
   }
 }, { immediate: true })
 
@@ -1797,6 +1817,7 @@ watch([currentView, desktopReadReady, () => sidebar.activeSource.value], ([view,
   if (!ready) return
   if (view === 'home' || view === 'local-hub') {
     void mousaDaily35.preloadHeartIndex()
+    void mousaDaily35.loadLocalChannelPreviews()
     if (!mousaDaily35.daily35Issue.value && !mousaDaily35.daily35Loading.value) {
       void mousaDaily35.loadDaily35()
     }
@@ -2596,6 +2617,9 @@ onUnmounted(() => {
           :greeting="greeting"
           :daily35-count="mousaDaily35.daily35Issue.value?.items.length ?? 0"
           :hearts-total="mousaDaily35.heartsPage.value.total"
+          :daily35-covers="homeDaily35Covers"
+          :hearts-covers="homeHeartsCovers"
+          :channel-previews="mousaDaily35.localChannelPreviews.value"
           @navigate="navigate"
           @play="playTrack"
           @refresh-playlists="refreshHomeRecommendations"
@@ -2615,7 +2639,9 @@ onUnmounted(() => {
         <LocalMusicHubView
           v-else-if="currentView === 'local-hub'"
           :daily35-issue="mousaDaily35.daily35Issue.value"
+          :hearts-page="mousaDaily35.heartsPage.value"
           :hearts-total="mousaDaily35.heartsPage.value.total"
+          :channel-previews="mousaDaily35.localChannelPreviews.value"
           :local-album-count="albumBrowser.snapshot.value.total || undefined"
           @open-local-library="navigateCatalogSource({ type: 'local-library' })"
           @open-personal-playlists="navigateCatalogSource({ type: 'personal-playlists' })"
@@ -2647,6 +2673,7 @@ onUnmounted(() => {
           :playlist-state="playlistState"
           :daily-day-key="dailyRecommendations.dayKey"
           :daily-tracks="dailyRecommendations.tracks"
+          :liked-tracks="likedPage.items"
           :liked-total="likedPage.total"
           @open-daily="navigate('daily-recommendations')"
           @play-all-daily="playAllDailyRecommendations"

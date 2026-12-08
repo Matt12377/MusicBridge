@@ -2272,6 +2272,30 @@ function registerIpcHandlers(
       })
     }),
   )
+  registerPerformanceHandler('mousaDaily35:local-channel-previews', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        timeZone?: unknown
+      }
+      return supervisor.request('mousaDaily35.getLocalChannelPreviews', {
+        ...(typeof p.timeZone === 'string' ? { timeZone: p.timeZone } : {}),
+      })
+    }),
+  )
+  registerPerformanceHandler('mousaDaily35:local-artwork-batch', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        hashes?: unknown
+        trackIds?: unknown
+      }
+      const hashes = Array.isArray(p.hashes) ? p.hashes.filter((v): v is string => typeof v === 'string').slice(0, 48) : undefined
+      const trackIds = Array.isArray(p.trackIds) ? p.trackIds.filter((v): v is string => typeof v === 'string').slice(0, 48) : undefined
+      return supervisor.request('mousaDaily35.getLocalArtworkBatch', {
+        ...(hashes ? { hashes } : {}),
+        ...(trackIds ? { trackIds } : {}),
+      })
+    }),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

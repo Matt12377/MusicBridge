@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import type { TrackSummary } from '@music-bridge/contracts';
 import type { NeteasePort } from '../src/netease/types.js';
-import type { LocalCatalogCandidateTrack, LocalCatalogRecallPort } from '../src/recommendations/local-catalog-reader.js';
+import { createReadOnlyLocalCatalogReader, type LocalCatalogCandidateTrack, type LocalCatalogRecallPort } from '../src/recommendations/local-catalog-reader.js';
 import { computeRecordingIdentity } from '../src/recommendations/recording-identity.js';
 import { MousaDaily35Service } from '../src/recommendations/service.js';
 import { RecommendationsStore } from '../src/recommendations/store.js';
@@ -708,4 +709,75 @@ test('Case 11: Pure-local 7-channel recommender classifies HK-TW/Cantopop/Mandop
   const refreshed = service.getLocalChannelPlaylist({ channelId: 'golden-8090', refresh: true });
   assert.equal(refreshed.seedSalt, 1);
   store.close();
+});
+
+test('Case 12: Read-only local artwork resolver maps tracks to album-artwork-resources grid JPEGs and serves previews + batch', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-art-test-'));
+  try {
+    const colPath = path.join(dir, 'collection.v1.sqlite');
+    const resPath = `${colPath}.album-artwork-resources.sqlite`;
+
+    const col = new DatabaseSync(colPath);
+    col.exec(`
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT, source_root_id TEXT, relative TEXT, sha256 TEXT, data TEXT);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT, data TEXT);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT);
+    `);
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('a1', 'root-1', 'sr-1', '王菲/1994-天空/01-天空.flac', 'h1', '{}');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('a2', 'root-1', 'sr-1', '王菲/1994-天空/02-棋子.flac', 'h2', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t1', 'a1', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t2', 'a2', '{}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t1', JSON.stringify({ fields: { title: '天空', artist: '王菲', album: '天空', year: '1994' } }));
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t2', JSON.stringify({ fields: { title: '棋子', artist: '王菲', album: '天空', year: '1994' } }));
+    col.close();
+
+    const hashA = 'a'.repeat(64);
+    const displayBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    const gridBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7]);
+    const combined = Buffer.concat([displayBytes, gridBytes]);
+    const metadata = JSON.stringify({
+      display: { mime: 'image/jpeg', bytes: displayBytes.byteLength },
+      grid: { mime: 'image/jpeg', bytes: gridBytes.byteLength },
+    });
+
+    const res = new DatabaseSync(resPath);
+    res.exec(`
+      CREATE TABLE local_album_artwork_resources (content_hash TEXT PRIMARY KEY, metadata TEXT NOT NULL, jpeg BLOB NOT NULL, payload_bytes INTEGER NOT NULL);
+      CREATE TABLE local_album_artwork_bindings (dataset_id TEXT NOT NULL, root_id TEXT NOT NULL, album_key TEXT NOT NULL, authority TEXT NOT NULL, membership TEXT NOT NULL, edition_id TEXT, representative_track_id TEXT, content_hash TEXT, evidence TEXT NOT NULL, revision INTEGER NOT NULL);
+    `);
+    res.prepare('INSERT INTO local_album_artwork_resources VALUES (?, ?, ?, ?)').run(hashA, metadata, combined, combined.byteLength);
+    res.prepare('INSERT INTO local_album_artwork_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'ds-1', 'root-1', 'directory-test', 'b'.repeat(64), 'c'.repeat(64), null, 't1', hashA,
+      JSON.stringify({ independent: [{ relative: '王菲/1994-天空/folder.jpg' }], embedded: null }), 1,
+    );
+    res.close();
+
+    const reader = createReadOnlyLocalCatalogReader(colPath);
+    const tracks = reader.listAllPlayableTracks!();
+    assert.equal(tracks.length, 2);
+    assert.equal(tracks.find(t => t.trackId === 't1')?.artworkContentHash, hashA);
+    assert.equal(tracks.find(t => t.trackId === 't2')?.artworkContentHash, hashA, 'sibling track in same album dir inherits cover hash');
+
+    const store = new RecommendationsStore(':memory:');
+    const service = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'local-default',
+      localCatalog: reader,
+      now: () => Date.UTC(2026, 11, 8, 4, 0, 0),
+    });
+
+    const previews = service.getLocalChannelPreviews();
+    const hkTw = previews.channels.find(c => c.channelId === 'hk-tw-pop');
+    assert.ok(hkTw);
+    assert.deepEqual(hkTw.artworkHashes, [hashA]);
+
+    const batch = service.getLocalArtworkBatch({ hashes: [hashA], trackIds: ['t2'] });
+    const expectedDataUrl = `data:image/jpeg;base64,${gridBytes.toString('base64')}`;
+    assert.equal(batch.items[hashA], expectedDataUrl, 'returns fast grid thumbnail slice');
+    assert.equal(batch.items['track:t2'], expectedDataUrl, 'resolves sibling trackId to grid thumbnail');
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

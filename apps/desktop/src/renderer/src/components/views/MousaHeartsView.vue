@@ -7,6 +7,8 @@ import type {
   MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
+import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
 const props = defineProps<{
@@ -31,9 +33,18 @@ const emit = defineEmits<{
 }>()
 
 const appearance = inject(appearanceKey, undefined)
+const mousaArtwork = inject(mousaArtworkKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 
-const heroArtwork = computed(() => props.page.items[0]?.recording.artworkUrl)
+const heroMosaicSrcs = computed<string[]>(() => {
+  const items = props.page.items
+  if (mousaArtwork) return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
+  return items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
+})
+
+function entryArtworkSrc(entry: MousaHeartPlaylistEntry): string | undefined {
+  return mousaArtwork?.resolveRecording(entry.recording) ?? entry.recording.artworkUrl
+}
 
 const sourceOptions: readonly { id: MousaHeartSourceKind | 'all'; label: string }[] = [
   { id: 'all', label: '全部来源' },
@@ -66,7 +77,13 @@ function formatDuration(durationMs: number | undefined): string {
 
     <div class="playlist-detail-hero">
       <div class="playlist-detail-art mousa-hearts-hero-art">
-        <SafeArtwork v-if="heroArtwork" :src="heroArtwork" alt="Mousa 红心歌单封面" />
+        <CoverMosaic
+          v-if="heroMosaicSrcs.length"
+          :srcs="heroMosaicSrcs"
+          alt="Mousa 红心歌单封面"
+          fallback-gradient="linear-gradient(135deg, #fa2d48 0%, #9b1c3c 100%)"
+          fallback-icon="heart"
+        />
         <div v-else class="mousa-hearts-hero-glyph" aria-hidden="true"><i class="bi bi-heart-fill"></i></div>
       </div>
       <div class="playlist-detail-copy">
@@ -147,7 +164,7 @@ function formatDuration(durationMs: number | undefined): string {
         @keydown.enter.self="emit('play', entry.recording)"
       >
         <div class="mousa-track-song" role="cell">
-          <SafeArtwork class="mousa-track-art" :src="entry.recording.artworkUrl" :alt="`${entry.recording.title} 封面`" />
+          <SafeArtwork class="mousa-track-art" :src="entryArtworkSrc(entry)" :alt="`${entry.recording.title} 封面`" />
           <div class="mousa-track-meta">
             <strong>{{ entry.recording.title }}</strong>
             <small v-if="entry.recording.album">{{ entry.recording.album }}</small>

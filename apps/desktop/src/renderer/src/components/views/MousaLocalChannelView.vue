@@ -7,6 +7,9 @@ import {
   type MousaLocalChannelTrackItem,
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
+import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import CoverMosaic from '../media/CoverMosaic.vue'
+import SafeArtwork from '../SafeArtwork.vue'
 
 const props = defineProps<{
   channelId: MousaLocalChannelId
@@ -28,6 +31,7 @@ const emit = defineEmits<{
 }>()
 
 const appearance = inject(appearanceKey, undefined)
+const mousaArtwork = inject(mousaArtworkKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 
 const activeChannel = computed(() =>
@@ -38,6 +42,19 @@ const heroGradient = computed(() => {
   const accent = activeChannel.value.accent
   return `linear-gradient(135deg, #1b1d24 0%, ${accent} 100%)`
 })
+
+const heroMosaicSrcs = computed<string[]>(() => {
+  const items = props.playlist?.items ?? []
+  if (!items.length) return []
+  if (mousaArtwork) {
+    return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
+  }
+  return items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
+})
+
+function itemArtworkSrc(item: MousaLocalChannelTrackItem): string | undefined {
+  return mousaArtwork?.resolveRecording(item.recording) ?? item.recording.artworkUrl
+}
 
 function formatDuration(durationMs: number | undefined): string {
   if (!durationMs || durationMs <= 0) return '—'
@@ -55,7 +72,18 @@ function formatDuration(durationMs: number | undefined): string {
 
     <div class="playlist-detail-hero">
       <div class="playlist-detail-art mousa-channel-hero-art" :style="{ background: heroGradient }">
-        <div class="mousa-channel-hero-glyph" aria-hidden="true">
+        <CoverMosaic
+          v-if="heroMosaicSrcs.length"
+          class="mousa-channel-hero-mosaic"
+          :srcs="heroMosaicSrcs"
+          :alt="`${activeChannel.title} 封面`"
+          :fallback-gradient="heroGradient"
+        />
+        <div v-if="heroMosaicSrcs.length" class="mousa-channel-hero-scrim" aria-hidden="true">
+          <span class="mousa-channel-badge">{{ activeChannel.badge }}</span>
+          <strong>{{ activeChannel.shortTitle }}</strong>
+        </div>
+        <div v-else class="mousa-channel-hero-glyph" aria-hidden="true">
           <span class="mousa-channel-badge">{{ activeChannel.badge }}</span>
           <strong>{{ activeChannel.shortTitle }}</strong>
         </div>
@@ -167,13 +195,16 @@ function formatDuration(durationMs: number | undefined): string {
         <div class="mousa-track-song" role="cell">
           <button
             type="button"
-            class="mousa-row-play-badge"
+            class="mousa-row-thumb-btn"
             :style="{ '--channel-accent': activeChannel.accent }"
             :aria-label="`播放 ${item.recording.title}`"
             title="立即播放"
             @click.stop="emit('play', item)"
           >
-            <i class="bi bi-play-fill" aria-hidden="true"></i>
+            <SafeArtwork class="mousa-row-thumb-art" :src="itemArtworkSrc(item)" :alt="`${item.recording.title} 封面`" />
+            <span class="mousa-row-thumb-play" aria-hidden="true">
+              <i class="bi bi-play-fill"></i>
+            </span>
           </button>
           <div class="mousa-track-meta">
             <div class="mousa-title-line">
@@ -215,6 +246,9 @@ function formatDuration(durationMs: number | undefined): string {
 
 <style scoped>
 .mousa-channel-hero-art { position: relative; overflow: hidden; display: grid; place-items: center; }
+.mousa-channel-hero-mosaic { position: absolute; inset: 0; width: 100%; height: 100%; }
+.mousa-channel-hero-scrim { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start; padding: 12px; color: #fff; background: linear-gradient(180deg, rgba(12, 12, 18, 0.24) 0%, rgba(12, 12, 18, 0.04) 45%, rgba(12, 12, 18, 0.72) 100%); pointer-events: none; }
+.mousa-channel-hero-scrim strong { font-size: 20px; font-weight: 760; letter-spacing: -0.02em; text-shadow: 0 2px 10px rgba(0, 0, 0, 0.48); }
 .mousa-channel-hero-glyph { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: #fff; padding: 14px; text-align: center; }
 .mousa-channel-badge { font-size: 11px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(255, 255, 255, 0.22); }
 .mousa-channel-hero-glyph strong { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; text-shadow: 0 2px 12px rgba(0, 0, 0, 0.28); }
@@ -243,14 +277,22 @@ function formatDuration(durationMs: number | undefined): string {
 .mousa-channel-row:hover, .mousa-channel-row:focus-within { background: rgba(128, 128, 128, 0.10); }
 .mousa-slot-num { font-size: 12px; opacity: 0.48; font-variant-numeric: tabular-nums; text-align: center; }
 .mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.mousa-row-play-badge {
-  width: 36px; height: 36px; flex: 0 0 36px; border-radius: 7px; border: 0;
-  background: color-mix(in srgb, var(--channel-accent, #fa2d48) 16%, rgba(128, 128, 128, 0.12));
-  color: inherit; display: grid; place-items: center; cursor: pointer;
-  transition: transform 120ms ease-out, background-color 140ms ease-out;
+.mousa-row-thumb-btn {
+  position: relative; width: 40px; height: 40px; flex: 0 0 40px; padding: 0; border-radius: 7px; border: 0; overflow: hidden;
+  background: color-mix(in srgb, var(--channel-accent, #fa2d48) 16%, rgba(128, 128, 128, 0.14));
+  color: inherit; cursor: pointer; display: block;
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
 }
-.mousa-row-play-badge:hover { background: color-mix(in srgb, var(--channel-accent, #fa2d48) 32%, rgba(128, 128, 128, 0.16)); }
-.mousa-row-play-badge:active { transform: scale(0.95); }
+.mousa-row-thumb-btn:active { transform: scale(0.95); }
+.mousa-row-thumb-art { width: 100%; height: 100%; display: block; }
+.mousa-row-thumb-art :deep(img) { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mousa-row-thumb-play {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  background: rgba(12, 12, 18, 0.46); color: #fff; font-size: 16px;
+  opacity: 0; transition: opacity 140ms ease;
+}
+.mousa-channel-row:hover .mousa-row-thumb-play,
+.mousa-row-thumb-btn:focus-visible .mousa-row-thumb-play { opacity: 1; }
 .mousa-track-meta { min-width: 0; display: grid; gap: 1px; }
 .mousa-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .mousa-title-line strong { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

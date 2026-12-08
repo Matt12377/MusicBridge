@@ -433,6 +433,19 @@ async function dispatch(
         timeZone: p.timeZone,
       });
     }
+    case 'mousaDaily35.getLocalChannelPreviews': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地推荐歌单服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalChannelPreviews'];
+      return runtime.mousaDaily35.getLocalChannelPreviews({ timeZone: p.timeZone });
+    }
+    case 'mousaDaily35.getLocalArtworkBatch': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地封面服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalArtworkBatch'];
+      return runtime.mousaDaily35.getLocalArtworkBatch({
+        hashes: p.hashes,
+        trackIds: p.trackIds,
+      });
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':
