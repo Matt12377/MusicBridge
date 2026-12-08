@@ -1,6 +1,12 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type {
+  ArtworkOverrideRecord,
+  DurationCacheRecord,
+  LibraryGovernanceStore,
+  TrackGovernanceOverlayRecord,
+} from '../governance/store.js';
 
 export interface LocalCatalogCandidateTrack {
   trackId: string;
@@ -29,6 +35,7 @@ export interface LocalCatalogRecallPort {
     hashes?: readonly string[] | undefined;
     trackIds?: readonly string[] | undefined;
   }): Record<string, string>;
+  invalidateCache?(): void;
 }
 
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
@@ -109,11 +116,41 @@ function parseTrackRow(row: {
   };
 }
 
+function applyGovernanceOverlay(
+  track: LocalCatalogCandidateTrack,
+  overlay: TrackGovernanceOverlayRecord | undefined,
+  duration: DurationCacheRecord | undefined,
+): LocalCatalogCandidateTrack | null {
+  if (overlay?.role === 'whole_disc_master') {
+    return null;
+  }
+  const title = overlay?.title ?? track.title;
+  const primaryArtist = overlay?.canonicalArtist ?? overlay?.artist;
+  const artists = primaryArtist
+    ? [primaryArtist, ...track.artists.filter(a => a !== primaryArtist && a !== '未知艺人')]
+    : track.artists;
+  const album = overlay?.album ?? track.album;
+  const year = overlay?.year ?? track.year;
+  const durationMs = track.durationMs ?? duration?.durationMs;
+  return {
+    ...track,
+    title,
+    artists: artists.length ? artists : ['未知艺人'],
+    ...(album ? { album } : {}),
+    ...(year !== undefined ? { year } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
 /**
  * 严格只读访问 collection.v1.sqlite 的本地元数据召回器。
  * 绝不写入、绝不修改 schema、绝不触碰磁带表；数据库不存在或被锁时静默降级返回空集。
+ * 如传入 governanceStore，将叠加非破坏性曲库治理层（整轨过滤、乱码修复、艺人规范、缺失标签与时长回填）。
  */
-export function createReadOnlyLocalCatalogReader(collectionDbPath: string): LocalCatalogRecallPort {
+export function createReadOnlyLocalCatalogReader(
+  collectionDbPath: string,
+  governanceStore?: LibraryGovernanceStore,
+): LocalCatalogRecallPort {
   function withReadOnlyDb<T>(fallback: T, fn: (db: DatabaseSync) => T): T {
     if (!collectionDbPath || !existsSync(collectionDbPath)) return fallback;
     let db: DatabaseSync | undefined;
@@ -137,8 +174,41 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
     fetchedAt: number;
     items: readonly LocalCatalogCandidateTrack[];
     trackArtworkById: ReadonlyMap<string, string>;
+    trackOverrideCoverPathById: ReadonlyMap<string, string>;
   } | null = null;
   const PLAYABLE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+  function loadGovernanceState(): {
+    overlays: Map<string, TrackGovernanceOverlayRecord>;
+    durations: Map<string, DurationCacheRecord>;
+    artworkOverrides: Map<string, ArtworkOverrideRecord>;
+  } {
+    if (!governanceStore) {
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map() };
+    }
+    try {
+      return {
+        overlays: governanceStore.getAllOverlays(),
+        durations: governanceStore.getAllDurations(),
+        artworkOverrides: governanceStore.getAllArtworkOverrides(),
+      };
+    } catch {
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map() };
+    }
+  }
+
+  function readOverrideCoverAsDataUrl(filePath: string): string | undefined {
+    try {
+      if (!existsSync(filePath)) return undefined;
+      const buf = readFileSync(filePath);
+      if (buf.byteLength === 0 || buf.byteLength > 1_500_000) return undefined;
+      const isPng = buf.byteLength >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const mime = isPng ? 'image/png' : 'image/jpeg';
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    } catch {
+      return undefined;
+    }
+  }
 
   const artworkResourcesPath = collectionDbPath ? `${collectionDbPath}.album-artwork-resources.sqlite` : '';
   let cachedArtworkBindings: {
@@ -251,6 +321,11 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
   }
 
   return {
+    invalidateCache() {
+      cachedPlayable = null;
+      cachedArtworkBindings = null;
+    },
+
     resolveTrackArtworkHash(trackId) {
       return resolveSingleTrackArtworkHash(trackId);
     },
@@ -263,6 +338,14 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
       }
       const trackToResolvedHash = new Map<string, string>();
       for (const tid of request.trackIds ?? []) {
+        const overridePath = cachedPlayable?.trackOverrideCoverPathById.get(tid);
+        if (overridePath) {
+          const overrideUrl = readOverrideCoverAsDataUrl(overridePath);
+          if (overrideUrl) {
+            result[`track:${tid}`] = overrideUrl;
+            continue;
+          }
+        }
         const hash = resolveSingleTrackArtworkHash(tid);
         if (hash) {
           trackToResolvedHash.set(tid, hash);
@@ -312,14 +395,22 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
           return cachedPlayable.items;
         }
         if (total === 0) {
-          cachedPlayable = { trackCount: 0, fetchedAt: now, items: [], trackArtworkById: new Map() };
+          cachedPlayable = {
+            trackCount: 0,
+            fetchedAt: now,
+            items: [],
+            trackArtworkById: new Map(),
+            trackOverrideCoverPathById: new Map(),
+          };
           return [];
         }
 
         const bindings = loadArtworkBindings();
+        const gov = loadGovernanceState();
 
-        // 读取根目录路径映射（source_roots + local_catalog_roots），若表不存在则优雅降级
+        // 读取根目录路径映射（source_roots + local_catalog_roots），并自动跳过被父根覆盖的重叠子根
         const rootPathByCatalogRootId = new Map<string, string>();
+        const overlappedRootIds = new Set<string>();
         try {
           const rootRows = db.prepare(`
             SELECT lcr.id AS catalog_root_id, sr.data AS sr_data
@@ -329,7 +420,15 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
           for (const rr of rootRows) {
             const parsed = safeJson<{ path?: string }>(rr.sr_data, {});
             if (typeof parsed.path === 'string' && parsed.path.trim()) {
-              rootPathByCatalogRootId.set(rr.catalog_root_id, parsed.path.trim());
+              rootPathByCatalogRootId.set(rr.catalog_root_id, parsed.path.trim().replace(/\/+$/u, ''));
+            }
+          }
+          for (const [childId, childPath] of rootPathByCatalogRootId.entries()) {
+            for (const [parentId, parentPath] of rootPathByCatalogRootId.entries()) {
+              if (childId !== parentId && childPath.startsWith(`${parentPath}/`)) {
+                overlappedRootIds.add(childId);
+                break;
+              }
             }
           }
         } catch {
@@ -355,12 +454,27 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
 
         const items: LocalCatalogCandidateTrack[] = [];
         const trackArtworkById = new Map<string, string>();
+        const trackOverrideCoverPathById = new Map<string, string>();
         for (const row of rows) {
-          const parsed = parseTrackRow({
+          if (row.catalog_root_id && overlappedRootIds.has(row.catalog_root_id)) continue;
+          const rawParsed = parseTrackRow({
             ...row,
             root_path: row.catalog_root_id ? (rootPathByCatalogRootId.get(row.catalog_root_id) ?? null) : null,
           });
-          if (!parsed || !parsed.playableDirect || parsed.isCueSegment) continue;
+          if (!rawParsed || !rawParsed.playableDirect || rawParsed.isCueSegment) continue;
+          const parsed = applyGovernanceOverlay(
+            rawParsed,
+            gov.overlays.get(row.id),
+            gov.durations.get(row.asset_id),
+          );
+          if (!parsed) continue;
+          if (row.catalog_root_id && row.relative && gov.artworkOverrides.size > 0) {
+            const dir = row.relative.includes('/') ? row.relative.slice(0, row.relative.lastIndexOf('/')) : '';
+            const overrideArt = gov.artworkOverrides.get(`${row.catalog_root_id}\0${dir}`);
+            if (overrideArt) {
+              trackOverrideCoverPathById.set(row.id, overrideArt.filePath);
+            }
+          }
           const artHash = matchArtworkHash(bindings, row.id, row.catalog_root_id, row.relative);
           if (artHash) {
             parsed.artworkContentHash = artHash;
@@ -368,7 +482,7 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
           }
           items.push(parsed);
         }
-        cachedPlayable = { trackCount: total, fetchedAt: now, items, trackArtworkById };
+        cachedPlayable = { trackCount: total, fetchedAt: now, items, trackArtworkById, trackOverrideCoverPathById };
         return items;
       });
     },
@@ -400,9 +514,12 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
             obs_data: string;
             override_data: string | null;
           }>;
+          const gov = loadGovernanceState();
           for (const row of rows) {
             if (seen.has(row.id)) continue;
-            const parsed = parseTrackRow(row);
+            const rawParsed = parseTrackRow(row);
+            if (!rawParsed) continue;
+            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
             if (!parsed) continue;
             seen.add(row.id);
             results.push(parsed);
@@ -440,9 +557,12 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
             obs_data: string;
             override_data: string | null;
           }>;
+          const gov = loadGovernanceState();
           for (const row of rows) {
             if (seen.has(row.id)) continue;
-            const parsed = parseTrackRow(row);
+            const rawParsed = parseTrackRow(row);
+            if (!rawParsed) continue;
+            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
             if (!parsed) continue;
             if (parsed.artists.some(a => excludeArtists.has(a.toLocaleLowerCase()))) continue;
             seen.add(row.id);
@@ -481,9 +601,13 @@ export function createReadOnlyLocalCatalogReader(collectionDbPath: string): Loca
             override_data: string | null;
           }>;
 
+        const gov = loadGovernanceState();
         const results: LocalCatalogCandidateTrack[] = [];
         for (let i = 0; i < rows.length && results.length < limit; i += Math.max(1, Math.min(stride, 3))) {
-          const parsed = parseTrackRow(rows[i]!);
+          const row = rows[i]!;
+          const rawParsed = parseTrackRow(row);
+          if (!rawParsed) continue;
+          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id));
           if (parsed) results.push(parsed);
         }
         return results;

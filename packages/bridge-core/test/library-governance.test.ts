@@ -1,0 +1,291 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import {
+  LibraryGovernanceService,
+  LibraryGovernanceStore,
+  parseAudioHeaderDuration,
+  repairMojibake,
+} from '../src/governance/index.js';
+import { createReadOnlyLocalCatalogReader } from '../src/recommendations/local-catalog-reader.js';
+
+function makeMinimalWavBuffer(durationSec = 2, sampleRate = 8000, channels = 1, bitDepth = 8): Buffer {
+  const byteRate = sampleRate * channels * (bitDepth / 8);
+  const dataSize = byteRate * durationSec;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(channels * (bitDepth / 8), 32);
+  buf.writeUInt16LE(bitDepth, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+function makeMinimalFlacHeaderBuffer(sampleRate = 44100, channels = 2, bitDepth = 16, durationSec = 240): Buffer {
+  const buf = Buffer.alloc(42);
+  buf.write('fLaC', 0, 'ascii');
+  buf[4] = 0x80; // last block, type 0 (STREAMINFO)
+  buf.writeUIntBE(34, 5, 3);
+  const totalSamples = BigInt(sampleRate * durationSec);
+  const packed =
+    (BigInt(sampleRate) << 44n)
+    | (BigInt(channels - 1) << 41n)
+    | (BigInt(bitDepth - 1) << 36n)
+    | totalSamples;
+  buf.writeBigUInt64BE(packed, 18);
+  return buf;
+}
+
+function makeMinimalPngBuffer(width = 1000, height = 1000): Buffer {
+  const buf = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'ascii');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+test('repairMojibake restores GB18030 Latin-1 mojibake losslessly without false positives', () => {
+  const r1 = repairMojibake('Âþ²½ÈËÉúÂ·');
+  assert.ok(r1, '应识别 漫步人生路 乱码');
+  assert.equal(r1.repaired, '漫步人生路');
+  assert.equal(r1.encoding, 'gb18030');
+
+  const r2 = repairMojibake('¶«¾©NHKÑÝ³ª»á');
+  assert.ok(r2, '应识别 东京NHK演唱会 乱码');
+  assert.equal(r2.repaired, '东京NHK演唱会');
+
+  assert.equal(repairMojibake('Café'), null, '不得误改正常法语词');
+  assert.equal(repairMojibake('Amélie'), null, '不得误改正常欧洲人名');
+  assert.equal(repairMojibake('王菲 - 执迷不悔'), null, '不得改写正常中文');
+});
+
+test('parseAudioHeaderDuration parses WAV & FLAC headers read-only without decoding', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-dur-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wavPath = path.join(dir, 'sample.wav');
+  fs.writeFileSync(wavPath, makeMinimalWavBuffer(3, 8000, 1, 8));
+  const wavInfo = await parseAudioHeaderDuration(wavPath);
+  assert.ok(wavInfo);
+  assert.equal(wavInfo.durationMs, 3000);
+  assert.equal(wavInfo.sampleRate, 8000);
+
+  const flacPath = path.join(dir, 'sample.flac');
+  fs.writeFileSync(flacPath, makeMinimalFlacHeaderBuffer(44100, 2, 16, 240));
+  const flacInfo = await parseAudioHeaderDuration(flacPath);
+  assert.ok(flacInfo);
+  assert.equal(flacInfo.durationMs, 240_000);
+  assert.equal(flacInfo.sampleRate, 44100);
+  assert.equal(flacInfo.channels, 2);
+  assert.equal(flacInfo.bitDepth, 16);
+});
+
+test('LibraryGovernanceService end-to-end non-destructive governance, catalog overlay & undo', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-e2e-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, '华语');
+  const childRoot = path.join(musicRoot, 'Beyond');
+  const albumDanny = path.join(musicRoot, '陈百强', '1983-偏偏喜欢你');
+  const albumFaye = path.join(musicRoot, '王菲', '1994-天空');
+  const albumWhole = path.join(musicRoot, '张学友', '1993-吻别');
+  const albumStandalone = path.join(musicRoot, '邓丽君', '1985-东京NHK演唱会');
+  for (const d of [childRoot, albumDanny, albumFaye, albumWhole, albumStandalone]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  // 写入真实小 WAV 文件供 64KB 时长扫描验证（绝不转码）
+  fs.writeFileSync(path.join(albumDanny, '01 偏偏喜欢你.wav'), makeMinimalWavBuffer(2, 8000, 1, 8));
+
+  const collectionDbPath = path.join(tmp, 'collection.v1.sqlite');
+  const artDbPath = `${collectionDbPath}.album-artwork-resources.sqlite`;
+  const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+
+  // 构建模拟只读原库（严格还原真实表结构）
+  const colDb = new DatabaseSync(collectionDbPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+  `);
+
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-main', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-dup', JSON.stringify({ path: childRoot, label: 'Beyond' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('root-main', 'sr-main', JSON.stringify({ label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('root-dup', 'sr-dup', JSON.stringify({ label: 'Beyond' }));
+
+  const addTrack = (
+    id: string,
+    assetId: string,
+    rootId: string,
+    srId: string,
+    relative: string,
+    fields: Record<string, unknown>,
+  ) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(assetId, rootId, srId, relative, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, assetId, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`obs-${id}`, id, JSON.stringify({ fields }));
+  };
+
+  // 1. 重叠子根重复登记
+  addTrack('t-dup', 'a-dup', 'root-dup', 'sr-dup', '01 海阔天空.wav', { title: '海阔天空', artist: 'Beyond', album: '乐与怒' });
+  // 2. WAV 缺失全部标签
+  addTrack('t-danny', 'a-danny', 'root-main', 'sr-main', '陈百强/1983-偏偏喜欢你/01 偏偏喜欢你.wav', {});
+  // 3. 艺人别名 王靖雯 + G.E.M. 鄧紫棋
+  addTrack('t-faye', 'a-faye', 'root-main', 'sr-main', '王菲/1994-天空/01 天空.flac', { title: '天空', artist: '王靖雯', album: '天空', year: '1994' });
+  addTrack('t-gem', 'a-gem', 'root-main', 'sr-main', '邓紫棋/2015-新的心跳/01 泡沫.wav', { title: '泡沫', artist: 'G.E.M. 鄧紫棋', album: '新的心跳', year: '2015' });
+  // 4. GBK 乱码 MP3
+  addTrack('t-moji', 'a-moji', 'root-main', 'sr-main', '邓丽君/漫步人生路/01.mp3', { title: 'Âþ²½ÈËÉúÂ·', artist: '邓丽君', album: '¶«¾©NHKÑÝ³ª»á', year: '1983' });
+  // 5. 已有分轨的整轨 WAV 镜像
+  addTrack('t-whole', 'a-whole', 'root-main', 'sr-main', '张学友/1993-吻别/CDImage.wav', { title: 'CDImage', artist: '张学友', album: '吻别', year: '1993' });
+  addTrack('t-split1', 'a-split1', 'root-main', 'sr-main', '张学友/1993-吻别/01 吻别.wav', { title: '吻别', artist: '张学友', album: '吻别', year: '1993' });
+  addTrack('t-split2', 'a-split2', 'root-main', 'sr-main', '张学友/1993-吻别/02 情网.wav', { title: '情网', artist: '张学友', album: '吻别', year: '1993' });
+  for (let i = 0; i < 4; i += 1) {
+    colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('cue-whole', i, 'a-whole', '{}');
+  }
+  // 6. 纯整轨 APE（无分轨）
+  addTrack('t-standalone', 'a-standalone', 'root-main', 'sr-main', '邓丽君/1985-东京NHK演唱会/CDImage.ape', { title: 'CDImage', artist: '邓丽君', album: '东京NHK演唱会', year: '1985' });
+  for (let i = 0; i < 3; i += 1) {
+    colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('cue-stand', i, 'a-standalone', '{}');
+  }
+  // 7. 扫描被拒文件
+  colDb.prepare('INSERT INTO local_scan_file_state VALUES (?, ?, ?)').run(
+    'root-main',
+    '损坏目录/bad.ape',
+    JSON.stringify({ outcome: 'rejected', code: 'PARSE_FAILED', message: 'corrupt header' }),
+  );
+  colDb.close();
+
+  // 构建只读封面资源库
+  const artDb = new DatabaseSync(artDbPath);
+  artDb.exec(`
+    CREATE TABLE local_album_artwork_resources (content_hash TEXT PRIMARY KEY, metadata TEXT NOT NULL, jpeg BLOB NOT NULL);
+    CREATE TABLE local_album_artwork_bindings (dataset_id TEXT NOT NULL, root_id TEXT NOT NULL, album_key TEXT NOT NULL, representative_track_id TEXT, content_hash TEXT, evidence TEXT NOT NULL, PRIMARY KEY(dataset_id, root_id, album_key));
+  `);
+  const hashLow = 'a'.repeat(64);
+  const hashNonSq = 'b'.repeat(64);
+  artDb.prepare('INSERT INTO local_album_artwork_resources VALUES (?, ?, ?)').run(hashLow, JSON.stringify({ original: { width: 300, height: 300 } }), Buffer.from([1, 2]));
+  artDb.prepare('INSERT INTO local_album_artwork_resources VALUES (?, ?, ?)').run(hashNonSq, JSON.stringify({ original: { width: 800, height: 400 } }), Buffer.from([1, 2]));
+  artDb.prepare('INSERT INTO local_album_artwork_bindings VALUES (?, ?, ?, ?, ?, ?)').run('ds', 'root-main', 'alb-danny', 't-danny', null, '{}');
+  artDb.prepare('INSERT INTO local_album_artwork_bindings VALUES (?, ?, ?, ?, ?, ?)').run('ds', 'root-main', 'alb-faye', 't-faye', hashLow, '{}');
+  artDb.prepare('INSERT INTO local_album_artwork_bindings VALUES (?, ?, ?, ?, ?, ?)').run('ds', 'root-main', 'alb-whole', 't-whole', hashNonSq, '{}');
+  artDb.close();
+
+  // 记录 collection.v1.sqlite 治理前 SHA-256（验证全流程绝不写入原库）
+  const beforeHash = createHash('sha256').update(fs.readFileSync(collectionDbPath)).digest('hex');
+
+  const store = new LibraryGovernanceStore(govDbPath);
+  t.after(() => store.close());
+
+  const reader = createReadOnlyLocalCatalogReader(collectionDbPath, store);
+  const pngBytes = makeMinimalPngBuffer(1000, 1000);
+  const service = new LibraryGovernanceService({
+    collectionDbPath,
+    store,
+    onGovernanceMutated: () => reader.invalidateCache?.(),
+    fetchImpl: (async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })) as unknown as typeof fetch,
+  });
+
+  // 1. 体检报告准确性
+  const h1 = service.getHealthReport(true);
+  assert.equal(h1.overlappingRootsCount, 1);
+  assert.equal(h1.overlappingDuplicateTracks, 1);
+  assert.equal(h1.wholeDiscWithSplitsTotal, 1);
+  assert.equal(h1.wholeDiscMarkedCount, 0);
+  assert.equal(h1.standaloneWholeDiscCount, 1);
+  assert.equal(h1.mojibakePendingCount, 1);
+  assert.equal(h1.artistAliasPendingCount, 2); // 王靖雯 + G.E.M. 鄧紫棋
+  assert.equal(h1.inferableMissingMetadataCount, 1); // t-danny WAV
+  assert.equal(h1.artworkMissingCount, 1);
+  assert.equal(h1.artworkLowResCount, 1);
+  assert.equal(h1.artworkNonSquareCount, 1);
+  assert.equal(h1.rejectedFilesCount, 1);
+
+  // 2. 应用整轨母带归类、乱码还原、艺人合并、WAV 缺失标签补全
+  const rWhole = service.applyFix({ kind: 'mark-whole-disc-masters' });
+  assert.equal(rWhole.affectedCount, 1);
+  const rMoji = service.applyFix({ kind: 'repair-mojibake' });
+  assert.equal(rMoji.affectedCount, 1);
+  const rAlias = service.applyFix({ kind: 'normalize-artists' });
+  assert.equal(rAlias.affectedCount, 2);
+  const rMeta = service.applyFix({ kind: 'infer-missing-metadata' });
+  assert.equal(rMeta.affectedCount, 1);
+
+  // 3. 启动极速扫头时长回填
+  service.startDurationScan();
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const durStatus = service.getDurationScanStatus();
+  assert.ok(durStatus.cachedCount >= 1, 'WAV 真实时长应已写入 duration_cache');
+
+  // 4. 验证 local-catalog-reader 已实时生效叠加层（去重子根、隐藏整轨母带、修复乱码、规范艺人、补全 WAV 标签与时长）
+  const playable = reader.listAllPlayableTracks!();
+  assert.ok(!playable.some(tr => tr.trackId === 't-dup'), '重叠子根曲目不得重复出现在推荐池');
+  assert.ok(!playable.some(tr => tr.trackId === 't-whole'), '已归类的整轨母带不得混入日常单曲推荐池');
+  const danny = playable.find(tr => tr.trackId === 't-danny');
+  assert.ok(danny, 'WAV 单曲应保留在可播曲池');
+  assert.equal(danny.audioFormat, 'WAV', '绝不将 WAV 转成 FLAC');
+  assert.equal(danny.title, '偏偏喜欢你');
+  assert.equal(danny.artists[0], '陈百强');
+  assert.equal(danny.album, '偏偏喜欢你');
+  assert.equal(danny.year, 1983);
+  assert.equal(danny.durationMs, 2000);
+
+  const faye = playable.find(tr => tr.trackId === 't-faye');
+  assert.equal(faye?.artists[0], '王菲', '王靖雯应合并至王菲');
+  const gem = playable.find(tr => tr.trackId === 't-gem');
+  assert.equal(gem?.artists[0], '邓紫棋', 'G.E.M. 鄧紫棋应合并至邓紫棋');
+  const moji = playable.find(tr => tr.trackId === 't-moji');
+  assert.equal(moji?.title, '漫步人生路');
+  assert.equal(moji?.album, '东京NHK演唱会');
+
+  // 5. 验证一键撤回（撤回艺人规范批次，王靖雯恢复原值）
+  const undoRes = service.undoBatch(rAlias.batchId);
+  assert.equal(undoRes.revertedCount, 2);
+  const playableAfterUndo = reader.listAllPlayableTracks!();
+  assert.equal(playableAfterUndo.find(tr => tr.trackId === 't-faye')?.artists[0], '王靖雯');
+
+  // 6. 验证封面安全写入 cover.png（缺图可写、默认拒绝覆盖已有封面）
+  const coverRes = await service.applyAlbumCover({
+    rootId: 'root-main',
+    relativeDir: '陈百强/1983-偏偏喜欢你',
+    imageUrl: 'https://example.test/cover.png',
+    sourceLabel: 'Test',
+    overwriteExisting: false,
+  });
+  assert.equal(coverRes.applied, true);
+  assert.equal(coverRes.width, 1000);
+  assert.ok(fs.existsSync(coverRes.filePath));
+  await assert.rejects(
+    () => service.applyAlbumCover({
+      rootId: 'root-main',
+      relativeDir: '陈百强/1983-偏偏喜欢你',
+      imageUrl: 'https://example.test/cover.png',
+      overwriteExisting: false,
+    }),
+    /已存在封面文件/u,
+  );
+
+  // 7. 铁律校验：collection.v1.sqlite 字节级零改动，WAV 原文件完好无损
+  const afterHash = createHash('sha256').update(fs.readFileSync(collectionDbPath)).digest('hex');
+  assert.equal(afterHash, beforeHash, 'collection.v1.sqlite 必须字节级零改动');
+  assert.ok(fs.existsSync(path.join(albumDanny, '01 偏偏喜欢你.wav')), 'WAV 原文件必须完好无损');
+});

@@ -2296,6 +2296,61 @@ function registerIpcHandlers(
       })
     }),
   )
+  registerPerformanceHandler('libraryGovernance:get-health', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { refresh?: unknown }
+      return supervisor.request('libraryGovernance.getHealth', {
+        ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
+      })
+    }),
+  )
+  registerPerformanceHandler('libraryGovernance:list-issues', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listIssues', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listIssues'])),
+  )
+  registerPerformanceHandler('libraryGovernance:preview-fix', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.previewFix', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.previewFix'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-fix', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyFix', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyFix'])),
+  )
+  registerPerformanceHandler('libraryGovernance:undo-batch', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.undoBatch', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.undoBatch'])),
+  )
+  registerPerformanceHandler('libraryGovernance:list-batches', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { limit?: unknown }
+      return supervisor.request('libraryGovernance.listBatches', {
+        ...(typeof p.limit === 'number' ? { limit: p.limit } : {}),
+      })
+    }),
+  )
+  registerPerformanceHandler('libraryGovernance:start-duration-scan', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startDurationScan', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-duration-scan', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopDurationScan', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:duration-scan-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getDurationScanStatus', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:list-artist-aliases', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listArtistAliases', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:upsert-artist-alias', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.upsertArtistAlias', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.upsertArtistAlias'])),
+  )
+  registerPerformanceHandler('libraryGovernance:delete-artist-alias', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.deleteArtistAlias', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.deleteArtistAlias'])),
+  )
+  registerPerformanceHandler('libraryGovernance:search-album-covers', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.searchAlbumCovers', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.searchAlbumCovers'])),
+  )
+  registerPerformanceHandler('libraryGovernance:apply-album-cover', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.applyAlbumCover', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.applyAlbumCover'])),
+  )
+  registerPerformanceHandler('libraryGovernance:set-track-role', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.setTrackRole', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.setTrackRole'])),
+  )
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )

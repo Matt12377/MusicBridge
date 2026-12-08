@@ -7,9 +7,11 @@ import {LOCAL_RELOCATION_COMMANDS} from './local-relocation.js';
 import { LOCAL_SCAN_COMMANDS } from './local-scan.js';
 import { LOCAL_CATALOG_COMMANDS, LOCAL_LIBRARY_READ_COMMANDS } from './local-catalog.js';
 import { MOUSA_DAILY35_COMMANDS } from './mousa-daily35.js';
+import { LIBRARY_GOVERNANCE_COMMANDS } from './library-governance.js';
 // IPC 名称白名单独立于业务结果与诊断合同，避免互相依赖。
 export const IPC_COMMANDS = [
   ...MOUSA_DAILY35_COMMANDS,
+  ...LIBRARY_GOVERNANCE_COMMANDS,
   ...LOCAL_ARTIST_COMMANDS,
   ...LOCAL_SOURCE_WRITES_COMMANDS,
   ...LOCAL_RELOCATION_PLAN_COMMANDS,

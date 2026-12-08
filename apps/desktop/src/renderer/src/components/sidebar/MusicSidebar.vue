@@ -382,6 +382,7 @@ const activeModule = computed<SidebarModuleId | null>(() => {
   if (
     t === 'local-hub'
     || t === 'local-library'
+    || t === 'library-governance'
     || t === 'personal-playlists'
     || t === 'mousa-daily35'
     || t === 'mousa-hearts'
@@ -408,6 +409,7 @@ const localSubBadge = computed<string | null>(() => {
   if (s.type === 'mousa-daily35') return '今日私藏'
   if (s.type === 'mousa-hearts') return '红心歌单'
   if (s.type === 'personal-playlists') return '个人歌单'
+  if (s.type === 'library-governance') return '曲库治理'
   if (s.type === 'mousa-local-channel') {
     return MOUSA_LOCAL_CHANNELS.find(c => c.id === s.channelId)?.shortTitle ?? '推荐'
   }
@@ -633,6 +635,18 @@ watch(() => props.expanded, () => {
                     <span>个人歌单</span>
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  class="sidebar-inline-tile is-governance"
+                  :class="{ selected: isSourceSelected('library-governance') }"
+                  data-inline-source="library-governance"
+                  :tabindex="isModuleOpen('local') ? 0 : -1"
+                  @click="selectSource({ type: 'library-governance' })"
+                >
+                  <SidebarIcon name="shield" :size="13" />
+                  <span>曲库治理中心</span>
+                </button>
 
                 <div class="sidebar-inline-grid2">
                   <button

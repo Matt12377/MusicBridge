@@ -76,7 +76,27 @@ import type {
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreviewsResult,
   MousaTasteProfileSummary,
+  LibraryGovernanceCommandPayloads,
+  LibraryGovernanceCommandResults,
 } from '@music-bridge/contracts'
+
+export interface LibraryGovernancePublicApi {
+  getHealth: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.getHealth']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.getHealth']>
+  listIssues: (request: LibraryGovernanceCommandPayloads['libraryGovernance.listIssues']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listIssues']>
+  previewFix: (request: LibraryGovernanceCommandPayloads['libraryGovernance.previewFix']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.previewFix']>
+  applyFix: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyFix']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyFix']>
+  undoBatch: (request: LibraryGovernanceCommandPayloads['libraryGovernance.undoBatch']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.undoBatch']>
+  listBatches: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.listBatches']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listBatches']>
+  startDurationScan: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.startDurationScan']>
+  stopDurationScan: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopDurationScan']>
+  getDurationScanStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getDurationScanStatus']>
+  listArtistAliases: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.listArtistAliases']>
+  upsertArtistAlias: (request: LibraryGovernanceCommandPayloads['libraryGovernance.upsertArtistAlias']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.upsertArtistAlias']>
+  deleteArtistAlias: (request: LibraryGovernanceCommandPayloads['libraryGovernance.deleteArtistAlias']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.deleteArtistAlias']>
+  searchAlbumCovers: (request: LibraryGovernanceCommandPayloads['libraryGovernance.searchAlbumCovers']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.searchAlbumCovers']>
+  applyAlbumCover: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyAlbumCover']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyAlbumCover']>
+  setTrackRole: (request: LibraryGovernanceCommandPayloads['libraryGovernance.setTrackRole']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.setTrackRole']>
+}
 
 export interface MousaDaily35PublicApi {
   listHearts: (request?: MousaDaily35CommandPayloads['mousaDaily35.heartsList']) => Promise<MousaHeartPlaylistPage>
@@ -202,6 +222,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   onRemoteCoreEvent: (listener: (state: RemoteCoreTunnelState) => void) => () => void
   mousaDaily35?: MousaDaily35PublicApi
   cassetteBook?: CassetteBookPublicApi
+  libraryGovernance?: LibraryGovernancePublicApi
 }
 
 /** 可选的只读能力；旧客户端仍只暴露下面的固定具名入口。 */
@@ -722,6 +743,7 @@ export function createPreloadApi(
   personalContent?: (request: import('../main/desktop-personal-content.js').DesktopPersonalContentRequest) => Promise<import('../main/desktop-personal-content.js').DesktopPersonalContentResult>,
   mousaDaily35Api?: MousaDaily35PublicApi,
   cassetteBookApi?: CassetteBookPublicApi,
+  libraryGovernanceApi?: LibraryGovernancePublicApi,
 ): MusicBridgePublicApi {
   const collectionUnavailable = async (): Promise<never> => { throw new Error('库存服务暂时不可用') }
   const legacyUnavailable = async (): Promise<never> => { throw new Error('[NOT_READY] 本地关联服务尚未就绪，请重新读取；已有记录保留。') }
@@ -939,5 +961,6 @@ export function createPreloadApi(
     ...relocationApi,
     ...(mousaDaily35Api ? { mousaDaily35: Object.freeze(mousaDaily35Api) } : {}),
     ...(cassetteBookApi ? { cassetteBook: Object.freeze(cassetteBookApi) } : {}),
+    ...(libraryGovernanceApi ? { libraryGovernance: Object.freeze(libraryGovernanceApi) } : {}),
   })
 }

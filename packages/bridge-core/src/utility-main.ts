@@ -446,6 +446,88 @@ async function dispatch(
         trackIds: p.trackIds,
       });
     }
+    case 'libraryGovernance.getHealth': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.getHealth'];
+      return runtime.libraryGovernance.getHealthReport(p.refresh === true);
+    }
+    case 'libraryGovernance.listIssues': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.listIssues'];
+      return runtime.libraryGovernance.listIssues({
+        bucket: p.bucket,
+        offset: p.offset,
+        limit: p.limit,
+        query: p.query,
+      });
+    }
+    case 'libraryGovernance.previewFix': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.previewFix'];
+      return runtime.libraryGovernance.previewFix({ kind: p.kind, limit: p.limit });
+    }
+    case 'libraryGovernance.applyFix': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.applyFix'];
+      return runtime.libraryGovernance.applyFix({ kind: p.kind, trackIds: p.trackIds });
+    }
+    case 'libraryGovernance.undoBatch': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.undoBatch'];
+      return runtime.libraryGovernance.undoBatch(p.batchId);
+    }
+    case 'libraryGovernance.listBatches': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.listBatches'];
+      return { batches: runtime.libraryGovernance.listBatches(p.limit) };
+    }
+    case 'libraryGovernance.startDurationScan': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.startDurationScan();
+    }
+    case 'libraryGovernance.stopDurationScan': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.stopDurationScan();
+    }
+    case 'libraryGovernance.getDurationScanStatus': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getDurationScanStatus();
+    }
+    case 'libraryGovernance.listArtistAliases': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return { rules: runtime.libraryGovernance.listArtistAliases() };
+    }
+    case 'libraryGovernance.upsertArtistAlias': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.upsertArtistAlias'];
+      return { rule: runtime.libraryGovernance.upsertArtistAlias(p.aliasDisplay, p.canonicalName) };
+    }
+    case 'libraryGovernance.deleteArtistAlias': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.deleteArtistAlias'];
+      return { deleted: runtime.libraryGovernance.deleteArtistAlias(p.aliasKey) };
+    }
+    case 'libraryGovernance.searchAlbumCovers': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.searchAlbumCovers'];
+      return { candidates: await runtime.libraryGovernance.searchAlbumCovers({ query: p.query, artist: p.artist, album: p.album }) };
+    }
+    case 'libraryGovernance.applyAlbumCover': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.applyAlbumCover'];
+      return runtime.libraryGovernance.applyAlbumCover({
+        rootId: p.rootId,
+        relativeDir: p.relativeDir,
+        imageUrl: p.imageUrl,
+        sourceLabel: p.sourceLabel,
+        overwriteExisting: p.overwriteExisting,
+      });
+    }
+    case 'libraryGovernance.setTrackRole': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.setTrackRole'];
+      return runtime.libraryGovernance.setTrackRole(p.trackId, p.role);
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':

@@ -30,9 +30,11 @@ import MousaHeartsView from './components/views/MousaHeartsView.vue'
 import MousaDaily35View from './components/views/MousaDaily35View.vue'
 import MousaLocalChannelView from './components/views/MousaLocalChannelView.vue'
 import LocalMusicHubView from './components/views/LocalMusicHubView.vue'
+import LibraryGovernanceView from './components/views/LibraryGovernanceView.vue'
 import RoonHubView from './components/views/RoonHubView.vue'
 import NeteaseHubView from './components/views/NeteaseHubView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
+import { useLibraryGovernance } from './composables/application/useLibraryGovernance.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import { createMousaArtworkResolver, mousaArtworkKey } from './mousa-artwork-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
@@ -1307,7 +1309,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-hub': '本地音乐', 'roon-hub': 'Roon 曲库', 'netease-hub': '网易云音乐',
-  'local-library': '本地音乐', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
+  'local-library': '本地音乐', 'library-governance': '曲库治理中心', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
   'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏', 'mousa-local-channel': '本地推荐歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
@@ -1765,6 +1767,32 @@ async function playAllDailyRecommendations(): Promise<void> {
 
 const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
 const mousaArtwork = createMousaArtworkResolver(() => window.musicBridge.mousaDaily35)
+const libraryGovernance = useLibraryGovernance({
+  api: window.musicBridge.libraryGovernance,
+  onMutated: () => {
+    void mousaDaily35.loadLocalChannelPreviews()
+  },
+})
+const removingGovernanceRootId = ref('')
+async function removeOverlappingGovernanceRoot(rootId: string): Promise<void> {
+  if (!rootId || removingGovernanceRootId.value) return
+  removingGovernanceRootId.value = rootId
+  try {
+    if (!workbenchLibrary.state.value) {
+      await workbenchLibrary.read()
+    }
+    const ok = await workbenchLibrary.remove([rootId])
+    if (ok) {
+      showToast('已安全移除重复子目录登记（磁盘原始文件全部保留）')
+    }
+    await libraryGovernance.loadHealth(true)
+    void mousaDaily35.loadLocalChannelPreviews()
+  } catch (error) {
+    recordActionError(error)
+  } finally {
+    removingGovernanceRootId.value = ''
+  }
+}
 let mousaHeartsQueryTimer: ReturnType<typeof setTimeout> | undefined
 
 provide(mousaArtworkKey, mousaArtwork)
@@ -1818,9 +1846,14 @@ watch([currentView, desktopReadReady, () => sidebar.activeSource.value], ([view,
   if (view === 'home' || view === 'local-hub') {
     void mousaDaily35.preloadHeartIndex()
     void mousaDaily35.loadLocalChannelPreviews()
+    if (view === 'local-hub' && !libraryGovernance.health.value && !libraryGovernance.healthLoading.value) {
+      void libraryGovernance.loadHealth(false)
+    }
     if (!mousaDaily35.daily35Issue.value && !mousaDaily35.daily35Loading.value) {
       void mousaDaily35.loadDaily35()
     }
+  } else if (view === 'library-governance') {
+    void libraryGovernance.loadHealth(!libraryGovernance.health.value)
   } else if (view === 'mousa-hearts') {
     void mousaDaily35.loadHearts({ offset: 0 })
   } else if (view === 'mousa-daily35') {
@@ -2643,7 +2676,9 @@ onUnmounted(() => {
           :hearts-total="mousaDaily35.heartsPage.value.total"
           :channel-previews="mousaDaily35.localChannelPreviews.value"
           :local-album-count="albumBrowser.snapshot.value.total || undefined"
+          :governance-health="libraryGovernance.health.value"
           @open-local-library="navigateCatalogSource({ type: 'local-library' })"
+          @open-library-governance="navigateCatalogSource({ type: 'library-governance' })"
           @open-personal-playlists="navigateCatalogSource({ type: 'personal-playlists' })"
           @open-daily35="navigateCatalogSource({ type: 'mousa-daily35' })"
           @play-daily35="playDaily35FromHub"
@@ -2651,6 +2686,55 @@ onUnmounted(() => {
           @play-hearts="playHeartsFromHub"
           @open-channel="selectLocalChannel"
           @play-channel="playLocalChannelFromHub"
+        />
+
+        <LibraryGovernanceView
+          v-else-if="currentView === 'library-governance'"
+          :health="libraryGovernance.health.value"
+          :health-loading="libraryGovernance.healthLoading.value"
+          :health-error="libraryGovernance.healthError.value"
+          :active-bucket="libraryGovernance.activeBucket.value"
+          :issue-page="libraryGovernance.issuePage.value"
+          :issue-loading="libraryGovernance.issueLoading.value"
+          :issue-query="libraryGovernance.issueQuery.value"
+          :preview="libraryGovernance.preview.value"
+          :preview-loading="libraryGovernance.previewLoading.value"
+          :applying-fix="libraryGovernance.applyingFix.value"
+          :undoing-batch-id="libraryGovernance.undoingBatchId.value"
+          :action-notice="libraryGovernance.actionNotice.value"
+          :action-error="libraryGovernance.actionError.value"
+          :artist-aliases="libraryGovernance.artistAliases.value"
+          :aliases-loading="libraryGovernance.aliasesLoading.value"
+          :cover-target="libraryGovernance.coverTarget.value"
+          :cover-search-query="libraryGovernance.coverSearchQuery.value"
+          :cover-candidates="libraryGovernance.coverCandidates.value"
+          :cover-searching="libraryGovernance.coverSearching.value"
+          :cover-applying-url="libraryGovernance.coverApplyingUrl.value"
+          :cover-overwrite-existing="libraryGovernance.coverOverwriteExisting.value"
+          :duration-job="libraryGovernance.durationJob.value"
+          :removing-root-id="removingGovernanceRootId"
+          @back="navigateCatalogSource({ type: 'local-hub' })"
+          @refresh="libraryGovernance.loadHealth(true)"
+          @select-bucket="libraryGovernance.selectBucket"
+          @search-issues="libraryGovernance.searchIssues"
+          @load-more="libraryGovernance.loadMoreIssues"
+          @open-preview="libraryGovernance.openPreview"
+          @close-preview="libraryGovernance.closePreview"
+          @confirm-apply-fix="libraryGovernance.confirmApplyFix"
+          @undo-batch="libraryGovernance.undoBatch"
+          @start-duration-scan="libraryGovernance.startDurationScan"
+          @stop-duration-scan="libraryGovernance.stopDurationScan"
+          @load-artist-aliases="libraryGovernance.loadArtistAliases"
+          @add-artist-alias="p => libraryGovernance.addArtistAlias(p.aliasDisplay, p.canonicalName)"
+          @remove-artist-alias="libraryGovernance.removeArtistAlias"
+          @toggle-track-role="libraryGovernance.toggleTrackRole"
+          @open-cover-picker="libraryGovernance.openCoverPicker"
+          @close-cover-picker="libraryGovernance.closeCoverPicker"
+          @update:cover-search-query="libraryGovernance.coverSearchQuery.value = $event"
+          @update:cover-overwrite-existing="libraryGovernance.coverOverwriteExisting.value = $event"
+          @search-covers="libraryGovernance.searchCovers()"
+          @apply-cover="libraryGovernance.applyCover"
+          @remove-overlapping-root="removeOverlappingGovernanceRoot"
         />
 
         <RoonHubView

@@ -34,6 +34,10 @@ import {
   MousaDaily35Service,
   RecommendationsStore,
 } from './recommendations/index.js';
+import {
+  LibraryGovernanceService,
+  LibraryGovernanceStore,
+} from './governance/index.js';
 import { createDatasetCommandBoundary, type DatasetIdentity } from './recording/dataset-identity.js';
 import type { ArchiveContentBinding } from './recording/backup-package.js';
 import type { RootCapability } from './recording/source-files.js';
@@ -219,6 +223,7 @@ export interface CoreRuntime {
   checkFavorite(descriptor: FavoriteEntityDescriptor): Promise<{ favorite: boolean }>;
   setFavorite(descriptor: FavoriteEntityDescriptor, favorite: boolean): Promise<{ favorite: boolean; item?: FavoriteRecord }>;
   mousaDaily35?: MousaDaily35Service;
+  libraryGovernance?: LibraryGovernanceService;
   getLyrics(trackId: string): Promise<LyricsSnapshot>;
   updateRoonDisplayLyrics(event: RoonDisplayLyricsEvent): Promise<{ applied: boolean }>;
   getLocalLyricsMatch(): LocalLyricsMatchSnapshot;
@@ -306,6 +311,7 @@ export interface BridgeRuntimeOptions {
   favoriteRepository?: LocalFavoriteRepository;
   lyricsMatchRepository?: LyricsMatchRepository;
   recommendationsDbPath?: string;
+  governanceDbPath?: string;
 }
 
 function publicRoonStatus(
@@ -476,8 +482,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   );
   const recommendationsDbPath = options.recommendationsDbPath
     ?? (options.favoriteRepository ? ':memory:' : path.join(process.cwd(), 'recommendations.v1.sqlite'));
+  const governanceDbPath = options.governanceDbPath
+    ?? (options.favoriteRepository ? ':memory:' : path.join(process.cwd(), 'library-governance.v1.sqlite'));
+  const collectionDbPath = path.join(process.cwd(), 'collection.v1.sqlite');
   let recommendationsStore: RecommendationsStore | undefined;
   let mousaDaily35: MousaDaily35Service | undefined;
+  let governanceStore: LibraryGovernanceStore | undefined;
+  let libraryGovernance: LibraryGovernanceService | undefined;
   const resolveDaily35AccountDomain = (): string => {
     if (!netease.configured) return 'local-default';
     if (accountState.status === 'ready' && accountState.profile?.displayName) {
@@ -486,8 +497,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     return 'netease-authorized';
   };
   try {
+    governanceStore = new LibraryGovernanceStore(governanceDbPath);
+  } catch {
+    governanceStore = undefined;
+  }
+  try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
-    const localCatalogReader = createReadOnlyLocalCatalogReader(path.join(process.cwd(), 'collection.v1.sqlite'));
+    const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
     mousaDaily35 = new MousaDaily35Service({
       store: recommendationsStore,
       getAccountDomain: resolveDaily35AccountDomain,
@@ -496,9 +512,30 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       localCatalog: localCatalogReader,
       ...(options.now ? { now: options.now } : {}),
     });
+    if (governanceStore) {
+      libraryGovernance = new LibraryGovernanceService({
+        collectionDbPath,
+        store: governanceStore,
+        netease,
+        onGovernanceMutated: () => {
+          localCatalogReader.invalidateCache?.();
+        },
+      });
+    }
   } catch {
     recommendationsStore = undefined;
     mousaDaily35 = undefined;
+  }
+  if (!libraryGovernance && governanceStore) {
+    try {
+      libraryGovernance = new LibraryGovernanceService({
+        collectionDbPath,
+        store: governanceStore,
+        netease,
+      });
+    } catch {
+      libraryGovernance = undefined;
+    }
   }
   const lyricsMatchRepository = options.lyricsMatchRepository ?? createLyricsMatchRepository();
   const matchCache = createMatchCache();
@@ -1330,6 +1367,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       shutdownFlight = Promise.resolve().then(async () => {
         try { await cleanup();if(sealFailed)throw sealError; }
         finally {
+          try { await libraryGovernance?.shutdown(); } catch { /* ignore */ }
+          try { governanceStore?.close(); } catch { /* ignore */ }
           try { recommendationsStore?.close(); } catch { /* ignore */ }
           performanceMonitor.dispose();
           runtime = 'stopped';
@@ -1708,6 +1747,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       return { favorite, ...(item !== undefined ? { item } : {}) };
     },
     ...(mousaDaily35 ? { mousaDaily35 } : {}),
+    ...(libraryGovernance ? { libraryGovernance } : {}),
 
     listZones: () => roon.listZones().map((zone) => ({
       zoneId: zone.zone_id,

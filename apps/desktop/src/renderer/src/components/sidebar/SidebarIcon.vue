@@ -8,7 +8,7 @@ const icons = {
   cassette: 'cassette', record: 'record-circle', settings: 'sliders', refresh: 'arrow-clockwise',
   vinyl: 'vinyl', people: 'people', collection: 'collection', bookmark: 'bookmark-heart',
   'music-list': 'music-note-list', sparkles: 'stars',
-  hdd: 'hdd', cloud: 'cloud', folder: 'folder2-open', disc: 'disc', broadcast: 'broadcast',
+  hdd: 'hdd', cloud: 'cloud', folder: 'folder2-open', disc: 'disc', broadcast: 'broadcast', shield: 'shield-check',
 } as const
 withDefaults(defineProps<{ name: keyof typeof icons; size?: number }>(), { size: 16 })
 </script>

@@ -1,0 +1,1458 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  AlbumSummary,
+  LibraryGovernanceArtistAliasRule,
+  LibraryGovernanceBatchReceipt,
+  LibraryGovernanceBatchSummary,
+  LibraryGovernanceBucket,
+  LibraryGovernanceCoverCandidate,
+  LibraryGovernanceDurationJobStatus,
+  LibraryGovernanceFixKind,
+  LibraryGovernanceFixPreview,
+  LibraryGovernanceHealthReport,
+  LibraryGovernanceIssueItem,
+  LibraryGovernanceIssuePage,
+  LibraryGovernanceRootSummary,
+  LibraryGovernanceTrackRole,
+  Page,
+  PageRequest,
+} from '@music-bridge/contracts';
+import { parseAudioHeaderDuration } from './duration-scanner.js';
+import { repairMojibake } from './mojibake.js';
+import { inferMissingTrackMetadata } from './path-metadata-parser.js';
+import {
+  LibraryGovernanceStore,
+  normalizeArtistAliasKey,
+  type ArtworkOverrideRecord,
+  type DurationCacheRecord,
+  type TrackGovernanceOverlayRecord,
+} from './store.js';
+
+export interface GovernanceNeteaseAlbumSearchPort {
+  searchAlbums(query: string, page: PageRequest): Promise<Page<AlbumSummary>>;
+}
+
+interface RawRoot {
+  rootId: string;
+  sourceRootId: string;
+  label: string;
+  path: string;
+  overlappedByRootId?: string;
+  overlappedByPath?: string;
+}
+
+interface RawTrack {
+  trackId: string;
+  assetId: string;
+  rootId: string;
+  rootPath: string;
+  rootLabel: string;
+  relative: string;
+  dirKey: string;
+  audioFormat: string;
+  isCueSegment: boolean;
+  rawTitle?: string;
+  rawArtist?: string;
+  rawAlbum?: string;
+  rawYear?: number;
+  rawDurationMs?: number;
+}
+
+interface RawArtworkIssue {
+  albumKey: string;
+  rootId: string;
+  relativeDir: string;
+  albumName?: string;
+  artistName?: string;
+  contentHash?: string;
+  width?: number;
+  height?: number;
+  kind: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork';
+  reason: string;
+}
+
+interface GovernanceSnapshot {
+  computedAt: number;
+  health: LibraryGovernanceHealthReport;
+  buckets: Record<LibraryGovernanceBucket, LibraryGovernanceIssueItem[]>;
+  pendingWholeDiscPatches: Array<{ trackId: string; role: 'whole_disc_master'; confidence: number; ruleSource: string }>;
+  pendingMojibakePatches: Array<{
+    trackId: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    confidence: number;
+    ruleSource: string;
+  }>;
+  pendingArtistPatches: Array<{
+    trackId: string;
+    canonicalArtist: string;
+    confidence: number;
+    ruleSource: string;
+  }>;
+  pendingMissingMetaPatches: Array<{
+    trackId: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    year?: number;
+    language?: string;
+    region?: string;
+    editionKind?: string;
+    confidence: number;
+    ruleSource: string;
+  }>;
+  durationTargets: Array<{ assetId: string; relative: string; fullPath: string }>;
+  rootsById: Map<string, RawRoot>;
+}
+
+const SNAPSHOT_TTL_MS = 3 * 60 * 1000;
+const EXISTING_COVER_FILENAMES = ['cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png', 'front.jpg', 'front.png'];
+
+function safeJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function getRelativeDir(relative: string): string {
+  const idx = relative.lastIndexOf('/');
+  return idx >= 0 ? relative.slice(0, idx) : '';
+}
+
+function inferFormat(relative: string): string {
+  const ext = path.extname(relative).replace(/^\./u, '').toUpperCase();
+  return ext || 'UNKNOWN';
+}
+
+function inspectImageHeader(buf: Buffer): { mime: 'image/jpeg' | 'image/png'; ext: '.jpg' | '.png'; width: number; height: number } | null {
+  if (buf.length < 24) return null;
+  // PNG signature
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0 && width <= 16_000 && height <= 16_000) {
+      return { mime: 'image/png', ext: '.png', width, height };
+    }
+    return null;
+  }
+  // JPEG signature
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    for (let i = 0; i < 512 && offset + 4 < buf.length; i += 1) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      const marker = buf[offset++];
+      if (marker === undefined || marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > buf.length) break;
+      const len = buf.readUInt16BE(offset);
+      if (len < 2 || offset + len > buf.length) break;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc && len >= 7) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0 && width <= 16_000 && height <= 16_000) {
+          return { mime: 'image/jpeg', ext: '.jpg', width, height };
+        }
+      }
+      offset += len;
+    }
+    return { mime: 'image/jpeg', ext: '.jpg', width: 600, height: 600 };
+  }
+  return null;
+}
+
+function mostCommonString(counts: Map<string, number>, minRatio = 0.6): string | undefined {
+  let total = 0;
+  let bestKey: string | undefined;
+  let bestVal = 0;
+  for (const [k, v] of counts.entries()) {
+    total += v;
+    if (v > bestVal) {
+      bestVal = v;
+      bestKey = k;
+    }
+  }
+  if (!bestKey || total === 0) return undefined;
+  return bestVal / total >= minRatio ? bestKey : undefined;
+}
+
+function mostCommonNumber(counts: Map<number, number>, minRatio = 0.6): number | undefined {
+  let total = 0;
+  let bestKey: number | undefined;
+  let bestVal = 0;
+  for (const [k, v] of counts.entries()) {
+    total += v;
+    if (v > bestVal) {
+      bestVal = v;
+      bestKey = k;
+    }
+  }
+  if (bestKey === undefined || total === 0) return undefined;
+  return bestVal / total >= minRatio ? bestKey : undefined;
+}
+
+export interface LibraryGovernanceServiceOptions {
+  collectionDbPath: string;
+  store: LibraryGovernanceStore;
+  netease?: GovernanceNeteaseAlbumSearchPort | undefined;
+  onGovernanceMutated?: (() => void) | undefined;
+  fetchImpl?: typeof fetch | undefined;
+}
+
+/**
+ * 本地曲库非破坏性治理服务：
+ * - 严格只读 collection.v1.sqlite 与 album-artwork-resources.sqlite，绝不修改原库结构与音频文件格式；
+ * - 绝不将 WAV 转为 FLAC；绝不删除或移动整轨母带文件（供录音模块复用）；
+ * - 全部治理结果写入独立 library-governance.v1.sqlite，每批操作均支持一键撤回。
+ */
+export class LibraryGovernanceService {
+  private readonly collectionDbPath: string;
+  private readonly artworkDbPath: string;
+  private readonly store: LibraryGovernanceStore;
+  private readonly netease?: GovernanceNeteaseAlbumSearchPort | undefined;
+  private readonly onGovernanceMutated?: (() => void) | undefined;
+  private readonly fetchImpl: typeof fetch;
+
+  private cachedSnapshot: GovernanceSnapshot | null = null;
+  private durationJobAbort = false;
+  private durationJobPromise: Promise<void> | null = null;
+  private durationJobStatus: LibraryGovernanceDurationJobStatus = {
+    state: 'idle',
+    totalTracks: 0,
+    cachedCount: 0,
+    scannedInRun: 0,
+    resolvedInRun: 0,
+    skippedInRun: 0,
+    updatedAt: Date.now(),
+  };
+
+  constructor(options: LibraryGovernanceServiceOptions) {
+    this.collectionDbPath = options.collectionDbPath;
+    this.artworkDbPath = options.collectionDbPath ? `${options.collectionDbPath}.album-artwork-resources.sqlite` : '';
+    this.store = options.store;
+    this.netease = options.netease;
+    this.onGovernanceMutated = options.onGovernanceMutated;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  invalidate(): void {
+    this.cachedSnapshot = null;
+  }
+
+  async shutdown(): Promise<void> {
+    this.durationJobAbort = true;
+    if (this.durationJobPromise) {
+      try {
+        await this.durationJobPromise;
+      } catch {
+        // ignore shutdown abort
+      }
+    }
+  }
+
+  private withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T {
+    if (!dbPath || !fs.existsSync(dbPath)) return fallback;
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 1000;');
+      return fn(db);
+    } catch {
+      return fallback;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private getSnapshot(forceRefresh = false): GovernanceSnapshot {
+    const now = Date.now();
+    if (!forceRefresh && this.cachedSnapshot && now - this.cachedSnapshot.computedAt < SNAPSHOT_TTL_MS) {
+      return {
+        ...this.cachedSnapshot,
+        health: {
+          ...this.cachedSnapshot.health,
+          durationJob: { ...this.durationJobStatus },
+          recentBatches: this.store.listBatches(15),
+        },
+      };
+    }
+
+    const overlays = this.store.getAllOverlays();
+    const durations = this.store.getAllDurations();
+    const artworkOverrides = this.store.getAllArtworkOverrides();
+    const aliasRules = this.store.listArtistAliases();
+    const aliasByKey = new Map<string, LibraryGovernanceArtistAliasRule>();
+    for (const r of aliasRules) {
+      aliasByKey.set(r.aliasKey, r);
+    }
+
+    // 1. 从只读 collection.v1.sqlite 读取根目录、音轨、CUE 引用、被拒文件
+    const rawRoots: RawRoot[] = [];
+    const rawTracks: RawTrack[] = [];
+    const cueAssetTrackCounts = new Map<string, number>();
+    const rejectedIssues: LibraryGovernanceIssueItem[] = [];
+    const rejectedByReason: Record<string, number> = {};
+
+    this.withReadOnlyDb(this.collectionDbPath, undefined, db => {
+      // Roots
+      try {
+        const rootRows = db.prepare(`
+          SELECT lcr.id AS root_id, lcr.source_root_id, lcr.data AS lcr_data, sr.data AS sr_data
+          FROM local_catalog_roots lcr
+          JOIN source_roots sr ON sr.id = lcr.source_root_id
+        `).all() as Array<{ root_id: string; source_root_id: string; lcr_data: string; sr_data: string }>;
+        for (const row of rootRows) {
+          const sr = safeJson<{ path?: string; label?: string }>(row.sr_data, {});
+          const lcr = safeJson<{ label?: string }>(row.lcr_data, {});
+          const rootPath = typeof sr.path === 'string' ? sr.path.replace(/\/+$/u, '') : '';
+          const label = (typeof lcr.label === 'string' && lcr.label.trim())
+            || (typeof sr.label === 'string' && sr.label.trim())
+            || path.basename(rootPath)
+            || row.root_id;
+          rawRoots.push({
+            rootId: row.root_id,
+            sourceRootId: row.source_root_id,
+            label,
+            path: rootPath,
+          });
+        }
+      } catch {
+        // 最小测试库可能无 source_roots 表
+      }
+
+      // 检测重叠嵌套子根（例如 华语/Beyond 嵌套在 华语 下）
+      for (const child of rawRoots) {
+        if (!child.path) continue;
+        for (const parent of rawRoots) {
+          if (parent.rootId === child.rootId || !parent.path) continue;
+          if (child.path.startsWith(`${parent.path}/`)) {
+            if (!child.overlappedByPath || parent.path.length < child.overlappedByPath.length) {
+              child.overlappedByRootId = parent.rootId;
+              child.overlappedByPath = parent.path;
+            }
+          }
+        }
+      }
+
+      const rootById = new Map(rawRoots.map(r => [r.rootId, r]));
+
+      // CUE 引用的 asset_id 及被几首 CUE 曲目指向（>= 2 说明是整轨镜像文件）
+      try {
+        const cueRows = db.prepare(
+          'SELECT asset_id, COUNT(*) AS cnt FROM local_cue_tracks GROUP BY asset_id',
+        ).all() as Array<{ asset_id: string; cnt: number }>;
+        for (const cr of cueRows) {
+          cueAssetTrackCounts.set(cr.asset_id, Number(cr.cnt) || 0);
+        }
+      } catch {
+        // local_cue_tracks 不存在时跳过
+      }
+
+      // 全量曲目
+      const trackRows = db.prepare(`
+        SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+               o.data AS obs_data, ov.data AS override_data
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        JOIN local_catalog_observations o ON o.track_id = t.id
+        LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+      `).all() as Array<{
+        id: string;
+        asset_id: string;
+        track_data: string;
+        root_id: string;
+        relative: string;
+        obs_data: string;
+        override_data: string | null;
+      }>;
+
+      for (const r of trackRows) {
+        const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
+        const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
+        const ovJson = safeJson<{ fields?: Record<string, { action?: string; value?: string }> }>(r.override_data, {});
+        const fields = obsJson.fields ?? {};
+        const pick = (key: string): string | undefined => {
+          const ov = ovJson.fields?.[key];
+          if (ov?.action === 'set' && typeof ov.value === 'string') return ov.value.trim() || undefined;
+          if (ov?.action === 'clear') return undefined;
+          const v = fields[key];
+          return typeof v === 'string' ? v.trim() || undefined : undefined;
+        };
+
+        const rawArtists = Array.isArray(fields.artists)
+          ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          : [];
+        const rawArtist = rawArtists[0] ?? pick('artist') ?? pick('albumArtist');
+        const rawTitle = pick('title');
+        const rawAlbum = pick('album');
+        const yearStr = pick('year');
+        const yearNum = yearStr ? Number.parseInt(yearStr.slice(0, 4), 10) : NaN;
+        const rawYear = Number.isSafeInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100 ? yearNum : undefined;
+        const durRaw = fields.durationMs ?? fields.duration_ms;
+        const rawDurationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0
+          ? Math.round(durRaw)
+          : undefined;
+
+        const root = rootById.get(r.root_id);
+        const dirRel = getRelativeDir(r.relative);
+
+        rawTracks.push({
+          trackId: r.id,
+          assetId: r.asset_id,
+          rootId: r.root_id,
+          rootPath: root?.path ?? '',
+          rootLabel: root?.label ?? r.root_id,
+          relative: r.relative,
+          dirKey: `${r.root_id}\0${dirRel}`,
+          audioFormat: inferFormat(r.relative),
+          isCueSegment: trackJson.segment !== null && trackJson.segment !== undefined,
+          ...(rawTitle ? { rawTitle } : {}),
+          ...(rawArtist ? { rawArtist } : {}),
+          ...(rawAlbum ? { rawAlbum } : {}),
+          ...(rawYear !== undefined ? { rawYear } : {}),
+          ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
+        });
+      }
+
+      // 扫描被拒文件
+      try {
+        const rejRows = db.prepare(`
+          SELECT library_root_id, relative, data
+          FROM local_scan_file_state
+          WHERE json_extract(data, '$.outcome') = 'rejected'
+        `).all() as Array<{ library_root_id: string; relative: string; data: string }>;
+        for (const rr of rejRows) {
+          const d = safeJson<{ code?: string; reason?: string; message?: string }>(rr.data, {});
+          const code = d.code || d.reason || 'REJECTED';
+          rejectedByReason[code] = (rejectedByReason[code] ?? 0) + 1;
+          rejectedIssues.push({
+            id: `rej:${rr.library_root_id}:${rr.relative}`,
+            bucket: 'rejected-files',
+            rootId: rr.library_root_id,
+            relativePath: rr.relative,
+            audioFormat: inferFormat(rr.relative),
+            reason: code,
+            ...(d.message ? { detail: d.message } : {}),
+          });
+        }
+      } catch {
+        // 表不存在时忽略
+      }
+    });
+
+    const rootsById = new Map(rawRoots.map(r => [r.rootId, r]));
+    const overlappedRootIds = new Set(rawRoots.filter(r => Boolean(r.overlappedByRootId)).map(r => r.rootId));
+
+    // 统计各根目录曲目数、格式分布、目录内音频数与同目录兄弟共识
+    const rootTrackCounts = new Map<string, number>();
+    const formats: Record<string, number> = {};
+    const dirFileCount = new Map<string, number>();
+    const dirWholeDiscCount = new Map<string, number>();
+    const dirArtists = new Map<string, Map<string, number>>();
+    const dirAlbums = new Map<string, Map<string, number>>();
+    const dirYears = new Map<string, Map<number, number>>();
+    const trackById = new Map<string, RawTrack>();
+
+    for (const t of rawTracks) {
+      trackById.set(t.trackId, t);
+      rootTrackCounts.set(t.rootId, (rootTrackCounts.get(t.rootId) ?? 0) + 1);
+      if (overlappedRootIds.has(t.rootId)) continue;
+
+      formats[t.audioFormat] = (formats[t.audioFormat] ?? 0) + 1;
+      if (!t.isCueSegment) {
+        dirFileCount.set(t.dirKey, (dirFileCount.get(t.dirKey) ?? 0) + 1);
+        const cueTracks = cueAssetTrackCounts.get(t.assetId) ?? 0;
+        if (cueTracks >= 2) {
+          dirWholeDiscCount.set(t.dirKey, (dirWholeDiscCount.get(t.dirKey) ?? 0) + 1);
+        }
+      }
+
+      const ov = overlays.get(t.trackId);
+      const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+      const effAlbum = ov?.album ?? t.rawAlbum;
+      const effYear = ov?.year ?? t.rawYear;
+
+      if (effArtist && !repairMojibake(effArtist)) {
+        let m = dirArtists.get(t.dirKey);
+        if (!m) { m = new Map(); dirArtists.set(t.dirKey, m); }
+        m.set(effArtist, (m.get(effArtist) ?? 0) + 1);
+      }
+      if (effAlbum && !repairMojibake(effAlbum)) {
+        let m = dirAlbums.get(t.dirKey);
+        if (!m) { m = new Map(); dirAlbums.set(t.dirKey, m); }
+        m.set(effAlbum, (m.get(effAlbum) ?? 0) + 1);
+      }
+      if (effYear !== undefined) {
+        let m = dirYears.get(t.dirKey);
+        if (!m) { m = new Map(); dirYears.set(t.dirKey, m); }
+        m.set(effYear, (m.get(effYear) ?? 0) + 1);
+      }
+    }
+
+    const rootSummaries: LibraryGovernanceRootSummary[] = rawRoots.map(r => ({
+      rootId: r.rootId,
+      sourceRootId: r.sourceRootId,
+      label: r.label,
+      path: r.path,
+      trackCount: rootTrackCounts.get(r.rootId) ?? 0,
+      ...(r.overlappedByRootId ? { overlappedByRootId: r.overlappedByRootId } : {}),
+      ...(r.overlappedByPath ? { overlappedByPath: r.overlappedByPath } : {}),
+    }));
+
+    const overlappingRootIssues: LibraryGovernanceIssueItem[] = rootSummaries
+      .filter(r => Boolean(r.overlappedByRootId))
+      .map(r => ({
+        id: `root:${r.rootId}`,
+        bucket: 'overlapping-roots',
+        rootId: r.rootId,
+        relativePath: r.path,
+        title: r.label,
+        reason: `嵌套在父目录「${r.overlappedByPath}」内，造成 ${r.trackCount.toLocaleString()} 首重复登记`,
+        detail: `仅从曲库目录配置中安全移除重复子根，绝不删除磁盘上的任何音频文件`,
+      }));
+    const overlappingDuplicateTracks = rootSummaries
+      .filter(r => Boolean(r.overlappedByRootId))
+      .reduce((acc, r) => acc + r.trackCount, 0);
+
+    // 初始化桶与待应用补丁
+    const buckets: Record<LibraryGovernanceBucket, LibraryGovernanceIssueItem[]> = {
+      'overlapping-roots': overlappingRootIssues,
+      'whole-disc-with-splits': [],
+      'standalone-whole-disc': [],
+      mojibake: [],
+      'artist-aliases': [],
+      'missing-metadata': [],
+      'missing-artwork': [],
+      'low-res-artwork': [],
+      'non-square-artwork': [],
+      'rejected-files': rejectedIssues,
+    };
+
+    const pendingWholeDiscPatches: GovernanceSnapshot['pendingWholeDiscPatches'] = [];
+    const pendingMojibakePatches: GovernanceSnapshot['pendingMojibakePatches'] = [];
+    const pendingArtistPatches: GovernanceSnapshot['pendingArtistPatches'] = [];
+    const pendingMissingMetaPatches: GovernanceSnapshot['pendingMissingMetaPatches'] = [];
+    const durationTargets: GovernanceSnapshot['durationTargets'] = [];
+
+    let totalPrimaryTracks = 0;
+    let effectivePlayableTracks = 0;
+    let wholeDiscWithSplitsTotal = 0;
+    let wholeDiscMarkedCount = 0;
+    let standaloneWholeDiscCount = 0;
+    let mojibakeFixedCount = 0;
+    let artistAliasAppliedCount = 0;
+    let missingTitleCount = 0;
+    let missingArtistCount = 0;
+    let missingAlbumCount = 0;
+    let missingYearCount = 0;
+    let durationResolvedCount = 0;
+    let durationMissingCount = 0;
+    const seenDurationAsset = new Set<string>();
+
+    for (const t of rawTracks) {
+      if (overlappedRootIds.has(t.rootId)) continue;
+      totalPrimaryTracks += 1;
+
+      const ov: TrackGovernanceOverlayRecord | undefined = overlays.get(t.trackId);
+      const cueTrackCount = cueAssetTrackCounts.get(t.assetId) ?? 0;
+      const isWholeDiscImage = !t.isCueSegment && cueTrackCount >= 2;
+      const totalInDir = dirFileCount.get(t.dirKey) ?? 1;
+      const wholeCountInDir = dirWholeDiscCount.get(t.dirKey) ?? 0;
+      const splitSiblings = Math.max(0, totalInDir - wholeCountInDir);
+      const role: LibraryGovernanceTrackRole = ov?.role ?? 'playable_track';
+
+      if (isWholeDiscImage) {
+        if (splitSiblings >= 2) {
+          wholeDiscWithSplitsTotal += 1;
+          const isMarked = role === 'whole_disc_master';
+          if (isMarked) wholeDiscMarkedCount += 1;
+          else {
+            pendingWholeDiscPatches.push({
+              trackId: t.trackId,
+              role: 'whole_disc_master',
+              confidence: 0.99,
+              ruleSource: 'cue-coexists-with-splits',
+            });
+          }
+          const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+          const effAlbum = ov?.album ?? t.rawAlbum;
+          buckets['whole-disc-with-splits'].push({
+            id: `wd:${t.trackId}`,
+            bucket: 'whole-disc-with-splits',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            title: ov?.title ?? t.rawTitle ?? path.basename(t.relative),
+            ...(effArtist ? { artist: effArtist } : {}),
+            ...(effAlbum ? { album: effAlbum } : {}),
+            role,
+            applied: isMarked,
+            confidence: 0.99,
+            reason: `CUE 指向 ${cueTrackCount} 首且同目录已有 ${splitSiblings} 首分轨；保留原文件供录音模块使用`,
+          });
+        } else {
+          standaloneWholeDiscCount += 1;
+          const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+          const effAlbum = ov?.album ?? t.rawAlbum;
+          buckets['standalone-whole-disc'].push({
+            id: `swd:${t.trackId}`,
+            bucket: 'standalone-whole-disc',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            title: ov?.title ?? t.rawTitle ?? path.basename(t.relative),
+            ...(effArtist ? { artist: effArtist } : {}),
+            ...(effAlbum ? { album: effAlbum } : {}),
+            role,
+            applied: role === 'whole_disc_master',
+            confidence: 0.95,
+            reason: `独立整轨专辑（CUE 含 ${cueTrackCount} 首），可直接用于录音模块或保持原格式`,
+          });
+        }
+      }
+
+      if (role === 'whole_disc_master') {
+        // 已归类为整轨母带：不计入日常单曲的缺失元数据/推荐噪音
+        continue;
+      }
+      effectivePlayableTracks += 1;
+
+      const curTitle = ov?.title ?? t.rawTitle;
+      const curArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+      const curAlbum = ov?.album ?? t.rawAlbum;
+      const curYear = ov?.year ?? t.rawYear;
+
+      // 统计时长（原库或 duration_cache）
+      const durCached: DurationCacheRecord | undefined = durations.get(t.assetId);
+      const hasDuration = (t.rawDurationMs !== undefined && t.rawDurationMs > 0)
+        || (durCached !== undefined && durCached.durationMs > 0);
+      if (hasDuration) {
+        durationResolvedCount += 1;
+      } else {
+        durationMissingCount += 1;
+        if (!t.isCueSegment && t.rootPath && !seenDurationAsset.has(t.assetId)) {
+          seenDurationAsset.add(t.assetId);
+          durationTargets.push({
+            assetId: t.assetId,
+            relative: t.relative,
+            fullPath: path.join(t.rootPath, t.relative),
+          });
+        }
+      }
+
+      // 乱码检测
+      if (ov?.ruleSource === 'mojibake-repair') {
+        mojibakeFixedCount += 1;
+      } else {
+        const repTitle = repairMojibake(curTitle);
+        const repArtist = repairMojibake(curArtist);
+        const repAlbum = repairMojibake(curAlbum);
+        if (repTitle || repArtist || repAlbum) {
+          const conf = Math.min(
+            repTitle?.confidence ?? 1,
+            repArtist?.confidence ?? 1,
+            repAlbum?.confidence ?? 1,
+          );
+          const encodings = [...new Set([repTitle?.encoding, repArtist?.encoding, repAlbum?.encoding].filter(Boolean))].join('/');
+          pendingMojibakePatches.push({
+            trackId: t.trackId,
+            ...(repTitle ? { title: repTitle.repaired } : {}),
+            ...(repArtist ? { artist: repArtist.repaired } : {}),
+            ...(repAlbum ? { album: repAlbum.repaired } : {}),
+            confidence: conf,
+            ruleSource: 'mojibake-repair',
+          });
+          buckets.mojibake.push({
+            id: `moji:${t.trackId}`,
+            bucket: 'mojibake',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            ...(curTitle ? { title: curTitle } : {}),
+            ...(curArtist ? { artist: curArtist } : {}),
+            ...(curAlbum ? { album: curAlbum } : {}),
+            ...(repTitle ? { proposedTitle: repTitle.repaired } : {}),
+            ...(repArtist ? { proposedArtist: repArtist.repaired } : {}),
+            ...(repAlbum ? { proposedAlbum: repAlbum.repaired } : {}),
+            confidence: conf,
+            reason: `检测到 ${encodings.toUpperCase()} 编码按 Latin-1 误读，可无损还原`,
+          });
+        }
+      }
+
+      // 艺人名规范合并检测
+      if (ov?.canonicalArtist) {
+        artistAliasAppliedCount += 1;
+      }
+      if (curArtist) {
+        const key = normalizeArtistAliasKey(curArtist);
+        const rule = aliasByKey.get(key);
+        if (rule && rule.canonicalName !== curArtist) {
+          pendingArtistPatches.push({
+            trackId: t.trackId,
+            canonicalArtist: rule.canonicalName,
+            confidence: 0.99,
+            ruleSource: 'artist-alias',
+          });
+          buckets['artist-aliases'].push({
+            id: `alias:${t.trackId}`,
+            bucket: 'artist-aliases',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            ...(curTitle ? { title: curTitle } : {}),
+            artist: curArtist,
+            ...(curAlbum ? { album: curAlbum } : {}),
+            proposedArtist: rule.canonicalName,
+            confidence: 0.99,
+            reason: `合并别名「${curArtist}」→「${rule.canonicalName}」（保留搜索别名）`,
+          });
+        }
+      }
+
+      // 缺失元数据检测 & 路径+同专辑共识推断（覆盖 WAV / FLAC / DFF / APE 全部格式）
+      if (!curTitle) missingTitleCount += 1;
+      if (!curArtist) missingArtistCount += 1;
+      if (!curAlbum) missingAlbumCount += 1;
+      if (curYear === undefined) missingYearCount += 1;
+
+      if (!curTitle || !curArtist || !curAlbum || curYear === undefined) {
+        const consensusArtist = dirArtists.get(t.dirKey) ? mostCommonString(dirArtists.get(t.dirKey)!) : undefined;
+        const consensusAlbum = dirAlbums.get(t.dirKey) ? mostCommonString(dirAlbums.get(t.dirKey)!) : undefined;
+        const consensusYear = dirYears.get(t.dirKey) ? mostCommonNumber(dirYears.get(t.dirKey)!) : undefined;
+        const inferred = inferMissingTrackMetadata({
+          rootLabel: t.rootLabel,
+          rootPath: t.rootPath,
+          relativePath: t.relative,
+          currentTitle: curTitle,
+          currentArtist: curArtist,
+          currentAlbum: curAlbum,
+          currentYear: curYear,
+          siblingConsensus: {
+            artist: consensusArtist,
+            album: consensusAlbum,
+            year: consensusYear,
+          },
+        });
+        if (inferred) {
+          // 如果推断出的艺人命中了别名规则，直接同步规整为规范艺人名
+          let finalProposedArtist = inferred.artist;
+          if (finalProposedArtist) {
+            const matchedRule = aliasByKey.get(normalizeArtistAliasKey(finalProposedArtist));
+            if (matchedRule) finalProposedArtist = matchedRule.canonicalName;
+          }
+          pendingMissingMetaPatches.push({
+            trackId: t.trackId,
+            ...(inferred.title ? { title: inferred.title } : {}),
+            ...(finalProposedArtist ? { artist: finalProposedArtist } : {}),
+            ...(inferred.album ? { album: inferred.album } : {}),
+            ...(inferred.year !== undefined ? { year: inferred.year } : {}),
+            ...(inferred.language ? { language: inferred.language } : {}),
+            ...(inferred.region ? { region: inferred.region } : {}),
+            ...(inferred.editionKind ? { editionKind: inferred.editionKind } : {}),
+            confidence: inferred.confidence,
+            ruleSource: 'path-sibling-infer',
+          });
+          buckets['missing-metadata'].push({
+            id: `meta:${t.trackId}`,
+            bucket: 'missing-metadata',
+            trackId: t.trackId,
+            rootId: t.rootId,
+            relativePath: t.relative,
+            audioFormat: t.audioFormat,
+            ...(curTitle ? { title: curTitle } : {}),
+            ...(curArtist ? { artist: curArtist } : {}),
+            ...(curAlbum ? { album: curAlbum } : {}),
+            ...(curYear !== undefined ? { year: curYear } : {}),
+            ...(inferred.title ? { proposedTitle: inferred.title } : {}),
+            ...(finalProposedArtist ? { proposedArtist: finalProposedArtist } : {}),
+            ...(inferred.album ? { proposedAlbum: inferred.album } : {}),
+            ...(inferred.year !== undefined ? { proposedYear: inferred.year } : {}),
+            ...(inferred.language ? { proposedLanguage: inferred.language } : {}),
+            ...(inferred.region ? { proposedRegion: inferred.region } : {}),
+            ...(inferred.editionKind ? { proposedEdition: inferred.editionKind } : {}),
+            confidence: inferred.confidence,
+            reason: inferred.reasons.join('、'),
+          });
+        }
+      }
+    }
+
+    // 2. 从只读 album-artwork-resources.sqlite 读取专辑封面体检数据
+    let artworkTotalBindings = 0;
+    const rawArtworkIssues: RawArtworkIssue[] = [];
+
+    this.withReadOnlyDb(this.artworkDbPath, undefined, artDb => {
+      const dimByHash = new Map<string, { width: number; height: number }>();
+      try {
+        const resRows = artDb.prepare(
+          'SELECT content_hash, metadata FROM local_album_artwork_resources',
+        ).all() as Array<{ content_hash: string; metadata: string }>;
+        for (const rr of resRows) {
+          const meta = safeJson<{
+            original?: { width?: number; height?: number };
+            display?: { width?: number; height?: number };
+          }>(rr.metadata, {});
+          const width = meta.original?.width ?? meta.display?.width ?? 0;
+          const height = meta.original?.height ?? meta.display?.height ?? 0;
+          if (width > 0 && height > 0) {
+            dimByHash.set(rr.content_hash, { width, height });
+          }
+        }
+      } catch {
+        return;
+      }
+
+      const bindingRows = artDb.prepare(`
+        SELECT root_id, album_key, representative_track_id, content_hash, evidence
+        FROM local_album_artwork_bindings
+      `).all() as Array<{
+        root_id: string;
+        album_key: string;
+        representative_track_id: string | null;
+        content_hash: string | null;
+        evidence: string;
+      }>;
+
+      for (const b of bindingRows) {
+        if (overlappedRootIds.has(b.root_id)) continue;
+        artworkTotalBindings += 1;
+
+        const repTrack = b.representative_track_id ? trackById.get(b.representative_track_id) : undefined;
+        let relativeDir = repTrack ? getRelativeDir(repTrack.relative) : '';
+        if (!relativeDir) {
+          const ev = safeJson<{
+            independent?: Array<{ relative?: string }>;
+            embedded?: { relative?: string } | null;
+          }>(b.evidence, {});
+          const rel = ev.independent?.[0]?.relative ?? ev.embedded?.relative;
+          if (typeof rel === 'string') relativeDir = getRelativeDir(rel);
+        }
+
+        const override: ArtworkOverrideRecord | undefined = artworkOverrides.get(`${b.root_id}\0${relativeDir}`);
+        const repOverlay = repTrack ? overlays.get(repTrack.trackId) : undefined;
+        const albumName = repOverlay?.album ?? repTrack?.rawAlbum ?? (relativeDir ? path.basename(relativeDir) : b.album_key);
+        const artistName = repOverlay?.canonicalArtist ?? repOverlay?.artist ?? repTrack?.rawArtist;
+
+        if (!b.content_hash) {
+          if (override) {
+            // 已经通过治理写入 cover.jpg，不计入缺图待办
+            continue;
+          }
+          rawArtworkIssues.push({
+            albumKey: b.album_key,
+            rootId: b.root_id,
+            relativeDir,
+            albumName,
+            ...(artistName ? { artistName } : {}),
+            kind: 'missing-artwork',
+            reason: '缺少专辑封面（将写入标准 cover.jpg，不覆盖已有文件）',
+          });
+        } else {
+          const dims = override
+            ? { width: override.width, height: override.height }
+            : dimByHash.get(b.content_hash);
+          if (dims) {
+            const minSide = Math.min(dims.width, dims.height);
+            const maxSide = Math.max(dims.width, dims.height);
+            if (minSide < 400) {
+              rawArtworkIssues.push({
+                albumKey: b.album_key,
+                rootId: b.root_id,
+                relativeDir,
+                albumName,
+                ...(artistName ? { artistName } : {}),
+                contentHash: b.content_hash,
+                width: dims.width,
+                height: dims.height,
+                kind: 'low-res-artwork',
+                reason: `封面分辨率偏低（${dims.width}×${dims.height} < 400px），可选升级高清封面`,
+              });
+            }
+            const aspectDiff = Math.abs(maxSide - minSide) / Math.max(1, maxSide);
+            if (aspectDiff > 0.15) {
+              rawArtworkIssues.push({
+                albumKey: b.album_key,
+                rootId: b.root_id,
+                relativeDir,
+                albumName,
+                ...(artistName ? { artistName } : {}),
+                contentHash: b.content_hash,
+                width: dims.width,
+                height: dims.height,
+                kind: 'non-square-artwork',
+                reason: `非方形扫描封面（${dims.width}×${dims.height}，比例偏差 ${Math.round(aspectDiff * 100)}%）`,
+              });
+            }
+          }
+        }
+      }
+    });
+
+    for (const art of rawArtworkIssues) {
+      buckets[art.kind].push({
+        id: `art:${art.kind}:${art.rootId}:${art.albumKey}`,
+        bucket: art.kind,
+        rootId: art.rootId,
+        relativePath: art.relativeDir || art.albumKey,
+        ...(art.albumName ? { album: art.albumName } : {}),
+        ...(art.artistName ? { artist: art.artistName } : {}),
+        ...(art.width !== undefined ? { artworkWidth: art.width } : {}),
+        ...(art.height !== undefined ? { artworkHeight: art.height } : {}),
+        ...(art.contentHash ? { artworkContentHash: art.contentHash } : {}),
+        reason: art.reason,
+      });
+    }
+
+    // 更新 durationJobStatus 的总体统计（若非运行中）
+    if (this.durationJobStatus.state !== 'running') {
+      this.durationJobStatus = {
+        ...this.durationJobStatus,
+        totalTracks: effectivePlayableTracks,
+        cachedCount: durationResolvedCount,
+        updatedAt: now,
+      };
+    }
+
+    // 计算综合健康分（0–100）
+    const overlappingCount = overlappingRootIssues.length;
+    const unmarkedWholeDiscs = Math.max(0, wholeDiscWithSplitsTotal - wholeDiscMarkedCount);
+    const denomTracks = Math.max(1, effectivePlayableTracks);
+    let penalty = 0;
+    if (overlappingCount > 0) penalty += Math.min(8, overlappingCount * 4);
+    if (wholeDiscWithSplitsTotal > 0) penalty += Math.round((unmarkedWholeDiscs / wholeDiscWithSplitsTotal) * 12);
+    if (buckets.mojibake.length > 0) {
+      penalty += Math.max(2, Math.min(10, Math.round((buckets.mojibake.length / denomTracks) * 800)));
+    }
+    if (buckets['artist-aliases'].length > 0) {
+      penalty += Math.max(1, Math.min(10, Math.round((buckets['artist-aliases'].length / denomTracks) * 120)));
+    }
+    penalty += Math.min(24, Math.round(((missingTitleCount + missingArtistCount + missingAlbumCount) / (denomTracks * 3)) * 80));
+    penalty += Math.round((durationMissingCount / denomTracks) * 16);
+    if (artworkTotalBindings > 0 && buckets['missing-artwork'].length > 0) {
+      penalty += Math.min(15, Math.round((buckets['missing-artwork'].length / artworkTotalBindings) * 180));
+    }
+    if (rejectedIssues.length > 0) {
+      penalty += Math.min(5, Math.max(1, Math.round((rejectedIssues.length / Math.max(1, totalPrimaryTracks)) * 500)));
+    }
+    const healthScore = Math.max(0, Math.min(100, Math.round(100 - penalty)));
+
+    const health: LibraryGovernanceHealthReport = {
+      generatedAt: now,
+      healthScore,
+      totalTracks: totalPrimaryTracks,
+      effectivePlayableTracks,
+      albumDirs: dirFileCount.size,
+      formats,
+      roots: rootSummaries,
+      overlappingRootsCount: overlappingCount,
+      overlappingDuplicateTracks,
+      wholeDiscWithSplitsTotal,
+      wholeDiscMarkedCount,
+      standaloneWholeDiscCount,
+      mojibakePendingCount: buckets.mojibake.length,
+      mojibakeFixedCount,
+      artistAliasPendingCount: buckets['artist-aliases'].length,
+      artistAliasAppliedCount,
+      missingTitleCount,
+      missingArtistCount,
+      missingAlbumCount,
+      missingYearCount,
+      inferableMissingMetadataCount: buckets['missing-metadata'].length,
+      governedOverlayCount: overlays.size,
+      durationResolvedCount,
+      durationMissingCount,
+      artworkTotalBindings,
+      artworkMissingCount: buckets['missing-artwork'].length,
+      artworkLowResCount: buckets['low-res-artwork'].length,
+      artworkNonSquareCount: buckets['non-square-artwork'].length,
+      artworkOverridesCount: artworkOverrides.size,
+      rejectedFilesCount: rejectedIssues.length,
+      rejectedByReason,
+      durationJob: { ...this.durationJobStatus },
+      recentBatches: this.store.listBatches(15),
+    };
+
+    const snapshot: GovernanceSnapshot = {
+      computedAt: now,
+      health,
+      buckets,
+      pendingWholeDiscPatches,
+      pendingMojibakePatches,
+      pendingArtistPatches,
+      pendingMissingMetaPatches,
+      durationTargets,
+      rootsById,
+    };
+    this.cachedSnapshot = snapshot;
+    return snapshot;
+  }
+
+  getHealthReport(refresh = false): LibraryGovernanceHealthReport {
+    return this.getSnapshot(refresh).health;
+  }
+
+  listIssues(input: {
+    bucket: LibraryGovernanceBucket;
+    offset?: number | undefined;
+    limit?: number | undefined;
+    query?: string | undefined;
+  }): LibraryGovernanceIssuePage {
+    const snap = this.getSnapshot(false);
+    const all = snap.buckets[input.bucket] ?? [];
+    const q = (input.query ?? '').trim().toLowerCase();
+    const filtered = q
+      ? all.filter(item =>
+        item.relativePath.toLowerCase().includes(q)
+        || (item.title?.toLowerCase().includes(q) ?? false)
+        || (item.artist?.toLowerCase().includes(q) ?? false)
+        || (item.album?.toLowerCase().includes(q) ?? false)
+        || (item.proposedTitle?.toLowerCase().includes(q) ?? false)
+        || (item.proposedArtist?.toLowerCase().includes(q) ?? false)
+        || (item.proposedAlbum?.toLowerCase().includes(q) ?? false)
+        || item.reason.toLowerCase().includes(q))
+      : all;
+    const offset = Math.max(0, input.offset ?? 0);
+    const limit = Math.max(1, Math.min(200, input.limit ?? 50));
+    const slice = filtered.slice(offset, offset + limit);
+    return {
+      bucket: input.bucket,
+      total: filtered.length,
+      offset,
+      limit,
+      hasMore: offset + slice.length < filtered.length,
+      items: slice,
+    };
+  }
+
+  previewFix(input: { kind: LibraryGovernanceFixKind; limit?: number | undefined }): LibraryGovernanceFixPreview {
+    const snap = this.getSnapshot(false);
+    const limit = Math.max(1, Math.min(200, input.limit ?? 40));
+
+    let items: LibraryGovernanceIssueItem[];
+    let title: string;
+    let description: string;
+    switch (input.kind) {
+      case 'mark-whole-disc-masters':
+        items = snap.buckets['whole-disc-with-splits'].filter(i => !i.applied);
+        title = '将已有分轨的整轨镜像归类为「整轨母带」';
+        description = '绝不删除、绝不移动、绝不转码磁盘文件。标记后日常推荐与单曲检索不再混入整轨镜像，录音模块仍可直接调用完整母带。';
+        break;
+      case 'repair-mojibake':
+        items = snap.buckets.mojibake;
+        title = '无损还原 GBK / Big5 / UTF-8 误读乱码';
+        description = '仅对可 100% 确定性还原为合法中文的标签写入非破坏性治理叠加层，所有改动支持一键撤回。';
+        break;
+      case 'normalize-artists':
+        items = snap.buckets['artist-aliases'];
+        title = '按规范艺人词典合并艺人别名';
+        description = '统一繁简体与中英文/曾用名（如 王靖雯→王菲、G.E.M.→邓紫棋、Beyond→BEYOND），原名保留用于搜索。';
+        break;
+      case 'infer-missing-metadata':
+        items = snap.buckets['missing-metadata'];
+        title = '按路径与同专辑共识补全缺失标签（含 WAV / DFF / FLAC）';
+        description = '保持 WAV 等原始无损格式不动，仅在独立治理库中补全缺失的曲名、艺人、专辑与年份，用于精准展示与分类推荐。';
+        break;
+    }
+
+    const tierACount = items.filter(i => (i.confidence ?? 0) >= 0.95).length;
+    const tierBCount = items.length - tierACount;
+    return {
+      kind: input.kind,
+      title,
+      description,
+      totalCandidates: items.length,
+      tierACount,
+      tierBCount,
+      samples: items.slice(0, limit),
+    };
+  }
+
+  applyFix(input: { kind: LibraryGovernanceFixKind; trackIds?: readonly string[] | undefined }): LibraryGovernanceBatchReceipt {
+    const snap = this.getSnapshot(false);
+    const filterSet = input.trackIds && input.trackIds.length > 0 ? new Set(input.trackIds) : null;
+
+    let title: string;
+    let patches: Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches'];
+
+    switch (input.kind) {
+      case 'mark-whole-disc-masters':
+        title = '归类整轨母带（已有分轨镜像）';
+        patches = filterSet
+          ? snap.pendingWholeDiscPatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingWholeDiscPatches;
+        break;
+      case 'repair-mojibake':
+        title = '无损还原 GBK / Big5 编码乱码';
+        patches = filterSet
+          ? snap.pendingMojibakePatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingMojibakePatches;
+        break;
+      case 'normalize-artists':
+        title = '统一规范艺人名';
+        patches = filterSet
+          ? snap.pendingArtistPatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingArtistPatches;
+        break;
+      case 'infer-missing-metadata':
+        title = '智能补全缺失曲目元数据';
+        patches = filterSet
+          ? snap.pendingMissingMetaPatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingMissingMetaPatches;
+        break;
+    }
+
+    const receipt = this.store.applyOverlayBatch({
+      action: input.kind,
+      title,
+      patches,
+    });
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return {
+      batchId: receipt.batchId,
+      kind: input.kind,
+      title,
+      affectedCount: receipt.affectedCount,
+      createdAt: receipt.createdAt,
+    };
+  }
+
+  undoBatch(batchId: string): { batchId: string; revertedCount: number } {
+    const res = this.store.undoBatch(batchId);
+    if (res.revertedCount > 0) {
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    }
+    return res;
+  }
+
+  listBatches(limit = 20): readonly LibraryGovernanceBatchSummary[] {
+    return this.store.listBatches(limit);
+  }
+
+  setTrackRole(trackId: string, role: LibraryGovernanceTrackRole): { trackId: string; role: LibraryGovernanceTrackRole } {
+    this.store.setTrackRole(trackId, role);
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return { trackId, role };
+  }
+
+  listArtistAliases(): readonly LibraryGovernanceArtistAliasRule[] {
+    return this.store.listArtistAliases();
+  }
+
+  upsertArtistAlias(aliasDisplay: string, canonicalName: string): LibraryGovernanceArtistAliasRule {
+    const rule = this.store.upsertArtistAlias(aliasDisplay, canonicalName);
+    this.invalidate();
+    return rule;
+  }
+
+  deleteArtistAlias(aliasKey: string): boolean {
+    const deleted = this.store.deleteArtistAlias(aliasKey);
+    if (deleted) this.invalidate();
+    return deleted;
+  }
+
+  getDurationScanStatus(): LibraryGovernanceDurationJobStatus {
+    return { ...this.durationJobStatus };
+  }
+
+  startDurationScan(): LibraryGovernanceDurationJobStatus {
+    if (this.durationJobStatus.state === 'running') {
+      return { ...this.durationJobStatus };
+    }
+    const snap = this.getSnapshot(false);
+    const targets = snap.durationTargets;
+    const now = Date.now();
+    this.durationJobAbort = false;
+    this.durationJobStatus = {
+      state: targets.length > 0 ? 'running' : 'completed',
+      totalTracks: snap.health.effectivePlayableTracks,
+      cachedCount: snap.health.durationResolvedCount,
+      scannedInRun: 0,
+      resolvedInRun: 0,
+      skippedInRun: 0,
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    if (targets.length === 0) {
+      return { ...this.durationJobStatus };
+    }
+
+    this.durationJobPromise = (async () => {
+      const BATCH_SIZE = 25;
+      try {
+        for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+          if (this.durationJobAbort) {
+            this.durationJobStatus = {
+              ...this.durationJobStatus,
+              state: 'stopped',
+              updatedAt: Date.now(),
+            };
+            return;
+          }
+          const slice = targets.slice(i, i + BATCH_SIZE);
+          const parsedResults = await Promise.all(
+            slice.map(async item => ({ item, parsed: await parseAudioHeaderDuration(item.fullPath) })),
+          );
+          const toPersist: DurationCacheRecord[] = [];
+          const scannedAt = Date.now();
+          let resolvedDelta = 0;
+          let skippedDelta = 0;
+          for (const { item, parsed } of parsedResults) {
+            if (parsed && parsed.durationMs > 0) {
+              resolvedDelta += 1;
+              toPersist.push({
+                assetId: item.assetId,
+                relative: item.relative,
+                durationMs: parsed.durationMs,
+                ...(parsed.sampleRate !== undefined ? { sampleRate: parsed.sampleRate } : {}),
+                ...(parsed.bitDepth !== undefined ? { bitDepth: parsed.bitDepth } : {}),
+                ...(parsed.channels !== undefined ? { channels: parsed.channels } : {}),
+                scannedAt,
+              });
+            } else {
+              skippedDelta += 1;
+            }
+          }
+          if (toPersist.length > 0) {
+            this.store.upsertDurations(toPersist);
+          }
+          this.durationJobStatus = {
+            ...this.durationJobStatus,
+            cachedCount: this.durationJobStatus.cachedCount + resolvedDelta,
+            scannedInRun: this.durationJobStatus.scannedInRun + slice.length,
+            resolvedInRun: this.durationJobStatus.resolvedInRun + resolvedDelta,
+            skippedInRun: this.durationJobStatus.skippedInRun + skippedDelta,
+            updatedAt: Date.now(),
+          };
+          // 让出事件循环，绝不阻塞播放与 UI 响应
+          await new Promise(resolve => setTimeout(resolve, 12));
+        }
+
+        this.durationJobStatus = {
+          ...this.durationJobStatus,
+          state: 'completed',
+          updatedAt: Date.now(),
+        };
+        this.invalidate();
+        this.onGovernanceMutated?.();
+      } catch (err) {
+        this.durationJobStatus = {
+          ...this.durationJobStatus,
+          state: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          updatedAt: Date.now(),
+        };
+      } finally {
+        this.durationJobPromise = null;
+      }
+    })();
+
+    return { ...this.durationJobStatus };
+  }
+
+  stopDurationScan(): LibraryGovernanceDurationJobStatus {
+    this.durationJobAbort = true;
+    if (this.durationJobStatus.state === 'running') {
+      this.durationJobStatus = {
+        ...this.durationJobStatus,
+        state: 'stopped',
+        updatedAt: Date.now(),
+      };
+    }
+    return { ...this.durationJobStatus };
+  }
+
+  async searchAlbumCovers(input: {
+    query: string;
+    artist?: string | undefined;
+    album?: string | undefined;
+  }): Promise<readonly LibraryGovernanceCoverCandidate[]> {
+    const cleanQuery = input.query.trim();
+    if (!cleanQuery) return [];
+    const results: LibraryGovernanceCoverCandidate[] = [];
+    const seenUrls = new Set<string>();
+
+    // 1. iTunes Search API（免费、高分辨 1000×1000 方形官方专辑封面，华语覆盖极全）
+    try {
+      const url = `https://itunes.apple.com/search?media=music&entity=album&limit=10&country=cn&term=${encodeURIComponent(cleanQuery)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await this.fetchImpl(url, { signal: controller.signal });
+        if (resp.ok) {
+          const json = await resp.json() as {
+            results?: Array<{
+              collectionId?: number;
+              collectionName?: string;
+              artistName?: string;
+              artworkUrl100?: string;
+            }>;
+          };
+          for (const item of json.results ?? []) {
+            if (!item.artworkUrl100) continue;
+            const highRes = item.artworkUrl100.replace(/100x100bb/u, '1000x1000bb');
+            const preview = item.artworkUrl100.replace(/100x100bb/u, '300x300bb');
+            if (seenUrls.has(highRes)) continue;
+            seenUrls.add(highRes);
+            results.push({
+              id: `itunes:${item.collectionId ?? results.length}`,
+              source: 'itunes',
+              sourceLabel: 'Apple Music / iTunes',
+              albumName: item.collectionName ?? cleanQuery,
+              artistName: item.artistName ?? '',
+              imageUrl: highRes,
+              previewUrl: preview,
+              width: 1000,
+              height: 1000,
+            });
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // 网络失败时继续尝试网易云
+    }
+
+    // 2. 网易云音乐专辑检索（若已配置）
+    if (this.netease) {
+      try {
+        const page = await this.netease.searchAlbums(cleanQuery, { limit: 8, offset: 0 });
+        for (const album of page.items) {
+          if (!album.artworkUrl) continue;
+          const highRes = album.artworkUrl.replace(/^http:\/\//u, 'https://');
+          if (seenUrls.has(highRes)) continue;
+          seenUrls.add(highRes);
+          results.push({
+            id: `netease:${album.id}`,
+            source: 'netease',
+            sourceLabel: '网易云音乐',
+            albumName: album.name,
+            artistName: album.artistName,
+            imageUrl: highRes,
+            previewUrl: highRes.includes('?') ? highRes : `${highRes}?param=300y300`,
+          });
+        }
+      } catch {
+        // 网易云未登录或失败时静默降级
+      }
+    }
+
+    return results;
+  }
+
+  async applyAlbumCover(input: {
+    rootId: string;
+    relativeDir: string;
+    imageUrl: string;
+    sourceLabel?: string | undefined;
+    overwriteExisting?: boolean | undefined;
+  }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
+    const snap = this.getSnapshot(false);
+    const root = snap.rootsById.get(input.rootId);
+    if (!root || !root.path) {
+      throw new Error('未找到对应的本地曲库根目录');
+    }
+
+    const cleanRelDir = input.relativeDir.replace(/^\/+/u, '');
+    if (cleanRelDir.split('/').some(seg => seg === '..')) {
+      throw new Error('非法的相对目录路径');
+    }
+    const targetDir = path.resolve(root.path, cleanRelDir);
+    const normalizedRoot = path.resolve(root.path);
+    if (targetDir !== normalizedRoot && !targetDir.startsWith(`${normalizedRoot}${path.sep}`)) {
+      throw new Error('目标专辑目录越界，已拒绝写入');
+    }
+
+    const stat = await fsp.stat(targetDir).catch(() => null);
+    if (!stat || !stat.isDirectory()) {
+      throw new Error(`专辑目录不存在：${targetDir}`);
+    }
+
+    // 默认绝不覆盖已有封面，除非显式勾选升级覆盖（低分辨率/非方形升级场景）
+    if (!input.overwriteExisting) {
+      for (const name of EXISTING_COVER_FILENAMES) {
+        const candidatePath = path.join(targetDir, name);
+        if (fs.existsSync(candidatePath)) {
+          throw new Error(`该专辑目录已存在封面文件 ${name}；如需替换请勾选覆盖升级`);
+        }
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let imageBuf: Buffer;
+    try {
+      const resp = await this.fetchImpl(input.imageUrl, { signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error(`封面下载失败（HTTP ${resp.status}）`);
+      }
+      const ab = await resp.arrayBuffer();
+      if (ab.byteLength === 0 || ab.byteLength > 8 * 1024 * 1024) {
+        throw new Error('封面文件大小异常（需在 1B – 8MB 之间）');
+      }
+      imageBuf = Buffer.from(ab);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const info = inspectImageHeader(imageBuf);
+    if (!info) {
+      throw new Error('下载的图片不是有效的 JPEG 或 PNG 封面');
+    }
+
+    const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
+    const destPath = path.join(targetDir, fileName);
+    const tmpPath = `${destPath}.mousa-tmp-${Date.now()}`;
+    await fsp.writeFile(tmpPath, imageBuf);
+    await fsp.rename(tmpPath, destPath);
+
+    this.store.upsertArtworkOverride({
+      albumKey: `${input.rootId}:${cleanRelDir}`,
+      rootId: input.rootId,
+      relativeDir: cleanRelDir,
+      filePath: destPath,
+      sourceLabel: input.sourceLabel || 'online-cover',
+      width: info.width,
+      height: info.height,
+      updatedAt: Date.now(),
+    });
+
+    this.invalidate();
+    this.onGovernanceMutated?.();
+
+    const dataUrl = imageBuf.byteLength <= 1_500_000
+      ? `data:${info.mime};base64,${imageBuf.toString('base64')}`
+      : undefined;
+
+    return {
+      applied: true,
+      filePath: destPath,
+      width: info.width,
+      height: info.height,
+      ...(dataUrl ? { dataUrl } : {}),
+    };
+  }
+}

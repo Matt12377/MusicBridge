@@ -458,6 +458,23 @@ contextBridge.exposeInMainWorld(
       getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),
       getBuiltinCatalog: () => invokePerformance('cassetteCatalog:builtin-catalog'),
     },
+    {
+      getHealth: (request) => invokePerformance('libraryGovernance:get-health', request ?? {}),
+      listIssues: (request) => invokePerformance('libraryGovernance:list-issues', request),
+      previewFix: (request) => invokePerformance('libraryGovernance:preview-fix', request),
+      applyFix: (request) => invokePerformance('libraryGovernance:apply-fix', request),
+      undoBatch: (request) => invokePerformance('libraryGovernance:undo-batch', request),
+      listBatches: (request) => invokePerformance('libraryGovernance:list-batches', request ?? {}),
+      startDurationScan: () => invokePerformance('libraryGovernance:start-duration-scan', {}),
+      stopDurationScan: () => invokePerformance('libraryGovernance:stop-duration-scan', {}),
+      getDurationScanStatus: () => invokePerformance('libraryGovernance:duration-scan-status', {}),
+      listArtistAliases: () => invokePerformance('libraryGovernance:list-artist-aliases', {}),
+      upsertArtistAlias: (request) => invokePerformance('libraryGovernance:upsert-artist-alias', request),
+      deleteArtistAlias: (request) => invokePerformance('libraryGovernance:delete-artist-alias', request),
+      searchAlbumCovers: (request) => invokePerformance('libraryGovernance:search-album-covers', request),
+      applyAlbumCover: (request) => invokePerformance('libraryGovernance:apply-album-cover', request),
+      setTrackRole: (request) => invokePerformance('libraryGovernance:set-track-role', request),
+    },
   ),
 )
 

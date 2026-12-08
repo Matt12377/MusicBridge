@@ -170,6 +170,7 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (view === 'roon-hub') sidebar.setActiveSource({ type: 'roon-hub' })
     if (view === 'netease-hub') sidebar.setActiveSource({ type: 'netease-hub' })
     if (view === 'local-library') sidebar.setActiveSource({ type: 'local-library' })
+    if (view === 'library-governance') sidebar.setActiveSource({ type: 'library-governance' })
     if (view === 'coverdrop') sidebar.setActiveSource({ type: 'coverdrop' })
     if (view === 'mousa-hearts') sidebar.setActiveSource({ type: 'mousa-hearts' })
     if (view === 'mousa-daily35') sidebar.setActiveSource({ type: 'mousa-daily35' })
@@ -204,6 +205,8 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'netease-hub'
       case 'local-library':
         return 'local-library'
+      case 'library-governance':
+        return 'library-governance'
       case 'coverdrop':
         return 'coverdrop'
       case 'collection':

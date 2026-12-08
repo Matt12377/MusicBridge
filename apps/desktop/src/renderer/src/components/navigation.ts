@@ -6,6 +6,7 @@ export type ViewId =
   | 'roon-hub'
   | 'netease-hub'
   | 'local-library'
+  | 'library-governance'
   | 'coverdrop'
   | 'collection'
   | 'recording'
@@ -38,6 +39,7 @@ export type SidebarSource =
   | { type: 'roon-hub' }
   | { type: 'netease-hub' }
   | { type: 'local-library' }
+  | { type: 'library-governance' }
   | { type: 'coverdrop' }
   | { type: 'collection' }
   | { type: 'recording' }
