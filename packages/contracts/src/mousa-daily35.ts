@@ -346,6 +346,8 @@ export interface MousaTasteProfileSummary {
     genre: string;
     weight: number;
   }[];
+  indexedTrackCount?: number;
+  indexedCueTrackCount?: number;
   indexVersion?: string;
 }
 
@@ -645,7 +647,11 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
         && typeof value.blockedRecordings === 'number'
         && typeof value.totalEffectiveListens === 'number'
         && Array.isArray(value.languageStats)
-        && Array.isArray(value.topArtists);
+        && Array.isArray(value.topArtists)
+        && (value.topGenres === undefined || (Array.isArray(value.topGenres) && value.topGenres.every(g => isPlainRecord(g) && isNonEmptyString(g.genre, 64) && typeof g.weight === 'number')))
+        && isOptionalNonNegInt(value.indexedTrackCount)
+        && isOptionalNonNegInt(value.indexedCueTrackCount)
+        && isOptionalString(value.indexVersion, 128);
     case 'mousaDaily35.getLocalChannel':
       return isPlainRecord(value.channel)
         && isMousaLocalChannelId(value.channel.id)

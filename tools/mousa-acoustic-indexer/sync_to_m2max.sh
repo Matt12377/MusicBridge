@@ -21,13 +21,20 @@ ssh "$REMOTE_HOST" "mkdir -p \"\$HOME/$REMOTE_ROOT/$VERSION\""
 tar -C "$LOCAL_ROOT/$VERSION" -cf - manifest.json embeddings_fp16.bin audio_features.v1.sqlite \
   | ssh "$REMOTE_HOST" "tar -C \"\$HOME/$REMOTE_ROOT/$VERSION\" -xf -"
 
-# Atomic pointer switch on remote
+# Atomic pointer switch on remote + prune older bundles (keep 2 newest + active)
 ssh "$REMOTE_HOST" "
 set -euo pipefail
 ROOT=\"\$HOME/$REMOTE_ROOT\"
 TMP=\"\$ROOT/.current.\$\$.json\"
 printf '{\"version\":\"%s\",\"dir\":\"%s\",\"syncedAt\":%s}\n' '$VERSION' '$VERSION' \"\$(date +%s)000\" > \"\$TMP\"
 mv -f \"\$TMP\" \"\$ROOT/current.json\"
+# Prune older clap-dsp-v1-* directories, keeping 2 newest
+old_dirs=\$(ls -1dt \"\$ROOT\"/clap-dsp-v1-* 2>/dev/null | tail -n +3 || true)
+for d in \$old_dirs; do
+  if [ \"\$(basename \"\$d\")\" != '$VERSION' ]; then
+    rm -rf \"\$d\"
+  fi
+done
 ls -lh \"\$ROOT/$VERSION\"
 cat \"\$ROOT/current.json\"
 "

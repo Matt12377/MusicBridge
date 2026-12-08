@@ -621,7 +621,8 @@ export class MousaDaily35Service {
         topGenres = undefined;
       }
     }
-    return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres);
+    const stats = this.audioIndex?.getIndexStats?.() ?? null;
+    return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres, stats);
   }
 
   getLocalChannelPlaylist(options: {

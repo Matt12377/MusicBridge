@@ -334,7 +334,10 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     daily35Error.value = null
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
-      const issue = await api.getIssue({ timeZone, targetClient: 'desktop' })
+      const [issue] = await Promise.all([
+        api.getIssue({ timeZone, targetClient: 'desktop' }),
+        loadProfileSummary(),
+      ])
       daily35Issue.value = issue
       // 首次打开当日歌单时上报可见槽位曝光事件（幂等去重）
       if (issue.status === 'ready' && issue.items.length > 0 && !impressionSentForIssue.has(`${issue.issueId}:${issue.revision}`)) {

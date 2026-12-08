@@ -6,6 +6,7 @@ import type {
   MousaDaily35SlotTier,
   MousaHeartSourceKind,
   MousaRecordingSummary,
+  MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
@@ -14,6 +15,7 @@ import SafeArtwork from '../SafeArtwork.vue'
 
 const props = defineProps<{
   issue: MousaDaily35Issue | null
+  profile?: MousaTasteProfileSummary | null
   loading: boolean
   error?: string | null
   auditionExcludeMode: boolean
@@ -53,12 +55,42 @@ function tierLabel(tier: MousaDaily35SlotTier): string {
   return '探索'
 }
 
-function sourceShort(kind: MousaHeartSourceKind, audioFormat?: string): string {
-  if (kind === 'local') return audioFormat || '本地'
+function sourceShort(kind: MousaHeartSourceKind, audioFormat?: string, isCueSegment?: boolean): string {
+  if (kind === 'local') {
+    const base = audioFormat || '本地'
+    return isCueSegment ? `${base}·CUE` : base
+  }
   if (kind === 'netease') return '网易云'
   if (kind === 'roon') return 'Roon'
   return 'iPhone'
 }
+
+const ACOUSTIC_CHANNELS = new Set(['audio-neighbor', 'acoustic-genre', 'album-label-sibling'])
+
+function isAcousticItem(item: MousaDaily35Item): boolean {
+  return item.recallChannels.some(c => ACOUSTIC_CHANNELS.has(c))
+}
+
+function channelLabel(ch: string): string {
+  switch (ch) {
+    case 'audio-neighbor': return 'CLAP 声学近邻'
+    case 'acoustic-genre': return '四信号流派'
+    case 'album-label-sibling': return '同专辑/厂牌'
+    case 'netease-simi-song': return '相似单曲'
+    case 'netease-simi-playlist': return '歌单共现'
+    case 'netease-simi-artist': return '相似艺人'
+    case 'netease-artist-top': return '艺人精选'
+    case 'user-playlist-cooccurrence': return '自有歌单'
+    case 'local-library-meta': return '本地曲库'
+    case 'local-deep-cut': return '本地深曲'
+    default: return ch
+  }
+}
+
+const activeIndexVersion = computed(() => props.issue?.indexVersion || props.profile?.indexVersion || null)
+const needsAcousticRefresh = computed(() => Boolean(props.issue && !props.issue.indexVersion && props.profile?.indexVersion))
+const acousticMatchCount = computed(() => (props.issue?.items ?? []).filter(isAcousticItem).length)
+const topGenres = computed(() => (props.profile?.topGenres ?? []).slice(0, 4))
 
 function formatDuration(durationMs: number | undefined): string {
   if (!durationMs || durationMs <= 0) return '—'
@@ -97,6 +129,30 @@ function toggleReason(slotIndex: number): void {
           （{{ props.issue.tierCounts.core }} 强匹配 · {{ props.issue.tierCounts.adjacent }} 相邻 · {{ props.issue.tierCounts.explore }} 探索）
         </span>
         <span v-else class="playlist-count">红心驱动的跨源个人歌单，与网易云原日推独立运行</span>
+
+        <div v-if="activeIndexVersion" class="mousa-acoustic-strip" role="status">
+          <span class="mousa-acoustic-badge" :title="`声学索引版本：${activeIndexVersion}`">
+            <i class="bi bi-soundwave" aria-hidden="true"></i>
+            声学引擎已接入 · CLAP + 物理 DSP
+          </span>
+          <span v-if="props.profile?.indexedTrackCount" class="mousa-acoustic-meta">
+            已建库 {{ props.profile.indexedTrackCount.toLocaleString() }} 首
+            <template v-if="props.profile.indexedCueTrackCount">（含 {{ props.profile.indexedCueTrackCount.toLocaleString() }} 首整轨 CUE）</template>
+          </span>
+          <span v-if="props.issue?.indexVersion && props.issue.items.length" class="mousa-acoustic-meta">
+            本期 {{ acousticMatchCount }}/{{ props.issue.items.length }} 首声学/流派命中
+          </span>
+          <button
+            v-if="needsAcousticRefresh"
+            type="button"
+            class="mousa-acoustic-upgrade-btn"
+            :disabled="props.loading"
+            @click="emit('refresh')"
+          >
+            点击升级今日歌单 →
+          </button>
+          <span v-for="g in topGenres" :key="g.genre" class="mousa-genre-chip">{{ g.genre }}</span>
+        </div>
 
         <div class="apple-playlist-actions mousa-hero-actions">
           <button type="button" class="apple-circle-action" aria-label="随机播放今日私藏" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
@@ -180,9 +236,10 @@ function toggleReason(slotIndex: number): void {
             <div class="mousa-track-meta">
               <div class="mousa-title-line">
                 <strong>{{ item.recording.title }}</strong>
+                <span v-if="item.recording.primaryGenre" class="mousa-row-genre">{{ item.recording.primaryGenre }}</span>
                 <span v-for="marker in item.recording.versionMarkers.slice(0, 2)" :key="marker" class="mousa-ver-tag">{{ marker }}</span>
               </div>
-              <small>{{ item.reasonText }}</small>
+              <small><template v-if="isAcousticItem(item)">✦ </template>{{ item.reasonText }}</small>
             </div>
           </div>
           <span class="mousa-track-artist" role="cell">{{ item.recording.artists.join('、') }}</span>
@@ -192,7 +249,8 @@ function toggleReason(slotIndex: number): void {
               v-for="src in item.recording.sources.slice(0, 2)"
               :key="`${src.sourceKind}:${src.sourceEntityId}`"
               class="mousa-src-mini"
-            >{{ sourceShort(src.sourceKind, src.audioFormat) }}</span>
+              :class="{ 'is-cue': src.isCueSegment }"
+            >{{ sourceShort(src.sourceKind, src.audioFormat, src.isCueSegment) }}</span>
           </div>
           <span class="mousa-track-duration" role="cell">{{ formatDuration(item.recording.durationMs) }}</span>
           <div class="mousa-track-actions" role="cell">
@@ -222,8 +280,12 @@ function toggleReason(slotIndex: number): void {
         </div>
         <div v-if="expandedSlot === item.slotIndex" class="mousa-reason-drawer">
           <span><strong>入选依据：</strong>{{ item.reasonText }}</span>
+          <span v-if="item.recording.primaryGenre">
+            <strong>流派：</strong>{{ item.recording.primaryGenre }}<template v-if="item.recording.subGenres?.length">（{{ item.recording.subGenres.slice(0, 2).join(' · ') }}）</template>
+          </span>
+          <span v-if="item.evidenceTags?.length"><strong>听感/版次：</strong>{{ item.evidenceTags.join(' · ') }}</span>
           <span v-if="item.recording.album"><strong>专辑：</strong>{{ item.recording.album }}</span>
-          <span><strong>通道：</strong>{{ item.recallChannels.join(' / ') }}</span>
+          <span><strong>通道：</strong>{{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
           <span v-if="item.replacedCount > 0"><strong>已替换：</strong>第 {{ item.replacedCount }} 次补位</span>
         </div>
       </div>
@@ -249,6 +311,14 @@ function toggleReason(slotIndex: number): void {
 .mousa-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .mousa-title-line strong { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mousa-ver-tag { flex: 0 0 auto; padding: 1px 5px; border-radius: 4px; font-size: 10px; background: rgba(255, 255, 255, 0.1); opacity: 0.8; }
+.mousa-row-genre { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 500; background: color-mix(in srgb, var(--mb-accent, #fa2d48) 14%, transparent); color: var(--mb-accent, #fa2d48); }
+.mousa-acoustic-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; margin-bottom: 2px; font-size: 11.5px; }
+.mousa-acoustic-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-weight: 600; background: color-mix(in srgb, var(--mb-success, #30d158) 16%, transparent); color: var(--mb-success, #30d158); border: 1px solid color-mix(in srgb, var(--mb-success, #30d158) 32%, transparent); }
+.mousa-acoustic-meta { opacity: 0.72; font-variant-numeric: tabular-nums; }
+.mousa-genre-chip { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: color-mix(in srgb, currentColor 8%, transparent); opacity: 0.82; }
+.mousa-acoustic-upgrade-btn { padding: 3px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--mb-accent, #fa2d48) 45%, transparent); background: color-mix(in srgb, var(--mb-accent, #fa2d48) 14%, transparent); color: var(--mb-accent, #fa2d48); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.mousa-acoustic-upgrade-btn:hover { background: color-mix(in srgb, var(--mb-accent, #fa2d48) 22%, transparent); }
+.mousa-src-mini.is-cue { color: var(--mb-warning, #f59e0b); opacity: 0.9; font-weight: 600; }
 .mousa-track-meta small { font-size: 11.5px; opacity: 0.54; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mousa-track-artist { font-size: 13px; opacity: 0.68; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mousa-tier-cell { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; overflow: hidden; }

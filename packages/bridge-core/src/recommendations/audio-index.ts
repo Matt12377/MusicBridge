@@ -75,8 +75,15 @@ export interface AlbumLabelSiblingHit {
   labelHint?: string;
 }
 
+export interface AudioIndexStats {
+  indexVersion: string;
+  trackCount: number;
+  cueTrackCount: number;
+}
+
 export interface AudioIndexPort {
   readonly indexVersion?: string | undefined;
+  getIndexStats?(): AudioIndexStats | null;
   queryNeighbors(
     seedRecordingIds: readonly string[],
     limit: number,
@@ -346,6 +353,7 @@ interface LoadedBundle {
   currentPointerMtimeMs: number;
   dim: number;
   trackCount: number;
+  cueTrackCount: number;
   embeddingsU16: Uint16Array;
   db: DatabaseSync;
   // Compact fast-filter flags per rowIndex
@@ -435,9 +443,12 @@ export class FileAudioIndexPort implements AudioIndexPort {
 
       const isCueFlags = new Uint8Array(trackCount);
       const recordingIds = new Array<string>(trackCount).fill('');
+      let cueTrackCount = 0;
       for (const m of metaRows) {
         if (m.row_index >= 0 && m.row_index < trackCount) {
-          isCueFlags[m.row_index] = m.is_cue_segment === 1 ? 1 : 0;
+          const isCue = m.is_cue_segment === 1 ? 1 : 0;
+          isCueFlags[m.row_index] = isCue;
+          if (isCue === 1) cueTrackCount += 1;
           recordingIds[m.row_index] = m.recording_id;
         }
       }
@@ -449,6 +460,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
         currentPointerMtimeMs: mtimeMs,
         dim,
         trackCount,
+        cueTrackCount,
         embeddingsU16,
         db,
         isCueFlags,
@@ -469,6 +481,16 @@ export class FileAudioIndexPort implements AudioIndexPort {
 
   get indexVersion(): string | undefined {
     return this.ensureLoaded()?.version;
+  }
+
+  getIndexStats(): AudioIndexStats | null {
+    const b = this.ensureLoaded();
+    if (!b) return null;
+    return {
+      indexVersion: b.version,
+      trackCount: b.trackCount,
+      cueTrackCount: b.cueTrackCount,
+    };
   }
 
   close(): void {

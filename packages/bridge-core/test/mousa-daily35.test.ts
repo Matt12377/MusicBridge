@@ -1063,9 +1063,11 @@ test('Case 14: FileAudioIndexPort bridges Traditional/Simplified NetEase hearts,
     assert.ok(cueItem?.recording.sources.some(s => s.isCueSegment && s.parentTrackId === '11111111-1111-4111-8111-111111111112' && s.cueStartFrame === 19343));
     assert.equal(cueItem?.recording.primaryGenre, '粤语流行');
 
-    // Profile summary exposes calibrated topGenres
+    // Profile summary exposes calibrated topGenres and live acoustic index stats
     const profile = upgradedService.getProfileSummary();
     assert.equal(profile.indexVersion, 'clap-dsp-test-v1');
+    assert.equal(profile.indexedTrackCount, 5);
+    assert.equal(profile.indexedCueTrackCount, 1);
     assert.ok(profile.topGenres?.some(g => g.genre === '粤语流行'));
 
     // Subsequent call today stays frozen at revision 2 (no churn)

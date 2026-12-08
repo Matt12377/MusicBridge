@@ -852,7 +852,10 @@ def load_all_library_tracks(
                     continue
                 dur_ms = int(round((end_sec - start_sec) * 1000.0)) if end_sec is not None else None
                 title = str(parsed.get("title") or "").strip() or f"{album_name} Track {ordinal + 1}"
-                perf = str(parsed.get("performer") or "").strip() or parent_artist
+                raw_perf = str(parsed.get("performer") or "").strip()
+                if not raw_perf or re.fullmatch(r"\d+", raw_perf):
+                    raw_perf = parent_artist
+                perf = raw_perf if (raw_perf and not re.fullmatch(r"\d+", raw_perf)) else ""
                 ident = compute_identity(title, [perf] if perf else [], album_name, dur_ms)
                 all_tracks.append({
                     "source_entity_id": f"cue:{snap_id}:{ordinal}",
@@ -1426,7 +1429,29 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4, help="Max concurrent NAS SMB decode workers (<=4)")
     parser.add_argument("--publish-every", type=int, default=2500, help="Publish atomic snapshot every N new tracks")
     parser.add_argument("--publish-only", action="store_true", help="Skip indexing and republish from state DB")
+    parser.add_argument("--sync-m2max", action="store_true", help="Atomically sync each published snapshot to m2max")
     args = parser.parse_args()
+
+    def maybe_sync_m2max() -> None:
+        if not args.sync_m2max:
+            return
+        sync_script = Path(__file__).resolve().parent / "sync_to_m2max.sh"
+        if not sync_script.is_file():
+            return
+        try:
+            r = subprocess.run(["bash", str(sync_script), str(args.publish_dir), "m2max"], timeout=120, check=False)
+            if r.returncode == 0:
+                # Prune older versioned dirs locally & remotely (keep 2 newest)
+                dirs = sorted(
+                    [p for p in args.publish_dir.glob("clap-dsp-v1-*") if p.is_dir()],
+                    key=lambda p: p.name,
+                )
+                for old in dirs[:-2]:
+                    shutil.rmtree(old, ignore_errors=True)
+            else:
+                print(f"      [warn] sync_to_m2max exited {r.returncode} (will retry next checkpoint)", flush=True)
+        except Exception as exc:
+            print(f"      [warn] sync_to_m2max error: {exc}", flush=True)
 
     try:
         os.nice(15)
@@ -1555,6 +1580,7 @@ def main() -> None:
                     tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
                     manifest = publish_index_bundle(state_con, args.publish_dir, tag)
                     print(f"      [checkpoint publish] {tag} ({manifest['trackCount']} tracks)", flush=True)
+                    maybe_sync_m2max()
 
         if engine.device.type == "mps":
             torch.mps.empty_cache()
@@ -1563,6 +1589,7 @@ def main() -> None:
     tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
     manifest = publish_index_bundle(state_con, args.publish_dir, tag)
     print(json.dumps(manifest, ensure_ascii=False, indent=2), flush=True)
+    maybe_sync_m2max()
     state_con.close()
 
 

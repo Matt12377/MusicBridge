@@ -2858,6 +2858,7 @@ onUnmounted(() => {
         <MousaDaily35View
           v-else-if="currentView === 'mousa-daily35'"
           :issue="mousaDaily35.daily35Issue.value"
+          :profile="mousaDaily35.profileSummary.value"
           :loading="mousaDaily35.daily35Loading.value"
           :error="mousaDaily35.daily35Error.value"
           :audition-exclude-mode="mousaDaily35.auditionExcludeMode.value"

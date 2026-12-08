@@ -1460,6 +1460,7 @@ export class RecommendationsStore {
     accountDomain: string,
     indexVersion?: string,
     topGenres?: readonly { genre: string; weight: number }[],
+    indexStats?: { trackCount: number; cueTrackCount: number } | null,
   ): MousaTasteProfileSummary {
     const heartCounts = this.db
       .prepare(`
@@ -1519,6 +1520,7 @@ export class RecommendationsStore {
       languageStats: langStats,
       topArtists,
       ...(topGenres && topGenres.length > 0 ? { topGenres: [...topGenres] } : {}),
+      ...(indexStats ? { indexedTrackCount: indexStats.trackCount, indexedCueTrackCount: indexStats.cueTrackCount } : {}),
       ...(indexVersion ? { indexVersion } : {}),
     };
   }
