@@ -17,6 +17,7 @@ import { zoneLifecycleLabel, type ZoneLifecycleStatus } from '../../zone-lifecyc
 
 const props = defineProps<{
   studioOpen?: boolean
+  governanceOpen?: boolean
   workbenchLibrary?: LocalWorkbenchLibrary
   localRelocationSession?: ReturnType<typeof useLocalRelocationPlans>
   servicesState?: 'starting' | 'ready' | 'unavailable'
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   updated: []
   'scan-observed': []
   'organize-library': []
+  'open-governance': []
   'close-studio': []
   'begin-login': []
   'cancel-login': []
@@ -67,7 +69,7 @@ const {
   visibleCategories,
 } = createSettingsNavigation(settingsBuildMode)
 
-watch(() => props.studioOpen, open => { if (open) selectCategory('library') }, { immediate: true })
+watch(() => props.studioOpen || props.governanceOpen, open => { if (open) selectCategory('library') }, { immediate: true })
 // 仅保留当前已准入页的表单；断连后切到另一页不能借用旧页资格挂载新查询者。
 const admittedServiceCategory = ref<SettingsCategory | null>(null)
 watch([servicesReady, activeCategory], ([ready, category]) => {
@@ -180,11 +182,14 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="view view-settings settings-view settings-redesign" :class="{ 'settings-with-studio': props.studioOpen }" aria-labelledby="settings-heading">
-    <header class="settings-page-heading"><div><p class="section-kicker">Mousa</p><h2 id="settings-heading">设置</h2></div><span class="settings-version" v-if="props.appInfo">{{ props.appInfo.version }}<span v-if="settingsBuildMode === 'development'"> · 开发版</span></span></header>
+  <section class="view view-settings settings-view settings-redesign" :class="{ 'settings-with-studio': props.studioOpen, 'settings-with-governance': props.governanceOpen }" aria-labelledby="settings-heading">
+    <header v-if="!props.governanceOpen" class="settings-page-heading"><div><p class="section-kicker">Mousa</p><h2 id="settings-heading">设置</h2></div><span class="settings-version" v-if="props.appInfo">{{ props.appInfo.version }}<span v-if="settingsBuildMode === 'development'"> · 开发版</span></span></header>
     <div v-if="props.studioOpen" id="settings-pane-library" class="settings-studio" aria-label="音乐库的 CoverDrop 工作台">
       <button type="button" class="back-link" @click="emit('close-studio')">‹ 返回音乐库设置</button>
       <div class="settings-studio-content"><slot name="coverdrop" /></div>
+    </div>
+    <div v-else-if="props.governanceOpen" id="settings-pane-library" class="settings-governance-host" aria-label="音乐库的曲库治理中心">
+      <slot name="governance" />
     </div>
     <div v-else class="settings-shell">
       <aside class="settings-navigation">
@@ -227,7 +232,25 @@ onMounted(() => {
         </div>
 
         <div v-else-if="activeCategory === 'library'" id="settings-pane-library" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-library">
-          <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="音乐库服务操作"><LocalLibrarySettings :workspace="props.workbenchLibrary" :relocation-session="props.localRelocationSession" @updated="emit('updated')" @scan-observed="emit('scan-observed')" @organize="emit('organize-library')" /></fieldset>
+          <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="音乐库服务操作">
+            <article class="settings-card settings-glass-panel settings-maintenance-card" aria-label="曲库治理与封面工作台">
+              <div class="settings-row">
+                <div class="settings-row-copy">
+                  <h4>曲库治理中心 <span class="settings-subtle-badge">主力推荐</span></h4>
+                  <p>整轨无损分轨（WAV 直切不转 FLAC）、乱码还原、艺人合并、多版本首选锁定、高置信批量补封面与同步歌词、双机 NAS 快照同步。</p>
+                </div>
+                <button type="button" class="primary-button" data-settings-action="open-governance" @click="emit('open-governance')">打开曲库治理中心</button>
+              </div>
+              <div class="settings-row settings-row-divider">
+                <div class="settings-row-copy">
+                  <h4>CoverDrop 工作台 <span class="settings-subtle-badge">旧版备用</span></h4>
+                  <p>保留用于冷门绝版碟的内嵌网页搜图（豆瓣 / Bing / Google），以及手动修改磁盘源文件的底层整理操作。</p>
+                </div>
+                <button type="button" class="secondary-button" data-settings-action="open-coverdrop" :disabled="props.workbenchLibrary?.addingLibrary.value || props.workbenchLibrary?.pending.value" @click="emit('organize-library')">打开 CoverDrop 工作台</button>
+              </div>
+            </article>
+            <LocalLibrarySettings :workspace="props.workbenchLibrary" :relocation-session="props.localRelocationSession" @updated="emit('updated')" @scan-observed="emit('scan-observed')" @organize="emit('organize-library')" />
+          </fieldset>
         </div>
 
         <div v-else-if="activeCategory === 'playback'" id="settings-pane-playback" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-playback">
@@ -293,6 +316,11 @@ onMounted(() => {
 
 <style scoped>
 .settings-redesign.settings-with-studio { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; width: 100%; max-width: none; margin: 0; padding: 8px clamp(10px, 2vw, 24px) 0; box-sizing: border-box; overflow: hidden; }
+.settings-redesign.settings-with-governance { width: 100%; max-width: none; margin: 0; padding: 0; }
+.settings-governance-host { width: 100%; min-width: 0; }
+.settings-maintenance-card { display: grid; gap: 16px; }
+.settings-maintenance-card h4 { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 4px; font-size: 15px; }
+.settings-maintenance-card .settings-row-divider { padding-top: 16px; border-top: 1px solid var(--mb-divider); }
 .settings-with-studio .settings-page-heading { flex: 0 0 auto; margin-bottom: 4px; }
 .settings-studio { flex: 1; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; gap: 8px; }
 .settings-studio-content { display: flex; min-width: 0; min-height: 0; }

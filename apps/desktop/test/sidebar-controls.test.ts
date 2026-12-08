@@ -86,7 +86,7 @@ test('模块化一级导航按 首页 + 5 大业务模块组织，设置固定�
   assert.ok(source.indexOf('<SidebarSettingsFooter') > source.indexOf('</nav>'))
 })
 
-test('点击本地音乐模块打开总览页并常驻展开二级菜单（含曲库治理与 7 频道），鼠标移出绝不自动缩回，再点可折叠', async t => {
+test('点击本地音乐模块打开总览页并常驻展开二级菜单（含 7 频道，不含已归入设置的曲库治理），鼠标移出绝不自动缩回，再点可折叠', async t => {
   const selections: Array<Record<string, unknown>> = []
   const f = await mount(t, 'MusicSidebar', {
     expanded: true, activeSource: { type: 'home' }, searchQuery: '', playlists: [], playlistState: 'ready', sourceScrollTop: 0, settingsActive: false,

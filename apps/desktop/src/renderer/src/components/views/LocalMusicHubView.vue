@@ -82,32 +82,6 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
       </div>
     </header>
 
-    <!-- 区域 0：曲库治理中心直达横幅 -->
-    <button
-      type="button"
-      class="hub-gov-banner"
-      data-hub-action="library-governance"
-      @click="emit('open-library-governance')"
-    >
-      <span class="hub-gov-score-badge" :class="(props.governanceHealth?.healthScore ?? 100) >= 85 ? 'is-good' : (props.governanceHealth?.healthScore ?? 100) >= 60 ? 'is-warn' : 'is-alert'">
-        <SidebarIcon name="shield" :size="16" />
-        <strong>{{ props.governanceHealth ? `${props.governanceHealth.healthScore} 分` : '体检' }}</strong>
-      </span>
-      <span class="hub-gov-copy">
-        <strong>曲库治理中心 · 无损双轨清洗</strong>
-        <small v-if="props.governanceHealth">
-          有效单曲 {{ props.governanceHealth.effectivePlayableTracks.toLocaleString() }}
-          <template v-if="props.governanceHealth.overlappingRootsCount > 0"> · {{ props.governanceHealth.overlappingRootsCount }} 重复目录</template>
-          <template v-if="props.governanceHealth.wholeDiscWithSplitsTotal > props.governanceHealth.wholeDiscMarkedCount"> · {{ (props.governanceHealth.wholeDiscWithSplitsTotal - props.governanceHealth.wholeDiscMarkedCount).toLocaleString() }} 整轨待归类</template>
-          <template v-if="props.governanceHealth.mojibakePendingCount > 0"> · {{ props.governanceHealth.mojibakePendingCount }} 乱码</template>
-          <template v-if="props.governanceHealth.artworkMissingCount > 0"> · {{ props.governanceHealth.artworkMissingCount }} 缺封面</template>
-          · 绝不将 WAV 转 FLAC
-        </small>
-        <small v-else>整轨母带归类、GBK 乱码还原、艺人规范合并、WAV 缺失标签补全与封面补齐（支持一键撤回）</small>
-      </span>
-      <span class="hub-gov-cta">进入治理 →</span>
-    </button>
-
     <!-- 区域 1：核心入口 + 私人精选（四卡全景 + 真实封面拼贴） -->
     <section class="hub-section" aria-labelledby="local-hub-core-heading">
       <div class="hub-section-head">

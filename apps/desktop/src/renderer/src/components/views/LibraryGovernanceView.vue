@@ -568,7 +568,7 @@ onMounted(() => {
     <div class="gov-topbar">
       <button type="button" class="hub-back-pill" @click="emit('back')">
         <SidebarIcon name="chevron-left" :size="13" />
-        <span>本地音乐</span>
+        <span>音乐库设置</span>
       </button>
       <div class="gov-topbar-actions">
         <span class="gov-guard-pill">WAV 原格式保护 · 绝不转 FLAC</span>
