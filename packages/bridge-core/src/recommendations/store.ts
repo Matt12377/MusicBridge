@@ -271,6 +271,55 @@ export class RecommendationsStore {
     }
   }
 
+  /**
+   * Audit #20: Safely migrate legacy nickname-scoped ledger rows (`netease:<displayName>`)
+   * into the stable private account domain (`netease:aid:<hash>`).
+   * Preserves any existing target rows cleanly without overwriting or merging ambiguous fallback keys.
+   */
+  migrateAccountDomain(
+    fromDomain: string,
+    toDomain: string,
+  ): { heartsMoved: number; issuesMoved: number; eventsMoved: number; blocksMoved: number } {
+    const src = fromDomain.trim();
+    const dst = toDomain.trim();
+    if (!src || !dst || src === dst || src === 'netease-authorized' || src === 'netease:pending-identity') {
+      return { heartsMoved: 0, issuesMoved: 0, eventsMoved: 0, blocksMoved: 0 };
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const hRes = this.db
+        .prepare('UPDATE OR IGNORE heart_ledger SET account_domain = ? WHERE account_domain = ?')
+        .run(dst, src);
+      this.db.prepare('DELETE FROM heart_ledger WHERE account_domain = ?').run(src);
+
+      const iRes = this.db
+        .prepare('UPDATE OR IGNORE daily35_issues SET account_domain = ? WHERE account_domain = ?')
+        .run(dst, src);
+      this.db.prepare('DELETE FROM daily35_issues WHERE account_domain = ?').run(src);
+
+      const eRes = this.db
+        .prepare('UPDATE OR IGNORE taste_events SET account_domain = ? WHERE account_domain = ?')
+        .run(dst, src);
+      this.db.prepare('DELETE FROM taste_events WHERE account_domain = ?').run(src);
+
+      const bRes = this.db
+        .prepare('UPDATE OR IGNORE blocked_recordings SET account_domain = ? WHERE account_domain = ?')
+        .run(dst, src);
+      this.db.prepare('DELETE FROM blocked_recordings WHERE account_domain = ?').run(src);
+
+      this.db.exec('COMMIT');
+      return {
+        heartsMoved: Number(hRes.changes ?? 0),
+        issuesMoved: Number(iRes.changes ?? 0),
+        eventsMoved: Number(eRes.changes ?? 0),
+        blocksMoved: Number(bRes.changes ?? 0),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

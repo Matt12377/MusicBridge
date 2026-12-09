@@ -211,6 +211,14 @@ export class CompositeOutputPort implements RoonPort {
     await this.activePort().play(request);
   }
 
+  async queueNext(request: RoonPlayRequest): Promise<boolean> {
+    return (await this.activePort().queueNext?.(request)) ?? false;
+  }
+
+  async cancelQueuedNext(): Promise<void> {
+    await this.activePort().cancelQueuedNext?.();
+  }
+
   async pause(options?: RoonOperationOptions): Promise<void> {
     await this.activePort().pause(options);
   }

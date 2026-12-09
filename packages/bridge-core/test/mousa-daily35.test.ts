@@ -1437,3 +1437,221 @@ test('Case 18 (Audit #R11): Slow/hung NetEase provider calls obey hard underlyin
   assert.equal(currentInFlight, 0);
   store.close();
 });
+
+test('Case 19 (Audit #R10): Cold metadata reads load 0 bytes of FP16 embeddings; 32k vector scan runs off-thread without blocking Core event loop', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-r10-32k-'));
+  try {
+    const version = 'clap-dsp-r10-32k';
+    const bundleDir = path.join(dir, version);
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const N = 32_768;
+    const dim = 512;
+
+    // Write a 32 MiB Float16 matrix (32,768 x 512)
+    const u16 = new Uint16Array(N * dim);
+    const halfOne = 0x3c00; // 1.0 in IEEE 754 float16
+    const halfPointSeven = 0x399a; // ~0.7 in float16
+    // Row 0 = seed anchor [1, 0, 0, ...], Row 1 = nearest neighbor [0.7, 0.7, 0, ...], others orthogonal
+    u16[0 * dim + 0] = halfOne;
+    u16[1 * dim + 0] = halfPointSeven;
+    u16[1 * dim + 1] = halfPointSeven;
+    for (let r = 2; r < N; r += 1) {
+      u16[r * dim + (2 + (r % (dim - 2)))] = halfOne;
+    }
+    fs.writeFileSync(path.join(bundleDir, 'embeddings_fp16.bin'), Buffer.from(u16.buffer));
+
+    const db = new DatabaseSync(path.join(bundleDir, 'audio_features.v1.sqlite'));
+    db.exec(`
+      CREATE TABLE acoustic_tracks (
+        row_index INTEGER PRIMARY KEY,
+        source_entity_id TEXT NOT NULL,
+        recording_id TEXT NOT NULL,
+        work_key TEXT NOT NULL,
+        folded_work_key TEXT NOT NULL,
+        folded_artist_key TEXT NOT NULL,
+        local_track_id TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        is_cue_segment INTEGER NOT NULL,
+        cue_start_frame INTEGER,
+        cue_end_frame INTEGER,
+        cue_timebase_hz INTEGER,
+        title TEXT NOT NULL,
+        artists_json TEXT NOT NULL,
+        album TEXT,
+        year INTEGER,
+        duration_ms INTEGER,
+        audio_format TEXT,
+        edition_label TEXT,
+        label_hint TEXT,
+        relative_path TEXT NOT NULL,
+        primary_genre TEXT NOT NULL,
+        sub_genres_json TEXT NOT NULL,
+        vocal_type TEXT NOT NULL,
+        mood_tags_json TEXT NOT NULL,
+        genre_confidence REAL NOT NULL,
+        genre_sources_json TEXT NOT NULL,
+        sub_bass_30_60 REAL NOT NULL,
+        bass_60_120 REAL NOT NULL,
+        low_mid_120_250 REAL NOT NULL,
+        sustained_bass_vs_kick REAL NOT NULL,
+        dynamic_range_db REAL NOT NULL,
+        loudness_lufs REAL NOT NULL,
+        spectral_centroid_hz REAL NOT NULL,
+        vocal_ratio REAL NOT NULL,
+        harmonic_ratio REAL NOT NULL,
+        onset_density REAL NOT NULL,
+        stereo_width REAL NOT NULL
+      );
+      CREATE INDEX idx_ac_rec ON acoustic_tracks(recording_id);
+      CREATE INDEX idx_ac_fwk ON acoustic_tracks(folded_work_key);
+    `);
+    const ins = db.prepare(`
+      INSERT INTO acoustic_tracks VALUES (
+        ?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+      )
+    `);
+    db.exec('BEGIN');
+    for (let r = 0; r < N; r += 1) {
+      ins.run(
+        r,
+        `src-${r}`,
+        `rec:r10-${r}`,
+        `wk:r10-${r}`,
+        `wk:r10-${r}`,
+        `art-${r % 200}`,
+        `loc-${r}`,
+        `asset-${r}`,
+        0,
+        `Track ${r}`,
+        JSON.stringify([`Artist ${r % 200}`]),
+        `Album ${r % 100}`,
+        1995,
+        210000,
+        'FLAC',
+        null,
+        null,
+        `Artist/Track_${r}.flac`,
+        '粤语流行',
+        '[]',
+        'female_vocal',
+        '[]',
+        0.9,
+        '["clap_audio"]',
+        0.1, 0.2, 0.2, 0.3, 12.0, -14.0, 1800, 0.5, 0.7, 2.0, 0.4,
+      );
+    }
+    db.exec('COMMIT');
+    db.close();
+
+    fs.writeFileSync(
+      path.join(bundleDir, 'manifest.json'),
+      JSON.stringify({ schemaVersion: 1, indexVersion: version, embeddingDim: dim, trackCount: N, cueTrackCount: 0 }),
+    );
+    fs.writeFileSync(path.join(dir, 'current.json'), JSON.stringify({ version, dir: version }));
+
+    const audioIndex = new FileAudioIndexPort(dir);
+    try {
+      // 1. Metadata & point lookups MUST NOT spawn worker or read embeddings_fp16.bin!
+      const tMeta0 = performance.now();
+      assert.equal(audioIndex.indexVersion, version);
+      const stats = audioIndex.getIndexStats();
+      assert.equal(stats?.trackCount, N);
+      const prof = audioIndex.lookupBySourceEntityId('src-1');
+      assert.equal(prof?.title, 'Track 1');
+      const metaElapsedMs = performance.now() - tMeta0;
+      assert.equal(audioIndex.isVectorWorkerLoaded(), false, '#R10 元数据/版本/单曲画像读取绝不应加载 32MiB FP16 向量');
+      assert.ok(metaElapsedMs < 40, `冷读元数据应极快（实测 ${metaElapsedMs.toFixed(1)} ms）`);
+
+      // 2. Run 32k vector scan off-thread while probing main event-loop responsiveness with 1 ms timers!
+      let maxTickLagMs = 0;
+      let ticks = 0;
+      let probing = true;
+      let lastTick = performance.now();
+      const tickProbe = () => {
+        if (!probing) return;
+        const now = performance.now();
+        const lag = now - lastTick - 1;
+        if (lag > maxTickLagMs) maxTickLagMs = lag;
+        ticks += 1;
+        lastTick = now;
+        setTimeout(tickProbe, 1);
+      };
+      setTimeout(tickProbe, 1);
+
+      const hits = await audioIndex.queryNeighbors(['rec:r10-0'], 10);
+      probing = false;
+      assert.equal(audioIndex.isVectorWorkerLoaded(), true);
+      assert.ok(hits.length > 0 && hits[0]!.recordingId === 'rec:r10-1', 'worker 线程应精准命中最近邻 Track 1');
+      assert.ok(maxTickLagMs < 25, `#R10 32k 向量扫描应在 worker 线程运行，主事件循环最大抖动应远低于同步阻塞阈值（实测 maxLag=${maxTickLagMs.toFixed(1)} ms, ticks=${ticks}）`);
+    } finally {
+      audioIndex.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Case 20 (Audit #20): Stable private NetEase account key survives rename, migrates legacy nickname ledger safely, and defers pending-identity archival', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const nowMs = Date.UTC(2026, 11, 9, 8, 0, 0);
+
+  // 1. Seed legacy nickname ledger (`netease:OldDisplayName`)
+  const rec = store.upsertRecordingWithSource({
+    title: '偏偏喜欢你',
+    artists: ['陈百强'],
+    album: '偏偏喜欢你',
+    durationMs: 211_000,
+    source: { sourceKind: 'netease', sourceEntityId: '7777', playable: true, trackId: '7777' },
+    nowMs,
+  });
+  store.setHeartSourceState({
+    accountDomain: 'netease:OldDisplayName',
+    recordingId: rec.recordingId,
+    sourceKind: 'netease',
+    sourceEntityId: '7777',
+    entityLevel: 'track',
+    liked: true,
+    nowMs,
+  });
+
+  // Ambiguous fallback key `netease-authorized` MUST NEVER be blindly merged!
+  const migBlocked = store.migrateAccountDomain('netease-authorized', 'netease:aid:stable1234567890');
+  assert.equal(migBlocked.heartsMoved, 0);
+
+  // Specific legacy nickname ledger safely migrates to stable hashed UID domain
+  const mig = store.migrateAccountDomain('netease:OldDisplayName', 'netease:aid:stable1234567890');
+  assert.equal(mig.heartsMoved, 1);
+  assert.equal(store.getActiveHeartSeeds('netease:aid:stable1234567890').length, 1);
+  assert.equal(store.getActiveHeartSeeds('netease:OldDisplayName').length, 0);
+
+  // 2. Pending identity defers archival until ensureAccountIdentity resolves!
+  let resolvedDomain = 'netease:pending-identity';
+  let identityCalls = 0;
+  const fakeNetease = createFakeNetease({
+    likedTracks: [makeTrack('7777', '偏偏喜欢你', '陈百强')],
+    simiSongs: { '7777': [makeTrack('7778', '一生何求', '陈百强')] },
+  });
+  const pendingSvc = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => resolvedDomain,
+    ensureAccountIdentity: async () => {
+      identityCalls += 1;
+      // First call simulates identity still unavailable -> must NOT save issue under pending-identity!
+    },
+    netease: fakeNetease.port,
+    now: () => nowMs,
+  });
+  const deferred = await pendingSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai' });
+  assert.equal(identityCalls, 1);
+  assert.equal(deferred.status, 'needs_seed');
+  assert.equal(store.getIssueByDate('netease:pending-identity', '2026-12-09'), null, '身份未定前绝不得写入持久化日榜');
+
+  // Once identity resolves to stable private key, Daily 35 generates and archives cleanly!
+  resolvedDomain = 'netease:aid:stable1234567890';
+  const ready = await pendingSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai' });
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.accountDomain, 'netease:aid:stable1234567890');
+  assert.ok(ready.items.length >= 1);
+
+  store.close();
+});

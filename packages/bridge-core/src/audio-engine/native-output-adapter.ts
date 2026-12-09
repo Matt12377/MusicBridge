@@ -345,6 +345,41 @@ export class NativeCoreAudioAdapter implements RoonPort {
     });
   }
 
+  /** Audit #14: Pre-stage the next queue item into native CoreAudio's gapless pipeline. */
+  async queueNext(request: RoonPlayRequest): Promise<boolean> {
+    if (this.recordingLockHeld || !this.activeSessionId) return false;
+    const dev = this.getSelectedDevice();
+    if (!dev) return false;
+    const config = this.effectiveConfig();
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
+    const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+    const nextSessionId = `ca-next-${randomUUID().slice(0, 12)}`;
+    return this.engine.queueNext({
+      sessionId: nextSessionId,
+      mediaUrl: request.mediaUrl,
+      ...(request.formatHint ? { formatHint: request.formatHint } : {}),
+      ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
+      ...(ffmpegPath ? { ffmpegPath } : {}),
+      outputMode: 'coreaudio',
+      deviceUid: dev.uid,
+      ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
+      ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
+      dsp: config,
+      effectiveLevelingDb: levelingDb,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
+      resolvedIrPath: irPath,
+    });
+  }
+
+  async cancelQueuedNext(): Promise<void> {
+    this.engine.cancelNext();
+  }
+
   async pause(_options?: RoonOperationOptions): Promise<void> {
     if (!this.activeSessionId) return;
     this.engine.pause();

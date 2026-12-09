@@ -40,6 +40,25 @@ interface PersistedAudioEngineState {
   manualUpnpDevices: StoredManualUpnpDevice[];
 }
 
+/**
+ * Audit #18: Unified strict UPnP control URL validator.
+ * Enforces http:, RFC1918 private LAN IPv4 host, AND exact same-host equality with the device host
+ * so imported or manually supplied configurations can NEVER redirect SOAP commands to another LAN host.
+ */
+export function isValidUpnpControlUrlForHost(controlUrl: string, expectedHost: string): boolean {
+  if (!isStrictPrivateLanIpv4(expectedHost)) return false;
+  try {
+    const parsed = new URL(controlUrl);
+    if (parsed.protocol !== 'http:') return false;
+    if (parsed.hostname !== expectedHost) return false;
+    if (parsed.username || parsed.password) return false;
+    const portNum = parsed.port ? Number(parsed.port) : 80;
+    return Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+  } catch {
+    return false;
+  }
+}
+
 export class AudioDspStore {
   private readonly stateFilePath: string;
   private readonly irDirectory: string;
@@ -332,6 +351,13 @@ export class AudioDspStore {
   }
 
   upsertManualUpnpDevice(device: StoredManualUpnpDevice): void {
+    // Audit #18: Reject mismatched or non-RFC1918 control URLs at write boundary too
+    if (
+      !isValidUpnpControlUrlForHost(device.avTransportControlUrl, device.host) ||
+      (device.renderingControlUrl && !isValidUpnpControlUrlForHost(device.renderingControlUrl, device.host))
+    ) {
+      throw new Error('UPnP 手动设备控制地址必须与设备私网 IPv4 主机完全一致');
+    }
     const idx = this.state.manualUpnpDevices.findIndex((d) => d.udn === device.udn || d.host === device.host);
     if (idx >= 0) this.state.manualUpnpDevices[idx] = { ...device };
     else this.state.manualUpnpDevices.push({ ...device });
@@ -402,11 +428,19 @@ export class AudioDspStore {
           !d ||
           typeof d !== 'object' ||
           typeof d.udn !== 'string' ||
+          d.udn.trim().length === 0 ||
           typeof d.host !== 'string' ||
           !isStrictPrivateLanIpv4(d.host) ||
           typeof d.port !== 'number' ||
+          !Number.isInteger(d.port) ||
+          d.port < 1 ||
+          d.port > 65535 ||
           typeof d.avTransportControlUrl !== 'string' ||
-          !d.avTransportControlUrl.startsWith('http://')
+          // Audit #18: Enforce exact same-host + http: + RFC1918 validation on BOTH AVTransport and RenderingControl!
+          !isValidUpnpControlUrlForHost(d.avTransportControlUrl, d.host) ||
+          (d.renderingControlUrl !== null &&
+            d.renderingControlUrl !== undefined &&
+            (typeof d.renderingControlUrl !== 'string' || !isValidUpnpControlUrlForHost(d.renderingControlUrl, d.host)))
         ) {
           continue;
         }

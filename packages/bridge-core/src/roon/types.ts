@@ -127,6 +127,10 @@ export interface RoonPort {
   stop(options?: RoonOperationOptions): Promise<void>;
   shutdown(): Promise<void>;
   play(request: RoonPlayRequest): Promise<void>;
+  /** Audit #14: Gapless next-track pre-staging on native CoreAudio / UPnP backends (optional; ignored on Roon). */
+  queueNext?(request: RoonPlayRequest): Promise<boolean>;
+  /** Audit #14: Cancel any previously pre-staged gapless next track when queue mutates or stops. */
+  cancelQueuedNext?(): Promise<void>;
   pause(options?: RoonOperationOptions): Promise<void>;
   resume(options?: RoonOperationOptions): Promise<void>;
   seek?(positionMs: number, options?: RoonOperationOptions): Promise<void>;

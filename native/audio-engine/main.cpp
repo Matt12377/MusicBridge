@@ -217,6 +217,11 @@ class AudioEngineDaemon {
     nextGaplessJob_ = std::move(nextJob);
   }
 
+  void handleCancelNext() {
+    std::lock_guard<std::mutex> lock(outMutex_);
+    nextGaplessJob_.reset();
+  }
+
   void handleUpdateDsp(const json::Value& cmd) {
     const auto* dsp = cmd.get("dsp");
     if (!dsp || !dsp->isObject()) return;
@@ -937,6 +942,8 @@ int main(int argc, char** argv) {
       daemon.handlePlay(cmd);
     } else if (op == "queue_next") {
       daemon.handleQueueNext(cmd);
+    } else if (op == "cancel_next") {
+      daemon.handleCancelNext();
     } else if (op == "update_dsp") {
       daemon.handleUpdateDsp(cmd);
     } else if (op == "pause") {

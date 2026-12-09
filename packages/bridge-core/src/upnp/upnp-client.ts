@@ -114,11 +114,15 @@ async function soapRequest(
   action: string,
   bodyFields: Record<string, string>,
   timeoutMs = 5_000,
+  expectedHost?: string,
 ): Promise<string> {
   const parsed = new URL(controlUrl);
-  // Strict RFC1918 LAN check — NEVER allow 127.0.0.1 or 169.254.x.x SSRF to Mousa's own control server!
+  // Strict RFC1918 LAN check + Audit #18 same-device host verification — NEVER allow SSRF or cross-host pivots!
   if (parsed.protocol !== 'http:' || !isPrivateIpv4(parsed.hostname)) {
     throw new Error('UPnP 控制地址必须位于私有局域网 IPv4（RFC1918）');
+  }
+  if (expectedHost && parsed.hostname !== expectedHost) {
+    throw new Error(`UPnP 控制地址主机(${parsed.hostname})与目标设备主机(${expectedHost})不一致，已拒绝发送`);
   }
 
   const inner = Object.entries(bodyFields)
@@ -156,10 +160,28 @@ async function soapRequest(
 }
 
 export class UpnpRendererClient {
+  private readonly expectedHost: string;
+
   constructor(
     private readonly avTransportUrl: string,
     private readonly renderingControlUrl: string | null,
-  ) {}
+    expectedHost?: string,
+  ) {
+    const avParsed = new URL(avTransportUrl);
+    if (avParsed.protocol !== 'http:' || !isPrivateIpv4(avParsed.hostname)) {
+      throw new Error('UPnP AVTransport 控制地址必须位于私有局域网 IPv4（RFC1918）');
+    }
+    this.expectedHost = expectedHost ?? avParsed.hostname;
+    if (avParsed.hostname !== this.expectedHost) {
+      throw new Error(`UPnP AVTransport 主机(${avParsed.hostname})与设备主机(${this.expectedHost})不一致`);
+    }
+    if (renderingControlUrl) {
+      const rcParsed = new URL(renderingControlUrl);
+      if (rcParsed.protocol !== 'http:' || !isPrivateIpv4(rcParsed.hostname) || rcParsed.hostname !== this.expectedHost) {
+        throw new Error(`UPnP RenderingControl 主机(${rcParsed.hostname})与设备主机(${this.expectedHost})不一致`);
+      }
+    }
+  }
 
   async setAvTransportUri(uri: string, metadata: UpnpTrackMetadata): Promise<void> {
     const didl = buildDidlLiteMetadata(uri, metadata);
@@ -167,17 +189,17 @@ export class UpnpRendererClient {
       InstanceID: '0',
       CurrentURI: uri,
       CurrentURIMetaData: didl,
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async setNextAvTransportUri(uri: string, metadata: UpnpTrackMetadata): Promise<boolean> {
     try {
-      const didl = buildDidlLiteMetadata(uri, metadata);
+      const didl = uri ? buildDidlLiteMetadata(uri, metadata) : '';
       await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'SetNextAVTransportURI', {
         InstanceID: '0',
         NextURI: uri,
         NextURIMetaData: didl,
-      });
+      }, 5_000, this.expectedHost);
       return true;
     } catch {
       return false;
@@ -188,19 +210,19 @@ export class UpnpRendererClient {
     await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'Play', {
       InstanceID: '0',
       Speed: '1',
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async pause(): Promise<void> {
     await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'Pause', {
       InstanceID: '0',
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async stop(): Promise<void> {
     await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'Stop', {
       InstanceID: '0',
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async seekMs(positionMs: number): Promise<void> {
@@ -208,13 +230,13 @@ export class UpnpRendererClient {
       InstanceID: '0',
       Unit: 'REL_TIME',
       Target: formatUpnpTime(positionMs),
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async getTransportInfo(): Promise<UpnpTransportInfo> {
     const xml = await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'GetTransportInfo', {
       InstanceID: '0',
-    });
+    }, 5_000, this.expectedHost);
     const rawState = (readTag(xml, 'CurrentTransportState') ?? 'UNKNOWN').toUpperCase();
     const state: UpnpTransportInfo['state'] =
       rawState === 'PLAYING' ||
@@ -233,7 +255,7 @@ export class UpnpRendererClient {
   async getPositionInfo(): Promise<UpnpPositionInfo> {
     const xml = await soapRequest(this.avTransportUrl, AV_TRANSPORT_NS, 'GetPositionInfo', {
       InstanceID: '0',
-    });
+    }, 5_000, this.expectedHost);
     return {
       trackDurationMs: parseUpnpTimeToMs(readTag(xml, 'TrackDuration')),
       relTimeMs: parseUpnpTimeToMs(readTag(xml, 'RelTime')),
@@ -247,11 +269,11 @@ export class UpnpRendererClient {
       const volXml = await soapRequest(this.renderingControlUrl, RENDERING_CONTROL_NS, 'GetVolume', {
         InstanceID: '0',
         Channel: 'Master',
-      });
+      }, 5_000, this.expectedHost);
       const muteXml = await soapRequest(this.renderingControlUrl, RENDERING_CONTROL_NS, 'GetMute', {
         InstanceID: '0',
         Channel: 'Master',
-      });
+      }, 5_000, this.expectedHost);
       const vol = Number(readTag(volXml, 'CurrentVolume') ?? '100');
       const mutedRaw = (readTag(muteXml, 'CurrentMute') ?? '0').toLowerCase();
       return {
@@ -269,7 +291,7 @@ export class UpnpRendererClient {
       InstanceID: '0',
       Channel: 'Master',
       DesiredVolume: String(Math.max(0, Math.min(100, Math.round(volume)))),
-    });
+    }, 5_000, this.expectedHost);
   }
 
   async setMute(muted: boolean): Promise<void> {
@@ -278,6 +300,6 @@ export class UpnpRendererClient {
       InstanceID: '0',
       Channel: 'Master',
       DesiredMute: muted ? '1' : '0',
-    });
+    }, 5_000, this.expectedHost);
   }
 }

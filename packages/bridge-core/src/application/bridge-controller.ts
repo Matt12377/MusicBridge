@@ -59,6 +59,7 @@ import type {
   RoonNativePlaybackState,
   RoonNowPlayingIdentity,
   RoonPlaybackObservation,
+  RoonPlayRequest,
   RoonPort,
   RoonState,
   RoonTerminalReason,
@@ -545,6 +546,8 @@ export class BridgeController {
     abort: AbortController;
     result: Promise<{ metadata: TrackMetadata; stream: ResolvedAudioStream; resolvedAtMs: number; expiresAtMs: number } | undefined>;
   } | undefined;
+  private stagedNextVersion = 0;
+  private stagedNextNeteaseToken: string | undefined;
   private preparationInFlight = false;
   private readonly backgroundScanPreparations = new Set<object>();
   private nextInsertionQueueIndex: number | undefined;
@@ -1266,6 +1269,8 @@ export class BridgeController {
   }
   private cancelLocalNext():void {
     const next=this.localNext;if(!next)return;this.localNext=undefined;next.owner.abort.abort();
+    this.stagedNextVersion += 1;
+    void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
     const quiet=next.work.catch(()=>undefined).then(()=>this.disposeLocal(next.owner));this.trackLocalCleanup(quiet);
   }
   private scheduleLocalNext(item:QueueItem):void {
@@ -1294,6 +1299,37 @@ export class BridgeController {
           {ownerId:this.localLaneIds[lane]!,attempt,isCurrent:current},capture.format,this.localPreparationControl(owner));
         owner.token=registration.token;owner.local.lease=registration.lease;
         if(!current())throw this.cancelled();item.preflight={state:'PREPARED',reason:null};this.queueProjectionDirty=true;this.notifyPlaybackChanged();
+        // Audit #14: Pre-stage prepared next local/CUE item into native CoreAudio / UPnP gapless queue!
+        if (this.dependencies.roon.queueNext && current()) {
+          const stagedVer = ++this.stagedNextVersion;
+          const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
+          const segBounds = segmentBoundsMs(capture.facts.track.segment);
+          const hasSegment = segBounds.startMs !== undefined || segBounds.endMs !== undefined;
+          const segSuffix = hasSegment ? `@${segBounds.startMs ?? 0}-${segBounds.endMs ?? 0}` : '';
+          const cueSegmentId = hasSegment
+            ? (request.cue_segment?.segment_id || `${capture.facts.track.id}${segSuffix}`)
+            : undefined;
+          const localFilePath = path.join(capture.facts.sourceRoot.path, capture.facts.relative);
+          const relativePath = `${capture.facts.relative.normalize('NFC')}${segSuffix}`;
+          const nextMeta = capture.metadata;
+          const nextPlayReq: RoonPlayRequest = {
+            mediaUrl: this.dependencies.gateway.localStreamUrl(registration.token, undefined, undefined, { preferLoopback }),
+            iconUrl: this.dependencies.gateway.iconUrl(),
+            metadata: nextMeta,
+            ...(capture.format ? { formatHint: capture.format } : {}),
+            localFilePath,
+            relativePath,
+            ...(cueSegmentId ? { cueSegmentId } : {}),
+            ...(segBounds.startMs !== undefined ? { segmentStartMs: segBounds.startMs } : {}),
+            ...(segBounds.endMs !== undefined ? { segmentEndMs: segBounds.endMs } : {}),
+            preferAlbumLeveling: this.shouldPreferAlbumLeveling(nextMeta.album),
+          };
+          void this.dependencies.roon.queueNext(nextPlayReq).then((ok) => {
+            if (ok && stagedVer !== this.stagedNextVersion) {
+              void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
+            }
+          }).catch(() => undefined);
+        }
       } catch(error) {
         next.failed=true;item.preflight={state:'FAILED',reason:'SOURCE_UNAVAILABLE'};this.queueProjectionDirty=true;
         const quiet=this.disposeLocal(owner);scanQuiet=quiet;if(error instanceof LocalSourcePrepareInterrupted)this.trackLocalCleanup(quiet);else await quiet;
@@ -3392,11 +3428,18 @@ export class BridgeController {
     return accepted.then(handle => handle.result);
   }
 
-  /** 仅提前解析紧邻下一首的短期URL和响应头，不下载音频、不注册流或占用Roon会话。 */
+  /** 仅提前解析紧邻下一首的短期URL和响应头，不下载音频、不注册流或占用Roon会话；原生/UPnP 同步取消预排。 */
   private cancelNextPreparation(): void {
     this.cancelLocalNext();
     this.nextPreparation?.abort.abort();
     this.nextPreparation = undefined;
+    this.stagedNextVersion += 1;
+    if (this.stagedNextNeteaseToken) {
+      const tok = this.stagedNextNeteaseToken;
+      this.stagedNextNeteaseToken = undefined;
+      this.dependencies.registry.revoke(tok);
+    }
+    void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
   }
 
   private scheduleNextPreparation(): void {
@@ -3430,6 +3473,34 @@ export class BridgeController {
         await this.dependencies.gateway.preflight(stream, abort.signal);
         if (!isCurrent()) return undefined;
         const expiresAtMs = resolvedAtMs + Math.max(0, (stream.expiresInSeconds ?? 120) * 1000 - 30_000);
+        // Audit #14: Pre-stage prepared NetEase track into native CoreAudio / UPnP gapless queue (guarded by queue version)!
+        if (this.dependencies.roon.queueNext && isCurrent() && this.queue[this.queueIndex + 1] === item) {
+          const stagedVer = ++this.stagedNextVersion;
+          if (this.stagedNextNeteaseToken) {
+            this.dependencies.registry.revoke(this.stagedNextNeteaseToken);
+            this.stagedNextNeteaseToken = undefined;
+          }
+          const reg = this.dependencies.registry.register({
+            metadata,
+            requestedQuality: quality,
+            resolve: async () => stream,
+            ttlMs: Math.max((metadata.durationMs ?? 0) + 15 * 60 * 1000, 30 * 60 * 1000),
+          });
+          this.stagedNextNeteaseToken = reg.token;
+          const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
+          const nextReq: RoonPlayRequest = {
+            mediaUrl: this.dependencies.gateway.streamUrl(reg.token, stream.format, undefined, { preferLoopback }),
+            iconUrl: this.dependencies.gateway.iconUrl(),
+            metadata,
+            ...(stream.format ? { formatHint: stream.format } : {}),
+            preferAlbumLeveling: this.shouldPreferAlbumLeveling(metadata.album),
+          };
+          void this.dependencies.roon.queueNext(nextReq).then((ok) => {
+            if (ok && stagedVer !== this.stagedNextVersion) {
+              void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
+            }
+          }).catch(() => undefined);
+        }
         return { metadata, stream, resolvedAtMs, expiresAtMs };
       } catch {
         // 预解析失败不改变当前歌曲、登录状态或队列；真正播放时走正常错误路径。

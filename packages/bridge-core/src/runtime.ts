@@ -521,12 +521,31 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let governanceStore: LibraryGovernanceStore | undefined;
   let governanceProjector: GovernanceOverlayProjector | undefined;
   let libraryGovernance: LibraryGovernanceService | undefined;
+  const migratedLegacyDomains = new Set<string>();
   const resolveDaily35AccountDomain = (): string => {
     if (!netease.configured) return 'local-default';
+    // Audit #20: Prefer stable, private hashed NetEase account ID over mutable displayName!
+    const privateKey = netease.getPrivateAccountKey?.();
+    if (privateKey) {
+      const legacyDisplay = accountState.status === 'ready' ? accountState.profile?.displayName : undefined;
+      if (legacyDisplay && recommendationsStore) {
+        const legacyDomain = `netease:${legacyDisplay}`;
+        const migKey = `${legacyDomain}=>${privateKey}`;
+        if (!migratedLegacyDomains.has(migKey)) {
+          migratedLegacyDomains.add(migKey);
+          try {
+            recommendationsStore.migrateAccountDomain(legacyDomain, privateKey);
+          } catch {
+            // best-effort non-fatal legacy migration
+          }
+        }
+      }
+      return privateKey;
+    }
     if (accountState.status === 'ready' && accountState.profile?.displayName) {
       return `netease:${accountState.profile.displayName}`;
     }
-    return 'netease-authorized';
+    return 'netease:pending-identity';
   };
   try {
     governanceStore = new LibraryGovernanceStore(governanceDbPath);
@@ -572,6 +591,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     mousaDaily35 = new MousaDaily35Service({
       store: recommendationsStore,
       getAccountDomain: resolveDaily35AccountDomain,
+      ensureAccountIdentity: async () => {
+        if (netease.configured && !netease.getPrivateAccountKey?.()) {
+          await refreshAccountProfileState().catch(() => undefined);
+        }
+      },
       netease,
       localFavorites: favoriteRepository,
       localCatalog: localCatalogReader,

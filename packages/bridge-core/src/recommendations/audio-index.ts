@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import {
   computeRecordingIdentity,
   normalizeCanonicalText,
@@ -126,37 +127,8 @@ export interface AudioIndexPort {
   close?(): void;
 }
 
-// Fast IEEE 754 float16 -> float32 lookup table (65536 entries = 256 KiB once per process)
-const F16_TO_F32 = new Float32Array(65536);
-(() => {
-  const buf = new ArrayBuffer(4);
-  const u32 = new Uint32Array(buf);
-  const f32 = new Float32Array(buf);
-  for (let h = 0; h < 65536; h += 1) {
-    const sign = (h & 0x8000) << 16;
-    const exp = (h >> 10) & 0x1f;
-    const frac = h & 0x03ff;
-    if (exp === 0) {
-      if (frac === 0) {
-        u32[0] = sign;
-      } else {
-        let e = -1;
-        let f = frac;
-        do {
-          e += 1;
-          f <<= 1;
-        } while ((f & 0x0400) === 0);
-        f &= 0x03ff;
-        u32[0] = sign | ((127 - 15 - e) << 23) | (f << 13);
-      }
-    } else if (exp === 31) {
-      u32[0] = sign | 0x7f800000 | (frac << 13);
-    } else {
-      u32[0] = sign | ((exp + 112) << 23) | (frac << 13);
-    }
-    F16_TO_F32[h] = f32[0]!;
-  }
-})();
+// Note: IEEE 754 float16 -> float32 LUT is instantiated strictly inside VECTOR_SCAN_WORKER_SCRIPT (#R10)
+// so Core's main thread never allocates vector tables or loads embeddings_fp16.bin.
 
 const TRAD_TO_SIMP: Record<string, string> = {
   陳: '陈', 張: '张', 學: '学', 國: '国', 榮: '荣', 譚: '谭', 詠: '咏', 劉: '刘',
@@ -357,41 +329,269 @@ function describeAcousticMatch(seed: AcousticTrackRecord, cand: AcousticTrackRec
   return { tags: [...new Set(tags)].slice(0, 4), detail };
 }
 
-interface LoadedBundle {
+interface LoadedMetaBundle {
   version: string;
   bundleDir: string;
+  binPath: string;
+  sqlitePath: string;
   currentPointerMtimeMs: number;
   dim: number;
   trackCount: number;
   cueTrackCount: number;
-  embeddingsU16: Uint16Array;
-  db: DatabaseSync;
-  // Compact fast-filter flags per rowIndex
-  isCueFlags: Uint8Array;
-  recordingIds: string[];
+  /** Lazily opened read-only SQLite handle — NEVER opened just for indexVersion/getIndexStats! */
+  db: DatabaseSync | null;
 }
 
-interface ResolvedSeedAnchor {
+interface ResolvedSeedMetaAnchor {
   seedRef: AudioSeedRef;
   anchorTrack: AcousticTrackRecord;
-  vector: Float32Array;
+  rowIndices: number[];
   confidenceWeight: number;
 }
 
 /**
+ * Audit #R10: Dedicated worker script that loads `embeddings_fp16.bin` (up to 117+ MB) and runs
+ * multi-cluster FP16 top-K cosine similarity scans completely OFF the Core main event loop!
+ */
+const VECTOR_SCAN_WORKER_SCRIPT = `
+'use strict';
+const { parentPort } = require('node:worker_threads');
+const fs = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+
+const F16_TO_F32 = new Float32Array(65536);
+(function initLut() {
+  const buf = new ArrayBuffer(4);
+  const u32 = new Uint32Array(buf);
+  const f32 = new Float32Array(buf);
+  for (let h = 0; h < 65536; h += 1) {
+    const sign = (h & 0x8000) << 16;
+    const exp = (h >> 10) & 0x1f;
+    const frac = h & 0x03ff;
+    if (exp === 0) {
+      if (frac === 0) {
+        u32[0] = sign;
+      } else {
+        let e = -1;
+        let f = frac;
+        do { e += 1; f <<= 1; } while ((f & 0x0400) === 0);
+        f &= 0x03ff;
+        u32[0] = sign | ((127 - 15 - e) << 23) | (f << 13);
+      }
+    } else if (exp === 31) {
+      u32[0] = sign | 0x7f800000 | (frac << 13);
+    } else {
+      u32[0] = sign | ((exp - 15 + 127) << 23) | (frac << 13);
+    }
+    F16_TO_F32[h] = f32[0];
+  }
+})();
+
+let cached = null;
+
+function ensureVectors(binPath, sqlitePath, dim, trackCount) {
+  if (cached && cached.binPath === binPath && cached.dim === dim && cached.trackCount === trackCount) {
+    return cached;
+  }
+  const rawBin = fs.readFileSync(binPath);
+  const expectedBytes = trackCount * dim * 2;
+  if (rawBin.byteLength !== expectedBytes) {
+    throw new Error('embeddings_fp16.bin size mismatch');
+  }
+  const aligned = new ArrayBuffer(rawBin.byteLength);
+  new Uint8Array(aligned).set(rawBin);
+  const embeddingsU16 = new Uint16Array(aligned);
+
+  const isCueFlags = new Uint8Array(trackCount);
+  const recordingIds = new Array(trackCount).fill('');
+  const db = new DatabaseSync(sqlitePath, { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT row_index, recording_id, is_cue_segment FROM acoustic_tracks ORDER BY row_index ASC').all();
+    for (let i = 0; i < rows.length; i += 1) {
+      const m = rows[i];
+      if (m.row_index >= 0 && m.row_index < trackCount) {
+        isCueFlags[m.row_index] = m.is_cue_segment === 1 ? 1 : 0;
+        recordingIds[m.row_index] = m.recording_id;
+      }
+    }
+  } finally {
+    db.close();
+  }
+  cached = { binPath, dim, trackCount, embeddingsU16, isCueFlags, recordingIds };
+  return cached;
+}
+
+function decodeRowsMean(u16, dim, rowIndices) {
+  const out = new Float32Array(dim);
+  for (let k = 0; k < rowIndices.length; k += 1) {
+    const offset = rowIndices[k] * dim;
+    for (let j = 0; j < dim; j += 1) {
+      out[j] += F16_TO_F32[u16[offset + j]];
+    }
+  }
+  let normSq = 0;
+  for (let j = 0; j < dim; j += 1) normSq += out[j] * out[j];
+  const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
+  for (let j = 0; j < dim; j += 1) out[j] *= invNorm;
+  return out;
+}
+
+function dotF32(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i += 1) s += a[i] * b[i];
+  return s;
+}
+
+function buildClusters(anchors, maxClusters) {
+  if (anchors.length <= maxClusters) return anchors.map((a) => [a]);
+  const k = Math.min(maxClusters, Math.max(2, Math.round(Math.sqrt(anchors.length))));
+  const medoids = [0];
+  while (medoids.length < k) {
+    let bestIdx = -1;
+    let lowestMaxSim = Infinity;
+    for (let i = 0; i < anchors.length; i += 1) {
+      if (medoids.includes(i)) continue;
+      let maxSim = -Infinity;
+      for (let m = 0; m < medoids.length; m += 1) {
+        const sim = dotF32(anchors[i].vector, anchors[medoids[m]].vector);
+        if (sim > maxSim) maxSim = sim;
+      }
+      if (maxSim < lowestMaxSim) {
+        lowestMaxSim = maxSim;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    medoids.push(bestIdx);
+  }
+  const clusters = medoids.map(() => []);
+  for (let i = 0; i < anchors.length; i += 1) {
+    let bestC = 0;
+    let bestSim = -Infinity;
+    for (let c = 0; c < medoids.length; c += 1) {
+      const sim = dotF32(anchors[i].vector, anchors[medoids[c]].vector);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestC = c;
+      }
+    }
+    clusters[bestC].push(anchors[i]);
+  }
+  return clusters.filter((c) => c.length > 0);
+}
+
+parentPort.on('message', (msg) => {
+  try {
+    const data = ensureVectors(msg.binPath, msg.sqlitePath, msg.dim, msg.trackCount);
+    const dim = data.dim;
+    const n = data.trackCount;
+    const u16 = data.embeddingsU16;
+    const isCueFlags = data.isCueFlags;
+    const recIds = data.recordingIds;
+    const allowCue = msg.allowCue === true;
+    const excludeSet = new Set(msg.excludeIds || []);
+
+    const anchors = msg.anchorSpecs.map((spec) => ({
+      anchorIdx: spec.anchorIdx,
+      weight: spec.weight,
+      vector: decodeRowsMean(u16, dim, spec.rowIndices),
+    }));
+    const clusters = buildClusters(anchors, 5);
+    const perClusterLimit = Math.max(12, Math.ceil((msg.limit * 1.4) / clusters.length));
+    const scanCap = Math.min(n, perClusterLimit * 3);
+
+    const clusterResults = [];
+    for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+      const cluster = clusters[cIdx];
+      const qVec = new Float32Array(dim);
+      let wSum = 0;
+      for (let i = 0; i < cluster.length; i += 1) {
+        const a = cluster[i];
+        for (let j = 0; j < dim; j += 1) qVec[j] += a.vector[j] * a.weight;
+        wSum += a.weight;
+      }
+      let normSq = 0;
+      for (let j = 0; j < dim; j += 1) {
+        qVec[j] /= Math.max(wSum, 1e-6);
+        normSq += qVec[j] * qVec[j];
+      }
+      const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
+      for (let j = 0; j < dim; j += 1) qVec[j] *= invNorm;
+
+      const topRows = [];
+      let minScore = -2;
+      for (let r = 0; r < n; r += 1) {
+        if (!allowCue && isCueFlags[r] === 1) continue;
+        const rid = recIds[r];
+        if (!rid || excludeSet.has(rid)) continue;
+        const base = r * dim;
+        let dot = 0;
+        for (let j = 0; j < dim; j += 1) {
+          dot += qVec[j] * F16_TO_F32[u16[base + j]];
+        }
+        if (topRows.length < scanCap) {
+          topRows.push({ rowIndex: r, cos: dot });
+          if (topRows.length === scanCap) {
+            topRows.sort((a, b) => b.cos - a.cos);
+            minScore = topRows[topRows.length - 1].cos;
+          }
+        } else if (dot > minScore) {
+          topRows[topRows.length - 1] = { rowIndex: r, cos: dot };
+          topRows.sort((a, b) => b.cos - a.cos);
+          minScore = topRows[topRows.length - 1].cos;
+        }
+      }
+      topRows.sort((a, b) => b.cos - a.cos);
+      clusterResults.push({
+        clusterIndex: cIdx,
+        anchorIndices: cluster.map((a) => a.anchorIdx),
+        perClusterLimit,
+        topRows,
+      });
+    }
+    parentPort.postMessage({ id: msg.id, ok: true, clusterResults });
+  } catch (err) {
+    parentPort.postMessage({ id: msg.id, ok: false, error: String(err && err.message ? err.message : err) });
+  }
+});
+`;
+
+/**
  * Read-only, hot-reloadable FP16 CLAP + Audiophile DSP + 4-Signal Genre index port.
- * Designed for low resident memory on M2 Max (32 GB) and instant atomic pointer swaps from M5 Ultra.
+ * Audit #R10:
+ * - Metadata (`indexVersion`, `getIndexStats`, SQLite profile/genre/sibling lookups) NEVER loads `embeddings_fp16.bin`.
+ * - Full-matrix FP16 nearest-neighbor scans (`queryNeighbors`) run lazily inside a dedicated `worker_threads` Worker,
+ *   keeping the Core event loop completely non-blocking during playback control!
  */
 export class FileAudioIndexPort implements AudioIndexPort {
   private readonly indexRootDir: string;
-  private bundle: LoadedBundle | null = null;
+  private bundle: LoadedMetaBundle | null = null;
   private lastPointerCheckMs = 0;
+  private vectorWorker: Worker | null = null;
+  private nextWorkerReqId = 1;
+  private readonly pendingWorkerReqs = new Map<
+    number,
+    {
+      resolve: (value: Array<{
+        clusterIndex: number;
+        anchorIndices: number[];
+        perClusterLimit: number;
+        topRows: Array<{ rowIndex: number; cos: number }>;
+      }>) => void;
+      reject: (err: Error) => void;
+    }
+  >();
 
   constructor(indexRootDir: string) {
     this.indexRootDir = indexRootDir;
   }
 
-  private ensureLoaded(): LoadedBundle | null {
+  /** Diagnostic helper for tests: true ONLY after a vector scan has spawned the off-thread worker. */
+  isVectorWorkerLoaded(): boolean {
+    return this.vectorWorker !== null;
+  }
+
+  private ensureMetaLoaded(): LoadedMetaBundle | null {
     const now = Date.now();
     if (this.bundle && now - this.lastPointerCheckMs < 5_000) {
       return this.bundle;
@@ -430,53 +630,36 @@ export class FileAudioIndexPort implements AudioIndexPort {
         indexVersion?: string;
         embeddingDim?: number;
         trackCount?: number;
+        cueTrackCount?: number;
       };
       const dim = Number(manifest.embeddingDim ?? 512);
       const trackCount = Number(manifest.trackCount ?? 0);
       if (!Number.isSafeInteger(dim) || dim < 16 || dim > 4096 || !Number.isSafeInteger(trackCount) || trackCount <= 0) {
         return this.bundle;
       }
-
-      const rawBin = readFileSync(binPath);
-      const expectedBytes = trackCount * dim * 2;
-      if (rawBin.byteLength !== expectedBytes) {
+      // Lightweight stat-only size check (0 bytes read from embeddings_fp16.bin!)
+      const binSize = statSync(binPath).size;
+      if (binSize !== trackCount * dim * 2) {
         return this.bundle;
       }
-      const aligned = new ArrayBuffer(rawBin.byteLength);
-      new Uint8Array(aligned).set(rawBin);
-      const embeddingsU16 = new Uint16Array(aligned);
 
-      const db = new DatabaseSync(sqlitePath, { readOnly: true });
-      const metaRows = db
-        .prepare('SELECT row_index, recording_id, is_cue_segment FROM acoustic_tracks ORDER BY row_index ASC')
-        .all() as Array<{ row_index: number; recording_id: string; is_cue_segment: number }>;
-
-      const isCueFlags = new Uint8Array(trackCount);
-      const recordingIds = new Array<string>(trackCount).fill('');
-      let cueTrackCount = 0;
-      for (const m of metaRows) {
-        if (m.row_index >= 0 && m.row_index < trackCount) {
-          const isCue = m.is_cue_segment === 1 ? 1 : 0;
-          isCueFlags[m.row_index] = isCue;
-          if (isCue === 1) cueTrackCount += 1;
-          recordingIds[m.row_index] = m.recording_id;
-        }
-      }
+      const cueTrackCount = typeof manifest.cueTrackCount === 'number' && Number.isFinite(manifest.cueTrackCount)
+        ? Math.max(0, Math.round(manifest.cueTrackCount))
+        : 0;
 
       const prev = this.bundle;
       this.bundle = {
         version: typeof manifest.indexVersion === 'string' && manifest.indexVersion.trim() ? manifest.indexVersion.trim() : relDir,
         bundleDir,
+        binPath,
+        sqlitePath,
         currentPointerMtimeMs: mtimeMs,
         dim,
         trackCount,
         cueTrackCount,
-        embeddingsU16,
-        db,
-        isCueFlags,
-        recordingIds,
+        db: null,
       };
-      if (prev) {
+      if (prev?.db) {
         try {
           prev.db.close();
         } catch {
@@ -489,13 +672,32 @@ export class FileAudioIndexPort implements AudioIndexPort {
     }
   }
 
+  private ensureDb(bundle: LoadedMetaBundle): DatabaseSync {
+    if (!bundle.db) {
+      bundle.db = new DatabaseSync(bundle.sqlitePath, { readOnly: true });
+      if (bundle.cueTrackCount === 0) {
+        try {
+          const row = bundle.db.prepare('SELECT COUNT(*) AS cnt FROM acoustic_tracks WHERE is_cue_segment = 1').get() as { cnt: number } | undefined;
+          bundle.cueTrackCount = Number(row?.cnt ?? 0);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return bundle.db;
+  }
+
   get indexVersion(): string | undefined {
-    return this.ensureLoaded()?.version;
+    return this.ensureMetaLoaded()?.version;
   }
 
   getIndexStats(): AudioIndexStats | null {
-    const b = this.ensureLoaded();
+    const b = this.ensureMetaLoaded();
     if (!b) return null;
+    // If manifest omitted cueTrackCount (older test bundles), read count once from SQLite without touching vectors
+    if (b.cueTrackCount === 0 && !b.db) {
+      this.ensureDb(b);
+    }
     return {
       indexVersion: b.version,
       trackCount: b.trackCount,
@@ -503,39 +705,84 @@ export class FileAudioIndexPort implements AudioIndexPort {
     };
   }
 
+  private ensureVectorWorker(): Worker {
+    if (this.vectorWorker) return this.vectorWorker;
+    const worker = new Worker(VECTOR_SCAN_WORKER_SCRIPT, { eval: true });
+    worker.unref();
+    worker.on('message', (msg: {
+      id: number;
+      ok: boolean;
+      clusterResults?: Array<{
+        clusterIndex: number;
+        anchorIndices: number[];
+        perClusterLimit: number;
+        topRows: Array<{ rowIndex: number; cos: number }>;
+      }>;
+      error?: string;
+    }) => {
+      const pending = this.pendingWorkerReqs.get(msg.id);
+      if (!pending) return;
+      this.pendingWorkerReqs.delete(msg.id);
+      if (msg.ok && msg.clusterResults) {
+        pending.resolve(msg.clusterResults);
+      } else {
+        pending.reject(new Error(msg.error || 'Vector worker scan failed'));
+      }
+    });
+    worker.on('error', (err) => {
+      for (const [, pending] of this.pendingWorkerReqs) {
+        pending.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      this.pendingWorkerReqs.clear();
+      this.vectorWorker = null;
+    });
+    worker.on('exit', () => {
+      for (const [, pending] of this.pendingWorkerReqs) {
+        pending.reject(new Error('Vector worker exited'));
+      }
+      this.pendingWorkerReqs.clear();
+      if (this.vectorWorker === worker) {
+        this.vectorWorker = null;
+      }
+    });
+    this.vectorWorker = worker;
+    return worker;
+  }
+
   close(): void {
-    if (this.bundle) {
+    if (this.vectorWorker) {
+      const w = this.vectorWorker;
+      this.vectorWorker = null;
+      for (const [, pending] of this.pendingWorkerReqs) {
+        pending.reject(new Error('AudioIndex closed'));
+      }
+      this.pendingWorkerReqs.clear();
+      void w.terminate().catch(() => undefined);
+    }
+    if (this.bundle?.db) {
       try {
         this.bundle.db.close();
       } catch {
         // ignore
       }
-      this.bundle = null;
     }
+    this.bundle = null;
   }
 
-  private decodeRowVector(bundle: LoadedBundle, rowIndex: number): Float32Array {
-    const dim = bundle.dim;
-    const out = new Float32Array(dim);
-    const offset = rowIndex * dim;
-    const src = bundle.embeddingsU16;
-    for (let j = 0; j < dim; j += 1) {
-      out[j] = F16_TO_F32[src[offset + j]!]!;
-    }
-    return out;
-  }
-
-  private getRowByIndex(bundle: LoadedBundle, rowIndex: number): AcousticTrackRecord | null {
-    const row = bundle.db.prepare('SELECT * FROM acoustic_tracks WHERE row_index = ?').get(rowIndex) as RawAcousticRow | undefined;
+  private getRowByIndex(bundle: LoadedMetaBundle, rowIndex: number): AcousticTrackRecord | null {
+    const db = this.ensureDb(bundle);
+    const row = db.prepare('SELECT * FROM acoustic_tracks WHERE row_index = ?').get(rowIndex) as RawAcousticRow | undefined;
     return row ? hydrateRow(row) : null;
   }
 
   /**
-   * 3-Tier Identity Bridge: exact recordingId -> Traditional/Simplified folded workKey -> artist anchor.
+   * 3-Tier Identity Bridge (metadata-only, ZERO vector reads on main thread!):
+   * exact recordingId -> Traditional/Simplified folded workKey -> artist anchor (up to 4 rows).
    */
-  private resolveSeedAnchor(bundle: LoadedBundle, ref: AudioSeedRef): ResolvedSeedAnchor | null {
+  private resolveSeedAnchorMeta(bundle: LoadedMetaBundle, ref: AudioSeedRef): ResolvedSeedMetaAnchor | null {
+    const db = this.ensureDb(bundle);
     // Tier 1: exact recording_id
-    let row = bundle.db
+    let row = db
       .prepare('SELECT * FROM acoustic_tracks WHERE recording_id = ? ORDER BY is_cue_segment ASC LIMIT 1')
       .get(ref.recordingId) as RawAcousticRow | undefined;
     let weight = 1.0;
@@ -543,34 +790,24 @@ export class FileAudioIndexPort implements AudioIndexPort {
     // Tier 2: Traditional/Simplified folded work_key
     if (!row && ref.title) {
       const fwk = computeFoldedWorkKey(ref.title, ref.artists);
-      row = bundle.db
+      row = db
         .prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ? ORDER BY is_cue_segment ASC LIMIT 1')
         .get(fwk) as RawAcousticRow | undefined;
       weight = 0.96;
     }
 
-    // Tier 3: Artist-level acoustic anchor (mean of up to 4 tracks of that artist)
+    // Tier 3: Artist-level acoustic anchor (mean of up to 4 tracks computed off-thread in worker!)
     if (!row && ref.artists.length > 0) {
       const fak = computeFoldedArtistKey(ref.artists);
       if (fak !== 'unknown') {
-        const artistRows = bundle.db
+        const artistRows = db
           .prepare('SELECT * FROM acoustic_tracks WHERE folded_artist_key = ? ORDER BY genre_confidence DESC, is_cue_segment ASC LIMIT 4')
           .all(fak) as unknown as RawAcousticRow[];
         if (artistRows.length > 0) {
-          const dim = bundle.dim;
-          const avg = new Float32Array(dim);
-          for (const ar of artistRows) {
-            const v = this.decodeRowVector(bundle, ar.row_index);
-            for (let j = 0; j < dim; j += 1) avg[j]! += v[j]!;
-          }
-          let normSq = 0;
-          for (let j = 0; j < dim; j += 1) normSq += avg[j]! * avg[j]!;
-          const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
-          for (let j = 0; j < dim; j += 1) avg[j]! *= invNorm;
           return {
             seedRef: ref,
             anchorTrack: hydrateRow(artistRows[0]!),
-            vector: avg,
+            rowIndices: artistRows.map(ar => ar.row_index),
             confidenceWeight: 0.82,
           };
         }
@@ -581,73 +818,22 @@ export class FileAudioIndexPort implements AudioIndexPort {
     return {
       seedRef: ref,
       anchorTrack: hydrateRow(row),
-      vector: this.decodeRowVector(bundle, row.row_index),
+      rowIndices: [row.row_index],
       confidenceWeight: weight,
     };
   }
 
-  /**
-   * Partition resolved seed anchors into K diverse taste clusters (furthest-point medoids + 2 iterations)
-   * so completely different musical tastes are NEVER collapsed into a single mushy average vector.
-   */
-  private buildMultiTasteClusters(anchors: readonly ResolvedSeedAnchor[], maxClusters = 5): ResolvedSeedAnchor[][] {
-    if (anchors.length <= maxClusters) {
-      return anchors.map(a => [a]);
-    }
-    const k = Math.min(maxClusters, Math.max(2, Math.round(Math.sqrt(anchors.length))));
-    const dot = (a: Float32Array, b: Float32Array): number => {
-      let s = 0;
-      for (let i = 0; i < a.length; i += 1) s += a[i]! * b[i]!;
-      return s;
-    };
-
-    // Furthest-point seeding for deterministic diverse medoids
-    const medoidIndices: number[] = [0];
-    while (medoidIndices.length < k) {
-      let bestIdx = -1;
-      let lowestMaxSim = Infinity;
-      for (let i = 0; i < anchors.length; i += 1) {
-        if (medoidIndices.includes(i)) continue;
-        let maxSimToChosen = -Infinity;
-        for (const m of medoidIndices) {
-          const sim = dot(anchors[i]!.vector, anchors[m]!.vector);
-          if (sim > maxSimToChosen) maxSimToChosen = sim;
-        }
-        if (maxSimToChosen < lowestMaxSim) {
-          lowestMaxSim = maxSimToChosen;
-          bestIdx = i;
-        }
-      }
-      if (bestIdx < 0) break;
-      medoidIndices.push(bestIdx);
-    }
-
-    const clusters: ResolvedSeedAnchor[][] = medoidIndices.map(() => []);
-    for (const anchor of anchors) {
-      let bestCluster = 0;
-      let bestSim = -Infinity;
-      for (let c = 0; c < medoidIndices.length; c += 1) {
-        const sim = dot(anchor.vector, anchors[medoidIndices[c]!]!.vector);
-        if (sim > bestSim) {
-          bestSim = sim;
-          bestCluster = c;
-        }
-      }
-      clusters[bestCluster]!.push(anchor);
-    }
-    return clusters.filter(c => c.length > 0);
-  }
-
   lookupTrackProfile(ref: AudioSeedRef): AcousticTrackRecord | null {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     if (!bundle) return null;
-    const exact = bundle.db
+    const db = this.ensureDb(bundle);
+    const exact = db
       .prepare('SELECT * FROM acoustic_tracks WHERE recording_id = ? ORDER BY is_cue_segment ASC LIMIT 1')
       .get(ref.recordingId) as RawAcousticRow | undefined;
     if (exact) return hydrateRow(exact);
     if (ref.title) {
       const fwk = computeFoldedWorkKey(ref.title, ref.artists);
-      const byWork = bundle.db
+      const byWork = db
         .prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ? ORDER BY is_cue_segment ASC LIMIT 1')
         .get(fwk) as RawAcousticRow | undefined;
       if (byWork) return hydrateRow(byWork);
@@ -656,9 +842,10 @@ export class FileAudioIndexPort implements AudioIndexPort {
   }
 
   lookupBySourceEntityId(sourceEntityId: string): AcousticTrackRecord | null {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     if (!bundle || !sourceEntityId) return null;
-    const row = bundle.db
+    const db = this.ensureDb(bundle);
+    const row = db
       .prepare('SELECT * FROM acoustic_tracks WHERE source_entity_id = ? LIMIT 1')
       .get(sourceEntityId) as RawAcousticRow | undefined;
     return row ? hydrateRow(row) : null;
@@ -671,9 +858,10 @@ export class FileAudioIndexPort implements AudioIndexPort {
    */
   resolveSameRecordingIdsForSeeds(seeds: readonly AudioSeedRef[]): ReadonlySet<string> {
     const excluded = new Set<string>();
-    const b = this.ensureLoaded();
+    const b = this.ensureMetaLoaded();
     if (!b || !seeds.length) return excluded;
-    const stmt = b.db.prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ?');
+    const db = this.ensureDb(b);
+    const stmt = db.prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ?');
     for (const seed of seeds) {
       if (!seed.title) continue;
       const seedIdent = computeRecordingIdentity({
@@ -714,11 +902,11 @@ export class FileAudioIndexPort implements AudioIndexPort {
   }
 
   computeSeedGenreWeights(seeds: readonly AudioSeedRef[]): Map<string, number> {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     const weights = new Map<string, number>();
     if (!bundle || seeds.length === 0) return weights;
     for (const seed of seeds) {
-      const resolved = this.resolveSeedAnchor(bundle, seed);
+      const resolved = this.resolveSeedAnchorMeta(bundle, seed);
       if (!resolved) continue;
       const g = resolved.anchorTrack.primaryGenre;
       weights.set(g, (weights.get(g) ?? 0) + resolved.confidenceWeight * resolved.anchorTrack.genreConfidence);
@@ -738,7 +926,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
       excludeRecordingIds?: ReadonlySet<string>;
     },
   ): Promise<readonly AudioNeighborHit[]> {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     if (!bundle || limit <= 0) return [];
 
     const allowCue = options?.allowCueSegments === true;
@@ -749,10 +937,10 @@ export class FileAudioIndexPort implements AudioIndexPort {
       ? [...options.seeds]
       : seedRecordingIds.map(id => ({ recordingId: id, title: '', artists: [] }));
 
-    const anchors: ResolvedSeedAnchor[] = [];
+    const anchors: ResolvedSeedMetaAnchor[] = [];
     const seenAnchorRows = new Set<number>();
     for (const ref of seedRefs) {
-      const resolved = this.resolveSeedAnchor(bundle, ref);
+      const resolved = this.resolveSeedAnchorMeta(bundle, ref);
       if (!resolved) continue;
       if (seenAnchorRows.has(resolved.anchorTrack.rowIndex) && anchors.length >= 12) continue;
       seenAnchorRows.add(resolved.anchorTrack.rowIndex);
@@ -761,65 +949,45 @@ export class FileAudioIndexPort implements AudioIndexPort {
     }
     if (anchors.length === 0) return [];
 
-    const clusters = this.buildMultiTasteClusters(anchors, 5);
-    const perClusterLimit = Math.max(12, Math.ceil((limit * 1.4) / clusters.length));
-    const dim = bundle.dim;
-    const n = bundle.trackCount;
-    const u16 = bundle.embeddingsU16;
-    const isCueFlags = bundle.isCueFlags;
-    const recIds = bundle.recordingIds;
+    // Offload full FP16 vector loading, clustering, and dot-product scan to dedicated Worker thread (#R10)!
+    const worker = this.ensureVectorWorker();
+    const reqId = this.nextWorkerReqId++;
+    const clusterResults = await new Promise<
+      Array<{
+        clusterIndex: number;
+        anchorIndices: number[];
+        perClusterLimit: number;
+        topRows: Array<{ rowIndex: number; cos: number }>;
+      }>
+    >((resolve, reject) => {
+      this.pendingWorkerReqs.set(reqId, { resolve, reject });
+      worker.postMessage({
+        id: reqId,
+        binPath: bundle.binPath,
+        sqlitePath: bundle.sqlitePath,
+        dim: bundle.dim,
+        trackCount: bundle.trackCount,
+        anchorSpecs: anchors.map((a, idx) => ({
+          anchorIdx: idx,
+          weight: a.confidenceWeight,
+          rowIndices: a.rowIndices,
+        })),
+        allowCue,
+        excludeIds: [...excludeIds],
+        limit,
+      });
+    });
 
     const bestHitsByRecId = new Map<string, AudioNeighborHit>();
 
-    for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
-      const cluster = clusters[cIdx]!;
-      // Use the cluster's representative anchor + tight centroid within that single coherent cluster
-      const qVec = new Float32Array(dim);
-      let wSum = 0;
-      for (const a of cluster) {
-        for (let j = 0; j < dim; j += 1) qVec[j]! += a.vector[j]! * a.confidenceWeight;
-        wSum += a.confidenceWeight;
-      }
-      let normSq = 0;
-      for (let j = 0; j < dim; j += 1) {
-        qVec[j]! /= Math.max(wSum, 1e-6);
-        normSq += qVec[j]! * qVec[j]!;
-      }
-      const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
-      for (let j = 0; j < dim; j += 1) qVec[j]! *= invNorm;
-
-      const rep = cluster[0]!;
-      // Top-K scan across FP16 matrix via LUT
-      const topRows: Array<{ rowIndex: number; cos: number }> = [];
-      let minScore = -2;
-      const scanCap = Math.min(n, perClusterLimit * 3);
-
-      for (let r = 0; r < n; r += 1) {
-        if (!allowCue && isCueFlags[r] === 1) continue;
-        const rid = recIds[r]!;
-        if (!rid || excludeIds.has(rid)) continue;
-        const base = r * dim;
-        let dot = 0;
-        for (let j = 0; j < dim; j += 1) {
-          dot += qVec[j]! * F16_TO_F32[u16[base + j]!]!;
-        }
-        if (topRows.length < scanCap) {
-          topRows.push({ rowIndex: r, cos: dot });
-          if (topRows.length === scanCap) {
-            topRows.sort((a, b) => b.cos - a.cos);
-            minScore = topRows[topRows.length - 1]!.cos;
-          }
-        } else if (dot > minScore) {
-          topRows[topRows.length - 1] = { rowIndex: r, cos: dot };
-          topRows.sort((a, b) => b.cos - a.cos);
-          minScore = topRows[topRows.length - 1]!.cos;
-        }
-      }
-      topRows.sort((a, b) => b.cos - a.cos);
+    for (const res of clusterResults) {
+      const cluster = res.anchorIndices.map(idx => anchors[idx]!).filter(Boolean);
+      const rep = cluster[0];
+      if (!rep) continue;
 
       // Re-rank cluster top candidates with 85% CLAP semantic cosine + 15% audiophile 8-dim DSP physical match
       const reranked: Array<{ track: AcousticTrackRecord; score: number }> = [];
-      for (const cand of topRows) {
+      for (const cand of res.topRows) {
         const track = this.getRowByIndex(bundle, cand.rowIndex);
         if (!track) continue;
         // Skip same work as any seed in cluster
@@ -832,7 +1000,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
       }
       reranked.sort((a, b) => b.score - a.score);
 
-      for (const item of reranked.slice(0, perClusterLimit)) {
+      for (const item of reranked.slice(0, res.perClusterLimit)) {
         const { tags, detail } = describeAcousticMatch(rep.anchorTrack, item.track);
         const existing = bestHitsByRecId.get(item.track.recordingId);
         if (!existing || item.score > existing.similarity) {
@@ -841,7 +1009,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
             similarity: Number(item.score.toFixed(4)),
             seedRecordingId: rep.seedRef.recordingId,
             seedTitle: rep.seedRef.title || rep.anchorTrack.title,
-            clusterIndex: cIdx,
+            clusterIndex: res.clusterIndex,
             evidenceTags: tags,
             reasonDetail: detail,
             track: item.track,
@@ -865,8 +1033,9 @@ export class FileAudioIndexPort implements AudioIndexPort {
       seedHash: number;
     },
   ): readonly AcousticTrackRecord[] {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     if (!bundle || options.limit <= 0 || genreWeights.size === 0) return [];
+    const db = this.ensureDb(bundle);
 
     const rankedGenres = [...genreWeights.entries()]
       .filter(([, w]) => w > 0)
@@ -875,7 +1044,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
     if (rankedGenres.length === 0) return [];
 
     const cueClause = options.allowCueSegments ? '' : 'AND is_cue_segment = 0';
-    const stmt = bundle.db.prepare(
+    const stmt = db.prepare(
       `SELECT * FROM acoustic_tracks WHERE primary_genre = ? ${cueClause} ORDER BY genre_confidence DESC, dynamic_range_db DESC LIMIT ?`,
     );
 
@@ -914,14 +1083,15 @@ export class FileAudioIndexPort implements AudioIndexPort {
       excludeRecordingIds?: ReadonlySet<string>;
     },
   ): readonly AlbumLabelSiblingHit[] {
-    const bundle = this.ensureLoaded();
+    const bundle = this.ensureMetaLoaded();
     if (!bundle || options.limit <= 0 || seeds.length === 0) return [];
+    const db = this.ensureDb(bundle);
 
     const cueClause = options.allowCueSegments ? '' : 'AND is_cue_segment = 0';
-    const byAlbumStmt = bundle.db.prepare(
+    const byAlbumStmt = db.prepare(
       `SELECT * FROM acoustic_tracks WHERE album = ? ${cueClause} ORDER BY dynamic_range_db DESC LIMIT 6`,
     );
-    const byLabelStmt = bundle.db.prepare(
+    const byLabelStmt = db.prepare(
       `SELECT * FROM acoustic_tracks WHERE label_hint = ? ${cueClause} ORDER BY genre_confidence DESC, dynamic_range_db DESC LIMIT 8`,
     );
 
@@ -931,7 +1101,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
     const seenLabels = new Set<string>();
 
     for (const seed of seeds.slice(0, 12)) {
-      const anchor = this.resolveSeedAnchor(bundle, seed);
+      const anchor = this.resolveSeedAnchorMeta(bundle, seed);
       if (!anchor) continue;
       seenRec.add(anchor.anchorTrack.recordingId);
 

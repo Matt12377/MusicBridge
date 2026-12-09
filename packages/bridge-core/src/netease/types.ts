@@ -92,6 +92,8 @@ export interface NeteasePort {
   getUserPlaylists(): Promise<readonly PlaylistSummary[]>;
   getPlaylist(playlistId: string, page: PageRequest): Promise<PlaylistDetail>;
   getPublicAccountProfile(): Promise<PublicAccountProfile>;
+  /** Audit #20: Stable, private hashed NetEase account key (independent of displayName changes). */
+  getPrivateAccountKey?(): string | undefined;
   getDailyRecommendations(): Promise<DailyRecommendationsSnapshot>;
   getLyrics?(trackId: string, options?: NeteaseRequestOptions): Promise<LyricsSnapshot>;
   getSimilarTracks?(trackId: string): Promise<readonly TrackSummary[]>;

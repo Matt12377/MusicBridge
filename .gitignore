@@ -52,3 +52,5 @@ apps/desktop/test-results/
 
 # Built-in cassette encyclopedia staged at build time
 apps/desktop/resources/cassette-encyclopedia/
+__pycache__/
+*.pyc

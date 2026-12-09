@@ -491,6 +491,11 @@ export class AudioEngineProcess {
     return this.sendCommand(this.buildPlayPayload('queue_next', command));
   }
 
+  cancelNext(): boolean {
+    if (!this.child || !this.ready) return false;
+    return this.sendCommand({ op: 'cancel_next' });
+  }
+
   updateDsp(
     config: AudioDspConfig,
     effectiveLevelingDb: number,

@@ -42,6 +42,8 @@ export interface MobileFavoritesSnapshotItem {
 export interface MousaDaily35ServiceOptions {
   store: RecommendationsStore;
   getAccountDomain: () => string;
+  /** Audit #20: Optional async identity resolver invoked before archiving when domain is `netease:pending-identity`. */
+  ensureAccountIdentity?: () => Promise<void>;
   netease?: NeteasePort;
   localFavorites?: LocalFavoriteRepository;
   getMobileFavoritesSnapshot?: (accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>;
@@ -90,6 +92,7 @@ function resolveValidTimeZone(raw: string | undefined): string {
 export class MousaDaily35Service {
   private readonly store: RecommendationsStore;
   private readonly getAccountDomain: () => string;
+  private readonly ensureAccountIdentity: (() => Promise<void>) | undefined;
   private readonly netease: NeteasePort | undefined;
   private readonly localFavorites: LocalFavoriteRepository | undefined;
   private readonly getMobileFavoritesSnapshot: ((accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>) | undefined;
@@ -108,6 +111,7 @@ export class MousaDaily35Service {
   constructor(options: MousaDaily35ServiceOptions) {
     this.store = options.store;
     this.getAccountDomain = options.getAccountDomain;
+    this.ensureAccountIdentity = options.ensureAccountIdentity;
     this.netease = options.netease;
     this.localFavorites = options.localFavorites;
     this.getMobileFavoritesSnapshot = options.getMobileFavoritesSnapshot;
@@ -202,6 +206,19 @@ export class MousaDaily35Service {
   private resolveAccountDomain(override?: string): string {
     const domain = (override ?? this.getAccountDomain()).trim();
     return domain || 'local-default';
+  }
+
+  private async resolveAccountDomainReady(override?: string): Promise<string> {
+    let domain = this.resolveAccountDomain(override);
+    if (!override && domain === 'netease:pending-identity' && this.ensureAccountIdentity) {
+      try {
+        await this.ensureAccountIdentity();
+      } catch {
+        // ignore identity fetch failure; caller handles pending domain cleanly
+      }
+      domain = this.resolveAccountDomain();
+    }
+    return domain;
   }
 
   async syncExternalHearts(options: { accountDomain?: string | undefined; force?: boolean | undefined } = {}): Promise<{ synced: number; totalActive: number }> {
@@ -556,10 +573,27 @@ export class MousaDaily35Service {
     targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
     skipExternalSync?: boolean | undefined;
   } = {}): Promise<MousaDaily35Issue> {
-    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     const timeZone = resolveValidTimeZone(options.timeZone);
     const nowMs = this.now();
     const recommendationDate = formatServiceDate(nowMs, timeZone);
+
+    // Audit #20: Never archive a persistent Daily 35 issue under an unresolved pending-identity key!
+    if (accountDomain === 'netease:pending-identity') {
+      return {
+        issueId: `pending-identity:${recommendationDate}`,
+        accountDomain,
+        recommendationDate,
+        timeZone,
+        revision: 1,
+        status: 'needs_seed',
+        seedCount: 0,
+        targetCount: MOUSA_DAILY35_TARGET_COUNT,
+        generatedAt: nowMs,
+        tierCounts: { core: 0, adjacent: 0, explore: 0 },
+        items: [],
+      };
+    }
 
     // 若当日已出榜：如果已带声学索引版本（或当前仍无声学索引），直接返回同一期同顺序；
     // 仅当旧期无声学索引而本机刚刚接通新声学索引时，执行一次性原地升级。
@@ -709,10 +743,18 @@ export class MousaDaily35Service {
     events: readonly MousaFeedbackEventInput[];
     timeZone?: string | undefined;
   }): Promise<MousaFeedbackResult> {
-    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     const timeZone = resolveValidTimeZone(options.timeZone);
     const nowMs = this.now();
     const recommendationDate = formatServiceDate(nowMs, timeZone);
+
+    if (accountDomain === 'netease:pending-identity') {
+      return {
+        accepted: 0,
+        deduplicated: 0,
+        replacedSlots: [],
+      };
+    }
 
     let accepted = 0;
     let deduplicated = 0;

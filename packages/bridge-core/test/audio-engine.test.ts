@@ -12,7 +12,7 @@ import { AudioLoudnessStore, computeEffectiveLevelingDb } from '../src/audio-eng
 import { RoonAudioInputAdapter } from '../src/roon/adapter.js';
 import { createLogger } from '../src/shared/logger.js';
 import { parseUpnpDeviceDescription } from '../src/upnp/ssdp-discovery.js';
-import { buildDidlLiteMetadata, parseUpnpTimeToMs } from '../src/upnp/upnp-client.js';
+import { buildDidlLiteMetadata, parseUpnpTimeToMs, UpnpRendererClient } from '../src/upnp/upnp-client.js';
 import { UpnpMediaServer } from '../src/upnp/upnp-media-server.js';
 import { UpnpOutputAdapter } from '../src/upnp/upnp-output-adapter.js';
 
@@ -550,6 +550,124 @@ test('Batch 1b: #08 UPnP volume validates zone/output and rejects without mutati
     await upnp.shutdown();
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 3b (#18 & #14): UPnP same-host validation on import/send & gapless queueNext/cancelQueuedNext wiring', async () => {
+  const dir = makeTmpDir('mousa-batch3b-');
+  const logger = createLogger({ level: 'error' });
+  try {
+    const store = new AudioDspStore(dir);
+
+    // #18a: importPortableState MUST reject cross-host AVTransport or RenderingControl URLs on LAN!
+    const imported = store.importPortableState({
+      manualUpnpDevices: [
+        {
+          udn: 'uuid:bad-avt',
+          friendlyName: 'Cross-Host AVT',
+          manufacturer: 'Test',
+          modelName: 'Test',
+          host: '192.168.1.50',
+          port: 49152,
+          locationUrl: 'http://192.168.1.50:49152/desc.xml',
+          avTransportControlUrl: 'http://192.168.1.99:49152/avt', // DIFFERENT LAN HOST!
+          renderingControlUrl: 'http://192.168.1.50:49152/rc',
+          supportsGapless: true,
+          supportsDsd: false,
+        },
+        {
+          udn: 'uuid:bad-rc',
+          friendlyName: 'Cross-Host RC',
+          manufacturer: 'Test',
+          modelName: 'Test',
+          host: '192.168.1.50',
+          port: 49152,
+          locationUrl: 'http://192.168.1.50:49152/desc.xml',
+          avTransportControlUrl: 'http://192.168.1.50:49152/avt',
+          renderingControlUrl: 'http://192.168.1.99:49152/rc', // DIFFERENT LAN HOST!
+          supportsGapless: true,
+          supportsDsd: false,
+        },
+        {
+          udn: 'uuid:good-same-host',
+          friendlyName: 'Aurender N200',
+          manufacturer: 'Aurender',
+          modelName: 'N200',
+          host: '192.168.1.50',
+          port: 49152,
+          locationUrl: 'http://192.168.1.50:49152/desc.xml',
+          avTransportControlUrl: 'http://192.168.1.50:49152/avt',
+          renderingControlUrl: 'http://192.168.1.50:49152/rc',
+          supportsGapless: true,
+          supportsDsd: false,
+        },
+      ],
+    });
+    assert.equal(imported.upnpImported, 1, '同 LAN 不同主机的控制地址导入时必须被严格跳过');
+    assert.equal(store.listManualUpnpDevices()[0]?.udn, 'uuid:good-same-host');
+
+    // #18b: UpnpRendererClient constructor enforces same-host match with expectedHost!
+    assert.throws(
+      () => new UpnpRendererClient('http://192.168.1.99:49152/avt', null, '192.168.1.50'),
+      /不一致/,
+    );
+    assert.throws(
+      () => new UpnpRendererClient('http://192.168.1.50:49152/avt', 'http://192.168.1.99:49152/rc', '192.168.1.50'),
+      /不一致/,
+    );
+
+    // #18c: Imported manual UPnP devices start `online: false` until verified by discovery
+    const engine = new AudioEngineProcess(null, logger);
+    const upnp = new UpnpOutputAdapter(engine, store, logger);
+    assert.equal(upnp.listUpnpDevices()[0]?.online, false, '导入的手动设备在重新发现确认前不应误报 online=true');
+    await upnp.shutdown();
+
+    // #14: Verify NativeCoreAudioAdapter queueNext & cancelQueuedNext forward directly to engine-process
+    const sentOps: Array<{ op: string; mediaUrl?: string }> = [];
+    const fakeDevices = [
+      { uid: 'dac-uid-1', zoneId: 'mousa-dac:dac-uid-1', name: 'RME ADI-2', sampleRates: [44100, 48000, 96000], channels: 2, supportsHogMode: true, supportsIntegerMode: true, supportsDop: true, isDefault: true },
+    ];
+    const fakeEngine = {
+      isAvailable: () => true,
+      addListener: () => () => undefined,
+      queueNext: (cmd: { mediaUrl: string }) => {
+        sentOps.push({ op: 'queue_next', mediaUrl: cmd.mediaUrl });
+        return true;
+      },
+      cancelNext: () => {
+        sentOps.push({ op: 'cancel_next' });
+        return true;
+      },
+      play: async () => true,
+      stop: () => true,
+      stopAndWait: async () => true,
+      refreshDevices: async () => fakeDevices,
+      getDevices: () => fakeDevices,
+      setTelemetry: () => undefined,
+      updateDsp: () => true,
+      shutdown: async () => undefined,
+    } as unknown as AudioEngineProcess;
+    const { NativeCoreAudioAdapter } = await import('../src/audio-engine/native-output-adapter.js');
+    const nativeAdapter = new NativeCoreAudioAdapter(fakeEngine, store);
+    await nativeAdapter.start();
+    const zoneId = nativeAdapter.listZones()[0]!.zoneId;
+    nativeAdapter.selectZone(zoneId);
+    // Simulate an active session so queueNext is eligible
+    (nativeAdapter as unknown as { activeSessionId: string }).activeSessionId = 'ca-active-1';
+    const queued = await nativeAdapter.queueNext({
+      mediaUrl: 'http://127.0.0.1:38502/stream/next-track',
+      iconUrl: '',
+      metadata: { id: 'next-1', title: 'Next Track', artists: ['Artist'], album: 'Album', durationMs: 200000 },
+    });
+    assert.equal(queued, true);
+    await nativeAdapter.cancelQueuedNext();
+    assert.deepEqual(sentOps, [
+      { op: 'queue_next', mediaUrl: 'http://127.0.0.1:38502/stream/next-track' },
+      { op: 'cancel_next' },
+    ]);
+    await nativeAdapter.shutdown();
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

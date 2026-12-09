@@ -1,5 +1,5 @@
 import { assertLibraryReadCurrent, currentLibraryRead, libraryReadCancelled, remainingLibraryReadMs, waitLibraryRead } from '../shared/library-read-lifetime.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import { SnapshotReadFlights } from './read-snapshot-cache.js';
 import { projectMobileReadResponse } from './mobile-read-response.js';
@@ -869,12 +869,35 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
     }
   }
 
+  getPrivateAccountKey(): string | undefined {
+    const id = this.accountCache?.id;
+    if (!id) return undefined;
+    const digest = createHash('sha256').update(`mousa-netease-uid-v1:${id}`).digest('hex').slice(0, 20);
+    return `netease:aid:${digest}`;
+  }
+
   async getPublicAccountProfile(): Promise<PublicAccountProfile> {
     const cookie = this.requireCookie();
     const userAccount = this.api.user_account;
     if (!userAccount) throw this.libraryApiUnavailable();
     try {
-      return parsePublicAccountProfile(await userAccount({ cookie }));
+      const raw = await userAccount({ cookie });
+      const profile = parsePublicAccountProfile(raw);
+      // Audit #20: Cache stable numeric accountId from the exact same user_account response (0 extra requests)
+      try {
+        const accountId = parseAccountId(raw);
+        if (accountId && cookie === this.cookie) {
+          const now = this.now();
+          this.accountCache = {
+            id: accountId,
+            bornAt: now,
+            expiresAt: now + this.snapshotCacheTtlMs,
+          };
+        }
+      } catch {
+        // Ignore if mock response omits numeric account id
+      }
+      return profile;
     } catch (error) {
       if (error instanceof BridgeError) throw error;
       throw new BridgeError(

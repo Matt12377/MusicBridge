@@ -90,6 +90,7 @@ export class UpnpOutputAdapter implements RoonPort {
   private devices: DiscoveredUpnpRenderer[] = [];
   private selectedZoneId: string | undefined;
   private activeToken: string | undefined;
+  private stagedNextToken: string | undefined;
   private activeSessionId: string | undefined;
   private activeGeneration = 0;
   private activeRequest: RoonPlayRequest | undefined;
@@ -135,10 +136,12 @@ export class UpnpOutputAdapter implements RoonPort {
   }
 
   private loadManualDevices(): void {
+    // Audit #18: Imported/persisted manual devices start `online: false` until verified by LAN discovery or probe!
+    const existingByUdn = new Map(this.devices.map((d) => [d.udn, d]));
     const manual = this.store.listManualUpnpDevices().map((d) => ({
       ...d,
       manual: true,
-      online: true,
+      online: existingByUdn.get(d.udn)?.online === true,
     }));
     this.mergeDevices(manual);
   }
@@ -151,7 +154,7 @@ export class UpnpOutputAdapter implements RoonPort {
       byUdn.set(d.udn, {
         ...d,
         manual: prev?.manual || d.manual,
-        online: true,
+        online: d.online,
       });
     }
     this.devices = [...byUdn.values()];
@@ -227,7 +230,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
   private async refreshDeviceVolume(device: DiscoveredUpnpRenderer): Promise<void> {
     if (!device.renderingControlUrl) return;
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     const vol = await client.getVolume();
     if (vol) {
       this.cachedVolumeByUdn.set(device.udn, vol);
@@ -362,7 +365,7 @@ export class UpnpOutputAdapter implements RoonPort {
     this.engine.stop();
 
     if (device) {
-      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
       await client.stop().catch(() => {});
     }
     if (prev?.onLocalSession) {
@@ -439,7 +442,7 @@ export class UpnpOutputAdapter implements RoonPort {
     });
     this.activeToken = token;
 
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     await client.setAvTransportUri(publicUrl, {
       title: request.metadata.title,
       artist: request.metadata.artists.join(' / '),
@@ -527,7 +530,7 @@ export class UpnpOutputAdapter implements RoonPort {
       isOwned: () => this.activeSessionId === sessionId,
     });
 
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     try {
       await client.setAvTransportUri(publicUrl, {
         title: request.metadata.title,
@@ -616,11 +619,81 @@ export class UpnpOutputAdapter implements RoonPort {
     this.startPolling(device, sessionId, generation);
   }
 
+  /** Audit #14: Pre-stage next track via UPnP SetNextAVTransportURI for gapless LAN playback. */
+  async queueNext(request: RoonPlayRequest): Promise<boolean> {
+    const device = this.getSelectedDevice();
+    if (!device || !this.activeSessionId) return false;
+    await this.cancelQueuedNext();
+    const config = this.effectiveConfig();
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
+    const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    const formatHint = this.resolveFormatHint(request);
+    const useDspStream =
+      this.engine.isAvailable() &&
+      (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+    const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+    const nextSessionId = `upnp-next-${randomUUID().slice(0, 12)}`;
+
+    await this.mediaServer.ensureListeningForPeer(device.host);
+    const { token, publicUrl } = this.mediaServer.registerStream({
+      peerIp: device.host,
+      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      sourceLoopbackUrl: request.mediaUrl,
+      formatHint,
+      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
+      ...(ffmpegPath ? { ffmpegPath } : {}),
+      ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
+      ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
+      ...(useDspStream ? { dspConfig: config } : {}),
+      effectiveLevelingDb: levelingDb,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
+      resolvedIrPath: irPath,
+      sessionId: nextSessionId,
+    });
+    this.stagedNextToken = token;
+
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+    const ok = await client.setNextAvTransportUri(publicUrl, {
+      title: request.metadata.title,
+      artist: request.metadata.artists.join(' / '),
+      album: request.metadata.album,
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      seekable: !useDspStream,
+      ...(useDspStream ? { bitsPerSample: 24 } : {}),
+      channels: 2,
+    });
+    if (!ok && this.stagedNextToken === token) {
+      this.mediaServer.revokeStream(token);
+      this.stagedNextToken = undefined;
+    }
+    return ok;
+  }
+
+  async cancelQueuedNext(): Promise<void> {
+    if (this.stagedNextToken) {
+      this.mediaServer.revokeStream(this.stagedNextToken);
+      this.stagedNextToken = undefined;
+    }
+    const device = this.getSelectedDevice();
+    if (device) {
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+      await client
+        .setNextAvTransportUri('', { title: '', artist: '', album: '', mimeType: 'audio/wav', channels: 2 })
+        .catch(() => false);
+    }
+  }
+
   async pause(_options?: RoonOperationOptions): Promise<void> {
     const device = this.getSelectedDevice();
     if (!device || !this.activeSessionId) return;
     if (this.activeUseDspStream) this.engine.pause();
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     await client.pause();
     this.transportState = 'paused';
     this.revision++;
@@ -651,7 +724,7 @@ export class UpnpOutputAdapter implements RoonPort {
       return;
     }
     if (this.activeUseDspStream) this.engine.resume();
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     await client.play();
     this.transportState = 'playing';
     this.revision++;
@@ -672,7 +745,7 @@ export class UpnpOutputAdapter implements RoonPort {
       // Server-side seek for live DSP WAV stream (re-opens stream at target offset!)
       await this.reopenActiveStreamAt(clamped);
     } else {
-      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
       await client.seekMs(clamped);
       this.positionMs = clamped;
       this.revision++;
@@ -734,7 +807,7 @@ export class UpnpOutputAdapter implements RoonPort {
     } else if (request.how === 'relative') {
       nextVol = Math.max(0, Math.min(100, Math.round(prev.volume + request.value)));
     }
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     try {
       await client.setVolume(nextVol);
       const muted = nextVol === 0;
@@ -797,7 +870,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
   private startPolling(device: DiscoveredUpnpRenderer, sessionId: string, generation: number): void {
     this.stopPolling();
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     let sawPlaying = false;
     let consecutiveStopped = 0;
 
