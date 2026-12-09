@@ -158,7 +158,7 @@ const emit = defineEmits<{
     role?: LibraryGovernanceTrackRole
   }]
   'load-more-multi-editions': []
-  'pin-primary-edition': [payload: { groupKey: string; edition: LibraryGovernanceMultiEditionItem; clear?: boolean }]
+  'pin-primary-edition': [payload: { groupKey: string; edition?: LibraryGovernanceMultiEditionItem; clear?: boolean }]
   'open-lyrics-modal': [item: LibraryGovernanceIssueItem]
   'close-lyrics-modal': []
   'update:lyricsSearchQuery': [value: string]
@@ -1003,6 +1003,15 @@ onMounted(() => {
         </p>
         <div class="gov-card-actions" @click.stop>
           <button
+            v-if="health.multiEditionGroupsCount > 0"
+            type="button"
+            class="gov-btn-primary"
+            :disabled="pinningGroupKey === '__AUTO_LOCK_ALL__'"
+            @click="emit('pin-primary-edition', { groupKey: '__AUTO_LOCK_ALL__' })"
+          >
+            {{ pinningGroupKey === '__AUTO_LOCK_ALL__' ? '锁定中…' : '一键锁定最高音质首选版' }}
+          </button>
+          <button
             type="button"
             class="gov-btn-subtle"
             :class="{ 'is-selected': activeBucket === 'multi-editions' }"
@@ -1027,7 +1036,7 @@ onMounted(() => {
         </div>
         <h3>同步歌词补齐（.lrc）</h3>
         <p>
-          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首 · 待补 {{ health.missingLyricsCount.toLocaleString() }} 首（LRCLIB 精确时长校验，默认存入 Mousa 私有歌词库，绝不改写源目录）。
+          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首 · 待补 {{ health.missingLyricsCount.toLocaleString() }} 首（五路多源：网易云 / QQ / 酷狗 / 酷我 / LRCLIB 精确时长与版本校验，默认存入 Mousa 私有歌词库，绝不改写源目录）。
         </p>
         <div v-if="lyricsBatchJob?.state === 'running'" class="gov-progress-track" role="progressbar" :aria-valuenow="lyricsBatchPct" aria-valuemin="0" aria-valuemax="100">
           <div class="gov-progress-fill" :style="{ width: `${lyricsBatchPct}%` }"></div>

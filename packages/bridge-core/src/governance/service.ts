@@ -48,6 +48,7 @@ import type {
   PrimaryGenreCode,
   Page,
   PageRequest,
+  TrackSummary,
 } from '@music-bridge/contracts';
 import { parseLyricsResponse } from '../netease/lyrics.js';
 import {
@@ -69,7 +70,7 @@ import {
   extractSacdIsoToDsf,
   probeSacdIsoFile,
 } from './sacd-iso-scanner.js';
-import type { SmartCatalogTrackCandidate } from '../smart-playlist/engine.js';
+import { foldTraditionalChinese, type SmartCatalogTrackCandidate } from '../smart-playlist/engine.js';
 import { computeRecordingIdentity } from '../recommendations/recording-identity.js';
 import {
   detectActualAudioFormat,
@@ -78,7 +79,8 @@ import {
   sanitizeTrackFileName,
 } from './cue-splitter.js';
 import { parseAudioHeaderDuration } from './duration-scanner.js';
-import { inspectImageHeaderBuffer, scanLocalCoverCandidates } from './local-cover-extractor.js';
+import { inspectImageHeaderBuffer, isSafeAutoFrontCoverCandidate, scanLocalCoverCandidates } from './local-cover-extractor.js';
+import { MultiSourceLyricsResolver } from './multi-source-lyrics.js';
 import { repairMojibake } from './mojibake.js';
 import { extractAlbumAndEdition, inferMissingTrackMetadata } from './path-metadata-parser.js';
 import { audiophileEditionPriority } from '../recommendations/local-channel-recommender.js';
@@ -101,6 +103,14 @@ import {
 export interface GovernanceNeteaseAlbumSearchPort {
   searchAlbums(query: string, page: PageRequest): Promise<Page<AlbumSummary>>;
   getAlbum?(albumId: string, page: PageRequest): Promise<AlbumDetail>;
+  searchTracks?(query: string, page: PageRequest): Promise<Page<TrackSummary>>;
+  getLyrics?(trackId: string): Promise<LyricsSnapshot>;
+}
+
+interface AcousticGenreHint {
+  primaryGenre: string;
+  subGenres: string[];
+  confidence: number;
 }
 
 interface RawRoot {
@@ -132,6 +142,7 @@ interface RawTrack {
   rawAlbum?: string;
   rawYear?: number;
   rawDurationMs?: number;
+  rawGenres?: readonly string[];
 }
 
 export interface ControlledSourceWriteJournalEntry {
@@ -477,6 +488,8 @@ export interface LibraryGovernanceServiceOptions {
   isSourceWriteEnabled?: (() => boolean) | undefined;
   /** Directory inside Mousa's own app data for controlled-write backups, journal, and pure-DB artwork overrides. */
   sourceWriteControlDir?: string | undefined;
+  /** Optional directory containing `recommendations-index/current.json` + `audio_features.v1.sqlite` for Layer-4 acoustic genre lookup. */
+  acousticIndexDir?: string | undefined;
   exportAudioSyncData?: (() => {
     loudnessByRelative: Record<string, unknown>;
     portableState: unknown;
@@ -504,10 +517,12 @@ export interface LibraryGovernanceServiceOptions {
 export class LibraryGovernanceService {
   private readonly collectionDbPath: string;
   private readonly artworkDbPath: string;
+  private readonly acousticIndexDir: string;
   private readonly store: LibraryGovernanceStore;
   private readonly netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   private readonly onGovernanceMutated?: (() => void) | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly lyricsResolver: MultiSourceLyricsResolver;
   private readonly isSourceWriteEnabledOverride?: (() => boolean) | undefined;
   private readonly sourceWriteControlDir: string;
   private readonly exportAudioSyncData?: LibraryGovernanceServiceOptions['exportAudioSyncData'];
@@ -587,14 +602,26 @@ export class LibraryGovernanceService {
   private dirLrcStemsCache = new Map<string, Set<string>>();
   private lrcWarmPromise: Promise<void> | null = null;
   private lyricsFilledInSession = 0;
+  private acousticGenreCache: {
+    versionKey: string;
+    checkedAt: number;
+    byTrackId: Map<string, AcousticGenreHint>;
+    byRelative: Map<string, AcousticGenreHint>;
+  } | null = null;
 
   constructor(options: LibraryGovernanceServiceOptions) {
     this.collectionDbPath = options.collectionDbPath;
     this.artworkDbPath = options.collectionDbPath ? `${options.collectionDbPath}.album-artwork-resources.sqlite` : '';
+    this.acousticIndexDir =
+      options.acousticIndexDir ||
+      (options.collectionDbPath && options.collectionDbPath !== ':memory:'
+        ? path.join(path.dirname(path.resolve(options.collectionDbPath)), 'recommendations-index')
+        : '');
     this.store = options.store;
     this.netease = options.netease;
     this.onGovernanceMutated = options.onGovernanceMutated;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.lyricsResolver = new MultiSourceLyricsResolver(this.fetchImpl, this.netease);
     this.isSourceWriteEnabledOverride = options.isSourceWriteEnabled;
     this.sourceWriteControlDir =
       options.sourceWriteControlDir ||
@@ -603,6 +630,49 @@ export class LibraryGovernanceService {
         : path.join(os.tmpdir(), 'mousa-governance-controlled-writes'));
     this.exportAudioSyncData = options.exportAudioSyncData;
     this.importAudioSyncData = options.importAudioSyncData;
+    this.runArtworkHygienePassIfNeeded();
+  }
+
+  /**
+   * 一次性治理自愈（v7.1.8）：清理此前宽松规则误自动套用的封底/小册子内页/过低分辨率或泛化专辑名封面记录，
+   * 严格保留用户手工选图与有效高清正面封面。
+   */
+  private runArtworkHygienePassIfNeeded(): void {
+    try {
+      if (this.store.getSetting('artwork_hygiene_v718_done') === '1') return;
+      const overrides = this.store.getAllArtworkOverrides();
+      const genericFolderRe = /^(?:album|albums|cd\s*\d+|disc\s*\d+|vol\.?\s*\d+|精选|精選|合集|群星|老歌|情歌|金曲|best|hits|collection|greatest\s*hits)$/iu;
+      for (const rec of overrides.values()) {
+        const label = rec.sourceLabel ?? '';
+        const isLocalAuto = label.startsWith('本机目录图');
+        const isOnlineAuto = label.includes('(自动高置信)');
+        let bad = false;
+        if (isLocalAuto && !isSafeAutoFrontCoverCandidate({ source: 'local-folder', sourceLabel: label })) {
+          bad = true;
+        }
+        if (!bad && isOnlineAuto) {
+          if (Math.min(rec.width, rec.height) < 550) {
+            bad = true;
+          } else {
+            const folderTail = path.basename(rec.relativeDir);
+            const cleanedTail = folderTail
+              .replace(/^(?:19[5-9]\d|20[0-2]\d)[\s._\-]+/u, '')
+              .replace(/^[^/.\s]+\./u, '')
+              .replace(/[[【(（][^[\]】()（）]*[\]】)）]/gu, '')
+              .trim();
+            if (genericFolderRe.test(cleanedTail) || genericFolderRe.test(folderTail.split('.').pop() ?? '')) {
+              bad = true;
+            }
+          }
+        }
+        if (bad) {
+          this.store.deleteArtworkOverride(rec.albumKey);
+        }
+      }
+      this.store.setSetting('artwork_hygiene_v718_done', '1');
+    } catch {
+      // non-fatal hygiene check
+    }
   }
 
   /**
@@ -1145,6 +1215,14 @@ export class LibraryGovernanceService {
         const rawDurationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0
           ? Math.round(durRaw)
           : undefined;
+        const rawGenresList: string[] = [];
+        if (Array.isArray(fields.genres)) {
+          for (const g of fields.genres) {
+            if (typeof g === 'string' && g.trim()) rawGenresList.push(g.trim());
+          }
+        }
+        const singleGenre = pick('genre');
+        if (singleGenre && !rawGenresList.includes(singleGenre)) rawGenresList.push(singleGenre);
 
         const root = rootById.get(r.root_id);
         const dirRel = getRelativeDir(r.relative);
@@ -1181,6 +1259,7 @@ export class LibraryGovernanceService {
           ...(rawAlbum ? { rawAlbum } : {}),
           ...(rawYear !== undefined ? { rawYear } : {}),
           ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
+          ...(rawGenresList.length > 0 ? { rawGenres: rawGenresList } : {}),
         });
       }
 
@@ -2285,6 +2364,7 @@ export class LibraryGovernanceService {
       const classifiedMap = new Map<string, ReturnType<typeof classifyTrackDualAxis>>();
       for (const item of group) {
         const ov = overlays.get(item.t.trackId);
+        const acousticHit = this.lookupAcousticGenreHint(item.t.trackId, item.t.relative);
         const res = classifyTrackDualAxis({
           trackId: item.t.trackId,
           rootLabel: item.rootLabel,
@@ -2292,6 +2372,12 @@ export class LibraryGovernanceService {
           title: item.effTitle,
           artist: item.effArtist,
           album: item.effAlbum,
+          ...(item.t.rawGenres?.length ? { embeddedGenres: item.t.rawGenres } : {}),
+          ...(acousticHit ? {
+            acousticPrimaryGenre: acousticHit.primaryGenre,
+            acousticSubGenres: acousticHit.subGenres,
+            acousticConfidence: acousticHit.confidence,
+          } : {}),
           ...(ov ? {
             existingOverlay: {
               ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
@@ -2848,6 +2934,7 @@ export class LibraryGovernanceService {
     query: string;
     artist?: string | undefined;
     album?: string | undefined;
+    skipPreviewHydration?: boolean | undefined;
   }): Promise<readonly LibraryGovernanceCoverCandidate[]> {
     const queryVariants = buildOnlineSearchQueries(input.query, input.artist, input.album);
     if (queryVariants.length === 0) return [];
@@ -2948,8 +3035,12 @@ export class LibraryGovernanceService {
       if (rawCandidates.length >= 4) break;
     }
 
-    // 在后端并行预取 300×300 缩略图为 data: URL，严格兼容桌面端 CSP 且确保弹窗即时出图
+    // 在后端并行预取 300×300 缩略图为 data: URL，严格兼容桌面端 CSP 且确保弹窗即时出图；
+    // 后台批处理模式无需弹窗预览图，跳过 12 次冗余图片下载！
     const limited = rawCandidates.slice(0, 12);
+    if (input.skipPreviewHydration) {
+      return limited;
+    }
     const hydrated = await Promise.all(limited.map(async cand => {
       if (cand.source === 'netease' || cand.previewUrl.startsWith('data:')) return cand;
       const previewDataUrl = await this.fetchPreviewDataUrl(cand.previewUrl);
@@ -2964,6 +3055,9 @@ export class LibraryGovernanceService {
     imageUrl: string;
     sourceLabel?: string | undefined;
     overwriteExisting?: boolean | undefined;
+    deferInvalidate?: boolean | undefined;
+    minResolutionPx?: number | undefined;
+    maxAspectDiff?: number | undefined;
   }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
     const snap = this.getSnapshot(false);
     const root = snap.rootsById.get(input.rootId);
@@ -3021,6 +3115,16 @@ export class LibraryGovernanceService {
     if (!info) {
       throw new Error('下载的图片不是有效的 JPEG 或 PNG 封面');
     }
+    if (input.minResolutionPx && Math.min(info.width, info.height) < input.minResolutionPx) {
+      throw new Error(`下载封面分辨率不足（${info.width}×${info.height} < ${input.minResolutionPx}px）`);
+    }
+    if (input.maxAspectDiff !== undefined) {
+      const maxS = Math.max(1, info.width, info.height);
+      const minS = Math.min(info.width, info.height);
+      if ((maxS - minS) / maxS > input.maxAspectDiff) {
+        throw new Error(`下载封面非方图（${info.width}×${info.height}）`);
+      }
+    }
 
     // Audit #06: When controlled source writes are disabled (default), store purely in Mousa app-data DB path
     // with ZERO mutation to the user's music folder. When enabled, go through controlled backup+journal+verify write.
@@ -3044,8 +3148,10 @@ export class LibraryGovernanceService {
       updatedAt: Date.now(),
     });
 
-    this.invalidate();
-    this.onGovernanceMutated?.();
+    if (!input.deferInvalidate) {
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    }
 
     const dataUrl = imageBuf.byteLength <= 1_500_000
       ? `data:${info.mime};base64,${imageBuf.toString('base64')}`
@@ -4067,6 +4173,7 @@ export class LibraryGovernanceService {
     imageUrl?: string | undefined;
     sourceLabel?: string | undefined;
     overwriteExisting?: boolean | undefined;
+    deferInvalidate?: boolean | undefined;
   }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
     if (input.imageUrl && !input.bytesBase64 && !input.localFilePath) {
       if (input.imageUrl.startsWith('data:image/')) {
@@ -4076,6 +4183,7 @@ export class LibraryGovernanceService {
           bytesBase64: input.imageUrl,
           sourceLabel: input.sourceLabel || 'embedded-cover',
           overwriteExisting: input.overwriteExisting,
+          deferInvalidate: input.deferInvalidate,
         });
       }
       return this.applyAlbumCover({
@@ -4084,6 +4192,7 @@ export class LibraryGovernanceService {
         imageUrl: input.imageUrl,
         sourceLabel: input.sourceLabel || 'pasted-url',
         overwriteExisting: input.overwriteExisting,
+        deferInvalidate: input.deferInvalidate,
       });
     }
 
@@ -4167,8 +4276,10 @@ export class LibraryGovernanceService {
       updatedAt: Date.now(),
     });
 
-    this.invalidate();
-    this.onGovernanceMutated?.();
+    if (!input.deferInvalidate) {
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    }
 
     const dataUrl = imageBuf.byteLength <= 1_500_000
       ? `data:${info.mime};base64,${imageBuf.toString('base64')}`
@@ -4187,6 +4298,160 @@ export class LibraryGovernanceService {
     return { ...this.artworkBatchStatus };
   }
 
+  private async fetchRemoteAlbumVerification(candidate: LibraryGovernanceCoverCandidate): Promise<{
+    trackTitles: string[];
+    year?: number;
+  } | null> {
+    try {
+      if (candidate.source === 'itunes' && candidate.id.startsWith('itunes:')) {
+        const colId = candidate.id.slice('itunes:'.length).trim();
+        if (!/^\d+$/u.test(colId)) return null;
+        const country = candidate.sourceLabel.includes('(TW)') ? 'tw' : candidate.sourceLabel.includes('(US)') ? 'us' : 'hk';
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 6000);
+        try {
+          const resp = await this.fetchImpl(
+            `https://itunes.apple.com/lookup?id=${colId}&entity=song&country=${country}`,
+            { signal: ctrl.signal },
+          );
+          if (!resp.ok) return null;
+          const json = (await resp.json()) as {
+            results?: Array<{ wrapperType?: string; trackName?: string; releaseDate?: string }>;
+          };
+          const trackTitles: string[] = [];
+          let year: number | undefined;
+          for (const row of json.results ?? []) {
+            if (row.wrapperType === 'collection' && typeof row.releaseDate === 'string') {
+              const y = Number.parseInt(row.releaseDate.slice(0, 4), 10);
+              if (Number.isSafeInteger(y) && y >= 1950 && y <= 2035) year = y;
+            } else if (row.wrapperType === 'track' && typeof row.trackName === 'string' && row.trackName.trim()) {
+              trackTitles.push(row.trackName.trim());
+            }
+          }
+          return { trackTitles, ...(year !== undefined ? { year } : {}) };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (candidate.source === 'netease' && candidate.id.startsWith('netease:') && this.netease?.getAlbum) {
+        const albId = candidate.id.slice('netease:'.length).trim();
+        const detail = await Promise.race([
+          this.netease.getAlbum(albId, { offset: 0, limit: 60 }),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
+        ]);
+        if (!detail) return null;
+        const trackTitles = detail.tracks.items.map(t => t.title).filter(Boolean);
+        return { trackTitles };
+      }
+    } catch {
+      // network/timeout error returns null so strict gate decides fail-closed
+    }
+    return null;
+  }
+
+  private async pickVerifiedOnlineCoverCandidate(input: {
+    candidates: readonly LibraryGovernanceCoverCandidate[];
+    localArtist?: string;
+    localAlbum: string;
+    localYear?: number;
+    localTrackTitles: readonly string[];
+    canonicalizeArtist: (name: string) => string;
+  }): Promise<LibraryGovernanceCoverCandidate | null> {
+    const foldNorm = (raw: string): string =>
+      normalizeMatchToken(
+        foldTraditionalChinese(raw)
+          .replace(/[[【(（][^[\]】()（）]{1,40}[\]】)）]/gu, ' ')
+          .replace(/(?:19[5-9]\d|20[0-2]\d)[\s._\-]*/gu, ' '),
+      );
+    const isLiveName = (s: string): boolean => /(?:演唱会|演唱會|红馆|紅館|现场|現場|\blive\b|concert|unplugged)/iu.test(s);
+    const genericAlbumRe = /^(?:album|albums|cd\s*\d+|disc\s*\d+|vol\.?\s*\d+|精选|精選|合集|群星|老歌|情歌|金曲|best|hits|collection|greatest\s*hits|untitled)$/iu;
+
+    const cleanLocalAlb = extractAlbumAndEdition(input.localAlbum, input.localArtist).pureAlbum || input.localAlbum;
+    const normLocalAlb = foldNorm(cleanLocalAlb);
+    const isGenericAlbum = !normLocalAlb || normLocalAlb.length < 2 || genericAlbumRe.test(cleanLocalAlb.trim()) || genericAlbumRe.test(normLocalAlb);
+    const localLive = isLiveName(input.localAlbum);
+    const normLocalArt = input.localArtist ? foldNorm(input.canonicalizeArtist(input.localArtist)) : '';
+    const localTrackSet = new Set(input.localTrackTitles.map(foldNorm).filter(s => s.length >= 2));
+
+    const scoredCandidates: Array<{ cand: LibraryGovernanceCoverCandidate; exactAlbum: boolean; score: number }> = [];
+    for (const c of input.candidates) {
+      // Gate 0: Pre-check declared dimensions if provided
+      if (c.width && c.height) {
+        const minSide = Math.min(c.width, c.height);
+        const maxSide = Math.max(c.width, c.height);
+        if (minSide < 600 || Math.abs(maxSide - minSide) / Math.max(1, maxSide) > 0.10) continue;
+      }
+      // Gate 1: Strict Live vs Studio isolation
+      if (localLive !== isLiveName(c.albumName)) continue;
+
+      // Gate 2: Strict Artist exact match (post CJK-folding + canonical alias; reject loose substring!)
+      if (normLocalArt) {
+        const candArtists = c.artistName.split(/[/,&、×]+/u).map(a => foldNorm(input.canonicalizeArtist(a))).filter(Boolean);
+        const fullCandArt = foldNorm(input.canonicalizeArtist(c.artistName));
+        const artistExact = fullCandArt === normLocalArt || candArtists.includes(normLocalArt);
+        if (!artistExact) continue;
+      }
+
+      // Gate 3: Album title similarity
+      const cleanCandAlb = extractAlbumAndEdition(c.albumName, c.artistName).pureAlbum || c.albumName;
+      const normCandAlb = foldNorm(cleanCandAlb);
+      if (!normCandAlb) continue;
+      const exactAlbum = !isGenericAlbum && normCandAlb === normLocalAlb;
+      const strongPrefix =
+        !isGenericAlbum
+        && normLocalAlb.length >= 4
+        && normCandAlb.length >= 4
+        && (normCandAlb.startsWith(normLocalAlb) || normLocalAlb.startsWith(normCandAlb))
+        && Math.min(normLocalAlb.length, normCandAlb.length) / Math.max(normLocalAlb.length, normCandAlb.length) >= 0.72;
+
+      if (!exactAlbum && !strongPrefix && !isGenericAlbum) continue;
+      scoredCandidates.push({ cand: c, exactAlbum, score: exactAlbum ? 100 : strongPrefix ? 80 : 50 });
+    }
+
+    scoredCandidates.sort((a, b) => b.score - a.score);
+
+    // Gate 4: Tracklist + Year cross-verification (checks top 3 shortlisted candidates)
+    for (const entry of scoredCandidates.slice(0, 3)) {
+      const remote = await this.fetchRemoteAlbumVerification(entry.cand);
+      if (remote && remote.trackTitles.length >= 2 && localTrackSet.size >= 2) {
+        let hits = 0;
+        const remoteNorms = remote.trackTitles.map(foldNorm).filter(s => s.length >= 2);
+        for (const rt of remoteNorms) {
+          if (localTrackSet.has(rt)) {
+            hits += 1;
+            continue;
+          }
+          for (const lt of localTrackSet) {
+            if (lt.length >= 3 && rt.length >= 3 && (lt.includes(rt) || rt.includes(lt))) {
+              hits += 1;
+              break;
+            }
+          }
+        }
+        const denom = Math.max(1, Math.min(localTrackSet.size, remoteNorms.length));
+        const overlap = hits / denom;
+        const yearDiff = input.localYear && remote.year ? Math.abs(input.localYear - remote.year) : 0;
+        if (isGenericAlbum) {
+          // Generic album names (e.g. `Album`, `精选`) require strong tracklist proof!
+          if (hits >= 3 && overlap >= 0.5) return entry.cand;
+          continue;
+        }
+        if ((overlap >= 0.5 || hits >= 3) && (yearDiff <= 5 || overlap >= 0.6)) {
+          return entry.cand;
+        }
+        // Tracklist explicitly disagreed -> reject this candidate!
+        continue;
+      }
+
+      // No remote tracklist available (e.g. Deezer or single-track album):
+      // ONLY accept non-generic albums with EXACT normalized artist + EXACT normalized album!
+      if (!isGenericAlbum && entry.exactAlbum && normLocalAlb.length >= 3) {
+        return entry.cand;
+      }
+    }
+    return null;
+  }
+
   startArtworkBatch(input: {
     bucket?: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork' | undefined;
     overwriteExisting?: boolean | undefined;
@@ -4195,9 +4460,30 @@ export class LibraryGovernanceService {
       return { ...this.artworkBatchStatus };
     }
     const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
     const bucket = input.bucket ?? 'missing-artwork';
     const overwriteExisting = input.overwriteExisting ?? (bucket !== 'missing-artwork');
-    const targets = snap.buckets[bucket].filter(item => Boolean(item.rootId && item.relativePath));
+    const missedCache = this.loadMissedCache('artwork_batch_missed_v1');
+
+    // Pre-build dirKey -> local track titles & year map ONCE (O(N)) for Gate-4 tracklist verification
+    const dirTrackInfo = new Map<string, { titles: string[]; year?: number }>();
+    for (const t of snap.tracksById.values()) {
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      let info = dirTrackInfo.get(t.dirKey);
+      if (!info) { info = { titles: [] }; dirTrackInfo.set(t.dirKey, info); }
+      const tit = ov?.title ?? t.rawTitle ?? path.basename(t.relative, path.extname(t.relative));
+      if (tit && info.titles.length < 40) info.titles.push(tit);
+      const yr = ov?.year ?? t.rawYear;
+      if (yr && !info.year) info.year = yr;
+    }
+
+    const targets = snap.buckets[bucket].filter(item => {
+      if (!item.rootId || !item.relativePath) return false;
+      const cacheKey = `${bucket}:${item.rootId}\0${item.relativePath}`;
+      return !missedCache.has(cacheKey);
+    });
+    const canonicalizeArtist = this.buildCanonicalizer();
     const now = Date.now();
     this.artworkBatchAbort = false;
     this.artworkBatchStatus = {
@@ -4218,9 +4504,15 @@ export class LibraryGovernanceService {
     }
 
     this.artworkBatchPromise = (async () => {
+      let appliedSinceFlush = 0;
       try {
         for (const item of targets) {
           if (this.artworkBatchAbort) {
+            if (appliedSinceFlush > 0) {
+              this.invalidate();
+              this.onGovernanceMutated?.();
+            }
+            this.saveMissedCache('artwork_batch_missed_v1', missedCache);
             this.artworkBatchStatus = {
               ...this.artworkBatchStatus,
               state: 'stopped',
@@ -4234,19 +4526,22 @@ export class LibraryGovernanceService {
             currentAlbumLabel: label,
             updatedAt: Date.now(),
           };
+          const dirKey = `${item.rootId!}\0${item.relativePath}`;
+          const cacheKey = `${bucket}:${dirKey}`;
           try {
             let applied = false;
-            // 第 1 优先级：尝试从子目录 (Scans/Booklet/Cover) 或音轨内嵌封面无损提取高分辨率方图
+            // 第 1 优先级：音轨内嵌 Front Cover 或明确命名的正面封面图（严格屏蔽 back / inlay / 封底 / Booklet 02+）
             const localCandidates = await this.listLocalCoverCandidates({
               rootId: item.rootId!,
               relativeDir: item.relativePath,
             });
             const goodLocal = localCandidates.find(c => {
+              if (!isSafeAutoFrontCoverCandidate(c)) return false;
               const w = c.width ?? 0;
               const h = c.height ?? 0;
               const minSide = Math.min(w, h);
               const maxSide = Math.max(w, h);
-              return minSide >= 400 && Math.abs(maxSide - minSide) / Math.max(1, maxSide) <= 0.15;
+              return minSide >= 500 && Math.abs(maxSide - minSide) / Math.max(1, maxSide) <= 0.12;
             });
             if (goodLocal) {
               if (goodLocal.localFilePath) {
@@ -4256,6 +4551,7 @@ export class LibraryGovernanceService {
                   localFilePath: goodLocal.localFilePath,
                   sourceLabel: goodLocal.sourceLabel,
                   overwriteExisting,
+                  deferInvalidate: true,
                 });
               } else if (goodLocal.imageUrl.startsWith('data:image/')) {
                 await this.applyLocalAlbumCover({
@@ -4264,9 +4560,11 @@ export class LibraryGovernanceService {
                   bytesBase64: goodLocal.imageUrl,
                   sourceLabel: goodLocal.sourceLabel,
                   overwriteExisting,
+                  deferInvalidate: true,
                 });
               }
               applied = true;
+              appliedSinceFlush += 1;
               this.artworkBatchStatus = {
                 ...this.artworkBatchStatus,
                 processedAlbums: this.artworkBatchStatus.processedAlbums + 1,
@@ -4276,33 +4574,36 @@ export class LibraryGovernanceService {
               };
             }
 
-            // 第 2 优先级：联网多源精确匹配（严格高置信门禁：艺人名+专辑名均吻合且方图 >=600px）
+            // 第 2 优先级：联网多源五重硬门禁验真（含曲目表重合度 + 年份 + 实测像素 >=600 方图）
             if (!applied) {
               const queryStr = [item.artist, item.album].filter(Boolean).join(' ').trim() || path.basename(item.relativePath);
               const onlineCandidates = await this.searchAlbumCovers({
                 query: queryStr,
                 ...(item.artist ? { artist: item.artist } : {}),
                 ...(item.album ? { album: item.album } : {}),
+                skipPreviewHydration: true,
               });
-              const highConf = onlineCandidates.find(c => {
-                const albumOk = isConfidentTextMatch(item.album || path.basename(item.relativePath), c.albumName);
-                const artistOk = item.artist ? isConfidentTextMatch(item.artist, c.artistName) : true;
-                if (!albumOk || !artistOk) return false;
-                if (c.width && c.height) {
-                  const minSide = Math.min(c.width, c.height);
-                  const maxSide = Math.max(c.width, c.height);
-                  if (minSide < 600 || Math.abs(maxSide - minSide) / Math.max(1, maxSide) > 0.12) return false;
-                }
-                return true;
+              const localInfo = dirTrackInfo.get(dirKey);
+              const highConf = await this.pickVerifiedOnlineCoverCandidate({
+                candidates: onlineCandidates,
+                ...(item.artist ? { localArtist: item.artist } : {}),
+                localAlbum: item.album || path.basename(item.relativePath),
+                ...(localInfo?.year !== undefined ? { localYear: localInfo.year } : {}),
+                localTrackTitles: localInfo?.titles ?? [],
+                canonicalizeArtist,
               });
               if (highConf) {
                 await this.applyAlbumCover({
                   rootId: item.rootId!,
                   relativeDir: item.relativePath,
                   imageUrl: highConf.imageUrl,
-                  sourceLabel: `${highConf.sourceLabel} (自动高置信)`,
+                  sourceLabel: `${highConf.sourceLabel} (曲目验真高置信)`,
                   overwriteExisting,
+                  deferInvalidate: true,
+                  minResolutionPx: 600,
+                  maxAspectDiff: 0.10,
                 });
+                appliedSinceFlush += 1;
                 this.artworkBatchStatus = {
                   ...this.artworkBatchStatus,
                   processedAlbums: this.artworkBatchStatus.processedAlbums + 1,
@@ -4311,6 +4612,7 @@ export class LibraryGovernanceService {
                   updatedAt: Date.now(),
                 };
               } else {
+                missedCache.set(cacheKey, Date.now());
                 this.artworkBatchStatus = {
                   ...this.artworkBatchStatus,
                   processedAlbums: this.artworkBatchStatus.processedAlbums + 1,
@@ -4318,7 +4620,13 @@ export class LibraryGovernanceService {
                   updatedAt: Date.now(),
                 };
               }
-              await new Promise(resolve => setTimeout(resolve, 120));
+              await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            if (appliedSinceFlush >= 20) {
+              appliedSinceFlush = 0;
+              this.invalidate();
+              this.onGovernanceMutated?.();
+              this.saveMissedCache('artwork_batch_missed_v1', missedCache);
             }
           } catch (err) {
             this.artworkBatchStatus = {
@@ -4330,14 +4638,18 @@ export class LibraryGovernanceService {
             };
           }
         }
+        this.saveMissedCache('artwork_batch_missed_v1', missedCache);
         this.artworkBatchStatus = {
           ...this.artworkBatchStatus,
           state: 'completed',
           updatedAt: Date.now(),
         };
-        this.invalidate();
-        this.onGovernanceMutated?.();
+        if (this.artworkBatchStatus.appliedCount > 0) {
+          this.invalidate();
+          this.onGovernanceMutated?.();
+        }
       } catch (err) {
+        this.saveMissedCache('artwork_batch_missed_v1', missedCache);
         this.artworkBatchStatus = {
           ...this.artworkBatchStatus,
           state: 'error',
@@ -4470,6 +4782,35 @@ export class LibraryGovernanceService {
     editionLabel?: string | undefined;
     clear?: boolean | undefined;
   }): { groupKey: string; pinnedRelativeDir?: string } {
+    if (input.groupKey === '__AUTO_LOCK_ALL__') {
+      const snap = this.getSnapshot(false);
+      const existing = this.store.getAllPrimaryEditions();
+      const now = Date.now();
+      let lockedCount = 0;
+      for (const grp of snap.multiEditionGroups) {
+        if (existing.has(grp.groupKey)) continue;
+        const winner = grp.editions.find(e => e.isAutoWinner) ?? grp.editions[0];
+        if (!winner) continue;
+        this.store.setPrimaryEdition({
+          groupKey: grp.groupKey,
+          rootId: winner.rootId,
+          relativeDir: winner.relativeDir,
+          ...(winner.editionLabel ? { editionLabel: winner.editionLabel } : {}),
+          updatedAt: now,
+        });
+        lockedCount += 1;
+      }
+      if (lockedCount > 0) {
+        this.invalidate();
+        this.onGovernanceMutated?.();
+      }
+      return {
+        groupKey: '__AUTO_LOCK_ALL__',
+        pinnedRelativeDir: lockedCount > 0
+          ? `已按发烧音质优先级自动锁定 ${lockedCount} 组多版本专辑首选版`
+          : '全部多版本专辑均已锁定首选版本',
+      };
+    }
     if (input.clear) {
       this.store.clearPrimaryEdition(input.groupKey);
       this.invalidate();
@@ -4550,46 +4891,35 @@ export class LibraryGovernanceService {
     const localDurMs = (durRec && durRec.durationMs > 0 ? durRec.durationMs : undefined) ?? track.rawDurationMs;
     const effTitle = ov?.title ?? track.rawTitle ?? path.basename(track.relative, path.extname(track.relative));
     const effArtist = ov?.canonicalArtist ?? ov?.artist ?? track.rawArtist ?? '';
+    const effAlbum = ov?.album ?? track.rawAlbum ?? '';
 
     const customQ = input.query?.trim();
-    let rows = customQ
-      ? await this.queryLrclib({ q: customQ })
-      : await this.queryLrclib({ trackName: effTitle, ...(effArtist ? { artistName: effArtist } : {}) });
-    if (rows.length === 0 && !customQ) {
-      rows = await this.queryLrclib({ q: [effArtist, effTitle].filter(Boolean).join(' ') });
-    }
+    const multiHits = await this.lyricsResolver.searchAllSources({
+      title: effTitle,
+      ...(effArtist ? { artist: effArtist } : {}),
+      ...(effAlbum ? { album: effAlbum } : {}),
+      ...(localDurMs !== undefined ? { durationMs: localDurMs } : {}),
+      ...(customQ ? { customQuery: customQ } : {}),
+    });
 
-    const candidates: LibraryGovernanceLyricsCandidate[] = rows.map(r => {
-      const synced = Boolean(r.syncedLyrics && /\[\d{2}:\d{2}/u.test(r.syncedLyrics));
-      const lrcText = synced ? r.syncedLyrics! : (r.plainLyrics ?? r.syncedLyrics ?? '');
-      const previewLines = lrcText
+    const candidates: LibraryGovernanceLyricsCandidate[] = multiHits.map(hit => ({
+      id: hit.id,
+      source: hit.source,
+      sourceLabel: hit.sourceLabel,
+      title: hit.title || effTitle,
+      artist: hit.artist || effArtist,
+      ...(hit.album ? { album: hit.album } : {}),
+      ...(hit.durationMs !== undefined ? { durationMs: hit.durationMs } : {}),
+      synced: hit.synced,
+      lrcText: hit.lrcText,
+      previewLines: hit.lrcText
         .split(/\r?\n/u)
         .map(line => line.trim())
         .filter(Boolean)
-        .slice(0, 6);
-      return {
-        id: `lrclib:${r.id}`,
-        source: 'lrclib',
-        sourceLabel: synced ? 'LRCLIB (时间轴同步)' : 'LRCLIB (纯文本)',
-        title: r.trackName || effTitle,
-        artist: r.artistName || effArtist,
-        ...(r.albumName ? { album: r.albumName } : {}),
-        ...(r.duration !== undefined ? { durationMs: Math.round(r.duration * 1000) } : {}),
-        synced,
-        lrcText,
-        previewLines,
-      };
-    });
+        .slice(0, 6),
+    }));
 
-    // 同步歌词优先，其次按与本曲实际时长最接近排序
-    candidates.sort((a, b) => {
-      if (a.synced !== b.synced) return a.synced ? -1 : 1;
-      if (localDurMs !== undefined && a.durationMs !== undefined && b.durationMs !== undefined) {
-        return Math.abs(a.durationMs - localDurMs) - Math.abs(b.durationMs - localDurMs);
-      }
-      return 0;
-    });
-    return candidates.slice(0, 10);
+    return candidates.slice(0, 12);
   }
 
   /**
@@ -4609,6 +4939,7 @@ export class LibraryGovernanceService {
     lrcText: string;
     overwriteExisting?: boolean | undefined;
     sourceLabel?: string | undefined;
+    deferInvalidate?: boolean | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
@@ -4637,11 +4968,11 @@ export class LibraryGovernanceService {
       this.store.upsertLyricsOverride({
         trackId: input.trackId,
         lrcText: normalizedText,
-        sourceLabel: input.sourceLabel ?? 'LRCLIB',
+        sourceLabel: input.sourceLabel ?? '多源同步歌词',
         updatedAt: Date.now(),
       });
       this.lyricsFilledInSession += 1;
-      this.invalidate();
+      if (!input.deferInvalidate) this.invalidate();
       return { written: true, lrcFilePath };
     }
 
@@ -4659,11 +4990,11 @@ export class LibraryGovernanceService {
     this.store.upsertLyricsOverride({
       trackId: input.trackId,
       lrcText: normalizedText,
-      sourceLabel: input.sourceLabel ?? 'LRCLIB',
+      sourceLabel: input.sourceLabel ?? '多源同步歌词',
       updatedAt: Date.now(),
     });
     this.lyricsFilledInSession += 1;
-    this.invalidate();
+    if (!input.deferInvalidate) this.invalidate();
     return { written: true, lrcFilePath: `mousa-db://lyrics/${input.trackId}` };
   }
 
@@ -4676,7 +5007,7 @@ export class LibraryGovernanceService {
       return { ...this.lyricsBatchStatus };
     }
     const snap = this.getSnapshot(false);
-    const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 50_000) : 2000;
+    const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 50_000) : 10_000;
     const now = Date.now();
     this.lyricsBatchAbort = false;
     this.lyricsBatchStatus = {
@@ -4691,12 +5022,16 @@ export class LibraryGovernanceService {
     };
 
     this.lyricsBatchPromise = (async () => {
+      const missedCache = this.loadMissedCache('lyrics_batch_missed_v1');
+      let writtenSinceInvalidate = 0;
       try {
         if (this.lrcWarmPromise) {
           await this.lrcWarmPromise;
         }
         const freshSnap = this.getSnapshot(false);
-        const targets = freshSnap.lrcTrackTargets.slice(0, cap);
+        const targets = freshSnap.lrcTrackTargets
+          .filter(t => !missedCache.has(t.trackId))
+          .slice(0, cap);
         this.lyricsBatchStatus = {
           ...this.lyricsBatchStatus,
           totalTracks: targets.length,
@@ -4707,92 +5042,105 @@ export class LibraryGovernanceService {
           return;
         }
 
-        for (const t of targets) {
-          if (this.lyricsBatchAbort) {
-            this.lyricsBatchStatus = { ...this.lyricsBatchStatus, state: 'stopped', updatedAt: Date.now() };
-            return;
-          }
-          const label = [t.artist, t.title].filter(Boolean).join(' - ');
-          this.lyricsBatchStatus = {
-            ...this.lyricsBatchStatus,
-            currentTrackLabel: label,
-            updatedAt: Date.now(),
-          };
-          try {
-            const fullAudio = path.join(t.rootPath, t.relative);
-            const stem = path.basename(fullAudio, path.extname(fullAudio));
-            const lrcPath = path.join(path.dirname(fullAudio), `${stem}.lrc`);
-            if (fs.existsSync(lrcPath) || this.store.getLyricsOverride(t.trackId)) {
-              if (fs.existsSync(lrcPath)) {
-                let stems = this.dirLrcStemsCache.get(t.dirKey);
-                if (!stems) { stems = new Set(); this.dirLrcStemsCache.set(t.dirKey, stems); }
-                stems.add(stem.normalize('NFC').toLowerCase());
-              }
-              this.lyricsBatchStatus = {
-                ...this.lyricsBatchStatus,
-                processedTracks: this.lyricsBatchStatus.processedTracks + 1,
-                skippedCount: this.lyricsBatchStatus.skippedCount + 1,
-                updatedAt: Date.now(),
-              };
-              continue;
-            }
-
-            let rows = await this.queryLrclib({
-              trackName: t.title,
-              ...(t.artist ? { artistName: t.artist } : {}),
-            });
-            if (rows.length === 0 && t.artist) {
-              rows = await this.queryLrclib({ q: `${t.artist} ${t.title}` });
-            }
-            const localSec = t.durationMs ? t.durationMs / 1000 : undefined;
-            const matched = rows.find(r => {
-              if (!r.syncedLyrics || !/\[\d{2}:\d{2}/u.test(r.syncedLyrics)) return false;
-              const titleOk = isConfidentTextMatch(t.title, r.trackName);
-              const artistOk = t.artist ? isConfidentTextMatch(t.artist, r.artistName) : true;
-              if (!titleOk || !artistOk) return false;
-              if (localSec !== undefined && r.duration !== undefined && Math.abs(localSec - r.duration) > 8) return false;
-              return true;
-            });
-
-            if (matched?.syncedLyrics) {
-              await this.applyTrackLyrics({
-                trackId: t.trackId,
-                lrcText: matched.syncedLyrics,
-                overwriteExisting: false,
-                sourceLabel: 'LRCLIB (时间轴同步)',
-              });
-              this.lyricsBatchStatus = {
-                ...this.lyricsBatchStatus,
-                processedTracks: this.lyricsBatchStatus.processedTracks + 1,
-                writtenCount: this.lyricsBatchStatus.writtenCount + 1,
-                updatedAt: Date.now(),
-              };
-            } else {
-              this.lyricsBatchStatus = {
-                ...this.lyricsBatchStatus,
-                processedTracks: this.lyricsBatchStatus.processedTracks + 1,
-                skippedCount: this.lyricsBatchStatus.skippedCount + 1,
-                updatedAt: Date.now(),
-              };
-            }
-            await new Promise(resolve => setTimeout(resolve, 150));
-          } catch (err) {
+        // CoverDrop 五路多源并发补词池（3 路并发，每源内置 429 独立冷却，不再每曲重建全库快照！）
+        let cursor = 0;
+        const workerCount = Math.min(3, targets.length);
+        const runWorker = async () => {
+          while (!this.lyricsBatchAbort) {
+            const idx = cursor++;
+            if (idx >= targets.length) break;
+            const t = targets[idx]!;
+            const label = [t.artist, t.title].filter(Boolean).join(' - ');
             this.lyricsBatchStatus = {
               ...this.lyricsBatchStatus,
-              processedTracks: this.lyricsBatchStatus.processedTracks + 1,
-              failedCount: this.lyricsBatchStatus.failedCount + 1,
-              error: err instanceof Error ? err.message : String(err),
+              currentTrackLabel: label,
               updatedAt: Date.now(),
             };
+            try {
+              const fullAudio = path.join(t.rootPath, t.relative);
+              const stem = path.basename(fullAudio, path.extname(fullAudio));
+              const lrcPath = path.join(path.dirname(fullAudio), `${stem}.lrc`);
+              if (fs.existsSync(lrcPath) || this.store.getLyricsOverride(t.trackId)) {
+                if (fs.existsSync(lrcPath)) {
+                  let stems = this.dirLrcStemsCache.get(t.dirKey);
+                  if (!stems) { stems = new Set(); this.dirLrcStemsCache.set(t.dirKey, stems); }
+                  stems.add(stem.normalize('NFC').toLowerCase());
+                }
+                this.lyricsBatchStatus = {
+                  ...this.lyricsBatchStatus,
+                  processedTracks: this.lyricsBatchStatus.processedTracks + 1,
+                  skippedCount: this.lyricsBatchStatus.skippedCount + 1,
+                  updatedAt: Date.now(),
+                };
+                continue;
+              }
+
+              const matched = await this.lyricsResolver.findBestSyncedLyrics({
+                title: t.title,
+                ...(t.artist ? { artist: t.artist } : {}),
+                ...(t.album ? { album: t.album } : {}),
+                ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
+              });
+              if (this.lyricsBatchAbort) break;
+
+              if (matched?.lrcText) {
+                await this.applyTrackLyrics({
+                  trackId: t.trackId,
+                  lrcText: matched.lrcText,
+                  overwriteExisting: false,
+                  sourceLabel: matched.sourceLabel,
+                  deferInvalidate: true,
+                });
+                writtenSinceInvalidate += 1;
+                this.lyricsBatchStatus = {
+                  ...this.lyricsBatchStatus,
+                  processedTracks: this.lyricsBatchStatus.processedTracks + 1,
+                  writtenCount: this.lyricsBatchStatus.writtenCount + 1,
+                  updatedAt: Date.now(),
+                };
+                if (writtenSinceInvalidate >= 50) {
+                  writtenSinceInvalidate = 0;
+                  this.invalidate();
+                  this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
+                }
+              } else {
+                missedCache.set(t.trackId, Date.now());
+                this.lyricsBatchStatus = {
+                  ...this.lyricsBatchStatus,
+                  processedTracks: this.lyricsBatchStatus.processedTracks + 1,
+                  skippedCount: this.lyricsBatchStatus.skippedCount + 1,
+                  updatedAt: Date.now(),
+                };
+                if (this.lyricsBatchStatus.skippedCount % 50 === 0) {
+                  this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
+                }
+              }
+              await new Promise(resolve => setTimeout(resolve, 100));
+            } catch (err) {
+              this.lyricsBatchStatus = {
+                ...this.lyricsBatchStatus,
+                processedTracks: this.lyricsBatchStatus.processedTracks + 1,
+                failedCount: this.lyricsBatchStatus.failedCount + 1,
+                error: err instanceof Error ? err.message : String(err),
+                updatedAt: Date.now(),
+              };
+            }
           }
-        }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
         this.lyricsBatchStatus = {
           ...this.lyricsBatchStatus,
-          state: 'completed',
+          state: this.lyricsBatchAbort ? 'stopped' : 'completed',
           updatedAt: Date.now(),
         };
-        this.invalidate();
+        if (this.lyricsBatchStatus.writtenCount > 0) {
+          this.invalidate();
+          this.onGovernanceMutated?.();
+        }
       } catch (err) {
+        this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
         this.lyricsBatchStatus = {
           ...this.lyricsBatchStatus,
           state: 'error',
@@ -5212,6 +5560,89 @@ export class LibraryGovernanceService {
   // Mousa 7.1: Dual-Axis Genre × Language Facets, Online Enrich, SACD ISO Masters & Smart Candidates
   // ---------------------------------------------------------------------------
 
+  /**
+   * Read-only lookup into Mousa's already-computed local acoustic index
+   * (`recommendations-index/current.json` -> `audio_features.v1.sqlite`, 120k+ tracks).
+   * Cached by pointer version so Layer-4 acoustic genres load once (~40ms) with zero network latency.
+   */
+  private loadAcousticGenreCache(): {
+    byTrackId: Map<string, AcousticGenreHint>;
+    byRelative: Map<string, AcousticGenreHint>;
+  } {
+    const now = Date.now();
+    if (this.acousticGenreCache && now - this.acousticGenreCache.checkedAt < 15_000) {
+      return this.acousticGenreCache;
+    }
+    const empty = { byTrackId: new Map<string, AcousticGenreHint>(), byRelative: new Map<string, AcousticGenreHint>() };
+    if (!this.acousticIndexDir) return empty;
+    const ptrPath = path.join(this.acousticIndexDir, 'current.json');
+    if (!fs.existsSync(ptrPath)) return empty;
+    try {
+      const st = fs.statSync(ptrPath);
+      const ptr = safeJson<{ version?: string; indexVersion?: string; dir?: string }>(fs.readFileSync(ptrPath, 'utf8'), {});
+      const dirName = ptr.dir || ptr.version || ptr.indexVersion || '';
+      const versionKey = `${dirName}:${st.mtimeMs}`;
+      if (this.acousticGenreCache && this.acousticGenreCache.versionKey === versionKey) {
+        this.acousticGenreCache.checkedAt = now;
+        return this.acousticGenreCache;
+      }
+      const candidates = [
+        dirName ? path.join(this.acousticIndexDir, dirName, 'audio_features.v1.sqlite') : '',
+        dirName ? path.join(this.acousticIndexDir, 'versions', dirName, 'audio_features.v1.sqlite') : '',
+      ].filter(Boolean);
+      const dbPath = candidates.find(p => fs.existsSync(p));
+      if (!dbPath) return empty;
+      const byTrackId = new Map<string, AcousticGenreHint>();
+      const byRelative = new Map<string, AcousticGenreHint>();
+      this.withReadOnlyDb(dbPath, undefined, adb => {
+        const rows = adb.prepare(`
+          SELECT local_track_id, relative_path, primary_genre, sub_genres_json, genre_confidence
+          FROM acoustic_tracks
+          WHERE primary_genre IS NOT NULL AND primary_genre != ''
+        `).all() as Array<{
+          local_track_id: string | null;
+          relative_path: string | null;
+          primary_genre: string;
+          sub_genres_json: string | null;
+          genre_confidence: number | null;
+        }>;
+        for (const row of rows) {
+          const subs = safeJson<string[]>(row.sub_genres_json, []).filter(s => typeof s === 'string' && s.length > 0);
+          const hint: AcousticGenreHint = {
+            primaryGenre: row.primary_genre,
+            subGenres: subs,
+            confidence: typeof row.genre_confidence === 'number' && Number.isFinite(row.genre_confidence)
+              ? Math.max(0.55, Math.min(0.84, row.genre_confidence))
+              : 0.78,
+          };
+          if (row.local_track_id) byTrackId.set(row.local_track_id, hint);
+          if (row.relative_path) {
+            const norm = row.relative_path.normalize('NFC').replace(/^\/+/u, '');
+            if (!byRelative.has(norm)) byRelative.set(norm, hint);
+            // Also index without leading root folder segment (e.g. `华语/歌手/专辑/曲目` -> `歌手/专辑/曲目`)
+            const slash = norm.indexOf('/');
+            if (slash > 0) {
+              const stripped = norm.slice(slash + 1);
+              if (!byRelative.has(stripped)) byRelative.set(stripped, hint);
+            }
+          }
+        }
+      });
+      this.acousticGenreCache = { versionKey, checkedAt: now, byTrackId, byRelative };
+      return this.acousticGenreCache;
+    } catch {
+      return empty;
+    }
+  }
+
+  private lookupAcousticGenreHint(trackId: string, relativePath: string): AcousticGenreHint | undefined {
+    const cache = this.loadAcousticGenreCache();
+    const byId = cache.byTrackId.get(trackId);
+    if (byId) return byId;
+    const norm = relativePath.normalize('NFC').replace(/^\/+/u, '');
+    return cache.byRelative.get(norm);
+  }
+
   private resolveEffectiveDualAxis(
     t: RawTrack,
     overlays: ReadonlyMap<string, TrackGovernanceOverlayRecord>,
@@ -5247,6 +5678,7 @@ export class LibraryGovernanceService {
         ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
       };
     }
+    const acousticHit = this.lookupAcousticGenreHint(t.trackId, t.relative);
     const inferred = classifyTrackDualAxis({
       trackId: t.trackId,
       rootLabel,
@@ -5254,6 +5686,12 @@ export class LibraryGovernanceService {
       title: ov?.title ?? t.rawTitle ?? '',
       artist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '',
       album: ov?.album ?? t.rawAlbum ?? '',
+      ...(t.rawGenres?.length ? { embeddedGenres: t.rawGenres } : {}),
+      ...(acousticHit ? {
+        acousticPrimaryGenre: acousticHit.primaryGenre,
+        acousticSubGenres: acousticHit.subGenres,
+        acousticConfidence: acousticHit.confidence,
+      } : {}),
       ...(ov ? {
         existingOverlay: {
           ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
@@ -5457,13 +5895,35 @@ export class LibraryGovernanceService {
     return { ...this.genreEnrichStatus };
   }
 
+  private loadMissedCache(settingKey: string, ttlMs = 30 * 24 * 3600 * 1000): Map<string, number> {
+    const raw = this.store.getSetting(settingKey);
+    const now = Date.now();
+    const map = new Map<string, number>();
+    if (!raw) return map;
+    const parsed = safeJson<Record<string, number>>(raw, {});
+    for (const [k, ts] of Object.entries(parsed)) {
+      if (typeof ts === 'number' && now - ts < ttlMs) map.set(k, ts);
+    }
+    return map;
+  }
+
+  private saveMissedCache(settingKey: string, map: Map<string, number>, maxEntries = 15_000): void {
+    try {
+      const entries = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, maxEntries);
+      this.store.setSetting(settingKey, JSON.stringify(Object.fromEntries(entries)));
+    } catch {
+      // non-fatal cache save error
+    }
+  }
+
   startOnlineGenreEnrich(input?: { maxAlbums?: number | undefined }): LibraryGovernanceOnlineGenreEnrichJobStatus {
     if (this.genreEnrichStatus.state === 'running') return { ...this.genreEnrichStatus };
     const snap = this.getSnapshot(false);
     const overlays = this.store.getAllOverlays();
-    const maxAlbums = Math.max(1, Math.min(5000, input?.maxAlbums ?? 200));
+    const missedCache = this.loadMissedCache('online_genre_missed_v1');
+    const maxAlbums = Math.max(1, Math.min(5000, input?.maxAlbums ?? 1000));
 
-    const albums = new Map<string, { artist: string; album: string; trackIds: string[] }>();
+    const albums = new Map<string, { dirKey: string; artist: string; album: string; trackIds: string[]; priority: number }>();
     for (const t of snap.tracksById.values()) {
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
@@ -5472,16 +5932,22 @@ export class LibraryGovernanceService {
       const album = (ov?.album ?? t.rawAlbum ?? '').trim();
       if (!artist || !album) continue;
       const key = t.dirKey;
+      if (missedCache.has(key)) continue;
       let grp = albums.get(key);
-      if (!grp) { grp = { artist, album, trackIds: [] }; albums.set(key, grp); }
+      // Prioritize albums completely lacking primaryGenre (priority 2) over ones with heuristic dir_prior/acoustic (priority 1)
+      const prio = ov?.primaryGenre ? 1 : 2;
+      if (!grp) { grp = { dirKey: key, artist, album, trackIds: [], priority: prio }; albums.set(key, grp); }
+      else if (prio > grp.priority) grp.priority = prio;
       grp.trackIds.push(t.trackId);
     }
 
-    const targets = [...albums.values()].slice(0, maxAlbums);
+    const targets = [...albums.values()]
+      .sort((a, b) => b.priority - a.priority || b.trackIds.length - a.trackIds.length)
+      .slice(0, maxAlbums);
     const ac = new AbortController();
     this.genreEnrichAbort = ac;
     this.genreEnrichStatus = {
-      state: 'running',
+      state: targets.length > 0 ? 'running' : 'completed',
       totalAlbums: targets.length,
       processedAlbums: 0,
       enrichedAlbums: 0,
@@ -5491,8 +5957,23 @@ export class LibraryGovernanceService {
       startedAt: Date.now(),
       updatedAt: Date.now(),
     };
+    if (targets.length === 0) return { ...this.genreEnrichStatus };
 
     this.genreEnrichPromise = (async () => {
+      const pendingPatches: Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches'][number][] = [];
+      let pendingAlbumsCount = 0;
+      const flushPatches = () => {
+        if (pendingPatches.length === 0) return;
+        const batch = pendingPatches.splice(0, pendingPatches.length);
+        const albCnt = pendingAlbumsCount;
+        pendingAlbumsCount = 0;
+        this.store.applyOverlayBatch({
+          action: 'online-genre-enrich',
+          title: `MusicBrainz 在线流派增强（${albCnt} 张专辑 · ${batch.length} 首）`,
+          patches: batch,
+        });
+      };
+
       try {
         for (const grp of targets) {
           if (ac.signal.aborted) break;
@@ -5505,10 +5986,8 @@ export class LibraryGovernanceService {
           if (ac.signal.aborted) break;
           if (res?.primaryGenre) {
             const primaryGenreValue = res.primaryGenre;
-            this.store.applyOverlayBatch({
-              action: 'online-genre-enrich',
-              title: `MusicBrainz 流派补全：${grp.artist} - ${grp.album}`,
-              patches: grp.trackIds.map(trackId => ({
+            for (const trackId of grp.trackIds) {
+              pendingPatches.push({
                 trackId,
                 primaryGenre: primaryGenreValue,
                 subGenres: res.subGenres,
@@ -5518,17 +5997,28 @@ export class LibraryGovernanceService {
                 genreSource: 'online_db',
                 confidence: res.confidence,
                 ruleSource: 'online-musicbrainz',
-              })),
-            });
+              });
+            }
+            pendingAlbumsCount += 1;
             this.genreEnrichStatus.enrichedAlbums += 1;
             this.genreEnrichStatus.enrichedTracks += grp.trackIds.length;
+            if (pendingAlbumsCount >= 25) {
+              flushPatches();
+              this.saveMissedCache('online_genre_missed_v1', missedCache);
+            }
           } else {
+            missedCache.set(grp.dirKey, Date.now());
             this.genreEnrichStatus.skippedAlbums += 1;
+            if (this.genreEnrichStatus.skippedAlbums % 25 === 0) {
+              this.saveMissedCache('online_genre_missed_v1', missedCache);
+            }
           }
           this.genreEnrichStatus.processedAlbums += 1;
           this.genreEnrichStatus.updatedAt = Date.now();
-          await new Promise(r => setTimeout(r, 1100));
+          await new Promise(r => setTimeout(r, 1050));
         }
+        flushPatches();
+        this.saveMissedCache('online_genre_missed_v1', missedCache);
         this.genreEnrichStatus = {
           ...this.genreEnrichStatus,
           state: ac.signal.aborted ? 'stopped' : 'completed',
@@ -5539,6 +6029,8 @@ export class LibraryGovernanceService {
           this.onGovernanceMutated?.();
         }
       } catch (err) {
+        flushPatches();
+        this.saveMissedCache('online_genre_missed_v1', missedCache);
         this.genreEnrichStatus = {
           ...this.genreEnrichStatus,
           state: 'error',

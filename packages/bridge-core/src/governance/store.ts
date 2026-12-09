@@ -184,6 +184,41 @@ const BUILTIN_ARTIST_ALIASES: ReadonlyArray<[string, string]> = [
   ['羅文', '罗文'],
   ['甄妮', '甄妮'],
   ['葉麗儀', '叶丽仪'],
+  ['張敬軒', '张敬轩'],
+  ['Hins Cheung', '张敬轩'],
+  ['衛蘭', '卫兰'],
+  ['Janice Vidal', '卫兰'],
+  ['許志安', '许志安'],
+  ['蘇永康', '苏永康'],
+  ['張宇', '张宇'],
+  ['張清芳', '张清芳'],
+  ['鳳飛飛', '凤飞飞'],
+  ['周傳雄', '周传雄'],
+  ['龍飄飄', '龙飘飘'],
+  ['韓寶儀', '韩宝仪'],
+  ['姚瓔格', '姚璎格'],
+  ['童麗', '童丽'],
+  ['孫露', '孙露'],
+  ['溫拿', '温拿'],
+  ['ビヨンド', 'BEYOND'],
+  ['久石譲', '久石让'],
+  ['Joe Hisaishi', '久石让'],
+  ['徳永英明', '德永英明'],
+  ['濱崎步', '滨崎步'],
+  ['浜崎あゆみ', '滨崎步'],
+  ['Ayumi Hamasaki', '滨崎步'],
+  ['宇多田ヒカル', '宇多田光'],
+  ['Hikaru Utada', '宇多田光'],
+  ['中島みゆき', '中岛美雪'],
+  ['中島美嘉', '中岛美嘉'],
+  ['倉木麻衣', '仓木麻衣'],
+  ['坂本龍一', '坂本龙一'],
+  ['Ryuichi Sakamoto', '坂本龙一'],
+  ['玉置浩二', '玉置浩二'],
+  ['小田和正', '小田和正'],
+  ['いきものがかり', '生物股长'],
+  ['生物股長', '生物股长'],
+  ['ヨルシカ', 'Yorushika'],
 ];
 
 /**
@@ -765,6 +800,11 @@ export class LibraryGovernanceStore {
       rec.height,
       rec.updatedAt,
     );
+  }
+
+  deleteArtworkOverride(albumKey: string): boolean {
+    const info = this.db.prepare('DELETE FROM artwork_overrides WHERE album_key = ?').run(albumKey);
+    return Number(info.changes ?? 0) > 0;
   }
 
   getAllPrimaryEditions(): Map<string, PrimaryEditionRecord> {

@@ -11,10 +11,13 @@ import {
   applyAlbumMajorityConsistency,
   classifyTrackDualAxis,
   countSiblingDsfTracks,
+  GovernanceOverlayProjector,
   inferEditionAndClassification,
   LibraryGovernanceStore,
   probeSacdIsoFile,
 } from '../src/governance/index.js';
+import { isSafeAutoFrontCoverCandidate } from '../src/governance/local-cover-extractor.js';
+import { MultiSourceLyricsResolver } from '../src/governance/multi-source-lyrics.js';
 import { LibraryGovernanceService } from '../src/governance/service.js';
 import { isLocalSourceLyricsSnapshot } from '../src/collection/local-source-ticket-types.js';
 import { BackgroundEngineManager, ensureLanModelPackZip } from '../src/background-engines/manager.js';
@@ -920,4 +923,183 @@ test('Mousa 7.1.7: Chinese albums with Japanese pressings, middle-dot ・, decor
     album: 'reality in BLACK',
   });
   assert.equal(mamamooKo?.language, 'ko');
+});
+
+test('Mousa 7.1.8: Cover accuracy gates, artwork-wall projection, 120k acoustic genre bridge, artist merge dedupe, and CoverDrop 5-source lyrics', async () => {
+  // 1. Cover local front-cover filter rejects back/booklet/inlay pages
+  assert.equal(isSafeAutoFrontCoverCandidate({ source: 'local-folder', sourceLabel: '本机目录图 · Artwork/back.jpg' }), false);
+  assert.equal(isSafeAutoFrontCoverCandidate({ source: 'local-folder', sourceLabel: '本机目录图 · Booklet/张信哲-信仰03.jpg' }), false);
+  assert.equal(isSafeAutoFrontCoverCandidate({ source: 'local-folder', sourceLabel: '本机目录图 · cover.jpg' }), true);
+  assert.equal(isSafeAutoFrontCoverCandidate({ source: 'embedded', sourceLabel: '音轨内嵌封面 (FLAC · 01.flac)' }), true);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa718-all-'));
+  try {
+    const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+    const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+    const aiDir = path.join(tmp, 'recommendations-index');
+    const aiVerDir = path.join(aiDir, 'v2-test');
+    fs.mkdirSync(aiVerDir, { recursive: true });
+    fs.writeFileSync(path.join(aiDir, 'current.json'), JSON.stringify({ version: 'v2-test', dir: 'v2-test' }));
+
+    // Synthetic acoustic index with 1 track classified as 摇滚
+    const adb = new DatabaseSync(path.join(aiVerDir, 'audio_features.v1.sqlite'));
+    adb.exec(`
+      CREATE TABLE acoustic_tracks (
+        row_index INTEGER PRIMARY KEY,
+        local_track_id TEXT,
+        relative_path TEXT,
+        primary_genre TEXT,
+        sub_genres_json TEXT,
+        genre_confidence REAL
+      );
+      INSERT INTO acoustic_tracks VALUES (0, 't-rock', '华语/许巍/那一年/01 那一年.flac', '摇滚', '["classic_rock"]', 0.82);
+    `);
+    adb.close();
+
+    // Synthetic collection DB with that track (no embedded genre, no rock keyword in folder)
+    const musicRoot = path.join(tmp, 'music', '华语');
+    const albumDir = path.join(musicRoot, '许巍', '那一年');
+    fs.mkdirSync(albumDir, { recursive: true });
+    fs.writeFileSync(path.join(albumDir, '01 那一年.flac'), Buffer.alloc(64));
+
+    const col = new DatabaseSync(colDbPath);
+    col.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL) STRICT;
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, sha256 TEXT, data TEXT NOT NULL) STRICT;
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL) STRICT;
+      CREATE TABLE local_catalog_observations (track_id TEXT NOT NULL, data TEXT NOT NULL) STRICT;
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL) STRICT;
+    `);
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: musicRoot, label: '华语' }));
+    col.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('a-1', 'r-1', 'sr-1', '许巍/那一年/01 那一年.flac', 'sha1', JSON.stringify({ size: 64, mtimeMs: 1 }));
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-rock', 'a-1', JSON.stringify({}));
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t-rock', JSON.stringify({
+      fields: { title: '那一年', artist: '陈奕迅', album: '那一年', durationMs: 260000 },
+    }));
+    col.close();
+
+    const store = new LibraryGovernanceStore(govDbPath);
+    try {
+      // Seed bad legacy auto-overrides + 1 valid high-res JPEG cover
+      const goodCoverPath = path.join(tmp, 'good-cover.jpg');
+      // Minimal valid 800x800 SOF0 JPEG buffer
+      const fakeJpeg = Buffer.from([
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08,
+        0x03, 0x20, 0x03, 0x20, // 800x800
+        0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        0xff, 0xd9, 0x00, 0x00,
+      ]);
+      fs.writeFileSync(goodCoverPath, fakeJpeg);
+
+      store.upsertArtworkOverride({
+        albumKey: 'r-1:bad-back',
+        rootId: 'r-1',
+        relativeDir: 'bad-back',
+        filePath: goodCoverPath,
+        sourceLabel: '本机目录图 · Artwork/back.jpg',
+        width: 800,
+        height: 800,
+        updatedAt: Date.now(),
+      });
+      store.upsertArtworkOverride({
+        albumKey: 'r-1:李克勤/1993.李克勤.Album',
+        rootId: 'r-1',
+        relativeDir: '李克勤/1993.李克勤.Album',
+        filePath: goodCoverPath,
+        sourceLabel: 'Apple Music (HK) (自动高置信)',
+        width: 1000,
+        height: 1000,
+        updatedAt: Date.now(),
+      });
+      store.upsertArtworkOverride({
+        albumKey: 'r-1:许巍/那一年',
+        rootId: 'r-1',
+        relativeDir: '许巍/那一年',
+        filePath: goodCoverPath,
+        sourceLabel: 'Apple Music (HK) (曲目验真高置信)',
+        width: 800,
+        height: 800,
+        updatedAt: Date.now(),
+      });
+
+      const svc = new LibraryGovernanceService({
+        collectionDbPath: colDbPath,
+        acousticIndexDir: aiDir,
+        store,
+        isSourceWriteEnabled: () => false,
+      });
+
+      // Hygiene pass must remove back.jpg and generic Album auto-overrides while keeping valid high-res cover!
+      const overridesAfter = store.getAllArtworkOverrides();
+      assert.equal(overridesAfter.has('r-1\0bad-back'), false, 'back.jpg must be purged by hygiene');
+      assert.equal(overridesAfter.has('r-1\0李克勤/1993.李克勤.Album'), false, 'generic Album auto cover must be purged');
+      assert.equal(overridesAfter.has('r-1\0许巍/那一年'), true, 'valid high-res cover must be preserved');
+
+      // 120k acoustic index bridge must classify `t-rock` into `rock` + `zh-cmn`!
+      const facets = svc.getGenreFacets();
+      const rockNode = facets.genres.find(g => g.code === 'rock');
+      assert.equal(rockNode?.trackCount, 1, 'Acoustic index track must flow into dual-axis rock facet');
+
+      // GovernanceOverlayProjector must serve DB cover & merge duplicate artists!
+      const projector = new GovernanceOverlayProjector(store);
+      const artImg = projector.readGovernanceArtworkImage('r-1', '许巍/那一年');
+      assert.ok(artImg && artImg.display.mime === 'image/jpeg' && artImg.display.width === 800, 'DB cover must project to valid LocalArtworkImage');
+
+      const mergedArtists = projector.projectLocalArtistPage({
+        query: '',
+        offset: 0,
+        limit: 50,
+        total: 4,
+        hasMore: false,
+        revision: 'rev1',
+        items: [
+          { id: 'a1', name: '陳奕迅', source: 'local', albumCount: 12, trackCount: 976 },
+          { id: 'a2', name: '陈奕迅', source: 'local', albumCount: 8, trackCount: 400 },
+          { id: 'a3', name: '久石譲', source: 'local', albumCount: 20, trackCount: 521 },
+          { id: 'a4', name: 'Joe Hisaishi', source: 'local', albumCount: 5, trackCount: 100 },
+        ],
+      });
+      assert.equal(mergedArtists.items.length, 2, 'Duplicate Traditional/English artist rows must merge cleanly');
+      assert.equal(mergedArtists.items[0]?.name, '陈奕迅');
+      assert.equal(mergedArtists.items[0]?.trackCount, 1376);
+      assert.equal(mergedArtists.items[0]?.albumCount, 20);
+      assert.equal(mergedArtists.items[1]?.name, '久石让');
+      assert.equal(mergedArtists.items[1]?.trackCount, 621);
+
+      // CoverDrop 5-source lyrics resolver: falls back from 429 QQ -> Kugou base64 LRC & rejects Live mismatch
+      const lrcGood = '[00:05.00]曾经年少爱追梦\n[00:10.00]一心只想往前飞\n[00:15.00]行遍千山和万水\n';
+      const fakeMultiFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('c.y.qq.com')) {
+          return new Response('', { status: 429 });
+        }
+        if (url.includes('lyrics.kugou.com/search')) {
+          return new Response(JSON.stringify({
+            status: 200,
+            candidates: [
+              { id: 'live1', accesskey: 'k1', song: '忘情水 (Live)', singer: '刘德华', duration: 270000 },
+              { id: 'orig1', accesskey: 'k2', song: '忘情水', singer: '刘德华', duration: 271000 },
+            ],
+          }), { status: 200 });
+        }
+        if (url.includes('lyrics.kugou.com/download')) {
+          assert.ok(url.includes('id=orig1'), 'Must skip Live candidate and download studio original');
+          return new Response(JSON.stringify({ content: Buffer.from(lrcGood).toString('base64') }), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const resolver = new MultiSourceLyricsResolver(fakeMultiFetch);
+      const hit = await resolver.findBestSyncedLyrics({ title: '忘情水', artist: '刘德华', durationMs: 270000 });
+      assert.ok(hit, 'Must resolve synced LRC via Kugou after QQ 429 cooldown');
+      assert.equal(hit!.source, 'kugou');
+      assert.ok(hit!.lrcText.includes('曾经年少爱追梦'));
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

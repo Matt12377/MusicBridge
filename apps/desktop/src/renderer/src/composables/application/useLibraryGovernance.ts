@@ -1002,23 +1002,28 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     void loadMultiEditions(page.items.length, multiEditionQuery.value)
   }
 
-  async function pinPrimaryEdition(groupKey: string, edition: LibraryGovernanceMultiEditionItem, clear = false): Promise<void> {
+  async function pinPrimaryEdition(groupKey: string, edition?: LibraryGovernanceMultiEditionItem, clear = false): Promise<void> {
     if (!options.api || pinningGroupKey.value) return
     pinningGroupKey.value = groupKey
     actionError.value = ''
     actionNotice.value = ''
     try {
-      await options.api.setPrimaryEdition({
-        groupKey,
-        ...(clear ? { clear: true } : {
-          rootId: edition.rootId,
-          relativeDir: edition.relativeDir,
-          ...(edition.editionLabel ? { editionLabel: edition.editionLabel } : {}),
-        }),
-      })
-      actionNotice.value = clear
-        ? '已取消该专辑的首选版本锁定，恢复按发烧音质规格自动优选。'
-        : `已将「${edition.editionLabel || edition.primaryFormat}」锁定为首选版本（每日 35 首与 7 大纯本地频道将最优先推送此版本）。`
+      if (groupKey === '__AUTO_LOCK_ALL__') {
+        const res = await options.api.setPrimaryEdition({ groupKey: '__AUTO_LOCK_ALL__' })
+        actionNotice.value = res.pinnedRelativeDir || '已自动按最高音质锁定全部首选版本。'
+      } else if (edition) {
+        await options.api.setPrimaryEdition({
+          groupKey,
+          ...(clear ? { clear: true } : {
+            rootId: edition.rootId,
+            relativeDir: edition.relativeDir,
+            ...(edition.editionLabel ? { editionLabel: edition.editionLabel } : {}),
+          }),
+        })
+        actionNotice.value = clear
+          ? '已取消该专辑的首选版本锁定，恢复按发烧音质规格自动优选。'
+          : `已将「${edition.editionLabel || edition.primaryFormat}」锁定为首选版本（每日 35 首与 7 大纯本地频道将最优先推送此版本）。`
+      }
       await loadMultiEditions(0, multiEditionQuery.value)
       await loadHealth(true)
       options.onMutated?.()

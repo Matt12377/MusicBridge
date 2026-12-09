@@ -369,7 +369,7 @@ export interface LibraryGovernanceArtworkBatchJobStatus {
 
 export interface LibraryGovernanceLyricsCandidate {
   id: string;
-  source: 'lrclib' | 'netease';
+  source: 'lrclib' | 'netease' | 'qq' | 'kugou' | 'kuwo';
   sourceLabel: string;
   title: string;
   artist: string;

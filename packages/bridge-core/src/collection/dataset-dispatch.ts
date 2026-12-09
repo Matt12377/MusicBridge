@@ -21,8 +21,33 @@ import { parseSpreadsheetWorkbook } from './spreadsheet-parser.js';
 import { isDatasetCommand } from './dataset-owner-protocol.js';
 import type { DatasetServices } from './dataset-services.js';
 import { isLocalAlbumOwnerReadRequest, type LocalAlbumOwnerPublicReadRequest, type LocalAlbumOwnerReadResult } from './local-album-browser/owner-protocol.js';
+import { projectLocalAlbumArtworkReply } from './local-album-browser/artwork-reply.js';
 
 export type DatasetDispatchTarget = Partial<DatasetServices>;
+
+function createTrackDirResolver(runtime: DatasetDispatchTarget): ((trackId: string) => string | undefined) | undefined {
+  const catalog = runtime.collection?.localCatalog;
+  if (!catalog) return undefined;
+  const memo = new Map<string, string | undefined>();
+  return (trackId: string): string | undefined => {
+    if (memo.has(trackId)) return memo.get(trackId);
+    try {
+      const detail = catalog.trackDetail(trackId);
+      const loc = detail?.asset?.id ? catalog.privateAssetLocator(detail.asset.id) : undefined;
+      const rel = loc?.relative;
+      if (typeof rel === 'string') {
+        const slash = rel.lastIndexOf('/');
+        const dir = slash >= 0 ? rel.slice(0, slash) : '';
+        memo.set(trackId, dir);
+        return dir;
+      }
+    } catch {
+      // track missing or unavailable
+    }
+    memo.set(trackId, undefined);
+    return undefined;
+  };
+}
 
 /** 独立只读合同；旧 IpcRequest 的公开写入命令与校验保持原边界。 */
 export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, request: LocalAlbumOwnerPublicReadRequest): Promise<LocalAlbumOwnerReadResult> {
@@ -31,20 +56,33 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
   if (!reader) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地专辑读取服务尚未就绪。');
   runtime.assertOpen?.();
   const gov = runtime.governanceProjector;
+  const resolveTrackDir = gov?.hasAnyArtworkOverrides() ? createTrackDirResolver(runtime) : undefined;
   switch (request.command) {
     case 'localAlbum.query': {
       const res = await reader.queryAlbums(request.payload);
-      return gov ? gov.projectLocalAlbumPage(res) : res;
+      return gov ? gov.projectLocalAlbumPage(res, resolveTrackDir) : res;
     }
     case 'localAlbum.queryVersioned': {
       const res = await reader.queryVersionedAlbums(request.payload);
-      return gov ? gov.projectLocalAlbumVersionedPage(res) : res;
+      return gov ? gov.projectLocalAlbumVersionedPage(res, resolveTrackDir) : res;
     }
     case 'localAlbum.tracks': {
       const res = await reader.queryAlbumTracks(request.payload);
-      return gov ? gov.projectLocalAlbumTrackPage(res) : res;
+      return gov ? gov.projectLocalAlbumTrackPage(res, resolveTrackDir) : res;
     }
-    case 'localAlbum.artwork': return reader.getArtwork(request.payload);
+    case 'localAlbum.artwork': {
+      const res = await reader.getArtwork(request.payload);
+      if (gov && resolveTrackDir && request.payload.representativeTrackId && gov.hasAnyArtworkOverrides()) {
+        const dir = resolveTrackDir(request.payload.representativeTrackId);
+        if (dir !== undefined) {
+          const overrideImg = gov.readGovernanceArtworkImage(request.payload.rootId, dir);
+          if (overrideImg) {
+            return projectLocalAlbumArtworkReply(request.payload, { image: overrideImg, status: 'ready' });
+          }
+        }
+      }
+      return res;
+    }
   }
 }
 
@@ -255,19 +293,107 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
       return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistSummary(res) : res;
     }
     case 'localArtist.albums': {
-      const res = await artistsFor(runtime).queryArtistAlbums(request.payload as IpcCommandPayloads['localArtist.albums'], 'interactive');
-      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistAlbumsPage(res) : res;
+      const payload = request.payload as IpcCommandPayloads['localArtist.albums'];
+      const artistSvc = artistsFor(runtime);
+      const res = await artistSvc.queryArtistAlbums(payload, 'interactive');
+      const gov = runtime.governanceProjector;
+      if (!gov) return res;
+      const resolveDir = gov.hasAnyArtworkOverrides() ? createTrackDirResolver(runtime) : undefined;
+      const projected = gov.projectLocalArtistAlbumsPage(res, resolveDir);
+      // 自动合并同名/别名艺人（如 `陈奕迅` + `陳奕迅` + `Eason Chan`、`王菲` + `王靖雯`）的专辑列表
+      if (payload.offset === 0) {
+        try {
+          const selfArtist = await artistSvc.artist(payload.artistId, 'interactive');
+          const canonName = gov.canonicalizeArtistName(selfArtist.name);
+          const aliasTerms = gov.expandAliasSearchTerms(selfArtist.name).filter(t => t !== selfArtist.name);
+          if (aliasTerms.length > 0) {
+            const seenAlbumKeys = new Set(projected.items.map(a => `${a.rootId}\0${a.id}`));
+            const mergedItems = [...projected.items];
+            const checkedIds = new Set<string>([payload.artistId]);
+            for (const term of aliasTerms.slice(0, 5)) {
+              const found = await artistSvc.queryArtists({ query: term, offset: 0, limit: 8 }, 'interactive');
+              for (const cand of found.items) {
+                if (checkedIds.has(cand.id)) continue;
+                if (gov.canonicalizeArtistName(cand.name) !== canonName) continue;
+                checkedIds.add(cand.id);
+                const extra = await artistSvc.queryArtistAlbums({ ...payload, artistId: cand.id, offset: 0, limit: Math.min(200, payload.limit) }, 'interactive');
+                for (const alb of gov.projectLocalArtistAlbumsPage(extra, resolveDir).items) {
+                  const key = `${alb.rootId}\0${alb.id}`;
+                  if (!seenAlbumKeys.has(key)) {
+                    seenAlbumKeys.add(key);
+                    mergedItems.push(alb);
+                  }
+                }
+              }
+            }
+            if (mergedItems.length > projected.items.length) {
+              return {
+                ...projected,
+                total: Math.max(projected.total, mergedItems.length),
+                items: mergedItems.slice(0, payload.limit),
+                hasMore: projected.hasMore || mergedItems.length > payload.limit,
+              };
+            }
+          }
+        } catch {
+          // non-fatal alias merge fallback
+        }
+      }
+      return projected;
     }
     case 'localArtist.tracks': {
-      const res = await artistsFor(runtime).queryArtistTracks(request.payload as IpcCommandPayloads['localArtist.tracks'], 'interactive');
-      return runtime.governanceProjector ? runtime.governanceProjector.projectLocalArtistTracksPage(res) : res;
+      const payload = request.payload as IpcCommandPayloads['localArtist.tracks'];
+      const artistSvc = artistsFor(runtime);
+      const res = await artistSvc.queryArtistTracks(payload, 'interactive');
+      const gov = runtime.governanceProjector;
+      if (!gov) return res;
+      const projected = gov.projectLocalArtistTracksPage(res);
+      if (payload.offset === 0) {
+        try {
+          const selfArtist = await artistSvc.artist(payload.artistId, 'interactive');
+          const canonName = gov.canonicalizeArtistName(selfArtist.name);
+          const aliasTerms = gov.expandAliasSearchTerms(selfArtist.name).filter(t => t !== selfArtist.name);
+          if (aliasTerms.length > 0) {
+            const seenTrackIds = new Set(projected.items.map(t => t.track.id));
+            const mergedItems = [...projected.items];
+            const checkedIds = new Set<string>([payload.artistId]);
+            for (const term of aliasTerms.slice(0, 5)) {
+              const found = await artistSvc.queryArtists({ query: term, offset: 0, limit: 8 }, 'interactive');
+              for (const cand of found.items) {
+                if (checkedIds.has(cand.id)) continue;
+                if (gov.canonicalizeArtistName(cand.name) !== canonName) continue;
+                checkedIds.add(cand.id);
+                const extra = await artistSvc.queryArtistTracks({ ...payload, artistId: cand.id, offset: 0, limit: Math.min(200, payload.limit) }, 'interactive');
+                for (const tr of gov.projectLocalArtistTracksPage(extra).items) {
+                  if (!seenTrackIds.has(tr.track.id)) {
+                    seenTrackIds.add(tr.track.id);
+                    mergedItems.push(tr);
+                  }
+                }
+              }
+            }
+            if (mergedItems.length > projected.items.length) {
+              return {
+                ...projected,
+                total: Math.max(projected.total, mergedItems.length),
+                items: mergedItems.slice(0, payload.limit),
+                hasMore: projected.hasMore || mergedItems.length > payload.limit,
+              };
+            }
+          }
+        } catch {
+          // non-fatal alias merge fallback
+        }
+      }
+      return projected;
     }
     case 'localArtist.search': {
       const payload = request.payload as IpcCommandPayloads['localArtist.search'];
       const gov = runtime.governanceProjector;
+      const resolveDir = gov?.hasAnyArtworkOverrides() ? createTrackDirResolver(runtime) : undefined;
       const primary = await artistsFor(runtime).search(payload, 'interactive');
       if (!gov) return primary;
-      const projected = gov.projectLocalArtistSearchResult(primary);
+      const projected = gov.projectLocalArtistSearchResult(primary, resolveDir);
       // 若搜规范艺人名（如王菲/邓紫棋）或繁体别名未命中全部结果，尝试别名展开补充命中
       if (projected.artists.items.length === 0 && projected.albums.items.length === 0 && projected.tracks.items.length === 0 && payload.query.trim()) {
         const altTerms = gov.expandAliasSearchTerms(payload.query).filter(term => term.toLowerCase() !== payload.query.trim().toLowerCase());
@@ -275,7 +401,7 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
           try {
             const altRes = await artistsFor(runtime).search({ ...payload, query: alt }, 'interactive');
             if (altRes.artists.items.length > 0 || altRes.albums.items.length > 0 || altRes.tracks.items.length > 0) {
-              const altProjected = gov.projectLocalArtistSearchResult(altRes);
+              const altProjected = gov.projectLocalArtistSearchResult(altRes, resolveDir);
               return { ...altProjected, query: payload.query };
             }
           } catch {

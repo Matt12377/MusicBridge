@@ -190,8 +190,26 @@ export async function extractEmbeddedCoverFromAudio(filePath: string): Promise<{
 
 const IMAGE_EXT_RE = /\.(?:jpe?g|png)$/iu;
 const PRIORITY_SUBDIR_RE = /^(?:scans?|booklets?|covers?|artworks?|images?|pics?|photos?|\[原始文件\]|封面|图片|扫图|内页)$/iu;
-const COVER_NAME_PRIORITY_RE = /(?:cover|front|folder|album|封面|正面)/iu;
+const COVER_NAME_PRIORITY_RE = /(?:cover|front|folder|albumart|封面|正面)/iu;
+const NON_FRONT_COVER_RE = /(?:^|[\s._\-\/])(?:back|rear|inlay|tray|obi|spine|matrix|disc\s*\d*|cd\s*\d*|cd\s*face|inside|inner|lyric|lyrics|booklet|封底|背面|盘面|碟面|光盘|内页|歌词|侧标|側標|小册子)(?:$|[\s._\-\/\d])/iu;
+const BOOKLET_NON_FIRST_PAGE_RE = /(?:booklet|scans?|内页|扫图)\/.*(?:0?[2-9]|[1-9]\d)\.(?:jpe?g|png)$/iu;
 const EMBED_AUDIO_EXT_RE = /\.(?:flac|mp3|wav)$/iu;
+
+/**
+ * 严格判定某张本地候选图是否允许「自动批量应用」为专辑正面封面：
+ * - 允许：音轨内嵌封面，或明确命名且非封底/内页/盘面的正面封面图（cover / front / folder / 封面 / albumart）；
+ * - 拒绝自动应用：back / rear / inlay / tray / disc / cd / booklet 第 2 页起 / 封底 / 盘面 / 随机无名扫图（仍保留在手动弹窗中供用户自选）。
+ */
+export function isSafeAutoFrontCoverCandidate(candidate: Pick<LibraryGovernanceCoverCandidate, 'source' | 'sourceLabel' | 'localFilePath'>): boolean {
+  if (candidate.source === 'embedded') return true;
+  const rel = candidate.sourceLabel.replace(/^本机目录图\s*·\s*/u, '').trim();
+  if (!rel) return false;
+  const base = path.basename(rel, path.extname(rel));
+  if (NON_FRONT_COVER_RE.test(base) || NON_FRONT_COVER_RE.test(rel) || BOOKLET_NON_FIRST_PAGE_RE.test(rel)) {
+    return false;
+  }
+  return COVER_NAME_PRIORITY_RE.test(base);
+}
 
 /**
  * 扫描专辑目录及子文件夹（如 Scans/、Booklet/、Cover/、[原始文件]/）中的本地图片，
@@ -227,7 +245,8 @@ export async function scanLocalCoverCandidates(input: {
       const full = path.join(dirPath, ent.name);
       if (ent.isFile()) {
         if (IMAGE_EXT_RE.test(ent.name)) {
-          const prio = (depth === 0 ? 10 : 0) + (COVER_NAME_PRIORITY_RE.test(ent.name) ? 5 : 0);
+          const isBackOrInner = NON_FRONT_COVER_RE.test(ent.name) || (relPrefix ? NON_FRONT_COVER_RE.test(`${relPrefix}/${ent.name}`) : false);
+          const prio = (depth === 0 ? 10 : 0) + (COVER_NAME_PRIORITY_RE.test(ent.name) && !isBackOrInner ? 8 : 0) - (isBackOrInner ? 12 : 0);
           foundImages.push({
             fullPath: full,
             relLabel: relPrefix ? `${relPrefix}/${ent.name}` : ent.name,
