@@ -541,7 +541,7 @@ function observationMatchesRequest(
   );
 }
 
-export const MOUSA_ROON_EXTENSION_VERSION = '6.1.1';
+export const MOUSA_ROON_EXTENSION_VERSION = '7.0.0';
 
 export class RoonAudioInputAdapter implements RoonPort {
   private connectionEpoch = 0;
