@@ -1,14 +1,8 @@
 import { computed, ref } from 'vue'
 import type { SmartPlaylistDraftResult, SmartPlaylistDraftTrack } from '@music-bridge/contracts'
+import { looksLikeSmartPlaylistQuery } from '../components/sidebar/sidebar-search-model.js'
 
-const SMART_QUERY_HINT_RE =
-  /金曲|代表作|经典|經典|精选|精選|热歌|熱歌|热门|熱門|歌单|歌單|试音|試音|发烧|發燒|合集|必听|必聽|深夜|微醺|慵懒|慵懶|雨夜|放松|放鬆|解压|解壓|睡眠|运动|運動|跑步|开车|開車|咖啡|学习|學習|年代|\b(?:dsd|hi-?res|24bit|flac|live|unplugged|top\s*\d+|best\s*of|hits|playlist)\b|(?:19\d{2}|20\d{2}|\d{2})年|国语|國語|粤语|粵語|港乐|港樂|日语|日語|韩语|韓語|欧美|歐美|纯音乐|純音樂|古典|爵士|摇滚|搖滾|民谣|民謠|蓝调|藍調|电子|電子|新世纪|交响|钢琴|小提琴|原声|配乐|嘻哈|说唱/iu
-
-export function looksLikeSmartPlaylistQuery(query: string): boolean {
-  const q = query.trim()
-  if (q.length < 2 || q.length > 240) return false
-  return SMART_QUERY_HINT_RE.test(q)
-}
+export { looksLikeSmartPlaylistQuery }
 
 export function useSmartPlaylist() {
   const draft = ref<SmartPlaylistDraftResult | null>(null)

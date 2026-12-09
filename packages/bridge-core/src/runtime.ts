@@ -47,6 +47,7 @@ import {
 import { BackgroundEngineManager } from './background-engines/manager.js';
 import {
   buildSmartPlaylistDraft,
+  normalizeSmartMatchKey,
   parseSmartPlaylistIntent,
 } from './smart-playlist/engine.js';
 import { normalizeCanonicalText, stripVersionParentheticals } from './recommendations/recording-identity.js';
@@ -2250,9 +2251,23 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       const { candidates, knownArtists } = libraryGovernance.getSmartPlaylistCandidates(heartedIds);
       const intent = parseSmartPlaylistIntent(request.query, knownArtists, request.limit ?? 30);
 
-      // Enrich candidates with DSP physics from acousticIndex when available
-      if (acousticIndex) {
+      // Only query DSP physics from acousticIndex when the query has DSP hints,
+      // and ONLY for candidates passing fast structured pre-filters (never scan all 88,000+ rows synchronously!).
+      const hasDspHints = Boolean(intent.dspHints && Object.keys(intent.dspHints).length > 0);
+      if (acousticIndex && hasDspHints) {
+        const artistNeedle = intent.canonicalArtist ? normalizeSmartMatchKey(intent.canonicalArtist) : undefined;
+        let lookedUp = 0;
         for (const c of candidates) {
+          if (lookedUp >= 3000) break;
+          if (artistNeedle) {
+            const ca = normalizeSmartMatchKey(c.canonicalArtist || c.artist);
+            const ra = normalizeSmartMatchKey(c.artist);
+            if (ca !== artistNeedle && !ca.includes(artistNeedle) && !ra.includes(artistNeedle)) continue;
+          }
+          if (intent.primaryGenre && c.primaryGenre !== intent.primaryGenre) continue;
+          if (intent.language && c.language !== intent.language) continue;
+          if (intent.yearFrom !== undefined && c.year && (c.year < intent.yearFrom || (intent.yearTo !== undefined && c.year > intent.yearTo))) continue;
+          lookedUp += 1;
           const prof = acousticIndex.lookupTrackProfile?.({
             recordingId: c.recordingId,
             title: c.title,
@@ -2278,17 +2293,27 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           const searchQ = intent.canonicalArtist
             ? intent.canonicalArtist
             : `${intent.yearFrom ? `${intent.yearFrom} ` : ''}${intent.language === 'zh-yue' ? '粤语 ' : intent.language === 'zh-cmn' ? '国语 ' : ''}经典金曲`;
+          const expectedArtist = intent.canonicalArtist ? normalizeSmartMatchKey(intent.canonicalArtist) : undefined;
           try {
             const page = await Promise.race([
-              netease.searchTracks(searchQ, { limit: 40, offset: 0 }),
+              netease.searchTracks(searchQ, { limit: 50, offset: 0 }),
               new Promise<null>(resolve => setTimeout(() => resolve(null), 2500)),
             ]);
             if (page?.items?.length) {
-              page.items.forEach((tr, idx) => {
-                const rankScore = Math.max(0.35, 1.0 - idx * 0.016);
-                const key = normalizeCanonicalText(stripVersionParentheticals(tr.title));
+              let matchedRank = 0;
+              for (const tr of page.items) {
+                if (expectedArtist) {
+                  const artistMatch = (tr.artists ?? []).some(a => {
+                    const ak = normalizeSmartMatchKey(a);
+                    return ak === expectedArtist || ak.includes(expectedArtist);
+                  });
+                  if (!artistMatch) continue;
+                }
+                const rankScore = Math.max(0.35, 1.0 - matchedRank * 0.016);
+                matchedRank += 1;
+                const key = normalizeSmartMatchKey(stripVersionParentheticals(tr.title));
                 if (key && !map.has(key)) map.set(key, rankScore);
-              });
+              }
             }
           } catch {
             // offline or NetEase transient error -> seamless local fallback

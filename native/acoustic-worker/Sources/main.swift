@@ -659,6 +659,8 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
     var existingTrackCount = 0
     var existingCueCount = 0
     var existingSourceIds = Set<String>()
+    var existingLocalTrackIds = Set<String>()
+    var existingAssetIds = Set<String>()
 
     if let pData = try? Data(contentsOf: pointerPath),
        let pJson = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
@@ -671,12 +673,18 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
             var db: OpaquePointer?
             if sqlite3_open_v2(dbFile.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, "SELECT source_entity_id, is_cue_segment FROM acoustic_tracks", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_prepare_v2(db, "SELECT source_entity_id, local_track_id, asset_id, is_cue_segment FROM acoustic_tracks", -1, &stmt, nil) == SQLITE_OK {
                     while sqlite3_step(stmt) == SQLITE_ROW {
                         if let cStr = sqlite3_column_text(stmt, 0) {
                             existingSourceIds.insert(String(cString: cStr))
                         }
-                        if sqlite3_column_int(stmt, 1) == 1 { existingCueCount += 1 }
+                        if let lStr = sqlite3_column_text(stmt, 1) {
+                            existingLocalTrackIds.insert(String(cString: lStr))
+                        }
+                        if let aStr = sqlite3_column_text(stmt, 2), sqlite3_column_int(stmt, 3) == 0 {
+                            existingAssetIds.insert(String(cString: aStr))
+                        }
+                        if sqlite3_column_int(stmt, 3) == 1 { existingCueCount += 1 }
                         existingTrackCount += 1
                     }
                 }
@@ -716,7 +724,12 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
 
     var roots: [String: String] = [:]
     var rStmt: OpaquePointer?
-    if sqlite3_prepare_v2(colDb, "SELECT id, path FROM local_library_roots", -1, &rStmt, nil) == SQLITE_OK {
+    let rootSql = """
+    SELECT r.id, json_extract(s.data, '$.path')
+    FROM local_catalog_roots r
+    JOIN source_roots s ON s.id = r.source_root_id
+    """
+    if sqlite3_prepare_v2(colDb, rootSql, -1, &rStmt, nil) == SQLITE_OK {
         while sqlite3_step(rStmt) == SQLITE_ROW {
             if let idC = sqlite3_column_text(rStmt, 0), let pC = sqlite3_column_text(rStmt, 1) {
                 roots[String(cString: idC)] = String(cString: pC)
@@ -726,10 +739,23 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
     sqlite3_finalize(rStmt)
 
     let qSql = """
-    SELECT t.id, t.asset_id, a.root_id, a.relative_path, t.title, t.artist, t.album, t.year, a.duration_ms, a.format
-    FROM local_library_tracks t
-    JOIN local_library_assets a ON a.id = t.asset_id
-    WHERE a.status = 'ready'
+    SELECT
+      t.id,
+      t.asset_id,
+      a.root_id,
+      a.relative,
+      COALESCE(json_extract(ov.data, '$.fields.title'), json_extract(ob.data, '$.fields.title')),
+      COALESCE(json_extract(ov.data, '$.fields.artist'), json_extract(ob.data, '$.fields.artist')),
+      COALESCE(json_extract(ov.data, '$.fields.album'), json_extract(ob.data, '$.fields.album')),
+      COALESCE(json_extract(ov.data, '$.fields.year'), json_extract(ob.data, '$.fields.year')),
+      json_extract(ob.data, '$.fields.durationMs'),
+      json_extract(t.data, '$.segment')
+    FROM local_catalog_tracks t
+    JOIN local_catalog_assets a ON a.id = t.asset_id
+    LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+    LEFT JOIN (
+      SELECT track_id, data, MAX(rowid) FROM local_catalog_observations GROUP BY track_id
+    ) ob ON ob.track_id = t.id
     """
     var tStmt: OpaquePointer?
     if sqlite3_prepare_v2(colDb, qSql, -1, &tStmt, nil) == SQLITE_OK {
@@ -738,8 +764,12 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
             let aid = sqlite3_column_text(tStmt, 1).map { String(cString: $0) } ?? ""
             let rid = sqlite3_column_text(tStmt, 2).map { String(cString: $0) } ?? ""
             let rel = sqlite3_column_text(tStmt, 3).map { String(cString: $0) } ?? ""
+            let isSegment = sqlite3_column_type(tStmt, 9) != SQLITE_NULL
             let srcId = "local:\(tid)"
-            if existingSourceIds.contains(srcId) || existingSourceIds.contains(tid) { continue }
+            if existingSourceIds.contains(srcId) || existingSourceIds.contains(tid) || existingLocalTrackIds.contains(tid) { continue }
+            if !isSegment && existingAssetIds.contains(aid) { continue }
+            let ext = URL(fileURLWithPath: rel).pathExtension.lowercased()
+            if ext == "iso" || ext == "cue" || ext == "rar" || ext == "zip" { continue }
             guard let rootPath = roots[rid] else { continue }
             let full = URL(fileURLWithPath: rootPath).appendingPathComponent(rel).path
             guard FileManager.default.fileExists(atPath: full) else { continue }
@@ -748,7 +778,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
             let album = sqlite3_column_text(tStmt, 6).map { String(cString: $0) } ?? "未知专辑"
             let year = sqlite3_column_type(tStmt, 7) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 7)) : nil
             let durMs = sqlite3_column_type(tStmt, 8) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 8)) : nil
-            let fmt = sqlite3_column_text(tStmt, 9).map { String(cString: $0) } ?? ""
+            let fmt = ext.uppercased()
             pending.append(PendingTrack(trackId: tid, assetId: aid, relativePath: rel, fullPath: full, title: title, artist: artist, album: album, year: year, durationMs: durMs, audioFormat: fmt))
             if limit > 0 && pending.count >= limit { break }
         }
@@ -868,7 +898,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
         if sqlite3_prepare_v2(outDb, insertSql, -1, &insStmt, nil) == SQLITE_OK {
             let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
             sqlite3_bind_int(insStmt, 1, Int32(nextRow))
-            sqlite3_bind_text(insStmt, 2, "local:\(tr.trackId)", -1, transient)
+            sqlite3_bind_text(insStmt, 2, tr.trackId, -1, transient)
             sqlite3_bind_text(insStmt, 3, "rec:local:\(tr.trackId)", -1, transient)
             sqlite3_bind_text(insStmt, 4, "wk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
             sqlite3_bind_text(insStmt, 5, "fwk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
@@ -1001,7 +1031,7 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
     printJson([
         "ok": allOk,
-        "version": "7.1.0",
+        "version": "7.1.1",
         "backend": "coreml-ane",
         "checks": checks,
     ])

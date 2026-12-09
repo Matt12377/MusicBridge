@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import SafeArtwork from '../SafeArtwork.vue'
 import RoonArtwork from '../RoonArtwork.vue'
-import { sidebarSearchKeyAction, type SidebarSearchSuggestion } from './sidebar-search-model.js'
+import { looksLikeSmartPlaylistQuery, sidebarSearchKeyAction, type SidebarSearchSuggestion } from './sidebar-search-model.js'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -29,6 +29,7 @@ const composing = ref(false)
 const highlighted = ref(-1)
 const listId = 'sidebar-search-suggestions'
 const visible = computed(() => props.expanded && open.value && !composing.value && !!props.modelValue.trim())
+const isSmartQuery = computed(() => looksLikeSmartPlaylistQuery(props.modelValue))
 const activeId = computed(() => visible.value && highlighted.value >= 0 ? `${listId}-${highlighted.value}` : undefined)
 const kindLabel = { artist: '艺术家', album: '专辑', track: '歌曲', keyword: '搜索建议' } as const
 const sourceLabel = { local: '本地', netease: '网易云', roon: 'Roon' } as const
@@ -125,8 +126,17 @@ onUnmounted(() => { stopTimer(); window.removeEventListener('keydown', onGlobalK
       <kbd v-else aria-hidden="true">⌘L</kbd>
     </label>
     <div v-if="visible" class="sidebar-search-popover" @mousedown.prevent>
-      <div class="search-popover-heading"><span>快速搜索</span><span v-if="pending" role="status">正在读取…</span></div>
+      <div class="search-popover-heading"><span>{{ isSmartQuery ? '智能搜歌单 · 快速搜索' : '快速搜索' }}</span><span v-if="pending" role="status">正在读取…</span></div>
       <div :id="listId" role="listbox" aria-label="搜索建议" class="search-suggestion-list">
+        <button v-if="isSmartQuery" type="button" tabindex="-1" class="search-smart-cta" @click="submit">
+          <span class="search-smart-icon" aria-hidden="true">✦</span>
+          <span class="search-suggestion-copy">
+            <strong>生成本地智能歌单：“{{ modelValue.trim() }}”</strong>
+            <small>自动匹配本地无损曲库并按 DSD / Hi-Res 去重 · 按回车直达</small>
+          </span>
+          <span class="search-smart-enter" aria-hidden="true">↵</span>
+        </button>
+        <div v-if="isSmartQuery && suggestions.length" class="search-popover-subhead">按字面关键词匹配的建议</div>
         <button v-for="(item, index) in suggestions" :id="`${listId}-${index}`" :key="item.key" type="button" tabindex="-1" role="option" :aria-selected="highlighted === index" class="search-suggestion" :class="{ active: highlighted === index }" @pointermove="highlighted = index" @click="select(item)">
           <RoonArtwork v-if="item.source === 'roon'" class="search-suggestion-art" :class="{ circular: item.kind === 'artist' }" :reference="item.artworkReference" :alt="item.title" :width="80" :height="80" />
           <SafeArtwork v-else class="search-suggestion-art" :class="{ circular: item.kind === 'artist' }" :src="item.artworkUrl" :alt="item.title" :fallback="item.kind === 'artist' ? '♩' : '♪'" />
@@ -156,6 +166,11 @@ onUnmounted(() => { stopTimer(); window.removeEventListener('keydown', onGlobalK
 .search-suggestion-copy strong { font-size: 12px; font-weight: 600; }
 .search-suggestion-copy small, .search-suggestion-source { font-size: 10px; color: var(--mb-text-secondary); }
 .search-suggestion-empty { margin: 10px; color: var(--mb-text-secondary); font-size: 12px; }
+.search-smart-cta { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 58px; margin-bottom: 6px; padding: 9px 10px; text-align: left; border: 1px solid color-mix(in srgb, var(--mb-accent) 42%, transparent); border-radius: 11px; background: color-mix(in srgb, var(--mb-accent) 12%, transparent); color: inherit; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease; }
+.search-smart-cta:hover { background: color-mix(in srgb, var(--mb-accent) 18%, transparent); border-color: color-mix(in srgb, var(--mb-accent) 62%, transparent); }
+.search-smart-icon { width: 34px; height: 34px; flex: 0 0 34px; display: inline-flex; align-items: center; justify-content: center; border-radius: 9px; background: color-mix(in srgb, var(--mb-accent) 22%, transparent); color: var(--mb-accent); font-size: 16px; }
+.search-smart-enter { font-size: 12px; color: var(--mb-accent); font-weight: 600; flex: 0 0 auto; }
+.search-popover-subhead { padding: 4px 9px 4px; font-size: 10px; color: var(--mb-text-secondary); opacity: .82; }
 .search-view-all { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding: 13px 9px 10px; border: 0; border-top: 1px solid var(--mb-glass-border); border-radius: 0 0 8px 8px; background: transparent; color: inherit; text-align: left; font-size: 12px; cursor: pointer; }
 .search-view-all span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 input::-webkit-search-cancel-button { display: none; }

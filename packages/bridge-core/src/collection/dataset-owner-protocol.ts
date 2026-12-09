@@ -805,10 +805,13 @@ export function isDatasetWorkbenchRequest(value:unknown):value is DatasetWorkben
     return family==='lyrics'&&(DATASET_WORKBENCH_COMMANDS.lyrics as readonly unknown[]).includes(command)&&dto.isLocalLyricsCommandPayload(command as dto.LocalLyricsCommand,value.payload)&&datasetWorkbenchJson(value).byteLength<=DATASET_WORKBENCH_BOUNDS.requestBytes
   }catch{return false}
 }
-/** 只有完整闭集remove正文取得关闭链预算；普通命令、context与未组装帧仍是原2秒。 */
+/** 只有完整闭集remove正文取得关闭链预算，watch.set取得10秒SMB启动预算；其余普通命令、context与未组装帧仍是原2秒。 */
 export function datasetWorkbenchRequestMs(request:unknown):number {
-  return isDatasetWorkbenchRequest(request)&&request.family==='management'&&request.command==='library.remove'
-    ?DATASET_WORKBENCH_BOUNDS.libraryRemoveMs:DATASET_WORKBENCH_BOUNDS.requestMs
+  if(isDatasetWorkbenchRequest(request)&&request.family==='management'){
+    if(request.command==='library.remove')return DATASET_WORKBENCH_BOUNDS.libraryRemoveMs
+    if(request.command==='library.watch.set')return DATASET_WORKBENCH_BOUNDS.drainMs
+  }
+  return DATASET_WORKBENCH_BOUNDS.requestMs
 }
 /** 私有身份读取与drain只在合法空正文取得各自有界预算；普通命令仍沿原期限。 */
 export function datasetWorkbenchOperationMs(kind:DatasetWorkbenchMeta['kind'],body:unknown):number {

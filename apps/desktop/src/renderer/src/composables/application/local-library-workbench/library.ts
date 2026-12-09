@@ -380,6 +380,19 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
     return applied
   }
   async function watchLibrary(libraryId: string, enabled: boolean): Promise<boolean> { if (locked.value || disposed) return false; return mutate('library.watch.set', { commandId: id(), libraryId, enabled }) }
+  /** 仅针对非破坏性的文件监听切换（library.watch.set）在核对原状态后允许解除会话锁并重读真实库状态。 */
+  async function acknowledgeWatchUnknown(): Promise<void> {
+    if (writing.value || disposed) return
+    const pendingWatch = unresolved.value.filter(v => v.kind === 'library.watch.set')
+    if (!pendingWatch.length || pendingWatch.length !== unresolved.value.length) return
+    operations.value = operations.value.map(v =>
+      v.kind === 'library.watch.set' && (v.state === 'unknown' || v.state === 'running')
+        ? { ...v, state: 'failed', message: v.message || '文件监听切换超时或未完成，已恢复以当前真实状态为准。' }
+        : v,
+    )
+    error.value = ''
+    await read()
+  }
   async function readOriginal(commandId: string): Promise<void> {
     if (writing.value || !originals.value.some(v => v.payload.commandId === commandId) || disposed) return
     writing.value = true
@@ -546,7 +559,7 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
   function dispose(): void { disposed = true; generation++ }
   return { state, capture, selectedLibraryIds, importChoice, role, operations, originals, job, originalJob, jobOffset,
     settings, settingsDraft, originalNameSave, scanConcurrency, nameDirty, busy, readFailed, writing, addingLibrary, addFeedback, removeFeedback, confirmedRemovedLibraryIds, error, notice, pending, locked, selectionLocked, unresolved,
-    snapshotProgress, read, selectLibrary, selectLibraries, selectLibraryAt, captureLibraries, prepareImport, addMusicLibrary, beginNativeImport, confirmImport, rename, remove, snapshot, watchLibrary, readOriginal,
+    snapshotProgress, read, selectLibrary, selectLibraries, selectLibraryAt, captureLibraries, prepareImport, addMusicLibrary, beginNativeImport, confirmImport, rename, remove, snapshot, watchLibrary, acknowledgeWatchUnknown, readOriginal,
     readNameSettings, editName, saveNameSettings, configureCloudKey, save, discard, startAi, startCue, startAllCue, jobAction, retryAllFailed, newBatch, dispose }
 }
 export type LocalWorkbenchLibrary = ReturnType<typeof useLocalWorkbenchLibrary>

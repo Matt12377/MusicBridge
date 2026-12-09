@@ -18,9 +18,14 @@ import { BackgroundEngineManager, ensureLanModelPackZip } from '../src/backgroun
 import { FileAudioIndexPort } from '../src/recommendations/audio-index.js';
 import {
   buildSmartPlaylistDraft,
+  foldTraditionalChinese,
   parseSmartPlaylistIntent,
   type SmartCatalogTrackCandidate,
 } from '../src/smart-playlist/engine.js';
+import {
+  DATASET_WORKBENCH_BOUNDS,
+  datasetWorkbenchRequestMs,
+} from '../src/collection/dataset-owner-protocol.js';
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array([val]);
@@ -476,4 +481,62 @@ test('FileAudioIndexPort supports off-thread queryByTextEmbedding and hot reload
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('Mousa 7.1.1: SmartPlaylist folds Traditional/Simplified CJK, infers folder year, and watch.set receives 10s SMB budget', () => {
+  assert.equal(foldTraditionalChinese('劉德華 謝謝你的愛'), '刘德华 谢谢你的爱');
+
+  const candidates: SmartCatalogTrackCandidate[] = [
+    {
+      trackId: 't-trad-dsd',
+      recordingId: 'rec-1',
+      workKey: '劉德華|謝謝你的愛',
+      title: '謝謝你的愛',
+      artist: '劉德華',
+      canonicalArtist: '劉德華',
+      album: '劉德華經典精選 SACD',
+      audioFormat: 'DSF',
+      sampleRate: 2822400,
+      language: 'zh-cmn',
+      primaryGenre: 'pop',
+      relativePath: '刘德华/1998.经典精选/01 謝謝你的愛.dsf',
+    },
+    {
+      trackId: 't-simp-flac',
+      recordingId: 'rec-2',
+      workKey: '刘德华|谢谢你的爱',
+      title: '谢谢你的爱',
+      artist: '刘德华',
+      canonicalArtist: '刘德华',
+      album: '1998 华语金曲合集',
+      audioFormat: 'FLAC',
+      sampleRate: 44100,
+      bitDepth: 16,
+      language: 'zh-cmn',
+      primaryGenre: 'pop',
+      relativePath: '刘德华/1998.合集/01 谢谢你的爱.flac',
+    },
+  ];
+
+  // Simplified query matches Traditional tags AND deduplicates both versions keeping DSF!
+  const draft = buildSmartPlaylistDraft('刘德华的金曲', { candidates });
+  assert.equal(draft.tracks.length, 1);
+  assert.equal(draft.tracks[0]?.trackId, 't-trad-dsd');
+
+  // Folder year fallback works when numeric year tag is absent ("98年国语金曲")
+  const draft98 = buildSmartPlaylistDraft('98年国语金曲', { candidates });
+  assert.equal(draft98.tracks.length, 1);
+  assert.equal(draft98.tracks[0]?.trackId, 't-trad-dsd');
+
+  // library.watch.set gets 10s SMB startup budget while ordinary commands stay at 2s
+  const watchReq = {
+    family: 'management',
+    command: 'library.watch.set',
+    payload: {
+      commandId: '11111111-1111-4111-8111-111111111111',
+      libraryId: '22222222-2222-4222-8222-222222222222',
+      enabled: true,
+    },
+  };
+  assert.equal(datasetWorkbenchRequestMs(watchReq), DATASET_WORKBENCH_BOUNDS.drainMs);
 });

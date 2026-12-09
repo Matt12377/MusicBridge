@@ -62,6 +62,28 @@ const RelocationDialog=!props.relocationSession&&relocation.capable?defineAsyncC
 const phases:Record<ScanJobRecord['phase'],string>={pending:'等待扫描',running:'扫描中',paused:'已暂停',completed:'已完成',failed:'未完成',cancelled:'已取消'}
 const addFeedback=computed(()=>props.workspace?.addFeedback?.value??null)
 const removeFeedback=computed(()=>props.workspace?.removeFeedback?.value??null)
+const unresolvedOps=computed(()=>props.workspace?.unresolved.value??[])
+const canUnlockWatchOnly=computed(()=>unresolvedOps.value.length>0&&unresolvedOps.value.every(op=>op.kind==='library.watch.set'))
+function onSelectLibraryCheckbox(libraryId:string,event:MouseEvent){
+ if(!props.workspace)return
+ const input=event.target as HTMLInputElement
+ props.workspace.selectLibraryAt(libraryId,event.shiftKey)
+ // 不调用 preventDefault，避免 Chromium 在微任务之后把视觉勾选状态回滚成空框；直接同步真实选中态。
+ input.checked=props.workspace.selectedLibraryIds.value.includes(libraryId)
+}
+async function onToggleWatch(libraryId:string,event:Event){
+ if(!props.workspace)return
+ const input=event.target as HTMLInputElement
+ await props.workspace.watchLibrary(libraryId,input.checked)
+ const realWatching=props.workspace.state.value?.libraries.find(l=>l.libraryId===libraryId)?.watching??false
+ input.checked=realWatching
+}
+async function inspectUnresolvedOps(){
+ if(!props.workspace)return
+ for(const op of [...props.workspace.unresolved.value]){
+  await props.workspace.readOriginal(op.commandId)
+ }
+}
 const availability={ONLINE:'可读取',SOURCE_ROOT_OFFLINE:'目录离线',REVOKED:'许可已撤销'}
 const libraryScanStates:Record<LocalLibraryManagedRoot['scanState'],string>={idle:'就绪',queued:'等待扫描',running:'扫描中',paused:'扫描已暂停',complete:'扫描完成',failed:'扫描未完成',cancelled:'扫描已取消',offline:'目录离线'}
 const operationStates:Record<LocalLibraryManagementOperation['state'],string>={running:'处理中',succeeded:'已完成',partial:'部分完成',failed:'未完成',unknown:'结果待确认',cancelled:'已取消'}
@@ -184,13 +206,17 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
       <p v-if="readError" role="alert">{{readError}}</p>
       <p v-if="actionError" role="alert">{{actionError}}</p>
       <p v-if="props.workspace?.error.value" role="alert">{{props.workspace.error.value}}</p>
+      <div v-if="props.workspace && unresolvedOps.length" class="button-row">
+        <button type="button" :disabled="props.workspace.writing.value" @click="void inspectUnresolvedOps()">查询原操作状态</button>
+        <button v-if="canUnlockWatchOnly" type="button" class="primary-button" :disabled="props.workspace.writing.value" @click="void props.workspace.acknowledgeWatchUnknown()">刷新并解除页面锁定</button>
+      </div>
       <p v-if="props.workspace?.snapshotProgress.value" role="status">{{ props.workspace.snapshotProgress.value }}</p>
       <p v-if="props.workspace?.notice.value" role="status">{{props.workspace.notice.value}}</p>
     </div>
 
     <section aria-label="完整音乐库管理" class="library-overview">
       <div v-if="props.workspace&&libraryCards.length" class="library-selection">
-        <span>已选 {{props.workspace.selectedLibraryIds.value.length}} 个音乐库</span>
+        <span>已选 {{props.workspace.selectedLibraryIds.value.length}} 个音乐库<small class="selection-hint"> · 所有已导入音乐库默认全部启用，勾选仅用于批量整理或移除</small></span>
         <div class="button-row"><button type="button" class="quiet-button" :disabled="props.workspace.selectionLocked.value" @click="props.workspace.selectLibraries(props.workspace.state.value?.libraries.map(value=>value.libraryId)??[])">全选当前音乐库</button><button type="button" class="quiet-button" :disabled="props.workspace.selectionLocked.value||!props.workspace.selectedLibraryIds.value.length" @click="props.workspace.selectLibraries([])">取消所有库选择</button></div>
       </div>
 
@@ -201,7 +227,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
         <li v-for="card in libraryCards" :key="card.id" class="library-card" :class="{'is-selected':props.workspace?.selectedLibraryIds.value.includes(card.id)}">
           <div class="library-card-main">
             <div class="library-identity">
-              <label v-if="props.workspace&&card.managed" class="library-check"><input type="checkbox" :aria-label="`选择音乐库 ${card.label}`" :checked="props.workspace.selectedLibraryIds.value.includes(card.id)" :disabled="props.workspace.selectionLocked.value" @click.prevent="props.workspace.selectLibraryAt(card.id,$event.shiftKey)"><span class="visually-hidden">选择 {{card.label}}</span></label>
+              <label v-if="props.workspace&&card.managed" class="library-check"><input type="checkbox" :aria-label="`选择音乐库 ${card.label}`" :checked="props.workspace.selectedLibraryIds.value.includes(card.id)" :disabled="props.workspace.selectionLocked.value" @click="onSelectLibraryCheckbox(card.id,$event)"><span class="visually-hidden">选择 {{card.label}}</span></label>
               <div class="library-copy"><div class="library-title"><h4>{{card.label}}</h4><span class="status-pill" :class="{'is-online':card.root?card.root.availability==='ONLINE':card.managed?.online}">{{onlineLabel(card)}}</span></div><p v-if="card.managed" class="library-counts"><span><strong>{{card.managed.totalAlbums}}</strong> 张专辑</span><span><strong>{{card.managed.totalTracks}}</strong> 首曲目</span><span v-if="card.managed.watching">自动监听已开启</span></p><p v-else class="settings-note">专辑与曲目计数待确认</p></div>
             </div>
             <div class="library-card-actions">
@@ -224,7 +250,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
 
           <details v-if="props.workspace&&card.managed" class="library-options"><summary>音乐库选项</summary><div class="tool-content">
             <div class="field-action"><label class="field">本地显示名<input v-model="libraryNames[card.id]" maxlength="256" :disabled="props.workspace.locked.value"></label><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.rename(card.id,libraryNames[card.id]||'')">保存本地库名称</button></div>
-            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="props.workspace.watchLibrary(card.id,($event.target as HTMLInputElement).checked)"><span>监听文件变化并局部刷新<small>自动发现此目录中的新增与变更。</small></span></label>
+            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="void onToggleWatch(card.id,$event)"><span>监听文件变化并局部刷新<small>自动发现此目录中的新增与变更（SMB 网络盘建议手动点「增量扫描」更稳定）。</small></span></label>
             <div class="button-row"><button type="button" :disabled="props.workspace.locked.value||!card.managed.latestSnapshotId" @click="props.workspace.snapshot(card.id,'load')">加载上次扫描快照</button><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.snapshot(card.id,'retry')">仅重试原快照保存</button></div>
           </div></details>
         </li>
@@ -316,6 +342,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
 .library-feedback { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--mb-glass-border); border-radius: 12px; background: var(--mb-glass-clear); line-height: 1.6; }
 .library-overview { display: grid; gap: 12px; min-width: 0; }
 .library-selection { gap: 10px; color: var(--mb-text-secondary); font-size: 12px; }
+.selection-hint { opacity: .82; font-size: 11px; }
 .library-list, .tool-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .library-card { min-width: 0; overflow: hidden; border: 1px solid var(--mb-glass-border); border-radius: 15px; background: color-mix(in srgb, var(--mb-glass-clear) 75%, transparent); }
 .library-card.is-selected { border-color: color-mix(in srgb, var(--mb-accent) 40%, var(--mb-glass-border)); }

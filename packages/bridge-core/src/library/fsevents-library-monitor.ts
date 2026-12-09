@@ -266,7 +266,7 @@ export async function startLibraryMonitor(bundle: LibraryWatchBundle, options: {
   const kill = (): void => { if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') failure ??= error; } };
   let readyResolve!: () => void, readyReject!: (error: unknown) => void;
   const started = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-  const startTimer = setTimeout(() => { failure ??= new Error('目录监听未在期限内启动。'); readyReject(failure); kill(); }, 1500);
+  const startTimer = setTimeout(() => { failure ??= new Error('目录监听未在期限内启动。'); readyReject(failure); kill(); }, 5000);
   child.stdout!.on('data', (bytes: Buffer) => {
     if (bytes.length > 65536 || partial.length + bytes.length > 65536) { failure ??= new Error('目录监听回显超过预算。'); kill(); return; }
     // 长时监听只保留最近 64 KiB 回显窗口，避免累计正常 INVALIDATE 事件超过 64 KiB 误杀健康监听进程。
@@ -360,17 +360,17 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
       || current.birthtimeNs !== entry.identity.birthtimeNs || lease.root !== entry.root || lease.generation !== entry.generation) return fail();
     await lease.assertCurrent();
   }
-  // 仅到期失败，不把超时当物理quiet。原Native仍沿1500/2000ms和64KiB收口；lease保留。
-  function bounded<T>(entry: Entry, operation: Promise<T>, label: string): Promise<T> {
+  // 仅到期失败，不把超时当物理quiet。启动给SMB/高负载留8000ms，关闭仍保持2000ms收口；lease保留。
+  function bounded<T>(entry: Entry, operation: Promise<T>, label: string, limitMs = 2000): Promise<T> {
     const began = performance.now();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        const error = new Error('目录监听'+label+'超过原Owner关闭期限。'); failed(entry, error); reject(error);
+        const error = new Error('目录监听'+label+'超过原Owner期限。'); failed(entry, error); reject(error);
         void stopEntry(entry).catch(() => {});
-      }, 2000);
+      }, limitMs);
       operation.then(value => {
         clearTimeout(timer);
-        if (performance.now() - began >= 2000 || entry.failure !== null) {
+        if (performance.now() - began >= limitMs || entry.failure !== null) {
           const error = entry.failure ?? new Error('目录监听'+label+'未在原期限内完成。'); failed(entry, error); reject(error);
         } else resolve(value);
       }, error => { clearTimeout(timer); failed(entry, error); reject(error); });
@@ -457,7 +457,7 @@ export function createLibraryWatchRegistry(options: LibraryWatchRegistryOptions)
       identity: null, monitor: null, failure: null, startTask: Promise.resolve(), startPromise: Promise.resolve(),
       stopPromise: null, callbacks: new Set() };
     entries.set(rootId, entry); entry.startTask = Promise.resolve().then(() => startEntry(entry));
-    entry.startPromise = bounded(entry, entry.startTask, '启动');
+    entry.startPromise = bounded(entry, entry.startTask, '启动', 8000);
     void entry.startPromise.catch(() => { void stopEntry(entry).catch(() => {}); }); return entry.startPromise;
   }
   function disable(rootId: string): Promise<LibraryWatchStopReceipt | null> {

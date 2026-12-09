@@ -26,6 +26,55 @@ import type {
 import { getLanguageLabel, getPrimaryGenreLabel } from '@music-bridge/contracts';
 import { normalizeCanonicalText, stripVersionParentheticals } from '../recommendations/recording-identity.js';
 
+const TRAD_SIMP_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['劉','刘'],['華','华'],['學','学'],['陳','陈'],['鄧','邓'],['麗','丽'],['艷','艳'],['國','国'],['榮','荣'],
+  ['許','许'],['傑','杰'],['黃','黄'],['駒','驹'],['詠','咏'],['憶','忆'],['蓮','莲'],['齊','齐'],['羅','罗'],
+  ['蘇','苏'],['費','费'],['強','强'],['葉','叶'],['關','关'],['鄭','郑'],['謝','谢'],['鋒','锋'],['楊','杨'],
+  ['孫','孙'],['倫','伦'],['嫻','娴'],['愛','爱'],['夢','梦'],['風','风'],['雲','云'],['飛','飞'],['離','离'],
+  ['開','开'],['聽','听'],['說','说'],['記','记'],['經','经'],['語','语'],['樂','乐'],['無','无'],['為','为'],
+  ['與','与'],['這','这'],['裡','里'],['時','时'],['來','来'],['後','后'],['對','对'],['錯','错'],['紅','红'],
+  ['藍','蓝'],['綠','绿'],['點','点'],['願','愿'],['淚','泪'],['歡','欢'],['傷','伤'],['歲','岁'],['溫','温'],
+  ['獨','独'],['舊','旧'],['誰','谁'],['讓','让'],['遠','远'],['還','还'],['過','过'],['問','问'],['間','间'],
+  ['萬','万'],['個','个'],['嗎','吗'],['麼','么'],['們','们'],['張','张'],['趙','赵'],['錢','钱'],['吳','吴'],
+  ['馮','冯'],['韓','韩'],['馬','马'],['譚','谭'],['盧','卢'],['蕭','萧'],['鍾','钟'],['韋','韦'],['歐','欧'],
+  ['陽','阳'],['臺','台'],['粵','粤'],['廣','广'],['東','东'],['寶','宝'],['島','岛'],['聲','声'],['響','响'],
+  ['會','会'],['場','场'],['現','现'],['選','选'],['輯','辑'],['專','专'],['單','单'],['雙','双'],['實','实'],
+  ['錄','录'],['帶','带'],['盤','盘'],['純','纯'],['鋼','钢'],['搖','摇'],['滾','滚'],['謠','谣'],['電','电'],
+  ['紀','纪'],['靈','灵'],['鄉','乡'],['戲','戏'],['劇','剧'],['協','协'],['鳴','鸣'],['韻','韵'],['戀','恋'],
+  ['動','动'],['靜','静'],['輕','轻'],['長','长'],['頭','头'],['邊','边'],['寫','写'],['畫','画'],['書','书'],
+  ['頁','页'],['線','线'],['網','网'],['給','给'],['結','结'],['終','终'],['總','总'],['買','买'],['賣','卖'],
+  ['車','车'],['門','门'],['陰','阴'],['隨','随'],['難','难'],['顏','颜'],['飲','饮'],['飯','饭'],['魚','鱼'],
+  ['鳥','鸟'],['龍','龙'],['鳳','凤'],['齒','齿'],['齡','龄'],['黨','党'],['發','发'],['髮','发'],['燒','烧'],
+  ['熱','热'],['試','试'],['滿','满'],['灣','湾'],['覺','觉'],['見','见'],['親','亲'],['認','认'],['話','话'],
+  ['請','请'],['變','变'],['轉','转'],['載','载'],['輸','输'],['達','达'],['違','违'],['連','连'],['進','进'],
+  ['遊','游'],['運','运'],['遺','遗'],['邁','迈'],['鎮','镇'],['鏡','镜'],['鐵','铁'],['閃','闪'],['閉','闭'],
+  ['閒','闲'],['聞','闻'],['陸','陆'],['階','阶'],['際','际'],['隱','隐'],['霧','雾'],['頂','顶'],['順','顺'],
+  ['須','须'],['頑','顽'],['頓','顿'],['領','领'],['題','题'],['額','额'],['類','类'],['顧','顾'],['顯','显'],
+  ['飄','飘'],['餘','余'],['館','馆'],['馳','驰'],['驅','驱'],['駿','骏'],['驗','验'],['驚','惊'],['體','体'],
+  ['鬧','闹'],['鬱','郁'],['鮮','鲜'],['鴻','鸿'],['鵝','鹅'],['鷹','鹰'],['龐','庞'],['龔','龚'],
+];
+const TRAD_TO_SIMP: ReadonlyMap<string, string> = new Map(TRAD_SIMP_PAIRS);
+
+export function foldTraditionalChinese(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    out += TRAD_TO_SIMP.get(ch) ?? ch;
+  }
+  return out;
+}
+
+export function normalizeSmartMatchKey(value: string | undefined): string {
+  return normalizeCanonicalText(foldTraditionalChinese(value ?? ''));
+}
+
+function inferCandidateYear(c: SmartCatalogTrackCandidate): number | undefined {
+  if (c.year && c.year >= 1900 && c.year <= 2030) return c.year;
+  const hay = `${c.album} ${c.relativePath ?? ''}`;
+  const m = /(?:^|[^\d])(19[5-9]\d|20[0-2]\d)(?:[^\d]|$)/u.exec(hay);
+  return m ? Number(m[1]) : undefined;
+}
+
 const SMART_INTENT_KEYWORDS_RE =
   /金曲|代表作|经典|經典|精选|精選|热歌|熱歌|热门|熱門|歌单|歌單|试音|試音|发烧|發燒|合集|必听|必聽|深夜|微醺|慵懒|慵懶|雨夜|放松|放鬆|解压|解壓|睡眠|运动|運動|跑步|开车|開車|咖啡|学习|學習|年代|\b(?:dsd|hi-?res|24bit|flac|live|unplugged|top\s*\d+|best\s*of|hits|playlist)\b|(?:19\d{2}|20\d{2}|\d{2})年|国语|國語|粤语|粵語|港乐|港樂|日语|日語|韩语|韓語|欧美|歐美|纯音乐|純音樂|古典|爵士|摇滚|搖滾|民谣|民謠|蓝调|藍調|电子|電子|新世纪|交响|钢琴|小提琴|原声|配乐|嘻哈|说唱/iu;
 
@@ -237,10 +286,11 @@ export function parseSmartPlaylistIntent(
   let artist: string | undefined;
   let canonicalArtist: string | undefined;
   if (cleanedForArtist.length >= 1 && cleanedForArtist.length <= 40) {
-    const key = normalizeCanonicalText(cleanedForArtist);
-    if (knownArtists && knownArtists.has(key)) {
+    const key = normalizeSmartMatchKey(cleanedForArtist);
+    const rawKey = normalizeCanonicalText(cleanedForArtist);
+    if (knownArtists && (knownArtists.has(key) || knownArtists.has(rawKey))) {
       artist = cleanedForArtist;
-      canonicalArtist = knownArtists.get(key)!;
+      canonicalArtist = knownArtists.get(key) ?? knownArtists.get(rawKey)!;
     } else if (GREATEST_HITS_RE.test(query) || yearFrom !== undefined || audioFormatFilter !== null || versionFilter !== null) {
       // Only treat remaining token as artist if there was a clear playlist/modifier cue
       artist = cleanedForArtist;
@@ -340,10 +390,10 @@ export function buildSmartPlaylistDraft(
   const workAlbums = new Map<string, Set<string>>();
   const workCompHits = new Map<string, number>();
   for (const c of deps.candidates) {
-    const wk = c.workKey || normalizeCanonicalText(`${c.canonicalArtist} ${stripVersionParentheticals(c.title)}`);
+    const wk = normalizeSmartMatchKey(`${c.canonicalArtist || c.artist} ${stripVersionParentheticals(c.title)}`) || c.workKey;
     let set = workAlbums.get(wk);
     if (!set) { set = new Set(); workAlbums.set(wk, set); }
-    const albKey = normalizeCanonicalText(c.album);
+    const albKey = normalizeSmartMatchKey(c.album);
     if (!set.has(albKey)) {
       set.add(albKey);
       if (COMPILATION_ALBUM_RE.test(c.album)) {
@@ -353,18 +403,19 @@ export function buildSmartPlaylistDraft(
   }
 
   // 2. Hard-filter candidates matching structured intent
-  const artistNeedle = intent.canonicalArtist ? normalizeCanonicalText(intent.canonicalArtist) : undefined;
+  const artistNeedle = intent.canonicalArtist ? normalizeSmartMatchKey(intent.canonicalArtist) : undefined;
   const filtered: SmartCatalogTrackCandidate[] = [];
 
   for (const c of deps.candidates) {
     if (exclude.has(c.recordingId)) continue;
     if (artistNeedle) {
-      const ca = normalizeCanonicalText(c.canonicalArtist || c.artist);
-      const ra = normalizeCanonicalText(c.artist);
+      const ca = normalizeSmartMatchKey(c.canonicalArtist || c.artist);
+      const ra = normalizeSmartMatchKey(c.artist);
       if (ca !== artistNeedle && !ca.includes(artistNeedle) && !ra.includes(artistNeedle)) continue;
     }
     if (intent.yearFrom !== undefined) {
-      if (!c.year || c.year < intent.yearFrom || (intent.yearTo !== undefined && c.year > intent.yearTo)) continue;
+      const effYear = inferCandidateYear(c);
+      if (!effYear || effYear < intent.yearFrom || (intent.yearTo !== undefined && effYear > intent.yearTo)) continue;
     }
     if (intent.language && c.language && c.language !== intent.language) continue;
     if (intent.language && !c.language) continue;
@@ -388,7 +439,7 @@ export function buildSmartPlaylistDraft(
   // 3. Deduplicate by work_key, selecting the HIGHEST audiophile quality edition (preferring non-live unless live requested)
   const bestByWork = new Map<string, SmartCatalogTrackCandidate>();
   for (const c of filtered) {
-    const wk = c.workKey || normalizeCanonicalText(`${c.canonicalArtist} ${stripVersionParentheticals(c.title)}`);
+    const wk = normalizeSmartMatchKey(`${c.canonicalArtist || c.artist} ${stripVersionParentheticals(c.title)}`) || c.workKey;
     const prev = bestByWork.get(wk);
     if (!prev) {
       bestByWork.set(wk, c);
@@ -415,7 +466,10 @@ export function buildSmartPlaylistDraft(
     let popSource: SmartPlaylistPopularitySource = 'catalog_match';
 
     // Signal A: NetEase popularity alignment
-    const nePop = deps.neteasePopularityByWorkKey?.get(wk) ?? deps.neteasePopularityByWorkKey?.get(normalizeCanonicalText(stripVersionParentheticals(c.title)));
+    const foldedTitleKey = normalizeSmartMatchKey(stripVersionParentheticals(c.title));
+    const nePop = deps.neteasePopularityByWorkKey?.get(wk)
+      ?? deps.neteasePopularityByWorkKey?.get(foldedTitleKey)
+      ?? deps.neteasePopularityByWorkKey?.get(normalizeCanonicalText(stripVersionParentheticals(c.title)));
     if (nePop !== undefined && nePop > 0) {
       usedNeteasePopularity = true;
       score += nePop * 45;
