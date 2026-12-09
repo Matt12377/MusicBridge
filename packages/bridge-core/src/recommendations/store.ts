@@ -205,6 +205,15 @@ export class RecommendationsStore {
         PRIMARY KEY (issue_id, rank_order)
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS daily35_issue_revision_slots (
+        issue_id TEXT NOT NULL REFERENCES daily35_issues(issue_id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL,
+        slot_index INTEGER NOT NULL,
+        recording_id TEXT NOT NULL,
+        archived_at INTEGER NOT NULL,
+        PRIMARY KEY (issue_id, revision, slot_index)
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS taste_events (
         event_id TEXT PRIMARY KEY,
         account_domain TEXT NOT NULL,
@@ -1053,6 +1062,65 @@ export class RecommendationsStore {
     };
   }
 
+  /**
+   * Audit #R04: Read hydrated backup pool entries for deterministic per-client playability adaptation
+   * (e.g. replacing desktop-only CUE slots for mobile/Roon without mutating the frozen issue).
+   */
+  getIssueBackupItems(issueId: string, accountDomain: string): MousaDaily35Item[] {
+    const rows = this.db
+      .prepare(`
+        SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
+               recall_channels_json, reason_text, evidence_tags_json
+        FROM daily35_backup_pool
+        WHERE issue_id = ? AND consumed = 0
+        ORDER BY rank_order ASC
+      `)
+      .all(issueId) as Array<{
+        rank_order: number;
+        recording_id: string;
+        slot_tier: string;
+        seed_recording_id: string | null;
+        seed_title: string | null;
+        recall_channels_json: string;
+        reason_text: string;
+        evidence_tags_json: string | null;
+      }>;
+    const out: MousaDaily35Item[] = [];
+    for (const r of rows) {
+      const summary = this.getRecordingSummary(r.recording_id);
+      if (!summary) continue;
+      const heartState = this.getAggregatedHeartState(accountDomain, r.recording_id);
+      const evidenceTags = r.evidence_tags_json ? safeJsonParse<string[]>(r.evidence_tags_json, []) : undefined;
+      out.push({
+        slotIndex: r.rank_order,
+        slotTier: r.slot_tier as MousaDaily35SlotTier,
+        recording: summary,
+        ...(r.seed_recording_id ? { seedRecordingId: r.seed_recording_id } : {}),
+        ...(r.seed_title ? { seedTitle: r.seed_title } : {}),
+        recallChannels: safeJsonParse<MousaDaily35RecallChannel[]>(r.recall_channels_json, []),
+        reasonText: r.reason_text,
+        aggregatedLiked: heartState.aggregatedLiked,
+        activeHeartSources: heartState.activeSources,
+        replacedCount: 0,
+        ...(evidenceTags?.length ? { evidenceTags } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Audit #R07: Resolve slot -> recording mapping across both live and archived revisions of the same issueId
+   * so delayed offline iPhone feedback on a prior revision stays attributed accurately.
+   */
+  getHistoricalRevisionSlots(issueId: string, revision: number): ReadonlyMap<number, string> {
+    const rows = this.db
+      .prepare('SELECT slot_index, recording_id FROM daily35_issue_revision_slots WHERE issue_id = ? AND revision = ?')
+      .all(issueId, revision) as Array<{ slot_index: number; recording_id: string }>;
+    const map = new Map<number, string>();
+    for (const r of rows) map.set(r.slot_index, r.recording_id);
+    return map;
+  }
+
   saveIssue(input: {
     issueId: string;
     accountDomain: string;
@@ -1083,37 +1151,76 @@ export class RecommendationsStore {
         .get(input.accountDomain, input.recommendationDate) as
         | { issue_id: string; revision: number; index_version: string | null }
         | undefined;
+      let effectiveIssueId = input.issueId;
       let nextRevision = 1;
+      let upgradingInPlace = false;
       if (existing) {
         if (input.replaceIfUnindexed && !existing.index_version && input.indexVersion) {
+          // Audit #R07: Preserve the EXACT SAME `issue_id` on same-day acoustic index upgrade,
+          // archive old revision's slot->recording map for delayed offline feedback, and bump revision in-place!
+          effectiveIssueId = existing.issue_id;
           nextRevision = existing.revision + 1;
-          this.db.prepare('DELETE FROM daily35_issues WHERE issue_id = ?').run(existing.issue_id);
+          upgradingInPlace = true;
+
+          const oldItems = this.db
+            .prepare('SELECT slot_index, recording_id FROM daily35_items WHERE issue_id = ?')
+            .all(existing.issue_id) as Array<{ slot_index: number; recording_id: string }>;
+          const archiveStmt = this.db.prepare(`
+            INSERT OR REPLACE INTO daily35_issue_revision_slots (
+              issue_id, revision, slot_index, recording_id, archived_at
+            ) VALUES (?, ?, ?, ?, ?)
+          `);
+          for (const oi of oldItems) {
+            archiveStmt.run(existing.issue_id, existing.revision, oi.slot_index, oi.recording_id, input.generatedAt);
+          }
+
+          this.db.prepare('DELETE FROM daily35_items WHERE issue_id = ?').run(existing.issue_id);
+          this.db.prepare('DELETE FROM daily35_backup_pool WHERE issue_id = ?').run(existing.issue_id);
+          this.db
+            .prepare(`
+              UPDATE daily35_issues
+              SET time_zone = ?, revision = ?, status = ?, seed_count = ?, target_count = ?,
+                  index_version = ?, updated_at = ?
+              WHERE issue_id = ?
+            `)
+            .run(
+              input.timeZone,
+              nextRevision,
+              input.status,
+              input.seedCount,
+              input.targetCount,
+              input.indexVersion ?? null,
+              input.generatedAt,
+              existing.issue_id,
+            );
         } else {
           this.db.exec('ROLLBACK');
           return this.getIssueByDate(input.accountDomain, input.recommendationDate)!;
         }
       }
 
-      this.db
-        .prepare(`
-          INSERT INTO daily35_issues (
-            issue_id, account_domain, recommendation_date, time_zone, revision,
-            status, seed_count, target_count, index_version, generated_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          input.issueId,
-          input.accountDomain,
-          input.recommendationDate,
-          input.timeZone,
-          nextRevision,
-          input.status,
-          input.seedCount,
-          input.targetCount,
-          input.indexVersion ?? null,
-          input.generatedAt,
-          input.generatedAt,
-        );
+      if (!upgradingInPlace) {
+        this.db
+          .prepare(`
+            INSERT INTO daily35_issues (
+              issue_id, account_domain, recommendation_date, time_zone, revision,
+              status, seed_count, target_count, index_version, generated_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            effectiveIssueId,
+            input.accountDomain,
+            input.recommendationDate,
+            input.timeZone,
+            nextRevision,
+            input.status,
+            input.seedCount,
+            input.targetCount,
+            input.indexVersion ?? null,
+            input.generatedAt,
+            input.generatedAt,
+          );
+      }
 
       const insertItem = this.db.prepare(`
         INSERT INTO daily35_items (
@@ -1123,7 +1230,7 @@ export class RecommendationsStore {
       `);
       for (const item of input.items) {
         insertItem.run(
-          input.issueId,
+          effectiveIssueId,
           item.slotIndex,
           item.recordingId,
           item.slotTier,
@@ -1144,7 +1251,7 @@ export class RecommendationsStore {
       `);
       input.backupPool.forEach((candidate, idx) => {
         insertBackup.run(
-          input.issueId,
+          effectiveIssueId,
           idx,
           candidate.recordingId,
           candidate.slotTier,

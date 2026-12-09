@@ -818,12 +818,18 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     }
   }
 
-  async function appendTrack(track: TrackSummary, preferredSource?: PlaybackSourcePreference): Promise<void> {
+  async function appendTrack(
+    track: TrackSummary,
+    preferredSource?: PlaybackSourcePreference,
+    options?: { silent?: boolean },
+  ): Promise<void> {
     if (!playbackCommandsReady()) return
     clearActionError()
     try {
       applyNeteasePlayback(await api.appendQueue(queueItemsForTracks([track], preferredSource)))
-      onToast('已加入播放队列')
+      if (!options?.silent) {
+        onToast('已加入播放队列')
+      }
     } catch (error) {
       onError(error)
     }

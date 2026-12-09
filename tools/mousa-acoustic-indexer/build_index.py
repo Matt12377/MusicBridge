@@ -3,8 +3,8 @@
 Mousa M5 Ultra Offline Acoustic Embedding & 4-Signal Genre Index Factory.
 
 Guardrails:
-- Strictly READ-ONLY (`mode=ro&immutable=1`) on collection.v1.sqlite, library-governance.v1.sqlite,
-  and recommendations.v1.sqlite. NEVER modifies NAS files or existing Mousa databases.
+- Strictly READ-ONLY (`mode=ro`, `PRAGMA query_only=ON`) on collection.v1.sqlite, library-governance.v1.sqlite,
+  and recommendations.v1.sqlite (WAL-aware so live commits are immediately visible). NEVER modifies NAS files or existing Mousa databases.
 - Runs solely on M5 Ultra (`nice -n 15`, max 4 concurrent NAS SMB ffmpeg workers, MPS single model,
   0 resident memory after exit). NEVER touches DGX.
 - Produces an immutable versioned bundle:
@@ -32,10 +32,18 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-import mutagen
 import numpy as np
-import torch
-from transformers import ClapModel, ClapProcessor
+try:
+    import mutagen
+except ImportError:  # pragma: no cover - optional for publish-only / lightweight tests
+    mutagen = None  # type: ignore[assignment]
+try:
+    import torch
+    from transformers import ClapModel, ClapProcessor
+except ImportError:  # pragma: no cover - loaded only when encoding audio
+    torch = None  # type: ignore[assignment]
+    ClapModel = None  # type: ignore[assignment]
+    ClapProcessor = None  # type: ignore[assignment]
 
 
 MODEL_ID = "laion/larger_clap_music_and_speech"
@@ -177,7 +185,9 @@ def compute_identity(title: str, artists: list[str], album: str = "", duration_m
     folded_work_key = "wk:" + hashlib.sha256(folded_wk_payload.encode("utf-8")).hexdigest()[:24]
 
     artist_keys = sorted({normalize_canonical(a) for a in norm_artists if normalize_canonical(a)})
-    dur_bucket = int(round(duration_ms / 15_000.0)) if (duration_ms and duration_ms > 0) else 0
+    # Audit #R09: Match JavaScript Math.round() half-away-from-zero semantics (NOT Python banker's rounding!)
+    # so boundary durations like 187,500 ms (12.5 -> 13) produce bit-identical recording_ids across Python & TS.
+    dur_bucket = int(math.floor(duration_ms / 15_000.0 + 0.5)) if (duration_ms and duration_ms > 0) else 0
     lang_key = "" if lang == "unknown" else lang
     rec_payload = json.dumps(
         ["recording.v1", base_title, artist_keys, markers, lang_key, dur_bucket],
@@ -535,8 +545,11 @@ class ClapAcousticEngine:
             vecs.append(torch.nn.functional.normalize(emb.mean(dim=0, keepdim=True), p=2, dim=-1))
         return torch.cat(vecs, dim=0)
 
-    @torch.inference_mode()
     def encode_and_analyze(self, slices_mono: list[np.ndarray], stereo_width: float) -> tuple[np.ndarray, dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+        with torch.inference_mode():
+            return self._encode_and_analyze_impl(slices_mono, stereo_width)
+
+    def _encode_and_analyze_impl(self, slices_mono: list[np.ndarray], stereo_width: float) -> tuple[np.ndarray, dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
         # 1. CLAP 512-dim embedding averaged across slices
         ai = self.processor(audio=slices_mono, sampling_rate=SAMPLE_RATE, return_tensors="pt").to(self.device)
         a_out = self.model.audio_model(**ai)
@@ -607,8 +620,73 @@ class ClapAcousticEngine:
 
 
 # ---------------------------------------------------------------------------
-# 5. Catalog Loading & Priority Tier Selection (Read-Only)
+# 5. Catalog Loading & Priority Tier Selection (Read-Only, WAL-Aware)
 # ---------------------------------------------------------------------------
+
+def open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
+    """Audit #R12: Standard WAL-aware read-only SQLite connection (never immutable=1)."""
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con.execute("PRAGMA query_only = ON;")
+    con.execute("PRAGMA busy_timeout = 5000;")
+    return con
+
+
+def compute_track_meta_fingerprint(track: dict[str, Any]) -> str:
+    payload = json.dumps(
+        [
+            track.get("recording_id") or "",
+            track.get("work_key") or "",
+            track.get("folded_work_key") or "",
+            track.get("folded_artist_key") or "",
+            track.get("title") or "",
+            track.get("artists") or [],
+            track.get("album") or "",
+            track.get("year"),
+            track.get("duration_ms"),
+            track.get("edition_label") or "",
+            track.get("label_hint") or "",
+            track.get("relative_path") or "",
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def is_retryable_decode_error(err: str) -> bool:
+    """Audit #R06: Classify transient NAS/SMB/IO failures as retryable vs permanent corrupt files."""
+    low = (err or "").strip().lower()
+    if not low:
+        return True
+    permanent_tokens = (
+        "empty_audio",
+        "invalid data found",
+        "corrupt",
+        "unsupported",
+        "no audio stream",
+    )
+    if any(tok in low for tok in permanent_tokens):
+        return False
+    retryable_tokens = (
+        "file_missing",
+        "no such file",
+        "timeout",
+        "timed out",
+        "permission",
+        "input/output",
+        "i/o error",
+        "resource temporarily unavailable",
+        "stale file handle",
+        "smb",
+        "network",
+        "busy",
+        "oserror",
+        "connection",
+    )
+    if any(tok in low for tok in retryable_tokens):
+        return True
+    return True
+
 
 def load_heart_hints(rec_db: Path) -> tuple[set[str], set[str], set[str]]:
     """Return (recording_ids, folded_work_keys, folded_artist_keys) from active hearts."""
@@ -617,7 +695,7 @@ def load_heart_hints(rec_db: Path) -> tuple[set[str], set[str], set[str]]:
     artist_keys: set[str] = set()
     if not rec_db.is_file():
         return rec_ids, work_keys, artist_keys
-    con = sqlite3.connect(f"file:{rec_db}?mode=ro&immutable=1", uri=True)
+    con = open_readonly_sqlite(rec_db)
     try:
         rows = con.execute(
             """
@@ -647,7 +725,7 @@ def load_governance_overlays(gov_db: Path) -> tuple[dict[str, dict[str, Any]], d
     durations: dict[str, int] = {}
     if not gov_db.is_file():
         return overlays, durations
-    con = sqlite3.connect(f"file:{gov_db}?mode=ro&immutable=1", uri=True)
+    con = open_readonly_sqlite(gov_db)
     try:
         for row in con.execute(
             "SELECT track_id, role, title, artist, canonical_artist, album, year, edition_label FROM track_governance_overlay"
@@ -676,13 +754,17 @@ def load_all_library_tracks(
     include_cue: bool = True,
 ) -> list[dict[str, Any]]:
     overlays, gov_durations = load_governance_overlays(gov_db)
-    con = sqlite3.connect(f"file:{collection_db}?mode=ro&immutable=1", uri=True)
+    con = open_readonly_sqlite(collection_db)
     cur = con.cursor()
 
+    # Audit #R03: Strictly require `authorized is True` on source_roots (revoked roots MUST NOT enter indexing!)
     roots: dict[str, str] = {}
     for root_id, raw in cur.execute("SELECT id, data FROM source_roots"):
         try:
-            p = json.loads(raw).get("path")
+            sr_obj = json.loads(raw)
+            if sr_obj.get("authorized") is not True:
+                continue
+            p = sr_obj.get("path")
             if isinstance(p, str) and p.strip():
                 roots[root_id] = p.strip().rstrip("/")
         except Exception:
@@ -704,16 +786,33 @@ def load_all_library_tracks(
                 overlapped_cat_roots.add(cid)
                 break
 
-    assets: dict[str, tuple[str, str, str, str | None]] = {}
-    for asset_id, cat_root_id, sr_id, rel in cur.execute(
-        "SELECT id, root_id, source_root_id, relative FROM local_catalog_assets"
-    ):
+    asset_cols = {row[1] for row in cur.execute("PRAGMA table_info(local_catalog_assets)").fetchall()}
+    has_sha256 = "sha256" in asset_cols
+    has_asset_data = "data" in asset_cols
+    asset_select = (
+        f"SELECT id, root_id, source_root_id, relative, "
+        f"{'sha256' if has_sha256 else 'NULL'}, "
+        f"{'data' if has_asset_data else 'NULL'} "
+        f"FROM local_catalog_assets"
+    )
+    assets: dict[str, tuple[str, str, str, str | None, str | None]] = {}
+    for asset_id, cat_root_id, sr_id, rel, asset_sha, asset_data in cur.execute(asset_select):
         if cat_root_id in overlapped_cat_roots:
             continue
         rpath = roots.get(sr_id)
         if not rpath or not rel:
             continue
-        assets[asset_id] = (os.path.join(rpath, rel), rel, os.path.splitext(rel)[1].lower(), cat_root_id)
+        file_sig: str | None = None
+        if isinstance(asset_sha, str) and asset_sha.strip():
+            file_sig = asset_sha.strip()
+        elif isinstance(asset_data, str) and asset_data.strip():
+            try:
+                ad = json.loads(asset_data)
+                if isinstance(ad.get("size"), (int, float)) and isinstance(ad.get("mtimeMs"), (int, float)):
+                    file_sig = f"{int(ad['size'])}:{int(ad['mtimeMs'])}"
+            except Exception:
+                pass
+        assets[asset_id] = (os.path.join(rpath, rel), rel, os.path.splitext(rel)[1].lower(), cat_root_id, file_sig)
 
     observations: dict[str, dict[str, Any]] = {}
     for tid, raw in cur.execute("SELECT track_id, data FROM local_catalog_observations"):
@@ -760,7 +859,7 @@ def load_all_library_tracks(
         ov = overlays.get(tid)
         if ov and ov.get("role") == "whole_disc_image":
             continue
-        full_path, rel, ext, _cat_root_id = assets[asset_id]
+        full_path, rel, ext, _cat_root_id, file_sig = assets[asset_id]
         fields = observations.get(tid, {})
         title = (ov.get("title") if ov and ov.get("title") else None) or fields.get("title") or Path(full_path).stem
         artist_raw = (ov.get("canonical_artist") or ov.get("artist") if ov else None) or fields.get("artist") or fields.get("albumArtist") or ""
@@ -773,11 +872,15 @@ def load_all_library_tracks(
             if m:
                 year = int(m.group(1))
         dur_ms = gov_durations.get(asset_id)
+        if dur_ms is None:
+            raw_dur = fields.get("durationMs") or fields.get("duration_ms")
+            if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                dur_ms = int(round(raw_dur))
         label_hint, ed_from_path = detect_label_and_edition(rel, album)
         edition_label = (ov.get("edition_label") if ov and ov.get("edition_label") else None) or ed_from_path
         audio_format = ext.lstrip(".").upper() if ext else None
         ident = compute_identity(title, artists, album, dur_ms)
-        all_tracks.append({
+        item = {
             "source_entity_id": tid,
             "local_track_id": tid,
             "asset_id": asset_id,
@@ -802,7 +905,10 @@ def load_all_library_tracks(
             "work_key": ident["work_key"],
             "folded_work_key": ident["folded_work_key"],
             "folded_artist_key": ident["folded_artist_key"],
-        })
+            "file_signature": file_sig,
+        }
+        item["meta_fingerprint"] = compute_track_meta_fingerprint(item)
+        all_tracks.append(item)
 
     # 2. Whole-disc multi-track CUE segments (all 42k+ songs!)
     if include_cue:
@@ -813,7 +919,7 @@ def load_all_library_tracks(
             parent_tid = asset_to_parent_track.get(asset_id)
             if not parent_tid:
                 continue
-            full_path, rel, ext, _cat_root_id = assets[asset_id]
+            full_path, rel, ext, _cat_root_id, file_sig = assets[asset_id]
             entries.sort(key=lambda x: x[0])
             album_dir = Path(rel).parent.name
             parent_obs = observations.get(parent_tid, {})
@@ -857,7 +963,8 @@ def load_all_library_tracks(
                     raw_perf = parent_artist
                 perf = raw_perf if (raw_perf and not re.fullmatch(r"\d+", raw_perf)) else ""
                 ident = compute_identity(title, [perf] if perf else [], album_name, dur_ms)
-                all_tracks.append({
+                seg_sig = f"{file_sig}@{start_frame}-{end_frame or 0}" if file_sig else None
+                cue_item = {
                     "source_entity_id": f"cue:{snap_id}:{ordinal}",
                     "local_track_id": parent_tid,
                     "asset_id": asset_id,
@@ -882,7 +989,10 @@ def load_all_library_tracks(
                     "work_key": ident["work_key"],
                     "folded_work_key": ident["folded_work_key"],
                     "folded_artist_key": ident["folded_artist_key"],
-                })
+                    "file_signature": seg_sig,
+                }
+                cue_item["meta_fingerprint"] = compute_track_meta_fingerprint(cue_item)
+                all_tracks.append(cue_item)
 
     con.close()
     return all_tracks
@@ -996,12 +1106,161 @@ def init_state_db(state_db: Path) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS failed_tracks (
           source_entity_id TEXT PRIMARY KEY,
           error TEXT NOT NULL,
-          attempted_at INTEGER NOT NULL
+          attempted_at INTEGER NOT NULL,
+          retryable INTEGER NOT NULL DEFAULT 1,
+          attempt_count INTEGER NOT NULL DEFAULT 1,
+          file_signature TEXT
         );
         """
     )
+    # Safe additive schema migration for existing indexer_state.sqlite (Audit #R06)
+    idx_cols = {row[1] for row in con.execute("PRAGMA table_info(indexed_tracks)").fetchall()}
+    if "file_signature" not in idx_cols:
+        con.execute("ALTER TABLE indexed_tracks ADD COLUMN file_signature TEXT;")
+    if "meta_fingerprint" not in idx_cols:
+        con.execute("ALTER TABLE indexed_tracks ADD COLUMN meta_fingerprint TEXT;")
+    fail_cols = {row[1] for row in con.execute("PRAGMA table_info(failed_tracks)").fetchall()}
+    if "retryable" not in fail_cols:
+        con.execute("ALTER TABLE failed_tracks ADD COLUMN retryable INTEGER NOT NULL DEFAULT 1;")
+    if "attempt_count" not in fail_cols:
+        con.execute("ALTER TABLE failed_tracks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1;")
+    if "file_signature" not in fail_cols:
+        con.execute("ALTER TABLE failed_tracks ADD COLUMN file_signature TEXT;")
     con.commit()
     return con
+
+
+def plan_incremental_work(
+    ordered: list[dict[str, Any]],
+    state_con: sqlite3.Connection,
+    now_ms: int | None = None,
+    retry_cooldown_ms: int = 0,
+) -> dict[str, Any]:
+    """
+    Audit #R06: Incremental freshness planner for offline acoustic indexing.
+    - Re-queues tracks whose audio file signature changed (replaced master).
+    - Updates metadata in-place in `indexed_tracks` when only title/artists/album/year/edition changed.
+    - Retries transient failures (e.g. `file_missing` / SMB timeout) once file is back or cooldown passed,
+      and retries permanent failures if the underlying file signature changed.
+    """
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    existing_indexed: dict[str, tuple[str | None, str | None, str, str, str | None, int | None, int | None, str | None, str | None, str, str]] = {}
+    for row in state_con.execute(
+        """
+        SELECT source_entity_id, file_signature, meta_fingerprint,
+               title, artists_json, album, year, duration_ms, edition_label, label_hint, relative_path, recording_id
+        FROM indexed_tracks
+        """
+    ).fetchall():
+        existing_indexed[row[0]] = row[1:]
+
+    existing_failed: dict[str, tuple[str, int, int, int, str | None]] = {}
+    for row in state_con.execute(
+        "SELECT source_entity_id, error, attempted_at, retryable, attempt_count, file_signature FROM failed_tracks"
+    ).fetchall():
+        existing_failed[row[0]] = row[1:]
+
+    todo: list[dict[str, Any]] = []
+    meta_updates: list[tuple[Any, ...]] = []
+    retried_count = 0
+    replaced_count = 0
+
+    for tr in ordered:
+        sid = tr["source_entity_id"]
+        cur_sig = tr.get("file_signature")
+        cur_meta = tr.get("meta_fingerprint") or compute_track_meta_fingerprint(tr)
+        tr["meta_fingerprint"] = cur_meta
+
+        if sid in existing_indexed:
+            old_sig, old_meta, old_title, old_artists_json, old_album, old_year, old_dur, old_ed, old_label, old_rel, old_rec = existing_indexed[sid]
+            # 1. File replaced on disk -> full re-extraction needed
+            if cur_sig and old_sig and cur_sig != old_sig:
+                replaced_count += 1
+                todo.append(tr)
+                continue
+            # 2. Metadata changed -> fast in-place update without re-decoding audio!
+            meta_changed = False
+            if old_meta:
+                meta_changed = (old_meta != cur_meta)
+            else:
+                cur_artists_json = json.dumps(tr["artists"], ensure_ascii=False)
+                meta_changed = (
+                    old_title != tr["title"]
+                    or old_artists_json != cur_artists_json
+                    or old_album != tr.get("album")
+                    or old_year != tr.get("year")
+                    or (tr.get("duration_ms") is not None and old_dur != tr.get("duration_ms"))
+                    or old_ed != tr.get("edition_label")
+                    or old_label != tr.get("label_hint")
+                    or old_rel != tr["relative_path"]
+                    or old_rec != tr["recording_id"]
+                )
+            if meta_changed or (cur_sig and not old_sig) or not old_meta:
+                meta_updates.append((
+                    tr["recording_id"],
+                    tr["work_key"],
+                    tr["folded_work_key"],
+                    tr["folded_artist_key"],
+                    tr["title"],
+                    json.dumps(tr["artists"], ensure_ascii=False),
+                    tr.get("album"),
+                    tr.get("year"),
+                    tr.get("duration_ms") if tr.get("duration_ms") is not None else old_dur,
+                    tr.get("edition_label"),
+                    tr.get("label_hint"),
+                    tr["relative_path"],
+                    cur_sig or old_sig,
+                    cur_meta,
+                    sid,
+                ))
+            continue
+
+        if sid in existing_failed:
+            f_err, f_ts, f_retryable, _f_attempts, f_sig = existing_failed[sid]
+            sig_changed = bool(cur_sig and f_sig and cur_sig != f_sig)
+            file_recovered = ("file_missing" in (f_err or "").lower() or "no such file" in (f_err or "").lower()) and os.path.isfile(tr.get("path", ""))
+            can_retry = sig_changed or file_recovered or (
+                (bool(f_retryable) or is_retryable_decode_error(f_err))
+                and (now - int(f_ts) >= retry_cooldown_ms)
+            )
+            if can_retry:
+                retried_count += 1
+                todo.append(tr)
+            continue
+
+        todo.append(tr)
+
+    if meta_updates:
+        state_con.executemany(
+            """
+            UPDATE indexed_tracks
+            SET recording_id = ?,
+                work_key = ?,
+                folded_work_key = ?,
+                folded_artist_key = ?,
+                title = ?,
+                artists_json = ?,
+                album = ?,
+                year = ?,
+                duration_ms = ?,
+                edition_label = ?,
+                label_hint = ?,
+                relative_path = ?,
+                file_signature = ?,
+                meta_fingerprint = ?
+            WHERE source_entity_id = ?
+            """,
+            meta_updates,
+        )
+        state_con.commit()
+
+    return {
+        "todo": todo,
+        "meta_updated_count": len(meta_updates),
+        "retried_count": retried_count,
+        "replaced_count": replaced_count,
+        "already_indexed_count": len(existing_indexed),
+    }
 
 
 def classify_4signal_genres(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1212,7 +1471,12 @@ def classify_4signal_genres(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-def publish_index_bundle(state_con: sqlite3.Connection, publish_dir: Path, version_tag: str) -> dict[str, Any]:
+def publish_index_bundle(
+    state_con: sqlite3.Connection,
+    publish_dir: Path,
+    version_tag: str,
+    active_tracks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     cur = state_con.cursor()
     raw_rows = cur.execute(
         """
@@ -1229,40 +1493,55 @@ def publish_index_bundle(state_con: sqlite3.Connection, publish_dir: Path, versi
     if not raw_rows:
         raise RuntimeError("No indexed tracks available to publish.")
 
+    # Audit #R03 & #R06: When active authorized catalog tracks are supplied, publish ONLY tracks
+    # currently present in authorized roots and overlay their latest metadata (dropping removed/revoked tracks).
+    active_by_id: dict[str, dict[str, Any]] | None = (
+        {tr["source_entity_id"]: tr for tr in active_tracks} if active_tracks is not None else None
+    )
+
     rows: list[dict[str, Any]] = []
     embeddings: list[np.ndarray] = []
+    dropped_inactive = 0
     for row in raw_rows:
+        sid = row[0]
+        fresh = active_by_id.get(sid) if active_by_id is not None else None
+        if active_by_id is not None and fresh is None:
+            dropped_inactive += 1
+            continue
         vec = np.frombuffer(row[25], dtype=np.float16)
         if vec.shape != (EMBEDDING_DIM,):
             continue
         embeddings.append(vec)
         rows.append({
-            "source_entity_id": row[0],
-            "recording_id": row[1],
-            "work_key": row[2],
-            "folded_work_key": row[3],
-            "folded_artist_key": row[4],
-            "local_track_id": row[5],
-            "asset_id": row[6],
+            "source_entity_id": sid,
+            "recording_id": fresh["recording_id"] if fresh else row[1],
+            "work_key": fresh["work_key"] if fresh else row[2],
+            "folded_work_key": fresh["folded_work_key"] if fresh else row[3],
+            "folded_artist_key": fresh["folded_artist_key"] if fresh else row[4],
+            "local_track_id": fresh["local_track_id"] if fresh else row[5],
+            "asset_id": fresh["asset_id"] if fresh else row[6],
             "is_cue_segment": bool(row[7]),
             "cue_start_frame": row[8],
             "cue_end_frame": row[9],
             "cue_timebase_hz": row[10],
-            "title": row[11],
-            "artists": json.loads(row[12]),
-            "album": row[13],
-            "year": row[14],
-            "duration_ms": row[15],
-            "audio_format": row[16],
-            "edition_label": row[17],
-            "label_hint": row[18],
-            "relative_path": row[19],
+            "title": fresh["title"] if fresh else row[11],
+            "artists": fresh["artists"] if fresh else json.loads(row[12]),
+            "album": fresh.get("album") if fresh else row[13],
+            "year": fresh.get("year") if fresh else row[14],
+            "duration_ms": (fresh.get("duration_ms") or row[15]) if fresh else row[15],
+            "audio_format": fresh.get("audio_format") if fresh else row[16],
+            "edition_label": fresh.get("edition_label") if fresh else row[17],
+            "label_hint": fresh.get("label_hint") if fresh else row[18],
+            "relative_path": fresh["relative_path"] if fresh else row[19],
             "embedded_genres": json.loads(row[20]),
             "clap_genre_raw": json.loads(row[21]),
             "clap_vocal_raw": json.loads(row[22]),
             "clap_mood_raw": json.loads(row[23]),
             "dsp": json.loads(row[24]),
         })
+
+    if not rows:
+        raise RuntimeError("No active authorized indexed tracks available to publish.")
 
     classify_4signal_genres(rows)
 
@@ -1430,12 +1709,13 @@ def main() -> None:
     parser.add_argument("--publish-every", type=int, default=2500, help="Publish atomic snapshot every N new tracks")
     parser.add_argument("--publish-only", action="store_true", help="Skip indexing and republish from state DB")
     parser.add_argument("--sync-m2max", action="store_true", help="Atomically sync each published snapshot to m2max")
+    parser.add_argument("--sync-script", type=Path, default=None, help="Optional override path for sync script")
     args = parser.parse_args()
 
     def maybe_sync_m2max() -> None:
         if not args.sync_m2max:
             return
-        sync_script = Path(__file__).resolve().parent / "sync_to_m2max.sh"
+        sync_script = args.sync_script if args.sync_script else (Path(__file__).resolve().parent / "sync_to_m2max.sh")
         if not sync_script.is_file():
             return
         try:
@@ -1461,9 +1741,14 @@ def main() -> None:
 
     state_con = init_state_db(args.state_db)
     if args.publish_only:
+        # Audit #R03, #R06, #R15: Filter against current authorized catalog when available AND honor --sync-m2max!
+        active_tracks: list[dict[str, Any]] | None = None
+        if args.collection_db.is_file():
+            active_tracks = load_all_library_tracks(args.collection_db, args.governance_db, include_cue=True)
         tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
-        manifest = publish_index_bundle(state_con, args.publish_dir, tag)
+        manifest = publish_index_bundle(state_con, args.publish_dir, tag, active_tracks=active_tracks)
         print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        maybe_sync_m2max()
         state_con.close()
         return
 
@@ -1477,9 +1762,6 @@ def main() -> None:
         flush=True,
     )
 
-    already_done = {r[0] for r in state_con.execute("SELECT source_entity_id FROM indexed_tracks").fetchall()}
-    already_failed = {r[0] for r in state_con.execute("SELECT source_entity_id FROM failed_tracks").fetchall()}
-
     ordered = select_priority_queue(
         all_tracks,
         heart_rec_ids,
@@ -1487,9 +1769,12 @@ def main() -> None:
         heart_artist_keys,
         limit=None if args.limit <= 0 else args.limit,
     )
-    todo = [tr for tr in ordered if tr["source_entity_id"] not in already_done and tr["source_entity_id"] not in already_failed]
+    plan = plan_incremental_work(ordered, state_con)
+    todo = plan["todo"]
     print(
-        f"[2/4] Priority target={len(ordered)}, already_indexed={len(already_done)}, remaining_todo={len(todo)}",
+        f"[2/4] Priority target={len(ordered)}, already_indexed={plan['already_indexed_count']}, "
+        f"meta_refreshed={plan['meta_updated_count']}, retried={plan['retried_count']}, "
+        f"replaced={plan['replaced_count']}, remaining_todo={len(todo)}",
         flush=True,
     )
 
@@ -1504,11 +1789,26 @@ def main() -> None:
         last_published_ok = 0
         batch_size = 32
         insert_sql = """
-            INSERT OR REPLACE INTO indexed_tracks VALUES (
-              ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+            INSERT OR REPLACE INTO indexed_tracks (
+              source_entity_id, recording_id, work_key, folded_work_key, folded_artist_key,
+              local_track_id, asset_id, is_cue_segment, cue_start_frame, cue_end_frame, cue_timebase_hz,
+              title, artists_json, album, year, duration_ms, audio_format, edition_label, label_hint,
+              relative_path, embedded_genres_json, clap_genre_raw_json, clap_vocal_raw_json,
+              clap_mood_raw_json, dsp_json, embedding_fp16, indexed_at, file_signature, meta_fingerprint
+            ) VALUES (
+              ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
             )
         """
-        fail_sql = "INSERT OR REPLACE INTO failed_tracks VALUES (?,?,?)"
+        fail_sql = """
+            INSERT INTO failed_tracks (source_entity_id, error, attempted_at, retryable, attempt_count, file_signature)
+            VALUES (?,?,?,?,1,?)
+            ON CONFLICT(source_entity_id) DO UPDATE SET
+              error = excluded.error,
+              attempted_at = excluded.attempted_at,
+              retryable = excluded.retryable,
+              attempt_count = failed_tracks.attempt_count + 1,
+              file_signature = excluded.file_signature
+        """
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             for start in range(0, len(todo), batch_size):
@@ -1516,12 +1816,20 @@ def main() -> None:
                 decoded_results = list(pool.map(decode_track_worker, chunk))
                 now_ms = int(time.time() * 1000)
                 ok_rows = []
+                ok_ids = []
                 fail_rows = []
                 for res in decoded_results:
                     item = res["item"]
                     if not res["ok"]:
                         fail_new += 1
-                        fail_rows.append((item["source_entity_id"], res["error"], now_ms))
+                        err_text = str(res["error"])[:160]
+                        fail_rows.append((
+                            item["source_entity_id"],
+                            err_text,
+                            now_ms,
+                            1 if is_retryable_decode_error(err_text) else 0,
+                            item.get("file_signature"),
+                        ))
                         continue
                     try:
                         emb_fp16, dsp, g_raw, v_raw, m_raw = engine.encode_and_analyze(
@@ -1556,14 +1864,25 @@ def main() -> None:
                             json.dumps(dsp, ensure_ascii=False),
                             emb_fp16.tobytes(),
                             now_ms,
+                            item.get("file_signature"),
+                            item.get("meta_fingerprint") or compute_track_meta_fingerprint(item),
                         ))
+                        ok_ids.append((item["source_entity_id"],))
                         ok_new += 1
                     except Exception as exc:
                         fail_new += 1
-                        fail_rows.append((item["source_entity_id"], str(exc)[:160], now_ms))
+                        err_text = str(exc)[:160]
+                        fail_rows.append((
+                            item["source_entity_id"],
+                            err_text,
+                            now_ms,
+                            1 if is_retryable_decode_error(err_text) else 0,
+                            item.get("file_signature"),
+                        ))
 
                 if ok_rows:
                     state_con.executemany(insert_sql, ok_rows)
+                    state_con.executemany("DELETE FROM failed_tracks WHERE source_entity_id = ?", ok_ids)
                 if fail_rows:
                     state_con.executemany(fail_sql, fail_rows)
                 state_con.commit()
@@ -1580,7 +1899,9 @@ def main() -> None:
                 if args.publish_every > 0 and (ok_new - last_published_ok) >= args.publish_every and (start + batch_size) < len(todo):
                     last_published_ok = ok_new
                     tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
-                    manifest = publish_index_bundle(state_con, args.publish_dir, tag)
+                    # Re-read authorized catalog at checkpoint so mid-run root revocation is respected (#R03)
+                    fresh_active = load_all_library_tracks(args.collection_db, args.governance_db, include_cue=True)
+                    manifest = publish_index_bundle(state_con, args.publish_dir, tag, active_tracks=fresh_active)
                     print(f"      [checkpoint publish] {tag} ({manifest['trackCount']} tracks)", flush=True)
                     maybe_sync_m2max()
 
@@ -1588,8 +1909,10 @@ def main() -> None:
             torch.mps.empty_cache()
 
     print("[4/4] Running 4-signal calibrated genre fusion & atomic bundle publish...", flush=True)
+    # Re-read authorized catalog before final publish so mid-run revocations/removals are excluded (#R03, #R06)
+    final_active = load_all_library_tracks(args.collection_db, args.governance_db, include_cue=True)
     tag = f"clap-dsp-v1-{time.strftime('%Y%m%d-%H%M%S')}"
-    manifest = publish_index_bundle(state_con, args.publish_dir, tag)
+    manifest = publish_index_bundle(state_con, args.publish_dir, tag, active_tracks=final_active)
     print(json.dumps(manifest, ensure_ascii=False, indent=2), flush=True)
     maybe_sync_m2max()
     state_con.close()

@@ -73,6 +73,11 @@ import { roonArtworkCache } from './roon-artwork-cache.js'
 import type { SidebarSource } from './components/navigation.js'
 import { createZoneRefreshCoordinator, resolveZoneLifecycleStatus } from './zone-lifecycle.js'
 import { usePlaybackSession, type RoonPlaybackContext } from './composables/application/usePlaybackSession.js'
+import {
+  dispatchMousaRecordingAction,
+  playAllMousaRecordingsOrchestrated,
+  type MousaPlaybackQueueDeps,
+} from './composables/application/mousaPlaybackQueue.js'
 import { playbackFailureNotice } from './playback-notice.js'
 import { useLocalPlaybackArtwork } from './composables/application/useLocalPlaybackArtwork.js'
 import { useAggregatedSearch } from './composables/application/useAggregatedSearch.js'
@@ -1936,16 +1941,18 @@ watch(
   },
 )
 
-function recordingToNeteaseTrack(recording: MousaRecordingSummary): TrackSummary | null {
-  const neteaseSource = recording.sources.find(src => src.sourceKind === 'netease' && src.playable)
-  if (!neteaseSource) return null
+let mousaMixedQueueGeneration = 0
+
+function createMousaPlaybackDeps(): MousaPlaybackQueueDeps {
   return {
-    id: neteaseSource.sourceEntityId,
-    title: recording.title,
-    artists: [...recording.artists],
-    album: recording.album ?? '',
-    durationMs: recording.durationMs ?? 0,
-    ...(recording.artworkUrl ? { artworkUrl: recording.artworkUrl } : {}),
+    getLocalLibraryPlaybackTarget: () => window.musicBridge.getLocalLibraryPlaybackTarget(),
+    getLocalLibraryTrackDetail: (trackId: string) => window.musicBridge.getLocalLibraryTrackDetail(trackId),
+    playLocalLibrarySelection: (req: LocalPlayRequest) => playback.playLocalLibrarySelection(req),
+    playNeteaseTrack: (track: TrackSummary) => playTrack(track),
+    appendNeteaseTrackSilent: (track: TrackSummary) => playback.appendTrack(track, undefined, { silent: true }),
+    beginPlaybackSession: (input) => mousaDaily35.beginPlaybackSession(input),
+    showToast: (message: string) => showToast(message),
+    recordActionError: (error: unknown) => recordActionError(error),
   }
 }
 
@@ -1953,93 +1960,8 @@ async function playMousaRecording(
   recording: MousaRecordingSummary,
   context: { origin: 'daily35' | 'heart-playlist'; issueId?: string; slotIndex?: number },
 ): Promise<void> {
-  const target = await window.musicBridge.getLocalLibraryPlaybackTarget().catch(() => null)
-  const isNativeAudioTarget = Boolean(
-    target && localWorkbenchDto.isLocalPlayTarget(target)
-    && (target.core_id === 'mousa-local-audio' || target.core_id === 'mousa-upnp'),
-  )
-  const directLocalSource = recording.sources.find(src => src.sourceKind === 'local' && src.playable && !src.isCueSegment)
-  const cueLocalSource = isNativeAudioTarget
-    ? recording.sources.find(src => src.sourceKind === 'local' && src.playable && src.isCueSegment && Boolean(src.parentTrackId))
-    : undefined
-  const preferredLocalSource = directLocalSource ?? cueLocalSource
-  const neteaseTrack = recordingToNeteaseTrack(recording)
-
-  // 在本机 USB DAC / UPnP（如 Aurender N200）下优先播本地无损或整轨 CUE，否则沿用网易云/本地单轨回退
-  const shouldUseLocalFirst = Boolean(preferredLocalSource && (isNativeAudioTarget || !neteaseTrack))
-  if (shouldUseLocalFirst && preferredLocalSource) {
-    try {
-      if (!target || !localWorkbenchDto.isLocalPlayTarget(target)) {
-        showToast('请先在顶部或设置中选择可用的播放区域（USB DAC / UPnP / Roon），再播放本地无损录音。')
-        return
-      }
-      const trackIdForDetail = preferredLocalSource.isCueSegment && preferredLocalSource.parentTrackId
-        ? preferredLocalSource.parentTrackId
-        : preferredLocalSource.sourceEntityId
-      const detail = await window.musicBridge.getLocalLibraryTrackDetail(trackIdForDetail)
-      const req: LocalPlayRequest = {
-        schema_version: '1.2',
-        request_id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `mousa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        route: 'roon_audio_input',
-        source_kind: 'local_file',
-        local_track_id: detail.track.id,
-        asset_id: detail.track.assetId,
-        expected_asset_revision: detail.asset.fileRevision,
-        target: { ...target },
-        action: 'PLAY_NOW',
-        ...(preferredLocalSource.isCueSegment && preferredLocalSource.parentTrackId
-          ? {
-              cue_segment: {
-                segment_id: preferredLocalSource.sourceEntityId,
-                start_frame: String(preferredLocalSource.cueStartFrame ?? 0),
-                ...(preferredLocalSource.cueEndFrame !== undefined && preferredLocalSource.cueEndFrame > (preferredLocalSource.cueStartFrame ?? 0)
-                  ? { end_frame_exclusive: String(preferredLocalSource.cueEndFrame) }
-                  : {}),
-                timebase_hz: preferredLocalSource.cueTimebaseHz ?? 75,
-                title: recording.title,
-                ...(recording.artists[0] ? { artist: recording.artists[0] } : {}),
-                ...(recording.album ? { album: recording.album } : {}),
-              },
-            }
-          : {}),
-      }
-      mousaDaily35.beginPlaybackSession({
-        recordingId: recording.recordingId,
-        origin: context.origin,
-        ...(context.issueId ? { issueId: context.issueId } : {}),
-        ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
-        ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
-      })
-      await playback.playLocalLibrarySelection(req)
-      return
-    } catch (error) {
-      if (!neteaseTrack) {
-        recordActionError(error)
-        return
-      }
-    }
-  }
-
-  if (neteaseTrack) {
-    mousaDaily35.beginPlaybackSession({
-      recordingId: recording.recordingId,
-      origin: context.origin,
-      ...(context.issueId ? { issueId: context.issueId } : {}),
-      ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
-      ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
-    })
-    await playTrack(neteaseTrack)
-    return
-  }
-
-  if (recording.sources.some(src => src.sourceKind === 'local' && src.isCueSegment)) {
-    showToast('该曲为整轨 CUE 分轨，请在底栏切换至「本机 USB DAC」或「UPnP 网播」即可零拆轨直放。')
-    return
-  }
-
-  showToast('该录音当前无可直播来源（仅存元数据）。')
+  mousaMixedQueueGeneration += 1
+  await dispatchMousaRecordingAction(recording, 'PLAY_NOW', context, createMousaPlaybackDeps())
 }
 
 async function playMousaDaily35Item(item: MousaDaily35Item): Promise<void> {
@@ -2214,34 +2136,19 @@ async function playAllMousaRecordings(
   shuffle: boolean,
 ): Promise<void> {
   if (!recordings.length) return
-  const list = [...recordings]
-  if (shuffle) {
-    for (let i = list.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1))
-      const tmp = list[i]!
-      list[i] = list[j]!
-      list[j] = tmp
-    }
-  }
-  const neteaseTracks = list
-    .map(recordingToNeteaseTrack)
-    .filter((t): t is TrackSummary => t !== null)
-  if (neteaseTracks.length) {
-    const firstRec = list.find(r => recordingToNeteaseTrack(r)?.id === neteaseTracks[0]!.id)
-    if (firstRec) {
-      mousaDaily35.beginPlaybackSession({
-        recordingId: firstRec.recordingId,
-        origin,
-        ...(origin === 'daily35' && mousaDaily35.daily35Issue.value?.issueId
-          ? { issueId: mousaDaily35.daily35Issue.value.issueId }
-          : {}),
-        ...(firstRec.durationMs ? { durationMs: firstRec.durationMs } : {}),
-      })
-    }
-    await playback.playTracks(neteaseTracks)
-    return
-  }
-  await playMousaRecording(list[0]!, { origin })
+  const gen = ++mousaMixedQueueGeneration
+  await playAllMousaRecordingsOrchestrated(
+    recordings,
+    origin,
+    shuffle,
+    createMousaPlaybackDeps(),
+    {
+      ...(origin === 'daily35' && mousaDaily35.daily35Issue.value?.issueId
+        ? { issueId: mousaDaily35.daily35Issue.value.issueId }
+        : {}),
+      isStillCurrent: () => gen === mousaMixedQueueGeneration,
+    },
+  )
 }
 
 async function toggleMousaDaily35Heart(item: MousaDaily35Item): Promise<void> {

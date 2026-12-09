@@ -8,11 +8,12 @@ import type {
 } from '@music-bridge/contracts';
 import { MOUSA_DAILY35_TARGET_COUNT } from '@music-bridge/contracts';
 import type { NeteasePort, PlaylistSummary, TrackSummary } from '../netease/types.js';
-import type {
-  AcousticTrackRecord,
-  AudioIndexPort,
-  AudioNeighborHit,
-  AudioSeedRef,
+import {
+  computeFoldedWorkKey,
+  type AcousticTrackRecord,
+  type AudioIndexPort,
+  type AudioNeighborHit,
+  type AudioSeedRef,
 } from './audio-index.js';
 import type { LocalCatalogCandidateTrack, LocalCatalogRecallPort } from './local-catalog-reader.js';
 import { primaryArtistKey } from './recording-identity.js';
@@ -223,6 +224,8 @@ export async function generateDaily35Plan(options: {
   localCatalog?: LocalCatalogRecallPort | undefined;
   audioIndex?: AudioIndexPort | undefined;
   nowMs: number;
+  neteaseRecallBudgetMs?: number | undefined;
+  neteasePerCallTimeoutMs?: number | undefined;
 }): Promise<Daily35GenerationOutput> {
   const {
     store,
@@ -240,7 +243,36 @@ export async function generateDaily35Plan(options: {
   } = options;
   const allowDesktopCue = targetClient === 'desktop' && options.allowDesktopCueSegments === true;
 
-  const trackHeartRecordingIds = new Set(seeds.filter(s => s.entityLevel === 'track').map(s => s.recording.recordingId));
+  const trackHeartSeeds = seeds.filter(s => s.entityLevel === 'track');
+  const trackHeartRecordingIds = new Set(trackHeartSeeds.map(s => s.recording.recordingId));
+  // Audit #R08: Build Traditional/Simplified same-recording signature index for active track hearts
+  // (preserves distinct Live / Instrumental / Cantonese-vs-Mandarin / Remix / >15s duration variants!)
+  const heartedWorkEntries = new Map<string, Array<{ markers: string; lang: string; durationMs?: number }>>();
+  for (const s of trackHeartSeeds) {
+    const fwk = computeFoldedWorkKey(s.recording.title, s.recording.artists);
+    const list = heartedWorkEntries.get(fwk) ?? [];
+    list.push({
+      markers: s.recording.versionMarkers.join(','),
+      lang: s.recording.language === 'unknown' ? '' : s.recording.language,
+      ...(s.recording.durationMs ? { durationMs: s.recording.durationMs } : {}),
+    });
+    heartedWorkEntries.set(fwk, list);
+  }
+  const matchesHeartedSameRecording = (rec: MousaRecordingSummary): boolean => {
+    if (trackHeartRecordingIds.has(rec.recordingId)) return true;
+    const fwk = computeFoldedWorkKey(rec.title, rec.artists);
+    const entries = heartedWorkEntries.get(fwk);
+    if (!entries?.length) return false;
+    const recMarkers = rec.versionMarkers.join(',');
+    const recLang = rec.language === 'unknown' ? '' : rec.language;
+    for (const h of entries) {
+      if (h.markers !== recMarkers) continue;
+      if (h.lang && recLang && h.lang !== recLang) continue;
+      if (h.durationMs && rec.durationMs && Math.abs(h.durationMs - rec.durationMs) > 15_000) continue;
+      return true;
+    }
+    return false;
+  };
   const seedArtistKeys = new Set(seeds.map(s => primaryArtistKey(s.recording.artists)));
   const seedYears = seeds.map(s => s.recording.year).filter((y): y is number => y !== undefined);
   const selectedSeeds = selectMultiClusterSeeds(seeds, 8);
@@ -263,13 +295,25 @@ export async function generateDaily35Plan(options: {
       albumSiblingAnchor?: string;
     },
   ) => {
+    // Audit #R02: ALWAYS verify valid local track ID FIRST before falling back to relativePath cross-Mac remapping!
+    // Prevents an identical relativePath in another root from overriding a valid local track ID on the same Mac.
     let resolvedTrackId = track.localTrackId;
-    if (localCatalog?.resolveByRelativePath && track.relativePath) {
-      const localHit = localCatalog.resolveByRelativePath(track.relativePath);
-      if (localHit) {
-        resolvedTrackId = localHit.trackId;
-      } else if (localCatalog.hasTrackId && !localCatalog.hasTrackId(track.localTrackId)) {
-        // Skip acoustic tracks whose NAS file is not present in this Mac's scanned collection
+    const hasDirectLocalId = Boolean(localCatalog?.hasTrackId && localCatalog.hasTrackId(track.localTrackId));
+    if (!hasDirectLocalId) {
+      if (localCatalog?.resolveByRelativePath && track.relativePath) {
+        const localHit = localCatalog.resolveByRelativePath(track.relativePath, {
+          title: track.title,
+          artists: track.artists,
+          ...(track.album ? { album: track.album } : {}),
+          ...(track.durationMs !== undefined ? { durationMs: track.durationMs } : {}),
+        });
+        if (localHit) {
+          resolvedTrackId = localHit.trackId;
+        } else if (localCatalog.hasTrackId) {
+          // Skip acoustic tracks missing from this Mac OR whose multi-root relativePath is ambiguous!
+          return;
+        }
+      } else if (localCatalog?.hasTrackId) {
         return;
       }
     }
@@ -408,8 +452,8 @@ export async function generateDaily35Plan(options: {
     },
   ) => {
     if (blockedIds.has(summary.recordingId)) return;
-    // 用户已经红心的单曲种子不占新发现位置
-    if (trackHeartRecordingIds.has(summary.recordingId)) return;
+    // 用户已经红心的单曲种子（含繁简体同版本本地锚点）不占新发现位置（Audit #R08）
+    if (matchesHeartedSameRecording(summary)) return;
     if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
 
     let draft = candidates.get(summary.recordingId);
@@ -465,6 +509,9 @@ export async function generateDaily35Plan(options: {
     title: s.recording.title,
     artists: s.recording.artists,
     ...(s.recording.album ? { album: s.recording.album } : {}),
+    versionMarkers: s.recording.versionMarkers,
+    language: s.recording.language,
+    ...(s.recording.durationMs ? { durationMs: s.recording.durationMs } : {}),
   }));
   for (const act of recentActivity) {
     if (act.replays >= 2 && !allAcousticSeedRefs.some(s => s.recordingId === act.recordingId)) {
@@ -473,6 +520,29 @@ export async function generateDaily35Plan(options: {
         title: act.title,
         artists: act.artists,
       });
+    }
+  }
+
+  // Audit #R08: Also exclude Traditional/Simplified same-recording local anchors of ALL active track hearts
+  // across every acoustic recall channel (neighbor, genre, album/label sibling)!
+  const excludeForAcoustic = new Set<string>([...blockedIds, ...trackHeartRecordingIds]);
+  if (audioIndex?.resolveSameRecordingIdsForSeeds && trackHeartSeeds.length > 0) {
+    try {
+      const heartSeedRefs: AudioSeedRef[] = trackHeartSeeds.map(s => ({
+        recordingId: s.recording.recordingId,
+        title: s.recording.title,
+        artists: s.recording.artists,
+        ...(s.recording.album ? { album: s.recording.album } : {}),
+        versionMarkers: s.recording.versionMarkers,
+        language: s.recording.language,
+        ...(s.recording.durationMs ? { durationMs: s.recording.durationMs } : {}),
+      }));
+      for (const id of audioIndex.resolveSameRecordingIdsForSeeds(heartSeedRefs)) {
+        excludeForAcoustic.add(id);
+        trackHeartRecordingIds.add(id);
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -500,7 +570,7 @@ export async function generateDaily35Plan(options: {
     }
   }
 
-  const excludeForAcoustic = new Set<string>([...blockedIds, ...trackHeartRecordingIds]);
+  // (excludeForAcoustic already populated above with blockedIds + trackHeartRecordingIds + #R08 folded anchors)
 
   // --- 通道 1：多兴趣簇 CLAP + 8 维发烧物理 DSP 声学向量近邻 ---
   if (audioIndex && allAcousticSeedRefs.length > 0) {
@@ -599,25 +669,66 @@ export async function generateDaily35Plan(options: {
   }
 
   // --- 通道 2：网易云纯物品图谱召回（严禁调用 getDailyRecommendations 个性日榜） ---
-  // 有界并发 + 严格 14s 总预算与单次 4.5s 超时隔离，防止网易云偶发慢响应拖爆桌面 45s IPC 超时
+  // Audit #R11: Hard cap on UNDERLYING in-flight provider calls (semaphore held until underlying promise settles!)
+  // so timed-out slow requests NEVER stack unbounded concurrent provider calls beyond MAX_UNDERLYING_IN_FLIGHT.
   if (netease?.configured) {
-    const NETEASE_RECALL_BUDGET_MS = 14_000;
-    const PER_CALL_MAX_MS = 4_500;
+    const NETEASE_RECALL_BUDGET_MS = options.neteaseRecallBudgetMs ?? 14_000;
+    const PER_CALL_MAX_MS = options.neteasePerCallTimeoutMs ?? 4_500;
+    const MAX_UNDERLYING_IN_FLIGHT = 4;
     const neteaseDeadline = Date.now() + NETEASE_RECALL_BUDGET_MS;
+
+    let underlyingInFlight = 0;
+    const slotWaiters: Array<() => void> = [];
+    const releaseUnderlyingSlot = (): void => {
+      underlyingInFlight = Math.max(0, underlyingInFlight - 1);
+      while (underlyingInFlight < MAX_UNDERLYING_IN_FLIGHT && slotWaiters.length > 0) {
+        const wake = slotWaiters.shift();
+        wake?.();
+      }
+    };
+    const acquireUnderlyingSlot = async (): Promise<boolean> => {
+      while (underlyingInFlight >= MAX_UNDERLYING_IN_FLIGHT) {
+        const remaining = neteaseDeadline - Date.now();
+        if (remaining <= 150) return false;
+        const woke = await new Promise<boolean>(resolve => {
+          let settled = false;
+          const finish = (ok: boolean): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(waitTimer);
+            const idx = slotWaiters.indexOf(onWake);
+            if (idx >= 0) slotWaiters.splice(idx, 1);
+            resolve(ok);
+          };
+          const onWake = (): void => finish(true);
+          slotWaiters.push(onWake);
+          const waitTimer = setTimeout(() => finish(false), Math.min(PER_CALL_MAX_MS, remaining));
+        });
+        if (!woke) return false;
+      }
+      if (neteaseDeadline - Date.now() <= 150) return false;
+      underlyingInFlight += 1;
+      return true;
+    };
 
     const callNeteaseSafe = async <T>(fn: () => Promise<T>): Promise<T | null> => {
       const remaining = neteaseDeadline - Date.now();
       if (remaining <= 150) return null;
-      const cap = Math.min(PER_CALL_MAX_MS, remaining);
+      const acquired = await acquireUnderlyingSlot();
+      if (!acquired) return null;
+      const cap = Math.min(PER_CALL_MAX_MS, Math.max(50, neteaseDeadline - Date.now()));
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const underlying = Promise.resolve()
+        .then(fn)
+        .catch(() => null)
+        .finally(() => {
+          releaseUnderlyingSlot();
+        });
       try {
         return await Promise.race([
-          fn().catch(() => null),
+          underlying,
           new Promise<null>(resolve => {
             timer = setTimeout(() => resolve(null), cap);
-            if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
-              timer.unref();
-            }
           }),
         ]);
       } catch {
@@ -982,9 +1093,14 @@ export async function generateDaily35Plan(options: {
     evidenceTags: [...entry.draft.evidenceTags].slice(0, 6),
   }));
 
+  // Audit #R04: Prioritize universally playable (non-CUE) candidates first in backupPool
+  // so mobile/Roon clients viewing a desktop-generated issue ALWAYS have non-CUE replacements ready!
+  const remainingScored = scored.filter(e => !usedIds.has(e.draft.recordingId));
+  const universalBackups = remainingScored.filter(e => isPlayableForTarget(e.draft.recording, 'mobile', false));
+  const cueOnlyBackups = remainingScored.filter(e => !isPlayableForTarget(e.draft.recording, 'mobile', false));
+  const orderedBackups = [...universalBackups, ...cueOnlyBackups];
   const backupPool: BackupCandidateRecord[] = [];
-  for (const entry of scored) {
-    if (usedIds.has(entry.draft.recordingId)) continue;
+  for (const entry of orderedBackups) {
     const tier: MousaDaily35SlotTier = entry.draft.isExplorationCandidate
       ? 'explore'
       : entry.draft.isAdjacentCandidate
@@ -1000,7 +1116,7 @@ export async function generateDaily35Plan(options: {
       evidenceTags: [...entry.draft.evidenceTags].slice(0, 6),
       score: entry.score,
     });
-    if (backupPool.length >= 60) break;
+    if (backupPool.length >= 80) break;
   }
 
   return {

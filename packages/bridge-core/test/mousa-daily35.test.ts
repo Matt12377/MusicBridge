@@ -1211,3 +1211,229 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Case 16 (Audit #R02): Same-Mac valid localTrackId takes priority over duplicate relativePath in another root; ambiguous cross-Mac path is skipped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-r02-'));
+  try {
+    writeTestAcousticBundle(dir, 'clap-dsp-r02-v1');
+    const audioIndex = new FileAudioIndexPort(dir);
+
+    // Build a catalog with TWO roots sharing the EXACT SAME relativePath `华语/陈百强/一生何求 首版/一生何求.flac`:
+    // - Root A has the TRUE track `11111111-1111-4111-8111-111111111114` (same UUID as acoustic index!)
+    // - Root B (inserted AFTER Root A!) has a DIFFERENT track `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb9` at the same relativePath!
+    const colPath = path.join(dir, 'dual-root-r02.sqlite');
+    const col = new DatabaseSync(colPath);
+    col.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT, source_root_id TEXT, relative TEXT, sha256 TEXT, data TEXT);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT, data TEXT);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT);
+    `);
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr1', JSON.stringify({ id: 'sr1', path: '/nas/rootA', authorized: true }));
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr2', JSON.stringify({ id: 'sr2', path: '/nas/rootB', authorized: true }));
+
+    const trueLocalId = '11111111-1111-4111-8111-111111111114';
+    const wrongRootId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb9';
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('a1', 'r1', 'sr1', '华语/陈百强/一生何求 首版/一生何求.flac', 'h1', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(trueLocalId, 'a1', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(trueLocalId, JSON.stringify({ fields: { title: '一生何求', artist: '陈百强' } }));
+
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('a2', 'r2', 'sr2', '华语/陈百强/一生何求 首版/一生何求.flac', 'h2', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(wrongRootId, 'a2', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(wrongRootId, JSON.stringify({ fields: { title: '另一首同名路径曲', artist: '无关艺人' } }));
+
+    // Also create a truly ambiguous duplicate path with identical metadata in two roots for cross-Mac lookup
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('amb1', 'r1', 'sr1', '华语/叶倩文/祝福经典/零时十分.flac', 'ha1', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'amb1', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('cccccccc-cccc-4ccc-8ccc-ccccccccccc1', JSON.stringify({ fields: { title: '零时十分', artist: '叶倩文' } }));
+
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('amb2', 'r2', 'sr2', '华语/叶倩文/祝福经典/零时十分.flac', 'ha2', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('cccccccc-cccc-4ccc-8ccc-ccccccccccc2', 'amb2', '{"segment":null}');
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('cccccccc-cccc-4ccc-8ccc-ccccccccccc2', JSON.stringify({ fields: { title: '零时十分', artist: '叶倩文' } }));
+    col.close();
+
+    const catalog = createReadOnlyLocalCatalogReader(colPath);
+    // Ambiguous relativePath with 2 identical candidates -> MUST return null instead of guessing!
+    assert.equal(
+      catalog.resolveByRelativePath?.('华语/叶倩文/祝福经典/零时十分.flac', { title: '零时十分', artists: ['叶倩文'] }),
+      null,
+      '无法消歧的双根重名路径必须返回 null 而非猜测任一曲目',
+    );
+
+    const store = new RecommendationsStore(':memory:');
+    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
+    const fakeNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
+    const svc = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:r02-test',
+      netease: fakeNetease.port,
+      localCatalog: catalog,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 5, 0, 0),
+    });
+
+    const issue = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    const hit = issue.items.find(i => i.recording.title === '一生何求');
+    assert.ok(hit, '一生何求应正常入选');
+    assert.equal(
+      hit!.recording.sources[0]?.sourceEntityId,
+      trueLocalId,
+      '本机有效 localTrackId 必须优先保留，绝不能被其他根的同名 relativePath 覆盖为 wrongRootId',
+    );
+    const ambItem = issue.items.find(i => i.recording.title === '零时十分');
+    assert.ok(
+      !ambItem || !ambItem.recallChannels.some(c => c === 'audio-neighbor' || c === 'album-label-sibling' || c === 'acoustic-genre'),
+      '跨机且双根同名无法消歧的声学候选项应安全跳过，绝不错配音频',
+    );
+    assert.ok(
+      !ambItem || !ambItem.recording.sources.some(s => s.sourceEntityId === '11111111-1111-4111-8111-111111111115'),
+      '绝不能把外机声学 UUID 写入结果',
+    );
+
+    audioIndex.close();
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Case 17 (Audit #R04 & #R07 & #R08): Desktop->Mobile/Roon same-day playability, same-issueId upgrade with revision slots, and Trad/Simp heart exclusion', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-r04-r07-r08-'));
+  try {
+    writeTestAcousticBundle(dir, 'clap-dsp-r04-v1');
+    const audioIndex = new FileAudioIndexPort(dir);
+    const store = new RecommendationsStore(':memory:');
+
+    // NetEase heart: Simplified '叶倩文 - 祝福' (240s); local acoustic index has Traditional '葉倩文 - 祝福' (240s)!
+    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典', 240_000);
+    const fallbackA = makeTrack('9002', '漫步人生路', '邓丽君');
+    const fallbackB = makeTrack('9003', '千千阙歌', '陈慧娴');
+    const fakeNetease = createFakeNetease({
+      likedTracks: [neteaseSeed],
+      simiSongs: { '9001': [fallbackA, fallbackB] },
+    });
+
+    // Step 1: Generate pre-index issue (revision 1)
+    const preSvc = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:r04-r07-r08',
+      netease: fakeNetease.port,
+      now: () => Date.UTC(2026, 11, 9, 2, 0, 0),
+    });
+    const rev1 = await preSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(rev1.revision, 1);
+    const originalIssueId = rev1.issueId;
+    const rev1Slot0RecId = rev1.items[0]!.recording.recordingId;
+
+    // Step 2 (#R07): Mount acoustic index -> same-day upgrade MUST preserve SAME issueId & bump revision 1->2!
+    const upgSvc = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'netease:r04-r07-r08',
+      netease: fakeNetease.port,
+      audioIndex,
+      allowDesktopCueSegments: true,
+      now: () => Date.UTC(2026, 11, 9, 3, 0, 0),
+    });
+    const deskRev2 = await upgSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+    assert.equal(deskRev2.revision, 2);
+    assert.equal(deskRev2.issueId, originalIssueId, '#R07 同日索引升级必须保持同一期号 issueId 不变');
+    const archivedSlots = store.getHistoricalRevisionSlots(originalIssueId, 1);
+    assert.equal(archivedSlots.get(0), rev1Slot0RecId, '#R07 旧修订槽位映射必须归档保留');
+
+    // Delayed offline feedback referencing original issueId & rev1 recording must still succeed cleanly
+    const delayedFb = await upgSvc.submitFeedback({
+      events: [
+        {
+          eventType: 'effective_listen',
+          recordingId: rev1Slot0RecId,
+          issueId: originalIssueId,
+          slotIndex: 0,
+          listenedMs: 95_000,
+          trackDurationMs: 220_000,
+          playbackOrigin: 'daily35',
+          idempotencyKey: `offline-fb:${originalIssueId}:0`,
+        },
+      ],
+    });
+    assert.equal(delayedFb.accepted, 1);
+
+    // Step 3 (#R08): Traditional local anchor '葉倩文 - 祝福' MUST NOT appear back in Daily 35 discovery!
+    assert.ok(
+      !deskRev2.items.some(i => i.recording.title === '祝福'),
+      '#R08 已红心种子「叶倩文/祝福」的繁体本地锚点「葉倩文/祝福」绝不能重回日榜发现位',
+    );
+    assert.ok(deskRev2.items.some(i => i.recording.title === '秋去秋来'), '桌面原生端应保留 CUE 槽位');
+
+    // Step 4 (#R04): SAME account, SAME day — now fetch from Mobile AND Roon!
+    // Must receive SAME issueId and ZERO CUE-only unplayable slots!
+    const mobView = await upgSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
+    const roonView = await upgSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'roon' });
+    assert.equal(mobView.issueId, originalIssueId);
+    assert.equal(roonView.issueId, originalIssueId);
+    const isCueOnly = (item: (typeof mobView.items)[number]) =>
+      item.recording.sources.every(s => s.sourceKind === 'local' && s.isCueSegment);
+    assert.equal(mobView.items.filter(isCueOnly).length, 0, '#R04 手机端读取桌面当日日榜时绝不能收到纯 CUE 不可播槽位');
+    assert.equal(roonView.items.filter(isCueOnly).length, 0, '#R04 Roon 端读取桌面当日日榜时绝不能收到纯 CUE 不可播槽位');
+    assert.ok(mobView.items.some(i => i.recording.title === '一生何求'), '手机端保留所有直接无损/在线可播曲目');
+
+    audioIndex.close();
+    store.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Case 18 (Audit #R11): Slow/hung NetEase provider calls obey hard underlying in-flight cap (<= 4)', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const seeds = Array.from({ length: 6 }, (_, i) => makeTrack(String(8000 + i), `慢种子${i}`, `慢艺人${i}`));
+  const baseFake = createFakeNetease({ likedTracks: seeds });
+
+  let currentInFlight = 0;
+  let peakInFlight = 0;
+  let totalStarted = 0;
+  const resolvers: Array<() => void> = [];
+
+  const hangCall = <T>(fallback: T): Promise<T> => {
+    currentInFlight += 1;
+    totalStarted += 1;
+    if (currentInFlight > peakInFlight) peakInFlight = currentInFlight;
+    return new Promise<T>(resolve => {
+      resolvers.push(() => {
+        currentInFlight -= 1;
+        resolve(fallback);
+      });
+    });
+  };
+
+  const hungNetease: NeteasePort = {
+    ...baseFake.port,
+    getSimilarTracks: () => hangCall([]),
+    getSimilarPlaylists: () => hangCall([]),
+    searchArtists: () => hangCall({ items: [], total: 0, offset: 0, limit: 2, hasMore: false }),
+    getUserPlaylists: () => hangCall([]),
+  };
+
+  const svc = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'netease:r11-hung',
+    netease: hungNetease,
+    neteaseRecallBudgetMs: 320,
+    neteasePerCallTimeoutMs: 70,
+    now: () => Date.UTC(2026, 11, 9, 6, 0, 0),
+  });
+
+  const t0 = Date.now();
+  await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+  const elapsed = Date.now() - t0;
+
+  assert.ok(elapsed < 1500, `超时预算生效，耗时应可控（实测 ${elapsed}ms）`);
+  assert.ok(peakInFlight <= 4, `#R11 底层在途网易云请求峰值不得超过并发上限 4（实测 peak=${peakInFlight}, started=${totalStarted}）`);
+  assert.ok(totalStarted <= 4, `#R11 4 个底层请求均卡死时，绝不能再派生第 5 个底层调用（实测 started=${totalStarted}）`);
+
+  // Clean up hung promises
+  for (const r of resolvers) r();
+  assert.equal(currentInFlight, 0);
+  store.close();
+});

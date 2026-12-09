@@ -27,13 +27,20 @@ export interface LocalCatalogCandidateTrack {
   artworkContentHash?: string;
 }
 
+export interface LocalCatalogRelativeHint {
+  title?: string | undefined;
+  artists?: readonly string[] | undefined;
+  album?: string | undefined;
+  durationMs?: number | undefined;
+}
+
 export interface LocalCatalogRecallPort {
   findByArtists(artistNames: readonly string[], limit: number): LocalCatalogCandidateTrack[];
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
   sampleDeepCuts(limit: number, seedHash: number): LocalCatalogCandidateTrack[];
   listAllPlayableTracks?(): readonly LocalCatalogCandidateTrack[];
   hasTrackId?(trackId: string): boolean;
-  resolveByRelativePath?(relativePath: string): {
+  resolveByRelativePath?(relativePath: string, hint?: LocalCatalogRelativeHint): {
     trackId: string;
     assetId: string;
     artworkContentHash?: string;
@@ -351,18 +358,34 @@ export function createReadOnlyLocalCatalogReader(
     });
   }
 
+  interface RelativeIndexCandidate {
+    trackId: string;
+    assetId: string;
+    isSegment: boolean;
+    titleNorm: string;
+    artistNorm: string;
+    durationMs?: number;
+  }
+
+  const normalizeDisambigText = (raw: string | undefined): string =>
+    (raw ?? '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s._\-'"`·•,，。!！?？:：;；/\\&()（）[\]【】]+/gu, '')
+      .trim();
+
   let cachedRelativeIndex: {
     trackCount: number;
     fetchedAt: number;
     trackIds: Set<string>;
-    byRelative: Map<string, { trackId: string; assetId: string }>;
+    byRelative: Map<string, RelativeIndexCandidate[]>;
   } | null = null;
 
   function loadRelativeIndex(): {
     trackIds: Set<string>;
-    byRelative: Map<string, { trackId: string; assetId: string }>;
+    byRelative: Map<string, RelativeIndexCandidate[]>;
   } {
-    const empty = { trackIds: new Set<string>(), byRelative: new Map<string, { trackId: string; assetId: string }>() };
+    const empty = { trackIds: new Set<string>(), byRelative: new Map<string, RelativeIndexCandidate[]>() };
     return withReadOnlyDb(empty, db => {
       const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
       const total = countRow?.cnt ?? 0;
@@ -371,24 +394,74 @@ export function createReadOnlyLocalCatalogReader(
         return cachedRelativeIndex;
       }
       const trackIds = new Set<string>();
-      const byRelative = new Map<string, { trackId: string; assetId: string }>();
+      const byRelative = new Map<string, RelativeIndexCandidate[]>();
       if (total > 0) {
+        // Respect authorized source roots when source_roots table exists
+        const unauthorizedSourceRoots = new Set<string>();
+        try {
+          const srRows = db.prepare('SELECT id, data FROM source_roots').all() as Array<{ id: string; data: string }>;
+          for (const sr of srRows) {
+            const parsed = safeJson<{ authorized?: unknown }>(sr.data, {});
+            if (parsed.authorized === false) unauthorizedSourceRoots.add(sr.id);
+          }
+        } catch {
+          // Minimal test schemas may omit source_roots
+        }
+
+        const assetCols = db.prepare('PRAGMA table_info(local_catalog_assets)').all() as Array<{ name: string }>;
+        const hasSourceRootId = assetCols.some(c => c.name === 'source_root_id');
+        const hasObservations = Boolean(
+          db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_observations'").get(),
+        );
         const rows = db.prepare(`
-          SELECT t.id, t.asset_id, t.data AS track_data, a.relative
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
+                 ${hasSourceRootId ? 'a.source_root_id AS source_root_id,' : 'NULL AS source_root_id,'}
+                 ${hasObservations ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id LIMIT 1) AS obs_data' : 'NULL AS obs_data'}
           FROM local_catalog_tracks t
           JOIN local_catalog_assets a ON a.id = t.asset_id
-        `).all() as Array<{ id: string; asset_id: string; track_data: string; relative: string }>;
+        `).all() as Array<{
+          id: string;
+          asset_id: string;
+          track_data: string;
+          relative: string;
+          source_root_id: string | null;
+          obs_data: string | null;
+        }>;
         for (const row of rows) {
+          if (row.source_root_id && unauthorizedSourceRoots.has(row.source_root_id)) continue;
           trackIds.add(row.id);
           if (!row.relative) continue;
           const isSegment = row.track_data.includes('"segment":{');
-          const entry = { trackId: row.id, assetId: row.asset_id };
-          const nfc = row.relative.normalize('NFC');
-          if (!byRelative.has(row.relative) || !isSegment) {
-            byRelative.set(row.relative, entry);
-          }
-          if (nfc !== row.relative && (!byRelative.has(nfc) || !isSegment)) {
-            byRelative.set(nfc, entry);
+          const obs = safeJson<{ fields?: Record<string, unknown> }>(row.obs_data, {});
+          const fields = obs.fields ?? {};
+          const rawTitle = typeof fields.title === 'string' ? fields.title : path.basename(row.relative, path.extname(row.relative));
+          const rawArtists = Array.isArray(fields.artists)
+            ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+            : [];
+          const rawArtist =
+            rawArtists[0] ??
+            (typeof fields.artist === 'string' ? fields.artist : '') ??
+            (typeof fields.albumArtist === 'string' ? fields.albumArtist : '');
+          const durRaw = fields.durationMs ?? fields.duration_ms;
+          const durationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : undefined;
+          const candidate: RelativeIndexCandidate = {
+            trackId: row.id,
+            assetId: row.asset_id,
+            isSegment,
+            titleNorm: normalizeDisambigText(rawTitle),
+            artistNorm: normalizeDisambigText(rawArtist),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          };
+          const keys = new Set<string>([row.relative, row.relative.normalize('NFC')]);
+          for (const key of keys) {
+            let list = byRelative.get(key);
+            if (!list) {
+              list = [];
+              byRelative.set(key, list);
+            }
+            if (!list.some(c => c.trackId === candidate.trackId)) {
+              list.push(candidate);
+            }
           }
         }
       }
@@ -409,15 +482,46 @@ export function createReadOnlyLocalCatalogReader(
       return loadRelativeIndex().trackIds.has(trackId);
     },
 
-    resolveByRelativePath(relativePath) {
+    resolveByRelativePath(relativePath, hint) {
       if (!relativePath) return null;
       const idx = loadRelativeIndex();
-      const hit = idx.byRelative.get(relativePath) ?? idx.byRelative.get(relativePath.normalize('NFC'));
-      if (!hit) return null;
-      const artworkContentHash = resolveSingleTrackArtworkHash(hit.trackId);
+      const rawList = idx.byRelative.get(relativePath) ?? idx.byRelative.get(relativePath.normalize('NFC'));
+      if (!rawList || rawList.length === 0) return null;
+      // Prefer non-segment full-file candidates (whole-disc parent or standalone single file)
+      const nonSegments = rawList.filter(c => !c.isSegment);
+      const pool = nonSegments.length > 0 ? nonSegments : rawList;
+
+      let chosen: RelativeIndexCandidate | null = null;
+      if (pool.length === 1) {
+        chosen = pool[0]!;
+      } else if (hint) {
+        // Audit #R02: Disambiguate multi-root duplicate relative paths strictly by metadata/duration;
+        // if still ambiguous (0 or >1 matches), return null instead of risking playing the wrong track!
+        const hintTitle = normalizeDisambigText(hint.title);
+        const hintArtist = normalizeDisambigText(hint.artists?.[0]);
+        let narrowed = pool;
+        if (hintTitle) {
+          const titleMatches = narrowed.filter(c => c.titleNorm && (c.titleNorm === hintTitle || c.titleNorm.includes(hintTitle) || hintTitle.includes(c.titleNorm)));
+          if (titleMatches.length > 0) narrowed = titleMatches;
+        }
+        if (narrowed.length > 1 && hintArtist) {
+          const artistMatches = narrowed.filter(c => c.artistNorm && (c.artistNorm === hintArtist || c.artistNorm.includes(hintArtist) || hintArtist.includes(c.artistNorm)));
+          if (artistMatches.length > 0) narrowed = artistMatches;
+        }
+        if (narrowed.length > 1 && hint.durationMs && hint.durationMs > 0) {
+          const durMatches = narrowed.filter(c => c.durationMs !== undefined && Math.abs(c.durationMs - hint.durationMs!) <= 3000);
+          if (durMatches.length > 0) narrowed = durMatches;
+        }
+        if (narrowed.length === 1) {
+          chosen = narrowed[0]!;
+        }
+      }
+
+      if (!chosen) return null;
+      const artworkContentHash = resolveSingleTrackArtworkHash(chosen.trackId);
       return {
-        trackId: hit.trackId,
-        assetId: hit.assetId,
+        trackId: chosen.trackId,
+        assetId: chosen.assetId,
         ...(artworkContentHash ? { artworkContentHash } : {}),
       };
     },

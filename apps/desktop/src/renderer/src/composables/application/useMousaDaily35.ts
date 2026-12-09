@@ -58,7 +58,12 @@ function emptyHeartsPage(): MousaHeartPlaylistPage {
   }
 }
 
-export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined) {
+export function useMousaDaily35(
+  getApi: () => MousaDaily35PublicApi | undefined,
+  options?: {
+    resolveTargetClient?: () => Promise<'desktop' | 'mobile' | 'roon'>
+  },
+) {
   const heartsPage = ref<MousaHeartPlaylistPage>(emptyHeartsPage())
   const heartsLoading = ref(false)
   const heartsSyncing = ref(false)
@@ -327,6 +332,30 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     }
   }
 
+  async function resolveDesktopTargetClient(): Promise<'desktop' | 'mobile' | 'roon'> {
+    if (options?.resolveTargetClient) {
+      try {
+        return await options.resolveTargetClient()
+      } catch {
+        return 'desktop'
+      }
+    }
+    try {
+      const target = typeof window !== 'undefined'
+        ? await window.musicBridge?.getLocalLibraryPlaybackTarget?.()
+        : null
+      if (target && typeof target === 'object' && 'core_id' in target) {
+        const coreId = (target as { core_id?: unknown }).core_id
+        if (typeof coreId === 'string' && coreId.length > 0) {
+          return coreId === 'mousa-local-audio' || coreId === 'mousa-upnp' ? 'desktop' : 'roon'
+        }
+      }
+    } catch {
+      // ignore target lookup failure -> default desktop
+    }
+    return 'desktop'
+  }
+
   async function loadDaily35(): Promise<void> {
     const api = getApi()
     if (!api) return
@@ -334,8 +363,10 @@ export function useMousaDaily35(getApi: () => MousaDaily35PublicApi | undefined)
     daily35Error.value = null
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+      // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
+      const targetClient = await resolveDesktopTargetClient()
       const [issue] = await Promise.all([
-        api.getIssue({ timeZone, targetClient: 'desktop' }),
+        api.getIssue({ timeZone, targetClient }),
         loadProfileSummary(),
       ])
       daily35Issue.value = issue

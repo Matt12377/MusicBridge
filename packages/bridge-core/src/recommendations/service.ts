@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   MousaDaily35Issue,
+  MousaDaily35Item,
   MousaFeedbackEventInput,
   MousaFeedbackResult,
   MousaHeartPlaylistPage,
@@ -48,6 +49,8 @@ export interface MousaDaily35ServiceOptions {
   audioIndex?: AudioIndexPort;
   allowDesktopCueSegments?: boolean;
   now?: () => number;
+  neteaseRecallBudgetMs?: number;
+  neteasePerCallTimeoutMs?: number;
 }
 
 export function formatServiceDate(nowMs: number, timeZone = DEFAULT_DAILY35_TIME_ZONE): string {
@@ -94,6 +97,8 @@ export class MousaDaily35Service {
   private readonly audioIndex: AudioIndexPort | undefined;
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
+  private readonly neteaseRecallBudgetMs: number | undefined;
+  private readonly neteasePerCallTimeoutMs: number | undefined;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
@@ -110,6 +115,88 @@ export class MousaDaily35Service {
     this.audioIndex = options.audioIndex;
     this.allowDesktopCueSegments = options.allowDesktopCueSegments ?? false;
     this.now = options.now ?? (() => Date.now());
+    this.neteaseRecallBudgetMs = options.neteaseRecallBudgetMs;
+    this.neteasePerCallTimeoutMs = options.neteasePerCallTimeoutMs;
+  }
+
+  /**
+   * Audit #R04: Deterministically adapt a frozen issue for clients with narrower playability
+   * (e.g. `mobile` or `roon`, which cannot play whole-disc CUE segments).
+   * Preserves the EXACT SAME `issueId`, `revision`, and order of all already-playable slots,
+   * substituting CUE-only slots from the same issue's frozen `daily35_backup_pool` (or omitting if none).
+   */
+  private isRecordingPlayableForClient(
+    recording: MousaRecordingSummary,
+    targetClient: 'desktop' | 'mobile' | 'roon',
+  ): boolean {
+    const allowCue = targetClient === 'desktop' && this.allowDesktopCueSegments;
+    return recording.sources.some(src => {
+      if (!src.playable) return false;
+      if (src.sourceKind === 'netease') return true;
+      if (src.sourceKind === 'local') {
+        if (!src.isCueSegment) return true;
+        return allowCue && Boolean(src.parentTrackId);
+      }
+      return false;
+    });
+  }
+
+  private adaptIssueForTargetClient(
+    issue: MousaDaily35Issue,
+    targetClient: 'desktop' | 'mobile' | 'roon',
+  ): MousaDaily35Issue {
+    if (issue.status !== 'ready' && issue.status !== 'stale_fallback') return issue;
+    const hasUnplayable = issue.items.some(item => !this.isRecordingPlayableForClient(item.recording, targetClient));
+    if (!hasUnplayable) return issue;
+
+    const blockedIds = this.store.getBlockedRecordingIds(issue.accountDomain);
+    const activeIds = new Set(
+      issue.items
+        .filter(item => this.isRecordingPlayableForClient(item.recording, targetClient))
+        .map(item => item.recording.recordingId),
+    );
+    const availableBackups = this.store
+      .getIssueBackupItems(issue.issueId, issue.accountDomain)
+      .filter(
+        b =>
+          !activeIds.has(b.recording.recordingId) &&
+          !blockedIds.has(b.recording.recordingId) &&
+          this.isRecordingPlayableForClient(b.recording, targetClient),
+      );
+    const usedBackupIds = new Set<string>();
+
+    const adaptedItems: MousaDaily35Item[] = [];
+    for (const item of issue.items) {
+      if (this.isRecordingPlayableForClient(item.recording, targetClient)) {
+        adaptedItems.push(item);
+        continue;
+      }
+      const pick =
+        availableBackups.find(b => b.slotTier === item.slotTier && !usedBackupIds.has(b.recording.recordingId)) ??
+        availableBackups.find(b => !usedBackupIds.has(b.recording.recordingId));
+      if (pick) {
+        usedBackupIds.add(pick.recording.recordingId);
+        activeIds.add(pick.recording.recordingId);
+        adaptedItems.push({
+          ...pick,
+          slotIndex: item.slotIndex,
+          slotTier: item.slotTier,
+        });
+      }
+    }
+
+    const tierCounts = { core: 0, adjacent: 0, explore: 0 };
+    for (const item of adaptedItems) {
+      if (item.slotTier === 'core') tierCounts.core += 1;
+      else if (item.slotTier === 'adjacent') tierCounts.adjacent += 1;
+      else tierCounts.explore += 1;
+    }
+
+    return {
+      ...issue,
+      tierCounts,
+      items: adaptedItems,
+    };
   }
 
   private resolveAccountDomain(override?: string): string {
@@ -476,16 +563,20 @@ export class MousaDaily35Service {
 
     // 若当日已出榜：如果已带声学索引版本（或当前仍无声学索引），直接返回同一期同顺序；
     // 仅当旧期无声学索引而本机刚刚接通新声学索引时，执行一次性原地升级。
+    // Audit #R04: 无论命中缓存还是合流在途生成，返回前均按 targetClient 保证每条槽位均可播！
+    const targetClient = options.targetClient ?? 'desktop';
     const liveIndexVersion = this.audioIndex?.indexVersion;
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
     const shouldUpgradeUnindexed = Boolean(existing && !existing.indexVersion && liveIndexVersion);
     if (existing && !shouldUpgradeUnindexed) {
-      return this.enrichIssueArtwork(existing);
+      return this.enrichIssueArtwork(this.adaptIssueForTargetClient(existing, targetClient));
     }
 
     const flightKey = `${accountDomain}::${recommendationDate}`;
     const pending = this.inFlightIssues.get(flightKey);
-    if (pending) return pending;
+    if (pending) {
+      return this.enrichIssueArtwork(this.adaptIssueForTargetClient(await pending, targetClient));
+    }
 
     const job = (async (): Promise<MousaDaily35Issue> => {
       if (!options.skipExternalSync) {
@@ -548,12 +639,14 @@ export class MousaDaily35Service {
           granularFeedback,
           blockedIds,
           cooldownIds,
-          targetClient: options.targetClient ?? 'desktop',
+          targetClient,
           allowDesktopCueSegments: this.allowDesktopCueSegments,
           netease: this.netease,
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
           nowMs,
+          ...(this.neteaseRecallBudgetMs !== undefined ? { neteaseRecallBudgetMs: this.neteaseRecallBudgetMs } : {}),
+          ...(this.neteasePerCallTimeoutMs !== undefined ? { neteasePerCallTimeoutMs: this.neteasePerCallTimeoutMs } : {}),
         });
 
         if (plan.items.length === 0) {
@@ -578,7 +671,8 @@ export class MousaDaily35Service {
         }
 
         return this.store.saveIssue({
-          issueId: `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
+          // Audit #R07: Keep existing issueId on in-place acoustic upgrade!
+          issueId: shouldUpgradeUnindexed && existing ? existing.issueId : `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
           accountDomain,
           recommendationDate,
           timeZone,
@@ -602,7 +696,7 @@ export class MousaDaily35Service {
 
     this.inFlightIssues.set(flightKey, job);
     try {
-      return this.enrichIssueArtwork(await job);
+      return this.enrichIssueArtwork(this.adaptIssueForTargetClient(await job, targetClient));
     } finally {
       if (this.inFlightIssues.get(flightKey) === job) {
         this.inFlightIssues.delete(flightKey);

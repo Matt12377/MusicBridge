@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { normalizeCanonicalText, stripVersionParentheticals } from './recording-identity.js';
+import {
+  computeRecordingIdentity,
+  normalizeCanonicalText,
+  stripVersionParentheticals,
+} from './recording-identity.js';
 
 export interface AudiophileDspProfile {
   subBass30_60: number;
@@ -54,6 +58,9 @@ export interface AudioSeedRef {
   title: string;
   artists: readonly string[];
   album?: string;
+  versionMarkers?: readonly string[];
+  language?: string;
+  durationMs?: number;
 }
 
 export interface AudioNeighborHit {
@@ -113,6 +120,8 @@ export interface AudioIndexPort {
   ): readonly AlbumLabelSiblingHit[];
   lookupTrackProfile?(ref: AudioSeedRef): AcousticTrackRecord | null;
   lookupBySourceEntityId?(sourceEntityId: string): AcousticTrackRecord | null;
+  /** Audit #R08: Resolve Traditional/Simplified same-recording local anchor IDs to exclude from discovery channels. */
+  resolveSameRecordingIdsForSeeds?(seeds: readonly AudioSeedRef[]): ReadonlySet<string>;
   computeSeedGenreWeights?(seeds: readonly AudioSeedRef[]): Map<string, number>;
   close?(): void;
 }
@@ -653,6 +662,55 @@ export class FileAudioIndexPort implements AudioIndexPort {
       .prepare('SELECT * FROM acoustic_tracks WHERE source_entity_id = ? LIMIT 1')
       .get(sourceEntityId) as RawAcousticRow | undefined;
     return row ? hydrateRow(row) : null;
+  }
+
+  /**
+   * Audit #R08: Resolve Traditional/Simplified same-recording local anchor `recordingId`s for hearted seeds
+   * so already-hearted tracks NEVER leak back into Daily 35 discovery channels, while strictly keeping
+   * distinct versions (Live, Instrumental, Cantonese vs Mandarin, Remix, >15s duration difference) separate.
+   */
+  resolveSameRecordingIdsForSeeds(seeds: readonly AudioSeedRef[]): ReadonlySet<string> {
+    const excluded = new Set<string>();
+    const b = this.ensureLoaded();
+    if (!b || !seeds.length) return excluded;
+    const stmt = b.db.prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ?');
+    for (const seed of seeds) {
+      if (!seed.title) continue;
+      const seedIdent = computeRecordingIdentity({
+        title: seed.title,
+        artists: seed.artists,
+        ...(seed.album ? { album: seed.album } : {}),
+        ...(seed.durationMs ? { durationMs: seed.durationMs } : {}),
+      });
+      const seedMarkers = (seed.versionMarkers ?? seedIdent.versionMarkers).join(',');
+      const seedLang = (seed.language && seed.language !== 'unknown')
+        ? seed.language
+        : (seedIdent.language !== 'unknown' ? seedIdent.language : '');
+      const fwk = computeFoldedWorkKey(seed.title, seed.artists);
+      const rows = stmt.all(fwk) as unknown as RawAcousticRow[];
+      for (const row of rows) {
+        const rec = hydrateRow(row);
+        const recIdent = computeRecordingIdentity({
+          title: rec.title,
+          artists: rec.artists,
+          ...(rec.album ? { album: rec.album } : {}),
+          ...(rec.durationMs ? { durationMs: rec.durationMs } : {}),
+        });
+        const recMarkers = recIdent.versionMarkers.join(',');
+        if (recMarkers !== seedMarkers) continue;
+        const recLang = recIdent.language !== 'unknown' ? recIdent.language : '';
+        if (seedLang && recLang && seedLang !== recLang) continue;
+        if (
+          seed.durationMs && seed.durationMs > 0 &&
+          rec.durationMs && rec.durationMs > 0 &&
+          Math.abs(seed.durationMs - rec.durationMs) > 15_000
+        ) {
+          continue;
+        }
+        excluded.add(rec.recordingId);
+      }
+    }
+    return excluded;
   }
 
   computeSeedGenreWeights(seeds: readonly AudioSeedRef[]): Map<string, number> {
