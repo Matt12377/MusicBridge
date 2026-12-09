@@ -11,6 +11,7 @@ import {
   applyAlbumMajorityConsistency,
   classifyTrackDualAxis,
   countSiblingDsfTracks,
+  inferEditionAndClassification,
   LibraryGovernanceStore,
   probeSacdIsoFile,
 } from '../src/governance/index.js';
@@ -783,4 +784,140 @@ test('Mousa 7.1.6: LoudnessBackgroundScanner dynamically scales active workers U
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('Mousa 7.1.7: Chinese albums with Japanese pressings, middle-dot ・, decorative の, glosses, or watermarks are NEVER misclassified as Japanese', () => {
+  // 1. Japanese pressing origins (`日本东芝`, `日本母带`, `日本金碟版`, `日本索尼首版`)
+  const zhao = classifyTrackDualAxis({
+    trackId: 't-zhao',
+    rootLabel: '华语',
+    relativePath: '赵传/赵传-1990《我是一只小小鸟》[滚石唱片RD-1080日本东芝1A1 TO][WAV]/01 赵传 - 我是一只小小鸟.wav',
+    title: '我是一只小小鸟',
+    artist: '赵传',
+    album: '我是一只小小鸟',
+  });
+  assert.equal(zhao?.language, 'zh-cmn');
+  const zhaoPath = inferEditionAndClassification({
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/华语',
+    relativePath: '赵传/赵传-1990《我是一只小小鸟》[滚石唱片RD-1080日本东芝1A1 TO][WAV]/01 赵传 - 我是一只小小鸟.wav',
+    title: '我是一只小小鸟',
+    artist: '赵传',
+    album: '我是一只小小鸟',
+  });
+  assert.equal(zhaoPath.language, 'zh-cmn');
+
+  const wangjie = classifyTrackDualAxis({
+    trackId: 't-wj',
+    rootLabel: '华语',
+    relativePath: '王杰/2018-模拟之声慢刻CD王杰粤语金曲[香港盛声唱片][WAV]/06 王杰 - 怒海孤鸿.wav',
+    title: '怒海孤鸿',
+    artist: '王杰',
+    album: '模拟之声慢刻CD 王杰粤语金曲[日本母带]',
+  });
+  assert.equal(wangjie?.language, 'zh-yue');
+
+  // 2. Katakana middle dot `・` (U+30FB) in Chinese titles/albums
+  const pushu = classifyTrackDualAxis({
+    trackId: 't-ps',
+    rootLabel: '华语',
+    relativePath: '朴树/好好地II/好好地.flac',
+    title: '好好地（live）',
+    artist: '朴树',
+    album: '乐人・Live：朴树“好好地II”巡回演唱会上海站(Live)',
+  });
+  assert.equal(pushu?.language, 'zh-cmn');
+
+  const aaron = classifyTrackDualAxis({
+    trackId: 't-ak',
+    rootLabel: '华语',
+    relativePath: '郭富城/愛・情大舞台（国语）/009.不尋常.flac',
+    title: '009.不尋常',
+    artist: '郭富城',
+    album: '愛・情大舞台（国语） Nicam Greatest Hits',
+  });
+  assert.equal(aaron?.language, 'zh-cmn');
+
+  // 3. Decorative `の` in Chinese album title (`愛の鳥`)
+  const andyMando = classifyTrackDualAxis({
+    trackId: 't-andy-1',
+    rootLabel: '华语',
+    relativePath: '刘德华/1996.刘德华.愛の鳥/03 刘德华 - 情未鸟.wav',
+    title: '情未鸟',
+    artist: '刘德华',
+    album: '愛の鳥',
+  });
+  assert.equal(andyMando?.language, 'zh-cmn');
+
+  // 4. Download-site watermark `ャ鑫达收藏ャ`
+  const sunlu = classifyTrackDualAxis({
+    trackId: 't-sl',
+    rootLabel: '华语',
+    relativePath: '孙露/爱的寂寞/01 原来你也在这里.wav',
+    title: '原来你也在这里',
+    artist: '孙露ャ鑫达收藏ャ',
+    album: '爱的寂寞DSDャ鑫达收藏ャ',
+  });
+  assert.equal(sunlu?.language, 'zh-cmn');
+
+  // 5. Parenthetical Japanese gloss on Chinese song & explicit Cantonese cover of Japanese song
+  const jacky = classifyTrackDualAxis({
+    trackId: 't-jacky',
+    rootLabel: '华语',
+    relativePath: '张学友/1998-友情歌岁月精选 K2HD[日本本土限量版][WAV]/01 张学友 - 离开以后(一人になっても).wav',
+    title: '离开以后(一人になっても)',
+    artist: '张学友',
+    album: '友情歌岁月精选 K2HD [日本本土限量版]',
+  });
+  assert.notEqual(jacky?.language, 'ja');
+
+  const vivianCanto = classifyTrackDualAxis({
+    trackId: 't-viv-canto',
+    rootLabel: '华语',
+    relativePath: '周慧敏/1995-眠れぬ夜EP[日本版][WAV]/04 周慧敏 - 不相信爱情 (「眠れぬ夜」粤语版本).wav',
+    title: '不相信爱情 (「眠れぬ夜」粤语版本)',
+    artist: '周慧敏',
+    album: '眠れぬ夜EP[日本版]',
+  });
+  assert.equal(vivianCanto?.language, 'zh-yue');
+
+  // 6. Genuine Japanese songs inside 华语 & 日韩 MUST still be classified accurately as `ja`!
+  const andyJa = classifyTrackDualAxis({
+    trackId: 't-andy-ja',
+    rootLabel: '华语',
+    relativePath: '刘德华/1996.刘德华.愛の鳥/01 刘德华 - もう一度抱きしめたい.wav',
+    title: 'もう一度抱きしめたい',
+    artist: '刘德华',
+    album: '愛の鳥',
+  });
+  assert.equal(andyJa?.language, 'ja');
+
+  const teresaJa = classifyTrackDualAxis({
+    trackId: 't-teresa-ja',
+    rootLabel: '华语',
+    relativePath: '邓丽君/东京夜景/001. ふるさとはどこですか.flac',
+    title: 'ふるさとはどこですか',
+    artist: '邓丽君',
+    album: '热伤！テレサテン 东京夜景',
+  });
+  assert.equal(teresaJa?.language, 'ja');
+
+  const ringoJa = classifyTrackDualAxis({
+    trackId: 't-ringo',
+    rootLabel: '日韩',
+    relativePath: '椎名林檎/2003-加爾基 精液 栗ノ花/01 宗教.flac',
+    title: '宗教',
+    artist: '椎名林檎',
+    album: '加爾基 精液 栗ノ花',
+  });
+  assert.equal(ringoJa?.language, 'ja');
+
+  const mamamooKo = classifyTrackDualAxis({
+    trackId: 't-mmm',
+    rootLabel: '日韩',
+    relativePath: 'MAMAMOO/2019-reality in BLACK/01 HIP.flac',
+    title: 'HIP',
+    artist: 'MAMAMOO',
+    album: 'reality in BLACK',
+  });
+  assert.equal(mamamooKo?.language, 'ko');
 });

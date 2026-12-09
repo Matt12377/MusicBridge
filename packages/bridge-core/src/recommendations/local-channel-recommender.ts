@@ -138,7 +138,8 @@ const AUDIOPHILE_ARTISTS = makeArtistSet([
   '降央卓玛', '黑鸭子', '龚玥', '雷婷', '谭艳', '王晰', '张玮伽', '周虹', '王闻', '陈百强',
 ]);
 
-const RE_KANA = /[\u3040-\u30ff]/u;
+// Exclude Katakana middle dot `・` (\u30FB) and prolonged mark `ー` (\u30FC) from kana detection
+const RE_KANA = /[\u3041-\u3096\u30a1-\u30f6]/u;
 const RE_HANGUL = /[\uac00-\ud7af]/u;
 const RE_HAN = /[\u4e00-\u9fff]/u;
 const RE_LATIN_WORD = /[a-z]{2,}/iu;
@@ -146,7 +147,8 @@ const RE_CANTONESE_CHAR = /[嘅喺唔冇咁佢啲咗嚟睇瞓嘢諗搵講邊度�
 const RE_CANTONESE_MARK = /(粤语|粵語|cantonese|粤版|粵版|红馆|紅館|劲歌|勁歌|香港首版|香港版|港版)/iu;
 const RE_MANDARIN_MARK = /(国语|國語|普通话|普通話|mandarin|国版|國版|台湾首版|台灣首版|台版|滚石|滾石|飞碟|飛碟|福茂)/iu;
 const RE_HK_TW_MARK = /(港台|香港|台湾|臺灣|港版|台版|宝丽金|寶麗金|新艺宝|新藝寶|滚石|滾石|飞碟|飛碟|华星|華星|上华|上華)/iu;
-const RE_JP_KR_PATH = /(日韩|日韓|日本|韩国|韓國|日语|日語|韩语|韓語|j-?pop|k-?pop|japanese|korean|anime)/iu;
+const RE_PRESSING_NOISE = /(?:日本(?:本土|限量|首|头|頭|复刻|復刻|金碟|东芝|東芝|天龙|天龍|三洋|索尼|三菱|压片|壓片|压盘|壓盤|母带|母帶|原版|版|k2hd|sacd|xrcd|shm|hqcd|sony|jvc|toshiba|denon|sanyo)[^\s\]】)）\/]*|韩德银圈版?|韩国版|韓國版)/giu;
+const RE_JP_KR_PATH = /((?:^|\/)(?:日韩|日韓|日本|韩国|韓國|日语|日語|韩语|韓語)(?:\/|$)|j-?pop|k-?pop|japanese|korean|anime)/iu;
 const RE_WESTERN_PATH = /(欧美|歐美|英文|英语|英語|western|english|billboard|grammy)/iu;
 const RE_LIVE_MARK = /(演唱会|演唱會|live|unplugged|音乐会|音樂會|现场|現場|in\s*concert|拉阔|拉闊|红馆|紅館|巡回|巡迴|实况|實況|告别|告別|acoustics?\s*live)/iu;
 const RE_AUDIOPHILE_MARK = /(sacd|xr?cd|hdcd|dxd|dsd|hqcd|k2hd|lpcd|母带|母帶|试音|試音|发烧|發燒|金碟|黑胶|黑膠|24bit|96khz|192khz|hi-?res|雨果|柏菲|瑞鸣|瑞鳴|妙音|风林|風林|天艺|天藝)/iu;
@@ -283,7 +285,7 @@ export function classifyTrackForLocalChannel(
       if (hasKana) { score += 1.0; signals.push('日语原盘'); }
       if (hasHangul) { score += 1.0; signals.push('韩语原盘'); }
       if (isJpKrArtist) { score += 0.95; signals.push('日韩代表艺人'); }
-      if (RE_JP_KR_PATH.test(fullPath) && !isCantoPrimary && !isHkBilingual && !isTwSg && !isMainland) {
+      if (RE_JP_KR_PATH.test(fullPath.replace(RE_PRESSING_NOISE, ' ')) && !/(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(fullPath) && !isCantoPrimary && !isHkBilingual && !isTwSg && !isMainland) {
         score += 0.85;
         signals.push('日韩目录');
       }

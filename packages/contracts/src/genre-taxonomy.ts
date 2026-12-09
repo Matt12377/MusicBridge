@@ -487,11 +487,71 @@ export function mapLegacyFlatGenreToDualAxis(legacyGenre: string): DualAxisClass
   }
 }
 
-const HIRAGANA_KATAKANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/u;
-const HANGUL_RE = /[\uAC00-\uD7AF\u1100-\u11FF]/u;
+// True Japanese Hiragana & Katakana letters ONLY — explicitly excludes Katakana punctuation
+// such as middle dot `・` (\u30FB), prolonged sound mark `ー` (\u30FC), and double hyphen `゠` (\u30A0)
+// which appear heavily in Chinese Qobuz/HK/TW album titles (e.g. `愛・情大舞台`, `乐人・Live`, `如果・愛`).
+const TRUE_KANA_GLOBAL_RE = /[\u3041-\u3096\u30A1-\u30F6]/gu;
+const HANGUL_GLOBAL_RE = /[\uAC00-\uD7AF]/gu;
 const CJK_RE = /[\u4E00-\u9FFF]/u;
+const RIPPER_WATERMARK_RE = /ャ[^ャ]{1,16}ャ/gu;
+// Decorative `の`/`ノ` sandwiched between Hanzi in Chinese pop titles (e.g. `愛の鳥`, `红玫瑰の盼情`, `夏の寒風`)
+const DECORATIVE_HANZI_NO_RE = /(?<=[\u4E00-\u9FFF])[のノ](?=[\u4E00-\u9FFF])/gu;
+const EXPLICIT_CANTONESE_VERSION_RE = /(?:粤语|粵語)(?:版|版本)?|cantonese/iu;
+const EXPLICIT_MANDARIN_VERSION_RE = /(?:国语|國語|普通话|普通話|中文|华语|華語)(?:版|版本)?|mandarin/iu;
+const EXPLICIT_JAPANESE_VOCAL_RE = /(?:日语|日語|日文)(?:版|版本|专辑|專輯|歌)?|[(（]\s*日\s*[)）]|[\/／]\s*日语|\bjapanese\s+ver/iu;
+const EXPLICIT_KOREAN_VOCAL_RE = /(?:韩语|韓語|韩文|韓文)(?:版|版本|专辑|專輯)?|[(（]\s*韩\s*[)）]|[\/／]\s*韩语|\bkorean\s+ver/iu;
 const CANTONESE_HINT_RE = /粤语|粵語|港版|香港版|cantonese|香港首版|宝丽金|寶麗金|新艺宝|新藝寶|滚石香港|华星|華星/iu;
 const HOKKIEN_HINT_RE = /闽南语|閩南語|台语|臺語|hokkien|taiwanese/iu;
+
+const JP_ROOT_ARTIST_OR_KEYWORD_RE =
+  /滨崎步|濱崎步|玉置浩二|中岛美雪|中島美雪|中岛美嘉|中島美嘉|久石让|久石讓|hisaishi|小田和正|宇多田|坂本龙一|坂本龍一|米津|中孝介|平原绫香|平原綾香|手嶌葵|谷村新司|德永英明|徳永英明|松任谷|山下达郎|山下達郎|竹内玛莉亚|竹內瑪莉亞|椎名林檎|东京事变|東京事變|仓木麻衣|倉木麻衣|西野加奈|蓝井艾露|藍井艾露|织部里沙|織部里沙|山冈晃|山岡晃|岛谷瞳|島谷瞳|中原明子|小野丽莎|小野麗莎|泽野弘之|澤野弘之|五轮真弓|五輪真弓|平井坚|平井堅|菊池桃子|生物股长|生物股長|吉卜力|ghibli|初音|miku|进击的巨人|進撃の巨人|尼尔|nier|日本武道|lovelive|love\s*live|akb48|aqours|afterglow|aimer|ayasa|lisa\b|radwimps|miwa\b|kokia|dj\s*okawari|yorushika|ヨルシカ|amazarashi|yui\b|rurutia|zard|x\s*japan|\bmili\b|evan\s*call|\[mora\]/iu;
+const KR_ROOT_ARTIST_OR_KEYWORD_RE =
+  /\bbts\b|blackpink|\biu\b|bigbang|\bexo\b|twice|mamamoo|t-ara|after\s*school|\brainbow\b|少女时代|少女時代|super\s*junior|shinee|2ne1|red\s*velvet|seventeen|newjeans|\bive\b|aespa|太妍|金钟国|金鐘國|申升勋|申升勳|李承哲|白智英|朴孝信/iu;
+
+export function normalizeLanguageCode(raw?: string | null): LanguageCode | undefined {
+  if (!raw) return undefined;
+  const key = raw.trim().toLowerCase();
+  if (key === 'zh') return 'zh-cmn';
+  if (key === 'yue') return 'zh-yue';
+  if (LANGUAGE_TAXONOMY.some(l => l.code === key)) return key as LanguageCode;
+  return undefined;
+}
+
+/** Count true Japanese Hiragana/Katakana letters after stripping ripper watermarks and decorative Hanzi-sandwiched `の`. */
+export function countTrueJapaneseKana(text: string): number {
+  const cleaned = text
+    .normalize('NFKC')
+    .replace(RIPPER_WATERMARK_RE, ' ')
+    .replace(DECORATIVE_HANZI_NO_RE, '');
+  const matches = cleaned.match(TRUE_KANA_GLOBAL_RE);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * In Chinese-root Japanese pressings (e.g. `离开以后(一人になっても)`, `祝您愉快(たのしくすごして)`),
+ * labels append a parenthetical Japanese translation gloss after a pure-Chinese main title.
+ * Strip that parenthetical gloss before counting kana in a track title unless the parenthetical
+ * explicitly marks a Japanese vocal version (`日语版`/`日文版`).
+ */
+function stripChineseMainTitleParenGloss(rawTitle: string): string {
+  const norm = rawTitle.normalize('NFKC').trim();
+  const parenMatch = /^([^（(]+?)\s*[(（]([^)）]+)[)）]\s*$/u.exec(norm);
+  if (!parenMatch) return norm;
+  const mainPart = parenMatch[1]!.trim();
+  const parenPart = parenMatch[2]!.trim();
+  if (EXPLICIT_JAPANESE_VOCAL_RE.test(parenPart)) return norm;
+  const mainHanzi = (mainPart.match(/[\u4E00-\u9FFF]/gu) ?? []).length;
+  if (mainHanzi >= 2 && countTrueJapaneseKana(mainPart) === 0) {
+    return mainPart;
+  }
+  return norm;
+}
+
+/** Count Korean Hangul syllables (excluding lone Jamo noise). */
+export function countHangulSyllables(text: string): number {
+  const matches = text.normalize('NFKC').match(HANGUL_GLOBAL_RE);
+  return matches ? matches.length : 0;
+}
 
 /**
  * Layer 2 prior inference from root folder name, relative path, and script/character cues.
@@ -506,7 +566,10 @@ export function inferDualAxisPriorFromPath(input: {
   const root = (input.rootLabel ?? '').normalize('NFKC');
   const rel = (input.relativePath ?? '').normalize('NFKC');
   const combinedPath = `${root}/${rel}`;
-  const textSample = `${input.title ?? ''} ${input.artist ?? ''} ${input.album ?? ''}`;
+  const rawTitle = (input.title ?? '').normalize('NFKC');
+  const rawArtist = (input.artist ?? '').normalize('NFKC');
+  const rawAlbum = (input.album ?? '').normalize('NFKC');
+  const textSample = `${rawTitle} ${rawArtist} ${rawAlbum}`;
 
   let primaryGenre: PrimaryGenreCode | undefined;
   const subGenres: string[] = [];
@@ -550,13 +613,64 @@ export function inferDualAxisPriorFromPath(input: {
     }
   }
 
-  // Language inference from script & path
+  const isChineseRoot = /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(combinedPath);
+  const isJpKrRoot = /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(combinedPath);
+
+  // Language inference from script & path (root-aware so Japanese pressings / decorative の / `・` in 华语 never leak into `ja`)
   if (!language) {
-    if (HIRAGANA_KATAKANA_RE.test(textSample)) {
+    const titleForKana = isChineseRoot ? stripChineseMainTitleParenGloss(rawTitle) : rawTitle;
+    const titleKanaCount = countTrueJapaneseKana(titleForKana);
+    const albumKanaCount = countTrueJapaneseKana(rawAlbum);
+    const allKanaCount = countTrueJapaneseKana(textSample);
+    const titleHangulCount = countHangulSyllables(rawTitle);
+    const allHangulCount = countHangulSyllables(textSample);
+
+    if (isChineseRoot) {
+      // Inside 华语/国语/粤语 libraries, pressing labels (`日本东芝`, `日本母带`, `日本版`, `韩德银圈版`),
+      // middle dots (`愛・情大舞台`, `乐人・Live`), decorative `の` (`愛の鳥`), and watermarks (`ャ鑫达收藏ャ`)
+      // MUST NOT hijack Mandarin/Cantonese albums into Japanese/Korean.
+      const hasExplicitCantoTrack = EXPLICIT_CANTONESE_VERSION_RE.test(rawTitle) || EXPLICIT_CANTONESE_VERSION_RE.test(rawAlbum);
+      const hasExplicitMandoTrack = EXPLICIT_MANDARIN_VERSION_RE.test(rawTitle) || EXPLICIT_MANDARIN_VERSION_RE.test(rawAlbum);
+      const hasExplicitJaTitle = EXPLICIT_JAPANESE_VOCAL_RE.test(rawTitle);
+      const hasExplicitJaAlbum = EXPLICIT_JAPANESE_VOCAL_RE.test(rawAlbum);
+      const hasExplicitKoTitle = EXPLICIT_KOREAN_VOCAL_RE.test(rawTitle);
+
+      if (EXPLICIT_CANTONESE_VERSION_RE.test(rawTitle)) {
+        language = 'zh-yue';
+        region = '香港';
+        confidence = Math.max(confidence, 0.88);
+      } else if (EXPLICIT_MANDARIN_VERSION_RE.test(rawTitle)) {
+        language = 'zh-cmn';
+        confidence = Math.max(confidence, 0.88);
+      } else if (hasExplicitJaTitle || titleKanaCount >= 2) {
+        language = 'ja';
+        region = '日本';
+        confidence = Math.max(confidence, 0.86);
+      } else if (hasExplicitKoTitle || titleHangulCount >= 2) {
+        language = 'ko';
+        region = '韩国';
+        confidence = Math.max(confidence, 0.86);
+      } else if ((hasExplicitJaAlbum || albumKanaCount >= 4) && !hasExplicitCantoTrack && !hasExplicitMandoTrack) {
+        language = 'ja';
+        region = '日本';
+        confidence = Math.max(confidence, 0.82);
+      } else if (HOKKIEN_HINT_RE.test(`${combinedPath} ${textSample}`)) {
+        language = 'zh-nan';
+        region = '台湾';
+        confidence = Math.max(confidence, 0.84);
+      } else if (CANTONESE_HINT_RE.test(`${combinedPath} ${textSample}`) && !hasExplicitMandoTrack) {
+        language = 'zh-yue';
+        region = '香港';
+        confidence = Math.max(confidence, 0.82);
+      } else {
+        language = 'zh-cmn';
+        confidence = Math.max(confidence, 0.8);
+      }
+    } else if (allKanaCount >= 1) {
       language = 'ja';
       region = '日本';
       confidence = Math.max(confidence, 0.88);
-    } else if (HANGUL_RE.test(textSample)) {
+    } else if (allHangulCount >= 1) {
       language = 'ko';
       region = '韩国';
       confidence = Math.max(confidence, 0.88);
@@ -568,9 +682,6 @@ export function inferDualAxisPriorFromPath(input: {
       language = 'zh-yue';
       region = '香港';
       confidence = Math.max(confidence, 0.82);
-    } else if (/(?:^|\/)(?:华语|華語|国语|國語)(?:\/|$)/iu.test(combinedPath)) {
-      language = 'zh-cmn';
-      confidence = Math.max(confidence, 0.76);
     } else if (/(?:^|\/)(?:欧美|歐美)(?:\/|$)/iu.test(combinedPath)) {
       if (/[àâçéèêëîïôùûüÿæœ]|céline|dion|chanson/iu.test(`${combinedPath} ${textSample}`)) {
         language = 'eu-other';
@@ -582,15 +693,15 @@ export function inferDualAxisPriorFromPath(input: {
         language = 'en';
       }
       confidence = Math.max(confidence, 0.76);
-    } else if (/(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(combinedPath)) {
+    } else if (isJpKrRoot) {
       // Distinguish Japanese vs Korean inside 日韩 when script isn't kana/hangul
-      if (/滨崎步|濱崎步|玉置浩二|中岛美雪|中島美雪|久石让|小田和正|宇多田|坂本龙一|米津|中孝介|平原绫香|手嶌葵|谷村新司|德永英明|松任谷|山下达郎|竹内玛莉亚|yui|rurutia|zard|x\s*japan/iu.test(combinedPath)) {
-        language = 'ja';
-        region = '日本';
-        confidence = Math.max(confidence, 0.84);
-      } else if (/bts|blackpink|iu\b|bigbang|exo|twice|太妍|金钟国|申升勋|李承哲|白智英|朴孝信/iu.test(combinedPath)) {
+      if (KR_ROOT_ARTIST_OR_KEYWORD_RE.test(`${combinedPath} ${textSample}`)) {
         language = 'ko';
         region = '韩国';
+        confidence = Math.max(confidence, 0.84);
+      } else if (JP_ROOT_ARTIST_OR_KEYWORD_RE.test(`${combinedPath} ${textSample}`)) {
+        language = 'ja';
+        region = '日本';
         confidence = Math.max(confidence, 0.84);
       }
     } else if (CJK_RE.test(textSample)) {

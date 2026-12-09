@@ -35,7 +35,15 @@ const COMPILATION_RE = /(?:精选|精選|金曲|全集|珍藏|大全|best\s*of|g
 
 const CANTO_RE = /(?:粤语|粵語|香港|红馆|紅館|cantonese|粤\b)/iu;
 const MANDO_RE = /(?:国语|國語|普通话|mandarin|台湾|台灣)/iu;
-const JPKR_RE = /(?:[\u3040-\u30ff]|[\uac00-\ud7af]|日韩|日语|韩语|日本|韩国|j-?pop|k-?pop)/iu;
+// Exclude Japanese/Korean audiophile pressing & mastering origin phrases (e.g. 日本东芝1A1, 日本母带, 日本金碟版, 韩德银圈版)
+// so Chinese albums pressed in Japan/Korea are NEVER tagged as Japanese/Korean language!
+const PRESSING_ORIGIN_NOISE_RE = /(?:日本(?:本土|限量|首|头|頭|复刻|復刻|金碟|东芝|東芝|天龙|天龍|三洋|索尼|三菱|压片|壓片|压盘|壓盤|母带|母帶|原版|纸套|紙套|黑胶|黑膠|版|k2hd|sacd|xrcd|shm|hqcd|sony|jvc|toshiba|denon|sanyo|1a1)[^\s\]】)）\/]*|韩德银圈版?|韓德銀圈版?|韩国首版|韩国版|韓國版|日版|日压|日壓|日首版)/giu;
+const RIPPER_WATERMARK_NOISE_RE = /ャ[^ャ]{1,16}ャ/gu;
+const DECORATIVE_NO_RE = /(?<=[\u4e00-\u9fff])[のノ](?=[\u4e00-\u9fff])/gu;
+const TRUE_KANA_RE = /[\u3041-\u3096\u30a1-\u30f6]/gu;
+const TRUE_HANGUL_RE = /[\uac00-\ud7af]/gu;
+const JPKR_PATH_RE = /(?:(?:^|\/)(?:日韩|日韓|日语|日語|韩语|韓語)(?:\/|$)|(?:日语|日語|日文|韩语|韓語|韩文)(?:版|版本|专辑|專輯)?|[(（]\s*[日韩韓]\s*[)）]|[\/／]\s*(?:日语|韩语)|\bj-?pop\b|\bk-?pop\b)/iu;
+const CHINESE_ROOT_PATH_RE = /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu;
 const WESTERN_RE = /(?:欧美|歐美|英文|english|western)/iu;
 
 // 发烧版别 / 压盘 / 高解析规格词典（Roon 同款独立版本徽章提取）
@@ -200,20 +208,47 @@ export function inferEditionAndClassification(input: {
 
   let language: string | undefined;
   let region: string | undefined;
-  if (JPKR_RE.test(full)) {
-    language = /[\uac00-\ud7af]|韩/u.test(full) ? 'ko' : 'ja';
+  const fullPathForRoot = `${input.rootPath ?? ''}/${input.relativePath}`.normalize('NFKC');
+  const isChineseRoot = CHINESE_ROOT_PATH_RE.test(fullPathForRoot);
+  const cleanFullForLang = full
+    .normalize('NFKC')
+    .replace(PRESSING_ORIGIN_NOISE_RE, ' ')
+    .replace(RIPPER_WATERMARK_NOISE_RE, ' ')
+    .replace(DECORATIVE_NO_RE, '');
+  const cleanTitle = (input.title ?? '')
+    .normalize('NFKC')
+    .replace(RIPPER_WATERMARK_NOISE_RE, ' ')
+    .replace(DECORATIVE_NO_RE, '');
+  const titleKanaCnt = (cleanTitle.match(TRUE_KANA_RE) ?? []).length;
+  const titleHangulCnt = (cleanTitle.match(TRUE_HANGUL_RE) ?? []).length;
+  const fullKanaCnt = (cleanFullForLang.match(TRUE_KANA_RE) ?? []).length;
+  const fullHangulCnt = (cleanFullForLang.match(TRUE_HANGUL_RE) ?? []).length;
+
+  const isExplicitJpKr = isChineseRoot
+    ? (
+        /(?:日语|日語|日文|韩语|韓語|韩文)(?:版|版本)?|[(（]\s*[日韩韓]\s*[)）]|[\/／]\s*(?:日语|韩语)/iu.test(cleanTitle)
+        || titleKanaCnt >= 2
+        || titleHangulCnt >= 2
+      ) && !/(?:粤语|粵語|国语|國語|中文|华语)(?:版|版本)/iu.test(cleanTitle)
+    : (JPKR_PATH_RE.test(cleanFullForLang) || fullKanaCnt >= 1 || fullHangulCnt >= 1);
+
+  if (isExplicitJpKr) {
+    const isKo = isChineseRoot
+      ? (titleHangulCnt >= 2 || /韩语|韓語|韩文|[(（]韩[)）]/iu.test(cleanTitle))
+      : (fullHangulCnt >= 1 || /韩语|韓語|韩文|k-?pop/iu.test(cleanFullForLang));
+    language = isKo ? 'ko' : 'ja';
     region = 'jp-kr';
-  } else if (CANTO_RE.test(full)) {
-    language = 'yue';
+  } else if (CANTO_RE.test(cleanFullForLang) && !/(?:国语|國語|普通话|mandarin)/iu.test(cleanTitle)) {
+    language = 'zh-yue';
     region = 'hk-tw';
-  } else if (MANDO_RE.test(full)) {
-    language = 'zh';
-    region = /台湾|台灣/u.test(full) ? 'hk-tw' : 'cn';
-  } else if (WESTERN_RE.test(full)) {
+  } else if (MANDO_RE.test(cleanFullForLang)) {
+    language = 'zh-cmn';
+    region = /台湾|台灣/u.test(cleanFullForLang) ? 'hk-tw' : 'cn';
+  } else if (WESTERN_RE.test(cleanFullForLang) && !isChineseRoot) {
     language = 'en';
     region = 'western';
-  } else if (/[\u4e00-\u9fff]/u.test(`${input.title ?? ''}${input.artist ?? ''}${input.album ?? ''}`)) {
-    language = 'zh';
+  } else if (isChineseRoot || /[\u4e00-\u9fff]/u.test(`${input.title ?? ''}${input.artist ?? ''}${input.album ?? ''}`)) {
+    language = 'zh-cmn';
     region = 'hk-tw';
   } else if (/^[A-Za-z0-9\s\-'.,!?()&]+$/u.test(`${input.title ?? ''} ${input.artist ?? ''}`.trim())) {
     language = 'en';

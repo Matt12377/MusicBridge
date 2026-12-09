@@ -15,6 +15,7 @@ import {
   type PrimaryGenreCode,
   inferDualAxisPriorFromPath,
   mapLegacyFlatGenreToDualAxis,
+  normalizeLanguageCode,
   normalizeRawGenreList,
 } from '@music-bridge/contracts';
 
@@ -108,12 +109,13 @@ export function classifyTrackDualAxis(input: TrackGenreInput): DualAxisClassific
     }
   }
 
+  const existingNormalizedLang = normalizeLanguageCode(input.existingOverlay?.language);
   const language: LanguageCode | undefined =
-    (prior?.language && prior.confidence >= 0.82 ? prior.language : undefined)
+    (prior?.language && prior.confidence >= 0.8 ? prior.language : undefined)
     ?? embedded?.language
     ?? prior?.language
     ?? acoustic?.language
-    ?? (input.existingOverlay?.language as LanguageCode | undefined);
+    ?? existingNormalizedLang;
 
   const region: string | undefined =
     prior?.region

@@ -55,6 +55,7 @@ import {
   LANGUAGE_TAXONOMY,
   getLanguageLabel,
   getPrimaryGenreLabel,
+  normalizeLanguageCode,
 } from '@music-bridge/contracts';
 import {
   applyAlbumMajorityConsistency,
@@ -2256,11 +2257,19 @@ export class LibraryGovernanceService {
       if (overlappedRootIds.has(t.rootId)) continue;
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
-      if (ov?.primaryGenre && ov.language) {
+      const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+      const isManualOverlay = ov?.genreSource === 'manual' || ov?.ruleSource === 'manual' || ov?.ruleSource === 'manual-genre-batch';
+      const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
+      const hasSuspectAutoJpKrInChineseRoot =
+        !isManualOverlay
+        && (
+          ((ov?.language === 'ja' || ov?.language === 'ko') && /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(rootLabel))
+          || (ov?.language === 'ko' && ov?.ruleSource === 'path-sibling-infer' && /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(rootLabel))
+        );
+      if (ov?.primaryGenre && ov.language && !hasLegacyShortLang && !hasSuspectAutoJpKrInChineseRoot) {
         classifiedGenreCount += 1;
         continue;
       }
-      const rootLabel = rootsById.get(t.rootId)?.label ?? '';
       let list = byDirForGenre.get(t.dirKey);
       if (!list) { list = []; byDirForGenre.set(t.dirKey, list); }
       list.push({
@@ -5216,9 +5225,21 @@ export class LibraryGovernanceService {
     genreSource?: string;
   } {
     const ov = overlays.get(t.trackId);
-    if (ov?.primaryGenre && ov.language) {
+    const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+    const isManualOverlay = ov?.genreSource === 'manual' || ov?.ruleSource === 'manual' || ov?.ruleSource === 'manual-genre-batch';
+    const normOvLang = normalizeLanguageCode(ov?.language);
+    // Self-heal stale automatic `ja`/`ko` tags inside `华语` roots (caused in <=7.1.6 by `[日本东芝]/[日本母带]` pressings, `・`, or decorative `の`)
+    // AND stale `path-sibling-infer` `ko` tags inside `日韩` roots (caused by matching `韩` inside folder name `日韩`)
+    const suspectStaleAutoJpKr =
+      !isManualOverlay
+      && (
+        ((normOvLang === 'ja' || normOvLang === 'ko') && /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(rootLabel))
+        || (normOvLang === 'ko' && ov?.ruleSource === 'path-sibling-infer' && /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(rootLabel))
+      );
+
+    if (ov?.primaryGenre && normOvLang && !suspectStaleAutoJpKr) {
       return {
-        language: ov.language as LanguageCode,
+        language: normOvLang,
         ...(ov.region ? { region: ov.region } : {}),
         primaryGenre: ov.primaryGenre as PrimaryGenreCode,
         subGenres: ov.subGenres ?? [],
@@ -5226,7 +5247,6 @@ export class LibraryGovernanceService {
         ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
       };
     }
-    const rootLabel = rootsById.get(t.rootId)?.label ?? '';
     const inferred = classifyTrackDualAxis({
       trackId: t.trackId,
       rootLabel,
@@ -5238,20 +5258,22 @@ export class LibraryGovernanceService {
         existingOverlay: {
           ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
           ...(ov.subGenres ? { subGenres: ov.subGenres } : {}),
-          ...(ov.language ? { language: ov.language } : {}),
+          ...(!suspectStaleAutoJpKr && normOvLang ? { language: normOvLang } : {}),
           ...(ov.region ? { region: ov.region } : {}),
           ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
           ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
         },
       } : {}),
     });
+    const finalPrimary = (ov?.primaryGenre as PrimaryGenreCode | undefined) ?? inferred?.primaryGenre;
+    const finalSubs = ov?.subGenres?.length ? ov.subGenres : (inferred?.subGenres ?? []);
     return {
-      ...(inferred?.language ? { language: inferred.language } : {}),
-      ...(inferred?.region ? { region: inferred.region } : {}),
-      ...(inferred?.primaryGenre ? { primaryGenre: inferred.primaryGenre } : {}),
-      subGenres: inferred?.subGenres ?? [],
-      ...(inferred?.confidence !== undefined ? { genreConfidence: inferred.confidence } : {}),
-      ...(inferred?.source ? { genreSource: inferred.source } : {}),
+      ...(inferred?.language ? { language: inferred.language } : (!suspectStaleAutoJpKr && normOvLang ? { language: normOvLang } : {})),
+      ...(inferred?.region ? { region: inferred.region } : (ov?.region ? { region: ov.region } : {})),
+      ...(finalPrimary ? { primaryGenre: finalPrimary } : {}),
+      subGenres: finalSubs,
+      ...(inferred?.confidence !== undefined ? { genreConfidence: inferred.confidence } : (ov?.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {})),
+      ...(inferred?.source ? { genreSource: inferred.source } : (ov?.genreSource ? { genreSource: ov.genreSource } : {})),
     };
   }
 
@@ -5321,7 +5343,16 @@ export class LibraryGovernanceService {
       this.store.getAllSacdMasters().map(m => `${m.rootId}\0${m.albumDir.normalize('NFC')}`),
     );
     const q = (input.query ?? '').trim().toLowerCase();
-    const matched: LibraryGovernanceFacetTrackItem[] = [];
+    const matched: Array<{ item: LibraryGovernanceFacetTrackItem; nativeRootRank: number }> = [];
+
+    const rootMatchesSelectedLanguage = (rootLabel: string, lang?: string): number => {
+      if (!lang) return 0;
+      if ((lang === 'ja' || lang === 'ko') && /日韩|日韓|日本|韩国|韓國|日语|韩语/iu.test(rootLabel)) return 2;
+      if ((lang === 'zh-cmn' || lang === 'zh-yue' || lang === 'zh-nan') && /华语|華語|国语|國語|粤语|粵語/iu.test(rootLabel)) return 2;
+      if (lang === 'en' && /欧美|歐美|英文/iu.test(rootLabel)) return 2;
+      if (lang === 'instrumental' && /古典|纯音乐|純音樂|器乐|classical/iu.test(rootLabel)) return 2;
+      return 1;
+    };
 
     for (const t of snap.tracksById.values()) {
       const ov = overlays.get(t.trackId);
@@ -5339,22 +5370,33 @@ export class LibraryGovernanceService {
       }
       const dur = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
       const albumDir = getRelativeDir(t.relative).normalize('NFC');
+      const rootLabel = snap.rootsById.get(t.rootId)?.label ?? '';
       matched.push({
-        trackId: t.trackId,
-        rootId: t.rootId,
-        relativePath: t.relative,
-        title,
-        artist,
-        album,
-        ...(ov?.year ?? t.rawYear ? { year: ov?.year ?? t.rawYear } : {}),
-        audioFormat: t.audioFormat,
-        ...(dur !== undefined ? { durationMs: dur } : {}),
-        ...(eff.language ? { language: eff.language } : {}),
-        ...(eff.primaryGenre ? { primaryGenre: eff.primaryGenre } : {}),
-        subGenres: eff.subGenres,
-        ...(eff.genreConfidence !== undefined ? { genreConfidence: eff.genreConfidence } : {}),
-        ...(eff.genreSource ? { genreSource: eff.genreSource } : {}),
-        hasLinkedSacdMaster: sacdDirs.has(`${t.rootId}\0${albumDir}`),
+        nativeRootRank: rootMatchesSelectedLanguage(rootLabel, input.language),
+        item: {
+          trackId: t.trackId,
+          rootId: t.rootId,
+          relativePath: t.relative,
+          title,
+          artist,
+          album,
+          ...(ov?.year ?? t.rawYear ? { year: ov?.year ?? t.rawYear } : {}),
+          audioFormat: t.audioFormat,
+          ...(dur !== undefined ? { durationMs: dur } : {}),
+          ...(eff.language ? { language: eff.language } : {}),
+          ...(eff.primaryGenre ? { primaryGenre: eff.primaryGenre } : {}),
+          subGenres: eff.subGenres,
+          ...(eff.genreConfidence !== undefined ? { genreConfidence: eff.genreConfidence } : {}),
+          ...(eff.genreSource ? { genreSource: eff.genreSource } : {}),
+          hasLinkedSacdMaster: sacdDirs.has(`${t.rootId}\0${albumDir}`),
+        },
+      });
+    }
+
+    if (input.language) {
+      matched.sort((a, b) => {
+        if (b.nativeRootRank !== a.nativeRootRank) return b.nativeRootRank - a.nativeRootRank;
+        return (b.item.genreConfidence ?? 0) - (a.item.genreConfidence ?? 0);
       });
     }
 
@@ -5364,7 +5406,7 @@ export class LibraryGovernanceService {
       total: matched.length,
       offset,
       limit,
-      items: matched.slice(offset, offset + limit),
+      items: matched.slice(offset, offset + limit).map(m => m.item),
     };
   }
 
