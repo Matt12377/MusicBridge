@@ -30,7 +30,7 @@ class EbuR128Analyzer {
   LoudnessResult finalize() const;
 
  private:
-  void updateTruePeak(double sample, std::array<double, 16>& hist, double& maxPeak) const;
+  void updateTruePeak(double sample, std::array<double, 16>& hist, size_t& pos, int& hot, double& maxPeak) const noexcept;
 
   uint32_t sampleRateHz_ = 48000;
   bool monoSource_ = false;
@@ -48,8 +48,13 @@ class EbuR128Analyzer {
 
   // 4x oversampling 16-tap polyphase FIR for True Peak detection (exact symmetric Blackman window)
   std::array<std::array<double, 16>, 4> tpCoeffs_{};
+  double tpMaxL1_ = 1.0;
   std::array<double, 16> tpHistL_{};
   std::array<double, 16> tpHistR_{};
+  size_t tpPosL_ = 0;
+  size_t tpPosR_ = 0;
+  int tpHotL_ = 0;
+  int tpHotR_ = 0;
   double maxTruePeak_ = 0.0;
   uint64_t totalFrames_ = 0;
 };

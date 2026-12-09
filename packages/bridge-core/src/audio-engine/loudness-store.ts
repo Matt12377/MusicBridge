@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AudioDspConfig, AudioLoudnessStatus } from '@music-bridge/contracts';
@@ -464,6 +465,33 @@ export class AudioLoudnessStore {
     return imported;
   }
 
+  getAllTrackCheckIndex(): {
+    byTrackKey: Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>;
+    byRelativePath: Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT track_key, relative_path, file_signature,
+                CASE WHEN block_histogram_json IS NOT NULL AND length(block_histogram_json) > 2 THEN 1 ELSE 0 END AS has_hist
+           FROM track_loudness`,
+      )
+      .all() as Array<{ track_key: string; relative_path: string | null; file_signature: string; has_hist: number }>;
+    const byTrackKey = new Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>();
+    const byRelativePath = new Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>();
+    for (const r of rows) {
+      const entry = {
+        trackKey: r.track_key,
+        fileSignature: r.file_signature,
+        hasHistogram: r.has_hist === 1,
+      };
+      byTrackKey.set(r.track_key, entry);
+      if (r.relative_path) {
+        byRelativePath.set(r.relative_path, entry);
+      }
+    }
+    return { byTrackKey, byRelativePath };
+  }
+
   getStats(): { analyzedTracks: number; albumCount: number } {
     const row = this.db
       .prepare(`SELECT COUNT(*) AS tracks, COUNT(DISTINCT album_key) AS albums FROM track_loudness`)
@@ -490,6 +518,7 @@ export class LoudnessBackgroundScanner {
   private totalTracks = 0;
   private pendingTracks = 0;
   private currentTrackTitle: string | null = null;
+  private lastStatusEmitAt = 0;
 
   constructor(
     private readonly store: AudioLoudnessStore,
@@ -498,7 +527,15 @@ export class LoudnessBackgroundScanner {
     private readonly onStatusChange?: (status: AudioLoudnessStatus) => void,
     private readonly shouldYield?: () => boolean,
     private readonly getFfmpegPath?: () => string | null,
+    private readonly concurrency?: number,
   ) {}
+
+  private emitStatus(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastStatusEmitAt < 400) return;
+    this.lastStatusEmitAt = now;
+    this.onStatusChange?.(this.getStatus());
+  }
 
   getStatus(): AudioLoudnessStatus {
     const stats = this.store.getStats();
@@ -575,11 +612,12 @@ export class LoudnessBackgroundScanner {
     if (signal.aborted) return;
     this.totalTracks = candidates.length;
 
+    const { byTrackKey, byRelativePath } = this.store.getAllTrackCheckIndex();
     const toAnalyze: LoudnessScanCandidate[] = [];
     for (const c of candidates) {
       const existing =
-        this.store.getTrack(c.trackKey) ??
-        (c.relativePath ? this.store.getTrackByRelativePath(c.relativePath) : null);
+        byTrackKey.get(c.trackKey) ??
+        (c.relativePath ? byRelativePath.get(c.relativePath.normalize('NFC')) ?? byRelativePath.get(c.relativePath) : undefined);
       if (!existing) {
         toAnalyze.push(c);
       } else if (existing.fileSignature === 'snapshot-synced') {
@@ -588,69 +626,78 @@ export class LoudnessBackgroundScanner {
         if (c.fileSignature && c.fileSignature !== 'snapshot-synced') {
           this.store.bindFileSignature(existing.trackKey, c.fileSignature);
           if (existing.trackKey !== c.trackKey) {
-            this.store.upsertTrack({
-              ...existing,
-              trackKey: c.trackKey,
-              albumKey: c.albumKey || existing.albumKey,
-              relativePath: c.relativePath ?? existing.relativePath ?? null,
-              fileSignature: c.fileSignature,
-            });
+            const fullExisting = this.store.getTrack(existing.trackKey);
+            if (fullExisting) {
+              this.store.upsertTrack({
+                ...fullExisting,
+                trackKey: c.trackKey,
+                albumKey: c.albumKey || fullExisting.albumKey,
+                relativePath: c.relativePath ?? fullExisting.relativePath ?? null,
+                fileSignature: c.fileSignature,
+              });
+            }
           }
         }
-      } else if (
-        existing.fileSignature !== c.fileSignature ||
-        !existing.blockHistogram ||
-        existing.blockHistogram.length === 0
-      ) {
+      } else if (existing.fileSignature !== c.fileSignature || !existing.hasHistogram) {
         // Audit D05 / #16: Re-analyze when local file signature changes OR when a master replacement
         // cleared stale block histograms and needs fresh BS.1770-4 block energy bins.
         toAnalyze.push(c);
       }
     }
     this.pendingTracks = toAnalyze.length;
-    this.onStatusChange?.(this.getStatus());
+    this.emitStatus(true);
+    if (toAnalyze.length === 0) return;
 
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+    const defaultWorkers = Math.min(6, Math.max(2, Math.floor(os.cpus().length / 4)));
+    const workerCount = Math.min(
+      toAnalyze.length,
+      Math.max(1, Math.min(8, this.concurrency ?? defaultWorkers)),
+    );
 
-    for (const item of toAnalyze) {
-      if (signal.aborted) break;
+    let nextIdx = 0;
+    const runWorker = async (): Promise<void> => {
+      while (!signal.aborted) {
+        // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
+        if (this.shouldYield?.()) {
+          this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
+          this.emitStatus();
+          await this.sleepCancellable(600, signal);
+          continue;
+        }
+        const idx = nextIdx++;
+        if (idx >= toAnalyze.length) break;
+        const item = toAnalyze[idx]!;
+        this.currentTrackTitle = item.title;
+        this.emitStatus();
 
-      // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
-      while (!signal.aborted && this.shouldYield?.()) {
-        this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
-        this.onStatusChange?.(this.getStatus());
-        await this.sleepCancellable(800, signal);
-      }
-      if (signal.aborted) break;
-
-      this.currentTrackTitle = item.title;
-      this.onStatusChange?.(this.getStatus());
-
-      const measured = await this.engine.analyzeLoudnessFile(item.filePath, {
-        ...(item.startMs !== undefined ? { startMs: item.startMs } : {}),
-        ...(item.endMs !== undefined ? { endMs: item.endMs } : {}),
-        ...(ffmpegPath ? { ffmpegPath } : {}),
-        signal,
-      });
-      if (signal.aborted) break;
-      if (measured) {
-        this.store.upsertTrack({
-          trackKey: item.trackKey,
-          albumKey: item.albumKey,
-          relativePath: item.relativePath ?? null,
-          fileSignature: item.fileSignature,
-          integratedLufs: measured.integratedLufs,
-          truePeakDbtp: measured.truePeakDbtp,
-          sampleRateHz: measured.sampleRateHz,
-          durationMs: measured.durationMs,
-          analyzedAt: new Date().toISOString(),
-          ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
+        const measured = await this.engine.analyzeLoudnessFile(item.filePath, {
+          ...(item.startMs !== undefined ? { startMs: item.startMs } : {}),
+          ...(item.endMs !== undefined ? { endMs: item.endMs } : {}),
+          ...(ffmpegPath ? { ffmpegPath } : {}),
+          signal,
         });
+        if (signal.aborted) break;
+        if (measured) {
+          this.store.upsertTrack({
+            trackKey: item.trackKey,
+            albumKey: item.albumKey,
+            relativePath: item.relativePath ?? null,
+            fileSignature: item.fileSignature,
+            integratedLufs: measured.integratedLufs,
+            truePeakDbtp: measured.truePeakDbtp,
+            sampleRateHz: measured.sampleRateHz,
+            durationMs: measured.durationMs,
+            analyzedAt: new Date().toISOString(),
+            ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
+          });
+        }
+        this.pendingTracks = Math.max(0, this.pendingTracks - 1);
+        this.emitStatus();
       }
-      this.pendingTracks = Math.max(0, this.pendingTracks - 1);
-      this.onStatusChange?.(this.getStatus());
+    };
 
-      await this.sleepCancellable(150, signal);
-    }
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    this.emitStatus(true);
   }
 }

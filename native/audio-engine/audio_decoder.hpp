@@ -106,9 +106,14 @@ class LocalFileReader final : public RandomAccessReader {
   void cancel() override { cancelled_.store(true, std::memory_order_relaxed); }
 
  private:
+  static constexpr size_t kReadAheadBytes = 256 * 1024;
   int fd_ = -1;
   int64_t size_ = 0;
   std::atomic<bool> cancelled_{false};
+  std::mutex bufMutex_;
+  std::vector<uint8_t> buf_;
+  int64_t bufStart_ = 0;
+  size_t bufLen_ = 0;
 };
 
 // Unified audiophile decoder supporting:

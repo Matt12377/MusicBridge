@@ -564,12 +564,41 @@ int64_t LocalFileReader::readAt(int64_t offset, uint8_t* dst, size_t maxBytes) {
   if (cancelled_.load(std::memory_order_acquire) || fd_ < 0 || offset < 0 || offset >= size_ || maxBytes == 0) {
     return 0;
   }
+  const size_t clamped = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(maxBytes), size_ - offset));
+  if (clamped >= kReadAheadBytes) {
+    size_t total = 0;
+    while (total < clamped) {
+      const ssize_t n = ::pread(fd_, dst + total, clamped - total, static_cast<off_t>(offset + static_cast<int64_t>(total)));
+      if (n > 0) total += static_cast<size_t>(n);
+      else if (n < 0 && errno == EINTR) continue;
+      else break;
+    }
+    return static_cast<int64_t>(total);
+  }
+
+  std::lock_guard<std::mutex> lock(bufMutex_);
+  if (buf_.empty()) buf_.resize(kReadAheadBytes);
   size_t total = 0;
-  while (total < maxBytes && offset + static_cast<int64_t>(total) < size_) {
-    const ssize_t n = ::pread(fd_, dst + total, maxBytes - total, static_cast<off_t>(offset + static_cast<int64_t>(total)));
-    if (n > 0) total += static_cast<size_t>(n);
-    else if (n < 0 && errno == EINTR) continue;
-    else break;
+  while (total < clamped && !cancelled_.load(std::memory_order_acquire)) {
+    const int64_t cur = offset + static_cast<int64_t>(total);
+    if (cur < bufStart_ || cur >= bufStart_ + static_cast<int64_t>(bufLen_)) {
+      const size_t want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(kReadAheadBytes), size_ - cur));
+      size_t filled = 0;
+      while (filled < want) {
+        const ssize_t n = ::pread(fd_, buf_.data() + filled, want - filled, static_cast<off_t>(cur + static_cast<int64_t>(filled)));
+        if (n > 0) filled += static_cast<size_t>(n);
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+      }
+      bufStart_ = cur;
+      bufLen_ = filled;
+      if (filled == 0) break;
+    }
+    const size_t inBufOff = static_cast<size_t>(cur - bufStart_);
+    const size_t avail = bufLen_ - inBufOff;
+    const size_t take = std::min(clamped - total, avail);
+    std::memcpy(dst + total, buf_.data() + inBufOff, take);
+    total += take;
   }
   return static_cast<int64_t>(total);
 }

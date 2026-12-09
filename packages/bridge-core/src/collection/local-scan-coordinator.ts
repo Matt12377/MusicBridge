@@ -937,6 +937,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     });},
     privateFrozenSettings(jobId: string) { assertCurrent(); const value = frozenSettings.get(jobId) ?? options.settings?.frozen(options.identity!, jobId); return value ? { ...value } : null; },
     privateReaderTurn: () => readerTurn.inspect(),
+    isActive: () => runs.size > 0,
     privateWait(jobId:string):Promise<void> {return runs.get(jobId)?.done ?? Promise.resolve();},
   };
 }

@@ -260,7 +260,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       }) } : {})},
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地专辑 Owner 尚未 commitBoot。'); },
     readRootViews: () => localRelocation.roots(),
-    isBackfillBusy: () => artistBackfill?.isActive() ?? false,
+    isBackfillBusy: () => (artistBackfill?.isActive() ?? false) || localScan.isActive(),
     ...(options.collectionDatasetIdentity ? { readLibraryOrganizations } : {}) });
   notifyArtworkBatch = (rootId, sourceRevision) => albumRuntime.background?.notifyChanged(rootId, sourceRevision);
   const artistCurrent = () => { assertDataset(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地艺人 Owner 尚未 commitBoot。'); };
