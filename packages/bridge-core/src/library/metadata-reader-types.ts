@@ -8,7 +8,7 @@ export const CUE_INPUT_SCAN_VERSION = 'cue-input-scan/v39-v1';
 export type MetadataParserVersion = typeof METADATA_PARSER_VERSION | typeof RUST_MEDIA_METADATA_PARSER_VERSION | typeof CUE_HEADER_METADATA_PARSER_VERSION;
 
 /** Node 私有原始标签事实；不是公开 LocalMetadata 的真实性或512字符准入证明。 */
-export interface MetadataRawFields { title?: string; artist?: string; album?: string; year?: string; disc?: string; track?: string; albumArtist?: string; artists?: string[]; albumArtists?: string[] }
+export interface MetadataRawFields { title?: string; artist?: string; album?: string; year?: string; disc?: string; track?: string; albumArtist?: string; artists?: string[]; albumArtists?: string[]; genre?: string; genres?: string[] }
 export interface MetadataTechnical {
   container: 'FLAC' | 'MPEG' | 'MP4' | 'WAVE' | 'AIFF' | 'DSF' | 'DFF' | 'OGG' | 'WAVPACK' | 'APE' | 'TTA' | 'MPC' | 'TAK' | 'ASF'; codec: string;
   lossless: boolean | null; sampleRateHz: number; channels: number;

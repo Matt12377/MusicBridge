@@ -9,6 +9,7 @@ import { installCollectionReadonlyCoreBridge, type CollectionReadonlyCoreParent 
 import { physicalResourceLocks } from '../../../../packages/bridge-core/src/stream/physical-resource-locks.js'
 import { createDatasetOwnerReadRevocation } from '../../../../packages/bridge-core/src/collection/dataset-owner-read-revocation.js'
 import {
+  resolveDesktopAcousticWorkerBinaryPath,
   resolveDesktopAcousticsEngineBinaryPath,
   resolveDesktopAudioEngineBinaryPath,
   resolveDesktopCueFfmpegPath,
@@ -81,6 +82,7 @@ export function runDesktopCoreHost(options: DesktopCoreHostOptions = {}): Promis
         audioEngine: {
           binaryPath: resolveDesktopAudioEngineBinaryPath(),
           acousticsBinaryPath: resolveDesktopAcousticsEngineBinaryPath(),
+          acousticWorkerBinaryPath: resolveDesktopAcousticWorkerBinaryPath(),
           ffmpegPath: resolveDesktopCueFfmpegPath(),
         },
       })

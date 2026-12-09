@@ -10,12 +10,16 @@ import { MOUSA_DAILY35_COMMANDS } from './mousa-daily35.js';
 import { LIBRARY_GOVERNANCE_COMMANDS } from './library-governance.js';
 import { AUDIO_ENGINE_COMMANDS } from './audio-engine.js';
 import { ACOUSTICS_COMMANDS } from './acoustics.js';
+import { BACKGROUND_ENGINE_IPC_COMMANDS } from './background-tasks.js';
+import { SMART_PLAYLIST_IPC_COMMANDS } from './smart-playlist.js';
 // IPC 名称白名单独立于业务结果与诊断合同，避免互相依赖。
 export const IPC_COMMANDS = [
   ...MOUSA_DAILY35_COMMANDS,
   ...LIBRARY_GOVERNANCE_COMMANDS,
   ...AUDIO_ENGINE_COMMANDS,
   ...ACOUSTICS_COMMANDS,
+  ...BACKGROUND_ENGINE_IPC_COMMANDS,
+  ...SMART_PLAYLIST_IPC_COMMANDS,
   ...LOCAL_ARTIST_COMMANDS,
   ...LOCAL_SOURCE_WRITES_COMMANDS,
   ...LOCAL_RELOCATION_PLAN_COMMANDS,
@@ -332,6 +336,7 @@ export const IPC_EVENTS = [
   'lyrics.match.changed',
   'audioEngine.changed',
   'acoustics.changed',
+  'backgroundEngines.changed',
 ] as const;
 
 export type IpcEvent = (typeof IPC_EVENTS)[number];

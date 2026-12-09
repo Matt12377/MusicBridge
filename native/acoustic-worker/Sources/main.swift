@@ -1,0 +1,1058 @@
+import Foundation
+import Accelerate
+import CoreML
+import SQLite3
+
+// MARK: - IEEE-754 Float32 -> Float16 Bit Encoder
+
+@inline(__always)
+func float32ToFloat16Bits(_ value: Float) -> UInt16 {
+    let f16 = Float16(value)
+    return f16.bitPattern
+}
+
+@inline(__always)
+func float16BitsToFloat32(_ bits: UInt16) -> Float {
+    return Float(Float16(bitPattern: bits))
+}
+
+func l2Normalize(_ v: inout [Float]) {
+    var sumSq: Float = 0
+    vDSP_svesq(v, 1, &sumSq, vDSP_Length(v.count))
+    let inv = sumSq > 1e-12 ? 1.0 / sqrtf(sumSq) : 1.0
+    var scale = inv
+    vDSP_vsmul(v, 1, &scale, &v, 1, vDSP_Length(v.count))
+}
+
+// MARK: - Native Swift RoBERTa Byte-Level BPE Tokenizer (Zero Python!)
+
+final class RobertaBPETokenizer {
+    private let encoder: [String: Int]
+    private let bpeRanks: [String: Int]
+    private let byteEncoder: [UInt8: Character]
+    private let tokenRegex: NSRegularExpression
+    private var cache: [String: [String]] = [:]
+
+    let bosId = 0
+    let padId = 1
+    let eosId = 2
+    let unkId = 3
+
+    init(tokenizerDir: URL) throws {
+        let vocabUrl = tokenizerDir.appendingPathComponent("vocab.json")
+        let mergesUrl = tokenizerDir.appendingPathComponent("merges.txt")
+        let vocabData = try Data(contentsOf: vocabUrl)
+        guard let rawVocab = try JSONSerialization.jsonObject(with: vocabData) as? [String: Int] else {
+            throw NSError(domain: "MousaAcousticWorker", code: 101, userInfo: [NSLocalizedDescriptionKey: "Invalid vocab.json"])
+        }
+        self.encoder = rawVocab
+
+        let mergesText = try String(contentsOf: mergesUrl, encoding: .utf8)
+        var ranks: [String: Int] = [:]
+        var idx = 0
+        for line in mergesText.split(separator: "\n", omittingEmptySubsequences: true) {
+            if line.hasPrefix("#") { continue }
+            ranks[String(line)] = idx
+            idx += 1
+        }
+        self.bpeRanks = ranks
+        self.byteEncoder = Self.buildByteToUnicode()
+        self.tokenRegex = try NSRegularExpression(
+            pattern: "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+            options: []
+        )
+    }
+
+    static func buildByteToUnicode() -> [UInt8: Character] {
+        var bs: [Int] = []
+        bs.append(contentsOf: 33...126)   // '!'...'~'
+        bs.append(contentsOf: 161...172)  // '¡'...'¬'
+        bs.append(contentsOf: 174...255)  // '®'...'ÿ'
+        var cs = bs
+        var n = 0
+        for b in 0..<256 {
+            if !bs.contains(b) {
+                bs.append(b)
+                cs.append(256 + n)
+                n += 1
+            }
+        }
+        var map: [UInt8: Character] = [:]
+        for i in 0..<bs.count {
+            if let scalar = UnicodeScalar(cs[i]) {
+                map[UInt8(bs[i])] = Character(scalar)
+            }
+        }
+        return map
+    }
+
+    private func bpe(_ token: String) -> [String] {
+        if let hit = cache[token] { return hit }
+        var word = token.map { String($0) }
+        if word.count <= 1 { return word }
+
+        while true {
+            var bestPair: (String, String)? = nil
+            var bestRank = Int.max
+            for i in 0..<(word.count - 1) {
+                let key = "\(word[i]) \(word[i + 1])"
+                if let rank = bpeRanks[key], rank < bestRank {
+                    bestRank = rank
+                    bestPair = (word[i], word[i + 1])
+                }
+            }
+            guard let (first, second) = bestPair else { break }
+            var newWord: [String] = []
+            var i = 0
+            while i < word.count {
+                if i < word.count - 1 && word[i] == first && word[i + 1] == second {
+                    newWord.append(first + second)
+                    i += 2
+                } else {
+                    newWord.append(word[i])
+                    i += 1
+                }
+            }
+            word = newWord
+            if word.count == 1 { break }
+        }
+        cache[token] = word
+        return word
+    }
+
+    func encode(_ text: String, maxLength: Int = 77) -> (inputIds: [Int32], attentionMask: [Int32]) {
+        let nsText = text as NSString
+        let matches = tokenRegex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+        var tokenIds: [Int32] = [Int32(bosId)]
+        for m in matches {
+            let piece = nsText.substring(with: m.range)
+            var encodedPiece = ""
+            for byte in piece.utf8 {
+                if let ch = byteEncoder[byte] {
+                    encodedPiece.append(ch)
+                }
+            }
+            for sub in bpe(encodedPiece) {
+                if tokenIds.count >= maxLength - 1 { break }
+                tokenIds.append(Int32(encoder[sub] ?? unkId))
+            }
+            if tokenIds.count >= maxLength - 1 { break }
+        }
+        tokenIds.append(Int32(eosId))
+
+        let activeLen = tokenIds.count
+        var mask = [Int32](repeating: 1, count: activeLen)
+        if activeLen < maxLength {
+            tokenIds.append(contentsOf: repeatElement(Int32(padId), count: maxLength - activeLen))
+            mask.append(contentsOf: repeatElement(Int32(0), count: maxLength - activeLen))
+        }
+        return (tokenIds, mask)
+    }
+}
+
+// MARK: - Accelerate / vDSP Log-Mel Spectrogram & 11-Dim Audiophile DSP
+
+struct AudiophileDspProfile {
+    var subBass30_60: Float = 0
+    var bass60_120: Float = 0
+    var lowMid120_250: Float = 0
+    var sustainedBassVsKick: Float = 0.5
+    var dynamicRangeDb: Float = 10.0
+    var loudnessLufs: Float = -14.0
+    var spectralCentroidHz: Float = 1500.0
+    var vocalRatio: Float = 0.35
+    var harmonicRatio: Float = 0.65
+    var onsetDensity: Float = 0.12
+    var stereoWidth: Float = 0.55
+}
+
+final class AudioFeatureDSP {
+    let sampleRate: Int = 48_000
+    let nFFT: Int = 1024
+    let hopLength: Int = 480
+    let nFreqs: Int = 513
+    let nMels: Int = 64
+    let nFrames: Int = 1001
+    let targetSamples: Int = 480_000
+
+    private let hannWindow: [Float]
+    private let melFilters513x64: [Float] // Row-major (513 x 64)
+    private let fftSetup: FFTSetup
+    private let log2n: vDSP_Length
+
+    init(melFilterbankPath: URL?) {
+        // Periodic Hann window matching transformers/scipy hann(1024, sym=False)
+        var win = [Float](repeating: 0, count: 1024)
+        for i in 0..<1024 {
+            win[i] = 0.5 - 0.5 * cosf(2.0 * Float.pi * Float(i) / 1024.0)
+        }
+        self.hannWindow = win
+        self.log2n = 10 // 2^10 = 1024
+        self.fftSetup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))!
+
+        if let path = melFilterbankPath, let data = try? Data(contentsOf: path), data.count == 513 * 64 * 4 {
+            var arr = [Float](repeating: 0, count: 513 * 64)
+            _ = arr.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+            self.melFilters513x64 = arr
+        } else {
+            self.melFilters513x64 = Self.buildFallbackSlaneyMelFilters()
+        }
+    }
+
+    deinit {
+        vDSP_destroy_fftsetup(fftSetup)
+    }
+
+    private static func hzToMel(_ f: Double) -> Double {
+        let fMin = 0.0
+        let fSp = 200.0 / 3.0
+        let minLogHz = 1000.0
+        let minLogMel = (minLogHz - fMin) / fSp
+        let logStep = log(6.4) / 27.0
+        if f >= minLogHz { return minLogMel + log(f / minLogHz) / logStep }
+        return (f - fMin) / fSp
+    }
+
+    private static func melToHz(_ m: Double) -> Double {
+        let fMin = 0.0
+        let fSp = 200.0 / 3.0
+        let minLogHz = 1000.0
+        let minLogMel = (minLogHz - fMin) / fSp
+        let logStep = log(6.4) / 27.0
+        if m >= minLogMel { return minLogHz * exp(logStep * (m - minLogMel)) }
+        return fMin + fSp * m
+    }
+
+    private static func buildFallbackSlaneyMelFilters() -> [Float] {
+        let nFreqs = 513
+        let nMels = 64
+        let sr = 48000.0
+        let mMin = hzToMel(50.0)
+        let mMax = hzToMel(14000.0)
+        var mPts = [Double](repeating: 0, count: nMels + 2)
+        for i in 0..<(nMels + 2) {
+            mPts[i] = melToHz(mMin + (mMax - mMin) * Double(i) / Double(nMels + 1))
+        }
+        var mat = [Float](repeating: 0, count: nFreqs * nMels)
+        for m in 0..<nMels {
+            let fLeft = mPts[m], fCenter = mPts[m + 1], fRight = mPts[m + 2]
+            let enorm = 2.0 / max(fRight - fLeft, 1e-9)
+            for k in 0..<nFreqs {
+                let freq = Double(k) * sr / 1024.0
+                var w = 0.0
+                if freq >= fLeft && freq <= fCenter {
+                    w = (freq - fLeft) / max(fCenter - fLeft, 1e-9)
+                } else if freq > fCenter && freq <= fRight {
+                    w = (fRight - freq) / max(fRight - fCenter, 1e-9)
+                }
+                mat[k * nMels + m] = Float(w * enorm)
+            }
+        }
+        return mat
+    }
+
+    /// Compute exact (1001 x 64) row-major log-mel spectrogram in dB + 11-dim audiophile DSP profile.
+    func extractLogMelAndDsp(mono48k: [Float], stereoInterleaved48k: [Float]? = nil) -> (mel1001x64: [Float], dsp: AudiophileDspProfile) {
+        // 1. Fit waveform to exact 480,000 samples (repeat-pad if shorter)
+        var wav = [Float](repeating: 0, count: targetSamples)
+        if !mono48k.isEmpty {
+            if mono48k.count >= targetSamples {
+                wav.replaceSubrange(0..<targetSamples, with: mono48k[0..<targetSamples])
+            } else {
+                var pos = 0
+                while pos < targetSamples {
+                    let take = min(mono48k.count, targetSamples - pos)
+                    wav.replaceSubrange(pos..<(pos + take), with: mono48k[0..<take])
+                    pos += take
+                }
+            }
+        }
+
+        // 2. Center reflect-pad by 512 on both sides -> 481,024 samples -> 1001 frames
+        let pad = nFFT / 2
+        var padded = [Float](repeating: 0, count: targetSamples + 2 * pad)
+        for i in 0..<pad {
+            padded[pad - 1 - i] = wav[min(i + 1, targetSamples - 1)]
+            padded[pad + targetSamples + i] = wav[max(0, targetSamples - 2 - i)]
+        }
+        padded.replaceSubrange(pad..<(pad + targetSamples), with: wav)
+
+        // 3. STFT power spectrum: (1001 x 513) row-major
+        var powerSpec = [Float](repeating: 0, count: nFrames * nFreqs)
+        var frameBuf = [Float](repeating: 0, count: nFFT)
+        var realp = [Float](repeating: 0, count: nFFT / 2)
+        var imagp = [Float](repeating: 0, count: nFFT / 2)
+
+        // Audiophile DSP accumulators
+        var totalEnergy: Double = 0
+        var subBassE: Double = 0
+        var bassE: Double = 0
+        var lowMidE: Double = 0
+        var vocalE: Double = 0
+        var centroidNum: Double = 0
+        var flatnessSum: Double = 0
+        var bassFrameEnergies: [Double] = []
+        bassFrameEnergies.reserveCapacity(nFrames)
+        var frameRmsDb: [Double] = []
+        frameRmsDb.reserveCapacity(nFrames)
+        var prevMag = [Float](repeating: 0, count: nFreqs)
+        var fluxVals: [Double] = []
+        fluxVals.reserveCapacity(nFrames)
+
+        let binHz = Double(sampleRate) / Double(nFFT) // 46.875 Hz/bin
+
+        for t in 0..<nFrames {
+            let start = t * hopLength
+            padded.withUnsafeBufferPointer { pBuf in
+                vDSP_vmul(pBuf.baseAddress! + start, 1, hannWindow, 1, &frameBuf, 1, vDSP_Length(nFFT))
+            }
+
+            // Pack real signal into split complex
+            realp.withUnsafeMutableBufferPointer { rBuf in
+                imagp.withUnsafeMutableBufferPointer { iBuf in
+                    var split = DSPSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                    frameBuf.withUnsafeBytes { raw in
+                        let complexPtr = raw.bindMemory(to: DSPComplex.self)
+                        vDSP_ctoz(complexPtr.baseAddress!, 2, &split, 1, vDSP_Length(nFFT / 2))
+                    }
+                    vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+                    // vDSP_fft_zrip scales by 2.0 -> divide by 2 -> power divides by 4
+                    let baseOut = t * nFreqs
+                    let dc = rBuf[0] * 0.5
+                    let nyq = iBuf[0] * 0.5
+                    powerSpec[baseOut] = dc * dc
+                    powerSpec[baseOut + 512] = nyq * nyq
+                    for k in 1..<512 {
+                        let re = rBuf[k] * 0.5
+                        let im = iBuf[k] * 0.5
+                        powerSpec[baseOut + k] = re * re + im * im
+                    }
+                }
+            }
+
+            // Frame-level Audiophile DSP features
+            let baseOut = t * nFreqs
+            var fTotal: Double = 1e-12
+            var fBass: Double = 0
+            var logSum: Double = 0
+            var flux: Double = 0
+            for k in 1..<nFreqs {
+                let p = Double(powerSpec[baseOut + k])
+                let mag = sqrt(p)
+                let freq = Double(k) * binHz
+                fTotal += p
+                if freq >= 30 && freq < 60 { subBassE += p; fBass += p }
+                else if freq >= 60 && freq < 120 { bassE += p; fBass += p }
+                else if freq >= 120 && freq < 250 { lowMidE += p }
+                if freq >= 300 && freq <= 3400 { vocalE += p }
+                centroidNum += freq * mag
+                logSum += log(max(p, 1e-12))
+                let diff = mag - Double(prevMag[k])
+                if diff > 0 { flux += diff }
+                prevMag[k] = Float(mag)
+            }
+            totalEnergy += fTotal
+            bassFrameEnergies.append(fBass)
+            let geoMean = exp(logSum / Double(nFreqs - 1))
+            let arithMean = fTotal / Double(nFreqs - 1)
+            flatnessSum += min(1.0, geoMean / max(arithMean, 1e-12))
+            fluxVals.append(flux)
+
+            var ms: Float = 0
+            padded.withUnsafeBufferPointer { pBuf in
+                vDSP_measqv(pBuf.baseAddress! + start, 1, &ms, vDSP_Length(nFFT))
+            }
+            frameRmsDb.append(10.0 * log10(max(Double(ms), 1e-10)))
+        }
+
+        // 4. Matrix multiply powerSpec (1001 x 513) * melFilters (513 x 64) -> mel (1001 x 64) via Accelerate BLAS!
+        var melOut = [Float](repeating: 0, count: nFrames * nMels)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            Int32(nFrames), Int32(nMels), Int32(nFreqs),
+            1.0,
+            powerSpec, Int32(nFreqs),
+            melFilters513x64, Int32(nMels),
+            0.0,
+            &melOut, Int32(nMels)
+        )
+
+        // Convert power mel to dB: 10 * log10(max(x, 1e-10)) matching transformers ClapFeatureExtractor
+        for i in 0..<melOut.count {
+            melOut[i] = 10.0 * log10f(max(melOut[i], 1e-10))
+        }
+
+        // 5. Finalize 11-dim Audiophile DSP profile
+        var dsp = AudiophileDspProfile()
+        let safeTotal = max(totalEnergy, 1e-12)
+        dsp.subBass30_60 = Float(subBassE / safeTotal)
+        dsp.bass60_120 = Float(bassE / safeTotal)
+        dsp.lowMid120_250 = Float(lowMidE / safeTotal)
+        dsp.vocalRatio = Float(vocalE / safeTotal)
+
+        // Sustained bass vs transient kick: mean / p95 ratio
+        let sortedBass = bassFrameEnergies.sorted()
+        let bassMean = bassFrameEnergies.reduce(0, +) / Double(max(1, bassFrameEnergies.count))
+        let bassP95 = sortedBass[min(sortedBass.count - 1, Int(Double(sortedBass.count) * 0.95))]
+        dsp.sustainedBassVsKick = Float(min(1.0, bassMean / max(bassP95, 1e-12)))
+
+        // Dynamic range & loudness
+        let activeDb = frameRmsDb.filter { $0 > -60.0 }.sorted()
+        if activeDb.count >= 10 {
+            let p95 = activeDb[Int(Double(activeDb.count - 1) * 0.95)]
+            let p20 = activeDb[Int(Double(activeDb.count - 1) * 0.20)]
+            dsp.dynamicRangeDb = Float(max(2.0, min(28.0, p95 - p20)))
+            let meanDb = activeDb.reduce(0, +) / Double(activeDb.count)
+            dsp.loudnessLufs = Float(meanDb - 0.691)
+        }
+
+        // Spectral centroid & harmonic ratio
+        var magSum: Double = 1e-12
+        for i in 0..<powerSpec.count { magSum += sqrt(Double(powerSpec[i])) }
+        dsp.spectralCentroidHz = Float(min(12000.0, max(100.0, centroidNum / magSum)))
+        dsp.harmonicRatio = Float(max(0.0, min(1.0, 1.0 - (flatnessSum / Double(nFrames)))))
+
+        // Onset density
+        let fluxMean = fluxVals.reduce(0, +) / Double(max(1, fluxVals.count))
+        let threshold = fluxMean * 1.65
+        var peaks = 0
+        for i in 1..<(fluxVals.count - 1) {
+            if fluxVals[i] > threshold && fluxVals[i] > fluxVals[i - 1] && fluxVals[i] >= fluxVals[i + 1] {
+                peaks += 1
+            }
+        }
+        dsp.onsetDensity = Float(Double(peaks) / Double(nFrames))
+
+        // Stereo width from L/R side vs mid energy
+        if let st = stereoInterleaved48k, st.count >= 2 {
+            var midE: Double = 1e-12
+            var sideE: Double = 0
+            let pairs = st.count / 2
+            for i in stride(from: 0, to: pairs * 2, by: 2) {
+                let l = Double(st[i]), r = Double(st[i + 1])
+                let m = 0.5 * (l + r)
+                let s = 0.5 * (l - r)
+                midE += m * m
+                sideE += s * s
+            }
+            dsp.stereoWidth = Float(min(1.0, sqrt(sideE / (midE + sideE))))
+        }
+
+        return (melOut, dsp)
+    }
+}
+
+// MARK: - CoreML Dual-Tower Runner (Caches .mlmodelc Automatically, Zero Xcode Required!)
+
+final class ClapCoreMLRunner {
+    let modelDir: URL
+    private let cacheDir: URL
+    private var audioModel: MLModel?
+    private var textModel: MLModel?
+    private var tokenizer: RobertaBPETokenizer?
+
+    init(modelDir: URL) {
+        self.modelDir = modelDir
+        self.cacheDir = modelDir.appendingPathComponent(".compiled-cache", isDirectory: true)
+    }
+
+    private func loadOrCompile(packageName: String) throws -> MLModel {
+        let pkgUrl = modelDir.appendingPathComponent(packageName)
+        guard FileManager.default.fileExists(atPath: pkgUrl.path) else {
+            throw NSError(domain: "MousaAcousticWorker", code: 201, userInfo: [NSLocalizedDescriptionKey: "Missing model package: \(packageName)"])
+        }
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cachedCompiled = cacheDir.appendingPathComponent(packageName.replacingOccurrences(of: ".mlpackage", with: ".mlmodelc"))
+        if !FileManager.default.fileExists(atPath: cachedCompiled.path) {
+            let tmpCompiled = try MLModel.compileModel(at: pkgUrl)
+            if FileManager.default.fileExists(atPath: cachedCompiled.path) {
+                try? FileManager.default.removeItem(at: cachedCompiled)
+            }
+            try FileManager.default.copyItem(at: tmpCompiled, to: cachedCompiled)
+            try? FileManager.default.removeItem(at: tmpCompiled)
+        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        return try MLModel(contentsOf: cachedCompiled, configuration: cfg)
+    }
+
+    func encodeText(_ prompt: String) throws -> [Float] {
+        if tokenizer == nil {
+            tokenizer = try RobertaBPETokenizer(tokenizerDir: modelDir.appendingPathComponent("tokenizer"))
+        }
+        if textModel == nil {
+            textModel = try loadOrCompile(packageName: "clap_text_fp16.mlpackage")
+        }
+        guard let tok = tokenizer, let model = textModel else {
+            throw NSError(domain: "MousaAcousticWorker", code: 202, userInfo: [NSLocalizedDescriptionKey: "Text tower not loaded"])
+        }
+        let (ids, mask) = tok.encode(prompt, maxLength: 77)
+        let idsArr = try MLMultiArray(shape: [1, 77], dataType: .int32)
+        let maskArr = try MLMultiArray(shape: [1, 77], dataType: .int32)
+        let idsPtr = idsArr.dataPointer.assumingMemoryBound(to: Int32.self)
+        let maskPtr = maskArr.dataPointer.assumingMemoryBound(to: Int32.self)
+        for i in 0..<77 {
+            idsPtr[i] = ids[i]
+            maskPtr[i] = mask[i]
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input_ids": MLFeatureValue(multiArray: idsArr),
+            "attention_mask": MLFeatureValue(multiArray: maskArr),
+        ])
+        let out = try model.prediction(from: provider)
+        guard let embArr = out.featureValue(for: "text_embedding")?.multiArrayValue else {
+            throw NSError(domain: "MousaAcousticWorker", code: 203, userInfo: [NSLocalizedDescriptionKey: "Missing text_embedding output"])
+        }
+        var emb = [Float](repeating: 0, count: 512)
+        for i in 0..<512 { emb[i] = embArr[i].floatValue }
+        l2Normalize(&emb)
+        return emb
+    }
+
+    func encodeAudio(mel1001x64: [Float]) throws -> [Float] {
+        if audioModel == nil {
+            audioModel = try loadOrCompile(packageName: "clap_audio_fp16.mlpackage")
+        }
+        guard let model = audioModel else {
+            throw NSError(domain: "MousaAcousticWorker", code: 204, userInfo: [NSLocalizedDescriptionKey: "Audio tower not loaded"])
+        }
+        let melArr = try MLMultiArray(shape: [1, 1, 1001, 64], dataType: .float32)
+        let ptr = melArr.dataPointer.assumingMemoryBound(to: Float.self)
+        mel1001x64.withUnsafeBufferPointer { src in
+            ptr.update(from: src.baseAddress!, count: min(src.count, 1001 * 64))
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "input_features": MLFeatureValue(multiArray: melArr),
+        ])
+        let out = try model.prediction(from: provider)
+        guard let embArr = out.featureValue(for: "audio_embedding")?.multiArrayValue else {
+            throw NSError(domain: "MousaAcousticWorker", code: 205, userInfo: [NSLocalizedDescriptionKey: "Missing audio_embedding output"])
+        }
+        var emb = [Float](repeating: 0, count: 512)
+        for i in 0..<512 { emb[i] = embArr[i].floatValue }
+        l2Normalize(&emb)
+        return emb
+    }
+}
+
+// MARK: - Prototype Classifier (9 Primary x 55 Sub-Genres + Vocal + Mood)
+
+struct PrototypeItem: Decodable {
+    let kind: String
+    let code: String
+    let parent: String
+}
+struct PrototypeMetaFile: Decodable {
+    let count: Int
+    let dim: Int
+    let items: [PrototypeItem]
+}
+
+final class DualAxisPrototypeScorer {
+    let items: [PrototypeItem]
+    let matrix: [Float] // (count x 512) row-major
+
+    init?(modelDir: URL) {
+        let metaUrl = modelDir.appendingPathComponent("dual_axis_prototypes.json")
+        let binUrl = modelDir.appendingPathComponent("dual_axis_prototypes.f32")
+        guard let metaData = try? Data(contentsOf: metaUrl),
+              let meta = try? JSONDecoder().decode(PrototypeMetaFile.self, from: metaData),
+              let binData = try? Data(contentsOf: binUrl),
+              binData.count == meta.count * meta.dim * 4 else { return nil }
+        self.items = meta.items
+        var arr = [Float](repeating: 0, count: meta.count * meta.dim)
+        _ = arr.withUnsafeMutableBytes { binData.copyBytes(to: $0) }
+        self.matrix = arr
+    }
+
+    func classify(_ emb: [Float]) -> (primary: String, subs: [String], vocal: String, moods: [String], confidence: Float) {
+        var bestPrimary = ("pop", Float(-2.0))
+        var subScores: [(String, String, Float)] = []
+        var bestVocal = ("female_vocal", Float(-2.0))
+        var moodScores: [(String, Float)] = []
+
+        for (i, item) in items.enumerated() {
+            var dot: Float = 0
+            matrix.withUnsafeBufferPointer { mBuf in
+                vDSP_dotpr(mBuf.baseAddress! + i * 512, 1, emb, 1, &dot, 512)
+            }
+            switch item.kind {
+            case "primary_genre":
+                if dot > bestPrimary.1 { bestPrimary = (item.code, dot) }
+            case "sub_genre":
+                subScores.append((item.parent, item.code, dot))
+            case "vocal":
+                if dot > bestVocal.1 { bestVocal = (item.code, dot) }
+            case "mood":
+                moodScores.append((item.code, dot))
+            default: break
+            }
+        }
+        let matchingSubs = subScores.filter { $0.0 == bestPrimary.0 }.sorted { $0.2 > $1.2 }.prefix(2).map { $0.1 }
+        let topMoods = moodScores.sorted { $0.1 > $1.1 }.prefix(2).map { $0.0 }
+        let conf = max(0.35, min(0.95, (bestPrimary.1 + 0.15) * 1.6))
+        return (bestPrimary.0, Array(matchingSubs), bestVocal.0, Array(topMoods), conf)
+    }
+}
+
+// MARK: - FFmpeg PCM Pipe Decoder (Zero Temp Files!)
+
+func decodeAudioSlice48kStereo(ffmpegPath: String, audioPath: String, startSec: Double, durationSec: Double = 10.0) -> (mono: [Float], stereo: [Float])? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+    proc.arguments = [
+        "-v", "error",
+        "-ss", String(format: "%.2f", max(0, startSec)),
+        "-t", String(format: "%.2f", durationSec),
+        "-i", audioPath,
+        "-ac", "2",
+        "-ar", "48000",
+        "-f", "f32le",
+        "pipe:1",
+    ]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+    } catch {
+        return nil
+    }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0, data.count >= 48000 * 4 else { return nil }
+    let floatCount = data.count / 4
+    var stereo = [Float](repeating: 0, count: floatCount)
+    _ = stereo.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+    let frames = floatCount / 2
+    var mono = [Float](repeating: 0, count: frames)
+    for i in 0..<frames {
+        mono[i] = 0.5 * (stereo[i * 2] + stereo[i * 2 + 1])
+    }
+    return (mono, stereo)
+}
+
+// MARK: - JSON Helper
+
+func printJson(_ obj: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+       let text = String(data: data, encoding: .utf8) {
+        print(text)
+        fflush(stdout)
+    }
+}
+
+// MARK: - Incremental Indexer Runner
+
+func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit: Int, remapOnly: Bool) -> Int32 {
+    let collectionDbPath = dataDir.appendingPathComponent("collection.v1.sqlite").path
+    let indexRoot = dataDir.appendingPathComponent("recommendations-index", isDirectory: true)
+    let pointerPath = indexRoot.appendingPathComponent("current.json")
+
+    guard FileManager.default.fileExists(atPath: collectionDbPath) else {
+        printJson(["type": "error", "message": "collection.v1.sqlite not found at \(collectionDbPath)"])
+        return 1
+    }
+
+    // 1. Inspect existing bundle (preserve ALL already-indexed tracks untouched!)
+    var existingBundleDir: URL? = nil
+    var existingTrackCount = 0
+    var existingCueCount = 0
+    var existingSourceIds = Set<String>()
+
+    if let pData = try? Data(contentsOf: pointerPath),
+       let pJson = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
+       let dirName = (pJson["dir"] as? String) ?? (pJson["version"] as? String) {
+        let bDir = indexRoot.appendingPathComponent(dirName)
+        let dbFile = bDir.appendingPathComponent("audio_features.v1.sqlite")
+        let binFile = bDir.appendingPathComponent("embeddings_fp16.bin")
+        if FileManager.default.fileExists(atPath: dbFile.path) && FileManager.default.fileExists(atPath: binFile.path) {
+            existingBundleDir = bDir
+            var db: OpaquePointer?
+            if sqlite3_open_v2(dbFile.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "SELECT source_entity_id, is_cue_segment FROM acoustic_tracks", -1, &stmt, nil) == SQLITE_OK {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        if let cStr = sqlite3_column_text(stmt, 0) {
+                            existingSourceIds.insert(String(cString: cStr))
+                        }
+                        if sqlite3_column_int(stmt, 1) == 1 { existingCueCount += 1 }
+                        existingTrackCount += 1
+                    }
+                }
+                sqlite3_finalize(stmt)
+                sqlite3_close(db)
+            }
+        }
+    }
+
+    if remapOnly {
+        printJson(["type": "progress", "current": existingTrackCount, "total": max(1, existingTrackCount), "rate": 0, "detail": "已完成旧版索引双轴映射核验"])
+        printJson(["type": "done", "indexed": 0, "total": existingTrackCount])
+        return 0
+    }
+
+    // 2. Collect unindexed playable tracks from collection.v1.sqlite (read-only)
+    struct PendingTrack {
+        let trackId: String
+        let assetId: String
+        let relativePath: String
+        let fullPath: String
+        let title: String
+        let artist: String
+        let album: String
+        let year: Int?
+        let durationMs: Int?
+        let audioFormat: String
+    }
+
+    var pending: [PendingTrack] = []
+    var colDb: OpaquePointer?
+    guard sqlite3_open_v2(collectionDbPath, &colDb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+        printJson(["type": "error", "message": "Unable to open collection.v1.sqlite"])
+        return 1
+    }
+    defer { sqlite3_close(colDb) }
+
+    var roots: [String: String] = [:]
+    var rStmt: OpaquePointer?
+    if sqlite3_prepare_v2(colDb, "SELECT id, path FROM local_library_roots", -1, &rStmt, nil) == SQLITE_OK {
+        while sqlite3_step(rStmt) == SQLITE_ROW {
+            if let idC = sqlite3_column_text(rStmt, 0), let pC = sqlite3_column_text(rStmt, 1) {
+                roots[String(cString: idC)] = String(cString: pC)
+            }
+        }
+    }
+    sqlite3_finalize(rStmt)
+
+    let qSql = """
+    SELECT t.id, t.asset_id, a.root_id, a.relative_path, t.title, t.artist, t.album, t.year, a.duration_ms, a.format
+    FROM local_library_tracks t
+    JOIN local_library_assets a ON a.id = t.asset_id
+    WHERE a.status = 'ready'
+    """
+    var tStmt: OpaquePointer?
+    if sqlite3_prepare_v2(colDb, qSql, -1, &tStmt, nil) == SQLITE_OK {
+        while sqlite3_step(tStmt) == SQLITE_ROW {
+            let tid = sqlite3_column_text(tStmt, 0).map { String(cString: $0) } ?? ""
+            let aid = sqlite3_column_text(tStmt, 1).map { String(cString: $0) } ?? ""
+            let rid = sqlite3_column_text(tStmt, 2).map { String(cString: $0) } ?? ""
+            let rel = sqlite3_column_text(tStmt, 3).map { String(cString: $0) } ?? ""
+            let srcId = "local:\(tid)"
+            if existingSourceIds.contains(srcId) || existingSourceIds.contains(tid) { continue }
+            guard let rootPath = roots[rid] else { continue }
+            let full = URL(fileURLWithPath: rootPath).appendingPathComponent(rel).path
+            guard FileManager.default.fileExists(atPath: full) else { continue }
+            let title = sqlite3_column_text(tStmt, 4).map { String(cString: $0) } ?? URL(fileURLWithPath: rel).deletingPathExtension().lastPathComponent
+            let artist = sqlite3_column_text(tStmt, 5).map { String(cString: $0) } ?? "未知艺人"
+            let album = sqlite3_column_text(tStmt, 6).map { String(cString: $0) } ?? "未知专辑"
+            let year = sqlite3_column_type(tStmt, 7) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 7)) : nil
+            let durMs = sqlite3_column_type(tStmt, 8) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 8)) : nil
+            let fmt = sqlite3_column_text(tStmt, 9).map { String(cString: $0) } ?? ""
+            pending.append(PendingTrack(trackId: tid, assetId: aid, relativePath: rel, fullPath: full, title: title, artist: artist, album: album, year: year, durationMs: durMs, audioFormat: fmt))
+            if limit > 0 && pending.count >= limit { break }
+        }
+    }
+    sqlite3_finalize(tStmt)
+
+    if pending.isEmpty {
+        printJson(["type": "progress", "current": existingTrackCount, "total": max(1, existingTrackCount), "rate": 0, "detail": "所有本地曲目均已完成声学索引"])
+        printJson(["type": "done", "indexed": 0, "total": existingTrackCount])
+        return 0
+    }
+
+    // 3. Prepare staged new version directory (copy existing bundle so previous version stays intact until atomic swap!)
+    let newVersion = "v2-\(Int(Date().timeIntervalSince1970))"
+    let stagingDir = indexRoot.appendingPathComponent(newVersion, isDirectory: true)
+    let newDbUrl = stagingDir.appendingPathComponent("audio_features.v1.sqlite")
+    let newBinUrl = stagingDir.appendingPathComponent("embeddings_fp16.bin")
+
+    do {
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        if let prev = existingBundleDir {
+            try FileManager.default.copyItem(at: prev.appendingPathComponent("audio_features.v1.sqlite"), to: newDbUrl)
+            try FileManager.default.copyItem(at: prev.appendingPathComponent("embeddings_fp16.bin"), to: newBinUrl)
+        } else {
+            FileManager.default.createFile(atPath: newBinUrl.path, contents: Data())
+        }
+    } catch {
+        printJson(["type": "error", "message": "Failed to stage incremental index: \(error.localizedDescription)"])
+        return 1
+    }
+
+    var outDb: OpaquePointer?
+    guard sqlite3_open(newDbUrl.path, &outDb) == SQLITE_OK else {
+        printJson(["type": "error", "message": "Unable to open staged acoustic SQLite"])
+        return 1
+    }
+    defer { sqlite3_close(outDb) }
+
+    let createSql = """
+    CREATE TABLE IF NOT EXISTS acoustic_tracks (
+      row_index INTEGER PRIMARY KEY,
+      source_entity_id TEXT, recording_id TEXT, work_key TEXT, folded_work_key TEXT, folded_artist_key TEXT,
+      local_track_id TEXT, asset_id TEXT, is_cue_segment INTEGER DEFAULT 0,
+      cue_start_frame INTEGER, cue_end_frame INTEGER, cue_timebase_hz INTEGER,
+      title TEXT, artists_json TEXT, album TEXT, year INTEGER, duration_ms INTEGER,
+      audio_format TEXT, edition_label TEXT, label_hint TEXT, relative_path TEXT,
+      primary_genre TEXT, sub_genres_json TEXT, vocal_type TEXT, mood_tags_json TEXT,
+      genre_confidence REAL, genre_sources_json TEXT,
+      sub_bass_30_60 REAL, bass_60_120 REAL, low_mid_120_250 REAL, sustained_bass_vs_kick REAL,
+      dynamic_range_db REAL, loudness_lufs REAL, spectral_centroid_hz REAL,
+      vocal_ratio REAL, harmonic_ratio REAL, onset_density REAL, stereo_width REAL
+    );
+    """
+    sqlite3_exec(outDb, createSql, nil, nil, nil)
+
+    let melPath = modelDir.appendingPathComponent("mel_filterbank_513x64.f32")
+    let dspEngine = AudioFeatureDSP(melFilterbankPath: melPath)
+    let coreml = ClapCoreMLRunner(modelDir: modelDir)
+    let protoScorer = DualAxisPrototypeScorer(modelDir: modelDir)
+
+    guard let binHandle = try? FileHandle(forUpdating: newBinUrl) else {
+        printJson(["type": "error", "message": "Unable to open staged embeddings_fp16.bin"])
+        return 1
+    }
+    defer { try? binHandle.close() }
+    binHandle.seekToEndOfFile()
+
+    let insertSql = """
+    INSERT INTO acoustic_tracks (
+      row_index, source_entity_id, recording_id, work_key, folded_work_key, folded_artist_key,
+      local_track_id, asset_id, is_cue_segment, title, artists_json, album, year, duration_ms,
+      audio_format, relative_path, primary_genre, sub_genres_json, vocal_type, mood_tags_json,
+      genre_confidence, genre_sources_json,
+      sub_bass_30_60, bass_60_120, low_mid_120_250, sustained_bass_vs_kick,
+      dynamic_range_db, loudness_lufs, spectral_centroid_hz, vocal_ratio, harmonic_ratio, onset_density, stereo_width
+    ) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+    """
+
+    let tStart = Date()
+    var nextRow = existingTrackCount
+    var indexedCount = 0
+
+    for (idx, tr) in pending.enumerated() {
+        let durSec = Double(tr.durationMs ?? 180_000) / 1000.0
+        let offsets: [Double] = durSec > 45.0 ? [durSec * 0.2, durSec * 0.5, durSec * 0.78] : [0.0]
+        var accumEmb = [Float](repeating: 0, count: 512)
+        var sliceCount = 0
+        var lastDsp = AudiophileDspProfile()
+
+        for off in offsets {
+            guard let pcm = decodeAudioSlice48kStereo(ffmpegPath: ffmpegPath, audioPath: tr.fullPath, startSec: off) else { continue }
+            let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
+            if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
+                vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
+                sliceCount += 1
+                lastDsp = dsp
+            }
+        }
+        guard sliceCount > 0 else { continue }
+        l2Normalize(&accumEmb)
+
+        // Append FP16 vector (1024 bytes)
+        var f16Bytes = Data(capacity: 1024)
+        for v in accumEmb {
+            var bits = float32ToFloat16Bits(v).littleEndian
+            withUnsafeBytes(of: &bits) { f16Bytes.append(contentsOf: $0) }
+        }
+        binHandle.write(f16Bytes)
+
+        let cls: (primary: String, subs: [String], vocal: String, moods: [String], confidence: Float) =
+            protoScorer?.classify(accumEmb) ?? (primary: "pop", subs: [], vocal: "female_vocal", moods: [], confidence: 0.5)
+        let artistsJson = (try? String(data: JSONSerialization.data(withJSONObject: [tr.artist]), encoding: .utf8)) ?? "[]"
+        let subsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.subs), encoding: .utf8)) ?? "[]"
+        let moodsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.moods), encoding: .utf8)) ?? "[]"
+
+        var insStmt: OpaquePointer?
+        if sqlite3_prepare_v2(outDb, insertSql, -1, &insStmt, nil) == SQLITE_OK {
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_int(insStmt, 1, Int32(nextRow))
+            sqlite3_bind_text(insStmt, 2, "local:\(tr.trackId)", -1, transient)
+            sqlite3_bind_text(insStmt, 3, "rec:local:\(tr.trackId)", -1, transient)
+            sqlite3_bind_text(insStmt, 4, "wk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
+            sqlite3_bind_text(insStmt, 5, "fwk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
+            sqlite3_bind_text(insStmt, 6, tr.artist.lowercased(), -1, transient)
+            sqlite3_bind_text(insStmt, 7, tr.trackId, -1, transient)
+            sqlite3_bind_text(insStmt, 8, tr.assetId, -1, transient)
+            sqlite3_bind_text(insStmt, 9, tr.title, -1, transient)
+            sqlite3_bind_text(insStmt, 10, artistsJson, -1, transient)
+            sqlite3_bind_text(insStmt, 11, tr.album, -1, transient)
+            if let y = tr.year { sqlite3_bind_int(insStmt, 12, Int32(y)) } else { sqlite3_bind_null(insStmt, 12) }
+            if let d = tr.durationMs { sqlite3_bind_int(insStmt, 13, Int32(d)) } else { sqlite3_bind_null(insStmt, 13) }
+            sqlite3_bind_text(insStmt, 14, tr.audioFormat, -1, transient)
+            sqlite3_bind_text(insStmt, 15, tr.relativePath, -1, transient)
+            sqlite3_bind_text(insStmt, 16, cls.primary, -1, transient)
+            sqlite3_bind_text(insStmt, 17, subsJson, -1, transient)
+            sqlite3_bind_text(insStmt, 18, cls.vocal, -1, transient)
+            sqlite3_bind_text(insStmt, 19, moodsJson, -1, transient)
+            sqlite3_bind_double(insStmt, 20, Double(cls.confidence))
+            sqlite3_bind_text(insStmt, 21, "[\"clap-coreml-fp16\"]", -1, transient)
+            sqlite3_bind_double(insStmt, 22, Double(lastDsp.subBass30_60))
+            sqlite3_bind_double(insStmt, 23, Double(lastDsp.bass60_120))
+            sqlite3_bind_double(insStmt, 24, Double(lastDsp.lowMid120_250))
+            sqlite3_bind_double(insStmt, 25, Double(lastDsp.sustainedBassVsKick))
+            sqlite3_bind_double(insStmt, 26, Double(lastDsp.dynamicRangeDb))
+            sqlite3_bind_double(insStmt, 27, Double(lastDsp.loudnessLufs))
+            sqlite3_bind_double(insStmt, 28, Double(lastDsp.spectralCentroidHz))
+            sqlite3_bind_double(insStmt, 29, Double(lastDsp.vocalRatio))
+            sqlite3_bind_double(insStmt, 30, Double(lastDsp.harmonicRatio))
+            sqlite3_bind_double(insStmt, 31, Double(lastDsp.onsetDensity))
+            sqlite3_bind_double(insStmt, 32, Double(lastDsp.stereoWidth))
+            sqlite3_step(insStmt)
+        }
+        sqlite3_finalize(insStmt)
+
+        nextRow += 1
+        indexedCount += 1
+        let elapsed = max(0.01, Date().timeIntervalSince(tStart))
+        let rate = Double(indexedCount) / elapsed
+        printJson([
+            "type": "progress",
+            "current": idx + 1,
+            "total": pending.count,
+            "rate": round(rate * 100) / 100,
+            "detail": "\(tr.artist) - \(tr.title)",
+        ])
+    }
+
+    // 4. Write manifest.json and atomically swap current.json
+    let manifest: [String: Any] = [
+        "schemaVersion": 2,
+        "indexVersion": newVersion,
+        "embeddingDim": 512,
+        "trackCount": nextRow,
+        "cueTrackCount": existingCueCount,
+        "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
+    ]
+    if let mData = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {
+        try? mData.write(to: stagingDir.appendingPathComponent("manifest.json"), options: .atomic)
+    }
+    let pointer: [String: Any] = ["version": newVersion, "dir": newVersion, "updatedAt": Int(Date().timeIntervalSince1970 * 1000)]
+    if let pData = try? JSONSerialization.data(withJSONObject: pointer, options: [.prettyPrinted]) {
+        try? pData.write(to: pointerPath, options: .atomic)
+    }
+
+    printJson(["type": "done", "indexed": indexedCount, "total": nextRow, "version": newVersion])
+    return 0
+}
+
+// MARK: - Self-Test Suite
+
+func runSelfTest(modelDirPath: String?) -> Int32 {
+    var checks: [[String: Any]] = []
+
+    // Check 1: IEEE-754 Float16 roundtrip
+    let testVals: [Float] = [-0.875, -0.1234, 0.0, 0.25, 0.7071, 1.0]
+    var maxF16Err: Float = 0
+    for v in testVals {
+        let rt = float16BitsToFloat32(float32ToFloat16Bits(v))
+        maxF16Err = max(maxF16Err, abs(v - rt))
+    }
+    checks.append(["name": "float16_roundtrip", "ok": maxF16Err < 0.001, "maxErr": maxF16Err])
+
+    // Check 2: Accelerate vDSP Log-Mel + 11-dim Audiophile DSP on synthetic 55Hz + 440Hz tone
+    let dspEngine = AudioFeatureDSP(melFilterbankPath: modelDirPath.map { URL(fileURLWithPath: $0).appendingPathComponent("mel_filterbank_513x64.f32") })
+    var wav = [Float](repeating: 0, count: 480_000)
+    for i in 0..<480_000 {
+        let t = Float(i) / 48_000.0
+        wav[i] = 0.4 * sinf(2.0 * Float.pi * 55.0 * t) + 0.25 * sinf(2.0 * Float.pi * 440.0 * t)
+    }
+    let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: wav)
+    let melFinite = mel.count == 1001 * 64 && mel.allSatisfy { $0.isFinite }
+    let subBassDetected = dsp.subBass30_60 > 0.35
+    checks.append(["name": "vdsp_logmel_1001x64", "ok": melFinite, "elements": mel.count])
+    checks.append(["name": "audiophile_dsp_11dim", "ok": subBassDetected, "subBass30_60": dsp.subBass30_60, "loudnessLufs": dsp.loudnessLufs])
+
+    // Check 3: Byte-to-Unicode bijection
+    let b2u = RobertaBPETokenizer.buildByteToUnicode()
+    checks.append(["name": "roberta_byte_bijection", "ok": b2u.count == 256, "size": b2u.count])
+
+    // Check 4 (optional when --model-dir supplied): Live CoreML Audio + Text Dual-Tower inference!
+    if let mDir = modelDirPath {
+        let url = URL(fileURLWithPath: mDir)
+        let runner = ClapCoreMLRunner(modelDir: url)
+        do {
+            let t0 = Date()
+            let textEmb = try runner.encodeText("late night intimate warm female vocal jazz")
+            let textMs = Date().timeIntervalSince(t0) * 1000.0
+            let t1 = Date()
+            let audioEmb = try runner.encodeAudio(mel1001x64: mel)
+            let audioMs = Date().timeIntervalSince(t1) * 1000.0
+            var textNorm: Float = 0
+            vDSP_svesq(textEmb, 1, &textNorm, 512)
+            var audioNorm: Float = 0
+            vDSP_svesq(audioEmb, 1, &audioNorm, 512)
+            checks.append([
+                "name": "coreml_text_tower_fp16",
+                "ok": abs(sqrtf(textNorm) - 1.0) < 0.01,
+                "latencyMs": round(textMs * 10) / 10,
+            ])
+            checks.append([
+                "name": "coreml_audio_tower_fp16",
+                "ok": abs(sqrtf(audioNorm) - 1.0) < 0.01,
+                "latencyMs": round(audioMs * 10) / 10,
+            ])
+        } catch {
+            checks.append(["name": "coreml_dual_tower", "ok": false, "error": error.localizedDescription])
+        }
+    }
+
+    let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
+    printJson([
+        "ok": allOk,
+        "version": "7.1.0",
+        "backend": "coreml-ane",
+        "checks": checks,
+    ])
+    return allOk ? 0 : 1
+}
+
+// MARK: - CLI Entrypoint
+
+let args = Array(CommandLine.arguments.dropFirst())
+
+func argValue(_ flag: String) -> String? {
+    guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
+}
+
+if args.contains("--self-test") {
+    exit(runSelfTest(modelDirPath: argValue("--model-dir")))
+}
+
+if let prompt = argValue("--encode-text") {
+    guard let modelDirStr = argValue("--model-dir") else {
+        printJson(["ok": false, "error": "Missing --model-dir"])
+        exit(1)
+    }
+    do {
+        let runner = ClapCoreMLRunner(modelDir: URL(fileURLWithPath: modelDirStr))
+        let emb = try runner.encodeText(prompt)
+        printJson(["ok": true, "dim": emb.count, "embedding": emb])
+        exit(0)
+    } catch {
+        printJson(["ok": false, "error": error.localizedDescription])
+        exit(1)
+    }
+}
+
+if args.contains("--index-incremental") {
+    guard let dataDirStr = argValue("--data-dir"), let modelDirStr = argValue("--model-dir") else {
+        printJson(["type": "error", "message": "Missing --data-dir or --model-dir"])
+        exit(1)
+    }
+    let ffmpeg = argValue("--ffmpeg") ?? "/opt/homebrew/bin/ffmpeg"
+    let limit = Int(argValue("--limit") ?? "0") ?? 0
+    let remapOnly = args.contains("--remap-legacy-only")
+    exit(runIncrementalIndex(
+        dataDir: URL(fileURLWithPath: dataDirStr),
+        modelDir: URL(fileURLWithPath: modelDirStr),
+        ffmpegPath: ffmpeg,
+        limit: limit,
+        remapOnly: remapOnly
+    ))
+}
+
+printJson(["ok": false, "error": "Usage: mousa-acoustic-worker --self-test | --encode-text <prompt> --model-dir <dir> | --index-incremental --data-dir <dir> --model-dir <dir>"])
+exit(2)

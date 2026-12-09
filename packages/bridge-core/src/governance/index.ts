@@ -47,3 +47,17 @@ export {
   type SilenceScanResult,
   type SilenceValley,
 } from './virtual-cue-matcher.js';
+export {
+  classifyTrackDualAxis,
+  applyAlbumMajorityConsistency,
+  lookupMusicBrainzAlbumGenre,
+  type TrackGenreInput,
+} from './genre-classifier.js';
+export {
+  computeSacdMasterAssetId,
+  countSiblingDsfTracks,
+  detectSacdExtractBinary,
+  extractSacdIsoToDsf,
+  probeSacdIsoFile,
+  type SacdIsoProbeResult,
+} from './sacd-iso-scanner.js';

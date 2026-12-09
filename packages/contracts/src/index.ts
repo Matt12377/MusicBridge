@@ -95,3 +95,6 @@ export * from './mousa-daily35.js';
 export * from './library-governance.js';
 export * from './audio-engine.js';
 export * from './acoustics.js';
+export * from './genre-taxonomy.js';
+export * from './background-tasks.js';
+export * from './smart-playlist.js';

@@ -1,19 +1,49 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import type { BackgroundEngineSnapshot } from '@music-bridge/contracts'
 import SidebarIcon from './SidebarIcon.vue'
 import UiStyleSwitcher from './UiStyleSwitcher.vue'
 
 const props = defineProps<{
   expanded: boolean
   active: boolean
+  backgroundEngines?: BackgroundEngineSnapshot | null
 }>()
 
 const emit = defineEmits<{
   open: []
+  'open-engines': []
 }>()
+
+const activeCount = computed(() => props.backgroundEngines?.activeCount ?? 0)
+const modelReady = computed(() => props.backgroundEngines?.acousticModel.state === 'ready')
+const engineSummary = computed(() => {
+  const snap = props.backgroundEngines
+  if (!snap) return '后台引擎'
+  if (snap.yieldingReason === 'acoustics_measurement') return '测量避让中'
+  if (snap.activeCount > 0) {
+    const running = snap.tasks.find(t => t.state === 'running')
+    return running ? `${running.label} ${running.progressPct}%` : `后台 ${snap.activeCount} 项运行中`
+  }
+  if (modelReady.value) return `声学引擎就绪`
+  return '声学模型未配置'
+})
 </script>
 
 <template>
   <footer class="sidebar-settings-footer" :class="{ 'is-collapsed': !props.expanded }">
+    <button
+      v-if="props.backgroundEngines"
+      type="button"
+      class="sidebar-engine-pill"
+      :class="{ 'is-running': activeCount > 0, 'is-ready': modelReady && activeCount === 0 }"
+      :title="engineSummary"
+      aria-label="查看后台引擎与声学模型运行态"
+      @click="emit('open-engines')"
+    >
+      <span class="sidebar-engine-dot" :class="{ 'is-running': activeCount > 0, 'is-ready': modelReady }"></span>
+      <span v-if="props.expanded" class="sidebar-engine-text">{{ engineSummary }}</span>
+    </button>
     <UiStyleSwitcher :expanded="props.expanded" />
     <button
       type="button"
@@ -29,3 +59,47 @@ const emit = defineEmits<{
     </button>
   </footer>
 </template>
+
+<style scoped>
+.sidebar-engine-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--mb-divider, rgba(128, 128, 128, 0.16));
+  background: var(--mb-surface-subtle, rgba(128, 128, 128, 0.07));
+  color: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  margin-bottom: 4px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.sidebar-engine-pill:hover {
+  border-color: var(--mb-accent, #fa2d48);
+}
+.sidebar-engine-pill.is-running {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(59, 130, 246, 0.1);
+}
+.sidebar-engine-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.7);
+}
+.sidebar-engine-dot.is-ready {
+  background: #22c55e;
+}
+.sidebar-engine-dot.is-running {
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+}
+.sidebar-engine-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+</style>

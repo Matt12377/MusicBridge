@@ -1,6 +1,7 @@
 import type { MobileConnectionPublicApi } from '../../shared/mobile-settings.js'
 import type { AudioEnginePublicApi } from '../../shared/audio-engine.js'
 import type { MusicBridgePublicApi } from '../../preload/api.js'
+import type { EnginesPublicApi } from '../../preload/engines-client.js'
 import type { AcousticsPublicApi, ArtistSearchCatalogPublicApi } from '@music-bridge/contracts'
 
 declare global {
@@ -10,6 +11,7 @@ declare global {
     musicBridgeAudio?: AudioEnginePublicApi
     musicBridgeAcoustics?: AcousticsPublicApi
     musicBridgeCatalog?: ArtistSearchCatalogPublicApi
+    musicBridgeEngines?: EnginesPublicApi
   }
 }
 

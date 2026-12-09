@@ -19,6 +19,9 @@ import type {
   LibraryGovernanceMultiEditionItem,
   LibraryGovernanceMultiEditionPage,
   LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceOnlineGenreEnrichJobStatus,
+  LibraryGovernanceSacdExtractJobStatus,
+  LibraryGovernanceSacdMasterRecord,
   LibraryGovernanceSnapshotSyncResult,
   LibraryGovernanceTrackRole,
   LibraryGovernanceVirtualCuePlan,
@@ -83,6 +86,12 @@ const props = defineProps<{
   lyricsBatchJob: LibraryGovernanceLyricsBatchJobStatus | null
   snapshotSyncBusy: boolean
   lastSnapshotSync: LibraryGovernanceSnapshotSyncResult | null
+  onlineGenreEnrichJob?: LibraryGovernanceOnlineGenreEnrichJobStatus | null
+  sacdMasters?: readonly LibraryGovernanceSacdMasterRecord[]
+  sacdMastersLoading?: boolean
+  sacdExtractAvailable?: boolean
+  sacdExtractBinaryPath?: string
+  sacdExtractJob?: LibraryGovernanceSacdExtractJobStatus | null
   rescanningLibrary?: boolean
   removingRootId?: string
 }>()
@@ -160,6 +169,12 @@ const emit = defineEmits<{
   'stop-lyrics-batch': []
   'export-snapshot': []
   'import-snapshot': []
+  'start-online-genre-enrich': []
+  'stop-online-genre-enrich': []
+  'scan-sacd-masters': []
+  'pick-sacd-extract-binary': []
+  'start-sacd-extract': [assetIds?: readonly string[]]
+  'stop-sacd-extract': []
 }>()
 
 const aliasModalOpen = ref(false)
@@ -467,6 +482,15 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
     label: '扫描被拒文件诊断',
     hint: '展示扫描器真实拒收原因（PARSE_FAILED / UNSUPPORTED 等），一键在 Finder 中定位核查源文件。',
   },
+  'unclassified-genre': {
+    label: '双轴流派待分类',
+    hint: '融合内嵌 GENRE 标签、目录先验与专辑一致性，补全「8 语种 × 9 大类 55 子流派」，可选 MusicBrainz 专辑级在线增强。',
+    fixKind: 'classify-genre-language',
+  },
+  'sacd-iso-masters': {
+    label: 'SACD .iso 母盘资产',
+    hint: '识别 Scarlet Book SACD 镜像并自动关联同目录已解包 DSF/DFF；支持通过 sacd_extract 安全解包，绝不删除原始 .iso 母盘。',
+  },
 }
 
 const bucketOrder: readonly LibraryGovernanceBucket[] = [
@@ -480,6 +504,8 @@ const bucketOrder: readonly LibraryGovernanceBucket[] = [
   'generic-track-names',
   'edition-badges',
   'multi-editions',
+  'unclassified-genre',
+  'sacd-iso-masters',
   'missing-artwork',
   'low-res-artwork',
   'non-square-artwork',
@@ -501,6 +527,8 @@ function bucketCount(bucket: LibraryGovernanceBucket): number {
     case 'generic-track-names': return h.genericTrackDirsCount
     case 'edition-badges': return h.editionPendingCount
     case 'multi-editions': return h.multiEditionGroupsCount
+    case 'unclassified-genre': return h.unclassifiedGenreCount ?? 0
+    case 'sacd-iso-masters': return h.sacdIsoMastersTotal ?? 0
     case 'missing-artwork': return h.artworkMissingCount
     case 'low-res-artwork': return h.artworkLowResCount
     case 'non-square-artwork': return h.artworkNonSquareCount
@@ -1031,6 +1059,77 @@ onMounted(() => {
           </button>
         </div>
       </article>
+
+      <!-- 11. 双轴流派分类（8 语种 × 9 大类 55 子流派） -->
+      <article
+        class="gov-bucket-card"
+        :class="{ 'is-active': activeBucket === 'unclassified-genre', 'is-clear': (health.unclassifiedGenreCount ?? 0) === 0 }"
+        @click="openBucketAndScroll('unclassified-genre')"
+      >
+        <div class="gov-bucket-head">
+          <span class="gov-bucket-kicker">11 · 双轴流派星海</span>
+          <span class="gov-count-pill" :class="(health.unclassifiedGenreCount ?? 0) > 0 ? 'is-warn' : 'is-good'">
+            {{ (health.unclassifiedGenreCount ?? 0) > 0 ? `${(health.unclassifiedGenreCount ?? 0).toLocaleString()} 首待分类` : '已全部分类' }}
+          </span>
+        </div>
+        <h3>语种 × 9 大类 55 子流派</h3>
+        <p>
+          已分类 {{ (health.classifiedGenreCount ?? 0).toLocaleString() }} 首 · 待分类 {{ (health.unclassifiedGenreCount ?? 0).toLocaleString() }} 首（支持 MusicBrainz 专辑级在线增强，一键可撤回）。
+        </p>
+        <div class="gov-card-actions" @click.stop>
+          <button
+            v-if="(health.unclassifiedGenreCount ?? 0) > 0"
+            type="button"
+            class="gov-btn-primary"
+            :disabled="previewLoading || applyingFix"
+            @click="emit('open-preview', 'classify-genre-language')"
+          >
+            一键补全双轴流派
+          </button>
+          <button
+            v-if="onlineGenreEnrichJob?.state !== 'running'"
+            type="button"
+            class="gov-btn-subtle"
+            @click="emit('start-online-genre-enrich')"
+          >
+            MusicBrainz 在线补全
+          </button>
+          <button
+            v-else
+            type="button"
+            class="gov-btn-subtle"
+            @click="emit('stop-online-genre-enrich')"
+          >
+            暂停在线补全（{{ onlineGenreEnrichJob.processedAlbums }}/{{ onlineGenreEnrichJob.totalAlbums }}）
+          </button>
+        </div>
+      </article>
+
+      <!-- 12. SACD .iso 母盘资产与安全解包 -->
+      <article
+        class="gov-bucket-card"
+        :class="{ 'is-active': activeBucket === 'sacd-iso-masters', 'is-clear': (health.sacdIsoPendingExtractCount ?? 0) === 0 }"
+        @click="openBucketAndScroll('sacd-iso-masters')"
+      >
+        <div class="gov-bucket-head">
+          <span class="gov-bucket-kicker">12 · SACD 母盘资产</span>
+          <span class="gov-count-pill" :class="(health.sacdIsoPendingExtractCount ?? 0) > 0 ? 'is-warn' : 'is-good'">
+            {{ (health.sacdIsoMastersTotal ?? 0) > 0 ? `${health.sacdIsoMastersTotal} 张 SACD 母盘` : '点击扫描' }}
+          </span>
+        </div>
+        <h3>SACD .iso 母盘识别与解包</h3>
+        <p>
+          已关联 DSF {{ health.sacdIsoLinkedDsfCount ?? 0 }} 张 · 待解包 {{ health.sacdIsoPendingExtractCount ?? 0 }} 张（原 .iso 永久标记为母盘资产，绝不删除）。
+        </p>
+        <div class="gov-card-actions" @click.stop>
+          <button type="button" class="gov-btn-primary" :disabled="sacdMastersLoading" @click="emit('scan-sacd-masters')">
+            {{ sacdMastersLoading ? '扫描中…' : '扫描曲库 SACD .iso' }}
+          </button>
+          <button type="button" class="gov-btn-subtle" @click="emit('pick-sacd-extract-binary')">
+            {{ sacdExtractAvailable ? 'sacd_extract ✓' : '配置 sacd_extract' }}
+          </button>
+        </div>
+      </article>
     </section>
 
     <!-- 明细核查工作台 -->
@@ -1233,6 +1332,70 @@ onMounted(() => {
             <button type="button" class="gov-btn-ghost" :disabled="multiEditionLoading" @click="emit('load-more-multi-editions')">
               {{ multiEditionLoading ? '加载中…' : `加载更多分组（已显示 ${multiEditionPage.items.length} / ${multiEditionPage.total.toLocaleString()}）` }}
             </button>
+          </div>
+        </div>
+      </template>
+
+      <!-- Mousa 7.1：SACD .iso 母盘资产专用视图 -->
+      <template v-else-if="activeBucket === 'sacd-iso-masters'">
+        <div class="gov-sacd-bar">
+          <button type="button" class="gov-btn-primary" :disabled="sacdMastersLoading" @click="emit('scan-sacd-masters')">
+            {{ sacdMastersLoading ? '扫描中…' : '重新扫描曲库 SACD .iso' }}
+          </button>
+          <button type="button" class="gov-btn-subtle" @click="emit('pick-sacd-extract-binary')">
+            {{ sacdExtractAvailable ? `已配置 sacd_extract (${sacdExtractBinaryPath})` : '指定 sacd_extract 路径…' }}
+          </button>
+          <button
+            v-if="sacdExtractAvailable && sacdExtractJob?.state !== 'running'"
+            type="button"
+            class="gov-btn-primary"
+            @click="emit('start-sacd-extract')"
+          >
+            一键解包待处理母盘为 DSF（绝不删 .iso）
+          </button>
+          <button
+            v-else-if="sacdExtractJob?.state === 'running'"
+            type="button"
+            class="gov-btn-subtle"
+            @click="emit('stop-sacd-extract')"
+          >
+            暂停解包（{{ sacdExtractJob.processedMasters }}/{{ sacdExtractJob.totalMasters }}）
+          </button>
+        </div>
+        <div v-if="sacdMastersLoading && !(sacdMasters?.length)" class="gov-empty-state">正在检测 Scarlet Book SACD .iso 母盘…</div>
+        <div v-else-if="!sacdMasters || sacdMasters.length === 0" class="gov-empty-state">
+          尚未发现 SACD .iso 母盘，点击上方「重新扫描曲库 SACD .iso」立即检测。
+        </div>
+        <div v-else class="gov-issue-list">
+          <div v-for="m in sacdMasters" :key="m.assetId" class="gov-issue-row">
+            <div class="gov-issue-main">
+              <div class="gov-issue-title-line">
+                <span class="gov-fmt-badge">SACD ISO</span>
+                <span class="gov-applied-badge" v-if="m.extractionStatus === 'linked_dsf'">已关联 {{ m.linkedDsfCount }} 首 DSF</span>
+                <span class="gov-conf-badge is-b" v-else>仅母盘待解包</span>
+                <strong class="gov-issue-name">{{ m.tocTitle || m.relativePath }}</strong>
+                <span v-if="m.tocArtist" class="gov-dim-badge">{{ m.tocArtist }}</span>
+                <span v-if="m.stereoTrackCount" class="gov-dim-badge">{{ m.stereoTrackCount }} 轨 2ch</span>
+              </div>
+              <p class="gov-issue-path">{{ m.relativePath }} · {{ (m.fileSizeBytes / 1e9).toFixed(2) }} GB</p>
+            </div>
+            <div class="gov-issue-actions">
+              <button
+                v-if="sacdExtractAvailable && m.extractionStatus !== 'linked_dsf'"
+                type="button"
+                class="gov-btn-primary"
+                @click="emit('start-sacd-extract', [m.assetId])"
+              >
+                解包为 DSF
+              </button>
+              <button
+                type="button"
+                class="gov-btn-ghost"
+                @click="emit('reveal-in-finder', { rootId: m.rootId, relativePath: m.relativePath })"
+              >
+                Finder
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -2174,3 +2337,16 @@ onMounted(() => {
     </Teleport>
   </section>
 </template>
+
+<style scoped>
+.gov-sacd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--mb-surface-subtle, rgba(128, 128, 128, 0.06));
+}
+</style>

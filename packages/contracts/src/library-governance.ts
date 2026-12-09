@@ -13,6 +13,8 @@ export const LIBRARY_GOVERNANCE_BUCKETS = [
   'low-res-artwork',
   'non-square-artwork',
   'missing-lyrics',
+  'unclassified-genre',
+  'sacd-iso-masters',
   'rejected-files',
 ] as const;
 export type LibraryGovernanceBucket = (typeof LIBRARY_GOVERNANCE_BUCKETS)[number];
@@ -23,10 +25,16 @@ export const LIBRARY_GOVERNANCE_FIX_KINDS = [
   'normalize-artists',
   'infer-missing-metadata',
   'extract-editions',
+  'classify-genre-language',
+  'link-sacd-iso-masters',
 ] as const;
 export type LibraryGovernanceFixKind = (typeof LIBRARY_GOVERNANCE_FIX_KINDS)[number];
 
-export const LIBRARY_GOVERNANCE_TRACK_ROLES = ['playable_track', 'whole_disc_master'] as const;
+export const LIBRARY_GOVERNANCE_TRACK_ROLES = [
+  'playable_track',
+  'whole_disc_master',
+  'sacd_iso_master',
+] as const;
 export type LibraryGovernanceTrackRole = (typeof LIBRARY_GOVERNANCE_TRACK_ROLES)[number];
 
 export interface LibraryGovernanceRootSummary {
@@ -108,11 +116,18 @@ export interface LibraryGovernanceHealthReport {
   artworkOverridesCount: number;
   missingLyricsCount: number;
   lyricsFilledCount: number;
+  unclassifiedGenreCount?: number;
+  classifiedGenreCount?: number;
+  sacdIsoMastersTotal?: number;
+  sacdIsoLinkedDsfCount?: number;
+  sacdIsoPendingExtractCount?: number;
   rejectedFilesCount: number;
   rejectedByReason: Readonly<Record<string, number>>;
   durationJob: LibraryGovernanceDurationJobStatus;
   artworkBatchJob?: LibraryGovernanceArtworkBatchJobStatus;
   lyricsBatchJob?: LibraryGovernanceLyricsBatchJobStatus;
+  genreEnrichJob?: LibraryGovernanceOnlineGenreEnrichJobStatus;
+  sacdExtractJob?: LibraryGovernanceSacdExtractJobStatus;
   recentBatches: readonly LibraryGovernanceBatchSummary[];
 }
 
@@ -133,6 +148,12 @@ export interface LibraryGovernanceIssueItem {
   proposedYear?: number;
   proposedLanguage?: string;
   proposedRegion?: string;
+  primaryGenre?: string;
+  subGenres?: readonly string[];
+  language?: string;
+  proposedPrimaryGenre?: string;
+  proposedSubGenres?: readonly string[];
+  genreSource?: string;
   proposedEdition?: string;
   editionLabel?: string;
   proposedEditionLabel?: string;
@@ -455,8 +476,116 @@ export const LIBRARY_GOVERNANCE_COMMANDS = [
   'libraryGovernance.getLyricsBatchStatus',
   'libraryGovernance.exportSnapshot',
   'libraryGovernance.importSnapshot',
+  'libraryGovernance.getGenreFacets',
+  'libraryGovernance.listTracksByFacet',
+  'libraryGovernance.batchSetGenreLanguage',
+  'libraryGovernance.startOnlineGenreEnrich',
+  'libraryGovernance.stopOnlineGenreEnrich',
+  'libraryGovernance.getOnlineGenreEnrichStatus',
+  'libraryGovernance.listSacdMasters',
+  'libraryGovernance.scanSacdMasters',
+  'libraryGovernance.setSacdExtractPath',
+  'libraryGovernance.startSacdExtract',
+  'libraryGovernance.stopSacdExtract',
+  'libraryGovernance.getSacdExtractStatus',
 ] as const;
 export type LibraryGovernanceCommand = (typeof LIBRARY_GOVERNANCE_COMMANDS)[number];
+
+export interface LibraryGovernanceDualAxisSubCount {
+  code: string;
+  label: string;
+  trackCount: number;
+}
+
+export interface LibraryGovernanceDualAxisPrimaryCount {
+  code: string;
+  label: string;
+  trackCount: number;
+  subGenres: readonly LibraryGovernanceDualAxisSubCount[];
+}
+
+export interface LibraryGovernanceLanguageCount {
+  code: string;
+  label: string;
+  trackCount: number;
+}
+
+export interface LibraryGovernanceDualAxisFacets {
+  totalClassified: number;
+  totalUnclassified: number;
+  languages: readonly LibraryGovernanceLanguageCount[];
+  genres: readonly LibraryGovernanceDualAxisPrimaryCount[];
+  updatedAt: number;
+}
+
+export interface LibraryGovernanceFacetTrackItem {
+  trackId: string;
+  rootId: string;
+  relativePath: string;
+  title: string;
+  artist: string;
+  album: string;
+  year?: number;
+  audioFormat?: string;
+  durationMs?: number;
+  language?: string;
+  primaryGenre?: string;
+  subGenres: readonly string[];
+  genreConfidence?: number;
+  genreSource?: string;
+  hasLinkedSacdMaster?: boolean;
+}
+
+export interface LibraryGovernanceFacetTrackPage {
+  total: number;
+  offset: number;
+  limit: number;
+  items: readonly LibraryGovernanceFacetTrackItem[];
+}
+
+export interface LibraryGovernanceOnlineGenreEnrichJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  totalAlbums: number;
+  processedAlbums: number;
+  enrichedAlbums: number;
+  enrichedTracks: number;
+  skippedAlbums: number;
+  failedAlbums: number;
+  currentAlbum?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
+
+export interface LibraryGovernanceSacdMasterRecord {
+  assetId: string;
+  rootId: string;
+  relativePath: string;
+  albumDir: string;
+  fileSizeBytes: number;
+  tocTitle?: string;
+  tocArtist?: string;
+  stereoTrackCount?: number;
+  multichannelTrackCount?: number;
+  extractionStatus: 'master_only' | 'linked_dsf' | 'extracting' | 'error';
+  linkedDsfCount: number;
+  linkedEditionKey?: string;
+  updatedAt: number;
+}
+
+export interface LibraryGovernanceSacdExtractJobStatus {
+  state: 'idle' | 'running' | 'completed' | 'stopped' | 'error';
+  sacdExtractBinaryPath?: string;
+  sacdExtractAvailable: boolean;
+  totalMasters: number;
+  processedMasters: number;
+  extractedMasters: number;
+  failedMasters: number;
+  currentIso?: string;
+  startedAt?: number;
+  updatedAt: number;
+  error?: string;
+}
 
 export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.getHealth': { refresh?: boolean };
@@ -514,6 +643,10 @@ export interface LibraryGovernanceCommandPayloads {
     album?: string;
     year?: number | null;
     editionLabel?: string | null;
+    language?: string | null;
+    region?: string | null;
+    primaryGenre?: string | null;
+    subGenres?: readonly string[] | null;
     role?: LibraryGovernanceTrackRole;
   };
   'libraryGovernance.resolvePath': { rootId: string; relativePath: string };
@@ -565,6 +698,36 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.getLyricsBatchStatus': Record<string, never>;
   'libraryGovernance.exportSnapshot': { rootId?: string };
   'libraryGovernance.importSnapshot': { rootId?: string };
+  'libraryGovernance.getGenreFacets': { language?: string; primaryGenre?: string };
+  'libraryGovernance.listTracksByFacet': {
+    language?: string;
+    primaryGenre?: string;
+    subGenre?: string;
+    query?: string;
+    offset?: number;
+    limit?: number;
+  };
+  'libraryGovernance.batchSetGenreLanguage': {
+    trackIds: readonly string[];
+    primaryGenre?: string | null;
+    subGenres?: readonly string[] | null;
+    language?: string | null;
+    region?: string | null;
+  };
+  'libraryGovernance.startOnlineGenreEnrich': { maxAlbums?: number };
+  'libraryGovernance.stopOnlineGenreEnrich': Record<string, never>;
+  'libraryGovernance.getOnlineGenreEnrichStatus': Record<string, never>;
+  'libraryGovernance.listSacdMasters': {
+    status?: 'all' | 'master_only' | 'linked_dsf';
+    query?: string;
+    offset?: number;
+    limit?: number;
+  };
+  'libraryGovernance.scanSacdMasters': Record<string, never>;
+  'libraryGovernance.setSacdExtractPath': { binaryPath: string };
+  'libraryGovernance.startSacdExtract': { assetIds?: readonly string[] };
+  'libraryGovernance.stopSacdExtract': Record<string, never>;
+  'libraryGovernance.getSacdExtractStatus': Record<string, never>;
 }
 
 export interface LibraryGovernanceCommandResults {
@@ -622,6 +785,34 @@ export interface LibraryGovernanceCommandResults {
   'libraryGovernance.getLyricsBatchStatus': LibraryGovernanceLyricsBatchJobStatus;
   'libraryGovernance.exportSnapshot': LibraryGovernanceSnapshotSyncResult;
   'libraryGovernance.importSnapshot': LibraryGovernanceSnapshotSyncResult;
+  'libraryGovernance.getGenreFacets': LibraryGovernanceDualAxisFacets;
+  'libraryGovernance.listTracksByFacet': LibraryGovernanceFacetTrackPage;
+  'libraryGovernance.batchSetGenreLanguage': LibraryGovernanceBatchReceipt;
+  'libraryGovernance.startOnlineGenreEnrich': LibraryGovernanceOnlineGenreEnrichJobStatus;
+  'libraryGovernance.stopOnlineGenreEnrich': LibraryGovernanceOnlineGenreEnrichJobStatus;
+  'libraryGovernance.getOnlineGenreEnrichStatus': LibraryGovernanceOnlineGenreEnrichJobStatus;
+  'libraryGovernance.listSacdMasters': {
+    total: number;
+    linkedCount: number;
+    pendingCount: number;
+    sacdExtractAvailable: boolean;
+    sacdExtractBinaryPath?: string;
+    items: readonly LibraryGovernanceSacdMasterRecord[];
+  };
+  'libraryGovernance.scanSacdMasters': {
+    scannedCount: number;
+    sacdMastersFound: number;
+    linkedDsfCount: number;
+    dataIsoIgnored: number;
+  };
+  'libraryGovernance.setSacdExtractPath': {
+    binaryPath: string;
+    available: boolean;
+    versionText?: string;
+  };
+  'libraryGovernance.startSacdExtract': LibraryGovernanceSacdExtractJobStatus;
+  'libraryGovernance.stopSacdExtract': LibraryGovernanceSacdExtractJobStatus;
+  'libraryGovernance.getSacdExtractStatus': LibraryGovernanceSacdExtractJobStatus;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -789,6 +980,41 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
     case 'libraryGovernance.exportSnapshot':
     case 'libraryGovernance.importSnapshot':
       return isOptionalString(payload.rootId, 160);
+    case 'libraryGovernance.getGenreFacets':
+      return isOptionalString(payload.language, 40) && isOptionalString(payload.primaryGenre, 64);
+    case 'libraryGovernance.listTracksByFacet':
+      return isOptionalString(payload.language, 40)
+        && isOptionalString(payload.primaryGenre, 64)
+        && isOptionalString(payload.subGenre, 64)
+        && isOptionalString(payload.query, 200)
+        && isOptionalNonNegInt(payload.offset)
+        && (payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 200));
+    case 'libraryGovernance.batchSetGenreLanguage':
+      return Array.isArray(payload.trackIds)
+        && payload.trackIds.length >= 1
+        && payload.trackIds.length <= 5000
+        && payload.trackIds.every(id => isNonEmptyString(id, 256))
+        && (payload.primaryGenre === undefined || payload.primaryGenre === null || isNonEmptyString(payload.primaryGenre, 64))
+        && (payload.subGenres === undefined || payload.subGenres === null || (Array.isArray(payload.subGenres) && payload.subGenres.length <= 5 && payload.subGenres.every(s => isNonEmptyString(s, 64))))
+        && (payload.language === undefined || payload.language === null || isNonEmptyString(payload.language, 40))
+        && (payload.region === undefined || payload.region === null || isNonEmptyString(payload.region, 64));
+    case 'libraryGovernance.startOnlineGenreEnrich':
+      return payload.maxAlbums === undefined || (typeof payload.maxAlbums === 'number' && Number.isSafeInteger(payload.maxAlbums) && payload.maxAlbums >= 1 && payload.maxAlbums <= 5000);
+    case 'libraryGovernance.stopOnlineGenreEnrich':
+    case 'libraryGovernance.getOnlineGenreEnrichStatus':
+    case 'libraryGovernance.scanSacdMasters':
+    case 'libraryGovernance.stopSacdExtract':
+    case 'libraryGovernance.getSacdExtractStatus':
+      return Reflect.ownKeys(payload).length === 0;
+    case 'libraryGovernance.listSacdMasters':
+      return (payload.status === undefined || ['all', 'master_only', 'linked_dsf'].includes(String(payload.status)))
+        && isOptionalString(payload.query, 200)
+        && isOptionalNonNegInt(payload.offset)
+        && (payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 200));
+    case 'libraryGovernance.setSacdExtractPath':
+      return typeof payload.binaryPath === 'string' && payload.binaryPath.length <= 4096;
+    case 'libraryGovernance.startSacdExtract':
+      return payload.assetIds === undefined || (Array.isArray(payload.assetIds) && payload.assetIds.length <= 200 && payload.assetIds.every(id => isNonEmptyString(id, 256)));
   }
 }
 
@@ -873,5 +1099,25 @@ export function isLibraryGovernanceCommandResult(command: LibraryGovernanceComma
     case 'libraryGovernance.exportSnapshot':
     case 'libraryGovernance.importSnapshot':
       return isNonEmptyString(value.filePath, 4096) && typeof value.overlaysCount === 'number';
+    case 'libraryGovernance.getGenreFacets':
+      return Array.isArray(value.languages) && Array.isArray(value.genres);
+    case 'libraryGovernance.listTracksByFacet':
+      return typeof value.total === 'number' && Array.isArray(value.items);
+    case 'libraryGovernance.batchSetGenreLanguage':
+      return isNonEmptyString(value.batchId, 160) && typeof value.affectedCount === 'number';
+    case 'libraryGovernance.startOnlineGenreEnrich':
+    case 'libraryGovernance.stopOnlineGenreEnrich':
+    case 'libraryGovernance.getOnlineGenreEnrichStatus':
+      return typeof value.state === 'string' && typeof value.totalAlbums === 'number';
+    case 'libraryGovernance.listSacdMasters':
+      return typeof value.total === 'number' && Array.isArray(value.items);
+    case 'libraryGovernance.scanSacdMasters':
+      return typeof value.scannedCount === 'number' && typeof value.sacdMastersFound === 'number';
+    case 'libraryGovernance.setSacdExtractPath':
+      return typeof value.available === 'boolean';
+    case 'libraryGovernance.startSacdExtract':
+    case 'libraryGovernance.stopSacdExtract':
+    case 'libraryGovernance.getSacdExtractStatus':
+      return typeof value.state === 'string' && typeof value.totalMasters === 'number';
   }
 }

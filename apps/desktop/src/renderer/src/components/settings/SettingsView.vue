@@ -5,8 +5,10 @@ import AppearanceSettings from './AppearanceSettings.vue'
 import CollectionReadonlySettings from './CollectionReadonlySettings.vue'
 import LocalLibrarySettings from './LocalLibrarySettings.vue'
 import LocalAiSettings from './LocalAiSettings.vue'
+import AcousticEngineSettings from './AcousticEngineSettings.vue'
 import type { LocalWorkbenchLibrary } from '../../composables/application/local-library-workbench/library.js'
 import type { useLocalRelocationPlans } from '../../composables/application/useLocalRelocationPlans.js'
+import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 import MobileConnectionSettings from './MobileConnectionSettings.vue'
 const SourceWritesSettings = typeof window.musicBridge?.getLocalSourceWrites === 'function' ? defineAsyncComponent(() => import('./LocalSourceWritesSettings.vue')) : null
 import RoonDisplaySettings from './RoonDisplaySettings.vue'
@@ -18,6 +20,8 @@ import { zoneLifecycleLabel, type ZoneLifecycleStatus } from '../../zone-lifecyc
 const props = defineProps<{
   studioOpen?: boolean
   governanceOpen?: boolean
+  focusEnginesNonce?: number
+  backgroundEngines?: ReturnType<typeof useBackgroundEngines>
   workbenchLibrary?: LocalWorkbenchLibrary
   localRelocationSession?: ReturnType<typeof useLocalRelocationPlans>
   servicesState?: 'starting' | 'ready' | 'unavailable'
@@ -72,6 +76,7 @@ const {
 } = createSettingsNavigation(settingsBuildMode)
 
 watch(() => props.studioOpen || props.governanceOpen, open => { if (open) selectCategory('library') }, { immediate: true })
+watch(() => props.focusEnginesNonce, nonce => { if (nonce) selectCategory('library') })
 // 仅保留当前已准入页的表单；断连后切到另一页不能借用旧页资格挂载新查询者。
 const admittedServiceCategory = ref<SettingsCategory | null>(null)
 watch([servicesReady, activeCategory], ([ready, category]) => {
@@ -252,6 +257,22 @@ onMounted(() => {
               </div>
             </article>
             <LocalLibrarySettings :workspace="props.workbenchLibrary" :relocation-session="props.localRelocationSession" @updated="emit('updated')" @scan-observed="emit('scan-observed')" @organize="emit('organize-library')" />
+            <AcousticEngineSettings
+              v-if="props.backgroundEngines?.available.value"
+              :snapshot="props.backgroundEngines.snapshot.value"
+              :loading="props.backgroundEngines.loading.value"
+              :busy="props.backgroundEngines.busy.value"
+              :notice="props.backgroundEngines.notice.value"
+              :error="props.backgroundEngines.error.value"
+              @refresh="props.backgroundEngines.refresh()"
+              @control-task="props.backgroundEngines.controlTask($event.taskId, $event.action)"
+              @update-policy="props.backgroundEngines.updatePolicy($event)"
+              @start-download="props.backgroundEngines.startModelDownload($event)"
+              @pick-local-pack="props.backgroundEngines.pickAndImportModelPack()"
+              @sync-lan-peer="props.backgroundEngines.syncFromLanPeer($event.peerBaseUrl, $event.includeAcousticIndex)"
+              @remove-model="props.backgroundEngines.removeModelPack()"
+              @trigger-incremental="props.backgroundEngines.triggerIncrementalIndex($event)"
+            />
           </fieldset>
         </div>
 

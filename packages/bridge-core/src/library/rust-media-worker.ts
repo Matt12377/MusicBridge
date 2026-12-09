@@ -134,15 +134,18 @@ function checkedMetadata(value: unknown, input: RustMetadataReadInput, budget: M
   const raw = value['fields'], facts = value['technical'];
   let totalText = 0; const fields: MetadataRawFields = {};
   for (const [key, text] of Object.entries(raw)) {
-    if (key === 'artists' || key === 'albumArtists') {
+    if (key === 'artists' || key === 'albumArtists' || (input.includeGenre === true && key === 'genres')) {
       if (!Array.isArray(text) || text.length > 64 || text.some(value => typeof value !== 'string'
         || Buffer.byteLength(value) > budget.textFieldBytes || (totalText += Buffer.byteLength(value)) > budget.totalTextBytes)
         || new Set(text).size !== text.length) throw new RustMediaWorkerError('WORKER_FAILED');
       fields[key] = [...text] as string[];
     } else {
-      if (!['title', 'artist', 'album', 'year', 'disc', 'track', 'albumArtist'].includes(key) || typeof text !== 'string'
+      const allowedScalar = input.includeGenre === true
+        ? ['title', 'artist', 'album', 'year', 'disc', 'track', 'albumArtist', 'genre']
+        : ['title', 'artist', 'album', 'year', 'disc', 'track', 'albumArtist'];
+      if (!allowedScalar.includes(key) || typeof text !== 'string'
         || Buffer.byteLength(text) > budget.textFieldBytes || (totalText += Buffer.byteLength(text)) > budget.totalTextBytes) throw new RustMediaWorkerError('WORKER_FAILED');
-      fields[key as 'title' | 'artist' | 'album' | 'year' | 'disc' | 'track' | 'albumArtist'] = text;
+      fields[key as 'title' | 'artist' | 'album' | 'year' | 'disc' | 'track' | 'albumArtist' | 'genre'] = text;
     }
   }
   if (!exactKeys(facts, ['container', 'codec', 'lossless', 'sampleRateHz', 'channels', 'bitsPerSample', 'durationSeconds', 'evidence'])
@@ -473,7 +476,8 @@ export function createRustMediaWorkerPool(options: RustMediaWorkerPoolOptions = 
         checkedSource(input); const budget = boundedBudget(input.budget, DEFAULT_METADATA_READ_BUDGET);
         return await enqueue({ operation: 'metadata', size: input.size, budget,
           dsdMetadataEnabled: input.dsdMetadataEnabled === true, cueInputMetadataEnabled: input.cueInputMetadataEnabled === true,
-          includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false }, input, budget,
+          includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false,
+          ...(input.includeGenre === true ? { includeGenre: true } : {}) }, input, budget,
         result => {
           return { ...checkedMetadata(result.value, input, budget), performance: result.performance };
         }, signal);

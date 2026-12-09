@@ -19,6 +19,9 @@ import type {
   LibraryGovernanceCueSplitReceipt,
   LibraryGovernanceCueSplitTrackPlan,
   LibraryGovernanceDurationJobStatus,
+  LibraryGovernanceDualAxisFacets,
+  LibraryGovernanceFacetTrackItem,
+  LibraryGovernanceFacetTrackPage,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
   LibraryGovernanceFolderAlignPreview,
@@ -32,14 +35,39 @@ import type {
   LibraryGovernanceMultiEditionPage,
   LibraryGovernanceOnlineAlbumCandidate,
   LibraryGovernanceOnlineAlbumTrack,
+  LibraryGovernanceOnlineGenreEnrichJobStatus,
   LibraryGovernanceRootSummary,
+  LibraryGovernanceSacdExtractJobStatus,
+  LibraryGovernanceSacdMasterRecord,
   LibraryGovernanceSnapshotSyncResult,
   LibraryGovernanceTrackRole,
   LibraryGovernanceVirtualCuePlan,
   LibraryGovernanceVirtualCueTrackPlan,
+  LanguageCode,
+  PrimaryGenreCode,
   Page,
   PageRequest,
 } from '@music-bridge/contracts';
+import {
+  GENRE_TAXONOMY,
+  LANGUAGE_TAXONOMY,
+  getLanguageLabel,
+  getPrimaryGenreLabel,
+} from '@music-bridge/contracts';
+import {
+  applyAlbumMajorityConsistency,
+  classifyTrackDualAxis,
+  lookupMusicBrainzAlbumGenre,
+} from './genre-classifier.js';
+import {
+  computeSacdMasterAssetId,
+  countSiblingDsfTracks,
+  detectSacdExtractBinary,
+  extractSacdIsoToDsf,
+  probeSacdIsoFile,
+} from './sacd-iso-scanner.js';
+import type { SmartCatalogTrackCandidate } from '../smart-playlist/engine.js';
+import { computeRecordingIdentity } from '../recommendations/recording-identity.js';
 import {
   detectActualAudioFormat,
   executeLosslessCueSplit,
@@ -213,6 +241,17 @@ interface GovernanceSnapshot {
   pendingEditionPatches: Array<{
     trackId: string;
     editionLabel: string;
+    confidence: number;
+    ruleSource: string;
+  }>;
+  pendingGenrePatches: Array<{
+    trackId: string;
+    primaryGenre?: string;
+    subGenres?: readonly string[];
+    language?: string;
+    region?: string;
+    genreConfidence: number;
+    genreSource: string;
     confidence: number;
     ruleSource: string;
   }>;
@@ -517,6 +556,29 @@ export class LibraryGovernanceService {
     writtenCount: 0,
     skippedCount: 0,
     failedCount: 0,
+    updatedAt: Date.now(),
+  };
+  private genreEnrichAbort: AbortController | null = null;
+  private genreEnrichPromise: Promise<void> | null = null;
+  private genreEnrichStatus: LibraryGovernanceOnlineGenreEnrichJobStatus = {
+    state: 'idle',
+    totalAlbums: 0,
+    processedAlbums: 0,
+    enrichedAlbums: 0,
+    enrichedTracks: 0,
+    skippedAlbums: 0,
+    failedAlbums: 0,
+    updatedAt: Date.now(),
+  };
+  private sacdExtractAbort: AbortController | null = null;
+  private sacdExtractPromise: Promise<void> | null = null;
+  private sacdExtractStatus: LibraryGovernanceSacdExtractJobStatus = {
+    state: 'idle',
+    sacdExtractAvailable: false,
+    totalMasters: 0,
+    processedMasters: 0,
+    extractedMasters: 0,
+    failedMasters: 0,
     updatedAt: Date.now(),
   };
   private dirLrcStemsCache = new Map<string, Set<string>>();
@@ -1246,6 +1308,8 @@ export class LibraryGovernanceService {
       'low-res-artwork': [],
       'non-square-artwork': [],
       'missing-lyrics': [],
+      'unclassified-genre': [],
+      'sacd-iso-masters': [],
       'rejected-files': rejectedIssues,
     };
 
@@ -1254,6 +1318,7 @@ export class LibraryGovernanceService {
     const pendingArtistPatches: GovernanceSnapshot['pendingArtistPatches'] = [];
     const pendingMissingMetaPatches: GovernanceSnapshot['pendingMissingMetaPatches'] = [];
     const pendingEditionPatches: GovernanceSnapshot['pendingEditionPatches'] = [];
+    const pendingGenrePatches: GovernanceSnapshot['pendingGenrePatches'] = [];
     const durationTargets: GovernanceSnapshot['durationTargets'] = [];
     const rescuedCuePathByTrackId = new Map<string, string>();
     const genericDirMap = new Map<string, {
@@ -2137,6 +2202,155 @@ export class LibraryGovernanceService {
     }
     const healthScore = Math.max(0, Math.min(100, Math.round(100 - penalty)));
 
+    // 7.1 双轴流派（语种 × 9大类55子流派）与 SACD ISO 母盘资产视图计算
+    const sacdMasters = this.store.getAllSacdMasters();
+    const sacdMasterPaths = new Set(sacdMasters.map(m => `${m.rootId}\0${m.relativePath.normalize('NFC')}`));
+    // 将已识别为 SACD 母盘的 .iso 从 rejected-files 中升格移出，不再误报为损坏/拒绝文件
+    const filteredRejected = rejectedIssues.filter(item => {
+      if (!/\.iso$/iu.test(item.relativePath)) return true;
+      const key = `${item.rootId ?? ''}\0${item.relativePath.normalize('NFC')}`;
+      return !sacdMasterPaths.has(key);
+    });
+    buckets['rejected-files'] = filteredRejected;
+
+    let sacdIsoLinkedDsfCount = 0;
+    let sacdIsoPendingExtractCount = 0;
+    for (const m of sacdMasters) {
+      if (m.extractionStatus === 'linked_dsf') sacdIsoLinkedDsfCount += 1;
+      else sacdIsoPendingExtractCount += 1;
+      buckets['sacd-iso-masters'].push({
+        id: m.assetId,
+        bucket: 'sacd-iso-masters',
+        rootId: m.rootId,
+        relativePath: m.relativePath,
+        audioFormat: 'SACD-ISO',
+        ...(m.tocTitle ? { title: m.tocTitle } : {}),
+        ...(m.tocArtist ? { artist: m.tocArtist } : {}),
+        role: 'sacd_iso_master',
+        applied: m.extractionStatus === 'linked_dsf',
+        reason: m.extractionStatus === 'linked_dsf'
+          ? `SACD 母盘已关联 ${m.linkedDsfCount} 首 DSF 播放轨（原盘永久保留）`
+          : `SACD 母盘待提取 2.0 DSF${m.stereoTrackCount ? `（含 ${m.stereoTrackCount} 首立体声曲目）` : ''}`,
+        detail: `${(m.fileSizeBytes / 1e9).toFixed(2)} GB · ${m.albumDir}`,
+      });
+    }
+
+    // 双轴流派统计与待分类补丁
+    let classifiedGenreCount = 0;
+    let unclassifiedGenreCount = 0;
+    const byDirForGenre = new Map<string, Array<{
+      t: RawTrack;
+      rootLabel: string;
+      effTitle: string;
+      effArtist: string;
+      effAlbum: string;
+    }>>();
+
+    for (const t of rawTracks) {
+      if (overlappedRootIds.has(t.rootId)) continue;
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      if (ov?.primaryGenre && ov.language) {
+        classifiedGenreCount += 1;
+        continue;
+      }
+      const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+      let list = byDirForGenre.get(t.dirKey);
+      if (!list) { list = []; byDirForGenre.set(t.dirKey, list); }
+      list.push({
+        t,
+        rootLabel,
+        effTitle: ov?.title ?? t.rawTitle ?? '',
+        effArtist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '',
+        effAlbum: ov?.album ?? t.rawAlbum ?? '',
+      });
+    }
+
+    for (const group of byDirForGenre.values()) {
+      const classifiedMap = new Map<string, ReturnType<typeof classifyTrackDualAxis>>();
+      for (const item of group) {
+        const ov = overlays.get(item.t.trackId);
+        const res = classifyTrackDualAxis({
+          trackId: item.t.trackId,
+          rootLabel: item.rootLabel,
+          relativePath: item.t.relative,
+          title: item.effTitle,
+          artist: item.effArtist,
+          album: item.effAlbum,
+          ...(ov ? {
+            existingOverlay: {
+              ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
+              ...(ov.subGenres ? { subGenres: ov.subGenres } : {}),
+              ...(ov.language ? { language: ov.language } : {}),
+              ...(ov.region ? { region: ov.region } : {}),
+              ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
+              ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
+            },
+          } : {}),
+        });
+        classifiedMap.set(item.t.trackId, res);
+      }
+      applyAlbumMajorityConsistency(classifiedMap);
+      for (const item of group) {
+        const res = classifiedMap.get(item.t.trackId);
+        const ov = overlays.get(item.t.trackId);
+        if (res?.primaryGenre && res.language) {
+          pendingGenrePatches.push({
+            trackId: item.t.trackId,
+            primaryGenre: res.primaryGenre,
+            subGenres: res.subGenres,
+            language: res.language,
+            ...(res.region ? { region: res.region } : {}),
+            genreConfidence: res.confidence,
+            genreSource: res.source,
+            confidence: res.confidence,
+            ruleSource: `dual-axis:${res.source}`,
+          });
+          unclassifiedGenreCount += 1;
+          buckets['unclassified-genre'].push({
+            id: `genre:${item.t.trackId}`,
+            bucket: 'unclassified-genre',
+            trackId: item.t.trackId,
+            rootId: item.t.rootId,
+            relativePath: item.t.relative,
+            audioFormat: item.t.audioFormat,
+            title: item.effTitle || path.basename(item.t.relative),
+            artist: item.effArtist,
+            album: item.effAlbum,
+            ...(ov?.language ? { language: ov.language } : {}),
+            ...(ov?.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
+            proposedPrimaryGenre: res.primaryGenre,
+            proposedSubGenres: res.subGenres,
+            proposedLanguage: res.language,
+            ...(res.region ? { proposedRegion: res.region } : {}),
+            genreSource: res.source,
+            confidence: res.confidence,
+            reason: `建议分类：${getLanguageLabel(res.language)} · ${getPrimaryGenreLabel(res.primaryGenre)}`,
+          });
+        } else {
+          unclassifiedGenreCount += 1;
+          buckets['unclassified-genre'].push({
+            id: `genre:${item.t.trackId}`,
+            bucket: 'unclassified-genre',
+            trackId: item.t.trackId,
+            rootId: item.t.rootId,
+            relativePath: item.t.relative,
+            audioFormat: item.t.audioFormat,
+            title: item.effTitle || path.basename(item.t.relative),
+            artist: item.effArtist,
+            album: item.effAlbum,
+            ...(ov?.language ? { language: ov.language } : {}),
+            ...(ov?.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
+            ...(res?.language ? { proposedLanguage: res.language } : {}),
+            ...(res?.primaryGenre ? { proposedPrimaryGenre: res.primaryGenre } : {}),
+            ...(res?.subGenres?.length ? { proposedSubGenres: res.subGenres } : {}),
+            confidence: res?.confidence ?? 0.4,
+            reason: '缺少双轴流派或语种标签（可在线补全或批量指定）',
+          });
+        }
+      }
+    }
+
     const health: LibraryGovernanceHealthReport = {
       generatedAt: now,
       healthScore,
@@ -2177,11 +2391,18 @@ export class LibraryGovernanceService {
       artworkOverridesCount: artworkOverrides.size,
       missingLyricsCount: buckets['missing-lyrics'].length,
       lyricsFilledCount: existingLrcCount + this.lyricsFilledInSession,
-      rejectedFilesCount: rejectedIssues.length,
+      unclassifiedGenreCount,
+      classifiedGenreCount,
+      sacdIsoMastersTotal: sacdMasters.length,
+      sacdIsoLinkedDsfCount,
+      sacdIsoPendingExtractCount,
+      rejectedFilesCount: filteredRejected.length,
       rejectedByReason,
       durationJob: { ...this.durationJobStatus },
       artworkBatchJob: { ...this.artworkBatchStatus },
       lyricsBatchJob: { ...this.lyricsBatchStatus },
+      genreEnrichJob: { ...this.genreEnrichStatus },
+      sacdExtractJob: { ...this.sacdExtractStatus },
       recentBatches: this.store.listBatches(15),
     };
 
@@ -2194,6 +2415,7 @@ export class LibraryGovernanceService {
       pendingArtistPatches,
       pendingMissingMetaPatches,
       pendingEditionPatches,
+      pendingGenrePatches,
       durationTargets,
       rootsById,
       tracksById: trackById,
@@ -2275,6 +2497,16 @@ export class LibraryGovernanceService {
         title = '提取 Roon 风格独立发烧版本徽章（保留多版本差异）';
         description = '从你精心命名的文件夹与专辑名中提取独立版本徽章（如 香港限量黑胶版、K2HD、24K金碟、Hi-Res 24-96、DSD），绝不合并原专辑，并赋能推荐系统按 WAV/母带 优先挑选版本。';
         break;
+      case 'classify-genre-language':
+        items = snap.buckets['unclassified-genre'].filter(i => Boolean(i.proposedPrimaryGenre && i.proposedLanguage));
+        title = '按双轴体系批量补全「语种 × 二级音乐流派」';
+        description = '彻底将语种（国语/粤语/英语/日语/韩语/纯器乐）与 9 大类 55 细分子流派解耦，按原生标签 + 目录共识写入可回滚覆盖层，绝不改写原盘。';
+        break;
+      case 'link-sacd-iso-masters':
+        items = snap.buckets['sacd-iso-masters'];
+        title = '核验并关联 SACD .iso 母盘资产';
+        description = '只读探测 Scarlet Book SACDMTOC 魔数，将 SACD 原盘标记为「母盘」并与同目录提取的 DSF 自动关联，绝不删除任何 .iso 文件。';
+        break;
     }
 
     const tierACount = items.filter(i => (i.confidence ?? 0) >= 0.95).length;
@@ -2327,6 +2559,16 @@ export class LibraryGovernanceService {
         patches = filterSet
           ? snap.pendingEditionPatches.filter(p => filterSet.has(p.trackId))
           : snap.pendingEditionPatches;
+        break;
+      case 'classify-genre-language':
+        title = '批量补全双轴「语种 × 二级流派」分类';
+        patches = filterSet
+          ? snap.pendingGenrePatches.filter(p => filterSet.has(p.trackId))
+          : snap.pendingGenrePatches;
+        break;
+      case 'link-sacd-iso-masters':
+        title = '标记 SACD .iso 母盘关联';
+        patches = [];
         break;
     }
 
@@ -3729,6 +3971,10 @@ export class LibraryGovernanceService {
     album?: string | undefined;
     year?: number | null | undefined;
     editionLabel?: string | null | undefined;
+    language?: string | null | undefined;
+    region?: string | null | undefined;
+    primaryGenre?: string | null | undefined;
+    subGenres?: readonly string[] | null | undefined;
     role?: LibraryGovernanceTrackRole | undefined;
   }): LibraryGovernanceBatchReceipt {
     const snap = this.getSnapshot(false);
@@ -3753,6 +3999,10 @@ export class LibraryGovernanceService {
       ...(cleanedAlbum ? { album: cleanedAlbum } : {}),
       ...(input.year !== undefined ? { year: input.year } : {}),
       ...(cleanedEdition !== undefined ? { editionLabel: cleanedEdition } : {}),
+      ...(input.language !== undefined ? { language: input.language } : {}),
+      ...(input.region !== undefined ? { region: input.region } : {}),
+      ...(input.primaryGenre !== undefined ? { primaryGenre: input.primaryGenre, genreSource: 'manual', genreConfidence: 1.0 } : {}),
+      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : {}),
       confidence: 1.0,
       ruleSource: 'manual-edit',
     };
@@ -4904,5 +5154,593 @@ export class LibraryGovernanceService {
       unmatchedTracksCount,
       timestamp: now,
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mousa 7.1: Dual-Axis Genre × Language Facets, Online Enrich, SACD ISO Masters & Smart Candidates
+  // ---------------------------------------------------------------------------
+
+  private resolveEffectiveDualAxis(
+    t: RawTrack,
+    overlays: ReadonlyMap<string, TrackGovernanceOverlayRecord>,
+    rootsById: ReadonlyMap<string, RawRoot>,
+  ): {
+    language?: LanguageCode;
+    region?: string;
+    primaryGenre?: PrimaryGenreCode;
+    subGenres: readonly string[];
+    genreConfidence?: number;
+    genreSource?: string;
+  } {
+    const ov = overlays.get(t.trackId);
+    if (ov?.primaryGenre && ov.language) {
+      return {
+        language: ov.language as LanguageCode,
+        ...(ov.region ? { region: ov.region } : {}),
+        primaryGenre: ov.primaryGenre as PrimaryGenreCode,
+        subGenres: ov.subGenres ?? [],
+        ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
+        ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
+      };
+    }
+    const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+    const inferred = classifyTrackDualAxis({
+      trackId: t.trackId,
+      rootLabel,
+      relativePath: t.relative,
+      title: ov?.title ?? t.rawTitle ?? '',
+      artist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '',
+      album: ov?.album ?? t.rawAlbum ?? '',
+      ...(ov ? {
+        existingOverlay: {
+          ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
+          ...(ov.subGenres ? { subGenres: ov.subGenres } : {}),
+          ...(ov.language ? { language: ov.language } : {}),
+          ...(ov.region ? { region: ov.region } : {}),
+          ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
+          ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
+        },
+      } : {}),
+    });
+    return {
+      ...(inferred?.language ? { language: inferred.language } : {}),
+      ...(inferred?.region ? { region: inferred.region } : {}),
+      ...(inferred?.primaryGenre ? { primaryGenre: inferred.primaryGenre } : {}),
+      subGenres: inferred?.subGenres ?? [],
+      ...(inferred?.confidence !== undefined ? { genreConfidence: inferred.confidence } : {}),
+      ...(inferred?.source ? { genreSource: inferred.source } : {}),
+    };
+  }
+
+  getGenreFacets(input?: { language?: string | undefined; primaryGenre?: string | undefined }): LibraryGovernanceDualAxisFacets {
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const langCounts = new Map<string, number>();
+    const primaryCounts = new Map<string, number>();
+    const subCounts = new Map<string, number>();
+    let totalClassified = 0;
+    let totalUnclassified = 0;
+
+    for (const t of snap.tracksById.values()) {
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      const eff = this.resolveEffectiveDualAxis(t, overlays, snap.rootsById);
+      if (eff.primaryGenre || eff.language) totalClassified += 1;
+      else totalUnclassified += 1;
+
+      if (!input?.primaryGenre || eff.primaryGenre === input.primaryGenre) {
+        if (eff.language) langCounts.set(eff.language, (langCounts.get(eff.language) ?? 0) + 1);
+      }
+      if (!input?.language || eff.language === input.language) {
+        if (eff.primaryGenre) {
+          primaryCounts.set(eff.primaryGenre, (primaryCounts.get(eff.primaryGenre) ?? 0) + 1);
+          for (const sg of eff.subGenres) {
+            subCounts.set(sg, (subCounts.get(sg) ?? 0) + 1);
+          }
+        }
+      }
+    }
+
+    return {
+      totalClassified,
+      totalUnclassified,
+      languages: LANGUAGE_TAXONOMY.map(l => ({
+        code: l.code,
+        label: l.label,
+        trackCount: langCounts.get(l.code) ?? 0,
+      })),
+      genres: GENRE_TAXONOMY.map(g => ({
+        code: g.code,
+        label: g.label,
+        trackCount: primaryCounts.get(g.code) ?? 0,
+        subGenres: g.subGenres.map(s => ({
+          code: s.code,
+          label: s.label,
+          trackCount: subCounts.get(s.code) ?? 0,
+        })),
+      })),
+      updatedAt: Date.now(),
+    };
+  }
+
+  listTracksByFacet(input: {
+    language?: string | undefined;
+    primaryGenre?: string | undefined;
+    subGenre?: string | undefined;
+    query?: string | undefined;
+    offset?: number | undefined;
+    limit?: number | undefined;
+  }): LibraryGovernanceFacetTrackPage {
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const durations = this.store.getAllDurations();
+    const sacdDirs = new Set(
+      this.store.getAllSacdMasters().map(m => `${m.rootId}\0${m.albumDir.normalize('NFC')}`),
+    );
+    const q = (input.query ?? '').trim().toLowerCase();
+    const matched: LibraryGovernanceFacetTrackItem[] = [];
+
+    for (const t of snap.tracksById.values()) {
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      const eff = this.resolveEffectiveDualAxis(t, overlays, snap.rootsById);
+      if (input.language && eff.language !== input.language) continue;
+      if (input.primaryGenre && eff.primaryGenre !== input.primaryGenre) continue;
+      if (input.subGenre && !eff.subGenres.includes(input.subGenre)) continue;
+
+      const title = ov?.title ?? t.rawTitle ?? path.basename(t.relative);
+      const artist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '未知艺人';
+      const album = ov?.album ?? t.rawAlbum ?? '未知专辑';
+      if (q && !title.toLowerCase().includes(q) && !artist.toLowerCase().includes(q) && !album.toLowerCase().includes(q)) {
+        continue;
+      }
+      const dur = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
+      const albumDir = getRelativeDir(t.relative).normalize('NFC');
+      matched.push({
+        trackId: t.trackId,
+        rootId: t.rootId,
+        relativePath: t.relative,
+        title,
+        artist,
+        album,
+        ...(ov?.year ?? t.rawYear ? { year: ov?.year ?? t.rawYear } : {}),
+        audioFormat: t.audioFormat,
+        ...(dur !== undefined ? { durationMs: dur } : {}),
+        ...(eff.language ? { language: eff.language } : {}),
+        ...(eff.primaryGenre ? { primaryGenre: eff.primaryGenre } : {}),
+        subGenres: eff.subGenres,
+        ...(eff.genreConfidence !== undefined ? { genreConfidence: eff.genreConfidence } : {}),
+        ...(eff.genreSource ? { genreSource: eff.genreSource } : {}),
+        hasLinkedSacdMaster: sacdDirs.has(`${t.rootId}\0${albumDir}`),
+      });
+    }
+
+    const offset = Math.max(0, input.offset ?? 0);
+    const limit = Math.max(1, Math.min(200, input.limit ?? 50));
+    return {
+      total: matched.length,
+      offset,
+      limit,
+      items: matched.slice(offset, offset + limit),
+    };
+  }
+
+  batchSetGenreLanguage(input: {
+    trackIds: readonly string[];
+    primaryGenre?: string | null | undefined;
+    subGenres?: readonly string[] | null | undefined;
+    language?: string | null | undefined;
+    region?: string | null | undefined;
+  }): LibraryGovernanceBatchReceipt {
+    const patches = input.trackIds.map(trackId => ({
+      trackId,
+      ...(input.primaryGenre !== undefined ? { primaryGenre: input.primaryGenre } : {}),
+      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : {}),
+      ...(input.language !== undefined ? { language: input.language } : {}),
+      ...(input.region !== undefined ? { region: input.region } : {}),
+      genreConfidence: 1.0,
+      genreSource: 'manual',
+      confidence: 1.0,
+      ruleSource: 'manual-genre-batch',
+    }));
+    const title = `批量指定双轴流派/语种（${patches.length} 首）`;
+    const receipt = this.store.applyOverlayBatch({
+      action: 'batch-genre-language',
+      title,
+      patches,
+    });
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return {
+      batchId: receipt.batchId,
+      kind: 'classify-genre-language',
+      title,
+      affectedCount: receipt.affectedCount,
+      createdAt: receipt.createdAt,
+    };
+  }
+
+  getOnlineGenreEnrichStatus(): LibraryGovernanceOnlineGenreEnrichJobStatus {
+    return { ...this.genreEnrichStatus };
+  }
+
+  stopOnlineGenreEnrich(): LibraryGovernanceOnlineGenreEnrichJobStatus {
+    this.genreEnrichAbort?.abort();
+    if (this.genreEnrichStatus.state === 'running') {
+      this.genreEnrichStatus = { ...this.genreEnrichStatus, state: 'stopped', updatedAt: Date.now() };
+    }
+    return { ...this.genreEnrichStatus };
+  }
+
+  startOnlineGenreEnrich(input?: { maxAlbums?: number | undefined }): LibraryGovernanceOnlineGenreEnrichJobStatus {
+    if (this.genreEnrichStatus.state === 'running') return { ...this.genreEnrichStatus };
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const maxAlbums = Math.max(1, Math.min(5000, input?.maxAlbums ?? 200));
+
+    const albums = new Map<string, { artist: string; album: string; trackIds: string[] }>();
+    for (const t of snap.tracksById.values()) {
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      if (ov?.primaryGenre && (ov.genreSource === 'manual' || ov.genreSource === 'embedded_tag' || ov.genreSource === 'online_db')) continue;
+      const artist = (ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '').trim();
+      const album = (ov?.album ?? t.rawAlbum ?? '').trim();
+      if (!artist || !album) continue;
+      const key = t.dirKey;
+      let grp = albums.get(key);
+      if (!grp) { grp = { artist, album, trackIds: [] }; albums.set(key, grp); }
+      grp.trackIds.push(t.trackId);
+    }
+
+    const targets = [...albums.values()].slice(0, maxAlbums);
+    const ac = new AbortController();
+    this.genreEnrichAbort = ac;
+    this.genreEnrichStatus = {
+      state: 'running',
+      totalAlbums: targets.length,
+      processedAlbums: 0,
+      enrichedAlbums: 0,
+      enrichedTracks: 0,
+      skippedAlbums: 0,
+      failedAlbums: 0,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    this.genreEnrichPromise = (async () => {
+      try {
+        for (const grp of targets) {
+          if (ac.signal.aborted) break;
+          this.genreEnrichStatus = {
+            ...this.genreEnrichStatus,
+            currentAlbum: `${grp.artist} - ${grp.album}`,
+            updatedAt: Date.now(),
+          };
+          const res = await lookupMusicBrainzAlbumGenre({ artist: grp.artist, album: grp.album, signal: ac.signal });
+          if (ac.signal.aborted) break;
+          if (res?.primaryGenre) {
+            const primaryGenreValue = res.primaryGenre;
+            this.store.applyOverlayBatch({
+              action: 'online-genre-enrich',
+              title: `MusicBrainz 流派补全：${grp.artist} - ${grp.album}`,
+              patches: grp.trackIds.map(trackId => ({
+                trackId,
+                primaryGenre: primaryGenreValue,
+                subGenres: res.subGenres,
+                ...(res.language ? { language: res.language } : {}),
+                ...(res.region ? { region: res.region } : {}),
+                genreConfidence: res.confidence,
+                genreSource: 'online_db',
+                confidence: res.confidence,
+                ruleSource: 'online-musicbrainz',
+              })),
+            });
+            this.genreEnrichStatus.enrichedAlbums += 1;
+            this.genreEnrichStatus.enrichedTracks += grp.trackIds.length;
+          } else {
+            this.genreEnrichStatus.skippedAlbums += 1;
+          }
+          this.genreEnrichStatus.processedAlbums += 1;
+          this.genreEnrichStatus.updatedAt = Date.now();
+          await new Promise(r => setTimeout(r, 1100));
+        }
+        this.genreEnrichStatus = {
+          ...this.genreEnrichStatus,
+          state: ac.signal.aborted ? 'stopped' : 'completed',
+          updatedAt: Date.now(),
+        };
+        if (this.genreEnrichStatus.enrichedTracks > 0) {
+          this.invalidate();
+          this.onGovernanceMutated?.();
+        }
+      } catch (err) {
+        this.genreEnrichStatus = {
+          ...this.genreEnrichStatus,
+          state: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          updatedAt: Date.now(),
+        };
+      }
+    })();
+
+    return { ...this.genreEnrichStatus };
+  }
+
+  async scanSacdMasters(): Promise<{
+    scannedCount: number;
+    sacdMastersFound: number;
+    linkedDsfCount: number;
+    dataIsoIgnored: number;
+  }> {
+    const snap = this.getSnapshot(false);
+    let scannedCount = 0;
+    let sacdMastersFound = 0;
+    let linkedDsfCount = 0;
+    let dataIsoIgnored = 0;
+
+    const walkIsoFiles = (dir: string, out: string[]): void => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (ent.name === '__MACOSX' || ent.name.startsWith('.')) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walkIsoFiles(full, out);
+        else if (ent.isFile() && ent.name.toLowerCase().endsWith('.iso')) out.push(full);
+      }
+    };
+
+    for (const root of snap.rootsById.values()) {
+      if (root.overlappedByRootId || !root.path || !fs.existsSync(root.path)) continue;
+      const isoFiles: string[] = [];
+      walkIsoFiles(root.path, isoFiles);
+      for (const fullIso of isoFiles) {
+        scannedCount += 1;
+        const rel = path.relative(root.path, fullIso).split(path.sep).join('/');
+        try {
+          const probe = await probeSacdIsoFile(fullIso);
+          if (!probe.isSacd) {
+            dataIsoIgnored += 1;
+            continue;
+          }
+          sacdMastersFound += 1;
+          const dsfCount = countSiblingDsfTracks(fullIso);
+          const linked = dsfCount > 0;
+          if (linked) linkedDsfCount += 1;
+          const albumDir = getRelativeDir(rel);
+          const rec: LibraryGovernanceSacdMasterRecord = {
+            assetId: computeSacdMasterAssetId(root.rootId, rel),
+            rootId: root.rootId,
+            relativePath: rel,
+            albumDir,
+            fileSizeBytes: probe.fileSizeBytes,
+            ...(probe.tocTitle ? { tocTitle: probe.tocTitle } : {}),
+            ...(probe.tocArtist ? { tocArtist: probe.tocArtist } : {}),
+            ...(probe.stereoTrackCount !== undefined ? { stereoTrackCount: probe.stereoTrackCount } : {}),
+            ...(probe.multichannelTrackCount !== undefined ? { multichannelTrackCount: probe.multichannelTrackCount } : {}),
+            extractionStatus: linked ? 'linked_dsf' : 'master_only',
+            linkedDsfCount: dsfCount,
+            updatedAt: Date.now(),
+          };
+          this.store.upsertSacdMaster(rec);
+        } catch {
+          dataIsoIgnored += 1;
+        }
+      }
+    }
+
+    this.invalidate();
+    return { scannedCount, sacdMastersFound, linkedDsfCount, dataIsoIgnored };
+  }
+
+  listSacdMasters(input?: {
+    status?: 'all' | 'master_only' | 'linked_dsf' | undefined;
+    query?: string | undefined;
+    offset?: number | undefined;
+    limit?: number | undefined;
+  }): {
+    total: number;
+    linkedCount: number;
+    pendingCount: number;
+    sacdExtractAvailable: boolean;
+    sacdExtractBinaryPath?: string;
+    items: readonly LibraryGovernanceSacdMasterRecord[];
+  } {
+    const all = this.store.getAllSacdMasters();
+    const linkedCount = all.filter(m => m.extractionStatus === 'linked_dsf').length;
+    const pendingCount = all.length - linkedCount;
+    const q = (input?.query ?? '').trim().toLowerCase();
+    const filtered = all.filter(m => {
+      if (input?.status && input.status !== 'all' && m.extractionStatus !== input.status) return false;
+      if (q && !m.relativePath.toLowerCase().includes(q) && !(m.tocTitle?.toLowerCase().includes(q)) && !(m.tocArtist?.toLowerCase().includes(q))) {
+        return false;
+      }
+      return true;
+    });
+    const offset = Math.max(0, input?.offset ?? 0);
+    const limit = Math.max(1, Math.min(200, input?.limit ?? 100));
+    const bin = detectSacdExtractBinary(this.store.getSetting('sacd_extract_path'));
+    return {
+      total: filtered.length,
+      linkedCount,
+      pendingCount,
+      sacdExtractAvailable: bin.available,
+      ...(bin.binaryPath ? { sacdExtractBinaryPath: bin.binaryPath } : {}),
+      items: filtered.slice(offset, offset + limit),
+    };
+  }
+
+  setSacdExtractPath(binaryPath: string): { binaryPath: string; available: boolean; versionText?: string } {
+    const trimmed = binaryPath.trim();
+    this.store.setSetting('sacd_extract_path', trimmed);
+    const check = detectSacdExtractBinary(trimmed);
+    this.sacdExtractStatus = {
+      ...this.sacdExtractStatus,
+      sacdExtractAvailable: check.available,
+      ...(check.binaryPath ? { sacdExtractBinaryPath: check.binaryPath } : {}),
+      updatedAt: Date.now(),
+    };
+    return {
+      binaryPath: check.binaryPath ?? trimmed,
+      available: check.available,
+      ...(check.versionText ? { versionText: check.versionText } : {}),
+    };
+  }
+
+  getSacdExtractStatus(): LibraryGovernanceSacdExtractJobStatus {
+    const check = detectSacdExtractBinary(this.store.getSetting('sacd_extract_path'));
+    return {
+      ...this.sacdExtractStatus,
+      sacdExtractAvailable: check.available,
+      ...(check.binaryPath ? { sacdExtractBinaryPath: check.binaryPath } : {}),
+    };
+  }
+
+  stopSacdExtract(): LibraryGovernanceSacdExtractJobStatus {
+    this.sacdExtractAbort?.abort();
+    if (this.sacdExtractStatus.state === 'running') {
+      this.sacdExtractStatus = { ...this.sacdExtractStatus, state: 'stopped', updatedAt: Date.now() };
+    }
+    return this.getSacdExtractStatus();
+  }
+
+  startSacdExtract(input?: { assetIds?: readonly string[] | undefined }): LibraryGovernanceSacdExtractJobStatus {
+    if (this.sacdExtractStatus.state === 'running') return this.getSacdExtractStatus();
+    const check = detectSacdExtractBinary(this.store.getSetting('sacd_extract_path'));
+    if (!check.available || !check.binaryPath) {
+      this.sacdExtractStatus = {
+        ...this.sacdExtractStatus,
+        state: 'error',
+        sacdExtractAvailable: false,
+        error: '未找到可用的 sacd_extract 可执行文件，请先在设置中指定路径',
+        updatedAt: Date.now(),
+      };
+      return this.getSacdExtractStatus();
+    }
+    const snap = this.getSnapshot(false);
+    const all = this.store.getAllSacdMasters();
+    const idFilter = input?.assetIds?.length ? new Set(input.assetIds) : null;
+    const targets = all.filter(m =>
+      m.extractionStatus !== 'linked_dsf' && (!idFilter || idFilter.has(m.assetId)),
+    );
+
+    const ac = new AbortController();
+    this.sacdExtractAbort = ac;
+    this.sacdExtractStatus = {
+      state: 'running',
+      sacdExtractAvailable: true,
+      sacdExtractBinaryPath: check.binaryPath,
+      totalMasters: targets.length,
+      processedMasters: 0,
+      extractedMasters: 0,
+      failedMasters: 0,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const binPath = check.binaryPath;
+    this.sacdExtractPromise = (async () => {
+      for (const m of targets) {
+        if (ac.signal.aborted) break;
+        const root = snap.rootsById.get(m.rootId);
+        if (!root?.path) {
+          this.sacdExtractStatus.failedMasters += 1;
+          this.sacdExtractStatus.processedMasters += 1;
+          continue;
+        }
+        const isoFullPath = path.join(root.path, m.relativePath);
+        this.sacdExtractStatus = { ...this.sacdExtractStatus, currentIso: m.relativePath, updatedAt: Date.now() };
+        this.store.upsertSacdMaster({ ...m, extractionStatus: 'extracting', updatedAt: Date.now() });
+        const res = await extractSacdIsoToDsf({ binaryPath: binPath, isoFullPath, signal: ac.signal });
+        if (res.ok) {
+          this.store.upsertSacdMaster({
+            ...m,
+            extractionStatus: 'linked_dsf',
+            linkedDsfCount: res.extractedDsfCount,
+            updatedAt: Date.now(),
+          });
+          this.sacdExtractStatus.extractedMasters += 1;
+        } else {
+          this.store.upsertSacdMaster({ ...m, extractionStatus: 'error', updatedAt: Date.now() });
+          this.sacdExtractStatus.failedMasters += 1;
+        }
+        this.sacdExtractStatus.processedMasters += 1;
+        this.sacdExtractStatus.updatedAt = Date.now();
+      }
+      this.sacdExtractStatus = {
+        ...this.sacdExtractStatus,
+        state: ac.signal.aborted ? 'stopped' : 'completed',
+        updatedAt: Date.now(),
+      };
+      this.invalidate();
+      this.onGovernanceMutated?.();
+    })();
+
+    return this.getSacdExtractStatus();
+  }
+
+  getSmartPlaylistCandidates(heartedRecordingIds?: ReadonlySet<string>): {
+    candidates: SmartCatalogTrackCandidate[];
+    knownArtists: Map<string, string>;
+  } {
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const durations = this.store.getAllDurations();
+    const aliases = this.store.listArtistAliases();
+    const knownArtists = new Map<string, string>();
+    for (const r of aliases) {
+      knownArtists.set(r.aliasKey, r.canonicalName);
+      knownArtists.set(normalizeArtistAliasKey(r.canonicalName), r.canonicalName);
+    }
+
+    const candidates: SmartCatalogTrackCandidate[] = [];
+    for (const t of snap.tracksById.values()) {
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      const title = ov?.title ?? t.rawTitle ?? path.basename(t.relative);
+      const rawArtist = ov?.artist ?? t.rawArtist ?? '未知艺人';
+      const canonicalArtist = ov?.canonicalArtist ?? rawArtist;
+      const album = ov?.album ?? t.rawAlbum ?? '未知专辑';
+      const year = ov?.year ?? t.rawYear;
+      const dur = durations.get(t.assetId);
+      const eff = this.resolveEffectiveDualAxis(t, overlays, snap.rootsById);
+
+      const ak = normalizeArtistAliasKey(canonicalArtist);
+      if (ak) knownArtists.set(ak, canonicalArtist);
+      const rak = normalizeArtistAliasKey(rawArtist);
+      if (rak && !knownArtists.has(rak)) knownArtists.set(rak, canonicalArtist);
+
+      const recId = computeRecordingIdentity({
+        title,
+        artists: [canonicalArtist],
+        album,
+      });
+
+      candidates.push({
+        trackId: t.trackId,
+        recordingId: recId.recordingId,
+        workKey: recId.workKey,
+        title,
+        artist: rawArtist,
+        canonicalArtist,
+        album,
+        ...(year !== undefined ? { year } : {}),
+        ...(eff.language ? { language: eff.language } : {}),
+        ...(eff.primaryGenre ? { primaryGenre: eff.primaryGenre } : {}),
+        ...(eff.subGenres.length ? { subGenres: eff.subGenres } : {}),
+        audioFormat: t.audioFormat,
+        ...(dur?.sampleRate ? { sampleRate: dur.sampleRate } : {}),
+        ...(dur?.bitDepth ? { bitDepth: dur.bitDepth } : {}),
+        ...(dur?.durationMs ?? t.rawDurationMs ? { durationMs: dur?.durationMs ?? t.rawDurationMs } : {}),
+        ...(ov?.editionLabel ? { editionLabel: ov.editionLabel } : {}),
+        rootId: t.rootId,
+        relativePath: t.relative,
+        ...(heartedRecordingIds?.has(recId.recordingId) ? { isHearted: true } : {}),
+      });
+    }
+    return { candidates, knownArtists };
   }
 }

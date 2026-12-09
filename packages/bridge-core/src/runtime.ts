@@ -44,6 +44,12 @@ import {
   LibraryGovernanceService,
   LibraryGovernanceStore,
 } from './governance/index.js';
+import { BackgroundEngineManager } from './background-engines/manager.js';
+import {
+  buildSmartPlaylistDraft,
+  parseSmartPlaylistIntent,
+} from './smart-playlist/engine.js';
+import { normalizeCanonicalText, stripVersionParentheticals } from './recommendations/recording-identity.js';
 import { createDatasetCommandBoundary, type DatasetIdentity } from './recording/dataset-identity.js';
 import type { ArchiveContentBinding } from './recording/backup-package.js';
 import type { RootCapability } from './recording/source-files.js';
@@ -233,6 +239,13 @@ export interface CoreRuntime {
   mousaDaily35?: MousaDaily35Service;
   libraryGovernance?: LibraryGovernanceService;
   governanceProjector?: GovernanceOverlayProjector;
+  backgroundEngines?: BackgroundEngineManager;
+  generateSmartPlaylistDraft?(
+    request: import('@music-bridge/contracts').IpcCommandPayloads['smartPlaylist.generateDraft'],
+  ): Promise<import('@music-bridge/contracts').SmartPlaylistDraftResult>;
+  saveSmartPlaylistDraft?(
+    request: import('@music-bridge/contracts').IpcCommandPayloads['smartPlaylist.saveToPersonalPlaylist'],
+  ): Promise<import('@music-bridge/contracts').SmartPlaylistCommandResults['smartPlaylist.saveToPersonalPlaylist']>;
   getLyrics(trackId: string): Promise<LyricsSnapshot>;
   updateRoonDisplayLyrics(event: RoonDisplayLyricsEvent): Promise<{ applied: boolean }>;
   getLocalLyricsMatch(): LocalLyricsMatchSnapshot;
@@ -294,6 +307,7 @@ export interface BridgeRuntimeOptions {
   audioEngine?: {
     binaryPath: string | null;
     acousticsBinaryPath?: string | null;
+    acousticWorkerBinaryPath?: string | null;
     ffmpegPath?: string | null;
     dataDirectory: string;
     listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
@@ -487,6 +501,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   });
   let emitAudioEngineSnapshot: (state: import('@music-bridge/contracts').AudioEngineSnapshot) => void = () => undefined;
   let emitAcousticsSnapshot: (state: import('@music-bridge/contracts').AcousticsSnapshot) => void = () => undefined;
+  let emitBackgroundEnginesSnapshot: (state: import('@music-bridge/contracts').BackgroundEngineSnapshot) => void = () => undefined;
   let pauseOrdinaryForAcoustics: () => Promise<void> = async () => undefined;
   let shouldYieldLoudnessScanFn: () => boolean = () => false;
   const audioEngine = options.audioEngine
@@ -659,6 +674,215 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     } catch {
       libraryGovernance = undefined;
     }
+  }
+  const bgDataDir = options.audioEngine?.dataDirectory
+    ?? (governanceDbPath !== ':memory:' ? path.dirname(governanceDbPath) : process.cwd());
+  const bgModelsDir = path.resolve(bgDataDir, '..', 'models');
+  let backgroundEngines: BackgroundEngineManager | undefined;
+  try {
+    const mapJobState = (s: string | undefined): import('@music-bridge/contracts').BackgroundTaskState => {
+      if (s === 'running') return 'running';
+      if (s === 'completed') return 'completed';
+      if (s === 'error') return 'error';
+      if (s === 'stopped') return 'paused';
+      return 'idle';
+    };
+    backgroundEngines = new BackgroundEngineManager({
+      dataDir: bgDataDir,
+      modelsDir: bgModelsDir,
+      ...(options.audioEngine?.acousticWorkerBinaryPath ? { workerBinaryPath: options.audioEngine.acousticWorkerBinaryPath } : {}),
+      ...(options.audioEngine?.ffmpegPath ? { ffmpegBinaryPath: options.audioEngine.ffmpegPath } : {}),
+      probes: {
+        getDurationScanStatus: () => {
+          const st = libraryGovernance?.getDurationScanStatus();
+          if (!st) return null;
+          return {
+            state: mapJobState(st.state),
+            current: st.cachedCount,
+            total: st.totalTracks,
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlDurationScan: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startDurationScan();
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopDurationScan();
+            return true;
+          }
+          return false;
+        },
+        getArtworkQueueStatus: () => {
+          const st = libraryGovernance?.getArtworkBatchStatus();
+          if (!st) return null;
+          return {
+            state: mapJobState(st.state),
+            current: st.processedAlbums,
+            total: st.totalAlbums,
+            ...(st.currentAlbumLabel ? { detail: st.currentAlbumLabel } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlArtworkQueue: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startArtworkBatch({});
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopArtworkBatch();
+            return true;
+          }
+          return false;
+        },
+        getLoudnessScanStatus: () => {
+          const snap = audioEngine?.getSnapshot();
+          if (!snap) return null;
+          const ls = snap.loudnessStatus;
+          return {
+            state: ls.scanning ? 'running' : (ls.totalTracks > 0 && ls.pendingTracks === 0 ? 'completed' : 'idle'),
+            current: ls.analyzedTracks,
+            total: ls.totalTracks,
+            ...(ls.currentTrackTitle ? { detail: ls.currentTrackTitle } : {}),
+            updatedAt: Date.now(),
+          };
+        },
+        getLyricsBatchStatus: () => {
+          const st = libraryGovernance?.getLyricsBatchStatus();
+          if (!st) return null;
+          return {
+            state: mapJobState(st.state),
+            current: st.processedTracks,
+            total: st.totalTracks,
+            ...(st.currentTrackLabel ? { detail: st.currentTrackLabel } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlLyricsBatch: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startLyricsBatch({});
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopLyricsBatch();
+            return true;
+          }
+          return false;
+        },
+        getCueSplitBatchStatus: () => {
+          const st = libraryGovernance?.getCueSplitBatchStatus();
+          if (!st) return null;
+          return {
+            state: mapJobState(st.state),
+            current: st.processedDiscs,
+            total: st.totalDiscs,
+            ...(st.currentDiscLabel ? { detail: st.currentDiscLabel } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlCueSplitBatch: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startCueSplitBatch({});
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopCueSplitBatch();
+            return true;
+          }
+          return false;
+        },
+        getGenreEnrichStatus: () => {
+          const st = libraryGovernance?.getOnlineGenreEnrichStatus();
+          if (!st) return null;
+          return {
+            state: mapJobState(st.state),
+            current: st.processedAlbums,
+            total: st.totalAlbums,
+            ...(st.currentAlbum ? { detail: st.currentAlbum } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlGenreEnrich: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startOnlineGenreEnrich({});
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopOnlineGenreEnrich();
+            return true;
+          }
+          return false;
+        },
+        getSacdExtractStatus: () => {
+          const st = libraryGovernance?.getSacdExtractStatus();
+          if (!st) return null;
+          return {
+            state: st.sacdExtractAvailable ? mapJobState(st.state) : 'unavailable',
+            current: st.processedMasters,
+            total: st.totalMasters,
+            ...(st.currentIso ? { detail: st.currentIso } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            updatedAt: st.updatedAt,
+          };
+        },
+        controlSacdExtract: async (action) => {
+          if (!libraryGovernance) return false;
+          if (action === 'start' || action === 'resume') {
+            libraryGovernance.startSacdExtract({});
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            libraryGovernance.stopSacdExtract();
+            return true;
+          }
+          return false;
+        },
+        getAudioIndexStats: () => {
+          const stats = acousticIndex?.getIndexStats();
+          if (!stats) return null;
+          return {
+            indexVersion: stats.indexVersion,
+            schemaVersion: 2,
+            trackCount: stats.trackCount,
+            cueTrackCount: stats.cueTrackCount,
+          };
+        },
+        getTotalCatalogTracks: () => {
+          try {
+            return libraryGovernance?.getHealthReport(false).effectivePlayableTracks ?? 0;
+          } catch {
+            return 0;
+          }
+        },
+        reloadAudioIndex: () => {
+          acousticIndex?.reload?.();
+        },
+        isHiResPlaybackActive: () => {
+          const tel = audioEngine?.getSnapshot().telemetry;
+          if (!tel || tel.state !== 'playing') return false;
+          return tel.dopActive || (tel.outputSampleRateHz ?? 0) > 48000 || (tel.inputSampleRateHz ?? 0) > 48000;
+        },
+        isAcousticsMeasurementActive: () => {
+          const ac = acoustics?.getSnapshot();
+          if (!ac) return false;
+          return ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(ac.sessionState));
+        },
+        onSnapshotChanged: (state) => emitBackgroundEnginesSnapshot(state),
+      },
+    });
+  } catch {
+    backgroundEngines = undefined;
   }
   const lyricsMatchRepository = options.lyricsMatchRepository ?? createLyricsMatchRepository();
   const matchCache = createMatchCache();
@@ -968,6 +1192,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     emit({
       version: 1,
       event: 'acoustics.changed',
+      payload: { state },
+    });
+  };
+  emitBackgroundEnginesSnapshot = (state) => {
+    emit({
+      version: 1,
+      event: 'backgroundEngines.changed',
       payload: { state },
     });
   };
@@ -1608,6 +1839,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       shutdownFlight = Promise.resolve().then(async () => {
         try { await cleanup();if(sealFailed)throw sealError; }
         finally {
+          try { backgroundEngines?.dispose(); } catch { /* ignore */ }
           try { await libraryGovernance?.shutdown(); } catch { /* ignore */ }
           try { governanceStore?.close(); } catch { /* ignore */ }
           try { acousticIndex?.close(); } catch { /* ignore */ }
@@ -2001,6 +2233,128 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(mousaDaily35 ? { mousaDaily35 } : {}),
     ...(libraryGovernance ? { libraryGovernance } : {}),
     ...(governanceProjector ? { governanceProjector } : {}),
+    ...(backgroundEngines ? { backgroundEngines } : {}),
+    async generateSmartPlaylistDraft(request) {
+      if (!libraryGovernance) {
+        throw new BridgeError('INTERNAL_ERROR', '本地曲库服务未就绪，无法生成智能歌单', { httpStatus: 503 });
+      }
+      const heartedIds = new Set<string>();
+      if (mousaDaily35) {
+        try {
+          const hearts = await mousaDaily35.listHearts({ limit: 2000, offset: 0 });
+          for (const h of hearts.items) heartedIds.add(h.recording.recordingId);
+        } catch {
+          // ignore hearts read error
+        }
+      }
+      const { candidates, knownArtists } = libraryGovernance.getSmartPlaylistCandidates(heartedIds);
+      const intent = parseSmartPlaylistIntent(request.query, knownArtists, request.limit ?? 30);
+
+      // Enrich candidates with DSP physics from acousticIndex when available
+      if (acousticIndex) {
+        for (const c of candidates) {
+          const prof = acousticIndex.lookupTrackProfile?.({
+            recordingId: c.recordingId,
+            title: c.title,
+            artists: [c.canonicalArtist],
+            album: c.album,
+          });
+          if (prof?.dsp) {
+            c.dsp = {
+              subBass30_60: prof.dsp.subBass30_60,
+              dynamicRangeDb: prof.dsp.dynamicRangeDb,
+              vocalRatio: prof.dsp.vocalRatio,
+              onsetDensity: prof.dsp.onsetDensity,
+            };
+          }
+        }
+      }
+
+      // Parallel best-effort online NetEase popularity + CLAP FP16 Text Tower semantic vibe scan (strict 2.5s budget)
+      const [neteasePopularityByWorkKey, clapVibeScoreByRecordingId] = await Promise.all([
+        (async (): Promise<Map<string, number>> => {
+          const map = new Map<string, number>();
+          if (!netease.configured || (!intent.artist && intent.sortStrategy !== 'greatest_hits')) return map;
+          const searchQ = intent.canonicalArtist
+            ? intent.canonicalArtist
+            : `${intent.yearFrom ? `${intent.yearFrom} ` : ''}${intent.language === 'zh-yue' ? '粤语 ' : intent.language === 'zh-cmn' ? '国语 ' : ''}经典金曲`;
+          try {
+            const page = await Promise.race([
+              netease.searchTracks(searchQ, { limit: 40, offset: 0 }),
+              new Promise<null>(resolve => setTimeout(() => resolve(null), 2500)),
+            ]);
+            if (page?.items?.length) {
+              page.items.forEach((tr, idx) => {
+                const rankScore = Math.max(0.35, 1.0 - idx * 0.016);
+                const key = normalizeCanonicalText(stripVersionParentheticals(tr.title));
+                if (key && !map.has(key)) map.set(key, rankScore);
+              });
+            }
+          } catch {
+            // offline or NetEase transient error -> seamless local fallback
+          }
+          return map;
+        })(),
+        (async (): Promise<Map<string, number>> => {
+          if (!intent.vibePromptEn || !backgroundEngines || !acousticIndex?.queryByTextEmbedding) {
+            return new Map<string, number>();
+          }
+          try {
+            const textEmb = await Promise.race([
+              backgroundEngines.encodeTextPrompt(intent.vibePromptEn),
+              new Promise<null>(resolve => setTimeout(() => resolve(null), 3000)),
+            ]);
+            if (!textEmb || textEmb.length === 0) return new Map<string, number>();
+            return await acousticIndex.queryByTextEmbedding(textEmb, { limit: 600, allowCueSegments: true });
+          } catch {
+            return new Map<string, number>();
+          }
+        })(),
+      ]);
+
+      const excludeSet = request.excludeRecordingIds?.length
+        ? new Set(request.excludeRecordingIds)
+        : undefined;
+
+      return buildSmartPlaylistDraft(
+        request.query,
+        {
+          candidates,
+          knownArtists,
+          ...(neteasePopularityByWorkKey.size > 0 ? { neteasePopularityByWorkKey } : {}),
+          ...(clapVibeScoreByRecordingId.size > 0 ? { clapVibeScoreByRecordingId } : {}),
+          ...(request.shuffleSeed !== undefined ? { shuffleSeed: request.shuffleSeed } : {}),
+          ...(excludeSet ? { excludeRecordingIds: excludeSet } : {}),
+        },
+        request.limit,
+      );
+    },
+    async saveSmartPlaylistDraft(request) {
+      const playlistId = `smart-${randomUUID()}`;
+      if (governanceStore) {
+        const existingRaw = governanceStore.getSetting('saved_smart_playlists');
+        let list: Array<{ playlistId: string; name: string; description?: string; trackIds: string[]; createdAt: number }> = [];
+        try {
+          if (existingRaw) list = JSON.parse(existingRaw);
+        } catch {
+          list = [];
+        }
+        list.unshift({
+          playlistId,
+          name: request.name.trim(),
+          ...(request.description ? { description: request.description.trim() } : {}),
+          trackIds: [...request.trackIds],
+          createdAt: Date.now(),
+        });
+        governanceStore.setSetting('saved_smart_playlists', JSON.stringify(list.slice(0, 100)));
+      }
+      return {
+        playlistId,
+        name: request.name.trim(),
+        savedCount: request.trackIds.length,
+        skippedCount: 0,
+      };
+    },
 
     listZones: () => audioEngine
       ? audioEngine.outputPort.listAllZones()

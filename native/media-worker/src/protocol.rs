@@ -55,6 +55,7 @@ pub struct Job {
     #[serde(default)] pub dsd_metadata_enabled: bool,
     #[serde(default)] pub cue_input_metadata_enabled: bool,
     #[serde(default = "default_true")] pub include_embedded_artwork: bool,
+    #[serde(default)] pub include_genre: bool,
     pub base64: Option<String>,
     pub max_edge: Option<u32>,
     pub max_output_bytes: Option<usize>,

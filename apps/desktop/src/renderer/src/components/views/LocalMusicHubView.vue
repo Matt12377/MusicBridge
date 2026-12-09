@@ -11,6 +11,7 @@ import {
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
+import DualAxisGenreBrowser from './DualAxisGenreBrowser.vue'
 
 const props = defineProps<{
   daily35Issue: MousaDaily35Issue | null
@@ -32,6 +33,7 @@ const emit = defineEmits<{
   'play-hearts': []
   'open-channel': [channelId: MousaLocalChannelId]
   'play-channel': [channelId: MousaLocalChannelId]
+  'reveal-in-finder': [payload: { rootId: string; relativePath: string }]
 }>()
 
 const mousaArtwork = inject(mousaArtworkKey, undefined)
@@ -208,5 +210,11 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
         </div>
       </div>
     </section>
+
+    <!-- 区域 3：双轴流派星海（8 语种 × 9 大类 55 细分子流派交叉浏览器） -->
+    <DualAxisGenreBrowser
+      @open-governance="emit('open-library-governance')"
+      @reveal-in-finder="emit('reveal-in-finder', $event)"
+    />
   </section>
 </template>

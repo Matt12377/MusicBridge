@@ -124,6 +124,13 @@ export interface AudioIndexPort {
   /** Audit #R08: Resolve Traditional/Simplified same-recording local anchor IDs to exclude from discovery channels. */
   resolveSameRecordingIdsForSeeds?(seeds: readonly AudioSeedRef[]): ReadonlySet<string>;
   computeSeedGenreWeights?(seeds: readonly AudioSeedRef[]): Map<string, number>;
+  /** Mousa 7.1: Off-thread CLAP Text Tower cosine scan returning recordingId -> similarity [-1..1]. */
+  queryByTextEmbedding?(
+    textEmbedding: readonly number[] | Float32Array,
+    options?: { limit?: number; allowCueSegments?: boolean },
+  ): Promise<Map<string, number>>;
+  /** Mousa 7.1: Force pointer re-read & vector worker cache invalidation after incremental indexing. */
+  reload?(): void;
   close?(): void;
 }
 
@@ -482,6 +489,11 @@ function buildClusters(anchors, maxClusters) {
 
 parentPort.on('message', (msg) => {
   try {
+    if (msg.mode === 'clear_cache') {
+      cached = null;
+      parentPort.postMessage({ id: msg.id, ok: true });
+      return;
+    }
     const data = ensureVectors(msg.binPath, msg.sqlitePath, msg.dim, msg.trackCount);
     const dim = data.dim;
     const n = data.trackCount;
@@ -489,6 +501,48 @@ parentPort.on('message', (msg) => {
     const isCueFlags = data.isCueFlags;
     const recIds = data.recordingIds;
     const allowCue = msg.allowCue === true;
+
+    if (msg.mode === 'text_scan') {
+      const rawVec = msg.queryVec;
+      const qVec = new Float32Array(dim);
+      let normSq = 0;
+      const copyLen = Math.min(dim, rawVec.length);
+      for (let j = 0; j < copyLen; j += 1) {
+        qVec[j] = rawVec[j];
+        normSq += qVec[j] * qVec[j];
+      }
+      const invNorm = normSq > 1e-12 ? 1 / Math.sqrt(normSq) : 1;
+      for (let j = 0; j < dim; j += 1) qVec[j] *= invNorm;
+
+      const cap = Math.min(n, Math.max(20, msg.limit || 500));
+      const topRows = [];
+      let minScore = -2;
+      for (let r = 0; r < n; r += 1) {
+        if (!allowCue && isCueFlags[r] === 1) continue;
+        const rid = recIds[r];
+        if (!rid) continue;
+        const base = r * dim;
+        let dot = 0;
+        for (let j = 0; j < dim; j += 1) {
+          dot += qVec[j] * F16_TO_F32[u16[base + j]];
+        }
+        if (topRows.length < cap) {
+          topRows.push({ recordingId: rid, cos: dot });
+          if (topRows.length === cap) {
+            topRows.sort((a, b) => b.cos - a.cos);
+            minScore = topRows[topRows.length - 1].cos;
+          }
+        } else if (dot > minScore) {
+          topRows[topRows.length - 1] = { recordingId: rid, cos: dot };
+          topRows.sort((a, b) => b.cos - a.cos);
+          minScore = topRows[topRows.length - 1].cos;
+        }
+      }
+      topRows.sort((a, b) => b.cos - a.cos);
+      parentPort.postMessage({ id: msg.id, ok: true, textResults: topRows });
+      return;
+    }
+
     const excludeSet = new Set(msg.excludeIds || []);
 
     const anchors = msg.anchorSpecs.map((spec) => ({
@@ -572,12 +626,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
   private readonly pendingWorkerReqs = new Map<
     number,
     {
-      resolve: (value: Array<{
-        clusterIndex: number;
-        anchorIndices: number[];
-        perClusterLimit: number;
-        topRows: Array<{ rowIndex: number; cos: number }>;
-      }>) => void;
+      resolve: (value: unknown) => void;
       reject: (err: Error) => void;
     }
   >();
@@ -718,13 +767,14 @@ export class FileAudioIndexPort implements AudioIndexPort {
         perClusterLimit: number;
         topRows: Array<{ rowIndex: number; cos: number }>;
       }>;
+      textResults?: Array<{ recordingId: string; cos: number }>;
       error?: string;
     }) => {
       const pending = this.pendingWorkerReqs.get(msg.id);
       if (!pending) return;
       this.pendingWorkerReqs.delete(msg.id);
-      if (msg.ok && msg.clusterResults) {
-        pending.resolve(msg.clusterResults);
+      if (msg.ok) {
+        pending.resolve(msg.clusterResults ?? msg.textResults ?? true);
       } else {
         pending.reject(new Error(msg.error || 'Vector worker scan failed'));
       }
@@ -747,6 +797,53 @@ export class FileAudioIndexPort implements AudioIndexPort {
     });
     this.vectorWorker = worker;
     return worker;
+  }
+
+  reload(): void {
+    this.lastPointerCheckMs = 0;
+    const prevDir = this.bundle?.bundleDir;
+    const loaded = this.ensureMetaLoaded();
+    if (this.vectorWorker && (!loaded || loaded.bundleDir !== prevDir)) {
+      const id = this.nextWorkerReqId++;
+      this.vectorWorker.postMessage({ id, mode: 'clear_cache' });
+    }
+  }
+
+  async queryByTextEmbedding(
+    textEmbedding: readonly number[] | Float32Array,
+    options?: { limit?: number; allowCueSegments?: boolean },
+  ): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle || textEmbedding.length === 0) return out;
+
+    const worker = this.ensureVectorWorker();
+    const reqId = this.nextWorkerReqId++;
+    const rows = await new Promise<Array<{ recordingId: string; cos: number }>>((resolve, reject) => {
+      this.pendingWorkerReqs.set(reqId, {
+        resolve: value => resolve(value as Array<{ recordingId: string; cos: number }>),
+        reject,
+      });
+      worker.postMessage({
+        id: reqId,
+        mode: 'text_scan',
+        binPath: bundle.binPath,
+        sqlitePath: bundle.sqlitePath,
+        dim: bundle.dim,
+        trackCount: bundle.trackCount,
+        queryVec: Array.from(textEmbedding),
+        allowCue: options?.allowCueSegments === true,
+        limit: options?.limit ?? 500,
+      });
+    });
+
+    for (const row of rows) {
+      const prev = out.get(row.recordingId);
+      if (prev === undefined || row.cos > prev) {
+        out.set(row.recordingId, row.cos);
+      }
+    }
+    return out;
   }
 
   close(): void {
@@ -960,7 +1057,15 @@ export class FileAudioIndexPort implements AudioIndexPort {
         topRows: Array<{ rowIndex: number; cos: number }>;
       }>
     >((resolve, reject) => {
-      this.pendingWorkerReqs.set(reqId, { resolve, reject });
+      this.pendingWorkerReqs.set(reqId, {
+        resolve: value => resolve(value as Array<{
+          clusterIndex: number;
+          anchorIndices: number[];
+          perClusterLimit: number;
+          topRows: Array<{ rowIndex: number; cos: number }>;
+        }>),
+        reject,
+      });
       worker.postMessage({
         id: reqId,
         binPath: bundle.binPath,

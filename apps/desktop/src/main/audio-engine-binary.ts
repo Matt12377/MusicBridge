@@ -127,6 +127,47 @@ export function resolveDesktopAcousticsEngineBinaryPath(options?: {
   return null;
 }
 
+export function resolveDesktopAcousticWorkerBinaryPath(options?: {
+  packaged?: boolean;
+  resourcesPath?: string;
+}): string | null {
+  const resourcesPath = options?.resourcesPath ?? (typeof process.resourcesPath === 'string' ? process.resourcesPath : undefined);
+  const isPackaged = options?.packaged ?? looksLikePackagedResourcesPath(resourcesPath);
+
+  if (isPackaged) {
+    if (!resourcesPath) return null;
+    const root = path.join(resourcesPath, 'acoustic-worker', 'darwin-arm64');
+    const binaryPath = path.join(root, 'bin', 'mousa-acoustic-worker');
+    const manifestPath = path.join(root, 'manifest.json');
+    return verifyPinnedBinary(binaryPath, manifestPath, true) ? binaryPath : null;
+  }
+
+  const roots: string[] = [];
+  if (resourcesPath) {
+    roots.push(path.join(resourcesPath, 'acoustic-worker', 'darwin-arm64'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    roots.push(
+      path.resolve(here, '../../native/acoustic-worker/darwin-arm64'),
+      path.resolve(here, '../../../native/acoustic-worker/darwin-arm64'),
+    );
+  } catch { /* ignore */ }
+  roots.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/acoustic-worker/darwin-arm64'),
+    path.resolve(process.cwd(), 'native/acoustic-worker/darwin-arm64'),
+  );
+
+  for (const root of roots) {
+    const binaryPath = path.join(root, 'bin', 'mousa-acoustic-worker');
+    const manifestPath = path.join(root, 'manifest.json');
+    if (existsSync(binaryPath) && verifyPinnedBinary(binaryPath, manifestPath, false)) {
+      return binaryPath;
+    }
+  }
+  return null;
+}
+
 export function resolveDesktopCueFfmpegPath(options?: {
   packaged?: boolean;
   resourcesPath?: string;

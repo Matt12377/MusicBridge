@@ -37,6 +37,9 @@ import RoonHubView from './components/views/RoonHubView.vue'
 import NeteaseHubView from './components/views/NeteaseHubView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import { useLibraryGovernance } from './composables/application/useLibraryGovernance.js'
+import { useBackgroundEngines } from './composables/useBackgroundEngines.js'
+import { useSmartPlaylist } from './composables/useSmartPlaylist.js'
+import SmartPlaylistDraftCard from './components/catalog/SmartPlaylistDraftCard.vue'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import { createMousaArtworkResolver, mousaArtworkKey } from './mousa-artwork-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
@@ -1345,7 +1348,10 @@ function submitCatalogSearch(value: string): void {
   journey.discardPageSearch()
   journey.searchReturnSource.value = origin
   catalogActionGeneration++; catalogActionPending.value = false
-  if (desktopReadReady.value) void catalog.search(value)
+  if (desktopReadReady.value) {
+    void catalog.search(value)
+    void smartPlaylist.generateForQuery(value)
+  }
   else {
     // 只保存当前查询，不保存待执行回调；就绪后由可见Catalog页面读取一次。
     catalog.invalidatePreview(value); catalog.query.value = value.trim()
@@ -1777,6 +1783,37 @@ async function playAllDailyRecommendations(): Promise<void> {
 
 const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
 const mousaArtwork = createMousaArtworkResolver(() => window.musicBridge.mousaDaily35)
+const backgroundEngines = useBackgroundEngines()
+const smartPlaylist = useSmartPlaylist()
+const focusEnginesNonce = ref(0)
+function openBackgroundEnginesSettings(): void {
+  navigate('settings')
+  focusEnginesNonce.value += 1
+}
+async function playSmartPlaylistDraftTracks(tracks: readonly import('@music-bridge/contracts').SmartPlaylistDraftTrack[]): Promise<void> {
+  if (!desktopReadReady.value || !tracks.length) return
+  const recordings: import('@music-bridge/contracts').MousaRecordingSummary[] = tracks.map(tr => ({
+    recordingId: tr.recordingId,
+    workKey: tr.recordingId,
+    title: tr.title,
+    artists: [tr.artist],
+    album: tr.album,
+    ...(tr.year !== undefined ? { year: tr.year } : {}),
+    ...(tr.durationMs !== undefined ? { durationMs: tr.durationMs } : {}),
+    versionMarkers: [],
+    language: 'unknown',
+    sources: [{
+      sourceKind: 'local',
+      sourceEntityId: tr.localTrackId ?? tr.trackId,
+      playable: true,
+      playableOnDesktop: true,
+      playableOnMobile: true,
+      ...(tr.relativePath ? { relativePath: tr.relativePath } : {}),
+      ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
+    }],
+  }))
+  await playAllMousaRecordings(recordings, 'daily35', false)
+}
 const libraryGovernance = useLibraryGovernance({
   api: window.musicBridge.libraryGovernance,
   onMutated: () => {
@@ -2598,6 +2635,7 @@ onUnmounted(() => {
         :source-scroll-top="sidebar.sourceScrollTop.value"
         :settings-active="currentView === 'settings' || currentView === 'coverdrop' || currentView === 'library-governance'"
         :collection-view="collectionView"
+        :background-engines="backgroundEngines.snapshot.value"
         @toggle="sidebar.toggleExpanded"
         @navigate="navigateCatalogSource"
         @navigate-collection="navigateCollection"
@@ -2609,6 +2647,7 @@ onUnmounted(() => {
         @retry-playlists="loadPlaylists"
         @scroll-source="sidebar.setSourceScrollTop"
         @settings="navigate('settings')"
+        @open-engines="openBackgroundEnginesSettings"
       />
 
       <section class="workspace" :class="{ 'is-immersive': isImmersiveNowPlaying }">
@@ -2674,6 +2713,7 @@ onUnmounted(() => {
           @play-hearts="playHeartsFromHub"
           @open-channel="selectLocalChannel"
           @play-channel="playLocalChannelFromHub"
+          @reveal-in-finder="libraryGovernance.revealInFinder"
         />
 
         <RoonHubView
@@ -2983,6 +3023,23 @@ onUnmounted(() => {
         </template>
 
         <section v-else-if="currentView === 'search'" class="view view-search" aria-label="搜索结果">
+          <SmartPlaylistDraftCard
+            :draft="smartPlaylist.draft.value"
+            :loading="smartPlaylist.loading.value"
+            :saving="smartPlaylist.saving.value"
+            :error="smartPlaylist.error.value"
+            :saved-notice="smartPlaylist.savedNotice.value"
+            :playlist-title="smartPlaylist.playlistTitle.value"
+            :selected-ids="smartPlaylist.selectedIds.value"
+            @update:playlist-title="smartPlaylist.playlistTitle.value = $event"
+            @toggle-track="smartPlaylist.toggleTrack"
+            @toggle-all="smartPlaylist.toggleAll"
+            @shuffle="smartPlaylist.generateForQuery(smartPlaylist.lastQuery.value, { shuffle: true })"
+            @play-selected="playSmartPlaylistDraftTracks"
+            @save-playlist="smartPlaylist.saveAsPersonalPlaylist()"
+            @try-example="q => { updateCatalogDraft(q); submitCatalogSearch(q) }"
+            @reveal-track="tr => tr.rootId && tr.relativePath && libraryGovernance.revealInFinder({ rootId: tr.rootId, relativePath: tr.relativePath })"
+          />
           <CatalogWorkspace :model="catalog" mode="search" :read-ready="desktopReadReady" :busy="playbackStartPending || catalogActionPending || !!catalogLocalUnconfirmed" @select="openCatalogItem" @play="playCatalogItem($event)" @queue="playCatalogItem($event, 'APPEND_MB_QUEUE')" @next="playCatalogItem($event, 'PLAY_NEXT_MB_QUEUE')" />
         </section>
 
@@ -3073,6 +3130,8 @@ onUnmounted(() => {
           v-else-if="currentView === 'settings' || currentView === 'coverdrop' || currentView === 'library-governance'"
           :studio-open="currentView === 'coverdrop'"
           :governance-open="currentView === 'library-governance'"
+          :focus-engines-nonce="focusEnginesNonce"
+          :background-engines="backgroundEngines"
           @close-studio="navigate('settings')"
           :app-info="appInfo"
           :services-state="settingsServicesState"
@@ -3171,6 +3230,12 @@ onUnmounted(() => {
               :lyrics-batch-job="libraryGovernance.lyricsBatchJob.value"
               :snapshot-sync-busy="libraryGovernance.snapshotSyncBusy.value"
               :last-snapshot-sync="libraryGovernance.lastSnapshotSync.value"
+              :online-genre-enrich-job="libraryGovernance.onlineGenreEnrichJob.value"
+              :sacd-masters="libraryGovernance.sacdMasters.value"
+              :sacd-masters-loading="libraryGovernance.sacdMastersLoading.value"
+              :sacd-extract-available="libraryGovernance.sacdExtractAvailable.value"
+              :sacd-extract-binary-path="libraryGovernance.sacdExtractBinaryPath.value"
+              :sacd-extract-job="libraryGovernance.sacdExtractJob.value"
               :rescanning-library="rescanningGovernanceLibrary"
               :removing-root-id="removingGovernanceRootId"
               @back="navigate('settings')"
@@ -3237,6 +3302,12 @@ onUnmounted(() => {
               @stop-lyrics-batch="libraryGovernance.stopLyricsBatch"
               @export-snapshot="libraryGovernance.exportGovernanceSnapshot()"
               @import-snapshot="libraryGovernance.importGovernanceSnapshot()"
+              @start-online-genre-enrich="libraryGovernance.startOnlineGenreEnrich()"
+              @stop-online-genre-enrich="libraryGovernance.stopOnlineGenreEnrich()"
+              @scan-sacd-masters="libraryGovernance.scanSacdMasters()"
+              @pick-sacd-extract-binary="libraryGovernance.pickSacdExtractBinary()"
+              @start-sacd-extract="libraryGovernance.startSacdExtract($event)"
+              @stop-sacd-extract="libraryGovernance.stopSacdExtract()"
             />
           </template>
           <template #application-tools>

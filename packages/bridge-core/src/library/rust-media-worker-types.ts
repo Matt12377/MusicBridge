@@ -11,6 +11,8 @@ export interface RustMetadataReadInput extends RustMediaReadonlyInput {
   cueInputMetadataEnabled?: boolean;
   /** 同目录已有封面证据时可信扫描器可关闭；空 coverEvidence 此时不代表缺图。 */
   includeEmbeddedArtwork?: boolean;
+  /** 7.1 双轴流派扫描时开启，返回 genre / genres；旧闭集扫描保持 false。 */
+  includeGenre?: boolean;
 }
 export interface RustMediaPerformance { readMs: number; parseMs: number; queueWaitMs: number }
 /** 计时留在私有层；调用者入库前剥离，原 readEvidence 闭集不变。 */

@@ -15,7 +15,7 @@ mod wave_id3;
 const CUE_PARSER_VERSION: &str = "musicbridge-cue-header/mbrs003-v1";
 struct EncodedPicture { bytes: Vec<u8>, mime: &'static str }
 #[derive(Default)]
-struct Tags { fields: Map<String, Value>, pictures: Vec<EncodedPicture>, picture_count: usize, text_bytes: usize, cover_bytes: usize, items: usize }
+struct Tags { fields: Map<String, Value>, pictures: Vec<EncodedPicture>, picture_count: usize, text_bytes: usize, cover_bytes: usize, items: usize, include_genre: bool }
 fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
     else if bytes.starts_with(&[255,216,255]) { Some("image/jpeg") } else { None }
@@ -41,6 +41,20 @@ impl Tags {
             if !values.iter().any(|value| value.as_str() == Some(name)) {
                 if values.len() >= 64 { return Err(Failure("BUDGET_EXCEEDED")); }
                 values.push(Value::String(name.to_owned()));
+            }
+        }
+        Ok(())
+    }
+    fn genre_value(&mut self, value: &str, reader: &mut RemoteReader<'_>) -> Result<()> {
+        if !self.include_genre { return Ok(()); }
+        for raw in value.split('\0').map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.len() > reader.budget.text_field_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
+            self.field("genre", raw.to_owned(), reader)?;
+            let values = self.fields.entry("genres".to_owned()).or_insert_with(|| Value::Array(Vec::new()));
+            let values = values.as_array_mut().ok_or(Failure("PARSE_FAILED"))?;
+            if !values.iter().any(|existing| existing.as_str() == Some(raw)) {
+                if values.len() >= 16 { return Ok(()); }
+                values.push(Value::String(raw.to_owned()));
             }
         }
         Ok(())
@@ -74,14 +88,18 @@ impl Tags {
                 if self.items > 16_384 || n > reader.budget.text_field_bytes || self.text_bytes > reader.budget.total_text_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
                 if let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
                     let text = raw.trim_matches('\0');
-                    let key = match &bytes[at..at+4] { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), _ => None };
+                    let key = match &bytes[at..at+4] { b"INAM" => Some("title"), b"IART" => Some("artist"), b"IPRD" => Some("album"), b"ICRD" => Some("year"), b"IPRT" | b"ITRK" => Some("track"), b"IGNR" => Some("genre"), _ => None };
                     if let Some(key) = key {
                         let value = if key == "year" {
                             let year: String = text.trim_start().chars().take(4).collect();
                             if year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()) { year.parse::<u32>().ok().map(|value| value.to_string()) } else { None }
                         } else if key == "track" { text.parse::<u32>().ok().map(|value| value.to_string()) }
                         else { Some(text.to_owned()) };
-                        if let Some(value) = value { if key == "artist" { self.artist_value(key, &value, reader)?; } else { self.field(key, value, reader)?; } }
+                        if let Some(value) = value {
+                            if key == "artist" { self.artist_value(key, &value, reader)?; }
+                            else if key == "genre" { self.genre_value(&value, reader)?; }
+                            else { self.field(key, value, reader)?; }
+                        }
                     }
                 }
             }
@@ -113,6 +131,12 @@ impl Tags {
                 if let Some(value) = tag.artist() { self.artist_value("artist", &value, reader)?; }
             }
             for value in tag.get_strings(&ItemKey::AlbumArtist) { self.artist_value("albumArtist", value, reader)?; }
+            if self.include_genre {
+                for value in tag.get_strings(&ItemKey::Genre) { self.genre_value(value, reader)?; }
+                if !self.fields.contains_key("genre") {
+                    if let Some(value) = tag.genre() { self.genre_value(&value, reader)?; }
+                }
+            }
             for (key, value) in [("year", tag.year()), ("disc", tag.disk()), ("track", tag.track())] {
                 if let Some(value) = value { self.field(key, value.to_string(), reader)?; }
             }
@@ -170,9 +194,10 @@ fn id3_picture(bytes: &[u8], old: bool) -> Result<&[u8]> {
 fn apply_id3_text(id: &[u8], value: &[u8], tags: &mut Tags, reader: &mut RemoteReader<'_>) -> Result<()> {
     let text = id3_text(value)?;
     tags.text(&text, reader)?;
-    let key = match id { b"TIT2" | b"TT2" => Some("title"), b"TPE1" | b"TP1" => Some("artist"), b"TPE2" | b"TP2" => Some("albumArtist"), b"TALB" | b"TAL" => Some("album"), b"TYER" | b"TDRC" | b"TYE" => Some("year"), b"TRCK" | b"TRK" => Some("track"), b"TPOS" | b"TPA" => Some("disc"), _ => None };
+    let key = match id { b"TIT2" | b"TT2" => Some("title"), b"TPE1" | b"TP1" => Some("artist"), b"TPE2" | b"TP2" => Some("albumArtist"), b"TALB" | b"TAL" => Some("album"), b"TYER" | b"TDRC" | b"TYE" => Some("year"), b"TRCK" | b"TRK" => Some("track"), b"TPOS" | b"TPA" => Some("disc"), b"TCON" | b"TCO" => Some("genre"), _ => None };
     if let Some(key) = key {
         if key == "artist" || key == "albumArtist" { tags.artist_value(key, &text, reader)?; }
+        else if key == "genre" { tags.genre_value(&text, reader)?; }
         else { let text = if key == "track" || key == "disc" { text.split('/').next().unwrap_or("").to_owned() } else if key == "year" { text.chars().take(4).collect() } else { text.replace('\0', "/") }; tags.field(key, text, reader)?; }
     }
     Ok(())
@@ -238,7 +263,7 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
     let artwork = job.operation == "embedded-artwork";
     log(job, start, "container-check", "正在检查媒体容器");
     let container = formats::inspect(reader, job.dsd_metadata_enabled, job.cue_input_metadata_enabled, artwork)?;
-    let mut tags = Tags::default(); let mut technical = container.facts.clone();
+    let mut tags = Tags { include_genre: job.include_genre, ..Tags::default() }; let mut technical = container.facts.clone();
     if matches!(container.name, "TAK" | "TTA" | "ASF") {
         if artwork { return Err(Failure("UNSUPPORTED")); }
     } else if container.file_type.is_none() {

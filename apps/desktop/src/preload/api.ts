@@ -123,6 +123,19 @@ export interface LibraryGovernancePublicApi {
   getLyricsBatchStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getLyricsBatchStatus']>
   exportSnapshot: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.exportSnapshot']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.exportSnapshot']>
   importSnapshot: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.importSnapshot']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.importSnapshot']>
+  getGenreFacets: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.getGenreFacets']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.getGenreFacets']>
+  listTracksByFacet: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.listTracksByFacet']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listTracksByFacet']>
+  batchSetGenreLanguage: (request: LibraryGovernanceCommandPayloads['libraryGovernance.batchSetGenreLanguage']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.batchSetGenreLanguage']>
+  startOnlineGenreEnrich: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startOnlineGenreEnrich']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startOnlineGenreEnrich']>
+  stopOnlineGenreEnrich: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopOnlineGenreEnrich']>
+  getOnlineGenreEnrichStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getOnlineGenreEnrichStatus']>
+  scanSacdMasters: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.scanSacdMasters']>
+  listSacdMasters: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.listSacdMasters']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listSacdMasters']>
+  setSacdExtractPath: (request: LibraryGovernanceCommandPayloads['libraryGovernance.setSacdExtractPath']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.setSacdExtractPath']>
+  pickSacdExtractBinary: () => Promise<{ cancelled: boolean; binaryPath: string; available: boolean; versionText?: string }>
+  startSacdExtract: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.startSacdExtract']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.startSacdExtract']>
+  stopSacdExtract: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.stopSacdExtract']>
+  getSacdExtractStatus: () => Promise<LibraryGovernanceCommandResults['libraryGovernance.getSacdExtractStatus']>
 }
 
 export interface MousaDaily35PublicApi {

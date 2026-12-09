@@ -18,6 +18,9 @@ import type {
   LibraryGovernanceMultiEditionItem,
   LibraryGovernanceMultiEditionPage,
   LibraryGovernanceOnlineAlbumCandidate,
+  LibraryGovernanceOnlineGenreEnrichJobStatus,
+  LibraryGovernanceSacdExtractJobStatus,
+  LibraryGovernanceSacdMasterRecord,
   LibraryGovernanceSnapshotSyncResult,
   LibraryGovernanceTrackRole,
   LibraryGovernanceVirtualCuePlan,
@@ -102,6 +105,16 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const lyricsApplyingId = ref('')
   const lyricsOverwriteExisting = ref(false)
   const lyricsBatchJob = shallowRef<LibraryGovernanceLyricsBatchJobStatus | null>(null)
+
+  // Mousa 7.1：双轴流派在线补全（MusicBrainz）与 SACD .iso 母盘资产
+  const onlineGenreEnrichJob = shallowRef<LibraryGovernanceOnlineGenreEnrichJobStatus | null>(null)
+  const sacdMasters = shallowRef<readonly LibraryGovernanceSacdMasterRecord[]>([])
+  const sacdMastersLoading = ref(false)
+  const sacdExtractAvailable = ref(false)
+  const sacdExtractBinaryPath = ref('')
+  const sacdExtractJob = shallowRef<LibraryGovernanceSacdExtractJobStatus | null>(null)
+  let genreEnrichTimer: ReturnType<typeof setInterval> | null = null
+  let sacdExtractTimer: ReturnType<typeof setInterval> | null = null
 
   // 双机共享 NAS 快照同步状态
   const snapshotSyncBusy = ref(false)
@@ -331,6 +344,9 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       multiEditionQuery.value = ''
       void loadMultiEditions(0, '')
     }
+    if (bucket === 'sacd-iso-masters') {
+      void loadSacdMasters('')
+    }
     void loadIssues(bucket, 0, '')
   }
 
@@ -339,6 +355,9 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     if (activeBucket.value === 'multi-editions') {
       multiEditionQuery.value = query
       void loadMultiEditions(0, query)
+    }
+    if (activeBucket.value === 'sacd-iso-masters') {
+      void loadSacdMasters(query)
     }
     void loadIssues(activeBucket.value, 0, query)
   }
@@ -1130,11 +1149,146 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  function stopGenreEnrichPolling(): void {
+    if (genreEnrichTimer) { clearInterval(genreEnrichTimer); genreEnrichTimer = null }
+  }
+
+  async function startOnlineGenreEnrich(): Promise<void> {
+    if (!options.api?.startOnlineGenreEnrich) return
+    actionError.value = ''
+    try {
+      const st = await options.api.startOnlineGenreEnrich({ maxAlbums: 200 })
+      onlineGenreEnrichJob.value = st
+      if (st.state === 'running' && !genreEnrichTimer) {
+        genreEnrichTimer = setInterval(async () => {
+          if (!options.api?.getOnlineGenreEnrichStatus) return
+          const cur = await options.api.getOnlineGenreEnrichStatus().catch(() => null)
+          if (!cur) return
+          onlineGenreEnrichJob.value = cur
+          if (cur.state !== 'running') {
+            stopGenreEnrichPolling()
+            if (cur.enrichedTracks > 0) {
+              actionNotice.value = `MusicBrainz 流派补全完成：补齐 ${cur.enrichedAlbums} 张专辑（${cur.enrichedTracks} 首）。`
+              void loadHealth(true)
+              options.onMutated?.()
+            }
+          }
+        }, 1800)
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '启动在线流派补全失败'
+    }
+  }
+
+  async function stopOnlineGenreEnrich(): Promise<void> {
+    if (!options.api?.stopOnlineGenreEnrich) return
+    try {
+      onlineGenreEnrichJob.value = await options.api.stopOnlineGenreEnrich()
+      stopGenreEnrichPolling()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '暂停在线流派补全失败'
+    }
+  }
+
+  function stopSacdExtractPolling(): void {
+    if (sacdExtractTimer) { clearInterval(sacdExtractTimer); sacdExtractTimer = null }
+  }
+
+  async function loadSacdMasters(query = ''): Promise<void> {
+    if (!options.api?.listSacdMasters) return
+    sacdMastersLoading.value = true
+    try {
+      const res = await options.api.listSacdMasters({ query: query.trim() || undefined, limit: 200 })
+      sacdMasters.value = res.items
+      sacdExtractAvailable.value = res.sacdExtractAvailable
+      sacdExtractBinaryPath.value = res.sacdExtractBinaryPath ?? ''
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '读取 SACD 母盘清单失败'
+    } finally {
+      sacdMastersLoading.value = false
+    }
+  }
+
+  async function scanSacdMasters(): Promise<void> {
+    if (!options.api?.scanSacdMasters) return
+    sacdMastersLoading.value = true
+    actionError.value = ''
+    actionNotice.value = ''
+    try {
+      const res = await options.api.scanSacdMasters()
+      actionNotice.value = `SACD 母盘扫描完成：共检测 ${res.scannedCount} 个 .iso，发现 ${res.sacdMastersFound} 张 SACD 母盘（已关联 DSF ${res.linkedDsfCount} 张，忽略非 SACD 数据镜像 ${res.dataIsoIgnored} 个）。`
+      await loadSacdMasters(issueQuery.value)
+      await loadHealth(true)
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : 'SACD 母盘扫描失败'
+    } finally {
+      sacdMastersLoading.value = false
+    }
+  }
+
+  async function pickSacdExtractBinary(): Promise<void> {
+    if (!options.api?.pickSacdExtractBinary) return
+    try {
+      const res = await options.api.pickSacdExtractBinary()
+      if (!res.cancelled) {
+        sacdExtractAvailable.value = res.available
+        sacdExtractBinaryPath.value = res.binaryPath
+        actionNotice.value = res.available
+          ? `已配置 sacd_extract：${res.binaryPath}`
+          : `所选路径不可执行：${res.binaryPath}`
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '配置 sacd_extract 路径失败'
+    }
+  }
+
+  async function startSacdExtract(assetIds?: readonly string[]): Promise<void> {
+    if (!options.api?.startSacdExtract) return
+    actionError.value = ''
+    try {
+      const st = await options.api.startSacdExtract(assetIds?.length ? { assetIds } : {})
+      sacdExtractJob.value = st
+      if (st.state === 'error' && st.error) {
+        actionError.value = st.error
+        return
+      }
+      if (st.state === 'running' && !sacdExtractTimer) {
+        sacdExtractTimer = setInterval(async () => {
+          if (!options.api?.getSacdExtractStatus) return
+          const cur = await options.api.getSacdExtractStatus().catch(() => null)
+          if (!cur) return
+          sacdExtractJob.value = cur
+          if (cur.state !== 'running') {
+            stopSacdExtractPolling()
+            actionNotice.value = `SACD 安全解包完成：成功 ${cur.extractedMasters} 张（原 .iso 母盘均完整保留）。`
+            void loadSacdMasters(issueQuery.value)
+            void loadHealth(true)
+            options.onMutated?.()
+          }
+        }, 1800)
+      }
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '启动 SACD 解包失败'
+    }
+  }
+
+  async function stopSacdExtract(): Promise<void> {
+    if (!options.api?.stopSacdExtract) return
+    try {
+      sacdExtractJob.value = await options.api.stopSacdExtract()
+      stopSacdExtractPolling()
+    } catch (err) {
+      actionError.value = err instanceof Error ? err.message : '停止 SACD 解包失败'
+    }
+  }
+
   onUnmounted(() => {
     stopDurationPolling()
     stopCueSplitPolling()
     stopArtworkBatchPolling()
     stopLyricsBatchPolling()
+    stopGenreEnrichPolling()
+    stopSacdExtractPolling()
   })
 
   return {
@@ -1247,5 +1401,18 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     stopLyricsBatch,
     exportGovernanceSnapshot,
     importGovernanceSnapshot,
+    onlineGenreEnrichJob,
+    startOnlineGenreEnrich,
+    stopOnlineGenreEnrich,
+    sacdMasters,
+    sacdMastersLoading,
+    sacdExtractAvailable,
+    sacdExtractBinaryPath,
+    sacdExtractJob,
+    loadSacdMasters,
+    scanSacdMasters,
+    pickSacdExtractBinary,
+    startSacdExtract,
+    stopSacdExtract,
   }
 }

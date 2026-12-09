@@ -690,6 +690,170 @@ async function dispatch(
       const p = request.payload as IpcCommandPayloads['libraryGovernance.importSnapshot'];
       return runtime.libraryGovernance.importSnapshot({ rootId: p.rootId });
     }
+    case 'libraryGovernance.getGenreFacets': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.getGenreFacets'];
+      return runtime.libraryGovernance.getGenreFacets({
+        language: p.language,
+        primaryGenre: p.primaryGenre,
+      });
+    }
+    case 'libraryGovernance.listTracksByFacet': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.listTracksByFacet'];
+      return runtime.libraryGovernance.listTracksByFacet({
+        language: p.language,
+        primaryGenre: p.primaryGenre,
+        subGenre: p.subGenre,
+        query: p.query,
+        offset: p.offset,
+        limit: p.limit,
+      });
+    }
+    case 'libraryGovernance.batchSetGenreLanguage': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.batchSetGenreLanguage'];
+      return runtime.libraryGovernance.batchSetGenreLanguage({
+        trackIds: p.trackIds,
+        primaryGenre: p.primaryGenre,
+        subGenres: p.subGenres,
+        language: p.language,
+        region: p.region,
+      });
+    }
+    case 'libraryGovernance.startOnlineGenreEnrich': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.startOnlineGenreEnrich'];
+      return runtime.libraryGovernance.startOnlineGenreEnrich({ maxAlbums: p.maxAlbums });
+    }
+    case 'libraryGovernance.stopOnlineGenreEnrich': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.stopOnlineGenreEnrich();
+    }
+    case 'libraryGovernance.getOnlineGenreEnrichStatus': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getOnlineGenreEnrichStatus();
+    }
+    case 'libraryGovernance.scanSacdMasters': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.scanSacdMasters();
+    }
+    case 'libraryGovernance.listSacdMasters': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.listSacdMasters'];
+      return runtime.libraryGovernance.listSacdMasters({
+        status: p.status,
+        query: p.query,
+        offset: p.offset,
+        limit: p.limit,
+      });
+    }
+    case 'libraryGovernance.setSacdExtractPath': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.setSacdExtractPath'];
+      return runtime.libraryGovernance.setSacdExtractPath(p.binaryPath);
+    }
+    case 'libraryGovernance.startSacdExtract': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['libraryGovernance.startSacdExtract'];
+      return runtime.libraryGovernance.startSacdExtract({ assetIds: p.assetIds });
+    }
+    case 'libraryGovernance.stopSacdExtract': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.stopSacdExtract();
+    }
+    case 'libraryGovernance.getSacdExtractStatus': {
+      if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      return runtime.libraryGovernance.getSacdExtractStatus();
+    }
+    case 'backgroundEngines.getSnapshot': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      return runtime.backgroundEngines.getSnapshot();
+    }
+    case 'backgroundEngines.controlTask': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.controlTask'];
+      const res = await runtime.backgroundEngines.controlTask(p.taskId, p.action);
+      return {
+        ok: res.ok,
+        taskId: p.taskId,
+        action: p.action,
+        ...(res.message ? { message: res.message } : {}),
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.updateAcousticPolicy': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.updateAcousticPolicy'];
+      const policy = runtime.backgroundEngines.updatePolicy(p.policy);
+      return {
+        policy,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.startModelDownload': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.startModelDownload'];
+      const res = await runtime.backgroundEngines.startModelDownload({
+        ...(p.mirrorUrl !== undefined ? { mirrorUrl: p.mirrorUrl } : {}),
+        ...(p.includeTextTower !== undefined ? { includeTextTower: p.includeTextTower } : {}),
+      });
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.importLocalModelPack': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.importLocalModelPack'];
+      const res = await runtime.backgroundEngines.importLocalModelPack(p.packFilePath);
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.syncModelFromLanPeer': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.syncModelFromLanPeer'];
+      const res = await runtime.backgroundEngines.syncModelFromLanPeer({
+        peerBaseUrl: p.peerBaseUrl,
+        ...(p.includeAcousticIndex !== undefined ? { includeAcousticIndex: p.includeAcousticIndex } : {}),
+      });
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.removeModelPack': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const res = runtime.backgroundEngines.removeModelPack();
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'backgroundEngines.triggerIncrementalIndex': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.triggerIncrementalIndex'];
+      const res = await runtime.backgroundEngines.triggerIncrementalIndex({
+        ...(p.maxTracks !== undefined ? { maxTracks: p.maxTracks } : {}),
+        ...(p.remapLegacyGenresOnly !== undefined ? { remapLegacyGenresOnly: p.remapLegacyGenresOnly } : {}),
+      });
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
+    case 'smartPlaylist.generateDraft': {
+      if (!runtime.generateSmartPlaylistDraft) throw new BridgeError('INTERNAL_ERROR', '智能歌单引擎未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['smartPlaylist.generateDraft'];
+      return runtime.generateSmartPlaylistDraft(p);
+    }
+    case 'smartPlaylist.saveToPersonalPlaylist': {
+      if (!runtime.saveSmartPlaylistDraft) throw new BridgeError('INTERNAL_ERROR', '智能歌单保存服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['smartPlaylist.saveToPersonalPlaylist'];
+      return runtime.saveSmartPlaylistDraft(p);
+    }
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':
@@ -1506,6 +1670,30 @@ function resolveDefaultAcousticsEngineBinaryPath(): string | null {
   return null;
 }
 
+function resolveDefaultAcousticWorkerBinaryPath(): string | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    candidates.push(path.join(resourcesPath, 'acoustic-worker', 'darwin-arm64', 'bin', 'mousa-acoustic-worker'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '../../native/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker'),
+      path.resolve(here, '../../../apps/desktop/native/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker'),
+      path.resolve(here, '../../../../apps/desktop/native/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker'),
+    );
+  } catch { /* ignore */ }
+  candidates.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker'),
+    path.resolve(process.cwd(), 'native/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker'),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function resolveDefaultCueFfmpegPath(): string | null {
   const candidates: string[] = [];
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
@@ -1545,6 +1733,7 @@ export async function runCoreUtilityProcess(
     readonly audioEngine?: {
       readonly binaryPath: string | null;
       readonly acousticsBinaryPath?: string | null;
+      readonly acousticWorkerBinaryPath?: string | null;
       readonly ffmpegPath?: string | null;
     };
   },
@@ -1733,6 +1922,9 @@ export async function runCoreUtilityProcess(
                     acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
                       ? trustedNetwork.audioEngine.acousticsBinaryPath
                       : resolveDefaultAcousticsEngineBinaryPath(),
+                    acousticWorkerBinaryPath: trustedNetwork?.audioEngine?.acousticWorkerBinaryPath !== undefined
+                      ? trustedNetwork.audioEngine.acousticWorkerBinaryPath
+                      : resolveDefaultAcousticWorkerBinaryPath(),
                     ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
                       ? trustedNetwork.audioEngine.ffmpegPath
                       : resolveDefaultCueFfmpegPath(),
@@ -1810,6 +2002,9 @@ export async function runCoreUtilityProcess(
                       acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
                         ? trustedNetwork.audioEngine.acousticsBinaryPath
                         : resolveDefaultAcousticsEngineBinaryPath(),
+                      acousticWorkerBinaryPath: trustedNetwork?.audioEngine?.acousticWorkerBinaryPath !== undefined
+                        ? trustedNetwork.audioEngine.acousticWorkerBinaryPath
+                        : resolveDefaultAcousticWorkerBinaryPath(),
                       ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
                         ? trustedNetwork.audioEngine.ffmpegPath
                         : resolveDefaultCueFfmpegPath(),

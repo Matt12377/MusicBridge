@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   MOUSA_LOCAL_CHANNELS,
+  type BackgroundEngineSnapshot,
   type MousaLocalChannelId,
   type PlaylistSummary,
 } from '@music-bridge/contracts'
@@ -30,6 +31,7 @@ const props = defineProps<{
   sourceScrollTop: number
   settingsActive: boolean
   collectionView?: 'tapes' | 'music'
+  backgroundEngines?: BackgroundEngineSnapshot | null
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +46,7 @@ const emit = defineEmits<{
   'retry-playlists': []
   'scroll-source': [scrollTop: number]
   settings: []
+  'open-engines': []
 }>()
 
 const asideRef = ref<HTMLElement | null>(null)
@@ -837,7 +840,13 @@ watch(() => props.expanded, () => {
       </div>
     </nav>
 
-    <SidebarSettingsFooter :expanded="effectiveExpanded" :active="settingsActive" @open="emit('settings')" />
+    <SidebarSettingsFooter
+      :expanded="effectiveExpanded"
+      :active="settingsActive"
+      :background-engines="props.backgroundEngines"
+      @open="emit('settings')"
+      @open-engines="emit('open-engines')"
+    />
   </aside>
 </template>
 

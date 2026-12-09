@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   LibraryGovernanceArtistAliasRule,
   LibraryGovernanceBatchSummary,
+  LibraryGovernanceSacdMasterRecord,
   LibraryGovernanceTrackRole,
 } from '@music-bridge/contracts';
 
@@ -18,6 +19,11 @@ export interface TrackGovernanceOverlayRecord {
   year?: number;
   language?: string;
   region?: string;
+  primaryGenre?: string;
+  subGenres?: readonly string[];
+  genreConfidence?: number;
+  genreSource?: string;
+  linkedMasterAssetId?: string;
   editionKind?: string;
   editionLabel?: string;
   confidence: number;
@@ -263,13 +269,48 @@ export class LibraryGovernanceStore {
         updated_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_primary_dir ON album_primary_edition(root_id, relative_dir);
+
+      CREATE TABLE IF NOT EXISTS sacd_iso_masters (
+        asset_id TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        album_dir TEXT NOT NULL,
+        file_size_bytes INTEGER NOT NULL,
+        toc_title TEXT,
+        toc_artist TEXT,
+        stereo_track_count INTEGER,
+        multichannel_track_count INTEGER,
+        extraction_status TEXT NOT NULL DEFAULT 'master_only',
+        linked_dsf_count INTEGER NOT NULL DEFAULT 0,
+        linked_edition_key TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_sacd_root_dir ON sacd_iso_masters(root_id, album_dir);
+
+      CREATE TABLE IF NOT EXISTS governance_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
     `);
 
-    // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 edition_label
+    // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 7.1 双轴流派与母盘关联列
     const cols = this.db.prepare('PRAGMA table_info(track_governance_overlay)').all() as Array<{ name: string }>;
-    if (!cols.some(c => c.name === 'edition_label')) {
-      this.db.exec('ALTER TABLE track_governance_overlay ADD COLUMN edition_label TEXT;');
+    const colSet = new Set(cols.map(c => c.name));
+    const additiveCols: ReadonlyArray<[string, string]> = [
+      ['edition_label', 'TEXT'],
+      ['primary_genre', 'TEXT'],
+      ['sub_genres_json', 'TEXT'],
+      ['genre_confidence', 'REAL'],
+      ['genre_source', 'TEXT'],
+      ['linked_master_asset_id', 'TEXT'],
+    ];
+    for (const [colName, colType] of additiveCols) {
+      if (!colSet.has(colName)) {
+        this.db.exec(`ALTER TABLE track_governance_overlay ADD COLUMN ${colName} ${colType};`);
+      }
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_gov_overlay_genre ON track_governance_overlay(primary_genre, language);');
   }
 
   private seedBuiltinArtistAliases(): void {
@@ -310,6 +351,11 @@ export class LibraryGovernanceStore {
       year: number | null;
       language: string | null;
       region: string | null;
+      primary_genre?: string | null;
+      sub_genres_json?: string | null;
+      genre_confidence?: number | null;
+      genre_source?: string | null;
+      linked_master_asset_id?: string | null;
       edition_kind: string | null;
       edition_label: string | null;
       confidence: number;
@@ -319,9 +365,20 @@ export class LibraryGovernanceStore {
     }>;
     const map = new Map<string, TrackGovernanceOverlayRecord>();
     for (const r of rows) {
+      let parsedSubGenres: string[] | undefined;
+      if (r.sub_genres_json) {
+        try {
+          const arr = JSON.parse(r.sub_genres_json);
+          if (Array.isArray(arr)) parsedSubGenres = arr.filter((s): s is string => typeof s === 'string' && s.length > 0);
+        } catch { /* ignore */ }
+      }
+      const role: LibraryGovernanceTrackRole =
+        r.role === 'whole_disc_master' ? 'whole_disc_master'
+          : r.role === 'sacd_iso_master' ? 'sacd_iso_master'
+            : 'playable_track';
       map.set(r.track_id, {
         trackId: r.track_id,
-        role: r.role === 'whole_disc_master' ? 'whole_disc_master' : 'playable_track',
+        role,
         ...(r.title !== null ? { title: r.title } : {}),
         ...(r.artist !== null ? { artist: r.artist } : {}),
         ...(r.canonical_artist !== null ? { canonicalArtist: r.canonical_artist } : {}),
@@ -329,6 +386,11 @@ export class LibraryGovernanceStore {
         ...(r.year !== null ? { year: r.year } : {}),
         ...(r.language !== null ? { language: r.language } : {}),
         ...(r.region !== null ? { region: r.region } : {}),
+        ...(r.primary_genre ? { primaryGenre: r.primary_genre } : {}),
+        ...(parsedSubGenres?.length ? { subGenres: parsedSubGenres } : {}),
+        ...(typeof r.genre_confidence === 'number' ? { genreConfidence: r.genre_confidence } : {}),
+        ...(r.genre_source ? { genreSource: r.genre_source } : {}),
+        ...(r.linked_master_asset_id ? { linkedMasterAssetId: r.linked_master_asset_id } : {}),
         ...(r.edition_kind !== null ? { editionKind: r.edition_kind } : {}),
         ...(r.edition_label !== null ? { editionLabel: r.edition_label } : {}),
         confidence: r.confidence,
@@ -351,8 +413,13 @@ export class LibraryGovernanceStore {
       canonicalArtist?: string;
       album?: string;
       year?: number | null;
-      language?: string;
-      region?: string;
+      language?: string | null;
+      region?: string | null;
+      primaryGenre?: string | null;
+      subGenres?: readonly string[] | null;
+      genreConfidence?: number | null;
+      genreSource?: string | null;
+      linkedMasterAssetId?: string | null;
       editionKind?: string;
       editionLabel?: string | null;
       confidence: number;
@@ -369,8 +436,9 @@ export class LibraryGovernanceStore {
     const upsert = this.db.prepare(`
       INSERT INTO track_governance_overlay (
         track_id, role, title, artist, canonical_artist, album, year,
-        language, region, edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        language, region, primary_genre, sub_genres_json, genre_confidence, genre_source, linked_master_asset_id,
+        edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(track_id) DO UPDATE SET
         role = excluded.role,
         title = excluded.title,
@@ -380,6 +448,11 @@ export class LibraryGovernanceStore {
         year = excluded.year,
         language = excluded.language,
         region = excluded.region,
+        primary_genre = excluded.primary_genre,
+        sub_genres_json = excluded.sub_genres_json,
+        genre_confidence = excluded.genre_confidence,
+        genre_source = excluded.genre_source,
+        linked_master_asset_id = excluded.linked_master_asset_id,
         edition_kind = excluded.edition_kind,
         edition_label = excluded.edition_label,
         confidence = excluded.confidence,
@@ -398,6 +471,12 @@ export class LibraryGovernanceStore {
           val === null ? null : val !== undefined ? val : (typeof prev === 'string' ? prev : null);
         const numOrNull = (val: number | null | undefined, prev: unknown): number | null =>
           val === null ? null : val !== undefined ? val : (typeof prev === 'number' ? prev : null);
+        const subGenresJson =
+          patch.subGenres === null
+            ? null
+            : patch.subGenres !== undefined
+              ? JSON.stringify(patch.subGenres)
+              : (typeof existing?.sub_genres_json === 'string' ? existing.sub_genres_json : null);
         upsert.run(
           patch.trackId,
           patch.role ?? (typeof existing?.role === 'string' ? existing.role : 'playable_track'),
@@ -408,6 +487,11 @@ export class LibraryGovernanceStore {
           numOrNull(patch.year, existing?.year),
           strOrNull(patch.language, existing?.language),
           strOrNull(patch.region, existing?.region),
+          strOrNull(patch.primaryGenre, existing?.primary_genre),
+          subGenresJson,
+          numOrNull(patch.genreConfidence, existing?.genre_confidence),
+          strOrNull(patch.genreSource, existing?.genre_source),
+          strOrNull(patch.linkedMasterAssetId, existing?.linked_master_asset_id),
           strOrNull(patch.editionKind, existing?.edition_kind),
           strOrNull(patch.editionLabel, existing?.edition_label),
           patch.confidence,
@@ -441,8 +525,9 @@ export class LibraryGovernanceStore {
     const restore = this.db.prepare(`
       INSERT OR REPLACE INTO track_governance_overlay (
         track_id, role, title, artist, canonical_artist, album, year,
-        language, region, edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        language, region, primary_genre, sub_genres_json, genre_confidence, genre_source, linked_master_asset_id,
+        edition_kind, edition_label, confidence, rule_source, batch_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
@@ -462,6 +547,11 @@ export class LibraryGovernanceStore {
             (b.year as number | null) ?? null,
             (b.language as string | null) ?? null,
             (b.region as string | null) ?? null,
+            (b.primary_genre as string | null) ?? null,
+            (b.sub_genres_json as string | null) ?? null,
+            (b.genre_confidence as number | null) ?? null,
+            (b.genre_source as string | null) ?? null,
+            (b.linked_master_asset_id as string | null) ?? null,
             (b.edition_kind as string | null) ?? null,
             (b.edition_label as string | null) ?? null,
             typeof b.confidence === 'number' ? b.confidence : 1.0,
@@ -713,5 +803,89 @@ export class LibraryGovernanceStore {
   clearPrimaryEdition(groupKey: string): boolean {
     const info = this.db.prepare('DELETE FROM album_primary_edition WHERE group_key = ?').run(groupKey);
     return Number(info.changes) > 0;
+  }
+
+  upsertSacdMaster(rec: LibraryGovernanceSacdMasterRecord): void {
+    this.db.prepare(`
+      INSERT INTO sacd_iso_masters (
+        asset_id, root_id, relative_path, album_dir, file_size_bytes,
+        toc_title, toc_artist, stereo_track_count, multichannel_track_count,
+        extraction_status, linked_dsf_count, linked_edition_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(asset_id) DO UPDATE SET
+        root_id = excluded.root_id,
+        relative_path = excluded.relative_path,
+        album_dir = excluded.album_dir,
+        file_size_bytes = excluded.file_size_bytes,
+        toc_title = excluded.toc_title,
+        toc_artist = excluded.toc_artist,
+        stereo_track_count = excluded.stereo_track_count,
+        multichannel_track_count = excluded.multichannel_track_count,
+        extraction_status = excluded.extraction_status,
+        linked_dsf_count = excluded.linked_dsf_count,
+        linked_edition_key = excluded.linked_edition_key,
+        updated_at = excluded.updated_at
+    `).run(
+      rec.assetId,
+      rec.rootId,
+      rec.relativePath,
+      rec.albumDir,
+      rec.fileSizeBytes,
+      rec.tocTitle ?? null,
+      rec.tocArtist ?? null,
+      rec.stereoTrackCount ?? null,
+      rec.multichannelTrackCount ?? null,
+      rec.extractionStatus,
+      rec.linkedDsfCount,
+      rec.linkedEditionKey ?? null,
+      rec.updatedAt,
+    );
+  }
+
+  getAllSacdMasters(): LibraryGovernanceSacdMasterRecord[] {
+    const rows = this.db.prepare('SELECT * FROM sacd_iso_masters ORDER BY relative_path ASC').all() as Array<{
+      asset_id: string;
+      root_id: string;
+      relative_path: string;
+      album_dir: string;
+      file_size_bytes: number;
+      toc_title: string | null;
+      toc_artist: string | null;
+      stereo_track_count: number | null;
+      multichannel_track_count: number | null;
+      extraction_status: string;
+      linked_dsf_count: number;
+      linked_edition_key: string | null;
+      updated_at: number;
+    }>;
+    return rows.map(r => ({
+      assetId: r.asset_id,
+      rootId: r.root_id,
+      relativePath: r.relative_path,
+      albumDir: r.album_dir,
+      fileSizeBytes: r.file_size_bytes,
+      ...(r.toc_title ? { tocTitle: r.toc_title } : {}),
+      ...(r.toc_artist ? { tocArtist: r.toc_artist } : {}),
+      ...(r.stereo_track_count !== null ? { stereoTrackCount: r.stereo_track_count } : {}),
+      ...(r.multichannel_track_count !== null ? { multichannelTrackCount: r.multichannel_track_count } : {}),
+      extractionStatus: (['master_only', 'linked_dsf', 'extracting', 'error'].includes(r.extraction_status)
+        ? r.extraction_status
+        : 'master_only') as LibraryGovernanceSacdMasterRecord['extractionStatus'],
+      linkedDsfCount: r.linked_dsf_count,
+      ...(r.linked_edition_key ? { linkedEditionKey: r.linked_edition_key } : {}),
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  getSetting(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM governance_settings WHERE key = ?').get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db.prepare(`
+      INSERT INTO governance_settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(key, value, Date.now());
   }
 }

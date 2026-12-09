@@ -161,7 +161,8 @@ export function shouldRefreshTrayForCoreEvent(event: TypedIpcEvent): boolean {
   return (
     event.event !== 'playback.progress' &&
     event.event !== 'audioEngine.changed' &&
-    event.event !== 'acoustics.changed'
+    event.event !== 'acoustics.changed' &&
+    event.event !== 'backgroundEngines.changed'
   )
 }
 
@@ -1087,11 +1088,11 @@ export class CoreSupervisor {
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         || ['acoustics.confirmPoint', 'acoustics.startReverification', 'acoustics.runFeedbackGuard', 'acoustics.runShortLevelTest', 'acoustics.runOfflineDiagnostics', 'acoustics.exportArtifactFromMain'].includes(command)
         ? PLAYBACK_REQUEST_TIMEOUT_MS
-      : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot'].includes(command)
+      : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot', 'libraryGovernance.scanSacdMasters', 'libraryGovernance.batchSetGenreLanguage', 'backgroundEngines.importLocalModelPack'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
       : command === 'mousaDaily35.getIssue' || command === 'mousaDaily35.heartsSync'
         ? DAILY35_NETWORK_TIMEOUT_MS
-      : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
+      : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.') || command.startsWith('backgroundEngines.') || command.startsWith('smartPlaylist.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS
       : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.') || command.startsWith('acoustics.')
         ? AUTH_REQUEST_TIMEOUT_MS

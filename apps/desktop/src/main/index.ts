@@ -34,6 +34,7 @@ import { createLocalWorkbenchService, createLocalWorkbenchNameMainBridge, create
 import { installLocalArtworkHandlers } from './local-artwork-ipc.js'
 import { installAudioEngineHandlers } from './audio-engine-ipc.js'
 import { installAcousticsHandlers } from './acoustics-ipc.js'
+import { installEnginesHandlers } from './engines-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
@@ -2443,6 +2444,42 @@ function registerIpcHandlers(
   registerPerformanceHandler('libraryGovernance:import-snapshot', (event, payload: unknown) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.importSnapshot', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.importSnapshot'])),
   )
+  registerPerformanceHandler('libraryGovernance:get-genre-facets', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getGenreFacets', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.getGenreFacets'])),
+  )
+  registerPerformanceHandler('libraryGovernance:list-tracks-by-facet', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listTracksByFacet', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listTracksByFacet'])),
+  )
+  registerPerformanceHandler('libraryGovernance:batch-set-genre-language', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.batchSetGenreLanguage', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.batchSetGenreLanguage'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-online-genre-enrich', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startOnlineGenreEnrich', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startOnlineGenreEnrich'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-online-genre-enrich', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopOnlineGenreEnrich', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:online-genre-enrich-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getOnlineGenreEnrichStatus', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:scan-sacd-masters', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.scanSacdMasters', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:list-sacd-masters', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.listSacdMasters', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listSacdMasters'])),
+  )
+  registerPerformanceHandler('libraryGovernance:set-sacd-extract-path', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.setSacdExtractPath', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.setSacdExtractPath'])),
+  )
+  registerPerformanceHandler('libraryGovernance:start-sacd-extract', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.startSacdExtract', (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.startSacdExtract'])),
+  )
+  registerPerformanceHandler('libraryGovernance:stop-sacd-extract', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.stopSacdExtract', {})),
+  )
+  registerPerformanceHandler('libraryGovernance:sacd-extract-status', (event) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.getSacdExtractStatus', {})),
+  )
   installAudioEngineHandlers({
     handle: (channel, handler) => registerPerformanceHandler(channel, handler),
     invokeCore,
@@ -2504,6 +2541,36 @@ function registerIpcHandlers(
         return ok ? 'granted' : 'denied'
       }
       return status === 'denied' || status === 'restricted' ? status : 'unknown'
+    },
+  })
+  installEnginesHandlers({
+    handle: (channel, handler) => registerPerformanceHandler(channel, handler),
+    invokeCore,
+    requireTrusted: requireTrustedRenderer,
+    fail: (code, message) => publicIpcFailure(code, message),
+    supervisor,
+    pickModelPackDialog: async (event) => {
+      const target = requireTrustedRenderer(event)
+      if (event.senderFrame !== target.webContents.mainFrame) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '仅允许主页面触发模型包选择器。')
+      }
+      const res = await dialog.showOpenDialog(target, {
+        title: '选择 CLAP FP16 声学模型离线包（.mousa-model / .zip 或模型目录）',
+        properties: ['openFile', 'openDirectory'],
+        filters: [{ name: 'Mousa 声学模型包', extensions: ['mousa-model', 'zip'] }],
+      })
+      return { canceled: res.canceled, filePaths: res.filePaths }
+    },
+    pickSacdExtractDialog: async (event) => {
+      const target = requireTrustedRenderer(event)
+      if (event.senderFrame !== target.webContents.mainFrame) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '仅允许主页面触发 sacd_extract 选择器。')
+      }
+      const res = await dialog.showOpenDialog(target, {
+        title: '选择 sacd_extract 可执行程序',
+        properties: ['openFile'],
+      })
+      return { canceled: res.canceled, filePaths: res.filePaths }
     },
   })
   registerPerformanceHandler('roon:list-zones', (event) =>
