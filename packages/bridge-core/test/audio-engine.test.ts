@@ -351,7 +351,7 @@ test('Dual-Mac portable state & loudness relativePath sync skip local CoreAudio 
 test('Batch 1b: #01 preset preserves softwareVolumeDb, #R01 CUE per-segment loudness beats parent disc, #04 recording lock blocks playback, #17 clean shutdown', async () => {
   const dir = makeTmpDir('mb-batch1b-');
   try {
-    const logger = createLogger('silent');
+    const logger = createLogger('error');
     const roon = new RoonAudioInputAdapter(logger);
     const coordinator = new AudioEngineCoordinator({
       binaryPath: null,
@@ -366,7 +366,6 @@ test('Batch 1b: #01 preset preserves softwareVolumeDb, #R01 CUE per-segment loud
     initCfg.volumeLeveling.enabled = true;
     initCfg.volumeLeveling.mode = 'track';
     initCfg.volumeLeveling.targetLufs = -18;
-    initCfg.volumeLeveling.maxBoostDb = 12;
     coordinator.updateConfig(initCfg);
 
     const warmPreset = coordinator.store.listPresets().find((p) => p.builtIn && !p.config.output.pureDirect);
@@ -380,7 +379,6 @@ test('Batch 1b: #01 preset preserves softwareVolumeDb, #R01 CUE per-segment loud
     lvlCfg.volumeLeveling.enabled = true;
     lvlCfg.volumeLeveling.mode = 'track';
     lvlCfg.volumeLeveling.targetLufs = -18;
-    lvlCfg.volumeLeveling.maxBoostDb = 12;
     coordinator.updateConfig(lvlCfg);
 
     // #R01: Put whole-disc measurement (-14 LUFS -> -4 dB) AND two distinct CUE segments (-23 LUFS -> +5 dB, -10 LUFS -> -8 dB)
@@ -504,7 +502,7 @@ test('Batch 1b: #08 UPnP volume validates zone/output and rejects without mutati
     assert.ok(addr && typeof addr === 'object');
     const port = addr.port;
 
-    const logger = createLogger('silent');
+    const logger = createLogger('error');
     const store = new AudioDspStore(dir);
     store.upsertManualUpnpDevice({
       udn: 'uuid:mock-n200',
@@ -556,7 +554,7 @@ test('Batch 1b: #08 UPnP volume validates zone/output and rejects without mutati
 
 test('Batch 3b (#18 & #14): UPnP same-host validation on import/send & gapless queueNext/cancelQueuedNext wiring', async () => {
   const dir = makeTmpDir('mousa-batch3b-');
-  const logger = createLogger({ level: 'error' });
+  const logger = createLogger('error');
   try {
     const store = new AudioDspStore(dir);
 

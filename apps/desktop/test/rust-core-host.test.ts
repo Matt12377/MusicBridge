@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import type { Worker, WorkerOptions } from 'node:worker_threads'
 import { runDesktopCoreHost, type DesktopCoreHostOptions } from '../src/main/core-host.js'
+import { resolveDesktopAudioEngineBinaryPath, resolveDesktopCueFfmpegPath } from '../src/main/audio-engine-binary.js'
 import { runCoreUtilityProcess, type UtilityPort } from '../../../packages/bridge-core/src/utility-main.js'
 import type { DatasetOwnerProjectionResponse, DatasetOwnerRequest } from '../../../packages/bridge-core/src/collection/dataset-owner-protocol.js'
 import { physicalResourceLocks, PHYSICAL_RESOURCE_BUFFER_BYTES } from '../../../packages/bridge-core/src/stream/physical-resource-locks.js'
@@ -101,7 +102,17 @@ test('未指定环境保留 process.env，可信配置和同步 callback 原身�
   assert.equal(calls[0]!.length, 10)
   assert.equal(calls[0]![6], rust)
   assert.equal(calls[0]![7], callback)
-  assert.deepEqual(calls[0]![9], { enableRoonLanMedia: true }, '正常桌面入口显式注入媒体能力，原 Rust 身份不变')
+  assert.deepEqual(
+    calls[0]![9],
+    {
+      enableRoonLanMedia: true,
+      audioEngine: {
+        binaryPath: resolveDesktopAudioEngineBinaryPath(),
+        ffmpegPath: resolveDesktopCueFfmpegPath(),
+      },
+    },
+    '正常桌面入口显式注入媒体能力与 64-bit 音频引擎路径，原 Rust 身份不变',
+  )
   assert.deepEqual(calls[0]!.slice(1, 5), [undefined, undefined, undefined, null])
 })
 
