@@ -519,6 +519,8 @@ export class LoudnessBackgroundScanner {
   private pendingTracks = 0;
   private currentTrackTitle: string | null = null;
   private lastStatusEmitAt = 0;
+  private activeWorkerCount = 0;
+  private onDesiredWorkersBump: (() => void) | null = null;
 
   constructor(
     private readonly store: AudioLoudnessStore,
@@ -527,8 +529,29 @@ export class LoudnessBackgroundScanner {
     private readonly onStatusChange?: (status: AudioLoudnessStatus) => void,
     private readonly shouldYield?: () => boolean,
     private readonly getFfmpegPath?: () => string | null,
-    private readonly concurrency?: number,
+    private readonly getConcurrency?: (() => number) | number,
   ) {}
+
+  /** Dynamically adjust active worker count while a scan is already running (zero restart needed). */
+  notifyConcurrencyChanged(): void {
+    this.onDesiredWorkersBump?.();
+  }
+
+  /** Number of currently active loudness worker coroutines. */
+  getActiveWorkerCount(): number {
+    return this.activeWorkerCount;
+  }
+
+  private resolveDesiredWorkers(): number {
+    const raw =
+      typeof this.getConcurrency === 'function'
+        ? this.getConcurrency()
+        : typeof this.getConcurrency === 'number'
+          ? this.getConcurrency
+          : Math.min(8, Math.max(2, Math.floor(os.cpus().length / 3)));
+    const maxCap = Math.max(2, Math.min(32, os.cpus().length));
+    return Math.max(1, Math.min(maxCap, Math.floor(raw) || 2));
+  }
 
   private emitStatus(force = false): void {
     const now = Date.now();
@@ -649,55 +672,96 @@ export class LoudnessBackgroundScanner {
     if (toAnalyze.length === 0) return;
 
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
-    const defaultWorkers = Math.min(6, Math.max(2, Math.floor(os.cpus().length / 4)));
-    const workerCount = Math.min(
-      toAnalyze.length,
-      Math.max(1, Math.min(8, this.concurrency ?? defaultWorkers)),
-    );
-
     let nextIdx = 0;
-    const runWorker = async (): Promise<void> => {
-      while (!signal.aborted) {
-        // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
-        if (this.shouldYield?.()) {
-          this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
-          this.emitStatus();
-          await this.sleepCancellable(600, signal);
-          continue;
-        }
-        const idx = nextIdx++;
-        if (idx >= toAnalyze.length) break;
-        const item = toAnalyze[idx]!;
-        this.currentTrackTitle = item.title;
-        this.emitStatus();
+    const activeWorkers = new Set<Promise<void>>();
+    let resolveAllDone!: () => void;
+    const allDone = new Promise<void>((resolve) => {
+      resolveAllDone = resolve;
+    });
 
-        const measured = await this.engine.analyzeLoudnessFile(item.filePath, {
-          ...(item.startMs !== undefined ? { startMs: item.startMs } : {}),
-          ...(item.endMs !== undefined ? { endMs: item.endMs } : {}),
-          ...(ffmpegPath ? { ffmpegPath } : {}),
-          signal,
+    const spawnUpToDesired = (): void => {
+      if (signal.aborted) return;
+      const desired = Math.min(toAnalyze.length - nextIdx, this.resolveDesiredWorkers());
+      while (this.activeWorkerCount < desired && nextIdx < toAnalyze.length && !signal.aborted) {
+        this.activeWorkerCount += 1;
+        let released = false;
+        const releaseSlot = (): void => {
+          if (!released) {
+            released = true;
+            this.activeWorkerCount = Math.max(0, this.activeWorkerCount - 1);
+          }
+        };
+        const workerPromise = (async () => {
+          while (!signal.aborted) {
+            // Gracefully shrink if user lowered CPU core limit mid-scan (decrement synchronously to avoid overshoot)
+            if (this.activeWorkerCount > this.resolveDesiredWorkers()) {
+              releaseSlot();
+              break;
+            }
+            // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
+            if (this.shouldYield?.()) {
+              this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
+              this.emitStatus();
+              await this.sleepCancellable(600, signal);
+              continue;
+            }
+            const idx = nextIdx++;
+            if (idx >= toAnalyze.length) break;
+            const item = toAnalyze[idx]!;
+            this.currentTrackTitle = item.title;
+            this.emitStatus();
+
+            const measured = await this.engine.analyzeLoudnessFile(item.filePath, {
+              ...(item.startMs !== undefined ? { startMs: item.startMs } : {}),
+              ...(item.endMs !== undefined ? { endMs: item.endMs } : {}),
+              ...(ffmpegPath ? { ffmpegPath } : {}),
+              signal,
+            });
+            if (signal.aborted) break;
+            if (measured) {
+              this.store.upsertTrack({
+                trackKey: item.trackKey,
+                albumKey: item.albumKey,
+                relativePath: item.relativePath ?? null,
+                fileSignature: item.fileSignature,
+                integratedLufs: measured.integratedLufs,
+                truePeakDbtp: measured.truePeakDbtp,
+                sampleRateHz: measured.sampleRateHz,
+                durationMs: measured.durationMs,
+                analyzedAt: new Date().toISOString(),
+                ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
+              });
+            }
+            this.pendingTracks = Math.max(0, this.pendingTracks - 1);
+            this.emitStatus();
+          }
+        })().finally(() => {
+          releaseSlot();
+          activeWorkers.delete(workerPromise);
+          if (nextIdx < toAnalyze.length && !signal.aborted && this.activeWorkerCount === 0) {
+            spawnUpToDesired();
+          }
+          if (activeWorkers.size === 0) {
+            resolveAllDone();
+          }
         });
-        if (signal.aborted) break;
-        if (measured) {
-          this.store.upsertTrack({
-            trackKey: item.trackKey,
-            albumKey: item.albumKey,
-            relativePath: item.relativePath ?? null,
-            fileSignature: item.fileSignature,
-            integratedLufs: measured.integratedLufs,
-            truePeakDbtp: measured.truePeakDbtp,
-            sampleRateHz: measured.sampleRateHz,
-            durationMs: measured.durationMs,
-            analyzedAt: new Date().toISOString(),
-            ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
-          });
-        }
-        this.pendingTracks = Math.max(0, this.pendingTracks - 1);
-        this.emitStatus();
+        activeWorkers.add(workerPromise);
+      }
+      if (activeWorkers.size === 0) {
+        resolveAllDone();
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    this.onDesiredWorkersBump = spawnUpToDesired;
+    try {
+      spawnUpToDesired();
+      await allDone;
+    } finally {
+      this.activeWorkerCount = 0;
+      if (this.onDesiredWorkersBump === spawnUpToDesired) {
+        this.onDesiredWorkersBump = null;
+      }
+    }
     this.emitStatus(true);
   }
 }

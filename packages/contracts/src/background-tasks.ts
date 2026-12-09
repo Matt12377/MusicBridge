@@ -73,10 +73,38 @@ export type AcousticWorkerMode = (typeof ACOUSTIC_WORKER_MODES)[number];
 
 export interface AcousticWorkerPolicy {
   mode: AcousticWorkerMode;
-  maxWorkers: 1 | 2 | 4;
+  maxWorkers: number;
   yieldOnHiResPlayback: boolean;
   pauseOnAcousticsMeasurement: boolean;
   autoIndexNewTracks: boolean;
+}
+
+export function buildHostWorkerPresets(cpuCores: number): {
+  hostCpuCores: number;
+  maxAllowed: number;
+  presets: readonly number[];
+  recommended: number;
+} {
+  const cores = Math.max(1, Math.min(128, Math.floor(cpuCores) || 4));
+  const maxAllowed = cores <= 4 ? cores : Math.max(2, cores - 2);
+  let raw: number[];
+  if (cores <= 4) {
+    raw = [1, 2, 4];
+  } else if (cores <= 8) {
+    raw = [1, 2, 4, maxAllowed];
+  } else if (cores <= 14) {
+    raw = [1, 2, 4, 6, 8, Math.min(12, maxAllowed)];
+  } else if (cores <= 20) {
+    raw = [1, 2, 4, 8, 12, Math.min(16, maxAllowed)];
+  } else if (cores <= 32) {
+    raw = [1, 2, 4, 8, 12, 16, 24];
+  } else {
+    raw = [1, 2, 4, 8, 16, 24, 32, Math.min(48, cores - 4)];
+  }
+  const presets = [...new Set(raw.filter(n => n >= 1 && n <= maxAllowed))].sort((a, b) => a - b);
+  const targetRec = cores <= 6 ? Math.min(4, maxAllowed) : Math.max(4, Math.min(12, Math.floor(cores / 2.5)));
+  const recommended = presets.reduce((best, n) => (Math.abs(n - targetRec) < Math.abs(best - targetRec) ? n : best), presets[0] ?? 2);
+  return { hostCpuCores: cores, maxAllowed, presets, recommended };
 }
 
 export interface AcousticModelRuntimeSnapshot {
@@ -112,6 +140,11 @@ export interface BackgroundEngineSnapshot {
   yieldingReason: 'hires_playback' | 'acoustics_measurement' | null;
   tasks: readonly BackgroundTaskSnapshot[];
   acousticModel: AcousticModelRuntimeSnapshot;
+  hostCpuCores?: number;
+  hostMemoryGb?: number;
+  availableWorkerPresets?: readonly number[];
+  recommendedWorkers?: number;
+  effectiveWorkers?: number;
   updatedAt: number;
 }
 
@@ -232,7 +265,7 @@ export function isBackgroundEngineCommandPayload(command: BackgroundEngineComman
       if (!isRecord(payload.policy)) return false;
       const p = payload.policy;
       if (p.mode !== undefined && !(ACOUSTIC_WORKER_MODES as readonly string[]).includes(String(p.mode))) return false;
-      if (p.maxWorkers !== undefined && ![1, 2, 4].includes(Number(p.maxWorkers))) return false;
+      if (p.maxWorkers !== undefined && (!Number.isSafeInteger(Number(p.maxWorkers)) || Number(p.maxWorkers) < 1 || Number(p.maxWorkers) > 64)) return false;
       if (p.yieldOnHiResPlayback !== undefined && typeof p.yieldOnHiResPlayback !== 'boolean') return false;
       if (p.pauseOnAcousticsMeasurement !== undefined && typeof p.pauseOnAcousticsMeasurement !== 'boolean') return false;
       if (p.autoIndexNewTracks !== undefined && typeof p.autoIndexNewTracks !== 'boolean') return false;

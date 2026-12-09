@@ -17,22 +17,26 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, rename, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import type {
-  AcousticModelRuntimeSnapshot,
-  AcousticModelState,
-  AcousticWorkerPolicy,
-  BackgroundEngineSnapshot,
-  BackgroundTaskControlAction,
-  BackgroundTaskId,
-  BackgroundTaskSnapshot,
-  BackgroundTaskState,
+import {
+  buildHostWorkerPresets,
+  type AcousticModelRuntimeSnapshot,
+  type AcousticModelState,
+  type AcousticWorkerPolicy,
+  type BackgroundEngineSnapshot,
+  type BackgroundTaskControlAction,
+  type BackgroundTaskId,
+  type BackgroundTaskSnapshot,
+  type BackgroundTaskState,
 } from '@music-bridge/contracts';
 
 const DEFAULT_MODEL_ID = 'clap-music-speech-fp16-v1';
+const HOST_HW = buildHostWorkerPresets(os.cpus().length);
+const HOST_MEMORY_GB = Math.max(1, Math.round(os.totalmem() / (1024 ** 3)));
 const DEFAULT_POLICY: AcousticWorkerPolicy = {
   mode: 'balanced',
-  maxWorkers: 2,
+  maxWorkers: HOST_HW.recommended,
   yieldOnHiResPlayback: true,
   pauseOnAcousticsMeasurement: true,
   autoIndexNewTracks: true,
@@ -69,6 +73,7 @@ export interface BackgroundEngineExternalProbes {
   reloadAudioIndex?: () => Promise<void> | void;
   isHiResPlaybackActive?: () => boolean;
   isAcousticsMeasurementActive?: () => boolean;
+  onPolicyChanged?: (effectiveWorkers: number, policy: AcousticWorkerPolicy) => void;
   onSnapshotChanged?: (snapshot: BackgroundEngineSnapshot) => void;
 }
 
@@ -152,12 +157,18 @@ export class BackgroundEngineManager {
     this.refreshInstalledModelState();
   }
 
+  private clampWorkers(n: unknown): number {
+    const num = Math.floor(Number(n));
+    if (!Number.isFinite(num) || num < 1) return HOST_HW.recommended;
+    return Math.min(HOST_HW.maxAllowed, num);
+  }
+
   private loadPolicy(): AcousticWorkerPolicy {
     try {
       const raw = JSON.parse(fs.readFileSync(this.policyFile, 'utf8')) as Partial<AcousticWorkerPolicy>;
       return {
         mode: raw.mode === 'idle_only' || raw.mode === 'balanced' || raw.mode === 'turbo' ? raw.mode : DEFAULT_POLICY.mode,
-        maxWorkers: raw.maxWorkers === 1 || raw.maxWorkers === 2 || raw.maxWorkers === 4 ? raw.maxWorkers : DEFAULT_POLICY.maxWorkers,
+        maxWorkers: raw.maxWorkers !== undefined ? this.clampWorkers(raw.maxWorkers) : DEFAULT_POLICY.maxWorkers,
         yieldOnHiResPlayback: raw.yieldOnHiResPlayback ?? DEFAULT_POLICY.yieldOnHiResPlayback,
         pauseOnAcousticsMeasurement: raw.pauseOnAcousticsMeasurement ?? DEFAULT_POLICY.pauseOnAcousticsMeasurement,
         autoIndexNewTracks: raw.autoIndexNewTracks ?? DEFAULT_POLICY.autoIndexNewTracks,
@@ -165,6 +176,11 @@ export class BackgroundEngineManager {
     } catch {
       return { ...DEFAULT_POLICY };
     }
+  }
+
+  public getEffectiveWorkerCount(): number {
+    if (this.policy.mode === 'idle_only') return Math.min(2, this.policy.maxWorkers);
+    return this.clampWorkers(this.policy.maxWorkers);
   }
 
   private savePolicy(): void {
@@ -384,6 +400,11 @@ export class BackgroundEngineManager {
       yieldingReason,
       tasks,
       acousticModel,
+      hostCpuCores: HOST_HW.hostCpuCores,
+      hostMemoryGb: HOST_MEMORY_GB,
+      availableWorkerPresets: HOST_HW.presets,
+      recommendedWorkers: HOST_HW.recommended,
+      effectiveWorkers: this.getEffectiveWorkerCount(),
       updatedAt: now,
     };
   }
@@ -428,15 +449,25 @@ export class BackgroundEngineManager {
   }
 
   public updatePolicy(patch: Partial<AcousticWorkerPolicy>): AcousticWorkerPolicy {
+    const nextMode = patch.mode ?? this.policy.mode;
+    let nextWorkers = patch.maxWorkers !== undefined ? this.clampWorkers(patch.maxWorkers) : this.policy.maxWorkers;
+    // Switching explicitly to turbo without passing maxWorkers raises to the host's top preset if currently conservative
+    if (patch.mode === 'turbo' && patch.maxWorkers === undefined) {
+      const topPreset = HOST_HW.presets[HOST_HW.presets.length - 1] ?? HOST_HW.recommended;
+      if (nextWorkers < topPreset) nextWorkers = topPreset;
+    } else if (patch.mode === 'balanced' && patch.maxWorkers === undefined && nextWorkers <= 2 && HOST_HW.recommended > 2) {
+      nextWorkers = HOST_HW.recommended;
+    }
     this.policy = {
       ...this.policy,
-      ...(patch.mode ? { mode: patch.mode } : {}),
-      ...(patch.maxWorkers ? { maxWorkers: patch.maxWorkers } : {}),
+      mode: nextMode,
+      maxWorkers: nextWorkers,
       ...(patch.yieldOnHiResPlayback !== undefined ? { yieldOnHiResPlayback: patch.yieldOnHiResPlayback } : {}),
       ...(patch.pauseOnAcousticsMeasurement !== undefined ? { pauseOnAcousticsMeasurement: patch.pauseOnAcousticsMeasurement } : {}),
       ...(patch.autoIndexNewTracks !== undefined ? { autoIndexNewTracks: patch.autoIndexNewTracks } : {}),
     };
     this.savePolicy();
+    this.probes.onPolicyChanged?.(this.getEffectiveWorkerCount(), { ...this.policy });
     this.emitChanged(true);
     return { ...this.policy };
   }
@@ -730,7 +761,7 @@ export class BackgroundEngineManager {
       return { started: false, pendingCount, message: '未找到内置原生 mousa-acoustic-worker 二进制' };
     }
 
-    const workers = this.policy.mode === 'idle_only' ? 1 : this.policy.mode === 'turbo' ? 4 : this.policy.maxWorkers;
+    const workers = this.getEffectiveWorkerCount();
     const args = [
       '--index-incremental',
       '--data-dir', this.dataDir,

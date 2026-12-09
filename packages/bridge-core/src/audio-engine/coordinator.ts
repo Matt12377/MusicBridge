@@ -33,6 +33,7 @@ export interface AudioEngineCoordinatorOptions {
   logger: Logger;
   listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
   shouldYieldLoudnessScan?: () => boolean;
+  getLoudnessConcurrency?: () => number;
   onSnapshotChanged?: (snapshot: AudioEngineSnapshot) => void;
 }
 
@@ -63,6 +64,7 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
       () => this.emitSnapshotSoon(),
       options.shouldYieldLoudnessScan,
       () => options.ffmpegPath ?? null,
+      options.getLoudnessConcurrency,
     );
     this.nativeAdapter = new NativeCoreAudioAdapter(
       this.engine,

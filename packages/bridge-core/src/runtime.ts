@@ -508,6 +508,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let emitBackgroundEnginesSnapshot: (state: import('@music-bridge/contracts').BackgroundEngineSnapshot) => void = () => undefined;
   let pauseOrdinaryForAcoustics: () => Promise<void> = async () => undefined;
   let shouldYieldLoudnessScanFn: () => boolean = () => false;
+  let getLoudnessConcurrencyFn: () => number = () => 6;
   const audioEngine = options.audioEngine
     ? new AudioEngineCoordinator({
         binaryPath: options.audioEngine.binaryPath,
@@ -519,6 +520,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           ? { listLoudnessCandidates: options.audioEngine.listLoudnessCandidates }
           : {}),
         shouldYieldLoudnessScan: () => shouldYieldLoudnessScanFn(),
+        getLoudnessConcurrency: () => getLoudnessConcurrencyFn(),
         onSnapshotChanged: (state) => emitAudioEngineSnapshot(state),
       })
     : undefined;
@@ -791,11 +793,15 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           const snap = audioEngine?.getSnapshot();
           if (!snap) return null;
           const ls = snap.loudnessStatus;
+          const workers = backgroundEngines?.getEffectiveWorkerCount();
+          const detail = ls.scanning && ls.currentTrackTitle
+            ? (workers ? `并行 ${workers} 核 · ${ls.currentTrackTitle}` : ls.currentTrackTitle)
+            : ls.currentTrackTitle ?? undefined;
           return {
             state: ls.scanning ? 'running' : (ls.totalTracks > 0 && ls.pendingTracks === 0 ? 'completed' : 'idle'),
             current: ls.analyzedTracks,
             total: ls.totalTracks,
-            ...(ls.currentTrackTitle ? { detail: ls.currentTrackTitle } : {}),
+            ...(detail ? { detail } : {}),
             updatedAt: Date.now(),
             canStart: !ls.scanning,
             canStop: ls.scanning,
@@ -966,9 +972,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           if (!ac) return false;
           return ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(ac.sessionState));
         },
+        onPolicyChanged: () => {
+          audioEngine?.loudnessScanner.notifyConcurrencyChanged();
+        },
         onSnapshotChanged: (state) => emitBackgroundEnginesSnapshot(state),
       },
     });
+    getLoudnessConcurrencyFn = () => backgroundEngines?.getEffectiveWorkerCount() ?? 6;
   } catch {
     backgroundEngines = undefined;
   }
@@ -1207,7 +1217,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   shouldYieldLoudnessScanFn = () =>
     controller.hasPlaybackOwnership()
     || gateway.getActiveMediaReadCount() > 0
-    || (scanPlaybackBudget?.read() ?? 1) === 0;
+    || (scanPlaybackBudget?.read() ?? 1) === 0
+    || ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(acoustics?.getSnapshot()?.sessionState ?? ''));
   scanReadAdmission = createScanReadAdmission({ concurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2,
     getScanConcurrency: () => scanPlaybackBudget?.read() ?? 0,
     isBusy: () => (scanPlaybackBudget?.read() ?? 0) === 0,

@@ -28,6 +28,9 @@ import {
   DATASET_WORKBENCH_BOUNDS,
   datasetWorkbenchRequestMs,
 } from '../src/collection/dataset-owner-protocol.js';
+import { buildHostWorkerPresets } from '@music-bridge/contracts';
+import { AudioLoudnessStore, LoudnessBackgroundScanner } from '../src/audio-engine/loudness-store.js';
+import type { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array([val]);
@@ -632,6 +635,151 @@ test('Mousa 7.1.3 Plan A: lyrics batch saves synced LRC to private DB when sourc
     } finally {
       store.close();
     }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Mousa 7.1.6: buildHostWorkerPresets adapts per-Mac CPU core tiers and BackgroundEngineManager triggers live policy hook', async () => {
+  const air8 = buildHostWorkerPresets(8);
+  assert.deepEqual(air8.presets, [1, 2, 4, 6]);
+  assert.equal(air8.maxAllowed, 6);
+
+  const mbp12 = buildHostWorkerPresets(12);
+  assert.deepEqual(mbp12.presets, [1, 2, 4, 6, 8, 10]);
+  assert.equal(mbp12.maxAllowed, 10);
+
+  const ultra30 = buildHostWorkerPresets(30);
+  assert.deepEqual(ultra30.presets, [1, 2, 4, 8, 12, 16, 24]);
+  assert.equal(ultra30.recommended, 12);
+  assert.equal(ultra30.maxAllowed, 28);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa716-policy-'));
+  try {
+    const policyEvents: Array<{ effective: number; mode: string }> = [];
+    const mgr = new BackgroundEngineManager({
+      dataDir: tmp,
+      probes: {
+        onPolicyChanged: (effective, policy) => {
+          policyEvents.push({ effective, mode: policy.mode });
+        },
+      },
+    });
+    const snap = mgr.getSnapshot();
+    assert.ok(snap.hostCpuCores >= 1);
+    assert.ok(snap.hostMemoryGb >= 1);
+    assert.ok(snap.availableWorkerPresets.length >= 2);
+    assert.equal(snap.effectiveWorkers, mgr.getEffectiveWorkerCount());
+
+    // Switching to turbo without explicit maxWorkers boosts to top preset
+    const topPreset = snap.availableWorkerPresets[snap.availableWorkerPresets.length - 1]!;
+    const turbo = mgr.updatePolicy({ mode: 'turbo' });
+    assert.equal(turbo.maxWorkers, topPreset);
+    assert.equal(mgr.getEffectiveWorkerCount(), topPreset);
+
+    // Switching to idle_only keeps effective workers <= 2
+    mgr.updatePolicy({ mode: 'idle_only' });
+    assert.ok(mgr.getEffectiveWorkerCount() <= 2);
+
+    assert.equal(policyEvents.length, 2);
+    assert.equal(policyEvents[0]?.effective, topPreset);
+    assert.ok((policyEvents[1]?.effective ?? 99) <= 2);
+    mgr.dispose();
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Mousa 7.1.6: LoudnessBackgroundScanner dynamically scales active workers UP and DOWN mid-scan without restarting', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa716-loudness-scale-'));
+  try {
+    const store = new AudioLoudnessStore(tmp);
+    let desiredWorkers = 1;
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let phase1GateResolve!: () => void;
+    const phase1Gate = new Promise<void>((r) => { phase1GateResolve = r; });
+    const pendingResolvers: Array<() => void> = [];
+
+    const fakeEngine = {
+      isAvailable: () => true,
+      analyzeLoudnessFile: async (filePath: string) => {
+        inFlight += 1;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        if (filePath.endsWith('track-0.flac')) {
+          await phase1Gate;
+        } else {
+          await new Promise<void>((resolve) => {
+            pendingResolvers.push(resolve);
+          });
+        }
+        inFlight -= 1;
+        return {
+          integratedLufs: -14.2,
+          truePeakDbtp: -0.5,
+          sampleRateHz: 44100,
+          durationMs: 180000,
+          blockHistogram: [[-142, 10]] as Array<[number, number]>,
+        };
+      },
+    } as unknown as AudioEngineProcess;
+
+    const candidates = Array.from({ length: 8 }, (_, i) => ({
+      trackKey: `tk-${i}`,
+      albumKey: 'alb-1',
+      relativePath: `alb/track-${i}.flac`,
+      filePath: `/mock/track-${i}.flac`,
+      fileSignature: `sig-${i}`,
+      title: `Track ${i}`,
+    }));
+
+    const scanner = new LoudnessBackgroundScanner(
+      store,
+      fakeEngine,
+      async () => candidates,
+      undefined,
+      () => false,
+      () => null,
+      () => desiredWorkers,
+    );
+
+    await scanner.start();
+    // Wait for first worker to start track-0
+    const waitUntil = async (pred: () => boolean, ms = 2000) => {
+      const deadline = Date.now() + ms;
+      while (!pred() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    await waitUntil(() => inFlight === 1);
+    assert.equal(scanner.getActiveWorkerCount(), 1, 'Should start with 1 active worker');
+
+    // Scale UP live from 1 -> 4 mid-scan!
+    desiredWorkers = 4;
+    scanner.notifyConcurrencyChanged();
+    await waitUntil(() => inFlight === 4);
+    assert.equal(scanner.getActiveWorkerCount(), 4, 'Should scale up live to 4 workers without restarting');
+    assert.equal(peakInFlight, 4);
+
+    // Scale DOWN live from 4 -> 2, release 2 workers, verify active count shrinks cleanly to 2
+    desiredWorkers = 2;
+    phase1GateResolve();
+    pendingResolvers.shift()?.();
+    await waitUntil(() => scanner.getActiveWorkerCount() === 2);
+    assert.equal(scanner.getActiveWorkerCount(), 2, 'Should shrink gracefully to 2 workers without overshooting to 0');
+
+    // Drain all remaining tasks
+    while (scanner.getStatus().scanning) {
+      while (pendingResolvers.length > 0) {
+        pendingResolvers.shift()?.();
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(store.getStats().analyzedTracks, 8, 'All 8 tracks must be analyzed across live scale-up & scale-down');
+    assert.equal(scanner.getActiveWorkerCount(), 0);
+    store.close();
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

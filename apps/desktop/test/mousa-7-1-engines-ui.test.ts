@@ -15,7 +15,7 @@ test('createEnginesClient validates payloads fail-closed and maps all 11 IPC cha
 
   await client.getBackgroundEnginesSnapshot()
   await client.controlBackgroundTask({ taskId: 'acoustic-index', action: 'pause' })
-  await client.updateAcousticPolicy({ policy: { mode: 'turbo', maxWorkers: 4 } })
+  await client.updateAcousticPolicy({ policy: { mode: 'turbo', maxWorkers: 24 } })
   await client.startModelDownload({ mirrorUrl: 'https://mirror.example.com/mousa' })
   await client.importLocalModelPack({ packFilePath: '/tmp/clap.mousa-model' })
   await client.pickAndImportModelPack()
@@ -44,6 +44,8 @@ test('createEnginesClient validates payloads fail-closed and maps all 11 IPC cha
 
   // Fail-closed validation on bad payloads
   assert.throws(() => client.controlBackgroundTask({ taskId: 'invalid' as never, action: 'pause' }))
+  assert.throws(() => client.updateAcousticPolicy({ policy: { maxWorkers: 0 } }))
+  assert.throws(() => client.updateAcousticPolicy({ policy: { maxWorkers: 99 } }))
   assert.throws(() => client.syncModelFromLanPeer({ peerBaseUrl: 'ftp://evil.invalid' }))
   assert.throws(() => client.generateSmartPlaylistDraft({ query: 'x' }))
   assert.throws(() => client.saveSmartPlaylistToPersonal({ name: 'empty', trackIds: [] }))

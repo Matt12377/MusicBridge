@@ -510,6 +510,12 @@ final class ClapCoreMLRunner {
         return emb
     }
 
+    func warmupAudioModel() throws {
+        if audioModel == nil {
+            audioModel = try loadOrCompile(packageName: "clap_audio_fp16.mlpackage")
+        }
+    }
+
     func encodeAudio(mel1001x64: [Float]) throws -> [Float] {
         if audioModel == nil {
             audioModel = try loadOrCompile(packageName: "clap_audio_fp16.mlpackage")
@@ -1009,7 +1015,7 @@ func printJson(_ obj: [String: Any]) {
 
 // MARK: - Incremental Indexer Runner
 
-func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPaths, limit: Int, remapOnly: Bool) -> Int32 {
+func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPaths, workers: Int, limit: Int, remapOnly: Bool) -> Int32 {
     let collectionDbPath = dataDir.appendingPathComponent("collection.v1.sqlite").path
     let indexRoot = dataDir.appendingPathComponent("recommendations-index", isDirectory: true)
     let pointerPath = indexRoot.appendingPathComponent("current.json")
@@ -1241,132 +1247,165 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         }
     }
 
+    // Warm up Audio Tower once before spawning concurrent worker threads
+    try? coreml.warmupAudioModel()
+
+    let effectiveWorkers = max(1, min(8, min(workers, pending.count)))
     printJson([
         "type": "progress",
         "current": 0,
         "total": pending.count,
         "rate": 0,
-        "detail": "正在分析 \(pending.count) 首新增曲目…",
+        "detail": "正在以 \(effectiveWorkers) 并发核心分析 \(pending.count) 首新增曲目…",
     ])
 
+    let indexLock = NSLock()
+    let writeLock = NSLock()
+    var cursor = 0
+    var completedCount = 0
+
     beginTx()
-    for (idx, tr) in pending.enumerated() {
-        let durSec = Double(tr.durationMs ?? 180_000) / 1000.0
-        let offsets: [Double] = durSec > 45.0 ? [durSec * 0.2, durSec * 0.5, durSec * 0.78] : [0.0]
-        var accumEmb = [Float](repeating: 0, count: 512)
-        var sliceCount = 0
-        var lastDsp = AudiophileDspProfile()
+    let group = DispatchGroup()
+    let queue = DispatchQueue.global(qos: .userInitiated)
 
-        for off in offsets {
-            guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off) else { continue }
-            let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
-            if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
-                vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
-                sliceCount += 1
-                lastDsp = dsp
-            }
-        }
-        // Fallback: if seeking past unknown/shorter duration failed, retry once from 0.0s
-        if sliceCount == 0 && (offsets.first ?? 0.0) > 0.0 {
-            if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: 0.0) {
-                let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
-                if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
-                    vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
-                    sliceCount += 1
-                    lastDsp = dsp
+    for _ in 0..<effectiveWorkers {
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            while true {
+                indexLock.lock()
+                if cursor >= pending.count {
+                    indexLock.unlock()
+                    return
                 }
+                let idx = cursor
+                cursor += 1
+                indexLock.unlock()
+
+                let tr = pending[idx]
+                let durSec = Double(tr.durationMs ?? 180_000) / 1000.0
+                let offsets: [Double] = durSec > 45.0 ? [durSec * 0.2, durSec * 0.5, durSec * 0.78] : [0.0]
+                var accumEmb = [Float](repeating: 0, count: 512)
+                var sliceCount = 0
+                var lastDsp = AudiophileDspProfile()
+
+                for off in offsets {
+                    guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off) else { continue }
+                    let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
+                    if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
+                        vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
+                        sliceCount += 1
+                        lastDsp = dsp
+                    }
+                }
+                if sliceCount == 0 && (offsets.first ?? 0.0) > 0.0 {
+                    if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: 0.0) {
+                        let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
+                        if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
+                            vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
+                            sliceCount += 1
+                            lastDsp = dsp
+                        }
+                    }
+                }
+
+                if sliceCount == 0 {
+                    writeLock.lock()
+                    skippedCount += 1
+                    completedCount += 1
+                    if completedCount % 10 == 0 || completedCount == pending.count {
+                        let elapsed = max(0.01, Date().timeIntervalSince(tStart))
+                        let rate = Double(completedCount) / elapsed
+                        printJson([
+                            "type": "progress",
+                            "current": completedCount,
+                            "total": pending.count,
+                            "rate": round(rate * 100) / 100,
+                            "detail": "已入库 \(indexedCount) 首（跳过 \(skippedCount)）· \(tr.artist) - \(tr.title)",
+                        ])
+                    }
+                    writeLock.unlock()
+                    continue
+                }
+
+                l2Normalize(&accumEmb)
+                var f16Bytes = Data(capacity: 1024)
+                for v in accumEmb {
+                    var bits = float32ToFloat16Bits(v).littleEndian
+                    withUnsafeBytes(of: &bits) { f16Bytes.append(contentsOf: $0) }
+                }
+                let cls: (primary: String, subs: [String], vocal: String, moods: [String], confidence: Float) =
+                    protoScorer?.classify(accumEmb) ?? (primary: "pop", subs: [], vocal: "female_vocal", moods: [], confidence: 0.5)
+                let artistsJson = (try? String(data: JSONSerialization.data(withJSONObject: [tr.artist]), encoding: .utf8)) ?? "[]"
+                let subsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.subs), encoding: .utf8)) ?? "[]"
+                let moodsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.moods), encoding: .utf8)) ?? "[]"
+
+                writeLock.lock()
+                binHandle.write(f16Bytes)
+                var insStmt: OpaquePointer?
+                if sqlite3_prepare_v2(outDb, insertSql, -1, &insStmt, nil) == SQLITE_OK {
+                    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                    sqlite3_bind_int(insStmt, 1, Int32(nextRow))
+                    sqlite3_bind_text(insStmt, 2, tr.trackId, -1, transient)
+                    sqlite3_bind_text(insStmt, 3, "rec:local:\(tr.trackId)", -1, transient)
+                    sqlite3_bind_text(insStmt, 4, "wk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
+                    sqlite3_bind_text(insStmt, 5, "fwk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
+                    sqlite3_bind_text(insStmt, 6, tr.artist.lowercased(), -1, transient)
+                    sqlite3_bind_text(insStmt, 7, tr.trackId, -1, transient)
+                    sqlite3_bind_text(insStmt, 8, tr.assetId, -1, transient)
+                    sqlite3_bind_text(insStmt, 9, tr.title, -1, transient)
+                    sqlite3_bind_text(insStmt, 10, artistsJson, -1, transient)
+                    sqlite3_bind_text(insStmt, 11, tr.album, -1, transient)
+                    if let y = tr.year { sqlite3_bind_int(insStmt, 12, Int32(y)) } else { sqlite3_bind_null(insStmt, 12) }
+                    if let d = tr.durationMs { sqlite3_bind_int(insStmt, 13, Int32(d)) } else { sqlite3_bind_null(insStmt, 13) }
+                    sqlite3_bind_text(insStmt, 14, tr.audioFormat, -1, transient)
+                    sqlite3_bind_text(insStmt, 15, tr.relativePath, -1, transient)
+                    sqlite3_bind_text(insStmt, 16, cls.primary, -1, transient)
+                    sqlite3_bind_text(insStmt, 17, subsJson, -1, transient)
+                    sqlite3_bind_text(insStmt, 18, cls.vocal, -1, transient)
+                    sqlite3_bind_text(insStmt, 19, moodsJson, -1, transient)
+                    sqlite3_bind_double(insStmt, 20, Double(cls.confidence))
+                    sqlite3_bind_text(insStmt, 21, "[\"clap-coreml-fp16\"]", -1, transient)
+                    sqlite3_bind_double(insStmt, 22, Double(lastDsp.subBass30_60))
+                    sqlite3_bind_double(insStmt, 23, Double(lastDsp.bass60_120))
+                    sqlite3_bind_double(insStmt, 24, Double(lastDsp.lowMid120_250))
+                    sqlite3_bind_double(insStmt, 25, Double(lastDsp.sustainedBassVsKick))
+                    sqlite3_bind_double(insStmt, 26, Double(lastDsp.dynamicRangeDb))
+                    sqlite3_bind_double(insStmt, 27, Double(lastDsp.loudnessLufs))
+                    sqlite3_bind_double(insStmt, 28, Double(lastDsp.spectralCentroidHz))
+                    sqlite3_bind_double(insStmt, 29, Double(lastDsp.vocalRatio))
+                    sqlite3_bind_double(insStmt, 30, Double(lastDsp.harmonicRatio))
+                    sqlite3_bind_double(insStmt, 31, Double(lastDsp.onsetDensity))
+                    sqlite3_bind_double(insStmt, 32, Double(lastDsp.stereoWidth))
+                    sqlite3_step(insStmt)
+                }
+                sqlite3_finalize(insStmt)
+
+                nextRow += 1
+                indexedCount += 1
+                completedCount += 1
+                if indexedCount % 25 == 0 {
+                    commitTx()
+                    try? binHandle.synchronize()
+                    beginTx()
+                }
+                if indexedCount <= 5 || indexedCount % 5 == 0 || completedCount == pending.count {
+                    let elapsed = max(0.01, Date().timeIntervalSince(tStart))
+                    let rate = Double(indexedCount) / elapsed
+                    let skipText = skippedCount > 0 ? "（跳过 \(skippedCount)）" : ""
+                    printJson([
+                        "type": "progress",
+                        "current": completedCount,
+                        "total": pending.count,
+                        "rate": round(rate * 100) / 100,
+                        "detail": "已入库 \(indexedCount) 首\(skipText) · \(tr.artist) - \(tr.title)",
+                    ])
+                }
+                writeLock.unlock()
             }
-        }
-        guard sliceCount > 0 else {
-            skippedCount += 1
-            if (idx + 1) % 10 == 0 || idx + 1 == pending.count {
-                let elapsed = max(0.01, Date().timeIntervalSince(tStart))
-                let rate = Double(idx + 1) / elapsed
-                printJson([
-                    "type": "progress",
-                    "current": idx + 1,
-                    "total": pending.count,
-                    "rate": round(rate * 100) / 100,
-                    "detail": "已入库 \(indexedCount) 首（跳过 \(skippedCount)）· \(tr.artist) - \(tr.title)",
-                ])
-            }
-            continue
-        }
-        l2Normalize(&accumEmb)
-
-        // Append FP16 vector (1024 bytes)
-        var f16Bytes = Data(capacity: 1024)
-        for v in accumEmb {
-            var bits = float32ToFloat16Bits(v).littleEndian
-            withUnsafeBytes(of: &bits) { f16Bytes.append(contentsOf: $0) }
-        }
-        binHandle.write(f16Bytes)
-
-        let cls: (primary: String, subs: [String], vocal: String, moods: [String], confidence: Float) =
-            protoScorer?.classify(accumEmb) ?? (primary: "pop", subs: [], vocal: "female_vocal", moods: [], confidence: 0.5)
-        let artistsJson = (try? String(data: JSONSerialization.data(withJSONObject: [tr.artist]), encoding: .utf8)) ?? "[]"
-        let subsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.subs), encoding: .utf8)) ?? "[]"
-        let moodsJson = (try? String(data: JSONSerialization.data(withJSONObject: cls.moods), encoding: .utf8)) ?? "[]"
-
-        var insStmt: OpaquePointer?
-        if sqlite3_prepare_v2(outDb, insertSql, -1, &insStmt, nil) == SQLITE_OK {
-            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            sqlite3_bind_int(insStmt, 1, Int32(nextRow))
-            sqlite3_bind_text(insStmt, 2, tr.trackId, -1, transient)
-            sqlite3_bind_text(insStmt, 3, "rec:local:\(tr.trackId)", -1, transient)
-            sqlite3_bind_text(insStmt, 4, "wk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
-            sqlite3_bind_text(insStmt, 5, "fwk:\(tr.artist.lowercased()):\(tr.title.lowercased())", -1, transient)
-            sqlite3_bind_text(insStmt, 6, tr.artist.lowercased(), -1, transient)
-            sqlite3_bind_text(insStmt, 7, tr.trackId, -1, transient)
-            sqlite3_bind_text(insStmt, 8, tr.assetId, -1, transient)
-            sqlite3_bind_text(insStmt, 9, tr.title, -1, transient)
-            sqlite3_bind_text(insStmt, 10, artistsJson, -1, transient)
-            sqlite3_bind_text(insStmt, 11, tr.album, -1, transient)
-            if let y = tr.year { sqlite3_bind_int(insStmt, 12, Int32(y)) } else { sqlite3_bind_null(insStmt, 12) }
-            if let d = tr.durationMs { sqlite3_bind_int(insStmt, 13, Int32(d)) } else { sqlite3_bind_null(insStmt, 13) }
-            sqlite3_bind_text(insStmt, 14, tr.audioFormat, -1, transient)
-            sqlite3_bind_text(insStmt, 15, tr.relativePath, -1, transient)
-            sqlite3_bind_text(insStmt, 16, cls.primary, -1, transient)
-            sqlite3_bind_text(insStmt, 17, subsJson, -1, transient)
-            sqlite3_bind_text(insStmt, 18, cls.vocal, -1, transient)
-            sqlite3_bind_text(insStmt, 19, moodsJson, -1, transient)
-            sqlite3_bind_double(insStmt, 20, Double(cls.confidence))
-            sqlite3_bind_text(insStmt, 21, "[\"clap-coreml-fp16\"]", -1, transient)
-            sqlite3_bind_double(insStmt, 22, Double(lastDsp.subBass30_60))
-            sqlite3_bind_double(insStmt, 23, Double(lastDsp.bass60_120))
-            sqlite3_bind_double(insStmt, 24, Double(lastDsp.lowMid120_250))
-            sqlite3_bind_double(insStmt, 25, Double(lastDsp.sustainedBassVsKick))
-            sqlite3_bind_double(insStmt, 26, Double(lastDsp.dynamicRangeDb))
-            sqlite3_bind_double(insStmt, 27, Double(lastDsp.loudnessLufs))
-            sqlite3_bind_double(insStmt, 28, Double(lastDsp.spectralCentroidHz))
-            sqlite3_bind_double(insStmt, 29, Double(lastDsp.vocalRatio))
-            sqlite3_bind_double(insStmt, 30, Double(lastDsp.harmonicRatio))
-            sqlite3_bind_double(insStmt, 31, Double(lastDsp.onsetDensity))
-            sqlite3_bind_double(insStmt, 32, Double(lastDsp.stereoWidth))
-            sqlite3_step(insStmt)
-        }
-        sqlite3_finalize(insStmt)
-
-        nextRow += 1
-        indexedCount += 1
-        if indexedCount % 25 == 0 {
-            commitTx()
-            try? binHandle.synchronize()
-            beginTx()
-        }
-        if indexedCount <= 5 || indexedCount % 5 == 0 || idx + 1 == pending.count {
-            let elapsed = max(0.01, Date().timeIntervalSince(tStart))
-            let rate = Double(indexedCount) / elapsed
-            let skipText = skippedCount > 0 ? "（跳过 \(skippedCount)）" : ""
-            printJson([
-                "type": "progress",
-                "current": idx + 1,
-                "total": pending.count,
-                "rate": round(rate * 100) / 100,
-                "detail": "已入库 \(indexedCount) 首\(skipText) · \(tr.artist) - \(tr.title)",
-            ])
         }
     }
+    group.wait()
     commitTx()
     try? binHandle.synchronize()
 
@@ -1468,7 +1507,7 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
     printJson([
         "ok": allOk,
-        "version": "7.1.3",
+        "version": "7.1.6",
         "backend": "coreml-ane",
         "checks": checks,
     ])
@@ -1562,12 +1601,14 @@ if args.contains("--index-incremental") {
         cliDsdFfmpeg: argValue("--dsd-ffmpeg"),
         cliCueFfmpeg: argValue("--cue-ffmpeg")
     )
+    let workers = max(1, min(16, Int(argValue("--workers") ?? "4") ?? 4))
     let limit = Int(argValue("--limit") ?? "0") ?? 0
     let remapOnly = args.contains("--remap-legacy-only")
     exit(runIncrementalIndex(
         dataDir: URL(fileURLWithPath: dataDirStr),
         modelDir: URL(fileURLWithPath: modelDirStr),
         decoders: decoders,
+        workers: workers,
         limit: limit,
         remapOnly: remapOnly
     ))

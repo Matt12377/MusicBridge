@@ -21,7 +21,7 @@ const emit = defineEmits<{
   'control-task': [payload: { taskId: BackgroundTaskId; action: BackgroundTaskControlAction }]
   'update-policy': [patch: {
     mode?: AcousticWorkerMode
-    maxWorkers?: 1 | 2 | 4
+    maxWorkers?: number
     yieldOnHiResPlayback?: boolean
     pauseOnAcousticsMeasurement?: boolean
     autoIndexNewTracks?: boolean
@@ -41,9 +41,14 @@ const mirrorUrl = ref('')
 
 const model = computed(() => props.snapshot?.acousticModel ?? null)
 const tasks = computed(() => props.snapshot?.tasks ?? [])
+const hostCpuCores = computed(() => props.snapshot?.hostCpuCores ?? 0)
+const hostMemoryGb = computed(() => props.snapshot?.hostMemoryGb ?? 0)
+const workerPresets = computed<readonly number[]>(() => props.snapshot?.availableWorkerPresets?.length ? props.snapshot.availableWorkerPresets : [1, 2, 4])
+const recommendedWorkers = computed(() => props.snapshot?.recommendedWorkers ?? 4)
+const effectiveWorkers = computed(() => props.snapshot?.effectiveWorkers ?? policy.value.maxWorkers)
 const policy = computed(() => model.value?.policy ?? {
   mode: 'balanced' as AcousticWorkerMode,
-  maxWorkers: 2 as const,
+  maxWorkers: 4,
   yieldOnHiResPlayback: true,
   pauseOnAcousticsMeasurement: true,
   autoIndexNewTracks: true,
@@ -236,14 +241,19 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
     <!-- 算力调度与高保真避让策略 -->
     <article class="settings-card settings-glass-panel">
       <div class="engines-subhead">
-        <h5>算力与高保真避让策略</h5>
-        <span class="muted-copy">保障 Hi-Res / DSD 播放与 7.0 声学测量零抖动</span>
+        <h5>后台算力与 CPU 核心调度</h5>
+        <span class="muted-copy">
+          <template v-if="hostCpuCores > 0">
+            本机识别：{{ hostCpuCores }} 核 CPU<template v-if="hostMemoryGb > 0"> · {{ hostMemoryGb }} GB 内存</template> · 当前生效 {{ effectiveWorkers }} 核
+          </template>
+          <template v-else>保障 Hi-Res / DSD 播放与 7.0 声学测量零抖动</template>
+        </span>
       </div>
       <div class="engines-policy-grid">
         <div class="settings-row">
           <div class="settings-row-copy">
-            <span class="settings-row-title">后台运行档位</span>
-            <p>控制声学索引的 CPU / Neural Engine 调度积极程度</p>
+            <span class="settings-row-title">后台分析速度档位</span>
+            <p>「仅空闲」限流 ≤2 核；「平衡」按推荐核心数运行；「全速」自动解锁本机最高核心档位</p>
           </div>
           <div class="engines-seg">
             <button
@@ -259,21 +269,26 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
           </div>
         </div>
 
-        <div class="settings-row">
+        <div class="settings-row engines-row-wrap">
           <div class="settings-row-copy">
-            <span class="settings-row-title">最大并发工作线程</span>
-            <p>M5 Ultra / M2 Max 推荐 2–4 线程；静音省电可设为 1</p>
+            <span class="settings-row-title">音频分析并发 CPU 核心数（实时生效）</span>
+            <p>
+              同步控制「响度分析 (EBU R128)」与「声学向量引擎」，无需重启任务。
+              <template v-if="hostCpuCores > 0">
+                本机 {{ hostCpuCores }} 核推荐 {{ recommendedWorkers }} 核日常运行，冲刺可选 {{ workerPresets[workerPresets.length - 1] }} 核（已为系统与实时播放预留余量）。
+              </template>
+            </p>
           </div>
-          <div class="engines-seg">
+          <div class="engines-seg engines-seg-wrap">
             <button
-              v-for="n in ([1, 2, 4] as const)"
+              v-for="n in workerPresets"
               :key="n"
               type="button"
               :class="{ active: policy.maxWorkers === n }"
               :disabled="busy"
-              @click="emit('update-policy', { maxWorkers: n })"
+              @click="emit('update-policy', { maxWorkers: n, ...(policy.mode === 'idle_only' && n > 2 ? { mode: 'balanced' } : {}) })"
             >
-              {{ n }} 线程
+              {{ n }} 核
             </button>
           </div>
         </div>
@@ -419,8 +434,10 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
 .engines-input-row input { flex: 1; min-width: 0; }
 .engines-checkbox { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .engines-policy-grid { display: grid; gap: 12px; }
-.engines-seg { display: inline-flex; border-radius: 8px; border: 1px solid var(--mb-divider); overflow: hidden; }
-.engines-seg button { padding: 5px 11px; border: 0; background: transparent; color: inherit; font-size: 12px; cursor: pointer; }
+.engines-seg { display: inline-flex; border-radius: 8px; border: 1px solid var(--mb-divider); overflow: hidden; flex-shrink: 0; }
+.engines-seg.engines-seg-wrap { flex-wrap: wrap; }
+.engines-row-wrap { flex-wrap: wrap; row-gap: 10px; }
+.engines-seg button { padding: 5px 11px; border: 0; background: transparent; color: inherit; font-size: 12px; cursor: pointer; font-variant-numeric: tabular-nums; }
 .engines-seg button.active { background: var(--mb-accent, #fa2d48); color: #fff; font-weight: 600; }
 .engines-task-list { display: grid; gap: 8px; }
 .engines-task-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--mb-surface-subtle, rgba(128,128,128,.06)); border: 1px solid transparent; }
