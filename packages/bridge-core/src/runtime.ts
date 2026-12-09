@@ -70,7 +70,9 @@ import { createSourceCandidateService, type SourceCandidateService } from './rec
 import { createMasterDraftsCoordinator, type MasterDraftsCoordinator } from './recording/drafts-coordinator.js';
 import { createPhysicalLinksCoordinator, type PhysicalLinksCoordinator } from './collection/physical-links-coordinator.js';
 import type { RoonPublicLibrary } from './roon/public-library.js';
+import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createTrustedRoonMediaPeer } from './stream/roon-media-listener.js';
 import { createRoonIntegrationDiagnostics } from './roon/integration-diagnostics.js';
 import { createCollectionRepository, type CollectionRepository } from './collection/repository.js';
@@ -694,15 +696,55 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       ...(options.audioEngine?.acousticWorkerBinaryPath ? { workerBinaryPath: options.audioEngine.acousticWorkerBinaryPath } : {}),
       ...(options.audioEngine?.ffmpegPath ? { ffmpegBinaryPath: options.audioEngine.ffmpegPath } : {}),
       probes: {
+        getLibraryScanStatus: () => {
+          const dbPath = path.join(bgDataDir, 'collection.v1.sqlite');
+          if (!fs.existsSync(dbPath)) return { state: 'idle', canStart: true };
+          try {
+            const db = new DatabaseSync(dbPath, { readOnly: true });
+            try {
+              const row = db
+                .prepare("SELECT data FROM local_scan_jobs ORDER BY rowid DESC LIMIT 1")
+                .get() as { data?: string } | undefined;
+              if (!row?.data) return { state: 'idle', canStart: true };
+              const job = JSON.parse(row.data) as {
+                phase?: string;
+                progress?: { visited?: string | number; accepted?: string | number; rejected?: string | number };
+              };
+              const phase = job.phase ?? 'completed';
+              const visited = Number(job.progress?.visited ?? 0);
+              const accepted = Number(job.progress?.accepted ?? 0);
+              const rejected = Number(job.progress?.rejected ?? 0);
+              const running = phase === 'running' || phase === 'pending';
+              const paused = phase === 'paused';
+              return {
+                state: running ? 'running' : paused ? 'paused' : phase === 'failed' ? 'error' : phase === 'completed' ? 'completed' : 'idle',
+                current: accepted,
+                total: Math.max(visited, accepted),
+                detail: running
+                  ? `扫描中 · 已处理 ${visited.toLocaleString()} · 收录 ${accepted.toLocaleString()}`
+                  : `最近扫描已收录 ${accepted.toLocaleString()} 首${rejected > 0 ? ` · 跳过 ${rejected}` : ''}`,
+                canStart: !running,
+                canStop: false,
+              };
+            } finally {
+              db.close();
+            }
+          } catch {
+            return { state: 'idle', canStart: true };
+          }
+        },
         getDurationScanStatus: () => {
           const st = libraryGovernance?.getDurationScanStatus();
           if (!st) return null;
+          const mapped = mapJobState(st.state);
           return {
-            state: mapJobState(st.state),
+            state: mapped,
             current: st.cachedCount,
             total: st.totalTracks,
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlDurationScan: async (action) => {
@@ -720,13 +762,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         getArtworkQueueStatus: () => {
           const st = libraryGovernance?.getArtworkBatchStatus();
           if (!st) return null;
+          const mapped = mapJobState(st.state);
           return {
-            state: mapJobState(st.state),
+            state: mapped,
             current: st.processedAlbums,
             total: st.totalAlbums,
             ...(st.currentAlbumLabel ? { detail: st.currentAlbumLabel } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlArtworkQueue: async (action) => {
@@ -751,18 +796,35 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             total: ls.totalTracks,
             ...(ls.currentTrackTitle ? { detail: ls.currentTrackTitle } : {}),
             updatedAt: Date.now(),
+            canStart: !ls.scanning,
+            canStop: ls.scanning,
           };
+        },
+        controlLoudnessScan: async (action) => {
+          if (!audioEngine) return false;
+          if (action === 'start' || action === 'resume') {
+            await audioEngine.startLoudnessScan();
+            return true;
+          }
+          if (action === 'stop' || action === 'pause') {
+            audioEngine.stopLoudnessScan();
+            return true;
+          }
+          return false;
         },
         getLyricsBatchStatus: () => {
           const st = libraryGovernance?.getLyricsBatchStatus();
           if (!st) return null;
+          const mapped = mapJobState(st.state);
           return {
-            state: mapJobState(st.state),
+            state: mapped,
             current: st.processedTracks,
             total: st.totalTracks,
             ...(st.currentTrackLabel ? { detail: st.currentTrackLabel } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlLyricsBatch: async (action) => {
@@ -780,13 +842,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         getCueSplitBatchStatus: () => {
           const st = libraryGovernance?.getCueSplitBatchStatus();
           if (!st) return null;
+          const mapped = mapJobState(st.state);
           return {
-            state: mapJobState(st.state),
+            state: mapped,
             current: st.processedDiscs,
             total: st.totalDiscs,
             ...(st.currentDiscLabel ? { detail: st.currentDiscLabel } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlCueSplitBatch: async (action) => {
@@ -804,13 +869,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         getGenreEnrichStatus: () => {
           const st = libraryGovernance?.getOnlineGenreEnrichStatus();
           if (!st) return null;
+          const mapped = mapJobState(st.state);
           return {
-            state: mapJobState(st.state),
+            state: mapped,
             current: st.processedAlbums,
             total: st.totalAlbums,
             ...(st.currentAlbum ? { detail: st.currentAlbum } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlGenreEnrich: async (action) => {
@@ -828,13 +896,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         getSacdExtractStatus: () => {
           const st = libraryGovernance?.getSacdExtractStatus();
           if (!st) return null;
+          const mapped = st.sacdExtractAvailable ? mapJobState(st.state) : 'unavailable';
           return {
-            state: st.sacdExtractAvailable ? mapJobState(st.state) : 'unavailable',
+            state: mapped,
             current: st.processedMasters,
             total: st.totalMasters,
             ...(st.currentIso ? { detail: st.currentIso } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
+            canStart: st.sacdExtractAvailable && mapped !== 'running',
+            canStop: mapped === 'running',
           };
         },
         controlSacdExtract: async (action) => {
@@ -862,6 +933,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         getTotalCatalogTracks: () => {
           try {
             return libraryGovernance?.getHealthReport(false).effectivePlayableTracks ?? 0;
+          } catch {
+            return 0;
+          }
+        },
+        getPendingAcousticTrackCount: () => {
+          try {
+            return acousticIndex?.countUnindexedTracks?.(path.join(bgDataDir, 'collection.v1.sqlite')) ?? 0;
           } catch {
             return 0;
           }

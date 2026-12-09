@@ -42,11 +42,55 @@ export function useBackgroundEngines() {
     busy.value = true
     error.value = ''
     try {
+      // 本地曲库扫描由桌面库扫描通道直接触发（对全部在线曲库目录执行增量扫描）
+      if (taskId === 'library-scan' && action === 'start') {
+        const roots = await window.musicBridge.listLocalLibraryRoots()
+        const onlineRoots = roots.filter(r => r.root.role === 'library' && r.availability === 'ONLINE')
+        if (onlineRoots.length === 0) {
+          notice.value = '当前没有在线的本地曲库目录可供扫描'
+        } else {
+          let started = 0
+          for (const entry of onlineRoots) {
+            try {
+              await window.musicBridge.localLibraryScan('localScan.start', {
+                commandId: crypto.randomUUID(),
+                libraryRootId: entry.root.id,
+                expectedRootRevision: entry.root.revision,
+              })
+              started += 1
+            } catch {
+              // 已在扫描中的目录忽略冲突，继续其余目录
+            }
+          }
+          notice.value = started > 0 ? `已启动 ${started} 个在线音乐库的增量扫描` : '所有在线音乐库均已在扫描队列中'
+        }
+        await refresh(true)
+        return
+      }
       const res = await window.musicBridgeEngines.controlBackgroundTask({ taskId, action })
       snapshot.value = res.snapshot
       if (res.message) notice.value = res.message
     } catch (err) {
       error.value = err instanceof Error ? err.message : '任务控制失败'
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function pickSacdExtractBinary(): Promise<void> {
+    if (!window.musicBridge?.libraryGovernance?.pickSacdExtractBinary) return
+    busy.value = true
+    error.value = ''
+    try {
+      const res = await window.musicBridge.libraryGovernance.pickSacdExtractBinary()
+      if (!res.cancelled) {
+        notice.value = res.available
+          ? `已配置 sacd_extract：${res.binaryPath}`
+          : '所选文件不可执行，请重新选择 sacd_extract 二进制'
+        await refresh(true)
+      }
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : '配置 sacd_extract 失败'
     } finally {
       busy.value = false
     }
@@ -194,6 +238,7 @@ export function useBackgroundEngines() {
     activeTasks,
     refresh,
     controlTask,
+    pickSacdExtractBinary,
     updatePolicy,
     startModelDownload,
     pickAndImportModelPack,

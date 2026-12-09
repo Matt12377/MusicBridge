@@ -1814,6 +1814,30 @@ async function playSmartPlaylistDraftTracks(tracks: readonly import('@music-brid
   }))
   await playAllMousaRecordings(recordings, 'daily35', false)
 }
+async function playFacetTracksFromHub(tracks: readonly import('@music-bridge/contracts').LibraryGovernanceFacetTrackItem[]): Promise<void> {
+  if (!desktopReadReady.value || !tracks.length) return
+  const recordings: import('@music-bridge/contracts').MousaRecordingSummary[] = tracks.map(tr => ({
+    recordingId: `local:${tr.trackId}`,
+    workKey: `local:${tr.trackId}`,
+    title: tr.title,
+    artists: [tr.artist],
+    album: tr.album,
+    ...(tr.year !== undefined ? { year: tr.year } : {}),
+    ...(tr.durationMs !== undefined ? { durationMs: tr.durationMs } : {}),
+    versionMarkers: [],
+    language: 'unknown',
+    sources: [{
+      sourceKind: 'local',
+      sourceEntityId: tr.trackId,
+      playable: true,
+      playableOnDesktop: true,
+      playableOnMobile: true,
+      ...(tr.relativePath ? { relativePath: tr.relativePath } : {}),
+      ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
+    }],
+  }))
+  await playAllMousaRecordings(recordings, 'daily35', false)
+}
 const libraryGovernance = useLibraryGovernance({
   api: window.musicBridge.libraryGovernance,
   onMutated: () => {
@@ -2714,6 +2738,7 @@ onUnmounted(() => {
           @open-channel="selectLocalChannel"
           @play-channel="playLocalChannelFromHub"
           @reveal-in-finder="libraryGovernance.revealInFinder"
+          @play-facet-tracks="playFacetTracksFromHub"
         />
 
         <RoonHubView

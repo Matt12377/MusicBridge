@@ -3042,6 +3042,68 @@
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.52), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
 }
 
+/* ── 本地音乐首页：流派与语种探索（Apple Dark / Suno Glass 深度同源适配） ── */
+:root[data-ui-style='apple'] .hub-genre-stage {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.30), inset 0 1px rgba(255, 255, 255, 0.07);
+}
+:root[data-ui-style='apple'] .hub-genre-tile {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.09);
+  color: #f5f5f7;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24), inset 0 1px rgba(255, 255, 255, 0.07);
+}
+:root[data-ui-style='apple'] .hub-genre-tile:hover {
+  background: rgba(255, 255, 255, 0.095);
+  border-color: color-mix(in srgb, var(--genre-accent, #fa2d48) 54%, rgba(255, 255, 255, 0.16));
+}
+:root[data-ui-style='apple'] :is(.genre-lang-chip, .genre-sub-chip, .genre-search-input) {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: #f5f5f7;
+}
+:root[data-ui-style='apple'] :is(.genre-lang-chip, .genre-sub-chip):hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.12);
+}
+:root[data-ui-style='apple'] :is(.genre-lang-chip.is-active, .genre-sub-chip.is-active) {
+  background: #fa2d48;
+  border-color: transparent;
+  color: #fff;
+}
+:root[data-ui-style='apple'] .genre-track-row:hover {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+:root[data-ui-style='suno'] .hub-genre-stage {
+  background: linear-gradient(160deg, rgba(24, 24, 36, 0.64), rgba(13, 13, 20, 0.76));
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+}
+:root[data-ui-style='suno'] .hub-genre-tile {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.10);
+  color: #fafafe;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.11);
+}
+:root[data-ui-style='suno'] .hub-genre-tile:hover {
+  background: rgba(255, 255, 255, 0.095);
+  border-color: rgba(255, 168, 96, 0.44);
+}
+:root[data-ui-style='suno'] :is(.genre-lang-chip, .genre-sub-chip, .genre-search-input) {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #fafafe;
+}
+:root[data-ui-style='suno'] :is(.genre-lang-chip.is-active, .genre-sub-chip.is-active, .genre-play-all-btn) {
+  background: var(--suno-gradient);
+  border-color: transparent;
+  color: #09090d;
+  box-shadow: 0 6px 18px rgba(255, 107, 43, 0.36);
+}
+
 /* ── 曲库治理中心：Apple Music 深色液态玻璃适配 ── */
 :root[data-ui-style='apple'] :is(.hub-gov-banner, .gov-hero, .gov-bucket-card, .gov-detail-panel, .gov-batch-panel) {
   background: rgba(28, 28, 32, 0.78);

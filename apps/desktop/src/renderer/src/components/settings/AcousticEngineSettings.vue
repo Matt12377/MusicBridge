@@ -31,6 +31,7 @@ const emit = defineEmits<{
   'sync-lan-peer': [payload: { peerBaseUrl: string; includeAcousticIndex: boolean }]
   'remove-model': []
   'trigger-incremental': [opts?: { remapLegacyGenresOnly?: boolean }]
+  'pick-sacd-extract': []
 }>()
 
 const installTab = ref<'lan' | 'local' | 'mirror'>('lan')
@@ -332,6 +333,15 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
             </div>
           </div>
           <div class="engines-task-actions">
+            <button
+              v-if="task.id === 'sacd-extract' && task.state === 'unavailable'"
+              type="button"
+              class="secondary-button is-compact"
+              :disabled="busy"
+              @click="emit('pick-sacd-extract')"
+            >
+              配置程序
+            </button>
             <button
               v-if="task.canStart"
               type="button"

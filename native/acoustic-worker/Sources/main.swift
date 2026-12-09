@@ -1031,7 +1031,7 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
     printJson([
         "ok": allOk,
-        "version": "7.1.1",
+        "version": "7.1.2",
         "backend": "coreml-ane",
         "checks": checks,
     ])
@@ -1051,7 +1051,12 @@ if args.contains("--self-test") {
     exit(runSelfTest(modelDirPath: argValue("--model-dir")))
 }
 
-if let prompt = argValue("--encode-text") {
+if args.contains("--encode-text") {
+    let rawPrompt = argValue("--text") ?? argValue("--encode-text")
+    guard let prompt = rawPrompt, !prompt.isEmpty, !prompt.hasPrefix("--") else {
+        printJson(["ok": false, "error": "Missing prompt text for --encode-text"])
+        exit(1)
+    }
     guard let modelDirStr = argValue("--model-dir") else {
         printJson(["ok": false, "error": "Missing --model-dir"])
         exit(1)

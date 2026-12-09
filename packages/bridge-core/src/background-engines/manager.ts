@@ -46,6 +46,7 @@ export interface BackgroundEngineExternalProbes {
   getDurationScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlDurationScan?: (action: BackgroundTaskControlAction) => Promise<boolean>;
   getLoudnessScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
+  controlLoudnessScan?: (action: BackgroundTaskControlAction) => Promise<boolean>;
   getLyricsBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlLyricsBatch?: (action: BackgroundTaskControlAction) => Promise<boolean>;
   getCueSplitBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
@@ -62,6 +63,7 @@ export interface BackgroundEngineExternalProbes {
     updatedAt?: number;
   } | null;
   getTotalCatalogTracks?: () => number;
+  getPendingAcousticTrackCount?: () => number;
   reloadAudioIndex?: () => Promise<void> | void;
   isHiResPlaybackActive?: () => boolean;
   isAcousticsMeasurementActive?: () => boolean;
@@ -282,9 +284,13 @@ export class BackgroundEngineManager {
     const now = Date.now();
     const yieldingReason = this.getYieldingReason();
     const idxStats = this.probes.getAudioIndexStats?.() ?? null;
-    const totalCatalog = Math.max(this.probes.getTotalCatalogTracks?.() ?? 0, idxStats?.trackCount ?? 0);
+    const rawCatalog = this.probes.getTotalCatalogTracks?.() ?? 0;
     const indexedCount = idxStats?.trackCount ?? 0;
-    const pendingCount = Math.max(0, totalCatalog - indexedCount);
+    const probedPending = this.probes.getPendingAcousticTrackCount?.();
+    const pendingCount = probedPending !== undefined
+      ? Math.max(0, probedPending)
+      : Math.max(0, Math.max(rawCatalog, indexedCount) - indexedCount);
+    const totalCatalog = Math.max(rawCatalog, indexedCount + pendingCount);
     const workerPresent = Boolean(this.getWorkerBinaryPath());
 
     const acousticModel: AcousticModelRuntimeSnapshot = {
@@ -321,9 +327,12 @@ export class BackgroundEngineManager {
         ? 'yielding'
         : this.acousticTaskState;
 
-    const acousticPct = this.acousticTotal > 0
-      ? Math.min(100, Math.round((this.acousticCurrent / this.acousticTotal) * 1000) / 10)
-      : (totalCatalog > 0 ? Math.min(100, Math.round((indexedCount / totalCatalog) * 1000) / 10) : 0);
+    const isAcousticActive = this.acousticTaskState === 'running' || this.acousticTaskState === 'paused';
+    const acousticDisplayCurrent = isAcousticActive ? this.acousticCurrent : indexedCount;
+    const acousticDisplayTotal = isAcousticActive ? this.acousticTotal : Math.max(indexedCount, indexedCount + pendingCount);
+    const acousticPct = acousticDisplayTotal > 0
+      ? Math.min(100, Math.round((acousticDisplayCurrent / acousticDisplayTotal) * 1000) / 10)
+      : 0;
 
     const tasks: BackgroundTaskSnapshot[] = [
       {
@@ -331,8 +340,8 @@ export class BackgroundEngineManager {
         label: '声学向量与流派引擎',
         description: 'CLAP 原生音频/文本双塔向量提取与发烧 DSP 分析',
         state: effectiveAcousticState,
-        current: this.acousticTaskState === 'running' ? this.acousticCurrent : indexedCount,
-        total: this.acousticTaskState === 'running' ? this.acousticTotal : totalCatalog,
+        current: acousticDisplayCurrent,
+        total: acousticDisplayTotal,
         progressPct: acousticPct,
         ...(this.acousticRatePerSec !== undefined ? { ratePerSec: this.acousticRatePerSec } : {}),
         ...(this.acousticRatePerSec && this.acousticRatePerSec > 0 && this.acousticTotal > this.acousticCurrent
@@ -477,6 +486,7 @@ export class BackgroundEngineManager {
       'library-scan': this.probes.controlLibraryScan,
       'artwork-queue': this.probes.controlArtworkQueue,
       'duration-scan': this.probes.controlDurationScan,
+      'loudness-scan': this.probes.controlLoudnessScan,
       'lyrics-batch': this.probes.controlLyricsBatch,
       'cue-split-batch': this.probes.controlCueSplitBatch,
       'genre-enrichment': this.probes.controlGenreEnrich,
@@ -749,19 +759,40 @@ export class BackgroundEngineManager {
         try {
           const ev = JSON.parse(trimmed) as {
             type?: string;
+            current?: number;
             done?: number;
             total?: number;
+            indexed?: number;
+            rate?: number;
             ratePerSec?: number;
             detail?: string;
+            message?: string;
             published?: boolean;
           };
           if (ev.type === 'progress') {
-            if (typeof ev.done === 'number') this.acousticCurrent = ev.done;
+            const cur = typeof ev.current === 'number' ? ev.current : ev.done;
+            const rate = typeof ev.rate === 'number' ? ev.rate : ev.ratePerSec;
+            if (typeof cur === 'number') this.acousticCurrent = cur;
             if (typeof ev.total === 'number') this.acousticTotal = ev.total;
-            if (typeof ev.ratePerSec === 'number') this.acousticRatePerSec = Math.round(ev.ratePerSec * 10) / 10;
+            if (typeof rate === 'number') this.acousticRatePerSec = Math.round(rate * 10) / 10;
             if (ev.detail) this.acousticDetail = ev.detail;
             if (ev.published) void this.probes.reloadAudioIndex?.();
             this.emitChanged();
+          } else if (ev.type === 'done') {
+            if (typeof ev.total === 'number') {
+              this.acousticCurrent = ev.total;
+              this.acousticTotal = ev.total;
+            }
+            if (typeof ev.indexed === 'number') {
+              this.acousticDetail = ev.indexed > 0
+                ? `本次增量完成 ${ev.indexed.toLocaleString()} 首并已热重载`
+                : '全库本地曲目均已完成声学索引';
+            }
+            void this.probes.reloadAudioIndex?.();
+            this.emitChanged(true);
+          } else if (ev.type === 'error' && ev.message) {
+            this.acousticError = ev.message;
+            this.emitChanged(true);
           }
         } catch {
           // ignore non-JSON diagnostic line

@@ -7,6 +7,7 @@ import {
   type MousaLocalChannelId,
   type MousaLocalChannelPreview,
   type LibraryGovernanceHealthReport,
+  type LibraryGovernanceFacetTrackItem,
 } from '@music-bridge/contracts'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
@@ -34,6 +35,7 @@ const emit = defineEmits<{
   'open-channel': [channelId: MousaLocalChannelId]
   'play-channel': [channelId: MousaLocalChannelId]
   'reveal-in-finder': [payload: { rootId: string; relativePath: string }]
+  'play-facet-tracks': [tracks: readonly LibraryGovernanceFacetTrackItem[]]
 }>()
 
 const mousaArtwork = inject(mousaArtworkKey, undefined)
@@ -211,10 +213,11 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
       </div>
     </section>
 
-    <!-- 区域 3：双轴流派星海（8 语种 × 9 大类 55 细分子流派交叉浏览器） -->
+    <!-- 区域 3：按流派与语种探索（与上方 Bento / 封面墙完全统一视觉语言） -->
     <DualAxisGenreBrowser
       @open-governance="emit('open-library-governance')"
       @reveal-in-finder="emit('reveal-in-finder', $event)"
+      @play-tracks="emit('play-facet-tracks', $event)"
     />
   </section>
 </template>

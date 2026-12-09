@@ -92,6 +92,7 @@ export interface AudioIndexStats {
 export interface AudioIndexPort {
   readonly indexVersion?: string | undefined;
   getIndexStats?(): AudioIndexStats | null;
+  countUnindexedTracks?(collectionDbPath: string): number;
   queryNeighbors(
     seedRecordingIds: readonly string[],
     limit: number,
@@ -620,6 +621,7 @@ parentPort.on('message', (msg) => {
 export class FileAudioIndexPort implements AudioIndexPort {
   private readonly indexRootDir: string;
   private bundle: LoadedMetaBundle | null = null;
+  private cachedUnindexed: { path: string; version: string; count: number; checkedAt: number } | null = null;
   private lastPointerCheckMs = 0;
   private vectorWorker: Worker | null = null;
   private nextWorkerReqId = 1;
@@ -708,6 +710,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
         cueTrackCount,
         db: null,
       };
+      this.cachedUnindexed = null;
       if (prev?.db) {
         try {
           prev.db.close();
@@ -752,6 +755,62 @@ export class FileAudioIndexPort implements AudioIndexPort {
       trackCount: b.trackCount,
       cueTrackCount: b.cueTrackCount,
     };
+  }
+
+  countUnindexedTracks(collectionDbPath: string): number {
+    const b = this.ensureMetaLoaded();
+    const version = b?.version ?? 'none';
+    const now = Date.now();
+    if (
+      this.cachedUnindexed &&
+      this.cachedUnindexed.path === collectionDbPath &&
+      this.cachedUnindexed.version === version &&
+      now - this.cachedUnindexed.checkedAt < 15_000
+    ) {
+      return this.cachedUnindexed.count;
+    }
+    if (!existsSync(collectionDbPath)) return 0;
+    try {
+      const existingSrc = new Set<string>();
+      const existingTid = new Set<string>();
+      const existingAid = new Set<string>();
+      if (b) {
+        const acDb = this.ensureDb(b);
+        const rows = acDb
+          .prepare('SELECT source_entity_id, local_track_id, asset_id, is_cue_segment FROM acoustic_tracks')
+          .all() as Array<{ source_entity_id?: string; local_track_id?: string; asset_id?: string; is_cue_segment?: number }>;
+        for (const r of rows) {
+          if (r.source_entity_id) existingSrc.add(r.source_entity_id);
+          if (r.local_track_id) existingTid.add(r.local_track_id);
+          if (r.asset_id && r.is_cue_segment === 0) existingAid.add(r.asset_id);
+        }
+      }
+      const colDb = new DatabaseSync(collectionDbPath, { readOnly: true });
+      let pending = 0;
+      try {
+        const rows = colDb
+          .prepare(`
+            SELECT t.id AS tid, t.asset_id AS aid, a.relative AS rel, json_extract(t.data, '$.segment') AS seg
+            FROM local_catalog_tracks t
+            JOIN local_catalog_assets a ON a.id = t.asset_id
+          `)
+          .all() as Array<{ tid: string; aid: string; rel: string; seg: unknown }>;
+        for (const r of rows) {
+          if (existingSrc.has(r.tid) || existingSrc.has(`local:${r.tid}`) || existingTid.has(r.tid)) continue;
+          if (r.seg == null && existingAid.has(r.aid)) continue;
+          const dot = r.rel.lastIndexOf('.');
+          const ext = dot >= 0 ? r.rel.slice(dot + 1).toLowerCase() : '';
+          if (ext === 'iso' || ext === 'cue' || ext === 'rar' || ext === 'zip') continue;
+          pending += 1;
+        }
+      } finally {
+        colDb.close();
+      }
+      this.cachedUnindexed = { path: collectionDbPath, version, count: pending, checkedAt: now };
+      return pending;
+    } catch {
+      return 0;
+    }
   }
 
   private ensureVectorWorker(): Worker {

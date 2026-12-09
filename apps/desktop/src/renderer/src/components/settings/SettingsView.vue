@@ -272,6 +272,7 @@ onMounted(() => {
               @sync-lan-peer="props.backgroundEngines.syncFromLanPeer($event.peerBaseUrl, $event.includeAcousticIndex)"
               @remove-model="props.backgroundEngines.removeModelPack()"
               @trigger-incremental="props.backgroundEngines.triggerIncrementalIndex($event)"
+              @pick-sacd-extract="props.backgroundEngines.pickSacdExtractBinary()"
             />
           </fieldset>
         </div>
