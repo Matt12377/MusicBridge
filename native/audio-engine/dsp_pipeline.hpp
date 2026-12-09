@@ -76,6 +76,7 @@ struct DspConfig {
   DitherMode ditherMode = DitherMode::Tpdf;
 
   // Effective per-track EBU R128 leveling gain (dB), pre-computed with True Peak clipping guard.
+  bool volumeLevelingEnabled = false;
   double volumeLevelingGainDb = 0.0;
   // Optional measured track True Peak (dBTP) for joint leveling + EQ/convolution auto-headroom budgeting.
   double sourceTruePeakDb = 0.0;

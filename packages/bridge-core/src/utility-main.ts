@@ -419,6 +419,7 @@ async function dispatch(
       return runtime.mousaDaily35.submitFeedback({
         events: p.events,
         timeZone: p.timeZone,
+        ...(p.targetClient ? { targetClient: p.targetClient } : {}),
       });
     }
     case 'mousaDaily35.getProfileSummary': {

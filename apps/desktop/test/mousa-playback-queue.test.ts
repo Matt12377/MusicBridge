@@ -79,8 +79,9 @@ test('Audit #R14: local play returning unsupported does NOT record false session
     }),
     playNeteaseTrack: async (track: TrackSummary) => {
       playedNetease.push(track.id)
+      return { status: 'accepted' }
     },
-    appendNeteaseTrackSilent: async () => undefined,
+    appendNeteaseTrackSilent: async () => ({ status: 'accepted' }),
     beginPlaybackSession: (input) => {
       sessions.push(input.recordingId)
     },
@@ -124,9 +125,11 @@ test('Audit #R05: Play All preserves exact visible order across Local CUE, NetEa
     },
     playNeteaseTrack: async (track) => {
       dispatched.push(`PLAY_NOW:netease:${track.id}`)
+      return { status: 'accepted' }
     },
     appendNeteaseTrackSilent: async (track) => {
       dispatched.push(`APPEND_MB_QUEUE:netease:${track.id}`)
+      return { status: 'accepted' }
     },
     beginPlaybackSession: (input) => {
       sessions.push(input.recordingId)
@@ -162,4 +165,63 @@ test('Audit #R05: Play All preserves exact visible order across Local CUE, NetEa
   assert.equal(outLocal.startedCount, 1)
   assert.equal(outLocal.enqueuedCount, 1)
   assert.deepEqual(dispatched, ['PLAY_NOW:local:loc-A', 'APPEND_MB_QUEUE:local:loc-C'])
+})
+
+test('Audit D09: Play All honors tri-state receipts for busy start, rejected append, and unconfirmed submission', async () => {
+  const rec1 = makeRecording({ id: 'rec:1', title: 'Track 1', neteaseId: 'ne-1' })
+  const rec2 = makeRecording({ id: 'rec:2', title: 'Track 2', neteaseId: 'ne-2' })
+
+  // 1. First track encounters busy player -> 0 starts, 0 sessions, does NOT flip track 2 to APPEND!
+  const busySessions: string[] = []
+  let busyAppendCalls = 0
+  const busyDeps: MousaPlaybackQueueDeps = {
+    getLocalLibraryPlaybackTarget: async () => NATIVE_TARGET,
+    getLocalLibraryTrackDetail: async () => { throw new Error('unused') },
+    playLocalLibrarySelection: async () => ({ status: 'unsupported', reason: 'TARGET_AUTHORITY_UNAVAILABLE' }),
+    playNeteaseTrack: async () => ({ status: 'rejected', reason: 'busy' }),
+    appendNeteaseTrackSilent: async () => {
+      busyAppendCalls += 1
+      return { status: 'rejected', reason: 'error' }
+    },
+    beginPlaybackSession: (input) => busySessions.push(input.recordingId),
+    showToast: () => undefined,
+    recordActionError: () => undefined,
+  }
+  const busyOut = await playAllMousaRecordingsOrchestrated([rec1, rec2], 'daily35', false, busyDeps)
+  assert.equal(busyOut.startedCount, 0, '首曲忙碌未受理时绝不可计入 startedCount')
+  assert.equal(busyOut.enqueuedCount, 0)
+  assert.equal(busyOut.skippedCount, 1)
+  assert.equal(busySessions.length, 0, '首曲未受理时绝不可登记虚假播放会话')
+  assert.equal(busyAppendCalls, 0, '首曲未受理时绝不可切到 APPEND 继续追加第二曲')
+
+  // 2. First track accepted, second track append rejected -> started=1, enqueued=0, skipped=1!
+  const rejSessions: string[] = []
+  const rejDeps: MousaPlaybackQueueDeps = {
+    ...busyDeps,
+    playNeteaseTrack: async () => ({ status: 'accepted' }),
+    appendNeteaseTrackSilent: async () => ({ status: 'rejected', reason: 'error' }),
+    beginPlaybackSession: (input) => rejSessions.push(input.recordingId),
+  }
+  const rejOut = await playAllMousaRecordingsOrchestrated([rec1, rec2], 'daily35', false, rejDeps)
+  assert.equal(rejOut.startedCount, 1)
+  assert.equal(rejOut.enqueuedCount, 0, '追加被拒时绝不可计入 enqueuedCount')
+  assert.equal(rejOut.skippedCount, 1)
+  assert.deepEqual(rejSessions, ['rec:1'])
+
+  // 3. First track returns unconfirmed -> stops batch immediately without duplicate PLAY_NOW!
+  let unconfirmedPlayCalls = 0
+  const unconfirmedSessions: string[] = []
+  const uncDeps: MousaPlaybackQueueDeps = {
+    ...busyDeps,
+    playNeteaseTrack: async () => {
+      unconfirmedPlayCalls += 1
+      return { status: 'unconfirmed', reason: 'submission_unknown' }
+    },
+    beginPlaybackSession: (input) => unconfirmedSessions.push(input.recordingId),
+  }
+  const uncOut = await playAllMousaRecordingsOrchestrated([rec1, rec2], 'daily35', false, uncDeps)
+  assert.equal(uncOut.startedCount, 0)
+  assert.equal(uncOut.unconfirmedCount, 1)
+  assert.equal(unconfirmedPlayCalls, 1, '结果未确认时必须立即中止，禁止重复派发第二首 PLAY_NOW')
+  assert.equal(unconfirmedSessions.length, 0)
 })

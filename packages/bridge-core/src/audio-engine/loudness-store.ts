@@ -321,7 +321,14 @@ export class AudioLoudnessStore {
            sample_rate_hz = excluded.sample_rate_hz,
            duration_ms = excluded.duration_ms,
            analyzed_at = excluded.analyzed_at,
-           block_histogram_json = COALESCE(excluded.block_histogram_json, track_loudness.block_histogram_json)`,
+           block_histogram_json = CASE
+             WHEN excluded.block_histogram_json IS NOT NULL THEN excluded.block_histogram_json
+             WHEN track_loudness.file_signature = excluded.file_signature
+               AND track_loudness.file_signature != 'snapshot-synced'
+               AND ABS(track_loudness.integrated_lufs - excluded.integrated_lufs) < 0.05
+             THEN track_loudness.block_histogram_json
+             ELSE NULL
+           END`,
       )
       .run(
         record.trackKey,
@@ -397,7 +404,14 @@ export class AudioLoudnessStore {
          sample_rate_hz = excluded.sample_rate_hz,
          duration_ms = excluded.duration_ms,
          analyzed_at = excluded.analyzed_at,
-         block_histogram_json = COALESCE(excluded.block_histogram_json, track_loudness.block_histogram_json)`,
+         block_histogram_json = CASE
+           WHEN excluded.block_histogram_json IS NOT NULL THEN excluded.block_histogram_json
+           WHEN track_loudness.file_signature = excluded.file_signature
+             AND track_loudness.file_signature != 'snapshot-synced'
+             AND ABS(track_loudness.integrated_lufs - excluded.integrated_lufs) < 0.05
+           THEN track_loudness.block_histogram_json
+           ELSE NULL
+         END`,
     );
     this.db.exec('BEGIN');
     try {
@@ -583,7 +597,13 @@ export class LoudnessBackgroundScanner {
             });
           }
         }
-      } else if (existing.fileSignature !== c.fileSignature) {
+      } else if (
+        existing.fileSignature !== c.fileSignature ||
+        !existing.blockHistogram ||
+        existing.blockHistogram.length === 0
+      ) {
+        // Audit D05 / #16: Re-analyze when local file signature changes OR when a master replacement
+        // cleared stale block histograms and needs fresh BS.1770-4 block energy bins.
         toAnalyze.push(c);
       }
     }

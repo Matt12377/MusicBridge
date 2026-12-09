@@ -548,6 +548,19 @@ export class BridgeController {
   } | undefined;
   private stagedNextVersion = 0;
   private stagedNextNeteaseToken: string | undefined;
+  /** Audit D03: Full queue/resource ownership for the track currently pre-staged into CoreAudio / UPnP. */
+  private stagedNextContext: {
+    version: number;
+    item: QueueItem;
+    mediaUrl: string;
+    kind: 'local' | 'netease';
+    metadata: TrackMetadata;
+    format?: string | undefined;
+    quality?: QualityLevel | undefined;
+    stream?: ResolvedAudioStream | undefined;
+    neteaseToken?: string | undefined;
+    localNext?: { item: QueueItem; owner: PlaybackOwner; created: number; promoted?: PlaybackOwner; work: Promise<void>; failed: boolean } | undefined;
+  } | undefined;
   private preparationInFlight = false;
   private readonly backgroundScanPreparations = new Set<object>();
   private nextInsertionQueueIndex: number | undefined;
@@ -629,6 +642,107 @@ export class BridgeController {
       }).catch((error: unknown) => {
         const bridgeError = asBridgeError(error);
         this.dependencies.logger.warn('queue_advance_failed', {
+          code: bridgeError.code,
+        });
+      });
+    });
+
+    // Audit D03: Atomic gapless advance when native CoreAudio or UPnP renderer confirms handover to pre-staged B!
+    this.dependencies.roon.setGaplessAdvanceHandler?.((event) => {
+      const prevToken = this.activeToken;
+      const prevGeneration = this.playbackGeneration;
+      if (prevToken === undefined) return;
+      void this.enqueue(async () => {
+        if (this.stopFlight) await this.stopFlight.catch(() => undefined);
+        if (prevGeneration !== this.playbackGeneration || prevToken !== this.activeToken) return;
+        const ctx = this.stagedNextContext;
+        if (!ctx || ctx.mediaUrl !== event.request.mediaUrl) return;
+        const nextIdx = this.queueIndex + 1;
+        if (this.queue[nextIdx] !== ctx.item) return;
+
+        // Release ONLY outgoing track A's resources; do NOT cancel promoted track B!
+        this.stagedNextContext = undefined;
+        const outgoingOwner = this.owner;
+        if (outgoingOwner?.local) {
+          this.localTerminal(outgoingOwner, 'ENDED', null, 'ENDED');
+          outgoingOwner.abort.abort();
+          this.trackLocalCleanup(this.disposeLocal(outgoingOwner));
+        } else {
+          outgoingOwner?.abort.abort();
+        }
+        const promotedToken = ctx.kind === 'local' ? ctx.localNext?.owner.token : ctx.neteaseToken;
+        if (prevToken && prevToken !== promotedToken) {
+          this.dependencies.gateway.clearStageObserver(prevToken);
+          this.dependencies.registry.revoke(prevToken);
+        }
+
+        this.queueIndex = nextIdx;
+        this.playbackGeneration += 1;
+        this.queueProjectionDirty = true;
+        this.positionMs = 0;
+        this.lastPositionPublishedAt = this.now();
+        this.playbackState = 'playing';
+        this.lastPlaybackError = undefined;
+        this.lastPlaybackIssue = undefined;
+        this.qualityNotice = undefined;
+        this.activeRoonPlayback = undefined;
+
+        if (ctx.kind === 'local' && ctx.localNext) {
+          const nextLocal = ctx.localNext;
+          if (this.localNext === nextLocal) this.localNext = undefined;
+          nextLocal.promoted = nextLocal.owner;
+          nextLocal.owner.preparing = false;
+          nextLocal.owner.dispatched = true;
+          this.owner = nextLocal.owner;
+          this.activeToken = nextLocal.owner.token;
+          this.localObservation = undefined;
+        } else {
+          if (this.nextPreparation?.item === ctx.item) this.nextPreparation = undefined;
+          if (this.stagedNextNeteaseToken === ctx.neteaseToken) this.stagedNextNeteaseToken = undefined;
+          this.activeToken = ctx.neteaseToken;
+          this.owner = {
+            item: ctx.item,
+            zoneId: this.dependencies.roon.getState().selectedZoneId ?? '',
+            source: 'netease',
+            abort: new AbortController(),
+            preparing: false,
+            dispatched: true,
+            ...(ctx.neteaseToken ? { token: ctx.neteaseToken } : {}),
+          };
+          this.localObservation = undefined;
+        }
+
+        const requestedQuality: QualityLevel = ctx.quality ?? resolveQualityPreference(ctx.item.qualityPreference);
+        this.activePlayback = {
+          track: { ...ctx.metadata, artists: [...ctx.metadata.artists] },
+          qualityPreference: ctx.item.qualityPreference,
+          requestedQuality,
+          actualQuality: ctx.kind === 'local'
+            ? 'lossless'
+            : normalizeActualQuality(ctx.stream?.actualQuality),
+          ...(ctx.stream?.transportSecurity ? { transportSecurity: ctx.stream.transportSecurity } : {}),
+          ...(ctx.format ? { format: ctx.format } : {}),
+          ...(ctx.stream?.bitrate !== undefined ? { bitrate: ctx.stream.bitrate } : {}),
+          ...(ctx.stream?.sizeBytes !== undefined ? { sizeBytes: ctx.stream.sizeBytes } : {}),
+          startedAt: new Date(this.now()).toISOString(),
+        };
+        const zoneId = this.dependencies.roon.getState().selectedZoneId;
+        this.positionContext = zoneId
+          ? {
+              generation: this.playbackGeneration,
+              trackId: ctx.metadata.id,
+              zoneId,
+              source: ctx.kind === 'local' ? 'local_file' : 'netease',
+              playbackEpoch: event.generation,
+            }
+          : undefined;
+
+        await this.persistQueue(this.queue, this.queueIndex).catch(() => undefined);
+        this.notifyPlaybackChanged();
+        this.scheduleNextPreparation();
+      }).catch((error: unknown) => {
+        const bridgeError = asBridgeError(error);
+        this.dependencies.logger.warn('gapless_advance_handler_failed', {
           code: bridgeError.code,
         });
       });
@@ -1270,6 +1384,7 @@ export class BridgeController {
   private cancelLocalNext():void {
     const next=this.localNext;if(!next)return;this.localNext=undefined;next.owner.abort.abort();
     this.stagedNextVersion += 1;
+    if (this.stagedNextContext?.kind === 'local') this.stagedNextContext = undefined;
     void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
     const quiet=next.work.catch(()=>undefined).then(()=>this.disposeLocal(next.owner));this.trackLocalCleanup(quiet);
   }
@@ -1299,8 +1414,8 @@ export class BridgeController {
           {ownerId:this.localLaneIds[lane]!,attempt,isCurrent:current},capture.format,this.localPreparationControl(owner));
         owner.token=registration.token;owner.local.lease=registration.lease;
         if(!current())throw this.cancelled();item.preflight={state:'PREPARED',reason:null};this.queueProjectionDirty=true;this.notifyPlaybackChanged();
-        // Audit #14: Pre-stage prepared next local/CUE item into native CoreAudio / UPnP gapless queue!
-        if (this.dependencies.roon.queueNext && current()) {
+        // Audit #14 / D01 / D02 / D03: Pre-stage prepared next local/CUE item into native CoreAudio / UPnP gapless queue!
+        if (this.dependencies.roon.queueNext && !this.shuffleEnabled && this.repeatMode !== 'one' && current()) {
           const stagedVer = ++this.stagedNextVersion;
           const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
           const segBounds = segmentBoundsMs(capture.facts.track.segment);
@@ -1312,8 +1427,9 @@ export class BridgeController {
           const localFilePath = path.join(capture.facts.sourceRoot.path, capture.facts.relative);
           const relativePath = `${capture.facts.relative.normalize('NFC')}${segSuffix}`;
           const nextMeta = capture.metadata;
+          const nextMediaUrl = this.dependencies.gateway.localStreamUrl(registration.token, undefined, undefined, { preferLoopback });
           const nextPlayReq: RoonPlayRequest = {
-            mediaUrl: this.dependencies.gateway.localStreamUrl(registration.token, undefined, undefined, { preferLoopback }),
+            mediaUrl: nextMediaUrl,
             iconUrl: this.dependencies.gateway.iconUrl(),
             metadata: nextMeta,
             ...(capture.format ? { formatHint: capture.format } : {}),
@@ -1322,13 +1438,29 @@ export class BridgeController {
             ...(cueSegmentId ? { cueSegmentId } : {}),
             ...(segBounds.startMs !== undefined ? { segmentStartMs: segBounds.startMs } : {}),
             ...(segBounds.endMs !== undefined ? { segmentEndMs: segBounds.endMs } : {}),
-            preferAlbumLeveling: this.shouldPreferAlbumLeveling(nextMeta.album),
+            // Audit D02: Pass explicit candidate queueIndex + 1 so B does not compare against itself!
+            preferAlbumLeveling: this.shouldPreferAlbumLeveling(nextMeta.album, this.queueIndex + 1),
           };
+          const ctx = {
+            version: stagedVer,
+            item,
+            mediaUrl: nextMediaUrl,
+            kind: 'local' as const,
+            metadata: nextMeta,
+            format: capture.format,
+            localNext: next,
+          };
+          this.stagedNextContext = ctx;
           void this.dependencies.roon.queueNext(nextPlayReq).then((ok) => {
-            if (ok && stagedVer !== this.stagedNextVersion) {
+            if (!ok) {
+              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+            } else if (stagedVer !== this.stagedNextVersion) {
+              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
               void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
             }
-          }).catch(() => undefined);
+          }).catch(() => {
+            if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+          });
         }
       } catch(error) {
         next.failed=true;item.preflight={state:'FAILED',reason:'SOURCE_UNAVAILABLE'};this.queueProjectionDirty=true;
@@ -2592,11 +2724,11 @@ export class BridgeController {
     return this.playbackGeneration;
   }
 
-  private shouldPreferAlbumLeveling(currentAlbum: string | undefined): boolean {
+  private shouldPreferAlbumLeveling(currentAlbum: string | undefined, targetIndex = this.queueIndex): boolean {
     const album = currentAlbum?.trim().toLowerCase();
-    if (!album) return false;
-    const prevAlbum = this.queue[this.queueIndex - 1]?.track?.album?.trim().toLowerCase();
-    const nextAlbum = this.queue[this.queueIndex + 1]?.track?.album?.trim().toLowerCase();
+    if (!album || targetIndex < 0) return false;
+    const prevAlbum = this.queue[targetIndex - 1]?.track?.album?.trim().toLowerCase();
+    const nextAlbum = this.queue[targetIndex + 1]?.track?.album?.trim().toLowerCase();
     return prevAlbum === album || nextAlbum === album;
   }
 
@@ -3434,6 +3566,7 @@ export class BridgeController {
     this.nextPreparation?.abort.abort();
     this.nextPreparation = undefined;
     this.stagedNextVersion += 1;
+    this.stagedNextContext = undefined;
     if (this.stagedNextNeteaseToken) {
       const tok = this.stagedNextNeteaseToken;
       this.stagedNextNeteaseToken = undefined;
@@ -3473,8 +3606,8 @@ export class BridgeController {
         await this.dependencies.gateway.preflight(stream, abort.signal);
         if (!isCurrent()) return undefined;
         const expiresAtMs = resolvedAtMs + Math.max(0, (stream.expiresInSeconds ?? 120) * 1000 - 30_000);
-        // Audit #14: Pre-stage prepared NetEase track into native CoreAudio / UPnP gapless queue (guarded by queue version)!
-        if (this.dependencies.roon.queueNext && isCurrent() && this.queue[this.queueIndex + 1] === item) {
+        // Audit #14 / D01 / D02 / D03: Pre-stage prepared NetEase track into native CoreAudio / UPnP gapless queue (guarded by queue version)!
+        if (this.dependencies.roon.queueNext && !this.shuffleEnabled && this.repeatMode !== 'one' && isCurrent() && this.queue[this.queueIndex + 1] === item) {
           const stagedVer = ++this.stagedNextVersion;
           if (this.stagedNextNeteaseToken) {
             this.dependencies.registry.revoke(this.stagedNextNeteaseToken);
@@ -3488,18 +3621,45 @@ export class BridgeController {
           });
           this.stagedNextNeteaseToken = reg.token;
           const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
+          const nextMediaUrl = this.dependencies.gateway.streamUrl(reg.token, stream.format, undefined, { preferLoopback });
           const nextReq: RoonPlayRequest = {
-            mediaUrl: this.dependencies.gateway.streamUrl(reg.token, stream.format, undefined, { preferLoopback }),
+            mediaUrl: nextMediaUrl,
             iconUrl: this.dependencies.gateway.iconUrl(),
             metadata,
             ...(stream.format ? { formatHint: stream.format } : {}),
-            preferAlbumLeveling: this.shouldPreferAlbumLeveling(metadata.album),
+            // Audit D02: Pass explicit candidate queueIndex + 1 so B does not compare against itself!
+            preferAlbumLeveling: this.shouldPreferAlbumLeveling(metadata.album, this.queueIndex + 1),
           };
+          const ctx = {
+            version: stagedVer,
+            item,
+            mediaUrl: nextMediaUrl,
+            kind: 'netease' as const,
+            metadata,
+            format: stream.format,
+            quality,
+            stream,
+            neteaseToken: reg.token,
+          };
+          this.stagedNextContext = ctx;
           void this.dependencies.roon.queueNext(nextReq).then((ok) => {
-            if (ok && stagedVer !== this.stagedNextVersion) {
+            if (!ok) {
+              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+              if (this.stagedNextNeteaseToken === reg.token) {
+                this.stagedNextNeteaseToken = undefined;
+                this.dependencies.registry.revoke(reg.token);
+              }
+            } else if (stagedVer !== this.stagedNextVersion) {
+              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
               void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
             }
-          }).catch(() => undefined);
+          }).catch(() => {
+            if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+            if (this.stagedNextNeteaseToken === reg.token) {
+              this.stagedNextNeteaseToken = undefined;
+              this.dependencies.registry.revoke(reg.token);
+            }
+          });
         }
         return { metadata, stream, resolvedAtMs, expiresAtMs };
       } catch {

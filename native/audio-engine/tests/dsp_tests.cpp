@@ -749,6 +749,56 @@ void testDopFallbackAndBitPerfectChecks() {
   std::cout << "[PASS] #05/#12 DoP single-attempt PCM fallback & strict bit-depth/lossless bitPerfect check\n";
 }
 
+void testExtremeMultiBandPeqZeroClip() {
+  // Audit D04: Extreme legal PEQ stacks (8, 9, 10 bands x +12 dB AND 16 bands x +18 dB)
+  // MUST compute uncapped auto headroom and yield 0 clips with peak <= 0.99!
+  const std::vector<std::pair<int, double>> stacks = {
+      {8, 12.0},
+      {9, 12.0},
+      {10, 12.0},
+      {16, 18.0},
+  };
+  for (const auto& [bandCount, gainDb] : stacks) {
+    DspPipeline64 dsp;
+    dsp.prepare(48000);
+    DspConfig cfg;
+    cfg.pureDirect = false;
+    cfg.peqEnabled = true;
+    cfg.headroomMode = HeadroomMode::Auto;
+    cfg.hasSourceTruePeak = true;
+    cfg.sourceTruePeakDb = -6.0206;
+    for (int i = 0; i < bandCount; ++i) {
+      cfg.peqBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 1000.0, gainDb, 1.0});
+    }
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+    dsp.resetClipCounter();
+
+    constexpr size_t kBlock = 1024;
+    std::vector<double> l(kBlock), r(kBlock);
+    double maxPeak = 0.0;
+    size_t sampleIdx = 0;
+    for (int blk = 0; blk < 24; ++blk) {
+      for (size_t i = 0; i < kBlock; ++i, ++sampleIdx) {
+        const double v = 0.5 * std::sin(2.0 * M_PI * 1000.0 * static_cast<double>(sampleIdx) / 48000.0);
+        l[i] = v;
+        r[i] = v;
+      }
+      dsp.processInPlace(l.data(), r.data(), kBlock);
+      for (size_t i = 0; i < kBlock; ++i) {
+        maxPeak = std::max({maxPeak, std::abs(l[i]), std::abs(r[i])});
+      }
+    }
+    const auto tel = dsp.getTelemetry();
+    if (tel.clippedSamples != 0 || maxPeak > 0.99) {
+      std::cerr << "FAIL D04 " << bandCount << "x+" << gainDb << "dB PEQ clipped! clips=" << tel.clippedSamples
+                << " maxPeak=" << maxPeak << " headroom=" << tel.appliedHeadroomDb << "\n";
+      std::exit(1);
+    }
+  }
+  std::cout << "[PASS] D04 Extreme 8/9/10x+12dB & 16x+18dB PEQ zero-clip (uncapped auto headroom)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -766,6 +816,7 @@ int main(int argc, char** argv) {
   testPureDirectPreservesSoftwareAttenuation();
   testQuietTrackLevelingAnd3x12DbPeqHeadroom();
   testDopFallbackAndBitPerfectChecks();
+  testExtremeMultiBandPeqZeroClip();
   std::cout << "ALL_NATIVE_AUDIO_ENGINE_TESTS=PASS\n";
   return 0;
 }

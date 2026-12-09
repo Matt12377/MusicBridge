@@ -19,6 +19,7 @@ import type {
 import { MOUSA_DAILY35_TARGET_COUNT, MOUSA_LOCAL_CHANNEL_IDS } from '@music-bridge/contracts';
 import type { LocalFavoriteRepository } from '../favorites/repository.js';
 import type { NeteasePort } from '../netease/types.js';
+import { BridgeError } from '../shared/errors.js';
 import type { LocalCatalogRecallPort } from './local-catalog-reader.js';
 import { buildLocalChannelPlaylist } from './local-channel-recommender.js';
 import { generateDaily35Plan, type AudioIndexPort } from './recommender.js';
@@ -222,7 +223,11 @@ export class MousaDaily35Service {
   }
 
   async syncExternalHearts(options: { accountDomain?: string | undefined; force?: boolean | undefined } = {}): Promise<{ synced: number; totalActive: number }> {
-    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    // Audit D08: Resolve stable account identity FIRST; never read or write a shared pending-identity partition!
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    if (accountDomain === 'netease:pending-identity') {
+      return { synced: 0, totalActive: 0 };
+    }
     const nowMs = this.now();
     const last = this.lastSyncedAt.get(accountDomain) ?? 0;
     if (!options.force && nowMs - last < 60_000) {
@@ -385,14 +390,28 @@ export class MousaDaily35Service {
     query?: string | undefined;
     autoSync?: boolean | undefined;
   } = {}): Promise<MousaHeartPlaylistPage> {
-    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    // Audit D08: Resolve stable account identity FIRST; never read a shared pending-identity ledger!
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50));
+    const offset = Math.max(0, options.offset ?? 0);
+    if (accountDomain === 'netease:pending-identity') {
+      return {
+        accountDomain,
+        items: [],
+        total: 0,
+        offset,
+        limit,
+        hasMore: false,
+        sourceCounts: { netease: 0, local: 0, roon: 0, mobile: 0 },
+      };
+    }
     if (options.autoSync !== false) {
       await this.syncExternalHearts({ accountDomain });
     }
     const page = this.store.listAggregatedHearts({
       accountDomain,
-      offset: options.offset ?? 0,
-      limit: Math.min(200, Math.max(1, options.limit ?? 50)),
+      offset,
+      limit,
       source: options.source ?? 'all',
       query: options.query,
     });
@@ -477,7 +496,15 @@ export class MousaDaily35Service {
     request: MousaHeartToggleRequest,
     options: { accountDomain?: string; propagateToUpstream?: boolean } = {},
   ): Promise<MousaHeartToggleResult> {
-    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    // Audit D08: Confirm stable account identity BEFORE mutating heart ledger; reject pending-identity writes!
+    const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
+    if (accountDomain === 'netease:pending-identity') {
+      throw new BridgeError(
+        'ACCOUNT_PROFILE_UNAVAILABLE',
+        '网易云账号身份仍在确认中，暂不可写入红心账本，请稍后重试。',
+        { httpStatus: 503 },
+      );
+    }
     const nowMs = this.now();
 
     const summary = this.store.upsertRecordingWithSource({
@@ -742,6 +769,7 @@ export class MousaDaily35Service {
     accountDomain?: string | undefined;
     events: readonly MousaFeedbackEventInput[];
     timeZone?: string | undefined;
+    targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
   }): Promise<MousaFeedbackResult> {
     const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     const timeZone = resolveValidTimeZone(options.timeZone);
@@ -787,16 +815,24 @@ export class MousaDaily35Service {
       }
     }
 
+    // Audit D07: Always adapt feedback issue replies to the requesting targetClient!
+    // If targetClient was not provided, omit `issue` so the client re-fetches its own target view cleanly.
+    const adaptedIssue =
+      latestIssue && options.targetClient
+        ? this.enrichIssueArtwork(this.adaptIssueForTargetClient(latestIssue, options.targetClient))
+        : undefined;
+
     return {
       accepted,
       deduplicated,
-      ...(latestIssue ? { issue: latestIssue } : {}),
+      ...(adaptedIssue ? { issue: adaptedIssue } : {}),
       ...(replacedSlots.size > 0 ? { replacedSlots: [...replacedSlots].sort((a, b) => a - b) } : {}),
     };
   }
 
   getProfileSummary(accountDomainOverride?: string): MousaTasteProfileSummary {
-    const accountDomain = this.resolveAccountDomain(accountDomainOverride);
+    const resolvedDomain = this.resolveAccountDomain(accountDomainOverride);
+    const accountDomain = resolvedDomain === 'netease:pending-identity' ? '__pending-identity-isolated__' : resolvedDomain;
     let topGenres: Array<{ genre: string; weight: number }> | undefined;
     if (this.audioIndex?.computeSeedGenreWeights) {
       try {

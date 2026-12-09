@@ -541,6 +541,8 @@ function observationMatchesRequest(
   );
 }
 
+export const MOUSA_ROON_EXTENSION_VERSION = '6.1.1';
+
 export class RoonAudioInputAdapter implements RoonPort {
   private connectionEpoch = 0;
   private localTargetEpoch = 0;
@@ -678,7 +680,7 @@ export class RoonAudioInputAdapter implements RoonPort {
     this.roon = this.sdk.createApi({
       extension_id: this.extensionId,
       display_name: this.displayName,
-      display_version: '6.1.0',
+      display_version: MOUSA_ROON_EXTENSION_VERSION,
       publisher: this.displayName,
       email: 'local-only@example.invalid',
       website: 'https://github.com/RoonLabs/roon-connect-stream-example',

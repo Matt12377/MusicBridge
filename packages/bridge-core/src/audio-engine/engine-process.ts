@@ -74,6 +74,7 @@ export interface NativeEngineRawTelemetry {
 export interface AudioEngineProcessListener {
   onState?(sessionId: string, state: 'preparing' | 'playing' | 'paused'): void;
   onTelemetry?(raw: NativeEngineRawTelemetry): void;
+  onTrackPromoted?(fromSessionId: string, toSessionId: string): void;
   onEnded?(sessionId: string): void;
   onStopped?(): void;
   onError?(sessionId: string, message: string): void;
@@ -106,6 +107,7 @@ export function serializeDspForNative(
     headroomMode: config.headroom.mode,
     manualHeadroomDb: config.headroom.manualDb,
     ditherMode: config.headroom.dither,
+    volumeLevelingEnabled: config.volumeLeveling.enabled,
     volumeLevelingGainDb: config.volumeLeveling.enabled && !config.output.pureDirect ? effectiveLevelingDb : 0,
     ...(typeof sourceTruePeakDb === 'number' && Number.isFinite(sourceTruePeakDb) ? { sourceTruePeakDb } : {}),
     softwareVolumeDb: config.output.softwareVolumeDb,
@@ -360,6 +362,10 @@ export class AudioEngineProcess {
           for (const l of this.listeners) l.onTelemetry?.(raw);
           return;
         }
+        if (event === 'track_promoted' && typeof msg.fromSessionId === 'string' && typeof msg.toSessionId === 'string') {
+          for (const l of this.listeners) l.onTrackPromoted?.(msg.fromSessionId, msg.toSessionId);
+          return;
+        }
         if (event === 'ended' && typeof msg.sessionId === 'string') {
           for (const l of this.listeners) l.onEnded?.(msg.sessionId);
           return;
@@ -476,6 +482,10 @@ export class AudioEngineProcess {
       lpcmStreamId: command.lpcmStreamId ?? command.sessionId,
       startPositionMs: command.startPositionMs ?? 0,
       endPositionMs: command.endPositionMs ?? 0,
+      effectiveLevelingDb: command.effectiveLevelingDb,
+      ...(typeof command.sourceTruePeakDb === 'number' && Number.isFinite(command.sourceTruePeakDb)
+        ? { sourceTruePeakDb: command.sourceTruePeakDb }
+        : {}),
       dsp: serializeDspForNative(command.dsp, command.effectiveLevelingDb, command.resolvedIrPath, command.sourceTruePeakDb),
     };
   }
@@ -489,6 +499,18 @@ export class AudioEngineProcess {
   queueNext(command: NativePlayCommand): boolean {
     if (!this.child || !this.ready) return false;
     return this.sendCommand(this.buildPlayPayload('queue_next', command));
+  }
+
+  updateQueuedLeveling(sessionId: string, effectiveLevelingDb: number, sourceTruePeakDb?: number): boolean {
+    if (!this.child || !this.ready) return false;
+    return this.sendCommand({
+      op: 'update_queued_leveling',
+      sessionId,
+      effectiveLevelingDb,
+      ...(typeof sourceTruePeakDb === 'number' && Number.isFinite(sourceTruePeakDb)
+        ? { sourceTruePeakDb }
+        : { clearSourceTruePeak: true }),
+    });
   }
 
   cancelNext(): boolean {

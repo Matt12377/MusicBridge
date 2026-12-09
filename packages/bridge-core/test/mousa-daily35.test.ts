@@ -445,6 +445,7 @@ test('Case 6: New heart later today leaves today frozen; dislike_recording immed
       },
     ],
     timeZone: 'Asia/Shanghai',
+    targetClient: 'desktop',
   });
   assert.deepEqual(fb.replacedSlots, [targetSlot]);
   assert.ok(fb.issue);
@@ -1652,6 +1653,165 @@ test('Case 20 (Audit #20): Stable private NetEase account key survives rename, m
   assert.equal(ready.status, 'ready');
   assert.equal(ready.accountDomain, 'netease:aid:stable1234567890');
   assert.ok(ready.items.length >= 1);
+
+  store.close();
+});
+
+test('Case 21 (Audit D07 & D08): Feedback replies respect targetClient CUE filtering; pending-identity isolates all heart read/write paths', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const nowMs = Date.UTC(2026, 11, 9, 9, 0, 0);
+
+  // ── D08: Pending-identity MUST block toggleHeart, defer syncExternalHearts, and return empty listHearts ──
+  let domain = 'netease:pending-identity';
+  const fakeNe = createFakeNetease({
+    likedTracks: [makeTrack('9001', '富士山下', '陈奕迅')],
+    simiSongs: {
+      '9001': [
+        makeTrack('9002', '十年', '陈奕迅'),
+        makeTrack('9003', '好久不见', '陈奕迅'),
+        makeTrack('9004', 'K歌之王', '陈奕迅'),
+        makeTrack('9005', '浮夸', '陈奕迅'),
+      ],
+    },
+  });
+  const svc = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => domain,
+    ensureAccountIdentity: async () => undefined,
+    netease: fakeNe.port,
+    now: () => nowMs,
+  });
+
+  // 1. Pending identity refuses heart write!
+  await assert.rejects(
+    () =>
+      svc.toggleHeart({
+        sourceKind: 'local',
+        sourceEntityId: 'loc-d08-1',
+        entityLevel: 'track',
+        liked: true,
+        title: '本地红心测试',
+        artists: ['测试歌手'],
+      }),
+    /身份仍在确认中/,
+    'D08: 身份未定期间不得写入共用 pending-identity 红心账本',
+  );
+  // 2. Pending identity sync writes nothing and listHearts returns empty
+  const syncRes = await svc.syncExternalHearts({ force: true });
+  assert.deepEqual(syncRes, { synced: 0, totalActive: 0 });
+  const listPending = await svc.listHearts({ autoSync: true });
+  assert.equal(listPending.items.length, 0);
+  assert.equal(listPending.total, 0);
+  assert.equal(store.getActiveHeartSeeds('netease:pending-identity').length, 0);
+
+  // 3. Once resolved to stable account key, hearts work and persist cleanly under stable key
+  domain = 'netease:aid:d08stablekey00001';
+  await svc.toggleHeart({
+    sourceKind: 'local',
+    sourceEntityId: 'loc-d08-1',
+    entityLevel: 'track',
+    liked: true,
+    title: '本地红心测试',
+    artists: ['测试歌手'],
+  });
+  const listReady = await svc.listHearts({ autoSync: true });
+  assert.ok(listReady.total >= 2);
+  // Switching back to pending-identity on another session MUST NOT see anything from stable or shared pending!
+  domain = 'netease:pending-identity';
+  assert.equal((await svc.listHearts({ autoSync: false })).total, 0);
+
+  // ── D07: Mobile & Roon dislike feedback MUST filter CUE-only tracks from returned issue ──
+  domain = 'netease:aid:d08stablekey00001';
+  const rCue = store.upsertRecordingWithSource({
+    title: '整轨纯CUE曲目',
+    artists: ['蔡琴'],
+    album: '民歌蔡琴',
+    durationMs: 220_000,
+    source: {
+      sourceKind: 'local',
+      sourceEntityId: 'cue:d07:1',
+      playable: true,
+      isCueSegment: true,
+      parentTrackId: 'parent-cue-1',
+      cueStartFrame: 0,
+      cueEndFrame: 16500,
+      cueTimebaseHz: 75,
+    },
+    nowMs,
+  });
+  const rNe1 = store.upsertRecordingWithSource({
+    title: '十年',
+    artists: ['陈奕迅'],
+    album: '黑白灰',
+    durationMs: 205_000,
+    source: { sourceKind: 'netease', sourceEntityId: '9002', playable: true, trackId: '9002' },
+    nowMs,
+  });
+  const rNe2 = store.upsertRecordingWithSource({
+    title: '好久不见',
+    artists: ['陈奕迅'],
+    album: '认了吧',
+    durationMs: 250_000,
+    source: { sourceKind: 'netease', sourceEntityId: '9003', playable: true, trackId: '9003' },
+    nowMs,
+  });
+  const rBackup = store.upsertRecordingWithSource({
+    title: '浮夸',
+    artists: ['陈奕迅'],
+    album: 'U87',
+    durationMs: 280_000,
+    source: { sourceKind: 'netease', sourceEntityId: '9005', playable: true, trackId: '9005' },
+    nowMs,
+  });
+
+  // Save a desktop-canonical issue containing 1 CUE-only slot + 2 NetEase slots + 1 NetEase backup
+  store.saveIssue({
+    issueId: 'issue-d07-test',
+    accountDomain: domain,
+    recommendationDate: '2026-12-09',
+    timeZone: 'Asia/Shanghai',
+    status: 'ready',
+    seedCount: 2,
+    targetCount: 35,
+    generatedAt: nowMs,
+    items: [
+      { slotIndex: 0, slotTier: 'core', recordingId: rCue.recordingId, recallChannels: ['audio-neighbor'], reasonText: 'CUE' },
+      { slotIndex: 1, slotTier: 'core', recordingId: rNe1.recordingId, recallChannels: ['netease-simi-song'], reasonText: 'NE1' },
+      { slotIndex: 2, slotTier: 'adjacent', recordingId: rNe2.recordingId, recallChannels: ['netease-simi-song'], reasonText: 'NE2' },
+    ],
+    backupPool: [
+      { slotTier: 'core', recordingId: rBackup.recordingId, recallChannels: ['netease-simi-song'], reasonText: 'BK', score: 0.75 },
+    ],
+  });
+
+  const isCueOnly = (rec: { sources: readonly { sourceKind: string; isCueSegment?: boolean; playable: boolean }[] }) =>
+    rec.sources.length > 0 && rec.sources.every((s) => s.sourceKind === 'local' && s.isCueSegment === true);
+
+  // Mobile initial read has 0 CUE-only slots
+  const mobInit = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
+  assert.equal(mobInit.items.filter((i) => isCueOnly(i.recording)).length, 0);
+
+  // Mobile submits dislike_recording WITH targetClient: 'mobile' -> returned issue MUST ALSO have 0 CUE-only slots!
+  const mobDislike = await svc.submitFeedback({
+    events: [{ eventType: 'dislike_recording', recordingId: rNe1.recordingId, issueId: mobInit.issueId, slotIndex: 1 }],
+    timeZone: 'Asia/Shanghai',
+    targetClient: 'mobile',
+  });
+  assert.equal(mobDislike.accepted, 1);
+  assert.ok(mobDislike.issue, '明确传 targetClient=mobile 时应返回适配后的手机视图');
+  assert.equal(
+    mobDislike.issue!.items.filter((i) => isCueOnly(i.recording)).length,
+    0,
+    'D07: 手机提交不喜欢后回包绝不可重新带回纯 CUE 不可播条目',
+  );
+
+  // Feedback WITHOUT targetClient MUST omit `issue` so caller re-fetches its own target view safely!
+  const noClientDislike = await svc.submitFeedback({
+    events: [{ eventType: 'dislike_recording', recordingId: rNe2.recordingId, issueId: mobInit.issueId, slotIndex: 2 }],
+    timeZone: 'Asia/Shanghai',
+  });
+  assert.equal(noClientDislike.accepted, 1);
+  assert.equal(noClientDislike.issue, undefined, 'D07: 未指定 targetClient 时不得把原始桌面榜单直接塞回反馈响应');
 
   store.close();
 });

@@ -669,3 +669,395 @@ test('Batch 3b (#18 & #14): UPnP same-host validation on import/send & gapless q
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Audit D01/D02/D03: live volume survives gapless B handoff, staging never mutates A auto-leveling, and Native+UPnP promote B cleanly', async () => {
+  const dir = makeTmpDir('mousa-d01-d03-');
+  const logger = createLogger('error');
+  const { createServer: createNetServer } = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  const { existsSync } = await import('node:fs');
+  const { createInterface } = await import('node:readline');
+  const { NativeCoreAudioAdapter } = await import('../src/audio-engine/native-output-adapter.js');
+
+  try {
+    // ── D01: Real native engine double-track LPCM loopback reproduction ──
+    const binPath = path.resolve(
+      process.cwd(),
+      '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
+    );
+    if (existsSync(binPath)) {
+      // 48 kHz stereo, amplitude 0.25, 4.0s & 1.2s (>1.15 MB of 24-bit LPCM for A so socket backpressure holds A mid-stream!)
+      const wavABuf = makeSyntheticStereoWav(48000, 4.0, 0.25, 997);
+      const wavBBuf = makeSyntheticStereoWav(48000, 1.2, 0.25, 997);
+      const wavHttpServer = createServer((req, res) => {
+        const body = req.url?.includes('trackB') ? wavBBuf : wavABuf;
+        res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': body.length });
+        res.end(body);
+      });
+      await new Promise<void>((r) => wavHttpServer.listen(0, '127.0.0.1', () => r()));
+      const wavHttpPort = (wavHttpServer.address() as { port: number }).port;
+
+      const streams = new Map<string, Buffer[]>();
+      let trackABytes = 0;
+      const trackAHolder: { socket: import('node:net').Socket | null } = { socket: null };
+      let triggered100k = false;
+      let resolveTrackA100k!: () => void;
+      let rejectTrackA100k!: (err: Error) => void;
+      const trackA100kReady = new Promise<void>((res, rej) => {
+        resolveTrackA100k = res;
+        rejectTrackA100k = rej;
+      });
+
+      const lpcmServer = createNetServer((socket) => {
+        let headerBuf = Buffer.alloc(0);
+        let streamId: string | null = null;
+        socket.on('data', (chunk) => {
+          if (streamId === null) {
+            headerBuf = Buffer.concat([headerBuf, chunk]);
+            const nl = headerBuf.indexOf(0x0a);
+            if (nl >= 0) {
+              const headerLine = headerBuf.subarray(0, nl).toString('utf8').trim();
+              const parts = headerLine.split(/\s+/u);
+              streamId = parts[1] ?? 'unknown';
+              if (streamId === 'sess-A') trackAHolder.socket = socket;
+              if (!streams.has(streamId)) streams.set(streamId, []);
+              const rest = headerBuf.subarray(nl + 1);
+              if (rest.length > 0) {
+                streams.get(streamId)!.push(rest);
+                if (streamId === 'sess-A') {
+                  trackABytes += rest.length;
+                  if (!triggered100k && trackABytes >= 100_000) {
+                    triggered100k = true;
+                    socket.pause();
+                    resolveTrackA100k();
+                  }
+                }
+              }
+            }
+          } else {
+            streams.get(streamId)!.push(chunk);
+            if (streamId === 'sess-A') {
+              trackABytes += chunk.length;
+              if (!triggered100k && trackABytes >= 100_000) {
+                triggered100k = true;
+                socket.pause();
+                resolveTrackA100k();
+              }
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => lpcmServer.listen(0, '127.0.0.1', () => resolve()));
+      const lpcmPort = (lpcmServer.address() as { port: number }).port;
+
+      const child = spawn(binPath, ['--daemon'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const rl = createInterface({ input: child.stdout });
+      const events: Array<Record<string, unknown>> = [];
+      let resolveReady!: () => void;
+      let resolveBDone!: () => void;
+      let rejectBDone!: (err: Error) => void;
+      const readyP = new Promise<void>((r) => { resolveReady = r; });
+      const bDoneP = new Promise<void>((res, rej) => {
+        resolveBDone = res;
+        rejectBDone = rej;
+      });
+      const d01Timer = setTimeout(() => {
+        const err = new Error(`D01 LPCM test timed out (trackABytes=${trackABytes}, events=${JSON.stringify(events.slice(-6))})`);
+        rejectTrackA100k(err);
+        rejectBDone(err);
+      }, 15_000);
+      rl.on('line', (line) => {
+        try {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          events.push(msg);
+          if (msg.event === 'ready') resolveReady();
+          if (msg.event === 'error') {
+            const err = new Error(`engine error: ${JSON.stringify(msg)}`);
+            rejectTrackA100k(err);
+            rejectBDone(err);
+          }
+          if (msg.event === 'ended' && msg.sessionId === 'sess-B') resolveBDone();
+        } catch { /* ignore */ }
+      });
+
+      try {
+        const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+        await readyP;
+
+        // 1. Play A at 0 dB
+        send({
+          op: 'play',
+          sessionId: 'sess-A',
+          mediaUrl: `http://127.0.0.1:${wavHttpPort}/trackA.wav`,
+          formatHint: 'wav',
+          outputMode: 'lpcm-stream',
+          lpcmPort,
+          lpcmStreamId: 'sess-A',
+          dsp: { pureDirect: false, softwareVolumeDb: 0, headroomMode: 'manual', manualHeadroomDb: 0, ditherMode: 'none' },
+        });
+        await trackA100kReady;
+
+        // 2. Queue B with OLD 0 dB snapshot, THEN attenuate live software volume to -40 dB while A is paused mid-stream!
+        send({
+          op: 'queue_next',
+          sessionId: 'sess-B',
+          mediaUrl: `http://127.0.0.1:${wavHttpPort}/trackB.wav`,
+          formatHint: 'wav',
+          outputMode: 'lpcm-stream',
+          lpcmPort,
+          lpcmStreamId: 'sess-B',
+          dsp: { pureDirect: false, softwareVolumeDb: 0, headroomMode: 'manual', manualHeadroomDb: 0, ditherMode: 'none' },
+        });
+        send({
+          op: 'update_dsp',
+          dsp: { pureDirect: false, softwareVolumeDb: -40, headroomMode: 'manual', manualHeadroomDb: 0, ditherMode: 'none' },
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        trackAHolder.socket?.resume();
+
+        await bDoneP;
+        send({ op: 'shutdown' });
+        await new Promise<void>((r) => child.once('exit', () => r()));
+      } finally {
+        clearTimeout(d01Timer);
+        if (!child.killed) child.kill();
+        await new Promise<void>((r) => lpcmServer.close(() => r()));
+        await new Promise<void>((r) => wavHttpServer.close(() => r()));
+      }
+
+      // Verify atomic track_promoted(sess-A -> sess-B) fired and ended(sess-A) did NOT!
+      assert.ok(
+        events.some((e) => e.event === 'track_promoted' && e.fromSessionId === 'sess-A' && e.toSessionId === 'sess-B'),
+        'D03: 原生引擎无缝切歌必须发出 track_promoted(A -> B)',
+      );
+      assert.ok(
+        !events.some((e) => e.event === 'ended' && e.sessionId === 'sess-A'),
+        'D03: 无缝接管后不得对 A 发出终态 ended',
+      );
+
+      // Strip the 44-byte RIFF/WAVE header emitted by LpcmStreamOutput before reading 24-bit S24LE stereo frames!
+      const peak24 = (wavBuf: Buffer, startFrame: number, frameCount: number): number => {
+        const pcm = wavBuf.subarray(44);
+        let max = 0;
+        const start = Math.max(0, startFrame) * 6;
+        const end = Math.min(pcm.length, start + frameCount * 6);
+        for (let off = start; off + 3 <= end; off += 3) {
+          let v = pcm[off]! | (pcm[off + 1]! << 8) | (pcm[off + 2]! << 16);
+          if (v & 0x800000) v |= ~0xffffff;
+          const norm = Math.abs(v) / 8388608;
+          if (norm > max) max = norm;
+        }
+        return max;
+      };
+      const rawA = Buffer.concat(streams.get('sess-A') ?? []);
+      const rawB = Buffer.concat(streams.get('sess-B') ?? []);
+      const framesA = Math.floor(Math.max(0, rawA.length - 44) / 6);
+      const framesB = Math.floor(Math.max(0, rawB.length - 44) / 6);
+      assert.ok(framesB > 20_000, 'track B must output audio');
+      const aStartPeak = peak24(rawA, 0, 1024);
+      const aTailPeak = peak24(rawA, framesA - 9600, 4800);
+      const bStartPeak = peak24(rawB, 0, 1024); // first ~21 ms of B!
+      const bTailPeak = peak24(rawB, framesB - 9600, 4800);
+      assert.ok(aStartPeak > 0.20 && aStartPeak < 0.30, `D01: A 起播应为 0.25（实测 ${aStartPeak.toFixed(5)}）`);
+      assert.ok(aTailPeak < 0.004, `D01: A 尾段应已降至 -40 dB（实测 ${aTailPeak.toFixed(5)}）`);
+      assert.ok(bStartPeak < 0.004, `D01: B 首帧必须保持 -40 dB，绝不可反弹到 0.25（实测 ${bStartPeak.toFixed(5)}）`);
+      assert.ok(bTailPeak < 0.004, `D01: B 后段必须保持 -40 dB（实测 ${bTailPeak.toFixed(5)}）`);
+    }
+
+    // ── D02: Pre-staging B must NEVER mutate A's auto-leveling context! ──
+    const roon = new RoonAudioInputAdapter(logger);
+    const coordinator = new AudioEngineCoordinator({
+      binaryPath: null,
+      dataDirectory: path.join(dir, 'coord-d02'),
+      roon,
+      logger,
+    });
+    const cfgD02 = coordinator.getSnapshot().config;
+    cfgD02.output.pureDirect = false;
+    cfgD02.volumeLeveling.enabled = true;
+    cfgD02.volumeLeveling.mode = 'auto';
+    cfgD02.volumeLeveling.targetLufs = -18;
+    coordinator.updateConfig(cfgD02);
+
+    // Album X (track A = -26 LUFS, loud track X2 = -7 LUFS -> album X ≈ -10 LUFS)
+    // Album Y (track B = -26 LUFS, loud track Y2 = -7 LUFS -> album Y ≈ -10 LUFS)
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: 'track:tA', albumKey: 'album:album x::artx', relativePath: 'X/a.flac',
+      fileSignature: 'sA', integratedLufs: -26, truePeakDbtp: -10, sampleRateHz: 48000, durationMs: 180000, analyzedAt: new Date().toISOString(),
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: 'track:tX2', albumKey: 'album:album x::artx', relativePath: 'X/x2.flac',
+      fileSignature: 'sX2', integratedLufs: -7, truePeakDbtp: -1, sampleRateHz: 48000, durationMs: 180000, analyzedAt: new Date().toISOString(),
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: 'track:tB', albumKey: 'album:album y::arty', relativePath: 'Y/b.flac',
+      fileSignature: 'sB', integratedLufs: -26, truePeakDbtp: -10, sampleRateHz: 48000, durationMs: 180000, analyzedAt: new Date().toISOString(),
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: 'track:tY2', albumKey: 'album:album y::arty', relativePath: 'Y/y2.flac',
+      fileSignature: 'sY2', integratedLufs: -7, truePeakDbtp: -1, sampleRateHz: 48000, durationMs: 180000, analyzedAt: new Date().toISOString(),
+    });
+
+    const reqA = {
+      mediaUrl: 'http://127.0.0.1:38502/local-stream/a',
+      iconUrl: '',
+      metadata: { id: 'tA', title: 'Track A', artists: ['ArtX'], album: 'Album X', durationMs: 180000 },
+      preferAlbumLeveling: false,
+    };
+    const reqBAlbum = {
+      mediaUrl: 'http://127.0.0.1:38502/local-stream/b',
+      iconUrl: '',
+      metadata: { id: 'tB', title: 'Track B', artists: ['ArtY'], album: 'Album Y', durationMs: 180000 },
+      preferAlbumLeveling: true, // Even if B itself belongs to a multi-track album slice, staging B MUST NOT mutate A!
+    };
+    const lvlAStart = coordinator.resolveTrackLevelingInfo(reqA, { isLiveUpdate: false, commitActiveContext: true }).levelingDb;
+    assert.equal(lvlAStart, 8, 'A 单曲在跨专辑队列中应按单曲模式获得 +8 dB');
+
+    // Stage B with commitActiveContext: false -> B gets album gain (~-8 dB), A live update MUST STAY +8 dB!
+    const lvlBStaged = coordinator.resolveTrackLevelingInfo(reqBAlbum, { isLiveUpdate: false, commitActiveContext: false }).levelingDb;
+    assert.ok(lvlBStaged < 0, `预排 B 自身按专辑模式计算应为负增益（实测 ${lvlBStaged}）`);
+
+    const lvlAAfterStage = coordinator.resolveTrackLevelingInfo(reqA, { isLiveUpdate: true }).levelingDb;
+    assert.equal(lvlAAfterStage, 8, 'D02: 预排 B 后调整 A 音量/EQ，A 的响度补偿必须仍为 +8 dB，绝不可跳变为 -8 dB');
+    await coordinator.shutdown();
+
+    // ── D03 (Native): Adapter promotes B on track_promoted & preserves pause() control ──
+    const storeD03 = new AudioDspStore(path.join(dir, 'dsp-d03'));
+    let listener: { onState?: (sid: string, st: 'preparing' | 'playing' | 'paused') => void; onTrackPromoted?: (f: string, t: string) => void; onEnded?: (sid: string) => void } = {};
+    let pauseCount = 0;
+    let queuedSid = '';
+    const fakeDevices = [
+      { uid: 'dac-1', zoneId: 'mousa-dac:dac-1', name: 'RME ADI-2', sampleRates: [48000], channels: 2, supportsHogMode: true, supportsIntegerMode: true, supportsDop: true, isDefault: true },
+    ];
+    const mockEngine = {
+      isAvailable: () => true,
+      addListener: (l: typeof listener) => { listener = l; return () => undefined; },
+      queueNext: (cmd: { sessionId: string }) => { queuedSid = cmd.sessionId; return true; },
+      cancelNext: () => true,
+      updateQueuedLeveling: () => true,
+      play: async () => true,
+      pause: () => { pauseCount += 1; },
+      stop: () => true,
+      stopAndWait: async () => true,
+      refreshDevices: async () => fakeDevices,
+      getDevices: () => fakeDevices,
+      setTelemetry: () => undefined,
+      updateDsp: () => true,
+      shutdown: async () => undefined,
+    } as unknown as AudioEngineProcess;
+    const nat = new NativeCoreAudioAdapter(mockEngine, storeD03);
+    await nat.start();
+    nat.selectZone('mousa-dac:dac-1');
+    const promotedEvents: string[] = [];
+    let endedCount = 0;
+    nat.setGaplessAdvanceHandler((ev) => promotedEvents.push(ev.request.metadata.title));
+    nat.setTerminalHandler(() => { endedCount += 1; });
+    (nat as unknown as { activeSessionId: string }).activeSessionId = 'ca-A';
+    (nat as unknown as { transportState: string }).transportState = 'playing';
+
+    await nat.queueNext(reqBAlbum);
+    assert.ok(queuedSid.startsWith('ca-next-'));
+    listener.onTrackPromoted?.('ca-A', queuedSid);
+    listener.onState?.(queuedSid, 'playing');
+    assert.equal(nat.getState().transportState, 'playing', 'D03: 原生无缝接管后状态应为 playing');
+    assert.deepEqual(promotedEvents, ['Track B'], 'D03: gaplessAdvanceHandler 应原子上报 Track B');
+    assert.equal(endedCount, 0, 'D03: 无缝接管不应触发终态 ended 导致主队列二次起播');
+    await nat.pause();
+    assert.equal(pauseCount, 1, 'D03: 切到 B 后暂停必须实际送达引擎（非 0 次）');
+    await nat.shutdown();
+
+    // ── D03 (UPnP): Mock renderer switching TrackURI to B promotes B & reports Track B title ──
+    const ifaces = networkInterfaces();
+    let lanIp: string | null = null;
+    for (const entries of Object.values(ifaces)) {
+      for (const e of entries ?? []) {
+        if (e.family === 'IPv4' && !e.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/u.test(e.address)) {
+          lanIp = e.address;
+          break;
+        }
+      }
+      if (lanIp) break;
+    }
+    if (lanIp) {
+      let currentTrackUri = 'http://127.0.0.1/old-a';
+      let currentRelTime = '00:01:58';
+      let stagedNextUri = '';
+      const upnpServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          const soapAction = String(req.headers.soapaction ?? '');
+          if (soapAction.includes('SetAVTransportURI')) {
+            const m = body.match(/<CurrentURI>([^<]*)<\/CurrentURI>/u);
+            if (m) currentTrackUri = m[1]!;
+            res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+            res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SetAVTransportURIResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>');
+          } else if (soapAction.includes('SetNextAVTransportURI')) {
+            const m = body.match(/<NextURI>([^<]*)<\/NextURI>/u);
+            if (m) stagedNextUri = m[1]!;
+            res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+            res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SetNextAVTransportURIResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>');
+          } else if (soapAction.includes('GetTransportInfo')) {
+            res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+            res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>PLAYING</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus></u:GetTransportInfoResponse></s:Body></s:Envelope>');
+          } else if (soapAction.includes('GetPositionInfo')) {
+            res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+            res.end(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>00:03:00</TrackDuration><RelTime>${currentRelTime}</RelTime><TrackURI>${currentTrackUri}</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>`);
+          } else {
+            res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+            res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><OK/></s:Body></s:Envelope>');
+          }
+        });
+      });
+      await new Promise<void>((r) => upnpServer.listen(0, lanIp!, () => r()));
+      const upnpPort = (upnpServer.address() as { port: number }).port;
+      try {
+        const upnpStore = new AudioDspStore(path.join(dir, 'upnp-d03'));
+        upnpStore.upsertManualUpnpDevice({
+          udn: 'uuid:n200-d03',
+          friendlyName: 'Mock N200 D03',
+          manufacturer: 'Aurender',
+          modelName: 'N200',
+          host: lanIp,
+          port: upnpPort,
+          locationUrl: `http://${lanIp}:${upnpPort}/desc.xml`,
+          avTransportControlUrl: `http://${lanIp}:${upnpPort}/avt`,
+          renderingControlUrl: `http://${lanIp}:${upnpPort}/rc`,
+          supportsGapless: true,
+          supportsDsd: false,
+        });
+        const upnpEngine = new AudioEngineProcess(null, logger);
+        const upnp = new UpnpOutputAdapter(upnpEngine, upnpStore, logger);
+        const upnpZoneId = upnp.listUpnpDevices()[0]!.zoneId;
+        await upnp.selectZone(upnpZoneId);
+        const observedTitles: string[] = [];
+        const upnpPromoted: string[] = [];
+        let upnpEnded = 0;
+        upnp.setTimeHandler((ev) => {
+          if (ev.nowPlaying?.title) observedTitles.push(ev.nowPlaying.title);
+        });
+        upnp.setGaplessAdvanceHandler((ev) => upnpPromoted.push(ev.request.metadata.title));
+        upnp.setTerminalHandler(() => { upnpEnded += 1; });
+
+        await upnp.play(reqA);
+        const qOk = await upnp.queueNext(reqBAlbum);
+        assert.equal(qOk, true);
+        assert.ok(stagedNextUri.length > 0);
+        // Simulate renderer seamlessly switching TrackURI to B and resetting RelTime to 00:00:01!
+        currentTrackUri = stagedNextUri;
+        currentRelTime = '00:00:01';
+        // Wait for one poll tick (~1s)
+        await new Promise((r) => setTimeout(r, 1_350));
+        assert.deepEqual(upnpPromoted, ['Track B'], 'D03 UPnP: 检测到 TrackURI 切到 B 时必须触发一次无缝接管');
+        assert.equal(observedTitles.at(-1), 'Track B', 'D03 UPnP: 轮询上报的当前曲目标题必须立即更新为 Track B');
+        assert.equal(upnpEnded, 0, 'D03 UPnP: 无缝切歌不应触发终态终止事件');
+        await upnp.shutdown();
+      } finally {
+        await new Promise<void>((r) => upnpServer.close(() => r()));
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

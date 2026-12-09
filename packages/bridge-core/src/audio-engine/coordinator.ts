@@ -159,7 +159,10 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     else if (kind === 'upnp') this.upnpAdapter.pushLiveDspUpdate(config);
   }
 
-  resolveTrackLevelingInfo(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): ResolvedLevelingInfo {
+  resolveTrackLevelingInfo(
+    request: RoonPlayRequest,
+    options?: { isLiveUpdate?: boolean; commitActiveContext?: boolean },
+  ): ResolvedLevelingInfo {
     const config = this.getEffectiveConfig();
     const { metadata, mediaUrl } = request;
     const isNetease = mediaUrl.includes('/stream/') && !mediaUrl.includes('/local-stream/');
@@ -173,15 +176,21 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     const scopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album, primaryArtist) : baseTrackKey;
     const unscopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album) : baseTrackKey;
 
-    if (!options?.isLiveUpdate) {
-      // Queue-context aware Auto mode: uses explicit queue neighbor hint when available,
-      // and NEVER mutates on live EQ slider drags (eliminating mid-song volume jumps!).
-      if (request.preferAlbumLeveling !== undefined) {
-        this.activeTrackPreferAlbum = request.preferAlbumLeveling;
-      } else {
-        this.activeTrackPreferAlbum = this.lastTrackAlbumKey !== null && this.lastTrackAlbumKey === scopedAlbumKey;
+    // Audit D02: Pre-staging next track (`commitActiveContext: false`) MUST compute its own
+    // preferAlbumMode locally WITHOUT mutating activeTrackPreferAlbum or lastTrackAlbumKey!
+    const shouldCommit = options?.commitActiveContext ?? !options?.isLiveUpdate;
+    let preferAlbumMode: boolean;
+    if (options?.isLiveUpdate) {
+      preferAlbumMode = this.activeTrackPreferAlbum;
+    } else {
+      preferAlbumMode =
+        request.preferAlbumLeveling !== undefined
+          ? request.preferAlbumLeveling
+          : this.lastTrackAlbumKey !== null && this.lastTrackAlbumKey === scopedAlbumKey;
+      if (shouldCommit) {
+        this.activeTrackPreferAlbum = preferAlbumMode;
+        this.lastTrackAlbumKey = scopedAlbumKey;
       }
-      this.lastTrackAlbumKey = scopedAlbumKey;
     }
 
     // R01 fix: for whole-disc CUE segments, look up segment-specific loudness keys FIRST
@@ -203,7 +212,7 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
       track: trackRecord,
       album: albumSummary,
       isNetease,
-      preferAlbumMode: this.activeTrackPreferAlbum,
+      preferAlbumMode,
     });
     const sourceTruePeakDb = trackRecord
       ? trackRecord.truePeakDbtp
@@ -216,7 +225,10 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     };
   }
 
-  resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number {
+  resolveTrackLevelingDb(
+    request: RoonPlayRequest,
+    options?: { isLiveUpdate?: boolean; commitActiveContext?: boolean },
+  ): number {
     return this.resolveTrackLevelingInfo(request, options).levelingDb;
   }
 

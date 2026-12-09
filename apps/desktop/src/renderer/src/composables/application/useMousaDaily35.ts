@@ -431,6 +431,8 @@ export function useMousaDaily35(
     if (!api) return
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
     const issueId = daily35Issue.value?.issueId
+    // Audit D07: Pass active targetClient ('desktop' | 'roon') so feedback replies never inject unplayable CUE slots!
+    const targetClient = await resolveDesktopTargetClient()
     const result = await api.submitFeedback({
       events: [
         {
@@ -443,6 +445,7 @@ export function useMousaDaily35(
         },
       ],
       timeZone,
+      targetClient,
     })
     if (result.issue) {
       daily35Issue.value = result.issue

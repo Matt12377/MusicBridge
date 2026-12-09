@@ -822,7 +822,8 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
         config.sourceTruePeakDb + config.volumeLevelingGainDb + maxBoostDb + convBoost - swVolAtten;
     const double excessDb = projectedPeakDb - (-kSafetyMarginDb);
     if (excessDb <= 0.05) return 0.0;
-    return -std::min(96.0, excessDb);
+    // Audit D04: Never silently clip valid multi-band PEQ stacks (up to 16 bands * +18 dB = +288 dB).
+    return -std::min(320.0, excessDb);
   }
 
   // Without explicit sourceTruePeakDb, positive volumeLevelingGainDb has ALREADY been True-Peak-clamped
@@ -831,7 +832,7 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
   const double levelingAtten = std::max(0.0, -config.volumeLevelingGainDb);
   const double totalPositive = maxBoostDb + convBoost - swVolAtten - levelingAtten;
   if (totalPositive <= 0.05) return 0.0;
-  return -std::min(96.0, totalPositive + kSafetyMarginDb);
+  return -std::min(320.0, totalPositive + kSafetyMarginDb);
 }
 
 DspPipeline64::PreparedIr DspPipeline64::buildIrOffLock(const std::string& irPath, uint32_t sampleRateHz) {

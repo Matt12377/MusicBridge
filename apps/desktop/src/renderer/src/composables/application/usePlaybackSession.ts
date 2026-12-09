@@ -27,6 +27,22 @@ import { localPlaybackSubmissionUnconfirmed, localPlaybackSeekAllowed } from '..
 const LIBRARY_PAGE_SIZE = 20
 const MAX_ROON_QUEUE_DESCRIPTORS = 256
 
+export type PlaybackDispatchReceipt =
+  | { status: 'accepted' }
+  | { status: 'rejected'; reason: 'not_ready' | 'busy' | 'error' }
+  | { status: 'unconfirmed'; reason: 'submission_unknown' }
+
+function isSubmissionUnknownPlaybackError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : ''
+  return message.includes('结果仍未确认')
+    || message.includes('SUBMISSION_UNKNOWN')
+    || code === 'SUBMISSION_UNKNOWN'
+    || code === 'ROON_TIMEOUT'
+}
+
 export interface RoonPlaybackContext {
   page: RoonLibraryPage
   reference: string
@@ -674,9 +690,9 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     }
   }
 
-  async function playTrack(track: TrackSummary): Promise<void> {
-    if (!playbackCommandsReady()) return
-    if (playbackStartPending.value) return
+  async function playTrack(track: TrackSummary): Promise<PlaybackDispatchReceipt> {
+    if (!playbackCommandsReady()) return { status: 'rejected', reason: 'not_ready' }
+    if (playbackStartPending.value) return { status: 'rejected', reason: 'busy' }
     invalidateCollectionOperation()
     retryStopSource = undefined
     const trace = api.performanceDiagnostics?.begin('playback')
@@ -709,15 +725,19 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
         applyPlaybackState(snapshot)
         onToast(snapshot.source === 'roon' ? '已使用 Roon 本地版本播放' : '本地版本不可用，已使用网易云播放')
         onEnterNowPlaying()
-        return
+        return { status: 'accepted' }
       }
       api.performanceDiagnostics?.use(trace)
       applyNeteasePlayback(await api.play(track.id, getSelectedQuality(), rendererClickAtMs))
       if (!getMatchResult(track.id)) onMatchTracks([cloneTrackSummary(track)])
       onEnterNowPlaying()
+      return { status: 'accepted' }
     } catch (error) {
       traceOutcome = 'error'
       onError(error)
+      return isSubmissionUnknownPlaybackError(error)
+        ? { status: 'unconfirmed', reason: 'submission_unknown' }
+        : { status: 'rejected', reason: 'error' }
     } finally {
       api.performanceDiagnostics?.end(trace, traceOutcome)
       playbackStartPending.value = false
@@ -822,16 +842,20 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     track: TrackSummary,
     preferredSource?: PlaybackSourcePreference,
     options?: { silent?: boolean },
-  ): Promise<void> {
-    if (!playbackCommandsReady()) return
+  ): Promise<PlaybackDispatchReceipt> {
+    if (!playbackCommandsReady()) return { status: 'rejected', reason: 'not_ready' }
     clearActionError()
     try {
       applyNeteasePlayback(await api.appendQueue(queueItemsForTracks([track], preferredSource)))
       if (!options?.silent) {
         onToast('已加入播放队列')
       }
+      return { status: 'accepted' }
     } catch (error) {
       onError(error)
+      return isSubmissionUnknownPlaybackError(error)
+        ? { status: 'unconfirmed', reason: 'submission_unknown' }
+        : { status: 'rejected', reason: 'error' }
     }
   }
 

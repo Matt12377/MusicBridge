@@ -10,6 +10,7 @@ import type {
 } from '@music-bridge/contracts';
 import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
 import type {
+  RoonGaplessAdvanceEvent,
   RoonNativePlaybackState,
   RoonOperationOptions,
   RoonPlayRequest,
@@ -33,8 +34,21 @@ export interface ResolvedLevelingInfo {
 }
 
 export interface LevelingGainResolver {
-  resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number;
-  resolveTrackLevelingInfo?(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): ResolvedLevelingInfo;
+  resolveTrackLevelingDb(
+    request: RoonPlayRequest,
+    options?: { isLiveUpdate?: boolean; commitActiveContext?: boolean },
+  ): number;
+  resolveTrackLevelingInfo?(
+    request: RoonPlayRequest,
+    options?: { isLiveUpdate?: boolean; commitActiveContext?: boolean },
+  ): ResolvedLevelingInfo;
+}
+
+interface StagedNextCoreAudioTrack {
+  sessionId: string;
+  request: RoonPlayRequest;
+  levelingDb: number;
+  sourceTruePeakDb?: number | undefined;
 }
 
 export class NativeCoreAudioAdapter implements RoonPort {
@@ -47,9 +61,13 @@ export class NativeCoreAudioAdapter implements RoonPort {
   private activeRequest: RoonPlayRequest | undefined;
   private activeLevelingDb = 0;
   private activeSourceTruePeakDb: number | undefined;
+  private stagedNext: StagedNextCoreAudioTrack | undefined;
+  /** Defensive fallback if a mock/older engine emits ended(A) right before state(B, playing). */
+  private pendingPromotedCandidate: StagedNextCoreAudioTrack | undefined;
   private recordingLockHeld = false;
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
+  private gaplessAdvanceHandler: ((event: RoonGaplessAdvanceEvent) => void) | undefined;
   private telemetryChangeHandler: ((telemetry: AudioEngineTelemetry) => void) | undefined;
   private configChangeHandler: (() => void) | undefined;
   private detachListener: (() => void) | undefined;
@@ -64,6 +82,7 @@ export class NativeCoreAudioAdapter implements RoonPort {
     this.detachListener = this.engine.addListener({
       onState: (sessionId, state) => this.handleEngineState(sessionId, state),
       onTelemetry: (raw) => this.handleEngineTelemetry(raw),
+      onTrackPromoted: (fromSessionId, toSessionId) => this.handleEngineTrackPromoted(fromSessionId, toSessionId),
       onEnded: (sessionId) => this.handleEngineEnded(sessionId),
       onError: (sessionId, message) => this.handleEngineError(sessionId, message),
     });
@@ -130,6 +149,17 @@ export class NativeCoreAudioAdapter implements RoonPort {
     this.activeLevelingDb = levelingDb;
     this.activeSourceTruePeakDb = sourceTruePeakDb;
     this.engine.updateDsp(config, levelingDb, irPath, sourceTruePeakDb);
+
+    // Audit D01/D02: Keep pre-staged next track's leveling synced with updated config (targetLufs/mode)
+    // WITHOUT mutating active track A's leveling context!
+    if (this.stagedNext) {
+      const stagedLvl = this.levelingResolver?.resolveTrackLevelingInfo
+        ? this.levelingResolver.resolveTrackLevelingInfo(this.stagedNext.request, { isLiveUpdate: false, commitActiveContext: false })
+        : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(this.stagedNext.request, { isLiveUpdate: false, commitActiveContext: false }) ?? this.stagedNext.levelingDb };
+      this.stagedNext.levelingDb = stagedLvl.levelingDb;
+      this.stagedNext.sourceTruePeakDb = stagedLvl.sourceTruePeakDb;
+      this.engine.updateQueuedLeveling?.(this.stagedNext.sessionId, stagedLvl.levelingDb, stagedLvl.sourceTruePeakDb);
+    }
   }
 
   setRecordingLockHeld(locked: boolean): void {
@@ -166,6 +196,10 @@ export class NativeCoreAudioAdapter implements RoonPort {
     this.timeHandler = handler;
   }
 
+  setGaplessAdvanceHandler(handler: (event: RoonGaplessAdvanceEvent) => void): void {
+    this.gaplessAdvanceHandler = handler;
+  }
+
   async start(): Promise<void> {
     await this.engine.refreshDevices();
   }
@@ -173,6 +207,8 @@ export class NativeCoreAudioAdapter implements RoonPort {
   async stop(_options?: RoonOperationOptions): Promise<void> {
     const prev = this.activeRequest;
     const prevGen = this.activeGeneration;
+    this.stagedNext = undefined;
+    this.pendingPromotedCandidate = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
     this.activeSourceTruePeakDb = undefined;
@@ -217,6 +253,8 @@ export class NativeCoreAudioAdapter implements RoonPort {
 
     const sessionId = randomUUID();
     const generation = ++this.activeGeneration;
+    this.stagedNext = undefined;
+    this.pendingPromotedCandidate = undefined;
     this.activeSessionId = sessionId;
     this.activeRequest = request;
     this.transportState = 'loading';
@@ -226,8 +264,8 @@ export class NativeCoreAudioAdapter implements RoonPort {
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
     const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
-      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
-      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false, commitActiveContext: true })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false, commitActiveContext: true }) ?? 0 };
     const levelingDb = resolvedLeveling.levelingDb;
     const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
     this.activeLevelingDb = levelingDb;
@@ -345,21 +383,30 @@ export class NativeCoreAudioAdapter implements RoonPort {
     });
   }
 
-  /** Audit #14: Pre-stage the next queue item into native CoreAudio's gapless pipeline. */
+  /** Audit #14 / D01 / D02 / D03: Pre-stage the next queue item into native CoreAudio's gapless pipeline. */
   async queueNext(request: RoonPlayRequest): Promise<boolean> {
     if (this.recordingLockHeld || !this.activeSessionId) return false;
     const dev = this.getSelectedDevice();
     if (!dev) return false;
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
+    // Audit D02: Compute next track leveling WITHOUT mutating active track's leveling context!
     const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
-      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
-      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false, commitActiveContext: false })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false, commitActiveContext: false }) ?? 0 };
     const levelingDb = resolvedLeveling.levelingDb;
     const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
     const nextSessionId = `ca-next-${randomUUID().slice(0, 12)}`;
-    return this.engine.queueNext({
+    const candidate: StagedNextCoreAudioTrack = {
+      sessionId: nextSessionId,
+      request,
+      levelingDb,
+      sourceTruePeakDb,
+    };
+    this.stagedNext = candidate;
+    this.pendingPromotedCandidate = undefined;
+    const ok = this.engine.queueNext({
       sessionId: nextSessionId,
       mediaUrl: request.mediaUrl,
       ...(request.formatHint ? { formatHint: request.formatHint } : {}),
@@ -374,9 +421,15 @@ export class NativeCoreAudioAdapter implements RoonPort {
       ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
       resolvedIrPath: irPath,
     });
+    if (!ok && this.stagedNext === candidate) {
+      this.stagedNext = undefined;
+    }
+    return ok;
   }
 
   async cancelQueuedNext(): Promise<void> {
+    this.stagedNext = undefined;
+    this.pendingPromotedCandidate = undefined;
     this.engine.cancelNext();
   }
 
@@ -514,10 +567,89 @@ export class NativeCoreAudioAdapter implements RoonPort {
     };
   }
 
-  private handleEngineState(sessionId: string, state: 'preparing' | 'playing' | 'paused'): void {
-    if (sessionId !== this.activeSessionId) return;
-    this.transportState = state === 'preparing' ? 'loading' : state;
+  /** Audit D03: Atomically promote a pre-staged gapless next track to active playback without losing control! */
+  private promoteStagedTrack(staged: StagedNextCoreAudioTrack, fromSessionId: string, nextState: RoonNativePlaybackState): void {
+    const prevReq = this.activeRequest;
+    const prevGen = this.activeGeneration;
+    this.stagedNext = undefined;
+    this.pendingPromotedCandidate = undefined;
+    const generation = ++this.activeGeneration;
+    this.activeSessionId = staged.sessionId;
+    this.activeRequest = staged.request;
+    this.transportState = nextState;
+    this.positionMs = 0;
     this.revision++;
+
+    // Audit D02: Commit B's leveling context ONLY now at actual handoff!
+    const committed = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(staged.request, { isLiveUpdate: false, commitActiveContext: true })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(staged.request, { isLiveUpdate: false, commitActiveContext: true }) ?? staged.levelingDb };
+    this.activeLevelingDb = committed.levelingDb;
+    this.activeSourceTruePeakDb = committed.sourceTruePeakDb ?? staged.sourceTruePeakDb;
+
+    if (prevReq && fromSessionId) {
+      prevReq.onLocalSession?.({
+        event: 'ENDED',
+        generation: prevGen,
+        sessionId: fromSessionId,
+        isConfirmed: () => true,
+        isOwned: () => false,
+      });
+    }
+    staged.request.onLocalSession?.({
+      event: 'SESSION',
+      generation,
+      sessionId: staged.sessionId,
+      isConfirmed: () => this.activeSessionId === staged.sessionId,
+      isOwned: () => this.activeSessionId === staged.sessionId,
+    });
+    if (nextState === 'playing') {
+      staged.request.onLocalSession?.({
+        event: 'PLAYING',
+        generation,
+        sessionId: staged.sessionId,
+        isConfirmed: () => this.activeSessionId === staged.sessionId,
+        isOwned: () => this.activeSessionId === staged.sessionId,
+      });
+    }
+    this.gaplessAdvanceHandler?.({
+      fromSessionId,
+      toSessionId: staged.sessionId,
+      request: staged.request,
+      generation,
+    });
+  }
+
+  private handleEngineTrackPromoted(fromSessionId: string, toSessionId: string): void {
+    if (fromSessionId !== this.activeSessionId) return;
+    const staged = this.stagedNext;
+    if (!staged || staged.sessionId !== toSessionId) return;
+    this.promoteStagedTrack(staged, fromSessionId, 'loading');
+  }
+
+  private handleEngineState(sessionId: string, state: 'preparing' | 'playing' | 'paused'): void {
+    const mapped: RoonNativePlaybackState = state === 'preparing' ? 'loading' : state;
+    if (this.stagedNext && this.stagedNext.sessionId === sessionId) {
+      this.promoteStagedTrack(this.stagedNext, this.activeSessionId ?? '', mapped);
+      return;
+    }
+    if (this.pendingPromotedCandidate && this.pendingPromotedCandidate.sessionId === sessionId) {
+      this.promoteStagedTrack(this.pendingPromotedCandidate, '', mapped);
+      return;
+    }
+    if (sessionId !== this.activeSessionId) return;
+    const prevState = this.transportState;
+    this.transportState = mapped;
+    this.revision++;
+    if (mapped === 'playing' && prevState !== 'playing') {
+      this.activeRequest?.onLocalSession?.({
+        event: 'PLAYING',
+        generation: this.activeGeneration,
+        sessionId,
+        isConfirmed: () => this.activeSessionId === sessionId,
+        isOwned: () => this.activeSessionId === sessionId,
+      });
+    }
   }
 
   private handleEngineTelemetry(raw: NativeEngineRawTelemetry): void {
@@ -561,6 +693,9 @@ export class NativeCoreAudioAdapter implements RoonPort {
     if (sessionId !== this.activeSessionId) return;
     const req = this.activeRequest;
     const gen = this.activeGeneration;
+    // Preserve candidate briefly in case a legacy/mock engine emits ended(A) right before state(B, playing).
+    this.pendingPromotedCandidate = this.stagedNext;
+    this.stagedNext = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
     this.transportState = 'stopped';
@@ -580,6 +715,8 @@ export class NativeCoreAudioAdapter implements RoonPort {
     const req = this.activeRequest;
     const gen = this.activeGeneration;
     const prevSid = this.activeSessionId;
+    this.stagedNext = undefined;
+    this.pendingPromotedCandidate = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
     this.transportState = 'stopped';

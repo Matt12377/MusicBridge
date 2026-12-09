@@ -117,12 +117,21 @@ export interface RoonTimeEvent {
   nowPlaying?: RoonNowPlayingIdentity;
 }
 
+export interface RoonGaplessAdvanceEvent {
+  fromSessionId: string;
+  toSessionId: string;
+  request: RoonPlayRequest;
+  generation: number;
+}
+
 export interface RoonPort {
   captureLocalTarget?(): {target: LocalPlayTarget; isCurrent(): boolean} | null;
   /** 非 Roon 本机直出 / UPnP 后端应始终走 127.0.0.1 回环取流，避免受 Roon LAN 监听白名单阻断。 */
   prefersLoopbackMedia?(): boolean;
   setTerminalHandler(handler: (reason: RoonTerminalReason) => void): void;
   setTimeHandler?(handler: (event: RoonTimeEvent) => void): void;
+  /** Audit D03: Fired when native CoreAudio or UPnP renderer seamlessly promotes a pre-staged next track. */
+  setGaplessAdvanceHandler?(handler: (event: RoonGaplessAdvanceEvent) => void): void;
   start(): Promise<void>;
   stop(options?: RoonOperationOptions): Promise<void>;
   shutdown(): Promise<void>;

@@ -8,6 +8,7 @@ import type {
 import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
 import type { RoonAudioInputAdapter } from '../roon/adapter.js';
 import type {
+  RoonGaplessAdvanceEvent,
   RoonNativePlaybackState,
   RoonOperationOptions,
   RoonPlayRequest,
@@ -33,6 +34,7 @@ export class CompositeOutputPort implements RoonPort {
   private activeKind: ActiveOutputKind = 'roon';
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
+  private gaplessAdvanceHandler: ((event: RoonGaplessAdvanceEvent) => void) | undefined;
   private onBackendSelected: ((kind: ActiveOutputKind, zoneId: string) => void) | undefined;
   private onTelemetryChange: ((telemetry: AudioEngineTelemetry) => void) | undefined;
 
@@ -53,11 +55,17 @@ export class CompositeOutputPort implements RoonPort {
     this.nativeAdapter.setTimeHandler((event) => {
       if (this.activeKind === 'coreaudio') this.timeHandler?.(event);
     });
+    this.nativeAdapter.setGaplessAdvanceHandler((event) => {
+      if (this.activeKind === 'coreaudio') this.gaplessAdvanceHandler?.(event);
+    });
     this.upnpAdapter.setTerminalHandler((reason) => {
       if (this.activeKind === 'upnp') this.terminalHandler?.(reason);
     });
     this.upnpAdapter.setTimeHandler((event) => {
       if (this.activeKind === 'upnp') this.timeHandler?.(event);
+    });
+    this.upnpAdapter.setGaplessAdvanceHandler((event) => {
+      if (this.activeKind === 'upnp') this.gaplessAdvanceHandler?.(event);
     });
   }
 
@@ -185,6 +193,10 @@ export class CompositeOutputPort implements RoonPort {
 
   setTimeHandler(handler: (event: RoonTimeEvent) => void): void {
     this.timeHandler = handler;
+  }
+
+  setGaplessAdvanceHandler(handler: (event: RoonGaplessAdvanceEvent) => void): void {
+    this.gaplessAdvanceHandler = handler;
   }
 
   async start(): Promise<void> {

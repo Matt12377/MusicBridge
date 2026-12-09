@@ -3,6 +3,7 @@ import test from 'node:test';
 import { getEventListeners } from 'node:events';
 import { runConfirmedTrackAction } from '../src/roon/confirmed-track-action.js';
 import {
+  MOUSA_ROON_EXTENSION_VERSION,
   RoonAudioInputAdapter,
   summarizeRoonTimePayload,
   summarizeRoonResponseBody,
@@ -624,7 +625,7 @@ test('Roon extension metadata identifies the beta candidate without the POC suff
     {
       extensionId: 'com.musicbridgeforroon.netease.poc',
       displayName: 'Music Bridge for Roon',
-      displayVersion: '5.1.0',
+      displayVersion: MOUSA_ROON_EXTENSION_VERSION,
     },
   );
   await adapter.stop();

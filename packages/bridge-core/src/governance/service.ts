@@ -716,15 +716,110 @@ export class LibraryGovernanceService {
     return out;
   }
 
+  private assertPathWithinAuthorizedRoot(destPath: string, actionLabel: string): void {
+    const resolvedDest = path.resolve(destPath);
+    const canonicalDest = (() => {
+      try {
+        if (fs.existsSync(resolvedDest)) return fs.realpathSync(resolvedDest);
+        const parent = path.dirname(resolvedDest);
+        if (fs.existsSync(parent)) return path.join(fs.realpathSync(parent), path.basename(resolvedDest));
+      } catch {
+        // fall back to resolvedDest
+      }
+      return resolvedDest;
+    })();
+    const authorizedRoots: string[] = [];
+    if (this.collectionDbPath && fs.existsSync(this.collectionDbPath)) {
+      this.withReadOnlyDb(this.collectionDbPath, undefined, (db) => {
+        try {
+          const rows = db.prepare(`SELECT data FROM source_roots`).all() as Array<{ data: string }>;
+          for (const row of rows) {
+            const sr = safeJson<{ path?: string; authorized?: boolean }>(row.data, {});
+            if (sr.authorized === false) continue;
+            if (typeof sr.path === 'string' && sr.path.trim()) {
+              authorizedRoots.push(path.resolve(sr.path.trim()));
+            }
+          }
+        } catch {
+          // 最小测试库无 source_roots 表时留空，下面回退检查快照根
+        }
+      });
+    }
+    if (authorizedRoots.length === 0) {
+      for (const root of this.getSnapshot(false).rootsById.values()) {
+        if (root.path) authorizedRoots.push(path.resolve(root.path));
+      }
+    }
+    const isWithin = (target: string, root: string): boolean => {
+      const rel = path.relative(root, target);
+      return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    };
+    const matched = authorizedRoots.some((root) => {
+      if (isWithin(resolvedDest, root)) return true;
+      try {
+        if (fs.existsSync(root)) {
+          return isWithin(canonicalDest, fs.realpathSync(root));
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    });
+    if (!matched) {
+      throw new Error(`目标路径不在已授权本地曲库根目录内（${actionLabel}）：${destPath}`);
+    }
+  }
+
   /**
-   * Audit #06: Restore a previous controlled governance source write from its verified backup.
+   * Audit #06 / D06: Conflict-safe restore of a previous controlled governance source write.
+   * Refuses to overwrite external edits, requires active write policy + authorized root,
+   * refuses duplicate restore, verifies backup + current target SHA-256, and never records
+   * success unless the restore actually executed and read-back verified.
    */
-  async restoreControlledSourceWriteBackup(journalId: string): Promise<{ restored: boolean; destPath: string }> {
+  async restoreControlledSourceWriteBackup(journalId: string): Promise<{
+    restored: boolean;
+    conflict?: boolean;
+    reason?: 'ALREADY_RESTORED' | 'EXTERNAL_MODIFICATION' | 'TARGET_MISSING';
+    destPath: string;
+  }> {
+    this.assertSourceWriteAllowed('恢复受控源写入备份');
     const entries = this.listControlledSourceWriteJournal();
     const committed = [...entries].reverse().find((e) => e.id === journalId && e.phase === 'committed');
     if (!committed) {
       throw new Error(`未找到可恢复的受控写入日志记录：${journalId}`);
     }
+    this.assertPathWithinAuthorizedRoot(committed.destPath, '恢复受控源写入备份');
+
+    // Audit D06: Reject duplicate restore of an already-restored journal entry!
+    if (entries.some((e) => e.id === journalId && e.phase === 'restored')) {
+      return {
+        restored: false,
+        conflict: true,
+        reason: 'ALREADY_RESTORED',
+        destPath: committed.destPath,
+      };
+    }
+
+    // Audit D06: Verify target still matches our post-write SHA-256 BEFORE touching disk!
+    // If externally modified or deleted since Mousa's write, return conflict and preserve BOTH sides untouched.
+    if (!fs.existsSync(committed.destPath)) {
+      return {
+        restored: false,
+        conflict: true,
+        reason: 'TARGET_MISSING',
+        destPath: committed.destPath,
+      };
+    }
+    const currentBuf = await fsp.readFile(committed.destPath);
+    if (sha256Hex(currentBuf) !== committed.afterSha256) {
+      return {
+        restored: false,
+        conflict: true,
+        reason: 'EXTERNAL_MODIFICATION',
+        destPath: committed.destPath,
+      };
+    }
+
     if (committed.backupPath && committed.beforeSha256) {
       if (!fs.existsSync(committed.backupPath)) {
         throw new Error(`原件备份文件已缺失：${committed.backupPath}`);
@@ -733,19 +828,25 @@ export class LibraryGovernanceService {
       if (sha256Hex(backupBuf) !== committed.beforeSha256) {
         throw new Error('原件备份文件校验和异常，已拒绝恢复');
       }
-      const tmpRestore = `${committed.destPath}.mousa-restore-${Date.now()}`;
-      await fsp.writeFile(tmpRestore, backupBuf);
+      const tmpRestore = `${committed.destPath}.mousa-restore-${Date.now()}-${process.pid}`;
+      const fh = await fsp.open(tmpRestore, 'w');
+      try {
+        await fh.writeFile(backupBuf);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
       await fsp.rename(tmpRestore, committed.destPath);
       const verified = await fsp.readFile(committed.destPath);
       if (sha256Hex(verified) !== committed.beforeSha256) {
         throw new Error('恢复回读校验失败');
       }
-    } else if (committed.beforeSha256 === null && fs.existsSync(committed.destPath)) {
-      const cur = await fsp.readFile(committed.destPath);
-      if (sha256Hex(cur) === committed.afterSha256) {
-        await fsp.unlink(committed.destPath);
-      }
+    } else if (committed.beforeSha256 === null) {
+      await fsp.unlink(committed.destPath);
+    } else {
+      throw new Error('受控写入日志缺少原件备份校验信息，已拒绝恢复');
     }
+
     await this.appendControlledWriteJournal({
       id: journalId,
       timestamp: new Date().toISOString(),
@@ -758,7 +859,7 @@ export class LibraryGovernanceService {
     });
     this.invalidate();
     this.onGovernanceMutated?.();
-    return { restored: true, destPath: committed.destPath };
+    return { restored: true, conflict: false, destPath: committed.destPath };
   }
 
   /**

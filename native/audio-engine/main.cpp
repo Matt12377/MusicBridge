@@ -114,6 +114,11 @@ DspConfig parseDspConfig(const json::Value& obj) {
     cfg.ditherMode = (s == "none") ? DitherMode::None : (s == "rpdf" ? DitherMode::Rpdf : DitherMode::Tpdf);
   }
   if (const auto* v = obj.get("volumeLevelingGainDb")) cfg.volumeLevelingGainDb = v->asDouble(0.0);
+  if (const auto* v = obj.get("volumeLevelingEnabled")) {
+    cfg.volumeLevelingEnabled = v->asBool(false);
+  } else {
+    cfg.volumeLevelingEnabled = std::abs(cfg.volumeLevelingGainDb) > 1e-6;
+  }
   if (const auto* v = obj.get("sourceTruePeakDb")) {
     if (v->isNumber()) {
       cfg.sourceTruePeakDb = v->asDouble(0.0);
@@ -163,6 +168,11 @@ class AudioEngineDaemon {
     uint64_t endPositionMs = 0;
     bool hasDsp = false;
     DspConfig dsp;
+    // Audit D01: Separate track-specific loudness/peak facts from live device DSP state!
+    bool isQueuedNext = false;
+    double trackLevelingGainDb = 0.0;
+    bool hasTrackSourceTruePeak = false;
+    double trackSourceTruePeakDb = 0.0;
   };
 
   PlayJob parseJob(const json::Value& cmd) const {
@@ -186,6 +196,16 @@ class AudioEngineDaemon {
     if (const auto* dsp = cmd.get("dsp"); dsp && dsp->isObject()) {
       job.hasDsp = true;
       job.dsp = parseDspConfig(*dsp);
+      job.trackLevelingGainDb = job.dsp.volumeLevelingGainDb;
+      job.hasTrackSourceTruePeak = job.dsp.hasSourceTruePeak;
+      job.trackSourceTruePeakDb = job.dsp.sourceTruePeakDb;
+    }
+    if (const auto* v = cmd.get("effectiveLevelingDb"); v && v->isNumber()) {
+      job.trackLevelingGainDb = v->asDouble(0.0);
+    }
+    if (const auto* v = cmd.get("sourceTruePeakDb"); v && v->isNumber()) {
+      job.hasTrackSourceTruePeak = true;
+      job.trackSourceTruePeakDb = v->asDouble(0.0);
     }
     return job;
   }
@@ -213,8 +233,26 @@ class AudioEngineDaemon {
   // Enqueues the next track for true 0 ms CoreAudio Gapless handover (reusing Hog Mode & hardware clock!)
   void handleQueueNext(const json::Value& cmd) {
     PlayJob nextJob = parseJob(cmd);
+    nextJob.isQueuedNext = true;
     std::lock_guard<std::mutex> lock(outMutex_);
     nextGaplessJob_ = std::move(nextJob);
+  }
+
+  void handleUpdateQueuedLeveling(const json::Value& cmd) {
+    const std::string sid = cmd.get("sessionId") ? cmd.get("sessionId")->asString() : "";
+    std::lock_guard<std::mutex> lock(outMutex_);
+    if (!nextGaplessJob_.has_value()) return;
+    if (!sid.empty() && nextGaplessJob_->sessionId != sid) return;
+    if (const auto* v = cmd.get("effectiveLevelingDb"); v && v->isNumber()) {
+      nextGaplessJob_->trackLevelingGainDb = v->asDouble(0.0);
+    }
+    if (const auto* v = cmd.get("sourceTruePeakDb"); v && v->isNumber()) {
+      nextGaplessJob_->hasTrackSourceTruePeak = true;
+      nextGaplessJob_->trackSourceTruePeakDb = v->asDouble(0.0);
+    } else if (const auto* v = cmd.get("clearSourceTruePeak"); v && v->asBool(false)) {
+      nextGaplessJob_->hasTrackSourceTruePeak = false;
+      nextGaplessJob_->trackSourceTruePeakDb = 0.0;
+    }
   }
 
   void handleCancelNext() {
@@ -353,9 +391,15 @@ class AudioEngineDaemon {
       const PlayJob job = std::move(*currentJob);
       currentJob.reset();
 
-      if (job.hasDsp) {
+      // Audit D01: NEVER reload stale queued DSP/volume/mute settings on gapless promotion!
+      // Live device state (softwareVolumeDb, pureDirect, PEQ, loudness, convolution, headroom)
+      // stays authoritative in dspConfig_; only track-specific leveling & source true peak swap in.
+      if (job.isQueuedNext) {
         std::lock_guard<std::mutex> lock(dspMutex_);
-        dspConfig_ = job.dsp;
+        dspConfig_.volumeLevelingGainDb =
+            (dspConfig_.volumeLevelingEnabled && !dspConfig_.pureDirect) ? job.trackLevelingGainDb : 0.0;
+        dspConfig_.hasSourceTruePeak = job.hasTrackSourceTruePeak;
+        dspConfig_.sourceTruePeakDb = job.trackSourceTruePeakDb;
         dsp_.updateConfig(dspConfig_);
       }
       {
@@ -377,7 +421,16 @@ class AudioEngineDaemon {
         }
       }
 
-      if (!currentJob.has_value()) {
+      if (currentJob.has_value()) {
+        // Audit D03: Emit explicit atomic gapless promotion event so adapter & queue controller
+        // promote B cleanly without tearing down control or double-starting B!
+        if (!stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
+          std::ostringstream os;
+          os << "{\"event\":\"track_promoted\",\"fromSessionId\":" << json::escape(job.sessionId)
+             << ",\"toSessionId\":" << json::escape(currentJob->sessionId) << '}';
+          emitJsonLine(os.str());
+        }
+      } else {
         // No Gapless next track: drain CoreAudio ring buffer cleanly while keeping telemetry & seek alive!
         if (job.outputMode == "coreaudio" && sharedCaOut.isOpen()) {
           if (!caStarted && sharedCaOut.bufferedFrames() > 0) {
@@ -395,12 +448,11 @@ class AudioEngineDaemon {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
           }
         }
-      }
-
-      if (!stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
-        std::ostringstream os;
-        os << "{\"event\":\"ended\",\"sessionId\":" << json::escape(job.sessionId) << '}';
-        emitJsonLine(os.str());
+        if (!stopFlag_.load(std::memory_order_acquire) && !gTerminateRequested.load(std::memory_order_acquire)) {
+          std::ostringstream os;
+          os << "{\"event\":\"ended\",\"sessionId\":" << json::escape(job.sessionId) << '}';
+          emitJsonLine(os.str());
+        }
       }
     }
   }
@@ -942,6 +994,8 @@ int main(int argc, char** argv) {
       daemon.handlePlay(cmd);
     } else if (op == "queue_next") {
       daemon.handleQueueNext(cmd);
+    } else if (op == "update_queued_leveling") {
+      daemon.handleUpdateQueuedLeveling(cmd);
     } else if (op == "cancel_next") {
       daemon.handleCancelNext();
     } else if (op == "update_dsp") {

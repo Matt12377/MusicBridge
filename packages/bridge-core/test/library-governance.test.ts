@@ -1580,3 +1580,174 @@ test('Audit #15 & #16: EBU R128 relative-gated album loudness and local fileSign
   assert.equal(store.getTrack('track:m-swap')?.integratedLufs, -8.2);
   assert.equal(store.getTrack('track:m-swap')?.fileSignature, currentFileSig);
 });
+
+test('Audit D05 & D06: master replacement clears stale album histogram on write/import; restore guards external edits/deletes/duplicates/policy', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-d05-d06-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // ── D05: v1 (-30 LUFS, with 37-block histogram) replaced by v2 (-8 LUFS, NO histogram) ──
+  const loudDir = path.join(tmp, 'loud-d05');
+  let store = new AudioLoudnessStore(loudDir);
+  const v1Hist: Array<[number, number]> = [[-300, 37]];
+  store.upsertTrack({
+    trackKey: 'track:d05-1',
+    albumKey: 'album:d05::art',
+    relativePath: 'D05/01.flac',
+    fileSignature: 'sig-v1',
+    integratedLufs: -30.0,
+    truePeakDbtp: -10.0,
+    sampleRateHz: 48000,
+    durationMs: 15000,
+    analyzedAt: '2026-12-09T00:00:00Z',
+    blockHistogram: v1Hist,
+  });
+  assert.equal(store.getAlbumSummary('album:d05::art')?.integratedLufs, -30.0);
+
+  // Same-signature metadata touch (identical sig & LUFS, no histogram) MUST preserve histogram!
+  store.upsertTrack({
+    trackKey: 'track:d05-1',
+    albumKey: 'album:d05::art',
+    relativePath: 'D05/01.flac',
+    fileSignature: 'sig-v1',
+    integratedLufs: -30.0,
+    truePeakDbtp: -10.0,
+    sampleRateHz: 48000,
+    durationMs: 15000,
+    analyzedAt: '2026-12-09T00:01:00Z',
+  });
+  assert.deepEqual(store.getTrack('track:d05-1')?.blockHistogram, v1Hist);
+
+  // Direct upsert of new master v2 (-8 LUFS, no histogram) MUST clear stale v1 histogram!
+  store.upsertTrack({
+    trackKey: 'track:d05-1',
+    albumKey: 'album:d05::art',
+    relativePath: 'D05/01.flac',
+    fileSignature: 'sig-v2',
+    integratedLufs: -8.0,
+    truePeakDbtp: -1.0,
+    sampleRateHz: 48000,
+    durationMs: 15000,
+    analyzedAt: '2026-12-09T00:02:00Z',
+  });
+  assert.equal(store.getTrack('track:d05-1')?.blockHistogram, undefined, 'D05: 换版后旧直方图必须清零');
+  assert.equal(store.getAlbumSummary('album:d05::art')?.integratedLufs, -8.0, 'D05: 专辑响度必须采用新母带 -8 LUFS');
+
+  // Re-seed v1 with histogram, then test cross-Mac importByRelativePath of v2 (-8 LUFS, no histogram)
+  store.upsertTrack({
+    trackKey: 'track:d05-2',
+    albumKey: 'album:d05imp::art',
+    relativePath: 'D05Imp/01.flac',
+    fileSignature: 'sig-imp-v1',
+    integratedLufs: -30.0,
+    truePeakDbtp: -10.0,
+    sampleRateHz: 48000,
+    durationMs: 15000,
+    analyzedAt: '2026-12-09T00:00:00Z',
+    blockHistogram: v1Hist,
+  });
+  store.importByRelativePath(
+    {
+      'D05Imp/01.flac': {
+        albumKey: 'album:d05imp::art',
+        fileSignature: 'sig-imp-v2',
+        integratedLufs: -8.0,
+        truePeakDbtp: -1.0,
+        sampleRateHz: 48000,
+        durationMs: 15000,
+        analyzedAt: '2026-12-09T00:05:00Z',
+      },
+    },
+    () => ({ trackKey: 'track:d05-2', albumKey: 'album:d05imp::art', fileSignature: 'sig-imp-v2' }),
+  );
+  // Close and reopen DB to verify durability
+  store.close();
+  store = new AudioLoudnessStore(loudDir);
+  t.after(() => store.close());
+  assert.equal(store.getTrack('track:d05-2')?.blockHistogram, undefined);
+  assert.equal(store.getAlbumSummary('album:d05imp::art')?.integratedLufs, -8.0, 'D05: 跨库导入换版后关闭重开仍应返回 -8 LUFS');
+
+  // ── D06: Governance restore conflict protection ──
+  const musicRoot = path.join(tmp, 'music-d06');
+  const albumDir = path.join(musicRoot, 'Artist/Album');
+  fs.mkdirSync(albumDir, { recursive: true });
+  const wavPath = path.join(albumDir, '01.wav');
+  const lrcPath = path.join(albumDir, '01.lrc');
+  fs.writeFileSync(wavPath, makeMinimalWavBuffer(1));
+  fs.writeFileSync(lrcPath, '[00:00.00]Original User Lyrics\n', 'utf8');
+
+  const colPath = path.join(tmp, 'col-d06.sqlite');
+  const govPath = path.join(tmp, 'gov-d06.sqlite');
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, operation TEXT NOT NULL, request TEXT NOT NULL);
+  `);
+  colDb.prepare(`INSERT INTO source_roots VALUES (?, ?)`).run('sr-1', JSON.stringify({ id: 'sr-1', path: musicRoot, label: 'RootD06', authorized: true }));
+  colDb.prepare(`INSERT INTO local_catalog_roots VALUES (?, ?, ?)`).run('r-1', 'sr-1', JSON.stringify({ label: 'RootD06' }));
+  colDb.prepare(`INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)`).run('a-1', 'r-1', 'sr-1', 'Artist/Album/01.wav', '{}');
+  colDb.prepare(`INSERT INTO local_catalog_tracks VALUES (?, ?, ?)`).run('t-1', 'a-1', JSON.stringify({ segment: null }));
+  colDb.prepare(`INSERT INTO local_catalog_observations VALUES (?, ?, ?)`).run('o-1', 't-1', JSON.stringify({ fields: { title: 'Song 1', artist: 'Artist', album: 'Album' } }));
+  colDb.prepare(`INSERT INTO local_catalog_ledger (operation, request) VALUES (?, ?)`).run(
+    SOURCE_WRITES_OPERATION,
+    JSON.stringify({ kind: 'receipt', command: 'localSourceWrites.setPolicy', policy: { enabled: true } }),
+  );
+  colDb.close();
+
+  const govStore = new LibraryGovernanceStore(govPath);
+  t.after(() => govStore.close());
+  const svc = new LibraryGovernanceService({ collectionDbPath: colPath, store: govStore });
+
+  // Perform controlled overwrite of 01.lrc
+  await svc.applyTrackLyrics({
+    trackId: 't-1',
+    lrcText: '[00:00.00]Mousa Written Lyrics\n',
+    overwriteExisting: true,
+  });
+  const committed = svc.listControlledSourceWriteJournal().find((e) => e.phase === 'committed')!;
+  assert.ok(committed);
+
+  // 1. External edit AFTER Mousa's write -> restore MUST report conflict and preserve BOTH edited file & backup!
+  fs.writeFileSync(lrcPath, '[00:00.00]User Later External Edit\n', 'utf8');
+  const conflictRes = await svc.restoreControlledSourceWriteBackup(committed.id);
+  assert.equal(conflictRes.restored, false, 'D06: 检测到后续外部编辑时必须拒绝恢复');
+  assert.equal(conflictRes.conflict, true);
+  assert.equal(conflictRes.reason, 'EXTERNAL_MODIFICATION');
+  assert.equal(fs.readFileSync(lrcPath, 'utf8'), '[00:00.00]User Later External Edit\n', 'D06: 冲突时必须完整保留用户后续编辑');
+  assert.equal(svc.listControlledSourceWriteJournal().filter((e) => e.phase === 'restored').length, 0, 'D06: 未执行恢复不得写入 restored 日志');
+
+  // 2. External removal -> TARGET_MISSING conflict, no restored journal entry
+  fs.rmSync(lrcPath);
+  const missingRes = await svc.restoreControlledSourceWriteBackup(committed.id);
+  assert.equal(missingRes.restored, false);
+  assert.equal(missingRes.reason, 'TARGET_MISSING');
+  assert.equal(svc.listControlledSourceWriteJournal().filter((e) => e.phase === 'restored').length, 0);
+
+  // 3. Policy disabled -> throws error even when file matches afterSha256!
+  fs.writeFileSync(lrcPath, '[00:00.00]Mousa Written Lyrics\n', 'utf8');
+  const colDbOff = new DatabaseSync(colPath);
+  colDbOff.prepare(`INSERT INTO local_catalog_ledger (operation, request) VALUES (?, ?)`).run(
+    SOURCE_WRITES_OPERATION,
+    JSON.stringify({ kind: 'receipt', command: 'localSourceWrites.setPolicy', policy: { enabled: false } }),
+  );
+  colDbOff.close();
+  await assert.rejects(() => svc.restoreControlledSourceWriteBackup(committed.id), /已关闭/);
+
+  // 4. Re-enable policy -> clean restore succeeds ONCE, then duplicate restore returns ALREADY_RESTORED!
+  const colDbOn = new DatabaseSync(colPath);
+  colDbOn.prepare(`INSERT INTO local_catalog_ledger (operation, request) VALUES (?, ?)`).run(
+    SOURCE_WRITES_OPERATION,
+    JSON.stringify({ kind: 'receipt', command: 'localSourceWrites.setPolicy', policy: { enabled: true } }),
+  );
+  colDbOn.close();
+  const okRes = await svc.restoreControlledSourceWriteBackup(committed.id);
+  assert.equal(okRes.restored, true);
+  assert.equal(fs.readFileSync(lrcPath, 'utf8'), '[00:00.00]Original User Lyrics\n');
+  const dupRes = await svc.restoreControlledSourceWriteBackup(committed.id);
+  assert.equal(dupRes.restored, false);
+  assert.equal(dupRes.reason, 'ALREADY_RESTORED');
+});

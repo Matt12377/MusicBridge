@@ -7,6 +7,7 @@ import type {
   TrackSummary,
 } from '@music-bridge/contracts'
 import { isLocalPlayTarget } from '@music-bridge/contracts'
+import type { PlaybackDispatchReceipt } from './usePlaybackSession.js'
 
 export interface MousaPlayContext {
   origin: 'daily35' | 'heart-playlist'
@@ -21,8 +22,8 @@ export interface MousaPlaybackQueueDeps {
     asset: { fileRevision: string }
   }>
   playLocalLibrarySelection: (req: LocalPlayRequest) => Promise<LocalPlayAccepted | LocalSourceUnsupported>
-  playNeteaseTrack: (track: TrackSummary) => Promise<void>
-  appendNeteaseTrackSilent: (track: TrackSummary) => Promise<void>
+  playNeteaseTrack: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
+  appendNeteaseTrackSilent: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
   beginPlaybackSession: (input: {
     recordingId: string
     origin: 'daily35' | 'heart-playlist'
@@ -36,8 +37,10 @@ export interface MousaPlaybackQueueDeps {
 }
 
 export interface MousaSinglePlayOutcome {
+  status: 'accepted' | 'rejected' | 'unconfirmed'
   accepted: boolean
   mode: 'local' | 'local-cue' | 'netease' | 'none'
+  reason?: string
   unsupportedReason?: LocalSourceUnsupported['reason']
 }
 
@@ -45,6 +48,7 @@ export interface MousaBatchPlayOutcome {
   startedCount: number
   enqueuedCount: number
   skippedCount: number
+  unconfirmedCount: number
   orderedActions: Array<{
     recordingId: string
     action: 'PLAY_NOW' | 'APPEND'
@@ -125,7 +129,7 @@ export async function dispatchMousaRecordingAction(
         if (action === 'PLAY_NOW') {
           deps.showToast('请先在顶部或设置中选择可用的播放区域（USB DAC / UPnP / Roon），再播放本地无损录音。')
         }
-        return { accepted: false, mode: 'none' }
+        return { status: 'rejected', accepted: false, mode: 'none', reason: 'no_target' }
       }
     } else {
       try {
@@ -163,6 +167,7 @@ export async function dispatchMousaRecordingAction(
         if (receipt && receipt.status === 'accepted') {
           recordSessionIfPlayNow()
           return {
+            status: 'accepted',
             accepted: true,
             mode: preferredLocalSource.isCueSegment ? 'local-cue' : 'local',
           }
@@ -175,7 +180,7 @@ export async function dispatchMousaRecordingAction(
           if (action === 'PLAY_NOW') {
             deps.showToast('本地点播结果尚未确认，请在播放队列核对状态后再试。')
           }
-          return { accepted: false, mode: 'none' }
+          return { status: 'unconfirmed', accepted: false, mode: 'none', reason: 'submission_unknown' }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
@@ -185,20 +190,40 @@ export async function dispatchMousaRecordingAction(
           if (action === 'PLAY_NOW') {
             deps.recordActionError(error)
           }
-          return { accepted: false, mode: 'none' }
+          return {
+            status: isSubmissionUnknown ? 'unconfirmed' : 'rejected',
+            accepted: false,
+            mode: 'none',
+            reason: isSubmissionUnknown ? 'submission_unknown' : 'error',
+          }
         }
       }
     }
   }
 
   if (neteaseTrack) {
-    if (action === 'PLAY_NOW') {
-      await deps.playNeteaseTrack(neteaseTrack)
+    // Audit D09: Inspect explicit tri-state receipt BEFORE registering session or marking success!
+    const receipt = action === 'PLAY_NOW'
+      ? await deps.playNeteaseTrack(neteaseTrack)
+      : await deps.appendNeteaseTrackSilent(neteaseTrack)
+    if (receipt?.status === 'accepted') {
       recordSessionIfPlayNow()
-    } else {
-      await deps.appendNeteaseTrackSilent(neteaseTrack)
+      return { status: 'accepted', accepted: true, mode: 'netease' }
     }
-    return { accepted: true, mode: 'netease' }
+    if (receipt?.status === 'unconfirmed') {
+      return {
+        status: 'unconfirmed',
+        accepted: false,
+        mode: 'none',
+        reason: receipt.reason ?? 'submission_unknown',
+      }
+    }
+    return {
+      status: 'rejected',
+      accepted: false,
+      mode: 'none',
+      reason: receipt?.reason ?? 'error',
+    }
   }
 
   if (action === 'PLAY_NOW') {
@@ -211,17 +236,20 @@ export async function dispatchMousaRecordingAction(
     }
   }
   return {
+    status: 'rejected',
     accepted: false,
     mode: 'none',
+    reason: lastUnsupportedReason ?? 'no_playable_source',
     ...(lastUnsupportedReason ? { unsupportedReason: lastUnsupportedReason } : {}),
   }
 }
 
 /**
- * Audit #R05: Unified mixed-source "Play All / Shuffle" queue builder.
+ * Audit #R05 / D09: Unified mixed-source "Play All / Shuffle" queue builder.
  * Preserves exact visible (or shuffled) order across local lossless, whole-disc CUE, AND NetEase tracks:
  * plays the first playable item immediately (`PLAY_NOW`) and appends ALL subsequent items in order
- * onto the unified MusicBridge queue (`APPEND_MB_QUEUE` / `appendNeteaseTrackSilent`), never dropping local/CUE tracks!
+ * onto the unified MusicBridge queue (`APPEND_MB_QUEUE` / `appendNeteaseTrackSilent`), never dropping local/CUE tracks,
+ * and strictly verifying tri-state receipts before switching to append or counting accepted items!
  */
 export async function playAllMousaRecordingsOrchestrated(
   recordings: readonly MousaRecordingSummary[],
@@ -236,7 +264,7 @@ export async function playAllMousaRecordingsOrchestrated(
 ): Promise<MousaBatchPlayOutcome> {
   const orderedActions: MousaBatchPlayOutcome['orderedActions'] = []
   if (!recordings.length) {
-    return { startedCount: 0, enqueuedCount: 0, skippedCount: 0, orderedActions }
+    return { startedCount: 0, enqueuedCount: 0, skippedCount: 0, unconfirmedCount: 0, orderedActions }
   }
 
   const list = [...recordings]
@@ -258,6 +286,7 @@ export async function playAllMousaRecordingsOrchestrated(
   let startedCount = 0
   let enqueuedCount = 0
   let skippedCount = 0
+  let unconfirmedCount = 0
 
   for (let idx = 0; idx < list.length; idx += 1) {
     if (!isCurrent()) break
@@ -274,7 +303,7 @@ export async function playAllMousaRecordingsOrchestrated(
       deps,
       cachedTarget,
     )
-    if (outcome.accepted && outcome.mode !== 'none') {
+    if (outcome.status === 'accepted' && outcome.mode !== 'none') {
       if (!started) {
         started = true
         startedCount += 1
@@ -283,10 +312,20 @@ export async function playAllMousaRecordingsOrchestrated(
         enqueuedCount += 1
         orderedActions.push({ recordingId: rec.recordingId, action: 'APPEND', mode: outcome.mode })
       }
+    } else if (outcome.status === 'unconfirmed') {
+      unconfirmedCount += 1
+      if (!started) {
+        // Audit D09: Unconfirmed start must stop batch immediately to avoid duplicate PLAY_NOW!
+        break
+      }
     } else {
       skippedCount += 1
+      if (!started && (outcome.reason === 'busy' || outcome.reason === 'not_ready')) {
+        // Audit D09: Player busy or not ready — stop immediately rather than silently flipping to APPEND or spamming starts!
+        break
+      }
     }
   }
 
-  return { startedCount, enqueuedCount, skippedCount, orderedActions }
+  return { startedCount, enqueuedCount, skippedCount, unconfirmedCount, orderedActions }
 }

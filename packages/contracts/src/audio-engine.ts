@@ -791,7 +791,7 @@ export function isAudioEngineTelemetry(value: unknown): value is AudioEngineTele
     typeof value.integerModeActive === 'boolean' &&
     typeof value.dopActive === 'boolean' &&
     finiteIn(value.appliedLevelingDb, -40, 24) &&
-    finiteIn(value.appliedHeadroomDb, -30, 0) &&
+    finiteIn(value.appliedHeadroomDb, -320, 0) &&
     finiteIn(value.peakDbLeft, -144, 24) &&
     finiteIn(value.peakDbRight, -144, 24) &&
     intIn(value.clippedSamples, 0, Number.MAX_SAFE_INTEGER) &&
