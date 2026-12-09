@@ -84,6 +84,7 @@ try {
       '-sdk', sdk,
       '-framework', 'Foundation',
       '-framework', 'Accelerate',
+      '-framework', 'AVFoundation',
       '-framework', 'CoreML',
       '-lsqlite3',
       sourceFile,

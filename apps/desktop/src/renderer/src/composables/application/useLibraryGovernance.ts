@@ -1095,8 +1095,10 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       lyricsBatchJob.value = status
       if (status.state === 'running') {
         ensureLyricsBatchPolling()
+      } else if (status.state === 'error') {
+        actionError.value = status.error || '启动批量补齐歌词失败'
       } else {
-        actionNotice.value = '当前没有缺少 .lrc 同步歌词的曲目。'
+        actionNotice.value = '当前没有缺少同步歌词的曲目。'
       }
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '启动批量补齐歌词失败'

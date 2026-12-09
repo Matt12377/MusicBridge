@@ -38,23 +38,25 @@ const DEFAULT_POLICY: AcousticWorkerPolicy = {
   autoIndexNewTracks: true,
 };
 
+export type BackgroundTaskControlProbeResult = boolean | { ok: boolean; message?: string };
+
 export interface BackgroundEngineExternalProbes {
   getLibraryScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlLibraryScan?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlLibraryScan?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getArtworkQueueStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlArtworkQueue?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlArtworkQueue?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getDurationScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlDurationScan?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlDurationScan?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getLoudnessScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlLoudnessScan?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlLoudnessScan?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getLyricsBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlLyricsBatch?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlLyricsBatch?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getCueSplitBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlCueSplitBatch?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlCueSplitBatch?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getGenreEnrichStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlGenreEnrich?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlGenreEnrich?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getSacdExtractStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlSacdExtract?: (action: BackgroundTaskControlAction) => Promise<boolean>;
+  controlSacdExtract?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getAudioIndexStats?: () => {
     indexVersion?: string;
     schemaVersion?: number;
@@ -366,7 +368,7 @@ export class BackgroundEngineManager {
       this.buildTaskRow('artwork-queue', '专辑封面队列', '内嵌与目录封面压缩缓存队列', this.probes.getArtworkQueueStatus?.(), now),
       this.buildTaskRow('duration-scan', '精确时长补扫', '补齐缺失曲目时长与采样率元数据', this.probes.getDurationScanStatus?.(), now),
       this.buildTaskRow('loudness-scan', '响度分析 (EBU R128)', '音量归一化与动态范围分析', this.probes.getLoudnessScanStatus?.(), now),
-      this.buildTaskRow('lyrics-batch', '歌词批量补全', '本地缺失歌词匹配与 .lrc 写入', this.probes.getLyricsBatchStatus?.(), now),
+      this.buildTaskRow('lyrics-batch', '歌词批量补全', '自动匹配同步歌词并存入 Mousa 私有库（开启源写时同步写入 .lrc）', this.probes.getLyricsBatchStatus?.(), now),
       this.buildTaskRow('cue-split-batch', '整轨 CUE 分轨', '整轨音频无损切分任务', this.probes.getCueSplitBatchStatus?.(), now),
       this.buildTaskRow('genre-enrichment', '双轴流派在线补全', 'MusicBrainz 专辑粒度流派回填（可回滚覆盖层）', this.probes.getGenreEnrichStatus?.(), now),
       this.buildTaskRow('sacd-extract', 'SACD 母盘 DSF 提取', '保留 .iso 母盘并提取 2.0 立体声 .dsf', this.probes.getSacdExtractStatus?.(), now),
@@ -482,7 +484,7 @@ export class BackgroundEngineManager {
       }
     }
 
-    const handlerMap: Partial<Record<BackgroundTaskId, ((a: BackgroundTaskControlAction) => Promise<boolean>) | undefined>> = {
+    const handlerMap: Partial<Record<BackgroundTaskId, ((a: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>) | undefined>> = {
       'library-scan': this.probes.controlLibraryScan,
       'artwork-queue': this.probes.controlArtworkQueue,
       'duration-scan': this.probes.controlDurationScan,
@@ -494,9 +496,12 @@ export class BackgroundEngineManager {
     };
     const fn = handlerMap[taskId];
     if (!fn) return { ok: false, message: `任务 ${taskId} 暂不支持该操作` };
-    const ok = await fn(action);
+    const result = await fn(action);
     this.emitChanged(true);
-    return { ok, message: ok ? '指令已执行' : '当前状态不支持该操作' };
+    if (typeof result === 'boolean') {
+      return { ok: result, message: result ? '指令已执行' : '当前状态不支持该操作' };
+    }
+    return { ok: result.ok, message: result.message ?? (result.ok ? '指令已执行' : '当前状态不支持该操作') };
   }
 
   /**

@@ -44,10 +44,12 @@ import type {
   LibraryGovernanceVirtualCuePlan,
   LibraryGovernanceVirtualCueTrackPlan,
   LanguageCode,
+  LyricsSnapshot,
   PrimaryGenreCode,
   Page,
   PageRequest,
 } from '@music-bridge/contracts';
+import { parseLyricsResponse } from '../netease/lyrics.js';
 import {
   GENRE_TAXONOMY,
   LANGUAGE_TAXONOMY,
@@ -2008,11 +2010,13 @@ export class LibraryGovernanceService {
     }
 
     let existingLrcCount = 0;
+    const dbLyricsIds = this.store.getAllLyricsOverrideIds();
+    const sourceWriteOnForReason = this.isSourceWriteEnabled();
     const lrcTrackTargets: GovernanceSnapshot['lrcTrackTargets'] = [];
     for (const item of lrcCheckableTracks) {
       const stems = this.dirLrcStemsCache.get(item.track.dirKey);
       const audioStem = path.basename(item.track.relative, path.extname(item.track.relative)).normalize('NFC').toLowerCase();
-      if (stems && stems.has(audioStem)) {
+      if ((stems && stems.has(audioStem)) || dbLyricsIds.has(item.track.trackId)) {
         existingLrcCount += 1;
         continue;
       }
@@ -2038,8 +2042,10 @@ export class LibraryGovernanceService {
         ...(item.artist ? { artist: item.artist } : {}),
         ...(item.album ? { album: item.album } : {}),
         reason: stems
-          ? '本地缺少同名 .lrc 同步歌词，支持联网检索 LRCLIB 并安全写入同目录'
-          : '正在后台核对本地 .lrc 歌词文件，也可直接单曲检索写入',
+          ? (sourceWriteOnForReason
+            ? '本地缺少同名 .lrc 同步歌词，支持联网检索 LRCLIB 并安全写入同目录'
+            : '本地缺少同步歌词，支持联网检索 LRCLIB 并安全存入 Mousa 私有歌词库（不改写源文件）')
+          : '正在后台核对本地 .lrc 歌词文件，也可直接单曲检索补全',
       });
     }
 
@@ -4577,37 +4583,79 @@ export class LibraryGovernanceService {
     return candidates.slice(0, 10);
   }
 
+  /**
+   * 方案 A：从 Mousa 私有歌词库（library-governance.v1.sqlite -> lyrics_overrides）
+   * 读取已补全的同步歌词并解析为标准 LyricsSnapshot，供本地播放无感加载。
+   */
+  getCachedLyricsSnapshot(trackId: string): LyricsSnapshot | null {
+    const rec = this.store.getLyricsOverride(trackId);
+    if (!rec?.lrcText) return null;
+    const parsed = parseLyricsResponse({ code: 200, lrc: { lyric: rec.lrcText } });
+    if (parsed.status !== 'ready' || parsed.lines.length === 0) return null;
+    return parsed;
+  }
+
   async applyTrackLyrics(input: {
     trackId: string;
     lrcText: string;
     overwriteExisting?: boolean | undefined;
+    sourceLabel?: string | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
-    // Audit #06: Fail-closed gate before touching user music folder
-    this.assertSourceWriteAllowed('写入源目录歌词 .lrc');
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
     if (!track) throw new Error('未找到对应的曲目记录');
     const { sourcePath, targetDir } = this.resolveSafeTrackPaths(track);
-    if (!fs.existsSync(targetDir)) {
-      throw new Error(`音频所在目录不可访问：${targetDir}`);
-    }
     const stem = path.basename(sourcePath, path.extname(sourcePath));
     const lrcFilePath = path.join(targetDir, `${stem}.lrc`);
-    if (!input.overwriteExisting && fs.existsSync(lrcFilePath)) {
-      throw new Error(`同目录已存在同名歌词文件 ${stem}.lrc；如需替换请勾选允许覆盖`);
-    }
     const normalizedText = input.lrcText.replace(/\r\n/gu, '\n').trim() + '\n';
-    await this.writeControlledSourceFile(lrcFilePath, normalizedText, 'lyrics', '写入源目录歌词 .lrc');
+    const sourceWriteOn = this.isSourceWriteEnabled();
 
-    let stems = this.dirLrcStemsCache.get(track.dirKey);
-    if (!stems) {
-      stems = new Set<string>();
-      this.dirLrcStemsCache.set(track.dirKey, stems);
+    if (sourceWriteOn) {
+      if (!fs.existsSync(targetDir)) {
+        throw new Error(`音频所在目录不可访问：${targetDir}`);
+      }
+      if (!input.overwriteExisting && fs.existsSync(lrcFilePath)) {
+        throw new Error(`同目录已存在同名歌词文件 ${stem}.lrc；如需替换请勾选允许覆盖`);
+      }
+      await this.writeControlledSourceFile(lrcFilePath, normalizedText, 'lyrics', '写入源目录歌词 .lrc');
+
+      let stems = this.dirLrcStemsCache.get(track.dirKey);
+      if (!stems) {
+        stems = new Set<string>();
+        this.dirLrcStemsCache.set(track.dirKey, stems);
+      }
+      stems.add(stem.normalize('NFC').toLowerCase());
+      this.store.upsertLyricsOverride({
+        trackId: input.trackId,
+        lrcText: normalizedText,
+        sourceLabel: input.sourceLabel ?? 'LRCLIB',
+        updatedAt: Date.now(),
+      });
+      this.lyricsFilledInSession += 1;
+      this.invalidate();
+      return { written: true, lrcFilePath };
     }
-    stems.add(stem.normalize('NFC').toLowerCase());
+
+    // 方案 A（受控源写关闭时的纯私有库模式）：绝不修改 NAS / 本地音频源目录；
+    // 若源目录已存在同名 .lrc 且试图覆盖，仍严格触发 Audit #06 门禁拒绝。
+    if (fs.existsSync(lrcFilePath)) {
+      if (input.overwriteExisting) {
+        this.assertSourceWriteAllowed('写入源目录歌词 .lrc');
+      }
+      throw new Error(`同目录已存在同名歌词文件 ${stem}.lrc；如需替换请开启源目录写入并勾选允许覆盖`);
+    }
+    if (!input.overwriteExisting && this.store.getLyricsOverride(input.trackId)) {
+      throw new Error('私有歌词库已存在该曲目缓存；如需替换请勾选允许覆盖');
+    }
+    this.store.upsertLyricsOverride({
+      trackId: input.trackId,
+      lrcText: normalizedText,
+      sourceLabel: input.sourceLabel ?? 'LRCLIB',
+      updatedAt: Date.now(),
+    });
     this.lyricsFilledInSession += 1;
     this.invalidate();
-    return { written: true, lrcFilePath };
+    return { written: true, lrcFilePath: `mousa-db://lyrics/${input.trackId}` };
   }
 
   getLyricsBatchStatus(): LibraryGovernanceLyricsBatchJobStatus {
@@ -4616,21 +4664,6 @@ export class LibraryGovernanceService {
 
   startLyricsBatch(input: { maxTracks?: number | undefined }): LibraryGovernanceLyricsBatchJobStatus {
     if (this.lyricsBatchStatus.state === 'running') {
-      return { ...this.lyricsBatchStatus };
-    }
-    if (!this.isSourceWriteEnabled()) {
-      const now = Date.now();
-      this.lyricsBatchStatus = {
-        state: 'error',
-        totalTracks: 0,
-        processedTracks: 0,
-        writtenCount: 0,
-        skippedCount: 0,
-        failedCount: 0,
-        error: '受控源目录写入当前已关闭：请先在「设置 → 本地曲库 → 允许修改源文件」开启授权后再批量写入 .lrc 歌词。',
-        startedAt: now,
-        updatedAt: now,
-      };
       return { ...this.lyricsBatchStatus };
     }
     const snap = this.getSnapshot(false);
@@ -4680,10 +4713,12 @@ export class LibraryGovernanceService {
             const fullAudio = path.join(t.rootPath, t.relative);
             const stem = path.basename(fullAudio, path.extname(fullAudio));
             const lrcPath = path.join(path.dirname(fullAudio), `${stem}.lrc`);
-            if (fs.existsSync(lrcPath)) {
-              let stems = this.dirLrcStemsCache.get(t.dirKey);
-              if (!stems) { stems = new Set(); this.dirLrcStemsCache.set(t.dirKey, stems); }
-              stems.add(stem.normalize('NFC').toLowerCase());
+            if (fs.existsSync(lrcPath) || this.store.getLyricsOverride(t.trackId)) {
+              if (fs.existsSync(lrcPath)) {
+                let stems = this.dirLrcStemsCache.get(t.dirKey);
+                if (!stems) { stems = new Set(); this.dirLrcStemsCache.set(t.dirKey, stems); }
+                stems.add(stem.normalize('NFC').toLowerCase());
+              }
               this.lyricsBatchStatus = {
                 ...this.lyricsBatchStatus,
                 processedTracks: this.lyricsBatchStatus.processedTracks + 1,
@@ -4693,10 +4728,13 @@ export class LibraryGovernanceService {
               continue;
             }
 
-            const rows = await this.queryLrclib({
+            let rows = await this.queryLrclib({
               trackName: t.title,
               ...(t.artist ? { artistName: t.artist } : {}),
             });
+            if (rows.length === 0 && t.artist) {
+              rows = await this.queryLrclib({ q: `${t.artist} ${t.title}` });
+            }
             const localSec = t.durationMs ? t.durationMs / 1000 : undefined;
             const matched = rows.find(r => {
               if (!r.syncedLyrics || !/\[\d{2}:\d{2}/u.test(r.syncedLyrics)) return false;
@@ -4708,7 +4746,12 @@ export class LibraryGovernanceService {
             });
 
             if (matched?.syncedLyrics) {
-              await this.applyTrackLyrics({ trackId: t.trackId, lrcText: matched.syncedLyrics, overwriteExisting: false });
+              await this.applyTrackLyrics({
+                trackId: t.trackId,
+                lrcText: matched.syncedLyrics,
+                overwriteExisting: false,
+                sourceLabel: 'LRCLIB (时间轴同步)',
+              });
               this.lyricsBatchStatus = {
                 ...this.lyricsBatchStatus,
                 processedTracks: this.lyricsBatchStatus.processedTracks + 1,

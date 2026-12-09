@@ -327,7 +327,7 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
               </span>
               <span v-if="task.ratePerSec" class="engines-task-rate tabular-nums">{{ task.ratePerSec.toFixed(1) }} 首/秒</span>
             </div>
-            <p class="engines-task-desc">{{ task.error || task.detail || task.description }}</p>
+            <p class="engines-task-desc" :class="{ 'is-error-text': Boolean(task.error) }">{{ task.error || task.detail || task.description }}</p>
             <div v-if="task.state === 'running' || task.state === 'paused' || task.state === 'yielding'" class="engines-progress-track is-thin">
               <div class="engines-progress-fill" :style="{ width: `${Math.min(100, task.progressPct)}%` }"></div>
             </div>
@@ -435,6 +435,7 @@ function yieldReasonLabel(reason: BackgroundEngineSnapshot['yieldingReason']): s
 .engines-task-badge.is-error { background: rgba(239, 68, 68, 0.16); color: #dc2626; }
 .engines-task-counter, .engines-task-rate { font-size: 12px; color: var(--mb-text-secondary); }
 .engines-task-desc { margin: 3px 0 0; font-size: 12px; color: var(--mb-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.engines-task-desc.is-error-text { color: #dc2626; white-space: normal; overflow: visible; text-overflow: unset; line-height: 1.45; }
 .engines-task-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .is-compact { padding: 4px 10px; font-size: 12px; }
 .tabular-nums { font-variant-numeric: tabular-nums; }

@@ -147,6 +147,7 @@ import {
   LyricsCoordinator,
   createLyricsRequestContext,
 } from './lyrics/coordinator.js';
+import { isLocalSourceLyricsSnapshot } from './collection/local-source-ticket-types.js';
 import { LyricsMatchResolver } from './lyrics-matching/resolver.js';
 import { LocalLyricsManualMatchController } from './lyrics-matching/manual-controller.js';
 import {
@@ -816,11 +817,15 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           const st = libraryGovernance?.getLyricsBatchStatus();
           if (!st) return null;
           const mapped = mapJobState(st.state);
+          const detailParts: string[] = [];
+          if (st.writtenCount > 0) detailParts.push(`已补全 ${st.writtenCount} 首`);
+          if (st.currentTrackLabel) detailParts.push(st.currentTrackLabel);
+          const detail = detailParts.length > 0 ? detailParts.join(' · ') : undefined;
           return {
             state: mapped,
             current: st.processedTracks,
             total: st.totalTracks,
-            ...(st.currentTrackLabel ? { detail: st.currentTrackLabel } : {}),
+            ...(detail ? { detail } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
             canStart: mapped !== 'running',
@@ -830,8 +835,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlLyricsBatch: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startLyricsBatch({});
-            return true;
+            const st = libraryGovernance.startLyricsBatch({});
+            if (st.state === 'error') return { ok: false, message: st.error ?? '歌词批量补全启动失败' };
+            return { ok: true, message: libraryGovernance.isSourceWriteEnabled() ? '已启动歌词批量补全（同步写入 .lrc 与私有库）' : '已启动歌词批量补全（安全存入 Mousa 私有歌词库）' };
           }
           if (action === 'stop' || action === 'pause') {
             libraryGovernance.stopLyricsBatch();
@@ -857,7 +863,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlCueSplitBatch: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startCueSplitBatch({});
+            const st = libraryGovernance.startCueSplitBatch({});
+            if (st.state === 'error') return { ok: false, message: st.error ?? '整轨分轨启动失败' };
             return true;
           }
           if (action === 'stop' || action === 'pause') {
@@ -884,7 +891,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlGenreEnrich: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startOnlineGenreEnrich({});
+            const st = libraryGovernance.startOnlineGenreEnrich({});
+            if (st.state === 'error') return { ok: false, message: st.error ?? '双轴流派在线补全启动失败' };
             return true;
           }
           if (action === 'stop' || action === 'pause') {
@@ -911,7 +919,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlSacdExtract: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startSacdExtract({});
+            const st = libraryGovernance.startSacdExtract({});
+            if (st.state === 'error') return { ok: false, message: st.error ?? 'SACD DSF 提取启动失败' };
             return true;
           }
           if (action === 'stop' || action === 'pause') {
@@ -1546,7 +1555,16 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
   });
   lyrics = new LyricsCoordinator({
-    localFile: { isCurrent: context => controller.isCurrentLocalLyrics(context), read: context => controller.readLocalLyrics(context) },
+    localFile: {
+      isCurrent: context => controller.isCurrentLocalLyrics(context),
+      read: async context => {
+        const local = await controller.readLocalLyrics(context);
+        if (local.status !== 'unavailable') return local;
+        const cached = libraryGovernance?.getCachedLyricsSnapshot(context.localTrackId);
+        if (cached && isLocalSourceLyricsSnapshot(cached)) return cached;
+        return local;
+      },
+    },
     localDisplay: displayLyrics,
     load: (trackId) => withProviderRecovery(() => netease.getLyrics(trackId)),
     localResolver: lyricsResolver,

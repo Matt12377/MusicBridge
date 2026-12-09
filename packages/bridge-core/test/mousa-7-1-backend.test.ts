@@ -14,6 +14,8 @@ import {
   LibraryGovernanceStore,
   probeSacdIsoFile,
 } from '../src/governance/index.js';
+import { LibraryGovernanceService } from '../src/governance/service.js';
+import { isLocalSourceLyricsSnapshot } from '../src/collection/local-source-ticket-types.js';
 import { BackgroundEngineManager, ensureLanModelPackZip } from '../src/background-engines/manager.js';
 import { FileAudioIndexPort } from '../src/recommendations/audio-index.js';
 import {
@@ -539,4 +541,98 @@ test('Mousa 7.1.1: SmartPlaylist folds Traditional/Simplified CJK, infers folder
     },
   };
   assert.equal(datasetWorkbenchRequestMs(watchReq), DATASET_WORKBENCH_BOUNDS.drainMs);
+});
+
+test('Mousa 7.1.3 Plan A: lyrics batch saves synced LRC to private DB when source writes are disabled and serves valid playback LyricsSnapshot', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa713-lrc-'));
+  try {
+    const musicRoot = path.join(tmp, 'music');
+    const albumDir = path.join(musicRoot, '陈百强', '偏偏喜欢你');
+    await mkdir(albumDir, { recursive: true });
+    await writeFile(path.join(albumDir, '01 偏偏喜欢你.flac'), Buffer.alloc(128));
+
+    const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+    const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+    const col = new DatabaseSync(colDbPath);
+    col.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ id: 'sr-1', path: musicRoot, label: '华语', authorized: true }));
+    col.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run('a-1', 'r-1', 'sr-1', '陈百强/偏偏喜欢你/01 偏偏喜欢你.flac', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-1', 'a-1', JSON.stringify({ segment: null }));
+    col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run('o-1', 't-1', JSON.stringify({ fields: { title: '偏偏喜欢你', artist: '陈百强', album: '偏偏喜欢你', durationMs: 210000 } }));
+    col.close();
+
+    const syncedLrc = '[00:05.00]愁绪挥不去苦闷散不去\n[00:10.50]为何我心一片空虚\n';
+    const fakeFetch: typeof fetch = (async () =>
+      new Response(JSON.stringify([{
+        id: 713,
+        trackName: '偏偏喜欢你',
+        artistName: '陈百强',
+        albumName: '偏偏喜欢你',
+        duration: 210,
+        syncedLyrics: syncedLrc,
+      }]), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+
+    const store = new LibraryGovernanceStore(govDbPath);
+    try {
+      const svc = new LibraryGovernanceService({
+        collectionDbPath: colDbPath,
+        store,
+        fetchImpl: fakeFetch,
+        isSourceWriteEnabled: () => false,
+      });
+
+      assert.equal(svc.isSourceWriteEnabled(), false);
+      const started = svc.startLyricsBatch({ maxTracks: 10 });
+      assert.equal(started.state, 'running');
+
+      // Wait for async batch completion
+      const deadline = Date.now() + 3000;
+      while (svc.getLyricsBatchStatus().state === 'running' && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 30));
+      }
+      const done = svc.getLyricsBatchStatus();
+      assert.equal(done.state, 'completed');
+      assert.equal(done.writtenCount, 1);
+
+      // Must NOT touch user music directory
+      assert.equal(fs.existsSync(path.join(albumDir, '01 偏偏喜欢你.lrc')), false, '受控源写关闭时严禁改动音频目录');
+
+      // Must persist in private DB and return a valid local playback LyricsSnapshot
+      const rec = store.getLyricsOverride('t-1');
+      assert.ok(rec && rec.lrcText.includes('愁绪挥不去'));
+      const snap = svc.getCachedLyricsSnapshot('t-1');
+      assert.ok(snap, '应从私有库解析出同步歌词快照');
+      assert.equal(snap!.status, 'ready');
+      assert.equal(snap!.lines.length, 2);
+      assert.equal(isLocalSourceLyricsSnapshot(snap), true, '私有库歌词快照必须通过本地播放合约校验');
+
+      // Missing-lyrics count should now be 0 (excluded from future batch runs)
+      const health = svc.getHealthReport(true);
+      assert.equal(health.missingLyricsCount, 0);
+
+      // BackgroundEngineManager.controlTask must propagate real probe error message
+      const mgr = new BackgroundEngineManager({
+        dataDir: tmp,
+        probes: {
+          controlLyricsBatch: async () => ({ ok: false, message: '测试真实错误透出' }),
+        },
+      });
+      const ctrlRes = await mgr.controlTask('lyrics-batch', 'start');
+      assert.equal(ctrlRes.ok, false);
+      assert.equal(ctrlRes.message, '测试真实错误透出');
+      mgr.dispose();
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
 });

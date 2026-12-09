@@ -1,5 +1,6 @@
 import Foundation
 import Accelerate
+import AVFoundation
 import CoreML
 import SQLite3
 
@@ -595,32 +596,345 @@ final class DualAxisPrototypeScorer {
     }
 }
 
-// MARK: - FFmpeg PCM Pipe Decoder (Zero Temp Files!)
+// MARK: - Multi-Tier Zero-Dependency Audio Decoder (CoreAudio -> Bundled FFmpeg fd: -> Bundled CUE-FFmpeg fd: -> System FFmpeg)
 
-func decodeAudioSlice48kStereo(ffmpegPath: String, audioPath: String, startSec: Double, durationSec: Double = 10.0) -> (mono: [Float], stereo: [Float])? {
+struct AudioDecoderPaths {
+    let dsdFfmpeg: String?
+    let cueFfmpeg: String?
+    let systemFfmpeg: String?
+
+    static func resolve(cliFfmpeg: String?, cliDsdFfmpeg: String?, cliCueFfmpeg: String?) -> AudioDecoderPaths {
+        let fm = FileManager.default
+        let isExec: (String?) -> String? = { p in
+            guard let p = p, !p.isEmpty, fm.isExecutableFile(atPath: p) else { return nil }
+            return p
+        }
+
+        // Discover sibling Mousa.app/Contents/Resources/{ffmpeg,cue-ffmpeg}/darwin-arm64/bin/ffmpeg
+        var candidateRoots: [URL] = []
+        let exeUrl = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        // .../Resources/acoustic-worker/darwin-arm64/bin/mousa-acoustic-worker -> up 4 = .../Resources
+        candidateRoots.append(exeUrl.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+        // Also support dev repo apps/desktop/native/... -> up 4 = apps/desktop/native
+        if let cli = cliFfmpeg, !cli.isEmpty {
+            let cliUrl = URL(fileURLWithPath: cli).resolvingSymlinksInPath()
+            candidateRoots.append(cliUrl.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+        }
+
+        var dsdPath = isExec(cliDsdFfmpeg)
+        var cuePath = isExec(cliCueFfmpeg)
+
+        if let cli = isExec(cliFfmpeg) {
+            if cli.contains("cue-ffmpeg") {
+                cuePath = cuePath ?? cli
+            } else if cli.contains("/Resources/ffmpeg/") || cli.contains("/native/ffmpeg/") {
+                dsdPath = dsdPath ?? cli
+            }
+        }
+
+        for root in candidateRoots {
+            if dsdPath == nil {
+                dsdPath = isExec(root.appendingPathComponent("ffmpeg/darwin-arm64/bin/ffmpeg").path)
+            }
+            if cuePath == nil {
+                cuePath = isExec(root.appendingPathComponent("cue-ffmpeg/darwin-arm64/bin/ffmpeg").path)
+            }
+        }
+
+        let sysPath: String? = {
+            if let cli = isExec(cliFfmpeg), cli != dsdPath, cli != cuePath {
+                return cli
+            }
+            return isExec("/opt/homebrew/bin/ffmpeg") ?? isExec("/usr/local/bin/ffmpeg")
+        }()
+
+        return AudioDecoderPaths(dsdFfmpeg: dsdPath, cueFfmpeg: cuePath, systemFfmpeg: sysPath)
+    }
+}
+
+func parseWavTo48kStereo(_ data: Data) -> (mono: [Float], stereo: [Float])? {
+    guard data.count >= 44 else { return nil }
+    return data.withUnsafeBytes { raw -> (mono: [Float], stereo: [Float])? in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        // Check "RIFF" ... "WAVE"
+        guard base[0] == 0x52, base[1] == 0x49, base[2] == 0x46, base[3] == 0x46,
+              base[8] == 0x57, base[9] == 0x41, base[10] == 0x56, base[11] == 0x45 else {
+            return nil
+        }
+
+        func readU16(_ off: Int) -> UInt16 {
+            UInt16(base[off]) | (UInt16(base[off + 1]) << 8)
+        }
+        func readU32(_ off: Int) -> UInt32 {
+            UInt32(base[off])
+                | (UInt32(base[off + 1]) << 8)
+                | (UInt32(base[off + 2]) << 16)
+                | (UInt32(base[off + 3]) << 24)
+        }
+
+        var isFloat = false
+        var channels = 2
+        var bitsPerSample = 16
+        var dataOffset: Int? = nil
+        var dataSize = 0
+
+        var pos = 12
+        while pos + 8 <= data.count {
+            let c0 = base[pos], c1 = base[pos + 1], c2 = base[pos + 2], c3 = base[pos + 3]
+            let chunkSize = Int(readU32(pos + 4))
+            let bodyStart = pos + 8
+            if c0 == 0x66 && c1 == 0x6D && c2 == 0x74 && c3 == 0x20 { // "fmt "
+                if bodyStart + 16 <= data.count {
+                    let fmtTag = readU16(bodyStart)
+                    channels = max(1, Int(readU16(bodyStart + 2)))
+                    bitsPerSample = Int(readU16(bodyStart + 14))
+                    if fmtTag == 3 {
+                        isFloat = true
+                    } else if fmtTag == 0xFFFE && chunkSize >= 40 && bodyStart + 26 <= data.count {
+                        isFloat = readU16(bodyStart + 24) == 3
+                    } else {
+                        isFloat = false
+                    }
+                }
+            } else if c0 == 0x64 && c1 == 0x61 && c2 == 0x74 && c3 == 0x61 { // "data"
+                dataOffset = bodyStart
+                // When muxing WAV to non-seekable fd:1, FFmpeg sets chunkSize to 0xFFFFFFFF or 0
+                let remaining = data.count - bodyStart
+                if chunkSize <= 0 || chunkSize == 0x7FFFFFFF || UInt32(truncatingIfNeeded: chunkSize) == 0xFFFFFFFF || chunkSize > remaining {
+                    dataSize = remaining
+                } else {
+                    dataSize = chunkSize
+                }
+                break
+            }
+            if chunkSize < 0 || bodyStart + chunkSize > data.count { break }
+            pos = bodyStart + chunkSize + (chunkSize & 1)
+        }
+
+        guard let start = dataOffset, dataSize > 0 else { return nil }
+        let bytesPerSample = max(1, bitsPerSample / 8)
+        let bytesPerFrame = bytesPerSample * channels
+        let frameCount = dataSize / bytesPerFrame
+        guard frameCount >= 24_000 else { return nil } // >= 0.5s at 48kHz
+
+        var stereo = [Float](repeating: 0, count: frameCount * 2)
+        var mono = [Float](repeating: 0, count: frameCount)
+        let srcPtr = raw.baseAddress!.advanced(by: start)
+
+        if isFloat && bitsPerSample == 32 {
+            let fPtr = srcPtr.assumingMemoryBound(to: Float.self)
+            if channels == 2 {
+                for i in 0..<frameCount {
+                    let l = fPtr[i * 2]
+                    let r = fPtr[i * 2 + 1]
+                    stereo[i * 2] = l
+                    stereo[i * 2 + 1] = r
+                    mono[i] = 0.5 * (l + r)
+                }
+            } else {
+                for i in 0..<frameCount {
+                    let v = fPtr[i * channels]
+                    stereo[i * 2] = v
+                    stereo[i * 2 + 1] = v
+                    mono[i] = v
+                }
+            }
+            return (mono, stereo)
+        } else if !isFloat && bitsPerSample == 16 {
+            let iPtr = srcPtr.assumingMemoryBound(to: Int16.self)
+            let scale: Float = 1.0 / 32768.0
+            if channels == 2 {
+                for i in 0..<frameCount {
+                    let l = Float(Int16(littleEndian: iPtr[i * 2])) * scale
+                    let r = Float(Int16(littleEndian: iPtr[i * 2 + 1])) * scale
+                    stereo[i * 2] = l
+                    stereo[i * 2 + 1] = r
+                    mono[i] = 0.5 * (l + r)
+                }
+            } else {
+                for i in 0..<frameCount {
+                    let v = Float(Int16(littleEndian: iPtr[i * channels])) * scale
+                    stereo[i * 2] = v
+                    stereo[i * 2 + 1] = v
+                    mono[i] = v
+                }
+            }
+            return (mono, stereo)
+        } else if !isFloat && bitsPerSample == 32 {
+            let iPtr = srcPtr.assumingMemoryBound(to: Int32.self)
+            let scale: Float = 1.0 / 2147483648.0
+            if channels == 2 {
+                for i in 0..<frameCount {
+                    let l = Float(Int32(littleEndian: iPtr[i * 2])) * scale
+                    let r = Float(Int32(littleEndian: iPtr[i * 2 + 1])) * scale
+                    stereo[i * 2] = l
+                    stereo[i * 2 + 1] = r
+                    mono[i] = 0.5 * (l + r)
+                }
+            } else {
+                for i in 0..<frameCount {
+                    let v = Float(Int32(littleEndian: iPtr[i * channels])) * scale
+                    stereo[i * 2] = v
+                    stereo[i * 2 + 1] = v
+                    mono[i] = v
+                }
+            }
+            return (mono, stereo)
+        }
+        return nil
+    }
+}
+
+func decodeViaCoreAudio(audioPath: String, startSec: Double, durationSec: Double) -> (mono: [Float], stereo: [Float])? {
+    let url = URL(fileURLWithPath: audioPath)
+    guard let file = try? AVAudioFile(forReading: url) else { return nil }
+    let srcFormat = file.processingFormat
+    guard srcFormat.channelCount >= 1 && srcFormat.channelCount <= 2,
+          srcFormat.sampleRate > 0,
+          file.length > 0 else { return nil }
+
+    let fileDurSec = Double(file.length) / srcFormat.sampleRate
+    let clampedStart = startSec >= max(0.0, fileDurSec - 1.0)
+        ? max(0.0, fileDurSec - durationSec)
+        : max(0.0, startSec)
+    let startFrame = min(max(0, AVAudioFramePosition(clampedStart * srcFormat.sampleRate)), max(0, file.length - 1))
+    file.framePosition = startFrame
+
+    guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000.0, channels: 2, interleaved: true),
+          let converter = AVAudioConverter(from: srcFormat, to: dstFormat) else { return nil }
+
+    let targetOutFrames = Int(durationSec * 48_000.0)
+    let inChunkFrames: AVAudioFrameCount = 8192
+    let outChunkFrames: AVAudioFrameCount = 8192
+    guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: inChunkFrames),
+          let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: outChunkFrames) else { return nil }
+
+    var stereo: [Float] = []
+    stereo.reserveCapacity(targetOutFrames * 2)
+    var reachedEof = false
+
+    while stereo.count < targetOutFrames * 2 {
+        outBuf.frameLength = outChunkFrames
+        var convError: NSError?
+        let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if reachedEof {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            do {
+                try file.read(into: inBuf, frameCount: inChunkFrames)
+                if inBuf.frameLength == 0 {
+                    reachedEof = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return inBuf
+            } catch {
+                reachedEof = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+        }
+        if status == .error || convError != nil {
+            break
+        }
+        let gotFrames = Int(outBuf.frameLength)
+        if gotFrames > 0, let rawPtr = outBuf.audioBufferList.pointee.mBuffers.mData {
+            let fPtr = rawPtr.assumingMemoryBound(to: Float.self)
+            let neededFrames = min(gotFrames, targetOutFrames - (stereo.count / 2))
+            if neededFrames > 0 {
+                stereo.append(contentsOf: UnsafeBufferPointer(start: fPtr, count: neededFrames * 2))
+            }
+        }
+        if status == .endOfStream || gotFrames == 0 {
+            break
+        }
+    }
+
+    let frames = stereo.count / 2
+    guard frames >= 24_000 else { return nil }
+    var mono = [Float](repeating: 0, count: frames)
+    for i in 0..<frames {
+        mono[i] = 0.5 * (stereo[i * 2] + stereo[i * 2 + 1])
+    }
+    return (mono, stereo)
+}
+
+func decodeViaFdFfmpeg(ffmpegPath: String, audioPath: String, startSec: Double, durationSec: Double, sampleCodec: String) -> (mono: [Float], stereo: [Float])? {
+    guard let inHandle = FileHandle(forReadingAtPath: audioPath) else { return nil }
+    defer { try? inHandle.close() }
+
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: ffmpegPath)
-    proc.arguments = [
-        "-v", "error",
-        "-ss", String(format: "%.2f", max(0, startSec)),
+    var argv: [String] = ["-v", "error", "-protocol_whitelist", "fd"]
+    if startSec > 0.01 {
+        argv += ["-ss", String(format: "%.2f", startSec)]
+    }
+    argv += [
+        "-fd", "0",
+        "-i", "fd:",
         "-t", String(format: "%.2f", durationSec),
-        "-i", audioPath,
+        "-vn",
         "-ac", "2",
         "-ar", "48000",
-        "-f", "f32le",
-        "pipe:1",
+        "-c:a", sampleCodec,
+        "-f", "wav",
+        "-fd", "1",
+        "fd:",
     ]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
+    proc.arguments = argv
+    proc.standardInput = inHandle
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
     proc.standardError = FileHandle.nullDevice
+    defer {
+        try? outPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+    }
     do {
         try proc.run()
     } catch {
         return nil
     }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
     proc.waitUntilExit()
-    guard proc.terminationStatus == 0, data.count >= 48000 * 4 else { return nil }
+    guard proc.terminationStatus == 0 else { return nil }
+    return parseWavTo48kStereo(data)
+}
+
+func decodeViaSystemFfmpeg(ffmpegPath: String, audioPath: String, startSec: Double, durationSec: Double) -> (mono: [Float], stereo: [Float])? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: ffmpegPath)
+    var argv: [String] = ["-v", "error"]
+    if startSec > 0.01 {
+        argv += ["-ss", String(format: "%.2f", startSec)]
+    }
+    argv += [
+        "-t", String(format: "%.2f", durationSec),
+        "-i", audioPath,
+        "-vn",
+        "-ac", "2",
+        "-ar", "48000",
+        "-f", "f32le",
+        "pipe:1",
+    ]
+    proc.arguments = argv
+    let outPipe = Pipe()
+    proc.standardOutput = outPipe
+    proc.standardError = FileHandle.nullDevice
+    defer {
+        try? outPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+    }
+    do {
+        try proc.run()
+    } catch {
+        return nil
+    }
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0, data.count >= 24_000 * 8 else { return nil }
     let floatCount = data.count / 4
     var stereo = [Float](repeating: 0, count: floatCount)
     _ = stereo.withUnsafeMutableBytes { data.copyBytes(to: $0) }
@@ -630,6 +944,57 @@ func decodeAudioSlice48kStereo(ffmpegPath: String, audioPath: String, startSec: 
         mono[i] = 0.5 * (stereo[i * 2] + stereo[i * 2 + 1])
     }
     return (mono, stereo)
+}
+
+func decodeAudioSlice48kStereo(
+    decoders: AudioDecoderPaths,
+    audioPath: String,
+    startSec: Double,
+    durationSec: Double = 10.0
+) -> (mono: [Float], stereo: [Float], backend: String)? {
+    let ext = URL(fileURLWithPath: audioPath).pathExtension.lowercased()
+    let coreAudioExts: Set<String> = ["wav", "flac", "aiff", "aif", "aifc", "caf", "m4a", "mp3", "aac", "alac"]
+    let dsdExts: Set<String> = ["dsf", "dff", "dsdiff"]
+    let cueExts: Set<String> = ["ape", "wv", "ogg", "opus", "tta", "mpc", "tak", "wma", "asf"]
+
+    // Tier 1: Native macOS CoreAudio (zero subprocess overhead, instant seek, works on every Mac)
+    if coreAudioExts.contains(ext) {
+        if let res = decodeViaCoreAudio(audioPath: audioPath, startSec: startSec, durationSec: durationSec) {
+            return (res.mono, res.stereo, "coreaudio")
+        }
+    }
+
+    // Tier 2: Bundled Mousa Resources/ffmpeg (supports DSF/DFF/FLAC/WAV/AIFF via fd:0 -> wav fd:1)
+    if (dsdExts.contains(ext) || coreAudioExts.contains(ext)), let dsdBin = decoders.dsdFfmpeg {
+        if let res = decodeViaFdFfmpeg(ffmpegPath: dsdBin, audioPath: audioPath, startSec: startSec, durationSec: durationSec, sampleCodec: "pcm_f32le") {
+            return (res.mono, res.stereo, "bundled-ffmpeg-fd")
+        }
+    }
+
+    // Tier 3: Bundled Mousa Resources/cue-ffmpeg (supports APE/WV/OGG/TTA/MPC/TAK/FLAC/MP3/M4A via fd:0 -> wav fd:1)
+    if (cueExts.contains(ext) || !dsdExts.contains(ext)), let cueBin = decoders.cueFfmpeg {
+        if let res = decodeViaFdFfmpeg(ffmpegPath: cueBin, audioPath: audioPath, startSec: startSec, durationSec: durationSec, sampleCodec: "pcm_s16le") {
+            return (res.mono, res.stereo, "bundled-cue-ffmpeg-fd")
+        }
+    }
+
+    // Tier 4: Final fallback for uncommon extensions via CoreAudio, dsdFfmpeg, or optional system FFmpeg
+    if !coreAudioExts.contains(ext) && !dsdExts.contains(ext) {
+        if let res = decodeViaCoreAudio(audioPath: audioPath, startSec: startSec, durationSec: durationSec) {
+            return (res.mono, res.stereo, "coreaudio")
+        }
+    }
+    if let dsdBin = decoders.dsdFfmpeg, !dsdExts.contains(ext) && !coreAudioExts.contains(ext) {
+        if let res = decodeViaFdFfmpeg(ffmpegPath: dsdBin, audioPath: audioPath, startSec: startSec, durationSec: durationSec, sampleCodec: "pcm_f32le") {
+            return (res.mono, res.stereo, "bundled-ffmpeg-fd")
+        }
+    }
+    if let sysBin = decoders.systemFfmpeg {
+        if let res = decodeViaSystemFfmpeg(ffmpegPath: sysBin, audioPath: audioPath, startSec: startSec, durationSec: durationSec) {
+            return (res.mono, res.stereo, "system-ffmpeg")
+        }
+    }
+    return nil
 }
 
 // MARK: - JSON Helper
@@ -644,7 +1009,7 @@ func printJson(_ obj: [String: Any]) {
 
 // MARK: - Incremental Indexer Runner
 
-func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit: Int, remapOnly: Bool) -> Int32 {
+func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPaths, limit: Int, remapOnly: Bool) -> Int32 {
     let collectionDbPath = dataDir.appendingPathComponent("collection.v1.sqlite").path
     let indexRoot = dataDir.appendingPathComponent("recommendations-index", isDirectory: true)
     let pointerPath = indexRoot.appendingPathComponent("current.json")
@@ -860,7 +1225,31 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
     let tStart = Date()
     var nextRow = existingTrackCount
     var indexedCount = 0
+    var skippedCount = 0
+    var txOpen = false
 
+    func beginTx() {
+        if !txOpen {
+            sqlite3_exec(outDb, "BEGIN IMMEDIATE;", nil, nil, nil)
+            txOpen = true
+        }
+    }
+    func commitTx() {
+        if txOpen {
+            sqlite3_exec(outDb, "COMMIT;", nil, nil, nil)
+            txOpen = false
+        }
+    }
+
+    printJson([
+        "type": "progress",
+        "current": 0,
+        "total": pending.count,
+        "rate": 0,
+        "detail": "正在分析 \(pending.count) 首新增曲目…",
+    ])
+
+    beginTx()
     for (idx, tr) in pending.enumerated() {
         let durSec = Double(tr.durationMs ?? 180_000) / 1000.0
         let offsets: [Double] = durSec > 45.0 ? [durSec * 0.2, durSec * 0.5, durSec * 0.78] : [0.0]
@@ -869,7 +1258,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
         var lastDsp = AudiophileDspProfile()
 
         for off in offsets {
-            guard let pcm = decodeAudioSlice48kStereo(ffmpegPath: ffmpegPath, audioPath: tr.fullPath, startSec: off) else { continue }
+            guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off) else { continue }
             let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
             if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
                 vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
@@ -877,7 +1266,32 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
                 lastDsp = dsp
             }
         }
-        guard sliceCount > 0 else { continue }
+        // Fallback: if seeking past unknown/shorter duration failed, retry once from 0.0s
+        if sliceCount == 0 && (offsets.first ?? 0.0) > 0.0 {
+            if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: 0.0) {
+                let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
+                if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
+                    vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
+                    sliceCount += 1
+                    lastDsp = dsp
+                }
+            }
+        }
+        guard sliceCount > 0 else {
+            skippedCount += 1
+            if (idx + 1) % 10 == 0 || idx + 1 == pending.count {
+                let elapsed = max(0.01, Date().timeIntervalSince(tStart))
+                let rate = Double(idx + 1) / elapsed
+                printJson([
+                    "type": "progress",
+                    "current": idx + 1,
+                    "total": pending.count,
+                    "rate": round(rate * 100) / 100,
+                    "detail": "已入库 \(indexedCount) 首（跳过 \(skippedCount)）· \(tr.artist) - \(tr.title)",
+                ])
+            }
+            continue
+        }
         l2Normalize(&accumEmb)
 
         // Append FP16 vector (1024 bytes)
@@ -935,15 +1349,38 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, ffmpegPath: String, limit:
 
         nextRow += 1
         indexedCount += 1
-        let elapsed = max(0.01, Date().timeIntervalSince(tStart))
-        let rate = Double(indexedCount) / elapsed
+        if indexedCount % 25 == 0 {
+            commitTx()
+            try? binHandle.synchronize()
+            beginTx()
+        }
+        if indexedCount <= 5 || indexedCount % 5 == 0 || idx + 1 == pending.count {
+            let elapsed = max(0.01, Date().timeIntervalSince(tStart))
+            let rate = Double(indexedCount) / elapsed
+            let skipText = skippedCount > 0 ? "（跳过 \(skippedCount)）" : ""
+            printJson([
+                "type": "progress",
+                "current": idx + 1,
+                "total": pending.count,
+                "rate": round(rate * 100) / 100,
+                "detail": "已入库 \(indexedCount) 首\(skipText) · \(tr.artist) - \(tr.title)",
+            ])
+        }
+    }
+    commitTx()
+    try? binHandle.synchronize()
+
+    if indexedCount == 0 {
+        // Avoid publishing an identical empty staging copy if nothing decoded
+        try? binHandle.close()
+        sqlite3_close(outDb)
+        outDb = nil
+        try? FileManager.default.removeItem(at: stagingDir)
         printJson([
-            "type": "progress",
-            "current": idx + 1,
-            "total": pending.count,
-            "rate": round(rate * 100) / 100,
-            "detail": "\(tr.artist) - \(tr.title)",
+            "type": "error",
+            "message": "本次待索引 \(pending.count) 首均未能解码（跳过 \(skippedCount) 首），请检查音频挂载盘或格式支持",
         ])
+        return 1
     }
 
     // 4. Write manifest.json and atomically swap current.json
@@ -1031,7 +1468,7 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
     printJson([
         "ok": allOk,
-        "version": "7.1.2",
+        "version": "7.1.3",
         "backend": "coreml-ane",
         "checks": checks,
     ])
@@ -1072,18 +1509,65 @@ if args.contains("--encode-text") {
     }
 }
 
+if args.contains("--decode-test") {
+    guard let audioPath = argValue("--decode-test"), !audioPath.isEmpty else {
+        printJson(["ok": false, "error": "Missing audio file path for --decode-test"])
+        exit(1)
+    }
+    let startSec = Double(argValue("--start") ?? "10.0") ?? 10.0
+    let decoders = AudioDecoderPaths.resolve(
+        cliFfmpeg: argValue("--ffmpeg"),
+        cliDsdFfmpeg: argValue("--dsd-ffmpeg"),
+        cliCueFfmpeg: argValue("--cue-ffmpeg")
+    )
+    let t0 = Date()
+    let decoded = decodeAudioSlice48kStereo(decoders: decoders, audioPath: audioPath, startSec: startSec)
+        ?? (startSec > 0 ? decodeAudioSlice48kStereo(decoders: decoders, audioPath: audioPath, startSec: 0.0) : nil)
+    let elapsedMs = round(Date().timeIntervalSince(t0) * 10000) / 10
+    guard let pcm = decoded else {
+        printJson([
+            "ok": false,
+            "path": audioPath,
+            "dsdFfmpeg": decoders.dsdFfmpeg ?? "",
+            "cueFfmpeg": decoders.cueFfmpeg ?? "",
+            "systemFfmpeg": decoders.systemFfmpeg ?? "",
+            "elapsedMs": elapsedMs,
+            "error": "All audio decoder tiers returned nil",
+        ])
+        exit(1)
+    }
+    var sumSq: Float = 0
+    vDSP_svesq(pcm.mono, 1, &sumSq, vDSP_Length(pcm.mono.count))
+    let rms = sqrtf(max(1e-12, sumSq / Float(max(1, pcm.mono.count))))
+    let rmsDb = round(20.0 * log10f(rms) * 10) / 10
+    printJson([
+        "ok": true,
+        "path": audioPath,
+        "backend": pcm.backend,
+        "frames": pcm.mono.count,
+        "sampleRate": 48000,
+        "rmsDb": rmsDb,
+        "elapsedMs": elapsedMs,
+    ])
+    exit(0)
+}
+
 if args.contains("--index-incremental") {
     guard let dataDirStr = argValue("--data-dir"), let modelDirStr = argValue("--model-dir") else {
         printJson(["type": "error", "message": "Missing --data-dir or --model-dir"])
         exit(1)
     }
-    let ffmpeg = argValue("--ffmpeg") ?? "/opt/homebrew/bin/ffmpeg"
+    let decoders = AudioDecoderPaths.resolve(
+        cliFfmpeg: argValue("--ffmpeg"),
+        cliDsdFfmpeg: argValue("--dsd-ffmpeg"),
+        cliCueFfmpeg: argValue("--cue-ffmpeg")
+    )
     let limit = Int(argValue("--limit") ?? "0") ?? 0
     let remapOnly = args.contains("--remap-legacy-only")
     exit(runIncrementalIndex(
         dataDir: URL(fileURLWithPath: dataDirStr),
         modelDir: URL(fileURLWithPath: modelDirStr),
-        ffmpegPath: ffmpeg,
+        decoders: decoders,
         limit: limit,
         remapOnly: remapOnly
     ))

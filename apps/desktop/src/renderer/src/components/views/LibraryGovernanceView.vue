@@ -1027,7 +1027,7 @@ onMounted(() => {
         </div>
         <h3>同步歌词补齐（.lrc）</h3>
         <p>
-          已有同名歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首 · 待补 {{ health.missingLyricsCount.toLocaleString() }} 首（LRCLIB 精确时长校验，绝不覆盖已有 .lrc）。
+          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首 · 待补 {{ health.missingLyricsCount.toLocaleString() }} 首（LRCLIB 精确时长校验，默认存入 Mousa 私有歌词库，绝不改写源目录）。
         </p>
         <div v-if="lyricsBatchJob?.state === 'running'" class="gov-progress-track" role="progressbar" :aria-valuenow="lyricsBatchPct" aria-valuemin="0" aria-valuemax="100">
           <div class="gov-progress-fill" :style="{ width: `${lyricsBatchPct}%` }"></div>

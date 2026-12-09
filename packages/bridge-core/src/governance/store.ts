@@ -61,6 +61,13 @@ export interface PrimaryEditionRecord {
   updatedAt: number;
 }
 
+export interface LyricsOverrideRecord {
+  trackId: string;
+  lrcText: string;
+  sourceLabel: string;
+  updatedAt: number;
+}
+
 export function normalizeArtistAliasKey(raw: string): string {
   return raw
     .normalize('NFKC')
@@ -290,6 +297,13 @@ export class LibraryGovernanceStore {
       CREATE TABLE IF NOT EXISTS governance_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS lyrics_overrides (
+        track_id TEXT PRIMARY KEY,
+        lrc_text TEXT NOT NULL,
+        source_label TEXT NOT NULL DEFAULT 'LRCLIB',
         updated_at INTEGER NOT NULL
       ) STRICT;
     `);
@@ -887,5 +901,36 @@ export class LibraryGovernanceStore {
       INSERT INTO governance_settings (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(key, value, Date.now());
+  }
+
+  upsertLyricsOverride(rec: LyricsOverrideRecord): void {
+    this.db.prepare(`
+      INSERT INTO lyrics_overrides (track_id, lrc_text, source_label, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET
+        lrc_text = excluded.lrc_text,
+        source_label = excluded.source_label,
+        updated_at = excluded.updated_at
+    `).run(rec.trackId, rec.lrcText, rec.sourceLabel, rec.updatedAt);
+  }
+
+  getLyricsOverride(trackId: string): LyricsOverrideRecord | undefined {
+    const row = this.db.prepare(
+      'SELECT track_id, lrc_text, source_label, updated_at FROM lyrics_overrides WHERE track_id = ?',
+    ).get(trackId) as { track_id: string; lrc_text: string; source_label: string; updated_at: number } | undefined;
+    if (!row) return undefined;
+    return {
+      trackId: row.track_id,
+      lrcText: row.lrc_text,
+      sourceLabel: row.source_label,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  getAllLyricsOverrideIds(): Set<string> {
+    const rows = this.db.prepare('SELECT track_id FROM lyrics_overrides').all() as Array<{ track_id: string }>;
+    const set = new Set<string>();
+    for (const r of rows) set.add(r.track_id);
+    return set;
   }
 }
