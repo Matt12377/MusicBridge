@@ -33,6 +33,7 @@ import { readDatasetWorkbenchNativeConfiguration } from './dataset-owner-bootstr
 import { createLocalWorkbenchService, createLocalWorkbenchNameMainBridge, createLocalWorkbenchMainAssembly, createLocalWorkbenchManagementBoundary, createLocalWorkbenchTransportOwner, LocalWorkbenchMainBoundaryError, type LocalWorkbenchOwnerPorts, type LocalWorkbenchRootMainAuthor } from './local-library-workbench/service.js'
 import { installLocalArtworkHandlers } from './local-artwork-ipc.js'
 import { installAudioEngineHandlers } from './audio-engine-ipc.js'
+import { installAcousticsHandlers } from './acoustics-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
@@ -144,6 +145,7 @@ import {
   safeStorage,
   session,
   shell,
+  systemPreferences,
   Tray,
   utilityProcess,
 } from 'electron'
@@ -2462,6 +2464,48 @@ function registerIpcHandlers(
       return { canceled: res.canceled, filePaths: res.filePaths }
     },
   })
+  installAcousticsHandlers({
+    handle: (channel, handler) => registerPerformanceHandler(channel, handler),
+    invokeCore,
+    requireTrusted: requireTrustedRenderer,
+    fail: (code, message) => publicIpcFailure(code, message),
+    supervisor,
+    pickCalibrationDialog: async (event) => {
+      const target = requireTrustedRenderer(event)
+      if (event.senderFrame !== target.webContents.mainFrame) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '仅允许主页面触发麦克风校准文件选择器。')
+      }
+      const res = await dialog.showOpenDialog(target, {
+        title: '选择测量麦克风校准文件（.cal / .txt / .csv）',
+        properties: ['openFile'],
+        filters: [{ name: '麦克风校准文件', extensions: ['cal', 'txt', 'csv'] }],
+      })
+      return { canceled: res.canceled, filePaths: res.filePaths }
+    },
+    pickExportDirectoryDialog: async (event) => {
+      const target = requireTrustedRenderer(event)
+      if (event.senderFrame !== target.webContents.mainFrame) {
+        return publicIpcFailure('INVALID_IPC_REQUEST', '仅允许主页面触发声学报告导出目录选择器。')
+      }
+      const res = await dialog.showOpenDialog(target, {
+        title: '选择声学测量结果导出目录',
+        properties: ['openDirectory', 'createDirectory'],
+      })
+      return { canceled: res.canceled, filePaths: res.filePaths }
+    },
+    ensureMicrophoneAccess: async () => {
+      if (process.platform !== 'darwin' || typeof systemPreferences?.getMediaAccessStatus !== 'function') {
+        return 'unknown'
+      }
+      const status = systemPreferences.getMediaAccessStatus('microphone')
+      if (status === 'granted') return 'granted'
+      if (status === 'not-determined' && typeof systemPreferences.askForMediaAccess === 'function') {
+        const ok = await systemPreferences.askForMediaAccess('microphone').catch(() => false)
+        return ok ? 'granted' : 'denied'
+      }
+      return status === 'denied' || status === 'restricted' ? status : 'unknown'
+    },
+  })
   registerPerformanceHandler('roon:list-zones', (event) =>
     invokeCore(event, () => supervisor.request('roon.listZones', {})),
   )
@@ -3450,6 +3494,18 @@ async function bootstrap(): Promise<void> {
         }
         return { ok: false, message: '当前 Roon 区域暂不支持直接投送此曲目。' }
       },
+    },
+    acousticsPort: {
+      getSnapshot: () => supervisor.request('acoustics.getSnapshot', {}).catch(() => null),
+      remoteChallengeAck: (request) => supervisor.request('acoustics.remoteChallengeAck', request),
+      confirmPoint: (request) => supervisor.request('acoustics.confirmPoint', request),
+      stop: (request) => supervisor.request('acoustics.stop', request),
+      switchAuditionArm: (arm) => supervisor.request('acoustics.switchAuditionArm', { arm }),
+      recordAuditionPreference: (preference, note) =>
+        supervisor.request('acoustics.recordAuditionPreference', note === undefined ? { preference } : { preference, note }),
+      startReverification: (request) => supervisor.request('acoustics.startReverification', request),
+      renewRemoteControl: (generation, deviceId) =>
+        supervisor.request('acoustics.renewRemoteControl', { generation, deviceId }),
     },
     daily35Port: {
       listHearts: (request) => supervisor.request('mousaDaily35.heartsList', request),

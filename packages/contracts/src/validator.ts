@@ -8,6 +8,13 @@ import {
   isAudioEngineInternalCommand,
   isAudioEngineSnapshot,
 } from './audio-engine.js';
+import {
+  isAcousticsCommand,
+  isAcousticsCommandPayload,
+  isAcousticsCommandResult,
+  isAcousticsInternalCommand,
+  isAcousticsSnapshot,
+} from './acoustics.js';
 import { isPreviewReferenceArchiveCatalogRequest, isImportReferenceArchiveCatalogRequest } from './reference-catalog.js';
 import { isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalArtworkCommandPayload, isLocalArtworkCommandResult } from './local-artwork.js';
 import { isLocalLegacyLinksCommand, isLocalLegacyLinksCommandPayload, isLocalLegacyLinksCommandResult, localLegacyRecord, localLegacyLinksDataSnapshot } from './local-legacy-links.js';
@@ -1073,6 +1080,7 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (isMousaDaily35Command(command)) return isMousaDaily35CommandPayload(command, payload);
   if (isLibraryGovernanceCommand(command)) return isLibraryGovernanceCommandPayload(command, payload);
   if (isAudioEngineCommand(command)) return isAudioEngineCommandPayload(command, payload);
+  if (isAcousticsCommand(command)) return isAcousticsCommandPayload(command, payload);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandPayload(command, payload);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandPayload(command, payload);
   if (isLocalArtworkCommand(command)) return isLocalArtworkCommandPayload(command,payload);
@@ -1730,6 +1738,7 @@ function isCommandResult(
   if (isMousaDaily35Command(command)) return isMousaDaily35CommandResult(command, value);
   if (isLibraryGovernanceCommand(command)) return isLibraryGovernanceCommandResult(command, value);
   if (isAudioEngineCommand(command)) return (allowInternalResult || !isAudioEngineInternalCommand(command)) && isAudioEngineCommandResult(command, value);
+  if (isAcousticsCommand(command)) return (allowInternalResult || !isAcousticsInternalCommand(command)) && isAcousticsCommandResult(command, value);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandResult(command, value);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandResult(command, value);
   if (isLocalArtworkCommand(command)) return (allowInternalResult || !isLocalArtworkInternalCommand(command)) && isLocalArtworkCommandResult(command,value);
@@ -2115,6 +2124,8 @@ function isEventPayload(event: IpcEventName, payload: unknown): boolean {
       return hasOnlyKeys(payload, ['state']) && isLocalLyricsMatchSnapshot(payload.state);
     case 'audioEngine.changed':
       return hasOnlyKeys(payload, ['state']) && isAudioEngineSnapshot(payload.state);
+    case 'acoustics.changed':
+      return hasOnlyKeys(payload, ['state']) && isAcousticsSnapshot(payload.state);
   }
 }
 
@@ -2169,6 +2180,7 @@ function validateRequest(input: unknown, internal: boolean): ValidationResult<Ip
     || !isCommandOutboxDatasetId(input.expectedDatasetId)
     || !hasOnlyKeys(input, ['version','id','command','payload','expectedDatasetId','performanceTrace']))) return invalidRequest();
   if (!internal && typeof observedCommand === 'string' && isAudioEngineInternalCommand(observedCommand)) return invalidRequest();
+  if (!internal && typeof observedCommand === 'string' && isAcousticsInternalCommand(observedCommand)) return invalidRequest();
 
   if (input.version !== IPC_VERSION) {
     return {

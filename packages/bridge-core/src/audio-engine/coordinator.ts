@@ -4,6 +4,7 @@ import type {
   AudioEngineSnapshot,
   AudioEngineTelemetry,
   AudioLoudnessStatus,
+  AudioRoomCorrectionRuntimeConfig,
   AudioSavePresetRequest,
   AudioUpnpAddManualRequest,
 } from '@music-bridge/contracts';
@@ -142,6 +143,32 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
       this.recordingPureDirectLocked = false;
       this.nativeAdapter.setRecordingLockHeld(false);
     }
+    this.pushConfigToActiveBackend(this.getEffectiveConfig());
+    this.emitSnapshotNow();
+  }
+
+  isRecordingPureDirectLocked(): boolean {
+    return this.recordingPureDirectLocked;
+  }
+
+  /** Apply or update Mousa 7.0 room correction overlay (audition / reverification / daily binding) cleanly. */
+  applyRoomCorrectionRuntime(roomCorrection: AudioRoomCorrectionRuntimeConfig | undefined): void {
+    const cur = this.store.getConfig();
+    const next: AudioDspConfig = roomCorrection
+      ? { ...cur, roomCorrection }
+      : (() => {
+          const copy = { ...cur };
+          delete copy.roomCorrection;
+          return copy;
+        })();
+    this.store.updateConfig(next);
+    this.pushConfigToActiveBackend(this.getEffectiveConfig());
+    this.emitSnapshotNow();
+  }
+
+  /** Atomically restore a saved pre-audition DSP config snapshot. */
+  restoreDspConfigSnapshot(config: AudioDspConfig): void {
+    this.store.updateConfig(config);
     this.pushConfigToActiveBackend(this.getEffectiveConfig());
     this.emitSnapshotNow();
   }

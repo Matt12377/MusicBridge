@@ -69,19 +69,31 @@ PeqFilterType parseFilterType(const std::string& s) {
   return PeqFilterType::Peaking;
 }
 
+PeqChannel parsePeqChannel(const std::string& s) {
+  if (s == "left") return PeqChannel::Left;
+  if (s == "right") return PeqChannel::Right;
+  return PeqChannel::Stereo;
+}
+
+PeqBandSpec parsePeqBandSpec(const json::Value& b, PeqChannel defaultChannel = PeqChannel::Stereo) {
+  PeqBandSpec spec;
+  spec.channel = defaultChannel;
+  if (const auto* x = b.get("enabled")) spec.enabled = x->asBool(true);
+  if (const auto* x = b.get("type")) spec.type = parseFilterType(x->asString("peaking"));
+  if (const auto* x = b.get("frequencyHz")) spec.frequencyHz = x->asDouble(1000.0);
+  if (const auto* x = b.get("gainDb")) spec.gainDb = x->asDouble(0.0);
+  if (const auto* x = b.get("q")) spec.q = x->asDouble(1.0);
+  if (const auto* x = b.get("channel")) spec.channel = parsePeqChannel(x->asString("stereo"));
+  return spec;
+}
+
 DspConfig parseDspConfig(const json::Value& obj) {
   DspConfig cfg;
   if (const auto* v = obj.get("pureDirect")) cfg.pureDirect = v->asBool(false);
   if (const auto* v = obj.get("peqEnabled")) cfg.peqEnabled = v->asBool(false);
   if (const auto* bands = obj.get("peqBands"); bands && bands->isArray()) {
     for (const auto& b : bands->asArray()) {
-      PeqBandSpec spec;
-      if (const auto* x = b.get("enabled")) spec.enabled = x->asBool(true);
-      if (const auto* x = b.get("type")) spec.type = parseFilterType(x->asString("peaking"));
-      if (const auto* x = b.get("frequencyHz")) spec.frequencyHz = x->asDouble(1000.0);
-      if (const auto* x = b.get("gainDb")) spec.gainDb = x->asDouble(0.0);
-      if (const auto* x = b.get("q")) spec.q = x->asDouble(1.0);
-      cfg.peqBands.push_back(spec);
+      cfg.peqBands.push_back(parsePeqBandSpec(b, PeqChannel::Stereo));
     }
   }
   if (const auto* v = obj.get("loudnessEnabled")) cfg.loudnessEnabled = v->asBool(false);
@@ -129,6 +141,22 @@ DspConfig parseDspConfig(const json::Value& obj) {
   if (const auto* v = obj.get("convolutionEnabled")) cfg.convolutionEnabled = v->asBool(false);
   if (const auto* v = obj.get("convolutionIrPath")) cfg.convolutionIrPath = v->asString();
   if (const auto* v = obj.get("convolutionPreGainDb")) cfg.convolutionPreGainDb = v->asDouble(0.0);
+  if (const auto* rc = obj.get("roomCorrection"); rc && rc->isObject()) {
+    if (const auto* v = rc->get("enabled")) cfg.roomCorrection.enabled = v->asBool(false);
+    if (const auto* v = rc->get("bypassed")) cfg.roomCorrection.bypassed = v->asBool(false);
+    if (const auto* v = rc->get("designDigest")) cfg.roomCorrection.designDigest = v->asString();
+    if (const auto* v = rc->get("fixedHeadroomDb")) cfg.roomCorrection.fixedHeadroomDb = v->asDouble(0.0);
+    if (const auto* lb = rc->get("leftBands"); lb && lb->isArray()) {
+      for (const auto& b : lb->asArray()) {
+        cfg.roomCorrection.leftBands.push_back(parsePeqBandSpec(b, PeqChannel::Left));
+      }
+    }
+    if (const auto* rb = rc->get("rightBands"); rb && rb->isArray()) {
+      for (const auto& b : rb->asArray()) {
+        cfg.roomCorrection.rightBands.push_back(parsePeqBandSpec(b, PeqChannel::Right));
+      }
+    }
+  }
   return cfg;
 }
 
@@ -360,6 +388,10 @@ class AudioEngineDaemon {
        << ",\"peqActive\":" << ((dopActive ? false : t.peqActive) ? "true" : "false")
        << ",\"loudnessActive\":" << ((dopActive ? false : t.loudnessActive) ? "true" : "false")
        << ",\"convolutionActive\":" << ((dopActive ? false : t.convolutionActive) ? "true" : "false")
+       << ",\"roomCorrectionActive\":" << ((dopActive ? false : t.roomCorrectionActive) ? "true" : "false")
+       << ",\"roomCorrectionDesignDigest\":" << (t.roomCorrectionDesignDigest.empty() ? "null" : json::escape(t.roomCorrectionDesignDigest))
+       << ",\"roomCorrectionExecutionDigest\":" << (t.roomCorrectionExecutionDigest.empty() ? "null" : json::escape(t.roomCorrectionExecutionDigest))
+       << ",\"roomCorrectionFixedLatencyFrames\":" << t.roomCorrectionFixedLatencyFrames
        << ",\"appliedHeadroomDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedHeadroomDb)
        << ",\"appliedLevelingDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedLevelingDb)
        << ",\"peakDbLeft\":" << json::formatDouble(t.peakDbLeft)

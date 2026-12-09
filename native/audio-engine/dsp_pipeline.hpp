@@ -20,12 +20,28 @@ enum class PeqFilterType {
   HighPass,
 };
 
+enum class PeqChannel {
+  Stereo,
+  Left,
+  Right,
+};
+
 struct PeqBandSpec {
   bool enabled = true;
   PeqFilterType type = PeqFilterType::Peaking;
   double frequencyHz = 1000.0;
   double gainDb = 0.0;
   double q = 1.0;
+  PeqChannel channel = PeqChannel::Stereo;
+};
+
+struct RoomCorrectionConfig {
+  bool enabled = false;
+  bool bypassed = false;
+  std::string designDigest;
+  double fixedHeadroomDb = 0.0;
+  std::vector<PeqBandSpec> leftBands;
+  std::vector<PeqBandSpec> rightBands;
 };
 
 enum class LoudnessMode {
@@ -86,6 +102,9 @@ struct DspConfig {
   bool convolutionEnabled = false;
   std::string convolutionIrPath;
   double convolutionPreGainDb = 0.0;
+
+  // Mousa 7.0 Room Correction (independent L/R 64-bit TDF-II PEQ, mutually exclusive with legacy tone/conv/loudness).
+  RoomCorrectionConfig roomCorrection;
 };
 
 struct DspTelemetry {
@@ -97,6 +116,10 @@ struct DspTelemetry {
   bool convolutionActive = false;
   bool peqActive = false;
   bool loudnessActive = false;
+  bool roomCorrectionActive = false;
+  std::string roomCorrectionDesignDigest;
+  std::string roomCorrectionExecutionDigest;
+  size_t roomCorrectionFixedLatencyFrames = 0;
 };
 
 struct BiquadCoeffs {
@@ -118,7 +141,11 @@ struct BiquadState {
 };
 
 BiquadCoeffs computeBiquadCoeffs(PeqFilterType type, double sampleRate, double freqHz, double gainDb, double q) noexcept;
+bool isBiquadStableAndFinite(const BiquadCoeffs& c) noexcept;
 double evaluateBiquadMagnitudeDb(const BiquadCoeffs& c, double sampleRate, double freqHz) noexcept;
+std::string computeRoomPeqExecutionDigest(uint32_t sampleRateHz, double fixedHeadroomDb,
+                                          const std::vector<BiquadCoeffs>& leftCoeffs,
+                                          const std::vector<BiquadCoeffs>& rightCoeffs);
 
 // Apple AudioToolbox Mastering-grade 64-bit stereo streaming sample-rate converter (>140 dB SNR).
 class MasteringResampler64 {
@@ -276,12 +303,16 @@ class DspPipeline64 {
     bool peqActive = false;
     bool loudnessActive = false;
     bool convolutionActive = false;
+    bool roomCorrectionActive = false;
+    std::string roomCorrectionDesignDigest;
+    std::string roomCorrectionExecutionDigest;
     double preGainDb = 0.0;        // Leveling + Headroom + Convolution PreGain
     double postVolumeDb = 0.0;     // Software volume (applied post-convolution!)
     double appliedHeadroomDb = 0.0;
     double appliedLevelingDb = 0.0;
     DitherMode ditherMode = DitherMode::Tpdf;
-    std::vector<BiquadCoeffs> peqFilters;
+    std::vector<BiquadCoeffs> peqFiltersL;
+    std::vector<BiquadCoeffs> peqFiltersR;
     std::vector<BiquadCoeffs> loudnessFilters;
   };
 
@@ -294,6 +325,11 @@ class DspPipeline64 {
 
   PreparedIr buildIrOffLock(const std::string& irPath, uint32_t sampleRateHz);
   ActiveParams buildParams(const DspConfig& cfg, uint32_t sr, bool hasConvolver, double irPeakGainDb) const;
+  void applyFilterBankMono(const std::vector<BiquadCoeffs>& coeffs, std::vector<BiquadState>& states,
+                           double* samples, size_t frames);
+  void applyFilterBankStereoSplit(const std::vector<BiquadCoeffs>& coeffsL, const std::vector<BiquadCoeffs>& coeffsR,
+                                  std::vector<BiquadState>& statesL, std::vector<BiquadState>& statesR,
+                                  double* left, double* right, size_t frames);
   void applyFilterBank(const std::vector<BiquadCoeffs>& coeffs, std::vector<BiquadState>& statesL,
                        std::vector<BiquadState>& statesR, double* left, double* right, size_t frames);
   void runGainRampDb(double& curDb, double targetDb, bool hardMute, double* left, double* right, size_t frames) const noexcept;

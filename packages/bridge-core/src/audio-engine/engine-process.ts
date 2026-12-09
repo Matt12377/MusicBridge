@@ -64,6 +64,10 @@ export interface NativeEngineRawTelemetry {
   peqActive: boolean;
   loudnessActive: boolean;
   convolutionActive: boolean;
+  roomCorrectionActive?: boolean;
+  roomCorrectionDesignDigest?: string | null;
+  roomCorrectionExecutionDigest?: string | null;
+  roomCorrectionFixedLatencyFrames?: number;
   appliedHeadroomDb: number;
   appliedLevelingDb: number;
   peakDbLeft: number;
@@ -96,6 +100,7 @@ export function serializeDspForNative(
       frequencyHz: b.frequencyHz,
       gainDb: b.gainDb,
       q: b.q,
+      ...(b.channel ? { channel: b.channel } : {}),
     })),
     loudnessEnabled: config.loudness.enabled,
     loudnessMode: config.loudness.mode,
@@ -114,6 +119,32 @@ export function serializeDspForNative(
     convolutionEnabled: config.convolution.enabled && resolvedIrPath !== null,
     convolutionIrPath: resolvedIrPath ?? '',
     convolutionPreGainDb: config.convolution.preGainDb,
+    ...(config.roomCorrection
+      ? {
+          roomCorrection: {
+            enabled: config.roomCorrection.enabled,
+            bypassed: config.roomCorrection.bypassed,
+            designDigest: config.roomCorrection.designDigest ?? '',
+            fixedHeadroomDb: config.roomCorrection.fixedHeadroomDb,
+            leftBands: config.roomCorrection.leftBands.map((b) => ({
+              enabled: b.enabled,
+              type: b.type,
+              frequencyHz: b.frequencyHz,
+              gainDb: b.gainDb,
+              q: b.q,
+              channel: 'left',
+            })),
+            rightBands: config.roomCorrection.rightBands.map((b) => ({
+              enabled: b.enabled,
+              type: b.type,
+              frequencyHz: b.frequencyHz,
+              gainDb: b.gainDb,
+              q: b.q,
+              channel: 'right',
+            })),
+          },
+        }
+      : {}),
   };
 }
 
@@ -176,7 +207,26 @@ export function buildSignalPathStages(
       });
     }
 
-    if (raw.peqActive) {
+    if (raw.roomCorrectionActive) {
+      const lCount = config.roomCorrection?.leftBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
+      const rCount = config.roomCorrection?.rightBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
+      const digestShort = raw.roomCorrectionExecutionDigest ? ` · ${raw.roomCorrectionExecutionDigest.slice(0, 14)}` : '';
+      stages.push({
+        id: 'room-correction',
+        label: '听音室 64-bit 房间校正 (原声保护)',
+        detail: `L ${lCount} 段 / R ${rCount} 段 · 固定延迟 0 帧${digestShort}`,
+        kind: 'dsp',
+        quality: 'enhanced',
+      });
+    } else if (config.roomCorrection?.enabled && config.roomCorrection.bypassed) {
+      stages.push({
+        id: 'room-correction-bypass',
+        label: '听音室房间校正（已旁路）',
+        detail: config.roomCorrection.bypassReason ?? '保持安全衰减旁路',
+        kind: 'dsp',
+        quality: 'warning',
+      });
+    } else if (raw.peqActive) {
       const activeCount = countActivePeqBands(config);
       stages.push({
         id: 'peq',

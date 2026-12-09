@@ -8,6 +8,9 @@ export const AUDIO_PEQ_FILTER_TYPES = [
 
 export type AudioPeqFilterType = (typeof AUDIO_PEQ_FILTER_TYPES)[number];
 
+export const AUDIO_PEQ_CHANNELS = ['stereo', 'left', 'right'] as const;
+export type AudioPeqChannel = (typeof AUDIO_PEQ_CHANNELS)[number];
+
 export interface AudioPeqBand {
   id: string;
   enabled: boolean;
@@ -15,11 +18,59 @@ export interface AudioPeqBand {
   frequencyHz: number;
   gainDb: number;
   q: number;
+  /** 声道归属；缺省等价于 'stereo'，向后兼容旧版预设。 */
+  channel?: AudioPeqChannel;
+  /** 房间校正中左右共用保护段的分组标识。 */
+  sharedGroupId?: string | null;
 }
 
 export interface AudioPeqConfig {
   enabled: boolean;
   bands: readonly AudioPeqBand[];
+}
+
+export const AUDIO_ROOM_CORRECTION_MODES = [
+  'off',
+  'temporary_audition',
+  'reverify_measurement',
+  'bound_daily',
+] as const;
+export type AudioRoomCorrectionMode = (typeof AUDIO_ROOM_CORRECTION_MODES)[number];
+
+export const AUDIO_ROOM_CORRECTION_SCOPES = [
+  'none',
+  'sweet_spot',
+  'sweet_spot_plus_holdout',
+  'full_5pt',
+] as const;
+export type AudioRoomCorrectionScope = (typeof AUDIO_ROOM_CORRECTION_SCOPES)[number];
+
+export const AUDIO_ROOM_CORRECTION_TELEMETRY_STATES = [
+  'off',
+  'saved',
+  'bound',
+  'loaded',
+  'active',
+  'bypassed',
+] as const;
+export type AudioRoomCorrectionTelemetryState =
+  (typeof AUDIO_ROOM_CORRECTION_TELEMETRY_STATES)[number];
+
+/** Mousa 7.0 听音室左右独立 64-bit PEQ 运行态配置（与旧音色预设互斥，固定缓冲 0 帧）。 */
+export interface AudioRoomCorrectionRuntimeConfig {
+  enabled: boolean;
+  bypassed: boolean;
+  bypassReason: string | null;
+  mode: AudioRoomCorrectionMode;
+  bindingId: string | null;
+  candidateId: string | null;
+  designDigest: string | null;
+  /** 按采样率（字符串如 "48000"）索引的系数执行摘要。 */
+  executionDigestsByRate: Readonly<Record<string, string>>;
+  fixedHeadroomDb: number;
+  leftBands: readonly AudioPeqBand[];
+  rightBands: readonly AudioPeqBand[];
+  verificationScope: AudioRoomCorrectionScope;
 }
 
 export const AUDIO_LOUDNESS_MODES = ['scene_tier', 'volume_dynamic'] as const;
@@ -105,6 +156,8 @@ export interface AudioDspConfig {
   volumeLeveling: AudioVolumeLevelingConfig;
   convolution: AudioConvolutionConfig;
   output: AudioOutputConfig;
+  /** 7.0 听音室左右独立 64-bit 房间校正层（可选，向后兼容 6.x 持久化档案）。 */
+  roomCorrection?: AudioRoomCorrectionRuntimeConfig;
 }
 
 export interface AudioDspPreset {
@@ -171,6 +224,11 @@ export interface AudioEngineTelemetry {
   peakDbRight: number;
   clippedSamples: number;
   stages: readonly AudioSignalPathStage[];
+  roomCorrectionState?: AudioRoomCorrectionTelemetryState;
+  roomCorrectionDesignDigest?: string | null;
+  roomCorrectionExecutionDigest?: string | null;
+  roomCorrectionBypassReason?: string | null;
+  roomCorrectionFixedLatencyFrames?: number;
 }
 
 export interface AudioLoudnessStatus {
@@ -619,13 +677,61 @@ function isDevicePresetBindings(value: unknown): value is Record<string, string>
 export function isAudioPeqBand(value: unknown): value is AudioPeqBand {
   return (
     rec(value) &&
+    hasOnlyKeys(value, ['id', 'enabled', 'type', 'frequencyHz', 'gainDb', 'q', 'channel', 'sharedGroupId']) &&
     strIn(value.id, 1, 64) &&
     typeof value.enabled === 'boolean' &&
     (AUDIO_PEQ_FILTER_TYPES as readonly unknown[]).includes(value.type) &&
     finiteIn(value.frequencyHz, 10, 24000) &&
     finiteIn(value.gainDb, -18, 18) &&
-    finiteIn(value.q, 0.1, 20)
+    finiteIn(value.q, 0.1, 20) &&
+    (value.channel === undefined || (AUDIO_PEQ_CHANNELS as readonly unknown[]).includes(value.channel)) &&
+    (value.sharedGroupId === undefined || nullableStr(value.sharedGroupId, 64))
   );
+}
+
+export function isAudioRoomCorrectionRuntimeConfig(value: unknown): value is AudioRoomCorrectionRuntimeConfig {
+  if (!rec(value)) return false;
+  if (
+    !hasOnlyKeys(value, [
+      'enabled',
+      'bypassed',
+      'bypassReason',
+      'mode',
+      'bindingId',
+      'candidateId',
+      'designDigest',
+      'executionDigestsByRate',
+      'fixedHeadroomDb',
+      'leftBands',
+      'rightBands',
+      'verificationScope',
+    ])
+  ) {
+    return false;
+  }
+  if (
+    typeof value.enabled !== 'boolean' ||
+    typeof value.bypassed !== 'boolean' ||
+    !nullableStr(value.bypassReason, 256) ||
+    !(AUDIO_ROOM_CORRECTION_MODES as readonly unknown[]).includes(value.mode) ||
+    !nullableStr(value.bindingId, 128) ||
+    !nullableStr(value.candidateId, 128) ||
+    !nullableStr(value.designDigest, 128) ||
+    !finiteIn(value.fixedHeadroomDb, -24, 0) ||
+    !Array.isArray(value.leftBands) ||
+    value.leftBands.length > 16 ||
+    !value.leftBands.every(isAudioPeqBand) ||
+    !Array.isArray(value.rightBands) ||
+    value.rightBands.length > 16 ||
+    !value.rightBands.every(isAudioPeqBand) ||
+    !(AUDIO_ROOM_CORRECTION_SCOPES as readonly unknown[]).includes(value.verificationScope)
+  ) {
+    return false;
+  }
+  if (!rec(value.executionDigestsByRate)) return false;
+  const entries = Object.entries(value.executionDigestsByRate);
+  if (entries.length > 16) return false;
+  return entries.every(([rate, digest]) => /^\d{4,7}$/u.test(rate) && strIn(digest, 8, 128));
 }
 
 export function isAudioLoudnessCurve(value: unknown): value is AudioLoudnessCurve {
@@ -702,6 +808,9 @@ export function isAudioDspConfig(value: unknown): value is AudioDspConfig {
     ![0, 192000, 384000, 768000].includes(output.maxSampleRateHz as number) ||
     !finiteIn(output.softwareVolumeDb, -80, 0)
   ) {
+    return false;
+  }
+  if (value.roomCorrection !== undefined && !isAudioRoomCorrectionRuntimeConfig(value.roomCorrection)) {
     return false;
   }
   return true;
@@ -797,7 +906,13 @@ export function isAudioEngineTelemetry(value: unknown): value is AudioEngineTele
     intIn(value.clippedSamples, 0, Number.MAX_SAFE_INTEGER) &&
     Array.isArray(value.stages) &&
     value.stages.length <= 32 &&
-    value.stages.every(isAudioSignalPathStage)
+    value.stages.every(isAudioSignalPathStage) &&
+    (value.roomCorrectionState === undefined ||
+      (AUDIO_ROOM_CORRECTION_TELEMETRY_STATES as readonly unknown[]).includes(value.roomCorrectionState)) &&
+    (value.roomCorrectionDesignDigest === undefined || nullableStr(value.roomCorrectionDesignDigest, 128)) &&
+    (value.roomCorrectionExecutionDigest === undefined || nullableStr(value.roomCorrectionExecutionDigest, 128)) &&
+    (value.roomCorrectionBypassReason === undefined || nullableStr(value.roomCorrectionBypassReason, 256)) &&
+    (value.roomCorrectionFixedLatencyFrames === undefined || intIn(value.roomCorrectionFixedLatencyFrames, 0, 65536))
   );
 }
 

@@ -8,7 +8,11 @@ import type { OptionalRustReadonlyManager } from '../../../../packages/bridge-co
 import { installCollectionReadonlyCoreBridge, type CollectionReadonlyCoreParent } from './collection-readonly-core-bridge.js'
 import { physicalResourceLocks } from '../../../../packages/bridge-core/src/stream/physical-resource-locks.js'
 import { createDatasetOwnerReadRevocation } from '../../../../packages/bridge-core/src/collection/dataset-owner-read-revocation.js'
-import { resolveDesktopAudioEngineBinaryPath, resolveDesktopCueFfmpegPath } from './audio-engine-binary.js'
+import {
+  resolveDesktopAcousticsEngineBinaryPath,
+  resolveDesktopAudioEngineBinaryPath,
+  resolveDesktopCueFfmpegPath,
+} from './audio-engine-binary.js'
 
 /** Rust 能力只由同进程可信源码显式传入，不从环境、父启动数据或公开 IPC 选择。 */
 export interface DesktopCoreHostOptions {
@@ -76,6 +80,7 @@ export function runDesktopCoreHost(options: DesktopCoreHostOptions = {}): Promis
         enableRoonLanMedia: true,
         audioEngine: {
           binaryPath: resolveDesktopAudioEngineBinaryPath(),
+          acousticsBinaryPath: resolveDesktopAcousticsEngineBinaryPath(),
           ffmpegPath: resolveDesktopCueFfmpegPath(),
         },
       })

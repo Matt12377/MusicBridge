@@ -10,6 +10,7 @@ export type ViewId =
   | 'coverdrop'
   | 'collection'
   | 'recording'
+  | 'listening-room'
   | 'personal-playlists'
   | 'search'
   | 'liked'
@@ -43,6 +44,7 @@ export type SidebarSource =
   | { type: 'coverdrop' }
   | { type: 'collection' }
   | { type: 'recording' }
+  | { type: 'listening-room' }
   | { type: 'personal-playlists' }
   | { type: 'liked' }
   | { type: 'mousa-hearts' }

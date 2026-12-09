@@ -18,6 +18,7 @@ import { createPreparationZipClient } from './preparation-zip-client.js'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { createMobileConnectionClient } from './mobile-connection-client.js'
 import { createAudioEngineClient } from './audio-engine-client.js'
+import { createAcousticsClient } from './acoustics-client.js'
 import type {
   RemoteCoreTunnelState,
   RoonImageResult,
@@ -510,9 +511,10 @@ contextBridge.exposeInMainWorld(
 if (process.argv?.includes('--music-bridge-mobile-settings=v1')) {
   contextBridge.exposeInMainWorld('musicBridgeMobile', Object.freeze(createMobileConnectionClient((channel, ...args) => invokePerformance(channel, ...args))))
 }
-// 可信 Main 明确交付版本化的原生音频引擎与 64-bit DSP 能力，旧 musicBridge 公共 API 保持原闭集。
+// 可信 Main 明确交付版本化的原生音频引擎与 64-bit DSP / 声学测量能力，旧 musicBridge 公共 API 保持原闭集。
 if (process.argv?.includes('--music-bridge-audio-engine=v1')) {
   contextBridge.exposeInMainWorld('musicBridgeAudio', Object.freeze(createAudioEngineClient((channel, ...args) => invokePerformance(channel, ...args))))
+  contextBridge.exposeInMainWorld('musicBridgeAcoustics', Object.freeze(createAcousticsClient((channel, ...args) => invokePerformance(channel, ...args))))
 }
 
 /** 布局变化只通知Main重新读取真实占位；不向Renderer暴露网页对象或坐标许可。 */

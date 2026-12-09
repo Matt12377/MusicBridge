@@ -22,6 +22,7 @@ import type { AppInfo } from '../../preload/api.js'
 import AlbumAmbientBackground from './components/AlbumAmbientBackground.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
 import AudioDspDrawer from './components/audio/AudioDspDrawer.vue'
+import ListeningRoomView from './components/acoustics/ListeningRoomView.vue'
 import { localPlaybackSeekAllowed } from './components/player/details.js'
 import HomeView from './components/HomeView.vue'
 import SafeArtwork from './components/SafeArtwork.vue'
@@ -1318,7 +1319,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-hub': '本地音乐', 'roon-hub': 'Roon 曲库', 'netease-hub': '网易云音乐',
-  'local-library': '本地音乐', 'library-governance': '曲库治理中心', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'personal-playlists': '个人歌单',
+  'local-library': '本地音乐', 'library-governance': '曲库治理中心', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'listening-room': '听音室', 'personal-playlists': '个人歌单',
   'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏', 'mousa-local-channel': '本地推荐歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
@@ -2618,7 +2619,7 @@ onUnmounted(() => {
       <div class="workspace-body" :class="{ 'is-immersive': isImmersiveNowPlaying }">
       <div ref="contentScroll" class="content-scroll" :class="{ 'is-immersive': isImmersiveNowPlaying, 'is-coverdrop': currentView === 'coverdrop' }">
         <StartupLibraryPreview v-if="!desktopReadReady && startupLibraryPreview && (currentView === 'home' || currentView === 'local-library')" :preview="startupLibraryPreview" :failed="startupFailed" />
-        <section v-else-if="!desktopReadReady && currentView !== 'home' && currentView !== 'diagnostics' && currentView !== 'settings'" class="view" aria-labelledby="preparation-view-heading">
+        <section v-else-if="!desktopReadReady && currentView !== 'home' && currentView !== 'diagnostics' && currentView !== 'settings' && currentView !== 'listening-room'" class="view" aria-labelledby="preparation-view-heading">
           <div class="view-heading"><div><p class="section-kicker">Mousa</p><h2 id="preparation-view-heading">{{ preparationViewTitle }}</h2><p class="lede">{{ startupFailed ? '当前页面尚未读取，可以继续切换页面查看状态。' : '已保留当前页面，准备完成后会读取真实资料。' }}</p></div></div>
         </section>
         <HomeView
@@ -2728,6 +2729,13 @@ onUnmounted(() => {
           @reservation-navigation-consumed="recordingReservationNavigation = undefined"
           @reload-required="recordingReloadRequired = true"
           @open-collection="openCollectionFromRecording"
+        />
+
+        <ListeningRoomView
+          v-else-if="currentView === 'listening-room'"
+          :zones="zones"
+          :selected-zone="selectedZone"
+          @open-audio-dsp="audioDspOpen = true"
         />
 
         <DailyRecommendationsView
@@ -3307,6 +3315,7 @@ onUnmounted(() => {
       @close="audioDspOpen = false"
       @select-zone="selectZone"
       @refresh-zones="loadZones"
+      @open-listening-room="navigateSource({ type: 'listening-room' })"
     />
 
   </main>

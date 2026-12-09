@@ -2,6 +2,7 @@ import { isMobileArtistSearchRequestTarget, type MobileArtistSearchBackend } fro
 import { isMobilePlaylistManageRequest, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
 import { isMobileCollectionRequest, type MobileCollectionBackend } from './mobile-collection-backend.js';
 import { isMobileRoonRemoteRequest, type MobileRoonRemoteBackend } from './mobile-roon-remote-backend.js'
+import { isMobileAcousticsRequest, type MobileAcousticsBackend } from './mobile-acoustics-backend.js'
 import { isMobileDaily35Request, type MobileDaily35Backend } from './mobile-daily35-backend.js';
 import type { MobilePairingBootstrapHttpBackend } from './mobile-pairing-bootstrap-http.js';
 import { isMobileConnectionHttpPath, type MobileConnectionHttpBackend } from './mobile-connection-http.js';
@@ -63,6 +64,7 @@ export interface MobileHttpsServerOptions {
   playlistManage?: MobilePlaylistManageBackend
   collection?: MobileCollectionBackend
   roonRemote?: MobileRoonRemoteBackend
+  acoustics?: MobileAcousticsBackend
   daily35?: MobileDaily35Backend
   artistSearch?: MobileArtistSearchBackend
   pairing?: MobilePairingBootstrapHttpBackend
@@ -430,6 +432,31 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
             query: target.query,
             headers,
             body,
+            accessToken: accessToken(headers),
+            signal: controller.signal,
+          }), controller.signal)
+          if (reply.body.byteLength > MOBILE_API_RESPONSE_MAX_BYTES) throw serviceFailure(503, 'BUSY')
+          if (reply.beforeSend) await withAbort(reply.beforeSend(), controller.signal)
+          if (closed || controller.signal.aborted || response.destroyed) throw serviceFailure(503, 'BUSY')
+          await output(response, reply, canReuseMobileHttp(request, bodyConsumed, controller.signal))
+          successfulResponse = reply.status >= 200 && reply.status < 300 && response.writableFinished
+          return
+        }
+        if (isMobileAcousticsRequest(request.method ?? '', target.path)) {
+          if (!options.acoustics) throw serviceFailure(404, 'INVALID_REQUEST')
+          if (controls.size >= MOBILE_HTTPS_LIMITS.concurrentRequests) throw serviceFailure(429, 'BUSY')
+          controls.add(controller)
+          socketTurn = socketGate.enter(request.socket, controller.signal)
+          await withAbort(socketTurn.ready, controller.signal)
+          const body = await readBody(request, headers, controller.signal, request.method === 'POST' ? MOBILE_JSON_REQUEST_MAX_BYTES : 0)
+          bodyConsumed = true
+          const reply = await withAbort(options.acoustics.dispatch({
+            method: request.method ?? '',
+            path: target.path,
+            query: target.query,
+            headers,
+            body,
+            remoteAddress: peer,
             accessToken: accessToken(headers),
             signal: controller.signal,
           }), controller.signal)

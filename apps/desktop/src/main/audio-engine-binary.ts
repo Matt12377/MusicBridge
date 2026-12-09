@@ -85,6 +85,48 @@ export function resolveDesktopAudioEngineBinaryPath(options?: {
   return null;
 }
 
+export function resolveDesktopAcousticsEngineBinaryPath(options?: {
+  packaged?: boolean;
+  resourcesPath?: string;
+}): string | null {
+  const resourcesPath = options?.resourcesPath ?? (typeof process.resourcesPath === 'string' ? process.resourcesPath : undefined);
+  const isPackaged = options?.packaged ?? looksLikePackagedResourcesPath(resourcesPath);
+
+  if (isPackaged) {
+    if (!resourcesPath) return null;
+    const root = path.join(resourcesPath, 'acoustics-engine', 'darwin-arm64');
+    const binaryPath = path.join(root, 'bin', 'mousa-acoustics-engine');
+    const manifestPath = path.join(root, 'manifest.json');
+    // Strictly pinned to Contents/Resources with manifest SHA-256 verification; ZERO cwd fallback!
+    return verifyPinnedBinary(binaryPath, manifestPath, true) ? binaryPath : null;
+  }
+
+  const roots: string[] = [];
+  if (resourcesPath) {
+    roots.push(path.join(resourcesPath, 'acoustics-engine', 'darwin-arm64'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    roots.push(
+      path.resolve(here, '../../native/acoustics-engine/darwin-arm64'),
+      path.resolve(here, '../../../native/acoustics-engine/darwin-arm64'),
+    );
+  } catch { /* ignore */ }
+  roots.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/acoustics-engine/darwin-arm64'),
+    path.resolve(process.cwd(), 'native/acoustics-engine/darwin-arm64'),
+  );
+
+  for (const root of roots) {
+    const binaryPath = path.join(root, 'bin', 'mousa-acoustics-engine');
+    const manifestPath = path.join(root, 'manifest.json');
+    if (existsSync(binaryPath) && verifyPinnedBinary(binaryPath, manifestPath, false)) {
+      return binaryPath;
+    }
+  }
+  return null;
+}
+
 export function resolveDesktopCueFfmpegPath(options?: {
   packaged?: boolean;
   resourcesPath?: string;

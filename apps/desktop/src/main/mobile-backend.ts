@@ -17,6 +17,7 @@ import { createMobileContentBackend } from './mobile-content-backend.js';
 import { createMobilePlaylistManageBackend, type MobilePlaylistManageBackend } from './mobile-playlist-manage-backend.js';
 import { createMobileCollectionBackend, type MobileCollectionBackend, type MobileCollectionPort } from './mobile-collection-backend.js';
 import { createMobileRoonRemoteBackend, type MobileRoonRemoteBackend, type MobileRoonRemotePort } from './mobile-roon-remote-backend.js';
+import { createMobileAcousticsBackend, type MobileAcousticsBackend, type MobileAcousticsPort } from './mobile-acoustics-backend.js';
 import { createMobileDaily35Backend, type MobileDaily35Backend, type MobileDaily35Port } from './mobile-daily35-backend.js';
 
 export type Mobile003Operation = 'getUIContentCapabilities';
@@ -39,6 +40,7 @@ export function createMobileBackend(options: {
   privateCloseDiagnostics?: boolean;
   collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
+  acousticsPort?: MobileAcousticsPort;
   daily35Port?: MobileDaily35Port;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
 }) {
@@ -134,6 +136,11 @@ export function createMobileBackend(options: {
   const roonRemoteBackend: MobileRoonRemoteBackend | undefined = options.roonRemotePort ? createMobileRoonRemoteBackend({
     auth: rawAuth,
     port: options.roonRemotePort,
+    assertCurrent: current,
+  }) : undefined;
+  const acousticsBackend: MobileAcousticsBackend | undefined = options.acousticsPort ? createMobileAcousticsBackend({
+    auth: rawAuth,
+    port: options.acousticsPort,
     assertCurrent: current,
   }) : undefined;
   const port: MobileCatalogReadPort = {
@@ -412,7 +419,7 @@ export function createMobileBackend(options: {
       } };
     },
   } : undefined;
-  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, collectionBackend, roonRemoteBackend, daily35Backend, artistSearchBackend,
+  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, collectionBackend, roonRemoteBackend, acousticsBackend, daily35Backend, artistSearchBackend,
     contentPort, serverId: options.serverId, datasetId: options.datasetId,
     activatePlayback(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.activate(origin); responseOrigin = origin; },
     registerPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.addOrigin(origin); },

@@ -11,6 +11,7 @@ import PlayerReferenceIcon from './player/PlayerReferenceIcon.vue'
 import type { ZoneLifecycleStatus } from '../zone-lifecycle.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
 import { useAudioEngine } from '../composables/useAudioEngine.js'
+import { useAcoustics } from '../composables/useAcoustics.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -40,6 +41,7 @@ const emit = defineEmits<{
 
 const mousaHeart = inject(mousaHeartKey, undefined)
 const audioEngine = useAudioEngine()
+const acoustics = useAcoustics()
 const audioDspStatusClass = computed(() => {
   if (audioEngine.telemetry.value.clippedSamples > 0) return 'is-clip'
   if (audioEngine.config.value.output.pureDirect || audioEngine.recordingPureDirectLocked.value) return 'is-pure'
@@ -164,6 +166,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
 
     <div class="player-meta">
       <button
+        v-if="acoustics.available.value && acoustics.isMeasurementActive.value"
+        type="button"
+        class="player-acoustics-stop-pill"
+        aria-label="听音室测量中，立即急停静音"
+        title="听音室声学测量 / 试听进行中，点击立即急停静音"
+        @click="acoustics.stop({ reason: 'player_bar_emergency_stop', onsiteConfirmedSilent: true })"
+      >
+        测量中 · 急停
+      </button>
+      <button
         v-if="audioEngine.available.value"
         type="button"
         class="player-inspector-button player-dsp-button"
@@ -207,5 +219,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
 .player-dsp-dot.is-clip {
   background: var(--mb-danger, #ff453a);
   box-shadow: 0 0 6px var(--mb-danger, #ff453a);
+}
+.player-acoustics-stop-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #ef4444;
+  background: #dc2626;
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
 }
 </style>

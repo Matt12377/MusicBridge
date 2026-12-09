@@ -352,7 +352,7 @@ function isLocalChannelSelected(channelId: MousaLocalChannelId): boolean {
 
 // ── 导航与点击行为（单展开手风琴，常驻稳定）──
 function selectSource(source: SidebarSource): void {
-  if (source.type === 'home' || source.type === 'recording') {
+  if (source.type === 'home' || source.type === 'recording' || source.type === 'listening-room') {
     openModule.value = null
   }
   emit('navigate', source)
@@ -820,6 +820,18 @@ watch(() => props.expanded, () => {
             :expanded="effectiveExpanded"
             :selected="!settingsActive && isSourceSelected('recording')"
             @select="selectSource({ type: 'recording' })"
+          />
+        </div>
+
+        <!-- 模块 6：听音室声学测量与房间校正（直达，无二级） -->
+        <div>
+          <SidebarNavRow
+            source="listening-room"
+            label="听音室"
+            icon="soundwave"
+            :expanded="effectiveExpanded"
+            :selected="!settingsActive && isSourceSelected('listening-room')"
+            @select="selectSource({ type: 'listening-room' })"
           />
         </div>
       </div>

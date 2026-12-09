@@ -156,9 +156,13 @@ interface PendingRequest {
   accept?: (value: unknown) => void
 }
 
-/** 位置tick与音频遥测tick不能触发托盘的全队列读取。 */
+/** 位置tick、音频遥测与声学测量状态tick不能触发托盘的全队列读取。 */
 export function shouldRefreshTrayForCoreEvent(event: TypedIpcEvent): boolean {
-  return event.event !== 'playback.progress' && event.event !== 'audioEngine.changed'
+  return (
+    event.event !== 'playback.progress' &&
+    event.event !== 'audioEngine.changed' &&
+    event.event !== 'acoustics.changed'
+  )
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 2_000
@@ -1081,6 +1085,7 @@ export class CoreSupervisor {
       ['recordingReplica.inspect', 'recordingOutput.check', 'recordingPlans.preview', 'recordingPlans.freeze', 'recordingPlans.preflight', 'recordingArchive.preview', 'recordingArchive.start', 'recordingArchive.verify', 'recordingArchive.initialize', 'recordingExecution.preview', 'recordingExecution.start', 'recordingExecution.verify', 'recordingPrepared.previewImport', 'recordingPrepared.startImport', 'recordingPrepared.review', 'recordingPrepared.freeze', 'recordingPreparationZip.preview', 'recordingPreparationZip.start'].includes(timedCommand)
       ? PREPARED_FILE_REQUEST_TIMEOUT_MS
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
+        || ['acoustics.confirmPoint', 'acoustics.startReverification', 'acoustics.runFeedbackGuard', 'acoustics.runShortLevelTest', 'acoustics.runOfflineDiagnostics', 'acoustics.exportArtifactFromMain'].includes(command)
         ? PLAYBACK_REQUEST_TIMEOUT_MS
       : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
@@ -1088,7 +1093,7 @@ export class CoreSupervisor {
         ? DAILY35_NETWORK_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS
-      : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.')
+      : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.') || command.startsWith('acoustics.')
         ? AUTH_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||
       command.startsWith('lyrics.') ||

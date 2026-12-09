@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -150,6 +151,56 @@ BiquadCoeffs computeBiquadCoeffs(PeqFilterType type, double sampleRate, double f
 
   const double invA0 = 1.0 / a0;
   return {b0 * invA0, b1 * invA0, b2 * invA0, a1 * invA0, a2 * invA0};
+}
+
+bool isBiquadStableAndFinite(const BiquadCoeffs& c) noexcept {
+  if (!std::isfinite(c.b0) || !std::isfinite(c.b1) || !std::isfinite(c.b2) ||
+      !std::isfinite(c.a1) || !std::isfinite(c.a2)) {
+    return false;
+  }
+  // Jury stability criterion for H(z) denominator 1 + a1*z^-1 + a2*z^-2
+  return std::abs(c.a2) < (1.0 - 1e-12) && std::abs(c.a1) < (1.0 + c.a2 - 1e-12);
+}
+
+std::string computeRoomPeqExecutionDigest(uint32_t sampleRateHz, double fixedHeadroomDb,
+                                          const std::vector<BiquadCoeffs>& leftCoeffs,
+                                          const std::vector<BiquadCoeffs>& rightCoeffs) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mixBytes = [&](const void* data, size_t len) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= static_cast<uint64_t>(bytes[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  auto mixDouble = [&](double v) {
+    // Normalize -0.0 to +0.0 for deterministic hashing
+    const double clean = (v == 0.0) ? 0.0 : v;
+    mixBytes(&clean, sizeof(clean));
+  };
+  mixBytes(&sampleRateHz, sizeof(sampleRateHz));
+  mixDouble(fixedHeadroomDb);
+  const uint64_t nL = leftCoeffs.size();
+  const uint64_t nR = rightCoeffs.size();
+  mixBytes(&nL, sizeof(nL));
+  for (const auto& c : leftCoeffs) {
+    mixDouble(c.b0);
+    mixDouble(c.b1);
+    mixDouble(c.b2);
+    mixDouble(c.a1);
+    mixDouble(c.a2);
+  }
+  mixBytes(&nR, sizeof(nR));
+  for (const auto& c : rightCoeffs) {
+    mixDouble(c.b0);
+    mixDouble(c.b1);
+    mixDouble(c.b2);
+    mixDouble(c.a1);
+    mixDouble(c.a2);
+  }
+  char hex[32];
+  std::snprintf(hex, sizeof(hex), "rcpeq-%016llx", static_cast<unsigned long long>(h));
+  return std::string(hex);
 }
 
 double evaluateBiquadMagnitudeDb(const BiquadCoeffs& c, double sampleRate, double freqHz) noexcept {
@@ -762,35 +813,68 @@ DspPipeline64::DspPipeline64() = default;
 
 double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sampleRateHz, double irPeakGainDb) {
   if (config.pureDirect) return 0.0;
-  std::vector<BiquadCoeffs> filters;
+  std::vector<BiquadCoeffs> filtersL;
+  std::vector<BiquadCoeffs> filtersR;
   std::vector<double> probeFreqs;
-  if (config.peqEnabled) {
-    for (const auto& b : config.peqBands) {
-      if (!b.enabled) continue;
-      filters.push_back(computeBiquadCoeffs(b.type, sampleRateHz, b.frequencyHz, b.gainDb, b.q));
-      // Explicitly probe exact PEQ center frequencies and immediate shoulders so Q=20 sharp peaks are NEVER missed!
-      const double nyqGuard = static_cast<double>(sampleRateHz) * 0.49;
-      const double fc = std::clamp(b.frequencyHz, 12.0, nyqGuard);
-      probeFreqs.push_back(fc);
-      probeFreqs.push_back(std::clamp(fc * 0.96, 12.0, nyqGuard));
-      probeFreqs.push_back(std::clamp(fc * 1.04, 12.0, nyqGuard));
+
+  auto addProbesForBand = [&](const PeqBandSpec& b) {
+    const double nyqGuard = static_cast<double>(sampleRateHz) * 0.49;
+    const double fc = std::clamp(b.frequencyHz, 12.0, nyqGuard);
+    probeFreqs.push_back(fc);
+    probeFreqs.push_back(std::clamp(fc * 0.96, 12.0, nyqGuard));
+    probeFreqs.push_back(std::clamp(fc * 1.04, 12.0, nyqGuard));
+  };
+
+  if (config.roomCorrection.enabled) {
+    if (!config.roomCorrection.bypassed) {
+      for (const auto& b : config.roomCorrection.leftBands) {
+        if (!b.enabled) continue;
+        const auto c = computeBiquadCoeffs(b.type, sampleRateHz, b.frequencyHz, b.gainDb, b.q);
+        if (isBiquadStableAndFinite(c)) {
+          filtersL.push_back(c);
+          addProbesForBand(b);
+        }
+      }
+      for (const auto& b : config.roomCorrection.rightBands) {
+        if (!b.enabled) continue;
+        const auto c = computeBiquadCoeffs(b.type, sampleRateHz, b.frequencyHz, b.gainDb, b.q);
+        if (isBiquadStableAndFinite(c)) {
+          filtersR.push_back(c);
+          addProbesForBand(b);
+        }
+      }
     }
-  }
-  double bf = 0.0, bg = 0.0, tf = 0.0, tg = 0.0;
-  computeLoudnessShelfGains(config, bf, bg, tf, tg);
-  if (std::abs(bg) > 1e-6) {
-    filters.push_back(computeBiquadCoeffs(PeqFilterType::LowShelf, sampleRateHz, bf, bg, 0.70710678));
-    probeFreqs.push_back(20.0);
-    probeFreqs.push_back(bf);
-  }
-  if (std::abs(tg) > 1e-6) {
-    filters.push_back(computeBiquadCoeffs(PeqFilterType::HighShelf, sampleRateHz, tf, tg, 0.70710678));
-    probeFreqs.push_back(tf);
-    probeFreqs.push_back(std::min(20000.0, static_cast<double>(sampleRateHz) * 0.47));
+  } else {
+    if (config.peqEnabled) {
+      for (const auto& b : config.peqBands) {
+        if (!b.enabled) continue;
+        const auto c = computeBiquadCoeffs(b.type, sampleRateHz, b.frequencyHz, b.gainDb, b.q);
+        if (!isBiquadStableAndFinite(c)) continue;
+        if (b.channel == PeqChannel::Stereo || b.channel == PeqChannel::Left) filtersL.push_back(c);
+        if (b.channel == PeqChannel::Stereo || b.channel == PeqChannel::Right) filtersR.push_back(c);
+        addProbesForBand(b);
+      }
+    }
+    double bf = 0.0, bg = 0.0, tf = 0.0, tg = 0.0;
+    computeLoudnessShelfGains(config, bf, bg, tf, tg);
+    if (std::abs(bg) > 1e-6) {
+      const auto c = computeBiquadCoeffs(PeqFilterType::LowShelf, sampleRateHz, bf, bg, 0.70710678);
+      filtersL.push_back(c);
+      filtersR.push_back(c);
+      probeFreqs.push_back(20.0);
+      probeFreqs.push_back(bf);
+    }
+    if (std::abs(tg) > 1e-6) {
+      const auto c = computeBiquadCoeffs(PeqFilterType::HighShelf, sampleRateHz, tf, tg, 0.70710678);
+      filtersL.push_back(c);
+      filtersR.push_back(c);
+      probeFreqs.push_back(tf);
+      probeFreqs.push_back(std::min(20000.0, static_cast<double>(sampleRateHz) * 0.47));
+    }
   }
 
   double maxBoostDb = 0.0;
-  if (!filters.empty()) {
+  if (!filtersL.empty() || !filtersR.empty()) {
     const double fMin = 15.0;
     const double fMax = std::min(22000.0, static_cast<double>(sampleRateHz) * 0.48);
     constexpr int kSteps = 256;
@@ -800,16 +884,17 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
       probeFreqs.push_back(std::exp(logMin + (logMax - logMin) * (static_cast<double>(i) / kSteps)));
     }
     for (double f : probeFreqs) {
-      double sumDb = 0.0;
-      for (const auto& c : filters) {
-        sumDb += evaluateBiquadMagnitudeDb(c, sampleRateHz, f);
-      }
-      if (sumDb > maxBoostDb) maxBoostDb = sumDb;
+      double sumL = 0.0;
+      for (const auto& c : filtersL) sumL += evaluateBiquadMagnitudeDb(c, sampleRateHz, f);
+      double sumR = 0.0;
+      for (const auto& c : filtersR) sumR += evaluateBiquadMagnitudeDb(c, sampleRateHz, f);
+      const double peak = std::max(sumL, sumR);
+      if (peak > maxBoostDb) maxBoostDb = peak;
     }
   }
 
-  // Factor in REW room convolution peak gain + preGainDb when convolution is enabled!
-  const double convBoost = config.convolutionEnabled
+  // Factor in REW room convolution peak gain + preGainDb when convolution is enabled (and not superseded by 7.0 roomCorrection)!
+  const double convBoost = (!config.roomCorrection.enabled && config.convolutionEnabled)
                                ? std::max(0.0, irPeakGainDb + std::clamp(config.convolutionPreGainDb, -24.0, 6.0))
                                : 0.0;
   // Factor in software volume attenuation already providing headroom (prevents double attenuation in VolumeDynamic mode!)
@@ -878,6 +963,46 @@ DspPipeline64::ActiveParams DspPipeline64::buildParams(const DspConfig& cfg, uin
     return next;
   }
 
+  if (cfg.roomCorrection.enabled) {
+    // Mousa 7.0 §7.4 strict chain: Fixed Headroom -> Independent L/R 64-bit PEQ -> Software Volume.
+    // Mutually exclusive with legacy tone PEQ, loudness, and convolution (zero fixed buffer latency).
+    const double fixedHeadroom = std::clamp(cfg.roomCorrection.fixedHeadroomDb, -24.0, 0.0);
+    next.roomCorrectionDesignDigest = cfg.roomCorrection.designDigest;
+    if (!cfg.roomCorrection.bypassed) {
+      auto appendValidated = [&](const std::vector<PeqBandSpec>& src, std::vector<BiquadCoeffs>& dst) {
+        for (const auto& b : src) {
+          if (!b.enabled) continue;
+          if ((b.type == PeqFilterType::Peaking || b.type == PeqFilterType::LowShelf || b.type == PeqFilterType::HighShelf) &&
+              std::abs(b.gainDb) < 1e-6) {
+            continue;
+          }
+          const auto c = computeBiquadCoeffs(b.type, sr, b.frequencyHz, b.gainDb, b.q);
+          if (isBiquadStableAndFinite(c)) {
+            dst.push_back(c);
+          }
+        }
+      };
+      appendValidated(cfg.roomCorrection.leftBands, next.peqFiltersL);
+      appendValidated(cfg.roomCorrection.rightBands, next.peqFiltersR);
+      next.peqActive = !next.peqFiltersL.empty() || !next.peqFiltersR.empty();
+      next.roomCorrectionActive = true;
+      next.roomCorrectionExecutionDigest =
+          computeRoomPeqExecutionDigest(sr, fixedHeadroom, next.peqFiltersL, next.peqFiltersR);
+    } else {
+      next.roomCorrectionActive = false;
+      next.roomCorrectionExecutionDigest = computeRoomPeqExecutionDigest(sr, fixedHeadroom, {}, {});
+    }
+    const double autoHeadroom = computeAutoHeadroomDb(cfg, sr, 0.0);
+    // Preserve common attenuation even when bypassed so bypass NEVER causes a sudden level jump!
+    next.appliedHeadroomDb = std::min(fixedHeadroom, autoHeadroom);
+    next.appliedLevelingDb = 0.0;
+    next.convolutionActive = false;
+    next.loudnessActive = false;
+    next.preGainDb = next.appliedHeadroomDb;
+    next.postVolumeDb = clampedVolDb;
+    return next;
+  }
+
   if (cfg.peqEnabled) {
     for (const auto& b : cfg.peqBands) {
       if (!b.enabled) continue;
@@ -885,8 +1010,16 @@ DspPipeline64::ActiveParams DspPipeline64::buildParams(const DspConfig& cfg, uin
           std::abs(b.gainDb) < 1e-6) {
         continue;
       }
-      next.peqFilters.push_back(computeBiquadCoeffs(b.type, sr, b.frequencyHz, b.gainDb, b.q));
-      next.peqActive = true;
+      const auto c = computeBiquadCoeffs(b.type, sr, b.frequencyHz, b.gainDb, b.q);
+      if (!isBiquadStableAndFinite(c)) continue;
+      if (b.channel == PeqChannel::Stereo || b.channel == PeqChannel::Left) {
+        next.peqFiltersL.push_back(c);
+        next.peqActive = true;
+      }
+      if (b.channel == PeqChannel::Stereo || b.channel == PeqChannel::Right) {
+        next.peqFiltersR.push_back(c);
+        next.peqActive = true;
+      }
     }
   }
 
@@ -952,8 +1085,8 @@ void DspPipeline64::prepare(uint32_t sampleRateHz) {
   atomicEffectiveDither_.store(
       static_cast<uint8_t>(current_.pureDirectBypass ? DitherMode::None : current_.ditherMode),
       std::memory_order_release);
-  peqStatesL_.assign(current_.peqFilters.size(), {});
-  peqStatesR_.assign(current_.peqFilters.size(), {});
+  peqStatesL_.assign(current_.peqFiltersL.size(), {});
+  peqStatesR_.assign(current_.peqFiltersR.size(), {});
   loudStatesL_.assign(current_.loudnessFilters.size(), {});
   loudStatesR_.assign(current_.loudnessFilters.size(), {});
   prevPeqStatesL_.clear();
@@ -1009,8 +1142,10 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
 
   const bool pathChanged = (next.pureDirect != current_.pureDirect) ||
                            (next.pureDirectBypass != current_.pureDirectBypass) ||
-                           (next.convolutionActive != current_.convolutionActive) || irSwapped;
-  const bool peqChanged = (next.peqFilters != current_.peqFilters);
+                           (next.convolutionActive != current_.convolutionActive) ||
+                           (next.roomCorrectionActive != current_.roomCorrectionActive) || irSwapped;
+  const bool peqChanged = (next.peqFiltersL != current_.peqFiltersL) ||
+                          (next.peqFiltersR != current_.peqFiltersR);
   const bool loudChanged = (next.loudnessFilters != current_.loudnessFilters);
 
   if (pathChanged) {
@@ -1022,8 +1157,8 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
       prevLoudStatesL_ = loudStatesL_;
       prevLoudStatesR_ = loudStatesR_;
     }
-    peqStatesL_.assign(next.peqFilters.size(), {});
-    peqStatesR_.assign(next.peqFilters.size(), {});
+    peqStatesL_.assign(next.peqFiltersL.size(), {});
+    peqStatesR_.assign(next.peqFiltersR.size(), {});
     loudStatesL_.assign(next.loudnessFilters.size(), {});
     loudStatesR_.assign(next.loudnessFilters.size(), {});
     pathXfadeTot_ = xfadeLen;
@@ -1034,12 +1169,13 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
     if (peqChanged) {
       // Only snapshot previous warm states if previous crossfade already completed!
       if (peqXfadeRem_ == 0) {
-        previous_.peqFilters = current_.peqFilters;
+        previous_.peqFiltersL = current_.peqFiltersL;
+        previous_.peqFiltersR = current_.peqFiltersR;
         prevPeqStatesL_ = peqStatesL_;
         prevPeqStatesR_ = peqStatesR_;
       }
-      peqStatesL_.assign(next.peqFilters.size(), {});
-      peqStatesR_.assign(next.peqFilters.size(), {});
+      peqStatesL_.assign(next.peqFiltersL.size(), {});
+      peqStatesR_.assign(next.peqFiltersR.size(), {});
       peqXfadeTot_ = xfadeLen;
       peqXfadeRem_ = xfadeLen;
     }
@@ -1116,37 +1252,39 @@ size_t DspPipeline64::latencyFrames() const noexcept {
   return 0;
 }
 
-void DspPipeline64::applyFilterBank(const std::vector<BiquadCoeffs>& coeffs, std::vector<BiquadState>& statesL,
-                                    std::vector<BiquadState>& statesR, double* left, double* right, size_t frames) {
+void DspPipeline64::applyFilterBankMono(const std::vector<BiquadCoeffs>& coeffs, std::vector<BiquadState>& states,
+                                        double* samples, size_t frames) {
   const size_t nFilters = coeffs.size();
-  if (statesL.size() < nFilters) statesL.resize(nFilters);
-  if (statesR.size() < nFilters) statesR.resize(nFilters);
+  if (nFilters == 0) return;
+  if (states.size() < nFilters) states.resize(nFilters);
   for (size_t f = 0; f < nFilters; ++f) {
     const auto& c = coeffs[f];
-    double z1L = statesL[f].z1;
-    double z2L = statesL[f].z2;
-    double z1R = statesR[f].z1;
-    double z2R = statesR[f].z2;
-
+    double z1 = states[f].z1;
+    double z2 = states[f].z2;
     for (size_t i = 0; i < frames; ++i) {
-      const double xL = left[i];
-      const double yL = c.b0 * xL + z1L;
-      z1L = c.b1 * xL - c.a1 * yL + z2L;
-      z2L = c.b2 * xL - c.a2 * yL;
-      left[i] = yL;
-
-      const double xR = right[i];
-      const double yR = c.b0 * xR + z1R;
-      z1R = c.b1 * xR - c.a1 * yR + z2R;
-      z2R = c.b2 * xR - c.a2 * yR;
-      right[i] = yR;
+      const double x = samples[i];
+      const double y = c.b0 * x + z1;
+      z1 = c.b1 * x - c.a1 * y + z2;
+      z2 = c.b2 * x - c.a2 * y;
+      samples[i] = y;
     }
-
-    statesL[f].z1 = std::isfinite(z1L) ? z1L : 0.0;
-    statesL[f].z2 = std::isfinite(z2L) ? z2L : 0.0;
-    statesR[f].z1 = std::isfinite(z1R) ? z1R : 0.0;
-    statesR[f].z2 = std::isfinite(z2R) ? z2R : 0.0;
+    states[f].z1 = std::isfinite(z1) ? z1 : 0.0;
+    states[f].z2 = std::isfinite(z2) ? z2 : 0.0;
   }
+}
+
+void DspPipeline64::applyFilterBankStereoSplit(const std::vector<BiquadCoeffs>& coeffsL,
+                                               const std::vector<BiquadCoeffs>& coeffsR,
+                                               std::vector<BiquadState>& statesL,
+                                               std::vector<BiquadState>& statesR,
+                                               double* left, double* right, size_t frames) {
+  applyFilterBankMono(coeffsL, statesL, left, frames);
+  applyFilterBankMono(coeffsR, statesR, right, frames);
+}
+
+void DspPipeline64::applyFilterBank(const std::vector<BiquadCoeffs>& coeffs, std::vector<BiquadState>& statesL,
+                                    std::vector<BiquadState>& statesR, double* left, double* right, size_t frames) {
+  applyFilterBankStereoSplit(coeffs, coeffs, statesL, statesR, left, right, frames);
 }
 
 void DspPipeline64::runGainRampDb(double& curDb, double targetDb, bool hardMute,
@@ -1195,9 +1333,9 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
       for (size_t i = 0; i < frames; ++i) { bufL[i] *= g; bufR[i] *= g; }
     }
 
-    // Stage 2: 10-band 64-bit TDF-II PEQ
-    if (!p.peqFilters.empty()) {
-      applyFilterBank(p.peqFilters, pL, pR, bufL, bufR, frames);
+    // Stage 2: Independent L/R 64-bit TDF-II PEQ
+    if (!p.peqFiltersL.empty() || !p.peqFiltersR.empty()) {
+      applyFilterBankStereoSplit(p.peqFiltersL, p.peqFiltersR, pL, pR, bufL, bufR, frames);
     }
 
     // Stage 3: 64-bit Accelerate vDSP Partitioned FFT Room Convolution
@@ -1259,11 +1397,15 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
       }
       std::memcpy(crossfadeL_.data(), left, frames * sizeof(double));
       std::memcpy(crossfadeR_.data(), right, frames * sizeof(double));
-      if (!previous_.peqFilters.empty() && prevPeqStatesL_.size() == previous_.peqFilters.size()) {
-        applyFilterBank(previous_.peqFilters, prevPeqStatesL_, prevPeqStatesR_, crossfadeL_.data(), crossfadeR_.data(), frames);
+      if ((!previous_.peqFiltersL.empty() || !previous_.peqFiltersR.empty()) &&
+          prevPeqStatesL_.size() == previous_.peqFiltersL.size() &&
+          prevPeqStatesR_.size() == previous_.peqFiltersR.size()) {
+        applyFilterBankStereoSplit(previous_.peqFiltersL, previous_.peqFiltersR,
+                                   prevPeqStatesL_, prevPeqStatesR_, crossfadeL_.data(), crossfadeR_.data(), frames);
       }
-      if (!current_.peqFilters.empty()) {
-        applyFilterBank(current_.peqFilters, peqStatesL_, peqStatesR_, left, right, frames);
+      if (!current_.peqFiltersL.empty() || !current_.peqFiltersR.empty()) {
+        applyFilterBankStereoSplit(current_.peqFiltersL, current_.peqFiltersR,
+                                   peqStatesL_, peqStatesR_, left, right, frames);
       }
       for (size_t i = 0; i < frames && peqXfadeRem_ > 0; ++i) {
         const double t = 1.0 - static_cast<double>(peqXfadeRem_) / static_cast<double>(peqXfadeTot_);
@@ -1272,8 +1414,9 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
         right[i] = crossfadeR_[i] * (1.0 - wNew) + right[i] * wNew;
         --peqXfadeRem_;
       }
-    } else if (!current_.peqFilters.empty()) {
-      applyFilterBank(current_.peqFilters, peqStatesL_, peqStatesR_, left, right, frames);
+    } else if (!current_.peqFiltersL.empty() || !current_.peqFiltersR.empty()) {
+      applyFilterBankStereoSplit(current_.peqFiltersL, current_.peqFiltersR,
+                                 peqStatesL_, peqStatesR_, left, right, frames);
     }
 
     // Stage 3: Convolution
@@ -1436,6 +1579,10 @@ DspTelemetry DspPipeline64::getTelemetry() const {
   t.convolutionActive = current_.convolutionActive;
   t.peqActive = current_.peqActive;
   t.loudnessActive = current_.loudnessActive;
+  t.roomCorrectionActive = current_.roomCorrectionActive;
+  t.roomCorrectionDesignDigest = current_.roomCorrectionDesignDigest;
+  t.roomCorrectionExecutionDigest = current_.roomCorrectionExecutionDigest;
+  t.roomCorrectionFixedLatencyFrames = 0;
   return t;
 }
 

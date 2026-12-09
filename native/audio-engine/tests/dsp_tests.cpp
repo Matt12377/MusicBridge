@@ -799,6 +799,198 @@ void testExtremeMultiBandPeqZeroClip() {
   std::cout << "[PASS] D04 Extreme 8/9/10x+12dB & 16x+18dB PEQ zero-clip (uncapped auto headroom)\n";
 }
 
+void testRoomCorrectionIndependentLRPeqAndT01T02T04T06() {
+  // T06: 64-bit precision, 0-frame fixed latency, zero crosstalk, independent L/R state
+  {
+    DspPipeline64 dsp;
+    dsp.prepare(48000);
+    DspConfig cfg;
+    cfg.pureDirect = false;
+    cfg.ditherMode = DitherMode::None;
+    // Set legacy tone PEQ + loudness to verify strict mutual exclusion when roomCorrection is active!
+    cfg.peqEnabled = true;
+    cfg.peqBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 1000.0, 9.0, 1.0});
+    cfg.loudnessEnabled = true;
+    cfg.loudnessTier = LoudnessTier::Night;
+    cfg.roomCorrection.enabled = true;
+    cfg.roomCorrection.bypassed = false;
+    cfg.roomCorrection.designDigest = "design-t06-test";
+    cfg.roomCorrection.fixedHeadroomDb = -1.5;
+    cfg.roomCorrection.leftBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 52.0, -4.5, 4.0, PeqChannel::Left});
+    cfg.roomCorrection.leftBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 118.0, -3.0, 3.2, PeqChannel::Left});
+    cfg.roomCorrection.rightBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 68.0, -5.0, 4.5, PeqChannel::Right});
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    // Fixed latency MUST be strictly 0 frames
+    if (dsp.latencyFrames() != 0) {
+      std::cerr << "FAIL T06 room PEQ fixed latency must be 0, got " << dsp.latencyFrames() << "\n";
+      std::exit(1);
+    }
+    const auto tel = dsp.getTelemetry();
+    if (!tel.roomCorrectionActive || tel.convolutionActive || tel.loudnessActive ||
+        tel.roomCorrectionFixedLatencyFrames != 0 || tel.roomCorrectionExecutionDigest.empty()) {
+      std::cerr << "FAIL T06 mutual exclusion / telemetry mismatch\n";
+      std::exit(1);
+    }
+
+    // Unit impulse on Left ONLY (Right = 0): verify peak at sample 0 (0-frame latency) AND exact 0.0 on Right (0 crosstalk)
+    constexpr size_t kN = 4096;
+    std::vector<double> l(kN, 0.0), r(kN, 0.0);
+    l[0] = 1.0;
+    dsp.processInPlace(l.data(), r.data(), kN);
+    if (std::abs(l[0]) < 0.5) {
+      std::cerr << "FAIL T06 unit impulse delayed away from sample 0: l[0]=" << l[0] << "\n";
+      std::exit(1);
+    }
+    double maxCrosstalk = 0.0;
+    for (double v : r) maxCrosstalk = std::max(maxCrosstalk, std::abs(v));
+    if (maxCrosstalk > 0.0) {
+      std::cerr << "FAIL T06 crosstalk leaked from L into R: " << maxCrosstalk << "\n";
+      std::exit(1);
+    }
+
+    // Independent double-precision reference comparison: residual peak <= -120 dBFS
+    dsp.resetState();
+    std::vector<double> sigL(kN), sigR(kN), refL(kN), refR(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      sigL[i] = 0.4 * std::sin(2.0 * M_PI * 52.0 * i / 48000.0) + 0.3 * std::sin(2.0 * M_PI * 1000.0 * i / 48000.0);
+      sigR[i] = 0.4 * std::sin(2.0 * M_PI * 68.0 * i / 48000.0) + 0.3 * std::sin(2.0 * M_PI * 1000.0 * i / 48000.0);
+    }
+    refL = sigL;
+    refR = sigR;
+    dsp.processInPlace(sigL.data(), sigR.data(), kN);
+
+    const double gPre = std::pow(10.0, -1.5 / 20.0);
+    for (size_t i = 0; i < kN; ++i) { refL[i] *= gPre; refR[i] *= gPre; }
+    auto runRef = [&](const std::vector<PeqBandSpec>& bands, std::vector<double>& buf) {
+      for (const auto& b : bands) {
+        const auto c = computeBiquadCoeffs(b.type, 48000.0, b.frequencyHz, b.gainDb, b.q);
+        double z1 = 0.0, z2 = 0.0;
+        for (size_t i = 0; i < buf.size(); ++i) {
+          const double x = buf[i];
+          const double y = c.b0 * x + z1;
+          z1 = c.b1 * x - c.a1 * y + z2;
+          z2 = c.b2 * x - c.a2 * y;
+          buf[i] = y;
+        }
+      }
+    };
+    runRef(cfg.roomCorrection.leftBands, refL);
+    runRef(cfg.roomCorrection.rightBands, refR);
+
+    double maxErr = 0.0;
+    for (size_t i = 0; i < kN; ++i) {
+      maxErr = std::max({maxErr, std::abs(sigL[i] - refL[i]), std::abs(sigR[i] - refR[i])});
+    }
+    const double errDbfs = maxErr > 1e-18 ? 20.0 * std::log10(maxErr) : -360.0;
+    if (errDbfs > -120.0) {
+      std::cerr << "FAIL T06 64-bit precision residual too high: " << errDbfs << " dBFS\n";
+      std::exit(1);
+    }
+  }
+
+  // T01 & T02: Multi-sample-rate 44.1 / 48 / 96 / 192 kHz response consistency & unique execution digests
+  {
+    const std::array<uint32_t, 4> rates = {44100, 48000, 96000, 192000};
+    std::string prevDigest;
+    for (uint32_t sr : rates) {
+      DspPipeline64 dsp;
+      dsp.prepare(sr);
+      DspConfig cfg;
+      cfg.ditherMode = DitherMode::None;
+      cfg.roomCorrection.enabled = true;
+      cfg.roomCorrection.designDigest = "design-t02";
+      cfg.roomCorrection.fixedHeadroomDb = 0.0;
+      cfg.roomCorrection.leftBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 60.0, -5.0, 3.5, PeqChannel::Left});
+      cfg.roomCorrection.rightBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 85.0, -4.0, 3.0, PeqChannel::Right});
+      dsp.updateConfig(cfg);
+      dsp.resetState();
+
+      const auto tel = dsp.getTelemetry();
+      if (tel.roomCorrectionExecutionDigest.empty() || tel.roomCorrectionExecutionDigest == prevDigest) {
+        std::cerr << "FAIL T02 missing or colliding per-rate execution digest at sr=" << sr << "\n";
+        std::exit(1);
+      }
+      prevDigest = tel.roomCorrectionExecutionDigest;
+
+      // Measure steady-state gain at 60 Hz (L) and 85 Hz (R)
+      const size_t total = sr * 2;
+      std::vector<double> l(total), r(total);
+      for (size_t i = 0; i < total; ++i) {
+        l[i] = 0.5 * std::sin(2.0 * M_PI * 60.0 * i / sr);
+        r[i] = 0.5 * std::sin(2.0 * M_PI * 85.0 * i / sr);
+      }
+      dsp.processInPlace(l.data(), r.data(), total);
+      double rmsL = 0.0, rmsR = 0.0;
+      const size_t start = total / 2;
+      for (size_t i = start; i < total; ++i) {
+        rmsL += l[i] * l[i];
+        rmsR += r[i] * r[i];
+      }
+      rmsL = std::sqrt(rmsL / (total - start));
+      rmsR = std::sqrt(rmsR / (total - start));
+      const double refRms = 0.5 / std::sqrt(2.0);
+      const double gainLDb = 20.0 * std::log10(rmsL / refRms);
+      const double gainRDb = 20.0 * std::log10(rmsR / refRms);
+      if (std::abs(gainLDb - (-5.0)) > 0.05 || std::abs(gainRDb - (-4.0)) > 0.05) {
+        std::cerr << "FAIL T01/T02 sr=" << sr << " gainL=" << gainLDb << " gainR=" << gainRDb << "\n";
+        std::exit(1);
+      }
+    }
+  }
+
+  // T04: Continuous seamless two-segment playback residual <= -100 dBFS + safe bypass preserves headroom
+  {
+    DspPipeline64 wholeDsp, splitDsp;
+    wholeDsp.prepare(48000);
+    splitDsp.prepare(48000);
+    DspConfig cfg;
+    cfg.ditherMode = DitherMode::None;
+    cfg.roomCorrection.enabled = true;
+    cfg.roomCorrection.fixedHeadroomDb = -2.0;
+    cfg.roomCorrection.leftBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 52.0, -4.5, 4.0, PeqChannel::Left});
+    cfg.roomCorrection.rightBands.push_back(PeqBandSpec{true, PeqFilterType::Peaking, 52.0, -4.5, 4.0, PeqChannel::Right});
+    wholeDsp.updateConfig(cfg);
+    splitDsp.updateConfig(cfg);
+    wholeDsp.resetState();
+    splitDsp.resetState();
+
+    constexpr size_t kTotal = 8192;
+    constexpr size_t kSplit = 3333;
+    std::vector<double> wL(kTotal), wR(kTotal), sL(kTotal), sR(kTotal);
+    for (size_t i = 0; i < kTotal; ++i) {
+      wL[i] = sL[i] = 0.35 * std::sin(2.0 * M_PI * 52.0 * i / 48000.0) + 0.25 * std::cos(2.0 * M_PI * 190.0 * i / 48000.0);
+      wR[i] = sR[i] = 0.35 * std::sin(2.0 * M_PI * 74.0 * i / 48000.0) + 0.25 * std::cos(2.0 * M_PI * 310.0 * i / 48000.0);
+    }
+    wholeDsp.processInPlace(wL.data(), wR.data(), kTotal);
+    splitDsp.processInPlace(sL.data(), sR.data(), kSplit);
+    splitDsp.processInPlace(sL.data() + kSplit, sR.data() + kSplit, kTotal - kSplit);
+
+    double maxDiff = 0.0;
+    for (size_t i = 0; i < kTotal; ++i) {
+      maxDiff = std::max({maxDiff, std::abs(wL[i] - sL[i]), std::abs(wR[i] - sR[i])});
+    }
+    const double diffDbfs = maxDiff > 1e-18 ? 20.0 * std::log10(maxDiff) : -360.0;
+    if (diffDbfs > -100.0) {
+      std::cerr << "FAIL T04 seamless split residual too high: " << diffDbfs << " dBFS\n";
+      std::exit(1);
+    }
+
+    // Safe bypass preserves fixedHeadroomDb (-2 dB) so volume never jumps upward!
+    cfg.roomCorrection.bypassed = true;
+    wholeDsp.updateConfig(cfg);
+    const auto bypassTel = wholeDsp.getTelemetry();
+    if (bypassTel.roomCorrectionActive || std::abs(bypassTel.appliedHeadroomDb - (-2.0)) > 1e-6) {
+      std::cerr << "FAIL §6.5 safe bypass did not preserve common headroom: active="
+                << bypassTel.roomCorrectionActive << " headroom=" << bypassTel.appliedHeadroomDb << "\n";
+      std::exit(1);
+    }
+  }
+
+  std::cout << "[PASS] v7.0 Room Correction L/R PEQ (T01/T02/T04/T06: 0-frame latency, 0 crosstalk, <=-120 dBFS precision, 44.1-192kHz, safe bypass)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -817,6 +1009,7 @@ int main(int argc, char** argv) {
   testQuietTrackLevelingAnd3x12DbPeqHeadroom();
   testDopFallbackAndBitPerfectChecks();
   testExtremeMultiBandPeqZeroClip();
+  testRoomCorrectionIndependentLRPeqAndT01T02T04T06();
   std::cout << "ALL_NATIVE_AUDIO_ENGINE_TESTS=PASS\n";
   return 0;
 }

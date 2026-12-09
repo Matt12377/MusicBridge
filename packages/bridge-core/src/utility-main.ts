@@ -3,7 +3,7 @@ import { createMobileRangeWindowCoreReceiver } from './mobile/range-window-obser
 import { captureLocalAlbumContext, withLocalAlbumContext, runLocalAlbumContext, localAlbumPhase, localAlbumMatch, localAlbumReject, localAlbumRejectCode, emitLocalAlbumNodeTrace, type LocalAlbumNodeContext } from './shared/local-album-read-trace-node.js';
 import { isDatasetNameProviderCommand, captureDatasetNameProviderRequest, captureDatasetNameProviderReply, assertDatasetNameProviderReplyForRequest, DatasetNameProviderBridgeError, type DatasetNameProviderCommand, type DatasetNameProviderRequest } from './collection/dataset-owner-protocol.js';
 import { isDatasetWorkbenchNativeConfiguration, captureDatasetWorkbenchNativeConfiguration, type DatasetWorkbenchNativeConfiguration, isDatasetWorkbenchOwnerRequest, isDatasetWorkbenchOwnerResult, isDatasetWorkbenchOwnerScope, type DatasetWorkbenchOwnerRequest, type DatasetWorkbenchOwnerResult, type DatasetWorkbenchOwnerCommand, type DatasetWorkbenchOwnerPayloads, type DatasetWorkbenchOwnerResults, DATASET_WORKBENCH_BOUNDS, datasetWorkbenchRequestMs, datasetWorkbenchExecutionDeadline, isDatasetWorkbenchContextKind, isDatasetWorkbenchContext, isDatasetWorkbenchRequest, isDatasetWorkbenchResult, isDatasetWorkbenchFrame, datasetWorkbenchMeta, sameDatasetWorkbenchMeta, datasetWorkbenchJson, datasetWorkbenchSha, datasetWorkbenchFrames, datasetWorkbenchControl, createDatasetWorkbenchAssembler, DatasetWorkbenchWireError, type DatasetWorkbenchMeta, type DatasetWorkbenchRequest } from './collection/dataset-owner-protocol.js';
-import { isAudioEngineCommand, isAudioEngineInternalCommand, isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalRelocationCommand, isLocalRelocationInternalCommand } from '@music-bridge/contracts';
+import { isAcousticsCommand, isAcousticsInternalCommand, isAudioEngineCommand, isAudioEngineInternalCommand, isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalRelocationCommand, isLocalRelocationInternalCommand } from '@music-bridge/contracts';
 import { listLocalTracksForLoudness } from './audio-engine/local-loudness-candidates.js';
 import { isLocalCatalogCommand, isLocalCatalogInternalCommand, isLocalScanCommand, isLocalScanInternalCommand, validateIpcInternalRequest } from '@music-bridge/contracts';
 import { dispatchDatasetCommand, dispatchInternalDatasetCommand } from './collection/dataset-dispatch.js';
@@ -867,12 +867,109 @@ async function dispatch(
     case 'audioEngine.resetClipCounter':
       if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
       return runtime.audioEngine.resetClipCounter();
+    case 'acoustics.getSnapshot':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.getSnapshot();
+    case 'acoustics.refreshInputDevices':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.refreshInputDevices();
+    case 'acoustics.saveRoom':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.saveRoom(request.payload as IpcCommandPayloads['acoustics.saveRoom']);
+    case 'acoustics.deleteRoom':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.deleteRoom((request.payload as IpcCommandPayloads['acoustics.deleteRoom']).roomId);
+    case 'acoustics.setPathConfig':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.setPathConfig(request.payload as IpcCommandPayloads['acoustics.setPathConfig']);
+    case 'acoustics.importCalibrationText':
+    case 'acoustics.importCalibrationFromMain':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.importCalibrationText(request.payload as IpcCommandPayloads['acoustics.importCalibrationText']);
+    case 'acoustics.confirmCalibrationDirection': {
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['acoustics.confirmCalibrationDirection'];
+      return runtime.acoustics.confirmCalibrationDirection(p.calId, p.direction, p.orientation);
+    }
+    case 'acoustics.setManualSplOffset':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.setManualSplOffset(request.payload as IpcCommandPayloads['acoustics.setManualSplOffset']);
+    case 'acoustics.runFeedbackGuard':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.runFeedbackGuard(request.payload as IpcCommandPayloads['acoustics.runFeedbackGuard']);
+    case 'acoustics.runShortLevelTest':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.runShortLevelTest(request.payload as IpcCommandPayloads['acoustics.runShortLevelTest']);
+    case 'acoustics.selectLevelStep':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.selectLevelStep((request.payload as IpcCommandPayloads['acoustics.selectLevelStep']).levelDbfs);
+    case 'acoustics.createPlan':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.createPlan(request.payload as IpcCommandPayloads['acoustics.createPlan']);
+    case 'acoustics.confirmPoint':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.confirmPoint(request.payload as IpcCommandPayloads['acoustics.confirmPoint']);
+    case 'acoustics.stop':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.stop(request.payload as IpcCommandPayloads['acoustics.stop']);
+    case 'acoustics.generateCandidate':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.generateCandidate(request.payload as IpcCommandPayloads['acoustics.generateCandidate']);
+    case 'acoustics.startAudition':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.startAudition(request.payload as IpcCommandPayloads['acoustics.startAudition']);
+    case 'acoustics.switchAuditionArm':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.switchAuditionArm((request.payload as IpcCommandPayloads['acoustics.switchAuditionArm']).arm);
+    case 'acoustics.recordAuditionPreference': {
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['acoustics.recordAuditionPreference'];
+      return runtime.acoustics.recordAuditionPreference(p.preference, p.note);
+    }
+    case 'acoustics.stopAudition':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.stopAudition((request.payload as IpcCommandPayloads['acoustics.stopAudition']).reason);
+    case 'acoustics.startReverification':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.startReverification(request.payload as IpcCommandPayloads['acoustics.startReverification']);
+    case 'acoustics.adoptBinding':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.adoptBinding(request.payload as IpcCommandPayloads['acoustics.adoptBinding']);
+    case 'acoustics.bypassBinding':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.bypassBinding(request.payload as IpcCommandPayloads['acoustics.bypassBinding']);
+    case 'acoustics.restorePreviousBinding':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.restorePreviousBinding((request.payload as IpcCommandPayloads['acoustics.restorePreviousBinding']).outputZoneId);
+    case 'acoustics.grantRemoteControl':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.grantRemoteControl(request.payload as IpcCommandPayloads['acoustics.grantRemoteControl']);
+    case 'acoustics.renewRemoteControl': {
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['acoustics.renewRemoteControl'];
+      return runtime.acoustics.renewRemoteControl(p.generation, p.deviceId);
+    }
+    case 'acoustics.revokeRemoteControl':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.revokeRemoteControl((request.payload as IpcCommandPayloads['acoustics.revokeRemoteControl']).reason);
+    case 'acoustics.remoteChallengeAck':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.remoteChallengeAck(request.payload as IpcCommandPayloads['acoustics.remoteChallengeAck']);
+    case 'acoustics.runOfflineDiagnostics':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.runOfflineDiagnostics();
+    case 'acoustics.exportArtifactFromMain':
+      if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
+      return runtime.acoustics.exportArtifact(request.payload as IpcCommandPayloads['acoustics.exportArtifactFromMain']);
   }
 }
 
 function validateRoutedIpcRequest(runtime: CoreRuntimeForIpc, input: unknown) {
   if (isRecord(input) && isAudioEngineCommand(input.command)) {
     return isAudioEngineInternalCommand(input.command) ? validateIpcInternalRequest(input) : validateIpcRequest(input);
+  }
+  if (isRecord(input) && isAcousticsCommand(input.command)) {
+    return isAcousticsInternalCommand(input.command) ? validateIpcInternalRequest(input) : validateIpcRequest(input);
   }
   if (isRecord(input) && (isLocalArtworkCommand(input.command) || isLocalCatalogCommand(input.command) || isLocalScanCommand(input.command) || isLocalRelocationCommand(input.command))) return isLocalArtworkInternalCommand(input.command) || isLocalCatalogInternalCommand(input.command) || isLocalScanInternalCommand(input.command) || isLocalRelocationInternalCommand(input.command) ? validateIpcInternalRequest(input) : validateIpcRequest(input);
   if (runtime.datasetOwnerEndpoint && isRecord(input) && isDatasetCommand(input.command) && isRecord(input.payload)) {
@@ -1385,6 +1482,30 @@ function resolveDefaultAudioEngineBinaryPath(): string | null {
   return null;
 }
 
+function resolveDefaultAcousticsEngineBinaryPath(): string | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    candidates.push(path.join(resourcesPath, 'acoustics-engine', 'darwin-arm64', 'bin', 'mousa-acoustics-engine'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '../../native/acoustics-engine/darwin-arm64/bin/mousa-acoustics-engine'),
+      path.resolve(here, '../../../apps/desktop/native/acoustics-engine/darwin-arm64/bin/mousa-acoustics-engine'),
+      path.resolve(here, '../../../../apps/desktop/native/acoustics-engine/darwin-arm64/bin/mousa-acoustics-engine'),
+    );
+  } catch { /* ignore */ }
+  candidates.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/acoustics-engine/darwin-arm64/bin/mousa-acoustics-engine'),
+    path.resolve(process.cwd(), 'native/acoustics-engine/darwin-arm64/bin/mousa-acoustics-engine'),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function resolveDefaultCueFfmpegPath(): string | null {
   const candidates: string[] = [];
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
@@ -1423,6 +1544,7 @@ export async function runCoreUtilityProcess(
     readonly enableRoonLanMedia?: true;
     readonly audioEngine?: {
       readonly binaryPath: string | null;
+      readonly acousticsBinaryPath?: string | null;
       readonly ffmpegPath?: string | null;
     };
   },
@@ -1608,6 +1730,9 @@ export async function runCoreUtilityProcess(
                     binaryPath: trustedNetwork?.audioEngine !== undefined
                       ? trustedNetwork.audioEngine.binaryPath
                       : resolveDefaultAudioEngineBinaryPath(),
+                    acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
+                      ? trustedNetwork.audioEngine.acousticsBinaryPath
+                      : resolveDefaultAcousticsEngineBinaryPath(),
                     ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
                       ? trustedNetwork.audioEngine.ffmpegPath
                       : resolveDefaultCueFfmpegPath(),
@@ -1682,6 +1807,9 @@ export async function runCoreUtilityProcess(
                       binaryPath: trustedNetwork?.audioEngine !== undefined
                         ? trustedNetwork.audioEngine.binaryPath
                         : resolveDefaultAudioEngineBinaryPath(),
+                      acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
+                        ? trustedNetwork.audioEngine.acousticsBinaryPath
+                        : resolveDefaultAcousticsEngineBinaryPath(),
                       ffmpegPath: trustedNetwork?.audioEngine?.ffmpegPath !== undefined
                         ? trustedNetwork.audioEngine.ffmpegPath
                         : resolveDefaultCueFfmpegPath(),

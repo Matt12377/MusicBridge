@@ -20,6 +20,7 @@ const emit = defineEmits<{
   close: [];
   'select-zone': [zoneId: string];
   'refresh-zones': [];
+  'open-listening-room': [];
 }>();
 
 const {
@@ -243,6 +244,12 @@ onUnmounted(() => {
       <div class="dsp-body">
         <p v-if="!available" class="dsp-notice">
           当前运行环境未启用原生音频引擎通道（例如测试沙盒）。在正式 macOS 桌面会话中可直接控制本机 DAC 与 UPnP 网播。
+        </p>
+        <p v-if="config.roomCorrection?.enabled" class="dsp-notice">
+          听音室 64-bit 房间校正已激活（左右独立零附加延迟 PEQ · {{ config.roomCorrection.bypassed ? '当前安全旁路' : '生效中' }}，已自动互斥旁路旧版手动 PEQ / 等响度 / 卷积）。
+          <button type="button" class="dsp-inline-action" @click="emit('close'); emit('open-listening-room')">
+            前往「听音室」管理或安全旁路
+          </button>
         </p>
         <p v-if="config.output.pureDirect && config.output.softwareVolumeDb < -0.5" class="dsp-notice">
           安全电平保护生效：当前软件音量处于 {{ config.output.softwareVolumeDb.toFixed(1) }} dB 衰减，Pure Direct 已旁路全部 EQ/卷积但保留当前衰减以防音箱爆音。确认已由前级旋钮控音后，可点击

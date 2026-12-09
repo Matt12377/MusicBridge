@@ -213,6 +213,8 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'collection'
       case 'recording':
         return 'recording'
+      case 'listening-room':
+        return 'listening-room'
       case 'personal-playlists':
         return 'personal-playlists'
       case 'mousa-hearts':

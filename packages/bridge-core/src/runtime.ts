@@ -1,4 +1,5 @@
 import { AudioEngineCoordinator } from './audio-engine/coordinator.js';
+import { AcousticsCoordinator } from './acoustics/coordinator.js';
 import type { LoudnessScanCandidate, PortableLoudnessEntry } from './audio-engine/loudness-store.js';
 import type { PortableAudioEngineState } from './audio-engine/dsp-store.js';
 import { createScanReadAdmission, type ScanReadAdmission } from './library/scan-read-admission.js';
@@ -161,6 +162,7 @@ export type CoreRuntimeEvent = TypedIpcEvent;
 export interface CoreRuntime {
   readonly datasetOwnerEndpoint?: DatasetOwnerEndpoint;
   readonly audioEngine?: AudioEngineCoordinator;
+  readonly acoustics?: AcousticsCoordinator;
   /** 仅可信Main私有消息；不增加Renderer或公开Control API。 */
   mobileContentRpc?(request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver): Promise<MobileContentCoreResponse>;
   /** 仅可信所有者元数据桥接使用，不属于公开IPC对象。 */
@@ -291,6 +293,7 @@ export interface BridgeRuntimeOptions {
   /** 仅可信桌面组合层注入原生音频引擎与 64-bit DSP 配置目录。 */
   audioEngine?: {
     binaryPath: string | null;
+    acousticsBinaryPath?: string | null;
     ffmpegPath?: string | null;
     dataDirectory: string;
     listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
@@ -483,6 +486,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(options.onRoonImageShape ? { onImageShape: options.onRoonImageShape } : {}),
   });
   let emitAudioEngineSnapshot: (state: import('@music-bridge/contracts').AudioEngineSnapshot) => void = () => undefined;
+  let emitAcousticsSnapshot: (state: import('@music-bridge/contracts').AcousticsSnapshot) => void = () => undefined;
+  let pauseOrdinaryForAcoustics: () => Promise<void> = async () => undefined;
   let shouldYieldLoudnessScanFn: () => boolean = () => false;
   const audioEngine = options.audioEngine
     ? new AudioEngineCoordinator({
@@ -496,6 +501,25 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           : {}),
         shouldYieldLoudnessScan: () => shouldYieldLoudnessScanFn(),
         onSnapshotChanged: (state) => emitAudioEngineSnapshot(state),
+      })
+    : undefined;
+  const acoustics = options.audioEngine
+    ? new AcousticsCoordinator({
+        binaryPath: options.audioEngine.acousticsBinaryPath ?? null,
+        dataDirectory: options.audioEngine.dataDirectory,
+        logger,
+        ...(audioEngine
+          ? {
+              audioBridge: {
+                getConfig: () => audioEngine.store.getConfig(),
+                applyRoomCorrectionRuntime: (rc) => audioEngine.applyRoomCorrectionRuntime(rc),
+                restoreDspConfigSnapshot: (cfg) => audioEngine.restoreDspConfigSnapshot(cfg),
+                isRecordingLocked: () => audioEngine.isRecordingPureDirectLocked(),
+                pauseOrdinaryPlaybackForAcoustics: () => pauseOrdinaryForAcoustics(),
+              },
+            }
+          : {}),
+        onSnapshotChanged: (state) => emitAcousticsSnapshot(state),
       })
     : undefined;
   const activeOutputPort = audioEngine ? audioEngine.outputPort : roon;
@@ -939,6 +963,20 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       event: 'audioEngine.changed',
       payload: { state },
     });
+  };
+  emitAcousticsSnapshot = (state) => {
+    emit({
+      version: 1,
+      event: 'acoustics.changed',
+      payload: { state },
+    });
+  };
+  pauseOrdinaryForAcoustics = async () => {
+    try {
+      await controller.pause();
+    } catch {
+      // ignore if already idle/paused
+    }
   };
   const publicState = (): PublicBridgeState =>
     toPublicBridgeState(controller.getState(), runtime);
@@ -1433,6 +1471,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     await runLibraryShutdownStep('runtime.control', () => control.stop());
     removeControllerListener();
     let roonShutdownError: unknown;
+    try { await acoustics?.shutdown(); } catch (error) { roonShutdownError ??= error; }
     try { await audioEngine?.shutdown(); } catch (error) { roonShutdownError ??= error; }
     try { await runLibraryShutdownStep('runtime.roon', () => roon.shutdown()); } catch (error) { roonShutdownError ??= error; }
     try { await runLibraryShutdownStep('runtime.lyrics', () => lyrics.shutdown()); } catch (error) { roonShutdownError ??= error; }
@@ -1514,6 +1553,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     performance: performanceTrace,
     ...(options.datasetOwnerEndpoint ? { datasetOwnerEndpoint: options.datasetOwnerEndpoint } : {}),
     ...(audioEngine ? { audioEngine } : {}),
+    ...(acoustics ? { acoustics } : {}),
     ...(mobileContent ? { mobileContentRpc: (request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver) => mobileContent.request(request, signal, onSettled) } : {}),
     getDatasetRoonLibrary: () => roonLibrary,
     getDatasetScanReadAdmission: () => scanReadAdmission!,

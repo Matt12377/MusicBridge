@@ -54,6 +54,7 @@ export function createMobileConnectionSettings(options: {
   requestOwner(request: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult>;
   collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
+  acousticsPort?: import('./mobile-acoustics-backend.js').MobileAcousticsPort;
   daily35Port?: MobileDaily35Port;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
   isCoreReady(): boolean;
@@ -167,6 +168,7 @@ export function createMobileConnectionSettings(options: {
       ...(options.requestContentRpc ? { enableContent: true, requestContentRpc: options.requestContentRpc } : {}),
       ...(options.collectionPort ? { collectionPort: options.collectionPort } : {}),
       ...(options.roonRemotePort ? { roonRemotePort: options.roonRemotePort } : {}),
+      ...(options.acousticsPort ? { acousticsPort: options.acousticsPort } : {}),
       ...(options.daily35Port ? { daily35Port: options.daily35Port } : {}),
       assertCurrent });
     const origin = `https://${pref.host}${pref.port === 443 ? '' : `:${pref.port}`}`;
@@ -193,6 +195,7 @@ export function createMobileConnectionSettings(options: {
       ...(service.playlistManageBackend ? { playlistManage: service.playlistManageBackend } : {}),
       ...(service.collectionBackend ? { collection: service.collectionBackend } : {}),
       ...(service.roonRemoteBackend ? { roonRemote: service.roonRemoteBackend } : {}),
+      ...(service.acousticsBackend ? { acoustics: service.acousticsBackend } : {}),
       ...(service.daily35Backend ? { daily35: service.daily35Backend } : {}), connection: connectionHttp };
     const createListener = (input: { host: string; port: number; tls: { key: string; cert: string } }) => createMobileHttpsServer({ ...sharedListenerOptions, ...input });
     const server = createListener({ tls: { key: identity.privateKeyPEM, cert: identity.certificatePEM }, host: pref.host, port: pref.port });
