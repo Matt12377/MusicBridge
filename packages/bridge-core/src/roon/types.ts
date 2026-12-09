@@ -54,6 +54,7 @@ export interface RoonPlayRequest extends RoonOperationOptions {
   formatHint?: string;
   localFilePath?: string;
   relativePath?: string;
+  cueSegmentId?: string;
   segmentStartMs?: number;
   segmentEndMs?: number;
   preferAlbumLeveling?: boolean;

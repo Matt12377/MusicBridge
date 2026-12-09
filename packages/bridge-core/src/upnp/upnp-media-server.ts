@@ -20,6 +20,7 @@ export interface UpnpStreamDescriptor {
   endPositionMs?: number;
   dspConfig?: AudioDspConfig;
   effectiveLevelingDb?: number;
+  sourceTruePeakDb?: number | undefined;
   resolvedIrPath?: string | null;
   sessionId: string;
 }
@@ -278,6 +279,7 @@ export class UpnpMediaServer {
       lpcmStreamId,
       dsp: descriptor.dspConfig!,
       effectiveLevelingDb: descriptor.effectiveLevelingDb ?? 0,
+      ...(descriptor.sourceTruePeakDb !== undefined ? { sourceTruePeakDb: descriptor.sourceTruePeakDb } : {}),
       resolvedIrPath: descriptor.resolvedIrPath ?? null,
     });
     if (!started) {

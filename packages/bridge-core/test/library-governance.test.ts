@@ -24,6 +24,13 @@ import {
   buildLocalChannelPlaylist,
 } from '../src/recommendations/local-channel-recommender.js';
 import { RecommendationsStore } from '../src/recommendations/store.js';
+import {
+  AudioLoudnessStore,
+  LoudnessBackgroundScanner,
+  type PortableLoudnessEntry,
+} from '../src/audio-engine/loudness-store.js';
+import type { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
+import { SOURCE_WRITES_OPERATION } from '../src/collection/local-source-writes-journal.js';
 
 function makeMinimalWavBuffer(durationSec = 2, sampleRate = 8000, channels = 1, bitDepth = 8): Buffer {
   const byteRate = sampleRate * channels * (bitDepth / 8);
@@ -214,7 +221,7 @@ test('LibraryGovernanceService end-to-end non-destructive governance, catalog ov
     collectionDbPath,
     store,
     onGovernanceMutated: () => reader.invalidateCache?.(),
-    fetchImpl: (async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } })) as unknown as typeof fetch,
+    fetchImpl: (async () => new Response(new Uint8Array(pngBytes), { status: 200, headers: { 'content-type': 'image/png' } })) as unknown as typeof fetch,
   });
 
   // 1. 体检报告准确性
@@ -364,7 +371,7 @@ test('previewCueSplit & splitWholeDisc perform bit-exact PCM WAV lossless split 
 
   const store = new LibraryGovernanceStore(govDbPath);
   t.after(() => store.close());
-  const service = new LibraryGovernanceService({ collectionDbPath, store });
+  const service = new LibraryGovernanceService({ collectionDbPath, store, isSourceWriteEnabled: () => true });
 
   const preview = await service.previewCueSplit('t-xposed');
   assert.equal(preview.outputFormat, 'WAV');
@@ -494,7 +501,7 @@ test('tolerant CUE parser rescues unbound/malformed CUEs, virtual CUE snaps to s
 
   const store = new LibraryGovernanceStore(govDbPath);
   t.after(() => store.close());
-  const service = new LibraryGovernanceService({ collectionDbPath, store });
+  const service = new LibraryGovernanceService({ collectionDbPath, store, isSourceWriteEnabled: () => true });
 
   const health = service.getHealthReport(true);
   assert.equal(health.uncuedWholeDiscCount, 1, '无 CUE 的 CDImage.wav 应被识别到无 CUE 整轨桶');
@@ -747,7 +754,7 @@ test('v5.6.0 审计回归：假名乱码与中点误伤、多碟盒装艺人、a
   assert.equal(overlays.get('t-sandy-wav')?.album, undefined, '提取版本徽章绝不覆盖原专辑名');
 
   // 5. 发烧友多版本优选：香港限量黑胶版 WAV > Hi-Res 24-96 FLAC > 普通 FLAC
-  const reader = createReadOnlyLocalCatalogReader(collectionDbPath, { governanceStore: store });
+  const reader = createReadOnlyLocalCatalogReader(collectionDbPath, store);
   const tracks = reader.listAllPlayableTracks!();
   const sandyTracks = tracks.filter(tr => tr.title === '纤维');
   assert.equal(sandyTracks.length, 3, '曲库读取层保留全部 3 个独立版本曲目');
@@ -1091,7 +1098,12 @@ test('v5.7.0 全链路治理闭环：全栈投影/手机64KB解锁/Track01桶/�
 
   const storeA = new LibraryGovernanceStore(govA);
   t.after(() => storeA.close());
-  const svcA = new LibraryGovernanceService({ collectionDbPath: colA, store: storeA, fetchImpl: fakeFetch });
+  const svcA = new LibraryGovernanceService({
+    collectionDbPath: colA,
+    store: storeA,
+    fetchImpl: fakeFetch,
+    isSourceWriteEnabled: () => true,
+  });
 
   // 1. 体检：验证 Track 01 桶、真实 failureCode、多版本分组、缺词统计
   const health = svcA.getHealthReport(true);
@@ -1202,4 +1214,369 @@ test('v5.7.0 全链路治理闭环：全栈投影/手机64KB解锁/Track01桶/�
   assert.equal(storeB.getAllOverlays().get('m2-t-gen1')?.canonicalArtist, '邓紫棋');
   assert.equal(storeB.getAllDurations().get('m2-a-ed1')?.durationMs, 245000);
   assert.equal(storeB.getAllPrimaryEditions().size, 1);
+});
+
+test('Audit #06: controlled source writes fail closed by default, keep pure-DB cover path, and backup/journal/restore when enabled', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-audit-06-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, 'music');
+  const albumDir = path.join(musicRoot, 'Artist', 'Album');
+  fs.mkdirSync(albumDir, { recursive: true });
+  const wavPath = path.join(albumDir, '01 Song.wav');
+  fs.writeFileSync(wavPath, makeMinimalWavBuffer(2));
+
+  const origLrcPath = path.join(albumDir, '01 Song.lrc');
+  const origLrcContent = '[00:01.00]Original Verified Lyrics\n';
+  fs.writeFileSync(origLrcPath, origLrcContent, 'utf8');
+
+  const origCoverPath = path.join(albumDir, 'cover.png');
+  const origCoverBuf = makeMinimalPngBuffer(300, 300);
+  fs.writeFileSync(origCoverPath, origCoverBuf);
+  const origCoverHash = createHash('sha256').update(origCoverBuf).digest('hex');
+
+  const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+  const govDbPath = path.join(tmp, 'library-governance.v1.sqlite');
+  const col = new DatabaseSync(colDbPath);
+  col.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_ledger (command_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, operation TEXT NOT NULL, request TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL);
+  `);
+  col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ id: 'sr-1', path: musicRoot, label: 'Main', authorized: true }));
+  col.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: 'Main' }));
+  col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run('a-1', 'r-1', 'sr-1', 'Artist/Album/01 Song.wav', '{}');
+  col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-1', 'a-1', JSON.stringify({ segment: null }));
+  col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run('o-1', 't-1', JSON.stringify({ fields: { title: 'Song', artist: 'Artist', album: 'Album' } }));
+  col.close();
+
+  const govStore = new LibraryGovernanceStore(govDbPath);
+  t.after(() => govStore.close());
+  const upgradedPng = makeMinimalPngBuffer(1000, 1000);
+  const fakeFetch: typeof fetch = (async () =>
+    new Response(new Uint8Array(upgradedPng), { status: 200, headers: { 'content-type': 'image/png' } })) as unknown as typeof fetch;
+
+  const svc = new LibraryGovernanceService({ collectionDbPath: colDbPath, store: govStore, fetchImpl: fakeFetch });
+
+  // 1. Default policy is FAIL-CLOSED (source writes disabled)
+  assert.equal(svc.isSourceWriteEnabled(), false, '默认必须关闭源目录受控写入');
+  await assert.rejects(
+    () => svc.applyTrackLyrics({ trackId: 't-1', lrcText: '[00:01.00]Hijacked\n', overwriteExisting: true }),
+    /受控源目录写入当前已关闭/,
+    '关闭源写开关时即使勾选覆盖也必须拒绝改写源目录 .lrc',
+  );
+  assert.equal(fs.readFileSync(origLrcPath, 'utf8'), origLrcContent, '原有 .lrc 文件必须逐字节零改动');
+
+  // 2. Artwork with source writes disabled uses PURE-DB path (never mutates music folder!)
+  const dbCover = await svc.applyAlbumCover({
+    rootId: 'r-1',
+    relativeDir: 'Artist/Album',
+    imageUrl: 'https://example.test/hq.png',
+    overwriteExisting: true,
+  });
+  assert.equal(dbCover.applied, true);
+  assert.ok(!dbCover.filePath.startsWith(musicRoot), `纯数据库封面路径不应落盘到用户音乐目录: ${dbCover.filePath}`);
+  assert.equal(createHash('sha256').update(fs.readFileSync(origCoverPath)).digest('hex'), origCoverHash, '源目录 cover.png 必须逐字节零改动');
+  assert.equal(govStore.getAllArtworkOverrides().get('r-1\0Artist/Album')?.filePath, dbCover.filePath);
+
+  // 3. Explicitly enable SOURCE_WRITES_V1 policy in collection.v1.sqlite
+  const colW = new DatabaseSync(colDbPath);
+  colW
+    .prepare('INSERT INTO local_catalog_ledger VALUES (?, ?, ?, ?, ?, ?)')
+    .run(
+      'cmd-enable-1',
+      'fp-1',
+      SOURCE_WRITES_OPERATION,
+      JSON.stringify({
+        kind: 'receipt',
+        command: 'localSourceWrites.setPolicy',
+        policy: { enabled: true, revision: '1', draining: false },
+      }),
+      '{}',
+      new Date().toISOString(),
+    );
+  colW.close();
+
+  assert.equal(svc.isSourceWriteEnabled(), true, '开启 SOURCE_WRITES_V1 开关后应放行受控写入');
+
+  // 4. Overwrite .lrc via controlled backup + recovery journal + read-back verification
+  const newLrc = '[00:02.00]Updated Controlled Lyrics\n';
+  const lrcRes = await svc.applyTrackLyrics({ trackId: 't-1', lrcText: newLrc, overwriteExisting: true });
+  assert.equal(lrcRes.written, true);
+  assert.equal(fs.readFileSync(origLrcPath, 'utf8'), newLrc);
+
+  const journal = svc.listControlledSourceWriteJournal();
+  const committedLrc = journal.find(e => e.kind === 'lyrics' && e.phase === 'committed');
+  assert.ok(committedLrc, '必须记录 committed 恢复日志');
+  assert.ok(committedLrc!.backupPath && fs.existsSync(committedLrc!.backupPath), '覆盖前必须已备份原 .lrc');
+
+  // 5. Restore original .lrc from verified backup
+  const restored = await svc.restoreControlledSourceWriteBackup(committedLrc!.id);
+  assert.equal(restored.restored, true);
+  assert.equal(fs.readFileSync(origLrcPath, 'utf8'), origLrcContent, '从恢复日志还原后原 .lrc 必须逐字节一致');
+});
+
+test('Audit #07: dual-Mac snapshot is strictly root-scoped and preserves distinct CUE segment loudness & overlays', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-audit-07-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const rootADir = path.join(tmp, 'rootA');
+  const rootBDir = path.join(tmp, 'rootB');
+  fs.mkdirSync(path.join(rootADir, 'SameArtist'), { recursive: true });
+  fs.mkdirSync(path.join(rootADir, 'CueDisc'), { recursive: true });
+  fs.mkdirSync(path.join(rootBDir, 'SameArtist'), { recursive: true });
+  fs.writeFileSync(path.join(rootADir, 'SameArtist', '01 Track.wav'), makeMinimalWavBuffer(2));
+  fs.writeFileSync(path.join(rootADir, 'CueDisc', 'CDImage.wav'), makeMinimalWavBuffer(4));
+  fs.writeFileSync(path.join(rootBDir, 'SameArtist', '01 Track.wav'), makeMinimalWavBuffer(2));
+
+  const buildDualRootDb = (dbPath: string, pfx: string) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
+    db.prepare('INSERT INTO source_roots VALUES (?, ?)').run(`${pfx}sr-a`, JSON.stringify({ id: `${pfx}sr-a`, path: rootADir, label: 'RootA', authorized: true }));
+    db.prepare('INSERT INTO source_roots VALUES (?, ?)').run(`${pfx}sr-b`, JSON.stringify({ id: `${pfx}sr-b`, path: rootBDir, label: 'RootB', authorized: true }));
+    db.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run(`${pfx}root-a`, `${pfx}sr-a`, JSON.stringify({ label: 'RootA' }));
+    db.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run(`${pfx}root-b`, `${pfx}sr-b`, JSON.stringify({ label: 'RootB' }));
+
+    // Identical relative path in BOTH rootA and rootB!
+    db.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(`${pfx}a-in-a`, `${pfx}root-a`, `${pfx}sr-a`, 'SameArtist/01 Track.wav', '{}');
+    db.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(`${pfx}t-in-a`, `${pfx}a-in-a`, JSON.stringify({ segment: null }));
+    db.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`${pfx}o-in-a`, `${pfx}t-in-a`, JSON.stringify({ fields: { title: 'Raw A', artist: 'ArtistA', album: 'AlbumA' } }));
+
+    db.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(`${pfx}a-in-b`, `${pfx}root-b`, `${pfx}sr-b`, 'SameArtist/01 Track.wav', '{}');
+    db.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(`${pfx}t-in-b`, `${pfx}a-in-b`, JSON.stringify({ segment: null }));
+    db.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`${pfx}o-in-b`, `${pfx}t-in-b`, JSON.stringify({ fields: { title: 'Raw B', artist: 'ArtistB', album: 'AlbumB' } }));
+
+    // Whole-disc CUE with TWO segments in rootA
+    db.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(`${pfx}a-cue`, `${pfx}root-a`, `${pfx}sr-a`, 'CueDisc/CDImage.wav', '{}');
+    db.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(`${pfx}t-seg1`, `${pfx}a-cue`, JSON.stringify({ segment: { startMs: 0, endMs: 180000 } }));
+    db.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`${pfx}o-seg1`, `${pfx}t-seg1`, JSON.stringify({ fields: { title: 'Seg 1', artist: 'CueArt', album: 'CueAlb' } }));
+    db.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(`${pfx}t-seg2`, `${pfx}a-cue`, JSON.stringify({ segment: { startMs: 180000, endMs: 360000 } }));
+    db.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`${pfx}o-seg2`, `${pfx}t-seg2`, JSON.stringify({ fields: { title: 'Seg 2', artist: 'CueArt', album: 'CueAlb' } }));
+    db.close();
+  };
+
+  const colA = path.join(tmp, 'macA-col.sqlite');
+  const govA = path.join(tmp, 'macA-gov.sqlite');
+  const loudADir = path.join(tmp, 'macA-loud');
+  buildDualRootDb(colA, 'm5-');
+  const storeA = new LibraryGovernanceStore(govA);
+  const loudA = new AudioLoudnessStore(loudADir);
+  t.after(() => { storeA.close(); loudA.close(); });
+
+  // Apply distinct overlays to RootA, RootB, and both CUE segments
+  storeA.applyOverlayBatch({
+    action: 'manual-edit',
+    title: 'distinct-roots-and-cue',
+    patches: [
+      { trackId: 'm5-t-in-a', title: 'Title From Root A', confidence: 1, ruleSource: 'test' },
+      { trackId: 'm5-t-in-b', title: 'WRONG TITLE FROM ROOT B', confidence: 1, ruleSource: 'test' },
+      { trackId: 'm5-t-seg1', title: 'Governed Seg 1', confidence: 1, ruleSource: 'test' },
+      { trackId: 'm5-t-seg2', title: 'Governed Seg 2', confidence: 1, ruleSource: 'test' },
+    ],
+  });
+  loudA.upsertTrack({
+    trackKey: 'track:m5-t-seg1',
+    albumKey: 'album:cuealb::cueart',
+    relativePath: 'CueDisc/CDImage.wav@0-180000',
+    fileSignature: 'sig-seg1',
+    integratedLufs: -9.5,
+    truePeakDbtp: -1.0,
+    sampleRateHz: 44100,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+  });
+  loudA.upsertTrack({
+    trackKey: 'track:m5-t-seg2',
+    albumKey: 'album:cuealb::cueart',
+    relativePath: 'CueDisc/CDImage.wav@180000-360000',
+    fileSignature: 'sig-seg2',
+    integratedLufs: -17.2,
+    truePeakDbtp: -3.4,
+    sampleRateHz: 44100,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+  });
+
+  const svcA = new LibraryGovernanceService({
+    collectionDbPath: colA,
+    store: storeA,
+    exportAudioSyncData: () => ({ loudnessByRelative: loudA.exportByRelativePath(), portableState: {} }),
+  });
+
+  // Explicitly export ONLY RootA!
+  const exp = await svcA.exportSnapshot({ rootId: 'm5-root-a' });
+  assert.equal(exp.overlaysCount, 3, '仅应导出 RootA 的 3 条曲目（RootA 单曲 + 2 条 CUE 分轨），绝不含 RootB');
+
+  // Import onto Mac B targeting RootA
+  const colB = path.join(tmp, 'macB-col.sqlite');
+  const govB = path.join(tmp, 'macB-gov.sqlite');
+  const loudBDir = path.join(tmp, 'macB-loud');
+  buildDualRootDb(colB, 'm2-');
+  const storeB = new LibraryGovernanceStore(govB);
+  const loudB = new AudioLoudnessStore(loudBDir);
+  t.after(() => { storeB.close(); loudB.close(); });
+
+  const svcB = new LibraryGovernanceService({
+    collectionDbPath: colB,
+    store: storeB,
+    importAudioSyncData: (data, resolver) => {
+      if (data.loudnessByRelative) {
+        loudB.importByRelativePath(data.loudnessByRelative as Record<string, PortableLoudnessEntry>, resolver);
+      }
+    },
+  });
+  const imp = await svcB.importSnapshot({ rootId: 'm2-root-a' });
+  assert.equal(imp.matchedTracksCount, 3);
+  assert.equal(storeB.getAllOverlays().get('m2-t-in-a')?.title, 'Title From Root A', 'RootA 绝不能被 RootB 同名路径串味');
+  assert.equal(storeB.getAllOverlays().get('m2-t-in-b'), undefined, '导入 RootA 时绝不能改动 RootB');
+  assert.equal(storeB.getAllOverlays().get('m2-t-seg1')?.title, 'Governed Seg 1');
+  assert.equal(storeB.getAllOverlays().get('m2-t-seg2')?.title, 'Governed Seg 2');
+
+  // Verify BOTH CUE segments retain distinct loudness rows in Mac B!
+  const bSeg1 = loudB.getTrack('track:m2-t-seg1');
+  const bSeg2 = loudB.getTrack('track:m2-t-seg2');
+  assert.ok(bSeg1 && bSeg2, '同一整轨的两条 CUE 响度记录导入后必须分别保留');
+  assert.equal(bSeg1!.integratedLufs, -9.5);
+  assert.equal(bSeg2!.integratedLufs, -17.2);
+});
+
+test('Audit #15 & #16: EBU R128 relative-gated album loudness and local fileSignature invalidation after master replacement', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-audit-15-16-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const store = new AudioLoudnessStore(tmp);
+  t.after(() => store.close());
+
+  // #15: Loud track (-6.1 LUFS) + Quiet track (-22.1 LUFS, 16 dB quieter)
+  // Naive ungated average = -8.95 LUFS (-2.85 LU error); true EBU R128 relative-gated = -6.10 LUFS!
+  store.upsertTrack({
+    trackKey: 'track:t1',
+    albumKey: 'album:dyn::artist',
+    relativePath: 'Artist/Dyn/01.wav',
+    fileSignature: 'v1-t1',
+    integratedLufs: -6.1,
+    truePeakDbtp: -0.8,
+    sampleRateHz: 48000,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+    blockHistogram: [[-61, 1800]],
+  });
+  store.upsertTrack({
+    trackKey: 'track:t2',
+    albumKey: 'album:dyn::artist',
+    relativePath: 'Artist/Dyn/02.wav',
+    fileSignature: 'v1-t2',
+    integratedLufs: -22.1,
+    truePeakDbtp: -16.8,
+    sampleRateHz: 48000,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+    blockHistogram: [[-221, 1800]],
+  });
+  const summaryHist = store.getAlbumSummary('album:dyn::artist');
+  assert.ok(summaryHist);
+  assert.ok(Math.abs(summaryHist!.integratedLufs - (-6.1)) < 0.05, `EBU R128 门限专辑响度应接近 -6.1 LUFS，实测 ${summaryHist!.integratedLufs}`);
+  assert.equal(summaryHist!.truePeakDbtp, -0.8);
+
+  // Also verify track-level 2-pass relative gating fallback when legacy rows lack blockHistogram
+  store.upsertTrack({
+    trackKey: 'track:leg1',
+    albumKey: 'album:legacy::artist',
+    relativePath: 'Artist/Legacy/01.wav',
+    fileSignature: 'v1-l1',
+    integratedLufs: -10.0,
+    truePeakDbtp: -1.2,
+    sampleRateHz: 44100,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+  });
+  store.upsertTrack({
+    trackKey: 'track:leg2',
+    albumKey: 'album:legacy::artist',
+    relativePath: 'Artist/Legacy/02.wav',
+    fileSignature: 'v1-l2',
+    integratedLufs: -25.0,
+    truePeakDbtp: -14.0,
+    sampleRateHz: 44100,
+    durationMs: 180000,
+    analyzedAt: new Date().toISOString(),
+  });
+  const summaryLegacy = store.getAlbumSummary('album:legacy::artist');
+  assert.ok(summaryLegacy);
+  assert.equal(summaryLegacy!.integratedLufs, -10.0, '无直方图旧行同样应按 EBU R128 -10 LU 相对门限排除极安静曲目');
+
+  // #16: Imported legacy `snapshot-synced` record binds local signature on first scan,
+  // then re-analyzes when the file at the exact same relativePath is replaced with a louder/quieter master!
+  store.importByRelativePath(
+    {
+      'Artist/Master/01.wav': {
+        albumKey: 'album:master::artist',
+        integratedLufs: -14.0,
+        truePeakDbtp: -1.5,
+        sampleRateHz: 44100,
+        durationMs: 180000,
+        analyzedAt: new Date().toISOString(),
+      },
+    },
+    () => 'track:m-swap',
+  );
+  assert.equal(store.getTrack('track:m-swap')?.fileSignature, 'snapshot-synced');
+
+  let analyzeCalls = 0;
+  let currentFileSig = '100000:1700000000';
+  let currentMeasuredLufs = -8.2;
+  const fakeEngine = {
+    isAvailable: () => true,
+    analyzeLoudnessFile: async () => {
+      analyzeCalls += 1;
+      return {
+        integratedLufs: currentMeasuredLufs,
+        truePeakDbtp: -0.3,
+        sampleRateHz: 44100,
+        channels: 2,
+        durationMs: 180000,
+        blockHistogram: [[-82, 1800]] as Array<[number, number]>,
+      };
+    },
+  } as unknown as AudioEngineProcess;
+
+  const scanner = new LoudnessBackgroundScanner(
+    store,
+    fakeEngine,
+    async () => [
+      {
+        trackKey: 'track:m-swap',
+        albumKey: 'album:master::artist',
+        relativePath: 'Artist/Master/01.wav',
+        title: 'Master Swap Test',
+        filePath: '/tmp/fake.wav',
+        fileSignature: currentFileSig,
+      },
+    ],
+  );
+
+  // First local verification binds currentFileSig without needless re-scan
+  await scanner.start();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(analyzeCalls, 0, '首次本地核实时不应无故重扫未变更曲目');
+  assert.equal(store.getTrack('track:m-swap')?.fileSignature, currentFileSig, '首次本地核实必须将 snapshot-synced 绑定为本机文件签名');
+
+  // Now replace the file at the exact same path with a new master (new size/mtime signature!)
+  currentFileSig = '250000:1700099999';
+  await scanner.start();
+  await new Promise(r => setTimeout(r, 250));
+  assert.equal(analyzeCalls, 1, '同路径换母带后文件签名变化必须触发重新分析，绝不能永久豁免');
+  assert.equal(store.getTrack('track:m-swap')?.integratedLufs, -8.2);
+  assert.equal(store.getTrack('track:m-swap')?.fileSignature, currentFileSig);
 });

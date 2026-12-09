@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace mousa::audio {
 namespace {
@@ -164,15 +165,23 @@ LoudnessResult EbuR128Analyzer::finalize() const {
     return result;
   }
 
-  // Step 1: Absolute threshold gate at -70.0 LUFS
+  // Step 1: Absolute threshold gate at -70.0 LUFS + compact 0.1 LU block histogram (Audit #15)
   const double absThresholdPower = std::pow(10.0, (-70.0 + 0.691) / 10.0);
   double sumAbs = 0.0;
   size_t countAbs = 0;
+  std::map<int32_t, uint32_t> histBins;
   for (double p : blockMeanSquares_) {
     if (p > absThresholdPower) {
       sumAbs += p;
       ++countAbs;
+      const double blockLufs = -0.691 + 10.0 * std::log10(p);
+      const int32_t bin = static_cast<int32_t>(std::llround(std::clamp(blockLufs, -70.0, 20.0) * 10.0));
+      histBins[bin] += 1U;
     }
+  }
+  result.blockHistogram.reserve(histBins.size());
+  for (const auto& [bin, cnt] : histBins) {
+    result.blockHistogram.emplace_back(bin, cnt);
   }
   if (countAbs == 0) {
     result.integratedLufs = -70.0;

@@ -1380,9 +1380,13 @@ export class BridgeController {
       let gatewayStage:RoonGatewayStage='none';
       const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
       const segBounds = segmentBoundsMs(capture.facts.track.segment);
-      const segSuffix = segBounds.startMs !== undefined || segBounds.endMs !== undefined
+      const hasSegment = segBounds.startMs !== undefined || segBounds.endMs !== undefined;
+      const segSuffix = hasSegment
         ? `@${segBounds.startMs ?? 0}-${segBounds.endMs ?? 0}`
         : '';
+      const cueSegmentId = hasSegment
+        ? (request.cue_segment?.segment_id || `${capture.facts.track.id}${segSuffix}`)
+        : undefined;
       const localFilePath = path.join(capture.facts.sourceRoot.path, capture.facts.relative);
       const relativePath = `${capture.facts.relative.normalize('NFC')}${segSuffix}`;
       const preferAlbumLeveling = this.shouldPreferAlbumLeveling(metadata.album);
@@ -1393,6 +1397,7 @@ export class BridgeController {
         ...(capture.format ? { formatHint: capture.format } : {}),
         localFilePath,
         relativePath,
+        ...(cueSegmentId ? { cueSegmentId } : {}),
         ...(segBounds.startMs !== undefined ? { segmentStartMs: segBounds.startMs } : {}),
         ...(segBounds.endMs !== undefined ? { segmentEndMs: segBounds.endMs } : {}),
         preferAlbumLeveling,

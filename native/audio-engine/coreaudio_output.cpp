@@ -577,9 +577,9 @@ void CoreAudioOutput::close() {
 }
 
 size_t CoreAudioOutput::targetPrefillFrames() const noexcept {
-  // Keep ~75 ms buffered AFTER DSP so dragging PEQ/Loudness/Volume feels <80 ms responsive!
-  const size_t approx = static_cast<size_t>((static_cast<uint64_t>(facts_.actualSampleRateHz) * 75ULL) / 1000ULL);
-  return std::clamp<size_t>(approx, 2048, 24576);
+  // Keep ~40 ms buffered AFTER DSP so dragging PEQ/Loudness/Volume feels <45 ms responsive!
+  const size_t approx = static_cast<size_t>((static_cast<uint64_t>(facts_.actualSampleRateHz) * 40ULL) / 1000ULL);
+  return std::clamp<size_t>(approx, 1536, 16384);
 }
 
 size_t CoreAudioOutput::bufferedFrames() const noexcept {

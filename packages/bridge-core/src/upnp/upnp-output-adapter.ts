@@ -56,8 +56,15 @@ function mimeTypeForHint(hint: string): string {
   }
 }
 
+function isLosslessFormatHint(formatHint: string): boolean {
+  const lower = formatHint.toLowerCase().replace(/^\./u, '');
+  return !['mp3', 'aac', 'ogg', 'opus', 'wma'].includes(lower);
+}
+
 function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr: boolean): boolean {
-  if (config.output.pureDirect) return false;
+  // Safety invariant (#01): active software attenuation (< -0.05 dB) MUST NOT be bypassed even in Pure Direct!
+  const volActive = config.output.softwareVolumeDb < -0.05;
+  if (config.output.pureDirect) return volActive;
   const peqActive = countActivePeqBands(config) > 0;
   const loudActive =
     config.loudness.enabled &&
@@ -66,9 +73,9 @@ function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr
       : config.loudness.tier !== 'off');
   const convActive = config.convolution.enabled && hasIr;
   const levelActive = config.volumeLeveling.enabled && Math.abs(levelingDb) > 0.05;
-  const volActive = config.output.softwareVolumeDb < -0.1;
+  const manualHeadroomActive = config.headroom.mode === 'manual' && config.headroom.manualDb < -0.05;
   const rateCapActive = config.output.maxSampleRateHz > 0;
-  return peqActive || loudActive || convActive || levelActive || volActive || rateCapActive;
+  return peqActive || loudActive || convActive || levelActive || volActive || manualHeadroomActive || rateCapActive;
 }
 
 function requiresDecodedStream(request: RoonPlayRequest, formatHint: string): boolean {
@@ -87,7 +94,9 @@ export class UpnpOutputAdapter implements RoonPort {
   private activeGeneration = 0;
   private activeRequest: RoonPlayRequest | undefined;
   private activeLevelingDb = 0;
+  private activeSourceTruePeakDb: number | undefined;
   private activeUseDspStream = false;
+  private pendingStreamReopenOnResume = false;
   private activeDspSeekOffsetMs = 0;
   private transportState: RoonNativePlaybackState = 'stopped';
   private revision = 0;
@@ -266,9 +275,13 @@ export class UpnpOutputAdapter implements RoonPort {
   pushLiveDspUpdate(config: AudioDspConfig): void {
     if (!this.activeSessionId || !this.activeRequest) return;
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
-    const levelingDb =
-      this.levelingResolver?.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true }) ?? this.activeLevelingDb;
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(this.activeRequest, { isLiveUpdate: true })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true }) ?? this.activeLevelingDb };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb ?? this.activeSourceTruePeakDb;
     this.activeLevelingDb = levelingDb;
+    this.activeSourceTruePeakDb = sourceTruePeakDb;
 
     const formatHint = this.resolveFormatHint(this.activeRequest);
     const wantDspStream =
@@ -276,17 +289,28 @@ export class UpnpOutputAdapter implements RoonPort {
       (requiresDecodedStream(this.activeRequest, formatHint) ||
         isDspProcessingNeeded(config, levelingDb, irPath !== null));
 
-    // If user toggled Pure Direct <-> DSP mid-track, seamlessly switch passthrough <-> dsp-wav at current position!
-    if (wantDspStream !== this.activeUseDspStream && this.transportState === 'playing') {
-      void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
-        this.logger.warn('upnp_mode_switch_reopen_failed', {
-          message: err instanceof Error ? err.message : 'unknown',
+    // If user toggled Pure Direct <-> DSP (or manual headroom) mid-track:
+    // - while playing: seamlessly switch passthrough <-> dsp-wav at current position
+    // - while paused (#13): mark pendingStreamReopenOnResume so resume() rebuilds the new URI at current position!
+    if (wantDspStream !== this.activeUseDspStream) {
+      if (this.transportState === 'playing') {
+        this.pendingStreamReopenOnResume = false;
+        void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
+          this.logger.warn('upnp_mode_switch_reopen_failed', {
+            message: err instanceof Error ? err.message : 'unknown',
+          });
         });
-      });
-      return;
+        return;
+      }
+      if (this.transportState === 'paused') {
+        this.pendingStreamReopenOnResume = true;
+        return;
+      }
+    } else if (this.transportState === 'paused') {
+      this.pendingStreamReopenOnResume = false;
     }
     if (this.activeUseDspStream) {
-      this.engine.updateDsp(config, levelingDb, irPath);
+      this.engine.updateDsp(config, levelingDb, irPath, sourceTruePeakDb);
     }
   }
 
@@ -377,14 +401,20 @@ export class UpnpOutputAdapter implements RoonPort {
     const generation = this.activeGeneration;
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
-    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: true }) ?? this.activeLevelingDb;
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: true })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: true }) ?? this.activeLevelingDb };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb ?? this.activeSourceTruePeakDb;
     this.activeLevelingDb = levelingDb;
+    this.activeSourceTruePeakDb = sourceTruePeakDb;
 
     const formatHint = this.resolveFormatHint(request);
     const useDspStream =
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     this.activeUseDspStream = useDspStream;
+    this.pendingStreamReopenOnResume = false;
     this.activeDspSeekOffsetMs = useDspStream ? Math.max(0, Math.round(relativePositionMs)) : 0;
 
     const baseStartMs = (request.segmentStartMs ?? 0) + (useDspStream ? this.activeDspSeekOffsetMs : 0);
@@ -403,6 +433,7 @@ export class UpnpOutputAdapter implements RoonPort {
       ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
       ...(useDspStream ? { dspConfig: config } : {}),
       effectiveLevelingDb: levelingDb,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
       resolvedIrPath: irPath,
       sessionId,
     });
@@ -452,14 +483,20 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
-    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0;
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
     this.activeLevelingDb = levelingDb;
+    this.activeSourceTruePeakDb = sourceTruePeakDb;
 
     const formatHint = this.resolveFormatHint(request);
     const useDspStream =
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     this.activeUseDspStream = useDspStream;
+    this.pendingStreamReopenOnResume = false;
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
 
     await this.mediaServer.ensureListeningForPeer(device.host);
@@ -475,6 +512,7 @@ export class UpnpOutputAdapter implements RoonPort {
       ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
       ...(useDspStream ? { dspConfig: config } : {}),
       effectiveLevelingDb: levelingDb,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
       resolvedIrPath: irPath,
       sessionId,
     });
@@ -539,16 +577,18 @@ export class UpnpOutputAdapter implements RoonPort {
     }
 
     if (!useDspStream) {
+      const losslessSource = isLosslessFormatHint(formatHint);
+      const srcQuality = losslessSource ? 'lossless' : 'warning';
       const directTelemetry: AudioEngineTelemetry = {
         backend: 'upnp',
         zoneId: this.selectedZoneId ?? null,
         deviceName: device.friendlyName,
         state: 'playing',
-        inputFormat: `${formatHint.toUpperCase()} 原生无损源`,
-        outputFormat: `UPnP 原样无损直传 → ${device.friendlyName}`,
+        inputFormat: `${formatHint.toUpperCase()} ${losslessSource ? '原生无损源' : '原样有损源'}`,
+        outputFormat: `UPnP ${losslessSource ? '原样无损直传' : '原样直传'} → ${device.friendlyName}`,
         inputSampleRateHz: null,
         outputSampleRateHz: null,
-        bitPerfect: true,
+        bitPerfect: losslessSource,
         exclusiveActive: false,
         integerModeActive: false,
         dopActive: false,
@@ -558,9 +598,15 @@ export class UpnpOutputAdapter implements RoonPort {
         peakDbRight: -120,
         clippedSamples: 0,
         stages: [
-          { id: 'source', label: '音源输入', detail: `${formatHint.toUpperCase()} 无损文件/流`, kind: 'source', quality: 'lossless' },
-          { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: 'lossless' },
-          { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: 'lossless' },
+          {
+            id: 'source',
+            label: '音源输入',
+            detail: `${formatHint.toUpperCase()} ${losslessSource ? '无损文件/流' : '有损流（未二次转码）'}`,
+            kind: 'source',
+            quality: srcQuality,
+          },
+          { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: srcQuality },
+          { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: srcQuality },
         ],
       };
       this.engine.setTelemetry(directTelemetry);
@@ -590,6 +636,20 @@ export class UpnpOutputAdapter implements RoonPort {
   async resume(_options?: RoonOperationOptions): Promise<void> {
     const device = this.getSelectedDevice();
     if (!device || !this.activeSessionId) return;
+    if (this.pendingStreamReopenOnResume && this.activeRequest) {
+      this.pendingStreamReopenOnResume = false;
+      await this.reopenActiveStreamAt(this.positionMs);
+      this.transportState = 'playing';
+      this.revision++;
+      this.activeRequest?.onLocalSession?.({
+        event: 'PLAYING',
+        generation: this.activeGeneration,
+        sessionId: this.activeSessionId,
+        isConfirmed: () => true,
+        isOwned: () => true,
+      });
+      return;
+    }
     if (this.activeUseDspStream) this.engine.resume();
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
     await client.play();
@@ -654,22 +714,41 @@ export class UpnpOutputAdapter implements RoonPort {
 
   async setVolume(request: VolumeRequest): Promise<VolumeSnapshot> {
     const device = this.getSelectedDevice();
-    if (!device) return { zoneId: '', outputs: [] };
-    if (device.renderingControlUrl) {
-      const prev = this.cachedVolumeByUdn.get(device.udn) ?? { volume: 100, muted: false };
-      let nextVol = prev.volume;
-      if (request.how === 'absolute') {
-        nextVol = Math.max(0, Math.min(100, Math.round(request.value)));
-      } else if (request.how === 'relative') {
-        nextVol = Math.max(0, Math.min(100, Math.round(prev.volume + request.value)));
-      }
-      const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
-      await client.setVolume(nextVol).catch(() => {});
+    if (!device || !this.selectedZoneId) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', '当前未选中有效的 UPnP 网播设备', { httpStatus: 409 });
+    }
+    // Audit #08: verify target zoneId & outputId match current selected device before sending SOAP control!
+    if (
+      (request.zoneId && request.zoneId !== this.selectedZoneId) ||
+      (request.outputId && request.outputId !== device.udn)
+    ) {
+      throw new BridgeError('ROON_ZONE_NOT_SELECTED', 'UPnP 输出区域已切换，已拒绝过期音量控制请求', { httpStatus: 409 });
+    }
+    if (!device.renderingControlUrl) {
+      throw new BridgeError('ROON_MEDIA_ERROR', '该 UPnP 网播设备不支持远程音量控制（请使用前级旋钮调节）', { httpStatus: 400 });
+    }
+    const prev = this.cachedVolumeByUdn.get(device.udn) ?? { volume: 100, muted: false };
+    let nextVol = prev.volume;
+    if (request.how === 'absolute') {
+      nextVol = Math.max(0, Math.min(100, Math.round(request.value)));
+    } else if (request.how === 'relative') {
+      nextVol = Math.max(0, Math.min(100, Math.round(prev.volume + request.value)));
+    }
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl);
+    try {
+      await client.setVolume(nextVol);
       const muted = nextVol === 0;
       if (muted !== prev.muted) {
-        await client.setMute(muted).catch(() => {});
+        await client.setMute(muted);
       }
+      // Update cached volume ONLY after renderer explicitly confirmed SetVolume/SetMute!
       this.cachedVolumeByUdn.set(device.udn, { volume: nextVol, muted });
+    } catch (error) {
+      throw new BridgeError(
+        'ROON_MEDIA_ERROR',
+        error instanceof Error ? `UPnP 网播拒绝调整音量：${error.message}` : 'UPnP 网播拒绝调整音量',
+        { httpStatus: 502 },
+      );
     }
     return this.getVolume();
   }

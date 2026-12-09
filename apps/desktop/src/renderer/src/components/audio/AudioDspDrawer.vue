@@ -244,6 +244,12 @@ onUnmounted(() => {
         <p v-if="!available" class="dsp-notice">
           当前运行环境未启用原生音频引擎通道（例如测试沙盒）。在正式 macOS 桌面会话中可直接控制本机 DAC 与 UPnP 网播。
         </p>
+        <p v-if="config.output.pureDirect && config.output.softwareVolumeDb < -0.5" class="dsp-notice">
+          安全电平保护生效：当前软件音量处于 {{ config.output.softwareVolumeDb.toFixed(1) }} dB 衰减，Pure Direct 已旁路全部 EQ/卷积但保留当前衰减以防音箱爆音。确认已由前级旋钮控音后，可点击
+          <button type="button" class="dsp-inline-action" @click="updateConfigLive((d) => { d.output.softwareVolumeDb = 0; }, true)">
+            归零至 0 dB 进入比特完美直通
+          </button>
+        </p>
         <p v-if="recordingPureDirectLocked" class="dsp-notice is-warning" role="status">
           当前正在执行高保真磁带母带录音输出，已自动释放 CoreAudio 独占并锁定 Pure Direct 旁路，确保母带信号零污染。
         </p>

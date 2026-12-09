@@ -293,7 +293,13 @@ export class AudioDspStore {
     const preset = this.listPresets().find((p) => p.id === presetId);
     if (!preset) return null;
     const existingConv = this.state.config.convolution;
+    const existingOutput = this.state.config.output;
     const nextConfig = structuredClone(preset.config);
+    // Safety invariant (#01): tone presets NEVER overwrite endpoint software volume or hardware output flags!
+    nextConfig.output = {
+      ...existingOutput,
+      pureDirect: preset.config.output.pureDirect,
+    };
     if (!nextConfig.convolution.irFileId && existingConv.irFileId) {
       nextConfig.convolution = {
         ...existingConv,

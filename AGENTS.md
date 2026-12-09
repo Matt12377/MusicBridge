@@ -17,7 +17,7 @@
   - Roon 局域网直连音频仅在显式开启时绑定指定 LAN IP 并做对端校验，禁止监听 `0.0.0.0` 或公网端口。
   - 移动端 HTTPS（默认 `45391`）仅绑定精确的 LAN / Tailscale IPv4 接口并保持 TLS pin + 六位 SRP 配对保护。
 - **Electron 沙盒与 Fuses**：保持 `contextIsolation`、Preload 最小白名单（`verify-preload-dependencies` 仅 `require('electron')`）、CSP、sender/origin 校验及 `electronFuses` 设定，禁止为了省事放宽安全边界。
-- **版权与合规边界**：网易云播放链路不下载、不落盘缓存、不转码、不解灰、不绕过会员或地区限制；CI 永远使用合成数据，不连接真实账号、真实 Roon 或真实录音设备。
+- **版权与合规边界**：网易云播放链路不下载、不落盘缓存、不落盘转码、不解灰、不绕过会员或地区限制（ADR-054 批准的纯内存 64-bit 实时 DSP 调音并以无损 LPCM 实时流送局域网 UPnP 网播不落盘文件，Pure Direct 下仍保持原流零解码透传）；CI 永远使用合成数据，不连接真实账号、真实 Roon 或真实录音设备。
 
 ## 3. 用户数据与架构不变量
 

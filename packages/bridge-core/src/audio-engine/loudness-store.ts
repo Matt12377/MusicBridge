@@ -14,6 +14,8 @@ export interface TrackLoudnessRecord {
   sampleRateHz: number;
   durationMs: number;
   analyzedAt: string;
+  /** Compact 0.1 LU sparse histogram of 400 ms EBU R128 blocks above -70 LUFS: [lufsTenths, count]. */
+  blockHistogram?: Array<[number, number]> | null;
 }
 
 export interface AlbumLoudnessSummary {
@@ -41,6 +43,42 @@ export interface PortableLoudnessEntry {
   sampleRateHz: number;
   durationMs: number;
   analyzedAt: string;
+  fileSignature?: string;
+  blockHistogram?: Array<[number, number]>;
+}
+
+export interface LoudnessImportResolution {
+  trackKey?: string | undefined;
+  albumKey?: string | undefined;
+  fileSignature?: string | undefined;
+}
+
+function parseBlockHistogram(raw: unknown): Array<[number, number]> | null {
+  if (!raw) return null;
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const out: Array<[number, number]> = [];
+  for (const item of arr) {
+    if (
+      Array.isArray(item) &&
+      item.length === 2 &&
+      typeof item[0] === 'number' &&
+      typeof item[1] === 'number' &&
+      Number.isFinite(item[0]) &&
+      Number.isFinite(item[1]) &&
+      item[1] > 0
+    ) {
+      out.push([Math.round(item[0]), Math.round(item[1])]);
+    }
+  }
+  return out.length > 0 ? out : null;
 }
 
 export function buildLoudnessAlbumKey(album: string, artistOrDir?: string): string {
@@ -128,10 +166,14 @@ export class AudioLoudnessStore {
     if (!cols.some((c) => c.name === 'relative_path')) {
       this.db.exec(`ALTER TABLE track_loudness ADD COLUMN relative_path TEXT;`);
     }
+    if (!cols.some((c) => c.name === 'block_histogram_json')) {
+      this.db.exec(`ALTER TABLE track_loudness ADD COLUMN block_histogram_json TEXT;`);
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_track_loudness_rel ON track_loudness(relative_path);`);
   }
 
   private mapRow(row: Record<string, unknown>): TrackLoudnessRecord {
+    const hist = parseBlockHistogram(row.block_histogram_json);
     return {
       trackKey: String(row.track_key),
       albumKey: String(row.album_key),
@@ -142,13 +184,14 @@ export class AudioLoudnessStore {
       sampleRateHz: Number(row.sample_rate_hz),
       durationMs: Number(row.duration_ms),
       analyzedAt: String(row.analyzed_at),
+      ...(hist ? { blockHistogram: hist } : {}),
     };
   }
 
   getTrack(trackKey: string): TrackLoudnessRecord | null {
     const row = this.db
       .prepare(
-        `SELECT track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at
+        `SELECT track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at, block_histogram_json
          FROM track_loudness WHERE track_key = ?`,
       )
       .get(trackKey) as Record<string, unknown> | undefined;
@@ -159,7 +202,7 @@ export class AudioLoudnessStore {
     const normalized = relativePath.normalize('NFC');
     const row = this.db
       .prepare(
-        `SELECT track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at
+        `SELECT track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at, block_histogram_json
          FROM track_loudness WHERE relative_path = ? LIMIT 1`,
       )
       .get(normalized) as Record<string, unknown> | undefined;
@@ -167,41 +210,89 @@ export class AudioLoudnessStore {
   }
 
   /**
-   * Duration-weighted energy average for Album Integrated LUFS (handles exact scoped albumKey
-   * and falls back to unscoped `album:<name>` prefix match cleanly).
+   * Audit #15: True EBU R128 / ITU-R BS.1770-4 two-pass relative-gated Album Integrated LUFS.
+   * Uses pooled 400 ms block histograms when available (exact continuous-program match within ~0.05 LU),
+   * and applies identical -70 LUFS absolute + -10 LU relative gating to track-level entries otherwise
+   * so quiet movements/interludes never drag down album loudness.
    */
   getAlbumSummary(albumKey: string, fallbackPrefixKey?: string): AlbumLoudnessSummary | null {
+    type SummaryRow = {
+      integrated_lufs: number;
+      true_peak_dbtp: number;
+      duration_ms: number;
+      block_histogram_json: string | null;
+    };
     let rows = this.db
-      .prepare(`SELECT integrated_lufs, true_peak_dbtp, duration_ms FROM track_loudness WHERE album_key = ?`)
-      .all(albumKey) as Array<{ integrated_lufs: number; true_peak_dbtp: number; duration_ms: number }>;
+      .prepare(
+        `SELECT integrated_lufs, true_peak_dbtp, duration_ms, block_histogram_json
+         FROM track_loudness WHERE album_key = ?`,
+      )
+      .all(albumKey) as SummaryRow[];
     if (rows.length === 0 && fallbackPrefixKey && fallbackPrefixKey !== albumKey) {
       rows = this.db
         .prepare(
-          `SELECT integrated_lufs, true_peak_dbtp, duration_ms FROM track_loudness
-           WHERE album_key = ? OR album_key LIKE ?`,
+          `SELECT integrated_lufs, true_peak_dbtp, duration_ms, block_histogram_json
+           FROM track_loudness WHERE album_key = ? OR album_key LIKE ?`,
         )
-        .all(fallbackPrefixKey, `${fallbackPrefixKey}::%`) as Array<{
-        integrated_lufs: number;
-        true_peak_dbtp: number;
-        duration_ms: number;
-      }>;
+        .all(fallbackPrefixKey, `${fallbackPrefixKey}::%`) as SummaryRow[];
     }
     if (rows.length === 0) return null;
 
-    let weightedPowerSum = 0;
-    let totalWeightMs = 0;
+    // Collect weighted loudness units (either exact 400 ms block bins or track-level synthetic blocks)
+    const weightedUnits: Array<{ lufs: number; power: number; weight: number }> = [];
     let maxPeak = -120;
     for (const r of rows) {
       if (Number.isFinite(r.true_peak_dbtp) && r.true_peak_dbtp > maxPeak) {
         maxPeak = r.true_peak_dbtp;
       }
-      if (Number.isFinite(r.integrated_lufs) && r.integrated_lufs > -68) {
-        const weight = Number.isFinite(r.duration_ms) && r.duration_ms > 0 ? r.duration_ms : 180_000;
-        weightedPowerSum += weight * Math.pow(10, r.integrated_lufs / 10);
-        totalWeightMs += weight;
+      const hist = parseBlockHistogram(r.block_histogram_json);
+      if (hist && hist.length > 0) {
+        for (const [tenths, count] of hist) {
+          const lufs = tenths / 10;
+          if (lufs > -70 && count > 0) {
+            weightedUnits.push({ lufs, power: Math.pow(10, (lufs + 0.691) / 10), weight: count });
+          }
+        }
+      } else if (Number.isFinite(r.integrated_lufs) && r.integrated_lufs > -70) {
+        // Approximate 100 ms hop block count proportional to track duration so mixed histogram/legacy rows combine cleanly
+        const durMs = Number.isFinite(r.duration_ms) && r.duration_ms > 0 ? r.duration_ms : 180_000;
+        const blocks = Math.max(1, durMs / 100);
+        weightedUnits.push({
+          lufs: r.integrated_lufs,
+          power: Math.pow(10, (r.integrated_lufs + 0.691) / 10),
+          weight: blocks,
+        });
       }
     }
-    const integratedLufs = totalWeightMs > 0 ? 10 * Math.log10(weightedPowerSum / totalWeightMs) : -70;
+
+    // Pass 1: Absolute gate (-70 LUFS) ungated mean power
+    let sumAbsPower = 0;
+    let totalAbsWeight = 0;
+    for (const u of weightedUnits) {
+      sumAbsPower += u.power * u.weight;
+      totalAbsWeight += u.weight;
+    }
+
+    let integratedLufs = -70;
+    if (totalAbsWeight > 0 && sumAbsPower > 0) {
+      const ungatedMeanPower = sumAbsPower / totalAbsWeight;
+      // Pass 2: EBU R128 Relative gate at Gamma_r = L_ungated - 10.0 LU (power * 0.1)
+      const relThresholdPower = ungatedMeanPower * 0.1;
+      let sumRelPower = 0;
+      let totalRelWeight = 0;
+      for (const u of weightedUnits) {
+        if (u.power > relThresholdPower) {
+          sumRelPower += u.power * u.weight;
+          totalRelWeight += u.weight;
+        }
+      }
+      if (totalRelWeight > 0 && sumRelPower > 0) {
+        integratedLufs = -0.691 + 10 * Math.log10(sumRelPower / totalRelWeight);
+      } else {
+        integratedLufs = -0.691 + 10 * Math.log10(ungatedMeanPower);
+      }
+    }
+
     return {
       albumKey,
       trackCount: rows.length,
@@ -213,11 +304,14 @@ export class AudioLoudnessStore {
   upsertTrack(record: TrackLoudnessRecord): void {
     if (!Number.isFinite(record.integratedLufs) || !Number.isFinite(record.truePeakDbtp)) return;
     const rel = record.relativePath ? record.relativePath.normalize('NFC') : null;
+    const histJson = record.blockHistogram && record.blockHistogram.length > 0
+      ? JSON.stringify(record.blockHistogram)
+      : null;
     this.db
       .prepare(
         `INSERT INTO track_loudness (
-           track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at, block_histogram_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(track_key) DO UPDATE SET
            album_key = excluded.album_key,
            relative_path = COALESCE(excluded.relative_path, track_loudness.relative_path),
@@ -226,7 +320,8 @@ export class AudioLoudnessStore {
            true_peak_dbtp = excluded.true_peak_dbtp,
            sample_rate_hz = excluded.sample_rate_hz,
            duration_ms = excluded.duration_ms,
-           analyzed_at = excluded.analyzed_at`,
+           analyzed_at = excluded.analyzed_at,
+           block_histogram_json = COALESCE(excluded.block_histogram_json, track_loudness.block_histogram_json)`,
       )
       .run(
         record.trackKey,
@@ -238,13 +333,25 @@ export class AudioLoudnessStore {
         record.sampleRateHz,
         record.durationMs,
         record.analyzedAt,
+        histJson,
       );
+  }
+
+  /**
+   * Audit #16: Bind a legacy `snapshot-synced` loudness row to the current local file signature
+   * during first local verification so subsequent master replacements at the same path invalidate cleanly.
+   */
+  bindFileSignature(trackKey: string, fileSignature: string): void {
+    if (!trackKey || !fileSignature || fileSignature === 'snapshot-synced') return;
+    this.db
+      .prepare(`UPDATE track_loudness SET file_signature = ? WHERE track_key = ?`)
+      .run(fileSignature, trackKey);
   }
 
   exportByRelativePath(): Record<string, PortableLoudnessEntry> {
     const rows = this.db
       .prepare(
-        `SELECT relative_path, album_key, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at
+        `SELECT relative_path, album_key, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at, block_histogram_json
          FROM track_loudness WHERE relative_path IS NOT NULL AND relative_path != ''`,
       )
       .all() as Array<Record<string, unknown>>;
@@ -254,6 +361,10 @@ export class AudioLoudnessStore {
       const lufs = Number(r.integrated_lufs);
       const peak = Number(r.true_peak_dbtp);
       if (!rel || !Number.isFinite(lufs) || !Number.isFinite(peak)) continue;
+      const sig = typeof r.file_signature === 'string' && r.file_signature && r.file_signature !== 'snapshot-synced'
+        ? r.file_signature
+        : undefined;
+      const hist = parseBlockHistogram(r.block_histogram_json);
       out[rel] = {
         albumKey: String(r.album_key ?? ''),
         integratedLufs: lufs,
@@ -261,6 +372,8 @@ export class AudioLoudnessStore {
         sampleRateHz: Number(r.sample_rate_hz ?? 44100),
         durationMs: Number(r.duration_ms ?? 0),
         analyzedAt: String(r.analyzed_at ?? ''),
+        ...(sig ? { fileSignature: sig } : {}),
+        ...(hist ? { blockHistogram: hist } : {}),
       };
     }
     return out;
@@ -268,39 +381,64 @@ export class AudioLoudnessStore {
 
   importByRelativePath(
     entries: Record<string, PortableLoudnessEntry>,
-    resolveTrackIdByRelative?: (relativeNfc: string) => string | undefined,
+    resolveTrackByRelative?: (relativeNfc: string) => string | LoudnessImportResolution | null | undefined,
   ): number {
     let imported = 0;
     const stmt = this.db.prepare(
       `INSERT INTO track_loudness (
-         track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         track_key, album_key, relative_path, file_signature, integrated_lufs, true_peak_dbtp, sample_rate_hz, duration_ms, analyzed_at, block_histogram_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(track_key) DO UPDATE SET
          album_key = excluded.album_key,
          relative_path = excluded.relative_path,
+         file_signature = excluded.file_signature,
          integrated_lufs = excluded.integrated_lufs,
          true_peak_dbtp = excluded.true_peak_dbtp,
          sample_rate_hz = excluded.sample_rate_hz,
          duration_ms = excluded.duration_ms,
-         analyzed_at = excluded.analyzed_at`,
+         analyzed_at = excluded.analyzed_at,
+         block_histogram_json = COALESCE(excluded.block_histogram_json, track_loudness.block_histogram_json)`,
     );
     this.db.exec('BEGIN');
     try {
       for (const [rawRel, entry] of Object.entries(entries)) {
         if (!entry || !Number.isFinite(entry.integratedLufs) || !Number.isFinite(entry.truePeakDbtp)) continue;
         const rel = rawRel.normalize('NFC');
-        const trackId = resolveTrackIdByRelative?.(rel);
-        const trackKey = trackId ? (trackId.startsWith('track:') ? trackId : `track:${trackId}`) : `rel:${rel}`;
+        const resolved = resolveTrackByRelative?.(rel);
+        let trackKey: string;
+        let resolvedAlbumKey: string | undefined;
+        let localSig: string | undefined;
+        if (typeof resolved === 'string') {
+          trackKey = resolved.startsWith('track:') ? resolved : `track:${resolved}`;
+        } else if (resolved && typeof resolved === 'object') {
+          const rawKey = resolved.trackKey;
+          trackKey = rawKey
+            ? (rawKey.startsWith('track:') ? rawKey : `track:${rawKey}`)
+            : `rel:${rel}`;
+          resolvedAlbumKey = resolved.albumKey;
+          localSig = resolved.fileSignature;
+        } else {
+          trackKey = `rel:${rel}`;
+        }
+        // Audit #16: Prefer portable exported signature when present (so a pre-replaced different master
+        // immediately fails signature check against the local file on next scan); otherwise bind the
+        // current local file signature immediately at import time (never leaving a permanent exemption!).
+        const exportedSig = typeof entry.fileSignature === 'string' && entry.fileSignature && entry.fileSignature !== 'snapshot-synced'
+          ? entry.fileSignature
+          : undefined;
+        const fileSignature = exportedSig ?? localSig ?? 'snapshot-synced';
+        const hist = parseBlockHistogram(entry.blockHistogram);
         stmt.run(
           trackKey,
-          entry.albumKey || `dir:${path.dirname(rel)}`,
+          resolvedAlbumKey || entry.albumKey || `dir:${path.dirname(rel)}`,
           rel,
-          'snapshot-synced',
+          fileSignature,
           entry.integratedLufs,
           entry.truePeakDbtp,
           entry.sampleRateHz || 44100,
           entry.durationMs || 0,
           entry.analyzedAt || new Date().toISOString(),
+          hist ? JSON.stringify(hist) : null,
         );
         imported++;
       }
@@ -428,7 +566,24 @@ export class LoudnessBackgroundScanner {
       const existing =
         this.store.getTrack(c.trackKey) ??
         (c.relativePath ? this.store.getTrackByRelativePath(c.relativePath) : null);
-      if (!existing || (existing.fileSignature !== 'snapshot-synced' && existing.fileSignature !== c.fileSignature)) {
+      if (!existing) {
+        toAnalyze.push(c);
+      } else if (existing.fileSignature === 'snapshot-synced') {
+        // Audit #16: First local verification binds the current local file signature onto legacy
+        // snapshot-synced rows so any subsequent master replacement at the same path triggers re-analysis.
+        if (c.fileSignature && c.fileSignature !== 'snapshot-synced') {
+          this.store.bindFileSignature(existing.trackKey, c.fileSignature);
+          if (existing.trackKey !== c.trackKey) {
+            this.store.upsertTrack({
+              ...existing,
+              trackKey: c.trackKey,
+              albumKey: c.albumKey || existing.albumKey,
+              relativePath: c.relativePath ?? existing.relativePath ?? null,
+              fileSignature: c.fileSignature,
+            });
+          }
+        }
+      } else if (existing.fileSignature !== c.fileSignature) {
         toAnalyze.push(c);
       }
     }
@@ -469,6 +624,7 @@ export class LoudnessBackgroundScanner {
           sampleRateHz: measured.sampleRateHz,
           durationMs: measured.durationMs,
           analyzedAt: new Date().toISOString(),
+          ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
         });
       }
       this.pendingTracks = Math.max(0, this.pendingTracks - 1);

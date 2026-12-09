@@ -544,12 +544,17 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const importAudioSyncData = audioEngine
     ? (
         data: { loudnessByRelative?: Record<string, unknown>; portableState?: unknown },
-        resolveTrackByRelative: (relativePath: string) => { trackKey: string; albumKey: string; relativePath: string } | null,
+        resolveTrackByRelative: (relativePath: string) => {
+          trackKey: string;
+          albumKey: string;
+          relativePath: string;
+          fileSignature?: string;
+        } | null,
       ) => {
         if (data.loudnessByRelative && typeof data.loudnessByRelative === 'object') {
           audioEngine.loudnessStore.importByRelativePath(
             data.loudnessByRelative as Record<string, PortableLoudnessEntry>,
-            (rel) => resolveTrackByRelative(rel)?.trackKey,
+            (rel) => resolveTrackByRelative(rel),
           );
         }
         if (data.portableState && typeof data.portableState === 'object') {
@@ -1277,7 +1282,12 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const acquireRecordingPureDirectLock = async (): Promise<() => Promise<void>> => {
     recordingPureDirectDepth += 1;
     if (recordingPureDirectDepth === 1 && audioEngine) {
-      await audioEngine.setRecordingPureDirectLock(true).catch(() => undefined);
+      try {
+        await audioEngine.setRecordingPureDirectLock(true);
+      } catch (err) {
+        recordingPureDirectDepth = Math.max(0, recordingPureDirectDepth - 1);
+        throw err;
+      }
     }
     let released = false;
     return async () => {

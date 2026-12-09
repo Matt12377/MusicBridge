@@ -27,8 +27,14 @@ import {
 } from './engine-process.js';
 import type { AudioDspStore } from './dsp-store.js';
 
+export interface ResolvedLevelingInfo {
+  levelingDb: number;
+  sourceTruePeakDb?: number | undefined;
+}
+
 export interface LevelingGainResolver {
   resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number;
+  resolveTrackLevelingInfo?(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): ResolvedLevelingInfo;
 }
 
 export class NativeCoreAudioAdapter implements RoonPort {
@@ -40,6 +46,8 @@ export class NativeCoreAudioAdapter implements RoonPort {
   private positionMs = 0;
   private activeRequest: RoonPlayRequest | undefined;
   private activeLevelingDb = 0;
+  private activeSourceTruePeakDb: number | undefined;
+  private recordingLockHeld = false;
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
   private telemetryChangeHandler: ((telemetry: AudioEngineTelemetry) => void) | undefined;
@@ -108,19 +116,36 @@ export class NativeCoreAudioAdapter implements RoonPort {
   pushLiveDspUpdate(config: AudioDspConfig): void {
     if (!this.activeSessionId) return;
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
-    const levelingDb = this.activeRequest
-      ? (this.levelingResolver?.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true }) ?? this.activeLevelingDb)
-      : this.activeLevelingDb;
+    let levelingDb = this.activeLevelingDb;
+    let sourceTruePeakDb = this.activeSourceTruePeakDb;
+    if (this.activeRequest) {
+      if (this.levelingResolver?.resolveTrackLevelingInfo) {
+        const info = this.levelingResolver.resolveTrackLevelingInfo(this.activeRequest, { isLiveUpdate: true });
+        levelingDb = info.levelingDb;
+        sourceTruePeakDb = info.sourceTruePeakDb;
+      } else if (this.levelingResolver) {
+        levelingDb = this.levelingResolver.resolveTrackLevelingDb(this.activeRequest, { isLiveUpdate: true });
+      }
+    }
     this.activeLevelingDb = levelingDb;
-    this.engine.updateDsp(config, levelingDb, irPath);
+    this.activeSourceTruePeakDb = sourceTruePeakDb;
+    this.engine.updateDsp(config, levelingDb, irPath, sourceTruePeakDb);
   }
 
-  /** Immediately stops playback & releases CoreAudio Hog Mode so Gate B Tape Recording has clean HAL access. */
+  setRecordingLockHeld(locked: boolean): void {
+    this.recordingLockHeld = locked;
+  }
+
+  /** Immediately stops playback & awaits CoreAudio Hog Mode release ack so Gate B Tape Recording has clean HAL access. */
   async releaseHardwareForRecording(): Promise<void> {
+    this.recordingLockHeld = true;
     if (this.activeSessionId || this.transportState !== 'stopped') {
       await this.stop();
     } else {
-      this.engine.stop();
+      const ack = await this.engine.stopAndWait(2_500);
+      if (!ack) {
+        throw new BridgeError('ROON_ACTION_BLOCKED', '本机播放引擎未在限定时间内确认释放音频设备，已阻止启动录音。', { httpStatus: 409 });
+      }
     }
   }
 
@@ -150,10 +175,11 @@ export class NativeCoreAudioAdapter implements RoonPort {
     const prevGen = this.activeGeneration;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
+    this.activeSourceTruePeakDb = undefined;
     this.transportState = 'stopped';
     this.positionMs = 0;
     this.revision++;
-    this.engine.stop();
+    const ack = await this.engine.stopAndWait(2_500);
     if (prev?.onLocalSession) {
       prev.onLocalSession({
         event: 'ENDED',
@@ -165,6 +191,9 @@ export class NativeCoreAudioAdapter implements RoonPort {
     const idle = createEmptyAudioEngineTelemetry();
     this.engine.setTelemetry(idle);
     this.telemetryChangeHandler?.(idle);
+    if (!ack && this.recordingLockHeld) {
+      throw new BridgeError('ROON_ACTION_BLOCKED', '本机播放引擎未能及时确认释放 DAC 独占，已中止设备交接。', { httpStatus: 409 });
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -174,6 +203,9 @@ export class NativeCoreAudioAdapter implements RoonPort {
   }
 
   async play(request: RoonPlayRequest): Promise<void> {
+    if (this.recordingLockHeld) {
+      throw new BridgeError('ROON_ACTION_BLOCKED', '磁带录音正在独占本机 DAC，录音结束后方可恢复本机播放。', { httpStatus: 409 });
+    }
     const device = this.getSelectedDevice();
     if (!device) {
       throw new BridgeError('ROON_ZONE_NOT_SELECTED', '请先选择本机音频输出设备', { httpStatus: 409 });
@@ -193,8 +225,13 @@ export class NativeCoreAudioAdapter implements RoonPort {
 
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
-    const levelingDb = this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0;
+    const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
+      ? this.levelingResolver.resolveTrackLevelingInfo(request, { isLiveUpdate: false })
+      : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(request, { isLiveUpdate: false }) ?? 0 };
+    const levelingDb = resolvedLeveling.levelingDb;
+    const sourceTruePeakDb = resolvedLeveling.sourceTruePeakDb;
     this.activeLevelingDb = levelingDb;
+    this.activeSourceTruePeakDb = sourceTruePeakDb;
 
     request.onDispatch?.();
     request.onLocalSession?.({
@@ -273,6 +310,7 @@ export class NativeCoreAudioAdapter implements RoonPort {
       ...(request.segmentEndMs !== undefined && request.segmentEndMs > 0 ? { endPositionMs: request.segmentEndMs } : {}),
       dsp: config,
       effectiveLevelingDb: levelingDb,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
       resolvedIrPath: irPath,
     });
     if (!started) {

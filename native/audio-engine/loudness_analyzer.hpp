@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace mousa::audio {
@@ -13,6 +14,10 @@ struct LoudnessResult {
   double truePeakDbtp = -120.0;
   uint64_t totalFrames = 0;
   uint32_t sampleRateHz = 0;
+  // Compact 0.1 LU sparse histogram of all 400 ms gating blocks above -70 LUFS:
+  // each entry is {lufsTenths, blockCount}, enabling exact BS.1770-4 / EBU R128
+  // multi-track album relative gating without storing raw PCM or per-block arrays.
+  std::vector<std::pair<int32_t, uint32_t>> blockHistogram;
 };
 
 // Exact ITU-R BS.1770-4 / EBU R128 loudness & 4x oversampled True Peak analyzer in 64-bit double precision.

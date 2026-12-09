@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createDefaultAudioDspConfig } from '@music-bridge/contracts';
+import { AudioEngineCoordinator } from '../src/audio-engine/coordinator.js';
 import { AudioDspStore } from '../src/audio-engine/dsp-store.js';
 import { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
 import { AudioLoudnessStore, computeEffectiveLevelingDb } from '../src/audio-engine/loudness-store.js';
+import { RoonAudioInputAdapter } from '../src/roon/adapter.js';
 import { createLogger } from '../src/shared/logger.js';
 import { parseUpnpDeviceDescription } from '../src/upnp/ssdp-discovery.js';
 import { buildDidlLiteMetadata, parseUpnpTimeToMs } from '../src/upnp/upnp-client.js';
 import { UpnpMediaServer } from '../src/upnp/upnp-media-server.js';
+import { UpnpOutputAdapter } from '../src/upnp/upnp-output-adapter.js';
 
 const TMP_BASE = '/Volumes/LifeWeave/Developer/CommandLine/tmp';
 
@@ -341,5 +345,211 @@ test('Dual-Mac portable state & loudness relativePath sync skip local CoreAudio 
   } finally {
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1b: #01 preset preserves softwareVolumeDb, #R01 CUE per-segment loudness beats parent disc, #04 recording lock blocks playback, #17 clean shutdown', async () => {
+  const dir = makeTmpDir('mb-batch1b-');
+  try {
+    const logger = createLogger('silent');
+    const roon = new RoonAudioInputAdapter(logger);
+    const coordinator = new AudioEngineCoordinator({
+      binaryPath: null,
+      dataDirectory: dir,
+      roon,
+      logger,
+    });
+
+    // #01: Set softwareVolumeDb = -40 dB, then apply built-in "客厅暖声" preset -> MUST stay -40 dB!
+    const initCfg = coordinator.getSnapshot().config;
+    initCfg.output.softwareVolumeDb = -40;
+    initCfg.volumeLeveling.enabled = true;
+    initCfg.volumeLeveling.mode = 'track';
+    initCfg.volumeLeveling.targetLufs = -18;
+    initCfg.volumeLeveling.maxBoostDb = 12;
+    coordinator.updateConfig(initCfg);
+
+    const warmPreset = coordinator.store.listPresets().find((p) => p.builtIn && !p.config.output.pureDirect);
+    assert.ok(warmPreset, 'built-in non-pure-direct preset must exist');
+    const afterPreset = coordinator.applyPreset(warmPreset.id);
+    assert.equal(afterPreset.config.output.softwareVolumeDb, -40, 'applying tone preset must NEVER reset softwareVolumeDb');
+
+    // Re-enable track leveling at -18 LUFS for R01 test
+    const lvlCfg = coordinator.getSnapshot().config;
+    lvlCfg.output.pureDirect = false;
+    lvlCfg.volumeLeveling.enabled = true;
+    lvlCfg.volumeLeveling.mode = 'track';
+    lvlCfg.volumeLeveling.targetLufs = -18;
+    lvlCfg.volumeLeveling.maxBoostDb = 12;
+    coordinator.updateConfig(lvlCfg);
+
+    // #R01: Put whole-disc measurement (-14 LUFS -> -4 dB) AND two distinct CUE segments (-23 LUFS -> +5 dB, -10 LUFS -> -8 dB)
+    const parentId = '11111111-1111-4111-8111-111111111199';
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: `track:${parentId}`,
+      albumKey: 'album:disc',
+      relativePath: 'Artist/Disc/disc.wav',
+      fileSignature: 'sig-disc',
+      integratedLufs: -14.0,
+      truePeakDbtp: -1.0,
+      sampleRateHz: 44100,
+      durationMs: 3600000,
+      analyzedAt: '2026-12-09T00:00:00Z',
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: `track:${parentId}@1000-5000`,
+      albumKey: 'album:disc',
+      relativePath: 'Artist/Disc/disc.wav@1000-5000',
+      fileSignature: 'sig-seg1',
+      integratedLufs: -23.0,
+      truePeakDbtp: -8.0,
+      sampleRateHz: 44100,
+      durationMs: 4000,
+      analyzedAt: '2026-12-09T00:00:00Z',
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: `track:${parentId}@5000-11000`,
+      albumKey: 'album:disc',
+      relativePath: 'Artist/Disc/disc.wav@5000-11000',
+      fileSignature: 'sig-seg2',
+      integratedLufs: -10.0,
+      truePeakDbtp: -0.5,
+      sampleRateHz: 44100,
+      durationMs: 6000,
+      analyzedAt: '2026-12-09T00:00:00Z',
+    });
+
+    const seg1Info = coordinator.resolveTrackLevelingInfo({
+      mediaUrl: 'http://127.0.0.1:38502/local-stream/1',
+      iconUrl: '',
+      metadata: { id: parentId, title: 'Seg1', artists: ['Artist'], album: 'Disc', durationMs: 4000 },
+      relativePath: 'Artist/Disc/disc.wav@1000-5000',
+      cueSegmentId: 'cue:snap:1',
+      segmentStartMs: 1000,
+      segmentEndMs: 5000,
+    });
+    const seg2Info = coordinator.resolveTrackLevelingInfo({
+      mediaUrl: 'http://127.0.0.1:38502/local-stream/2',
+      iconUrl: '',
+      metadata: { id: parentId, title: 'Seg2', artists: ['Artist'], album: 'Disc', durationMs: 6000 },
+      relativePath: 'Artist/Disc/disc.wav@5000-11000',
+      cueSegmentId: 'cue:snap:2',
+      segmentStartMs: 5000,
+      segmentEndMs: 11000,
+    });
+    assert.ok(Math.abs(seg1Info.levelingDb - 5.0) < 0.05, `seg1 expected +5 dB got ${seg1Info.levelingDb}`);
+    assert.equal(seg1Info.sourceTruePeakDb, -8.0);
+    assert.ok(Math.abs(seg2Info.levelingDb - (-8.0)) < 0.05, `seg2 expected -8 dB got ${seg2Info.levelingDb}`);
+    assert.equal(seg2Info.sourceTruePeakDb, -0.5);
+
+    // #04: While recordingPureDirectLock is held, native playback MUST be rejected with CONFLICT
+    await coordinator.setRecordingPureDirectLock(true);
+    await assert.rejects(
+      () =>
+        coordinator.nativeAdapter.play({
+          mediaUrl: 'http://127.0.0.1:38502/local-stream/1',
+          iconUrl: '',
+          metadata: { id: parentId, title: 'Blocked', artists: ['A'], album: 'B' },
+        }),
+      /独占本机 DAC|CONFLICT/,
+    );
+    await coordinator.setRecordingPureDirectLock(false);
+
+    // #17: Shutdown must clear delayed telemetry timer and NEVER throw database is not open after 220ms
+    await coordinator.shutdown();
+    await new Promise((r) => setTimeout(r, 240));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1b: #08 UPnP volume validates zone/output and rejects without mutating cached volume when device refuses', async () => {
+  // Find a local RFC1918 IPv4 address so UpnpRendererClient's strict SSRF guard permits our mock SOAP server
+  let lanIp: string | undefined;
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const e of entries ?? []) {
+      if (e.family === 'IPv4' && !e.internal && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/u.test(e.address)) {
+        lanIp = e.address;
+        break;
+      }
+    }
+    if (lanIp) break;
+  }
+  const bindHost = lanIp ?? '127.0.0.1';
+  const dir = makeTmpDir('mb-upnp-vol-');
+  const soapCalls: string[] = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += String(c); });
+    req.on('end', () => {
+      soapCalls.push(`${req.url}::${req.headers.soapaction ?? ''}`);
+      if (String(req.headers.soapaction ?? '').includes('SetVolume')) {
+        res.writeHead(500, { 'Content-Type': 'text/xml' });
+        res.end('<s:Fault><faultstring>UPnPError 501</faultstring></s:Fault>');
+        return;
+      }
+      if (String(req.headers.soapaction ?? '').includes('GetVolume')) {
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        res.end('<CurrentVolume>80</CurrentVolume>');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/xml' });
+      res.end('<ok/>');
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, bindHost, () => resolve()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const port = addr.port;
+
+    const logger = createLogger('silent');
+    const store = new AudioDspStore(dir);
+    store.upsertManualUpnpDevice({
+      udn: 'uuid:mock-n200',
+      friendlyName: 'Mock N200',
+      manufacturer: 'Aurender',
+      modelName: 'N200',
+      host: bindHost,
+      port,
+      locationUrl: `http://${bindHost}:${port}/desc.xml`,
+      avTransportControlUrl: `http://${bindHost}:${port}/avt`,
+      renderingControlUrl: `http://${bindHost}:${port}/rc`,
+      supportsGapless: true,
+      supportsDsd: false,
+    });
+    const engine = new AudioEngineProcess(null, logger);
+    const upnp = new UpnpOutputAdapter(engine, store, logger);
+    const listed = upnp.listUpnpDevices();
+    assert.equal(listed.length, 1);
+    const zoneId = listed[0]!.zoneId;
+    await upnp.selectZone(zoneId);
+    // Wait briefly for initial GetVolume (80)
+    await new Promise((r) => setTimeout(r, 100));
+    const initialVol = upnp.getVolume().outputs[0]?.value;
+    if (lanIp) {
+      assert.equal(initialVol, 80, 'initial UPnP GetVolume should populate 80');
+    }
+
+    // 1. Stale zoneId MUST be rejected BEFORE hitting SOAP!
+    const callsBeforeStale = soapCalls.length;
+    await assert.rejects(
+      () => upnp.setVolume({ zoneId: 'mousa-upnp:uuid:old-device', outputId: 'uuid:old-device', how: 'absolute', value: 10 }),
+      /已切换|过期/,
+    );
+    assert.equal(soapCalls.length, callsBeforeStale, 'stale zone request must not reach current renderer');
+
+    // 2. Renderer rejects SetVolume(10) -> MUST throw AND preserve confirmed volume!
+    await assert.rejects(
+      () => upnp.setVolume({ zoneId, outputId: 'uuid:mock-n200', how: 'absolute', value: 10 }),
+      /拒绝调整音量/,
+    );
+    assert.equal(upnp.getVolume().outputs[0]?.value, initialVol, 'failed SetVolume must preserve last confirmed volume');
+
+    await upnp.shutdown();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

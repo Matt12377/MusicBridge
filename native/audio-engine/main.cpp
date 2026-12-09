@@ -114,6 +114,12 @@ DspConfig parseDspConfig(const json::Value& obj) {
     cfg.ditherMode = (s == "none") ? DitherMode::None : (s == "rpdf" ? DitherMode::Rpdf : DitherMode::Tpdf);
   }
   if (const auto* v = obj.get("volumeLevelingGainDb")) cfg.volumeLevelingGainDb = v->asDouble(0.0);
+  if (const auto* v = obj.get("sourceTruePeakDb")) {
+    if (v->isNumber()) {
+      cfg.sourceTruePeakDb = v->asDouble(0.0);
+      cfg.hasSourceTruePeak = true;
+    }
+  }
   if (const auto* v = obj.get("softwareVolumeDb")) cfg.softwareVolumeDb = v->asDouble(0.0);
   if (const auto* v = obj.get("convolutionEnabled")) cfg.convolutionEnabled = v->asBool(false);
   if (const auto* v = obj.get("convolutionIrPath")) cfg.convolutionIrPath = v->asString();
@@ -299,6 +305,9 @@ class AudioEngineDaemon {
                             std::to_string(outSampleRate) + " Hz")))
        << ",\"inputSampleRateHz\":" << info.sourceSampleRateHz
        << ",\"outputSampleRateHz\":" << outSampleRate
+       << ",\"sourceBitsPerSample\":" << info.sourceBitsPerSample
+       << ",\"outputBitsPerSample\":" << (job.outputMode == "lpcm-stream" ? 24U : (caFacts ? caFacts->bitsPerChannel : 32U))
+       << ",\"sourceIsLossless\":" << (info.isLossless ? "true" : "false")
        << ",\"durationMs\":" << durationMs
        << ",\"positionMs\":" << positionMs
        << ",\"bitPerfect\":" << (bitPerfect ? "true" : "false")
@@ -423,11 +432,15 @@ class AudioEngineDaemon {
 
     auto wantDopNow = [&]() -> bool {
       std::lock_guard<std::mutex> lock(dspMutex_);
-      return job.outputMode == "coreaudio" && info.isDsd && dspConfig_.pureDirect && job.dopEnabled &&
-             info.dopSampleRateHz > 0 && (job.maxSampleRateHz == 0 || info.dopSampleRateHz <= job.maxSampleRateHz);
+      // Never route DSD via DoP while active software attenuation is in effect (DoP cannot be attenuated!)
+      const bool swVolAttenuated = dspConfig_.softwareVolumeDb < -0.05;
+      return job.outputMode == "coreaudio" && info.isDsd && dspConfig_.pureDirect && !swVolAttenuated &&
+             job.dopEnabled && info.dopSampleRateHz > 0 &&
+             (job.maxSampleRateHz == 0 || info.dopSampleRateHz <= job.maxSampleRateHz);
     };
 
-    bool useDop = wantDopNow();
+    DopNegotiationState dopState;
+    bool useDop = shouldAttemptDop(dopState, wantDopNow());
     uint32_t desiredRate = useDop
                                ? info.dopSampleRateHz
                                : applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
@@ -474,6 +487,16 @@ class AudioEngineDaemon {
 
     if (job.outputMode == "coreaudio") {
       if (!openOrReuseCoreAudio(useDop, desiredRate)) return false;
+      recordDopNegotiationOutcome(dopState, useDop, activeDop);
+      if (useDop && !activeDop) {
+        // DAC declined DoP -> switch once to PCM target rate (no infinite reopen loop!)
+        useDop = false;
+        const uint32_t pcmDesired = applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
+        if (actualOutRate != pcmDesired) {
+          desiredRate = pcmDesired;
+          if (!openOrReuseCoreAudio(false, desiredRate)) return false;
+        }
+      }
     } else {
       // Close any previously open CoreAudio handle if switching to UPnP
       if (caOut.isOpen()) {
@@ -533,10 +556,13 @@ class AudioEngineDaemon {
       if (activeDop) return true;
       if (job.outputMode == "coreaudio") {
         const bool isFloat = (caFacts.wireFormat == HalWireFormat::Float32);
-        return dsp_.isBitPerfectOutput(isFloat) && !resampler.active() && caFacts.exclusiveActive &&
-               caFacts.integerModeActive && caFacts.actualSampleRateHz == info.sourceSampleRateHz && !info.isDsd;
+        return dsp_.isBitPerfectOutput(isFloat, info.sourceBitsPerSample, caFacts.bitsPerChannel, info.isLossless) &&
+               !resampler.active() && caFacts.exclusiveActive && caFacts.integerModeActive &&
+               caFacts.actualSampleRateHz == info.sourceSampleRateHz && !info.isDsd;
       }
-      return dsp_.isBitPerfectOutput(false) && !resampler.active() && !info.isDsd;
+      // UPnP lpcm-stream always quantizes to 24-bit packed LPCM: 32-bit or lossy sources are NOT bit-perfect!
+      return dsp_.isBitPerfectOutput(false, info.sourceBitsPerSample, 24U, info.isLossless) &&
+             !resampler.active() && !info.isDsd;
     };
 
     auto currentPosMs = [&]() -> uint64_t {
@@ -616,13 +642,23 @@ class AudioEngineDaemon {
       }
 
       // Live Pure Direct <-> DSP switch on DSD source: cleanly reconfigure DoP <-> 64-bit FIR PCM at current position!
+      // Remembers DoP fallback per device/config so a non-DoP DAC never loops re-opens!
       if (job.outputMode == "coreaudio" && info.isDsd) {
-        const bool shouldDop = wantDopNow();
+        const bool shouldDop = shouldAttemptDop(dopState, wantDopNow());
         if (shouldDop != activeDop) {
           const uint64_t resumePos = currentPosMs();
           useDop = shouldDop;
           desiredRate = useDop ? info.dopSampleRateHz : applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
           if (!openOrReuseCoreAudio(useDop, desiredRate)) return false;
+          recordDopNegotiationOutcome(dopState, useDop, activeDop);
+          if (useDop && !activeDop) {
+            useDop = false;
+            const uint32_t pcmDesired = applySampleRateCap(info.pcmSampleRateHz, job.maxSampleRateHz);
+            if (actualOutRate != pcmDesired) {
+              desiredRate = pcmDesired;
+              if (!openOrReuseCoreAudio(false, desiredRate)) return false;
+            }
+          }
           decoder->seekMs(resumePos);
           baseSeekMs = resumePos;
           playedAtSeek = caOut.framesPlayed();
@@ -829,7 +865,13 @@ int runAnalyzeLoudness(int argc, char** argv) {
             << ",\"truePeakDbtp\":" << json::formatDouble(res.truePeakDbtp)
             << ",\"sampleRateHz\":" << info.sourceSampleRateHz
             << ",\"channels\":" << info.channels
-            << ",\"durationMs\":" << durMs << "}\n";
+            << ",\"durationMs\":" << durMs
+            << ",\"blockHistogram\":[";
+  for (size_t i = 0; i < res.blockHistogram.size(); ++i) {
+    if (i > 0) std::cout << ',';
+    std::cout << '[' << res.blockHistogram[i].first << ',' << res.blockHistogram[i].second << ']';
+  }
+  std::cout << "]}\n";
   return 0;
 }
 

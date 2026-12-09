@@ -372,6 +372,62 @@ void testEbuR128AndFs4TruePeak() {
     }
     std::cout << "[PASS] EBU R128 (44.1/48/96k stereo, mono -23.01 LUFS) & Fs/4 True Peak=" << res.truePeakDbtp << " dBTP\n";
   }
+
+  // Audit #15: Verify pooled blockHistogram matches continuous 2-track album EBU R128 within 0.08 LU
+  // (loud track -6 dBFS followed by quiet track -22 dBFS -> naive ungated average errs by ~2.85 LU)
+  {
+    const uint32_t sr = 48000;
+    const size_t n = sr * 10;
+    std::vector<double> loudL(n), loudR(n), quietL(n), quietR(n);
+    for (size_t i = 0; i < n; ++i) {
+      const double phase = 2.0 * kPi * 997.0 * static_cast<double>(i) / static_cast<double>(sr);
+      loudL[i] = loudR[i] = 0.5 * std::sin(phase);
+      quietL[i] = quietR[i] = 0.07943 * std::sin(phase); // -16 dB relative to loud track
+    }
+    EbuR128Analyzer cont(sr, false);
+    cont.process(loudL.data(), loudR.data(), n);
+    cont.process(quietL.data(), quietR.data(), n);
+    const auto contRes = cont.finalize();
+
+    EbuR128Analyzer a1(sr, false), a2(sr, false);
+    a1.process(loudL.data(), loudR.data(), n);
+    a2.process(quietL.data(), quietR.data(), n);
+    const auto r1 = a1.finalize();
+    const auto r2 = a2.finalize();
+    if (r1.blockHistogram.empty() || r2.blockHistogram.empty()) {
+      std::cerr << "FAIL #15 blockHistogram was empty\n";
+      std::exit(1);
+    }
+    double sum1 = 0.0, cnt1 = 0.0;
+    for (const auto& h : {r1.blockHistogram, r2.blockHistogram}) {
+      for (const auto& [tenths, c] : h) {
+        const double p = std::pow(10.0, (static_cast<double>(tenths) / 10.0 + 0.691) / 10.0);
+        sum1 += p * static_cast<double>(c);
+        cnt1 += static_cast<double>(c);
+      }
+    }
+    const double relThresh = (sum1 / cnt1) * 0.1;
+    double sum2 = 0.0, cnt2 = 0.0;
+    for (const auto& h : {r1.blockHistogram, r2.blockHistogram}) {
+      for (const auto& [tenths, c] : h) {
+        const double p = std::pow(10.0, (static_cast<double>(tenths) / 10.0 + 0.691) / 10.0);
+        if (p > relThresh) {
+          sum2 += p * static_cast<double>(c);
+          cnt2 += static_cast<double>(c);
+        }
+      }
+    }
+    const double pooledLufs = -0.691 + 10.0 * std::log10(sum2 / cnt2);
+    const double naiveUngated = 10.0 * std::log10(0.5 * (std::pow(10.0, r1.integratedLufs / 10.0) + std::pow(10.0, r2.integratedLufs / 10.0)));
+    if (std::abs(pooledLufs - contRes.integratedLufs) > 0.08) {
+      std::cerr << "FAIL #15 pooled blockHistogram album LUFS=" << pooledLufs
+                << " vs continuous=" << contRes.integratedLufs << "\n";
+      std::exit(1);
+    }
+    std::cout << "[PASS] #15 Pooled EBU R128 blockHistogram album LUFS=" << pooledLufs
+              << " vs continuous=" << contRes.integratedLufs << " (delta="
+              << std::abs(pooledLufs - contRes.integratedLufs) << " LU; old naive ungated=" << naiveUngated << " LUFS)\n";
+  }
 }
 
 void testDsd2StageFirFrequencyResponse() {
@@ -512,6 +568,187 @@ void testJsonSurrogatesAndStrictGrammar() {
   std::cout << "[PASS] JSON UTF-16 surrogate pairs & strict RFC8259 grammar\n";
 }
 
+void testPureDirectPreservesSoftwareAttenuation() {
+  // Audit #01: 48 kHz 1 kHz sine, peak 0.5, softwareVolumeDb = -40 dB -> toggling pureDirect=true
+  // MUST keep steady-state peak at 0.005 (0 dB jump, NOT +40 dB!) and report bitPerfect=false.
+  constexpr uint32_t kSr = 48000;
+  constexpr size_t kChunk = 1024;
+  DspPipeline64 dsp;
+  DspConfig cfg;
+  cfg.pureDirect = false;
+  cfg.softwareVolumeDb = -40.0;
+  dsp.prepare(kSr);
+  dsp.updateConfig(cfg);
+  dsp.resetState();
+
+  std::vector<double> l(kChunk), r(kChunk);
+  auto fillSine = [&](size_t offset) {
+    for (size_t i = 0; i < kChunk; ++i) {
+      const double s = 0.5 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(offset + i) / kSr);
+      l[i] = s;
+      r[i] = s;
+    }
+  };
+  fillSine(0);
+  dsp.processInPlace(l.data(), r.data(), kChunk);
+  double peakBefore = 0.0;
+  for (size_t i = kChunk / 2; i < kChunk; ++i) peakBefore = std::max(peakBefore, std::abs(l[i]));
+
+  // Toggle Pure Direct while -40 dB software attenuation is active!
+  cfg.pureDirect = true;
+  dsp.updateConfig(cfg);
+  double peakMaxAfter = 0.0;
+  for (size_t b = 1; b <= 8; ++b) {
+    fillSine(b * kChunk);
+    dsp.processInPlace(l.data(), r.data(), kChunk);
+    for (size_t i = 0; i < kChunk; ++i) peakMaxAfter = std::max(peakMaxAfter, std::abs(l[i]));
+  }
+  if (peakMaxAfter > 0.0055 || peakBefore < 0.0045 || dsp.isBitPerfectOutput(false, 24, 24, true)) {
+    std::cerr << "FAIL #01 Pure Direct jumped level: before=" << peakBefore << " after=" << peakMaxAfter
+              << " bitPerfect=" << dsp.isBitPerfectOutput(false, 24, 24, true) << "\n";
+    std::exit(1);
+  }
+
+  // Only once softwareVolumeDb returns to 0 dB (hardware preamp control) does Pure Direct become bit-perfect 0.500!
+  cfg.softwareVolumeDb = 0.0;
+  dsp.updateConfig(cfg);
+  for (size_t b = 9; b <= 16; ++b) {
+    fillSine(b * kChunk);
+    dsp.processInPlace(l.data(), r.data(), kChunk);
+  }
+  double peakAt0 = 0.0;
+  for (size_t i = 0; i < kChunk; ++i) peakAt0 = std::max(peakAt0, std::abs(l[i]));
+  if (std::abs(peakAt0 - 0.5) > 0.01 || !dsp.isBitPerfectOutput(false, 24, 24, true)) {
+    std::cerr << "FAIL #01 Pure Direct at 0 dB expected 0.500 & bitPerfect=true, got peak=" << peakAt0 << "\n";
+    std::exit(1);
+  }
+  std::cout << "[PASS] #01 Pure Direct safety attenuation preserved (-40 dB peak=" << peakMaxAfter
+            << ", 0 dB bitPerfect peak=" << peakAt0 << ")\n";
+}
+
+void testQuietTrackLevelingAnd3x12DbPeqHeadroom() {
+  // Audit #02: Quiet track requesting +8 dB leveling with auto headroom, no PEQ/conv -> net +8.0 dB!
+  constexpr uint32_t kSr = 48000;
+  constexpr size_t kN = 24000;
+  {
+    DspPipeline64 dsp;
+    DspConfig cfg;
+    cfg.headroomMode = HeadroomMode::Auto;
+    cfg.volumeLevelingGainDb = 8.0;
+    dsp.prepare(kSr);
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    std::vector<double> l(kN), r(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      const double s = 0.1 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / kSr);
+      l[i] = s;
+      r[i] = s;
+    }
+    const double inDb = measureRmsDb(l, kN / 2);
+    dsp.processInPlace(l.data(), r.data(), kN);
+    const double netGainDb = measureRmsDb(l, kN / 2) - inDb;
+    if (std::abs(netGainDb - 8.0) > 0.1) {
+      std::cerr << "FAIL #02 quiet track +8 dB leveling net gain got " << netGainDb << " dB\n";
+      std::exit(1);
+    }
+
+    // Joint sourceTruePeakDb budget: -10 dBTP track + 8 dB leveling + 6 dB PEQ -> projected +4 dB -> headroom -5.0 dB
+    DspConfig joint;
+    joint.headroomMode = HeadroomMode::Auto;
+    joint.hasSourceTruePeak = true;
+    joint.sourceTruePeakDb = -10.0;
+    joint.volumeLevelingGainDb = 8.0;
+    joint.peqEnabled = true;
+    joint.peqBands.push_back({true, PeqFilterType::Peaking, 1000.0, 6.0, 1.4});
+    const double hrJoint = DspPipeline64::computeAutoHeadroomDb(joint, kSr, 0.0);
+    if (std::abs(hrJoint - (-5.0)) > 0.15) {
+      std::cerr << "FAIL #02 joint True Peak headroom expected -5.0 dB got " << hrJoint << "\n";
+      std::exit(1);
+    }
+  }
+
+  // Audit #03: Three 1 kHz +12 dB PEQ bands on 0.5 peak input -> auto headroom MUST NOT clip (0 clipped samples)!
+  {
+    DspPipeline64 dsp;
+    DspConfig cfg;
+    cfg.peqEnabled = true;
+    cfg.headroomMode = HeadroomMode::Auto;
+    cfg.peqBands.push_back({true, PeqFilterType::Peaking, 1000.0, 12.0, 1.0});
+    cfg.peqBands.push_back({true, PeqFilterType::Peaking, 1000.0, 12.0, 1.0});
+    cfg.peqBands.push_back({true, PeqFilterType::Peaking, 1000.0, 12.0, 1.0});
+    dsp.prepare(kSr);
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    constexpr size_t kChunk = 1024;
+    std::vector<double> l(kChunk), r(kChunk);
+    double maxPeak = 0.0;
+    for (size_t b = 0; b < 24; ++b) {
+      for (size_t i = 0; i < kChunk; ++i) {
+        const double s = 0.5 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(b * kChunk + i) / kSr);
+        l[i] = s;
+        r[i] = s;
+      }
+      dsp.processInPlace(l.data(), r.data(), kChunk);
+      for (size_t i = 0; i < kChunk; ++i) {
+        maxPeak = std::max(maxPeak, std::max(std::abs(l[i]), std::abs(r[i])));
+      }
+    }
+    const auto tel = dsp.getTelemetry();
+    if (tel.clippedSamples != 0 || maxPeak > 0.90) {
+      std::cerr << "FAIL #03 3x+12dB PEQ clipped! clips=" << tel.clippedSamples << " maxPeak=" << maxPeak
+                << " headroom=" << tel.appliedHeadroomDb << "\n";
+      std::exit(1);
+    }
+    std::cout << "[PASS] #02/#03 Quiet-track +8.0 dB leveling & 3x+12dB PEQ zero-clip (headroom="
+              << tel.appliedHeadroomDb << " dB, maxPeak=" << maxPeak << ", clips=0)\n";
+  }
+}
+
+void testDopFallbackAndBitPerfectChecks() {
+  // Audit #05: DAC declines DoP -> attempts once, remembers PCM fallback across 100 chunks, retries only on toggle!
+  DopNegotiationState st;
+  int reopenCount = 0;
+  bool activeDop = false;
+  for (int i = 0; i < 100; ++i) {
+    const bool want = shouldAttemptDop(st, true);
+    if (want != activeDop) {
+      ++reopenCount;
+      // Simulate DAC refusing DoP -> actualDopActive = false
+      activeDop = false;
+      recordDopNegotiationOutcome(st, want, activeDop);
+    }
+  }
+  if (reopenCount != 1) {
+    std::cerr << "FAIL #05 DoP fallback reopened " << reopenCount << " times (expected 1)\n";
+    std::exit(1);
+  }
+  // User toggles off then back on -> allowed 1 fresh attempt
+  (void)shouldAttemptDop(st, false);
+  if (!shouldAttemptDop(st, true)) {
+    std::cerr << "FAIL #05 DoP did not retry after explicit user toggle\n";
+    std::exit(1);
+  }
+
+  // Audit #12: bitPerfect MUST reject 32->24, 24->16, and lossy sources!
+  DspPipeline64 dsp;
+  DspConfig pd;
+  pd.pureDirect = true;
+  pd.softwareVolumeDb = 0.0;
+  dsp.prepare(48000);
+  dsp.updateConfig(pd);
+  if (dsp.isBitPerfectOutput(false, 32, 24, true) ||
+      dsp.isBitPerfectOutput(false, 24, 16, true) ||
+      dsp.isBitPerfectOutput(false, 16, 24, false) ||
+      !dsp.isBitPerfectOutput(false, 24, 24, true) ||
+      !dsp.isBitPerfectOutput(false, 16, 24, true)) {
+    std::cerr << "FAIL #12 bitPerfect bit-depth / lossless verification failed\n";
+    std::exit(1);
+  }
+  std::cout << "[PASS] #05/#12 DoP single-attempt PCM fallback & strict bit-depth/lossless bitPerfect check\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -526,6 +763,9 @@ int main(int argc, char** argv) {
   testDsd2StageFirFrequencyResponse();
   testDsfDffAndCueSegment(tmpDir);
   testJsonSurrogatesAndStrictGrammar();
+  testPureDirectPreservesSoftwareAttenuation();
+  testQuietTrackLevelingAnd3x12DbPeqHeadroom();
+  testDopFallbackAndBitPerfectChecks();
   std::cout << "ALL_NATIVE_AUDIO_ENGINE_TESTS=PASS\n";
   return 0;
 }

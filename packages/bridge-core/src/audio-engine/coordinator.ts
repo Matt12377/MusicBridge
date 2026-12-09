@@ -21,7 +21,7 @@ import {
   computeEffectiveLevelingDb,
   type LoudnessScanCandidate,
 } from './loudness-store.js';
-import { NativeCoreAudioAdapter, type LevelingGainResolver } from './native-output-adapter.js';
+import { NativeCoreAudioAdapter, type LevelingGainResolver, type ResolvedLevelingInfo } from './native-output-adapter.js';
 import { UpnpOutputAdapter } from '../upnp/upnp-output-adapter.js';
 
 export interface AudioEngineCoordinatorOptions {
@@ -47,6 +47,7 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
   private lastTrackAlbumKey: string | null = null;
   private activeTrackPreferAlbum = false;
   private recordingPureDirectLocked = false;
+  private closed = false;
   private telemetry: AudioEngineTelemetry = createEmptyAudioEngineTelemetry();
   private emitThrottleTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -128,9 +129,18 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
    */
   async setRecordingPureDirectLock(locked: boolean): Promise<void> {
     if (this.recordingPureDirectLocked === locked) return;
-    this.recordingPureDirectLocked = locked;
     if (locked) {
-      await this.nativeAdapter.releaseHardwareForRecording();
+      this.recordingPureDirectLocked = true;
+      try {
+        await this.nativeAdapter.releaseHardwareForRecording();
+      } catch (err) {
+        this.recordingPureDirectLocked = false;
+        this.nativeAdapter.setRecordingLockHeld(false);
+        throw err;
+      }
+    } else {
+      this.recordingPureDirectLocked = false;
+      this.nativeAdapter.setRecordingLockHeld(false);
     }
     this.pushConfigToActiveBackend(this.getEffectiveConfig());
     this.emitSnapshotNow();
@@ -149,14 +159,19 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     else if (kind === 'upnp') this.upnpAdapter.pushLiveDspUpdate(config);
   }
 
-  resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number {
+  resolveTrackLevelingInfo(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): ResolvedLevelingInfo {
     const config = this.getEffectiveConfig();
     const { metadata, mediaUrl } = request;
     const isNetease = mediaUrl.includes('/stream/') && !mediaUrl.includes('/local-stream/');
-    const trackKey = metadata.id ? `track:${metadata.id}` : `title:${metadata.title}:${metadata.album}`;
+    const isCueSegment =
+      (request.segmentStartMs !== undefined && request.segmentStartMs > 0) ||
+      (request.segmentEndMs !== undefined && request.segmentEndMs > 0) ||
+      Boolean(request.cueSegmentId);
+    const segSuffix = isCueSegment ? `@${request.segmentStartMs ?? 0}-${request.segmentEndMs ?? 0}` : '';
+    const baseTrackKey = metadata.id ? `track:${metadata.id}` : `title:${metadata.title}:${metadata.album}`;
     const primaryArtist = metadata.artists[0] ?? '';
-    const scopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album, primaryArtist) : trackKey;
-    const unscopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album) : trackKey;
+    const scopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album, primaryArtist) : baseTrackKey;
+    const unscopedAlbumKey = metadata.album ? buildLoudnessAlbumKey(metadata.album) : baseTrackKey;
 
     if (!options?.isLiveUpdate) {
       // Queue-context aware Auto mode: uses explicit queue neighbor hint when available,
@@ -169,20 +184,40 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
       this.lastTrackAlbumKey = scopedAlbumKey;
     }
 
-    const trackRecord =
-      this.loudnessStore.getTrack(trackKey) ??
-      (request.relativePath ? this.loudnessStore.getTrackByRelativePath(request.relativePath) : null);
+    // R01 fix: for whole-disc CUE segments, look up segment-specific loudness keys FIRST
+    // and NEVER let a parent whole-disc loudness measurement mask individual CUE segment loudness!
+    const trackRecord = isCueSegment
+      ? (request.cueSegmentId ? this.loudnessStore.getTrack(`cue:${request.cueSegmentId}`) : null) ??
+        (request.cueSegmentId ? this.loudnessStore.getTrack(request.cueSegmentId) : null) ??
+        (metadata.id ? this.loudnessStore.getTrack(`track:${metadata.id}${segSuffix}`) : null) ??
+        (request.relativePath ? this.loudnessStore.getTrackByRelativePath(request.relativePath) : null)
+      : this.loudnessStore.getTrack(baseTrackKey) ??
+        (request.relativePath ? this.loudnessStore.getTrackByRelativePath(request.relativePath) : null);
+
     const albumSummary =
       this.loudnessStore.getAlbumSummary(scopedAlbumKey, unscopedAlbumKey) ??
       (trackRecord ? this.loudnessStore.getAlbumSummary(trackRecord.albumKey) : null);
 
-    return computeEffectiveLevelingDb({
+    const levelingDb = computeEffectiveLevelingDb({
       config,
       track: trackRecord,
       album: albumSummary,
       isNetease,
       preferAlbumMode: this.activeTrackPreferAlbum,
     });
+    const sourceTruePeakDb = trackRecord
+      ? trackRecord.truePeakDbtp
+      : albumSummary
+        ? albumSummary.truePeakDbtp
+        : undefined;
+    return {
+      levelingDb,
+      ...(typeof sourceTruePeakDb === 'number' && Number.isFinite(sourceTruePeakDb) ? { sourceTruePeakDb } : {}),
+    };
+  }
+
+  resolveTrackLevelingDb(request: RoonPlayRequest, options?: { isLiveUpdate?: boolean }): number {
+    return this.resolveTrackLevelingInfo(request, options).levelingDb;
   }
 
   getSnapshot(): AudioEngineSnapshot {
@@ -295,26 +330,34 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
       this.emitThrottleTimer = undefined;
     }
     const snap = this.getSnapshot();
-    this.options.onSnapshotChanged?.(snap);
+    if (!this.closed) {
+      this.options.onSnapshotChanged?.(snap);
+    }
     return snap;
   }
 
   private emitSnapshotSoon(): void {
-    if (this.emitThrottleTimer) return;
+    if (this.closed || this.emitThrottleTimer) return;
     this.emitThrottleTimer = setTimeout(() => {
       this.emitThrottleTimer = undefined;
+      if (this.closed) return;
       this.options.onSnapshotChanged?.(this.getSnapshot());
     }, 180);
     this.emitThrottleTimer.unref();
   }
 
   async shutdown(): Promise<void> {
+    this.closed = true;
     if (this.emitThrottleTimer) {
       clearTimeout(this.emitThrottleTimer);
       this.emitThrottleTimer = undefined;
     }
     this.loudnessScanner.stop();
     await this.outputPort.shutdown();
+    if (this.emitThrottleTimer) {
+      clearTimeout(this.emitThrottleTimer);
+      this.emitThrottleTimer = undefined;
+    }
     await this.engine.shutdown();
     this.loudnessStore.close();
   }

@@ -77,6 +77,9 @@ struct DspConfig {
 
   // Effective per-track EBU R128 leveling gain (dB), pre-computed with True Peak clipping guard.
   double volumeLevelingGainDb = 0.0;
+  // Optional measured track True Peak (dBTP) for joint leveling + EQ/convolution auto-headroom budgeting.
+  double sourceTruePeakDb = 0.0;
+  bool hasSourceTruePeak = false;
   double softwareVolumeDb = 0.0;
 
   bool convolutionEnabled = false;
@@ -247,7 +250,8 @@ class DspPipeline64 {
 
   // Returns true if any DSP stage or dither modifies the audio stream.
   bool isProcessingActive() const noexcept;
-  bool isBitPerfectOutput(bool isFloatWire) const noexcept;
+  bool isBitPerfectOutput(bool isFloatWire, uint32_t sourceBitsPerSample = 0,
+                          uint32_t outputBitsPerSample = 0, bool sourceIsLossless = true) const noexcept;
   size_t latencyFrames() const noexcept;
 
   // Process stereo 64-bit double buffers in place. Thread-safe with updateConfig().
@@ -267,6 +271,7 @@ class DspPipeline64 {
  private:
   struct ActiveParams {
     bool pureDirect = false;
+    bool pureDirectBypass = false; // true ONLY when pureDirect && softwareVolumeDb == 0 dB
     bool peqActive = false;
     bool loudnessActive = false;
     bool convolutionActive = false;
@@ -325,5 +330,28 @@ class DspPipeline64 {
   std::atomic<double> peakDbRight_{-120.0};
   std::atomic<uint64_t> clippedSamples_{0};
 };
+
+// Stateful DoP negotiation guard: remembers when a DAC declines DoP so playback
+// streams monotonically in 64-bit FIR PCM instead of looping re-opens every chunk.
+struct DopNegotiationState {
+  bool lastWantDop = false;
+  bool fallbackToPcm = false;
+};
+
+inline bool shouldAttemptDop(DopNegotiationState& state, bool rawWantDop) noexcept {
+  if (rawWantDop != state.lastWantDop) {
+    state.lastWantDop = rawWantDop;
+    state.fallbackToPcm = false;
+  }
+  return rawWantDop && !state.fallbackToPcm;
+}
+
+inline void recordDopNegotiationOutcome(DopNegotiationState& state, bool attemptedDop, bool actualDopActive) noexcept {
+  if (attemptedDop && !actualDopActive) {
+    state.fallbackToPcm = true;
+  } else if (actualDopActive) {
+    state.fallbackToPcm = false;
+  }
+}
 
 } // namespace mousa::audio

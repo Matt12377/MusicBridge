@@ -768,8 +768,12 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
     for (const auto& b : config.peqBands) {
       if (!b.enabled) continue;
       filters.push_back(computeBiquadCoeffs(b.type, sampleRateHz, b.frequencyHz, b.gainDb, b.q));
-      // Explicitly probe exact PEQ center frequencies so Q=20 sharp peaks are NEVER missed!
-      probeFreqs.push_back(std::clamp(b.frequencyHz, 12.0, static_cast<double>(sampleRateHz) * 0.49));
+      // Explicitly probe exact PEQ center frequencies and immediate shoulders so Q=20 sharp peaks are NEVER missed!
+      const double nyqGuard = static_cast<double>(sampleRateHz) * 0.49;
+      const double fc = std::clamp(b.frequencyHz, 12.0, nyqGuard);
+      probeFreqs.push_back(fc);
+      probeFreqs.push_back(std::clamp(fc * 0.96, 12.0, nyqGuard));
+      probeFreqs.push_back(std::clamp(fc * 1.04, 12.0, nyqGuard));
     }
   }
   double bf = 0.0, bg = 0.0, tf = 0.0, tg = 0.0;
@@ -789,7 +793,7 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
   if (!filters.empty()) {
     const double fMin = 15.0;
     const double fMax = std::min(22000.0, static_cast<double>(sampleRateHz) * 0.48);
-    constexpr int kSteps = 192;
+    constexpr int kSteps = 256;
     const double logMin = std::log(fMin);
     const double logMax = std::log(fMax);
     for (int i = 0; i <= kSteps; ++i) {
@@ -810,9 +814,24 @@ double DspPipeline64::computeAutoHeadroomDb(const DspConfig& config, uint32_t sa
                                : 0.0;
   // Factor in software volume attenuation already providing headroom (prevents double attenuation in VolumeDynamic mode!)
   const double swVolAtten = std::max(0.0, -std::clamp(config.softwareVolumeDb, -80.0, 0.0));
-  const double totalPositive = maxBoostDb + convBoost + std::max(0.0, config.volumeLevelingGainDb) - swVolAtten;
+  constexpr double kSafetyMarginDb = 1.0; // Unified with UI 1 dB True Peak headroom contract
+
+  if (config.hasSourceTruePeak) {
+    // Joint True Peak budget: sourceTruePeak + approved leveling + downstream filter/conv boost - software attenuation
+    const double projectedPeakDb =
+        config.sourceTruePeakDb + config.volumeLevelingGainDb + maxBoostDb + convBoost - swVolAtten;
+    const double excessDb = projectedPeakDb - (-kSafetyMarginDb);
+    if (excessDb <= 0.05) return 0.0;
+    return -std::min(96.0, excessDb);
+  }
+
+  // Without explicit sourceTruePeakDb, positive volumeLevelingGainDb has ALREADY been True-Peak-clamped
+  // by LoudnessStore to stay within -1 dBTP, so do NOT cancel it out — only protect against downstream
+  // PEQ/Loudness/Convolution boosts (and credit negative leveling attenuation as free headroom).
+  const double levelingAtten = std::max(0.0, -config.volumeLevelingGainDb);
+  const double totalPositive = maxBoostDb + convBoost - swVolAtten - levelingAtten;
   if (totalPositive <= 0.05) return 0.0;
-  return -std::min(24.0, totalPositive + 0.5);
+  return -std::min(96.0, totalPositive + kSafetyMarginDb);
 }
 
 DspPipeline64::PreparedIr DspPipeline64::buildIrOffLock(const std::string& irPath, uint32_t sampleRateHz) {
@@ -845,9 +864,14 @@ DspPipeline64::ActiveParams DspPipeline64::buildParams(const DspConfig& cfg, uin
   next.pureDirect = cfg.pureDirect;
   next.ditherMode = cfg.ditherMode;
 
+  const double clampedVolDb = std::clamp(cfg.softwareVolumeDb, -80.0, 0.0);
   if (cfg.pureDirect) {
     next.preGainDb = 0.0;
-    next.postVolumeDb = 0.0;
+    // Output-level safety invariant: Pure Direct MUST NEVER silently cancel active software
+    // volume attenuation or mute (would jump +40 dB into speakers). Only at 0 dB software volume
+    // (hardware preamp control) does Pure Direct perform a full zero-touch bit-perfect bypass.
+    next.postVolumeDb = (clampedVolDb < -0.05) ? clampedVolDb : 0.0;
+    next.pureDirectBypass = (std::abs(next.postVolumeDb) < 1e-6);
     next.appliedHeadroomDb = 0.0;
     next.appliedLevelingDb = 0.0;
     return next;
@@ -925,7 +949,7 @@ void DspPipeline64::prepare(uint32_t sampleRateHz) {
   const bool hasConv = convolver_ && convolver_->active();
   current_ = buildParams(config_, sampleRateHz_, hasConv, loadedIrMaxGainDb_);
   atomicEffectiveDither_.store(
-      static_cast<uint8_t>(current_.pureDirect ? DitherMode::None : current_.ditherMode),
+      static_cast<uint8_t>(current_.pureDirectBypass ? DitherMode::None : current_.ditherMode),
       std::memory_order_release);
   peqStatesL_.assign(current_.peqFilters.size(), {});
   peqStatesR_.assign(current_.peqFilters.size(), {});
@@ -983,6 +1007,7 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
   const size_t xfadeLen = std::max<size_t>(128, sampleRateHz_ / 50); // 20 ms per ADR-054
 
   const bool pathChanged = (next.pureDirect != current_.pureDirect) ||
+                           (next.pureDirectBypass != current_.pureDirectBypass) ||
                            (next.convolutionActive != current_.convolutionActive) || irSwapped;
   const bool peqChanged = (next.peqFilters != current_.peqFilters);
   const bool loudChanged = (next.loudnessFilters != current_.loudnessFilters);
@@ -1033,7 +1058,7 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
   config_ = config;
   current_ = std::move(next);
   atomicEffectiveDither_.store(
-      static_cast<uint8_t>(current_.pureDirect ? DitherMode::None : current_.ditherMode),
+      static_cast<uint8_t>(current_.pureDirectBypass ? DitherMode::None : current_.ditherMode),
       std::memory_order_release);
 }
 
@@ -1062,16 +1087,21 @@ void DspPipeline64::resetClipCounter() {
 
 bool DspPipeline64::isProcessingActive() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (current_.pureDirect) return false;
+  if (current_.pureDirectBypass) return false;
+  if (current_.pureDirect) return std::abs(current_.postVolumeDb) > 1e-6;
   return current_.peqActive || current_.loudnessActive || current_.convolutionActive ||
          std::abs(current_.preGainDb) > 1e-6 || std::abs(current_.postVolumeDb) > 1e-6 ||
          current_.ditherMode != DitherMode::None;
 }
 
-bool DspPipeline64::isBitPerfectOutput(bool isFloatWire) const noexcept {
-  if (isFloatWire) return false;
+bool DspPipeline64::isBitPerfectOutput(bool isFloatWire, uint32_t sourceBitsPerSample,
+                                       uint32_t outputBitsPerSample, bool sourceIsLossless) const noexcept {
+  if (isFloatWire || !sourceIsLossless) return false;
+  if (sourceBitsPerSample > 0 && outputBitsPerSample > 0 && outputBitsPerSample < sourceBitsPerSample) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (current_.pureDirect) return true;
+  if (current_.pureDirect) return current_.pureDirectBypass;
   if (current_.ditherMode != DitherMode::None) return false;
   return !current_.peqActive && !current_.loudnessActive && !current_.convolutionActive &&
          std::abs(current_.preGainDb) < 1e-6 && std::abs(current_.postVolumeDb) < 1e-6;
@@ -1145,7 +1175,17 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
   auto runWholePath = [&](const ActiveParams& p, std::vector<BiquadState>& pL, std::vector<BiquadState>& pR,
                           std::vector<BiquadState>& lL, std::vector<BiquadState>& lR,
                           PartitionedConvolver64* conv, double* bufL, double* bufR, bool updateRamps) {
-    if (p.pureDirect) return;
+    if (p.pureDirectBypass) return;
+    if (p.pureDirect) {
+      // Pure Direct with active software safety attenuation: bypass all EQ/Conv/Loudness, honor volume attenuation only.
+      if (updateRamps) {
+        runGainRampDb(currentPostVolDb_, p.postVolumeDb, true, bufL, bufR, frames);
+      } else {
+        const double g = (p.postVolumeDb <= -79.9) ? 0.0 : dbToLinear(p.postVolumeDb);
+        for (size_t i = 0; i < frames; ++i) { bufL[i] *= g; bufR[i] *= g; }
+      }
+      return;
+    }
     // Stage 1: EBU R128 Leveling + Auto/Manual Headroom + Convolution PreGain
     if (updateRamps) {
       runGainRampDb(currentPreGainDb_, p.preGainDb, false, bufL, bufR, frames);
@@ -1203,7 +1243,10 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
     if (pathXfadeRem_ == 0) {
       prevConvolver_.reset();
     }
-  } else if (!current_.pureDirect) {
+  } else if (current_.pureDirect && !current_.pureDirectBypass) {
+    // Pure Direct with active software safety attenuation: apply ONLY post-volume ramp, zero coloring.
+    runGainRampDb(currentPostVolDb_, current_.postVolumeDb, true, left, right, frames);
+  } else if (!current_.pureDirectBypass) {
     // Stage 1: Smooth pre-gain ramp
     runGainRampDb(currentPreGainDb_, current_.preGainDb, false, left, right, frames);
 

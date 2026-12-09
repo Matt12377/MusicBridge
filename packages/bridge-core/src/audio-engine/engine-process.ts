@@ -24,6 +24,7 @@ export interface NativePlayCommand {
   endPositionMs?: number;
   dsp: AudioDspConfig;
   effectiveLevelingDb: number;
+  sourceTruePeakDb?: number | undefined;
   resolvedIrPath: string | null;
 }
 
@@ -33,6 +34,8 @@ export interface NativeLoudnessMeasurement {
   sampleRateHz: number;
   channels: number;
   durationMs: number;
+  /** Compact 0.1 LU sparse histogram of 400 ms BS.1770-4 blocks above -70 LUFS: [lufsTenths, blockCount]. */
+  blockHistogram?: Array<[number, number]>;
 }
 
 export interface NativeIrInspection {
@@ -49,6 +52,9 @@ export interface NativeEngineRawTelemetry {
   outputFormat: string;
   inputSampleRateHz: number;
   outputSampleRateHz: number;
+  sourceBitsPerSample?: number;
+  outputBitsPerSample?: number;
+  sourceIsLossless?: boolean;
   durationMs: number;
   positionMs: number;
   bitPerfect: boolean;
@@ -78,6 +84,7 @@ export function serializeDspForNative(
   config: AudioDspConfig,
   effectiveLevelingDb: number,
   resolvedIrPath: string | null,
+  sourceTruePeakDb?: number,
 ): Record<string, unknown> {
   return {
     pureDirect: config.output.pureDirect,
@@ -100,6 +107,7 @@ export function serializeDspForNative(
     manualHeadroomDb: config.headroom.manualDb,
     ditherMode: config.headroom.dither,
     volumeLevelingGainDb: config.volumeLeveling.enabled && !config.output.pureDirect ? effectiveLevelingDb : 0,
+    ...(typeof sourceTruePeakDb === 'number' && Number.isFinite(sourceTruePeakDb) ? { sourceTruePeakDb } : {}),
     softwareVolumeDb: config.output.softwareVolumeDb,
     convolutionEnabled: config.convolution.enabled && resolvedIrPath !== null,
     convolutionIrPath: resolvedIrPath ?? '',
@@ -118,13 +126,14 @@ export function buildSignalPathStages(
   raw: NativeEngineRawTelemetry,
   config: AudioDspConfig,
 ): AudioSignalPathStage[] {
+  const sourceQuality: AudioSignalPathStage['quality'] = raw.sourceIsLossless === false ? 'warning' : 'lossless';
   const stages: AudioSignalPathStage[] = [
     {
       id: 'source',
       label: '音源输入',
       detail: raw.inputFormat,
       kind: 'source',
-      quality: 'lossless',
+      quality: sourceQuality,
     },
   ];
 
@@ -467,7 +476,7 @@ export class AudioEngineProcess {
       lpcmStreamId: command.lpcmStreamId ?? command.sessionId,
       startPositionMs: command.startPositionMs ?? 0,
       endPositionMs: command.endPositionMs ?? 0,
-      dsp: serializeDspForNative(command.dsp, command.effectiveLevelingDb, command.resolvedIrPath),
+      dsp: serializeDspForNative(command.dsp, command.effectiveLevelingDb, command.resolvedIrPath, command.sourceTruePeakDb),
     };
   }
 
@@ -482,11 +491,16 @@ export class AudioEngineProcess {
     return this.sendCommand(this.buildPlayPayload('queue_next', command));
   }
 
-  updateDsp(config: AudioDspConfig, effectiveLevelingDb: number, resolvedIrPath: string | null): void {
+  updateDsp(
+    config: AudioDspConfig,
+    effectiveLevelingDb: number,
+    resolvedIrPath: string | null,
+    sourceTruePeakDb?: number,
+  ): void {
     if (!this.child || !this.ready) return;
     this.sendCommand({
       op: 'update_dsp',
-      dsp: serializeDspForNative(config, effectiveLevelingDb, resolvedIrPath),
+      dsp: serializeDspForNative(config, effectiveLevelingDb, resolvedIrPath, sourceTruePeakDb),
     });
   }
 
@@ -504,6 +518,33 @@ export class AudioEngineProcess {
 
   stop(): void {
     this.sendCommand({ op: 'stop' });
+  }
+
+  /** Sends stop and waits for the native daemon's {"event":"stopped"} ack (after CoreAudio Hog Mode release!). */
+  async stopAndWait(timeoutMs = 2_500): Promise<boolean> {
+    if (!this.child || !this.ready) return true;
+    const child = this.child;
+    return await new Promise<boolean>((resolve) => {
+      let done = false;
+      const finish = (ok: boolean): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        detach();
+        child.off('exit', onExit);
+        resolve(ok);
+      };
+      const onExit = (): void => finish(true);
+      const detach = this.addListener({
+        onStopped: () => finish(true),
+      });
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref();
+      child.once('exit', onExit);
+      if (!this.sendCommand({ op: 'stop' })) {
+        finish(false);
+      }
+    });
   }
 
   resetClips(): void {
@@ -534,6 +575,7 @@ export class AudioEngineProcess {
         sampleRateHz?: number;
         channels?: number;
         durationMs?: number;
+        blockHistogram?: unknown;
       };
       if (
         parsed.ok &&
@@ -542,12 +584,31 @@ export class AudioEngineProcess {
         typeof parsed.truePeakDbtp === 'number' &&
         Number.isFinite(parsed.truePeakDbtp)
       ) {
+        let blockHistogram: Array<[number, number]> | undefined;
+        if (Array.isArray(parsed.blockHistogram)) {
+          const clean: Array<[number, number]> = [];
+          for (const entry of parsed.blockHistogram) {
+            if (
+              Array.isArray(entry) &&
+              entry.length === 2 &&
+              typeof entry[0] === 'number' &&
+              typeof entry[1] === 'number' &&
+              Number.isFinite(entry[0]) &&
+              Number.isFinite(entry[1]) &&
+              entry[1] > 0
+            ) {
+              clean.push([Math.round(entry[0]), Math.round(entry[1])]);
+            }
+          }
+          if (clean.length > 0) blockHistogram = clean;
+        }
         return {
           integratedLufs: parsed.integratedLufs,
           truePeakDbtp: parsed.truePeakDbtp,
           sampleRateHz: parsed.sampleRateHz ?? 44100,
           channels: parsed.channels ?? 2,
           durationMs: parsed.durationMs ?? 0,
+          ...(blockHistogram ? { blockHistogram } : {}),
         };
       }
     } catch {

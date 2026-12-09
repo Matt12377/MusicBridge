@@ -1,5 +1,7 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -49,6 +51,8 @@ import { inspectImageHeaderBuffer, scanLocalCoverCandidates } from './local-cove
 import { repairMojibake } from './mojibake.js';
 import { extractAlbumAndEdition, inferMissingTrackMetadata } from './path-metadata-parser.js';
 import { audiophileEditionPriority } from '../recommendations/local-channel-recommender.js';
+import { buildLoudnessAlbumKey } from '../audio-engine/loudness-store.js';
+import { SOURCE_WRITES_OPERATION } from '../collection/local-source-writes-journal.js';
 import {
   LibraryGovernanceStore,
   normalizeArtistAliasKey,
@@ -84,14 +88,81 @@ interface RawTrack {
   rootPath: string;
   rootLabel: string;
   relative: string;
+  /** Portable key within its root: `relative` (NFC) or `relative@startMs-endMs` for CUE segments. */
+  portableKey: string;
   dirKey: string;
   audioFormat: string;
   isCueSegment: boolean;
+  segmentStartMs?: number;
+  segmentEndMs?: number;
+  fileSignature?: string;
   rawTitle?: string;
   rawArtist?: string;
   rawAlbum?: string;
   rawYear?: number;
   rawDurationMs?: number;
+}
+
+export interface ControlledSourceWriteJournalEntry {
+  id: string;
+  timestamp: string;
+  phase: 'intent' | 'committed' | 'rolled_back' | 'restored';
+  kind: 'artwork' | 'lyrics' | 'cue';
+  destPath: string;
+  beforeSha256: string | null;
+  afterSha256: string;
+  backupPath: string | null;
+  error?: string;
+}
+
+function extractTrackSegmentBounds(segment: unknown): { startMs?: number; endMs?: number } {
+  if (!segment || typeof segment !== 'object') return {};
+  const seg = segment as Record<string, unknown>;
+  let startMs: number | undefined;
+  let endMs: number | undefined;
+  if (
+    typeof seg.startFrame === 'string' &&
+    typeof seg.endFrameExclusive === 'string' &&
+    typeof seg.timebaseHz === 'number' &&
+    Number.isFinite(seg.timebaseHz) &&
+    seg.timebaseHz > 0
+  ) {
+    try {
+      const rate = BigInt(Math.round(seg.timebaseHz));
+      const sf = BigInt(seg.startFrame);
+      const ef = BigInt(seg.endFrameExclusive);
+      if (ef > sf && rate > 0n) {
+        const s = (sf * 1000n + rate / 2n) / rate;
+        const e = (ef * 1000n + rate / 2n) / rate;
+        if (s <= BigInt(Number.MAX_SAFE_INTEGER) && e <= BigInt(Number.MAX_SAFE_INTEGER)) {
+          startMs = Number(s);
+          endMs = Number(e);
+        }
+      }
+    } catch {
+      // ignore malformed bigint strings
+    }
+  }
+  if (startMs === undefined && typeof seg.startMs === 'number' && Number.isFinite(seg.startMs)) {
+    startMs = Math.max(0, Math.round(seg.startMs));
+  }
+  if (endMs === undefined && typeof seg.endMs === 'number' && Number.isFinite(seg.endMs)) {
+    endMs = Math.max(0, Math.round(seg.endMs));
+  }
+  if (startMs === undefined && typeof seg.startSec === 'number' && Number.isFinite(seg.startSec)) {
+    startMs = Math.max(0, Math.round(seg.startSec * 1000));
+  }
+  if (endMs === undefined && typeof seg.endSec === 'number' && Number.isFinite(seg.endSec)) {
+    endMs = Math.max(0, Math.round(seg.endSec * 1000));
+  }
+  return {
+    ...(startMs !== undefined ? { startMs } : {}),
+    ...(endMs !== undefined ? { endMs } : {}),
+  };
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
 }
 
 interface RawArtworkIssue {
@@ -357,6 +428,13 @@ export interface LibraryGovernanceServiceOptions {
   netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   onGovernanceMutated?: (() => void) | undefined;
   fetchImpl?: typeof fetch | undefined;
+  /**
+   * Audit #06: Controls whether governance is permitted to write/overwrite files inside user music directories.
+   * Defaults to reading the latest `SOURCE_WRITES_V1` policy from `collection.v1.sqlite` (fail-closed: `false`).
+   */
+  isSourceWriteEnabled?: (() => boolean) | undefined;
+  /** Directory inside Mousa's own app data for controlled-write backups, journal, and pure-DB artwork overrides. */
+  sourceWriteControlDir?: string | undefined;
   exportAudioSyncData?: (() => {
     loudnessByRelative: Record<string, unknown>;
     portableState: unknown;
@@ -366,7 +444,12 @@ export interface LibraryGovernanceServiceOptions {
       loudnessByRelative?: Record<string, unknown>;
       portableState?: unknown;
     },
-    resolveTrackByRelative: (relativePath: string) => { trackKey: string; albumKey: string; relativePath: string } | null,
+    resolveTrackByRelative: (relativePath: string) => {
+      trackKey: string;
+      albumKey: string;
+      relativePath: string;
+      fileSignature?: string;
+    } | null,
   ) => void) | undefined;
 }
 
@@ -383,6 +466,8 @@ export class LibraryGovernanceService {
   private readonly netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   private readonly onGovernanceMutated?: (() => void) | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly isSourceWriteEnabledOverride?: (() => boolean) | undefined;
+  private readonly sourceWriteControlDir: string;
   private readonly exportAudioSyncData?: LibraryGovernanceServiceOptions['exportAudioSyncData'];
   private readonly importAudioSyncData?: LibraryGovernanceServiceOptions['importAudioSyncData'];
 
@@ -445,8 +530,252 @@ export class LibraryGovernanceService {
     this.netease = options.netease;
     this.onGovernanceMutated = options.onGovernanceMutated;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.isSourceWriteEnabledOverride = options.isSourceWriteEnabled;
+    this.sourceWriteControlDir =
+      options.sourceWriteControlDir ||
+      (options.collectionDbPath && options.collectionDbPath !== ':memory:'
+        ? path.join(path.dirname(path.resolve(options.collectionDbPath)), 'source-writes', 'governance')
+        : path.join(os.tmpdir(), 'mousa-governance-controlled-writes'));
     this.exportAudioSyncData = options.exportAudioSyncData;
     this.importAudioSyncData = options.importAudioSyncData;
+  }
+
+  /**
+   * Audit #06: Read controlled source-write policy from `collection.v1.sqlite` (`SOURCE_WRITES_V1`).
+   * Strictly fail-closed (`false`) when unconfigured, missing, or disabled.
+   */
+  isSourceWriteEnabled(): boolean {
+    if (this.isSourceWriteEnabledOverride) {
+      return Boolean(this.isSourceWriteEnabledOverride());
+    }
+    return this.withReadOnlyDb(this.collectionDbPath, false, (db) => {
+      try {
+        const rows = db
+          .prepare(`SELECT request FROM local_catalog_ledger WHERE operation = ? ORDER BY rowid ASC`)
+          .all(SOURCE_WRITES_OPERATION) as Array<{ request: string }>;
+        let enabled = false;
+        for (const row of rows) {
+          const ev = safeJson<{
+            kind?: string;
+            command?: string;
+            policy?: { enabled?: unknown } | null;
+          }>(row.request, {});
+          if (
+            ev.kind === 'receipt' &&
+            ev.command === 'localSourceWrites.setPolicy' &&
+            ev.policy &&
+            typeof ev.policy.enabled === 'boolean'
+          ) {
+            enabled = ev.policy.enabled;
+          } else if (ev.kind === 'policy-quiet' && ev.policy && typeof ev.policy.enabled === 'boolean') {
+            enabled = ev.policy.enabled;
+          }
+        }
+        return enabled;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private assertSourceWriteAllowed(actionLabel: string): void {
+    if (!this.isSourceWriteEnabled()) {
+      throw new Error(
+        `受控源目录写入当前已关闭（${actionLabel}）：请先在「设置 → 本地曲库 → 允许修改源文件」开启受控写回授权后再修改曲库源目录。`,
+      );
+    }
+  }
+
+  private getControlledWriteJournalPath(): string {
+    return path.join(this.sourceWriteControlDir, 'governance-write-journal.jsonl');
+  }
+
+  private async appendControlledWriteJournal(entry: ControlledSourceWriteJournalEntry): Promise<void> {
+    await fsp.mkdir(this.sourceWriteControlDir, { recursive: true, mode: 0o700 });
+    await fsp.appendFile(this.getControlledWriteJournalPath(), `${JSON.stringify(entry)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  }
+
+  /**
+   * Audit #06: Controlled source-file write with mandatory policy gate, pre-write backup + SHA-256 verify,
+   * append-only recovery journal, atomic fsync+rename, and post-write read-back verification with auto-rollback.
+   */
+  private async writeControlledSourceFile(
+    destPath: string,
+    payload: Buffer | string,
+    kind: 'artwork' | 'lyrics' | 'cue',
+    actionLabel: string,
+  ): Promise<{ journalId: string; backupPath: string | null; sha256: string }> {
+    this.assertSourceWriteAllowed(actionLabel);
+    const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
+    const afterSha256 = sha256Hex(buf);
+    const journalId = randomUUID();
+    const backupsDir = path.join(this.sourceWriteControlDir, 'backups');
+    await fsp.mkdir(backupsDir, { recursive: true, mode: 0o700 });
+
+    let beforeSha256: string | null = null;
+    let backupPath: string | null = null;
+    if (fs.existsSync(destPath)) {
+      const beforeBuf = await fsp.readFile(destPath);
+      beforeSha256 = sha256Hex(beforeBuf);
+      const safeName = path.basename(destPath).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/gu, '_');
+      backupPath = path.join(backupsDir, `${Date.now()}-${beforeSha256.slice(0, 12)}-${safeName}`);
+      await fsp.writeFile(backupPath, beforeBuf, { mode: 0o600 });
+      const verifyBackup = await fsp.readFile(backupPath);
+      if (sha256Hex(verifyBackup) !== beforeSha256) {
+        await fsp.unlink(backupPath).catch(() => undefined);
+        throw new Error('受控源写入中断：原件备份校验失败，已中止覆盖');
+      }
+    }
+
+    await this.appendControlledWriteJournal({
+      id: journalId,
+      timestamp: new Date().toISOString(),
+      phase: 'intent',
+      kind,
+      destPath,
+      beforeSha256,
+      afterSha256,
+      backupPath,
+    });
+
+    const tmpPath = `${destPath}.mousa-tmp-${Date.now()}-${process.pid}`;
+    try {
+      const fh = await fsp.open(tmpPath, 'w');
+      try {
+        await fh.writeFile(buf);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await fsp.rename(tmpPath, destPath);
+      // Mandatory post-write read-back SHA-256 verification
+      const readBack = await fsp.readFile(destPath);
+      const actualSha = sha256Hex(readBack);
+      if (actualSha !== afterSha256) {
+        throw new Error(`受控源写入回读校验失败（expected=${afterSha256.slice(0, 12)}, actual=${actualSha.slice(0, 12)}）`);
+      }
+    } catch (err) {
+      await fsp.unlink(tmpPath).catch(() => undefined);
+      // Automatic rollback from backup if target was touched
+      try {
+        if (backupPath && fs.existsSync(backupPath)) {
+          const restoreBuf = await fsp.readFile(backupPath);
+          const restoreTmp = `${destPath}.mousa-rollback-${Date.now()}`;
+          await fsp.writeFile(restoreTmp, restoreBuf);
+          await fsp.rename(restoreTmp, destPath);
+        } else if (beforeSha256 === null && fs.existsSync(destPath)) {
+          await fsp.unlink(destPath);
+        }
+      } catch {
+        // best-effort rollback
+      }
+      await this.appendControlledWriteJournal({
+        id: journalId,
+        timestamp: new Date().toISOString(),
+        phase: 'rolled_back',
+        kind,
+        destPath,
+        beforeSha256,
+        afterSha256,
+        backupPath,
+        error: err instanceof Error ? err.message : String(err),
+      }).catch(() => undefined);
+      throw err;
+    }
+
+    await this.appendControlledWriteJournal({
+      id: journalId,
+      timestamp: new Date().toISOString(),
+      phase: 'committed',
+      kind,
+      destPath,
+      beforeSha256,
+      afterSha256,
+      backupPath,
+    });
+    return { journalId, backupPath, sha256: afterSha256 };
+  }
+
+  /**
+   * Audit #06: Read recovery journal entries for controlled governance source writes.
+   */
+  listControlledSourceWriteJournal(): ControlledSourceWriteJournalEntry[] {
+    const journalPath = this.getControlledWriteJournalPath();
+    if (!fs.existsSync(journalPath)) return [];
+    const lines = fs.readFileSync(journalPath, 'utf8').split('\n').filter(Boolean);
+    const out: ControlledSourceWriteJournalEntry[] = [];
+    for (const line of lines) {
+      const parsed = safeJson<ControlledSourceWriteJournalEntry | null>(line, null);
+      if (parsed && typeof parsed.id === 'string' && typeof parsed.destPath === 'string') {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Audit #06: Restore a previous controlled governance source write from its verified backup.
+   */
+  async restoreControlledSourceWriteBackup(journalId: string): Promise<{ restored: boolean; destPath: string }> {
+    const entries = this.listControlledSourceWriteJournal();
+    const committed = [...entries].reverse().find((e) => e.id === journalId && e.phase === 'committed');
+    if (!committed) {
+      throw new Error(`未找到可恢复的受控写入日志记录：${journalId}`);
+    }
+    if (committed.backupPath && committed.beforeSha256) {
+      if (!fs.existsSync(committed.backupPath)) {
+        throw new Error(`原件备份文件已缺失：${committed.backupPath}`);
+      }
+      const backupBuf = await fsp.readFile(committed.backupPath);
+      if (sha256Hex(backupBuf) !== committed.beforeSha256) {
+        throw new Error('原件备份文件校验和异常，已拒绝恢复');
+      }
+      const tmpRestore = `${committed.destPath}.mousa-restore-${Date.now()}`;
+      await fsp.writeFile(tmpRestore, backupBuf);
+      await fsp.rename(tmpRestore, committed.destPath);
+      const verified = await fsp.readFile(committed.destPath);
+      if (sha256Hex(verified) !== committed.beforeSha256) {
+        throw new Error('恢复回读校验失败');
+      }
+    } else if (committed.beforeSha256 === null && fs.existsSync(committed.destPath)) {
+      const cur = await fsp.readFile(committed.destPath);
+      if (sha256Hex(cur) === committed.afterSha256) {
+        await fsp.unlink(committed.destPath);
+      }
+    }
+    await this.appendControlledWriteJournal({
+      id: journalId,
+      timestamp: new Date().toISOString(),
+      phase: 'restored',
+      kind: committed.kind,
+      destPath: committed.destPath,
+      beforeSha256: committed.beforeSha256,
+      afterSha256: committed.afterSha256,
+      backupPath: committed.backupPath,
+    });
+    this.invalidate();
+    this.onGovernanceMutated?.();
+    return { restored: true, destPath: committed.destPath };
+  }
+
+  /**
+   * Audit #06: Pure-DB album artwork storage inside Mousa's own app-data directory.
+   * Zero bytes are written to the user's music folder when controlled source writes are disabled.
+   */
+  private async saveDbOnlyAlbumCover(imageBuf: Buffer, ext: '.jpg' | '.png'): Promise<string> {
+    const dbCoversDir = path.join(this.sourceWriteControlDir, 'db-covers');
+    await fsp.mkdir(dbCoversDir, { recursive: true, mode: 0o700 });
+    const hash = sha256Hex(imageBuf);
+    const destPath = path.join(dbCoversDir, `${hash}${ext}`);
+    if (!fs.existsSync(destPath)) {
+      const tmpPath = `${destPath}.tmp-${Date.now()}-${process.pid}`;
+      await fsp.writeFile(tmpPath, imageBuf, { mode: 0o600 });
+      await fsp.rename(tmpPath, destPath);
+    }
+    return destPath;
   }
 
   invalidate(): void {
@@ -600,8 +929,12 @@ export class LibraryGovernanceService {
       }
 
       // 全量曲目
+      const assetCols = db.prepare(`PRAGMA table_info(local_catalog_assets)`).all() as Array<{ name: string }>;
+      const hasAssetSha256 = assetCols.some((c) => c.name === 'sha256');
       const trackRows = db.prepare(`
         SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+               ${hasAssetSha256 ? 'a.sha256 AS asset_sha256,' : 'NULL AS asset_sha256,'}
+               a.data AS asset_data,
                o.data AS obs_data, ov.data AS override_data
         FROM local_catalog_tracks t
         JOIN local_catalog_assets a ON a.id = t.asset_id
@@ -613,12 +946,15 @@ export class LibraryGovernanceService {
         track_data: string;
         root_id: string;
         relative: string;
+        asset_sha256: string | null;
+        asset_data: string | null;
         obs_data: string;
         override_data: string | null;
       }>;
 
       for (const r of trackRows) {
         const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
+        const assetJson = safeJson<{ size?: unknown; mtimeMs?: unknown }>(r.asset_data, {});
         const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
         const ovJson = safeJson<{ fields?: Record<string, { action?: string; value?: string }> }>(r.override_data, {});
         const fields = obsJson.fields ?? {};
@@ -646,6 +982,19 @@ export class LibraryGovernanceService {
 
         const root = rootById.get(r.root_id);
         const dirRel = getRelativeDir(r.relative);
+        const isCueSegment = trackJson.segment !== null && trackJson.segment !== undefined;
+        const bounds = isCueSegment ? extractTrackSegmentBounds(trackJson.segment) : {};
+        const segSuffix =
+          isCueSegment && (bounds.startMs !== undefined || bounds.endMs !== undefined)
+            ? `@${bounds.startMs ?? 0}-${bounds.endMs ?? 0}`
+            : '';
+        const normRel = r.relative.normalize('NFC');
+        const baseSig =
+          typeof r.asset_sha256 === 'string' && r.asset_sha256.length > 0
+            ? r.asset_sha256
+            : typeof assetJson.size === 'number' && typeof assetJson.mtimeMs === 'number'
+              ? `${assetJson.size}:${Math.trunc(assetJson.mtimeMs)}`
+              : undefined;
 
         rawTracks.push({
           trackId: r.id,
@@ -654,9 +1003,13 @@ export class LibraryGovernanceService {
           rootPath: root?.path ?? '',
           rootLabel: root?.label ?? r.root_id,
           relative: r.relative,
+          portableKey: `${normRel}${segSuffix}`,
           dirKey: `${r.root_id}\0${dirRel}`,
           audioFormat: inferFormat(r.relative),
-          isCueSegment: trackJson.segment !== null && trackJson.segment !== undefined,
+          isCueSegment,
+          ...(bounds.startMs !== undefined ? { segmentStartMs: bounds.startMs } : {}),
+          ...(bounds.endMs !== undefined ? { segmentEndMs: bounds.endMs } : {}),
+          ...(baseSig ? { fileSignature: `${baseSig}${segSuffix}` } : {}),
           ...(rawTitle ? { rawTitle } : {}),
           ...(rawArtist ? { rawArtist } : {}),
           ...(rawAlbum ? { rawAlbum } : {}),
@@ -2276,12 +2629,16 @@ export class LibraryGovernanceService {
     }
 
     // 默认绝不覆盖已有封面，除非显式勾选升级覆盖（低分辨率/非方形升级场景）
+    const albumKey = `${input.rootId}:${cleanRelDir}`;
     if (!input.overwriteExisting) {
       for (const name of EXISTING_COVER_FILENAMES) {
         const candidatePath = path.join(targetDir, name);
         if (fs.existsSync(candidatePath)) {
           throw new Error(`该专辑目录已存在封面文件 ${name}；如需替换请勾选覆盖升级`);
         }
+      }
+      if (this.store.getAllArtworkOverrides().has(`${input.rootId}\0${cleanRelDir}`)) {
+        throw new Error('该专辑目录已存在封面文件（数据库叠加记录）；如需替换请勾选覆盖升级');
       }
     }
 
@@ -2307,14 +2664,19 @@ export class LibraryGovernanceService {
       throw new Error('下载的图片不是有效的 JPEG 或 PNG 封面');
     }
 
-    const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
-    const destPath = path.join(targetDir, fileName);
-    const tmpPath = `${destPath}.mousa-tmp-${Date.now()}`;
-    await fsp.writeFile(tmpPath, imageBuf);
-    await fsp.rename(tmpPath, destPath);
+    // Audit #06: When controlled source writes are disabled (default), store purely in Mousa app-data DB path
+    // with ZERO mutation to the user's music folder. When enabled, go through controlled backup+journal+verify write.
+    let destPath: string;
+    if (this.isSourceWriteEnabled()) {
+      const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
+      destPath = path.join(targetDir, fileName);
+      await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录专辑封面');
+    } else {
+      destPath = await this.saveDbOnlyAlbumCover(imageBuf, info.ext);
+    }
 
     this.store.upsertArtworkOverride({
-      albumKey: `${input.rootId}:${cleanRelDir}`,
+      albumKey,
       rootId: input.rootId,
       relativeDir: cleanRelDir,
       filePath: destPath,
@@ -3065,9 +3427,7 @@ export class LibraryGovernanceService {
             startMs: t.startMs,
           })),
         });
-        const tmpCue = `${destCue}.mousa-tmp-${Date.now()}`;
-        await fsp.writeFile(tmpCue, cueText, 'utf8');
-        await fsp.rename(tmpCue, destCue);
+        await this.writeControlledSourceFile(destCue, cueText, 'cue', '写入源目录 .cue 文件');
         cueFilePath = destCue;
       }
     }
@@ -3406,6 +3766,7 @@ export class LibraryGovernanceService {
       throw new Error('所选图片不是有效的 JPEG 或 PNG 封面');
     }
 
+    const albumKey = `${input.rootId}:${cleanRelDir}`;
     if (!input.overwriteExisting) {
       for (const name of EXISTING_COVER_FILENAMES) {
         const candidatePath = path.join(targetDir, name);
@@ -3413,16 +3774,24 @@ export class LibraryGovernanceService {
           throw new Error(`该专辑目录已存在封面文件 ${name}；如需替换请勾选覆盖升级`);
         }
       }
+      if (this.store.getAllArtworkOverrides().has(`${input.rootId}\0${cleanRelDir}`)) {
+        throw new Error('该专辑目录已存在封面文件（数据库叠加记录）；如需替换请勾选覆盖升级');
+      }
     }
 
-    const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
-    const destPath = path.join(targetDir, fileName);
-    const tmpPath = `${destPath}.mousa-tmp-${Date.now()}`;
-    await fsp.writeFile(tmpPath, imageBuf);
-    await fsp.rename(tmpPath, destPath);
+    // Audit #06: When controlled source writes are disabled (default), keep pure-DB cover selection path
+    // inside Mousa's app-data dir (never writing/overwriting files in the music folder).
+    let destPath: string;
+    if (this.isSourceWriteEnabled()) {
+      const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
+      destPath = path.join(targetDir, fileName);
+      await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录本地封面');
+    } else {
+      destPath = await this.saveDbOnlyAlbumCover(imageBuf, info.ext);
+    }
 
     this.store.upsertArtworkOverride({
-      albumKey: `${input.rootId}:${cleanRelDir}`,
+      albumKey,
       rootId: input.rootId,
       relativeDir: cleanRelDir,
       filePath: destPath,
@@ -3862,6 +4231,8 @@ export class LibraryGovernanceService {
     lrcText: string;
     overwriteExisting?: boolean | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
+    // Audit #06: Fail-closed gate before touching user music folder
+    this.assertSourceWriteAllowed('写入源目录歌词 .lrc');
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
     if (!track) throw new Error('未找到对应的曲目记录');
@@ -3875,9 +4246,7 @@ export class LibraryGovernanceService {
       throw new Error(`同目录已存在同名歌词文件 ${stem}.lrc；如需替换请勾选允许覆盖`);
     }
     const normalizedText = input.lrcText.replace(/\r\n/gu, '\n').trim() + '\n';
-    const tmpPath = `${lrcFilePath}.mousa-tmp-${Date.now()}`;
-    await fsp.writeFile(tmpPath, normalizedText, 'utf8');
-    await fsp.rename(tmpPath, lrcFilePath);
+    await this.writeControlledSourceFile(lrcFilePath, normalizedText, 'lyrics', '写入源目录歌词 .lrc');
 
     let stems = this.dirLrcStemsCache.get(track.dirKey);
     if (!stems) {
@@ -3896,6 +4265,21 @@ export class LibraryGovernanceService {
 
   startLyricsBatch(input: { maxTracks?: number | undefined }): LibraryGovernanceLyricsBatchJobStatus {
     if (this.lyricsBatchStatus.state === 'running') {
+      return { ...this.lyricsBatchStatus };
+    }
+    if (!this.isSourceWriteEnabled()) {
+      const now = Date.now();
+      this.lyricsBatchStatus = {
+        state: 'error',
+        totalTracks: 0,
+        processedTracks: 0,
+        writtenCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        error: '受控源目录写入当前已关闭：请先在「设置 → 本地曲库 → 允许修改源文件」开启授权后再批量写入 .lrc 歌词。',
+        startedAt: now,
+        updatedAt: now,
+      };
       return { ...this.lyricsBatchStatus };
     }
     const snap = this.getSnapshot(false);
@@ -4060,6 +4444,18 @@ export class LibraryGovernanceService {
     const aliases = this.store.listArtistAliases();
     const primaryEditions = this.store.getAllPrimaryEditions();
 
+    // Audit #07: Strictly scope snapshot export to the selected library root (never bleed across roots!)
+    // and preserve CUE segment bounds via `portableKey` (`relative` or `relative@startMs-endMs`).
+    const rootAssetIds = new Set<string>();
+    const rootBaseRelatives = new Set<string>();
+    const rootPortableKeyCounts = new Map<string, number>();
+    for (const tr of snap.tracksById.values()) {
+      if (tr.rootId !== root.rootId) continue;
+      rootAssetIds.add(tr.assetId);
+      rootBaseRelatives.add(tr.relative.normalize('NFC'));
+      rootPortableKeyCounts.set(tr.portableKey, (rootPortableKeyCounts.get(tr.portableKey) ?? 0) + 1);
+    }
+
     const overlaysByRelative: Record<string, {
       role: LibraryGovernanceTrackRole;
       title?: string;
@@ -4076,9 +4472,10 @@ export class LibraryGovernanceService {
     }> = {};
     for (const [trackId, ov] of overlays.entries()) {
       const tr = snap.tracksById.get(trackId);
-      if (!tr) continue;
-      const key = tr.relative.normalize('NFC');
-      overlaysByRelative[key] = {
+      if (!tr || tr.rootId !== root.rootId) continue;
+      // Skip intra-root ambiguous keys so two distinct tracks never clobber each other
+      if ((rootPortableKeyCounts.get(tr.portableKey) ?? 0) > 1) continue;
+      overlaysByRelative[tr.portableKey] = {
         role: ov.role,
         ...(ov.title !== undefined ? { title: ov.title } : {}),
         ...(ov.artist !== undefined ? { artist: ov.artist } : {}),
@@ -4096,7 +4493,7 @@ export class LibraryGovernanceService {
 
     const durationsByRelative: Record<string, { durationMs: number; sampleRate?: number; bitDepth?: number; channels?: number }> = {};
     for (const rec of durations.values()) {
-      if (!rec.relative) continue;
+      if (!rec.relative || !rootAssetIds.has(rec.assetId)) continue;
       durationsByRelative[rec.relative.normalize('NFC')] = {
         durationMs: rec.durationMs,
         ...(rec.sampleRate !== undefined ? { sampleRate: rec.sampleRate } : {}),
@@ -4106,24 +4503,41 @@ export class LibraryGovernanceService {
     }
 
     const customAliases = aliases.map(a => ({ aliasDisplay: a.aliasDisplay, canonicalName: a.canonicalName }));
-    const pinnedList = [...primaryEditions.values()].map(p => ({
-      groupKey: p.groupKey,
-      relativeDir: p.relativeDir.normalize('NFC'),
-      ...(p.editionLabel ? { editionLabel: p.editionLabel } : {}),
-    }));
+    const pinnedList = [...primaryEditions.values()]
+      .filter((p) => p.rootId === root.rootId)
+      .map(p => ({
+        groupKey: p.groupKey,
+        relativeDir: p.relativeDir.normalize('NFC'),
+        ...(p.editionLabel ? { editionLabel: p.editionLabel } : {}),
+      }));
 
-    const audioSync = this.exportAudioSyncData?.();
+    const rawAudioSync = this.exportAudioSyncData?.();
+    let scopedLoudnessByRelative: Record<string, unknown> | undefined;
+    if (rawAudioSync?.loudnessByRelative) {
+      scopedLoudnessByRelative = {};
+      for (const [rawKey, val] of Object.entries(rawAudioSync.loudnessByRelative)) {
+        const normKey = rawKey.normalize('NFC');
+        const atIdx = normKey.lastIndexOf('@');
+        const baseRel = atIdx > 0 && /@\d+-\d+$/u.test(normKey.slice(atIdx)) ? normKey.slice(0, atIdx) : normKey;
+        if (rootBaseRelatives.has(baseRel)) {
+          scopedLoudnessByRelative[normKey] = val;
+        }
+      }
+    }
     const exportedAt = Date.now();
     const payload = {
       version: 1 as const,
+      rootScoped: true as const,
+      sourceRootId: root.rootId,
+      sourceRootLabel: root.label,
       exportedAt,
       overlaysByRelative,
       aliases: customAliases,
       primaryEditions: pinnedList,
       durationsByRelative,
-      ...(audioSync ? {
-        audioLoudnessByRelative: audioSync.loudnessByRelative,
-        audioEnginePortableState: audioSync.portableState,
+      ...(rawAudioSync ? {
+        audioLoudnessByRelative: scopedLoudnessByRelative ?? {},
+        audioEnginePortableState: rawAudioSync.portableState,
       } : {}),
     };
 
@@ -4152,6 +4566,7 @@ export class LibraryGovernanceService {
     const rawBuf = await fsp.readFile(srcPath);
     const parsed = JSON.parse(gunzipSync(rawBuf).toString('utf8')) as {
       version?: number;
+      rootScoped?: boolean;
       overlaysByRelative?: Record<string, {
         role?: LibraryGovernanceTrackRole;
         title?: string;
@@ -4177,15 +4592,42 @@ export class LibraryGovernanceService {
     }
 
     const snap = this.getSnapshot(false);
-    const trackIdByRel = new Map<string, string>();
-    const assetByRel = new Map<string, { assetId: string; relative: string }>();
-    const rootIdByDir = new Map<string, string>();
+    // Audit #07: Strictly index ONLY tracks belonging to the target `root.rootId` (never match tracks in other roots!)
+    // and mark intra-root duplicate keys as ambiguous (`null`) instead of silently picking the first hit.
+    const AMBIGUOUS = null;
+    const trackByPortableKey = new Map<string, RawTrack | null>();
+    const nonSegmentByBaseRel = new Map<string, RawTrack | null>();
+    const assetByRel = new Map<string, { assetId: string; relative: string } | null>();
+    const rootDirSet = new Set<string>();
+
     for (const tr of snap.tracksById.values()) {
+      if (tr.rootId !== root.rootId) continue;
       const normRel = tr.relative.normalize('NFC');
-      if (!trackIdByRel.has(normRel)) trackIdByRel.set(normRel, tr.trackId);
-      if (!assetByRel.has(normRel)) assetByRel.set(normRel, { assetId: tr.assetId, relative: tr.relative });
+      const existingPortable = trackByPortableKey.get(tr.portableKey);
+      if (existingPortable === undefined) {
+        trackByPortableKey.set(tr.portableKey, tr);
+      } else if (existingPortable !== AMBIGUOUS && existingPortable.trackId !== tr.trackId) {
+        trackByPortableKey.set(tr.portableKey, AMBIGUOUS);
+      }
+
+      if (!tr.isCueSegment) {
+        const existingBase = nonSegmentByBaseRel.get(normRel);
+        if (existingBase === undefined) {
+          nonSegmentByBaseRel.set(normRel, tr);
+        } else if (existingBase !== AMBIGUOUS && existingBase.trackId !== tr.trackId) {
+          nonSegmentByBaseRel.set(normRel, AMBIGUOUS);
+        }
+      }
+
+      const existingAsset = assetByRel.get(normRel);
+      if (existingAsset === undefined) {
+        assetByRel.set(normRel, { assetId: tr.assetId, relative: tr.relative });
+      } else if (existingAsset !== AMBIGUOUS && existingAsset.assetId !== tr.assetId) {
+        assetByRel.set(normRel, AMBIGUOUS);
+      }
+
       const dir = getRelativeDir(normRel);
-      if (dir && !rootIdByDir.has(dir)) rootIdByDir.set(dir, tr.rootId);
+      if (dir) rootDirSet.add(dir);
     }
 
     // 1. 导入艺人别名规则
@@ -4197,19 +4639,20 @@ export class LibraryGovernanceService {
       }
     }
 
-    // 2. 按相对路径重映射曲目治理叠加层（一次可撤回批次）
+    // 2. 按根内便携键（相对路径或 CUE 相对路径@起点-终点）重映射曲目治理叠加层（一次可撤回批次）
     const patches: Array<Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches'][number]> = [];
     let matchedTracksCount = 0;
     let unmatchedTracksCount = 0;
     for (const [rel, ov] of Object.entries(parsed.overlaysByRelative ?? {})) {
-      const localTrackId = trackIdByRel.get(rel.normalize('NFC'));
-      if (!localTrackId) {
+      const norm = rel.normalize('NFC');
+      const matched = trackByPortableKey.get(norm);
+      if (!matched) {
         unmatchedTracksCount += 1;
         continue;
       }
       matchedTracksCount += 1;
       patches.push({
-        trackId: localTrackId,
+        trackId: matched.trackId,
         ...(ov.role ? { role: ov.role } : {}),
         ...(ov.title !== undefined ? { title: ov.title } : {}),
         ...(ov.artist !== undefined ? { artist: ov.artist } : {}),
@@ -4232,7 +4675,7 @@ export class LibraryGovernanceService {
       });
     }
 
-    // 3. 按相对路径重映射 64KB 真实时长缓存
+    // 3. 按根内相对路径重映射 64KB 真实时长缓存
     const now = Date.now();
     const durationBatch: DurationCacheRecord[] = [];
     for (const [rel, d] of Object.entries(parsed.durationsByRelative ?? {})) {
@@ -4252,14 +4695,16 @@ export class LibraryGovernanceService {
       this.store.upsertDurations(durationBatch);
     }
 
-    // 4. 重映射首选发烧版本锁定
+    // 4. 重映射首选发烧版本锁定（仅匹配当前根）
     let primaryEditionsCount = 0;
     for (const p of parsed.primaryEditions ?? []) {
       const normDir = p.relativeDir.normalize('NFC');
-      const localRootId = rootIdByDir.get(normDir) ?? root.rootId;
+      if (rootDirSet.size > 0 && !rootDirSet.has(normDir) && parsed.rootScoped !== true) {
+        continue;
+      }
       this.store.setPrimaryEdition({
         groupKey: p.groupKey,
-        rootId: localRootId,
+        rootId: root.rootId,
         relativeDir: normDir,
         ...(p.editionLabel ? { editionLabel: p.editionLabel } : {}),
         updatedAt: now,
@@ -4267,13 +4712,26 @@ export class LibraryGovernanceService {
       primaryEditionsCount += 1;
     }
 
-    // 5. 同步 64-bit 音频引擎响度扫描库与便携自定义 EQ / UPnP 配置（跳过本机 CoreAudio UID 绑定）
+    // 5. 同步 64-bit 音频引擎响度扫描库与便携自定义 EQ / UPnP 配置（保留 CUE 分轨身份 + 绑定本机文件签名）
     if (this.importAudioSyncData && (parsed.audioLoudnessByRelative || parsed.audioEnginePortableState)) {
-      const trackByRel = new Map<string, RawTrack>();
-      for (const tr of snap.tracksById.values()) {
-        const normRel = tr.relative.normalize('NFC');
-        if (!trackByRel.has(normRel)) trackByRel.set(normRel, tr);
-      }
+      const statSigCache = new Map<string, string | undefined>();
+      const resolveLocalFileSignature = (tr: RawTrack, segSuffix: string): string | undefined => {
+        if (tr.fileSignature) return tr.fileSignature;
+        if (!tr.rootPath) return undefined;
+        const fullPath = path.join(tr.rootPath, tr.relative);
+        let base = statSigCache.get(fullPath);
+        if (base === undefined && !statSigCache.has(fullPath)) {
+          try {
+            const st = fs.statSync(fullPath);
+            base = st.isFile() ? `${st.size}:${Math.trunc(st.mtimeMs)}` : undefined;
+          } catch {
+            base = undefined;
+          }
+          statSigCache.set(fullPath, base);
+        }
+        return base ? `${base}${segSuffix}` : undefined;
+      };
+
       try {
         this.importAudioSyncData(
           {
@@ -4283,19 +4741,48 @@ export class LibraryGovernanceService {
           (relKey: string) => {
             const norm = relKey.normalize('NFC');
             const atIdx = norm.lastIndexOf('@');
-            const baseRel = atIdx > 0 && /@\d+-\d+$/u.test(norm.slice(atIdx)) ? norm.slice(0, atIdx) : norm;
-            const tr = trackByRel.get(baseRel);
-            if (!tr) return null;
-            const albumName = (tr.rawAlbum ?? '').trim().toLowerCase();
-            const artistName = (tr.rawArtist ?? '').trim().toLowerCase();
-            const albumKey = albumName
-              ? `album:${albumName}|${artistName}`
-              : `dir:${path.join(tr.rootPath, getRelativeDir(tr.relative))}`;
-            return {
-              trackKey: `track:${tr.trackId}`,
-              albumKey,
-              relativePath: norm,
-            };
+            const segSuffix = atIdx > 0 && /@\d+-\d+$/u.test(norm.slice(atIdx)) ? norm.slice(atIdx) : '';
+            const baseRel = segSuffix ? norm.slice(0, atIdx) : norm;
+
+            // Priority 1: Exact root-scoped portableKey match (matches exact CUE segment track row!)
+            const exact = trackByPortableKey.get(norm);
+            if (exact) {
+              const albumName = (exact.rawAlbum ?? '').trim();
+              const artistName = (exact.rawArtist ?? '').trim();
+              const dirName = path.basename(path.dirname(path.join(exact.rootPath || root.path, exact.relative)));
+              const albumKey = albumName
+                ? buildLoudnessAlbumKey(albumName, artistName || dirName)
+                : `dir:${path.join(exact.rootPath || root.path, getRelativeDir(exact.relative))}`;
+              const fileSignature = resolveLocalFileSignature(exact, segSuffix);
+              return {
+                trackKey: `track:${exact.trackId}`,
+                albumKey,
+                relativePath: norm,
+                ...(fileSignature ? { fileSignature } : {}),
+              };
+            }
+
+            // Priority 2: CUE segment imported onto a Mac whose DB only has the parent whole-disc track
+            // Keep `@start-end` suffix on trackKey so distinct CUE segments NEVER collide on ON CONFLICT(track_key)!
+            if (segSuffix) {
+              const parent = nonSegmentByBaseRel.get(baseRel);
+              if (!parent) return null;
+              const albumName = (parent.rawAlbum ?? '').trim();
+              const artistName = (parent.rawArtist ?? '').trim();
+              const dirName = path.basename(path.dirname(path.join(parent.rootPath || root.path, parent.relative)));
+              const albumKey = albumName
+                ? buildLoudnessAlbumKey(albumName, artistName || dirName)
+                : `dir:${path.join(parent.rootPath || root.path, getRelativeDir(parent.relative))}`;
+              const fileSignature = resolveLocalFileSignature(parent, segSuffix);
+              return {
+                trackKey: `track:${parent.trackId}${segSuffix}`,
+                albumKey,
+                relativePath: norm,
+                ...(fileSignature ? { fileSignature } : {}),
+              };
+            }
+
+            return null;
           },
         );
       } catch {

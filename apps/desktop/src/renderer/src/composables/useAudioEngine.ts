@@ -43,6 +43,8 @@ let pendingUpdateTimer: ReturnType<typeof setTimeout> | undefined;
 let queuedConfig: AudioDspConfig | null = null;
 let inFlightUpdates = 0;
 let configEpoch = 0;
+let lastPushAtMs = 0;
+const LIVE_UPDATE_THROTTLE_MS = 30;
 
 function cancelPendingConfigPush(): void {
   if (pendingUpdateTimer !== undefined) {
@@ -109,6 +111,7 @@ async function flushQueuedConfig(): Promise<void> {
   if (!next || !window.musicBridgeAudio) return;
   const epochAtSend = configEpoch;
   inFlightUpdates += 1;
+  lastPushAtMs = Date.now();
   try {
     const updated = await window.musicBridgeAudio.updateConfig(next);
     if (queuedConfig === null && epochAtSend === configEpoch) {
@@ -123,6 +126,14 @@ async function flushQueuedConfig(): Promise<void> {
     }
   } finally {
     inFlightUpdates = Math.max(0, inFlightUpdates - 1);
+    // If newer drag values arrived while this IPC was in flight, schedule trailing flush immediately!
+    if (queuedConfig !== null && pendingUpdateTimer === undefined) {
+      const remaining = Math.max(0, LIVE_UPDATE_THROTTLE_MS - (Date.now() - lastPushAtMs));
+      pendingUpdateTimer = setTimeout(() => {
+        pendingUpdateTimer = undefined;
+        void flushQueuedConfig();
+      }, remaining);
+    }
   }
 }
 
@@ -135,17 +146,30 @@ function updateConfigLive(mutator: (draft: AudioDspConfig) => void, immediate = 
     ...snapshot.value,
     config: draft,
   };
-  if (pendingUpdateTimer !== undefined) {
-    clearTimeout(pendingUpdateTimer);
-    pendingUpdateTimer = undefined;
-  }
   if (immediate) {
+    if (pendingUpdateTimer !== undefined) {
+      clearTimeout(pendingUpdateTimer);
+      pendingUpdateTimer = undefined;
+    }
     void flushQueuedConfig();
-  } else {
+    return;
+  }
+  // Audit #11: leading + interval throttle (30 ms) instead of debounce so continuous EQ drags stream live!
+  const elapsed = Date.now() - lastPushAtMs;
+  if (elapsed >= LIVE_UPDATE_THROTTLE_MS && inFlightUpdates === 0) {
+    if (pendingUpdateTimer !== undefined) {
+      clearTimeout(pendingUpdateTimer);
+      pendingUpdateTimer = undefined;
+    }
+    void flushQueuedConfig();
+    return;
+  }
+  if (pendingUpdateTimer === undefined) {
+    const waitMs = Math.max(10, LIVE_UPDATE_THROTTLE_MS - elapsed);
     pendingUpdateTimer = setTimeout(() => {
       pendingUpdateTimer = undefined;
       void flushQueuedConfig();
-    }, 45);
+    }, waitMs);
   }
 }
 
