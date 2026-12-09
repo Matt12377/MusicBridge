@@ -805,11 +805,11 @@ export function isDatasetWorkbenchRequest(value:unknown):value is DatasetWorkben
     return family==='lyrics'&&(DATASET_WORKBENCH_COMMANDS.lyrics as readonly unknown[]).includes(command)&&dto.isLocalLyricsCommandPayload(command as dto.LocalLyricsCommand,value.payload)&&datasetWorkbenchJson(value).byteLength<=DATASET_WORKBENCH_BOUNDS.requestBytes
   }catch{return false}
 }
-/** 只有完整闭集remove正文取得关闭链预算，watch.set取得10秒SMB启动预算；其余普通命令、context与未组装帧仍是原2秒。 */
+/** 只有完整闭集remove正文取得关闭链预算，SMB/大库读写与登记（read/watch.set/import.confirm/operation.read）取得10秒预算；其余普通命令、context与未组装帧仍是原2秒。 */
 export function datasetWorkbenchRequestMs(request:unknown):number {
   if(isDatasetWorkbenchRequest(request)&&request.family==='management'){
     if(request.command==='library.remove')return DATASET_WORKBENCH_BOUNDS.libraryRemoveMs
-    if(request.command==='library.watch.set')return DATASET_WORKBENCH_BOUNDS.drainMs
+    if(request.command==='library.watch.set'||request.command==='library.read'||request.command==='library.import.confirm'||request.command==='library.operation.read')return DATASET_WORKBENCH_BOUNDS.drainMs
   }
   return DATASET_WORKBENCH_BOUNDS.requestMs
 }

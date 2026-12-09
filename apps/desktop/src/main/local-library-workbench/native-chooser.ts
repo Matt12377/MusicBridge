@@ -360,7 +360,7 @@ export function createLocalWorkbenchDirectoryMainBridge(options:{
  const tokens=new WeakMap<object,DirectoryUiEntry>(),entries=new Map<string,DirectoryMainEntry>(),cancelledEntries=new Map<string,DirectoryMainEntry>(),approved=new WeakMap<object,DirectoryMainEntry>(),uses=new Map<string,DirectoryUiEntry>();let closed=false;
  const same=(a:unknown,b:unknown)=>directoryDigest(a)===directoryDigest(b);
  async function live(context:LocalWorkbenchMainContext|LocalWorkbenchMainPreparationContext):Promise<LocalWorkbenchRootMainAuthor>{
-  const author=options.currentAuthor();if(closed||!author||author.binding.datasetId!==('datasetId'in context?context.datasetId:context.binding.datasetId)||context.signal.aborted)throw Error('目录原Main作者已撤销。');await context.assertCurrent?.();await author.assertCurrent(author.binding);if(closed||options.currentAuthor()!==author||context.signal.aborted)throw Error('目录原Main作者已改变。');return author
+  const author=options.currentAuthor();if(closed||!author||author.binding.datasetId!==('datasetId'in context?context.datasetId:context.binding.datasetId)||context.signal.aborted)throw Error('目录原Main作者已撤销。');await context.assertCurrent?.();if(author.assertReadCurrent)await author.assertReadCurrent(author.binding);else await author.assertCurrent(author.binding);if(closed||options.currentAuthor()!==author||context.signal.aborted)throw Error('目录原Main作者已改变。');return author
  }
  async function enter(body:LocalWorkbenchRootMainRequest|import('./workbench-ipc.js').LocalWorkbenchMainRequest,context:LocalWorkbenchMainContext|LocalWorkbenchMainPreparationContext,targetChoiceId?:string):Promise<object|undefined>{
   const family='family'in body?body.family:'workbench';if(family!=='management'&&family!=='workbench')return;

@@ -1294,7 +1294,8 @@ function createCurrentLocalWorkbenchResources(author: LocalWorkbenchRootMainAuth
     &&(!!originalTestPanelHost||isTrustedRendererSender({senderId:panelHost.webContents.id,windowId:panelHost.webContents.id,frameUrl:panelHost.webContents.getURL()}))
   const assertCurrent = async () => {
     if (quitAfterCoreShutdown || localWorkbenchRootMainAuthor !== author || coreSupervisor?.status !== 'ready') throw new CoreIpcError('OUTBOX_SCOPE_MISMATCH', '原整理Main作者已经撤销。')
-    await author.assertCurrent(binding)
+    if (author.assertReadCurrent) await author.assertReadCurrent(binding)
+    else await author.assertCurrent(binding)
     if (quitAfterCoreShutdown || localWorkbenchRootMainAuthor !== author || coreSupervisor?.status !== 'ready') throw new CoreIpcError('OUTBOX_SCOPE_MISMATCH', '原整理Main作者已经撤销。')
   }
   let directoryBridge:ReturnType<typeof createLocalWorkbenchDirectoryMainBridge>

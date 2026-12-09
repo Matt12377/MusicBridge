@@ -1191,7 +1191,8 @@ export async function attachCoreRuntimePort(
     if(isDatasetWorkbenchContextKind(meta.kind))try{localAlbumPhase('context.utility.owner')}catch{}
     if(meta.kind==='context.identity'&&!endpoint.workbenchReadIdentity)throw new DatasetWorkbenchWireError('NOT_READY')
     const read={signal,deadlineAtMs}
-    const identity=await (meta.kind==='context.identity'?endpoint.workbenchReadIdentity!(read):endpoint.workbenchContext(read))
+    const useIdentityBudget=meta.kind==='context.identity'||(meta.kind==='execute'&&deadlineAtMs-performance.now()>DATASET_WORKBENCH_BOUNDS.requestMs&&typeof endpoint.workbenchReadIdentity==='function')
+    const identity=await (useIdentityBudget?endpoint.workbenchReadIdentity!(read):endpoint.workbenchContext(read))
     if(isDatasetWorkbenchContextKind(meta.kind))try{localAlbumPhase('context.utility.endpoint')}catch{}
     if(!isDatasetWorkbenchContext(identity)||identity.datasetId!==prepared.datasetId||identity.epoch!==prepared.epoch||runtime.datasetOwnerEndpoint!==endpoint||mobileClosing||signal.aborted)throw new DatasetWorkbenchWireError('OUTBOX_SCOPE_MISMATCH')
     return {endpoint,identity}
@@ -1221,8 +1222,8 @@ export async function attachCoreRuntimePort(
       const body=item.assembly.accept(raw);if(body===undefined)return
       if(datasetWorkbenchSha(datasetWorkbenchJson(body))!==item.meta.requestSha256||item.meta.kind==='execute'&&!isDatasetWorkbenchRequest(body)||item.meta.kind==='owner'&&!isDatasetWorkbenchOwnerRequest(body)||isDatasetWorkbenchContextKind(item.meta.kind)&&(!isRecord(body)||Reflect.ownKeys(body).length!==0))throw new DatasetWorkbenchWireError('INVALID_IPC_REQUEST')
       const flight=item;flight.deadlineAtMs=datasetWorkbenchExecutionDeadline(item.meta,body,item.receivedAtMs,item.startedAtMs);flight.running=true
-      // 空正文身份读通过原闭集和首次时钟核验后，只切换到原expiry的剩余时间；未组装帧仍限2秒。
-      if(flight.meta.kind==='context.identity'||flight.meta.kind==='execute'&&datasetWorkbenchRequestMs(body)===DATASET_WORKBENCH_BOUNDS.libraryRemoveMs){
+      // 空正文身份读及拥有扩展预算的管理命令通过原闭集和首次时钟核验后，切换到原expiry的剩余时间；未组装帧仍限2秒。
+      if(flight.meta.kind==='context.identity'||flight.meta.kind==='execute'&&datasetWorkbenchRequestMs(body)>DATASET_WORKBENCH_BOUNDS.requestMs){
         clearTimeout(flight.timer)
         flight.timer=setTimeout(()=>{flight.controller.abort();wbFailure(flight,'TIMEOUT')},Math.max(1,flight.deadlineAtMs-performance.now()))
       }

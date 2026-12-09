@@ -77,7 +77,8 @@ export function createUtilitySourceWritesBridge(parent: SourceWritesUtilityPort)
         assertSourceWorkbenchReadersReplyForRequest(r,q);readersPending.delete(r.requestId);relay!.postMessage(r);return;
       }
       if(isSourceWorkbenchDirectoryWire(data.value,'registration-request')){
-        const q=captureSourceWorkbenchDirectoryRegistrationRequest(data.value);if(q.sequence!==lastDirectoryRegistrationSequence+1||directoryRegistrations.size>=4||directoryRegistrations.has(q.requestId)||q.expiresAtMs<=Date.now()||q.expiresAtMs>Date.now()+2000)throw Error('目录登记原请求无效。');lastDirectoryRegistrationSequence=q.sequence;directoryRegistrations.set(q.requestId,q);relay!.postMessage(q);return;
+        const now=Date.now();for(const [id,item]of directoryRegistrations)if(now>=item.expiresAtMs)directoryRegistrations.delete(id);
+        const q=captureSourceWorkbenchDirectoryRegistrationRequest(data.value);if(q.sequence!==lastDirectoryRegistrationSequence+1||directoryRegistrations.size>=4||directoryRegistrations.has(q.requestId)||q.expiresAtMs<=now||q.expiresAtMs>now+10_000)throw Error('目录登记原请求无效。');lastDirectoryRegistrationSequence=q.sequence;directoryRegistrations.set(q.requestId,q);relay!.postMessage(q);return;
       }
       if(isSourceWorkbenchDirectoryWire(data.value,'reply')){
         const r=captureSourceWorkbenchDirectoryReply(data.value),q=directoryPending.get(r.requestId);if(!q||Date.now()>=q.expiresAtMs)throw Error('目录许可回包没有原请求。');assertSourceWorkbenchDirectoryReplyForRequest(r,q);directoryPending.delete(r.requestId);relay!.postMessage(r);return;

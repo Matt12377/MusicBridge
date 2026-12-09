@@ -130,8 +130,8 @@ export function attachDatasetOwnerWorkerPort(port: MessagePort, options: Dataset
       if(item.meta.kind==='execute'&&!isDatasetWorkbenchRequest(body)||item.meta.kind==='owner'&&!isDatasetWorkbenchOwnerRequest(body)||!['execute','owner'].includes(item.meta.kind)&&(!ownerRecord(body)||Reflect.ownKeys(body).length!==0))throw new DatasetWorkbenchWireError('INVALID_IPC_REQUEST')
       if(item.meta.kind==='drain'&&(!bootCommitted||item.meta.epoch!==epoch||item.meta.datasetId!==boundDatasetId||!domain?.closeWorkbench))throw new DatasetWorkbenchWireError('NOT_READY')
       const flight=item;flight.deadlineAtMs=datasetWorkbenchExecutionDeadline(item.meta,body,item.receivedAtMs,item.startedAtMs);flight.running=true
-      // 身份读也只在合法空正文完成后按原expiry重装剩余计时，不能从现在另给20秒。
-      if(flight.meta.kind==='context.identity'||flight.meta.kind==='drain'||flight.meta.kind==='execute'&&datasetWorkbenchRequestMs(body)===DATASET_WORKBENCH_BOUNDS.libraryRemoveMs){
+      // 身份读、drain 以及拥有扩展预算的管理命令（remove/read/import.confirm/watch.set）在合法正文完成后按原expiry重装剩余计时。
+      if(flight.meta.kind==='context.identity'||flight.meta.kind==='drain'||flight.meta.kind==='execute'&&datasetWorkbenchRequestMs(body)>DATASET_WORKBENCH_BOUNDS.requestMs){
         clearTimeout(flight.timer)
         flight.timer=setTimeout(()=>{flight.controller.abort();wbFailure(flight,'TIMEOUT')},Math.max(1,flight.deadlineAtMs-performance.now()))
       }
@@ -177,8 +177,8 @@ export function attachDatasetOwnerWorkerPort(port: MessagePort, options: Dataset
     try{if(sourceActor&&consumeSourceWritesLyricsGrantReply(sourceActor,raw))return;}catch{sourcePort?.close();return;}
     if(isSourceWorkbenchDirectoryWire(raw,'registration-request')){
       let q:import('./source-writes-authority.js').SourceWorkbenchDirectoryRegistrationRequest;try{q=captureSourceWorkbenchDirectoryRegistrationRequest(raw)}catch{sourcePort?.close();return;}
-      const controller=new AbortController(),deadlineAtMs=performance.now()+Math.min(2000,q.expiresAtMs-Date.now());
-      if(q.sequence!==directoryRegistrationSequence+1||q.expiresAtMs<=Date.now()||q.expiresAtMs>Date.now()+2000){sourcePort?.close();return;}directoryRegistrationSequence=q.sequence;
+      const controller=new AbortController(),deadlineAtMs=performance.now()+Math.min(10_000,q.expiresAtMs-Date.now());
+      if(q.sequence!==directoryRegistrationSequence+1||q.expiresAtMs<=Date.now()||q.expiresAtMs>Date.now()+10_000){sourcePort?.close();return;}directoryRegistrationSequence=q.sequence;
       const abort=()=>controller.abort();sourcePort?.once('close',abort);const timer=setTimeout(abort,Math.max(1,deadlineAtMs-performance.now()));let response:unknown;
       try{
         const actual=domain as (OwnedDatasetDomain&Partial<SourceWorkbenchDirectoryOwnerDomain>)|undefined;

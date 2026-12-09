@@ -1188,9 +1188,11 @@ export function createLocalWorkbenchManagementBoundary<E>(options: LocalWorkbenc
     let timer: ReturnType<typeof setTimeout> | undefined
     const armDeadline = () => { timer = setTimeout(() => { controller.abort(); rejectTimeout(new LocalWorkbenchMainBoundaryError('TIMEOUT', '原操作尚未确认，请按原session/command/body只读核对。')) }, Math.max(1, deadlineAtMs - performance.now())) }
     if (!human) armDeadline()
+    const readIdentityOk = original.request.family === 'management' && (original.request.command === 'library.read' || original.request.command === 'library.operation.read' || original.request.command === 'library.import.prepare' || original.request.command === 'library.import.confirm' || original.request.command === 'library.watch.set')
     const assertCurrent = async () => {
       inspect(event, author, binding, deadlineAtMs, controller)
-      await author.assertCurrent(binding)
+      if (readIdentityOk && author.assertReadCurrent) await author.assertReadCurrent(binding)
+      else await author.assertCurrent(binding)
       inspect(event, author, binding, deadlineAtMs, controller)
     }
     const prepared: LocalWorkbenchMainPreparationContext = { binding, signal: controller.signal, assertCurrent }
@@ -1222,8 +1224,8 @@ export function createLocalWorkbenchManagementBoundary<E>(options: LocalWorkbenc
         result = removalId?await traceLibraryRemoval('main.execute',removalId,()=>author.request(request, { binding, signal: controller.signal, deadlineAtMs })):await author.request(request, { binding, signal: controller.signal, deadlineAtMs })
       }
       }
-      // 人工等待不计入Owner的原2000ms；只有选择/输入实际结束且原身份仍有效才开始最终回核。
-      if (human) { deadlineAtMs = performance.now() + 2_000; armDeadline() }
+      // 人工等待不计入Owner的原期限；只有选择/输入实际结束且原身份仍有效才开始最终回核。
+      if (human) { deadlineAtMs = performance.now() + (original.request.family === 'management' && original.request.command === 'library.import.prepare' ? DATASET_WORKBENCH_BOUNDS.drainMs : 2_000); armDeadline() }
       if(removalId)await traceLibraryRemoval('main.result',removalId,assertCurrent);else await assertCurrent()
       if (!mainFamilyResult(original.request, result, binding.datasetId)) return mainBoundaryFailure('INVALID_IPC_RESPONSE', '原整理结果身份或公开字段无效。')
       if (request.family === 'lyrics') await options.observeLyricsResult?.(request, result as LocalWorkbenchRootMainResult, prepared)
