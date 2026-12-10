@@ -376,6 +376,7 @@ export interface MousaDaily35CommandPayloads {
   'mousaDaily35.getIssue': {
     timeZone?: string;
     targetClient?: 'desktop' | 'mobile' | 'roon';
+    refresh?: boolean;
   };
   'mousaDaily35.submitFeedback': {
     events: readonly MousaFeedbackEventInput[];
@@ -594,7 +595,8 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
       return payload.force === undefined || typeof payload.force === 'boolean';
     case 'mousaDaily35.getIssue':
       return isOptionalString(payload.timeZone, 128)
-        && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon');
+        && (payload.targetClient === undefined || payload.targetClient === 'desktop' || payload.targetClient === 'mobile' || payload.targetClient === 'roon')
+        && (payload.refresh === undefined || typeof payload.refresh === 'boolean');
     case 'mousaDaily35.submitFeedback':
       return Array.isArray(payload.events) && payload.events.length <= 100 && payload.events.every(isMousaFeedbackEventInput)
         && isOptionalString(payload.timeZone, 128)

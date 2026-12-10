@@ -599,6 +599,7 @@ export class MousaDaily35Service {
     timeZone?: string | undefined;
     targetClient?: 'desktop' | 'mobile' | 'roon' | undefined;
     skipExternalSync?: boolean | undefined;
+    refresh?: boolean | undefined;
   } = {}): Promise<MousaDaily35Issue> {
     const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     const timeZone = resolveValidTimeZone(options.timeZone);
@@ -627,13 +628,16 @@ export class MousaDaily35Service {
     // Audit #R04: 无论命中缓存还是合流在途生成，返回前均按 targetClient 保证每条槽位均可播！
     const targetClient = options.targetClient ?? 'desktop';
     const liveIndexVersion = this.audioIndex?.indexVersion;
+    const forceRefresh = options.refresh === true;
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
     const shouldUpgradeUnindexed = Boolean(existing && !existing.indexVersion && liveIndexVersion);
-    if (existing && !shouldUpgradeUnindexed) {
+    if (existing && !shouldUpgradeUnindexed && !forceRefresh) {
       return this.enrichIssueArtwork(this.adaptIssueForTargetClient(existing, targetClient));
     }
 
-    const flightKey = `${accountDomain}::${recommendationDate}`;
+    const flightKey = forceRefresh
+      ? `${accountDomain}::${recommendationDate}::refresh:${existing?.revision ?? 0}`
+      : `${accountDomain}::${recommendationDate}`;
     const pending = this.inFlightIssues.get(flightKey);
     if (pending) {
       return this.enrichIssueArtwork(this.adaptIssueForTargetClient(await pending, targetClient));
@@ -676,10 +680,15 @@ export class MousaDaily35Service {
 
       try {
         const blockedIds = this.store.getBlockedRecordingIds(accountDomain);
-        const cooldownIds = this.store.getRecentRecommendedRecordingIds(
+        const cooldownIds = new Set(this.store.getRecentRecommendedRecordingIds(
           accountDomain,
           nowMs - COOLDOWN_DAYS * 86_400_000,
-        );
+        ));
+        if (forceRefresh && existing) {
+          for (const item of existing.items) {
+            cooldownIds.add(item.recording.recordingId);
+          }
+        }
         const recentActivity = this.store.getRecentLearningActivity(
           accountDomain,
           nowMs - RECENT_ACTIVITY_DAYS * 86_400_000,
@@ -689,6 +698,7 @@ export class MousaDaily35Service {
           accountDomain,
           nowMs - 30 * 86_400_000,
         );
+        const refreshRevision = forceRefresh ? (existing ? existing.revision + 1 : 1) : undefined;
 
         const plan = await generateDaily35Plan({
           store: this.store,
@@ -706,6 +716,7 @@ export class MousaDaily35Service {
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
           nowMs,
+          ...(refreshRevision !== undefined ? { refreshRevision } : {}),
           ...(this.neteaseRecallBudgetMs !== undefined ? { neteaseRecallBudgetMs: this.neteaseRecallBudgetMs } : {}),
           ...(this.neteasePerCallTimeoutMs !== undefined ? { neteasePerCallTimeoutMs: this.neteasePerCallTimeoutMs } : {}),
         });
@@ -732,8 +743,8 @@ export class MousaDaily35Service {
         }
 
         return this.store.saveIssue({
-          // Audit #R07: Keep existing issueId on in-place acoustic upgrade!
-          issueId: shouldUpgradeUnindexed && existing ? existing.issueId : `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
+          // Audit #R07: Keep existing issueId on in-place acoustic upgrade or explicit refresh!
+          issueId: (shouldUpgradeUnindexed || forceRefresh) && existing ? existing.issueId : `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
           accountDomain,
           recommendationDate,
           timeZone,
@@ -742,6 +753,7 @@ export class MousaDaily35Service {
           targetCount: MOUSA_DAILY35_TARGET_COUNT,
           indexVersion: plan.indexVersion,
           replaceIfUnindexed: shouldUpgradeUnindexed,
+          replaceExisting: forceRefresh,
           generatedAt: nowMs,
           items: plan.items,
           backupPool: plan.backupPool,

@@ -151,7 +151,15 @@ export function createUtilityLocalAlbumArtworkBridge(port:UtilityPort,current:()
       if(!isLocalAlbumArtworkMainRequest(raw))return Promise.reject(error(id,'INVALID_IPC_REQUEST'));
       const request=structuredClone(raw);
       return new Promise((resolve,reject)=>{
-        const expire=(code:'TIMEOUT'|'CANCELLED')=>{const entry=pending.get(id);if(!entry)return;clearTimeout(entry.timer);entry.detach();pending.delete(id);cancel(request);if(expired.size>=32){fail(error(id,'TIMEOUT'));onFatal();}else expired.set(id,localAlbumArtworkMainReference(request));reject(error(id,code));};
+        const expire=(code:'TIMEOUT'|'CANCELLED')=>{
+          const entry=pending.get(id);if(!entry)return;
+          clearTimeout(entry.timer);entry.detach();pending.delete(id);cancel(request);
+          const now=Date.now();
+          for(const [expiredId,ref]of expired){if(ref.expiresAtMs+30_000<now)expired.delete(expiredId);}
+          if(expired.size>=32){fail(error(id,'TIMEOUT'));onFatal();}
+          else expired.set(id,localAlbumArtworkMainReference(request));
+          reject(error(id,code));
+        };
         const abort=()=>expire('CANCELLED'),detach=()=>scope.signal?.removeEventListener('abort',abort),timer=setTimeout(()=>expire('TIMEOUT'),Math.max(1,request.expiresAtMs-Date.now()));
         pending.set(id,{request,timer,resolve,reject,detach});scope.signal?.addEventListener('abort',abort,{once:true});
         try{port.postMessage(request);if(scope.signal?.aborted)abort();}catch(reason){clearTimeout(timer);detach();pending.delete(id);reject(reason);fail(reason);onFatal();}
@@ -411,6 +419,7 @@ async function dispatch(
       return runtime.mousaDaily35.getDaily35Issue({
         timeZone: p.timeZone,
         targetClient: p.targetClient ?? 'desktop',
+        ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
       });
     }
     case 'mousaDaily35.submitFeedback': {
@@ -1845,7 +1854,8 @@ export async function runCoreUtilityProcess(
             if (relocationPort === port || relocationPort === privatePort) throw new Error('搬迁物理端口不能复用其它域。');
             relocationBridge = createUtilityRelocationBridge(relocationPort as RelocationUtilityPort);
           }
-          const source = createDatasetOwner({ projection: project as DatasetOwnerProjectionHandler,...(localWorkbenchNative ? { localWorkbenchNative } : {}),...(sourceWritesBridge ? { privateSourceWritesPort: sourceWritesBridge.port } : {}), ...(relocationBridge ? { privateRelocationMainPort: relocationBridge.port } : {}), onFatal: (_error, drainOwner) => {
+          const source = createDatasetOwner({ projection: project as DatasetOwnerProjectionHandler,...(localWorkbenchNative ? { localWorkbenchNative } : {}),...(sourceWritesBridge ? { privateSourceWritesPort: sourceWritesBridge.port } : {}), ...(relocationBridge ? { privateRelocationMainPort: relocationBridge.port } : {}), onFatal: (fatalReason, drainOwner) => {
+            try { process.stderr.write(`[MB_CORE_FATAL] dataset-owner fatal: ${String(fatalReason)}\n`); } catch { /* ignore */ }
             sourceWritesBridge?.close();
             relocationBridge?.close();
             if (drainOwner && !fatalOwnerDrain) {
@@ -1856,11 +1866,25 @@ export async function runCoreUtilityProcess(
             projectionGateway?.close();
             lyricsProviderBridge?.close(); nameProviderBridge?.close(); albumArtworkBridge?.close();
             datasetOwnerEndpoint?.sealLocalSources?.();
-            // 先封派发，再join自有FD；退出不能抢在阻塞读取静止之前。
+            // 先封派发，再join自有FD；同时对 fatalOwnerDrain 施加 10 秒安全上限，
+            // 防止异常关库卡死导致 Core 进程僵死而无法触发 Supervisor 自动重启。
             void Promise.resolve().then(async () => {
               try { if (runtime) await runtime.shutdown(); else await datasetOwnerEndpoint?.close(); }
               catch { /* 原失败回执仍是失败；它不能替代实际线程退出。 */ }
-              if (fatalOwnerDrain) await fatalOwnerDrain;
+              if (fatalOwnerDrain) {
+                let drainTimer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await Promise.race([
+                    fatalOwnerDrain,
+                    new Promise<void>(resolve => {
+                      drainTimer = setTimeout(resolve, 10_000);
+                      drainTimer.unref?.();
+                    }),
+                  ]);
+                } finally {
+                  if (drainTimer) clearTimeout(drainTimer);
+                }
+              }
             }).then(() => process.exit(72), () => process.exit(72));
           } });
           // 在能力准入前登记来源；同步拒绝配置时也必须清理已创建的 Node Owner。
@@ -2061,7 +2085,17 @@ export async function runCoreUtilityProcess(
         let cleanupSucceeded = false;
         try { await datasetOwnerEndpoint?.close(); cleanupSucceeded = true; } catch { /* 保留未确认关闭，不把启动失败冒充静止。 */ }
         if (fatalOwnerDrain) {
-          try { await fatalOwnerDrain; } catch { /* 保留 fatal 结论，不提升为正常关闭。 */ }
+          let drainTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              fatalOwnerDrain,
+              new Promise<void>(resolve => {
+                drainTimer = setTimeout(resolve, 10_000);
+                drainTimer.unref?.();
+              }),
+            ]);
+          } catch { /* 保留 fatal 结论，不提升为正常关闭。 */ }
+          finally { if (drainTimer) clearTimeout(drainTimer); }
         }
         projectionGateway?.close();
         lyricsProviderBridge?.close(); nameProviderBridge?.close(); albumArtworkBridge?.close();

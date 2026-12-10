@@ -2246,10 +2246,11 @@ function registerIpcHandlers(
   )
   registerPerformanceHandler('mousaDaily35:get-issue', (event, payload: unknown) =>
     invokeCore(event, () => {
-      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { timeZone?: string; targetClient?: 'desktop' | 'mobile' | 'roon' }
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { timeZone?: string; targetClient?: 'desktop' | 'mobile' | 'roon'; refresh?: boolean }
       return supervisor.request('mousaDaily35.getIssue', {
         ...(typeof p.timeZone === 'string' ? { timeZone: p.timeZone } : {}),
         targetClient: p.targetClient ?? 'desktop',
+        ...(typeof p.refresh === 'boolean' ? { refresh: p.refresh } : {}),
       })
     }),
   )

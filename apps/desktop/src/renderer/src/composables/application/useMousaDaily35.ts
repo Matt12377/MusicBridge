@@ -356,7 +356,7 @@ export function useMousaDaily35(
     return 'desktop'
   }
 
-  async function loadDaily35(): Promise<void> {
+  async function loadDaily35(forceRefresh = false): Promise<void> {
     const api = getApi()
     if (!api) return
     daily35Loading.value = true
@@ -366,7 +366,7 @@ export function useMousaDaily35(
       // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
       const targetClient = await resolveDesktopTargetClient()
       const [issue] = await Promise.all([
-        api.getIssue({ timeZone, targetClient }),
+        api.getIssue({ timeZone, targetClient, ...(forceRefresh ? { refresh: true } : {}) }),
         loadProfileSummary(),
       ])
       daily35Issue.value = issue

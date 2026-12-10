@@ -65,6 +65,7 @@ export function createDatasetOwnerClient(options: DatasetOwnerClientOptions): Da
   const ownerRangeHops = new Map<string, NonNullable<ReturnType<typeof captureMobileRangeWindowOwnerHop>>>();
   const projectionFlights=new Map<string,{request:DatasetOwnerProjectionRequest;controller:AbortController}>();
   const projectionRetired=new Map<string,{epoch:string;expiresAtMs:number}>();
+  const isScanReadTeardownCommand=(command:unknown):boolean=>command==='scanReadAcquire'||command==='scanReadWatchRevocation'||command==='scanReadRelease'||command==='scanReadStatus'||command==='scanReadBudget';
   let sequence = 0;
   type WorkbenchPending = {meta:DatasetWorkbenchMeta;request:DatasetWorkbenchRequest|DatasetWorkbenchOwnerRequest|null;assembly:ReturnType<typeof createDatasetWorkbenchAssembler>;timer:NodeJS.Timeout;expired:boolean;detach():void;resolve(value:unknown):void;reject(error:unknown):void;settle():void;quiet:Promise<void>;contextStage?:Parameters<typeof localAlbumPhase>[0];contextTrace?:LocalAlbumNodeContext;contextResult?:DatasetWorkbenchContext|undefined;contextSignal?:AbortSignal|undefined}
   let workbenchEverReady=false
@@ -177,7 +178,11 @@ export function createDatasetOwnerClient(options: DatasetOwnerClientOptions): Da
     if (failed) return;
     albumReadRevocation?.revoke();
     failed = true; sealLocalSources();
-    for(const flight of projectionFlights.values())flight.controller.abort();
+    for(const flight of projectionFlights.values()){
+      // 扫描准入通道（scanRead*）须由 scanReadAdmission.close() 正常返回 admission-closed/released 完成收口，
+      // 不可用 controller.abort() 把合法收口改写成 TIMEOUT 导致 localScan 抛出 ScanFatal 拒绝关闭。
+      if(!isScanReadTeardownCommand(flight.request.command))flight.controller.abort();
+    }
     for (const item of pending.values()) item.reject(new DatasetOwnerTransportError(item.sent ? 'unknown' : 'not-sent', item.publicId, item.command));
     pending.clear();
     for(const [id,item] of workbenchPending){item.reject(new DatasetWorkbenchWireError('NOT_READY'));wbQuiet(id,item)}
@@ -249,13 +254,41 @@ export function createDatasetOwnerClient(options: DatasetOwnerClientOptions): Da
       response = { version: DATASET_OWNER_PROTOCOL_VERSION, type: 'projection-response', epoch, projectionRequestId: message.projectionRequestId, ok: false, failure };
     }
     if(timer)clearTimeout(timer);projectionFlights.delete(message.projectionRequestId);
-    if(expiresAtMs!==undefined){projectionRetired.set(message.projectionRequestId,{epoch:message.epoch,expiresAtMs});if(projectionRetired.size>32)projectionRetired.delete(projectionRetired.keys().next().value!);}
-    if (failed || exited) return;
+    if(expiresAtMs!==undefined){projectionRetired.set(message.projectionRequestId,{epoch:message.epoch,expiresAtMs});if(projectionRetired.size>512)projectionRetired.delete(projectionRetired.keys().next().value!);}
+    if (exited) return;
+    if (failed) {
+      // 故障收口期仍把已收尾的 projection-response 回传给 Worker，避免 localScan/artwork 永久挂起导致 fatalDrain 僵死。
+      try { worker.postMessage(response); } catch { /* 故障收口期忽略发送失败 */ }
+      return;
+    }
     try { worker.postMessage(response); } catch { fatal('post-failed'); }
   }
 
   function receive(message: unknown): void {
-    if (failed || exited) return;
+    if (exited) return;
+    if (failed) {
+      // 故障进入 fatalDrain 后，若 Worker 正在关闭 localScan/artwork 并发起 scanReadRelease/watch/acquire 或其他投影，
+      // 必须给予明确收口回执（scanRead 走已关闭的 admission 返回 admission-closed/released，其余返回 NOT_READY），
+      // 否则 Worker 的 domain.close() 会无限挂起，导致 Core 僵死且无法触发 Supervisor 自动重启。
+      if (isDatasetOwnerProjectionRequest(message) && message.epoch === epoch) {
+        if (isScanReadTeardownCommand(message.command)) {
+          if (!projectionFlights.has(message.projectionRequestId) && !projectionRetired.has(message.projectionRequestId)) {
+            void project(message);
+          }
+          return;
+        }
+        const failReply: DatasetOwnerProjectionResponse = {
+          version: DATASET_OWNER_PROTOCOL_VERSION,
+          type: 'projection-response',
+          epoch,
+          projectionRequestId: message.projectionRequestId,
+          ok: false,
+          failure: responseFailure(message.projectionRequestId, 'NOT_READY', '领域所有者正在故障收口。'),
+        };
+        try { worker.postMessage(failReply); } catch { /* 故障收口期忽略发送失败 */ }
+      }
+      return;
+    }
     if (isMobileRangeWindowOwnerWire(message, 'mobile-range-window-owner')) {
       const frame = copyMobileRangeWindowOwnerFrame(message);
       if (frame) ownerRangeHops.get(frame.frame.id)?.accept(frame);

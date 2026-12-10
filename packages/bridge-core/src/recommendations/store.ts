@@ -1180,6 +1180,7 @@ export class RecommendationsStore {
     targetCount: number;
     indexVersion?: string | undefined;
     replaceIfUnindexed?: boolean | undefined;
+    replaceExisting?: boolean | undefined;
     generatedAt: number;
     items: readonly {
       slotIndex: number;
@@ -1204,8 +1205,8 @@ export class RecommendationsStore {
       let nextRevision = 1;
       let upgradingInPlace = false;
       if (existing) {
-        if (input.replaceIfUnindexed && !existing.index_version && input.indexVersion) {
-          // Audit #R07: Preserve the EXACT SAME `issue_id` on same-day acoustic index upgrade,
+        if (input.replaceExisting || (input.replaceIfUnindexed && !existing.index_version && input.indexVersion)) {
+          // Audit #R07: Preserve the EXACT SAME `issue_id` on same-day acoustic index upgrade or explicit user refresh,
           // archive old revision's slot->recording map for delayed offline feedback, and bump revision in-place!
           effectiveIssueId = existing.issue_id;
           nextRevision = existing.revision + 1;

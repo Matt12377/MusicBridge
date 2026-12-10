@@ -161,7 +161,7 @@ function toggleReason(slotIndex: number): void {
           <button type="button" class="primary-button" :disabled="!props.issue?.items.length" @click="emit('play-all', false)">
             <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
           </button>
-          <button type="button" class="apple-circle-action" aria-label="刷新今日私藏" title="刷新" :disabled="props.loading" @click="emit('refresh')">
+          <button type="button" class="apple-circle-action" aria-label="换一批今日私藏" title="换一批今日私藏" :disabled="props.loading" @click="emit('refresh')">
             <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
           </button>
           <button

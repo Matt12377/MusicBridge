@@ -31,14 +31,22 @@ import {
 import {
   DATASET_WORKBENCH_BOUNDS,
   datasetWorkbenchRequestMs,
+  type DatasetOwnerProjectionHandler,
 } from '../src/collection/dataset-owner-protocol.js';
 import { buildHostWorkerPresets, GENRE_TAXONOMY, isLocalCatalogText } from '@music-bridge/contracts';
 import { AudioLoudnessStore, LoudnessBackgroundScanner } from '../src/audio-engine/loudness-store.js';
 import type { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
 import { inferMissingTrackMetadata } from '../src/governance/path-metadata-parser.js';
 import { sanitizeCatalogTagText, sanitizeTrackFileName } from '../src/governance/cue-splitter.js';
+import { EventEmitter } from 'node:events';
+import { MessageChannel, type Worker } from 'node:worker_threads';
 import { createLocalAlbumArtworkQueue } from '../src/collection/local-album-browser/artwork-background-queue.js';
 import { createLocalAlbumArtworkBackground } from '../src/collection/local-album-browser/artwork-background.js';
+import { createDatasetOwnerClient } from '../src/collection/dataset-owner-client.js';
+import { attachDatasetOwnerWorkerPort } from '../src/collection/dataset-owner-worker.js';
+import { createScanReadAdmission } from '../src/library/scan-read-admission.js';
+import { RecommendationsStore } from '../src/recommendations/store.js';
+import { MousaDaily35Service } from '../src/recommendations/service.js';
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array([val]);
@@ -1649,5 +1657,205 @@ test('Mousa 7.1.12: Artwork background exponentially backs off repeated source-u
     }
   } finally {
     q.close();
+  }
+});
+
+test('Mousa 7.1.13: fatalDrain must settle scanRead projections so active scans close cleanly instead of zombifying Core', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const admission = createScanReadAdmission({ isBusy: () => false, concurrency: 2 });
+  const datasetId = randomUUID();
+  let releaseCalled = false;
+  let closeCompleted = false;
+  let scanTask: Promise<void> | undefined;
+
+  const fakeWorker = Object.assign(new EventEmitter(), {
+    postMessage: (msg: unknown) => port1.postMessage(msg),
+    terminate: async () => 0,
+  }) as unknown as Worker;
+  port1.on('message', msg => fakeWorker.emit('message', msg));
+  port1.once('close', () => fakeWorker.emit('exit', 0));
+  port2.once('close', () => {
+    port1.close();
+  });
+
+  attachDatasetOwnerWorkerPort(port2, {
+    async prepare(_epoch, projection) {
+      return {
+        datasetId,
+        commitBoot() {
+          // Simulate an active scan job holding a scanRead permit and watching revocation
+          scanTask = (async () => {
+            const acquired = await projection.call('scanReadAcquire', {});
+            assert.equal(acquired.status, 'granted');
+            const obs = await projection.call('scanReadWatchRevocation', { permitId: acquired.permitId });
+            assert.equal(obs.reason, 'admission-closed');
+            const rel = await projection.call('scanReadRelease', { permitId: acquired.permitId });
+            assert.equal(rel.released, true);
+            releaseCalled = true;
+          })();
+        },
+        async dispatch() { return {}; },
+        async close(beforeConnectionClose) {
+          await scanTask;
+          await beforeConnectionClose?.();
+          closeCompleted = true;
+        },
+        failureForError(id) {
+          return { version: 1, id, ok: false, error: { code: 'INTERNAL_ERROR', message: 'fail' } };
+        },
+      };
+    },
+  });
+
+  let fatalCount = 0;
+  let ownerRef!: ReturnType<typeof createDatasetOwnerClient>;
+  let drainPromise: Promise<void> | undefined;
+  ownerRef = createDatasetOwnerClient({
+    worker: fakeWorker,
+    projection: (async (command, payload, ctx) => {
+      const scope = { epoch: ctx.epoch, datasetId: ctx.datasetId! };
+      if (command === 'scanReadAcquire') return admission.acquire(scope);
+      if (command === 'scanReadWatchRevocation') return admission.watchRevocation(scope, (payload as { permitId: string }).permitId);
+      if (command === 'scanReadRelease') return admission.release(scope, (payload as { permitId: string }).permitId);
+      throw new Error(`unexpected projection ${command}`);
+    }) as DatasetOwnerProjectionHandler,
+    onFatal: () => {
+      fatalCount++;
+      admission.close();
+      drainPromise = ownerRef.fatalDrain();
+    },
+  });
+
+  await ownerRef.prepare();
+  await ownerRef.commitBoot();
+  // Wait until simulated scan holds the permit and has entered watchRevocation
+  const deadline = Date.now() + 2000;
+  while (admission.resourceCounts().watches === 0 && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(admission.resourceCounts().permits, 1, 'Simulated scan must hold 1 permit');
+
+  // Trigger client-side fatal('protocol-failure') while scan is mid-watchRevocation
+  fakeWorker.emit('message', { version: 1, type: 'malformed-protocol-frame' });
+  assert.equal(fatalCount, 1);
+  assert.ok(drainPromise, 'onFatal must start fatalDrain');
+
+  try {
+    await Promise.race([
+      drainPromise!,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('fatalDrain deadlocked!')), 3000)),
+    ]);
+    assert.equal(releaseCalled, true, 'Active scan must receive admission-closed and complete scanReadRelease');
+    assert.equal(closeCompleted, true, 'domain.close() must finish cleanly');
+    assert.equal(admission.resourceCounts().permits, 0, 'All scan permits must be released');
+  } finally {
+    port1.close();
+    port2.close();
+  }
+});
+
+test('Mousa 7.1.13: worker abandon() must always close port even when domain.close() rejects', async () => {
+  const { port1, port2 } = new MessageChannel();
+  const datasetId = randomUUID();
+  let workerPortClosed = false;
+  port2.once('close', () => { workerPortClosed = true; });
+
+  attachDatasetOwnerWorkerPort(port2, {
+    async prepare() {
+      return {
+        datasetId,
+        commitBoot() {},
+        async dispatch() { return {}; },
+        async close() { throw new Error('simulated close error'); },
+        failureForError(id) {
+          return { version: 1, id, ok: false, error: { code: 'INTERNAL_ERROR', message: 'fail' } };
+        },
+      };
+    },
+  });
+
+  const epoch = randomUUID();
+  const prepared = new Promise<void>(resolve => {
+    port1.once('message', () => resolve());
+  });
+  port1.postMessage({ version: 1, type: 'request', epoch, requestId: randomUUID(), sequence: 1, operation: 'prepare' });
+  await prepared;
+
+  // Send invalid sequence to trigger worker-side protocolFailure() -> abandon()
+  port1.postMessage({ version: 1, type: 'request', epoch, requestId: randomUUID(), sequence: 99, operation: 'commitBoot' });
+
+  const deadline = Date.now() + 2000;
+  while (!workerPortClosed && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+  port1.close();
+  assert.equal(workerPortClosed, true, 'abandon() must close worker port even if closeDomain() rejects');
+});
+
+test('Mousa 7.1.13: Daily35 stays frozen by default and rotates fresh tracks when refresh: true is requested', async () => {
+  const store = new RecommendationsStore(':memory:');
+  try {
+    const tracks = Array.from({ length: 120 }, (_, idx) => ({
+      trackId: `local-t-${idx + 1}`,
+      assetId: `local-a-${idx + 1}`,
+      title: `夜曲测试 ${idx + 1}`,
+      artists: [`测试歌手 ${idx % 30}`],
+      album: `测试专辑 ${Math.floor(idx / 4)}`,
+      year: 1995 + (idx % 10),
+      durationMs: 220_000 + idx * 500,
+      audioFormat: 'FLAC',
+      isCueSegment: false,
+      playableDirect: true,
+    }));
+    const svc = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'local:test-7113',
+      now: () => Date.parse('2026-12-10T04:00:00Z'),
+      localCatalog: {
+        findByArtists: (names, limit) => {
+          const wanted = new Set(names);
+          return tracks.filter(t => t.artists.some(a => wanted.has(a))).slice(0, limit);
+        },
+        findByDecade: (_years, exclude, limit) => tracks.filter(t => !t.artists.some(a => exclude.has(a))).slice(0, limit),
+        sampleDeepCuts: (limit, seedHash) => {
+          const out = [];
+          const start = Math.abs(seedHash) % tracks.length;
+          const stride = 7;
+          for (let i = 0; i < Math.min(limit, tracks.length); i += 1) {
+            out.push(tracks[(start + i * stride) % tracks.length]!);
+          }
+          return out;
+        },
+        listAllPlayableTracks: () => tracks,
+      },
+    });
+
+    // Seed 1 active heart so Daily35 can generate
+    await svc.toggleHeart({
+      title: '测试红心曲',
+      artists: ['测试歌手 0'],
+      album: '红心专辑',
+      sourceKind: 'local',
+      sourceEntityId: 'seed-heart-1',
+      liked: true,
+    });
+
+    const rev1a = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop', skipExternalSync: true });
+    const rev1b = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop', skipExternalSync: true });
+    assert.equal(rev1a.status, 'ready');
+    assert.equal(rev1a.revision, 1);
+    assert.equal(rev1b.revision, 1);
+    assert.equal(rev1a.issueId, rev1b.issueId);
+    assert.deepEqual(rev1a.items.map(i => i.recording.recordingId), rev1b.items.map(i => i.recording.recordingId), 'Default Daily35 must stay frozen');
+
+    const rev2 = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop', skipExternalSync: true, refresh: true });
+    assert.equal(rev2.status, 'ready');
+    assert.equal(rev2.issueId, rev1a.issueId, 'Explicit refresh must preserve issueId in-place');
+    assert.equal(rev2.revision, 2, 'Explicit refresh must bump revision');
+    const rev1Ids = new Set(rev1a.items.map(i => i.recording.recordingId));
+    const freshCount = rev2.items.filter(i => !rev1Ids.has(i.recording.recordingId)).length;
+    assert.ok(freshCount >= 20, `Explicit refresh must rotate in fresh tracks, got ${freshCount} new out of ${rev2.items.length}`);
+  } finally {
+    store.close();
   }
 });

@@ -224,6 +224,7 @@ export async function generateDaily35Plan(options: {
   localCatalog?: LocalCatalogRecallPort | undefined;
   audioIndex?: AudioIndexPort | undefined;
   nowMs: number;
+  refreshRevision?: number | undefined;
   neteaseRecallBudgetMs?: number | undefined;
   neteasePerCallTimeoutMs?: number | undefined;
 }): Promise<Daily35GenerationOutput> {
@@ -277,7 +278,8 @@ export async function generateDaily35Plan(options: {
   const seedYears = seeds.map(s => s.recording.year).filter((y): y is number => y !== undefined);
   const selectedSeeds = selectMultiClusterSeeds(seeds, 8);
   const acousticSeeds = selectMultiClusterSeeds(seeds, 20);
-  const dateSeedHash = deterministicHash(`${options.accountDomain}:${options.recommendationDate}`);
+  const seedSuffix = options.refreshRevision ? `:r${options.refreshRevision}` : '';
+  const dateSeedHash = deterministicHash(`${options.accountDomain}:${options.recommendationDate}${seedSuffix}`);
 
   const candidates = new Map<string, CandidateDraft>();
 
@@ -884,7 +886,8 @@ export async function generateDaily35Plan(options: {
       });
     });
 
-    const deepCuts = localCatalog.sampleDeepCuts(24, dateSeedHash);
+    const deepCutLimit = options.refreshRevision ? 48 : 24;
+    const deepCuts = localCatalog.sampleDeepCuts(deepCutLimit, dateSeedHash);
     deepCuts.forEach((track, idx) => {
       registerLocalTrack(track, 'local-deep-cut', idx, selectedSeeds[0], {
         explore: true,
@@ -962,7 +965,7 @@ export async function generateDaily35Plan(options: {
         : 1.0;
 
     const cooldownFactor = cooldownIds.has(draft.recordingId) ? 0.15 : 1.0;
-    const tieBreak = (deterministicHash(`${options.recommendationDate}:${draft.recordingId}`) % 1000) * 1e-7;
+    const tieBreak = (deterministicHash(`${options.recommendationDate}${seedSuffix}:${draft.recordingId}`) % 1000) * 1e-7;
 
     const finalScore =
       (rrf + recentBoost)
@@ -1008,13 +1011,14 @@ export async function generateDaily35Plan(options: {
     count: number,
     tier: MousaDaily35SlotTier,
     strictArtistCap: boolean,
+    strictCooldown = strictArtistCap,
   ): Array<{ draft: CandidateDraft; tier: MousaDaily35SlotTier; score: number }> => {
     const picked: Array<{ draft: CandidateDraft; tier: MousaDaily35SlotTier; score: number }> = [];
     for (const pool of pools) {
       for (const entry of pool) {
         if (picked.length >= count) return picked;
         if (usedIds.has(entry.draft.recordingId)) continue;
-        if (strictArtistCap && cooldownIds.has(entry.draft.recordingId)) continue;
+        if (strictCooldown && cooldownIds.has(entry.draft.recordingId)) continue;
         const aKey = primaryArtistKey(entry.draft.recording.artists);
         const currentArtistCount = artistCounts.get(aKey) ?? 0;
         if (strictArtistCap && currentArtistCount >= MAX_PER_PRIMARY_ARTIST_SOFT) continue;
@@ -1027,27 +1031,41 @@ export async function generateDaily35Plan(options: {
   };
 
   // 先在软限制（同主艺人 <= 2、避开 28 天冷却）内按 20 / 10 / 5 挑选
-  const pickedCore = pickFrom([corePool, adjacentPool, scored], TARGET_CORE, 'core', true);
-  const pickedAdjacent = pickFrom([adjacentPool, corePool, explorePool, scored], TARGET_ADJACENT, 'adjacent', true);
-  const pickedExplore = pickFrom([explorePool, adjacentPool, scored], TARGET_EXPLORE, 'explore', true);
+  const pickedCore = pickFrom([corePool, adjacentPool, scored], TARGET_CORE, 'core', true, true);
+  const pickedAdjacent = pickFrom([adjacentPool, corePool, explorePool, scored], TARGET_ADJACENT, 'adjacent', true, true);
+  const pickedExplore = pickFrom([explorePool, adjacentPool, scored], TARGET_EXPLORE, 'explore', true, true);
 
   const relaxNeeded = () => MOUSA_DAILY35_TARGET_COUNT - (pickedCore.length + pickedAdjacent.length + pickedExplore.length);
+  // 第一阶段放宽同艺人上限但仍优先避开冷却/上版曲目，确保手动「换一批」优先给出全新曲目
   if (relaxNeeded() > 0) {
-    pickedCore.push(...pickFrom([corePool, scored], Math.min(TARGET_CORE - pickedCore.length, relaxNeeded()), 'core', false));
+    pickedCore.push(...pickFrom([corePool, scored], Math.min(TARGET_CORE - pickedCore.length, relaxNeeded()), 'core', false, true));
   }
   if (relaxNeeded() > 0) {
-    pickedAdjacent.push(...pickFrom([adjacentPool, scored], Math.min(TARGET_ADJACENT - pickedAdjacent.length, relaxNeeded()), 'adjacent', false));
+    pickedAdjacent.push(...pickFrom([adjacentPool, scored], Math.min(TARGET_ADJACENT - pickedAdjacent.length, relaxNeeded()), 'adjacent', false, true));
   }
   if (relaxNeeded() > 0) {
-    pickedExplore.push(...pickFrom([explorePool, scored], Math.min(TARGET_EXPLORE - pickedExplore.length, relaxNeeded()), 'explore', false));
+    pickedExplore.push(...pickFrom([explorePool, scored], Math.min(TARGET_EXPLORE - pickedExplore.length, relaxNeeded()), 'explore', false, true));
   }
   if (relaxNeeded() > 0) {
-    pickedCore.push(...pickFrom([scored], relaxNeeded(), 'core', false));
+    pickedCore.push(...pickFrom([scored], relaxNeeded(), 'core', false, true));
+  }
+  // 第二阶段候选仍不足 35 首时再放宽冷却
+  if (relaxNeeded() > 0) {
+    pickedCore.push(...pickFrom([corePool, scored], Math.min(TARGET_CORE - pickedCore.length, relaxNeeded()), 'core', false, false));
+  }
+  if (relaxNeeded() > 0) {
+    pickedAdjacent.push(...pickFrom([adjacentPool, scored], Math.min(TARGET_ADJACENT - pickedAdjacent.length, relaxNeeded()), 'adjacent', false, false));
+  }
+  if (relaxNeeded() > 0) {
+    pickedExplore.push(...pickFrom([explorePool, scored], Math.min(TARGET_EXPLORE - pickedExplore.length, relaxNeeded()), 'explore', false, false));
+  }
+  if (relaxNeeded() > 0) {
+    pickedCore.push(...pickFrom([scored], relaxNeeded(), 'core', false, false));
   }
 
   // --- 槽位编排：前 10 首必含 >= 1 首探索位，探索位跨天自然轮换并穿插在前/中/后段 ---
   const totalSelected = pickedCore.length + pickedAdjacent.length + pickedExplore.length;
-  const rotationOffset = dayOfYear(options.recommendationDate) % 3;
+  const rotationOffset = (dayOfYear(options.recommendationDate) + (options.refreshRevision ?? 0)) % 3;
   const desiredExplorePositions = [
     3 + rotationOffset,
     10 + rotationOffset,

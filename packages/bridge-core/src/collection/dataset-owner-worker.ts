@@ -347,8 +347,15 @@ export function attachDatasetOwnerWorkerPort(port: MessagePort, options: Dataset
   function abandon(): void {
     failed = true;
     rejectProjections();
-    // 父端断链仍先停止coordinator并等待已发请求，禁止中断数据库事务。
-    void closeDomain().then(() => { detachSealedReceiver(); sourcePort?.close(); relocationPort?.close(); port.close(); }, () => undefined);
+    // 父端断链仍先停止coordinator并等待已发请求，禁止中断数据库事务；
+    // 无论 closeDomain 成功或失败，收口后必须关闭所有物理端口，防止 Worker 线程在 kevent 中永久僵死。
+    const closePorts = (): void => {
+      try { detachSealedReceiver(); } catch { /* ignore */ }
+      try { sourcePort?.close(); } catch { /* ignore */ }
+      try { relocationPort?.close(); } catch { /* ignore */ }
+      try { port.close(); } catch { /* ignore */ }
+    };
+    void closeDomain().then(closePorts, closePorts);
   }
   function protocolFailure(): void {
     if (failed) return;
