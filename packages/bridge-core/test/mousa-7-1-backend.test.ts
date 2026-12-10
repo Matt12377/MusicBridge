@@ -38,6 +38,7 @@ import type { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
 import { inferMissingTrackMetadata } from '../src/governance/path-metadata-parser.js';
 import { sanitizeCatalogTagText, sanitizeTrackFileName } from '../src/governance/cue-splitter.js';
 import { createLocalAlbumArtworkQueue } from '../src/collection/local-album-browser/artwork-background-queue.js';
+import { createLocalAlbumArtworkBackground } from '../src/collection/local-album-browser/artwork-background.js';
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array([val]);
@@ -1580,5 +1581,73 @@ test('Mousa 7.1.11: Artwork queue anti-starvation, parser/taxonomy/splitter hard
     }
   } finally {
     await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Mousa 7.1.12: Artwork background exponentially backs off repeated source-unavailable replies instead of 30s infinite spin', async () => {
+  const q = createLocalAlbumArtworkQueue({ filePath: ':memory:' });
+  try {
+    const dsId = randomUUID();
+    const rootId = randomUUID();
+    const srcRootId = randomUUID();
+    const rev = createHash('sha256').update('rev-7112').digest('hex');
+    const albumKey = `directory-${createHash('sha256').update('unavail-album').digest('hex')}`;
+    const repId = randomUUID();
+    q.setMode(dsId, 'running');
+    q.enqueue(dsId, [{
+      rootId,
+      albumKey,
+      editionId: null,
+      representativeTrackId: repId,
+      revision: rev,
+    }], 10);
+
+    // Simulate 5 prior attempts so the next claim is attempt #6 (> 5 threshold)
+    for (let i = 0; i < 5; i += 1) {
+      const c = q.claim(dsId, 1000);
+      assert.ok(c);
+      q.retry(c!, 1000);
+    }
+
+    const retries: number[] = [];
+    const origRetry = q.retry.bind(q);
+    q.retry = (claim, notBeforeMs) => {
+      retries.push(notBeforeMs);
+      return origRetry(claim, notBeforeMs);
+    };
+
+    const beforeMs = Date.now();
+    const worker = createLocalAlbumArtworkBackground({
+      datasetId: dsId,
+      queue: q,
+      assertCurrent() {},
+      readRootViews: async () => [{
+        root: { id: rootId, sourceRootId: srcRootId, revision: '1', role: 'library' },
+        label: '华语',
+        availability: 'ONLINE',
+      }],
+      readRevision: () => 'catalog-v7112',
+      queryCandidates: async (query) => ({
+        ...query,
+        total: 0,
+        hasMore: false,
+        items: [],
+      }),
+      getArtwork: async (req) => ({ ...req, image: null, status: 'source-unavailable' }),
+    });
+    try {
+      worker.start();
+      const deadline = Date.now() + 3000;
+      while (retries.length === 0 && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      assert.equal(retries.length, 1, 'Attempt #6 must execute and be rescheduled');
+      const delayMs = retries[0]! - beforeMs;
+      assert.ok(delayMs >= 100_000, `Attempt #6 source-unavailable must exponentially back off (>=120s), got ${delayMs}ms`);
+    } finally {
+      await worker.close();
+    }
+  } finally {
+    q.close();
   }
 });

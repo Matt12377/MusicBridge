@@ -1404,14 +1404,15 @@ test('SQL紧凑卡片：超过一万成员仍只保每组一个图源，不触�
 
 test('SQL紧凑卡片：真实字符串超预算整件弃用，同屏障后页不重试且完整counts和冷图保留', t => {
   const deep = Array.from({ length: 19 }, () => 'a'.repeat(200)).join('/')
-  const values = Array.from({ length: 2400 }, (_, index) => track(index + 1, `${deep}/组${index}/01.flac`, { title: '合成曲目', artist: '合成艺人', album: `专辑${index}` }))
+  const longMeta = 'x'.repeat(450)
+  const values = Array.from({ length: 7200 }, (_, index) => track(index + 1, `${deep}/组${index}/01.flac`, { title: '合成曲目', artist: `合成艺人${longMeta}`, album: `专辑${index}${longMeta}` }))
   const f = fixture(t, { tracks: values, roots: [root(1)] }), reader = f.reader(); let builds = 0
   const events: ReturnType<typeof readLibraryOperationLine>[] = [], info = console.info
   console.info = (...args: unknown[]) => { for (const line of args) if (typeof line === 'string') events.push(readLibraryOperationLine(line)) }
   t.after(() => { console.info = info })
   observeSqlExecutions615(t, f.db, execution => { if (execution.phase === 'before' && execution.step === undefined && execution.sql.includes('mb_album_compact_groups')) builds++ })
-  const first = reader.queryAlbums(query({ limit: 1 })), tail = reader.queryAlbums(query({ offset: 2399, limit: 1 })), empty = reader.queryAlbums(query({ offset: 2400, limit: 1 }))
-  for (const page of [first, tail, empty]) { assert.equal(page.total, 2400); assert.equal(page.counts.all, 2400); assert.ok(dto.isLocalAlbumPage(page, page)) }
+  const first = reader.queryAlbums(query({ limit: 1 })), tail = reader.queryAlbums(query({ offset: 7199, limit: 1 })), empty = reader.queryAlbums(query({ offset: 7200, limit: 1 }))
+  for (const page of [first, tail, empty]) { assert.equal(page.total, 7200); assert.equal(page.counts.all, 7200); assert.ok(dto.isLocalAlbumPage(page, page)) }
   assert.equal(first.items.length, 1); assert.equal(tail.items.length, 1); assert.equal(empty.items.length, 0); assert.equal(builds, 1)
   assert.ok(events.some(event => event?.action === 'albums.compact-groups' && event.code === 'CAPACITY' && event.state === 'skipped'))
   const before = f.sqlReads, context = reader.getArtworkContext(artworkRequest(tail.items[0]!))

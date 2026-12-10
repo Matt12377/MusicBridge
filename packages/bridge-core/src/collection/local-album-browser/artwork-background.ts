@@ -84,7 +84,11 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         queue.retry(claim, Date.now())
         logLibraryOperation('artwork', 'artwork.background.item', 'cancelled', { id: claim.id, elapsedMs: performance.now() - began })
       } else if (result.status === 'source-unavailable') {
-        queue.retry(claim, Date.now() + 30_000)
+        // 连续 5 次以内保持 30 秒重试，超过 5 次后指数退避（最长 6 小时），避免不可读/超时专辑每 30 秒无限占用 Dataset Owner
+        const retryDelayMs = claim.attempts <= 5
+          ? 30_000
+          : Math.min(6 * 3600_000, 60_000 * Math.pow(2, Math.min(claim.attempts - 5, 9)))
+        queue.retry(claim, Date.now() + retryDelayMs)
         logLibraryOperation('artwork', 'artwork.background.item', 'skipped', { id: claim.id, code: 'SOURCE_UNAVAILABLE', elapsedMs: performance.now() - began })
       } else {
         // runtime返回ready前必须已完成资源COMMIT；无图也只能来自成功探测。

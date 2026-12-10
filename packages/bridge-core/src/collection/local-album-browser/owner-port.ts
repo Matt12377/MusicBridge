@@ -417,7 +417,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
     })
   }
   async function getArtwork(request: dto.LocalAlbumArtworkRequest, read: LocalAlbumPrivateReadOptions = {}): Promise<dto.LocalAlbumArtworkReply> {
-    const startedAtMs = performance.now(), readDeadlineAtMs = startedAtMs + (read.purpose === 'background' ? 10_000 : 2000)
+    const startedAtMs = performance.now(), readDeadlineAtMs = startedAtMs + (read.purpose === 'background' ? 25_000 : 2000)
     return protect(async () => {
       assertRead(read)
       localAlbumPhase('owner.input'); if (!dto.isLocalAlbumArtworkRequest(request)) return invalid()

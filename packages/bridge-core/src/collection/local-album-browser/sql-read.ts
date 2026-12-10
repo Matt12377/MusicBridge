@@ -164,9 +164,10 @@ interface CompactSnapshot { groups: Map<string, string>; bytes: number; byDirect
 interface ScanCacheOrigin { point: LocalAlbumScanPoint; origin: LocalAlbumScanScopeOrigin; base: string }
 interface CompactEntry extends Omit<DerivedEntry, 'snapshot'> { rootId: string | null; snapshot: CompactSnapshot | null; scan?: ScanCacheOrigin; mobileOrder?: CompactOrder }
 const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
-// 此独立预算只覆盖摘要、键和三ID候选；按字符串四倍及Map开销预留临时JSON拼包。
-// 不提高原Derived、capture、DTO、图片或成员读取上限；超界保存弃缓存哨兵，不能返回缓存前缀。
-const COMPACT_MAX_GROUPS = 16_384, COMPACT_MAX_BYTES = 16 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 64 * 1024 * 1024
+// 面向 10 万～50 万首大型本地发烧曲库（~1.3 万～6.5 万张专辑），避免超过 16 MiB 掉出 Compact 缓存
+// 退化为全库 8 万行同步 SQL 扫描锁死 Dataset Owner 线程（与 384 MiB 启动核验缓存保持充分余量）。
+// 超界仍严格保存弃缓存哨兵，不能返回缓存前缀。
+const COMPACT_MAX_GROUPS = 65_536, COMPACT_MAX_BYTES = 64 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 256 * 1024 * 1024
 // 结构格式或分组UDF语义变化时推进此版本；完整实现身份另由已核启动缓存绑定。
 const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v2'
 interface CompactStartupState {
@@ -255,7 +256,7 @@ interface CueSnapshot {
 interface CueEntry { barrier: string; author: SqlAuthor; rootId: string | null; snapshot: CueSnapshot | null }
 const cueSnapshots = new WeakMap<DatabaseSync, CueEntry>()
 // 只保最新CUE轻量payload及目录归属，不缓存全资产路径；原始CUE、源许可和FD均不进入缓存。
-const CUE_MAX_ITEMS = 65_536, CUE_MAX_BYTES = 8 * 1024 * 1024, CUE_MAX_ALLOCATION = 32 * 1024 * 1024
+const CUE_MAX_ITEMS = 65_536, CUE_MAX_BYTES = 16 * 1024 * 1024, CUE_MAX_ALLOCATION = 64 * 1024 * 1024
 const currentReaders = new WeakMap<DatabaseSync, object>()
 const installedAuthors = new WeakMap<DatabaseSync, { author: SqlAuthor; scope: string; inventory: LocalAlbumSqlScope['lyricsInventory']; artworkInventory: LocalAlbumSqlScope['artworkInventory'] }>()
 /** 仅丢弃被同连接另一SQL作者替换的缓存；不授予读取或写入许可。 */

@@ -119,7 +119,7 @@ test('冷封面预算：超界全弃且保完整fallback，热根/冷根交替�
     if (sql.includes('/* mb_album_compact_groups */')) t.mock.method(statement, 'iterate', function* (...args: unknown[]) {
       allocations++
       const rows = Reflect.apply(iterate, statement, args) as Iterable<Record<string, unknown>>
-      for (const row of rows) yield { ...row, payload: String(row.payload) + ' '.repeat(17 * 1024 * 1024) }
+      for (const row of rows) yield { ...row, payload: String(row.payload) + ' '.repeat(65 * 1024 * 1024) }
     })
     return statement
   })
