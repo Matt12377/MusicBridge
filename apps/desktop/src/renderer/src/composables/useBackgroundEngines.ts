@@ -4,6 +4,7 @@ import type {
   BackgroundEngineSnapshot,
   BackgroundTaskControlAction,
   BackgroundTaskId,
+  MediaAutoPipelineAction,
   TypedIpcEvent,
 } from '@music-bridge/contracts'
 
@@ -18,6 +19,7 @@ export function useBackgroundEngines() {
   const activeCount = computed(() => snapshot.value?.activeCount ?? 0)
   const hasError = computed(() => snapshot.value?.hasError ?? false)
   const acousticModel = computed(() => snapshot.value?.acousticModel ?? null)
+  const autoPipeline = computed(() => snapshot.value?.autoPipeline ?? null)
   const tasks = computed(() => snapshot.value?.tasks ?? [])
   const activeTasks = computed(() => tasks.value.filter(t => t.state === 'running' || t.state === 'yielding' || t.state === 'paused'))
 
@@ -62,7 +64,10 @@ export function useBackgroundEngines() {
               // 已在扫描中的目录忽略冲突，继续其余目录
             }
           }
-          notice.value = started > 0 ? `已启动 ${started} 个在线音乐库的增量扫描` : '所有在线音乐库均已在扫描队列中'
+          notice.value = started > 0 ? `已启动 ${started} 个在线音乐库的增量扫描，扫描完成后将自动补齐新歌` : '所有在线音乐库均已在扫描队列中'
+          if (started > 0) {
+            await window.musicBridgeEngines.controlAutoPipeline({ action: 'arm-after-scan' }).catch(() => undefined)
+          }
         }
         await refresh(true)
         return
@@ -199,6 +204,21 @@ export function useBackgroundEngines() {
     }
   }
 
+  async function controlAutoPipeline(action: MediaAutoPipelineAction): Promise<void> {
+    if (!window.musicBridgeEngines) return
+    busy.value = true
+    error.value = ''
+    try {
+      const res = await window.musicBridgeEngines.controlAutoPipeline({ action })
+      snapshot.value = res.snapshot
+      if (res.message) notice.value = res.message
+    } catch (err) {
+      error.value = err instanceof Error ? err.message : '自动流水线控制失败'
+    } finally {
+      busy.value = false
+    }
+  }
+
   onMounted(() => {
     void refresh(true)
     if (typeof window.musicBridge?.onCoreEvent === 'function') {
@@ -209,7 +229,14 @@ export function useBackgroundEngines() {
       })
     }
     pollTimer = setInterval(() => {
-      if (snapshot.value && (snapshot.value.activeCount > 0 || ['downloading', 'lan_syncing', 'importing', 'verifying'].includes(snapshot.value.acousticModel.state))) {
+      if (
+        snapshot.value && (
+          snapshot.value.activeCount > 0
+          || snapshot.value.autoPipeline?.state === 'running'
+          || snapshot.value.autoPipeline?.state === 'armed_after_scan'
+          || ['downloading', 'lan_syncing', 'importing', 'verifying'].includes(snapshot.value.acousticModel.state)
+        )
+      ) {
         void refresh(true)
       }
     }, 3000)
@@ -234,10 +261,12 @@ export function useBackgroundEngines() {
     activeCount,
     hasError,
     acousticModel,
+    autoPipeline,
     tasks,
     activeTasks,
     refresh,
     controlTask,
+    controlAutoPipeline,
     pickSacdExtractBinary,
     updatePolicy,
     startModelDownload,

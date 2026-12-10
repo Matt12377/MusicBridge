@@ -1322,7 +1322,7 @@ watch(() => currentView.value === 'local-library', active => {
 
 const preparationViewTitle = computed(() => ({
   'local-hub': '本地音乐', 'roon-hub': 'Roon 曲库', 'netease-hub': '网易云音乐',
-  'local-library': '本地音乐', 'library-governance': '曲库治理中心', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'listening-room': '听音室', 'personal-playlists': '个人歌单',
+  'local-library': '本地音乐', 'library-governance': '媒体处理中心', coverdrop: 'CoverDrop', collection: '实物收藏', recording: '录音', 'listening-room': '听音室', 'personal-playlists': '个人歌单',
   'mousa-hearts': '红心歌单', 'mousa-daily35': '今日私藏', 'mousa-local-channel': '本地推荐歌单',
   search: '搜索', liked: '我喜欢的音乐', 'daily-recommendations': '每日推荐', playlists: '歌单',
   'playlist-detail': '歌单', 'roon-albums': '专辑', 'roon-artists': '艺术家', 'roon-genres': '流派',
@@ -1787,7 +1787,7 @@ const backgroundEngines = useBackgroundEngines()
 const smartPlaylist = useSmartPlaylist()
 const focusEnginesNonce = ref(0)
 function openBackgroundEnginesSettings(): void {
-  navigate('settings')
+  navigateCatalogSource({ type: 'library-governance' })
   focusEnginesNonce.value += 1
 }
 async function playSmartPlaylistDraftTracks(tracks: readonly import('@music-bridge/contracts').SmartPlaylistDraftTrack[]): Promise<void> {
@@ -1870,7 +1870,8 @@ async function rescanGovernanceLibrary(): Promise<void> {
       }
     }
     if (started > 0) {
-      showToast(`已启动 ${started} 个本地曲库目录的增量重扫，完成后将自动同步新分轨与新封面`)
+      void backgroundEngines.controlAutoPipeline('arm-after-scan')
+      showToast(`已启动 ${started} 个本地曲库目录的增量扫描，扫完后将自动运行 6 步零写盘处理流水线`)
     } else {
       showToast('本地曲库增量扫描已在进行中')
     }
@@ -3264,6 +3265,8 @@ onUnmounted(() => {
               :sacd-extract-job="libraryGovernance.sacdExtractJob.value"
               :rescanning-library="rescanningGovernanceLibrary"
               :removing-root-id="removingGovernanceRootId"
+              :background-engines="backgroundEngines"
+              :focus-engines-nonce="focusEnginesNonce"
               @back="navigate('settings')"
               @refresh="libraryGovernance.loadHealth(true)"
               @rescan-library="rescanGovernanceLibrary"

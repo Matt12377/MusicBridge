@@ -853,6 +853,15 @@ async function dispatch(
         snapshot: runtime.backgroundEngines.getSnapshot(),
       };
     }
+    case 'backgroundEngines.controlAutoPipeline': {
+      if (!runtime.backgroundEngines) throw new BridgeError('INTERNAL_ERROR', '后台引擎调度中心未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['backgroundEngines.controlAutoPipeline'];
+      const res = await runtime.backgroundEngines.controlAutoPipeline(p.action);
+      return {
+        ...res,
+        snapshot: runtime.backgroundEngines.getSnapshot(),
+      };
+    }
     case 'smartPlaylist.generateDraft': {
       if (!runtime.generateSmartPlaylistDraft) throw new BridgeError('INTERNAL_ERROR', '智能歌单引擎未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['smartPlaylist.generateDraft'];

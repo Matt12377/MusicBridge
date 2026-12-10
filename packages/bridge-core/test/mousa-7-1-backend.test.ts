@@ -1859,3 +1859,132 @@ test('Mousa 7.1.13: Daily35 stays frozen by default and rotates fresh tracks whe
     store.close();
   }
 });
+
+test('Mousa 7.1.15: Media Processing Center 6-stage autoPipeline runs sequentially, uses private-only artwork/lyrics, and arms cleanly after manual scan', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa7115-pipe-'));
+  try {
+    const order: string[] = [];
+    let scanState: 'idle' | 'running' | 'completed' = 'running';
+    let durationState: 'idle' | 'running' | 'completed' = 'idle';
+    let loudnessState: 'idle' | 'running' | 'completed' = 'idle';
+    let artworkState: 'idle' | 'running' | 'completed' = 'idle';
+    let lyricsState: 'idle' | 'running' | 'completed' = 'idle';
+
+    const mgr = new BackgroundEngineManager({
+      dataDir: path.join(tmp, 'data'),
+      modelsDir: path.join(tmp, 'models'),
+      pipelinePollMs: 20,
+      probes: {
+        getLibraryScanStatus: () => ({ state: scanState }),
+        runSafeAutoRules: async () => {
+          order.push('rules-normalize');
+          return { appliedTotal: 12, appliedRules: ['艺人合并 12 首'], summary: '已完成基础规则规整：艺人合并 12 首' };
+        },
+        getAutoPipelinePendingCounts: () => ({
+          rulesPending: 12,
+          durationMissing: 4,
+          loudnessPending: 3,
+          artworkMissing: 2,
+          lyricsMissing: 5,
+        }),
+        getDurationScanStatus: () => ({ state: durationState, current: durationState === 'completed' ? 4 : 0, total: 4 }),
+        controlDurationScan: async (action) => {
+          if (action === 'start') {
+            order.push('duration-scan');
+            durationState = 'running';
+            setTimeout(() => { durationState = 'completed'; }, 25);
+            return true;
+          }
+          durationState = 'idle';
+          return true;
+        },
+        getLoudnessScanStatus: () => ({ state: loudnessState, current: loudnessState === 'completed' ? 3 : 0, total: 3 }),
+        controlLoudnessScan: async (action) => {
+          if (action === 'start') {
+            order.push('loudness-scan');
+            loudnessState = 'running';
+            setTimeout(() => { loudnessState = 'completed'; }, 25);
+            return true;
+          }
+          loudnessState = 'idle';
+          return true;
+        },
+        getArtworkQueueStatus: () => ({ state: artworkState, current: artworkState === 'completed' ? 2 : 0, total: 2 }),
+        startPrivateArtworkBatch: () => {
+          order.push('artwork-batch-private');
+          artworkState = 'running';
+          setTimeout(() => { artworkState = 'completed'; }, 25);
+          return true;
+        },
+        controlArtworkQueue: async () => { artworkState = 'idle'; return true; },
+        getLyricsBatchStatus: () => ({ state: lyricsState, current: lyricsState === 'completed' ? 5 : 0, total: 5 }),
+        startPrivateLyricsBatch: () => {
+          order.push('lyrics-batch-private');
+          lyricsState = 'running';
+          setTimeout(() => { lyricsState = 'completed'; }, 25);
+          return true;
+        },
+        controlLyricsBatch: async () => { lyricsState = 'idle'; return true; },
+      },
+    });
+
+    // 1. Arm after manual scan: stays armed while scan is running, then fires automatically once scan completes
+    const armed = await mgr.controlAutoPipeline('arm-after-scan');
+    assert.equal(armed.ok, true);
+    assert.equal(mgr.getSnapshot().autoPipeline?.state, 'armed_after_scan');
+    await new Promise(r => setTimeout(r, 70));
+    assert.equal(order.length, 0, 'Must NOT start pipeline before manual scan finishes');
+
+    // Finish manual scan -> auto-triggers all 6 stages in order (acoustic-index skipped cleanly because model not installed)
+    scanState = 'completed';
+    const deadline = Date.now() + 4_000;
+    while (mgr.getSnapshot().autoPipeline?.state !== 'completed' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    const snap = mgr.getSnapshot();
+    assert.equal(snap.autoPipeline?.state, 'completed');
+    assert.equal(snap.autoPipeline?.trigger, 'post-scan');
+    assert.equal(snap.autoPipeline?.completedStages, 6);
+    assert.deepEqual(order, [
+      'rules-normalize',
+      'duration-scan',
+      'loudness-scan',
+      'artwork-batch-private',
+      'lyrics-batch-private',
+    ]);
+    const acousticStage = snap.autoPipeline?.stages.find(s => s.id === 'acoustic-index');
+    assert.equal(acousticStage?.state, 'skipped', 'Missing CLAP model skips cleanly instead of failing pipeline');
+
+    // 2. Verify stop cancels cleanly mid-stage
+    durationState = 'idle';
+    let stopCalled = false;
+    const mgr2 = new BackgroundEngineManager({
+      dataDir: path.join(tmp, 'data2'),
+      modelsDir: path.join(tmp, 'models2'),
+      pipelinePollMs: 20,
+      probes: {
+        runSafeAutoRules: () => ({ appliedTotal: 0, appliedRules: [], summary: 'ok' }),
+        getAutoPipelinePendingCounts: () => ({ rulesPending: 0, durationMissing: 10, loudnessPending: 0, artworkMissing: 0, lyricsMissing: 0 }),
+        getDurationScanStatus: () => ({ state: durationState }),
+        controlDurationScan: async (action) => {
+          if (action === 'start') { durationState = 'running'; return true; }
+          if (action === 'stop') { stopCalled = true; durationState = 'idle'; return true; }
+          return false;
+        },
+      },
+    });
+    await mgr2.controlAutoPipeline('start');
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(mgr2.getSnapshot().autoPipeline?.state, 'running');
+    const stopped = await mgr2.controlAutoPipeline('stop');
+    assert.equal(stopped.ok, true);
+    assert.equal(stopCalled, true);
+    assert.equal(mgr2.getSnapshot().autoPipeline?.state, 'stopped');
+
+    mgr.dispose();
+    mgr2.dispose();
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

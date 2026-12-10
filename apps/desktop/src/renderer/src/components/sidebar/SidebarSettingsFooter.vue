@@ -15,18 +15,28 @@ const emit = defineEmits<{
   'open-engines': []
 }>()
 
-const activeCount = computed(() => props.backgroundEngines?.activeCount ?? 0)
+const activeCount = computed(() => {
+  const snap = props.backgroundEngines
+  if (!snap) return 0
+  return snap.activeCount + (snap.autoPipeline?.state === 'running' ? 1 : 0)
+})
 const modelReady = computed(() => props.backgroundEngines?.acousticModel.state === 'ready')
 const engineSummary = computed(() => {
   const snap = props.backgroundEngines
-  if (!snap) return '后台引擎'
-  if (snap.yieldingReason === 'acoustics_measurement') return '测量避让中'
+  if (!snap) return '媒体处理中心'
+  if (snap.yieldingReason === 'acoustics_measurement') return '媒体处理 · 测量避让中'
+  if (snap.autoPipeline?.state === 'running') {
+    return `媒体处理 · 自动 ${snap.autoPipeline.completedStages}/${snap.autoPipeline.totalStages}`
+  }
+  if (snap.autoPipeline?.state === 'armed_after_scan') {
+    return '媒体处理 · 扫完自动运行'
+  }
   if (snap.activeCount > 0) {
     const running = snap.tasks.find(t => t.state === 'running')
-    return running ? `${running.label} ${running.progressPct}%` : `后台 ${snap.activeCount} 项运行中`
+    return running ? `${running.label} ${running.progressPct}%` : `媒体处理 · ${snap.activeCount} 项运行中`
   }
-  if (modelReady.value) return `声学引擎就绪`
-  return '声学模型未配置'
+  if (modelReady.value) return '媒体处理中心 · 就绪'
+  return '媒体处理中心'
 })
 </script>
 
@@ -38,7 +48,7 @@ const engineSummary = computed(() => {
       class="sidebar-engine-pill"
       :class="{ 'is-running': activeCount > 0, 'is-ready': modelReady && activeCount === 0 }"
       :title="engineSummary"
-      aria-label="查看后台引擎与声学模型运行态"
+      aria-label="打开媒体处理中心查看曲库状态与后台引擎"
       @click="emit('open-engines')"
     >
       <span class="sidebar-engine-dot" :class="{ 'is-running': activeCount > 0, 'is-ready': modelReady }"></span>

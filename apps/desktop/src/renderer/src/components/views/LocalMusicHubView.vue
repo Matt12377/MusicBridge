@@ -84,6 +84,16 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
         <h2 id="local-hub-heading">本地音乐</h2>
         <p class="lede">私家无损曲库、个人歌单、每日私藏与纯本地分类精选。</p>
       </div>
+      <button
+        type="button"
+        class="hub-media-center-btn"
+        data-hub-action="library-governance"
+        @click="emit('open-library-governance')"
+      >
+        <SidebarIcon name="settings" :size="14" />
+        <span>媒体处理中心</span>
+        <span aria-hidden="true">→</span>
+      </button>
     </header>
 
     <!-- 区域 1：核心入口 + 私人精选（四卡全景 + 真实封面拼贴） -->
@@ -221,3 +231,32 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
     />
   </section>
 </template>
+
+<style scoped>
+.hub-hero-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.hub-media-center-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.14));
+  background: var(--mb-glass-clear, rgba(255, 255, 255, 0.06));
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.hub-media-center-btn:hover {
+  border-color: var(--mb-accent, #fa2d48);
+  background: color-mix(in srgb, var(--mb-accent, #fa2d48) 12%, transparent);
+}
+</style>

@@ -5,7 +5,6 @@ import AppearanceSettings from './AppearanceSettings.vue'
 import CollectionReadonlySettings from './CollectionReadonlySettings.vue'
 import LocalLibrarySettings from './LocalLibrarySettings.vue'
 import LocalAiSettings from './LocalAiSettings.vue'
-import AcousticEngineSettings from './AcousticEngineSettings.vue'
 import type { LocalWorkbenchLibrary } from '../../composables/application/local-library-workbench/library.js'
 import type { useLocalRelocationPlans } from '../../composables/application/useLocalRelocationPlans.js'
 import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
@@ -195,7 +194,7 @@ onMounted(() => {
       <button type="button" class="back-link" @click="emit('close-studio')">‹ 返回音乐库设置</button>
       <div class="settings-studio-content"><slot name="coverdrop" /></div>
     </div>
-    <div v-else-if="props.governanceOpen" id="settings-pane-library" class="settings-governance-host" aria-label="音乐库的曲库治理中心">
+    <div v-else-if="props.governanceOpen" id="settings-pane-library" class="settings-governance-host" aria-label="音乐库的媒体处理中心">
       <slot name="governance" />
     </div>
     <div v-else class="settings-shell">
@@ -240,40 +239,16 @@ onMounted(() => {
 
         <div v-else-if="activeCategory === 'library'" id="settings-pane-library" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-library">
           <fieldset v-if="servicesStarted" class="settings-service-controls" data-settings-service-controls :disabled="!servicesReady" :inert="!servicesReady" :aria-describedby="servicesReady ? undefined : 'settings-service-status'" aria-label="音乐库服务操作">
-            <article class="settings-card settings-glass-panel settings-maintenance-card" aria-label="曲库治理与封面工作台">
+            <article class="settings-card settings-glass-panel settings-maintenance-card" aria-label="媒体处理中心">
               <div class="settings-row">
                 <div class="settings-row-copy">
-                  <h4>曲库治理中心 <span class="settings-subtle-badge">主力推荐</span></h4>
-                  <p>整轨无损分轨（WAV 直切不转 FLAC）、乱码还原、艺人合并、多版本首选锁定、高置信批量补封面与同步歌词、双机 NAS 快照同步。</p>
+                  <h4>媒体处理中心 <span class="settings-subtle-badge">曲库状态与全部引擎</span></h4>
+                  <p>一站式查看本地音乐库处理状态、手动扫描新歌、6 步自动后台流水线（时长 / 响度 / 声学流派 / 封面 / 歌词）、整轨无损分轨与 SACD 解包。</p>
                 </div>
-                <button type="button" class="primary-button" data-settings-action="open-governance" @click="emit('open-governance')">打开曲库治理中心</button>
-              </div>
-              <div class="settings-row settings-row-divider">
-                <div class="settings-row-copy">
-                  <h4>CoverDrop 工作台 <span class="settings-subtle-badge">旧版备用</span></h4>
-                  <p>保留用于冷门绝版碟的内嵌网页搜图（豆瓣 / Bing / Google），以及手动修改磁盘源文件的底层整理操作。</p>
-                </div>
-                <button type="button" class="secondary-button" data-settings-action="open-coverdrop" :disabled="props.workbenchLibrary?.addingLibrary.value || props.workbenchLibrary?.pending.value" @click="emit('organize-library')">打开 CoverDrop 工作台</button>
+                <button type="button" class="primary-button" data-settings-action="open-governance" @click="emit('open-governance')">打开媒体处理中心</button>
               </div>
             </article>
             <LocalLibrarySettings :workspace="props.workbenchLibrary" :relocation-session="props.localRelocationSession" @updated="emit('updated')" @scan-observed="emit('scan-observed')" @organize="emit('organize-library')" />
-            <AcousticEngineSettings
-              v-if="props.backgroundEngines?.available.value"
-              :snapshot="props.backgroundEngines.snapshot.value"
-              :loading="props.backgroundEngines.loading.value"
-              :busy="props.backgroundEngines.busy.value"
-              :notice="props.backgroundEngines.notice.value"
-              :error="props.backgroundEngines.error.value"
-              @refresh="props.backgroundEngines.refresh()"
-              @control-task="props.backgroundEngines.controlTask($event.taskId, $event.action)"
-              @update-policy="props.backgroundEngines.updatePolicy($event)"
-              @start-download="props.backgroundEngines.startModelDownload($event)"
-              @pick-local-pack="props.backgroundEngines.pickAndImportModelPack()"
-              @sync-lan-peer="props.backgroundEngines.syncFromLanPeer($event.peerBaseUrl, $event.includeAcousticIndex)"
-              @remove-model="props.backgroundEngines.removeModelPack()"
-              @trigger-incremental="props.backgroundEngines.triggerIncrementalIndex($event)"
-              @pick-sacd-extract="props.backgroundEngines.pickSacdExtractBinary()"
-            />
           </fieldset>
         </div>
 

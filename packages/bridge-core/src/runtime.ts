@@ -972,6 +972,43 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           if (!ac) return false;
           return ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(ac.sessionState));
         },
+        runSafeAutoRules: () => {
+          if (!libraryGovernance) return { appliedTotal: 0, appliedRules: [], summary: '媒体治理服务未就绪' };
+          return libraryGovernance.runSafeAutoRules();
+        },
+        startPrivateArtworkBatch: () => {
+          if (!libraryGovernance) return false;
+          const st = libraryGovernance.startArtworkBatch({ bucket: 'missing-artwork', overwriteExisting: false, privateOnly: true });
+          return st.state === 'running';
+        },
+        startPrivateLyricsBatch: () => {
+          if (!libraryGovernance) return false;
+          const st = libraryGovernance.startLyricsBatch({ privateOnly: true });
+          return st.state === 'running';
+        },
+        getAutoPipelinePendingCounts: () => {
+          try {
+            const h = libraryGovernance?.getHealthReport(false);
+            const ls = audioEngine?.getSnapshot().loudnessStatus;
+            const rulesPending = h
+              ? h.mojibakePendingCount
+                + h.artistAliasPendingCount
+                + h.inferableMissingMetadataCount
+                + h.editionPendingCount
+                + (h.autoClassifiableGenreCount ?? 0)
+                + Math.max(0, h.multiEditionGroupsCount - (h.multiEditionPinnedCount ?? 0))
+              : 0;
+            return {
+              rulesPending,
+              durationMissing: h?.durationMissingCount ?? 0,
+              loudnessPending: ls?.pendingTracks ?? 0,
+              artworkMissing: h?.artworkMissingCount ?? 0,
+              lyricsMissing: h?.missingLyricsCount ?? 0,
+            };
+          } catch {
+            return null;
+          }
+        },
         onPolicyChanged: () => {
           audioEngine?.loudnessScanner.notifyConcurrencyChanged();
         },

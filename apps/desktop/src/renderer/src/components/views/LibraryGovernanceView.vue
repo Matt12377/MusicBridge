@@ -27,6 +27,8 @@ import type {
   LibraryGovernanceVirtualCuePlan,
 } from '@music-bridge/contracts'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
+import AcousticEngineSettings from '../settings/AcousticEngineSettings.vue'
+import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 
 const props = defineProps<{
   health: LibraryGovernanceHealthReport | null
@@ -94,6 +96,8 @@ const props = defineProps<{
   sacdExtractJob?: LibraryGovernanceSacdExtractJobStatus | null
   rescanningLibrary?: boolean
   removingRootId?: string
+  backgroundEngines?: ReturnType<typeof useBackgroundEngines>
+  focusEnginesNonce?: number
 }>()
 
 const emit = defineEmits<{
@@ -233,6 +237,36 @@ function handleCoverPaste(event: ClipboardEvent): void {
     }
   }
 }
+
+const enginesPanelRef = ref<HTMLElement | null>(null)
+const enginesDrawerOpen = ref(false)
+const webSearchCopiedHint = ref('')
+
+function openWebCoverSearch(site: 'douban' | 'bing' | 'google'): void {
+  const q = (props.coverSearchQuery || [props.coverTarget?.artist, props.coverTarget?.album].filter(Boolean).join(' ')).trim()
+  if (!q) return
+  const encoded = encodeURIComponent(`${q} 专辑封面`)
+  const url = site === 'douban'
+    ? `https://search.douban.com/music/subject_search?search_text=${encodeURIComponent(q)}`
+    : site === 'bing'
+      ? `https://www.bing.com/images/search?q=${encoded}`
+      : `https://www.google.com/search?tbm=isch&q=${encoded}`
+  try {
+    void navigator.clipboard?.writeText(q)
+    webSearchCopiedHint.value = `已在浏览器打开搜索页（已复制“${q}”），找好图后拖入或按 ⌘V 直接粘贴即可`
+  } catch {
+    webSearchCopiedHint.value = '已在浏览器打开搜索页，找好图后拖入或按 ⌘V 直接粘贴即可'
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+watch(() => props.focusEnginesNonce, nonce => {
+  if (!nonce) return
+  enginesDrawerOpen.value = true
+  void nextTick(() => {
+    enginesPanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+})
 
 function submitPastedCoverUrl(): void {
   const url = coverPastedUrl.value.trim()
@@ -601,10 +635,433 @@ const multiEditionAllPinned = computed(() => {
   return (h.multiEditionPinnedCount ?? 0) >= h.multiEditionGroupsCount
 })
 
+// ── 媒体处理中心：3 秒读懂全库状态的核心聚合指标 ──
+const bgSnapshot = computed(() => props.backgroundEngines?.snapshot.value ?? null)
+const bgTasks = computed(() => bgSnapshot.value?.tasks ?? [])
+const autoPipeline = computed(() => bgSnapshot.value?.autoPipeline ?? null)
+const acousticModel = computed(() => bgSnapshot.value?.acousticModel ?? null)
+
+const scanTask = computed(() => bgTasks.value.find(t => t.id === 'library-scan') ?? null)
+const loudnessTask = computed(() => bgTasks.value.find(t => t.id === 'loudness-scan') ?? null)
+const acousticTask = computed(() => bgTasks.value.find(t => t.id === 'acoustic-index') ?? null)
+
+const isScanningNow = computed(() => Boolean(props.rescanningLibrary) || scanTask.value?.state === 'running')
+const isPipelineRunning = computed(() => autoPipeline.value?.state === 'running')
+const isPipelineArmed = computed(() => autoPipeline.value?.state === 'armed_after_scan')
+
+const autoRulesPendingTotal = computed(() => {
+  const h = props.health
+  if (!h) return 0
+  return h.mojibakePendingCount
+    + h.artistAliasPendingCount
+    + h.inferableMissingMetadataCount
+    + h.editionPendingCount
+    + (h.autoClassifiableGenreCount ?? 0)
+    + Math.max(0, h.multiEditionGroupsCount - (h.multiEditionPinnedCount ?? 0))
+})
+
+const loudnessPct = computed(() => {
+  const t = loudnessTask.value
+  if (!t || t.total <= 0) return 100
+  return Math.min(100, Math.round((t.current / t.total) * 100))
+})
+const loudnessPendingCount = computed(() => {
+  const t = loudnessTask.value
+  if (!t || t.total <= 0) return 0
+  return Math.max(0, t.total - t.current)
+})
+
+const acousticPct = computed(() => {
+  const m = acousticModel.value
+  if (!m || m.totalCatalogTracks <= 0) return m?.indexedTrackCount ? 100 : 0
+  return Math.min(100, Math.round((m.indexedTrackCount / m.totalCatalogTracks) * 100))
+})
+const acousticPendingCount = computed(() => acousticModel.value?.pendingTrackCount ?? 0)
+
+const artworkPct = computed(() => {
+  const h = props.health
+  if (!h || h.artworkTotalBindings <= 0) return 100
+  return Math.min(100, Math.round(((h.artworkTotalBindings - h.artworkMissingCount) / h.artworkTotalBindings) * 100))
+})
+
+const lyricsPct = computed(() => {
+  const h = props.health
+  if (!h) return 100
+  const totalVocal = h.lyricsFilledCount + h.missingLyricsCount
+  if (totalVocal <= 0) return 100
+  return Math.min(100, Math.round((h.lyricsFilledCount / totalVocal) * 100))
+})
+
+const autoPendingStepCount = computed(() => {
+  const h = props.health
+  let n = 0
+  if (autoRulesPendingTotal.value > 0) n += 1
+  if ((h?.durationMissingCount ?? 0) > 0) n += 1
+  if (loudnessPendingCount.value > 0) n += 1
+  if (acousticModel.value?.state === 'ready' && acousticPendingCount.value > 0) n += 1
+  if ((h?.artworkMissingCount ?? 0) > 0) n += 1
+  if ((h?.missingLyricsCount ?? 0) > 0) n += 1
+  return n
+})
+
+interface ManualActionCard {
+  id: string
+  group: 'nas-write' | 'human-review'
+  kicker: string
+  title: string
+  countText: string
+  description: string
+  tone: 'alert' | 'warn'
+  primaryLabel: string
+  secondaryLabel?: string
+  busy?: boolean
+  onPrimary: () => void
+  onSecondary?: () => void
+}
+
+const manualActionCards = computed<ManualActionCard[]>(() => {
+  const h = props.health
+  if (!h) return []
+  const list: ManualActionCard[] = []
+
+  // A. 写入 NAS 文件（必须人工确认）
+  if (h.standaloneWholeDiscCount > 0 || wholeDiscUnmarked.value > 0) {
+    const splitRunning = props.cueSplitJob?.state === 'running'
+    const parts: string[] = []
+    if (h.standaloneWholeDiscCount > 0) parts.push(`${h.standaloneWholeDiscCount} 张纯整轨待分轨`)
+    if (wholeDiscUnmarked.value > 0) parts.push(`${wholeDiscUnmarked.value} 张已分轨待标母带`)
+    list.push({
+      id: 'whole-disc-split',
+      group: 'nas-write',
+      kicker: 'NAS 无损切分 · 保留原母带',
+      title: '整轨 CUE 无损分轨与母带归类',
+      countText: parts.join(' · '),
+      description: 'WAV 直切绝不转 FLAC，原整轨永久保留给录音模块使用，确认后才会写入新分轨文件。',
+      tone: 'warn',
+      primaryLabel: splitRunning
+        ? `暂停分轨 (${props.cueSplitJob!.processedDiscs}/${props.cueSplitJob!.totalDiscs})`
+        : h.standaloneWholeDiscCount > 0
+          ? `一键无损分轨 (${h.standaloneWholeDiscCount})`
+          : `预览并归类母带 (${wholeDiscUnmarked.value})`,
+      secondaryLabel: '查看明细',
+      onPrimary: () => {
+        if (splitRunning) emit('stop-cue-split-batch')
+        else if (h.standaloneWholeDiscCount > 0) emit('start-cue-split-batch')
+        else emit('open-preview', 'mark-whole-disc-masters')
+      },
+      onSecondary: () => openBucketAndScroll(h.standaloneWholeDiscCount > 0 ? 'standalone-whole-disc' : 'whole-disc-with-splits'),
+    })
+  }
+
+  if (h.uncuedWholeDiscCount > 0) {
+    list.push({
+      id: 'uncued-whole-disc',
+      group: 'nas-write',
+      kicker: 'NAS 无损切分 · 需确认切点',
+      title: '无 CUE 整轨智能切分',
+      countText: `${h.uncuedWholeDiscCount} 张待确认`,
+      description: '没有 .cue 文件的大体积整轨，需结合官方曲目表与静音谷底逐张确认切点后再写入分轨。',
+      tone: 'warn',
+      primaryLabel: `逐张核对切点 (${h.uncuedWholeDiscCount})`,
+      onPrimary: () => openBucketAndScroll('uncued-whole-disc'),
+    })
+  }
+
+  if ((h.sacdIsoPendingExtractCount ?? 0) > 0) {
+    const running = props.sacdExtractJob?.state === 'running'
+    const pending = h.sacdIsoPendingExtractCount ?? 0
+    list.push({
+      id: 'sacd-extract',
+      group: 'nas-write',
+      kicker: 'NAS 母盘解包 · 保留 .iso',
+      title: 'SACD .iso 母盘解包为 2.0 DSF',
+      countText: `${pending} 张待解包`,
+      description: props.sacdExtractAvailable
+        ? '保留原 .iso 母盘绝不删除，确认后提取 2.0 立体声 .dsf 供高解析播放。'
+        : '尚未配置 sacd_extract 可执行文件，配置后即可一键无损提取 2.0 DSF。',
+      tone: 'warn',
+      primaryLabel: running
+        ? `暂停解包 (${props.sacdExtractJob!.processedMasters}/${props.sacdExtractJob!.totalMasters})`
+        : props.sacdExtractAvailable
+          ? `一键解包 DSF (${pending})`
+          : '配置 sacd_extract',
+      secondaryLabel: '查看母盘清单',
+      onPrimary: () => {
+        if (running) emit('stop-sacd-extract')
+        else if (props.sacdExtractAvailable) emit('start-sacd-extract')
+        else emit('pick-sacd-extract-binary')
+      },
+      onSecondary: () => openBucketAndScroll('sacd-iso-masters'),
+    })
+  }
+
+  // B. 机器拿不准 / 源文件异常（需人眼拍板）
+  if (h.overlappingRootsCount > 0) {
+    list.push({
+      id: 'overlapping-roots',
+      group: 'human-review',
+      kicker: '目录结构异常',
+      title: '重复嵌套的音乐库根目录',
+      countText: `${h.overlappingRootsCount} 个子根 · ${h.overlappingDuplicateTracks.toLocaleString()} 首重复登记`,
+      description: '子目录与父目录被重复添加，仅移除重复登记记录，绝不删除磁盘音频。',
+      tone: 'alert',
+      primaryLabel: '查看并移除重复登记',
+      onPrimary: () => openBucketAndScroll('overlapping-roots'),
+    })
+  }
+
+  if (h.rejectedFilesCount > 0) {
+    const topReasons = Object.entries(h.rejectedByReason).slice(0, 2).map(([k, v]) => `${k}: ${v}`).join(' · ')
+    list.push({
+      id: 'rejected-files',
+      group: 'human-review',
+      kicker: '源文件异常诊断',
+      title: '扫描被拒 / 标签损坏文件',
+      countText: `${h.rejectedFilesCount} 个文件`,
+      description: topReasons ? `主要原因：${topReasons}。可在明细中定位原文件核查。` : '个别文件解析失败或缺少关键标签，点击核查原文件。',
+      tone: 'warn',
+      primaryLabel: `查看异常清单 (${h.rejectedFilesCount})`,
+      onPrimary: () => openBucketAndScroll('rejected-files'),
+    })
+  }
+
+  if (h.genericTrackDirsCount > 0) {
+    list.push({
+      id: 'generic-track-names',
+      group: 'human-review',
+      kicker: '曲目名缺失',
+      title: '无名音轨对齐 (Track 01)',
+      countText: `${h.genericTrackDirsCount} 张专辑`,
+      description: '文件只命名为 Track 01 / 01.wav，需在线检索官方专辑曲目表并按时长核对对齐。',
+      tone: 'warn',
+      primaryLabel: `对齐曲目表 (${h.genericTrackDirsCount})`,
+      onPrimary: () => openBucketAndScroll('generic-track-names'),
+    })
+  }
+
+  if (h.artworkMissingCount > 0 || h.artworkLowResCount > 0 || h.artworkNonSquareCount > 0) {
+    const artRunning = props.artworkBatchJob?.state === 'running'
+    const counts: string[] = []
+    if (h.artworkMissingCount > 0) counts.push(`缺图 ${h.artworkMissingCount}`)
+    if (h.artworkLowResCount > 0) counts.push(`糊图 ${h.artworkLowResCount}`)
+    if (h.artworkNonSquareCount > 0) counts.push(`非方图 ${h.artworkNonSquareCount}`)
+    list.push({
+      id: 'manual-artwork',
+      group: 'human-review',
+      kicker: '视觉封面 · 支持网页找冷门图',
+      title: '专辑封面补齐与手动选图',
+      countText: counts.join(' · '),
+      description: '自动高置信验真未命中的绝版/冷门专辑，支持单张选图、豆瓣/Bing 网页搜图与直接拖图粘贴。',
+      tone: h.artworkMissingCount > 0 ? 'alert' : 'warn',
+      primaryLabel: artRunning
+        ? `补齐中 (${props.artworkBatchJob!.processedAlbums}/${props.artworkBatchJob!.totalAlbums})`
+        : h.artworkMissingCount > 0
+          ? '手动选图 / 网页搜图'
+          : '查看低清与非方图',
+      secondaryLabel: !artRunning && h.artworkMissingCount > 0 ? '再跑一次高置信自动补图' : undefined,
+      onPrimary: () => openBucketAndScroll(h.artworkMissingCount > 0 ? 'missing-artwork' : h.artworkLowResCount > 0 ? 'low-res-artwork' : 'non-square-artwork'),
+      onSecondary: !artRunning && h.artworkMissingCount > 0 ? () => emit('start-artwork-batch', 'missing-artwork') : undefined,
+    })
+  }
+
+  if (h.missingLyricsCount > 0) {
+    const lrcRunning = props.lyricsBatchJob?.state === 'running'
+    list.push({
+      id: 'manual-lyrics',
+      group: 'human-review',
+      kicker: '时间轴歌词 · 不覆盖 NAS .lrc',
+      title: '人声缺词单曲核对',
+      countText: `${h.missingLyricsCount.toLocaleString()} 首待补`,
+      description: `已有 ${h.lyricsFilledCount.toLocaleString()} 首同步歌词（自动排除古典/纯器乐），可对剩余冷门曲目单曲搜索写入私有库。`,
+      tone: 'warn',
+      primaryLabel: lrcRunning
+        ? `补词中 (${props.lyricsBatchJob!.processedTracks}/${props.lyricsBatchJob!.totalTracks})`
+        : '查看缺词并单曲检索',
+      secondaryLabel: !lrcRunning ? '批量补齐同步歌词' : undefined,
+      onPrimary: () => openBucketAndScroll('missing-lyrics'),
+      onSecondary: !lrcRunning ? () => emit('start-lyrics-batch') : undefined,
+    })
+  }
+
+  return list
+})
+
+const nasWriteActions = computed(() => manualActionCards.value.filter(c => c.group === 'nas-write'))
+const humanReviewActions = computed(() => manualActionCards.value.filter(c => c.group === 'human-review'))
+
+const overallBanner = computed(() => {
+  const h = props.health
+  const totalTracks = h?.effectivePlayableTracks ?? 0
+  if (isScanningNow.value) {
+    return {
+      tone: 'is-running',
+      badge: '正在扫描新歌',
+      title: '正在对本地曲库执行增量扫描…',
+      subtitle: '扫描结束后将自动串联 6 步零写盘后台流水线，无需手动逐个点击。',
+    }
+  }
+  if (isPipelineRunning.value) {
+    const done = autoPipeline.value?.completedStages ?? 0
+    const total = autoPipeline.value?.totalStages ?? 6
+    return {
+      tone: 'is-running',
+      badge: `自动处理中 ${done}/${total}`,
+      title: autoPipeline.value?.summary || '正在静默执行 6 步后台自动流水线…',
+      subtitle: '全部为只读分析或私有库写入，绝不改写 NAS 原文件；播放 Hi-Res 或测声学时自动避让。',
+    }
+  }
+  if (isPipelineArmed.value) {
+    return {
+      tone: 'is-running',
+      badge: '等待扫描完成',
+      title: '已挂接 6 步自动流水线，扫描结束即自动开始',
+      subtitle: autoPipeline.value?.summary || '无需守在界面，处理结果将实时更新。',
+    }
+  }
+  if (!h) {
+    return {
+      tone: 'is-idle',
+      badge: '读取中',
+      title: '正在检测本地音乐库处理状态…',
+      subtitle: '将汇总曲目入库、时长、响度、声学索引、封面与歌词的完整进度。',
+    }
+  }
+  if (manualActionCards.value.length === 0 && autoPendingStepCount.value === 0) {
+    return {
+      tone: 'is-good',
+      badge: '全部就绪 ✓',
+      title: '本地音乐库已全部处理完毕',
+      subtitle: `共 ${totalTracks.toLocaleString()} 首有效曲目（${h.albumDirs.toLocaleString()} 张专辑）· 0 项待手动处理 · 所有后台引擎均已就绪。`,
+    }
+  }
+  const parts: string[] = []
+  if (autoPendingStepCount.value > 0) parts.push(`${autoPendingStepCount.value} 项后台自动步骤可一键补齐`)
+  if (manualActionCards.value.length > 0) parts.push(`${manualActionCards.value.length} 项需要你确认或手动核对`)
+  return {
+    tone: manualActionCards.value.some(c => c.tone === 'alert') ? 'is-alert' : 'is-warn',
+    badge: manualActionCards.value.length > 0 ? `待处理 ${manualActionCards.value.length} 项` : `待自动补齐 ${autoPendingStepCount.value} 项`,
+    title: parts.join(' · '),
+    subtitle: `当前共 ${totalTracks.toLocaleString()} 首有效曲目。新拷入歌曲到 NAS 后，只需点右上角「扫描新歌」，其余 6 步会自动跑完。`,
+  }
+})
+
+const pipelineStageRows = computed(() => {
+  const h = props.health
+  const stages = autoPipeline.value?.stages ?? []
+  const byId = new Map(stages.map(s => [s.id, s]))
+  const liveState = (id: string, isDone: boolean, pendingText: string, doneText: string) => {
+    const s = byId.get(id as any)
+    if (autoPipeline.value && ['running', 'armed_after_scan', 'stopped', 'error'].includes(autoPipeline.value.state) && s) {
+      return { state: s.state, detail: s.detail || (isDone ? doneText : pendingText) }
+    }
+    return isDone
+      ? { state: 'completed' as const, detail: doneText }
+      : { state: 'pending' as const, detail: pendingText }
+  }
+
+  return [
+    {
+      id: 'rules-normalize',
+      step: '01',
+      label: '基础标签与流派规整',
+      scope: '纯覆盖层 · 可撤回',
+      ...liveState(
+        'rules-normalize',
+        autoRulesPendingTotal.value === 0,
+        `待规整 ${autoRulesPendingTotal.value.toLocaleString()} 项（乱码 / 艺人 / 缺失标签 / 版本 / 本地流派）`,
+        '乱码、艺人、标签、多版本首选与本地流派均已规整',
+      ),
+    },
+    {
+      id: 'duration-scan',
+      step: '02',
+      label: '精确时长与采样率扫头',
+      scope: '64KB 只读',
+      ...liveState(
+        'duration-scan',
+        (h?.durationMissingCount ?? 0) === 0,
+        `待补扫 ${(h?.durationMissingCount ?? 0).toLocaleString()} 首（当前 ${durationPct.value}%）`,
+        `全库时长已就绪 (${durationPct.value}%)`,
+      ),
+    },
+    {
+      id: 'loudness-scan',
+      step: '03',
+      label: '响度分析 (EBU R128)',
+      scope: '只读 · 私有库',
+      ...liveState(
+        'loudness-scan',
+        loudnessPendingCount.value === 0,
+        `待分析 ${loudnessPendingCount.value.toLocaleString()} 首（当前 ${loudnessPct.value}%）`,
+        `响度归一化已全覆盖 (${loudnessPct.value}%)`,
+      ),
+    },
+    {
+      id: 'acoustic-index',
+      step: '04',
+      label: '声学向量与 9×55 流派索引',
+      scope: 'CoreML ANE · 仅算新歌',
+      ...liveState(
+        'acoustic-index',
+        acousticModel.value?.state === 'ready' && acousticPendingCount.value === 0,
+        acousticModel.value?.state !== 'ready'
+          ? '尚未安装 CLAP FP16 模型包（可在下方展开同步）'
+          : `待增量索引 ${acousticPendingCount.value.toLocaleString()} 首（已覆 ${(acousticModel.value?.indexedTrackCount ?? 0).toLocaleString()} 首）`,
+        `全库 ${(acousticModel.value?.indexedTrackCount ?? 0).toLocaleString()} 首已完成声学建模`,
+      ),
+    },
+    {
+      id: 'artwork-batch',
+      step: '05',
+      label: '高置信专辑封面补齐',
+      scope: '五重验真 · 仅存私有库',
+      ...liveState(
+        'artwork-batch',
+        (h?.artworkMissingCount ?? 0) === 0,
+        `待自动验真 ${(h?.artworkMissingCount ?? 0).toLocaleString()} 张缺图（覆盖率 ${artworkPct.value}%）`,
+        `封面缺图已清零 (${artworkPct.value}%)`,
+      ),
+    },
+    {
+      id: 'lyrics-batch',
+      step: '06',
+      label: '高置信同步歌词补齐',
+      scope: '五路多源 · 仅存私有库',
+      ...liveState(
+        'lyrics-batch',
+        (h?.missingLyricsCount ?? 0) === 0,
+        `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首人声曲目（覆盖率 ${lyricsPct.value}%）`,
+        `人声同步歌词已全部覆盖 (${lyricsPct.value}%)`,
+      ),
+    },
+  ]
+})
+
+function pipelineStageBadge(state: string): string {
+  switch (state) {
+    case 'running': return '处理中…'
+    case 'completed': return '已完成 ✓'
+    case 'skipped': return '无需处理 ✓'
+    case 'stopped': return '已停止'
+    case 'error': return '异常'
+    default: return '待处理'
+  }
+}
+
+async function startOrStopAutoPipeline(): Promise<void> {
+  if (!props.backgroundEngines) return
+  if (isPipelineRunning.value || isPipelineArmed.value) {
+    await props.backgroundEngines.controlAutoPipeline('stop')
+  } else {
+    await props.backgroundEngines.controlAutoPipeline('start')
+  }
+}
+
 onMounted(() => {
   if (!props.health && !props.healthLoading) {
     emit('refresh')
   }
+  void props.backgroundEngines?.refresh(true)
 })
 </script>
 
@@ -614,20 +1071,32 @@ onMounted(() => {
     <div class="gov-topbar">
       <button type="button" class="hub-back-pill" @click="emit('back')">
         <SidebarIcon name="chevron-left" :size="13" />
-        <span>音乐库设置</span>
+        <span>目录管理</span>
       </button>
       <div class="gov-topbar-actions">
-        <span class="gov-guard-pill">WAV 原格式保护 · 绝不转 FLAC</span>
-        <span class="gov-guard-pill">整轨母带保留 · 录音可用</span>
-        <button type="button" class="gov-btn-ghost" :disabled="rescanningLibrary" @click="emit('rescan-library')">
-          <span>{{ rescanningLibrary ? '重扫启动中…' : '增量重扫入库' }}</span>
+        <button
+          type="button"
+          class="gov-btn-primary"
+          :disabled="isScanningNow"
+          @click="emit('rescan-library')"
+        >
+          <span>{{ isScanningNow ? '扫描新歌中…' : '扫描新歌' }}</span>
+        </button>
+        <button
+          v-if="backgroundEngines && (isPipelineRunning || isPipelineArmed || autoPendingStepCount > 0)"
+          type="button"
+          :class="isPipelineRunning || isPipelineArmed ? 'gov-btn-subtle' : 'gov-btn-primary'"
+          :disabled="backgroundEngines.busy.value"
+          @click="startOrStopAutoPipeline"
+        >
+          <span>{{ isPipelineRunning || isPipelineArmed ? '停止自动流水线' : `一键补齐后台项 (${autoPendingStepCount})` }}</span>
         </button>
         <button type="button" class="gov-btn-ghost" :disabled="snapshotSyncBusy" @click="snapshotModalOpen = true">
-          <span>双机同步快照</span>
+          <span>双机同步</span>
         </button>
-        <button type="button" class="gov-btn-ghost" :disabled="healthLoading" @click="emit('refresh')">
+        <button type="button" class="gov-btn-ghost" :disabled="healthLoading" @click="emit('refresh'); backgroundEngines?.refresh()">
           <SidebarIcon name="refresh" :size="14" />
-          <span>{{ healthLoading ? '体检中…' : '重新体检' }}</span>
+          <span>{{ healthLoading ? '检测中…' : '刷新状态' }}</span>
         </button>
       </div>
     </div>
@@ -636,576 +1105,306 @@ onMounted(() => {
     <p v-if="healthError" class="gov-banner is-error" role="alert">{{ healthError }}</p>
     <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
     <p v-if="actionNotice" class="gov-banner is-success" role="status">{{ actionNotice }}</p>
+    <p v-if="backgroundEngines?.notice.value" class="gov-banner is-success" role="status">{{ backgroundEngines.notice.value }}</p>
+    <p v-if="backgroundEngines?.error.value" class="gov-banner is-error" role="alert">{{ backgroundEngines.error.value }}</p>
 
-    <!-- 顶部健康总览 Hero -->
-    <header class="gov-hero">
-      <div class="gov-score-wrap">
-        <div
-          class="gov-score-ring"
-          :class="scoreTone"
-          :style="{ '--gov-score-deg': `${Math.round(((health?.healthScore ?? 0) / 100) * 360)}deg` }"
-        >
-          <div class="gov-score-inner">
-            <strong>{{ health?.healthScore ?? '--' }}</strong>
-            <span>健康分</span>
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <!-- 第一段：顶部一句话总览 + 5 项全库覆盖率仪表条（3 秒看清全库状态） -->
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <header class="mpc-overview" :class="overallBanner.tone">
+      <div class="mpc-overview-top">
+        <div class="gov-score-wrap">
+          <div
+            class="gov-score-ring"
+            :class="scoreTone"
+            :style="{ '--gov-score-deg': `${Math.round(((health?.healthScore ?? 0) / 100) * 360)}deg` }"
+          >
+            <div class="gov-score-inner">
+              <strong>{{ health?.healthScore ?? '--' }}</strong>
+              <span>健康分</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="mpc-overview-copy">
+          <div class="mpc-title-row">
+            <h2 id="gov-heading">媒体处理中心</h2>
+            <span class="mpc-status-pill" :class="overallBanner.tone">{{ overallBanner.badge }}</span>
+            <span class="gov-guard-pill">WAV 原格式保护 · 自动流程绝不改写 NAS 原文件</span>
+          </div>
+          <p class="mpc-verdict">{{ overallBanner.title }}</p>
+          <p class="mpc-subcopy">{{ overallBanner.subtitle }}</p>
+          <div v-if="formatEntries.length" class="gov-format-strip">
+            <span v-for="[fmt, cnt] in formatEntries" :key="fmt" class="gov-format-pill" :class="{ 'is-wav': fmt === 'WAV' }">
+              <strong>{{ fmt }}</strong>
+              <span>{{ cnt.toLocaleString() }}</span>
+            </span>
           </div>
         </div>
       </div>
 
-      <div class="gov-hero-copy">
-        <p class="section-kicker">Mousa · 本地无损曲库非破坏性治理</p>
-        <h2 id="gov-heading">曲库治理中心</h2>
-        <p class="gov-hero-lede">
-          所有标签修复、艺人合并与整轨分类均写入独立治理侧库（<code>library-governance.v1.sqlite</code>），
-          绝不改动原库表结构、绝不将 WAV 转为 FLAC，且支持逐批次一键撤回。
-        </p>
-
-        <div v-if="health" class="gov-stat-row">
-          <div class="gov-stat-chip">
-            <span class="gov-stat-label">有效单曲</span>
-            <strong>{{ health.effectivePlayableTracks.toLocaleString() }}</strong>
-          </div>
-          <div class="gov-stat-chip">
-            <span class="gov-stat-label">专辑目录</span>
-            <strong>{{ health.albumDirs.toLocaleString() }}</strong>
-          </div>
-          <div class="gov-stat-chip">
-            <span class="gov-stat-label">已治理叠加</span>
-            <strong>{{ health.governedOverlayCount.toLocaleString() }}</strong>
-          </div>
-          <div class="gov-stat-chip">
-            <span class="gov-stat-label">封面覆盖</span>
-            <strong>
-              {{ health.artworkTotalBindings > 0 ? Math.round(((health.artworkTotalBindings - health.artworkMissingCount) / health.artworkTotalBindings) * 100) : 100 }}%
+      <!-- 5 项全库处理覆盖率条 -->
+      <div v-if="health" class="mpc-coverage-grid" aria-label="全库 5 项处理覆盖率">
+        <div class="mpc-cov-item">
+          <div class="mpc-cov-head">
+            <span>① 曲目与标签规则</span>
+            <strong :class="autoRulesPendingTotal === 0 ? 'is-ok' : 'is-warn'">
+              {{ autoRulesPendingTotal === 0 ? '100% 已规范' : `待规整 ${autoRulesPendingTotal.toLocaleString()}` }}
             </strong>
           </div>
+          <div class="mpc-cov-bar">
+            <div
+              class="mpc-cov-fill"
+              :class="autoRulesPendingTotal === 0 ? 'is-ok' : 'is-warn'"
+              :style="{ width: `${autoRulesPendingTotal === 0 ? 100 : Math.max(12, 100 - Math.min(88, Math.round((autoRulesPendingTotal / Math.max(1, health.effectivePlayableTracks)) * 100)))}%` }"
+            ></div>
+          </div>
+          <small>{{ health.effectivePlayableTracks.toLocaleString() }} 首曲目 · {{ health.albumDirs.toLocaleString() }} 张专辑</small>
         </div>
 
-        <div v-if="formatEntries.length" class="gov-format-strip">
-          <span v-for="[fmt, cnt] in formatEntries" :key="fmt" class="gov-format-pill" :class="{ 'is-wav': fmt === 'WAV' }">
-            <strong>{{ fmt }}</strong>
-            <span>{{ cnt.toLocaleString() }}</span>
-          </span>
+        <div class="mpc-cov-item">
+          <div class="mpc-cov-head">
+            <span>② 精确时长扫头</span>
+            <strong :class="health.durationMissingCount === 0 ? 'is-ok' : 'is-warn'">{{ durationPct }}%</strong>
+          </div>
+          <div class="mpc-cov-bar">
+            <div class="mpc-cov-fill" :class="health.durationMissingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${durationPct}%` }"></div>
+          </div>
+          <small>{{ health.durationMissingCount === 0 ? '全部已就绪' : `剩余 ${health.durationMissingCount.toLocaleString()} 首` }}</small>
+        </div>
+
+        <div class="mpc-cov-item">
+          <div class="mpc-cov-head">
+            <span>③ 响度分析 EBU R128</span>
+            <strong :class="loudnessPendingCount === 0 ? 'is-ok' : 'is-warn'">{{ loudnessPct }}%</strong>
+          </div>
+          <div class="mpc-cov-bar">
+            <div class="mpc-cov-fill" :class="loudnessPendingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${loudnessPct}%` }"></div>
+          </div>
+          <small>{{ loudnessPendingCount === 0 ? '全部已分析' : `待分析 ${loudnessPendingCount.toLocaleString()} 首` }}</small>
+        </div>
+
+        <div class="mpc-cov-item">
+          <div class="mpc-cov-head">
+            <span>④ 声学向量与流派</span>
+            <strong :class="acousticModel?.state === 'ready' && acousticPendingCount === 0 ? 'is-ok' : 'is-warn'">
+              {{ acousticModel?.state === 'ready' ? `${acousticPct}%` : '未装模型' }}
+            </strong>
+          </div>
+          <div class="mpc-cov-bar">
+            <div class="mpc-cov-fill" :class="acousticModel?.state === 'ready' && acousticPendingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${acousticModel?.state === 'ready' ? acousticPct : 0}%` }"></div>
+          </div>
+          <small>
+            {{ acousticModel?.state !== 'ready'
+              ? '展开下方算力中心同步模型'
+              : acousticPendingCount === 0
+                ? `已索引 ${(acousticModel?.indexedTrackCount ?? 0).toLocaleString()} 首`
+                : `待增量索引 ${acousticPendingCount.toLocaleString()} 首` }}
+          </small>
+        </div>
+
+        <div class="mpc-cov-item">
+          <div class="mpc-cov-head">
+            <span>⑤ 封面与同步歌词</span>
+            <strong :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 ? 'is-ok' : 'is-warn'">
+              图 {{ artworkPct }}% · 词 {{ lyricsPct }}%
+            </strong>
+          </div>
+          <div class="mpc-cov-bar">
+            <div class="mpc-cov-fill" :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 ? 'is-ok' : 'is-warn'" :style="{ width: `${Math.round((artworkPct + lyricsPct) / 2)}%` }"></div>
+          </div>
+          <small>缺图 {{ health.artworkMissingCount }} 张 · 缺人声词 {{ health.missingLyricsCount.toLocaleString() }} 首</small>
         </div>
       </div>
     </header>
 
-    <!-- 8 大核心治理任务卡片 -->
-    <section v-if="health" class="gov-bucket-grid" aria-label="治理项目总览">
-      <!-- 1. 重复目录根 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'overlapping-roots', 'is-clear': health.overlappingRootsCount === 0 }"
-        @click="openBucketAndScroll('overlapping-roots')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">01 · 目录去重</span>
-          <span class="gov-count-pill" :class="health.overlappingRootsCount > 0 ? 'is-alert' : 'is-good'">
-            {{ health.overlappingRootsCount > 0 ? `${health.overlappingRootsCount} 个子根` : '已洁净' }}
-          </span>
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <!-- 第二段：需要你手动处理的事项（仅展示数量 > 0 的待办，零干扰）     -->
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <section v-if="health" class="mpc-section" aria-label="需要你手动处理的事项">
+      <div class="mpc-section-head">
+        <div>
+          <h3>需要你确认 / 手动处理的事项</h3>
+          <p>只有会写入 NAS 文件（整轨分轨 / SACD 解包）或机器拿不准的异常与冷门项才会出现在这里；其余均由后台自动流水线处理。</p>
         </div>
-        <h3>重复嵌套根目录</h3>
-        <p v-if="health.overlappingRootsCount > 0">
-          发现 {{ health.overlappingDuplicateTracks.toLocaleString() }} 首因嵌套子目录造成的重复登记（推荐与视图已自动去重，可一键安全移除登记）。
-        </p>
-        <p v-else>所有已注册本地目录互不重叠，无重复扫描。</p>
-      </article>
+        <span class="gov-count-pill" :class="manualActionCards.length > 0 ? 'is-warn' : 'is-good'">
+          {{ manualActionCards.length > 0 ? `${manualActionCards.length} 项待处理` : '全部已清零 ✓' }}
+        </span>
+      </div>
 
-      <!-- 2. 整轨母带归类 -->
-      <article
-        class="gov-bucket-card"
-        :class="{
-          'is-active': activeBucket === 'whole-disc-with-splits' || activeBucket === 'standalone-whole-disc' || activeBucket === 'uncued-whole-disc',
-          'is-clear': wholeDiscUnmarked === 0,
-        }"
-        @click="openBucketAndScroll('whole-disc-with-splits')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">02 · 录音母带保护</span>
-          <span class="gov-count-pill" :class="wholeDiscUnmarked > 0 ? 'is-warn' : 'is-good'">
-            {{ wholeDiscUnmarked > 0 ? `${wholeDiscUnmarked.toLocaleString()} 待归类` : '已归类' }}
-          </span>
-        </div>
-        <h3>整轨母带与无损分轨</h3>
-        <p>
-          已有分轨整轨 {{ health.wholeDiscWithSplitsTotal.toLocaleString() }} 张；纯整轨 {{ health.standaloneWholeDiscCount.toLocaleString() }} 张
-          <template v-if="health.rescuedCueCount > 0">（含宽容救活 {{ health.rescuedCueCount }} 张失败 CUE）</template>
-          <template v-if="health.uncuedWholeDiscCount > 0">；无 CUE 整轨 {{ health.uncuedWholeDiscCount }} 张</template>。
-        </p>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="wholeDiscUnmarked > 0"
-            type="button"
-            class="gov-btn-primary"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'mark-whole-disc-masters')"
-          >
-            预览并归类整轨
-          </button>
-          <button
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'standalone-whole-disc' }"
-            @click="openBucketAndScroll('standalone-whole-disc')"
-          >
-            纯整轨 ({{ health.standaloneWholeDiscCount }})
-          </button>
-          <button
-            v-if="health.uncuedWholeDiscCount > 0"
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'uncued-whole-disc' }"
-            @click="openBucketAndScroll('uncued-whole-disc')"
-          >
-            无 CUE 整轨 ({{ health.uncuedWholeDiscCount }})
-          </button>
-        </div>
-      </article>
+      <div v-if="manualActionCards.length === 0" class="mpc-all-clear">
+        <strong>✓ 所有需要人工确认的项目均已处理完毕</strong>
+        <span>没有待分轨的整轨、没有待解包的 SACD、也没有扫描异常文件。</span>
+      </div>
 
-      <!-- 3. 乱码还原 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'mojibake', 'is-clear': health.mojibakePendingCount === 0 }"
-        @click="openBucketAndScroll('mojibake')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">03 · 编码无损修复</span>
-          <span class="gov-count-pill" :class="health.mojibakePendingCount > 0 ? 'is-alert' : 'is-good'">
-            {{ health.mojibakePendingCount > 0 ? `${health.mojibakePendingCount} 首待还原` : '已洁净' }}
-          </span>
-        </div>
-        <h3>GBK / Big5 乱码还原</h3>
-        <p>
-          识别老 MP3/WAV 中误按 Latin-1 读取的中文标签（如 <code>Âþ²½ÈËÉúÂ· → 漫步人生路</code>），已还原 {{ health.mojibakeFixedCount }} 首。
-        </p>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="health.mojibakePendingCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'repair-mojibake')"
-          >
-            预览并还原乱码
-          </button>
-        </div>
-      </article>
-
-      <!-- 4. 艺人名规范合并 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'artist-aliases', 'is-clear': health.artistAliasPendingCount === 0 }"
-        @click="openBucketAndScroll('artist-aliases')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">04 · 艺人规范词典</span>
-          <span class="gov-count-pill" :class="health.artistAliasPendingCount > 0 ? 'is-warn' : 'is-good'">
-            {{ health.artistAliasPendingCount > 0 ? `${health.artistAliasPendingCount.toLocaleString()} 首可合并` : '已规范' }}
-          </span>
-        </div>
-        <h3>艺人名统一合并</h3>
-        <p>
-          含王靖雯→王菲、G.E.M.→邓紫棋、Beyond→BEYOND 及繁转简，已规整 {{ health.artistAliasAppliedCount.toLocaleString() }} 首。
-        </p>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="health.artistAliasPendingCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'normalize-artists')"
-          >
-            预览并合并艺人
-          </button>
-          <button type="button" class="gov-btn-subtle" @click="openAliasManager">
-            别名词典
-          </button>
-        </div>
-      </article>
-
-      <!-- 5. 缺失标签智能补全与多版本徽章（含 WAV） -->
-      <article
-        class="gov-bucket-card"
-        :class="{
-          'is-active': activeBucket === 'missing-metadata' || activeBucket === 'edition-badges',
-          'is-clear': health.inferableMissingMetadataCount === 0 && health.editionPendingCount === 0,
-        }"
-        @click="openBucketAndScroll(health.inferableMissingMetadataCount > 0 ? 'missing-metadata' : 'edition-badges')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">05 · 全格式标签与多版本</span>
-          <span class="gov-count-pill" :class="health.inferableMissingMetadataCount > 0 || health.editionPendingCount > 0 ? 'is-warn' : 'is-good'">
-            <template v-if="health.inferableMissingMetadataCount > 0">
-              {{ health.inferableMissingMetadataCount.toLocaleString() }} 首待补/重校
-            </template>
-            <template v-else-if="health.editionPendingCount > 0">
-              {{ health.editionPendingCount.toLocaleString() }} 首待标版本
-            </template>
-            <template v-else>已补齐</template>
-          </span>
-        </div>
-        <h3>缺失标签补全 &amp; 多版本徽章</h3>
-        <p>
-          缺曲名 {{ health.missingTitleCount.toLocaleString() }} · 缺艺人 {{ health.missingArtistCount.toLocaleString() }} ·
-          缺专辑 {{ health.missingAlbumCount.toLocaleString() }} · 缺年份 {{ health.missingYearCount.toLocaleString() }}
-          <template v-if="health.editionTaggedCount > 0"> · 已标版本 {{ health.editionTaggedCount.toLocaleString() }}</template>（WAV 原文件无损治理）。
-        </p>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="health.inferableMissingMetadataCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'infer-missing-metadata')"
-          >
-            预览并补全标签
-          </button>
-          <button
-            v-if="health.editionPendingCount > 0"
-            type="button"
-            :class="health.inferableMissingMetadataCount > 0 ? 'gov-btn-subtle' : 'gov-btn-primary'"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'extract-editions')"
-          >
-            提取版本徽章 ({{ health.editionPendingCount.toLocaleString() }})
-          </button>
-          <button
-            v-if="health.editionPendingCount > 0 || health.editionTaggedCount > 0"
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'edition-badges' }"
-            @click="openBucketAndScroll('edition-badges')"
-          >
-            查看版本 ({{ health.editionPendingCount.toLocaleString() }})
-          </button>
-          <button
-            v-if="health.genericTrackDirsCount > 0"
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'generic-track-names' }"
-            @click="openBucketAndScroll('generic-track-names')"
-          >
-            无名音轨对齐 ({{ health.genericTrackDirsCount }})
-          </button>
-        </div>
-      </article>
-
-      <!-- 6. 音频时长后台扫头 -->
-      <article class="gov-bucket-card" :class="{ 'is-clear': health.durationMissingCount === 0 }">
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">06 · 64KB 极速只读扫头</span>
-          <span class="gov-count-pill" :class="durationJob?.state === 'running' ? 'is-warn' : health.durationMissingCount === 0 ? 'is-good' : 'is-warn'">
-            {{ durationJob?.state === 'running' ? '扫描中…' : `${durationPct}% 已就绪` }}
-          </span>
-        </div>
-        <h3>音频真实时长回填</h3>
-        <p>
-          仅读取文件前 64KB 头信息（零解码、零写盘），已获取 {{ (durationJob?.cachedCount ?? health.durationResolvedCount).toLocaleString() }} /
-          {{ (durationJob?.totalTracks ?? health.effectivePlayableTracks).toLocaleString() }} 首。
-        </p>
-        <div class="gov-progress-track" role="progressbar" :aria-valuenow="durationPct" aria-valuemin="0" aria-valuemax="100">
-          <div class="gov-progress-fill" :style="{ width: `${durationPct}%` }"></div>
-        </div>
-        <div class="gov-card-actions">
-          <button
-            v-if="durationJob?.state !== 'running' && health.durationMissingCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            @click="emit('start-duration-scan')"
-          >
-            {{ health.durationResolvedCount > 0 ? '继续后台扫描' : '启动极速扫描' }}
-          </button>
-          <button
-            v-else-if="durationJob?.state === 'running'"
-            type="button"
-            class="gov-btn-subtle"
-            @click="emit('stop-duration-scan')"
-          >
-            暂停扫描（本次已解析 {{ durationJob.resolvedInRun.toLocaleString() }}）
-          </button>
-          <span v-else class="gov-done-tag">
-            全库时长已扫描完成
-            <template v-if="health.effectivePlayableTracks > health.durationResolvedCount">
-              （{{ (health.effectivePlayableTracks - health.durationResolvedCount).toLocaleString() }} 首文件头异常已跳过）
-            </template>
-          </span>
-        </div>
-      </article>
-
-      <!-- 7. 专辑封面体检 -->
-      <article
-        class="gov-bucket-card"
-        :class="{
-          'is-active': activeBucket === 'missing-artwork' || activeBucket === 'low-res-artwork' || activeBucket === 'non-square-artwork',
-          'is-clear': health.artworkMissingCount === 0,
-        }"
-        @click="openBucketAndScroll('missing-artwork')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">07 · 视觉封面治理</span>
-          <span class="gov-count-pill" :class="artworkBatchJob?.state === 'running' ? 'is-warn' : health.artworkMissingCount > 0 ? 'is-alert' : 'is-good'">
-            {{ artworkBatchJob?.state === 'running' ? `补齐中 ${artworkBatchPct}%` : health.artworkMissingCount > 0 ? `${health.artworkMissingCount} 张缺图` : '缺图已清零' }}
-          </span>
-        </div>
-        <h3>专辑封面补齐与升级</h3>
-        <p>
-          已补齐 {{ health.artworkOverridesCount.toLocaleString() }} 张 · 待补 {{ health.artworkMissingCount }} 张缺图；
-          另有 {{ health.artworkLowResCount }} 张低清图、{{ health.artworkNonSquareCount }} 张非方图（五重曲目表验真，默认存入私有封面库，不改写源目录）。
-        </p>
-        <div v-if="artworkBatchJob?.state === 'running'" class="gov-card-live-meta">
-          <div class="gov-progress-track" role="progressbar" :aria-valuenow="artworkBatchPct" aria-valuemin="0" aria-valuemax="100">
-            <div class="gov-progress-fill" :style="{ width: `${artworkBatchPct}%` }"></div>
+      <template v-else>
+        <!-- A. 写入 NAS 文件 -->
+        <div v-if="nasWriteActions.length > 0" class="mpc-group-block">
+          <h4 class="mpc-group-label">A · 写入 NAS 磁盘文件（必须你确认后执行）</h4>
+          <div class="mpc-action-list">
+            <article v-for="card in nasWriteActions" :key="card.id" class="mpc-action-row" :class="`is-${card.tone}`">
+              <div class="mpc-action-info">
+                <div class="mpc-action-meta">
+                  <span class="gov-bucket-kicker">{{ card.kicker }}</span>
+                  <span class="gov-count-pill" :class="`is-${card.tone}`">{{ card.countText }}</span>
+                </div>
+                <strong>{{ card.title }}</strong>
+                <p>{{ card.description }}</p>
+              </div>
+              <div class="mpc-action-btns">
+                <button type="button" class="gov-btn-primary" @click="card.onPrimary">{{ card.primaryLabel }}</button>
+                <button v-if="card.secondaryLabel && card.onSecondary" type="button" class="gov-btn-subtle" @click="card.onSecondary">{{ card.secondaryLabel }}</button>
+              </div>
+            </article>
           </div>
-          <small class="gov-card-live-text">
-            正在验真：{{ artworkBatchJob.currentAlbumLabel || '准备中…' }} · 已补 {{ artworkBatchJob.appliedCount }} · 跳过低置信 {{ artworkBatchJob.skippedLowConfidence }}
-          </small>
         </div>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="artworkBatchJob?.state !== 'running' && health.artworkMissingCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            @click="emit('start-artwork-batch', 'missing-artwork')"
-          >
-            一键批量补齐高置信封面
-          </button>
-          <button
-            v-else-if="artworkBatchJob?.state === 'running'"
-            type="button"
-            class="gov-btn-subtle"
-            @click="emit('stop-artwork-batch')"
-          >
-            暂停补图（{{ artworkBatchJob.processedAlbums }}/{{ artworkBatchJob.totalAlbums }} · 已补 {{ artworkBatchJob.appliedCount }}）
-          </button>
-          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'missing-artwork' }" @click="openBucketAndScroll('missing-artwork')">
-            缺图 ({{ health.artworkMissingCount }})
-          </button>
-          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'low-res-artwork' }" @click="openBucketAndScroll('low-res-artwork')">
-            糊图 ({{ health.artworkLowResCount }})
-          </button>
-          <button type="button" class="gov-btn-subtle" :class="{ 'is-selected': activeBucket === 'non-square-artwork' }" @click="openBucketAndScroll('non-square-artwork')">
-            非方图 ({{ health.artworkNonSquareCount }})
-          </button>
-        </div>
-      </article>
 
-      <!-- 8. 被拒文件诊断 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'rejected-files', 'is-clear': health.rejectedFilesCount === 0 }"
-        @click="openBucketAndScroll('rejected-files')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">08 · 扫描异常诊断</span>
-          <span class="gov-count-pill" :class="health.rejectedFilesCount > 0 ? 'is-warn' : 'is-good'">
-            {{ health.rejectedFilesCount }} 个文件
-          </span>
-        </div>
-        <h3>扫描被拒文件清单</h3>
-        <p v-if="health.rejectedFilesCount > 0">
-          {{ Object.entries(health.rejectedByReason).slice(0, 3).map(([k, v]) => `${k}: ${v}`).join(' · ') }}
-        </p>
-        <p v-else>所有扫描音频文件均已顺利解析入库。</p>
-      </article>
-
-      <!-- 9. Roon 风格多版本发烧专辑 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'multi-editions', 'is-clear': multiEditionAllPinned }"
-        @click="openBucketAndScroll('multi-editions')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">09 · Roon 多版本优选</span>
-          <span class="gov-count-pill" :class="multiEditionAllPinned ? 'is-good' : 'is-warn'">
-            {{ multiEditionAllPinned ? `已全锁定 ${(health.multiEditionPinnedCount ?? 0).toLocaleString()} 组` : `${(health.multiEditionPinnedCount ?? 0).toLocaleString()} / ${health.multiEditionGroupsCount.toLocaleString()} 组已锁定` }}
-          </span>
-        </div>
-        <h3>多版本发烧专辑 · 首选锁定</h3>
-        <p>
-          检测到 {{ health.multiEditionGroupsCount.toLocaleString() }} 组同专辑多版本收藏（共 {{ health.multiEditionAlbumsCount.toLocaleString() }} 个独立版本目录），已锁定 {{ (health.multiEditionPinnedCount ?? 0).toLocaleString() }} 组最高音质首选版。
-        </p>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="health.multiEditionGroupsCount > 0 && !multiEditionAllPinned"
-            type="button"
-            class="gov-btn-primary"
-            :disabled="pinningGroupKey === '__AUTO_LOCK_ALL__'"
-            @click="emit('pin-primary-edition', { groupKey: '__AUTO_LOCK_ALL__' })"
-          >
-            {{ pinningGroupKey === '__AUTO_LOCK_ALL__' ? '锁定中…' : `一键锁定剩余 ${(health.multiEditionGroupsCount - (health.multiEditionPinnedCount ?? 0)).toLocaleString()} 组首选版` }}
-          </button>
-          <span v-else-if="multiEditionAllPinned" class="gov-done-tag">全部首选版已锁定</span>
-          <button
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'multi-editions' }"
-            @click="openBucketAndScroll('multi-editions')"
-          >
-            管理多版本与首选版
-          </button>
-        </div>
-      </article>
-
-      <!-- 10. 同步歌词补齐 (.lrc) -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'missing-lyrics', 'is-clear': health.missingLyricsCount === 0 && (health.lyricsLrcScanPendingDirs ?? 0) === 0 }"
-        @click="openBucketAndScroll('missing-lyrics')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">10 · 时间轴歌词治理</span>
-          <span class="gov-count-pill" :class="lyricsBatchJob?.state === 'running' || (health.lyricsLrcScanPendingDirs ?? 0) > 0 ? 'is-warn' : health.missingLyricsCount === 0 ? 'is-good' : 'is-warn'">
-            {{ lyricsBatchJob?.state === 'running' ? `补齐中 ${lyricsBatchPct}%` : (health.lyricsLrcScanPendingDirs ?? 0) > 0 ? `核对本地 .lrc (剩 ${(health.lyricsLrcScanPendingDirs ?? 0).toLocaleString()} 目录)…` : `${health.missingLyricsCount.toLocaleString()} 首缺词` }}
-          </span>
-        </div>
-        <h3>同步歌词补齐（多源时间轴）</h3>
-        <p>
-          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首（NAS 原有 .lrc {{ (health.lyricsLocalLrcCount ?? 0).toLocaleString() }} 首 + 私有补全库 {{ (health.lyricsPrivateDbCount ?? 0).toLocaleString() }} 首）· 待补 {{ health.missingLyricsCount.toLocaleString() }} 首人声<template v-if="(health.lyricsExcludedInstrumentalCount ?? 0) > 0">（已排除 {{ health.lyricsExcludedInstrumentalCount!.toLocaleString() }} 首古典/纯器乐）</template>。
-          <br /><span class="gov-card-live-text">听歌顺位：1. NAS 原有 .lrc → 2. 文件内嵌词 → 3. 私有补全库 → 4. 实时联网（绝不覆盖已有歌词）</span>
-        </p>
-        <div v-if="lyricsBatchJob?.state === 'running'" class="gov-card-live-meta">
-          <div class="gov-progress-track" role="progressbar" :aria-valuenow="lyricsBatchPct" aria-valuemin="0" aria-valuemax="100">
-            <div class="gov-progress-fill" :style="{ width: `${lyricsBatchPct}%` }"></div>
+        <!-- B. 异常文件与冷门项 -->
+        <div v-if="humanReviewActions.length > 0" class="mpc-group-block">
+          <h4 class="mpc-group-label">B · 异常文件与冷门项（机器拿不准，需你拍板）</h4>
+          <div class="mpc-action-list">
+            <article v-for="card in humanReviewActions" :key="card.id" class="mpc-action-row" :class="`is-${card.tone}`">
+              <div class="mpc-action-info">
+                <div class="mpc-action-meta">
+                  <span class="gov-bucket-kicker">{{ card.kicker }}</span>
+                  <span class="gov-count-pill" :class="`is-${card.tone}`">{{ card.countText }}</span>
+                </div>
+                <strong>{{ card.title }}</strong>
+                <p>{{ card.description }}</p>
+              </div>
+              <div class="mpc-action-btns">
+                <button type="button" class="gov-btn-primary" @click="card.onPrimary">{{ card.primaryLabel }}</button>
+                <button v-if="card.secondaryLabel && card.onSecondary" type="button" class="gov-btn-subtle" @click="card.onSecondary">{{ card.secondaryLabel }}</button>
+              </div>
+            </article>
           </div>
-          <small class="gov-card-live-text">
-            正在检索：{{ lyricsBatchJob.currentTrackLabel || '准备中…' }} · 已写 {{ lyricsBatchJob.writtenCount }} · 跳过 {{ lyricsBatchJob.skippedCount }}<template v-if="lyricsBatchJob.failedCount > 0"> · 失败 {{ lyricsBatchJob.failedCount }}</template>
-          </small>
         </div>
-        <div class="gov-card-actions" @click.stop>
-          <button
-            v-if="lyricsBatchJob?.state !== 'running' && health.missingLyricsCount > 0"
-            type="button"
-            class="gov-btn-primary"
-            @click="emit('start-lyrics-batch')"
-          >
-            一键批量补齐同步歌词
-          </button>
-          <button
-            v-else-if="lyricsBatchJob?.state === 'running'"
-            type="button"
-            class="gov-btn-subtle"
-            @click="emit('stop-lyrics-batch')"
-          >
-            暂停补词（{{ lyricsBatchJob.processedTracks }}/{{ lyricsBatchJob.totalTracks }} · 已写 {{ lyricsBatchJob.writtenCount }}）
-          </button>
-          <button
-            type="button"
-            class="gov-btn-subtle"
-            :class="{ 'is-selected': activeBucket === 'missing-lyrics' }"
-            @click="openBucketAndScroll('missing-lyrics')"
-          >
-            单曲检索写入
-          </button>
-        </div>
-      </article>
+      </template>
+    </section>
 
-      <!-- 11. 双轴流派分类（8 语种 × 9 大类 55 子流派） -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'unclassified-genre', 'is-clear': (health.unclassifiedGenreCount ?? 0) === 0 }"
-        @click="openBucketAndScroll('unclassified-genre')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">11 · 双轴流派星海</span>
-          <span class="gov-count-pill" :class="onlineGenreEnrichJob?.state === 'running' ? 'is-warn' : (health.unclassifiedGenreCount ?? 0) > 0 ? 'is-warn' : 'is-good'">
-            {{ onlineGenreEnrichJob?.state === 'running' ? `在线增强 ${genreEnrichPct}%` : (health.unclassifiedGenreCount ?? 0) > 0 ? `${(health.unclassifiedGenreCount ?? 0).toLocaleString()} 首待分类` : '已全部分类' }}
-          </span>
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <!-- 第三段：6 步后台自动流水线（只读 / 私有库，扫描新歌后自动串联）   -->
+    <!-- ═══════════════════════════════════════════════════════════════ -->
+    <section v-if="health" class="mpc-section" aria-label="后台自动处理流水线">
+      <div class="mpc-section-head">
+        <div>
+          <h3>后台自动流水线（6 步零写盘）</h3>
+          <p>
+            点「扫描新歌」完成后会自动按顺序跑完以下 6 步；播放 Hi-Res 或做声学测量时自动避让。
+            <template v-if="bgSnapshot?.yieldingReason">
+              <strong class="mpc-yield-inline"> · 当前正在自动避让</strong>
+            </template>
+          </p>
         </div>
-        <h3>语种 × 9 大类 55 子流派</h3>
-        <p>
-          已分类 {{ (health.classifiedGenreCount ?? 0).toLocaleString() }} 首 · 待分类 {{ (health.unclassifiedGenreCount ?? 0).toLocaleString() }} 首（支持 MusicBrainz 专辑级在线增强，一键可撤回）。
-        </p>
-        <div v-if="onlineGenreEnrichJob?.state === 'running'" class="gov-card-live-meta">
-          <div class="gov-progress-track" role="progressbar" :aria-valuenow="genreEnrichPct" aria-valuemin="0" aria-valuemax="100">
-            <div class="gov-progress-fill" :style="{ width: `${genreEnrichPct}%` }"></div>
-          </div>
-          <small class="gov-card-live-text">
-            在线核对：{{ onlineGenreEnrichJob.currentAlbum || '准备中…' }} · 已增强 {{ onlineGenreEnrichJob.enrichedAlbums }} 张（{{ onlineGenreEnrichJob.enrichedTracks }} 首）· 跳过 {{ onlineGenreEnrichJob.skippedAlbums }}
-          </small>
-        </div>
-        <div class="gov-card-actions" @click.stop>
+        <div class="mpc-head-actions">
           <button
-            v-if="(health.autoClassifiableGenreCount ?? health.unclassifiedGenreCount ?? 0) > 0"
+            v-if="backgroundEngines"
             type="button"
-            class="gov-btn-primary"
-            :disabled="previewLoading || applyingFix"
-            @click="emit('open-preview', 'classify-genre-language')"
+            :class="isPipelineRunning || isPipelineArmed ? 'gov-btn-subtle' : 'gov-btn-primary'"
+            :disabled="backgroundEngines.busy.value"
+            @click="startOrStopAutoPipeline"
           >
-            一键补全双轴流派 ({{ (health.autoClassifiableGenreCount ?? health.unclassifiedGenreCount ?? 0).toLocaleString() }})
+            {{ isPipelineRunning || isPipelineArmed ? '停止自动流水线' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 6 步' }}
           </button>
-          <span v-else-if="(health.unclassifiedGenreCount ?? 0) === 0" class="gov-done-tag">本地分类已闭环</span>
-          <span v-else class="gov-done-tag">本地规则已闭环 · 剩余需在线增强</span>
+        </div>
+      </div>
+
+      <ol class="mpc-pipeline-grid">
+        <li
+          v-for="stage in pipelineStageRows"
+          :key="stage.id"
+          class="mpc-stage-card"
+          :class="`is-${stage.state}`"
+        >
+          <div class="mpc-stage-top">
+            <span class="mpc-stage-num">{{ stage.step }}</span>
+            <span class="mpc-stage-scope">{{ stage.scope }}</span>
+            <span class="mpc-stage-badge" :class="`is-${stage.state}`">{{ pipelineStageBadge(stage.state) }}</span>
+          </div>
+          <strong>{{ stage.label }}</strong>
+          <p>{{ stage.detail }}</p>
+        </li>
+      </ol>
+
+      <!-- 折叠面板 A：已完成规则与常用维护工具（不平时抢视线） -->
+      <details class="mpc-drawer">
+        <summary>
+          <span><strong>常用维护工具与单步操作</strong><small>艺人别名词典 · 多版本首选 · MusicBrainz 流派增强 · SACD 扫描</small></span>
+        </summary>
+        <div class="mpc-drawer-body mpc-tools-row">
+          <button type="button" class="gov-btn-subtle" @click="openAliasManager">艺人别名词典</button>
+          <button type="button" class="gov-btn-subtle" @click="openBucketAndScroll('multi-editions')">
+            多版本首选 ({{ health.multiEditionPinnedCount ?? 0 }}/{{ health.multiEditionGroupsCount }})
+          </button>
+          <button type="button" class="gov-btn-subtle" @click="openBucketAndScroll('unclassified-genre')">
+            双轴流派明细 ({{ (health.classifiedGenreCount ?? 0).toLocaleString() }} 已分类)
+          </button>
           <button
             v-if="onlineGenreEnrichJob?.state !== 'running'"
             type="button"
             class="gov-btn-subtle"
             @click="emit('start-online-genre-enrich')"
           >
-            MusicBrainz 在线增强
+            MusicBrainz 流派在线增强
           </button>
-          <button
-            v-else
-            type="button"
-            class="gov-btn-subtle"
-            @click="emit('stop-online-genre-enrich')"
-          >
-            暂停在线增强（{{ onlineGenreEnrichJob.processedAlbums }}/{{ onlineGenreEnrichJob.totalAlbums }}）
+          <button v-else type="button" class="gov-btn-subtle" @click="emit('stop-online-genre-enrich')">
+            暂停流派增强 ({{ onlineGenreEnrichJob.processedAlbums }}/{{ onlineGenreEnrichJob.totalAlbums }})
           </button>
-        </div>
-      </article>
-
-      <!-- 12. SACD .iso 母盘资产与安全解包 -->
-      <article
-        class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'sacd-iso-masters', 'is-clear': (health.sacdIsoMastersTotal ?? 0) > 0 && (health.sacdIsoPendingExtractCount ?? 0) === 0 }"
-        @click="openBucketAndScroll('sacd-iso-masters')"
-      >
-        <div class="gov-bucket-head">
-          <span class="gov-bucket-kicker">12 · SACD 母盘资产</span>
-          <span class="gov-count-pill" :class="sacdExtractJob?.state === 'running' ? 'is-warn' : (health.sacdIsoPendingExtractCount ?? 0) > 0 ? 'is-warn' : 'is-good'">
-            {{ sacdExtractJob?.state === 'running' ? `解包中 ${sacdExtractPct}%` : (health.sacdIsoMastersTotal ?? 0) > 0 ? `${health.sacdIsoMastersTotal} 张 SACD 母盘` : '点击扫描' }}
-          </span>
-        </div>
-        <h3>SACD .iso 母盘识别与解包</h3>
-        <p>
-          已关联 DSF {{ health.sacdIsoLinkedDsfCount ?? 0 }} 张 · 待解包 {{ health.sacdIsoPendingExtractCount ?? 0 }} 张（原 .iso 永久标记为母盘资产，绝不删除）。
-          <template v-if="!sacdExtractAvailable && (health.sacdIsoPendingExtractCount ?? 0) > 0">
-            <br /><span class="gov-card-hint-warn">当前未检测到 <code>sacd_extract</code>，请先点击下方配置可执行文件后再一键解包为 2.0 DSF。</span>
-          </template>
-        </p>
-        <div v-if="sacdExtractJob?.state === 'running'" class="gov-card-live-meta">
-          <div class="gov-progress-track" role="progressbar" :aria-valuenow="sacdExtractPct" aria-valuemin="0" aria-valuemax="100">
-            <div class="gov-progress-fill" :style="{ width: `${sacdExtractPct}%` }"></div>
-          </div>
-          <small class="gov-card-live-text">
-            正在解包：{{ sacdExtractJob.currentIso || '准备中…' }} · 成功 {{ sacdExtractJob.extractedMasters }} · 失败 {{ sacdExtractJob.failedMasters }}
-          </small>
-        </div>
-        <div class="gov-card-actions" @click.stop>
-          <button type="button" class="gov-btn-primary" :disabled="sacdMastersLoading" @click="emit('scan-sacd-masters')">
-            {{ sacdMastersLoading ? '扫描中…' : '扫描曲库 SACD .iso' }}
-          </button>
-          <button
-            v-if="sacdExtractAvailable && (health.sacdIsoPendingExtractCount ?? 0) > 0 && sacdExtractJob?.state !== 'running'"
-            type="button"
-            class="gov-btn-primary"
-            @click="emit('start-sacd-extract')"
-          >
-            一键解包 DSF ({{ health.sacdIsoPendingExtractCount }})
-          </button>
-          <button
-            v-else-if="sacdExtractJob?.state === 'running'"
-            type="button"
-            class="gov-btn-subtle"
-            @click="emit('stop-sacd-extract')"
-          >
-            暂停解包（{{ sacdExtractJob.processedMasters }}/{{ sacdExtractJob.totalMasters }}）
+          <button type="button" class="gov-btn-subtle" :disabled="sacdMastersLoading" @click="emit('scan-sacd-masters')">
+            {{ sacdMastersLoading ? '扫描 SACD 中…' : `扫描曲库 SACD .iso (${health.sacdIsoMastersTotal ?? 0})` }}
           </button>
           <button type="button" class="gov-btn-subtle" @click="emit('pick-sacd-extract-binary')">
             {{ sacdExtractAvailable ? 'sacd_extract ✓' : '配置 sacd_extract' }}
           </button>
+          <button v-if="health.mojibakePendingCount > 0" type="button" class="gov-btn-subtle" @click="emit('open-preview', 'repair-mojibake')">
+            单独预览乱码 ({{ health.mojibakePendingCount }})
+          </button>
+          <button v-if="health.artistAliasPendingCount > 0" type="button" class="gov-btn-subtle" @click="emit('open-preview', 'normalize-artists')">
+            单独预览艺人合并 ({{ health.artistAliasPendingCount }})
+          </button>
+          <button v-if="health.inferableMissingMetadataCount > 0" type="button" class="gov-btn-subtle" @click="emit('open-preview', 'infer-missing-metadata')">
+            单独预览标签补齐 ({{ health.inferableMissingMetadataCount }})
+          </button>
         </div>
-      </article>
+      </details>
+
+      <!-- 折叠面板 B：完整算力调度、CLAP 双塔模型与 9 引擎独立开关 -->
+      <details
+        v-if="backgroundEngines?.available.value"
+        ref="enginesPanelRef"
+        class="mpc-drawer"
+        :open="enginesDrawerOpen"
+        @toggle="enginesDrawerOpen = ($event.currentTarget as HTMLDetailsElement).open"
+      >
+        <summary>
+          <span>
+            <strong>算力核心调度、CLAP 模型与 9 引擎明细</strong>
+            <small>
+              {{ bgSnapshot?.effectiveWorkers ? `当前生效 ${bgSnapshot.effectiveWorkers} 核` : '调节 CPU 核数' }}
+              · {{ acousticModel?.state === 'ready' ? 'CLAP FP16 已就绪' : 'CLAP 模型未安装' }}
+              · 支持新 Mac 局域网高速同步
+            </small>
+          </span>
+        </summary>
+        <div class="mpc-drawer-body">
+          <AcousticEngineSettings
+            :snapshot="backgroundEngines.snapshot.value"
+            :loading="backgroundEngines.loading.value"
+            :busy="backgroundEngines.busy.value"
+            :notice="backgroundEngines.notice.value"
+            :error="backgroundEngines.error.value"
+            @refresh="backgroundEngines.refresh()"
+            @control-task="backgroundEngines.controlTask($event.taskId, $event.action)"
+            @update-policy="backgroundEngines.updatePolicy($event)"
+            @start-download="backgroundEngines.startModelDownload($event)"
+            @pick-local-pack="backgroundEngines.pickAndImportModelPack()"
+            @sync-lan-peer="backgroundEngines.syncFromLanPeer($event.peerBaseUrl, $event.includeAcousticIndex)"
+            @remove-model="backgroundEngines.removeModelPack()"
+            @trigger-incremental="backgroundEngines.triggerIncrementalIndex($event)"
+            @pick-sacd-extract="backgroundEngines.pickSacdExtractBinary()"
+          />
+        </div>
+      </details>
     </section>
 
     <!-- 明细核查工作台 -->
@@ -1854,6 +2053,13 @@ onMounted(() => {
             {{ coverSearching ? '搜索中…' : '在线搜图' }}
           </button>
         </form>
+        <div class="mpc-web-cover-row">
+          <span>冷门绝版网页搜图：</span>
+          <button type="button" class="gov-btn-subtle" @click="openWebCoverSearch('douban')">豆瓣音乐</button>
+          <button type="button" class="gov-btn-subtle" @click="openWebCoverSearch('bing')">Bing 图片</button>
+          <button type="button" class="gov-btn-subtle" @click="openWebCoverSearch('google')">Google 图片</button>
+          <small v-if="webSearchCopiedHint" class="mpc-web-hint">{{ webSearchCopiedHint }}</small>
+        </div>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
         <!-- 本机拖拽 / 选文件 / Cmd+V 粘贴图片 / 粘贴 URL -->
@@ -2456,5 +2662,345 @@ onMounted(() => {
   margin-top: 4px;
   font-size: 11.5px;
   color: var(--mb-warn-text, #f5b971);
+}
+
+/* ── 媒体处理中心 3 段式状态看板样式 ── */
+.mpc-overview {
+  display: grid;
+  gap: 18px;
+  padding: 22px 24px;
+  border-radius: 20px;
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.1));
+  background: var(--mb-glass-clear, rgba(255, 255, 255, 0.04));
+  backdrop-filter: blur(16px) saturate(140%);
+}
+.mpc-overview.is-good {
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.mpc-overview.is-running {
+  border-color: rgba(59, 130, 246, 0.42);
+}
+.mpc-overview-top {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.mpc-overview-copy {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.mpc-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.mpc-title-row h2 {
+  margin: 0;
+  font-size: 24px;
+  letter-spacing: -0.02em;
+}
+.mpc-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 650;
+  background: rgba(148, 163, 184, 0.16);
+}
+.mpc-status-pill.is-good {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+}
+.mpc-status-pill.is-running {
+  background: rgba(59, 130, 246, 0.2);
+  color: #60a5fa;
+}
+.mpc-status-pill.is-warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+.mpc-status-pill.is-alert {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+}
+.mpc-verdict {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.mpc-subcopy {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.68));
+  line-height: 1.5;
+}
+.mpc-coverage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--mb-divider, rgba(255, 255, 255, 0.08));
+}
+.mpc-cov-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(128, 128, 128, 0.07);
+}
+.mpc-cov-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.mpc-cov-head strong {
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+.mpc-cov-head strong.is-ok { color: #4ade80; }
+.mpc-cov-head strong.is-warn { color: #fbbf24; }
+.mpc-cov-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+.mpc-cov-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 260ms ease;
+}
+.mpc-cov-fill.is-ok { background: #22c55e; }
+.mpc-cov-fill.is-running { background: #3b82f6; }
+.mpc-cov-fill.is-warn { background: #f59e0b; }
+.mpc-cov-item small {
+  font-size: 11px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.62));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mpc-section {
+  display: grid;
+  gap: 14px;
+  padding: 20px 22px;
+  border-radius: 18px;
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.09));
+  background: var(--mb-glass-clear, rgba(255, 255, 255, 0.03));
+}
+.mpc-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.mpc-section-head h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+.mpc-section-head p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.66));
+}
+.mpc-yield-inline {
+  color: #60a5fa;
+}
+.mpc-all-clear {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  background: rgba(34, 197, 94, 0.09);
+}
+.mpc-all-clear strong {
+  color: #4ade80;
+  font-size: 14px;
+}
+.mpc-all-clear span {
+  font-size: 12.5px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.72));
+}
+.mpc-group-block {
+  display: grid;
+  gap: 10px;
+}
+.mpc-group-label {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.72));
+}
+.mpc-action-list {
+  display: grid;
+  gap: 10px;
+}
+.mpc-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.09));
+  background: rgba(128, 128, 128, 0.06);
+}
+.mpc-action-row.is-alert {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+.mpc-action-info {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.mpc-action-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mpc-action-info strong {
+  font-size: 14.5px;
+}
+.mpc-action-info p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.66));
+  line-height: 1.45;
+}
+.mpc-action-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mpc-pipeline-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+.mpc-stage-card {
+  display: grid;
+  gap: 5px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.08));
+  background: rgba(128, 128, 128, 0.05);
+}
+.mpc-stage-card.is-running {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.08);
+}
+.mpc-stage-card.is-completed,
+.mpc-stage-card.is-skipped {
+  border-color: rgba(34, 197, 94, 0.25);
+}
+.mpc-stage-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+.mpc-stage-num {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+.mpc-stage-scope {
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.58));
+}
+.mpc-stage-badge {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 650;
+  background: rgba(148, 163, 184, 0.16);
+}
+.mpc-stage-badge.is-completed,
+.mpc-stage-badge.is-skipped {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+.mpc-stage-badge.is-running {
+  background: rgba(59, 130, 246, 0.2);
+  color: #60a5fa;
+}
+.mpc-stage-badge.is-error {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+}
+.mpc-stage-card strong {
+  font-size: 13.5px;
+}
+.mpc-stage-card p {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.64));
+  line-height: 1.4;
+}
+
+.mpc-drawer {
+  border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.08));
+  border-radius: 14px;
+  background: rgba(128, 128, 128, 0.04);
+  overflow: hidden;
+}
+.mpc-drawer > summary {
+  padding: 13px 16px;
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.mpc-drawer > summary::-webkit-details-marker {
+  display: none;
+}
+.mpc-drawer > summary span {
+  display: grid;
+  gap: 2px;
+}
+.mpc-drawer > summary small {
+  font-size: 11.5px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.6));
+}
+.mpc-drawer-body {
+  padding: 0 16px 16px;
+}
+.mpc-tools-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mpc-web-cover-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--mb-text-secondary, rgba(255, 255, 255, 0.72));
+}
+.mpc-web-hint {
+  color: #4ade80;
+  font-size: 11.5px;
 }
 </style>

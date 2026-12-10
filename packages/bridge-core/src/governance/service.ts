@@ -2996,6 +2996,51 @@ export class LibraryGovernanceService {
     };
   }
 
+  /**
+   * 媒体处理中心 6 步全自动流水线第 1 步：
+   * 仅执行零写盘、纯覆盖层、可随时逐批撤回的安全基础规则（绝不触碰 NAS 源文件）。
+   */
+  runSafeAutoRules(): { appliedTotal: number; appliedRules: string[]; summary: string } {
+    const health = this.getHealthReport(true);
+    const appliedRules: string[] = [];
+    let appliedTotal = 0;
+
+    const runFixIfNeeded = (kind: LibraryGovernanceFixKind, label: string, pendingCount: number) => {
+      if (pendingCount <= 0) return;
+      try {
+        const receipt = this.applyFix({ kind });
+        if (receipt.affectedCount > 0) {
+          appliedTotal += receipt.affectedCount;
+          appliedRules.push(`${label} ${receipt.affectedCount} 首`);
+        }
+      } catch {
+        // non-fatal single rule failure; continue remaining rules
+      }
+    };
+
+    runFixIfNeeded('repair-mojibake', '乱码还原', health.mojibakePendingCount);
+    runFixIfNeeded('normalize-artists', '艺人合并', health.artistAliasPendingCount);
+    runFixIfNeeded('infer-missing-metadata', '标签补齐', health.inferableMissingMetadataCount);
+    runFixIfNeeded('extract-editions', '版本徽章', health.editionPendingCount);
+    runFixIfNeeded('classify-genre-language', '双轴流派', health.autoClassifiableGenreCount ?? 0);
+
+    const remainingEditions = Math.max(0, health.multiEditionGroupsCount - (health.multiEditionPinnedCount ?? 0));
+    if (remainingEditions > 0) {
+      try {
+        this.setPrimaryEdition({ groupKey: '__AUTO_LOCK_ALL__' });
+        appliedTotal += remainingEditions;
+        appliedRules.push(`多版本首选 ${remainingEditions} 组`);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const summary = appliedRules.length > 0
+      ? `已完成基础规则规整：${appliedRules.join(' · ')}`
+      : '基础标签、艺人、版本与本地流派均已规整完毕';
+    return { appliedTotal, appliedRules, summary };
+  }
+
   applyFix(input: { kind: LibraryGovernanceFixKind; trackIds?: readonly string[] | undefined }): LibraryGovernanceBatchReceipt {
     const snap = this.getSnapshot(false);
     const filterSet = input.trackIds && input.trackIds.length > 0 ? new Set(input.trackIds) : null;
@@ -3431,6 +3476,7 @@ export class LibraryGovernanceService {
     deferInvalidate?: boolean | undefined;
     minResolutionPx?: number | undefined;
     maxAspectDiff?: number | undefined;
+    privateOnly?: boolean | undefined;
   }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
     const root = this.getRootByIdFast(input.rootId);
     if (!root || !root.path) {
@@ -3498,10 +3544,10 @@ export class LibraryGovernanceService {
       }
     }
 
-    // Audit #06: When controlled source writes are disabled (default), store purely in Mousa app-data DB path
-    // with ZERO mutation to the user's music folder. When enabled, go through controlled backup+journal+verify write.
+    // Audit #06: When controlled source writes are disabled (default) or privateOnly is requested (auto pipeline),
+    // store purely in Mousa app-data DB path with ZERO mutation to the user's music folder.
     let destPath: string;
-    if (this.isSourceWriteEnabled()) {
+    if (!input.privateOnly && this.isSourceWriteEnabled()) {
       const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
       destPath = path.join(targetDir, fileName);
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录专辑封面');
@@ -4599,6 +4645,7 @@ export class LibraryGovernanceService {
     sourceLabel?: string | undefined;
     overwriteExisting?: boolean | undefined;
     deferInvalidate?: boolean | undefined;
+    privateOnly?: boolean | undefined;
   }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
     if (input.imageUrl && !input.bytesBase64 && !input.localFilePath) {
       if (input.imageUrl.startsWith('data:image/')) {
@@ -4678,10 +4725,10 @@ export class LibraryGovernanceService {
       }
     }
 
-    // Audit #06: When controlled source writes are disabled (default), keep pure-DB cover selection path
-    // inside Mousa's app-data dir (never writing/overwriting files in the music folder).
+    // Audit #06: When controlled source writes are disabled (default) or privateOnly is requested (auto pipeline),
+    // keep pure-DB cover selection path inside Mousa's app-data dir (never writing/overwriting files in the music folder).
     let destPath: string;
-    if (this.isSourceWriteEnabled()) {
+    if (!input.privateOnly && this.isSourceWriteEnabled()) {
       const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
       destPath = path.join(targetDir, fileName);
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录本地封面');
@@ -4879,6 +4926,7 @@ export class LibraryGovernanceService {
   startArtworkBatch(input: {
     bucket?: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork' | undefined;
     overwriteExisting?: boolean | undefined;
+    privateOnly?: boolean | undefined;
   }): LibraryGovernanceArtworkBatchJobStatus {
     if (this.artworkBatchStatus.state === 'running') {
       return { ...this.artworkBatchStatus };
@@ -4976,6 +5024,7 @@ export class LibraryGovernanceService {
                   sourceLabel: goodLocal.sourceLabel,
                   overwriteExisting,
                   deferInvalidate: true,
+                  privateOnly: input.privateOnly,
                 });
               } else if (goodLocal.imageUrl.startsWith('data:image/')) {
                 await this.applyLocalAlbumCover({
@@ -4985,6 +5034,7 @@ export class LibraryGovernanceService {
                   sourceLabel: goodLocal.sourceLabel,
                   overwriteExisting,
                   deferInvalidate: true,
+                  privateOnly: input.privateOnly,
                 });
               }
               applied = true;
@@ -5026,6 +5076,7 @@ export class LibraryGovernanceService {
                   deferInvalidate: true,
                   minResolutionPx: 600,
                   maxAspectDiff: 0.10,
+                  privateOnly: input.privateOnly,
                 });
                 appliedSinceFlush += 1;
                 this.artworkBatchStatus = {
@@ -5367,6 +5418,7 @@ export class LibraryGovernanceService {
     overwriteExisting?: boolean | undefined;
     sourceLabel?: string | undefined;
     deferInvalidate?: boolean | undefined;
+    privateOnly?: boolean | undefined;
     resolvedTrack?: { rootPath: string; relative: string; dirKey: string } | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
     const track = input.resolvedTrack ?? this.getSnapshot(false).tracksById.get(input.trackId);
@@ -5375,7 +5427,7 @@ export class LibraryGovernanceService {
     const stem = path.basename(sourcePath, path.extname(sourcePath));
     const lrcFilePath = path.join(targetDir, `${stem}.lrc`);
     const normalizedText = input.lrcText.replace(/\r\n/gu, '\n').trim() + '\n';
-    const sourceWriteOn = this.isSourceWriteEnabled();
+    const sourceWriteOn = !input.privateOnly && this.isSourceWriteEnabled();
 
     if (sourceWriteOn) {
       const targetExists = await fsp.stat(targetDir).then(s => s.isDirectory(), () => false);
@@ -5440,7 +5492,7 @@ export class LibraryGovernanceService {
     return { ...this.lyricsBatchStatus };
   }
 
-  startLyricsBatch(input: { maxTracks?: number | undefined }): LibraryGovernanceLyricsBatchJobStatus {
+  startLyricsBatch(input: { maxTracks?: number | undefined; privateOnly?: boolean | undefined }): LibraryGovernanceLyricsBatchJobStatus {
     if (this.lyricsBatchStatus.state === 'running') {
       return { ...this.lyricsBatchStatus };
     }
@@ -5557,6 +5609,7 @@ export class LibraryGovernanceService {
                   overwriteExisting: false,
                   sourceLabel: matched.sourceLabel,
                   deferInvalidate: true,
+                  privateOnly: input.privateOnly,
                   resolvedTrack: { rootPath: t.rootPath, relative: t.relative, dirKey: t.dirKey },
                 });
                 writtenSinceFlush += 1;

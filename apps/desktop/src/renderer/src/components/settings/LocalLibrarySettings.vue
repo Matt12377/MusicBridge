@@ -250,7 +250,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
 
           <details v-if="props.workspace&&card.managed" class="library-options"><summary>音乐库选项</summary><div class="tool-content">
             <div class="field-action"><label class="field">本地显示名<input v-model="libraryNames[card.id]" maxlength="256" :disabled="props.workspace.locked.value"></label><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.rename(card.id,libraryNames[card.id]||'')">保存本地库名称</button></div>
-            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="void onToggleWatch(card.id,$event)"><span>监听文件变化并局部刷新<small>自动发现此目录中的新增与变更（SMB 网络盘建议手动点「增量扫描」更稳定）。</small></span></label>
+            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="void onToggleWatch(card.id,$event)"><span>记录目录变化监听标记<small>NAS / SMB 网络盘建议在媒体处理中心手动点击「扫描新歌」，完成后自动运行 6 步后台处理。</small></span></label>
             <div class="button-row"><button type="button" :disabled="props.workspace.locked.value||!card.managed.latestSnapshotId" @click="props.workspace.snapshot(card.id,'load')">加载上次扫描快照</button><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.snapshot(card.id,'retry')">仅重试原快照保存</button></div>
           </div></details>
         </li>
@@ -259,7 +259,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
       <button v-if="props.workspace" type="button" class="quiet-button refresh-library" :disabled="busy||props.workspace.busy.value" @click="props.workspace.read()">刷新完整库状态</button>
     </section>
 
-    <section v-if="props.workspace && props.managementOnly" class="library-organize" aria-label="封面与音乐整理"><div><h4>整理音乐与补充封面</h4><p class="settings-note">缺少封面时，可手动选图或批量补图。扫描不会自动联网匹配。</p></div><button type="button" :disabled="props.workspace.addingLibrary.value||props.workspace.pending.value" @click="emit('organize')">打开 CoverDrop 工作台</button></section>
+    <section v-if="props.workspace && props.managementOnly" class="library-organize" aria-label="媒体处理与补充封面"><div><h4>整理音乐与补充封面</h4><p class="settings-note">可在媒体处理中心一键补图、分轨或手动挑选封面。</p></div><button type="button" :disabled="props.workspace.addingLibrary.value||props.workspace.pending.value" @click="emit('organize')">打开媒体处理中心</button></section>
 
     <section class="advanced-tools" aria-label="音乐库高级工具">
       <div class="advanced-heading"><h4>高级工具</h4><p class="settings-note">需要调整目录、恢复记录或找回文件时再展开。</p></div>
@@ -317,7 +317,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
         <section v-if="candidates" class="relocation-candidates" aria-label="找回文件候选"><h4>核对新的文件位置</h4><p class="settings-note">每个候选保留独立身份。文件大小、修改时间和文件对象的观察不能证明内容相同，也不能确认录音来源。</p><label class="check-row"><input v-model="confirming" type="checkbox"><span>我已核对并明确选择下方文件；保留原曲目、已保存的原始标签和人工更正</span></label><ul class="tool-list"><li v-for="candidate in candidates.candidates" :key="candidate.id"><div class="row-copy"><strong>{{candidate.relativeLabel}}</strong><small>{{candidate.size}} 字节 · {{candidate.evidence==='same-inode-observation'?'观察到相同文件对象':'需要人工核对'}}</small></div><button type="button" :disabled="busy||!confirming" @click="confirm(candidate.id)">确认这个候选</button></li></ul><button type="button" @click="candidates=null;selection=null">关闭候选</button></section>
       </div></details>
     </section>
-    <p class="library-footnote">本地音乐与 CoverDrop 共用音乐库、扫描结果和封面缓存。</p>
+    <p class="library-footnote">本地音乐与媒体处理中心共用音乐库、扫描结果和封面缓存。</p>
     <RelocationDialog v-if="RelocationDialog&&relocation.isOpen.value" :session="relocation" />
   </article>
 </template>

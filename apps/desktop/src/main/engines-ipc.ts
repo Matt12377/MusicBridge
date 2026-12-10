@@ -129,6 +129,18 @@ export function installEnginesHandlers<TEvent>(options: InstallEnginesHandlersOp
     }),
   );
 
+  handle('backgroundEngines:control-auto-pipeline', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      if (!isBackgroundEngineCommandPayload('backgroundEngines.controlAutoPipeline', payload)) {
+        fail('INVALID_IPC_REQUEST', '自动流水线控制参数无效。');
+      }
+      return supervisor.request(
+        'backgroundEngines.controlAutoPipeline',
+        payload as BackgroundEngineCommandPayloads['backgroundEngines.controlAutoPipeline'],
+      );
+    }),
+  );
+
   handle('smartPlaylist:generate-draft', (event, payload: unknown) =>
     invokeCore(event, () => {
       if (!isSmartPlaylistCommandPayload('smartPlaylist.generateDraft', payload)) {

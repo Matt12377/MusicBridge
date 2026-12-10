@@ -6,7 +6,7 @@ import { installEnginesHandlers } from '../src/main/engines-ipc.js'
 import { createEnginesClient } from '../src/preload/engines-client.js'
 import { looksLikeSmartPlaylistQuery } from '../src/renderer/src/composables/useSmartPlaylist.js'
 
-test('createEnginesClient validates payloads fail-closed and maps all 11 IPC channels', async () => {
+test('createEnginesClient validates payloads fail-closed and maps all 12 IPC channels', async () => {
   const calls: Array<[string, unknown]> = []
   const client = createEnginesClient(async (channel, ...args) => {
     calls.push([channel, args[0]])
@@ -22,6 +22,7 @@ test('createEnginesClient validates payloads fail-closed and maps all 11 IPC cha
   await client.syncModelFromLanPeer({ peerBaseUrl: 'http://192.168.5.88:45391', includeAcousticIndex: true })
   await client.removeModelPack()
   await client.triggerIncrementalIndex({ maxTracks: 500 })
+  await client.controlAutoPipeline({ action: 'start' })
   await client.generateSmartPlaylistDraft({ query: '刘德华的金曲', limit: 30 })
   await client.saveSmartPlaylistToPersonal({ name: '刘德华金曲', trackIds: ['t1', 't2'] })
 
@@ -37,6 +38,7 @@ test('createEnginesClient validates payloads fail-closed and maps all 11 IPC cha
       'backgroundEngines:sync-model-from-lan-peer',
       'backgroundEngines:remove-model-pack',
       'backgroundEngines:trigger-incremental-index',
+      'backgroundEngines:control-auto-pipeline',
       'smartPlaylist:generate-draft',
       'smartPlaylist:save-to-personal-playlist',
     ],
@@ -44,6 +46,7 @@ test('createEnginesClient validates payloads fail-closed and maps all 11 IPC cha
 
   // Fail-closed validation on bad payloads
   assert.throws(() => client.controlBackgroundTask({ taskId: 'invalid' as never, action: 'pause' }))
+  assert.throws(() => client.controlAutoPipeline({ action: 'invalid' as never }))
   assert.throws(() => client.updateAcousticPolicy({ policy: { maxWorkers: 0 } }))
   assert.throws(() => client.updateAcousticPolicy({ policy: { maxWorkers: 99 } }))
   assert.throws(() => client.syncModelFromLanPeer({ peerBaseUrl: 'ftp://evil.invalid' }))
@@ -74,11 +77,18 @@ test('installEnginesHandlers routes validated requests and handles cancelled dia
   assert.deepEqual(cancelledPick, { cancelled: true, imported: false, message: '已取消选择模型包' })
 
   await handlers.get('libraryGovernance:pick-sacd-extract-binary')!({})
+  await handlers.get('backgroundEngines:control-auto-pipeline')!({}, { action: 'arm-after-scan' })
   await handlers.get('smartPlaylist:generate-draft')!({}, { query: '98年国语金曲', limit: 25 })
   assert.deepEqual(coreCalls, [
     ['libraryGovernance.setSacdExtractPath', { binaryPath: '/usr/local/bin/sacd_extract' }],
+    ['backgroundEngines.controlAutoPipeline', { action: 'arm-after-scan' }],
     ['smartPlaylist.generateDraft', { query: '98年国语金曲', limit: 25 }],
   ])
+
+  await assert.rejects(
+    async () => handlers.get('backgroundEngines:control-auto-pipeline')!({}, { action: 'nope' }),
+    /INVALID_IPC_REQUEST/u,
+  )
 
   await assert.rejects(
     async () => handlers.get('smartPlaylist:generate-draft')!({}, { query: '' }),

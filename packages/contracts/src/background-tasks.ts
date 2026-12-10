@@ -134,12 +134,51 @@ export interface AcousticModelRuntimeSnapshot {
   policy: AcousticWorkerPolicy;
 }
 
+export const MEDIA_AUTO_PIPELINE_STAGE_IDS = [
+  'rules-normalize',
+  'duration-scan',
+  'loudness-scan',
+  'acoustic-index',
+  'artwork-batch',
+  'lyrics-batch',
+] as const;
+
+export type MediaAutoPipelineStageId = (typeof MEDIA_AUTO_PIPELINE_STAGE_IDS)[number];
+
+export type MediaAutoPipelineStageState = 'pending' | 'running' | 'completed' | 'skipped' | 'stopped' | 'error';
+
+export interface MediaAutoPipelineStageSnapshot {
+  id: MediaAutoPipelineStageId;
+  label: string;
+  description: string;
+  state: MediaAutoPipelineStageState;
+  detail?: string;
+}
+
+export type MediaAutoPipelineState = 'idle' | 'armed_after_scan' | 'running' | 'completed' | 'stopped' | 'error';
+
+export type MediaAutoPipelineAction = 'start' | 'stop' | 'arm-after-scan';
+
+export interface MediaAutoPipelineSnapshot {
+  state: MediaAutoPipelineState;
+  trigger: 'manual' | 'post-scan' | null;
+  currentStageId: MediaAutoPipelineStageId | null;
+  completedStages: number;
+  totalStages: number;
+  stages: readonly MediaAutoPipelineStageSnapshot[];
+  summary: string;
+  startedAt?: number;
+  finishedAt?: number;
+  updatedAt: number;
+}
+
 export interface BackgroundEngineSnapshot {
   activeCount: number;
   hasError: boolean;
   yieldingReason: 'hires_playback' | 'acoustics_measurement' | null;
   tasks: readonly BackgroundTaskSnapshot[];
   acousticModel: AcousticModelRuntimeSnapshot;
+  autoPipeline?: MediaAutoPipelineSnapshot;
   hostCpuCores?: number;
   hostMemoryGb?: number;
   availableWorkerPresets?: readonly number[];
@@ -174,6 +213,9 @@ export interface BackgroundEngineCommandPayloads {
   'backgroundEngines.triggerIncrementalIndex': {
     maxTracks?: number;
     remapLegacyGenresOnly?: boolean;
+  };
+  'backgroundEngines.controlAutoPipeline': {
+    action: MediaAutoPipelineAction;
   };
 }
 
@@ -215,6 +257,12 @@ export interface BackgroundEngineCommandResults {
     message: string;
     snapshot: BackgroundEngineSnapshot;
   };
+  'backgroundEngines.controlAutoPipeline': {
+    ok: boolean;
+    action: MediaAutoPipelineAction;
+    message: string;
+    snapshot: BackgroundEngineSnapshot;
+  };
 }
 
 export type BackgroundEngineCommand = keyof BackgroundEngineCommandPayloads;
@@ -228,6 +276,7 @@ export const BACKGROUND_ENGINE_IPC_COMMANDS: readonly BackgroundEngineCommand[] 
   'backgroundEngines.syncModelFromLanPeer',
   'backgroundEngines.removeModelPack',
   'backgroundEngines.triggerIncrementalIndex',
+  'backgroundEngines.controlAutoPipeline',
 ] as const;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -282,6 +331,8 @@ export function isBackgroundEngineCommandPayload(command: BackgroundEngineComman
     case 'backgroundEngines.triggerIncrementalIndex':
       return (payload.maxTracks === undefined || (typeof payload.maxTracks === 'number' && Number.isSafeInteger(payload.maxTracks) && payload.maxTracks >= 0 && payload.maxTracks <= 500_000))
         && (payload.remapLegacyGenresOnly === undefined || typeof payload.remapLegacyGenresOnly === 'boolean');
+    case 'backgroundEngines.controlAutoPipeline':
+      return typeof payload.action === 'string' && ['start', 'stop', 'arm-after-scan'].includes(payload.action);
   }
 }
 
@@ -302,5 +353,7 @@ export function isBackgroundEngineCommandResult(command: BackgroundEngineCommand
       return typeof value.imported === 'boolean' && isRecord(value.snapshot);
     case 'backgroundEngines.removeModelPack':
       return typeof value.removed === 'boolean' && isRecord(value.snapshot);
+    case 'backgroundEngines.controlAutoPipeline':
+      return typeof value.ok === 'boolean' && typeof value.action === 'string' && isRecord(value.snapshot);
   }
 }

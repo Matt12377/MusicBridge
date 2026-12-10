@@ -102,7 +102,7 @@ onUnmounted(() => document.removeEventListener('mousedown', closeOnOutside))
         </div>
       </div>
       <div class="toolbar-popover-footer">
-        <button type="button" class="toolbar-diagnostics-link" @click="emit('open-engines'); close()">引擎与模型中心</button>
+        <button type="button" class="toolbar-diagnostics-link" @click="emit('open-engines'); close()">媒体处理中心</button>
         <button type="button" class="toolbar-diagnostics-link" @click="emit('diagnostics'); close()">打开诊断</button>
       </div>
     </div>

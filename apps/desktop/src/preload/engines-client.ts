@@ -33,6 +33,9 @@ export interface EnginesPublicApi {
   triggerIncrementalIndex: (
     request?: BackgroundEngineCommandPayloads['backgroundEngines.triggerIncrementalIndex'],
   ) => Promise<BackgroundEngineCommandResults['backgroundEngines.triggerIncrementalIndex']>;
+  controlAutoPipeline: (
+    request: BackgroundEngineCommandPayloads['backgroundEngines.controlAutoPipeline'],
+  ) => Promise<BackgroundEngineCommandResults['backgroundEngines.controlAutoPipeline']>;
   generateSmartPlaylistDraft: (
     request: SmartPlaylistCommandPayloads['smartPlaylist.generateDraft'],
   ) => Promise<SmartPlaylistCommandResults['smartPlaylist.generateDraft']>;
@@ -102,6 +105,14 @@ export function createEnginesClient(
       }
       return invoke('backgroundEngines:trigger-incremental-index', request) as Promise<
         BackgroundEngineCommandResults['backgroundEngines.triggerIncrementalIndex']
+      >;
+    },
+    controlAutoPipeline: (request) => {
+      if (!isBackgroundEngineCommandPayload('backgroundEngines.controlAutoPipeline', request)) {
+        throw new Error('自动流水线控制参数无效。');
+      }
+      return invoke('backgroundEngines:control-auto-pipeline', request) as Promise<
+        BackgroundEngineCommandResults['backgroundEngines.controlAutoPipeline']
       >;
     },
     generateSmartPlaylistDraft: (request) => {
