@@ -82,7 +82,7 @@ function ensureSubscribed(): void {
 
 async function loadState(force = false): Promise<void> {
   ensureSubscribed();
-  if (!window.musicBridgeAudio) return;
+  if (typeof window === 'undefined' || !window.musicBridgeAudio) return;
   if (loaded.value && !force) return;
   loading.value = true;
   errorMessage.value = '';
@@ -108,7 +108,7 @@ async function flushQueuedConfig(): Promise<void> {
   }
   const next = queuedConfig;
   queuedConfig = null;
-  if (!next || !window.musicBridgeAudio) return;
+  if (!next || typeof window === 'undefined' || !window.musicBridgeAudio) return;
   const epochAtSend = configEpoch;
   inFlightUpdates += 1;
   lastPushAtMs = Date.now();
@@ -178,7 +178,7 @@ async function runAction<T>(
   work: () => Promise<T>,
   applySnapshot?: (result: T) => void,
 ): Promise<T | null> {
-  if (!window.musicBridgeAudio) {
+  if (typeof window === 'undefined' || !window.musicBridgeAudio) {
     errorMessage.value = '当前会话未启用原生音频引擎接口。';
     return null;
   }
@@ -205,7 +205,7 @@ export function disposeAudioEngineSubscription(): void {
 export function useAudioEngine() {
   ensureSubscribed();
 
-  const available = computed(() => Boolean(window.musicBridgeAudio));
+  const available = computed(() => typeof window !== 'undefined' && Boolean(window.musicBridgeAudio));
   const config = computed(() => snapshot.value.config);
   const telemetry = computed(() => snapshot.value.telemetry);
   const loudnessStatus = computed(() => snapshot.value.loudnessStatus);

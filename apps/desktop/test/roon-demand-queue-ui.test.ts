@@ -19,13 +19,19 @@ async function mounted(t: test.TestContext, name: 'inspector/PlaybackInspector' 
   const clock = await import('../src/renderer/src/components/player/playbackClock.js')
   const compiled = ts.transpileModule(script.content, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   const component = { exports: {} as { default: import('vue').Component } }
+  const contextStatusModule = await import('../src/renderer/src/roon-queue-context-status.js')
+  const appearance = await import('../src/renderer/src/appearance.js')
+  const mousaHeartContext = await import('../src/renderer/src/mousa-heart-context.js')
+  const audioEngine = await import('../src/renderer/src/composables/useAudioEngine.js')
   const load = (path: string) => path === 'vue' ? vue
     : path.endsWith('virtualWindow.js') ? virtualWindow
     : path.endsWith('details.js') ? details
     : path.endsWith('playbackClock.js') ? clock
     : path.endsWith('roon-queue-context-status.js') ? contextStatusModule
+    : path.endsWith('appearance.js') ? appearance
+    : path.endsWith('mousa-heart-context.js') ? mousaHeartContext
+    : path.endsWith('useAudioEngine.js') ? audioEngine
     : path.endsWith('.vue') ? { default: { render: () => null } } : require(path)
-  const contextStatusModule = await import('../src/renderer/src/roon-queue-context-status.js')
   new Function('require', 'module', 'exports', 'requestAnimationFrame', 'cancelAnimationFrame', compiled)(
     load, component, component.exports, () => 1, () => undefined)
   const node = (tag = ''): Host => ({ tag, text: '', children: [], parent: null, props: {} })

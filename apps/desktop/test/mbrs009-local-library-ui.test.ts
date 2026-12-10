@@ -25,6 +25,9 @@ import * as localAlbumWorkbenchPresentation from '../src/renderer/src/components
 import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
 import * as mosaicArtworkStore from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
 import * as appearanceModule from '../src/renderer/src/appearance.js'
+import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
+import * as useAudioEngineModule from '../src/renderer/src/composables/useAudioEngine.js'
+import * as useAcousticsModule from '../src/renderer/src/composables/useAcoustics.js'
 import * as gridWindow from '../src/renderer/src/composables/useGridWindow.js'
 import * as localArtwork from '../src/renderer/src/composables/application/useLocalArtwork.js'
 import * as localRelocation from '../src/renderer/src/composables/application/useLocalRelocationPlans.js'
@@ -93,6 +96,9 @@ async function mounted(t: test.TestContext, file: string, initial: Record<string
       if (name.endsWith('/local-library-browser/grid-display-budget.js')) return gridDisplayBudget
       if (name.endsWith('/useGridWindow.js')) return gridWindow
       if (name.endsWith('/appearance.js')) return appearanceModule
+      if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
+      if (name.endsWith('/useAudioEngine.js')) return useAudioEngineModule
+      if (name.endsWith('/useAcoustics.js')) return useAcousticsModule
       if (name === './mosaicLayout.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicLayout
       if (name === './mosaicArtworkStore.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicArtworkStore
       if (name === './presentation.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return localAlbumWorkbenchPresentation

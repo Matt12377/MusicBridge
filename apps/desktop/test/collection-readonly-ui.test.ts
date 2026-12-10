@@ -87,8 +87,10 @@ test('真实收藏模板的列表与详情都有普通刷新入口，未知保�
     recordPhysicalId: undefined, leaveError: '', selectedView: 'tapes', views: [{ id: 'tapes', label: '磁带收藏' }],
     error: '', notice: '', pending: undefined, receiving: false, returnLocationStale: false, returnLocation: null,
     detail, blocked, loading, refreshing, saving: false, referenceCandidates: () => [], musicNavigation: 0,
-    filterDraft: { query: '', brand: '', decade: '', stockState: '' }, brandSuggestions: [], hasFilter: false,
-    catalog: undefined, tapeView: 'inventory', inventoryView: 'wall', reviewTotal: 0, referenceLoading: false, referenceError: '',
+    filterDraft: { query: '', brand: '', decade: '', stockState: '' }, filter: {}, filtersOpen: false, brandSuggestions: [], hasFilter: false,
+    catalog: undefined, visibleInventoryItems: [], missingCoverCount: 0, onlyMissingCover: false, exportingCsv: false, draggingModelId: null,
+    allOwnedModels: [], catalogReferences: [], catalogScope: 'current', catalogScopes: [], historyLoading: false, historyError: '',
+    tapeView: 'inventory', inventoryView: 'wall', reviewTotal: 0, referenceLoading: false, referenceError: '',
     spreadsheetOpen: false, referenceOpen: false, archiveImportOpen: false, progressOpen: false, receiveModel: undefined,
     inventory: { refresh: () => { refreshCalls++ } },
   }
@@ -103,17 +105,19 @@ test('真实收藏模板的列表与详情都有普通刷新入口，未知保�
   app.mount(root); t.after(() => app.unmount())
   const text = (item: ViewNode): string => item.text + item.children.map(text).join('')
   const all = (item: ViewNode): ViewNode[] => [item, ...item.children.flatMap(all)]
-  const refreshButton = (): ViewNode => {
+  const refreshButtons = (): ViewNode[] => {
     const buttons = all(root).filter(item => item.tag === 'button' && ['刷新库存', '刷新中…'].includes(text(item).trim()))
-    assert.equal(buttons.length, 1, '列表和详情均应存在唯一普通刷新按钮')
-    return buttons[0]!
+    assert.equal(buttons.length, detail.value ? 2 : 1, '列表页在工具菜单提供唯一刷新入口，详情页额外提供直达刷新入口')
+    return buttons
   }
-  assert.equal(refreshButton().props.disabled, false)
-  ;(refreshButton().props.onClick as () => void)(); assert.equal(refreshCalls, 1)
+  assert.equal(refreshButtons()[0]!.props.disabled, false)
+  ;(refreshButtons()[0]!.props.onClick as () => void)(); assert.equal(refreshCalls, 1)
   detail.value = { model: { id: '测试型号' } }; await nextTick()
-  assert.equal(refreshButton().props.disabled, false)
-  ;(refreshButton().props.onClick as () => void)(); assert.equal(refreshCalls, 2)
-  blocked.value = true; await nextTick(); assert.equal(refreshButton().props.disabled, true)
+  const detailButtons = refreshButtons()
+  assert.ok(detailButtons.every(button => button.props.disabled === false))
+  ;(detailButtons[detailButtons.length - 1]!.props.onClick as () => void)(); assert.equal(refreshCalls, 2)
+  blocked.value = true; await nextTick()
+  assert.ok(refreshButtons().every(button => button.props.disabled === true))
   blocked.value = false; refreshing.value = true; loading.value = true; await nextTick()
-  assert.equal(text(refreshButton()), '刷新中…'); assert.equal(refreshButton().props.disabled, true)
+  assert.ok(refreshButtons().every(button => text(button).trim() === '刷新中…' && button.props.disabled === true))
 })

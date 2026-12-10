@@ -77,7 +77,8 @@ async function mountSettings(t: test.TestContext, appAncestor = false, options: 
   const component = { ...module.exports.default, render: rendering.exports.render }
   const appInfo = { version: '合成设置测试', buildMode: 'production', platform: 'darwin' }
   const workspace = options.workspaceAvailable === false ? undefined : { state: vue.ref({ libraries: [] }),
-    originalNameSave: vue.ref<unknown | null>(null), nameDirty: vue.ref(false), error: vue.ref('') }
+    originalNameSave: vue.ref<unknown | null>(null), nameDirty: vue.ref(false), error: vue.ref(''),
+    addingLibrary: vue.ref(false), pending: vue.ref(false) }
   const props = { appInfo, ...(workspace ? { workbenchLibrary: workspace } : {}), authState: { status: 'idle' }, accountState: { status: 'missing' }, zones: [],
     roonStatus: 'disconnected', zoneStatus: 'empty', selectedQuality: 'lossless', authError: false, accountError: null, remoteCoreState: { status: 'idle' }, remoteAutoStart: false, remoteSshTarget: '' }
   const servicesState = vue.ref(options.servicesState ?? 'ready')

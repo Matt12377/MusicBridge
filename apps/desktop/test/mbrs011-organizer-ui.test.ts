@@ -20,6 +20,7 @@ import * as localAlbumWorkbenchPresentation from '../src/renderer/src/components
 import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
 import * as mosaicArtworkStore from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
 import * as appearanceModule from '../src/renderer/src/appearance.js'
+import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import * as gridWindow from '../src/renderer/src/composables/useGridWindow.js'
 import * as gridArtworkCache from '../src/renderer/src/composables/application/local-library-browser/grid-artwork-cache.js'
 import * as desktopArtworkTrace from '../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
@@ -103,6 +104,7 @@ async function mounted(t: test.TestContext, file: string, initial: Record<string
       if (name.endsWith('/local-library-browser/presentation.js')) return localAlbumTrackPresentation
       if (name.endsWith('/useGridWindow.js')) return gridWindow
       if (name.endsWith('/appearance.js')) return appearanceModule
+      if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       if (name === './mosaicLayout.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicLayout
       if (name === './mosaicArtworkStore.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicArtworkStore
       if (name.endsWith('/local-library-browser/grid-artwork-cache.js')) return gridArtworkCache

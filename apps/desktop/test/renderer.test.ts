@@ -46,7 +46,7 @@ test('Renderer contains the public QR login surface without credential access', 
   for (const text of [
     'Music Bridge for Roon',
     'Mousa Core',
-    '查看连接状态',
+    '查看连接与后台引擎状态',
     '网易云',
     '扫码登录',
     '重新读取',

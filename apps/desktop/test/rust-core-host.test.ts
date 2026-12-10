@@ -5,7 +5,12 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import type { Worker, WorkerOptions } from 'node:worker_threads'
 import { runDesktopCoreHost, type DesktopCoreHostOptions } from '../src/main/core-host.js'
-import { resolveDesktopAudioEngineBinaryPath, resolveDesktopCueFfmpegPath } from '../src/main/audio-engine-binary.js'
+import {
+  resolveDesktopAcousticWorkerBinaryPath,
+  resolveDesktopAcousticsEngineBinaryPath,
+  resolveDesktopAudioEngineBinaryPath,
+  resolveDesktopCueFfmpegPath,
+} from '../src/main/audio-engine-binary.js'
 import { runCoreUtilityProcess, type UtilityPort } from '../../../packages/bridge-core/src/utility-main.js'
 import type { DatasetOwnerProjectionResponse, DatasetOwnerRequest } from '../../../packages/bridge-core/src/collection/dataset-owner-protocol.js'
 import { physicalResourceLocks, PHYSICAL_RESOURCE_BUFFER_BYTES } from '../../../packages/bridge-core/src/stream/physical-resource-locks.js'
@@ -108,6 +113,8 @@ test('未指定环境保留 process.env，可信配置和同步 callback 原身�
       enableRoonLanMedia: true,
       audioEngine: {
         binaryPath: resolveDesktopAudioEngineBinaryPath(),
+        acousticsBinaryPath: resolveDesktopAcousticsEngineBinaryPath(),
+        acousticWorkerBinaryPath: resolveDesktopAcousticWorkerBinaryPath(),
         ffmpegPath: resolveDesktopCueFfmpegPath(),
       },
     },

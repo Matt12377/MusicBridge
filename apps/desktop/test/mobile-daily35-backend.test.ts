@@ -53,7 +53,7 @@ test('Mobile Daily 35 HTTP side-backend enforces auth, serves hearts/daily-35/fe
       listHearts: async req => service.listHearts(req),
       toggleHeart: async req => service.toggleHeart(req),
       getIssue: async req => service.getDaily35Issue({ timeZone: req.timeZone, targetClient: 'mobile' }),
-      submitFeedback: async req => service.submitFeedback({ events: req.events, timeZone: req.timeZone }),
+      submitFeedback: async req => service.submitFeedback({ events: req.events, timeZone: req.timeZone, targetClient: req.targetClient }),
       getProfileSummary: async () => service.getProfileSummary(),
     },
     assertCurrent() {

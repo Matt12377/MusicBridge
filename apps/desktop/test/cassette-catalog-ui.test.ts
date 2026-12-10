@@ -9,6 +9,7 @@ import { collectionPrefillForReference, filterCassetteCatalog, groupCassetteCata
 import * as referenceImages from '../src/renderer/src/components/collection/reference-images.js'
 import * as referenceController from '../src/renderer/src/components/collection/reference-catalog-controller.js'
 import * as cassetteShared from '../src/shared/cassette-catalog.js'
+import * as cassetteMatch from '../src/shared/cassette-match.js'
 
 const sourceId = '11111111-1111-4111-8111-111111111111'
 const revisionId = '22222222-2222-4222-8222-222222222222'
@@ -248,7 +249,8 @@ async function mountScript(t: test.TestContext, file: string, props: Record<stri
     '../../composables/useCollection': { useCollection: () => inventory },
     './reference-catalog-controller': referenceController, './collection-display': { collectionModelLabel: () => '' },
     './cassette-catalog-controller': { createCassetteArchiveImportController },
-    '../../../../shared/cassette-catalog': cassetteShared }
+    '../../../../shared/cassette-catalog': cassetteShared,
+    '../../../../shared/cassette-match': cassetteMatch }
   const module = { exports: {} as { default: import('vue').Component } }
   const code = ts.transpileModule(script.content, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   new Function('require', 'module', 'exports', 'window', 'document', code)((name: string) => modules[name] ?? (name.endsWith('.vue') ? { default: { render: () => null } } : require(name)), module, module.exports, { musicBridge: api }, { activeElement: { isConnected: true, focus() {} }, addEventListener() {}, removeEventListener() {}, querySelector() { return { focus() {} } } })
