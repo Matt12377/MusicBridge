@@ -220,7 +220,8 @@ function formatDuration(durationMs: number | undefined): string {
 .mousa-track-row { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 72px; gap: 12px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
 .mousa-track-row:hover, .mousa-track-row:focus-within { background: rgba(255, 255, 255, 0.06); }
 .mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.mousa-track-art { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 5px; overflow: hidden; }
+.mousa-track-art { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 6px; overflow: hidden; background: rgba(128, 128, 128, 0.14); }
+.mousa-track-art :deep(img) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 .mousa-track-meta { min-width: 0; display: grid; gap: 1px; }
 .mousa-track-meta strong { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mousa-track-meta small { font-size: 11.5px; opacity: 0.56; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

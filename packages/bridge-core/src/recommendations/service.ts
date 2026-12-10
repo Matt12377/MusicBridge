@@ -478,24 +478,36 @@ export class MousaDaily35Service {
       if (mutated) sources = nextSources;
     }
 
+    const sourceArtworkUrl = !recording.artworkUrl
+      ? sources.find(s => typeof s.artworkUrl === 'string' && s.artworkUrl.length > 0)?.artworkUrl
+      : undefined;
+    const artworkUrl = recording.artworkUrl ?? sourceArtworkUrl;
+
     let localArtworkHash = recording.localArtworkHash;
-    if (!recording.artworkUrl && !localArtworkHash) {
+    if (!artworkUrl && !localArtworkHash) {
       if (remappedArtworkHash) {
         localArtworkHash = remappedArtworkHash;
       } else if (this.localCatalog?.resolveTrackArtworkHash) {
         const localSrc = sources.find(s => s.sourceKind === 'local');
         if (localSrc) {
-          localArtworkHash = this.localCatalog.resolveTrackArtworkHash(localSrc.parentTrackId ?? localSrc.sourceEntityId);
+          localArtworkHash = this.localCatalog.resolveTrackArtworkHash(
+            localSrc.parentTrackId ?? localSrc.trackId ?? localSrc.sourceEntityId,
+          );
         }
       }
     }
 
-    if (sources === recording.sources && localArtworkHash === recording.localArtworkHash) {
+    if (
+      sources === recording.sources
+      && artworkUrl === recording.artworkUrl
+      && localArtworkHash === recording.localArtworkHash
+    ) {
       return recording;
     }
     return {
       ...recording,
       sources,
+      ...(artworkUrl ? { artworkUrl } : {}),
       ...(localArtworkHash ? { localArtworkHash } : {}),
     };
   }

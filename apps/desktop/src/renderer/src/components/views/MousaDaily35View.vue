@@ -5,6 +5,7 @@ import type {
   MousaDaily35Item,
   MousaDaily35SlotTier,
   MousaHeartSourceKind,
+  MousaRecordingSourceRef,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
@@ -65,6 +66,60 @@ function sourceShort(kind: MousaHeartSourceKind, audioFormat?: string, isCueSegm
   return 'iPhone'
 }
 
+function uniqueSourceTags(sources: readonly MousaRecordingSourceRef[]): Array<{ key: string; label: string; isCue: boolean; isLocal: boolean }> {
+  const out: Array<{ key: string; label: string; isCue: boolean; isLocal: boolean }> = []
+  const seen = new Set<string>()
+  for (const src of sources) {
+    const label = sourceShort(src.sourceKind, src.audioFormat, src.isCueSegment)
+    if (seen.has(label)) continue
+    seen.add(label)
+    out.push({
+      key: `${src.sourceKind}:${label}`,
+      label,
+      isCue: Boolean(src.isCueSegment),
+      isLocal: src.sourceKind === 'local',
+    })
+    if (out.length >= 2) break
+  }
+  return out
+}
+
+const GENRE_LABEL_MAP: Record<string, string> = {
+  pop: '流行',
+  rock: '摇滚',
+  jazz: '爵士',
+  classical: '古典',
+  folk: '民谣',
+  electronic: '电子',
+  'r&b': 'R&B',
+  rnb: 'R&B',
+  'hip-hop': '嘻哈',
+  hiphop: '嘻哈',
+  rap: '说唱',
+  soundtrack: '原声',
+  ost: '原声',
+  ballad: '抒情',
+  cantopop: '粤语流行',
+  mandopop: '华语流行',
+  'j-pop': '日本流行',
+  jpop: '日本流行',
+  'k-pop': '韩国流行',
+  kpop: '韩国流行',
+  blues: '蓝调',
+  soul: '灵魂乐',
+  metal: '金属',
+  country: '乡村',
+  ambient: '氛围',
+  acoustic: '原声不插电',
+  indie: '独立',
+}
+
+function formatGenreLabel(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  return GENRE_LABEL_MAP[trimmed.toLowerCase()] ?? trimmed
+}
+
 const ACOUSTIC_CHANNELS = new Set(['audio-neighbor', 'acoustic-genre', 'album-label-sibling'])
 
 function isAcousticItem(item: MousaDaily35Item): boolean {
@@ -90,7 +145,42 @@ function channelLabel(ch: string): string {
 const activeIndexVersion = computed(() => props.issue?.indexVersion || props.profile?.indexVersion || null)
 const needsAcousticRefresh = computed(() => Boolean(props.issue && !props.issue.indexVersion && props.profile?.indexVersion))
 const acousticMatchCount = computed(() => (props.issue?.items ?? []).filter(isAcousticItem).length)
-const topGenres = computed(() => (props.profile?.topGenres ?? []).slice(0, 4))
+
+const topGenres = computed<string[]>(() => {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const entry of props.profile?.topGenres ?? []) {
+    const label = formatGenreLabel(entry.genre)
+    if (!label || seen.has(label)) continue
+    seen.add(label)
+    out.push(label)
+    if (out.length >= 3) break
+  }
+  return out
+})
+
+const acousticTooltip = computed(() => {
+  const parts: string[] = []
+  if (props.profile?.indexedTrackCount) {
+    const cuePart = props.profile.indexedCueTrackCount
+      ? `（含 ${props.profile.indexedCueTrackCount.toLocaleString()} 首整轨 CUE）`
+      : ''
+    parts.push(`声学索引已建库 ${props.profile.indexedTrackCount.toLocaleString()} 首${cuePart}`)
+  }
+  if (activeIndexVersion.value) {
+    parts.push(`版本 ${activeIndexVersion.value}`)
+  }
+  return parts.join(' · ') || 'CLAP 声学向量 + 物理 DSP 已启用'
+})
+
+const friendlyError = computed<string | null>(() => {
+  const raw = props.error?.trim()
+  if (!raw) return null
+  if (/(?:Error invoking remote method|PublicIpcError|INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(raw)) {
+    return '今日私藏正在准备中，点击重试即可获取最新歌单。'
+  }
+  return raw
+})
 
 function formatDuration(durationMs: number | undefined): string {
   if (!durationMs || durationMs <= 0) return '—'
@@ -110,7 +200,7 @@ function toggleReason(slotIndex: number): void {
       <template v-else>← 返回本地音乐</template>
     </button>
 
-    <div class="playlist-detail-hero">
+    <div class="playlist-detail-hero mousa-daily35-hero">
       <div class="playlist-detail-art mousa-daily35-hero-art">
         <CoverMosaic
           v-if="heroMosaicSrcs.length"
@@ -121,27 +211,34 @@ function toggleReason(slotIndex: number): void {
         />
         <div v-else class="mousa-daily35-hero-glyph" aria-hidden="true"><span>35</span></div>
       </div>
-      <div class="playlist-detail-copy">
+
+      <div class="playlist-detail-copy mousa-daily35-copy">
         <p class="section-kicker">Mousa 个人推荐 · {{ props.issue?.recommendationDate ?? '今日' }}</p>
         <h2 id="mousa-daily35-heading">今日私藏</h2>
-        <span v-if="props.issue && props.issue.items.length" class="playlist-count">
-          {{ props.issue.recommendationDate }} · 第 {{ props.issue.revision }} 版 · {{ props.issue.items.length }} 首
-          （{{ props.issue.tierCounts.core }} 强匹配 · {{ props.issue.tierCounts.adjacent }} 相邻 · {{ props.issue.tierCounts.explore }} 探索）
-        </span>
-        <span v-else class="playlist-count">红心驱动的跨源个人歌单，与网易云原日推独立运行</span>
 
-        <div v-if="activeIndexVersion" class="mousa-acoustic-strip" role="status">
-          <span class="mousa-acoustic-badge" :title="`声学索引版本：${activeIndexVersion}`">
-            <i class="bi bi-soundwave" aria-hidden="true"></i>
-            声学引擎已接入 · CLAP + 物理 DSP
+        <div v-if="props.issue && props.issue.items.length" class="mousa-hero-summary">
+          <span>{{ props.issue.items.length }} 首</span>
+          <span class="mousa-sep" aria-hidden="true">·</span>
+          <span>第 {{ props.issue.revision }} 版</span>
+          <span class="mousa-sep" aria-hidden="true">·</span>
+          <span class="mousa-tier-summary">
+            {{ props.issue.tierCounts.core }} 强匹配 / {{ props.issue.tierCounts.adjacent }} 相邻 / {{ props.issue.tierCounts.explore }} 探索
           </span>
-          <span v-if="props.profile?.indexedTrackCount" class="mousa-acoustic-meta">
-            已建库 {{ props.profile.indexedTrackCount.toLocaleString() }} 首
-            <template v-if="props.profile.indexedCueTrackCount">（含 {{ props.profile.indexedCueTrackCount.toLocaleString() }} 首整轨 CUE）</template>
-          </span>
-          <span v-if="props.issue?.indexVersion && props.issue.items.length" class="mousa-acoustic-meta">
-            本期 {{ acousticMatchCount }}/{{ props.issue.items.length }} 首声学/流派命中
-          </span>
+          <template v-if="activeIndexVersion">
+            <span class="mousa-sep" aria-hidden="true">·</span>
+            <span class="mousa-acoustic-inline" :title="acousticTooltip">
+              <i class="bi bi-soundwave" aria-hidden="true"></i>
+              <template v-if="props.issue.indexVersion">声学命中 {{ acousticMatchCount }}/{{ props.issue.items.length }}</template>
+              <template v-else>声学引擎就绪</template>
+            </span>
+          </template>
+        </div>
+        <p v-else class="mousa-hero-summary">
+          红心与本地声学画像驱动的跨源歌单，与网易云原日推独立运行
+        </p>
+
+        <div v-if="topGenres.length || needsAcousticRefresh" class="mousa-taste-row">
+          <span v-for="genre in topGenres" :key="genre" class="mousa-genre-chip">{{ genre }}</span>
           <button
             v-if="needsAcousticRefresh"
             type="button"
@@ -149,47 +246,72 @@ function toggleReason(slotIndex: number): void {
             :disabled="props.loading"
             @click="emit('refresh')"
           >
-            点击升级今日歌单 →
+            升级至声学推荐 →
           </button>
-          <span v-for="g in topGenres" :key="g.genre" class="mousa-genre-chip">{{ g.genre }}</span>
         </div>
 
         <div class="apple-playlist-actions mousa-hero-actions">
-          <button type="button" class="apple-circle-action" aria-label="随机播放今日私藏" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
-            <i class="bi bi-shuffle" aria-hidden="true"></i>
-          </button>
-          <button type="button" class="primary-button" :disabled="!props.issue?.items.length" @click="emit('play-all', false)">
-            <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
-          </button>
-          <button type="button" class="apple-circle-action" aria-label="换一批今日私藏" title="换一批今日私藏" :disabled="props.loading" @click="emit('refresh')">
-            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
-          </button>
-          <button
-            type="button"
-            class="secondary-button mousa-pill-btn"
-            :class="{ 'is-audition-on': props.auditionExcludeMode }"
-            :aria-pressed="props.auditionExcludeMode"
-            title="开启后，试音、比较母带或测试音箱不计入口味画像"
-            @click="emit('toggle-audition-mode', !props.auditionExcludeMode)"
-          >
-            <i class="bi bi-ear" aria-hidden="true"></i> {{ props.auditionExcludeMode ? '试音模式 · 不计口味' : '试音不计口味' }}
-          </button>
-          <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-hearts')">
-            <i class="bi bi-heart-fill" aria-hidden="true"></i> 红心歌单
-          </button>
-          <button type="button" class="text-button mousa-compare-link" @click="emit('open-netease-daily')">网易云原日推 →</button>
+          <div class="mousa-primary-actions">
+            <button type="button" class="primary-button mousa-play-btn" :disabled="!props.issue?.items.length" @click="emit('play-all', false)">
+              <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
+            </button>
+            <button type="button" class="apple-circle-action" aria-label="随机播放今日私藏" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
+              <i class="bi bi-shuffle" aria-hidden="true"></i>
+            </button>
+            <button
+              type="button"
+              class="apple-circle-action"
+              :class="{ 'is-spinning': props.loading }"
+              aria-label="换一批今日私藏"
+              title="换一批今日私藏"
+              :disabled="props.loading"
+              @click="emit('refresh')"
+            >
+              <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+            </button>
+          </div>
+
+          <span class="mousa-action-divider" aria-hidden="true"></span>
+
+          <div class="mousa-secondary-actions">
+            <button
+              type="button"
+              class="secondary-button mousa-pill-btn"
+              :class="{ 'is-audition-on': props.auditionExcludeMode }"
+              :aria-pressed="props.auditionExcludeMode"
+              title="开启后，试音、比较母带或测试音箱不计入口味画像"
+              @click="emit('toggle-audition-mode', !props.auditionExcludeMode)"
+            >
+              <i class="bi bi-ear" aria-hidden="true"></i>
+              {{ props.auditionExcludeMode ? '试音模式 · 不计口味' : '试音不计口味' }}
+            </button>
+            <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-hearts')">
+              <i class="bi bi-heart-fill" aria-hidden="true"></i> 红心歌单
+            </button>
+            <button type="button" class="text-button mousa-compare-link" @click="emit('open-netease-daily')">
+              网易云原日推 →
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
-    <p v-if="props.issue?.status === 'stale_fallback'" class="notice-card">
-      当前展示 {{ props.issue.recommendationDate }} 的已固化歌单（新期候选暂不可达，已保留真实日期）。
+    <p v-if="props.issue?.status === 'stale_fallback'" class="mousa-soft-notice" role="status">
+      <i class="bi bi-clock-history" aria-hidden="true"></i>
+      <span>当前展示 {{ props.issue.recommendationDate }} 的已固化歌单（新期候选暂不可达，已保留真实日期）。</span>
     </p>
-    <p v-if="props.error" class="persistent-error">{{ props.error }}</p>
+
+    <div v-if="friendlyError" class="mousa-soft-notice is-warning" role="status" :title="props.error ?? undefined">
+      <i class="bi bi-info-circle" aria-hidden="true"></i>
+      <span>{{ friendlyError }}</span>
+      <button type="button" class="mousa-inline-retry" :disabled="props.loading" @click="emit('refresh')">
+        {{ props.loading ? '正在刷新…' : '重新获取' }}
+      </button>
+    </div>
 
     <div v-if="props.loading && !props.issue?.items.length" class="empty-state" role="status">
       <span class="loading-line"></span>
-      <p>正在根据你的红心画像编排今日私藏…</p>
+      <p>正在根据你的红心与声学画像编排今日私藏…</p>
     </div>
 
     <div v-else-if="!props.issue || props.issue.status === 'needs_seed'" class="empty-state">
@@ -214,7 +336,7 @@ function toggleReason(slotIndex: number): void {
         <span>#</span>
         <span>歌曲</span>
         <span>艺人</span>
-        <span>推荐位置</span>
+        <span>来源与匹配</span>
         <span class="mousa-col-duration">时长</span>
         <span class="visually-hidden">操作</span>
       </div>
@@ -222,6 +344,7 @@ function toggleReason(slotIndex: number): void {
         v-for="item in props.issue.items"
         :key="`${item.slotIndex}:${item.recording.recordingId}`"
         class="mousa-daily-row-wrap"
+        :class="{ 'is-expanded': expandedSlot === item.slotIndex }"
       >
         <div
           class="mousa-daily-row"
@@ -231,36 +354,78 @@ function toggleReason(slotIndex: number): void {
           @keydown.enter.self="emit('play', item)"
         >
           <span class="mousa-slot-num" role="cell">{{ item.slotIndex + 1 }}</span>
+
           <div class="mousa-track-song" role="cell">
-            <SafeArtwork class="mousa-track-art" :src="itemArtworkSrc(item)" :alt="`${item.recording.title} 封面`" />
+            <button
+              type="button"
+              class="mousa-row-thumb-btn"
+              :class="`is-tier-${item.slotTier}`"
+              :aria-label="`播放 ${item.recording.title}`"
+              title="立即播放"
+              @click.stop="emit('play', item)"
+            >
+              <SafeArtwork
+                class="mousa-row-thumb-art"
+                :src="itemArtworkSrc(item)"
+                :alt="`${item.recording.title} 封面`"
+              />
+              <span class="mousa-row-thumb-play" aria-hidden="true">
+                <i class="bi bi-play-fill"></i>
+              </span>
+            </button>
+
             <div class="mousa-track-meta">
               <div class="mousa-title-line">
-                <strong>{{ item.recording.title }}</strong>
-                <span v-if="item.recording.primaryGenre" class="mousa-row-genre">{{ item.recording.primaryGenre }}</span>
-                <span v-for="marker in item.recording.versionMarkers.slice(0, 2)" :key="marker" class="mousa-ver-tag">{{ marker }}</span>
+                <strong :title="item.recording.title">{{ item.recording.title }}</strong>
+                <span
+                  v-for="marker in item.recording.versionMarkers.slice(0, 1)"
+                  :key="marker"
+                  class="mousa-ver-tag"
+                >{{ marker }}</span>
               </div>
-              <small><template v-if="isAcousticItem(item)">✦ </template>{{ item.reasonText }}</small>
+              <small :title="item.reasonText">{{ item.reasonText }}</small>
             </div>
           </div>
-          <span class="mousa-track-artist" role="cell">{{ item.recording.artists.join('、') }}</span>
+
+          <span
+            class="mousa-track-artist"
+            role="cell"
+            :title="item.recording.album ? `${item.recording.artists.join('、')} · ${item.recording.album}` : item.recording.artists.join('、')"
+          >
+            {{ item.recording.artists.join('、') }}
+          </span>
+
           <div class="mousa-tier-cell" role="cell">
-            <span class="mousa-tier-badge" :class="`is-${item.slotTier}`">{{ tierLabel(item.slotTier) }}</span>
+            <span class="mousa-tier-pill" :class="`is-${item.slotTier}`">
+              <span class="mousa-tier-dot" aria-hidden="true"></span>
+              {{ tierLabel(item.slotTier) }}
+            </span>
             <span
-              v-for="src in item.recording.sources.slice(0, 2)"
-              :key="`${src.sourceKind}:${src.sourceEntityId}`"
+              v-for="src in uniqueSourceTags(item.recording.sources)"
+              :key="src.key"
               class="mousa-src-mini"
-              :class="{ 'is-cue': src.isCueSegment }"
-            >{{ sourceShort(src.sourceKind, src.audioFormat, src.isCueSegment) }}</span>
+              :class="{ 'is-cue': src.isCue, 'is-local': src.isLocal }"
+            >{{ src.label }}</span>
           </div>
+
           <span class="mousa-track-duration" role="cell">{{ formatDuration(item.recording.durationMs) }}</span>
+
           <div class="mousa-track-actions" role="cell">
-            <button type="button" class="mousa-icon-btn" aria-label="查看推荐依据" title="查看推荐依据" @click.stop="toggleReason(item.slotIndex)">
+            <button
+              type="button"
+              class="mousa-icon-btn mousa-action-hover"
+              :class="{ 'is-active': expandedSlot === item.slotIndex }"
+              :aria-expanded="expandedSlot === item.slotIndex"
+              aria-label="查看推荐依据"
+              title="查看推荐依据"
+              @click.stop="toggleReason(item.slotIndex)"
+            >
               <i class="bi bi-info-circle" aria-hidden="true"></i>
             </button>
             <button
               type="button"
               class="mousa-icon-btn"
-              :class="{ 'is-hearted': item.aggregatedLiked }"
+              :class="item.aggregatedLiked ? 'is-hearted' : 'mousa-action-hover'"
               :aria-label="item.aggregatedLiked ? '已红心' : '加入红心歌单'"
               :title="item.aggregatedLiked ? '取消红心' : '加入红心歌单'"
               @click.stop="emit('toggle-heart', item)"
@@ -269,7 +434,7 @@ function toggleReason(slotIndex: number): void {
             </button>
             <button
               type="button"
-              class="mousa-icon-btn"
+              class="mousa-icon-btn mousa-action-hover"
               aria-label="不再推荐这版录音"
               title="不再推荐这版录音（立即从备用池原位补齐）"
               @click.stop="emit('dislike', item.recording, item.slotIndex)"
@@ -278,15 +443,16 @@ function toggleReason(slotIndex: number): void {
             </button>
           </div>
         </div>
+
         <div v-if="expandedSlot === item.slotIndex" class="mousa-reason-drawer">
-          <span><strong>入选依据：</strong>{{ item.reasonText }}</span>
+          <span><strong>入选依据</strong> {{ item.reasonText }}</span>
           <span v-if="item.recording.primaryGenre">
-            <strong>流派：</strong>{{ item.recording.primaryGenre }}<template v-if="item.recording.subGenres?.length">（{{ item.recording.subGenres.slice(0, 2).join(' · ') }}）</template>
+            <strong>流派</strong> {{ formatGenreLabel(item.recording.primaryGenre) }}<template v-if="item.recording.subGenres?.length">（{{ item.recording.subGenres.slice(0, 2).map(formatGenreLabel).join(' · ') }}）</template>
           </span>
-          <span v-if="item.evidenceTags?.length"><strong>听感/版次：</strong>{{ item.evidenceTags.join(' · ') }}</span>
-          <span v-if="item.recording.album"><strong>专辑：</strong>{{ item.recording.album }}</span>
-          <span><strong>通道：</strong>{{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
-          <span v-if="item.replacedCount > 0"><strong>已替换：</strong>第 {{ item.replacedCount }} 次补位</span>
+          <span v-if="item.evidenceTags?.length"><strong>听感与版次</strong> {{ item.evidenceTags.join(' · ') }}</span>
+          <span v-if="item.recording.album"><strong>专辑</strong> {{ item.recording.album }}</span>
+          <span><strong>通道</strong> {{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
+          <span v-if="item.replacedCount > 0"><strong>补位</strong> 第 {{ item.replacedCount }} 次替换</span>
         </div>
       </div>
     </div>
@@ -294,43 +460,473 @@ function toggleReason(slotIndex: number): void {
 </template>
 
 <style scoped>
-.mousa-daily35-hero-art { position: relative; overflow: hidden; display: grid; place-items: center; }
-.mousa-daily35-hero-glyph { width: 100%; height: 100%; display: grid; place-items: center; background: linear-gradient(135deg, #222228 0%, #fa2d48 100%); color: #fff; font-size: 72px; font-weight: 800; letter-spacing: -0.04em; }
-.mousa-hero-actions { flex-wrap: wrap; }
-.mousa-pill-btn { height: 34px; min-height: 34px; padding: 0 14px; border-radius: 999px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
-.mousa-pill-btn.is-audition-on { background: rgba(251, 191, 36, 0.18) !important; border-color: rgba(251, 191, 36, 0.55) !important; color: #fbbf24 !important; }
-.mousa-compare-link { font-size: 12px; opacity: 0.65; }
-.mousa-empty-actions { display: flex; gap: 10px; margin-top: 10px; }
-.mousa-daily-header { display: grid; grid-template-columns: 32px minmax(220px, 1.55fr) minmax(100px, 0.8fr) minmax(115px, 0.85fr) 52px 96px; gap: 10px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 11.5px; opacity: 0.52; }
-.mousa-daily-row { display: grid; grid-template-columns: 32px minmax(220px, 1.55fr) minmax(100px, 0.8fr) minmax(115px, 0.85fr) 52px 96px; gap: 10px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
-.mousa-daily-row:hover, .mousa-daily-row:focus-within { background: rgba(255, 255, 255, 0.06); }
-.mousa-slot-num { font-size: 12px; opacity: 0.48; font-variant-numeric: tabular-nums; text-align: center; }
-.mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }
-.mousa-track-art { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 5px; overflow: hidden; }
-.mousa-track-meta { min-width: 0; display: grid; gap: 1px; }
-.mousa-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.mousa-title-line strong { font-size: 13.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mousa-ver-tag { flex: 0 0 auto; padding: 1px 5px; border-radius: 4px; font-size: 10px; background: rgba(255, 255, 255, 0.1); opacity: 0.8; }
-.mousa-row-genre { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 500; background: color-mix(in srgb, var(--mb-accent, #fa2d48) 14%, transparent); color: var(--mb-accent, #fa2d48); }
-.mousa-acoustic-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; margin-bottom: 2px; font-size: 11.5px; }
-.mousa-acoustic-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-weight: 600; background: color-mix(in srgb, var(--mb-success, #30d158) 16%, transparent); color: var(--mb-success, #30d158); border: 1px solid color-mix(in srgb, var(--mb-success, #30d158) 32%, transparent); }
-.mousa-acoustic-meta { opacity: 0.72; font-variant-numeric: tabular-nums; }
-.mousa-genre-chip { padding: 2px 8px; border-radius: 999px; font-size: 11px; background: color-mix(in srgb, currentColor 8%, transparent); opacity: 0.82; }
-.mousa-acoustic-upgrade-btn { padding: 3px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--mb-accent, #fa2d48) 45%, transparent); background: color-mix(in srgb, var(--mb-accent, #fa2d48) 14%, transparent); color: var(--mb-accent, #fa2d48); font-size: 11.5px; font-weight: 600; cursor: pointer; }
-.mousa-acoustic-upgrade-btn:hover { background: color-mix(in srgb, var(--mb-accent, #fa2d48) 22%, transparent); }
-.mousa-src-mini.is-cue { color: var(--mb-warning, #f59e0b); opacity: 0.9; font-weight: 600; }
-.mousa-track-meta small { font-size: 11.5px; opacity: 0.54; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mousa-track-artist { font-size: 13px; opacity: 0.68; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mousa-tier-cell { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; overflow: hidden; }
-.mousa-tier-badge { padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex: 0 0 auto; }
-.mousa-tier-badge.is-core { background: rgba(250, 45, 72, 0.16); color: #ff6b81; }
-.mousa-tier-badge.is-adjacent { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
-.mousa-tier-badge.is-explore { background: rgba(251, 191, 36, 0.16); color: #fcd34d; }
-.mousa-src-mini { font-size: 10.5px; opacity: 0.52; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mousa-col-duration, .mousa-track-duration { text-align: right; font-size: 12.5px; opacity: 0.52; font-variant-numeric: tabular-nums; }
-.mousa-track-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
-.mousa-icon-btn { width: 30px; height: 30px; border: 0; border-radius: 999px; background: transparent; color: inherit; display: grid; place-items: center; cursor: pointer; opacity: 0.68; }
-.mousa-icon-btn:hover { background: rgba(255, 255, 255, 0.1); opacity: 1; }
-.mousa-icon-btn.is-hearted { color: #fa2d48; opacity: 1; }
-.mousa-reason-drawer { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 8px 16px 10px 54px; font-size: 11.5px; opacity: 0.72; border-bottom: 1px solid rgba(255, 255, 255, 0.055); }
+.mousa-daily35-hero-art {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+}
+.mousa-daily35-hero-glyph {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #222228 0%, #fa2d48 100%);
+  color: #fff;
+  font-size: 72px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+}
+
+.mousa-daily35-copy {
+  gap: 8px;
+}
+
+.mousa-hero-summary {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.mousa-sep {
+  opacity: 0.42;
+}
+.mousa-tier-summary {
+  opacity: 0.9;
+}
+.mousa-acoustic-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--mb-success, #30d158);
+  font-weight: 560;
+  opacity: 1;
+}
+
+.mousa-taste-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.mousa-genre-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: rgba(128, 128, 128, 0.12);
+  border: 1px solid rgba(128, 128, 128, 0.14);
+  opacity: 0.84;
+}
+.mousa-acoustic-upgrade-btn {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--mb-accent, #fa2d48) 45%, transparent);
+  background: color-mix(in srgb, var(--mb-accent, #fa2d48) 12%, transparent);
+  color: var(--mb-accent, #fa2d48);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mousa-acoustic-upgrade-btn:hover {
+  background: color-mix(in srgb, var(--mb-accent, #fa2d48) 20%, transparent);
+}
+
+.mousa-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.mousa-primary-actions,
+.mousa-secondary-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mousa-play-btn {
+  padding-inline: 20px;
+}
+.mousa-action-divider {
+  width: 1px;
+  height: 20px;
+  background: rgba(128, 128, 128, 0.24);
+  margin: 0 2px;
+}
+.mousa-pill-btn {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mousa-pill-btn.is-audition-on {
+  background: rgba(251, 191, 36, 0.16) !important;
+  border-color: rgba(251, 191, 36, 0.5) !important;
+  color: #f59e0b !important;
+}
+.mousa-compare-link {
+  font-size: 12.5px;
+  opacity: 0.66;
+  padding: 4px 6px;
+}
+.mousa-compare-link:hover {
+  opacity: 1;
+}
+.apple-circle-action.is-spinning i {
+  display: inline-block;
+  animation: mousa-spin 0.9s linear infinite;
+}
+@keyframes mousa-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mousa-soft-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.mousa-soft-notice.is-warning {
+  border-color: rgba(245, 158, 11, 0.28);
+  background: rgba(245, 158, 11, 0.08);
+}
+.mousa-soft-notice > i {
+  opacity: 0.72;
+  font-size: 14px;
+  flex: 0 0 auto;
+}
+.mousa-soft-notice > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  opacity: 0.88;
+}
+.mousa-inline-retry {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  background: rgba(128, 128, 128, 0.12);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+.mousa-inline-retry:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.22);
+}
+
+.mousa-empty-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.mousa-track-list {
+  display: grid;
+}
+.mousa-daily-header {
+  display: grid;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 94px;
+  gap: 12px;
+  height: 32px;
+  padding: 0 10px;
+  align-items: center;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  opacity: 0.52;
+}
+.mousa-daily-row-wrap {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.09);
+}
+.mousa-daily-row-wrap.is-expanded {
+  background: rgba(128, 128, 128, 0.045);
+  border-radius: 8px;
+}
+.mousa-daily-row {
+  display: grid;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 94px;
+  gap: 12px;
+  height: 60px;
+  padding: 0 10px;
+  align-items: center;
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+.mousa-daily-row:hover,
+.mousa-daily-row:focus-within {
+  background: rgba(128, 128, 128, 0.09);
+}
+
+.mousa-slot-num {
+  font-size: 12px;
+  opacity: 0.44;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.mousa-track-song {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mousa-row-thumb-btn {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  display: block;
+  cursor: pointer;
+  color: inherit;
+  background: linear-gradient(135deg, rgba(128, 128, 128, 0.2), rgba(128, 128, 128, 0.08));
+  box-shadow: inset 0 0 0 0.5px rgba(128, 128, 128, 0.18);
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.mousa-row-thumb-btn.is-tier-core {
+  background: linear-gradient(135deg, rgba(250, 45, 72, 0.22), rgba(128, 128, 128, 0.1));
+}
+.mousa-row-thumb-btn.is-tier-adjacent {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(128, 128, 128, 0.1));
+}
+.mousa-row-thumb-btn.is-tier-explore {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.2), rgba(128, 128, 128, 0.1));
+}
+.mousa-row-thumb-btn:active {
+  transform: scale(0.95);
+}
+.mousa-row-thumb-art {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.mousa-row-thumb-art :deep(img) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.mousa-row-thumb-art :deep(.artwork-fallback) {
+  font-size: 16px;
+  opacity: 0.52;
+}
+.mousa-row-thumb-play {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  background: rgba(10, 10, 14, 0.46);
+  color: #fff;
+  font-size: 17px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.mousa-daily-row:hover .mousa-row-thumb-play,
+.mousa-row-thumb-btn:focus-visible .mousa-row-thumb-play {
+  opacity: 1;
+}
+
+.mousa-track-meta {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.mousa-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mousa-title-line strong {
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mousa-ver-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: rgba(128, 128, 128, 0.14);
+  opacity: 0.78;
+}
+.mousa-track-meta small {
+  font-size: 11.5px;
+  line-height: 1.35;
+  opacity: 0.54;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mousa-track-artist {
+  font-size: 13px;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mousa-tier-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.mousa-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  flex: 0 0 auto;
+  background: rgba(128, 128, 128, 0.11);
+}
+.mousa-tier-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 6px;
+}
+.mousa-tier-pill.is-core .mousa-tier-dot {
+  background: #fa2d48;
+}
+.mousa-tier-pill.is-adjacent .mousa-tier-dot {
+  background: #38bdf8;
+}
+.mousa-tier-pill.is-explore .mousa-tier-dot {
+  background: #f59e0b;
+}
+
+.mousa-src-mini {
+  font-size: 11px;
+  opacity: 0.56;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mousa-src-mini.is-local {
+  font-variant-numeric: tabular-nums;
+  font-weight: 520;
+  opacity: 0.68;
+}
+.mousa-src-mini.is-cue {
+  color: var(--mb-warning, #f59e0b);
+  opacity: 0.9;
+  font-weight: 600;
+}
+
+.mousa-col-duration,
+.mousa-track-duration {
+  text-align: right;
+  font-size: 12.5px;
+  opacity: 0.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.mousa-track-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.mousa-icon-btn {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 130ms ease, background-color 120ms ease, transform 120ms ease;
+}
+.mousa-icon-btn.mousa-action-hover {
+  opacity: 0;
+}
+.mousa-daily-row:hover .mousa-icon-btn.mousa-action-hover,
+.mousa-daily-row:focus-within .mousa-icon-btn.mousa-action-hover,
+.mousa-icon-btn.is-active {
+  opacity: 0.72;
+}
+.mousa-icon-btn:hover {
+  background: rgba(128, 128, 128, 0.16);
+  opacity: 1 !important;
+}
+.mousa-icon-btn:active {
+  transform: scale(0.94);
+}
+.mousa-icon-btn.is-hearted {
+  color: #fa2d48;
+  opacity: 1;
+}
+.mousa-icon-btn.is-active {
+  color: var(--mb-accent, #fa2d48);
+  opacity: 1;
+}
+
+.mousa-reason-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0 10px 10px 54px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.07);
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.84;
+}
+.mousa-reason-drawer strong {
+  font-weight: 600;
+  opacity: 0.68;
+  margin-right: 4px;
+}
+
+@media (max-width: 960px) {
+  .mousa-action-divider {
+    display: none;
+  }
+  .mousa-daily-header,
+  .mousa-daily-row {
+    grid-template-columns: 28px minmax(180px, 1.5fr) minmax(88px, 0.75fr) minmax(110px, 0.78fr) 46px 88px;
+    gap: 8px;
+  }
+}
 </style>

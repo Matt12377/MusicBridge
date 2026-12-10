@@ -1815,3 +1815,68 @@ test('Case 21 (Audit D07 & D08): Feedback replies respect targetClient CUE filte
 
   store.close();
 });
+
+test('getArtworkBatch resolves governance overrides and authorized disk folder covers on cold start', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-cold-artwork-'));
+  try {
+    const authRoot = path.join(dir, 'auth-lib');
+    const unauthRoot = path.join(dir, 'unauth-lib');
+    const overrideDir = path.join(dir, 'overrides');
+    fs.mkdirSync(path.join(authRoot, 'ArtistA', 'AlbumFolder'), { recursive: true });
+    fs.mkdirSync(path.join(authRoot, 'ArtistB', 'AlbumOverride'), { recursive: true });
+    fs.mkdirSync(path.join(unauthRoot, 'ArtistC', 'AlbumBlocked'), { recursive: true });
+    fs.mkdirSync(overrideDir, { recursive: true });
+
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0x04]);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x99]);
+    fs.writeFileSync(path.join(authRoot, 'ArtistA', 'AlbumFolder', 'cover.jpg'), jpgBytes);
+    fs.writeFileSync(path.join(unauthRoot, 'ArtistC', 'AlbumBlocked', 'cover.jpg'), jpgBytes);
+    const overrideFile = path.join(overrideDir, 'override.png');
+    fs.writeFileSync(overrideFile, pngBytes);
+
+    const colPath = path.join(dir, 'collection.v1.sqlite');
+    const col = new DatabaseSync(colPath);
+    col.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, relative TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    `);
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-auth', JSON.stringify({ path: authRoot, authorized: true }));
+    col.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-unauth', JSON.stringify({ path: unauthRoot, authorized: false }));
+    col.prepare('INSERT INTO local_catalog_roots VALUES (?, ?)').run('root-auth', 'sr-auth');
+    col.prepare('INSERT INTO local_catalog_roots VALUES (?, ?)').run('root-unauth', 'sr-unauth');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?)').run('a-folder', 'root-auth', 'ArtistA/AlbumFolder/01.flac');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?)').run('a-override', 'root-auth', 'ArtistB/AlbumOverride/01.flac');
+    col.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?)').run('a-unauth', 'root-unauth', 'ArtistC/AlbumBlocked/01.flac');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-folder', 'a-folder', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-override', 'a-override', '{}');
+    col.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-unauth', 'a-unauth', '{}');
+    col.close();
+
+    const fakeGovStore = {
+      getAllArtworkOverrides: () => new Map([
+        ['root-auth\0ArtistB/AlbumOverride', {
+          albumKey: 'k1',
+          rootId: 'root-auth',
+          relativeDir: 'ArtistB/AlbumOverride',
+          filePath: overrideFile,
+          sourceLabel: 'itunes',
+          width: 600,
+          height: 600,
+          updatedAt: Date.now(),
+        }],
+      ]),
+    } as unknown as import('../src/governance/store.js').LibraryGovernanceStore;
+
+    // Cold start: NEVER call listAllPlayableTracks() before getArtworkBatch()!
+    const reader = createReadOnlyLocalCatalogReader(colPath, fakeGovStore);
+    const batch = reader.getArtworkBatch!({ trackIds: ['t-folder', 't-override', 't-unauth'] });
+
+    assert.equal(batch['track:t-folder'], `data:image/jpeg;base64,${jpgBytes.toString('base64')}`, 'cold-start resolves authorized folder cover.jpg');
+    assert.equal(batch['track:t-override'], `data:image/png;base64,${pngBytes.toString('base64')}`, 'cold-start resolves governance artwork override');
+    assert.equal(batch['track:t-unauth'], undefined, 'unauthorized source root must never leak disk cover');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -356,11 +356,12 @@ export function useMousaDaily35(
     return 'desktop'
   }
 
-  async function loadDaily35(forceRefresh = false): Promise<void> {
+  async function loadDaily35(forceRefresh = false, retryAttempt = 0): Promise<void> {
     const api = getApi()
     if (!api) return
     daily35Loading.value = true
     daily35Error.value = null
+    let scheduledRetry = false
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
       // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
@@ -384,9 +385,20 @@ export function useMousaDaily35(
         void api.submitFeedback({ events, timeZone }).catch(() => undefined)
       }
     } catch (error) {
-      daily35Error.value = error instanceof Error ? error.message : '读取今日私藏失败'
+      const message = error instanceof Error ? error.message : '读取今日私藏失败'
+      const isTransient = /(?:INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(message)
+      if (!forceRefresh && isTransient && retryAttempt < 2) {
+        scheduledRetry = true
+        setTimeout(() => {
+          void loadDaily35(false, retryAttempt + 1)
+        }, retryAttempt === 0 ? 1200 : 2800)
+        return
+      }
+      daily35Error.value = message
     } finally {
-      daily35Loading.value = false
+      if (!scheduledRetry) {
+        daily35Loading.value = false
+      }
     }
   }
 

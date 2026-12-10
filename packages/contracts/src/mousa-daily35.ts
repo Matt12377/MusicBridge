@@ -689,7 +689,7 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
       return isPlainRecord(value.items)
         && Object.entries(value.items).every(([k, v]) =>
           k.length > 0 && k.length <= 300
-          && typeof v === 'string' && v.startsWith('data:image/') && v.length <= 450_000,
+          && typeof v === 'string' && v.startsWith('data:image/') && v.length <= 2_100_000,
         );
   }
 }

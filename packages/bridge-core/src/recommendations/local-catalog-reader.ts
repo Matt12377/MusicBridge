@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { extractAlbumAndEdition } from '../governance/path-metadata-parser.js';
@@ -241,8 +241,79 @@ export function createReadOnlyLocalCatalogReader(
       const buf = readFileSync(filePath);
       if (buf.byteLength === 0 || buf.byteLength > 1_500_000) return undefined;
       const isPng = buf.byteLength >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
-      const mime = isPng ? 'image/png' : 'image/jpeg';
+      const isWebp =
+        buf.byteLength >= 12
+        && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+        && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50;
+      const mime = isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg';
       return `data:${mime};base64,${buf.toString('base64')}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const PREFERRED_FOLDER_COVER_NAMES = [
+    'cover.jpg',
+    'cover.jpeg',
+    'folder.jpg',
+    'folder.jpeg',
+    'front.jpg',
+    'front.jpeg',
+    'cover.png',
+    'folder.png',
+    'front.png',
+    'album.jpg',
+    'album.jpeg',
+    'album.png',
+    'cover.webp',
+    'folder.webp',
+  ];
+  const NON_FRONT_IMAGE_RE = /^(?:back|disc|cd\d*|tray|inlay|booklet|matrix|spine|obi|内\d*|封底|碟片|光盘)/iu;
+
+  function findSafeFolderCoverPath(rootPath: string, relative: string): string | undefined {
+    try {
+      if (!rootPath || !existsSync(rootPath)) return undefined;
+      const rootReal = realpathSync(rootPath);
+      const dir = relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : '';
+      const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+      const candidateDirs = [dir];
+      if (parentDir && /^(?:cd|disc|disk|vol\.?)\s*\d+$/iu.test(path.basename(dir))) {
+        candidateDirs.push(parentDir);
+      }
+      for (const relDir of candidateDirs) {
+        const targetDir = relDir ? path.join(rootPath, relDir) : rootPath;
+        if (!existsSync(targetDir)) continue;
+        const targetReal = realpathSync(targetDir);
+        if (targetReal !== rootReal && !targetReal.startsWith(`${rootReal}${path.sep}`)) continue;
+        const entries = readdirSync(targetReal, { withFileTypes: true });
+        const fileMap = new Map<string, string>();
+        const otherImages: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+          const lower = entry.name.toLowerCase();
+          if (!/\.(?:jpe?g|png|webp)$/u.test(lower)) continue;
+          if (!fileMap.has(lower)) fileMap.set(lower, entry.name);
+          if (!NON_FRONT_IMAGE_RE.test(lower)) otherImages.push(entry.name);
+        }
+        let chosenName: string | undefined;
+        for (const preferred of PREFERRED_FOLDER_COVER_NAMES) {
+          const hit = fileMap.get(preferred);
+          if (hit) {
+            chosenName = hit;
+            break;
+          }
+        }
+        if (!chosenName && otherImages.length > 0) {
+          otherImages.sort((a, b) => a.localeCompare(b));
+          chosenName = otherImages[0];
+        }
+        if (!chosenName) continue;
+        const fullPath = path.join(targetReal, chosenName);
+        const fileReal = realpathSync(fullPath);
+        if (fileReal !== rootReal && !fileReal.startsWith(`${rootReal}${path.sep}`)) continue;
+        return fileReal;
+      }
+      return undefined;
     } catch {
       return undefined;
     }
@@ -310,6 +381,10 @@ export function createReadOnlyLocalCatalogReader(
         for (const rel of rels) {
           const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
           dirToHash.set(`${row.root_id}\0${dir}`, row.content_hash);
+          const nfcDir = dir.normalize('NFC');
+          if (nfcDir !== dir) {
+            dirToHash.set(`${row.root_id}\0${nfcDir}`, row.content_hash);
+          }
         }
       }
     });
@@ -327,11 +402,13 @@ export function createReadOnlyLocalCatalogReader(
     if (direct) return direct;
     if (!rootId || !relative) return undefined;
     const dir = relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : '';
-    const byDir = bindings.dirToHash.get(`${rootId}\0${dir}`);
+    const byDir = bindings.dirToHash.get(`${rootId}\0${dir}`)
+      ?? bindings.dirToHash.get(`${rootId}\0${dir.normalize('NFC')}`);
     if (byDir) return byDir;
     const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
     if (parentDir) {
-      return bindings.dirToHash.get(`${rootId}\0${parentDir}`);
+      return bindings.dirToHash.get(`${rootId}\0${parentDir}`)
+        ?? bindings.dirToHash.get(`${rootId}\0${parentDir.normalize('NFC')}`);
     }
     return undefined;
   }
@@ -536,9 +613,100 @@ export function createReadOnlyLocalCatalogReader(
       for (const h of request.hashes ?? []) {
         if (/^[0-9a-f]{64}$/u.test(h)) requestedHashes.add(h);
       }
+
+      const uniqueTrackIds = [...new Set((request.trackIds ?? []).filter(id => typeof id === 'string' && id.length > 0))].slice(0, 48);
+      const trackLocations = new Map<string, {
+        catalogRootId: string | null;
+        relative: string | null;
+        rootPath: string | null;
+        authorized: boolean;
+      }>();
+
+      if (uniqueTrackIds.length > 0) {
+        withReadOnlyDb(undefined, db => {
+          const hasRootTables = Boolean(
+            db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_roots'").get()
+            && db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='source_roots'").get(),
+          );
+          const rootMetaById = new Map<string, { path: string | null; authorized: boolean }>();
+          if (hasRootTables) {
+            try {
+              const rootRows = db.prepare(`
+                SELECT lcr.id AS catalog_root_id, sr.data AS sr_data
+                FROM local_catalog_roots lcr
+                JOIN source_roots sr ON sr.id = lcr.source_root_id
+              `).all() as Array<{ catalog_root_id: string; sr_data: string }>;
+              for (const rr of rootRows) {
+                const parsed = safeJson<{ path?: string; authorized?: unknown }>(rr.sr_data, {});
+                rootMetaById.set(rr.catalog_root_id, {
+                  path: typeof parsed.path === 'string' && parsed.path.trim() ? parsed.path.trim().replace(/\/+$/u, '') : null,
+                  authorized: parsed.authorized !== false,
+                });
+              }
+            } catch {
+              // minimal test schemas may omit source_roots
+            }
+          }
+          const placeholders = uniqueTrackIds.map(() => '?').join(', ');
+          const rows = db.prepare(`
+            SELECT t.id, a.root_id AS catalog_root_id, a.relative
+            FROM local_catalog_tracks t
+            JOIN local_catalog_assets a ON a.id = t.asset_id
+            WHERE t.id IN (${placeholders})
+          `).all(...uniqueTrackIds) as Array<{
+            id: string;
+            catalog_root_id?: string | null;
+            relative?: string | null;
+          }>;
+          for (const row of rows) {
+            const rootMeta = row.catalog_root_id ? rootMetaById.get(row.catalog_root_id) : undefined;
+            trackLocations.set(row.id, {
+              catalogRootId: row.catalog_root_id ?? null,
+              relative: row.relative ?? null,
+              rootPath: rootMeta?.path ?? null,
+              authorized: rootMeta ? rootMeta.authorized : true,
+            });
+          }
+        });
+      }
+
+      let artworkOverrides: Map<string, ArtworkOverrideRecord> | null = null;
+      const getArtworkOverrides = (): Map<string, ArtworkOverrideRecord> => {
+        if (artworkOverrides) return artworkOverrides;
+        if (!governanceStore) {
+          artworkOverrides = new Map();
+          return artworkOverrides;
+        }
+        try {
+          artworkOverrides = governanceStore.getAllArtworkOverrides();
+        } catch {
+          artworkOverrides = new Map();
+        }
+        return artworkOverrides;
+      };
+
+      const bindings = uniqueTrackIds.length > 0 ? loadArtworkBindings() : null;
       const trackToResolvedHash = new Map<string, string>();
-      for (const tid of request.trackIds ?? []) {
-        const overridePath = cachedPlayable?.trackOverrideCoverPathById.get(tid);
+      const folderFallbackTrackIds: string[] = [];
+
+      for (const tid of uniqueTrackIds) {
+        const loc = trackLocations.get(tid);
+        if (loc && !loc.authorized) continue;
+
+        let overridePath = cachedPlayable?.trackOverrideCoverPathById.get(tid);
+        if (!overridePath && loc?.catalogRootId && loc.relative && governanceStore) {
+          const ovMap = getArtworkOverrides();
+          if (ovMap.size > 0) {
+            const dir = loc.relative.includes('/') ? loc.relative.slice(0, loc.relative.lastIndexOf('/')) : '';
+            const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+            const hit =
+              ovMap.get(`${loc.catalogRootId}\0${dir}`)
+              ?? ovMap.get(`${loc.catalogRootId}\0${dir.normalize('NFC')}`)
+              ?? (parentDir ? ovMap.get(`${loc.catalogRootId}\0${parentDir}`) : undefined)
+              ?? (parentDir ? ovMap.get(`${loc.catalogRootId}\0${parentDir.normalize('NFC')}`) : undefined);
+            overridePath = hit?.filePath;
+          }
+        }
         if (overridePath) {
           const overrideUrl = readOverrideCoverAsDataUrl(overridePath);
           if (overrideUrl) {
@@ -546,34 +714,40 @@ export function createReadOnlyLocalCatalogReader(
             continue;
           }
         }
-        const hash = resolveSingleTrackArtworkHash(tid);
+
+        const hash =
+          cachedPlayable?.trackArtworkById.get(tid)
+          ?? (bindings ? matchArtworkHash(bindings, tid, loc?.catalogRootId, loc?.relative) : undefined);
         if (hash) {
           trackToResolvedHash.set(tid, hash);
           requestedHashes.add(hash);
+        } else {
+          folderFallbackTrackIds.push(tid);
         }
       }
-      const uniqueHashes = [...requestedHashes].slice(0, 64);
-      if (!uniqueHashes.length) return result;
 
+      const uniqueHashes = [...requestedHashes].slice(0, 64);
       const dataUrlByHash = new Map<string, string>();
-      withReadOnlyArtworkDb(undefined, db => {
-        const stmt = db.prepare('SELECT metadata, jpeg FROM local_album_artwork_resources WHERE content_hash = ?');
-        for (const hash of uniqueHashes) {
-          const row = stmt.get(hash) as { metadata: string; jpeg: Uint8Array } | undefined;
-          if (!row?.jpeg || !(row.jpeg instanceof Uint8Array) || row.jpeg.byteLength === 0) continue;
-          const meta = safeJson<{
-            display?: { bytes?: number; mime?: string };
-            grid?: { bytes?: number; mime?: string } | null;
-          }>(row.metadata, {});
-          const displayBytes = typeof meta.display?.bytes === 'number' && meta.display.bytes > 0 ? meta.display.bytes : 0;
-          const hasGrid = Boolean(meta.grid && displayBytes > 0 && displayBytes < row.jpeg.byteLength);
-          const slice = hasGrid ? row.jpeg.subarray(displayBytes) : row.jpeg;
-          if (slice.byteLength === 0 || slice.byteLength > 320_000) continue;
-          const mime = (hasGrid ? meta.grid?.mime : meta.display?.mime) || 'image/jpeg';
-          const dataUrl = `data:${mime};base64,${Buffer.from(slice).toString('base64')}`;
-          dataUrlByHash.set(hash, dataUrl);
-        }
-      });
+      if (uniqueHashes.length > 0) {
+        withReadOnlyArtworkDb(undefined, db => {
+          const stmt = db.prepare('SELECT metadata, jpeg FROM local_album_artwork_resources WHERE content_hash = ?');
+          for (const hash of uniqueHashes) {
+            const row = stmt.get(hash) as { metadata: string; jpeg: Uint8Array } | undefined;
+            if (!row?.jpeg || !(row.jpeg instanceof Uint8Array) || row.jpeg.byteLength === 0) continue;
+            const meta = safeJson<{
+              display?: { bytes?: number; mime?: string };
+              grid?: { bytes?: number; mime?: string } | null;
+            }>(row.metadata, {});
+            const displayBytes = typeof meta.display?.bytes === 'number' && meta.display.bytes > 0 ? meta.display.bytes : 0;
+            const hasGrid = Boolean(meta.grid && displayBytes > 0 && displayBytes < row.jpeg.byteLength);
+            const slice = hasGrid ? row.jpeg.subarray(displayBytes) : row.jpeg;
+            if (slice.byteLength === 0 || slice.byteLength > 1_500_000) continue;
+            const mime = (hasGrid ? meta.grid?.mime : meta.display?.mime) || 'image/jpeg';
+            const dataUrl = `data:${mime};base64,${Buffer.from(slice).toString('base64')}`;
+            dataUrlByHash.set(hash, dataUrl);
+          }
+        });
+      }
 
       for (const h of request.hashes ?? []) {
         const url = dataUrlByHash.get(h);
@@ -581,8 +755,34 @@ export function createReadOnlyLocalCatalogReader(
       }
       for (const [tid, hash] of trackToResolvedHash.entries()) {
         const url = dataUrlByHash.get(hash);
-        if (url) result[`track:${tid}`] = url;
+        if (url) {
+          result[`track:${tid}`] = url;
+        } else {
+          folderFallbackTrackIds.push(tid);
+        }
       }
+
+      // Read-only disk folder cover fallback for tracks without cached artwork resources
+      if (folderFallbackTrackIds.length > 0) {
+        const folderUrlCache = new Map<string, string | null>();
+        for (const tid of folderFallbackTrackIds) {
+          if (result[`track:${tid}`]) continue;
+          const loc = trackLocations.get(tid);
+          if (!loc?.authorized || !loc.rootPath || !loc.relative) continue;
+          const dir = loc.relative.includes('/') ? loc.relative.slice(0, loc.relative.lastIndexOf('/')) : '';
+          const cacheKey = `${loc.rootPath}\0${dir}`;
+          let url = folderUrlCache.get(cacheKey);
+          if (url === undefined) {
+            const coverPath = findSafeFolderCoverPath(loc.rootPath, loc.relative);
+            url = coverPath ? (readOverrideCoverAsDataUrl(coverPath) ?? null) : null;
+            folderUrlCache.set(cacheKey, url);
+          }
+          if (url) {
+            result[`track:${tid}`] = url;
+          }
+        }
+      }
+
       return result;
     },
 
