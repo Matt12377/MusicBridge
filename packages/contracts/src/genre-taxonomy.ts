@@ -603,7 +603,7 @@ export function inferDualAxisPriorFromPath(input: {
     if (/new\s*age|新世纪|班得瑞|神秘园|secret\s*garden|yanni|雅尼/iu.test(combinedPath)) {
       primaryGenre = 'instrumental_newage_electronic';
       subGenres.push('new_age');
-    } else if (/久石让|久石讓|hisaishi|ost|配乐|原声/iu.test(combinedPath)) {
+    } else if (/久石让|久石讓|hisaishi|(?<![a-z])ost(?![a-z])|配乐|原声/iu.test(combinedPath)) {
       primaryGenre = 'soundtrack_stage';
       subGenres.push('film_score');
     } else if (/民乐|古筝|二胡|琵琶|古琴/iu.test(combinedPath)) {
@@ -718,23 +718,24 @@ export function inferDualAxisPriorFromPath(input: {
   // Secondary path & well-known artist/composer keywords for genre if not yet set
   const genreSignalText = `${combinedPath} ${rawArtist} ${rawAlbum}`;
   if (!primaryGenre) {
-    if (/live|演唱会|演唱會|实况|實況|unplugged/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
+    // 严格要求前后不邻接英文字母（允许数字/下划线/中文如 LIVE03、Live_at_Yoyogi、OST1），防止把 Alive/Posture/Lost/Nostalgia 误判成演唱会或原声！
+    if (/(?<![a-z])live(?![a-z])|演唱会|演唱會|实况|實況|(?<![a-z])unplugged(?![a-z])/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
       primaryGenre = 'soundtrack_stage';
       subGenres.push('live_concert');
     } else if (/mari\s*kodama|beethoven|chopin|mozart|rachmaninoff|debussy/iu.test(genreSignalText)) {
       primaryGenre = 'classical';
       subGenres.push('solo_piano');
       language = 'instrumental';
-    } else if (/ost|soundtrack|原声|原聲|电影配乐|主题曲|久石让|久石讓|hisaishi|山冈晃|山岡晃|泽野弘之|澤野弘之|evan\s*call|吉卜力|ghibli|尼尔|nier|进击的巨人|進撃の巨人|菅野洋子|yoko\s*kanno|牛尾憲輔|牛尾宪辅|fictionjunction|东方project|東方project/iu.test(genreSignalText)) {
+    } else if (/(?<![a-z])ost(?![a-z])|(?<![a-z])soundtrack(?![a-z])|原声|原聲|电影配乐|電影配樂|主题曲|主題曲|久石让|久石讓|hisaishi|山冈晃|山岡晃|泽野弘之|澤野弘之|evan\s*call|吉卜力|ghibli|尼尔|(?<![a-z])nier(?![a-z])|进击的巨人|進撃の巨人|lovelive|love\s*live|菅野洋子|yoko\s*kanno|牛尾憲輔|牛尾宪辅|fictionjunction|东方project|東方project/iu.test(genreSignalText)) {
       primaryGenre = 'soundtrack_stage';
-      subGenres.push(language === 'ja' || /anime|动画|動畫|吉卜力|ghibli|山冈晃|山岡晃|泽野弘之|澤野弘之|尼尔|nier|菅野洋子|牛尾|东方|東方/iu.test(genreSignalText) ? 'anime_game_ost' : 'film_score');
+      subGenres.push(language === 'ja' || /anime|动画|動畫|吉卜力|ghibli|山冈晃|山岡晃|泽野弘之|澤野弘之|尼尔|(?<![a-z])nier(?![a-z])|lovelive|love\s*live|菅野洋子|牛尾|东方|東方/iu.test(genreSignalText) ? 'anime_game_ost' : 'film_score');
     } else if (/jazz|爵士|王若琳|joanna\s*wang|susan\s*wong|綾戸智恵|绫户智绘|小野丽莎|小野麗莎|emi\s*fujita|藤田惠美|藤田恵美|寺井尚子|上原广美|上原ひろみ|木住野佳子|keiko\s*lee|yuki\s*arimasa/iu.test(genreSignalText)) {
       primaryGenre = 'jazz';
-      subGenres.push(/寺井尚子|上原广美|上原ひろみ|木住野佳子|yuki\s*arimasa/iu.test(genreSignalText) ? 'smooth_contemporary_jazz' : 'vocal_jazz');
+      subGenres.push(/寺井尚子|上原广美|上原ひろみ|木住野佳子|yuki\s*arimasa/iu.test(genreSignalText) ? 'smooth_jazz' : 'vocal_jazz');
       if (/寺井尚子|上原广美|上原ひろみ|木住野佳子|yuki\s*arimasa/iu.test(genreSignalText)) language = 'instrumental';
     } else if (/dj\s*okawari|喜多郎|kitaro|坂本龙一|坂本龍一|ryuichi\s*sakamoto|ayasa|depapepe|羽毛田丈史/iu.test(genreSignalText)) {
       primaryGenre = 'instrumental_newage_electronic';
-      subGenres.push(/dj\s*okawari/iu.test(genreSignalText) ? 'lofi_chillhop' : /depapepe/iu.test(genreSignalText) ? 'easy_listening_hifi' : 'new_age');
+      subGenres.push(/dj\s*okawari/iu.test(genreSignalText) ? 'downtempo_triphop' : /depapepe/iu.test(genreSignalText) ? 'easy_listening_hifi' : 'new_age');
       language = 'instrumental';
     } else if (/metallica|queen|bon\s*jovi|pink\s*floyd|led\s*zeppelin|deep\s*purple|guns\s*n|nirvana|radiohead|coldplay|u2|beyond|伍佰|许巍|許巍|汪峰|崔健|窦唯|竇唯|黑豹|唐朝|五月天|赵传|趙傳|郑智化|鄭智化|羽泉|夏日入侵企画|my\s*little\s*airport|东京事变|東京事變|東京事変|tokyo\s*jihen|椎名林檎|amazarashi|radwimps|x\s*japan|do\s*as\s*infinity|official髭男|king\s*gnu|one\s*ok\s*rock|\bmono\b/iu.test(genreSignalText)) {
       primaryGenre = 'rock';
@@ -742,13 +743,13 @@ export function inferDualAxisPriorFromPath(input: {
         /metallica/iu.test(genreSignalText)
           ? 'heavy_metal'
           : /my\s*little\s*airport|夏日入侵企画|amazarashi|椎名林檎|东京事变|東京事變|東京事変|tokyo\s*jihen|\bmono\b/iu.test(genreSignalText)
-            ? 'indie_alternative'
+            ? 'alt_indie_rock'
             : 'classic_rock',
       );
       if (/\bmono\b/iu.test(genreSignalText) && isJpKrRoot) language = 'instrumental';
     } else if (/赵雷|趙雷|阿宝|阿寶|夏川|民谣|民謠|folk/iu.test(genreSignalText)) {
       primaryGenre = 'folk_country_world';
-      subGenres.push(/夏川/iu.test(genreSignalText) ? 'world_ethnic' : 'singer_songwriter');
+      subGenres.push(/夏川/iu.test(genreSignalText) ? 'latin_world' : 'contemporary_folk');
     } else if (/试音|試音|发烧|發燒|lpcd|xrcd|hdcd|hqcd|k2hd/iu.test(combinedPath)) {
       primaryGenre = 'pop';
       subGenres.push('audiophile_vocal');

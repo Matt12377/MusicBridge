@@ -10,6 +10,7 @@
  */
 
 import {
+  GENRE_TAXONOMY,
   type DualAxisClassification,
   type LanguageCode,
   type PrimaryGenreCode,
@@ -18,6 +19,12 @@ import {
   normalizeLanguageCode,
   normalizeRawGenreList,
 } from '@music-bridge/contracts';
+
+const ALLOWED_SUBGENRES_BY_PRIMARY = new Map<PrimaryGenreCode, ReadonlySet<string>>(
+  GENRE_TAXONOMY.map(g => [g.code, new Set(g.subGenres.map(s => s.code))]),
+);
+
+const CLASSICAL_CUE_RE = /古典|交响|交響|协奏|協奏|奏鸣|奏鳴|室内乐|室內樂|歌剧|歌劇|巴洛克|大提琴|小提琴|钢琴独奏|鋼琴獨奏|\bclassical\b|\bsymphony\b|\bconcerto\b|\bsonata\b|\bphilharmonic\b|\borchestra\b/iu;
 
 export interface TrackGenreInput {
   trackId: string;
@@ -78,6 +85,13 @@ export function classifyTrackDualAxis(input: TrackGenreInput): DualAxisClassific
     if (acoustic && input.acousticConfidence !== undefined) {
       acoustic = { ...acoustic, confidence: Math.min(0.84, Math.max(0.55, input.acousticConfidence)) };
     }
+    // 防止 V1 扁平声学模型把华语/日韩人声慢板抒情歌（如王菲《暗涌》、张学友）误归入古典！
+    // 仅在路径/专辑/艺人明确出现古典交响乐线索，或置信度极高（>=0.92）且非华语人声目录时，才允许 legacy_remap 判为 classical。
+    const isVocalPopRoot = /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語|日韩|日韓)(?:\/|$)/iu.test(`${input.rootLabel ?? ''}/${input.relativePath}`);
+    const hasClassicalSignal = CLASSICAL_CUE_RE.test(`${input.rootLabel ?? ''} ${input.relativePath} ${input.album ?? ''} ${input.artist ?? ''}`);
+    if (acoustic?.primaryGenre === 'classical' && acoustic.source === 'legacy_remap' && isVocalPopRoot && !hasClassicalSignal) {
+      acoustic = null;
+    }
   }
 
   // Fuse orthogonal axes independently:
@@ -99,10 +113,15 @@ export function classifyTrackDualAxis(input: TrackGenreInput): DualAxisClassific
     ?? (acoustic?.primaryGenre ? acoustic : null)
     ?? (prior?.primaryGenre ? prior : null);
 
+  // 严格保证所有 subGenres 均隶属于最终胜出的 primaryGenre（杜绝主/子流派跨大类错配！）
+  const allowedSubs = genreWinner?.primaryGenre
+    ? ALLOWED_SUBGENRES_BY_PRIMARY.get(genreWinner.primaryGenre)
+    : undefined;
   const subGenres: string[] = [];
-  for (const candidate of [embedded, strongRootGenre, prior, acoustic]) {
+  for (const candidate of [embedded, strongRootGenre, genreWinner, prior, acoustic]) {
     if (!candidate) continue;
     for (const sg of candidate.subGenres) {
+      if (allowedSubs && !allowedSubs.has(sg)) continue;
       if (!subGenres.includes(sg) && subGenres.length < 3) {
         subGenres.push(sg);
       }
@@ -173,9 +192,11 @@ export function applyAlbumMajorityConsistency(
     if (cur?.source === 'manual' || cur?.source === 'embedded_tag') continue;
     const nextPrimary = cur?.primaryGenre ?? (majPrimary && majPrimary[1] >= Math.ceil(total * 0.5) ? majPrimary[0] : undefined);
     const nextLang = cur?.language ?? (majLang && majLang[1] >= Math.ceil(total * 0.5) ? majLang[0] : undefined);
-    const nextSubs = cur?.subGenres?.length
+    const allowedForNext = nextPrimary ? ALLOWED_SUBGENRES_BY_PRIMARY.get(nextPrimary) : undefined;
+    const rawSubs = cur?.subGenres?.length
       ? [...cur.subGenres]
       : (majSub && majSub[1] >= Math.ceil(total * 0.4) ? [majSub[0]] : []);
+    const nextSubs = allowedForNext ? rawSubs.filter(sg => allowedForNext.has(sg)) : rawSubs;
     if (nextPrimary || nextLang) {
       albumTrackResults.set(trackId, {
         ...(nextPrimary ? { primaryGenre: nextPrimary } : {}),

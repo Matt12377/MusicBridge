@@ -24,7 +24,7 @@ const SUBDISC_FOLDER_RE = /(?:^|[\s._\-()（）[\]【】\u4e00-\u9fff])(?:cd\s*\
 const PURE_FORMAT_BRACKET_RE = /\s*[[【(（]\s*(?:wav|flac|ape|mp3|alac|aiff|分轨|整轨|无损|wav\+cue|flac\+cue|ape\+cue|wav分轨|wav整轨|flac分轨|flac整轨|qobuz|tidal|60yp\.com|16-44|16bit|16bit-44\.1khz)\s*[\]】)）]/giu;
 const YEAR_TOKEN_RE = /(?:^|[^\d])((?:19[5-9]\d|20[0-2]\d))(?:$|[^\d])/u;
 const GENERIC_TITLE_RE = /^(?:track\s*\d+|audio\s*track\s*\d+|cd\s*track\s*\d+|untitled|cdimage|image)$/iu;
-const NON_ARTIST_ROOT_RE = /^(?:华语|日韩|欧美|演唱会|缓冲区|roonmusic|发烧碟|试音碟|合集|群星|various\s*artists|hires|hi-res|dsd|sacd)$/iu;
+const NON_ARTIST_ROOT_RE = /^(?:华语|華語|日韩|日韓|欧美|歐美|古典|古典乐|古典樂|纯音乐|純音樂|爵士|民乐|民樂|摇滚|搖滾|电子|電子|原声|原聲|公演音源|公演|演唱会|演唱會|缓冲区|roonmusic|发烧碟|發燒碟|试音碟|試音碟|合集|群星|various\s*artists|va|unknown\s*artist|未知艺人|未知藝人|hires|hi-res|dsd|sacd|classical|jazz|instrumental|soundtrack|ost|pop|rock)$/iu;
 
 // 判断目录段是否像「专辑/盒装/合集名」而非纯艺人名（防止把 2015-百变天后3CD[白天鹅音像] 误判为艺人）
 const LOOKS_LIKE_ALBUM_OR_BOX_RE = /(?:(?:19[5-9]\d|20[0-2]\d)|《|》|\[|\]|【|】|(?<![a-zA-Z0-9])\d+cd(?![a-zA-Z0-9])|(?<![a-zA-Z])cd\s*\d+(?![a-zA-Z0-9])|\bwav\b|\bflac\b|\bdsd\b|\bsacd\b|\bdts\b|\bk2hd\b|\bxrcd\b|\bhires\b|\bhi-res\b|金碟|胶圈|银圈|黑胶|首版|复刻|精选|合集|珍藏|套装|全集|大碟|专辑|母带|分轨|整轨)/iu;
@@ -172,13 +172,25 @@ function parseFilename(relativePath: string): { title?: string; artist?: string 
     .trim();
   if (!withoutTrackNo) return {};
 
-  // 模式 "歌手 - 歌名"
+  // 模式 "歌手 - 歌名"（严禁把 "Track 1 - xxx" / "古典 - xxx" / "公演音源 - xxx" 的左侧误当作歌手）
   const sep = withoutTrackNo.indexOf(' - ');
   if (sep > 0 && sep < withoutTrackNo.length - 3) {
     const left = withoutTrackNo.slice(0, sep).trim();
     const right = withoutTrackNo.slice(sep + 3).trim();
-    if (left.length >= 1 && left.length <= 40 && !LOOKS_LIKE_ALBUM_OR_BOX_RE.test(left) && right.length >= 1 && !GENERIC_TITLE_RE.test(right)) {
+    if (
+      left.length >= 1
+      && left.length <= 40
+      && !GENERIC_TITLE_RE.test(left)
+      && !GENERIC_FOLDER_RE.test(left)
+      && !NON_ARTIST_ROOT_RE.test(left)
+      && !LOOKS_LIKE_ALBUM_OR_BOX_RE.test(left)
+      && right.length >= 1
+      && !GENERIC_TITLE_RE.test(right)
+    ) {
       return { artist: left, title: right };
+    }
+    if (right.length >= 1 && !GENERIC_TITLE_RE.test(right)) {
+      return { title: right };
     }
   }
   if (!GENERIC_TITLE_RE.test(withoutTrackNo)) {
@@ -266,7 +278,7 @@ export function inferEditionAndClassification(input: {
 function isPlausibleArtistSegment(seg: string): boolean {
   const clean = seg.trim();
   if (!clean || clean.length > 24) return false;
-  if (GENERIC_FOLDER_RE.test(clean) || NON_ARTIST_ROOT_RE.test(clean)) return false;
+  if (GENERIC_TITLE_RE.test(clean) || GENERIC_FOLDER_RE.test(clean) || NON_ARTIST_ROOT_RE.test(clean)) return false;
   if (LOOKS_LIKE_ALBUM_OR_BOX_RE.test(clean)) return false;
   return true;
 }
@@ -346,7 +358,7 @@ export function inferMissingTrackMetadata(input: {
       artist = input.siblingConsensus.artist;
       confidence = Math.max(confidence, 0.98);
       reasons.push('同专辑曲目共识补全艺人');
-    } else if (fromFile.artist) {
+    } else if (fromFile.artist && isPlausibleArtistSegment(fromFile.artist)) {
       artist = fromFile.artist;
       confidence = Math.max(confidence, 0.95);
       reasons.push('文件名解析艺人');

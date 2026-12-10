@@ -56,6 +56,7 @@ import {
   LANGUAGE_TAXONOMY,
   getLanguageLabel,
   getPrimaryGenreLabel,
+  inferDualAxisPriorFromPath,
   normalizeLanguageCode,
 } from '@music-bridge/contracts';
 import {
@@ -690,6 +691,229 @@ export class LibraryGovernanceService {
   }
 
   /**
+   * 一次性可撤回精准纠偏（v7.1.11）：
+   * 仅修正高确定性的历史自动治理误填（全量写入独立治理批次，支持在「最近治理记录」中一键撤回，绝不触碰手工编辑）：
+   *   1) 614 条误填艺人（`公演音源` / `Track 1..16` / `古典` / `纯音乐`）按新规则重推或置空；
+   *   2) 28 条标题明写国语/普通话/Mandarin 却归粤语的语种冲突；
+   *   3) 309 条因 `live`/`ost` 缺单词边界误标 `soundtrack_stage` 的目录先验；
+   *   4) 15 条 `sub_genres` 与 `primary_genre` 跨大类不匹配；
+   *   5) 华语/日韩人声目录中被 V1 扁平声学模型误归为 `classical` 的 `legacy_remap` 记录。
+   */
+  private runMetadataHygienePassV7111IfNeeded(
+    rawTracks: readonly RawTrack[],
+    overlays: ReadonlyMap<string, TrackGovernanceOverlayRecord>,
+    rootsById: ReadonlyMap<string, RawRoot>,
+    overlappedRootIds: ReadonlySet<string>,
+    aliasByKey: ReadonlyMap<string, LibraryGovernanceArtistAliasRule>,
+  ): boolean {
+    try {
+      if (this.store.getSetting('metadata_hygiene_v7111_done') === '1') return false;
+      if (rawTracks.length === 0 || overlays.size === 0) {
+        this.store.setSetting('metadata_hygiene_v7111_done', '1');
+        return false;
+      }
+
+      const BAD_ARTIST_RE = /^(?:公演音源|古典|古典乐|古典樂|纯音乐|純音樂|track\s*\d+)$/iu;
+      const EXPLICIT_MANDO_TITLE_RE = /国语|國語|普通话|普通話|\bmandarin\b/iu;
+      const EXPLICIT_CANTO_TITLE_RE = /粤语|粵語|\bcantonese\b/iu;
+      const VOCAL_POP_ROOT_RE = /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語|日韩|日韓)(?:\/|$)/iu;
+      const CLASSICAL_CUE_RE = /古典|交响|交響|协奏|協奏|奏鸣|奏鳴|室内乐|室內樂|歌剧|歌劇|巴洛克|大提琴|小提琴|钢琴独奏|鋼琴獨奏|\bclassical\b|\bsymphony\b|\bconcerto\b|\bsonata\b|\bphilharmonic\b|\borchestra\b/iu;
+      const allowedSubsByPrimary = new Map<string, ReadonlySet<string>>(
+        GENRE_TAXONOMY.map(g => [g.code, new Set(g.subGenres.map(s => s.code))]),
+      );
+
+      const patches: Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches'][number][] = [];
+      const cueAssetIds = new Set<string>();
+      for (const rt of rawTracks) {
+        if (rt.isCueSegment) cueAssetIds.add(rt.assetId);
+      }
+      const wholeDirWholeCounts = new Map<string, number>();
+      const wholeDirNonWholeCounts = new Map<string, number>();
+      for (const rt of rawTracks) {
+        if (overlappedRootIds.has(rt.rootId) || rt.isCueSegment) continue;
+        const dirKey = `${rt.rootId}\0${getRelativeDir(rt.relative)}`;
+        const rtOv = overlays.get(rt.trackId);
+        const isWhole = cueAssetIds.has(rt.assetId) || rtOv?.role === 'whole_disc_master';
+        if (isWhole) {
+          wholeDirWholeCounts.set(dirKey, (wholeDirWholeCounts.get(dirKey) ?? 0) + 1);
+        } else {
+          wholeDirNonWholeCounts.set(dirKey, (wholeDirNonWholeCounts.get(dirKey) ?? 0) + 1);
+        }
+      }
+      const diskAudioCache = new Map<string, number>();
+
+      for (const t of rawTracks) {
+        if (overlappedRootIds.has(t.rootId)) continue;
+        const ov = overlays.get(t.trackId);
+        if (!ov || ov.role === 'sacd_iso_master') continue;
+        const isManual = ov.genreSource === 'manual' || ov.ruleSource === 'manual' || ov.ruleSource === 'manual-edit' || ov.ruleSource === 'manual-genre-batch';
+        if (isManual) continue;
+
+        // 0. 释放「盘上 0 分轨却被旧阈值误标为 whole_disc_master」的整轨（如双整轨 WAV、0 分轨目录）
+        if (ov.role === 'whole_disc_master') {
+          if (ov.ruleSource === 'cue-coexists-with-splits' && t.rootPath) {
+            const dirKey = `${t.rootId}\0${getRelativeDir(t.relative)}`;
+            const indexedNonWhole = wholeDirNonWholeCounts.get(dirKey) ?? 0;
+            if (indexedNonWhole === 0) {
+              const wholeInDir = Math.max(1, wholeDirWholeCounts.get(dirKey) ?? 1);
+              const diskTotal = countDiskAudioFilesInDir(path.dirname(path.join(t.rootPath, t.relative)), diskAudioCache);
+              if (diskTotal <= wholeInDir) {
+                patches.push({
+                  trackId: t.trackId,
+                  role: 'playable_track',
+                  confidence: 0.96,
+                  ruleSource: 'hygiene-v7111',
+                });
+              }
+            }
+          }
+          continue;
+        }
+
+        const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+        const effTitle = ov.title ?? t.rawTitle ?? '';
+        const effAlbum = ov.album ?? t.rawAlbum ?? '';
+        let effArtist = ov.canonicalArtist ?? ov.artist ?? t.rawArtist ?? '';
+
+        const patch: Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches'][number] = {
+          trackId: t.trackId,
+          confidence: 0.92,
+          ruleSource: 'hygiene-v7111',
+        };
+        let dirty = false;
+
+        // 1. 纠偏误填艺人（公演音源 / Track N / 古典），仅针对原始扫描原本缺艺人的记录
+        const ovArtistCandidate = (ov.canonicalArtist ?? ov.artist ?? '').trim();
+        if (!t.rawArtist && ovArtistCandidate && BAD_ARTIST_RE.test(ovArtistCandidate)) {
+          const reinferred = inferMissingTrackMetadata({
+            rootLabel,
+            rootPath: t.rootPath,
+            relativePath: t.relative,
+            currentTitle: effTitle || undefined,
+            currentArtist: undefined,
+            currentAlbum: effAlbum || undefined,
+            currentYear: ov.year ?? t.rawYear,
+          });
+          if (reinferred?.artist && !BAD_ARTIST_RE.test(reinferred.artist)) {
+            const canon = aliasByKey.get(normalizeArtistAliasKey(reinferred.artist))?.canonicalName ?? reinferred.artist;
+            patch.artist = reinferred.artist;
+            patch.canonicalArtist = canon;
+            effArtist = canon;
+          } else {
+            patch.artist = null;
+            patch.canonicalArtist = null;
+            effArtist = '';
+          }
+          dirty = true;
+        }
+
+        // 2. 纠偏标题明写「国语/普通话/Mandarin」却被标为粤语的记录
+        if (ov.language === 'zh-yue' && EXPLICIT_MANDO_TITLE_RE.test(effTitle) && !EXPLICIT_CANTO_TITLE_RE.test(effTitle)) {
+          patch.language = 'zh-cmn';
+          dirty = true;
+        }
+
+        // 3. 精准纠偏 live/ost 词边界误标（仅当新词边界先验不再判 soundtrack_stage 时）或 华语/日韩库 V1 声学误归古典（legacy_remap -> classical）
+        let needLiveOstRecheck = false;
+        if (ov.primaryGenre === 'soundtrack_stage' && ov.genreSource === 'dir_prior') {
+          const recheckedPrior = inferDualAxisPriorFromPath({
+            rootLabel,
+            relativePath: t.relative,
+            title: effTitle,
+            artist: effArtist,
+            album: effAlbum,
+          });
+          needLiveOstRecheck = recheckedPrior?.primaryGenre !== 'soundtrack_stage';
+        }
+        const needLegacyClassicalRecheck =
+          ov.primaryGenre === 'classical'
+          && ov.genreSource === 'legacy_remap'
+          && VOCAL_POP_ROOT_RE.test(`${rootLabel}/${t.relative}`)
+          && !CLASSICAL_CUE_RE.test(`${rootLabel} ${t.relative} ${effAlbum} ${effArtist}`);
+
+        if (needLiveOstRecheck || needLegacyClassicalRecheck) {
+          const acousticHit = needLegacyClassicalRecheck ? null : this.lookupAcousticGenreHint(t.trackId, t.relative);
+          const next = classifyTrackDualAxis({
+            trackId: t.trackId,
+            rootLabel,
+            relativePath: t.relative,
+            title: effTitle,
+            artist: effArtist,
+            album: effAlbum,
+            ...(t.rawGenres?.length ? { embeddedGenres: t.rawGenres } : {}),
+            ...(acousticHit ? {
+              acousticPrimaryGenre: acousticHit.primaryGenre,
+              acousticSubGenres: acousticHit.subGenres,
+              acousticConfidence: acousticHit.confidence,
+            } : {}),
+          });
+          if (next?.primaryGenre && next.primaryGenre !== ov.primaryGenre) {
+            patch.primaryGenre = next.primaryGenre;
+            patch.subGenres = next.subGenres;
+            patch.genreConfidence = next.confidence;
+            patch.genreSource = next.source;
+            if (next.language && !patch.language && next.language !== 'instrumental') {
+              patch.language = next.language;
+            }
+            dirty = true;
+          } else if (!next?.primaryGenre) {
+            patch.primaryGenre = null;
+            patch.subGenres = null;
+            patch.genreConfidence = null;
+            patch.genreSource = null;
+            dirty = true;
+          }
+        }
+
+        // 4. 纠偏主/子流派跨大类错配与非规范子流派编码
+        const LEGACY_SUB_REMAP: Record<string, string> = {
+          smooth_contemporary_jazz: 'smooth_jazz',
+          lofi_chillhop: 'downtempo_triphop',
+          indie_alternative: 'alt_indie_rock',
+          world_ethnic: 'latin_world',
+          singer_songwriter: 'contemporary_folk',
+        };
+        const finalPrimary = patch.primaryGenre === null ? undefined : (patch.primaryGenre ?? ov.primaryGenre);
+        const currentSubs = patch.subGenres === null ? undefined : (patch.subGenres ?? ov.subGenres);
+        if (finalPrimary && currentSubs && currentSubs.length > 0) {
+          const allowed = allowedSubsByPrimary.get(finalPrimary);
+          if (allowed) {
+            const remapped: string[] = [];
+            for (const sg of currentSubs) {
+              const canon = LEGACY_SUB_REMAP[sg] ?? sg;
+              if (allowed.has(canon) && !remapped.includes(canon)) {
+                remapped.push(canon);
+              }
+            }
+            const changed = remapped.length !== currentSubs.length || remapped.some((v, idx) => v !== currentSubs[idx]);
+            if (changed) {
+              patch.subGenres = remapped;
+              dirty = true;
+            }
+          }
+        }
+
+        if (dirty) {
+          patches.push(patch);
+        }
+      }
+
+      if (patches.length > 0) {
+        this.store.applyOverlayBatch({
+          action: 'hygiene-v7111',
+          title: `Mousa 7.1.11 精准数据纠偏（误填艺人 / 词边界 / 语种 / 华语误入古典 · ${patches.length} 条）`,
+          patches,
+        });
+        this.onGovernanceMutated?.();
+      }
+      this.store.setSetting('metadata_hygiene_v7111_done', '1');
+      return patches.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Audit #06: Read controlled source-write policy from `collection.v1.sqlite` (`SOURCE_WRITES_V1`).
    * Strictly fail-closed (`false`) when unconfigured, missing, or disabled.
    */
@@ -1123,7 +1347,7 @@ export class LibraryGovernanceService {
     // 重要：绝不在 forceRefresh 时清空已持久化的 NAS .lrc 目录索引（用户 NAS 可能有 6 万+ 真实 .lrc）；
     // 小曲库（<= 64 目录）下方会自动同步刷新，大 NAS 曲库只增量补扫未缓存目录！
 
-    const overlays = this.store.getAllOverlays();
+    let overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
     const artworkOverrides = this.store.getAllArtworkOverrides();
     const primaryEditions = this.store.getAllPrimaryEditions();
@@ -1361,6 +1585,12 @@ export class LibraryGovernanceService {
     this.lastKnownRootsById = new Map(rootsById);
     const overlappedRootIds = new Set(rawRoots.filter(r => Boolean(r.overlappedByRootId)).map(r => r.rootId));
 
+    // Mousa 7.1.11 一次性可撤回精准纠偏：修复历史规则遗留的 614 误填艺人、28 国/粤冲突、
+    // 309 live/ost 词边界误标、15 主/子流派错配与华语库 V1 声学误归古典（全量写入独立治理批次，支持一键撤回）
+    if (this.runMetadataHygienePassV7111IfNeeded(rawTracks, overlays, rootsById, overlappedRootIds, aliasByKey)) {
+      overlays = this.store.getAllOverlays();
+    }
+
     // 统计各根目录曲目数、格式分布、目录内音频数与同目录兄弟共识
     const rootTrackCounts = new Map<string, number>();
     const formats: Record<string, number> = {};
@@ -1546,12 +1776,20 @@ export class LibraryGovernanceService {
           rescuedCueCount += 1;
           rescuedCuePathByTrackId.set(t.trackId, failedCue.relative);
         }
-        const effectiveSplits = isRescuedFailedCueWholeDisc ? Math.max(0, totalInDir - 1) : splitSiblings;
-        // 若扫描库尚未重扫，但磁盘目录上实际已有 >=2 个音频文件（刚分完轨）或已被标记为录音母带，归入「已有分轨整轨母带」而非滞留「纯整轨」
+        const effectiveSplits = isRescuedFailedCueWholeDisc
+          ? Math.max(0, totalInDir - Math.max(1, wholeCountInDir))
+          : splitSiblings;
+        // 严格扣除同目录所有整轨母带文件数，避免「2 份整轨 WAV、0 分轨」（如杨曼莉）被误判为已有分轨；
+        // 且要求盘上分轨数达到 CUE 轨数下限（至少 2 首）才按刚分轨待重扫处理
         const diskAudioCount = effectiveSplits < 2 && t.rootPath
           ? countDiskAudioFilesInDir(path.dirname(path.join(t.rootPath, t.relative)), diskAudioCountCache)
           : 0;
-        const alreadySplitOrMastered = effectiveSplits >= 2 || diskAudioCount >= 2 || role === 'whole_disc_master';
+        const diskNonWholeCount = Math.max(0, diskAudioCount - Math.max(1, wholeCountInDir));
+        const expectedMinSplits = cueTrackCount >= 2 ? cueTrackCount : 2;
+        const alreadySplitOrMastered =
+          effectiveSplits >= 2
+          || diskNonWholeCount >= expectedMinSplits
+          || role === 'whole_disc_master';
         if (alreadySplitOrMastered) {
           wholeDiscWithSplitsTotal += 1;
           const isMarked = role === 'whole_disc_master';
@@ -1566,7 +1804,9 @@ export class LibraryGovernanceService {
           }
           const effArtist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
           const effAlbum = ov?.album ?? t.rawAlbum;
-          const shownSplits = Math.max(effectiveSplits, Math.max(0, diskAudioCount - 1));
+          const splitStatusDetail = cueTrackCount >= 2 && effectiveSplits < cueTrackCount
+            ? `已保留母带 · 已入库分轨 ${effectiveSplits}/${cueTrackCount} 首${diskNonWholeCount > effectiveSplits ? `（盘上共 ${diskNonWholeCount} 个分轨文件，部分待重扫或被拒收）` : '（建议核查分轨是否齐全）'}`
+            : `已保留母带 · 已入库分轨 ${effectiveSplits} 首${diskNonWholeCount > effectiveSplits ? `（盘上 ${diskNonWholeCount} 个）` : ''}`;
           buckets['whole-disc-with-splits'].push({
             id: `wd:${t.trackId}`,
             bucket: 'whole-disc-with-splits',
@@ -1581,10 +1821,11 @@ export class LibraryGovernanceService {
             applied: isMarked,
             confidence: 0.99,
             reason: ov?.ruleSource === 'cue-split-mark-master' || ov?.ruleSource === 'virtual-cue-split-master'
-              ? `已完成无损分轨（目录共 ${Math.max(2, shownSplits)} 首分轨），原整轨已保护为录音母带`
+              ? `已完成无损分轨，原整轨已保护为录音母带`
               : isRescuedFailedCueWholeDisc
-                ? `已宽容救活失败 CUE（${failedCue?.failureCode}），同目录已有 ${shownSplits} 首分轨；保留原整轨供录音模块`
-                : `CUE 指向 ${cueTrackCount} 首且同目录已有 ${shownSplits} 首分轨；保留原文件供录音模块使用`,
+                ? `已宽容救活失败 CUE（${failedCue?.failureCode}），保留原整轨供录音模块`
+                : `CUE 指向 ${cueTrackCount} 首，保留原整轨供录音模块使用`,
+            detail: splitStatusDetail,
           });
         } else {
           standaloneWholeDiscCount += 1;
@@ -2278,8 +2519,8 @@ export class LibraryGovernanceService {
         const artistName = repOverlay?.canonicalArtist ?? repOverlay?.artist ?? repTrack?.rawArtist;
 
         if (!b.content_hash) {
-          if (override) {
-            // 已经通过治理写入 cover.jpg，不计入缺图待办
+          if (override || !relativeDir) {
+            // 已经通过治理写入封面，或为已失效的无路径孤立 binding（如 directory-... 哈希键），不计入缺图待办
             continue;
           }
           rawArtworkIssues.push({
@@ -2289,7 +2530,7 @@ export class LibraryGovernanceService {
             albumName,
             ...(artistName ? { artistName } : {}),
             kind: 'missing-artwork',
-            reason: '缺少专辑封面（将写入标准 cover.jpg，不覆盖已有文件）',
+            reason: '缺少专辑封面（默认写入 Mousa 私有封面库，绝不覆盖源文件）',
           });
         } else {
           const dims = override
@@ -3432,6 +3673,25 @@ export class LibraryGovernanceService {
 
     const actualFormat = await detectActualAudioFormat(sourcePath, track.audioFormat);
     const spec = resolveCueSplitOutputSpec(actualFormat);
+    // 多碟同目录防撞名保护（如王菲 2CD 两碟首轨同名）：同目录存在多份 .cue 时自动提取 CD1/CD2 碟号前缀
+    let discPrefix: string | undefined;
+    try {
+      const cueFiles = fs.readdirSync(targetDir).filter(f => /\.cue$/iu.test(f));
+      if (cueFiles.length > 1) {
+        const nameHint = `${path.basename(sourcePath)} ${cueData.cueRelativePath}`;
+        const mDisc = /(?:cd|disc|disk)\s*0*(\d{1,2})/iu.exec(nameHint);
+        if (mDisc) {
+          discPrefix = `CD${mDisc[1]}`;
+        } else {
+          const sortedCues = [...cueFiles].sort((a, b) => a.localeCompare(b));
+          const cueBase = path.basename(cueData.cueRelativePath);
+          const idx = sortedCues.indexOf(cueBase);
+          discPrefix = `CD${idx >= 0 ? idx + 1 : 1}`;
+        }
+      }
+    } catch {
+      // ignore readdir failure
+    }
     const usedNames = new Set<string>();
     const plannedTracks: LibraryGovernanceCueSplitTrackPlan[] = [];
 
@@ -3441,7 +3701,7 @@ export class LibraryGovernanceService {
       const title = cleanText(ct.title) || `Track ${String(ct.trackNumber).padStart(2, '0')}`;
       const artist = canonicalizeArtist(ct.performer || '') || discArtist;
 
-      let fileName = sanitizeTrackFileName(ct.trackNumber, title, spec.outputExtension);
+      let fileName = sanitizeTrackFileName(ct.trackNumber, title, spec.outputExtension, discPrefix);
       let suffix = 2;
       while (usedNames.has(fileName.toLowerCase())) {
         const ext = spec.outputExtension;
@@ -4061,7 +4321,7 @@ export class LibraryGovernanceService {
     album: LibraryGovernanceOnlineAlbumCandidate;
   }): Promise<LibraryGovernanceFolderAlignPreview> {
     const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    let overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
     const cleanDir = input.relativeDir.replace(/^\/+|\/+$/gu, '');
     const targetDirKey = `${input.rootId}\0${cleanDir}`;
@@ -5371,7 +5631,7 @@ export class LibraryGovernanceService {
   async exportSnapshot(input: { rootId?: string | undefined }): Promise<LibraryGovernanceSnapshotSyncResult> {
     const root = this.resolveSnapshotRoot(input.rootId);
     const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    let overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
     const aliases = this.store.listArtistAliases();
     const primaryEditions = this.store.getAllPrimaryEditions();
@@ -5956,7 +6216,7 @@ export class LibraryGovernanceService {
     limit?: number | undefined;
   }): LibraryGovernanceFacetTrackPage {
     const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    let overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
     const sacdDirs = new Set(
       this.store.getAllSacdMasters().map(m => `${m.rootId}\0${m.albumDir.normalize('NFC')}`),
@@ -6445,7 +6705,7 @@ export class LibraryGovernanceService {
     knownArtists: Map<string, string>;
   } {
     const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    let overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
     const aliases = this.store.listArtistAliases();
     const knownArtists = new Map<string, string>();

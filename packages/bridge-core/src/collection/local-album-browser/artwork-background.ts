@@ -99,7 +99,13 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         if (descriptor && 'value' in descriptor) code = descriptor.value
       } catch { /* 错误诊断不改变原领取的重试与落盘资格。 */ }
       if (!aborted && code === 'SNAPSHOT_CHANGED') queue.dirtyDiscovery(datasetId, claim.request.rootId, options.readRevision())
-      queue.retry(claim, Date.now() + (aborted ? 0 : Math.min(60_000, 5000 * claim.attempts)))
+      // 超过 5 次连续失败后指数退避（最长 6 小时），防止失效/损坏的旧专辑任务 100% CPU 死循环并饿死新曲库
+      const retryDelayMs = aborted
+        ? 0
+        : claim.attempts <= 5
+          ? Math.min(60_000, 5000 * claim.attempts)
+          : Math.min(6 * 3600_000, 60_000 * Math.pow(2, Math.min(claim.attempts - 5, 9)))
+      queue.retry(claim, Date.now() + retryDelayMs)
       logLibraryOperation('artwork', 'artwork.background.item', aborted ? 'cancelled' : 'error', { id: claim.id, code: code === 'SNAPSHOT_CHANGED' ? 'SNAPSHOT_CHANGED' : 'BACKGROUND_READ_FAILED', elapsedMs: performance.now() - began })
     }
   }

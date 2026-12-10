@@ -174,7 +174,7 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
       if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new LocalAlbumArtworkQueueError()
       return transaction(current => {
         if (mode(datasetId) !== 'running') return null
-        const row = current.prepare("SELECT id,request,attempts FROM artwork_queue_jobs q WHERE dataset_id=? AND state='pending' AND not_before<=? AND (? IS NULL OR root_id IN(SELECT value FROM json_each(?))) AND NOT EXISTS(SELECT 1 FROM artwork_queue_retired r WHERE r.dataset_id=q.dataset_id AND r.root_id=q.root_id) ORDER BY priority DESC,rowid LIMIT 1").get(datasetId, nowMs, rootIds ? JSON.stringify(rootIds) : null, rootIds ? JSON.stringify(rootIds) : null)
+        const row = current.prepare("SELECT id,request,attempts FROM artwork_queue_jobs q WHERE dataset_id=? AND state='pending' AND not_before<=? AND (? IS NULL OR root_id IN(SELECT value FROM json_each(?))) AND NOT EXISTS(SELECT 1 FROM artwork_queue_retired r WHERE r.dataset_id=q.dataset_id AND r.root_id=q.root_id) ORDER BY priority DESC,attempts ASC,rowid LIMIT 1").get(datasetId, nowMs, rootIds ? JSON.stringify(rootIds) : null, rootIds ? JSON.stringify(rootIds) : null)
         if (!row) return null
         const request: unknown = JSON.parse(String(row.request))
         if (!isCollectionId(row.id) || !isLocalAlbumArtworkRequest(request) || !Number.isSafeInteger(row.attempts) || Number(row.attempts) < 0) throw new LocalAlbumArtworkQueueError()

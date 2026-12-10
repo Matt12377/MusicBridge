@@ -465,10 +465,10 @@ export class LibraryGovernanceStore {
     patches: readonly {
       trackId: string;
       role?: LibraryGovernanceTrackRole;
-      title?: string;
-      artist?: string;
-      canonicalArtist?: string;
-      album?: string;
+      title?: string | null;
+      artist?: string | null;
+      canonicalArtist?: string | null;
+      album?: string | null;
       year?: number | null;
       language?: string | null;
       region?: string | null;
@@ -477,7 +477,7 @@ export class LibraryGovernanceStore {
       genreConfidence?: number | null;
       genreSource?: string | null;
       linkedMasterAssetId?: string | null;
-      editionKind?: string;
+      editionKind?: string | null;
       editionLabel?: string | null;
       confidence: number;
       ruleSource: string;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';
@@ -32,9 +32,12 @@ import {
   DATASET_WORKBENCH_BOUNDS,
   datasetWorkbenchRequestMs,
 } from '../src/collection/dataset-owner-protocol.js';
-import { buildHostWorkerPresets } from '@music-bridge/contracts';
+import { buildHostWorkerPresets, GENRE_TAXONOMY, isLocalCatalogText } from '@music-bridge/contracts';
 import { AudioLoudnessStore, LoudnessBackgroundScanner } from '../src/audio-engine/loudness-store.js';
 import type { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
+import { inferMissingTrackMetadata } from '../src/governance/path-metadata-parser.js';
+import { sanitizeCatalogTagText, sanitizeTrackFileName } from '../src/governance/cue-splitter.js';
+import { createLocalAlbumArtworkQueue } from '../src/collection/local-album-browser/artwork-background-queue.js';
 
 function float32ToFloat16Bits(val: number): number {
   const f32 = new Float32Array([val]);
@@ -670,13 +673,14 @@ test('Mousa 7.1.6: buildHostWorkerPresets adapts per-Mac CPU core tiers and Back
       },
     });
     const snap = mgr.getSnapshot();
-    assert.ok(snap.hostCpuCores >= 1);
-    assert.ok(snap.hostMemoryGb >= 1);
-    assert.ok(snap.availableWorkerPresets.length >= 2);
+    assert.ok((snap.hostCpuCores ?? 0) >= 1);
+    assert.ok((snap.hostMemoryGb ?? 0) >= 1);
+    const presets = snap.availableWorkerPresets ?? [];
+    assert.ok(presets.length >= 2);
     assert.equal(snap.effectiveWorkers, mgr.getEffectiveWorkerCount());
 
     // Switching to turbo without explicit maxWorkers boosts to top preset
-    const topPreset = snap.availableWorkerPresets[snap.availableWorkerPresets.length - 1]!;
+    const topPreset = presets[presets.length - 1]!;
     const turbo = mgr.updatePolicy({ mode: 'turbo' });
     assert.equal(turbo.maxWorkers, topPreset);
     assert.equal(mgr.getEffectiveWorkerCount(), topPreset);
@@ -1338,6 +1342,241 @@ test('Mousa 7.1.10: SQLite-persisted dir_lrc_index survives restart/refresh, exc
       assert.equal(h2.missingLyricsCount, 0);
     } finally {
       store1.close();
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Mousa 7.1.11: Artwork queue anti-starvation, parser/taxonomy/splitter hardening, and reversible hygiene-v7111 pass', async () => {
+  // 1. Artwork queue claims fresh (attempts=0) job BEFORE repeatedly failing (attempts>0) job
+  const q = createLocalAlbumArtworkQueue({ filePath: ':memory:' });
+  try {
+    const dsId = randomUUID();
+    const rZh = randomUUID();
+    const rJp = randomUUID();
+    const rev1 = createHash('sha256').update('rev-1').digest('hex');
+    const keyFail = `directory-${createHash('sha256').update('failing').digest('hex')}`;
+    const keyFresh = `directory-${createHash('sha256').update('fresh').digest('hex')}`;
+    q.setMode(dsId, 'running');
+    q.enqueue(dsId, [
+      {
+        rootId: rZh,
+        albumKey: keyFail,
+        editionId: null,
+        representativeTrackId: randomUUID(),
+        revision: rev1,
+      },
+      {
+        rootId: rJp,
+        albumKey: keyFresh,
+        editionId: null,
+        representativeTrackId: randomUUID(),
+        revision: rev1,
+      },
+    ], 10);
+    const first = q.claim(dsId, 1000);
+    assert.equal(first?.request.albumKey, keyFail);
+    assert.equal(first?.attempts, 1);
+    // Re-queue failing job with not_before in the past (would previously starve album:fresh forever!)
+    q.retry(first!, 1000);
+    const second = q.claim(dsId, 1000);
+    assert.equal(second?.request.albumKey, keyFresh, 'Fresh attempts=0 job MUST preempt retrying failing job');
+    assert.equal(second?.attempts, 1);
+  } finally {
+    q.close();
+  }
+
+  // 2. Path metadata parser blocks 公演音源 / Track N / 古典 as artists while rescuing real parent artist
+  const akb = inferMissingTrackMetadata({
+    rootLabel: '日韩',
+    rootPath: '/music/日韩',
+    relativePath: 'AKB48/公演音源/01 Overture.flac',
+    currentTitle: 'Overture',
+  });
+  assert.equal(akb?.artist, 'AKB48', 'Must skip 公演音源 folder and extract AKB48 as artist');
+
+  const trackPrefix = inferMissingTrackMetadata({
+    rootLabel: '华语',
+    rootPath: '/music/华语',
+    relativePath: 'Track 1 - 未命名歌曲.wav',
+  });
+  assert.notEqual(trackPrefix?.artist, 'Track 1', 'Must never fill Track N as artist');
+
+  const classicalLeaf = inferMissingTrackMetadata({
+    rootLabel: '古典',
+    rootPath: '/music/古典',
+    relativePath: 'DG111/CD24/01 Prelude.flac',
+    currentTitle: 'Prelude',
+  });
+  assert.notEqual(classicalLeaf?.artist, '古典', 'Must never fill 古典 root label as artist');
+
+  // 3. Word-boundary taxonomy & sub-genre consistency & V1 legacy_remap classical guard
+  const posture = classifyTrackDualAxis({
+    trackId: 't-posture',
+    rootLabel: '古典',
+    relativePath: 'Posture Of Light/01 Track.flac',
+    title: 'Posture Of Light',
+    artist: 'Some Artist',
+    album: 'Posture Of Light',
+  });
+  assert.notEqual(posture?.primaryGenre, 'soundtrack_stage', 'Posture must NOT match ost');
+
+  const alive = classifyTrackDualAxis({
+    trackId: 't-alive',
+    rootLabel: '欧美',
+    relativePath: 'Eagles/Love Will Keep Us Alive/01 Love Will Keep Us Alive.flac',
+    title: 'Love Will Keep Us Alive',
+    artist: 'Eagles',
+    album: 'Love Will Keep Us Alive',
+  });
+  assert.notEqual(alive?.primaryGenre, 'soundtrack_stage', 'Alive must NOT match live');
+
+  const fayeVocal = classifyTrackDualAxis({
+    trackId: 't-faye',
+    rootLabel: '华语',
+    relativePath: '王菲/1996-浮躁/01 暗涌.flac',
+    title: '暗涌',
+    artist: '王菲',
+    album: '浮躁',
+    acousticPrimaryGenre: '古典交响',
+    acousticConfidence: 0.80,
+  });
+  assert.notEqual(fayeVocal?.primaryGenre, 'classical', '华语 vocal track with V1 legacy_remap classical must NOT become classical');
+
+  // Verify every subgenre emitted by classifyTrackDualAxis belongs to GENRE_TAXONOMY for its primaryGenre
+  const allowedByPrimary = new Map<string, Set<string>>(
+    GENRE_TAXONOMY.map(g => [g.code, new Set(g.subGenres.map(s => s.code))]),
+  );
+  for (const sample of [
+    { rootLabel: '日韩', relativePath: '椎名林檎/加爾基/01.flac', artist: '椎名林檎', album: '加爾基' },
+    { rootLabel: '日韩', relativePath: 'DJ OKAWARI/Mirror/01.flac', artist: 'DJ OKAWARI', album: 'Mirror' },
+    { rootLabel: '日韩', relativePath: '上原广美/Spark/01.flac', artist: '上原广美', album: 'Spark' },
+    { rootLabel: '华语', relativePath: '赵雷/成都/01.flac', artist: '赵雷', album: '成都' },
+  ]) {
+    const res = classifyTrackDualAxis({ trackId: sample.relativePath, ...sample });
+    assert.ok(res?.primaryGenre);
+    const allowed = allowedByPrimary.get(res!.primaryGenre!);
+    assert.ok(allowed);
+    for (const sg of res!.subGenres) {
+      assert.ok(allowed!.has(sg), `Sub-genre ${sg} must belong to primary ${res!.primaryGenre}`);
+    }
+  }
+
+  // 4. CUE splitter tag sanitization & multi-disc filename collision guard
+  const dirtyTag = `错爱情歌\r\n\t\x00\x1f\x7f${'A'.repeat(600)}`;
+  const cleanTag = sanitizeCatalogTagText(dirtyTag);
+  assert.equal(isLocalCatalogText(cleanTag), true, 'Sanitized tag MUST pass scanner isLocalCatalogText gate');
+  assert.ok(cleanTag.length <= 480);
+
+  const cd1Name = sanitizeTrackFileName(1, '皈依及发菩提心愿文', '.wav', 'CD1');
+  const cd2Name = sanitizeTrackFileName(1, '皈依及发菩提心愿文', '.wav', 'CD2');
+  assert.notEqual(cd1Name, cd2Name, 'Multi-disc tracks with identical track 01 title must not collide');
+  assert.equal(cd1Name, 'CD1-01 皈依及发菩提心愿文.wav');
+  assert.equal(cd2Name, 'CD2-01 皈依及发菩提心愿文.wav');
+
+  // 5. End-to-end reversible hygiene-v7111 pass
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa7111-hygiene-'));
+  try {
+    const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+    const colDb = new DatabaseSync(colDbPath);
+    colDb.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
+
+    const zhRoot = path.join(tmp, '华语');
+    const jpRoot = path.join(tmp, '日韩');
+    const euRoot = path.join(tmp, '欧美');
+    await mkdir(path.join(jpRoot, 'AKB48/公演音源'), { recursive: true });
+    await mkdir(path.join(zhRoot, 'Beyond/精选'), { recursive: true });
+    await mkdir(path.join(zhRoot, '王菲/浮躁'), { recursive: true });
+    await mkdir(path.join(euRoot, 'Eagles/Love Will Keep Us Alive'), { recursive: true });
+    await mkdir(path.join(zhRoot, '周杰伦/范特西'), { recursive: true });
+
+    await writeFile(path.join(jpRoot, 'AKB48/公演音源/01 Overture.flac'), Buffer.alloc(64));
+    await writeFile(path.join(zhRoot, 'Beyond/精选/01 光辉岁月(国语版).flac'), Buffer.alloc(64));
+    await writeFile(path.join(zhRoot, '王菲/浮躁/01 暗涌.flac'), Buffer.alloc(64));
+    await writeFile(path.join(euRoot, 'Eagles/Love Will Keep Us Alive/01 Love Will Keep Us Alive.flac'), Buffer.alloc(64));
+    await writeFile(path.join(zhRoot, '周杰伦/范特西/01 爱在西元前.flac'), Buffer.alloc(64));
+
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-zh', JSON.stringify({ path: zhRoot, label: '华语' }));
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-jp', JSON.stringify({ path: jpRoot, label: '日韩' }));
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-eu', JSON.stringify({ path: euRoot, label: '欧美' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-zh', 'sr-zh', JSON.stringify({ label: '华语' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-jp', 'sr-jp', JSON.stringify({ label: '日韩' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-eu', 'sr-eu', JSON.stringify({ label: '欧美' }));
+
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a1', 'r-jp', 'AKB48/公演音源/01 Overture.flac', JSON.stringify({ size: 64 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a2', 'r-zh', 'Beyond/精选/01 光辉岁月(国语版).flac', JSON.stringify({ size: 64 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a3', 'r-zh', '王菲/浮躁/01 暗涌.flac', JSON.stringify({ size: 64 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a4', 'r-eu', 'Eagles/Love Will Keep Us Alive/01 Love Will Keep Us Alive.flac', JSON.stringify({ size: 64 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a5', 'r-zh', '周杰伦/范特西/01 爱在西元前.flac', JSON.stringify({ size: 64 }));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t1', 'a1', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t2', 'a2', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t3', 'a3', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t4', 'a4', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t5', 'a5', JSON.stringify({}));
+
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t1', JSON.stringify({ fields: { title: 'Overture', album: '公演音源' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t2', JSON.stringify({ fields: { title: '光辉岁月(国语版)', artist: 'Beyond', album: '精选' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t3', JSON.stringify({ fields: { title: '暗涌', artist: '王菲', album: '浮躁' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t4', JSON.stringify({ fields: { title: 'Love Will Keep Us Alive', artist: 'Eagles', album: 'Love Will Keep Us Alive' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t5', JSON.stringify({ fields: { title: '爱在西元前', artist: '周杰伦', album: '范特西' } }));
+    colDb.close();
+
+    const store = new LibraryGovernanceStore(path.join(tmp, 'gov.sqlite'));
+    try {
+      // Seed historical polluted overlays + 1 manual override that must remain untouched
+      store.applyOverlayBatch({
+        action: 'seed-legacy',
+        title: 'Seed Legacy',
+        patches: [
+          { trackId: 't1', artist: '公演音源', canonicalArtist: '公演音源', primaryGenre: 'rock', subGenres: ['indie_alternative', 'vocal_jazz'], genreSource: 'dir_prior', confidence: 0.8, ruleSource: 'missing-metadata' },
+          { trackId: 't2', language: 'zh-yue', primaryGenre: 'rock', subGenres: ['classic_rock'], genreSource: 'dir_prior', confidence: 0.8, ruleSource: 'genre-dual-axis' },
+          { trackId: 't3', language: 'zh-cmn', primaryGenre: 'classical', subGenres: ['symphony_orchestral'], genreSource: 'legacy_remap', confidence: 0.8, ruleSource: 'genre-dual-axis' },
+          { trackId: 't4', language: 'en', primaryGenre: 'soundtrack_stage', subGenres: ['live_concert'], genreSource: 'dir_prior', confidence: 0.8, ruleSource: 'genre-dual-axis' },
+          { trackId: 't5', language: 'zh-cmn', primaryGenre: 'classical', subGenres: ['solo_piano'], genreSource: 'manual', confidence: 1.0, ruleSource: 'manual' },
+        ],
+      });
+
+      const svc = new LibraryGovernanceService({
+        collectionDbPath: colDbPath,
+        store,
+        isSourceWriteEnabled: () => false,
+      });
+
+      // Trigger snapshot -> automatically runs reversible hygiene-v7111 pass once
+      svc.getHealthReport(true);
+      assert.equal(store.getSetting('metadata_hygiene_v7111_done'), '1');
+
+      const ovs = store.getAllOverlays();
+      assert.equal(ovs.get('t1')?.canonicalArtist, 'AKB48', 'Bad artist 公演音源 must heal to AKB48');
+      assert.deepEqual(ovs.get('t1')?.subGenres, ['alt_indie_rock'], 'Non-canonical & cross-primary subGenres must be remapped/cleaned');
+      assert.equal(ovs.get('t2')?.language, 'zh-cmn', 'Mandarin title in zh-yue must heal to zh-cmn');
+      assert.notEqual(ovs.get('t3')?.primaryGenre, 'classical', '华语 vocal track legacy_remap -> classical must heal');
+      assert.notEqual(ovs.get('t4')?.primaryGenre, 'soundtrack_stage', 'Alive dir_prior -> soundtrack_stage must heal');
+      assert.equal(ovs.get('t5')?.primaryGenre, 'classical', 'Manual override must NEVER be modified');
+
+      // Find the recorded hygiene-v7111 batch and verify one-click undo restores exact prior state!
+      const batches = store.listBatches(10);
+      const hygieneBatch = batches.find(b => b.action === 'hygiene-v7111');
+      assert.ok(hygieneBatch, 'hygiene-v7111 must be recorded as a reversible batch');
+      assert.equal(hygieneBatch!.affectedCount, 4);
+
+      const undoRes = store.undoBatch(hygieneBatch!.batchId);
+      assert.equal(undoRes.revertedCount, 4);
+      const reverted = store.getAllOverlays();
+      assert.equal(reverted.get('t1')?.canonicalArtist, '公演音源');
+      assert.equal(reverted.get('t2')?.language, 'zh-yue');
+      assert.equal(reverted.get('t3')?.primaryGenre, 'classical');
+      assert.equal(reverted.get('t4')?.primaryGenre, 'soundtrack_stage');
+    } finally {
+      store.close();
     }
   } finally {
     await rm(tmp, { recursive: true, force: true });

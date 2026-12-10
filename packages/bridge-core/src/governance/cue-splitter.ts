@@ -100,7 +100,25 @@ export function resolveCueSplitOutputSpec(sourceFormat: string): CueSplitAudioOu
   };
 }
 
-export function sanitizeTrackFileName(trackNumber: number, title: string, ext: '.wav' | '.flac'): string {
+/**
+ * 清洗将写入音频标签（ID3v2 / RIFF INFO / Vorbis）的文本字段，确保 100% 通过扫描器 `isLocalCatalogText` 校验：
+ * 去除 ASCII 控制字符（0x00–0x1F, 0x7F），折叠空白，并限制最大 480 字符（严守 512 字符硬门槛）。
+ */
+export function sanitizeCatalogTagText(raw: string): string {
+  const cleaned = raw
+    .normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return cleaned.length > 480 ? cleaned.slice(0, 480).trim() : cleaned;
+}
+
+export function sanitizeTrackFileName(
+  trackNumber: number,
+  title: string,
+  ext: '.wav' | '.flac',
+  discPrefix?: string,
+): string {
   const num = String(Math.max(1, trackNumber)).padStart(2, '0');
   const cleaned = title
     .normalize('NFC')
@@ -108,7 +126,11 @@ export function sanitizeTrackFileName(trackNumber: number, title: string, ext: '
     .replace(/\s+/gu, ' ')
     .replace(/[. ]+$/u, '')
     .trim();
-  const base = `${num} ${cleaned || `Track ${num}`}`;
+  const cleanDisc = discPrefix
+    ? discPrefix.normalize('NFC').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/gu, '').replace(/\s+/gu, '').trim()
+    : '';
+  const prefix = cleanDisc ? `${cleanDisc}-${num}` : num;
+  const base = `${prefix} ${cleaned || `Track ${num}`}`;
   let bounded = '';
   let bytes = 0;
   for (const ch of base) {
@@ -117,7 +139,7 @@ export function sanitizeTrackFileName(trackNumber: number, title: string, ext: '
     bounded += ch;
     bytes += sz;
   }
-  const safeStem = bounded.replace(/[. ]+$/u, '') || `${num} Track`;
+  const safeStem = bounded.replace(/[. ]+$/u, '') || `${prefix} Track`;
   return `${safeStem}${ext}`;
 }
 
@@ -204,9 +226,9 @@ function buildRiffListInfoChunk(meta: {
   year?: number | undefined;
 }): Buffer {
   const entries: Array<[string, string]> = [
-    ['INAM', meta.title],
-    ['IART', meta.artist],
-    ['IPRD', meta.album],
+    ['INAM', sanitizeCatalogTagText(meta.title)],
+    ['IART', sanitizeCatalogTagText(meta.artist)],
+    ['IPRD', sanitizeCatalogTagText(meta.album)],
     ['ITRK', String(meta.trackNumber)],
   ];
   if (meta.year !== undefined) {
@@ -260,9 +282,12 @@ function buildRiffId3Chunk(meta: {
   year?: number | undefined;
 }): Buffer {
   const frames: Buffer[] = [];
-  if (meta.title) frames.push(buildId3v23TextFrame('TIT2', meta.title));
-  if (meta.artist) frames.push(buildId3v23TextFrame('TPE1', meta.artist));
-  if (meta.album) frames.push(buildId3v23TextFrame('TALB', meta.album));
+  const safeTitle = sanitizeCatalogTagText(meta.title);
+  const safeArtist = sanitizeCatalogTagText(meta.artist);
+  const safeAlbum = sanitizeCatalogTagText(meta.album);
+  if (safeTitle) frames.push(buildId3v23TextFrame('TIT2', safeTitle));
+  if (safeArtist) frames.push(buildId3v23TextFrame('TPE1', safeArtist));
+  if (safeAlbum) frames.push(buildId3v23TextFrame('TALB', safeAlbum));
   frames.push(buildId3v23TextFrame('TRCK', `${meta.trackNumber}/${meta.totalTracks}`));
   if (meta.year !== undefined) frames.push(buildId3v23TextFrame('TYER', String(meta.year)));
 
@@ -552,9 +577,9 @@ async function splitWithBundledCueFfmpeg(
         '-ar', String(sampleRate),
         '-ac', String(channels),
         '-c:a', codec,
-        '-metadata', `title=${track.title}`,
-        '-metadata', `artist=${track.artist}`,
-        '-metadata', `album=${track.album}`,
+        '-metadata', `title=${sanitizeCatalogTagText(track.title)}`,
+        '-metadata', `artist=${sanitizeCatalogTagText(track.artist)}`,
+        '-metadata', `album=${sanitizeCatalogTagText(track.album)}`,
         '-metadata', `track=${track.trackNumber}/${tracks.length}`,
         ...(track.year !== undefined ? ['-metadata', `date=${track.year}`] : []),
         ...(mux === 'wav' ? ['-write_id3v2', '1'] : []),
