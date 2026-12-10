@@ -33,9 +33,13 @@ const validSrcs = computed(() => {
   return out
 })
 
-const mode = computed<'quad' | 'single' | 'fallback'>(() => {
-  if (validSrcs.value.length >= 4) return 'quad'
-  if (validSrcs.value.length >= 1) return 'single'
+// 2–3 张封面时不再退化为单图，按对开 / 一大两小拼贴，封面墙更饱满
+const mode = computed<'quad' | 'trio' | 'duo' | 'single' | 'fallback'>(() => {
+  const n = validSrcs.value.length
+  if (n >= 4) return 'quad'
+  if (n === 3) return 'trio'
+  if (n === 2) return 'duo'
+  if (n === 1) return 'single'
   return 'fallback'
 })
 
@@ -47,10 +51,10 @@ function onImgError(url: string): void {
 </script>
 
 <template>
-  <span class="cover-mosaic" :class="`is-${mode}`" :style="mode === 'fallback' ? { background: props.fallbackGradient } : undefined">
-    <template v-if="mode === 'quad'">
+  <span class="cover-mosaic" :class="`is-${mode}`" :style="{ background: props.fallbackGradient }">
+    <template v-if="mode === 'quad' || mode === 'trio' || mode === 'duo'">
       <img
-        v-for="(src, idx) in validSrcs.slice(0, 4)"
+        v-for="(src, idx) in validSrcs"
         :key="`${idx}:${src.slice(0, 48)}`"
         :src="src"
         :alt="idx === 0 ? props.alt : ''"
@@ -82,11 +86,23 @@ function onImgError(url: string): void {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: rgba(128, 128, 128, 0.14);
 }
 .cover-mosaic.is-quad {
   grid-template-columns: repeat(2, 1fr);
   grid-template-rows: repeat(2, 1fr);
+  gap: 1px;
+}
+.cover-mosaic.is-trio {
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: repeat(2, 1fr);
+  gap: 1px;
+}
+.cover-mosaic.is-trio img:first-child {
+  grid-row: 1 / span 2;
+}
+.cover-mosaic.is-duo {
+  grid-template-columns: repeat(2, 1fr);
+  grid-template-rows: 1fr;
   gap: 1px;
 }
 .cover-mosaic.is-single {
@@ -98,6 +114,15 @@ function onImgError(url: string): void {
   height: 100%;
   object-fit: cover;
   display: block;
+  min-height: 0;
+  animation: cover-mosaic-fade 280ms ease both;
+}
+@keyframes cover-mosaic-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cover-mosaic img { animation: none; }
 }
 .cover-mosaic.is-fallback {
   place-items: center;

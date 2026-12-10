@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   LibraryGovernanceDualAxisFacets,
   LibraryGovernanceFacetTrackItem,
@@ -37,47 +37,132 @@ const selectedSubGenre = ref<string>('')
 const searchQuery = ref('')
 const showEmptyLanguages = ref(false)
 const showEmptySubGenres = ref(false)
+const showEmptyGenres = ref(false)
+
+// 首屏只保留最常用的语种与细分风格，其余收进「更多」，避免一排排筛选按钮挤满屏幕
+const PRIMARY_LANGUAGE_LIMIT = 6
+const PRIMARY_SUBGENRE_LIMIT = 10
+
+// 音乐服务启动期间的瞬时失败不弹红色原始报错，改为温和提示 + 自动重试
+const RETRY_DELAYS_MS = [1500, 3000, 6000, 12000] as const
+const retryAttempt = ref(0)
+const retryPending = ref(false)
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+let disposed = false
+
+function friendlyError(err: unknown, fallback: string): { message: string; transient: boolean } {
+  const raw = err instanceof Error ? err.message : String(err ?? '')
+  const transient = /INTERNAL_ERROR|NOT_READY|Core request failed|No handler registered|not ready|未就绪|ECONNRESET|timeout/iu.test(raw)
+  return {
+    message: transient ? '音乐服务正在准备流派统计，稍后会自动加载。' : fallback,
+    transient,
+  }
+}
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+  retryPending.value = false
+}
+
+function scheduleFacetRetry(): void {
+  if (disposed || retryAttempt.value >= RETRY_DELAYS_MS.length) return
+  clearRetryTimer()
+  const delay = RETRY_DELAYS_MS[retryAttempt.value]!
+  retryAttempt.value += 1
+  retryPending.value = true
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    retryPending.value = false
+    void loadFacets()
+  }, delay)
+}
+
+function retryNow(): void {
+  clearRetryTimer()
+  retryAttempt.value = 0
+  void loadFacets()
+  if (hasActiveFilter.value) void loadTracks(false)
+}
 
 const totalLibraryTracks = computed(() =>
   facets.value ? facets.value.totalClassified + facets.value.totalUnclassified : 0,
 )
 
 const populatedLanguages = computed(() =>
-  (facets.value?.languages ?? []).filter(l => l.trackCount > 0 || l.code === selectedLanguage.value),
+  (facets.value?.languages ?? [])
+    .filter(l => l.trackCount > 0 || l.code === selectedLanguage.value)
+    .sort((a, b) => b.trackCount - a.trackCount),
 )
 
 const emptyLanguages = computed(() =>
   (facets.value?.languages ?? []).filter(l => l.trackCount === 0 && l.code !== selectedLanguage.value),
 )
 
+const primaryLanguages = computed(() => {
+  const top = populatedLanguages.value.slice(0, PRIMARY_LANGUAGE_LIMIT)
+  const selected = populatedLanguages.value.find(l => l.code === selectedLanguage.value)
+  if (selected && !top.includes(selected)) top.push(selected)
+  return top
+})
+
+const extraLanguages = computed(() => [
+  ...populatedLanguages.value.filter(l => !primaryLanguages.value.includes(l)),
+  ...emptyLanguages.value,
+])
+
 const visibleLanguages = computed(() =>
-  showEmptyLanguages.value ? (facets.value?.languages ?? []) : populatedLanguages.value,
+  showEmptyLanguages.value ? [...primaryLanguages.value, ...extraLanguages.value] : primaryLanguages.value,
 )
 
-const orderedGenres = computed(() => {
-  const list = [...(facets.value?.genres ?? [])]
-  return list.sort((a, b) => {
-    const aHas = a.trackCount > 0 ? 1 : 0
-    const bHas = b.trackCount > 0 ? 1 : 0
-    if (aHas !== bHas) return bHas - aHas
-    return b.trackCount - a.trackCount
-  })
-})
+const orderedGenres = computed(() =>
+  [...(facets.value?.genres ?? [])].sort((a, b) => b.trackCount - a.trackCount),
+)
+
+const emptyGenreCount = computed(() =>
+  orderedGenres.value.filter(g => g.trackCount === 0 && g.code !== selectedPrimaryGenre.value).length,
+)
+
+const visibleGenres = computed(() =>
+  showEmptyGenres.value
+    ? orderedGenres.value
+    : orderedGenres.value.filter(g => g.trackCount > 0 || g.code === selectedPrimaryGenre.value),
+)
+
+const maxGenreCount = computed(() =>
+  orderedGenres.value.reduce((max, g) => Math.max(max, g.trackCount), 0),
+)
 
 const activePrimaryNode = computed(() =>
   facets.value?.genres.find(g => g.code === selectedPrimaryGenre.value) ?? null,
 )
 
 const populatedSubGenres = computed(() =>
-  (activePrimaryNode.value?.subGenres ?? []).filter(s => s.trackCount > 0 || s.code === selectedSubGenre.value),
+  (activePrimaryNode.value?.subGenres ?? [])
+    .filter(s => s.trackCount > 0 || s.code === selectedSubGenre.value)
+    .sort((a, b) => b.trackCount - a.trackCount),
 )
 
 const emptySubGenres = computed(() =>
   (activePrimaryNode.value?.subGenres ?? []).filter(s => s.trackCount === 0 && s.code !== selectedSubGenre.value),
 )
 
+const primarySubGenres = computed(() => {
+  const top = populatedSubGenres.value.slice(0, PRIMARY_SUBGENRE_LIMIT)
+  const selected = populatedSubGenres.value.find(s => s.code === selectedSubGenre.value)
+  if (selected && !top.includes(selected)) top.push(selected)
+  return top
+})
+
+const extraSubGenres = computed(() => [
+  ...populatedSubGenres.value.filter(s => !primarySubGenres.value.includes(s)),
+  ...emptySubGenres.value,
+])
+
 const visibleSubGenres = computed(() =>
-  showEmptySubGenres.value ? (activePrimaryNode.value?.subGenres ?? []) : populatedSubGenres.value,
+  showEmptySubGenres.value ? [...primarySubGenres.value, ...extraSubGenres.value] : primarySubGenres.value,
 )
 
 const hasActiveFilter = computed(() =>
@@ -89,23 +174,38 @@ function genreAccent(code: string): string {
 }
 
 function genrePreviewSummary(g: LibraryGovernanceDualAxisFacets['genres'][number]): string {
-  const ranked = [...g.subGenres].sort((a, b) => b.trackCount - a.trackCount)
+  const ranked = [...g.subGenres].filter(s => s.trackCount > 0).sort((a, b) => b.trackCount - a.trackCount)
   const top = ranked.slice(0, 3).map(s => s.label)
-  return top.join(' · ')
+  return top.length ? top.join(' · ') : '暂无细分曲目'
+}
+
+function genreSharePct(count: number): number {
+  if (maxGenreCount.value <= 0 || count <= 0) return 0
+  return Math.max(4, Math.round((count / maxGenreCount.value) * 100))
+}
+
+function genreLibraryShare(count: number): string {
+  if (totalLibraryTracks.value <= 0 || count <= 0) return ''
+  const pct = (count / totalLibraryTracks.value) * 100
+  return pct >= 1 ? `${Math.round(pct)}%` : '<1%'
 }
 
 async function loadFacets(): Promise<void> {
   const api = window.musicBridge?.libraryGovernance
   if (!api?.getGenreFacets) return
   facetsLoading.value = true
-  error.value = ''
   try {
     facets.value = await api.getGenreFacets({
       ...(selectedLanguage.value ? { language: selectedLanguage.value } : {}),
       ...(selectedPrimaryGenre.value ? { primaryGenre: selectedPrimaryGenre.value } : {}),
     })
+    error.value = ''
+    retryAttempt.value = 0
+    clearRetryTimer()
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '读取流派统计失败'
+    const friendly = friendlyError(err, '流派统计暂时读取失败，可稍后重试。')
+    error.value = friendly.message
+    if (friendly.transient) scheduleFacetRetry()
   } finally {
     facetsLoading.value = false
   }
@@ -138,7 +238,7 @@ async function loadTracks(append = false): Promise<void> {
       tracksPage.value = res
     }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '读取流派曲目失败'
+    error.value = friendlyError(err, '当前筛选的曲目暂时读取失败，可稍后重试。').message
   } finally {
     tracksLoading.value = false
   }
@@ -207,6 +307,12 @@ watch(searchQuery, () => {
 onMounted(() => {
   void loadFacets()
 })
+
+onBeforeUnmount(() => {
+  disposed = true
+  clearRetryTimer()
+  if (queryTimer) clearTimeout(queryTimer)
+})
 </script>
 
 <template>
@@ -231,7 +337,31 @@ onMounted(() => {
       </div>
     </div>
 
-    <p v-if="error" class="persistent-error">{{ error }}</p>
+    <div
+      v-if="error"
+      class="genre-soft-notice"
+      :class="{ 'is-pending': retryPending || facetsLoading }"
+      role="status"
+    >
+      <span class="genre-soft-dot" aria-hidden="true"></span>
+      <span class="genre-soft-text">
+        {{ error }}
+        <template v-if="facets"> 当前显示的是上次成功读取的统计。</template>
+      </span>
+      <button type="button" class="genre-soft-retry" :disabled="facetsLoading" @click="retryNow">
+        {{ facetsLoading ? '读取中…' : retryPending ? '立即重试' : '重新读取' }}
+      </button>
+    </div>
+
+    <!-- 首次加载骨架屏：不再只留一个空标题 -->
+    <div v-if="!facets && (facetsLoading || retryPending)" class="hub-genre-stage genre-skeleton-stage" aria-hidden="true">
+      <div class="genre-lang-bar">
+        <span v-for="n in 5" :key="`sk-lang-${n}`" class="genre-skeleton-chip"></span>
+      </div>
+      <div class="genre-editorial-grid">
+        <span v-for="n in 6" :key="`sk-tile-${n}`" class="genre-skeleton-tile"></span>
+      </div>
+    </div>
 
     <div v-if="facets" class="hub-genre-stage">
       <!-- 轴 1：克制清爽的语种分段条（默认只展开有曲目的语种，零噪声） -->
@@ -257,35 +387,53 @@ onMounted(() => {
           <span class="genre-chip-count tabular-nums">{{ lang.trackCount.toLocaleString() }}</span>
         </button>
         <button
-          v-if="emptyLanguages.length > 0"
+          v-if="extraLanguages.length > 0"
           type="button"
           class="genre-lang-more"
+          :aria-expanded="showEmptyLanguages"
           @click="showEmptyLanguages = !showEmptyLanguages"
         >
-          {{ showEmptyLanguages ? '收起空语种' : `+ ${emptyLanguages.length} 个暂无曲目语种` }}
+          {{ showEmptyLanguages ? '收起' : `更多语种 (${extraLanguages.length})` }}
         </button>
       </div>
 
-      <!-- 轴 2：与首页 bento / 封面墙完全同源的玻璃质感 9 大流派卡片墙 -->
+      <!-- 轴 2：只展示有曲目的风格卡片，数量与占比一眼可读 -->
       <div class="genre-editorial-grid" role="group" aria-label="主风格筛选">
         <button
-          v-for="g in orderedGenres"
+          v-for="g in visibleGenres"
           :key="g.code"
           type="button"
           class="hub-genre-tile"
           :class="{ 'is-active': selectedPrimaryGenre === g.code, 'is-empty': g.trackCount === 0 }"
           :style="{ '--genre-accent': genreAccent(g.code) }"
+          :aria-pressed="selectedPrimaryGenre === g.code"
           @click="selectPrimaryGenre(g.code)"
         >
           <span class="hub-genre-tile-glow" aria-hidden="true"></span>
           <div class="hub-genre-tile-top">
             <span class="hub-genre-dot" aria-hidden="true"></span>
             <strong class="hub-genre-name">{{ g.label }}</strong>
-            <span class="hub-genre-count tabular-nums">{{ g.trackCount.toLocaleString() }}</span>
+            <span v-if="genreLibraryShare(g.trackCount)" class="hub-genre-share tabular-nums">{{ genreLibraryShare(g.trackCount) }}</span>
           </div>
+          <div class="hub-genre-figure">
+            <span class="hub-genre-count tabular-nums">{{ g.trackCount.toLocaleString() }}</span>
+            <span class="hub-genre-unit">首</span>
+          </div>
+          <span class="hub-genre-bar" aria-hidden="true">
+            <span class="hub-genre-bar-fill" :style="{ width: `${genreSharePct(g.trackCount)}%` }"></span>
+          </span>
           <p class="hub-genre-subcopy">{{ genrePreviewSummary(g) }}</p>
         </button>
       </div>
+      <button
+        v-if="emptyGenreCount > 0"
+        type="button"
+        class="genre-lang-more genre-empty-toggle"
+        :aria-expanded="showEmptyGenres"
+        @click="showEmptyGenres = !showEmptyGenres"
+      >
+        {{ showEmptyGenres ? '收起暂无曲目的风格' : `另有 ${emptyGenreCount} 种风格暂无曲目` }}
+      </button>
 
       <!-- 二级细分子流派胶囊条（仅在选中主风格后展开） -->
       <div v-if="activePrimaryNode" class="genre-sub-strip" role="group" :aria-label="`${activePrimaryNode.label} 细分风格`">
@@ -310,12 +458,13 @@ onMounted(() => {
           <span class="genre-chip-count tabular-nums">{{ sub.trackCount.toLocaleString() }}</span>
         </button>
         <button
-          v-if="emptySubGenres.length > 0"
+          v-if="extraSubGenres.length > 0"
           type="button"
           class="genre-lang-more"
+          :aria-expanded="showEmptySubGenres"
           @click="showEmptySubGenres = !showEmptySubGenres"
         >
-          {{ showEmptySubGenres ? '收起' : `+${emptySubGenres.length} 更多细分` }}
+          {{ showEmptySubGenres ? '收起' : `更多细分 (${extraSubGenres.length})` }}
         </button>
       </div>
 
@@ -368,18 +517,20 @@ onMounted(() => {
             <div class="genre-row-info">
               <strong class="genre-row-title">{{ tr.title }}</strong>
               <span class="genre-row-meta">
-                {{ tr.artist }} · {{ tr.album }}
-                <template v-if="tr.year"> · {{ tr.year }}</template>
+                <span class="genre-row-artist">{{ tr.artist }}</span>
+                <template v-if="tr.album"><span class="genre-row-sep" aria-hidden="true">·</span>{{ tr.album }}</template>
               </span>
             </div>
             <div class="genre-row-tail">
+              <span v-if="tr.year" class="genre-row-year tabular-nums">{{ tr.year }}</span>
               <span class="genre-fmt-pill" :class="{ 'is-dsd': formatBadge(tr) === 'DSD' }">{{ formatBadge(tr) }}</span>
-              <span v-if="tr.hasLinkedSacdMaster" class="genre-fmt-pill is-sacd">SACD 母盘</span>
+              <span v-if="tr.hasLinkedSacdMaster" class="genre-fmt-pill is-sacd">SACD</span>
               <span class="genre-row-dur tabular-nums">{{ formatDuration(tr.durationMs) }}</span>
               <button
                 type="button"
                 class="genre-row-reveal"
                 title="在 Finder 中定位"
+                :aria-label="`在 Finder 中定位 ${tr.title}`"
                 @click="emit('reveal-in-finder', { rootId: tr.rootId, relativePath: tr.relativePath })"
               >
                 定位
@@ -501,16 +652,20 @@ onMounted(() => {
 /* 9 大流派编辑卡片墙：与上方 Bento / 封面墙统一 16px 圆角、呼吸留白与触觉反馈 */
 .genre-editorial-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 12px;
+}
+.genre-empty-toggle {
+  justify-self: start;
+  margin-top: -6px;
 }
 .hub-genre-tile {
   position: relative;
   overflow: hidden;
   text-align: left;
   display: grid;
-  gap: 7px;
-  padding: 15px 16px;
+  gap: 8px;
+  padding: 15px 16px 14px;
   border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.82);
   background: rgba(255, 255, 255, 0.68);
@@ -561,7 +716,7 @@ onMounted(() => {
   box-shadow: 0 0 8px color-mix(in srgb, var(--genre-accent, #fa2d48) 55%, transparent);
 }
 .hub-genre-name {
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.2px;
   flex: 1 1 auto;
@@ -570,13 +725,51 @@ onMounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.hub-genre-share {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.14);
+  color: var(--mb-text-secondary);
+}
+.hub-genre-figure {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
 .hub-genre-count {
-  font-size: 12.5px;
-  font-weight: 640;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  line-height: 1.05;
+  color: inherit;
+}
+.hub-genre-unit {
+  font-size: 12px;
   color: var(--mb-text-secondary);
 }
 .hub-genre-tile.is-active .hub-genre-count {
   color: var(--genre-accent, #fa2d48);
+}
+.hub-genre-bar {
+  position: relative;
+  z-index: 1;
+  display: block;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.16);
+  overflow: hidden;
+}
+.hub-genre-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--genre-accent, #fa2d48);
+  opacity: 0.85;
+  transition: width 260ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 .hub-genre-subcopy {
   position: relative;
@@ -739,11 +932,32 @@ onMounted(() => {
   text-overflow: ellipsis;
 }
 .genre-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--mb-text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.genre-row-artist {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mb-text-primary);
+  opacity: 0.78;
+}
+.genre-row-sep {
+  opacity: 0.5;
+}
+.genre-row-year {
+  font-size: 11px;
+  color: var(--mb-text-secondary);
+  min-width: 34px;
+  text-align: right;
 }
 .genre-row-tail {
   display: flex;
@@ -782,12 +996,97 @@ onMounted(() => {
   padding: 3px 6px;
   border-radius: 6px;
   cursor: pointer;
-  opacity: 0.72;
+  opacity: 0;
   transition: opacity 130ms ease, background-color 130ms ease;
 }
-.genre-row-reveal:hover {
-  opacity: 1;
+.genre-track-row:hover .genre-row-reveal,
+.genre-track-row:focus-within .genre-row-reveal {
+  opacity: 0.8;
+}
+.genre-row-reveal:hover,
+.genre-row-reveal:focus-visible {
+  opacity: 1 !important;
   background: rgba(128, 128, 128, 0.14);
+}
+
+/* 温和状态提示：替代红色原始 IPC 报错 */
+.genre-soft-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 12.5px;
+  color: var(--mb-text-secondary);
+}
+.genre-soft-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+}
+.genre-soft-notice.is-pending .genre-soft-dot {
+  background: #3b82f6;
+  animation: genre-soft-pulse 1.2s ease-in-out infinite;
+}
+@keyframes genre-soft-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.genre-soft-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.genre-soft-retry {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.26);
+  background: transparent;
+  color: var(--mb-text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.genre-soft-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 首次加载骨架屏 */
+.genre-skeleton-chip,
+.genre-skeleton-tile {
+  display: block;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(128, 128, 128, 0.10) 0%, rgba(128, 128, 128, 0.20) 50%, rgba(128, 128, 128, 0.10) 100%);
+  background-size: 200% 100%;
+  animation: genre-skeleton-shimmer 1.4s ease-in-out infinite;
+}
+.genre-skeleton-chip {
+  width: 86px;
+  height: 32px;
+}
+.genre-skeleton-tile {
+  height: 112px;
+  border-radius: 16px;
+}
+@keyframes genre-skeleton-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .genre-skeleton-chip,
+  .genre-skeleton-tile,
+  .genre-soft-notice.is-pending .genre-soft-dot {
+    animation: none;
+  }
+  .hub-genre-bar-fill {
+    transition: none;
+  }
 }
 .genre-load-more {
   text-align: center;

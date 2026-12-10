@@ -40,6 +40,21 @@ const emit = defineEmits<{
 
 const mousaArtwork = inject(mousaArtworkKey, undefined)
 
+// 顶部一行关键数字：只展示已经读到的真实统计，没读到的不占位、不显示 0
+const heroStats = computed(() => {
+  const stats: Array<{ key: string; value: string; label: string }> = []
+  if (props.localAlbumCount && props.localAlbumCount > 0) {
+    stats.push({ key: 'albums', value: props.localAlbumCount.toLocaleString(), label: '张专辑' })
+  }
+  const tracks = props.governanceHealth?.effectivePlayableTracks ?? 0
+  if (tracks > 0) stats.push({ key: 'tracks', value: tracks.toLocaleString(), label: '首曲目' })
+  if (props.heartsTotal > 0) stats.push({ key: 'hearts', value: props.heartsTotal.toLocaleString(), label: '首红心' })
+  if (props.personalPlaylistCount && props.personalPlaylistCount > 0) {
+    stats.push({ key: 'playlists', value: props.personalPlaylistCount.toLocaleString(), label: '个歌单' })
+  }
+  return stats
+})
+
 const daily35Srcs = computed<string[]>(() => {
   const items = props.daily35Issue?.items ?? []
   return mousaArtwork?.resolveRecordings(items.map(i => i.recording), 4)
@@ -83,6 +98,12 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
         <p class="section-kicker">Mousa · 本地音乐</p>
         <h2 id="local-hub-heading">本地音乐</h2>
         <p class="lede">私家无损曲库、个人歌单、每日私藏与纯本地分类精选。</p>
+        <ul v-if="heroStats.length" class="hub-hero-stats" aria-label="本地曲库概况">
+          <li v-for="stat in heroStats" :key="stat.key">
+            <strong class="tabular-nums">{{ stat.value }}</strong>
+            <span>{{ stat.label }}</span>
+          </li>
+        </ul>
       </div>
       <button
         type="button"
@@ -109,7 +130,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
           <span v-else class="hub-entry-icon"><SidebarIcon name="folder" :size="20" /></span>
           <span class="hub-entry-copy">
             <strong>全部本地曲库</strong>
-            <small>{{ props.localAlbumCount ? `已收录 ${props.localAlbumCount} 张本地专辑 · 扫描与元数据管理` : '浏览本机无损专辑、文件夹扫描与封面管理' }}</small>
+            <small>{{ props.localAlbumCount ? `${props.localAlbumCount.toLocaleString()} 张专辑 · 按封面墙浏览与播放` : '浏览本机无损专辑与封面墙' }}</small>
           </span>
           <span class="hub-entry-arrow" aria-hidden="true">→</span>
         </button>
@@ -239,6 +260,27 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+}
+.hub-hero-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.hub-hero-stats li {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--mb-text-secondary);
+}
+.hub-hero-stats strong {
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.3px;
+  color: var(--mb-text-primary);
 }
 .hub-media-center-btn {
   display: inline-flex;
