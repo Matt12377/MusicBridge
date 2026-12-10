@@ -159,3 +159,37 @@ test('007保存ACK与Stop交错：已提交逻辑条目仍与公开durable投影
  f.localSources.saveMBQueue=async request=>{entered=true;await gate;return save(request);};t.after(()=>release());const append=f.controller.playLocal(f.request(1,'APPEND_MB_QUEUE'));void append.catch(()=>undefined);await eventually(()=>entered,'保存等待ACK');await f.controller.stop();release();await append.catch(()=>undefined);
  const q=f.controller.getPlaybackState().queue,saved=f.repository.mbQueue.load(f.datasetId) as any;assert.deepEqual(q.items.map(i=>i.entryId),saved.entries.map((i:any)=>i.entryId));assert.equal(q.revision,saved.revision);assert.equal(f.sessions.length,1);assert.equal(f.controller.getPlaybackState().state,'idle');
 });
+
+test('手机沿用正在播放的家庭队列，追加与下一首只提交一次，旧修订不会插入', async t => {
+  const f = await queueFixture(t); await f.start();
+  const before = f.controller.getPlaybackState().queue, local = f.request(1, 'APPEND_MB_QUEUE');
+  const request = { zoneId: local.target.zone_id, action: 'append' as const, items: [{ source: 'local' as const, trackId: local.local_track_id }], index: 0,
+    expectedQueueId: before.queueId!, expectedRevision: before.revision! };
+  await f.controller.applyListeningQueue(request);
+  const after = f.controller.getPlaybackState().queue;
+  assert.equal(after.queueId, before.queueId); assert.notEqual(after.revision, before.revision);
+  assert.equal(after.items.length, 2); assert.equal(after.items[1]?.trackId, local.local_track_id);
+  await assert.rejects(f.controller.applyListeningQueue(request));
+  await f.controller.applyListeningQueue({ ...request, action: 'next', expectedRevision: after.revision! });
+  const final = f.controller.getPlaybackState().queue;
+  assert.equal(final.items.length, 3); assert.equal(final.items[2]?.entryId, after.items[1]?.entryId);
+  assert.equal(f.sessions.length, 1);
+});
+
+test('手机从点中的本地版本交给家庭音响，整张曲单保持原顺序', async t => {
+  const f = await queueFixture(t); await f.start();
+  const first = f.request(0), second = f.request(1);
+  const before = f.controller.getPlaybackState().queue;
+  const items = [first, second].map(row => ({ source: 'local' as const, trackId: row.local_track_id }));
+  const input = { zoneId: first.target.zone_id, action: 'replace' as const, items, index: 1,
+    expectedQueueId: before.queueId!, expectedRevision: before.revision! };
+  await assert.rejects(f.controller.applyListeningQueue({ ...input, items: [{ ...items[0]!, contentRevision: 'lc:' + '0'.repeat(64) }, items[1]!] }));
+  assert.equal(f.controller.getPlaybackState().queue.queueId, before.queueId);
+  const applying = f.controller.applyListeningQueue(input);
+  await eventually(() => f.sessions.length === 2, '选中第二首才建立新会话');
+  f.sessions[1]!('SessionBegan', { session_id: 'handoff-second' });
+  await applying;
+  const after = f.controller.getPlaybackState().queue;
+  assert.notEqual(after.queueId, before.queueId); assert.equal(after.index, 1);
+  assert.deepEqual(after.items.map(row => row.trackId), items.map(row => row.trackId));
+});

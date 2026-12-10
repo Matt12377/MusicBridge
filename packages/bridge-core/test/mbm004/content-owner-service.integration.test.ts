@@ -371,3 +371,21 @@ test('内容Owner：私有闭集拒绝getter和额外键，普通mobile-error不
   assert.equal(isMobileOwnerPrivateResult({ kind: 'mobile-error', status: 503, code: 'BUSY', retryable: false, outcome: 'unknown' },
     { kind: 'content', datasetId: 'dataset.1', request: { action: 'context', serverId: 'server.1' } }), false);
 });
+
+test('智能歌单由同一 Owner 原子保存，失败不留半张歌单，重试与重启只保留一份', async t => {
+  const f = await ownerFixture(t), playlistId = randomUUID(), trackId = f.detail.track.id;
+  const base = { kind: 'import-smart' as const, playlistId, title: '精选测试', description: '', trackIds: [trackId] };
+  const save = (args: typeof base) => f.dispatch({ action: 'playlist-manage', scope: f.scope, mutation: args });
+  const list = async () => snapshot(await f.dispatch({ action: 'dispatch', scope: f.scope, operation: 'listPersonalPlaylists',
+    request: listPlaylists })).reply.body;
+  const rejected = await save({ ...base, trackIds: [trackId, randomUUID()] });
+  assert.equal(rejected.kind, 'content-error');
+  assert.deepEqual((await list() as { items: unknown[] }).items, []);
+  const first = await save(base);
+  assert.equal(first.kind, 'content-playlist-manage');
+  assert.deepEqual(structuredClone(await save(base)), structuredClone(first));
+  await f.restart();
+  assert.deepEqual(structuredClone(await save(base)), structuredClone(first));
+  const page = await list() as { items: { playlistId: string; trackCount: number }[] };
+  assert.deepEqual(page.items.map(p => [p.playlistId, p.trackCount]), [[playlistId, 1]]);
+});

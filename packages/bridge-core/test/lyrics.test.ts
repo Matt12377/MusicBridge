@@ -5,6 +5,7 @@ import type { LyricsSnapshot, PlaybackSnapshot } from '@music-bridge/contracts'
 import { NeteaseClient } from '../src/netease/client.js'
 import { parseLyricsResponse } from '../src/netease/lyrics.js'
 import { LyricsMatchResolver } from '../src/lyrics-matching/resolver.js'
+import { createMobileLyricsMatcher } from '../src/lyrics-matching/mobile-matcher.js'
 import { createLyricsMatchRepository } from '../src/lyrics-matching/repository.js'
 import { LocalLyricsManualMatchController } from '../src/lyrics-matching/manual-controller.js'
 import {
@@ -1139,3 +1140,23 @@ test('稳定歌词的 100 次时钟更新不深拷贝正文，切行、seek、�
   coordinator.shutdown()
   assert.equal(changes.at(-1)?.status, 'idle')
 })
+
+test('手机与桌面共用歌曲版本的歌词绑定，候选无法跨设备或跨录音使用', async () => {
+  const repository = createLyricsMatchRepository();
+  const song = { id: '44b1479f-d711-4c40-a6e6-dd1a257cb481', title: '合成曲', artists: ['合成艺人'], album: '现场专辑', version: '现场版' };
+  const provider = { configured: true, searchTracks: async () => ({ items: [{...song, id:'101'}], total: 1, offset: 0, limit: 20, hasMore: false }),
+    getLyrics: async (id: string) => readySnapshot('已确认版本 ' + id) };
+  const makeMatcher = () => createMobileLyricsMatcher(repository, provider, () => undefined, async () => {});
+  const phone = makeMatcher(), desktop = makeMatcher();
+  const input = { scope: '设备甲', track: song };
+  const list = await phone({ ...input, action: 'list' });
+  const select = { ...input, action: 'select' as const, sessionId: list.sessionId!, candidateId: list.candidates[0]!.candidateId };
+  await assert.rejects(phone({ ...select, scope:'设备乙' }));
+  await assert.rejects(phone({ ...select, track:{...song, version:'录音室版'} }));
+  await phone(select);
+  assert.equal((await desktop({ ...input, action:'read' })).lyrics?.lines[0]?.text, '已确认版本 101');
+  assert.equal((await desktop({ ...input, track:{...song, version:'录音室版'}, action:'read' })).bound, false);
+  const confirmed = await phone({ ...input, action:'list' });
+  await phone({ ...input, action:'revoke', sessionId:confirmed.sessionId! });
+  assert.equal((await desktop({ ...input, action:'read' })).bound, false);
+});

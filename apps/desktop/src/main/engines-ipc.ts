@@ -6,6 +6,7 @@ import {
   type IpcCommandPayloads,
   type IpcCommandResults,
   type SmartPlaylistCommandPayloads,
+  type SmartPlaylistCommandResults,
 } from '@music-bridge/contracts';
 
 export interface EnginesSupervisorPort {
@@ -18,6 +19,7 @@ export interface InstallEnginesHandlersOptions<TEvent> {
   requireTrusted: (event: TEvent) => unknown;
   fail: (code: 'INVALID_IPC_REQUEST' | 'NOT_READY' | 'INTERNAL_ERROR', message: string) => never;
   supervisor: EnginesSupervisorPort;
+  saveSharedPlaylist?: (request: SmartPlaylistCommandPayloads['smartPlaylist.saveToPersonalPlaylist']) => Promise<SmartPlaylistCommandResults['smartPlaylist.saveToPersonalPlaylist'] | null>;
   pickModelPackDialog: (event: TEvent) => Promise<{ canceled: boolean; filePaths: string[] }>;
   pickSacdExtractDialog: (event: TEvent) => Promise<{ canceled: boolean; filePaths: string[] }>;
 }
@@ -154,14 +156,13 @@ export function installEnginesHandlers<TEvent>(options: InstallEnginesHandlersOp
   );
 
   handle('smartPlaylist:save-to-personal-playlist', (event, payload: unknown) =>
-    invokeCore(event, () => {
+    invokeCore(event, async () => {
       if (!isSmartPlaylistCommandPayload('smartPlaylist.saveToPersonalPlaylist', payload)) {
         fail('INVALID_IPC_REQUEST', '保存智能歌单参数无效。');
       }
-      return supervisor.request(
-        'smartPlaylist.saveToPersonalPlaylist',
-        payload as SmartPlaylistCommandPayloads['smartPlaylist.saveToPersonalPlaylist'],
-      );
+      const request = payload as SmartPlaylistCommandPayloads['smartPlaylist.saveToPersonalPlaylist'];
+      const shared = await options.saveSharedPlaylist?.(request);
+      return shared ?? supervisor.request('smartPlaylist.saveToPersonalPlaylist', request);
     }),
   );
 

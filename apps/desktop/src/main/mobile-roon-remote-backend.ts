@@ -1,11 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
+  isMBListeningQueueRequest, isMBQueueEditRequest, isMBQueuePlayEntryRequest,
   mobileCanonicalJson, parseMobileJson, MOBILE_CODEC_LIMITS,
+  type MBListeningQueueRequest, type MBQueueEditRequest, type MBQueuePlayEntryRequest, type LyricsSnapshot, type MobileTrackSelection,
   type AudioDspConfig, type AudioEngineSnapshot,
   type LocalPlayRequest, type PlaybackSnapshot, type VolumeRequest, type VolumeSnapshot,
   type MobileHeaderPairs, type MobileJsonValue,
 } from '@music-bridge/contracts';
-import { MobileServiceError, type MobileAuthService } from '../../../../packages/bridge-core/src/mobile/types.js';
+import { MobileServiceError, type MobileAuthService, type MobilePrincipal } from '../../../../packages/bridge-core/src/mobile/types.js';
 
 export interface MobileRoonRemoteBackend {
   dispatch(input: {
@@ -24,6 +26,7 @@ export interface MobileRoonZoneSummary {
   displayName: string;
   state?: string;
   selected?: boolean;
+  seekAllowed?: boolean;
 }
 
 export interface MobileRoonRemotePort {
@@ -32,6 +35,11 @@ export interface MobileRoonRemotePort {
   getVolume(): Promise<VolumeSnapshot | null>;
   setVolume(request: VolumeRequest): Promise<unknown>;
   getPlaybackState(): Promise<PlaybackSnapshot>;
+  applyQueue?(request: MBListeningQueueRequest): Promise<PlaybackSnapshot>;
+  editQueue?(request: MBQueueEditRequest): Promise<PlaybackSnapshot>;
+  selectEntry?(request: MBQueuePlayEntryRequest): Promise<PlaybackSnapshot>;
+  seek?(positionMs: number): Promise<unknown>;
+  lyrics?(trackId: string): Promise<LyricsSnapshot>;
   pause(): Promise<unknown>;
   resume(): Promise<unknown>;
   next(): Promise<unknown>;
@@ -109,10 +117,10 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
       zoneId: z.zoneId,
       displayName: z.displayName,
       state: z.state ?? 'unknown',
-      selected: !!z.selected,
+      selected: !!z.selected, seekAllowed: z.seekAllowed === true,
     }))
     : [];
-  const selectedZone = zones.find((z) => z.selected) ?? zones[0] ?? null;
+  const selectedZone = zones.find((z) => z.selected) ?? null;
 
   const volSnap = volumeRes.status === 'fulfilled' ? volumeRes.value : null;
   const primaryOutput = volSnap?.outputs.find((o) => o.type !== 'incremental' && typeof o.value === 'number')
@@ -144,8 +152,14 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
 
   const snap = playbackRes.status === 'fulfilled' ? playbackRes.value : null;
   const track = snap?.currentTrack;
+  const entry = snap?.queue?.items[snap.queue.index];
+  const source = entry?.local ? 'local' : snap?.source === 'netease' || entry?.resolvedSource === 'netease' || entry?.preferredSource === 'netease' ? 'netease' : null;
   const playback = {
     state: snap?.state ?? 'idle',
+    trackId: track?.id ?? null,
+    source, sourceTrackId: source ? entry?.trackId ?? null : null, version: track?.version ?? entry?.edition?.edition ?? null,
+    seekAllowed: selectedZone?.seekAllowed === true && !!track,
+    entryId: snap?.queue?.items[snap.queue.index]?.entryId ?? null,
     trackTitle: track?.title ?? null,
     artist: track?.artists?.join(' / ') ?? null,
     album: track?.album ?? null,
@@ -163,21 +177,42 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
     zones,
     volume,
     playback,
+    queue: snap?.queue?.queueId && snap.queue.revision ? {
+      id: snap.queue.queueId, revision: snap.queue.revision, index: snap.queue.index,
+      items: snap.queue.items.flatMap((item, index) => item.entryId ? [{
+        id: item.entryId, index, title: item.track?.title ?? (item.local ? '本地曲目' : '待载入曲目'),
+        artist: item.track?.artists?.join(' / ') ?? '', album: item.track?.album ?? '',
+      }] : []),
+    } : null,
     audioEngine,
   };
 }
 
 export function createMobileRoonRemoteBackend(options: {
   auth: MobileAuthService;
+  qualify?(principal: MobilePrincipal, selections: readonly MobileTrackSelection[], signal: AbortSignal):
+    Promise<MBListeningQueueRequest['items']>;
   port: MobileRoonRemotePort;
   assertCurrent(): void;
 }): MobileRoonRemoteBackend {
+  type Staged = { until: number; total: number; pages: Map<number, { fingerprint: string; items: MBListeningQueueRequest['items'] }> };
+  const stages = new Map<string, Staged>();
+  const transfers = new Map<string, { digest: string; until: number; result: Promise<string> }>();
+  function selectionList(value: unknown): MobileTrackSelection[] {
+    if (!Array.isArray(value) || !value.length || value.length > 5000) throw new MobileServiceError(400, 'INVALID_REQUEST');
+    return value.map(entry => {
+      if (!isPlainRecord(entry) || (entry.source !== 'local' && entry.source !== 'netease')
+        || typeof entry.trackId !== 'string' || typeof entry.versionId !== 'string' || typeof entry.contentRevision !== 'string'
+        || [entry.trackId, entry.versionId, entry.contentRevision].some(id => !id || id.length > 160)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+      return { source: entry.source, trackId: entry.trackId, versionId: entry.versionId, contentRevision: entry.contentRevision };
+    });
+  }
   return {
     async dispatch(input) {
       options.assertCurrent();
       if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
       if (!input.accessToken) throw new MobileServiceError(401, 'UNAUTHORIZED');
-      await options.auth.authenticate(input.accessToken);
+      const principal = await options.auth.authenticate(input.accessToken);
       options.assertCurrent();
       if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
 
@@ -274,6 +309,119 @@ export function createMobileRoonRemoteBackend(options: {
         let message = '已发送指令到家庭音响。';
 
         switch (action) {
+          case 'stageQueue':
+          case 'applyQueue': {
+            if (!options.qualify || !options.port.applyQueue) throw new MobileServiceError(503, 'BUSY');
+            const now = Date.now();
+            for (const [id, old] of stages) if (old.until <= now) stages.delete(id);
+            const transfer = typeof body.transfer === 'string' && /^[a-f0-9-]{36}$/iu.test(body.transfer) ? body.transfer : null;
+            const key = JSON.stringify([principal.datasetId, principal.deviceId, principal.deviceEpoch, principal.accountDomain, transfer]);
+            let items: MBListeningQueueRequest['items'];
+            if (action === 'stageQueue') {
+              const selections = selectionList(body.items);
+              if (!transfer || !Number.isSafeInteger(body.offset) || !Number.isSafeInteger(body.total) ||
+                  typeof body.offset !== 'number' || typeof body.total !== 'number' || body.offset < 0 || body.total < 1 ||
+                  body.total > 5000 || body.offset % 32 !== 0 || selections.length !== Math.min(32, body.total - body.offset)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+              let staged = stages.get(key);
+              if (!staged) {
+                if (stages.size >= 16 || body.offset !== 0) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                staged = { until: now + 120_000, total: body.total, pages: new Map() }; stages.set(key, staged);
+              }
+              const fingerprint = JSON.stringify(selections), old = staged.pages.get(body.offset);
+              if (staged.total !== body.total || (old && old.fingerprint !== fingerprint)) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+              if (!old) {
+                const verified = await options.qualify(principal, selections, input.signal);
+                await options.auth.assertCurrent(principal);
+                if (stages.get(key) !== staged) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                const concurrent = staged.pages.get(body.offset);
+                if (concurrent && concurrent.fingerprint !== fingerprint) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                if (!concurrent) staged.pages.set(body.offset, { fingerprint, items: verified });
+              }
+              staged.until = Date.now() + 120_000;
+              return encodeJsonReply(200, { accepted: selections.length });
+            }
+            const operation = input.headers.find(([name]) => name.toLowerCase() === 'idempotency-key')?.[1];
+            if (!operation || !/^[a-f0-9-]{36}$/iu.test(operation)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+            const receiptKey = JSON.stringify([principal.datasetId, principal.deviceId, principal.deviceEpoch, principal.accountDomain, operation]);
+            const digest = createHash('sha256').update(input.body).digest('hex');
+            for (const [id, prior] of transfers) if (prior.until <= now) transfers.delete(id);
+            const prior = transfers.get(receiptKey);
+            if (prior) {
+              if (prior.digest !== digest) throw new MobileServiceError(409, 'IDEMPOTENCY_CONFLICT');
+              await options.auth.assertCurrent(principal);
+              message = await prior.result;
+              break;
+            }
+            if (transfers.size >= 256) throw new MobileServiceError(503, 'BUSY');
+            const { qualify } = options;
+            const { applyQueue } = options.port;
+            const apply = async (): Promise<string> => {
+              if (typeof body.zoneId !== 'string' || typeof body.index !== 'number' || (body.mode !== 'replace' && body.mode !== 'append' && body.mode !== 'next')) throw new MobileServiceError(400, 'INVALID_REQUEST');
+              if (transfer) {
+                const staged = stages.get(key);
+                if (!staged || staged.pages.size !== Math.ceil(staged.total / 32)) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                items = Array.from(staged.pages.entries()).sort(([a],[b]) => a-b).flatMap(([,page]) => page.items);
+                if (items.length !== staged.total) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+              } else { items = await qualify(principal, selectionList(body.items), input.signal); }
+              const request = { items, index: body.index, zoneId: body.zoneId, action: body.mode,
+                ...(typeof body.queueId === 'string' ? { expectedQueueId: body.queueId, expectedRevision: body.revision } : {}) };
+              if (!isMBListeningQueueRequest(request)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+              if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
+              await options.auth.assertCurrent(principal);
+              const after = await applyQueue(request);
+              if (transfer) stages.delete(key);
+              let message = request.action === 'replace' ? '已在家庭音响开始播放这份曲单。' : '已更新家庭音响队列。';
+              if (request.action === 'replace' && typeof body.positionMs === 'number' && body.positionMs > 0) {
+                const zone = (await options.port.listZones().catch(() => ({ zones: [] }))).zones.find(z => z.selected && z.zoneId === request.zoneId);
+                const fresh = await options.port.getPlaybackState().catch(() => null);
+                if (zone?.seekAllowed && options.port.seek && fresh && fresh.queue.queueId === after.queue.queueId &&
+                    fresh.queue.items[fresh.queue.index]?.entryId === after.queue.items[after.queue.index]?.entryId) {
+                  try { await options.port.seek(Math.min(Math.floor(body.positionMs), after.currentTrack?.durationMs ?? body.positionMs)); }
+                  catch { message = '已接力曲单，设备未接受进度定位，当前从曲首播放。'; }
+                } else { message = '已接力曲单，当前输出从曲首播放。'; }
+              }
+              return message;
+            };
+            const result = apply();
+            const receipt = { digest, until: Number.POSITIVE_INFINITY, result };
+            transfers.set(receiptKey, receipt);
+            try { message = await result; receipt.until = Date.now() + 300_000; }
+            catch (error) { transfers.delete(receiptKey); throw error; }
+            break;
+          }
+          case 'editQueue':
+          case 'playEntry':
+          case 'seek':
+          case 'playingLyrics': {
+            const zone = (await options.port.listZones()).zones.find(z => z.selected && z.zoneId === body.zoneId);
+            const snap = await options.port.getPlaybackState();
+            if (!zone || snap.queue.queueId !== body.queueId || snap.queue.revision !== body.revision) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+            await options.auth.assertCurrent(principal);
+            if (action === 'editQueue') {
+              const request = { queueId: body.queueId, expectedRevision: body.revision, entryIds: body.entryIds, action: body.mode };
+              if (!isMBQueueEditRequest(request) || !options.port.editQueue) throw new MobileServiceError(400, 'INVALID_REQUEST');
+              await options.port.editQueue(request);
+            } else if (action === 'playEntry') {
+              const request = { queueId: body.queueId, expectedRevision: body.revision, entryId: body.entryId };
+              if (!isMBQueuePlayEntryRequest(request) || !options.port.selectEntry) throw new MobileServiceError(400, 'INVALID_REQUEST');
+              await options.port.selectEntry(request);
+            } else {
+              if (typeof body.entryId !== 'string' || !snap.currentTrack || snap.queue.items[snap.queue.index]?.entryId !== body.entryId) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+              if (action === 'seek') {
+                if (!zone.seekAllowed || !options.port.seek || typeof body.positionMs !== 'number' || !Number.isSafeInteger(body.positionMs)
+                  || body.positionMs < 0 || body.positionMs > (snap.currentTrack.durationMs ?? 0)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+                await options.port.seek(body.positionMs);
+              } else {
+                if (!options.port.lyrics) throw new MobileServiceError(503, 'BUSY');
+                const lyrics = await options.port.lyrics(snap.currentTrack.id);
+                const latest = await options.port.getPlaybackState();
+                if (latest.queue.items[latest.queue.index]?.entryId !== body.entryId || latest.selectedZoneId !== snap.selectedZoneId) throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                return encodeJsonReply(200, { ok: true, entryId: body.entryId, lines: lyrics.lines.slice(0, 2000).map(line => ({ text: line.text, startMs: line.startMs ?? 0 })) });
+              }
+            }
+            message = '已更新家庭播放状态。';
+            break;
+          }
           case 'play':
             await options.port.resume();
             message = '已继续播放。';

@@ -401,6 +401,7 @@ export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, Library
   'favorites.check': { descriptor: FavoriteEntityDescriptor };
   'favorites.set': { descriptor: FavoriteEntityDescriptor; favorite: boolean };
   'lyrics.get': { trackId: string };
+  'lyrics.mobileMatch': { action: 'read' | 'list' | 'select' | 'revoke'; scope: string; track: TrackSummary; sessionId?: string; candidateId?: string };
   'lyrics.display.update': RoonDisplayLyricsEvent;
   'lyrics.match.get': Record<string, never>;
   'lyrics.match.select': { matchSessionId: string; candidateId: string };
@@ -438,6 +439,7 @@ export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, Library
   'playback.setMode': import('./playback.js').PlaybackModeRequest;
   'playback.editQueue': import('./mb-queue.js').MBQueueEditRequest;
   'playback.playQueueEntry': import('./mb-queue.js').MBQueuePlayEntryRequest;
+  'playback.applyListeningQueue': import('./mb-queue.js').MBListeningQueueRequest;
   'playback.queueLocalEdition': import('./mb-queue.js').MBEditionQueueRequest;
   'playback.playQueueIndex': { index: number };
   'playback.replaceQueue': { items: readonly PlaybackQueueRequestItem[]; index: number };
@@ -697,6 +699,7 @@ export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGo
   'favorites.check': { favorite: boolean };
   'favorites.set': { favorite: boolean; item?: FavoriteRecord };
   'lyrics.get': LyricsSnapshot;
+  'lyrics.mobileMatch': { bound: boolean; candidates: readonly import('./lyrics.js').LocalLyricsMatchCandidate[]; sessionId?: string; lyrics?: LyricsSnapshot };
   'lyrics.display.update': { applied: boolean };
   'lyrics.match.get': LocalLyricsMatchSnapshot;
   'lyrics.match.select': LocalLyricsMatchSnapshot;
@@ -730,6 +733,7 @@ export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGo
   'playback.setMode': PlaybackSnapshot;
   'playback.editQueue': PlaybackSnapshot;
   'playback.playQueueEntry': PlaybackSnapshot;
+  'playback.applyListeningQueue': PlaybackSnapshot;
   'playback.queueLocalEdition': PlaybackSnapshot;
   'playback.playQueueIndex': PlaybackSnapshot;
   'playback.replaceQueue': PlaybackSnapshot;

@@ -862,6 +862,14 @@ async function dispatch(
         snapshot: runtime.backgroundEngines.getSnapshot(),
       };
     }
+    case 'smartPlaylist.legacy':
+      return { items: (runtime.legacySmartPlaylists?.() ?? []).map(row => ({ id: row.id, title: row.title, count: row.trackIds.length })) };
+    case 'smartPlaylist.legacyTracks': {
+      const id = (request.payload as { playlistId: string }).playlistId;
+      const row = runtime.legacySmartPlaylists?.().find(item => item.id === id);
+      if (!row) throw new BridgeError('BAD_REQUEST','旧版歌单已变化。');
+      return row;
+    }
     case 'smartPlaylist.generateDraft': {
       if (!runtime.generateSmartPlaylistDraft) throw new BridgeError('INTERNAL_ERROR', '智能歌单引擎未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['smartPlaylist.generateDraft'];
@@ -872,6 +880,9 @@ async function dispatch(
       const p = request.payload as IpcCommandPayloads['smartPlaylist.saveToPersonalPlaylist'];
       return runtime.saveSmartPlaylistDraft(p);
     }
+    case 'lyrics.mobileMatch':
+      if (!runtime.mobileLyricsMatch) throw new Error('当前核心尚未开启移动歌词匹配。');
+      return runtime.mobileLyricsMatch(request.payload as IpcCommandPayloads['lyrics.mobileMatch']);
     case 'lyrics.get':
       return runtime.getLyrics((request.payload as { trackId: string }).trackId);
     case 'lyrics.display.update':
@@ -983,6 +994,9 @@ async function dispatch(
       if(!runtime.playbackEditLogicalQueue)throw new BridgeError('BAD_REQUEST','队列编辑尚未就绪',{httpStatus:409});return runtime.playbackEditLogicalQueue(request.payload as import('@music-bridge/contracts').MBQueueEditRequest);
     case 'playback.playQueueEntry':
       if(!runtime.playbackPlayQueueEntry)throw new BridgeError('BAD_REQUEST','队列入口尚未就绪',{httpStatus:409});return runtime.playbackPlayQueueEntry(request.payload as import('@music-bridge/contracts').MBQueuePlayEntryRequest);
+    case 'playback.applyListeningQueue':
+      if (!runtime.applyListeningQueue) throw new BridgeError('BAD_REQUEST', '家庭队列尚未就绪', { httpStatus: 409 });
+      return runtime.applyListeningQueue(request.payload as import('@music-bridge/contracts').MBListeningQueueRequest);
     case 'playback.queueLocalEdition':
       if(!runtime.playbackQueueLocalEdition)throw new BridgeError('BAD_REQUEST','发行队列尚未就绪',{httpStatus:409});return runtime.playbackQueueLocalEdition(request.payload as import('@music-bridge/contracts').MBEditionQueueRequest);
     case 'playback.playQueueIndex':

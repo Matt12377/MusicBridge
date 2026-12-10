@@ -136,6 +136,24 @@ export function createMobileBackend(options: {
   const roonRemoteBackend: MobileRoonRemoteBackend | undefined = options.roonRemotePort ? createMobileRoonRemoteBackend({
     auth: rawAuth,
     port: options.roonRemotePort,
+    async qualify(principal, selections, signal) {
+      const items: { source: 'local' | 'netease'; trackId: string; contentRevision?: string }[] = [];
+      for (const selection of selections) {
+        if (signal.aborted) throw new MobileServiceError(503, 'BUSY');
+        const local = selection.source === 'local';
+        const remote = !local && contentPort ? await contentPort.track(principal, selection.trackId, signal) : null;
+        const item = local ? await catalog.getTrack(selection.trackId, principal, { signal }) : remote?.track;
+        if (remote) await remote.beforeSend();
+        if (!item || item.id !== selection.trackId || item.versionId !== selection.versionId
+            || item.contentRevision !== selection.contentRevision || item.source !== selection.source || item.availability !== 'available') {
+          throw new MobileServiceError(409, 'SOURCE_CHANGED');
+        }
+        const id = local ? item.id.split(':')[2] : item.id.split(':').at(-1);
+        if (!id) throw new MobileServiceError(400, 'INVALID_REQUEST');
+        items.push({ source: selection.source, trackId: id, ...(local ? { contentRevision: item.contentRevision } : {}) });
+      }
+      return items;
+    },
     assertCurrent: current,
   }) : undefined;
   const acousticsBackend: MobileAcousticsBackend | undefined = options.acousticsPort ? createMobileAcousticsBackend({
@@ -157,8 +175,9 @@ export function createMobileBackend(options: {
   const daily35Backend: MobileDaily35Backend | undefined = options.daily35Port ? createMobileDaily35Backend({
     auth: rawAuth,
     port: options.daily35Port,
+    albumTitle: async (principal, albumId, signal) => (await catalog.getAlbum(albumId, principal, { signal })).title,
     assertCurrent: current,
-    async resolveTrack({ principal, sourceKind, sourceEntityId, title, signal }) {
+    async resolveTrack({ principal, sourceKind, sourceEntityId, signal }) {
       if (sourceKind === 'netease') {
         if (!contentPort) return null;
         const publicId = contentPort.neteaseTrackId(sourceEntityId);
@@ -188,24 +207,12 @@ export function createMobileBackend(options: {
       }
       if (sourceKind === 'local') {
         const budget = { deadlineAtMs: Date.now() + 10_000, signal };
-        if (sourceEntityId.startsWith('mt:')) {
-          try {
-            const track = await catalog.getTrack(sourceEntityId, principal, budget);
-            return { track };
-          } catch {
-            return null;
-          }
-        }
-        const queryText = (title || sourceEntityId).trim();
-        if (!queryText) return null;
         try {
-          const page = await catalog.listTracks({ q: queryText, source: 'local', limit: 30 }, principal, budget);
-          const exact = page.items.find(t =>
-            t.sourceItemId === sourceEntityId || t.id.includes(`:${sourceEntityId}:`),
-          );
-          if (exact) return { track: exact };
-        } catch {
-          return null;
+          const track = await catalog.resolveLocalTrack(sourceEntityId, principal, budget);
+          return { track, beforeSend: () => rawAuth.assertCurrent(principal) };
+        } catch (error) {
+          if (error instanceof MobileServiceError && (error.status === 404 || error.status === 400)) return null;
+          throw error;
         }
       }
       return null;

@@ -437,6 +437,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   };
   // 内容复用同一 Owner 的隔离目录读取；同步提交围栏只取原投影修订，不重查目录页。
   const mobileContent = createMobileContentOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
+    ...(governanceProjector ? { privateLyrics: (id: string) => governanceProjector.readPrivateLyrics(id) } : {}),
     catalog: { dispatch: dispatchMobileOwner, catalogRevision: mobileOwner.catalogRevision, refresh: mobileOwner.refreshCatalog }, limits: { stateBytes: 16 * 1024 * 1024, receipts: 1024, albums: 10000,
       favoriteTracks: 100000, playlists: 10000, playlistTracks: 100000 },
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '内容 Owner 尚未 commitBoot。'); } });

@@ -6366,6 +6366,7 @@ export class LibraryGovernanceService {
     const limit = Math.max(1, Math.min(200, input.limit ?? 50));
     return {
       total: matched.length,
+      revision: createHash('sha256').update(JSON.stringify(matched.map(m => m.item.trackId))).digest('hex'),
       offset,
       limit,
       items: matched.slice(offset, offset + limit).map(m => m.item),

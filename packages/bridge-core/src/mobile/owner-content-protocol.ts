@@ -200,6 +200,14 @@ export function captureMobileContentOwnerRequest(raw: unknown): MobileContentOwn
     if (hasExpectedDomain && !isMobileId(m.expectedAccountDomain)) return invalid();
     const expectedAccountDomain = hasExpectedDomain ? { expectedAccountDomain: m.expectedAccountDomain as string } : {};
     const mutationKeys = (keys: readonly string[]) => hasExpectedDomain ? [...keys, 'expectedAccountDomain'] : keys;
+    if (m.kind === 'import-smart' && closed(m, mutationKeys(['kind','playlistId','title','description','trackIds']))
+      && typeof m.title === 'string' && typeof m.description === 'string' && m.title.trim().length > 0 && m.title.length <= 120
+      && m.description.length <= 512 && Array.isArray(m.trackIds) && m.trackIds.length > 0 && m.trackIds.length <= 200
+      && m.trackIds.every((id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id))
+      && new Set(m.trackIds).size === m.trackIds.length) {
+      return immutable({ action: 'playlist-manage', scope: captureMobileContentScope(v.scope), mutation: {
+        kind: 'import-smart', playlistId: m.playlistId, title: m.title, description: m.description, trackIds: [...m.trackIds], ...expectedAccountDomain } });
+    }
     if (m.kind === 'update' && closed(m, mutationKeys(['kind', 'playlistId', 'expectedRevision', 'draft'])) && isMobileId(m.expectedRevision)) {
       const d = m.draft;
       if (!closed(d, ['title', 'icon', 'description']) || typeof d.title !== 'string' || typeof d.icon !== 'string' || typeof d.description !== 'string') return invalid();

@@ -8,6 +8,7 @@ import {
   type FileAudioParameters, type MobileAlbum, type MobileAlbumPage, type MobileAudioInfo, type MobileSearchQuery, type MobileTrack,
   type MobileTrackPage,
 } from '@music-bridge/contracts';
+import { mobileSourceLookupId, parseMobileSourceLookup, parseMobileTrackId } from './local-album-identity.js';
 import { createMobileCatalogCursorCodec, type MobileCatalogCursorQueryScope } from './cursor.js';
 import { mobileContentDiagnosticAsync, mobileContentDiagnosticSync } from './capability-trace.js';
 import { isMobileOwnerCatalogSelectedRequest, isMobileOwnerPrivateResult } from './owner-protocol.js';
@@ -120,7 +121,12 @@ export function createMobileCatalogService(options: {
       if (!checked.ok || checked.value.source !== 'local') return fail(503, 'BUSY');
       const item = mobileProjectSchema(MOBILE_CATALOG_SCHEMAS[isAlbum ? 'Album' : 'Track']!, checked.value as unknown as Parameters<typeof mobileProjectSchema>[1], MOBILE_CATALOG_SCHEMAS) as unknown as MobileAlbum | MobileTrack;
       if (request.albumId !== null && (isAlbum ? item.id !== request.albumId : (item as MobileTrack).albumId !== request.albumId)) return fail(409, 'SOURCE_CHANGED');
-      if (request.itemId !== null && item.id !== request.itemId) return fail(409, 'SOURCE_CHANGED');
+      if (request.itemId !== null && item.id !== request.itemId) {
+        const exact = parseMobileSourceLookup(request.itemId);
+        if (request.operation !== 'getTrack' || !exact || parseMobileTrackId(item.id, options.datasetId)?.trackId !== exact) {
+          return fail(409, 'SOURCE_CHANGED');
+        }
+      }
       return item;
     });
     if (new Set(items.map(item => item.id)).size !== items.length) return fail(409, 'SOURCE_CHANGED');
@@ -204,7 +210,12 @@ export function createMobileCatalogService(options: {
     listAlbums: (query: MobileSearchQuery, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => page('listAlbums', query, p, readOptions) as Promise<MobileAlbumPage>,
     getAlbum: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => detail('getAlbum', id, p, readOptions) as Promise<MobileAlbum>,
     listTracks: (query: MobileSearchQuery, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => page('listTracks', query, p, readOptions) as Promise<MobileTrackPage>,
-    getTrack: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => detail('getTrack', id, p, readOptions) as Promise<MobileTrack>,
+    getTrack: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) => {
+      if (parseMobileSourceLookup(id)) return fail(400, 'INVALID_REQUEST');
+      return detail('getTrack', id, p, readOptions) as Promise<MobileTrack>;
+    },
+    resolveLocalTrack: (id: string, p: MobilePrincipal, readOptions?: { deadlineAtMs?: number; signal?: AbortSignal }) =>
+      detail('getTrack', mobileSourceLookupId(id) ?? id, p, readOptions) as Promise<MobileTrack>,
     async artwork(id: string, rawPrincipal: MobilePrincipal): Promise<MobileOwnerArtworkSnapshot> {
       principal(rawPrincipal); await current(rawPrincipal);
       if (!isMobileId(id)) return fail(400, 'INVALID_REQUEST');

@@ -15,7 +15,7 @@ import type { LocalAlbumSqlMobileQuery, LocalAlbumSqlMobileRow } from '../collec
 import { LocalAlbumReadError } from '../collection/local-album-browser/grouping.js';
 import {
   mobileAlbumId, mobileArtworkId, mobileArtworkRevisionHash, mobileGroupHash, mobileLocalContentDigest,
-  mobileTrackId, parseMobileAlbumId, parseMobileArtworkId, parseMobileTrackId,
+  mobileTrackId, parseMobileSourceLookup, parseMobileAlbumId, parseMobileArtworkId, parseMobileTrackId,
 } from './local-album-identity.js';
 import { MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCatalogRequest, type MobileOwnerCatalogSnapshot,
   type MobileOwnerCatalogSelectedRequest, type MobileOwnerCatalogSelectedSnapshot } from './types.js';
@@ -293,7 +293,11 @@ export function createMobileLocalAlbumProjection(options: {
         legacyEditionId = selected.legacyEditionId;
       }
       if (request.operation === 'getTrack') {
-        const selected = resolveTrack(request.itemId!);
+        const sourceTrackId = parseMobileSourceLookup(request.itemId!);
+        const selected = sourceTrackId ? (() => {
+          const row = single(query({ kind: 'members', trackId: sourceTrackId }));
+          return { row, detail: detailFor(row, null), legacyEditionId: null };
+        })() : resolveTrack(request.itemId!);
         filter = { ...filter, rootId: selected.row.album.rootId, albumKey: selected.row.album.id, trackId: selected.detail.track.id };
         legacyEditionId = selected.legacyEditionId;
       }
@@ -536,9 +540,12 @@ export function createMobileLocalAlbumProjection(options: {
       }
     }
     if (request.operation === 'getTrack') {
-      const identity = parseMobileTrackId(request.itemId!, datasetId); if (!identity) return missing();
+      const rawTrackId = parseMobileSourceLookup(request.itemId!);
+      const identity = parseMobileTrackId(request.itemId!, datasetId);
       let found: { row: MobileProjectionRow; revision: string };
-      if (identity.kind === 'canonical') found = await one(query({ kind: 'members', trackId: identity.trackId, groupHash: identity.groupHash }));
+      if (rawTrackId) found = await one(query({ kind: 'members', trackId: rawTrackId }));
+      else if (!identity) return missing();
+      else if (identity.kind === 'canonical') found = await one(query({ kind: 'members', trackId: identity.trackId, groupHash: identity.groupHash }));
       else {
         const selected = await one(query({ editionId: identity.editionId }));
         found = await one(query({ kind: 'members', rootId: selected.row.album.rootId, albumKey: selected.row.album.id,

@@ -544,6 +544,7 @@ export interface LibraryGovernanceFacetTrackItem {
 }
 
 export interface LibraryGovernanceFacetTrackPage {
+  revision?: string;
   total: number;
   offset: number;
   limit: number;

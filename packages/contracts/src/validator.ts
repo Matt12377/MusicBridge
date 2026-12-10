@@ -32,7 +32,7 @@ import { isLocalLegacyLinksCommand, isLocalLegacyLinksCommandPayload, isLocalLeg
 import { LOCAL_SOURCE_WRITES_BUDGET, isLocalSourceWritesCommand, isLocalSourceWritesCommandPayload, isLocalSourceWritesCommandResult } from './local-source-writes.js';
 import { localSourceWritesDataSnapshot, localSourceWritesRecord } from './local-source-writes-data.js';
 import { isLocalRelocationPlanCommand, isLocalRelocationPlanCommandPayload, isLocalRelocationPlanCommandResult, localRelocationDataSnapshot, localRelocationRecord } from './local-relocation-plan.js';
-import {isMBQueueEditRequest,isMBQueuePlayEntryRequest,isMBEditionQueueRequest} from './mb-queue.js';
+import {isMBListeningQueueRequest,isMBQueueEditRequest,isMBQueuePlayEntryRequest,isMBEditionQueueRequest} from './mb-queue.js';
 import {isAlbumEdition,isLocalExactInteger} from './local-catalog.js';
 import { isLocalPlayAccepted, isLocalQueueIdentity } from './local-play-request.js';
 import { isLocalPlaybackObservationLeaf } from './local-playback-compat.js';
@@ -1053,7 +1053,8 @@ function isAlbumDetail(value: unknown): value is AlbumDetail {
 function isPlaylistSummary(value: unknown): value is PlaylistSummary {
   return (
     isRecord(value) &&
-    hasOnlyKeys(value, ['id', 'name', 'trackCount', 'artworkUrl']) &&
+    hasOnlyKeys(value, ['id', 'name', 'trackCount', 'artworkUrl', 'ownership']) &&
+    (value.ownership === undefined || value.ownership === 'created' || value.ownership === 'collected') &&
     safeString(value.id, 128) &&
     /^\d+$/.test(value.id) &&
     value.id !== '0' &&
@@ -1345,12 +1346,18 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (command === 'playback.setMode') return isPlaybackModeRequest(payload);
   if(command === 'playback.editQueue')return isMBQueueEditRequest(payload);
   if(command === 'playback.playQueueEntry')return isMBQueuePlayEntryRequest(payload);
+  if(command === 'playback.applyListeningQueue')return isMBListeningQueueRequest(payload);
   if(command === 'playback.queueLocalEdition')return isMBEditionQueueRequest(payload);
   if (command === 'playback.playQueueIndex') return isPlaybackQueueIndexPayload(payload);
   if (command === 'roon.library.image') return isRoonImagePayload(payload);
   if (command === 'roon.library.play' || command === 'roon.library.queue') {
     return isRoonTrackActionPayload(payload, command === 'roon.library.play');
   }
+  if (command === 'lyrics.mobileMatch') return isRecord(payload) && hasOnlyKeys(payload, ['action','scope','track','sessionId','candidateId'])
+    && ['read','list','select','revoke'].includes(String(payload.action)) && safeString(payload.scope, 160) && isRecord(payload.track)
+    && isCollectionId(payload.track.id) && isTrackSummary(payload.track, payload.track.id)
+    && (payload.action === 'select' || payload.action === 'revoke' ? safeString(payload.sessionId,128) : payload.sessionId === undefined)
+    && (payload.action === 'select' ? safeString(payload.candidateId,128) : payload.candidateId === undefined);
   if (command === 'lyrics.get') return isLyricsPayload(payload);
   if (command === 'lyrics.display.update') return isRoonDisplayLyricsEvent(payload);
   if (command === 'lyrics.match.select') return isLyricsMatchSelectionPayload(payload);
@@ -2043,6 +2050,10 @@ function isCommandResult(
       return isRecord(value) && hasOnlyKeys(value, ['favorite', 'item']) &&
         typeof value.favorite === 'boolean' &&
         (value.item === undefined || isFavoriteRecord(value.item));
+    case 'lyrics.mobileMatch':
+      return isRecord(value) && hasOnlyKeys(value,['bound','candidates','sessionId','lyrics']) && typeof value.bound === 'boolean'
+        && Array.isArray(value.candidates) && value.candidates.length <= 20 && value.candidates.every(isLocalLyricsMatchCandidate)
+        && (value.sessionId === undefined || safeString(value.sessionId,128)) && (value.lyrics === undefined || isLyricsSnapshot(value.lyrics));
     case 'lyrics.get':
       return isLyricsSnapshot(value);
     case 'lyrics.match.get':
@@ -2081,6 +2092,7 @@ function isCommandResult(
     case 'playback.setMode':
     case 'playback.editQueue':
     case 'playback.playQueueEntry':
+    case 'playback.applyListeningQueue':
     case 'playback.queueLocalEdition':
     case 'playback.playQueueIndex':
     case 'playback.replaceQueue':

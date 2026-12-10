@@ -34,6 +34,14 @@ function expandDataset(value: string): string | null {
 }
 
 /** 与原SQL行逐字同算法；不纳入观测、计数、Owner世代或LRU。 */
+export function mobileSourceLookupId(raw: string): string | null {
+  return uuid(raw) ? 'source-track:' + raw : null;
+}
+export function parseMobileSourceLookup(id: string): string | null {
+  const raw = id.slice('source-track:'.length);
+  return id.startsWith('source-track:') && uuid(raw) ? raw : null;
+}
+
 export function mobileGroupHash(rootId: string, albumKey: string): string {
   if (!uuid(rootId) || !groupKey(albumKey)) return invalid();
   return hash(JSON.stringify([rootId, albumKey]));

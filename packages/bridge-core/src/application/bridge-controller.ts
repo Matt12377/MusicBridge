@@ -1,3 +1,4 @@
+import { mobileLocalContentDigest } from '../mobile/local-album-identity.js';
 import path from 'node:path';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import type { LocalFileLyricsContext } from '../lyrics/coordinator.js';
@@ -6,7 +7,7 @@ import type { LyricsSnapshot } from '@music-bridge/contracts';
 import { safeFileParameters, untestedAudioQuality } from './audio-quality-evidence.js';
 import {isMBQueueNeedsReview,isMBQueueUnavailable} from '../collection/mb-queue-owner-types.js';
 import { logicalQueueEntry, localQueueIdentity } from './mb-queue.js';
-import { isAlbumEdition, isMBQueueEditRequest, type MBQueueRecord, type MBQueueLogicalSource, isMBEditionQueueRequest, type MBEditionQueueRequest, type MBQueueEditRequest } from '@music-bridge/contracts';
+import { isLocalLibraryTrackDetail, isMBListeningQueueRequest, type MBListeningQueueRequest, isAlbumEdition, isMBQueueEditRequest, type MBQueueRecord, type MBQueueLogicalSource, isMBEditionQueueRequest, type MBEditionQueueRequest, type MBQueueEditRequest } from '@music-bridge/contracts';
 import {LocalSourcePreparationError} from './local-source-resolver.js';
 import {DatasetOwnerDispatchError} from '../collection/dataset-owner-protocol.js';
 import { isLocalPlayRequest, isLocalPlayTarget, type LocalPlayTarget, type LocalPlayRequest, type LocalPlayAccepted, type LocalPlaybackObservationLeaf } from '@music-bridge/contracts';
@@ -946,6 +947,80 @@ export class BridgeController {
     if (!captured?.isCurrent() || !isLocalPlayTarget(captured.target)) return null;
     return { core_id: captured.target.core_id, zone_id: captured.target.zone_id };
   }
+  private listeningReplaceIntent = 0;
+  async applyListeningQueue(request: MBListeningQueueRequest): Promise<BridgeState> {
+    if (!isMBListeningQueueRequest(request)) throw this.cancelled();
+    const target = this.dependencies.roon.captureLocalTarget?.();
+    const replacement = this.queueReplacementGeneration;
+    const intent = request.action === 'replace' ? ++this.listeningReplaceIntent : this.listeningReplaceIntent;
+    const epoch = this.commandEpoch;
+    let claimed = false;
+    let edited = false;
+    const check = () => {
+      if (!target?.isCurrent() || target.target.zone_id !== request.zoneId || this.localClosing
+        || intent !== this.listeningReplaceIntent || epoch !== this.commandEpoch
+        || replacement + (claimed ? 1 : 0) !== this.queueReplacementGeneration
+        || (!edited && request.expectedQueueId !== undefined && (this.queueId !== request.expectedQueueId
+          || this.logicalRevision !== request.expectedRevision))) throw this.cancelled();
+    };
+    check();
+    const items: QueueItem[] = [];
+    for (const selected of request.items) {
+      if (selected.source === 'netease') {
+        items.push(normalizeQueueItem({ trackId: selected.trackId, qualityPreference: 'auto' }));
+        continue;
+      }
+      this.assertLocalProtocol();
+      const dataset = this.queueDatasetId;
+      if (!dataset || !this.dependencies.localSources) throw this.cancelled();
+      const detail = await this.dependencies.localSources.dispatch({ version: 1, id: randomUUID(),
+        command: 'localCatalog.trackDetail', payload: { trackId: selected.trackId }, expectedDatasetId: dataset });
+      check();
+      if (!isLocalLibraryTrackDetail(detail) || detail.track.id !== selected.trackId
+          || detail.track.segment !== null || this.queueDatasetId !== dataset
+          || (selected.contentRevision && selected.contentRevision !== 'lc:' + mobileLocalContentDigest(dataset, detail))) throw this.cancelled();
+      const asset = detail.asset;
+      const source: Extract<MBQueueLogicalSource, { kind: 'local_file' }> = {
+        kind: 'local_file', edition: null, snapshot: {
+          sourceKind: 'local_file', trackId: selected.trackId, assetId: asset.id, libraryRootId: asset.libraryRootId,
+          sourceRootId: asset.sourceRootId, rootRevision: asset.rootRevision, fileRevision: asset.fileRevision,
+          locationRevision: asset.locationRevision, selectionRevision: detail.track.selectionRevision, segment: null,
+        },
+      };
+      const meta = detail.metadata.effective;
+      items.push({ entryId: randomUUID(), trackId: selected.trackId, qualityPreference: 'auto',
+        resolvedSource: 'local_file', logicalSource: source, local: localQueueIdentity(source),
+        track: { id: selected.trackId, title: meta.title || '未知曲目', album: meta.album || '',
+          artists: meta.artists?.length ? meta.artists : meta.artist ? [meta.artist] : [] },
+        preflight: { state: 'NEEDS_REVALIDATION', reason: null } });
+    }
+    check();
+    if (request.action !== 'replace') {
+      const next = request.action === 'next';
+      return this.queueContext || this.pendingQueueContexts.size
+        ? this.editContextQueue(items, next, check, () => { edited = true; }) : this.commitQueueEdit(items, next, check, () => { edited = true; });
+    }
+    this.cancelQueueContext();
+    claimed = true;
+    return this.enqueuePlayback(async () => {
+      check();
+      await this.stopActive();
+      check();
+      const queueId = randomUUID();
+      await this.persistQueue(items, request.index, queueId);
+      this.queueId = queueId;
+      this.queue = items;
+      this.queueIndex = request.index;
+      this.queueProjectionDirty = true;
+      edited = true;
+      this.guardCommand();
+      check();
+      await this.startQueueIndex(request.index, false, undefined, true);
+      this.notifyPlaybackChanged();
+      return this.getState();
+    }, true);
+  }
+
   queueLocalEdition(request:MBEditionQueueRequest):Promise<BridgeState> {
     if(!isMBEditionQueueRequest(request))return Promise.reject(this.cancelled());
     if(request.action==='PLAY_NOW')this.cancelQueueContext();
@@ -1767,13 +1842,13 @@ export class BridgeController {
     if (this.nextInsertionCursor !== undefined) this.nextInsertionCursor += prefix;
   }
 
-  private editContextQueue(items: QueueItem[], insert: boolean, assertCurrent:()=>void=()=>undefined): Promise<BridgeState> {
+  private editContextQueue(items: QueueItem[], insert: boolean, assertCurrent:()=>void=()=>undefined, committed:()=>void=()=>undefined): Promise<BridgeState> {
     const context = this.queueContext ?? [...this.pendingQueueContexts].at(-1);
     const epoch = this.commandEpoch;
     const result = this.queueEditTail.then(async () => {
       assertCurrent();
       if (epoch !== this.commandEpoch) throw this.cancelled();
-      if (!context) return this.commitQueueEdit(items, insert,assertCurrent);
+      if (!context) return this.commitQueueEdit(items, insert,assertCurrent,committed);
       await context.ready;assertCurrent();
       return this.contextTask(context, async () => {
         assertCurrent();this.assertQueueContext(context);
@@ -1803,7 +1878,7 @@ export class BridgeController {
           const selected=current?materialized.indexOf(current):-1;
           const slot=insert?this.nextInsertionQueueIndex===this.queueIndex&&this.nextInsertionCursor!==undefined?this.nextInsertionCursor+before.length:selected>=0?selected+1:0:materialized.length;
           const candidate=[...materialized.slice(0,slot),...items,...materialized.slice(slot)];
-          await this.persistQueue(candidate,selected);
+          await this.persistQueue(candidate,selected); committed();
           this.queue=candidate;this.queueIndex=selected;this.queueProjectionDirty=true;this.notifyPlaybackChanged();assertCurrent();this.assertQueueContext(context);
           this.queue=materialized;this.rebaseInsertion(before.length);this.queueIndex=selected;
           context.before = 0; context.after = cursor; context.afterComplete = true;
@@ -1826,13 +1901,13 @@ export class BridgeController {
     this.queueProjectionDirty = true; this.scheduleQueueHydration(items, generation);
   }
 
-  private commitQueueEdit(items: QueueItem[], insert: boolean, assertCurrent:()=>void=()=>undefined): Promise<BridgeState> {
+  private commitQueueEdit(items: QueueItem[], insert: boolean, assertCurrent:()=>void=()=>undefined, committed:()=>void=()=>undefined): Promise<BridgeState> {
     const result=this.queueEditTail.then(()=>this.enqueue(async () => {
       assertCurrent();this.contextCapacity(this.queue.length + items.length);
       const old=this.queue,index=this.queueIndex;
       const slot=insert?this.nextInsertionQueueIndex===index&&this.nextInsertionCursor!==undefined?this.nextInsertionCursor:index>=0?index+1:0:old.length;
       const candidate=[...old.slice(0,slot),...items,...old.slice(slot)];
-      await this.persistQueue(candidate,index);
+      await this.persistQueue(candidate,index); committed();
       this.queue=candidate;this.queueIndex=index;this.cancelNextPreparation();
       if(insert){this.nextInsertionQueueIndex=index;this.nextInsertionCursor=slot+items.length;}
       this.queueProjectionDirty=true;this.notifyPlaybackChanged();assertCurrent();

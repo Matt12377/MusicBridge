@@ -33,6 +33,7 @@ export interface MobileLocalLyricsSnapshot {
 /** 原授权目录中精确版本的同 stem .lrc，只读、不模糊匹配、不搜索 Provider。 */
 export function createMobileContentLocalLyrics(options: {
   collection: CollectionRepository; datasetId: string; assertCurrent(): void;
+  privateLyrics?(trackId: string): string | null;
 }) {
   const { collection, datasetId, assertCurrent } = options;
   function facts(selection: MobileTrackSelection, detail: LocalLibraryTrackDetail): LocalSourceFacts {
@@ -142,7 +143,14 @@ export function createMobileContentLocalLyrics(options: {
         await verifyDirectories(); await media.verify(); check();
         try { await lstat(path.join(root.path, relative)); return sourceChanged(); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        lyrics = { ...selection, status: 'missing', synchronized: false, lines: [] };
+        const text = options.privateLyrics?.(detail.track.id);
+        if (text) {
+          if (Buffer.byteLength(text) > MOBILE_LOCAL_LYRICS_MAX_SOURCE_BYTES) return limited();
+          sidecarHash = digest(text);
+          lyrics = parse(text, selection, sidecarHash);
+        } else {
+          lyrics = { ...selection, status: 'missing', synchronized: false, lines: [] };
+        }
       } else {
         if (metadata.size < 1) return unavailable();
         if (metadata.size > MOBILE_LOCAL_LYRICS_MAX_SOURCE_BYTES) return limited();

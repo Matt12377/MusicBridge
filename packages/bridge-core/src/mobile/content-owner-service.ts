@@ -35,7 +35,7 @@ import {
   type MobileOwnerPrivateRequest, type MobileOwnerPrivateResult,
 } from './types.js';
 import { mobileCapabilitySync, mobileCapabilityReject } from './capability-trace.js';
-import { parseMobileTrackId } from './local-album-identity.js';
+import { mobileSourceLookupId, parseMobileTrackId } from './local-album-identity.js';
 
 export const MOBILE_CONTENT_OWNER_SNAPSHOT_LIMIT = 16;
 export const MOBILE_CONTENT_OWNER_SNAPSHOT_TTL_MS = 15_000;
@@ -75,6 +75,7 @@ interface HeldPlan {
   requestHash: string; plan: MobileContentOwnerReadPlan; query: MobileContentPageScope;
 }
 export interface MobileContentOwnerServiceOptions {
+  privateLyrics?(trackId: string): string | null;
   collection: CollectionRepository; datasetId: string; ownerEpoch: string; assertCurrent(): void;
   /** 原唯一 Owner 的目录投影；结构读取沿原隔离端口，提交围栏仍同步核同一修订作者。 */
   catalog: {
@@ -543,7 +544,8 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     const selected = await localTrack(req.selection, req.scope), revision = selected.revision;
     const controller = new AbortController(); controllers.add(controller);
     try {
-      const reader = createMobileContentLocalLyrics({ collection, datasetId, assertCurrent: () => checkScope(req.scope) });
+      const reader = createMobileContentLocalLyrics({ collection, datasetId, assertCurrent: () => checkScope(req.scope),
+        ...(options.privateLyrics ? { privateLyrics: options.privateLyrics } : {}) });
       const proof: MobileLocalLyricsSnapshot = await reader.read(req.selection, selected.track, selected.detail, controller.signal);
       checkScope(req.scope); if (libraryRevision() !== revision) return changed();
       controllers.delete(controller); reserveSlot(); const snapshotId = randomUUID();
@@ -579,8 +581,22 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
       return { kind: 'content-album', datasetId, ownerEpoch, libraryRevision: selected.revision, album: selected.album };
     }
     if (req.action === 'playlist-manage') {
+      const tracks: MobileTrack[] = [];
+      if (req.mutation.kind === 'import-smart') {
+        const revision = libraryRevision();
+        for (const id of req.mutation.trackIds) {
+          const itemId = mobileSourceLookupId(id);
+          if (!itemId) return invalid();
+          const result = await catalogRead({ operation: 'getTrack', offset: 0, limit: 1, q: '', albumId: null, itemId, expectedRevision: revision }, req.scope);
+          const track = mobileCatalogResponseSnapshot('track', result.items[0]);
+          if (!track.ok || track.value.source !== 'local' || parseMobileTrackId(track.value.id, datasetId)?.trackId !== id
+            || collection.localCatalog.trackDetail(id).track.segment || result.libraryRevision !== revision) return changed();
+          tracks.push(track.value);
+        }
+        if (libraryRevision() !== revision) return changed();
+      }
       const { loaded } = domain(req.scope);
-      const outcome = applyMobilePlaylistManageMutation(loaded.state, req.scope, req.mutation, limits);
+      const outcome = applyMobilePlaylistManageMutation(loaded.state, req.scope, req.mutation, limits, tracks);
       if (outcome.changed) {
         const commitId = randomUUID();
         const saved = initialized().save({

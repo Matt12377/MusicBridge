@@ -418,6 +418,22 @@ export function parsePlaylistSummaries(response: unknown): PlaylistSummary[] {
     .filter((item): item is PlaylistSummary => item !== undefined);
 }
 
+export function parseUserPlaylistPage(response: unknown, limit: number, accountId: string) {
+  const body = bodyOf(response);
+  const rows = Array.isArray(body.playlist) ? body.playlist : Array.isArray(body.playlists) ? body.playlists : [];
+  const ownership = new Map<string, 'created' | 'collected'>();
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const id = safeId(row.id), creator = isRecord(row.creator) ? safeId(row.creator.userId) : undefined;
+    if (id && (creator || typeof row.subscribed === 'boolean')) ownership.set(id, creator ? (creator === accountId ? 'created' : 'collected') : row.subscribed ? 'collected' : 'created');
+  }
+  const items = parsePlaylistSummaries(response).map(item => {
+    const role = ownership.get(item.id);
+    return role ? { ...item, ownership: role } : item;
+  });
+  return { items, consumed: rows.length, more: typeof body.more === 'boolean' ? body.more : rows.length >= limit };
+}
+
 export function parseAccountId(response: unknown): string {
   const body = bodyOf(response);
   responseBodyCode(body, 'user account');

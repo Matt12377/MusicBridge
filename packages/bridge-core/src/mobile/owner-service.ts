@@ -10,6 +10,7 @@ import { isMobileOwnerPrivateRequest, isMobileOwnerPrivateResult } from './owner
 import { createMobileSealedStateStore } from './sealed-state-store.js';
 import { createMobilePlaybackHistoryOwnerStore } from './playback-history-owner-store.js';
 import { catalogTraceStep, catalogTraceAsync, catalogTraceEvent } from './catalog-private-trace.js';
+import { parseMobileSourceLookup } from './local-album-identity.js';
 import { createMobileLocalAlbumProjection, type MobileLocalAlbums } from './local-album-projection.js';
 import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { MobileAuthPersistenceError, MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCatalogRequest, type MobileOwnerCatalogSnapshot, type MobileOwnerPrivateRequest, type MobileOwnerPrivateResult } from './types.js';
@@ -161,7 +162,14 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
     const albums = request.operation === 'listAlbums' || request.operation === 'getAlbum';
     let editionId = request.albumId === null ? null : identifiers(request.albumId, 'la', 1)[0]!, trackId: string | null = null;
     if (request.operation === 'getAlbum') editionId = identifiers(request.itemId!, 'la', 1)[0]!;
-    if (request.operation === 'getTrack') { const ids = identifiers(request.itemId!, 'lt', 2); trackId = ids[0]!; editionId = ids[1]!; }
+    if (request.operation === 'getTrack') {
+      trackId = parseMobileSourceLookup(request.itemId!);
+      if (!trackId) {
+        const ids = identifiers(request.itemId!, 'lt', 2);
+        trackId = ids[0]!;
+        editionId = ids[1]!;
+      }
+    }
     const candidates = collection.localCatalog.privateMobileCandidates({ kind: albums ? 'albums' : 'tracks', offset: request.offset, limit: request.limit, query: request.q, editionId, trackId });
     if (candidates.total > 300000) throw new MobileServiceError(503, 'CONTENT_LIMIT_EXCEEDED');
     if (request.operation.startsWith('get') && candidates.total !== 1) return missing();

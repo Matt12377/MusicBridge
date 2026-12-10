@@ -1,6 +1,8 @@
+import { parseMobileTrackId } from '../../../../packages/bridge-core/src/mobile/local-album-identity.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { access, realpath, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { dialog, type BrowserWindow } from 'electron';
@@ -8,7 +10,7 @@ import {
   isMobileId, mobileContentRequestSnapshot,
   type MobileFavoriteAlbumRecord, type MobileFavoriteAlbumState,
   type MobilePersonalPlaylistReceipt, type MobilePersonalPlaylistRecord,
-  type MobileTrack, type MobileTrackSelection,
+  type MobileTrack, type MobileTrackSelection, type SmartPlaylistCommandPayloads,
 } from '@music-bridge/contracts';
 import type { createMainMobileContentPort } from './mobile-content-port.js';
 import type { MobilePrincipal } from '../../../../packages/bridge-core/src/mobile/types.js';
@@ -75,7 +77,7 @@ export function createDesktopPersonalContentService(options: {
   getDataDirectory?: () => string | null;
   resolveLocalTrackFilePath?: (trackId: string) => string | null;
 }) {
-  function resolveLocalPathsBatch(trackIds: readonly string[]): Map<string, { filePath: string; startMs?: number; endMs?: number }> {
+  async function resolveLocalPathsBatch(trackIds: readonly string[]): Promise<Map<string, { filePath: string; startMs?: number; endMs?: number }>> {
     const out = new Map<string, { filePath: string; startMs?: number; endMs?: number }>();
     if (trackIds.length === 0) return out;
     if (options.resolveLocalTrackFilePath) {
@@ -110,7 +112,10 @@ export function createDesktopPersonalContentService(options: {
           if (rootObj.authorized !== true || typeof rootObj.path !== 'string' || !rootObj.path) continue;
           const rootPath = path.resolve(rootObj.path);
           const fullPath = path.resolve(rootPath, row.relative);
-          if (fullPath !== rootPath && !fullPath.startsWith(rootPath + path.sep)) continue;
+          if (!fullPath.startsWith(rootPath + path.sep)) continue;
+          const [authorizedRoot, actual] = await Promise.all([realpath(rootPath), realpath(fullPath)]);
+          if (!actual.startsWith(authorizedRoot + path.sep) || !(await stat(actual)).isFile()) continue;
+          await access(actual, constants.R_OK);
           let startMs: number | undefined;
           let endMs: number | undefined;
           if (row.trackData) {
@@ -150,7 +155,8 @@ export function createDesktopPersonalContentService(options: {
     const items: MobileTrack[] = [];
     let cursor: string | undefined;
     let playlist: MobilePersonalPlaylistRecord | undefined;
-    for (let page = 0; page < 40; page++) {
+    const cursors = new Set<string>();
+    for (;;) {
       const snap = await ctx.contentPort.content.dispatch({
         operation: 'listPersonalPlaylistTracks',
         scope,
@@ -172,6 +178,8 @@ export function createDesktopPersonalContentService(options: {
       playlist = body.playlist;
       items.push(...body.items);
       if (!body.nextCursor) break;
+      if (!body.items.length || cursors.has(body.nextCursor)) throw new Error('歌单分页已变化，请刷新后重试。');
+      cursors.add(body.nextCursor);
       cursor = body.nextCursor;
     }
     if (!playlist) throw new Error('歌单曲目读取失败。');
@@ -179,7 +187,17 @@ export function createDesktopPersonalContentService(options: {
   }
 
   return {
-    async handle(raw: unknown): Promise<DesktopPersonalContentResult> {
+    async saveSmartPlaylist(request: SmartPlaylistCommandPayloads['smartPlaylist.saveToPersonalPlaylist']) {
+      const ctx = options.getContext();
+      if (!ctx) return null;
+      const playlistId = randomUUID(), title = request.name.trim(), ids = [...new Set(request.trackIds)];
+      const reply = await ctx.contentPort.playlistManage(makeDesktopPrincipal(ctx), {
+        kind: 'import-smart', playlistId, title, description: request.description?.trim() ?? '', trackIds: ids,
+      }, AbortSignal.timeout(100_000));
+      if (reply.kind !== 'receipt') throw new Error('歌单保存未获确认。');
+      return { playlistId, name: title, savedCount: reply.receipt.playlist.trackCount, skippedCount: request.trackIds.length - ids.length };
+    },
+    async handle(raw: unknown, requester?: MobilePrincipal, signal?: AbortSignal): Promise<DesktopPersonalContentResult> {
       if (!isPlainObject(raw) || typeof raw.action !== 'string') {
         throw new Error('无效的个人内容请求。');
       }
@@ -211,7 +229,8 @@ export function createDesktopPersonalContentService(options: {
         return { available: false, reason: UNAVAILABLE_REASON };
       }
       const controller = new AbortController();
-      const principal = makeDesktopPrincipal(ctx);
+      if (requester && (raw.action !== 'exportPlaylistM3u8' || requester.datasetId !== ctx.datasetId || requester.serverId !== ctx.serverId)) throw new Error('歌单连接已变化。');
+      const principal = requester ?? makeDesktopPrincipal(ctx);
       const scope = await ctx.contentPort.resolveScope(principal, controller.signal);
 
       switch (raw.action) {
@@ -470,25 +489,26 @@ export function createDesktopPersonalContentService(options: {
               filters: [{ name: 'M3U8 播放列表', extensions: ['m3u8'] }],
             });
           if (save.canceled || !save.filePath) {
-            return { available: true, action: 'exported', exported: false, trackCount: loaded.items.length };
+            return { available: true, action: 'exported', exported: false, trackCount: 0 };
           }
           const localIds = loaded.items
             .filter(t => t.source === 'local')
-            .map(t => t.sourceItemId || t.id)
+            .map(t => parseMobileTrackId(t.id, ctx.datasetId)?.trackId ?? t.sourceItemId ?? t.id)
             .filter((v): v is string => typeof v === 'string' && v.length > 0);
-          const localPathMap = resolveLocalPathsBatch(localIds);
+          const localPathMap = await resolveLocalPathsBatch(localIds);
 
-          const lines = ['#EXTM3U', `#PLAYLIST:${loaded.playlist.title}`];
+          const oneLine = (value: string): string => value.replace(/[\r\n\0]+/gu, ' ');
+          const lines = ['#EXTM3U', `#PLAYLIST:${oneLine(loaded.playlist.title)}`];
           let resolvedLocalCount = 0;
           let unresolvedCount = 0;
           for (const track of loaded.items) {
             const sec = track.durationMs && track.durationMs > 0 ? Math.round(track.durationMs / 1000) : -1;
             const artist = track.artists.join(' / ') || 'Unknown Artist';
-            const localKey = track.source === 'local' ? (track.sourceItemId || track.id) : '';
+            const localKey = track.source === 'local' ? (parseMobileTrackId(track.id, ctx.datasetId)?.trackId ?? track.sourceItemId ?? track.id) : '';
             const resolved = localKey ? localPathMap.get(localKey) : undefined;
-            if (resolved) {
+            if (resolved && !/[\r\n\0]/u.test(resolved.filePath)) {
               // F08: 已授权本地曲目导出标准 POSIX 绝对路径，第三方播放器可直接打开播放
-              lines.push(`#EXTINF:${sec},${artist} - ${track.title}`);
+              lines.push(`#EXTINF:${sec},${oneLine(artist)} - ${oneLine(track.title)}`);
               if (resolved.startMs !== undefined) {
                 lines.push(`#EXT-X-MOUSA-SEGMENT:startMs=${resolved.startMs}${resolved.endMs !== undefined ? `,endMs=${resolved.endMs}` : ''}`);
               }
@@ -496,13 +516,15 @@ export function createDesktopPersonalContentService(options: {
               resolvedLocalCount += 1;
             } else {
               // 云端或暂不可定位本地文件的条目明确注释说明，绝不写入无法解析的私有 mousa:// 伪地址
-              lines.push(`#EXT-X-MOUSA-UNAVAILABLE:${track.source} | ${artist} - ${track.title}（云端曲目或本地授权路径不可用，无法由外部播放器直接读取）`);
+              lines.push(`#EXT-X-MOUSA-UNAVAILABLE:${track.source} | ${oneLine(artist)} - ${oneLine(track.title)}（云端曲目或本地授权路径不可用，无法由外部播放器直接读取）`);
               unresolvedCount += 1;
             }
           }
           if (unresolvedCount > 0 && resolvedLocalCount === 0) {
             lines.push('#EXT-X-MOUSA-NOTE:该歌单当前无可导出的本地授权文件路径。');
           }
+          signal?.throwIfAborted();
+          await ctx.contentPort.assertScope(scope);
           await writeFile(save.filePath, lines.join('\n') + '\n', 'utf8');
           return { available: true, action: 'exported', exported: true, trackCount: resolvedLocalCount };
         }

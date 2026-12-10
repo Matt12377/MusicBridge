@@ -25,6 +25,7 @@ import {
   parsePlaylistDetailHeader,
   parsePlaylistTrackIds,
   parsePlaylistSummaries,
+  parseUserPlaylistPage,
   parsePlaylistTrackPage,
   parseSearchPage,
   parseArtistSearchPage,
@@ -856,14 +857,18 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
       const accountId = await this.getAccountId(cookie);
       const userPlaylist = this.api.user_playlist;
       if (!userPlaylist) throw this.libraryApiUnavailable();
-      return parsePlaylistSummaries(
-        await userPlaylist({
-          uid: accountId,
-          limit: MAX_LIBRARY_PAGE_LIMIT,
-          offset: 0,
-          cookie,
-        }),
-      );
+      const lists = new Map<string, PlaylistSummary>();
+      let offset = 0;
+      while (true) {
+        const raw = await userPlaylist({ uid: accountId, limit: MAX_LIBRARY_PAGE_LIMIT, offset, cookie });
+        if (this.requireCookie() !== cookie) throw this.libraryApiUnavailable();
+        const page = parseUserPlaylistPage(raw, MAX_LIBRARY_PAGE_LIMIT, accountId);
+        const before = lists.size;
+        for (const item of page.items) lists.set(item.id, item);
+        if (!page.more) return [...lists.values()];
+        if (!page.consumed || lists.size === before) throw this.libraryApiUnavailable();
+        offset += page.consumed;
+      }
     } catch (error) {
       throw this.libraryError(error, 'user playlists');
     }

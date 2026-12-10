@@ -70,6 +70,7 @@ export interface DailyRecommendationsSnapshot {
 }
 
 export interface PlaylistSummary {
+  ownership?: 'created' | 'collected'
   id: string
   name: string
   trackCount: number

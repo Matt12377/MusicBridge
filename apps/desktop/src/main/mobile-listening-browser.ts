@@ -1,0 +1,131 @@
+import {
+  MOUSA_LOCAL_CHANNELS, isMousaLocalChannelId, type IpcCommand, type IpcCommandPayloads, type IpcCommandResults,
+} from '@music-bridge/contracts';
+import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js';
+
+type Read = <C extends IpcCommand>(command: C, payload: IpcCommandPayloads[C]) => Promise<IpcCommandResults[C]>;
+
+interface ListeningRow {
+  id: string;
+  title: string;
+  detail?: string | undefined;
+  kind?: string | undefined;
+  source?: 'local' | 'netease';
+  artist?: string | undefined;
+  album?: string | undefined;
+  version?: string | undefined;
+  format?: string | undefined;
+  count?: number;
+}
+
+export interface ListeningPage {
+  title: string;
+  rows: ListeningRow[];
+  total: number | null;
+  next: number | null;
+  revision?: string | undefined;
+  conditions?: string[];
+  languages?: { code: string; label: string; trackCount: number }[];
+  genres?: { code: string; label: string; trackCount: number; subGenres: readonly { code: string; label: string; trackCount: number }[] }[];
+}
+
+function invalid(): never { throw new MobileServiceError(400, 'INVALID_REQUEST'); }
+
+export async function browseListening(query: ReadonlyMap<string, string>, read: Read): Promise<ListeningPage> {
+  const kind = query.get('kind');
+  const id = query.get('id') ?? '';
+  const q = query.get('q')?.trim() ?? '';
+  const offset = Number(query.get('offset') ?? '0');
+  const limit = 60;
+  if (q.length > 200 || id.length > 200 || !Number.isSafeInteger(offset) || offset < 0) return invalid();
+  const page = { offset, limit };
+  const slice = (title: string, rows: ListeningRow[], revision?: string): ListeningPage => ({
+    title, rows: rows.slice(offset, offset + limit), total: rows.length,
+    next: offset + limit < rows.length ? offset + limit : null, ...(revision ? { revision } : {}),
+  });
+  if (kind === 'channels') {
+    const previews = await read('mousaDaily35.getLocalChannelPreviews', {});
+    return slice('本地精选频道', MOUSA_LOCAL_CHANNELS.map(channel => ({
+      id: channel.id, kind: 'channel', title: channel.title, detail: channel.subtitle,
+      count: previews.channels.find(item => item.channelId === channel.id)?.totalMatched ?? 0,
+    })));
+  }
+  if (kind === 'channel') {
+    if (!isMousaLocalChannelId(id)) return invalid();
+    const result = await read('mousaDaily35.getLocalChannel', { channelId: id });
+    return slice(result.channel.title, result.items.flatMap(({ recording, localTrackId, audioFormat, reasonText }) => {
+      const source = recording.sources.find(s => s.sourceKind === 'local' && (s.sourceEntityId === localTrackId || s.trackId === localTrackId));
+      if (source?.isCueSegment) return [];
+      return [{ source: 'local', id: localTrackId, title: recording.title, artist: recording.artists.join(' / '),
+        album: recording.album, version: source?.editionLabel ?? recording.versionMarkers.join(' · '), format: audioFormat, detail: reasonText }];
+    }), [result.generatedDate, result.seedSalt].join('/'));
+  }
+  if (kind === 'genres') {
+    const language = query.get('language') || undefined, primaryGenre = query.get('genre') || undefined, subGenre = query.get('sub') || undefined;
+    if ([language, primaryGenre, subGenre].some(value => value && value.length > 100)) return invalid();
+    const filters = { ...(language ? { language } : {}), ...(primaryGenre ? { primaryGenre } : {}) };
+    const [facets, result] = await Promise.all([
+      read('libraryGovernance.getGenreFacets', filters),
+      read('libraryGovernance.listTracksByFacet', { ...page, ...filters, ...(subGenre ? { subGenre } : {}), ...(q ? { query: q } : {}) }),
+    ]);
+    return { title: '流派与语种', total: result.total, next: offset + result.items.length < result.total ? offset + result.items.length : null,
+      languages: [...facets.languages], genres: [...facets.genres], revision: result.revision,
+      rows: result.items.map(t => ({ source: 'local', id: t.trackId, title: t.title, artist: t.artist, album: t.album, format: t.audioFormat })) };
+  }
+  if (kind === 'netease') {
+    const lists = await read('library.playlists', {});
+    return slice('我的网易云歌单', lists.map(p => ({ id: p.id, title: p.name, count: p.trackCount, kind: 'netease-list', detail: p.ownership === 'created' ? '我创建的' : p.ownership === 'collected' ? '我收藏的' : undefined })));
+  }
+  if (kind === 'netease-list') {
+    if (!/^[1-9][0-9]{0,31}$/.test(id)) return invalid();
+    const result = await read('library.playlist', { playlistId: id, page });
+    return { title: result.name, total: result.tracks.total, next: result.tracks.hasMore ? offset + result.tracks.items.length : null,
+      revision: result.snapshotVersion, rows: result.tracks.items.map(t => ({
+        source: 'netease', id: t.id, title: t.title, artist: t.artists.join(' / '), album: t.album, version: t.version, format: t.format,
+      })) };
+  }
+  if (kind === 'legacy-smart') {
+    const result = await read('smartPlaylist.legacy', {});
+    return slice('旧版 Mac 智能歌单', result.items.map(row => ({ ...row, kind: 'legacy-import' })));
+  }
+  if (kind === 'smart') {
+    if (!q) return slice('智能歌单', []);
+    const seed = Number(query.get('seed') ?? 0);
+    if (!Number.isSafeInteger(seed) || seed < 0 || seed > 0x7fffffff || offset) return invalid();
+    const result = await read('smartPlaylist.generateDraft', { query: q, limit: 35, shuffleSeed: seed });
+    const intent = result.intent;
+    const conditions = [intent.canonicalArtist ?? intent.artist, intent.yearFrom && String(intent.yearFrom),
+      intent.yearTo && String(intent.yearTo), intent.language, intent.primaryGenre, intent.subGenre,
+      intent.versionFilter, intent.audioFormatFilter, ...intent.vibeKeywords].filter((s): s is string => typeof s === 'string' && !!s);
+    return { ...slice(intent.suggestedTitle, result.tracks.map(t => ({
+      id: t.localTrackId ?? t.neteaseTrackId ?? t.trackId, source: t.sourceKind, title: t.title, artist: t.artist,
+      album: t.album, version: t.editionLabel, format: t.audioFormat, detail: t.matchReasons.join(' · '),
+    }))), conditions, revision: result.draftId };
+  }
+  if (kind === 'roon-favorites') {
+    const result = await read('favorites.list', { page });
+    return { title: 'Roon 收藏', total: result.total, next: result.hasMore ? offset + result.items.length : null,
+      rows: result.items.map(t => ({ id: t.favoriteId, kind: 'favorite-' + t.kind, title: t.title, artist: t.artist, album: t.album, version: t.version })) };
+  }
+  const root = { 'roon-albums': 'roon.library.albums', 'roon-artists': 'roon.library.artists',
+    'roon-genres': 'roon.library.genres', 'roon-playlists': 'roon.library.playlists' } as const;
+  const child = { 'roon-album': 'roon.library.album', 'roon-artist': 'roon.library.artist',
+    'roon-genre': 'roon.library.genre', 'roon-playlist': 'roon.library.playlist' } as const;
+  const roonPage = async () => {
+    if (kind && Object.hasOwn(root, kind)) return read(root[kind as keyof typeof root], { page });
+    if (kind && Object.hasOwn(child, kind) && /^musicbridge-v2-entity-[a-f0-9-]{36}$/.test(id)) {
+      return read(child[kind as keyof typeof child], { reference: id, page });
+    }
+    if (kind === 'roon-search' && q) {
+      const filter = query.get('type');
+      return read('roon.library.search', { query: q, page, ...(filter === 'artist' || filter === 'track' || filter === 'album' ? { kind: filter } : {}) });
+    }
+    return invalid();
+  };
+  const result = await roonPage();
+  return { title: 'Roon 曲库', total: result.total ?? null,
+    next: result.hasMore === true || (result.hasMore === undefined && result.total !== undefined && offset + result.items.length < result.total)
+      ? result.nextOffset ?? offset + result.items.length : null, revision: result.sourceEpoch,
+    rows: result.items.map(t => ({ id: t.reference, kind: 'roon-' + t.kind, title: t.title, detail: t.subtitle,
+      artist: t.artist, album: t.album, version: t.version, format: t.format })) };
+}

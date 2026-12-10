@@ -89,6 +89,8 @@ export interface SmartPlaylistDraftResult {
 }
 
 export interface SmartPlaylistCommandPayloads {
+  'smartPlaylist.legacy': Record<string, never>;
+  'smartPlaylist.legacyTracks': { playlistId: string };
   'smartPlaylist.generateDraft': {
     query: string;
     limit?: number;
@@ -103,6 +105,8 @@ export interface SmartPlaylistCommandPayloads {
 }
 
 export interface SmartPlaylistCommandResults {
+  'smartPlaylist.legacy': { items: { id: string; title: string; count: number }[] };
+  'smartPlaylist.legacyTracks': { id: string; title: string; trackIds: string[] };
   'smartPlaylist.generateDraft': SmartPlaylistDraftResult;
   'smartPlaylist.saveToPersonalPlaylist': {
     playlistId: string;
@@ -115,6 +119,7 @@ export interface SmartPlaylistCommandResults {
 export type SmartPlaylistCommand = keyof SmartPlaylistCommandPayloads;
 
 export const SMART_PLAYLIST_IPC_COMMANDS: readonly SmartPlaylistCommand[] = [
+  'smartPlaylist.legacy', 'smartPlaylist.legacyTracks',
   'smartPlaylist.generateDraft',
   'smartPlaylist.saveToPersonalPlaylist',
 ] as const;
@@ -130,6 +135,8 @@ export function isSmartPlaylistCommand(command: string): command is SmartPlaylis
 export function isSmartPlaylistCommandPayload(command: SmartPlaylistCommand, payload: unknown): boolean {
   if (!isRecord(payload)) return false;
   switch (command) {
+    case 'smartPlaylist.legacy': return Object.keys(payload).length === 0;
+    case 'smartPlaylist.legacyTracks': return Object.keys(payload).length === 1 && typeof payload.playlistId === 'string' && /^smart-[a-f0-9-]{36}$/.test(payload.playlistId);
     case 'smartPlaylist.generateDraft':
       return typeof payload.query === 'string'
         && payload.query.trim().length >= 2
@@ -152,6 +159,8 @@ export function isSmartPlaylistCommandPayload(command: SmartPlaylistCommand, pay
 export function isSmartPlaylistCommandResult(command: SmartPlaylistCommand, value: unknown): boolean {
   if (!isRecord(value)) return false;
   switch (command) {
+    case 'smartPlaylist.legacy': return Array.isArray(value.items) && value.items.length <= 100 && value.items.every(item => isRecord(item) && typeof item.id === 'string' && typeof item.title === 'string' && Number.isSafeInteger(item.count));
+    case 'smartPlaylist.legacyTracks': return typeof value.title === 'string' && typeof value.id === 'string' && Array.isArray(value.trackIds) && value.trackIds.length <= 200 && value.trackIds.every(id => typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id));
     case 'smartPlaylist.generateDraft':
       return typeof value.draftId === 'string' && isRecord(value.intent) && Array.isArray(value.tracks);
     case 'smartPlaylist.saveToPersonalPlaylist':

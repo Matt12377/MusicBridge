@@ -394,6 +394,7 @@ export function applyMobileContentMutation(raw: MobileContentState, rawInput: Mo
 }
 
 export type MobilePlaylistManageInput =
+  | { kind: 'import-smart'; playlistId: string; title: string; description: string; trackIds: string[]; expectedAccountDomain?: string }
   | { kind: 'update'; playlistId: string; expectedRevision: string; draft: { title: string; icon: string; description: string }; expectedAccountDomain?: string }
   | { kind: 'remove-track'; playlistId: string; expectedRevision: string; selection: MobileTrackSelection; expectedAccountDomain?: string }
   | { kind: 'reorder-tracks'; playlistId: string; expectedRevision: string; orderedSelections: MobileTrackSelection[]; expectedAccountDomain?: string }
@@ -408,13 +409,35 @@ export function applyMobilePlaylistManageMutation(
   rawScope: Readonly<MobileContentScope>,
   mutation: MobilePlaylistManageInput,
   limits: MobileContentStateLimits,
+  resolvedTracks?: readonly MobileTrack[],
 ): { state: MobileContentState; reply: MobilePlaylistManageReply; changed: boolean } {
   const state = captureMobileContentState(rawState, limits);
   const scope = captureMobileContentScope(rawScope);
   if (scope.serverId !== state.serverId || scope.datasetId !== state.datasetId) return changedSource();
   if (mutation.expectedAccountDomain !== undefined && mutation.expectedAccountDomain !== scope.accountDomain) return changedSource();
   const working = captureData(state, limits) as unknown as MobileContentState;
-  const domain = working.domains.find(value => value.accountDomain === scope.accountDomain);
+  let domain = working.domains.find(value => value.accountDomain === scope.accountDomain);
+  if (mutation.kind === 'import-smart') {
+    if (!domain) { domain = emptyDomain(scope.accountDomain); working.domains.push(domain); }
+    const existing = domain.playlists.find(p => p.playlist.playlistId === mutation.playlistId);
+    const draft = mapMobilePersonalPlaylistDraft({ title: mutation.title, description: mutation.description, icon: 'sparkles' });
+    if (!draft.ok || !resolvedTracks || resolvedTracks.length !== mutation.trackIds.length || !resolvedTracks.length) return invalid();
+    if (existing && (existing.playlist.title !== draft.value.title || existing.tracks.length !== resolvedTracks.length
+      || existing.tracks.some((track, i) => mobileTrackIdentity(track) !== mobileTrackIdentity(resolvedTracks[i]!)))) {
+      throw new MobileServiceError(409, 'IDEMPOTENCY_CONFLICT');
+    }
+    const item = existing ?? { version: 1, tracks: [...resolvedTracks], playlist: {
+      playlistId: mutation.playlistId, ...draft.value, trackCount: resolvedTracks.length, coverArtworkId: resolvedTracks[0]?.artworkId ?? null,
+      playlistRevision: revision(state, scope.accountDomain, 'playlist', 1, mutation.playlistId),
+    } };
+    if (!existing) {
+      domain.playlists.push(item); domain.collectionVersion = next(domain.collectionVersion);
+      working.revision = next(working.revision);
+    }
+    const result = captureMobileContentState(working, limits);
+    return freeze({ state: result, changed: !existing, reply: { kind: 'receipt', receipt: { accountDomain: scope.accountDomain,
+      collectionRevision: revision(state, scope.accountDomain, 'collection', domain.collectionVersion), playlist: item.playlist } } });
+  }
   if (!domain) throw new MobileServiceError(404, 'SOURCE_CHANGED');
 
   const index = domain.playlists.findIndex(p => p.playlist.playlistId === mutation.playlistId);

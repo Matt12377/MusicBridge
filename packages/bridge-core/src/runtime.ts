@@ -148,6 +148,8 @@ import {
   createLyricsRequestContext,
 } from './lyrics/coordinator.js';
 import { isLocalSourceLyricsSnapshot } from './collection/local-source-ticket-types.js';
+import { createMobileLyricsMatcher } from './lyrics-matching/mobile-matcher.js';
+import { LYRICS_MATCH_ALGORITHM_VERSION } from './lyrics-matching/index.js';
 import { LyricsMatchResolver } from './lyrics-matching/resolver.js';
 import { LocalLyricsManualMatchController } from './lyrics-matching/manual-controller.js';
 import {
@@ -247,11 +249,13 @@ export interface CoreRuntime {
   generateSmartPlaylistDraft?(
     request: import('@music-bridge/contracts').IpcCommandPayloads['smartPlaylist.generateDraft'],
   ): Promise<import('@music-bridge/contracts').SmartPlaylistDraftResult>;
+  legacySmartPlaylists?(): { id: string; title: string; trackIds: string[] }[];
   saveSmartPlaylistDraft?(
     request: import('@music-bridge/contracts').IpcCommandPayloads['smartPlaylist.saveToPersonalPlaylist'],
   ): Promise<import('@music-bridge/contracts').SmartPlaylistCommandResults['smartPlaylist.saveToPersonalPlaylist']>;
   getLyrics(trackId: string): Promise<LyricsSnapshot>;
   updateRoonDisplayLyrics(event: RoonDisplayLyricsEvent): Promise<{ applied: boolean }>;
+  mobileLyricsMatch?(request: import('@music-bridge/contracts').IpcCommandPayloads['lyrics.mobileMatch']): Promise<import('@music-bridge/contracts').IpcCommandResults['lyrics.mobileMatch']>;
   getLocalLyricsMatch(): LocalLyricsMatchSnapshot;
   selectLocalLyricsMatch(matchSessionId: string, candidateId: string): Promise<LocalLyricsMatchSnapshot>;
   revokeLocalLyricsMatch(): Promise<LocalLyricsMatchSnapshot>;
@@ -261,6 +265,7 @@ export interface CoreRuntime {
   restoreLogicalQueue?(): Promise<void>;
   playbackEditLogicalQueue?(request: import('@music-bridge/contracts').MBQueueEditRequest): Promise<PlaybackSnapshot>;
   playbackPlayQueueEntry?(request:import('@music-bridge/contracts').MBQueuePlayEntryRequest):Promise<PlaybackSnapshot>;
+  applyListeningQueue?(request: import('@music-bridge/contracts').MBListeningQueueRequest): Promise<PlaybackSnapshot>;
   playbackQueueLocalEdition?(request:import('@music-bridge/contracts').MBEditionQueueRequest):Promise<PlaybackSnapshot>;
   playbackPlayLocal?(request: import('@music-bridge/contracts').LocalPlayRequest): Promise<import('@music-bridge/contracts').LocalPlayAccepted | import('@music-bridge/contracts').LocalSourceUnsupported>;
   getLocalPlayReceipt?(request: import('@music-bridge/contracts').LocalPlayRequest): import('@music-bridge/contracts').LocalPlayReceipt;
@@ -1607,6 +1612,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     localFile: {
       isCurrent: context => controller.isCurrentLocalLyrics(context),
       read: async context => {
+        if (context.signature) {
+          const binding = await lyricsMatchRepository.get(context.signature.key, LYRICS_MATCH_ALGORITHM_VERSION);
+          if (binding?.source === 'MANUAL') {
+            const chosen = await withProviderRecovery(() => netease.getLyrics(binding.neteaseTrackId)).catch(() => null);
+            if (chosen?.status === 'ready' && controller.isCurrentLocalLyrics(context)) return chosen;
+          }
+        }
         const local = await controller.readLocalLyrics(context);
         if (local.status !== 'unavailable') return local;
         const cached = libraryGovernance?.getCachedLyricsSnapshot(context.localTrackId);
@@ -2155,6 +2167,20 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       }
       return { applied: true };
     },
+    mobileLyricsMatch: createMobileLyricsMatcher(lyricsMatchRepository, {
+      get configured() { return netease.configured; },
+      searchTracks: (query, page) => withProviderRecovery(() => netease.searchTracks(query, page)),
+      getLyrics: id => withProviderRecovery(() => netease.getLyrics(id)),
+    }, trackId => {
+      const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
+      return ctx?.kind === 'local-file' && ctx.localTrackId === trackId ? ctx.signature : undefined;
+    }, async signature => {
+      lyricsResolver.invalidate(signature.key);
+      const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
+      if (ctx?.kind === 'local-file' && ctx.signature?.key === signature.key) {
+        await lyrics.reloadActiveLocalLyrics({ ...ctx, signature, manualEligible: true });
+      }
+    }),
     getLocalLyricsMatch: () => usesRoonDisplayLyrics() ? { status: 'hidden', candidates: [], canRevoke: false } : manualLyrics.getSnapshot(),
     selectLocalLyricsMatch: (matchSessionId, candidateId) => {
       if (usesRoonDisplayLyrics()) return Promise.reject(new BridgeError('BAD_REQUEST', '当前本地歌词使用 Roon Web Display', { httpStatus: 409 }));
@@ -2167,6 +2193,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     restoreLogicalQueue: () => controller.restoreLogicalQueue(),
     playbackEditLogicalQueue: async request => {await controller.editLogicalQueue(request);return readPlayback();},
     playbackPlayQueueEntry: async request => {await controller.playQueueEntry(request);return readPlayback();},
+    applyListeningQueue: async request => {
+      await controller.applyListeningQueue(request);
+      return readPlayback();
+    },
     playbackQueueLocalEdition: async request => {if(publishPlaybackEvents.getProtocol()?.protocol!=='compact-v1')throw new BridgeError('BAD_REQUEST','LOCAL_PLAYBACK_PROTOCOL_UNSUPPORTED',{httpStatus:409});await controller.queueLocalEdition(request);return readPlayback();},
     async playbackPlayLocal(request) {
       if(publishPlaybackEvents.getProtocol()?.protocol!=='compact-v1')return {status:'unsupported',reason:'LOCAL_PLAYBACK_PROTOCOL_UNSUPPORTED'};
@@ -2499,31 +2529,26 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         request.limit,
       );
     },
+    legacySmartPlaylists() {
+      const raw = governanceStore?.getSetting('saved_smart_playlists');
+      if (!raw) return [];
+      const items: unknown = JSON.parse(raw);
+      if (!Array.isArray(items)) throw new BridgeError('INTERNAL_ERROR', '旧版智能歌单无法读取。');
+      return items.slice(0, 100).flatMap(row => row && typeof row.playlistId === 'string' && /^smart-[a-f0-9-]{36}$/u.test(row.playlistId)
+        && typeof row.name === 'string' && Array.isArray(row.trackIds) && row.trackIds.length <= 200
+        && row.trackIds.every((id: unknown) => typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id))
+        ? [{ id: row.playlistId as string, title: row.name.slice(0,120) as string, trackIds: row.trackIds as string[] }] : []);
+    },
     async saveSmartPlaylistDraft(request) {
-      const playlistId = `smart-${randomUUID()}`;
-      if (governanceStore) {
-        const existingRaw = governanceStore.getSetting('saved_smart_playlists');
-        let list: Array<{ playlistId: string; name: string; description?: string; trackIds: string[]; createdAt: number }> = [];
-        try {
-          if (existingRaw) list = JSON.parse(existingRaw);
-        } catch {
-          list = [];
-        }
-        list.unshift({
-          playlistId,
-          name: request.name.trim(),
-          ...(request.description ? { description: request.description.trim() } : {}),
-          trackIds: [...request.trackIds],
-          createdAt: Date.now(),
-        });
-        governanceStore.setSetting('saved_smart_playlists', JSON.stringify(list.slice(0, 100)));
-      }
-      return {
-        playlistId,
-        name: request.name.trim(),
-        savedCount: request.trackIds.length,
-        skippedCount: 0,
-      };
+      // 未启用两端连接时保留 Mac 原有的本地草稿，随后可按同一标识导入个人歌单。
+      if (!governanceStore) throw new BridgeError('INTERNAL_ERROR', '本地歌单存储尚未就绪。');
+      const raw = governanceStore.getSetting('saved_smart_playlists');
+      const drafts: unknown = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(drafts)) throw new BridgeError('INTERNAL_ERROR', '已有智能歌单无法读取。');
+      const playlistId = 'smart-' + randomUUID(), name = request.name.trim(), trackIds = [...new Set(request.trackIds)];
+      drafts.unshift({ playlistId, name, description: request.description?.trim() ?? '', trackIds, createdAt: Date.now() });
+      governanceStore.setSetting('saved_smart_playlists', JSON.stringify(drafts.slice(0,100)));
+      return { playlistId, name, savedCount: trackIds.length, skippedCount: request.trackIds.length - trackIds.length };
     },
 
     listZones: () => audioEngine

@@ -86,3 +86,26 @@ export interface MBQueuePublicApi {
  playQueueEntry(request:MBQueuePlayEntryRequest):Promise<import('./playback.js').PlaybackSnapshot>;
  queueLocalEdition(request:MBEditionQueueRequest):Promise<import('./playback.js').PlaybackSnapshot>;
 }
+
+/** 配对客户端选择的整份曲单；本地文件事实由 Dataset Owner 在提交前重新读取。 */
+export interface MBListeningQueueRequest {
+  zoneId: string;
+  action: 'replace' | 'append' | 'next';
+  items: readonly { source: 'local' | 'netease'; trackId: string; contentRevision?: string }[];
+  index: number;
+  expectedQueueId?: string;
+  expectedRevision?: string;
+}
+
+export function isMBListeningQueueRequest(value: unknown): value is MBListeningQueueRequest {
+  if (!record(value) || !Object.keys(value).every(k => ['zoneId','action','items','index','expectedQueueId','expectedRevision'].includes(k))
+    || typeof value.zoneId !== 'string' || !value.zoneId || value.zoneId.length > 256
+    || !['replace','append','next'].includes(String(value.action)) || !Array.isArray(value.items)
+    || !value.items.length || value.items.length > MAX_MB_QUEUE_ENTRIES
+    || typeof value.index !== 'number' || !Number.isSafeInteger(value.index) || value.index < 0 || value.index >= value.items.length
+    || (value.expectedQueueId === undefined) !== (value.expectedRevision === undefined)
+    || (value.expectedQueueId !== undefined && (!isCollectionId(value.expectedQueueId) || !isLocalCatalogRevision(value.expectedRevision)))) return false;
+  return value.items.every(item => record(item) && closed(item, Object.hasOwn(item,'contentRevision') ? ['source','trackId','contentRevision'] : ['source','trackId'])
+    && (item.contentRevision === undefined || (item.source === 'local' && typeof item.contentRevision === 'string' && /^lc:[a-f0-9]{64}$/u.test(item.contentRevision)))
+    && (item.source === 'local' ? isCollectionId(item.trackId) : item.source === 'netease' && typeof item.trackId === 'string' && /^[1-9][0-9]{0,31}$/u.test(item.trackId)));
+}

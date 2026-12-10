@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import type { MBListeningQueueRequest, MobileHeaderPairs, PlaybackSnapshot } from '@music-bridge/contracts';
+import { createMobileRoonRemoteBackend, type MobileRoonRemotePort } from '../src/main/mobile-roon-remote-backend.js';
+import { createMobileDaily35Backend, type MobileDaily35Port } from '../src/main/mobile-daily35-backend.js';
+import { browseListening } from '../src/main/mobile-listening-browser.js';
+import type { MobileAuthService } from '../../../packages/bridge-core/src/mobile/types.js';
+
+const auth = {
+  async authenticate(deviceId: string) { return { deviceId, datasetId: '合成工作库', deviceEpoch: 1, accountDomain: '合成账号' }; },
+  async assertCurrent() {},
+} as unknown as MobileAuthService;
+function input(path: string, body: unknown, key: string, deviceId = '合成手机甲') {
+  return { method: 'POST', path, query: [], headers: [['idempotency-key', key]] as MobileHeaderPairs,
+    body: new TextEncoder().encode(JSON.stringify(body)), accessToken: deviceId, signal: new AbortController().signal };
+}
+
+test('家庭队列分页完整才会播放，断线重发不重复，其他设备不能接管', async () => {
+  const committed: MBListeningQueueRequest[] = [];
+  const snapshot: PlaybackSnapshot = { state:'idle', queue:{items:[], index:-1, hasNext:false, hasPrevious:false},
+    positionMs:0, canNext:false, canPrevious:false, canStop:false, canPause:false, canResume:false };
+  const unexpected = async () => { throw new Error('队列测试意外调用了其他遥控操作'); };
+  const port: MobileRoonRemotePort = { getPlaybackState:async () => snapshot, getVolume:async () => null, listZones:async () => ({ zones: [] }),
+    setVolume: unexpected, selectZone: unexpected, pause: unexpected, resume: unexpected, next: unexpected, previous: unexpected,
+    stop: unexpected, playNeteaseTrack: unexpected, playLocalTrack: unexpected,
+    async applyQueue(req: MBListeningQueueRequest) { committed.push(req); return snapshot; } };
+  const backend = createMobileRoonRemoteBackend({ auth, assertCurrent() {}, port,
+    qualify: async (_principal, items) => items.map(row => ({ source: 'netease' as const, trackId:row.trackId })) });
+  const send = (body: unknown, key = randomUUID(), device?: string) => backend.dispatch(input('/mobile/v1/roon/control', body, key, device));
+  const transfer = randomUUID(), key = randomUUID();
+  const rows = Array.from({length:65}, (_,i) => ({ source:'netease', trackId:String(i+1), versionId:'合成版', contentRevision:'合成修订' }));
+  const chunk = (offset: number) => ({ action:'stageQueue', transfer, offset, total:rows.length, items:rows.slice(offset,offset+32) });
+  const command = { action:'applyQueue', mode:'replace', zoneId:'测试区域', transfer, index:34 };
+  await send(chunk(0)); await send(chunk(0));
+  await assert.rejects(send(command, key)); assert.equal(committed.length, 0);
+  await send(chunk(32)); await send(chunk(64));
+  await assert.rejects(send(command, key, '合成手机乙'));
+  await Promise.all([send(command,key),send(command,key)]);
+  assert.equal(committed.length, 1);
+  assert.deepEqual(committed[0]?.items.map(row => row.trackId), rows.map(r => r.trackId));
+  assert.equal(committed[0]?.index, 34);
+  await assert.rejects(send({...command,index:35},key));
+});
+
+test('阅读本期不换歌，只有明确换一批才重新编排，同一次重试只编排一次', async () => {
+  let generation = 0;
+  const port = { getIssue: async ({refresh}: {refresh?: boolean}) => ({ issueId:'测试期-' + (refresh ? ++generation : generation) }) } as unknown as MobileDaily35Port;
+  const backend = createMobileDaily35Backend({auth, assertCurrent() {}, port});
+  const key = randomUUID(), read = {...input('/mobile/v1/mousa/daily-35', {}, key), method:'GET'};
+  const renew = input('/mobile/v1/mousa/daily-35/renew',{timeZone:'Asia/Shanghai'},key);
+  const first = await backend.dispatch(read);
+  assert.deepEqual((await backend.dispatch(read)).body, first.body);
+  const [one, two] = await Promise.all([backend.dispatch(renew),backend.dispatch(renew)]);
+  assert.equal(generation, 1); assert.deepEqual(one.body,two.body);
+  assert.deepEqual((await backend.dispatch(read)).body,one.body);
+});
+
+test('流派、子类、语种及文本同时送到查询，第二页延续同一结果修订', async () => {
+  const captured: unknown[] = [];
+  const read = (async (command: string, payload: { offset?: number }) => {
+    if (command === 'libraryGovernance.getGenreFacets') return {languages:[], genres:[], updatedAt:Date.now()};
+    assert.equal(command,'libraryGovernance.listTracksByFacet'); captured.push(payload);
+    return {total:61,revision:'genres-稳定',items:Array.from({length:payload.offset ? 1 : 60},(_,i) => ({
+      trackId:String(i + (payload.offset ?? 0)), title:'合成曲目', artist:'合成艺人',album:'合成专辑',audioFormat:'FLAC',
+    }))};
+  }) as Parameters<typeof browseListening>[1];
+  const filters = new Map([['kind','genres'],['genre','爵士'],['sub','人声'],['language','粤语'],['q','现场']]);
+  const first = await browseListening(filters,read);
+  assert.equal(first.next,60); filters.set('offset','60');
+  const last = await browseListening(filters,read);
+  assert.deepEqual(captured[1],{offset:60,limit:60,language:'粤语',primaryGenre:'爵士',subGenre:'人声',query:'现场'});
+  assert.equal(last.next,null); assert.equal(first.revision,last.revision); assert.equal(last.rows[0]?.id,'60');
+});

@@ -1,3 +1,4 @@
+import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
 import { MOBILE_RESOURCE_CAPACITY_FLAG } from '../../../../packages/bridge-core/src/mobile/resource-capacity-trace.js';
 import { createMobileOwnerLoadTraceProbe } from '../../../../packages/bridge-core/src/mobile/owner-load-trace.js'
 import { createMobileRangeWindowProbe, createMobileRangeWindowTraceWriter } from '../../../../packages/bridge-core/src/mobile/range-window-observer.js'
@@ -37,6 +38,7 @@ import { installAcousticsHandlers } from './acoustics-ipc.js'
 import { installEnginesHandlers } from './engines-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
+import { browseListening } from './mobile-listening-browser.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
 import { createMobileBonjourPublisher } from './mobile-bonjour.js'
 import { createMobilePairingPromptCoordinator } from './mobile-pairing-prompt.js'
@@ -2547,6 +2549,7 @@ function registerIpcHandlers(
     },
   })
   installEnginesHandlers({
+    saveSharedPlaylist: request => desktopPersonalContent.saveSmartPlaylist(request),
     handle: (channel, handler) => registerPerformanceHandler(channel, handler),
     invokeCore,
     requireTrusted: requireTrustedRenderer,
@@ -3530,6 +3533,11 @@ async function bootstrap(): Promise<void> {
       getVolume: () => supervisor.request('roon.volume.get', {}),
       setVolume: (request) => supervisor.request('roon.volume.set', request),
       getPlaybackState: () => supervisor.request('playback.getState', {}),
+      applyQueue: request => supervisor.request('playback.applyListeningQueue', request),
+      editQueue: request => supervisor.request('playback.editQueue', request),
+      selectEntry: request => supervisor.request('playback.playQueueEntry', request),
+      seek: positionMs => supervisor.request('playback.seek', { positionMs }),
+      lyrics: trackId => supervisor.request('lyrics.get', { trackId }),
       getAudioEngineSnapshot: () => supervisor.request('audioEngine.getSnapshot', {}).catch(() => null),
       applyAudioPreset: (presetId) => supervisor.request('audioEngine.applyPreset', { presetId }),
       updateAudioConfig: (config) => supervisor.request('audioEngine.updateConfig', { config }),
@@ -3578,11 +3586,58 @@ async function bootstrap(): Promise<void> {
         supervisor.request('acoustics.renewRemoteControl', { generation, deviceId }),
     },
     daily35Port: {
+      matchLyrics: request => supervisor.request('lyrics.mobileMatch', request),
+      async control(body, principal, operation, signal) {
+        const ctx = mobileConnectionSettings?.getDesktopContentContext()
+        if (!ctx || ctx.datasetId !== principal.datasetId || ctx.serverId !== principal.serverId) throw new MobileServiceError(409, 'SOURCE_CHANGED')
+        if (body.action === 'importLegacy' && typeof body.playlistId === 'string') {
+          const legacy = await supervisor.request('smartPlaylist.legacyTracks', { playlistId: body.playlistId }, ctx.datasetId)
+          const reply = await ctx.contentPort.playlistManage(principal, { kind: 'import-smart', playlistId: legacy.id.slice(6),
+            title: legacy.title, description: '', trackIds: [...new Set(legacy.trackIds)] }, signal)
+          if (reply.kind !== 'receipt') throw new MobileServiceError(409,'SOURCE_CHANGED')
+          return '已导入个人歌单，共 ' + reply.receipt.playlist.trackCount + ' 首。'
+        }
+        if (body.action === 'saveSmart') {
+          if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 120 || !Array.isArray(body.trackIds)
+            || !body.trackIds.length || body.trackIds.length > 200 || !body.trackIds.every((id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/u.test(id))) throw new MobileServiceError(400, 'INVALID_REQUEST')
+          const reply = await ctx.contentPort.playlistManage(principal, { kind: 'import-smart', playlistId: operation.toLowerCase(),
+            title: body.title.trim(), description: '', trackIds: body.trackIds }, signal)
+          if (reply.kind !== 'receipt') throw new MobileServiceError(503, 'BUSY')
+          return '已存入个人歌单，共 ' + reply.receipt.playlist.trackCount + ' 首。'
+        }
+        if (body.action === 'export') {
+          if (typeof body.playlistId !== 'string' || typeof body.revision !== 'string') throw new MobileServiceError(400, 'INVALID_REQUEST')
+          const service = createDesktopPersonalContentService({ getContext: () => ctx, getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+            getDataDirectory: () => coreDataDirectory ?? null })
+          const result = await service.handle({ action: 'exportPlaylistM3u8', playlistId: body.playlistId, playlistRevision: body.revision }, principal, signal)
+          if (!result.available || result.action !== 'exported') throw new MobileServiceError(503, 'BUSY')
+          return result.exported ? '已在 Mac 导出，外部播放器可读取 ' + result.trackCount + ' 首本地曲目。' : '已取消导出。'
+        }
+        if ((body.action === 'roonPlay' || body.action === 'roonQueue') && typeof body.reference === 'string'
+          && /^musicbridge-v2-entity-[a-f0-9-]{36}$/u.test(body.reference) && typeof body.zoneId === 'string') {
+          const zones = await supervisor.request('roon.listZones', {})
+          if (!zones.zones.some(z => z.selected && z.zoneId === body.zoneId) || body.zoneId.startsWith('mousa-')) throw new MobileServiceError(409, 'SOURCE_CHANGED')
+          await supervisor.request(body.action === 'roonPlay' ? 'roon.library.play' : 'roon.library.queue', { reference: body.reference, zoneId: body.zoneId })
+          return body.action === 'roonPlay' ? '已在所选 Roon 区域开始播放。' : '已加入所选 Roon 区域队列。'
+        }
+        throw new MobileServiceError(400, 'INVALID_REQUEST')
+      },
+      async browse(query, principal, signal) {
+        const ctx = mobileConnectionSettings?.getDesktopContentContext()
+        if (!ctx || ctx.datasetId !== principal.datasetId || ctx.serverId !== principal.serverId) throw new MobileServiceError(409, 'SOURCE_CHANGED')
+        const providerPage = ['netease', 'netease-list'].includes(query.get('kind') ?? '')
+        const scope = providerPage ? await ctx.contentPort.resolveScope(principal, signal) : null
+        if (scope && scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED')
+        const page = await browseListening(query, (command, payload) => supervisor.request(command, payload, principal.datasetId, { signal }))
+        if (scope) await ctx.contentPort.assertScope(scope)
+        return page
+      },
       listHearts: (request) => supervisor.request('mousaDaily35.heartsList', request),
       toggleHeart: (request) => supervisor.request('mousaDaily35.heartsToggle', request),
       getIssue: (request) => supervisor.request('mousaDaily35.getIssue', request),
       submitFeedback: (request) => supervisor.request('mousaDaily35.submitFeedback', request),
       getProfileSummary: () => supervisor.request('mousaDaily35.getProfileSummary', {}),
+      syncHearts: () => supervisor.request('mousaDaily35.heartsSync', { force: true }),
     },
     requestContentRpc: (request, signal, recheck) => supervisor.requestMobileContentMain(request, signal, recheck),
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',

@@ -90,7 +90,9 @@ export function useSmartPlaylist() {
         description: `由 Mousa 7.1 智能搜索「${draft.value.intent.rawQuery}」自动精选（共 ${ids.length} 首无损曲目）`,
         trackIds: ids,
       })
-      savedNotice.value = `已保存歌单「${res.name}」（${res.savedCount} 首）`
+      savedNotice.value = res.playlistId.startsWith('smart-')
+        ? `已在 Mac 暂存「${res.name}」。连接后可在 iPhone「选歌」导入。`
+        : `已保存到个人歌单「${res.name}」（${res.savedCount} 首）`
       return { saved: true, name: res.name, savedCount: res.savedCount }
     } catch (err) {
       error.value = err instanceof Error ? err.message : '保存自建歌单失败'
