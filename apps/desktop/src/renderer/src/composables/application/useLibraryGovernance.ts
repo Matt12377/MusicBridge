@@ -124,6 +124,31 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   let cueSplitPollTimer: ReturnType<typeof setInterval> | null = null
   let artworkBatchPollTimer: ReturnType<typeof setInterval> | null = null
   let lyricsBatchPollTimer: ReturnType<typeof setInterval> | null = null
+  let lrcWarmRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
+  function stopLrcWarmRefresh(): void {
+    if (lrcWarmRefreshTimer !== null) {
+      clearTimeout(lrcWarmRefreshTimer)
+      lrcWarmRefreshTimer = null
+    }
+  }
+
+  function scheduleLrcWarmRefresh(): void {
+    if (lrcWarmRefreshTimer !== null || !options.api) return
+    lrcWarmRefreshTimer = setTimeout(async () => {
+      lrcWarmRefreshTimer = null
+      if (!options.api) return
+      try {
+        const rep = await options.api.getHealth({ refresh: false })
+        health.value = rep
+        if ((rep.lyricsLrcScanPendingDirs ?? 0) > 0) {
+          scheduleLrcWarmRefresh()
+        }
+      } catch {
+        // non-fatal
+      }
+    }, 4000)
+  }
 
   function stopArtworkBatchPolling(): void {
     if (artworkBatchPollTimer !== null) {
@@ -286,6 +311,11 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       }
       if (report.durationJob.state === 'running') {
         ensureDurationPolling()
+      }
+      if ((report.lyricsLrcScanPendingDirs ?? 0) > 0) {
+        scheduleLrcWarmRefresh()
+      } else {
+        stopLrcWarmRefresh()
       }
       // 首次进入若当前选中的桶为空，自动切到第一个待治理桶
       if (!issuePage.value) {
@@ -1106,7 +1136,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
-  async function startLyricsBatch(maxTracks = 2000): Promise<void> {
+  async function startLyricsBatch(maxTracks = 20000): Promise<void> {
     if (!options.api) return
     actionError.value = ''
     actionNotice.value = ''
@@ -1334,6 +1364,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     stopLyricsBatchPolling()
     stopGenreEnrichPolling()
     stopSacdExtractPolling()
+    stopLrcWarmRefresh()
   })
 
   return {

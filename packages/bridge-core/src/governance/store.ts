@@ -341,6 +341,14 @@ export class LibraryGovernanceStore {
         source_label TEXT NOT NULL DEFAULT 'LRCLIB',
         updated_at INTEGER NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS dir_lrc_index (
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        stems_json TEXT NOT NULL,
+        scanned_at INTEGER NOT NULL,
+        PRIMARY KEY (root_id, relative_dir)
+      ) STRICT;
     `);
 
     // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 7.1 双轴流派与母盘关联列
@@ -972,5 +980,49 @@ export class LibraryGovernanceStore {
     const set = new Set<string>();
     for (const r of rows) set.add(r.track_id);
     return set;
+  }
+
+  getAllDirLrcIndex(): Map<string, Set<string>> {
+    const rows = this.db.prepare('SELECT root_id, relative_dir, stems_json FROM dir_lrc_index').all() as Array<{
+      root_id: string;
+      relative_dir: string;
+      stems_json: string;
+    }>;
+    const out = new Map<string, Set<string>>();
+    for (const r of rows) {
+      try {
+        const arr = JSON.parse(r.stems_json);
+        if (Array.isArray(arr)) {
+          out.set(`${r.root_id}\0${r.relative_dir}`, new Set(arr.filter((x): x is string => typeof x === 'string')));
+        }
+      } catch {
+        // ignore corrupted cache row
+      }
+    }
+    return out;
+  }
+
+  upsertDirLrcIndexBatch(entries: readonly { dirKey: string; stems: readonly string[]; scannedAt: number }[]): void {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO dir_lrc_index (root_id, relative_dir, stems_json, scanned_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(root_id, relative_dir) DO UPDATE SET
+        stems_json = excluded.stems_json,
+        scanned_at = excluded.scanned_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of entries) {
+        const sep = e.dirKey.indexOf('\0');
+        const rootId = sep >= 0 ? e.dirKey.slice(0, sep) : '';
+        const relDir = sep >= 0 ? e.dirKey.slice(sep + 1) : e.dirKey;
+        stmt.run(rootId, relDir, JSON.stringify(e.stems), e.scannedAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
   }
 }

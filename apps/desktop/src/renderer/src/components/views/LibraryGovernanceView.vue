@@ -1049,25 +1049,26 @@ onMounted(() => {
       <!-- 10. 同步歌词补齐 (.lrc) -->
       <article
         class="gov-bucket-card"
-        :class="{ 'is-active': activeBucket === 'missing-lyrics', 'is-clear': health.missingLyricsCount === 0 }"
+        :class="{ 'is-active': activeBucket === 'missing-lyrics', 'is-clear': health.missingLyricsCount === 0 && (health.lyricsLrcScanPendingDirs ?? 0) === 0 }"
         @click="openBucketAndScroll('missing-lyrics')"
       >
         <div class="gov-bucket-head">
           <span class="gov-bucket-kicker">10 · 时间轴歌词治理</span>
-          <span class="gov-count-pill" :class="lyricsBatchJob?.state === 'running' ? 'is-warn' : health.missingLyricsCount === 0 ? 'is-good' : 'is-warn'">
-            {{ lyricsBatchJob?.state === 'running' ? `补齐中 ${lyricsBatchPct}%` : `${health.missingLyricsCount.toLocaleString()} 首缺词` }}
+          <span class="gov-count-pill" :class="lyricsBatchJob?.state === 'running' || (health.lyricsLrcScanPendingDirs ?? 0) > 0 ? 'is-warn' : health.missingLyricsCount === 0 ? 'is-good' : 'is-warn'">
+            {{ lyricsBatchJob?.state === 'running' ? `补齐中 ${lyricsBatchPct}%` : (health.lyricsLrcScanPendingDirs ?? 0) > 0 ? `核对本地 .lrc (剩 ${(health.lyricsLrcScanPendingDirs ?? 0).toLocaleString()} 目录)…` : `${health.missingLyricsCount.toLocaleString()} 首缺词` }}
           </span>
         </div>
         <h3>同步歌词补齐（多源时间轴）</h3>
         <p>
-          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首 · 待补 {{ health.missingLyricsCount.toLocaleString() }} 首（五路多源：网易云 / QQ / 酷狗 / 酷我 / LRCLIB 精确时长与版本校验，默认存入 Mousa 私有歌词库，绝不改写源目录）。
+          已有歌词 {{ health.lyricsFilledCount.toLocaleString() }} 首（NAS 原有 .lrc {{ (health.lyricsLocalLrcCount ?? 0).toLocaleString() }} 首 + 私有补全库 {{ (health.lyricsPrivateDbCount ?? 0).toLocaleString() }} 首）· 待补 {{ health.missingLyricsCount.toLocaleString() }} 首人声<template v-if="(health.lyricsExcludedInstrumentalCount ?? 0) > 0">（已排除 {{ health.lyricsExcludedInstrumentalCount!.toLocaleString() }} 首古典/纯器乐）</template>。
+          <br /><span class="gov-card-live-text">听歌顺位：1. NAS 原有 .lrc → 2. 文件内嵌词 → 3. 私有补全库 → 4. 实时联网（绝不覆盖已有歌词）</span>
         </p>
         <div v-if="lyricsBatchJob?.state === 'running'" class="gov-card-live-meta">
           <div class="gov-progress-track" role="progressbar" :aria-valuenow="lyricsBatchPct" aria-valuemin="0" aria-valuemax="100">
             <div class="gov-progress-fill" :style="{ width: `${lyricsBatchPct}%` }"></div>
           </div>
           <small class="gov-card-live-text">
-            正在检索：{{ lyricsBatchJob.currentTrackLabel || '准备中…' }} · 已写 {{ lyricsBatchJob.writtenCount }} · 跳过 {{ lyricsBatchJob.skippedCount }}
+            正在检索：{{ lyricsBatchJob.currentTrackLabel || '准备中…' }} · 已写 {{ lyricsBatchJob.writtenCount }} · 跳过 {{ lyricsBatchJob.skippedCount }}<template v-if="lyricsBatchJob.failedCount > 0"> · 失败 {{ lyricsBatchJob.failedCount }}</template>
           </small>
         </div>
         <div class="gov-card-actions" @click.stop>
@@ -1124,15 +1125,16 @@ onMounted(() => {
         </div>
         <div class="gov-card-actions" @click.stop>
           <button
-            v-if="(health.unclassifiedGenreCount ?? 0) > 0"
+            v-if="(health.autoClassifiableGenreCount ?? health.unclassifiedGenreCount ?? 0) > 0"
             type="button"
             class="gov-btn-primary"
             :disabled="previewLoading || applyingFix"
             @click="emit('open-preview', 'classify-genre-language')"
           >
-            一键补全双轴流派
+            一键补全双轴流派 ({{ (health.autoClassifiableGenreCount ?? health.unclassifiedGenreCount ?? 0).toLocaleString() }})
           </button>
-          <span v-else class="gov-done-tag">本地分类已闭环</span>
+          <span v-else-if="(health.unclassifiedGenreCount ?? 0) === 0" class="gov-done-tag">本地分类已闭环</span>
+          <span v-else class="gov-done-tag">本地规则已闭环 · 剩余需在线增强</span>
           <button
             v-if="onlineGenreEnrichJob?.state !== 'running'"
             type="button"

@@ -1246,3 +1246,100 @@ test('Mousa 7.1.9: idempotent genre-language classification (no 843-track loop),
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('Mousa 7.1.10: SQLite-persisted dir_lrc_index survives restart/refresh, excludes classical/instrumentals, and starts lyrics batch immediately', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa7110-lrc-'));
+  try {
+    const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+    const colDb = new DatabaseSync(colDbPath);
+    colDb.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
+
+    const zhRoot = path.join(tmp, '华语');
+    const clsRoot = path.join(tmp, '古典');
+    await mkdir(path.join(zhRoot, '达明一派/我们就是这样长大的'), { recursive: true });
+    await mkdir(path.join(clsRoot, 'Mahler/Symphony2'), { recursive: true });
+    // Existing sidecar .lrc for track 1, missing .lrc for track 2, classical instrumental track 3
+    await writeFile(path.join(zhRoot, '达明一派/我们就是这样长大的/石頭記.wav'), Buffer.alloc(128));
+    await writeFile(path.join(zhRoot, '达明一派/我们就是这样长大的/石頭記.lrc'), '[00:01.00]看一遍\n[00:05.00]石頭記\n', 'utf8');
+    await writeFile(path.join(zhRoot, '达明一派/我们就是这样长大的/禁色.wav'), Buffer.alloc(128));
+    await writeFile(path.join(clsRoot, 'Mahler/Symphony2/01 Allegro.flac'), Buffer.alloc(128));
+
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-zh', JSON.stringify({ path: zhRoot, label: '华语' }));
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-cls', JSON.stringify({ path: clsRoot, label: '古典' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-zh', 'sr-zh', JSON.stringify({ label: '华语' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-cls', 'sr-cls', JSON.stringify({ label: '古典' }));
+
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a1', 'r-zh', '达明一派/我们就是这样长大的/石頭記.wav', JSON.stringify({ size: 128 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a2', 'r-zh', '达明一派/我们就是这样长大的/禁色.wav', JSON.stringify({ size: 128 }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run('a3', 'r-cls', 'Mahler/Symphony2/01 Allegro.flac', JSON.stringify({ size: 128 }));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t1', 'a1', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t2', 'a2', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t3', 'a3', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t1', JSON.stringify({ fields: { title: '石頭記', artist: '达明一派', album: '我们就是这样长大的' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t2', JSON.stringify({ fields: { title: '禁色', artist: '达明一派', album: '我们就是这样长大的' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t3', JSON.stringify({ fields: { title: 'Allegro Maestoso', artist: 'Mahler', album: 'Symphony No.2' } }));
+    colDb.close();
+
+    const govPath = path.join(tmp, 'gov.sqlite');
+    const store1 = new LibraryGovernanceStore(govPath);
+    try {
+      const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes('lrclib.net')) {
+          return new Response(JSON.stringify([
+            { id: 1, trackName: '禁色', artistName: '达明一派', syncedLyrics: '[00:05.00]窗外微风\n[00:10.00]禁色世界\n' },
+          ]), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const svc1 = new LibraryGovernanceService({
+        collectionDbPath: colDbPath,
+        store: store1,
+        fetchImpl: fakeFetch,
+        isSourceWriteEnabled: () => false,
+      });
+
+      const h1 = svc1.getHealthReport(true);
+      assert.equal(h1.lyricsLocalLrcCount, 1, 'Existing NAS sidecar .lrc (石頭記.lrc) must be recognized');
+      assert.equal(h1.lyricsPrivateDbCount, 0);
+      assert.equal(h1.lyricsFilledCount, 1);
+      assert.equal(h1.missingLyricsCount, 1, 'Only 禁色 is missing lyrics (classical track must be excluded)');
+      assert.equal(h1.lyricsExcludedInstrumentalCount, 1, 'Classical instrumental must be counted as excluded');
+
+      // Persisted dir_lrc_index in SQLite must have stored 石頭記
+      const persisted = store1.getAllDirLrcIndex();
+      assert.ok(persisted.get('r-zh\0达明一派/我们就是这样长大的')?.has('石頭記'), 'dir_lrc_index must be persisted in SQLite');
+
+      // Start batch -> immediately fetches 禁色 without overwriting 石頭記.lrc
+      const st = svc1.startLyricsBatch({ maxTracks: 100 });
+      assert.equal(st.state, 'running');
+      assert.equal(st.totalTracks, 1);
+      const deadline = Date.now() + 5000;
+      while (svc1.getLyricsBatchStatus().state === 'running' && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+      const done = svc1.getLyricsBatchStatus();
+      assert.equal(done.state, 'completed');
+      assert.equal(done.writtenCount, 1);
+
+      // Re-open brand-new service against same SQLite -> instant hydration, no double-count!
+      const h2 = svc1.getHealthReport(true);
+      assert.equal(h2.lyricsLocalLrcCount, 1);
+      assert.equal(h2.lyricsPrivateDbCount, 1);
+      assert.equal(h2.lyricsFilledCount, 2, 'Must NOT double-count lyricsFilledInSession!');
+      assert.equal(h2.missingLyricsCount, 0);
+    } finally {
+      store1.close();
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

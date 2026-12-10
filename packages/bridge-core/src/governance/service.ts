@@ -601,6 +601,7 @@ export class LibraryGovernanceService {
   };
   private dirLrcStemsCache = new Map<string, Set<string>>();
   private lrcWarmPromise: Promise<void> | null = null;
+  private lrcWarmRemainingDirs = 0;
   private lyricsFilledInSession = 0;
   private lastKnownRootsById = new Map<string, RawRoot>();
   private acousticGenreCache: {
@@ -631,7 +632,19 @@ export class LibraryGovernanceService {
         : path.join(os.tmpdir(), 'mousa-governance-controlled-writes'));
     this.exportAudioSyncData = options.exportAudioSyncData;
     this.importAudioSyncData = options.importAudioSyncData;
+    this.hydrateDirLrcCacheFromStore();
     this.runArtworkHygienePassIfNeeded();
+  }
+
+  private hydrateDirLrcCacheFromStore(): void {
+    try {
+      const persisted = this.store.getAllDirLrcIndex();
+      for (const [dirKey, stems] of persisted.entries()) {
+        this.dirLrcStemsCache.set(dirKey, stems);
+      }
+    } catch {
+      // non-fatal cache hydration error
+    }
   }
 
   /**
@@ -1096,6 +1109,7 @@ export class LibraryGovernanceService {
         ...this.cachedSnapshot,
         health: {
           ...this.cachedSnapshot.health,
+          lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
           durationJob: { ...this.durationJobStatus },
           artworkBatchJob: { ...this.artworkBatchStatus },
           lyricsBatchJob: { ...this.lyricsBatchStatus },
@@ -1106,9 +1120,8 @@ export class LibraryGovernanceService {
       };
     }
 
-    if (forceRefresh) {
-      this.dirLrcStemsCache.clear();
-    }
+    // 重要：绝不在 forceRefresh 时清空已持久化的 NAS .lrc 目录索引（用户 NAS 可能有 6 万+ 真实 .lrc）；
+    // 小曲库（<= 64 目录）下方会自动同步刷新，大 NAS 曲库只增量补扫未缓存目录！
 
     const overlays = this.store.getAllOverlays();
     const durations = this.store.getAllDurations();
@@ -1497,6 +1510,9 @@ export class LibraryGovernanceService {
     let missingArtistCount = 0;
     let missingAlbumCount = 0;
     let missingYearCount = 0;
+    let lyricsExcludedInstrumentalCount = 0;
+    const INSTRUMENTAL_ROOT_RE = /(?:^|\/)(?:古典|classical|纯音乐|純音樂|instrumental)(?:\/|$)/iu;
+    const INSTRUMENTAL_TITLE_RE = /\binstrumental\b|伴奏|纯音乐|純音樂|カラオケ|karaoke|(?:\b|\s)(?:overture|symphony|concerto|sonata|quartet|prelude|interlude)\b/iu;
     let durationResolvedCount = 0;
     let durationMissingCount = 0;
     const seenDurationAsset = new Set<string>();
@@ -1946,16 +1962,26 @@ export class LibraryGovernanceService {
         }
       }
 
-      // 同步歌词补齐候选（仅纳入已有清晰曲名的独立音频文件）
+      // 同步歌词补齐候选（仅纳入人声曲目：自动排除古典/纯器乐/伴奏曲目）
       if (!t.isCueSegment && !isGenericName && curTitle && t.rootPath && isRootMounted(t.rootPath)) {
-        const effDur = (durCached && durCached.durationMs > 0 ? durCached.durationMs : undefined) ?? t.rawDurationMs;
-        lrcCheckableTracks.push({
-          track: t,
-          title: curTitle,
-          artist: curArtist ?? '',
-          album: curAlbum ?? '',
-          ...(effDur !== undefined ? { durationMs: effDur } : {}),
-        });
+        const isOperaVocal = Boolean(ov?.subGenres?.includes('opera_art_song'));
+        const isInstrumentalTrack =
+          ov?.language === 'instrumental'
+          || (ov?.primaryGenre === 'classical' && !isOperaVocal)
+          || (INSTRUMENTAL_ROOT_RE.test(t.rootLabel) && !isOperaVocal)
+          || INSTRUMENTAL_TITLE_RE.test(curTitle);
+        if (isInstrumentalTrack) {
+          lyricsExcludedInstrumentalCount += 1;
+        } else {
+          const effDur = (durCached && durCached.durationMs > 0 ? durCached.durationMs : undefined) ?? t.rawDurationMs;
+          lrcCheckableTracks.push({
+            track: t,
+            title: curTitle,
+            artist: curArtist ?? '',
+            album: curAlbum ?? '',
+            ...(effDur !== undefined ? { durationMs: effDur } : {}),
+          });
+        }
       }
     }
 
@@ -2104,7 +2130,7 @@ export class LibraryGovernanceService {
     multiEditionGroups.sort((a, b) => b.editions.length - a.editions.length || a.canonicalArtist.localeCompare(b.canonicalArtist) || a.pureAlbum.localeCompare(b.pureAlbum));
     buckets['multi-editions'].sort((a, b) => (a.artist ?? '').localeCompare(b.artist ?? '') || (a.album ?? '').localeCompare(b.album ?? ''));
 
-    // 汇总「同步歌词补齐（.lrc）」：小曲库（<= 64 目录）即时同步扫描；大 SMB 曲库非阻塞并发预热，绝不拖慢首页打开
+    // 汇总「同步歌词补齐（.lrc）」：小曲库（<= 64 目录）即时同步扫描；大 SMB 曲库依托 SQLite 持久化 dir_lrc_index 毫秒级命中，仅增量扫描未缓存目录
     const distinctLrcDirs = new Map<string, string>();
     for (const item of lrcCheckableTracks) {
       if (!distinctLrcDirs.has(item.track.dirKey)) {
@@ -2112,12 +2138,21 @@ export class LibraryGovernanceService {
         distinctLrcDirs.set(item.track.dirKey, dirFull);
       }
     }
+    const dirsToScanSync: Array<[string, string]> = [];
     const uncachedLrcDirs: Array<[string, string]> = [];
-    for (const entry of distinctLrcDirs.entries()) {
-      if (!this.dirLrcStemsCache.has(entry[0])) uncachedLrcDirs.push(entry);
+    if (distinctLrcDirs.size <= 64) {
+      for (const entry of distinctLrcDirs.entries()) {
+        if (forceRefresh || !this.dirLrcStemsCache.has(entry[0])) dirsToScanSync.push(entry);
+      }
+    } else {
+      for (const entry of distinctLrcDirs.entries()) {
+        if (!this.dirLrcStemsCache.has(entry[0])) uncachedLrcDirs.push(entry);
+      }
     }
-    if (uncachedLrcDirs.length > 0 && uncachedLrcDirs.length <= 64) {
-      for (const [dirKey, dirFull] of uncachedLrcDirs) {
+    if (dirsToScanSync.length > 0) {
+      const persistedBatch: Array<{ dirKey: string; stems: string[]; scannedAt: number }> = [];
+      const scanTs = Date.now();
+      for (const [dirKey, dirFull] of dirsToScanSync) {
         const stems = new Set<string>();
         try {
           for (const f of fs.readdirSync(dirFull)) {
@@ -2129,20 +2164,32 @@ export class LibraryGovernanceService {
           // ignore
         }
         this.dirLrcStemsCache.set(dirKey, stems);
+        persistedBatch.push({ dirKey, stems: [...stems], scannedAt: scanTs });
       }
-    } else if (uncachedLrcDirs.length > 64) {
+      try {
+        this.store.upsertDirLrcIndexBatch(persistedBatch);
+      } catch {
+        // non-fatal
+      }
+    } else if (uncachedLrcDirs.length > 0) {
       this.scheduleWarmLrcCache(uncachedLrcDirs);
     }
 
     let existingLrcCount = 0;
+    let lyricsLocalLrcCount = 0;
+    let lyricsPrivateDbCount = 0;
     const dbLyricsIds = this.store.getAllLyricsOverrideIds();
     const sourceWriteOnForReason = this.isSourceWriteEnabled();
     const lrcTrackTargets: GovernanceSnapshot['lrcTrackTargets'] = [];
     for (const item of lrcCheckableTracks) {
       const stems = this.dirLrcStemsCache.get(item.track.dirKey);
       const audioStem = path.basename(item.track.relative, path.extname(item.track.relative)).normalize('NFC').toLowerCase();
-      if ((stems && stems.has(audioStem)) || dbLyricsIds.has(item.track.trackId)) {
+      const hasDiskLrc = Boolean(stems && stems.has(audioStem));
+      const hasDbLrc = dbLyricsIds.has(item.track.trackId);
+      if (hasDiskLrc || hasDbLrc) {
         existingLrcCount += 1;
+        if (hasDiskLrc) lyricsLocalLrcCount += 1;
+        else lyricsPrivateDbCount += 1;
         continue;
       }
       lrcTrackTargets.push({
@@ -2168,9 +2215,9 @@ export class LibraryGovernanceService {
         ...(item.album ? { album: item.album } : {}),
         reason: stems
           ? (sourceWriteOnForReason
-            ? '本地缺少同名 .lrc 同步歌词，支持联网检索 LRCLIB 并安全写入同目录'
-            : '本地缺少同步歌词，支持联网检索 LRCLIB 并安全存入 Mousa 私有歌词库（不改写源文件）')
-          : '正在后台核对本地 .lrc 歌词文件，也可直接单曲检索补全',
+            ? '本地缺少同名 .lrc 同步歌词，支持五路多源联网检索并安全写入同目录'
+            : '本地缺少同步歌词，支持五路多源联网检索并安全存入 Mousa 私有歌词库（不改写源文件）')
+          : '正在后台一次性建立 NAS 本地 .lrc 索引，也可直接检索补全',
       });
     }
 
@@ -2554,8 +2601,13 @@ export class LibraryGovernanceService {
       artworkNonSquareCount: buckets['non-square-artwork'].length,
       artworkOverridesCount: artworkOverrides.size,
       missingLyricsCount: buckets['missing-lyrics'].length,
-      lyricsFilledCount: existingLrcCount + this.lyricsFilledInSession,
+      lyricsFilledCount: existingLrcCount,
+      lyricsLocalLrcCount,
+      lyricsPrivateDbCount,
+      lyricsExcludedInstrumentalCount,
+      lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
       unclassifiedGenreCount,
+      autoClassifiableGenreCount: pendingGenrePatches.length,
       classifiedGenreCount,
       sacdIsoMastersTotal: sacdMasters.length,
       sacdIsoLinkedDsfCount,
@@ -4100,14 +4152,28 @@ export class LibraryGovernanceService {
   private scheduleWarmLrcCache(entries: readonly [string, string][]): void {
     if (this.lrcWarmPromise || entries.length === 0) return;
     const batch = [...entries];
+    this.lrcWarmRemainingDirs = batch.length;
     this.lrcWarmPromise = (async () => {
-      const CONCURRENCY = 16;
+      const CONCURRENCY = 24;
       let cursor = 0;
+      const pendingPersist: Array<{ dirKey: string; stems: string[]; scannedAt: number }> = [];
+      const flushPersist = () => {
+        if (pendingPersist.length === 0) return;
+        const slice = pendingPersist.splice(0, pendingPersist.length);
+        try {
+          this.store.upsertDirLrcIndexBatch(slice);
+        } catch {
+          // non-fatal persistence error
+        }
+      };
       const worker = async () => {
         while (cursor < batch.length) {
           const idx = cursor++;
           const [dirKey, dirFull] = batch[idx]!;
-          if (this.dirLrcStemsCache.has(dirKey)) continue;
+          if (this.dirLrcStemsCache.has(dirKey)) {
+            this.lrcWarmRemainingDirs = Math.max(0, this.lrcWarmRemainingDirs - 1);
+            continue;
+          }
           const stems = new Set<string>();
           try {
             const names = await fsp.readdir(dirFull);
@@ -4120,11 +4186,19 @@ export class LibraryGovernanceService {
             // 目录暂不可读时记空集，避免反复重扫
           }
           this.dirLrcStemsCache.set(dirKey, stems);
+          pendingPersist.push({ dirKey, stems: [...stems], scannedAt: Date.now() });
+          this.lrcWarmRemainingDirs = Math.max(0, this.lrcWarmRemainingDirs - 1);
+          if (pendingPersist.length >= 250) {
+            flushPersist();
+          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batch.length) }, () => worker()));
+      flushPersist();
+      this.lrcWarmRemainingDirs = 0;
       this.invalidate();
     })().finally(() => {
+      this.lrcWarmRemainingDirs = 0;
       this.lrcWarmPromise = null;
     });
   }
@@ -5030,6 +5104,11 @@ export class LibraryGovernanceService {
         this.dirLrcStemsCache.set(track.dirKey, stems);
       }
       stems.add(stem.normalize('NFC').toLowerCase());
+      try {
+        this.store.upsertDirLrcIndexBatch([{ dirKey: track.dirKey, stems: [...stems], scannedAt: Date.now() }]);
+      } catch {
+        // non-fatal
+      }
       this.store.upsertLyricsOverride({
         trackId: input.trackId,
         lrcText: normalizedText,
@@ -5076,42 +5155,56 @@ export class LibraryGovernanceService {
       return { ...this.lyricsBatchStatus };
     }
     const snap = this.getSnapshot(false);
-    const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 50_000) : 10_000;
+    const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 100_000) : 20_000;
+    const missedCache = this.loadMissedCache('lyrics_batch_missed_v1');
+    const dbLyricsIds = this.store.getAllLyricsOverrideIds();
+
+    // 优先处理目录已在 dirLrcStemsCache 中确认缺 .lrc 的曲目，其余按需即时扫描单专辑目录（零等待 45s 阻塞！）
+    const confirmedMissing: typeof snap.lrcTrackTargets = [];
+    const uncheckedMissing: typeof snap.lrcTrackTargets = [];
+    for (const t of snap.lrcTrackTargets) {
+      if (missedCache.has(t.trackId) || dbLyricsIds.has(t.trackId)) continue;
+      const stems = this.dirLrcStemsCache.get(t.dirKey);
+      if (stems) {
+        const audioStem = path.basename(t.relative, path.extname(t.relative)).normalize('NFC').toLowerCase();
+        if (stems.has(audioStem)) continue;
+        confirmedMissing.push(t);
+      } else {
+        uncheckedMissing.push(t);
+      }
+    }
+    const targets = [...confirmedMissing, ...uncheckedMissing].slice(0, cap);
     const now = Date.now();
     this.lyricsBatchAbort = false;
     this.lyricsBatchStatus = {
-      state: 'running',
-      totalTracks: Math.min(cap, snap.lrcTrackTargets.length),
+      state: targets.length > 0 ? 'running' : 'completed',
+      totalTracks: targets.length,
       processedTracks: 0,
       writtenCount: 0,
       skippedCount: 0,
       failedCount: 0,
+      ...(targets.length > 0 ? { currentTrackLabel: '正在启动五路多源同步歌词检索…' } : {}),
       startedAt: now,
       updatedAt: now,
     };
+    if (targets.length === 0) {
+      return { ...this.lyricsBatchStatus };
+    }
 
     this.lyricsBatchPromise = (async () => {
-      const missedCache = this.loadMissedCache('lyrics_batch_missed_v1');
-      let writtenSinceInvalidate = 0;
+      let writtenSinceFlush = 0;
+      const onDemandPersist: Array<{ dirKey: string; stems: string[]; scannedAt: number }> = [];
+      const flushOnDemandDirs = () => {
+        if (onDemandPersist.length === 0) return;
+        const slice = onDemandPersist.splice(0, onDemandPersist.length);
+        try {
+          this.store.upsertDirLrcIndexBatch(slice);
+        } catch {
+          // non-fatal
+        }
+      };
       try {
-        if (this.lrcWarmPromise) {
-          await this.lrcWarmPromise;
-        }
-        const freshSnap = this.getSnapshot(false);
-        const targets = freshSnap.lrcTrackTargets
-          .filter(t => !missedCache.has(t.trackId))
-          .slice(0, cap);
-        this.lyricsBatchStatus = {
-          ...this.lyricsBatchStatus,
-          totalTracks: targets.length,
-          updatedAt: Date.now(),
-        };
-        if (targets.length === 0) {
-          this.lyricsBatchStatus = { ...this.lyricsBatchStatus, state: 'completed', updatedAt: Date.now() };
-          return;
-        }
-
-        // CoverDrop 五路多源并发补词池（3 路并发，每源内置 429 独立冷却，不再每曲重建全库快照！）
+        // CoverDrop 五路多源并发补词池（3 路并发，零等待全盘预热，按专辑目录即时缓存 .lrc 并持久化！）
         let cursor = 0;
         const workerCount = Math.min(3, targets.length);
         const runWorker = async () => {
@@ -5127,17 +5220,29 @@ export class LibraryGovernanceService {
             };
             try {
               const fullAudio = path.join(t.rootPath, t.relative);
+              const dirFull = path.dirname(fullAudio);
               const stem = path.basename(fullAudio, path.extname(fullAudio));
               const normStem = stem.normalize('NFC').toLowerCase();
-              const cachedStems = this.dirLrcStemsCache.get(t.dirKey);
-              const lrcPath = path.join(path.dirname(fullAudio), `${stem}.lrc`);
-              const hasDiskLrc = cachedStems
-                ? cachedStems.has(normStem)
-                : await fsp.access(lrcPath).then(() => true, () => false);
-              if (hasDiskLrc || this.store.getLyricsOverride(t.trackId)) {
-                if (hasDiskLrc && !cachedStems) {
-                  this.dirLrcStemsCache.set(t.dirKey, new Set([normStem]));
+              let cachedStems = this.dirLrcStemsCache.get(t.dirKey);
+              if (!cachedStems) {
+                const stems = new Set<string>();
+                try {
+                  const names = await fsp.readdir(dirFull);
+                  for (const f of names) {
+                    if (f.toLowerCase().endsWith('.lrc')) {
+                      stems.add(f.slice(0, -4).normalize('NFC').toLowerCase());
+                    }
+                  }
+                } catch {
+                  // ignore unreadable dir
                 }
+                this.dirLrcStemsCache.set(t.dirKey, stems);
+                onDemandPersist.push({ dirKey: t.dirKey, stems: [...stems], scannedAt: Date.now() });
+                if (onDemandPersist.length >= 50) flushOnDemandDirs();
+                cachedStems = stems;
+              }
+              const hasDiskLrc = cachedStems.has(normStem);
+              if (hasDiskLrc || this.store.getLyricsOverride(t.trackId)) {
                 this.lyricsBatchStatus = {
                   ...this.lyricsBatchStatus,
                   processedTracks: this.lyricsBatchStatus.processedTracks + 1,
@@ -5164,17 +5269,17 @@ export class LibraryGovernanceService {
                   deferInvalidate: true,
                   resolvedTrack: { rootPath: t.rootPath, relative: t.relative, dirKey: t.dirKey },
                 });
-                writtenSinceInvalidate += 1;
+                writtenSinceFlush += 1;
                 this.lyricsBatchStatus = {
                   ...this.lyricsBatchStatus,
                   processedTracks: this.lyricsBatchStatus.processedTracks + 1,
                   writtenCount: this.lyricsBatchStatus.writtenCount + 1,
                   updatedAt: Date.now(),
                 };
-                if (writtenSinceInvalidate >= 50) {
-                  writtenSinceInvalidate = 0;
-                  this.invalidate();
+                if (writtenSinceFlush >= 25) {
+                  writtenSinceFlush = 0;
                   this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
+                  flushOnDemandDirs();
                 }
               } else {
                 missedCache.set(t.trackId, Date.now());
@@ -5186,6 +5291,7 @@ export class LibraryGovernanceService {
                 };
                 if (this.lyricsBatchStatus.skippedCount % 50 === 0) {
                   this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
+                  flushOnDemandDirs();
                 }
               }
               await new Promise(resolve => setTimeout(resolve, 100));
@@ -5202,17 +5308,19 @@ export class LibraryGovernanceService {
         };
 
         await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        flushOnDemandDirs();
         this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
         this.lyricsBatchStatus = {
           ...this.lyricsBatchStatus,
           state: this.lyricsBatchAbort ? 'stopped' : 'completed',
           updatedAt: Date.now(),
         };
-        if (this.lyricsBatchStatus.writtenCount > 0) {
+        if (this.lyricsBatchStatus.writtenCount > 0 || onDemandPersist.length > 0) {
           this.invalidate();
           this.onGovernanceMutated?.();
         }
       } catch (err) {
+        flushOnDemandDirs();
         this.saveMissedCache('lyrics_batch_missed_v1', missedCache);
         this.lyricsBatchStatus = {
           ...this.lyricsBatchStatus,

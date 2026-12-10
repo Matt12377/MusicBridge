@@ -117,7 +117,12 @@ export interface LibraryGovernanceHealthReport {
   artworkOverridesCount: number;
   missingLyricsCount: number;
   lyricsFilledCount: number;
+  lyricsLocalLrcCount?: number;
+  lyricsPrivateDbCount?: number;
+  lyricsExcludedInstrumentalCount?: number;
+  lyricsLrcScanPendingDirs?: number;
   unclassifiedGenreCount?: number;
+  autoClassifiableGenreCount?: number;
   classifiedGenreCount?: number;
   sacdIsoMastersTotal?: number;
   sacdIsoLinkedDsfCount?: number;
