@@ -602,6 +602,7 @@ export class LibraryGovernanceService {
   private dirLrcStemsCache = new Map<string, Set<string>>();
   private lrcWarmPromise: Promise<void> | null = null;
   private lyricsFilledInSession = 0;
+  private lastKnownRootsById = new Map<string, RawRoot>();
   private acousticGenreCache: {
     versionKey: string;
     checkedAt: number;
@@ -1023,10 +1024,51 @@ export class LibraryGovernanceService {
     this.artworkBatchAbort = true;
     this.lyricsBatchAbort = true;
     this.cueSplitAbortController?.abort();
-    const pending = [this.durationJobPromise, this.cueSplitJobPromise, this.artworkBatchPromise, this.lyricsBatchPromise].filter(Boolean);
+    this.genreEnrichAbort?.abort();
+    this.sacdExtractAbort?.abort();
+    const pending = [
+      this.durationJobPromise,
+      this.cueSplitJobPromise,
+      this.artworkBatchPromise,
+      this.lyricsBatchPromise,
+      this.genreEnrichPromise,
+      this.sacdExtractPromise,
+    ].filter(Boolean);
     if (pending.length > 0) {
       await Promise.allSettled(pending);
     }
+  }
+
+  /**
+   * 轻量按 rootId 读取根目录元信息：绝不在批量补图/补词循环中触发 10 万首全库快照重建！
+   */
+  private getRootByIdFast(rootId: string): RawRoot | undefined {
+    const fromFast = this.lastKnownRootsById.get(rootId) ?? this.cachedSnapshot?.rootsById.get(rootId);
+    if (fromFast) return fromFast;
+    let found: RawRoot | undefined;
+    this.withReadOnlyDb(this.collectionDbPath, undefined, db => {
+      try {
+        const row = db.prepare(`
+          SELECT lcr.id AS root_id, lcr.source_root_id, lcr.data AS lcr_data, sr.data AS sr_data
+          FROM local_catalog_roots lcr
+          JOIN source_roots sr ON sr.id = lcr.source_root_id
+          WHERE lcr.id = ?
+        `).get(rootId) as { root_id: string; source_root_id: string; lcr_data: string; sr_data: string } | undefined;
+        if (!row) return;
+        const sr = safeJson<{ path?: string; label?: string }>(row.sr_data, {});
+        const lcr = safeJson<{ label?: string }>(row.lcr_data, {});
+        const rootPath = typeof sr.path === 'string' ? sr.path.replace(/\/+$/u, '') : '';
+        const label = (typeof lcr.label === 'string' && lcr.label.trim())
+          || (typeof sr.label === 'string' && sr.label.trim())
+          || path.basename(rootPath)
+          || row.root_id;
+        found = { rootId: row.root_id, sourceRootId: row.source_root_id, label, path: rootPath };
+        this.lastKnownRootsById.set(rootId, found);
+      } catch {
+        // ignore minimal test DBs without source_roots
+      }
+    });
+    return found ?? this.getSnapshot(false).rootsById.get(rootId);
   }
 
   private withReadOnlyDb<T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T {
@@ -1057,6 +1099,8 @@ export class LibraryGovernanceService {
           durationJob: { ...this.durationJobStatus },
           artworkBatchJob: { ...this.artworkBatchStatus },
           lyricsBatchJob: { ...this.lyricsBatchStatus },
+          genreEnrichJob: { ...this.genreEnrichStatus },
+          sacdExtractJob: this.getSacdExtractStatus(),
           recentBatches: this.store.listBatches(15),
         },
       };
@@ -1301,6 +1345,7 @@ export class LibraryGovernanceService {
     });
 
     const rootsById = new Map(rawRoots.map(r => [r.rootId, r]));
+    this.lastKnownRootsById = new Map(rootsById);
     const overlappedRootIds = new Set(rawRoots.filter(r => Boolean(r.overlappedByRootId)).map(r => r.rootId));
 
     // 统计各根目录曲目数、格式分布、目录内音频数与同目录兄弟共识
@@ -2265,6 +2310,20 @@ export class LibraryGovernanceService {
       };
     }
 
+    // 7.1 SACD ISO 母盘资产识别：先从 rejected-files 中升格移出已识别 SACD .iso，再精确汇总原因与健康分
+    const sacdMasters = this.store.getAllSacdMasters();
+    const sacdMasterPaths = new Set(sacdMasters.map(m => `${m.rootId}\0${m.relativePath.normalize('NFC')}`));
+    const filteredRejected = rejectedIssues.filter(item => {
+      if (!/\.iso$/iu.test(item.relativePath)) return true;
+      const key = `${item.rootId ?? ''}\0${item.relativePath.normalize('NFC')}`;
+      return !sacdMasterPaths.has(key);
+    });
+    buckets['rejected-files'] = filteredRejected;
+    const filteredRejectedByReason: Record<string, number> = {};
+    for (const item of filteredRejected) {
+      filteredRejectedByReason[item.reason] = (filteredRejectedByReason[item.reason] ?? 0) + 1;
+    }
+
     // 计算综合健康分（0–100）
     const overlappingCount = overlappingRootIssues.length;
     const unmarkedWholeDiscs = Math.max(0, wholeDiscWithSplitsTotal - wholeDiscMarkedCount);
@@ -2283,21 +2342,10 @@ export class LibraryGovernanceService {
     if (artworkTotalBindings > 0 && buckets['missing-artwork'].length > 0) {
       penalty += Math.min(15, Math.round((buckets['missing-artwork'].length / artworkTotalBindings) * 180));
     }
-    if (rejectedIssues.length > 0) {
-      penalty += Math.min(5, Math.max(1, Math.round((rejectedIssues.length / Math.max(1, totalPrimaryTracks)) * 500)));
+    if (filteredRejected.length > 0) {
+      penalty += Math.min(5, Math.max(1, Math.round((filteredRejected.length / Math.max(1, totalPrimaryTracks)) * 500)));
     }
     const healthScore = Math.max(0, Math.min(100, Math.round(100 - penalty)));
-
-    // 7.1 双轴流派（语种 × 9大类55子流派）与 SACD ISO 母盘资产视图计算
-    const sacdMasters = this.store.getAllSacdMasters();
-    const sacdMasterPaths = new Set(sacdMasters.map(m => `${m.rootId}\0${m.relativePath.normalize('NFC')}`));
-    // 将已识别为 SACD 母盘的 .iso 从 rejected-files 中升格移出，不再误报为损坏/拒绝文件
-    const filteredRejected = rejectedIssues.filter(item => {
-      if (!/\.iso$/iu.test(item.relativePath)) return true;
-      const key = `${item.rootId ?? ''}\0${item.relativePath.normalize('NFC')}`;
-      return !sacdMasterPaths.has(key);
-    });
-    buckets['rejected-files'] = filteredRejected;
 
     let sacdIsoLinkedDsfCount = 0;
     let sacdIsoPendingExtractCount = 0;
@@ -2395,6 +2443,20 @@ export class LibraryGovernanceService {
       for (const item of group) {
         const res = classifiedMap.get(item.t.trackId);
         const ov = overlays.get(item.t.trackId);
+        const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
+        const existingNormLang = normalizeLanguageCode(ov?.language);
+        // 幂等性保护：若自愈复检得出的 (primaryGenre, language) 与现有覆盖层完全一致（如华语库里真正的日/韩文原声曲），
+        // 直接记为已分类，彻底杜绝「反复治理同样 843 首」的死循环！
+        if (
+          res?.primaryGenre
+          && res.language
+          && ov?.primaryGenre === res.primaryGenre
+          && existingNormLang === res.language
+          && !hasLegacyShortLang
+        ) {
+          classifiedGenreCount += 1;
+          continue;
+        }
         if (res?.primaryGenre && res.language) {
           pendingGenrePatches.push({
             trackId: item.t.trackId,
@@ -2482,6 +2544,7 @@ export class LibraryGovernanceService {
       editionTaggedCount,
       multiEditionGroupsCount: multiEditionGroups.length,
       multiEditionAlbumsCount,
+      multiEditionPinnedCount: multiEditionGroups.filter(g => Boolean(g.pinnedRelativeDir)).length,
       governedOverlayCount: overlays.size,
       durationResolvedCount,
       durationMissingCount,
@@ -2498,12 +2561,12 @@ export class LibraryGovernanceService {
       sacdIsoLinkedDsfCount,
       sacdIsoPendingExtractCount,
       rejectedFilesCount: filteredRejected.length,
-      rejectedByReason,
+      rejectedByReason: filteredRejectedByReason,
       durationJob: { ...this.durationJobStatus },
       artworkBatchJob: { ...this.artworkBatchStatus },
       lyricsBatchJob: { ...this.lyricsBatchStatus },
       genreEnrichJob: { ...this.genreEnrichStatus },
-      sacdExtractJob: { ...this.sacdExtractStatus },
+      sacdExtractJob: this.getSacdExtractStatus(),
       recentBatches: this.store.listBatches(15),
     };
 
@@ -3059,8 +3122,7 @@ export class LibraryGovernanceService {
     minResolutionPx?: number | undefined;
     maxAspectDiff?: number | undefined;
   }): Promise<{ applied: boolean; filePath: string; width: number; height: number; dataUrl?: string }> {
-    const snap = this.getSnapshot(false);
-    const root = snap.rootsById.get(input.rootId);
+    const root = this.getRootByIdFast(input.rootId);
     if (!root || !root.path) {
       throw new Error('未找到对应的本地曲库根目录');
     }
@@ -3166,7 +3228,7 @@ export class LibraryGovernanceService {
     };
   }
 
-  private resolveSafeTrackPaths(track: RawTrack): { sourcePath: string; targetDir: string; targetDirRelative: string } {
+  private resolveSafeTrackPaths(track: Pick<RawTrack, 'rootPath' | 'relative'>): { sourcePath: string; targetDir: string; targetDirRelative: string } {
     if (!track.rootPath) {
       throw new Error('未找到对应的本地曲库根目录路径');
     }
@@ -4150,8 +4212,7 @@ export class LibraryGovernanceService {
     rootId: string;
     relativeDir: string;
   }): Promise<readonly LibraryGovernanceCoverCandidate[]> {
-    const snap = this.getSnapshot(false);
-    const root = snap.rootsById.get(input.rootId);
+    const root = this.getRootByIdFast(input.rootId);
     if (!root || !root.path) return [];
     const cleanRelDir = input.relativeDir.replace(/^\/+/u, '');
     if (cleanRelDir.split('/').some(seg => seg === '..')) return [];
@@ -4196,8 +4257,7 @@ export class LibraryGovernanceService {
       });
     }
 
-    const snap = this.getSnapshot(false);
-    const root = snap.rootsById.get(input.rootId);
+    const root = this.getRootByIdFast(input.rootId);
     if (!root || !root.path) {
       throw new Error('未找到对应的本地曲库根目录');
     }
@@ -4619,6 +4679,9 @@ export class LibraryGovernanceService {
                   skippedLowConfidence: this.artworkBatchStatus.skippedLowConfidence + 1,
                   updatedAt: Date.now(),
                 };
+                if (this.artworkBatchStatus.skippedLowConfidence % 25 === 0) {
+                  this.saveMissedCache('artwork_batch_missed_v1', missedCache);
+                }
               }
               await new Promise(resolve => setTimeout(resolve, 100));
             }
@@ -4940,9 +5003,9 @@ export class LibraryGovernanceService {
     overwriteExisting?: boolean | undefined;
     sourceLabel?: string | undefined;
     deferInvalidate?: boolean | undefined;
+    resolvedTrack?: { rootPath: string; relative: string; dirKey: string } | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
-    const snap = this.getSnapshot(false);
-    const track = snap.tracksById.get(input.trackId);
+    const track = input.resolvedTrack ?? this.getSnapshot(false).tracksById.get(input.trackId);
     if (!track) throw new Error('未找到对应的曲目记录');
     const { sourcePath, targetDir } = this.resolveSafeTrackPaths(track);
     const stem = path.basename(sourcePath, path.extname(sourcePath));
@@ -4951,10 +5014,12 @@ export class LibraryGovernanceService {
     const sourceWriteOn = this.isSourceWriteEnabled();
 
     if (sourceWriteOn) {
-      if (!fs.existsSync(targetDir)) {
+      const targetExists = await fsp.stat(targetDir).then(s => s.isDirectory(), () => false);
+      if (!targetExists) {
         throw new Error(`音频所在目录不可访问：${targetDir}`);
       }
-      if (!input.overwriteExisting && fs.existsSync(lrcFilePath)) {
+      const lrcExists = await fsp.access(lrcFilePath).then(() => true, () => false);
+      if (!input.overwriteExisting && lrcExists) {
         throw new Error(`同目录已存在同名歌词文件 ${stem}.lrc；如需替换请勾选允许覆盖`);
       }
       await this.writeControlledSourceFile(lrcFilePath, normalizedText, 'lyrics', '写入源目录歌词 .lrc');
@@ -4978,7 +5043,11 @@ export class LibraryGovernanceService {
 
     // 方案 A（受控源写关闭时的纯私有库模式）：绝不修改 NAS / 本地音频源目录；
     // 若源目录已存在同名 .lrc 且试图覆盖，仍严格触发 Audit #06 门禁拒绝。
-    if (fs.existsSync(lrcFilePath)) {
+    const cachedDirStems = this.dirLrcStemsCache.get(track.dirKey);
+    const lrcExists = cachedDirStems
+      ? cachedDirStems.has(stem.normalize('NFC').toLowerCase())
+      : await fsp.access(lrcFilePath).then(() => true, () => false);
+    if (lrcExists) {
       if (input.overwriteExisting) {
         this.assertSourceWriteAllowed('写入源目录歌词 .lrc');
       }
@@ -5059,12 +5128,15 @@ export class LibraryGovernanceService {
             try {
               const fullAudio = path.join(t.rootPath, t.relative);
               const stem = path.basename(fullAudio, path.extname(fullAudio));
+              const normStem = stem.normalize('NFC').toLowerCase();
+              const cachedStems = this.dirLrcStemsCache.get(t.dirKey);
               const lrcPath = path.join(path.dirname(fullAudio), `${stem}.lrc`);
-              if (fs.existsSync(lrcPath) || this.store.getLyricsOverride(t.trackId)) {
-                if (fs.existsSync(lrcPath)) {
-                  let stems = this.dirLrcStemsCache.get(t.dirKey);
-                  if (!stems) { stems = new Set(); this.dirLrcStemsCache.set(t.dirKey, stems); }
-                  stems.add(stem.normalize('NFC').toLowerCase());
+              const hasDiskLrc = cachedStems
+                ? cachedStems.has(normStem)
+                : await fsp.access(lrcPath).then(() => true, () => false);
+              if (hasDiskLrc || this.store.getLyricsOverride(t.trackId)) {
+                if (hasDiskLrc && !cachedStems) {
+                  this.dirLrcStemsCache.set(t.dirKey, new Set([normStem]));
                 }
                 this.lyricsBatchStatus = {
                   ...this.lyricsBatchStatus,
@@ -5090,6 +5162,7 @@ export class LibraryGovernanceService {
                   overwriteExisting: false,
                   sourceLabel: matched.sourceLabel,
                   deferInvalidate: true,
+                  resolvedTrack: { rootPath: t.rootPath, relative: t.relative, dirKey: t.dirKey },
                 });
                 writtenSinceInvalidate += 1;
                 this.lyricsBatchStatus = {
@@ -6002,7 +6075,7 @@ export class LibraryGovernanceService {
             pendingAlbumsCount += 1;
             this.genreEnrichStatus.enrichedAlbums += 1;
             this.genreEnrichStatus.enrichedTracks += grp.trackIds.length;
-            if (pendingAlbumsCount >= 25) {
+            if (pendingAlbumsCount >= 5) {
               flushPatches();
               this.saveMissedCache('online_genre_missed_v1', missedCache);
             }

@@ -172,9 +172,11 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         if (status.state !== 'running') {
           stopLyricsBatchPolling()
           if (status.state === 'completed') {
-            actionNotice.value = `批量同步歌词补齐完成：写入 ${status.writtenCount} 首 .lrc，跳过 ${status.skippedCount} 首。`
+            actionNotice.value = `批量同步歌词补齐完成：已写入 ${status.writtenCount} 首同步歌词，跳过 ${status.skippedCount} 首${status.failedCount > 0 ? `，失败 ${status.failedCount} 首` : ''}。`
           } else if (status.state === 'stopped') {
-            actionNotice.value = `已暂停批量补齐歌词：本次已写入 ${status.writtenCount} 首 .lrc。`
+            actionNotice.value = `已暂停批量补齐歌词：本次已写入 ${status.writtenCount} 首同步歌词。`
+          } else if (status.state === 'error') {
+            actionError.value = status.error || '批量补齐歌词遇到错误'
           }
           void loadHealth(true)
         }
@@ -271,6 +273,16 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       if (report.lyricsBatchJob) {
         lyricsBatchJob.value = report.lyricsBatchJob
         if (report.lyricsBatchJob.state === 'running') ensureLyricsBatchPolling()
+      }
+      if (report.genreEnrichJob) {
+        onlineGenreEnrichJob.value = report.genreEnrichJob
+        if (report.genreEnrichJob.state === 'running') ensureGenreEnrichPolling()
+      }
+      if (report.sacdExtractJob) {
+        sacdExtractJob.value = report.sacdExtractJob
+        sacdExtractAvailable.value = report.sacdExtractJob.sacdExtractAvailable
+        sacdExtractBinaryPath.value = report.sacdExtractJob.sacdExtractBinaryPath ?? ''
+        if (report.sacdExtractJob.state === 'running') ensureSacdExtractPolling()
       }
       if (report.durationJob.state === 'running') {
         ensureDurationPolling()
@@ -579,7 +591,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
           sourceLabel: candidate.sourceLabel,
           overwriteExisting: coverOverwriteExisting.value,
         })
-      actionNotice.value = `已将高清封面写入 ${res.filePath}（${res.width}×${res.height}），Mousa 与 Roon 均可直接识别。`
+      const destLabel = res.filePath.includes('/db-covers/') ? 'Mousa 私有封面库（不改写源目录）' : res.filePath
+      actionNotice.value = `已将高清封面写入 ${destLabel}（${res.width}×${res.height}）。`
       closeCoverPicker()
       await loadHealth(true)
       options.onMutated?.()
@@ -604,7 +617,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         sourceLabel: payload.sourceLabel || '手动导入封面',
         overwriteExisting: coverOverwriteExisting.value,
       })
-      actionNotice.value = `已将自定义封面写入 ${res.filePath}（${res.width}×${res.height}），Mousa 与 Roon 均可直接识别。`
+      const destLabel = res.filePath.includes('/db-covers/') ? 'Mousa 私有封面库（不改写源目录）' : res.filePath
+      actionNotice.value = `已将自定义封面写入 ${destLabel}（${res.width}×${res.height}）。`
       closeCoverPicker()
       await loadHealth(true)
       options.onMutated?.()
@@ -1080,7 +1094,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         lrcText: candidate.lrcText,
         overwriteExisting: lyricsOverwriteExisting.value,
       })
-      actionNotice.value = `已将同步歌词写入 ${res.lrcFilePath}。`
+      const destLabel = res.lrcFilePath.startsWith('mousa-db://') ? 'Mousa 私有歌词库（不改写源目录）' : res.lrcFilePath
+      actionNotice.value = `已将同步歌词写入 ${destLabel}。`
       lyricsTarget.value = null
       lyricsCandidates.value = []
       await loadHealth(true)
@@ -1160,27 +1175,41 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     if (genreEnrichTimer) { clearInterval(genreEnrichTimer); genreEnrichTimer = null }
   }
 
+  function ensureGenreEnrichPolling(): void {
+    if (genreEnrichTimer || !options.api?.getOnlineGenreEnrichStatus) return
+    genreEnrichTimer = setInterval(async () => {
+      if (!options.api?.getOnlineGenreEnrichStatus) { stopGenreEnrichPolling(); return }
+      const cur = await options.api.getOnlineGenreEnrichStatus().catch(() => null)
+      if (!cur) return
+      onlineGenreEnrichJob.value = cur
+      if (cur.state !== 'running') {
+        stopGenreEnrichPolling()
+        if (cur.state === 'error') {
+          actionError.value = cur.error || 'MusicBrainz 在线流派补全中断'
+        } else if (cur.enrichedTracks > 0) {
+          actionNotice.value = `MusicBrainz 流派增强完成：已补齐 ${cur.enrichedAlbums} 张专辑（${cur.enrichedTracks} 首），跳过 ${cur.skippedAlbums} 张。`
+          void loadHealth(true)
+          options.onMutated?.()
+        } else if (cur.state === 'completed') {
+          actionNotice.value = `MusicBrainz 本轮核对 ${cur.processedAlbums} 张专辑完成，暂未发现更细粒度流派标签（已缓存跳过避免重复请求）。`
+        } else if (cur.state === 'stopped') {
+          actionNotice.value = `已暂停 MusicBrainz 在线流派增强：本次已处理 ${cur.processedAlbums} 张专辑（增强 ${cur.enrichedAlbums} 张）。`
+        }
+      }
+    }, 1800)
+  }
+
   async function startOnlineGenreEnrich(): Promise<void> {
     if (!options.api?.startOnlineGenreEnrich) return
     actionError.value = ''
+    actionNotice.value = ''
     try {
       const st = await options.api.startOnlineGenreEnrich({ maxAlbums: 200 })
       onlineGenreEnrichJob.value = st
-      if (st.state === 'running' && !genreEnrichTimer) {
-        genreEnrichTimer = setInterval(async () => {
-          if (!options.api?.getOnlineGenreEnrichStatus) return
-          const cur = await options.api.getOnlineGenreEnrichStatus().catch(() => null)
-          if (!cur) return
-          onlineGenreEnrichJob.value = cur
-          if (cur.state !== 'running') {
-            stopGenreEnrichPolling()
-            if (cur.enrichedTracks > 0) {
-              actionNotice.value = `MusicBrainz 流派补全完成：补齐 ${cur.enrichedAlbums} 张专辑（${cur.enrichedTracks} 首）。`
-              void loadHealth(true)
-              options.onMutated?.()
-            }
-          }
-        }, 1800)
+      if (st.state === 'running') {
+        ensureGenreEnrichPolling()
+      } else if (st.state === 'completed' && st.totalAlbums === 0) {
+        actionNotice.value = '当前曲库专辑均已完成高置信流派分类或已在 30 天内在线核对完毕。'
       }
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '启动在线流派补全失败'
@@ -1199,6 +1228,27 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   function stopSacdExtractPolling(): void {
     if (sacdExtractTimer) { clearInterval(sacdExtractTimer); sacdExtractTimer = null }
+  }
+
+  function ensureSacdExtractPolling(): void {
+    if (sacdExtractTimer || !options.api?.getSacdExtractStatus) return
+    sacdExtractTimer = setInterval(async () => {
+      if (!options.api?.getSacdExtractStatus) { stopSacdExtractPolling(); return }
+      const cur = await options.api.getSacdExtractStatus().catch(() => null)
+      if (!cur) return
+      sacdExtractJob.value = cur
+      if (cur.state !== 'running') {
+        stopSacdExtractPolling()
+        if (cur.state === 'error' && cur.error) {
+          actionError.value = cur.error
+        } else {
+          actionNotice.value = `SACD 安全解包完成：成功 ${cur.extractedMasters} 张${cur.failedMasters > 0 ? `，失败 ${cur.failedMasters} 张` : ''}（原 .iso 母盘均完整保留）。`
+        }
+        void loadSacdMasters(issueQuery.value)
+        void loadHealth(true)
+        options.onMutated?.()
+      }
+    }, 1800)
   }
 
   async function loadSacdMasters(query = ''): Promise<void> {
@@ -1259,20 +1309,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         actionError.value = st.error
         return
       }
-      if (st.state === 'running' && !sacdExtractTimer) {
-        sacdExtractTimer = setInterval(async () => {
-          if (!options.api?.getSacdExtractStatus) return
-          const cur = await options.api.getSacdExtractStatus().catch(() => null)
-          if (!cur) return
-          sacdExtractJob.value = cur
-          if (cur.state !== 'running') {
-            stopSacdExtractPolling()
-            actionNotice.value = `SACD 安全解包完成：成功 ${cur.extractedMasters} 张（原 .iso 母盘均完整保留）。`
-            void loadSacdMasters(issueQuery.value)
-            void loadHealth(true)
-            options.onMutated?.()
-          }
-        }, 1800)
+      if (st.state === 'running') {
+        ensureSacdExtractPolling()
       }
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '启动 SACD 解包失败'

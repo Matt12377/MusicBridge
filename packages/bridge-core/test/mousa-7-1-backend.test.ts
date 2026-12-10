@@ -1103,3 +1103,146 @@ test('Mousa 7.1.8: Cover accuracy gates, artwork-wall projection, 120k acoustic 
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('Mousa 7.1.9: idempotent genre-language classification (no 843-track loop), classical Opera Orchestra fix, and health report job/pinned metrics', async () => {
+  // 1. Classical "Vienna State Opera Orchestra" must classify as symphony_orchestral + instrumental (NOT opera with missing language!)
+  const mahler = classifyTrackDualAxis({
+    trackId: 't-mahler',
+    rootLabel: '古典',
+    relativePath: '原厂数码母带／古典乐4/古斯塔夫·马勒／Gustav Mahler/Symphony No.2 - Vienna State Opera Orchestra/01.wav',
+    title: '01',
+    artist: 'Scherchen VSOO',
+    album: 'Mahler 2nd Sym',
+  });
+  assert.equal(mahler?.primaryGenre, 'classical');
+  assert.equal(mahler?.language, 'instrumental');
+  assert.ok(mahler?.subGenres.includes('symphony_orchestral'));
+
+  // Genuine opera still gets opera_art_song + valid eu-other language fallback
+  const tosca = classifyTrackDualAxis({
+    trackId: 't-tosca',
+    rootLabel: '古典',
+    relativePath: 'Puccini/Opera Tosca/01 Act I.flac',
+    title: 'Act I',
+    artist: 'Maria Callas',
+    album: 'Tosca Opera',
+  });
+  assert.equal(tosca?.primaryGenre, 'classical');
+  assert.equal(tosca?.language, 'eu-other');
+  assert.ok(tosca?.subGenres.includes('opera_art_song'));
+
+  // 2. Previously unclassified 日韩 & 华语 tracks now get accurate curated priors or low-conf pop baseline
+  const hisaishi = classifyTrackDualAxis({
+    trackId: 't-hisaishi',
+    rootLabel: '日韩',
+    relativePath: 'Joe Hisaishi/Spirited Away/01 One Summer Day.flac',
+    title: 'One Summer Day',
+    artist: 'Joe Hisaishi',
+    album: 'Spirited Away',
+  });
+  assert.equal(hisaishi?.primaryGenre, 'soundtrack_stage');
+  assert.equal(hisaishi?.language, 'ja');
+
+  const zard = classifyTrackDualAxis({
+    trackId: 't-zard',
+    rootLabel: '日韩',
+    relativePath: 'ZARD/揺れる想い/01 揺れる想い.flac',
+    title: '揺れる想い',
+    artist: 'ZARD',
+    album: '揺れる想い',
+  });
+  assert.equal(zard?.primaryGenre, 'pop');
+  assert.equal(zard?.language, 'ja');
+  assert.ok((zard?.confidence ?? 1) < 0.84, 'Baseline pop prior must stay < 0.84 so acoustic/online/embedded always override');
+
+  // 3. Idempotency test: Korean OST inside 华语 root (the real 843-track loop!) must apply ONCE and report 0 pending on pass 2!
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa719-gov-'));
+  try {
+    const colDbPath = path.join(tmp, 'collection.v1.sqlite');
+    const colDb = new DatabaseSync(colDbPath);
+    colDb.exec(`
+      CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_observations (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    `);
+    const rootDir = path.join(tmp, '华语');
+    await mkdir(path.join(rootDir, '黎明/2000-无政府主义电影原声大碟[韩国版][WAV]'), { recursive: true });
+    colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-zh', JSON.stringify({ path: rootDir, label: '华语' }));
+    colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-zh', 'sr-zh', JSON.stringify({ label: '华语' }));
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?)').run(
+      'a-ko-ost',
+      'r-zh',
+      '黎明/2000-无政府主义电影原声大碟[韩国版][WAV]/12 黎明 - 의열단 Theme.wav',
+      JSON.stringify({ size: 20_000_000 }),
+    );
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t-ko-ost', 'a-ko-ost', JSON.stringify({}));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(
+      't-ko-ost',
+      JSON.stringify({ fields: { title: '의열단 Theme', artist: '黎明', album: '无政府主义电影原声大碟' } }),
+    );
+    // Rejected SACD .iso + one real PARSE_FAILED file
+    colDb.prepare('INSERT INTO local_scan_file_state VALUES (?, ?, ?)').run(
+      'r-zh',
+      'SACD/Test.iso',
+      JSON.stringify({ outcome: 'rejected', failureCode: 'UNSUPPORTED' }),
+    );
+    colDb.prepare('INSERT INTO local_scan_file_state VALUES (?, ?, ?)').run(
+      'r-zh',
+      'broken.flac',
+      JSON.stringify({ outcome: 'rejected', failureCode: 'PARSE_FAILED' }),
+    );
+    colDb.close();
+
+    const store = new LibraryGovernanceStore(path.join(tmp, 'gov.sqlite'));
+    try {
+      store.upsertSacdMaster({
+        assetId: 'sacd:test-1',
+        rootId: 'r-zh',
+        relativePath: 'SACD/Test.iso',
+        albumDir: 'SACD',
+        fileSizeBytes: 2_000_000_000,
+        extractionStatus: 'master_only',
+        linkedDsfCount: 0,
+        updatedAt: Date.now(),
+      });
+
+      const svc = new LibraryGovernanceService({
+        collectionDbPath: colDbPath,
+        store,
+        isSourceWriteEnabled: () => false,
+      });
+
+      const h1 = svc.getHealthReport(true);
+      assert.equal(h1.unclassifiedGenreCount, 1);
+      assert.equal(h1.rejectedFilesCount, 1, 'SACD ISO must be excluded from rejectedFilesCount');
+      assert.equal(h1.rejectedByReason.UNSUPPORTED, undefined, 'SACD ISO must also be excluded from rejectedByReason');
+      assert.equal(h1.rejectedByReason.PARSE_FAILED, 1);
+      assert.ok(h1.genreEnrichJob, 'Health report must include genreEnrichJob');
+      assert.ok(h1.sacdExtractJob, 'Health report must include sacdExtractJob');
+      assert.equal(h1.multiEditionPinnedCount, 0);
+
+      // Apply pass 1 -> classifies `t-ko-ost` as `ko` + `soundtrack_stage`
+      const receipt1 = svc.applyFix({ kind: 'classify-genre-language' });
+      assert.equal(receipt1.affectedCount, 1);
+
+      // Pass 2 -> MUST be idempotent: 0 unclassified, 0 preview candidates!
+      const h2 = svc.getHealthReport(true);
+      assert.equal(h2.unclassifiedGenreCount, 0, 'Korean OST in 华语 root must NOT loop back into unclassifiedGenreCount!');
+      assert.equal(h2.classifiedGenreCount, 1);
+      const preview2 = svc.previewFix({ kind: 'classify-genre-language' });
+      assert.equal(preview2.totalCandidates, 0, 'Second classify pass must have 0 pending candidates');
+
+      // TTL-cached health report must still expose genreEnrichJob and sacdExtractJob
+      const hCached = svc.getHealthReport(false);
+      assert.ok(hCached.genreEnrichJob && hCached.sacdExtractJob);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

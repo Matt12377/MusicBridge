@@ -504,7 +504,7 @@ const CANTONESE_HINT_RE = /粤语|粵語|港版|香港版|cantonese|香港首版
 const HOKKIEN_HINT_RE = /闽南语|閩南語|台语|臺語|hokkien|taiwanese/iu;
 
 const JP_ROOT_ARTIST_OR_KEYWORD_RE =
-  /滨崎步|濱崎步|玉置浩二|中岛美雪|中島美雪|中岛美嘉|中島美嘉|久石让|久石讓|hisaishi|小田和正|宇多田|坂本龙一|坂本龍一|米津|中孝介|平原绫香|平原綾香|手嶌葵|谷村新司|德永英明|徳永英明|松任谷|山下达郎|山下達郎|竹内玛莉亚|竹內瑪莉亞|椎名林檎|东京事变|東京事變|仓木麻衣|倉木麻衣|西野加奈|蓝井艾露|藍井艾露|织部里沙|織部里沙|山冈晃|山岡晃|岛谷瞳|島谷瞳|中原明子|小野丽莎|小野麗莎|泽野弘之|澤野弘之|五轮真弓|五輪真弓|平井坚|平井堅|菊池桃子|生物股长|生物股長|吉卜力|ghibli|初音|miku|进击的巨人|進撃の巨人|尼尔|nier|日本武道|lovelive|love\s*live|akb48|aqours|afterglow|aimer|ayasa|lisa\b|radwimps|miwa\b|kokia|dj\s*okawari|yorushika|ヨルシカ|amazarashi|yui\b|rurutia|zard|x\s*japan|\bmili\b|evan\s*call|\[mora\]/iu;
+  /滨崎步|濱崎步|玉置浩二|中岛美雪|中島美雪|中岛美嘉|中島美嘉|久石让|久石讓|hisaishi|小田和正|宇多田|坂本龙一|坂本龍一|米津|中孝介|平原绫香|平原綾香|手嶌葵|谷村新司|德永英明|徳永英明|松任谷|山下达郎|山下達郎|竹内玛莉亚|竹內瑪莉亞|椎名林檎|东京事变|東京事變|東京事変|tokyo\s*jihen|仓木麻衣|倉木麻衣|西野加奈|蓝井艾露|藍井艾露|织部里沙|織部里沙|山冈晃|山岡晃|岛谷瞳|島谷瞳|中原明子|小野丽莎|小野麗莎|泽野弘之|澤野弘之|五轮真弓|五輪真弓|平井坚|平井堅|菊池桃子|生物股长|生物股長|吉卜力|ghibli|初音|miku|进击的巨人|進撃の巨人|尼尔|nier|日本武道|lovelive|love\s*live|akb48|aqours|afterglow|aimer|ayasa|lisa\b|radwimps|miwa\b|kokia|dj\s*okawari|yorushika|ヨルシカ|amazarashi|yui\b|rurutia|zard|x\s*japan|\bmili\b|evan\s*call|\[mora\]|松田圣子|松田聖子|中森明菜|山口百惠|山口百恵|藤田惠美|藤田恵美|emi\s*fujita|大塚爱|大塚愛|otsuka\s*ai|garnidelia|\bmisia\b|trysail|寺井尚子|depapepe|do\s*as\s*infinity|yuki\s*arimasa|綾戸智恵|绫户智绘|\breol\b|牛尾憲輔|牛尾宪辅|菅野洋子|yoko\s*kanno|大原樱子|大原櫻子|official髭男|木住野佳子|七尾旅人|\bjuju\b|水树奈奈|水樹奈々|上原广美|上原ひろみ|fictionjunction|向井太一|雨宮天|雨宫天|\basca\b|keiko\s*lee|羽毛田丈史|夏川|熊木杏里|工藤静香|酒井法子|安室奈美惠|安室奈美恵|安全地带|安全地帯|桑田佳祐|福山雅治|星野源|藤井风|藤井風|yoasobi|king\s*gnu|one\s*ok\s*rock|mr\.?children|东方project|東方project|mari\s*kodama/iu;
 const KR_ROOT_ARTIST_OR_KEYWORD_RE =
   /\bbts\b|blackpink|\biu\b|bigbang|\bexo\b|twice|mamamoo|t-ara|after\s*school|\brainbow\b|少女时代|少女時代|super\s*junior|shinee|2ne1|red\s*velvet|seventeen|newjeans|\bive\b|aespa|太妍|金钟国|金鐘國|申升勋|申升勳|李承哲|白智英|朴孝信/iu;
 
@@ -585,8 +585,10 @@ export function inferDualAxisPriorFromPath(input: {
     else if (/小提琴|大提琴|violin|cello/iu.test(combinedPath)) subGenres.push('solo_strings');
     else if (/协奏曲|協奏曲|concerto/iu.test(combinedPath)) subGenres.push('concerto');
     else if (/室内乐|室內樂|quartet|trio|sonata/iu.test(combinedPath)) subGenres.push('chamber');
-    else if (/歌剧|歌劇|opera/iu.test(combinedPath)) subGenres.push('opera_art_song');
-    else if (/巴洛克|baroque|bach|vivaldi/iu.test(combinedPath)) subGenres.push('baroque_early');
+    else if (/交响|交響|symphony|philharmonic/iu.test(combinedPath)) subGenres.push('symphony_orchestral');
+    else if (/(?:歌剧|歌劇|\bopera\b(?!\s+(?:orchestra|house|chorus|philharmonic|ballet)))/iu.test(combinedPath)) {
+      subGenres.push('opera_art_song');
+    } else if (/巴洛克|baroque|bach|vivaldi/iu.test(combinedPath)) subGenres.push('baroque_early');
     else subGenres.push('symphony_orchestral');
     if (!subGenres.includes('opera_art_song')) language = 'instrumental';
   } else if (/(?:^|\/)(?:爵士|jazz)(?:\/|$)/iu.test(combinedPath)) {
@@ -707,25 +709,59 @@ export function inferDualAxisPriorFromPath(input: {
     } else if (CJK_RE.test(textSample)) {
       language = 'zh-cmn';
       confidence = Math.max(confidence, 0.68);
+    } else if (primaryGenre === 'classical' && subGenres.includes('opera_art_song')) {
+      language = 'eu-other';
+      confidence = Math.max(confidence, 0.78);
     }
   }
 
-  // Secondary path keywords for genre if not yet set
+  // Secondary path & well-known artist/composer keywords for genre if not yet set
+  const genreSignalText = `${combinedPath} ${rawArtist} ${rawAlbum}`;
   if (!primaryGenre) {
     if (/live|演唱会|演唱會|实况|實況|unplugged/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
       primaryGenre = 'soundtrack_stage';
       subGenres.push('live_concert');
-    } else if (/ost|soundtrack|原声|原聲|电影配乐|主题曲/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
+    } else if (/mari\s*kodama|beethoven|chopin|mozart|rachmaninoff|debussy/iu.test(genreSignalText)) {
+      primaryGenre = 'classical';
+      subGenres.push('solo_piano');
+      language = 'instrumental';
+    } else if (/ost|soundtrack|原声|原聲|电影配乐|主题曲|久石让|久石讓|hisaishi|山冈晃|山岡晃|泽野弘之|澤野弘之|evan\s*call|吉卜力|ghibli|尼尔|nier|进击的巨人|進撃の巨人|菅野洋子|yoko\s*kanno|牛尾憲輔|牛尾宪辅|fictionjunction|东方project|東方project/iu.test(genreSignalText)) {
       primaryGenre = 'soundtrack_stage';
-      subGenres.push(language === 'ja' ? 'anime_game_ost' : 'film_score');
-    } else if (/jazz|爵士/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
+      subGenres.push(language === 'ja' || /anime|动画|動畫|吉卜力|ghibli|山冈晃|山岡晃|泽野弘之|澤野弘之|尼尔|nier|菅野洋子|牛尾|东方|東方/iu.test(genreSignalText) ? 'anime_game_ost' : 'film_score');
+    } else if (/jazz|爵士|王若琳|joanna\s*wang|susan\s*wong|綾戸智恵|绫户智绘|小野丽莎|小野麗莎|emi\s*fujita|藤田惠美|藤田恵美|寺井尚子|上原广美|上原ひろみ|木住野佳子|keiko\s*lee|yuki\s*arimasa/iu.test(genreSignalText)) {
       primaryGenre = 'jazz';
-    } else if (/metallica|queen|bon\s*jovi|pink\s*floyd|led\s*zeppelin|deep\s*purple|guns\s*n|nirvana|radiohead|coldplay|u2|beyond|伍佰|许巍|汪峰|崔健|窦唯|黑豹|唐朝|五月天/iu.test(combinedPath)) {
+      subGenres.push(/寺井尚子|上原广美|上原ひろみ|木住野佳子|yuki\s*arimasa/iu.test(genreSignalText) ? 'smooth_contemporary_jazz' : 'vocal_jazz');
+      if (/寺井尚子|上原广美|上原ひろみ|木住野佳子|yuki\s*arimasa/iu.test(genreSignalText)) language = 'instrumental';
+    } else if (/dj\s*okawari|喜多郎|kitaro|坂本龙一|坂本龍一|ryuichi\s*sakamoto|ayasa|depapepe|羽毛田丈史/iu.test(genreSignalText)) {
+      primaryGenre = 'instrumental_newage_electronic';
+      subGenres.push(/dj\s*okawari/iu.test(genreSignalText) ? 'lofi_chillhop' : /depapepe/iu.test(genreSignalText) ? 'easy_listening_hifi' : 'new_age');
+      language = 'instrumental';
+    } else if (/metallica|queen|bon\s*jovi|pink\s*floyd|led\s*zeppelin|deep\s*purple|guns\s*n|nirvana|radiohead|coldplay|u2|beyond|伍佰|许巍|許巍|汪峰|崔健|窦唯|竇唯|黑豹|唐朝|五月天|赵传|趙傳|郑智化|鄭智化|羽泉|夏日入侵企画|my\s*little\s*airport|东京事变|東京事變|東京事変|tokyo\s*jihen|椎名林檎|amazarashi|radwimps|x\s*japan|do\s*as\s*infinity|official髭男|king\s*gnu|one\s*ok\s*rock|\bmono\b/iu.test(genreSignalText)) {
       primaryGenre = 'rock';
-      subGenres.push(/metallica/iu.test(combinedPath) ? 'heavy_metal' : 'classic_rock');
+      subGenres.push(
+        /metallica/iu.test(genreSignalText)
+          ? 'heavy_metal'
+          : /my\s*little\s*airport|夏日入侵企画|amazarashi|椎名林檎|东京事变|東京事變|東京事変|tokyo\s*jihen|\bmono\b/iu.test(genreSignalText)
+            ? 'indie_alternative'
+            : 'classic_rock',
+      );
+      if (/\bmono\b/iu.test(genreSignalText) && isJpKrRoot) language = 'instrumental';
+    } else if (/赵雷|趙雷|阿宝|阿寶|夏川|民谣|民謠|folk/iu.test(genreSignalText)) {
+      primaryGenre = 'folk_country_world';
+      subGenres.push(/夏川/iu.test(genreSignalText) ? 'world_ethnic' : 'singer_songwriter');
     } else if (/试音|試音|发烧|發燒|lpcd|xrcd|hdcd|hqcd|k2hd/iu.test(combinedPath)) {
       primaryGenre = 'pop';
       subGenres.push('audiophile_vocal');
+    } else if (
+      language
+      && language !== 'instrumental'
+      && (isChineseRoot || isJpKrRoot || /(?:^|\/)(?:欧美|歐美)(?:\/|$)/iu.test(combinedPath))
+    ) {
+      // Low-confidence baseline prior (< 0.84) so embedded tags, MusicBrainz online DB,
+      // and acoustic ML index always take precedence over it while keeping the catalog navigable.
+      primaryGenre = 'pop';
+      subGenres.push('mainstream_pop');
+      confidence = Math.min(confidence, 0.66);
     }
   }
 

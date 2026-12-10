@@ -106,6 +106,7 @@ export interface LibraryGovernanceHealthReport {
   editionTaggedCount: number;
   multiEditionGroupsCount: number;
   multiEditionAlbumsCount: number;
+  multiEditionPinnedCount?: number;
   governedOverlayCount: number;
   durationResolvedCount: number;
   durationMissingCount: number;
