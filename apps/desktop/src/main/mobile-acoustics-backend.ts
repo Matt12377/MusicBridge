@@ -175,7 +175,7 @@ export function buildMobileAcousticsStateView(
     : 0;
 
   return {
-    available: snapshot.engineAvailable,
+    available: Boolean(snapshot.engineAvailable),
     lanControlAllowed: isLanClient,
     isAuthorizedController,
     sessionState: snapshot.sessionState,
@@ -389,6 +389,15 @@ export function createMobileAcousticsBackend(options: {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
           }
           const snap = await options.port.remoteChallengeAck(req);
+          if (snap.lastError) {
+            const status = snap.lastError.code === 'AUTH_EXPIRED' || snap.lastError.code === 'PHONE_OFFLINE' ? 403 : 409;
+            return encodeJsonReply(status, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
@@ -409,6 +418,16 @@ export function createMobileAcousticsBackend(options: {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
           }
           const snap = await options.port.confirmPoint(req);
+          // MB01: 协调器返回结构化拒绝（如 RECORDING_LOCKED / AUTH_EXPIRED / REFERENCE_MISSING）时，严禁返回 HTTP 200 与成功文案
+          if (snap.lastError) {
+            const status = snap.lastError.code === 'AUTH_EXPIRED' || snap.lastError.code === 'PHONE_OFFLINE' ? 403 : 409;
+            return encodeJsonReply(status, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             message: '已完成本测点扫频采集。',
@@ -422,6 +441,14 @@ export function createMobileAcousticsBackend(options: {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
           }
           const snap = await options.port.switchAuditionArm(arm as AcousticsAuditionArm);
+          if (snap.lastError) {
+            return encodeJsonReply(409, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             message: arm === 'candidate' ? '已切换至候选校正方案。' : '已切换至原声（未校正）。',
@@ -440,6 +467,14 @@ export function createMobileAcousticsBackend(options: {
             preference as AcousticsAuditionPreference,
             note,
           );
+          if (snap.lastError) {
+            return encodeJsonReply(409, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             message: '已记录你的听感偏好。',
@@ -456,6 +491,14 @@ export function createMobileAcousticsBackend(options: {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
           }
           const snap = await options.port.startReverification(req);
+          if (snap.lastError) {
+            return encodeJsonReply(409, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             message: '已完成复测验证。',
@@ -469,6 +512,15 @@ export function createMobileAcousticsBackend(options: {
             throw new MobileServiceError(400, 'INVALID_REQUEST');
           }
           const snap = await options.port.renewRemoteControl(generation, principal.deviceId);
+          if (snap.lastError) {
+            const status = snap.lastError.code === 'AUTH_EXPIRED' ? 403 : 409;
+            return encodeJsonReply(status, {
+              ok: false,
+              code: snap.lastError.code,
+              message: snap.lastError.message,
+              state: buildMobileAcousticsStateView(snap, principal.deviceId, isLan),
+            } as unknown as MobileJsonValue);
+          }
           return encodeJsonReply(200, {
             ok: true,
             message: '已续期局域网遥控授权 30 分钟。',

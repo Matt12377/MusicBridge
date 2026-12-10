@@ -237,13 +237,15 @@ export class MousaDaily35Service {
 
     let synced = 0;
 
-    // 1. 同步网易云红心歌单（不覆盖首次观察时间，已取消的项自动标记 removed）
+    // 1. 同步网易云红心歌单（完整翻页直至遍历结束；若未证明遍历完严禁执行取消红心对账）
+    const MAX_SYNC_PAGES = 1000;
     if (this.netease?.configured) {
       try {
         const activeMap = new Map<string, string>();
         let offset = 0;
         const limit = 100;
-        for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+        let completedAllPages = false;
+        for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES; pageIndex += 1) {
           const page = await this.netease.getLikedTracks({ offset, limit });
           for (const track of page.items) {
             const rec = this.store.upsertRecordingWithSource({
@@ -264,7 +266,15 @@ export class MousaDaily35Service {
             });
             activeMap.set(track.id, rec.recordingId);
           }
-          if (!page.hasMore || page.items.length === 0) break;
+          if (!page.hasMore) {
+            completedAllPages = true;
+            break;
+          }
+          if (page.items.length === 0) {
+            // 提供方宣称仍有下一页但返回空页：视为未完整遍历，避免误删尾部红心
+            completedAllPages = false;
+            break;
+          }
           offset += page.items.length;
         }
         synced += this.store.reconcileSourceSnapshot({
@@ -273,19 +283,21 @@ export class MousaDaily35Service {
           entityLevel: 'track',
           activeEntities: activeMap,
           nowMs,
+          reconcileRemovals: completedAllPages,
         });
       } catch {
         // 网易云离线或未登录时保留已有账本，不清空
       }
     }
 
-    // 2. 同步桌面端本地/Roon 收藏（严格区分 track 与 album）
+    // 2. 同步桌面端本地/Roon 收藏（严格区分 track 与 album；完整翻页后才允许删除式对账）
     if (this.localFavorites) {
       try {
         const activeTrackMap = new Map<string, string>();
         const activeAlbumMap = new Map<string, string>();
         let offset = 0;
-        for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+        let completedAllPages = false;
+        for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES; pageIndex += 1) {
           const page = await this.localFavorites.listFavorites(undefined, { offset, limit: 100 });
           for (const item of page.items) {
             if (item.kind !== 'track' && item.kind !== 'album') continue;
@@ -309,7 +321,14 @@ export class MousaDaily35Service {
               activeAlbumMap.set(item.favoriteId, rec.recordingId);
             }
           }
-          if (!page.hasMore || page.items.length === 0) break;
+          if (!page.hasMore) {
+            completedAllPages = true;
+            break;
+          }
+          if (page.items.length === 0) {
+            completedAllPages = false;
+            break;
+          }
           offset += page.items.length;
         }
         synced += this.store.reconcileSourceSnapshot({
@@ -318,6 +337,7 @@ export class MousaDaily35Service {
           entityLevel: 'track',
           activeEntities: activeTrackMap,
           nowMs,
+          reconcileRemovals: completedAllPages,
         });
         synced += this.store.reconcileSourceSnapshot({
           accountDomain,
@@ -325,6 +345,7 @@ export class MousaDaily35Service {
           entityLevel: 'album',
           activeEntities: activeAlbumMap,
           nowMs,
+          reconcileRemovals: completedAllPages,
         });
       } catch {
         // 忽略本地收藏读取异常

@@ -35,6 +35,8 @@ interface PersistedAudioEngineState {
   activePresetId: string | null;
   lastSelectedZoneId: string | null;
   config: AudioDspConfig;
+  /** 试听前落盘备份，防止临时试听期间异常崩溃或重启后试听滤波残留（AC04）。 */
+  preAuditionBackup?: AudioDspConfig | null;
   customPresets: AudioDspPreset[];
   devicePresetBindings: Record<string, string>;
   manualUpnpDevices: StoredManualUpnpDevice[];
@@ -70,24 +72,58 @@ export class AudioDspStore {
     this.irDirectory = path.join(dataDirectory, 'convolution-ir');
     mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
     mkdirSync(this.irDirectory, { recursive: true, mode: 0o700 });
-    this.state = this.load();
+    const loaded = this.load();
+    this.state = loaded.state;
+    if (loaded.recoveredFromAuditionCrash) {
+      this.save();
+    }
     this.gcUnusedIrFiles();
   }
 
-  private load(): PersistedAudioEngineState {
+  private load(): { state: PersistedAudioEngineState; recoveredFromAuditionCrash: boolean } {
     const fallback: PersistedAudioEngineState = {
       schemaVersion: 1,
       activePresetId: null,
       lastSelectedZoneId: null,
       config: createDefaultAudioDspConfig(),
+      preAuditionBackup: null,
       customPresets: [],
       devicePresetBindings: {},
       manualUpnpDevices: [],
     };
-    if (!existsSync(this.stateFilePath)) return fallback;
+    if (!existsSync(this.stateFilePath)) return { state: fallback, recoveredFromAuditionCrash: false };
     try {
       const raw = JSON.parse(readFileSync(this.stateFilePath, 'utf8')) as Partial<PersistedAudioEngineState>;
-      const config = isAudioDspConfig(raw.config) ? structuredClone(raw.config) : createDefaultAudioDspConfig();
+      let config = isAudioDspConfig(raw.config) ? structuredClone(raw.config) : createDefaultAudioDspConfig();
+      let preAuditionBackup = isAudioDspConfig(raw.preAuditionBackup) ? structuredClone(raw.preAuditionBackup) : null;
+      let recoveredFromAuditionCrash = false;
+
+      // AC04: 若上次进程在临时试听期间崩溃/强退，启动时立刻恢复试听前备份（且音量只取更保守低值，绝不跳升）
+      if (config.roomCorrection?.mode === 'temporary_audition') {
+        recoveredFromAuditionCrash = true;
+        if (preAuditionBackup) {
+          const restored = structuredClone(preAuditionBackup);
+          restored.output.softwareVolumeDb = Math.min(
+            restored.output.softwareVolumeDb,
+            config.output.softwareVolumeDb,
+          );
+          restored.convolution.preGainDb = Math.min(
+            restored.convolution.preGainDb,
+            config.convolution.preGainDb,
+          );
+          config = restored;
+        } else {
+          const copy = structuredClone(config);
+          delete copy.roomCorrection;
+          config = copy;
+        }
+        preAuditionBackup = null;
+      } else if (preAuditionBackup) {
+        // 已不处于临时试听态，清理残留备份字段
+        preAuditionBackup = null;
+        recoveredFromAuditionCrash = true;
+      }
+
       const customPresets: AudioDspPreset[] = Array.isArray(raw.customPresets)
         ? raw.customPresets
             .filter(
@@ -124,18 +160,22 @@ export class AudioDspStore {
           )
         : [];
       return {
-        schemaVersion: 1,
-        activePresetId: typeof raw.activePresetId === 'string' ? raw.activePresetId : null,
-        lastSelectedZoneId: typeof raw.lastSelectedZoneId === 'string' && raw.lastSelectedZoneId.length > 0
-          ? raw.lastSelectedZoneId
-          : null,
-        config,
-        customPresets,
-        devicePresetBindings,
-        manualUpnpDevices,
+        state: {
+          schemaVersion: 1,
+          activePresetId: typeof raw.activePresetId === 'string' ? raw.activePresetId : null,
+          lastSelectedZoneId: typeof raw.lastSelectedZoneId === 'string' && raw.lastSelectedZoneId.length > 0
+            ? raw.lastSelectedZoneId
+            : null,
+          config,
+          preAuditionBackup,
+          customPresets,
+          devicePresetBindings,
+          manualUpnpDevices,
+        },
+        recoveredFromAuditionCrash,
       };
     } catch {
-      return fallback;
+      return { state: fallback, recoveredFromAuditionCrash: false };
     }
   }
 
@@ -214,6 +254,15 @@ export class AudioDspStore {
     this.state.activePresetId = null;
     this.save();
     return this.getConfig();
+  }
+
+  getPreAuditionBackup(): AudioDspConfig | null {
+    return this.state.preAuditionBackup ? structuredClone(this.state.preAuditionBackup) : null;
+  }
+
+  setPreAuditionBackup(config: AudioDspConfig | null): void {
+    this.state.preAuditionBackup = config ? structuredClone(config) : null;
+    this.save();
   }
 
   /** Updates only software volume without clearing the active DSP preset. */

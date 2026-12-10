@@ -929,13 +929,14 @@ export class RecommendationsStore {
     return [...byKey.values()];
   }
 
-  /** 按外部全量快照同步某来源（如网易云红心列表）：新增补齐且仅记首次观察时间，已取消项标记 removed。 */
+  /** 按外部全量快照同步某来源（如网易云红心列表）：新增补齐且仅记首次观察时间，已取消项标记 removed。若 reconcileRemovals=false（例如分页截断）则仅增补活跃项、绝不误删尾部红心。 */
   reconcileSourceSnapshot(input: {
     accountDomain: string;
     sourceKind: MousaHeartSourceKind;
     entityLevel: 'track' | 'album';
     activeEntities: ReadonlyMap<string, string>; // sourceEntityId -> recordingId
     nowMs: number;
+    reconcileRemovals?: boolean | undefined;
   }): number {
     const existingRows = this.db
       .prepare(`
@@ -968,18 +969,20 @@ export class RecommendationsStore {
       }
     }
 
-    for (const row of existingRows) {
-      if (row.state === 'active' && !input.activeEntities.has(row.source_entity_id)) {
-        this.setHeartSourceState({
-          accountDomain: input.accountDomain,
-          recordingId: row.recording_id,
-          sourceKind: input.sourceKind,
-          sourceEntityId: row.source_entity_id,
-          entityLevel: input.entityLevel,
-          liked: false,
-          nowMs: input.nowMs,
-        });
-        changed += 1;
+    if (input.reconcileRemovals !== false) {
+      for (const row of existingRows) {
+        if (row.state === 'active' && !input.activeEntities.has(row.source_entity_id)) {
+          this.setHeartSourceState({
+            accountDomain: input.accountDomain,
+            recordingId: row.recording_id,
+            sourceKind: input.sourceKind,
+            sourceEntityId: row.source_entity_id,
+            entityLevel: input.entityLevel,
+            liked: false,
+            nowMs: input.nowMs,
+          });
+          changed += 1;
+        }
       }
     }
     return changed;

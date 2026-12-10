@@ -69,6 +69,19 @@ export interface AcousticsAudioEngineBridge {
   restoreDspConfigSnapshot(config: AudioDspConfig): void;
   isRecordingLocked(): boolean;
   pauseOrdinaryPlaybackForAcoustics(): Promise<void>;
+  /** 可选：基于真实节目音频测量试听前后积分响度与真峰值（AC05）。 */
+  measureProgramLoudnessForAudition?: (params: {
+    sourceTrackId: string;
+    startSec: number;
+    durationSec: number;
+    candidateId: string;
+    sampleRateHz: number;
+  }) => {
+    uncorrectedLufs: number;
+    candidateLufs: number;
+    uncorrectedTruePeakDbtp: number;
+    candidateTruePeakDbtp: number;
+  } | null;
 }
 
 export interface AcousticsCoordinatorOptions {
@@ -77,6 +90,8 @@ export interface AcousticsCoordinatorOptions {
   logger: Logger;
   audioBridge?: AcousticsAudioEngineBridge;
   onSnapshotChanged?: (snapshot: AcousticsSnapshot) => void;
+  /** 仅离线单元测试用于验证下游绑定状态机，生产环境严禁开启（AC01）。 */
+  allowSyntheticAdoptionForTests?: boolean;
 }
 
 const DEFAULT_5PT_COORDS: ReadonlyArray<{
@@ -138,6 +153,39 @@ export class AcousticsCoordinator {
     if (state.plans.length > 0) {
       this.activePlanId = state.plans[state.plans.length - 1]!.planId;
     }
+    // AC04: 启动时如发现上次崩溃残留的临时试听备份，立即安全回滚并清空持久化备份
+    if (state.preAuditionDspBackup) {
+      if (this.options.audioBridge) {
+        this.restoreAuditionDspSafely(state.preAuditionDspBackup);
+      }
+      state.preAuditionDspBackup = null;
+      this.vault.commit();
+    }
+  }
+
+  /** AC02: 退出试听或急停恢复 DSP 时，绝不允许软件音量或前级增益向上跳升。 */
+  private restoreAuditionDspSafely(backup: AudioDspConfig): void {
+    if (!this.options.audioBridge) return;
+    const current = this.options.audioBridge.getConfig();
+    const safeConfig = structuredClone(backup);
+    safeConfig.output.softwareVolumeDb = Math.min(
+      backup.output.softwareVolumeDb,
+      current.output.softwareVolumeDb,
+    );
+    safeConfig.convolution.preGainDb = Math.min(
+      backup.convolution.preGainDb,
+      current.convolution.preGainDb,
+    );
+    if (safeConfig.roomCorrection && current.roomCorrection) {
+      safeConfig.roomCorrection = {
+        ...safeConfig.roomCorrection,
+        fixedHeadroomDb: Math.min(
+          safeConfig.roomCorrection.fixedHeadroomDb,
+          current.roomCorrection.fixedHeadroomDb,
+        ),
+      };
+    }
+    this.options.audioBridge.restoreDspConfigSnapshot(safeConfig);
   }
 
   private emitChanged(): void {
@@ -368,6 +416,27 @@ export class AcousticsCoordinator {
       capturedAt: new Date().toISOString(),
     };
 
+    // AC03: 切换输出设备、采样率或房间档案版本后，任何不再匹配的已绑定日常校正自动旁路（保留安全衰减，绝不跳升音量）
+    for (const binding of st.bindings) {
+      if (binding.bypassed) continue;
+      const mismatchZone = binding.outputZoneId !== st.activePath.outputZoneId;
+      const mismatchRate = !binding.verifiedSampleRatesMeasured.includes(st.activePath.sampleRateHz);
+      const mismatchRoom = binding.roomId !== st.activePath.roomId || binding.roomVersion !== st.activePath.roomVersion;
+      if (mismatchZone || mismatchRate || mismatchRoom) {
+        binding.bypassed = true;
+        binding.bypassReason = '输出设备、采样率或房间档案已变更，已自动旁路待重新复测';
+        binding.invalidatedReason = mismatchZone
+          ? 'output_device_changed'
+          : mismatchRate
+            ? 'sample_rate_changed'
+            : 'room_profile_changed';
+        const boundCand = st.candidates.find((c) => c.candidateId === binding.candidateId);
+        if (boundCand) {
+          this.pushBindingToAudioEngine(binding, boundCand);
+        }
+      }
+    }
+
     // Changing any hardware path condition immediately invalidates old preflight & permit! (§9.1)
     this.preflight = null;
     this.activePermit = null;
@@ -529,8 +598,17 @@ export class AcousticsCoordinator {
     this.sessionId ??= `ac-sess-${Date.now()}`;
     this.sessionState = 'preflight';
 
-    // Evaluate silent feedback guard metrics (supports deterministic synthetic testing + live quiet floor)
-    const mode = request.syntheticMode ?? 'clean';
+    // AC01: 正式环境未接入真实麦克风输入采集帧时，禁止静默退回 syntheticMode='clean' 伪造防啸叫预检通过
+    const mode = request.syntheticMode;
+    if (!mode) {
+      return this.fail(
+        'REFERENCE_MISSING',
+        '未检测到真实麦克风实时输入帧，无法完成静音开麦防啸叫检查；请连接已校准的测量麦克风后再运行预检。',
+        'preflight',
+        true,
+        ['连接测量麦克风并刷新输入设备后重测'],
+      );
+    }
     const isFeedback = mode === 'feedback_rising';
     const isOverload = mode === 'overload';
     const fgPassed = !isFeedback && !isOverload;
@@ -613,7 +691,17 @@ export class AcousticsCoordinator {
       return this.fail('INPUT_CLIPPING', '禁止跳档升高测试电平，请按阶梯逐档试测。', 'preflight');
     }
 
-    const mode = request.syntheticMode ?? 'clean';
+    const mode = request.syntheticMode;
+    if (!mode) {
+      // AC01: 未显式进入离线合成测试且无真实麦克风硬件采集帧时，严禁放行无麦短测
+      return this.fail(
+        'REFERENCE_MISSING',
+        '未检测到真实麦克风输入采样帧，已阻止无麦短测通过；请连接并选定真实测量麦克风后再试测。',
+        'preflight',
+        true,
+        ['连接测量麦克风并刷新输入设备后重试'],
+      );
+    }
     const simInputPeak =
       mode === 'clipping'
         ? -2.0
@@ -863,7 +951,20 @@ export class AcousticsCoordinator {
     this.lastError = null;
     this.emitChanged();
 
-    const syntheticProfile = request.syntheticProfile ?? 'clean_peak_52hz';
+    const syntheticProfile = request.syntheticProfile;
+    if (!syntheticProfile) {
+      // AC01: 正式采集严禁在无真实麦克风硬件输入帧时静默退回合成曲线并产出“有效”测量记录
+      this.activePermit = null;
+      this.sessionState = 'awaiting_confirm';
+      this.executedCommandIds.delete(request.commandId);
+      return this.fail(
+        'REFERENCE_MISSING',
+        '未检测到真实麦克风硬件采集帧，已阻止生成合成测量结果；请连接已校准的测量麦克风（如 APC460L + Apogee/UCX II）后进行实测。',
+        'capture',
+        true,
+        ['连接并核验真实麦克风输入设备', '仅在实测硬件就绪后启动扫频采集'],
+      );
+    }
     const preservedIds: string[] = [];
 
     for (const item of pendingItems) {
@@ -976,7 +1077,7 @@ export class AcousticsCoordinator {
         pathDigest: pathSnap.pathDigest,
         purpose: 'baseline',
         candidateId: null,
-        stimulusVersion: 'ess-v1',
+        stimulusVersion: 'ess-v1-synthetic',
         analysisReferenceDigest: sha256Text(`ref-${item.sweepTier}-${item.levelDbfs}`),
         actualSentDigest: sha256Text(`sent-${item.itemId}-${item.channel}`),
         sampleRateHz: pathSnap.sampleRateHz,
@@ -1006,6 +1107,7 @@ export class AcousticsCoordinator {
         irAssetSha256: writtenIr.sha256,
         irZeroFrame: analysis.irZeroFrame,
         keepRawCapture: Boolean(request.keepRawCapture),
+        isSynthetic: true,
         capturedAt: new Date().toISOString(),
       };
 
@@ -1034,16 +1136,47 @@ export class AcousticsCoordinator {
     return this.getSnapshot();
   }
 
-  /** Highest-priority idempotent emergency stop (§9.1.3, S02, R01). */
-  stop(request: AcousticsStopRequest = {}): AcousticsSnapshot {
+  /** Highest-priority idempotent emergency stop (§9.1.3, S02, R01, AC02). */
+  async stop(request: AcousticsStopRequest = {}): Promise<AcousticsSnapshot> {
     this.stopGeneration += 1;
     this.activePermit = null;
     this.resourceServer.revokeAll();
-    if (this.audition?.active) {
+    this.sessionState = 'stopping';
+
+    // AC02: 急停第一优先级必须先向输出端下发静音/暂停并等待停播回执，绝不静默跳过输出停止
+    let pauseConfirmed = false;
+    if (this.options.audioBridge) {
+      try {
+        await this.options.audioBridge.pauseOrdinaryPlaybackForAcoustics();
+        pauseConfirmed = true;
+      } catch {
+        pauseConfirmed = false;
+      }
+    }
+
+    // 停播后再安全退出试听并恢复 DSP（只保留更低/更保守的音量与前级增益，绝不跳升至 0 dB）
+    if (this.audition?.active || this.preAuditionDspBackup) {
       this.stopAudition(request.reason ?? '用户触发急停');
     }
+
     this.sessionState = 'ended';
-    this.stopConfirmationStatus = request.onsiteConfirmedSilent ? 'onsite_confirmed' : 'sent_stopped';
+    if (request.onsiteConfirmedSilent) {
+      this.stopConfirmationStatus = 'onsite_confirmed';
+    } else if (this.options.audioBridge) {
+      this.stopConfirmationStatus = pauseConfirmed ? 'renderer_reported' : 'unconfirmed';
+      if (!pauseConfirmed) {
+        this.lastError = {
+          code: 'STOP_UNCONFIRMED',
+          message: '输出端未能确认停播，请立即手动将前级静音或归零。',
+          affectedScope: 'stop',
+          preservedItemIds: [],
+          requiresOnsiteConfirm: true,
+          allowedNextActions: ['手动静音前级后确认现场已静音'],
+        };
+      }
+    } else {
+      this.stopConfirmationStatus = 'sent_stopped';
+    }
     this.emitChanged();
     return this.getSnapshot();
   }
@@ -1102,25 +1235,54 @@ export class AcousticsCoordinator {
       return this.fail('CANDIDATE_MISMATCH', '所选候选校正方案不存在。', 'audition');
     }
 
-    // Save pre-audition DSP config so exit restores cleanly without leaking audition attenuation!
+    // Save pre-audition DSP config BOTH in memory AND on disk (AC04) so crash/restart restores cleanly!
     if (this.options.audioBridge && !this.preAuditionDspBackup) {
-      this.preAuditionDspBackup = structuredClone(this.options.audioBridge.getConfig());
+      const backup = structuredClone(this.options.audioBridge.getConfig());
+      this.preAuditionDspBackup = backup;
+      st.preAuditionDspBackup = backup;
+      this.vault.commit();
     }
 
     const sr = st.activePath?.sampleRateHz ?? 48000;
-    // Estimate realistic BS.1770 loudness delta caused by low-frequency peak cuts (cut-only slightly lowers LUFS)
-    const avgCutDb =
-      cand.leftBands.length > 0
-        ? cand.leftBands.reduce((acc, b) => acc + Math.abs(b.gainDb), 0) / Math.max(1, cand.leftBands.length)
-        : 0;
-    const uncLufs = -16.4;
-    const candLufs = Number((uncLufs - avgCutDb * 0.22).toFixed(2));
-    const match = computeDownwardLoudnessMatch({
-      uncorrectedLufs: uncLufs,
-      candidateLufs: candLufs,
-      uncorrectedTruePeakDbtp: -1.4,
-      candidateTruePeakDbtp: -1.6,
-    });
+    // AC05: 仅在拿到真实节目实测积分响度与真峰值时才标为 loudnessMatched=true；缺失实测时采用保守安全衰减并诚实标注未实测匹配
+    const directMeasured =
+      typeof request.measuredUncorrectedLufs === 'number' &&
+      typeof request.measuredCandidateLufs === 'number' &&
+      typeof request.measuredUncorrectedTruePeakDbtp === 'number' &&
+      typeof request.measuredCandidateTruePeakDbtp === 'number'
+        ? {
+            uncorrectedLufs: request.measuredUncorrectedLufs,
+            candidateLufs: request.measuredCandidateLufs,
+            uncorrectedTruePeakDbtp: request.measuredUncorrectedTruePeakDbtp,
+            candidateTruePeakDbtp: request.measuredCandidateTruePeakDbtp,
+          }
+        : null;
+    const bridgeMeasured =
+      directMeasured ??
+      this.options.audioBridge?.measureProgramLoudnessForAudition?.({
+        sourceTrackId: request.sourceTrackId,
+        startSec: request.startSec,
+        durationSec: request.durationSec,
+        candidateId: cand.candidateId,
+        sampleRateHz: sr,
+      }) ??
+      null;
+
+    const match = bridgeMeasured
+      ? computeDownwardLoudnessMatch({
+          uncorrectedLufs: bridgeMeasured.uncorrectedLufs,
+          candidateLufs: bridgeMeasured.candidateLufs,
+          uncorrectedTruePeakDbtp: bridgeMeasured.uncorrectedTruePeakDbtp,
+          candidateTruePeakDbtp: bridgeMeasured.candidateTruePeakDbtp,
+        })
+      : {
+          matchAttenuationUncorrectedDb: Math.min(0, cand.fixedHeadroomDb),
+          matchAttenuationCandidateDb: 0,
+          postTruePeakUncorrectedDbtp: -1.0,
+          postTruePeakCandidateDbtp: -1.0,
+          loudnessMatched: false,
+          loudnessDifferenceLu: null,
+        };
 
     const execDigest = cand.executionDigestsByRate[String(sr)] ?? Object.values(cand.executionDigestsByRate)[0] ?? '';
     this.audition = {
@@ -1138,8 +1300,8 @@ export class AcousticsCoordinator {
       executionDigest: execDigest,
       activeArm: 'uncorrected',
       switchState: 'estimated_active',
-      integratedLufsUncorrected: uncLufs,
-      integratedLufsCandidate: candLufs,
+      integratedLufsUncorrected: bridgeMeasured ? bridgeMeasured.uncorrectedLufs : null,
+      integratedLufsCandidate: bridgeMeasured ? bridgeMeasured.candidateLufs : null,
       matchAttenuationUncorrectedDb: match.matchAttenuationUncorrectedDb,
       matchAttenuationCandidateDb: match.matchAttenuationCandidateDb,
       truePeakUncorrectedDbtp: match.postTruePeakUncorrectedDbtp,
@@ -1212,10 +1374,16 @@ export class AcousticsCoordinator {
     if (this.audition) {
       this.audition = { ...this.audition, active: false, switchState: 'idle', exitReason: reason };
     }
-    // Restore exact pre-audition DSP config so temporary loudness matching NEVER leaks!
-    if (this.options.audioBridge && this.preAuditionDspBackup) {
-      this.options.audioBridge.restoreDspConfigSnapshot(this.preAuditionDspBackup);
-      this.preAuditionDspBackup = null;
+    const st = this.vault.getState();
+    const backup = this.preAuditionDspBackup ?? st.preAuditionDspBackup ?? null;
+    // AC02 + AC04: 恢复试听前 DSP（保留更低/更保守增益）并清除持久化备份
+    if (this.options.audioBridge && backup) {
+      this.restoreAuditionDspSafely(backup);
+    }
+    this.preAuditionDspBackup = null;
+    if (st.preAuditionDspBackup) {
+      st.preAuditionDspBackup = null;
+      this.vault.commit();
     }
     if (this.sessionState === 'auditioning') {
       this.sessionState = 'candidate_ready';
@@ -1266,7 +1434,17 @@ export class AcousticsCoordinator {
     }
 
     const sr = st.activePath?.sampleRateHz ?? 48000;
-    const revProfile = request.syntheticProfile ?? 'matched_improvement';
+    const revProfile = request.syntheticProfile;
+    if (!revProfile) {
+      // AC01: 无真实复测采集音频帧时，严禁静默退回合成改善曲线并生成可绑定报告
+      return this.fail(
+        'REFERENCE_MISSING',
+        '未检测到真实复测采集音频帧，禁止在无麦状态下生成“可复现改善”报告；请连接真实测量麦克风完成现场复测。',
+        'reverify',
+        true,
+        ['连接已校准的测量麦克风后重新执行现场复测'],
+      );
+    }
     const makeRev = (ch: AcousticsMeasurementChannel, role: 'sweet_spot' | 'holdout', posId: string) => {
       const capId = `revcap-${Date.now()}-${randomBytes(2).toString('hex')}`;
       const measId = `revmeas-${capId.slice(7)}`;
@@ -1319,8 +1497,9 @@ export class AcousticsCoordinator {
       unsealedHoldoutIds,
       userPreference: this.audition?.candidateId === cand.candidateId ? this.audition.preference : null,
     });
+    const taggedReport = { ...report, isSynthetic: true };
 
-    st.reverifications.push(report);
+    st.reverifications.push(taggedReport);
     this.sessionState = 'reverifying';
     this.vault.commit();
     this.lastError =
@@ -1355,6 +1534,50 @@ export class AcousticsCoordinator {
       return this.fail(
         'KEY_PEAK_FAILED',
         `复测结论为「${report.verdict}」，未达到长期采用门槛，禁止绑定到日常播放。`,
+        'binding',
+      );
+    }
+
+    // AC01: 严禁将离线合成/模拟测量或合成复测报告绑定到正式日常播放
+    const baselineHasSynthetic = cand.baselineCaptureIds.some((cid) => {
+      const cap = st.captures.find((c) => c.captureId === cid);
+      return Boolean(cap?.isSynthetic || cap?.stimulusVersion.includes('synthetic'));
+    });
+    if ((report.isSynthetic || baselineHasSynthetic) && !this.options.allowSyntheticAdoptionForTests) {
+      return this.fail(
+        'KEY_PEAK_FAILED',
+        '该复测报告包含合成或演示测量数据，严禁绑定到日常播放；请连接真实测量麦克风完成现场采集与复测。',
+        'binding',
+      );
+    }
+
+    // AC03: 强校验输出设备/路径摘要、房间档案版本、采样率与滤波器执行摘要完全一致，禁止跨设备/跨采样率套用旧报告
+    if (pathSnap.roomId !== room.roomId || pathSnap.roomVersion !== room.roomVersion) {
+      return this.fail(
+        'CANDIDATE_MISMATCH',
+        '当前听音室档案或版本已变更，与该复测报告不一致，禁止绑定旧报告。',
+        'binding',
+      );
+    }
+    if (cand.pathDigest !== pathSnap.pathDigest) {
+      return this.fail(
+        'CANDIDATE_MISMATCH',
+        '当前输出设备或测量路径与候选方案不一致，禁止跨设备/跨链路采用旧报告。',
+        'binding',
+      );
+    }
+    if (report.sampleRateHz !== pathSnap.sampleRateHz) {
+      return this.fail(
+        'UNSUPPORTED_SAMPLE_RATE',
+        `复测报告采样率（${report.sampleRateHz} Hz）与当前输出采样率（${pathSnap.sampleRateHz} Hz）不一致，禁止跨采样率绑定。`,
+        'binding',
+      );
+    }
+    const expectedExecDigest = cand.executionDigestsByRate[String(pathSnap.sampleRateHz)];
+    if (report.designDigest !== cand.designDigest || !expectedExecDigest || report.executionDigest !== expectedExecDigest) {
+      return this.fail(
+        'CANDIDATE_MISMATCH',
+        '复测报告的滤波器执行摘要与当前采样率不匹配，请重新复测后再绑定。',
         'binding',
       );
     }
@@ -1534,7 +1757,7 @@ export class AcousticsCoordinator {
     return this.getSnapshot();
   }
 
-  revokeRemoteControl(reason = 'Mac 主动撤销手机控制权'): AcousticsSnapshot {
+  async revokeRemoteControl(reason = 'Mac 主动撤销手机控制权'): Promise<AcousticsSnapshot> {
     this.remoteExpiresAtMs = 0;
     this.remoteControl = {
       ...this.remoteControl,
@@ -1543,8 +1766,7 @@ export class AcousticsCoordinator {
       keepScreenAwake: false,
       challengeNonce: null,
     };
-    this.stop({ reason });
-    return this.getSnapshot();
+    return this.stop({ reason });
   }
 
   remoteChallengeAck(request: AcousticsRemoteChallengeAckRequest): AcousticsSnapshot {
@@ -1595,7 +1817,7 @@ export class AcousticsCoordinator {
   }
 
   async shutdown(): Promise<void> {
-    this.stop({ reason: '应用退出' });
+    await this.stop({ reason: '应用退出' });
     await this.resourceServer.stop();
   }
 }

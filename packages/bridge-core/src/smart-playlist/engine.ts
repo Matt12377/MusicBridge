@@ -232,24 +232,33 @@ export function parseSmartPlaylistIntent(
 
   // 4. Audio format & version filter
   let audioFormatFilter: 'dsd' | 'hires' | 'lossless' | null = null;
+  let requiredExactCodec: 'flac' | 'wav' | null = null;
   if (/\b(?:dsd|dsf|dff|sacd)\b/iu.test(remaining)) {
     audioFormatFilter = 'dsd';
     remaining = remaining.replace(/\b(?:dsd\d*|dsf|dff|sacd)\b/giu, ' ');
-  } else if (/\b(?:hi-?res|24\s*bit|母带|高解析)\b/iu.test(remaining)) {
+  } else if (/\b(?:hi-?res|24\s*bit)\b|母带|高解析/iu.test(remaining)) {
     audioFormatFilter = 'hires';
     remaining = remaining.replace(/\b(?:hi-?res|24\s*bit)\b|母带|高解析/giu, ' ');
-  } else if (/\b(?:flac|wav|无损|無損)\b/iu.test(remaining)) {
+  } else if (/(?<![a-z])flac(?![a-z])/iu.test(remaining)) {
     audioFormatFilter = 'lossless';
-    remaining = remaining.replace(/\b(?:flac|wav)\b|无损|無損/giu, ' ');
+    requiredExactCodec = 'flac';
+    remaining = remaining.replace(/(?<![a-z])flac(?![a-z])/giu, ' ');
+  } else if (/(?<![a-z])wav(?![a-z])/iu.test(remaining)) {
+    audioFormatFilter = 'lossless';
+    requiredExactCodec = 'wav';
+    remaining = remaining.replace(/(?<![a-z])wav(?![a-z])/giu, ' ');
+  } else if (/(?<![a-z])(?:alac|aiff|ape|lossless)(?![a-z])|无损|無損/iu.test(remaining)) {
+    audioFormatFilter = 'lossless';
+    remaining = remaining.replace(/(?<![a-z])(?:alac|aiff|ape|lossless)(?![a-z])|无损|無損/giu, ' ');
   }
 
   let versionFilter: 'live' | 'instrumental' | 'acoustic' | null = null;
-  if (/现场|現場|演唱会|演唱會|\blive\b/iu.test(remaining)) {
+  if (/现场|現場|演唱会|演唱會|(?<![a-z])live(?![a-z])/iu.test(remaining)) {
     versionFilter = 'live';
-    remaining = remaining.replace(/现场|現場|演唱会|演唱會|\blive\b/giu, ' ');
-  } else if (/不插电|不插電|\bacoustic\b/iu.test(remaining)) {
+    remaining = remaining.replace(/现场|現場|演唱会|演唱會|(?<![a-z])live(?![a-z])/giu, ' ');
+  } else if (/不插电|不插電|(?<![a-z])(?:acoustic|unplugged)(?![a-z])/iu.test(remaining)) {
     versionFilter = 'acoustic';
-    remaining = remaining.replace(/不插电|不插電|\bacoustic\b/giu, ' ');
+    remaining = remaining.replace(/不插电|不插電|(?<![a-z])(?:acoustic|unplugged)(?![a-z])/giu, ' ');
   } else if (language === 'instrumental') {
     versionFilter = 'instrumental';
   }
@@ -322,6 +331,9 @@ export function parseSmartPlaylistIntent(
   if (vibeKeywords.length > 0 && titleParts.length < 3) titleParts.push(vibeKeywords[0]!);
   if (audioFormatFilter === 'dsd') titleParts.push('DSD');
   else if (audioFormatFilter === 'hires') titleParts.push('Hi-Res');
+  else if (requiredExactCodec === 'flac') titleParts.push('FLAC');
+  else if (requiredExactCodec === 'wav') titleParts.push('WAV');
+  else if (audioFormatFilter === 'lossless') titleParts.push('无损');
   if (wantsHits) titleParts.push('金曲');
   const suggestedTitle = titleParts.length > 0 ? titleParts.join(' · ') : query;
 
@@ -362,6 +374,13 @@ function qualityScore(t: SmartCatalogTrackCandidate): number {
 }
 
 const COMPILATION_ALBUM_RE = /精选|精選|金曲|经典|經典|极品|極品|典藏|珍藏|全集|大全|试音|試音|演唱会|演唱會|best\s*of|greatest\s*hits|collection|anthology|essential|hits/iu;
+/** F03: 严格词边界匹配现场版，避免 "Stay Alive" / "Deliver" / "Oliver" 被误判为 Live。 */
+const LIVE_VERSION_RE = /(?<![a-z])live(?![a-z])|现场|現場|演唱會|演唱会/iu;
+const ACOUSTIC_VERSION_RE = /(?<![a-z])(?:acoustic|unplugged)(?![a-z])|不插电|不插電/iu;
+const INSTRUMENTAL_VERSION_RE = /(?<![a-z])instrumental(?![a-z])|纯音乐|純音樂|器乐|器樂|伴奏/iu;
+const LOSSLESS_AUDIO_FORMATS = new Set([
+  'flac', 'wav', 'wave', 'aiff', 'aif', 'alac', 'ape', 'wv', 'wavpack', 'tta', 'tak', 'dsf', 'dff', 'dsd', 'dsd64', 'dsd128', 'dsd256', 'dsd512',
+]);
 
 export interface SmartPlaylistDeps {
   candidates: readonly SmartCatalogTrackCandidate[];
@@ -424,15 +443,29 @@ export function buildSmartPlaylistDraft(
       // Allow same primaryGenre when subGenre match is scarce — score boost handles exact subGenre
       if (!intent.primaryGenre) continue;
     }
+    const f = (c.audioFormat ?? '').trim().toLowerCase();
     if (intent.audioFormatFilter === 'dsd') {
-      const f = (c.audioFormat ?? '').toLowerCase();
       if (!(f === 'dsf' || f === 'dff' || f.startsWith('dsd'))) continue;
     } else if (intent.audioFormatFilter === 'hires') {
-      const f = (c.audioFormat ?? '').toLowerCase();
       const isDsd = f === 'dsf' || f === 'dff' || f.startsWith('dsd');
+      const isLossless = LOSSLESS_AUDIO_FORMATS.has(f) || f.startsWith('dsd');
+      if (!isLossless) continue;
       if (!isDsd && !((c.bitDepth ?? 16) >= 24 || (c.sampleRate ?? 44100) > 48000)) continue;
+    } else if (intent.audioFormatFilter === 'lossless') {
+      // F03: 严格落实 FLAC / WAV / 无损格式约束，绝不放行 MP3/AAC/OGG 等有损格式
+      const wantsFlacOnly = /(?<![a-z])flac(?![a-z])/iu.test(intent.rawQuery) && !/(?<![a-z])wav(?![a-z])|无损|無損/iu.test(intent.rawQuery);
+      const wantsWavOnly = /(?<![a-z])wav(?![a-z])/iu.test(intent.rawQuery) && !/(?<![a-z])flac(?![a-z])|无损|無損/iu.test(intent.rawQuery);
+      if (wantsFlacOnly) {
+        if (f !== 'flac') continue;
+      } else if (wantsWavOnly) {
+        if (f !== 'wav' && f !== 'wave') continue;
+      } else {
+        if (!LOSSLESS_AUDIO_FORMATS.has(f) && !f.startsWith('dsd')) continue;
+      }
     }
-    if (intent.versionFilter === 'live' && !/live|现场|演唱會|演唱会/iu.test(`${c.title} ${c.album}`)) continue;
+    if (intent.versionFilter === 'live' && !LIVE_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
+    if (intent.versionFilter === 'acoustic' && !ACOUSTIC_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
+    if (intent.versionFilter === 'instrumental' && c.language !== 'instrumental' && !INSTRUMENTAL_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
     filtered.push(c);
   }
 
@@ -445,8 +478,8 @@ export function buildSmartPlaylistDraft(
       bestByWork.set(wk, c);
       continue;
     }
-    const cIsLive = /live|现场|演唱会|演唱會/iu.test(`${c.title} ${c.album}`);
-    const pIsLive = /live|现场|演唱会|演唱會/iu.test(`${prev.title} ${prev.album}`);
+    const cIsLive = LIVE_VERSION_RE.test(`${c.title} ${c.album}`);
+    const pIsLive = LIVE_VERSION_RE.test(`${prev.title} ${prev.album}`);
     const cPref = qualityScore(c) + (intent.versionFilter !== 'live' && !cIsLive ? 25 : 0) + (c.isHearted ? 15 : 0);
     const pPref = qualityScore(prev) + (intent.versionFilter !== 'live' && !pIsLive ? 25 : 0) + (prev.isHearted ? 15 : 0);
     if (cPref > pPref) bestByWork.set(wk, c);

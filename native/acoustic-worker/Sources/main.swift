@@ -1072,9 +1072,17 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     }
 
     // 2. Collect unindexed playable tracks from collection.v1.sqlite (read-only)
+    struct AuthorizedRoot {
+        let sourceRootId: String
+        let path: String
+        let resolvedPath: String
+    }
+
     struct PendingTrack {
         let trackId: String
         let assetId: String
+        let sourceRootId: String
+        let rootResolvedPath: String
         let relativePath: String
         let fullPath: String
         let title: String
@@ -1083,6 +1091,25 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         let year: Int?
         let durationMs: Int?
         let audioFormat: String
+        let isCueSegment: Bool
+        let cueStartFrame: Int64?
+        let cueEndFrame: Int64?
+        let cueTimebaseHz: Int?
+        let segStartSec: Double
+        let segDurationSec: Double?
+    }
+
+    func parseInt64Field(_ value: Any?) -> Int64? {
+        if let n = value as? NSNumber { return n.int64Value }
+        if let s = value as? String { return Int64(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    func isPathContained(_ candidatePath: String, insideRoot resolvedRootPath: String) -> Bool {
+        let resolvedCandidate = URL(fileURLWithPath: candidatePath).resolvingSymlinksInPath().standardizedFileURL.path
+        if resolvedCandidate == resolvedRootPath { return true }
+        let prefix = resolvedRootPath.hasSuffix("/") ? resolvedRootPath : resolvedRootPath + "/"
+        return resolvedCandidate.hasPrefix(prefix)
     }
 
     var pending: [PendingTrack] = []
@@ -1093,17 +1120,27 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     }
     defer { sqlite3_close(colDb) }
 
-    var roots: [String: String] = [:]
+    // IX01: 仅加载已授权的来源根目录（authorized = 1），并记录 sourceRootId 以在打开音频前实时复核
+    var roots: [String: AuthorizedRoot] = [:]
     var rStmt: OpaquePointer?
     let rootSql = """
-    SELECT r.id, json_extract(s.data, '$.path')
+    SELECT r.id, r.source_root_id, json_extract(s.data, '$.path')
     FROM local_catalog_roots r
     JOIN source_roots s ON s.id = r.source_root_id
+    WHERE json_extract(s.data, '$.authorized') = 1
     """
     if sqlite3_prepare_v2(colDb, rootSql, -1, &rStmt, nil) == SQLITE_OK {
         while sqlite3_step(rStmt) == SQLITE_ROW {
-            if let idC = sqlite3_column_text(rStmt, 0), let pC = sqlite3_column_text(rStmt, 1) {
-                roots[String(cString: idC)] = String(cString: pC)
+            if let idC = sqlite3_column_text(rStmt, 0),
+               let srIdC = sqlite3_column_text(rStmt, 1),
+               let pC = sqlite3_column_text(rStmt, 2) {
+                let rawPath = String(cString: pC)
+                let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+                roots[String(cString: idC)] = AuthorizedRoot(
+                    sourceRootId: String(cString: srIdC),
+                    path: rawPath,
+                    resolvedPath: resolved
+                )
             }
         }
     }
@@ -1135,22 +1172,73 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
             let aid = sqlite3_column_text(tStmt, 1).map { String(cString: $0) } ?? ""
             let rid = sqlite3_column_text(tStmt, 2).map { String(cString: $0) } ?? ""
             let rel = sqlite3_column_text(tStmt, 3).map { String(cString: $0) } ?? ""
-            let isSegment = sqlite3_column_type(tStmt, 9) != SQLITE_NULL
+            let segJsonStr = sqlite3_column_text(tStmt, 9).map { String(cString: $0) }
+            let isSegment = segJsonStr != nil && !segJsonStr!.isEmpty
             let srcId = "local:\(tid)"
             if existingSourceIds.contains(srcId) || existingSourceIds.contains(tid) || existingLocalTrackIds.contains(tid) { continue }
             if !isSegment && existingAssetIds.contains(aid) { continue }
             let ext = URL(fileURLWithPath: rel).pathExtension.lowercased()
             if ext == "iso" || ext == "cue" || ext == "rar" || ext == "zip" { continue }
-            guard let rootPath = roots[rid] else { continue }
-            let full = URL(fileURLWithPath: rootPath).appendingPathComponent(rel).path
+            guard let authRoot = roots[rid] else { continue }
+            let full = URL(fileURLWithPath: authRoot.path).appendingPathComponent(rel).standardizedFileURL.path
+            // IX01: 防相对路径越界与符号链接逃逸
+            guard isPathContained(full, insideRoot: authRoot.resolvedPath) else { continue }
             guard FileManager.default.fileExists(atPath: full) else { continue }
             let title = sqlite3_column_text(tStmt, 4).map { String(cString: $0) } ?? URL(fileURLWithPath: rel).deletingPathExtension().lastPathComponent
             let artist = sqlite3_column_text(tStmt, 5).map { String(cString: $0) } ?? "未知艺人"
             let album = sqlite3_column_text(tStmt, 6).map { String(cString: $0) } ?? "未知专辑"
             let year = sqlite3_column_type(tStmt, 7) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 7)) : nil
             let durMs = sqlite3_column_type(tStmt, 8) == SQLITE_INTEGER ? Int(sqlite3_column_int(tStmt, 8)) : nil
+
+            // IX02: 解析 CUE 段落起止帧与时基，保证同一母带的不同分轨在各自时间段内取样
+            var cueStartFrame: Int64? = nil
+            var cueEndFrame: Int64? = nil
+            var cueTimebaseHz: Int? = nil
+            var segStartSec: Double = 0.0
+            var segDurationSec: Double? = nil
+            var resolvedIsCueSegment = false
+
+            if let segStr = segJsonStr,
+               let segData = segStr.data(using: .utf8),
+               let segObj = try? JSONSerialization.jsonObject(with: segData) as? [String: Any] {
+                let sf = parseInt64Field(segObj["startFrame"])
+                let ef = parseInt64Field(segObj["endFrameExclusive"]) ?? parseInt64Field(segObj["endFrame"])
+                let tbRaw = (segObj["timebaseHz"] as? NSNumber)?.doubleValue
+                if let sfVal = sf, let tbVal = tbRaw, tbVal > 0 {
+                    resolvedIsCueSegment = true
+                    cueStartFrame = sfVal
+                    cueTimebaseHz = Int(tbVal.rounded())
+                    segStartSec = max(0.0, Double(sfVal) / tbVal)
+                    if let efVal = ef, efVal > sfVal {
+                        cueEndFrame = efVal
+                        segDurationSec = Double(efVal - sfVal) / tbVal
+                    } else if let d = durMs, d > 0 {
+                        segDurationSec = Double(d) / 1000.0
+                    }
+                }
+            }
+
             let fmt = ext.uppercased()
-            pending.append(PendingTrack(trackId: tid, assetId: aid, relativePath: rel, fullPath: full, title: title, artist: artist, album: album, year: year, durationMs: durMs, audioFormat: fmt))
+            pending.append(PendingTrack(
+                trackId: tid,
+                assetId: aid,
+                sourceRootId: authRoot.sourceRootId,
+                rootResolvedPath: authRoot.resolvedPath,
+                relativePath: rel,
+                fullPath: full,
+                title: title,
+                artist: artist,
+                album: album,
+                year: year,
+                durationMs: durMs,
+                audioFormat: fmt,
+                isCueSegment: resolvedIsCueSegment,
+                cueStartFrame: cueStartFrame,
+                cueEndFrame: cueEndFrame,
+                cueTimebaseHz: cueTimebaseHz,
+                segStartSec: segStartSec,
+                segDurationSec: segDurationSec
+            ))
             if limit > 0 && pending.count >= limit { break }
         }
     }
@@ -1220,17 +1308,19 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     let insertSql = """
     INSERT INTO acoustic_tracks (
       row_index, source_entity_id, recording_id, work_key, folded_work_key, folded_artist_key,
-      local_track_id, asset_id, is_cue_segment, title, artists_json, album, year, duration_ms,
+      local_track_id, asset_id, is_cue_segment, cue_start_frame, cue_end_frame, cue_timebase_hz,
+      title, artists_json, album, year, duration_ms,
       audio_format, relative_path, primary_genre, sub_genres_json, vocal_type, mood_tags_json,
       genre_confidence, genre_sources_json,
       sub_bass_30_60, bass_60_120, low_mid_120_250, sustained_bass_vs_kick,
       dynamic_range_db, loudness_lufs, spectral_centroid_hz, vocal_ratio, harmonic_ratio, onset_density, stereo_width
-    ) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
     """
 
     let tStart = Date()
     var nextRow = existingTrackCount
     var indexedCount = 0
+    var cueIndexedCount = 0
     var skippedCount = 0
     var txOpen = false
 
@@ -1260,9 +1350,29 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     ])
 
     let indexLock = NSLock()
+    let colDbLock = NSLock()
     let writeLock = NSLock()
     var cursor = 0
     var completedCount = 0
+
+    // IX01: 打开音频文件前实时复核来源根授权与路径边界，防止任务排队期间被撤权后仍继续读取
+    func verifyTrackSourceStillAuthorized(_ tr: PendingTrack) -> Bool {
+        colDbLock.lock()
+        defer { colDbLock.unlock() }
+        var chkStmt: OpaquePointer?
+        let sql = "SELECT json_extract(data, '$.authorized'), json_extract(data, '$.path') FROM source_roots WHERE id = ?"
+        guard sqlite3_prepare_v2(colDb, sql, -1, &chkStmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(chkStmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(chkStmt, 1, tr.sourceRootId, -1, transient)
+        guard sqlite3_step(chkStmt) == SQLITE_ROW else { return false }
+        guard sqlite3_column_int(chkStmt, 0) == 1,
+              let pathC = sqlite3_column_text(chkStmt, 1) else {
+            return false
+        }
+        let liveResolvedRoot = URL(fileURLWithPath: String(cString: pathC)).resolvingSymlinksInPath().standardizedFileURL.path
+        return liveResolvedRoot == tr.rootResolvedPath && isPathContained(tr.fullPath, insideRoot: liveResolvedRoot)
+    }
 
     beginTx()
     let group = DispatchGroup()
@@ -1283,14 +1393,47 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                 indexLock.unlock()
 
                 let tr = pending[idx]
-                let durSec = Double(tr.durationMs ?? 180_000) / 1000.0
-                let offsets: [Double] = durSec > 45.0 ? [durSec * 0.2, durSec * 0.5, durSec * 0.78] : [0.0]
+
+                // IX01: 领取并打开音频文件前复核来源授权
+                if !verifyTrackSourceStillAuthorized(tr) {
+                    writeLock.lock()
+                    skippedCount += 1
+                    completedCount += 1
+                    writeLock.unlock()
+                    continue
+                }
+
+                // IX02: CUE 分轨严格限定在各自段落时间窗内取样；普通单曲按全曲比例取样
+                let durSec = tr.segDurationSec ?? (Double(tr.durationMs ?? 180_000) / 1000.0)
+                let sliceDur = tr.isCueSegment ? min(10.0, max(1.0, durSec)) : 10.0
+                let segBase = tr.isCueSegment ? tr.segStartSec : 0.0
+                let maxSliceStart: Double = {
+                    if tr.isCueSegment, let segDur = tr.segDurationSec {
+                        return segBase + max(0.0, segDur - sliceDur)
+                    }
+                    return .greatestFiniteMagnitude
+                }()
+                let rawOffsets: [Double]
+                if durSec > 45.0 {
+                    rawOffsets = [segBase + durSec * 0.2, segBase + durSec * 0.5, segBase + durSec * 0.78]
+                } else if tr.isCueSegment && durSec > sliceDur + 2.0 {
+                    rawOffsets = [segBase + (durSec - sliceDur) * 0.5]
+                } else {
+                    rawOffsets = [segBase]
+                }
+                var offsets: [Double] = []
+                for off in rawOffsets {
+                    let clamped = min(off, maxSliceStart)
+                    if offsets.last.map({ abs($0 - clamped) > 0.25 }) ?? true {
+                        offsets.append(clamped)
+                    }
+                }
                 var accumEmb = [Float](repeating: 0, count: 512)
                 var sliceCount = 0
                 var lastDsp = AudiophileDspProfile()
 
                 for off in offsets {
-                    guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off) else { continue }
+                    guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off, durationSec: sliceDur) else { continue }
                     let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
                     if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
                         vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
@@ -1298,8 +1441,8 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                         lastDsp = dsp
                     }
                 }
-                if sliceCount == 0 && (offsets.first ?? 0.0) > 0.0 {
-                    if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: 0.0) {
+                if sliceCount == 0 && (offsets.first ?? segBase) > segBase + 0.05 {
+                    if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: segBase, durationSec: sliceDur) {
                         let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
                         if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
                             vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
@@ -1353,36 +1496,41 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                     sqlite3_bind_text(insStmt, 6, tr.artist.lowercased(), -1, transient)
                     sqlite3_bind_text(insStmt, 7, tr.trackId, -1, transient)
                     sqlite3_bind_text(insStmt, 8, tr.assetId, -1, transient)
-                    sqlite3_bind_text(insStmt, 9, tr.title, -1, transient)
-                    sqlite3_bind_text(insStmt, 10, artistsJson, -1, transient)
-                    sqlite3_bind_text(insStmt, 11, tr.album, -1, transient)
-                    if let y = tr.year { sqlite3_bind_int(insStmt, 12, Int32(y)) } else { sqlite3_bind_null(insStmt, 12) }
-                    if let d = tr.durationMs { sqlite3_bind_int(insStmt, 13, Int32(d)) } else { sqlite3_bind_null(insStmt, 13) }
-                    sqlite3_bind_text(insStmt, 14, tr.audioFormat, -1, transient)
-                    sqlite3_bind_text(insStmt, 15, tr.relativePath, -1, transient)
-                    sqlite3_bind_text(insStmt, 16, cls.primary, -1, transient)
-                    sqlite3_bind_text(insStmt, 17, subsJson, -1, transient)
-                    sqlite3_bind_text(insStmt, 18, cls.vocal, -1, transient)
-                    sqlite3_bind_text(insStmt, 19, moodsJson, -1, transient)
-                    sqlite3_bind_double(insStmt, 20, Double(cls.confidence))
-                    sqlite3_bind_text(insStmt, 21, "[\"clap-coreml-fp16\"]", -1, transient)
-                    sqlite3_bind_double(insStmt, 22, Double(lastDsp.subBass30_60))
-                    sqlite3_bind_double(insStmt, 23, Double(lastDsp.bass60_120))
-                    sqlite3_bind_double(insStmt, 24, Double(lastDsp.lowMid120_250))
-                    sqlite3_bind_double(insStmt, 25, Double(lastDsp.sustainedBassVsKick))
-                    sqlite3_bind_double(insStmt, 26, Double(lastDsp.dynamicRangeDb))
-                    sqlite3_bind_double(insStmt, 27, Double(lastDsp.loudnessLufs))
-                    sqlite3_bind_double(insStmt, 28, Double(lastDsp.spectralCentroidHz))
-                    sqlite3_bind_double(insStmt, 29, Double(lastDsp.vocalRatio))
-                    sqlite3_bind_double(insStmt, 30, Double(lastDsp.harmonicRatio))
-                    sqlite3_bind_double(insStmt, 31, Double(lastDsp.onsetDensity))
-                    sqlite3_bind_double(insStmt, 32, Double(lastDsp.stereoWidth))
+                    sqlite3_bind_int(insStmt, 9, tr.isCueSegment ? 1 : 0)
+                    if let sf = tr.cueStartFrame { sqlite3_bind_int64(insStmt, 10, sf) } else { sqlite3_bind_null(insStmt, 10) }
+                    if let ef = tr.cueEndFrame { sqlite3_bind_int64(insStmt, 11, ef) } else { sqlite3_bind_null(insStmt, 11) }
+                    if let tb = tr.cueTimebaseHz { sqlite3_bind_int(insStmt, 12, Int32(tb)) } else { sqlite3_bind_null(insStmt, 12) }
+                    sqlite3_bind_text(insStmt, 13, tr.title, -1, transient)
+                    sqlite3_bind_text(insStmt, 14, artistsJson, -1, transient)
+                    sqlite3_bind_text(insStmt, 15, tr.album, -1, transient)
+                    if let y = tr.year { sqlite3_bind_int(insStmt, 16, Int32(y)) } else { sqlite3_bind_null(insStmt, 16) }
+                    if let d = tr.durationMs { sqlite3_bind_int(insStmt, 17, Int32(d)) } else { sqlite3_bind_null(insStmt, 17) }
+                    sqlite3_bind_text(insStmt, 18, tr.audioFormat, -1, transient)
+                    sqlite3_bind_text(insStmt, 19, tr.relativePath, -1, transient)
+                    sqlite3_bind_text(insStmt, 20, cls.primary, -1, transient)
+                    sqlite3_bind_text(insStmt, 21, subsJson, -1, transient)
+                    sqlite3_bind_text(insStmt, 22, cls.vocal, -1, transient)
+                    sqlite3_bind_text(insStmt, 23, moodsJson, -1, transient)
+                    sqlite3_bind_double(insStmt, 24, Double(cls.confidence))
+                    sqlite3_bind_text(insStmt, 25, "[\"clap-coreml-fp16\"]", -1, transient)
+                    sqlite3_bind_double(insStmt, 26, Double(lastDsp.subBass30_60))
+                    sqlite3_bind_double(insStmt, 27, Double(lastDsp.bass60_120))
+                    sqlite3_bind_double(insStmt, 28, Double(lastDsp.lowMid120_250))
+                    sqlite3_bind_double(insStmt, 29, Double(lastDsp.sustainedBassVsKick))
+                    sqlite3_bind_double(insStmt, 30, Double(lastDsp.dynamicRangeDb))
+                    sqlite3_bind_double(insStmt, 31, Double(lastDsp.loudnessLufs))
+                    sqlite3_bind_double(insStmt, 32, Double(lastDsp.spectralCentroidHz))
+                    sqlite3_bind_double(insStmt, 33, Double(lastDsp.vocalRatio))
+                    sqlite3_bind_double(insStmt, 34, Double(lastDsp.harmonicRatio))
+                    sqlite3_bind_double(insStmt, 35, Double(lastDsp.onsetDensity))
+                    sqlite3_bind_double(insStmt, 36, Double(lastDsp.stereoWidth))
                     sqlite3_step(insStmt)
                 }
                 sqlite3_finalize(insStmt)
 
                 nextRow += 1
                 indexedCount += 1
+                if tr.isCueSegment { cueIndexedCount += 1 }
                 completedCount += 1
                 if indexedCount % 25 == 0 {
                     commitTx()
@@ -1428,7 +1576,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         "indexVersion": newVersion,
         "embeddingDim": 512,
         "trackCount": nextRow,
-        "cueTrackCount": existingCueCount,
+        "cueTrackCount": existingCueCount + cueIndexedCount,
         "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
     ]
     if let mData = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {

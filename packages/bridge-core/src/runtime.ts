@@ -1288,6 +1288,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     });
   };
   emitAcousticsSnapshot = (state) => {
+    backgroundEngines?.notifyYieldStateChanged();
     emit({
       version: 1,
       event: 'acoustics.changed',

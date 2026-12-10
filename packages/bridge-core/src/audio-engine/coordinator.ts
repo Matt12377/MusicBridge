@@ -156,6 +156,14 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
   /** Apply or update Mousa 7.0 room correction overlay (audition / reverification / daily binding) cleanly. */
   applyRoomCorrectionRuntime(roomCorrection: AudioRoomCorrectionRuntimeConfig | undefined): void {
     const cur = this.store.getConfig();
+    if (roomCorrection?.mode === 'temporary_audition') {
+      // AC04: 落盘保存进入试听前的原始 DSP 配置，崩溃/重启后可自动恢复
+      if (!this.store.getPreAuditionBackup() && cur.roomCorrection?.mode !== 'temporary_audition') {
+        this.store.setPreAuditionBackup(cur);
+      }
+    } else if (this.store.getPreAuditionBackup()) {
+      this.store.setPreAuditionBackup(null);
+    }
     const next: AudioDspConfig = roomCorrection
       ? { ...cur, roomCorrection }
       : (() => {
@@ -170,6 +178,7 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
 
   /** Atomically restore a saved pre-audition DSP config snapshot. */
   restoreDspConfigSnapshot(config: AudioDspConfig): void {
+    this.store.setPreAuditionBackup(null);
     this.store.updateConfig(config);
     this.pushConfigToActiveBackend(this.getEffectiveConfig());
     this.emitSnapshotNow();

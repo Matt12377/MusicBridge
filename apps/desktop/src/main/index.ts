@@ -1620,6 +1620,7 @@ function registerIpcHandlers(
   const desktopPersonalContent = createDesktopPersonalContentService({
     getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
     getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+    getDataDirectory: () => coreDataDirectory ?? null,
   })
   registerPerformanceHandler('desktop:personal-content', (event, request: unknown) => {
     const target = requireTrustedRenderer(event)

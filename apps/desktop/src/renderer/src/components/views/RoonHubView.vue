@@ -15,6 +15,7 @@ const emit = defineEmits<{
   'open-albums': []
   'open-artists': []
   'open-genres': []
+  'open-playlists': []
   'open-favorites': []
   'select-album': [album: RoonLibraryItem]
 }>()
@@ -42,6 +43,7 @@ const roonEntries = [
   { id: 'albums', title: '专辑', subtitle: '按专辑封面浏览完整 Roon 曲库', icon: 'vinyl' as const },
   { id: 'artists', title: '艺术家', subtitle: '按演出者与创作者探索全部作品', icon: 'people' as const },
   { id: 'genres', title: '流派', subtitle: '按曲风流派分类发现音乐', icon: 'collection' as const },
+  { id: 'playlists', title: 'Roon 歌单', subtitle: '浏览并播放你在 Roon 中创建的歌单', icon: 'music-list' as const },
   { id: 'favorites', title: 'Roon 收藏', subtitle: '你在 Roon 中收藏的歌曲、专辑与艺人', icon: 'bookmark' as const },
 ] as const
 
@@ -49,6 +51,7 @@ function onEntryClick(id: (typeof roonEntries)[number]['id']): void {
   if (id === 'albums') emit('open-albums')
   else if (id === 'artists') emit('open-artists')
   else if (id === 'genres') emit('open-genres')
+  else if (id === 'playlists') emit('open-playlists')
   else emit('open-favorites')
 }
 </script>

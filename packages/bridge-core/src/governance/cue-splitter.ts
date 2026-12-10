@@ -218,6 +218,140 @@ async function inspectPcmWavLayout(handle: fsp.FileHandle): Promise<ParsedWavLay
   return { channels, sampleRate, byteRate, blockAlign, bitsPerSample, dataOffset, dataSize, totalSamples };
 }
 
+interface ValidatedSplitAudioResult {
+  valid: boolean;
+  reason?: string;
+  durationSec?: number;
+}
+
+/** 校验纯 FLAC STREAMINFO 元数据块（无需外部进程即可拦截 0 字节、截断或伪造扩展名文件）。 */
+async function inspectFlacStreamInfo(handle: fsp.FileHandle): Promise<{ sampleRate: number; channels: number; totalSamples: number } | null> {
+  const buf = Buffer.allocUnsafe(42);
+  const { bytesRead } = await handle.read(buf, 0, 42, 0);
+  if (bytesRead < 42) return null;
+  if (buf.subarray(0, 4).toString('ascii') !== 'fLaC') return null;
+  const blockType = buf[4]! & 0x7f;
+  const blockLen = (buf[5]! << 16) | (buf[6]! << 8) | buf[7]!;
+  if (blockType !== 0 || blockLen < 34) return null;
+  // STREAMINFO bytes 10..17 (offset 8+10 = 18..25):
+  // 20-bit sampleRate | 3-bit (channels-1) | 5-bit (bps-1) | 36-bit totalSamples
+  const b10 = buf[18]!;
+  const b11 = buf[19]!;
+  const b12 = buf[20]!;
+  const b13 = buf[21]!;
+  const b14 = buf[22]!;
+  const b15 = buf[23]!;
+  const b16 = buf[24]!;
+  const b17 = buf[25]!;
+  const sampleRate = (b10 << 12) | (b11 << 4) | ((b12 & 0xf0) >> 4);
+  const channels = ((b12 & 0x0e) >> 1) + 1;
+  const totalSamplesHi = BigInt(b13 & 0x0f);
+  const totalSamplesLo = BigInt(((b14 << 24) | (b15 << 16) | (b16 << 8) | b17) >>> 0);
+  const totalSamples = Number((totalSamplesHi << 32n) | totalSamplesLo);
+  if (sampleRate <= 0 || channels < 1 || channels > 8) return null;
+  return { sampleRate, channels, totalSamples };
+}
+
+/**
+ * 校验目录内已存在的同名分轨文件是否真实有效、非空且可解码（GV02）。
+ * 绝不把 0 字节残文件、损坏头或截断文件视作已完成的无损分轨。
+ */
+export async function validateExistingSplitAudioFile(
+  filePath: string,
+  expectedFormat: 'WAV' | 'FLAC',
+  expectedDurationMs?: number | undefined,
+  signal?: AbortSignal,
+): Promise<ValidatedSplitAudioResult> {
+  let stat: fs.Stats;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch {
+    return { valid: false, reason: '目标文件不可读取' };
+  }
+  if (!stat.isFile()) {
+    return { valid: false, reason: '目标路径不是常规文件' };
+  }
+  if (stat.size < 1024) {
+    return { valid: false, reason: `文件体积异常（${stat.size} 字节）` };
+  }
+
+  let handle: fsp.FileHandle | undefined;
+  try {
+    handle = await fsp.open(filePath, 'r');
+    let durationSec: number | undefined;
+
+    if (expectedFormat === 'WAV') {
+      const layout = await inspectPcmWavLayout(handle);
+      if (!layout) {
+        return { valid: false, reason: 'WAV 头或 PCM 数据块无效' };
+      }
+      if (stat.size < layout.dataOffset + layout.dataSize) {
+        return { valid: false, reason: 'WAV 数据区截断' };
+      }
+      durationSec = layout.totalSamples / layout.sampleRate;
+    } else {
+      const info = await inspectFlacStreamInfo(handle);
+      if (!info) {
+        return { valid: false, reason: 'FLAC STREAMINFO 头无效' };
+      }
+      if (info.totalSamples > 0) {
+        durationSec = info.totalSamples / info.sampleRate;
+      }
+      // 若内置 ffprobe 可用，额外通过 fd:3 核实流可解析与时长
+      const bins = locateBundledCueFfmpeg();
+      if (bins) {
+        try {
+          const { stdout } = await spawnFdProcess(
+            bins.ffprobe,
+            [
+              '-v', 'error',
+              '-protocol_whitelist', 'fd',
+              '-f', 'flac',
+              '-fd', '3',
+              '-select_streams', 'a:0',
+              '-show_entries', 'stream=codec_name,sample_rate,channels,duration:format=duration',
+              '-of', 'json',
+              'fd:',
+            ],
+            [handle.fd],
+            signal,
+          );
+          const parsed = JSON.parse(stdout.toString('utf8')) as {
+            streams?: Array<{ sample_rate?: string; channels?: number; duration?: string }>;
+            format?: { duration?: string };
+          };
+          const st = parsed.streams?.[0];
+          if (!st || !st.channels || st.channels < 1) {
+            return { valid: false, reason: 'FLAC 音频流探测失败' };
+          }
+          const probedDur = Number.parseFloat(String(st.duration ?? parsed.format?.duration ?? ''));
+          if (Number.isFinite(probedDur) && probedDur > 0) {
+            durationSec = probedDur;
+          }
+        } catch {
+          return { valid: false, reason: 'FLAC 文件无法通过 ffprobe 解码核验' };
+        }
+      }
+    }
+
+    if (durationSec === undefined || !Number.isFinite(durationSec) || durationSec < 0.2) {
+      return { valid: false, reason: '有效音频时长不足 0.2 秒' };
+    }
+    if (typeof expectedDurationMs === 'number' && expectedDurationMs >= 3000) {
+      const expectedSec = expectedDurationMs / 1000;
+      // 容忍 CUE 尾轨/前导间隙差异，但明显截断（不足预期 50%）直接拦截
+      if (durationSec < expectedSec * 0.5) {
+        return { valid: false, reason: `实测时长 ${durationSec.toFixed(1)}s 明显短于 CUE 预期 ${expectedSec.toFixed(1)}s` };
+      }
+    }
+    return { valid: true, durationSec };
+  } catch (err) {
+    return { valid: false, reason: err instanceof Error ? err.message : '音频文件核验失败' };
+  } finally {
+    try { await handle?.close(); } catch { /* ignore */ }
+  }
+}
+
 function buildRiffListInfoChunk(meta: {
   title: string;
   artist: string;
@@ -310,7 +444,11 @@ async function splitPcmWavDirectly(
   targetDir: string,
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[],
   signal?: AbortSignal,
-): Promise<{ createdFiles: string[]; skippedExisting: string[] } | null> {
+): Promise<{
+  createdFiles: string[];
+  skippedExisting: string[];
+  invalidExisting: Array<{ fileName: string; reason: string }>;
+} | null> {
   const srcHandle = await fsp.open(sourcePath, 'r');
   try {
     const layout = await inspectPcmWavLayout(srcHandle);
@@ -318,13 +456,19 @@ async function splitPcmWavDirectly(
 
     const createdFiles: string[] = [];
     const skippedExisting: string[] = [];
+    const invalidExisting: Array<{ fileName: string; reason: string }> = [];
     const copyBuf = Buffer.allocUnsafe(1024 * 1024); // 1MB sequential buffer（SMB 吞吐最优）
 
     for (const track of tracks) {
       if (signal?.aborted) throw new Error('分轨任务已暂停');
       const destPath = path.join(targetDir, track.outputFileName);
       if (fs.existsSync(destPath)) {
-        skippedExisting.push(track.outputFileName);
+        const check = await validateExistingSplitAudioFile(destPath, 'WAV', track.durationMs, signal);
+        if (check.valid) {
+          skippedExisting.push(track.outputFileName);
+        } else {
+          invalidExisting.push({ fileName: track.outputFileName, reason: check.reason ?? '已有文件校验失败' });
+        }
         continue;
       }
 
@@ -416,7 +560,7 @@ async function splitPcmWavDirectly(
       }
     }
 
-    return { createdFiles, skippedExisting };
+    return { createdFiles, skippedExisting, invalidExisting };
   } finally {
     try { await srcHandle.close(); } catch { /* ignore */ }
   }
@@ -483,7 +627,11 @@ async function splitWithBundledCueFfmpeg(
   spec: CueSplitAudioOutputSpec,
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[],
   signal?: AbortSignal,
-): Promise<{ createdFiles: string[]; skippedExisting: string[] }> {
+): Promise<{
+  createdFiles: string[];
+  skippedExisting: string[];
+  invalidExisting: Array<{ fileName: string; reason: string }>;
+}> {
   const bins = locateBundledCueFfmpeg();
   if (!bins) {
     throw new Error('未找到内置签名版 cue-ffmpeg 引擎，无法切分非 PCM 整轨文件');
@@ -534,12 +682,18 @@ async function splitWithBundledCueFfmpeg(
 
   const createdFiles: string[] = [];
   const skippedExisting: string[] = [];
+  const invalidExisting: Array<{ fileName: string; reason: string }> = [];
 
   for (const track of tracks) {
     if (signal?.aborted) throw new Error('分轨任务已暂停');
     const destPath = path.join(targetDir, track.outputFileName);
     if (fs.existsSync(destPath)) {
-      skippedExisting.push(track.outputFileName);
+      const check = await validateExistingSplitAudioFile(destPath, spec.outputFormat, track.durationMs, signal);
+      if (check.valid) {
+        skippedExisting.push(track.outputFileName);
+      } else {
+        invalidExisting.push({ fileName: track.outputFileName, reason: check.reason ?? '已有文件校验失败' });
+      }
       continue;
     }
 
@@ -606,7 +760,7 @@ async function splitWithBundledCueFfmpeg(
     }
   }
 
-  return { createdFiles, skippedExisting };
+  return { createdFiles, skippedExisting, invalidExisting };
 }
 
 /**
@@ -619,7 +773,12 @@ export async function executeLosslessCueSplit(input: {
   sourceFormat: string;
   tracks: readonly LibraryGovernanceCueSplitTrackPlan[];
   signal?: AbortSignal | undefined;
-}): Promise<{ outputFormat: 'WAV' | 'FLAC'; createdFiles: string[]; skippedExisting: string[] }> {
+}): Promise<{
+  outputFormat: 'WAV' | 'FLAC';
+  createdFiles: string[];
+  skippedExisting: string[];
+  invalidExisting: Array<{ fileName: string; reason: string }>;
+}> {
   const actualFormat = await detectActualAudioFormat(input.sourcePath, input.sourceFormat);
   const spec = resolveCueSplitOutputSpec(actualFormat);
   // 若预览阶段已决定输出扩展名（如 .wav 或 .flac），确保最终编码封装与计划文件名扩展名一致

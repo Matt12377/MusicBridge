@@ -32,7 +32,21 @@ const collectionRevision = ref('')
 const playlists = ref<readonly MobilePersonalPlaylistRecord[]>([])
 const selectedPlaylist = ref<MobilePersonalPlaylistRecord | null>(null)
 const playlistTracks = ref<readonly MobileTrack[]>([])
+const loadedTracksPlaylistId = ref<string | null>(null)
+const loadedTracksRevision = ref<string | null>(null)
+const tracksLoadError = ref(false)
 const tracksLoading = ref(false)
+
+const tracksMatchSelection = computed(() => {
+  const pl = selectedPlaylist.value
+  return Boolean(
+    pl &&
+    !tracksLoading.value &&
+    !tracksLoadError.value &&
+    loadedTracksPlaylistId.value === pl.playlistId &&
+    loadedTracksRevision.value === pl.playlistRevision,
+  )
+})
 
 const favoritesRevision = ref('')
 const favorites = ref<readonly MobileFavoriteAlbumRecord[]>([])
@@ -92,7 +106,12 @@ async function loadPlaylists(): Promise<void> {
         const refreshed = res.items.find(p => p.playlistId === selectedPlaylist.value!.playlistId) ?? null
         selectedPlaylist.value = refreshed
         if (refreshed) await loadPlaylistTracks(refreshed)
-        else playlistTracks.value = []
+        else {
+          playlistTracks.value = []
+          loadedTracksPlaylistId.value = null
+          loadedTracksRevision.value = null
+          tracksLoadError.value = false
+        }
       }
     }
   } catch (err) {
@@ -107,6 +126,11 @@ let tracksRequestGeneration = 0
 async function loadPlaylistTracks(playlist: MobilePersonalPlaylistRecord): Promise<void> {
   const generation = ++tracksRequestGeneration
   selectedPlaylist.value = playlist
+  // 切换歌单时立刻清空旧歌单曲目并解除归属绑定，防止慢加载期间串发上一歌单的曲目（F02）
+  playlistTracks.value = []
+  loadedTracksPlaylistId.value = null
+  loadedTracksRevision.value = null
+  tracksLoadError.value = false
   tracksLoading.value = true
   error.value = ''
   try {
@@ -118,14 +142,20 @@ async function loadPlaylistTracks(playlist: MobilePersonalPlaylistRecord): Promi
     if (generation !== tracksRequestGeneration) return
     if (!res.available) {
       unavailableReason.value = res.reason
+      tracksLoadError.value = true
       return
     }
     if (res.action === 'listPlaylistTracks') {
       selectedPlaylist.value = res.playlist
       playlistTracks.value = res.items
+      loadedTracksPlaylistId.value = res.playlist.playlistId
+      loadedTracksRevision.value = res.playlist.playlistRevision
     }
   } catch (err) {
-    if (generation === tracksRequestGeneration) error.value = err instanceof Error ? err.message : '歌单曲目读取失败。'
+    if (generation === tracksRequestGeneration) {
+      tracksLoadError.value = true
+      error.value = err instanceof Error ? err.message : '歌单曲目读取失败。'
+    }
   } finally {
     if (generation === tracksRequestGeneration) tracksLoading.value = false
   }
@@ -294,6 +324,8 @@ async function moveTrack(index: number, delta: -1 | 1): Promise<void> {
     if (res.available && res.action === 'receipt') {
       selectedPlaylist.value = res.receipt.playlist
       playlistTracks.value = nextOrder
+      loadedTracksPlaylistId.value = res.receipt.playlist.playlistId
+      loadedTracksRevision.value = res.receipt.playlist.playlistRevision
       await loadPlaylists()
     }
   } catch (err) {
@@ -305,7 +337,7 @@ async function moveTrack(index: number, delta: -1 | 1): Promise<void> {
 
 async function exportM3u8(): Promise<void> {
   const pl = selectedPlaylist.value
-  if (!pl || busy.value) return
+  if (!pl || !tracksMatchSelection.value || !playlistTracks.value.length || busy.value) return
   busy.value = true
   error.value = ''
   try {
@@ -324,15 +356,21 @@ async function exportM3u8(): Promise<void> {
   }
 }
 
+const RECORDING_DRAFT_MAX_TRACKS = 100
 const localTracksInPlaylist = computed(() => playlistTracks.value.filter(t => t.source === 'local'))
 
 async function sendToRecordingDraft(): Promise<void> {
   const pl = selectedPlaylist.value
-  if (!pl || !playlistTracks.value.length || busy.value) return
+  if (!pl || !tracksMatchSelection.value || !playlistTracks.value.length || busy.value) return
+  // 原子快照当前已核对归属的歌单身份与曲目，防止异步期间切换导致串歌单（F02）
+  const snapshotTitle = pl.title
+  const snapshotTracks = [...playlistTracks.value]
+  const totalTrackCount = snapshotTracks.length
+  const truncatedCount = Math.max(0, totalTrackCount - RECORDING_DRAFT_MAX_TRACKS)
   busy.value = true
   error.value = ''
   try {
-    const candidates = playlistTracks.value.slice(0, 100)
+    const candidates = snapshotTracks.slice(0, RECORDING_DRAFT_MAX_TRACKS)
     const references: string[] = []
     const seen = new Set<string>()
     for (const track of candidates) {
@@ -365,14 +403,22 @@ async function sendToRecordingDraft(): Promise<void> {
     }
     await window.musicBridge.appendMasterDraft({
       commandId: crypto.randomUUID(),
-      title: `${pl.title} · 磁带母带`,
+      title: `${snapshotTitle} · 磁带母带`,
       programType: 'compilation',
       references,
       userConfirmed: true,
     })
-    emit('toast', references.length === candidates.length
-      ? `已将「${pl.title}」匹配到的 ${references.length} 首 Roon 曲目发送到录音草稿`
-      : `已将「${pl.title}」中匹配到的 ${references.length}/${candidates.length} 首 Roon 曲目发送到录音草稿`)
+    // 明确提示超过单次 100 首上限时的截断范围（F05）
+    if (truncatedCount > 0) {
+      emit(
+        'toast',
+        `已将「${snapshotTitle}」前 ${candidates.length} 首中匹配到的 ${references.length} 首 Roon 曲目发送到录音草稿（单次上限 ${RECORDING_DRAFT_MAX_TRACKS} 首，其余 ${truncatedCount} 首未包含）`,
+      )
+    } else {
+      emit('toast', references.length === candidates.length
+        ? `已将「${snapshotTitle}」匹配到的 ${references.length} 首 Roon 曲目发送到录音草稿`
+        : `已将「${snapshotTitle}」中匹配到的 ${references.length}/${candidates.length} 首 Roon 曲目发送到录音草稿`)
+    }
     emit('open-recording')
   } catch (err) {
     error.value = err instanceof Error ? err.message : '发送到录音草稿失败，请检查曲目来源。'
@@ -525,8 +571,8 @@ onMounted(() => {
               </div>
               <div class="button-row">
                 <button type="button" class="secondary-button" :disabled="busy" @click="openEdit">编辑</button>
-                <button type="button" class="secondary-button" :disabled="busy || !playlistTracks.length" @click="exportM3u8">导出 M3U8</button>
-                <button type="button" class="primary-button" :disabled="busy || !playlistTracks.length" @click="sendToRecordingDraft">
+                <button type="button" class="secondary-button" :disabled="busy || !tracksMatchSelection || !playlistTracks.length" @click="exportM3u8">导出 M3U8</button>
+                <button type="button" class="primary-button" :disabled="busy || !tracksMatchSelection || !playlistTracks.length" @click="sendToRecordingDraft">
                   发送到录音草稿
                 </button>
                 <button type="button" class="text-button danger" :disabled="busy" @click="deleteConfirmOpen = true">删除歌单</button>

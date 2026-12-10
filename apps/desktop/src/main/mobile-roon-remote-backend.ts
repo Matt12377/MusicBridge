@@ -293,14 +293,75 @@ export function createMobileRoonRemoteBackend(options: {
             }
             break;
           }
-          case 'next':
+          case 'next': {
+            const before = await options.port.getPlaybackState().catch(() => null);
+            const queueEmptyAndIdle =
+              before !== null &&
+              !before.canNext &&
+              !before.currentTrack &&
+              before.state === 'idle' &&
+              (before.queue?.items?.length ?? 0) === 0;
+            if (queueEmptyAndIdle) {
+              ok = false;
+              message = '当前播放队列为空，没有可切换的下一首。';
+              break;
+            }
             await options.port.next();
-            message = '已切换下一首。';
+            const after = await options.port.getPlaybackState().catch(() => null);
+            if (after && !after.currentTrack && after.state === 'idle') {
+              if (!before?.currentTrack) {
+                ok = false;
+                message = '当前播放队列为空，没有可切换的下一首。';
+              } else {
+                ok = true;
+                message = '已是队列最后一首，播放已结束。';
+              }
+            } else if (
+              before &&
+              after &&
+              !before.canNext &&
+              before.currentTrack?.id === after.currentTrack?.id &&
+              before.queue?.index === after.queue?.index
+            ) {
+              ok = false;
+              message = '已是最后一首，没有下一首。';
+            } else {
+              message = '已切换下一首。';
+            }
             break;
-          case 'previous':
+          }
+          case 'previous': {
+            const before = await options.port.getPlaybackState().catch(() => null);
+            const queueEmptyAndIdle =
+              before !== null &&
+              !before.canPrevious &&
+              !before.currentTrack &&
+              before.state === 'idle' &&
+              (before.queue?.items?.length ?? 0) === 0;
+            if (queueEmptyAndIdle) {
+              ok = false;
+              message = '当前播放队列为空，没有可切换的上一首。';
+              break;
+            }
             await options.port.previous();
-            message = '已切换上一首。';
+            const after = await options.port.getPlaybackState().catch(() => null);
+            if (after && !after.currentTrack && after.state === 'idle' && !before?.currentTrack) {
+              ok = false;
+              message = '当前播放队列为空，没有可切换的上一首。';
+            } else if (
+              before &&
+              after &&
+              !before.canPrevious &&
+              before.currentTrack?.id === after.currentTrack?.id &&
+              before.queue?.index === after.queue?.index
+            ) {
+              ok = false;
+              message = '已是第一首，没有上一首。';
+            } else {
+              message = '已切换上一首。';
+            }
             break;
+          }
           case 'stop':
             await options.port.stop();
             message = '已停止播放。';

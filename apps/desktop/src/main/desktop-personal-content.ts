@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { dialog, type BrowserWindow } from 'electron';
 import {
   isMobileId, mobileContentRequestSnapshot,
@@ -69,7 +72,74 @@ function sanitizeFileName(raw: string): string {
 export function createDesktopPersonalContentService(options: {
   getContext(): DesktopContentContext | null;
   getWindow(): BrowserWindow | null;
+  getDataDirectory?: () => string | null;
+  resolveLocalTrackFilePath?: (trackId: string) => string | null;
 }) {
+  function resolveLocalPathsBatch(trackIds: readonly string[]): Map<string, { filePath: string; startMs?: number; endMs?: number }> {
+    const out = new Map<string, { filePath: string; startMs?: number; endMs?: number }>();
+    if (trackIds.length === 0) return out;
+    if (options.resolveLocalTrackFilePath) {
+      for (const id of trackIds) {
+        const p = options.resolveLocalTrackFilePath(id);
+        if (p) out.set(id, { filePath: p });
+      }
+      return out;
+    }
+    const dataDir = options.getDataDirectory?.();
+    if (!dataDir) return out;
+    const dbPath = path.join(dataDir, 'collection.v1.sqlite');
+    if (!existsSync(dbPath)) return out;
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
+      const stmt = db.prepare(`
+        SELECT a.relative AS relative, sr.data AS rootData, t.data AS trackData
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        JOIN source_roots sr ON sr.id = a.source_root_id
+        WHERE t.id = ?
+        LIMIT 1
+      `);
+      for (const id of trackIds) {
+        if (out.has(id)) continue;
+        try {
+          const row = stmt.get(id) as { relative?: string; rootData?: string; trackData?: string } | undefined;
+          if (!row?.relative || !row.rootData) continue;
+          const rootObj = JSON.parse(row.rootData) as { authorized?: unknown; path?: unknown };
+          if (rootObj.authorized !== true || typeof rootObj.path !== 'string' || !rootObj.path) continue;
+          const rootPath = path.resolve(rootObj.path);
+          const fullPath = path.resolve(rootPath, row.relative);
+          if (fullPath !== rootPath && !fullPath.startsWith(rootPath + path.sep)) continue;
+          let startMs: number | undefined;
+          let endMs: number | undefined;
+          if (row.trackData) {
+            const trackObj = JSON.parse(row.trackData) as {
+              segment?: { startFrame?: string | number; endFrameExclusive?: string | number; timebaseHz?: number };
+            };
+            const seg = trackObj.segment;
+            if (seg && typeof seg.timebaseHz === 'number' && seg.timebaseHz > 0 && seg.startFrame !== undefined) {
+              const sf = Number(seg.startFrame);
+              if (Number.isFinite(sf) && sf >= 0) startMs = Math.round((sf / seg.timebaseHz) * 1000);
+              if (seg.endFrameExclusive !== undefined) {
+                const ef = Number(seg.endFrameExclusive);
+                if (Number.isFinite(ef) && ef > sf) endMs = Math.round((ef / seg.timebaseHz) * 1000);
+              }
+            }
+          }
+          out.set(id, { filePath: fullPath, ...(startMs !== undefined ? { startMs } : {}), ...(endMs !== undefined ? { endMs } : {}) });
+        } catch {
+          // 忽略单条损坏元数据
+        }
+      }
+    } catch {
+      // 忽略只读库异常
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+    return out;
+  }
+
   async function loadAllPlaylistTracks(
     ctx: DesktopContentContext,
     scope: Awaited<ReturnType<DesktopContentContext['contentPort']['resolveScope']>>,
@@ -402,15 +472,39 @@ export function createDesktopPersonalContentService(options: {
           if (save.canceled || !save.filePath) {
             return { available: true, action: 'exported', exported: false, trackCount: loaded.items.length };
           }
+          const localIds = loaded.items
+            .filter(t => t.source === 'local')
+            .map(t => t.sourceItemId || t.id)
+            .filter((v): v is string => typeof v === 'string' && v.length > 0);
+          const localPathMap = resolveLocalPathsBatch(localIds);
+
           const lines = ['#EXTM3U', `#PLAYLIST:${loaded.playlist.title}`];
+          let resolvedLocalCount = 0;
+          let unresolvedCount = 0;
           for (const track of loaded.items) {
             const sec = track.durationMs && track.durationMs > 0 ? Math.round(track.durationMs / 1000) : -1;
             const artist = track.artists.join(' / ') || 'Unknown Artist';
-            lines.push(`#EXTINF:${sec},${artist} - ${track.title}`);
-            lines.push(`mousa://track/${track.source}/${encodeURIComponent(track.id)}`);
+            const localKey = track.source === 'local' ? (track.sourceItemId || track.id) : '';
+            const resolved = localKey ? localPathMap.get(localKey) : undefined;
+            if (resolved) {
+              // F08: 已授权本地曲目导出标准 POSIX 绝对路径，第三方播放器可直接打开播放
+              lines.push(`#EXTINF:${sec},${artist} - ${track.title}`);
+              if (resolved.startMs !== undefined) {
+                lines.push(`#EXT-X-MOUSA-SEGMENT:startMs=${resolved.startMs}${resolved.endMs !== undefined ? `,endMs=${resolved.endMs}` : ''}`);
+              }
+              lines.push(resolved.filePath);
+              resolvedLocalCount += 1;
+            } else {
+              // 云端或暂不可定位本地文件的条目明确注释说明，绝不写入无法解析的私有 mousa:// 伪地址
+              lines.push(`#EXT-X-MOUSA-UNAVAILABLE:${track.source} | ${artist} - ${track.title}（云端曲目或本地授权路径不可用，无法由外部播放器直接读取）`);
+              unresolvedCount += 1;
+            }
+          }
+          if (unresolvedCount > 0 && resolvedLocalCount === 0) {
+            lines.push('#EXT-X-MOUSA-NOTE:该歌单当前无可导出的本地授权文件路径。');
           }
           await writeFile(save.filePath, lines.join('\n') + '\n', 'utf8');
-          return { available: true, action: 'exported', exported: true, trackCount: loaded.items.length };
+          return { available: true, action: 'exported', exported: true, trackCount: resolvedLocalCount };
         }
 
         default:

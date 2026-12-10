@@ -22,16 +22,18 @@ export function useSmartPlaylist() {
   )
 
   async function generateForQuery(query: string, opts?: { shuffle?: boolean; limit?: number }): Promise<void> {
+    // F04: 无论是否命中智能歌单，每次新查询都必须立刻递增值守序号，彻底作废此前在途请求
+    const seq = ++requestSeq
     const q = query.trim()
+    lastQuery.value = q
     if (!window.musicBridgeEngines || !looksLikeSmartPlaylistQuery(q)) {
       draft.value = null
+      loading.value = false
       error.value = ''
       savedNotice.value = ''
-      lastQuery.value = q
+      selectedIds.value = new Set()
       return
     }
-    const seq = ++requestSeq
-    lastQuery.value = q
     if (opts?.shuffle) shuffleSeed.value += 1
     else shuffleSeed.value = 0
 
@@ -44,7 +46,7 @@ export function useSmartPlaylist() {
         limit: opts?.limit ?? 30,
         ...(shuffleSeed.value > 0 ? { shuffleSeed: shuffleSeed.value } : {}),
       })
-      if (seq !== requestSeq) return
+      if (seq !== requestSeq || lastQuery.value !== q) return
       if (!res.intent.isSmartPlaylistIntent && res.tracks.length === 0) {
         draft.value = null
         return
@@ -53,7 +55,7 @@ export function useSmartPlaylist() {
       playlistTitle.value = res.intent.suggestedTitle || q
       selectedIds.value = new Set(res.tracks.map(t => t.trackId))
     } catch (err) {
-      if (seq !== requestSeq) return
+      if (seq !== requestSeq || lastQuery.value !== q) return
       error.value = err instanceof Error ? err.message : '智能歌单生成失败'
     } finally {
       if (seq === requestSeq) loading.value = false
@@ -101,6 +103,7 @@ export function useSmartPlaylist() {
   function clear(): void {
     requestSeq += 1
     draft.value = null
+    loading.value = false
     error.value = ''
     savedNotice.value = ''
     selectedIds.value = new Set()

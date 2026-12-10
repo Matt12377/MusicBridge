@@ -518,12 +518,15 @@ export class LibraryGovernanceStore {
         updated_at = excluded.updated_at
     `);
 
-    const snapshots: Array<{ trackId: string; before: Record<string, unknown> | null }> = [];
+    const snapshots: Array<{
+      trackId: string;
+      before: Record<string, unknown> | null;
+      touched: Record<string, unknown>;
+    }> = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const patch of options.patches) {
         const existing = selectExisting.get(patch.trackId) as Record<string, unknown> | undefined;
-        snapshots.push({ trackId: patch.trackId, before: existing ? { ...existing } : null });
         const strOrNull = (val: string | null | undefined, prev: unknown): string | null =>
           val === null ? null : val !== undefined ? val : (typeof prev === 'string' ? prev : null);
         const numOrNull = (val: number | null | undefined, prev: unknown): number | null =>
@@ -534,23 +537,62 @@ export class LibraryGovernanceStore {
             : patch.subGenres !== undefined
               ? JSON.stringify(patch.subGenres)
               : (typeof existing?.sub_genres_json === 'string' ? existing.sub_genres_json : null);
+
+        const nextRole = patch.role ?? (typeof existing?.role === 'string' ? existing.role : 'playable_track');
+        const nextTitle = strOrNull(patch.title, existing?.title);
+        const nextArtist = strOrNull(patch.artist, existing?.artist);
+        const nextCanonicalArtist = strOrNull(patch.canonicalArtist, existing?.canonical_artist);
+        const nextAlbum = strOrNull(patch.album, existing?.album);
+        const nextYear = numOrNull(patch.year, existing?.year);
+        const nextLanguage = strOrNull(patch.language, existing?.language);
+        const nextRegion = strOrNull(patch.region, existing?.region);
+        const nextPrimaryGenre = strOrNull(patch.primaryGenre, existing?.primary_genre);
+        const nextGenreConfidence = numOrNull(patch.genreConfidence, existing?.genre_confidence);
+        const nextGenreSource = strOrNull(patch.genreSource, existing?.genre_source);
+        const nextLinkedMasterAssetId = strOrNull(patch.linkedMasterAssetId, existing?.linked_master_asset_id);
+        const nextEditionKind = strOrNull(patch.editionKind, existing?.edition_kind);
+        const nextEditionLabel = strOrNull(patch.editionLabel, existing?.edition_label);
+
+        const touched: Record<string, unknown> = {};
+        if (patch.role !== undefined) touched.role = nextRole;
+        if (patch.title !== undefined) touched.title = nextTitle;
+        if (patch.artist !== undefined) touched.artist = nextArtist;
+        if (patch.canonicalArtist !== undefined) touched.canonical_artist = nextCanonicalArtist;
+        if (patch.album !== undefined) touched.album = nextAlbum;
+        if (patch.year !== undefined) touched.year = nextYear;
+        if (patch.language !== undefined) touched.language = nextLanguage;
+        if (patch.region !== undefined) touched.region = nextRegion;
+        if (patch.primaryGenre !== undefined) touched.primary_genre = nextPrimaryGenre;
+        if (patch.subGenres !== undefined) touched.sub_genres_json = subGenresJson;
+        if (patch.genreConfidence !== undefined) touched.genre_confidence = nextGenreConfidence;
+        if (patch.genreSource !== undefined) touched.genre_source = nextGenreSource;
+        if (patch.linkedMasterAssetId !== undefined) touched.linked_master_asset_id = nextLinkedMasterAssetId;
+        if (patch.editionKind !== undefined) touched.edition_kind = nextEditionKind;
+        if (patch.editionLabel !== undefined) touched.edition_label = nextEditionLabel;
+
+        snapshots.push({
+          trackId: patch.trackId,
+          before: existing ? { ...existing } : null,
+          touched,
+        });
+
         upsert.run(
           patch.trackId,
-          patch.role ?? (typeof existing?.role === 'string' ? existing.role : 'playable_track'),
-          strOrNull(patch.title, existing?.title),
-          strOrNull(patch.artist, existing?.artist),
-          strOrNull(patch.canonicalArtist, existing?.canonical_artist),
-          strOrNull(patch.album, existing?.album),
-          numOrNull(patch.year, existing?.year),
-          strOrNull(patch.language, existing?.language),
-          strOrNull(patch.region, existing?.region),
-          strOrNull(patch.primaryGenre, existing?.primary_genre),
+          nextRole,
+          nextTitle,
+          nextArtist,
+          nextCanonicalArtist,
+          nextAlbum,
+          nextYear,
+          nextLanguage,
+          nextRegion,
+          nextPrimaryGenre,
           subGenresJson,
-          numOrNull(patch.genreConfidence, existing?.genre_confidence),
-          strOrNull(patch.genreSource, existing?.genre_source),
-          strOrNull(patch.linkedMasterAssetId, existing?.linked_master_asset_id),
-          strOrNull(patch.editionKind, existing?.edition_kind),
-          strOrNull(patch.editionLabel, existing?.edition_label),
+          nextGenreConfidence,
+          nextGenreSource,
+          nextLinkedMasterAssetId,
+          nextEditionKind,
+          nextEditionLabel,
           patch.confidence,
           patch.ruleSource,
           batchId,
@@ -570,14 +612,243 @@ export class LibraryGovernanceStore {
     return { batchId, affectedCount: options.patches.length, createdAt: now };
   }
 
-  undoBatch(batchId: string): { batchId: string; revertedCount: number } {
+  private static readonly OVERLAY_DATA_COLUMNS = [
+    'role',
+    'title',
+    'artist',
+    'canonical_artist',
+    'album',
+    'year',
+    'language',
+    'region',
+    'primary_genre',
+    'sub_genres_json',
+    'genre_confidence',
+    'genre_source',
+    'linked_master_asset_id',
+    'edition_kind',
+    'edition_label',
+  ] as const;
+
+  private static defaultValueForOverlayColumn(col: string): unknown {
+    return col === 'role' ? 'playable_track' : null;
+  }
+
+  private static sameColumnValue(a: unknown, b: unknown): boolean {
+    const na = a === undefined ? null : a;
+    const nb = b === undefined ? null : b;
+    return na === nb;
+  }
+
+  private buildLegacyNextBeforeIndex(createdAt: number, excludeBatchId: string): Map<string, Record<string, unknown>> {
+    const laterRows = this.db.prepare(`
+      SELECT batch_id, snapshot_json
+      FROM governance_batches
+      WHERE created_at >= ? AND batch_id != ?
+      ORDER BY created_at ASC, rowid ASC
+    `).all(createdAt, excludeBatchId) as Array<{ batch_id: string; snapshot_json: string }>;
+    const earliestAfter = new Map<string, Record<string, unknown>>();
+    for (const lr of laterRows) {
+      try {
+        const items = JSON.parse(lr.snapshot_json) as Array<{ trackId: string; before: Record<string, unknown> | null }>;
+        for (const item of items) {
+          if (item.before && !earliestAfter.has(item.trackId)) {
+            earliestAfter.set(item.trackId, item.before);
+          }
+        }
+      } catch {
+        // 忽略损坏的历史快照
+      }
+    }
+    return earliestAfter;
+  }
+
+  private planUndoSnapshots(batchId: string): {
+    found: boolean;
+    alreadyReverted: boolean;
+    plans: Array<{
+      trackId: string;
+      action: 'delete' | 'update' | 'skip';
+      nextRow?: Record<string, unknown>;
+      revertedFields: string[];
+      preservedConflictFields: string[];
+    }>;
+  } {
     const row = this.db.prepare(
-      'SELECT snapshot_json, reverted_at FROM governance_batches WHERE batch_id = ?',
-    ).get(batchId) as { snapshot_json: string; reverted_at: number | null } | undefined;
-    if (!row || row.reverted_at !== null) {
+      'SELECT snapshot_json, created_at, reverted_at FROM governance_batches WHERE batch_id = ?',
+    ).get(batchId) as { snapshot_json: string; created_at: number; reverted_at: number | null } | undefined;
+    if (!row) {
+      return { found: false, alreadyReverted: false, plans: [] };
+    }
+    if (row.reverted_at !== null) {
+      return { found: true, alreadyReverted: true, plans: [] };
+    }
+
+    const snapshots = JSON.parse(row.snapshot_json) as Array<{
+      trackId: string;
+      before: Record<string, unknown> | null;
+      touched?: Record<string, unknown>;
+    }>;
+    const hasLegacyWithoutTouched = snapshots.some(s => !s.touched);
+    const legacyAfterMap = hasLegacyWithoutTouched
+      ? this.buildLegacyNextBeforeIndex(row.created_at, batchId)
+      : null;
+
+    const selectCurrent = this.db.prepare('SELECT * FROM track_governance_overlay WHERE track_id = ?');
+    const plans: Array<{
+      trackId: string;
+      action: 'delete' | 'update' | 'skip';
+      nextRow?: Record<string, unknown>;
+      revertedFields: string[];
+      preservedConflictFields: string[];
+    }> = [];
+
+    for (const snap of snapshots) {
+      const current = selectCurrent.get(snap.trackId) as Record<string, unknown> | undefined;
+      if (!current) {
+        plans.push({ trackId: snap.trackId, action: 'skip', revertedFields: [], preservedConflictFields: [] });
+        continue;
+      }
+
+      // 确定本批次实际修改过的字段及写入值（新批次直接读取 touched；旧批次若无后续写入可整行回滚，有后续写入则从下一批次 before 反推）
+      let effectiveTouched: Record<string, unknown> | null = snap.touched ? { ...snap.touched } : null;
+      if (!effectiveTouched) {
+        if (current.batch_id === batchId) {
+          // 该行没有被后续任何批次或手工覆盖：整行安全回退
+          if (!snap.before) {
+            plans.push({
+              trackId: snap.trackId,
+              action: 'delete',
+              revertedFields: [...LibraryGovernanceStore.OVERLAY_DATA_COLUMNS],
+              preservedConflictFields: [],
+            });
+          } else {
+            plans.push({
+              trackId: snap.trackId,
+              action: 'update',
+              nextRow: { ...snap.before, track_id: String(snap.before.track_id ?? snap.trackId) },
+              revertedFields: [...LibraryGovernanceStore.OVERLAY_DATA_COLUMNS],
+              preservedConflictFields: [],
+            });
+          }
+          continue;
+        }
+        const inferredAfter = legacyAfterMap?.get(snap.trackId);
+        if (inferredAfter) {
+          effectiveTouched = {};
+          for (const col of LibraryGovernanceStore.OVERLAY_DATA_COLUMNS) {
+            const beforeVal = snap.before ? (snap.before[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col)) : LibraryGovernanceStore.defaultValueForOverlayColumn(col);
+            const afterVal = inferredAfter[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col);
+            if (!LibraryGovernanceStore.sameColumnValue(beforeVal, afterVal)) {
+              effectiveTouched[col] = afterVal;
+            }
+          }
+        } else {
+          // 无法确认旧批次改动字段且行已被后续修改：宁可保留当前人工结果，绝不盲目覆盖整行
+          plans.push({
+            trackId: snap.trackId,
+            action: 'skip',
+            revertedFields: [],
+            preservedConflictFields: ['*'],
+          });
+          continue;
+        }
+      }
+
+      const merged: Record<string, unknown> = { ...current };
+      const revertedFields: string[] = [];
+      const preservedConflictFields: string[] = [];
+
+      for (const col of LibraryGovernanceStore.OVERLAY_DATA_COLUMNS) {
+        if (!Object.prototype.hasOwnProperty.call(effectiveTouched, col)) continue;
+        const writtenVal = effectiveTouched[col];
+        const liveVal = current[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col);
+        const normalizedWritten = writtenVal ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col);
+        if (LibraryGovernanceStore.sameColumnValue(liveVal, normalizedWritten)) {
+          merged[col] = snap.before
+            ? (snap.before[col] ?? LibraryGovernanceStore.defaultValueForOverlayColumn(col))
+            : LibraryGovernanceStore.defaultValueForOverlayColumn(col);
+          revertedFields.push(col);
+        } else {
+          // 该字段后续又被手工或新批次修改过：保留最新值，不覆盖冲突字段（GV01）
+          preservedConflictFields.push(col);
+        }
+      }
+
+      if (revertedFields.length === 0) {
+        plans.push({
+          trackId: snap.trackId,
+          action: 'skip',
+          revertedFields,
+          preservedConflictFields,
+        });
+        continue;
+      }
+
+      // 若原无覆盖行，且合并后所有业务字段均已回归默认空值，则干净删除覆盖行；只要保留了任何后续编辑字段就必须保留该行
+      const isAllEmptyDefault = LibraryGovernanceStore.OVERLAY_DATA_COLUMNS.every(col =>
+        LibraryGovernanceStore.sameColumnValue(merged[col], LibraryGovernanceStore.defaultValueForOverlayColumn(col)),
+      );
+      if (!snap.before && isAllEmptyDefault) {
+        plans.push({
+          trackId: snap.trackId,
+          action: 'delete',
+          revertedFields,
+          preservedConflictFields,
+        });
+      } else {
+        if (current.batch_id === batchId && snap.before) {
+          merged.confidence = typeof snap.before.confidence === 'number' ? snap.before.confidence : 1.0;
+          merged.rule_source = String(snap.before.rule_source ?? 'manual');
+          merged.batch_id = (snap.before.batch_id as string | null) ?? null;
+          merged.updated_at = typeof snap.before.updated_at === 'number' ? snap.before.updated_at : Date.now();
+        }
+        plans.push({
+          trackId: snap.trackId,
+          action: 'update',
+          nextRow: merged,
+          revertedFields,
+          preservedConflictFields,
+        });
+      }
+    }
+
+    return { found: true, alreadyReverted: false, plans };
+  }
+
+  previewUndoBatch(batchId: string): {
+    batchId: string;
+    totalSnapshots: number;
+    revertibleCount: number;
+    preservedConflictCount: number;
+    items: Array<{
+      trackId: string;
+      action: 'delete' | 'update' | 'skip';
+      revertedFields: string[];
+      preservedConflictFields: string[];
+    }>;
+  } {
+    const planned = this.planUndoSnapshots(batchId);
+    const items = planned.plans.map(p => ({
+      trackId: p.trackId,
+      action: p.action,
+      revertedFields: p.revertedFields,
+      preservedConflictFields: p.preservedConflictFields,
+    }));
+    return {
+      batchId,
+      totalSnapshots: items.length,
+      revertibleCount: items.filter(i => i.action !== 'skip').length,
+      preservedConflictCount: items.filter(i => i.preservedConflictFields.length > 0).length,
+      items,
+    };
+  }
+
+  undoBatch(batchId: string): { batchId: string; revertedCount: number; preservedConflictCount?: number } {
+    const planned = this.planUndoSnapshots(batchId);
+    if (!planned.found || planned.alreadyReverted) {
       return { batchId, revertedCount: 0 };
     }
-    const snapshots = JSON.parse(row.snapshot_json) as Array<{ trackId: string; before: Record<string, unknown> | null }>;
     const del = this.db.prepare('DELETE FROM track_governance_overlay WHERE track_id = ?');
     const restore = this.db.prepare(`
       INSERT OR REPLACE INTO track_governance_overlay (
@@ -587,15 +858,22 @@ export class LibraryGovernanceStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const now = Date.now();
+    let revertedCount = 0;
+    let preservedConflictCount = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const snap of snapshots) {
-        if (!snap.before) {
-          del.run(snap.trackId);
-        } else {
-          const b = snap.before;
+      for (const item of planned.plans) {
+        if (item.preservedConflictFields.length > 0) {
+          preservedConflictCount += 1;
+        }
+        if (item.action === 'skip') continue;
+        if (item.action === 'delete') {
+          del.run(item.trackId);
+          revertedCount += 1;
+        } else if (item.nextRow) {
+          const b = item.nextRow;
           restore.run(
-            String(b.track_id ?? snap.trackId),
+            String(b.track_id ?? item.trackId),
             String(b.role ?? 'playable_track'),
             (b.title as string | null) ?? null,
             (b.artist as string | null) ?? null,
@@ -616,6 +894,7 @@ export class LibraryGovernanceStore {
             (b.batch_id as string | null) ?? null,
             typeof b.updated_at === 'number' ? b.updated_at : now,
           );
+          revertedCount += 1;
         }
       }
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(now, batchId);
@@ -624,7 +903,11 @@ export class LibraryGovernanceStore {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
-    return { batchId, revertedCount: snapshots.length };
+    return {
+      batchId,
+      revertedCount,
+      ...(preservedConflictCount > 0 ? { preservedConflictCount } : {}),
+    };
   }
 
   listBatches(limit = 20): LibraryGovernanceBatchSummary[] {

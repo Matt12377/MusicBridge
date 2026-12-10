@@ -62,6 +62,7 @@ const roonViews = [
   { type: 'roon-albums', label: '专辑', icon: 'vinyl' },
   { type: 'roon-artists', label: '艺术家', icon: 'people' },
   { type: 'roon-genres', label: '流派', icon: 'collection' },
+  { type: 'roon-playlists', label: 'Roon 歌单', icon: 'music-list' },
   { type: 'roon-favorites', label: 'Roon 收藏', icon: 'bookmark' },
 ] as const
 

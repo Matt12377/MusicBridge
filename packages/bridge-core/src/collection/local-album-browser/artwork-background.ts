@@ -81,7 +81,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
       const result = await options.getArtwork(claim.request, { purpose: 'background', signal: controller.signal })
       options.assertCurrent()
       if (controller.signal.aborted || closed) {
-        queue.retry(claim, Date.now())
+        queue.retry(claim, Date.now(), { countFailure: false })
         logLibraryOperation('artwork', 'artwork.background.item', 'cancelled', { id: claim.id, elapsedMs: performance.now() - began })
       } else if (result.status === 'source-unavailable') {
         // 连续 5 次以内保持 30 秒重试，超过 5 次后指数退避（最长 6 小时），避免不可读/超时专辑每 30 秒无限占用 Dataset Owner
@@ -109,7 +109,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         : claim.attempts <= 5
           ? Math.min(60_000, 5000 * claim.attempts)
           : Math.min(6 * 3600_000, 60_000 * Math.pow(2, Math.min(claim.attempts - 5, 9)))
-      queue.retry(claim, Date.now() + retryDelayMs)
+      queue.retry(claim, Date.now() + retryDelayMs, aborted ? { countFailure: false } : undefined)
       logLibraryOperation('artwork', 'artwork.background.item', aborted ? 'cancelled' : 'error', { id: claim.id, code: code === 'SNAPSHOT_CHANGED' ? 'SNAPSHOT_CHANGED' : 'BACKGROUND_READ_FAILED', elapsedMs: performance.now() - began })
     }
   }

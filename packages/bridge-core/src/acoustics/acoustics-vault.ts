@@ -13,6 +13,7 @@ import type {
   AcousticsReverificationReport,
   AcousticsRoomBinding,
   AcousticsRoomProfile,
+  AudioDspConfig,
 } from '@music-bridge/contracts';
 import { ACOUSTICS_CONTRACT_VERSION } from '@music-bridge/contracts';
 
@@ -31,6 +32,8 @@ export interface AcousticsPersistedVaultState {
   bindings: AcousticsRoomBinding[];
   /** Audit log for holdout position sealing/unsealing (§10.1, J02). */
   holdoutAuditLog: Array<{ planId: string; positionId: string; event: 'sealed' | 'unsealed'; at: string; candidateId?: string }>;
+  /** 试听前 DSP 配置持久化快照，防止异常重启后临时试听滤波残留（AC04）。 */
+  preAuditionDspBackup?: AudioDspConfig | null;
 }
 
 function createEmptyVaultState(): AcousticsPersistedVaultState {
@@ -47,6 +50,7 @@ function createEmptyVaultState(): AcousticsPersistedVaultState {
     reverifications: [],
     bindings: [],
     holdoutAuditLog: [],
+    preAuditionDspBackup: null,
   };
 }
 

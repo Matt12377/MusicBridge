@@ -438,6 +438,8 @@ export interface AcousticsCaptureRecord {
   irAssetSha256: string | null;
   irZeroFrame: number;
   keepRawCapture: boolean;
+  /** 标记该条记录是否为离线合成/演示数据；真实日用采用门禁严禁放行合成记录（AC01）。 */
+  isSynthetic?: boolean;
   capturedAt: string;
 }
 
@@ -618,6 +620,8 @@ export interface AcousticsReverificationReport {
   localRegressions: readonly string[];
   failureReasons: readonly string[];
   verdict: AcousticsReverifyVerdict;
+  /** 标记该复测报告是否基于离线合成/演示数据生成（AC01）。 */
+  isSynthetic?: boolean;
   executionMatched: boolean;
   acousticImproved: boolean;
   userPreference: AcousticsAuditionPreference | null;
@@ -849,6 +853,11 @@ export interface AcousticsStartAuditionRequest {
   startSec: number;
   durationSec: 15 | 30 | 60;
   userConfirmedLevel: boolean;
+  /** 实测原始节目积分响度 (LUFS) 与真峰值 (dBTP)，缺省时诚实标为未完成实测响度匹配（AC05）。 */
+  measuredUncorrectedLufs?: number;
+  measuredCandidateLufs?: number;
+  measuredUncorrectedTruePeakDbtp?: number;
+  measuredCandidateTruePeakDbtp?: number;
 }
 
 export interface AcousticsStartReverificationRequest {
@@ -1290,13 +1299,28 @@ export function isAcousticsCommandPayload(command: AcousticsCommand, payload: un
       );
     case 'acoustics.startAudition':
       return (
-        hasOnlyKeys(payload, ['candidateId', 'sourceTrackId', 'sourceTrackTitle', 'startSec', 'durationSec', 'userConfirmedLevel']) &&
+        hasOnlyKeys(payload, [
+          'candidateId',
+          'sourceTrackId',
+          'sourceTrackTitle',
+          'startSec',
+          'durationSec',
+          'userConfirmedLevel',
+          'measuredUncorrectedLufs',
+          'measuredCandidateLufs',
+          'measuredUncorrectedTruePeakDbtp',
+          'measuredCandidateTruePeakDbtp',
+        ]) &&
         strIn(payload.candidateId, 1, 128) &&
         strIn(payload.sourceTrackId, 1, 256) &&
         strIn(payload.sourceTrackTitle, 1, 256) &&
         finiteIn(payload.startSec, 0, 36000) &&
         isOneOf(payload.durationSec, [15, 30, 60] as const) &&
-        typeof payload.userConfirmedLevel === 'boolean'
+        typeof payload.userConfirmedLevel === 'boolean' &&
+        (payload.measuredUncorrectedLufs === undefined || finiteIn(payload.measuredUncorrectedLufs, -100, 12)) &&
+        (payload.measuredCandidateLufs === undefined || finiteIn(payload.measuredCandidateLufs, -100, 12)) &&
+        (payload.measuredUncorrectedTruePeakDbtp === undefined || finiteIn(payload.measuredUncorrectedTruePeakDbtp, -100, 12)) &&
+        (payload.measuredCandidateTruePeakDbtp === undefined || finiteIn(payload.measuredCandidateTruePeakDbtp, -100, 12))
       );
     case 'acoustics.switchAuditionArm':
       return hasOnlyKeys(payload, ['arm']) && isOneOf(payload.arm, ACOUSTICS_AUDITION_ARMS);

@@ -2750,6 +2750,7 @@ onUnmounted(() => {
           @open-albums="navigateCatalogSource({ type: 'roon-albums' })"
           @open-artists="navigateCatalogSource({ type: 'roon-artists' })"
           @open-genres="navigateCatalogSource({ type: 'roon-genres' })"
+          @open-playlists="navigateCatalogSource({ type: 'roon-playlists' })"
           @open-favorites="navigateCatalogSource({ type: 'roon-favorites' })"
           @select-album="openRoonLibraryItem"
         />

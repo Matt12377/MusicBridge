@@ -186,8 +186,12 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
     complete(claim: ArtworkBackgroundClaim): boolean {
       return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='complete',token=NULL,request=json_remove(request,'$.refresh') WHERE id=? AND token=? AND state='running'").run(claim.id, claim.token).changes) === 1
     },
-    retry(claim: ArtworkBackgroundClaim, notBeforeMs: number): boolean {
+    retry(claim: ArtworkBackgroundClaim, notBeforeMs: number, options?: { countFailure?: boolean }): boolean {
       if (!Number.isSafeInteger(notBeforeMs) || notBeforeMs < 0) throw new LocalAlbumArtworkQueueError()
+      // AR01: 用户暂停/前台抢占取消回退时撤回本次领取的 attempts+1，避免暂停累加触发真实来源不可读的 120s 指数退避
+      if (options?.countFailure === false) {
+        return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='pending',token=NULL,not_before=?,attempts=max(0,attempts-1) WHERE id=? AND token=? AND state='running'").run(notBeforeMs, claim.id, claim.token).changes) === 1
+      }
       return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='pending',token=NULL,not_before=? WHERE id=? AND token=? AND state='running'").run(notBeforeMs, claim.id, claim.token).changes) === 1
     },
     /** 仅检查已完成项的本地持久状态；主键游标限制批次，缺失才以原身份重排。 */

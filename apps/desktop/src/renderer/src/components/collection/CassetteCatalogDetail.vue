@@ -89,8 +89,24 @@ const ownershipLabel = computed(() => {
 })
 
 const SPEC_SECTION_TITLES = new Set(['磁性材料', '带壳与结构', '特性', '用途', '版次变化', '其他规格'])
-const proseSections = computed(() => (archiveDetail.value?.sections ?? []).filter(part => !part.technical && !SPEC_SECTION_TITLES.has(part.title)))
-const specSections = computed(() => (archiveDetail.value?.sections ?? []).filter(part => !part.technical && SPEC_SECTION_TITLES.has(part.title)))
+// F09: 将内部编纂/校对过程用语从默认读者正文剥离，归入底部折叠「原始来源字段」
+const EDITORIAL_PROCESS_NOTE_RE = /父端独立复核|独立复核本页|复核本页元数据|内部校订|建库复核|入库复核|原书扫描校对|编纂复核|人工复核本页/u
+
+function isEditorialNoteSection(part: { title: string; text: string; technical?: boolean }): boolean {
+  if (part.technical) return true
+  if (part.title === '来源备注' && EDITORIAL_PROCESS_NOTE_RE.test(part.text)) return true
+  return EDITORIAL_PROCESS_NOTE_RE.test(part.text)
+}
+
+const proseSections = computed(() =>
+  (archiveDetail.value?.sections ?? []).filter(part => !isEditorialNoteSection(part) && !SPEC_SECTION_TITLES.has(part.title)),
+)
+const specSections = computed(() =>
+  (archiveDetail.value?.sections ?? []).filter(part => !isEditorialNoteSection(part) && SPEC_SECTION_TITLES.has(part.title)),
+)
+const technicalSections = computed(() =>
+  (archiveDetail.value?.sections ?? []).filter(part => isEditorialNoteSection(part)),
+)
 
 function assetUrl(asset: CassetteReferenceAsset): string | undefined {
   if (!reference.value.archive) return
@@ -257,7 +273,7 @@ onBeforeUnmount(() => { alive = false; readGeneration++ })
       <template v-if="archiveDetail"><p v-if="archiveDetail.missingPrimaryReason">{{ archiveDetail.missingPrimaryReason }}</p>
         <p v-if="!photoAssets.length">此条目没有已归档的真实照片参考。</p>
         <section v-if="archiveDetail.unknownFields.length"><h3>仍未知的信息</h3><ul><li v-for="(field, index) in archiveDetail.unknownFields" :key="index">{{ field }}</li></ul></section>
-        <details v-if="archiveDetail.sections.some(part => part.technical)"><summary>查看原始来源字段</summary><section v-for="part in archiveDetail.sections.filter(part => part.technical)" :key="part.title"><h3>{{ part.title }}</h3><pre>{{ part.text }}</pre></section></details>
+        <details v-if="technicalSections.length"><summary>查看原始来源字段</summary><section v-for="part in technicalSections" :key="part.title"><h3>{{ part.title }}</h3><pre>{{ part.text }}</pre></section></details>
       </template>
     </details>
 

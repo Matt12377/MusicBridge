@@ -255,6 +255,7 @@ export interface LibraryGovernanceCueSplitReceipt {
   outputFormat: 'WAV' | 'FLAC';
   createdFiles: readonly string[];
   skippedExisting: readonly string[];
+  invalidExisting?: readonly { fileName: string; reason: string }[];
   markedAsMaster: boolean;
   batchId?: string;
   cueFilePath?: string;

@@ -163,6 +163,7 @@ test('AcousticsCoordinator full v7.0 lifecycle: native self-test, APC460L .cal, 
     dataDirectory: tmpDir,
     logger: createLogger('error'),
     audioBridge: mockBridge.bridge,
+    allowSyntheticAdoptionForTests: true,
   });
 
   try {
@@ -305,8 +306,9 @@ test('AcousticsCoordinator full v7.0 lifecycle: native self-test, APC460L .cal, 
       computeRateExecutionDigestTs(48000, cand.fixedHeadroomDb, cand.leftBands, cand.rightBands),
     );
 
-    // 7. Loudness-matched A/B audition + clean DSP restore on exit
+    // 7. Loudness-matched A/B audition (requires real measured loudness; AC05) + clean DSP restore on exit
     const beforeAudition = structuredClone(mockBridge.getConfig());
+    // Without measured program loudness, MUST honestly report loudnessMatched=false (AC05)
     snap = coord.startAudition({
       candidateId: cand.candidateId,
       sourceTrackId: 'trk-ref-1',
@@ -314,6 +316,24 @@ test('AcousticsCoordinator full v7.0 lifecycle: native self-test, APC460L .cal, 
       startSec: 15,
       durationSec: 30,
       userConfirmedLevel: true,
+    });
+    assert.equal(snap.audition?.active, true);
+    assert.equal(snap.audition?.loudnessMatched, false);
+    assert.equal(snap.audition?.integratedLufsCandidate, null);
+    snap = coord.stopAudition('切入实测响度试听');
+
+    // With real measured program loudness, computes downward match <= 0.2 LU
+    snap = coord.startAudition({
+      candidateId: cand.candidateId,
+      sourceTrackId: 'trk-ref-1',
+      sourceTrackTitle: 'Bill Evans - Waltz for Debby',
+      startSec: 15,
+      durationSec: 30,
+      userConfirmedLevel: true,
+      measuredUncorrectedLufs: -15.2,
+      measuredCandidateLufs: -16.1,
+      measuredUncorrectedTruePeakDbtp: -1.3,
+      measuredCandidateTruePeakDbtp: -1.7,
     });
     assert.equal(snap.audition?.active, true);
     assert.equal(snap.audition?.loudnessMatched, true);
@@ -393,9 +413,179 @@ test('AcousticsCoordinator full v7.0 lifecycle: native self-test, APC460L .cal, 
     snap = coord.renewRemoteControl(gen1, 'iphone-duo');
     assert.equal(snap.lastError?.code, 'AUTH_EXPIRED');
 
-    snap = coord.stop({ reason: '紧急静音', onsiteConfirmedSilent: true });
+    snap = await coord.stop({ reason: '紧急静音', onsiteConfirmedSilent: true });
     assert.equal(snap.sessionState, 'ended');
     assert.equal(snap.stopConfirmationStatus, 'onsite_confirmed');
+  } finally {
+    await coord.shutdown();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AC01/AC02/AC03/AC04 security & volume safety gates: block no-mic/synthetic adoption, emergency stop preserves lower gain + pauses output, block cross-output/rate adoption, persist crash recovery backup', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'mousa-acoustics-safety-'));
+  const mockBridge = makeMockAudioBridge();
+  // Production defaults (allowSyntheticAdoptionForTests NOT set!)
+  const coord = new AcousticsCoordinator({
+    binaryPath: null,
+    dataDirectory: tmpDir,
+    logger: createLogger('error'),
+    audioBridge: mockBridge.bridge,
+  });
+
+  try {
+    let snap = coord.saveRoom({
+      name: '安全测试听音室',
+      dimensionsMeters: { length: 5.0, width: 4.0, height: 2.8 },
+      chain: makeRoomChain(),
+    });
+    const roomId = snap.activeRoomId!;
+    snap = coord.setPathConfig({
+      roomId,
+      inputDeviceUid: 'no-mic-connected-uid',
+      inputStreamIndex: 0,
+      inputPhysicalChannel: 0,
+      inputType: 'mic',
+      microphoneModel: 'APC460L',
+      microphoneOrientation: 'free_field_0deg',
+      phantom48vStatus: 'on',
+      phantom48vSource: 'user_confirmed',
+      outputPathKind: 'upnp_n200',
+      outputZoneId: 'mousa-upnp:n200',
+      sampleRateHz: 48000,
+      referenceSpeaker: 'left',
+    });
+
+    // AC01-1: Without syntheticMode (no real hardware frames), feedback guard MUST fail closed
+    snap = await coord.runFeedbackGuard({ directMonitorConfirmedOff: true, phantom48vConfirmed: true });
+    assert.equal(snap.lastError?.code, 'REFERENCE_MISSING');
+    assert.equal(snap.preflight, null);
+
+    // Advance preflight via explicit synthetic test mode to test capture & adoption gates
+    snap = await coord.runFeedbackGuard({ directMonitorConfirmedOff: true, phantom48vConfirmed: true, syntheticMode: 'clean' });
+    assert.equal(snap.preflight?.feedbackGuardPassed, true);
+
+    // AC01-2: Short level test without real frames MUST fail closed
+    snap = coord.runShortLevelTest({ levelDbfs: -42, userConfirmedOnsite: true });
+    assert.equal(snap.lastError?.code, 'REFERENCE_MISSING');
+    snap = coord.runShortLevelTest({ levelDbfs: -42, userConfirmedOnsite: true, syntheticMode: 'clean' });
+    assert.equal(snap.preflight?.passed, true);
+
+    snap = coord.createPlan({
+      template: 'single_point',
+      purpose: 'room_correction',
+      sweepTier: 'fast_4s',
+      levelDbfs: -42,
+    });
+    const plan = snap.activePlan!;
+
+    // AC01-3: Normal confirmPoint without real frames MUST NOT silently synthesize valid captures!
+    snap = await coord.confirmPoint({
+      planId: plan.planId,
+      positionId: plan.positions[0]!.positionId,
+      commandId: 'cmd-no-mic',
+    });
+    assert.equal(snap.lastError?.code, 'REFERENCE_MISSING');
+    assert.equal(snap.captures.length, 0);
+
+    // Explicitly synthetic capture produces isSynthetic=true record
+    snap = await coord.confirmPoint({
+      planId: plan.planId,
+      positionId: plan.positions[0]!.positionId,
+      commandId: 'cmd-synth',
+      syntheticProfile: 'clean_peak_52hz',
+    });
+    assert.equal(snap.lastError, null);
+    assert.equal(snap.captures.every((c) => c.isSynthetic === true), true);
+
+    snap = coord.generateCandidate({ planId: plan.planId, strengthPercent: 60 });
+    const cand = snap.candidates[0]!;
+
+    // AC01-4: Normal startReverification without real frames MUST fail closed!
+    snap = coord.startReverification({ candidateId: cand.candidateId, scope: 'sweet_spot' });
+    assert.equal(snap.lastError?.code, 'REFERENCE_MISSING');
+    assert.equal(snap.reverifications.length, 0);
+
+    // AC01-5: Synthetic reverification MUST be rejected by adoptBinding in production defaults!
+    snap = coord.startReverification({
+      candidateId: cand.candidateId,
+      scope: 'sweet_spot',
+      syntheticProfile: 'matched_improvement',
+    });
+    const synthReport = snap.reverifications[0]!;
+    assert.equal(synthReport.isSynthetic, true);
+    snap = coord.adoptBinding({ reportId: synthReport.reportId, confirmBypassLegacyDsp: true });
+    assert.equal(snap.lastError?.code, 'KEY_PEAK_FAILED');
+    assert.equal(snap.bindings.length, 0);
+
+    // AC02: Emergency stop while auditioning with lowered volume (-36 dB vs pre-audition 0 dB)
+    // MUST send pause command AND preserve -36 dB (NEVER jump back up to 0 dB!)
+    const cfgBeforeAud = mockBridge.getConfig();
+    assert.equal(cfgBeforeAud.output.softwareVolumeDb, 0);
+    snap = coord.startAudition({
+      candidateId: cand.candidateId,
+      sourceTrackId: 'trk-safety',
+      sourceTrackTitle: 'Safety Check',
+      startSec: 0,
+      durationSec: 15,
+      userConfirmedLevel: true,
+    });
+    assert.equal(snap.audition?.active, true);
+    // Simulate user lowering volume during audition to -36 dB
+    const lowered = structuredClone(mockBridge.getConfig());
+    lowered.output.softwareVolumeDb = -36;
+    mockBridge.bridge.restoreDspConfigSnapshot(lowered);
+
+    const pausesBeforeStop = mockBridge.getPausedCount();
+    snap = await coord.stop({ reason: '听感异常急停' });
+    assert.equal(mockBridge.getPausedCount(), pausesBeforeStop + 1, 'stop() MUST actively pause output');
+    assert.equal(snap.stopConfirmationStatus, 'renderer_reported');
+    assert.equal(mockBridge.getConfig().output.softwareVolumeDb, -36, 'stop() MUST NEVER jump volume back to 0 dB');
+    assert.equal(mockBridge.getConfig().roomCorrection, undefined, 'temporary audition overlay MUST be cleared');
+
+    // AC04: Crash mid-audition -> vault persisted preAuditionDspBackup -> fresh coordinator restores on boot!
+    snap = coord.startAudition({
+      candidateId: cand.candidateId,
+      sourceTrackId: 'trk-crash',
+      sourceTrackTitle: 'Crash Recovery',
+      startSec: 0,
+      durationSec: 15,
+      userConfirmedLevel: true,
+    });
+    assert.equal(mockBridge.getConfig().roomCorrection?.mode, 'temporary_audition');
+    assert.ok(coord.vault.getState().preAuditionDspBackup);
+
+    const coordAfterRestart = new AcousticsCoordinator({
+      binaryPath: null,
+      dataDirectory: tmpDir,
+      logger: createLogger('error'),
+      audioBridge: mockBridge.bridge,
+      allowSyntheticAdoptionForTests: true,
+    });
+    assert.equal(mockBridge.getConfig().roomCorrection, undefined, 'restart MUST strip leaked temporary_audition DSP');
+    assert.equal(coordAfterRestart.vault.getState().preAuditionDspBackup, null);
+
+    // AC03: Switching output device / sample rate (48kHz -> 96kHz DAC) MUST reject old 48kHz report adoption!
+    snap = coordAfterRestart.setPathConfig({
+      roomId,
+      inputDeviceUid: 'no-mic-connected-uid',
+      inputStreamIndex: 0,
+      inputPhysicalChannel: 0,
+      inputType: 'mic',
+      microphoneModel: 'APC460L',
+      microphoneOrientation: 'free_field_0deg',
+      phantom48vStatus: 'on',
+      phantom48vSource: 'user_confirmed',
+      outputPathKind: 'coreaudio_duplex',
+      outputZoneId: 'mousa-dac:rme-adi2',
+      sampleRateHz: 96000,
+      referenceSpeaker: 'left',
+    });
+    snap = coordAfterRestart.adoptBinding({ reportId: synthReport.reportId, confirmBypassLegacyDsp: true });
+    assert.equal(snap.lastError?.code, 'CANDIDATE_MISMATCH');
+    assert.equal(snap.bindings.length, 0);
+
+    await coordAfterRestart.shutdown();
   } finally {
     await coord.shutdown();
     rmSync(tmpDir, { recursive: true, force: true });

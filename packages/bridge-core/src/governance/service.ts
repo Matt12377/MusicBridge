@@ -601,6 +601,8 @@ export class LibraryGovernanceService {
     updatedAt: Date.now(),
   };
   private dirLrcStemsCache = new Map<string, Set<string>>();
+  /** GV03: 记录单次目录读取失败的短时冷却（仅内存、不落盘），避免把瞬态不可读误固化为空 LRC 缓存。 */
+  private lrcDirReadFailedUntil = new Map<string, number>();
   private lrcWarmPromise: Promise<void> | null = null;
   private lrcWarmRemainingDirs = 0;
   private lyricsFilledInSession = 0;
@@ -708,8 +710,8 @@ export class LibraryGovernanceService {
   ): boolean {
     try {
       if (this.store.getSetting('metadata_hygiene_v7111_done') === '1') return false;
+      // GV04: 空曲库或尚无治理覆盖记录时，严禁提前打上“已完成”永久标记，防止后续导入旧数据时错失纠偏
       if (rawTracks.length === 0 || overlays.size === 0) {
-        this.store.setSetting('metadata_hygiene_v7111_done', '1');
         return false;
       }
 
@@ -2381,13 +2383,20 @@ export class LibraryGovernanceService {
     }
     const dirsToScanSync: Array<[string, string]> = [];
     const uncachedLrcDirs: Array<[string, string]> = [];
+    const nowMsForLrc = Date.now();
+    if (forceRefresh) {
+      this.lrcDirReadFailedUntil.clear();
+    }
     if (distinctLrcDirs.size <= 64) {
       for (const entry of distinctLrcDirs.entries()) {
         if (forceRefresh || !this.dirLrcStemsCache.has(entry[0])) dirsToScanSync.push(entry);
       }
     } else {
       for (const entry of distinctLrcDirs.entries()) {
-        if (!this.dirLrcStemsCache.has(entry[0])) uncachedLrcDirs.push(entry);
+        const failedUntil = this.lrcDirReadFailedUntil.get(entry[0]) ?? 0;
+        if (forceRefresh || (!this.dirLrcStemsCache.has(entry[0]) && nowMsForLrc >= failedUntil)) {
+          uncachedLrcDirs.push(entry);
+        }
       }
     }
     if (dirsToScanSync.length > 0) {
@@ -2395,25 +2404,33 @@ export class LibraryGovernanceService {
       const scanTs = Date.now();
       for (const [dirKey, dirFull] of dirsToScanSync) {
         const stems = new Set<string>();
+        let readOk = false;
         try {
           for (const f of fs.readdirSync(dirFull)) {
             if (f.toLowerCase().endsWith('.lrc')) {
               stems.add(f.slice(0, -4).normalize('NFC').toLowerCase());
             }
           }
+          readOk = true;
         } catch {
-          // ignore
+          // GV03: 目录不可读/瞬态挂载失败时严禁把空集合写入持久缓存，仅记短时冷却待恢复后重试
+          this.lrcDirReadFailedUntil.set(dirKey, scanTs + 60_000);
         }
-        this.dirLrcStemsCache.set(dirKey, stems);
-        persistedBatch.push({ dirKey, stems: [...stems], scannedAt: scanTs });
+        if (readOk) {
+          this.lrcDirReadFailedUntil.delete(dirKey);
+          this.dirLrcStemsCache.set(dirKey, stems);
+          persistedBatch.push({ dirKey, stems: [...stems], scannedAt: scanTs });
+        }
       }
-      try {
-        this.store.upsertDirLrcIndexBatch(persistedBatch);
-      } catch {
-        // non-fatal
+      if (persistedBatch.length > 0) {
+        try {
+          this.store.upsertDirLrcIndexBatch(persistedBatch);
+        } catch {
+          // non-fatal
+        }
       }
     } else if (uncachedLrcDirs.length > 0) {
-      this.scheduleWarmLrcCache(uncachedLrcDirs);
+      this.scheduleWarmLrcCache(uncachedLrcDirs, forceRefresh);
     }
 
     let existingLrcCount = 0;
@@ -3773,7 +3790,13 @@ export class LibraryGovernanceService {
     let markedAsMaster = preview.isAlreadyMaster;
     let batchId: string | undefined;
 
-    if (shouldMark && !markedAsMaster && execRes.createdFiles.length + execRes.skippedExisting.length >= preview.totalTracks) {
+    // 仅当全部预期分轨均真实新建或通过非空可解码核验、且不存在任何 0 字节/损坏同名残文件时，才允许将整轨归为母带（GV02）
+    const allSplitTracksVerified =
+      preview.totalTracks > 0 &&
+      execRes.invalidExisting.length === 0 &&
+      execRes.createdFiles.length + execRes.skippedExisting.length === preview.totalTracks;
+
+    if (shouldMark && !markedAsMaster && allSplitTracksVerified) {
       const receipt = this.store.applyOverlayBatch({
         action: 'cue-split-mark-master',
         title: `无损分轨并归类录音母带：${preview.album}`,
@@ -3797,6 +3820,7 @@ export class LibraryGovernanceService {
       outputFormat: execRes.outputFormat,
       createdFiles: execRes.createdFiles,
       skippedExisting: execRes.skippedExisting,
+      ...(execRes.invalidExisting.length > 0 ? { invalidExisting: execRes.invalidExisting } : {}),
       markedAsMaster,
       ...(batchId ? { batchId } : {}),
     };
@@ -4409,7 +4433,7 @@ export class LibraryGovernanceService {
 
   // ==================== v5.7.0 新增：全链路治理闭环能力 ====================
 
-  private scheduleWarmLrcCache(entries: readonly [string, string][]): void {
+  private scheduleWarmLrcCache(entries: readonly [string, string][], forceRefresh = false): void {
     if (this.lrcWarmPromise || entries.length === 0) return;
     const batch = [...entries];
     this.lrcWarmRemainingDirs = batch.length;
@@ -4430,11 +4454,12 @@ export class LibraryGovernanceService {
         while (cursor < batch.length) {
           const idx = cursor++;
           const [dirKey, dirFull] = batch[idx]!;
-          if (this.dirLrcStemsCache.has(dirKey)) {
+          if (!forceRefresh && this.dirLrcStemsCache.has(dirKey)) {
             this.lrcWarmRemainingDirs = Math.max(0, this.lrcWarmRemainingDirs - 1);
             continue;
           }
           const stems = new Set<string>();
+          let readOk = false;
           try {
             const names = await fsp.readdir(dirFull);
             for (const f of names) {
@@ -4442,11 +4467,16 @@ export class LibraryGovernanceService {
                 stems.add(f.slice(0, -4).normalize('NFC').toLowerCase());
               }
             }
+            readOk = true;
           } catch {
-            // 目录暂不可读时记空集，避免反复重扫
+            // GV03: 区分目录不可读与确实为空；读盘失败不写入 SQLite 持久缓存，待挂载恢复或手动刷新后自动重试
+            this.lrcDirReadFailedUntil.set(dirKey, Date.now() + 60_000);
           }
-          this.dirLrcStemsCache.set(dirKey, stems);
-          pendingPersist.push({ dirKey, stems: [...stems], scannedAt: Date.now() });
+          if (readOk) {
+            this.lrcDirReadFailedUntil.delete(dirKey);
+            this.dirLrcStemsCache.set(dirKey, stems);
+            pendingPersist.push({ dirKey, stems: [...stems], scannedAt: Date.now() });
+          }
           this.lrcWarmRemainingDirs = Math.max(0, this.lrcWarmRemainingDirs - 1);
           if (pendingPersist.length >= 250) {
             flushPersist();

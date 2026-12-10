@@ -141,7 +141,10 @@ export class BackgroundEngineManager {
   private acousticDetail: string | undefined;
   private acousticError: string | undefined;
   private acousticPausedByUser = false;
+  /** BG01: 仅在向子进程下发 SIGSTOP 实际生效后置 true，避免界面虚报“让行”但后台继续推进。 */
+  private acousticYieldPaused = false;
   private activeWorker: ChildProcess | null = null;
+  private yieldWatchTimer: ReturnType<typeof setInterval> | null = null;
   private transferAbort: AbortController | null = null;
   private lastEmitAt = 0;
 
@@ -297,8 +300,75 @@ export class BackgroundEngineManager {
     return null;
   }
 
+  /** BG01: 将声学测量让行信号真实下发到原生子进程（SIGSTOP / SIGCONT），尊重人工暂停优先权。 */
+  public syncAcousticYieldState(): boolean {
+    const shouldYield = Boolean(
+      this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.(),
+    );
+    const worker = this.activeWorker;
+    if (!worker) {
+      this.acousticYieldPaused = false;
+      return false;
+    }
+    if (shouldYield) {
+      if (!this.acousticYieldPaused && !this.acousticPausedByUser && this.acousticTaskState === 'running') {
+        try {
+          if (worker.kill('SIGSTOP')) {
+            this.acousticYieldPaused = true;
+            this.acousticDetail = '听音室声学测量进行中，已真实暂停声学索引进程让行';
+            return true;
+          }
+        } catch {
+          // 进程已退出或信号下发失败，不虚报让行
+        }
+      }
+      return false;
+    }
+    // 声学测量结束后自动恢复（若期间用户手动按了暂停，则严格保持 paused 不擅自恢复）
+    if (this.acousticYieldPaused) {
+      this.acousticYieldPaused = false;
+      if (!this.acousticPausedByUser && this.acousticTaskState === 'running') {
+        try {
+          worker.kill('SIGCONT');
+          this.acousticDetail = '声学测量已结束，已恢复声学索引任务';
+          return true;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return false;
+  }
+
+  public notifyYieldStateChanged(): void {
+    const changed = this.syncAcousticYieldState();
+    if (changed) this.emitChanged(true);
+  }
+
+  private stopYieldWatchTimer(): void {
+    if (this.yieldWatchTimer) {
+      clearInterval(this.yieldWatchTimer);
+      this.yieldWatchTimer = null;
+    }
+  }
+
+  private startYieldWatchTimer(): void {
+    this.stopYieldWatchTimer();
+    this.yieldWatchTimer = setInterval(() => {
+      if (!this.activeWorker) {
+        this.stopYieldWatchTimer();
+        return;
+      }
+      if (this.syncAcousticYieldState()) {
+        this.emitChanged(true);
+      }
+    }, 250);
+    this.yieldWatchTimer.unref();
+  }
+
   public getSnapshot(): BackgroundEngineSnapshot {
     this.refreshInstalledModelState();
+    this.syncAcousticYieldState();
     const now = Date.now();
     const yieldingReason = this.getYieldingReason();
     const idxStats = this.probes.getAudioIndexStats?.() ?? null;
@@ -340,8 +410,9 @@ export class BackgroundEngineManager {
       policy: { ...this.policy },
     };
 
+    // BG01: 仅在实际收到 SIGSTOP 生效回执（acousticYieldPaused=true）时才展示“让行”状态
     const effectiveAcousticState: BackgroundTaskState =
-      this.acousticTaskState === 'running' && yieldingReason === 'acoustics_measurement'
+      this.acousticTaskState === 'running' && this.acousticYieldPaused
         ? 'yielding'
         : this.acousticTaskState;
 
@@ -481,7 +552,10 @@ export class BackgroundEngineManager {
       if (action === 'pause') {
         this.acousticPausedByUser = true;
         if (this.activeWorker) {
-          this.activeWorker.kill('SIGSTOP');
+          if (!this.acousticYieldPaused) {
+            this.activeWorker.kill('SIGSTOP');
+          }
+          this.acousticYieldPaused = false;
           this.acousticTaskState = 'paused';
           this.acousticDetail = '已手动暂停声学索引任务';
           this.emitChanged(true);
@@ -492,9 +566,16 @@ export class BackgroundEngineManager {
       if (action === 'resume') {
         this.acousticPausedByUser = false;
         if (this.activeWorker && this.acousticTaskState === 'paused') {
-          this.activeWorker.kill('SIGCONT');
           this.acousticTaskState = 'running';
-          this.acousticDetail = '已恢复声学索引任务';
+          if (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()) {
+            // 测量仍在进行中：保持进程 SIGSTOP 并转入真实让行态，待测量结束后自动恢复
+            this.acousticYieldPaused = true;
+            this.acousticDetail = '已解除手动暂停，因声学测量进行中继续保持让行';
+          } else {
+            this.acousticYieldPaused = false;
+            this.activeWorker.kill('SIGCONT');
+            this.acousticDetail = '已恢复声学索引任务';
+          }
           this.emitChanged(true);
           return { ok: true, message: '已恢复声学索引' };
         }
@@ -502,8 +583,12 @@ export class BackgroundEngineManager {
       }
       if (action === 'stop') {
         this.acousticPausedByUser = false;
+        this.stopYieldWatchTimer();
         if (this.activeWorker) {
-          if (this.acousticTaskState === 'paused') this.activeWorker.kill('SIGCONT');
+          if (this.acousticTaskState === 'paused' || this.acousticYieldPaused) {
+            this.activeWorker.kill('SIGCONT');
+          }
+          this.acousticYieldPaused = false;
           this.activeWorker.kill('SIGTERM');
           this.activeWorker = null;
           this.acousticTaskState = 'idle';
@@ -754,6 +839,9 @@ export class BackgroundEngineManager {
     if (this.acousticTaskState === 'running') {
       return { started: false, pendingCount, message: '声学增量索引已在运行中' };
     }
+    if (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()) {
+      return { started: false, pendingCount, message: '听音室声学测量进行中，已暂停启动后台声学索引' };
+    }
     if (this.modelState !== 'ready' && !params?.remapLegacyGenresOnly) {
       return { started: false, pendingCount, message: '请先安装或从局域网同步 CLAP FP16 模型包' };
     }
@@ -783,9 +871,13 @@ export class BackgroundEngineManager {
 
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     this.activeWorker = child;
+    this.acousticYieldPaused = false;
+    this.startYieldWatchTimer();
+    this.syncAcousticYieldState();
 
     let buf = '';
     child.stdout?.on('data', chunk => {
+      if (this.syncAcousticYieldState()) this.emitChanged(true);
       buf += String(chunk);
       const lines = buf.split('\n');
       buf = lines.pop() ?? '';
@@ -840,12 +932,16 @@ export class BackgroundEngineManager {
     child.stderr?.on('data', chunk => { errLog += String(chunk).slice(-1000); });
     child.on('error', err => {
       this.activeWorker = null;
+      this.acousticYieldPaused = false;
+      this.stopYieldWatchTimer();
       this.acousticTaskState = 'error';
       this.acousticError = err.message;
       this.emitChanged(true);
     });
     child.on('close', code => {
       this.activeWorker = null;
+      this.acousticYieldPaused = false;
+      this.stopYieldWatchTimer();
       if (code === 0) {
         this.acousticTaskState = 'completed';
         this.acousticDetail = '增量声学索引已完成并热重载';
@@ -862,7 +958,12 @@ export class BackgroundEngineManager {
 
   public dispose(): void {
     this.transferAbort?.abort();
+    this.stopYieldWatchTimer();
     if (this.activeWorker) {
+      if (this.acousticTaskState === 'paused' || this.acousticYieldPaused) {
+        try { this.activeWorker.kill('SIGCONT'); } catch { /* ignore */ }
+      }
+      this.acousticYieldPaused = false;
       this.activeWorker.kill('SIGTERM');
       this.activeWorker = null;
     }
