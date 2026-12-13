@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
   isLocalArtworkImage,
   isLocalCatalogText,
@@ -98,6 +98,21 @@ export class GovernanceOverlayProjector {
   private readonly readOnlyDbPath: string | null;
   private lastMtimeKey = '';
   private lastStatCheckAt = 0;
+  private mobileReadHandle: {
+    db: DatabaseSync;
+    ovStmt: StatementSync;
+    durStmt: StatementSync;
+    aliasStmt: StatementSync;
+    closeTimer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
+  private closeMobileReadHandle(): void {
+    const handle = this.mobileReadHandle;
+    if (!handle) return;
+    this.mobileReadHandle = null;
+    clearTimeout(handle.closeTimer);
+    try { handle.db.close(); } catch { /* ignore */ }
+  }
 
   constructor(storeOrDbPath: LibraryGovernanceStore | string) {
     if (typeof storeOrDbPath === 'string') {
@@ -124,6 +139,7 @@ export class GovernanceOverlayProjector {
   invalidate(): void {
     this.cached = null;
     this.lastMtimeKey = '';
+    this.closeMobileReadHandle();
   }
 
   private getTables(): CachedGovernanceTables {
@@ -695,20 +711,37 @@ export class GovernanceOverlayProjector {
   }
 
   // 单曲冷启动只读目标行，避免在播放请求内装载十几万条修订、时长和封面。
-  // 只读短事务统一别名、署名、版本和时长的观察时点，单曲结果不冒充全量缓存。
+  // 复用短生命周期只读连接（空闲 500ms 自动释放），防止手机曲库分页反复开闭 SQLite 导致卡顿。
   private mobileRow(trackId: string, assetId: string, names: readonly string[]) {
     if (!this.readOnlyDbPath || (this.cached && Date.now()-this.lastStatCheckAt < 1500)) return;
     try {
-      const db = new DatabaseSync(this.readOnlyDbPath, {readOnly: true});
+      let handle = this.mobileReadHandle;
+      if (!handle) {
+        const db = new DatabaseSync(this.readOnlyDbPath, { readOnly: true });
+        try {
+          db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100;');
+          const ovStmt = db.prepare('SELECT * FROM track_governance_overlay WHERE track_id=?');
+          const durStmt = db.prepare('SELECT duration_ms FROM duration_cache WHERE asset_id=?');
+          const aliasStmt = db.prepare('SELECT canonical_name FROM artist_alias_rules WHERE alias_key=?');
+          const closeTimer = setTimeout(() => this.closeMobileReadHandle(), 500);
+          closeTimer.unref();
+          handle = { db, ovStmt, durStmt, aliasStmt, closeTimer };
+          this.mobileReadHandle = handle;
+        } catch (err) {
+          try { db.close(); } catch { /* ignore */ }
+          throw err;
+        }
+      } else {
+        handle.closeTimer.refresh();
+      }
+      handle.db.exec('BEGIN');
       try {
-        db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100; BEGIN');
-        const row = db.prepare('SELECT * FROM track_governance_overlay WHERE track_id=?').get(trackId);
-        const duration = db.prepare('SELECT duration_ms FROM duration_cache WHERE asset_id=?').get(assetId);
-        const alias = db.prepare('SELECT canonical_name FROM artist_alias_rules WHERE alias_key=?');
+        const row = handle.ovStmt.get(trackId);
+        const duration = handle.durStmt.get(assetId);
         const artists = names.map(name => {
           const trimmed = name.trim(), key = normalizeArtistAliasKey(trimmed);
           if (!trimmed) return name;
-          const hit = alias.get(key)?.canonical_name;
+          const hit = handle.aliasStmt.get(key)?.canonical_name;
           return typeof hit === 'string' && hit ? hit : creditDefaults.get(key) ?? trimmed;
         });
         const text = (value: unknown) => typeof value === 'string' ? value : undefined;
@@ -716,8 +749,13 @@ export class GovernanceOverlayProjector {
           ov: { title:text(row?.title), artist:text(row?.artist), canonicalArtist:text(row?.canonical_artist), editionLabel:text(row?.edition_label) },
           artists, duration: Number(duration?.duration_ms) > 0 ? Number(duration!.duration_ms) : null,
         };
-      } finally { db.close(); }
-    } catch { return; } // 旧库由原兼容读取器处理。
+      } finally {
+        try { handle.db.exec('COMMIT'); } catch { try { handle.db.exec('ROLLBACK'); } catch { /* ignore */ } }
+      }
+    } catch {
+      this.closeMobileReadHandle();
+      return; // 旧库由原兼容读取器处理。
+    }
   }
 
   /** 供 iPhone 手机端本地曲库投影使用：同步修复乱码、规范艺人名、版本徽章与 64KB 真实时长 */

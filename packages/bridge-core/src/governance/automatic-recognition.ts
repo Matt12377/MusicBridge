@@ -5,7 +5,7 @@ import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { credible, placeholder, normalized, correction, fingerprint, localMatch, lookupPrint, type Identity, type Reference } from './recording-match.js';
+import { credible, placeholder, normalized, correction, fingerprint, hasFpcalc, localMatch, lookupPrint, type Identity, type Reference } from './recording-match.js';
 import { classifyTrackDualAxis } from './genre-classifier.js';
 import type { LibraryGovernanceStore } from './store.js';
 import type { MultiSourceLyricsResolver } from './multi-source-lyrics.js';
@@ -161,8 +161,9 @@ async function verifiedFile(item: Item) {
 
 // 等值固定前三列后直接反向读 rowid，避免每首都给整批未处理曲目排序。
 // 每八次优先取一次已到期重试，空队列不必等到下一轮。
-export function nextRecognitionTarget(state: DatabaseSync, now: number, turn: number) {
-  const columns = 'SELECT id,version,priority,words,lyric,retry FROM work WHERE checked=0 AND priority=?';
+export function nextRecognitionTarget(state: DatabaseSync, now: number, turn: number, requirePendingLyrics = false) {
+  const columns = 'SELECT id,version,priority,words,lyric,retry FROM work WHERE checked=0 AND priority=?'
+    + (requirePendingLyrics ? ' AND lyric=0' : '');
   const fresh = state.prepare(columns+' AND retry=0 ORDER BY rowid DESC LIMIT 1');
   const due = state.prepare(columns+' AND retry>0 AND retry<=? ORDER BY retry ASC LIMIT 1');
   const order = turn%3 === 0 ? [2,1,0] : [0,1,2];
@@ -269,7 +270,10 @@ export class AutomaticRecognition {
         const safe = pending.filter(p => {
           const row = check.get(p.trackId) as unknown as Fact | undefined;
           return row && !manual(row) && identity(row,roots)?.version === identities.get(p.trackId)
-            && !(p.artist && (row.artist || row.title || row.album)) && !(p.primaryGenre && row.genre);
+            && !(p.artist && (row.artist || row.title))
+            && !(p.title && row.title)
+            && !(p.album && row.album)
+            && !(p.primaryGenre && row.genre);
         });
         if (safe.length) {
           this.options.store.applyOverlayBatch({action:'infer-missing-metadata',title:'自动识别 · 曲表和音频标签',patches:safe});
@@ -362,6 +366,12 @@ export class AutomaticRecognition {
   }
   async step() {
     if (this.stop.signal.aborted || this.options.busy?.() || this.activeStep) return;
+    const canFingerprint = hasFpcalc();
+    const canLyrics = Boolean(this.options.online && this.options.lyrics);
+    if (!canFingerprint && !canLyrics) {
+      this.stepDelay = 60_000;
+      return;
+    }
     const db = readLibrary(this.options), state = prepareState(this.stateFile);
     const work = new AbortController();
     this.activeStep = work;
@@ -379,10 +389,13 @@ export class AutomaticRecognition {
       const turn = Number(state.prepare("SELECT value FROM progress WHERE name='turn'").get()?.value ?? 0);
       state.prepare("INSERT OR REPLACE INTO progress VALUES('turn',?)").run(String(turn+1));
       // 新歌优先，同时交替积累可信参考，以免未知曲把已知曲堵在队尾。
-      const target = nextRecognitionTarget(state,now,turn);
-      if (!target) return;
-      // 仍为单任务，播放抢占立即生效。空队列、出错和忙时不快速轮询。
-      this.stepDelay = 300;
+      const target = nextRecognitionTarget(state,now,turn,!canFingerprint);
+      if (!target) {
+        if (!canFingerprint) this.stepDelay = 15_000;
+        return;
+      }
+      // 仍为单任务，播放抢占立即生效。保持温和节拍，避免主线程与 SMB 拥堵。
+      this.stepDelay = 1500;
       const id = String(target.id), saved = load(id);
       const postpone = (delay: number) => {
         // 播放抢占不属于识别失败，不能将未完成曲目推迟十五分钟甚至一周。
@@ -470,7 +483,11 @@ export class AutomaticRecognition {
               const found = await this.options.lyrics.findBestSyncedLyrics({ signal,title:item.title,artist:item.artist,
                 ...(credible(item.album) ? {album:item.album} : {}),durationMs:Math.round(item.seconds*1000) },true);
               if (!same()) { postpone(900_000); return; }
-              if (!found) { postpone(7*24*3600_000); return; }
+              if (!found) {
+                state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
+                postpone(7*24*3600_000);
+                return;
+              }
               if (!await verifiedFile(item) || !same()) { postpone(900_000); return; }
               if (!await hasLocal() && !signal.aborted && !this.options.busy?.() && same() && !this.options.store.getLyricsOverride(id)) {
                 this.options.store.upsertLyricsOverride({trackId:id,lrcText:found.lrcText,sourceLabel:found.sourceLabel,updatedAt:Date.now()});
@@ -480,6 +497,8 @@ export class AutomaticRecognition {
             } finally { release?.(); }
           }
           if (signal.aborted || this.options.busy?.()) return;
+          state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
+        } else if (!canFingerprint && !target.lyric) {
           state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
         }
         if (signal.aborted || this.options.busy?.()) return;

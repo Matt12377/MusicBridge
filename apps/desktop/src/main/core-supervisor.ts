@@ -605,6 +605,10 @@ export class CoreSupervisor {
     return this.restartCount
   }
 
+  get launchGeneration(): number {
+    return this.startupGeneration
+  }
+
   /** 可信 Main 的闭集移动能力；不在 Renderer 的通用 command 列表内。 */
   async requestMobileMain(input: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
     let trace = captureMobileOwnerLoadTrace()

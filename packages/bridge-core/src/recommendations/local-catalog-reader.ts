@@ -589,9 +589,9 @@ export function createReadOnlyLocalCatalogReader(
             trackId: row.id,
             assetId: row.asset_id,
             isSegment,
-            titleNorm: normalizeDisambigText(rawTitle),
+            titleNorm: normalizeDisambigText(foldTraditionalChinese(rawTitle)),
             artistNorm: artistCredit(rawArtists.length ? rawArtists : [rawArtist]),
-            albumNorm: normalizeDisambigText(typeof fields.album==='string' ? fields.album : ''),
+            albumNorm: normalizeDisambigText(foldTraditionalChinese(typeof fields.album==='string' ? fields.album : '')),
             ...(/^[12][0-9]{3}$/u.test(String(fields.year)) ? {year:Number(fields.year)} : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
           };
@@ -638,9 +638,9 @@ export function createReadOnlyLocalCatalogReader(
       const pool = nonSegments.length > 0 ? nonSegments : rawList;
 
       // CUE 段的曲名与整轨标题不相同。整轨只允许唯一父文件，时长也不能拿单曲与整碟比较。
-      const title=normalizeDisambigText(hint?.title);
+      const title=normalizeDisambigText(foldTraditionalChinese(hint?.title ?? ''));
       const artist=artistCredit(hint?.artists??[]);
-      const album=normalizeDisambigText(hint?.album);
+      const album=normalizeDisambigText(foldTraditionalChinese(hint?.album ?? ''));
       const compatible=pool.filter(c=>{
         if (hint?.year && c.year && c.year!==hint.year) return false;
         if (album && c.albumNorm && c.albumNorm!==album) return false;

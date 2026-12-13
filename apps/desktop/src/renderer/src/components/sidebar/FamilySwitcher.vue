@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 
 defineProps<{ expanded: boolean }>()
 type Device = { id:string; name:string; epoch:number; member:string|null; revision:number; alias:string;
@@ -46,34 +46,56 @@ function move(d:Device) {
     void manage({action:'transfer',device:d.id,epoch:d.epoch,revision:d.revision,previous:d.member,id,confirmed:true})
 }
 const deviceKey = (item:Device) => item.id + ':' + item.epoch
-async function manage(request:Command) {
+async function manage(request:Command, silent = false) {
   if (!api || busy.value) return
   busy.value = true
-  error.value = ''
+  if (!silent) error.value = ''
+  let reloading = false
   try {
     state.value = await api.manage(request)
-    cancel()
-    target.value={}
+    if (!silent) cancel()
+    const nextTargets: Record<string, string> = {}
+    for (const d of state.value?.devices ?? []) {
+      if (!d.member) nextTargets[deviceKey(d)] = ''
+    }
+    target.value = nextTargets
     if (request.action === 'create') name.value = ''
     // 重新建立当前窗口的个人内容和订阅，保留 Core、音乐库与后台任务。
-    if (request.action === 'select') window.location.reload()
+    if (request.action === 'select') {
+      reloading = true
+      window.location.reload()
+    }
   } catch {
-    error.value = request.action === 'create' || request.action === 'rename' ? '请使用不重复的名字，最多 32 个字符。家庭最多可有 16 人。'
-      : request.action === 'transfer' ? '请刷新，核对最新归属和手机服务状态后再操作。'
-      : '操作未完成，请刷新后再试。如刚重新配对，请核对设备。'
+    if (!silent) {
+      error.value = request.action === 'create' || request.action === 'rename' ? '请使用不重复的名字，最多 32 个字符。家庭最多可有 16 人。'
+        : request.action === 'transfer' ? '请刷新，核对最新归属和手机服务状态后再操作。'
+        : '操作未完成，请刷新后再试。如刚重新配对，请核对设备。'
+    }
   } finally {
-    busy.value = false
+    if (!reloading) busy.value = false
   }
 }
 function show() { cancel(); name.value=''; panel.value?.showModal(); void manage({action:'read'}) }
-onMounted(()=>{ void manage({action:'read'}) })
+function onWindowFocus() {
+  if (api && !busy.value && !panel.value?.open) void manage({ action: 'read' }, true)
+}
+onMounted(()=>{
+  void manage({action:'read'})
+  window.addEventListener('focus', onWindowFocus)
+})
+onUnmounted(()=>{
+  window.removeEventListener('focus', onWindowFocus)
+})
 </script>
 
 <template>
-  <button v-if="api" class="family-trigger" type="button" title="家庭成员与配对设备" aria-haspopup="dialog" @click="show">
-    <span class="portrait" aria-hidden="true">{{ Array.from(current?.name ?? '家')[0] }}</span>
+  <button v-if="api" class="family-trigger" :class="{ 'is-collapsed': !expanded }" type="button" title="家庭成员与配对设备" aria-haspopup="dialog" @click="show">
+    <span class="portrait-wrap">
+      <span class="portrait" aria-hidden="true">{{ Array.from(current?.name ?? '家')[0] }}</span>
+      <span v-if="pending && !expanded" class="pending pending-dot" :aria-label="pending + ' 台设备待分配'">{{ pending }}</span>
+    </span>
     <span v-if="expanded" class="member-name">{{ current?.name ?? '家庭成员' }}</span>
-    <span v-if="pending" class="pending" :aria-label="pending + ' 台设备待分配'">{{ pending }}</span>
+    <span v-if="pending && expanded" class="pending" :aria-label="pending + ' 台设备待分配'">{{ pending }}</span>
     <span v-if="expanded" aria-hidden="true">⌄</span>
     <span v-else class="visually-hidden">切换家庭成员</span>
   </button>
@@ -148,13 +170,16 @@ onMounted(()=>{ void manage({action:'read'}) })
 
 <style scoped>
 .family-trigger,.person,.family-panel header,.family-panel form { display:flex; align-items:center; gap:10px; min-width:0; }
-.family-trigger { flex:none; justify-content:center; font:inherit; font-size:13px; color:inherit; background:none; border:0; padding:5px 8px; margin:2px 0 6px; border-radius:10px; -webkit-app-region:no-drag; }
+.family-trigger { flex:none; justify-content:center; cursor:pointer; font:inherit; font-size:13px; color:inherit; background:none; border:0; padding:5px 8px; margin:2px 0 6px; border-radius:10px; -webkit-app-region:no-drag; }
+.family-trigger.is-collapsed { padding:4px; gap:0; }
+.portrait-wrap { position:relative; display:inline-flex; align-items:center; justify-content:center; flex:none; }
 .family-trigger:hover,.family-panel button:hover:enabled { background:#8882; }
 .portrait,.pending { display:grid; place-items:center; background:#8882; border-radius:50%; width:24px; height:24px; font-weight:600; font-size:12px; }
 .pending { color:white; background:#bb3148; width:18px; height:18px; }
+.pending-dot { position:absolute; top:-4px; right:-5px; width:16px; height:16px; font-size:10px; }
 .member-name { flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .visually-hidden { position:absolute; clip-path:inset(100%); width:1px; height:1px; }
-.family-panel { box-sizing:border-box; width:min(520px,92vw); max-height:80vh; margin:auto; padding:24px; background:Canvas; color:CanvasText; border:1px solid #8883; border-radius:20px; font-size:14px; box-shadow:0 20px 70px #0003; }
+.family-panel { box-sizing:border-box; width:min(520px,92vw); max-height:80vh; margin:auto; padding:24px; background:var(--mb-glass-strong, Canvas); color:var(--mb-text-primary, CanvasText); border:1px solid var(--mb-border-subtle, #8883); border-radius:20px; font-size:14px; box-shadow:0 20px 70px #0004; }
 :global(:root[data-theme='dark']) .family-panel { color-scheme:dark; }
 .family-panel::backdrop { background:#10121b60; }
 .family-panel header { justify-content:space-between; }

@@ -544,7 +544,10 @@ function observeLocalWorkbenchWebLayout():void {
     if(changed){resize.disconnect();observed=next;if(next)resize.observe(next)}
     if(changed||observed!==null)schedule()
   }
-  new MutationObserver(refresh).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden','open','aria-hidden','aria-modal','data-musicbridge-artwork-web-identity']})
+  const onMutation=(mutations: MutationRecord[])=>{
+    if(observed!==null||mutations.some(m=>m.type==='attributes'||m.addedNodes.length>0)) refresh()
+  }
+  new MutationObserver(onMutation).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-musicbridge-artwork-web-identity','data-musicbridge-artwork-web-host']})
   document.addEventListener('scroll',scheduleIfObserved,true);document.addEventListener('visibilitychange',scheduleIfObserved);window.addEventListener('resize',scheduleIfObserved)
   refresh();schedule()
 }

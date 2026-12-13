@@ -6959,10 +6959,13 @@ export class LibraryGovernanceService {
     language?: string | null | undefined;
     region?: string | null | undefined;
   }): LibraryGovernanceBatchReceipt {
+    if (input.primaryGenre != null && !isPrimaryGenreCode(input.primaryGenre)) {
+      throw new Error('请选择已支持的流派。');
+    }
     const patches = input.trackIds.map(trackId => ({
       trackId,
       ...(input.primaryGenre !== undefined ? { primaryGenre: input.primaryGenre } : {}),
-      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : {}),
+      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : input.primaryGenre !== undefined ? { subGenres: [] } : {}),
       ...(input.language !== undefined ? { language: input.language } : {}),
       ...(input.region !== undefined ? { region: input.region } : {}),
       genreConfidence: 1.0,

@@ -46,5 +46,5 @@ export function diverseDirections<T>(entries:readonly T[], channel:(t:T)=>string
 }
 
 export function knownLosslessFormat(format:string|undefined):boolean {
-  return /^(?:FLAC|ALAC|DSF|DFF|DSD|APE)(?:$|[\s/])/iu.test(format?.trim()??'');
+  return /^(?:FLAC|ALAC|DSF|DFF|DSD|APE|WV|TTA|TAK|PCM)(?:$|[\s/])/iu.test(format?.trim()??'');
 }

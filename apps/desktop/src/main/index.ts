@@ -3546,11 +3546,11 @@ async function bootstrap(): Promise<void> {
   const family = new FamilyDirectory(prepared.dataDirectory)
   familyDirectory = family
   const restores = new Map<string,Promise<void>>()
-  let restoreGeneration = supervisor.restarts
+  let restoreGeneration = supervisor.launchGeneration
   const prepareListener = (member:string):Promise<void> => {
     if (member===primaryMember) return Promise.resolve()
     family.member(member)
-    if (restoreGeneration!==supervisor.restarts) { restores.clear(); restoreGeneration=supervisor.restarts }
+    if (restoreGeneration!==supervisor.launchGeneration) { restores.clear(); restoreGeneration=supervisor.launchGeneration }
     const prior=restores.get(member)
     if (prior) return prior
     const work=familySession.run(member,async()=>{
@@ -3581,6 +3581,7 @@ async function bootstrap(): Promise<void> {
     const result=family.snapshot()
     return {...result,devices:family.current===primaryMember?result.devices:[]}
   })
+  const contentRpcMembers = new Map<string, string>()
   mobileConnectionSettings = createMobileConnectionSettings({ family, directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'mobile-connection'),
     artistCatalog: artistCatalogService,
     ...(pairingPrompts ? { nearbyPairing: {
@@ -3732,14 +3733,29 @@ async function bootstrap(): Promise<void> {
       syncHearts: () => supervisor.request('mousaDaily35.heartsSync', { force: true }),
     },
     requestContentRpc: async (request, signal, recheck) => {
-      const principal=request.action==='scope'?request.principal:request.action==='initialize'?null:
-        request.action==='invalidate-device'?request:request.scope
-      const id=request.action==='invalidate-device'
-        ? family.cleanupMember(request.deviceId, request.deviceEpoch)
-        : principal ? routedMember(family,principal) : request.action==='cancel' ? familySession.getStore() ?? primaryMember : primaryMember
+      const isCleanup =
+        request.action === 'invalidate-device'
+        || request.action === 'cancel'
+        || (request.action === 'source' && (request.request.operation === 'release' || request.request.operation === 'close-read'))
+      const principal = request.action === 'scope' ? request.principal
+        : request.action === 'initialize' || request.action === 'cancel' ? null
+        : request.action === 'invalidate-device' ? request
+        : request.scope
+      const id = request.action === 'cancel'
+        ? (contentRpcMembers.get(request.requestId) ?? familySession.getStore() ?? primaryMember)
+        : request.action === 'invalidate-device'
+          ? family.cleanupMember(request.deviceId, request.deviceEpoch)
+          : isCleanup && principal
+            ? (routedMember(family, principal) ?? family.cleanupMember(principal.deviceId, principal.deviceEpoch))
+            : principal ? routedMember(family, principal) : primaryMember
       if(!id) throw new MobileServiceError(403,'RESOURCE_REVOKED')
-      await prepareListener(id)
-      return familySession.run(id,()=>supervisor.requestMobileContentMain(request,signal,recheck))
+      if (!isCleanup) await prepareListener(id)
+      contentRpcMembers.set(request.id, id)
+      try {
+        return await familySession.run(id,()=>supervisor.requestMobileContentMain(request,signal,recheck))
+      } finally {
+        contentRpcMembers.delete(request.id)
+      }
     },
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',
     resizeArtwork: (bytes, size, providerInput) => {

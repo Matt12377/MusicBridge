@@ -27,7 +27,7 @@ export function useLocalAlbumGallery(options: LocalAlbumBrowserOptions) {
     backgroundArtworkLoading: options.backgroundArtworkLoading ?? false,
     compactGridArtwork: options.compactGridArtwork ?? true,
     reuseLoadedOnActivate: options.reuseLoadedOnActivate ?? true,
-    artworkCacheBytes: Math.min(options.artworkCacheBytes ?? LOCAL_ALBUM_ARTWORK_CACHE_BYTES, LOCAL_ALBUM_ARTWORK_CACHE_BYTES / 2),
+    artworkCacheBytes: Math.min(options.artworkCacheBytes ?? LOCAL_ALBUM_ARTWORK_CACHE_BYTES, LOCAL_ALBUM_ARTWORK_CACHE_BYTES),
     artworkCacheEntries: Math.min(options.artworkCacheEntries ?? LOCAL_ALBUM_ARTWORK_COMPACT_CACHE_ENTRIES, LOCAL_ALBUM_ARTWORK_COMPACT_CACHE_ENTRIES) }
   const browser = useLocalAlbumBrowser(sharedOptions)
   return {

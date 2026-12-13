@@ -1193,7 +1193,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       pendingDispatches.add(task);
       void task.then(started => {
         pendingDispatches.delete(task);
-        scheduleDiscovery((started ? 45 : 5) * 60_000);
+        scheduleDiscovery((started ? 180 : 15) * 60_000);
       });
     },delay);
     discoveryTimer.unref();
@@ -1223,13 +1223,28 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       offset += page.items.length;
     }
     const failedRead = (id:string) => last.get(id)?.failureCode === 'SCAN_READ_FAILED' && last.get(id)?.phase === 'failed';
+    const lastJobTime = (jobId: string): number => {
+      try {
+        const row = collection.localCatalog.privateRead(db =>
+          db.prepare('SELECT MAX(created_at) AS at FROM local_scan_receipts WHERE job_id = ?').get(jobId),
+        ) as { at?: unknown } | undefined;
+        const parsed = typeof row?.at === 'string' ? Date.parse(row.at) : NaN;
+        return Number.isFinite(parsed) ? parsed : 0;
+      } catch {
+        return 0;
+      }
+    };
+    const DISCOVERY_INTERVAL_COMPLETED_MS = 7 * 24 * 3600_000;
+    const DISCOVERY_INTERVAL_RETRY_MS = 6 * 3600_000;
     for (const {root,availability} of [...roots].sort((a,b) => Number(failedRead(b.root.id))-Number(failedRead(a.root.id)))) {
       if (!quiet()) return false;
       const previous = last.get(root.id);
       if (previous && (previous.phase === 'cancelled' || previous.rootRevision !== root.revision
         || previous.sourceRootId !== root.sourceRootId || (previous.phase === 'failed' && !failedRead(root.id)))) continue;
+      const lastRecordedAt = Math.max(discoveredAt.get(root.id) ?? 0, previous ? lastJobTime(previous.jobId) : 0);
+      const cooldownMs = failedRead(root.id) ? DISCOVERY_INTERVAL_RETRY_MS : DISCOVERY_INTERVAL_COMPLETED_MS;
       if (root.role !== 'library' || availability !== 'ONLINE' || blocked.has(root.id)
-        || Date.now()-(discoveredAt.get(root.id) ?? 0) < 6*3600_000) continue;
+        || (lastRecordedAt > 0 && Date.now() - lastRecordedAt < cooldownMs)) continue;
       const binding = collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
       if (!binding?.active || binding.rootRevision !== root.revision || binding.sourceRootId !== root.sourceRootId
         || !collection.localCatalog.privateLibraryManagementRootAvailable(root.id)) continue;

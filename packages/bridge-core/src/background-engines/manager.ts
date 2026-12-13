@@ -1156,8 +1156,9 @@ export class BackgroundEngineManager {
             ok = (await this.controlTask(owned.id,'stop')).ok;
           }
         }
-        // 用户停止只确认本次已知扫描，不会吞掉停止期间刚完成的新扫描。
-        const entries = this.activeBatch.length ? this.activeBatch : this.pendingScans;
+        // 用户停止只确认本次已知且已终态的扫描，绝不提前消费仍在运行中的扫描任务。
+        const entries = (this.activeBatch.length ? this.activeBatch : this.pendingScans)
+          .filter(j => ['completed', 'failed', 'cancelled'].includes(j.phase));
         if (entries.length) this.followup?.commit(entries);
       } catch { ok = false; }
       this.activeBatch = this.pendingScans = [];

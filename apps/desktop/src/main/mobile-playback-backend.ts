@@ -286,7 +286,9 @@ export function createMobilePlaybackBackend(options: {
           bindings.delete(handle);
         });
         bound.releaseFlight = flight; cleanupFlights.add(flight);
-        void flight.then(() => cleanupFlights.delete(flight), () => {});
+        void flight.finally(() => { cleanupFlights.delete(flight); }).catch(() => {
+          if (bound.releaseFlight === flight) delete bound.releaseFlight;
+        });
       }
       return bound.releaseFlight;
     };
@@ -297,7 +299,7 @@ export function createMobilePlaybackBackend(options: {
         if (result.kind !== 'mobile-source-ack' || result.operation !== 'close-read' || !result.quiet) throw new MobileAuthPersistenceError('unknown');
         await Promise.allSettled(actualRead ? [actualRead] : []);
       }), 'cleanup', 'close-read');
-      cleanupFlights.add(task); void task.then(() => cleanupFlights.delete(task), () => {}); return task;
+      cleanupFlights.add(task); void task.finally(() => cleanupFlights.delete(task)).catch(() => {}); return task;
     };
     const captureSource = (bound: Binding, result: MobileOwnerSourceResult) => {
       if (result.kind !== 'mobile-source-prepared' && result.kind !== 'mobile-source-preparing') throw new MobilePlaybackError(503, 'BUSY');

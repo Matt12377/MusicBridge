@@ -1532,9 +1532,11 @@ const libraryGovernance = useLibraryGovernance({
   api: window.musicBridge.libraryGovernance,
   onMutated: (kind, albumKey) => {
     // 离开专辑页时只标记过期。返回时再读当前页，查看歌词始终按单曲读取。
-    if (kind === 'artwork' && albumKey) {
-      mosaicArtworkStore.invalidateAlbum(albumKey)
+    if (kind === 'artwork') {
+      mosaicArtworkStore.invalidateAlbum(albumKey ?? null)
       void albumBrowser.invalidateArtwork(albumKey)
+      if (!albumKey) void albumBrowser.refresh()
+      void albumBrowser.refreshAlbum()
     } else {
       if (kind !== 'lyrics') void albumBrowser.refresh()
       void albumBrowser.refreshAlbum()

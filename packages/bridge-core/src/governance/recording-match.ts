@@ -45,8 +45,15 @@ export function localMatch(probe: Pick<Reference, 'values' | 'duration'>, candid
     ? { artist: best.artist, title: best.title } : undefined;
 }
 
+export function findFpcalcBinary(): string | undefined {
+  return ['/opt/homebrew/bin/fpcalc', '/usr/local/bin/fpcalc'].find(p => existsSync(p));
+}
+export function hasFpcalc(): boolean {
+  return findFpcalcBinary() !== undefined;
+}
+
 export async function fingerprint(file: string, signal: AbortSignal, raw: boolean) {
-  const binary = ['/opt/homebrew/bin/fpcalc', '/usr/local/bin/fpcalc'].find(p => existsSync(p));
+  const binary = findFpcalcBinary();
   if (!binary) return undefined;
   const { stdout } = await execute(binary, ['-json', '-length', '120', ...(raw ? ['-raw'] : []), file],
     { timeout: 75_000, killSignal: 'SIGKILL', maxBuffer: 96 * 1024, signal });

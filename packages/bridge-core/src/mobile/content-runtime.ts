@@ -41,12 +41,15 @@ export interface MobileContentRuntimeOptions {
   netease: NeteaseMobileReadPort;
   streamFetch?: GatewayFetch;
   artworkFetch?: GatewayFetch;
+  onDeviceScopeUpdated?: (deviceId: string) => void;
   assertCurrent(): void;
 }
 export interface MobileContentRuntime {
   request(input: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver): Promise<MobileContentCoreResponse>;
   /** 凭据切换完成前等待原Owner围栏及旧网络工作收口。 */
   providerChanged(): Promise<void>;
+  /** 当同一设备转交至另一成员时，清除本成员旧的设备 scope 镜像以便再次转回时重新同步 Owner。 */
+  forgetDeviceScope(deviceId: string): void;
   close(): Promise<void>;
 }
 const busy = () => new MobileServiceError(503, 'BUSY');
@@ -200,6 +203,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
       if (!previous || !sameMobileContentScope(previous, scope)) {
         await mobileCapabilityAsync('core.scope.owner.update', () => result({ action: 'updateScope', scope }, 'content-scope-updated', signal));
         current(signal); scopes.set(scope.deviceId, scope); registeredDevices.add(scope.deviceId);
+        options.onDeviceScopeUpdated?.(scope.deviceId);
       }
     }, signal));
     await mobileCapabilityAsync('core.scope.assert', () => assertScope(scope, 'acquire', signal)); return scope;
@@ -561,6 +565,10 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
   });
   return {
     request: (input, signal, onSettled) => rpc.request(input, signal, onSettled), providerChanged,
+    forgetDeviceScope(deviceId: string) {
+      scopes.delete(deviceId);
+      registeredDevices.delete(deviceId);
+    },
     close() {
       if (closing) return closing;
       // 先封RPC输出与新工作，再排空实际网络和Owner资源，最后销毁私有派生key。

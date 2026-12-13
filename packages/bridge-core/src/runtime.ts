@@ -1029,7 +1029,14 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     remoteDevelopmentMode: config.mode === 'remote-core-development',
     ...(options.localMediaNetwork ? { localMediaNetwork: options.localMediaNetwork } : {}),
-    onMediaReadActivityChanged: () => { scanPlaybackBudget?.interrupt(); scanReadAdmission?.observe(); },
+    onMediaReadActivityChanged: () => {
+      scanPlaybackBudget?.interrupt();
+      scanReadAdmission?.observe();
+      if (gateway.getActiveMediaReadCount() > 0) {
+        libraryGovernance?.interruptRecognitionForPlayback();
+        audioEngine?.loudnessScanner.abortIfIdleBackfill();
+      }
+    },
   });
   let notifyProviderExpired: () => void = () => undefined;
   let resolveSmartSource: (track: TrackSummary) => Promise<SmartRoonResolution | undefined> = async () => undefined;
@@ -1048,7 +1055,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   };
   const controller = new BridgeController({
     isLocalPlaybackAllowed: () => publishPlaybackEvents.getProtocol()?.protocol==='compact-v1',
-    onReadPriorityChanged: () => { scanReadAdmission?.observe(); },
+    onReadPriorityChanged: () => {
+      scanReadAdmission?.observe();
+      if (controller.hasDisplayReadPriorityBlocker() === true) {
+        libraryGovernance?.interruptRecognitionForPlayback();
+        audioEngine?.loudnessScanner.abortIfIdleBackfill();
+      }
+    },
     netease,
     roon: activeOutputPort,
     registry,
@@ -1213,10 +1226,18 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const mobilePlayback = playbackIdleWindow();
   let shutdownStarted = false;
   let shutdownFlight: Promise<void> | undefined;
+  const mobileContentRuntimes = new Set<ReturnType<typeof createMobileContentRuntime>>();
+  const forgetDeviceScopeExcept = (source: ReturnType<typeof createMobileContentRuntime> | undefined, deviceId: string): void => {
+    for (const candidate of mobileContentRuntimes) {
+      if (candidate !== source) candidate.forgetDeviceScope(deviceId);
+    }
+  };
   const mobileContent = options.datasetOwnerEndpoint ? createMobileContentRuntime({
     owner: options.datasetOwnerEndpoint, netease,
+    onDeviceScopeUpdated: (deviceId) => forgetDeviceScopeExcept(mobileContent, deviceId),
     assertCurrent: () => { if (runtime !== 'ready' || shutdownStarted) throw new MobileServiceError(503, 'BUSY'); },
   }) : undefined;
+  if (mobileContent) mobileContentRuntimes.add(mobileContent);
   scanPlaybackBudget = createScanPlaybackBudget({ idleConcurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2, observe: () => {
     const state = sampleRoonReadBusy();
     if (runtime !== 'ready' || shutdownStarted || controller.hasDisplayReadPriorityBlocker() !== false) return { mode: 'blocked' };
@@ -1304,6 +1325,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     options.onEvent?.(event);
   };
   emitAudioEngineSnapshot = (state) => {
+    if (state.telemetry.state === 'playing') {
+      libraryGovernance?.interruptRecognitionForPlayback();
+      audioEngine?.loudnessScanner.abortIfIdleBackfill();
+    }
     emit({
       version: 1,
       event: 'audioEngine.changed',
@@ -1637,6 +1662,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const readPlayback = () => options.playbackEventProtocol
     ? publishPlaybackEvents.stamp(controller.getPlaybackPublication(), playbackMetadata()) : controller.getPlaybackState();
   const removeControllerListener = controller.subscribe((snapshot, metadata) => {
+    if (snapshot.state === 'playing' || snapshot.state === 'preparing' || snapshot.state === 'resolving' || snapshot.state === 'resuming') {
+      libraryGovernance?.interruptRecognitionForPlayback();
+      audioEngine?.loudnessScanner.abortIfIdleBackfill();
+    }
     const generation = controller.getPlaybackGeneration();
     const lyricsContext = createLyricsRequestContext(snapshot, generation);
     lyrics.onPlaybackChanged(snapshot, lyricsContext);
@@ -1922,6 +1951,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     } finally { if(seed && seed!==familySeed) seed.key.fill(0); }
   }
   const members=new Map<string,{runtime:CoreRuntime;provider:NeteaseClient;close():Promise<void>}>();
+  const runtimeNetease=new WeakMap<object, NeteaseClient>();
   // 每个成员独立的联网会话和私人记录，共享同一只读曲库、声学索引及唯一数据所有者。
   function openMember(id:string, shared:CoreRuntime) {
     if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(id) || shutdownStarted) throw new MobileServiceError(403,'RESOURCE_REVOKED');
@@ -1938,7 +1968,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       localCatalog:createReadOnlyLocalCatalogReader(collectionDbPath,governanceStore),...(acousticIndex?{audioIndex:acousticIndex}:{}),
       allowDesktopCueSegments:true,...(options.now?{now:options.now}:{})});
     const mobile=options.datasetOwnerEndpoint?createMobileContentRuntime({owner:options.datasetOwnerEndpoint,netease,memberDomain:domain,
+      onDeviceScopeUpdated:(deviceId)=>forgetDeviceScopeExcept(mobile,deviceId),
       assertCurrent:()=>{if(runtime!=='ready'||shutdownStarted)throw new MobileServiceError(503,'BUSY');}}):undefined;
+    if (mobile) mobileContentRuntimes.add(mobile);
     let initialization:Promise<void>|undefined, generation=0;
     let account:PublicAccountState={status:'missing'};
     const refresh=async()=>{
@@ -1979,7 +2011,14 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       async setProviderCredential(credential){
         generation++;netease.setCredential(credential);account={status:'loading'};qr.markAuthorized();
         await mobile?.providerChanged();
-        await refresh();
+        const refreshFlight = refresh();
+        await Promise.race([
+          refreshFlight,
+          new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, 1500);
+            timer.unref();
+          }),
+        ]);
         return shared.getState();
       },
       async clearProviderCredential(){await clear();return shared.getState();},
@@ -1987,6 +2026,21 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       async logoutProvider(){try{return await qr.logout();}finally{await clear();}},
       getAccountState:()=>account,refreshAccountProfile:refresh,
       getDailyRecommendations:()=>netease.getDailyRecommendations(),
+      getLyrics:(trackId)=>netease.getLyrics(trackId),
+      mobileLyricsMatch: createMobileLyricsMatcher(lyricsMatchRepository, {
+        get configured() { return netease.configured; },
+        searchTracks: (query, page) => netease.searchTracks(query, page),
+        getLyrics: trackId => netease.getLyrics(trackId),
+      }, trackId => {
+        const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
+        return ctx?.kind === 'local-file' && ctx.localTrackId === trackId ? ctx.signature : undefined;
+      }, async signature => {
+        lyricsResolver.invalidate(signature.key);
+        const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
+        if (ctx?.kind === 'local-file' && ctx.signature?.key === signature.key) {
+          await lyrics.reloadActiveLocalLyrics({ ...ctx, signature, manualEligible: true });
+        }
+      }),
       searchTracks:(q,page)=>netease.searchTracks(q,page),searchAlbums:(q,page)=>netease.searchAlbums(q,page),
       searchArtists:(q,page)=>netease.searchArtists(q,page),searchSuggestions:q=>netease.searchSuggestions(q),
       getArtistProfile:artist=>netease.getArtistProfile(artist),getArtistAlbums:(artist,page)=>netease.getArtistAlbums(artist,page),
@@ -2045,8 +2099,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
 
     };
-    const layer={runtime:Object.assign(Object.create(shared) as CoreRuntime,personal),provider:netease,
-      async close(){try{await mobile?.close();}finally{netease.clearCredential();store.close();}}};
+    const memberRuntime = Object.assign(Object.create(shared) as CoreRuntime, personal);
+    runtimeNetease.set(memberRuntime, netease);
+    const layer={runtime:memberRuntime,provider:netease,
+      async close(){try{if(mobile) mobileContentRuntimes.delete(mobile); await mobile?.close();}finally{netease.clearCredential();store.close();}}};
     members.set(id,layer);
     return layer;
   }
@@ -2069,6 +2125,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     noteMobilePlaybackActivity() {
       mobilePlayback.note();
       libraryGovernance?.interruptRecognitionForPlayback();
+      audioEngine?.loudnessScanner.abortIfIdleBackfill();
     },
     ...(options.datasetOwnerEndpoint ? { datasetOwnerEndpoint: options.datasetOwnerEndpoint } : {}),
     ...(audioEngine ? { audioEngine } : {}),
@@ -2101,7 +2158,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             libraryGovernance?.startRecognition(identity.datasetId,mediaBusy,maintenanceBusy,audioEngine ? {
               ready:()=>audioEngine.loudnessScanner.allowsBackfill && !shouldYieldLoudnessScanFn(),
               measured:ids=>audioEngine.loudnessStore.measuredIds(ids),
-              launch:async(ids,stop)=>(await audioEngine.loudnessScanner.start(ids,stop)).scanning,
+              launch:async(ids,stop)=>audioEngine.loudnessScanner.runIdleBatch(ids,stop),
             } : undefined);
             backgroundEngines?.watchScans(path.join(bgDataDir,'collection.v1.sqlite'),identity.datasetId);
           }).catch(() => undefined);
@@ -2605,17 +2662,18 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       }
 
       // Parallel best-effort online NetEase popularity + CLAP FP16 Text Tower semantic vibe scan (strict 2.5s budget)
+      const activeNetease = runtimeNetease.get(this) ?? netease;
       const [neteasePopularityByWorkKey, clapVibeScoreByRecordingId] = await Promise.all([
         (async (): Promise<Map<string, number>> => {
           const map = new Map<string, number>();
-          if (!netease.configured || (!intent.artist && intent.sortStrategy !== 'greatest_hits')) return map;
+          if (!activeNetease.configured || (!intent.artist && intent.sortStrategy !== 'greatest_hits')) return map;
           const searchQ = intent.canonicalArtist
             ? intent.canonicalArtist
             : `${intent.yearFrom ? `${intent.yearFrom} ` : ''}${intent.language === 'zh-yue' ? '粤语 ' : intent.language === 'zh-cmn' ? '国语 ' : ''}经典金曲`;
           const expectedArtist = intent.canonicalArtist ? normalizeSmartMatchKey(intent.canonicalArtist) : undefined;
           try {
             const page = await Promise.race([
-              netease.searchTracks(searchQ, { limit: 50, offset: 0 }),
+              activeNetease.searchTracks(searchQ, { limit: 50, offset: 0 }),
               new Promise<null>(resolve => setTimeout(() => resolve(null), 2500)),
             ]);
             if (page?.items?.length) {

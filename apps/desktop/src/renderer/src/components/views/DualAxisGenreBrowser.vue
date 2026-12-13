@@ -87,8 +87,14 @@ function retryNow(): void {
   if (hasActiveFilter.value) void loadTracks(false)
 }
 
+const unfilteredLibraryTotal = ref(0)
 const totalLibraryTracks = computed(() =>
   facets.value ? facets.value.totalClassified + facets.value.totalUnclassified : 0,
+)
+const allLanguagesChipCount = computed(() =>
+  unfilteredLibraryTotal.value > 0
+    ? unfilteredLibraryTotal.value
+    : (facets.value?.languages ?? []).reduce((sum, l) => sum + l.trackCount, 0) || totalLibraryTracks.value,
 )
 
 const populatedLanguages = computed(() =>
@@ -202,6 +208,9 @@ async function loadFacets(): Promise<void> {
     })
     if (disposed || request!==facetRequest) return
     facets.value=result
+    if (!selectedLanguage.value && !selectedPrimaryGenre.value) {
+      unfilteredLibraryTotal.value = result.totalClassified + result.totalUnclassified
+    }
     error.value = ''
     retryAttempt.value = 0
     clearRetryTimer()
@@ -393,7 +402,7 @@ onBeforeUnmount(() => {
           @click="selectedLanguage = ''; loadFacets(); loadTracks(false)"
         >
           <span>全部语种</span>
-          <span class="genre-chip-count tabular-nums">{{ totalLibraryTracks.toLocaleString() }}</span>
+          <span class="genre-chip-count tabular-nums">{{ allLanguagesChipCount.toLocaleString() }}</span>
         </button>
         <button
           v-for="lang in visibleLanguages"

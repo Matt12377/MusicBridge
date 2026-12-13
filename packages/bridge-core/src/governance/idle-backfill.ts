@@ -21,6 +21,7 @@ export class IdleBackfill {
   private genreCursor = 0;
   private nextGenre = 0;
   private nextAudio = 0;
+  private readonly failedAudio = new Map<string, number>();
   private readonly key: string;
   constructor(private readonly file:string, dataset:string, private readonly store:LibraryGovernanceStore,
     private readonly changed:()=>void, private readonly audio?:IdleLoudness) {
@@ -59,7 +60,7 @@ export class IdleBackfill {
         confidence < (source==='dir_prior' ? 0.85 : 0.8)) continue;
       patches.push({trackId, primaryGenre:result.primaryGenre, subGenres:result.subGenres, genreConfidence:confidence,
         genreSource:source, confidence:old?.confidence??confidence, ruleSource:old?.ruleSource??'dual-axis:'+source});
-      if(patches.length===48) {cursor=pos;break;}
+      if(patches.length===256) {cursor=pos;break;}
     }
     if(stop()) return;
     if(patches.length) {
@@ -73,20 +74,32 @@ export class IdleBackfill {
   async step(view:Projection, stop:()=>boolean):Promise<number> {
     if(stop()) return 10_000;
     if(Date.now()>=this.nextGenre) this.genres(view,stop);
-    const wait=Date.now()<this.nextGenre ? 4000 : 850;
+    const wait=Date.now()<this.nextGenre ? 4000 : 3000;
     if(!this.audio?.ready() || Date.now()<this.nextAudio || stop()) return wait;
+    const now=Date.now();
+    for (const [id, until] of this.failedAudio) {
+      if (until <= now) this.failedAudio.delete(id);
+    }
     const after=Number(this.store.getSetting(this.key));
     const page=this.page(view,Number.isSafeInteger(after)&&after>0 ? after : 0,512);
     const known=this.audio.measured([...page.tracks.keys()]);
     const missing=new Set<string>();
     let cursor=page.end;
     for(const [id,pos] of page.tracks) {
-      if(known.has(id) || !SUPPORTED_EXTENSIONS.has(path.extname(view.tracksById.get(id)!.relative).toLowerCase())) continue;
+      if(known.has(id) || this.failedAudio.has(id) || !SUPPORTED_EXTENSIONS.has(path.extname(view.tracksById.get(id)!.relative).toLowerCase())) continue;
       missing.add(id);
       if(missing.size===16) {cursor=pos;break;}
     }
     if(stop()) return wait;
-    if(missing.size && !await this.audio.launch(missing,stop)) return 15_000;
+    if(missing.size) {
+      const completed = await this.audio.launch(missing,stop);
+      if (!completed) return 15_000;
+      const afterMeasured = this.audio.measured([...missing]);
+      const cooldownUntil = Date.now() + 3600_000;
+      for (const id of missing) {
+        if (!afterMeasured.has(id)) this.failedAudio.set(id, cooldownUntil);
+      }
+    }
     if(stop()) return wait;
     this.store.setSetting(this.key,String(cursor));
     if(!cursor) this.nextAudio=Date.now()+3600_000;

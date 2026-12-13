@@ -2,18 +2,56 @@ import { isPrimaryGenreCode, type PrimaryGenreCode } from '@music-bridge/contrac
 import type { TrackGovernanceOverlayRecord } from './store.js';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
+
+interface CachedBindings {
+  ino: number;
+  maxRowid: number;
+  tailLen: number;
+  bindings: Map<string, boolean>;
+}
+const bindingsCache = new Map<string, CachedBindings>();
 
 // 同一个目录可以有已停用的旧绑定。只读取最后一次绑定，不据目录名称删除或拼接发行。
 export function libraryBindings(db: DatabaseSync): Map<string, boolean> {
   const bindings = new Map<string,boolean>();
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_catalog_ledger'").get()) return bindings;
+  let cacheKey = '';
+  let ino = 0;
+  let maxRowid = 0;
+  let tailLen = 0;
+  try {
+    const dbList = db.prepare('PRAGMA database_list').all() as Array<{ name?: unknown; file?: unknown }>;
+    const mainFile = dbList.find(entry => entry.name === 'main')?.file;
+    if (typeof mainFile === 'string' && mainFile.length > 0) {
+      const tail = db.prepare('SELECT rowid, length(request) AS len FROM local_catalog_ledger ORDER BY rowid DESC LIMIT 1').get() as
+        | { rowid?: unknown; len?: unknown }
+        | undefined;
+      maxRowid = Number(tail?.rowid ?? 0);
+      tailLen = Number(tail?.len ?? 0);
+      ino = statSync(mainFile).ino;
+      cacheKey = mainFile;
+      const hit = bindingsCache.get(cacheKey);
+      if (hit && hit.ino === ino && hit.maxRowid === maxRowid && hit.tailLen === tailLen) {
+        return new Map(hit.bindings);
+      }
+    }
+  } catch {
+    cacheKey = '';
+  }
   for (const row of db.prepare("SELECT request FROM local_catalog_ledger WHERE operation='local-library-management-v1' ORDER BY rowid").iterate()) {
     const entry = JSON.parse(String(row.request));
     if (entry.kind !== 'chunk' || entry.recordKind !== 'binding') continue;
     const value = JSON.parse(Buffer.from(entry.payload,'base64').toString());
     bindings.set(entry.key, value.active === true);
+  }
+  if (cacheKey) {
+    if (bindingsCache.size >= 8) {
+      const oldest = bindingsCache.keys().next().value;
+      if (oldest !== undefined) bindingsCache.delete(oldest);
+    }
+    bindingsCache.set(cacheKey, { ino, maxRowid, tailLen, bindings: new Map(bindings) });
   }
   return bindings;
 }

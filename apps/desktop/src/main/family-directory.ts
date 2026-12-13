@@ -48,7 +48,8 @@ export class FamilyDirectory {
     this.data = existsSync(this.file) ? JSON.parse(readFileSync(this.file,'utf8')) as Directory
       : {version:1, members:[{id:owner,name:'主账号'}], bindings:[], migrated:false}
     const d = this.data
-    if (d.version !== 1 || typeof d.migrated !== 'boolean' || !Array.isArray(d.members) || !Array.isArray(d.bindings)
+    if (d.version !== 1 || typeof d.migrated !== 'boolean' || (existsSync(this.file+'.migrated') && d.migrated !== true)
+      || !Array.isArray(d.members) || !Array.isArray(d.bindings)
       || d.members[0]?.id !== owner || d.members.length > 16 || new Set(d.members.map(m=>m.id)).size !== d.members.length
       || d.members.some(m => m.name !== nameOf(m.name) || (m.id !== owner && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(m.id)))
       || new Set(d.bindings.map(b=>b.device)).size !== d.bindings.length
@@ -122,6 +123,7 @@ export class FamilyDirectory {
     const member=this.member(target).id
     if (previous!==b.member || b.member===member) return invalid()
     this.replace(b,{...b,member,revision:(b.revision ?? 0)+1,handoff:randomUUID()})
+    this.retired = [...this.retired, b].slice(-64)
   }
   confirm(device: string, epoch: number, ticket: unknown) {
     const b=this.binding(device,epoch)
@@ -157,7 +159,13 @@ export class FamilyDirectory {
     return labelOf(b,fallback)
   }
   cleanupMember(device:string, epoch:number) {
-    return this.lookup(device,epoch) ?? this.retired.find(b=>b.device===device && b.epoch===epoch)?.member
+    const active = this.lookup(device,epoch)
+    if (active) return active
+    for (let i = this.retired.length - 1; i >= 0; i--) {
+      const entry = this.retired[i]!
+      if (entry.device === device && entry.epoch === epoch) return entry.member
+    }
+    return undefined
   }
   bind(device: unknown, epoch: unknown, id: unknown) {
     const member=this.member(id)

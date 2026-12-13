@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, renameSync } from 'node:fs'
+import { mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { FamilyDirectory, familyEnvelope, listener, routedMember } from '../src/main/family-directory.js'
@@ -212,4 +212,20 @@ test('设备转交不沿用旧会话，过期回包、旧客户端和其它设�
   assert.equal(family.snapshot().devices[0]?.version,'7.2.1')
   await assert.rejects(read('A','member',{handoff:pending.handoff}),{status:409})
   assert.equal(new FamilyDirectory(path).lookup('A',1),target.id)
+})
+
+test('已迁移哨兵存在时拒绝 migrated=false 篡改，转交保留前成员用于流清理路由', () => {
+  const dir = directory()
+  const family = new FamilyDirectory(dir)
+  family.inventory([device('A', 1)])
+  const memberB = family.add('成员乙')
+  family.transfer('A', 1, 0, 'owner', memberB.id)
+  assert.equal(family.lookup('A', 1), undefined)
+  assert.equal(family.cleanupMember('A', 1), 'owner')
+
+  const file = join(dir, 'family-members.v1.json')
+  const tampered = JSON.parse(readFileSync(file, 'utf8'))
+  tampered.migrated = false
+  writeFileSync(file, JSON.stringify(tampered))
+  assert.throws(() => new FamilyDirectory(dir))
 })

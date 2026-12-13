@@ -593,12 +593,30 @@ export class LoudnessBackgroundScanner {
 
   lastRun: { startedAt:number; state: 'idle'|'completed'|'error'|'stopped'; total:number; analyzed:number; failed:number } =
     { startedAt:0, state:'idle', total:0, analyzed:0, failed:0 };
+  private isIdleBackfillRun = false;
+  private currentRunPromise: Promise<boolean> | null = null;
+
+  abortIfIdleBackfill(): void {
+    if (this.scanning && this.isIdleBackfillRun) {
+      this.stop();
+    }
+  }
+
+  async runIdleBatch(tracks: ReadonlySet<string>, idleGuard: () => boolean): Promise<boolean> {
+    if (this.scanning || !this.engine.isAvailable() || !this.listCandidates || idleGuard()) {
+      return false;
+    }
+    await this.start(tracks, idleGuard);
+    const pending = this.currentRunPromise;
+    return pending ? await pending : false;
+  }
 
   async start(tracks?: ReadonlySet<string>, idleGuard?: ()=>boolean): Promise<AudioLoudnessStatus> {
     if (this.scanning || !this.engine.isAvailable() || !this.listCandidates) {
       return this.getStatus();
     }
     this.idleGuard=idleGuard;
+    this.isIdleBackfillRun = Boolean(idleGuard);
     const gen = ++this.scanGeneration;
     this.scanning = true;
     const ac = new AbortController();
@@ -606,16 +624,23 @@ export class LoudnessBackgroundScanner {
     this.onStatusChange?.(this.getStatus());
 
     const run = this.lastRun = {startedAt:Date.now(),state:'idle', total:0, analyzed:0, failed:0} as LoudnessBackgroundScanner['lastRun'];
-    void this.runScanLoop(ac.signal,run,tracks).catch(() => { run.failed++; }).finally(() => {
+    const completedPromise = this.runScanLoop(ac.signal,run,tracks).then(
+      (finished) => finished,
+      () => { run.failed++; return false; },
+    ).finally(() => {
       // Guard with generation so a late finally() from a stopped run NEVER clobbers a newer start()!
       if (this.scanGeneration !== gen) return;
-      run.state = run.failed > 0 ? 'error' : 'completed';
+      run.state = ac.signal.aborted ? 'stopped' : (run.failed > 0 ? 'error' : 'completed');
       this.scanning = false;
+      this.isIdleBackfillRun = false;
+      this.currentRunPromise = null;
       this.currentTrackTitle = null;
       this.pendingTracks = 0;
       this.abortController = null;
       this.onStatusChange?.(this.getStatus());
     });
+    this.currentRunPromise = completedPromise;
+    void completedPromise;
 
     return this.getStatus();
   }
@@ -626,6 +651,8 @@ export class LoudnessBackgroundScanner {
     this.abortController?.abort();
     this.abortController = null;
     this.scanning = false;
+    this.isIdleBackfillRun = false;
+    this.currentRunPromise = null;
     this.currentTrackTitle = null;
     this.pendingTracks = 0;
     const st = this.getStatus();
@@ -649,10 +676,10 @@ export class LoudnessBackgroundScanner {
     });
   }
 
-  private async runScanLoop(signal: AbortSignal, run: LoudnessBackgroundScanner['lastRun'], tracks?: ReadonlySet<string>): Promise<void> {
-    if (!this.listCandidates) return;
+  private async runScanLoop(signal: AbortSignal, run: LoudnessBackgroundScanner['lastRun'], tracks?: ReadonlySet<string>): Promise<boolean> {
+    if (!this.listCandidates) return false;
     const listed = await this.listCandidates(signal,tracks);
-    if (signal.aborted) return;
+    if (signal.aborted || this.idleGuard?.()) return false;
     const candidates = tracks ? listed.filter(c => c.trackKey.startsWith('track:') && tracks.has(c.trackKey.slice(6))) : listed;
     if (!tracks) this.totalTracks = candidates.length;
 
@@ -691,7 +718,7 @@ export class LoudnessBackgroundScanner {
     run.total = toAnalyze.length;
     this.pendingTracks = toAnalyze.length;
     this.emitStatus(true);
-    if (toAnalyze.length === 0) return;
+    if (toAnalyze.length === 0) return true;
 
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
     let nextIdx = 0;
@@ -721,14 +748,21 @@ export class LoudnessBackgroundScanner {
               break;
             }
             // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
-            // 自动补旧库可被新扫描、关闭自动处理和库身份变化终止，未完成的曲目下轮重查。
+            // 自动补旧库可被新扫描、关闭自动处理、播放和库身份变化立即终止，未完成的曲目下轮重查。
+            if (this.idleGuard?.()) {
+              this.abortController?.abort();
+              break;
+            }
             if (this.shouldYield?.()) {
+              if (this.isIdleBackfillRun) {
+                this.abortController?.abort();
+                break;
+              }
               this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
               this.emitStatus();
               await this.sleepCancellable(600, signal);
               continue;
             }
-            if (this.idleGuard?.()) break;
             const idx = nextIdx++;
             if (idx >= toAnalyze.length) break;
             const item = toAnalyze[idx]!;
@@ -784,6 +818,7 @@ export class LoudnessBackgroundScanner {
     try {
       spawnUpToDesired();
       await allDone;
+      return !signal.aborted && !this.idleGuard?.();
     } finally {
       this.activeWorkerCount = 0;
       if (this.onDesiredWorkersBump === spawnUpToDesired) {

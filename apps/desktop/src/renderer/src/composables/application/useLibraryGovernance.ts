@@ -588,6 +588,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   }
 
   function closeCoverPicker(): void {
+    if (coverApplyingUrl.value) return
     ++coverSession
     ++coverQuery
     coverSearching.value = false
@@ -1109,7 +1110,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     if (lyricsApplyingId.value) return
     lyricsTarget.value = item
     lyricsCandidates.value = []
-    lyricsOverwriteExisting.value = false
+    lyricsOverwriteExisting.value = item.id.startsWith('manual-lyrics:')
     actionError.value = ''
     const q = [item.artist, item.title].filter(Boolean).join(' ').trim()
     lyricsSearchQuery.value = q

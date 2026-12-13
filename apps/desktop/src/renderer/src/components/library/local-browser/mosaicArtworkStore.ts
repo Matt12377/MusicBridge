@@ -111,16 +111,28 @@ export class MosaicArtworkStore {
   async hydrateVisible(keys: ReadonlyMap<string, string>): Promise<number> {
     const epoch = this.readEpoch
     const entries = [...keys].filter(([key]) => this.needsRead(key)).slice(0, 48)
-    let timer: ReturnType<typeof setTimeout> | undefined
+    if (!entries.length) return 0
+    let openTimer: ReturnType<typeof setTimeout> | undefined
+    let readTimer: ReturnType<typeof setTimeout> | undefined
     let expired = false
+    let completed = false
     let loaded = 0
-    const read = async () => {
-      const db = await this.openDb()
-      if (!db || expired || epoch !== this.readEpoch) return
-      await new Promise<void>((resolve, reject) => {
+    try {
+      let openTimedOut = false
+      const db = await Promise.race([
+        this.openDb(),
+        new Promise<null>(resolve => { openTimer = setTimeout(() => { openTimedOut = true; resolve(null) }, 300) }),
+      ])
+      clearTimeout(openTimer)
+      if (openTimedOut || epoch !== this.readEpoch) return 0
+      if (!db) {
+        completed = true
+        return 0
+      }
+      const read = new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readonly')
         const store = tx.objectStore(STORE_NAME)
-        tx.oncomplete = () => resolve()
+        tx.oncomplete = () => { completed = true; resolve() }
         tx.onabort = tx.onerror = () => reject()
         for (const [key, albumId] of entries) {
           const req = store.get(key)
@@ -135,13 +147,11 @@ export class MosaicArtworkStore {
           }
         }
       })
-    }
-    try {
-      if (entries.length) await Promise.race([read(), new Promise<void>(resolve => { timer = setTimeout(resolve, 120) })])
+      await Promise.race([read, new Promise<void>(resolve => { readTimer = setTimeout(resolve, 180) })])
     } catch { /* 磁盘缓存不可用仍可从资料库读图 */ }
     finally {
-      expired = true; clearTimeout(timer)
-      if (epoch === this.readEpoch) for (const [key] of entries) this.checked.add(key)
+      expired = true; clearTimeout(openTimer); clearTimeout(readTimer)
+      if (completed && epoch === this.readEpoch) for (const [key] of entries) this.checked.add(key)
       if (loaded) this.notify()
     }
     return loaded

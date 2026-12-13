@@ -9,6 +9,7 @@ import type {
   LibraryGovernanceCueSplitJobStatus,
   LibraryGovernanceCueSplitPreview,
   LibraryGovernanceDurationJobStatus,
+  LibraryGovernanceFacetTrackItem,
   LibraryGovernanceFixKind,
   LibraryGovernanceFixPreview,
   LibraryGovernanceFolderAlignPreview,
@@ -246,6 +247,94 @@ function handleCoverPaste(event: ClipboardEvent): void {
 const enginesPanelRef = ref<HTMLElement | null>(null)
 const enginesDrawerOpen = ref(false)
 const webSearchCopiedHint = ref('')
+
+// 单张专辑 / 单曲手动纠错（纯只读查询 + 复用现有私有库封面/歌词/标签弹窗，绝不干扰后台自动流水线）
+const manualLookupOpen = ref(false)
+const manualLookupQuery = ref('')
+const manualLookupLoading = ref(false)
+const manualLookupError = ref('')
+const manualLookupResults = ref<readonly LibraryGovernanceFacetTrackItem[]>([])
+const manualLookupTotal = ref(0)
+let manualLookupSeq = 0
+
+async function runManualLookup(): Promise<void> {
+  const api = window.musicBridge?.libraryGovernance
+  const q = manualLookupQuery.value.trim()
+  if (!api?.listTracksByFacet || !q) {
+    manualLookupResults.value = []
+    manualLookupTotal.value = 0
+    manualLookupError.value = ''
+    return
+  }
+  const seq = ++manualLookupSeq
+  manualLookupLoading.value = true
+  manualLookupError.value = ''
+  try {
+    const page = await api.listTracksByFacet({ query: q, limit: 24, offset: 0 })
+    if (seq !== manualLookupSeq) return
+    manualLookupResults.value = page.items
+    manualLookupTotal.value = page.total
+  } catch (err) {
+    if (seq !== manualLookupSeq) return
+    manualLookupError.value = err instanceof Error ? err.message : '搜索曲库失败，请稍后重试'
+  } finally {
+    if (seq === manualLookupSeq) manualLookupLoading.value = false
+  }
+}
+
+function relativeDirOf(relativePath: string): string {
+  const idx = relativePath.lastIndexOf('/')
+  return idx >= 0 ? relativePath.slice(0, idx) : ''
+}
+
+function openManualCoverCorrection(tr: LibraryGovernanceFacetTrackItem): void {
+  emit('open-cover-picker', {
+    id: `manual-cover:${tr.trackId}`,
+    bucket: 'low-res-artwork',
+    rootId: tr.rootId,
+    relativePath: relativeDirOf(tr.relativePath),
+    title: tr.album || tr.title,
+    artist: tr.artist,
+    album: tr.album,
+    ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
+    reason: '手动替换单张专辑封面（写入 Mousa 私有封面库）',
+    applied: false,
+  })
+}
+
+function openManualLyricsCorrection(tr: LibraryGovernanceFacetTrackItem): void {
+  emit('open-lyrics-modal', {
+    id: `manual-lyrics:${tr.trackId}`,
+    bucket: 'missing-lyrics',
+    trackId: tr.trackId,
+    rootId: tr.rootId,
+    relativePath: tr.relativePath,
+    title: tr.title,
+    artist: tr.artist,
+    album: tr.album,
+    ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
+    reason: '手动替换单曲同步歌词（写入 Mousa 私有歌词库）',
+    applied: false,
+  })
+}
+
+function openManualTagCorrection(tr: LibraryGovernanceFacetTrackItem): void {
+  emit('open-manual-edit', {
+    id: `manual-edit:${tr.trackId}`,
+    bucket: 'missing-metadata',
+    trackId: tr.trackId,
+    rootId: tr.rootId,
+    relativePath: tr.relativePath,
+    title: tr.title,
+    artist: tr.artist,
+    album: tr.album,
+    ...(tr.year !== undefined ? { year: tr.year } : {}),
+    ...(tr.primaryGenre ? { primaryGenre: tr.primaryGenre } : {}),
+    ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
+    reason: '手动编辑单曲标签、年份、版次与流派',
+    applied: false,
+  })
+}
 
 function openWebCoverSearch(site: 'douban' | 'bing' | 'google'): void {
   const q = (props.coverSearchQuery || [props.coverTarget?.artist, props.coverTarget?.album].filter(Boolean).join(' ')).trim()
@@ -1430,6 +1519,66 @@ onMounted(() => {
             @trigger-incremental="backgroundEngines.triggerIncrementalIndex($event)"
             @pick-sacd-extract="backgroundEngines.pickSacdExtractBinary()"
           />
+        </div>
+      </details>
+
+      <!-- 折叠面板 C：单张专辑 / 单曲手动纠错（替换错图封面、错词/无同步歌词、修正单曲标签） -->
+      <details
+        class="mpc-drawer"
+        :open="manualLookupOpen"
+        @toggle="manualLookupOpen = ($event.currentTarget as HTMLDetailsElement).open"
+      >
+        <summary>
+          <span>
+            <strong>单张专辑 / 单曲手动纠错</strong>
+            <small>按歌名、艺人或专辑名检索任意曲目，直接替换错图封面、错词或编辑标签（仅写 Mousa 私有库，不影响后台任务）</small>
+          </span>
+        </summary>
+        <div class="mpc-drawer-body">
+          <form class="gov-detail-controls" @submit.prevent="runManualLookup">
+            <input
+              v-model="manualLookupQuery"
+              type="search"
+              class="gov-search-input"
+              placeholder="输入专辑名、歌手或歌名，回车搜索…"
+            />
+            <button type="submit" class="gov-btn-primary" :disabled="manualLookupLoading || !manualLookupQuery.trim()">
+              {{ manualLookupLoading ? '搜索中…' : '搜索曲库' }}
+            </button>
+          </form>
+          <p v-if="manualLookupError" class="gov-card-hint-warn">{{ manualLookupError }}</p>
+          <div v-else-if="manualLookupResults.length > 0" class="gov-issue-list" style="margin-top: 12px;">
+            <p class="gov-issue-path" style="margin-bottom: 6px;">
+              共匹配 {{ manualLookupTotal.toLocaleString() }} 首（展示前 {{ manualLookupResults.length }} 首）· 点击右侧按钮可随时替换错图或纠错歌词
+            </p>
+            <div v-for="tr in manualLookupResults" :key="tr.trackId" class="gov-issue-row">
+              <div class="gov-issue-main">
+                <div class="gov-issue-title-line">
+                  <span v-if="tr.audioFormat" class="gov-fmt-badge">{{ tr.audioFormat }}</span>
+                  <strong class="gov-issue-name">{{ tr.title }}</strong>
+                  <span class="gov-dim-badge">{{ tr.artist }}</span>
+                  <span v-if="tr.album" class="gov-dim-badge">{{ tr.album }}</span>
+                  <span v-if="tr.year" class="gov-dim-badge">{{ tr.year }}</span>
+                </div>
+                <p class="gov-issue-path">{{ tr.relativePath }}</p>
+              </div>
+              <div class="gov-issue-actions">
+                <button type="button" class="gov-btn-subtle" @click="openManualCoverCorrection(tr)">换封面</button>
+                <button type="button" class="gov-btn-subtle" @click="openManualLyricsCorrection(tr)">换歌词</button>
+                <button type="button" class="gov-btn-ghost" @click="openManualTagCorrection(tr)">改标签</button>
+                <button
+                  type="button"
+                  class="gov-btn-ghost"
+                  @click="emit('reveal-in-finder', { rootId: tr.rootId, relativePath: tr.relativePath })"
+                >
+                  Finder
+                </button>
+              </div>
+            </div>
+          </div>
+          <p v-else-if="manualLookupQuery.trim() && !manualLookupLoading" class="gov-issue-path" style="margin-top: 10px;">
+            未找到匹配曲目，请尝试更换关键词（支持歌名、艺人名或专辑名）。
+          </p>
         </div>
       </details>
     </section>

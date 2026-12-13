@@ -192,3 +192,42 @@ test('仅相同签名与解析器可沿用确定失败，缺文件和暂时失�
   }
 });
 
+import { mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+test('磁盘账本绑定缓存随追加即时失效，无 fpcalc 时仅筛选待补歌词项，补充无损格式识别', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'mousa-bindings-cache-'));
+  const file = path.join(dir, 'collection.v1.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('create table local_catalog_ledger(operation text,request text)');
+    const put = db.prepare('insert into local_catalog_ledger values(?,?)');
+    const encode = (key: string, active: boolean) => JSON.stringify({
+      kind: 'chunk', recordKind: 'binding', key,
+      payload: Buffer.from(JSON.stringify({ active })).toString('base64'),
+    });
+    put.run('local-library-management-v1', encode('r1', true));
+    const first = libraryBindings(db);
+    assert.deepEqual([...first], [['r1', true]]);
+    first.set('r1', false); // 外部修改不得污染缓存
+    assert.deepEqual([...libraryBindings(db)], [['r1', true]]);
+    put.run('local-library-management-v1', encode('r1', false));
+    put.run('local-library-management-v1', encode('r2', true));
+    assert.deepEqual([...libraryBindings(db)], [['r1', false], ['r2', true]]);
+  } finally { db.close(); }
+
+  const state = new DatabaseSync(':memory:');
+  try {
+    state.exec("CREATE TABLE work(id TEXT,version TEXT,priority INTEGER,words BLOB,lyric INTEGER,checked INTEGER,retry INTEGER);CREATE INDEX by_priority ON work(checked,priority,retry)");
+    state.prepare("INSERT INTO work VALUES('done_lyr','v',1,NULL,1,0,0)").run();
+    state.prepare("INSERT INTO work VALUES('need_lyr','v',1,NULL,0,0,0)").run();
+    assert.equal(nextRecognitionTarget(state, 1000, 1, true)?.id, 'need_lyr');
+    state.exec("UPDATE work SET lyric=1 WHERE id='need_lyr'");
+    assert.equal(nextRecognitionTarget(state, 1000, 1, true), undefined);
+  } finally { state.close(); }
+
+  for (const fmt of ['WV', 'TTA', 'TAK', 'PCM']) assert.equal(knownLosslessFormat(fmt), true);
+  assert.equal(knownLosslessFormat('WAV'), false);
+});
+

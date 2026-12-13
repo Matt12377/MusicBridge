@@ -142,7 +142,7 @@ export function createMobileConnectionSettings(options: {
     }
     })();
     stopFlight = pending;
-    void pending.then(() => { if (stopFlight === pending) stopFlight = undefined; }, () => {});
+    void pending.finally(() => { if (stopFlight === pending) stopFlight = undefined; }).catch(() => {});
     return pending;
   }
   async function start(): Promise<void> {
@@ -252,7 +252,7 @@ export function createMobileConnectionSettings(options: {
       })();
       if (!stopFlight) {
         stopFlight = cleanup;
-        void cleanup.then(() => { if (stopFlight === cleanup) stopFlight = undefined; }, () => {});
+        void cleanup.finally(() => { if (stopFlight === cleanup) stopFlight = undefined; }).catch(() => {});
       }
       await cleanup; if (generation === epoch) state = 'failed'; return busy();
     }
@@ -333,14 +333,16 @@ export function createMobileConnectionSettings(options: {
         if (!item?.member || item.member!==previous || member===previous || !snapshot.members.some(m=>m.id===member)) return busy()
         // 保持设备配对与音乐库，先等旧的请求和播放资源完全关闭，再更新归属。
         state='closing'
-        await stop()
         try {
+          await stop()
           if (closing) return busy()
           family.transfer(device,deviceEpoch,revision,previous,member)
         } finally {
           if (!closing && pref.enabled) {
             try { await start() }
             catch { state='failed'; if (waitingForHost) scheduleRecovery(); throw new Error('请刷新设备并核对手机服务状态') }
+          } else if (!closing && !pref.enabled) {
+            state='off'
           }
         }
       })

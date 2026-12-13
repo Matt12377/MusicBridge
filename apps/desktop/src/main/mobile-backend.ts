@@ -112,7 +112,7 @@ export function createMobileBackend(options: {
       const task = Promise.all([playback?.revokeDevice(deviceId), contentPort?.invalidateDevice(deviceId)]).then(() => undefined);
       const pending = revocations.get(deviceId) ?? new Set<Promise<void>>();
       pending.add(task); revocations.set(deviceId, pending);
-      void task.then(() => { pending.delete(task); if (!pending.size) revocations.delete(deviceId); }, () => {});
+      void task.finally(() => { pending.delete(task); if (!pending.size) revocations.delete(deviceId); }).catch(() => {});
     } });
   const awaitRevocation = async (deviceId: string): Promise<void> => { await Promise.all([...(revocations.get(deviceId) ?? [])]); };
   const auth: MobileAuthService = { ...rawAuth,
@@ -436,6 +436,8 @@ export function createMobileBackend(options: {
           providerState = 'unavailable';
         }
         if (contentScope?.providerEpoch === null) providerState = 'loginRequired';
+      } else if (contentPort) {
+        providerState = 'unavailable';
       }
       const contentState = contentPort ? contentScope ? 'ready' as const : 'unavailable' as const : 'unsupported' as const;
       const body: MobileUIContentCapabilities = { version: '1.0.0', addedAlbums: contentState,
