@@ -81,17 +81,16 @@ function coreRead(raw: SourceRead, request: Extract<MobileOwnerSourceRequest, { 
   });
 }
 
-test('M57 原Source真实FD与两次Worker入站保留13个guard，仅枚举两个外来64KiB原件', { timeout: 20_000 }, async t => {
+test('M57 原Source真实FD逐块复查授权、修订和命名文件，两次Worker入站，仅枚举两个外来64KiB原件', { timeout: 20_000 }, async t => {
   const f = await fixture(t), totals = { owner: 0, core: 0, main: 0 }, copies: boolean[] = [], brands: (number | null)[] = [], sequences: string[] = [];
+  const verify = ['facts', 'catalog', 'scan', 'root'];
+  const required = [...verify, ...verify, 'named', 'read', 'named', ...verify, ...verify];
   for (let index = 0; index < 4; index++) {
     const request = { ...SOURCE_REQUEST, handle: f.selection.resourceId, start: index * 65536 };
     const source = await f.owner.send<OwnerPacket>({ request }); assert.equal(source.kind, 'owner-read');
     assert.equal(source.result.kind, 'mobile-source-read'); assert.deepEqual(Buffer.from(source.result.bytes), f.data.subarray(request.start, request.start + 65536));
     assert.equal(ownedSourceByteLength(source.result.bytes, 65536), null, 'Owner品牌不能跨真实IPC');
-    assert.equal(source.events.filter(value => value === 'facts').length, 15);
-    assert.equal(source.events.filter(value => value === 'selected').length, 15);
-    assert.equal(source.events.filter(value => value === 'named').length, 4);
-    assert.equal(source.events.filter(value => value === 'read').length, 1);
+    assert.deepEqual(source.events, required, '每块读取前后必须复核票据、目录、扫描、根和命名文件，修订不变才可复用选择');
     const core = coreRead(source.result, request, f.datasetId), expected = sha(source.result.bytes);
     const main = await f.main.send<MainPacket>({ response: core.value.response, call: core.value.call });
     assert.equal(main.kind, 'main-read'); assert.equal(main.before, null); assert.equal(main.after, 65536);
@@ -101,11 +100,11 @@ test('M57 原Source真实FD与两次Worker入站保留13个guard，仅枚举两�
     sequences.push(sha(Buffer.from(JSON.stringify(source.events))));
   }
   console.log(JSON.stringify({ schema: 'mb.mac57.synthetic-source-enumeration.v1', blocks: 4, totals, scans: totals.owner + totals.core + totals.main,
-    ticketFacts: 60, selections: 60, namedVerify: 16, actualFdReads: 4, realIpcBoundaries: 2, sequences, claim: '合成行为计数，不是手机SLA' }));
+    ticketFacts: 16, catalogChecks: 16, scanChecks: 16, rootChecks: 16, selections: 0, namedVerify: 8, actualFdReads: 4, realIpcBoundaries: 2, sequences, claim: '合成行为计数，不是手机SLA' }));
   assert.deepEqual(totals, { owner: 0, core: 4, main: 4 });
   assert.deepEqual(copies, [true, true, true, true], '完整入站后必须拥有独立副本');
   assert.deepEqual(brands, [65536, 65536, 65536, 65536], '只有原Source自己的新存储取得同realm资格');
-  assert.deepEqual(sequences, Array(4).fill('14d37d23b7d61d7d4764059faaffd06d8689ac5a6e937f1007f03c01178e7fea'), '原15轮fresh闭环、4轮命名检查与read顺序保持');
+  assert.deepEqual(sequences, Array(4).fill(sha(Buffer.from(JSON.stringify(required)))));
   const eofRequest = { ...SOURCE_REQUEST, handle: f.selection.resourceId, start: f.data.length };
   const eof = await f.owner.send<OwnerPacket>({ request: eofRequest });
   assert.equal(eof.result.kind, 'mobile-source-read'); assert.equal(eof.result.bytes.byteLength, 0);
@@ -116,12 +115,12 @@ test('M57 原Source真实FD与两次Worker入站保留13个guard，仅枚举两�
 });
 
 test('M57 新存储形状资格不代表事实或物理身份，撤权/原文件变化仍拒绝而无字节发布', { timeout: 20_000 }, async t => {
-  for (const change of ['facts', 'physical'] as const) await t.test(change, async child => {
+  for (const change of ['facts', 'physical', 'selection'] as const) await t.test(change, async child => {
     const f = await fixture(child), request = { ...SOURCE_REQUEST, handle: f.selection.resourceId, start: 0 };
     const before = await f.owner.send<OwnerPacket>({ request }); assert.equal(before.result.kind, 'mobile-source-read');
     if (change === 'facts') f.fence.revoke();
-    else { const changed = Buffer.from(f.data); changed[100] = changed[100]! ^ 255; await writeFile(f.filename, changed, { mode: 0o600 }); }
-    const failed = await f.owner.send<{ result: { kind: string; code: string; status: number } }>({ request: { ...request, start: 65536 } });
+    else if (change === 'physical') { const changed = Buffer.from(f.data); changed[100] = changed[100]! ^ 255; await writeFile(f.filename, changed, { mode: 0o600 }); }
+    const failed = await f.owner.send<{ result: { kind: string; code: string; status: number } }>({ changeSelection: change === 'selection', request: { ...request, start: 65536 } });
     assert.equal(failed.result.kind, 'mobile-error'); assert.equal(failed.result.status, 409); assert.equal(failed.result.code, 'SOURCE_CHANGED');
     assert.equal(Object.hasOwn(failed.result, 'bytes'), false);
     await f.owner.close(); await f.main.close(); assert.equal(f.fence.references, 0);

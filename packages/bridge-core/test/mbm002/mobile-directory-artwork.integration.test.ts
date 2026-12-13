@@ -25,7 +25,7 @@ function failure(value: MobileOwnerArtworkSnapshot | MobileOwnerCatalogSnapshot 
   assert.deepEqual(Reflect.ownKeys(value).sort(), ['code', 'kind', 'outcome', 'retryable', 'status']);
 }
 
-// 真实扫描/Owner/显示许可/Source FD及JPEG；Main边界只逐字验证copies后回传同JPEG，不证明Native解码。
+// 真实扫描/Owner/显示许可/Source FD及JPEG；验证真实工作线程生成的显示图及原图各自的固定摘要。
 test('MBM扫描目录衔接：真实外置JPEG异步冷读保持手机封面身份及目录修订，错组与旧修订拒绝且quiet', async t => {
   const f = await directoryFixture(t, { withArtwork: true }), expected = f.artwork; assert.ok(expected);
   f.assertNoEditions(); f.assertQuiet();
@@ -50,9 +50,13 @@ test('MBM扫描目录衔接：真实外置JPEG异步冷读保持手机封面身�
   const result = artwork(await pending), measured = expected.metrics();
   assert.equal(result.datasetId, f.datasetId); assert.equal(result.ownerEpoch, f.ownerEpoch); assert.equal(result.artworkId, selected.artworkId);
   assert.equal(result.libraryRevision, initial.libraryRevision); assert.equal(result.contentType, 'image/jpeg'); assert.match(result.selectionRevision, /^ar:[0-9a-f]{64}$/u);
-  assert.equal(Object.getPrototypeOf(result.bytes), Uint8Array.prototype); assert.deepEqual(Buffer.from(result.bytes), expected.bytes);
-  assert.equal(createHash('sha256').update(result.bytes).digest('hex'), expected.sha256);
-  assert.equal(measured.normalizes, 1); assert.ok(measured.coverBodyReads >= 1); assert.equal(measured.coverBodyBytes, expected.bytes.length);
+  assert.equal(Object.getPrototypeOf(result.bytes), Uint8Array.prototype);
+  assert.equal(expected.bytes.length, 960);
+  assert.equal(createHash('sha256').update(expected.bytes).digest('hex'), expected.sha256);
+  assert.equal(result.bytes.length, 930);
+  assert.equal(createHash('sha256').update(result.bytes).digest('hex'), '01f0e1319edd4387fef5a2a4227d3a1ec016768b6f78a88723ceb2baca296455');
+  assert.equal(measured.normalizes, 0, '独立工作线程处理显示图，不能再经旧 Main 投影重复处理');
+  assert.ok(measured.coverBodyReads >= 1); assert.equal(measured.coverBodyBytes, expected.bytes.length);
   assert.ok(measured.displayGranted >= 1); assert.equal(measured.displayGranted, measured.displayReleased); assert.ok(measured.maximumPermits <= 2);
   assert.ok(measured.actualCoverBodyHandles >= 1); assert.equal(measured.verifiedClosedCoverHandles, measured.actualCoverBodyHandles);
   f.assertQuiet(); f.assertReadonly(); await f.assertOriginals();

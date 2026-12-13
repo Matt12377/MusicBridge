@@ -1,3 +1,4 @@
+import { classifiedAlbumKey, inferDirectoryRelease, recoverAdvertisedArtist, type DirectoryRelease, type ReleaseEvidence } from './release-classification.js'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import * as dto from '@music-bridge/contracts'
@@ -121,8 +122,28 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
   for (const link of snapshot.editionLinks) if (link.active) { const links = linksByTrack.get(link.trackId) ?? []; links.push(link); linksByTrack.set(link.trackId, links) }
   const drafts = new Map<string, Draft>(), byDirectory = new Map<string, Set<string>>(), byAsset = new Map<string, Set<string>>()
   const directoryKey = (rootId: string, directory: string): string => JSON.stringify([rootId, directory])
+  const evidence = new Map<string, ReleaseEvidence[]>(), excluded = new Set<string>()
+  for (const fact of snapshot.tracks) {
+    const { track, asset, metadata } = fact.summary
+    const directory = parent(fact.relative), key = directoryKey(asset.libraryRootId, directory)
+    if (!directory || !roots.has(asset.libraryRootId) || excluded.has(key)) continue
+    const rows = evidence.get(key) ?? []
+    if (linksByTrack.has(track.id) || rows.length >= 200 || metadata.album !== fact.rawMetadata.album
+      || metadata.artist !== fact.rawMetadata.artist || metadata.albumArtist !== fact.rawMetadata.albumArtist) {
+      excluded.add(key); evidence.delete(key); continue
+    }
+    rows.push([fact.relative, metadata.album ?? null, metadata.artist ?? null, metadata.albumArtist ?? null,
+      ordinal(metadata.track), ordinal(metadata.disc), metadata.title ?? null, JSON.stringify(rawVersion(fact))])
+    evidence.set(key, rows)
+  }
+  const plans = new Map<string, DirectoryRelease>()
+  for (const [key, rows] of evidence) {
+    const plan = inferDirectoryRelease(parent(rows[0]![0]), rows)
+    if (plan) plans.set(key, plan)
+  }
   function draft(rootId: string, directory: string | null, edition: dto.AlbumEdition | null, identityTitle = '', version: readonly string[] = []): Draft {
-    const id = edition ? localEditionAlbumKey(rootId, edition.id) : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
+    const plan = directory ? plans.get(directoryKey(rootId, directory)) : undefined
+    const id = edition ? localEditionAlbumKey(rootId, edition.id) : plan ? classifiedAlbumKey(rootId, directory!, plan.title) : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
     let value = drafts.get(id)
     if (!value) { value = { id, rootId, directory, edition, identityTitle, members: [], memberIds: new Set(), issues: [], rejectedFiles: [], revisions: [], cueAssets: new Set(), failedNameDirectories: new Set(), unsplitCue: false, nameFailed: false, readFailed: false }; drafts.set(id, value) }
     return value
@@ -174,13 +195,15 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
     const ordered = value.members.map(member => ({ ...member, disc: member.link?.disc ?? ordinal(member.fact.summary.metadata.disc), trackNumber: member.link?.trackNumber ?? ordinal(member.fact.summary.metadata.track) }))
       .sort((left, right) => (left.disc ?? Number.MAX_SAFE_INTEGER) - (right.disc ?? Number.MAX_SAFE_INTEGER) || (left.trackNumber ?? Number.MAX_SAFE_INTEGER) - (right.trackNumber ?? Number.MAX_SAFE_INTEGER)
         || (left.link?.sequence ?? Number.MAX_SAFE_INTEGER) - (right.link?.sequence ?? Number.MAX_SAFE_INTEGER) || left.fact.relative.localeCompare(right.fact.relative, 'en', { numeric: true }) || left.fact.summary.track.id.localeCompare(right.fact.summary.track.id))
-    const distinctArtists = [...new Set(ordered.map(member => member.fact.summary.metadata.artist?.trim()).filter((artist): artist is string => !!artist))]
+    const plan = value.directory ? plans.get(directoryKey(value.rootId, value.directory)) : undefined
+    const distinctArtists = plan ? [plan.owner] : [...new Set(ordered.map(({fact}) =>
+      recoverAdvertisedArtist(fact.relative, fact.summary.metadata.artist?.trim() ?? '', fact.summary.metadata.albumArtist)).filter(Boolean))]
     // 卡片只作摘要；多艺人标记不改变任何逐轨元数据或发行身份。
     const artists = distinctArtists.length > 32 ? ['多位艺人'] : distinctArtists
     const titleCandidates = [...new Set(ordered.map(member => member.fact.summary.metadata.album?.trim()).filter(Boolean))]
-    const title = value.edition?.title ?? (value.directory === '' ? ordered.length ? '散落音频' : '根目录待处理记录' : titleCandidates.length === 1 ? titleCandidates[0]! : value.identityTitle || basename(value.directory ?? '') || '来源目录')
+    const title = value.edition?.title ?? plan?.title ?? (value.directory === '' ? ordered.length ? '散落音频' : '根目录待处理记录' : titleCandidates.length === 1 ? titleCandidates[0]! : value.identityTitle || basename(value.directory ?? '') || '来源目录')
     const years = [...new Set(ordered.map(member => member.fact.summary.metadata.year?.trim()).filter((year): year is string => !!year))]
-    const versions = [...new Set(ordered.flatMap(member => rawVersion(member.fact)))]
+    const versions = plan ? JSON.parse(plan.versions) as string[] : [...new Set(ordered.flatMap(member => rawVersion(member.fact)))]
     const versionDescription = value.edition?.edition || versions.join(' · ') || null
     const versionLabel = versionDescription === null || dto.isLocalCatalogText(versionDescription) ? versionDescription : '多个版本'
     const states = ordered.map(member => member.fact.artworkState ?? (member.fact.hasArtwork ? 'available' : 'missing'))

@@ -692,3 +692,79 @@ test('prepare超时保存原失败回执，迟到handle保持原flight直到实�
   f.sources.releaseGate.resolve(); await closing;
   assert.equal(f.sources.handles.size, 0); assert.equal(f.sources.releases, 1); assert.equal(f.actor.resourceSnapshot().preparing, 0);
 });
+
+for (const fault of ['unknown-committed', 'unknown-missing'] as const) test('到期维护保存丢失回执，必须由下次前台请求精确核对且不重发原写入 '+fault, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture(t, { sessionTtlMs: 1_000, resourceTtlMs: 1_000, ticketTtlMs: 1_000,
+    maximumResourceLifetimeMs: 1_000, orphanResourceMs: 1_000 });
+  await call(f.actor, 'createSession', request('createSession', { clientInstanceId: 'old-client' }, undefined, undefined, 'old-issue'));
+  const saves = f.persistence.saves;
+  f.persistence.next = fault;
+  f.advance(1_001); t.mock.timers.tick(1_000);
+  await until(() => f.actor.resourceSnapshot().pendingPersistence);
+  await new Promise<void>(done => setImmediate(done));
+  t.mock.timers.tick(5_000);
+  assert.equal(f.persistence.saves, saves + 1);
+  const next = () => call(f.actor, 'createSession', request('createSession', { clientInstanceId: 'next-client' }, undefined, undefined, 'next-issue'));
+  if (fault === 'unknown-missing') {
+    await code(next(), 'BUSY', 503);
+    assert.equal(f.persistence.saves, saves + 1);
+    assert.equal(f.actor.resourceSnapshot().pendingPersistence, true);
+  } else {
+    assert.equal((await next()).status, 201);
+    assert.equal(f.actor.resourceSnapshot().pendingPersistence, false);
+    assert.equal(f.persistence.saves, saves + 2);
+  }
+});
+
+
+for (const fault of ['unknown-committed', 'unknown-missing'] as const) test('带在用媒体的到期回执迟到不应毒化后续播放，仍须逐项读回 '+fault, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture(t, { sessionTtlMs: 1_000, resourceTtlMs: 1_000, ticketTtlMs: 1_000,
+    maximumResourceLifetimeMs: 1_000, orphanResourceMs: 1_000 });
+  const session = await createSession(f.actor);
+  await ready(f.actor, session);
+  assert.equal(f.sources.handles.size, 1);
+  const saves = f.persistence.saves;
+  f.persistence.next = fault;
+  f.advance(1_001); t.mock.timers.tick(1_000);
+  await until(() => f.actor.resourceSnapshot().pendingPersistence);
+  await new Promise<void>(done => setImmediate(done));
+  t.mock.timers.tick(3_000);
+  assert.equal(f.persistence.saves, saves + 1);
+  const next = () => call(f.actor, 'createSession', request('createSession', { clientInstanceId: 'next' }, undefined, undefined, 'new-client'));
+  if (fault === 'unknown-missing') {
+    await code(next(), 'BUSY', 503);
+    assert.equal(f.persistence.saves, saves + 1);
+    assert.equal(f.actor.resourceSnapshot().pendingPersistence, true);
+  } else {
+    assert.equal((await next()).status, 201);
+    assert.equal(f.actor.resourceSnapshot().pendingPersistence, false);
+    await until(() => f.sources.handles.size === 0);
+    assert.equal(f.persistence.saves, saves + 2);
+  }
+});
+
+for (const fault of ['not-sent','unknown-missing'] as const) test('纯到期保存故障恢复且释放旧媒体 '+fault, async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture(t, { sessionTtlMs: 1_000, resourceTtlMs: 1_000, ticketTtlMs: 1_000,
+    maximumResourceLifetimeMs: 1_000, orphanResourceMs: 1_000 });
+  const session = await createSession(f.actor);
+  await ready(f.actor, session);
+  const saves = f.persistence.saves;
+  f.persistence.next = fault;
+  f.advance(1_001); t.mock.timers.tick(1_000);
+  await until(() => f.persistence.saves > saves);
+  await new Promise<void>(done => setImmediate(done));
+  const next = () => call(f.actor, 'createSession', request('createSession', { clientInstanceId: 'next' }, undefined, undefined, 'new-client'));
+  if (fault === 'unknown-missing') {
+    await code(next(), 'BUSY', 503);
+    await code(next(), 'BUSY', 503);
+    assert.equal(f.persistence.saves, saves + 1);
+  }
+  f.advance(2_000); t.mock.timers.tick(1_000);
+  assert.equal((await next()).status, 201);
+  await until(() => f.sources.handles.size === 0);
+  assert.equal(f.actor.resourceSnapshot().pendingPersistence, false);
+  assert.equal(f.persistence.saves, saves + 3);
+});

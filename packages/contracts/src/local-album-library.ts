@@ -1,7 +1,9 @@
+import { isLocalLyricsSafeText, LOCAL_LYRICS_LIMITS } from './local-library-lyrics.js'
+import { isLocalCatalogRevision } from './local-catalog.js'
 import type { LocalArtworkImage } from './local-artwork.js';
-import type { LocalLibraryTrackDetail } from './local-catalog.js';
+import type { LocalLibraryTrackDetail, LocalMetadata } from './local-catalog.js';
 
-/** 沿用 CoverDrop 分类身份；parse-failed 专指 AI 名称增强失败，取消或未运行不计入。 */
+/** 兼容历史分类身份；parse-failed 专指 AI 名称增强失败，取消或未运行不计入。 */
 export const LOCAL_ALBUM_STATUSES = ['missing-artwork', 'has-artwork', 'cue-unsplit', 'metadata-issue', 'parse-failed', 'loose-audio', 'track-named-audio', 'missing-lyrics'] as const
 export type LocalAlbumStatus = typeof LOCAL_ALBUM_STATUSES[number]
 export const LOCAL_ALBUM_AUDIO_FORMATS = ['dsd', 'hires', 'flac', 'wav', 'alac', 'aiff', 'ape', 'wv', 'lossy'] as const
@@ -61,6 +63,8 @@ export interface LocalAlbumVersionedPage {
 
 /** 保留原轨道、资产、元数据及版本事实，界面只向旧入口发出 facts.track.id。 */
 export interface LocalAlbumTrackItem {
+  /** 只读归类结果。来源、人工覆盖和写回前置条件始终读取 facts。 */
+  displayMetadata?: LocalMetadata
   plainSidecar?: boolean
   lyricsPresence?: 'unknown' | 'false' | 'true'
   facts: LocalLibraryTrackDetail
@@ -70,12 +74,15 @@ export interface LocalAlbumTrackItem {
   statuses: readonly LocalAlbumStatus[]
 }
 export interface LocalAlbumTrackQuery {
+  /** 只允许显式预览当前发行的单一曲目。原分页不会读取或携带歌词。 */
+  lyricsFor?: { trackId: string; revision: string; fileRevision: string }
   albumKey: string
   rootId: string
   offset: number
   limit: number
 }
 export interface LocalAlbumTrackPage extends LocalAlbumTrackQuery {
+  lyricsText?: string
   album: LocalAlbumSummary
   total: number
   hasMore: boolean
@@ -118,7 +125,7 @@ export interface LocalAlbumReadPort {
 
 
 import { isCollectionId } from './collection.js';
-import { isLocalCatalogText, isLocalLibraryTrackDetail } from './local-catalog.js';
+import { isLocalCatalogText, isLocalLibraryTrackDetail, isLocalMetadata } from './local-catalog.js';
 import { isLocalArtworkImage } from './local-artwork.js';
 
 const filters = ['all', ...LOCAL_ALBUM_STATUSES] as const
@@ -185,14 +192,25 @@ export function isLocalAlbumPage(value: unknown, request: LocalAlbumQuery): valu
     && payloadBound(value)
 }
 export function isLocalAlbumTrackItem(value: unknown): value is LocalAlbumTrackItem {
-  return closed(value, ['facts', 'disc', 'trackNumber', 'sequence', 'statuses'], ['lyricsPresence','plainSidecar']) && (value.plainSidecar === undefined || typeof value.plainSidecar === 'boolean') && isLocalLibraryTrackDetail(value.facts)
+  return closed(value, ['facts', 'disc', 'trackNumber', 'sequence', 'statuses'], ['lyricsPresence','plainSidecar','displayMetadata'])
+    && (!Object.hasOwn(value, 'displayMetadata') || isLocalMetadata(value.displayMetadata)) && (value.plainSidecar === undefined || typeof value.plainSidecar === 'boolean') && isLocalLibraryTrackDetail(value.facts)
     && (!Object.hasOwn(value, 'lyricsPresence') || ['unknown','false','true'].includes(String(value.lyricsPresence)))
     && (value.disc === null || natural(value.disc, 1_000_000) && value.disc > 0)
     && (value.trackNumber === null || natural(value.trackNumber, 1_000_000) && value.trackNumber > 0)
     && natural(value.sequence) && statuses(value.statuses)
 }
 export function isLocalAlbumTrackPage(value: unknown, request: LocalAlbumTrackQuery, expectedAlbum: LocalAlbumSummary): value is LocalAlbumTrackPage {
-  if (!closed(value, ['albumKey', 'rootId', 'offset', 'limit', 'album', 'total', 'hasMore', 'items'])) return false
+  if (!closed(value, ['albumKey', 'rootId', 'offset', 'limit', 'album', 'total', 'hasMore', 'items'], ['lyricsFor','lyricsText'])) return false
+  if (request.lyricsFor) {
+    const target = request.lyricsFor
+    if (!isLocalAlbumTrackQuery(request) || !closed(value.lyricsFor,['trackId','revision','fileRevision'])
+      || value.lyricsFor.trackId !== target.trackId || value.lyricsFor.revision !== target.revision || value.lyricsFor.fileRevision !== target.fileRevision
+      || !isLocalAlbumSummary(value.album) || value.album.revision !== target.revision
+      || !dense(value.items, 1) || value.items.length !== 1 || !isLocalAlbumTrackItem(value.items[0])
+      || value.items[0].facts.track.id !== target.trackId || value.items[0].facts.asset.fileRevision !== target.fileRevision
+      || value.items[0].facts.track.segment !== null) return false
+    if (Object.hasOwn(value,'lyricsText') && (!isLocalLyricsSafeText(value.lyricsText, LOCAL_LYRICS_LIMITS.bodyBytes, true) || !value.lyricsText.trim())) return false
+  } else if (Object.hasOwn(value,'lyricsFor') || Object.hasOwn(value,'lyricsText')) return false
   if (!isLocalAlbumSummary(value.album)) return false
   const album = value.album
   return value.albumKey === request.albumKey && value.rootId === request.rootId && value.offset === request.offset && value.limit === request.limit
@@ -251,7 +269,10 @@ export function isLocalAlbumVersionedPage(value: unknown, request: LocalAlbumQue
     && isLocalAlbumPage(value.page, request) && payloadBound(value);
 }
 export function isLocalAlbumTrackQuery(value: unknown): value is LocalAlbumTrackQuery {
-  return closed(value, ['albumKey','rootId','offset','limit']) && opaqueIdentity(value.albumKey) && isCollectionId(value.rootId) && natural(value.offset) && natural(value.limit, 200) && value.limit > 0;
+  return closed(value, ['albumKey','rootId','offset','limit'], ['lyricsFor'])
+    && (!Object.hasOwn(value,'lyricsFor') || value.limit === 1 && closed(value.lyricsFor,['trackId','revision','fileRevision'])
+      && isCollectionId(value.lyricsFor.trackId) && revision(value.lyricsFor.revision) && isLocalCatalogRevision(value.lyricsFor.fileRevision))
+    && opaqueIdentity(value.albumKey) && isCollectionId(value.rootId) && natural(value.offset) && natural(value.limit, 200) && value.limit > 0;
 }
 export function isLocalAlbumArtworkRequest(value: unknown): value is LocalAlbumArtworkRequest {
   return closed(value, ['albumKey','rootId','editionId','representativeTrackId','revision'], ['refresh','variant'])
@@ -280,7 +301,9 @@ export function isLocalAlbumCommandResult<C extends LocalAlbumCommand>(command: 
       return isLocalAlbumVersionedPage(value, { query: page.query, rootId: page.rootId, filter: page.filter, offset: page.offset, limit: page.limit });
     }
     case 'localAlbum.tracks': {
-      const request = { albumKey: row.albumKey, rootId: row.rootId, offset: row.offset, limit: row.limit };
+      // 通用回包校验也要保留单曲身份。各调用端随后仍须与发起时的原请求比对。
+      const request = { albumKey: row.albumKey, rootId: row.rootId, offset: row.offset, limit: row.limit,
+        ...(Object.hasOwn(row, 'lyricsFor') ? { lyricsFor: row.lyricsFor } : {}) };
       return isLocalAlbumTrackQuery(request) && isLocalAlbumSummary(row.album) && isLocalAlbumTrackPage(value, request, row.album);
     }
     case 'localAlbum.artwork': {

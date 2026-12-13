@@ -36,6 +36,7 @@ interface SourceBinding {
   prepared: MobileOwnerSourceResult | null; releasing: boolean; quiet: Promise<void> | null;
 }
 export interface MobileContentRuntimeOptions {
+  memberDomain?: string;
   owner: DatasetOwnerEndpoint;
   netease: NeteaseMobileReadPort;
   streamFetch?: GatewayFetch;
@@ -172,7 +173,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
     current(signal); mirror(scope, stage);
     const account = await mobileCapabilityAsync('core.assert.account', () => ready(signal).actual.account.current(signal));
     current(signal); mirror(scope, stage);
-    const accountDomain = account?.accountDomain ?? `local:${scope.datasetId}`;
+    const accountDomain = account?.accountDomain ?? options.memberDomain ?? `local:${scope.datasetId}`;
     if (scope.accountDomain !== accountDomain || scope.providerEpoch !== (account?.providerEpoch ?? null)) throw changed();
   }
   const fence = async (scope: Scope, stage: 'acquire' | 'lease') => {
@@ -184,7 +185,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
     if (principal.serverId !== state.identity.serverId || principal.datasetId !== state.identity.datasetId) throw changed();
     const account = await mobileCapabilityAsync('core.scope.account.first', () => state.actual.account.current(signal)); current(signal);
     const scope = captureMobileContentScope({ ...principal, ownerEpoch: state.identity.ownerEpoch,
-      accountDomain: account?.accountDomain ?? `local:${state.identity.datasetId}`,
+      accountDomain: account?.accountDomain ?? options.memberDomain ?? `local:${state.identity.datasetId}`,
       providerEpoch: account?.providerEpoch ?? null });
     await mobileCapabilityAsync('core.scope.queue', () => serialScope(async () => {
       current(signal);
@@ -194,7 +195,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
         || previous.deviceEpoch === scope.deviceEpoch && previous.accessGeneration > scope.accessGeneration)) throw changed();
       if (!previous && scopes.size >= 32) throw new MobileServiceError(429, 'BUSY');
       const latest = await mobileCapabilityAsync('core.scope.account.second', () => state.actual.account.current(signal)); current(signal);
-      if ((latest?.accountDomain ?? `local:${scope.datasetId}`) !== scope.accountDomain
+      if ((latest?.accountDomain ?? options.memberDomain ?? `local:${scope.datasetId}`) !== scope.accountDomain
         || (latest?.providerEpoch ?? null) !== scope.providerEpoch) throw changed();
       if (!previous || !sameMobileContentScope(previous, scope)) {
         await mobileCapabilityAsync('core.scope.owner.update', () => result({ action: 'updateScope', scope }, 'content-scope-updated', signal));
@@ -523,7 +524,7 @@ export function createMobileContentRuntime(options: MobileContentRuntimeOptions)
         await mobileCapabilityAsync('core.initialize.owner.initialize', () => result({ action: 'initialize', serverId: input.serverId, datasetId: input.datasetId, key: ownerKey }, 'content-initialized', signal));
       } finally { ownerKey.fill(0); }
       mobileCapabilitySync('core.initialize.assemble', () => {
-        actual = createActualMobileNeteasePorts({ client: options.netease, serverId: input.serverId,
+        actual = createActualMobileNeteasePorts({ ...(options.memberDomain ? {memberDomain:options.memberDomain} : {}), client: options.netease, serverId: input.serverId,
           datasetId: input.datasetId, ownerEpoch: binding.epoch, identityKey32: child('PROVIDER_IDENTITY'), assertCurrent: fence,
           ...(options.streamFetch ? { fetch: options.streamFetch } : { recommendedConcurrency: 6, chartsConcurrency: 8 }),
           ...(options.artworkFetch ? { artworkFetch: options.artworkFetch } : {}),

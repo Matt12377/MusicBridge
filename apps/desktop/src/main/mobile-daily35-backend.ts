@@ -34,6 +34,8 @@ export interface MobileDaily35Backend {
 }
 
 export interface MobileDaily35Port {
+  prepareMember?(member: string): Promise<void>;
+  memberAccount?(): Promise<boolean>;
   matchLyrics?(req: import('@music-bridge/contracts').IpcCommandPayloads['lyrics.mobileMatch']): Promise<import('@music-bridge/contracts').IpcCommandResults['lyrics.mobileMatch']>;
   control?(body: Record<string, unknown>, principal: MobilePrincipal, operation: string, signal: AbortSignal): Promise<string>;
   browse?(query: ReadonlyMap<string, string>, principal: MobilePrincipal, signal: AbortSignal): Promise<ListeningPage>;
@@ -56,10 +58,10 @@ const RESOLVE_TRACK_PATH = '/mobile/v1/mousa/resolve-track';
 
 export function isMobileDaily35Request(method: string, pathname: string): boolean {
   if (method === 'GET') {
-    return pathname === '/mobile/v1/mousa/browse' || pathname === HEARTS_PATH || pathname === DAILY35_PATH || pathname === PROFILE_PATH || pathname === RESOLVE_TRACK_PATH;
+    return pathname === '/mobile/v1/mousa/member' || pathname === '/mobile/v1/mousa/browse' || pathname === HEARTS_PATH || pathname === DAILY35_PATH || pathname === PROFILE_PATH || pathname === RESOLVE_TRACK_PATH;
   }
   if (method === 'POST') {
-    return pathname === '/mobile/v1/mousa/lyrics-version' || pathname === '/mobile/v1/mousa/listening-action' || pathname === HEARTS_TOGGLE_PATH || pathname === DAILY35_FEEDBACK_PATH || pathname === RENEW_PATH || pathname === SYNC_PATH;
+    return pathname === '/mobile/v1/mousa/member' || pathname === '/mobile/v1/mousa/lyrics-version' || pathname === '/mobile/v1/mousa/listening-action' || pathname === HEARTS_TOGGLE_PATH || pathname === DAILY35_FEEDBACK_PATH || pathname === RENEW_PATH || pathname === SYNC_PATH;
   }
   return false;
 }
@@ -98,7 +100,9 @@ function headerValue(headers: MobileHeaderPairs, name: string): string | undefin
   return undefined;
 }
 
+import {listener,owner,type FamilyDirectory} from './family-directory.js';
 export function createMobileDaily35Backend(options: {
+  family?: FamilyDirectory;
   auth: Pick<MobileAuthService, 'authenticate' | 'assertCurrent'>;
   port: MobileDaily35Port;
   albumTitle?(principal: MobilePrincipal, albumId: string, signal: AbortSignal): Promise<string>;
@@ -118,11 +122,46 @@ export function createMobileDaily35Backend(options: {
       options.assertCurrent();
       if (!input.accessToken) throw new MobileServiceError(401, 'UNAUTHORIZED');
       const principal = await options.auth.authenticate(input.accessToken);
+      options.assertCurrent();
+      const identity = input.path === '/mobile/v1/mousa/member';
+      const family = options.family;
+      const {deviceId,deviceEpoch}=principal;
+      if (identity && input.method==='POST') {
+        const body=parseMobileJson(input.body,MOBILE_CODEC_LIMITS,'request');
+        if (!family || !body.ok || !body.value || typeof body.value!=='object' || Array.isArray(body.value)
+          || Object.keys(body.value).length!==1 || typeof body.value.handoff!=='string') throw new MobileServiceError(400,'INVALID_REQUEST');
+        await options.auth.assertCurrent(principal);
+        options.assertCurrent();
+        try { family.confirm(deviceId,deviceEpoch,body.value.handoff); }
+        catch { throw new MobileServiceError(409,'SOURCE_CHANGED'); }
+      }
+      if (family) family.contact(deviceId,deviceEpoch,identity && input.method==='GET' ? queryMap(input.query) : undefined);
+      const profile=identity ? family?.status(deviceId,deviceEpoch) : undefined;
+      const id=family ? (identity ? profile?.member : family.lookup(deviceId,deviceEpoch)) : owner;
       const beforeSend = async () => {
         options.assertCurrent();
         await options.auth.assertCurrent(principal);
+        options.assertCurrent();
+        if (family) {
+          const fresh=family.status(deviceId,deviceEpoch);
+          if (fresh?.member!==id || fresh?.handoff!==profile?.handoff) throw new MobileServiceError(409,'SOURCE_CHANGED');
+        }
       };
-
+      if (profile?.handoff) {
+        return encodeJsonReply(200, {bound:true, handoff:profile.handoff, name:family!.member(profile.member).name,
+          primary:id===owner,scope:createHash('sha256').update(principal.datasetId+'|'+id).digest('hex')},beforeSend);
+      }
+      if (!id) {
+        if (identity) return encodeJsonReply(200,{bound:false},beforeSend);
+        throw new MobileServiceError(403,'RESOURCE_REVOKED');
+      }
+      return listener.run(id, async () => {
+      await options.port.prepareMember?.(id);
+      if (identity) {
+        const member = options.family?.member(id);
+        return encodeJsonReply(200, {bound:true,scope:createHash('sha256').update(principal.datasetId+'|'+id).digest('hex'),name:member?.name ?? '主账号',primary:id===owner,
+          ...(profile ? {deviceLabel:profile.label} : {}),linked:(await options.port.memberAccount?.()) ?? false},beforeSend);
+      }
       const q = queryMap(input.query);
       if (input.method === 'POST' && input.path === '/mobile/v1/mousa/lyrics-version') {
         const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
@@ -301,6 +340,7 @@ export function createMobileDaily35Backend(options: {
       }
 
       throw new MobileServiceError(404, 'INVALID_REQUEST');
+      });
     },
   };
 }

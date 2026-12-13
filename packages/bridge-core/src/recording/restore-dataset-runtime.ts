@@ -23,6 +23,15 @@ import { verifyLocalScanDatabase } from '../collection/local-scan-store.js';
 import { verifyLocalCatalogDatabase } from '../collection/local-catalog-store.js';
 import { readLocalStartupAuditCache } from '../collection/local-startup-audit-cache.js';
 
+declare const __MUSIC_BRIDGE_PREVIOUS_AUDIT_VERSION__: string;
+
+// 仅兼容同一份源码按原范围生成的核验版本。沿用原内容指纹、运行时、文件身份与事务内复核。
+async function readStartupProof(file: string) {
+  const candidate = await readLocalStartupAuditCache(file);
+  if (candidate || typeof __MUSIC_BRIDGE_PREVIOUS_AUDIT_VERSION__ !== 'string') return candidate;
+  return readLocalStartupAuditCache(file, { implementationVersion: __MUSIC_BRIDGE_PREVIOUS_AUDIT_VERSION__ });
+}
+
 export interface OpenCollectionDataset {
   readonly datasetId: string; readonly databaseFile: string; assertIdentity(): void;
   repository: CollectionRepository; store: BackupWorkflowStore; privateRoot: RootCapability;
@@ -72,7 +81,7 @@ function checkDatabaseFiles(file: string, required: boolean): boolean {
 async function openRepository(file: string, required: boolean, check: () => void, referenceArchiveRoot: string): Promise<CollectionRepository> {
   check();
   const exists = checkDatabaseFiles(file, required), identity = exists ? lstatSync(file, { bigint: true }) : undefined;
-  const startupAudit = exists ? await readLocalStartupAuditCache(file) : undefined;
+  const startupAudit = exists ? await readStartupProof(file) : undefined;
   let requireCurrentSchema = false;
   if (exists) {
     const inspection = new DatabaseSync(file, { readOnly: true, allowExtension: false });
@@ -85,7 +94,8 @@ async function openRepository(file: string, required: boolean, check: () => void
       if (version >= 25) verifyOutputRunBarrierDatabase(inspection);
       if (version >= 26) verifyPreparationZipDatabase(inspection);
       if (version >= 27) verifyRecordingRecordPageIndex(inspection);
-      if (version >= 28) verifyReferenceCatalogZipDatabase(inspection);
+      // 当前库在紧随其后的原事务中会复核参考包。旧版迁移提交前仍需预检。
+      if (version >= 28 && version < 34) verifyReferenceCatalogZipDatabase(inspection);
       if (version >= 29) verifyRecordingRecordPageSearch(inspection);
       if (version >= 30) verifyPreparationZipSessionDatabase(inspection);
       // 旧版本迁移可能独立提交，必须先完整预检；当前版本由实际工作库原事务完整核验。

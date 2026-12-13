@@ -15,6 +15,7 @@ import { prepareOwnedDatasetDomain } from '../../src/collection/dataset-domain.j
 import { readLibraryOperationLine } from '../../src/shared/library-operation-log.js';
 import type { LocalAlbumSqlMobileQuery } from '../../src/collection/local-album-browser/sql-types.js';
 import type { MobileOwnerCatalogRequest } from '../../src/mobile/types.js';
+import { seedMobileSqlWaveLibrary } from '../helpers/mobile-sql-owned-wave-library.js';
 
 const mobileQuery: LocalAlbumSqlMobileQuery = {
   kind: 'groups', offset: 0, limit: 10, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null,
@@ -235,4 +236,68 @@ test('大库变更后目录读 10 秒超时且未预热时转入后台无超时�
   assert.ok(!('kind' in recovered) && 'items' in recovered);
   assert.equal(recovered.total, 1);
   assert.equal(recovered.items[0]!.title, '扫描完成新专辑');
+});
+
+async function scannedLibrary(t: test.TestContext) {
+  const dir = await mkdtemp(path.join(externalTmpDir(), 'mobile-sql-scan-read-'));
+  const domain = await prepareOwnedDatasetDomain({
+    dataDirectory: dir, epoch: randomUUID(), testMode: true,
+    projection: { async call() { throw new Error('目录读取不应请求音频投影'); } },
+    mobileSqlWorkerFactory: options => new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url), {
+      ...options, execArgv: ['--import', 'tsx'],
+    }),
+  });
+  t.after(async () => { await domain.close(); await rm(dir, { recursive: true, force: true }); });
+  await domain.commitBoot();
+  await seedMobileSqlWaveLibrary(domain.collection, domain.datasetId, path.join(dir, '合成媒体'));
+  return domain;
+}
+
+test('扫描刚提交新批次，手机首屏立即报告准备中，并发轮询只重建一次，随后读到新专辑', { timeout: 20_000 }, async t => {
+  const domain = await scannedLibrary(t);
+  t.mock.method(domain.localScan, 'isActive', () => true);
+  const port = domain.localAlbums!.privateMobile;
+  const prepare = t.mock.fn(port.prepare!);
+  port.prepare = prepare;
+  const request: MobileOwnerCatalogRequest = {
+    operation: 'listAlbums', serverId: 'server:scan.synthetic', offset: 0, limit: 10,
+    q: '', albumId: null, itemId: null, expectedRevision: null, catalogPlaybackEnabled: true,
+  };
+  const read = () => domain.mobileMain!({ kind: 'catalog', datasetId: domain.datasetId,
+    request: { ...request, deadlineAtMs: Date.now() + 10_000 } });
+  const results = await Promise.all([read(), read()]);
+  for (const result of results) {
+    assert.deepEqual(result, { kind: 'mobile-error', status: 503, code: 'ARTIST_INDEX_PREPARING', retryable: false, outcome: null });
+  }
+  const deadline = Date.now() + 10_000;
+  while (!port.isPrepared!() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(prepare.mock.callCount(), 1);
+  const page = await read();
+  assert.ok(!('kind' in page) && 'items' in page);
+  assert.equal(page.items[0]!.title, '合成专辑');
+});
+
+test('艺术家页已返回准备中时，后台索引仍持有前台读取权，直至索引提交后才归还', { timeout: 20_000 }, async t => {
+  const domain = await scannedLibrary(t);
+  const artists = domain.localArtists!, port = domain.localAlbums!.privateMobile;
+  const query = { query: '', offset: 0, limit: 20 };
+  const refresh = port.refresh;
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  t.mock.method(port, 'refresh', async () => { entered(); await gate; await refresh(); });
+  let resumed = false;
+  try {
+    await assert.rejects(artists.queryArtists(query, 'interactive'), { code: 'PREPARING' });
+    await started;
+    const waiting = domain.localScan.privateAfterForeground(() => { resumed = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(resumed, false, '手机收到准备中后，扫描不能抢在索引之前推进修订');
+    release();
+    await artists.refresh();
+    await waiting;
+    assert.equal(resumed, true);
+    const page = await artists.queryArtists(query, 'interactive');
+    assert.equal(page.items[0]!.name, '合成艺人');
+  } finally { release(); }
 });

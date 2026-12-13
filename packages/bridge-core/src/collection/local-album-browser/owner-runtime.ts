@@ -1,3 +1,4 @@
+import { playbackIdleWindow } from '../../mobile/playback-idle.js'
 import type { MobileSqlWorkerOptions } from './mobile-sql-worker.js'
 import { randomUUID } from 'node:crypto'
 import { isScanJobRecord, type LocalRootView } from '@music-bridge/contracts'
@@ -12,11 +13,13 @@ import { MOBILE_PLAYBACK_ACTIVITY_LEASE_MS, MOBILE_PLAYBACK_ACTIVITY_MAX_LEASES 
 
 /** 原 Owner 生命周期内组合；Main 只解码副本，许可与源 FD 始终由原作者收口。 */
 export function createLocalAlbumOwnerRuntime(options: {
+  firstPageFile?: string
   mobileSqlWorker?: MobileSqlWorkerOptions
   repository: CollectionRepository; projection?: DatasetProjectionPort; datasetId?: string; assertCurrent(): void
   assertReadActive?(): void
   readRootViews(): Promise<readonly LocalRootView[]>
   nameEnhancements?: { revision(): string; read(): readonly LocalAlbumNameEnhancementFact[] }
+  privateLyrics?: (trackId: string) => string | null
   lyricsInventory?: LocalAlbumLyricsInventory
   readLibraryOrganizations?(): readonly LocalAlbumLibraryOrganization[]
   isBackfillBusy?(): boolean
@@ -25,10 +28,9 @@ export function createLocalAlbumOwnerRuntime(options: {
   let background: LocalAlbumArtworkBackground | undefined
   let foregroundReads = 0, foregroundQuietUntilMs = 0
   let playbackReads = 0, playbackQuietUntilMs = 0
-  // 移动端持续播放（尤其是 192kHz 高码率分块 Range 拉流）块间间隔常大于 100ms；
-  // 给后台封面发现单独 5 秒让步窗口，避免每两块音频之间抢占 Owner 线程与 SMB NAS。
+  // 前台目录查询只短暂让路，后台补齐在最后一段音频传输结束后再等完整静默期。
+  const playbackIdle = playbackIdleWindow()
   let artworkBackgroundQuietUntilMs = 0
-  const MOBILE_PLAYBACK_ARTWORK_QUIET_MS = 5_000
   let closed = false
   const controlLeases = new Map<string, { release(): void; timer: ReturnType<typeof setTimeout> }>()
   // 仅同Owner的RAM调度提示，不授予读权限；旧token只能归还自身一次。
@@ -41,21 +43,38 @@ export function createLocalAlbumOwnerRuntime(options: {
       released = true; foregroundReads--; foregroundQuietUntilMs = performance.now() + 100
     }
   }
+  // 连接鉴权、能力核对、首屏和封面是连续的短请求。在请求间隙也让后台封面发现让路。
+  // 不占用播放通道，也不替代扫描和来源许可。已进入后台读口的任务照常收口。
+  function beginMobileRequest(): () => void {
+    const release = beginMobileActivity()
+    let done = false
+    return () => {
+      if (done) return
+      done = true
+      release()
+      artworkBackgroundQuietUntilMs = Math.max(artworkBackgroundQuietUntilMs, performance.now() + 2000)
+    }
+  }
   // 独立于目录自己的foreground标记，避免目录current/revision让本页自锁。
   function beginMobilePlaybackActivity(): () => void {
     if (closed) return () => {}
     const releaseForeground = beginMobileActivity()
     playbackReads++
-    artworkBackgroundQuietUntilMs = Math.max(artworkBackgroundQuietUntilMs, performance.now() + MOBILE_PLAYBACK_ARTWORK_QUIET_MS)
+    playbackIdle.note()
+    background?.yieldToPlayback()
     let released = false
     return () => {
       if (released) return
       released = true; playbackReads--; playbackQuietUntilMs = performance.now() + 100
-      artworkBackgroundQuietUntilMs = Math.max(artworkBackgroundQuietUntilMs, performance.now() + MOBILE_PLAYBACK_ARTWORK_QUIET_MS)
+      playbackIdle.note()
       releaseForeground()
     }
   }
   const isPlaybackBusy = (): boolean => playbackReads > 0 || performance.now() < playbackQuietUntilMs
+  // 启动首屏准备完后留一次前台使用窗口。静默期只推迟补图与分析，不伪造音频活动，也不改变修订校验。
+  let galleryQuietUntil = 0
+  const deferGalleryWriters = (ms: number) => { galleryQuietUntil = Math.max(galleryQuietUntil, performance.now() + ms) }
+  const deferBackground = (): boolean => playbackReads > 0 || playbackIdle.busy() || performance.now() < galleryQuietUntil
   async function foreground<T>(read: () => Promise<T>): Promise<T> {
     const release = beginMobileActivity()
     try { return await read() }
@@ -114,11 +133,13 @@ export function createLocalAlbumOwnerRuntime(options: {
       if (sources && result.image) await artwork.retainDisplay(sources, result.image, () => { context.readSignal?.throwIfAborted(); seal() }, result.grid)
     },
   })
-  const { privateBackgroundCandidates, ...publicService } = service
+  const { privateBackgroundCandidates, warmDesktop, stopDesktop, ...publicService } = service
   // 自动目录分页保持只读，不能把每张离屏专辑都写成前台优先任务。
   // Core独立发现并落盘；真实前台getArtwork继续沿原display读取许可。
   const localAlbums = { ...publicService,
     privateMobile: {
+      ...(service.privateMobile.cachedArtwork ? { cachedArtwork: (...args: Parameters<NonNullable<typeof service.privateMobile.cachedArtwork>>) =>
+        foregroundSync(() => service.privateMobile.cachedArtwork!(...args)) } : {}),
       ...(service.privateMobile.prepare ? { prepare: () => foreground(() => service.privateMobile.prepare!()) } : {}),
       ...(service.privateMobile.isPrepared ? { isPrepared: () => service.privateMobile.isPrepared!() } : {}),
       ...(service.privateMobile.memberIdentity ? { memberIdentity: (...args: Parameters<NonNullable<typeof service.privateMobile.memberIdentity>>) => foregroundSync(() => service.privateMobile.memberIdentity!(...args)) } : {}),
@@ -131,8 +152,23 @@ export function createLocalAlbumOwnerRuntime(options: {
     },
     queryAlbums: (...args: Parameters<typeof service.queryAlbums>) => args[1]?.purpose === 'background'
       ? service.queryAlbums(...args) : foreground(() => service.queryAlbums(...args)),
-    queryVersionedAlbums: (...args: Parameters<typeof service.queryVersionedAlbums>) => foreground(() => service.queryVersionedAlbums(...args)),
-    queryAlbumTracks: (...args: Parameters<typeof service.queryAlbumTracks>) => foreground(() => service.queryAlbumTracks(...args)),
+    queryVersionedAlbums: (...args: Parameters<typeof service.queryVersionedAlbums>) => foreground(async () => {
+      const page = await service.queryVersionedAlbums(...args)
+      // 一次主动打开给浏览和点歌留时间。自动翻页只覆盖相邻请求的短间隙。
+      if (args[1]?.purpose !== 'background') deferGalleryWriters(args[0].offset === 0 ? 30_000 : 1_000)
+      return page
+    }),
+    async queryAlbumTracks(...args: Parameters<typeof service.queryAlbumTracks>) {
+      // 进入专辑到首曲点播之间，不要刚返回曲目就让后台分析抢走资料库。
+      const release = beginMobilePlaybackActivity()
+      try { return await service.queryAlbumTracks(...args) }
+      finally { release() }
+    },
+    async inspectPlaybackAlbum(...args: Parameters<typeof service.inspectPlaybackAlbum>) {
+      const release = beginMobilePlaybackActivity()
+      try { return await service.inspectPlaybackAlbum(...args) }
+      finally { release() }
+    },
     inspectAlbum: (...args: Parameters<typeof service.inspectAlbum>) => foreground(() => service.inspectAlbum(...args)),
     getArtwork: (...args: Parameters<typeof service.getArtwork>) => args[1]?.purpose === 'background'
       ? service.getArtwork(...args) : foreground(() => {
@@ -142,9 +178,10 @@ export function createLocalAlbumOwnerRuntime(options: {
       }),
   }
   const queue = options.repository.privateLocalAlbumArtworkQueue
+  let preparedArtworkDiscovery = false
   if (options.datasetId && options.projection && queue) background = createLocalAlbumArtworkBackground({
     datasetId: options.datasetId, queue, assertCurrent: options.assertCurrent,
-    isForegroundBusy: () => foregroundReads > 0 || performance.now() < foregroundQuietUntilMs || performance.now() < artworkBackgroundQuietUntilMs,
+    isForegroundBusy: () => deferBackground() || foregroundReads > 0 || performance.now() < foregroundQuietUntilMs || performance.now() < artworkBackgroundQuietUntilMs,
     ...(options.isBackfillBusy ? { isBackfillBusy: options.isBackfillBusy } : {}),
     async readAdmission(signal) {
       const result = await options.projection!.call('scanReadStatus', {}, { signal })
@@ -157,20 +194,28 @@ export function createLocalAlbumOwnerRuntime(options: {
     readRevision: () => `${options.repository.localCatalog.privateAlbumBrowserRevision()}:${options.repository.localScan.privateAlbumBrowserRevision()}`,
     readPersistedArtwork: request => artwork.persistedState(request),
     readRootSourceRevision(rootId) {
-      const row = options.repository.localCatalog.privateRead(db => db.prepare("SELECT j.data FROM local_scan_jobs j WHERE j.dataset_id=? AND j.library_root_id=? AND EXISTS(SELECT 1 FROM local_scan_batches b WHERE b.job_id=j.id AND b.phase='committed') ORDER BY j.rowid DESC LIMIT 1").get(options.datasetId!, rootId))
+      const row = options.repository.localCatalog.privateRead(db => db.prepare("SELECT j.data FROM local_scan_jobs j WHERE j.dataset_id=? AND j.library_root_id=? AND json_extract(j.data,'$.phase')='completed' AND EXISTS(SELECT 1 FROM local_scan_batches b WHERE b.job_id=j.id AND b.phase='committed') ORDER BY j.rowid DESC LIMIT 1").get(options.datasetId!, rootId))
       if (!row) return null
       const job: unknown = JSON.parse(String(row.data))
       if (!isScanJobRecord(job)) throw new Error('封面补齐的原扫描批次身份无效。')
       return `${job.jobId}:${job.phase === 'completed' ? 'completed' : 'scanning'}`
     },
-    queryCandidates: (request, signal) => privateBackgroundCandidates(request, signal),
+    async queryCandidates(request, signal) {
+      // 与首屏共用同一份分组结果。封面发现不应在目录冷构建期间重新聚合全库。
+      if (!preparedArtworkDiscovery && options.mobileSqlWorker && options.datasetId && options.lyricsInventory) {
+        await warmDesktop()
+        preparedArtworkDiscovery = true
+      }
+      signal.throwIfAborted()
+      return privateBackgroundCandidates(request, signal)
+    },
     getArtwork: (request, read) => service.getArtwork(request, read),
   })
-  return { localAlbums, artwork, background, beginMobileActivity, beginMobilePlaybackActivity, isPlaybackBusy, beginMobileControlActivity, endMobileControlActivity,
+  return { localAlbums, artwork, background, warmDesktop, stopDesktop, deferGalleryWriters, beginMobileActivity, beginMobileRequest, beginMobilePlaybackActivity, isPlaybackBusy, deferBackground, beginMobileControlActivity, endMobileControlActivity,
     async close() {
       closed = true
       for (const leaseId of controlLeases.keys()) endMobileControlActivity(leaseId)
-      await Promise.all([service.privateMobile.closeStructure?.(), service.privateMobile.closeIndex?.()]); await background?.close(); await artwork.close(); localAlbums.close()
+      await Promise.all([stopDesktop(), service.privateMobile.closeStructure?.(), service.privateMobile.closeIndex?.()]); await background?.close(); await artwork.close(); localAlbums.close()
     },
   }
 }

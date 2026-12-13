@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isLocalWorkbenchCommandPayload } from '@music-bridge/contracts'
-import SafeArtwork from '../../SafeArtwork.vue'
+import SafeArtwork from '../../../../../../src/renderer/src/components/SafeArtwork.vue'
 import LocalAiReview from './LocalAiReview.vue'
 import LocalCueSplitReview from './LocalCueSplitReview.vue'
 import LocalLyricsReview from './LocalLyricsReview.vue'
 import LocalLyricsBatchControl from './LocalLyricsBatchControl.vue'
 import type { LocalWorkbenchLyrics } from '../../../composables/application/local-library-workbench/lyrics.js'
-import type { LocalWorkbenchLibrary } from '../../../composables/application/local-library-workbench/library.js'
+import type { LocalWorkbenchLibrary } from '../../../../../../src/renderer/src/composables/application/local-library-workbench/library.js'
 import { localWorkbenchExistingActionLabels, localWorkbenchFieldLabels, localWorkbenchResultLabels, type LocalWorkbenchController } from '../../../composables/application/local-library-workbench/controller.js'
 import type { LocalWorkbenchPane, LocalWorkbenchExistingAction, LocalWorkbenchLyricsResultKey, LocalWorkbenchLyricsResultInspection, LocalWorkbenchLibraryResultKey, LocalWorkbenchLibraryResultInspection } from '../../../composables/application/local-library-workbench/types.js'
 
@@ -315,7 +315,7 @@ onBeforeUnmount(() => { unmounted = true; currentDialog()?.close(); if (returnFo
       <nav v-if="resultItems.length > pageSize" class="workbench-controls" aria-label="逐项结果分页"><button type="button" class="secondary-button" :disabled="resultPage === 0" @click="resultPage--">上一页</button><span>{{ resultPage + 1 }} / {{ Math.ceil(resultItems.length / pageSize) }}</span><button type="button" class="secondary-button" :disabled="(resultPage + 1) * pageSize >= resultItems.length" @click="resultPage++">下一页</button></nav>
     </section>
 
-    <details class="workbench-section"><summary>音乐库与解析设置</summary>
+    <details v-if="!props.repair" class="workbench-section"><summary>音乐库与解析设置</summary>
       <p v-if="model.readback.value?.settings" class="workbench-muted">已保存扫描并发：{{ model.readback.value.settings.scanConcurrency }}；解析后端：{{ model.readback.value.settings.aiBackend }}；模型：{{ model.readback.value.settings.aiModelLabel }}</p>
       <p v-else class="workbench-muted">配置读取暂不可用。</p>
       <div class="workbench-maintenance-grid"><div v-for="item in libraryActions" :key="item"><button type="button" class="secondary-button" :disabled="model.mutationLocked.value || !model.existingAvailability(item).available" @click="model.openExisting(item)">{{ localWorkbenchExistingActionLabels[item] }}</button><p class="workbench-muted">{{ availabilityReason(item) }}</p></div></div>

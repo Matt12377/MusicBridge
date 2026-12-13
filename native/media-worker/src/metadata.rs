@@ -20,6 +20,13 @@ fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
     else if bytes.starts_with(&[255,216,255]) { Some("image/jpeg") } else { None }
 }
+// 仅过滤扫描不会消费的附加文本。曲名、专辑、艺人和未知键仍按原字段与总量预算检查。
+fn auxiliary_text(key: &str) -> bool {
+    ["SYNCEDLYRICS", "UNSYNCEDLYRICS", "LOG", "WAVEFORM"].iter().any(|k| key.eq_ignore_ascii_case(k))
+        || (key.len() == 10 && key.as_bytes()[..7].eq_ignore_ascii_case(b"lyrics-")
+            && key.as_bytes()[7..].iter().all(u8::is_ascii_alphabetic))
+}
+
 impl Tags {
     fn text(&mut self, value: &str, reader: &mut RemoteReader<'_>) -> Result<()> {
         self.items += 1; self.text_bytes = self.text_bytes.saturating_add(value.len()); reader.check()?;
@@ -112,13 +119,13 @@ impl Tags {
             for item in tag.items() {
                 self.text(item.description(), reader)?;
                 // 歌词由专用读取器按歌词预算提取，曲库扫描只取曲名、艺人等目录字段。
-                let lyric = match item.key() {
+                let auxiliary = match item.key() {
                     ItemKey::Lyrics => true,
-                    ItemKey::Unknown(key) => key.eq_ignore_ascii_case("SYNCEDLYRICS") || key.eq_ignore_ascii_case("UNSYNCEDLYRICS"),
+                    ItemKey::Unknown(key) => auxiliary_text(key),
                     _ => false,
                 };
                 match item.value() {
-                    ItemValue::Text(_) if lyric => {},
+                    ItemValue::Text(_) if auxiliary => {},
                     ItemValue::Text(value) | ItemValue::Locator(value) => self.text(value, reader)?,
                     ItemValue::Binary(value) => if value.len() > reader.budget.single_allocation_bytes { return Err(Failure("BUDGET_EXCEEDED")); },
                 }
@@ -335,4 +342,13 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
     }
     Ok(json!({"status":"ok","parserVersion":if matches!(container.name, "TAK" | "TTA" | "ASF") {CUE_PARSER_VERSION} else {PARSER_VERSION},
         "fields":tags.fields,"technical":technical.ok_or(Failure("PARSE_FAILED"))?,"coverEvidence":evidence,"readEvidence":reader.evidence()}))
+}
+
+#[cfg(test)]
+mod auxiliary_text_tests {
+    #[test]
+    fn skips_only_recognized_non_catalog_fields() {
+        for k in ["lyrics-zho", "Lyrics-eng", "WAVEFORM", "LOG", "SYNCEDLYRICS"] { assert!(super::auxiliary_text(k)); }
+        for k in ["Title", "Album", "lyrics-1", "lyrics-日", "logbook", "lyricS-ENG-extra", "copyright"] { assert!(!super::auxiliary_text(k)); }
+    }
 }

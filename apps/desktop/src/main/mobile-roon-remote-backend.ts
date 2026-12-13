@@ -93,6 +93,8 @@ function summarizeAudioEngine(ae: AudioEngineSnapshot | null | undefined) {
     available: ae.engineAvailable,
     pureDirect: ae.config.output.pureDirect,
     recordingPureDirectLocked: ae.recordingPureDirectLocked === true,
+    roomCorrectionEnabled: ae.config.roomCorrection?.enabled === true,
+    roomCorrectionBypassed: ae.config.roomCorrection?.bypassed === true,
     activePresetId: ae.activePresetId,
     loudnessEnabled: ae.config.loudness.enabled,
     loudnessMode: ae.config.loudness.mode,
@@ -188,7 +190,10 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
   };
 }
 
+import { listener, owner, type FamilyDirectory } from './family-directory.js';
 export function createMobileRoonRemoteBackend(options: {
+  family?: FamilyDirectory;
+  prepareMember?(id:string):Promise<void>;
   auth: MobileAuthService;
   qualify?(principal: MobilePrincipal, selections: readonly MobileTrackSelection[], signal: AbortSignal):
     Promise<MBListeningQueueRequest['items']>;
@@ -213,6 +218,10 @@ export function createMobileRoonRemoteBackend(options: {
       if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
       if (!input.accessToken) throw new MobileServiceError(401, 'UNAUTHORIZED');
       const principal = await options.auth.authenticate(input.accessToken);
+      const member = options.family ? options.family.lookup(principal.deviceId, principal.deviceEpoch) : owner;
+      if (!member) throw new MobileServiceError(403,'RESOURCE_REVOKED');
+      return listener.run(member, async () => {
+      await options.prepareMember?.(member);
       options.assertCurrent();
       if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
 
@@ -230,6 +239,11 @@ export function createMobileRoonRemoteBackend(options: {
         if (!options.port.applyAudioPreset) {
           return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
         }
+        const snap = await options.port.getAudioEngineSnapshot?.();
+        if (!snap) return { ok: false, message: '家庭音响状态暂时不可用。' };
+        if (snap.recordingPureDirectLocked) return { ok: false, message: '录音中，已锁定原声直通。' };
+        if (snap.config.roomCorrection?.enabled) return { ok: false, message: '请先在听音室关闭房间校正，再切换音色。' };
+        if (!snap.presets.some(p => p.id === presetId)) return { ok: false, message: '该预设已不存在，请刷新。' };
         await options.port.applyAudioPreset(presetId);
         return { ok: true, message: '已切换 64-bit 调音预设。' };
       };
@@ -244,12 +258,13 @@ export function createMobileRoonRemoteBackend(options: {
           return { ok: false, message: '录音母带输出中，已自动锁定 Pure Direct 旁路。' };
         }
         const next: AudioDspConfig = structuredClone(snap.config);
+        if (next.roomCorrection?.enabled) return { ok: false, message: '房间校正期间无法调整等响度。' };
         next.loudness.mode = 'scene_tier';
         next.loudness.tier = tier;
         next.loudness.enabled = tier !== 'off';
         if (tier !== 'off') next.output.pureDirect = false;
         await options.port.updateAudioConfig(next);
-        const label = tier === 'night' ? '深夜饱满' : tier === 'gentle' ? '轻声微补' : '关闭';
+        const label = tier === 'night' ? '加强' : tier === 'gentle' ? '轻柔' : '关闭';
         return { ok: true, message: `已切换等响度档位：${label}。` };
       };
 
@@ -605,6 +620,7 @@ export function createMobileRoonRemoteBackend(options: {
       }
 
       throw new MobileServiceError(404, 'INVALID_REQUEST');
+      });
     },
   };
 }

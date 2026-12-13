@@ -3,15 +3,15 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// 只借用当前作业的源与已核 RIFF 兼容 LIST 偏移及终端补齐位置；不改源、缓存或定位语义。
 pub struct WaveTagView<'a, R> {
     reader: &'a mut R,
-    hidden_lists: &'a [u64],
+    hidden_lists: &'a [(u64, Option<u32>)],
     tail_at: Option<u64>,
     tail_consumed: bool,
 }
 
 impl<'a, R> WaveTagView<'a, R> {
     #[cfg(test)]
-    pub fn new(reader: &'a mut R, hidden_lists: &'a [u64]) -> Self { Self::with_tail(reader, hidden_lists, None) }
-    pub fn with_tail(reader: &'a mut R, hidden_lists: &'a [u64], tail_at: Option<u64>) -> Self { Self { reader, hidden_lists, tail_at, tail_consumed: false } }
+    pub fn new(reader: &'a mut R, hidden_lists: &'a [(u64, Option<u32>)]) -> Self { Self::with_tail(reader, hidden_lists, None) }
+    pub fn with_tail(reader: &'a mut R, hidden_lists: &'a [(u64, Option<u32>)], tail_at: Option<u64>) -> Self { Self { reader, hidden_lists, tail_at, tail_consumed: false } }
 }
 
 impl<R: Read + Seek> Read for WaveTagView<'_, R> {
@@ -20,14 +20,17 @@ impl<R: Read + Seek> Read for WaveTagView<'_, R> {
         let begin = self.reader.stream_position()?;
         let mut count = self.reader.read(buffer)?;
         let end = begin.saturating_add(count as u64);
-        let first = self.hidden_lists.partition_point(|offset| offset.saturating_add(4) <= begin);
-        for &offset in &self.hidden_lists[first..] {
+        let first = self.hidden_lists.partition_point(|(offset, len)| offset.saturating_add(if len.is_some() { 8 } else { 4 }) <= begin);
+        for &(offset, length) in &self.hidden_lists[first..] {
             if offset >= end { break; }
             let from = begin.max(offset);
-            let to = end.min(offset + 4);
-            // Lofty 无条件拒绝 size<4 的 LIST；已单独解析的标签与空占位在这里映射为同长 JUNK。
+            // 标准 RIFF 块保留其原始长度。裸 APEv2 用已核验的等长 JUNK 头，仅供标签解析器只读访问。
+            let mut header = [0u8; 8];
+            header[..4].copy_from_slice(b"JUNK");
+            if let Some(len) = length { header[4..].copy_from_slice(&len.to_le_bytes()); }
+            let to = end.min(offset + if length.is_some() { 8 } else { 4 });
             buffer[(from - begin) as usize..(to - begin) as usize]
-                .copy_from_slice(&b"JUNK"[(from - offset) as usize..(to - offset) as usize]);
+                .copy_from_slice(&header[(from - offset) as usize..(to - offset) as usize]);
         }
         if self.tail_at == Some(end) && count < buffer.len() { buffer[count] = 0; count += 1; self.tail_consumed = true; }
         Ok(count)
@@ -55,7 +58,7 @@ mod tests {
         let original = b"aaaLIST....bbbLIST....ccc";
         for width in [1, 2, 3, 4, 7, 64] {
             let mut source = Cursor::new(original.to_vec());
-            let mut view = WaveTagView::new(&mut source, &[3, 14]);
+            let mut view = WaveTagView::new(&mut source, &[(3, None), (14, None)]);
             let mut actual = Vec::new();
             let mut buffer = vec![0; width];
             loop { let count = view.read(&mut buffer).unwrap(); if count == 0 { break; } actual.extend_from_slice(&buffer[..count]); }
@@ -68,7 +71,7 @@ mod tests {
     fn seeks_keep_the_original_positions_even_inside_a_fourcc() {
         let original = b"aaaLIST....bbbLIST....ccc";
         let mut source = Cursor::new(original.to_vec());
-        let mut view = WaveTagView::new(&mut source, &[3, 14]);
+        let mut view = WaveTagView::new(&mut source, &[(3, None), (14, None)]);
         let mut two = [0; 2];
         assert_eq!(view.seek(SeekFrom::Start(4)).unwrap(), 4);
         view.read_exact(&mut two).unwrap(); assert_eq!(&two, b"UN");
@@ -120,7 +123,7 @@ mod tests {
         for width in [1, 2, 3, 4, 7] {
             let mut source = Cursor::new(b"aaaLIST".to_vec());
             {
-                let mut view = WaveTagView::with_tail(&mut source, &[3], Some(7));
+                let mut view = WaveTagView::with_tail(&mut source, &[(3, None)], Some(7));
                 let mut actual = Vec::new(); let mut buffer = vec![0; width];
                 loop { let n = view.read(&mut buffer).unwrap(); if n == 0 { break; } actual.extend_from_slice(&buffer[..n]); }
                 assert_eq!(actual, b"aaaJUNK\0");

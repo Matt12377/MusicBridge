@@ -7,7 +7,7 @@ import { effectScope, nextTick, ref, shallowRef, watch } from 'vue'
 import { logLibraryOperation } from '../../../packages/bridge-core/src/shared/library-operation-log.js'
 import * as contracts from '@music-bridge/contracts'
 import { useLocalWorkbenchLibrary } from '../src/renderer/src/composables/application/local-library-workbench/library.js'
-import { useLocalAlbumBrowserPages } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
+import { useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import { useLocalLibrary } from '../src/renderer/src/composables/application/useLocalLibrary.js'
 import { useStartupLibraryPreview } from '../src/renderer/src/composables/application/startup-library-preview.js'
 import { isCoreRuntimeStable } from '../src/renderer/src/core-readiness.js'
@@ -142,10 +142,10 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     addEventListener: (name: string, callback: () => void) => { listeners.set(name, callback) }, removeEventListener: (name: string) => { listeners.delete(name) } }
   const setTimeout = (callback: () => void, delay: number) => { assert.ok(delay > 0 && delay <= 15_000); const timer = ++nextTimer; timers.set(timer, callback); timerDelays.set(timer, delay); maxTimers = Math.max(maxTimers, timers.size); return timer }
   const clearTimeout = (timer: number | undefined) => { if (timer !== undefined) { timers.delete(timer); timerDelays.delete(timer) } }
-  let pages!: ReturnType<typeof useLocalAlbumBrowserPages>, host: any
+  let pages!: ReturnType<typeof useLocalAlbumGallery>, host: any
   scope.run(() => {
-    pages = useLocalAlbumBrowserPages({ api: modelApi })
-    const wrap = (page: typeof pages.localLibrary) => ({ ...page, invalidateArtwork: async () => { invalidations++; await page.invalidateArtwork() } })
+    pages = useLocalAlbumGallery({ api: modelApi })
+    const wrap = (page: typeof pages) => ({ ...page, invalidateArtwork: async () => { invalidations++; await page.invalidateArtwork() } })
     const parameters = ['window', 'watch', 'onMounted', 'onUnmounted', 'currentView', 'localWorkbenchDto', 'useLocalWorkbenchLibrary', 'localLibrary', 'workbenchLyrics', 'albumBrowser', 'coverDropBrowser', 'setTimeout', 'clearTimeout', 'shallowRef', 'ref', 'logLibraryOperation', 'remoteCoreState', 'isCoreRuntimeStable', 'Date', 'desktopReadReady', 'useStartupLibraryPreview']
     // 仅隔离VM拦截原生finally入口，在真实尾微任务中投递请求；不改App区段或替代drain。
     const factory = options.drainTail ? runInNewContext(`(() => {
@@ -155,7 +155,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     })()`, { beforeDrainFinally: () => drainTail?.() }) : new Function(...parameters, sourceBlock())
     host = factory(
       window, watch, (callback: () => void) => mounts.push(callback), (callback: () => void) => unmounts.push(callback), currentView, contracts, useLocalWorkbenchLibrary,
-      localLibrary, workbenchLyrics, wrap(pages.localLibrary), wrap(pages.coverDrop), setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, ref(true), useStartupLibraryPreview)
+      localLibrary, workbenchLyrics, wrap(pages), undefined, setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, ref(true), useStartupLibraryPreview)
   })
   let destroyed = false
   const destroy = () => { if (destroyed) return; destroyed = true; for (const callback of unmounts) callback(); host.workbenchLibrary.dispose(); scope.stop() }
@@ -170,7 +170,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
   })
   for (const callback of mounts) callback()
   await host.workbenchLibrary.read()
-  const enter = async (view = 'local-library') => { currentView.value = view; if (view === 'local-library') await pages.localLibrary.activate(); else if (view === 'coverdrop') await pages.coverDrop.activate(); await drain() }
+  const enter = async (view = 'local-library') => { currentView.value = view; if (view === 'local-library') await pages.activate(); await drain() }
   const tick = async () => { assert.equal(timers.size, 1, '只允许一个待执行观察timer'); const [key, callback] = [...timers][0]!; now += timerDelays.get(key)!; timers.delete(key); timerDelays.delete(key); callback(); await drain() }
   const hold = (kind: 'nextRead' | 'nextGet' | 'nextQuery' | 'nextPage') => { const gate = deferred(); gates.push(gate); state[kind] = gate; return gate }
   const noWrites = () => assert.equal(calls.some(value => ['localScan.start', 'localScan.resume', 'localScan.prepareBatch', 'localScan.commitBatch', 'library.snapshot.retry', 'library.snapshot.load'].includes(value.command)), false)
@@ -181,9 +181,9 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
 }
 
 test('LOCAL_ALBUM_CORE_RECOVERY 切换中首读error，真实ready过早失败后stable health补一次恢复，健康页零重复查询', async t => {
-  for (const view of ['local-library', 'coverdrop']) await t.test(view, async sub => {
+  for (const view of ['local-library']) await t.test(view, async sub => {
     const f = await fixture(sub, { total: 7 }); f.state.queryFailures = 1; await f.enter(view)
-    const browser = view === 'local-library' ? f.pages.localLibrary : f.pages.coverDrop
+    const browser = f.pages
     assert.equal(browser.snapshot.value.loaded, false); assert.equal(browser.snapshot.value.status, 'error')
     f.state.queryFailures = 1; f.coreEvent('core.ready'); await f.drain()
     assert.equal(browser.snapshot.value.status, 'error'); assert.equal(f.galleryQueries.length, 2)
@@ -201,10 +201,10 @@ test('LOCAL_ALBUM_CORE_RECOVERY 持续真实错误每个Core代次最多两次�
   assert.equal(f.galleryQueries.length, 1)
   f.remoteCoreState.value.status = 'ready'
   for (let n = 0; n < 8; n++) { f.coreEvent('core.health'); await f.drain() }
-  assert.equal(f.galleryQueries.length, 3); assert.equal(f.pages.localLibrary.snapshot.value.status, 'error')
-  assert.notEqual(f.pages.localLibrary.snapshot.value.error, '')
+  assert.equal(f.galleryQueries.length, 3); assert.equal(f.pages.snapshot.value.status, 'error')
+  assert.notEqual(f.pages.snapshot.value.error, '')
   f.state.queryFailures = 0; f.coreEvent('core.ready'); await f.drain()
-  assert.equal(f.galleryQueries.length, 4); assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+  assert.equal(f.galleryQueries.length, 4); assert.equal(f.pages.snapshot.value.loaded, true)
   f.noWrites()
 })
 
@@ -232,7 +232,7 @@ test('LOCAL_ALBUM_CORE_RECOVERY Main绑定后的真实health不依赖SSH稳定�
     assert.equal(trackReads, originalReads, '专辑尚未恢复时不能清理或掩盖曲目错误')
     available = true
     f.coreEvent('core.health'); await f.drain()
-    assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+    assert.equal(f.pages.snapshot.value.loaded, true)
     assert.equal(session.loaded.value, true); assert.equal(session.error.value, '')
     assert.equal(trackReads, originalReads + (failed ? 1 : 0), '只补一次真实失败页，健康曲目session不刷新')
     f.coreEvent('core.health'); await f.drain()
@@ -247,13 +247,13 @@ test('LOCAL_ALBUM_CORE_RECOVERY 单次在途合并health，离页/换dataset/pag
     const held = f.hold('nextQuery'); f.coreEvent('core.ready'); await held.entered
     f.coreEvent('core.health'); f.coreEvent('core.health')
     assert.equal(f.galleryQueries.length, 2); assert.equal(f.counters().maxQueries, 1)
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate() }
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate() }
     if (action === 'dataset') { f.state.datasetId = id(45); f.state.rootPresent = false; f.host.workbenchLibrary.state.value = { datasetId: id(45), revision: 'new', libraries: [], scanConcurrency: 12 } }
     if (action === 'pagehide') f.listeners.get('pagehide')!()
     if (action === 'unmount') f.destroy()
     held.release(); await f.drain()
     assert.equal(f.galleryQueries.length, action === 'continue' ? 3 : 2)
-    if (action === 'continue') assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+    if (action === 'continue') assert.equal(f.pages.snapshot.value.loaded, true)
     assert.equal(f.counters().maxQueries, 1); f.noWrites()
   })
 })
@@ -277,7 +277,7 @@ test('LOCAL_ALBUM_CORE_RECOVERY 延后旧曲目页时只重读失败目录，离
     f.coreEvent('core.ready'); await f.drain()
     assert.equal(f.galleryQueries.length, 2); assert.equal(rootsReads, 1)
     const held = f.hold('nextQuery'); available = true; f.coreEvent('core.health'); await held.entered
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate() }
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate() }
     if (action === 'dataset') f.host.workbenchLibrary.state.value = { datasetId: id(45), revision: 'new', libraries: [], scanConcurrency: 12 }
     if (action === 'pagehide') f.listeners.get('pagehide')!()
     if (action === 'unmount') f.destroy()
@@ -286,7 +286,7 @@ test('LOCAL_ALBUM_CORE_RECOVERY 延后旧曲目页时只重读失败目录，离
     assert.equal(rootsReads, action === 'continue' ? 2 : 1)
     if (action === 'continue') {
       assert.equal(session.rootsError.value, ''); assert.equal(session.rootsLoaded.value, true); assert.deepEqual(session.roots.value, [root])
-      assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+      assert.equal(f.pages.snapshot.value.loaded, true)
       f.coreEvent('core.health'); await f.drain(); assert.equal(rootsReads, 2, '健康目录不重复读取')
     } else assert.match(session.rootsError.value, /目录状态暂时无法读取/u)
     f.noWrites()
@@ -298,7 +298,7 @@ test('INITIAL_SCAN_REFRESH 生命周期首次进入只由model读取一屏，显
     await t.test(`${initialView}进入${phase}`, async sub => {
       const f = await fixture(sub, { phase, total: 7, initialView }); await f.enter()
       assert.equal(f.galleryQueries.length, 1, 'watch/onMounted只观察扫描，首屏已经由model.activate读取')
-      assert.equal(f.pages.localLibrary.snapshot.value.items.length, 7)
+      assert.equal(f.pages.snapshot.value.items.length, 7)
       assert.equal(f.host.observations()[0].job.phase, phase)
       await f.host.refreshLocalBrowserViews(); await f.drain()
       assert.equal(f.galleryQueries.length, 2, '用户显式刷新仍保留原目录读取')
@@ -345,7 +345,7 @@ test('INITIAL_SCAN_REFRESH 扫描仅visited或job修订变化不刷整库，新�
   f.state.phase = 'completed'; f.state.jobRevision = '6'; f.state.progress = { visited: '20', accepted: '3', rejected: '17' }
   await f.tick()
   assert.equal(f.galleryQueries.length, queries + 1); assert.equal(f.counters().libraryReads, reads + 1)
-  assert.equal(f.pages.localLibrary.snapshot.value.total, 3); assert.equal(f.timers.size, 0)
+  assert.equal(f.pages.snapshot.value.total, 3); assert.equal(f.timers.size, 0)
   assert.equal(f.host.observations()[0].observedSnapshot, null, '没有完成快照时仍保持未知')
   f.noWrites()
 })
@@ -354,17 +354,17 @@ test('INITIAL_SCAN_REFRESH 首批立即显示，中间批次五秒合并且进�
   const f = await fixture(t); await f.enter(); const queries = f.galleryQueries.length
   const batch = (accepted: number) => { f.state.total = accepted; f.state.progress = { visited: String(accepted), accepted: String(accepted), rejected: '0' }; f.state.jobRevision = String(accepted + 3) }
   batch(1); await f.tick(); const firstAt = f.now()
-  assert.equal(f.galleryQueries.length, queries + 1); assert.equal(f.pages.localLibrary.total.value, 1)
+  assert.equal(f.galleryQueries.length, queries + 1); assert.equal(f.pages.total.value, 1)
   for (const accepted of [2, 3, 4]) {
     batch(accepted); await f.tick()
     assert.equal(f.galleryQueries.length, queries + 1, '中间入库批不能每次重读整个已载页前缀')
     assert.equal(f.host.observations()[0].job.progress.accepted, String(accepted), '真实进度不等待投影节流')
   }
   await f.tick(); assert.equal(f.now() - firstAt, 5000)
-  assert.equal(f.galleryQueries.length, queries + 2); assert.equal(f.pages.localLibrary.total.value, 4)
+  assert.equal(f.galleryQueries.length, queries + 2); assert.equal(f.pages.total.value, 4)
   batch(5); await f.host.observeInitialScan(); await f.drain(); assert.equal(f.galleryQueries.length, queries + 2)
   f.state.phase = 'completed'; await f.host.observeInitialScan(); await f.drain()
-  assert.equal(f.galleryQueries.length, queries + 3); assert.equal(f.pages.localLibrary.total.value, 5)
+  assert.equal(f.galleryQueries.length, queries + 3); assert.equal(f.pages.total.value, 5)
   assert.equal(f.timers.size, 0); assert.equal(f.counters().maxTimers, 1); assert.equal(f.counters().maxQueries, 1); f.noWrites()
 })
 
@@ -374,7 +374,7 @@ test('INITIAL_SCAN_REFRESH 用户明确刷新绕过扫描节流，离开相关�
   const queries = f.galleryQueries.length
   f.state.total = 2; f.state.progress = { visited: '2', accepted: '2', rejected: '0' }; await f.tick()
   assert.equal(f.galleryQueries.length, queries)
-  await f.host.refreshLocalBrowserViews(); await f.drain(); assert.equal(f.galleryQueries.length, queries + 1); assert.equal(f.pages.localLibrary.total.value, 2)
+  await f.host.refreshLocalBrowserViews(); await f.drain(); assert.equal(f.galleryQueries.length, queries + 1); assert.equal(f.pages.total.value, 2)
   f.state.total = 3; f.state.progress = { visited: '3', accepted: '3', rejected: '0' }; await f.tick()
   assert.equal(f.galleryQueries.length, queries + 1)
   f.currentView.value = 'home'; await f.drain(); assert.equal(f.timers.size, 0); assert.equal(f.galleryQueries.length, queries + 1); f.noWrites()
@@ -392,11 +392,11 @@ test('INITIAL_SCAN_REFRESH 空drain判空到finally之间的真实微任务投�
   })
   f.currentView.value = 'local-library'
   const originalDrain = f.host.flush()
-  await f.pages.localLibrary.activate()
+  await f.pages.activate()
   await originalDrain
   assert.equal(inserted, true)
   assert.equal(f.host.observations()[0]?.job.jobId, jobId, '旧Promise结束前必须处理尾窗发现，不能永久留队')
-  assert.equal(f.pages.localLibrary.snapshot.value.total, 7)
+  assert.equal(f.pages.snapshot.value.total, 7)
   assert.equal(f.host.workbenchLibrary.state.value.libraries[0].totalAlbums, 7)
   await tailRequest
   assert.equal(f.counters().maxTimers, 0, '尾窗发现的历史完成任务不再安排六轮计数读取'); assert.equal(f.counters().maxGets, 1)
@@ -408,10 +408,10 @@ test('INITIAL_SCAN_REFRESH legacy目标位于中间分页，运行中进入普�
   rows[250] = job(); rows[640] = job('completed', { jobId: id(6000), sourceRootId: id(98) }); rows[645] = job('completed', { jobId: id(6001), rootRevision: '2' })
   const f = await fixture(t, { jobs: rows }); await f.enter()
   assert.deepEqual(f.calls.filter(value => value.command === 'localScan.page' && value.payload.limit === 200).map(value => value.payload.offset), [600, 400, 200])
-  assert.equal(f.pages.localLibrary.snapshot.value.total, 0); assert.equal(f.host.observations()[0].job.jobId, jobId)
+  assert.equal(f.pages.snapshot.value.total, 0); assert.equal(f.host.observations()[0].job.jobId, jobId)
   f.state.phase = 'completed'; f.state.total = 7; f.state.snapshotId = id(8)
   await f.tick()
-  assert.equal(f.currentView.value, 'local-library'); assert.equal(f.pages.localLibrary.snapshot.value.items.length, 7)
+  assert.equal(f.currentView.value, 'local-library'); assert.equal(f.pages.snapshot.value.items.length, 7)
   assert.equal(f.host.workbenchLibrary.state.value.libraries[0].totalAlbums, 7)
   assert.equal(f.host.workbenchLibrary.state.value.libraries[0].latestSnapshotId, id(8))
   assert.equal(f.host.observations()[0].settleAttempts, 0); assert.equal(f.host.observations()[0].finished, true); assert.equal(f.timers.size, 0)
@@ -428,8 +428,8 @@ test('INITIAL_SCAN_REFRESH 实际导入callback用原command receipt绑定，pen
   assert.equal(f.calls.filter(value => value.command === 'localScan.page').length, 0, '直接原receipt绑定无需遍历其他历史')
   assert.equal(f.host.observations()[0].job.phase, 'running')
   await f.enter('local-library'); f.state.phase = 'completed'; f.state.total = 7; await f.tick()
-  assert.equal(f.pages.localLibrary.snapshot.value.total, 7); assert.equal(f.host.workbenchLibrary.state.value.libraries[0].totalTracks, 7)
-  assert.equal(f.counters().invalidations, 2, '只保留真实导入成功的一次原双页失效意图')
+  assert.equal(f.pages.snapshot.value.total, 7); assert.equal(f.host.workbenchLibrary.state.value.libraries[0].totalTracks, 7)
+  assert.equal(f.counters().invalidations, 1, '只保留真实导入成功的一次原单一画廊失效意图')
   f.noWrites()
 })
 
@@ -460,17 +460,17 @@ test('INITIAL_SCAN_REFRESH 初见completed的缺失或旧快照只保内部未�
       f.state.snapshotId = snapshot; await f.host.workbenchLibrary.read()
       f.host.workbenchLibrary.state.value = null
       const gate = f.hold('nextRead'), reading = f.host.workbenchLibrary.read()
-      await gate.entered; await f.enter('coverdrop')
+      await gate.entered; await f.enter('settings'); await f.enter('local-library')
       assert.equal(f.host.workbenchLibrary.notice.value, '', 'bootstrap的busy短路不能制造notice')
       gate.release(); await reading; await f.drain()
-    } else await f.enter('coverdrop')
+    } else await f.enter('settings'); await f.enter('local-library')
     for (let attempt = 0; attempt < 2; attempt++) {
       await Promise.all([f.host.refreshLocalBrowserViews(), f.host.refreshLocalBrowserViews()]); await f.drain()
       assert.equal(f.host.observations()[0].settleAttempts, 0); assert.equal(f.timers.size, 0, '显式刷新已完成任务也不重开自动settle轮询')
       assert.ok(f.host.budgets().every((value: { pages: number; rows: number; restarts: number }) => value.pages <= 50 && value.rows <= 10000 && value.restarts <= 1))
       assert.equal(f.host.workbenchLibrary.notice.value, '')
     }
-    assert.equal(f.pages.coverDrop.snapshot.value.total, 7); assert.equal(f.host.workbenchLibrary.state.value.libraries[0].latestSnapshotId, snapshot)
+    assert.equal(f.pages.snapshot.value.total, 7); assert.equal(f.host.workbenchLibrary.state.value.libraries[0].latestSnapshotId, snapshot)
     assert.equal(f.host.observations()[0].observedSnapshot, snapshot); assert.equal(f.host.observations()[0].finished, true)
     assert.equal(f.host.workbenchLibrary.operations.value.length, 0, '普通已有库进入，没有虚构新导入意图')
     assert.equal(f.timers.size, 0)
@@ -478,19 +478,18 @@ test('INITIAL_SCAN_REFRESH 初见completed的缺失或旧快照只保内部未�
   })
 })
 
-test('INITIAL_SCAN_REFRESH 原get挂起后确认写回调再离页/换scope，双页真实失效仍独立完成', async t => {
+test('INITIAL_SCAN_REFRESH 原get挂起后确认写回调再离页/换scope，单一画廊真实失效仍独立完成', async t => {
   for (const action of ['leave', 'dataset'] as const) await t.test(action, async sub => {
     const f = await fixture(sub); await f.enter()
     const held = f.hold('nextGet'), pending = f.tick(); await held.entered
-    const libraryEpoch = f.pages.localLibrary.snapshot.value.artworkInvalidation?.epoch ?? 0, coverDropEpoch = f.pages.coverDrop.snapshot.value.artworkInvalidation?.epoch ?? 0
+    const libraryEpoch = f.pages.snapshot.value.artworkInvalidation?.epoch ?? 0
     const written = f.host.refreshLocalLibraryFromWorkbench()
-    assert.equal(f.counters().invalidations, 2, '确认写后的业务失效不排在挂起get后')
-    assert.equal(f.pages.localLibrary.snapshot.value.artworkInvalidation?.epoch, libraryEpoch + 1)
-    assert.equal(f.pages.coverDrop.snapshot.value.artworkInvalidation?.epoch, coverDropEpoch + 1)
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate() }
+    assert.equal(f.counters().invalidations, 1, '确认写后的业务失效不排在挂起get后')
+    assert.equal(f.pages.snapshot.value.artworkInvalidation?.epoch, libraryEpoch + 1)
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate() }
     else { f.state.datasetId = id(45); f.state.rootPresent = false; f.host.workbenchLibrary.state.value = { datasetId: id(45), revision: 'new', libraries: [], scanConcurrency: 12 } }
     held.release(); await Promise.all([pending, written]); await f.drain()
-    assert.equal(f.counters().invalidations, 2, '旧观察迟回或scope变化不丢失也不重放业务失效')
+    assert.equal(f.counters().invalidations, 1, '旧观察迟回或scope变化不丢失也不重放业务失效')
     assert.equal(f.host.observations().length, 0); assert.equal(f.timers.size, 0); assert.equal(f.counters().maxGets, 1); f.noWrites()
   })
 })
@@ -502,7 +501,7 @@ test('INITIAL_SCAN_REFRESH 离页/换dataset/卸载/pagehide/根修订变化丢�
     const held = f.hold('nextGet'), pending = f.tick()
     await held.entered
     const before = f.host.epoch()
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate() }
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate() }
     if (action === 'dataset') { f.state.datasetId = id(44); f.state.rootPresent = false; f.state.total = 0; f.host.workbenchLibrary.state.value = { datasetId: id(44), revision: 'new', libraries: [], scanConcurrency: 12 } }
     if (action === 'unmount') f.destroy()
     if (action === 'pagehide') f.listeners.get('pagehide')!()
@@ -536,7 +535,7 @@ test('INITIAL_SCAN_REFRESH 等待扫描超过旧六轮后仍观察，进度恢�
   assert.equal(f.timers.size, 1)
   assert.equal(f.host.observations()[0].finished, false)
   f.state.phase = 'completed'; f.state.total = 7; await f.tick()
-  assert.equal(f.pages.localLibrary.snapshot.value.total, 7)
+  assert.equal(f.pages.snapshot.value.total, 7)
   f.noWrites()
 })
 
@@ -657,7 +656,7 @@ test('SCAN_STATUS_READ_RECOVERY 已loaded墙首次roots/page失败无job和timer
     const f = await fixture(sub, { total: 7, phase: 'completed' })
     if (failure === 'roots') f.state.rootsFailures = 1; else f.state.pageFailures = 1
     await f.enter()
-    assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+    assert.equal(f.pages.snapshot.value.loaded, true)
     assert.match(f.host.scanStatus(), /尚未确认/u); assert.equal(f.host.observations().length, 0); assert.equal(f.timers.size, 0)
     assert.equal(f.host.attemptedRoots().length, 0, '失败只读发现不得占住root资格')
     const queries = f.galleryQueries.length
@@ -708,7 +707,7 @@ test('SCAN_STATUS_READ_RECOVERY 离页/换dataset/pagehide/unmount/原Core撤销
     const f = await fixture(sub, { total: 7, phase: 'completed' }); f.state.pageFailures = 1; await f.enter()
     f.state.pageFailures = 1; const held = f.hold('nextPage'), original = f.host.observeInitialScan(); await held.entered
     f.coreEvent('core.ready'); f.coreEvent('core.health'); const started = scanPages(f)
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate() }
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate() }
     if (action === 'dataset') { f.state.datasetId = id(45); f.state.rootPresent = false; f.host.workbenchLibrary.state.value = { datasetId: id(45), revision: 'new', libraries: [], scanConcurrency: 12 } }
     if (action === 'pagehide') f.listeners.get('pagehide')!()
     if (action === 'unmount') f.destroy()
@@ -796,7 +795,7 @@ async function loadedRootsSession(t: TestContext) {
   await session.activate({ deferTrackReads: true })
   assert.match(session.rootsError.value, new RegExp(errorText, 'u')); assert.equal(reads, 1)
   const f = await fixture(t, { total: 7, localSession: session }); await f.enter()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded, true)
+  assert.equal(f.pages.snapshot.value.loaded, true)
   return { ...f, session, countersRoots: () => ({ reads, maxActive, trackReads }),
     available: (value: boolean) => { available = value }, holdRoots: () => { const gate = deferred(); held = gate; t.after(() => gate.release()); return gate } }
 }
@@ -830,7 +829,7 @@ test('LOCAL_ROOTS_READ_RECOVERY 切页或销毁后迟到成功不清原错误、
     const f = await loadedRootsSession(sub), pages = f.galleryQueries.length, originalError = f.session.rootsError.value
     f.available(true); const held = f.holdRoots(); f.coreEvent('core.health'); await held.entered
     f.coreEvent('core.health'); f.coreEvent('core.health')
-    if (action === 'leave') { f.currentView.value = 'home'; f.pages.localLibrary.deactivate(); f.session.suspend() }
+    if (action === 'leave') { f.currentView.value = 'home'; f.pages.deactivate(); f.session.suspend() }
     else { f.destroy(); f.session.dispose() }
     held.release(); await f.drain()
     assert.equal(f.countersRoots().reads, 2); assert.equal(f.session.rootsError.value, originalError)

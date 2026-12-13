@@ -46,24 +46,30 @@ function readResult(commandId: string): void { if (resultActionsAvailable.value)
   </section>
   <section v-else class="workbench-section" aria-label="专辑歌词工作台">
     <h3>查询与选择歌词</h3>
-    <LyricsWritePermission @change="allowFileWrite = $event; model.writePermission.value = $event" />
-    <p>先预览带时间的歌词，选好后保存同名 .lrc 文件。已有文件会保留。</p>
+    <div v-show="model.selectedCount.value"><LyricsWritePermission @change="allowFileWrite = $event; model.writePermission.value = $event" /></div>
+    <p>查找和预览不会修改音乐文件。查询期间可随时关闭。</p>
     <div class="workbench-controls">
-      <button type="button" :disabled="!model.scope.value || model.busy.value || model.pending.value" @click="model.query(props.trackId)">{{ props.trackId ? '查找这首歌的歌词' : '查询此专辑缺词' }}</button>
-      <button v-if="model.session.value?.state === 'querying'" type="button" :disabled="model.locked.value" @click="model.cancelQuery()">停止查询</button>
+      <button type="button" :disabled="!model.scope.value || model.busy.value || model.querying.value || model.pending.value" @click="model.query(props.trackId)">{{ props.trackId ? '查找这首歌的歌词' : '查询此专辑缺词' }}</button>
+      <button v-if="model.querying.value" type="button" :disabled="model.locked.value" @click="model.cancelQuery()">停止查询</button>
       <button v-if="model.session.value" type="button" :disabled="model.busy.value" @click="model.refreshSession()">读取查询状态</button>
-      <label><input v-model="model.embed.value" type="checkbox" :disabled="model.locked.value || !!model.originalSave.value">保存LRC后嵌入WAV/FLAC歌词</label>
+      <label v-if="model.selectedCount.value"><input v-model="model.embed.value" type="checkbox" :disabled="model.locked.value || !!model.originalSave.value">保存LRC后嵌入WAV/FLAC歌词</label>
     </div>
     <p v-if="model.error.value" role="alert">{{ model.error.value }}</p><p v-if="model.notice.value" role="status">{{ model.notice.value }}</p>
-    <p v-if="model.session.value?.state === 'querying'" role="status">正在读取五来源候选…</p>
+    <p v-if="model.querying.value && !model.error.value" role="status">正在查找歌词…</p>
+    <p v-if="model.session.value?.state === 'ready' && !model.session.value.candidates.length && model.session.value.tracks.some(t => t.presence !== 'true' && t.match !== 'whole-track')" role="status">没有找到可预览的同步歌词，可重试或关闭。</p>
+    <p v-if="model.session.value?.state === 'stale'" role="alert">专辑资料已变化，请重新查找歌词。</p>
+    <section v-if="model.session.value?.existingText" aria-label="本地同步歌词">
+      <h4>{{ model.session.value.tracks[0]?.title }} · 本地同步歌词</h4>
+      <pre class="local-lyrics-preview">{{ model.session.value.existingText }}</pre>
+    </section>
     <article v-for="track in model.session.value?.tracks ?? []" :key="track.trackId" class="workbench-review-item">
       <h4>{{ track.title }}</h4><p>{{ presence[track.presence] }} · {{ matches[track.match] }}</p>
       <p v-if="track.plainSidecar">已有纯文本歌词，没有可播放的时间戳。原文件会保留。</p><ul aria-label="独立歌词来源结果"><li v-for="source in track.sources" :key="source.source">{{ sources[source.source] }} · {{ source.state === 'ok' ? '已返回' : source.state === 'failed' ? '失败' : source.state === 'budget' ? '超出读取限制' : source.state === 'cancelled' ? '已停止' : '暂不可用' }}</li></ul>
       <div v-for="candidate in model.session.value?.candidates.filter(value => value.trackId === track.trackId) ?? []" :key="candidate.candidateId" class="workbench-controls">
-        <label><input type="radio" :name="`lyrics-${track.trackId}`" :checked="track.selectedCandidateId === candidate.candidateId" :disabled="model.locked.value || model.busy.value || !!model.originalSave.value" @change="model.select(track.trackId, candidate.candidateId)">{{ sources[candidate.source] }} · {{ candidate.title }}<span v-if="nonempty(candidate.artist)"> · {{ candidate.artist }}</span><span v-if="nonempty(candidate.album)"> · {{ candidate.album }}</span> · {{ versions[candidate.version] }} · {{ candidate.language }}<span v-if="candidate.durationMs !== null"> · {{ Math.round(candidate.durationMs / 1000) }} 秒</span></label>
+        <label><input type="radio" :name="`lyrics-${track.trackId}`" :checked="!model.previewOnly.value && track.selectedCandidateId === candidate.candidateId" :disabled="model.locked.value || model.busy.value || !!model.originalSave.value" @change="model.select(track.trackId, candidate.candidateId)">{{ sources[candidate.source] }} · {{ candidate.title }}<span v-if="nonempty(candidate.artist)"> · {{ candidate.artist }}</span><span v-if="nonempty(candidate.album)"> · {{ candidate.album }}</span> · {{ versions[candidate.version] }} · {{ candidate.language }}<span v-if="candidate.durationMs !== null"> · {{ Math.round(candidate.durationMs / 1000) }} 秒</span></label>
         <button type="button" @click="model.preview(candidate.candidateId)">预览正文</button>
       </div>
-      <button v-if="track.selectedCandidateId" type="button" :disabled="model.locked.value || !!model.originalSave.value" @click="model.select(track.trackId, null)">撤销此曲目选择</button>
+      <button v-if="!model.previewOnly.value && track.selectedCandidateId" type="button" :disabled="model.locked.value || !!model.originalSave.value" @click="model.select(track.trackId, null)">撤销此曲目选择</button>
     </article>
     <section v-if="model.detail.value" aria-label="歌词正文预览"><h4>{{ model.detail.value.candidate.title }} · {{ sources[model.detail.value.candidate.source] }}</h4><p><span v-if="nonempty(model.detail.value.candidate.artist)">{{ model.detail.value.candidate.artist }}</span><span v-if="nonempty(model.detail.value.candidate.album)"> · {{ model.detail.value.candidate.album }}</span><span v-if="model.detail.value.candidate.durationMs !== null"> · {{ Math.round(model.detail.value.candidate.durationMs / 1000) }} 秒</span></p><pre :key="JSON.stringify([model.session.value?.sessionId, model.detail.value.candidate.candidateId])" class="workbench-lyrics-body">{{ model.detail.value.body }}</pre></section>
     <p v-if="model.selectedCount.value">已选 {{ model.selectedCount.value }} 首；已有同名LRC不会被覆盖。</p>
@@ -84,6 +90,7 @@ function readResult(commandId: string): void { if (resultActionsAvailable.value)
   </section>
 </template>
 <style scoped>
+.local-lyrics-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.85; max-height: 45vh; overflow-y: auto; user-select: text; padding: 0.5rem 0; }
 .workbench-section .workbench-result-button { min-height: 44px; }
 .workbench-lyrics-body { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 16px; border: 1px solid var(--mb-glass-border); border-radius: 8px; }
 </style>

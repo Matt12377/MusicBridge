@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   createBuiltInAudioPresets,
   createDefaultAudioDspConfig,
@@ -235,7 +236,15 @@ export class AudioDspStore {
   }
 
   getActivePresetId(): string | null {
-    return this.state.activePresetId;
+    const id = this.state.activePresetId;
+    const preset = this.builtInPresets.find((p) => p.id === id);
+    if (!preset || preset.config.output.pureDirect) return id;
+    // 旧版同名预设仍按原参数播放，界面不把旧曲线标成新版。
+    const cfg = this.state.config;
+    const ref = preset.config;
+    if (!isDeepStrictEqual(cfg.peq, ref.peq) || !isDeepStrictEqual(cfg.loudness, ref.loudness)
+        || !isDeepStrictEqual(cfg.volumeLeveling, ref.volumeLeveling)) return null;
+    return id;
   }
 
   listPresets(): AudioDspPreset[] {
@@ -360,6 +369,14 @@ export class AudioDspStore {
   applyPreset(presetId: string): AudioDspConfig | null {
     const preset = this.listPresets().find((p) => p.id === presetId);
     if (!preset) return null;
+    // 房间校正是独立信号链，不能让手动选音色或切区自动加载预设将其覆盖。
+    if (this.state.config.roomCorrection?.enabled) return null;
+    if (preset.id === 'builtin-pure-direct') {
+      this.state.config.output.pureDirect = true;
+      this.state.activePresetId = preset.id;
+      this.save();
+      return this.getConfig();
+    }
     const existingConv = this.state.config.convolution;
     const existingOutput = this.state.config.output;
     const nextConfig = structuredClone(preset.config);

@@ -243,3 +243,20 @@ test('430准备回显必须是原全集fileRevision，迟到成员漂移不会�
   }
   const session=await f.service.query({scope:f.scope});await f.service.wait(session.sessionId);assert.equal((await f.service.readSession({sessionId:session.sessionId})).state,'stale');assert.equal(f.calls.provider,0);assert.equal(f.calls.writer,0)}
 })
+
+test('单曲已核实的本地同步歌词只供查看，零联网、零写入，失效后正文撤下', async t => {
+  const f = fixture(); t.after(() => f.service.close())
+  const existingText = '[00:01] 合成同步歌词'
+  f.ports.capture.prepareQuery = async capture => capture.tracks.map(row => ({
+    trackId: row.trackId, fileRevision: row.fileRevision, lrc: 'true' as const, embedded: row.embedded, existingText,
+  }))
+  const query = await f.service.query({ scope: f.scope, trackId: 'track' })
+  await f.service.wait(query.sessionId)
+  const result = await f.service.readSession({ sessionId: query.sessionId })
+  assert.equal(result.state, 'ready'); assert.equal(result.existingText, existingText)
+  assert.equal(result.tracks[0]?.match, 'existing')
+  assert.equal(f.calls.provider, 0); assert.equal(f.calls.writer, 0)
+  f.control.current = false
+  const stale = await f.service.readSession({ sessionId: query.sessionId })
+  assert.equal(stale.state, 'stale'); assert.equal(stale.existingText, undefined)
+})

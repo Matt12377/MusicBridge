@@ -1,3 +1,4 @@
+import { fixtureHistory, bindPlaybackTestWorker } from './playback-history-fixture.js';
 import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
@@ -24,7 +25,9 @@ const scope: Readonly<MobileContentScope> = { serverId: SERVER, datasetId: DATAS
 function deferred() { let resolve!: () => void; const promise = new Promise<void>(yes => { resolve = yes; }); return { promise, resolve }; }
 
 /** 真实HTTPS、wire、Main、播放业务guard和状态Worker；Owner/来源/认证叶全为合成，不接真实账号。 */
+bindPlaybackTestWorker();
 async function fixture(t: TestContext) {
+  const history = fixtureHistory(t, DATASET);
   assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, 'playback-feature-')), key = randomBytes(32);
   let stored: MobileSealedState = { kind: 'missing', datasetId: DATASET, revision: 0 }, revoked = false, authCalls = 0, saves = 0, prepares = 0, controls = 0;
@@ -55,6 +58,15 @@ async function fixture(t: TestContext) {
       if (request.kind === 'playback-activity') return { kind: 'playback-activity', datasetId: DATASET,
         ownerEpoch: '11111111-1111-4111-8111-111111111111', operation: request.request.operation,
         leaseId: '22222222-2222-4222-8222-222222222222' };
+      if (request.kind === 'playback-history') {
+        const q = request.request;
+        if (q.op !== 'commit' || q.next.token.revision === q.expected.revision) return history.dispatch(q);
+
+        const reply = history.dispatch(q);
+        assert.equal(reply.kind, 'committed');
+        saves++;
+        return reply;
+      }
       if (request.kind === 'playback-load') return structuredClone(stored);
       assert.equal(request.kind, 'playback-save'); if (request.kind !== 'playback-save') throw new Error('非本测试Owner操作。');
       assert.equal(request.request.expectedRevision, stored.revision); saves++;

@@ -253,18 +253,24 @@ function segmentBoundsMs(
   }
 }
 
+// 成员随队列项保留在内存中，预取、切歌和续流都沿用点歌时的授权。
+const memberProviders = new WeakMap<QueueItem,NeteasePort>();
+export const queueProvider = new AsyncLocalStorage<NeteasePort>();
 function normalizeQueueItem(input: QueueInput): QueueItem {
   const preferenceInput = input.qualityPreference ?? input.quality;
   const qualityPreference = parseQualityPreference(preferenceInput);
   const preferredSource: PlaybackSourcePreference = input.preferredSource === 'smart' || input.preferredSource === 'roon'
     ? input.preferredSource
     : 'netease';
-  return {
+  const item: QueueItem = {
     entryId: randomUUID(),
     trackId: normalizeTrackId(input.trackId),
     qualityPreference,
     ...(preferredSource !== 'netease' ? { preferredSource } : {}),
   };
+  const member=queueProvider.getStore();
+  if(member) memberProviders.set(item,member);
+  return item;
 }
 
 function normalizeNativeRoonQueueItem(input: NativeRoonQueueInput): QueueItem {
@@ -924,7 +930,8 @@ export class BridgeController {
     this.queuePersistence='NEEDS_REVALIDATION';this.playbackState='idle';this.queueProjectionDirty=true;this.notifyPlaybackChanged();
   }
   private persistQueue(items:QueueItem[]=this.queue,index:number=this.queueIndex,queueId:string=this.queueId): Promise<void> {
-    const candidate=[...items],acceptedRevision=this.logicalRevision;
+    // 旧版持久队列没有成员字段。避免重启后用主账号解析其他成员的网易云曲目。
+    const candidate=items.filter(item=>!memberProviders.has(item)),acceptedRevision=this.logicalRevision;
     const port=this.dependencies.localSources;if(!port?.saveMBQueue)return Promise.resolve();
     const work=this.queueSaveTail.then(async()=>{
       if(this.localGuardRejects('intentMatch',this.localClosing) || this.localGuardRejects('sourceMatch',!port.isLocalSourceCurrent?.()))throw this.cancelled();
@@ -933,7 +940,7 @@ export class BridgeController {
       if(this.localGuardRejects('snapshotMatch',this.logicalRevision!==acceptedRevision && queueId===this.queueId))throw this.cancelled();
       const expectedRevision=this.logicalRevision;
       const queue:MBQueueRecord={schemaVersion:'1.2',datasetId:this.queueDatasetId!,queueId,revision:String(BigInt(expectedRevision)+1n),
-        currentEntryId:candidate[index]?.entryId ?? null,restartPolicy:{reResolve:true,autoplay:false},
+        currentEntryId:items[index] && !memberProviders.has(items[index]!) ? items[index]!.entryId ?? null : null,restartPolicy:{reResolve:true,autoplay:false},
         entries:candidate.map(logicalQueueEntry)};
       const result=await port.saveMBQueue!({expectedRevision,queue});
       if(this.localGuardRejects('intentMatch',this.localClosing) || this.localGuardRejects('sourceMatch',!port.isLocalSourceCurrent?.()) || this.localGuardRejects('snapshotMatch',result.revision!==queue.revision) || this.localGuardRejects('snapshotMatch',result.queueId!==queue.queueId))throw this.cancelled();
@@ -2937,7 +2944,7 @@ export class BridgeController {
       return;
     }
 
-    if (!this.dependencies.netease.configured) {
+    if (!this.providerFor(item).configured) {
       throw new BridgeError(
         'NETEASE_NOT_CONFIGURED',
         'NETEASE_COOKIE is not configured',
@@ -2974,20 +2981,20 @@ export class BridgeController {
     } else if (item.preferredSource === 'smart') {
       metadata = item.track
         ? { ...item.track, artists: [...item.track.artists] }
-        : await this.waitOwned(owner, this.dependencies.netease.getTrack(item.trackId, {
+        : await this.waitOwned(owner, this.providerFor(item).getTrack(item.trackId, {
           signal: owner.abort.signal, priority: 'playback',
         }));
       this.reportStartupStage(startupTrace, 'metadata-ready');
     } else {
       const metadataRequest: Promise<TrackMetadata> = item.track
         ? Promise.resolve({ ...item.track, artists: [...item.track.artists] })
-        : this.dependencies.netease.getTrack(item.trackId, { signal: owner.abort.signal, priority: 'playback' });
+        : this.providerFor(item).getTrack(item.trackId, { signal: owner.abort.signal, priority: 'playback' });
       [metadata, initialStream] = await this.waitOwned(owner, Promise.all([
         metadataRequest.then((value) => {
           this.reportStartupStage(startupTrace, 'metadata-ready');
           return value;
         }),
-        this.dependencies.netease.resolveStream(item.trackId, requestedQuality, {
+        this.providerFor(item).resolveStream(item.trackId, requestedQuality, {
           signal: owner.abort.signal, priority: 'playback',
         }).then((value) => {
           this.reportStartupStage(startupTrace, 'stream-url-ready');
@@ -3035,7 +3042,7 @@ export class BridgeController {
     item.resolvedSource = 'netease';
     this.queueProjectionDirty = true;
     if (!initialStream) {
-      initialStream = await this.waitOwned(owner, this.dependencies.netease.resolveStream(
+      initialStream = await this.waitOwned(owner, this.providerFor(item).resolveStream(
         item.trackId, requestedQuality, { signal: owner.abort.signal, priority: 'playback' },
       ));
       this.reportStartupStage(startupTrace, 'stream-url-ready');
@@ -3348,7 +3355,7 @@ export class BridgeController {
         if (!item) return;
         if (item.localSelection || item.logicalSource || item.track || !this.queue.includes(item) || item === this.owner?.item) continue;
         try {
-          const track = toTrackSummary(await this.dependencies.netease.getTrack(item.trackId, {
+          const track = toTrackSummary(await this.providerFor(item).getTrack(item.trackId, {
             signal: hydration.abort.signal, priority: 'background',
           }));
           if (!this.hydrationIsCurrent(hydration) || !this.queue.includes(item)) return;
@@ -3650,11 +3657,14 @@ export class BridgeController {
     void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
   }
 
+  private providerFor(item?:QueueItem) {
+    return (item && memberProviders.get(item)) ?? this.dependencies.netease;
+  }
   private scheduleNextPreparation(): void {
     if (!this.activePlayback || this.playbackState !== 'playing') return;
     const item = this.queue[this.queueIndex + 1];
     if(item && (item.localSelection || item.logicalSource?.kind==='local_file')){this.nextPreparation?.abort.abort();this.nextPreparation=undefined;this.scheduleLocalNext(item);return;}
-    this.cancelLocalNext();if(!this.dependencies.netease.configured)return;
+    this.cancelLocalNext();if(!this.providerFor(item).configured)return;
     if (!item || item.localSelection || item.roonReference || item.preferredSource === 'roon' || item.preferredSource === 'smart') {
       this.cancelNextPreparation();
       return;
@@ -3674,8 +3684,8 @@ export class BridgeController {
         const resolvedAtMs = this.now();
         const [metadata, stream] = await Promise.all([
           item.track ? Promise.resolve({ ...item.track, artists: [...item.track.artists] })
-            : this.dependencies.netease.getTrack(item.trackId, { signal: abort.signal, priority: 'background' }),
-          this.dependencies.netease.resolveStream(item.trackId, quality, { signal: abort.signal, priority: 'background' }),
+            : this.providerFor(item).getTrack(item.trackId, { signal: abort.signal, priority: 'background' }),
+          this.providerFor(item).resolveStream(item.trackId, quality, { signal: abort.signal, priority: 'background' }),
         ]);
         if (!isCurrent()) return undefined;
         await this.dependencies.gateway.preflight(stream, abort.signal);
@@ -3776,7 +3786,7 @@ export class BridgeController {
       refreshUsed = true;
       try {
         this.guardOwner(owner);
-        cached = await this.dependencies.netease.resolveStream(trackId, quality, {
+        cached = await this.providerFor(owner.item).resolveStream(trackId, quality, {
           signal: owner.abort.signal, priority: 'playback',
         });
       } catch (error) {
@@ -3807,7 +3817,7 @@ export class BridgeController {
     const bridgeError = asBridgeError(error);
     this.lastPlaybackError = bridgeError.code;
     this.lastPlaybackIssue = this.issueForError(bridgeError);
-    if (bridgeError.code === 'AUTH_EXPIRED') {
+    if (bridgeError.code === 'AUTH_EXPIRED' && !memberProviders.has(this.owner?.item ?? this.queue[this.queueIndex]!)) {
       try {
         this.dependencies.onProviderAuthExpired?.();
       } catch {

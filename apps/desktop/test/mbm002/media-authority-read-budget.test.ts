@@ -1,3 +1,4 @@
+import { fixtureHistory } from './playback-history-fixture.js';
 import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { after, type TestContext } from 'node:test';
@@ -94,6 +95,7 @@ type HoldPhase = 'open' | 'initial' | 'before-read' | 'after-read' | 'before-wri
 interface ClientResult { ok: boolean; status: number; bytes: Buffer }
 /** 真实TLS入口、Main/Service组合、Supervisor原RPC和真实codec线程；只替换Owner/源的叶端口。 */
 async function fixture(t: TestContext) {
+  const history = fixtureHistory(t, DATASET);
   assert.ok(isFixturePath(process.env.TMPDIR, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
   const directory = mkdtempSync(path.join(process.env.TMPDIR!, 'mac69-media-budget-')), key = randomBytes(32);
   const owner = new ControlledPort(), child = new ControlledChild();
@@ -151,6 +153,7 @@ async function fixture(t: TestContext) {
   const handle = createMobilePlaybackBackend({ serverId: SERVER, datasetId: DATASET, authKey: key, auth, assertCurrent() {},
     contentPort: content as unknown as ReturnType<typeof createMainMobileContentPort>,
     async requestOwner(request): Promise<MobileOwnerPrivateResult> {
+      if (request.kind === 'playback-history') return history.dispatch(request.request);
       if (request.kind === 'playback-load') return structuredClone(stored);
       if (request.kind === 'playback-activity') return { kind: 'playback-activity', datasetId: DATASET,
         ownerEpoch: '11111111-1111-4111-8111-111111111111', operation: request.request.operation,

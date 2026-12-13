@@ -453,12 +453,14 @@ echo "{\\"type\\":\\"done\\",\\"indexed\\":8,\\"total\\":8}"
   );
 
   let acousticsActive = false;
+  let playing = false;
   const mgr = new BackgroundEngineManager({
     dataDir: path.join(tmp, 'data'),
     modelsDir: path.join(tmp, 'models'),
     workerBinaryPath: workerScript,
     probes: {
       isAcousticsMeasurementActive: () => acousticsActive,
+      isMediaBusy: () => playing,
       getTotalCatalogTracks: () => 8,
       getPendingAcousticTrackCount: () => 8,
     },
@@ -488,6 +490,16 @@ echo "{\\"type\\":\\"done\\",\\"indexed\\":8,\\"total\\":8}"
     mgr.notifyYieldStateChanged();
     assert.equal(mgr.getSnapshot().tasks.find(t => t.id === 'acoustic-index')?.state, 'running');
 
+    playing = true;
+    mgr.notifyYieldStateChanged();
+    const state = () => mgr.getSnapshot().tasks.find(t => t.id === 'acoustic-index')?.state;
+    assert.equal(state(),'yielding');
+    await mgr.controlTask('acoustic-index','pause');
+    playing = false;
+    mgr.notifyYieldStateChanged();
+    assert.equal(state(),'paused');
+    await mgr.controlTask('acoustic-index','resume');
+    assert.equal(state(),'running');
     await mgr.controlTask('acoustic-index', 'stop');
   } finally {
     mgr.dispose();

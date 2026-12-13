@@ -551,6 +551,13 @@ function observeLocalWorkbenchWebLayout():void {
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',observeLocalWorkbenchWebLayout,{once:true});else observeLocalWorkbenchWebLayout()
 
 const nativeDirectoryListeners=new Set<(event:TrustedDirectoryDropEvent)=>boolean|void>()
+if (process.argv?.includes('--music-bridge-family=v1')) {
+  contextBridge.exposeInMainWorld('mousaFamily',Object.freeze({
+    manage:(request:unknown)=>request && typeof request==='object' && (request as {action?:unknown}).action==='read'
+      ? initialBootstrap.then(()=>invokeObserved('family:manage',{action:'read'}))
+      : invokePerformance('family:manage',request),
+  }))
+}
 contextBridge.exposeInMainWorld('musicBridgeNative',Object.freeze({
   subscribeDirectoryDrop(listener:(event:TrustedDirectoryDropEvent)=>boolean|void):()=>void {
     if(typeof listener!=='function')throw new Error('原生目录订阅无效。')

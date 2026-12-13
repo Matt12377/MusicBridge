@@ -15,7 +15,7 @@ export interface LocalLyricsLibraryCapture { library: LocalLyricsLibraryRequest;
 export interface LocalLyricsCapturePort {
   capture(scope: LocalLyricsScope, originalCommandId?: string): Promise<LocalLyricsCapture>
   /** query受理后才执行完整物理盘点；仅同authorityRef原捕获，完成前不能select/save。 */
-  prepareQuery?(capture:LocalLyricsCapture,signal:AbortSignal,trackId?:string):Promise<readonly LocalLyricsInventoryObservation[]>
+  prepareQuery?(capture:LocalLyricsCapture,signal:AbortSignal,trackId?:string):Promise<readonly (LocalLyricsInventoryObservation & { existingText?: string })[]>
   assertCurrent(capture: LocalLyricsCapture, originalCommandId?: string): Promise<void>
   captureLibrary(library: LocalLyricsLibraryRequest): Promise<LocalLyricsLibraryCapture>
   assertLibraryCurrent(capture: LocalLyricsLibraryCapture): Promise<void>

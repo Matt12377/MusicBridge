@@ -138,22 +138,17 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
   return { props, all: (el?: Host) => el ? all(el) : [...all(host), ...all(portal)], text, settle, event, click, input, active: () => document.activeElement, scroll: () => all(host).find(el => el.props.class === 'content-scroll')! }
 }
 
-test('本地专辑浏览的搜索和原七类筛选按读取事实派发，缺图入口保留准确身份', async t => {
+test('浏览只提供曲库筛选和播放，不分发补词或补图请求', async t => {
   const searches: unknown[] = [], actions: unknown[] = []
   const f = await mounted(t, 'LocalAlbumBrowser.vue', { state: snapshot(), roots: [libraryRoot], onSearch: (request: unknown) => searches.push(request), onWorkbench: (request: unknown) => actions.push(request) })
-  assert.equal(f.all().filter(el => el.props['aria-pressed'] !== undefined && String(el.props.class).includes('local-album-filter')).length, 9)
+  assert.equal(f.all().filter(el => el.props['aria-pressed'] !== undefined && String(el.props.class).includes('local-album-filter')).length, 7)
   await f.input(f.all().find(el => el.props.id === 'local-album-search-query'), '明确版本')
   const form = f.all().find(el => el.props.role === 'search')!; form.props.onSubmit(f.event(form)); await f.settle()
   assert.deepEqual(searches[0], { query: '明确版本', rootId: null, filter: 'all' })
   await f.click(f.all().find(el => el.type === 'button' && f.text(el).startsWith('track 音轨')))
   assert.deepEqual(searches[1], { query: '', rootId: null, filter: 'track-named-audio' })
-  await f.click(f.all().find(el => el.type === 'button' && f.text(el).startsWith('缺歌词')))
-  assert.deepEqual(searches[2], { query: '', rootId: null, filter: 'missing-lyrics' })
-  assert.equal(f.all().filter(el => el.props['data-local-album-id']).length, 0)
-  await f.click(f.all().find(el => el.type === 'button' && f.text(el) === '仅缺封面'))
-  assert.equal(f.all().filter(el => el.props['data-local-album-id']).length, 1)
-  await f.click(f.all().find(el => /^为 合成专辑 1 (?:查找|补)封面$/u.test(String(el.props['aria-label']))))
-  assert.deepEqual(actions, [{ action: 'artwork', albumId: 'local-album-1', editionId: id(101), trackId: id(1001) }])
+  assert.doesNotMatch(f.text(), /缺歌词|仅缺封面|仅缺同步歌词|整理工作台/u)
+  assert.deepEqual(actions, [])
 })
 
 test('普通本地浏览页隐藏管理入口，缺封面只保留占位且修饰键仍可打开专辑', async t => {
@@ -220,14 +215,14 @@ test('首次读错误、初始加载、确认空结果和服务未接入各有�
   current.initialLoading = false; current.loaded = true; current.status = 'empty'; await f.settle()
   assert.match(f.text(), /音乐库还没有专辑/u)
   f.props.readAvailable = false; await f.settle()
-  assert.match(f.text(), /专辑浏览服务尚未接入/u); assert.ok(f.all().find(el => el.type === 'button' && f.text(el) === '打开整理工作台')?.props.disabled)
+  assert.match(f.text(), /专辑浏览服务尚未接入/u); assert.doesNotMatch(f.text(), /打开整理工作台/u)
 })
 
-test('零轨目录仍能进入选图、AI与CUE工作台，不伪造代表曲目', async t => {
+test('零轨目录保留事实，不伪造代表曲目或派发整理操作', async t => {
   const emptyAlbum = album(9, { kind: 'source-directory', editionId: null, trackCount: 0, representativeTrackId: null, statuses: ['cue-unsplit', 'parse-failed'] }), actions: unknown[] = []
   const f = await mounted(t, 'LocalAlbumDetail.vue', { album: emptyAlbum, tracks: [], onWorkbench: (request: unknown) => actions.push(request) })
-  for (const label of ['选择封面', 'AI 整理', 'CUE 分轨']) await f.click(f.all().find(el => el.type === 'button' && f.text(el) === label))
-  assert.deepEqual(actions, [{ action: 'artwork', albumId: 'local-album-9' }, { action: 'ai', albumId: 'local-album-9' }, { action: 'cue', albumId: 'local-album-9' }])
+  assert.doesNotMatch(f.text(), /选择封面|AI 整理|CUE 分轨/u)
+  assert.deepEqual(actions, [])
   assert.match(f.text(), /名称解析失败/u); assert.doesNotMatch(f.text(), /音频解析失败/u)
   assert.ok(f.all().find(el => el.type === 'button' && f.text(el).includes('播放首曲'))?.props.disabled)
 })
@@ -388,59 +383,34 @@ test('未探测与来源不可用不显示成确认缺图，零轨目录仍请�
   const value = album(3, { kind: 'source-directory', editionId: null, trackCount: 0, representativeTrackId: null, artworkState: 'unknown', statuses: [] }), reads: string[] = []
   const f = await mounted(t, 'LocalAlbumGrid.vue', { albums: [value], artwork: {}, loaded: true, 'onEnsure-artwork': (item: LocalAlbumSummary) => reads.push(item.id) })
   assert.match(f.text(), /封面尚未探测/u); assert.doesNotMatch(f.text(), /未找到封面/u)
-  assert.deepEqual(reads, [value.id]); assert.ok(f.all().find(el => el.type === 'button' && f.text(el) === '查找封面'))
+  assert.deepEqual(reads, [value.id]); assert.doesNotMatch(f.text(), /查找封面/u)
   f.props.albums = [{ ...value, artworkState: 'source-unavailable' }]
   f.props.artwork = { [value.id]: { status: 'error', dataUrl: null, error: '源目录暂时不可读取', canRetry: true } }; await f.settle()
   assert.match(f.text(), /来源不可用，封面未读取/u); assert.doesNotMatch(f.text(), /未找到封面/u)
   assert.equal(f.all().find(el => el.props['aria-label'] === '重试读取 合成专辑 3 的封面')?.props.disabled, false)
 })
 
-test('普通单击仍进专辑，Cmd/Ctrl和Shift多选保留CUE/零曲目及批量真实身份', async t => {
-  const albums = [album(1), album(2, { kind: 'source-directory', editionId: null, trackCount: 0, representativeTrackId: null, revision: '7', statuses: [] }), album(3, { statuses: ['cue-unsplit'], revision: '3' }), album(4)]
-  const state = snapshot({ items: albums, total: albums.length }), selected: string[] = [], batches: unknown[] = [], singleActions: unknown[] = [], plays: string[] = []
-  const f = await mounted(t, 'LocalAlbumBrowser.vue', { state, roots: [libraryRoot], onSelect: (value: LocalAlbumSummary) => { selected.push(value.id); (f.props.state as LocalAlbumBrowserSnapshot).selectedAlbum = value }, onBack: () => { (f.props.state as LocalAlbumBrowserSnapshot).selectedAlbum = null }, 'onWorkbench-batch': (value: unknown) => batches.push(value), onWorkbench: (value: unknown) => singleActions.push(value), onPlay: (value: string) => plays.push(value) })
-  const card = (n: number) => f.all().find(el => el.props['data-local-album-id'] === `local-album-${n}`)!
-  const choice = (n: number) => f.all().find(el => el.props.role === 'checkbox' && el.props['aria-label'].startsWith(`取消选择 合成专辑 ${n}，`))
-  await f.click(card(1), { metaKey: true }); await f.click(card(3), { shiftKey: true })
-  assert.deepEqual(selected, []); assert.equal((f.props.state as LocalAlbumBrowserSnapshot).selectedAlbum, null)
-  assert.match(f.text(), /已选择 3 张专辑/u); assert.equal(choice(2)?.props['aria-checked'], true); assert.equal(choice(3)?.props['aria-checked'], true)
-  await f.click(card(4), { ctrlKey: true }); assert.match(f.text(), /已选择 4 张专辑/u)
-  await f.click(card(4), { ctrlKey: true }); assert.match(f.text(), /已选择 3 张专辑/u)
-  await f.click(card(1)); assert.deepEqual(selected, ['local-album-1'])
-  await f.click(f.all().find(el => el.type === 'button' && f.text(el).trim() === '本地专辑'))
-  assert.match(f.text(), /已选择 3 张专辑/u)
-  await f.click(f.all().find(el => el.type === 'button' && f.text(el).trim() === '批量整理'))
-  assert.deepEqual(batches, [{ action: 'overview', albums: [
-    { albumKey: 'local-album-1', rootId: libraryRoot.root.id, revision: '1', kind: 'edition', title: '合成专辑 1', artists: ['合成作者'], editionId: id(101), representativeTrackId: id(1001) },
-    { albumKey: 'local-album-2', rootId: libraryRoot.root.id, revision: '7', kind: 'source-directory', title: '合成专辑 2', artists: ['合成作者'], editionId: null, representativeTrackId: null },
-    { albumKey: 'local-album-3', rootId: libraryRoot.root.id, revision: '3', kind: 'edition', title: '合成专辑 3', artists: ['合成作者'], editionId: id(103), representativeTrackId: id(1003) },
-  ] }])
-  assert.deepEqual(plays, []); assert.deepEqual(singleActions, [])
-  await f.click(f.all().find(el => /^为 合成专辑 1 (?:查找|补)封面$/u.test(String(el.props['aria-label']))))
-  assert.deepEqual(singleActions, [{ action: 'artwork', albumId: 'local-album-1', editionId: id(101), trackId: id(1001) }])
+for (const key of ['ctrlKey','metaKey','shiftKey']) test('浏览修饰键只进入原发行，不隐式创建批量操作 ' + key, async t => {
+  const albums = [album(1),album(2)], selected: string[] = [], batches: unknown[] = []
+  const f = await mounted(t, 'LocalAlbumBrowser.vue', { state: snapshot({ items: albums, total: 2 }),
+    onSelect: (value: LocalAlbumSummary) => selected.push(value.id), 'onWorkbench-batch': (value: unknown) => batches.push(value) })
+  await f.click(f.all().find(el => el.props['data-local-album-id'] === albums[1]!.id)!, { [key]: true })
+  assert.deepEqual(selected,[albums[1]!.id])
+  assert.deepEqual(batches,[])
+  assert.equal(f.all().filter(el => el.props.role === 'checkbox').length,0)
 })
 
-test('可见选择按钮、取消、查询范围变化与真实刷新身份约束批量入口', async t => {
-  const state = snapshot({ items: [album(1), album(2)], total: 2 }), batches: unknown[] = []
-  const f = await mounted(t, 'LocalAlbumBrowser.vue', { state, 'onWorkbench-batch': (value: unknown) => batches.push(value) })
-  const choose = (n: number) => f.all().find(el => el.props.role === 'checkbox' && el.props['aria-label'].startsWith(`选择 合成专辑 ${n}，`))!
-  await f.click(choose(1)); await f.click(choose(2)); assert.match(f.text(), /已选择 2 张专辑/u)
-  const current = f.props.state as LocalAlbumBrowserSnapshot
-  current.refreshing = true; await f.settle()
-  const batchButton = f.all().find(el => el.type === 'button' && f.text(el).trim() === '批量整理')!
-  assert.equal(batchButton.props.disabled, true); await f.click(batchButton); assert.deepEqual(batches, [])
-  current.items = [album(2, { rootId: id(99), revision: '12' })]; current.refreshing = false; await f.settle()
-  assert.match(f.text(), /已选择 1 张专辑/u)
-  f.props.managementAvailable = false; await f.settle(); await f.click(batchButton); assert.deepEqual(batches, [])
-  f.props.managementAvailable = true; await f.settle(); await f.click(batchButton)
-  assert.deepEqual(batches, [{ action: 'overview', albums: [{ albumKey: 'local-album-2', rootId: id(99), revision: '12', kind: 'edition', title: '合成专辑 2', artists: ['合成作者'], editionId: id(102), representativeTrackId: id(1002) }] }])
-  await f.click(f.all().find(el => el.type === 'button' && f.text(el).trim() === '取消选择'))
-  assert.doesNotMatch(f.text(), /已选择 \d+ 张专辑/u); assert.equal(f.active()?.props['data-local-album-id'], 'local-album-2')
-  await f.click(choose(2)); current.query = '新范围'; await f.settle(); assert.doesNotMatch(f.text(), /已选择 \d+ 张专辑/u)
-  assert.equal(f.all().find(el => el.props.role === 'checkbox')?.props['aria-checked'], false)
+for (const presence of ['true','false','unknown'] as const) test('历史歌词标记不控制正文入口 ' + presence, async t => {
+  const regular = { ...track(1), lyricsPresence:presence }
+  const f = await mounted(t,'LocalAlbumDetail.vue',{album:album(), tracks:[regular]})
+  assert.doesNotMatch(f.text(), /查找歌词|整理歌词|补齐本专辑缺词|待检查|查看歌词/u)
+  const trigger = f.all().find(el => el.props['aria-label'] === '打开 合成曲目 1 的更多操作')!
+  await f.click(trigger)
+  assert.ok(f.all().some(el => el.props.role === 'menuitem' && f.text(el) === '查看歌词'))
+  assert.doesNotMatch(f.text(), /查找歌词|整理歌词|补齐本专辑缺词|待检查/u)
 })
 
-test('跨虚拟窗口连续选择超正式100上限时原子拒绝，不截取假批次或自动派发', async t => {
+test('跨虚拟窗口键盘访问仍能打开第101张专辑，不创建批次', async t => {
   const albums = Array.from({ length: 112 }, (_value, index) => album(index + 1)), batches: unknown[] = [], opened: unknown[] = []
   const f = await mounted(t, 'LocalAlbumBrowser.vue', { state: snapshot({ items: albums, total: albums.length }), 'onWorkbench-batch': (value: unknown) => batches.push(value), onSelect: (value: unknown) => opened.push(value) })
   await f.click(f.all().find(el => el.props['data-local-album-id'] === 'local-album-1'), { metaKey: true })
@@ -455,9 +425,9 @@ test('跨虚拟窗口连续选择超正式100上限时原子拒绝，不截取�
   }
   const distant = f.all().find(el => el.props['data-local-album-id'] === 'local-album-101')!
   assert.ok(distant, '正式虚拟网格未挂载目标卡片'); await f.click(distant, { shiftKey: true })
-  assert.match(f.text(), /一次最多选择 100 张专辑/u); assert.match(f.text(), /已选择 1 张专辑/u)
-  assert.deepEqual(batches, []); assert.deepEqual(opened, [])
-  await f.click(distant, { ctrlKey: true }); assert.match(f.text(), /已选择 2 张专辑/u); assert.doesNotMatch(f.text(), /一次最多选择/u)
+  assert.deepEqual(batches, [])
+  assert.deepEqual(opened, [albums[0], albums[100]])
+  assert.doesNotMatch(f.text(), /已选择 .* 张专辑/u)
 })
 
 
@@ -662,7 +632,7 @@ test('真实 Browser+Grid+model 按服务返回的完整 artwork tuple 与 revis
 })
 
 
-test('真实 Browser 与 model 双向选择连接在同范围发布时保持选择，只有实际 query/root/filter 改变清一次', async t => {
+test('正式浏览保留原模型同范围选择，切换范围只清理模型，不再派发批量操作', async t => {
   const values = [album(1)], selections: readonly string[][] = []
   let liveProps: Record<string, unknown> | undefined
   const model = createLocalAlbumBrowserModel({ api: {
@@ -677,16 +647,21 @@ test('真实 Browser 与 model 双向选择连接在同范围发布时保持选�
   })
   const f = await mounted(t, 'LocalAlbumBrowser.vue', liveProps); t.after(model.dispose)
   await model.activate(); await f.settle(); assert.equal(model.getSnapshot().status, 'ready')
-  const choose = async () => { await f.click(f.all().find(el => el.props.role === 'checkbox' && el.props['aria-label'].startsWith('选择 合成专辑 1，'))); assert.deepEqual(model.getSnapshot().selectedAlbumIds, [values[0]!.id]); assert.match(f.text(), /已选择 1 张专辑/u) }
+  const choose = async () => {
+    model.setSelectedAlbums([values[0]!.id])
+    await f.settle()
+    assert.deepEqual(model.getSnapshot().selectedAlbumIds, [values[0]!.id])
+    assert.doesNotMatch(f.text(), /已选择 1 张专辑/u)
+  }
   await choose(); const before = selections.length
   model.setScrollTop(128); await f.settle(); await model.refresh(); await f.settle()
   await model.invalidateArtwork(values[0]!.id); await f.settle()
   assert.equal(selections.length, before, '滚动、刷新和封面缓存发布均不得产生清选择反馈')
-  assert.deepEqual(model.getSnapshot().selectedAlbumIds, [values[0]!.id]); assert.match(f.text(), /已选择 1 张专辑/u)
+  assert.deepEqual(model.getSnapshot().selectedAlbumIds, [values[0]!.id]); assert.doesNotMatch(f.text(), /已选择 1 张专辑/u)
   for (const change of [() => model.search('合成'), () => model.setRoot(libraryRoot.root.id), () => model.setFilter('missing-artwork')]) {
     const count = selections.length; await change(); await f.settle()
-    assert.equal(selections.length, count + 1, '实际作用域改变只发一次清选择事件')
-    assert.deepEqual(selections.at(-1), []); assert.deepEqual(model.getSnapshot().selectedAlbumIds, [])
+    assert.equal(selections.length, count, '清理选择不再向工作台派发事件')
+    assert.deepEqual(model.getSnapshot().selectedAlbumIds, [])
     assert.doesNotMatch(f.text(), /已选择 1 张专辑/u); await choose()
   }
   const finalCount = selections.length

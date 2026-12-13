@@ -6,8 +6,7 @@ import { mousaHeartKey, trackSummaryToHeartInput } from '../../../mousa-heart-co
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
-  repairAvailable?: boolean
-  lyricsPresence?: ReadonlyMap<string, 'true' | 'false' | 'unknown'>
+  readableTrackIds?: ReadonlySet<string>
   playableTrackIds: ReadonlySet<string>
   busy?: boolean
   initialLoading?: boolean
@@ -22,7 +21,7 @@ const emit = defineEmits<{
   'play-next': [track: TrackSummary]
   'open-track': [track: TrackSummary]
   'load-more': []
-  'repair-lyrics': [trackId: string]
+  'view-lyrics': [trackId: string]
 }>()
 // 本地专辑专用实高；不改变公共TrackTable的84px虚拟滚动合同。
 const ROW_HEIGHT = 54
@@ -58,12 +57,22 @@ function duration(milliseconds: number | undefined): string {
   const seconds = Math.floor(milliseconds/1000)
   return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`
 }
+let triggerBounds: { left: number; top: number } | undefined
 function closeMenu(restoreFocus = false): void {
+  triggerBounds = undefined
   contextTrackId.value = null
   if (restoreFocus && contextTrigger?.isConnected) contextTrigger.focus()
   contextTrigger = null
 }
-const dismissMenu = (): void => closeMenu()
+function dismissMenu(event?: Event): void {
+  if (event?.type === 'scroll') {
+    if (event.target === contextMenu.value || !contextTrigger) return
+    // 浏览器可以在点击后才送达前一次滚动事件。锚点没动就保留菜单。
+    const now = contextTrigger.getBoundingClientRect()
+    if (contextTrigger.isConnected && now.left === triggerBounds?.left && now.top === triggerBounds?.top) return
+  }
+  closeMenu()
+}
 function request(action:'play'|'queue'|'play-next'|'open-track',track:TrackSummary): void {
   if (action !== 'open-track' && !canRequest(track)) return
   closeMenu()
@@ -72,15 +81,25 @@ function request(action:'play'|'queue'|'play-next'|'open-track',track:TrackSumma
   else if (action === 'play-next') emit('play-next',track)
   else emit('open-track',track)
 }
-function repairLyrics(track: TrackSummary): void {
-  if (!props.repairAvailable || !props.playableTrackIds.has(track.id)) return
-  closeMenu()
-  emit('repair-lyrics', track.id)
+function viewLyrics(track: TrackSummary): void {
+  if (!props.readableTrackIds?.has(track.id)) return
+  closeMenu(true)
+  emit('view-lyrics', track.id)
 }
 function positionMenu(track:TrackSummary,trigger:HTMLElement,x:number,y:number): void {
+  triggerBounds = trigger.getBoundingClientRect()
   contextTrigger=trigger;contextTrackId.value=track.id
   contextPosition.value={x:Math.max(8,Math.min(x,window.innerWidth-236)),y:Math.max(8,Math.min(y,window.innerHeight-252))}
-  void nextTick(()=>contextMenu.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus())
+  void nextTick(() => {
+    const menu = contextMenu.value
+    if (!menu || contextTrackId.value !== track.id) return
+    const bounds = menu.getBoundingClientRect()
+    contextPosition.value = {
+      x: Math.max(8, Math.min(x, window.innerWidth - bounds.width - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - bounds.height - 8)),
+    }
+    menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
+  })
 }
 function openMenu(event:MouseEvent,track:TrackSummary):void {
   event.preventDefault()
@@ -111,7 +130,7 @@ function menuKey(event:KeyboardEvent):void {
 }
 function onScroll(event:Event):void {
   const target=event.currentTarget as HTMLElement
-  scrollTop.value=target.scrollTop;viewportHeight.value=target.clientHeight||viewportHeight.value;dismissMenu()
+  scrollTop.value=target.scrollTop;viewportHeight.value=target.clientHeight||viewportHeight.value;dismissMenu(event)
 }
 function observe():void {
   if(disposed)return
@@ -145,14 +164,13 @@ onUnmounted(()=>{
 <template>
   <div class="local-album-track-list" :style="{ '--local-track-row-height': `${ROW_HEIGHT}px` }" @keydown.esc="escape">
     <div v-if="props.initialLoading && !props.tracks.length" class="empty-state local-album-track-state" role="status"><span class="loading-line"></span><p>正在读取歌曲…</p></div>
-    <div v-else-if="!props.tracks.length" class="empty-state local-album-track-state"><i class="bi bi-music-note-list" aria-hidden="true"></i><h3>这张专辑没有可显示的曲目</h3><p>本次读取未返回曲目，可重新读取或在整理工作台检查来源。</p></div>
+    <div v-else-if="!props.tracks.length" class="empty-state local-album-track-state"><i class="bi bi-music-note-list" aria-hidden="true"></i><h3>这张专辑没有可显示的曲目</h3><p>未读取到曲目，请重试或到音乐库设置检查来源。</p></div>
     <div v-else ref="viewport" class="local-album-track-table" :class="{ 'is-virtualized': isVirtualized }" role="table" aria-label="专辑歌曲列表" :aria-colcount="4" :aria-rowcount="(props.total || props.tracks.length) + 1" @scroll="onScroll">
       <div class="visually-hidden" role="row"><span role="columnheader">曲序</span><span role="columnheader">歌曲</span><span role="columnheader">时长</span><span role="columnheader">更多操作</span></div>
       <div v-if="isVirtualized" aria-hidden="true" :style="{ height: `${virtualWindow.topSpacer}px` }"></div>
       <div v-for="entry in rows" :key="entry.track.id" class="local-album-track-row" :class="{ 'is-playable': canRequest(entry.track) }" role="row" :aria-rowindex="entry.index + 2" :tabindex="props.busy ? -1 : 0" :aria-disabled="props.busy ? 'true' : undefined" @dblclick="request('play', entry.track)" @keydown="rowKey($event, entry.track)" @contextmenu="openMenu($event, entry.track)">
         <span class="local-album-track-number" role="cell" :title="entry.track.version"><span>{{ entry.index + 1 }}</span><button type="button" class="local-album-track-play" :disabled="!canRequest(entry.track)" :aria-label="`播放 ${entry.track.title}`" @click.stop="request('play', entry.track)" @dblclick.stop><i class="bi bi-play-fill" aria-hidden="true"></i></button></span>
-        <span class="local-album-track-title" role="cell" :title="[entry.track.title,entry.track.version].filter(Boolean).join(' · ')"><span>{{ entry.track.title }}</span>
-          <button v-if="props.repairAvailable && props.playableTrackIds.has(entry.track.id) && props.lyricsPresence?.get(entry.track.id) !== 'true'" type="button" class="track-lyrics-action" :aria-label="`给 ${entry.track.title} ${props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词'}`" @dblclick.stop @click.stop="repairLyrics(entry.track)">{{ props.lyricsPresence?.get(entry.track.id) === 'false' ? '补歌词' : '查找歌词' }}</button></span>
+        <span class="local-album-track-title" role="cell" :title="[entry.track.title,entry.track.version].filter(Boolean).join(' · ')"><span>{{ entry.track.title }}</span></span>
         <span class="local-album-track-duration" role="cell">{{ duration(entry.track.durationMs) }}</span>
         <span class="local-album-track-controls" role="cell">
           <button
@@ -185,7 +203,7 @@ onUnmounted(()=>{
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play', contextTrack)"><i class="bi bi-play-fill" aria-hidden="true"></i> 播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play-next', contextTrack)"><i class="bi bi-skip-end" aria-hidden="true"></i> 下一首播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
-        <button v-if="props.repairAvailable && props.playableTrackIds.has(contextTrack.id)" type="button" role="menuitem" @click="repairLyrics(contextTrack)">查找这首歌的歌词</button>
+        <button v-if="props.readableTrackIds?.has(contextTrack.id)" type="button" role="menuitem" @click="viewLyrics(contextTrack)">查看歌词</button>
         <button type="button" class="local-album-track-detail" role="menuitem" :aria-label="`查看 ${contextTrack.title} 的版本与文件详情`" @click="request('open-track', contextTrack)"><i class="bi bi-info-circle" aria-hidden="true"></i> 版本与文件详情</button>
       </div>
     </Teleport>
@@ -203,7 +221,6 @@ onUnmounted(()=>{
 .local-album-track-row.is-playable:is(:hover,:focus-visible) .local-album-track-number > span { display: none; }
 .local-album-track-row.is-playable:is(:hover,:focus-within) .local-album-track-play { opacity: 1; }
 .local-album-track-play:focus-visible { outline: 2px solid var(--mb-accent); border-radius: 6px; }
-.track-lyrics-action { margin-inline-start: 8px; color: var(--mb-accent); background: transparent; border: 0; padding: 4px 6px; border-radius: 4px; font-size: 12px; cursor: pointer; }
 .local-album-track-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; line-height: 20px; }
 .local-album-track-duration { color: var(--mb-text-secondary); text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
 .local-album-track-controls { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
@@ -216,7 +233,7 @@ onUnmounted(()=>{
 .local-album-track-more-pages > div { display: flex; min-height: 56px; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: center; padding: 8px 0; color: var(--mb-text-secondary); font-size: 12px; }
 .local-album-track-state { min-height: 180px; }
 .local-album-track-state > i { font-size: 28px; }
-.local-album-track-menu { width: 228px; max-width: calc(100vw - 16px); }
+.local-album-track-menu { position: fixed; max-height: calc(100vh - 16px); overflow-y: auto; width: 228px; max-width: calc(100vw - 16px); }
 .local-album-track-menu button { display: flex; min-height: 44px; gap: 9px; align-items: center; }
 .local-album-track-more:focus-visible, .local-album-track-menu button:focus-visible, .local-album-track-row:focus-visible { outline: 2px solid var(--mb-accent); outline-offset: -2px; border-radius: 6px; }
 @container (max-width: 560px) { .local-album-track-row { grid-template-columns: 28px minmax(0, 1fr) 52px 44px; gap: 8px; } }

@@ -623,7 +623,9 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
   }
 
   async function playLocalLibrarySelection(request: LocalPlayRequest): Promise<LocalPlayAccepted | LocalSourceUnsupported> {
-    if (!playbackCommandsReady() || disposed || playbackStartPending.value) throw new Error('播放状态尚未就绪')
+    if (!playbackCommandsReady() || disposed || playbackStartPending.value) {
+      throw Object.assign(new Error('播放状态尚未就绪'), { outcome: 'not-sent' as const })
+    }
     if (request.action === 'PLAY_NOW' && localPlaybackSubmissionUnconfirmed(playbackState.value)) {
       const message = '原本地点播的 Roon 结果仍未确认，请先核对原请求与原播放器。'
       onActionMessage(message)

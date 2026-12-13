@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile, readFile, lstat } from 'node:fs/promises'
 import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import * as dto from '@music-bridge/contracts'
 import { buildStoragePolicy } from '../../../../apps/desktop/scripts/build-storage-root.mjs'
 import { createCollectionRepository, type CollectionRepository } from '../../src/collection/repository.js'
 import { authorizeSourceDirectory } from '../../src/recording/source-files.js'
+import { isLocalAlbumOwnerReadResult } from '../../src/collection/local-album-browser/owner-protocol.js'
+import { isLocalAlbumMainResponse, type LocalAlbumMainRequest } from '../../src/collection/local-album-browser/main-protocol.js'
 import { createLocalAlbumOwnerService } from '../../src/collection/local-album-browser/owner-port.js'
 import type { LocalAlbumLibraryOrganization } from '../../src/collection/local-album-browser/sql-types.js'
 import type { ScanPreparedBatch, ScanPreparedItem } from '../../src/collection/local-scan-store.js'
@@ -314,4 +316,96 @@ test('扫描Compact增量：同目录未解(unresolved)CUE不污染整根unknown
   assert.equal(codeCount(unrelated.events, 'COMPACT_SCAN_DELTA'), 1)
   assert.equal(codeCount(unrelated.events, 'COMPACT_BUILT'), 0)
   assert.deepEqual(unrelated.page, await f.cold())
+})
+
+test('桌面启动在独立只读线程预建，同批共用，扫描增量不重新全库分组，第一页与冷库一致', async t => {
+  const events = observe(t), f = await fixture(t)
+  f.submit([accepted('稳定/01.wav'), accepted('原版/01.wav'), accepted('再版/01.wav')])
+  const file = path.join(f.directory, 'desktop-albums-first.v1.json')
+  const { Worker } = await import('node:worker_threads')
+  const { stat } = await import('node:fs/promises')
+  let started = 0, exited = 0
+  const service = createLocalAlbumOwnerService({
+    repository: f.repository, datasetId: f.datasetId, firstPageFile: file,
+    assertCurrent() {}, readRootViews: async () => f.roots(), readLibraryOrganizations: () => [],
+    lyricsInventory: { revision: () => '0', read: () => 'unknown' },
+    savedArtworkInventory: { revision: () => '1', read: () => null, readProjected: () => null },
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+    mobileSqlWorker: {
+      databaseFile: path.join(f.directory, 'collection.v1.sqlite'),
+      workerFactory(options) {
+        started++
+        const child = new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url),
+          { ...options, execArgv: ['--import','tsx'] })
+        child.once('exit', () => { exited++ })
+        return child
+      },
+    },
+  })
+  try {
+    const q = { ...request(), limit: dto.LOCAL_ALBUM_PROGRESSIVE_PAGE_SIZE }
+    const one = service.warmDesktop()
+    assert.equal(one, service.warmDesktop())
+    const [during] = await Promise.all([service.queryVersionedAlbums(q), one])
+    assert.equal(started, 1); assert.equal(exited, 1)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
+    const first = await service.queryVersionedAlbums(q)
+    assert.equal(first.page.total, 3)
+    assert.deepEqual(during, first)
+    assert.ok(events.some(e => e.action === 'albums.first-page' && e.state === 'hit'))
+    f.submit([accepted('新增/01.wav')])
+    await service.warmDesktop()
+    assert.equal(started, 1)
+    assert.equal(codeCount(events, 'COMPACT_SCAN_DELTA'), 1)
+    const next = await service.queryVersionedAlbums(q)
+    assert.notEqual(next.revision, first.revision)
+    assert.equal(next.page.total, 4)
+    const comparable = (items: readonly dto.LocalAlbumSummary[]) => items.map(x => [x.id, x.editionId, x.title, x.trackCount, x.versionLabel])
+    assert.deepEqual(comparable(next.page.items), comparable((await f.cold()).items))
+    assert.equal(codeCount(events, 'COMPACT_BUILT'), 1, '只有独立对照库可以在主线程全量构建')
+  } finally { await service.stopDesktop(); service.close() }
+})
+
+test('本地专辑单曲只读预览：核对当前版次、轨道和文件，不把正文返回普通分页', async t => {
+  const f = await fixture(t)
+  const directory = path.join(f.source.path,'单曲')
+  await mkdir(directory)
+  const audio = path.join(directory,'01.wav'), lyrics = path.join(directory,'01.lrc')
+  const body = '[00:02.00]合成测试正文\n[00:03.00]第二行'
+  await writeFile(audio, Buffer.alloc(256))
+  await writeFile(lyrics,body)
+  const stat = await lstat(audio,{bigint:true})
+  f.submit([accepted('单曲/01.wav', '单曲', [stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':'))])
+  const album = (await f.owner.queryAlbums(request())).items[0]!
+  const plain = { albumKey:album.id,rootId:album.rootId,offset:0,limit:1 }
+  const page = await f.owner.queryAlbumTracks(plain)
+  const facts = page.items[0]!.facts
+  const target = {trackId:facts.track.id,fileRevision:facts.asset.fileRevision,revision:album.revision}
+  const read = { ...plain, lyricsFor:target }
+  assert.ok(dto.isLocalAlbumTrackQuery(read))
+  assert.equal(dto.isLocalAlbumTrackQuery({...read,limit:2}),false)
+  assert.equal(dto.isLocalAlbumTrackQuery({...read,lyricsFor:{...target,path:lyrics}}),false)
+  const reply = await f.owner.queryAlbumTracks(read)
+  assert.match(reply.lyricsText!,/合成测试正文/u)
+  // 直接查库通过还不够。响应必须能通过 Owner、主进程和预加载端的独立校验，且始终绑定原请求。
+  const call: LocalAlbumMainRequest = {version:1,type:'local-album-main-request',id:randomUUID(),datasetId:randomUUID(),
+    request:{command:'localAlbum.tracks',payload:read}}
+  const response={version:1,type:'local-album-main-response',id:call.id,datasetId:call.datasetId,command:call.request.command,ok:true,result:structuredClone(reply)}
+  assert.ok(dto.isLocalAlbumCommandResult('localAlbum.tracks',response.result))
+  assert.ok(isLocalAlbumOwnerReadResult(response.result,call.request))
+  assert.ok(isLocalAlbumMainResponse(response,call))
+  assert.equal(isLocalAlbumOwnerReadResult(response.result,{command:'localAlbum.tracks',payload:plain}),false)
+  assert.equal(isLocalAlbumMainResponse(response,{...call,request:{command:'localAlbum.tracks',payload:{...read,lyricsFor:{...target,trackId:randomUUID()}}}}),false)
+  assert.equal(dto.isLocalAlbumCommandResult('localAlbum.tracks',{...page,lyricsText:reply.lyricsText}),false)
+  assert.equal(dto.isLocalAlbumCommandResult('localAlbum.tracks',{...reply,lyricsFor:{...target,revision:'其他发行'}}),false)
+  assert.ok(dto.isLocalAlbumCommandResult('localAlbum.tracks',{...page,lyricsFor:target}))
+  assert.equal(dto.isLocalAlbumTrackPage(reply,plain,album),false)
+  assert.equal(dto.isLocalAlbumTrackPage({...page,lyricsText:'正文'},plain,album),false)
+  assert.equal((await f.owner.queryAlbumTracks(plain)).lyricsText,undefined)
+  await assert.rejects(f.owner.queryAlbumTracks({...read,lyricsFor:{...target,trackId:randomUUID()}}))
+  await assert.rejects(f.owner.queryAlbumTracks({...read,lyricsFor:{...target,revision:'changed'}}))
+  assert.equal(await readFile(lyrics,'utf8'),body)
+  assert.deepEqual(await readFile(audio),Buffer.alloc(256))
+  await writeFile(audio,Buffer.alloc(257))
+  await assert.rejects(f.owner.queryAlbumTracks(read))
 })

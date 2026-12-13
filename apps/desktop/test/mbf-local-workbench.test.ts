@@ -12,11 +12,11 @@ import { mountVueSfc } from './support/mbf-vue-host.js'
 import {
   useLocalLibraryWorkbench, localWorkbenchExistingActionLabels, localWorkbenchFieldLabels, localWorkbenchResultLabels,
   isLocalWorkbenchPreviewUrl,
-} from '../src/renderer/src/composables/application/local-library-workbench/controller.js'
+} from './compat/renderer/composables/application/local-library-workbench/controller.js'
 import type {
   LocalAiNameCandidate, LocalWorkbenchAlbumRef, LocalWorkbenchApplyRequest, LocalWorkbenchPlan,
   LocalWorkbenchPorts, LocalWorkbenchReadback, LocalWorkbenchReceipt, LocalWorkbenchOperation,
-} from '../src/renderer/src/composables/application/local-library-workbench/types.js'
+} from './compat/renderer/composables/application/local-library-workbench/types.js'
 
 const image = 'data:image/jpeg;base64,/9j/'
 const album = (id = 'album-a'): LocalWorkbenchAlbumRef => ({ albumId: id, title: '合成专辑 ' + id, artist: '合成艺人', rootId: 'root-a', trackIds: ['track-' + id] })
@@ -181,7 +181,7 @@ test('全新工作台冷开收取持久unknown与已完成单项，只查精确�
   assert.equal(value.mutationLocked.value, true); assert.equal(value.unresolvedOperations.value.length, 1)
   assert.deepEqual(value.operations.value[0]?.request, durable.request)
   assert.deepEqual(value.operations.value[0]?.plan, durable.plan)
-  const component = rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url))
+  const component = rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url))
   const html = await renderToString(createSSRApp(component, { model: value }))
   assert.match(html, /查询原回执/u); assert.match(html, /已应用/u); assert.match(html, /结果未确认/u)
   await value.applyPreview(); await value.readOriginalReceipt(durable.request.commandId); await value.applyPreview()
@@ -409,7 +409,7 @@ test('真实工作台拖入HTTPS与粘贴data URI只发Main规范化合同，路
   const imported: import('@music-bridge/contracts').LocalWorkbenchArtworkImportRequest[] = [], applied: unknown[] = []
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); return artwork(request.capture.albumId) }, applyPlan: async request => { applied.push(request); return receipt(request, artworkPlan()) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] })
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   const zone = host.all().find(node => node.props['aria-label'] === '拖入或粘贴封面')!
   await host.dispatch(zone, 'onDrop', { dataTransfer: { files: [], getData: (kind: string) => kind === 'text/uri-list' ? 'https://example.invalid/explicit-cover.png' : '' } })
   await host.dispatch(zone, 'onPaste', { clipboardData: { files: [], getData: (kind: string) => kind === 'text/plain' ? image : '' } })
@@ -428,12 +428,12 @@ function rendererComponent(url: URL): Component {
     // 合同包只有ESM入口；沿现有SFC host使用真实命名空间，不改生产exports或validator。
     if (name === '@music-bridge/contracts') return publicContracts
     if (name.endsWith('/SafeArtwork.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/SafeArtwork.vue', import.meta.url)) }
-    if (name.endsWith('/LyricsWritePermission.vue')) return {__esModule:true,default:rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LyricsWritePermission.vue',import.meta.url))}
+    if (name.endsWith('/LyricsWritePermission.vue')) return {__esModule:true,default:rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LyricsWritePermission.vue',import.meta.url))}
     if (name.endsWith('/useLocalSourceWrites.js')) return {useLocalSourceWrites}
-    if (name.endsWith('/LocalAiReview.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalAiReview.vue', import.meta.url)) }
-    if (name.endsWith('/LocalLyricsReview.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsReview.vue', import.meta.url)) }
-    if (name.endsWith('/LocalLyricsBatchControl.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsBatchControl.vue', import.meta.url)) }
-    if (name.endsWith('/LocalCueSplitReview.vue')) return { __esModule: true, default: rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalCueSplitReview.vue', import.meta.url)) }
+    if (name.endsWith('/LocalAiReview.vue')) return { __esModule: true, default: rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalAiReview.vue', import.meta.url)) }
+    if (name.endsWith('/LocalLyricsReview.vue')) return { __esModule: true, default: rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalLyricsReview.vue', import.meta.url)) }
+    if (name.endsWith('/LocalLyricsBatchControl.vue')) return { __esModule: true, default: rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalLyricsBatchControl.vue', import.meta.url)) }
+    if (name.endsWith('/LocalCueSplitReview.vue')) return { __esModule: true, default: rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalCueSplitReview.vue', import.meta.url)) }
     if (name.endsWith('/controller.js')) return { localWorkbenchExistingActionLabels, localWorkbenchFieldLabels, localWorkbenchResultLabels }
     return require(name)
   }
@@ -444,7 +444,7 @@ function rendererComponent(url: URL): Component {
 test('工作台实际模板展示AI候选理由、前后字段及明确保存；无手工AI替代表单', async t => {
   const { value } = model(ports()); t.after(() => value.dispose())
   await value.open({ action: 'ai', albums: [a] }); await value.requestAiSuggestions(); value.selectAiCandidate(a.albumId, suggestion().candidateId); await value.previewAi()
-  const component = rendererComponent(new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url))
+  const component = rendererComponent(new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url))
   const html = await renderToString(createSSRApp(component, { model: value }))
   assert.match(html, /名称智能解析/u); assert.match(html, /合成模型根据已读专辑与标签/u)
   assert.match(html, /合成专辑原名/u); assert.match(html, /合成专辑清洗后/u); assert.match(html, /明确保存到 MB/u)
@@ -452,7 +452,7 @@ test('工作台实际模板展示AI候选理由、前后字段及明确保存；
   assert.match(html, /aria-labelledby="local-workbench-title"/u)
 })
 
-import { useLocalWorkbenchLyrics, type LocalLyricsRendererApi } from '../src/renderer/src/composables/application/local-library-workbench/lyrics.js'
+import { useLocalWorkbenchLyrics, type LocalLyricsRendererApi } from './compat/renderer/composables/application/local-library-workbench/lyrics.js'
 import { ref } from 'vue'
 import type { LocalLyricsCommand, LocalLyricsCommandPayloads, LocalLyricsCommandResults, LocalLyricsSession } from '@music-bridge/contracts'
 
@@ -472,7 +472,7 @@ test('实际工作台局部撤销封面按钮保留歌词及AI候选和选择，
   await value.open({ action: 'ai', albums: [a] }); await value.requestAiSuggestions(); value.selectAiCandidate(a.albumId, suggestion().candidateId)
   value.setAction('artwork'); await value.lookupArtwork('local'); value.selectArtwork(artwork().candidateId); value.toggleComparison(artwork().candidateId); await value.previewArtwork()
   const beforeAi = structuredClone(value.aiResults.value), beforeLyrics = structuredClone(lyrics.session.value), beforeRead = structuredClone(value.readback.value)
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics })
   const undo = host.all().find(node => node.type === 'button' && host.text(node) === '撤销待保存封面')
   assert.ok(undo); assert.equal(!!undo.props.disabled, false); await host.dispatch(undo, 'onClick')
   assert.equal(value.selectedArtworkId.value, null); assert.equal(value.plan.value, null); assert.deepEqual(value.comparisonIds.value, [])
@@ -493,7 +493,7 @@ test('局部封面撤销在真实保存参与者锁定或已派发failed unknown
     if (blocked === 'writer') writer.value = true
     else await value.applyPreview()
     const before = structuredClone(value.operations.value)
-    const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+    const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
     const undo = host.all().find(node => node.type === 'button' && host.text(node) === '撤销待保存封面')
     assert.ok(undo); assert.equal(!!undo.props.disabled, true); await host.dispatch(undo, 'onClick')
     assert.equal(value.selectedArtworkId.value, artwork().candidateId); assert.deepEqual(value.operations.value, before)
@@ -503,7 +503,7 @@ test('局部封面撤销在真实保存参与者锁定或已派发failed unknown
 
 
 import { useLocalWorkbenchLibrary, type LocalLibraryWorkspaceApi } from '../src/renderer/src/composables/application/local-library-workbench/library.js'
-import type { LocalWorkbenchLyricsResultKey, LocalWorkbenchLibraryResultKey } from '../src/renderer/src/composables/application/local-library-workbench/types.js'
+import type { LocalWorkbenchLyricsResultKey, LocalWorkbenchLibraryResultKey } from './compat/renderer/composables/application/local-library-workbench/types.js'
 import type { LocalLyricsJobSnapshot, LocalLyricsScope, LocalLibraryManagementMainCommand as LocalLibraryManagementCommand, LocalLibraryManagementMainPayloads as LocalLibraryManagementPayloads, LocalLibraryManagementMainResults as LocalLibraryManagementResults, LocalLibraryBatchPage, LocalNameSettingsCommand, LocalNameSettingsPayloads, LocalNameSettingsResults } from '@music-bridge/contracts'
 const stageFourUiLibrary = { datasetId: 'dataset-a', libraryId: 'library-a', captureId: 'original-library-capture' }
 const stageFourUiScope: LocalLyricsScope = { ...stageFourUiLibrary, albumId: 'album-current', captureId: 'original-current-album-capture' }
@@ -556,7 +556,7 @@ function stageFourInspectionButton(host: Awaited<ReturnType<typeof mountVueSfc>>
 
 test('真实歌词候选行和正文显示来源自身artist/album/0秒，空album与null不借当前专辑', async t => {
   const { model: lyrics, calls } = stageFourUiLyrics(); t.after(lyrics.dispose); lyrics.bind(stageFourUiScope, stageFourUiLibrary); await lyrics.query()
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsReview.vue', import.meta.url).pathname, { model: lyrics })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLyricsReview.vue', import.meta.url).pathname, { model: lyrics })
   const zero = host.all().find(node => node.type === 'label' && host.text(node).includes('候选自身曲目')); assert.ok(zero)
   assert.match(host.text(zero), /候选自身艺术家/u); assert.match(host.text(zero), /候选自身发行名/u); assert.match(host.text(zero), /0 秒/u)
   const empty = host.all().find(node => node.type === 'label' && host.text(node).includes('无来源专辑候选')); assert.ok(empty)
@@ -573,7 +573,7 @@ test('真实歌词三数组逐行发完整原key，Workbench父转发不调用�
   const f = stageFourUiLyrics(); t.after(f.model.dispose); f.model.bind(null, stageFourUiLibrary); await f.model.startBatch()
   const { value } = model(ports()); t.after(value.dispose); await value.open({ action: 'overview', albums: [a] }); value.setAction('library')
   const emitted: LocalWorkbenchLyricsResultKey[] = []
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics: f.model,
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics: f.model,
     onInspectLyricsResult: (key: LocalWorkbenchLyricsResultKey) => emitted.push(structuredClone(key)) })
   const before = structuredClone({ current: f.model.session.value, original: f.model.originalJob.value, job: f.model.job.value, pending: f.model.pending.value, workbench: value.readback.value, phase: value.phase.value }), calls = f.calls.length
   for (const category of ['review', 'failed', 'unknown'] as const) {
@@ -594,7 +594,7 @@ test('真实历史歌词结果使用历史原id/revision而非当前任务，检
     : stageFourUiJob('history-job-1', false, 3), () => 'history-job-' + ++ids)
   t.after(f.model.dispose); f.model.bind(null, stageFourUiLibrary); await f.model.startBatch(); assert.equal(await f.model.discard(), true); f.model.newBatch(); await f.model.startBatch()
   const seen: LocalWorkbenchLyricsResultKey[] = []
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLyricsBatchControl.vue', import.meta.url).pathname, { model: f.model,
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLyricsBatchControl.vue', import.meta.url).pathname, { model: f.model,
     onInspect: (key: LocalWorkbenchLyricsResultKey) => seen.push(structuredClone(key)) })
   const history = host.all().find(node => node.props['aria-label'] === '已结束的原歌词批次'); assert.ok(history)
   const before = structuredClone(f.model.originalJob.value), calls = f.calls.length
@@ -610,7 +610,7 @@ test('真实AI及CUE原行发送完整原job/capture/kind key，检查关闭零�
     const f = await stageFourUiWorkspace(kind); t.after(f.workspace.dispose); const { value } = model(ports()); t.after(value.dispose)
     await value.open({ action: 'overview', albums: [a] }); const seen: LocalWorkbenchLibraryResultKey[] = []; let closed = 0
     const key: LocalWorkbenchLibraryResultKey = { jobId: f.page.jobId, captureId: f.page.captureId, kind, albumId: kind + '-unknown-album' }
-    const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, workspace: f.workspace,
+    const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, workspace: f.workspace,
       libraryInspection: { key, phase: 'loading', album: null, trackPage: null, capture: null, error: null },
       onInspectLibraryResult: (v: LocalWorkbenchLibraryResultKey) => seen.push(structuredClone(v)), onCloseLibraryInspection: () => closed++ })
     const original = structuredClone(f.workspace.originalJob.value), calls = f.calls.length, button = stageFourInspectionButton(host, key.albumId); assert.ok(button, '缺少原' + kind + '逐项入口')
@@ -624,7 +624,7 @@ test('真实AI及CUE原行发送完整原job/capture/kind key，检查关闭零�
 test('inspection陈旧library key不能显示另一任务的专辑事实，原items仍保留可核对', async t => {
   const f = await stageFourUiWorkspace('ai'); t.after(f.workspace.dispose); const { value } = model(ports()); t.after(value.dispose); await value.open({ action: 'overview', albums: [a] })
   const wrong = { jobId: 'different-job', captureId: 'different-capture', kind: 'ai', albumId: 'other-album' }
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, workspace: f.workspace,
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, workspace: f.workspace,
     libraryInspection: { key: wrong, phase: 'ready', album: { title: '不能借显示的别的原专辑', artist: '不能借显示的别的原艺术家' }, trackPage: null, capture: null, error: null } })
   assert.doesNotMatch(host.text(), /不能借显示的别的原专辑|不能借显示的别的原艺术家/u)
   assert.ok(stageFourInspectionButton(host, 'ai-unknown-album')); assert.deepEqual(f.workspace.originalJob.value?.payload.commandId, 'original-ai-job')
@@ -635,7 +635,7 @@ test('inspection陈旧library key不能显示另一任务的专辑事实，原it
 test('歌词和整库页面不混入源文件维护面板，维护导航仍保完整原入口', async t => {
   const f = stageFourUiLyrics(); t.after(f.model.dispose); f.model.bind(stageFourUiScope, stageFourUiLibrary)
   const { value } = model(ports()); t.after(value.dispose); await value.open({ action: 'overview', albums: [a] })
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics: f.model })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value, lyrics: f.model })
   for (const pane of ['lyrics', 'library'] as const) {
     value.setAction(pane); await host.settle()
     assert.equal(host.all().some(node => node.props['aria-label'] === '已有信息与源文件维护'), false, pane + '页不应混入另一页源文件维护网格')
@@ -649,7 +649,7 @@ function installQueryClipboard462(t:import('node:test').TestContext,writeText:(t
   const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');Object.defineProperty(globalThis,'navigator',{configurable:true,value:{clipboard:{writeText}}});
   t.after(()=>{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete (globalThis as {navigator?:unknown}).navigator;});
 }
-const nameQueryFile462=new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue',import.meta.url).pathname;
+const nameQueryFile462=new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue',import.meta.url).pathname;
 test('名称查询462：原始清洗与明确所选AI组合可编辑复制，未选建议和查询不改变原字段或派发保存',async t=>{
   const copies:string[]=[];installQueryClipboard462(t,async query=>{copies.push(query);});
   const {value,commands}=model(ports({readAlbums:async request=>{const result=readback(request.albums);for(const row of result.albums)row.searchNames={original:{artist:'原作者 [FLAC]',title:'原专辑 [FLAC]'},cleaned:{artist:'原作者',title:'原专辑'}};return result;}}));t.after(value.dispose);await value.open({action:'artwork',albums:[a,b]});
@@ -678,7 +678,7 @@ test('封面拖入：File字节不可用时只复用同次已快照的HTTPS或da
   const imported: import('@music-bridge/contracts').LocalWorkbenchArtworkImportRequest[] = [], applied: unknown[] = []
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); return { ...artwork(request.capture.albumId), candidateId: 'fallback-candidate-' + imported.length } }, applyPlan: async request => { applied.push(request); return receipt(request, artworkPlan()) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] })
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   for (const kind of ['missing-mime', 'zero-size', 'read-rejection', 'empty-bytes'] as const) {
     await value.open({ action: 'artwork', albums: [a] })
     const file = new File(kind === 'zero-size' ? [] : [new Uint8Array([1])], '同次合成图片.jpg', { type: kind === 'missing-mime' ? '' : 'image/jpeg' })
@@ -702,7 +702,7 @@ test('封面拖入：合法File bytes始终优先，Main原导入拒绝不改走
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); throw new Error('受控Main原导入拒绝') }, applyPlan: async request => { applied.push(request); return receipt(request, artworkPlan()) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] }); await value.lookupArtwork('local'); value.selectArtwork(artwork().candidateId)
   const originalCandidates = value.artworkCandidates.value, selected = value.selectedArtworkId.value
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value }), zone = host.all().find(node => node.props['aria-label'] === '拖入或粘贴封面')!
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value }), zone = host.all().find(node => node.props['aria-label'] === '拖入或粘贴封面')!
   const file = new File([new Uint8Array([1, 2, 3])], '合成正常图片.jpg', { type: 'image/jpeg' })
   await host.dispatch(zone, 'onDrop', { dataTransfer: { files: [file], getData: () => 'https://example.invalid/not-a-second-import.jpg' } })
   assert.equal(imported.length, 1); assert.ok('bytes' in imported[0]!); assert.deepEqual(imported[0]!.bytes, new Uint8Array([1, 2, 3])); assert.equal(imported[0]!.mime, 'image/jpeg')
@@ -715,7 +715,7 @@ test('封面拖入：文件及同次备用来源失败保留候选，路径凭�
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); throw new Error('受控同次远程读取失败') }, applyPlan: async request => { applied.push(request); return receipt(request, artworkPlan()) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] }); await value.lookupArtwork('local'); value.selectArtwork(artwork().candidateId)
   const originalCandidates = value.artworkCandidates.value, selected = value.selectedArtworkId.value
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   const invalid = [
     ['https://synthetic:synthetic@example.invalid/rejected.jpg', 'file:///synthetic/rejected.jpg'],
     ['https://example.invalid/one.jpg\nhttps://example.invalid/two.jpg', ''],
@@ -738,7 +738,7 @@ test('封面拖入：关闭重开同专辑及dataset捕获页签焦点ABA均丢�
   let datasetId = 'dataset-a', snapshotId = 'snapshot-a', readToken = 'capture-same'
   const { value } = model(ports({ readAlbums: async request => ({ ...readback(request.albums), datasetId, snapshotId, albums: readback(request.albums).albums.map(item => ({ ...item, capture: { ...item.capture, readToken } })) }), importArtworkBytes: async request => { imported.push(structuredClone(request)); return artwork(request.capture.albumId) } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a, b] })
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   for (const change of ['close-reopen', 'dataset-capture', 'pane-aba', 'focus-aba', 'same-readback-refresh'] as const) {
     datasetId = 'dataset-a'; snapshotId = 'snapshot-a'; readToken = 'capture-same'; await value.open({ action: 'artwork', albums: [a, b] }); value.focusAlbum(a.albumId)
     const held = deferred<ArrayBuffer>(), file = new File([new Uint8Array([1])], '合成迟到图片.jpg', { type: 'image/jpeg' }); let reading = false
@@ -761,7 +761,7 @@ test('封面网页拖图：同次空文本drop传原引用，paste不借网页�
   const imported: import('@music-bridge/contracts').LocalWorkbenchArtworkImportRequest[] = []
   const { value } = model(ports({ importArtworkBytes: async request => { imported.push(structuredClone(request)); return { ...artwork(request.capture.albumId), candidateId: 'web-drag-' + imported.length } } })); t.after(value.dispose)
   await value.open({ action: 'artwork', albums: [a] })
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   const id = '35bb416a-7501-458a-b054-17ce2b32ffac.1', kinds: string[] = []
   const transfer = (files: File[] = []) => ({ files, types: ['application/x-musicbridge-artwork-drag'], getData(kind: string) { kinds.push(kind); return kind === 'application/x-musicbridge-artwork-drag' ? id : '' } })
   const zone = () => host.all().find(node => node.props['aria-label'] === '拖入或粘贴封面')!
@@ -781,7 +781,7 @@ test('CD21实际Renderer网页按钮按分别availability走原search/capture，
   const model = useLocalLibraryWorkbench({ ports: { readAlbums: async request => readback(request.albums), artworkSources: sources, capabilities: { read: { available: true }, 'artwork-search': { available: false, reason: '图片搜索暂不可用' } }, async searchArtworkCandidates(request) { calls.push(structuredClone(request)); return { candidates: [], sources: [{ source: 'web', country: null, status: 'opened', candidateCount: 0, previewFailureCount: 0, truncated: false, message: null }] } } } }); t.after(model.dispose)
   await model.open({ action: 'artwork', albums: [a] }); model.artworkCandidates.value = [artwork()]; model.selectedArtworkId.value = artwork().candidateId; model.plan.value = artworkPlan()
   const originalPlan = model.plan.value, originalSelected = model.selectedArtworkId.value
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model })
   const button = (label: string) => host.all().find(node => node.type === 'button' && host.text(node) === label)
   assert.equal(button('刷新网页')?.props.disabled, true); assert.equal(button('在浏览器中打开')?.props.disabled, false)
   await host.dispatch(button('在浏览器中打开'), 'onClick'); assert.equal(calls.length, 1); assert.equal(calls[0]!.webAction, 'external'); assert.deepEqual(calls[0]!.capture, readback([a]).albums[0]!.capture)
@@ -820,7 +820,7 @@ test('原版四来源Tabs保持原顺序与真实聚合web身份，切换零look
   } })); t.after(value.dispose); await value.open({ action: 'artwork', albums: [a] })
   value.artworkCandidates.value = [artwork()]; value.selectedArtworkId.value = artwork().candidateId; value.plan.value = artworkPlan(); value.artworkCountry.value = 'JP'
   const originalPlan = value.plan.value, originalRead = value.readback.value, originalSelection = value.selectedArtworkId.value
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
     { model: value, artworkSourcePresentation: 'original-tabs' })
   const group = host.all().find(node => node.props.role === 'group' && node.props['aria-label'] === '封面搜索来源'); assert.ok(group)
   const tabs = () => host.all(group).filter(node => node.type === 'button')
@@ -861,7 +861,7 @@ test('原版Tabs不默选隐藏Provider，沿原webActions保禁用原因，UNKN
   } })); t.after(value.dispose); await value.open({ action: 'artwork', albums: [a] })
   value.artworkCandidates.value = [artwork()]; value.selectedArtworkId.value = artwork().candidateId; value.plan.value = artworkPlan()
   const originalPlan = value.plan.value, originalRead = value.readback.value, originalSelection = value.selectedArtworkId.value
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
     { model: value, artworkSourcePresentation: 'original-tabs' })
   const group = host.all().find(node => node.props.role === 'group' && node.props['aria-label'] === '封面搜索来源'); assert.ok(group)
   const tabs = () => host.all(group).filter(node => node.type === 'button'), button = (label: string) => host.all().find(node => node.type === 'button' && host.text(node) === label)
@@ -891,7 +891,7 @@ test('原版Tabs不默选隐藏Provider，沿原webActions保禁用原因，UNKN
     } })); leaf.after(missing.value.dispose); await missing.value.open({ action: 'artwork', albums: [a] })
     assert.ok(missing.value.artworkSources.value.some(source => source.id === 'other-aggregate' && source.availability.available))
     assert.ok(missing.value.artworkSources.value.some(source => source.id === 'douban-itunes' && source.kind === 'aggregate'))
-    const missingHost = await mountVueSfc(leaf, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
+    const missingHost = await mountVueSfc(leaf, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname,
       { model: missing.value, artworkSourcePresentation: 'original-tabs' })
     const missingGroup = missingHost.all().find(node => node.props.role === 'group' && node.props['aria-label'] === '封面搜索来源'); assert.ok(missingGroup)
     const missingTabs = missingHost.all(missingGroup).filter(node => node.type === 'button')
@@ -911,7 +911,7 @@ test('共享工作台默认仍用完整来源select，额外Provider可选且沿
   const { value, commands } = model(ports({ artworkSources: replicaOriginalArtworkSources(), searchArtworkCandidates: async request => {
     searches.push(structuredClone(request)); return { candidates: [], sources: [{ source: 'douban', country: null, status: 'ready', candidateCount: 0, previewFailureCount: 0, truncated: false, message: null }] }
   } })); t.after(value.dispose); await value.open({ action: 'artwork', albums: [a] })
-  const originalRead = value.readback.value, host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
+  const originalRead = value.readback.value, host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model: value })
   assert.equal(host.all().some(node => node.props['aria-label'] === '封面搜索来源'), false)
   const form = host.all().find(node => node.type === 'form' && node.props['aria-label'] === '按来源搜索封面'); assert.ok(form)
   const select = host.all(form).find(node => node.type === 'select'); assert.ok(select)

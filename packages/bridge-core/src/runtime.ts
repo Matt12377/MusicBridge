@@ -1,3 +1,4 @@
+import { playbackIdleWindow } from './mobile/playback-idle.js';
 import { AudioEngineCoordinator } from './audio-engine/coordinator.js';
 import { AcousticsCoordinator } from './acoustics/coordinator.js';
 import type { LoudnessScanCandidate, PortableLoudnessEntry } from './audio-engine/loudness-store.js';
@@ -9,7 +10,7 @@ import { traceLibraryStartup } from './shared/library-operation-log.js';
 import { createTestDatasetDomain } from './collection/dataset-domain.js';
 import type { DatasetOwnerEndpoint } from './collection/dataset-owner-protocol.js';
 import { createMobileContentRuntime } from './mobile/content-runtime.js';
-import type { MobileContentCoreResponse, MobileContentCoreSettlementObserver } from './mobile/content-rpc.js';
+import type { MobileContentCoreRequest, MobileContentCoreResponse, MobileContentCoreSettlementObserver } from './mobile/content-rpc.js';
 import { MobileServiceError } from './mobile/types.js';
 import { assertLibraryReadCurrent, currentLibraryRead, type LibraryReadLifetime } from './shared/library-read-lifetime.js';
 import { createNodePerformanceTrace, currentPerformanceContext } from './diagnostics/performance-trace.js';
@@ -72,7 +73,6 @@ import { createPhysicalLinksCoordinator, type PhysicalLinksCoordinator } from '.
 import type { RoonPublicLibrary } from './roon/public-library.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { createTrustedRoonMediaPeer } from './stream/roon-media-listener.js';
 import { createRoonIntegrationDiagnostics } from './roon/integration-diagnostics.js';
 import { createCollectionRepository, type CollectionRepository } from './collection/repository.js';
@@ -172,6 +172,8 @@ import { resolveRoonMatch } from './matching/candidate-resolution.js';
 export type CoreRuntimeEvent = TypedIpcEvent;
 
 export interface CoreRuntime {
+  familyRuntime?(id:string): { runtime:CoreRuntime; provider:NeteaseClient };
+  noteMobilePlaybackActivity?(): void;
   readonly datasetOwnerEndpoint?: DatasetOwnerEndpoint;
   readonly audioEngine?: AudioEngineCoordinator;
   readonly acoustics?: AcousticsCoordinator;
@@ -319,7 +321,7 @@ export interface BridgeRuntimeOptions {
     acousticWorkerBinaryPath?: string | null;
     ffmpegPath?: string | null;
     dataDirectory: string;
-    listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
+    listLoudnessCandidates?: (signal?: AbortSignal, tracks?: ReadonlySet<string>) => Promise<readonly LoudnessScanCandidate[]>;
   };
   /** 仅可信桌面组合层启用；不读取环境、Renderer 或公开配置。 */
   enableRoonLanMedia?: boolean;
@@ -690,12 +692,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ?? (governanceDbPath !== ':memory:' ? path.dirname(governanceDbPath) : process.cwd());
   const bgModelsDir = path.resolve(bgDataDir, '..', 'models');
   let backgroundEngines: BackgroundEngineManager | undefined;
+  let mediaBusy = () => true;
   try {
     const mapJobState = (s: string | undefined): import('@music-bridge/contracts').BackgroundTaskState => {
       if (s === 'running') return 'running';
       if (s === 'completed') return 'completed';
       if (s === 'error') return 'error';
-      if (s === 'stopped') return 'paused';
+      if (s === 'stopped') return 'idle';
       return 'idle';
     };
     backgroundEngines = new BackgroundEngineManager({
@@ -704,49 +707,18 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       ...(options.audioEngine?.acousticWorkerBinaryPath ? { workerBinaryPath: options.audioEngine.acousticWorkerBinaryPath } : {}),
       ...(options.audioEngine?.ffmpegPath ? { ffmpegBinaryPath: options.audioEngine.ffmpegPath } : {}),
       probes: {
-        getLibraryScanStatus: () => {
-          const dbPath = path.join(bgDataDir, 'collection.v1.sqlite');
-          if (!fs.existsSync(dbPath)) return { state: 'idle', canStart: true };
-          try {
-            const db = new DatabaseSync(dbPath, { readOnly: true });
-            try {
-              const row = db
-                .prepare("SELECT data FROM local_scan_jobs ORDER BY rowid DESC LIMIT 1")
-                .get() as { data?: string } | undefined;
-              if (!row?.data) return { state: 'idle', canStart: true };
-              const job = JSON.parse(row.data) as {
-                phase?: string;
-                progress?: { visited?: string | number; accepted?: string | number; rejected?: string | number };
-              };
-              const phase = job.phase ?? 'completed';
-              const visited = Number(job.progress?.visited ?? 0);
-              const accepted = Number(job.progress?.accepted ?? 0);
-              const rejected = Number(job.progress?.rejected ?? 0);
-              const running = phase === 'running' || phase === 'pending';
-              const paused = phase === 'paused';
-              return {
-                state: running ? 'running' : paused ? 'paused' : phase === 'failed' ? 'error' : phase === 'completed' ? 'completed' : 'idle',
-                current: accepted,
-                total: Math.max(visited, accepted),
-                detail: running
-                  ? `扫描中 · 已处理 ${visited.toLocaleString()} · 收录 ${accepted.toLocaleString()}`
-                  : `最近扫描已收录 ${accepted.toLocaleString()} 首${rejected > 0 ? ` · 跳过 ${rejected}` : ''}`,
-                canStart: !running,
-                canStop: false,
-              };
-            } finally {
-              db.close();
-            }
-          } catch {
-            return { state: 'idle', canStart: true };
-          }
-        },
+        getLibraryScanStatus: () => backgroundEngines?.scanActivity() ?? null,
+        automaticEnabled: () => libraryGovernance?.automaticProcessingEnabled() === true,
+        onlineAllowed: () => fs.existsSync(path.join(bgDataDir,'recognition-online.enabled')),
+        isMediaBusy: () => mediaBusy(),
         getDurationScanStatus: () => {
           const st = libraryGovernance?.getDurationScanStatus();
           if (!st) return null;
           const mapped = mapJobState(st.state);
           return {
             state: mapped,
+            startedAt: st.startedAt ?? 0,
+            detail: st.state === 'stopped' ? '已停止时长分析' : '本批补齐 ' + st.resolvedInRun + ' 首 · 跳过 ' + st.skippedInRun + ' 首',
             current: st.cachedCount,
             total: st.totalTracks,
             ...(st.error ? { error: st.error } : {}),
@@ -755,11 +727,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             canStop: mapped === 'running',
           };
         },
-        controlDurationScan: async (action) => {
+        controlDurationScan: async (action,scope) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startDurationScan();
-            return true;
+            const job = libraryGovernance.startDurationScan(scope);
+            return job.state === 'running' || job.scannedInRun > 0;
           }
           if (action === 'stop' || action === 'pause') {
             libraryGovernance.stopDurationScan();
@@ -775,7 +747,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             state: mapped,
             current: st.processedAlbums,
             total: st.totalAlbums,
-            ...(st.currentAlbumLabel ? { detail: st.currentAlbumLabel } : {}),
+            startedAt: st.startedAt ?? 0,
+            detail: mapped === 'running' ? st.currentAlbumLabel ?? '正在核对封面'
+              : '采用 ' + st.appliedCount + ' 张 · 低置信跳过 ' + st.skippedLowConfidence + ' 张 · 失败 ' + st.failedCount + ' 张',
+            ...(st.failedCount && mapped === 'completed' ? {state:'error' as const} : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
             canStart: mapped !== 'running',
@@ -785,7 +760,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlArtworkQueue: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            libraryGovernance.startArtworkBatch({});
+            libraryGovernance.startArtworkBatch({ privateOnly: true });
             return true;
           }
           if (action === 'stop' || action === 'pause') {
@@ -798,25 +773,27 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           const snap = audioEngine?.getSnapshot();
           if (!snap) return null;
           const ls = snap.loudnessStatus;
+          const run = audioEngine!.loudnessScanner.lastRun;
           const workers = backgroundEngines?.getEffectiveWorkerCount();
           const detail = ls.scanning && ls.currentTrackTitle
             ? (workers ? `并行 ${workers} 核 · ${ls.currentTrackTitle}` : ls.currentTrackTitle)
             : ls.currentTrackTitle ?? undefined;
           return {
-            state: ls.scanning ? 'running' : (ls.totalTracks > 0 && ls.pendingTracks === 0 ? 'completed' : 'idle'),
+            state: ls.scanning ? 'running' : run.state === 'stopped' ? 'idle' : run.state,
+            startedAt: run.startedAt,
             current: ls.analyzedTracks,
             total: ls.totalTracks,
-            ...(detail ? { detail } : {}),
+            detail: ls.scanning ? detail ?? '正在分析响度' : '本批分析 ' + run.analyzed + ' 首 · 失败 ' + run.failed + ' 首',
             updatedAt: Date.now(),
             canStart: !ls.scanning,
             canStop: ls.scanning,
           };
         },
-        controlLoudnessScan: async (action) => {
+        controlLoudnessScan: async (action, scope) => {
           if (!audioEngine) return false;
           if (action === 'start' || action === 'resume') {
-            await audioEngine.startLoudnessScan();
-            return true;
+            const status = await audioEngine.startLoudnessScan(scope?.tracks);
+            return status.scanning;
           }
           if (action === 'stop' || action === 'pause') {
             audioEngine.stopLoudnessScan();
@@ -829,13 +806,15 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           if (!st) return null;
           const mapped = mapJobState(st.state);
           const detailParts: string[] = [];
-          if (st.writtenCount > 0) detailParts.push(`已补全 ${st.writtenCount} 首`);
+          detailParts.push(`已补全 ${st.writtenCount} 首 · 跳过 ${st.skippedCount} 首 · 失败 ${st.failedCount} 首`);
           if (st.currentTrackLabel) detailParts.push(st.currentTrackLabel);
           const detail = detailParts.length > 0 ? detailParts.join(' · ') : undefined;
           return {
             state: mapped,
             current: st.processedTracks,
             total: st.totalTracks,
+            startedAt: st.startedAt ?? 0,
+            ...(st.failedCount && mapped === 'completed' ? {state:'error' as const} : {}),
             ...(detail ? { detail } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
@@ -846,9 +825,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         controlLyricsBatch: async (action) => {
           if (!libraryGovernance) return false;
           if (action === 'start' || action === 'resume') {
-            const st = libraryGovernance.startLyricsBatch({});
+            const st = libraryGovernance.startLyricsBatch({ privateOnly: true });
             if (st.state === 'error') return { ok: false, message: st.error ?? '歌词批量补全启动失败' };
-            return { ok: true, message: libraryGovernance.isSourceWriteEnabled() ? '已启动歌词批量补全（同步写入 .lrc 与私有库）' : '已启动歌词批量补全（安全存入 Mousa 私有歌词库）' };
+            return { ok: true, message: '已启动歌词补齐，结果仅存入 Mousa 私有库' };
           }
           if (action === 'stop' || action === 'pause') {
             libraryGovernance.stopLyricsBatch();
@@ -952,7 +931,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         },
         getTotalCatalogTracks: () => {
           try {
-            return libraryGovernance?.getHealthReport(false).effectivePlayableTracks ?? 0;
+            return libraryGovernance?.cachedPlayableCount() ?? 0;
           } catch {
             return 0;
           }
@@ -977,18 +956,18 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           if (!ac) return false;
           return ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(ac.sessionState));
         },
-        runSafeAutoRules: () => {
+        runSafeAutoRules: scope => {
           if (!libraryGovernance) return { appliedTotal: 0, appliedRules: [], summary: '媒体治理服务未就绪' };
-          return libraryGovernance.runSafeAutoRules();
+          return libraryGovernance.runSafeAutoRules(scope);
         },
-        startPrivateArtworkBatch: () => {
+        startPrivateArtworkBatch: (scope,localOnly) => {
           if (!libraryGovernance) return false;
-          const st = libraryGovernance.startArtworkBatch({ bucket: 'missing-artwork', overwriteExisting: false, privateOnly: true });
+          const st = libraryGovernance.startArtworkBatch({ bucket: 'missing-artwork', overwriteExisting: false, privateOnly: true, scope, localOnly });
           return st.state === 'running';
         },
-        startPrivateLyricsBatch: () => {
+        startPrivateLyricsBatch: scope => {
           if (!libraryGovernance) return false;
-          const st = libraryGovernance.startLyricsBatch({ privateOnly: true });
+          const st = libraryGovernance.startLyricsBatch({ privateOnly: true, scope });
           return st.state === 'running';
         },
         getAutoPipelinePendingCounts: () => {
@@ -1001,7 +980,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
                 + h.inferableMissingMetadataCount
                 + h.editionPendingCount
                 + (h.autoClassifiableGenreCount ?? 0)
-                + Math.max(0, h.multiEditionGroupsCount - (h.multiEditionPinnedCount ?? 0))
+
               : 0;
             return {
               rulesPending,
@@ -1231,6 +1210,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     logger,
   });
 
+  const mobilePlayback = playbackIdleWindow();
   let shutdownStarted = false;
   let shutdownFlight: Promise<void> | undefined;
   const mobileContent = options.datasetOwnerEndpoint ? createMobileContentRuntime({
@@ -1256,11 +1236,12 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     // 有活动后失观测、外部paused或未知Zone都不冒充已确认空闲。
     return { mode: 'blocked' };
   } });
-  shouldYieldLoudnessScanFn = () =>
-    controller.hasPlaybackOwnership()
-    || gateway.getActiveMediaReadCount() > 0
-    || (scanPlaybackBudget?.read() ?? 1) === 0
+  mediaBusy = () => shutdownStarted || runtime !== 'ready' || mobilePlayback.busy()
+    || audioEngine?.getSnapshot().telemetry.state === 'playing'
+    || activeOutputPort.getState().status === 'playing'
+    || controller.hasDisplayReadPriorityBlocker() === true || gateway.getActiveMediaReadCount() > 0
     || ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(acoustics?.getSnapshot()?.sessionState ?? ''));
+  shouldYieldLoudnessScanFn = () => mediaBusy() || (scanPlaybackBudget?.read() ?? 1) === 0;
   scanReadAdmission = createScanReadAdmission({ concurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2,
     getScanConcurrency: () => scanPlaybackBudget?.read() ?? 0,
     isBusy: () => (scanPlaybackBudget?.read() ?? 0) === 0,
@@ -1544,9 +1525,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const aggregateSearch = async (
     query: string,
     page: PageRequest,
+    client: NeteaseClient = netease,
   ): Promise<PublicAggregatedSearchResult> => {
     const [neteaseResult, roonResult] = await Promise.all([
-      withProviderRecovery(() => netease.searchTracks(query, page)),
+      client===netease ? withProviderRecovery(() => netease.searchTracks(query, page)) : client.searchTracks(query,page),
       roonLibrary.searchLibrary(query, page)
         .then((roon) => ({ roon, roonAvailable: true as const }))
         .catch((error: unknown) => {
@@ -1835,6 +1817,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     let localCloseError:unknown;
     try{await runLibraryShutdownStep('runtime.controller', () => controller.shutdown());}catch(error){localCloseError=error;}
     await runLibraryShutdownStep('runtime.registry', () => registry.closeLocal());
+    familySeed?.key.fill(0);familySeed=undefined;
+    await Promise.allSettled([...members.values()].map(member=>member.close()));
+    members.clear();
     try { await runLibraryShutdownStep('runtime.mobile', () => mobileContent?.close()); } catch (error) { localCloseError ??= error; }
     let ownerCloseFailed = false;
     let ownerCloseError: unknown;
@@ -1926,6 +1911,146 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     };
   };
 
+  let familySeed: Extract<MobileContentCoreRequest,{action:'initialize'}> | undefined;
+  async function primaryContent(input:unknown,signal:AbortSignal,onSettled?:MobileContentCoreSettlementObserver) {
+    const request=input as MobileContentCoreRequest;
+    const seed=request.action==='initialize' ? {...request,key:new Uint8Array(request.key)} : undefined;
+    try {
+      const answer=await mobileContent!.request(input,signal,onSettled);
+      if(seed && 'ok' in answer && answer.ok && !familySeed) familySeed=seed;
+      return answer;
+    } finally { if(seed && seed!==familySeed) seed.key.fill(0); }
+  }
+  const members=new Map<string,{runtime:CoreRuntime;provider:NeteaseClient;close():Promise<void>}>();
+  // 每个成员独立的联网会话和私人记录，共享同一只读曲库、声学索引及唯一数据所有者。
+  function openMember(id:string, shared:CoreRuntime) {
+    if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(id) || shutdownStarted) throw new MobileServiceError(403,'RESOURCE_REVOKED');
+    const existing=members.get(id);
+    if(existing) return existing;
+    if(members.size>=15) throw new MobileServiceError(429,'BUSY');
+    const domain='member:'+id;
+    const directory=path.dirname(recommendationsDbPath);
+    const netease=new NeteaseClient(undefined,undefined,undefined,{requestMaximumActive:8,requestMaximumInteractive:6,requestMaximumQueued:32});
+    const qr=new QrLoginStateMachine(netease);
+    const favoriteRepository=createLocalFavoriteRepository(recommendationsDbPath===':memory:'?undefined:path.join(directory,'favorites-'+id+'.json'));
+    const store=new RecommendationsStore(recommendationsDbPath===':memory:'?':memory:':path.join(directory,'recommendations-'+id+'.sqlite'));
+    const mousaDaily35=new MousaDaily35Service({store,getAccountDomain:()=>domain,netease,localFavorites:favoriteRepository,
+      localCatalog:createReadOnlyLocalCatalogReader(collectionDbPath,governanceStore),...(acousticIndex?{audioIndex:acousticIndex}:{}),
+      allowDesktopCueSegments:true,...(options.now?{now:options.now}:{})});
+    const mobile=options.datasetOwnerEndpoint?createMobileContentRuntime({owner:options.datasetOwnerEndpoint,netease,memberDomain:domain,
+      assertCurrent:()=>{if(runtime!=='ready'||shutdownStarted)throw new MobileServiceError(503,'BUSY');}}):undefined;
+    let initialization:Promise<void>|undefined, generation=0;
+    let account:PublicAccountState={status:'missing'};
+    const refresh=async()=>{
+      const request=generation;
+      if(!netease.configured) return account;
+      try {
+        const profile=await netease.getPublicAccountProfile();
+        if(request===generation) account={status:'ready',profile};
+      } catch(error) {
+        if(request===generation) {
+          account={status:'unavailable'};
+          if(asBridgeError(error).code==='AUTH_EXPIRED') { qr.markExpired(); netease.clearCredential(); await mobile?.providerChanged(); }
+        }
+      }
+      return account;
+    };
+    const clear=async()=>{
+      generation++;
+      account={status:'missing'};netease.clearCredential();qr.markMissing();
+      await mobile?.providerChanged();
+    };
+    const personal:Partial<CoreRuntime>={
+      mousaDaily35,
+      async mobileContentRpc(call,signal,onSettled) {
+        if(!mobile || !familySeed) throw new MobileServiceError(503,'BUSY');
+        // 同成员 Mac 和手机同时首次进入时共享初始化，单台设备取消不能撤销另一台。
+        if(!initialization){
+          const seed={...familySeed,id:randomUUID(),key:new Uint8Array(familySeed.key)};
+          initialization=mobile.request(seed,new AbortController().signal).then(ready=>{
+            if(!('ok' in ready) || !ready.ok) throw new MobileServiceError(503,'BUSY');
+          }).catch(error=>{initialization=undefined;throw error;}).finally(()=>seed.key.fill(0));
+        }
+        await initialization;
+        signal.throwIfAborted();
+        return mobile.request(call,signal,onSettled);
+      },
+      async verifyProviderCredential(credential){return {status:await netease.verifyCredentialStatus(credential)};},
+      async setProviderCredential(credential){
+        generation++;netease.setCredential(credential);account={status:'loading'};qr.markAuthorized();
+        await mobile?.providerChanged();
+        await refresh();
+        return shared.getState();
+      },
+      async clearProviderCredential(){await clear();return shared.getState();},
+      getAuthState:()=>qr.getState(),beginQrLogin:()=>qr.begin(),pollQrLogin:key=>qr.poll(key),cancelQrLogin:key=>qr.cancel(key),
+      async logoutProvider(){try{return await qr.logout();}finally{await clear();}},
+      getAccountState:()=>account,refreshAccountProfile:refresh,
+      getDailyRecommendations:()=>netease.getDailyRecommendations(),
+      searchTracks:(q,page)=>netease.searchTracks(q,page),searchAlbums:(q,page)=>netease.searchAlbums(q,page),
+      searchArtists:(q,page)=>netease.searchArtists(q,page),searchSuggestions:q=>netease.searchSuggestions(q),
+      getArtistProfile:artist=>netease.getArtistProfile(artist),getArtistAlbums:(artist,page)=>netease.getArtistAlbums(artist,page),
+      getArtist:(artist,page)=>netease.getArtist(artist,page),getAlbum:(album,page)=>netease.getAlbum(album,page),
+      aggregateSearch:(q,page)=>aggregateSearch(q,page,netease),
+      getLikedTracks:page=>netease.getLikedTracks(page),getTrackLikeStatus:key=>netease.isTrackLiked(key),
+      getUserPlaylists:()=>netease.getUserPlaylists(),getPlaylist:(key,page)=>netease.getPlaylist(key,page),
+    likeTrack: async (trackId, liked) => {
+      const result = await netease.likeTrack(trackId, liked);
+      if (mousaDaily35) {
+        try {
+          const meta = await netease.getTrack(trackId).catch(() => undefined);
+          await mousaDaily35.toggleHeart({
+            sourceKind: 'netease',
+            sourceEntityId: trackId,
+            entityLevel: 'track',
+            liked: result.liked,
+            title: meta?.title ?? `NetEase Track ${trackId}`,
+            artists: meta?.artists ?? ['未知艺人'],
+            ...(meta?.album !== undefined ? { album: meta.album } : {}),
+            ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+            ...(meta?.version !== undefined ? { version: meta.version } : {}),
+            ...(meta?.artworkUrl !== undefined ? { artworkUrl: meta.artworkUrl } : {}),
+          });
+        } catch {
+          // 推荐画像写入不阻断原红心操作
+        }
+      }
+      return result;
+    },
+    listFavorites: (kind, page) => favoriteRepository.listFavorites(kind, page),
+    async checkFavorite(descriptor) {
+      return { favorite: await favoriteRepository.isFavorite(descriptor) };
+    },
+    async setFavorite(descriptor, favorite) {
+      const item = await favoriteRepository.setFavorite(descriptor, favorite);
+      if (mousaDaily35 && (descriptor.kind === 'track' || descriptor.kind === 'album')) {
+        try {
+          await mousaDaily35.toggleHeart({
+            sourceKind: 'roon',
+            sourceEntityId: item?.favoriteId ?? `${descriptor.kind}:${descriptor.title}:${descriptor.artist ?? ''}`,
+            entityLevel: descriptor.kind,
+            liked: favorite,
+            title: descriptor.title,
+            artists: descriptor.artist ? [descriptor.artist] : descriptor.subtitle ? [descriptor.subtitle] : ['未知艺人'],
+            ...(descriptor.kind === 'album' ? { album: descriptor.title } : descriptor.album !== undefined ? { album: descriptor.album } : {}),
+            ...(descriptor.year !== undefined ? { year: descriptor.year } : {}),
+            ...(descriptor.durationMs !== undefined ? { durationMs: descriptor.durationMs } : {}),
+            ...(descriptor.version !== undefined ? { version: descriptor.version } : {}),
+          });
+        } catch {
+          // 推荐画像镜像不阻断原收藏操作
+        }
+      }
+      return { favorite, ...(item !== undefined ? { item } : {}) };
+    },
+
+    };
+    const layer={runtime:Object.assign(Object.create(shared) as CoreRuntime,personal),provider:netease,
+      async close(){try{await mobile?.close();}finally{netease.clearCredential();store.close();}}};
+    members.set(id,layer);
+    return layer;
+  }
+
   let scopeService = roon.getLibraryService();
   let serviceEpoch = 0;
   function getRoonReadIdentity(): [number, string, string] {
@@ -1934,16 +2059,21 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     return [serviceEpoch, roonLibrary.getReadScope(), controller.getState().roon.selectedZoneId ?? ''];
   }
   return {
+    familyRuntime(id) {return openMember(id,this);},
     getLibraryReadScope(command) {
       const roonScope = getRoonReadIdentity();
       const combined = command === 'library.match' || command === 'library.aggregateSearch';
       return JSON.stringify([shutdownStarted, ...(combined || command.startsWith('library.') ? [credentialGeneration] : []), ...(combined || !command.startsWith('library.') ? roonScope : [])]);
     },
     performance: performanceTrace,
+    noteMobilePlaybackActivity() {
+      mobilePlayback.note();
+      libraryGovernance?.interruptRecognitionForPlayback();
+    },
     ...(options.datasetOwnerEndpoint ? { datasetOwnerEndpoint: options.datasetOwnerEndpoint } : {}),
     ...(audioEngine ? { audioEngine } : {}),
     ...(acoustics ? { acoustics } : {}),
-    ...(mobileContent ? { mobileContentRpc: (request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver) => mobileContent.request(request, signal, onSettled) } : {}),
+    ...(mobileContent ? { mobileContentRpc: primaryContent } : {}),
     getDatasetRoonLibrary: () => roonLibrary,
     getDatasetScanReadAdmission: () => scanReadAdmission!,
     async start(): Promise<void> {
@@ -1963,6 +2093,19 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         }
         await traceLibraryStartup('runtime.control', () => control.start());
         runtime = 'ready';
+        if (libraryGovernance && options.datasetOwnerEndpoint && governanceDbPath !== ':memory:') {
+          void options.datasetOwnerEndpoint.prepare().then(identity => {
+            if (shutdownStarted || runtime !== 'ready') return;
+            const maintenanceBusy=()=>!!backgroundEngines?.hasMediaBatch()
+              || ['running','paused','unavailable'].includes(backgroundEngines?.scanActivity().state ?? '');
+            libraryGovernance?.startRecognition(identity.datasetId,mediaBusy,maintenanceBusy,audioEngine ? {
+              ready:()=>audioEngine.loudnessScanner.allowsBackfill && !shouldYieldLoudnessScanFn(),
+              measured:ids=>audioEngine.loudnessStore.measuredIds(ids),
+              launch:async(ids,stop)=>(await audioEngine.loudnessScanner.start(ids,stop)).scanning,
+            } : undefined);
+            backgroundEngines?.watchScans(path.join(bgDataDir,'collection.v1.sqlite'),identity.datasetId);
+          }).catch(() => undefined);
+        }
         scanReadAdmission?.observe();
         startupLatencyMs = Date.now() - runtimeStartedAt;
         recordDiagnostic('info', 'core_ready', { state: runtime, durationMs: startupLatencyMs });
@@ -2415,6 +2558,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         throw new BridgeError('INTERNAL_ERROR', '本地曲库服务未就绪，无法生成智能歌单', { httpStatus: 503 });
       }
       const heartedIds = new Set<string>();
+      const mousaDaily35=this.mousaDaily35;
       if (mousaDaily35) {
         try {
           const hearts = await mousaDaily35.listHearts({ limit: 2000, offset: 0 });

@@ -8,7 +8,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as dto from '@music-bridge/contracts';
 import type { MetadataTechnical, MetadataCoverEvidence, MetadataReadEvidence } from '../library/metadata-reader-types.js';
 import { LocalCatalogBudgetError, copyLocalAuditSnapshotData, hasCurrentCatalogIntegrityCheck, sourceWritesProjectionForDatabase, relocationProjectionForDatabase, lyricsPhysicalPublicationsForDatabase } from './local-catalog-audit-state.js';
-import { publishLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
+import { currentLocalAuditWritePoint, publishLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
 import type { RelocationProjection, RelocationLocationFact } from './local-relocation-journal.js';
 import { installSourceWriteScanPort } from './source-write-scan-port.js';
 import { installRelocationScanPort, type RelocationScanAuthor, type RelocationScanMapping,
@@ -456,7 +456,7 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
   let processed = 0;
   const work = (async () => {
     await new Promise<void>(resolve => setImmediate(resolve));
-    const { roots, liveOriginKeys } = read(current => {
+    const roots = read(current => {
       if (current !== db || !same()) throw new Error('扫描候选读取已过期。');
       scanAuditFor(db);
       const rows = db.prepare('SELECT id,library_root_id FROM local_scan_jobs ORDER BY id').all();
@@ -466,16 +466,33 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
         result.set(row.id, row.library_root_id); index.bytes += (row.id.length + row.library_root_id.length) * 2 + 128;
       }
       if (index.bytes > SCAN_ORIGIN_INDEX_MAX_BYTES) { index.overflow = true; throw new Error('扫描候选超过内存预算。'); }
-      // 仅保留当前 local_scan_file_state 仍存在的候选键，避免已退役或被替代的历史批撑爆索引预算。
-      const live = new Set<string>();
-      for (const stateRow of db.prepare("SELECT library_root_id,asset_id,track_id,relative,json_extract(data,'$.signature') AS signature FROM local_scan_file_state WHERE asset_id IS NOT NULL AND track_id IS NOT NULL").iterate()) {
-        if (typeof stateRow.library_root_id === 'string' && typeof stateRow.asset_id === 'string' && typeof stateRow.track_id === 'string'
-          && typeof stateRow.relative === 'string' && typeof stateRow.signature === 'string') {
-          live.add(scanOriginKey(stateRow.library_root_id, stateRow.asset_id, stateRow.track_id, stateRow.relative, stateRow.signature));
-        }
-      }
-      return { roots: result, liveOriginKeys: live };
+      return result;
     });
+    // 15 万条存活键一次同步取完会卡住移动鉴权。每页都核对同一个 SQL 点，
+    // 关闭游标再让出事件循环。任一页过期就丢弃整个候选，不发布半份索引。
+    const liveOriginKeys = new Set<string>();
+    let lastState: number | undefined;
+    for (;;) {
+      const count = read(current => {
+        if (current !== db || !same()) throw new Error('扫描候选读取已过期。');
+        const sql = "SELECT rowid AS ordinal,library_root_id,asset_id,track_id,relative,json_extract(data,'$.signature') AS signature FROM local_scan_file_state";
+        const page = lastState === undefined
+          ? db.prepare(sql + ' ORDER BY rowid LIMIT 512').all()
+          : db.prepare(sql + ' WHERE rowid>? ORDER BY rowid LIMIT 512').all(lastState);
+        for (const row of page) {
+          const id = Number(row.ordinal);
+          if (!Number.isSafeInteger(id) || (lastState !== undefined && id <= lastState)) return corrupt();
+          lastState = id;
+          if (typeof row.library_root_id === 'string' && typeof row.asset_id === 'string' && typeof row.track_id === 'string'
+            && typeof row.relative === 'string' && typeof row.signature === 'string') {
+            liveOriginKeys.add(scanOriginKey(row.library_root_id, row.asset_id, row.track_id, row.relative, row.signature));
+          }
+        }
+        return page.length;
+      });
+      if (count < 512) break;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
     let cursor = 0;
     while (!index.overflow) {
       const rows = read(current => {
@@ -1488,6 +1505,36 @@ export function createLocalScanStore(access: ScanAccess) {
         return row ? { jobId: String(row.job_id), value: parse(row.data, isScanFileState, 65_536) } : null;
       });
     },
+    // 派生快照与扫描主表共用写入观察器，但不计入主表预算。仅续接已验证的同一事务，
+    // 不清除未知写入、外部修订或建表造成的失效标记。回滚及未提交的回调一律作废。
+    privatePrepareSnapshotAudit(attemptId: string, commitRaw: string, chunkCount: number): (() => void) | undefined {
+      if (!dto.isCollectionId(attemptId) || !Number.isSafeInteger(chunkCount) || chunkCount < 0) return;
+      return access.read(db => {
+        const verified = scanAuditStatePoints.get(db), before = localAlbumScanPoint(db);
+        if (!db.isTransaction || !verified || !before || verified.certificate !== scanAudits.get(db)
+          || verified.point.version !== before.version || verified.point.schema !== before.schema
+          || verified.certificate.dataVersion !== before.version
+          || !isLocalAuditWritePointCurrent(db, 'scan', verified.writes)
+          || db.prepare('SELECT 1 FROM local_scan_snapshot_commits WHERE id=?').get(attemptId)) return undefined;
+        let consumed = false;
+        return () => {
+          if (consumed) return;
+          consumed = true;
+          const after = localAlbumScanPoint(db), writes = currentLocalAuditWritePoint(db, 'scan');
+          if (db.isTransaction || !after || !writes || verified !== scanAuditStatePoints.get(db)
+            || verified.certificate !== scanAudits.get(db) || after.version !== before.version || after.schema !== before.schema
+            || after.changes - before.changes !== 1 + chunkCount || writes.owner !== verified.writes.owner
+            || writes.writes - verified.writes.writes !== 1 + chunkCount) return;
+          // 不让等量的其他写入或已回滚的事务冒充本次追加。
+          try {
+            if (db.prepare('SELECT data FROM local_scan_snapshot_commits WHERE id=?').get(attemptId)?.data !== commitRaw
+              || db.prepare('SELECT count(*) n FROM local_scan_snapshot_chunks WHERE snapshot_id=?').get(attemptId)?.n !== chunkCount
+              || !equal(after, localAlbumScanPoint(db))) return;
+            publishScanAudit(db, verified.certificate);
+          } catch { /* 缓存不可用时保留扫描回执，重开走完整核验。 */ }
+        };
+      });
+    },
     /** 只预备详情候选索引，不读取音频或封面；关闭/SQL变化会让后台整件弃。 */
     privateWarmDisplayFileParameters(): Promise<void> { return access.read(db => rebuildScanOrigins(db, access.read)); },
     /** 仅同步页内按完整原文复用批次解析；不保存权限、参数结果或逐行来源证明。 */
@@ -1767,7 +1814,8 @@ export function createLocalScanStore(access: ScanAccess) {
               const track = mutate('create-track', { commandId: childCommand(batch.batchId, index, 'create-track'), assetId, segment: null });
               if (!dto.isLocalTrack(track)) return corrupt(); trackId = track.id;
             }
-            if (Object.keys(item.fields!).length && (previous?.signature !== item.signature || previous?.parserVersion !== item.parserVersion)) {
+            // 首次拒收也保存文件签名。重读成功时，旧签名相同并不代表已有标签观察。
+            if (Object.keys(item.fields!).length && (previous?.outcome !== 'accepted' || previous.signature !== item.signature || previous.parserVersion !== item.parserVersion)) {
               const observation = { commandId: childCommand(batch.batchId, index, 'observe-metadata'), trackId: trackId!, source: 'tag' as const, parserVersion: item.parserVersion, fields: item.fields! };
               if (!dto.isLocalMetadataObservation(mutate('observe-metadata', observation))) return corrupt();
             }

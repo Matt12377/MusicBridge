@@ -1,3 +1,4 @@
+import {listener} from './family-directory.js'
 import { parseMobileTrackId } from '../../../../packages/bridge-core/src/mobile/local-album-identity.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -57,7 +58,7 @@ function makeDesktopPrincipal(ctx: DesktopContentContext): MobilePrincipal {
   return {
     serverId: ctx.serverId,
     datasetId: ctx.datasetId,
-    deviceId: 'desktop-mac-owner',
+    deviceId: 'desktop-mac-'+(listener.getStore() ?? 'owner'),
     accountDomain: 'local-only',
     deviceEpoch: 1,
     generation: 1,

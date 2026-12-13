@@ -943,3 +943,35 @@ test('LP950-r3：固定名大小写恢复不授权跨父目录符号链接，原
   assert.deepEqual(await readFile(parentFile), picture); assert.deepEqual(await readFile(path.join(directory, 'song.wav')), audio)
   assert.deepEqual(rows(f.file), before); assert.deepEqual(f.admission.resourceCounts(), { permits: 0, revoked: 0, watches: 0, timers: 0, closed: false })
 })
+
+test('首屏快照跨实例复用，目录、库存、资料或文件内容变动时拒绝过期页', async t => {
+  const f = await fixture(t), file = path.join(f.directory, 'first-page.json')
+  let attempts = 0, artwork = '1'
+  const original = f.repository.localCatalog.privateAlbumBrowserQuery
+  f.repository.localCatalog.privateAlbumBrowserQuery = (q, scope) => {
+    attempts++
+    return original.call(f.repository.localCatalog, q, scope)
+  }
+  const get = async (availability: dto.LocalRootView['availability'] = 'ONLINE') => {
+    const service = createLocalAlbumOwnerService({ repository: f.repository, datasetId: f.scope.datasetId,
+      firstPageFile: file, assertCurrent() {},
+      savedArtworkInventory: { revision: () => artwork, read: () => null },
+      readRootViews: async () => [{ root: f.repository.localCatalog.root(f.root.id), label: '合成来源', availability }],
+      async readArtwork() { return { image: null, status: 'source-unavailable' } },
+    })
+    try { return await service.queryVersionedAlbums({ ...query, limit: 100 }) }
+    finally { await service.close() }
+  }
+  const first = await get()
+  assert.deepEqual(await get(), first)
+  assert.equal(attempts, 1)
+  artwork = '2'; await get(); assert.equal(attempts, 2)
+  await writeFile(file, '不完整的缓存'); await get(); assert.equal(attempts, 3)
+  f.repository.localCatalog.observeMetadata({ commandId: randomUUID(), trackId: f.tracks[0]!.id, source: 'synthetic', parserVersion: 'gallery-snapshot-v1',
+    fields: { title: '更名后的录音', artist: '合成演唱者', album: '更名后专辑' } })
+  const revised = await get()
+  assert.notEqual(revised.revision, first.revision)
+  assert.equal(attempts, 4)
+  assert.deepEqual(await get(), revised)
+  assert.equal(attempts, 4)
+})

@@ -294,7 +294,11 @@ export function attachDatasetOwnerWorkerPort(port: MessagePort, options: Dataset
     mobileCapabilityReject('owner.rpc.failure', error);
     if(error instanceof LocalFactsCommitFatal || error instanceof MBQueueStoreError && error.code === 'QUEUE_COMMIT_UNKNOWN'){domain?.sealLocalSources?.();protocolFailure();return;}
     const message: DatasetOwnerResponse = { version: DATASET_OWNER_PROTOCOL_VERSION, type: 'response', epoch: request.epoch, requestId: request.requestId, operation: request.operation, ok: false,
-      failure: projectFailure(request.request?.id ?? request.requestId, error, request.request?.command) };
+      // 生成队列是只读步骤，此时尚未提交给播放器。不要把明确的拒绝变成结果未知。
+      failure: request.operation === 'localAlbumRead' && request.album?.command === 'localAlbum.materializeQueue'
+        && error instanceof MBQueueStoreError && error.code === 'QUEUE_CONFLICT'
+        ? responseFailure(request.requestId, 'INVENTORY_CONFLICT', '专辑读取超时或曲目已变更，尚未开始播放。')
+        : projectFailure(request.request?.id ?? request.requestId, error, request.request?.command) };
     post(message);
   }
 

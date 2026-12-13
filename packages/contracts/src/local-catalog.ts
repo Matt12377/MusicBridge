@@ -23,7 +23,7 @@ export const LOCAL_METADATA_ARTIST_FIELDS = ['artists', 'albumArtists'] as const
 /** 单值字段保留旧展示合同；数组只保存标签明确提供的多个值，不按斜线、逗号猜拆姓名。 */
 export interface LocalMetadata {
   title?: string; artist?: string; album?: string; year?: string; disc?: string; track?: string;
-  albumArtist?: string; artists?: string[]; albumArtists?: string[];
+  albumArtist?: string; artists?: string[]; albumArtists?: string[]; genres?: string[];
 }
 /** 旧单值人工编辑替代同一字段的旧多人值；未编辑的字段继续沿用原观察。 */
 export function mergeLocalMetadata(raw: LocalMetadata, override: LocalMetadata = {}): LocalMetadata {
@@ -116,7 +116,7 @@ export function isLocalMetadata(v: unknown): v is LocalMetadata {
     const key = own[i]!;
     if (typeof key !== 'string') return false;
     const isText = metadataTextFieldSet.has(key);
-    if (!isText && !metadataArtistFieldSet.has(key)) return false;
+    if (!isText && key !== 'genres' && !metadataArtistFieldSet.has(key)) return false;
     const desc = Object.getOwnPropertyDescriptor(v, key);
     if (!desc || desc.enumerable !== true || !Object.hasOwn(desc, 'value')) return false;
     if (isText) {
@@ -136,7 +136,7 @@ export function isLocalMetadataObservation(v: unknown): v is LocalMetadataObserv
     && isLocalCatalogText(v.parserVersion) && isLocalMetadata(v.fields) && Object.keys(v.fields).length > 0;
 }
 export function isLocalMetadataOverride(v: unknown): v is LocalMetadataOverride {
-  return record(v) && keys(v, ['trackId', 'revision', 'fields'], ['annotations']) && isCollectionId(v.trackId) && isLocalCatalogRevision(v.revision) && isLocalMetadata(v.fields)
+  return record(v) && keys(v, ['trackId', 'revision', 'fields'], ['annotations']) && isCollectionId(v.trackId) && isLocalCatalogRevision(v.revision) && isLocalMetadata(v.fields) && !Object.hasOwn(v.fields, 'genres')
     && (!Object.hasOwn(v, 'annotations') || isLocalMetadataAnnotations(v.annotations));
 }
 export function isLocalMetadataAnnotations(v: unknown): v is LocalMetadataAnnotations {

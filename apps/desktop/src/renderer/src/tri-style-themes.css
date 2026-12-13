@@ -1465,7 +1465,7 @@
   box-shadow: none;
   backdrop-filter: none;
 }
-:root[data-ui-style='apple'] :is(.coverdrop-workspace, .art-batch) {
+:root[data-ui-style='apple'] .art-batch {
   --mb-accent: #fa2d48;
   --mb-accent-soft: rgba(250, 45, 72, 0.14);
 }
@@ -2770,7 +2770,7 @@
   backdrop-filter: blur(22px) saturate(160%);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
 }
-:root[data-ui-style='suno'] :is(.coverdrop-workspace, .art-batch) {
+:root[data-ui-style='suno'] .art-batch {
   --mb-accent: #ff7c42;
   --mb-accent-soft: rgba(255, 124, 66, 0.16);
 }

@@ -37,7 +37,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
   let timer: ReturnType<typeof setTimeout> | undefined
   let flight: Promise<void> | undefined
   let active: { rootId: string | null; controller: AbortController } | undefined
-  let rootOffset = 0
+  let rootOffset = 0, drained = 0, retryPending = false
   const sourceChanges = new Map<string, string>()
   const observedSources = new Map<string, string | null>()
   let observedRevision: string | undefined
@@ -106,6 +106,8 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
       // 超过 5 次连续失败后指数退避（最长 6 小时），防止失效/损坏的旧专辑任务 100% CPU 死循环并饿死新曲库
       const retryDelayMs = aborted
         ? 0
+        : code === 'SNAPSHOT_CHANGED' && claim.attempts >= 3
+          ? Math.min(6 * 3600_000, 15 * 60_000 * 2 ** Math.min(5, claim.attempts - 3))
         : claim.attempts <= 5
           ? Math.min(60_000, 5000 * claim.attempts)
           : Math.min(6 * 3600_000, 60_000 * Math.pow(2, Math.min(claim.attempts - 5, 9)))
@@ -160,6 +162,25 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         if (cursor.code !== 'CURSOR_CONTINUE') logLibraryOperation('artwork', 'artwork.background.cursor', 'complete', { id: view.root.id, code: cursor.code, offset: cursor.offset, elapsedMs: performance.now() - began })
       }
       observedRevision = revision
+      const online = views.filter(view => view.availability === 'ONLINE').map(view => view.root.id)
+      const consume = async (): Promise<boolean> => {
+        const claim = queue.claim(datasetId, Date.now(), online)
+        if (!claim) return false
+        active!.rootId = claim.request.rootId
+        progressed = true
+        await processClaim(claim, controller)
+        return true
+      }
+      // 大库恢复时先消化已发现任务。新一轮仍按来源、在线状态、票据和当前专辑修订逐项核验。
+      // 每八项让发现和持久状态复核先行一次。离线或退避任务不能阻塞新目录。
+      if (retryPending || (drained < 8 && queue.hasBacklog(datasetId))) {
+        retryPending = false
+        if (await consume()) { drained++; return }
+        if (closed || controller.signal.aborted || queue.mode(datasetId) !== 'running') return
+        if (foregroundBusy()) { rerun = true; return }
+        options.assertCurrent()
+      }
+      drained = 0
       if (options.readPersistedArtwork && Date.now() >= reconcileAtMs) {
         const began = performance.now()
         const result = queue.reconcileCompleted(datasetId, reconcileAfterId, views.map(view => view.root.id), request => {
@@ -180,24 +201,22 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         active!.rootId = view.root.id
         const discoveredAt = performance.now()
         logLibraryOperation('artwork', 'artwork.background.discover', 'start', { id: view.root.id, offset: cursor.offset, code: cursor.code })
+        // 单库发现异常或被播放打断时，下一轮先给已入队项目一次机会。
+        rootOffset = (rootOffset + n + 1) % views.length
+        retryPending = true
         const page = await options.queryCandidates({ rootId: view.root.id, offset: cursor.offset, limit: 50 }, controller.signal)
         if (closed || controller.signal.aborted || queue.mode(datasetId) !== 'running') return
         options.assertCurrent()
         queue.enqueue(datasetId, page.items, cursor.offset === 0 ? 100 : 10)
         if (!queue.advance(datasetId, view.root.id, cursor, { offset: cursor.offset + page.items.length, done: !page.hasMore }, page.total, options.readRevision())) return
+        retryPending = false
         logLibraryOperation('artwork', 'artwork.background.discover', 'complete', { id: view.root.id, offset: cursor.offset, code: cursor.code, elapsedMs: performance.now() - discoveredAt, count: page.items.length, total: page.total, slowAfterMs: 100 })
-        rootOffset = (rootOffset + n + 1) % Math.max(1, views.length)
         progressed = true
         break
       }
       if (closed || controller.signal.aborted || queue.mode(datasetId) !== 'running') return
       if (foregroundBusy()) { rerun = true; return }
-      const claim = queue.claim(datasetId, Date.now(), views.filter(view => view.availability === 'ONLINE').map(view => view.root.id))
-      if (claim) {
-        active!.rootId = claim.request.rootId
-        progressed = true
-        await processClaim(claim, controller)
-      }
+      await consume()
     })().catch(() => {
       failed = true
       if (!closed && !controller.signal.aborted) logLibraryOperation('artwork', 'artwork.background', 'error', { code: 'BACKGROUND_QUEUE_FAILED' })
@@ -225,6 +244,13 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
     logLibraryOperation('artwork', 'artwork.background', mode === 'paused' ? 'paused' : 'cancelled')
   }
   return {
+    // 放回当前任务，保留游标和用户手动暂停状态。取消不计为读取失败。
+    yieldToPlayback(): void {
+      if (!closed && active && !active.controller.signal.aborted) {
+        rerun = true
+        active.controller.abort()
+      }
+    },
     start(): void {
       if (closed || started || !queue.available) return
       try {

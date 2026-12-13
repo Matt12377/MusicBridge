@@ -339,6 +339,8 @@ export function createMobilePlaybackBackend(options: {
       finally { signal.removeEventListener('abort', aborted); }
     };
     sourcePort.verify = async handle => { await mobileRangeWindowObserve('source.verify.composite', () => actualSource(binding(handle), { operation: 'verify', handle }, new AbortController().signal)); };
+    // 本地 Owner 的 renew 在同一调用内先完成 verifyRecord，再续租。
+    sourcePort.localRenewIncludesVerification = handle => binding(handle).source === 'local';
     sourcePort.renew = async handle => { await actualSource(binding(handle), { operation: 'renew', handle }, new AbortController().signal); };
     const readBound=async(handle:string,readId:string,start:number,maxBytes:number,signal:AbortSignal,authority?:Readonly<MobilePlaybackReadBoundaries>)=>{
       const bound = binding(handle), aborted = () => { void closeRead(handle, readId).catch(() => {}); };

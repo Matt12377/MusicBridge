@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -22,7 +22,8 @@ import {
   type LocalLibraryTrackSummary,
   type LocalMetadata,
 } from '@music-bridge/contracts';
-import { inspectImageHeaderBuffer } from './local-cover-extractor.js';
+import path from 'node:path';
+import { privatePreviewPath, previewSettings, inspectImageHeaderBuffer } from './local-cover-extractor.js';
 import {
   LibraryGovernanceStore,
   normalizeArtistAliasKey,
@@ -70,7 +71,28 @@ interface CachedGovernanceTables {
  * - 桌面本地艺人列表 & 综合搜索（支持别名双向展开）
  * - iPhone 手机端本地曲库（含 64KB 真实时长解锁 WAV 播放与版本徽章）
  */
+const creditAliases = new Map([
+  ['Miriam Yeung', '杨千嬅'], ['楊千嬅', '杨千嬅'], ['Lo Ta-You', '罗大佑'],
+  ['Mika Nakashima', '中岛美嘉'], ['Beyonce', 'Beyoncé'],
+])
+const creditDefaults = new Map([...creditAliases].map(([name, canonical]) => [normalizeArtistAliasKey(name), canonical]))
+
 export class GovernanceOverlayProjector {
+  private creditMark?: { tables: CachedGovernanceTables; digest: string };
+
+  /** 只对会改变索引关系的字段取摘要，封面、歌词及响度缓存更新不触发全库重建。 */
+  artistIndexRevision(): string {
+    const tables = this.getTables();
+    if (this.creditMark?.tables === tables) return this.creditMark.digest;
+    const h = createHash('sha256');
+    for (const [id, ov] of tables.overlays) {
+      if (ov.artist || ov.canonicalArtist || ov.album || ov.title) h.update(JSON.stringify([id, ov.artist, ov.canonicalArtist, ov.album, ov.title]));
+    }
+    h.update(JSON.stringify([...tables.aliasToCanonical])).update(JSON.stringify([...tables.canonicalToAliases]));
+    this.creditMark = { tables, digest: h.digest('hex') };
+    return this.creditMark.digest;
+  }
+
   private cached: CachedGovernanceTables | null = null;
   private readonly store: LibraryGovernanceStore | null;
   private readonly readOnlyDbPath: string | null;
@@ -257,7 +279,7 @@ export class GovernanceOverlayProjector {
     if (!trimmed) return raw;
     const { aliasToCanonical } = this.getTables();
     const hit = aliasToCanonical.get(normalizeArtistAliasKey(trimmed));
-    return hit ?? trimmed;
+    return hit ?? creditDefaults.get(normalizeArtistAliasKey(trimmed)) ?? trimmed;
   }
 
   /** 将规范艺人名展开为原始别名列表，供本地搜索兼容「搜王菲也能命中文库原标王靖雯」 */
@@ -267,11 +289,14 @@ export class GovernanceOverlayProjector {
     const { aliasToCanonical, canonicalToAliases } = this.getTables();
     const key = normalizeArtistAliasKey(trimmed);
     const terms = new Set<string>([trimmed]);
-    const canonical = aliasToCanonical.get(key);
+    const canonical = aliasToCanonical.get(key) ?? creditDefaults.get(key);
     if (canonical) terms.add(canonical);
     const canonKey = canonical ? normalizeArtistAliasKey(canonical) : key;
     for (const alias of canonicalToAliases.get(canonKey) ?? []) {
       terms.add(alias);
+    }
+    for (const [alias, name] of creditAliases) {
+      if (normalizeArtistAliasKey(name) === canonKey && this.canonicalizeArtistName(alias) === name) terms.add(alias);
     }
     return [...terms].slice(0, 8);
   }
@@ -311,11 +336,13 @@ export class GovernanceOverlayProjector {
     const rec = this.getArtworkOverride(rootId, relativeDir);
     if (!rec?.filePath) return null;
     try {
-      if (!fs.existsSync(rec.filePath)) return null;
+      const source=fs.lstatSync(rec.filePath);
+      if(!source.isFile() || source.size<24 || source.size>8*1024*1024) return null;
       const origBuf = fs.readFileSync(rec.filePath);
-      if (origBuf.byteLength === 0 || origBuf.byteLength > LOCAL_ARTWORK_INPUT_BYTES) return null;
       const origInfo = inspectImageHeaderBuffer(origBuf);
-      if (!origInfo || origInfo.width > 4096 || origInfo.height > 4096) return null;
+      if (!origInfo || Math.max(origInfo.width,origInfo.height)>8192 || origInfo.width*origInfo.height>40_000_000) return null;
+      const digest=createHash('sha256').update(origBuf).digest('hex');
+      const large=origBuf.byteLength>LOCAL_ARTWORK_INPUT_BYTES || Math.max(origInfo.width,origInfo.height)>4096;
 
       let dispBuf = origBuf;
       let dispInfo = origInfo;
@@ -326,23 +353,27 @@ export class GovernanceOverlayProjector {
         || origBuf.byteLength > LOCAL_ARTWORK_DISPLAY_BYTES;
 
       if (needsJpegConvert) {
-        const sidecarPath = `${rec.filePath}.disp.jpg`;
-        if (!fs.existsSync(sidecarPath) && process.platform === 'darwin') {
-          try {
-            execFileSync('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '88', '-Z', '1000', rec.filePath, '--out', sidecarPath], {
-              stdio: 'ignore',
-              timeout: 5000,
-            });
-          } catch {
-            // fallback handled below
-          }
-        }
-        if (fs.existsSync(sidecarPath)) {
-          const sb = fs.readFileSync(sidecarPath);
-          const si = inspectImageHeaderBuffer(sb);
-          if (si && si.mime === 'image/jpeg' && si.width <= 1200 && si.height <= 1200 && sb.byteLength <= LOCAL_ARTWORK_DISPLAY_BYTES) {
-            dispBuf = sb;
-            dispInfo = si;
+        const sidecarPath=privatePreviewPath(this.store?.dbPath??this.readOnlyDbPath,digest);
+        if(!sidecarPath) return null;
+        const accept=(file:string)=>{
+          if(!fs.existsSync(file)) return false;
+          const stat=fs.lstatSync(file);
+          if(!stat.isFile() || stat.size>LOCAL_ARTWORK_DISPLAY_BYTES) return false;
+          const sb=fs.readFileSync(file),si=inspectImageHeaderBuffer(sb);
+          if(!si || si.mime!=='image/jpeg' || si.width>1200 || si.height>1200 || sb.length>LOCAL_ARTWORK_DISPLAY_BYTES) return false;
+          dispBuf=sb;
+          dispInfo=si;
+          return true;
+        };
+        if(!accept(sidecarPath) && process.platform==='darwin') {
+          fs.mkdirSync(path.dirname(sidecarPath),{recursive:true,mode:0o700});
+          for(const args of previewSettings) {
+            const temp=sidecarPath+'.'+randomUUID()+'.jpg';
+            try {
+              execFileSync('/usr/bin/sips',[...args,rec.filePath,'--out',temp],{stdio:'ignore',timeout:5000});
+              if(accept(temp)) {fs.renameSync(temp,sidecarPath);break;}
+            } catch { /* 未通过检查的预览图不发布。 */ }
+            finally {try {fs.unlinkSync(temp);}catch { /* 已发布或未生成。 */ }}
           }
         }
       }
@@ -352,10 +383,14 @@ export class GovernanceOverlayProjector {
       }
 
       const image: LocalArtworkImage = {
-        original: {
+        // 大图使用已验证的私有衍生图作为本次返回的资源，前端上限保持不变。
+        original: large ? {
+          mime:'image/jpeg',bytes:dispBuf.byteLength,sha256:createHash('sha256').update(dispBuf).digest('hex'),
+          width:dispInfo.width,height:dispInfo.height,
+        } : {
           mime: origInfo.mime,
           bytes: origBuf.byteLength,
-          sha256: createHash('sha256').update(origBuf).digest('hex'),
+          sha256: digest,
           width: origInfo.width,
           height: origInfo.height,
         },
@@ -567,8 +602,13 @@ export class GovernanceOverlayProjector {
   projectLocalAlbumTrackPage(page: LocalAlbumTrackPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalAlbumTrackPage {
     const album = this.projectLocalAlbumSummary(page.album, resolveTrackDir);
     const items = page.items.map(item => {
-      const facts = this.projectLocalLibraryTrackDetail(item.facts);
-      return facts === item.facts ? item : { ...item, facts };
+      // facts 仍须通过原始标签与人工覆盖的一致性校验，展示补名不能伪装成人工编辑。
+      const original = item.facts;
+      const display = this.projectLocalMetadata(original.track.id, item.displayMetadata ?? original.metadata.effective);
+      const duration = original.fileParameters && !original.fileParameters.durationMs ? this.getCachedDurationMs(original.asset.id) : undefined;
+      const facts = original.fileParameters && duration !== undefined
+        ? { ...original, fileParameters: { ...original.fileParameters, durationMs: duration } } : original;
+      return { ...item, facts, ...(display !== original.metadata.effective ? { displayMetadata: display } : {}) };
     });
     return { ...page, album, items };
   }
@@ -654,6 +694,32 @@ export class GovernanceOverlayProjector {
     };
   }
 
+  // 单曲冷启动只读目标行，避免在播放请求内装载十几万条修订、时长和封面。
+  // 只读短事务统一别名、署名、版本和时长的观察时点，单曲结果不冒充全量缓存。
+  private mobileRow(trackId: string, assetId: string, names: readonly string[]) {
+    if (!this.readOnlyDbPath || (this.cached && Date.now()-this.lastStatCheckAt < 1500)) return;
+    try {
+      const db = new DatabaseSync(this.readOnlyDbPath, {readOnly: true});
+      try {
+        db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100; BEGIN');
+        const row = db.prepare('SELECT * FROM track_governance_overlay WHERE track_id=?').get(trackId);
+        const duration = db.prepare('SELECT duration_ms FROM duration_cache WHERE asset_id=?').get(assetId);
+        const alias = db.prepare('SELECT canonical_name FROM artist_alias_rules WHERE alias_key=?');
+        const artists = names.map(name => {
+          const trimmed = name.trim(), key = normalizeArtistAliasKey(trimmed);
+          if (!trimmed) return name;
+          const hit = alias.get(key)?.canonical_name;
+          return typeof hit === 'string' && hit ? hit : creditDefaults.get(key) ?? trimmed;
+        });
+        const text = (value: unknown) => typeof value === 'string' ? value : undefined;
+        return {
+          ov: { title:text(row?.title), artist:text(row?.artist), canonicalArtist:text(row?.canonical_artist), editionLabel:text(row?.edition_label) },
+          artists, duration: Number(duration?.duration_ms) > 0 ? Number(duration!.duration_ms) : null,
+        };
+      } finally { db.close(); }
+    } catch { return; } // 旧库由原兼容读取器处理。
+  }
+
   /** 供 iPhone 手机端本地曲库投影使用：同步修复乱码、规范艺人名、版本徽章与 64KB 真实时长 */
   projectMobileTrackFields(input: {
     trackId: string;
@@ -668,17 +734,17 @@ export class GovernanceOverlayProjector {
     editionLabel: string;
     durationMs: number | null;
   } {
-    const ov = this.getTables().overlays.get(input.trackId);
+    const single = this.mobileRow(input.trackId, input.assetId, input.artists);
+    const ov = single ? single.ov : this.getTables().overlays.get(input.trackId);
     const title = cleanCatalogText(ov?.title) ?? input.title;
     const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
-    const rawArtists = governedArtist
-      ? [governedArtist, ...input.artists.slice(1).map(a => this.canonicalizeArtistName(a))]
-      : input.artists.map(a => this.canonicalizeArtistName(a));
+    const canonical = single?.artists ?? input.artists.map(a => this.canonicalizeArtistName(a));
+    const rawArtists = governedArtist ? [governedArtist, ...canonical.slice(1)] : canonical;
     const artists = dedupeCatalogTexts(rawArtists);
     const editionLabel = cleanCatalogText(ov?.editionLabel) ?? input.editionLabel;
     const durationMs = (input.durationMs !== null && input.durationMs > 0)
       ? input.durationMs
-      : (this.getCachedDurationMs(input.assetId) ?? null);
+      : single ? single.duration : (this.getCachedDurationMs(input.assetId) ?? null);
     return {
       title,
       artists: artists.length > 0 ? artists : [...input.artists],

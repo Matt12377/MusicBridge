@@ -115,7 +115,7 @@ onUnmounted(() => { active = false; generation++; clearPermit(); if (pollTimer) 
       </template>
       <section v-if="settings" class="paired-devices" aria-labelledby="mobile-devices-heading">
         <h4 id="mobile-devices-heading">已配对设备</h4>
-        <ul v-if="settings.devices.some(device => !device.revoked)" class="mobile-paired-devices"><li v-for="device in settings.devices.filter(device => !device.revoked)" :key="device.deviceId"><div class="device-copy"><span>{{ device.deviceName }}</span><small>已配对</small></div><button type="button" class="text-button revoke-button" :disabled="busy || settings.state !== 'ready'" @click="revoke(device.deviceId)">撤销配对</button></li></ul>
+        <ul v-if="settings.devices.some(device => !device.revoked)" class="mobile-paired-devices"><li v-for="device in settings.devices.filter(device => !device.revoked)" :key="device.deviceId"><div class="device-copy"><span>{{ device.deviceName }}</span><small>已配对 · {{ device.deviceId.slice(-5) }}</small></div><button type="button" class="text-button revoke-button" :disabled="busy || settings.state !== 'ready'" @click="revoke(device.deviceId)">撤销配对</button></li></ul>
         <p v-else class="module-description">尚无已配对设备。</p>
         <details v-if="settings.devices.some(device => device.revoked)" class="settings-disclosure"><summary>已撤销的设备</summary><ul class="mobile-paired-devices"><li v-for="device in settings.devices.filter(device => device.revoked)" :key="device.deviceId"><span>{{ device.deviceName }}</span><span class="device-history-state">已撤销</span></li></ul></details>
       </section>

@@ -77,7 +77,7 @@ function bridgeCore(t: TestContext, value: MobilePreparationProbe) {
   }) as typeof fs.writeSync);
   syncBuiltinESMExports(); t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
 }
-type Fault = 'none' | 'read.before' | 'read.after' | 'revalidate.before' | 'revalidate.after' | 'selection' | 'fingerprint' | 'provider' | 'main.scope' | 'artwork';
+type Fault = 'none' | 'read.before' | 'read.after' | 'revalidate.before' | 'revalidate.after' | 'selection' | 'fingerprint' | 'provider' | 'main.scope' | 'artwork' | 'cdn';
 function ports(t: TestContext, value: MobilePreparationProbe, fault: Fault, enabled = true) {
   bridgeCore(t, value);
   // 原RPC跨进程不会继承Main ALS；合成端口同样用独立async根，不能制造Core假parent。
@@ -103,7 +103,7 @@ function ports(t: TestContext, value: MobilePreparationProbe, fault: Fault, enab
       assert.ok(typeof track.durationMs === 'number');
       const result = { ...structuredClone(track), ...(expected && fault === 'selection' ? { versionId: 'nv:synthetic:changed' } : {}),
         ...(expected && fault === 'fingerprint' ? { durationMs: track.durationMs + 1 } : {}),
-        ...(fault === 'artwork' ? { artworkId: artwork.bind(scope, 's', '1', `https://p${expected ? 2 : 1}.music.126.net/synthetic-cover.jpg`)! } : {}) };
+        ...(fault === 'artwork' || fault === 'cdn' ? { artworkId: artwork.bind(scope, 's', '1', `https://p${expected ? 2 : 1}.music.126.net/synthetic-cover${expected && fault === 'artwork' ? '-changed' : ''}.jpg`)! } : {}) };
       observed.push(result); return result;
     } });
   const requestCore = async (request: MobileContentCoreRequest, parent: AbortSignal) => {
@@ -156,7 +156,19 @@ test('原Main→Core track guard逐支保留首拒，业务409不放宽且不依
   });
 });
 
-test('仅合法图片CDN主机p1换p2使原artworkId及完整fingerprint变化，原409保留且只标封面字段漂移', async t => {
+test('同一张图片只切换合法 CDN 节点时仍可播放，身份不漂移', async t => {
+  const value = probe(), context = claim(value), h = ports(t, value, 'cdn');
+  await withMobileCapabilityContext(context, async () => {
+    const selected = await h.main.track(principal, track.id, signal()); await selected.beforeSend();
+  });
+  finish(value, context, 200);
+  assert.equal(h.observed.length, 2);
+  assert.ok(h.observed[0]?.artworkId);
+  assert.deepEqual(h.observed[0], h.observed[1]);
+  assert.equal(value.snapshot().trackScopes[0]!.trace.firstBusinessFailures.length, 0);
+});
+
+test('封面资源路径实际变化时原409保留且只标封面字段漂移', async t => {
   const value = probe(), context = claim(value), h = ports(t, value, 'artwork');
   await assert.rejects(withMobileCapabilityContext(context, async () => {
     const selected = await h.main.track(principal, track.id, signal()); await selected.beforeSend();

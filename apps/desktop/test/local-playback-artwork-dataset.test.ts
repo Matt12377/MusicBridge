@@ -75,7 +75,7 @@ function fixture(t:TestContext) {
     },
   })
   const source=readFileSync(new URL('../src/renderer/src/App.vue',import.meta.url),'utf8')
-  const begin=source.indexOf('const { currentTrack } = useLocalPlaybackArtwork({'),end=source.indexOf('\nconst workbenchPorts',begin)
+  const begin=source.indexOf('const { currentTrack } = useLocalPlaybackArtwork({'),end=source.indexOf('\nconst localLibraryViewMode',begin)
   assert.ok(begin>=0&&end>begin,'必须执行正式App播放器图叶，不能复制dataset fallback表达式')
   const code=ts.transpileModule(source.slice(begin,end)+'\nreturn currentTrack;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText
   let datasetSelector!:()=>string|null

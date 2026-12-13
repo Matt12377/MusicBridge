@@ -26,7 +26,7 @@ export type MetadataReadResult = { status: 'ok'; parserVersion: MetadataParserVe
 export interface MetadataReadInput {
   root: RootCapability; relative: string; expectedSignature: string;
   /** 同目录已有本轮可验证封面证据时可跳过重复内嵌图；空证据不能解释为已确认无图。 */
-  includeEmbeddedArtwork?: boolean;
+  includeEmbeddedArtwork?: boolean; includeGenre?: boolean;
   /** SourceStore/root revision/dataset/epoch 的可信同步门禁；不进入worker。 */
   assertCurrent?: () => void;
 }
@@ -72,7 +72,7 @@ export interface MetadataReaderOptions {
 }
 export interface MetadataReaderPort { read(input: MetadataReadInput, signal?: AbortSignal): Promise<MetadataReadResult>; close(): Promise<void> }
 /** worker只持有共享FD数值；所有关闭权保留父线程FileHandle。 */
-export interface MetadataWorkerInput { fd: number; size: number; budget: MetadataReadBudget; dsdMetadataEnabled?: boolean; cueInputMetadataEnabled?: boolean; includeEmbeddedArtwork?: boolean }
+export interface MetadataWorkerInput { fd: number; size: number; budget: MetadataReadBudget; dsdMetadataEnabled?: boolean; cueInputMetadataEnabled?: boolean; includeEmbeddedArtwork?: boolean; includeGenre?: boolean }
 
 /** 仅可信Worker歌词操作的原始候选；不进入LocalMetadata/扫描历史或公开歌词来源。 */
 export type MetadataEmbeddedLyricsCandidate = { kind: 'uslt' | 'vorbis-comment'; text: string }

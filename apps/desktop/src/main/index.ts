@@ -1,3 +1,5 @@
+import {FamilyDirectory, listener as familySession, owner as primaryMember, routedMember} from './family-directory.js'
+import { isLibraryHistoryCommand, isRetiredProcessingCommand } from './local-library-workbench/history-access.js'
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
 import { MOBILE_RESOURCE_CAPACITY_FLAG } from '../../../../packages/bridge-core/src/mobile/resource-capacity-trace.js';
 import { createMobileOwnerLoadTraceProbe } from '../../../../packages/bridge-core/src/mobile/owner-load-trace.js'
@@ -421,6 +423,13 @@ async function startRecordingPrintWorker(supervisor: CoreStartupClient): Promise
 
 let commandOutbox: CommandOutboxService | undefined
 let coreMode: RemoteCoreMode = 'local-core'
+let familyDirectory: FamilyDirectory | undefined
+let prepareFamily: ((id:string)=>Promise<void>) | undefined
+function memberVault(vault: CredentialVault, member = familySession.getStore() ?? primaryMember) {
+  if (member===primaryMember) return vault
+  if (!coreDataDirectory || !familyDirectory) throw new Error('家庭服务未就绪')
+  return new CredentialVault({filePath:path.join(coreDataDirectory,'netease-'+familyDirectory.member(member).id+'.credential'),storage:safeStorage})
+}
 let coreDataDirectory: string | undefined
 let cassetteCatalogService: ReturnType<typeof createCassetteCatalogService> | undefined
 let remoteStreamPort: number | undefined
@@ -448,7 +457,24 @@ const registerPerformanceHandler: typeof ipcMain.handle = (channel, listener) =>
   const withScaleObservation = collectionScaleProbe ? collectionScaleProbe.observeIpc({ channel, listener: withCollectionObservation, trustedSender: event => {
     try { requireTrustedRenderer(event); return { webContentsId: event.sender.id, rendererPid: event.sender.getOSProcessId(), frameUrl: event.senderFrame?.url ?? '', trusted: true as const } } catch { return undefined }
   } }) : withCollectionObservation
-  ipcMain.handle(channel, performanceIpc.wrap(withScaleObservation, event => {
+  const scoped: typeof listener = /^(auth|account|library|favorites|mousaDaily35|playback|smartPlaylist|desktop):/.test(channel)
+    ? (event,...args) => {
+      const member=familyDirectory?.current ?? primaryMember
+      if (member===primaryMember) return familySession.run(primaryMember,async()=>{
+        const result=await withScaleObservation(event,...args)
+        if (familyDirectory && familyDirectory.current!==member) throw new Error('当前成员已切换')
+        return result
+      })
+      requireTrustedRenderer(event)
+      return familySession.run(member,async()=>{
+        await prepareFamily?.(member)
+        if (familyDirectory?.current!==member) throw new Error('当前成员已切换')
+        const result=await withScaleObservation(event,...args)
+        if (familyDirectory?.current!==member) throw new Error('当前成员已切换')
+        return result
+      })
+    } : withScaleObservation
+  ipcMain.handle(channel, performanceIpc.wrap(scoped, event => {
     try { requireTrustedRenderer(event); return true } catch { return false }
   }))
 }
@@ -1661,7 +1687,10 @@ function registerIpcHandlers(
   localWorkbenchLegacyIpc = registerLocalWorkbenchIpc({ ipcMain: { handle: (channel,handler) => registerPerformanceHandler(channel,(event,value) => handler(event,value)), removeHandler: channel => ipcMain.removeHandler(channel) },
     assertTrusted: event => trustedWorkbench(event as Electron.IpcMainInvokeEvent),
     assertDataset: async datasetId => { await assembly.captureAuthor(datasetId) }, captureAuthor: datasetId => assembly.captureAuthor(datasetId),
-    request: (request,context) => assembly.request(request,context), closeReadResources: () => assembly.closeReadResources() })
+    request: (request,context) => {
+      if (!isLibraryHistoryCommand(request.command)) throw new CoreIpcError('NOT_READY', '请在媒体处理中心管理歌曲资料。')
+      return assembly.request(request,context)
+    }, closeReadResources: () => assembly.closeReadResources() })
   const managementBoundary = createLocalWorkbenchManagementBoundary<Electron.IpcMainInvokeEvent>({
     assertTrusted: event => {
       const target = requireTrustedRenderer(event)
@@ -1688,12 +1717,19 @@ function registerIpcHandlers(
       if (localWorkbenchDirectoryBridge !== bridge) throw new CoreIpcError('OUTBOX_SCOPE_MISMATCH', '原目录Main作者已换代。')
       return result
     },
-    acceptDirectoryRequest:async(request,context)=>{if(request.family!=='management'||!['library.import.prepare','library.import.confirm','library.cue.start'].includes(request.command))return;if(!localWorkbenchDirectoryBridge)throw new CoreIpcError('NOT_READY','原目录Main账本未就绪。');return localWorkbenchDirectoryBridge.enter(request,context)},
-    acceptLyricsRequest: async (request,context) => { if (!localLyricsMainService) throw new CoreIpcError('NOT_READY','歌词Main原请求账本尚未装配。');await localLyricsMainService.accept(request,context) },
+    acceptDirectoryRequest: async (request, context) => {
+      if (request.family !== 'management') return
+      if (isRetiredProcessingCommand(request.command)) throw new CoreIpcError('NOT_READY', '请在媒体处理中心管理歌曲资料。')
+      if (request.command !== 'library.import.prepare' && request.command !== 'library.import.confirm') return
+      if (!localWorkbenchDirectoryBridge) throw new CoreIpcError('NOT_READY', '原目录Main账本未就绪。')
+      return localWorkbenchDirectoryBridge.enter(request, context)
+    },
+    acceptLyricsRequest: async (request,context) => {
+      if (!isLibraryHistoryCommand(request.command)) throw new CoreIpcError('NOT_READY', '歌词由媒体处理中心统一处理。')
+      if (!localLyricsMainService) throw new CoreIpcError('NOT_READY','歌词Main原请求账本尚未装配。');await localLyricsMainService.accept(request,context) },
     observeLyricsResult: async (request,result,context) => { if(!localLyricsMainService)throw new CoreIpcError('NOT_READY','歌词Main原请求账本尚未装配。');await localLyricsMainService.observe(request,result,context) },
     acceptNameRequest:async(request,context)=>{
       if(request.family==='management'&&request.command==='library.remove')await assembly.registerLibraryRemovalIntent(request,context)
-      if(!localNameMainBridge&&request.family==='management'&&request.command==='library.ai.start')throw new CoreIpcError('NOT_READY','真实Main名称后端尚未装配。')
       return localNameMainBridge?.accept(request,context)??Promise.resolve(undefined)
     },
     observeNameResult:(request,result,context)=>localNameMainBridge?.observe(request,result,context)??Promise.resolve(),
@@ -1810,7 +1846,7 @@ function registerIpcHandlers(
         challengeId: requireChallengeId(challengeId),
       })
       if (result.credential !== undefined) {
-        await saveQrCredential(supervisor, credentialVault, result.credential)
+        await saveQrCredential(supervisor, memberVault(credentialVault), result.credential)
       }
       return result.state
     }),
@@ -1832,7 +1868,7 @@ function registerIpcHandlers(
         failure = error
       }
       try {
-        await credentialVault.delete()
+        await memberVault(credentialVault).delete()
       } catch (error) {
         failure ??= error
       }
@@ -2833,7 +2869,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       ...buildBrowserWindowWebPreferences(),
       ...(isUiE2e ? { backgroundThrottling: false } : {}),
       preload: path.join(currentDirectory, '../preload/index.cjs'),
-      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
+      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
     },
   })
   mainWindow = window
@@ -3178,6 +3214,7 @@ function createCoreSupervisor(
       options.onEvent?.(event)
       if (shouldRefreshTrayForCoreEvent(event)) requestTrayRefresh()
       if (mainWindow && !mainWindow.isDestroyed()) {
+        if ((event.event==='auth.changed'||event.event==='account.changed') && familyDirectory && familyDirectory.current!==primaryMember) return
         mainWindow.webContents.send('core:event', event)
       }
     },
@@ -3301,6 +3338,7 @@ async function bootstrap(): Promise<void> {
   collectionReadonlySettings = createCollectionReadonlySettings({ file: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'collection-readonly.json'), ...(collectionScaleProbe ? { write: collectionScaleProbe.writePreference } : {}) })
   await collectionReadonlySettings.restore()
   let initialProvisioningComplete = false
+  let recoveryPrompt = false
   let supervisor: CoreSupervisor
   let armInitialCrashGate: (() => boolean) | undefined
   const crashGateLifecycle: Array<{ event: 'spawn' | 'ready' | 'exit'; code?: number }> = []
@@ -3345,7 +3383,21 @@ async function bootstrap(): Promise<void> {
       if (event.event === 'ready') roonDisplayConnection?.restart()
       else if (event.event === 'exit' || event.event === 'failed') roonDisplayConnection?.stop()
       const level = event.event === 'exit' || event.event === 'failed' ? 'warn' : 'info'
-      mainDiagnostics.recordLifecycle(`core_${event.event}`, level)
+      mainDiagnostics.recordLifecycle(`core_${event.event}`, level, event.event === 'exit' ? { code: 'EXIT_' + event.code } : {})
+      if (event.event === 'failed' && initialProvisioningComplete && !isUiE2e && !quitAfterCoreShutdown && !recoveryPrompt) {
+        recoveryPrompt = true
+        void dialog.showMessageBox({
+          type: 'warning', title: 'Mousa', message: '音乐服务已停止，手机暂时无法连接。',
+          detail: '可在这里重新启动服务。曲库和原配对会保留。',
+          buttons: ['重新启动服务', '稍后'], cancelId: 1, defaultId: 0,
+        }).then(async ({ response }) => {
+          if (response === 0 && !quitAfterCoreShutdown && coreSupervisor === supervisor && supervisor.status === 'failed') {
+            await supervisor.restart(buildCoreEnvironment())
+          }
+        }).catch(() => {
+          if (!quitAfterCoreShutdown) dialog.showErrorBox('音乐服务未恢复', '请正常退出并重新打开 Mousa，无需重新配对。')
+        }).finally(() => { recoveryPrompt = false })
+      }
     },
   })
   const albumArtworkDataDirectory=coreDataDirectory
@@ -3491,7 +3543,45 @@ async function bootstrap(): Promise<void> {
         rejectWhenDisplaying: true,
       }) : undefined
   mobilePairingPrompts = pairingPrompts
-  mobileConnectionSettings = createMobileConnectionSettings({ directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'mobile-connection'),
+  const family = new FamilyDirectory(prepared.dataDirectory)
+  familyDirectory = family
+  const restores = new Map<string,Promise<void>>()
+  let restoreGeneration = supervisor.restarts
+  const prepareListener = (member:string):Promise<void> => {
+    if (member===primaryMember) return Promise.resolve()
+    family.member(member)
+    if (restoreGeneration!==supervisor.restarts) { restores.clear(); restoreGeneration=supervisor.restarts }
+    const prior=restores.get(member)
+    if (prior) return prior
+    const work=familySession.run(member,async()=>{
+      const stored=await memberVault(prepared.credentialVault,member).read()
+      if(stored.status==='configured') await supervisor.request('auth.setCredential',{credential:stored.credential})
+      else if (stored.status!=='missing') throw new Error('成员网易云授权暂时无法读取')
+    })
+    restores.set(member,work)
+    void work.catch(()=>{if(restores.get(member)===work) restores.delete(member)})
+    return work
+  }
+  prepareFamily=prepareListener
+  registerPerformanceHandler('family:manage',async(event,raw:unknown)=>{
+    requireTrustedRenderer(event)
+    if(event.senderFrame!==event.sender.mainFrame || !raw || typeof raw!=='object') throw new Error('仅允许 Mac 主窗口管理成员')
+    const r=raw as Record<string,unknown>
+    if(r.action==='select') {
+      const target=family.member(r.id)
+      await prepareListener(target.id)
+      family.select(target.id)
+    } else if(r.action==='create' && family.current===primaryMember) family.add(r.name)
+    else if(r.action==='rename' && family.current===primaryMember) family.rename(r.id,r.name)
+    else if(r.action==='alias' && family.current===primaryMember) family.alias(r.device,r.epoch,r.revision,r.name)
+    else if(r.action==='transfer' && family.current===primaryMember && r.confirmed===true && mobileConnectionSettings) {
+      await mobileConnectionSettings.transferDevice(r.device,r.epoch,r.revision,r.previous,r.id)
+    } else if(r.action==='bind' && family.current===primaryMember) family.bind(r.device,r.epoch,r.id)
+    else if(r.action!=='read') throw new Error('请切回主账号管理家庭')
+    const result=family.snapshot()
+    return {...result,devices:family.current===primaryMember?result.devices:[]}
+  })
+  mobileConnectionSettings = createMobileConnectionSettings({ family, directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'mobile-connection'),
     artistCatalog: artistCatalogService,
     ...(pairingPrompts ? { nearbyPairing: {
       publisher: createMobileBonjourPublisher(),
@@ -3586,6 +3676,8 @@ async function bootstrap(): Promise<void> {
         supervisor.request('acoustics.renewRemoteControl', { generation, deviceId }),
     },
     daily35Port: {
+      prepareMember:prepareListener,
+      memberAccount:async()=> (await supervisor.request('auth.getState',{})).status==='authorized',
       matchLyrics: request => supervisor.request('lyrics.mobileMatch', request),
       async control(body, principal, operation, signal) {
         const ctx = mobileConnectionSettings?.getDesktopContentContext()
@@ -3639,7 +3731,16 @@ async function bootstrap(): Promise<void> {
       getProfileSummary: () => supervisor.request('mousaDaily35.getProfileSummary', {}),
       syncHearts: () => supervisor.request('mousaDaily35.heartsSync', { force: true }),
     },
-    requestContentRpc: (request, signal, recheck) => supervisor.requestMobileContentMain(request, signal, recheck),
+    requestContentRpc: async (request, signal, recheck) => {
+      const principal=request.action==='scope'?request.principal:request.action==='initialize'?null:
+        request.action==='invalidate-device'?request:request.scope
+      const id=request.action==='invalidate-device'
+        ? family.cleanupMember(request.deviceId, request.deviceEpoch)
+        : principal ? routedMember(family,principal) : request.action==='cancel' ? familySession.getStore() ?? primaryMember : primaryMember
+      if(!id) throw new MobileServiceError(403,'RESOURCE_REVOKED')
+      await prepareListener(id)
+      return familySession.run(id,()=>supervisor.requestMobileContentMain(request,signal,recheck))
+    },
     environment: __MUSIC_BRIDGE_DEVELOPMENT_BUILD__ ? 'development' : 'production',
     resizeArtwork: (bytes, size, providerInput) => {
       if (providerInput) {
@@ -3860,6 +3961,10 @@ app.on('before-quit', (event) => {
     const first = coordinator.firstFailure
     if (first) mainDiagnostics.recordLifecycle('local_workbench_shutdown_failure', 'error', { state: first.phase, code: shutdownCode(first.reason) })
     mainDiagnostics.recordLifecycle('local_workbench_shutdown_not_verified', 'error', { code: shutdownCode(reason) })
+    if (app.isPackaged && !isUiE2e && !localWorkbenchShutdownConfirmed) {
+      void dialog.showMessageBox({ type: 'warning', title: 'Mousa 尚未退出',
+        message: '部分曲库任务尚未确认安全关闭。请稍后重试退出。', buttons: ['知道了'] }).catch(() => undefined)
+    }
   })
 })
 

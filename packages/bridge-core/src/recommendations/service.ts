@@ -465,7 +465,10 @@ export class MousaDaily35Service {
             ...(recording.album ? { album: recording.album } : {}),
           });
         if (!profile?.relativePath) return src;
-        const localHit = this.localCatalog!.resolveByRelativePath!(profile.relativePath);
+        const localHit = this.localCatalog!.resolveByRelativePath!(profile.relativePath,{
+          title:profile.title,artists:profile.artists,album:profile.album,year:profile.year,
+          isCueSegment:profile.isCueSegment,durationMs:profile.durationMs,
+        });
         if (!localHit) return src;
         mutated = true;
         if (!remappedArtworkHash && localHit.artworkContentHash) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, ref } from 'vue'
+import { computed, inject, ref, type ObjectDirective } from 'vue'
 import type {
   MousaDaily35Issue,
   MousaDaily35Item,
@@ -29,11 +29,36 @@ const emit = defineEmits<{
   'open-hearts': []
   'open-netease-daily': []
   'toggle-audition-mode': [enabled: boolean]
+  visible: [item: MousaDaily35Item]
   play: [item: MousaDaily35Item]
   'play-all': [shuffle: boolean]
   'toggle-heart': [item: MousaDaily35Item]
   dislike: [recording: MousaRecordingSummary, slotIndex: number]
 }>()
+
+// 播放列表可能在首页预载。只有处于前台且持续可见的行才算曝光。
+const disconnectors = new WeakMap<HTMLElement,()=>void>()
+const vVisibleItem: ObjectDirective<HTMLElement,MousaDaily35Item> = {
+  mounted(el,binding) {
+    if (typeof IntersectionObserver==='undefined') return
+    let timer:ReturnType<typeof setTimeout>|undefined
+    let visible=false
+    const sample=()=>{
+      clearTimeout(timer)
+      if (visible && !document.hidden) timer=setTimeout(()=>{
+        if (visible && !document.hidden && el.isConnected) emit('visible',binding.value)
+      },800)
+    }
+    const io=new IntersectionObserver(entries=>{
+      visible=(entries.at(-1)?.intersectionRatio??0)>=0.6
+      sample()
+    },{threshold:0.6})
+    io.observe(el)
+    document.addEventListener('visibilitychange',sample)
+    disconnectors.set(el,()=>{ clearTimeout(timer);io.disconnect();document.removeEventListener('visibilitychange',sample) })
+  },
+  unmounted(el) { disconnectors.get(el)?.();disconnectors.delete(el) },
+}
 
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
@@ -347,6 +372,8 @@ function toggleReason(slotIndex: number): void {
         :class="{ 'is-expanded': expandedSlot === item.slotIndex }"
       >
         <div
+          :key="[props.issue.issueId,props.issue.revision,item.slotIndex,item.recording.recordingId].join(':')"
+          v-visible-item="item"
           class="mousa-daily-row"
           role="row"
           tabindex="0"

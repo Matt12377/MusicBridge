@@ -23,6 +23,13 @@ import {createCueSidecarReader,type CueSidecarReader,type CueSidecarReadResult} 
 import {createCueSidecarBulkReader} from '../library/cue-sidecar-bulk-reader.js';
 import {decodeCueBytes, parseCueText} from '../library/cue-text-reader.js';
 import type {LocalCuePreparedItem,LocalCueAssetReference} from '@music-bridge/contracts';
+// 只复用签名和解析器均未改变的确定性格式结论。依赖相邻文件的 CUE 必须重新解析。
+export function reusableRejection(previous: { outcome: string; signature: string; parserVersion: string; failureCode: string | null },
+  signature: string, parserVersion: string, kind: 'audio'|'cue'): boolean {
+  return previous.outcome === 'rejected' && previous.signature === signature && previous.parserVersion === parserVersion
+    && (kind === 'cue' ? previous.failureCode === 'MALFORMED' || previous.failureCode === 'UNSUPPORTED_DIRECTIVE'
+      : previous.failureCode === 'UNSUPPORTED');
+}
 const CUE_PARSER='cue-text-75fps/mbrs003-v1';
 
 const PARSER = RUST_MEDIA_METADATA_PARSER_VERSION;
@@ -40,6 +47,7 @@ class ScanDiscoveryFailure extends Error { constructor(readonly code:ScanDiscove
 async function discoveryOperation<T>(code:ScanDiscoveryFailureCode,root:RootCapability,operation:()=>Promise<T>):Promise<T> {
   try {return await operation();}
   catch(error) {
+    if(error instanceof ScanYield)throw error;
     if(error instanceof SourceFileError && ['REVOKED','SOURCE_ROOT_OFFLINE'].includes(error.code))throw error;
     const availability=await sourceRootAvailability(root);
     if(availability !== 'ONLINE')throw new SourceFileError(availability);
@@ -60,7 +68,50 @@ function cursorFrom(token: string,allowCueTokens=false): Cursor {
 }
 const cueManifestToken = (rowId=0,index=0): string => `~cue-manifest-v1/${Buffer.from(JSON.stringify({ relative: rowId ? `~discovery-${rowId}`:'', skip: index, signature: null })).toString('base64url')}`;
 const statSignature = (s: Awaited<ReturnType<typeof directory>>) => s.signature;
-async function directory(root:RootCapability,relative:string):Promise<{absolute:string;signature:string}> {
+async function waitBriefly(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => { clearTimeout(timer); reject(signal.reason instanceof Error ? signal.reason : new ScanYield('control')); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+// 部分 SMB 挂载会在 readdir 后短时返回 ENOENT。只复核刚列出的同名子目录，
+// 父目录、来源、符号链接和实际路径照常校验。持续失败仍报告，不吞掉整棵子树。
+async function directory(root:RootCapability,relative:string,signal:AbortSignal):Promise<{absolute:string;signature:string}> {
+  try { return await checkedDirectory(root,relative); }
+  catch (error) {
+    if (!relative || !scanRelativePath(relative) || (error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+    const split=relative.lastIndexOf('/');
+    const parent=await checkedDirectory(root,split < 0 ? '' : relative.slice(0,split));
+    const name=relative.slice(split+1);
+    const handle=await opendir(parent.absolute);
+    let found=false;
+    try {
+      for (let i=0;i<65536;i++) {
+        const entry=await handle.read();
+        if (!entry) break;
+        if (entry.name===name) { found=entry.isDirectory() && !entry.isSymbolicLink(); break; }
+      }
+    } finally { await handle.close(); }
+    if (!found) throw error;
+    // NAS 目录缓存可能在重新列出后仍短暂失效。仅此同名目录允许有限退避，
+    // 等待时不持有本次复查的目录句柄，取消/暂停不必等完整个退避周期。
+    for (const delay of [0, 250, 1000, 3000, 7000, 12000, 15000]) {
+      if (delay) {
+        try { await waitBriefly(delay, signal); }
+        catch (e) { if (signal.aborted) throw new ScanYield('control'); throw e; }
+      }
+      if (signal.aborted) throw new ScanYield('control');
+      try { return await checkedDirectory(root,relative); }
+      catch (retry) {
+        if ((retry as NodeJS.ErrnoException)?.code !== 'ENOENT') throw retry;
+      }
+    }
+    throw error;
+  }
+}
+async function checkedDirectory(root:RootCapability,relative:string):Promise<{absolute:string;signature:string}> {
   if(await sourceRootAvailability(root) !== 'ONLINE') throw new SourceFileError(root.authorized ? 'SOURCE_ROOT_OFFLINE':'REVOKED');
   if(relative !== '' && !scanRelativePath(relative)) throw new SourceFileError('OUTSIDE_ROOT');
   let absolute=root.path;
@@ -115,7 +166,7 @@ class Walk {
       catch {throw new ScanDiscoveryFailure('DISCOVERY_CURSOR_INVALID');}
       // 每个有界发现片段只核一次目录；源 FD 的真实读前/读后身份检查仍由原 Reader 完成。
       let observed=directories.get(cursor.relative);
-      if(!observed) {observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,cursor.relative));directories.set(cursor.relative,observed);}this.check();
+      if(!observed) {observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,cursor.relative,this.signal));directories.set(cursor.relative,observed);}this.check();
       if(cursor.signature !== null && cursor.signature !== statSignature(observed)) {await this.closeDirectory(cursor.relative);cursor={relative:cursor.relative,skip:0,signature:null};}
       const opened=await this.open(cursor,observed);
       this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',this.root,()=>opened.dir.read());this.check();
@@ -144,13 +195,42 @@ class Walk {
 }
 /** Catalog现有512字符准入独立于reader4096 UTF8预算；拒绝整个item，保留字段名分类而不截断。 */
 export function admitScanFields(fields:MetadataRawFields):{status:'accepted';fields:LocalMetadata}|{status:'rejected';code:string} {
-  const names=['title','artist','album','year','disc','track','albumArtist','artists','albumArtists'] as const;
+  const names=['title','artist','album','year','disc','track','albumArtist','artists','albumArtists','genres'] as const;
   if(![Object.prototype,null].includes(Object.getPrototypeOf(fields)) || Reflect.ownKeys(fields).some(k=>typeof k !== 'string' || !(names as readonly string[]).includes(k) || !Object.prototype.propertyIsEnumerable.call(fields,k))) return {status:'rejected',code:'CATALOG_METADATA_INVALID'};
   for(const key of names) { const value=fields[key];if(value !== undefined && (Array.isArray(value)
     ? value.length>64||value.some(v=>!isLocalCatalogText(v)) : !isLocalCatalogText(value,true))) return {status:'rejected',code:`CATALOG_FIELD_INVALID_${key.toUpperCase()}`}; }
   if(!isLocalMetadata(fields)) return {status:'rejected',code:'CATALOG_METADATA_INVALID'};
   return {status:'accepted',fields:{...fields}};
 }
+// 扫描遇到标签内的换行或广告网址时，只清理派生字段。其它拒收条件仍由原准入函数判定。
+function admitScannedMetadata(raw: MetadataRawFields): ReturnType<typeof admitScanFields> {
+  // 保留合法的多值流派。清除无效的可选标签，避免整首歌因单个脏字段漏收。
+  if (raw.genre !== undefined || raw.genres !== undefined) {
+    const { genre, genres, ...rest } = raw;
+    const tags = [...new Set([...(Array.isArray(genres) ? genres : []), genre]
+      .filter((s): s is string => typeof s === 'string' && isLocalCatalogText(s) && !/[:][/][/]/u.test(s))
+      .map(s => s.trim()).filter(Boolean))].slice(0, 64);
+    raw = tags.length ? {...rest, genres:tags} : rest;
+  }
+  const admitted = admitScanFields(raw);
+  if (admitted.status === 'accepted' || !admitted.code.startsWith('CATALOG_FIELD_INVALID_')) return admitted;
+  const cleaned: MetadataRawFields = { ...raw };
+  const normalize = (text: string) => text.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim();
+  for (const key of ['title','album','artist','albumArtist'] as const) {
+    const value = raw[key];
+    if (typeof value !== 'string' || value.length > 512 || isLocalCatalogText(value, true)) continue;
+    if ((key === 'album' || key === 'title') && /https?:\/\//iu.test(value)) delete cleaned[key];
+    else cleaned[key] = normalize(value);
+  }
+  for (const key of ['artists','albumArtists'] as const) {
+    const values = raw[key];
+    if (Array.isArray(values) && values.every(v => typeof v === 'string' && v.length <= 512))
+      cleaned[key] = [...new Set(values.map(v => isLocalCatalogText(v) ? v : normalize(v)))];
+  }
+  if (!Object.values(cleaned).some(v => typeof v === 'string' && v.trim().length > 0)) return admitted;
+  return admitScanFields(cleaned);
+}
+
 interface Running { controller:AbortController; done:Promise<void> }
 export interface LocalScanCoordinatorOptions {
   /** 仅生产 Owner 组合显式选择；旧任务始终使用原 launch 冻结值。 */
@@ -204,7 +284,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     return flight.finally(()=>{controlFlights.delete(flight);});
   }
   /** 先收口旧扫描/控制动作，再捕获目录修订；hold只调度，不授予来源或跳过任何首末校验。 */
-  async function privateWithForegroundRead<T>(action:()=>Promise<T>):Promise<T> {
+  async function privateWithForegroundRead<T>(action:()=>Promise<T>, quietMs = 5000):Promise<T> {
     assertEntry();if(!foregroundBlocked())foregroundReady=undefined;
     foregroundReads++;
     const ready=foregroundReady ??= (async()=>{
@@ -218,7 +298,12 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     })();
     try {await ready;assertEntry();return await action();}
     catch(error){if(foregroundReady===ready)foregroundReady=undefined;throw error;}
-    finally {foregroundReads--;if(!foregroundReads){foregroundQuietUntil=performance.now()+5000;releaseForegroundWaiters();}}
+    finally {
+      foregroundReads--;
+      // 并发短读归还时不能缩短刚完成的索引留给手机重试的时间。
+      foregroundQuietUntil = Math.max(foregroundQuietUntil, performance.now() + quietMs);
+      if (!foregroundReads) releaseForegroundWaiters();
+    }
   }
   async function privateAfterForeground<T>(action:()=>T):Promise<T> {
     assertEntry();while(foregroundReads){await new Promise<void>(resolve=>foregroundWaiters.add(resolve));assertEntry();}
@@ -346,7 +431,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if(libraryCurrent && !libraryCurrent())return Promise.resolve({status:'failure',code:'REVOKED',readEvidence:null} as const);
       const includeEmbeddedArtwork=!verifiedEmbeddedDirectories.get(job.jobId)?.has(directory);
       if(!includeEmbeddedArtwork)logLibraryOperation('scan','scan.embedded-artwork','skipped',{id:job.jobId,code:'DIRECTORY_COVER_VERIFIED'});
-      return reader.read({root,relative,expectedSignature:signature,includeEmbeddedArtwork,assertCurrent:()=>{
+      return reader.read({root,relative,expectedSignature:signature,includeEmbeddedArtwork,includeGenre:true,assertCurrent:()=>{
         authority(job);if(libraryCurrent && !libraryCurrent())throw new SourceFileError('REVOKED');
       }},local);
     }));
@@ -441,15 +526,6 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     }
     return true;
   }
-  async function waitBriefly(ms: number, signal: AbortSignal): Promise<void> {
-    signal.throwIfAborted();
-    await new Promise<void>((resolve, reject) => {
-      const onAbort = (): void => { clearTimeout(timer); reject(signal.reason instanceof Error ? signal.reason : new ScanYield('control')); };
-      const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-      timer.unref?.();
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-  }
   async function statCandidate(job: ScanJobRecord, root: RootCapability, relative: string, signal: AbortSignal): Promise<Awaited<ReturnType<typeof readonlySourceCandidateMetadata>> | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try { return await readonlySourceCandidateMetadata(root, relative); }
@@ -478,13 +554,26 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     if(!stat) return null;
     const prior=store.privateCueSnapshot(job.libraryRootId,relative);
     const base={relative,signature:stat.signature,parserVersion:CUE_PARSER,previousSnapshotId:prior?.id ?? null};
+    // reused 在持久协议中仅指可沿用的成功资产，负结果继续作为拒绝记录提交。
+    if (prior && prior.sourceRootId===job.sourceRootId && prior.rootRevision===job.rootRevision
+        && prior.item.outcome==='rejected' && reusableRejection(prior.item,stat.signature,CUE_PARSER,'cue')) {
+      return {...base,outcome:'rejected',failureCode:prior.item.failureCode,reused:false,result:null};
+    }
     if(prior?.item.outcome === 'accepted' && prior.item.result && prior.item.signature === stat.signature && prior.item.parserVersion === CUE_PARSER
       && await currentCueReferences(job,prior.item.result)) return {...base,outcome:'accepted',failureCode:null,reused:true,result:prior.item.result};
     const bulk=frozenSettings.get(job.jobId)?.readerConcurrency===8, turn=bulk ? cueBulkTurn:cueReaderTurn;
-    const value:CueSidecarReadResult=await turn.consume(signal,()=>consumeReadTurn(job,signal, () => admittedRead(job,signal,(root,local)=>{
+    const readCue=():Promise<CueSidecarReadResult>=>turn.consume(signal,()=>consumeReadTurn(job,signal, () => admittedRead(job,signal,(root,local)=>{
       const selected=bulk ? options.cueReader ?? (cueBulkReader ??= createCueSidecarBulkReader()):cueReader;
       return selected.read({root,relative,expectedSignature:stat.signature,assertCurrent:()=>{authority(job);}},local);
     })));
+    let value=await readCue();
+    if(value.status==='failure' && (value.code==='TIMEOUT'||value.code==='WORKER_START_TIMEOUT')) {
+      await waitBriefly(180,signal);
+      await schedulingConcurrency(job,signal);
+      const current=await statCandidate(job,authority(job),relative,signal);
+      if(!current || current.signature!==stat.signature)throw new ScanRetry();
+      value=await readCue();
+    }
     if(value.status === 'failure') {
       if(['REVOKED','SOURCE_ROOT_OFFLINE'].includes(value.code)) throw new SourceFileError(value.code as 'REVOKED'|'SOURCE_ROOT_OFFLINE');
       return {...base,outcome:'rejected',failureCode:value.code,reused:false,result:null};
@@ -496,10 +585,18 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     const associations=new Map<string,readonly LocalCueAssetReference[]>();let ambiguous=false;
     for(const key of keys) {
       if(key.length>512 || Buffer.byteLength(key)>512 || /[\/\\:]/u.test(key) || key === '.' || key === '..') continue;
-      const candidate=path.posix.join(path.posix.dirname(relative),key),selected=store.privateCueAssociation(job.libraryRootId,candidate);
-      if(selected.status === 'ambiguous'){ambiguous=true;associations.set(key,[]);continue;}
-      if(selected.status !== 'bound'){associations.set(key,[]);continue;}
-      const ref=selected.reference;
+      // SMB 返回的日文文件名可能是组合字符。只查本目录同一规范等价名，不改扩展名或模糊匹配发行版。
+      const dir=path.posix.dirname(relative);
+      const lookup=(name:string)=>store.privateCueAssociation(job.libraryRootId,path.posix.join(dir,name));
+      const exact=lookup(key);
+      const matches=exact.status==='unbound'
+        ? [...new Set([key.normalize('NFC'),key.normalize('NFD')])].filter(name=>name!==key && scanRelativePath(path.posix.join(dir,name))).map(lookup).filter(hit=>hit.status!=='unbound')
+        : [exact];
+      const selected=matches[0];
+      if(matches.length>1 || selected?.status==='ambiguous'){ambiguous=true;associations.set(key,[]);continue;}
+      if(selected?.status!=='bound'){associations.set(key,[]);continue;}
+      const ref=selected.reference,candidate=ref.relative;
+      if(path.posix.dirname(candidate)!==dir || path.posix.basename(candidate).normalize('NFC')!==key.normalize('NFC')){associations.set(key,[]);continue;}
       if(ref.sourceRootId !== job.sourceRootId || ref.rootRevision !== job.rootRevision){associations.set(key,[]);continue;}
       try{if((await readonlySourceCandidateMetadata(authority(job),candidate)).signature !== ref.signature){associations.set(key,[]);continue;}}
       catch(error){if(error instanceof SourceFileError && ['MISSING','OUTSIDE_ROOT','CONTENT_CHANGED','LIMIT_EXCEEDED'].includes(error.code)){associations.set(key,[]);continue;}throw error;}
@@ -534,6 +631,14 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     const previous=store.privateCurrentFileState(job.libraryRootId,relative);
     const cachedContainer = previous?.value.readFacts?.technical.container, parserVersion = itemParser(job, relative, cachedContainer);
     const cacheAllowed = cueInputJob(job) || cachedContainer === undefined || ['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF'].includes(cachedContainer);
+    if (previous && reusableRejection(previous.value,stat.signature,parserVersion,'audio')) {
+      const prior = scoped(previous.jobId);
+      if (prior.libraryRootId===job.libraryRootId && prior.sourceRootId===job.sourceRootId
+        && prior.rootRevision===job.rootRevision && store.privateJobParserVersion(prior.jobId)===store.privateJobParserVersion(job.jobId)) {
+        return {relative,signature:stat.signature,parserVersion,outcome:'rejected',fields:null,
+          failureCode:previous.value.failureCode,reused:false,readFacts:previous.value.readFacts};
+      }
+    }
     if(cacheAllowed && previous?.value.outcome === 'accepted' && previous.value.signature === stat.signature && (previous.value.parserVersion === parserVersion || parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION && previous.value.parserVersion === METADATA_PARSER_VERSION)) {
       const asset=options.repository.localCatalog.asset(previous.value.assetId!);
       if(asset.sourceRootId === job.sourceRootId && asset.rootRevision === job.rootRevision) {
@@ -541,7 +646,16 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
         return {relative,signature:stat.signature,parserVersion:previous.value.parserVersion,outcome:'accepted',fields:{},failureCode:null,reused:true,readFacts:null};
       }
     }
-    const result=await read(job,relative,stat.signature,signal);
+    let result=await read(job,relative,stat.signature,signal);
+    // 读取已实际结束且上一张许可已归还。只重试一次，重新核验来源、并发和文件身份。
+    if (result.status === 'failure' && (result.code === 'TIMEOUT' || result.code === 'WORKER_START_TIMEOUT')) {
+      await waitBriefly(180, signal);
+      await schedulingConcurrency(job,signal);
+      const current = await statCandidate(job,authority(job),relative,signal);
+      if (!current) return null;
+      if (current.signature !== stat.signature) throw new ScanRetry();
+      result=await read(job,relative,stat.signature,signal);
+    }
     const base={relative,signature:stat.signature,parserVersion:itemParser(job,relative),reused:false};
     if(result.status === 'failure') {
       if(['REVOKED','SOURCE_ROOT_OFFLINE'].includes(result.code)) throw new SourceFileError(result.code === 'REVOKED' ? 'REVOKED':'SOURCE_ROOT_OFFLINE');
@@ -550,7 +664,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       return {...base,outcome:'rejected',fields:null,failureCode:result.code,readFacts:null};
     }
     base.parserVersion = result.parserVersion;
-    const admission=admitScanFields(result.fields),readFacts={technical:result.technical,coverEvidence:result.coverEvidence,readEvidence:result.readEvidence};
+    const admission=admitScannedMetadata(result.fields),readFacts={technical:result.technical,coverEvidence:result.coverEvidence,readEvidence:result.readEvidence};
     if(!isScanReadFacts(readFacts)) return {...base,outcome:'rejected',fields:null,failureCode:'CATALOG_METADATA_INVALID',readFacts:null};
     return admission.status === 'accepted' ? {...base,outcome:'accepted',fields:admission.fields,failureCode:null,readFacts}
       : {...base,outcome:'rejected',fields:null,failureCode:admission.code,readFacts};
@@ -660,6 +774,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
   async function execute(jobId:string,signal:AbortSignal):Promise<void> {
     const started = performance.now();
     let walk:Walk|undefined,walkCue=false,walkTokens=false;
+    let failureStage = 'OPEN';
     let cueWindow:ReturnType<typeof cuePrefetch>=null;
     logLibraryOperation('scan', 'scan.job', 'start', { id: jobId });
     try {
@@ -680,6 +795,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
           if(signal.aborted) break;
           job=await commitFenced({commandId:randomUUID(),jobId,batchId:batch.batchId,expectedRevision:job.jobRevision},signal);continue;
         }
+        failureStage = 'DISCOVERY';
         const before=store.privateCheckpoint(jobId),frontier=before?.frontier ?? [''],allowCueTokens=store.privateCueAwareCheckpoint(jobId);
         const persisted = typeof store.privatePendingDiscovery === 'function' ? store.privatePendingDiscovery(jobId) : null;
         let discovery:ScanDiscovery, consumed=persisted?.consumed ?? 0;
@@ -771,6 +887,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
         } catch(error){parseFailure=error;noteFailure('parse');control.abort(error);}
         finally {clearInterval(timer);await flushChain;}
         const primaryFailure=firstFailure as 'parse'|'flush'|null;
+        failureStage = primaryFailure === 'flush' ? 'COMMIT' : 'PARSE';
         if(flushFailure instanceof ScanFatal)throw flushFailure;
         if(parseFailure instanceof ScanFatal)throw parseFailure;
         if(flushFailure instanceof ScanRetry && primaryFailure==='flush'){await cueWindow?.close();cueWindow=null;await walk.close();continue;}
@@ -798,7 +915,9 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
           const cause=error instanceof ScanYield && error.reason !== 'control' ? error.reason:'source-offline';
           store.privatePause({commandId:randomUUID(),jobId,expectedRevision:current.jobRevision,cause});
           logLibraryOperation('scan','scan.job','paused',{id:jobId,code:cause.replaceAll('-','_').toUpperCase(),elapsedMs:performance.now()-started});
-        } else {store.privateFail({commandId:randomUUID(),jobId,expectedRevision:current.jobRevision,
+        } else {
+          logLibraryOperation('scan','scan.failure-stage','error',{id:jobId,code:failureStage,visited:Number(current.progress.visited),accepted:Number(current.progress.accepted),rejected:Number(current.progress.rejected)});
+          store.privateFail({commandId:randomUUID(),jobId,expectedRevision:current.jobRevision,
           code:error instanceof Error && error.message === 'ROOT_REVISION_CHANGED' ? 'ROOT_REVISION_CHANGED':'SCAN_READ_FAILED'});
           logLibraryOperation('scan','scan.job','error',{id:jobId,code:'SCAN_READ_FAILED',elapsedMs:performance.now()-started});}
       } else if (current.phase === 'completed') {

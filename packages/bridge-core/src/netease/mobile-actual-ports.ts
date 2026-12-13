@@ -76,6 +76,7 @@ function safeError(error: unknown, signal?: AbortSignal): Error {
 }
 
 export interface ActualMobileNeteasePortsOptions {
+  memberDomain?: string;
   client: NeteaseMobileReadPort; serverId: string; datasetId: string; ownerEpoch: string;
   identityKey32: Uint8Array; assertCurrent: MobileNeteaseFence; now?: () => number;
   /** 仅受控 transport 测试注入；生产省略时执行原 HTTPS/DNS/redirect 策略。 */
@@ -390,7 +391,8 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       throw error;
     }
     signal.throwIfAborted(); ready(); if (generation !== accountGeneration) return changed();
-    const value = accountMapper.capture(actual.accountId, actual.providerEpoch);
+    const mapped = accountMapper.capture(actual.accountId, actual.providerEpoch);
+    const value = options.memberDomain ? Object.freeze({...mapped,accountDomain:options.memberDomain}) : mapped;
     if (cachedAccount && canonical(cachedAccount.value) !== canonical(value)) {
       // 同 Cookie 的上游账户事实也不得静默替换已有 lease 的绑定。
       trackCache.clear(); http.invalidateAccount(); artwork.invalidate();

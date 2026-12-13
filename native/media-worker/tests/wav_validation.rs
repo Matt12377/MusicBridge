@@ -154,3 +154,30 @@ fn rejects_wav_with_non_whole_frame_pcm_data() {
     assert_eq!(res["ok"], false, "expected failure: {res}");
     assert_eq!(res["code"], "PARSE_FAILED");
 }
+
+#[test]
+fn validates_apev2_inside_wave_without_changing_audio_extent() {
+    let mut wav = build_pcm_wav(44100 * 4, 4, 16, &[0; 16], None);
+    let start = wav.len();
+    let mut item = Vec::from(1u32.to_le_bytes());
+    item.extend(0u32.to_le_bytes());
+    item.extend(b"Title\0A");
+    let size = (32 + item.len()) as u32;
+    for flags in [0xa0000000u32, 0x80000000u32] {
+        wav.extend(b"APETAGEX");
+        for n in [2000, size, 1, flags, 0, 0] { wav.extend(n.to_le_bytes()); }
+        if flags == 0xa0000000 { wav.extend(&item); }
+    }
+    if size % 2 != 0 { wav.push(0); }
+    wav.extend(b"LIST\x04\x00\x00\x00INFO");
+    let riff_size = (wav.len() as u32 - 8).to_le_bytes();
+    wav[4..8].copy_from_slice(&riff_size);
+    let result = run_metadata_job(&wav);
+    assert_eq!(result["ok"], true, "应能跳过已核验的 APEv2 标签 {result}");
+    assert_eq!(result["value"]["technical"]["sampleRateHz"], 44100);
+    for at in [start+8, start+12, start+20, start+size as usize, start+size as usize+16] {
+        let mut bad = wav.clone();
+        bad[at] ^= 1;
+        assert_eq!(run_metadata_job(&bad)["ok"], false, "损坏标签被错误接受，偏移 {at}");
+    }
+}

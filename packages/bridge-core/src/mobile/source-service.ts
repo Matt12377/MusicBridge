@@ -238,6 +238,7 @@ export function createMobileOwnerSourceService(options: {
       // 手机首次访问自行取得原真实Root scope；后续块间current仍同步复核原成员与票据。
       if (directory) await directory.refresh();
       if (record.controller.signal.aborted || record.explicitRelease) return released();
+      const verifiedRevision = selectionRevision();
       const detail = selected(record.selection!);
       const captured = tickets.captureMobile({ local_track_id: detail.track.id, asset_id: detail.asset.id, expected_asset_revision: detail.asset.fileRevision });
       record.capture = captured;
@@ -252,6 +253,10 @@ export function createMobileOwnerSourceService(options: {
         })()
         : captured.fileParameters;
       const technical = audio(effectiveFileParameters);
+      // 同一轮同步选源已经核对发行版本。仍由 current 检查票据、目录和版本变化。
+      record.verifiedSelectionRevision = verifiedRevision;
+      record.verifiedRootId = detail.asset.libraryRootId;
+      record.verifiedRootRevision = detail.asset.rootRevision;
       current(record, true);
       if (isMobileDsdSourceAudio(technical.source)) {
         // 旧无采纳请求在任何缓存/converter 调用前明确拒绝，不产生新 mode 的 202。

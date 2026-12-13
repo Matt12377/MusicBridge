@@ -19,7 +19,7 @@ pub struct Container {
     pub file_type: Option<FileType>,
     pub facts: Option<Technical>,
     pub id3_ranges: Vec<(u64, usize)>,
-    pub wave_tag_lists: Vec<u64>,
+    pub wave_tag_lists: Vec<(u64, Option<u32>)>,
     pub wave_tail_padding: bool,
     pub wave_info_ranges: Vec<(u64, usize)>,
 }
@@ -143,6 +143,28 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             return Err(Failure("PARSE_FAILED"));
         }
         let h = reader.range(pos, 8)?; let n = u64::from(le32(&h, 4)); let start = pos + 8;
+        // 少数整轨把 APEv2 标签放在 data 与下一块之间。只承认头尾、大小、标志均吻合的标签。
+        // 不把标签算作采样，不读取标签载荷，也不把大块内容分配进内存。
+        if data && h == b"APETAGEX" {
+            let head = reader.range(pos, 32)?;
+            let size = le32(&head, 12);
+            let items = le32(&head, 16);
+            if le32(&head, 8) != 2000 || size < 32 || items > 16_384
+                || items > (size - 32) / 11 || le32(&head, 20) != 0xa000_0000
+                || head[24..] != [0; 8] { return Err(Failure("PARSE_FAILED")); }
+            let footer_at = end(pos, u64::from(size), limit)?;
+            let next = end(footer_at, 32, limit)?;
+            let footer = reader.range(footer_at, 32)?;
+            if head[..20] != footer[..20] || le32(&footer, 20) != 0x8000_0000 || footer[24..] != [0; 8] {
+                return Err(Failure("PARSE_FAILED"));
+            }
+            let padded = next < limit && size % 2 != 0;
+            if padded && reader.range(next, 1)?[0] != 0 { return Err(Failure("PARSE_FAILED")); }
+            if size % 2 != 0 && next == limit { wave_tail_padding = true; }
+            wave_tag_lists.push((pos, Some(size.checked_add(24).ok_or(Failure("PARSE_FAILED"))?)));
+            pos = next + u64::from(padded);
+            continue;
+        }
         let next = end(start, n, limit)?;
         if &h[..4] == b"fmt " {
             if technical.is_some() || n < 16 { return Err(Failure("PARSE_FAILED")); }
@@ -173,13 +195,13 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
         } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += next - start; data_sizes.push(next - start); }
         else if matches!(&h[..4], b"ID3 " | b"id3 ") && n > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) as u64 {
             // Lofty 会先分配整个 RIFF 标签块；超过单次预算时改用逐帧读取。
-            id3_ranges.push((start, n as usize)); wave_tag_lists.push(pos);
+            id3_ranges.push((start, n as usize)); wave_tag_lists.push((pos, None));
         }
-        else if &h[..4] == b"LIST" && n == 0 { wave_tag_lists.push(pos); }
+        else if &h[..4] == b"LIST" && n == 0 { wave_tag_lists.push((pos, None)); }
         else if &h[..4] == b"LIST" && n < 4 { return Err(Failure("PARSE_FAILED")); }
         else if &h[..4] == b"LIST" && n >= 4 && reader.range(start, 4)? == b"INFO" {
             if n <= reader.budget.single_allocation_bytes as u64 {
-                wave_tag_lists.push(pos); wave_info_ranges.push((start, n as usize));
+                wave_tag_lists.push((pos, None)); wave_info_ranges.push((start, n as usize));
             }
         }
         if n % 2 == 1 && next == limit && limit <= reader.size { wave_tail_padding = true; pos = limit; break; }

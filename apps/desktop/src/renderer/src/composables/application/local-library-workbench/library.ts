@@ -147,7 +147,7 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
   }
   function rememberSelection(): void {
     if (!state.value) return
-    try { options.storage?.setItem('musicbridge.coverdrop.libraries.' + state.value.datasetId, JSON.stringify(selectedLibraryIds.value)) } catch { notice.value = '当前选择可继续使用，但本机保存失败。' }
+    try { options.storage?.setItem('musicbridge.media-center.libraries.' + state.value.datasetId, JSON.stringify(selectedLibraryIds.value)) } catch { notice.value = '当前选择可继续使用，但本机保存失败。' }
   }
   async function read(): Promise<boolean> {
     if (disposed) return false
@@ -166,7 +166,11 @@ export function useLocalWorkbenchLibrary(options: { api: LocalLibraryWorkspaceAp
       state.value = copy(next)
       if (selectionRestoredFor !== next.datasetId) {
         selectionRestoredFor = next.datasetId
-        try { const saved = JSON.parse(options.storage?.getItem('musicbridge.coverdrop.libraries.' + next.datasetId) ?? '[]'); selectedLibraryIds.value = Array.isArray(saved) ? saved.filter((v): v is string => typeof v === 'string' && next.libraries.some(l => l.libraryId === v)) : [] } catch { selectedLibraryIds.value = [] }
+        try {
+          // 仅读取旧版选区，后续保存只用当前数据集的新键。
+          const saved = JSON.parse(options.storage?.getItem('musicbridge.media-center.libraries.' + next.datasetId)
+            ?? options.storage?.getItem('musicbridge.coverdrop.libraries.' + next.datasetId) ?? '[]')
+          selectedLibraryIds.value = Array.isArray(saved) ? saved.filter((v): v is string => typeof v === 'string' && next.libraries.some(l => l.libraryId === v)) : [] } catch { selectedLibraryIds.value = [] }
         if (!selectedLibraryIds.value.length && next.libraries.length === 1) selectedLibraryIds.value = [next.libraries[0]!.libraryId]
       } else if (wasEmpty && next.libraries.length && !selectedLibraryIds.value.length) {
         // 首次添加完成后让设置整理入口使用真正的新根；后续浏览不覆盖用户清空的选择。

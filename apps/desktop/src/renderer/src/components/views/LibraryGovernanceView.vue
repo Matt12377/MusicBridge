@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { PRIMARY_GENRE_CODES, getPrimaryGenreLabel, isPrimaryGenreCode, type PrimaryGenreCode } from '@music-bridge/contracts'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type {
   LibraryGovernanceArtistAliasRule,
@@ -159,6 +160,7 @@ const emit = defineEmits<{
     album?: string
     year?: number | null
     editionLabel?: string | null
+    primaryGenre?: string
     role?: LibraryGovernanceTrackRole
   }]
   'load-more-multi-editions': []
@@ -198,8 +200,11 @@ const coverFileInputRef = ref<HTMLInputElement | null>(null)
 
 function readImageFileAsBase64(file: File): void {
   if (!file.type.startsWith('image/')) return
+  const target = props.coverTarget
+  if (!target) return
   const reader = new FileReader()
   reader.onload = () => {
+    if (target !== props.coverTarget || props.coverApplyingUrl) return
     if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
       emit('apply-custom-cover', {
         bytesBase64: reader.result,
@@ -210,7 +215,7 @@ function readImageFileAsBase64(file: File): void {
   reader.readAsDataURL(file)
 }
 
-function handleCoverDrop(event: DragEvent): void {
+function handleArtworkFileDrop(event: DragEvent): void {
   coverDragOver.value = false
   const file = event.dataTransfer?.files?.[0]
   if (file) readImageFileAsBase64(file)
@@ -281,6 +286,7 @@ const editArtist = ref('')
 const editAlbum = ref('')
 const editYear = ref('')
 const editEditionLabel = ref('')
+const editGenre = ref<PrimaryGenreCode | ''>('')
 const editRole = ref<LibraryGovernanceTrackRole>('playable_track')
 
 watch(() => props.manualEditTarget, item => {
@@ -292,6 +298,7 @@ watch(() => props.manualEditTarget, item => {
   editYear.value = y !== undefined ? String(y) : ''
   editEditionLabel.value = item.proposedEditionLabel || item.editionLabel || ''
   editRole.value = item.role ?? 'playable_track'
+  editGenre.value = isPrimaryGenreCode(item.primaryGenre) ? item.primaryGenre : ''
 }, { immediate: true })
 
 function submitManualEdit(): void {
@@ -305,6 +312,7 @@ function submitManualEdit(): void {
     ...(editAlbum.value.trim() ? { album: editAlbum.value.trim() } : {}),
     year: parsedYear !== null && Number.isSafeInteger(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : null,
     editionLabel: editEditionLabel.value.trim() || null,
+    ...(editGenre.value && editGenre.value !== item.primaryGenre ? { primaryGenre: editGenre.value } : {}),
     role: editRole.value,
   })
 }
@@ -498,7 +506,7 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
   },
   'missing-artwork': {
     label: '缺失专辑封面',
-    hint: '优先 100% 补齐缺图专辑，支持本机扫图/内嵌提取、拖拽导入与在线高清补齐，写入标准 cover.jpg，Roon 同步识别。',
+    hint: '从本地图片、内嵌封面或在线来源补图。也可拖入图片，结果仅保存在 Mousa 私有库。',
   },
   'low-res-artwork': {
     label: '低分辨率封面 (<400px)',
@@ -517,8 +525,8 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
     hint: '展示扫描器真实拒收原因（PARSE_FAILED / UNSUPPORTED 等），一键在 Finder 中定位核查源文件。',
   },
   'unclassified-genre': {
-    label: '双轴流派待分类',
-    hint: '融合内嵌 GENRE 标签、目录先验与专辑一致性，补全「8 语种 × 9 大类 55 子流派」，可选 MusicBrainz 专辑级在线增强。',
+    label: '流派待确认与待保存',
+    hint: '有依据的分类建议可保存到 Mousa。证据不足的曲目保留待确认，语种和流派分开判断。',
     fixKind: 'classify-genre-language',
   },
   'sacd-iso-masters': {
@@ -657,12 +665,11 @@ const autoRulesPendingTotal = computed(() => {
     + h.inferableMissingMetadataCount
     + h.editionPendingCount
     + (h.autoClassifiableGenreCount ?? 0)
-    + Math.max(0, h.multiEditionGroupsCount - (h.multiEditionPinnedCount ?? 0))
 })
 
 const loudnessPct = computed(() => {
   const t = loudnessTask.value
-  if (!t || t.total <= 0) return 100
+  if (!t || t.total <= 0) return 0
   return Math.min(100, Math.round((t.current / t.total) * 100))
 })
 const loudnessPendingCount = computed(() => {
@@ -687,7 +694,7 @@ const artworkPct = computed(() => {
 const lyricsPct = computed(() => {
   const h = props.health
   if (!h) return 100
-  const totalVocal = h.lyricsFilledCount + h.missingLyricsCount
+  const totalVocal = h.lyricsFilledCount + h.missingLyricsCount + (h.lyricsUncheckedCount ?? 0)
   if (totalVocal <= 0) return 100
   return Math.min(100, Math.round((h.lyricsFilledCount / totalVocal) * 100))
 })
@@ -872,7 +879,7 @@ const manualActionCards = computed<ManualActionCard[]>(() => {
       kicker: '时间轴歌词 · 不覆盖 NAS .lrc',
       title: '人声缺词单曲核对',
       countText: `${h.missingLyricsCount.toLocaleString()} 首待补`,
-      description: `已有 ${h.lyricsFilledCount.toLocaleString()} 首同步歌词（自动排除古典/纯器乐），可对剩余冷门曲目单曲搜索写入私有库。`,
+      description: `已发现 ${h.lyricsFilledCount.toLocaleString()} 首有歌词线索。内嵌标记不保证有时间轴，待核对曲目不自动搜词。`,
       tone: 'warn',
       primaryLabel: lrcRunning
         ? `补词中 (${props.lyricsBatchJob!.processedTracks}/${props.lyricsBatchJob!.totalTracks})`
@@ -897,25 +904,26 @@ const overallBanner = computed(() => {
       tone: 'is-running',
       badge: '正在扫描新歌',
       title: '正在对本地曲库执行增量扫描…',
-      subtitle: '扫描结束后将自动串联 6 步零写盘后台流水线，无需手动逐个点击。',
+      subtitle: '扫描结束后，媒体处理中心会在空闲时核对新增和变更的曲目。',
     }
   }
   if (isPipelineRunning.value) {
     const done = autoPipeline.value?.completedStages ?? 0
+    const skipped = autoPipeline.value?.stages.filter(s => s.state === 'skipped').length ?? 0
     const total = autoPipeline.value?.totalStages ?? 6
     return {
       tone: 'is-running',
-      badge: `自动处理中 ${done}/${total}`,
+      badge: `完成 ${done}/${total} · 跳过 ${skipped}`,
       title: autoPipeline.value?.summary || '正在静默执行 6 步后台自动流水线…',
-      subtitle: '全部为只读分析或私有库写入，绝不改写 NAS 原文件；播放 Hi-Res 或测声学时自动避让。',
+      subtitle: '结果保存在 Mousa 私有库。播放和声学测量优先，空闲后自动继续。',
     }
   }
   if (isPipelineArmed.value) {
     return {
       tone: 'is-running',
-      badge: '等待扫描完成',
-      title: '已挂接 6 步自动流水线，扫描结束即自动开始',
-      subtitle: autoPipeline.value?.summary || '无需守在界面，处理结果将实时更新。',
+      badge: '等待处理',
+      title: autoPipeline.value?.summary || '正在核对本批扫描',
+      subtitle: '后台会自动继续，可随时离开当前页面。',
     }
   }
   if (!h) {
@@ -926,12 +934,28 @@ const overallBanner = computed(() => {
       subtitle: '将汇总曲目入库、时长、响度、声学索引、封面与歌词的完整进度。',
     }
   }
+  const recent = autoPipeline.value
+  const unresolved = h.lyricsUncheckedCount ?? 0
+  const status = [unresolved ? `${unresolved.toLocaleString()} 首歌词待核对` : '',
+    manualActionCards.value.length ? `${manualActionCards.value.length} 类事项待确认` : '',
+    autoPendingStepCount.value ? `${autoPendingStepCount.value} 项可继续处理` : ''].filter(Boolean).join(' · ')
+  if (recent && ['error','stopped','completed'].includes(recent.state)) {
+    return {
+      tone: recent.state === 'error' ? 'is-alert' : status || recent.state === 'stopped' ? 'is-warn' : 'is-idle',
+      badge: recent.state === 'error' ? '上批有异常' : recent.state === 'stopped' ? '上批已停止' : '上批已结束',
+      title: recent.summary,
+      subtitle: status || '各步骤的处理结果和跳过原因见下方。'
+    }
+  }
+  if (unresolved && !manualActionCards.value.length && !autoPendingStepCount.value) {
+    return { tone:'is-idle', badge:'待核对', title:status, subtitle:'已有歌词保留原样，未核实的曲目不计为缺词。' }
+  }
   if (manualActionCards.value.length === 0 && autoPendingStepCount.value === 0) {
     return {
       tone: 'is-good',
-      badge: '全部就绪 ✓',
-      title: '本地音乐库已全部处理完毕',
-      subtitle: `共 ${totalTracks.toLocaleString()} 首有效曲目（${h.albumDirs.toLocaleString()} 张专辑）· 0 项待手动处理 · 所有后台引擎均已就绪。`,
+      badge: '当前无待办',
+      title: '本轮检查未发现待处理项',
+      subtitle: `共 ${totalTracks.toLocaleString()} 首有效曲目（${h.albumDirs.toLocaleString()} 张专辑）· 处理记录见下方。`,
     }
   }
   const parts: string[] = []
@@ -941,7 +965,7 @@ const overallBanner = computed(() => {
     tone: manualActionCards.value.some(c => c.tone === 'alert') ? 'is-alert' : 'is-warn',
     badge: manualActionCards.value.length > 0 ? `待处理 ${manualActionCards.value.length} 项` : `待自动补齐 ${autoPendingStepCount.value} 项`,
     title: parts.join(' · '),
-    subtitle: `当前共 ${totalTracks.toLocaleString()} 首有效曲目。新拷入歌曲到 NAS 后，只需点右上角「扫描新歌」，其余 6 步会自动跑完。`,
+    subtitle: `当前共 ${totalTracks.toLocaleString()} 首有效曲目。需要立即检查新加入的音乐时，可点「扫描新歌」。`,
   }
 })
 
@@ -951,9 +975,11 @@ const pipelineStageRows = computed(() => {
   const byId = new Map(stages.map(s => [s.id, s]))
   const liveState = (id: string, isDone: boolean, pendingText: string, doneText: string) => {
     const s = byId.get(id as any)
-    if (autoPipeline.value && ['running', 'armed_after_scan', 'stopped', 'error'].includes(autoPipeline.value.state) && s) {
-      return { state: s.state, detail: s.detail || (isDone ? doneText : pendingText) }
+    if (autoPipeline.value && autoPipeline.value.state !== 'idle' && s) {
+      return { state: s.state, detail: s.detail || '本批尚未执行' }
     }
+    if (!h || (id === 'loudness-scan' && !loudnessTask.value?.total)) return { state: 'pending' as const, detail: '等待检查' }
+    if (id === 'acoustic-index' && acousticModel.value?.state !== 'ready') return { state: 'skipped' as const, detail: '声学模型未就绪' }
     return isDone
       ? { state: 'completed' as const, detail: doneText }
       : { state: 'pending' as const, detail: pendingText }
@@ -969,7 +995,7 @@ const pipelineStageRows = computed(() => {
         'rules-normalize',
         autoRulesPendingTotal.value === 0,
         `待规整 ${autoRulesPendingTotal.value.toLocaleString()} 项（乱码 / 艺人 / 缺失标签 / 版本 / 本地流派）`,
-        '乱码、艺人、标签、多版本首选与本地流派均已规整',
+        '未发现待规整的标签和流派',
       ),
     },
     {
@@ -993,7 +1019,7 @@ const pipelineStageRows = computed(() => {
         'loudness-scan',
         loudnessPendingCount.value === 0,
         `待分析 ${loudnessPendingCount.value.toLocaleString()} 首（当前 ${loudnessPct.value}%）`,
-        `响度归一化已全覆盖 (${loudnessPct.value}%)`,
+        `已核对当前响度记录 (${loudnessPct.value}%)`,
       ),
     },
     {
@@ -1029,9 +1055,9 @@ const pipelineStageRows = computed(() => {
       scope: '五路多源 · 仅存私有库',
       ...liveState(
         'lyrics-batch',
-        (h?.missingLyricsCount ?? 0) === 0,
-        `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首人声曲目（覆盖率 ${lyricsPct.value}%）`,
-        `人声同步歌词已全部覆盖 (${lyricsPct.value}%)`,
+        !!h && !h.missingLyricsCount && !h.lyricsUncheckedCount,
+        `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首，待核对 ${(h?.lyricsUncheckedCount ?? 0).toLocaleString()} 首（线索覆盖率 ${lyricsPct.value}%）`,
+        `已核对曲目均有歌词线索 (${lyricsPct.value}%)`,
       ),
     },
   ]
@@ -1041,7 +1067,7 @@ function pipelineStageBadge(state: string): string {
   switch (state) {
     case 'running': return '处理中…'
     case 'completed': return '已完成 ✓'
-    case 'skipped': return '无需处理 ✓'
+    case 'skipped': return '已跳过'
     case 'stopped': return '已停止'
     case 'error': return '异常'
     default: return '待处理'
@@ -1089,7 +1115,7 @@ onMounted(() => {
           :disabled="backgroundEngines.busy.value"
           @click="startOrStopAutoPipeline"
         >
-          <span>{{ isPipelineRunning || isPipelineArmed ? '停止自动流水线' : `一键补齐后台项 (${autoPendingStepCount})` }}</span>
+          <span>{{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : `一键补齐后台项 (${autoPendingStepCount})` }}</span>
         </button>
         <button type="button" class="gov-btn-ghost" :disabled="snapshotSyncBusy" @click="snapshotModalOpen = true">
           <span>双机同步</span>
@@ -1176,12 +1202,12 @@ onMounted(() => {
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
             <span>③ 响度分析 EBU R128</span>
-            <strong :class="loudnessPendingCount === 0 ? 'is-ok' : 'is-warn'">{{ loudnessPct }}%</strong>
+            <strong :class="loudnessTask?.total && loudnessPendingCount === 0 ? 'is-ok' : 'is-warn'">{{ loudnessTask?.total ? loudnessPct + '%' : '待检查' }}</strong>
           </div>
           <div class="mpc-cov-bar">
-            <div class="mpc-cov-fill" :class="loudnessPendingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${loudnessPct}%` }"></div>
+            <div class="mpc-cov-fill" :class="loudnessTask?.total && loudnessPendingCount === 0 ? 'is-ok' : 'is-running'" :style="{ width: `${loudnessPct}%` }"></div>
           </div>
-          <small>{{ loudnessPendingCount === 0 ? '全部已分析' : `待分析 ${loudnessPendingCount.toLocaleString()} 首` }}</small>
+          <small>{{ !loudnessTask?.total ? '尚无分析记录' : loudnessPendingCount === 0 ? `已记录 ${loudnessTask.current.toLocaleString()} 首` : `待分析 ${loudnessPendingCount.toLocaleString()} 首` }}</small>
         </div>
 
         <div class="mpc-cov-item">
@@ -1205,15 +1231,16 @@ onMounted(() => {
 
         <div class="mpc-cov-item">
           <div class="mpc-cov-head">
-            <span>⑤ 封面与同步歌词</span>
-            <strong :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 ? 'is-ok' : 'is-warn'">
+            <span>⑤ 封面与歌词线索</span>
+            <strong :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'">
               图 {{ artworkPct }}% · 词 {{ lyricsPct }}%
             </strong>
           </div>
           <div class="mpc-cov-bar">
-            <div class="mpc-cov-fill" :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 ? 'is-ok' : 'is-warn'" :style="{ width: `${Math.round((artworkPct + lyricsPct) / 2)}%` }"></div>
+            <div class="mpc-cov-fill" :class="health.artworkMissingCount === 0 && health.missingLyricsCount === 0 && !health.lyricsUncheckedCount ? 'is-ok' : 'is-warn'" :style="{ width: `${Math.round((artworkPct + lyricsPct) / 2)}%` }"></div>
           </div>
-          <small>缺图 {{ health.artworkMissingCount }} 张 · 缺人声词 {{ health.missingLyricsCount.toLocaleString() }} 首</small>
+          <small>缺图 {{ health.artworkMissingCount }} 张 · 缺词 {{ health.missingLyricsCount.toLocaleString() }} 首 · 待核对 {{ (health.lyricsUncheckedCount ?? 0).toLocaleString() }} 首</small>
+          <small>同名文件 {{ (health.lyricsLocalLrcCount ?? 0).toLocaleString() }} · 内嵌标记 {{ (health.lyricsEmbeddedCount ?? 0).toLocaleString() }} · 私有库 {{ (health.lyricsPrivateDbCount ?? 0).toLocaleString() }}</small>
         </div>
       </div>
     </header>
@@ -1225,10 +1252,10 @@ onMounted(() => {
       <div class="mpc-section-head">
         <div>
           <h3>需要你确认 / 手动处理的事项</h3>
-          <p>只有会写入 NAS 文件（整轨分轨 / SACD 解包）或机器拿不准的异常与冷门项才会出现在这里；其余均由后台自动流水线处理。</p>
+          <p>只有会写入 NAS 文件（整轨分轨 / SACD 解包）或机器拿不准的异常与冷门项才会出现在这里；其他资料在后台按条件补齐。</p>
         </div>
         <span class="gov-count-pill" :class="manualActionCards.length > 0 ? 'is-warn' : 'is-good'">
-          {{ manualActionCards.length > 0 ? `${manualActionCards.length} 项待处理` : '全部已清零 ✓' }}
+          {{ manualActionCards.length > 0 ? `${manualActionCards.length} 项待处理` : '暂无手动事项' }}
         </span>
       </div>
 
@@ -1288,9 +1315,9 @@ onMounted(() => {
     <section v-if="health" class="mpc-section" aria-label="后台自动处理流水线">
       <div class="mpc-section-head">
         <div>
-          <h3>后台自动流水线（6 步零写盘）</h3>
+          <h3>后台资料补齐</h3>
           <p>
-            点「扫描新歌」完成后会自动按顺序跑完以下 6 步；播放 Hi-Res 或做声学测量时自动避让。
+            自动发现、添加目录和手动扫描共用以下步骤。自动处理只更新 Mousa 私有库。
             <template v-if="bgSnapshot?.yieldingReason">
               <strong class="mpc-yield-inline"> · 当前正在自动避让</strong>
             </template>
@@ -1304,7 +1331,7 @@ onMounted(() => {
             :disabled="backgroundEngines.busy.value"
             @click="startOrStopAutoPipeline"
           >
-            {{ isPipelineRunning || isPipelineArmed ? '停止自动流水线' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 6 步' }}
+            {{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 6 步' }}
           </button>
         </div>
       </div>
@@ -1337,7 +1364,7 @@ onMounted(() => {
             多版本首选 ({{ health.multiEditionPinnedCount ?? 0 }}/{{ health.multiEditionGroupsCount }})
           </button>
           <button type="button" class="gov-btn-subtle" @click="openBucketAndScroll('unclassified-genre')">
-            双轴流派明细 ({{ (health.classifiedGenreCount ?? 0).toLocaleString() }} 已分类)
+            流派明细（{{ (health.autoClassifiableGenreCount ?? 0).toLocaleString() }} 条建议可保存）
           </button>
           <button
             v-if="onlineGenreEnrichJob?.state !== 'running'"
@@ -1821,14 +1848,14 @@ onMounted(() => {
               按在线曲目表对齐目录
             </button>
 
-            <!-- 同步歌词缺失：单曲搜词写入 .lrc -->
+            <!-- 同步歌词缺失：单曲查找歌词 -->
             <button
               v-else-if="item.bucket === 'missing-lyrics' && item.trackId"
               type="button"
               class="gov-btn-primary"
               @click="emit('open-lyrics-modal', item)"
             >
-              搜词写入 .lrc
+              查找歌词
             </button>
 
             <!-- 已有分轨的整轨：单独切换角色 -->
@@ -1841,14 +1868,14 @@ onMounted(() => {
               {{ item.role === 'whole_disc_master' ? '恢复为日常单曲' : '标记为整轨母带' }}
             </button>
 
-            <!-- 封面桶：搜图并写入 cover.jpg -->
+            <!-- 封面桶：搜图并保存至私有库 -->
             <button
               v-else-if="item.bucket === 'missing-artwork' || item.bucket === 'low-res-artwork' || item.bucket === 'non-square-artwork'"
               type="button"
               class="gov-btn-primary"
               @click="emit('open-cover-picker', item)"
             >
-              {{ item.bucket === 'missing-artwork' ? '补齐 cover.jpg' : '升级高清封面' }}
+              {{ item.bucket === 'missing-artwork' ? '补齐封面' : '升级高清封面' }}
             </button>
 
             <!-- 通用快捷操作：单条手工编辑标签 + Finder 定位 -->
@@ -2012,7 +2039,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 弹窗 3：专辑封面检索与 cover.jpg 写入（含本机扫图/内嵌提取 + 拖拽/粘贴/选文件 + 在线多源） -->
+    <!-- 弹窗 3：专辑封面检索与 私有封面保存（含本机扫图/内嵌提取 + 拖拽/粘贴/选文件 + 在线多源） -->
     <div
       v-if="coverTarget"
       class="gov-modal-backdrop"
@@ -2024,7 +2051,7 @@ onMounted(() => {
       <div class="gov-modal is-wide">
         <header class="gov-modal-head">
           <div>
-            <p class="section-kicker">标准 cover.jpg 写入（Mousa 与 Roon 原生识别）</p>
+            <p class="section-kicker">仅保存至 Mousa 私有封面库</p>
             <h3>{{ coverTarget.album || coverTarget.relativePath }}</h3>
             <p class="gov-modal-desc">目标目录：{{ coverTarget.relativePath }}</p>
           </div>
@@ -2068,7 +2095,7 @@ onMounted(() => {
           :class="{ 'is-dragover': coverDragOver }"
           @dragover.prevent="coverDragOver = true"
           @dragleave.prevent="coverDragOver = false"
-          @drop.prevent="handleCoverDrop"
+          @drop.prevent="handleArtworkFileDrop"
         >
           <div class="gov-cover-drop-copy">
             <strong>拖入 JPG / PNG 封面图到此处，或直接按 ⌘V 粘贴剪贴板图片</strong>
@@ -2098,7 +2125,7 @@ onMounted(() => {
             :checked="coverOverwriteExisting"
             @change="emit('update:coverOverwriteExisting', ($event.target as HTMLInputElement).checked)"
           />
-          <span>允许替换目录中已有的 <code>cover.jpg</code>（缺图补齐默认不勾选，升级糊图/非方图时勾选）</span>
+          <span>允许替换 Mousa 私有库已保存的封面，保留原目录图片。</span>
         </label>
 
         <div class="gov-modal-body">
@@ -2121,7 +2148,7 @@ onMounted(() => {
                   :disabled="coverApplyingUrl.length > 0"
                   @click="emit('apply-cover', cand)"
                 >
-                  {{ coverApplyingUrl === cand.id ? '正在写入…' : '采用写入 cover.jpg' }}
+                  {{ coverApplyingUrl === cand.id ? '正在写入…' : '采用此封面' }}
                 </button>
               </div>
             </div>
@@ -2149,7 +2176,7 @@ onMounted(() => {
                 :disabled="coverApplyingUrl.length > 0"
                 @click="emit('apply-cover', cand)"
               >
-                {{ coverApplyingUrl === cand.id || coverApplyingUrl === cand.imageUrl ? '正在写入…' : '写入 cover.jpg' }}
+                {{ coverApplyingUrl === cand.id || coverApplyingUrl === cand.imageUrl ? '正在写入…' : '保存至私有库' }}
               </button>
             </div>
           </div>
@@ -2500,6 +2527,13 @@ onMounted(() => {
             <span>专辑</span>
             <input v-model="editAlbum" type="text" class="gov-search-input" placeholder="专辑名称" />
           </label>
+          <label class="gov-edit-field">
+            <span>主流派</span>
+            <select v-model="editGenre" class="gov-search-input">
+              <option value="">保留原分类</option>
+              <option v-for="genre in PRIMARY_GENRE_CODES" :key="genre" :value="genre">{{ getPrimaryGenreLabel(genre) }}</option>
+            </select>
+          </label>
           <div class="gov-edit-row-2">
             <label class="gov-edit-field">
               <span>发行年份</span>
@@ -2527,8 +2561,8 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 弹窗 8：单曲同步歌词检索与 .lrc 写入 -->
-    <div v-if="lyricsTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-lyrics-modal')">
+    <!-- 弹窗 8：单曲歌词候选与私有保存 -->
+    <div v-if="lyricsTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @keydown.esc.prevent.stop="emit('close-lyrics-modal')" @click.self="emit('close-lyrics-modal')">
       <div class="gov-modal is-wide">
         <header class="gov-modal-head">
           <div>
@@ -2557,7 +2591,7 @@ onMounted(() => {
             :checked="lyricsOverwriteExisting"
             @change="emit('update:lyricsOverwriteExisting', ($event.target as HTMLInputElement).checked)"
           />
-          <span>允许覆盖已存在的歌词缓存或同名 <code>.lrc</code>（默认绝不覆盖）</span>
+          <span>允许替换 Mousa 私有库中的歌词，保留同名歌词文件。</span>
         </label>
         <div class="gov-modal-body">
           <div v-if="lyricsSearching" class="gov-empty-state">正在并发检索网易云 / QQ / 酷狗 / 酷我 / LRCLIB 同步歌词…</div>

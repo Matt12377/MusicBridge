@@ -169,6 +169,11 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
         }
       })
     },
+    hasBacklog(datasetId: string): boolean {
+      dataset(datasetId)
+      // 只探测前四页，避免每处理一张封面就统计整个队列。
+      return !!connection().prepare("SELECT 1 FROM artwork_queue_jobs WHERE dataset_id=? AND state='pending' LIMIT 1 OFFSET 199").get(datasetId)
+    },
     claim(datasetId: string, nowMs = Date.now(), rootIds?: readonly string[]): ArtworkBackgroundClaim | null {
       dataset(datasetId)
       if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new LocalAlbumArtworkQueueError()
@@ -285,7 +290,9 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
         const prior = current.prepare('SELECT revision FROM artwork_queue_source_changes WHERE dataset_id=? AND root_id=?').get(datasetId, rootId)
         if (prior?.revision === sourceRevision || prior?.revision === `settled:${sourceRevision}`) return false
         current.prepare('INSERT INTO artwork_queue_source_changes VALUES(?,?,?) ON CONFLICT(dataset_id,root_id) DO UPDATE SET revision=excluded.revision').run(datasetId, rootId, sourceRevision)
-        current.prepare("UPDATE artwork_queue_jobs SET request=json_set(request,'$.refresh',json('true')),state='pending',token=NULL,attempts=0,not_before=0 WHERE dataset_id=? AND root_id=?").run(datasetId, rootId)
+        // 重扫本身不证明上次不可用的来源已恢复。保留未到期的退避，真实根换绑仍由 cursor 立即撤销。
+        current.prepare("UPDATE artwork_queue_jobs SET request=json_set(request,'$.refresh',json('true')),state='pending',token=NULL,attempts=0,not_before=0 WHERE dataset_id=? AND root_id=? AND NOT (state='pending' AND attempts>=5 AND not_before>?)").run(datasetId, rootId, Date.now())
+        current.prepare("UPDATE artwork_queue_jobs SET request=json_set(request,'$.refresh',json('true')) WHERE dataset_id=? AND root_id=? AND state='pending' AND attempts>=5").run(datasetId, rootId)
         current.prepare("UPDATE artwork_queue_cursors SET revision='',offset=0,done=0 WHERE dataset_id=? AND root_id=?").run(datasetId, rootId)
         return true
       })

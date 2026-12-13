@@ -132,8 +132,9 @@ test('严格视口裁剪：只返回落在可见屏幕矩形内的专辑，屏�
 
 test('画廊持久化封面缓存：存后常驻不卸载、按专辑或全量精准失效、无 IndexedDB 时安全水合', async () => {
   const store = new MosaicArtworkStore()
-  const hydratedCount = await store.hydrateAll()
-  assert.equal(store.isHydrated, true)
+  const hydratedCount = await store.hydrateVisible(new Map([['missing', 'album']]))
+  assert.equal(store.needsRead('missing'), false)
+  assert.equal(store.needsRead('outside'), true)
   assert.equal(hydratedCount, 0)
 
   const sampleJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=='

@@ -1,3 +1,4 @@
+import { releaseTrackMetadata } from './release-classification.js'
 import * as dto from '@music-bridge/contracts'
 import { projectLocalAlbumArtworkReply } from './artwork-reply.js'
 import { groupLocalAlbumSnapshot, LocalAlbumReadError, LOCAL_ALBUM_MAX_BYTES, LOCAL_ALBUM_MAX_SCAN_FACTS, LOCAL_ALBUM_MAX_TRACKS } from './grouping.js'
@@ -84,7 +85,8 @@ export function createLocalAlbumReadService(options: LocalAlbumReadServiceOption
         const detail = byId.get(member.fact.summary.track.id), summary = member.fact.summary
         if (!detail || !equal(detail.track, summary.track) || !equal(detail.asset, summary.asset) || !equal(detail.metadata.effective, summary.metadata)
           || !equal(detail.metadata.raw, member.fact.rawMetadata) || !equal(detail.versionTokens, summary.versionTokens)) return changed()
-        return { facts: detail, disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
+        const display = releaseTrackMetadata(detail.metadata.effective, member.fact.relative, group.summary)
+        return { facts: detail, ...(display !== detail.metadata.effective ? { displayMetadata: display } : {}), disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
       })
       if (options.port.readRevision() !== revision) return changed()
       const result: dto.LocalAlbumTrackPage = { ...request, album: group.summary, total: group.members.length, hasMore: request.offset + items.length < group.members.length, items }

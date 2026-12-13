@@ -119,6 +119,9 @@ export interface LibraryGovernanceHealthReport {
   lyricsFilledCount: number;
   lyricsLocalLrcCount?: number;
   lyricsPrivateDbCount?: number;
+  /** 仅统计未命中同名文件的内嵌线索，尚未检查的目录单列。 */
+  lyricsEmbeddedCount?: number;
+  lyricsUncheckedCount?: number;
   lyricsExcludedInstrumentalCount?: number;
   lyricsLrcScanPendingDirs?: number;
   unclassifiedGenreCount?: number;

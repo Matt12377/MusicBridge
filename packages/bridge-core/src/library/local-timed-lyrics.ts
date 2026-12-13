@@ -7,6 +7,16 @@ const MAX_LINES = 500, MAX_TEXT = 2048, MAX_TIME = 24 * 60 * 60 * 1000;
 const unavailable = (): LyricsSnapshot => emptyLyricsSnapshot('unavailable');
 /** 只接受完整、有界、严格UTF8的同步LRC；不猜编码、不截行、不推断纯音乐或网络来源。 */
 export function parseLocalPlaybackLrc(raw: Uint8Array): LyricsSnapshot {
+  return parseTimedLrc(raw, false);
+}
+
+/** 私有库接收多家提供方的 LRC。只在读取时处理已知扩展，不更改原文或放宽源文件校验。 */
+export function parsePrivateLyrics(text: string): LyricsSnapshot {
+  if (Buffer.byteLength(text, 'utf8') > MAX_LOCAL_LRC_BYTES) return unavailable();
+  return parseTimedLrc(Buffer.from(text, 'utf8'), true);
+}
+
+function parseTimedLrc(raw: Uint8Array, fromPrivateLibrary: boolean): LyricsSnapshot {
   if (raw.byteLength < 1 || raw.byteLength > MAX_LOCAL_LRC_BYTES) return unavailable();
   let text: string;
   try {
@@ -26,7 +36,13 @@ export function parseLocalPlaybackLrc(raw: Uint8Array): LyricsSnapshot {
   const lines: { startMs: number; endMs?: number; text: string }[] = [];
   const timestamp = /^\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/u;
   for (const rawLine of text.split(/\r\n|\n|\r/u)) {
-    const line = rawLine.trim(); if (!line) continue;
+    const line = (fromPrivateLibrary ? rawLine.replace(/\t/gu, ' ') : rawLine).trim();
+    if (!line) continue;
+    if (fromPrivateLibrary) {
+      if (/^\[(?:hash|sign|total|qq|kana):[^\]\r\n]*\]$/iu.test(line)) continue;
+      // 没有行首时间的附注不进入时间轴，也不把正文中间的时间字样当作起点。
+      if (!line.startsWith('[')) continue;
+    }
     // 常见编辑器/抓轨器的非时序元信息只忽略，不据此改变来源、编码或推断时间。
     if (/^\[(?:ar|al|ti|au|by|re|ve|id|length|language|tool):[^\]\r\n]*\]$/iu.test(line)) continue;
     const shift = /^\[offset:([+-]?\d{1,8})\]$/iu.exec(line);
@@ -45,7 +61,12 @@ export function parseLocalPlaybackLrc(raw: Uint8Array): LyricsSnapshot {
     for (const startMs of starts) lines.push({ startMs, text: body });
   }
   if (!lines.length) return unavailable();
-  for (const line of lines) { line.startMs += offset; if (line.startMs < 0 || line.startMs > MAX_TIME) return unavailable(); }
+  for (const line of lines) {
+    line.startMs += offset;
+    // 允许小幅提前时将超出开头的提示行留在零点。异常偏移依然拒绝。
+    if (fromPrivateLibrary && offset >= -1000 && line.startMs < 0) line.startMs = 0;
+    if (line.startMs < 0 || line.startMs > MAX_TIME) return unavailable();
+  }
   return timedLyrics(lines);
 }
 export function timedLyrics(lines: { startMs: number; endMs?: number; text: string }[]): LyricsSnapshot {

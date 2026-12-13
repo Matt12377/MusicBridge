@@ -65,9 +65,6 @@ export function useBackgroundEngines() {
             }
           }
           notice.value = started > 0 ? `已启动 ${started} 个在线音乐库的增量扫描，扫描完成后将自动补齐新歌` : '所有在线音乐库均已在扫描队列中'
-          if (started > 0) {
-            await window.musicBridgeEngines.controlAutoPipeline({ action: 'arm-after-scan' }).catch(() => undefined)
-          }
         }
         await refresh(true)
         return

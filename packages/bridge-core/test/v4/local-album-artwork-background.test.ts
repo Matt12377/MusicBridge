@@ -714,3 +714,35 @@ test('生产Owner后台播放繁忙时整轮让步，不借前台display豁免�
     assert.deepEqual(repository.readonlySnapshotStamp(), before)
   } finally { await runtime.close(); gate.close(); repository.close() }
 })
+
+test('大库冷恢复优先处理积压且仍轮流发现新页，单页故障后继续处理原队列', async t => {
+  const f = await fixture(t), queue = f.open(), albums = f.albums(350)
+  const run = scheduler(t, queue, f, albums, undefined, undefined, undefined, {
+    revision: () => 'catalog-v1', afterPage(offset) { if (offset === 250) throw new Error('目录暂不可用') },
+  })
+  run.worker.start()
+  for (let i = 0; i < 5; i++) await run.worker.runPending()
+  assert.equal(queue.inspect(f.datasetId).pending, 245)
+  for (let i = 0; i < 8; i++) await run.worker.runPending()
+  assert.equal(run.reads.length, 13)
+  assert.deepEqual(run.pages, [0, 50, 100, 150, 200])
+  await run.worker.runPending()
+  assert.equal(run.pages.at(-1), 250)
+  await run.worker.runPending()
+  assert.equal(run.reads.length, 14)
+  assert.equal(new Set(run.reads).size, 14)
+})
+
+test('普通重扫不清除长期不可读任务的退避，到期仍重验独立图片',async t=>{
+  const f=await fixture(t), queue=f.open(), albums=f.albums(1)
+  queue.recover(f.datasetId); queue.enqueue(f.datasetId,albums.map(request))
+  for(let index=0;index<4;index++) queue.retry(queue.claim(f.datasetId)!,0)
+  const until=Date.now()+60_000
+  queue.retry(queue.claim(f.datasetId)!,until)
+  queue.refreshRoot(f.datasetId,f.rootId,'another:completed')
+  assert.ok(!queue.claim(f.datasetId,until-1))
+  const next=queue.claim(f.datasetId,until)!
+  assert.equal(next.request.refresh,true)
+  assert.equal(next.attempts,6)
+  assert.equal(queue.complete(next),true)
+})

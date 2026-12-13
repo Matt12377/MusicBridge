@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { logLibraryOperation } from '../../../../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 import { desktopArtworkKey } from '../../../../../../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumArtworkWindow, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { albumArtworkDrop, localAlbumIdentity, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
+import { localAlbumIdentity } from './presentation.js'
 import { IncrementalMosaicPacker, MOSAIC_GAP_PX, MOSAIC_TILE_SIZES, queryMosaicVisible, type MosaicLayoutResult, type MosaicTile } from './mosaicLayout.js'
 import { mosaicArtworkStore } from './mosaicArtworkStore.js'
 
@@ -24,15 +25,13 @@ const props = withDefaults(defineProps<{
   searching?: boolean
   filtering?: boolean
   readAvailable?: boolean
-  managementAvailable?: boolean
-  showManagementActions?: boolean
   emptyTitle?: string
   emptyCopy?: string
   scopeKey?: string
 }>(), {
   active: true, loaded: false, initialLoading: false, refreshing: false, reconciling: false, loadingMore: false, hasMore: false,
   total: 0, error: '', loadMoreError: '', searching: false, filtering: false,
-  readAvailable: true, managementAvailable: true, showManagementActions: false, scopeKey: '',
+  readAvailable: true, scopeKey: '',
 })
 
 const emit = defineEmits<{
@@ -42,7 +41,6 @@ const emit = defineEmits<{
   'ensure-artwork': [album: LocalAlbumSummary]
   'artwork-window': [window: LocalAlbumArtworkWindow]
   'retry-artwork': [album: LocalAlbumSummary]
-  workbench: [request: LocalAlbumWorkbenchRequest]
   'switch-grid': []
 }>()
 
@@ -107,7 +105,9 @@ function stableReadyArtwork(url: string): LocalAlbumArtworkState {
 
 // 持久化封面缓存订阅（跨页面与重开应用均常驻不卸载）
 const storeRevision = ref(0)
-const storeHydrated = ref(mosaicArtworkStore.isHydrated)
+let readingDisk = false
+let firstWallFrame = 0
+const loadedTiles = new Set<string>()
 const unsubscribeStore = mosaicArtworkStore.subscribe(() => {
   storeRevision.value++
 })
@@ -584,7 +584,7 @@ function scheduleAutoRetry(album: LocalAlbumSummary, identity: string): void {
   autoRetryTimers.set(identity, timer)
 }
 
-/** 响应工作台修改封面事件：同步失效持久化缓存并允许重新读取。 */
+/** 响应封面更新：同步失效持久化缓存并允许重新读取。 */
 watch(
   () => props.artworkInvalidation?.epoch ?? 0,
   epoch => {
@@ -664,10 +664,10 @@ function pumpVisibleArtwork(): void {
     storeRevision.value++
   }
 
-  // 等真实舞台尺寸与持久化缓存水合完成后再发新 IPC，防止对已存磁盘的封面重复请求
-  if (!stageReady.value || !storeHydrated.value) return
-
+  if (!stageReady.value) return
   const map = albumById.value
+  const disk = new Map<string, string>()
+  if (!firstWallFrame && visibleTiles.value.length) firstWallFrame = performance.now()
   const artMap = props.artwork
   const loadingVisible: LocalAlbumSummary[] = []
   const idleVisible: LocalAlbumSummary[] = []
@@ -685,8 +685,12 @@ function pumpVisibleArtwork(): void {
       continue
     }
 
+    if (mosaicArtworkStore.needsRead(identity) && artMap[album.id]?.status !== 'ready') {
+      if (disk.size < 48) disk.set(identity, album.id)
+      continue
+    }
     const coverage = artworkCoverage(album)
-    if (coverage === 'missing') continue
+    if (coverage === 'missing' && !album.artworkPrepared) continue
 
     const status = artMap[album.id]?.status ?? 'idle'
     if (status === 'ready') {
@@ -714,6 +718,16 @@ function pumpVisibleArtwork(): void {
     // status === 'idle'：哪怕之前在拖拽/滑窗中被 model.ts 取消回退为 idle，也自动重新排队，绝不卡死在“重试封面”
     idleVisible.push(album)
   }
+
+  if (disk.size && !readingDisk) {
+    readingDisk = true
+    void mosaicArtworkStore.hydrateVisible(disk).finally(() => {
+      readingDisk = false
+      if (!disposed) scheduleArtworkPump()
+    })
+  }
+  // 热图走已有缩略图通道，避免中央的慢速源文件提图占满整个窗口。
+  idleVisible.sort((a, b) => Number(b.artworkPrepared === true) - Number(a.artworkPrepared === true))
 
   // 清理已经离开屏幕的自动重试与投递记录
   for (const identity of autoRetryTimers.keys()) {
@@ -786,7 +800,6 @@ watch(
     () => props.active,
     () => props.readAvailable,
     stageReady,
-    storeHydrated,
     visibleTiles,
     storeRevision,
   ],
@@ -805,8 +818,6 @@ interface VisibleRenderItem {
   readonly artwork: LocalAlbumArtworkState
   readonly showRetry: boolean
   readonly canRetry: boolean
-  readonly showMissingAction: boolean
-  readonly missingActionLabel: string
   readonly subtitle: string
   readonly titleAttr: string
   readonly ariaLabel: string
@@ -820,7 +831,6 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
   const failures = failedImages.value
   const retryCounts = autoRetryAttempts.value
   const dense = isDenseZoom.value
-  const canManage = props.managementAvailable
   const canRead = props.readAvailable
   const items: VisibleRenderItem[] = []
 
@@ -856,12 +866,6 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
     const exhaustedError = !cachedUrl && (artwork.status === 'error' || decodeFailed)
     const showRetry = !dense && exhaustedError
     const canRetry = canRead && artwork.status !== 'loading' && (artwork.canRetry || exhaustedError)
-    const showMissingAction =
-      !dense &&
-      !showRetry &&
-      !cachedUrl &&
-      canManage &&
-      (sourceState === 'missing' || sourceState === 'unknown' || artwork.status === 'missing')
 
     const subtitle = album.artists.join('、') || localAlbumIdentity(album)
     items.push({
@@ -873,8 +877,6 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
       artwork,
       showRetry,
       canRetry,
-      showMissingAction,
-      missingActionLabel: sourceState === 'unknown' ? '查找封面' : '补封面',
       subtitle,
       titleAttr: `${album.title} · ${subtitle}`,
       ariaLabel: `查看 ${album.title}，${localAlbumIdentity(album)}`,
@@ -898,6 +900,14 @@ function onImageError(item: VisibleRenderItem, image: DisplayedImageEvent): void
 
 function onImageLoad(item: VisibleRenderItem, image: DisplayedImageEvent): void {
   if (image.identityKey !== item.identity || image.src !== item.artwork.dataUrl) return
+  if (loadedTiles.size < 20 && !loadedTiles.has(item.identity)) {
+    loadedTiles.add(item.identity)
+    if (loadedTiles.size === 1 || loadedTiles.size === 20) {
+      logLibraryOperation('ui', 'artwork.mosaic-visible', 'complete', {
+        count: loadedTiles.size, elapsedMs: firstWallFrame ? performance.now() - firstWallFrame : 0,
+      })
+    }
+  }
   if (failedImages.value[item.album.id]?.identityKey !== image.identityKey) return
   const failures = { ...failedImages.value }
   delete failures[item.album.id]
@@ -916,10 +926,6 @@ function retryArtwork(item: VisibleRenderItem): void {
   emit('retry-artwork', item.album)
 }
 
-function requestWorkbench(request: LocalAlbumWorkbenchRequest): void {
-  if (!props.managementAvailable || (!props.showManagementActions && request.action !== 'artwork')) return
-  emit('workbench', request)
-}
 
 function attachStage(el: HTMLElement | null): void {
   resizeObserver?.disconnect()
@@ -971,14 +977,7 @@ watch(worldEl, el => {
 
 onMounted(() => {
   attachStage(stageEl.value)
-  if (!storeHydrated.value) {
-    void mosaicArtworkStore.hydrateAll().finally(() => {
-      if (disposed) return
-      storeHydrated.value = true
-      storeRevision.value++
-      scheduleArtworkPump()
-    })
-  }
+  scheduleArtworkPump()
 })
 
 onUnmounted(() => {
@@ -1019,7 +1018,7 @@ defineExpose({ focusAlbum, refresh })
 
 <template>
   <div v-if="!props.readAvailable" class="empty-state roon-library-state" role="status">
-    <i class="bi bi-folder2-open empty-glyph" aria-hidden="true"></i><h3>专辑浏览服务尚未接入</h3><p>可在整理工作台继续查看现有本地音乐功能。</p>
+    <i class="bi bi-folder2-open empty-glyph" aria-hidden="true"></i><h3>专辑浏览服务尚未接入</h3><p>请检查媒体处理中心的连接状态。</p>
   </div>
   <div v-else-if="props.initialLoading && !props.albums.length" class="empty-state roon-library-state" role="status"><span class="loading-line"></span><p>正在读取本地专辑…</p></div>
   <div v-else-if="props.error && !props.albums.length" class="empty-state roon-library-state" role="alert">
@@ -1027,7 +1026,7 @@ defineExpose({ focusAlbum, refresh })
   </div>
   <div v-else-if="!props.albums.length" class="empty-state roon-library-state" role="status">
     <i class="bi bi-disc empty-glyph" aria-hidden="true"></i><h3>{{ props.searching || props.filtering ? '没有匹配的专辑' : props.emptyTitle || (props.loaded ? '本地音乐库还没有专辑' : '尚未读取本地专辑') }}</h3>
-    <p>{{ props.searching || props.filtering ? (props.hasMore ? '当前已载入页面中没有匹配项，可继续加载后续专辑或切换筛选条件。' : '换一个关键词或筛选条件，查看其他专辑。') : props.emptyCopy || (props.loaded ? '在整理工作台加入目录并读取音乐后，专辑会显示在这里。' : '重新读取后可查看已有专辑。') }}</p>
+    <p>{{ props.searching || props.filtering ? (props.hasMore ? '当前已载入页面中没有匹配项，可继续加载后续专辑或切换筛选条件。' : '换一个关键词或筛选条件，查看其他专辑。') : props.emptyCopy || (props.loaded ? '在设置的音乐库中加入目录并完成扫描后，专辑会显示在这里。' : '重新读取后可查看已有专辑。') }}</p>
     <button v-if="!props.loaded" type="button" class="secondary-button" @click="emit('retry')">重新读取</button>
   </div>
   <div
@@ -1064,8 +1063,6 @@ defineExpose({ focusAlbum, refresh })
           :data-local-album-id="item.tile.id"
           :title="item.titleAttr"
           :aria-label="item.ariaLabel"
-          @dragover.prevent
-          @drop.stop.prevent="props.managementAvailable && requestWorkbench({ ...localAlbumWorkbenchRequest(item.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })"
           @click="onTileClick(item.album, $event)"
         >
           <LocalAlbumArtwork
@@ -1093,14 +1090,6 @@ defineExpose({ focusAlbum, refresh })
           :aria-label="`重试读取 ${item.album.title} 的封面`"
           @click.stop="retryArtwork(item)"
         >重试封面</button>
-        <button
-          v-else-if="item.showMissingAction"
-          type="button"
-          class="secondary-button local-album-cover-action mosaic-cover-action"
-          :disabled="!props.managementAvailable"
-          :aria-label="`为 ${item.album.title} ${item.missingActionLabel}`"
-          @click.stop="requestWorkbench(localAlbumWorkbenchRequest(item.album, 'artwork'))"
-        >{{ item.missingActionLabel }}</button>
       </div>
     </div>
 

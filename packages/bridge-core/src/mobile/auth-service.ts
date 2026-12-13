@@ -42,6 +42,7 @@ export interface MobileAuthServiceOptions {
   serverId: string; datasetId: string; displayName: string;
   environment: 'development' | 'production'; now?: () => number; randomToken?: () => string;
   /** 可信 Main 的撤销围栏；普通请求、配置和 Renderer 不可注入。 */
+  onPairedDevices?: (items: readonly { deviceId:string; deviceEpoch:number; deviceName:string; revoked:boolean }[])=>void;
   onDeviceEpochRevoked?: (deviceId: string) => void;
 }
 
@@ -214,12 +215,22 @@ export function createMobileAuthService(options: MobileAuthServiceOptions): Mobi
       return unavailable();
     }
   }
+  let publishedRevision = -1;
+  function publishDevices(state: State) {
+    if (!options.onPairedDevices || publishedRevision===state.revision) return;
+    options.onPairedDevices(state.devices.map(({deviceId,deviceName,deviceEpoch,revoked})=>({deviceId,deviceName,deviceEpoch,revoked})));
+    publishedRevision=state.revision;
+  }
   function run<T>(operation: (state: State) => T | Promise<T>, kind: string = 'auth-other'): Promise<T> {
     if (closing || fatal) return mobilePreparationAsync('preparation.auth.admission', () => Promise.reject(new MobileServiceError(503, 'BUSY')));
     mobilePreparationSync('preparation.auth.admission', () => undefined);
     const result = tail.then(mobileRangeWindowQueued('auth', kind, async () => {
       mobilePreparationSync('preparation.auth.queued-admission', () => { if (fatal) return unavailable(); });
-      return operation(await load());
+      const state = await load();
+      publishDevices(state);
+      const answer = await operation(state);
+      publishDevices(state);
+      return answer;
     }));
     tail = result.then(() => undefined, () => undefined);
     return result;

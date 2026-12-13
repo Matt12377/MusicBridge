@@ -299,6 +299,16 @@ export function parseArtistDetail(response: unknown, page: PageRequest): ArtistD
   return { ...artist, ...(artist.trackCount === undefined ? { trackCount: tracks.total } : {}), tracks }
 }
 
+// 发行年份只用于媒体处理中心验版，不扩展对外专辑协议。
+export function albumReleaseYear(response: unknown): number | undefined {
+  const body=bodyOf(response)
+  const album=isRecord(body.album) ? body.album : isRecord(body.data) && isRecord(body.data.album) ? body.data.album : undefined
+  const ms=album?.publishTime
+  if(typeof ms!=='number' || !Number.isSafeInteger(ms) || ms===0 || Math.abs(ms)<10_000_000_000) return
+  const year=new Date(ms).getUTCFullYear()
+  return year>=1950 && year<=new Date().getUTCFullYear() ? year : undefined
+}
+
 export function parseAlbumDetail(response: unknown, page: PageRequest): AlbumDetail {
   const body = bodyOf(response)
   responseBodyCode(body, 'album detail')

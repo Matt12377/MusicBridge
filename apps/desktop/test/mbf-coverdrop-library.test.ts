@@ -278,7 +278,7 @@ test('移除反馈：原receipt后来成功清相应选择与捕获，只通知�
   assert.equal(model.removeFeedback.value?.phase, 'removed'); assert.equal(notifications, 1)
   await model.read(); await model.readOriginal('remove-receipt')
   assert.equal(notifications, 1); assert.equal(f.calls.filter(value => value.command === 'library.remove').length, 1)
-  assert.deepEqual(JSON.parse(f.storage.getItem('musicbridge.coverdrop.libraries.dataset-a')!), retainedIds)
+  assert.deepEqual(JSON.parse(f.storage.getItem('musicbridge.media-center.libraries.dataset-a')!), retainedIds)
 })
 
 test('移除反馈：成功后read失败不倒退结果，后续同ID重新添加与旧receipt查询不再隐藏新库', async t => {

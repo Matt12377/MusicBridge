@@ -104,6 +104,8 @@ import { DatasetWorkbenchWireError, isDatasetWorkbenchOwnerRequest, isDatasetWor
     datasetNameOriginalStartSha256, DATASET_NAME_PROVIDER_CONTENT_BYTES, DatasetNameProviderBridgeError, type DatasetWorkbenchRequest, type DatasetWorkbenchResult, type DatasetWorkbenchExecutionContext, type DatasetWorkbenchOwnerRequest, type DatasetWorkbenchOwnerResult, type DatasetProjectionPort, type DatasetProjectionTicket, type OwnedDatasetDomain, type DatasetWorkbenchNativeConfiguration } from './dataset-owner-protocol.js';
 
 const ARTIST_INTERACTION_QUIET_MS = 5000;
+// 一次移动目录请求最多等待 10 秒，给准备完成后的下一次轮询留出完整的请求和重试间隔。
+const CATALOG_PREPARED_QUIET_MS = 15_000;
 const artistInteractiveCommands = new Set<IpcRequest['command']>([
   'localArtist.list', 'localArtist.get', 'localArtist.albums', 'localArtist.tracks', 'localArtist.search',
 ]);
@@ -196,6 +198,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const completedScanSnapshots=options.collectionDatasetIdentity?createCompletedScanSnapshotView({repository:collection,identity:options.collectionDatasetIdentity}):undefined;
   let scanBootReady=!options.commitBoot;
   let mobileWarmPending = false, mobileWarmFailed = false;
+  let desktopWarming = false;
   let mobileWarmFlight: Promise<void> | undefined;
   let mobileRepreparePending = false;
   let mobileReprepareFlight: Promise<void> | undefined;
@@ -203,11 +206,17 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   let artistBackfill: ArtistMetadataBackfillCoordinator | undefined;
   let artistMainReady = false;
   const mobileOwnerEpoch = options.localSourceEpoch ?? randomUUID();
-  const localTickets = createLocalSourceTickets(collection, options.localSourceEpoch ?? randomUUID(), identity.datasetId, () => { assertOpen(); if (!scanBootReady) throw new Error('本地事实Owner尚未boot。'); });
+  const privateLyrics = (id: string) => governanceProjector?.readPrivateLyrics(id) ?? null;
+  const localTickets = createLocalSourceTickets(collection, options.localSourceEpoch ?? randomUUID(), identity.datasetId, () => { assertOpen(); if (!scanBootReady) throw new Error('本地事实Owner尚未boot。'); }, privateLyrics);
   const localScan=createLocalScanCoordinator({repository:collection,datasetId:identity.datasetId,assertCurrent:assertDataset,dsdMetadataEnabled:mobilePreparedCache?.qualified === true,cueInputMetadataEnabled:options.localWorkbenchNative?.cue !== null && options.localWorkbenchNative?.cue !== undefined,assertReady:()=>{if(!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE','扫描owner尚未commitBoot。');},
     ...(options.localScanReadProfile ? {localScanReadProfile:options.localScanReadProfile}:{}),
     corePlaybackBudget: sourceProjection !== undefined,
-    onCommitted:job=>{if(!closing)notifyArtworkBatch(job.libraryRootId,`${job.jobId}:${job.phase==='completed'?'completed':'scanning'}`);},
+    onCommitted: job => {
+      if (closing) return;
+      // 分批提交会改变目录水位，新增专辑由分页发现。独立封面只在本轮结束后重验一次。
+      if (job.phase === 'completed') notifyArtworkBatch(job.libraryRootId, job.jobId + ':completed');
+      scheduleDesktopWarm(job.phase === 'completed' ? 400 : 1500);
+    },
     ...(scanSettings?{identity:options.collectionDatasetIdentity!,settings:scanSettings}:{}),
     ...(completedScanSnapshots?{onCompleted:async(job,context)=>{
       if(context?.retry){completedScanSnapshots.retry(job.jobId);return;}
@@ -249,7 +258,9 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const localRelocation=createLocalRelocationCoordinator({repository:collection,assertCurrent:assertDataset,assertReady:()=>{if(!scanBootReady)throw new CollectionError('INVENTORY_UNAVAILABLE','owner尚未commitBoot。');},beforeMutation:()=>localScan.yieldForMedia(),onRegistered:(request,root)=>startInitialLibraryScan(request.commandId,root),onRelinked:async(request,root)=>{if(root.role==='library')await startInitialLibraryScan(request.commandId,root);}});
   const localArtwork = createLocalArtworkService({ repository: collection, assertCurrent: assertOpen, ...(sourceProjection ? { projection: sourceProjection } : {}) });
   const albumReadActive = options.assertAlbumReadActive
-  const albumRuntime = createLocalAlbumOwnerRuntime({ repository: collection,
+  const albumRuntime = createLocalAlbumOwnerRuntime({ repository: collection, privateLyrics,
+    ...(options.governanceDbPath && path.isAbsolute(options.governanceDbPath) && options.collectionDatasetIdentity && !test
+      ? { firstPageFile: path.join(path.dirname(options.governanceDbPath), 'desktop-albums-first.v1.json') } : {}),
     ...(options.mobileSqlWorker ? { mobileSqlWorker: options.mobileSqlWorker } : {}), ...(options.collectionDatasetIdentity ? { datasetId: identity.datasetId } : {}), ...(sourceProjection ? { projection: sourceProjection } : {}),
     ...(options.assertAlbumReadActive ? { assertReadActive: options.assertAlbumReadActive } : {}),
     lyricsInventory:{details:(trackId,rootId,fileRevision)=>collection.localCatalog.privateLyricsInventoryDetails(identity.datasetId,trackId,rootId,fileRevision),revision:()=>collection.localCatalog.privateLyricsInventoryRevision(identity.datasetId),
@@ -260,17 +271,64 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       }) } : {})},
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地专辑 Owner 尚未 commitBoot。'); },
     readRootViews: () => localRelocation.roots(),
-    isBackfillBusy: () => (artistBackfill?.isActive() ?? false) || localScan.isActive(),
+    isBackfillBusy: () => desktopWarming || mobileWarmPending || mobileRepreparePending || catalogBackfillHolds > 0
+      || (artistBackfill?.isActive() ?? false) || localScan.isActive(),
     ...(options.collectionDatasetIdentity ? { readLibraryOrganizations } : {}) });
   notifyArtworkBatch = (rootId, sourceRevision) => albumRuntime.background?.notifyChanged(rootId, sourceRevision);
+  // 目录请求与异步索引共用补读暂停计数。只有前台读取和它触发的准备任务可以让扫描让路。
+  async function withCatalogRead<T>(action: () => Promise<T>, deadlineAtMs?: number, mode: 'read' | 'prepare' | 'background' = 'read'): Promise<T> {
+    const checkDeadline = () => {
+      if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
+    };
+    checkDeadline();
+    catalogBackfillHolds++;
+    try {
+      await artistBackfill?.suspend();
+      assertOpen(); checkDeadline();
+      if (mode === 'background') return await action();
+      return await localScan.privateWithForegroundRead(async () => {
+        assertOpen(); checkDeadline();
+        return action();
+      }, mode === 'prepare' ? CATALOG_PREPARED_QUIET_MS : undefined);
+    } finally {
+      if (mode !== 'background') {
+        artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
+      }
+      catalogBackfillHolds--;
+      if (!catalogBackfillHolds && !closing && !workbenchLife.signal.aborted) artistBackfill?.resume();
+    }
+  }
   const artistCurrent = () => { assertDataset(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地艺人 Owner 尚未 commitBoot。'); };
+  const governanceProjector = options.governanceDbPath ? new GovernanceOverlayProjector(options.governanceDbPath) : undefined;
   const localArtists = createLocalArtistSearchService({ collection, localAlbums: albumRuntime.localAlbums,
+    ...(governanceProjector ? { governanceProjector } : {}),
     directory: options.artistSearchDirectory ?? null, assertCurrent: artistCurrent,
-    // 交互查询先等待当前补读FD安全退出，避免自己追加的观察打断原分页快照。
-    beforeRefresh: async () => { await artistBackfill?.suspend(); },
-    // resume只归还临时借用；自动启动仍只由本代Main-ready设置，人工暂停保持。
-    afterRefresh: () => { if(!closing && !workbenchLife.signal.aborted)artistBackfill?.resume(); } });
+    // PREPARING 会提前结束请求，读取权必须覆盖整个派生索引事务。
+    withRefresh: (action, mode) => withCatalogRead(action, undefined, mode) });
   const canBackgroundWarmArtists = Boolean(options.collectionDatasetIdentity && options.artistSearchDirectory && options.onBackgroundFatal && !test);
+  // 合并连续扫描通知；短批次只更新已建立的结构，扫描结束再发布首屏。
+  let desktopTimer: ReturnType<typeof setTimeout> | undefined;
+  let desktopDue = Infinity;
+  function scheduleDesktopWarm(delay: number): void {
+    if (!options.collectionDatasetIdentity || !options.mobileSqlWorker || !options.governanceDbPath || test
+        || closing || workbenchLife.signal.aborted || !scanBootReady || performance.now() + delay >= desktopDue) return;
+    if (desktopTimer) clearTimeout(desktopTimer);
+    desktopDue = performance.now() + delay;
+    desktopTimer = setTimeout(() => {
+      desktopTimer = undefined;
+      desktopDue = Infinity;
+      if (closing || workbenchLife.signal.aborted) return;
+      if (desktopWarming || mobileWarmPending || mobileRepreparePending || localArtists.preparing
+        || albumRuntime.deferBackground() || performance.now() < artistInteractionQuietUntil || pendingDispatches.size > 0) {
+        scheduleDesktopWarm(3000); return;
+      }
+      const scanning = localScan.isActive();
+      desktopWarming = true;
+      void albumRuntime.warmDesktop(!scanning).finally(() => { desktopWarming = false; }).then(() => scheduleDesktopWarm(scanning ? 3000 : 120000),
+        () => { if (!closing) { logLibraryOperation('cache', 'albums.desktop-warm', 'skipped'); scheduleDesktopWarm(5000); } });
+    }, delay);
+    desktopTimer.unref();
+  }
   let artistWarmTimer: ReturnType<typeof setTimeout> | undefined;
   function cancelLocalArtistsWarm(): void {
     if (artistWarmTimer !== undefined) { clearTimeout(artistWarmTimer); artistWarmTimer = undefined; }
@@ -281,8 +339,8 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     const timer = setTimeout(() => {
       if (artistWarmTimer === timer) artistWarmTimer = undefined;
       if (closing || workbenchLife.signal.aborted || !scanBootReady) return;
-      if (mobileWarmPending || mobileRepreparePending || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
-        || (artistBackfill?.isActive() ?? false) || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy()) {
+      if (desktopWarming || mobileWarmPending || mobileRepreparePending || localScan.isActive() || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
+        || (artistBackfill?.isActive() ?? false) || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground()) {
         scheduleLocalArtistsWarm(3000);
         return;
       }
@@ -300,7 +358,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   artistBackfill = options.collectionDatasetIdentity && options.projection && !test ? createArtistMetadataBackfillCoordinator({
     collection, directory: options.artistSearchDirectory ?? null, assertCurrent: artistCurrent,
     // PREPARING 已结束本次 dispatch，客户端仍会重试；保留这段间隔，避免索引刚完成就被补读再次推进水位。
-    isBusy: () => catalogBackfillHolds > 0 || mobileWarmPending || mobileRepreparePending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.isPlaybackBusy(),
+    isBusy: () => desktopWarming || catalogBackfillHolds > 0 || mobileWarmPending || mobileRepreparePending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground(),
     read: (candidate, signal) => localScan.privateReadArtistMetadata(candidate, signal),
     onState: state => {
       logLibraryOperation('library', 'artists.metadata-backfill', state.phase === 'needs-attention' ? 'error' : 'complete',
@@ -316,8 +374,27 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     mobileWarmFlight = Promise.resolve().then(async () => {
       await albumRuntime.localAlbums.privateMobile.prepare!();
       assertOpen();
-      // 自动恢复仍在独立准备完成后启动，避免本代启动自己推进准备快照。
-      if (options.collectionDatasetIdentity && options.projection) localScan.privateStartRecovery();
+      // 首次准备独立于手机服务和前台请求。在恢复扫描改变目录版本前留一次首屏构建机会。
+      if (options.collectionDatasetIdentity && options.projection) {
+        if (!test && options.mobileSqlWorker && options.governanceDbPath && !desktopWarming && !albumRuntime.deferBackground() && !localScan.isActive()) {
+          desktopWarming = true;
+          let resumed = false;
+          const resume = () => {
+            if (resumed || closing || workbenchLife.signal.aborted) return;
+            resumed = true;
+            localScan.privateStartRecovery();
+          };
+          const deadline = setTimeout(resume, 45000);
+          deadline.unref();
+          void albumRuntime.warmDesktop().then(() => {
+            if (!closing && !resumed) albumRuntime.deferGalleryWriters(60_000);
+          }, () => { scheduleDesktopWarm(3000); }).finally(() => {
+            clearTimeout(deadline);
+            desktopWarming = false;
+            resume();
+          });
+        } else localScan.privateStartRecovery();
+      }
       logLibraryOperation('library', 'startup.mobile-prepare', 'complete', { elapsedMs: performance.now() - started });
       scheduleLocalArtistsWarm(1500);
     }).catch(error => {
@@ -340,21 +417,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     const started = performance.now();
     logLibraryOperation('library', 'mobile.reprepare', 'start');
     const flight = Promise.resolve().then(async () => {
-      // 大库在扫描或变更后走无 10 秒硬超时的后台重预热；先让补读与扫描暂停在安全边界，避免重预热中途被扫描写打断。
-      catalogBackfillHolds++;
-      try {
-        await artistBackfill?.suspend(); assertOpen();
-        await localScan.privateWithForegroundRead(async () => {
-          assertOpen();
-          await albumRuntime.localAlbums.privateMobile.prepare!();
-        });
-      } finally {
-        catalogBackfillHolds--;
-        if (!catalogBackfillHolds) {
-          artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
-          if (!closing && !workbenchLife.signal.aborted) artistBackfill?.resume();
-        }
-      }
+      await withCatalogRead(() => albumRuntime.localAlbums.privateMobile.prepare!(), undefined, 'prepare');
       logLibraryOperation('library', 'mobile.reprepare', 'complete', { elapsedMs: performance.now() - started });
     }).catch(error => {
       logLibraryOperation('library', 'mobile.reprepare', closing ? 'cancelled' : 'error',
@@ -392,33 +455,16 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     checkRecovered();
     await artistBackfill.recoverAfterScan(recovered, checkRecovered);
   }
-  const governanceProjector = options.governanceDbPath ? new GovernanceOverlayProjector(options.governanceDbPath) : undefined;
   const mobileOwner = createMobileOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     localAlbums: albumRuntime.localAlbums, isPlaybackBusy: albumRuntime.isPlaybackBusy, dsdToPcmAvailable:()=>mobilePreparedCache?.qualified === true,
     ...(governanceProjector ? { governanceProjector } : {}),
-    withCatalogRead: async (action, deadlineAtMs) => {
-      const checkDeadline = () => {
-        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) throw new MobileServiceError(503, 'BUSY', true, 1000);
-      };
-      checkDeadline();
-      // 补读共享Reader但不在scan runs中；先等它真实退出，再等扫描quiet并捕获目录快照。
-      catalogBackfillHolds++;
-      try {
-        await artistBackfill?.suspend(); assertOpen(); checkDeadline();
-        return await localScan.privateWithForegroundRead(async () => { checkDeadline(); return action(); });
-      }
-      finally {
-        catalogBackfillHolds--;
-        if (!catalogBackfillHolds) {
-          artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
-          if (!closing && !workbenchLife.signal.aborted) artistBackfill?.resume();
-        }
-      }
-    },
+    withCatalogRead,
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '移动 Owner 尚未 commitBoot。'); } });
   const dispatchMobileOwner: typeof mobileOwner.dispatch = async request => {
     const isCatalogRequest = (request.kind === 'catalog' || request.kind === 'catalog-selected')
       && isMobileOwnerPrivateRequest(request) && request.datasetId === identity.datasetId;
+    // 扫描批次变化后直接共享一次准备，避免先用手机请求的整个时限重建过期目录。
+    if (isCatalogRequest && !mobileRepreparePending && localScan.isActive()) void startMobileReprepare();
     if ((mobileWarmPending || mobileWarmFailed || mobileRepreparePending) && isCatalogRequest) {
       assertOpen();
       // 顶层与内容服务嵌套目录共用准备状态；致命失败仍交原 BUSY/fatal 路径处理。
@@ -437,7 +483,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   };
   // 内容复用同一 Owner 的隔离目录读取；同步提交围栏只取原投影修订，不重查目录页。
   const mobileContent = createMobileContentOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
-    ...(governanceProjector ? { privateLyrics: (id: string) => governanceProjector.readPrivateLyrics(id) } : {}),
+    ...(governanceProjector ? { privateLyrics } : {}),
     catalog: { dispatch: dispatchMobileOwner, catalogRevision: mobileOwner.catalogRevision, refresh: mobileOwner.refreshCatalog }, limits: { stateBytes: 16 * 1024 * 1024, receipts: 1024, albums: 10000,
       favoriteTracks: 100000, playlists: 10000, playlistTracks: 100000 },
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '内容 Owner 尚未 commitBoot。'); } });
@@ -1137,6 +1183,69 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       },
     });
   }
+  // SMB 的远端写入不一定触发本机 FSEvents。按授权轮转复核，一次只交给原扫描器一个在线根。
+  // 保留用户的实时监听开关，不唤醒暂停、失败、取消或撤库中的任务。
+  let discoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  function scheduleDiscovery(delay: number): void {
+    if (closing || workbenchLife.signal.aborted || !options.governanceDbPath) return;
+    discoveryTimer = setTimeout(() => {
+      const task = discoverNewMedia().catch(() => false);
+      pendingDispatches.add(task);
+      void task.then(started => {
+        pendingDispatches.delete(task);
+        scheduleDiscovery((started ? 45 : 5) * 60_000);
+      });
+    },delay);
+    discoveryTimer.unref();
+  }
+  const discoveredAt = new Map<string,number>();
+  async function discoverNewMedia(): Promise<boolean> {
+    const quiet = () => !closing && scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive()
+      && !desktopWarming && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
+      && pendingDispatches.size <= 1 && !albumRuntime.deferBackground() && !artistBackfill?.isActive()
+      && performance.now() >= artistInteractionQuietUntil;
+    if (!quiet() || !options.governanceDbPath) return false;
+    const flag = path.join(path.dirname(options.governanceDbPath),'recognition-discovery.enabled');
+    if (!(await lstat(flag)).isFile() || !quiet()) return false;
+    const roots = await localRelocation.roots();
+    const blocked = new Set<string>();
+    const last = new Map<string,workbenchDto.ScanJobRecord>();
+    // page 按原创建顺序返回。只对最后一次读失败的在线根优先发起新一轮增量发现，
+    // 不续跑失败任务，不越过用户取消、暂停、根修订或扫描来源的变化。
+    for (let offset=0;;) {
+      const page = localScan.page({offset,limit:200});
+      for (const job of page.items) {
+        last.set(job.libraryRootId,job);
+        if (!['completed','failed','cancelled'].includes(job.phase)) blocked.add(job.libraryRootId);
+      }
+      if (!page.hasMore) break;
+      if (!page.items.length) return false;
+      offset += page.items.length;
+    }
+    const failedRead = (id:string) => last.get(id)?.failureCode === 'SCAN_READ_FAILED' && last.get(id)?.phase === 'failed';
+    for (const {root,availability} of [...roots].sort((a,b) => Number(failedRead(b.root.id))-Number(failedRead(a.root.id)))) {
+      if (!quiet()) return false;
+      const previous = last.get(root.id);
+      if (previous && (previous.phase === 'cancelled' || previous.rootRevision !== root.revision
+        || previous.sourceRootId !== root.sourceRootId || (previous.phase === 'failed' && !failedRead(root.id)))) continue;
+      if (root.role !== 'library' || availability !== 'ONLINE' || blocked.has(root.id)
+        || Date.now()-(discoveredAt.get(root.id) ?? 0) < 6*3600_000) continue;
+      const binding = collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
+      if (!binding?.active || binding.rootRevision !== root.revision || binding.sourceRootId !== root.sourceRootId
+        || !collection.localCatalog.privateLibraryManagementRootAvailable(root.id)) continue;
+      await localScan.privateAfterForeground(() => {
+        assertWorkbench();
+        if (!quiet()) throw new DatasetWorkbenchWireError('NOT_READY');
+        const latest = collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
+        if (!latest?.active || latest.revision !== binding.revision || !collection.localCatalog.privateLibraryManagementRootAvailable(root.id))
+          throw new DatasetWorkbenchWireError('NOT_READY');
+        return startInitialLibraryScan(randomUUID(), root);
+      });
+      discoveredAt.set(root.id,Date.now());
+      return true;
+    }
+    return false;
+  }
   async function prepareLibraryWatch():Promise<void>{
     const resource=options.localWorkbenchNative?.watch;if(!resource)return;
     const bundle=await loadLibraryWatchBundle(resource.root,resource.manifestSha256);
@@ -1187,6 +1296,8 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       await workbenchRegistry;
       libraryManagement=createManagementRuntime();
       await prepareLibraryWatch();
+      // 首轮优先重试在线失败根，未找到失败根时同轮检查普通目录。
+      scheduleDiscovery(60_000);
       const pendingLyrics=collection.localCatalog.privateLyricsPhysicalPending(identity),pendingCue=collection.localCatalog.privateCueOutputPending(identity);
       if(pendingLyrics.length||pendingCue.length){workbenchRecoveryFailure=new Error('原CUE或歌词物理保护尚未完整恢复，prepare不发送ACK。');throw workbenchRecoveryFailure;}
       const native=options.localWorkbenchNative;if(!native?.cue||!native.tags||!options.sourceWritesMainActor||!options.projection)return;
@@ -1324,6 +1435,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     if (workbenchClose) return workbenchClose;
     workbenchClose = (async () => {
       workbenchLife.abort();
+      if (discoveryTimer) clearTimeout(discoveryTimer);
       const failures: unknown[] = [];
       // 新输入先封；实际job/provider/写作者、Native和原目录FD静止以后才交还SQL。
       for (const close of [() => albumRuntime.background?.close(), () => workbenchPreparation, () => libraryManagement?.close(), () => libraryWatch?.close(), () => lyricsRuntime?.close(),
@@ -1446,14 +1558,20 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     readLocalAlbum(request) {
       assertOpen();
       const current=()=>{assertOpen();if(!scanBootReady)throw new CollectionError('INVENTORY_UNAVAILABLE','队列Owner尚未就绪。');};
-      const pending = request.command==='localAlbum.materializeQueue'
+      const read = () => request.command==='localAlbum.materializeQueue'
         ? request.payload.selection.context
           ? materializeLocalSearchQueue(collection,localArtists,request.payload.selection,request.payload.expiresAtMs,current)
           : materializeLocalAlbumQueue(collection,albumRuntime.localAlbums,request.payload.selection,identity.datasetId,request.payload.expiresAtMs,current)
         : dispatchLocalAlbumRead(domain, request);
+      // 只有用户的首屏、进入专辑和点播让主动扫描让路。离屏翻页及批量封面不续期。
+      const interactive = request.command === 'localAlbum.materializeQueue' || request.command === 'localAlbum.tracks'
+        || (request.command === 'localAlbum.queryVersioned' && request.payload.offset === 0);
+      const pending = interactive && localScan.isActive() ? withCatalogRead(async () => await read()) : read();
       pendingDispatches.add(pending); return pending.finally(() => pendingDispatches.delete(pending));
     },
     mobileMain(request) {
+      const endRequest = request.kind === 'catalog' && request.request.operation === 'getTrack'
+        ? albumRuntime.beginMobilePlaybackActivity() : albumRuntime.beginMobileRequest();
       artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
       const pending = Promise.resolve().then(() => {
         if (request.kind === 'playback-activity') {
@@ -1483,6 +1601,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         return mobileSources.dispatch(request.request);
       });
       pendingDispatches.add(pending); return pending.finally(() => {
+        endRequest();
         artistInteractionQuietUntil = Math.max(artistInteractionQuietUntil, performance.now() + ARTIST_INTERACTION_QUIET_MS);
         pendingDispatches.delete(pending);
       });
@@ -1509,6 +1628,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       // 仅沿完整核验过的原成功Root回执补齐绑定；开放本地scope前完成，不重放重关联或扫描。
       if(options.collectionDatasetIdentity)collection.localCatalog.privateRecoverLibraryRootRelinkBindings(options.collectionDatasetIdentity);
       assertOpen();scanBootReady=true;
+      scheduleDesktopWarm(800);
       // 只有接上原 fatal 通道的 Owner 可以后台准备；已核验的普通读取先开放，目录立即告知准备状态。
       const backgroundWarm = options.onBackgroundFatal && albumRuntime.localAlbums.privateMobile.prepare;
       if (backgroundWarm) {
@@ -1541,12 +1661,12 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     failureForError(id, error, command) { return (options.failureForError ?? failureForError)(id, error, command ?? 'commandOutbox.context'); },
     close(beforeConnectionClose) {
       if (closed) return closed;
-      closing = true; cancelLocalArtistsWarm(); localTickets.seal(); sourceReads?.seal();
+      closing = true; if (desktopTimer) clearTimeout(desktopTimer); cancelLocalArtistsWarm(); localTickets.seal(); sourceReads?.seal();
       closed = (async () => {
         const failures: unknown[] = [];
         const stop = async (stage: LibraryShutdownStage, operation: () => unknown) => { try { await runLibraryShutdownStep(stage, operation); } catch (error) { failures.push(error); } };
         await stop('owner.background', async () => {
-          const stopped = await Promise.allSettled([artistBackfill?.close(),localArtists.close(),albumRuntime.background?.close()]);
+          const stopped = await Promise.allSettled([albumRuntime.stopDesktop(),artistBackfill?.close(),localArtists.close(),albumRuntime.background?.close()]);
           const failures = stopped.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason);
           if(failures.length)throw new AggregateError(failures,'后台艺人、补读与封面任务尚未全部静止。');
         });

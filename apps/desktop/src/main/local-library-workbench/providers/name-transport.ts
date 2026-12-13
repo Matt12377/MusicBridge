@@ -8,7 +8,7 @@ export interface LocalNameConfiguration {
   baseUrl: string
   model: string
   requiresSecret?: boolean
-  /** 与原 CoverDrop 保持默认 30s；此字段不进入公开合同。 */
+  /** 默认超时为 30 秒；此字段不进入公开合同。 */
   keepAlive?: string
 }
 export interface LocalNameTransportOptions {

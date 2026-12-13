@@ -1061,3 +1061,32 @@ test('Audit D01/D02/D03: live volume survives gapless B handoff, staging never m
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('家庭调音不会覆盖房间校正，原声直通不会清除卷积、微调或软件音量', () => {
+  const dir = makeTmpDir('mb-tone-independent-');
+  try {
+    const store = new AudioDspStore(dir);
+    const cfg = createDefaultAudioDspConfig();
+    cfg.output.softwareVolumeDb = -38;
+    cfg.output.pureDirect = false;
+    cfg.peq.enabled = true;
+    cfg.convolution.enabled = true;
+    cfg.convolution.irFileId = 'test-ir';
+    store.updateConfig(cfg);
+    const direct = store.applyPreset('builtin-pure-direct');
+    assert.deepEqual(direct, { ...cfg, output: { ...cfg.output, pureDirect: true } });
+    const warm = store.applyPreset('builtin-livingroom-warm');
+    assert.equal(warm?.output.softwareVolumeDb, -38);
+    assert.deepEqual(warm?.convolution, cfg.convolution);
+    cfg.roomCorrection = {
+      enabled: true, bypassed: false, bypassReason: null, mode: 'bound_daily', bindingId: null,
+      candidateId: null, designDigest: null, executionDigestsByRate: {}, fixedHeadroomDb: -4,
+      leftBands: [], rightBands: [], verificationScope: 'none',
+    };
+    store.updateConfig(cfg);
+    assert.equal(store.applyPreset('builtin-late-night'), null);
+    assert.deepEqual(store.getConfig(), cfg);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

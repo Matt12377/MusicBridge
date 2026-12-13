@@ -151,14 +151,15 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
     artworkBackgroundWork = undefined
   }
   function scheduleBackground(): void {
-    if (!options.backgroundLoading || disposed || !state.active || !state.loaded) return
+    // 离开封面墙时暂停自动翻页。显式读取不受影响，返回时从原分页继续。
+    if (!options.backgroundLoading || disposed || !state.active || !state.loaded || state.selectedAlbum) return
     const reconcile = !!queryVersionedAlbums && progressivePass?.complete && progressivePass.needsReconciliation && !galleryRefreshDeferred
     if ((state.hasMore || reconcile) && !state.initialLoading && !state.refreshing && !state.loadingMore && !state.loadMoreError
       && (!queryVersionedAlbums || !state.refreshError) && galleryPending?.generation !== galleryGeneration && !galleryBackgroundTimer) {
       const generation = galleryGeneration, mode = state.hasMore ? 'more' : 'refresh'
       // 正常页逐次让出事件循环；漂移轮结束后至多约每秒重核一次，不按扫描文件重读整前缀。
       const delay = mode === 'more' ? 16 : Math.max(1, progressiveReconcileAtMs - Date.now())
-      galleryBackgroundTimer = setTimeout(() => { galleryBackgroundTimer = undefined; if (currentGallery(generation)) void readGallery(mode) }, delay)
+      galleryBackgroundTimer = setTimeout(() => { galleryBackgroundTimer = undefined; if (currentGallery(generation) && !state.selectedAlbum) void readGallery(mode) }, delay)
     }
     // 全页发现与RAM读图分离；正式页面由Grid兴趣窗口读图，Core持续补齐持久副本。
     if (!backgroundArtworkLoading || state.refreshing || artworkBackgroundTimer || artworkBackgroundWork) return
@@ -598,6 +599,7 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
     detailGeneration++
     publish({ selectedAlbum: null, tracks: Object.freeze([]), trackTotal: 0, tracksHasMore: false, detailStatus: 'idle', detailLoading: false, detailRefreshing: false, detailLoadingMore: false,
       detailError: '', detailRefreshError: '', detailLoadMoreError: '', detailStale: false, returnTarget: null, ...(restoreScroll && target ? { scrollTop: target.scrollTop } : {}) })
+    if (restoreScroll) scheduleBackground()
     return target
   }
   function cancelArtworkRequests(): void {
@@ -658,6 +660,7 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
   }
   async function openAlbum(album: LocalAlbumSummary, position: { scrollTop?: number } = {}): Promise<void> {
     if (!state.active || disposed || !isLocalAlbumSummary(album)) return
+    stopBackground()
     detailGeneration++
     if (detailArtwork && !sameArtworkRequest(detailArtwork.request, artworkRequest(album))) detailArtwork = undefined
     const scrollTop = typeof position.scrollTop === 'number' && Number.isFinite(position.scrollTop) ? Math.max(0, position.scrollTop) : state.scrollTop

@@ -465,7 +465,7 @@ export class AudioLoudnessStore {
     return imported;
   }
 
-  getAllTrackCheckIndex(): {
+  getAllTrackCheckIndex(tracks?: ReadonlySet<string>): {
     byTrackKey: Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>;
     byRelativePath: Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>;
   } {
@@ -473,9 +473,9 @@ export class AudioLoudnessStore {
       .prepare(
         `SELECT track_key, relative_path, file_signature,
                 CASE WHEN block_histogram_json IS NOT NULL AND length(block_histogram_json) > 2 THEN 1 ELSE 0 END AS has_hist
-           FROM track_loudness`,
+           FROM track_loudness ${tracks ? 'WHERE track_key IN (SELECT value FROM json_each(?))' : ''}`,
       )
-      .all() as Array<{ track_key: string; relative_path: string | null; file_signature: string; has_hist: number }>;
+      .all(...(tracks ? [JSON.stringify([...tracks].map(id => 'track:'+id))] : [])) as Array<{ track_key: string; relative_path: string | null; file_signature: string; has_hist: number }>;
     const byTrackKey = new Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>();
     const byRelativePath = new Map<string, { trackKey: string; fileSignature: string; hasHistogram: boolean }>();
     for (const r of rows) {
@@ -492,14 +492,26 @@ export class AudioLoudnessStore {
     return { byTrackKey, byRelativePath };
   }
 
+  // 空闲扫描只查确定的曲目键，不能借用另一个根或发行版本的同名文件。
+  measuredIds(ids: readonly string[]): Set<string> {
+    if (!ids.length) return new Set();
+    const rows = this.db.prepare("SELECT track_key FROM track_loudness WHERE track_key IN (SELECT 'track:'||value FROM json_each(?))")
+      .all(JSON.stringify(ids));
+    return new Set(rows.map(row => String(row.track_key).slice(6)));
+  }
+
+  private statsCache?: { changes:number; version:number; value:{analyzedTracks:number;albumCount:number} };
   getStats(): { analyzedTracks: number; albumCount: number } {
+    // 播放优先判断频繁读取快照。只在本连接提交或外部库版本变化后重算统计。
+    const point = this.db.prepare('SELECT total_changes() AS writes, data_version AS version FROM pragma_data_version').get()!;
+    const changes=Number(point.writes),version=Number(point.version);
+    if (this.statsCache?.changes===changes && this.statsCache.version===version) return {...this.statsCache.value};
     const row = this.db
       .prepare(`SELECT COUNT(*) AS tracks, COUNT(DISTINCT album_key) AS albums FROM track_loudness`)
       .get() as { tracks: number; albums: number } | undefined;
-    return {
-      analyzedTracks: Number(row?.tracks ?? 0),
-      albumCount: Number(row?.albums ?? 0),
-    };
+    const value={analyzedTracks:Number(row?.tracks ?? 0),albumCount:Number(row?.albums ?? 0)};
+    this.statsCache={changes,version,value};
+    return {...value};
   }
 
   close(): void {
@@ -525,7 +537,7 @@ export class LoudnessBackgroundScanner {
   constructor(
     private readonly store: AudioLoudnessStore,
     private readonly engine: AudioEngineProcess,
-    private readonly listCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>,
+    private readonly listCandidates?: (signal?: AbortSignal, tracks?: ReadonlySet<string>) => Promise<readonly LoudnessScanCandidate[]>,
     private readonly onStatusChange?: (status: AudioLoudnessStatus) => void,
     private readonly shouldYield?: () => boolean,
     private readonly getFfmpegPath?: () => string | null,
@@ -542,7 +554,13 @@ export class LoudnessBackgroundScanner {
     return this.activeWorkerCount;
   }
 
+  private idleGuard: (()=>boolean) | undefined;
+  get allowsBackfill(): boolean {
+    return !this.scanning && this.lastRun.state !== 'stopped' && this.engine.isAvailable() && !!this.listCandidates;
+  }
+
   private resolveDesiredWorkers(): number {
+    if (this.idleGuard) return 1;
     const raw =
       typeof this.getConcurrency === 'function'
         ? this.getConcurrency()
@@ -573,19 +591,25 @@ export class LoudnessBackgroundScanner {
     };
   }
 
-  async start(): Promise<AudioLoudnessStatus> {
+  lastRun: { startedAt:number; state: 'idle'|'completed'|'error'|'stopped'; total:number; analyzed:number; failed:number } =
+    { startedAt:0, state:'idle', total:0, analyzed:0, failed:0 };
+
+  async start(tracks?: ReadonlySet<string>, idleGuard?: ()=>boolean): Promise<AudioLoudnessStatus> {
     if (this.scanning || !this.engine.isAvailable() || !this.listCandidates) {
       return this.getStatus();
     }
+    this.idleGuard=idleGuard;
     const gen = ++this.scanGeneration;
     this.scanning = true;
     const ac = new AbortController();
     this.abortController = ac;
     this.onStatusChange?.(this.getStatus());
 
-    void this.runScanLoop(ac.signal).finally(() => {
+    const run = this.lastRun = {startedAt:Date.now(),state:'idle', total:0, analyzed:0, failed:0} as LoudnessBackgroundScanner['lastRun'];
+    void this.runScanLoop(ac.signal,run,tracks).catch(() => { run.failed++; }).finally(() => {
       // Guard with generation so a late finally() from a stopped run NEVER clobbers a newer start()!
       if (this.scanGeneration !== gen) return;
+      run.state = run.failed > 0 ? 'error' : 'completed';
       this.scanning = false;
       this.currentTrackTitle = null;
       this.pendingTracks = 0;
@@ -597,6 +621,7 @@ export class LoudnessBackgroundScanner {
   }
 
   stop(): AudioLoudnessStatus {
+    if (this.scanning) this.lastRun.state = 'stopped';
     this.scanGeneration++;
     this.abortController?.abort();
     this.abortController = null;
@@ -624,23 +649,19 @@ export class LoudnessBackgroundScanner {
     });
   }
 
-  private async runScanLoop(signal: AbortSignal): Promise<void> {
+  private async runScanLoop(signal: AbortSignal, run: LoudnessBackgroundScanner['lastRun'], tracks?: ReadonlySet<string>): Promise<void> {
     if (!this.listCandidates) return;
-    let candidates: readonly LoudnessScanCandidate[];
-    try {
-      candidates = await this.listCandidates(signal);
-    } catch {
-      return;
-    }
+    const listed = await this.listCandidates(signal,tracks);
     if (signal.aborted) return;
-    this.totalTracks = candidates.length;
+    const candidates = tracks ? listed.filter(c => c.trackKey.startsWith('track:') && tracks.has(c.trackKey.slice(6))) : listed;
+    if (!tracks) this.totalTracks = candidates.length;
 
-    const { byTrackKey, byRelativePath } = this.store.getAllTrackCheckIndex();
+    const { byTrackKey, byRelativePath } = this.store.getAllTrackCheckIndex(tracks);
     const toAnalyze: LoudnessScanCandidate[] = [];
     for (const c of candidates) {
       const existing =
         byTrackKey.get(c.trackKey) ??
-        (c.relativePath ? byRelativePath.get(c.relativePath.normalize('NFC')) ?? byRelativePath.get(c.relativePath) : undefined);
+        (!tracks && c.relativePath ? byRelativePath.get(c.relativePath.normalize('NFC')) ?? byRelativePath.get(c.relativePath) : undefined);
       if (!existing) {
         toAnalyze.push(c);
       } else if (existing.fileSignature === 'snapshot-synced') {
@@ -667,6 +688,7 @@ export class LoudnessBackgroundScanner {
         toAnalyze.push(c);
       }
     }
+    run.total = toAnalyze.length;
     this.pendingTracks = toAnalyze.length;
     this.emitStatus(true);
     if (toAnalyze.length === 0) return;
@@ -699,12 +721,14 @@ export class LoudnessBackgroundScanner {
               break;
             }
             // Strictly obey ADR-054 Rule 4: yield whenever foreground playback or main library scan is busy!
+            // 自动补旧库可被新扫描、关闭自动处理和库身份变化终止，未完成的曲目下轮重查。
             if (this.shouldYield?.()) {
               this.currentTrackTitle = '等待前台播放 / 主库扫描空闲…';
               this.emitStatus();
               await this.sleepCancellable(600, signal);
               continue;
             }
+            if (this.idleGuard?.()) break;
             const idx = nextIdx++;
             if (idx >= toAnalyze.length) break;
             const item = toAnalyze[idx]!;
@@ -732,13 +756,17 @@ export class LoudnessBackgroundScanner {
                 ...(measured.blockHistogram ? { blockHistogram: measured.blockHistogram } : {}),
               });
             }
+            if (measured) run.analyzed++;
+            else run.failed++;
             this.pendingTracks = Math.max(0, this.pendingTracks - 1);
             this.emitStatus();
           }
-        })().finally(() => {
+        })().catch(() => {
+          if (!signal.aborted) run.failed++;
+        }).finally(() => {
           releaseSlot();
           activeWorkers.delete(workerPromise);
-          if (nextIdx < toAnalyze.length && !signal.aborted && this.activeWorkerCount === 0) {
+          if (nextIdx < toAnalyze.length && !signal.aborted && this.activeWorkerCount === 0 && !this.idleGuard?.()) {
             spawnUpToDesired();
           }
           if (activeWorkers.size === 0) {

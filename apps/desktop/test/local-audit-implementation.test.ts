@@ -72,3 +72,18 @@ test('captureLocalAuditImplementation succeeds on real repository root', async (
   const digest = await captureLocalAuditImplementation(repoRoot)
   assert.match(digest, /^[a-f0-9]{64}$/u)
 })
+
+test('封面队列升级沿用核验版本，归属与审计逻辑变更仍使缓存失效', async t => {
+  const root = await createFixtureRoot(t)
+  const dir = path.join(root, 'packages/bridge-core/src/collection/local-album-browser')
+  await mkdir(dir)
+  const queue = path.join(dir, 'artwork-background-queue.ts')
+  await writeFile(queue, 'v1')
+  const before = await captureLocalAuditImplementation(root)
+  const old = await captureLocalAuditImplementation(root, true)
+  await writeFile(queue, 'v2')
+  assert.equal(await captureLocalAuditImplementation(root), before)
+  assert.notEqual(await captureLocalAuditImplementation(root, true), old)
+  await writeFile(path.join(dir, 'artwork-membership-projection.ts'), 'v2')
+  assert.notEqual(await captureLocalAuditImplementation(root), before)
+})

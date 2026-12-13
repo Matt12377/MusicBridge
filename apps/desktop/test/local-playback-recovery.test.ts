@@ -905,3 +905,39 @@ test('MBF001-B：真实页面核对原拒绝显示目标失败，保留原请求
   assert.doesNotMatch(view.text(), /Roon 已确认播放/u); assert.equal(f.model.lastPlay.value?.failure, 'TARGET_UNAVAILABLE')
   assert.deepEqual(f.model.lastPlay.value?.request, request); assert.equal(f.sends.length, 1)
 })
+
+test('前置同步失败未发出点播，下一次明确点击可立即重试', async t => {
+  let calls = 0
+  const f = librarySession(t, { play: async request => {
+    if (++calls === 1) throw Object.assign(new Error('播放器尚未就绪'), { outcome: 'not-sent' })
+    return accepted(request)
+  } })
+  await f.model.activate(); await f.model.playTrack(item().track.id)
+  assert.equal(f.model.needsPlayCheck.value, false)
+  assert.equal(f.model.lastPlay.value?.outcome, 'rejected')
+  await f.model.playTrack(item().track.id)
+  assert.equal(calls, 2); assert.equal(f.model.lastPlay.value?.outcome, 'received')
+})
+
+test('专辑页点歌复用刚显示的曲目，仍核实工作库及当前目标，拒绝切换后的库', async t => {
+  const albumA: LocalAlbumSummary = { id: 'transport-album-a', kind: 'edition', rootId: root.root.id, editionId: id(3000), title: '合成专辑A', artists: ['合成作者'], year: null, versionLabel: null, trackCount: 1, representativeTrackId: item().track.id, revision: '1', artworkAvailable: false, statuses: ['missing-artwork'] }
+  let reads = 0, rootReads = 0, targetReads = 0, changed = false
+  const api = { ...libraryApi({
+    getLocalLibraryTrackDetail: async () => { reads++;return detail() },
+    getLocalLibraryPlaybackTarget: async () => { targetReads++; return {...target} },
+    listLocalLibraryRoots: async () => {rootReads++;return [root]},
+  }), getCommandOutbox: async () => ({datasetId:id(changed ? 91 : 90),entries:[]}) }
+  const calls: LocalPlayRequest[] = []
+  const f = librarySession(t,{api,getPlaybackAlbum:()=>albumA,getDisplayedPlaybackItem:()=>detail(),
+    play:async request=>{calls.push(structuredClone(request));throw new Error('[LOCAL_PLAY_REJECTED] 合成拒绝')}})
+  await f.model.activate()
+  const before = [reads,rootReads], targets = targetReads
+  await f.model.playTrack(item().track.id)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0]!.album?.albumKey,albumA.id)
+  assert.deepEqual([reads,rootReads],before)
+  assert.equal(targetReads,targets+1)
+  changed = true
+  await f.model.playTrack(item().track.id)
+  assert.equal(calls.length,1)
+})

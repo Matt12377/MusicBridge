@@ -180,20 +180,20 @@ test('共享库确认没有任何根时显示首次添加引导，零曲目不�
 })
 
 test('现代页面只在旧曲目表实际可见时启用列表，专辑墙与具体详情不读取隐藏100首', async t => {
-  const { useLocalAlbumBrowserPages } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
+  const { useLocalAlbumGallery } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
   const reads = { roots: 0, target: 0, detail: 0 }, trackReads: LocalLibraryQuery[] = []
   const api = { queryLocalLibraryTracks: async (query: LocalLibraryQuery) => { trackReads.push(query); return queryPage(query) },
     getLocalLibraryTrackDetail: async (trackId: string) => { reads.detail++; return trackDetail(Number(trackId.slice(-12)) - 1000) },
     listLocalLibraryRoots: async () => { reads.roots++; return [root] }, getLocalLibraryPlaybackTarget: async () => { reads.target++; return null },
   } as unknown as LocalLibraryPublicApi
-  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: {
+  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumGallery({ api: {
     queryAlbums: async request => ({ ...request, items: [], total: 0, hasMore: false,
       counts: Object.fromEntries(['all', ...localWorkbenchDto.LOCAL_ALBUM_STATUSES].map(filter => [filter, 0])) as localWorkbenchDto.LocalAlbumFilterCounts }),
     queryAlbumTracks: async () => { throw new Error('本例不读专辑详情') }, getArtwork: async () => { throw new Error('空专辑页不读封面') },
   } }))!
   const model = useLocalLibrary({ api, getSelectedZone: () => undefined, play: async () => { throw new Error('本例不点播') } })
   t.after(() => { model.dispose(); scope.stop() })
-  const f = await mounted(t, path.join(componentRoot, 'library/LocalLibraryView.vue'), { session: model, browser: vue.markRaw(pages.localLibrary), playbackState: null,
+  const f = await mounted(t, path.join(componentRoot, 'library/LocalLibraryView.vue'), { session: model, browser: vue.markRaw(pages), playbackState: null,
     viewMode: 'albums', selectedTrackId: null }, api)
   assert.equal(trackReads.length, 0); assert.deepEqual(reads, { roots: 1, target: 1, detail: 0 })
   await model.selectTrack(item(102).track.id); f.props.selectedTrackId = item(102).track.id; f.props.viewMode = 'tracks'; await f.settle()
@@ -582,8 +582,8 @@ function settingsUpdatedAncestor593(t: test.TestContext, environment: Record<str
   return component => ancestor ??= vue.defineComponent({ inheritAttrs: false, components: { SettingsView: component }, setup: () => state, render: module.exports.render })
 }
 
-test('009设置目录变化向上传递一次，失效两页原读范围且挂载和同状态轮询不追加刷新', async t => {
-  const { useLocalAlbumBrowserPages } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
+test('009设置目录变化向上传递一次，失效原画廊读取范围且挂载和同状态轮询不追加刷新', async t => {
+  const { useLocalAlbumGallery } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
   const settingsNavigation = await import('../src/renderer/src/composables/useSettingsNavigation.js')
   const zoneLifecycle = await import('../src/renderer/src/zone-lifecycle.js')
   type AlbumQuery = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumQuery
@@ -595,16 +595,16 @@ test('009设置目录变化向上传递一次，失效两页原读范围且挂�
     counts: { all: 1, 'missing-artwork': 0, 'missing-lyrics': 0, 'has-artwork': 1, 'cue-unsplit': 0, 'metadata-issue': 0, 'parse-failed': 0, 'loose-audio': 0, 'track-named-audio': 0 },
     items: [{ id: `edition-settings-${request.rootId}`, kind: 'edition', rootId: request.rootId!, editionId: id(300), title: `${request.query}原专辑`, artists: ['合成艺人'],
       year: '2000', versionLabel: '原发行', sourceLabel: '合成目录', trackCount: 3, representativeTrackId: id(1000), revision, artworkAvailable: true, statuses: ['has-artwork'] }] })
-  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: {
+  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumGallery({ api: {
     queryAlbums: request => { albumRequests.push({ ...request }); if (holdNext) { holdNext = false; return new Promise<AlbumPage>(resolve => { held = { request, resolve } }) } return Promise.resolve(albumPage(request)) },
     queryAlbumTracks: async () => { throw new Error('此事件链不得发详情请求') },
     getArtwork: async () => { throw new Error('此事件链不得申请图片') },
   } }))!
   t.after(() => scope.stop())
-  await pages.localLibrary.setScope({ query: '本地', rootId: id(1), filter: 'all' }); await pages.localLibrary.activate()
-  await pages.coverDrop.setScope({ query: '整理', rootId: id(2), filter: 'has-artwork' }); await pages.coverDrop.activate(); pages.coverDrop.deactivate()
-  assert.equal(albumRequests.length, 2)
-  assert.equal(pages.localLibrary.snapshot.value.stale, false); assert.equal(pages.coverDrop.snapshot.value.stale, false)
+  await pages.setScope({ query: '本地', rootId: id(1), filter: 'all' }); await pages.activate()
+  pages.deactivate()
+  assert.equal(albumRequests.length, 1)
+  assert.equal(pages.snapshot.value.stale, false)
   const api = { listLocalLibraryRoots: async () => { rootReads++; return rootPresent ? [{ ...root, availability, root: { ...root.root, revision } }] : [] },
     localLibraryScan: async (command: string) => { assert.equal(command, 'localScan.page', '设置读取不启动扫描或写操作'); return { offset: 0, limit: 200, total: accepted === '0' ? 0 : 1, hasMore: false,
       items: accepted === '0' ? [] : [{ schemaVersion: '1.2', jobId: id(70), datasetId: id(71), libraryRootId: root.root.id, sourceRootId: root.root.sourceRootId, rootRevision: revision,
@@ -617,7 +617,7 @@ test('009设置目录变化向上传递一次，失效两页原读范围且挂�
   const unrelated = { default: vue.defineComponent({ setup: () => () => vue.h('span') }) }
   const environment = { currentView: 'settings', appInfo: null, workbenchLibrary: undefined, authState: { status: 'idle' }, accountState: { status: 'missing' },
     zones: [], selectedZone: undefined, coreState: null, zoneLifecycleStatus: 'empty', selectedQuality: 'lossless', authError: false, accountError: null,
-    remoteCoreState: { status: 'idle' }, remoteAutoStart: false, remoteSshTarget: '', localLibrary: session, albumBrowser: pages.localLibrary, coverDropBrowser: pages.coverDrop }
+    remoteCoreState: { status: 'idle' }, remoteAutoStart: false, remoteSshTarget: '', localLibrary: session, albumBrowser: pages, coverDropBrowser: undefined }
   // 原节点的其他账户/播放/远端事件只保绑定，不属于此受控例；意外触发必须失败。
   Object.assign(environment, Object.fromEntries(['beginQrLogin', 'cancelQrLogin', 'logout', 'refreshAccountProfile', 'setSelectedQuality', 'selectZone', 'loadZones', 'navigate', 'startRemoteCore', 'stopRemoteCore', 'reconnectRemoteCore', 'updateRemoteAutoStart', 'updateRemoteSshTarget'].map(name => [name, () => { throw new Error('此受控设置事件不应触发其他业务') }])))
   // 此例保留没有工作台Owner的旧设置入口；执行真实Controller失败回读，再走App原刷新分支。
@@ -636,27 +636,24 @@ test('009设置目录变化向上传递一次，失效两页原读范围且挂�
   assert.equal(rootReads, 0); assert.equal(updates, 0); assert.equal(workspaceReads, 0)
   assert.equal(f.all().find(el => el.props.role === 'tab' && el.props['aria-selected'] === true)?.props['data-settings-category'], 'application')
   await f.click(f.all().find(el => el.type === 'button' && el.props.role === 'tab' && el.props['data-settings-category'] === 'library'))
-  assert.equal(rootReads, 1); assert.equal(trackReads, 0, '默认音乐库设置不逐曲读取'); assert.equal(updates, 0); assert.equal(albumRequests.length, 2, '原设置挂载不追加专辑查询')
+  assert.equal(rootReads, 1); assert.equal(trackReads, 0, '默认音乐库设置不逐曲读取'); assert.equal(updates, 0); assert.equal(albumRequests.length, 1, '原设置挂载不追加专辑查询')
   revision = '2'; await f.poll(); await Promise.all(pending)
   assert.equal(updates, 1); assert.equal(rootReads, 2); assert.equal(trackReads, 0); assert.equal(workspaceReads, 1)
-  assert.equal(pages.localLibrary.snapshot.value.stale, true); assert.equal(pages.coverDrop.snapshot.value.stale, true)
-  assert.equal(pages.localLibrary.snapshot.value.active, false); assert.equal(pages.coverDrop.snapshot.value.active, false)
-  assert.equal(albumRequests.length, 2, '失效不激活后台页面，也不主动登记或扫描')
-  assert.equal(pages.localLibrary.snapshot.value.items[0]!.revision, '1'); assert.equal(pages.coverDrop.snapshot.value.items[0]!.revision, '1')
-  await f.poll(); assert.equal(updates, 1, '同一设置事实不重复发送变化事件'); assert.equal(albumRequests.length, 2); assert.equal(workspaceReads, 1)
-  await pages.coverDrop.activate(); assert.equal(pages.coverDrop.snapshot.value.items[0]!.revision, '2')
-  assert.equal(pages.localLibrary.snapshot.value.items[0]!.revision, '1')
+  assert.equal(pages.snapshot.value.stale, true)
+  assert.equal(pages.snapshot.value.active, false)
+  assert.equal(albumRequests.length, 1, '失效不激活后台页面，也不主动登记或扫描')
+  assert.equal(pages.snapshot.value.items[0]!.revision, '1')
+  await f.poll(); assert.equal(updates, 1); assert.equal(albumRequests.length, 1); assert.equal(workspaceReads, 1)
+  await pages.activate()
+  assert.equal(pages.snapshot.value.items[0]!.revision, '2')
   revision = '3'; holdNext = true; await f.poll()
-  assert.equal(updates, 2); assert.equal(albumRequests.length, 4); assert.ok(held)
-  assert.deepEqual(held.request, { query: '整理', rootId: id(2), filter: 'has-artwork', offset: 0, limit: 100 })
-  assert.equal(pages.coverDrop.snapshot.value.refreshing, true); assert.equal(pages.localLibrary.snapshot.value.stale, true)
-  assert.equal(pages.coverDrop.snapshot.value.items[0]!.revision, '2', '原刷新未返回前继续保留原成功结果')
+  assert.equal(updates, 2); assert.equal(albumRequests.length, 3); assert.ok(held)
+  assert.deepEqual(held.request, { query: '本地', rootId: id(1), filter: 'all', offset: 0, limit: 100 })
+  assert.equal(pages.snapshot.value.refreshing, true)
+  assert.equal(pages.snapshot.value.items[0]!.revision, '2', '原刷新未返回前继续保留原成功结果')
   held.resolve(albumPage(held.request)); await Promise.all(pending)
-  assert.equal(pages.coverDrop.snapshot.value.items[0]!.revision, '3'); assert.equal(pages.coverDrop.snapshot.value.refreshing, false)
-  assert.equal(pages.localLibrary.snapshot.value.query, '本地'); assert.equal(pages.localLibrary.snapshot.value.rootId, id(1)); assert.equal(pages.localLibrary.snapshot.value.filter, 'all')
-  assert.equal(pages.coverDrop.snapshot.value.query, '整理'); assert.equal(pages.coverDrop.snapshot.value.rootId, id(2)); assert.equal(pages.coverDrop.snapshot.value.filter, 'has-artwork')
-  await pages.localLibrary.activate(); assert.equal(pages.localLibrary.snapshot.value.items[0]!.revision, '3')
-  assert.equal(pages.coverDrop.snapshot.value.active, false)
+  assert.equal(pages.snapshot.value.items[0]!.revision, '3'); assert.equal(pages.snapshot.value.refreshing, false)
+  assert.equal(pages.snapshot.value.query, '本地'); assert.equal(pages.snapshot.value.rootId, id(1)); assert.equal(pages.snapshot.value.filter, 'all')
   assert.equal(trackReads, 0, '设置轮询与目录更新不隐式展开逐曲找回')
   const beforeProgress = albumRequests.length
   accepted = '1'; await f.poll(); await Promise.all(pending)
@@ -698,135 +695,15 @@ test('设置音乐库默认不读逐曲或AI配置，手动找回按50首读取�
 })
 
 // 只验证原 App 读取入口的友好阶段提示；受控回调不代表真实 Owner、Native 或普通 App。
-test('009整理读取失败按原阶段回显，真实上下文未确认与换代不绑定且不泄露内部错误', async () => {
-  const { descriptor } = parse(readFileSync(path.resolve(componentRoot, '../App.vue'), 'utf8'))
-  const script = ts.createSourceFile('App.vue.ts', descriptor.scriptSetup!.content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-  const functions = ['loadWorkspace', 'captureWorkbenchTargets'].map(name => {
-    const found = script.statements.filter((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name)
-    assert.equal(found.length, 1); return found[0]!.getText(script)
-  })
-  const declarations = script.statements.filter(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'workspaceLoading'))
-  assert.equal(declarations.length, 1)
-  const code = ts.transpileModule(`${declarations[0]!.getText(script)}\n${functions.join('\n')}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-  type Failure = 'none' | 'capabilities' | 'library-read' | 'name-read' | 'ports' | 'capture' | 'open' | 'closed' | 'context' | 'context-null' | 'open-library' | 'held-capture'
-  const target = { albumKey: '原专辑', rootId: id(1), revision: '原修订' }, captured = { datasetId: id(90), snapshotId: '本次作者快照', albums: [{ album: { albumId: '原专辑', rootId: id(1) } }] }
-  function fixture(failure: Failure) {
-    const calls: string[] = [], rpc: { command: string; payload: unknown }[] = [], contexts: unknown[] = []
-    const entryError = vue.ref(''), opening = vue.ref(false), error = vue.ref('原错误保留'), isOpen = vue.ref(false), currentView = vue.ref('coverdrop'), readback = vue.shallowRef<typeof captured | null>(null)
-    let inspectedError = 0, rejectCapture!: (error: Error) => void, enterCapture!: () => void
-    const entered = new Promise<void>(resolve => { enterCapture = resolve }), held = new Promise<never>((_resolve, reject) => { rejectCapture = reject })
-    const privateError = Object.defineProperties(new Error(), { message: { get() { inspectedError++; return '合成内部原因 secret-marker' } }, stack: { get() { inspectedError++; throw new Error('不得读取内部stack') } } })
-    const fail = (stage: Failure): void => { if (failure === stage) throw privateError }
-    const environment = {
-      window: { musicBridge: { localWorkbenchCapabilities: async () => { calls.push('capabilities'); fail('capabilities'); return {} },
-        localLibraryManagement: async (command: string, payload: unknown) => { calls.push('capture'); rpc.push({ command, payload: structuredClone(payload) }); fail('capture'); if (failure === 'held-capture') { enterCapture(); return held } return captured } } },
-      workbenchLibrary: { state: vue.ref({ datasetId: id(90) }), selectedLibraryIds: vue.ref([id(1)]), read: async () => { calls.push('library-read'); fail('library-read'); return true },
-        readNameSettings: async () => { calls.push('name-read'); fail('name-read'); return true },
-        captureLibraries: async (roots?: readonly string[]) => { calls.push('context'); contexts.push(roots); fail('context'); return failure === 'context-null' ? null : { datasetId: id(90), lyricsLibraries: [] } } },
-      workbenchPorts: {}, createLocalWorkbenchRendererPorts: () => { calls.push('ports'); fail('ports'); return {} },
-      openOriginalMaintenance: () => { throw new Error('此受控入口不派发其他维护') }, maintenanceUiGeneration: 0,
-      currentView, coverDropViewRef: vue.ref(null), localMaintenanceAvailability: () => false, localMaintenanceOpened: () => false,
-      workbench: { isOpen, readback, error, openLibrary: () => { calls.push('open-library'); fail('open-library') },
-        open: async () => { calls.push('open'); fail('open'); isOpen.value = failure !== 'closed'; readback.value = failure === 'closed' ? null : captured } },
-      workbenchLyrics: { bind: () => { calls.push('lyrics-bind') } }, bindWorkbenchLyrics: () => { calls.push('bind') },
-      workbenchEntryError: entryError, workbenchOpening: opening, desktopReadReady: vue.ref(true),
-    }
-    const body = `const {window,workbenchLibrary,workbenchPorts,createLocalWorkbenchRendererPorts,openOriginalMaintenance,maintenanceUiGeneration,currentView,coverDropViewRef,localMaintenanceAvailability,localMaintenanceOpened,workbench,workbenchLyrics,bindWorkbenchLyrics,workbenchEntryError,workbenchOpening,desktopReadReady}=environment;\n${code}\nreturn {loadWorkspace,captureWorkbenchTargets,advance:()=>{workbenchOpenGeneration++}};`
-    const runtime = new Function('environment', body)(environment) as { loadWorkspace(): Promise<boolean>; captureWorkbenchTargets(intent: unknown): Promise<void>; advance(): void }
-    return { runtime, calls, rpc, contexts, entryError, opening, error, isOpen, entered, rejectCapture, privateError, inspected: () => inspectedError }
-  }
-  const initial = ['capabilities', 'library-read', 'name-read', 'ports']
-  const failures: [Failure, string, string[]][] = [
-    ['capabilities', '整理入口尚未就绪，尚未准备任何写入。请重新读取。', ['capabilities']],
-    ['library-read', '整理入口尚未就绪，尚未准备任何写入。请重新读取。', initial.slice(0, 3)],
-    ['name-read', '整理入口尚未就绪，尚未准备任何写入。请重新读取。', initial.slice(0, 3)],
-    ['ports', '整理入口尚未就绪，尚未准备任何写入。请重新读取。', initial],
-    ['capture', '完整专辑捕获未获确认，尚未准备任何写入。请重新读取。', [...initial, 'capture']],
-    ['open', '专辑工作区打开未获确认，尚未准备任何写入。请重新读取。', [...initial, 'capture', 'open']],
-    ['closed', '专辑工作区打开未获确认，尚未准备任何写入。请重新读取。', [...initial, 'capture', 'open']],
-  ]
-  for (const [failure, expected, sequence] of failures) {
-    const f = fixture(failure); await f.runtime.captureWorkbenchTargets({ action: 'overview', albums: [target] })
-    assert.equal(f.entryError.value, expected, failure); assert.equal(f.error.value, expected); assert.deepEqual(f.calls, sequence)
-    assert.equal(f.opening.value, false); assert.equal(f.inspected(), 0)
-    assert.doesNotMatch(f.entryError.value, /secret-marker|合成内部|stack|file:/u)
-    assert.equal(f.rpc.length, sequence.includes('capture') ? 1 : 0)
-  }
-  const whole = fixture('open-library'); await whole.runtime.captureWorkbenchTargets({ action: 'lyrics', albums: [] })
-  assert.match(whole.entryError.value, /^专辑工作区打开未获确认/u); assert.deepEqual(whole.calls, [...initial, 'open-library']); assert.equal(whole.rpc.length, 0)
-  for (const albums of [[target], [target, { ...target, albumKey: '另一原专辑' }]]) {
-    const f = fixture('none'); await f.runtime.captureWorkbenchTargets({ action: 'overview', albums })
-    assert.equal(f.entryError.value, ''); assert.deepEqual(f.calls, [...initial, 'capture', 'open', 'bind'])
-    assert.deepEqual(f.rpc, [{ command: albums.length === 1 ? 'library.album.capture' : 'library.albums.capture', payload: albums.length === 1 ? { albumId: target.albumKey, rootId: target.rootId, revision: target.revision }
-      : { albums: albums.map(value => ({ albumId: value.albumKey, rootId: value.rootId, revision: value.revision })) } }])
-    assert.deepEqual(f.contexts, [], '打开专辑不隐式捕获整个根'); assert.equal(f.opening.value, false)
-  }
-  for (const failure of ['context', 'context-null'] as const) {
-    const f = fixture(failure); await f.runtime.captureWorkbenchTargets({ action: 'overview', albums: [] })
-    assert.match(f.entryError.value, /^音乐库读取未获确认/u); assert.equal(f.error.value, f.entryError.value, '有明确范围但未获确认时保留原context阶段错误')
-    assert.deepEqual(f.calls, [...initial, 'open-library', 'context'])
-    assert.equal(f.calls.includes('bind') || f.calls.includes('lyrics-bind'), false, 'null不使用已有捕获继续绑定')
-  }
-  const late = fixture('held-capture'), running = late.runtime.captureWorkbenchTargets({ action: 'overview', albums: [target] })
-  await late.entered; late.runtime.advance(); late.rejectCapture(late.privateError); await running
-  assert.equal(late.entryError.value, ''); assert.equal(late.error.value, '原错误保留'); assert.equal(late.inspected(), 0)
-  assert.deepEqual(late.calls, [...initial, 'capture']); assert.equal(late.rpc.length, 1, '换代不重发原请求')
-})
-
-test('009CoverDrop原刷新拒绝显示安全告警且保旧结果，只有手动重试追加同范围读取', async t => {
-  const { createLocalAlbumBrowserModel } = await import('../src/renderer/src/composables/application/local-library-browser/model.js')
-  type AlbumQuery = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumQuery
-  type AlbumPage = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumPage
-  type Snapshot = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumBrowserSnapshot
-  const requests: AlbumQuery[] = [], state = vue.shallowRef<Snapshot>()
-  let release!: (page: AlbumPage) => void
-  const page = (request: AlbumQuery, revision = '1'): AlbumPage => ({ ...request, total: 1, hasMore: false,
-    counts: { all: 1, 'missing-artwork': 0, 'missing-lyrics': 0, 'has-artwork': 0, 'cue-unsplit': 0, 'metadata-issue': 0, 'parse-failed': 0, 'loose-audio': 0, 'track-named-audio': 0 },
-    items: [{ id: 'refresh-error-original-album', kind: 'source-directory', rootId: id(1), editionId: null, title: '原成功专辑', artists: ['合成艺人'], year: null,
-      versionLabel: null, sourceLabel: '合成自有库', trackCount: 1, representativeTrackId: id(1000), revision, artworkAvailable: false, artworkState: 'unknown', statuses: [] }] })
-  const model = createLocalAlbumBrowserModel({ onChange: value => { state.value = value }, api: {
-    queryAlbums: async request => { requests.push({ ...request }); if (requests.length === 2) throw new Error('合成私有拒绝 secret-marker /private-only')
-      if (requests.length === 3) return new Promise<AlbumPage>(resolve => { release = resolve }); return page(request) },
-    queryAlbumTracks: async () => { throw new Error('刷新告警不得读取详情') }, getArtwork: async () => { throw new Error('刷新告警不得读取封面') },
-  } })
-  t.after(() => model.dispose()); state.value = model.getSnapshot(); await model.activate()
-  const success = model.getSnapshot(); assert.equal(success.total, 1); assert.equal(requests.length, 1)
-  const originalSource = readFileSync(path.join(componentRoot, 'library/CoverDropView.vue'), 'utf8'), { descriptor } = parse(originalSource)
-  const nodes: any[] = []
-  const visit = (node: any): void => { if (node?.type === 1 && node.tag === 'p' && node.props.some((prop: any) => prop.type === 7 && prop.name === 'if' && prop.exp?.content === 'state.refreshError || state.stale && state.refreshing')) nodes.push(node)
-    for (const child of node?.children ?? []) visit(child) }
-  visit(descriptor.template?.ast); assert.equal(nodes.length, 1, '只渲染实际CoverDrop完整告警节点，不复制文案或事件实现')
-  const compiled = compileTemplate({ id: 'coverdrop-refresh-error620', filename: 'CoverDropView.vue', source: nodes[0].loc.source })
-  assert.deepEqual(compiled.errors, [])
-  const module = { exports: {} as { render: (...args: any[]) => any } }
-  const code = ts.transpileModule(compiled.code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
-  new Function('require', 'module', 'exports', code)((name: string) => { assert.equal(name, 'vue'); return vue }, module, module.exports)
-  const retries: Promise<void>[] = [], browser = { refresh: () => { const work = model.refresh(); retries.push(work); return work } }
-  const fragment = vue.defineComponent({ setup: () => ({ state, browser }), render: module.exports.render })
-  // 沿原mounted宿主；仅实例化上述真实CD节点，不据此称完整CoverDrop/App/Owner挂载已验。
-  const f = await mounted(t, path.join(componentRoot, 'library/LocalLibraryView.vue'), {}, {}, {}, () => fragment)
-  assert.equal(requests.length, 1, '呈现告警节点不能启动额外读取'); assert.equal(f.all().filter(el => el.props.role === 'alert').length, 0)
-  await model.refresh(); await f.settle()
-  assert.equal(requests.length, 2); assert.equal(model.getSnapshot().stale, true); assert.equal(model.getSnapshot().loaded, true)
-  assert.equal(model.getSnapshot().items, success.items); assert.equal(model.getSnapshot().total, 1)
-  const alert = f.all().find(el => el.props.role === 'alert')!; assert.ok(alert)
-  assert.ok(f.text(alert).includes(model.getSnapshot().refreshError)); assert.doesNotMatch(f.text(), /secret-marker|private-only|Error:|stack/u)
-  const retry = f.all(alert).find(el => el.type === 'button' && f.text(el) === '重试读取')!; assert.ok(retry); assert.equal(retry.props.disabled, false)
-  await f.click(retry)
-  assert.equal(requests.length, 3); assert.deepEqual(requests[2], requests[0]); assert.equal(retries.length, 1)
-  assert.equal(model.getSnapshot().refreshing, true); assert.equal(retry.props.disabled, true)
-  assert.ok(f.all().includes(alert)); assert.ok(f.all().includes(retry), '原告警与按钮在重试中仍为真实Host节点')
-  assert.ok(f.text(alert).includes('正在重新读取专辑…'))
-  assert.equal(model.getSnapshot().items, success.items); assert.equal(model.getSnapshot().total, 1)
-  release(page(requests[2]!, '2')); await Promise.all(retries); await f.settle()
-  assert.equal(model.getSnapshot().stale, false); assert.equal(model.getSnapshot().refreshError, '')
-  assert.equal(model.getSnapshot().items[0]!.revision, '2'); assert.equal(model.getSnapshot().total, 1)
-  assert.equal(f.all().filter(el => el.props.role === 'alert').length, 0); assert.equal(requests.length, 3)
-  t.diagnostic('受控Vue原SFC告警片段与真实只读model行为；不运行Electron/DefaultOwner/普通App，不归因为619。')
+test('本地库只读链与旧工作台彻底解耦，不在浏览时激活第二入口', () => {
+  const source = readFileSync(new URL('../src/renderer/src/App.vue',import.meta.url),'utf8')
+  assert.doesNotMatch(source, /coverdrop|captureWorkbenchTargets|useLocalWorkbenchLyrics|inlineRepair|localWorkbenchCapabilities/i)
+  assert.equal(source.match(/useLocalAlbumGallery\(/g)?.length, 1)
+  assert.match(source, /@organize-library="navigateSource\(\{ type: 'library-governance' \}\)"/)
 })
 
 test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点，回入复用七图压缩缓存', async t => {
-  const { useLocalAlbumBrowserPages } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
+  const { useLocalAlbumGallery } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
   const { LOCAL_ALBUM_ARTWORK_CACHE_BYTES } = await import('../src/renderer/src/composables/application/local-library-browser/model.js')
   type Album = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumSummary
   type AlbumQuery = import('../src/renderer/src/composables/application/local-library-browser/types.js').LocalAlbumQuery
@@ -864,7 +741,7 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   const queries: AlbumQuery[] = [], artworkRequests: ArtworkRequest[] = [], detailRequests: TrackQuery[] = [], publications: unknown[] = [], trace: unknown[] = []
   const heldArtwork: { request: ArtworkRequest; resolve(reply: ArtworkReply): void }[] = []
   let holdArtwork = false
-  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: {
+  const scope = vue.effectScope(), pages = scope.run(() => useLocalAlbumGallery({ api: {
     queryAlbums: request => { queries.push({ ...request }); return Promise.resolve(albumPage(request)) },
     queryAlbumTracks: async request => { detailRequests.push({ ...request }); return trackPage(request) },
     getArtwork: request => { artworkRequests.push({ ...request }); return holdArtwork ? new Promise<ArtworkReply>(resolve => heldArtwork.push({ request: { ...request }, resolve })) : Promise.resolve({ ...request, image, grid }) },
@@ -885,7 +762,7 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   new Function('require', 'module', 'exports', compiled)((name: string) => { assert.equal(name, 'vue'); return vue }, rendered, rendered.exports)
   let ancestor: import('vue').Component | undefined
   const wrap = (component: import('vue').Component) => ancestor ??= vue.defineComponent({ inheritAttrs: false, components: { LocalLibraryView: component }, setup: () => ({ showPage }), render: rendered.exports.render })
-  const f = await mounted(t, path.join(componentRoot, 'library/LocalLibraryView.vue'), { session, browser: vue.markRaw(pages.localLibrary), playbackState: null,
+  const f = await mounted(t, path.join(componentRoot, 'library/LocalLibraryView.vue'), { session, browser: vue.markRaw(pages), playbackState: null,
     externalSessionLifecycle: true, externalMaintenanceDialogs: true, externalRelocationDialog: true, viewMode: 'albums' }, api, {}, wrap)
   t.after(async () => {
     t.diagnostic(JSON.stringify({ scope: '正式LocalLibraryView/Browser/Grid/pages与父v-if、合成Host；不含App watcher、Owner/Core或Chromium解码', imageSha256: info.sha256, trace, publications }))
@@ -899,9 +776,9 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
     return element.isConnected
   }
   const record = (phase: string) => {
-    const state = pages.localLibrary.snapshot.value
+    const state = pages.snapshot.value
     trace.push({ phase, mountedViews: f.all().filter(element => element.props['data-testid'] === 'local-library-view').length, active: state.active,
-      selectedAlbum: state.selectedAlbum?.id ?? null, epoch: state.artworkInvalidation?.epoch ?? 0, usage: pages.localLibrary.getArtworkCacheUsage(),
+      selectedAlbum: state.selectedAlbum?.id ?? null, epoch: state.artworkInvalidation?.epoch ?? 0, usage: pages.getArtworkCacheUsage(),
       queries: queries.map(request => ({ ...request })), artworkRequests: artworkRequests.map(request => ({ ...request })), imageErrors: [...f.imageErrors],
       albums: state.items.map(value => { const card = cardFor(value), images = card ? f.all(card).filter(element => element.type === 'img') : []
         return { ...requestFor(value), artworkStatus: state.artwork[value.id]?.status ?? 'idle', imageCount: images.length,
@@ -909,11 +786,11 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   }
   const assertReadyGallery = (phase: string) => {
     record(phase)
-    const state = pages.localLibrary.snapshot.value
+    const state = pages.snapshot.value
     assert.equal(state.active, true); assert.equal(state.selectedAlbum, null); assert.equal(state.status, 'ready')
     assert.equal(f.all().filter(element => element.props['data-testid'] === 'local-library-view').length, 1)
     assert.equal(f.all().filter(element => element.props['data-testid'] === 'local-album-browser').length, 1, '必须挂正式Browser')
-    assert.deepEqual(pages.localLibrary.getArtworkCacheUsage(), { entries: 7, bytes: expectedBytes, running: 0, queued: 0 })
+    assert.deepEqual(pages.getArtworkCacheUsage(), { entries: 7, bytes: expectedBytes, running: 0, queued: 0 })
     for (const value of values) {
       assert.equal(state.artwork[value.id]?.status, 'ready'); assert.equal(state.artwork[value.id]?.dataUrl, grid.dataUrl)
       assert.deepEqual(state.artwork[value.id]?.grid, grid)
@@ -929,23 +806,23 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   assert.deepEqual(artworkRequests, gridRequests); assert.equal(queries.length, 1)
   await f.click(cardFor(values[0]!))
   record('详情保留七图')
-  assert.equal(pages.localLibrary.snapshot.value.selectedAlbum?.id, values[0]!.id); assert.equal(pages.localLibrary.snapshot.value.detailStatus, 'ready')
+  assert.equal(pages.snapshot.value.selectedAlbum?.id, values[0]!.id); assert.equal(pages.snapshot.value.detailStatus, 'ready')
   const detail = f.all().find(element => element.matches('.local-album-detail')); assert.ok(detail)
   assert.equal(f.all(detail).find(element => element.type === 'img')?.props.src, image.display.dataUrl, '详情继续使用原display，离页前不能被grid替换')
-  const previousEpoch = pages.localLibrary.snapshot.value.artworkInvalidation?.epoch ?? 0
+  const previousEpoch = pages.snapshot.value.artworkInvalidation?.epoch ?? 0
   showPage.value = false; await f.settle()
   record('父v-if卸载后压缩缓存保留')
   assert.equal(f.all().filter(element => element.props['data-testid'] === 'local-library-view').length, 0)
-  assert.equal(pages.localLibrary.snapshot.value.active, false); assert.equal(pages.localLibrary.snapshot.value.selectedAlbum?.id, values[0]!.id)
+  assert.equal(pages.snapshot.value.active, false); assert.equal(pages.snapshot.value.selectedAlbum?.id, values[0]!.id)
   assert.equal(f.all().filter(element => element.type === 'img').length, 0, '离页实际卸载所有图片显示节点')
-  assert.deepEqual(pages.localLibrary.getArtworkCacheUsage(), { entries: 7, bytes: expectedBytes, running: 0, queued: 0 })
-  assert.equal(pages.localLibrary.snapshot.value.artworkInvalidation?.epoch ?? 0, previousEpoch, '普通离页不伪造封面失效')
+  assert.deepEqual(pages.getArtworkCacheUsage(), { entries: 7, bytes: expectedBytes, running: 0, queued: 0 })
+  assert.equal(pages.snapshot.value.artworkInvalidation?.epoch ?? 0, previousEpoch, '普通离页不伪造封面失效')
   holdArtwork = true; showPage.value = true; await f.settle()
   record('回入详情等待原读取')
-  assert.equal(pages.localLibrary.snapshot.value.active, true)
+  assert.equal(pages.snapshot.value.active, true)
   assert.equal(queries.length, 1, '正式pages回入复用已完成目录，不额外刷新相同元数据')
-  assert.equal(pages.localLibrary.snapshot.value.selectedAlbum?.id, values[0]!.id)
-  assert.equal(pages.localLibrary.snapshot.value.artwork[values[0]!.id]?.status, 'ready', '回入详情沿原身份复用压缩副本')
+  assert.equal(pages.snapshot.value.selectedAlbum?.id, values[0]!.id)
+  assert.equal(pages.snapshot.value.artwork[values[0]!.id]?.status, 'ready', '回入详情沿原身份复用压缩副本')
   const returnedDetail = f.all().find(element => element.matches('.local-album-detail')); assert.ok(returnedDetail)
   assert.equal(f.all(returnedDetail).find(element => element.type === 'img')?.props.src, grid.dataUrl, '离页释放单项高清，回入等待高清期间复用原grid')
   assert.equal(heldArtwork.length, 1, '只补所选详情高清，不重读七张画廊小图')
@@ -953,13 +830,13 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   pendingDetail.resolve({ ...pendingDetail.request, image, grid }); await f.settle()
   assert.equal(f.all(returnedDetail).find(element => element.type === 'img')?.props.src, image.display.dataUrl)
   const withDetail = expectedBytes + (image.display.dataUrl.length + grid.dataUrl.length) * 2
-  assert.deepEqual(pages.localLibrary.getArtworkCacheUsage(), { entries: 7, bytes: withDetail, running: 0, queued: 0 })
+  assert.deepEqual(pages.getArtworkCacheUsage(), { entries: 7, bytes: withDetail, running: 0, queued: 0 })
   assert.ok(withDetail < LOCAL_ALBUM_ARTWORK_CACHE_BYTES / 2, '临时单项高清也不扩大原单页共享预算边界')
   await f.click(f.all().find(element => element.type === 'button' && f.text(element).trim() === '本地专辑'))
   record('回入返回首页立即复用七图')
-  const waiting = pages.localLibrary.getArtworkCacheUsage()
+  const waiting = pages.getArtworkCacheUsage()
   assert.deepEqual(waiting, { entries: 7, bytes: expectedBytes, running: 0, queued: 0 })
-  assert.ok(values.every(value => pages.localLibrary.snapshot.value.artwork[value.id]?.status === 'ready'))
+  assert.ok(values.every(value => pages.snapshot.value.artwork[value.id]?.status === 'ready'))
   assert.deepEqual(artworkRequests, [...gridRequests, requestFor(values[0]!), requestFor(values[0]!)])
   assert.equal(heldArtwork.length, 0)
   holdArtwork = false
@@ -967,5 +844,5 @@ test('1132返回封面：正式LocalLibraryView父v-if卸载释放显示节点�
   assert.deepEqual(artworkRequests.filter(request => request.variant === 'grid'), gridRequests, '同来源同修订的七张紧凑grid回入零补载')
   assert.equal(artworkRequests.length, values.length + 2, '只在打开和回入所选详情时分别读取一次高清')
   assert.equal(heldArtwork.length, 0); assert.equal(queries.length, 1); assert.equal(detailRequests.length, 1)
-  assert.equal(pages.coverDrop.snapshot.value.active, false); assert.equal(pages.coverDrop.getArtworkCacheUsage().entries, 0)
+  assert.equal('coverDrop' in pages, false)
 })

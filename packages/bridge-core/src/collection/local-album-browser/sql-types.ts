@@ -40,7 +40,7 @@ export interface LocalAlbumSqlMobileQuery {
 export interface LocalAlbumSqlMobileRow { album: LocalAlbumSummary; groupHash: string; artworkSourceRevision: string; member: LocalAlbumGroupMember | null }
 export interface LocalAlbumSqlMobilePage { revision: string; total: number; items: readonly LocalAlbumSqlMobileRow[] }
 /** 私有读取策略；完整捕获只复用有效缓存，冷读保留原问题与拒收SQL。 */
-export interface LocalAlbumSqlIssueReadOptions { buildDerivedIndex?: boolean }
+export interface LocalAlbumSqlIssueReadOptions { buildDerivedIndex?: boolean; anchorTrackId?: string }
 export interface LocalAlbumSqlIssuePage { total: number; items: readonly LocalAlbumIssue[]; rejectedTotal: number; rejectedFiles: readonly { relative: string; revision: string }[] }
 export interface LocalAlbumSqlCueStored { id: string; sidecarId: string; libraryRootId: string; sourceRootId: string; rootRevision: string; item: LocalCuePreparedItem }
 /** 派生API包独立预算；仅含当页≤200张公开卡片及完整counts，不套用原64KiB源行限制。 */
@@ -70,7 +70,7 @@ export interface LocalAlbumSqlPort {
   privateAlbumBrowserQuery(request: LocalAlbumQuery, scope: LocalAlbumSqlScope): LocalAlbumPage
   privateAlbumBrowserBackgroundCandidates(request: LocalAlbumBackgroundCandidateQuery, scope: LocalAlbumSqlScope): LocalAlbumBackgroundCandidatePage
   privateAlbumBrowserMobile(request: LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope): LocalAlbumSqlMobilePage
-  privateAlbumBrowserMembers(request: LocalAlbumTrackQuery, scope: LocalAlbumSqlScope): LocalAlbumSqlMemberPage
+  privateAlbumBrowserMembers(request: LocalAlbumTrackQuery, scope: LocalAlbumSqlScope, anchorTrackId?: string): LocalAlbumSqlMemberPage
   privateAlbumBrowserIssues(request: LocalAlbumTrackQuery, scope: LocalAlbumSqlScope, readOptions?: LocalAlbumSqlIssueReadOptions): LocalAlbumSqlIssuePage
   privateAlbumBrowserArtwork(request: LocalAlbumArtworkRequest, scope: LocalAlbumSqlScope): LocalAlbumArtworkReadContext
 }

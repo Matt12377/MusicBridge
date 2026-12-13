@@ -23,6 +23,7 @@ export interface LocalLibraryOptions {
   play: (request: LocalPlayRequest) => Promise<LocalPlayAccepted | LocalSourceUnsupported>
   readPlayReceipt?: (request:LocalPlayRequest) => Promise<LocalPlayReceipt>
   getPlaybackSnapshot?: () => import('@music-bridge/contracts').PlaybackSnapshot | null
+  getDisplayedPlaybackItem?: (trackId: string) => import('@music-bridge/contracts').LocalLibraryTrackDetail | null
   getPlaybackAlbum?: () => import('@music-bridge/contracts').LocalAlbumSummary | null
 }
 export function localLibraryTrackPresentation(item: LocalLibraryTrackSummary): TrackSummary {
@@ -60,9 +61,12 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
   // 仅供显示关联的最近真实工作库读身份；不作为Source、Owner或点播许可。
   const displayDatasetId = shallowRef<string | null>(null)
   const unconfirmedPlay = shallowRef<LocalPlayRequest | null>(null)
-  let resolvedPlay: LocalPlayRequest | null = null
+  const resolvedPlay = shallowRef<LocalPlayRequest | null>(null)
+  const blockedPlayMessage = '原点播的结果尚未闭合，暂不新增点播。请点「核对原点播」查看结果。'
+  const uncertainPlayMessage = '点播结果未获确认，请点「核对原点播」。核对不会重复播放。'
+  const needsPlayCheck = computed(() => !!unconfirmedPlay.value || lastPlay.value?.outcome === 'unknown' && !hasResolvedPlay(lastPlay.value.request))
   const canReadOriginalPlay=computed(()=>!!lastPlay.value && (typeof options.readPlayReceipt==='function' || typeof options.api.getLocalLibraryPlayReceipt==='function'))
-  const rejectionMessage:Record<LocalPlayRejection,string>={REQUEST_REJECTED:'原点播请求已拒绝，请刷新曲目与播放目标后核对。',TARGET_UNAVAILABLE:'原请求的 Roon 播放目标不可用，请核对连接与设备选择。',SOURCE_UNAVAILABLE:'原请求的来源准备失败，请核对目录与具体曲目。',MEDIA_ERROR:'Roon 已报告原媒体错误，请查看本次诊断。',ROON_TIMEOUT:'原启动请求已超时，请查看本次 Roon 阶段诊断。',INTERNAL_ERROR:'原请求处理失败，请导出本次诊断。'}
+  const rejectionMessage:Record<LocalPlayRejection,string>={REQUEST_REJECTED:'原点播请求已拒绝，可以重新点歌。若仍失败，请重新打开专辑并检查播放设备。',TARGET_UNAVAILABLE:'原请求的 Roon 播放目标不可用，请核对连接与设备选择。',SOURCE_UNAVAILABLE:'原请求的来源准备失败，请核对目录与具体曲目。',MEDIA_ERROR:'Roon 已报告原媒体错误，请查看本次诊断。',ROON_TIMEOUT:'原启动请求已超时，请查看本次 Roon 阶段诊断。',INTERNAL_ERROR:'原请求处理失败，请导出本次诊断。'}
   type Pending<R> = { request: R; datasetId: string | null; generation: number; trackId: string | null; confirmed: 'succeeded' | 'rejected' | null }
   let overrideBinding: Pending<LocalCatalogCommandPayloads['localCatalog.overrideMetadata']> | null = null
   const pendingRelocation = shallowRef<Pending<LocalRelocationConfirm> | null>(null)
@@ -322,14 +326,21 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
       const album=action==='PLAY_NOW'?options.getPlaybackAlbum?.()??null:null
       if(album&&!isLocalAlbumSummary(album))throw new Error('专辑选择失效')
       const albumIdentity=album?JSON.stringify([album.id,album.rootId,album.revision,album.kind,album.editionId,album.trackCount]):null
+      // 界面只提供刚显示的意图。原作者仍须按库、发行、根和文件修订核验后才能派发。
+      const shown = album ? options.getDisplayedPlaybackItem?.(trackId) : null
+      const trustedView = shown && isLocalLibraryTrackDetail(shown) && shown.track.id === trackId
+        && shown.asset.libraryRootId === album?.rootId && rootsLoaded.value && !rootsError.value
+        && roots.value.some(r => r.root.id === shown.asset.libraryRootId && r.availability === 'ONLINE'
+          && r.root.revision === shown.asset.rootRevision && r.root.sourceRootId === shown.asset.sourceRootId)
       const [current, currentTarget, currentRoots] = await Promise.all([
-        traceLocalPlaybackStep('detail', () => options.api.getLocalLibraryTrackDetail(trackId)),
+        traceLocalPlaybackStep('detail', () => trustedView ? Promise.resolve(shown) : options.api.getLocalLibraryTrackDetail(trackId)),
         traceLocalPlaybackStep('target', () => options.api.getLocalLibraryPlaybackTarget()),
-        traceLocalPlaybackStep('roots', () => options.api.listLocalLibraryRoots()),
+        traceLocalPlaybackStep('roots', () => trustedView ? Promise.resolve(roots.value) : options.api.listLocalLibraryRoots()),
       ])
       if (!active || disposed || generation !== actionGeneration) return
       if (!isLocalLibraryTrackDetail(current) || current.track.id !== trackId) throw new Error('曲目选择失效')
-      roots.value = currentRoots; target.value = currentTarget
+      if (!trustedView) { roots.value = currentRoots; rootsLoaded.value = true; rootsError.value = '' }
+      target.value = currentTarget
       const zone = options.getSelectedZone(), root = currentRoots.find(v => v.root.id === current.asset.libraryRootId)
       if (!currentTarget || !isLocalPlayTarget(currentTarget) || !zone || zone.zoneId !== currentTarget.zone_id) { actionError.value = '请先在原播放器中选择可用的 Roon Zone，再明确点播。'; return }
       if (!root || root.availability !== 'ONLINE') { actionError.value = '源目录离线或许可已撤销，请先恢复或重新关联目录；曲目与收藏保留。'; return }
@@ -348,7 +359,7 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
       if (playSubmissionBlocked(action)) return
       const request: LocalPlayRequest = { schema_version: '1.2', request_id: crypto.randomUUID(), route: 'roon_audio_input', source_kind: 'local_file', local_track_id: current.track.id, asset_id: current.asset.id, expected_asset_revision: current.asset.fileRevision, target: { ...currentTarget }, action,...(albumSelection?{album:albumSelection}:{}) }
       dispatchedRequest = request
-      resolvedPlay = null
+      resolvedPlay.value = null
       lastPlay.value = { request, result: null, outcome: 'pending' }
       const result = await traceLocalPlaybackStep('submit', () => options.play(request))
       if (disposed || lastPlay.value?.request.request_id !== request.request_id) return
@@ -359,21 +370,25 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
         && !hasResolvedPlay(request)) unconfirmedPlay.value = request
       if (active && generation === actionGeneration && result.status === 'unsupported') actionError.value = result.reason === 'LOCAL_SEGMENT_UNSUPPORTED' ? '当前段落尚不支持原文件直送。' : '当前连接尚不支持本地原文件直送，请检查 Roon 目标与播放连接。'
     } catch (error) {
-      const rejected=error instanceof Error && /^(?:Error invoking remote method 'localLibrary:request': Error: )?\[(?:LOCAL_PLAY_REJECTED|INVENTORY_CONFLICT|INVALID_IPC_REQUEST)\]/u.test(error.message)
+      const notSent = error instanceof Error && 'outcome' in error && error.outcome === 'not-sent'
+      const rejected=notSent || error instanceof Error && /^(?:Error invoking remote method 'localLibrary:request': Error: )?\[(?:LOCAL_PLAY_REJECTED|INVENTORY_CONFLICT|INVALID_IPC_REQUEST)\]/u.test(error.message)
       if (!disposed && dispatchedRequest && lastPlay.value?.request.request_id === dispatchedRequest.request_id && lastPlay.value.outcome === 'pending') lastPlay.value = { ...lastPlay.value, outcome: rejected?'rejected':'unknown',...(rejected?{failure:'REQUEST_REJECTED' as const}:{}) }
       if (!disposed && dispatchedRequest?.action === 'PLAY_NOW' && !rejected && !hasResolvedPlay(dispatchedRequest)) unconfirmedPlay.value = dispatchedRequest
-      if (!disposed && active && generation === actionGeneration) actionError.value = !dispatchedRequest?'点播尚未派发，曲目或目录信息读取失败，请刷新后核对。':rejected?rejectionMessage.REQUEST_REJECTED:'点播结果未获确认，请使用“核对原点播”读取原回执，并查看原播放器与队列状态。'
+      if (!disposed && active && generation === actionGeneration) actionError.value = !dispatchedRequest?'点播尚未派发，曲目或目录信息读取失败，请刷新后核对。'
+        :notSent?'播放器正在同步，尚未发出点播。可以稍后再点一次。'
+        :rejected?rejectionMessage.REQUEST_REJECTED:uncertainPlayMessage
     }
     finally { actionBusy.value = false }
   }
   function hasResolvedPlay(request: LocalPlayRequest): boolean {
-    return resolvedPlay !== null && JSON.stringify(resolvedPlay) === JSON.stringify(request)
+    return resolvedPlay.value !== null && JSON.stringify(resolvedPlay.value) === JSON.stringify(request)
   }
   function consumePlaybackObservation(snapshot: import('@music-bridge/contracts').PlaybackSnapshot | null): void {
     const original = unconfirmedPlay.value ?? lastPlay.value?.request
     if (disposed || !original || !localPlaySubmissionResolved(snapshot, original)) return
-    resolvedPlay = structuredClone(original)
+    resolvedPlay.value = structuredClone(original)
     if (unconfirmedPlay.value?.request_id === original.request_id) unconfirmedPlay.value = null
+    if (actionError.value === blockedPlayMessage || actionError.value === uncertainPlayMessage) actionError.value = ''
   }
   function playSubmissionBlocked(action: LocalPlayAction): boolean {
     const snapshot = options.getPlaybackSnapshot?.() ?? null
@@ -381,7 +396,7 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
     const unresolvedReceipt = lastPlay.value?.outcome === 'unknown'
       && !hasResolvedPlay(lastPlay.value.request)
     if (unconfirmedPlay.value || unresolvedReceipt || action === 'PLAY_NOW' && localPlaybackSubmissionUnconfirmed(snapshot)) {
-      actionError.value = '原点播受理与播放确认尚未闭合，请使用“核对原点播”读取原回执并核对 Roon；暂不新增点播。'
+      actionError.value = blockedPlayMessage
       return true
     }
     return false
@@ -481,7 +496,7 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
     || organizer.confirming.value || organizer.undoing.value || organizer.cancelling.value || organizer.unknown.value
     || artwork.applying.value || artwork.creating.value || !!artwork.pendingApply.value || !!artwork.pendingEdition.value || !!pendingOverride.value || relocationUnknown.value)
   return { displayDatasetId: readonly(displayDatasetId), maintenanceLocked, query, rootId, total, scrollTop, loaded, loading, stale, error, roots, rootsLoaded, rootsError, target, targetLabel, rangeWindow, tracks, cachePageCount,
-    selectedId, detail, detailLoading, detailStale, detailError, detailReturnTarget, selectedRoot, actionBusy, actionError, titleDraft, pendingOverride, lastPlay,canReadOriginalPlay,readOriginalPlay,
+    selectedId, detail, detailLoading, detailStale, detailError, detailReturnTarget, selectedRoot, actionBusy, actionError, titleDraft, pendingOverride, lastPlay,canReadOriginalPlay,needsPlayCheck,readOriginalPlay,
     candidates, relocationSelection, relocationConfirmed, relocationUnknown, pendingRelocation,
     artwork, detailArtwork, organizer, sourceWrites, relocationPlans, selectionMode, selectedTrackIds, selectionError, toggleTrackSelection, clearTrackSelection, openRelocationTrack, openRelocationBatch, openRelocationTracks,
     activate, suspend, dispose, refresh, refreshContext, observeOutbox, search, ensureRange, selectTrack, closeDetail, playTrack, saveTitle, locateSelected, confirmCandidate }

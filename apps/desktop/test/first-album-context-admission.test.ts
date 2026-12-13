@@ -7,7 +7,7 @@ import { effectScope, nextTick, ref, shallowRef, watch } from 'vue'
 import { logLibraryOperation } from '../../../packages/bridge-core/src/shared/library-operation-log.js'
 import * as contracts from '@music-bridge/contracts'
 import { useLocalWorkbenchLibrary } from '../src/renderer/src/composables/application/local-library-workbench/library.js'
-import { useLocalAlbumBrowserPages } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
+import { useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import { useLocalLibrary } from '../src/renderer/src/composables/application/useLocalLibrary.js'
 import { useStartupLibraryPreview } from '../src/renderer/src/composables/application/startup-library-preview.js'
 import { isCoreRuntimeStable } from '../src/renderer/src/core-readiness.js'
@@ -34,7 +34,7 @@ function sourceBlock() {
   const bindingStart = source.indexOf('const workbenchLibrary = useLocalWorkbenchLibrary('), bindingEnd = source.indexOf('\nconst { currentTrack } = useLocalPlaybackArtwork(', bindingStart)
   const start = source.indexOf('// 首扫原任务观察开始：'), end = source.indexOf('// 首扫原任务观察结束。', start)
   const queryStart = source.indexOf('async function queryLocalAlbumsWithFlow('), queryEnd = source.indexOf('\nasync function readLocalArtworkWithFlow', queryStart)
-  const workspaceStart = source.indexOf('async function loadWorkspace():'), workspaceEnd = source.indexOf('\nasync function captureWorkbenchTargets', workspaceStart)
+  const workspaceStart = source.indexOf('async function loadWorkspace():'), workspaceEnd = source.indexOf('\nfunction returnLocalMaintenanceFocus', workspaceStart)
   const navigationStart = source.indexOf('watch(currentView, (view, previous) => {'), navigationEnd = source.indexOf('\ninstallInitialScanObservationLifecycle()\n', navigationStart)
   const recoveryStart = source.indexOf('// 本地专辑首读恢复事件开始。'), recoveryEnd = source.indexOf('// 本地专辑首读恢复事件结束。', recoveryStart)
   for (const [a,b] of [[bindingStart,bindingEnd],[start,end],[queryStart,queryEnd],[workspaceStart,workspaceEnd],[navigationStart,navigationEnd],[recoveryStart,recoveryEnd]]) assert.ok(a >= 0 && b > a, '执行当前App实际接线，不能退回复制实现')
@@ -163,12 +163,12 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     addEventListener: (name: string, callback: () => void) => { listeners.set(name, callback) }, removeEventListener: (name: string) => { listeners.delete(name) } }
   const setTimeout = (callback: () => void, delay: number) => { assert.ok(delay > 0 && delay <= 15_000); const timer = ++nextTimer; timers.set(timer, callback); timerDelays.set(timer, delay); maxTimers = Math.max(maxTimers, timers.size); return timer }
   const clearTimeout = (timer: number | undefined) => { if (timer !== undefined) { timers.delete(timer); timerDelays.delete(timer) } }
-  let pages!: ReturnType<typeof useLocalAlbumBrowserPages>, host: any
+  let pages!: ReturnType<typeof useLocalAlbumGallery>, host: any
   scope.run(() => {
-    pages = useLocalAlbumBrowserPages({ api: { ...rawModelApi, queryAlbums: request => host.queryLocalAlbumsWithFlow(request),
+    pages = useLocalAlbumGallery({ api: { ...rawModelApi, queryAlbums: request => host.queryLocalAlbumsWithFlow(request),
       ...(options.progressive ? { queryVersionedAlbums: (request: contracts.LocalAlbumQuery) => host.queryLocalAlbumsVersionedWithFlow(request) } : {}),
     } })
-    const wrap = (page: typeof pages.localLibrary) => ({ ...page, invalidateArtwork: async () => { invalidations++; await page.invalidateArtwork() } })
+    const wrap = (page: typeof pages) => ({ ...page, invalidateArtwork: async () => { invalidations++; await page.invalidateArtwork() } })
     const parameters = ['window', 'watch', 'onMounted', 'onUnmounted', 'currentView', 'localWorkbenchDto', 'useLocalWorkbenchLibrary', 'localLibrary', 'workbenchLyrics', 'albumBrowser', 'coverDropBrowser', 'setTimeout', 'clearTimeout', 'shallowRef', 'ref', 'logLibraryOperation', 'remoteCoreState', 'isCoreRuntimeStable', 'Date', 'readLocalAlbumWithSafeTrace', 'coreState', 'desktopReadReady', 'startupFailed', 'useStartupLibraryPreview']
     // 仅隔离VM拦截原生finally入口，在真实尾微任务中投递请求；不改App区段或替代drain。
     const factory = options.drainTail ? runInNewContext(`(() => {
@@ -178,7 +178,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     })()`, { beforeDrainFinally: () => drainTail?.() }) : new Function(...parameters, sourceBlock())
     host = factory(
       window, watch, (callback: () => void) => mounts.push(callback), (callback: () => void) => unmounts.push(callback), currentView, contracts, useLocalWorkbenchLibrary,
-      localLibrary, workbenchLyrics, wrap(pages.localLibrary), wrap(pages.coverDrop), setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, async(action:()=>Promise<unknown>)=>action(), coreState, ref(true), ref(false), useStartupLibraryPreview)
+      localLibrary, workbenchLyrics, wrap(pages), undefined, setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, async(action:()=>Promise<unknown>)=>action(), coreState, ref(true), ref(false), useStartupLibraryPreview)
   })
   let destroyed = false
   const destroy = () => { if (destroyed) return; destroyed = true; for (const callback of unmounts) callback(); host.workbenchLibrary.dispose(); localLibrary.dispose(); scope.stop() }
@@ -192,7 +192,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     if (failures.length) throw new AggregateError(failures, '合成首扫夹具未完整收口', { cause: failures[0] })
   })
   for (const callback of mounts) callback()
-  const enter = async (view = 'local-library') => { currentView.value = view; if (view === 'local-library') await pages.localLibrary.activate(); else if (view === 'coverdrop') await pages.coverDrop.activate(); await drain() }
+  const enter = async (view = 'local-library') => { currentView.value = view; if (view === 'local-library') await pages.activate(); await drain() }
   const tick = async () => { assert.equal(timers.size, 1, '只允许一个待执行观察timer'); const [key, callback] = [...timers][0]!; now += timerDelays.get(key)!; timers.delete(key); timerDelays.delete(key); callback(); await drain() }
   const hold = (kind: 'nextRead' | 'nextGet' | 'nextQuery' | 'nextPage') => { const gate = deferred(); gates.push(gate); state[kind] = gate; return gate }
   const noWrites = () => assert.equal(calls.some(value => ['localScan.start', 'localScan.resume', 'localScan.prepareBatch', 'localScan.commitBatch', 'library.snapshot.retry', 'library.snapshot.load'].includes(value.command)), false)
@@ -211,11 +211,11 @@ test('版本化App首100张复用原首次页面准入，250张正在扫描时�
   await first.entered
   assert.deepEqual(contextCalls(f), { roots: 0, library: 0, outbox: 0, target: 0, capabilities: 0, scan: 0 })
   first.release(); await entering
-  assert.equal(f.pages.localLibrary.snapshot.value.items.length, 100); assert.equal(f.host.deferred(), false)
-  const tail = f.hold('nextQuery'), pending = f.pages.localLibrary.loadMore(); await tail.entered
-  assert.equal(f.state.phase, 'running'); assert.equal(f.pages.localLibrary.snapshot.value.items.length, 100)
-  tail.release(); await pending; assert.equal(f.pages.localLibrary.snapshot.value.items.length, 200)
-  await f.pages.localLibrary.loadMore(); assert.equal(f.pages.localLibrary.snapshot.value.items.length, 250)
+  assert.equal(f.pages.snapshot.value.items.length, 100); assert.equal(f.host.deferred(), false)
+  const tail = f.hold('nextQuery'), pending = f.pages.loadMore(); await tail.entered
+  assert.equal(f.state.phase, 'running'); assert.equal(f.pages.snapshot.value.items.length, 100)
+  tail.release(); await pending; assert.equal(f.pages.snapshot.value.items.length, 200)
+  await f.pages.loadMore(); assert.equal(f.pages.snapshot.value.items.length, 250)
   assert.deepEqual(f.galleryQueries.map(value => [value.offset, value.limit]), [[0, 100], [100, 100], [200, 100]])
   assert.equal(f.state.phase, 'running'); f.noWrites()
 })
@@ -227,7 +227,7 @@ test('版本化App仍拒收旧Core在途首屏，只有新代真实页可以放�
   assert.equal(f.host.deferred(), true)
   assert.deepEqual(contextCalls(f), { roots: 0, library: 0, outbox: 0, target: 0, capabilities: 0, scan: 0 })
   f.coreEvent('core.ready'); await entering; await f.drain()
-  assert.equal(f.host.deferred(), false); assert.equal(f.pages.localLibrary.snapshot.value.items.length, 7)
+  assert.equal(f.host.deferred(), false); assert.equal(f.pages.snapshot.value.items.length, 7)
   assert.ok(f.counters().rootsReads > 0); f.noWrites()
 })
 
@@ -238,7 +238,7 @@ test('FIRST_ALBUM_CONTEXT_GATE 首次真实页接受前零自动目录/工作台
   await f.host.observeInitialScan();await f.drain()
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   hold.release();await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);assert.equal(f.host.deferred(),false)
+  assert.equal(f.pages.snapshot.value.loaded,true);assert.equal(f.host.deferred(),false)
   assert.equal(f.localLibrary.rootsLoaded.value,true);assert.equal(f.localLibrary.rootsError.value,'')
   assert.ok(f.counters().rootsReads>0&&f.counters().libraryReads>0&&f.counters().outboxReads>0)
   assert.ok(f.calls.some(call=>call.command==='localScan.page'));f.noWrites()
@@ -246,24 +246,24 @@ test('FIRST_ALBUM_CONTEXT_GATE 首次真实页接受前零自动目录/工作台
 
 test('FIRST_ALBUM_CONTEXT_GATE 空专辑页也是成功证据，根状态仍由随后真实目录读取决定',async t=>{
   const f=await fixture(t,{total:0,rootPresent:true});await f.enter()
-  assert.equal(f.pages.localLibrary.snapshot.value.status,'empty');assert.equal(f.host.deferred(),false)
+  assert.equal(f.pages.snapshot.value.status,'empty');assert.equal(f.host.deferred(),false)
   assert.equal(f.localLibrary.rootsLoaded.value,true);assert.equal(f.localLibrary.roots.value[0]?.root.id,rootId)
   f.noWrites()
 })
 
 test('FIRST_ALBUM_CONTEXT_GATE 首页真实失败保留可见错误、不预读根；显式成功重读后再补目录',async t=>{
   const f=await fixture(t,{total:7});f.state.queryFailures=1;await f.enter()
-  assert.equal(f.pages.localLibrary.snapshot.value.status,'error');assert.ok(f.pages.localLibrary.snapshot.value.error)
+  assert.equal(f.pages.snapshot.value.status,'error');assert.ok(f.pages.snapshot.value.error)
   assert.equal(f.host.deferred(),true);assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
-  await f.pages.localLibrary.refresh();await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);assert.equal(f.host.deferred(),false)
+  await f.pages.refresh();await f.drain()
+  assert.equal(f.pages.snapshot.value.loaded,true);assert.equal(f.host.deferred(),false)
   assert.equal(f.localLibrary.rootsError.value,'');f.noWrites()
 })
 
 test('FIRST_ALBUM_CONTEXT_GATE 旧页离开后迟到不读取根，返回的新页真实完成才放行',async t=>{
   const f=await fixture(t,{total:7}),hold=f.hold('nextQuery'),oldEntry=f.enter();await hold.entered
   f.currentView.value='home';await nextTick();hold.release();await oldEntry;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,false)
+  assert.equal(f.pages.snapshot.value.loaded,false)
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   await f.enter();assert.equal(f.host.deferred(),false);assert.equal(f.localLibrary.rootsLoaded.value,true);f.noWrites()
 })
@@ -272,7 +272,7 @@ test('FIRST_ALBUM_CONTEXT_GATE 旧Core在途页不能放行新Core；新代首�
   const f=await fixture(t,{total:7}),oldHold=f.hold('nextQuery'),oldEntry=f.enter();await oldHold.entered
   f.coreEvent('core.health','starting');await nextTick()
   oldHold.release();await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  assert.equal(f.pages.snapshot.value.initialLoading,true);assert.equal(f.pages.snapshot.value.error,'')
   assert.equal(f.host.deferred(),true);assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   f.coreEvent('core.ready');await oldEntry;await f.drain()
   assert.equal(f.host.deferred(),false);assert.ok(f.counters().rootsReads>0);f.noWrites()
@@ -306,7 +306,7 @@ test('FIRST_ALBUM_CONTEXT_GATE 补读真实目录失败仍显示错误，响应w
 test('FIRST_ALBUM_CONTEXT_GATE pending写入期间页完成也不启动自动纯读，解除后真实补读且零mutation',async t=>{
   const f=await fixture(t,{total:7}),hold=f.hold('nextQuery'),entering=f.enter();await hold.entered
   f.host.workbenchLibrary.writing.value=true;hold.release();await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);assert.equal(f.host.deferred(),true)
+  assert.equal(f.pages.snapshot.value.loaded,true);assert.equal(f.host.deferred(),true)
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   f.host.workbenchLibrary.writing.value=false;await f.drain()
   assert.equal(f.host.deferred(),false);assert.equal(f.localLibrary.rootsLoaded.value,true)
@@ -336,7 +336,7 @@ test('FIRST_ALBUM_CONTEXT_GATE 非预期纯读拒绝真实传播，finally不自
   assert.equal(attempts,1,'异常finally不得自动发第二轮纯读')
   assert.equal(f.host.deferred(),true,'异常不能冒充已补齐上下文')
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
-  await f.pages.localLibrary.refresh();await f.drain()
+  await f.pages.refresh();await f.drain()
   assert.equal(attempts,2);assert.equal(f.host.deferred(),false);assert.equal(f.localLibrary.rootsLoaded.value,true);f.noWrites()
 })
 
@@ -344,40 +344,40 @@ test('FIRST_ALBUM_CONTEXT_GATE 非预期纯读拒绝真实传播，finally不自
 test('ALBUM_RUNTIME_ADMISSION 冷Core starting首入保持原loading且零IPC/错误，ready后仅派一次真实首页',async t=>{
   const f=await fixture(t,{total:7,runtime:'starting'}),entering=f.enter()
   await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.active,true)
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true);assert.equal(f.pages.localLibrary.snapshot.value.status,'loading')
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'');assert.equal(f.pages.localLibrary.snapshot.value.loaded,false)
+  assert.equal(f.pages.snapshot.value.active,true)
+  assert.equal(f.pages.snapshot.value.initialLoading,true);assert.equal(f.pages.snapshot.value.status,'loading')
+  assert.equal(f.pages.snapshot.value.error,'');assert.equal(f.pages.snapshot.value.loaded,false)
   assert.equal(f.galleryQueries.length,0);assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   f.coreEvent('core.health','starting');f.coreEvent('core.health','starting');await f.drain()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.error,'')
   f.coreEvent('core.ready');await entering;await f.drain()
-  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.loaded,true)
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'');assert.equal(f.host.deferred(),false)
+  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.loaded,true)
+  assert.equal(f.pages.snapshot.value.error,'');assert.equal(f.host.deferred(),false)
   f.coreEvent('core.health');f.coreEvent('core.health');await f.drain();assert.equal(f.galleryQueries.length,1);f.noWrites()
 })
 
 test('ALBUM_RUNTIME_ADMISSION runtime ready但remote切换仍零IPC，真实隧道稳定后才放行',async t=>{
   const f=await fixture(t,{total:7,runtime:'ready',remoteStatus:'reconnecting'}),entering=f.enter();await f.drain()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true)
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.initialLoading,true)
   f.coreEvent('core.health');await f.drain();assert.equal(f.galleryQueries.length,0)
   f.remoteCoreState.value={status:'starting'};await f.drain();assert.equal(f.galleryQueries.length,0)
   f.remoteCoreState.value={status:'ready'};await entering;await f.drain()
-  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);f.noWrites()
+  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.error,'')
+  assert.equal(f.pages.snapshot.value.loaded,true);f.noWrites()
 })
 
 test('ALBUM_RUNTIME_ADMISSION 等待时离页原Promise实际settle，迟到ready不派读、不覆盖错误；新entry只读一次',async t=>{
   const f=await fixture(t,{total:7,runtime:'starting'}),entering=f.enter();await f.drain()
   f.currentView.value='home';await nextTick();await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.active,false);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  assert.equal(f.pages.snapshot.value.active,false);assert.equal(f.pages.snapshot.value.error,'')
   f.coreEvent('core.ready');await f.drain();assert.equal(f.galleryQueries.length,0)
-  await f.enter();assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);f.noWrites()
+  await f.enter();assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.loaded,true);f.noWrites()
 })
 
 test('ALBUM_RUNTIME_ADMISSION pagehide先撤销原model再收口等待，关闭后ready不能派发或写error',async t=>{
   const f=await fixture(t,{total:7,runtime:'starting'}),entering=f.enter();await f.drain()
   assert.ok(f.listeners.has('pagehide'));f.listeners.get('pagehide')!();await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.active,false);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  assert.equal(f.pages.snapshot.value.active,false);assert.equal(f.pages.snapshot.value.error,'')
   f.coreEvent('core.ready');await f.drain();assert.equal(f.galleryQueries.length,0);f.noWrites()
 })
 
@@ -386,67 +386,67 @@ for(const oldOutcome of ['成功旧页','旧代NOT_READY'] as const)test(`ALBUM_
   if(oldOutcome==='旧代NOT_READY')f.state.queryFailures=1
   const entering=f.enter();await hold.entered;assert.equal(f.galleryQueries.length,1)
   f.coreEvent('core.health','starting');f.state.total=11;hold.release();await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,false);assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true)
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'');assert.equal(f.galleryQueries.length,1)
+  assert.equal(f.pages.snapshot.value.loaded,false);assert.equal(f.pages.snapshot.value.initialLoading,true)
+  assert.equal(f.pages.snapshot.value.error,'');assert.equal(f.galleryQueries.length,1)
   f.coreEvent('core.ready');await entering;await f.drain()
   assert.equal(f.galleryQueries.length,2);assert.equal(f.counters().maxQueries,1)
-  assert.equal(f.pages.localLibrary.snapshot.value.total,11);assert.equal(f.pages.localLibrary.snapshot.value.error,'');f.noWrites()
+  assert.equal(f.pages.snapshot.value.total,11);assert.equal(f.pages.snapshot.value.error,'');f.noWrites()
 })
 
 test('ALBUM_RUNTIME_ADMISSION ready同代的真实失败仍显示且仅一次，不靠watch无限重发',async t=>{
   const f=await fixture(t,{total:7});f.state.queryFailures=1;await f.enter()
-  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.status,'error')
-  assert.ok(f.pages.localLibrary.snapshot.value.error);assert.equal(f.host.deferred(),true)
+  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.status,'error')
+  assert.ok(f.pages.snapshot.value.error);assert.equal(f.host.deferred(),true)
   for(let count=0;count<8;count++)await nextTick();await f.drain();assert.equal(f.galleryQueries.length,1)
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0});f.noWrites()
 })
 
 test('ALBUM_RUNTIME_ADMISSION 未ready改变查询使旧等待settle且不报错，stable仅提交最新真实scope',async t=>{
   const f=await fixture(t,{total:7,runtime:'starting'}),entering=f.enter();await f.drain()
-  const changing=f.pages.localLibrary.setScope({query:'合成新查询',rootId:null,filter:'all'});await f.drain()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  const changing=f.pages.setScope({query:'合成新查询',rootId:null,filter:'all'});await f.drain()
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.error,'')
   f.coreEvent('core.ready');await Promise.all([entering,changing]);await f.drain()
   assert.equal(f.galleryQueries.length,1);assert.equal(f.galleryQueries[0]!.query,'合成新查询')
-  assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);assert.equal(f.pages.localLibrary.snapshot.value.error,'');f.noWrites()
+  assert.equal(f.pages.snapshot.value.loaded,true);assert.equal(f.pages.snapshot.value.error,'');f.noWrites()
 })
 
 
 for(const runtime of ['failed','stopped'] as const)test(`ALBUM_RUNTIME_TERMINAL ${runtime}且无切换必须走原错误并settle，不能永久loading`,async t=>{
   const f=await fixture(t,{total:7,runtime});await f.enter()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,false)
-  assert.equal(f.pages.localLibrary.snapshot.value.status,'error');assert.ok(f.pages.localLibrary.snapshot.value.error)
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.initialLoading,false)
+  assert.equal(f.pages.snapshot.value.status,'error');assert.ok(f.pages.snapshot.value.error)
   assert.deepEqual(contextCalls(f),{roots:0,library:0,outbox:0,target:0,capabilities:0,scan:0})
   f.coreEvent('core.health',runtime);await f.drain();assert.equal(f.galleryQueries.length,0)
   f.coreEvent('core.ready');await f.drain()
-  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.loaded,true)
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'');f.noWrites()
+  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.loaded,true)
+  assert.equal(f.pages.snapshot.value.error,'');f.noWrites()
 })
 
 for(const runtime of ['failed','stopped'] as const)test(`ALBUM_RUNTIME_TERMINAL ${runtime}但autoStart正在切换仍等待，真实新Core就绪后只派一次`,async t=>{
   const f=await fixture(t,{total:7,runtime,remoteStatus:'checking'}),entering=f.enter();await f.drain()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true)
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'')
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.initialLoading,true)
+  assert.equal(f.pages.snapshot.value.error,'')
   f.coreEvent('core.health',runtime);f.remoteCoreState.value={status:'starting'};await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.error,'');assert.equal(f.galleryQueries.length,0)
+  assert.equal(f.pages.snapshot.value.error,'');assert.equal(f.galleryQueries.length,0)
   f.coreEvent('core.health','starting');f.remoteCoreState.value={status:'ready'};await f.drain()
-  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true)
+  assert.equal(f.galleryQueries.length,0);assert.equal(f.pages.snapshot.value.initialLoading,true)
   f.coreEvent('core.ready');await entering;await f.drain()
-  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.localLibrary.snapshot.value.loaded,true);f.noWrites()
+  assert.equal(f.galleryQueries.length,1);assert.equal(f.pages.snapshot.value.loaded,true);f.noWrites()
 })
 
 test('ALBUM_RUNTIME_TERMINAL starting等待中收到真实failed必须立即settle为错误，重复失败事件不派读',async t=>{
   const f=await fixture(t,{total:7,runtime:'starting'}),entering=f.enter();await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true);assert.equal(f.galleryQueries.length,0)
+  assert.equal(f.pages.snapshot.value.initialLoading,true);assert.equal(f.galleryQueries.length,0)
   f.coreEvent('core.health','failed');await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,false);assert.equal(f.pages.localLibrary.snapshot.value.status,'error')
-  assert.ok(f.pages.localLibrary.snapshot.value.error);assert.equal(f.galleryQueries.length,0)
+  assert.equal(f.pages.snapshot.value.initialLoading,false);assert.equal(f.pages.snapshot.value.status,'error')
+  assert.ok(f.pages.snapshot.value.error);assert.equal(f.galleryQueries.length,0)
   f.coreEvent('core.health','failed');await f.drain();assert.equal(f.galleryQueries.length,0);f.noWrites()
 })
 
 test('ALBUM_RUNTIME_TERMINAL autoStart最终失败且Core未启动不能继续等待，原model展示真实失败',async t=>{
   const f=await fixture(t,{total:7,runtime:'failed',remoteStatus:'reconnecting'}),entering=f.enter();await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,true);assert.equal(f.galleryQueries.length,0)
+  assert.equal(f.pages.snapshot.value.initialLoading,true);assert.equal(f.galleryQueries.length,0)
   f.remoteCoreState.value={status:'failed'};await entering;await f.drain()
-  assert.equal(f.pages.localLibrary.snapshot.value.initialLoading,false);assert.equal(f.pages.localLibrary.snapshot.value.status,'error')
-  assert.ok(f.pages.localLibrary.snapshot.value.error);assert.equal(f.galleryQueries.length,0);f.noWrites()
+  assert.equal(f.pages.snapshot.value.initialLoading,false);assert.equal(f.pages.snapshot.value.status,'error')
+  assert.ok(f.pages.snapshot.value.error);assert.equal(f.galleryQueries.length,0);f.noWrites()
 })

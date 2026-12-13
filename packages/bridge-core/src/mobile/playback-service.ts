@@ -58,7 +58,7 @@ interface Preparation {
   reply: Promise<MobilePlaybackControlReply>; resolve(value: MobilePlaybackControlReply): void;
   reject(error: unknown): void; finished: Promise<void>; delivered: boolean;
 }
-interface PendingCommit { candidate: PlaybackState; plain: string; previousRevision: number }
+interface PendingCommit { candidate: PlaybackState; plain: string; previousRevision: number; expiredIds?: string[]; observedOldAt?: number }
 interface MediaPublication { settled: Promise<void>; resolve(): void }
 interface MediaOpen {
   resourceId: string; reserved: boolean; controller: AbortController; quiet: Promise<void>; resolveQuiet(): void;
@@ -206,6 +206,8 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
   const terminalMedia = new Map<string, { count: number; settled: Promise<void>; resolve(): void }>();
   let codecFence = 0;
   const codecInvalidations = new WeakSet<object>();
+  const unsentSaves = new WeakSet<object>();
+  let maintenanceFailures = 0, maintenanceAfter = 0;
   let floor = 0, closing = false, fatal = false, tail: Promise<void> = Promise.resolve(), closeFlight: Promise<void> | undefined;
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   let initialization: Promise<void> | undefined;
@@ -252,9 +254,10 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
       if (r && ['preparing', 'ready'].includes(r.state) && !runtime.releasing && runtime.controller.signal.aborted) runtime.controller = new AbortController();
     }
   }
-  async function readPersisted(): Promise<DecodedPlaybackStorage> {
+  async function readPersisted(expirationId?: string): Promise<DecodedPlaybackStorage> {
     const generation = codecGeneration();
-    const value: MobileSealedState = await mobilePreparationAsync('preparation.playback.owner-load', () => persistence.load(datasetId));
+    const value: MobileSealedState = await mobilePreparationAsync('preparation.playback.owner-load', () =>
+      history && expirationId ? history.persistence.load(datasetId, expirationId) : persistence.load(datasetId));
     codecCurrent(generation);
     if (value.kind === 'missing') {
       const captured = mobilePreparationSync<DecodedPlaybackStorage>('preparation.playback.envelope', () => {
@@ -350,7 +353,11 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
       mobilePreparationSync('preparation.playback.published', () => { if(nextBase)freezeSnapshot(candidate);state = candidate;stateBase=nextBase; });
     } catch (error) {
       if (error instanceof MobilePlaybackError && error.code === 'REVISION_CONFLICT') throw error;
-      if (error instanceof MobileAuthPersistenceError && error.outcome === 'not-sent') throw new MobilePlaybackError(503, 'BUSY', true, 1_000);
+      if (error instanceof MobileAuthPersistenceError && error.outcome === 'not-sent') {
+        const failure = new MobilePlaybackError(503, 'BUSY', true, 1_000);
+        unsentSaves.add(failure);
+        throw failure;
+      }
       pending = { candidate, plain: plainText, previousRevision }; pauseReaders(); throw new MobilePlaybackError(503, 'BUSY', true, 1_000);
     } finally {
       plain.fill(0); sealed?.fill(0);
@@ -378,11 +385,25 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
   async function loaded(): Promise<PlaybackState> {
     mobilePreparationSync('preparation.playback.open', open);
     if (pending) {
-      const observed = await readPersisted();
+      const expired = pending.expiredIds !== undefined && !preparations.size;
+      const observed = await readPersisted(expired ? pending.candidate.commitId ?? undefined : undefined);
       mobilePreparationSync('preparation.playback.pending', () => {
+        // 只有纯到期操作能重新计算。先经 Owner 核对原尝试，再分两次读取完整已认证旧状态。
+        // 不复用旧写入或提交号。下一步 expire 按最新时钟计算，仍以修订号做原子比较。
+        if (expired && state && observed.state.revision === pending!.previousRevision
+          && observed.state.commitId === state.commitId && playbackCanonical(observed.state) === playbackCanonical(state)) {
+          const at = now();
+          pending!.observedOldAt ??= at;
+          if (at - pending!.observedOldAt < 1_000) return playbackFailure(503, 'BUSY');
+          pending = undefined;
+          restoreRuntimeFences();
+          return;
+        }
         if (observed.state.revision !== pending!.candidate.revision || observed.state.commitId !== pending!.candidate.commitId
           || observed.canonical !== pending!.plain) return playbackFailure(503, 'BUSY');
+        const expiredIds = pending!.expiredIds;
         stateBase=resultBase(observed,codecGeneration());if(stateBase)freezeSnapshot(observed.state);state = observed.state; pending = undefined; restoreRuntimeFences();
+        if (expiredIds?.length) releaseExpired(expiredIds);
       });
     }
     if (!state) {
@@ -399,9 +420,22 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
       if(!closing)sweepTimer = withoutMobileRangeWindowContext(() => withoutMobilePreparationContext(() => setInterval(() => {
         if (closing || fatal || pending) return;
         trackBackground(enqueue(async () => {
-          try { if (state && !closing) { await expire(); await compactHistory(); } }
-          catch (error) {
-            // 只退出本service品牌认证的未写入失效tick；外来BUSY及真正后台失败照常fatal。
+          try {
+            if (state && !closing && !pending && !fatal && now() >= maintenanceAfter) {
+              await expire(); await compactHistory();
+              maintenanceFailures = 0; maintenanceAfter = 0;
+            }
+          } catch (error) {
+            // 明确未发给 Owner 的后台保存无需封死整个播放器。限制后台重试频率，前台仍可先行。
+            if (error instanceof MobilePlaybackError && unsentSaves.has(error)) {
+              maintenanceAfter = now() + 1_000 * 2 ** Math.min(maintenanceFailures++, 5);
+              return;
+            }
+            // 到期提交可能已完成。保留原候选和读屏障，由下次前台请求精确读回后才释放；
+            // 在途准备和无明确到期记录的其他后台故障仍按原策略阻断。
+            if (pending && !closing && !fatal && !preparations.size && (!runtimes.size || pending.expiredIds)
+              && error instanceof MobilePlaybackError && error.code === 'BUSY') return;
+            // 其余情况只接受本服务标记的未写入失效计算。外部 BUSY 和真正后台失败仍阻断服务。
             if (error !== null && typeof error === 'object' && codecInvalidations.has(error)) return;
             throw error;
           }
@@ -580,7 +614,21 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
     for (const r of candidate.resources) if (expiredResource(r)) {
       markTerminal(candidate, [r.id], 'RESOURCE_EXPIRED'); ids.push(r.id); changed = true;
     }
-    if (changed) { await mobilePreparationAsync('preparation.playback.expire-save', () => save(candidate)); trackBackground(Promise.all(ids.map(v => releaseRuntime(v))).then(() => undefined)); }
+    if (!changed) return;
+    try { await mobilePreparationAsync('preparation.playback.expire-save', () => save(candidate)); }
+    catch (error) {
+      rememberExpiredCommit(candidate, ids);
+      throw error;
+    }
+    releaseExpired(ids);
+  }
+  function rememberExpiredCommit(candidate: PlaybackState, ids: string[]): void {
+    // 编码器会重建候选对象，必须按本次提交身份匹配，不能比较对象引用。
+    if (pending && candidate.commitId && pending.candidate.commitId === candidate.commitId
+      && pending.candidate.revision === candidate.revision) pending.expiredIds = ids;
+  }
+  function releaseExpired(ids: readonly string[]): void {
+    trackBackground(Promise.all(ids.map(id => releaseRuntime(id))).then(() => undefined));
   }
   async function checkRuntime(r: StoredPlaybackResource, runtime: RuntimeResource): Promise<void> {
     open(); if (pending) return playbackFailure(503, 'BUSY'); liveResource(r);
@@ -698,7 +746,12 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
       const direct=readySource.processing.mode==='direct'&&!readySource.processing.fromPreparedCache
         && playbackCanonical(readySource.sourceAudio)===playbackCanonical(readySource.actualAudio);
       let verified=false;
-      const verification=deadline((async()=>{await sourcePort.verify(readySource.handle);task.controller.signal.throwIfAborted();
+      const verification=deadline((async()=>{
+        task.controller.signal.throwIfAborted();
+        if (!direct || !sourcePort.localRenewIncludesVerification?.(readySource.handle)) {
+          await sourcePort.verify(readySource.handle);
+          task.controller.signal.throwIfAborted();
+        }
         await sourcePort.renew(readySource.handle);task.controller.signal.throwIfAborted();})(),limits.prepareTimeoutMs,codeError('RESOURCE_BUSY'),()=>task.controller.abort()).then(()=>{verified=true;});
       const waitMs=direct?limits.readyWaitMs:Math.min(limits.readyWaitMs,MOBILE_PLAYBACK_NON_DIRECT_READY_WAIT_MS);
       let waitTimer:ReturnType<typeof setTimeout>|undefined,abortWait:(()=>void)|undefined;
@@ -838,7 +891,11 @@ export function createMobilePlaybackService(options: MobilePlaybackServiceOption
         || observed.seekable!==runtime.source.seekable || observed.size!==runtime.source.size || observed.processing.mode!==runtime.source.processing.mode
         || observed.processing.reason!==runtime.source.processing.reason)throw codeError('SOURCE_CHANGED');
     }
-    await sourcePort.verify(runtime.source.handle);await sourcePort.renew(runtime.source.handle);await checkRuntime(r,runtime);
+    // 与首次直放使用同一核验合同。只有本地续租本身会完整复核来源时，才合并相邻的两次核验。
+    const direct = runtime.source.processing.mode === 'direct' && !runtime.source.processing.fromPreparedCache
+      && playbackCanonical(runtime.source.sourceAudio) === playbackCanonical(runtime.source.actualAudio);
+    if (!direct || !sourcePort.localRenewIncludesVerification?.(runtime.source.handle)) await sourcePort.verify(runtime.source.handle);
+    await sourcePort.renew(runtime.source.handle);await checkRuntime(r,runtime);
     const candidate = playbackCopy(state!), current = candidate.resources.find(v => v.id === r.id)!;
     current.expiresAt = Math.min(now() + limits.resourceTtlMs, current.hardExpiresAt, s.expiresAt); current.lastActivityAt = now();
     installTicket(current); const receipt = addReceipt(candidate, 'renewResource', request, p, s.id, r.id);

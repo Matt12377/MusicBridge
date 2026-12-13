@@ -1,3 +1,5 @@
+import { diverseDirections, separateArtists, knownLosslessFormat } from './daily-order.js';
+import { mapLegacyFlatGenreToDualAxis, isPrimaryGenreCode, getPrimaryGenreLabel } from '@music-bridge/contracts';
 import { createHash } from 'node:crypto';
 import type {
   MousaDaily35RecallChannel,
@@ -68,6 +70,7 @@ export interface Daily35GenerationOutput {
   indexVersion?: string;
 }
 
+const canonicalGenre=(key:string) => mapLegacyFlatGenreToDualAxis(key)?.primaryGenre ?? key;
 const RRF_K = 40;
 const MAX_PER_PRIMARY_ARTIST_SOFT = 2;
 const TARGET_CORE = 20;
@@ -171,7 +174,8 @@ function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier): str
     return `与${seedRef}同专辑/制作脉络的本地藏曲`;
   }
   if (draft.channels.has('acoustic-genre')) {
-    const g = draft.recording.primaryGenre;
+    const key = draft.recording.primaryGenre;
+    const g = isPrimaryGenreCode(key) ? getPrimaryGenreLabel(key) : key;
     if (g) {
       return tier === 'explore'
         ? `你偏好的「${g}」细分风格 · 本地低曝光深曲`
@@ -304,6 +308,7 @@ export async function generateDaily35Plan(options: {
     if (!hasDirectLocalId) {
       if (localCatalog?.resolveByRelativePath && track.relativePath) {
         const localHit = localCatalog.resolveByRelativePath(track.relativePath, {
+          isCueSegment:track.isCueSegment,year:track.year,
           title: track.title,
           artists: track.artists,
           ...(track.album ? { album: track.album } : {}),
@@ -337,6 +342,7 @@ export async function generateDaily35Plan(options: {
         : {}),
       trackId: resolvedTrackId,
     };
+    const verified=localCatalog?.recordingTags?.(resolvedTrackId);
     const summary = store.upsertRecordingWithSource({
       recordingId: track.recordingId,
       title: track.title,
@@ -344,11 +350,12 @@ export async function generateDaily35Plan(options: {
       album: track.album,
       year: track.year,
       durationMs: track.durationMs,
-      primaryGenre: track.primaryGenre,
-      subGenres: track.subGenres,
+      primaryGenre: verified?.primaryGenre ?? track.primaryGenre,
+      subGenres: verified?.primaryGenre && canonicalGenre(track.primaryGenre)!==verified.primaryGenre ? [] : track.subGenres,
+      explicitLanguage: verified?.explicitLanguage,
       vocalType: track.vocalType,
       moodTags: track.moodTags,
-      genreConfidence: track.genreConfidence,
+      genreConfidence: verified?.genreConfidence ?? track.genreConfidence,
       source: sourceRef,
       nowMs,
     });
@@ -407,6 +414,7 @@ export async function generateDaily35Plan(options: {
     seed?: StoredHeartSeed,
     opts?: { explore?: boolean; adjacent?: boolean; tag?: string | undefined },
   ) => {
+    if (localCatalog?.hasTrackId && !localCatalog.hasTrackId(track.trackId)) return;
     const sourceRef: MousaRecordingSourceRef = {
       sourceKind: 'local',
       sourceEntityId: track.trackId,
@@ -422,6 +430,7 @@ export async function generateDaily35Plan(options: {
       album: track.album,
       year: track.year,
       durationMs: track.durationMs,
+      ...localCatalog?.recordingTags?.(track.trackId),
       source: sourceRef,
       nowMs,
     });
@@ -905,9 +914,20 @@ export async function generateDaily35Plan(options: {
     langMultiplier.set(stat.language, 0.85 + smoothedRate * 0.65 - skipPenalty);
   }
 
+  // 召回保留声学索引的原词表。排序时统一代号，避免同一风格在多个旧名下分摊。
+  const canonicalWeights = new Map<string,number>();
+  for (const [key,w] of seedGenreWeights) {
+    const name=canonicalGenre(key);
+    canonicalWeights.set(name,(canonicalWeights.get(name)??0)+w);
+  }
+  const fastSkips = new Map<string,number>();
+  for (const [key,n] of granularFeedback?.genreFastSkips ?? []) {
+    const name=canonicalGenre(key);
+    fastSkips.set(name,(fastSkips.get(name)??0)+n);
+  }
   // 归一化流派偏好分布 [0..1]
   let maxGenreWeight = 0;
-  for (const w of seedGenreWeights.values()) {
+  for (const w of canonicalWeights.values()) {
     if (w > maxGenreWeight) maxGenreWeight = w;
   }
 
@@ -934,7 +954,7 @@ export async function generateDaily35Plan(options: {
     // 细粒度流派偏好乘子
     let genreMultiplier = 1.0;
     if (draft.recording.primaryGenre && maxGenreWeight > 0) {
-      const gw = seedGenreWeights.get(draft.recording.primaryGenre) ?? 0;
+      const gw = canonicalWeights.get(canonicalGenre(draft.recording.primaryGenre)) ?? 0;
       genreMultiplier = 0.94 + 0.18 * (gw / maxGenreWeight);
     }
 
@@ -949,7 +969,7 @@ export async function generateDaily35Plan(options: {
         skipPenaltyFactor *= Math.max(0.76, 1 - aSkips * 0.06);
       }
       const gSkips = draft.recording.primaryGenre
-        ? (granularFeedback.genreFastSkips.get(draft.recording.primaryGenre) ?? 0)
+        ? (fastSkips.get(canonicalGenre(draft.recording.primaryGenre)) ?? 0)
         : 0;
       if (gSkips >= 2) {
         skipPenaltyFactor *= Math.max(0.82, 1 - (gSkips - 1) * 0.04);
@@ -957,11 +977,11 @@ export async function generateDaily35Plan(options: {
     }
 
     // 本地无损 + 高解析版次 / 高动态发烧加分
-    const hasLocalLossless = draft.recording.sources.some(s => s.sourceKind === 'local' && s.playable);
-    const losslessBonus = hasLocalLossless ? 1.06 : 1.0;
+    const hasLocalLossless = draft.recording.sources.some(s => s.sourceKind === 'local' && s.playable && knownLosslessFormat(s.audioFormat));
+    const losslessBonus = hasLocalLossless ? 1.015 : 1.0;
     const audiophileBonus =
       isAudiophileEdition(draft.recording) || (draft.dynamicRangeDb !== undefined && draft.dynamicRangeDb >= 13.5)
-        ? 1.05
+        ? 1.01
         : 1.0;
 
     const cooldownFactor = cooldownIds.has(draft.recordingId) ? 0.15 : 1.0;
@@ -1003,6 +1023,8 @@ export async function generateDaily35Plan(options: {
     }
   }
 
+  const usedWorks = new Set<string>();
+  const directions = diverseDirections(explorePool,entry=>[...entry.draft.channels][0] ?? '');
   const usedIds = new Set<string>();
   const artistCounts = new Map<string, number>();
 
@@ -1021,7 +1043,9 @@ export async function generateDaily35Plan(options: {
         if (strictCooldown && cooldownIds.has(entry.draft.recordingId)) continue;
         const aKey = primaryArtistKey(entry.draft.recording.artists);
         const currentArtistCount = artistCounts.get(aKey) ?? 0;
-        if (strictArtistCap && currentArtistCount >= MAX_PER_PRIMARY_ARTIST_SOFT) continue;
+        const workKey=computeFoldedWorkKey(entry.draft.recording.title,entry.draft.recording.artists);
+        if (strictArtistCap && (currentArtistCount >= MAX_PER_PRIMARY_ARTIST_SOFT || (workKey && usedWorks.has(workKey)))) continue;
+        if (workKey) usedWorks.add(workKey);
         usedIds.add(entry.draft.recordingId);
         artistCounts.set(aKey, currentArtistCount + 1);
         picked.push({ draft: entry.draft, tier, score: entry.score });
@@ -1033,7 +1057,7 @@ export async function generateDaily35Plan(options: {
   // 先在软限制（同主艺人 <= 2、避开 28 天冷却）内按 20 / 10 / 5 挑选
   const pickedCore = pickFrom([corePool, adjacentPool, scored], TARGET_CORE, 'core', true, true);
   const pickedAdjacent = pickFrom([adjacentPool, corePool, explorePool, scored], TARGET_ADJACENT, 'adjacent', true, true);
-  const pickedExplore = pickFrom([explorePool, adjacentPool, scored], TARGET_EXPLORE, 'explore', true, true);
+  const pickedExplore = pickFrom([directions, adjacentPool, scored], TARGET_EXPLORE, 'explore', true, true);
 
   const relaxNeeded = () => MOUSA_DAILY35_TARGET_COUNT - (pickedCore.length + pickedAdjacent.length + pickedExplore.length);
   // 第一阶段放宽同艺人上限但仍优先避开冷却/上版曲目，确保手动「换一批」优先给出全新曲目
@@ -1100,7 +1124,8 @@ export async function generateDaily35Plan(options: {
     }
   }
 
-  const items: PlannedDaily35Slot[] = orderedSlots.map((entry, idx) => ({
+  const spaced = separateArtists(orderedSlots,entry=>primaryArtistKey(entry.draft.recording.artists),entry=>entry.tier);
+  const items: PlannedDaily35Slot[] = spaced.map((entry, idx) => ({
     slotIndex: idx,
     recordingId: entry.draft.recordingId,
     slotTier: entry.tier,

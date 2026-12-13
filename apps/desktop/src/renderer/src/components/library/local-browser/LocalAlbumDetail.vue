@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { desktopArtworkKey } from '../../../../../../../../packages/bridge-core/src/shared/desktop-artwork-trace.js'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { logLibraryOperation } from '../../../../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 const isRoonAlbumReference = (v: unknown): v is string => typeof v === 'string' && /^musicbridge-v2-entity-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(v)
 import type { LocalAlbumArtworkState, LocalAlbumSummary, LocalAlbumTrackItem } from '../../../composables/application/local-library-browser/types.js'
 import { localAlbumTrackPresentation } from '../../../composables/application/local-library-browser/presentation.js'
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { albumArtworkDrop, localAlbumIdentity, localAlbumIssueLabel, localAlbumWorkbenchRequest, type LocalAlbumWorkbenchRequest } from './presentation.js'
+import { localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
@@ -22,17 +23,14 @@ const props = withDefaults(defineProps<{
   stale?: boolean
   playbackPending?: boolean
   readAvailable?: boolean
-  managementAvailable?: boolean
-  showManagementActions?: boolean
   sourceUnavailable?: boolean
   sourceStatus?: string
   backLabel?: string
 }>(), {
   total: 0, hasMore: false, initialLoading: false, loadingMore: false, error: '', refreshError: '',
   loadMoreError: '', stale: false, playbackPending: false, readAvailable: true,
-  managementAvailable: true, showManagementActions: true, sourceUnavailable: false, sourceStatus: '目录状态暂未读取', backLabel: '本地专辑',
+  sourceUnavailable: false, sourceStatus: '目录状态暂未读取', backLabel: '本地专辑',
 })
-const trackLyrics = computed(() => new Map(props.tracks.map(item => [item.facts.track.id, item.lyricsPresence ?? 'unknown'] as const)))
 const emit = defineEmits<{
   back: []
   play: [trackId: string]
@@ -42,9 +40,8 @@ const emit = defineEmits<{
   retry: []
   'load-more': []
   'retry-artwork': [album: LocalAlbumSummary]
-  workbench: [request: LocalAlbumWorkbenchRequest]
 }>()
-const heading = ref<HTMLElement | null>(null), imageFailed = ref(false), imageRetry = ref(0), coverDragging = ref(false)
+const heading = ref<HTMLElement | null>(null), imageFailed = ref(false), imageRetry = ref(0)
 const playbackLocked = computed(() => props.playbackPending || props.initialLoading || props.sourceUnavailable || !props.readAvailable)
 const itemsById = computed(() => new Map(props.tracks.map(item => [item.facts.track.id, item])))
 const tracks = computed(() => props.tracks.map(item => {
@@ -52,7 +49,10 @@ const tracks = computed(() => props.tracks.map(item => {
   const sequence = [item.disc ? `碟 ${item.disc}` : '', item.trackNumber ? `曲序 ${item.trackNumber}` : '', summary.version || ''].filter(Boolean).join(' · ')
   return { ...summary, ...(sequence ? { version: sequence } : {}) }
 }))
-const playableTrackIds = computed<ReadonlySet<string>>(() => new Set(playbackLocked.value ? [] : props.tracks.filter(item => item.facts.track.segment === null).map(item => item.facts.track.id)))
+const readableTrackIds = computed<ReadonlySet<string>>(() => new Set(
+  props.stale || props.sourceUnavailable || !props.readAvailable ? []
+    : props.tracks.filter(item => item.facts.track.segment === null).map(item => item.facts.track.id)))
+const playableTrackIds = computed<ReadonlySet<string>>(() => playbackLocked.value ? new Set<string>() : readableTrackIds.value)
 const firstPlayableId = computed(() => props.tracks.find(item => playableTrackIds.value.has(item.facts.track.id))?.facts.track.id)
 const hasCueSegments = computed(() => props.tracks.some(item => item.facts.track.segment !== null))
 const artworkError = computed(() => imageFailed.value || props.artwork?.status === 'error')
@@ -68,14 +68,49 @@ function requestPlayback(action: 'play' | 'queue' | 'play-next', trackId: string
   else emit('play-next', trackId)
 }
 function openTrack(trackId: string): void { if (itemsById.value.has(trackId)) emit('open-track', trackId) }
-function requestWorkbench(action: LocalAlbumWorkbenchRequest['action'], trackId?: string): void {
-  if (!props.managementAvailable || props.sourceUnavailable || props.stale || (!props.showManagementActions && action !== 'artwork' && action !== 'lyrics')) return
-  if (trackId && !itemsById.value.has(trackId)) return
-  emit('workbench', localAlbumWorkbenchRequest(props.album, action, trackId))
-}
 function retryArtwork(): void {
   if (!canRetryArtwork.value) return
   imageRetry.value++; imageFailed.value = false; emit('retry-artwork', props.album)
+}
+// 先只读当前曲目。关闭或换版立即撤下旧内容，不创建写入会话或等待整理页。
+const lyricsDialog = ref<HTMLDialogElement | null>(null)
+const preview = ref<{ id: string; title: string; state: 'loading' | 'ready' | 'missing' | 'error'; text: string } | null>(null)
+let previewTurn = 0
+function closePreview(): void {
+  ++previewTurn
+  if (lyricsDialog.value?.open) lyricsDialog.value.close()
+  preview.value = null
+}
+watch(() => [props.album.id, props.album.rootId, props.album.revision, props.sourceUnavailable, props.stale] as const,
+  (now, old) => { if (now.some((value,index) => value !== old[index])) closePreview() }, { flush: 'sync' })
+onBeforeUnmount(closePreview)
+async function previewLyrics(id: string): Promise<void> {
+  const offset = props.tracks.findIndex(item => item.facts.track.id === id)
+  const item = props.tracks[offset]
+  if (!item || props.stale || props.sourceUnavailable || item.facts.track.segment !== null) return
+  const request = { albumKey: props.album.id, rootId: props.album.rootId, offset, limit: 1,
+    lyricsFor: { trackId: id, revision: props.album.revision, fileRevision: item.facts.asset.fileRevision } }
+  const title = localAlbumTrackPresentation(item, props.album).title
+  const turn = ++previewTurn
+  preview.value = { id, title, state: 'loading', text: '' }
+  await nextTick()
+  if (turn !== previewTurn) return
+  if (!lyricsDialog.value?.open) lyricsDialog.value?.showModal()
+  const start = performance.now()
+  logLibraryOperation('ui','lyrics.lookup','start')
+  try {
+    const result = await window.musicBridge.getLocalAlbumTracks(request)
+    if (turn !== previewTurn) return
+    const current = props.tracks[offset]?.facts
+    if (current?.track.id !== id || current.asset.fileRevision !== request.lyricsFor.fileRevision
+      || result.album.revision !== request.lyricsFor.revision || result.items[0]?.facts.track.id !== id) throw new Error('原曲目已变化')
+    preview.value = { id, title, state: result.lyricsText ? 'ready' : 'missing', text: result.lyricsText ?? '' }
+    logLibraryOperation('ui','lyrics.lookup',result.lyricsText ? 'complete' : 'miss',{elapsedMs:performance.now()-start,count:result.lyricsText ? 1 : 0})
+  } catch {
+    if (turn !== previewTurn) return
+    preview.value = { id, title, state: 'error', text: '' }
+    logLibraryOperation('ui','lyrics.lookup','error',{elapsedMs:performance.now()-start})
+  }
 }
 const sendingToRecording = ref(false), recordingNotice = ref('')
 async function sendAlbumToRecordingDraft(): Promise<void> {
@@ -133,44 +168,53 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
   <section class="roon-album-detail-view local-album-detail" aria-labelledby="local-album-detail-heading" @keydown.esc.stop.prevent="emit('back')">
     <button type="button" class="back-link" @click="emit('back')"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ props.backLabel }}</button>
     <div class="roon-album-detail-hero">
-      <div class="local-album-detail-cover" :class="{ 'is-cover-dragging': coverDragging }" @dragover.prevent="coverDragging = props.managementAvailable && !props.stale && !props.sourceUnavailable" @dragleave="coverDragging = false" @drop.stop.prevent="coverDragging = false; props.managementAvailable && !props.stale && !props.sourceUnavailable && emit('workbench', { ...localAlbumWorkbenchRequest(props.album, 'artwork'), artworkDrop: albumArtworkDrop($event) })">
+      <div class="local-album-detail-cover">
         <LocalAlbumArtwork :key="imageRetry" class="roon-artwork roon-album-detail-art" :artwork="props.artwork" :identity-key="artworkIdentity" :trace-key="desktopArtworkKey(artworkIdentity)" :source-state="artworkCoverage" :alt="`${props.album.title} 封面`" eager @image-error="imageFailed = true" />
-        <span v-if="coverDragging" class="local-cover-drop-overlay" aria-hidden="true">松开图片即刻更换封面</span>
         <button v-if="artworkError" type="button" class="secondary-button local-detail-cover-retry" :disabled="!canRetryArtwork" @click="retryArtwork">重试封面</button>
-        <button v-else-if="props.managementAvailable && (artworkCoverage === 'missing' || artworkCoverage === 'unknown' || props.artwork?.status === 'missing')" type="button" class="secondary-button local-detail-cover-retry" :disabled="!props.managementAvailable" @click="requestWorkbench('artwork')">{{ artworkCoverage === 'unknown' ? '查找封面' : '补封面' }}</button>
       </div>
       <div class="roon-album-detail-copy">
         <div class="local-album-detail-heading">
           <h2 id="local-album-detail-heading" ref="heading" tabindex="-1">{{ props.album.title }}</h2>
           <p class="lede">{{ props.album.artists.join('、') || '未提供专辑艺术家' }}</p>
           <p class="roon-album-detail-meta">{{ localAlbumIdentity(props.album) }} · {{ props.total || props.album.trackCount }} 首</p>
-          <p v-if="props.album.lyricsStats" class="roon-album-detail-meta">同步歌词 · 缺 {{ props.album.lyricsStats.missing }} 首 · 待检查 {{ props.album.lyricsStats.unchecked }} 首<span v-if="!props.album.lyricsStats.online"> · 来源离线，{{ props.album.lyricsStats.checkedAt ? '最近检查于 ' + new Date(props.album.lyricsStats.checkedAt).toLocaleString('zh-CN') : '显示上次已知状态，检查时间未记录' }}</span></p>
           <p class="local-album-source-status" role="status">{{ props.sourceStatus }}<span v-if="props.stale"> · 正在显示上次成功读取的详情</span></p>
         </div>
         <div class="local-album-detail-controls">
           <div class="button-row local-album-detail-actions">
             <button type="button" class="primary-button" :disabled="!firstPlayableId || props.initialLoading" @click="requestPlayback('play', firstPlayableId)"><i class="bi bi-play-fill" aria-hidden="true"></i> {{ props.playbackPending ? '正在准备播放…' : '播放首曲' }}</button>
-            <button v-if="props.managementAvailable && !props.sourceUnavailable" type="button" class="secondary-button" :disabled="props.stale" @click="requestWorkbench('lyrics')">补齐本专辑缺词</button>
-            <button v-if="props.showManagementActions" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('overview')"><i class="bi bi-sliders" aria-hidden="true"></i> 整理这张专辑</button>
             <button type="button" class="secondary-button" :disabled="sendingToRecording || !props.tracks.length" @click="sendAlbumToRecordingDraft"><i class="bi bi-vinyl" aria-hidden="true"></i> {{ sendingToRecording ? '正在发送…' : '发送到录音草稿' }}</button>
           </div>
           <p v-if="recordingNotice" class="local-album-hint" role="status">{{ recordingNotice }}</p>
           <p v-if="props.sourceUnavailable" class="local-album-hint">源目录离线或许可已撤销，恢复目录后可播放原文件。</p>
           <p v-else-if="!props.readAvailable" class="local-album-hint">专辑读取服务尚未接入，播放资格暂不可确认。</p>
           <p v-if="hasCueSegments" class="local-album-hint">CUE 段落直送尚不支持，段落信息保留；可播放的完整音轨仍沿用原播放入口。</p>
-          <p v-if="props.showManagementActions && !props.managementAvailable" class="local-album-hint">整理工作台尚未接入。</p>
         </div>
       </div>
     </div>
 
     <p v-if="props.error || props.refreshError" class="persistent-error" role="alert">{{ props.error || props.refreshError }} <button type="button" class="inline-action" :disabled="props.initialLoading" @click="emit('retry')">重试曲目读取</button></p>
-    <LocalAlbumTrackList v-if="!props.error || props.tracks.length" :key="artworkIdentity" :tracks="tracks" :repair-available="props.managementAvailable && !props.sourceUnavailable && !props.stale" :lyrics-presence="trackLyrics" @repair-lyrics="requestWorkbench('lyrics', $event)" :playable-track-ids="playableTrackIds" :busy="playbackLocked" :initial-loading="props.initialLoading" :loading-more="props.loadingMore" :has-more="props.hasMore" :total="props.total" :load-more-error="props.loadMoreError" @play="requestPlayback('play', $event.id)" @queue="requestPlayback('queue', $event.id)" @play-next="requestPlayback('play-next', $event.id)" @open-track="openTrack($event.id)" @load-more="emit('load-more')" />
+    <LocalAlbumTrackList v-if="!props.error || props.tracks.length" :key="artworkIdentity" :tracks="tracks" @view-lyrics="previewLyrics" :readable-track-ids="readableTrackIds" :playable-track-ids="playableTrackIds" :busy="playbackLocked" :initial-loading="props.initialLoading" :loading-more="props.loadingMore" :has-more="props.hasMore" :total="props.total" :load-more-error="props.loadMoreError" @play="requestPlayback('play', $event.id)" @queue="requestPlayback('queue', $event.id)" @play-next="requestPlayback('play-next', $event.id)" @open-track="openTrack($event.id)" @load-more="emit('load-more')" />
 
+    <dialog ref="lyricsDialog" class="local-song-lyrics" aria-labelledby="local-song-lyrics-heading" @cancel.prevent="closePreview" @keydown.esc.stop.prevent="closePreview">
+      <template v-if="preview">
+        <header><h3 id="local-song-lyrics-heading">{{ preview.title }}</h3><button type="button" autofocus class="secondary-button" @click="closePreview">关闭</button></header>
+        <p v-if="preview.state === 'loading'" role="status">正在读取本地歌词…</p>
+        <template v-else-if="preview.state === 'ready'">
+          <p class="local-album-hint">同步歌词</p>
+          <pre tabindex="0">{{ preview.text }}</pre>
+        </template>
+        <template v-else-if="preview.state === 'missing'">
+          <p>暂未找到可显示的同步歌词。可在媒体处理中心查看补齐进度。</p>
+        </template>
+        <template v-else>
+          <p role="alert">暂时无法读取这首歌的歌词，请重试或重新进入专辑。</p>
+          <button type="button" class="secondary-button" @click="previewLyrics(preview.id)">重试</button>
+        </template>
+      </template>
+    </dialog>
     <details class="local-album-tools">
-      <summary>{{ props.showManagementActions ? '版本、来源与整理工具' : '版本与来源' }}</summary>
+      <summary>版本与来源</summary>
       <dl class="local-album-facts"><div><dt>收录身份</dt><dd>{{ props.album.kind === 'edition' ? '独立发行' : '源目录中的专辑' }} · <code>{{ props.album.id }}</code></dd></div><div><dt>版本</dt><dd>{{ props.album.versionLabel || '未注明版本' }}<span v-if="props.album.editionId"> · 发行 <code>{{ props.album.editionId }}</code></span></dd></div><div><dt>来源</dt><dd>{{ props.album.sourceLabel || '本地原文件' }}</dd></div><div v-if="localAlbumIssueLabel(props.album.statuses)"><dt>待整理</dt><dd>{{ localAlbumIssueLabel(props.album.statuses) }}</dd></div></dl>
-      <div v-if="props.showManagementActions" class="button-row"><button type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('artwork')">选择封面</button><button type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('ai')">AI 整理</button><button type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('organize')">整理信息</button><button v-if="props.album.statuses.includes('cue-unsplit') || hasCueSegments" type="button" class="secondary-button" :disabled="!props.managementAvailable" @click="requestWorkbench('cue')">CUE 分轨</button></div>
-      <p v-if="props.showManagementActions" class="local-album-hint">进入工作台核对目标与计划后再执行整理。</p>
     </details>
 
   </section>
@@ -180,8 +224,6 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 .local-album-detail { --local-album-cover-size: clamp(280px, 22cqw, 480px); width: 100%; max-width: none; min-width: 0; }
 .local-album-detail .roon-album-detail-hero { grid-template-columns: var(--local-album-cover-size) minmax(0, 1fr); gap: 36px; align-items: stretch; margin: 20px 0 24px; padding: 0; border: 0; }
 .local-album-detail-cover { position: relative; }
-.local-album-detail-cover.is-cover-dragging :deep(.roon-album-detail-art) { outline: 2.5px solid var(--mb-accent); outline-offset: 2px; }
-.local-cover-drop-overlay { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; border-radius: 12px; background: rgba(0, 0, 0, 0.62); color: #ffffff; font-size: 13px; font-weight: 650; backdrop-filter: blur(8px); pointer-events: none; }
 .local-album-detail-cover { position: relative; width: 100%; min-width: 0; align-self: start; }
 .local-album-detail .roon-album-detail-art { width: 100%; border-radius: 12px; }
 .local-detail-cover-retry { position: absolute; top: 8px; right: 8px; min-height: 44px; }
@@ -206,4 +248,9 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 .local-album-detail button:focus-visible, .local-album-detail summary:focus-visible, .local-album-detail .roon-album-detail-copy h2:focus-visible { outline: 2px solid var(--mb-accent); outline-offset: 3px; border-radius: 6px; }
 @container (max-width: 760px) { .local-album-detail { --local-album-cover-size: 240px; } .local-album-detail .roon-album-detail-hero { gap: 24px; } .local-album-detail .roon-album-detail-copy { padding-top: 12px; } }
 @container (max-width: 560px) { .local-album-detail { --local-album-cover-size: 180px; } .local-album-detail .roon-album-detail-hero { grid-template-columns: minmax(0, 1fr); gap: 18px; } .local-album-detail-cover { width: var(--local-album-cover-size); } .local-album-detail .roon-album-detail-copy { min-height: 0; gap: 20px; padding-top: 0; } }
+.local-song-lyrics { color: inherit; background: var(--mb-bg-surface, Canvas); backdrop-filter: blur(40px); width: min(560px, 86vw); padding: 22px 26px; border: 1px solid color-mix(in srgb, currentColor 15%, transparent); border-radius: 18px; max-height: 80vh; box-shadow: 0 16px 62px #0003; }
+.local-song-lyrics::backdrop { background: #0006; }
+.local-song-lyrics header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.local-song-lyrics h3 { margin: 0; overflow-wrap: anywhere; }
+.local-song-lyrics pre { white-space: pre-wrap; font: inherit; font-variant-numeric: tabular-nums; line-height: 2; max-height: 54vh; overflow: auto; overflow-wrap: anywhere; user-select: text; margin-bottom: 0; }
 </style>

@@ -17,6 +17,7 @@ const outputBuild = await captureNativeOutput(currentDirectory)
 const rustBuild = await captureNativeRust(currentDirectory)
 const mediaWorkerBuild = await captureNativeMediaWorker(currentDirectory, { requireRelease: false })
 const localAuditImplementation = await captureLocalAuditImplementation(path.resolve(currentDirectory, '../..'))
+const previousAuditImplementation = await captureLocalAuditImplementation(path.resolve(currentDirectory, '../..'), true)
 
 export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   // electron-vite 在加载配置模块时临时写入源码目录；进入工厂后该文件已移除，可以核验真实提交。
@@ -24,6 +25,7 @@ export default defineConfig(async ({ mode }): Promise<UserConfig> => {
   return {
     main: {
       define: {
+        __MUSIC_BRIDGE_PREVIOUS_AUDIT_VERSION__: JSON.stringify(previousAuditImplementation),
         __MUSIC_BRIDGE_LOCAL_AUDIT_VERSION__: JSON.stringify(localAuditImplementation),
         __MUSIC_BRIDGE_COLLECTION_READONLY_DIAGNOSTICS__: 'false',
         __MUSIC_BRIDGE_COLLECTION_SCALE_DIAGNOSTICS__: 'false',

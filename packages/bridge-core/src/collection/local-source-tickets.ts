@@ -11,7 +11,7 @@ import { LocalFactsFenceBusy, LocalSourceFence } from '../stream/local-source-fe
 import { isLocalSourceCaptureResult, type LocalSourceCaptureResult } from './local-source-ticket-types.js';
 
 /** 全部读取使用Owner原连接；票据退休永久生效，不使用全库修改戳。 */
-export function createLocalSourceTickets(repository: CollectionRepository, epoch: string, datasetId: string, assertOpen: () => void) {
+export function createLocalSourceTickets(repository: CollectionRepository, epoch: string, datasetId: string, assertOpen: () => void, privateLyrics?: (id: string) => string | null) {
   type Selection = { kind: 'roon'; value: LocalPlayRequest } | { kind: 'mobile'; value: LocalFactSelection };
   const tickets = new Map<string, { selection: Selection; result: LocalSourceCaptureResult; fence: LocalSourceFence }>();
   const lyricReads = new Map<string, { controller: AbortController; promise: Promise<LyricsSnapshot> }>();
@@ -96,7 +96,7 @@ export function createLocalSourceTickets(repository: CollectionRepository, epoch
       const release = ticket.fence.retain(), controller = new AbortController();
       const current = (): void => { assertOpen(); if (closed || controller.signal.aborted || tickets.get(ticketId) !== ticket || !ticket.fence.current || !matches(ticket)) throw new Error('原播放歌词ticket已失效。'); };
       let quiet = true;
-      const promise = Promise.resolve().then(() => readLocalPlaybackLyrics(ticket.result.facts, controller.signal, current)).catch(error => {
+      const promise = Promise.resolve().then(() => readLocalPlaybackLyrics(ticket.result.facts, controller.signal, current, privateLyrics)).catch(error => {
         if (error instanceof MetadataLeaseReleaseError) { quiet = false; lyricCloseFailure = error; }
         throw error;
       }).finally(() => { lyricReads.delete(ticketId); if (quiet) release(); });

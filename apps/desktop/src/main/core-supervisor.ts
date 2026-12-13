@@ -1,3 +1,4 @@
+import { familyEnvelope } from './family-directory.js'
 import { MOBILE_RESOURCE_CAPACITY_FLAG } from '../../../../packages/bridge-core/src/mobile/resource-capacity-trace.js';
 import { attachMobileSealedCoreReplyReceiver } from '../../../../packages/bridge-core/src/mobile/sealed-request-transport.js'
 import { registerCatalogHttpNonce, dropCatalogHttpNonce } from '../../../../packages/bridge-core/src/mobile/catalog-http-observation.js'
@@ -127,6 +128,7 @@ interface StartupAttempt {
   port: CoreMessagePort
   valid: boolean
   readyReceived: boolean
+  readyAt?: number
   playbackEvents: PlaybackEventProtocolAck | null
   /** 原 prepare/commit 已确认的私有作者对象；只供关闭期拒绝核身份，不授新能力。 */
   workbenchBinding?: Readonly<WorkbenchMainBinding>
@@ -169,6 +171,8 @@ export function shouldRefreshTrayForCoreEvent(event: TypedIpcEvent): boolean {
 const DEFAULT_REQUEST_TIMEOUT_MS = 2_000
 // 只扩展本地专辑读取的Main等待；控制请求、Source许可及FD预算仍由原门禁核收。
 const LOCAL_ALBUM_READ_WAIT_TIMEOUT_MS = 20_000
+// 首次构造大曲库专辑页时还要核对整轨曲表和目录。只放宽首屏只读等待，其他命令和显式短期限保持原样。
+const LOCAL_ALBUM_FIRST_PAGE_TIMEOUT_MS = 60_000
 const SHUTDOWN_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000
 // 大曲库先完成原Owner核验，再准备持久只读查询连接；手机请求不承担这段冷准备。
@@ -730,7 +734,7 @@ export class CoreSupervisor {
         if (signal.aborted || this.port !== port || this.startupGeneration !== generation || this.shuttingDown) throw new Error('内容路由已撤销。');
         // 仅选中Range的闭集旁注；失败不改变原RPC的受理、顺序、槽位或返回。
         try { const seed = this.mobileContentPending.get(call.id)?.rangeTransport?.seed(); if (seed) port.postMessage(seed); } catch { /* 原业务post照常。 */ }
-        port.postMessage(call);
+        port.postMessage(familyEnvelope(call));
       } catch {
         // 同步post失败的受理边界也不猜测；保留原nonce直到该Core确实退出。
         clearTimeout(timer); cancel();
@@ -982,9 +986,11 @@ export class CoreSupervisor {
     const call=structuredClone(input), port=this.port, route=this.startupAttempt, generation=this.startupGeneration, trace=captureLocalAlbumContext()
     localAlbumPhase('supervisor.route')
     if (!port || !route || !this.isCurrentRoute(route) || this._status!=='ready' || this.shuttingDown) throw new CoreIpcError('NOT_READY','本地专辑作者尚未就绪')
+    const waitMs = call.request.command === 'localAlbum.queryVersioned' && call.request.payload.offset === 0
+      ? LOCAL_ALBUM_FIRST_PAGE_TIMEOUT_MS : LOCAL_ALBUM_READ_WAIT_TIMEOUT_MS
     if (this.localAlbumPending.has(call.id)) throw new CoreIpcError('INVALID_IPC_REQUEST','本地专辑读取身份重复')
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>withLocalAlbumContext(trace, () => { this.localAlbumPending.delete(call.id); localAlbumPhase('supervisor.timeout'); const error=new CoreIpcError('TIMEOUT','本地专辑读取暂未确认，请重新读取'); localAlbumReject(error); reject(error); }),Math.min(LOCAL_ALBUM_READ_WAIT_TIMEOUT_MS,this.options.requestTimeoutMs??LOCAL_ALBUM_READ_WAIT_TIMEOUT_MS))
+      const timer=setTimeout(()=>withLocalAlbumContext(trace, () => { this.localAlbumPending.delete(call.id); localAlbumPhase('supervisor.timeout'); const error=new CoreIpcError('TIMEOUT','本地专辑读取暂未确认，请重新读取'); localAlbumReject(error); reject(error); }),Math.min(waitMs, this.options.requestTimeoutMs ?? waitMs))
       this.localAlbumPending.set(call.id,{call,generation,port,timer,...(trace ? {trace} : {}),
         resolve: value => withLocalAlbumContext(trace, () => { emitLocalAlbumNodeTrace('ok'); resolve(value); }),
         reject: error => withLocalAlbumContext(trace, () => { localAlbumReject(error); reject(error); }) })
@@ -1154,7 +1160,7 @@ export class CoreSupervisor {
         }
         if (read?.signal?.aborted) { abort(); return }
         emitRead('main.dispatch')
-        port?.postMessage(request)
+        port?.postMessage(familyEnvelope(request))
       } catch {
         clearTimeout(timer)
         this.removePending(id)
@@ -1418,6 +1424,7 @@ export class CoreSupervisor {
       if (!this.isCurrentRoute(attempt)) throw new CoreIpcError('NOT_READY', 'Core 启动路由已撤销')
       settled = true
       completedReady = true
+      attempt.readyAt = performance.now()
       clearTimeout(readyTimer)
       resolveReady()
     }
@@ -1755,6 +1762,8 @@ export class CoreSupervisor {
     const sameExitedActor = () => this.startupAttempt === exited && this.startupGeneration === exited.generation && !exited.valid
       && this.child === undefined && this.childExit === undefined && this.port === undefined
     if (!sameIntent() || !sameExitedActor()) return
+    // 短时间重复退出仍然停止重启。稳定服务五分钟后允许处理下一次独立故障。
+    if (exited.readyAt !== undefined && performance.now() - exited.readyAt >= 300_000) this.restartCount = 0
     if (this.restartCount >= 1) {
       this._status = 'failed'
       this.options.onLifecycle?.({ event: 'failed' })

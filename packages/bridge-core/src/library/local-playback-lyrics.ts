@@ -2,7 +2,7 @@ import type { LyricsSnapshot } from '@music-bridge/contracts';
 import { emptyLyricsSnapshot } from '../netease/lyrics.js';
 import type { LocalSourceFacts } from '../application/local-source-facts.js';
 import { MetadataLeaseReleaseError, SourceFileError, readonlySourceCandidateMetadata, withCheckedReadonlyMetadataSource } from '../recording/source-files.js';
-import { MAX_LOCAL_LRC_BYTES as MAX_BYTES, parseLocalPlaybackLrc, timedLyrics } from './local-timed-lyrics.js';
+import { MAX_LOCAL_LRC_BYTES as MAX_BYTES, parseLocalPlaybackLrc, parsePrivateLyrics, timedLyrics } from './local-timed-lyrics.js';
 export { parseLocalPlaybackLrc } from './local-timed-lyrics.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { getRustMediaWorkerPool, RustMediaWorkerError } from './rust-media-worker.js';
@@ -22,8 +22,11 @@ function embeddedLyrics(items: readonly MetadataEmbeddedLyricsCandidate[]): { sn
   if (choices.size !== 1) return { snapshot: unavailable(), code: choices.size > 1 ? 'EMBEDDED_AMBIGUOUS' : items.length ? 'INVALID_EMBEDDED_LYRICS' : 'NO_EMBEDDED_LYRICS' };
   return { snapshot: choices.values().next().value!, code: 'READY_EMBEDDED' };
 }
-/** 只由原Owner已签发播放ticket调用。Root/locator/signature来自原事实作者，没有路径或新Source授权输入。 */
-export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>, signal: AbortSignal, assertCurrent: () => void): Promise<LyricsSnapshot> {
+export type PrivateLyricsReader = (trackId: string) => string | null;
+
+/** 专辑、播放及手机共用同一条已授权的只读链。只有音频身份核实后才查该曲目的私有歌词。 */
+export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>, signal: AbortSignal, assertCurrent: () => void,
+  privateLyrics?: PrivateLyricsReader, strict = false): Promise<LyricsSnapshot> {
   const started = performance.now(), observation = facts.observation, dot = facts.relative.lastIndexOf('.');
   logLibraryOperation('metadata', 'lyrics.local.read', 'start');
   if (!observation || facts.track.segment !== null || dot <= facts.relative.lastIndexOf('/')) {
@@ -101,7 +104,13 @@ export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>,
         code: resultCode, count: selected.snapshot.lines.length, bytes: embedded.readEvidence.bytesRead,
         readMs: embedded.performance.readMs, parseMs: embedded.performance.parseMs, queueWaitMs: embedded.performance.queueWaitMs, elapsedMs: performance.now() - began,
       });
-      return selected.snapshot;
+      if (selected.snapshot.status === 'ready') return selected.snapshot;
+      check();
+      const text = privateLyrics?.(facts.track.id);
+      if (!text) return unavailable();
+      const saved = parsePrivateLyrics(text);
+      if (saved.status === 'ready') resultCode = 'READY_PRIVATE';
+      return saved;
     }, check, lease));
     check(); logLibraryOperation('metadata', 'lyrics.local.read', result.status === 'ready' ? 'complete' : 'skipped', { code: resultCode, count: result.lines.length, bytes: readBytes, elapsedMs: performance.now() - started });
     return result;
@@ -110,6 +119,18 @@ export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>,
     // 句柄或原保护释放未确认时不能降为无歌词；原ticket fence继续阻挡quiet和相关事实提交。
     if (error instanceof MetadataLeaseReleaseError) throw error;
     if (leases.size) throw new MetadataLeaseReleaseError();
+    if (strict) throw error;
     return unavailable();
   } finally { clearTimeout(timer); }
+}
+
+/** 不直接传递外部原文、元数据或路径，只显示已通过校验的正文。 */
+export function formatTimedLyrics(snapshot: LyricsSnapshot): string | undefined {
+  if (snapshot.status !== 'ready' || !snapshot.lines.length) return;
+  return snapshot.lines.map(({ startMs, text }) => {
+    const seconds = Math.floor(startMs / 1000);
+    const fraction = startMs % 1000;
+    return '[' + String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0')
+      + (fraction ? '.' + String(fraction).padStart(3, '0') : '') + '] ' + text;
+  }).join('\n');
 }

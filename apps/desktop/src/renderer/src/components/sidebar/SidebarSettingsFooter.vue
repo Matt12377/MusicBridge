@@ -18,7 +18,7 @@ const emit = defineEmits<{
 const activeCount = computed(() => {
   const snap = props.backgroundEngines
   if (!snap) return 0
-  return snap.activeCount + (snap.autoPipeline?.state === 'running' ? 1 : 0)
+  return Math.max(snap.activeCount, snap.autoPipeline?.state === 'running' ? 1 : 0)
 })
 const modelReady = computed(() => props.backgroundEngines?.acousticModel.state === 'ready')
 const engineSummary = computed(() => {
@@ -26,16 +26,20 @@ const engineSummary = computed(() => {
   if (!snap) return '媒体处理中心'
   if (snap.yieldingReason === 'acoustics_measurement') return '媒体处理 · 测量避让中'
   if (snap.autoPipeline?.state === 'running') {
-    return `媒体处理 · 自动 ${snap.autoPipeline.completedStages}/${snap.autoPipeline.totalStages}`
+    if (snap.autoPipeline.summary.includes('等待')) return '媒体处理 · 等待空闲'
+    const current = snap.autoPipeline.stages.findIndex(s => s.id === snap.autoPipeline?.currentStageId)
+    return current < 0 ? '媒体处理 · 准备中' : `媒体处理 · 第 ${current+1}/${snap.autoPipeline.totalStages} 步`
   }
   if (snap.autoPipeline?.state === 'armed_after_scan') {
-    return '媒体处理 · 扫完自动运行'
+    return '媒体处理 · 等待处理'
   }
   if (snap.activeCount > 0) {
     const running = snap.tasks.find(t => t.state === 'running')
     return running ? `${running.label} ${running.progressPct}%` : `媒体处理 · ${snap.activeCount} 项运行中`
   }
-  if (modelReady.value) return '媒体处理中心 · 就绪'
+  if (snap.autoPipeline?.state === 'error' || snap.hasError) return '媒体处理 · 有异常'
+  if (snap.autoPipeline?.state === 'stopped') return '媒体处理 · 本批已停止'
+  if (modelReady.value) return '媒体处理中心 · 空闲'
   return '媒体处理中心'
 })
 </script>

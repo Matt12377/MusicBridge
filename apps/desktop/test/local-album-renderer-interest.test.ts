@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { effectScope } from 'vue'
-import { useLocalAlbumBrowserPages } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
+import { useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import { createLocalAlbumBrowserModel } from '../src/renderer/src/composables/application/local-library-browser/model.js'
 import { LOCAL_ALBUM_STATUSES, type LocalAlbumArtworkReply, type LocalAlbumArtworkRequest, type LocalAlbumArtworkState, type LocalAlbumBrowserApi, type LocalAlbumFilterCounts, type LocalAlbumPage, type LocalAlbumQuery, type LocalAlbumSummary } from '../src/renderer/src/composables/application/local-library-browser/types.js'
 
@@ -62,12 +62,12 @@ function assertBudget(model: Browser, entries: number, bytes: number): void {
 
 test('正式双入口：默认自动读取9755项98页，离窗prepared不发RAM图API；可见近邻读图与返滚缓存继续工作', async t => {
   const time = clock(t), values = Array.from({ length: 9755 }, (_, index) => album(index)), queries: LocalAlbumQuery[] = [], reads: LocalAlbumArtworkRequest[] = []
-  const scope = effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: api(() => values, {
+  const scope = effectScope(), pages = scope.run(() => useLocalAlbumGallery({ api: api(() => values, {
     queryAlbums: async request => { queries.push(request); return page(request, values) },
     getArtwork: async request => { reads.push(request); return reply(request) },
   }) }))!
   t.after(() => scope.stop())
-  const model = pages.localLibrary
+  const model = pages
   await model.activate(); assert.equal(model.items.value.length, 100); assert.equal(queries.length, 1)
   await time.advance(0)
   assert.equal(reads.length, 0, '已prepared的首100项不能被Renderer重复全量hydrate')
@@ -89,7 +89,7 @@ test('正式双入口：默认自动读取9755项98页，离窗prepared不发RAM
   await time.advance(1500)
   assert.equal(reads.length, 16); assert.equal(queries.length, 98, '同状态图不制造计数补读，兴趣外也不接着hydrate')
   assertBudget(model, 2048, 32 * 1024 * 1024)
-  assert.equal(pages.coverDrop.items.value.length, 0, '未激活的第二入口不抢读全库')
+  assert.equal('coverDrop' in pages, false, '只创建一个画廊')
 })
 
 test('正式双入口：关闭全库RAM预热不阻止前台未prepared读取、显式失败重试和权威计数补读', async t => {
@@ -97,7 +97,7 @@ test('正式双入口：关闭全库RAM预热不阻止前台未prepared读取、
   values[1] = { ...values[1]!, artworkAvailable: false, artworkState: 'missing', statuses: ['missing-artwork'] }
   values[2] = { ...values[2]!, artworkAvailable: false, artworkState: 'unknown', artworkPrepared: false, statuses: [] }
   const original = values[2]!, scope = effectScope()
-  const pages = scope.run(() => useLocalAlbumBrowserPages({ api: api(() => values, {
+  const pages = scope.run(() => useLocalAlbumGallery({ api: api(() => values, {
     queryAlbums: async request => { queries.push(request); return page(request, values) },
     getArtwork: async request => {
       reads.push(request)
@@ -106,7 +106,7 @@ test('正式双入口：关闭全库RAM预热不阻止前台未prepared读取、
       return reply(request)
     },
   }) }))!
-  t.after(() => scope.stop()); const model = pages.localLibrary
+  t.after(() => scope.stop()); const model = pages
   await model.activate(); await time.advance(0); assert.equal(reads.length, 0)
   model.setArtworkWindow({ visible: [original], nearby: [values[1]!] })
   await model.ensureArtwork(original); assert.equal(model.artworkFor(original).status, 'error')
@@ -126,23 +126,23 @@ test('正式双入口：关闭全库RAM预热不阻止前台未prepared读取、
 
 test('正式双入口：显式开启旧RendererRAM预热仍真实完成，并与自动分页独立兼容', async t => {
   const time = clock(t), values = Array.from({ length: 4 }, (_, index) => album(index)), reads: string[] = [], offsets: number[] = []
-  const scope = effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ backgroundArtworkLoading: true, pageSize: 2, api: api(() => values, {
+  const scope = effectScope(), pages = scope.run(() => useLocalAlbumGallery({ backgroundArtworkLoading: true, pageSize: 2, api: api(() => values, {
     queryAlbums: async request => { offsets.push(request.offset); return page(request, values) },
     getArtwork: async request => { reads.push(request.albumKey); return reply(request) },
   }) }))!
-  t.after(() => scope.stop()); await pages.localLibrary.activate(); await time.advance(32)
+  t.after(() => scope.stop()); await pages.activate(); await time.advance(32)
   assert.deepEqual(offsets, [0, 2]); assert.deepEqual(reads, values.map(value => value.id))
-  assert.equal(pages.localLibrary.backgroundArtwork.value?.completed, 4); assert.equal(pages.localLibrary.backgroundArtwork.value?.running, false)
-  assert.equal(pages.localLibrary.getArtworkCacheUsage().entries, 4)
-  pages.localLibrary.deactivate(); await time.advance(0); assert.equal(reads.length, 4)
+  assert.equal(pages.backgroundArtwork.value?.completed, 4); assert.equal(pages.backgroundArtwork.value?.running, false)
+  assert.equal(pages.getArtworkCacheUsage().entries, 4)
+  pages.deactivate(); await time.advance(0); assert.equal(reads.length, 4)
 })
 
 test('正式双入口：真实计数补读失败仍保留错误和成功图片，不用关闭RAM预热掩盖红色告警', async t => {
   const time = clock(t), values = [{ ...album(0), artworkAvailable: false, artworkState: 'unknown' as const, artworkPrepared: false, statuses: [] }], queries: LocalAlbumQuery[] = []
-  const scope = effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: api(() => values, {
+  const scope = effectScope(), pages = scope.run(() => useLocalAlbumGallery({ api: api(() => values, {
     queryAlbums: async request => { queries.push(request); if (request.limit === 1) throw new Error('合成权威计数不可用'); return page(request, values) },
   }) }))!
-  t.after(() => scope.stop()); const model = pages.localLibrary
+  t.after(() => scope.stop()); const model = pages
   await model.activate(); model.setArtworkWindow({ visible: values, nearby: [] }); await model.ensureArtwork(values[0]!)
   const ready = model.artworkFor(values[0]!); assert.equal(ready.status, 'ready')
   await time.advance(250)

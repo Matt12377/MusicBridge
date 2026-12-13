@@ -33,12 +33,16 @@ const audio = (relative: string, album: string, number: number, embedded = false
     readEvidence: { bytesRead: 44, readCalls: 1, maxReadBytes: 44, allocationBytes: 44, elapsedMs: 1, wholeAudioHash: false, wholeAudioDecode: false } },
 })
 
-interface Frame { database: DatabaseSync; legacy: boolean; payloads: Map<string, string>; sql?: string; afterDrain?: () => void }
+interface Frame { database: DatabaseSync; legacy: boolean; payloads: Map<string, string>; sql?: string; afterDrain?: () => void; readRoots?: unknown[] }
 function instrumentation(t: test.TestContext) {
   const prepare = DatabaseSync.prototype.prepare, iterate = StatementSync.prototype.iterate, owners = new WeakMap<StatementSync, DatabaseSync>()
   let active: Frame | undefined
   const observedPrepare = function (this: DatabaseSync, sql: string) {
     let selected = sql
+    // 仅缩小分批门槛，后续两根的分组、关联、分页和末屏障均执行真实 SQL。
+    if (active?.database === this && active.readRoots && sql.includes('/* mb_album_large_catalog */')) {
+      selected = sql.replace('OFFSET 8192', 'OFFSET 1')
+    }
     if (active?.database === this && active.legacy && sql.includes('/* mb_album_compact_groups */')) {
       // 旧对照只撤回Compact选择段，facts、group、原Source与codec、MAT扫描事实和预算均沿当前真实工厂。
       selected = sql.replace(choices, windows)
@@ -54,6 +58,7 @@ function instrumentation(t: test.TestContext) {
     const frame = active
     if (!frame || owners.get(this) !== frame.database || !this.sourceSQL.includes('/* mb_album_compact_groups */')) return iterator
     frame.sql = this.sourceSQL
+    frame.readRoots?.push((bindings[0] as { root: unknown }).root)
     return (function* () {
       for (const row of iterator) {
         assert.equal(typeof row.payload, 'string')
@@ -129,6 +134,22 @@ function rawGroup(frame: Frame, album: dto.LocalAlbumSummary): Record<string, un
   const encoded = frame.payloads.get(identity(album.rootId, album.id)); assert.ok(encoded)
   return JSON.parse(encoded) as Record<string, unknown>
 }
+
+test('多根移动目录按根释放 SQL 回调参数，完整合并后才允许分页和复用', async t => {
+  const observed = instrumentation(t), f = await fixture(t)
+  const current = f.clone('catalog'), frame = observed.frame(current.database)
+  frame.readRoots = []
+  const read = (offset: number, limit: number) => observed.run(frame, () =>
+    current.repo.localCatalog.privateAlbumBrowserMobileStructure({
+      kind: 'groups', offset, limit, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null,
+    }, current.scope))
+  const first = read(0, 2), next = read(2, 100)
+  assert.deepEqual(frame.readRoots, current.scope.roots.map(view => view.root.id))
+  assert.doesNotMatch(frame.sql!, /@root IS NULL OR (?:a\.root_id|c\.root_id|library_root_id)=@root/u, '已知非空根时应使用等值索引，避免逐根扫描整个曲库')
+  assert.equal(first.total, frame.payloads.size)
+  assert.equal(next.total, first.total)
+  assert.deepEqual(new Set([...first.items, ...next.items].map(row => identity(row.album.rootId, row.album.id))), new Set(frame.payloads.keys()))
+})
 
 test('Compact选择：真实Repository多根/非首有图/全无图/跨目录edition/零成员与旧三窗口逐字节等价', async t => {
   const observed = instrumentation(t), f = await fixture(t)

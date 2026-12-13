@@ -220,7 +220,10 @@ onUnmounted(() => {
             </span>
           </div>
           <p class="dsp-subtitle">
-            双精度浮点 DSP · CoreAudio 独占整数直出 · UPnP 24-bit 网播
+            {{ recordingPureDirectLocked || config.output.pureDirect ? '原声直通 · 保留软件音量'
+              : config.roomCorrection?.enabled ? '听音室接管 · 音色与等响度已旁路'
+              : snapshot.telemetry.backend === 'roon' ? '仅预存 · Roon 独立处理音频'
+              : snapshot.presets.find(p => p.id === snapshot.activePresetId)?.description || '当前设置 · 选择预设可重新载入音色' }}
           </p>
         </div>
 
@@ -252,10 +255,7 @@ onUnmounted(() => {
           </button>
         </p>
         <p v-if="config.output.pureDirect && config.output.softwareVolumeDb < -0.5" class="dsp-notice">
-          安全电平保护生效：当前软件音量处于 {{ config.output.softwareVolumeDb.toFixed(1) }} dB 衰减，Pure Direct 已旁路全部 EQ/卷积但保留当前衰减以防音箱爆音。确认已由前级旋钮控音后，可点击
-          <button type="button" class="dsp-inline-action" @click="updateConfigLive((d) => { d.output.softwareVolumeDb = 0; }, true)">
-            归零至 0 dB 进入比特完美直通
-          </button>
+          软件音量保持 {{ config.output.softwareVolumeDb.toFixed(1) }} dB，切换直通不会改变音量设置。
         </p>
         <p v-if="recordingPureDirectLocked" class="dsp-notice is-warning" role="status">
           当前正在执行高保真磁带母带录音输出，已自动释放 CoreAudio 独占并锁定 Pure Direct 旁路，确保母带信号零污染。
@@ -275,6 +275,7 @@ onUnmounted(() => {
                 type="button"
                 class="preset-pill"
                 :class="{ 'is-active': snapshot.activePresetId === preset.id }"
+                :disabled="recordingPureDirectLocked || config.roomCorrection?.enabled === true"
                 :title="preset.description"
                 @click="applyPreset(preset.id)"
               >
@@ -498,7 +499,7 @@ onUnmounted(() => {
                 :disabled="config.output.pureDirect"
                 @click="updateConfigLive((d) => { d.loudness.mode = 'scene_tier'; }, true)"
               >
-                前级旋钮档位模式（推荐给 ARC LS28）
+                手动档位 · LS28 旋钮控音
               </button>
               <button
                 type="button"
@@ -506,7 +507,7 @@ onUnmounted(() => {
                 :disabled="config.output.pureDirect"
                 @click="updateConfigLive((d) => { d.loudness.mode = 'volume_dynamic'; d.loudness.enabled = true; }, true)"
               >
-                软件音量联动模式
+                跟随软件音量
               </button>
             </div>
 
@@ -519,7 +520,7 @@ onUnmounted(() => {
                 @click="setLoudnessTier('off')"
               >
                 <strong>关闭</strong>
-                <small>正常大声压聆听 · 零补偿</small>
+                <small>正常音量 · 不补偿</small>
               </button>
               <button
                 type="button"
@@ -528,7 +529,7 @@ onUnmounted(() => {
                 :disabled="config.output.pureDirect"
                 @click="setLoudnessTier('gentle')"
               >
-                <strong>轻声微补</strong>
+                <strong>轻柔</strong>
                 <small>低频 +{{ config.loudness.gentleCurve.bassGainDb.toFixed(1) }} dB · 高频 +{{ config.loudness.gentleCurve.trebleGainDb.toFixed(1) }} dB</small>
               </button>
               <button
@@ -538,7 +539,7 @@ onUnmounted(() => {
                 :disabled="config.output.pureDirect"
                 @click="setLoudnessTier('night')"
               >
-                <strong>深夜饱满</strong>
+                <strong>加强</strong>
                 <small>低频 +{{ config.loudness.nightCurve.bassGainDb.toFixed(1) }} dB · 高频 +{{ config.loudness.nightCurve.trebleGainDb.toFixed(1) }} dB</small>
               </button>
             </div>

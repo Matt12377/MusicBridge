@@ -1,7 +1,7 @@
 /**
- * Mousa 7.1.8 CoverDrop-Aligned 5-Source Synchronized Lyrics Resolver.
+ * 媒体处理中心的五来源同步歌词解析器。
  *
- * Sources (matching CoverDrop `local-library-lyrics` provider set):
+ * 数据来源
  *   1. NetEase Cloud Music (authenticated `netease.searchTracks` + `netease.getLyrics`)
  *   2. QQ Music (`c.y.qq.com` search + `fcg_query_lyric_new.fcg` base64 LRC)
  *   3. Kugou Music (`lyrics.kugou.com/search` + `/download` with millisecond duration hint)
@@ -45,6 +45,7 @@ export interface MultiSourceLyricsTrackQuery {
   album?: string;
   durationMs?: number;
   customQuery?: string;
+  signal?: AbortSignal;
 }
 
 const SOURCE_LABELS: Record<GovernanceLyricsProviderId, string> = {
@@ -169,6 +170,59 @@ function scoreTrackCandidate(
   return score;
 }
 
+// 仅用于自动采用。保留手动搜索结果，已有手动歌词和磁盘 LRC 均不覆盖。
+export function timedLyricsMatch(query: MultiSourceLyricsTrackQuery, hit: MultiSourceLyricsCandidate, strict = true): boolean {
+  if (!hit.synced || !query.artist || (strict && (!query.durationMs || !hit.durationMs))
+      || (query.durationMs !== undefined && (!Number.isFinite(query.durationMs) || query.durationMs <= 0))
+      || (hit.durationMs !== undefined && (!Number.isFinite(hit.durationMs) || hit.durationMs <= 0))
+      || (query.durationMs && hit.durationMs && Math.abs(query.durationMs-hit.durationMs) > 3000)
+      || normToken(query.artist) !== normToken(hit.artist) || !normToken(query.title)
+      || normToken(query.title) !== normToken(hit.title) || !normToken(hit.artist)
+      || detectVersionKind(query.title) === 'instrumental' || detectVersionKind(query.title) !== detectVersionKind(hit.title)
+      || !hit.lrcText || hit.lrcText.length > 256_000) return false;
+  const offsets = [...hit.lrcText.matchAll(/\[offset\s*:\s*([+-]?\d+)\s*\]/giu)];
+  if (offsets.length > 1) return false;
+  const offset = Number(offsets[0]?.[1] ?? 0);
+  if (Math.abs(offset) > 5000) return false;
+  for (const match of hit.lrcText.matchAll(/\[(ti|ar)\s*:\s*([^\]\r\n]+)\]/giu)) {
+    const name = match[2]!.trim(), kind = match[1]!.toLowerCase();
+    if (name && (normToken(name) !== normToken(kind === 'ti' ? query.title : query.artist)
+      || (kind === 'ti' && detectVersionKind(name) !== detectVersionKind(query.title)))) return false;
+  }
+  if (strict) {
+    // 不在比较版本前移除括号，避免粤语版、重混和现场的歌词相互冒用。
+    const exact = (text:string) => foldTraditionalChinese(text).normalize('NFKC').toLowerCase().replace(/[\p{P}\p{Z}\s]/gu,'');
+    if (exact(query.title)!==exact(hit.title) || exact(query.artist)!==exact(hit.artist)) return false;
+    if (query.album && hit.album && exact(query.album)!==exact(hit.album)) return false;
+    if (query.album && !hit.album && detectVersionKind(query.album)!=='original') return false;
+    // 搜索结果正确也可能附带另一版的歌词。逐项核对，包括重复或相互冲突的头部。
+    const expected = { ti: query.title, ar: query.artist, al: query.album || hit.album };
+    for (const field of hit.lrcText.matchAll(/\[(ti|ar|al)\s*:\s*([^\]\r\n]+)\]/giu)) {
+      const name = field[2]!.trim();
+      const target = expected[field[1]!.toLowerCase() as keyof typeof expected];
+      if (name && target && exact(name)!==exact(target)) return false;
+    }
+    const body = hit.lrcText.replace(/\[[^\]]*\]/gu,'').trim();
+    if (INSTRUMENTAL_PLACEHOLDER_RE.test(body)) return false;
+  }
+  const times = new Set<number>();
+  let last = -Infinity, bodyLines = 0;
+  if (strict) for (const line of hit.lrcText.split(/\r?\n/u)) {
+    if (/^\s*(?:\[\d{1,4}:\d{2}(?:[.:]\d{1,3})?\])+\s*[^\s\[]/u.test(line)) bodyLines++;
+  }
+  if (strict && bodyLines < 3) return false;
+  for (const match of hit.lrcText.matchAll(/\[(\d{1,4}):(\d{2})(?:[.:](\d{1,3}))?\]/gu)) {
+    const second = Number(match[2]);
+    if (second > 59) return false;
+    const ms = (Number(match[1])*60 + second)*1000 + Number((match[3] ?? '').padEnd(3,'0')) - offset;
+    if (ms < -5000 || ms > (query.durationMs ?? hit.durationMs ?? 3600000) + 5000) return false;
+    if (strict && ms < last) return false;
+    last = ms;
+    times.add(ms);
+  }
+  return times.size >= (strict ? 3 : 2);
+}
+
 export class MultiSourceLyricsResolver {
   private readonly cooldownUntil = new Map<GovernanceLyricsProviderId, number>();
 
@@ -189,14 +243,15 @@ export class MultiSourceLyricsResolver {
     source: GovernanceLyricsProviderId,
     url: string,
     headers: Record<string, string> = {},
+    signal?: AbortSignal,
     timeoutMs = 5500,
   ): Promise<T | null> {
-    if (this.isCooling(source)) return null;
+    if (signal?.aborted || this.isCooling(source)) return null;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const resp = await this.fetchImpl(url, {
-        signal: ctrl.signal,
+        signal: signal ? AbortSignal.any([ctrl.signal,signal]) : ctrl.signal,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Mousa/7.1.8',
           Accept: 'application/json, text/plain',
@@ -241,6 +296,7 @@ export class MultiSourceLyricsResolver {
       if (!page?.items?.length) return [];
       const out: MultiSourceLyricsCandidate[] = [];
       for (const item of page.items) {
+        if (query.signal?.aborted) return [];
         const artistStr = item.artists.join(' / ');
         const score = query.customQuery
           ? 60
@@ -295,7 +351,7 @@ export class MultiSourceLyricsResolver {
           }>;
         };
       };
-    }>('qq', searchUrl, { Referer: 'https://y.qq.com/' });
+    }>('qq', searchUrl, { Referer: 'https://y.qq.com/' }, query.signal);
     const list = searchJson?.data?.song?.list ?? [];
     if (list.length === 0) return [];
     const out: MultiSourceLyricsCandidate[] = [];
@@ -315,7 +371,7 @@ export class MultiSourceLyricsResolver {
           });
       if (!query.customQuery && score < 60) continue;
       const bodyUrl = `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?format=json&songmid=${encodeURIComponent(songmid)}&nobase64=0`;
-      const bodyJson = await this.fetchJson<{ code?: number; lyric?: string }>('qq', bodyUrl, { Referer: 'https://y.qq.com/' });
+      const bodyJson = await this.fetchJson<{ code?: number; lyric?: string }>('qq', bodyUrl, { Referer: 'https://y.qq.com/' }, query.signal);
       if (!bodyJson || bodyJson.code !== 0 || !bodyJson.lyric) continue;
       let lrc = '';
       try {
@@ -357,7 +413,7 @@ export class MultiSourceLyricsResolver {
         singer?: string;
         duration?: number;
       }>;
-    }>('kugou', searchUrl);
+    }>('kugou', searchUrl, {}, query.signal);
     const cands = searchJson?.candidates ?? [];
     if (cands.length === 0) return [];
     const out: MultiSourceLyricsCandidate[] = [];
@@ -377,7 +433,7 @@ export class MultiSourceLyricsResolver {
           });
       if (!query.customQuery && score < 60) continue;
       const dlUrl = `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(id)}&accesskey=${encodeURIComponent(accesskey)}&fmt=lrc&charset=utf8`;
-      const dlJson = await this.fetchJson<{ content?: string }>('kugou', dlUrl);
+      const dlJson = await this.fetchJson<{ content?: string }>('kugou', dlUrl, {}, query.signal);
       if (!dlJson?.content) continue;
       let lrc = '';
       try {
@@ -414,7 +470,7 @@ export class MultiSourceLyricsResolver {
         ALBUM?: string;
         DURATION?: string | number;
       }>;
-    }>('kuwo', searchUrl);
+    }>('kuwo', searchUrl, {}, query.signal);
     const list = searchJson?.abslist ?? [];
     if (list.length === 0) return [];
     const out: MultiSourceLyricsCandidate[] = [];
@@ -438,7 +494,7 @@ export class MultiSourceLyricsResolver {
       const lrcUrl = `https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${encodeURIComponent(rid)}`;
       const lrcJson = await this.fetchJson<{
         data?: { lrclist?: Array<{ time?: string | number; lineLyric?: string }> | null };
-      }>('kuwo', lrcUrl);
+      }>('kuwo', lrcUrl, {}, query.signal);
       const lrclist = lrcJson?.data?.lrclist;
       if (!Array.isArray(lrclist) || lrclist.length < 3) continue;
       const lines: string[] = [];
@@ -485,7 +541,7 @@ export class MultiSourceLyricsResolver {
       instrumental?: boolean;
       syncedLyrics?: string;
       plainLyrics?: string;
-    }>>('lrclib', url);
+    }>>('lrclib', url, {}, query.signal);
     if (!Array.isArray(arr) || arr.length === 0) return [];
     const out: MultiSourceLyricsCandidate[] = [];
     for (const r of arr) {
@@ -538,13 +594,16 @@ export class MultiSourceLyricsResolver {
   /**
    * 后台批量模式：按语种智能排序依次尝试五路源，命中首个高置信同步歌词（score >= 70）即刻返回，省流且极快。
    */
-  async findBestSyncedLyrics(query: MultiSourceLyricsTrackQuery): Promise<MultiSourceLyricsCandidate | null> {
+  async findBestSyncedLyrics(query: MultiSourceLyricsTrackQuery, strict = false): Promise<MultiSourceLyricsCandidate | null> {
     const order = this.pickSourceOrder(query);
     let fallback: MultiSourceLyricsCandidate | null = null;
     for (const src of order) {
+      query.signal?.throwIfAborted();
       if (this.isCooling(src)) continue;
       const hits = await this.queryOneSource(src, query, 2);
-      for (const hit of hits) {
+      query.signal?.throwIfAborted();
+      for (const hit of [...hits].sort((a,b) => b.score-a.score)) {
+        if (!timedLyricsMatch(query,hit,strict)) continue;
         if (hit.score >= 75) return hit;
         if (!fallback || hit.score > fallback.score) fallback = hit;
       }

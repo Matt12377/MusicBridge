@@ -964,7 +964,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
             seedRef: ref,
             anchorTrack: hydrateRow(artistRows[0]!),
             rowIndices: artistRows.map(ar => ar.row_index),
-            confidenceWeight: 0.82,
+            confidenceWeight: 0.35,
           };
         }
       }

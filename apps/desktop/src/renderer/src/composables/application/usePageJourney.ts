@@ -171,7 +171,6 @@ export function usePageJourney(options: PageJourneyOptions) {
     if (view === 'netease-hub') sidebar.setActiveSource({ type: 'netease-hub' })
     if (view === 'local-library') sidebar.setActiveSource({ type: 'local-library' })
     if (view === 'library-governance') sidebar.setActiveSource({ type: 'library-governance' })
-    if (view === 'coverdrop') sidebar.setActiveSource({ type: 'coverdrop' })
     if (view === 'mousa-hearts') sidebar.setActiveSource({ type: 'mousa-hearts' })
     if (view === 'mousa-daily35') sidebar.setActiveSource({ type: 'mousa-daily35' })
     if (view === 'mousa-local-channel' && sidebar.activeSource.value.type !== 'mousa-local-channel') {
@@ -207,8 +206,6 @@ export function usePageJourney(options: PageJourneyOptions) {
         return 'local-library'
       case 'library-governance':
         return 'library-governance'
-      case 'coverdrop':
-        return 'coverdrop'
       case 'collection':
         return 'collection'
       case 'recording':

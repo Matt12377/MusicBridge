@@ -1,3 +1,10 @@
+import type { ScanScope } from '../background-engines/scan-followup.js';
+import { lyricsEvidence, LyricsTasks } from './lyrics-policy.js';
+import { matchingStyle, type VerifiedStyle, libraryBindings, loadFileEvidence, evidenceFor, readEvidencePages } from './catalog-evidence.js';
+import { IdleBackfill, type IdleLoudness } from './idle-backfill.js';
+import { warmPrivatePreview } from './local-cover-extractor.js';
+import { AutomaticRecognition } from './automatic-recognition.js';
+import { credible } from './recording-match.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -50,12 +57,13 @@ import type {
   PageRequest,
   TrackSummary,
 } from '@music-bridge/contracts';
-import { parseLyricsResponse } from '../netease/lyrics.js';
+import { parsePrivateLyrics } from '../library/local-timed-lyrics.js';
 import {
   GENRE_TAXONOMY,
   LANGUAGE_TAXONOMY,
   getLanguageLabel,
   getPrimaryGenreLabel,
+  isPrimaryGenreCode,
   inferDualAxisPriorFromPath,
   normalizeLanguageCode,
 } from '@music-bridge/contracts';
@@ -104,6 +112,7 @@ import {
 export interface GovernanceNeteaseAlbumSearchPort {
   searchAlbums(query: string, page: PageRequest): Promise<Page<AlbumSummary>>;
   getAlbum?(albumId: string, page: PageRequest): Promise<AlbumDetail>;
+  getAlbumForArtwork?(albumId:string,page:PageRequest):Promise<{album:AlbumDetail;year:number|undefined}>;
   searchTracks?(query: string, page: PageRequest): Promise<Page<TrackSummary>>;
   getLyrics?(trackId: string): Promise<LyricsSnapshot>;
 }
@@ -115,6 +124,7 @@ interface AcousticGenreHint {
 }
 
 interface RawRoot {
+  automatic?: boolean;
   rootId: string;
   sourceRootId: string;
   label: string;
@@ -144,6 +154,10 @@ interface RawTrack {
   rawYear?: number;
   rawDurationMs?: number;
   rawGenres?: readonly string[];
+  support?: VerifiedStyle;
+  hasOverride?: boolean;
+  embeddedLyrics?: boolean;
+  embeddedArt?: boolean;
 }
 
 export interface ControlledSourceWriteJournalEntry {
@@ -515,6 +529,20 @@ export interface LibraryGovernanceServiceOptions {
  * - 绝不将 WAV 转为 FLAC；绝不删除或移动整轨母带文件（供录音模块复用）；
  * - 全部治理结果写入独立 library-governance.v1.sqlite，每批操作均支持一键撤回。
  */
+interface GenreView {
+  revision:string;
+  tracksById:Map<string,RawTrack>;
+  rootsById:Map<string,RawRoot>;
+  dirs:Map<string,RawTrack[]>;
+  overlays:Map<string,TrackGovernanceOverlayRecord>;
+  resolved:Map<string,{
+    language?:LanguageCode;region?:string;primaryGenre?:PrimaryGenreCode;subGenres:readonly string[];
+    genreConfidence?:number;genreSource?:string;
+  }>;
+  facets:Map<string,LibraryGovernanceDualAxisFacets>;
+  page?:{key:string;revision:string;tracks:RawTrack[]};
+}
+
 export class LibraryGovernanceService {
   private readonly collectionDbPath: string;
   private readonly artworkDbPath: string;
@@ -566,7 +594,14 @@ export class LibraryGovernanceService {
     failedCount: 0,
     updatedAt: Date.now(),
   };
+  private readonly lyricsTasks = new LyricsTasks();
   private lyricsBatchAbort = false;
+  private lyricsBatchStop?: AbortController;
+  private playbackBusy: () => boolean = () => false;
+
+  private async yieldToPlayback(stopped: () => boolean): Promise<void> {
+    while (!stopped() && this.playbackBusy()) await new Promise(resolve => setTimeout(resolve, 400));
+  }
   private lyricsBatchPromise: Promise<void> | null = null;
   private lyricsBatchStatus: LibraryGovernanceLyricsBatchJobStatus = {
     state: 'idle',
@@ -623,6 +658,9 @@ export class LibraryGovernanceService {
         ? path.join(path.dirname(path.resolve(options.collectionDbPath)), 'recommendations-index')
         : '');
     this.store = options.store;
+    this.forgetGenreEdits=this.store.observeGenreEdits?.(ids=>{
+      for(const id of ids) this.dirtyGenreTracks.add(id);
+    });
     this.netease = options.netease;
     this.onGovernanceMutated = options.onGovernanceMutated;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -1258,14 +1296,90 @@ export class LibraryGovernanceService {
     this.cachedSnapshot = null;
   }
 
+  private automaticRecognition?: AutomaticRecognition;
+  private idleTimer?: NodeJS.Timeout;
+  private idleJob: Promise<void> | undefined;
+  private startIdleBackfill(dataset:string, busy:()=>boolean, audio?:IdleLoudness):void {
+    const work=new IdleBackfill(this.collectionDbPath,dataset,this.store,()=>{
+      this.invalidate(); this.onGovernanceMutated?.();
+    },audio);
+    const blocked=()=>this.genreClosed || busy() || !this.automaticProcessingEnabled();
+    const run=async()=>{
+      let delay=10_000;
+      try {
+        if(blocked()) return;
+        await this.prepareGenreBrowser(true);
+        const view=this.genreProjection;
+        if(!view || blocked() || view.revision!==this.genreStamp()) return;
+        this.refreshEditedDirectories(view);
+        delay=await work.step(view,()=>{
+          try {return blocked() || this.genreProjection!==view || this.genreStamp()!==view.revision;}
+          catch {return true;}
+        });
+      } catch {
+        // 库切换或短时读锁时保留进度，稍后重新验证。
+        delay=30_000;
+      } finally { if(!this.genreClosed) schedule(delay); }
+    };
+    const schedule=(delay:number)=>{
+      this.idleTimer=setTimeout(()=>{this.idleJob=run();},delay);
+      this.idleTimer.unref();
+    };
+    schedule(20_000);
+  }
+  interruptRecognitionForPlayback(): void { this.automaticRecognition?.yieldToPlayback(); }
+  startRecognition(datasetId: string, busy: () => boolean, batchActive?: () => boolean, audio?:IdleLoudness): void {
+    this.playbackBusy = busy;
+    if (!this.genreWarmTimer && this.store.dbPath!==':memory:' && this.collectionDbPath && !this.genreClosed) {
+      // 让首屏和播放先行。未启用联网识别也能本地预建。
+      this.genreWarmTimer=setTimeout(()=>{
+        void this.prepareGenreBrowser(true).catch(()=>{ /* 访问时重试，绝不发布半成品 */ });
+      },1800);
+      this.genreWarmTimer.unref();
+    }
+    if (this.automaticRecognition || !this.collectionDbPath || this.store.dbPath === ':memory:'
+      || !/^[a-zA-Z0-9_-]{1,128}$/u.test(datasetId) || this.store.getSetting('recognition_enabled') === '0') return;
+    const root = path.dirname(this.collectionDbPath);
+    // 联网按本机授权开启。变更只交给资料库现有的可撤回批次和私有封面/歌词存储。
+    const online = fs.existsSync(path.join(root,'recognition-online.enabled'));
+    this.automaticRecognition = new AutomaticRecognition({
+      database:this.collectionDbPath,store:this.store,online,busy:() => busy() || !!batchActive?.(),lyrics:this.lyricsResolver,lyricsTasks:this.lyricsTasks,
+      artistDatabase:path.join(root,'artist-search',datasetId,'catalog.sqlite'),
+      changed:() => { this.invalidate(); this.onGovernanceMutated?.(); },
+      privateLyricsSaved: trackId => this.notePrivateLyrics(trackId),
+      covers:active => {
+        if (this.artworkBatchStatus.state==='running' || busy() || !this.automaticProcessingEnabled()) return false;
+        // 索引换代时等空闲预建完成，禁止回退到同步的全库健康报告。
+        if (!this.genreProjection || this.genreProjection.revision!==this.genreStamp()) {
+          void this.prepareGenreBrowser(true).catch(()=>undefined);
+          return false;
+        }
+        this.startArtworkBatch({bucket:'missing-artwork',overwriteExisting:false,privateOnly:true,active,localOnly:!online});
+        return true;
+      },
+    });
+    this.startIdleBackfill(datasetId,()=>busy() || !!batchActive?.(),audio);
+    this.automaticRecognition.start();
+  }
+
   async shutdown(): Promise<void> {
+    this.genreClosed=true;
+    if(this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.genreWarmTimer) clearTimeout(this.genreWarmTimer);
+    this.forgetGenreEdits?.();
+    this.genreProjection=undefined;
+    const stoppingRecognition = this.automaticRecognition?.close();
+    await this.idleJob;
     this.durationJobAbort = true;
     this.artworkBatchAbort = true;
     this.lyricsBatchAbort = true;
+    this.lyricsBatchStop?.abort();
     this.cueSplitAbortController?.abort();
     this.genreEnrichAbort?.abort();
     this.sacdExtractAbort?.abort();
     const pending = [
+      this.preparingGenres,
+      stoppingRecognition,
       this.durationJobPromise,
       this.cueSplitJobPromise,
       this.artworkBatchPromise,
@@ -1294,7 +1408,8 @@ export class LibraryGovernanceService {
           WHERE lcr.id = ?
         `).get(rootId) as { root_id: string; source_root_id: string; lcr_data: string; sr_data: string } | undefined;
         if (!row) return;
-        const sr = safeJson<{ path?: string; label?: string }>(row.sr_data, {});
+        const sr = safeJson<{ path?: string; label?: string; authorized?:boolean }>(row.sr_data, {});
+        if (sr.authorized===false || libraryBindings(db).get(rootId)===false) return;
         const lcr = safeJson<{ label?: string }>(row.lcr_data, {});
         const rootPath = typeof sr.path === 'string' ? sr.path.replace(/\/+$/u, '') : '';
         const label = (typeof lcr.label === 'string' && lcr.label.trim())
@@ -1328,47 +1443,9 @@ export class LibraryGovernanceService {
     }
   }
 
-  private getSnapshot(forceRefresh = false): GovernanceSnapshot {
-    const now = Date.now();
-    if (!forceRefresh && this.cachedSnapshot && now - this.cachedSnapshot.computedAt < SNAPSHOT_TTL_MS) {
-      return {
-        ...this.cachedSnapshot,
-        health: {
-          ...this.cachedSnapshot.health,
-          lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
-          durationJob: { ...this.durationJobStatus },
-          artworkBatchJob: { ...this.artworkBatchStatus },
-          lyricsBatchJob: { ...this.lyricsBatchStatus },
-          genreEnrichJob: { ...this.genreEnrichStatus },
-          sacdExtractJob: this.getSacdExtractStatus(),
-          recentBatches: this.store.listBatches(15),
-        },
-      };
-    }
-
-    // 重要：绝不在 forceRefresh 时清空已持久化的 NAS .lrc 目录索引（用户 NAS 可能有 6 万+ 真实 .lrc）；
-    // 小曲库（<= 64 目录）下方会自动同步刷新，大 NAS 曲库只增量补扫未缓存目录！
-
-    let overlays = this.store.getAllOverlays();
-    const durations = this.store.getAllDurations();
-    const artworkOverrides = this.store.getAllArtworkOverrides();
-    const primaryEditions = this.store.getAllPrimaryEditions();
-    const aliasRules = this.store.listArtistAliases();
-    const aliasByKey = new Map<string, LibraryGovernanceArtistAliasRule>();
-    for (const r of aliasRules) {
-      aliasByKey.set(r.aliasKey, r);
-    }
-
-    // 1. 从只读 collection.v1.sqlite 读取根目录、音轨、CUE 引用、被拒文件
-    const rawRoots: RawRoot[] = [];
-    const rawTracks: RawTrack[] = [];
-    const cueAssetTrackCounts = new Map<string, number>();
-    const failedCueByDir = new Map<string, { relative: string; failureCode: string }>();
-    const rejectedIssues: LibraryGovernanceIssueItem[] = [];
-    const rejectedByReason: Record<string, number> = {};
-
-    this.withReadOnlyDb(this.collectionDbPath, undefined, db => {
-      // Roots
+  private catalogueRoots(db:DatabaseSync, bindings:Map<string,boolean>) {
+      const rawRoots: RawRoot[]=[];
+      // 已停用入口只从当前视图排除，库记录和历史保留。
       try {
         const rootRows = db.prepare(`
           SELECT lcr.id AS root_id, lcr.source_root_id, lcr.data AS lcr_data, sr.data AS sr_data
@@ -1376,14 +1453,17 @@ export class LibraryGovernanceService {
           JOIN source_roots sr ON sr.id = lcr.source_root_id
         `).all() as Array<{ root_id: string; source_root_id: string; lcr_data: string; sr_data: string }>;
         for (const row of rootRows) {
-          const sr = safeJson<{ path?: string; label?: string }>(row.sr_data, {});
-          const lcr = safeJson<{ label?: string }>(row.lcr_data, {});
+          if (bindings.get(row.root_id) === false) continue;
+          const sr = safeJson<{ path?: string; label?: string; authorized?:boolean }>(row.sr_data, {});
+          if (sr.authorized===false) {bindings.set(row.root_id,false);continue;}
+          const lcr = safeJson<{ label?: string; role?:string }>(row.lcr_data, {});
           const rootPath = typeof sr.path === 'string' ? sr.path.replace(/\/+$/u, '') : '';
           const label = (typeof lcr.label === 'string' && lcr.label.trim())
             || (typeof sr.label === 'string' && sr.label.trim())
             || path.basename(rootPath)
             || row.root_id;
           rawRoots.push({
+            automatic: bindings.get(row.root_id)===true && sr.authorized===true && lcr.role==='library' && path.isAbsolute(rootPath),
             rootId: row.root_id,
             sourceRootId: row.source_root_id,
             label,
@@ -1409,6 +1489,170 @@ export class LibraryGovernanceService {
       }
 
       const rootById = new Map(rawRoots.map(r => [r.rootId, r]));
+
+      return rootById;
+  }
+
+  private *catalogueTracks(db:DatabaseSync, bindings:Map<string,boolean>,
+    evidence:ReturnType<typeof loadFileEvidence>, rootById:ReadonlyMap<string,RawRoot>, scope?: ScanScope):Generator<RawTrack> {
+      // 全量曲目
+      const assetCols = db.prepare(`PRAGMA table_info(local_catalog_assets)`).all() as Array<{ name: string }>;
+      const hasAssetSha256 = assetCols.some((c) => c.name === 'sha256');
+      const trackRows = db.prepare(`
+        SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
+               ${hasAssetSha256 ? 'a.sha256 AS asset_sha256,' : 'NULL AS asset_sha256,'}
+               a.data AS asset_data,
+               o.data AS obs_data, o.rowid AS obs_id, ov.data AS override_data
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        LEFT JOIN local_catalog_observations o ON o.rowid = (
+          SELECT MAX(last.rowid) FROM local_catalog_observations last WHERE last.track_id = t.id
+        )
+        LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+        ${scope ? 'WHERE t.id IN (SELECT value FROM json_each(?))' : ''}
+      `).iterate(...(scope ? [JSON.stringify([...scope.neighbors])] : [])) as Iterable<{
+        id: string;
+        asset_id: string;
+        track_data: string;
+        root_id: string;
+        relative: string;
+        asset_sha256: string | null;
+        asset_data: string | null;
+        obs_data: string | null;
+        obs_id: number | null;
+        override_data: string | null;
+      }>;
+
+      for (const r of trackRows) {
+        if (bindings.get(r.root_id) === false) continue;
+        const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
+        const assetJson = safeJson<{ size?: unknown; mtimeMs?: unknown; fileRevision?: string }>(r.asset_data, {});
+        const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
+        const ovJson = safeJson<{ fields?: Record<string, { action?: string; value?: string }> }>(r.override_data, {});
+        const fields = obsJson.fields ?? {};
+        const pick = (key: string): string | undefined => {
+          const ov = ovJson.fields?.[key];
+          if (ov?.action === 'set' && typeof ov.value === 'string') return ov.value.trim() || undefined;
+          if (ov?.action === 'clear') return undefined;
+          const v = fields[key];
+          return typeof v === 'string' ? v.trim() || undefined : undefined;
+        };
+
+        const rawArtists = Array.isArray(fields.artists)
+          ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          : [];
+        const rawArtist = rawArtists[0] ?? pick('artist') ?? pick('albumArtist');
+        const rawTitle = pick('title');
+        const rawAlbum = pick('album');
+        const yearStr = pick('year') ?? (typeof fields.year === 'number' && Number.isFinite(fields.year) ? String(Math.round(fields.year)) : undefined);
+        const yearNum = yearStr ? Number.parseInt(yearStr.slice(0, 4), 10) : NaN;
+        const rawYear = Number.isSafeInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100 ? yearNum : undefined;
+        const durRaw = fields.durationMs ?? fields.duration_ms;
+        const rawDurationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0
+          ? Math.round(durRaw)
+          : undefined;
+        const rawGenresList: string[] = [];
+        if (Array.isArray(fields.genres)) {
+          for (const g of fields.genres) {
+            if (typeof g === 'string' && g.trim()) rawGenresList.push(g.trim());
+          }
+        }
+        const fileEvidence = evidenceFor(evidence, r.id, r.asset_id, assetJson.fileRevision);
+        if (!rawGenresList.length && !fields.genre && fileEvidence) rawGenresList.push(...fileEvidence.genres);
+        const singleGenre = pick('genre');
+        if (singleGenre && !rawGenresList.includes(singleGenre)) rawGenresList.push(singleGenre);
+
+        const root = rootById.get(r.root_id);
+        const dirRel = getRelativeDir(r.relative);
+        const isCueSegment = trackJson.segment !== null && trackJson.segment !== undefined;
+        const bounds = isCueSegment ? extractTrackSegmentBounds(trackJson.segment) : {};
+        const segSuffix =
+          isCueSegment && (bounds.startMs !== undefined || bounds.endMs !== undefined)
+            ? `@${bounds.startMs ?? 0}-${bounds.endMs ?? 0}`
+            : '';
+        const normRel = r.relative.normalize('NFC');
+        const baseSig =
+          typeof r.asset_sha256 === 'string' && r.asset_sha256.length > 0
+            ? r.asset_sha256
+            : typeof assetJson.size === 'number' && typeof assetJson.mtimeMs === 'number'
+              ? `${assetJson.size}:${Math.trunc(assetJson.mtimeMs)}`
+              : undefined;
+
+        yield {
+          trackId: r.id,
+          ...(r.override_data ? {hasOverride:true} : {}),
+          assetId: r.asset_id,
+          rootId: r.root_id,
+          rootPath: root?.path ?? '',
+          rootLabel: root?.label ?? r.root_id,
+          relative: r.relative,
+          portableKey: `${normRel}${segSuffix}`,
+          dirKey: `${r.root_id}\0${dirRel}`,
+          audioFormat: inferFormat(r.relative),
+          isCueSegment,
+          ...(bounds.startMs !== undefined ? { segmentStartMs: bounds.startMs } : {}),
+          ...(bounds.endMs !== undefined ? { segmentEndMs: bounds.endMs } : {}),
+          ...(baseSig ? { fileSignature: `${baseSig}${segSuffix}` } : {}),
+          ...(rawTitle ? { rawTitle } : {}),
+          ...(rawArtist ? { rawArtist } : {}),
+          ...(rawAlbum ? { rawAlbum } : {}),
+          ...(rawYear !== undefined ? { rawYear } : {}),
+          ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
+          ...(fileEvidence?.style && !r.override_data && !isCueSegment &&
+              fileEvidence.style.root===r.root_id && fileEvidence.style.relative===r.relative &&
+              fileEvidence.style.observation===r.obs_id ? {support:fileEvidence.style} : {}),
+          ...(fileEvidence?.embeddedLyrics ? {embeddedLyrics:true} : {}),
+          ...(fileEvidence?.embeddedArt ? {embeddedArt:true} : {}),
+          ...(rawGenresList.length > 0 ? { rawGenres: rawGenresList } : {}),
+        };
+      }
+
+  }
+
+  private getSnapshot(forceRefresh = false, scope?: ScanScope): GovernanceSnapshot {
+    const now = Date.now();
+    if (!scope && !forceRefresh && this.cachedSnapshot && now - this.cachedSnapshot.computedAt < SNAPSHOT_TTL_MS) {
+      return {
+        ...this.cachedSnapshot,
+        health: {
+          ...this.cachedSnapshot.health,
+          lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
+          durationJob: { ...this.durationJobStatus },
+          artworkBatchJob: { ...this.artworkBatchStatus },
+          lyricsBatchJob: { ...this.lyricsBatchStatus },
+          genreEnrichJob: { ...this.genreEnrichStatus },
+          sacdExtractJob: this.getSacdExtractStatus(),
+          recentBatches: this.store.listBatches(15),
+        },
+      };
+    }
+
+    // 重要：绝不在 forceRefresh 时清空已持久化的 NAS .lrc 目录索引（用户 NAS 可能有 6 万+ 真实 .lrc）；
+    // 小曲库（<= 64 目录）下方会自动同步刷新，大 NAS 曲库只增量补扫未缓存目录！
+
+    let overlays = this.store.getAllOverlays(scope?.neighbors);
+    const durations = this.store.getAllDurations(scope?.neighborAssets);
+    const artworkOverrides = this.store.getAllArtworkOverrides();
+    const primaryEditions = this.store.getAllPrimaryEditions();
+    const aliasRules = this.store.listArtistAliases();
+    const aliasByKey = new Map<string, LibraryGovernanceArtistAliasRule>();
+    for (const r of aliasRules) {
+      aliasByKey.set(r.aliasKey, r);
+    }
+
+    // 1. 从只读 collection.v1.sqlite 读取根目录、音轨、CUE 引用、被拒文件
+    const rawRoots: RawRoot[] = [];
+    const rawTracks: RawTrack[] = [];
+    const cueAssetTrackCounts = new Map<string, number>();
+    const failedCueByDir = new Map<string, { relative: string; failureCode: string }>();
+    const rejectedIssues: LibraryGovernanceIssueItem[] = [];
+    const rejectedByReason: Record<string, number> = {};
+
+    this.withReadOnlyDb(this.collectionDbPath, undefined, db => {
+      const bindings = libraryBindings(db);
+      const evidence = loadFileEvidence(this.store.dbPath,scope?.neighbors);
+      const rootById = this.catalogueRoots(db,bindings);
+      rawRoots.push(...rootById.values());
 
       // CUE 引用的 asset_id 及单张快照内被几首 CUE 曲目指向（>= 2 说明是整轨镜像，避免重扫叠加误判分轨 CUE）
       try {
@@ -1447,105 +1691,9 @@ export class LibraryGovernanceService {
         // local_cue_sources 不存在时跳过
       }
 
-      // 全量曲目
-      const assetCols = db.prepare(`PRAGMA table_info(local_catalog_assets)`).all() as Array<{ name: string }>;
-      const hasAssetSha256 = assetCols.some((c) => c.name === 'sha256');
-      const trackRows = db.prepare(`
-        SELECT t.id, t.asset_id, t.data AS track_data, a.root_id, a.relative,
-               ${hasAssetSha256 ? 'a.sha256 AS asset_sha256,' : 'NULL AS asset_sha256,'}
-               a.data AS asset_data,
-               o.data AS obs_data, ov.data AS override_data
-        FROM local_catalog_tracks t
-        JOIN local_catalog_assets a ON a.id = t.asset_id
-        JOIN local_catalog_observations o ON o.track_id = t.id
-        LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
-      `).all() as Array<{
-        id: string;
-        asset_id: string;
-        track_data: string;
-        root_id: string;
-        relative: string;
-        asset_sha256: string | null;
-        asset_data: string | null;
-        obs_data: string;
-        override_data: string | null;
-      }>;
+      for (const track of this.catalogueTracks(db,bindings,evidence,rootById,scope)) rawTracks.push(track);
 
-      for (const r of trackRows) {
-        const trackJson = safeJson<{ segment?: unknown }>(r.track_data, {});
-        const assetJson = safeJson<{ size?: unknown; mtimeMs?: unknown }>(r.asset_data, {});
-        const obsJson = safeJson<{ fields?: Record<string, unknown> }>(r.obs_data, {});
-        const ovJson = safeJson<{ fields?: Record<string, { action?: string; value?: string }> }>(r.override_data, {});
-        const fields = obsJson.fields ?? {};
-        const pick = (key: string): string | undefined => {
-          const ov = ovJson.fields?.[key];
-          if (ov?.action === 'set' && typeof ov.value === 'string') return ov.value.trim() || undefined;
-          if (ov?.action === 'clear') return undefined;
-          const v = fields[key];
-          return typeof v === 'string' ? v.trim() || undefined : undefined;
-        };
-
-        const rawArtists = Array.isArray(fields.artists)
-          ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-          : [];
-        const rawArtist = rawArtists[0] ?? pick('artist') ?? pick('albumArtist');
-        const rawTitle = pick('title');
-        const rawAlbum = pick('album');
-        const yearStr = pick('year') ?? (typeof fields.year === 'number' && Number.isFinite(fields.year) ? String(Math.round(fields.year)) : undefined);
-        const yearNum = yearStr ? Number.parseInt(yearStr.slice(0, 4), 10) : NaN;
-        const rawYear = Number.isSafeInteger(yearNum) && yearNum >= 1900 && yearNum <= 2100 ? yearNum : undefined;
-        const durRaw = fields.durationMs ?? fields.duration_ms;
-        const rawDurationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0
-          ? Math.round(durRaw)
-          : undefined;
-        const rawGenresList: string[] = [];
-        if (Array.isArray(fields.genres)) {
-          for (const g of fields.genres) {
-            if (typeof g === 'string' && g.trim()) rawGenresList.push(g.trim());
-          }
-        }
-        const singleGenre = pick('genre');
-        if (singleGenre && !rawGenresList.includes(singleGenre)) rawGenresList.push(singleGenre);
-
-        const root = rootById.get(r.root_id);
-        const dirRel = getRelativeDir(r.relative);
-        const isCueSegment = trackJson.segment !== null && trackJson.segment !== undefined;
-        const bounds = isCueSegment ? extractTrackSegmentBounds(trackJson.segment) : {};
-        const segSuffix =
-          isCueSegment && (bounds.startMs !== undefined || bounds.endMs !== undefined)
-            ? `@${bounds.startMs ?? 0}-${bounds.endMs ?? 0}`
-            : '';
-        const normRel = r.relative.normalize('NFC');
-        const baseSig =
-          typeof r.asset_sha256 === 'string' && r.asset_sha256.length > 0
-            ? r.asset_sha256
-            : typeof assetJson.size === 'number' && typeof assetJson.mtimeMs === 'number'
-              ? `${assetJson.size}:${Math.trunc(assetJson.mtimeMs)}`
-              : undefined;
-
-        rawTracks.push({
-          trackId: r.id,
-          assetId: r.asset_id,
-          rootId: r.root_id,
-          rootPath: root?.path ?? '',
-          rootLabel: root?.label ?? r.root_id,
-          relative: r.relative,
-          portableKey: `${normRel}${segSuffix}`,
-          dirKey: `${r.root_id}\0${dirRel}`,
-          audioFormat: inferFormat(r.relative),
-          isCueSegment,
-          ...(bounds.startMs !== undefined ? { segmentStartMs: bounds.startMs } : {}),
-          ...(bounds.endMs !== undefined ? { segmentEndMs: bounds.endMs } : {}),
-          ...(baseSig ? { fileSignature: `${baseSig}${segSuffix}` } : {}),
-          ...(rawTitle ? { rawTitle } : {}),
-          ...(rawArtist ? { rawArtist } : {}),
-          ...(rawAlbum ? { rawAlbum } : {}),
-          ...(rawYear !== undefined ? { rawYear } : {}),
-          ...(rawDurationMs !== undefined ? { rawDurationMs } : {}),
-          ...(rawGenresList.length > 0 ? { rawGenres: rawGenresList } : {}),
-        });
-      }
-
+      if (scope) return;
       // 扫描被拒文件（解析真实的 failureCode 如 PARSE_FAILED / UNSUPPORTED）
       try {
         const rejRows = db.prepare(`
@@ -1583,13 +1731,14 @@ export class LibraryGovernanceService {
       }
     });
 
+    if (scope && !rawTracks.length) throw new Error('本批曲目已变更或目录不可用');
     const rootsById = new Map(rawRoots.map(r => [r.rootId, r]));
     this.lastKnownRootsById = new Map(rootsById);
     const overlappedRootIds = new Set(rawRoots.filter(r => Boolean(r.overlappedByRootId)).map(r => r.rootId));
 
     // Mousa 7.1.11 一次性可撤回精准纠偏：修复历史规则遗留的 614 误填艺人、28 国/粤冲突、
     // 309 live/ost 词边界误标、15 主/子流派错配与华语库 V1 声学误归古典（全量写入独立治理批次，支持一键撤回）
-    if (this.runMetadataHygienePassV7111IfNeeded(rawTracks, overlays, rootsById, overlappedRootIds, aliasByKey)) {
+    if (!scope && this.runMetadataHygienePassV7111IfNeeded(rawTracks, overlays, rootsById, overlappedRootIds, aliasByKey)) {
       overlays = this.store.getAllOverlays();
     }
 
@@ -1851,7 +2000,7 @@ export class LibraryGovernanceService {
               : `独立整轨专辑（CUE 含 ${cueTrackCount} 首），支持无损分轨并标记为录音母带`,
           });
         }
-      } else if (!t.isCueSegment && totalInDir === 1 && !failedCue && t.rootPath) {
+      } else if (!scope && !t.isCueSegment && totalInDir === 1 && !failedCue && t.rootPath) {
         // 检测彻底无 .cue 文件的疑似大体积整轨（排除已带 01/02 曲号前缀的普通大体积单曲）
         const cachedDurVal = durations.get(t.assetId)?.durationMs;
         const cachedDurMs = (cachedDurVal !== undefined && cachedDurVal > 0 ? cachedDurVal : undefined) ?? t.rawDurationMs;
@@ -2384,17 +2533,19 @@ export class LibraryGovernanceService {
     const dirsToScanSync: Array<[string, string]> = [];
     const uncachedLrcDirs: Array<[string, string]> = [];
     const nowMsForLrc = Date.now();
-    if (forceRefresh) {
+    if (!scope && forceRefresh) {
       this.lrcDirReadFailedUntil.clear();
     }
-    if (distinctLrcDirs.size <= 64) {
+    if (scope) {
+      // 单张专辑也不能在播放线程同步访问 NAS。缺失的索引由歌词任务异步核实。
+    } else if (distinctLrcDirs.size <= 64) {
       for (const entry of distinctLrcDirs.entries()) {
-        if (forceRefresh || !this.dirLrcStemsCache.has(entry[0])) dirsToScanSync.push(entry);
+        if (forceRefresh || this.lrcDirReadFailedUntil.has(entry[0]) || !this.dirLrcStemsCache.has(entry[0])) dirsToScanSync.push(entry);
       }
     } else {
       for (const entry of distinctLrcDirs.entries()) {
         const failedUntil = this.lrcDirReadFailedUntil.get(entry[0]) ?? 0;
-        if (forceRefresh || (!this.dirLrcStemsCache.has(entry[0]) && nowMsForLrc >= failedUntil)) {
+        if (forceRefresh || ((failedUntil > 0 || !this.dirLrcStemsCache.has(entry[0])) && nowMsForLrc >= failedUntil)) {
           uncachedLrcDirs.push(entry);
         }
       }
@@ -2437,16 +2588,20 @@ export class LibraryGovernanceService {
     let lyricsLocalLrcCount = 0;
     let lyricsPrivateDbCount = 0;
     const dbLyricsIds = this.store.getAllLyricsOverrideIds();
-    const sourceWriteOnForReason = this.isSourceWriteEnabled();
+    let lyricsEmbeddedCount = 0, lyricsUncheckedCount = 0;
     const lrcTrackTargets: GovernanceSnapshot['lrcTrackTargets'] = [];
     for (const item of lrcCheckableTracks) {
-      const stems = this.dirLrcStemsCache.get(item.track.dirKey);
+      const stems = this.lrcDirReadFailedUntil.has(item.track.dirKey) ? undefined : this.dirLrcStemsCache.get(item.track.dirKey);
       const audioStem = path.basename(item.track.relative, path.extname(item.track.relative)).normalize('NFC').toLowerCase();
-      const hasDiskLrc = Boolean(stems && stems.has(audioStem));
-      const hasDbLrc = dbLyricsIds.has(item.track.trackId);
-      if (hasDiskLrc || hasDbLrc) {
+      const evidence = lyricsEvidence(stems?.has(audioStem), item.track.embeddedLyrics === true, dbLyricsIds.has(item.track.trackId));
+      if (evidence === 'unchecked') {
+        lyricsUncheckedCount += 1;
+        continue;
+      }
+      if (evidence !== 'missing') {
         existingLrcCount += 1;
-        if (hasDiskLrc) lyricsLocalLrcCount += 1;
+        if (evidence === 'sidecar') lyricsLocalLrcCount += 1;
+        else if (evidence === 'embedded') lyricsEmbeddedCount += 1;
         else lyricsPrivateDbCount += 1;
         continue;
       }
@@ -2471,11 +2626,7 @@ export class LibraryGovernanceService {
         title: item.title,
         ...(item.artist ? { artist: item.artist } : {}),
         ...(item.album ? { album: item.album } : {}),
-        reason: stems
-          ? (sourceWriteOnForReason
-            ? '本地缺少同名 .lrc 同步歌词，支持五路多源联网检索并安全写入同目录'
-            : '本地缺少同步歌词，支持五路多源联网检索并安全存入 Mousa 私有歌词库（不改写源文件）')
-          : '正在后台一次性建立 NAS 本地 .lrc 索引，也可直接检索补全',
+        reason: '未发现同名歌词、内嵌标记或私有歌词，可在媒体处理中心查询。',
       });
     }
 
@@ -2606,7 +2757,7 @@ export class LibraryGovernanceService {
     }
 
     // 更新 durationJobStatus 的总体统计（若非运行中）
-    if (this.durationJobStatus.state !== 'running') {
+    if (!scope && this.durationJobStatus.state !== 'running') {
       this.durationJobStatus = {
         ...this.durationJobStatus,
         totalTracks: effectivePlayableTracks,
@@ -2677,97 +2828,28 @@ export class LibraryGovernanceService {
     // 双轴流派统计与待分类补丁
     let classifiedGenreCount = 0;
     let unclassifiedGenreCount = 0;
-    const byDirForGenre = new Map<string, Array<{
-      t: RawTrack;
-      rootLabel: string;
-      effTitle: string;
-      effArtist: string;
-      effAlbum: string;
-    }>>();
-
-    for (const t of rawTracks) {
-      if (overlappedRootIds.has(t.rootId)) continue;
-      const ov = overlays.get(t.trackId);
-      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
-      const rootLabel = rootsById.get(t.rootId)?.label ?? '';
-      const isManualOverlay = ov?.genreSource === 'manual' || ov?.ruleSource === 'manual' || ov?.ruleSource === 'manual-genre-batch';
-      const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
-      const hasSuspectAutoJpKrInChineseRoot =
-        !isManualOverlay
-        && (
-          ((ov?.language === 'ja' || ov?.language === 'ko') && /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(rootLabel))
-          || (ov?.language === 'ko' && ov?.ruleSource === 'path-sibling-infer' && /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(rootLabel))
-        );
-      if (ov?.primaryGenre && ov.language && !hasLegacyShortLang && !hasSuspectAutoJpKrInChineseRoot) {
-        classifiedGenreCount += 1;
-        continue;
-      }
-      let list = byDirForGenre.get(t.dirKey);
-      if (!list) { list = []; byDirForGenre.set(t.dirKey, list); }
-      list.push({
-        t,
-        rootLabel,
-        effTitle: ov?.title ?? t.rawTitle ?? '',
-        effArtist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '',
-        effAlbum: ov?.album ?? t.rawAlbum ?? '',
-      });
-    }
-
-    for (const group of byDirForGenre.values()) {
-      const classifiedMap = new Map<string, ReturnType<typeof classifyTrackDualAxis>>();
-      for (const item of group) {
-        const ov = overlays.get(item.t.trackId);
-        const acousticHit = this.lookupAcousticGenreHint(item.t.trackId, item.t.relative);
-        const res = classifyTrackDualAxis({
-          trackId: item.t.trackId,
-          rootLabel: item.rootLabel,
-          relativePath: item.t.relative,
-          title: item.effTitle,
-          artist: item.effArtist,
-          album: item.effAlbum,
-          ...(item.t.rawGenres?.length ? { embeddedGenres: item.t.rawGenres } : {}),
-          ...(acousticHit ? {
-            acousticPrimaryGenre: acousticHit.primaryGenre,
-            acousticSubGenres: acousticHit.subGenres,
-            acousticConfidence: acousticHit.confidence,
-          } : {}),
-          ...(ov ? {
-            existingOverlay: {
-              ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
-              ...(ov.subGenres ? { subGenres: ov.subGenres } : {}),
-              ...(ov.language ? { language: ov.language } : {}),
-              ...(ov.region ? { region: ov.region } : {}),
-              ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
-              ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
-            },
-          } : {}),
-        });
-        classifiedMap.set(item.t.trackId, res);
-      }
-      applyAlbumMajorityConsistency(classifiedMap);
-      for (const item of group) {
-        const res = classifiedMap.get(item.t.trackId);
-        const ov = overlays.get(item.t.trackId);
+    for (const {item,ov,res,kept} of this.genreDecisions(rawTracks,overlays,rootsById)) {
+        if (kept) {classifiedGenreCount++;continue;}
         const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
         const existingNormLang = normalizeLanguageCode(ov?.language);
         // 幂等性保护：若自愈复检得出的 (primaryGenre, language) 与现有覆盖层完全一致（如华语库里真正的日/韩文原声曲），
         // 直接记为已分类，彻底杜绝「反复治理同样 843 首」的死循环！
         if (
           res?.primaryGenre
-          && res.language
           && ov?.primaryGenre === res.primaryGenre
+          && ov.genreSource === res.source
           && existingNormLang === res.language
           && !hasLegacyShortLang
         ) {
           classifiedGenreCount += 1;
           continue;
         }
-        if (res?.primaryGenre && res.language) {
+        if (res?.primaryGenre) {
           pendingGenrePatches.push({
             trackId: item.t.trackId,
             primaryGenre: res.primaryGenre,
             subGenres: res.subGenres,
-            language: res.language,
+            ...(res.language ? { language: res.language } : {}),
             ...(res.region ? { region: res.region } : {}),
             genreConfidence: res.confidence,
             genreSource: res.source,
@@ -2789,11 +2871,11 @@ export class LibraryGovernanceService {
             ...(ov?.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
             proposedPrimaryGenre: res.primaryGenre,
             proposedSubGenres: res.subGenres,
-            proposedLanguage: res.language,
+            ...(res.language ? { proposedLanguage: res.language } : {}),
             ...(res.region ? { proposedRegion: res.region } : {}),
             genreSource: res.source,
             confidence: res.confidence,
-            reason: `建议分类：${getLanguageLabel(res.language)} · ${getPrimaryGenreLabel(res.primaryGenre)}`,
+            reason: `建议分类：${res.language ? getLanguageLabel(res.language) : '语种待核'} · ${getPrimaryGenreLabel(res.primaryGenre)}`,
           });
         } else {
           unclassifiedGenreCount += 1;
@@ -2816,7 +2898,6 @@ export class LibraryGovernanceService {
             reason: '缺少双轴流派或语种标签（可在线补全或批量指定）',
           });
         }
-      }
     }
 
     const health: LibraryGovernanceHealthReport = {
@@ -2862,6 +2943,8 @@ export class LibraryGovernanceService {
       lyricsFilledCount: existingLrcCount,
       lyricsLocalLrcCount,
       lyricsPrivateDbCount,
+      lyricsEmbeddedCount,
+      lyricsUncheckedCount,
       lyricsExcludedInstrumentalCount,
       lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
       unclassifiedGenreCount,
@@ -2897,8 +2980,30 @@ export class LibraryGovernanceService {
       multiEditionGroups,
       lrcTrackTargets,
     };
-    this.cachedSnapshot = snapshot;
+    if (!scope) this.cachedSnapshot = snapshot;
     return snapshot;
+  }
+
+  // 后台进度只读已算好的数量。没有快照时，调度器已有已索引数量和待分析数量可用。
+  cachedPlayableCount(): number {
+    return this.cachedSnapshot?.health.effectivePlayableTracks ?? 0;
+  }
+
+  // 私有歌词按曲目直接读取。补一首歌词只变更缺词清单和计数，不能使全库投影和专辑缓存失效。
+  private notePrivateLyrics(trackId: string): void {
+    const snapshot = this.cachedSnapshot;
+    if (!snapshot) return;
+    const missing = snapshot.buckets['missing-lyrics'];
+    const index = missing.findIndex(item => item.trackId === trackId);
+    if (index < 0) return;
+    const targets = snapshot.lrcTrackTargets;
+    const target = targets[index]?.trackId === trackId ? index : targets.findIndex(item => item.trackId === trackId);
+    if (target < 0) { this.invalidate(); return; }
+    missing.splice(index, 1);
+    targets.splice(target, 1);
+    const h = snapshot.health;
+    snapshot.health = { ...h, missingLyricsCount: missing.length, lyricsFilledCount: h.lyricsFilledCount + 1,
+      lyricsPrivateDbCount: (h.lyricsPrivateDbCount ?? 0) + 1 };
   }
 
   getHealthReport(refresh = false): LibraryGovernanceHealthReport {
@@ -2996,49 +3101,42 @@ export class LibraryGovernanceService {
     };
   }
 
-  /**
-   * 媒体处理中心 6 步全自动流水线第 1 步：
-   * 仅执行零写盘、纯覆盖层、可随时逐批撤回的安全基础规则（绝不触碰 NAS 源文件）。
-   */
-  runSafeAutoRules(): { appliedTotal: number; appliedRules: string[]; summary: string } {
-    const health = this.getHealthReport(true);
+  // 所有自动入口遵守同一识别设置，源文件保持只读。
+  automaticProcessingEnabled(): boolean {
+    return this.store.getSetting('recognition_enabled') !== '0';
+  }
+
+  runSafeAutoRules(scope?: ScanScope): { appliedTotal: number; appliedRules: string[]; summary: string } {
+    // 共用同一份目录事实。按规则分别留撤回记录，不为资料补齐锁定首选发行版。
+    const tracks = scope?.tracks;
+    const snap = this.getSnapshot(true,scope);
+    const overlays = this.store.getAllOverlays(tracks);
     const appliedRules: string[] = [];
     let appliedTotal = 0;
-
-    const runFixIfNeeded = (kind: LibraryGovernanceFixKind, label: string, pendingCount: number) => {
-      if (pendingCount <= 0) return;
-      try {
-        const receipt = this.applyFix({ kind });
-        if (receipt.affectedCount > 0) {
-          appliedTotal += receipt.affectedCount;
-          appliedRules.push(`${label} ${receipt.affectedCount} 首`);
-        }
-      } catch {
-        // non-fatal single rule failure; continue remaining rules
-      }
+    const apply = (action:string, title:string, candidates:Parameters<LibraryGovernanceStore['applyOverlayBatch']>[0]['patches']) => {
+      const patches = candidates.filter(p => {
+        if ((tracks && !tracks.has(p.trackId)) || snap.tracksById.get(p.trackId)?.hasOverride) return false;
+        const old = overlays.get(p.trackId);
+        if (old && (old.role === 'whole_disc_master' || old.role === 'sacd_iso_master'
+          || old.genreSource === 'manual' || /manual|user[-_]|locked|hand-edit|人工|手动/iu.test(old.ruleSource))) return false;
+        if (old?.genreSource === 'online_db' && p.primaryGenre) return false;
+        return true;
+      });
+      if (!patches.length) return;
+      const receipt = this.store.applyOverlayBatch({action,title,patches});
+      appliedTotal += receipt.affectedCount;
+      appliedRules.push(title + ' ' + receipt.affectedCount + ' 项');
     };
-
-    runFixIfNeeded('repair-mojibake', '乱码还原', health.mojibakePendingCount);
-    runFixIfNeeded('normalize-artists', '艺人合并', health.artistAliasPendingCount);
-    runFixIfNeeded('infer-missing-metadata', '标签补齐', health.inferableMissingMetadataCount);
-    runFixIfNeeded('extract-editions', '版本徽章', health.editionPendingCount);
-    runFixIfNeeded('classify-genre-language', '双轴流派', health.autoClassifiableGenreCount ?? 0);
-
-    const remainingEditions = Math.max(0, health.multiEditionGroupsCount - (health.multiEditionPinnedCount ?? 0));
-    if (remainingEditions > 0) {
-      try {
-        this.setPrimaryEdition({ groupKey: '__AUTO_LOCK_ALL__' });
-        appliedTotal += remainingEditions;
-        appliedRules.push(`多版本首选 ${remainingEditions} 组`);
-      } catch {
-        // non-fatal
-      }
+    try {
+      apply('repair-mojibake','乱码还原',snap.pendingMojibakePatches);
+      apply('normalize-artists','艺人别名',snap.pendingArtistPatches);
+      apply('infer-missing-metadata','标签补齐',snap.pendingMissingMetaPatches);
+      apply('extract-editions','版本标记',snap.pendingEditionPatches);
+      apply('classify-genre-language','流派分类',snap.pendingGenrePatches);
+    } finally {
+      if (appliedTotal) { this.invalidate(); this.onGovernanceMutated?.(); }
     }
-
-    const summary = appliedRules.length > 0
-      ? `已完成基础规则规整：${appliedRules.join(' · ')}`
-      : '基础标签、艺人、版本与本地流派均已规整完毕';
-    return { appliedTotal, appliedRules, summary };
+    return {appliedTotal, appliedRules, summary: appliedRules.join(' · ') || '本批没有可安全应用的规则'};
   }
 
   applyFix(input: { kind: LibraryGovernanceFixKind; trackIds?: readonly string[] | undefined }): LibraryGovernanceBatchReceipt {
@@ -3147,12 +3245,13 @@ export class LibraryGovernanceService {
     return { ...this.durationJobStatus };
   }
 
-  startDurationScan(): LibraryGovernanceDurationJobStatus {
+  startDurationScan(scope?: ScanScope): LibraryGovernanceDurationJobStatus {
     if (this.durationJobStatus.state === 'running') {
       return { ...this.durationJobStatus };
     }
-    const snap = this.getSnapshot(false);
-    const targets = snap.durationTargets;
+    const assets = scope?.assets;
+    const snap = this.getSnapshot(false,scope);
+    const targets = assets ? snap.durationTargets.filter(t => assets.has(t.assetId)) : snap.durationTargets;
     const now = Date.now();
     this.durationJobAbort = false;
     this.durationJobStatus = {
@@ -3174,6 +3273,7 @@ export class LibraryGovernanceService {
       const BATCH_SIZE = 25;
       try {
         for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+          if (this.playbackBusy()) await this.yieldToPlayback(() => this.durationJobAbort);
           if (this.durationJobAbort) {
             this.durationJobStatus = {
               ...this.durationJobStatus,
@@ -3427,6 +3527,7 @@ export class LibraryGovernanceService {
               }>;
             };
             for (const alb of json.data ?? []) {
+              if (!Number.isSafeInteger(alb.id) || !alb.id || alb.id<1) continue;
               const highRes = alb.cover_xl || alb.cover_big;
               if (!highRes || seenUrls.has(highRes)) continue;
               seenUrls.add(highRes);
@@ -3457,7 +3558,7 @@ export class LibraryGovernanceService {
     // 后台批处理模式无需弹窗预览图，跳过 12 次冗余图片下载！
     const limited = rawCandidates.slice(0, 12);
     if (input.skipPreviewHydration) {
-      return limited;
+      return rawCandidates;
     }
     const hydrated = await Promise.all(limited.map(async cand => {
       if (cand.source === 'netease' || cand.previewUrl.startsWith('data:')) return cand;
@@ -3553,8 +3654,14 @@ export class LibraryGovernanceService {
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录专辑封面');
     } else {
       destPath = await this.saveDbOnlyAlbumCover(imageBuf, info.ext);
+      if(input.privateOnly && (info.mime!=='image/jpeg' || Math.max(info.width,info.height)>1200 || imageBuf.length>1024*1024)) {
+        await warmPrivatePreview(this.store.dbPath,destPath,sha256Hex(imageBuf));
+      }
     }
 
+    if(input.privateOnly && !input.overwriteExisting && this.store.getAllArtworkOverrides().has(input.rootId+'\0'+cleanRelDir)) {
+      throw new Error('此专辑已有新选择，保留当前封面');
+    }
     this.store.upsertArtworkOverride({
       albumKey,
       rootId: input.rootId,
@@ -4500,7 +4607,7 @@ export class LibraryGovernanceService {
         while (cursor < batch.length) {
           const idx = cursor++;
           const [dirKey, dirFull] = batch[idx]!;
-          if (!forceRefresh && this.dirLrcStemsCache.has(dirKey)) {
+          if (!forceRefresh && !this.lrcDirReadFailedUntil.has(dirKey) && this.dirLrcStemsCache.has(dirKey)) {
             this.lrcWarmRemainingDirs = Math.max(0, this.lrcWarmRemainingDirs - 1);
             continue;
           }
@@ -4570,6 +4677,7 @@ export class LibraryGovernanceService {
     subGenres?: readonly string[] | null | undefined;
     role?: LibraryGovernanceTrackRole | undefined;
   }): LibraryGovernanceBatchReceipt {
+    if (input.primaryGenre != null && !isPrimaryGenreCode(input.primaryGenre)) throw new Error('请选择已支持的流派。');
     const snap = this.getSnapshot(false);
     const track = snap.tracksById.get(input.trackId);
     if (!track) {
@@ -4595,7 +4703,7 @@ export class LibraryGovernanceService {
       ...(input.language !== undefined ? { language: input.language } : {}),
       ...(input.region !== undefined ? { region: input.region } : {}),
       ...(input.primaryGenre !== undefined ? { primaryGenre: input.primaryGenre, genreSource: 'manual', genreConfidence: 1.0 } : {}),
-      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : {}),
+      ...(input.subGenres !== undefined ? { subGenres: input.subGenres } : input.primaryGenre !== undefined ? { subGenres: [] } : {}),
       confidence: 1.0,
       ruleSource: 'manual-edit',
     };
@@ -4656,6 +4764,7 @@ export class LibraryGovernanceService {
           sourceLabel: input.sourceLabel || 'embedded-cover',
           overwriteExisting: input.overwriteExisting,
           deferInvalidate: input.deferInvalidate,
+          privateOnly: input.privateOnly,
         });
       }
       return this.applyAlbumCover({
@@ -4665,6 +4774,7 @@ export class LibraryGovernanceService {
         sourceLabel: input.sourceLabel || 'pasted-url',
         overwriteExisting: input.overwriteExisting,
         deferInvalidate: input.deferInvalidate,
+        privateOnly: input.privateOnly,
       });
     }
 
@@ -4698,7 +4808,10 @@ export class LibraryGovernanceService {
       if (resolvedSrc !== normalizedRoot && !resolvedSrc.startsWith(`${normalizedRoot}${path.sep}`)) {
         throw new Error('本地候选封面不在授权曲库目录内，已拒绝读取');
       }
-      const srcStat = await fsp.stat(resolvedSrc).catch(() => null);
+      if (input.privateOnly && (!resolvedSrc.startsWith(targetDir + path.sep) || await fsp.realpath(resolvedSrc) !== resolvedSrc)) {
+        throw new Error('自动封面必须是当前专辑目录中的普通文件');
+      }
+      const srcStat = await fsp.lstat(resolvedSrc).catch(() => null);
       if (!srcStat || !srcStat.isFile() || srcStat.size === 0 || srcStat.size > 8 * 1024 * 1024) {
         throw new Error('本地候选封面文件不存在或体积超出限制（最大 8MB）');
       }
@@ -4717,6 +4830,11 @@ export class LibraryGovernanceService {
       for (const name of EXISTING_COVER_FILENAMES) {
         const candidatePath = path.join(targetDir, name);
         if (fs.existsSync(candidatePath)) {
+          // 已有图恰好是这次收录的原图时，只复制到私有库。即使同名，也不接受不同内容。
+          if (input.privateOnly && input.localFilePath) {
+            const stat=await fsp.lstat(candidatePath);
+            if (stat.isFile() && stat.size===imageBuf.length && (await fsp.readFile(candidatePath)).equals(imageBuf)) continue;
+          }
           throw new Error(`该专辑目录已存在封面文件 ${name}；如需替换请勾选覆盖升级`);
         }
       }
@@ -4734,8 +4852,14 @@ export class LibraryGovernanceService {
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录本地封面');
     } else {
       destPath = await this.saveDbOnlyAlbumCover(imageBuf, info.ext);
+      if(input.privateOnly && (info.mime!=='image/jpeg' || Math.max(info.width,info.height)>1200 || imageBuf.length>1024*1024)) {
+        await warmPrivatePreview(this.store.dbPath,destPath,sha256Hex(imageBuf));
+      }
     }
 
+    if(input.privateOnly && !input.overwriteExisting && this.store.getAllArtworkOverrides().has(input.rootId+'\0'+cleanRelDir)) {
+      throw new Error('此专辑已有新选择，保留当前封面');
+    }
     this.store.upsertArtworkOverride({
       albumKey,
       rootId: input.rootId,
@@ -4804,15 +4928,33 @@ export class LibraryGovernanceService {
           clearTimeout(timer);
         }
       }
+      if (candidate.source === 'deezer' && /^deezer:[1-9]\d*$/u.test(candidate.id)) {
+        const id = candidate.id.slice('deezer:'.length);
+        const resp = await this.fetchImpl('https://api.deezer.com/album/'+id,
+          {signal:AbortSignal.timeout(6000),redirect:'error'});
+        if (!resp.ok) return null;
+        const detail = await resp.json() as { id?:number; title?:string; artist?:{name?:string};
+          nb_tracks?:number; release_date?:string; tracks?:{next?:string;data?:Array<{title?:string}>} };
+        const tracks = detail.tracks?.data;
+        if (String(detail.id)!==id || detail.title!==candidate.albumName || detail.artist?.name!==candidate.artistName
+          || !Array.isArray(tracks) || detail.tracks?.next || !tracks.length || tracks.length!==detail.nb_tracks) return null;
+        const year = Number(detail.release_date?.slice(0,4));
+        if (!Number.isSafeInteger(year) || year<1950 || year>2035 || tracks.some(t=>!t.title?.trim())) return null;
+        return {year,trackTitles:tracks.map(t=>t.title!.trim())};
+      }
       if (candidate.source === 'netease' && candidate.id.startsWith('netease:') && this.netease?.getAlbum) {
         const albId = candidate.id.slice('netease:'.length).trim();
-        const detail = await Promise.race([
-          this.netease.getAlbum(albId, { offset: 0, limit: 60 }),
-          new Promise<null>(resolve => setTimeout(() => resolve(null), 5000)),
+        const page={offset:0,limit:60};
+        const info = await Promise.race([
+          this.netease.getAlbumForArtwork?.(albId,page) ?? this.netease.getAlbum(albId,page).then(album=>({album,year:undefined})),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 5000).unref()),
         ]);
-        if (!detail) return null;
-        const trackTitles = detail.tracks.items.map(t => t.title).filter(Boolean);
-        return { trackTitles };
+        const detail=info?.album;
+        if (!detail || detail.id!==albId || detail.name!==candidate.albumName || detail.artistName!==candidate.artistName ||
+          detail.tracks.total!==detail.tracks.items.length || detail.trackCount!==detail.tracks.total) return null;
+        const trackTitles = detail.tracks.items.map(t => t.title.trim()).filter(Boolean);
+        if(trackTitles.length!==detail.tracks.total) return null;
+        return {trackTitles,...(info?.year ? {year:info.year}:{})};
       }
     } catch {
       // network/timeout error returns null so strict gate decides fail-closed
@@ -4826,6 +4968,8 @@ export class LibraryGovernanceService {
     localAlbum: string;
     localYear?: number;
     localTrackTitles: readonly string[];
+    strictRelease?: boolean;
+    incomplete?: ()=>void;
     canonicalizeArtist: (name: string) => string;
   }): Promise<LibraryGovernanceCoverCandidate | null> {
     const foldNorm = (raw: string): string =>
@@ -4842,7 +4986,10 @@ export class LibraryGovernanceService {
     const isGenericAlbum = !normLocalAlb || normLocalAlb.length < 2 || genericAlbumRe.test(cleanLocalAlb.trim()) || genericAlbumRe.test(normLocalAlb);
     const localLive = isLiveName(input.localAlbum);
     const normLocalArt = input.localArtist ? foldNorm(input.canonicalizeArtist(input.localArtist)) : '';
-    const localTrackSet = new Set(input.localTrackTitles.map(foldNorm).filter(s => s.length >= 2));
+    // 完整曲名含括号、年代和版次；不能把同名不同混音折叠，单字曲名也有鉴别力。
+    const exact = (v:string) => foldTraditionalChinese(v.normalize('NFKC')).trim().replace(/\s+/gu,' ').toLowerCase();
+    const trackKey = input.strictRelease ? exact : foldNorm;
+    const localTrackSet = new Set(input.localTrackTitles.map(trackKey).filter(s => s.length >= (input.strictRelease ? 1 : 2)));
 
     const scoredCandidates: Array<{ cand: LibraryGovernanceCoverCandidate; exactAlbum: boolean; score: number }> = [];
     for (const c of input.candidates) {
@@ -4854,6 +5001,8 @@ export class LibraryGovernanceService {
       }
       // Gate 1: Strict Live vs Studio isolation
       if (localLive !== isLiveName(c.albumName)) continue;
+      if (input.strictRelease && (exact(c.albumName) !== exact(input.localAlbum)
+        || !input.localArtist || exact(c.artistName) !== exact(input.localArtist))) continue;
 
       // Gate 2: Strict Artist exact match (post CJK-folding + canonical alias; reject loose substring!)
       if (normLocalArt) {
@@ -4881,7 +5030,24 @@ export class LibraryGovernanceService {
 
     scoredCandidates.sort((a, b) => b.score - a.score);
 
-    // Gate 4: Tracklist + Year cross-verification (checks top 3 shortlisted candidates)
+    // 逐一排除不符的发行；多个吻合或另有无法验证的同名候选时均不猜测。
+    if (input.strictRelease) {
+      if (isGenericAlbum || !input.localYear || localTrackSet.size < 3
+        || input.localTrackTitles.length !== localTrackSet.size || scoredCandidates.length>3) return null;
+      let verified: LibraryGovernanceCoverCandidate | null = null;
+      for (const {cand} of scoredCandidates) {
+        if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+        if (this.artworkBatchAbort) return null;
+        const remote = await this.fetchRemoteAlbumVerification(cand);
+        if (!remote?.year || !remote.trackTitles.length) { input.incomplete?.(); return null; }
+        if (remote.year!==input.localYear || remote.trackTitles.length!==localTrackSet.size) continue;
+        const names = new Set(remote.trackTitles.map(exact));
+        if (names.size!==localTrackSet.size || ![...names].every(title=>localTrackSet.has(title))) continue;
+        if (verified) return null;
+        verified = cand;
+      }
+      return verified;
+    }
     for (const entry of scoredCandidates.slice(0, 3)) {
       const remote = await this.fetchRemoteAlbumVerification(entry.cand);
       if (remote && remote.trackTitles.length >= 2 && localTrackSet.size >= 2) {
@@ -4923,7 +5089,34 @@ export class LibraryGovernanceService {
     return null;
   }
 
+  // 空闲补图只读取资源归属和已有的曲目投影，避免在播放服务线程重新计算全库健康报告。
+  private missingArtwork(view:GenreView, active:Set<string>):LibraryGovernanceIssueItem[] {
+    const out=new Map<string,LibraryGovernanceIssueItem>();
+    const occupied=new Set(this.store.getAllArtworkOverrides().keys());
+    const db=new DatabaseSync(this.artworkDbPath,{readOnly:true,allowExtension:false});
+    try {
+      db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=150');
+      for(const row of db.prepare('SELECT root_id,representative_track_id,content_hash FROM local_album_artwork_bindings').iterate()) {
+        const t=view.tracksById.get(String(row.representative_track_id));
+        if(!t || t.rootId!==row.root_id || !active.has(t.rootId) || !view.rootsById.get(t.rootId)?.automatic) continue;
+        if(row.content_hash) {occupied.add(t.dirKey);out.delete(t.dirKey);continue;}
+        if(occupied.has(t.dirKey) || out.has(t.dirKey)) continue;
+        const relativePath=getRelativeDir(t.relative);
+        if(!relativePath) continue;
+        const ov=view.overlays.get(t.trackId);
+        const artist=ov?.canonicalArtist??ov?.artist??t.rawArtist;
+        out.set(t.dirKey,{id:'art:'+t.trackId,bucket:'missing-artwork',reason:'缺少专辑封面',rootId:t.rootId,
+          relativePath, album:ov?.album??t.rawAlbum??path.basename(relativePath),...(artist?{artist}:{})});
+      }
+    } finally {db.close();}
+    this.lastKnownRootsById=new Map(view.rootsById);
+    return [...out.values()];
+  }
+
   startArtworkBatch(input: {
+    scope?: ScanScope | undefined;
+    localOnly?: boolean | undefined;
+    active?: Set<string>;
     bucket?: 'missing-artwork' | 'low-res-artwork' | 'non-square-artwork' | undefined;
     overwriteExisting?: boolean | undefined;
     privateOnly?: boolean | undefined;
@@ -4931,29 +5124,46 @@ export class LibraryGovernanceService {
     if (this.artworkBatchStatus.state === 'running') {
       return { ...this.artworkBatchStatus };
     }
-    const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
     const bucket = input.bucket ?? 'missing-artwork';
+    const view=input.active && !input.scope && input.privateOnly && bucket==='missing-artwork' &&
+      this.genreProjection?.revision===this.genreStamp() ? this.genreProjection : undefined;
+    if(view) this.refreshEditedDirectories(view);
+    const snap=view ? undefined : this.getSnapshot(false,input.scope);
+    const issues=view ? this.missingArtwork(view,input.active!) : snap!.buckets[bucket];
+    const overlays=view?.overlays ?? this.store.getAllOverlays(input.scope?.neighbors);
     const overwriteExisting = input.overwriteExisting ?? (bucket !== 'missing-artwork');
-    const missedCache = this.loadMissedCache('artwork_batch_missed_v1');
+    // 旧缓存只看目录，会让刚修正的版次、曲表被阻塞 30 天。新缓存只约束同一组线上查询。
+    const missedCache = this.loadMissedCache('artwork_batch_missed_v2',24*3600_000);
 
     // Pre-build dirKey -> local track titles & year map ONCE (O(N)) for Gate-4 tracklist verification
-    const dirTrackInfo = new Map<string, { titles: string[]; year?: number }>();
-    for (const t of snap.tracksById.values()) {
+    const dirTrackInfo = new Map<string, { titles: string[]; year?: number; releases: Set<string>; editions: Set<string>; years: Set<number> }>();
+    const needed=new Set(issues.map(item=>item.rootId+'\0'+item.relativePath));
+    for (const t of (view??snap!).tracksById.values()) {
+      if(!needed.has(t.dirKey)) continue;
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
       let info = dirTrackInfo.get(t.dirKey);
-      if (!info) { info = { titles: [] }; dirTrackInfo.set(t.dirKey, info); }
+      if (!info) { info = { titles: [], releases:new Set(), editions:new Set(), years:new Set() }; dirTrackInfo.set(t.dirKey, info); }
       const tit = ov?.title ?? t.rawTitle ?? path.basename(t.relative, path.extname(t.relative));
-      if (tit && info.titles.length < 40) info.titles.push(tit);
+      if (tit) info.titles.push(tit);
+      const release = (ov?.album ?? t.rawAlbum)?.normalize('NFKC').trim().toLowerCase();
+      if (release) info.releases.add(release);
+      if (ov?.editionLabel) info.editions.add(ov.editionLabel.normalize('NFKC').trim().toLowerCase());
+      if (ov?.year ?? t.rawYear) info.years.add((ov?.year ?? t.rawYear)!);
       const yr = ov?.year ?? t.rawYear;
       if (yr && !info.year) info.year = yr;
     }
 
-    const targets = snap.buckets[bucket].filter(item => {
-      if (!item.rootId || !item.relativePath) return false;
-      const cacheKey = `${bucket}:${item.rootId}\0${item.relativePath}`;
-      return !missedCache.has(cacheKey);
+    const selectedDirs = new Set<string>();
+    const targets = issues.filter(item => {
+      if (!item.rootId || !item.relativePath || (input.active && !input.active.has(item.rootId))) return false;
+      const dirKey = item.rootId + '\0' + item.relativePath;
+      if (input.scope && !input.scope.directories.has(dirKey)) return false;
+      const info = dirTrackInfo.get(dirKey);
+      // 按目录保存，同一目录最多处理一次。缺少曲目依据或混放发行时不自动贴图。
+      if (!info || info.releases.size > 1 || info.editions.size > 1 || info.years.size > 1 || selectedDirs.has(dirKey)) return false;
+      selectedDirs.add(dirKey);
+      return true;
     });
     const canonicalizeArtist = this.buildCanonicalizer();
     const now = Date.now();
@@ -4977,21 +5187,17 @@ export class LibraryGovernanceService {
 
     this.artworkBatchPromise = (async () => {
       let appliedSinceFlush = 0;
+      const network:typeof targets=[];
       try {
-        for (const item of targets) {
-          if (this.artworkBatchAbort) {
-            if (appliedSinceFlush > 0) {
-              this.invalidate();
-              this.onGovernanceMutated?.();
-            }
-            this.saveMissedCache('artwork_batch_missed_v1', missedCache);
-            this.artworkBatchStatus = {
-              ...this.artworkBatchStatus,
-              state: 'stopped',
-              updatedAt: Date.now(),
-            };
-            return;
+        // 本地候选全部检查后再联网。缺图目录没有网络响应时也不会阻塞后面的本地封面。
+        for (const group of [targets,network]) for (const item of group) {
+          if(this.artworkBatchAbort) break;
+          if(input.active && (!this.automaticProcessingEnabled() || (view && this.genreStamp()!==view.revision))) {
+            this.artworkBatchAbort=true;
+            break;
           }
+          if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+          if (this.artworkBatchAbort) break;
           const label = [item.artist, item.album || item.relativePath].filter(Boolean).join(' - ');
           this.artworkBatchStatus = {
             ...this.artworkBatchStatus,
@@ -4999,15 +5205,20 @@ export class LibraryGovernanceService {
             updatedAt: Date.now(),
           };
           const dirKey = `${item.rootId!}\0${item.relativePath}`;
-          const cacheKey = `${bucket}:${dirKey}`;
+          const facts = dirTrackInfo.get(dirKey)!;
+          const cacheKey = sha256Hex(Buffer.from(JSON.stringify(['release-year-v3',bucket,dirKey,item.album,item.artist,
+            [...facts.releases],[...facts.editions],[...facts.years],facts.titles])));
           try {
             let applied = false;
             // 第 1 优先级：音轨内嵌 Front Cover 或明确命名的正面封面图（严格屏蔽 back / inlay / 封底 / Booklet 02+）
-            const localCandidates = await this.listLocalCoverCandidates({
+            const localCandidates = group===network ? [] : await this.listLocalCoverCandidates({
               rootId: item.rootId!,
               relativeDir: item.relativePath,
             });
-            const goodLocal = localCandidates.find(c => {
+            if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+            if (this.artworkBatchAbort) break;
+            if (view && view.revision!==this.genreStamp()) {this.artworkBatchAbort=true;break;}
+            const eligibleLocal = localCandidates.filter(c => {
               if (!isSafeAutoFrontCoverCandidate(c)) return false;
               const w = c.width ?? 0;
               const h = c.height ?? 0;
@@ -5015,6 +5226,13 @@ export class LibraryGovernanceService {
               const maxSide = Math.max(w, h);
               return minSide >= 500 && Math.abs(maxSide - minSide) / Math.max(1, maxSide) <= 0.12;
             });
+            const goodLocal = eligibleLocal[0];
+            // 多个互相冲突的正面图保留供手选，不让目录遍历顺序决定发行。
+            if (eligibleLocal.some(c => c.imageUrl !== goodLocal?.imageUrl)) {
+              this.artworkBatchStatus.processedAlbums++;
+              this.artworkBatchStatus.skippedLowConfidence++;
+              continue;
+            }
             if (goodLocal) {
               if (goodLocal.localFilePath) {
                 await this.applyLocalAlbumCover({
@@ -5036,6 +5254,10 @@ export class LibraryGovernanceService {
                   deferInvalidate: true,
                   privateOnly: input.privateOnly,
                 });
+              } else {
+                this.artworkBatchStatus.processedAlbums++;
+                this.artworkBatchStatus.skippedLowConfidence++;
+                continue;
               }
               applied = true;
               appliedSinceFlush += 1;
@@ -5049,8 +5271,20 @@ export class LibraryGovernanceService {
             }
 
             // 第 2 优先级：联网多源五重硬门禁验真（含曲目表重合度 + 年份 + 实测像素 >=600 方图）
+            const versioned = /(?:xrcd|k2hd|shm-?cd|sacd|hdcd|hqcd|remaster|deluxe|复刻|再版|初回|日版|黑胶|首版)/iu;
+            const releaseSpecific = versioned.test(path.basename(item.relativePath)) || !!facts?.editions.size;
+            if (!applied && (input.localOnly || missedCache.has(cacheKey) || facts.years.size !== 1 || releaseSpecific
+              || !credible(item.artist ?? '') || !credible(item.album ?? ''))) {
+              this.artworkBatchStatus.processedAlbums++;
+              this.artworkBatchStatus.skippedLowConfidence++;
+              this.artworkBatchStatus.updatedAt = Date.now();
+              continue;
+            }
+            if(!applied && group!==network) {network.push(item);continue;}
             if (!applied) {
               const queryStr = [item.artist, item.album].filter(Boolean).join(' ').trim() || path.basename(item.relativePath);
+              if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+              if (this.artworkBatchAbort) break;
               const onlineCandidates = await this.searchAlbumCovers({
                 query: queryStr,
                 ...(item.artist ? { artist: item.artist } : {}),
@@ -5058,15 +5292,24 @@ export class LibraryGovernanceService {
                 skipPreviewHydration: true,
               });
               const localInfo = dirTrackInfo.get(dirKey);
+              if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+              if (this.artworkBatchAbort) break;
+              let incomplete=false;
               const highConf = await this.pickVerifiedOnlineCoverCandidate({
+                incomplete:()=>{incomplete=true;},
                 candidates: onlineCandidates,
                 ...(item.artist ? { localArtist: item.artist } : {}),
                 localAlbum: item.album || path.basename(item.relativePath),
                 ...(localInfo?.year !== undefined ? { localYear: localInfo.year } : {}),
                 localTrackTitles: localInfo?.titles ?? [],
+                strictRelease:true,
                 canonicalizeArtist,
               });
+              if (this.artworkBatchAbort) break;
               if (highConf) {
+                if (this.playbackBusy()) await this.yieldToPlayback(() => this.artworkBatchAbort);
+                if (this.artworkBatchAbort) break;
+                if (view && view.revision!==this.genreStamp()) {this.artworkBatchAbort=true;break;}
                 await this.applyAlbumCover({
                   rootId: item.rootId!,
                   relativeDir: item.relativePath,
@@ -5087,7 +5330,8 @@ export class LibraryGovernanceService {
                   updatedAt: Date.now(),
                 };
               } else {
-                missedCache.set(cacheKey, Date.now());
+                // 空结果也可能是断网或限流，本轮结束后可重试。不得借此屏蔽本地新图片。
+                if (onlineCandidates.length && !incomplete) missedCache.set(cacheKey, Date.now());
                 this.artworkBatchStatus = {
                   ...this.artworkBatchStatus,
                   processedAlbums: this.artworkBatchStatus.processedAlbums + 1,
@@ -5095,16 +5339,16 @@ export class LibraryGovernanceService {
                   updatedAt: Date.now(),
                 };
                 if (this.artworkBatchStatus.skippedLowConfidence % 25 === 0) {
-                  this.saveMissedCache('artwork_batch_missed_v1', missedCache);
+                  this.saveMissedCache('artwork_batch_missed_v2', missedCache);
                 }
               }
               await new Promise(resolve => setTimeout(resolve, 100));
             }
-            if (appliedSinceFlush >= 20) {
+            if (appliedSinceFlush && (this.artworkBatchStatus.appliedCount===1 || appliedSinceFlush >= 8)) {
               appliedSinceFlush = 0;
               this.invalidate();
               this.onGovernanceMutated?.();
-              this.saveMissedCache('artwork_batch_missed_v1', missedCache);
+              this.saveMissedCache('artwork_batch_missed_v2', missedCache);
             }
           } catch (err) {
             this.artworkBatchStatus = {
@@ -5116,10 +5360,10 @@ export class LibraryGovernanceService {
             };
           }
         }
-        this.saveMissedCache('artwork_batch_missed_v1', missedCache);
+        this.saveMissedCache('artwork_batch_missed_v2', missedCache);
         this.artworkBatchStatus = {
           ...this.artworkBatchStatus,
-          state: 'completed',
+          state: this.artworkBatchAbort ? 'stopped' : 'completed',
           updatedAt: Date.now(),
         };
         if (this.artworkBatchStatus.appliedCount > 0) {
@@ -5127,7 +5371,7 @@ export class LibraryGovernanceService {
           this.onGovernanceMutated?.();
         }
       } catch (err) {
-        this.saveMissedCache('artwork_batch_missed_v1', missedCache);
+        this.saveMissedCache('artwork_batch_missed_v2', missedCache);
         this.artworkBatchStatus = {
           ...this.artworkBatchStatus,
           state: 'error',
@@ -5407,7 +5651,7 @@ export class LibraryGovernanceService {
   getCachedLyricsSnapshot(trackId: string): LyricsSnapshot | null {
     const rec = this.store.getLyricsOverride(trackId);
     if (!rec?.lrcText) return null;
-    const parsed = parseLyricsResponse({ code: 200, lrc: { lyric: rec.lrcText } });
+    const parsed = parsePrivateLyrics(rec.lrcText);
     if (parsed.status !== 'ready' || parsed.lines.length === 0) return null;
     return parsed;
   }
@@ -5484,7 +5728,7 @@ export class LibraryGovernanceService {
       updatedAt: Date.now(),
     });
     this.lyricsFilledInSession += 1;
-    if (!input.deferInvalidate) this.invalidate();
+    if (!input.deferInvalidate) this.notePrivateLyrics(input.trackId);
     return { written: true, lrcFilePath: `mousa-db://lyrics/${input.trackId}` };
   }
 
@@ -5492,20 +5736,23 @@ export class LibraryGovernanceService {
     return { ...this.lyricsBatchStatus };
   }
 
-  startLyricsBatch(input: { maxTracks?: number | undefined; privateOnly?: boolean | undefined }): LibraryGovernanceLyricsBatchJobStatus {
+  startLyricsBatch(input: { scope?: ScanScope | undefined; maxTracks?: number | undefined; privateOnly?: boolean | undefined }): LibraryGovernanceLyricsBatchJobStatus {
     if (this.lyricsBatchStatus.state === 'running') {
       return { ...this.lyricsBatchStatus };
     }
-    const snap = this.getSnapshot(false);
+    const snap = this.getSnapshot(false,input.scope);
     const cap = input.maxTracks && input.maxTracks > 0 ? Math.min(input.maxTracks, 100_000) : 20_000;
     const missedCache = this.loadMissedCache('lyrics_batch_missed_v1');
     const dbLyricsIds = this.store.getAllLyricsOverrideIds();
 
-    // 优先处理目录已在 dirLrcStemsCache 中确认缺 .lrc 的曲目，其余按需即时扫描单专辑目录（零等待 45s 阻塞！）
+    // 仅选择已确认缺词的项目。提交前若目录索引失效，重新核对原目录。
     const confirmedMissing: typeof snap.lrcTrackTargets = [];
     const uncheckedMissing: typeof snap.lrcTrackTargets = [];
     for (const t of snap.lrcTrackTargets) {
-      if (missedCache.has(t.trackId) || dbLyricsIds.has(t.trackId)) continue;
+      if (input.scope && !input.scope.tracks.has(t.trackId)) continue;
+      if (missedCache.has(t.trackId) || dbLyricsIds.has(t.trackId) || snap.tracksById.get(t.trackId)?.embeddedLyrics
+        || !t.durationMs || !t.artist || !credible(t.artist) || !credible(t.title)
+        || /纯音乐|純音樂|instrumental|伴奏|karaoke|交响|协奏|奏鸣/iu.test([t.title,t.album].join(' '))) continue;
       const stems = this.dirLrcStemsCache.get(t.dirKey);
       if (stems) {
         const audioStem = path.basename(t.relative, path.extname(t.relative)).normalize('NFC').toLowerCase();
@@ -5518,6 +5765,7 @@ export class LibraryGovernanceService {
     const targets = [...confirmedMissing, ...uncheckedMissing].slice(0, cap);
     const now = Date.now();
     this.lyricsBatchAbort = false;
+    const stop = this.lyricsBatchStop = new AbortController();
     this.lyricsBatchStatus = {
       state: targets.length > 0 ? 'running' : 'completed',
       totalTracks: targets.length,
@@ -5546,14 +5794,22 @@ export class LibraryGovernanceService {
         }
       };
       try {
-        // CoverDrop 五路多源并发补词池（3 路并发，零等待全盘预热，按专辑目录即时缓存 .lrc 并持久化！）
+        // 各工作线程按曲目领取任务，自动识别已领取的项目不重复派发。
         let cursor = 0;
         const workerCount = Math.min(3, targets.length);
         const runWorker = async () => {
           while (!this.lyricsBatchAbort) {
+            if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
+            if (this.lyricsBatchAbort) break;
             const idx = cursor++;
             if (idx >= targets.length) break;
             const t = targets[idx]!;
+            const releaseLyrics = this.lyricsTasks.claim(t.trackId);
+            if (!releaseLyrics) {
+              this.lyricsBatchStatus = { ...this.lyricsBatchStatus, processedTracks: this.lyricsBatchStatus.processedTracks + 1,
+                skippedCount: this.lyricsBatchStatus.skippedCount + 1, updatedAt: Date.now() };
+              continue;
+            }
             const label = [t.artist, t.title].filter(Boolean).join(' - ');
             this.lyricsBatchStatus = {
               ...this.lyricsBatchStatus,
@@ -5576,7 +5832,9 @@ export class LibraryGovernanceService {
                     }
                   }
                 } catch {
-                  // ignore unreadable dir
+                  // 读取失败不可缓存为空目录，也不可凭此向外查询。
+                  this.lrcDirReadFailedUntil.set(t.dirKey, Date.now() + 60_000);
+                  throw new Error('歌词目录暂时无法读取，请在来源恢复后重试。');
                 }
                 this.dirLrcStemsCache.set(t.dirKey, stems);
                 onDemandPersist.push({ dirKey: t.dirKey, stems: [...stems], scannedAt: Date.now() });
@@ -5594,15 +5852,20 @@ export class LibraryGovernanceService {
                 continue;
               }
 
+              if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
+              if (this.lyricsBatchAbort) break;
               const matched = await this.lyricsResolver.findBestSyncedLyrics({
-                title: t.title,
+                signal: stop.signal, title: t.title,
                 ...(t.artist ? { artist: t.artist } : {}),
                 ...(t.album ? { album: t.album } : {}),
                 ...(t.durationMs !== undefined ? { durationMs: t.durationMs } : {}),
-              });
+              }, true);
+              if (this.playbackBusy()) await this.yieldToPlayback(() => this.lyricsBatchAbort);
               if (this.lyricsBatchAbort) break;
 
-              if (matched?.lrcText) {
+              if (matched?.lrcText && !this.store.getLyricsOverride(t.trackId)
+                  && !(await fsp.readdir(dirFull)).some(n => n.normalize('NFC').toLowerCase() === normStem+'.lrc')) {
+                if (stop.signal.aborted || this.store.getLyricsOverride(t.trackId)) continue;
                 await this.applyTrackLyrics({
                   trackId: t.trackId,
                   lrcText: matched.lrcText,
@@ -5646,7 +5909,7 @@ export class LibraryGovernanceService {
                 error: err instanceof Error ? err.message : String(err),
                 updatedAt: Date.now(),
               };
-            }
+            } finally { releaseLyrics(); }
           }
         };
 
@@ -5681,6 +5944,7 @@ export class LibraryGovernanceService {
 
   stopLyricsBatch(): LibraryGovernanceLyricsBatchJobStatus {
     this.lyricsBatchAbort = true;
+    this.lyricsBatchStop?.abort();
     if (this.lyricsBatchStatus.state === 'running') {
       this.lyricsBatchStatus = {
         ...this.lyricsBatchStatus,
@@ -6084,23 +6348,28 @@ export class LibraryGovernanceService {
   // Mousa 7.1: Dual-Axis Genre × Language Facets, Online Enrich, SACD ISO Masters & Smart Candidates
   // ---------------------------------------------------------------------------
 
-  /**
-   * Read-only lookup into Mousa's already-computed local acoustic index
-   * (`recommendations-index/current.json` -> `audio_features.v1.sqlite`, 120k+ tracks).
-   * Cached by pointer version so Layer-4 acoustic genres load once (~40ms) with zero network latency.
-   */
-  private loadAcousticGenreCache(): {
-    byTrackId: Map<string, AcousticGenreHint>;
-    byRelative: Map<string, AcousticGenreHint>;
-  } {
+  // 只按曲目编号匹配。分段读取，避免一次分配整张声学表。
+  private cachedAcoustics() {
+    if(this.acousticGenreCache && Date.now()-this.acousticGenreCache.checkedAt<15_000) return this.acousticGenreCache;
+    const it=this.acousticPages(false);
+    for(;;){
+      const next=it.next();
+      if(next.done) return next.value;
+    }
+  }
+
+  private *acousticPages(force:boolean):Generator<void,{
+    byTrackId: Map<string,AcousticGenreHint>;
+    byRelative: Map<string,AcousticGenreHint>;
+  }> {
     const now = Date.now();
-    if (this.acousticGenreCache && now - this.acousticGenreCache.checkedAt < 15_000) {
+    if (!force && this.acousticGenreCache && now - this.acousticGenreCache.checkedAt < 15_000) {
       return this.acousticGenreCache;
     }
-    const empty = { byTrackId: new Map<string, AcousticGenreHint>(), byRelative: new Map<string, AcousticGenreHint>() };
-    if (!this.acousticIndexDir) return empty;
+    const empty = { versionKey:'', checkedAt:now, byTrackId: new Map<string, AcousticGenreHint>(), byRelative: new Map<string, AcousticGenreHint>() };
+    if (!this.acousticIndexDir) return (this.acousticGenreCache=empty);
     const ptrPath = path.join(this.acousticIndexDir, 'current.json');
-    if (!fs.existsSync(ptrPath)) return empty;
+    if (!fs.existsSync(ptrPath)) return (this.acousticGenreCache=empty);
     try {
       const st = fs.statSync(ptrPath);
       const ptr = safeJson<{ version?: string; indexVersion?: string; dir?: string }>(fs.readFileSync(ptrPath, 'utf8'), {});
@@ -6115,15 +6384,18 @@ export class LibraryGovernanceService {
         dirName ? path.join(this.acousticIndexDir, 'versions', dirName, 'audio_features.v1.sqlite') : '',
       ].filter(Boolean);
       const dbPath = candidates.find(p => fs.existsSync(p));
-      if (!dbPath) return empty;
+      if (!dbPath) return (this.acousticGenreCache=empty);
       const byTrackId = new Map<string, AcousticGenreHint>();
       const byRelative = new Map<string, AcousticGenreHint>();
-      this.withReadOnlyDb(dbPath, undefined, adb => {
+      const adb=new DatabaseSync(dbPath,{readOnly:true});
+      try {
+        adb.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=250');
+        let n=0;
         const rows = adb.prepare(`
           SELECT local_track_id, relative_path, primary_genre, sub_genres_json, genre_confidence
           FROM acoustic_tracks
           WHERE primary_genre IS NOT NULL AND primary_genre != ''
-        `).all() as Array<{
+        `).iterate() as Iterable<{
           local_track_id: string | null;
           relative_path: string | null;
           primary_genre: string;
@@ -6131,6 +6403,9 @@ export class LibraryGovernanceService {
           genre_confidence: number | null;
         }>;
         for (const row of rows) {
+          // 不让低分旧模型或描述录音规格、演出场景的标签代替音乐风格。
+          if (!Number.isFinite(row.genre_confidence) || (row.genre_confidence ?? 0)<0.72 ||
+              ['发烧人声','现场演唱会','未知','其他'].includes(row.primary_genre)) continue;
           const subs = safeJson<string[]>(row.sub_genres_json, []).filter(s => typeof s === 'string' && s.length > 0);
           const hint: AcousticGenreHint = {
             primaryGenre: row.primary_genre,
@@ -6140,31 +6415,135 @@ export class LibraryGovernanceService {
               : 0.78,
           };
           if (row.local_track_id) byTrackId.set(row.local_track_id, hint);
-          if (row.relative_path) {
-            const norm = row.relative_path.normalize('NFC').replace(/^\/+/u, '');
-            if (!byRelative.has(norm)) byRelative.set(norm, hint);
-            // Also index without leading root folder segment (e.g. `华语/歌手/专辑/曲目` -> `歌手/专辑/曲目`)
-            const slash = norm.indexOf('/');
-            if (slash > 0) {
-              const stripped = norm.slice(slash + 1);
-              if (!byRelative.has(stripped)) byRelative.set(stripped, hint);
-            }
-          }
+          if (++n%512===0) yield;
         }
-      });
+      } finally { adb.close(); }
       this.acousticGenreCache = { versionKey, checkedAt: now, byTrackId, byRelative };
       return this.acousticGenreCache;
     } catch {
-      return empty;
+      return (this.acousticGenreCache=empty);
     }
   }
 
   private lookupAcousticGenreHint(trackId: string, relativePath: string): AcousticGenreHint | undefined {
-    const cache = this.loadAcousticGenreCache();
+    const cache = this.cachedAcoustics();
     const byId = cache.byTrackId.get(trackId);
     if (byId) return byId;
-    const norm = relativePath.normalize('NFC').replace(/^\/+/u, '');
-    return cache.byRelative.get(norm);
+    return undefined;
+  }
+
+  // 快速浏览与完整治理共用同一份证据、同一版次分组和同一套多数票规则。
+  private *genreDecisions(rawTracks: Iterable<RawTrack>, overlays:ReadonlyMap<string,TrackGovernanceOverlayRecord>,
+    rootsById:ReadonlyMap<string,RawRoot>) {
+    const byDirForGenre = new Map<string, Array<{
+      t: RawTrack;
+      rootLabel: string;
+      effTitle: string;
+      effArtist: string;
+      effAlbum: string;
+    }>>();
+
+    for (const t of rawTracks) {
+      if (rootsById.get(t.rootId)?.overlappedByRootId) continue;
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      const rootLabel = rootsById.get(t.rootId)?.label ?? '';
+      const isManualOverlay = ov?.genreSource === 'manual' || ov?.ruleSource === 'manual' || ov?.ruleSource === 'manual-genre-batch';
+      const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
+      const hasSuspectAutoJpKrInChineseRoot =
+        !isManualOverlay
+        && (
+          ((ov?.language === 'ja' || ov?.language === 'ko') && /(?:^|\/)(?:华语|華語|国语|國語|粤语|粵語)(?:\/|$)/iu.test(rootLabel))
+          || (ov?.language === 'ko' && ov?.ruleSource === 'path-sibling-infer' && /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(rootLabel))
+        );
+      if ((isManualOverlay && ov?.primaryGenre) || (ov?.genreSource === 'online_db' && !t.rawGenres?.length && ov.primaryGenre && ov.language && !hasLegacyShortLang && !hasSuspectAutoJpKrInChineseRoot)) {
+        yield { item:{t,rootLabel,effTitle:"",effArtist:"",effAlbum:""}, ov, res:null, kept:true };
+        continue;
+      }
+      const artist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist;
+      const album = ov?.album ?? t.rawAlbum;
+      const groupId = artist && album && credible(artist) && credible(album)
+        ? JSON.stringify([t.rootId,t.dirKey,artist.normalize('NFC').trim().toLowerCase(),
+          album.normalize('NFC').trim().toLowerCase(),ov?.year ?? t.rawYear,ov?.editionLabel,ov?.editionKind])
+        : t.trackId;
+      let list = byDirForGenre.get(groupId);
+      if (!list) { list = []; byDirForGenre.set(groupId, list); }
+      list.push({
+        t,
+        rootLabel,
+        effTitle: ov?.title ?? t.rawTitle ?? '',
+        effArtist: ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '',
+        effAlbum: ov?.album ?? t.rawAlbum ?? '',
+      });
+    }
+
+    for (const group of byDirForGenre.values()) {
+      const classifiedMap = new Map<string, ReturnType<typeof classifyTrackDualAxis>>();
+      for (const item of group) {
+        const ov = overlays.get(item.t.trackId);
+        const acousticHit = this.lookupAcousticGenreHint(item.t.trackId, item.t.relative);
+        const res = classifyTrackDualAxis({
+          trackId: item.t.trackId,
+          rootLabel: item.rootLabel,
+          relativePath: item.t.relative,
+          title: item.effTitle,
+          artist: item.effArtist,
+          album: item.effAlbum,
+          ...(item.t.rawGenres?.length ? { embeddedGenres: item.t.rawGenres } : {}),
+          ...(acousticHit ? {
+            acousticPrimaryGenre: acousticHit.primaryGenre,
+            acousticSubGenres: acousticHit.subGenres,
+            acousticConfidence: acousticHit.confidence,
+          } : {}),
+          ...(ov ? {
+            existingOverlay: {
+              ...(ov.primaryGenre ? { primaryGenre: ov.primaryGenre } : {}),
+              ...(ov.subGenres ? { subGenres: ov.subGenres } : {}),
+              ...(ov.language ? { language: ov.language } : {}),
+              ...(ov.region ? { region: ov.region } : {}),
+              ...(ov.genreConfidence !== undefined ? { genreConfidence: ov.genreConfidence } : {}),
+              ...(ov.genreSource ? { genreSource: ov.genreSource } : {}),
+            },
+          } : {}),
+        });
+        classifiedMap.set(item.t.trackId, res);
+      }
+      // 少于半张专辑有标签时，至少三首不同标题明确一致，且没有反例，才补主流派。
+      // 不拿同名再版、其他目录、选集、语言或推断结果充当证据。
+      const distinct = new Set<string>();
+      const strong = new Set<PrimaryGenreCode>();
+      for (const member of group) {
+        const vote = classifiedMap.get(member.t.trackId);
+        if (vote?.primaryGenre && vote.source === 'embedded_tag' && vote.confidence>=0.85) {
+          strong.add(vote.primaryGenre);
+          if (credible(member.effTitle)) distinct.add(member.effTitle.normalize('NFC').trim().toLowerCase());
+        }
+      }
+      const consensus = strong.size===1 && distinct.size>=3 && distinct.size*3>=group.length &&
+        group.every(m=>!m.t.isCueSegment && !/(?:群星|合辑|合輯|精选|精選|various artists|compilation|greatest hits|best of)/iu.test(m.effArtist+' '+m.effAlbum))
+        ? strong.values().next().value : undefined;
+      applyAlbumMajorityConsistency(classifiedMap);
+      if (consensus) {
+        for (const [id,current] of classifiedMap) {
+          if (!current?.primaryGenre) classifiedMap.set(id,{
+            ...current,primaryGenre:consensus,subGenres:[],confidence:0.8,source:'album_evidence',
+          });
+        }
+      }
+      for (const item of group) {
+        let res = classifiedMap.get(item.t.trackId);
+        const ov = overlays.get(item.t.trackId);
+        // 同版判断结束后才允许使用旁证，禁止将推断反过来作为同版投票。
+        const support = !res?.primaryGenre && matchingStyle(item.t.support,ov);
+        if (support) res = {
+          ...(res?.language ? {language:res.language} : {}),
+          ...(res?.region ? {region:res.region} : {}),
+          primaryGenre:support.primaryGenre, subGenres:[],
+          confidence:support.confidence, source:support.source,
+        };
+        yield {item,ov,res,kept:false};
+      }
+    }
   }
 
   private resolveEffectiveDualAxis(
@@ -6192,9 +6571,9 @@ export class LibraryGovernanceService {
         || (normOvLang === 'ko' && ov?.ruleSource === 'path-sibling-infer' && /(?:^|\/)(?:日韩|日韓)(?:\/|$)/iu.test(rootLabel))
       );
 
-    if (ov?.primaryGenre && normOvLang && !suspectStaleAutoJpKr) {
+    if (isManualOverlay && ov?.primaryGenre && !suspectStaleAutoJpKr) {
       return {
-        language: normOvLang,
+        ...(normOvLang ? {language:normOvLang} : {}),
         ...(ov.region ? { region: ov.region } : {}),
         primaryGenre: ov.primaryGenre as PrimaryGenreCode,
         subGenres: ov.subGenres ?? [],
@@ -6227,8 +6606,8 @@ export class LibraryGovernanceService {
         },
       } : {}),
     });
-    const finalPrimary = (ov?.primaryGenre as PrimaryGenreCode | undefined) ?? inferred?.primaryGenre;
-    const finalSubs = ov?.subGenres?.length ? ov.subGenres : (inferred?.subGenres ?? []);
+    const finalPrimary = inferred?.primaryGenre;
+    const finalSubs = inferred?.subGenres ?? [];
     return {
       ...(inferred?.language ? { language: inferred.language } : (!suspectStaleAutoJpKr && normOvLang ? { language: normOvLang } : {})),
       ...(inferred?.region ? { region: inferred.region } : (ov?.region ? { region: ov.region } : {})),
@@ -6239,9 +6618,200 @@ export class LibraryGovernanceService {
     };
   }
 
+  // 浏览层只读索引，不发网络请求，不枚举 NAS，也不触发全库健康检查。
+  private genreProjection: GenreView | undefined;
+  private readonly dirtyGenreTracks = new Set<string>();
+  private readonly forgetGenreEdits: (() => void) | undefined;
+  private preparingGenres: Promise<void> | undefined;
+  private genreWarmTimer?: ReturnType<typeof setTimeout>;
+  private genreClosed = false;
+  private genreRequested = false;
+
+  // 首屏只缓存统计和可复核的版本信息，不包含文件名、歌单和播放记录。
+  private summaryRevision(revision:string) {
+    return '723|'+revision+'|'+(this.store.getSetting('genre_overlay_revision')??'initial');
+  }
+
+  async readGenreFacets(input?: {language?:string|undefined;primaryGenre?:string|undefined}) {
+    if(this.genreClosed) throw new Error('流派浏览已关闭');
+    if(!input?.language && !input?.primaryGenre && !this.genreProjection) {
+      const cached=this.store.getSetting('genre_summary_v721');
+      if(cached && cached.length<128000) {
+        const entry=safeJson<{revision?:string;data?:string;hash?:string}>(cached,{});
+        if(entry?.data && entry.revision===this.summaryRevision(this.genreStamp()) &&
+          createHash('sha256').update(entry.data).digest('hex')===entry.hash) {
+          const summary=safeJson<LibraryGovernanceDualAxisFacets|null>(entry.data,null);
+          if(summary && Array.isArray(summary.genres) && Array.isArray(summary.languages)){
+            void this.prepareGenreBrowser(true).catch(()=>{ /* 有筛选请求时重新准备 */ });
+            return summary;
+          }
+        }
+      }
+    }
+    await this.prepareGenreBrowser();
+    return this.getGenreFacets(input);
+  }
+
+  private genreStamp():string {
+    const file = this.collectionDbPath;
+    const identity = (p:string) => {
+      const st=fs.statSync(p,{throwIfNoEntry:false});
+      return st ? [st.dev,st.ino,st.size,st.mtimeMs] : [];
+    };
+    // 扫描/移除、覆盖编辑、目录绑定和授权变更均会更新相应来源。无关的播放进度不参与。
+    const db=new DatabaseSync(file,{readOnly:true});
+    try {
+      db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=150');
+      const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r=>String(r.name)));
+      const rev = ['local_catalog_ledger','local_catalog_assets','local_catalog_tracks','local_catalog_observations',
+        'local_catalog_overrides','local_scan_snapshot_commits'].map(name=>tables.has(name)
+          ? db.prepare('SELECT MAX(rowid) AS n FROM '+name).get()?.n : null);
+      const roots = tables.has('source_roots') && tables.has('local_catalog_roots')
+        ? db.prepare('SELECT l.id,l.data,s.data AS source FROM local_catalog_roots l JOIN source_roots s ON l.source_root_id=s.id ORDER BY l.id').all() : [];
+      return createHash('sha256').update(JSON.stringify([
+        identity(file).slice(0,2),rev,roots,this.store.externalRevision(),
+        identity(path.join(path.dirname(this.store.dbPath),'library-genre-evidence.v2.sqlite')),
+        this.acousticIndexDir && identity(path.join(this.acousticIndexDir,'current.json')),
+      ])).digest('hex');
+    } finally {db.close();}
+  }
+
+  private *resolveDirectories(view:GenreView, dirs:Iterable<RawTrack[]>):Generator<void> {
+    let n=0;
+    for (const group of dirs) {
+      for (const t of group) view.resolved.delete(t.trackId);
+      for (const {item,res,kept} of this.genreDecisions(group,view.overlays,view.rootsById)) {
+        const t=item.t;
+        const effective = kept ? this.resolveEffectiveDualAxis(t,view.overlays,view.rootsById) : {
+          ...(res?.language ? {language:res.language} : {}),
+          ...(res?.region ? {region:res.region} : {}),
+          ...(res?.primaryGenre ? {primaryGenre:res.primaryGenre,genreConfidence:res.confidence,genreSource:res.source} : {}),
+          subGenres:res?.subGenres??[],
+        };
+        view.resolved.set(t.trackId,effective);
+        if (++n%256===0) yield;
+      }
+    }
+  }
+
+  private *buildGenreView(revision:string):Generator<void | GenreView,void> {
+    const db=new DatabaseSync(this.collectionDbPath,{readOnly:true});
+    const view:GenreView={revision,tracksById:new Map(),rootsById:new Map(),overlays:new Map(),resolved:new Map(),dirs:new Map(),facets:new Map()};
+    try {
+      db.exec('PRAGMA query_only=ON;PRAGMA busy_timeout=500');
+      const bindings=libraryBindings(db);
+      view.rootsById=this.catalogueRoots(db,bindings);
+      const evidence=yield* readEvidencePages(this.store.dbPath);
+      for(const t of this.catalogueTracks(db,bindings,evidence,view.rootsById)) {
+        if(view.rootsById.get(t.rootId)?.overlappedByRootId) continue;
+        view.tracksById.set(t.trackId,t);
+        let group=view.dirs.get(t.dirKey);
+        if(!group){group=[];view.dirs.set(t.dirKey,group);}
+        group.push(t);
+        if(view.tracksById.size%384===0) yield;
+      }
+    } finally {db.close();}
+    for(const [k,v] of this.store.overlayEntries()){
+      view.overlays.set(k,v);
+      if(view.overlays.size%512===0) yield;
+    }
+    yield* this.acousticPages(true);
+    yield* this.resolveDirectories(view,view.dirs.values());
+    yield view;
+  }
+
+  private refreshEditedDirectories(view:GenreView):void {
+    if(!this.dirtyGenreTracks.size) return;
+    const ids=[...this.dirtyGenreTracks], dirs=new Set<RawTrack[]>();
+    for (const id of ids) {
+      view.overlays.delete(id);
+      const track=view.tracksById.get(id);
+      if(track) dirs.add(view.dirs.get(track.dirKey)!);
+    }
+    for(let start=0;start<ids.length;start+=500) {
+      for(const [id,row] of this.store.overlayEntries(ids.slice(start,start+500))) view.overlays.set(id,row);
+    }
+    // 只重算涉及的目录。艺人、年份或版次改动可能同时改变新旧两组的多数票。
+    for (const _ of this.resolveDirectories(view,dirs)) { /* 同一轮提交 */ }
+    this.dirtyGenreTracks.clear();
+    view.facets.clear();
+    delete view.page;
+  }
+
+  private publishGenreView(view:GenreView):void {
+    this.refreshEditedDirectories(view);
+    this.genreProjection=view;
+  }
+
+  async prepareGenreBrowser(background=false):Promise<void> {
+    if(this.genreClosed) return;
+    if(!background) this.genreRequested=true;
+    if(this.preparingGenres) return this.preparingGenres;
+    const run=async()=>{
+      for(let retry=0;retry<3 && !this.genreClosed;retry++){
+        const revision=this.genreStamp();
+        if(this.genreProjection?.revision===revision) return;
+        this.dirtyGenreTracks.clear();
+        const iter=this.buildGenreView(revision);
+        await new Promise<void>(resolve=>setImmediate(resolve));
+        try {
+          build: while (!this.genreClosed) {
+            if(background && !this.genreRequested && this.playbackBusy()) {
+              if(this.genreWarmTimer) clearTimeout(this.genreWarmTimer);
+              this.genreWarmTimer=setTimeout(()=>{void this.prepareGenreBrowser(true).catch(()=>{});},15_000);
+              this.genreWarmTimer.unref();
+              return;
+            }
+            const until=performance.now()+8;
+            do {
+              const step=iter.next();
+              if(step.value) {
+                if(this.genreClosed) return;
+                if(this.genreStamp()===revision) {
+                  this.publishGenreView(step.value);
+                  if(background) this.getGenreFacets();
+                  return;
+                }
+                break build;
+              }
+            } while(performance.now()<until);
+            await new Promise<void>(resolve=>setImmediate(resolve));
+          }
+        } finally {iter.return();}
+      }
+      if(!this.genreClosed) throw new Error('曲库正在更新，请稍后重试');
+    };
+    try {await (this.preparingGenres=run());}
+    finally {this.preparingGenres=undefined;this.genreRequested=false;}
+  }
+
+  private currentProjection():GenreView {
+    if(this.genreClosed) throw new Error('流派浏览已关闭');
+    const revision=this.genreStamp();
+    if(this.genreProjection?.revision===revision) {
+      this.refreshEditedDirectories(this.genreProjection);
+      return this.genreProjection;
+    }
+    // 同步调用用于已在库进程内的调用方。桌面和手机通过异步入口共用一个准备任务。
+    const iter=this.buildGenreView(revision);
+    for(;;) {
+      const step=iter.next();
+      if(step.value) {
+        if(this.genreStamp()!==revision) throw new Error('曲库正在更新，请稍后重试');
+        iter.return();
+        this.publishGenreView(step.value);
+        return step.value;
+      }
+    }
+  }
+
   getGenreFacets(input?: { language?: string | undefined; primaryGenre?: string | undefined }): LibraryGovernanceDualAxisFacets {
-    const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    const projection=this.currentProjection();
+    const snap=projection;
+    const key=JSON.stringify([input?.language,input?.primaryGenre]);
+    const cached=projection.facets.get(key);
+    if (cached) return cached;
+    const overlays=projection.overlays;
     const langCounts = new Map<string, number>();
     const primaryCounts = new Map<string, number>();
     const subCounts = new Map<string, number>();
@@ -6251,11 +6821,14 @@ export class LibraryGovernanceService {
     for (const t of snap.tracksById.values()) {
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
-      const eff = this.resolveEffectiveDualAxis(t, overlays, snap.rootsById);
-      if (eff.primaryGenre || eff.language) totalClassified += 1;
-      else totalUnclassified += 1;
+      const eff=projection.resolved.get(t.trackId);
+      if (!eff) continue;
+      if (!input?.language || eff.language===input.language) {
+        if (eff.primaryGenre) totalClassified++;
+        else totalUnclassified++;
+      }
 
-      if (!input?.primaryGenre || eff.primaryGenre === input.primaryGenre) {
+      if (input?.primaryGenre === 'unclassified' ? !eff.primaryGenre : !input?.primaryGenre || eff.primaryGenre === input.primaryGenre) {
         if (eff.language) langCounts.set(eff.language, (langCounts.get(eff.language) ?? 0) + 1);
       }
       if (!input?.language || eff.language === input.language) {
@@ -6268,7 +6841,7 @@ export class LibraryGovernanceService {
       }
     }
 
-    return {
+    const result:LibraryGovernanceDualAxisFacets = {
       totalClassified,
       totalUnclassified,
       languages: LANGUAGE_TAXONOMY.map(l => ({
@@ -6288,6 +6861,19 @@ export class LibraryGovernanceService {
       })),
       updatedAt: Date.now(),
     };
+    if (projection.facets.size>=16) projection.facets.clear();
+    projection.facets.set(key,result);
+    if(!input?.language && !input?.primaryGenre && this.store.dbPath!==':memory:') {
+      try {
+        const revision=this.summaryRevision(projection.revision);
+        const current=safeJson<{revision?:string}>(this.store.getSetting('genre_summary_v721'),{});
+        if(current?.revision!==revision) {
+          const data=JSON.stringify(result);
+          this.store.setSetting('genre_summary_v721',JSON.stringify({revision,data,hash:createHash('sha256').update(data).digest('hex')}));
+        }
+      } catch { /* 只读检查或缓存失败不影响浏览 */ }
+    }
+    return result;
   }
 
   listTracksByFacet(input: {
@@ -6298,14 +6884,35 @@ export class LibraryGovernanceService {
     offset?: number | undefined;
     limit?: number | undefined;
   }): LibraryGovernanceFacetTrackPage {
-    const snap = this.getSnapshot(false);
-    let overlays = this.store.getAllOverlays();
-    const durations = this.store.getAllDurations();
-    const sacdDirs = new Set(
-      this.store.getAllSacdMasters().map(m => `${m.rootId}\0${m.albumDir.normalize('NFC')}`),
-    );
+    const projection=this.currentProjection();
+    const snap=projection;
+    const overlays=projection.overlays;
+    const key=JSON.stringify([input.language,input.primaryGenre,input.subGenre,input.query]);
+    const offset=Math.max(0,input.offset??0), limit=Math.max(1,Math.min(200,input.limit??50));
+    const materialize = (page:NonNullable<GenreView['page']>): LibraryGovernanceFacetTrackPage => {
+      const tracks=page.tracks.slice(offset,offset+limit);
+      const durations=this.store.pageDurations(tracks.map(t=>t.assetId));
+      const sacdDirs=new Set(this.store.getAllSacdMasters().map(m=>m.rootId+'\0'+m.albumDir.normalize('NFC')));
+      const items=tracks.map((t):LibraryGovernanceFacetTrackItem=>{
+        const ov=overlays.get(t.trackId);
+        const eff=projection.resolved.get(t.trackId)!;
+        const durationMs=durations.get(t.assetId)??t.rawDurationMs;
+        const year=ov?.year??t.rawYear;
+        return {
+          trackId:t.trackId,rootId:t.rootId,relativePath:t.relative,audioFormat:t.audioFormat,
+          title:ov?.title??t.rawTitle??path.basename(t.relative),
+          artist:ov?.canonicalArtist??ov?.artist??t.rawArtist??'未知艺人',
+          album:ov?.album??t.rawAlbum??'未知专辑',
+          ...(year ? {year} : {}),...(durationMs!==undefined ? {durationMs} : {}),
+          ...eff,
+          hasLinkedSacdMaster:sacdDirs.has(t.rootId+'\0'+getRelativeDir(t.relative).normalize('NFC')),
+        };
+      });
+      return {total:page.tracks.length,revision:page.revision,offset,limit,items};
+    };
+    if (projection.page?.key===key) return materialize(projection.page);
     const q = (input.query ?? '').trim().toLowerCase();
-    const matched: Array<{ item: LibraryGovernanceFacetTrackItem; nativeRootRank: number }> = [];
+    const matched: Array<{ track:RawTrack; confidence:number; nativeRootRank:number }> = [];
 
     const rootMatchesSelectedLanguage = (rootLabel: string, lang?: string): number => {
       if (!lang) return 0;
@@ -6319,9 +6926,10 @@ export class LibraryGovernanceService {
     for (const t of snap.tracksById.values()) {
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
-      const eff = this.resolveEffectiveDualAxis(t, overlays, snap.rootsById);
+      const eff=projection.resolved.get(t.trackId);
+      if (!eff) continue;
       if (input.language && eff.language !== input.language) continue;
-      if (input.primaryGenre && eff.primaryGenre !== input.primaryGenre) continue;
+      if (input.primaryGenre === 'unclassified' ? !!eff.primaryGenre : input.primaryGenre && eff.primaryGenre !== input.primaryGenre) continue;
       if (input.subGenre && !eff.subGenres.includes(input.subGenre)) continue;
 
       const title = ov?.title ?? t.rawTitle ?? path.basename(t.relative);
@@ -6330,47 +6938,18 @@ export class LibraryGovernanceService {
       if (q && !title.toLowerCase().includes(q) && !artist.toLowerCase().includes(q) && !album.toLowerCase().includes(q)) {
         continue;
       }
-      const dur = durations.get(t.assetId)?.durationMs ?? t.rawDurationMs;
-      const albumDir = getRelativeDir(t.relative).normalize('NFC');
-      const rootLabel = snap.rootsById.get(t.rootId)?.label ?? '';
       matched.push({
-        nativeRootRank: rootMatchesSelectedLanguage(rootLabel, input.language),
-        item: {
-          trackId: t.trackId,
-          rootId: t.rootId,
-          relativePath: t.relative,
-          title,
-          artist,
-          album,
-          ...(ov?.year ?? t.rawYear ? { year: ov?.year ?? t.rawYear } : {}),
-          audioFormat: t.audioFormat,
-          ...(dur !== undefined ? { durationMs: dur } : {}),
-          ...(eff.language ? { language: eff.language } : {}),
-          ...(eff.primaryGenre ? { primaryGenre: eff.primaryGenre } : {}),
-          subGenres: eff.subGenres,
-          ...(eff.genreConfidence !== undefined ? { genreConfidence: eff.genreConfidence } : {}),
-          ...(eff.genreSource ? { genreSource: eff.genreSource } : {}),
-          hasLinkedSacdMaster: sacdDirs.has(`${t.rootId}\0${albumDir}`),
-        },
+        track:t,
+        confidence:eff.genreConfidence??0,
+        nativeRootRank:rootMatchesSelectedLanguage(t.rootLabel,input.language),
       });
     }
-
-    if (input.language) {
-      matched.sort((a, b) => {
-        if (b.nativeRootRank !== a.nativeRootRank) return b.nativeRootRank - a.nativeRootRank;
-        return (b.item.genreConfidence ?? 0) - (a.item.genreConfidence ?? 0);
-      });
-    }
-
-    const offset = Math.max(0, input.offset ?? 0);
-    const limit = Math.max(1, Math.min(200, input.limit ?? 50));
-    return {
-      total: matched.length,
-      revision: createHash('sha256').update(JSON.stringify(matched.map(m => m.item.trackId))).digest('hex'),
-      offset,
-      limit,
-      items: matched.slice(offset, offset + limit).map(m => m.item),
-    };
+    if(input.language) matched.sort((a,b)=>b.nativeRootRank-a.nativeRootRank || b.confidence-a.confidence);
+    const tracks=matched.map(m=>m.track);
+    const revision=createHash('sha256').update(this.summaryRevision(projection.revision))
+      .update(JSON.stringify(tracks.map(t=>t.trackId))).digest('hex');
+    projection.page={key,revision,tracks};
+    return materialize(projection.page);
   }
 
   batchSetGenreLanguage(input: {
@@ -6456,7 +7035,10 @@ export class LibraryGovernanceService {
       const artist = (ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '').trim();
       const album = (ov?.album ?? t.rawAlbum ?? '').trim();
       if (!artist || !album) continue;
-      const key = t.dirKey;
+      if (!credible(artist) || !credible(album) || (t.rawGenres?.length && classifyTrackDualAxis({
+        trackId:t.trackId,relativePath:t.relative,embeddedGenres:t.rawGenres,
+      })?.source === 'embedded_tag')) continue;
+      const key = JSON.stringify([t.rootId,t.dirKey,artist,album,ov?.year ?? t.rawYear,ov?.editionLabel]);
       if (missedCache.has(key)) continue;
       let grp = albums.get(key);
       // Prioritize albums completely lacking primaryGenre (priority 2) over ones with heuristic dir_prior/acoustic (priority 1)
@@ -6489,7 +7071,16 @@ export class LibraryGovernanceService {
       let pendingAlbumsCount = 0;
       const flushPatches = () => {
         if (pendingPatches.length === 0) return;
-        const batch = pendingPatches.splice(0, pendingPatches.length);
+        // 网络查询中用户可能刚确认过资料，落库时再次排除这些记录。
+        const current=this.store.getAllOverlays();
+        const batch = pendingPatches.splice(0, pendingPatches.length).filter(p=>{
+          const now=current.get(p.trackId);
+          const before=overlays.get(p.trackId);
+          return now?.genreSource!=='manual' && now?.ruleSource!=='manual' && now?.ruleSource!=='manual-genre-batch'
+            && now?.genreSource===before?.genreSource && now?.primaryGenre===before?.primaryGenre
+            && now?.artist===before?.artist && now?.canonicalArtist===before?.canonicalArtist && now?.album===before?.album;
+        });
+        if (!batch.length) { pendingAlbumsCount=0; return; }
         const albCnt = pendingAlbumsCount;
         pendingAlbumsCount = 0;
         this.store.applyOverlayBatch({

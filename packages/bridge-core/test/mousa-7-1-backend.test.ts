@@ -588,7 +588,7 @@ test('Mousa 7.1.3 Plan A: lyrics batch saves synced LRC to private DB when sourc
     col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run('o-1', 't-1', JSON.stringify({ fields: { title: '偏偏喜欢你', artist: '陈百强', album: '偏偏喜欢你', durationMs: 210000 } }));
     col.close();
 
-    const syncedLrc = '[00:05.00]愁绪挥不去苦闷散不去\n[00:10.50]为何我心一片空虚\n';
+    const syncedLrc = '[00:01.00]第一句测试文本\n[00:05.00]愁绪挥不去苦闷散不去\n[00:10.50]为何我心一片空虚\n';
     const fakeFetch: typeof fetch = (async () =>
       new Response(JSON.stringify([{
         id: 713,
@@ -630,7 +630,7 @@ test('Mousa 7.1.3 Plan A: lyrics batch saves synced LRC to private DB when sourc
       const snap = svc.getCachedLyricsSnapshot('t-1');
       assert.ok(snap, '应从私有库解析出同步歌词快照');
       assert.equal(snap!.status, 'ready');
-      assert.equal(snap!.lines.length, 2);
+      assert.equal(snap!.lines.length, 3);
       assert.equal(isLocalSourceLyricsSnapshot(snap), true, '私有库歌词快照必须通过本地播放合约校验');
 
       // Missing-lyrics count should now be 0 (excluded from future batch runs)
@@ -1164,9 +1164,9 @@ test('Mousa 7.1.9: idempotent genre-language classification (no 843-track loop),
     artist: 'ZARD',
     album: '揺れる想い',
   });
-  assert.equal(zard?.primaryGenre, 'pop');
+  assert.equal(zard?.primaryGenre, undefined, '能判断语种时也不能凭日韩目录猜为流行');
   assert.equal(zard?.language, 'ja');
-  assert.ok((zard?.confidence ?? 1) < 0.84, 'Baseline pop prior must stay < 0.84 so acoustic/online/embedded always override');
+  assert.deepEqual(zard?.subGenres, []);
 
   // 3. Idempotency test: Korean OST inside 华语 root (the real 843-track loop!) must apply ONCE and report 0 pending on pass 2!
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'mousa719-gov-'));
@@ -1296,7 +1296,7 @@ test('Mousa 7.1.10: SQLite-persisted dir_lrc_index survives restart/refresh, exc
     colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t2', 'a2', JSON.stringify({}));
     colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('t3', 'a3', JSON.stringify({}));
     colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t1', JSON.stringify({ fields: { title: '石頭記', artist: '达明一派', album: '我们就是这样长大的' } }));
-    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t2', JSON.stringify({ fields: { title: '禁色', artist: '达明一派', album: '我们就是这样长大的' } }));
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t2', JSON.stringify({ fields: { title: '禁色', artist: '达明一派', album: '我们就是这样长大的', durationMs: 200000 } }));
     colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('t3', JSON.stringify({ fields: { title: 'Allegro Maestoso', artist: 'Mahler', album: 'Symphony No.2' } }));
     colDb.close();
 
@@ -1307,7 +1307,7 @@ test('Mousa 7.1.10: SQLite-persisted dir_lrc_index survives restart/refresh, exc
         const url = String(input);
         if (url.includes('lrclib.net')) {
           return new Response(JSON.stringify([
-            { id: 1, trackName: '禁色', artistName: '达明一派', syncedLyrics: '[00:05.00]窗外微风\n[00:10.00]禁色世界\n' },
+            { id: 1, trackName: '禁色', artistName: '达明一派', duration: 200, syncedLyrics: '[00:01.00]第一句测试文本\n[00:05.00]窗外微风\n[00:10.00]禁色世界\n' },
           ]), { status: 200 });
         }
         return new Response('[]', { status: 200 });
@@ -1945,7 +1945,8 @@ test('Mousa 7.1.15: Media Processing Center 6-stage autoPipeline runs sequential
     const snap = mgr.getSnapshot();
     assert.equal(snap.autoPipeline?.state, 'completed');
     assert.equal(snap.autoPipeline?.trigger, 'post-scan');
-    assert.equal(snap.autoPipeline?.completedStages, 6);
+    assert.equal(snap.autoPipeline?.completedStages, 5);
+    assert.match(snap.autoPipeline!.summary,/跳过 1 步/u);
     assert.deepEqual(order, [
       'rules-normalize',
       'duration-scan',
@@ -1987,4 +1988,170 @@ test('Mousa 7.1.15: Media Processing Center 6-stage autoPipeline runs sequential
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+
+test('流派浏览独立预热，增量修订、撤销、重新启动和停用根均不能复用错误统计',async()=>{
+  const folder=await mkdtemp(path.join(os.tmpdir(),'mousa-721-genre-'));
+  const collectionDbPath=path.join(folder,'collection.sqlite');
+  const catalog=new DatabaseSync(collectionDbPath);
+  const store=new LibraryGovernanceStore(path.join(folder,'governance.sqlite'));
+  const make=()=>new LibraryGovernanceService({collectionDbPath,store,isSourceWriteEnabled:()=>false});
+  const svc=make();
+  let next:LibraryGovernanceService|undefined;
+  try {
+    catalog.exec([
+      'CREATE TABLE source_roots(id TEXT PRIMARY KEY,data TEXT)',
+      'CREATE TABLE local_catalog_roots(id TEXT PRIMARY KEY,source_root_id TEXT,data TEXT)',
+      'CREATE TABLE local_catalog_assets(id TEXT PRIMARY KEY,root_id TEXT,relative TEXT,data TEXT)',
+      'CREATE TABLE local_catalog_tracks(id TEXT PRIMARY KEY,asset_id TEXT,data TEXT)',
+      'CREATE TABLE local_catalog_observations(track_id TEXT,data TEXT)',
+      'CREATE TABLE local_catalog_overrides(track_id TEXT PRIMARY KEY,data TEXT)',
+    ].join(';'));
+    catalog.prepare("INSERT INTO source_roots VALUES('s',?)").run(JSON.stringify({path:folder,authorized:true}));
+    catalog.prepare("INSERT INTO local_catalog_roots VALUES('r','s',?)").run(JSON.stringify({label:'华语'}));
+    const add=(id:string,title:string,genre:string,year:string)=>{
+      catalog.prepare("INSERT INTO local_catalog_assets VALUES(?,'r',?,'{}')").run(id,'同目录/'+id+'.flac');
+      catalog.prepare("INSERT INTO local_catalog_tracks VALUES(?,?,'{}')").run(id,id);
+      catalog.prepare("INSERT INTO local_catalog_observations VALUES(?,?)").run(id,JSON.stringify({fields:{
+        title,artist:'远行乐队',album:'春末的下午',year,genres:genre?[genre]:[],
+      }}));
+    };
+    add('1','春风','Jazz','2001');add('2','风景','Jazz','2001');
+    add('3','归来','','2001');add('4','再版','','2008');
+    const sync=svc as unknown as {getSnapshot:()=>never};
+    sync.getSnapshot=()=>{throw Error('不应触发整库治理')};
+    const [f,g]=await Promise.all([svc.readGenreFacets(),svc.readGenreFacets()]);
+    assert.equal(f.totalClassified,3);
+    assert.equal(g.totalUnclassified,1);
+    const first=svc.listTracksByFacet({primaryGenre:'jazz',limit:1});
+    assert.equal(first.total,3);
+    assert.equal(first.items.length,1);
+    assert.equal(svc.listTracksByFacet({primaryGenre:'unclassified'}).items[0]?.trackId,'4');
+    assert.ok(store.getSetting('genre_summary_v721'));
+    store.upsertDurations([{assetId:'1',relative:'同目录/1.flac',durationMs:120000,scannedAt:1}]);
+    assert.equal(svc.listTracksByFacet({primaryGenre:'jazz',limit:1}).items[0]?.durationMs,120000);
+    const edit=store.applyOverlayBatch({action:'manual',title:'人工确认',patches:[
+      {trackId:'1',primaryGenre:'rock',genreSource:'manual',ruleSource:'manual-genre-batch',confidence:1}]});
+    const edited=svc.listTracksByFacet({primaryGenre:'jazz'});
+    assert.notEqual(edited.revision,first.revision);
+    assert.equal(edited.total,1);
+    assert.equal((await svc.readGenreFacets()).totalUnclassified,2);
+    store.undoBatch(edit.batchId);
+    assert.equal((await svc.readGenreFacets()).totalClassified,3);
+    next=make();
+    const restored=await next.readGenreFacets();
+    assert.equal(restored.totalClassified,3);
+    await next.prepareGenreBrowser();
+    add('5','新曲','Rock','2008');
+    assert.equal((await next.readGenreFacets()).totalClassified,4);
+    catalog.prepare("UPDATE source_roots SET data=? WHERE id='s'").run(JSON.stringify({path:folder,authorized:false}));
+    const removed=await next.readGenreFacets();
+    assert.equal(removed.totalClassified+removed.totalUnclassified,0);
+    assert.equal(next.listTracksByFacet({}).total,0);
+  } finally {
+    await next?.shutdown();await svc.shutdown();store.close();catalog.close();
+    await rm(folder,{recursive:true,force:true});
+  }
+});
+
+test('相同资料在流派页与推荐中使用相同优先级，目录提示不能压过已核实的在线记录',()=>{
+  const item={trackId:'1',rootLabel:'爵士',relativePath:'Jazz/Album/01.flac',
+    existingOverlay:{primaryGenre:'pop',genreSource:'online_db'}};
+  assert.equal(classifyTrackDualAxis(item)?.primaryGenre,'pop');
+  assert.equal(classifyTrackDualAxis({...item,embeddedGenres:['Jazz']})?.primaryGenre,'jazz');
+  assert.equal(classifyTrackDualAxis({...item,embeddedGenres:['Jazz'],existingOverlay:{primaryGenre:'rock',genreSource:'manual'}})?.primaryGenre,'rock');
+});
+
+test('多语言标签按词组判别，地区、广告和模糊发行用语不能代替流派',async()=>{
+  const {normalizeRawGenreList: tags}=await import('@music-bridge/contracts');
+  for (const [text,genre] of [
+    ['ポップス','pop'],['ロック','rock'],['D_R&B','rnb_soul_blues'],['アニメ','soundtrack_stage'],
+    ['Musique de chambre','classical'],['Klassiek','classical'],['傳統音樂','folk_country_world'],
+    ['재즈','jazz'],['힙합','hiphop_rap'],['ニューエイジ','instrumental_newage_electronic'],
+    ['Música electrónica','instrumental_newage_electronic'],['джаЗ','jazz'],
+  ] as const) {
+    assert.equal(tags([text])?.primaryGenre,genre,text);
+    assert.equal(tags([text])?.language,undefined,text);
+  }
+  for (const input of ['English','Asie','Musiques du monde, Asie','Live','Hi-Res','www.pop.example','Jazz交流群','Piano','ポップ制作部']) {
+    assert.equal(tags([input])?.primaryGenre,undefined,input);
+  }
+});
+
+test('同版三首一致才能在少数标签下补主流派，不串再版、混合专辑和同曲重复',async()=>{
+  const folder=await mkdtemp(path.join(os.tmpdir(),'mousa-support-'));
+  const store=new LibraryGovernanceStore(path.join(folder,'db.sqlite'));
+  const svc=new LibraryGovernanceService({collectionDbPath:':memory:',store});
+  try {
+    const evaluate=(mode:string)=>{
+      const tracks=Array.from({length:9},(_,i)=>({
+        trackId:String(i),rootId:'one',relative:'CD/'+i+'.flac',dirKey:'one/CD',
+        rawTitle:mode==='重复'?'春风':('春风日记'+i),rawArtist:'夏日乐团',rawAlbum:mode==='选集'?'全新精选':'初夏',
+        rawYear:mode==='再版' && i>2 ? 2024:2001,
+        rawGenres:i<3 ? [(mode==='冲突'&&i===1)?'Rock':'Jazz'] : [],
+      }));
+      const helper=svc as unknown as {genreDecisions:(t:unknown,o:Map<string,unknown>,r:Map<string,unknown>)=>
+        Iterable<{item:{t:{trackId:string}},res?:{primaryGenre?:string,source?:string}}>};
+      const entries=[...helper.genreDecisions(tracks,new Map(),new Map())];
+      return entries.find(v=>v.item.t.trackId==='8')?.res;
+    };
+    assert.equal(evaluate('同版')?.primaryGenre,'jazz');
+    assert.equal(evaluate('同版')?.source,'album_evidence');
+    for (const mode of ['再版','重复','冲突','选集']) assert.equal(evaluate(mode)?.primaryGenre,undefined);
+  } finally {await svc.shutdown();store.close();await rm(folder,{recursive:true,force:true});}
+});
+
+test('旁证必须对应当前原件修订和资料身份，错误流派及不合格分值不能进入浏览',async()=>{
+  const {loadFileEvidence,evidenceFor,matchingStyle}=await import('../src/governance/catalog-evidence.js');
+  const root=await mkdtemp(path.join(os.tmpdir(),'mousa-evidence-'));
+  try {
+    const db=new DatabaseSync(path.join(root,'library-genre-evidence.v2.sqlite'));
+    try {
+      db.exec("create table genre_evidence(track,asset,revision,genres,has_lyrics,has_art);create table style_support_v1(track,asset,revision,root,relative,observation,identity,genre,source,confidence)");
+      for (const [id,genre,score,revision] of [['ok','rock',0.8,'1'],['bad','other',0.8,'1'],['low','pop',0.2,'1'],['old','pop',0.8,'0']] as const) {
+        db.prepare("insert into genre_evidence values(?,'a','1','[]',0,1)").run(id);
+        db.prepare("insert into style_support_v1 values(?,'a',?,'root','song.flac',1,'[null,null,null,null,null,null]',?,'clap_coreml',?)").run(id,revision,genre,score);
+      }
+    } finally {db.close();}
+    const items=loadFileEvidence(path.join(root,'governance.sqlite'));
+    const hit=evidenceFor(items,'ok','a','1');
+    assert.equal(matchingStyle(hit?.style)?.primaryGenre,'rock');
+    assert.equal(evidenceFor(items,'ok','a','2'),undefined);
+    assert.equal(matchingStyle(hit?.style,{editionLabel:'再版'} as never),undefined);
+    for (const id of ['bad','low','old']) {assert.equal(items.get(id)?.style,undefined);assert.equal(items.get(id)?.embeddedArt,true);}
+  } finally {await rm(root,{recursive:true,force:true});}
+});
+
+test('声学判断按类别校准，隔离旧向量、参考曲、低一致率及损坏数据',async()=>{
+  const {loadFileEvidence}=await import('../src/governance/catalog-evidence.js');
+  const {createHash}=await import('node:crypto');
+  const root=await mkdtemp(path.join(os.tmpdir(),'mousa-calibration-'));
+  try {
+    const db=new DatabaseSync(path.join(root,'library-genre-evidence.v2.sqlite'));
+    const vector=Buffer.alloc(1024,1);
+    const digest=createHash('sha256').update(vector).digest('hex');
+    try {
+      db.exec(`
+        create table genre_evidence(track,asset,revision,genres,has_lyrics,has_art);
+        create table acoustic_decisions_v1(track,asset,revision,root,relative,observation,identity,genre,confidence,generation,digest);
+        create table acoustic_vectors_v1(track,asset,revision,generation,purpose,vector);
+        create table acoustic_validation_v1(genre,tested,agree,generation);
+        insert into acoustic_validation_v1 values ('jazz',50,47,'v'),('rock',50,46,'v'),('pop',100,97,'v'),('classical',49,49,'v');
+      `);
+      for (const id of ['jazz','rock','pop','classical','损坏','旧版','参考曲','不同批次']) {
+        db.prepare("insert into genre_evidence values(?,'a','1','[]',1,1)").run(id);
+        db.prepare("insert into acoustic_vectors_v1 values(?,'a',?,?,?,?)")
+          .run(id,id==='旧版'?'0':'1',id==='不同批次'?'w':'v',id==='参考曲'?'reference':'target',vector);
+        db.prepare("insert into acoustic_decisions_v1 values(?,'a','1','库','歌.flac',1,'[]',?,0.78,'v',?)")
+          .run(id,/^[a-z]+$/.test(id)?id:'jazz',id==='损坏'?'invalid':digest);
+      }
+    } finally {db.close();}
+    const rows=loadFileEvidence(path.join(root,'governance.sqlite'));
+    assert.equal(rows.size,8);
+    for (const [id,file] of rows) {
+      assert.equal(file.style?.primaryGenre,id==='jazz'?'jazz':undefined,id);
+      assert.equal(file.embeddedLyrics,true);
+    }
+  } finally {await rm(root,{recursive:true,force:true});}
 });

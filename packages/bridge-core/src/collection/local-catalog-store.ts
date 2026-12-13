@@ -2522,6 +2522,13 @@ export function createLocalCatalogStore(access: Access) {
             || String(audit.lyrics.get(datasetId)?.highWater ?? 0) !== revision) return changed()
         }
         const view: LocalAlbumLyricsInventory = Object.freeze({ revision: () => { check(); return revision },
+          details: (trackId: string, rootId: string, fileRevision: string) => {
+            check()
+            const fact = audit.lyrics.get(datasetId)?.inventory.get(trackId)
+            return fact && fact.rootId === rootId && fact.fileRevision === fileRevision
+              ? { presence: fact.presence, ...(fact.checkedAt ? { checkedAt: fact.checkedAt } : {}), ...(fact.plainSidecar ? { plainSidecar: true } : {}) }
+              : { presence: 'unknown' as const }
+          },
           read: (trackId: string, rootId: string, fileRevision: string): dto.LocalLyricsPresence => {
             check()
             const fact = audit.lyrics.get(datasetId)?.inventory.get(trackId)
@@ -2955,6 +2962,14 @@ export function createLocalCatalogStore(access: Access) {
         });
       });
     },
+    privateWarmAlbumGroups(scope: LocalAlbumSqlScope, build = false) {
+      return readWithLocalAlbumSqlErrors(access.read, db => {
+        if (build && (!db.isTransaction || db.prepare('PRAGMA query_only').get()?.query_only !== 1)) {
+          throw new LocalAlbumReadError('UNAVAILABLE', '预建仅允许在只读线程的快照内运行。')
+        }
+        return albumReader(db, scope).warmGroups(build)
+      })
+    },
     privateAlbumBrowserQuery(request: dto.LocalAlbumQuery, scope: LocalAlbumSqlScope) {
       if (!dto.isLocalAlbumQuery(request)) return access.conflict('专辑分页读取范围无效。');
       return readWithLocalAlbumSqlErrors(access.read, db => {
@@ -2965,10 +2980,10 @@ export function createLocalCatalogStore(access: Access) {
       if (!isLocalAlbumBackgroundCandidateQuery(request)) return access.conflict('后台封面候选分页范围无效。');
       return readWithLocalAlbumSqlErrors(access.read, db => albumReader(db, scope).queryBackgroundCandidates(request));
     },
-    privateAlbumBrowserMembers(request: dto.LocalAlbumTrackQuery, scope: LocalAlbumSqlScope) {
+    privateAlbumBrowserMembers(request: dto.LocalAlbumTrackQuery, scope: LocalAlbumSqlScope, anchorTrackId?: string) {
       if (!dto.isLocalAlbumTrackQuery(request)) return access.conflict('专辑成员分页读取范围无效。');
       return readWithLocalAlbumSqlErrors(access.read, db => {
-        return albumReader(db, scope).queryAlbumMembers(request);
+        return albumReader(db, scope).queryAlbumMembers(request, anchorTrackId);
       });
     },
     privateAlbumBrowserMobileStructure(request: import('./local-album-browser/sql-types.js').LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope) {
@@ -3044,8 +3059,9 @@ export function createLocalCatalogStore(access: Access) {
           const result = JSON.parse(String(row.result)) as Row, request = JSON.parse(String(row.request)) as Row;
           if (row.operation === 'observe-metadata' || row.operation === 'override-metadata') {
             if (!dto.isCollectionId(result.trackId) || !dto.isLocalMetadata(request.fields)) return corrupt();
-            // album/disc会改变原目录归属；未知journal也不能靠局部猜测更新。
-            if (Object.hasOwn(request.fields, 'album') || Object.hasOwn(request.fields, 'disc')) rebuild = true;
+            // 曲序、署名和版本会改变同目录其他曲目的归属，不能只重写本条关系。
+            const fields = request.fields;
+            if (['album','disc','track','artist','albumArtist','artists','albumArtists','title'].some(key => Object.hasOwn(fields, key))) rebuild = true;
             trackIds.add(result.trackId);
           } else if (row.operation === 'create-track' || row.operation === 'select-asset') {
             if (!dto.isCollectionId(result.id)) return corrupt(); trackIds.add(result.id);

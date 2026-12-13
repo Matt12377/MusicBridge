@@ -1,3 +1,4 @@
+import { formatTimedLyrics, readLocalPlaybackLyrics } from '../library/local-playback-lyrics.js';
 import { createHash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
@@ -143,7 +144,9 @@ export function createMobileContentLocalLyrics(options: {
         await verifyDirectories(); await media.verify(); check();
         try { await lstat(path.join(root.path, relative)); return sourceChanged(); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        const text = options.privateLyrics?.(detail.track.id);
+        // 不放宽手机端原有的目录、版本和传输前二次核验。
+        const text = formatTimedLyrics(await readLocalPlaybackLyrics(before, signal, check, options.privateLyrics, true));
+        await verifyDirectories(); await media.verify(); check();
         if (text) {
           if (Buffer.byteLength(text) > MOBILE_LOCAL_LYRICS_MAX_SOURCE_BYTES) return limited();
           sidecarHash = digest(text);

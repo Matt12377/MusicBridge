@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
-import { useLocalSourceWrites } from '../../../composables/application/useLocalSourceWrites.js'
+import { useLocalSourceWrites } from '../../../../../../src/renderer/src/composables/application/useLocalSourceWrites.js'
 const emit = defineEmits<{ change: [enabled: boolean] }>()
 const writes = useLocalSourceWrites({ api: globalThis.window?.musicBridge ?? {} })
 const enabled = computed(() => !!writes.context.value?.policy.enabled && !writes.context.value.policy.draining && !writes.unknown.value && !writes.datasetChanged.value)

@@ -19,7 +19,7 @@ export function materializeMBEdition(repository:Pick<CollectionRepository,'local
 
 /** 同一个Owner回核完整显示组；只物化逻辑身份，不为整张专辑预持源票据。 */
 export async function materializeLocalAlbumQueue(repository:Pick<CollectionRepository,'localCatalog'|'sources'>,
- albums:Pick<LocalAlbumOwnerService,'inspectAlbum'>,selection:LocalPlayRequest,datasetId:string,expiresAtMs:number,assertCurrent:()=>void):Promise<LocalAlbumQueueSnapshot>{
+ albums:Pick<LocalAlbumOwnerService,'inspectAlbum'> & Partial<Pick<LocalAlbumOwnerService,'inspectPlaybackAlbum'>>,selection:LocalPlayRequest,datasetId:string,expiresAtMs:number,assertCurrent:()=>void):Promise<LocalAlbumQueueSnapshot>{
  if(!isLocalPlayRequest(selection)||!selection.album||selection.action!=='PLAY_NOW'||selection.album.datasetId!==datasetId
   ||!Number.isSafeInteger(expiresAtMs))throw new MBQueueStoreError('QUEUE_CONFLICT');
  const album=selection.album,remaining=Math.min(2000,expiresAtMs-Date.now()),deadlineAtMs=performance.now()+remaining;
@@ -36,8 +36,9 @@ export async function materializeLocalAlbumQueue(repository:Pick<CollectionRepos
  }
  current();
  const inspectStarted=performance.now();
- let group:Awaited<ReturnType<typeof albums.inspectAlbum>>;
- try{group=await albums.inspectAlbum({albumKey:album.albumKey,rootId:album.rootId,revision:album.revision});
+ let group:Pick<Awaited<ReturnType<typeof albums.inspectAlbum>>, 'summary'|'members'>;
+ const target={albumKey:album.albumKey,rootId:album.rootId,revision:album.revision};
+ try{group=albums.inspectPlaybackAlbum ? await albums.inspectPlaybackAlbum(target,selection.local_track_id) : await albums.inspectAlbum(target);
   logLibraryOperation('cache','albums.queue-materialize.phase','complete',{code:'INSPECT',elapsedMs:performance.now()-inspectStarted});
  }catch(error){logLibraryOperation('cache','albums.queue-materialize.phase','error',{code:'INSPECT_FAILED',elapsedMs:performance.now()-inspectStarted});throw error;}
  deadlineStage='AFTER_INSPECT';current();

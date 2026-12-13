@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test, { type TestContext } from 'node:test';
+import test, { after, type TestContext } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import promises from 'node:fs/promises';
@@ -11,6 +11,12 @@ import type { MobileOwnerCatalogSnapshot, MobileOwnerPrivateFailure } from '../.
 import { directoryFixture } from './mobile-directory-fixture.js';
 
 type Fixture = Awaited<ReturnType<typeof directoryFixture>>;
+
+// 各场景先关闭自己的读取器，最后再关闭这次编译产物共享的媒体进程池。
+after(async () => {
+  const workers = await import(new URL('../../dist/library/rust-media-worker.js', import.meta.url).href) as typeof import('../../src/library/rust-media-worker.js');
+  await workers.closeRustMediaWorkerPool();
+});
 type SourceResult = MobileOwnerSourceResult | MobileOwnerPrivateFailure;
 
 function snapshot(value: MobileOwnerCatalogSnapshot | MobileOwnerPrivateFailure): MobileOwnerCatalogSnapshot {

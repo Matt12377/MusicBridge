@@ -49,10 +49,12 @@ if (workerData.role === 'main') {
     file.handle.read = async (...arguments_) => { counters('read'); return read(...arguments_); };
     leases.push(lease); return lease;
   };
-  const collection = { localCatalog: {
-    privateMobileCandidates() { counters('selected'); return { total: 1, items: [{ trackId: workerData.detail.track.id, editionId: workerData.editionId }] }; },
+  let selectionChanged = false;
+  const collection = { localScan: { privateAlbumBrowserRevision() { counters('scan'); return 'scan-1'; } }, localCatalog: {
+    privateAlbumBrowserRevision() { counters('catalog'); return selectionChanged ? 'catalog-2' : 'catalog-1'; },
+    privateMobileCandidates() { counters('selected'); if (selectionChanged) return { total: 0, items: [] }; return { total: 1, items: [{ trackId: workerData.detail.track.id, editionId: workerData.editionId }] }; },
     trackDetail() { return structuredClone(workerData.detail); },
-    root() { return structuredClone(workerData.capture.facts.root); },
+    root() { counters('root'); return structuredClone(workerData.capture.facts.root); },
   } };
   const tickets = {
     captureMobile() { return structuredClone(workerData.capture); },
@@ -72,6 +74,7 @@ if (workerData.role === 'main') {
       parentPort.close(); return;
     }
     try {
+      if (packet.changeSelection) selectionChanged = true;
       const events = [], result = await scope.run(events, () => scans(() => source.dispatch(packet.request)));
       parentPort.postMessage({ kind: 'owner-read', result: result.value, scans: result.count, events,
         owned: result.value.kind === 'mobile-source-read' ? ownedSourceByteLength(result.value.bytes, 65536) : null });

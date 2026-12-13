@@ -95,13 +95,12 @@ export function classifyTrackDualAxis(input: TrackGenreInput): DualAxisClassific
   }
 
   // Fuse orthogonal axes independently:
-  //   primaryGenre + subGenres priority: embedded > strong dir_prior (Classical/Jazz/Pure) > online overlay > acoustic > weak prior
+  //   primaryGenre + subGenres priority: embedded > online overlay > strong dir_prior (Classical/Jazz/Pure) > acoustic > weak prior
   //   language priority: script/path prior (kana/hangul/cantonese/root) > embedded language > acoustic language
   const strongRootGenre = prior?.primaryGenre && prior.confidence >= 0.84 ? prior : null;
 
   const genreWinner =
     (embedded?.primaryGenre ? embedded : null)
-    ?? strongRootGenre
     ?? (input.existingOverlay?.genreSource === 'online_db' && input.existingOverlay.primaryGenre
       ? {
           primaryGenre: input.existingOverlay.primaryGenre as PrimaryGenreCode,
@@ -110,6 +109,7 @@ export function classifyTrackDualAxis(input: TrackGenreInput): DualAxisClassific
           source: 'online_db' as const,
         }
       : null)
+    ?? strongRootGenre
     ?? (acoustic?.primaryGenre ? acoustic : null)
     ?? (prior?.primaryGenre ? prior : null);
 
@@ -169,7 +169,7 @@ export function applyAlbumMajorityConsistency(
 
   for (const res of albumTrackResults.values()) {
     total += 1;
-    if (!res) continue;
+    if (!res || res.confidence < 0.85 || !['manual','embedded_tag','online_db'].includes(res.source)) continue;
     if (res.primaryGenre) primaryVotes.set(res.primaryGenre, (primaryVotes.get(res.primaryGenre) ?? 0) + 1);
     for (const sg of res.subGenres) subVotes.set(sg, (subVotes.get(sg) ?? 0) + 1);
     if (res.language) langVotes.set(res.language, (langVotes.get(res.language) ?? 0) + 1);
@@ -190,12 +190,12 @@ export function applyAlbumMajorityConsistency(
 
   for (const [trackId, cur] of albumTrackResults.entries()) {
     if (cur?.source === 'manual' || cur?.source === 'embedded_tag') continue;
-    const nextPrimary = cur?.primaryGenre ?? (majPrimary && majPrimary[1] >= Math.ceil(total * 0.5) ? majPrimary[0] : undefined);
-    const nextLang = cur?.language ?? (majLang && majLang[1] >= Math.ceil(total * 0.5) ? majLang[0] : undefined);
+    const nextPrimary = cur?.primaryGenre ?? (majPrimary && majPrimary[1] > total * 0.5 ? majPrimary[0] : undefined);
+    const nextLang = cur?.language ?? (majLang && majLang[1] > total * 0.5 ? majLang[0] : undefined);
     const allowedForNext = nextPrimary ? ALLOWED_SUBGENRES_BY_PRIMARY.get(nextPrimary) : undefined;
     const rawSubs = cur?.subGenres?.length
       ? [...cur.subGenres]
-      : (majSub && majSub[1] >= Math.ceil(total * 0.4) ? [majSub[0]] : []);
+      : (majSub && majSub[1] > total * 0.5 ? [majSub[0]] : []);
     const nextSubs = allowedForNext ? rawSubs.filter(sg => allowedForNext.has(sg)) : rawSubs;
     if (nextPrimary || nextLang) {
       albumTrackResults.set(trackId, {
@@ -203,7 +203,7 @@ export function applyAlbumMajorityConsistency(
         subGenres: nextSubs,
         ...(nextLang ? { language: nextLang } : {}),
         ...(cur?.region ? { region: cur.region } : {}),
-        confidence: cur?.confidence ?? 0.78,
+        confidence: cur?.primaryGenre ? cur.confidence : 0.72,
         source: cur?.source ?? 'dir_prior',
       });
     }
@@ -222,11 +222,9 @@ export async function lookupMusicBrainzAlbumGenre(params: {
   const album = params.album.trim();
   if (!artist || !album) return null;
 
-  const cleanAlbum = album
-    .replace(/[\[(（【][^\])）】]{1,40}[\])）】]/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  const query = `releasegroup:"${cleanAlbum || album}" AND artist:"${artist}"`;
+  // 保留括号内发行、版本、现场等标识，避免近似词搜索给另一版套资料。
+  if (/["\\\x00-\x1f]|:\/\//u.test(artist+album)) return null;
+  const query = 'releasegroup:"'+album+'" AND artist:"'+artist+'"';
   const url = `https://musicbrainz.org/ws/2/release-group/?query=${encodeURIComponent(query)}&fmt=json&limit=3`;
 
   try {
@@ -241,15 +239,24 @@ export async function lookupMusicBrainzAlbumGenre(params: {
     const data = (await resp.json()) as {
       'release-groups'?: Array<{
         score?: number;
+        title?: string;
+        'artist-credit'?: {name?:string;artist?:{name?:string}}[];
         tags?: Array<{ name?: string; count?: number }>;
       }>;
     };
     const groups = data['release-groups'] ?? [];
-    const best = groups.find(g => (g.score ?? 0) >= 80 && (g.tags?.length ?? 0) > 0);
+    const norm = (v?:string) => v?.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim();
+    const matches = groups.filter(g=>{
+      const credit=g['artist-credit'];
+      return (g.score ?? 0)>=95 && norm(g.title)===norm(album) && credit?.length===1
+        && [credit[0]?.name,credit[0]?.artist?.name].some(name=>norm(name)===norm(artist));
+    });
+    if (matches.length!==1) return null;
+    const best=matches[0];
     if (!best?.tags) return null;
 
     const sortedTags = [...best.tags]
-      .filter(t => typeof t.name === 'string' && t.name.trim().length > 0)
+      .filter(t => typeof t.name === 'string' && t.name.trim().length > 0 && (t.count ?? 0)>0)
       .sort((a, b) => (b.count ?? 0) - (a.count ?? 0))
       .map(t => t.name!.trim());
 

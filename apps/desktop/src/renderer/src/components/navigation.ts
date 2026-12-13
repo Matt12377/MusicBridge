@@ -7,7 +7,6 @@ export type ViewId =
   | 'netease-hub'
   | 'local-library'
   | 'library-governance'
-  | 'coverdrop'
   | 'collection'
   | 'recording'
   | 'listening-room'
@@ -41,7 +40,6 @@ export type SidebarSource =
   | { type: 'netease-hub' }
   | { type: 'local-library' }
   | { type: 'library-governance' }
-  | { type: 'coverdrop' }
   | { type: 'collection' }
   | { type: 'recording' }
   | { type: 'listening-room' }

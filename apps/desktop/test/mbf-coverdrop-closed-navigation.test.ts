@@ -5,12 +5,11 @@ import type { MusicBridgePublicApi } from '../src/preload/api.js'
 import { useAggregatedSearch } from '../src/renderer/src/composables/application/useAggregatedSearch.js'
 import { usePageJourney } from '../src/renderer/src/composables/application/usePageJourney.js'
 import { useRoonBrowse } from '../src/renderer/src/composables/application/useRoonBrowse.js'
-import { createCoverDropPageEntry } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
-import { useLocalLibraryWorkbench } from '../src/renderer/src/composables/application/local-library-workbench/controller.js'
+import { useLocalLibraryWorkbench } from './compat/renderer/composables/application/local-library-workbench/controller.js'
 import { useLocalWorkbenchLibrary, type LocalLibraryWorkspaceApi } from '../src/renderer/src/composables/application/local-library-workbench/library.js'
 
 // 原Journey、页面入口和两个原工作区模型；API仅返回合成DTO，不启动Owner或界面。
-async function navigationFixture(t: test.TestContext, provideOpenState = true) {
+async function navigationFixture(t: test.TestContext) {
   const libraryId = '55555555-5555-4555-8555-000000000002'
   const calls: { command: LocalLibraryManagementMainCommand; payload: unknown }[] = []
   const managed: LocalLibraryManagementReadback = {
@@ -33,8 +32,7 @@ async function navigationFixture(t: test.TestContext, provideOpenState = true) {
   }
   const workspace = useLocalWorkbenchLibrary({ api, makeCommandId: () => '55555555-5555-4555-8555-000000000003' })
   const model = useLocalLibraryWorkbench({ ports: {}, saveParticipants: [workspace] })
-  let journey!: ReturnType<typeof usePageJourney>, entry!: ReturnType<typeof createCoverDropPageEntry>
-  let requests = 0, closes = 0, captures = 0
+  let journey!: ReturnType<typeof usePageJourney>
   const departures: string[] = []
   const browseApi = {} as MusicBridgePublicApi
   const browse = useRoonBrowse({ api: browseApi, formatError: () => '合成读取失败', onError: () => {}, onToast: () => {},
@@ -42,19 +40,11 @@ async function navigationFixture(t: test.TestContext, provideOpenState = true) {
     onDetailReady: (view, source) => journey.setDetailView(view, source), onNavigateSource: source => journey.navigateSource(source), onPlayTrack: () => {} })
   const search = useAggregatedSearch({ api: browseApi, getZoneId: () => undefined, getScrollTop: () => 0, scrollTo: () => {},
     classifyError: () => 'generic', onResetSearchOrigin: () => {}, onInvalidateRoonDetails: () => {} })
-  journey = usePageJourney({ browse, search, beforeLeave: (destination, resume) => { departures.push(destination); return entry.beforeLeave(destination, resume) },
+  journey = usePageJourney({ browse, search, beforeLeave: (destination, resume) => { departures.push(destination); return true },
     canLeaveRecording: () => true, library: { hasLikedItems: () => true, isPlaylistReady: () => true, getPlaylistScrollTop: () => 0,
       setPlaylistScrollTop: () => {}, loadLiked: async () => {}, loadPlaylists: async () => {}, loadPlaylist: async () => {} },
     onPlayRoonTrack: () => {}, onCloseInspector: () => {}, onClearActionError: () => {} })
-  entry = createCoverDropPageEntry({
-    getView: () => journey.currentView.value,
-    ...(provideOpenState ? { isWorkbenchOpen: () => model.isOpen.value } : {}),
-    navigate: () => journey.navigateSource({ type: 'coverdrop' }),
-    requestLeave: resume => { requests++; return model.requestLeave(resume) },
-    close: () => { closes++; return model.close() },
-    open: () => { captures++ },
-  })
-  t.after(() => { entry.dispose(); journey.dispose(); browse.dispose(); search.dispose(); model.dispose(); workspace.dispose() })
+  t.after(() => { journey.dispose(); browse.dispose(); search.dispose(); model.dispose(); workspace.dispose() })
   await workspace.read()
   assert.equal(workspace.error.value, '')
   const unknownWatch = async () => {
@@ -64,7 +54,7 @@ async function navigationFixture(t: test.TestContext, provideOpenState = true) {
     assert.equal(workspace.pending.value, true)
     assert.equal(workspace.locked.value, true)
   }
-  return { workspace, model, journey, search, calls, departures, unknownWatch, counts: () => ({ requests, closes, captures }) }
+  return { workspace, model, journey, search, calls, departures, unknownWatch }
 }
 
 test('COVERDROP_CLOSED_NAVIGATION：关闭工作台的共享UNKNOWN不造空弹层，普通导航保留原请求', async t => {
@@ -72,7 +62,7 @@ test('COVERDROP_CLOSED_NAVIGATION：关闭工作台的共享UNKNOWN不造空弹�
   await f.unknownWatch()
   const operations = structuredClone(f.workspace.operations.value), originals = structuredClone(f.workspace.originals.value)
   const calls = structuredClone(f.calls)
-  for (const source of ['local-library', 'coverdrop'] as const) {
+  for (const source of ['local-library', 'library-governance'] as const) {
     f.journey.navigateSource({ type: source })
     assert.equal(f.journey.currentView.value, source)
   }
@@ -84,7 +74,6 @@ test('COVERDROP_CLOSED_NAVIGATION：关闭工作台的共享UNKNOWN不造空弹�
   f.journey.navigateSource({ type: 'local-library' })
   assert.equal(f.journey.currentView.value, 'local-library')
   assert.ok(f.departures.length >= 5, '每次实际Journey导航均进入公开beforeLeave。')
-  assert.deepEqual(f.counts(), { requests: 0, closes: 0, captures: 0 })
   assert.equal(f.model.isOpen.value, false)
   assert.equal(f.model.leavePrompt.value, false)
   assert.equal(f.workspace.locked.value, true)
@@ -93,50 +82,16 @@ test('COVERDROP_CLOSED_NAVIGATION：关闭工作台的共享UNKNOWN不造空弹�
   assert.deepEqual(f.calls, calls, '普通导航不查询、重发或清理后台原操作。')
 })
 
-test('COVERDROP_CLOSED_NAVIGATION：真实打开的dirty与UNKNOWN继续原离开门', async t => {
-  for (const state of ['dirty', 'unknown'] as const) {
-    const f = await navigationFixture(t)
-    f.model.openLibrary()
-    if (state === 'unknown') await f.unknownWatch()
-    else f.workspace.scanConcurrency.value = 13
-    const calls = structuredClone(f.calls), operations = structuredClone(f.workspace.operations.value)
-    f.journey.navigate('settings')
-    assert.notEqual(f.journey.currentView.value, 'settings')
-    assert.equal(f.model.isOpen.value, true)
-    assert.equal(f.model.leavePrompt.value, true)
-    assert.deepEqual(f.counts(), { requests: 1, closes: 0, captures: 0 })
-    if (state === 'dirty') {
-      assert.equal(f.model.leaveLocked.value, false)
-      await f.model.discardBeforeLeave()
-      assert.equal(f.journey.currentView.value, 'settings')
-      assert.equal(f.model.isOpen.value, false)
-      assert.equal(f.workspace.scanConcurrency.value, 12)
-      assert.deepEqual(f.counts(), { requests: 1, closes: 1, captures: 0 })
-    } else {
-      assert.equal(f.model.leaveLocked.value, true)
-      await f.model.saveBeforeLeave()
-      await f.model.discardBeforeLeave()
-      assert.notEqual(f.journey.currentView.value, 'settings')
-      assert.equal(f.model.isOpen.value, true)
-      assert.equal(f.model.leavePrompt.value, true)
-      assert.equal(f.workspace.locked.value, true)
-      assert.deepEqual(f.workspace.operations.value, operations)
-      assert.deepEqual(f.counts(), { requests: 1, closes: 0, captures: 0 })
-    }
-    assert.deepEqual(f.calls, calls, '原离开门只在明确丢弃草稿时恢复导航，UNKNOWN不派发或丢弃。')
-  }
-})
 
-test('COVERDROP_CLOSED_NAVIGATION：未提供真实打开态的旧调用方保留原守门', async t => {
-  const f = await navigationFixture(t, false)
+test('维护操作结果未知时，切换媒体处理中心保留原请求，不能借机重发', async t => {
+  const f = await navigationFixture(t)
   await f.unknownWatch()
-  const operations = structuredClone(f.workspace.operations.value), calls = structuredClone(f.calls)
-  f.journey.navigate('settings')
-  assert.notEqual(f.journey.currentView.value, 'settings')
-  assert.equal(f.model.isOpen.value, false)
-  assert.equal(f.model.leavePrompt.value, true)
-  assert.equal(f.workspace.locked.value, true)
-  assert.deepEqual(f.counts(), { requests: 1, closes: 0, captures: 0 })
-  assert.deepEqual(f.workspace.operations.value, operations)
-  assert.deepEqual(f.calls, calls)
+  const before = structuredClone(f.calls)
+  for (let i = 0; i < 3; i++) {
+    f.journey.navigateSource({ type: 'library-governance' })
+    f.journey.navigateSource({ type: 'local-library' })
+    assert.equal(f.workspace.locked.value, true)
+    assert.equal(f.workspace.operations.value[0]?.state, 'unknown')
+  }
+  assert.deepEqual(f.calls, before)
 })

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { localWorkbenchFieldLabels, type LocalWorkbenchController } from '../../../composables/application/local-library-workbench/controller.js'
-import type { LocalWorkbenchLibrary } from '../../../composables/application/local-library-workbench/library.js'
+import type { LocalWorkbenchLibrary } from '../../../../../../src/renderer/src/composables/application/local-library-workbench/library.js'
 const props = defineProps<{ model: LocalWorkbenchController; workspace?: LocalWorkbenchLibrary }>()
 const preview = computed(() => props.model.plan.value?.kind === 'cue' ? props.model.plan.value : null)
 const page = ref(0), pageSize = 100

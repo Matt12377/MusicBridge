@@ -149,3 +149,18 @@ test('专辑只读原闭集不接收mutation或caller自带期限/用途，非�
   ]) assert.deepEqual(await watch(f.supervisor.readLocalAlbum(invalid as unknown as LocalAlbumMainRequest)).result, { ok: false, code: 'INVALID_IPC_REQUEST' })
   assert.deepEqual(f.port.sent, [])
 })
+
+test('大曲库首屏首次构建超过二十秒仍接纳同一代分页，普通查询时限保持不变', async t => {
+  const f = await harness(t), base = query()
+  if (base.request.command !== 'localAlbum.query') throw new Error('夹具不匹配')
+  const call: LocalAlbumMainRequest = { ...base, request: { command: 'localAlbum.queryVersioned', payload: base.request.payload } }
+  const reading = watch(f.supervisor.readLocalAlbum(call))
+  await f.advance(21_000)
+  assert.equal(reading.settled(), false)
+  const page = success(base)
+  if (!page.ok) throw new Error('夹具不匹配')
+  const reply = { ...page, command: call.request.command, result: { revision: 'a'.repeat(64), page: page.result } }
+  assert.equal(isLocalAlbumMainResponse(reply, call), true)
+  f.port.receive(reply)
+  assert.deepEqual(await reading.result, { ok: true, value: reply })
+})

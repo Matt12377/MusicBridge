@@ -74,22 +74,26 @@ export function createPlaybackHistoryPersistence(options: {
       return result;
     } finally { plain.fill(0); }
   }
-  async function resolveProposal(): Promise<void> {
+  // 只供幂等的到期维护核实旧底稿。用户控制和归档仍必须收到原提交的确切回执。
+  async function resolveProposal(expirationId?: string): Promise<PlaybackHistoryHeadToken | undefined> {
     if (!proposal) return;
     const selected = proposal;
     const reply = await exchange({ ...scope, op: 'read-commit', expected: selected.request.expected,
       attemptId: selected.request.attemptId, next: selected.request.next.token });
+    if (reply.kind === 'unconfirmed' && expirationId === selected.request.attemptId
+      && selected.request.mode === 'advance' && selected.request.archiveCurrent === null
+      && samePlaybackHistoryToken(reply.token, selected.request.expected)) return selected.request.expected;
     if (reply.kind !== 'committed' || !samePlaybackHistoryToken(reply.token, selected.request.next.token))
       throw new MobileAuthPersistenceError('unknown');
     // 原attempt只读确认后，仍须load并开认证头，不以callback成功替代真实持久结果。
   }
-  const persistence: MobileAuthPersistence = {
-    async load(requestDatasetId): Promise<MobileSealedState> {
+  const persistence = {
+    async load(requestDatasetId: string, expirationId?: string): Promise<MobileSealedState> {
       if (requestDatasetId !== datasetId) return bad();
-      await resolveProposal();
+      const previous = await resolveProposal(expirationId);
       const result = await exchange({ ...scope, op: 'load' });
       if (result.kind !== 'loaded') return bad();
-      if (proposal && !samePlaybackHistoryToken(result.token, proposal.request.next.token))
+      if (proposal && !samePlaybackHistoryToken(result.token, previous ?? proposal.request.next.token))
         throw new MobileAuthPersistenceError('unknown');
       if (result.token.authority === 'journal') head = openHead(result);
       else {
@@ -138,7 +142,7 @@ export function createPlaybackHistoryPersistence(options: {
         throw error;
       } finally { sealed.fill(0); prepared.sealed.fill(0); }
     },
-  };
+  } satisfies MobileAuthPersistence;
   async function ensureActivated(canonical: string): Promise<void> {
     options.current();
     if (!token || proposal) return bad();

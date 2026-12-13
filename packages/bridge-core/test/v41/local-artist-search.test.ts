@@ -486,3 +486,30 @@ test('批内前台关闭或修订变化会中止准备，旧成功索引不被�
     }
   });
 });
+
+test('治理补名和别名在分页前建立统一关系，治理调整后撤回旧检索命中', async t => {
+  const f = fixture(null);
+  f.change(1, { title:'七里香', album:'七里香', artist:'旧署名' });
+  f.change(2, { title:'合唱曲', album:'合辑', artist:'正名；嘉宾', albumArtist:'Various Artists' });
+  let updated = false;
+  const governanceProjector = {
+    artistIndexRevision: () => updated ? '更新后' : '更新前',
+    canonicalizeArtistName: (v: string) => v === '旧署名' ? '正名' : v,
+    expandAliasSearchTerms: (v: string) => v === '正名' ? [v,'旧署名'] : [v],
+    projectLocalMetadata: (trackId: string, m: LocalMetadata) => trackId === id(1) && updated ? { ...m, artist:'重新署名' } : m,
+  };
+  const service = createLocalArtistSearchService({ ...f.options, governanceProjector });
+  t.after(async () => { await service.close(); await f.service.close(); });
+  const before = await service.queryArtists({ query:'旧署名', offset:0, limit:1 });
+  assert.equal(before.total, 1);
+  assert.equal(before.items[0]?.name, '正名');
+  assert.equal(before.items[0]?.trackCount, 2);
+  const artistId = before.items[0]!.id;
+  const a = await service.queryArtistTracks({ artistId, offset:0, limit:1 });
+  const b = await service.queryArtistTracks({ artistId, offset:1, limit:1 });
+  assert.equal(a.total, 2); assert.notEqual(a.items[0]!.track.id, b.items[0]!.track.id);
+  assert.equal((await service.queryArtists({ query:'嘉宾',offset:0,limit:10 })).total, 1);
+  updated = true;
+  assert.equal((await service.queryArtists({ query:'旧署名',offset:0,limit:1 })).items[0]?.trackCount, 1);
+  assert.equal((await service.queryArtists({ query:'重新署名',offset:0,limit:1 })).items[0]?.trackCount, 1);
+});

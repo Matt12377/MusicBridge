@@ -31,7 +31,7 @@ export interface AudioEngineCoordinatorOptions {
   dataDirectory: string;
   roon: RoonAudioInputAdapter;
   logger: Logger;
-  listLoudnessCandidates?: (signal?: AbortSignal) => Promise<readonly LoudnessScanCandidate[]>;
+  listLoudnessCandidates?: (signal?: AbortSignal, tracks?: ReadonlySet<string>) => Promise<readonly LoudnessScanCandidate[]>;
   shouldYieldLoudnessScan?: () => boolean;
   getLoudnessConcurrency?: () => number;
   onSnapshotChanged?: (snapshot: AudioEngineSnapshot) => void;
@@ -359,8 +359,8 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     return this.emitSnapshotNow();
   }
 
-  async startLoudnessScan(): Promise<AudioLoudnessStatus> {
-    return this.loudnessScanner.start();
+  async startLoudnessScan(tracks?: ReadonlySet<string>): Promise<AudioLoudnessStatus> {
+    return this.loudnessScanner.start(tracks);
   }
 
   stopLoudnessScan(): AudioLoudnessStatus {

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ref } from 'vue'
 import { mountVueSfc } from './support/mbf-vue-host.js'
-import { useLocalLibraryWorkbench } from '../src/renderer/src/composables/application/local-library-workbench/controller.js'
-import type { LocalWorkbenchAlbumRef, LocalWorkbenchPlan, LocalWorkbenchReceipt, LocalWorkbenchPorts, LocalWorkbenchApplyRequest } from '../src/renderer/src/composables/application/local-library-workbench/types.js'
+import { useLocalLibraryWorkbench } from './compat/renderer/composables/application/local-library-workbench/controller.js'
+import type { LocalWorkbenchAlbumRef, LocalWorkbenchPlan, LocalWorkbenchReceipt, LocalWorkbenchPorts, LocalWorkbenchApplyRequest } from './compat/renderer/composables/application/local-library-workbench/types.js'
 const album: LocalWorkbenchAlbumRef = { albumId: 'album-a', rootId: 'root-a', title: '合成完整专辑', artist: '合成艺人', trackIds: ['track-a'] }
 const plan: Extract<LocalWorkbenchPlan, { kind: 'artwork' }> = { kind: 'artwork', scope: 'MB_ONLY', relationship: 'create-on-apply', datasetId: 'dataset-a', planId: 'cover-plan', revision: '1', planHash: 'a'.repeat(64), contextFingerprint: 'b'.repeat(64), expiresAt: '2099-01-01T00:00:00.000Z', albumIds: ['album-a'], state: 'ready', blockers: [], items: [{ itemId: 'cover-item', albumId: 'album-a', label: album.title, changes: [] }] }
 const receipt = (body: LocalWorkbenchApplyRequest, state: LocalWorkbenchReceipt['state'] = 'succeeded'): LocalWorkbenchReceipt => ({ commandId: body.commandId, datasetId: body.datasetId, planId: body.planId, planHash: body.planHash, state, message: null, items: [{ itemId: 'cover-item', albumId: 'album-a', label: album.title, state: state === 'succeeded' ? 'applied' : 'unknown', message: null }] })
@@ -53,7 +53,7 @@ test('真实工作台关闭按钮进入Save/Discard/Continue，点击Save仅在�
   const pending = ref(false); let saved = 0
   const model = useLocalLibraryWorkbench({ ports: ports(), saveParticipants: [{ pending, locked: ref(false), save: async () => { saved++; pending.value = false; return true }, discard: () => { pending.value = false; return true } }] }); t.after(model.dispose)
   await model.open({ action: 'overview', albums: [album] }); pending.value = true
-  const host = await mountVueSfc(t, new URL('../src/renderer/src/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model })
+  const host = await mountVueSfc(t, new URL('./compat/renderer/components/library/local-workbench/LocalLibraryWorkbench.vue', import.meta.url).pathname, { model })
   const button = (label: string) => host.all().find(v => v.type === 'button' && host.text(v) === label)
   await host.dispatch(button('返回专辑浏览'), 'onClick'); assert.equal(model.isOpen.value, true); assert.match(host.text(), /继续编辑/u)
   await host.dispatch(button('继续编辑'), 'onClick'); assert.equal(model.isOpen.value, true); assert.equal(saved, 0)

@@ -1,3 +1,4 @@
+import { classifiedAlbumKey, inferDirectoryRelease, recoverAdvertisedArtist, type ReleaseEvidence } from './release-classification.js'
 import type { MobileStructureAlbum, MobileStructureRow, MobileStructurePage } from './mobile-structure.js'
 import { createLocalAlbumArtworkMembershipIssuer } from './artwork-membership-projection.js'
 import { createHash, type Hash } from 'node:crypto'
@@ -169,7 +170,7 @@ const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
 // 超界仍严格保存弃缓存哨兵，不能返回缓存前缀。
 const COMPACT_MAX_GROUPS = 65_536, COMPACT_MAX_BYTES = 64 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 256 * 1024 * 1024
 // 结构格式或分组UDF语义变化时推进此版本；完整实现身份另由已核启动缓存绑定。
-const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v2'
+const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v4'
 interface CompactStartupState {
   schema: 1; implementation: typeof COMPACT_STARTUP_IMPLEMENTATION; scope: string; structureOnly: boolean
   rootId: string | null; bytes: number; digest: string; rows: string[]
@@ -466,6 +467,12 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return `directory-${hash([rootId,directory,directory===''?'':String(rawAlbum??'').trim(),directory===''?[]:JSON.parse(String(versions))])}`
   }
   install('mb_album_key', memberAlbumKey)
+  install('mb_release_plan', (directory, evidence) => {
+    const plan = inferDirectoryRelease(String(directory), JSON.parse(String(evidence)) as ReleaseEvidence[])
+    return plan ? JSON.stringify(plan) : null
+  })
+  install('mb_release_key', (root, directory, title) => classifiedAlbumKey(String(root), String(directory), String(title)))
+  install('mb_release_artist', (relative, artist, owner) => recoverAdvertisedArtist(String(relative), String(artist ?? ''), String(owner ?? '')) || null)
   install('mb_album_digest', value => hash(JSON.parse(String(value))))
   install('mb_album_group_hash', (rootId, albumKey) => typeof rootId === 'string' && roots.has(rootId) && opaque(albumKey) ? hash([rootId, albumKey]) : unavailable())
   // 输入只由固定SQL的json_object/json_array构造；按完整编码字节分层hash，不生成全库JS对象。
@@ -482,7 +489,18 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   function decodeCue(raw: unknown): { payload: string; rootId: string; directory: string; physical: Set<string>; unknown: boolean; stale: boolean } {
     const cue = codec.cue(raw), result = cue.item.result; let current = cue.item.outcome === 'accepted' && result !== null
     const physical = new Set<string>(); let unknown = false
-    if (current) for (const item of result!.tracks) { const ref = item.assetReference, root = roots.get(ref.libraryRootId)?.root, row = statement('SELECT * FROM local_catalog_assets WHERE id=?').get(ref.assetId), scan = codec.scanState(ref.libraryRootId, ref.relative), asset = row ? codec.asset(row) : null
+    // 整轨 CUE 常有十几段共享同一文件。仅在本条 CUE 内复用同一资产的读取，每段仍单独校验引用。
+    const inspect = (ref: NonNullable<typeof result>['tracks'][number]['assetReference']) => {
+      const row = statement('SELECT * FROM local_catalog_assets WHERE id=?').get(ref.assetId)
+      return { row, asset: row ? codec.asset(row) : null, scan: codec.scanState(ref.libraryRootId, ref.relative) }
+    }
+    let previous: { id: string; root: string; relative: string; value: ReturnType<typeof inspect> } | undefined
+    if (current) for (const item of result!.tracks) {
+      const ref = item.assetReference, root = roots.get(ref.libraryRootId)?.root
+      if (!previous || previous.id !== ref.assetId || previous.root !== ref.libraryRootId || previous.relative !== ref.relative) {
+        previous = { id: ref.assetId, root: ref.libraryRootId, relative: ref.relative, value: inspect(ref) }
+      }
+      const { row, asset, scan } = previous.value
       if (row && asset?.libraryRootId === cue.libraryRootId && typeof row.relative === 'string' && isLocalAlbumPrivateRelative(row.relative)) physical.add(parent(row.relative)); else unknown = true
       if (!root || !asset || root.id !== cue.libraryRootId || ref.sourceRootId !== cue.sourceRootId || root.sourceRootId !== ref.sourceRootId || root.revision !== ref.rootRevision || row!.relative !== ref.relative || asset.fileRevision !== ref.fileRevision || asset.locationRevision !== ref.locationRevision || scan?.signature !== ref.signature) current = false }
     const ids = result?.tracks.map(item => item.assetReference.assetId) ?? []
@@ -531,6 +549,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     for (const column of ['a.relative', 'c.relative', 'relative']) text = text.replaceAll(directoryGuard(column), directory === ''
       ? `instr(${column},'/')=0`
       : `(${column}>=@hintPrefix AND ${column}<@hintUpper AND instr(substr(${column},length(@hintPrefix)+1),'/')=0)`)
+    return rootScopedSql(text)
+  }
+  function rootScopedSql(text: string): string {
     for (const column of ['a.root_id', 'c.root_id', 'library_root_id']) text = text.replaceAll(`(@root IS NULL OR ${column}=@root)`, `${column}=@root`)
     return text
   }
@@ -629,7 +650,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     : physical
   const sourceRowsSql = `source_rows AS ${organized ? 'MATERIALIZED' : ''}(SELECT t.id,a.id asset_record_id,a.root_id,a.relative,
       ${organizedDirectory('a.root_id','mb_album_parent(a.relative)','mb_album_parent(a.relative)')} directory,mb_album_sort(a.relative) sort_relative,
-      m.raw_album,m.effective_artist,m.effective_album,m.effective_year,mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
+      m.raw_album,m.effective_artist,m.effective_album,m.effective_year,m.effective_albumArtist release_owner,m.effective_title release_title,
+      mb_album_version(m.raw_title,m.raw_artist,m.raw_album) versions,
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
       ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
@@ -641,15 +663,35 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       AND (@root IS NULL OR c.root_id=@root) AND ${directoryGuard('c.relative')}),
     ${sourceRowsSql},
     scan_evidence AS MATERIALIZED(SELECT s.*,${memberScan} scan_json FROM source_rows s),
-    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,
-      mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) album_key,
+    release_candidates AS MATERIALIZED(
+      SELECT root_id,directory FROM scan_evidence
+      WHERE directory<>'' AND coalesce(mb_album_organization(root_id),'catalog')='catalog'
+      GROUP BY root_id,directory HAVING count(*) BETWEEN 4 AND 200
+        AND min(coalesce(raw_album,''))<>max(coalesce(raw_album,''))
+        AND sum(length(relative)+length(coalesce(raw_album,''))+length(coalesce(effective_artist,''))+
+          length(coalesce(release_owner,''))+length(coalesce(release_title,''))+length(versions))<=262144),
+    release_plans AS MATERIALIZED(
+      SELECT s.root_id,s.directory,mb_release_plan(s.directory,json_group_array(json_array(
+        s.relative,s.raw_album,s.effective_artist,s.release_owner,s.source_track,s.source_disc,s.release_title,s.versions))) plan
+      FROM release_candidates r JOIN scan_evidence s ON s.root_id=r.root_id AND s.directory=r.directory
+      GROUP BY s.root_id,s.directory
+      HAVING max(EXISTS(SELECT 1 FROM local_catalog_edition_tracks et WHERE et.track_id=s.id AND json_extract(et.data,'$.active')=1))=0
+        AND max(EXISTS(SELECT 1 FROM local_catalog_overrides ov WHERE ov.track_id=s.id))=0),
+    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,r.plan,
+      CASE WHEN r.plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,s.directory,json_extract(r.plan,'$.title'))
+        ELSE mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) END album_key,
       ${selectedRevision} selected_revision,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.disc') ELSE s.source_disc END disc,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.trackNumber') ELSE s.source_track END track_number,
       json_extract(l.data,'$.sequence') relation_sequence
-      FROM scan_evidence s
+      FROM scan_evidence s LEFT JOIN release_plans r ON r.root_id=s.root_id AND r.directory=s.directory
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
-    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,effective_artist,effective_album,effective_year,versions,
+    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,
+      CASE WHEN plan IS NOT NULL THEN json_extract(plan,'$.owner')
+        WHEN instr(effective_artist,'.')>0 THEN mb_release_artist(relative,effective_artist,release_owner)
+        ELSE effective_artist END effective_artist,
+      coalesce(json_extract(plan,'$.title'),effective_album) effective_album,effective_year,
+      coalesce(json_extract(plan,'$.versions'),versions) versions,
       mb_album_track_formats(relative,raw_album,versions) audio_formats,
       relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,lyrics_checked,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,
@@ -1099,6 +1141,61 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     }
     compactStartupWitnesses.set(db, { entry, scope: compactStartupScope(), structureOnly, point: operationStartupPoint })
   }
+  // sqlite3_step 返回首行之前，Node 会保留 UDF 参数。按完整顶层目录分批，
+  // 独立的直存文件也只读一次。明确版次、跨目录 CUE、目录组织规则沿用原根查询。
+  function* compactGroupRows(rootId: string | null) {
+    const text = compactGroupSql()
+    if (!roots.size || !statement('SELECT 1 FROM local_catalog_tracks LIMIT 1 OFFSET 8192 /* mb_album_large_catalog */').get()) {
+      yield* statement(text).iterate(cueBindings(rootId))
+      return
+    }
+    const scoped = rootScopedSql(text)
+    const query = statement(scoped)
+    const cues = currentCues(rootId)
+    const explicit = statement('SELECT 1 FROM local_catalog_edition_tracks LIMIT 1').get()
+    const top = (directory: string) => directory ? directory.split('/')[0]! + '/' : ''
+    const unsafeRoots = new Set(cues ? [...cues.unsafe].map(key => JSON.parse(key)[0] as string) : [])
+    // 采用 BINARY 顺序，目录名的前缀、中文和非 BMP 字符都保持原比较语义。
+    let ranged = scoped
+    for (const column of ['a.relative', 'c.relative', 'relative']) {
+      ranged = ranged.replaceAll(directoryGuard(column),
+        '((' + column + '>=@batchLow AND ' + column + '<@batchHigh AND instr(' + column + ", '/')>0)" +
+        ' OR (@batchLoose=1 AND instr(' + column + ", '/')=0))")
+    }
+    const selected = coverageRoot(rootId)
+    for (const root of selected === null ? roots.keys() : [selected]) {
+      assertReadActive()
+      const params = { ...rootBindings(root), cuePayloads: cues ? packCues(cues, root) : null }
+      const regular = !explicit && !organized && cues && !cues.unknownRoots.has(root) && !unsafeRoots.has(root)
+      if (!regular || !statement('SELECT 1 FROM local_catalog_assets WHERE root_id=? LIMIT 1 OFFSET 8192').get(root)) {
+        yield* query.iterate(params)
+        continue
+      }
+      // 所有路径都由首段分界覆盖，含只出现在扫描、名称或 CUE 里的目录。
+      const starts: string[] = ['']
+      let count = 0
+      for (const row of statement("SELECT substr(relative,1,instr(relative,'/')) prefix,count(*) n FROM local_catalog_assets WHERE root_id=? GROUP BY prefix ORDER BY prefix COLLATE BINARY").iterate(root)) {
+        assertReadActive()
+        if (count && count + Number(row.n) > 7000 && row.prefix) { starts.push(String(row.prefix)); count = 0 }
+        count += Number(row.n)
+      }
+      const borders = starts.map(v => Buffer.from(v))
+      const batch = statement(ranged)
+      const cueRows = (cues.rootRows.get(root) ?? []).map(id => cues.payloads.get(id)!)
+      for (let i = 0; i < starts.length; i++) {
+        assertReadActive()
+        const belongs = (directory: string) => {
+          const prefix = Buffer.from(top(directory))
+          return prefix.compare(borders[i]!) >= 0 && (!borders[i+1] || prefix.compare(borders[i+1]!) < 0)
+        }
+        // 直存文件只进第一批。末批上界用 BLOB，按 SQLite 类型顺序排在所有 TEXT 之后。
+        const cuePayloads = '[' + cueRows.filter(payload => belongs(JSON.parse(payload).directory)).join(',') + ']'
+        yield* batch.iterate({ ...params, batchLow: starts[i]!, batchHigh: starts[i+1] ?? Buffer.from([255]),
+          batchLoose: i === 0 ? 1 : 0, cuePayloads,
+          names: JSON.stringify(names.filter(n => n.rootId === root && belongs(n.directory))) })
+      }
+    }
+  }
   function compactGroups(rootId: string | null): CompactSnapshot | null {
     const previous = compactEntry(rootId)
     if (previous) {
@@ -1106,9 +1203,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       return previous.snapshot
     }
     const started = performance.now(), value: CompactSnapshot = { groups: new Map(), bytes: 0 }
-    const text = compactGroupSql()
     let complete = true, allocation = 0
-    for (const row of statement(text).iterate(cueBindings(rootId))) {
+    for (const row of compactGroupRows(rootId)) {
       assertReadActive()
       if (typeof row.payload !== 'string') return unavailable()
       const bytes = Buffer.byteLength(row.payload)
@@ -1293,7 +1389,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     assertReadActive()
     directoryHints.set(db, saved)
   }
-  function currentHint(request: dto.LocalAlbumArtworkRequest): { directory: string; cuePayloads: string } | null {
+  function currentHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId'>): { directory: string; cuePayloads: string } | null {
     const saved = directoryHints.get(db), key = groupIdentity(request.rootId, request.albumKey), hint = saved?.entries.get(key)
     const role = organizations.get(request.rootId)?.role ?? null
     if (!hint || request.editionId !== null || role !== null && role !== 'catalog'
@@ -1305,7 +1401,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return { directory: hint.directory, cuePayloads: packCues(cue, request.rootId, hint.directory) }
   }
   /** 冷读只借当前代表成员证明位置；原目录全集SQL仍重算组、修订、选图和全部事件。 */
-  function coldArtworkHint(request: dto.LocalAlbumArtworkRequest): { directory: string; cuePayloads: string } | null {
+  function coldArtworkHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId' | 'representativeTrackId'>): { directory: string; cuePayloads: string } | null {
     assertReadActive()
     const role = organizations.get(request.rootId)?.role ?? null, root = roots.get(request.rootId)?.root
     if (!root || request.editionId !== null || !request.representativeTrackId || role !== null && role !== 'catalog' || !source.sourceLookup) return null
@@ -1463,7 +1559,13 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     logLibraryOperation('cache', 'albums.background-candidates', 'complete', { code, count: page.items.length, total: page.total, elapsedMs: performance.now() - started })
     return page
   }
-  function queryAlbumMembers(request: dto.LocalAlbumTrackQuery): LocalAlbumSqlMemberPage {
+  function memberLocation(request: dto.LocalAlbumTrackQuery, anchorTrackId?: string) {
+    const hint = currentMemberHint(request)
+    if (hint || !anchorTrackId || !request.albumKey.startsWith('directory-')) return hint
+    return currentHint({ ...request, editionId: null })
+      ?? coldArtworkHint({ ...request, editionId: null, representativeTrackId: anchorTrackId })
+  }
+  function queryAlbumMembers(request: dto.LocalAlbumTrackQuery, anchorTrackId?: string): LocalAlbumSqlMemberPage {
     const started = performance.now(); let derivedHit: boolean | undefined, directoryScoped = false, completed = false
     try {
       const result = run(() => {
@@ -1474,7 +1576,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           found = find(request.albumKey, request.rootId)
           rows = indexedRows(snapshot, request.albumKey, request.rootId, request.offset, request.limit)
         } else {
-          const hint = currentMemberHint(request), targetSql = hint ? directorySql(sql, hint.directory) : sql
+          // 仅借目录定位，点击曲必须仍属于该组。冷读复核目录键及 CUE 闭包，失败回退完整查询。
+          const hint = memberLocation(request, anchorTrackId)
+          const targetSql = hint ? directorySql(sql, hint.directory) : sql
           directoryScoped = hint !== null
           // 同一原CTE完整重算目标物理目录；外层LEFT JOIN保留零成员组及越界空页的total。
           const selected = statement(`${targetSql}, current_group AS MATERIALIZED(SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId),
@@ -1487,7 +1591,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             LEFT JOIN local_catalog_tracks t ON t.id=p.id LEFT JOIN local_catalog_assets a ON a.id=t.asset_id
             LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id ${selection} ORDER BY p.sequence`).all({ ...rootBindings(request.rootId),
               hintDirectory: hint?.directory ?? null, hintPrefix: hint ? hint.directory + '/' : null,
-              hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null, ...request })
+              hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null,
+              albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit })
           if (!selected.length) return changed()
           const group = JSON.parse(String(selected[0]!.group_json)) as Record<string, unknown>
           if (!opaque(group.artwork_source_revision)) return unavailable()
@@ -1510,6 +1615,20 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   const mobileExactPages = new Map<string, { page: MobileSqlPage; bytes: number }>()
   let mobileExactBarrier = '', mobileExactBytes = 0
   /** 原seeds每个新key必有成员、拒收、无成员CUE或failed-name见证；全表多计只会收紧窄证明。 */
+  // 同一结构水位共用一次容量证明。已接受的扫描状态与成员指向同一组，不会额外生成专辑。
+  let pointCapacityBarrier: string | undefined
+  function pointCapacityKnown(): boolean {
+    if (pointCapacityBarrier === operationBarrier || sourceMemberCapacityKnown()) return true
+    let upper = names.length
+    for (const table of ['local_catalog_tracks','local_catalog_edition_tracks','local_scan_file_state','local_cue_sources']) {
+      if (!hasTable(table)) continue
+      const condition = table === 'local_scan_file_state' ? " WHERE json_extract(data,'$.outcome') IS NOT 'accepted'" : ''
+      const count = Number(statement(`SELECT count(*) n FROM ${table}${condition}`).get()?.n)
+      if (!Number.isSafeInteger(count) || count < 0 || (upper += count) > 300_000) return false
+    }
+    pointCapacityBarrier = operationBarrier
+    return true
+  }
   function sourceMemberCapacityKnown(): boolean {
     let upper = names.length
     for (const table of ['local_catalog_tracks','local_catalog_edition_tracks','local_scan_file_state','local_cue_sources']) {
@@ -1568,7 +1687,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         || (request.groupHash === null) === (request.editionId === null)
         || request.groupHash !== null && !/^[a-f0-9]{64}$/u.test(request.groupHash)
         || request.editionId !== null && !dto.isCollectionId(request.editionId)) return invalid()
-      if (!source.sourceLookup || !sourceMemberCapacityKnown()) return null
+      if (!source.sourceLookup || !pointCapacityKnown()) return null
       const row = statement(`${memberProjection()} SELECT * FROM candidates WHERE id=@seedTrackId AND mb_album_root(root_id)=1`)
         .get({ ...rootBindings(null), memberPage: JSON.stringify([{ id: request.trackId }]), seedTrackId: request.trackId })
       let legacyGroupCount: number | null = null
@@ -1605,7 +1724,25 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (!relations && request.editionId === null) {
         const directory = sourceMemberDirectory(rootId, fact.relative)
         if (directory === null) return null
-        const albumKey = memberAlbumKey(rootId,null,directory,fact.rawMetadata.album,JSON.stringify(versions)), groupHash = hash([rootId,albumKey])
+        let albumKey = memberAlbumKey(rootId,null,directory,fact.rawMetadata.album,JSON.stringify(versions))
+        // 冷启动时 Owner 未必拥有子进程的专辑缓存。先用路径索引排除不满足发行推断数量的目录，
+        // 其余只重核当前物理目录的同一套规则，不能因缺缓存回退成全库来源解码。
+        if (directory && (organizations.get(rootId)?.role ?? 'catalog') === 'catalog') {
+          const compact = cachedCompact(rootId) ?? cachedCompact(null)
+          if (!compact?.groups.has(groupIdentity(rootId, albumKey))) {
+            const params = { ...rootBindings(rootId), hintDirectory: directory, hintPrefix: directory + '/',
+              hintUpper: directory + '0', seedTrackId: track.id }
+            const count = Number(statement(`SELECT count(*) n FROM (SELECT 1 FROM local_catalog_assets a
+              JOIN local_catalog_tracks t ON t.asset_id=a.id WHERE a.root_id=@root AND a.relative COLLATE BINARY>=@hintPrefix
+              AND a.relative COLLATE BINARY<@hintUpper AND instr(substr(a.relative,length(@hintPrefix)+1),'/')=0 LIMIT 201)`).get(params)?.n)
+            if (count >= 4 && count <= 200) {
+              const current = statement(directorySql(`${factsSql} SELECT album_key FROM prepared WHERE id=@seedTrackId`, directory)).get(params)
+              if (typeof current?.album_key !== 'string') return null
+              albumKey = current.album_key
+            }
+          }
+        }
+        const groupHash = hash([rootId,albumKey])
         if (groupHash === request.groupHash) items.push({ rootId,albumKey,groupHash,editionId:null,fact,editionLink:null })
       }
       const result = { legacyGroupCount, items }
@@ -2006,6 +2143,37 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           return { revision: scope.revision, total, items }
         }
         function directoryPage(): MobileSqlPage | null {
+          // 今日私藏按本地曲目主键定位。仅在原始目录就是完整分组范围时走窄查询，
+          // 保留全库容量、跨目录 CUE、人工发行关系和原 SQL 的分组、封面及曲目校验。
+          if (request.trackId !== null && request.query === '' && !organized && request.rootId === null
+            && request.albumKey === null && request.editionId === null && source.sourceLookup
+            && !cachedCompact(null) && pointCapacityKnown()) {
+            const located = statement(`SELECT a.root_id,a.relative FROM local_catalog_tracks t
+              JOIN local_catalog_assets a ON a.id=t.asset_id WHERE t.id=?
+              AND NOT EXISTS(SELECT 1 FROM local_catalog_edition_tracks l WHERE l.track_id=t.id AND json_extract(l.data,'$.active')=1)`).get(request.trackId)
+            if (!located && !statement('SELECT 1 FROM local_catalog_tracks WHERE id=?').get(request.trackId)) {
+              code = 'DIRECTORY_FAST'
+              return { revision: scope.revision, total: 0, items: [] }
+            }
+            if (located && typeof located.root_id === 'string' && roots.has(located.root_id)
+              && typeof located.relative === 'string' && isLocalAlbumPrivateRelative(located.relative)) {
+              const rootId = located.root_id, directory = parent(located.relative)
+              const role = organizations.get(rootId)?.role ?? null
+              const cue = currentCues(rootId)
+              if ((role === null || role === 'catalog') && cue && !cue.unknownRoots.has(rootId)
+                && !cue.staleRoots.has(rootId) && !cue.unsafe.has(groupIdentity(rootId, directory))) {
+                const target = directorySql(sql, directory)
+                const values = { ...params, ...rootBindings(rootId), hintDirectory: directory,
+                  hintPrefix: directory + '/', hintUpper: directory + '0', cuePayloads: packCues(cue, rootId, directory) }
+                const total = Number(statement(`${target} SELECT count(*) total ${from}`).get(values)?.total)
+                const items = readMembers(target, values).map(projectMember)
+                if (!Number.isSafeInteger(total) || total < 0 || total > 1 || items.some(row => row.album.rootId !== rootId
+                  || row.album.editionId !== null || row.member?.fact.summary.track.id !== request.trackId)) return changed()
+                code = 'DIRECTORY_FAST'
+                return { revision: scope.revision, total, items }
+              }
+            }
+          }
           // 只借已完成的同屏障全scope摘要，不为新请求另建完整曲目索引；
           // 仅按 trackId 增量查询在未预热时补建一次 Compact 摘要，避免大库每首退回 FULL_FALLBACK。
           const canWarmTrackIdCompact = request.trackId !== null && request.rootId === null && request.albumKey === null && request.editionId === null && request.groupHash === null && !organized
@@ -2186,7 +2354,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return run(() => {
       if (!dto.isLocalAlbumTrackQuery(request)) return invalid()
       // 完整成员与问题使用同一已核物理目录/CUE闭包；未知范围仍走原全根SQL。
-      const hint = readOptions?.buildDerivedIndex === false ? currentMemberHint(request) : null
+      const hint = readOptions?.buildDerivedIndex === false ? memberLocation(request, readOptions.anchorTrackId) : null
       let snapshot = readOptions?.buildDerivedIndex === false ? cachedDerived() : null
       if (readOptions?.buildDerivedIndex !== false || snapshot) {
         find(request.albumKey, request.rootId, hint)
@@ -2199,7 +2367,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       }
       const targetSql = hint ? directorySql(sql, hint.directory) : sql
       const params = { ...rootBindings(request.rootId), hintDirectory: hint?.directory ?? null, hintPrefix: hint ? hint.directory + '/' : null,
-        hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null, ...request }
+        hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null,
+              albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit }
       // 同一真实SELECT共享原全根CTE；目标、总数与两类有序页仍在本次完整前后屏障内核验。
       const row = statement(`${targetSql}, ${issuesCte}, ${rejectedCte},
         issue_result AS(SELECT count(*) total,
@@ -2285,7 +2454,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       })
     }
   }
-  const fullReader = { queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
+  // 在原读屏障内尝试复用或增量推进。只有独立只读线程才获准在这里重算全部分组。
+  function warmGroups(build: boolean): boolean {
+    return run(() => {
+      const groups = build ? compactGroups(null) : cachedCompact(null)
+      if (!groups) return false
+      // 恢复的结构快照不含 CUE 的反向引用；补齐后下一批扫描才能安全地按目录更新。
+      currentCues(null)
+      return true
+    })
+  }
+  const fullReader = { warmGroups, queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
   const structureReader = { queryMobile: (request: LocalAlbumSqlMobileQuery): MobileStructurePage => queryMobile(request) as MobileStructurePage }
   const current: object = structureOnly ? structureReader : fullReader
   installedAuthors.set(db, { author: initialAuthor, scope: initialScope, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory })

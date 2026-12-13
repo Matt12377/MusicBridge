@@ -97,13 +97,15 @@ export class LocalLyricsService {
       await this.ports.capture.assertCurrent(s.capture)
       s.view.candidates = [...s.candidates.values()].map(c => c.view)
       s.view.state = s.controller.signal.aborted ? 'cancelled' : 'ready'
+      const text = s.trackId && checked?.find(row => row.trackId === s.trackId)?.existingText
+      if (text && s.view.state === 'ready' && s.view.tracks.length === 1 && s.view.tracks[0]?.match === 'existing') s.view.existingText = text
     } catch (error) { if(error instanceof LocalLyricsError&&error.code==='CLOSED')s.joinFailed=true; s.view.state = s.controller.signal.aborted ? 'cancelled' : 'stale'; s.candidates.clear(); s.view.candidates = []; s.view.tracks = s.view.tracks.map(t => ({ ...t, candidateIds: [], selectedCandidateId: null })) }
   }
   private get(id: string): SessionEntry { const s = this.sessions.get(id); if (!s) throw new LocalLyricsError('NOT_FOUND'); return s }
   async readSession(request: LocalLyricsSessionRequest): Promise<LocalLyricsSession> {
     if (!isLocalLyricsCommandPayload('localLyrics.session.read', request)) throw new LocalLyricsError('INVALID')
     const s = this.get(request.sessionId)
-    try { await this.ports.capture.assertCurrent(s.capture) } catch { s.controller.abort(); await s.work; s.view.state = 'stale' }
+    try { await this.ports.capture.assertCurrent(s.capture) } catch { s.controller.abort(); await s.work; s.view.state = 'stale'; delete s.view.existingText }
     return lyricsClone(s.view)
   }
   async detail(request: LocalLyricsDetailRequest): Promise<LocalLyricsCandidateDetail> {
@@ -144,7 +146,7 @@ export class LocalLyricsService {
     if (!isLocalLyricsCommandPayload('localLyrics.cancel', request)) throw new LocalLyricsError('INVALID')
     const s = this.get(request.sessionId); s.controller.abort(); await s.work
     for (const id of s.commandIds) await this.saves.stop(id)
-    s.view.state = 'cancelled'; return lyricsClone(s.view)
+    s.view.state = 'cancelled'; delete s.view.existingText; return lyricsClone(s.view)
   }
   async canLeave(sessionId: string): Promise<boolean> {
     const s = this.get(sessionId)

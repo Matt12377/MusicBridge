@@ -17,7 +17,10 @@ const isLocalAuditContractFile = (name) =>
  * 仅对参与本地曲库 SQLite 启动核验与缓存恢复的合同和实现计算版本指纹。
  * 修改网易云、移动端服务、Roon、runtime 接线或界面等无关域时不再误伤启动核验缓存。
  */
-export async function captureLocalAuditImplementation(root) {
+export async function captureLocalAuditImplementation(root, includePresentation = false) {
+  // 只排除独立封面队列与前台绘制。核验、恢复、资源归属和数据库读写仍参与版本计算。
+  const presentation = new Set(['artwork-background.ts', 'artwork-background-queue.ts',
+    'artwork-background-candidates.ts', 'artwork-reply.ts']);
   const digest = createHash('sha256');
   async function visit(relative, filter) {
     const file = path.join(root, relative), info = await lstat(file);
@@ -25,6 +28,8 @@ export async function captureLocalAuditImplementation(root) {
     if (info.isDirectory()) {
       for (const name of (await readdir(file)).sort()) {
         if (filter && !filter(name)) continue;
+        if (!includePresentation && relative === 'packages/bridge-core/src/collection/local-album-browser'
+          && presentation.has(name)) continue;
         await visit(relative + '/' + name);
       }
     } else if (info.isFile()) {

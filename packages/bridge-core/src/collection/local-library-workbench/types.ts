@@ -48,7 +48,7 @@ export interface LocalWorkbenchAlbumCapture {
   rootId: string
   directoryId: string
   editionId: string | null
-  /** 保留原CoverDrop名称字段，候选不反写原文。 */
+  /** 保留历史名称字段，候选不反写原文。 */
   artistName: string
   albumName: string
   directoryName: string

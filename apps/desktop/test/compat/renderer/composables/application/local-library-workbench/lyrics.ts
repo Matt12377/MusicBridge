@@ -1,3 +1,4 @@
+import { logLibraryOperation } from '../../../../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 import { computed, shallowRef, ref, toRaw, watch } from 'vue'
 import { isLocalLyricsCandidateDetail, isLocalLyricsCommandPayload, isLocalLyricsScope, isLocalLyricsId, isLocalLyricsLibraryRequest } from '@music-bridge/contracts'
 import type {
@@ -44,12 +45,17 @@ export function useLocalWorkbenchLyrics(options: {
   let resultGeneration = 0, resultDetailGeneration = 0, resultController: AbortController | undefined
   const resultReceiptTurns = new Map<string, number>()
   const id = options.makeCommandId ?? (() => crypto.randomUUID())
-  const selectedCount = computed(() => session.value?.tracks.filter(v => v.selectedCandidateId !== null).length ?? 0)
+  const previewOnly = ref(false)
+  let queryStarted = 0
+  const selectedCount = computed(() => previewOnly.value ? 0 : session.value?.tracks.filter(v => v.selectedCandidateId !== null).length ?? 0)
   const locked = computed(() => writing.value || jobUnknown.value || batchBusy.value
     || saveOperations.value.some(value => !value.discarded && unconfirmed(value.receipt))
     || !!job.value?.unknownAlbumIds.length
     || ['queued', 'running', 'unknown'].includes(job.value?.state ?? ''))
-  const pending = computed(() => busy.value || session.value?.state === 'querying'
+  const openingQuery = ref(false)
+  const querying = computed(() => openingQuery.value || session.value?.state === 'querying')
+  // 查找只读，可随时离开。用户选择、派发中的写入及未知回执仍要保护。
+  const pending = computed(() => (busy.value && !openingQuery.value)
     || selectedCount.value > 0 && (!receipt.value || !saved(receipt.value))
     || saveOperations.value.some(value => !value.discarded && !saved(value.receipt))
     || !batchDiscarded.value && ['partial', 'failed'].includes(job.value?.state ?? '') || locked.value)
@@ -174,7 +180,7 @@ export function useLocalWorkbenchLyrics(options: {
     if ((changing || changingLibrary) && pending.value) { error.value = '原目标有待保存或未确认歌词，请先核对后切换。'; return false }
     if (nextLibrary && !isLocalLyricsCommandPayload('localLyrics.inventory', { library: nextLibrary, filter: 'all', offset: 0, limit: 200 })) throw new Error('歌词库捕获身份无效。')
     invalidateInventory(); invalidateResultInspection()
-    if (changing || next === null) { generation++; detailGeneration++; clearTimeout(timer); session.value = null; detail.value = null; originalSave.value = null; receipt.value = null; saveOperations.value = [] }
+    if (changing || next === null) { leaveQuery(); generation++; detailGeneration++; clearTimeout(timer); session.value = null; detail.value = null; originalSave.value = null; receipt.value = null; saveOperations.value = [] }
     scope.value = next ? copy(next) : null
     // album scope与library capture属于不同Opaque引用，不把albumId冒充library全组。
     library.value = nextLibrary ? { datasetId: nextLibrary.datasetId, libraryId: nextLibrary.libraryId, captureId: nextLibrary.captureId } : null
@@ -205,26 +211,70 @@ export function useLocalWorkbenchLyrics(options: {
       // 新查询会话可回显旧持久pair；不能把它的sessionId改成新会话或重建embed/body。
       acceptReceipt(operation.receipt, Object.freeze(copy(operation.request)))
     }
+    if (queryStarted && value.state !== 'querying') {
+      logLibraryOperation('ui', 'lyrics.lookup', value.state === 'ready' ? 'complete' : value.state === 'cancelled' ? 'cancelled' : 'error',
+        { count: value.candidates.length, total: value.tracks.length, elapsedMs: performance.now() - queryStarted })
+      queryStarted = 0
+    }
     session.value = copy(value)
+    return true
+  }
+  let readTurn = 0, readFailures = 0
+  function currentSessionId(): string | undefined { return session.value?.sessionId }
+  function stopRead(value: LocalLyricsSession | null): void {
+    if (value?.state !== 'querying' || value.pendingOperations?.length || value.tracks.some(track => track.selectedCandidateId != null)) return
+    void request('localLyrics.cancel', { sessionId: value.sessionId }).catch(() => {})
+  }
+  function leaveQuery(): boolean {
+    if (pending.value || disposed) return false
+    const previous = session.value
+    queryStarted = 0
+    generation++; readTurn++; detailGeneration++; clearTimeout(timer)
+    session.value = null; detail.value = null; openingQuery.value = false; busy.value = false
+    error.value = ''; notice.value = ''
+    stopRead(previous)
     return true
   }
   function scheduleSession(owner: number): void {
     clearTimeout(timer)
-    if (current(owner) && session.value?.state === 'querying') timer = setTimeout(() => { void refreshSession(owner) }, options.pollMs ?? 300)
+    if (current(owner) && session.value?.state === 'querying') {
+      timer = setTimeout(() => { void refreshSession(owner) }, (options.pollMs ?? 300) * 2 ** readFailures)
+    }
   }
   async function refreshSession(owner = generation): Promise<void> {
     const s = session.value, target = scope.value
-    if (!s || !target || disposed) return
-    try { const next = await request('localLyrics.session.read', { sessionId: s.sessionId }); if (acceptSession(next, target, owner)) scheduleSession(owner) }
-    catch { if (current(owner)) message() }
+    if (!s || !target || !current(owner) || busy.value) return
+    clearTimeout(timer)
+    const turn = ++readTurn
+    try {
+      const next = await request('localLyrics.session.read', { sessionId: s.sessionId })
+      if (turn !== readTurn || session.value !== s || !acceptSession(next, target, owner)) return
+      readFailures = 0; error.value = ''; scheduleSession(owner)
+    } catch {
+      if (!current(owner) || turn !== readTurn || session.value !== s) return
+      if (s.state === 'querying' && ++readFailures <= 3) scheduleSession(owner)
+      else if (!pending.value) error.value = '暂时读不到歌词结果。可重新读取状态、停止查询或直接关闭。'
+      else message()
+    }
   }
   async function query(trackId?: string): Promise<void> {
-    if (busy.value || pending.value || !scope.value || disposed) return
+    if (busy.value || querying.value || pending.value || !scope.value || disposed) return
     const target = copy(scope.value), owner = ++generation
+    previewOnly.value = trackId !== undefined
+    if (previewOnly.value) embed.value = false
+    queryStarted = performance.now()
+    logLibraryOperation('ui', 'lyrics.lookup', 'start')
+    openingQuery.value = true; readFailures = 0; notice.value = ''
     busy.value = true; error.value = ''; detail.value = null; session.value = null; originalSave.value = null; receipt.value = null; saveOperations.value = []
-    try { const value = await request('localLyrics.query', trackId === undefined ? { scope: target } : { scope: target, trackId }); if (acceptSession(value, target, owner)) scheduleSession(owner) }
-    catch { if (current(owner)) message() }
-    finally { if (current(owner)) busy.value = false }
+    try {
+      const value = await request('localLyrics.query', trackId === undefined ? { scope: target } : { scope: target, trackId })
+      if (!current(owner)) {
+        if (sameScope(value.scope, target) && value.sessionId !== currentSessionId()) stopRead(value)
+        return
+      }
+      if (acceptSession(value, target, owner)) scheduleSession(owner)
+    } catch { if (current(owner)) error.value = '未能开始查询歌词，请重试或关闭。' }
+    finally { if (current(owner)) { busy.value = false; openingQuery.value = false } }
   }
   async function preview(candidateId: string): Promise<void> {
     const s = session.value, candidate = s?.candidates.find(v => v.candidateId === candidateId)
@@ -243,7 +293,9 @@ export function useLocalWorkbenchLyrics(options: {
     if (originalSave.value) { error.value = '原保存已有回执，请先核对原操作后重新查询明确的目标。'; return }
     if (candidateId !== null && !s.candidates.some(v => v.candidateId === candidateId && v.trackId === trackId)) return
     const owner = generation; busy.value = true; error.value = ''
-    try { acceptSession(await request('localLyrics.select', { sessionId: s.sessionId, trackId, candidateId }), target, owner) }
+    try {
+      if (acceptSession(await request('localLyrics.select', { sessionId: s.sessionId, trackId, candidateId }), target, owner)) previewOnly.value = false
+    }
     catch { if (current(owner)) message() }
     finally { if (current(owner)) busy.value = false }
   }
@@ -310,6 +362,7 @@ export function useLocalWorkbenchLyrics(options: {
     catch { if (!disposed) message() } finally { writing.value = false }
   }
   async function cancelQuery(): Promise<void> {
+    if (querying.value && leaveQuery()) { notice.value = '已停止查询。'; return }
     const s = session.value; clearTimeout(timer)
     if (!s || locked.value || disposed) return
     const owner = generation; busy.value = true
@@ -352,7 +405,7 @@ export function useLocalWorkbenchLyrics(options: {
     return true
   }
   async function startBatch(): Promise<void> {
-    if (!library.value || originalJob.value || batchBusy.value || pending.value || disposed) return
+    if (!library.value || originalJob.value || batchBusy.value || querying.value || pending.value || disposed) return
     const original = Object.freeze({ commandId: id(), library: copy(library.value), embed: embed.value })
     originalJob.value = original; batchDiscarded.value = false; confirmedJobStop.value = null; batchBusy.value = true; error.value = ''
     try { const value = await request('localLyrics.job.start', original); if (!disposed) acceptJob(value, original.library) }
@@ -413,7 +466,7 @@ export function useLocalWorkbenchLyrics(options: {
   function dispose(): void { generation++; detailGeneration++; inventoryGeneration++; inventorySelectionGeneration++; invalidateResultInspection(); stopResultWatch(); clearTimeout(timer); disposed = true }
   return { writePermission, scope, library, availableLibraries, session, detail, receipt, originalSave, saveOperations, job, originalJob, jobHistory, canNewBatch, inventory, embed, error, notice,
     busy, writing, batchBusy, pending, locked, selectedCount, inventoryFilter, inventoryOffset,
-    bind, setLibraries, chooseLibrary, query, refreshSession, preview, select, save, readOriginal, selectOriginal, retryFailed, retrySnapshot, cancelQuery, discard,
+    previewOnly, querying, leaveQuery, bind, setLibraries, chooseLibrary, query, refreshSession, preview, select, save, readOriginal, selectOriginal, retryFailed, retrySnapshot, cancelQuery, discard,
     startBatch, batchAction, newBatch, readJobHistory, readInventory, resultInspection, inspectOriginalResult, closeResultInspection, previewResultCandidate, readResultReceipt,
     isOriginalResultKey: originalResultKeyCurrent, resultKeyMatches: localWorkbenchLyricsResultKeyMatches, sameResultKey: sameLocalWorkbenchLyricsResultKey, dispose }
 }

@@ -397,8 +397,56 @@ export class LibraryGovernanceStore {
     try { this.db.close(); } catch { /* ignore */ }
   }
 
-  getAllOverlays(): Map<string, TrackGovernanceOverlayRecord> {
-    const rows = this.db.prepare('SELECT * FROM track_governance_overlay').all() as Array<{
+  // 推荐只信手工确认、文件标签和已核验的在线资料。避免将旧目录猜测灌回偏好。
+  readRevision(): string {
+    const row=this.db.prepare('SELECT total_changes() AS writes, data_version AS external FROM pragma_data_version').get();
+    return String(row?.writes)+'/'+String(row?.external);
+  }
+
+  // 只记录提交成功的覆盖变更。后台补词、补图不应使流派浏览缓存失效。
+  private readonly genreObservers = new Set<(ids: readonly string[]) => void>();
+
+  observeGenreEdits(listener: (ids: readonly string[]) => void): () => void {
+    this.genreObservers.add(listener);
+    return () => this.genreObservers.delete(listener);
+  }
+
+  externalRevision(): number {
+    return Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+  }
+
+  pageDurations(ids: readonly string[]): Map<string, number> {
+    const result = new Map<string,number>();
+    if (!ids.length) return result;
+    const rows=this.db.prepare('SELECT asset_id,duration_ms FROM duration_cache WHERE asset_id IN ('+
+      ids.map(()=>'?').join(',')+')').iterate(...ids);
+    for (const row of rows) result.set(String(row.asset_id),Number(row.duration_ms));
+    return result;
+  }
+
+  getConfirmedGenres() {
+    const out = new Map<string,{primaryGenre:string;language?:string;manual:boolean}>();
+    for (const row of this.db.prepare("SELECT track_id,primary_genre,genre_source,language FROM track_governance_overlay WHERE primary_genre IS NOT NULL AND genre_source IN ('manual','online_db')").iterate()) {
+      const manual = row.genre_source === 'manual';
+      out.set(String(row.track_id), {primaryGenre:String(row.primary_genre), manual,
+        ...(manual && row.language ? {language:String(row.language)} : {})});
+    }
+    return out;
+  }
+
+  getAllOverlays(ids?: ReadonlySet<string>): Map<string, TrackGovernanceOverlayRecord> {
+    if (!ids) return new Map(this.overlayEntries());
+    const list = [...ids], out = new Map<string,TrackGovernanceOverlayRecord>();
+    for (let i=0;i<list.length;i+=512) {
+      for (const [id,value] of this.overlayEntries(list.slice(i,i+512))) out.set(id,value);
+    }
+    return out;
+  }
+
+  *overlayEntries(ids?: readonly string[]): Generator<[string,TrackGovernanceOverlayRecord]> {
+    if (ids && !ids.length) return;
+    const where=ids ? ' WHERE track_id IN ('+ids.map(()=>'?').join(',')+')' : '';
+    const rows = this.db.prepare('SELECT * FROM track_governance_overlay'+where).iterate(...(ids??[])) as Iterable<{
       track_id: string;
       role: string;
       title: string | null;
@@ -420,7 +468,6 @@ export class LibraryGovernanceStore {
       batch_id: string | null;
       updated_at: number;
     }>;
-    const map = new Map<string, TrackGovernanceOverlayRecord>();
     for (const r of rows) {
       let parsedSubGenres: string[] | undefined;
       if (r.sub_genres_json) {
@@ -433,7 +480,7 @@ export class LibraryGovernanceStore {
         r.role === 'whole_disc_master' ? 'whole_disc_master'
           : r.role === 'sacd_iso_master' ? 'sacd_iso_master'
             : 'playable_track';
-      map.set(r.track_id, {
+      yield [r.track_id, {
         trackId: r.track_id,
         role,
         ...(r.title !== null ? { title: r.title } : {}),
@@ -454,9 +501,8 @@ export class LibraryGovernanceStore {
         ruleSource: r.rule_source,
         ...(r.batch_id !== null ? { batchId: r.batch_id } : {}),
         updatedAt: r.updated_at,
-      });
+      }];
     }
-    return map;
   }
 
   applyOverlayBatch(options: {
@@ -603,12 +649,14 @@ export class LibraryGovernanceStore {
         INSERT INTO governance_batches (batch_id, action, title, affected_count, snapshot_json, created_at, reverted_at)
         VALUES (?, ?, ?, ?, ?, ?, NULL)
       `).run(batchId, options.action, options.title, options.patches.length, JSON.stringify(snapshots), now);
+      this.setSetting('genre_overlay_revision', batchId);
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
 
+    for (const notify of this.genreObservers) notify(options.patches.map(p=>p.trackId));
     return { batchId, affectedCount: options.patches.length, createdAt: now };
   }
 
@@ -898,11 +946,13 @@ export class LibraryGovernanceStore {
         }
       }
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(now, batchId);
+      this.setSetting('genre_overlay_revision', randomUUID());
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
+    for (const notify of this.genreObservers) notify(planned.plans.map(p=>p.trackId));
     return {
       batchId,
       revertedCount,
@@ -986,8 +1036,9 @@ export class LibraryGovernanceStore {
     return Number(info.changes) > 0;
   }
 
-  getAllDurations(): Map<string, DurationCacheRecord> {
-    const rows = this.db.prepare('SELECT * FROM duration_cache').all() as Array<{
+  getAllDurations(assets?: ReadonlySet<string>): Map<string, DurationCacheRecord> {
+    const query = 'SELECT * FROM duration_cache' + (assets ? ' WHERE asset_id IN (SELECT value FROM json_each(?))' : '');
+    const rows = this.db.prepare(query).all(...(assets ? [JSON.stringify([...assets])] : [])) as Array<{
       asset_id: string;
       relative: string;
       duration_ms: number;

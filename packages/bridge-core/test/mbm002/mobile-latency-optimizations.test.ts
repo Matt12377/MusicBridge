@@ -241,6 +241,33 @@ test('mobile artwork 使用隔离 indexRead 与 byAlbumKey 索引，不触发主
   assert.equal(currentCalls, 0, '存在 indexRead 时 artwork() 不得调用主连接 current()');
   assert.equal(indexReadCalls, 2);
   assert.deepEqual(Buffer.from(art.bytes), jpeg);
+
+  // 有已验证的本地副本时，不应触发完整艺人索引的冷建。原首末核验都必须执行。
+  let probes = 0, hit = true, changedAtEnd = false;
+  const hot = createMobileLocalAlbumProjection({ collection: repository, datasetId, ownerEpoch, assertCurrent,
+    localAlbums: { ...wrapped, privateMobile: { ...wrapped.privateMobile,
+      structure: async req => {
+        probes++;
+        const page = service.privateMobile.current(req);
+        return { ...page, items: page.items.map(row => ({ ...row, album: { ...row.album, artworkState: row.album.artworkState }, structureRevision: row.album.revision,
+          online: true, sourceHasArtwork: true, artworkSourceRevision: changedAtEnd && probes % 2 === 0 ? 'f'.repeat(64) : row.artworkSourceRevision })) };
+      },
+      cachedArtwork: row => {
+        assert.equal(row.album.id, target.album.id);
+        return hit ? { status: 'ready' as const, image: { original: { mime: 'image/jpeg' as const, width: 1, height: 1, bytes: jpeg.length, sha256: jpegSha },
+          display: { mime: 'image/jpeg' as const, width: 1, height: 1, bytes: jpeg.length, sha256: jpegSha, dataUrl } } } : null;
+      },
+    } } });
+  const input = { serverId: 's1', artworkId: albumDto.artworkId };
+  const cached = await hot.artwork(input);
+  assert.deepEqual(cached, art);
+  assert.equal(probes, 2);
+  assert.equal(indexReadCalls, 2);
+  changedAtEnd = true;
+  await assert.rejects(hot.artwork(input), { code: 'SOURCE_CHANGED' });
+  changedAtEnd = false; hit = false;
+  assert.deepEqual(await hot.artwork(input), art);
+  assert.equal(indexReadCalls, 4, '未命中时必须回到完整的原索引读取');
 });
 
 test('NeteaseRequestScheduler interactive 优先级支持 6 并发并保留 2 个播放专用槽位', async () => {

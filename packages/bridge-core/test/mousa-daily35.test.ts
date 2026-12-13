@@ -1131,9 +1131,23 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
     col.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run(m2SiblingId, JSON.stringify({ fields: { title: '零时十分', artist: '叶倩文' } }));
     col.close();
 
+    // 同一目录映射保留合唱双方。繁简和分隔符等价，缺一位歌手则拒绝。
+    const cc=new DatabaseSync(colPath);
+    cc.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?, ?)').run('ma4','r1','sr1','合唱/归来.flac','h4','{}');
+    cc.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('duet','ma4','{}');
+    cc.prepare('INSERT INTO local_catalog_observations VALUES (?, ?)').run('duet', JSON.stringify({fields:{title:'归来',artist:'陳小雨、李清',album:'归来 (首版)',year:'2001'}}));
+    cc.close();
     const m2Catalog = createReadOnlyLocalCatalogReader(colPath);
+    const sameDuet={title:'归来',artists:['陈小雨','李清'],year:2001,album:'归来 (首版)'};
+    assert.equal(m2Catalog.resolveByRelativePath?.('合唱/归来.flac',sameDuet)?.trackId,'duet');
+    for(const diff of [{artists:['陈小雨']},{artists:['李清','陈小雨']},{album:'归来 (再版)'},{year:2002}]) {
+      assert.equal(m2Catalog.resolveByRelativePath?.('合唱/归来.flac',{...sameDuet,...diff}),null);
+    }
     assert.equal(m2Catalog.hasTrackId?.('11111111-1111-4111-8111-111111111114'), false);
     assert.equal(m2Catalog.hasTrackId?.(m2DirectId), true);
+    assert.equal(m2Catalog.resolveByRelativePath?.('华语/叶倩文/祝福经典/零时十分.flac',{title:'零时十分 (Live)',artists:['叶倩文']}),null);
+    assert.equal(m2Catalog.resolveByRelativePath?.('华语/叶倩文/祝福经典/零时十分.flac',{title:'零时十分',artists:['另一位歌手']}),null);
+    assert.equal(m2Catalog.resolveByRelativePath?.('华语/叶倩文/祝福经典/零时十分.flac',{title:'零时十分',artists:['叶倩文']})?.trackId,m2SiblingId);
 
     const store = new RecommendationsStore(':memory:');
     const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');

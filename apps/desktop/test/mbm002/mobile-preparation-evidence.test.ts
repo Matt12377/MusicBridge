@@ -1,3 +1,4 @@
+import { fixtureHistory, bindPlaybackTestWorker } from './playback-history-fixture.js';
 import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
@@ -49,7 +50,10 @@ function finish(probe: MobilePreparationProbe, value: MobileCapabilityContext, f
 function first(probe: MobilePreparationProbe, value: MobileCapabilityContext) {
   return probe.snapshot().scopes.find(row => row.requestSha256 === value.requestSha256)!.trace.firstBusinessFailures[0];
 }
-async function fixture(t: TestContext) {
+bindPlaybackTestWorker();
+async function fixture(t: TestContext, cold = false) {
+  let startupRead = cold;
+  const history = fixtureHistory(t, DATASET);
   const key = new Uint8Array(32).fill(79), calls: MobileOwnerPrivateRequest[] = [];
   const stored: { auth: MobileSealedState; playback: MobileSealedState } = {
     auth: { kind: 'missing', datasetId: DATASET, revision: 0 }, playback: { kind: 'missing', datasetId: DATASET, revision: 0 },
@@ -57,6 +61,31 @@ async function fixture(t: TestContext) {
   const faults: { authLoad?: unknown; playbackLoad?: unknown; save?: 'not-sent' | 'unknown'; current?: unknown; afterSave?: () => void; onPlaybackSave?: () => void } = {};
   async function owner(request: MobileOwnerPrivateRequest): Promise<MobileOwnerPrivateResult> {
     calls.push(structuredClone(request));
+    if (request.kind === 'playback-activity') return { kind: 'playback-activity', operation: request.request.operation,
+      ownerEpoch: '11111111-1111-4111-8111-111111111111', leaseId: '22222222-2222-4222-8222-222222222222', datasetId: DATASET };
+    if (request.kind === 'playback-history') {
+      const q = request.request;
+      // 需要冷加载的场景让首次后台预取明确失败，随后由被测会话发起真实读取。
+      if (q.op === 'load' && startupRead) {
+        startupRead = false;
+        throw new MobileAuthPersistenceError('not-sent');
+      }
+      if (q.op === 'load' && faults.playbackLoad !== undefined) {
+        const error = faults.playbackLoad; delete faults.playbackLoad; throw error;
+      }
+      if (q.op !== 'commit' || q.next.token.revision === q.expected.revision) return history.dispatch(q);
+      faults.onPlaybackSave?.();
+      if (faults.save === 'not-sent') throw new MobileAuthPersistenceError(faults.save);
+      const reply = history.dispatch(q);
+      assert.equal(reply.kind, 'committed');
+      assert.equal(q.next.hot.kind, 'sealed');
+      assert.ok(q.next.token.commitId);
+      stored.playback = { kind: 'sealed', datasetId: DATASET, revision: q.next.token.revision,
+        commitId: q.next.token.commitId, sealed: q.next.hot.sealed.slice() };
+      if (faults.save === 'unknown') throw new MobileAuthPersistenceError(faults.save);
+      faults.afterSave?.();
+      return reply;
+    }
     if (request.kind === 'load' || request.kind === 'playback-load') {
       const field = request.kind === 'load' ? 'authLoad' : 'playbackLoad', error = faults[field];
       if (error !== undefined) { delete faults[field]; throw error; }
@@ -88,11 +117,13 @@ async function fixture(t: TestContext) {
   });
   const playbackKey = new Uint8Array(createHmac('sha256', key).update('musicbridge-mobile-playback-v1').digest());
   const crypto = createMobileAuthCrypto(playbackKey); playbackKey.fill(0);
+  assert.equal(startupRead, false);
   function seedPlayback(plain: string, corrupt = false) {
     const revision = 1, commitId = '40000000-0000-4000-8000-000000000001';
     const sealed = crypto.seal(Buffer.from(plain), Buffer.from(JSON.stringify(['MBM002_PLAYBACK_STATE_V1', SERVER, DATASET, revision])));
     if (corrupt) sealed[sealed.length - 1] = sealed[sealed.length - 1]! ^ 1;
     stored.playback = { kind: 'sealed', datasetId: DATASET, revision, commitId, sealed };
+    history.seed(stored.playback);
     const request = { kind: 'playback-load' as const, datasetId: DATASET };
     assert.ok(isMobileOwnerPrivateResult(stored.playback, request));
     assert.equal(isMobileOwnerPrivateResult({ ...stored.playback, commitId: 'commit.preparation-fixture' }, request), false);
@@ -115,6 +146,7 @@ test('移动准备首因：原身份读取与发送前拒绝保留安全首错�
   assert.deepEqual(ordinary[0], ordinary[1]);
   const f = await fixture(t), probe = createMobilePreparationProbe({ enabled: true }); probe.arm();
   const denied = new MobileAuthPersistenceError('not-sent'), value = context(probe, 'getServer');
+  const prior = f.calls.length;
   f.faults.authLoad = denied;
   await assert.rejects(withMobileCapabilityContext(value, () => f.service.backend.dispatch(identityInput())), { code: 'BUSY' });
   finish(probe, value, true);
@@ -122,7 +154,7 @@ test('移动准备首因：原身份读取与发送前拒绝保留安全首错�
   assert.equal(first(probe, value)?.outcome, 'not-sent');
   assert.equal(first(probe, value)?.name, 'UNKNOWN');
   assert.equal(probe.snapshot().sessionClaimed, false);
-  assert.equal(f.calls.filter(row => row.kind.startsWith('playback-')).length, 0);
+  assert.equal(f.calls.slice(prior).filter(row => row.kind.startsWith('playback-') && row.kind !== 'playback-activity').length, 0);
 
   const g = await fixture(t), aliveProbe = createMobilePreparationProbe({ enabled: true }); aliveProbe.arm();
   const alive = context(aliveProbe, 'getServer'), request = identityInput();
@@ -144,7 +176,7 @@ test('移动准备首因：原Owner回执后解密及状态拒绝、提交不确
   { responseOrigin: ORIGIN, requestPath: '/mobile/v1/sessions' });
   assert.equal(rejectedBuffer.ok, false);
   for (const scenario of ['decrypt', 'json', 'state', 'load', 'not-sent', 'unknown', 'after-ack'] as const) {
-    const f = await fixture(t), probe = createMobilePreparationProbe({ enabled: true }); probe.arm();
+    const f = await fixture(t, true), probe = createMobilePreparationProbe({ enabled: true }); probe.arm();
     if (scenario === 'decrypt') f.seedPlayback('{}', true);
     if (scenario === 'json') f.seedPlayback('{');
     if (scenario === 'state') f.seedPlayback('{}');
@@ -167,7 +199,7 @@ test('移动准备首因：原Owner回执后解密及状态拒绝、提交不确
       : scenario === 'after-ack' ? 'preparation.main.beforeSend.current' : 'preparation.playback.owner-save';
     assert.equal(first(probe, value)?.stage, expected, scenario);
     if (scenario === 'load' || scenario === 'not-sent' || scenario === 'unknown') assert.equal(first(probe, value)?.outcome, scenario === 'load' ? 'not-sent' : scenario);
-    const saves = f.calls.filter(row => row.kind === 'playback-save');
+    const saves = f.calls.filter(row => row.kind === 'playback-history' && row.request.op === 'commit' && row.request.next.token.revision > row.request.expected.revision);
     assert.equal(saves.length, ['not-sent', 'unknown', 'after-ack'].includes(scenario) ? 1 : 0);
     const snapshot = f.service.playbackSnapshot()!;
     assert.equal(snapshot.pendingPersistence, scenario === 'unknown');
@@ -202,7 +234,7 @@ test('移动准备首因：成功能力回包才开启窗口，保留会话资�
     let releaseClosed!: () => void;
     const closedWork = new Promise<void>(resolve => { releaseClosed = resolve; });
     const direct = withMobileCapabilityContext(backgroundContext, () => mobilePreparationAsync('preparation.playback.expire-save', () => closedWork));
-    assert.deepEqual({ saves: background.calls.filter(row => row.kind === 'playback-save').length,
+    assert.deepEqual({ saves: background.calls.filter(row => row.kind === 'playback-history' && row.request.op === 'commit' && row.request.next.token.revision > row.request.expected.revision).length,
       first: first(backgroundProbe, backgroundContext), sweepAddedRows: rowsAfterSweep !== recordsBeforeSweep,
       closedAddedRows: backgroundProbe.snapshot().scopes[0]!.trace.records.length !== rowsAfterTerminal,
       pending: backgroundProbe.snapshot().scopes[0]!.workPending, originalPromise: direct === closedWork },

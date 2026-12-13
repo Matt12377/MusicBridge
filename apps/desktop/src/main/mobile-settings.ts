@@ -55,6 +55,7 @@ export function createMobileConnectionSettings(options: {
   collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
   acousticsPort?: import('./mobile-acoustics-backend.js').MobileAcousticsPort;
+  family?: import('./family-directory.js').FamilyDirectory;
   daily35Port?: MobileDaily35Port;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
   isCoreReady(): boolean;
@@ -113,7 +114,8 @@ export function createMobileConnectionSettings(options: {
     paths: [...connections.values()].map(value => ({ kind: mobileConnectionAddressKind(new URL(value.baseURL).hostname), baseURL: value.baseURL,
       certificatePEM: value.certificatePEM, certificateSha256: value.certificateSha256 })) });
   const snapshot = (devices: MobileConnectionSettings['devices'] = []): MobileConnectionSettings => ({ schemaVersion: 1, enabled: pref.enabled, state,
-    host: pref.host, port: pref.port, hosts: hosts(), connection: active ? { ...active.connection } : null, devices,
+    host: pref.host, port: pref.port, hosts: hosts(), connection: active ? { ...active.connection } : null,
+    devices: options.family ? devices.map(d=>d.revoked ? d : {...d,deviceName:options.family!.pairedName(d.deviceId,d.deviceName)}) : devices,
     connectionPaths: active ? paths(active.connections, active.connection.serverId) : null, tailscaleState: active?.auxiliary.state ?? 'off' });
   async function stop(): Promise<void> {
     // 撤销入口后仍保留原关闭任务；失败不能让下一次启停绕过未静止资源。
@@ -169,6 +171,7 @@ export function createMobileConnectionSettings(options: {
       ...(options.collectionPort ? { collectionPort: options.collectionPort } : {}),
       ...(options.roonRemotePort ? { roonRemotePort: options.roonRemotePort } : {}),
       ...(options.acousticsPort ? { acousticsPort: options.acousticsPort } : {}),
+      ...(options.family ? { family:options.family } : {}),
       ...(options.daily35Port ? { daily35Port: options.daily35Port } : {}),
       assertCurrent });
     const origin = `https://${pref.host}${pref.port === 443 ? '' : `:${pref.port}`}`;
@@ -217,6 +220,7 @@ export function createMobileConnectionSettings(options: {
       },
     });
     try {
+      if (options.family) await service.auth.devices();
       const listening = await server.start();
       if (generation !== epoch || closing || !options.isCoreReady() || listening.baseUrl !== origin || listening.certificateSha256 !== identity.certificateSha256) return busy();
       service.activatePlayback(listening.baseUrl);
@@ -317,6 +321,29 @@ export function createMobileConnectionSettings(options: {
         }
         return snapshot();
       });
+    },
+    transferDevice(device: unknown, deviceEpoch: unknown, revision: unknown, previous: unknown, member: unknown) {
+      return exclusive(async () => {
+        const service=active, family=options.family
+        if (!family || !service || closing || state!=='ready' || family.current!=='owner') return busy()
+        await service.service.auth.devices()
+        if (service!==active || closing) return busy()
+        const snapshot=family.snapshot()
+        const item=snapshot.devices.find(d=>d.id===device && d.epoch===deviceEpoch && d.revision===revision)
+        if (!item?.member || item.member!==previous || member===previous || !snapshot.members.some(m=>m.id===member)) return busy()
+        // 保持设备配对与音乐库，先等旧的请求和播放资源完全关闭，再更新归属。
+        state='closing'
+        await stop()
+        try {
+          if (closing) return busy()
+          family.transfer(device,deviceEpoch,revision,previous,member)
+        } finally {
+          if (!closing && pref.enabled) {
+            try { await start() }
+            catch { state='failed'; if (waitingForHost) scheduleRecovery(); throw new Error('请刷新设备并核对手机服务状态') }
+          }
+        }
+      })
     },
     issuePairing: async () => {
       const own = active; if (!own || state !== 'ready' || closing) return busy();

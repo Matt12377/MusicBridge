@@ -1,3 +1,4 @@
+import { readLocalSidecarPreview } from '../../library/local-sidecar-preview.js'
 import { lyricFileQuery } from '../local-library-lyrics/lyrics-query-identity.js'
 import * as dto from '@music-bridge/contracts'
 import { parseLocalPlaybackLrc } from '../../library/local-timed-lyrics.js'
@@ -104,7 +105,7 @@ export interface LocalWorkbenchLyricsServiceOptions {
   observeOriginalCapture?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>):Promise<void|readonly LocalLyricsInventoryObservation[]>
   /** 生产作者只回读同SQL持久原组，冷恢复不靠过期lease或另签readToken。 */
   resolveOriginalCapture?(scope:dto.LocalLyricsScope):Promise<{resolved:Readonly<LocalWorkbenchResolvedReadCapture>;fingerprint?:string}>
-  prepareQuery?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,trackId?:string):Promise<readonly LocalLyricsInventoryObservation[]>
+  prepareQuery?(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,trackId?:string):Promise<readonly (LocalLyricsInventoryObservation & { existingText?: string })[]>
   /** 只供原save/snapshot显式重试，不将旧capture替换成新readToken或新范围。 */
   resolveSavedCapture?(scope:dto.LocalLyricsScope,originalCommandId:string):Promise<{resolved:Readonly<LocalWorkbenchResolvedReadCapture>;fingerprint:string}>
   /** 自身变化仅按这条原command的真实CLOSED publication解释。 */
@@ -397,11 +398,31 @@ export function createLocalWorkbenchRootLyricsRuntime(options:LocalWorkbenchRoot
     originalReferences.set(capture.authorityRef,{resolved,managementCapture:f.managementCapture,fingerprint:capture.fingerprint,scope:structuredClone(capture.scope)})
     // 本阶段仅核原SQL，query不用等Native完成才获得原sessionId。
   }
+  // 单曲已有同名同步歌词时只读这一首。目录事实、打开的音频和 LRC 全部核实后才交给预览。
+  // 不创建可写捕获，不持久化正文，不为整轨或共享音源猜测分段歌词。
+  async function existingLyrics(resolved: Readonly<LocalWorkbenchResolvedReadCapture>, trackId: string, signal: AbortSignal) {
+    if (resolved.availability !== 'online') return
+    const member = resolved.group.members.find(row => row.fact.summary.track.id === trackId)
+    if (!member || resolved.group.members.some(other => other !== member && other.fact.relative === member.fact.relative)) return
+    const relative = member.fact.relative, dot = relative.lastIndexOf('.')
+    const file = resolved.directoryFacts.files.find(row => row.currentRelative === relative)
+    if (!file || !file.value.signature || dot <= relative.lastIndexOf('/')) return
+    const root = await sourceRoot(member.fact.summary.asset.sourceRootId)
+    return readLocalSidecarPreview(root, relative, file.value.signature, signal)
+  }
   async function prepareQuery(capture:Readonly<LocalLyricsCapture>,resolved:Readonly<LocalWorkbenchResolvedReadCapture>,signal:AbortSignal,trackId?:string){
     const reference=originalReferences.get(capture.authorityRef)
     if(!reference||capture.epoch!==options.ownerEpoch||reference.fingerprint!==capture.fingerprint||!rootSame(reference.scope,capture.scope)||!rootSame(reference.resolved,resolved))throw new LocalLyricsError('STALE')
     await frozen(capture.scope);checkSignal(signal)
     const old=catalog.privateLyricsRootRead(identity,'original-capture',rootKey(capture.scope)),current=old?reconcile(old):undefined
+    if (trackId && !old && capture.tracks.some(row => row.trackId === trackId && !row.wholeTrack)) {
+      const existingText = await tracked(capture.scope.libraryId, signal, s => existingLyrics(resolved, trackId, s))
+      checkSignal(signal)
+      if (existingText) return capture.tracks.map(row => ({
+        trackId: row.trackId, fileRevision: row.fileRevision, embedded: row.embedded, lrc: row.lrc,
+        ...(row.trackId === trackId ? { lrc: 'true' as const, existingText } : {}),
+      }))
+    }
     const collected=await tracked(capture.scope.libraryId,signal,s=>inspect(current?.resolved??resolved,s,current?.resources,true,trackId));checkSignal(signal)
     if(!old){
       const record:LocalLyricsRootCaptureRecord={schema:1,kind:'original-capture',datasetId:identity.datasetId,key:rootKey(capture.scope),revision:1,scope:structuredClone(capture.scope),ownerEpoch:options.ownerEpoch,

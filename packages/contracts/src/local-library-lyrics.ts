@@ -32,6 +32,8 @@ export interface LocalLyricsTrackView {
   sources: readonly LocalLyricsSourceResult[]
 }
 export interface LocalLyricsSession {
+  /** 只在单曲已存在同步歌词时提供。只读预览，不作为候选、写入或恢复依据。 */
+  existingText?: string
   sessionId: string; scope: LocalLyricsScope; state: 'querying' | 'ready' | 'cancelled' | 'stale'
   tracks: readonly LocalLyricsTrackView[]; candidates: readonly LocalLyricsCandidate[]
   /** 原accepted记录的安全回显；冷恢复查询这些原id，不重建或重发计划。 */

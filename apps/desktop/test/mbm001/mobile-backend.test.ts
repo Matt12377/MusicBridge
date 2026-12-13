@@ -75,6 +75,8 @@ function fixture(t: TestContext, count = 3) {
     datasetId: string; ownerEpoch: string; revision: string; hostCurrent: boolean;
     stored: MobileSealedState; saves: number; selected: boolean; selectionRevision: string; selectedBytes: Uint8Array;
     afterResize: (() => void) | null;
+    transientArt?: number;
+    onArtworkBusy?: () => void;
     malformedCatalog: ((value: MobileOwnerCatalogSnapshot) => MobileOwnerPrivateResult) | null;
     unavailableTracks: Set<string>;
     loadFailure: MobileAuthPersistenceError | MobileServiceError | null;
@@ -108,6 +110,11 @@ function fixture(t: TestContext, count = 3) {
         result = { kind: 'saved', datasetId: request.datasetId, revision: state.stored.revision, commitId: state.stored.commitId };
       }
     } else if (request.kind === 'artwork') {
+      if (state.transientArt) {
+        state.transientArt--;
+        state.onArtworkBusy?.();
+        return { kind: 'mobile-error', status: 503, code: 'BUSY', retryable: true, retryAfterMs: 150, outcome: null };
+      }
       assert.equal(request.request.serverId, IDS.server);
       result = !state.selected || request.request.artworkId !== ARTWORK ? failure(404, 'INVALID_REQUEST')
         : { datasetId: state.datasetId, ownerEpoch: state.ownerEpoch, libraryRevision: state.revision,
@@ -451,6 +458,30 @@ test('001 Main显式all/netease给503有限错误且零目录投递，省略来�
     const reply = await dispatch(f, 'listTracks', { token: p.tokens.accessToken, query }); await beforeSend(reply);
     assert.equal(readBody('listTracks', reply).items.every(value => value.source === 'local'), true);
   }
+});
+
+test('001 仅对明确短暂繁忙的本地封面重试一次，成功仍核对发送前版本', async t => {
+  const f = fixture(t), p = await paired(f);
+  const read = () => dispatch(f, 'getArtwork', { token: p.tokens.accessToken });
+  const reads = () => f.calls.filter(call => call.kind === 'artwork').length;
+  f.state.transientArt = 1;
+  const reply = await read();
+  await beforeSend(reply);
+  assert.equal(reads(), 3);
+  f.state.transientArt = 2;
+  await assert.rejects(read(), safeError(503, 'BUSY', true));
+  assert.equal(reads(), 5);
+  assert.equal(f.resizeCalls.length, 1);
+});
+
+test('001 手机在封面繁忙等待中取消，停止重试且不生成缩图', async t => {
+  const f = fixture(t), p = await paired(f), controller = new AbortController();
+  f.state.transientArt = 1;
+  f.state.onArtworkBusy = () => { setImmediate(() => controller.abort()); };
+  await assert.rejects(dispatch(f, 'getArtwork', { token: p.tokens.accessToken, signal: controller.signal }),
+    safeError(503, 'BUSY'));
+  assert.equal(f.calls.filter(call => call.kind === 'artwork').length, 1);
+  assert.equal(f.resizeCalls.length, 0);
 });
 
 test('001 Main选图只用已保存selection，96/256/512及默认尺寸均复制实际缩图端口输出', async t => {

@@ -2,7 +2,7 @@ import { fixtureTemporaryRoot, isFixturePath } from '../../../../scripts/ci/test
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createCollectionRepository } from '../../src/collection/repository.js';
 import { createLocalScanCoordinator } from '../../src/collection/local-scan-coordinator.js';
@@ -32,7 +32,7 @@ function admission(datasetId: string) {
   return { gate, port };
 }
 
-async function fixture(t: TestContext, options: { covers?: boolean; blockAfter?: number; deferAbort?: boolean } = {}) {
+async function fixture(t: TestContext, options: { cueReader?: import('../../src/library/cue-sidecar-reader.js').CueSidecarReader; response?: (relative: string) => MetadataReadResult; covers?: boolean; blockAfter?: number; deferAbort?: boolean } = {}) {
   const temporary = process.env.TMPDIR; assert.ok(temporary && path.isAbsolute(temporary));
   if(process.platform==='darwin')assert.ok(temporary==='/Volumes/LifeWeave/Developer/CommandLine/tmp/' || temporary===fixtureTemporaryRoot()
     || isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
@@ -60,17 +60,17 @@ async function fixture(t: TestContext, options: { covers?: boolean; blockAfter?:
       }, { once: true }));
     }
     if (signal?.aborted) return { status: 'failure', code: 'CANCELLED', readEvidence: null };
-    const value = metadata();
+    const value = options.response?.(input.relative) ?? metadata();
     if (value.status === 'ok' && options.covers && input.includeEmbeddedArtwork !== false)
       value.coverEvidence = [{ mime: 'image/png', bytes: 32, sha256: 'a'.repeat(64), evidence: 'encoded-bytes-magic-and-digest' }];
     return value;
   }, async close() {} };
-  let coordinator = createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, projection: admitted.port });
+  let coordinator = createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, ...(options.cueReader ? {cueReader: options.cueReader} : {}), projection: admitted.port });
   t.after(async () => { releaseQuiet(); await coordinator.close(); admitted.gate.close(); repository.close(); });
   async function reopen() {
     await coordinator.close(); admitted.gate.close(); repository.close();
     repository = createCollectionRepository({ filePath: file }); repository.localCatalog.roots(); admitted = admission(datasetId); blocked = false;
-    coordinator = createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, projection: admitted.port });
+    coordinator = createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, ...(options.cueReader ? {cueReader: options.cueReader} : {}), projection: admitted.port });
   }
   async function partial() {
     const pending = coordinator.start({ commandId: randomUUID(), libraryRootId: root.id, expectedRootRevision: root.revision });
@@ -180,6 +180,23 @@ test('V4：并发前台目录读先等扫描真实quiet，整个异步读及最�
   assert.equal(completed.jobId, partial.jobId); assert.equal(completed.phase, 'completed'); assert.equal(completed.progress.accepted, '40');
 });
 
+test('V4：索引准备后短读不会缩短手机重试窗口，窗口结束后自动续扫同一任务', { timeout: 30_000 }, async t => {
+  const f = await fixture(t), partial = await f.partial(), coordinator = f.coordinator();
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  await coordinator.privateWithForegroundRead(async () => {}, 15_000);
+  now += 1_000;
+  await coordinator.privateWithForegroundRead(async () => {});
+  now += 10_000;
+  f.unblock();
+  await coordinator.privateRecoverAvailable();
+  assert.equal(coordinator.get(partial.jobId).phase, 'paused');
+  now += 4_001;
+  await coordinator.privateRecoverAvailable();
+  await coordinator.privateWait(partial.jobId);
+  assert.equal(coordinator.get(partial.jobId).phase, 'completed');
+});
+
 test('V4：前台目录读等待先入场的人工控制，且不自动恢复人工暂停', { timeout: 30_000 }, async t => {
   const f = await fixture(t, { deferAbort: true }), partial = await f.partial(), coordinator = f.coordinator();
   await f.readBlocked;
@@ -259,4 +276,71 @@ test('V4：前台读失败也归还hold，短静默后仅恢复原系统暂停�
   const calls = f.calls(); await coordinator.privateRecoverAvailable(); assert.equal(f.calls(), calls);
   now += 5_001; f.unblock(); await coordinator.privateRecoverAvailable(); await coordinator.privateWait(paused.jobId);
   assert.equal(coordinator.get(paused.jobId).phase, 'completed'); assert.equal(coordinator.get(paused.jobId).progress.accepted, '40');
+});
+
+
+test('拒收后同签名恢复也持久化标签；只重试一次超时，保留其他有效字段和原始音频', { timeout: 30_000 }, async t => {
+  const calls = new Map<string,number>();
+  const f = await fixture(t, { response(relative) {
+    const n = (calls.get(relative) ?? 0) + 1; calls.set(relative,n);
+    if (relative === 'album/0.wav' && n <= 2 || relative === 'album/1.wav' && n === 1)
+      return { status:'failure',code:'TIMEOUT',readEvidence:null };
+    if (relative === 'album/3.wav') return {status:'failure',code:'UNSUPPORTED',readEvidence:null};
+    const item = metadata(); assert.equal(item.status,'ok');
+    item.fields = relative === 'album/2.wav'
+      ? { title:'原有标题',album:'https://invalid.example/ad',artist:'艺人\r\n甲', artists:['艺人\r\n甲'] }
+      : { title:'恢复曲名',album:'合成专辑',artist:'恢复艺人' };
+    return item;
+  } });
+  f.unblock();
+  const scan = async () => {
+    const c = f.coordinator();
+    const job = c.start({commandId:randomUUID(),libraryRootId:f.root.id,expectedRootRevision:f.root.revision});
+    await c.privateWait(job.jobId);assert.equal(c.get(job.jobId).phase,'completed');
+  };
+  await scan();
+  assert.equal(calls.get('album/0.wav'),2);assert.equal(calls.get('album/1.wav'),2);assert.equal(calls.get('album/3.wav'),1);
+  const state = (i:number) => f.repository().localScan.privateFileState(f.root.id,'album/'+i+'.wav')!.value;
+  assert.equal(state(0).outcome,'rejected');assert.equal(state(1).outcome,'accepted');
+  assert.equal(state(2).outcome,'accepted');
+  const safe=f.repository().localCatalog.trackDetail(state(2).trackId!).metadata.raw;
+  assert.equal(safe.title,'原有标题');assert.equal(safe.artist,'艺人 甲');assert.equal(safe.album,undefined);
+  const originalTrack=state(1).trackId;
+  await scan();await f.reopen();
+  assert.equal(state(0).outcome,'accepted');assert.equal(state(1).trackId,originalTrack);
+  const restored=f.repository().localCatalog.trackDetail(state(0).trackId!).metadata.raw;
+  assert.equal(restored.title,'恢复曲名');assert.equal(restored.artist,'恢复艺人');
+  assert.equal(calls.get('album/1.wav'),2);
+  assert.equal(calls.get('album/0.wav'),3);
+  assert.equal(calls.get('album/3.wav'),2);
+});
+
+test('同目录 CUE 仅在唯一等价文件名下接受 NFC/NFD，复查真实路径且不猜发行版本', async t => {
+  let body='', attempts=0;
+  const f=await fixture(t,{cueReader:{
+    async read() {
+      if (++attempts === 1) return {status:'failure',code:'TIMEOUT'};
+      return {status:'ok',bytes:Buffer.from(body),readCalls:1};
+    },
+    async close() {}
+  }});
+  f.unblock();
+  const dir=path.join(f.media,'album');
+  await writeFile(path.join(dir,'ことば.wav'),'合成音频',{flag:'wx'});
+  const disk=(await readdir(dir)).find(s=>s.normalize('NFC')==='ことば.wav')!;
+  const other=disk.normalize('NFC')===disk?disk.normalize('NFD'):disk.normalize('NFC');
+  assert.notEqual(disk,other);
+  body='FILE "'+other+'" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n';
+  const cue=path.join(dir,'test.cue');
+  const scan=async()=>{
+    await writeFile(cue,body);
+    const c=f.coordinator();
+    const j=c.start({commandId:randomUUID(),libraryRootId:f.root.id,expectedRootRevision:f.root.revision});
+    await c.privateWait(j.jobId);assert.equal(c.get(j.jobId).phase,'completed');
+    return f.repository().localScan.privateCueSnapshot(f.root.id,'album/test.cue')!.item;
+  };
+  const initial=await scan();assert.equal(initial.outcome,'accepted');assert.equal(attempts,2);
+  assert.equal(initial.result!.tracks[0]!.assetReference.relative,'album/'+disk);
+  body=body.replace(other,'ことば (別版).wav');
+  assert.equal((await scan()).failureCode,'UNBOUND_FILE');
 });

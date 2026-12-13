@@ -37,6 +37,8 @@ import {
   type MediaAutoPipelineState,
 } from '@music-bridge/contracts';
 
+import { ScanFollowup, scanStatus, type ScanEntry, type ScanScope } from './scan-followup.js';
+
 const DEFAULT_MODEL_ID = 'clap-music-speech-fp16-v1';
 const HOST_HW = buildHostWorkerPresets(os.cpus().length);
 const HOST_MEMORY_GB = Math.max(1, Math.round(os.totalmem() / (1024 ** 3)));
@@ -56,9 +58,9 @@ export interface BackgroundEngineExternalProbes {
   getArtworkQueueStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlArtworkQueue?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getDurationScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlDurationScan?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
+  controlDurationScan?: (action: BackgroundTaskControlAction, scope?: ScanScope) => Promise<BackgroundTaskControlProbeResult>;
   getLoudnessScanStatus?: () => Partial<BackgroundTaskSnapshot> | null;
-  controlLoudnessScan?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
+  controlLoudnessScan?: (action: BackgroundTaskControlAction, scope?: ScanScope) => Promise<BackgroundTaskControlProbeResult>;
   getLyricsBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
   controlLyricsBatch?: (action: BackgroundTaskControlAction) => Promise<BackgroundTaskControlProbeResult>;
   getCueSplitBatchStatus?: () => Partial<BackgroundTaskSnapshot> | null;
@@ -79,9 +81,12 @@ export interface BackgroundEngineExternalProbes {
   reloadAudioIndex?: () => Promise<void> | void;
   isHiResPlaybackActive?: () => boolean;
   isAcousticsMeasurementActive?: () => boolean;
-  runSafeAutoRules?: () => Promise<{ appliedTotal: number; appliedRules: string[]; summary: string }> | { appliedTotal: number; appliedRules: string[]; summary: string };
-  startPrivateArtworkBatch?: () => Promise<boolean> | boolean;
-  startPrivateLyricsBatch?: () => Promise<boolean> | boolean;
+  isMediaBusy?: () => boolean;
+  automaticEnabled?: () => boolean;
+  onlineAllowed?: () => boolean;
+  runSafeAutoRules?: (scope?: ScanScope) => Promise<{ appliedTotal: number; appliedRules: string[]; summary: string }> | { appliedTotal: number; appliedRules: string[]; summary: string };
+  startPrivateArtworkBatch?: (scope?: ScanScope, localOnly?: boolean) => Promise<boolean> | boolean;
+  startPrivateLyricsBatch?: (scope?: ScanScope) => Promise<boolean> | boolean;
   getAutoPipelinePendingCounts?: () => {
     rulesPending: number;
     durationMissing: number;
@@ -170,7 +175,7 @@ export class BackgroundEngineManager {
   private autoPipelineTrigger: 'manual' | 'post-scan' | null = null;
   private autoPipelineCurrentStage: MediaAutoPipelineStageId | null = null;
   private autoPipelineStages: MediaAutoPipelineStageSnapshot[] = BackgroundEngineManager.createInitialPipelineStages();
-  private autoPipelineSummary = '手动点击「扫描新歌」后将自动串联 6 步零写盘流水线，也可随时一键补齐未就绪项';
+  private autoPipelineSummary = '扫描发现新曲或变更后，空闲时自动补齐资料';
   private autoPipelineStartedAt: number | undefined;
   private autoPipelineFinishedAt: number | undefined;
   private autoPipelineAbort = false;
@@ -181,7 +186,7 @@ export class BackgroundEngineManager {
 
   private static createInitialPipelineStages(): MediaAutoPipelineStageSnapshot[] {
     return [
-      { id: 'rules-normalize', label: '基础标签与流派规整', description: '乱码还原、艺人合并、缺失标签、版本首选与本地流派（纯覆盖层）', state: 'pending' },
+      { id: 'rules-normalize', label: '基础标签与流派规整', description: '核对艺人、标签、发行标记和流派，保留不同版本', state: 'pending' },
       { id: 'duration-scan', label: '精确时长与采样率扫头', description: '仅读前 64KB 文件头，补全时长与采样率', state: 'pending' },
       { id: 'loudness-scan', label: '响度分析 (EBU R128)', description: '只读计算音量归一化与动态范围', state: 'pending' },
       { id: 'acoustic-index', label: '声学向量与 9×55 流派索引', description: '原生 CoreML ANE 只算新歌，不重算旧库', state: 'pending' },
@@ -346,7 +351,7 @@ export class BackgroundEngineManager {
   /** BG01: 将声学测量让行信号真实下发到原生子进程（SIGSTOP / SIGCONT），尊重人工暂停优先权。 */
   public syncAcousticYieldState(): boolean {
     const shouldYield = Boolean(
-      this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.(),
+      this.probes.isMediaBusy?.() || (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()),
     );
     const worker = this.activeWorker;
     if (!worker) {
@@ -358,7 +363,7 @@ export class BackgroundEngineManager {
         try {
           if (worker.kill('SIGSTOP')) {
             this.acousticYieldPaused = true;
-            this.acousticDetail = '听音室声学测量进行中，已真实暂停声学索引进程让行';
+            this.acousticDetail = this.probes.isAcousticsMeasurementActive?.() ? '测量进行中，已暂停声学索引' : '前台使用中，已暂停声学索引';
             return true;
           }
         } catch {
@@ -373,7 +378,7 @@ export class BackgroundEngineManager {
       if (!this.acousticPausedByUser && this.acousticTaskState === 'running') {
         try {
           worker.kill('SIGCONT');
-          this.acousticDetail = '声学测量已结束，已恢复声学索引任务';
+          this.acousticDetail = '已恢复声学索引任务';
           return true;
         } catch {
           // ignore
@@ -504,7 +509,7 @@ export class BackgroundEngineManager {
       this.buildTaskRow('sacd-extract', 'SACD 母盘 DSF 提取', '保留 .iso 母盘并提取 2.0 立体声 .dsf', this.probes.getSacdExtractStatus?.(), now),
     ];
 
-    const completedStages = this.autoPipelineStages.filter(s => s.state === 'completed' || s.state === 'skipped').length;
+    const completedStages = this.autoPipelineStages.filter(s => s.state === 'completed').length;
     const autoPipeline: MediaAutoPipelineSnapshot = {
       state: this.autoPipelineState,
       trigger: this.autoPipelineTrigger,
@@ -625,10 +630,10 @@ export class BackgroundEngineManager {
         this.acousticPausedByUser = false;
         if (this.activeWorker && this.acousticTaskState === 'paused') {
           this.acousticTaskState = 'running';
-          if (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()) {
+          if (this.probes.isMediaBusy?.() || (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.())) {
             // 测量仍在进行中：保持进程 SIGSTOP 并转入真实让行态，待测量结束后自动恢复
             this.acousticYieldPaused = true;
-            this.acousticDetail = '已解除手动暂停，因声学测量进行中继续保持让行';
+            this.acousticDetail = '已解除手动暂停，等待前台空闲';
           } else {
             this.acousticYieldPaused = false;
             this.activeWorker.kill('SIGCONT');
@@ -884,7 +889,7 @@ export class BackgroundEngineManager {
    * Launch native `mousa-acoustic-worker` to incrementally index newly imported tracks
    * into `recommendations-index` using CoreML ANE + Accelerate DSP (zero Python!).
    */
-  public async triggerIncrementalIndex(params?: { maxTracks?: number; remapLegacyGenresOnly?: boolean }): Promise<{
+  public async triggerIncrementalIndex(params?: { tracks?: ReadonlySet<string>; maxTracks?: number; remapLegacyGenresOnly?: boolean }): Promise<{
     started: boolean;
     pendingCount: number;
     message: string;
@@ -894,7 +899,7 @@ export class BackgroundEngineManager {
     const pendingCount = snap.acousticModel.pendingTrackCount;
     const bin = this.getWorkerBinaryPath();
 
-    if (this.acousticTaskState === 'running') {
+    if (this.activeWorker || this.acousticTaskState === 'running' || this.acousticTaskState === 'paused') {
       return { started: false, pendingCount, message: '声学增量索引已在运行中' };
     }
     if (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()) {
@@ -910,6 +915,7 @@ export class BackgroundEngineManager {
     const workers = this.getEffectiveWorkerCount();
     const args = [
       '--index-incremental',
+      ...(params?.tracks ? ['--track-ids-stdin'] : []),
       '--data-dir', this.dataDir,
       '--model-dir', this.modelInstallDir,
       '--workers', String(workers),
@@ -927,7 +933,9 @@ export class BackgroundEngineManager {
     this.acousticDetail = '原生 CoreML 声学引擎启动中…';
     this.emitChanged(true);
 
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    child.stdin.on('error', () => { /* 提前退出时由 close 汇报，避免 EPIPE 中断主进程 */ });
+    child.stdin.end(params?.tracks ? JSON.stringify([...params.tracks]) : undefined);
     this.activeWorker = child;
     this.acousticYieldPaused = false;
     this.startYieldWatchTimer();
@@ -936,6 +944,7 @@ export class BackgroundEngineManager {
     let buf = '';
     child.stdout?.on('data', chunk => {
       if (this.syncAcousticYieldState()) this.emitChanged(true);
+      if (this.activeWorker !== child) return;
       buf += String(chunk);
       const lines = buf.split('\n');
       buf = lines.pop() ?? '';
@@ -972,7 +981,7 @@ export class BackgroundEngineManager {
             if (typeof ev.indexed === 'number') {
               this.acousticDetail = ev.indexed > 0
                 ? `本次增量完成 ${ev.indexed.toLocaleString()} 首并已热重载`
-                : '全库本地曲目均已完成声学索引';
+                : '本批未新增声学索引';
             }
             void this.probes.reloadAudioIndex?.();
             this.emitChanged(true);
@@ -989,6 +998,7 @@ export class BackgroundEngineManager {
     let errLog = '';
     child.stderr?.on('data', chunk => { errLog += String(chunk).slice(-1000); });
     child.on('error', err => {
+      if (this.activeWorker !== child) return;
       this.activeWorker = null;
       this.acousticYieldPaused = false;
       this.stopYieldWatchTimer();
@@ -997,12 +1007,13 @@ export class BackgroundEngineManager {
       this.emitChanged(true);
     });
     child.on('close', code => {
+      if (this.activeWorker !== child) return;
       this.activeWorker = null;
       this.acousticYieldPaused = false;
       this.stopYieldWatchTimer();
-      if (code === 0) {
+      if (code === 0 && !this.acousticError) {
         this.acousticTaskState = 'completed';
-        this.acousticDetail = '增量声学索引已完成并热重载';
+        this.acousticDetail ??= '声学索引任务已结束';
         void this.probes.reloadAudioIndex?.();
       } else if (this.acousticTaskState !== 'idle') {
         this.acousticTaskState = 'error';
@@ -1034,50 +1045,137 @@ export class BackgroundEngineManager {
     else delete stage.detail;
   }
 
-  private async waitForStageTask(
-    token: number,
-    isStillRunning: () => boolean,
-    onAbortStop: () => Promise<unknown>,
-  ): Promise<boolean> {
-    while (isStillRunning()) {
-      if (this.autoPipelineAbort || token !== this.autoPipelineRunToken) {
-        try { await onAbortStop(); } catch { /* ignore */ }
-        return false;
+  private followup?: ScanFollowup;
+  private followupTimer?: ReturnType<typeof setInterval>;
+  private checking = false;
+  private pendingScans: ScanEntry[] = [];
+  private activeBatch: ScanEntry[] = [];
+  private owned: {id: BackgroundTaskId; status: () => Partial<BackgroundTaskSnapshot> | null | undefined; started?: number | undefined} | null = null;
+  private stopping = false;
+
+  public watchScans(database: string, dataset: string, interval = 6000): void {
+    if (this.followup || !dataset) return;
+    this.followup = new ScanFollowup(database,dataset);
+    void this.checkScans();
+    this.followupTimer = setInterval(() => { void this.checkScans(); },interval);
+    this.followupTimer.unref();
+  }
+
+  public hasMediaBatch(): boolean {
+    return this.autoPipelineState === 'running' || this.autoPipelineState === 'armed_after_scan';
+  }
+
+  public scanActivity(): Partial<BackgroundTaskSnapshot> {
+    if (!this.followup) return {state:'idle',canStart:true};
+    try { return scanStatus(this.followup.read()); }
+    catch { return {state:'unavailable', detail:'暂时无法读取扫描进度'}; }
+  }
+
+  private async checkScans(): Promise<void> {
+    const monitor = this.followup;
+    if (!monitor || this.checking || this.stopping || this.autoPipelineState === 'running') return;
+    this.checking = true;
+    const token = this.autoPipelineRunToken;
+    const cancelled = () => token !== this.autoPipelineRunToken || !this.followup;
+    try {
+      const {pending, running, ready} = monitor.poll();
+      this.pendingScans = pending;
+      if (!pending.length) {
+        if (this.autoPipelineState === 'armed_after_scan') {
+          this.autoPipelineState = 'idle';
+          this.autoPipelineSummary = '扫描范围已变更，已取消本批处理';
+          this.emitChanged(true);
+        }
+        return;
       }
-      await new Promise<void>(resolve => setTimeout(resolve, this.pipelinePollMs));
-    }
-    if (this.autoPipelineAbort || token !== this.autoPipelineRunToken) {
-      return false;
-    }
-    return true;
+      const enabled = this.probes.automaticEnabled?.() !== false;
+      if (enabled && (running || !ready || this.probes.isMediaBusy?.())) {
+        const title = running ? '等待各音乐目录扫描结束' : this.probes.isMediaBusy?.() ? '等待播放或测量结束' : '正在核对本批扫描结果';
+        if (this.autoPipelineState !== 'armed_after_scan' || this.autoPipelineSummary !== title) {
+          this.autoPipelineState = 'armed_after_scan';
+          this.autoPipelineTrigger = 'post-scan';
+          this.autoPipelineStartedAt = this.autoPipelineFinishedAt = undefined;
+          this.autoPipelineStages = BackgroundEngineManager.createInitialPipelineStages();
+          this.autoPipelineSummary = title;
+          this.emitChanged(true);
+        }
+        return;
+      }
+      if (!ready) return;
+      const scope = enabled ? await monitor.delta(pending,() => cancelled() || !!this.probes.isMediaBusy?.()) : undefined;
+      if (cancelled() || scope === null) return;
+      const now = monitor.poll();
+      if (!now.ready || now.running || this.probes.isMediaBusy?.()) return;
+      const failed = pending.filter(j => j.phase !== 'completed').length;
+      if (!scope?.tracks.size || this.probes.automaticEnabled?.() === false) {
+        monitor.commit(pending);
+        this.pendingScans = [];
+        this.autoPipelineTrigger = 'post-scan';
+        this.autoPipelineState = failed ? 'error' : 'completed';
+        this.autoPipelineStages = BackgroundEngineManager.createInitialPipelineStages();
+        this.autoPipelineFinishedAt = Date.now();
+        this.autoPipelineSummary = failed ? '有 ' + failed + ' 个扫描未成功，未启动资料补齐'
+          : enabled ? '未发现新增或变更曲目，本次无需处理' : '自动识别已关闭，未启动资料补齐';
+        for (const stage of this.autoPipelineStages) this.setPipelineStage(stage.id,'skipped',this.autoPipelineSummary);
+        this.emitChanged(true);
+        return;
+      }
+      this.activeBatch = pending;
+      this.pendingScans = [];
+      this.startRun('post-scan',scope);
+    } catch {
+      if (!cancelled() && this.autoPipelineState !== 'error') {
+        this.autoPipelineState = 'error';
+        this.autoPipelineSummary = '扫描记录暂时不可用，保留进度并自动重试';
+        this.emitChanged(true);
+      }
+    } finally { this.checking = false; }
+  }
+
+  private stageBusy(status?: Partial<BackgroundTaskSnapshot> | null) {
+    return status?.state === 'running' || status?.state === 'yielding' || status?.state === 'paused';
   }
 
   public async controlAutoPipeline(
     action: MediaAutoPipelineAction,
     triggerSource: 'manual' | 'post-scan' = 'manual',
   ): Promise<{ ok: boolean; action: MediaAutoPipelineAction; message: string }> {
+    if (this.stopping) return {ok:false,action,message:'正在结束上一次处理'};
     if (action === 'stop') {
+      this.stopping = true;
       this.autoPipelineAbort = true;
-      this.autoPipelineRunToken += 1;
+      this.autoPipelineRunToken++;
       this.clearScanCompletionWatcher();
-      const activeStage = this.autoPipelineCurrentStage;
-      if (activeStage === 'duration-scan') await this.controlTask('duration-scan', 'stop').catch(() => undefined);
-      else if (activeStage === 'loudness-scan') await this.controlTask('loudness-scan', 'stop').catch(() => undefined);
-      else if (activeStage === 'acoustic-index') await this.controlTask('acoustic-index', 'stop').catch(() => undefined);
-      else if (activeStage === 'artwork-batch') await this.controlTask('artwork-queue', 'stop').catch(() => undefined);
-      else if (activeStage === 'lyrics-batch') await this.controlTask('lyrics-batch', 'stop').catch(() => undefined);
-      if (activeStage) {
-        this.setPipelineStage(activeStage, 'stopped', '已手动停止');
-      }
+      const owned = this.owned;
+      this.owned = null;
+      let ok = true;
+      try {
+        if (owned) {
+          const status = owned.status();
+          if (this.stageBusy(status) && status?.startedAt === owned.started) {
+            ok = (await this.controlTask(owned.id,'stop')).ok;
+          }
+        }
+        // 用户停止只确认本次已知扫描，不会吞掉停止期间刚完成的新扫描。
+        const entries = this.activeBatch.length ? this.activeBatch : this.pendingScans;
+        if (entries.length) this.followup?.commit(entries);
+      } catch { ok = false; }
+      this.activeBatch = this.pendingScans = [];
+      if (this.autoPipelineCurrentStage) this.setPipelineStage(this.autoPipelineCurrentStage, ok ? 'stopped':'error', ok ? '已手动停止':'未能确认停止');
       this.autoPipelineCurrentStage = null;
-      this.autoPipelineState = 'stopped';
+      this.autoPipelineState = ok ? 'stopped' : 'error';
       this.autoPipelineFinishedAt = Date.now();
-      this.autoPipelineSummary = '已停止自动后台流水线（已完成步骤的结果均已保留）';
+      this.autoPipelineSummary = ok ? '本批已停止，保留已完成的结果' : '未能确认停止，请检查单项任务';
+      this.stopping = false;
       this.emitChanged(true);
-      return { ok: true, action, message: '已停止自动后台流水线' };
+      return {ok, action, message:this.autoPipelineSummary};
     }
 
     if (action === 'arm-after-scan') {
+      if (this.followup) {
+        void this.checkScans();
+        return {ok:true,action,message:'已由媒体处理中心跟踪各目录扫描'};
+      }
       if (this.autoPipelineState === 'running') {
         return { ok: true, action, message: '自动流水线已在运行中' };
       }
@@ -1086,7 +1184,7 @@ export class BackgroundEngineManager {
       this.autoPipelineTrigger = 'post-scan';
       this.autoPipelineStages = BackgroundEngineManager.createInitialPipelineStages();
       this.autoPipelineCurrentStage = null;
-      this.autoPipelineSummary = '等待本次手动扫描完成后，自动静默执行 6 步零写盘处理流水线…';
+      this.autoPipelineSummary = '扫描结束后自动核对变更';
       this.scanCompletionArmedAt = Date.now();
       this.scanCompletionSeenRunning = this.probes.getLibraryScanStatus?.()?.state === 'running';
       this.emitChanged(true);
@@ -1108,8 +1206,8 @@ export class BackgroundEngineManager {
         }
         if (this.scanCompletionSeenRunning || (phase === 'completed' && elapsed >= 3_500) || elapsed >= 6 * 3_600_000) {
           this.clearScanCompletionWatcher();
-          if (elapsed < 6 * 3_600_000) {
-            void this.controlAutoPipeline('start', 'post-scan');
+          if (phase === 'completed' && elapsed < 6 * 3_600_000) {
+            this.startRun('post-scan');
           } else {
             this.autoPipelineState = 'idle';
             this.emitChanged(true);
@@ -1121,217 +1219,146 @@ export class BackgroundEngineManager {
       return { ok: true, action, message: '已挂接扫描完成自动流水线，扫描结束后将自动补齐新歌' };
     }
 
-    // action === 'start'
-    if (this.autoPipelineState === 'running') {
-      return { ok: false, action, message: '后台自动流水线正在运行中' };
+    if (this.autoPipelineState === 'running' || this.autoPipelineState === 'armed_after_scan') {
+      return {ok:false,action,message:'已有自动处理任务，请先等待本批结束'};
     }
+    this.startRun(triggerSource);
+    return {ok:true,action,message:'已启动后台资料补齐，原始音乐保持只读'};
+  }
 
+  private startRun(trigger: 'manual'|'post-scan', scope?: ScanScope): void {
     this.clearScanCompletionWatcher();
     this.autoPipelineAbort = false;
     const token = ++this.autoPipelineRunToken;
     this.autoPipelineState = 'running';
-    this.autoPipelineTrigger = triggerSource;
+    this.autoPipelineTrigger = trigger;
     this.autoPipelineStages = BackgroundEngineManager.createInitialPipelineStages();
     this.autoPipelineStartedAt = Date.now();
     this.autoPipelineFinishedAt = undefined;
-    this.autoPipelineSummary = triggerSource === 'post-scan'
-      ? '扫描已完成，正在自动串联 6 步零写盘流水线…'
-      : '正在按顺序运行 6 步零写盘自动流水线…';
+    this.autoPipelineSummary = scope ? '正在处理本批 ' + scope.tracks.size + ' 首变更曲目' : '正在核对曲库资料';
     this.emitChanged(true);
-
-    void this.runAutoPipelineAsync(token);
-    return { ok: true, action, message: '已启动 6 步后台自动处理流水线（绝不改写 NAS 原文件）' };
+    void this.runAutoPipelineAsync(token,scope);
   }
 
-  private async runAutoPipelineAsync(token: number): Promise<void> {
-    const checkAborted = () => this.autoPipelineAbort || token !== this.autoPipelineRunToken;
-    try {
-      // Stage 1: 基础规则覆盖层自动规整（纯覆盖层可撤回，秒级完成）
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'rules-normalize';
-      this.setPipelineStage('rules-normalize', 'running', '正在检查乱码、艺人、标签、版本与本地流派…');
-      this.autoPipelineSummary = '步骤 1/6：基础标签、艺人、版本与本地流派自动规整…';
-      this.emitChanged(true);
-      if (this.probes.runSafeAutoRules) {
-        const res = await this.probes.runSafeAutoRules();
-        this.setPipelineStage(
-          'rules-normalize',
-          res.appliedTotal > 0 ? 'completed' : 'skipped',
-          res.summary,
-        );
-      } else {
-        this.setPipelineStage('rules-normalize', 'skipped', '当前环境未挂载规则服务');
+  private async runAutoPipelineAsync(token:number, scope?:ScanScope): Promise<void> {
+    const stale = () => this.autoPipelineAbort || token !== this.autoPipelineRunToken;
+    const sleep = () => new Promise<void>(resolve => setTimeout(resolve, this.pipelinePollMs));
+    const p = this.probes;
+    const busy = () => p.isMediaBusy?.() || p.isAcousticsMeasurementActive?.();
+    const counts = () => scope ? undefined : p.getAutoPipelinePendingCounts?.();
+    const runTask = async (id:MediaAutoPipelineStageId, task:BackgroundTaskId,
+      status:() => Partial<BackgroundTaskSnapshot> | null | undefined, begin:() => Promise<boolean>) => {
+      const initial = status();
+      if (!initial) { this.setPipelineStage(id,'skipped','模块未就绪'); return; }
+      if (this.stageBusy(initial)) { this.setPipelineStage(id,'skipped','已有独立任务，未重复启动'); return; }
+      const started = await begin();
+      if (stale()) return;
+      let current = status();
+      if (!started) {
+        this.setPipelineStage(id,current?.state === 'error' ? 'error' : 'skipped',current?.error ?? '未启动，暂无符合条件的项目或服务不可用');
+        return;
       }
-      this.emitChanged(true);
-
-      // Stage 2: 精确时长与采样率扫头（64KB 只读）
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'duration-scan';
-      const pendingBeforeDuration = this.probes.getAutoPipelinePendingCounts?.();
-      const durationNeed = pendingBeforeDuration ? pendingBeforeDuration.durationMissing > 0 : true;
-      if (!durationNeed) {
-        this.setPipelineStage('duration-scan', 'skipped', '全部曲目时长已就绪');
-      } else {
-        this.setPipelineStage('duration-scan', 'running', '正在只读扫描 64KB 音频头…');
-        this.autoPipelineSummary = '步骤 2/6：精确时长与采样率扫头…';
-        this.emitChanged(true);
-        const started = await this.controlTask('duration-scan', 'start');
-        if (started.ok) {
-          const ok = await this.waitForStageTask(
-            token,
-            () => this.probes.getDurationScanStatus?.()?.state === 'running',
-            () => this.controlTask('duration-scan', 'stop'),
-          );
-          if (!ok) return;
-          const st = this.probes.getDurationScanStatus?.();
-          this.setPipelineStage('duration-scan', st?.state === 'error' ? 'error' : 'completed', st?.error ?? '时长扫头已完成');
-        } else {
-          this.setPipelineStage('duration-scan', 'skipped', started.message ?? '无需扫描');
+      const startedAt = current?.startedAt;
+      this.owned = {id:task,status,started:startedAt};
+      const summary = this.autoPipelineSummary;
+      while (this.stageBusy(current)) {
+        const message = busy() ? '播放或测量优先，等待空闲继续' : current?.state === 'paused' ? '单项任务已暂停，等待恢复' : summary;
+        if (this.autoPipelineSummary !== message) { this.autoPipelineSummary = message; this.emitChanged(true); }
+        await sleep();
+        if (stale()) return;
+        current = status();
+        if (current?.startedAt !== startedAt) { this.setPipelineStage(id,'stopped','任务已更换'); return; }
+      }
+      if (current?.state === 'completed') {
+        this.setPipelineStage(id,current.total === 0 ? 'skipped' : 'completed',current.detail ?? (current.total === 0 ? '无待处理项目' : '本次任务已结束'));
+      } else if (current?.state === 'idle') this.setPipelineStage(id,'stopped', current.detail ?? '单项任务已停止');
+      else this.setPipelineStage(id,'error',current?.error ?? current?.detail ?? '未收到任务完成结果');
+    };
+    for (const [index,stage] of this.autoPipelineStages.entries()) {
+      if (stale()) return;
+      const id = this.autoPipelineCurrentStage = stage.id;
+      try {
+        while (busy() || (this.followup && ['running','paused','unavailable'].includes(this.scanActivity().state ?? ''))) {
+          const msg = '等待播放、测量或曲库扫描结束';
+          if (this.autoPipelineSummary !== msg) { this.autoPipelineSummary = msg; this.emitChanged(true); }
+          await sleep();
+          if (stale()) return;
         }
-      }
-      this.emitChanged(true);
-
-      // Stage 3: 响度分析 (EBU R128)
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'loudness-scan';
-      const pendingBeforeLoudness = this.probes.getAutoPipelinePendingCounts?.();
-      const loudnessNeed = pendingBeforeLoudness ? pendingBeforeLoudness.loudnessPending > 0 : false;
-      if (!loudnessNeed) {
-        this.setPipelineStage('loudness-scan', 'skipped', '响度分析已全部覆盖');
-      } else {
-        this.setPipelineStage('loudness-scan', 'running', '正在并行分析 EBU R128 响度…');
-        this.autoPipelineSummary = '步骤 3/6：EBU R128 响度分析…';
+        this.setPipelineStage(id,'running','正在处理本批曲目');
+        this.autoPipelineSummary = '第 ' + (index+1) + '/' + this.autoPipelineStages.length + ' 步 · ' + stage.label;
         this.emitChanged(true);
-        const started = await this.controlTask('loudness-scan', 'start');
-        if (started.ok) {
-          const ok = await this.waitForStageTask(
-            token,
-            () => this.probes.getLoudnessScanStatus?.()?.state === 'running',
-            () => this.controlTask('loudness-scan', 'stop'),
-          );
-          if (!ok) return;
-          const st = this.probes.getLoudnessScanStatus?.();
-          this.setPipelineStage('loudness-scan', st?.state === 'error' ? 'error' : 'completed', st?.error ?? '响度分析已完成');
-        } else {
-          this.setPipelineStage('loudness-scan', 'skipped', started.message ?? '无需分析');
+        const skip = (why:string) => this.setPipelineStage(id,'skipped',why);
+        if (scope && p.automaticEnabled?.() === false) { skip('自动识别已关闭'); continue; }
+        switch (id) {
+          case 'rules-normalize': {
+            if (!p.runSafeAutoRules) { skip('未挂载规则服务'); break; }
+            const result = await p.runSafeAutoRules(scope);
+            if (stale()) return;
+            this.setPipelineStage(id,result.appliedTotal ? 'completed':'skipped',result.summary);
+            break;
+          }
+          case 'duration-scan':
+          case 'loudness-scan': {
+            const duration = id === 'duration-scan';
+            const control = duration ? p.controlDurationScan : p.controlLoudnessScan;
+            const status = duration ? p.getDurationScanStatus : p.getLoudnessScanStatus;
+            if (!control || !status) { skip('分析模块不可用'); break; }
+            if (duration && counts()?.durationMissing === 0) { skip('暂无缺失时长'); break; }
+            await runTask(id,id,status,async () => {
+              const result = await control('start',scope);
+              return typeof result === 'boolean' ? result : result.ok;
+            });
+            break;
+          }
+          case 'acoustic-index': {
+            this.refreshInstalledModelState();
+            if (!this.policy.autoIndexNewTracks) { skip('已关闭自动声学索引'); break; }
+            if (this.modelState !== 'ready' || !this.getWorkerBinaryPath()) { skip('未安装模型或声学引擎'); break; }
+            if (!scope && this.getSnapshot().acousticModel.pendingTrackCount <= 0) { skip('暂无待索引曲目'); break; }
+            await runTask(id,id,() => ({state:this.acousticTaskState,
+              ...(this.acousticStartedAt ? {startedAt:this.acousticStartedAt} : {}),
+              ...(this.acousticError ? {error:this.acousticError} : {}),
+              ...(this.acousticDetail ? {detail:this.acousticDetail} : {})}),
+              async () => (await this.triggerIncrementalIndex(scope ? {tracks:scope.tracks} : undefined)).started);
+            break;
+          }
+          case 'artwork-batch':
+          case 'lyrics-batch': {
+            if (id === 'lyrics-batch' && scope && p.onlineAllowed?.() !== true) { skip('未启用联网识别，保留本地资料'); break; }
+            const art = id === 'artwork-batch';
+            const start = art ? p.startPrivateArtworkBatch : p.startPrivateLyricsBatch;
+            const status = art ? p.getArtworkQueueStatus : p.getLyricsBatchStatus;
+            if (!start || !status) { skip('资料服务未就绪'); break; }
+            if (art && counts()?.artworkMissing === 0) { skip('暂无待补封面'); break; }
+            await runTask(id,art ? 'artwork-queue' : id,status,async () => start(scope, !!scope && p.onlineAllowed?.() !== true));
+            break;
+          }
         }
-      }
-      this.emitChanged(true);
-
-      // Stage 4: 声学向量与 9×55 双轴流派增量索引 (CoreML ANE)
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'acoustic-index';
-      this.refreshInstalledModelState();
-      const pendingAcoustic = this.getSnapshot().acousticModel.pendingTrackCount;
-      if (!this.policy.autoIndexNewTracks) {
-        this.setPipelineStage('acoustic-index', 'skipped', '策略已关闭自动声学索引');
-      } else if (this.modelState !== 'ready' || !this.getWorkerBinaryPath()) {
-        this.setPipelineStage('acoustic-index', 'skipped', '未安装 CLAP 模型包或原生 Worker，已跳过');
-      } else if (pendingAcoustic <= 0) {
-        this.setPipelineStage('acoustic-index', 'skipped', '全库声学向量已覆盖');
-      } else {
-        this.setPipelineStage('acoustic-index', 'running', `正在增量索引 ${pendingAcoustic.toLocaleString()} 首新曲目…`);
-        this.autoPipelineSummary = `步骤 4/6：声学向量与双轴流派增量索引（待算 ${pendingAcoustic.toLocaleString()} 首）…`;
-        this.emitChanged(true);
-        const started = await this.triggerIncrementalIndex();
-        if (started.started) {
-          const ok = await this.waitForStageTask(
-            token,
-            () => this.acousticTaskState === 'running' || this.acousticTaskState === 'paused',
-            () => this.controlTask('acoustic-index', 'stop'),
-          );
-          if (!ok) return;
-          this.setPipelineStage(
-            'acoustic-index',
-            this.acousticTaskState === 'error' ? 'error' : 'completed',
-            this.acousticError ?? this.acousticDetail ?? '增量声学索引已完成',
-          );
-        } else {
-          this.setPipelineStage('acoustic-index', 'skipped', started.message);
-        }
-      }
-      this.emitChanged(true);
-
-      // Stage 5: 高置信专辑封面补齐（严格 privateOnly，绝不写 NAS 原目录）
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'artwork-batch';
-      const pendingBeforeArtwork = this.probes.getAutoPipelinePendingCounts?.();
-      const artworkNeed = pendingBeforeArtwork ? pendingBeforeArtwork.artworkMissing > 0 : false;
-      if (!artworkNeed) {
-        this.setPipelineStage('artwork-batch', 'skipped', '缺图专辑已清零');
-      } else if (!this.probes.startPrivateArtworkBatch) {
-        this.setPipelineStage('artwork-batch', 'skipped', '封面批量补齐未挂载');
-      } else {
-        this.setPipelineStage('artwork-batch', 'running', `正在五重验真补齐 ${pendingBeforeArtwork!.artworkMissing} 张缺图（仅写私有库）…`);
-        this.autoPipelineSummary = '步骤 5/6：高置信专辑封面补齐（零写盘私有库）…';
-        this.emitChanged(true);
-        const started = await this.probes.startPrivateArtworkBatch();
-        if (started) {
-          const ok = await this.waitForStageTask(
-            token,
-            () => this.probes.getArtworkQueueStatus?.()?.state === 'running',
-            () => this.controlTask('artwork-queue', 'stop'),
-          );
-          if (!ok) return;
-          const st = this.probes.getArtworkQueueStatus?.();
-          this.setPipelineStage('artwork-batch', st?.state === 'error' ? 'error' : 'completed', st?.error ?? '高置信封面补齐已完成（冷门图留待手动选图）');
-        } else {
-          this.setPipelineStage('artwork-batch', 'skipped', '当前无待补高置信封面');
-        }
-      }
-      this.emitChanged(true);
-
-      // Stage 6: 高置信同步歌词补齐（严格 privateOnly，绝不覆盖 NAS .lrc）
-      if (checkAborted()) return;
-      this.autoPipelineCurrentStage = 'lyrics-batch';
-      const pendingBeforeLyrics = this.probes.getAutoPipelinePendingCounts?.();
-      const lyricsNeed = pendingBeforeLyrics ? pendingBeforeLyrics.lyricsMissing > 0 : false;
-      if (!lyricsNeed) {
-        this.setPipelineStage('lyrics-batch', 'skipped', '人声同步歌词已补齐');
-      } else if (!this.probes.startPrivateLyricsBatch) {
-        this.setPipelineStage('lyrics-batch', 'skipped', '歌词批量补齐未挂载');
-      } else {
-        this.setPipelineStage('lyrics-batch', 'running', `正在五路多源补齐同步歌词（仅存私有库）…`);
-        this.autoPipelineSummary = '步骤 6/6：高置信同步歌词补齐（零写盘私有库）…';
-        this.emitChanged(true);
-        const started = await this.probes.startPrivateLyricsBatch();
-        if (started) {
-          const ok = await this.waitForStageTask(
-            token,
-            () => this.probes.getLyricsBatchStatus?.()?.state === 'running',
-            () => this.controlTask('lyrics-batch', 'stop'),
-          );
-          if (!ok) return;
-          const st = this.probes.getLyricsBatchStatus?.();
-          this.setPipelineStage('lyrics-batch', st?.state === 'error' ? 'error' : 'completed', st?.error ?? st?.detail ?? '同步歌词补齐已完成');
-        } else {
-          this.setPipelineStage('lyrics-batch', 'skipped', '当前无待补同步歌词');
-        }
-      }
-
-      if (checkAborted()) return;
-      const hadError = this.autoPipelineStages.some(s => s.state === 'error');
-      this.autoPipelineCurrentStage = null;
-      this.autoPipelineState = hadError ? 'error' : 'completed';
-      this.autoPipelineFinishedAt = Date.now();
-      this.autoPipelineSummary = hadError
-        ? '自动流水线已结束，个别步骤出现异常，可在下方展开查看'
-        : '6 步后台自动流水线已全部处理完毕（零改写 NAS 原文件）';
-      this.emitChanged(true);
-    } catch (err) {
-      if (checkAborted()) return;
-      if (this.autoPipelineCurrentStage) {
-        this.setPipelineStage(this.autoPipelineCurrentStage, 'error', err instanceof Error ? err.message : String(err));
-      }
-      this.autoPipelineCurrentStage = null;
-      this.autoPipelineState = 'error';
-      this.autoPipelineFinishedAt = Date.now();
-      this.autoPipelineSummary = err instanceof Error ? err.message : '自动流水线运行出错';
-      this.emitChanged(true);
+      } catch {
+        if (stale()) return;
+        this.setPipelineStage(id,'error','本步骤未完成，可在单项任务中核对');
+      } finally { if (!stale()) this.owned = null; }
     }
+    if (stale()) return;
+    const count = (state:MediaAutoPipelineStageSnapshot['state']) => this.autoPipelineStages.filter(s => s.state === state).length;
+    const failed = this.activeBatch.filter(j => j.phase !== 'completed').length;
+    let summary = '完成 ' + count('completed') + ' 步 · 跳过 ' + count('skipped') + ' 步 · 异常 ' + count('error') + ' 步';
+    if (count('stopped')) summary += ' · 中止 ' + count('stopped') + ' 步';
+    if (failed) summary += ' · 另有 ' + failed + ' 个扫描未成功';
+    this.autoPipelineState = count('error') || failed ? 'error' : count('stopped') ? 'stopped' : 'completed';
+    try {
+      if (this.activeBatch.length) this.followup?.commit(this.activeBatch);
+    } catch { this.autoPipelineState = 'error'; summary += ' · 未保存进度'; }
+    this.activeBatch = [];
+    this.autoPipelineCurrentStage = null;
+    this.autoPipelineFinishedAt = Date.now();
+    this.autoPipelineSummary = summary;
+    this.emitChanged(true);
   }
 
   public dispose(): void {
+    clearInterval(this.followupTimer);
+    delete this.followup;
     this.autoPipelineAbort = true;
     this.autoPipelineRunToken += 1;
     this.clearScanCompletionWatcher();

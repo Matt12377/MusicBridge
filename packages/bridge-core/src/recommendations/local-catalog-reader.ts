@@ -1,3 +1,6 @@
+import { foldTraditionalChinese } from '../smart-playlist/engine.js';
+import { matchingStyle, libraryBindings, loadFileEvidence, evidenceFor } from '../governance/catalog-evidence.js';
+import { normalizeRawGenreList, isPrimaryGenreCode, type MousaRecordingLanguage } from '@music-bridge/contracts';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,13 +31,21 @@ export interface LocalCatalogCandidateTrack {
 }
 
 export interface LocalCatalogRelativeHint {
+  isCueSegment?: boolean | undefined;
+  year?: number | undefined;
   title?: string | undefined;
   artists?: readonly string[] | undefined;
   album?: string | undefined;
   durationMs?: number | undefined;
 }
 
+interface RecordingTags {
+  primaryGenre?:string;
+  genreConfidence?:number;
+  explicitLanguage?:MousaRecordingLanguage;
+}
 export interface LocalCatalogRecallPort {
+  recordingTags?(trackId:string):RecordingTags | undefined;
   findByArtists(artistNames: readonly string[], limit: number): LocalCatalogCandidateTrack[];
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
   sampleDeepCuts(limit: number, seedHash: number): LocalCatalogCandidateTrack[];
@@ -441,6 +452,8 @@ export function createReadOnlyLocalCatalogReader(
     isSegment: boolean;
     titleNorm: string;
     artistNorm: string;
+    albumNorm:string;
+    year?:number;
     durationMs?: number;
   }
 
@@ -451,19 +464,30 @@ export function createReadOnlyLocalCatalogReader(
       .replace(/[\s._\-'"`·•,，。!！?？:：;；/\\&()（）[\]【】]+/gu, '')
       .trim();
 
+  // 统一简繁和明确的合唱分隔符。逐位比对完整名单，保留顺序及版本字样。
+  const artistCredit = (names:readonly string[]) => names
+    .flatMap(name=>name.split(/\s*[、，]\s*|\s+&\s+/u))
+    .map(name=>normalizeDisambigText(foldTraditionalChinese(name))).filter(Boolean).join('\0');
+
   let cachedRelativeIndex: {
     trackCount: number;
     fetchedAt: number;
     trackIds: Set<string>;
+    tags: Map<string,RecordingTags>;
     byRelative: Map<string, RelativeIndexCandidate[]>;
   } | null = null;
 
+  // 同一轮同步选歌容许数千次查找，只在这一轮的首次查找打开一次数据库。
+  let inTurn: {trackIds:Set<string>;tags:Map<string,RecordingTags>;byRelative:Map<string,RelativeIndexCandidate[]>} | undefined;
   function loadRelativeIndex(): {
     trackIds: Set<string>;
+    tags: Map<string,RecordingTags>;
     byRelative: Map<string, RelativeIndexCandidate[]>;
   } {
-    const empty = { trackIds: new Set<string>(), byRelative: new Map<string, RelativeIndexCandidate[]>() };
-    return withReadOnlyDb(empty, db => {
+    if (inTurn) return inTurn;
+    queueMicrotask(()=>{inTurn=undefined;});
+    const empty = { trackIds: new Set<string>(), tags:new Map<string,RecordingTags>(), byRelative: new Map<string, RelativeIndexCandidate[]>() };
+    return inTurn=withReadOnlyDb(empty, db => {
       const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
       const total = countRow?.cnt ?? 0;
       const now = Date.now();
@@ -471,6 +495,7 @@ export function createReadOnlyLocalCatalogReader(
         return cachedRelativeIndex;
       }
       const trackIds = new Set<string>();
+      const tags = new Map<string,RecordingTags>();
       const byRelative = new Map<string, RelativeIndexCandidate[]>();
       if (total > 0) {
         // Respect authorized source roots when source_roots table exists
@@ -486,14 +511,33 @@ export function createReadOnlyLocalCatalogReader(
         }
 
         const assetCols = db.prepare('PRAGMA table_info(local_catalog_assets)').all() as Array<{ name: string }>;
+        const active=libraryBindings(db);
+        const evidence = governanceStore ? loadFileEvidence(governanceStore.dbPath) : new Map();
+        const confirmed = governanceStore?.getConfirmedGenres?.();
+        const supported = Array.from(evidence).filter(([,entry])=>entry.style).map(([key])=>key);
+        const supportOverlays = new Map<string,TrackGovernanceOverlayRecord>();
+        if (governanceStore) {
+          for (let offset=0;offset<supported.length;offset+=500) {
+            for (const [id,ov] of governanceStore.overlayEntries(supported.slice(offset,offset+500))) supportOverlays.set(id,ov);
+          }
+        }
+        const overrides = new Set<string>();
+        if (supported.length && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_catalog_overrides'").get()) {
+          for (const row of db.prepare("SELECT track_id FROM local_catalog_overrides").iterate()) overrides.add(String(row.track_id));
+        }
+        const hasAssetData=assetCols.some(c=>c.name==='data');
+        const hasRootId=assetCols.some(c=>c.name==='root_id');
         const hasSourceRootId = assetCols.some(c => c.name === 'source_root_id');
         const hasObservations = Boolean(
           db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_observations'").get(),
         );
         const rows = db.prepare(`
           SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
+                 ${hasAssetData ? "json_extract(a.data,'$.fileRevision')" : "NULL"} AS file_revision,
+                 ${hasRootId ? "a.root_id" : "NULL"} AS root_id,
                  ${hasSourceRootId ? 'a.source_root_id AS source_root_id,' : 'NULL AS source_root_id,'}
-                 ${hasObservations ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id LIMIT 1) AS obs_data' : 'NULL AS obs_data'}
+                 ${hasObservations ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id ORDER BY o.rowid DESC LIMIT 1) AS obs_data' : 'NULL AS obs_data'},
+                 ${hasObservations && supported.length ? '(SELECT MAX(o.rowid) FROM local_catalog_observations o WHERE o.track_id=t.id)' : 'NULL'} AS obs_id
           FROM local_catalog_tracks t
           JOIN local_catalog_assets a ON a.id = t.asset_id
         `).all() as Array<{
@@ -502,16 +546,36 @@ export function createReadOnlyLocalCatalogReader(
           track_data: string;
           relative: string;
           source_root_id: string | null;
+          file_revision: string | null;
+          obs_id: number | null;
+          root_id: string | null;
           obs_data: string | null;
         }>;
         for (const row of rows) {
           if (row.source_root_id && unauthorizedSourceRoots.has(row.source_root_id)) continue;
+          if (row.root_id && active.get(row.root_id) === false) continue;
           trackIds.add(row.id);
           if (!row.relative) continue;
           const isSegment = row.track_data.includes('"segment":{');
           const obs = safeJson<{ fields?: Record<string, unknown> }>(row.obs_data, {});
           const fields = obs.fields ?? {};
-          const rawTitle = typeof fields.title === 'string' ? fields.title : path.basename(row.relative, path.extname(row.relative));
+          const file=evidenceFor(evidence,row.id,row.asset_id,row.file_revision);
+          const values=Array.isArray(fields.genres) ? fields.genres.filter((v):v is string=>typeof v==='string')
+            : typeof fields.genre==='string' ? [fields.genre] : file?.genres;
+          const embedded=values?.length ? normalizeRawGenreList(values) : undefined;
+          const locked=confirmed?.get(row.id);
+          const support = file?.style && !isSegment && !overrides.has(row.id) && file.style.root===row.root_id &&
+            file.style.relative===row.relative && file.style.observation===row.obs_id
+            ? matchingStyle(file.style,supportOverlays.get(row.id)) : undefined;
+          const primaryGenre=locked?.manual ? locked.primaryGenre : embedded?.primaryGenre ?? locked?.primaryGenre ?? support?.primaryGenre;
+          const language=locked?.language ?? embedded?.language;
+          const explicitLanguage=language==='zh-cmn' ? 'zh' : language==='zh-yue' ? 'yue'
+            : language==='en'||language==='ja'||language==='instrumental' ? language : undefined;
+          if (primaryGenre || explicitLanguage) tags.set(row.id,{
+            ...(isPrimaryGenreCode(primaryGenre) ? {primaryGenre,genreConfidence:locked?.manual?1:embedded?.primaryGenre?embedded.confidence:locked?0.88:support?.confidence??0.88}:{}),
+            ...(explicitLanguage ? {explicitLanguage}:{})
+          });
+          const rawTitle = typeof fields.title === 'string' ? fields.title : '';
           const rawArtists = Array.isArray(fields.artists)
             ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
             : [];
@@ -526,7 +590,9 @@ export function createReadOnlyLocalCatalogReader(
             assetId: row.asset_id,
             isSegment,
             titleNorm: normalizeDisambigText(rawTitle),
-            artistNorm: normalizeDisambigText(rawArtist),
+            artistNorm: artistCredit(rawArtists.length ? rawArtists : [rawArtist]),
+            albumNorm: normalizeDisambigText(typeof fields.album==='string' ? fields.album : ''),
+            ...(/^[12][0-9]{3}$/u.test(String(fields.year)) ? {year:Number(fields.year)} : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
           };
           const keys = new Set<string>([row.relative, row.relative.normalize('NFC')]);
@@ -542,7 +608,7 @@ export function createReadOnlyLocalCatalogReader(
           }
         }
       }
-      cachedRelativeIndex = { trackCount: total, fetchedAt: now, trackIds, byRelative };
+      cachedRelativeIndex = { trackCount: total, fetchedAt: now, trackIds, tags, byRelative };
       return cachedRelativeIndex;
     });
   }
@@ -552,7 +618,10 @@ export function createReadOnlyLocalCatalogReader(
       cachedPlayable = null;
       cachedArtworkBindings = null;
       cachedRelativeIndex = null;
+      inTurn = undefined;
     },
+
+    recordingTags(trackId) { return loadRelativeIndex().tags.get(trackId); },
 
     hasTrackId(trackId) {
       if (!trackId) return false;
@@ -568,32 +637,21 @@ export function createReadOnlyLocalCatalogReader(
       const nonSegments = rawList.filter(c => !c.isSegment);
       const pool = nonSegments.length > 0 ? nonSegments : rawList;
 
-      let chosen: RelativeIndexCandidate | null = null;
-      if (pool.length === 1) {
-        chosen = pool[0]!;
-      } else if (hint) {
-        // Audit #R02: Disambiguate multi-root duplicate relative paths strictly by metadata/duration;
-        // if still ambiguous (0 or >1 matches), return null instead of risking playing the wrong track!
-        const hintTitle = normalizeDisambigText(hint.title);
-        const hintArtist = normalizeDisambigText(hint.artists?.[0]);
-        let narrowed = pool;
-        if (hintTitle) {
-          const titleMatches = narrowed.filter(c => c.titleNorm && (c.titleNorm === hintTitle || c.titleNorm.includes(hintTitle) || hintTitle.includes(c.titleNorm)));
-          if (titleMatches.length > 0) narrowed = titleMatches;
-        }
-        if (narrowed.length > 1 && hintArtist) {
-          const artistMatches = narrowed.filter(c => c.artistNorm && (c.artistNorm === hintArtist || c.artistNorm.includes(hintArtist) || hintArtist.includes(c.artistNorm)));
-          if (artistMatches.length > 0) narrowed = artistMatches;
-        }
-        if (narrowed.length > 1 && hint.durationMs && hint.durationMs > 0) {
-          const durMatches = narrowed.filter(c => c.durationMs !== undefined && Math.abs(c.durationMs - hint.durationMs!) <= 3000);
-          if (durMatches.length > 0) narrowed = durMatches;
-        }
-        if (narrowed.length === 1) {
-          chosen = narrowed[0]!;
-        }
-      }
-
+      // CUE 段的曲名与整轨标题不相同。整轨只允许唯一父文件，时长也不能拿单曲与整碟比较。
+      const title=normalizeDisambigText(hint?.title);
+      const artist=artistCredit(hint?.artists??[]);
+      const album=normalizeDisambigText(hint?.album);
+      const compatible=pool.filter(c=>{
+        if (hint?.year && c.year && c.year!==hint.year) return false;
+        if (album && c.albumNorm && c.albumNorm!==album) return false;
+        if (hint?.isCueSegment) return !c.isSegment;
+        if (title && c.titleNorm && c.titleNorm!==title) return false;
+        if (artist && c.artistNorm && c.artistNorm!==artist) return false;
+        if (hint?.durationMs && c.durationMs && Math.abs(c.durationMs-hint.durationMs)>2500) return false;
+        return true;
+      });
+      const chosen=compatible.length===1 ? compatible[0] : undefined;
+      if (pool.length>1 && (!chosen || !title || !artist || chosen.titleNorm!==title || chosen.artistNorm!==artist || hint?.isCueSegment)) return null;
       if (!chosen) return null;
       const artworkContentHash = resolveSingleTrackArtworkHash(chosen.trackId);
       return {
@@ -810,7 +868,8 @@ export function createReadOnlyLocalCatalogReader(
 
         // 读取根目录路径映射（source_roots + local_catalog_roots），并自动跳过被父根覆盖的重叠子根
         const rootPathByCatalogRootId = new Map<string, string>();
-        const overlappedRootIds = new Set<string>();
+        const active=libraryBindings(db);
+        const overlappedRootIds = new Set<string>([...active].filter(([,on])=>!on).map(([id])=>id));
         try {
           const rootRows = db.prepare(`
             SELECT lcr.id AS catalog_root_id, sr.data AS sr_data
@@ -818,7 +877,10 @@ export function createReadOnlyLocalCatalogReader(
             JOIN source_roots sr ON sr.id = lcr.source_root_id
           `).all() as Array<{ catalog_root_id: string; sr_data: string }>;
           for (const rr of rootRows) {
-            const parsed = safeJson<{ path?: string }>(rr.sr_data, {});
+            const parsed = safeJson<{ path?: string; authorized?:boolean }>(rr.sr_data, {});
+            if (parsed.authorized === false || active.get(rr.catalog_root_id) === false) {
+              overlappedRootIds.add(rr.catalog_root_id);continue;
+            }
             if (typeof parsed.path === 'string' && parsed.path.trim()) {
               rootPathByCatalogRootId.set(rr.catalog_root_id, parsed.path.trim().replace(/\/+$/u, ''));
             }
@@ -840,7 +902,7 @@ export function createReadOnlyLocalCatalogReader(
                  o.data AS obs_data, ov.data AS override_data
           FROM local_catalog_tracks t
           JOIN local_catalog_assets a ON a.id = t.asset_id
-          JOIN local_catalog_observations o ON o.track_id = t.id
+          JOIN local_catalog_observations o ON o.rowid = (SELECT MAX(v.rowid) FROM local_catalog_observations v WHERE v.track_id=t.id)
           LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
         `).all() as Array<{
           id: string;
@@ -893,6 +955,7 @@ export function createReadOnlyLocalCatalogReader(
       if (!cleaned.length || limit <= 0) return [];
       return withReadOnlyDb([], db => {
         const results: LocalCatalogCandidateTrack[] = [];
+        const gov = loadGovernanceState();
         const seen = new Set<string>();
         const perArtist = Math.max(4, Math.ceil(limit / cleaned.length) + 2);
         const stmt = db.prepare(`
@@ -915,7 +978,6 @@ export function createReadOnlyLocalCatalogReader(
             obs_data: string;
             override_data: string | null;
           }>;
-          const gov = loadGovernanceState();
           for (const row of rows) {
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
@@ -936,6 +998,7 @@ export function createReadOnlyLocalCatalogReader(
       if (!validYears.length || limit <= 0) return [];
       const decades = [...new Set(validYears.map(y => Math.floor(y / 10) * 10))].slice(0, 3);
       return withReadOnlyDb([], db => {
+        const gov = loadGovernanceState();
         const results: LocalCatalogCandidateTrack[] = [];
         const seen = new Set<string>();
         const stmt = db.prepare(`
@@ -958,7 +1021,6 @@ export function createReadOnlyLocalCatalogReader(
             obs_data: string;
             override_data: string | null;
           }>;
-          const gov = loadGovernanceState();
           for (const row of rows) {
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
@@ -989,7 +1051,7 @@ export function createReadOnlyLocalCatalogReader(
                    o.data AS obs_data, ov.data AS override_data
             FROM local_catalog_tracks t
             JOIN local_catalog_assets a ON a.id = t.asset_id
-            JOIN local_catalog_observations o ON o.track_id = t.id
+            JOIN local_catalog_observations o ON o.rowid = (SELECT MAX(v.rowid) FROM local_catalog_observations v WHERE v.track_id=t.id)
             LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
             LIMIT ? OFFSET ?
           `)

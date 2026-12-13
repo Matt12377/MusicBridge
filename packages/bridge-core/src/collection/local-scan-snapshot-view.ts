@@ -436,13 +436,16 @@ export function createCompletedScanSnapshotView(options: CompletedScanSnapshotOp
         const budget = resources(db), commitRaw = completedScanCanonical(record), encodedBytes = raw ? 4 * Math.ceil(raw.length / 3) + record.chunks * 4 : 0;
         if (budget.commits + 1 > LOCAL_SCAN_SNAPSHOT_LIMITS.commits || budget.chunks + record.chunks > LOCAL_SCAN_SNAPSHOT_LIMITS.chunks
           || budget.bytes + Buffer.byteLength(commitRaw) + encodedBytes > LOCAL_SCAN_SNAPSHOT_LIMITS.totalBytes) return fail('LIMIT_EXCEEDED');
-        db.prepare('INSERT INTO local_scan_snapshot_commits VALUES(?,?,?)').run(record.attemptId, jobId, commitRaw);
+        const publish = repository.localScan.privatePrepareSnapshotAudit(record.attemptId, commitRaw, record.chunks);
+        if (!attempt(record) || db.prepare('INSERT INTO local_scan_snapshot_commits VALUES(?,?,?)').run(record.attemptId, jobId, commitRaw).changes !== 1) return corrupt();
         if (raw) for (let index = 0; index < record.chunks; index++) {
-          current(); db.prepare('INSERT INTO local_scan_snapshot_chunks VALUES(?,?,?)').run(record.attemptId, index,
-            raw.subarray(index * LOCAL_SCAN_SNAPSHOT_LIMITS.chunkBytes, (index + 1) * LOCAL_SCAN_SNAPSHOT_LIMITS.chunkBytes).toString('base64'));
+          current();
+          const chunk = raw.subarray(index * LOCAL_SCAN_SNAPSHOT_LIMITS.chunkBytes, (index + 1) * LOCAL_SCAN_SNAPSHOT_LIMITS.chunkBytes);
+          if (db.prepare('INSERT INTO local_scan_snapshot_chunks VALUES(?,?,?)').run(record.attemptId, index, chunk.toString('base64')).changes !== 1) return corrupt();
         }
         current(); if (!activeRoot(source.job.libraryRootId, source.job,true) || !same(job(db, jobId), source)) return fail('CHANGED');
         db.exec('COMMIT'); committed = true;
+        publish?.();
       } catch (error) {
         if (committed) { fatal = true; throw error; }
         try { db.exec('ROLLBACK'); } catch { fatal = true; }

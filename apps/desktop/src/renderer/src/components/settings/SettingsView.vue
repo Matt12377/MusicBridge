@@ -17,7 +17,6 @@ import { createSettingsNavigation, type SettingsCategory } from '../../composabl
 import { zoneLifecycleLabel, type ZoneLifecycleStatus } from '../../zone-lifecycle.js'
 
 const props = defineProps<{
-  studioOpen?: boolean
   governanceOpen?: boolean
   focusEnginesNonce?: number
   backgroundEngines?: ReturnType<typeof useBackgroundEngines>
@@ -45,7 +44,6 @@ const emit = defineEmits<{
   'organize-library': []
   'open-governance': []
   'open-audio-dsp': []
-  'close-studio': []
   'begin-login': []
   'cancel-login': []
   logout: []
@@ -74,7 +72,7 @@ const {
   visibleCategories,
 } = createSettingsNavigation(settingsBuildMode)
 
-watch(() => props.studioOpen || props.governanceOpen, open => { if (open) selectCategory('library') }, { immediate: true })
+watch(() => props.governanceOpen, open => { if (open) selectCategory('library') }, { immediate: true })
 watch(() => props.focusEnginesNonce, nonce => { if (nonce) selectCategory('library') })
 // 仅保留当前已准入页的表单；断连后切到另一页不能借用旧页资格挂载新查询者。
 const admittedServiceCategory = ref<SettingsCategory | null>(null)
@@ -188,13 +186,9 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="view view-settings settings-view settings-redesign" :class="{ 'settings-with-studio': props.studioOpen, 'settings-with-governance': props.governanceOpen }" aria-labelledby="settings-heading">
+  <section class="view view-settings settings-view settings-redesign" :class="{ 'settings-with-governance': props.governanceOpen }" aria-labelledby="settings-heading">
     <header v-if="!props.governanceOpen" class="settings-page-heading"><div><p class="section-kicker">Mousa</p><h2 id="settings-heading">设置</h2></div><span class="settings-version" v-if="props.appInfo">{{ props.appInfo.version }}<span v-if="settingsBuildMode === 'development'"> · 开发版</span></span></header>
-    <div v-if="props.studioOpen" id="settings-pane-library" class="settings-studio" aria-label="音乐库的 CoverDrop 工作台">
-      <button type="button" class="back-link" @click="emit('close-studio')">‹ 返回音乐库设置</button>
-      <div class="settings-studio-content"><slot name="coverdrop" /></div>
-    </div>
-    <div v-else-if="props.governanceOpen" id="settings-pane-library" class="settings-governance-host" aria-label="音乐库的媒体处理中心">
+    <div v-if="props.governanceOpen" id="settings-pane-library" class="settings-governance-host" aria-label="音乐库的媒体处理中心">
       <slot name="governance" />
     </div>
     <div v-else class="settings-shell">
@@ -325,18 +319,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.settings-redesign.settings-with-studio { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; width: 100%; max-width: none; margin: 0; padding: 8px clamp(10px, 2vw, 24px) 0; box-sizing: border-box; overflow: hidden; }
 .settings-redesign.settings-with-governance { width: 100%; max-width: none; margin: 0; padding: 0; }
 .settings-governance-host { width: 100%; min-width: 0; }
 .settings-maintenance-card { display: grid; gap: 16px; }
 .settings-maintenance-card h4 { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 4px; font-size: 15px; }
 .settings-maintenance-card .settings-row-divider { padding-top: 16px; border-top: 1px solid var(--mb-divider); }
-.settings-with-studio .settings-page-heading { flex: 0 0 auto; margin-bottom: 4px; }
-.settings-studio { flex: 1; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; gap: 8px; }
-.settings-studio-content { display: flex; min-width: 0; min-height: 0; }
-@media (max-height: 740px) {
-  .settings-with-studio .settings-page-heading { position: absolute; width: 1px; height: 1px; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); }
-}
-.settings-studio > .back-link { justify-self: start; }
+
 .settings-service-controls { display: grid; gap: inherit; min-width: 0; margin: 0; padding: 0; border: 0; }
 </style>

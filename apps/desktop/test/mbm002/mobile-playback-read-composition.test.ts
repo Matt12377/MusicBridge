@@ -1,3 +1,4 @@
+import { fixtureHistory } from './playback-history-fixture.js';
 import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test,{after,type TestContext} from 'node:test';
@@ -33,6 +34,8 @@ const principal:MobilePrincipal={serverId:SERVER,datasetId:DATASET,deviceId:'dev
 const gate=()=>{let resolve!:()=>void;const promise=new Promise<void>(yes=>{resolve=yes;});return{promise,resolve};};
 async function turns(){for(let n=0;n<12;n++)await new Promise<void>(yes=>setImmediate(yes));}
 function fixture(t:TestContext,source:'local'|'netease'='local'){
+  const history = fixtureHistory(t, DATASET);
+  const operations: string[] = [];
   let stored:MobileSealedState={kind:'missing',datasetId:DATASET,revision:0},authCalls=0,revoked=false,holdRead=false,changed=false;
   const entered=gate(),released=gate(),data=Uint8Array.from({length:262144},(_,n)=>n%251),reads:Extract<MobileOwnerSourceRequest,{operation:'read'}>[]=[],watermarks:number[]=[0,0];
   const scope:Readonly<MobileContentScope>=Object.freeze({serverId:SERVER,datasetId:DATASET,deviceId:principal.deviceId,deviceEpoch:1,accessGeneration:1,
@@ -40,6 +43,7 @@ function fixture(t:TestContext,source:'local'|'netease'='local'){
   const auth={async authenticate(){return{...principal};},async assertCurrent(p:MobilePrincipal){assert.equal(p.deviceId,principal.deviceId);if(revoked)throw new MobileServiceError(403,'DEVICE_REVOKED');},
     async assertDeviceCurrent(id:string,epoch:number){authCalls++;assert.equal(id,principal.deviceId);assert.equal(epoch,1);if(revoked)throw new MobileServiceError(403,'DEVICE_REVOKED');}} as unknown as MobileAuthService;
   const content={async scopeForIdentity(){return{scope,neteasePlayback:source==='netease'};},async source(actual:Readonly<MobileContentScope>,request:MobileOwnerSourceRequest,signal:AbortSignal){
+    operations.push(request.operation);
     assert.deepEqual(actual,scope);let result:MobileOwnerSourceResult;
     if(request.operation==='prepare'){const audio={codec:'flac',container:'flac',sampleRateHz:48000,bitsPerSample:24,channels:2};result={kind:'mobile-source-prepared',source:{
       handle:request.selection.resourceId,sourceAudio:audio,actualAudio:{...audio},processing:{mode:'direct',reason:'合成原字节',fromPreparedCache:false},contentType:'audio/flac',size:data.length,durationMs:4000,seekable:true}};}
@@ -52,6 +56,7 @@ function fixture(t:TestContext,source:'local'|'netease'='local'){
     return{source,result};}} as unknown as ReturnType<typeof createMainMobileContentPort>;
   const handle=createMobilePlaybackBackend({serverId:SERVER,datasetId:DATASET,authKey:new Uint8Array(32).fill(27),auth,contentPort:content,assertCurrent(){},
     async requestOwner(request):Promise<MobileOwnerPrivateResult>{assert.equal(request.datasetId,DATASET);
+      if (request.kind === 'playback-history') return history.dispatch(request.request);
       if(request.kind==='playback-load')return structuredClone(stored);
       assert.equal(request.kind,'playback-save');if(request.kind!=='playback-save')throw new Error('无关Owner操作');assert.equal(request.request.expectedRevision,stored.revision);
       stored={kind:'sealed',datasetId:DATASET,revision:stored.revision+1,commitId:request.request.commitId,sealed:new Uint8Array(request.request.sealed)};
@@ -64,6 +69,7 @@ function fixture(t:TestContext,source:'local'|'netease'='local'){
     async media(){const s=await control('createSession',{path:'/mobile/v1/sessions',pathParameters:{},query:{},body:{clientInstanceId:'main.composed'},idempotencyKey:'main.session'});
       const r=await control('createResource',{path:`/mobile/v1/sessions/${s.id}/resources`,pathParameters:{sessionId:s.id},query:{},idempotencyKey:'main.resource',body:{trackId:'track.main',versionId:'version.main',contentRevision:'revision.main',
         quality:{profile:'lossless',allowLossyFallback:false,preferredTransport:'file'},formats:[{codec:'flac',container:'flac',maxSampleRateHz:48000,maxBitsPerSample:24,maxChannels:2}]}});
+      assert.deepEqual(operations,source==='local' && !baseline ? ['prepare','renew'] : ['prepare','verify','renew']);
       assert.ok(r.media);const url=new URL(r.media.url);authCalls=0;const reply=await handle.backend.dispatch({operation:'getMediaAsset',request:{path:url.pathname,pathParameters:{resourceId:r.id,asset:'source'},query:{ticket:url.searchParams.get('ticket')!},body:null},
         accessToken:null,origin:ORIGIN,signal:new AbortController().signal,headers:[['Range','bytes=0-262143']]});assert.equal(reply.kind,'media');if(reply.kind!=='media')throw new Error('媒体必须流式');return reply;}};
 }

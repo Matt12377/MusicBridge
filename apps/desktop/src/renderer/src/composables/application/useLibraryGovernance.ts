@@ -29,7 +29,15 @@ import type { LibraryGovernancePublicApi } from '../../../../preload/api.js'
 
 export interface UseLibraryGovernanceOptions {
   api?: LibraryGovernancePublicApi | undefined
-  onMutated?: () => void
+  onMutated?: (kind?: 'artwork' | 'lyrics', albumKey?: string) => void
+}
+
+/** 只接受本目录、当前问题的完整身份，保留专辑键内的冒号。 */
+export function artworkIssueAlbumKey(item: LibraryGovernanceIssueItem): string | undefined {
+  if (!item.rootId) return
+  const prefix = `art:${item.bucket}:${item.rootId}:`
+  const key = item.id.startsWith(prefix) ? item.id.slice(prefix.length) : ''
+  return /^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,255}$/u.test(key) ? key : undefined
 }
 
 export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
@@ -172,7 +180,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
             actionNotice.value = `已暂停批量补图：本次已写入 ${status.appliedCount} 张封面。`
           }
           void loadHealth(true)
-          options.onMutated?.()
+          if (status.appliedCount > 0) options.onMutated?.('artwork')
         }
       } catch {
         stopArtworkBatchPolling()
@@ -204,6 +212,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
             actionError.value = status.error || '批量补齐歌词遇到错误'
           }
           void loadHealth(true)
+          if (status.writtenCount > 0) options.onMutated?.('lyrics')
         }
       } catch {
         stopLyricsBatchPolling()
@@ -549,7 +558,13 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     }
   }
 
+  // 搜索可能在关窗、换发行或重新提交后才返回。只有当前请求可发布结果。
+  let coverSession = 0, coverQuery = 0, lyricsQuery = 0
   async function openCoverPicker(item: LibraryGovernanceIssueItem): Promise<void> {
+    if (coverApplyingUrl.value) return
+    const session = ++coverSession
+    ++coverQuery
+    coverSearching.value = false
     coverTarget.value = item
     coverOverwriteExisting.value = item.bucket !== 'missing-artwork'
     const defaultQuery = cleanFolderSearchGuess(item.relativePath, item.artist, item.album)
@@ -562,8 +577,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     if (options.api && item.rootId) {
       tasks.push(
         options.api.listLocalCoverCandidates({ rootId: item.rootId, relativeDir: item.relativePath })
-          .then(res => { localCoverCandidates.value = res.candidates })
-          .catch(() => { localCoverCandidates.value = [] }),
+          .then(res => { if (session === coverSession) localCoverCandidates.value = res.candidates })
+          .catch(() => { if (session === coverSession) localCoverCandidates.value = [] }),
       )
     }
     if (defaultQuery) {
@@ -573,16 +588,21 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   }
 
   function closeCoverPicker(): void {
+    ++coverSession
+    ++coverQuery
+    coverSearching.value = false
     coverTarget.value = null
     coverCandidates.value = []
     localCoverCandidates.value = []
-    coverApplyingUrl.value = ''
   }
 
   async function searchCovers(customQuery?: string): Promise<void> {
     if (!options.api) return
     const q = (customQuery ?? coverSearchQuery.value).trim()
     if (!q) return
+    if (!coverTarget.value || coverApplyingUrl.value) return
+    const query = ++coverQuery
+    coverCandidates.value = []
     coverSearching.value = true
     actionError.value = ''
     try {
@@ -591,16 +611,20 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         ...(coverTarget.value?.artist ? { artist: coverTarget.value.artist } : {}),
         ...(coverTarget.value?.album ? { album: coverTarget.value.album } : {}),
       })
-      coverCandidates.value = res.candidates
+      if (query === coverQuery) coverCandidates.value = res.candidates
     } catch (err) {
+      if (query !== coverQuery) return
       actionError.value = err instanceof Error ? err.message : '搜索专辑封面失败'
     } finally {
-      coverSearching.value = false
+      if (query === coverQuery) coverSearching.value = false
     }
   }
 
   async function applyCover(candidate: LibraryGovernanceCoverCandidate): Promise<void> {
-    if (!options.api || !coverTarget.value || !coverTarget.value.rootId) return
+    if (!options.api || coverApplyingUrl.value || !coverTarget.value?.rootId) return
+    if (![...coverCandidates.value, ...localCoverCandidates.value].some(item =>
+      item.id === candidate.id && item.imageUrl === candidate.imageUrl && item.localFilePath === candidate.localFilePath)) return
+    const key = artworkIssueAlbumKey(coverTarget.value)
     coverApplyingUrl.value = candidate.id || candidate.imageUrl
     actionError.value = ''
     actionNotice.value = ''
@@ -625,7 +649,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       actionNotice.value = `已将高清封面写入 ${destLabel}（${res.width}×${res.height}）。`
       closeCoverPicker()
       await loadHealth(true)
-      options.onMutated?.()
+      options.onMutated?.('artwork', key)
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入封面失败'
     } finally {
@@ -634,7 +658,8 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   }
 
   async function applyCustomLocalCover(payload: { bytesBase64?: string; imageUrl?: string; sourceLabel?: string }): Promise<void> {
-    if (!options.api || !coverTarget.value || !coverTarget.value.rootId) return
+    if (!options.api || coverApplyingUrl.value || !coverTarget.value?.rootId) return
+    const key = artworkIssueAlbumKey(coverTarget.value)
     coverApplyingUrl.value = '__custom__'
     actionError.value = ''
     actionNotice.value = ''
@@ -651,7 +676,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       actionNotice.value = `已将自定义封面写入 ${destLabel}（${res.width}×${res.height}）。`
       closeCoverPicker()
       await loadHealth(true)
-      options.onMutated?.()
+      options.onMutated?.('artwork', key)
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入自定义封面失败'
     } finally {
@@ -997,6 +1022,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     album?: string
     year?: number | null
     editionLabel?: string | null
+    primaryGenre?: string
     role?: LibraryGovernanceTrackRole
   }): Promise<void> {
     if (!options.api || manualEditSaving.value) return
@@ -1080,6 +1106,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   async function openLyricsModal(item: LibraryGovernanceIssueItem): Promise<void> {
     if (!item.trackId) return
+    if (lyricsApplyingId.value) return
     lyricsTarget.value = item
     lyricsCandidates.value = []
     lyricsOverwriteExisting.value = false
@@ -1091,12 +1118,17 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   function closeLyricsModal(): void {
     if (lyricsApplyingId.value) return
+    ++lyricsQuery
+    lyricsSearching.value = false
     lyricsTarget.value = null
     lyricsCandidates.value = []
   }
 
   async function searchLyrics(customQuery?: string): Promise<void> {
     if (!options.api || !lyricsTarget.value?.trackId) return
+    if (lyricsApplyingId.value) return
+    const query = ++lyricsQuery
+    lyricsCandidates.value = []
     lyricsSearching.value = true
     actionError.value = ''
     try {
@@ -1105,16 +1137,18 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         trackId: lyricsTarget.value.trackId,
         ...(q ? { query: q } : {}),
       })
-      lyricsCandidates.value = res.candidates
+      if (query === lyricsQuery) lyricsCandidates.value = res.candidates
     } catch (err) {
+      if (query !== lyricsQuery) return
       actionError.value = err instanceof Error ? err.message : '检索同步歌词失败'
     } finally {
-      lyricsSearching.value = false
+      if (query === lyricsQuery) lyricsSearching.value = false
     }
   }
 
   async function applyLyrics(candidate: LibraryGovernanceLyricsCandidate): Promise<void> {
     if (!options.api || !lyricsTarget.value?.trackId) return
+    if (lyricsApplyingId.value || !lyricsCandidates.value.some(item => item.id === candidate.id && item.lrcText === candidate.lrcText)) return
     lyricsApplyingId.value = candidate.id
     actionError.value = ''
     actionNotice.value = ''
@@ -1129,6 +1163,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       lyricsTarget.value = null
       lyricsCandidates.value = []
       await loadHealth(true)
+      options.onMutated?.('lyrics')
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入歌词文件失败'
     } finally {
@@ -1148,7 +1183,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       } else if (status.state === 'error') {
         actionError.value = status.error || '启动批量补齐歌词失败'
       } else {
-        actionNotice.value = '当前没有缺少同步歌词的曲目。'
+        actionNotice.value = '当前没有可直接补齐的曲目，未核对的目录会在后台继续检查。'
       }
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '启动批量补齐歌词失败'
@@ -1358,6 +1393,9 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   }
 
   onUnmounted(() => {
+    ++coverSession
+    ++coverQuery
+    ++lyricsQuery
     stopDurationPolling()
     stopCueSplitPolling()
     stopArtworkBatchPolling()

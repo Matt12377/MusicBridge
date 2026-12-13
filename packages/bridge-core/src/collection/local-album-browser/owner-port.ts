@@ -1,5 +1,11 @@
-import { createArtistIndexSqlWorker, createMobileSqlWorker, type MobileSqlWorkerOptions } from './mobile-sql-worker.js'
-import type { MobileProjectionPage } from './mobile-structure.js'
+import { captureLocalFactsByIdentityReadonly } from '../../application/local-source-resolver.js'
+import { sourcePlaybackExpectedSignature } from '../../recording/source-remount-proof.js'
+import { formatTimedLyrics, readLocalPlaybackLyrics } from '../../library/local-playback-lyrics.js'
+import { restoreLocalAlbumStartupState } from './sql-read.js'
+import { readFirstPage, saveFirstPage, recordFirstPageTiming } from './first-page.js'
+import { classificationVersion, releaseTrackMetadata } from './release-classification.js'
+import { buildDesktopGroups, createArtistIndexSqlWorker, createMobileSqlWorker, type MobileSqlWorkerOptions } from './mobile-sql-worker.js'
+import type { MobileProjectionPage, MobileProjectionRow } from './mobile-structure.js'
 import { catalogTraceEvent } from '../../mobile/catalog-private-trace.js'
 import { localAlbumPhase, localAlbumMatch, localAlbumReject, emitLocalAlbumNodeTrace, captureLocalAlbumContext } from '../../shared/local-album-read-trace-node.js'
 import type { LocalAlbumTraceStage } from '../../shared/library-read-trace.js'
@@ -47,6 +53,7 @@ function noteReadTiming(stage: LocalAlbumTraceStage, outcome: 'begin' | 'ok'): v
 }
 
 export interface LocalAlbumOwnerPortOptions {
+  firstPageFile?: string
   repository: CollectionRepository
   mobileSqlWorker?: MobileSqlWorkerOptions
   /** 只有原 DatasetIdentity 可提供，缺失时仅保留本进程事实。 */
@@ -68,6 +75,7 @@ export interface LocalAlbumOwnerPortOptions {
   acceptArtwork?(request: dto.LocalAlbumArtworkRequest, context: LocalAlbumArtworkReadContext, result: LocalAlbumArtworkReadResult, seal: () => void): Promise<void>
   /** AI 实际结果作者提供；扫描拒绝、取消与未运行不能冒充名称增强失败。 */
   nameEnhancements?: { revision(): string; read(): readonly LocalAlbumNameEnhancementFact[] }
+  privateLyrics?: (trackId: string) => string | null
   lyricsInventory?: LocalAlbumLyricsInventory
   /** 当前DatasetIdentity下同SQL管理绑定；旧库无绑定时保持原组织。 */
   readLibraryOrganizations?(): readonly LocalAlbumLibraryOrganization[]
@@ -147,7 +155,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
   function readRevisionState() {
     const catalogRevision=catalog.privateAlbumBrowserRevision(),scanRevision=scan.privateAlbumBrowserRevision()
     const other=[rootViews(),options.nameEnhancements?.revision() ?? null,options.lyricsInventory?.revision() ?? null]
-    const original = [catalogRevision,scanRevision,...other],organization = organizations()
+    const original = [classificationVersion,catalogRevision,scanRevision,...other],organization = organizations()
     return { revision:hash(organization.length ? [...original, organization] : original),catalog:catalogRevision,scan:scanRevision,
       stable:hash([other,organization]) }
   }
@@ -301,6 +309,18 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
     })
   }
   const privateMobile = {
+    // 只查已有的授权副本。结构修订仅用于这一次缓存读取，不能代替完整专辑修订访问源文件。
+    ...(mobileSql && options.readCachedArtwork ? { cachedArtwork: (row: MobileProjectionRow) => {
+      check(); options.assertCurrent(); options.assertReadActive?.()
+      const { id: albumKey, rootId, editionId, representativeTrackId } = row.album
+      const request = { albumKey, rootId, editionId, representativeTrackId, revision: row.structureRevision }
+      if (!dto.isLocalAlbumArtworkRequest(request)) return null
+      const cached = options.readCachedArtwork!(request)
+      if (!cached?.image || cached.status !== 'ready') return null
+      const reply = projectLocalAlbumArtworkReply(request, cached)
+      check(); options.assertCurrent(); options.assertReadActive?.()
+      return { image: reply.image, status: cached.status }
+    } } : {}),
     ...(sql.privateAlbumBrowserSourceMember ? { memberIdentity: (request: import('./source-member-identity.js').LocalAlbumSourceMemberRequest) => withInventoryRead(() => {
       const current = scope(false)
       const result = sql.privateAlbumBrowserSourceMember!(request, current)
@@ -335,16 +355,101 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
     if (read.signal?.aborted) { const error = new Error('后台封面读取已取消。'); error.name = 'AbortError'; throw error }
   }
   /** 页和修订在同一原Owner/库存读屏障中捕获；不钉住事务、不预建整库DTO。 */
-  async function readAlbumPage(request: dto.LocalAlbumQuery, read: LocalAlbumPrivateReadOptions, versioned: boolean): Promise<dto.LocalAlbumVersionedPage> {
+  const firstRequest = (): dto.LocalAlbumQuery => ({ rootId: null, query: '', filter: 'all', offset: 0, limit: dto.LOCAL_ALBUM_PROGRESSIVE_PAGE_SIZE })
+  let warming: Promise<void> | undefined
+  const warmLife = new AbortController()
+  const checkWarm = () => { if (closedService || warmLife.signal.aborted) changed(); options.assertCurrent() }
+
+  // 任一时刻只允许一份冷构建。只读线程不占用播放或手机目录的工作队列。
+  function warmDesktop(allowBuild = true): Promise<void> {
+    if (warming) return warming
+    if (!workerOptions || !options.firstPageFile || !datasetId || !options.lyricsInventory) return Promise.resolve()
+    const run = async () => {
+      const started = performance.now()
+      checkWarm()
+      await refresh()
+      const captured = captureMobileScope(warmLife.signal)
+      const ready = () => withInventoryRead(() => {
+        checkWarm()
+        const current = scope(false)
+        const hit = catalog.privateWarmAlbumGroups(current)
+        seal(current)
+        return hit
+      })
+      const reused = ready()
+      if (!reused) {
+        if (!allowBuild) return
+        const candidate = await buildDesktopGroups(workerOptions!, datasetId!, captured.current, captured.assertCaptured)
+        checkWarm()
+        await refresh()
+        withInventoryRead(() => {
+          captured.assertCapturedFrame()
+          // 不替换前台刚构建的较新结果。候选只供原 SQL 作者逐项核对，不能直接用于播放或展示。
+          if (!catalog.privateWarmAlbumGroups(captured.current)) {
+            const accepted = catalog.privateRead(db => restoreLocalAlbumStartupState(db, candidate))
+            if (!accepted || !catalog.privateWarmAlbumGroups(captured.current)) changed()
+          }
+          captured.assertCapturedFrame()
+        })
+      }
+      if (!allowBuild) return
+      checkWarm()
+      const request = firstRequest()
+      const prepared = await readAlbumPage(request, { purpose: 'background', signal: warmLife.signal }, true, true)
+      checkWarm()
+      const readAt = performance.now()
+      const repeat = await readAlbumPage(request, { purpose: 'background', signal: warmLife.signal }, true, true)
+      if (prepared.revision !== repeat.revision || hash(prepared.page) !== hash(repeat.page)) changed()
+      logLibraryOperation('cache', 'albums.desktop-warm', 'complete', {
+        elapsedMs: performance.now() - started, count: prepared.page.items.length, total: prepared.page.total,
+        code: reused ? 'REUSED' : 'BUILT',
+      })
+      noteDesktopSample('warm', performance.now() - readAt, repeat.page, reused ? 'reused' : 'built', readAt - started)
+    }
+    const attemptStart = performance.now()
+    const work = run().catch(error => {
+      if (options.firstPageFile && !warmLife.signal.aborted) recordFirstPageTiming(options.firstPageFile, 'retry',
+        { mode: error instanceof LocalAlbumReadError ? error.code : 'UNAVAILABLE', ms: performance.now() - attemptStart, count: 0, total: 0 })
+      throw error
+    }).finally(() => { if (warming === work) warming = undefined })
+    warming = work
+    return work
+  }
+  function noteDesktopSample(kind: 'warm' | 'foreground', ms: number, page: dto.LocalAlbumPage, mode: string, prepareMs?: number) {
+    if (options.firstPageFile) recordFirstPageTiming(options.firstPageFile, kind, { mode, ms, prepareMs, count: page.items.length, total: page.total })
+  }
+  async function stopDesktop() {
+    warmLife.abort()
+    await warming?.catch(() => undefined)
+  }
+  async function readAlbumPage(request: dto.LocalAlbumQuery, read: LocalAlbumPrivateReadOptions, versioned: boolean, preheating = false): Promise<dto.LocalAlbumVersionedPage> {
     return protect(async () => {
       assertRead(read)
+      const enteredAt = performance.now()
       localAlbumPhase('owner.input'); const requestValid = versioned ? dto.isLocalAlbumVersionedQuery(request) : dto.isLocalAlbumQuery(request); localAlbumMatch('dto', requestValid)
       if (!requestValid) return invalid()
       localAlbumPhase('owner.refresh'); await refresh(); assertRead(read)
-      return withInventoryRead(() => {
+      const readOnce = (canJoin: boolean) => withInventoryRead(() => {
         localAlbumPhase('owner.scope'); const current = scope(true)
         localAlbumPhase('owner.sql'); noteReadTiming('owner.sql.albums', 'begin')
-        const originalPage = sql.privateAlbumBrowserQuery(request, current)
+        // 正式资料库只复用默认第一页。不缓存搜索词，撤库、来源离线、成员变更或库存变动后立即失效。
+        const snapshot = versioned && datasetId && options.firstPageFile && request.offset === 0
+          && request.limit === dto.LOCAL_ALBUM_PROGRESSIVE_PAGE_SIZE && request.rootId === null
+          && request.filter === 'all' && request.query === '' && !savedInventoryFailure
+          // 进程内的观察代数重启后会重置。磁盘页改用实际库存版本和有序事实，保留来源与目录校验。
+          ? { file: options.firstPageFile, key: hash(['album-first-v2', datasetId, current.revision,
+              savedInventory(() => options.savedArtworkInventory?.revision() ?? null, code => 'unavailable:' + code),
+              [...observations].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+                .map(([key, fact]) => [key, fact.sourceRevision, fact.state]), current.roots]) } : undefined
+        const cached = snapshot && !savedInventoryFailure ? readFirstPage(snapshot.file, snapshot.key, request) : undefined
+        // 后台任务只允许消费已有结构，遇到并发变更必须重试，不能在 Owner 上退回全量重算。
+        if (preheating && !cached && !catalog.privateWarmAlbumGroups(current)) changed()
+        // 有合格的磁盘页时直接显示。缺页时先退出库存读屏障，再共用正在准备的结构。
+        if (canJoin && !cached && versioned && !preheating && read.purpose !== 'background'
+            && workerOptions && options.firstPageFile && datasetId && options.lyricsInventory
+            && request.rootId === null && request.filter === 'all' && request.query === ''
+            && !catalog.privateWarmAlbumGroups(current)) { seal(current); return null }
+        const originalPage = cached ?? sql.privateAlbumBrowserQuery(request, current)
         const page = options.savedArtworkInventory || options.readPreparedArtwork ? { ...originalPage, items: originalPage.items.map(album => ({ ...album,
           artworkPrepared: options.readPreparedArtwork ? savedInventory(() => options.readPreparedArtwork!({ albumKey: album.id, rootId: album.rootId,
             editionId: album.editionId, representativeTrackId: album.representativeTrackId, revision: album.revision }), () => false)
@@ -357,8 +462,29 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
         const result = { revision, page }
         localAlbumPhase('owner.dto'); const pageValid = versioned ? dto.isLocalAlbumVersionedPage(result, request) : dto.isLocalAlbumPage(page, request); localAlbumMatch('dto', pageValid)
         if (!pageValid) return unavailable()
+        if (snapshot && !savedInventoryFailure) {
+          if (!cached) saveFirstPage(snapshot.file, snapshot.key, originalPage)
+          if (read.purpose !== 'background') noteDesktopSample('foreground', performance.now() - enteredAt, page, cached ? 'hit' : 'query')
+          logLibraryOperation('cache', 'albums.first-page', cached ? 'hit' : 'miss', { count: page.items.length })
+        }
+        if (read.purpose !== 'background') {
+          for (const album of page.items) {
+            if (album.kind !== 'source-directory' || !album.representativeTrackId) continue
+            const key = anchorKey(album.rootId, album.id)
+            visibleAnchors.delete(key)
+            visibleAnchors.set(key, album.representativeTrackId)
+            if (visibleAnchors.size > 1024) visibleAnchors.delete(visibleAnchors.keys().next().value!)
+          }
+        }
         emitLocalAlbumNodeTrace('ok'); noteReadTiming('owner.return', 'ok'); return result
       })
+      const immediate = readOnce(true)
+      if (immediate) return immediate
+      try { await warmDesktop() } catch { /* 后台失败时，重新核对来源并保留原始 SQL 兜底。 */ }
+      assertRead(read)
+      await refresh()
+      assertRead(read)
+      return readOnce(false) ?? unavailable()
     })
   }
   async function queryAlbums(request: dto.LocalAlbumQuery, read: LocalAlbumPrivateReadOptions = {}): Promise<dto.LocalAlbumPage> {
@@ -382,14 +508,22 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       })
     })
   }
+  // 只记最近打开的目录专辑定位线索，不缓存权限、音频或曲目事实。
+  // 只保留最近前台页面的定位线索。冷启动命中首页快照时也能定向查曲，成员和版本仍由 SQL 复核。
+  const visibleAnchors = new Map<string, string>()
+  const anchorKey = (root: string, key: string) => JSON.stringify([root, key])
+  let displayed: { key: string; root: string; anchor: string } | undefined
   async function queryAlbumTracks(request: dto.LocalAlbumTrackQuery): Promise<dto.LocalAlbumTrackPage> {
     return protect(async () => {
       localAlbumPhase('owner.input'); if (!dto.isLocalAlbumTrackQuery(request)) return invalid()
       localAlbumPhase('owner.refresh'); await refresh()
-      return withInventoryRead(() => {
+      const pageResult = withInventoryRead(() => {
         localAlbumPhase('owner.scope'); const current = scope(true)
         localAlbumPhase('owner.sql'); noteReadTiming('owner.sql.tracks', 'begin')
-        const page = sql.privateAlbumBrowserMembers(request, current); noteReadTiming('owner.sql.tracks', 'ok')
+        // 从搜索、恢复或跳转进入时不一定有首屏锚点。只用曲目定位目录，完整 SQL 仍核验成员与版次。
+        const anchor = request.lyricsFor?.trackId ?? visibleAnchors.get(anchorKey(request.rootId, request.albumKey))
+          ?? (displayed?.root === request.rootId && displayed.key === request.albumKey ? displayed.anchor : undefined)
+        const page = sql.privateAlbumBrowserMembers({ albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit }, current, anchor); noteReadTiming('owner.sql.tracks', 'ok')
         const factsStartedAtMs = performance.now()
         let detailMs = 0, parametersMs = 0, compareMs = 0
         const storedInventory = options.lyricsInventory
@@ -405,15 +539,40 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
           parametersMs += performance.now() - startedAtMs
           const lyricsPresence = inventory?.read(detail.track.id, request.rootId, detail.asset.fileRevision)
           const detailLyrics = storedInventory?.details?.(detail.track.id, request.rootId, detail.asset.fileRevision)
-          return { ...(detailLyrics?.plainSidecar ? {plainSidecar:true} : {}), ...(lyricsPresence ? { lyricsPresence } : {}), facts: { ...detail, fileParameters }, disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
+          const display = releaseTrackMetadata(detail.metadata.effective, member.fact.relative, page.album)
+          return { ...(display !== detail.metadata.effective ? { displayMetadata: display } : {}), ...(detailLyrics?.plainSidecar ? {plainSidecar:true} : {}), ...(lyricsPresence ? { lyricsPresence } : {}), facts: { ...detail, fileParameters }, disc: member.disc, trackNumber: member.trackNumber, sequence: member.sequence, statuses: member.statuses }
       })
       for (const [action, elapsedMs] of [['albums.track-details', detailMs], ['albums.file-parameters', parametersMs], ['albums.track-compare', compareMs]] as const)
         logLibraryOperation('library', action, 'complete', { elapsedMs, count: items.length, slowAfterMs: 50 })
       logLibraryOperation('library', 'albums.track-facts', 'complete', { elapsedMs: performance.now() - factsStartedAtMs, count: items.length, slowAfterMs: 50 })
       const result = { ...request, album: page.album, total: page.total, hasMore: page.hasMore, items }
       localAlbumPhase('owner.seal'); seal(current); localAlbumPhase('owner.dto'); if (!dto.isLocalAlbumTrackPage(result, request, page.album)) return unavailable()
-      noteReadTiming('owner.return', 'ok'); return result
+      if (page.album.editionId === null && page.album.representativeTrackId) {
+        displayed = { key: request.albumKey, root: request.rootId, anchor: page.album.representativeTrackId }
+      }
+      noteReadTiming('owner.return', 'ok'); return { result, current }
       })
+      const { result, current } = pageResult
+      const target = request.lyricsFor
+      if (!target) return result
+      // 单曲预览与写入工作台隔离。仅从原目录作者取得当前单轨来源，不能传路径或借用播放票据。
+      const first = result.items[0]!.facts
+      if (current.roots.find(row => row.root.id === request.rootId)?.availability !== 'ONLINE') return unavailable()
+      const capture = () => captureLocalFactsByIdentityReadonly({ local_track_id: target.trackId,
+        asset_id: first.asset.id, expected_asset_revision: target.fileRevision }, options.repository)
+      const facts = capture()
+      const signature = facts.observation && sourcePlaybackExpectedSignature(facts.sourceRoot, facts.observation.signature)
+      if (!signature || !equal(facts.track,first.track) || !equal(facts.asset,first.asset)) return changed()
+      const text = formatTimedLyrics(await readLocalPlaybackLyrics(facts, AbortSignal.timeout(2500), () => {
+        options.assertCurrent()
+        options.assertReadActive?.()
+      }, options.privateLyrics, true))
+      options.assertReadActive?.()
+      if (!equal(capture(),facts)) return changed()
+      withInventoryRead(() => seal(current))
+      const reply = text ? { ...result, lyricsText: text } : result
+      if (!dto.isLocalAlbumTrackPage(reply, request, result.album)) return unavailable()
+      return reply
     })
   }
   async function getArtwork(request: dto.LocalAlbumArtworkRequest, read: LocalAlbumPrivateReadOptions = {}): Promise<dto.LocalAlbumArtworkReply> {
@@ -466,7 +625,13 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       noteReadTiming('owner.return', 'ok'); return reply
     })
   }
-  async function inspectAlbum(request: LocalAlbumInspectRequest): Promise<LocalAlbumGroup> {
+  // 点播不使用维护问题和被拒绝文件，不能让两类清单阻塞音频，也不将空清单交给维护操作。
+  async function inspectPlaybackAlbum(request: LocalAlbumInspectRequest, trackId: string): Promise<Pick<LocalAlbumGroup, 'summary' | 'members'>> {
+    const { summary, members } = await readGroup(request, trackId)
+    return { summary, members }
+  }
+  function inspectAlbum(request: LocalAlbumInspectRequest): Promise<LocalAlbumGroup> { return readGroup(request) }
+  async function readGroup(request: LocalAlbumInspectRequest, anchorTrackId?: string): Promise<LocalAlbumGroup> {
     return protect(async () => {
       if (!closed(request, ['albumKey','rootId'], ['revision']) || !dto.isLocalAlbumTrackQuery({ albumKey: request.albumKey, rootId: request.rootId, offset: 0, limit: 1 })
         || Object.hasOwn(request, 'revision') && !opaque(request.revision)) return invalid()
@@ -480,7 +645,10 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       catch (error) { logLibraryOperation('cache', 'albums.queue-inspect.phase', 'error', { code: 'REFRESH_FAILED', elapsedMs: performance.now() - refreshStarted }); throw error }
       return measured('INVENTORY', () => withInventoryRead(() => {
         const current = measured('SCOPE', () => scope(false)), initialRequest = { albumKey: request.albumKey, rootId: request.rootId, offset: 0, limit: 200 }
-        const first = measured('MEMBERS', () => sql.privateAlbumBrowserMembers(initialRequest, current)), firstIssues = measured('ISSUES', () => sql.privateAlbumBrowserIssues(initialRequest, current, { buildDerivedIndex: false }))
+        const anchor = anchorTrackId ?? (displayed?.root === request.rootId && displayed.key === request.albumKey ? displayed.anchor : undefined)
+        const issueOptions = { buildDerivedIndex: false, ...(anchor ? { anchorTrackId: anchor } : {}) }
+        const first = measured('MEMBERS', () => sql.privateAlbumBrowserMembers(initialRequest, current, anchor))
+        const firstIssues = anchorTrackId ? { total: 0, rejectedTotal: 0, items: [], rejectedFiles: [] } : measured('ISSUES', () => sql.privateAlbumBrowserIssues(initialRequest, current, issueOptions))
         if (request.revision !== undefined && request.revision !== first.album.revision) return changed()
         if (!count(first.total) || !count(firstIssues.total) || !count(firstIssues.rejectedTotal)) return unavailable()
         if (first.total > maxMembers || first.total + firstIssues.rejectedTotal > maxMembers) return overBudget()
@@ -489,13 +657,13 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
         const ids = new Set<string>(), rejected = new Set<string>()
         const account = (value: unknown): void => { bytes += Buffer.byteLength(JSON.stringify(value)); if (bytes > maxBytes) overBudget() }
         for (let offset = 0; offset < Math.max(1, first.total, firstIssues.total, firstIssues.rejectedTotal); offset += 200) {
-          const pageRequest = { ...initialRequest, offset }, page = offset === 0 ? first : offset < first.total ? measured('MEMBERS', () => sql.privateAlbumBrowserMembers(pageRequest, current)) : null
+          const pageRequest = { ...initialRequest, offset }, page = offset === 0 ? first : offset < first.total ? measured('MEMBERS', () => sql.privateAlbumBrowserMembers(pageRequest, current, anchor)) : null
           if (page) {
             if (page.total !== first.total || !equal(page.album, first.album) || page.directory !== first.directory || page.items.length !== Math.min(200, Math.max(0, first.total - offset))) return changed()
             for (const member of page.items) { const id = member.fact.summary.track.id; if (ids.has(id)) return changed(); ids.add(id); account(member); members.push(member) }
           }
           if (offset === 0 || offset < Math.max(firstIssues.total, firstIssues.rejectedTotal)) {
-            const value = offset === 0 ? firstIssues : measured('ISSUES', () => sql.privateAlbumBrowserIssues(pageRequest, current, { buildDerivedIndex: false }))
+            const value = offset === 0 ? firstIssues : measured('ISSUES', () => sql.privateAlbumBrowserIssues(pageRequest, current, issueOptions))
             if (!count(value.total) || !count(value.rejectedTotal) || value.total !== firstIssues.total || value.rejectedTotal !== firstIssues.rejectedTotal
               || value.items.length !== Math.min(200, Math.max(0, value.total - offset)) || value.rejectedFiles.length !== Math.min(200, Math.max(0, value.rejectedTotal - offset))) return changed()
             for (const issue of value.items) { account(issue); issues.push(issue) }
@@ -508,13 +676,13 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       }))
     })
   }
-  function clearObservations(): void { queueAuditEpoch = Object.freeze({}); generation++; observations.clear(); pending.clear(); observationSourceRevision = null; observationEpoch++; observationCount = 0; lastRevision = null }
+  function clearObservations(): void { visibleAnchors.clear(); displayed = undefined; queueAuditEpoch = Object.freeze({}); generation++; observations.clear(); pending.clear(); observationSourceRevision = null; observationEpoch++; observationCount = 0; lastRevision = null }
   function invalidate(): void { clearObservations(); if (datasetId) options.repository.privateLocalAlbumArtworkObservations?.removeDataset(datasetId) }
   function invalidateRoot(libraryId:string):void{queueAuditEpoch = Object.freeze({});for(const values of [observations,pending])for(const [key,value]of values)if(value.rootId===libraryId)values.delete(key);observationCount=new Set([...observations.keys(),...pending.keys()]).size;options.repository.privateLocalAlbumArtworkObservations?.removeRoot(libraryId);observationEpoch++;lastRevision=null}
-  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates,
+  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, inspectPlaybackAlbum, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates, warmDesktop, stopDesktop,
     getCacheInfo: () => ({ mode: 'sql-paged' as const, revision: lastRevision, observationCount, bytes: Buffer.byteLength(JSON.stringify([...observations.values(), ...pending.values()])) }),
     close() { closedService = true; views = null; clearObservations() },
   }
 }
-export type LocalAlbumOwnerService = Omit<ReturnType<typeof createLocalAlbumOwnerService>, 'privateBackgroundCandidates'>
+export type LocalAlbumOwnerService = Omit<ReturnType<typeof createLocalAlbumOwnerService>, 'privateBackgroundCandidates' | 'warmDesktop' | 'stopDesktop'>
 export type LocalAlbumPrivateMobilePort = LocalAlbumOwnerService['privateMobile']

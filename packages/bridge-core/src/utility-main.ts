@@ -1,3 +1,4 @@
+import {queueProvider} from './application/bridge-controller.js';
 import { createMobileOwnerLoadTraceContext, withMobileOwnerLoadTrace, markMobileOwnerLoadTrace, observeMobileOwnerLoadTrace } from './mobile/owner-load-trace.js';
 import { createMobileRangeWindowCoreReceiver } from './mobile/range-window-observer.js';
 import { captureLocalAlbumContext, withLocalAlbumContext, runLocalAlbumContext, localAlbumPhase, localAlbumMatch, localAlbumReject, localAlbumRejectCode, emitLocalAlbumNodeTrace, type LocalAlbumNodeContext } from './shared/local-album-read-trace-node.js';
@@ -528,6 +529,7 @@ async function dispatch(
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.applyAlbumCover'];
       return runtime.libraryGovernance.applyAlbumCover({
+        privateOnly: true,
         rootId: p.rootId,
         relativeDir: p.relativeDir,
         imageUrl: p.imageUrl,
@@ -605,6 +607,7 @@ async function dispatch(
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.applyLocalAlbumCover'];
       return runtime.libraryGovernance.applyLocalAlbumCover({
+        privateOnly: true,
         rootId: p.rootId,
         relativeDir: p.relativeDir,
         bytesBase64: p.bytesBase64,
@@ -617,7 +620,7 @@ async function dispatch(
     case 'libraryGovernance.startArtworkBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startArtworkBatch'];
-      return runtime.libraryGovernance.startArtworkBatch({ bucket: p.bucket, overwriteExisting: p.overwriteExisting });
+      return runtime.libraryGovernance.startArtworkBatch({ privateOnly: true, bucket: p.bucket, overwriteExisting: p.overwriteExisting });
     }
     case 'libraryGovernance.stopArtworkBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
@@ -637,6 +640,10 @@ async function dispatch(
         album: p.album,
         year: p.year,
         editionLabel: p.editionLabel,
+        primaryGenre: p.primaryGenre,
+        language: p.language,
+        subGenres: p.subGenres,
+        region: p.region,
         role: p.role,
       });
     }
@@ -674,12 +681,12 @@ async function dispatch(
     case 'libraryGovernance.applyTrackLyrics': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.applyTrackLyrics'];
-      return runtime.libraryGovernance.applyTrackLyrics({ trackId: p.trackId, lrcText: p.lrcText, overwriteExisting: p.overwriteExisting });
+      return runtime.libraryGovernance.applyTrackLyrics({ privateOnly: true, trackId: p.trackId, lrcText: p.lrcText, overwriteExisting: p.overwriteExisting });
     }
     case 'libraryGovernance.startLyricsBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startLyricsBatch'];
-      return runtime.libraryGovernance.startLyricsBatch({ maxTracks: p.maxTracks });
+      return runtime.libraryGovernance.startLyricsBatch({ privateOnly: true, maxTracks: p.maxTracks });
     }
     case 'libraryGovernance.stopLyricsBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
@@ -702,7 +709,7 @@ async function dispatch(
     case 'libraryGovernance.getGenreFacets': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.getGenreFacets'];
-      return runtime.libraryGovernance.getGenreFacets({
+      return runtime.libraryGovernance.readGenreFacets({
         language: p.language,
         primaryGenre: p.primaryGenre,
       });
@@ -710,6 +717,7 @@ async function dispatch(
     case 'libraryGovernance.listTracksByFacet': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.listTracksByFacet'];
+      await runtime.libraryGovernance.prepareGenreBrowser();
       return runtime.libraryGovernance.listTracksByFacet({
         language: p.language,
         primaryGenre: p.primaryGenre,
@@ -1305,6 +1313,17 @@ export async function attachCoreRuntimePort(
     });
   };
   attachMobileSealedCoreReceiver(port, (event) => {
+    // 仅 Main 的私有端口允许附加成员，内部请求仍须通过原有完整校验。
+    let member:string|undefined;
+    if(isRecord(event.data) && Object.getOwnPropertyDescriptor(event.data,'type')?.value==='family-route-v1'){
+      const id=Object.getOwnPropertyDescriptor(event.data,'member')?.value;
+      const body=Object.getOwnPropertyDescriptor(event.data,'message')?.value;
+      if(typeof id!=='string'||!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(id)||!isRecord(body)
+        ||Object.keys(event.data).length!==3 || !runtime.familyRuntime) return;
+      if(Object.getOwnPropertyDescriptor(body,'type')?.value!=='mobile-content-core-request' && !requestId(body)) return;
+      event={...event,data:body};
+      member=id;
+    }
     if (shutdownReceipt.receive(port, event.data)) return;
     if(isRecord(event.data)&&(Object.getOwnPropertyDescriptor(event.data,'type')?.value==='musicbridge.lyrics.provider-reply'||Object.getOwnPropertyDescriptor(event.data,'type')?.value==='musicbridge.name.provider-reply'))return;
     if(isRecord(event.data)&&Object.getOwnPropertyDescriptor(event.data,'type')?.value==='musicbridge.workbench.frame'){wbReceive(event.data);return;}
@@ -1367,7 +1386,7 @@ export async function attachCoreRuntimePort(
         let response: MobileContentCoreResponse;
         try {
           response = captureMobileContentCoreResponse(await rangeWindow.run(call.id, call.action === 'source' ? call.request.operation : undefined,
-            () => runtime.mobileContentRpc!(call, controller.signal, onSettled)), call);
+            () => (member?runtime.familyRuntime!(member).runtime:runtime).mobileContentRpc!(call, controller.signal, onSettled)), call);
           if (mobileClosing || controller.signal.aborted) throw new MobileAuthPersistenceError('unknown');
         } catch (error) { response = mobileContentRpcFailure(call, error); }
         firstUnknown = 'kind' in response && response.kind === 'error' && response.outcome === 'unknown';
@@ -1399,6 +1418,9 @@ export async function attachCoreRuntimePort(
           let captured: typeof call;
           try { captured = observeMobileOwnerLoadTrace('core', 'core.capture', () => boundary.capture()); }
           catch { throw new MobileAuthPersistenceError('not-sent'); }
+          if (captured.request.kind === 'playback-activity' || captured.request.kind === 'media-source'
+            || (captured.request.kind === 'catalog' && captured.request.request.operation === 'getTrack')
+            || captured.request.kind === 'playback-history' || captured.request.kind === 'playback-save') runtime.noteMobilePlaybackActivity?.();
           result = await catalogTraceAsync('core.owner-await', () => observeMobileOwnerLoadTrace('core', 'core.owner', () => endpoint.mobileMain!(captured.request)));
           const valid = observeMobileOwnerLoadTrace('core', 'core.result', () => !mobileClosing && isMobileOwnerPrivateResult(result, call.request));
           if (!valid) { markMobileOwnerLoadTrace('core', 'core.result', 'invalid'); throw new MobileAuthPersistenceError('unknown'); }
@@ -1433,17 +1455,23 @@ export async function attachCoreRuntimePort(
         recorder?.mark('ipc', 'core-received', span?.context, {}, { command: parsed.value.command });
         let result: unknown, workbenchCloseFailure: unknown;
         try {
-          const operation = () => recorder ? withPerformanceContext(recorder, span?.context, () => dispatch(runtime, parsed.value)) : dispatch(runtime, parsed.value);
+          const run = () => {
+            if(!member) return dispatch(runtime,parsed.value);
+            const personal=runtime.familyRuntime!(member);
+            if(parsed.value.command.startsWith('smartPlaylist.') && parsed.value.command!=='smartPlaylist.generateDraft') throw new BridgeError('BAD_REQUEST','旧版个人歌单仅供主账号读取');
+            return queueProvider.run(personal.provider,()=>dispatch(personal.runtime,parsed.value));
+          };
+          const operation = () => recorder ? withPerformanceContext(recorder,span?.context,run) : run();
           if (parsed.value.command === 'core.shutdown') {
             mobileClosing = true; reads.cancelAll('shutdown');
             await runLibraryShutdownStep('utility.content', () => closeContentFlights());
             try { await runLibraryShutdownStep('utility.workbench', () => closeWorkbenchFlights()); } catch (error) { workbenchCloseFailure = error; }
             await runLibraryShutdownStep('utility.mobile', () => Promise.allSettled([...mobileFlights]));
           }
-          if (['auth.setCredential', 'auth.clearCredential', 'auth.logout'].includes(parsed.value.command)) reads.cancelWhere(command => command.startsWith('library.'), 'credential-changed');
+          if (!member && ['auth.setCredential', 'auth.clearCredential', 'auth.logout'].includes(parsed.value.command)) reads.cancelWhere(command => command.startsWith('library.'), 'credential-changed');
           if (parsed.value.command === 'roon.selectZone') reads.cancelWhere(command => !command.startsWith('library.') || command === 'library.match' || command === 'library.aggregateSearch', 'zone-changed');
           result = await (parsed.value.command === 'core.shutdown' ? runLibraryShutdownStep('utility.dispatch', operation)
-            : isLibraryReadCommand(parsed.value.command) ? reads.read(parsed.value, operation) : operation());
+            : !member && isLibraryReadCommand(parsed.value.command) ? reads.read(parsed.value, operation) : operation());
           if (workbenchCloseFailure !== undefined) throw workbenchCloseFailure;
           span?.end('ok');
         } catch (error) { span?.end('error'); throw error; }
@@ -1977,7 +2005,7 @@ export async function runCoreUtilityProcess(
                       ? trustedNetwork.audioEngine.ffmpegPath
                       : resolveDefaultCueFfmpegPath(),
                     dataDirectory,
-                    listLoudnessCandidates: (signal?: AbortSignal) => listLocalTracksForLoudness(dataDirectory, signal),
+                    listLoudnessCandidates: (signal?: AbortSignal, tracks?: ReadonlySet<string>) => listLocalTracksForLoudness(dataDirectory, signal, tracks),
                   },
                 } : {}),
                 lyricsMatchRepository: createLyricsMatchRepository({ filePath: path.join(dataDirectory, 'lyrics-matches.v1.json') }),
@@ -2057,7 +2085,7 @@ export async function runCoreUtilityProcess(
                         ? trustedNetwork.audioEngine.ffmpegPath
                         : resolveDefaultCueFfmpegPath(),
                       dataDirectory,
-                      listLoudnessCandidates: (signal?: AbortSignal) => listLocalTracksForLoudness(dataDirectory, signal),
+                      listLoudnessCandidates: (signal?: AbortSignal, tracks?: ReadonlySet<string>) => listLocalTracksForLoudness(dataDirectory, signal, tracks),
                     },
                   } : {}),
                   ...(recordingConverter ? { recordingConverter } : {}),

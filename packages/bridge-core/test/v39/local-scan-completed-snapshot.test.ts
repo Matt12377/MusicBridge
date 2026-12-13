@@ -16,6 +16,10 @@ import { RUST_MEDIA_METADATA_PARSER_VERSION } from '../../src/library/metadata-r
 import { createCompletedScanSnapshotView, verifyCompletedScanSnapshotDatabase, LOCAL_SCAN_SNAPSHOT_LIMITS } from '../../src/collection/local-scan-snapshot-view.js';
 import { scheduleScanAlbums, LOCAL_SCAN_DEFAULT_SETTINGS } from '../../src/collection/local-scan-settings.js';
 
+import { verifyLocalCatalogDatabase, captureLocalCatalogAuditState } from '../../src/collection/local-catalog-store.js';
+import { verifyLocalScanDatabase, captureLocalScanAuditState } from '../../src/collection/local-scan-store.js';
+import { readLocalStartupAuditCache, saveLocalStartupAuditCache } from '../../src/collection/local-startup-audit-cache.js';
+
 test.after(closeFreshMetadataReaderPool);
 const parseStarts = (events: readonly MetadataReaderLifecycle[]) => events.filter(event => event.type === 'metadata-phase' && event.stage === 'parse' && event.state === 'start').length;
 const digest = (value: Buffer) => createHash('sha256').update(value).digest('hex');
@@ -664,4 +668,42 @@ test('002完成快照私有header：外连接合法设置变动保ordinary拒绝
     try { assert.equal(view.privateLastSuccessId(f.library.id), id); assert.equal(view.load(f.library.id).lastSuccess?.attempt.attemptId, id); }
     finally { view.close(); }
   } finally { cold.close(); state.close(); }
+});
+
+for (const limited of [true, false]) test('完成扫描后保留启动核验，派生快照' + (limited ? '超限' : '成功'), {timeout:60_000}, async t => {
+  const f = await fixture(t, 3, limited ? {limits:{facts:1}} : {});
+  await f.scan();
+  const db = f.repository.localCatalog.privateRead(current => current);
+  // 首次创建可选表属于结构变化。先按旧库下次打开的路径核验完整结构。
+  verifyLocalCatalogDatabase(db);
+  verifyLocalScanDatabase(db);
+  const options = {implementationVersion:'b'.repeat(64)};
+  assert.ok(await saveLocalStartupAuditCache(db,f.file,options));
+  await f.scan();
+  const result = f.view.load(f.library.id);
+  assert.equal(result.status,limited ? 'failed' : 'ready');
+  if(limited) assert.equal(result.latestAttempt?.failureCode,'LIMIT_EXCEEDED');
+  assert.ok(captureLocalCatalogAuditState(db),'扫描后应能核对目录');
+  assert.ok(captureLocalScanAuditState(db),'派生快照不应让已核验的扫描失效');
+  assert.ok(await saveLocalStartupAuditCache(db,f.file,options));
+  await f.close();
+  const proof=await readLocalStartupAuditCache(f.file,options);
+  assert.ok(proof);
+});
+
+test('完成扫描后保留启动核验的凭据不能替等量未知写入续期', {timeout:60_000}, async t => {
+  const f = await fixture(t, 1);
+  const job = await f.scan();
+  const db = f.repository.localCatalog.privateRead(current => current);
+  verifyLocalCatalogDatabase(db);
+  verifyLocalScanDatabase(db);
+  assert.ok(captureLocalScanAuditState(db));
+  db.exec('BEGIN IMMEDIATE');
+  const publish = f.repository.localScan.privatePrepareSnapshotAudit(randomUUID(), '{}', 0);
+  assert.ok(publish);
+  // 仅在合成夹具做等值写入。一次主表 UPDATE 不得充当一条已提交的快照。
+  db.prepare('UPDATE local_scan_jobs SET data=data WHERE id=?').run(job.jobId);
+  db.exec('COMMIT');
+  publish();
+  assert.equal(captureLocalScanAuditState(db), undefined);
 });

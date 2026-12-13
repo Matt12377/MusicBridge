@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {randomUUID} from 'node:crypto'
 import type {LocalAlbumQuery,LocalAlbumSummary,LocalAlbumVersionedPage,LocalWorkbenchReceipt} from '@music-bridge/contracts'
-import {enumerateArtworkBatch,applyArtworkRow,settleArtworkRow,type ArtworkBatchRow} from '../src/renderer/src/composables/application/local-library-workbench/artwork-batch.js'
+import {enumerateArtworkBatch,applyArtworkRow,settleArtworkRow,type ArtworkBatchRow} from './compat/renderer/composables/application/local-library-workbench/artwork-batch.js'
 
 const rootId = randomUUID()
 const album = (n:number): LocalAlbumSummary => ({id:'edition-'+n,kind:'edition',editionId:randomUUID(),rootId,title:n<2?'同名专辑':'专辑 '+n,

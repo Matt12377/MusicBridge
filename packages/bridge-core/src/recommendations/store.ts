@@ -345,7 +345,8 @@ export class RecommendationsStore {
     nowMs: number;
   }): MousaRecordingSummary {
     let resolvedRecordingId = input.recordingId;
-    if (!resolvedRecordingId) {
+    // 同一已绑定音源沿用原录音 ID。索引换版和补语种不生成平行的红心历史。
+    if (!resolvedRecordingId || input.source.sourceKind === 'local') {
       const knownSource = this.db
         .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
         .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;

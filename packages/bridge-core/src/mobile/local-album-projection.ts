@@ -1,3 +1,4 @@
+import { releaseTrackMetadata } from '../collection/local-album-browser/release-classification.js';
 import type { MobileProjectionRow, MobileProjectionPage } from '../collection/local-album-browser/mobile-structure.js';
 import type { LocalAlbumSourceMemberIdentity } from '../collection/local-album-browser/source-member-identity.js';
 import { catalogTraceStep, catalogTraceEvent } from './catalog-private-trace.js';
@@ -190,7 +191,7 @@ export function createMobileLocalAlbumProjection(options: {
       const duration = ((end - start) * 1000n + rate / 2n) / rate;
       if (duration > BigInt(Number.MAX_SAFE_INTEGER)) return unavailable(); return Number(duration);
     }, rowOrdinal);
-    const rawArtists = localMetadataArtists(detail.metadata.effective);
+    const rawArtists = localMetadataArtists(relative ? releaseTrackMetadata(detail.metadata.effective, relative, row.album) : detail.metadata.effective);
     const projectedMobile = options.governanceProjector
       ? options.governanceProjector.projectMobileTrackFields({
         trackId: detail.track.id,
@@ -296,8 +297,13 @@ export function createMobileLocalAlbumProjection(options: {
         const sourceTrackId = parseMobileSourceLookup(request.itemId!);
         const selected = sourceTrackId ? (() => {
           const row = single(query({ kind: 'members', trackId: sourceTrackId }));
+          if (row.member?.fact.summary.track.id !== sourceTrackId) return changed();
           return { row, detail: detailFor(row, null), legacyEditionId: null };
         })() : resolveTrack(request.itemId!);
+        if (sourceTrackId) {
+          return { enabled, initial, start, albums, legacyEditionId: null,
+            page: { revision: initial, total: 1, items: [selected.row] } };
+        }
         filter = { ...filter, rootId: selected.row.album.rootId, albumKey: selected.row.album.id, trackId: selected.detail.track.id };
         legacyEditionId = selected.legacyEditionId;
       }
@@ -697,28 +703,51 @@ export function createMobileLocalAlbumProjection(options: {
   async function artwork(request: { serverId: string; artworkId: string }): Promise<MobileOwnerArtworkSnapshot> {
     const identity = parseMobileArtworkId(request.artworkId, datasetId); if (!identity) return missing();
     await refresh(); const initial = currentRevision();
-    const lookup = async (filter: LocalAlbumSqlMobileQuery): Promise<LocalAlbumSqlMobileRow> => {
-      if (!localAlbums.privateMobile.indexRead) return single(filter);
-      let page: Awaited<ReturnType<NonNullable<typeof localAlbums.privateMobile.indexRead>>>;
-      try { page = await localAlbums.privateMobile.indexRead({ ...filter, offset: 0, limit: 2 }); }
+    const { structure, cachedArtwork } = localAlbums.privateMobile;
+    const lookup = async (filter: LocalAlbumSqlMobileQuery, compact: boolean): Promise<ProjectionRow> => {
+      const requestPage = { ...filter, offset: 0, limit: 2 };
+      // 无索引的目录同样要在打开文件前核对封面归属和修订，不能从 single 提前返回。
+      if (!compact && !localAlbums.privateMobile.indexRead) {
+        const found = single(filter);
+        if (found.album.id !== identity.albumKey || (filter.rootId !== null && filter.rootId !== found.album.rootId)
+          || mobileArtworkRevisionHash(found.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
+        return found;
+      }
+      let page: { revision: string; total: number; items: readonly ProjectionRow[] };
+      try { page = compact ? await structure!(requestPage) : await localAlbums.privateMobile.indexRead!(requestPage); }
       catch (error) { return guarded(() => { throw error; }); }
       if (page.revision !== initial || page.total > 1) return changed();
       if (page.total !== 1 || page.items.length !== 1) return missing();
       const found = page.items[0]!;
-      if (found.groupHash !== mobileGroupHash(found.album.rootId, found.album.id)) return changed();
+      if (found.groupHash !== mobileGroupHash(found.album.rootId, found.album.id)
+        || found.album.id !== identity.albumKey || (filter.rootId !== null && filter.rootId !== found.album.rootId)
+        || mobileArtworkRevisionHash(found.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
       return found;
     };
-    const row = await lookup(query({ albumKey: identity.albumKey }));
-    if (mobileArtworkRevisionHash(row.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
-    const summary = row.album;
-    // 原Owner异步display路径持有原2槽/2秒与撤销范围；这里没有额外Native或放宽预算。
-    let result: Awaited<ReturnType<MobileLocalAlbums['getArtwork']>>;
-    try { result = await localAlbums.getArtwork({ albumKey: summary.id, rootId: summary.rootId, editionId: summary.editionId,
-      representativeTrackId: summary.representativeTrackId, revision: summary.revision }); }
-    catch (error) { return guarded(() => { throw error; }); }
-    const latest = await lookup(query({ rootId: summary.rootId, albumKey: summary.id }));
+    const filter = query({ albumKey: identity.albumKey });
+    // 热封面只走已就绪的目录结构和本地绑定。避免首屏的每一张图都排队等完整歌词索引。
+    // 读不到经过核验的副本时，仍由完整摘要提供真实修订，再进入原来的源文件读口。
+    const canUseCache = structure && cachedArtwork && localAlbums.privateMobile.isPrepared?.() !== false;
+    let row = await lookup(filter, !!canUseCache);
+    const cached = canUseCache && 'structureRevision' in row ? guarded(() => cachedArtwork!(row as MobileProjectionRow)) : null;
+    let result: Pick<Awaited<ReturnType<MobileLocalAlbums['getArtwork']>>, 'image' | 'status'>;
+    if (cached) result = cached;
+    else {
+      if (canUseCache) row = await lookup(filter, false);
+      const summary = row.album;
+      if (!('revision' in summary)) return unavailable();
+      try { result = await localAlbums.getArtwork({ albumKey: summary.id, rootId: summary.rootId, editionId: summary.editionId,
+        representativeTrackId: summary.representativeTrackId, revision: summary.revision }); }
+      catch (error) { return guarded(() => { throw error; }); }
+    }
+    const latest = await lookup(query({ rootId: row.album.rootId, albumKey: row.album.id }), !!cached);
     if (latest.artworkSourceRevision !== row.artworkSourceRevision || currentRevision() !== initial) return changed();
-    if (result.status === 'source-unavailable') return unavailable();
+    if (result.status === 'source-unavailable') {
+      // 有效目录中的源读取槽短暂紧张时，允许 Main 在原请求期限内重试一次。
+      // 已离线、身份变化、校验失败仍按原错误返回。
+      if (row.album.artworkState !== 'source-unavailable') throw new MobileServiceError(503, 'BUSY', true, 150);
+      return unavailable();
+    }
     if (!result.image) return missing();
     const display = result.image.display, bytes = Buffer.from(display.dataUrl.slice(23), 'base64');
     if (bytes.length !== display.bytes || bytes.length > 1024 * 1024 || bytes.length < 4

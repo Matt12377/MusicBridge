@@ -1,7 +1,41 @@
 import fs from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { LibraryGovernanceCoverCandidate } from '@music-bridge/contracts';
+
+// 显示用副本仅写入资料库，路径按原图内容隔离，绝不在 NAS 图片旁写入缓存。
+export function privatePreviewPath(database: string | null, digest: string): string | undefined {
+  if (!database || !path.isAbsolute(database) || !/^[a-f0-9]{64}$/u.test(digest)) return;
+  return path.join(path.dirname(database),'artwork-previews',digest+'.jpg');
+}
+export const previewSettings = [
+  ['-s','format','jpeg','-s','formatOptions','88','-Z','1000'],
+  ['-m','/System/Library/ColorSync/Profiles/sRGB Profile.icc','-s','format','jpeg','-s','formatOptions','76','-Z','800'],
+];
+
+export async function warmPrivatePreview(database:string, file:string, digest:string):Promise<void> {
+  const target=privatePreviewPath(database,digest);
+  if(process.platform!=='darwin' || !target) return;
+  const current=await fsp.lstat(target).catch(()=>undefined);
+  if(current && (!current.isFile() || current.size>0 && current.size<=1024*1024)) return;
+  for(const args of previewSettings) {
+    const temp=target+'.'+randomUUID()+'.jpg';
+    try {
+      await fsp.mkdir(path.dirname(target),{recursive:true,mode:0o700});
+      await promisify(execFile)('/usr/bin/sips',[...args,file,'--out',temp],{timeout:5000});
+      const data=await fsp.readFile(temp);
+      const header=inspectImageHeaderBuffer(data);
+      if(header?.mime==='image/jpeg' && header.width<=1200 && header.height<=1200 && data.length<=1024*1024) {
+        await fsp.rename(temp,target);
+        return;
+      }
+    } catch { /* 含大色彩配置的图可改用标准色彩空间重试。 */ }
+    finally {await fsp.unlink(temp).catch(()=>undefined);}
+  }
+}
 
 export interface ImageHeaderInfo {
   mime: 'image/jpeg' | 'image/png';
@@ -102,7 +136,7 @@ export async function extractEmbeddedCoverFromAudio(filePath: string): Promise<{
             const frameBody = view.subarray(pos, pos + frameSize);
             const textEncoding = frameBody[0]!;
             const mimeEnd = frameBody.indexOf(0, 1);
-            if (mimeEnd > 1 && mimeEnd + 2 < frameBody.length) {
+            if (mimeEnd > 1 && mimeEnd + 2 < frameBody.length && frameBody[mimeEnd + 1] === 3) {
               // skip mime + NUL + pictureType (1 byte)
               let descPos = mimeEnd + 2;
               if (textEncoding === 1 || textEncoding === 2) {
@@ -148,7 +182,7 @@ export async function extractEmbeddedCoverFromAudio(filePath: string): Promise<{
         const blockLen = (view[pos + 1]! << 16) | (view[pos + 2]! << 8) | view[pos + 3]!;
         pos += 4;
         if (blockLen < 0 || pos + blockLen > view.length) break;
-        if (blockType === 6 && blockLen > 32) {
+        if (blockType === 6 && blockLen > 32 && view.readUInt32BE(pos) === 3) {
           // METADATA_BLOCK_PICTURE
           let p = pos;
           const end = pos + blockLen;
@@ -227,7 +261,8 @@ export async function scanLocalCoverCandidates(input: {
   if (resolvedTarget !== normalizedRoot && !resolvedTarget.startsWith(`${normalizedRoot}${path.sep}`)) {
     return [];
   }
-  if (!fs.existsSync(resolvedTarget)) return [];
+  // 禁止中间符号链接将扫描引出授权目录或引入其他发行版的图片。
+  if (await fsp.realpath(resolvedTarget).catch(()=>null) !== resolvedTarget) return [];
 
   const foundImages: Array<{ fullPath: string; relLabel: string; priority: number }> = [];
   const audioSamplePaths: string[] = [];

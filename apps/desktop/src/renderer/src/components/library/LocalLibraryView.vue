@@ -6,15 +6,14 @@ import TrackTable from '../media/TrackTable.vue'
 import LocalAlbumBrowser from './local-browser/LocalAlbumBrowser.vue'
 import type { useLocalAlbumBrowser } from '../../composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import type { LocalWorkbenchLibrary } from '../../composables/application/local-library-workbench/library.js'
-import type { LocalAlbumWorkbenchRequest, LocalAlbumWorkbenchBatchRequest } from './local-browser/presentation.js'
 import LocalArtworkDialog from './LocalArtworkDialog.vue'
 import LocalOrganizerDialog from './LocalOrganizerDialog.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 import { localLibraryScanPresentation } from '../../composables/application/local-library-browser/scan-presentation.js'
 import { localLibraryPlaybackStatus, mbQueueOwnershipStatus } from '../player/details.js'
 
-const props = defineProps<{ session: ReturnType<typeof useLocalLibrary>; playbackState: PlaybackSnapshot | null; browser?: ReturnType<typeof useLocalAlbumBrowser>; workspace?: LocalWorkbenchLibrary; scanJobs?: readonly ScanJobRecord[]; scanStatusError?: string; externalRelocationDialog?: boolean; externalMaintenanceDialogs?: boolean; externalSessionLifecycle?: boolean; viewMode?: 'albums' | 'tracks'; selectedTrackId?: string | null; workbenchEntryError?: string; workbenchOpening?: boolean; albumBackLabel?: string }>()
-const emit = defineEmits<{ 'open-queue': []; 'open-outbox': []; 'open-settings': []; updated: []; workbench: [request: LocalAlbumWorkbenchRequest]; 'workbench-batch': [request: LocalAlbumWorkbenchBatchRequest]; 'update:viewMode': [value: 'albums' | 'tracks']; 'update:selectedTrackId': [value: string | null]; 'back-album': []; 'select-album': [] }>()
+const props = defineProps<{ session: ReturnType<typeof useLocalLibrary>; playbackState: PlaybackSnapshot | null; browser?: ReturnType<typeof useLocalAlbumBrowser>; workspace?: LocalWorkbenchLibrary; scanJobs?: readonly ScanJobRecord[]; scanStatusError?: string; externalRelocationDialog?: boolean; externalMaintenanceDialogs?: boolean; externalSessionLifecycle?: boolean; viewMode?: 'albums' | 'tracks'; selectedTrackId?: string | null; albumBackLabel?: string }>()
+const emit = defineEmits<{ 'open-queue': []; 'open-outbox': []; 'open-settings': []; updated: []; 'update:viewMode': [value: 'albums' | 'tracks']; 'update:selectedTrackId': [value: string | null]; 'back-album': []; 'select-album': [] }>()
 const fallbackViewMode = ref<'albums' | 'tracks'>(props.browser ? 'albums' : 'tracks')
 const viewMode = computed({ get: () => props.viewMode ?? fallbackViewMode.value, set: (value: 'albums' | 'tracks') => { fallbackViewMode.value = value; emit('update:viewMode', value) } })
 const model = reactive(props.session), queryDraft = ref(model.query), rootDraft = ref(model.rootId ?? '')
@@ -131,7 +130,7 @@ defineExpose({ returnMaintenanceFocus: organizerReturnFocus })
     <section v-if="scanPresentation.onboarding" class="local-library-onboarding settings-glass-panel" aria-labelledby="local-library-add-heading" data-testid="local-library-onboarding">
       <i class="bi bi-folder2-open" aria-hidden="true"></i><h2 id="local-library-add-heading">添加本地音乐库</h2>
       <p>选择音乐文件夹后会自动扫描，建立可以持续浏览和播放的音乐库。</p>
-      <p class="local-note">扫描时专辑会陆续显示，优先读取目录封面与音频内嵌封面。缺少封面时显示占位，可稍后到设置中整理。</p>
+      <p class="local-note">扫描时专辑会陆续显示，优先读取目录封面与音频内嵌封面。缺少的封面由媒体处理中心在空闲时补齐。</p>
       <button type="button" class="primary-button" :disabled="!props.workspace || props.workspace.addingLibrary.value || props.workspace.busy.value || props.workspace.pending.value" @click="addMusicLibrary">{{ props.workspace?.addingLibrary.value ? '正在添加音乐库…' : '选择音乐文件夹' }}</button>
       <p v-if="props.workspace?.error.value" class="local-error" role="alert">{{ props.workspace.error.value }}</p>
       <button v-if="props.workspace?.pending.value || props.workspace?.error.value" type="button" class="text-button" @click="emit('open-settings')">到设置核对音乐库状态</button>
@@ -147,14 +146,12 @@ defineExpose({ returnMaintenanceFocus: organizerReturnFocus })
       <header class="local-library-heading"><div><p class="section-kicker">本地数字音乐</p><h1 id="local-library-heading">本地音乐</h1><p>浏览专辑与版本，原文件直送所选 Roon 播放目标。</p></div><div class="button-row"><button type="button" @click="emit('open-queue')">打开原播放队列</button></div></header>
       <div class="local-target" aria-live="polite"><strong>播放目标：{{ model.targetLabel }}</strong><span v-if="model.target">Roon Core {{ model.target.core_id }} · Zone {{ model.target.zone_id }}</span><span>当前观察：{{ playbackStatus.state }} · {{ playbackStatus.delivery }}</span><span>{{ playbackStatus.request }}</span><button v-if="model.canReadOriginalPlay" type="button" :disabled="model.actionBusy" @click="model.readOriginalPlay()">核对原点播</button><p v-if="queueOwnership">{{ queueOwnership }}</p></div>
     </template>
-    <p v-if="workbenchOpening" role="status">正在读取完整专辑范围…</p>
-    <p v-if="workbenchEntryError" class="local-library-error" role="alert">{{ workbenchEntryError }}</p>
-    <LocalAlbumBrowser v-if="props.browser && viewMode === 'albums'" embedded :show-controls="false" :back-label="props.albumBackLabel" :empty-title="scanPresentation.emptyTitle" :empty-copy="scanPresentation.emptyCopy" :state="props.browser.snapshot.value" :roots="model.roots" :playback-pending="model.actionBusy" :read-available="true" :management-available="!!props.workspace?.state.value"
+    <LocalAlbumBrowser v-if="props.browser && viewMode === 'albums'" embedded :show-controls="false" :back-label="props.albumBackLabel" :empty-title="scanPresentation.emptyTitle" :empty-copy="scanPresentation.emptyCopy" :state="props.browser.snapshot.value" :roots="model.roots" :playback-pending="model.actionBusy" :read-available="true"
       @search="albumSearch" @select="selectAlbum" @back="backAlbum"
       @retry="props.browser.refresh(true)" @load-more="props.browser.loadMore()" @retry-detail="props.browser.refreshAlbum(true)" @load-more-tracks="props.browser.loadMoreTracks()"
-      @artwork-window="props.browser.setArtworkWindow($event)" @ensure-artwork="props.browser.ensureArtwork($event)" @retry-artwork="props.browser.retryArtwork($event)" @update:scroll-top="props.browser.setScrollTop($event)" @update:selected-album-ids="props.browser.setSelectedAlbums($event)"
+      @artwork-window="props.browser.setArtworkWindow($event)" @ensure-artwork="props.browser.ensureArtwork($event)" @retry-artwork="props.browser.retryArtwork($event)" @update:scroll-top="props.browser.setScrollTop($event)"
       @play="model.playTrack($event)" @queue="model.playTrack($event, 'APPEND_MB_QUEUE')" @play-next="model.playTrack($event, 'PLAY_NEXT_MB_QUEUE')" @open-track="albumTrackDetail"
-      @workbench="emit('workbench', $event)" @workbench-batch="emit('workbench-batch', $event)" />
+      />
     <form v-if="viewMode === 'tracks'" class="local-library-search" role="search" aria-label="搜索本地音乐" @submit.prevent="search">
       <label for="local-library-query">搜索曲目、艺术家、专辑与已有版本</label>
       <div class="local-search-controls"><input id="local-library-query" ref="searchInput" v-model="queryDraft" type="search" autocomplete="off" placeholder="保留版本信息的名称" aria-describedby="local-library-query-hint"><label class="local-root-filter"><span>目录</span><select v-model="rootDraft" aria-label="搜索目录"><option value="">全部已加入目录</option><option v-for="root in model.roots" :key="root.root.id" :value="root.root.id">{{ root.label }} · {{ rootAvailability[root.availability] }}</option></select></label><button type="submit">搜索</button><button type="button" @click="model.refresh()">刷新</button></div>
@@ -166,6 +163,10 @@ defineExpose({ returnMaintenanceFocus: organizerReturnFocus })
     <p v-if="!props.browser && model.selectionMode" class="local-note">按曲目选择，翻页与搜索会保留已选内容；保存前逐项预览。</p><p v-if="model.selectionError" class="local-error" role="alert">{{ model.selectionError }}</p>
     <p v-if="model.error" class="local-error" role="alert">{{ model.error }} <button type="button" @click="model.ensureRange(Math.floor(model.scrollTop / 84), Math.floor(model.scrollTop / 84) + 24)">重试读取</button></p>
     <p v-if="model.actionError" class="local-error" role="alert">{{ model.actionError }}</p>
+    <div v-if="props.browser && model.needsPlayCheck && model.canReadOriginalPlay" class="local-target" role="status">
+      <span>{{ playbackStatus.request }}</span>
+      <button type="button" class="secondary-button" :disabled="model.actionBusy" @click="model.readOriginalPlay()">核对原点播</button>
+    </div>
     <p v-if="model.pendingOverride || model.pendingRelocation || model.relocationUnknown" class="local-note">请核对已有请求。<button type="button" @click="emit('open-outbox')">打开未确认操作</button></p>
     <div v-if="viewMode === 'tracks'" class="local-library-body" :class="{ 'has-detail': visibleSelectedId }">
       <div v-show="!visibleSelectedId" ref="trackList" class="local-track-list"><div class="local-results-summary" aria-live="polite"><span v-if="model.loaded">{{ model.total }} 首{{ model.query ? ` · “${model.query}”的结果` : '' }}</span><span v-if="model.loading" role="status">正在读取…</span><span v-if="model.stale">正在显示上次成功读取的结果。</span></div>

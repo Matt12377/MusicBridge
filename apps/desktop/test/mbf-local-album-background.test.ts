@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { effectScope, nextTick, watch } from 'vue'
 import { createLocalAlbumBrowserModel } from '../src/renderer/src/composables/application/local-library-browser/model.js'
-import { useLocalAlbumBrowser, useLocalAlbumBrowserPages } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
+import { useLocalAlbumBrowser, useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import type { LocalAlbumArtworkReply, LocalAlbumArtworkRequest, LocalAlbumBrowserApi, LocalAlbumFilterCounts, LocalAlbumPage, LocalAlbumQuery, LocalAlbumSummary, LocalAlbumTrackPage, LocalAlbumTrackQuery } from '../src/renderer/src/composables/application/local-library-browser/types.js'
 import { LOCAL_ALBUM_STATUSES } from '../src/renderer/src/composables/application/local-library-browser/types.js'
 
@@ -107,14 +107,14 @@ test('离页立即停止后台目录与暖图，迟到图片不覆盖保留快�
 
 test('双入口显式开启RAM预热仍自动读取目录，普通多页返回保留已确认结果', async t => {
   const values = albums(7), requests: number[] = [], scope = effectScope()
-  const pages = scope.run(() => useLocalAlbumBrowserPages({ backgroundArtworkLoading: true, pageSize: 2, api: api(values, {
+  const pages = scope.run(() => useLocalAlbumGallery({ backgroundArtworkLoading: true, pageSize: 2, api: api(values, {
     queryAlbums: async request => { requests.push(request.offset); return page(request, values) },
   }) }))!
-  t.after(() => scope.stop()); await pages.localLibrary.activate()
-  await until(() => pages.localLibrary.items.value.length === 7 && pages.localLibrary.backgroundArtwork.value?.completed === 7, '正式入口默认开启目录和封面后台读取')
-  const before = pages.localLibrary.snapshot.value, reads = requests.length
-  pages.localLibrary.setScrollTop(400); pages.localLibrary.deactivate(); await pages.localLibrary.activate()
-  assert.equal(requests.length, reads); assert.equal(pages.localLibrary.items.value, before.items); assert.equal(pages.localLibrary.scrollTop.value, 400)
+  t.after(() => scope.stop()); await pages.activate()
+  await until(() => pages.items.value.length === 7 && pages.backgroundArtwork.value?.completed === 7, '正式入口默认开启目录和封面后台读取')
+  const before = pages.snapshot.value, reads = requests.length
+  pages.setScrollTop(400); pages.deactivate(); await pages.activate()
+  assert.equal(requests.length, reads); assert.equal(pages.items.value, before.items); assert.equal(pages.scrollTop.value, 400)
 })
 
 test('10001项默认101页普通返回不重复查询，明确刷新与范围变更仍读取真实新事实', async t => {

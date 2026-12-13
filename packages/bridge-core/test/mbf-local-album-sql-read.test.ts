@@ -645,6 +645,16 @@ test('播放物化定向SQL：真实冷Owner保205成员及完整问题和拒收
   await assert.rejects(service.inspectAlbum({ albumKey: album.id, rootId: otherRootId, revision: album.revision }), errorCode('SNAPSHOT_CHANGED'))
   await assert.rejects(materializeLocalAlbumQueue(repository, albums, selection, datasetId, Date.now()-1, () => {}), error => error instanceof MBQueueStoreError && error.code === 'QUEUE_CONFLICT')
   assert.equal(inspectCalls, 1, '过期请求在Owner读取前仍按原期限拒绝')
+  // 实际播放入口只查完整成员，维护读取仍能看到上面核对过的全部拒收事实。
+  const quick = await materializeLocalAlbumQueue(repository, {
+    inspectAlbum: async () => assert.fail('播放不应请求维护清单'),
+    inspectPlaybackAlbum: service.inspectPlaybackAlbum,
+  }, selection, datasetId, Date.now()+2000, () => {})
+  assert.deepEqual(quick, result)
+  const pick = await service.inspectPlaybackAlbum({ albumKey: album.id, rootId, revision: album.revision }, selection.local_track_id)
+  assert.equal('issues' in pick, false)
+  assert.equal(pick.members.length, 205)
+  await assert.rejects(service.inspectPlaybackAlbum({ albumKey: album.id, rootId, revision: 'stale' }, selection.local_track_id), errorCode('SNAPSHOT_CHANGED'))
 })
 
 test('专辑定向SQL：冷详情和单图不构造全库索引，合法热缓存与原屏障同结果', t => {
@@ -1524,6 +1534,8 @@ test('SQL完整CUE大库：4104目录与61560个合成WAV资产引用跨库存�
   const first = f.reader({ artworkInventory: inventory }, lookup).queryAlbums(query({ limit: 10 }))
   assert.equal(first.total, directoryCount); assert.equal(first.counts['cue-unsplit'], 0)
   assert.equal(f.cueDecodes, directoryCount, '每项CUE的61560个原asset/scan引用均已实际校验一次')
+  const coldBatches = Math.ceil(directoryCount / Math.floor(7000 / perDirectory))
+  assert.equal(compactBuilds, coldBatches, '首轮按完整目录划分，每一批只聚合一次')
   for (const [index, album] of first.items.entries()) {
     revision = `resource-${index + 2}`; states.set(album.id, index % 2 ? 'missing' : 'available')
     const reader = f.reader({ artworkInventory: inventory }, lookup), context = reader.getArtworkContext(artworkRequest(album))
@@ -1531,7 +1543,8 @@ test('SQL完整CUE大库：4104目录与61560个合成WAV资产引用跨库存�
     const page = reader.queryAlbums(query({ limit: 10 }))
     assert.equal(page.total, directoryCount); assert.equal(page.counts['has-artwork'], Math.floor(index / 2) + 1); assert.equal(page.counts['missing-artwork'], Math.floor((index + 1) / 2))
   }
-  assert.equal(compactBuilds, 1); assert.equal(cueBuilds, 1); assert.equal(f.cueDecodes, directoryCount)
+  assert.equal(compactBuilds, coldBatches, '所有库存修订均不得再做任何一次分组查询')
+  assert.equal(cueBuilds, 1); assert.equal(f.cueDecodes, directoryCount)
   const target = first.items[0]!, source = values.find(value => value.summary.track.id === target.representativeTrackId)!, directory = parentForTest(source.relative)
   const originalCue = cues.find(value => parentForTest(value.item.relative) === directory)!
   f.db.prepare('UPDATE local_cue_sources SET data=? WHERE library_root_id=? AND relative=?').run(JSON.stringify({ ...originalCue, item: { ...originalCue.item, signature: 'changed-cue-signature' } }), rootId, originalCue.item.relative)

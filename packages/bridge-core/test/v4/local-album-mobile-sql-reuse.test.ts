@@ -269,15 +269,18 @@ test('单曲快路保留过滤后的分页，同目录错分组和另一根的�
   assert.equal(f.fullRootReads(), 0)
 })
 
-test('缺少唯一分组和非空搜索的单曲请求仍整件回退原完整SQL', t => {
+test('仅按单曲 ID 可复用已核验的目录，带非空搜索时仍回退完整 SQL', t => {
   const f = fixture(t), fact = f.facts[1]!, requests = [
     mobile({ kind: 'members', trackId: fact.summary.track.id, limit: 2 }),
     mobile({ kind: 'members', trackId: fact.summary.track.id, query: '歌曲2', limit: 2 }),
   ]
   const expected = requests.map(request => f.reader.queryMobile(request))
   f.reader.queryAlbums(desktop()); const reader = f.makeReader(); f.reset()
-  assert.deepEqual(requests.map(request => reader.queryMobile(request)), expected)
-  assert.equal(f.fullRootReads(), 4, '单曲ID本身不能给整个scope或多个分组提供目录授权')
+  assert.deepEqual(reader.queryMobile(requests[0]!), expected[0])
+  assert.equal(f.fullRootReads(), 0, '单曲主键已定位到唯一目录，不应再扫描所有根')
+  f.reset()
+  assert.deepEqual(reader.queryMobile(requests[1]!), expected[1])
+  assert.equal(f.fullRootReads(), 2, '非空搜索仍须在两个根上完成原始事实查询')
 })
 
 test('单曲候选仍受未知CUE、发行和artist组织守卫约束，不从摘要冒领目录能力', t => {

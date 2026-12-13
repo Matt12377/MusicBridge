@@ -988,8 +988,12 @@ function lyricsReceiptResult(value: unknown): value is dto.LocalLyricsSaveReceip
     && new Set(value.tracks.map(row => (row as dto.LocalLyricsTrackReceipt).trackId)).size === value.tracks.length
 }
 function lyricsSessionResult(value: unknown): value is dto.LocalLyricsSession {
-  if (!ownResult(value,['sessionId','scope','state','tracks','candidates'],['pendingOperations']) || !dto.isLocalLyricsId(value.sessionId) || !dto.isLocalLyricsScope(value.scope)
+  if (!ownResult(value,['sessionId','scope','state','tracks','candidates'],['pendingOperations','existingText']) || !dto.isLocalLyricsId(value.sessionId) || !dto.isLocalLyricsScope(value.scope)
     || !stateResult(value.state,['querying','ready','cancelled','stale']) || !arrayResult(value.tracks,10000) || !arrayResult(value.candidates,dto.LOCAL_LYRICS_LIMITS.sessionBodyBytes)) return false
+  if ('existingText' in value && (value.state !== 'ready' || value.candidates.length !== 0 || value.tracks.length !== 1
+    || !dto.isLocalLyricsSafeText(value.existingText, dto.LOCAL_LYRICS_LIMITS.bodyBytes, true) || !value.existingText.trim()
+    || (value.tracks[0] as dto.LocalLyricsTrackView | undefined)?.match !== 'existing'
+    || (value.tracks[0] as dto.LocalLyricsTrackView | undefined)?.presence !== 'true')) return false
   if (!value.candidates.every(candidate => dto.isLocalLyricsCandidateDetail({candidate,body:'核验候选'}))) return false
   const candidates = value.candidates as unknown as dto.LocalLyricsCandidate[]
   if (new Set(candidates.map(row => row.candidateId)).size !== candidates.length || !value.tracks.every(track => {

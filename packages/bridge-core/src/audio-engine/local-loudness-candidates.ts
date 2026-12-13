@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buildLoudnessAlbumKey, type LoudnessScanCandidate } from './loudness-store.js';
 
-const SUPPORTED_EXTENSIONS = new Set([
+export const SUPPORTED_EXTENSIONS = new Set([
   '.flac',
   '.wav',
   '.wave',
@@ -82,7 +82,7 @@ interface GovernanceOverlayRow {
   canonicalArtist?: string;
 }
 
-function loadGovernanceOverlaysReadonly(dataDirectory: string): Map<string, GovernanceOverlayRow> {
+function loadGovernanceOverlaysReadonly(dataDirectory: string, tracks?: ReadonlySet<string>): Map<string, GovernanceOverlayRow> {
   const map = new Map<string, GovernanceOverlayRow>();
   const govDbPath = path.join(dataDirectory, 'library-governance.v1.sqlite');
   if (!existsSync(govDbPath)) return map;
@@ -96,8 +96,9 @@ function loadGovernanceOverlaysReadonly(dataDirectory: string): Map<string, Gove
       .get();
     if (!exists) return map;
     const rows = db
-      .prepare(`SELECT track_id, role, title, album, artist, canonical_artist FROM track_governance_overlay`)
-      .all() as Array<Record<string, unknown>>;
+      .prepare(`SELECT track_id, role, title, album, artist, canonical_artist FROM track_governance_overlay
+        ${tracks ? 'WHERE track_id IN (SELECT value FROM json_each(?))' : ''}`)
+      .all(...(tracks ? [JSON.stringify([...tracks])] : [])) as Array<Record<string, unknown>>;
     for (const r of rows) {
       const id = String(r.track_id ?? '');
       if (!id) continue;
@@ -129,12 +130,13 @@ function loadGovernanceOverlaysReadonly(dataDirectory: string): Map<string, Gove
 export async function listLocalTracksForLoudness(
   dataDirectory: string,
   signal?: AbortSignal,
+  tracks?: ReadonlySet<string>,
 ): Promise<readonly LoudnessScanCandidate[]> {
   if (signal?.aborted) return [];
   const dbPath = findActiveCollectionDatabaseFile(dataDirectory);
   if (!dbPath) return [];
 
-  const overlays = loadGovernanceOverlaysReadonly(dataDirectory);
+  const overlays = loadGovernanceOverlaysReadonly(dataDirectory, tracks);
 
   let rows: Array<{
     trackId: string;
@@ -173,9 +175,10 @@ export async function listLocalTracksForLoudness(
         FROM local_catalog_tracks t
         JOIN local_catalog_assets a ON a.id = t.asset_id
         JOIN source_roots sr ON sr.id = a.source_root_id
+        ${tracks ? 'WHERE t.id IN (SELECT value FROM json_each(?))' : ''}
         LIMIT 300000
       `)
-      .all() as Array<Record<string, unknown>>;
+      .all(...(tracks ? [JSON.stringify([...tracks])] : [])) as Array<Record<string, unknown>>;
 
     rows = rawRows.map((r) => {
       const assetObj = safeJsonParse(r.assetData);
@@ -194,7 +197,8 @@ export async function listLocalTracksForLoudness(
         obsData: typeof r.obsData === 'string' ? r.obsData : null,
       };
     });
-  } catch {
+  } catch (error) {
+    if (tracks) throw error;
     return [];
   } finally {
     try { db?.close(); } catch { /* ignore */ }
@@ -218,7 +222,7 @@ export async function listLocalTracksForLoudness(
 
     // Skip whole-disc master archives governed by v5.7.0 (individual split tracks are scanned instead!)
     const gov = overlays.get(row.trackId);
-    if (gov?.role === 'whole_disc_master') continue;
+    if (gov?.role === 'whole_disc_master' || gov?.role === 'sacd_iso_master') continue;
 
     const rootObj = safeJsonParse(row.rootData);
     if (!rootObj || rootObj.authorized !== true || typeof rootObj.path !== 'string') continue;

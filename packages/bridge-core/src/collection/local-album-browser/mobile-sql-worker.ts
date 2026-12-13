@@ -62,7 +62,17 @@ export function createArtistIndexSqlWorker(options: MobileSqlWorkerOptions, data
   const actor = createSqlWorker<ArtistIndexCandidatePage>(options, datasetId);
   return { read: actor.read, close: actor.close };
 }
-function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, indexDatasetId?: string) {
+// 复用同一套文件身份、审计、取消及真实退出协议。结构候选只交给原 Owner，绝不进入公开 IPC。
+export async function buildDesktopGroups(options: MobileSqlWorkerOptions, datasetId: string, scope: LocalAlbumSqlScope, check: () => void) {
+  if (!isCommandOutboxDatasetId(datasetId)) throw fail();
+  let snapshot: unknown;
+  const worker = createSqlWorker(options, datasetId, value => { snapshot = value; });
+  try { await worker.prepare(scope, check); }
+  finally { await worker.close(); }
+  check();
+  return snapshot;
+}
+function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, indexDatasetId?: string, desktop?: (snapshot: unknown) => void) {
   const isExpectedPage = (value: unknown): value is SqlPage => indexDatasetId ? isArtistIndexCandidatePage(value) : isMobileStructurePage(value);
   let closed = false, fatal: Error | undefined, actor: Actor | undefined, active: Job | undefined;
   let sequence = 0, closeFlight: Promise<void> | undefined, reserved = false;
@@ -104,7 +114,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
   function receive(value: unknown): void {
     const current = actor;
     if (!current || !value || typeof value !== 'object' || current.exited) { rejectActor(); return; }
-    const message = value as { type?: unknown; stage?: unknown; jobId?: unknown; page?: unknown; code?: unknown };
+    const message = value as { type?: unknown; stage?: unknown; jobId?: unknown; revision?: unknown; snapshot?: unknown; page?: unknown; code?: unknown };
     if (keys(value, ['type', 'stage']) && message.type === 'stage') {
       if (message.stage === 'opened' && !current.opened && !current.neverOpened && !current.closedAck) { current.opened = true; return; }
       if (message.stage === 'closed' && current.opened && !current.closedAck && current.closeSent && (!active || active.terminal || fatal)) {
@@ -145,7 +155,11 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
     if (keys(value, ['type', 'jobId', 'code']) && message.type === 'failure' && codes.includes(message.code as Code)) {
       job.failure ??= new LocalAlbumReadError(message.code as Code, '移动目录结构作者安全拒绝。'); finishJob(job); return;
     }
-    if (job.entered && job.kind === 'prepare' && keys(value, ['type', 'jobId']) && message.type === 'prepared') { finishJob(job); return; }
+    if (desktop && job.entered && job.kind === 'prepare' && keys(value, ['type', 'jobId', 'revision', 'snapshot'])
+      && message.type === 'prepared' && message.revision === job.scope.revision) {
+      desktop(message.snapshot); finishJob(job); return;
+    }
+    if (!desktop && job.entered && job.kind === 'prepare' && keys(value, ['type', 'jobId']) && message.type === 'prepared') { finishJob(job); return; }
     if (job.entered && job.kind === 'read' && keys(value, ['type', 'jobId', 'page']) && message.type === 'result'
       && isExpectedPage(message.page) && message.page.revision === job.scope.revision
       && message.page.items.every(row => job.scope.roots.some(view => view.root.id === row.album.rootId))) {
@@ -161,7 +175,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
     const env = Object.fromEntries(['TMPDIR', 'TMP', 'TEMP'].flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]!]]));
     const settings: WorkerOptions = { env, workerData: { databaseFile: options.databaseFile, fileIdentity, cancellation: buffer,
       ...(startupAudit ? { startupAudit } : {}),
-      ...(indexDatasetId ? { purpose: 'artist-index', datasetId: indexDatasetId } : {}) } };
+      ...(indexDatasetId ? { purpose: desktop ? 'desktop-groups' : 'artist-index', datasetId: indexDatasetId } : {}) } };
     const worker = options.workerFactory ? options.workerFactory(settings)
       : new Worker(options.entry ?? new URL('./mobile-sql-worker-entry.js', import.meta.url), settings);
     let finishExit!: () => void;

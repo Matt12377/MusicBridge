@@ -35,6 +35,8 @@ export interface MobilePlaybackSourcePort {
   capabilities?(): Promise<Readonly<{ resourceDsdToPcm: boolean }>>;
   status?(handle: string, signal: AbortSignal): Promise<MobilePlaybackPreparedSource | MobilePlaybackPreparingSource>;
   verify(handle: string): Promise<void>;
+  /** 仅可信本地来源可声明 renew 自带相同的文件和票据校验。 */
+  localRenewIncludesVerification?(handle: string): boolean;
   /** 本域真实会话作者确认并续租；不能用手机 observation 冒充 Roon 确认。 */
   renew(handle: string): Promise<void>;
   /** 每个 HTTP 独立 readId；同一 readId 的调用串行，块最多 64KiB。 */

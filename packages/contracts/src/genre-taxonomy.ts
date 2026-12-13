@@ -190,6 +190,7 @@ export type GenreClassificationSource =
   | 'embedded_tag'
   | 'dir_prior'
   | 'online_db'
+  | 'album_evidence'
   | 'clap_coreml'
   | 'legacy_remap'
   | 'manual';
@@ -280,6 +281,18 @@ interface RawTagRule {
 }
 
 const RAW_TAG_RULES: readonly RawTagRule[] = [
+  // 外文风格只认完整词组。标签使用的文字不代表演唱语种，发行地区也不代表风格。
+  { pattern: /^(?:ポップス?|ポピュラー音楽|国内ポップス|domestic\s*\(j-pops?\)|j-pops|팝|팝송|대중가요|流行樂|流行曲|musique pop|música pop|поп-музыка)$/iu, primary:'pop' },
+  { pattern: /^(?:ロック|ロックンロール|록|록 음악|록음악|搖滾|搖滾樂|рок|rockmusik|musique rock|música rock)$/iu, primary:'rock' },
+  { pattern: /^(?:ジャズ|재즈|爵士樂|джаз|musique jazz)$/iu, primary:'jazz' },
+  { pattern: /^(?:ブルース|ソウル|リズム[・&]ブルース|블루스|알앤비|节奏布鲁斯|節奏藍調|d_r&b|блюз)$/iu, primary:'rnb_soul_blues' },
+  { pattern: /^(?:musique de chambre|kammermusik|musica da camera|室内楽|실내악)$/iu, primary:'classical', sub:'chamber' },
+  { pattern: /^(?:classique|musique classique|klassiek|klassik|classica|m[uú]sica cl[aá]sica|m[uú]sica cl[aá]ssica|クラシック|클래식|古典音樂|классическая музыка)$/iu, primary:'classical' },
+  { pattern: /^(?:アニメ|アニメソング|ゲーム音楽|애니메이션)$/iu, primary:'soundtrack_stage', sub:'anime_game_ost' },
+  { pattern: /^(?:サウンドトラック|オリジナル・?サウンドトラック|사운드트랙|영화음악|bande originale|musique de film|colonna sonora|banda sonora|tv series|serie tv|電視原聲|电视原声|саундтрек)$/iu, primary:'soundtrack_stage' },
+  { pattern: /^(?:フォーク|民謠|傳統音樂|传统音乐|民族音楽|국악|민요|カントリー|polka|folklore|musiques? traditionnelles?|musiques? folkloriques?|weltmusik|wereldmuziek)$/iu, primary:'folk_country_world' },
+  { pattern: /^(?:エレクトロニカ|エレクトロ|電子音楽|일렉트로닉|電子音樂|뉴에이지|ニューエイジ|インストゥルメンタル|musique électronique|música electrónica|elektronische musik)$/iu, primary:'instrumental_newage_electronic' },
+  { pattern: /^(?:ヒップホップ|ラップ|힙합|랩|饒舌|饶舌|хип-хоп)$/iu, primary:'hiphop_rap' },
   // Language-coupled pop/vocal tags (cleanly split into language + genre!)
   { pattern: /\b(?:canto[\s-]?pop|hk\s*pop)\b|粤语流行|粵語流行|港乐|港樂/iu, primary: 'pop', sub: 'mainstream_pop', language: 'zh-yue', region: '香港' },
   { pattern: /\b(?:mando[\s-]?pop|c[\s-]?pop|chinese\s*pop|taiwan\s*pop)\b|华语流行|華語流行|国语流行|國語流行/iu, primary: 'pop', sub: 'mainstream_pop', language: 'zh-cmn' },
@@ -380,6 +393,8 @@ export interface NormalizedRawGenreHit {
 export function normalizeRawGenreTag(rawInput: string): NormalizedRawGenreHit | null {
   let text = rawInput.normalize('NFKC').trim();
   if (!text) return null;
+  // 分发站、广告和团体名里也可能有 Pop、Rock 等词。
+  if (/(?:https?:|www\.|[a-z0-9-]+\.(?:net|com|cn|org)\b|交流群|群号|群號|资源分享|资源下载|[0-9]{7,})/iu.test(text)) return null;
 
   // Decode ID3v1 numeric reference e.g. "(17)", "(32)Classical", "17"
   const numMatch = /^\(?(\d{1,3})\)?(?:\s*(.*))?$/u.exec(text);
@@ -447,6 +462,8 @@ export function normalizeRawGenreList(rawTags: readonly string[]): DualAxisClass
  */
 export function mapLegacyFlatGenreToDualAxis(legacyGenre: string): DualAxisClassification | null {
   const key = legacyGenre.trim();
+  // 声学表也存有标准代号，不能把它当成原始文件的 GENRE。
+  if (isPrimaryGenreCode(key)) return { primaryGenre: key, subGenres: [], confidence: 0.78, source: 'legacy_remap' };
   switch (key) {
     case '粤语流行':
       return { primaryGenre: 'pop', subGenres: ['mainstream_pop'], language: 'zh-yue', region: '香港', confidence: 0.84, source: 'legacy_remap' };
@@ -482,8 +499,10 @@ export function mapLegacyFlatGenreToDualAxis(legacyGenre: string): DualAxisClass
       return { primaryGenre: 'instrumental_newage_electronic', subGenres: ['easy_listening_hifi'], language: 'instrumental', confidence: 0.78, source: 'legacy_remap' };
     case '中式民乐':
       return { primaryGenre: 'folk_country_world', subGenres: ['chinese_traditional'], language: 'instrumental', confidence: 0.84, source: 'legacy_remap' };
-    default:
-      return normalizeRawGenreList([key]);
+    default: {
+      const mapped = normalizeRawGenreList([key]);
+      return mapped ? { ...mapped, confidence: Math.min(0.84, mapped.confidence), source: 'legacy_remap' } : null;
+    }
   }
 }
 
@@ -718,11 +737,8 @@ export function inferDualAxisPriorFromPath(input: {
   // Secondary path & well-known artist/composer keywords for genre if not yet set
   const genreSignalText = `${combinedPath} ${rawArtist} ${rawAlbum}`;
   if (!primaryGenre) {
-    // 严格要求前后不邻接英文字母（允许数字/下划线/中文如 LIVE03、Live_at_Yoyogi、OST1），防止把 Alive/Posture/Lost/Nostalgia 误判成演唱会或原声！
-    if (/(?<![a-z])live(?![a-z])|演唱会|演唱會|实况|實況|(?<![a-z])unplugged(?![a-z])/iu.test(`${combinedPath} ${input.album ?? ''}`)) {
-      primaryGenre = 'soundtrack_stage';
-      subGenres.push('live_concert');
-    } else if (/mari\s*kodama|beethoven|chopin|mozart|rachmaninoff|debussy/iu.test(genreSignalText)) {
+    // 现场、母带、载体和演唱语言不决定音乐风格。
+    if (/mari\s*kodama|beethoven|chopin|mozart|rachmaninoff|debussy/iu.test(genreSignalText)) {
       primaryGenre = 'classical';
       subGenres.push('solo_piano');
       language = 'instrumental';
@@ -750,19 +766,6 @@ export function inferDualAxisPriorFromPath(input: {
     } else if (/赵雷|趙雷|阿宝|阿寶|夏川|民谣|民謠|folk/iu.test(genreSignalText)) {
       primaryGenre = 'folk_country_world';
       subGenres.push(/夏川/iu.test(genreSignalText) ? 'latin_world' : 'contemporary_folk');
-    } else if (/试音|試音|发烧|發燒|lpcd|xrcd|hdcd|hqcd|k2hd/iu.test(combinedPath)) {
-      primaryGenre = 'pop';
-      subGenres.push('audiophile_vocal');
-    } else if (
-      language
-      && language !== 'instrumental'
-      && (isChineseRoot || isJpKrRoot || /(?:^|\/)(?:欧美|歐美)(?:\/|$)/iu.test(combinedPath))
-    ) {
-      // Low-confidence baseline prior (< 0.84) so embedded tags, MusicBrainz online DB,
-      // and acoustic ML index always take precedence over it while keeping the catalog navigable.
-      primaryGenre = 'pop';
-      subGenres.push('mainstream_pop');
-      confidence = Math.min(confidence, 0.66);
     }
   }
 

@@ -195,3 +195,13 @@ test('audioEngine validators block SSRF hosts, whitespace preset names, unknown 
   });
   assert.equal(dsdEvt.ok, true);
 });
+
+test('内置音色不叠加低音提升与等响度，也不主动打开逐曲归一', () => {
+  const list = createBuiltInAudioPresets();
+  assert.deepEqual(list.map(p => p.config.loudness.tier), ['off', 'off', 'gentle', 'off']);
+  for (const { config } of list) {
+    assert.equal(config.volumeLeveling.enabled, false);
+    assert.equal(config.headroom.mode, 'auto');
+    assert.ok(!config.loudness.enabled || !config.peq.enabled);
+  }
+});

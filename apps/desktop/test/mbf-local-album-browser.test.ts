@@ -8,7 +8,7 @@ import { effectScope } from 'vue'
 import type { LocalArtworkImage } from '@music-bridge/contracts'
 import { emptyLocalAlbumTraceMatches, localAlbumSafeMarker, type LocalAlbumTraceCode } from '../../../packages/bridge-core/src/shared/library-read-trace.js'
 import { createLocalAlbumBrowserModel, LOCAL_ALBUM_ARTWORK_COUNT_QUIET_MS, isLocalAlbumArtworkReply, isLocalAlbumPage, isLocalAlbumSummary, localAlbumTrackPresentation } from '../src/renderer/src/composables/application/local-library-browser/model.js'
-import { useLocalAlbumBrowser, useLocalAlbumBrowserPages } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
+import { useLocalAlbumBrowser, useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import { LOCAL_ALBUM_STATUSES, type LocalAlbumArtworkReply, type LocalAlbumArtworkRequest, type LocalAlbumBrowserApi, type LocalAlbumFilterCounts, type LocalAlbumPage, type LocalAlbumQuery, type LocalAlbumSummary, type LocalAlbumTrackItem, type LocalAlbumTrackPage, type LocalAlbumTrackQuery } from '../src/renderer/src/composables/application/local-library-browser/types.js'
 
 // 所有数据均为内存合成事实；不扫描目录、不连接工作库、不读取音乐或调用播放器。
@@ -527,29 +527,29 @@ test('公共封面贯穿client/Main/model：合法JPEG进入ready，RPC和错DTO
   assert.equal(requested.length,5,'无图/来源不可用不自动重试，也不借IMG事件混成RPC层证明。');
 });
 
-test('本地音乐与CoverDrop保留各自纯读范围选择详情位置，切页不串回复或加倍封面缓存', async t => {
+test('本地音乐与第二窗口保留各自纯读范围选择详情位置，切页不串回复或加倍封面缓存', async t => {
   const values = [album(1, { title: '本地专辑' }), album(2, { rootId: otherRoot, title: '整理专辑', statuses: ['has-artwork', 'missing-lyrics'] })]
   const requests: LocalAlbumQuery[] = []
   const scope = effectScope(), pages = scope.run(() => useLocalAlbumBrowserPages({ api: api(values, {
     queryAlbums: async request => { requests.push(request); return page(request, values) },
   }) }))!
   t.after(() => scope.stop())
-  assert.notEqual(pages.localLibrary, pages.coverDrop)
+  assert.notEqual(pages.localLibrary, pages.otherWindow)
   await pages.localLibrary.activate()
-  assert.equal(pages.coverDrop.snapshot.value.active, false)
-  assert.equal(pages.coverDrop.snapshot.value.loaded, false)
+  assert.equal(pages.otherWindow.snapshot.value.active, false)
+  assert.equal(pages.otherWindow.snapshot.value.loaded, false)
   await pages.localLibrary.setScope({ query: '本地', rootId: root, filter: 'has-artwork' })
   pages.localLibrary.setScrollTop(742); pages.localLibrary.setSelectedAlbums([values[0]!.id])
   await pages.localLibrary.openAlbum(values[0]!); await pages.localLibrary.ensureArtwork(values[0]!)
   const origin = pages.localLibrary.snapshot.value
   assert.ok(pages.localLibrary.getArtworkCacheUsage().bytes > 0)
-  await pages.coverDrop.activate()
+  await pages.otherWindow.activate()
   assert.equal(pages.localLibrary.snapshot.value.active, false)
   assert.ok(pages.localLibrary.getArtworkCacheUsage().bytes > 0, '切页保留有界本地封面副本')
-  assert.equal(pages.coverDrop.snapshot.value.query, '')
-  await pages.coverDrop.setScope({ query: '整理', rootId: otherRoot, filter: 'missing-lyrics' })
-  pages.coverDrop.setScrollTop(128); pages.coverDrop.setSelectedAlbums([values[1]!.id])
-  await pages.coverDrop.openAlbum(values[1]!); await pages.coverDrop.ensureArtwork(values[1]!)
+  assert.equal(pages.otherWindow.snapshot.value.query, '')
+  await pages.otherWindow.setScope({ query: '整理', rootId: otherRoot, filter: 'missing-lyrics' })
+  pages.otherWindow.setScrollTop(128); pages.otherWindow.setSelectedAlbums([values[1]!.id])
+  await pages.otherWindow.openAlbum(values[1]!); await pages.otherWindow.ensureArtwork(values[1]!)
   assert.equal(pages.localLibrary.snapshot.value.query, origin.query)
   assert.equal(pages.localLibrary.snapshot.value.rootId, origin.rootId)
   assert.equal(pages.localLibrary.snapshot.value.filter, origin.filter)
@@ -557,13 +557,13 @@ test('本地音乐与CoverDrop保留各自纯读范围选择详情位置，切�
   assert.deepEqual(pages.localLibrary.snapshot.value.selectedAlbumIds, origin.selectedAlbumIds)
   assert.equal(pages.localLibrary.snapshot.value.selectedAlbum?.id, origin.selectedAlbum?.id)
   assert.equal(pages.localLibrary.snapshot.value.returnTarget, origin.returnTarget)
-  const coverOrigin = pages.coverDrop.snapshot.value
+  const coverOrigin = pages.otherWindow.snapshot.value
   await pages.localLibrary.activate()
-  assert.equal(pages.coverDrop.snapshot.value.active, false)
-  assert.ok(pages.coverDrop.getArtworkCacheUsage().bytes > 0, '返回不会丢掉另一入口的压缩副本')
-  assert.ok(pages.coverDrop.getArtworkCacheUsage().bytes + pages.localLibrary.getArtworkCacheUsage().bytes <= 64 * 1024 * 1024)
+  assert.equal(pages.otherWindow.snapshot.value.active, false)
+  assert.ok(pages.otherWindow.getArtworkCacheUsage().bytes > 0, '返回不会丢掉另一入口的压缩副本')
+  assert.ok(pages.otherWindow.getArtworkCacheUsage().bytes + pages.localLibrary.getArtworkCacheUsage().bytes <= 64 * 1024 * 1024)
   assert.equal(pages.localLibrary.snapshot.value.scrollTop, 742)
-  assert.equal(pages.coverDrop.snapshot.value.selectedAlbum?.id, coverOrigin.selectedAlbum?.id)
+  assert.equal(pages.otherWindow.snapshot.value.selectedAlbum?.id, coverOrigin.selectedAlbum?.id)
   assert.ok(requests.some(request => request.query === '本地' && request.rootId === root && request.filter === 'has-artwork'))
   assert.ok(requests.some(request => request.query === '整理' && request.rootId === otherRoot && request.filter === 'missing-lyrics'))
   // 独立迟到案例使用正在请求的原对象，不能靠换 query 或伪造身份触发拒绝。
@@ -573,12 +573,12 @@ test('本地音乐与CoverDrop保留各自纯读范围选择详情位置，切�
   }) }))!
   t.after(() => pendingScope.stop())
   const opening = pendingPages.localLibrary.activate()
-  await pendingPages.coverDrop.activate(); const beforeLate = pendingPages.localLibrary.snapshot.value, coverBeforeLate = pendingPages.coverDrop.snapshot.value
+  await pendingPages.otherWindow.activate(); const beforeLate = pendingPages.localLibrary.snapshot.value, coverBeforeLate = pendingPages.otherWindow.snapshot.value
   pendingRead.resolve(page(pendingRequests[0]!, values)); await opening
   assert.equal(pendingPages.localLibrary.snapshot.value, beforeLate)
-  assert.equal(pendingPages.coverDrop.snapshot.value, coverBeforeLate)
+  assert.equal(pendingPages.otherWindow.snapshot.value, coverBeforeLate)
   assert.equal(pendingPages.localLibrary.snapshot.value.loaded, false)
-  assert.equal(pendingPages.coverDrop.snapshot.value.loaded, true)
+  assert.equal(pendingPages.otherWindow.snapshot.value.loaded, true)
 })
 
 
@@ -1050,3 +1050,12 @@ test('MBF封面在途复用：显式刷新不加入旧普通读取，旧结果�
   assert.equal(model.artworkFor(a).dataUrl, image('abcd').display.dataUrl)
   assert.equal(model.getArtworkCacheUsage().running, 0)
 })
+
+// 合成两个独立窗口，验证同一个正式画廊模型不会互串封面、查询和离开后的旧回复。
+function useLocalAlbumBrowserPages(options: Parameters<typeof useLocalAlbumGallery>[0]) {
+  const first = useLocalAlbumGallery(options), second = useLocalAlbumGallery(options)
+  function windowPage(active: typeof first, other: typeof first) {
+    return { ...active, async activate() { other.deactivate(); await active.activate() } }
+  }
+  return { localLibrary: windowPage(first, second), otherWindow: windowPage(second, first) }
+}

@@ -114,10 +114,10 @@ test('移动SQL最终close收到连接关闭ACK后仍等待自然exit', { timeou
   await delay(75); assert.equal(quiet, false); assert.equal(f.stats.live, 1); assert.ok(f.events.includes('lifecycle.closed'));
   f.release(); await closing; assert.equal(f.stats.live, 0); assert.deepEqual(f.stats.exits, [0]);
 });
-test('移动SQL总受理十五、排队撤销及活动close都不提前交还真实actor', { timeout: 20_000 }, async t => {
+test('移动SQL总受理32件，第33件立即拒绝，排队撤销及活动关闭等待真实工作线程退出', { timeout: 20_000 }, async t => {
   const f = await fixture(t, 'sql-hold'); await f.driver.prepare(f.scope(), () => {}); f.arm();
   const first = outcome(f.driver.read(query, f.scope(), () => {})); await f.event('sql.entered');
-  const current = Array.from({ length: 14 }, () => true), queued = current.map((_, index) => outcome(f.driver.read(query, f.scope(), () => { if (!current[index]) throw new LocalAlbumReadError('SNAPSHOT_CHANGED', '排队撤销。'); })));
+  const current = Array.from({ length: 31 }, () => true), queued = current.map((_, index) => outcome(f.driver.read(query, f.scope(), () => { if (!current[index]) throw new LocalAlbumReadError('SNAPSHOT_CHANGED', '排队撤销。'); })));
   assert.deepEqual(await outcome(f.driver.read(query, f.scope(), () => {})), { ok: false, code: 'UNAVAILABLE' });
   current[5] = false; assert.deepEqual(await queued[5], { ok: false, code: 'SNAPSHOT_CHANGED' });
   const replacement = outcome(f.driver.read(query, f.scope(), () => {})); let quiet = false;

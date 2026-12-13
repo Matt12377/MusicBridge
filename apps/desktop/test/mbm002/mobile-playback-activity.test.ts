@@ -1,3 +1,4 @@
+import { fixtureHistory } from './playback-history-fixture.js';
 import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test,{after,type TestContext} from 'node:test';
@@ -38,6 +39,7 @@ const principal:MobilePrincipal={serverId:SERVER,datasetId:DATASET,deviceId:'dev
 const gate=()=>{let resolve!:()=>void;const promise=new Promise<void>(yes=>{resolve=yes;});return{promise,resolve};};
 async function turns(){for(let n=0;n<12;n++)await new Promise<void>(yes=>setImmediate(yes));}
 function fixture(t:TestContext,source:'local'|'netease'='local'){
+  const history = fixtureHistory(t, DATASET);
   let stored:MobileSealedState={kind:'missing',datasetId:DATASET,revision:0},authCalls=0,revoked=false,holdRead=false,changed=false;
   let holdBegin=false,holdSave=false,holdEnd=false,denyBegin=false;
   const activityEpoch='11111111-1111-4111-8111-111111111111',activityLease='22222222-2222-4222-8222-222222222222';
@@ -70,6 +72,16 @@ function fixture(t:TestContext,source:'local'|'netease'='local'){
         assert.equal(request.request.ownerEpoch,activityEpoch);assert.equal(request.request.leaseId,activityLease);activity.delete(activityLease);
         if(holdEnd){holdEnd=false;entered.resolve();await released.promise;}
         return{kind:'playback-activity',datasetId:DATASET,ownerEpoch:activityEpoch,operation:'end',leaseId:activityLease};
+      }
+      if (request.kind === 'playback-history') {
+        const q = request.request;
+        if (q.op !== 'commit' || q.next.token.revision === q.expected.revision) return history.dispatch(q);
+        saveActivity.push(activity.size); if (holdSave) { holdSave=false; entered.resolve(); await released.promise; }
+        const reply = history.dispatch(q);
+        assert.equal(reply.kind, 'committed');
+        assert.equal(q.next.hot.kind, 'sealed'); assert.ok(q.next.token.commitId);
+        stored={kind:'sealed',datasetId:DATASET,revision:reply.token.revision,commitId:q.next.token.commitId,sealed:q.next.hot.sealed.slice()};
+        return reply;
       }
       if(request.kind==='playback-load')return structuredClone(stored);
       assert.equal(request.kind,'playback-save');if(request.kind!=='playback-save')throw new Error('无关Owner操作');assert.equal(request.request.expectedRevision,stored.revision);

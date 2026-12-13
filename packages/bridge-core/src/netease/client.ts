@@ -32,6 +32,7 @@ import {
   parseAlbumSearchPage,
   parseArtistDetail,
   parseAlbumDetail,
+  albumReleaseYear,
   parseResolvedAudioStream,
   parseTrackMetadata,
   parseTrackSummaries,
@@ -781,13 +782,18 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
   }
 
   async getAlbum(albumIdInput: string, pageInput: PageRequest) {
+    return (await this.getAlbumForArtwork(albumIdInput,pageInput)).album
+  }
+
+  async getAlbumForArtwork(albumIdInput: string, pageInput: PageRequest) {
     const albumId = normalizeTrackId(albumIdInput)
     const page = normalizePageRequest(pageInput)
     if (!this.api.album) throw new BridgeError('NETEASE_REQUEST_FAILED', 'Album detail is unavailable', { httpStatus: 501 })
     try {
-      const result = parseAlbumDetail(await this.api.album({ id: albumId, cookie: this.cookie }), page)
+      const response=await this.api.album({ id: albumId, cookie: this.cookie })
+      const result = parseAlbumDetail(response, page)
       this.rememberTracks(result.tracks.items)
-      return result
+      return {album:result,year:albumReleaseYear(response)}
     } catch (error) {
       throw this.libraryError(error, 'album detail')
     }

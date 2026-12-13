@@ -37,7 +37,7 @@ const closed = (value: unknown, keys: string[]): value is Record<string, unknown
 const cloudFingerprint = (configuration: Configuration): string => digest(configuration.cloud)
 const validSecret = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
   && Buffer.byteLength(value, 'utf8') <= 8192 && !/[\u0000\r\n]/u.test(value)
-// 从原 CoverDrop AppSettings 读取的默认值；空 vLLM 模型保持未配置，不假定本机已安装模型。
+// 沿用历史解析设置默认值；空 vLLM 模型保持未配置，不假定本机已安装模型。
 const defaults = (): State => ({ schemaVersion: 1, revision: 'name-settings-default-v1', configuration: {
   backend: 'ollama', ollama: { endpoint: 'http://127.0.0.1:11434', model: 'qwen3.5:4b-mlx' },
   vllm: { endpoint: 'http://127.0.0.1:8000', model: '' }, cloud: { endpoint: 'https://api.deepseek.com', model: 'deepseek-chat' },

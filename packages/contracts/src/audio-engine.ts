@@ -440,80 +440,61 @@ export function createDefaultAudioDspConfig(): AudioDspConfig {
 }
 
 export function createBuiltInAudioPresets(): AudioDspPreset[] {
-  const now = '2026-12-08T00:00:00.000Z';
+  const now = '2026-12-12T00:00:00.000Z';
   const pureDirect = createDefaultAudioDspConfig();
   pureDirect.output.pureDirect = true;
 
+  // 音色只改变目标频段。避免把低频均衡、深夜补偿和逐曲响度归一叠在一起。
   const warmBass = createDefaultAudioDspConfig();
   warmBass.peq.enabled = true;
   warmBass.peq.bands = createDefaultPeqBands().map((band) => {
-    if (band.frequencyHz === 32) return { ...band, frequencyHz: 45, gainDb: 2.2, q: 0.71 };
-    if (band.frequencyHz === 63) return { ...band, frequencyHz: 75, gainDb: 2.8, q: 0.85 };
-    if (band.frequencyHz === 125) return { ...band, gainDb: 1.2, q: 0.9 };
-    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 11000, gainDb: 1.0, q: 0.71 };
+    if (band.frequencyHz === 63) return { ...band, frequencyHz: 85, gainDb: 1.6, q: 0.78 };
+    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 11000, gainDb: 0.4, q: 0.71 };
     return band;
   });
-  warmBass.loudness.enabled = true;
-  warmBass.loudness.mode = 'scene_tier';
-  warmBass.loudness.tier = 'gentle';
-  warmBass.volumeLeveling.enabled = true;
-  warmBass.volumeLeveling.mode = 'auto';
-  warmBass.volumeLeveling.targetLufs = -18;
 
   const lateNight = createDefaultAudioDspConfig();
-  lateNight.peq.enabled = true;
-  lateNight.peq.bands = createDefaultPeqBands().map((band) => {
-    if (band.frequencyHz === 63) return { ...band, frequencyHz: 70, gainDb: 2.0, q: 0.8 };
-    if (band.frequencyHz === 8000) return { ...band, gainDb: 0.8, q: 0.9 };
-    return band;
-  });
   lateNight.loudness.enabled = true;
   lateNight.loudness.mode = 'scene_tier';
-  lateNight.loudness.tier = 'night';
-  lateNight.volumeLeveling.enabled = true;
-  lateNight.volumeLeveling.mode = 'auto';
-  lateNight.volumeLeveling.targetLufs = -20;
+  lateNight.loudness.tier = 'gentle';
 
   const vocalAir = createDefaultAudioDspConfig();
   vocalAir.peq.enabled = true;
   vocalAir.peq.bands = createDefaultPeqBands().map((band) => {
-    if (band.frequencyHz === 63) return { ...band, gainDb: 1.5, q: 0.8 };
-    if (band.frequencyHz === 2000) return { ...band, frequencyHz: 2400, gainDb: 1.2, q: 1.2 };
-    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 12000, gainDb: 1.8, q: 0.71 };
+    if (band.frequencyHz === 2000) return { ...band, frequencyHz: 2400, gainDb: 1.1, q: 0.90 };
+    if (band.frequencyHz === 16000) return { ...band, frequencyHz: 12000, gainDb: 0.8, q: 0.71 };
     return band;
   });
-  vocalAir.volumeLeveling.enabled = true;
-  vocalAir.volumeLeveling.targetLufs = -18;
 
   return [
     {
       id: 'builtin-pure-direct',
-      name: 'Pure Direct 零染色直通',
-      description: '100% 旁路全部 DSP 与响度计算，独占位精确直出（适合磁带录带与纯原生对比）',
+      name: '原声直通',
+      description: '绕过调音和响度处理，输出规格由播放设备决定',
       builtIn: true,
       config: pureDirect,
       updatedAt: now,
     },
     {
       id: 'builtin-livingroom-warm',
-      name: '客厅温润低频包围感',
-      description: '温和托起 45–125 Hz 低频包围感 + 轻声 Loudness + EBU R128 (-18 LUFS) 统一响度',
+      name: '温润',
+      description: '轻提 85 Hz 低频，不叠加等响度补偿',
       builtIn: true,
       config: warmBass,
       updatedAt: now,
     },
     {
       id: 'builtin-late-night',
-      name: '深夜小音量饱满',
-      description: '专为小音量拧前级设计：夜间强补 Loudness + -20 LUFS 平稳响度，防炸响',
+      name: '轻听',
+      description: '小音量时轻补低音和高音，只用轻柔档等响度',
       builtIn: true,
       config: lateNight,
       updatedAt: now,
     },
     {
       id: 'builtin-vocal-air',
-      name: '人声质感与高频空气感',
-      description: '轻微修饰中频润泽度与 12 kHz 泛音延伸，兼顾清晰线条与自然低频垫底',
+      name: '人声',
+      description: '轻提 2.4 kHz 与 12 kHz，保持低频原貌',
       builtIn: true,
       config: vocalAir,
       updatedAt: now,

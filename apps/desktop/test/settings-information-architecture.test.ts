@@ -226,7 +226,7 @@ test('原App设置祖链保留updated和organize任务，并将操作记录slot�
   await f.click(f.find(element => element.props['data-settings-action'] === 'updated'))
   assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [])
   await f.click(f.find(element => element.props['data-settings-action'] === 'organize'))
-  assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [{ type: 'coverdrop' }])
+  assert.deepEqual(f.updated, ['refresh']); assert.deepEqual(f.organized, [{ type: 'library-governance' }])
   await f.select('advanced')
   const outbox = f.find(element => element.props.class === 'command-outbox-entry'); assert.ok(outbox)
   await f.click(outbox); assert.equal(f.outboxOpen.value, true)

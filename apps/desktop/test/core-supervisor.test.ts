@@ -307,6 +307,31 @@ test('CoreSupervisor restarts a crashed Core once and then fails closed', async 
   assert.equal(harness.supervisor.status, 'failed')
 })
 
+test('核心连续正常服务五分钟后，独立故障重新获得一次恢复机会', async t => {
+  let clock = 1
+  t.mock.method(performance, 'now', () => clock)
+  const harness = makeHarness()
+  const start = harness.supervisor.start()
+  const tick = () => new Promise<void>(done => setImmediate(done))
+  await tick()
+  ready(harness.channels[0]!)
+  await start
+  harness.children[0]!.exit(1)
+  await tick()
+  ready(harness.channels[1]!)
+  await tick()
+  clock += 301_000
+  harness.children[1]!.exit(1)
+  await tick()
+  assert.equal(harness.children.length, 3)
+  ready(harness.channels[2]!)
+  await tick()
+  assert.equal(harness.supervisor.status, 'ready')
+  harness.children[2]!.exit(1)
+  await tick()
+  assert.equal(harness.supervisor.status, 'failed')
+})
+
 test('CoreSupervisor records bounded lifecycle states without process details', async () => {
   const harness = makeHarness()
   const lifecycle: string[] = []

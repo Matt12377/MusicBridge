@@ -36,12 +36,12 @@ const nonnegative = (value: unknown): value is number => typeof value === 'numbe
 function checkedRustResult(value: MetadataReadResult, input: MetadataWorkerInput): boolean {
   if (value.status === 'failure') return true;
   if (!object(value) || !keys(value,['status','parserVersion','fields','technical','coverEvidence','readEvidence'])
-    || !object(value.fields) || Reflect.ownKeys(value.fields).some(key => typeof key !== 'string' || !['title','artist','album','year','disc','track','albumArtist','artists','albumArtists'].includes(key))) return false;
+    || !object(value.fields) || Reflect.ownKeys(value.fields).some(key => typeof key !== 'string' || !['title','artist','album','year','disc','track','albumArtist','artists','albumArtists',...(input.includeGenre ? ['genre','genres'] : [])].includes(key))) return false;
   let textBytes=0;
   for(const [key,field] of Object.entries(value.fields)) {
-    const values=key==='artists'||key==='albumArtists' ? field : [field];
+    const values=key==='artists'||key==='albumArtists'||key==='genres' ? field : [field];
     if(!Array.isArray(values)||values.length>64||values.some(v=>typeof v!=='string'||Buffer.byteLength(v)>input.budget.textFieldBytes))return false;
-    if((key==='artists'||key==='albumArtists')&&new Set(values).size!==values.length)return false;
+    if((key==='artists'||key==='albumArtists'||key==='genres')&&new Set(values).size!==values.length)return false;
     for(const v of values)textBytes+=Buffer.byteLength(v);
   }
   if(textBytes>input.budget.totalTextBytes)return false;
@@ -103,7 +103,7 @@ export function createMetadataReader(options: MetadataReaderOptions = {}): Metad
     phase('read', 'start', zero); phase('parse', 'start', zero);
     // Node 保留已核验只读 FD 的所有权。Rust 只能请求有界位置读取，不能取得源路径或自行打开源文件。
     const result = await getRustMediaWorkerPool().readMetadata({ size: input.size, budget: input.budget,
-      dsdMetadataEnabled: input.dsdMetadataEnabled === true, cueInputMetadataEnabled: input.cueInputMetadataEnabled === true, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false,
+      dsdMetadataEnabled: input.dsdMetadataEnabled === true, cueInputMetadataEnabled: input.cueInputMetadataEnabled === true, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false, includeGenre: input.includeGenre === true,
       async read(offset, length) {
         signal.throwIfAborted();
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1
@@ -133,9 +133,9 @@ export function createMetadataReader(options: MetadataReaderOptions = {}): Metad
       }
       if (signal.aborted) return failure('CANCELLED');
       if (relocation) return await withRelocationMetadataRead(relocation.access, input, signal,
-        (handle, size) => runWorker(handle, { fd: handle.fd, size, budget, dsdMetadataEnabled: options.dsdMetadataEnabled === true, cueInputMetadataEnabled, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false }, signal, readId), event => emit(event));
+        (handle, size) => runWorker(handle, { fd: handle.fd, size, budget, dsdMetadataEnabled: options.dsdMetadataEnabled === true, cueInputMetadataEnabled, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false, includeGenre: input.includeGenre === true }, signal, readId), event => emit(event));
       return await withCheckedReadonlyMetadataSource(input.root, input.relative, input.expectedSignature, signal,
-        (handle, size) => runWorker(handle, { fd: handle.fd, size, budget, dsdMetadataEnabled: options.dsdMetadataEnabled === true, cueInputMetadataEnabled, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false },signal,readId), input.assertCurrent,
+        (handle, size) => runWorker(handle, { fd: handle.fd, size, budget, dsdMetadataEnabled: options.dsdMetadataEnabled === true, cueInputMetadataEnabled, includeEmbeddedArtwork: input.includeEmbeddedArtwork !== false, includeGenre: input.includeGenre === true },signal,readId), input.assertCurrent,
         event => emit(event));
     } catch (error) {
       if (error instanceof MetadataLeaseReleaseError) { fatalLeaseFailure = true; return failure('LEASE_RELEASE_FAILED'); }

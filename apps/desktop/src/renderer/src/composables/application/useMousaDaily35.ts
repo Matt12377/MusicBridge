@@ -1,3 +1,4 @@
+import type { MousaDaily35Item } from '@music-bridge/contracts'
 import { computed, ref } from 'vue'
 import type {
   MousaDaily35Issue,
@@ -97,7 +98,10 @@ export function useMousaDaily35(
     issueId?: string
     slotIndex?: number
     origin: MousaPlaybackOrigin
-    startedAt: number
+    lastPosition: number | null
+    listened: number
+    lastSampleAt:number
+    excluded:boolean
     durationMs?: number
     effectiveLogged: boolean
   } | null>(null)
@@ -371,19 +375,6 @@ export function useMousaDaily35(
         loadProfileSummary(),
       ])
       daily35Issue.value = issue
-      // 首次打开当日歌单时上报可见槽位曝光事件（幂等去重）
-      if (issue.status === 'ready' && issue.items.length > 0 && !impressionSentForIssue.has(`${issue.issueId}:${issue.revision}`)) {
-        impressionSentForIssue.add(`${issue.issueId}:${issue.revision}`)
-        const events: MousaFeedbackEventInput[] = issue.items.slice(0, 15).map(item => ({
-          eventType: 'impression',
-          recordingId: item.recording.recordingId,
-          issueId: issue.issueId,
-          slotIndex: item.slotIndex,
-          playbackOrigin: 'daily35',
-          idempotencyKey: `imp:${issue.issueId}:${issue.revision}:${item.slotIndex}`,
-        }))
-        void api.submitFeedback({ events, timeZone }).catch(() => undefined)
-      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '读取今日私藏失败'
       const isTransient = /(?:INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(message)
@@ -481,18 +472,28 @@ export function useMousaDaily35(
     void api.submitFeedback({ events: enriched, timeZone }).catch(() => undefined)
   }
 
+  function observeVisibleRecording(item: MousaDaily35Item): void {
+    const issue=daily35Issue.value
+    if (issue?.status!=='ready' || !issue.items.some(i=>i.slotIndex===item.slotIndex && i.recording.recordingId===item.recording.recordingId)) return
+    const key=['imp',issue.issueId,issue.revision,item.slotIndex,item.recording.recordingId].join(':')
+    if (impressionSentForIssue.has(key)) return
+    impressionSentForIssue.add(key)
+    submitEvents([{eventType:'impression',recordingId:item.recording.recordingId,issueId:issue.issueId,
+      slotIndex:item.slotIndex,playbackOrigin:'daily35',idempotencyKey:key}])
+  }
+
   function beginPlaybackSession(input: {
     recordingId: string
     issueId?: string
     slotIndex?: number
     origin: MousaPlaybackOrigin
     durationMs?: number
-  }): void {
+  }, manual = false): void {
     const prev = activeSession.value
     const now = Date.now()
     if (prev && prev.recordingId !== input.recordingId) {
-      const listenedMs = Math.max(0, now - prev.startedAt)
-      if (!prev.effectiveLogged && listenedMs < 20_000) {
+      const listenedMs = prev.listened
+      if (manual && !prev.excluded && !prev.effectiveLogged && listenedMs > 0 && listenedMs < 15_000) {
         submitEvents([
           {
             eventType: 'manual_skip',
@@ -506,10 +507,10 @@ export function useMousaDaily35(
         ])
       }
     }
-    const isReplay = prev?.recordingId === input.recordingId
+    const isReplay = prev?.recordingId === input.recordingId && prev.effectiveLogged
     activeSession.value = {
       ...input,
-      startedAt: now,
+      lastPosition:null, listened:0, lastSampleAt:now, excluded:auditionExcludeMode.value,
       effectiveLogged: false,
     }
     submitEvents([
@@ -528,7 +529,14 @@ export function useMousaDaily35(
     const session = activeSession.value
     if (!session || session.effectiveLogged) return
     const targetDuration = durationMs ?? session.durationMs ?? 0
-    const reachedEffective = positionMs >= 30_000 || (targetDuration > 0 && positionMs >= targetDuration * 0.4)
+    const now=Date.now()
+    const delta=positionMs-(session.lastPosition ?? 0)
+    // 进度必须与实际经过时间相符。缓冲、暂停和拖动进度条不折算成听歌时长。
+    if (delta>0 && delta<=Math.min(6000,now-session.lastSampleAt+800)) session.listened+=Math.round(delta)
+    session.lastPosition=positionMs
+    session.lastSampleAt=now
+    session.excluded ||= auditionExcludeMode.value
+    const reachedEffective = session.listened >= 30_000 || (targetDuration > 0 && session.listened >= targetDuration * 0.4)
     if (reachedEffective) {
       session.effectiveLogged = true
       submitEvents([
@@ -537,7 +545,8 @@ export function useMousaDaily35(
           recordingId: session.recordingId,
           ...(session.issueId ? { issueId: session.issueId } : {}),
           ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
-          listenedMs: Math.round(positionMs),
+          listenedMs: session.listened,
+          excludeFromLearning:session.excluded,
           ...(targetDuration > 0 ? { trackDurationMs: Math.round(targetDuration) } : {}),
           playbackOrigin: session.origin,
         },
@@ -554,7 +563,7 @@ export function useMousaDaily35(
         recordingId: session.recordingId,
         ...(session.issueId ? { issueId: session.issueId } : {}),
         ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
-        listenedMs: Math.max(0, Date.now() - session.startedAt),
+        listenedMs: session.listened,
         playbackOrigin: session.origin,
         excludeFromLearning: true,
         interruptReason: reason,
@@ -673,6 +682,7 @@ export function useMousaDaily35(
     toggleHeart,
     dislikeRecording,
     beginPlaybackSession,
+    observeVisibleRecording,
     observePlaybackProgress,
     recordSystemInterrupt,
     resetOnAccountChange,

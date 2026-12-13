@@ -131,9 +131,10 @@ const visibleGenres = computed(() =>
     : orderedGenres.value.filter(g => g.trackCount > 0 || g.code === selectedPrimaryGenre.value),
 )
 
-const maxGenreCount = computed(() =>
-  orderedGenres.value.reduce((max, g) => Math.max(max, g.trackCount), 0),
-)
+const sourceNames: Record<string,string> = {
+  album_evidence:'同版核对', embedded_tag:'文件标签', manual:'已手选', online_db:'在线核对', legacy_remap:'声学推断', clap_coreml:'声学比对', dir_prior:'目录推断',
+}
+let facetRequest=0, trackRequest=0
 
 const activePrimaryNode = computed(() =>
   facets.value?.genres.find(g => g.code === selectedPrimaryGenre.value) ?? null,
@@ -180,8 +181,7 @@ function genrePreviewSummary(g: LibraryGovernanceDualAxisFacets['genres'][number
 }
 
 function genreSharePct(count: number): number {
-  if (maxGenreCount.value <= 0 || count <= 0) return 0
-  return Math.max(4, Math.round((count / maxGenreCount.value) * 100))
+  return totalLibraryTracks.value > 0 ? 100*count/totalLibraryTracks.value : 0
 }
 
 function genreLibraryShare(count: number): string {
@@ -193,28 +193,35 @@ function genreLibraryShare(count: number): string {
 async function loadFacets(): Promise<void> {
   const api = window.musicBridge?.libraryGovernance
   if (!api?.getGenreFacets) return
+  const request=++facetRequest
   facetsLoading.value = true
   try {
-    facets.value = await api.getGenreFacets({
+    const result = await api.getGenreFacets({
       ...(selectedLanguage.value ? { language: selectedLanguage.value } : {}),
       ...(selectedPrimaryGenre.value ? { primaryGenre: selectedPrimaryGenre.value } : {}),
     })
+    if (disposed || request!==facetRequest) return
+    facets.value=result
     error.value = ''
     retryAttempt.value = 0
     clearRetryTimer()
   } catch (err) {
+    if (disposed || request!==facetRequest) return
     const friendly = friendlyError(err, '流派统计暂时读取失败，可稍后重试。')
     error.value = friendly.message
     if (friendly.transient) scheduleFacetRetry()
   } finally {
-    facetsLoading.value = false
+    if (request===facetRequest) facetsLoading.value = false
   }
 }
 
 async function loadTracks(append = false): Promise<void> {
   const api = window.musicBridge?.libraryGovernance
   if (!api?.listTracksByFacet) return
+  const request=++trackRequest
+  if (!append) tracksPage.value=null
   if (!hasActiveFilter.value) {
+    tracksLoading.value=false
     tracksPage.value = null
     return
   }
@@ -229,6 +236,9 @@ async function loadTracks(append = false): Promise<void> {
       offset,
       limit: 50,
     })
+    if (disposed || request!==trackRequest) return
+    error.value=''
+    if (append && tracksPage.value && tracksPage.value.revision!==res.revision) return void loadTracks(false)
     if (append && tracksPage.value) {
       tracksPage.value = {
         ...res,
@@ -238,9 +248,10 @@ async function loadTracks(append = false): Promise<void> {
       tracksPage.value = res
     }
   } catch (err) {
+    if (disposed || request!==trackRequest) return
     error.value = friendlyError(err, '当前筛选的曲目暂时读取失败，可稍后重试。').message
   } finally {
-    tracksLoading.value = false
+    if (request===trackRequest) tracksLoading.value = false
   }
 }
 
@@ -273,6 +284,8 @@ function clearFilters(): void {
   selectedPrimaryGenre.value = ''
   selectedSubGenre.value = ''
   searchQuery.value = ''
+  trackRequest++
+  tracksLoading.value=false
   tracksPage.value = null
   void loadFacets()
 }
@@ -293,11 +306,14 @@ function formatDuration(ms?: number): string {
 function formatBadge(item: LibraryGovernanceFacetTrackItem): string {
   const fmt = (item.audioFormat || '').toUpperCase()
   if (fmt === 'DSF' || fmt === 'DFF') return 'DSD'
-  return fmt || '无损'
+  return fmt || '本地'
 }
 
 let queryTimer: ReturnType<typeof setTimeout> | null = null
 watch(searchQuery, () => {
+  trackRequest++
+  tracksLoading.value=false
+  tracksPage.value=null
   if (queryTimer) clearTimeout(queryTimer)
   queryTimer = setTimeout(() => {
     void loadTracks(false)
@@ -320,19 +336,23 @@ onBeforeUnmount(() => {
     <div class="hub-section-head">
       <div>
         <h3 id="dual-axis-heading">按流派与语种探索</h3>
-        <p class="hub-section-desc">按语种与音乐风格交叉筛选本地无损曲库，点选即可预览并一键起播。</p>
+        <p class="hub-section-desc">占比按当前语种范围计算。没有可靠风格线索的歌曲列入待确认。</p>
       </div>
       <div class="genre-head-meta">
         <span v-if="facets" class="hub-pure-pill tabular-nums">
-          已归类 {{ facets.totalClassified.toLocaleString() }} 首
+          已分类 {{ facets.totalClassified.toLocaleString() }} / {{ totalLibraryTracks.toLocaleString() }} 首
         </span>
         <button
           v-if="facets && facets.totalUnclassified > 0"
           type="button"
           class="genre-gov-link"
-          @click="emit('open-governance')"
+          :aria-pressed="selectedPrimaryGenre === 'unclassified'"
+          @click="selectPrimaryGenre('unclassified')"
         >
-          完善 {{ facets.totalUnclassified.toLocaleString() }} 首待归类 →
+          {{ selectedPrimaryGenre === 'unclassified' ? '取消筛选' : '待确认' }} · {{ facets.totalUnclassified.toLocaleString() }} 首
+        </button>
+        <button type="button" class="genre-gov-link" @click="emit('open-governance')">
+          整理资料
         </button>
       </div>
     </div>
@@ -522,6 +542,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="genre-row-tail">
+              <span class="genre-fmt-pill">{{ tr.primaryGenre ? (sourceNames[tr.genreSource ?? ''] ?? '已归类') : '待确认' }}</span>
               <span v-if="tr.year" class="genre-row-year tabular-nums">{{ tr.year }}</span>
               <span class="genre-fmt-pill" :class="{ 'is-dsd': formatBadge(tr) === 'DSD' }">{{ formatBadge(tr) }}</span>
               <span v-if="tr.hasLinkedSacdMaster" class="genre-fmt-pill is-sacd">SACD</span>

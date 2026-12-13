@@ -57,6 +57,28 @@ async function fixture(t: TestContext) {
     connect(beginActivity?: () => () => void) { service = createMobileOwnerSourceService({ collection: repository, tickets, datasetId, ownerEpoch, assertCurrent() {}, ...(beginActivity ? { beginActivity } : {}) }); return service; } };
 }
 
+test('手机连接与浏览间的短间隙仍由前台优先，嵌套普通读取不能缩短保护期', { timeout: 8000 }, async t => {
+  const f = await fixture(t);
+  let now = performance.now(), claims = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(f.repository.privateLocalAlbumArtworkQueue!, 'claim', () => { claims++; return null; });
+  const worker = f.runtime.background!;
+  worker.start();
+  const finish = f.runtime.beginMobileRequest();
+  await worker.runPending();
+  assert.equal(claims, 0);
+  finish(); finish();
+  now += 200;
+  f.runtime.beginMobileActivity()();
+  now += 250;
+  await worker.runPending();
+  assert.equal(claims, 0, '连接后的目录或认证回核尚可能到达');
+  now += 2200;
+  await worker.runPending();
+  assert.ok(claims > 0, '交互结束后自动允许后台继续');
+  assert.equal(f.runtime.isPlaybackBusy(), false, '连接不占用播放租约');
+});
+
 test('移动prepare实际Promise持有token，完成后存活资源不持续阻塞', { timeout: 8000 }, async t => {
   const f = await fixture(t), entered = deferred(), finish = deferred(); let activities = 0, begins = 0;
   const service = f.connect(() => { activities++; begins++; let done = false; return () => { if (!done) { done = true; activities--; } }; }), original = LocalFileSourcePool.prototype.prepare;

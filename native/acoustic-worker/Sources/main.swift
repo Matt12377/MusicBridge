@@ -1015,7 +1015,7 @@ func printJson(_ obj: [String: Any]) {
 
 // MARK: - Incremental Indexer Runner
 
-func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPaths, workers: Int, limit: Int, remapOnly: Bool) -> Int32 {
+func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPaths, workers: Int, limit: Int, remapOnly: Bool, trackScope: Set<String>?) -> Int32 {
     let collectionDbPath = dataDir.appendingPathComponent("collection.v1.sqlite").path
     let indexRoot = dataDir.appendingPathComponent("recommendations-index", isDirectory: true)
     let pointerPath = indexRoot.appendingPathComponent("current.json")
@@ -1169,6 +1169,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     if sqlite3_prepare_v2(colDb, qSql, -1, &tStmt, nil) == SQLITE_OK {
         while sqlite3_step(tStmt) == SQLITE_ROW {
             let tid = sqlite3_column_text(tStmt, 0).map { String(cString: $0) } ?? ""
+            if let scope = trackScope, !scope.contains(tid) { continue }
             let aid = sqlite3_column_text(tStmt, 1).map { String(cString: $0) } ?? ""
             let rid = sqlite3_column_text(tStmt, 2).map { String(cString: $0) } ?? ""
             let rel = sqlite3_column_text(tStmt, 3).map { String(cString: $0) } ?? ""
@@ -1752,13 +1753,23 @@ if args.contains("--index-incremental") {
     let workers = max(1, min(16, Int(argValue("--workers") ?? "4") ?? 4))
     let limit = Int(argValue("--limit") ?? "0") ?? 0
     let remapOnly = args.contains("--remap-legacy-only")
+    // 扫描后只读取本批曲目。输入损坏时不允许扩大到全库。
+    var trackScope: Set<String>?
+    if args.contains("--track-ids-stdin") {
+        guard let ids = try? JSONDecoder().decode([String].self, from: FileHandle.standardInput.readDataToEndOfFile()),
+              !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty }) else {
+            printJson(["type": "error", "message": "无法读取本批声学索引范围"])
+            exit(2)
+        }
+        trackScope = Set(ids)
+    }
     exit(runIncrementalIndex(
         dataDir: URL(fileURLWithPath: dataDirStr),
         modelDir: URL(fileURLWithPath: modelDirStr),
         decoders: decoders,
         workers: workers,
         limit: limit,
-        remapOnly: remapOnly
+        remapOnly: remapOnly, trackScope: trackScope
     ))
 }
 

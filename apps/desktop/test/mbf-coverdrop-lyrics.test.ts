@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { LocalLyricsCommand, LocalLyricsCommandPayloads, LocalLyricsCommandResults, LocalLyricsSession, LocalLyricsScope, LocalLyricsSaveReceipt, LocalLyricsCandidate } from '@music-bridge/contracts'
-import { useLocalWorkbenchLyrics, type LocalLyricsRendererApi } from '../src/renderer/src/composables/application/local-library-workbench/lyrics.js'
+import { useLocalWorkbenchLyrics, type LocalLyricsRendererApi } from './compat/renderer/composables/application/local-library-workbench/lyrics.js'
 const scope: LocalLyricsScope = { datasetId: 'dataset-a', libraryId: 'library-a', albumId: 'album-a', captureId: 'capture-a' }
 const library = { datasetId: scope.datasetId, libraryId: scope.libraryId, captureId: 'library-capture' }
 const candidate: LocalLyricsCandidate = { candidateId: 'candidate-a', trackId: 'track-a', source: 'netease', title: '合成曲目', artist: '合成艺人', album: '合成专辑', durationMs: 120000, language: '中文', version: 'original', score: 95 }
@@ -214,7 +214,7 @@ test('库存bind 选库 捕获集合ABA及dispose均隔离旧读取，不因回�
 })
 
 
-import type { LocalWorkbenchLyricsResultKey, LocalWorkbenchOriginalLyricsEntry } from '../src/renderer/src/composables/application/local-library-workbench/types.js'
+import type { LocalWorkbenchLyricsResultKey, LocalWorkbenchOriginalLyricsEntry } from './compat/renderer/composables/application/local-library-workbench/types.js'
 const stageFourKey = (category: LocalWorkbenchLyricsResultKey['category'] = 'unknown', revision = 4): LocalWorkbenchLyricsResultKey => ({
   jobId: 'inspect-job', jobRevision: revision, library: { ...library }, albumId: 'album-' + category, category,
 })
@@ -350,4 +350,48 @@ test('原条目返回不同capture的session不当ready；原定位迟到与job 
   assert.equal(m.resultInspection.value?.session, null); assert.notEqual(m.resultInspection.value?.sessionPhase, 'ready')
   const calls = f.calls.length, reading = m.inspectOriginalResult(stageFourKey()); m.job.value = stageFourJob(5); located.resolve(stageFourOriginal()); await reading
   assert.equal(f.calls.length, calls); assert.notEqual(m.resultInspection.value?.phase, 'ready')
+})
+
+test('只读查词可立即退出，晚到会话只停止自身，不改新目标', async t => {
+  let finish!: (value: LocalLyricsSession) => void
+  const delayed = new Promise<LocalLyricsSession>(resolve => { finish = resolve })
+  const f = fixture(async command => command === 'localLyrics.query' ? delayed : session())
+  const model = useLocalWorkbenchLyrics({ api: f.api }); t.after(model.dispose)
+  model.bind(scope, library)
+  const inFlight = model.query(candidate.trackId)
+  assert.equal(model.querying.value, true)
+  assert.equal(model.pending.value, false)
+  assert.equal(model.leaveQuery(), true)
+  assert.equal(model.bind({ ...scope, albumId: 'album-b' }, library), true)
+  finish({ ...session(), state: 'querying' }); await inFlight
+  assert.equal(model.session.value, null); assert.equal(model.busy.value, false)
+  assert.deepEqual(f.calls.map(v => v.command), ['localLyrics.query', 'localLyrics.cancel'])
+})
+test('正在查词时保持单会话，短暂失败可恢复，选定歌词后不能静默丢弃', async t => {
+  let reads = 0
+  const f = fixture(async command => {
+    if (command === 'localLyrics.query') return { ...session(), state: 'querying' }
+    if (command === 'localLyrics.session.read' && ++reads === 1) throw new Error('暂时不可用')
+    return session(scope, command === 'localLyrics.select')
+  })
+  const model = useLocalWorkbenchLyrics({ api: f.api }); t.after(model.dispose)
+  model.bind(scope, library); await model.query(); await model.query()
+  assert.equal(f.calls.length, 1); assert.equal(model.pending.value, false)
+  await model.refreshSession(); await model.refreshSession()
+  assert.equal(model.session.value?.state, 'ready')
+  await model.select(candidate.trackId, candidate.candidateId)
+  assert.equal(model.leaveQuery(), false); assert.equal(model.selectedCount.value, 1)
+  assert.equal(f.calls.some(v => v.command === 'localLyrics.save'), false)
+})
+
+test('单曲推荐只供预览，不代替用户选词或打开嵌入写回', async t => {
+  const f = fixture(async () => session(scope, true))
+  const model = useLocalWorkbenchLyrics({ api: f.api }); t.after(model.dispose)
+  model.bind(scope, library); await model.query(candidate.trackId)
+  assert.equal(model.embed.value, false); assert.equal(model.pending.value, false)
+  assert.equal(await model.save(), false)
+  assert.equal(model.leaveQuery(), true)
+  await model.query(candidate.trackId); await model.select(candidate.trackId, candidate.candidateId)
+  assert.equal(model.pending.value, true); assert.equal(model.leaveQuery(), false)
+  assert.equal(f.calls.some(v => v.command === 'localLyrics.save'), false)
 })

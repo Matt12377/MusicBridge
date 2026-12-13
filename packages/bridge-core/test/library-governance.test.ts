@@ -239,6 +239,20 @@ test('LibraryGovernanceService end-to-end non-destructive governance, catalog ov
   assert.equal(h1.artworkNonSquareCount, 1);
   assert.equal(h1.rejectedFilesCount, 1);
 
+  // 写入私有歌词只调整缺词项，前台与后台统计都不重扫曲库。
+  const missing = service.listIssues({ bucket: 'missing-lyrics', limit: 10 }).items;
+  const lyricId = missing.find(item => item.trackId)?.trackId;
+  assert.ok(lyricId);
+  const overlayReads = t.mock.method(store, 'getAllOverlays');
+  await service.applyTrackLyrics({ trackId: lyricId, lrcText: '[00:01.00]合成测试', privateOnly: true });
+  const revised = service.getHealthReport(false);
+  assert.equal(revised.lyricsFilledCount, h1.lyricsFilledCount + 1);
+  assert.equal(revised.lyricsPrivateDbCount, (h1.lyricsPrivateDbCount ?? 0) + 1);
+  assert.equal(revised.missingLyricsCount, h1.missingLyricsCount - 1);
+  assert.ok(!service.listIssues({ bucket: 'missing-lyrics', limit: 10 }).items.some(item => item.trackId === lyricId));
+  assert.equal(overlayReads.mock.callCount(), 0);
+  overlayReads.mock.restore();
+
   // 2. 应用整轨母带归类、乱码还原、艺人合并、WAV 缺失标签补全
   const rWhole = service.applyFix({ kind: 'mark-whole-disc-masters' });
   assert.equal(rWhole.affectedCount, 1);
@@ -1271,6 +1285,17 @@ test('Audit #06: controlled source writes fail closed by default, keep pure-DB c
   );
   assert.equal(fs.readFileSync(origLrcPath, 'utf8'), origLrcContent, '原有 .lrc 文件必须逐字节零改动');
 
+  // 原图本身是候选时允许私有收录，冲突图片和随后到来的后台任务均不能覆盖。
+  const auto={rootId:'r-1',relativeDir:'Artist/Album',privateOnly:true,overwriteExisting:false};
+  const other=path.join(albumDir,'different.png');
+  fs.writeFileSync(other,upgradedPng);
+  await assert.rejects(()=>svc.applyLocalAlbumCover({...auto,localFilePath:other}),/已存在封面/);
+  const imported=await svc.applyLocalAlbumCover({...auto,localFilePath:origCoverPath});
+  assert.ok(!imported.filePath.startsWith(musicRoot));
+  assert.deepEqual(fs.readFileSync(imported.filePath),origCoverBuf);
+  await assert.rejects(()=>svc.applyLocalAlbumCover({...auto,localFilePath:origCoverPath}),/数据库叠加/);
+  assert.deepEqual(fs.readFileSync(origCoverPath),origCoverBuf);
+
   // 2. Artwork with source writes disabled uses PURE-DB path (never mutates music folder!)
   const dbCover = await svc.applyAlbumCover({
     rootId: 'r-1',
@@ -1750,4 +1775,34 @@ test('Audit D05 & D06: master replacement clears stale album histogram on write/
   const dupRes = await svc.restoreControlledSourceWriteBackup(committed.id);
   assert.equal(dupRes.restored, false);
   assert.equal(dupRes.reason, 'ALREADY_RESTORED');
+});
+
+
+test('自动补图逐一排除不同年份和其他混音，保留同版歧义，曲名单字也参与比对',async()=>{
+  const store=new LibraryGovernanceStore(':memory:');
+  let year=2004, third='归途 (Live)', missing=false;
+  const service=new LibraryGovernanceService({store,collectionDbPath:':memory:',fetchImpl:async url=>{
+    const second=String(url).endsWith('/2');
+    if (second && missing) return new Response('',{status:503});
+    return Response.json({id:second?2:1,title:'归来',artist:{name:'小雨'},
+      release_date:String(second?year:2003)+'-01-01',nb_tracks:3,
+      tracks:{data:[{title:'雪'},{title:'海岸'},{title:second?third:'归途 (Live)'}]}});
+  }});
+  try {
+    const candidate=(n:number)=>({id:'deezer:'+n,source:'deezer' as const,sourceLabel:'Deezer',
+      albumName:'归来',artistName:'小雨',imageUrl:'https://example.test/'+n,previewUrl:''});
+    const q={localArtist:'小雨',localAlbum:'归来',localYear:2003,localTrackTitles:['雪','海岸','归途 (Live)'],
+      strictRelease:true,canonicalizeArtist:(value:string)=>value,candidates:[candidate(1),candidate(2)]};
+    const pick=()=>service['pickVerifiedOnlineCoverCandidate'](q);
+    assert.equal((await pick())?.id,'deezer:1');
+    year=2003;
+    assert.equal(await pick(),null);
+    third='归途 (国语版)';
+    assert.equal((await pick())?.id,'deezer:1');
+    missing=true;
+    assert.equal(await pick(),null);
+    q.localTrackTitles=['雪','海岸','归途'];
+    missing=false;
+    assert.equal(await pick(),null);
+  } finally {await service.shutdown();store.close()}
 });

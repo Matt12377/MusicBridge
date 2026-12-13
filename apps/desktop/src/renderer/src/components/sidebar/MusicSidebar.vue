@@ -8,6 +8,7 @@ import {
 } from '@music-bridge/contracts'
 import type { SidebarSource } from '../navigation.js'
 import SidebarHeader from './SidebarHeader.vue'
+import FamilySwitcher from './FamilySwitcher.vue'
 import SidebarSettingsFooter from './SidebarSettingsFooter.vue'
 import SidebarNavRow from './SidebarNavRow.vue'
 import SidebarPlaylistRow from './SidebarPlaylistRow.vue'
@@ -438,6 +439,7 @@ watch(() => props.expanded, () => {
     @pointerleave="onAsidePointerLeave"
   >
     <SidebarHeader :expanded="effectiveExpanded" :version="version" @toggle="emit('toggle')" />
+    <FamilySwitcher :expanded="effectiveExpanded" />
     <SidebarSearch
       :model-value="searchQuery"
       :label="searchLabel"

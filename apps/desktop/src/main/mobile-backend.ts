@@ -2,6 +2,7 @@ import { createMobileArtistSearchBackend } from './mobile-artist-search-backend.
 import type { ArtistSearchCatalogPublicApi } from '@music-bridge/contracts';
 import { observeMobileOwnerLoadTrace } from '../../../../packages/bridge-core/src/mobile/owner-load-trace.js';
 import { createHmac, hkdfSync } from 'node:crypto';
+import { setTimeout as waitForRetry } from 'node:timers/promises';
 import { mobileCapabilityAsync, mobileCapabilitySync, mobileContentDiagnosticAsync, noteMobileUIFeature, withMobileCapabilityContext, observeMobileCapabilityTrace, type MobileCapabilityStage } from '../../../../packages/bridge-core/src/mobile/capability-trace.js';
 import { encodeMobileJsonReply, mobileCanonicalJson, type MobileJsonValue, type MobileCapabilities, type MobileDecodedRequest, type MobilePairingClaim, type MobileRefreshRequest, type MobileReplyMap, type MobileSearchQuery, type MobileUIContentCapabilities } from '@music-bridge/contracts';
 import { createMobileAuthCrypto } from '../../../../packages/bridge-core/src/mobile/auth-crypto.js';
@@ -41,6 +42,7 @@ export function createMobileBackend(options: {
   collectionPort?: MobileCollectionPort;
   roonRemotePort?: MobileRoonRemotePort;
   acousticsPort?: MobileAcousticsPort;
+  family?: import('./family-directory.js').FamilyDirectory;
   daily35Port?: MobileDaily35Port;
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
 }) {
@@ -104,6 +106,7 @@ export function createMobileBackend(options: {
   };
   const rawAuth = createMobileAuthService({ persistence, crypto: createMobileAuthCrypto(options.authKey), serverId: options.serverId,
     datasetId: options.datasetId, displayName: options.displayName, environment: options.environment,
+    ...(options.family ? {onPairedDevices:options.family.inventory.bind(options.family)} : {}),
     onDeviceEpochRevoked: deviceId => {
       if (!playback && !contentPort) return;
       const task = Promise.all([playback?.revokeDevice(deviceId), contentPort?.invalidateDevice(deviceId)]).then(() => undefined);
@@ -117,24 +120,37 @@ export function createMobileBackend(options: {
     revokeDevice: async deviceId => { try { await rawAuth.revokeDevice(deviceId); } finally { await awaitRevocation(deviceId); } },
     logout: async principal => { try { await rawAuth.logout(principal); } finally { await awaitRevocation(principal.deviceId); } },
   };
+  // 配对只证明设备可信，分配成员后才允许播放器、资料与家庭音响访问。
+  const boundAuth: MobileAuthService = !options.family ? rawAuth : {
+    ...rawAuth,
+    async authenticate(token) {
+      const principal=await rawAuth.authenticate(token);
+      current();
+      if (!options.family!.lookup(principal.deviceId,principal.deviceEpoch)) throw new MobileServiceError(403,'RESOURCE_REVOKED');
+      options.family!.contact(principal.deviceId,principal.deviceEpoch);
+      return principal;
+    },
+  };
   if (options.enablePlayback) playback = createMobilePlaybackBackend({ serverId: options.serverId, datasetId: options.datasetId,
-    authKey: options.authKey, auth: rawAuth, requestOwner: options.requestOwner, assertCurrent: options.assertCurrent,
+    authKey: options.authKey, auth: boundAuth, requestOwner: options.requestOwner, assertCurrent: options.assertCurrent,
     ...(contentPort ? { contentPort } : {}),
     ...(options.enableDsd === true ? { enableDsd: true } : {}) });
-  const contentBackend = contentPort ? createMobileContentBackend({ auth: rawAuth, content: contentPort.content,
+  const contentBackend = contentPort ? createMobileContentBackend({ auth: boundAuth, content: contentPort.content,
     resolveScope: contentPort.resolveScope, assertScope: contentPort.assertScope, assertCurrent: current }) : undefined;
   const playlistManageBackend: MobilePlaylistManageBackend | undefined = contentPort ? createMobilePlaylistManageBackend({
-    auth: rawAuth,
+    auth: boundAuth,
     playlistManage: contentPort.playlistManage,
     assertCurrent: current,
   }) : undefined;
   const collectionBackend: MobileCollectionBackend | undefined = options.collectionPort ? createMobileCollectionBackend({
-    auth: rawAuth,
+    auth: boundAuth,
     port: options.collectionPort, datasetId: options.datasetId,
     assertCurrent: current,
   }) : undefined;
   const roonRemoteBackend: MobileRoonRemoteBackend | undefined = options.roonRemotePort ? createMobileRoonRemoteBackend({
-    auth: rawAuth,
+    ...(options.family ? {family:options.family} : {}),
+    ...(options.daily35Port?.prepareMember ? {prepareMember:options.daily35Port.prepareMember} : {}),
+    auth: boundAuth,
     port: options.roonRemotePort,
     async qualify(principal, selections, signal) {
       const items: { source: 'local' | 'netease'; trackId: string; contentRevision?: string }[] = [];
@@ -157,7 +173,7 @@ export function createMobileBackend(options: {
     assertCurrent: current,
   }) : undefined;
   const acousticsBackend: MobileAcousticsBackend | undefined = options.acousticsPort ? createMobileAcousticsBackend({
-    auth: rawAuth,
+    auth: boundAuth,
     port: options.acousticsPort,
     assertCurrent: current,
   }) : undefined;
@@ -174,6 +190,7 @@ export function createMobileBackend(options: {
     cursorKey: new Uint8Array(createHmac('sha256', options.authKey).update('musicbridge-mobile-cursor-v1').digest()) });
   const daily35Backend: MobileDaily35Backend | undefined = options.daily35Port ? createMobileDaily35Backend({
     auth: rawAuth,
+    ...(options.family ? { family:options.family } : {}),
     port: options.daily35Port,
     albumTitle: async (principal, albumId, signal) => (await catalog.getAlbum(albumId, principal, { signal })).title,
     assertCurrent: current,
@@ -218,7 +235,7 @@ export function createMobileBackend(options: {
       return null;
     },
   }) : undefined;
-  const artistSearchBackend = options.artists ? createMobileArtistSearchBackend({ auth, catalog, artists: options.artists,
+  const artistSearchBackend = options.artists ? createMobileArtistSearchBackend({ auth: boundAuth, catalog, artists: options.artists,
     cursorKey: new Uint8Array(createHmac('sha256', options.authKey).update('musicbridge-mobile-artist-search-v1').digest()),
     assertCurrent: current,
     assertCatalogCurrent: async (principal, signal) => {
@@ -248,7 +265,7 @@ export function createMobileBackend(options: {
       if (!['getServer', 'claimPairing', 'refreshToken'].includes(operation)) {
         principal = await observeMobileOwnerLoadTrace('main', 'main.auth', () => mobileCapabilityAsync('main.auth', () => {
           if (!input.accessToken) throw new MobileServiceError(401, 'UNAUTHORIZED');
-          return auth.authenticate(input.accessToken);
+          return (operation==='getCapabilities' || operation==='logout' ? auth : boundAuth).authenticate(input.accessToken);
         }));
       }
       switch (operation) {
@@ -257,7 +274,7 @@ export function createMobileBackend(options: {
         case 'refreshToken': body = await auth.refresh(request.body as MobileRefreshRequest, request.idempotencyKey!); break;
         case 'logout': await auth.logout(principal!); status = 204; break;
         case 'getCapabilities':
-          neteasePlayback = playback?.enabled && contentPort ? await observeMobileOwnerLoadTrace('main', 'main.initial-qualification', () => mobileCapabilityAsync('main.initial-qualification', () => contentPort.neteasePlaybackQualified(principal!, input.signal))) : false;
+          neteasePlayback = playback?.enabled && contentPort && (!options.family || options.family.lookup(principal!.deviceId,principal!.deviceEpoch)) ? await observeMobileOwnerLoadTrace('main', 'main.initial-qualification', () => mobileCapabilityAsync('main.initial-qualification', () => contentPort.neteasePlaybackQualified(principal!, input.signal))) : false;
           body = playback?.enabled ? { ...capabilities, localPlayback: true, neteasePlayback, qualityProfiles: ['auto', 'lossless'] } : capabilities; break;
         case 'listAlbums': body = await catalog.listAlbums(request.query as MobileSearchQuery, principal!, catalogReadBudget); break;
         case 'getAlbum': {
@@ -315,7 +332,18 @@ export function createMobileBackend(options: {
                 await selected.beforeSend(); await auth.assertCurrent(principal!); current(); input.signal.throwIfAborted();
               } };
           }
-          const selected = await catalog.artwork(request.pathParameters.artworkId!, principal!), size = Number(request.query.size ?? '256') as 96 | 256 | 512;
+          const artworkId = request.pathParameters.artworkId!;
+          // 仅重试明确允许短等待的本地读取。复用请求预算，发送前的来源校验仍单独执行。
+          const selected = await catalog.artwork(artworkId, principal!).catch(async (error: unknown) => {
+            if (!(error instanceof MobileServiceError) || error.status !== 503 || error.code !== 'BUSY'
+              || !error.retryable || error.retryAfterMs === undefined || error.retryAfterMs > 500
+              || input.signal.aborted || Date.now() + error.retryAfterMs >= catalogDeadlineAtMs) throw error;
+            await waitForRetry(error.retryAfterMs, undefined, { signal: input.signal });
+            current(); input.signal.throwIfAborted();
+            if (Date.now() >= catalogDeadlineAtMs) throw error;
+            return catalog.artwork(artworkId, principal!);
+          });
+          const size = Number(request.query.size ?? '256') as 96 | 256 | 512;
           const localCacheKey = `local|${selected.artworkId}|${selected.libraryRevision}|${selected.selectionRevision}|${size}`;
           let bytes = getResizedArtwork(localCacheKey);
           if (!bytes) {
@@ -324,7 +352,9 @@ export function createMobileBackend(options: {
             putResizedArtwork(localCacheKey, bytes);
           }
           return { status: 200, headers: [['Content-Type', 'image/jpeg'], ['Content-Length', String(bytes.length)], ['Cache-Control', 'private, no-store']], body: new Uint8Array(bytes),
-            beforeSend: async () => { current(); const latest = await catalog.artwork(selected.artworkId, principal!);
+            beforeSend: async () => {
+              current(); if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
+              const latest = await catalog.artwork(selected.artworkId, principal!);
               if (latest.libraryRevision !== selected.libraryRevision || latest.selectionRevision !== selected.selectionRevision) throw new MobileServiceError(409, 'SOURCE_CHANGED');
               await auth.assertCurrent(principal!); if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY'); current(); } };
         }
@@ -338,8 +368,9 @@ export function createMobileBackend(options: {
       }));
       return { ...reply.value, headers: [...reply.value.headers, ['Cache-Control', 'private, no-store']], beforeSend: async () => {
         try {
+        if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
         await mobileCapabilityAsync('main.beforeSend.alive', alive);
-        if (operation === 'getCapabilities' && contentPort && playback?.enabled) await observeMobileOwnerLoadTrace('main', 'main.before-send.qualification', () => mobileCapabilityAsync('main.beforeSend.qualification', async () => {
+        if (operation === 'getCapabilities' && contentPort && playback?.enabled && (!options.family || options.family.lookup(principal!.deviceId,principal!.deviceEpoch))) await observeMobileOwnerLoadTrace('main', 'main.before-send.qualification', () => mobileCapabilityAsync('main.beforeSend.qualification', async () => {
           if (await contentPort.neteasePlaybackQualified(principal!, input.signal) !== neteasePlayback) throw new MobileServiceError(409, 'SOURCE_CHANGED');
         }));
         if (operation === 'listAlbums' && body && typeof body === 'object' && 'libraryRevision' in body) {
@@ -375,7 +406,15 @@ export function createMobileBackend(options: {
         mobileCapabilitySync('main.current', () => { if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY'); current(); });
         } finally { releaseTrackActivity?.(); releaseTrackActivity = undefined; }
       } };
-      } catch (error) { releaseTrackActivity?.(); throw error; }
+      } catch (error) {
+        releaseTrackActivity?.();
+        // 手机已取消的只读请求无需重新排队。保留鉴权错误和写入结果原有的语义。
+        if (input.signal.aborted && ['listTracks', 'listAlbums', 'getTrack', 'getAlbum', 'getArtwork'].includes(input.operation)
+          && ((error instanceof MobileServiceError && error.code === 'BUSY') || (error instanceof Error && error.name === 'AbortError'))) {
+          throw new MobileServiceError(503, 'BUSY');
+        }
+        throw error;
+      }
     },
   };
   const dsdBackend: Mobile003Backend | undefined = options.enableDsd === true || contentPort || artistSearchBackend ? {
@@ -389,7 +428,7 @@ export function createMobileBackend(options: {
       const qualified = options.enableDsd === true && activePlayback ? await activePlayback.dsdCapabilities(input.origin, input.signal) : { resourceDsdToPcm: false };
       let contentScope: Awaited<ReturnType<NonNullable<typeof contentPort>['resolveScope']>> | undefined;
       let providerState: 'ready' | 'loginRequired' | 'unavailable' = 'ready';
-      if (contentPort) {
+      if (contentPort && (!options.family || options.family.lookup(principal.deviceId,principal.deviceEpoch))) {
         try { contentScope = await contentPort.resolveScope(principal, input.signal); }
         catch (error) {
           if (!(error instanceof MobileServiceError) || error.status !== 503 || error.code !== 'BUSY') throw error;
