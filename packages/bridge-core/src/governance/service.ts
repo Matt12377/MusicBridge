@@ -302,7 +302,8 @@ interface GovernanceSnapshot {
   }>;
 }
 
-const SNAPSHOT_TTL_MS = 3 * 60 * 1000;
+const SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+const SYNC_DISK_PROBE_DIR_LIMIT = 64;
 const EXISTING_COVER_FILENAMES = ['cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png', 'front.jpg', 'front.png'];
 const GENERIC_TRACK_TITLE_RE = /^(?:track\s*\d+|audio\s*track\s*\d+|cd\s*track\s*\d+|音轨\s*\d+|曲目\s*\d+|\d{1,2}|untitled)$/iu;
 const DISC_SUBFOLDER_RE = /^(?:cd|disc|disk|vol\.?|side)\s*[-_.]?\s*[0-9a-z]{1,3}$/iu;
@@ -473,6 +474,19 @@ function countDiskAudioFilesInDir(dirPath: string, cache: Map<string, number>): 
   return count;
 }
 
+async function countDiskAudioFilesInDirAsync(dirPath: string): Promise<number> {
+  let count = 0;
+  try {
+    for (const name of await fsp.readdir(dirPath)) {
+      if (name.startsWith('.')) continue;
+      if (AUDIO_FILE_EXT_RE.test(name)) count += 1;
+    }
+  } catch {
+    count = 0;
+  }
+  return count;
+}
+
 function cueFileHasMultipleTracksSync(cueFullPath: string): boolean {
   try {
     const fd = fs.openSync(cueFullPath, 'r');
@@ -484,6 +498,23 @@ function cueFileHasMultipleTracksSync(cueFullPath: string): boolean {
       return (matches?.length ?? 0) >= 2;
     } finally {
       fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function cueFileHasMultipleTracksAsync(cueFullPath: string): Promise<boolean> {
+  try {
+    const fh = await fsp.open(cueFullPath, 'r');
+    try {
+      const buf = Buffer.alloc(16_384);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      const text = buf.subarray(0, bytesRead).toString('latin1');
+      const matches = text.match(/\bTRACK\s+\d+\s+AUDIO\b/giu);
+      return (matches?.length ?? 0) >= 2;
+    } finally {
+      await fh.close();
     }
   } catch {
     return false;
@@ -559,6 +590,9 @@ export class LibraryGovernanceService {
 
   private cachedSnapshot: GovernanceSnapshot | null = null;
   private singleFileSizeCache = new Map<string, number>();
+  private failedCueMultiTrackCache = new Map<string, boolean>();
+  private diskAudioCountCache = new Map<string, number>();
+  private snapshotDiskWarmPromise: Promise<void> | null = null;
   private durationJobAbort = false;
   private durationJobPromise: Promise<void> | null = null;
   private durationJobStatus: LibraryGovernanceDurationJobStatus = {
@@ -780,8 +814,6 @@ export class LibraryGovernanceService {
           wholeDirNonWholeCounts.set(dirKey, (wholeDirNonWholeCounts.get(dirKey) ?? 0) + 1);
         }
       }
-      const diskAudioCache = new Map<string, number>();
-
       for (const t of rawTracks) {
         if (overlappedRootIds.has(t.rootId)) continue;
         const ov = overlays.get(t.trackId);
@@ -796,8 +828,10 @@ export class LibraryGovernanceService {
             const indexedNonWhole = wholeDirNonWholeCounts.get(dirKey) ?? 0;
             if (indexedNonWhole === 0) {
               const wholeInDir = Math.max(1, wholeDirWholeCounts.get(dirKey) ?? 1);
-              const diskTotal = countDiskAudioFilesInDir(path.dirname(path.join(t.rootPath, t.relative)), diskAudioCache);
-              if (diskTotal <= wholeInDir) {
+              const dirFull = path.dirname(path.join(t.rootPath, t.relative));
+              const diskTotal = this.diskAudioCountCache.get(dirFull)
+                ?? (wholeDirWholeCounts.size <= SYNC_DISK_PROBE_DIR_LIMIT ? countDiskAudioFilesInDir(dirFull, this.diskAudioCountCache) : undefined);
+              if (diskTotal !== undefined && diskTotal <= wholeInDir) {
                 patches.push({
                   trackId: t.trackId,
                   role: 'playable_track',
@@ -1386,6 +1420,8 @@ export class LibraryGovernanceService {
       this.lyricsBatchPromise,
       this.genreEnrichPromise,
       this.sacdExtractPromise,
+      this.lrcWarmPromise,
+      this.snapshotDiskWarmPromise,
     ].filter(Boolean);
     if (pending.length > 0) {
       await Promise.allSettled(pending);
@@ -1897,7 +1933,12 @@ export class LibraryGovernanceService {
     let durationResolvedCount = 0;
     let durationMissingCount = 0;
     const seenDurationAsset = new Set<string>();
-    const diskAudioCountCache = new Map<string, number>();
+    // 小库（<= 64 目录，如单元测试/小曲库）允许同步探测盘面；大 NAS 曲库严禁在播放/Roon 主事件循环同步读 SMB，
+    // 全部交由异步后台预热并向正在播放的音频让行，彻底杜绝事件循环卡死触发 Roon 10 秒心跳断连。
+    const allowSyncDiskProbe = !scope && dirFileCount.size <= SYNC_DISK_PROBE_DIR_LIMIT;
+    const pendingCueProbes = new Set<string>();
+    const pendingDirAudioProbes = new Set<string>();
+    const pendingSingleFileStats = new Map<string, string>();
 
     for (const t of rawTracks) {
       if (overlappedRootIds.has(t.rootId)) continue;
@@ -1917,9 +1958,23 @@ export class LibraryGovernanceService {
         : '';
       const looksLikeCdImageName = /^(?:cdimage|image|disc\s*\d+|cd\s*\d+)$/iu.test(baseNameLower);
       const failedCueFullPath = failedCue && t.rootPath ? path.join(t.rootPath, failedCue.relative) : '';
+      let failedCueHasMulti = false;
+      if (!t.isCueSegment && cueTrackCount < 2 && Boolean(failedCue)
+        && (totalInDir === 1 || looksLikeCdImageName || (failedCueStemLower.length > 0 && baseNameLower === failedCueStemLower))
+        && totalInDir < 2 && failedCueFullPath.length > 0) {
+        const cachedCue = this.failedCueMultiTrackCache.get(failedCueFullPath);
+        if (cachedCue !== undefined) {
+          failedCueHasMulti = cachedCue;
+        } else if (allowSyncDiskProbe) {
+          failedCueHasMulti = cueFileHasMultipleTracksSync(failedCueFullPath);
+          this.failedCueMultiTrackCache.set(failedCueFullPath, failedCueHasMulti);
+        } else {
+          pendingCueProbes.add(failedCueFullPath);
+        }
+      }
       const isRescuedFailedCueWholeDisc = !t.isCueSegment && cueTrackCount < 2 && Boolean(failedCue)
         && (totalInDir === 1 || looksLikeCdImageName || (failedCueStemLower.length > 0 && baseNameLower === failedCueStemLower))
-        && (totalInDir >= 2 || (failedCueFullPath.length > 0 && cueFileHasMultipleTracksSync(failedCueFullPath)));
+        && (totalInDir >= 2 || failedCueHasMulti);
       const isWholeDiscImage = (!t.isCueSegment && cueTrackCount >= 2) || isRescuedFailedCueWholeDisc;
 
       if (isWholeDiscImage) {
@@ -1932,9 +1987,18 @@ export class LibraryGovernanceService {
           : splitSiblings;
         // 严格扣除同目录所有整轨母带文件数，避免「2 份整轨 WAV、0 分轨」（如杨曼莉）被误判为已有分轨；
         // 且要求盘上分轨数达到 CUE 轨数下限（至少 2 首）才按刚分轨待重扫处理
-        const diskAudioCount = effectiveSplits < 2 && t.rootPath
-          ? countDiskAudioFilesInDir(path.dirname(path.join(t.rootPath, t.relative)), diskAudioCountCache)
-          : 0;
+        let diskAudioCount = 0;
+        if (effectiveSplits < 2 && t.rootPath) {
+          const dirFull = path.dirname(path.join(t.rootPath, t.relative));
+          const cachedCount = this.diskAudioCountCache.get(dirFull);
+          if (cachedCount !== undefined) {
+            diskAudioCount = cachedCount;
+          } else if (allowSyncDiskProbe) {
+            diskAudioCount = countDiskAudioFilesInDir(dirFull, this.diskAudioCountCache);
+          } else {
+            pendingDirAudioProbes.add(dirFull);
+          }
+        }
         const diskNonWholeCount = Math.max(0, diskAudioCount - Math.max(1, wholeCountInDir));
         const expectedMinSplits = cueTrackCount >= 2 ? cueTrackCount : 2;
         const alreadySplitOrMastered =
@@ -2006,12 +2070,18 @@ export class LibraryGovernanceService {
         const cachedDurMs = (cachedDurVal !== undefined && cachedDurVal > 0 ? cachedDurVal : undefined) ?? t.rawDurationMs;
         let fileSizeBytes = this.singleFileSizeCache.get(t.assetId);
         if (fileSizeBytes === undefined) {
-          try {
-            fileSizeBytes = fs.statSync(path.join(t.rootPath, t.relative)).size;
-          } catch {
+          const fullPath = path.join(t.rootPath, t.relative);
+          if (allowSyncDiskProbe) {
+            try {
+              fileSizeBytes = fs.statSync(fullPath).size;
+            } catch {
+              fileSizeBytes = -1;
+            }
+            this.singleFileSizeCache.set(t.assetId, fileSizeBytes);
+          } else {
+            pendingSingleFileStats.set(t.assetId, fullPath);
             fileSizeBytes = -1;
           }
-          this.singleFileSizeCache.set(t.assetId, fileSizeBytes);
         }
         const looksLikeNumberedSingle = NUMBERED_SINGLE_TRACK_RE.test(baseNameLower)
           && !looksLikeCdImageName
@@ -2583,6 +2653,9 @@ export class LibraryGovernanceService {
     } else if (uncachedLrcDirs.length > 0) {
       this.scheduleWarmLrcCache(uncachedLrcDirs, forceRefresh);
     }
+    if (!scope && (pendingCueProbes.size > 0 || pendingDirAudioProbes.size > 0 || pendingSingleFileStats.size > 0)) {
+      this.scheduleWarmSnapshotDiskFacts([...pendingCueProbes], [...pendingDirAudioProbes], [...pendingSingleFileStats.entries()]);
+    }
 
     let existingLrcCount = 0;
     let lyricsLocalLrcCount = 0;
@@ -3006,8 +3079,30 @@ export class LibraryGovernanceService {
       lyricsPrivateDbCount: (h.lyricsPrivateDbCount ?? 0) + 1 };
   }
 
+  /** 零阻塞只读缓存快照：供播放期间的后台轮询与轻量状态读取使用，绝不触发冷重建或 SMB 同步读盘。 */
+  getCachedHealthReport(): LibraryGovernanceHealthReport | null {
+    if (!this.cachedSnapshot) return null;
+    return {
+      ...this.cachedSnapshot.health,
+      lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
+      durationJob: { ...this.durationJobStatus },
+      artworkBatchJob: { ...this.artworkBatchStatus },
+      lyricsBatchJob: { ...this.lyricsBatchStatus },
+      genreEnrichJob: { ...this.genreEnrichStatus },
+      sacdExtractJob: this.getSacdExtractStatus(),
+      recentBatches: this.store.listBatches(15),
+    };
+  }
+
   getHealthReport(refresh = false): LibraryGovernanceHealthReport {
     return this.getSnapshot(refresh).health;
+  }
+
+  async getHealthReportAsync(refresh = false): Promise<LibraryGovernanceHealthReport> {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const report = this.getSnapshot(refresh).health;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return report;
   }
 
   listIssues(input: {
@@ -3964,6 +4059,7 @@ export class LibraryGovernanceService {
       tracks: preview.tracks,
       signal,
     });
+    this.diskAudioCountCache.delete(targetDir);
 
     const shouldMark = input.markAsMaster !== false;
     let markedAsMaster = preview.isAlreadyMaster;
@@ -4469,6 +4565,7 @@ export class LibraryGovernanceService {
           })),
         });
         await this.writeControlledSourceFile(destCue, cueText, 'cue', '写入源目录 .cue 文件');
+        this.failedCueMultiTrackCache.delete(destCue);
         cueFilePath = destCue;
       }
     }
@@ -4480,6 +4577,7 @@ export class LibraryGovernanceService {
       sourceFormat: actualFormat,
       tracks: plannedTracks,
     });
+    this.diskAudioCountCache.delete(targetDir);
 
     // 3. 自动将原整轨标为录音母带
     const shouldMark = input.markAsMaster !== false;
@@ -4612,12 +4710,70 @@ export class LibraryGovernanceService {
 
   // ==================== v5.7.0 新增：全链路治理闭环能力 ====================
 
+  private scheduleWarmSnapshotDiskFacts(
+    cuePaths: readonly string[],
+    dirPaths: readonly string[],
+    singleFiles: readonly [string, string][],
+  ): void {
+    if (this.snapshotDiskWarmPromise || this.genreClosed) return;
+    if (cuePaths.length === 0 && dirPaths.length === 0 && singleFiles.length === 0) return;
+    this.snapshotDiskWarmPromise = (async () => {
+      const CONCURRENCY = 6;
+      let changed = false;
+
+      const runPool = async <T>(items: readonly T[], task: (item: T) => Promise<void>): Promise<void> => {
+        let cursor = 0;
+        const worker = async (): Promise<void> => {
+          while (!this.genreClosed && cursor < items.length) {
+            if (this.playbackBusy()) await this.yieldToPlayback(() => this.genreClosed);
+            if (this.genreClosed) return;
+            const idx = cursor++;
+            await task(items[idx]!);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, () => worker()));
+      };
+
+      await runPool(cuePaths, async (cuePath) => {
+        if (this.failedCueMultiTrackCache.has(cuePath)) return;
+        const hasMulti = await cueFileHasMultipleTracksAsync(cuePath);
+        this.failedCueMultiTrackCache.set(cuePath, hasMulti);
+        if (hasMulti) changed = true;
+      });
+
+      await runPool(dirPaths, async (dirPath) => {
+        if (this.diskAudioCountCache.has(dirPath)) return;
+        const count = await countDiskAudioFilesInDirAsync(dirPath);
+        this.diskAudioCountCache.set(dirPath, count);
+        if (count > 0) changed = true;
+      });
+
+      await runPool(singleFiles, async ([assetId, fullPath]) => {
+        if (this.singleFileSizeCache.has(assetId)) return;
+        let size = -1;
+        try {
+          size = (await fsp.stat(fullPath)).size;
+        } catch {
+          size = -1;
+        }
+        this.singleFileSizeCache.set(assetId, size);
+        if (size >= 150 * 1024 * 1024) changed = true;
+      });
+
+      if (changed && !this.genreClosed) {
+        this.cachedSnapshot = null;
+      }
+    })().finally(() => {
+      this.snapshotDiskWarmPromise = null;
+    });
+  }
+
   private scheduleWarmLrcCache(entries: readonly [string, string][], forceRefresh = false): void {
-    if (this.lrcWarmPromise || entries.length === 0) return;
+    if (this.lrcWarmPromise || this.genreClosed || entries.length === 0) return;
     const batch = [...entries];
     this.lrcWarmRemainingDirs = batch.length;
     this.lrcWarmPromise = (async () => {
-      const CONCURRENCY = 24;
+      const CONCURRENCY = 8;
       let cursor = 0;
       const pendingPersist: Array<{ dirKey: string; stems: string[]; scannedAt: number }> = [];
       const flushPersist = () => {
@@ -4630,7 +4786,9 @@ export class LibraryGovernanceService {
         }
       };
       const worker = async () => {
-        while (cursor < batch.length) {
+        while (!this.genreClosed && cursor < batch.length) {
+          if (this.playbackBusy()) await this.yieldToPlayback(() => this.genreClosed);
+          if (this.genreClosed) return;
           const idx = cursor++;
           const [dirKey, dirFull] = batch[idx]!;
           if (!forceRefresh && !this.lrcDirReadFailedUntil.has(dirKey) && this.dirLrcStemsCache.has(dirKey)) {

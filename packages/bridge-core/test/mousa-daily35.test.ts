@@ -2306,3 +2306,60 @@ test('Case 27 (7.3.3 Non-Blocking Refresh): Daily 35 refresh yields event loop c
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Case 28 (7.3.6 Non-Blocking Local Channel Previews): getLocalChannelPreviewsAsync yields between channels and matches sync output', async () => {
+  const store = new RecommendationsStore(':memory:');
+  try {
+    const artistPool = ['周杰伦', '陈奕迅', '张学友', '宇多田ヒカル', 'Eagles', 'BEYOND', '林俊杰'] as const;
+    const manyLocal: LocalCatalogCandidateTrack[] = Array.from({ length: 140 }, (_, idx) => {
+      const langPool = ['mandarin', 'cantonese', 'cantonese', 'japanese', 'english', 'cantonese', 'mandarin'] as const;
+      const slot = idx % artistPool.length;
+      return {
+        ...makeLocalTrack(
+          `loc-ch-${idx}`,
+          `精选曲目 ${idx}`,
+          artistPool[slot]!,
+          `专辑 ${idx % 40}`,
+          210_000 + (idx % 30) * 1000,
+          1985 + (idx % 35),
+        ),
+        language: langPool[slot]!,
+        artworkContentHash: `art-hash-${idx % 20}`,
+      };
+    });
+
+    const service = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'mousa:owner',
+      localCatalog: createFakeLocalCatalog(manyLocal),
+      now: () => Date.UTC(2026, 11, 13, 12, 0, 0),
+    });
+
+    // 记录事件循环让出次数：每构建一个本地频道前都会 setImmediate，因此 7 个频道期间应至少发生多轮微/宏任务让出
+    let yieldsObserved = 0;
+    let running = true;
+    const probeLoop = () => {
+      if (!running) return;
+      yieldsObserved += 1;
+      setImmediate(probeLoop);
+    };
+    setImmediate(probeLoop);
+
+    const asyncPreviews = await service.getLocalChannelPreviewsAsync({ timeZone: 'Asia/Shanghai' });
+    running = false;
+
+    const syncPreviews = service.getLocalChannelPreviews({ timeZone: 'Asia/Shanghai' });
+    assert.equal(asyncPreviews.channels.length, 7);
+    assert.deepEqual(asyncPreviews, syncPreviews);
+    assert.ok(yieldsObserved >= 6, `7 个本地分类频道计算期间必须逐频道让出事件循环（实测让出 ${yieldsObserved} 次）`);
+
+    const singleAsync = await service.getLocalChannelPlaylistAsync({
+      channelId: 'hk-tw-pop',
+      timeZone: 'Asia/Shanghai',
+    });
+    assert.equal(singleAsync.channel.id, 'hk-tw-pop');
+    assert.ok(singleAsync.items.length > 0);
+  } finally {
+    store.close();
+  }
+});

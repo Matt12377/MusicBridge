@@ -437,7 +437,7 @@ async function dispatch(
     case 'mousaDaily35.getLocalChannel': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地推荐歌单服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalChannel'];
-      return runtime.mousaDaily35.getLocalChannelPlaylist({
+      return runtime.mousaDaily35.getLocalChannelPlaylistAsync({
         channelId: p.channelId,
         refresh: p.refresh,
         targetCount: p.targetCount,
@@ -447,7 +447,7 @@ async function dispatch(
     case 'mousaDaily35.getLocalChannelPreviews': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地推荐歌单服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalChannelPreviews'];
-      return runtime.mousaDaily35.getLocalChannelPreviews({ timeZone: p.timeZone });
+      return runtime.mousaDaily35.getLocalChannelPreviewsAsync({ timeZone: p.timeZone });
     }
     case 'mousaDaily35.getLocalArtworkBatch': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地封面服务未就绪', { httpStatus: 503 });
@@ -460,7 +460,7 @@ async function dispatch(
     case 'libraryGovernance.getHealth': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.getHealth'];
-      return runtime.libraryGovernance.getHealthReport(p.refresh === true);
+      return runtime.libraryGovernance.getHealthReportAsync(p.refresh === true);
     }
     case 'libraryGovernance.listIssues': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });

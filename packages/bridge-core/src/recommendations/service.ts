@@ -884,6 +884,52 @@ export class MousaDaily35Service {
     return { channels };
   }
 
+  /** 异步让出事件循环版本：构建单频道前后让出主线程，避免大曲库（15 万首）连续计算阻塞 Roon 心跳与音频流。 */
+  async getLocalChannelPlaylistAsync(options: {
+    channelId: MousaLocalChannelId;
+    refresh?: boolean | undefined;
+    targetCount?: number | undefined;
+    timeZone?: string | undefined;
+    accountDomain?: string | undefined;
+  }): Promise<MousaLocalChannelPlaylist> {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const playlist = this.getLocalChannelPlaylist(options);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return playlist;
+  }
+
+  /** 异步让出事件循环版本：7 个本地分类频道逐个计算并在频道间让出事件循环，保障 Roon 心跳与音频网关实时响应。 */
+  async getLocalChannelPreviewsAsync(options: {
+    timeZone?: string | undefined;
+    accountDomain?: string | undefined;
+  } = {}): Promise<MousaLocalChannelPreviewsResult> {
+    const channels: MousaLocalChannelPreview[] = [];
+    for (const channelId of MOUSA_LOCAL_CHANNEL_IDS) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const playlist = this.getLocalChannelPlaylist({
+        channelId,
+        timeZone: options.timeZone,
+        accountDomain: options.accountDomain,
+      });
+      const distinctHashes: string[] = [];
+      const seen = new Set<string>();
+      for (const item of playlist.items) {
+        const hash = item.recording.localArtworkHash;
+        if (hash && !seen.has(hash)) {
+          seen.add(hash);
+          distinctHashes.push(hash);
+          if (distinctHashes.length >= 4) break;
+        }
+      }
+      channels.push({
+        channelId,
+        totalMatched: playlist.totalMatched,
+        artworkHashes: distinctHashes,
+      });
+    }
+    return { channels };
+  }
+
   getLocalArtworkBatch(options: {
     hashes?: readonly string[] | undefined;
     trackIds?: readonly string[] | undefined;

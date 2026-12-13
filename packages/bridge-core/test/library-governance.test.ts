@@ -144,6 +144,7 @@ test('LibraryGovernanceService end-to-end non-destructive governance, catalog ov
     CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_cue_sources (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
     CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
   `);
 
@@ -1828,6 +1829,7 @@ test('复查回归 #1 & #4：单曲只改流派不清空版次，且手动换封
     CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_cue_sources (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
     CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
   `);
   colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: musicRoot, label: '华语' }));
@@ -1909,4 +1911,144 @@ test('复查回归 #1 & #4：单曲只改流派不清空版次，且手动换封
   });
   assert.equal(okCover.applied, true);
   assert.equal(store.getAllArtworkOverrides().has('r-1\0蔡琴/机遇 [日本再版]'), true);
+});
+
+test('Mousa 7.3.6: 大曲库（>64 目录）getHealthReportAsync 零同步盘面 I/O，后台异步预热在播放期间让行并缓存生效', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-736-nonblock-gov-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, 'music');
+  fs.mkdirSync(musicRoot, { recursive: true });
+
+  // 构造 70 个目录（超过 SYNC_DISK_PROBE_DIR_LIMIT = 64），包含：
+  // 1) 目录 0：含 rejected 多轨 .cue 的整轨 WAV（需异步探测 cueFileHasMultipleTracksAsync）
+  // 2) 目录 1：已有正常 2 轨 CUE 的整轨目录，盘上另存 2 首已分轨（需异步探测 countDiskAudioFilesInDirAsync）
+  // 3) 目录 2..69：每目录 1 首单文件音频（触发 singleFileSizeCache 异步 fsp.stat 预热）
+  const cueDir = path.join(musicRoot, 'Artist0/Album0');
+  fs.mkdirSync(cueDir, { recursive: true });
+  fs.writeFileSync(path.join(cueDir, 'CDImage.wav'), Buffer.alloc(64));
+  fs.writeFileSync(
+    path.join(cueDir, 'CDImage.cue'),
+    'FILE "CDImage.wav" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 03:30:00\n',
+    'latin1',
+  );
+
+  const splitDir = path.join(musicRoot, 'Artist1/Album1');
+  fs.mkdirSync(splitDir, { recursive: true });
+  fs.writeFileSync(path.join(splitDir, 'Master.flac'), Buffer.alloc(64));
+  fs.writeFileSync(path.join(splitDir, '01 Track1.flac'), Buffer.alloc(32));
+  fs.writeFileSync(path.join(splitDir, '02 Track2.flac'), Buffer.alloc(32));
+
+  for (let i = 2; i < 70; i += 1) {
+    const dir = path.join(musicRoot, `Artist${i}/Album${i}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `single_${i}.flac`), Buffer.alloc(128));
+  }
+
+  const colPath = path.join(tmp, 'collection.v1.sqlite');
+  const govPath = path.join(tmp, 'governance.v1.sqlite');
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_cue_sources (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+    CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+
+  const addTrack = (id: string, assetId: string, rel: string, fields: Record<string, unknown>) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(assetId, 'r-1', 'sr-1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, assetId, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({ fields }));
+  };
+
+  addTrack('t-cue-0', 'a-cue-0', 'Artist0/Album0/CDImage.wav', { title: 'CDImage', artist: 'Artist0', album: 'Album0' });
+  colDb.prepare('INSERT INTO local_cue_sources VALUES (?, ?, ?)').run(
+    'r-1',
+    'Artist0/Album0/CDImage.cue',
+    JSON.stringify({ item: { outcome: 'rejected', failureCode: 'CUE_FAILED' } }),
+  );
+
+  addTrack('t-split-1', 'a-split-1', 'Artist1/Album1/Master.flac', { title: 'Master', artist: 'Artist1', album: 'Album1' });
+  colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('snap-1', 1, 'a-split-1', JSON.stringify({ title: 'Track 1' }));
+  colDb.prepare('INSERT INTO local_cue_tracks VALUES (?, ?, ?, ?)').run('snap-1', 2, 'a-split-1', JSON.stringify({ title: 'Track 2' }));
+
+  for (let i = 2; i < 70; i += 1) {
+    addTrack(`t-single-${i}`, `a-single-${i}`, `Artist${i}/Album${i}/single_${i}.flac`, {
+      title: `Single ${i}`,
+      artist: `Artist${i}`,
+      album: `Album${i}`,
+    });
+  }
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+
+  const svc = new LibraryGovernanceService({
+    collectionDbPath: colPath,
+    store,
+  });
+  t.after(() => svc.shutdown());
+
+  // 模拟正在播放中，确保后台盘面预热期间不会抢占播放
+  let playing = true;
+  (svc as unknown as { playbackBusy: () => boolean }).playbackBusy = () => playing;
+
+  // 冷启动前零阻塞缓存读应返回 null
+  assert.equal(svc.getCachedHealthReport(), null);
+
+  // 监测 getHealthReportAsync 期间对音乐库子目录的所有同步 fs 调用
+  let syncMusicDiskCalls = 0;
+  const origOpenSync = fs.openSync;
+  const origReaddirSync = fs.readdirSync;
+  const origStatSync = fs.statSync;
+  t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (String(args[0]).startsWith(musicRoot + path.sep)) syncMusicDiskCalls += 1;
+    return origOpenSync.apply(fs, args);
+  });
+  t.mock.method(fs, 'readdirSync', (...args: Parameters<typeof fs.readdirSync>) => {
+    if (String(args[0]).startsWith(musicRoot + path.sep)) syncMusicDiskCalls += 1;
+    return origReaddirSync.apply(fs, args);
+  });
+  t.mock.method(fs, 'statSync', (...args: Parameters<typeof fs.statSync>) => {
+    if (String(args[0]).startsWith(musicRoot + path.sep)) syncMusicDiskCalls += 1;
+    return origStatSync.apply(fs, args);
+  });
+
+  const firstReport = await svc.getHealthReportAsync(true);
+  assert.equal(syncMusicDiskCalls, 0, '大曲库（>64 目录）获取健康快照期间严禁发生任何同步音乐库盘面读取');
+  assert.equal(firstReport.totalTracks, 70);
+
+  // 缓存命中应零阻塞返回
+  const cached = svc.getCachedHealthReport();
+  assert.ok(cached !== null);
+  assert.equal(cached.totalTracks, 70);
+
+  // 播放结束，放行后台异步预热
+  playing = false;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const warmPromise = (svc as unknown as { snapshotDiskWarmPromise: Promise<void> | null }).snapshotDiskWarmPromise;
+    if (!warmPromise) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  // 预热完成后，再次调用 getHealthReportAsync 仍应为 0 同步盘面调用，且能准确识别 rejected 多轨 CUE 与盘上已分轨目录
+  const secondReport = await svc.getHealthReportAsync(false);
+  assert.equal(syncMusicDiskCalls, 0, '后台异步预热完毕后二次读取也严禁触发同步盘面读取');
+  assert.equal(secondReport.rescuedCueCount, 1, 'Artist0/Album0 的 rejected 多轨 .cue 应被异步探测识别为可抢救整轨');
+  assert.equal(secondReport.standaloneWholeDiscCount, 1, 'Artist0/Album0 应归入 standaloneWholeDiscCount');
+  assert.equal(secondReport.wholeDiscWithSplitsTotal, 1, 'Artist1/Album1 盘上另有 2 首分轨应归入 wholeDiscWithSplitsTotal');
+  assert.equal(
+    (svc as unknown as { diskAudioCountCache: Map<string, number> }).diskAudioCountCache.get(splitDir),
+    3,
+    'Artist1/Album1 盘上 3 个音频文件应写入 diskAudioCountCache',
+  );
 });

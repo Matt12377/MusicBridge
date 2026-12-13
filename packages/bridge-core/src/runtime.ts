@@ -950,7 +950,19 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         },
         getAutoPipelinePendingCounts: () => {
           try {
-            const h = libraryGovernance?.getHealthReport(false);
+            // 播放/准备期间绝不冷重建全量治理快照，防止阻塞 Roon 心跳与音频网关。
+            const bs = controller.getState();
+            const pbState = controller.getPlaybackState().state;
+            const playbackActive =
+              pbState === 'playing' ||
+              pbState === 'preparing' ||
+              bs.activePlayback !== undefined ||
+              bs.activeRoonPlayback !== undefined ||
+              bs.activeStreamCount > 0;
+            const h = playbackActive
+              ? libraryGovernance?.getCachedHealthReport()
+              : libraryGovernance?.getHealthReport(false);
+            if (!h && playbackActive) return null;
             const ls = audioEngine?.getSnapshot().loudnessStatus;
             const rulesPending = h
               ? h.mojibakePendingCount
