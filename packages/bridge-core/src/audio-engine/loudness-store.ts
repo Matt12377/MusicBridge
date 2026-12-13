@@ -630,7 +630,8 @@ export class LoudnessBackgroundScanner {
     ).finally(() => {
       // Guard with generation so a late finally() from a stopped run NEVER clobbers a newer start()!
       if (this.scanGeneration !== gen) return;
-      run.state = ac.signal.aborted ? 'stopped' : (run.failed > 0 ? 'error' : 'completed');
+      // 15 万首大库中个别损坏/不可读文件跳过属于正常降级，仅整批零成功且有失败时标为 error，避免侧栏长期误报红灯
+      run.state = ac.signal.aborted ? 'stopped' : (run.failed > 0 && run.analyzed === 0 ? 'error' : 'completed');
       this.scanning = false;
       this.isIdleBackfillRun = false;
       this.currentRunPromise = null;

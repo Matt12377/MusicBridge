@@ -302,8 +302,9 @@ interface GovernanceSnapshot {
   }>;
 }
 
-const SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+const SNAPSHOT_TTL_MS = 30 * 60 * 1000;
 const SYNC_DISK_PROBE_DIR_LIMIT = 64;
+const SNAPSHOT_ASYNC_SLICE_MS = 10;
 const EXISTING_COVER_FILENAMES = ['cover.jpg', 'cover.jpeg', 'cover.png', 'folder.jpg', 'folder.png', 'front.jpg', 'front.png'];
 const GENERIC_TRACK_TITLE_RE = /^(?:track\s*\d+|audio\s*track\s*\d+|cd\s*track\s*\d+|音轨\s*\d+|曲目\s*\d+|\d{1,2}|untitled)$/iu;
 const DISC_SUBFOLDER_RE = /^(?:cd|disc|disk|vol\.?|side)\s*[-_.]?\s*[0-9a-z]{1,3}$/iu;
@@ -589,6 +590,7 @@ export class LibraryGovernanceService {
   private readonly importAudioSyncData?: LibraryGovernanceServiceOptions['importAudioSyncData'];
 
   private cachedSnapshot: GovernanceSnapshot | null = null;
+  private snapshotBuildPromise: Promise<GovernanceSnapshot> | null = null;
   private singleFileSizeCache = new Map<string, number>();
   private failedCueMultiTrackCache = new Map<string, boolean>();
   private diskAudioCountCache = new Map<string, number>();
@@ -1422,6 +1424,7 @@ export class LibraryGovernanceService {
       this.sacdExtractPromise,
       this.lrcWarmPromise,
       this.snapshotDiskWarmPromise,
+      this.snapshotBuildPromise,
     ].filter(Boolean);
     if (pending.length > 0) {
       await Promise.allSettled(pending);
@@ -1645,29 +1648,111 @@ export class LibraryGovernanceService {
 
   }
 
+  private decorateCachedSnapshot(snapshot: GovernanceSnapshot): GovernanceSnapshot {
+    return {
+      ...snapshot,
+      health: {
+        ...snapshot.health,
+        lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
+        durationJob: { ...this.durationJobStatus },
+        artworkBatchJob: { ...this.artworkBatchStatus },
+        lyricsBatchJob: { ...this.lyricsBatchStatus },
+        genreEnrichJob: { ...this.genreEnrichStatus },
+        sacdExtractJob: this.getSacdExtractStatus(),
+        recentBatches: this.store.listBatches(15),
+      },
+    };
+  }
+
   private getSnapshot(forceRefresh = false, scope?: ScanScope): GovernanceSnapshot {
     const now = Date.now();
     if (!scope && !forceRefresh && this.cachedSnapshot && now - this.cachedSnapshot.computedAt < SNAPSHOT_TTL_MS) {
-      return {
-        ...this.cachedSnapshot,
-        health: {
-          ...this.cachedSnapshot.health,
-          lyricsLrcScanPendingDirs: this.lrcWarmRemainingDirs,
-          durationJob: { ...this.durationJobStatus },
-          artworkBatchJob: { ...this.artworkBatchStatus },
-          lyricsBatchJob: { ...this.lyricsBatchStatus },
-          genreEnrichJob: { ...this.genreEnrichStatus },
-          sacdExtractJob: this.getSacdExtractStatus(),
-          recentBatches: this.store.listBatches(15),
-        },
-      };
+      return this.decorateCachedSnapshot(this.cachedSnapshot);
     }
+    const iter = this.buildSnapshotSteps(forceRefresh, scope);
+    for (;;) {
+      const step = iter.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * 协同时间片异步构建全库治理快照：每 ~10ms 主动让出 Node/libuv 事件循环（每 4 片使用 setTimeout(0)
+   * 确保 timers 与 I/O poll 完整执行），彻底杜绝 15 万首曲库快照重建卡死主事件循环、饿死 Roon 10 秒心跳；
+   * 同时具备单飞合并（防重复 350MB 分配）与播放期 stale-while-revalidate 护栏。
+   */
+  private async getSnapshotAsync(forceRefresh = false, scope?: ScanScope): Promise<GovernanceSnapshot> {
+    const now = Date.now();
+    if (!scope && !forceRefresh && this.cachedSnapshot) {
+      if (now - this.cachedSnapshot.computedAt < SNAPSHOT_TTL_MS || this.playbackBusy()) {
+        return this.decorateCachedSnapshot(this.cachedSnapshot);
+      }
+    }
+    if (!scope && !forceRefresh && this.snapshotBuildPromise) {
+      return this.decorateCachedSnapshot(await this.snapshotBuildPromise);
+    }
+    const run = async (): Promise<GovernanceSnapshot> => {
+      const iter = this.buildSnapshotSteps(forceRefresh, scope);
+      let sliceCount = 0;
+      try {
+        for (;;) {
+          if (this.genreClosed && this.cachedSnapshot && !scope) {
+            return this.decorateCachedSnapshot(this.cachedSnapshot);
+          }
+          const sliceDeadline = performance.now() + SNAPSHOT_ASYNC_SLICE_MS;
+          for (;;) {
+            const step = iter.next();
+            if (step.done) return step.value;
+            if (performance.now() >= sliceDeadline) break;
+          }
+          sliceCount += 1;
+          if (sliceCount % 4 === 0) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          } else {
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+        }
+      } finally {
+        try { iter.return(undefined as unknown as GovernanceSnapshot); } catch { /* ignore */ }
+      }
+    };
+    if (scope) {
+      return run();
+    }
+    const flight = run();
+    this.snapshotBuildPromise = flight;
+    try {
+      return await flight;
+    } finally {
+      if (this.snapshotBuildPromise === flight) {
+        this.snapshotBuildPromise = null;
+      }
+    }
+  }
+
+  async ensureSnapshotAsync(forceRefresh = false): Promise<void> {
+    await this.getSnapshotAsync(forceRefresh);
+  }
+
+  private *buildSnapshotSteps(forceRefresh = false, scope?: ScanScope): Generator<void, GovernanceSnapshot> {
+    const now = Date.now();
 
     // 重要：绝不在 forceRefresh 时清空已持久化的 NAS .lrc 目录索引（用户 NAS 可能有 6 万+ 真实 .lrc）；
     // 小曲库（<= 64 目录）下方会自动同步刷新，大 NAS 曲库只增量补扫未缓存目录！
 
-    let overlays = this.store.getAllOverlays(scope?.neighbors);
+    let overlays: Map<string, TrackGovernanceOverlayRecord>;
+    if (scope?.neighbors) {
+      overlays = this.store.getAllOverlays(scope.neighbors);
+    } else {
+      overlays = new Map<string, TrackGovernanceOverlayRecord>();
+      for (const [k, v] of this.store.overlayEntries()) {
+        overlays.set(k, v);
+        if (overlays.size % 512 === 0) yield;
+      }
+    }
+    yield;
     const durations = this.store.getAllDurations(scope?.neighborAssets);
+    yield;
     const artworkOverrides = this.store.getAllArtworkOverrides();
     const primaryEditions = this.store.getAllPrimaryEditions();
     const aliasRules = this.store.listArtistAliases();
@@ -1684,88 +1769,107 @@ export class LibraryGovernanceService {
     const rejectedIssues: LibraryGovernanceIssueItem[] = [];
     const rejectedByReason: Record<string, number> = {};
 
-    this.withReadOnlyDb(this.collectionDbPath, undefined, db => {
-      const bindings = libraryBindings(db);
-      const evidence = loadFileEvidence(this.store.dbPath,scope?.neighbors);
-      const rootById = this.catalogueRoots(db,bindings);
-      rawRoots.push(...rootById.values());
-
-      // CUE 引用的 asset_id 及单张快照内被几首 CUE 曲目指向（>= 2 说明是整轨镜像，避免重扫叠加误判分轨 CUE）
+    if (this.collectionDbPath && fs.existsSync(this.collectionDbPath)) {
+      let db: DatabaseSync | undefined;
       try {
-        const cueRows = db.prepare(`
-          SELECT asset_id, MAX(cnt) AS cnt
-          FROM (
-            SELECT snapshot_id, asset_id, COUNT(*) AS cnt
-            FROM local_cue_tracks
-            GROUP BY snapshot_id, asset_id
-          )
-          GROUP BY asset_id
-        `).all() as Array<{ asset_id: string; cnt: number }>;
-        for (const cr of cueRows) {
-          cueAssetTrackCounts.set(cr.asset_id, Number(cr.cnt) || 0);
+        db = new DatabaseSync(this.collectionDbPath, { readOnly: true });
+        db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
+        const bindings = libraryBindings(db);
+        yield;
+        const evidence = yield* readEvidencePages(this.store.dbPath, scope?.neighbors);
+        yield;
+        const rootById = this.catalogueRoots(db, bindings);
+        rawRoots.push(...rootById.values());
+
+        // CUE 引用的 asset_id 及单张快照内被几首 CUE 曲目指向（>= 2 说明是整轨镜像，避免重扫叠加误判分轨 CUE）
+        try {
+          const cueRows = db.prepare(`
+            SELECT asset_id, MAX(cnt) AS cnt
+            FROM (
+              SELECT snapshot_id, asset_id, COUNT(*) AS cnt
+              FROM local_cue_tracks
+              GROUP BY snapshot_id, asset_id
+            )
+            GROUP BY asset_id
+          `).all() as Array<{ asset_id: string; cnt: number }>;
+          for (const cr of cueRows) {
+            cueAssetTrackCounts.set(cr.asset_id, Number(cr.cnt) || 0);
+          }
+        } catch {
+          // local_cue_tracks 不存在时跳过
+        }
+        yield;
+
+        // 捕获被原严格扫描器拒收的 .cue（outcome = 'rejected'，排除已成功解析为 'accepted' 的单曲 CUE）
+        try {
+          const failedRows = db.prepare(`
+            SELECT library_root_id, relative, json_extract(data, '$.item.failureCode') AS failure_code
+            FROM local_cue_sources
+            WHERE json_extract(data, '$.item.outcome') = 'rejected'
+            ORDER BY rowid ASC
+          `).all() as Array<{ library_root_id: string; relative: string; failure_code: string | null }>;
+          for (const fr of failedRows) {
+            const dirKey = `${fr.library_root_id}\0${getRelativeDir(fr.relative)}`;
+            failedCueByDir.set(dirKey, {
+              relative: fr.relative,
+              failureCode: fr.failure_code || 'CUE_FAILED',
+            });
+          }
+        } catch {
+          // local_cue_sources 不存在时跳过
+        }
+        yield;
+
+        for (const track of this.catalogueTracks(db, bindings, evidence, rootById, scope)) {
+          rawTracks.push(track);
+          if (rawTracks.length % 256 === 0) yield;
+        }
+        yield;
+
+        if (!scope) {
+          // 扫描被拒文件（解析真实的 failureCode 如 PARSE_FAILED / UNSUPPORTED）
+          try {
+            const rejRows = db.prepare(`
+              SELECT library_root_id, relative, data
+              FROM local_scan_file_state
+              WHERE json_extract(data, '$.outcome') = 'rejected'
+            `).all() as Array<{ library_root_id: string; relative: string; data: string }>;
+            for (const rr of rejRows) {
+              const d = safeJson<{ failureCode?: string; code?: string; reason?: string; message?: string }>(rr.data, {});
+              const code = d.failureCode || d.code || d.reason || 'REJECTED';
+              const friendlyDetail = d.message || (
+                code === 'PARSE_FAILED'
+                  ? '音频容器头或内嵌标签损坏，原扫描器无法解析（点击 Finder 检查原文件）'
+                  : code === 'UNSUPPORTED'
+                    ? '扫描器暂不支持该文件封装或编码格式（点击 Finder 检查原文件）'
+                    : code === 'BUDGET_EXCEEDED'
+                      ? '单文件内嵌标签或封面体积超出扫描器安全预算（点击 Finder 检查原文件）'
+                      : code === 'CATALOG_FIELD_INVALID_ALBUM' || code === 'CATALOG_FIELD_INVALID_TITLE'
+                        ? '原文件内嵌专辑名/曲名含非法控制字符或 URL 链接，被扫描器安全拦截（点击 Finder 检查原文件）'
+                        : undefined
+              );
+              rejectedByReason[code] = (rejectedByReason[code] ?? 0) + 1;
+              rejectedIssues.push({
+                id: `rej:${rr.library_root_id}:${rr.relative}`,
+                bucket: 'rejected-files',
+                rootId: rr.library_root_id,
+                relativePath: rr.relative,
+                audioFormat: inferFormat(rr.relative),
+                reason: code,
+                ...(friendlyDetail ? { detail: friendlyDetail } : {}),
+              });
+            }
+          } catch {
+            // 表不存在时忽略
+          }
         }
       } catch {
-        // local_cue_tracks 不存在时跳过
+        // 与 withReadOnlyDb 保持一致的只读容错
+      } finally {
+        try { db?.close(); } catch { /* ignore */ }
       }
-
-      // 捕获被原严格扫描器拒收的 .cue（outcome = 'rejected'，排除已成功解析为 'accepted' 的单曲 CUE）
-      try {
-        const failedRows = db.prepare(`
-          SELECT library_root_id, relative, json_extract(data, '$.item.failureCode') AS failure_code
-          FROM local_cue_sources
-          WHERE json_extract(data, '$.item.outcome') = 'rejected'
-          ORDER BY rowid ASC
-        `).all() as Array<{ library_root_id: string; relative: string; failure_code: string | null }>;
-        for (const fr of failedRows) {
-          const dirKey = `${fr.library_root_id}\0${getRelativeDir(fr.relative)}`;
-          failedCueByDir.set(dirKey, {
-            relative: fr.relative,
-            failureCode: fr.failure_code || 'CUE_FAILED',
-          });
-        }
-      } catch {
-        // local_cue_sources 不存在时跳过
-      }
-
-      for (const track of this.catalogueTracks(db,bindings,evidence,rootById,scope)) rawTracks.push(track);
-
-      if (scope) return;
-      // 扫描被拒文件（解析真实的 failureCode 如 PARSE_FAILED / UNSUPPORTED）
-      try {
-        const rejRows = db.prepare(`
-          SELECT library_root_id, relative, data
-          FROM local_scan_file_state
-          WHERE json_extract(data, '$.outcome') = 'rejected'
-        `).all() as Array<{ library_root_id: string; relative: string; data: string }>;
-        for (const rr of rejRows) {
-          const d = safeJson<{ failureCode?: string; code?: string; reason?: string; message?: string }>(rr.data, {});
-          const code = d.failureCode || d.code || d.reason || 'REJECTED';
-          const friendlyDetail = d.message || (
-            code === 'PARSE_FAILED'
-              ? '音频容器头或内嵌标签损坏，原扫描器无法解析（点击 Finder 检查原文件）'
-              : code === 'UNSUPPORTED'
-                ? '扫描器暂不支持该文件封装或编码格式（点击 Finder 检查原文件）'
-                : code === 'BUDGET_EXCEEDED'
-                  ? '单文件内嵌标签或封面体积超出扫描器安全预算（点击 Finder 检查原文件）'
-                  : code === 'CATALOG_FIELD_INVALID_ALBUM' || code === 'CATALOG_FIELD_INVALID_TITLE'
-                    ? '原文件内嵌专辑名/曲名含非法控制字符或 URL 链接，被扫描器安全拦截（点击 Finder 检查原文件）'
-                    : undefined
-          );
-          rejectedByReason[code] = (rejectedByReason[code] ?? 0) + 1;
-          rejectedIssues.push({
-            id: `rej:${rr.library_root_id}:${rr.relative}`,
-            bucket: 'rejected-files',
-            rootId: rr.library_root_id,
-            relativePath: rr.relative,
-            audioFormat: inferFormat(rr.relative),
-            reason: code,
-            ...(friendlyDetail ? { detail: friendlyDetail } : {}),
-          });
-        }
-      } catch {
-        // 表不存在时忽略
-      }
-    });
+    }
+    yield;
 
     if (scope && !rawTracks.length) throw new Error('本批曲目已变更或目录不可用');
     const rootsById = new Map(rawRoots.map(r => [r.rootId, r]));
@@ -1788,7 +1892,9 @@ export class LibraryGovernanceService {
     const dirYears = new Map<string, Map<number, number>>();
     const trackById = new Map<string, RawTrack>();
 
+    let pass1Count = 0;
     for (const t of rawTracks) {
+      if (++pass1Count % 512 === 0) yield;
       trackById.set(t.trackId, t);
       rootTrackCounts.set(t.rootId, (rootTrackCounts.get(t.rootId) ?? 0) + 1);
       if (overlappedRootIds.has(t.rootId)) continue;
@@ -1940,7 +2046,9 @@ export class LibraryGovernanceService {
     const pendingDirAudioProbes = new Set<string>();
     const pendingSingleFileStats = new Map<string, string>();
 
+    let pass2Count = 0;
     for (const t of rawTracks) {
+      if (++pass2Count % 256 === 0) yield;
       if (overlappedRootIds.has(t.rootId)) continue;
       totalPrimaryTracks += 1;
 
@@ -2663,7 +2771,9 @@ export class LibraryGovernanceService {
     const dbLyricsIds = this.store.getAllLyricsOverrideIds();
     let lyricsEmbeddedCount = 0, lyricsUncheckedCount = 0;
     const lrcTrackTargets: GovernanceSnapshot['lrcTrackTargets'] = [];
+    let lrcLoopCount = 0;
     for (const item of lrcCheckableTracks) {
+      if (++lrcLoopCount % 512 === 0) yield;
       const stems = this.lrcDirReadFailedUntil.has(item.track.dirKey) ? undefined : this.dirLrcStemsCache.get(item.track.dirKey);
       const audioStem = path.basename(item.track.relative, path.extname(item.track.relative)).normalize('NFC').toLowerCase();
       const evidence = lyricsEvidence(stems?.has(audioStem), item.track.embeddedLyrics === true, dbLyricsIds.has(item.track.trackId));
@@ -2707,112 +2817,131 @@ export class LibraryGovernanceService {
     let artworkTotalBindings = 0;
     const rawArtworkIssues: RawArtworkIssue[] = [];
 
-    this.withReadOnlyDb(this.artworkDbPath, undefined, artDb => {
-      const dimByHash = new Map<string, { width: number; height: number }>();
+    if (this.artworkDbPath && fs.existsSync(this.artworkDbPath)) {
+      let artDb: DatabaseSync | undefined;
       try {
-        const resRows = artDb.prepare(
-          'SELECT content_hash, metadata FROM local_album_artwork_resources',
-        ).all() as Array<{ content_hash: string; metadata: string }>;
-        for (const rr of resRows) {
-          const meta = safeJson<{
-            original?: { width?: number; height?: number };
-            display?: { width?: number; height?: number };
-          }>(rr.metadata, {});
-          const width = meta.original?.width ?? meta.display?.width ?? 0;
-          const height = meta.original?.height ?? meta.display?.height ?? 0;
-          if (width > 0 && height > 0) {
-            dimByHash.set(rr.content_hash, { width, height });
+        artDb = new DatabaseSync(this.artworkDbPath, { readOnly: true });
+        artDb.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 500;');
+        const dimByHash = new Map<string, { width: number; height: number }>();
+        let hasArtTables = true;
+        try {
+          const resRows = artDb.prepare(
+            'SELECT content_hash, metadata FROM local_album_artwork_resources',
+          ).all() as Array<{ content_hash: string; metadata: string }>;
+          let resCount = 0;
+          for (const rr of resRows) {
+            if (++resCount % 512 === 0) yield;
+            const meta = safeJson<{
+              original?: { width?: number; height?: number };
+              display?: { width?: number; height?: number };
+            }>(rr.metadata, {});
+            const width = meta.original?.width ?? meta.display?.width ?? 0;
+            const height = meta.original?.height ?? meta.display?.height ?? 0;
+            if (width > 0 && height > 0) {
+              dimByHash.set(rr.content_hash, { width, height });
+            }
+          }
+        } catch {
+          hasArtTables = false;
+        }
+        yield;
+
+        if (hasArtTables) {
+          const bindingRows = artDb.prepare(`
+            SELECT root_id, album_key, representative_track_id, content_hash, evidence
+            FROM local_album_artwork_bindings
+          `).all() as Array<{
+            root_id: string;
+            album_key: string;
+            representative_track_id: string | null;
+            content_hash: string | null;
+            evidence: string;
+          }>;
+          yield;
+
+          let bindCount = 0;
+          for (const b of bindingRows) {
+            if (++bindCount % 512 === 0) yield;
+            if (overlappedRootIds.has(b.root_id)) continue;
+            artworkTotalBindings += 1;
+
+            const repTrack = b.representative_track_id ? trackById.get(b.representative_track_id) : undefined;
+            let relativeDir = repTrack ? getRelativeDir(repTrack.relative) : '';
+            if (!relativeDir) {
+              const ev = safeJson<{
+                independent?: Array<{ relative?: string }>;
+                embedded?: { relative?: string } | null;
+              }>(b.evidence, {});
+              const rel = ev.independent?.[0]?.relative ?? ev.embedded?.relative;
+              if (typeof rel === 'string') relativeDir = getRelativeDir(rel);
+            }
+
+            const override: ArtworkOverrideRecord | undefined = artworkOverrides.get(`${b.root_id}\0${relativeDir}`);
+            const repOverlay = repTrack ? overlays.get(repTrack.trackId) : undefined;
+            const albumName = repOverlay?.album ?? repTrack?.rawAlbum ?? (relativeDir ? path.basename(relativeDir) : b.album_key);
+            const artistName = repOverlay?.canonicalArtist ?? repOverlay?.artist ?? repTrack?.rawArtist;
+
+            if (!b.content_hash) {
+              if (override || !relativeDir) {
+                // 已经通过治理写入封面，或为已失效的无路径孤立 binding（如 directory-... 哈希键），不计入缺图待办
+                continue;
+              }
+              rawArtworkIssues.push({
+                albumKey: b.album_key,
+                rootId: b.root_id,
+                relativeDir,
+                albumName,
+                ...(artistName ? { artistName } : {}),
+                kind: 'missing-artwork',
+                reason: '缺少专辑封面（默认写入 Mousa 私有封面库，绝不覆盖源文件）',
+              });
+            } else {
+              const dims = override
+                ? { width: override.width, height: override.height }
+                : dimByHash.get(b.content_hash);
+              if (dims) {
+                const minSide = Math.min(dims.width, dims.height);
+                const maxSide = Math.max(dims.width, dims.height);
+                if (minSide < 400) {
+                  rawArtworkIssues.push({
+                    albumKey: b.album_key,
+                    rootId: b.root_id,
+                    relativeDir,
+                    albumName,
+                    ...(artistName ? { artistName } : {}),
+                    contentHash: b.content_hash,
+                    width: dims.width,
+                    height: dims.height,
+                    kind: 'low-res-artwork',
+                    reason: `封面分辨率偏低（${dims.width}×${dims.height} < 400px），可选升级高清封面`,
+                  });
+                }
+                const aspectDiff = Math.abs(maxSide - minSide) / Math.max(1, maxSide);
+                if (aspectDiff > 0.15) {
+                  rawArtworkIssues.push({
+                    albumKey: b.album_key,
+                    rootId: b.root_id,
+                    relativeDir,
+                    albumName,
+                    ...(artistName ? { artistName } : {}),
+                    contentHash: b.content_hash,
+                    width: dims.width,
+                    height: dims.height,
+                    kind: 'non-square-artwork',
+                    reason: `非方形扫描封面（${dims.width}×${dims.height}，比例偏差 ${Math.round(aspectDiff * 100)}%）`,
+                  });
+                }
+              }
+            }
           }
         }
       } catch {
-        return;
+        // 与 withReadOnlyDb 保持一致的只读容错
+      } finally {
+        try { artDb?.close(); } catch { /* ignore */ }
       }
-
-      const bindingRows = artDb.prepare(`
-        SELECT root_id, album_key, representative_track_id, content_hash, evidence
-        FROM local_album_artwork_bindings
-      `).all() as Array<{
-        root_id: string;
-        album_key: string;
-        representative_track_id: string | null;
-        content_hash: string | null;
-        evidence: string;
-      }>;
-
-      for (const b of bindingRows) {
-        if (overlappedRootIds.has(b.root_id)) continue;
-        artworkTotalBindings += 1;
-
-        const repTrack = b.representative_track_id ? trackById.get(b.representative_track_id) : undefined;
-        let relativeDir = repTrack ? getRelativeDir(repTrack.relative) : '';
-        if (!relativeDir) {
-          const ev = safeJson<{
-            independent?: Array<{ relative?: string }>;
-            embedded?: { relative?: string } | null;
-          }>(b.evidence, {});
-          const rel = ev.independent?.[0]?.relative ?? ev.embedded?.relative;
-          if (typeof rel === 'string') relativeDir = getRelativeDir(rel);
-        }
-
-        const override: ArtworkOverrideRecord | undefined = artworkOverrides.get(`${b.root_id}\0${relativeDir}`);
-        const repOverlay = repTrack ? overlays.get(repTrack.trackId) : undefined;
-        const albumName = repOverlay?.album ?? repTrack?.rawAlbum ?? (relativeDir ? path.basename(relativeDir) : b.album_key);
-        const artistName = repOverlay?.canonicalArtist ?? repOverlay?.artist ?? repTrack?.rawArtist;
-
-        if (!b.content_hash) {
-          if (override || !relativeDir) {
-            // 已经通过治理写入封面，或为已失效的无路径孤立 binding（如 directory-... 哈希键），不计入缺图待办
-            continue;
-          }
-          rawArtworkIssues.push({
-            albumKey: b.album_key,
-            rootId: b.root_id,
-            relativeDir,
-            albumName,
-            ...(artistName ? { artistName } : {}),
-            kind: 'missing-artwork',
-            reason: '缺少专辑封面（默认写入 Mousa 私有封面库，绝不覆盖源文件）',
-          });
-        } else {
-          const dims = override
-            ? { width: override.width, height: override.height }
-            : dimByHash.get(b.content_hash);
-          if (dims) {
-            const minSide = Math.min(dims.width, dims.height);
-            const maxSide = Math.max(dims.width, dims.height);
-            if (minSide < 400) {
-              rawArtworkIssues.push({
-                albumKey: b.album_key,
-                rootId: b.root_id,
-                relativeDir,
-                albumName,
-                ...(artistName ? { artistName } : {}),
-                contentHash: b.content_hash,
-                width: dims.width,
-                height: dims.height,
-                kind: 'low-res-artwork',
-                reason: `封面分辨率偏低（${dims.width}×${dims.height} < 400px），可选升级高清封面`,
-              });
-            }
-            const aspectDiff = Math.abs(maxSide - minSide) / Math.max(1, maxSide);
-            if (aspectDiff > 0.15) {
-              rawArtworkIssues.push({
-                albumKey: b.album_key,
-                rootId: b.root_id,
-                relativeDir,
-                albumName,
-                ...(artistName ? { artistName } : {}),
-                contentHash: b.content_hash,
-                width: dims.width,
-                height: dims.height,
-                kind: 'non-square-artwork',
-                reason: `非方形扫描封面（${dims.width}×${dims.height}，比例偏差 ${Math.round(aspectDiff * 100)}%）`,
-              });
-            }
-          }
-        }
-      }
-    });
+    }
+    yield;
 
     for (const art of rawArtworkIssues) {
       buckets[art.kind].push({
@@ -2898,10 +3027,14 @@ export class LibraryGovernanceService {
       });
     }
 
-    // 双轴流派统计与待分类补丁
+    // 双轴流派统计与待分类补丁（先协同加载声学提示缓存，再逐批让出事件循环）
+    yield* this.acousticPages(false);
+    yield;
     let classifiedGenreCount = 0;
     let unclassifiedGenreCount = 0;
+    let genreDecisionCount = 0;
     for (const {item,ov,res,kept} of this.genreDecisions(rawTracks,overlays,rootsById)) {
+        if (++genreDecisionCount % 256 === 0) yield;
         if (kept) {classifiedGenreCount++;continue;}
         const hasLegacyShortLang = ov?.language === 'zh' || ov?.language === 'yue';
         const existingNormLang = normalizeLanguageCode(ov?.language);
@@ -3099,10 +3232,8 @@ export class LibraryGovernanceService {
   }
 
   async getHealthReportAsync(refresh = false): Promise<LibraryGovernanceHealthReport> {
-    await new Promise<void>(resolve => setImmediate(resolve));
-    const report = this.getSnapshot(refresh).health;
-    await new Promise<void>(resolve => setImmediate(resolve));
-    return report;
+    const snap = await this.getSnapshotAsync(refresh);
+    return snap.health;
   }
 
   listIssues(input: {

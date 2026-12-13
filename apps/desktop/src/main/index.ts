@@ -146,6 +146,7 @@ import {
   MessageChannelMain,
   nativeImage,
   nativeTheme,
+  powerSaveBlocker,
   protocol,
   safeStorage,
   session,
@@ -3289,12 +3290,22 @@ async function waitForCoreRestartCredentialRecovery(
   return false
 }
 
+let appNapBlockerId: number | null = null
+
 async function bootstrap(): Promise<void> {
   const bootstrapStarted = performance.now()
   if (packagedRouteProbe && !app.isPackaged) throw new Error('固定路由诊断必须运行实际候选应用包。')
   if (packagedRendererProbe && !app.isPackaged) throw new Error('原控件诊断必须运行实际候选应用包。')
   lifecycleProbe.mark('bootstrap-start')
   await app.whenReady()
+  // 防止 Mac Studio 锁屏/后台运行时 macOS App Nap 节流定时器，保障 Roon 10 秒心跳、手机服务端与媒体处理引擎稳定运行
+  if (process.platform === 'darwin' && !isUiE2e && !isStartupTest && appNapBlockerId === null) {
+    try {
+      appNapBlockerId = powerSaveBlocker.start('prevent-app-suspension')
+    } catch {
+      appNapBlockerId = null
+    }
+  }
   // 二进制位置与SHA仅来自Main编译身份；Renderer、目录文件名和Provider均不能替换。
   if (typeof __MUSIC_BRIDGE_MEDIA_WORKER_SHA256__ === 'string') {
     const started = performance.now()
@@ -3975,6 +3986,12 @@ app.on('before-quit', (event) => {
 })
 
 app.on('will-quit', () => {
+  if (appNapBlockerId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(appNapBlockerId)) powerSaveBlocker.stop(appNapBlockerId)
+    } catch { /* ignore */ }
+    appNapBlockerId = null
+  }
   lifecycleProbe.mark('will-quit')
   packagedRouteProbe?.emit('main.willQuit')
   packagedRendererProbe?.emit('main.willQuit')

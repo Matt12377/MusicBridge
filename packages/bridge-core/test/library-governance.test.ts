@@ -2052,3 +2052,89 @@ test('Mousa 7.3.6: 大曲库（>64 目录）getHealthReportAsync 零同步盘面
     'Artist1/Album1 盘上 3 个音频文件应写入 diskAudioCountCache',
   );
 });
+
+test('Mousa 7.3.7: getHealthReportAsync 协同时间片让出事件循环（保障 Roon 10s 心跳）、单飞合并且播放期间 stale-while-revalidate 零重建', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-737-sliced-gov-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, 'music');
+  fs.mkdirSync(musicRoot, { recursive: true });
+  const colPath = path.join(tmp, 'collection.v1.sqlite');
+  const govPath = path.join(tmp, 'governance.v1.sqlite');
+
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_cue_sources (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+    CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+
+  const insAsset = colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)');
+  const insTrack = colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)');
+  const insObs = colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)');
+  colDb.exec('BEGIN');
+  for (let i = 0; i < 2000; i += 1) {
+    const dirIdx = Math.floor(i / 10);
+    const rel = `Artist${dirIdx % 80}/Album${dirIdx}/Track_${i}.flac`;
+    insAsset.run(`a-${i}`, 'r-1', 'sr-1', rel, '{}');
+    insTrack.run(`t-${i}`, `a-${i}`, '{}');
+    insObs.run(`o-${i}`, `t-${i}`, JSON.stringify({
+      fields: { title: `歌曲 ${i}`, artist: `艺人 ${dirIdx % 80}`, album: `专辑 ${dirIdx}`, year: '2005' },
+    }));
+  }
+  colDb.exec('COMMIT');
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+  const svc = new LibraryGovernanceService({ collectionDbPath: colPath, store });
+  t.after(() => svc.shutdown());
+
+  // 1. 监测时间片让行：2000 轨重建期间 5ms 定时器应持续收到事件循环调度，不得出现长阻塞
+  let ticks = 0;
+  let maxLagMs = 0;
+  let lastTick = performance.now();
+  const timer = setInterval(() => {
+    const now = performance.now();
+    const lag = now - lastTick - 5;
+    if (lag > maxLagMs) maxLagMs = lag;
+    lastTick = now;
+    ticks += 1;
+  }, 5);
+
+  try {
+    // 同时触发并发冷构建，验证单飞合并与零阻塞让行
+    const [r1, r2] = await Promise.all([
+      svc.getHealthReportAsync(false),
+      svc.getHealthReportAsync(false),
+    ]);
+    assert.equal(r1.totalTracks, 2000);
+    assert.equal(r2.totalTracks, 2000);
+    assert.equal(r1.generatedAt, r2.generatedAt, '并发冷构建应通过单飞合并共享同一份快照');
+    assert.ok(ticks >= 2, `2000 轨快照构建期间应让出事件循环多次（实测 ticks=${ticks}）`);
+    assert.ok(maxLagMs < 200, `事件循环单次最大阻塞不得过大（实测 maxLag=${maxLagMs.toFixed(1)}ms）`);
+  } finally {
+    clearInterval(timer);
+  }
+
+  // 2. 模拟快照已过期但正在播放（playbackBusy=true）：非强刷应立即命中 stale 缓存且不重建
+  const internal = svc as unknown as {
+    cachedSnapshot: { computedAt: number } | null;
+    playbackBusy: () => boolean;
+  };
+  assert.ok(internal.cachedSnapshot !== null);
+  internal.cachedSnapshot.computedAt = 1;
+  internal.playbackBusy = () => true;
+
+  const staleHit = await svc.getHealthReportAsync(false);
+  assert.equal(staleHit.totalTracks, 2000);
+  assert.equal(internal.cachedSnapshot.computedAt, 1, '播放期间即使快照超过 TTL，非强刷也应直接返回 stale 缓存而不触发冷重建');
+});

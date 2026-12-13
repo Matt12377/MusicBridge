@@ -728,7 +728,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             startedAt: st.startedAt ?? 0,
             detail: mapped === 'running' ? st.currentAlbumLabel ?? '正在核对封面'
               : '采用 ' + st.appliedCount + ' 张 · 低置信跳过 ' + st.skippedLowConfidence + ' 张 · 失败 ' + st.failedCount + ' 张',
-            ...(st.failedCount && mapped === 'completed' ? {state:'error' as const} : {}),
+            ...(st.failedCount > 0 && st.appliedCount === 0 && st.skippedLowConfidence === 0 && mapped === 'completed' ? { state: 'error' as const } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
             canStart: mapped !== 'running',
@@ -792,7 +792,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
             current: st.processedTracks,
             total: st.totalTracks,
             startedAt: st.startedAt ?? 0,
-            ...(st.failedCount && mapped === 'completed' ? {state:'error' as const} : {}),
+            ...(st.failedCount > 0 && st.writtenCount === 0 && st.skippedCount === 0 && mapped === 'completed' ? { state: 'error' as const } : {}),
             ...(detail ? { detail } : {}),
             ...(st.error ? { error: st.error } : {}),
             updatedAt: st.updatedAt,
@@ -950,19 +950,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         },
         getAutoPipelinePendingCounts: () => {
           try {
-            // 播放/准备期间绝不冷重建全量治理快照，防止阻塞 Roon 心跳与音频网关。
-            const bs = controller.getState();
-            const pbState = controller.getPlaybackState().state;
-            const playbackActive =
-              pbState === 'playing' ||
-              pbState === 'preparing' ||
-              bs.activePlayback !== undefined ||
-              bs.activeRoonPlayback !== undefined ||
-              bs.activeStreamCount > 0;
-            const h = playbackActive
-              ? libraryGovernance?.getCachedHealthReport()
-              : libraryGovernance?.getHealthReport(false);
-            if (!h && playbackActive) return null;
+            // 始终优先读取零阻塞缓存快照，严禁在同步探针回调里触发 15 万首冷重建卡死 Roon 心跳。
+            const h = libraryGovernance?.getCachedHealthReport();
+            if (!h) return null;
             const ls = audioEngine?.getSnapshot().loudnessStatus;
             const rulesPending = h
               ? h.mojibakePendingCount
@@ -1250,12 +1240,21 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     // 有活动后失观测、外部paused或未知Zone都不冒充已确认空闲。
     return { mode: 'blocked' };
   } });
+  // 若已彻底停播且无任何播放所有权/活动流、仅残留历史 error 提示横幅（如 Roon 曾断连），
+  // 绝不得让后台自动补词/补图/响度引擎永久冻死（原 hasDisplayReadPriorityBlocker 仍原样服务扫描准入契约）。
+  const hasActivePlaybackMediaBlocker = (): boolean => {
+    if (controller.hasDisplayReadPriorityBlocker() !== true) return false;
+    if (!controller.hasPlaybackOwnership() && controller.getPlaybackState().state === 'error') {
+      return false;
+    }
+    return true;
+  };
   mediaBusy = () => shutdownStarted || runtime !== 'ready' || mobilePlayback.busy()
     || audioEngine?.getSnapshot().telemetry.state === 'playing'
     || activeOutputPort.getState().status === 'playing'
-    || controller.hasDisplayReadPriorityBlocker() === true || gateway.getActiveMediaReadCount() > 0
+    || hasActivePlaybackMediaBlocker() || gateway.getActiveMediaReadCount() > 0
     || ['preflight', 'level_testing', 'measuring', 'reverifying', 'capturing'].includes(String(acoustics?.getSnapshot()?.sessionState ?? ''));
-  shouldYieldLoudnessScanFn = () => mediaBusy() || (scanPlaybackBudget?.read() ?? 1) === 0;
+  shouldYieldLoudnessScanFn = () => mediaBusy() || (scanPlaybackBudget?.read() ?? 1) === 0 && activeOutputPort.getState().status === 'playing';
   scanReadAdmission = createScanReadAdmission({ concurrency: options.localScanReadProfile === 'bulk-v2' ? 8 : 2,
     getScanConcurrency: () => scanPlaybackBudget?.read() ?? 0,
     isBusy: () => (scanPlaybackBudget?.read() ?? 0) === 0,

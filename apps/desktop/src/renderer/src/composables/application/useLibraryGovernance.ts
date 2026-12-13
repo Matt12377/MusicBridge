@@ -133,12 +133,16 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   let artworkBatchPollTimer: ReturnType<typeof setInterval> | null = null
   let lyricsBatchPollTimer: ReturnType<typeof setInterval> | null = null
   let lrcWarmRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let lrcWarmLastPendingDirs = -1
+  let lrcWarmStallPolls = 0
 
   function stopLrcWarmRefresh(): void {
     if (lrcWarmRefreshTimer !== null) {
       clearTimeout(lrcWarmRefreshTimer)
       lrcWarmRefreshTimer = null
     }
+    lrcWarmLastPendingDirs = -1
+    lrcWarmStallPolls = 0
   }
 
   function scheduleLrcWarmRefresh(): void {
@@ -149,13 +153,25 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
       try {
         const rep = await options.api.getHealth({ refresh: false })
         health.value = rep
-        if ((rep.lyricsLrcScanPendingDirs ?? 0) > 0) {
+        const pending = rep.lyricsLrcScanPendingDirs ?? 0
+        if (pending <= 0) {
+          stopLrcWarmRefresh()
+          return
+        }
+        if (pending === lrcWarmLastPendingDirs) {
+          lrcWarmStallPolls += 1
+        } else {
+          lrcWarmLastPendingDirs = pending
+          lrcWarmStallPolls = 0
+        }
+        // 播放让行或暂停导致待扫目录连续 3 轮无变化时停止空轮询，待下次打开页面再刷新
+        if (lrcWarmStallPolls < 3) {
           scheduleLrcWarmRefresh()
         }
       } catch {
         // non-fatal
       }
-    }, 4000)
+    }, 10_000)
   }
 
   function stopArtworkBatchPolling(): void {

@@ -465,6 +465,7 @@ async function dispatch(
     case 'libraryGovernance.listIssues': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.listIssues'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.listIssues({
         bucket: p.bucket,
         offset: p.offset,
@@ -475,11 +476,13 @@ async function dispatch(
     case 'libraryGovernance.previewFix': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.previewFix'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.previewFix({ kind: p.kind, limit: p.limit });
     }
     case 'libraryGovernance.applyFix': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.applyFix'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.applyFix({ kind: p.kind, trackIds: p.trackIds });
     }
     case 'libraryGovernance.undoBatch': {
@@ -494,6 +497,7 @@ async function dispatch(
     }
     case 'libraryGovernance.startDurationScan': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.startDurationScan();
     }
     case 'libraryGovernance.stopDurationScan': {
@@ -553,6 +557,7 @@ async function dispatch(
     case 'libraryGovernance.startCueSplitBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startCueSplitBatch'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.startCueSplitBatch({ trackIds: p.trackIds, markAsMaster: p.markAsMaster });
     }
     case 'libraryGovernance.stopCueSplitBatch': {
@@ -618,6 +623,7 @@ async function dispatch(
     case 'libraryGovernance.startArtworkBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startArtworkBatch'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.startArtworkBatch({ privateOnly: true, bucket: p.bucket, overwriteExisting: p.overwriteExisting });
     }
     case 'libraryGovernance.stopArtworkBatch': {
@@ -658,6 +664,7 @@ async function dispatch(
     case 'libraryGovernance.listMultiEditionGroups': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.listMultiEditionGroups'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.listMultiEditionGroups({ query: p.query, offset: p.offset, limit: p.limit });
     }
     case 'libraryGovernance.setPrimaryEdition': {
@@ -684,6 +691,7 @@ async function dispatch(
     case 'libraryGovernance.startLyricsBatch': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startLyricsBatch'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.startLyricsBatch({ privateOnly: true, maxTracks: p.maxTracks });
     }
     case 'libraryGovernance.stopLyricsBatch': {
@@ -739,6 +747,7 @@ async function dispatch(
     case 'libraryGovernance.startOnlineGenreEnrich': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.startOnlineGenreEnrich'];
+      await runtime.libraryGovernance.ensureSnapshotAsync();
       return runtime.libraryGovernance.startOnlineGenreEnrich({ maxAlbums: p.maxAlbums });
     }
     case 'libraryGovernance.stopOnlineGenreEnrich': {
