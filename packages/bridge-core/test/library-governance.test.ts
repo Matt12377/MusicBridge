@@ -1806,3 +1806,107 @@ test('自动补图逐一排除不同年份和其他混音，保留同版歧义�
     assert.equal(await pick(),null);
   } finally {await service.shutdown();store.close()}
 });
+
+test('复查回归 #1 & #4：单曲只改流派不清空版次，且手动换封面拦截混放发行目录', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-review-1-4-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const musicRoot = path.join(tmp, 'music');
+  const twDir = path.join(musicRoot, '蔡琴', '机遇 [台湾首版]');
+  const jpDir = path.join(musicRoot, '蔡琴', '机遇 [日本再版]');
+  const mixedDir = path.join(musicRoot, '蔡琴', '混放目录');
+  for (const d of [twDir, jpDir, mixedDir]) fs.mkdirSync(d, { recursive: true });
+
+  const colPath = path.join(tmp, 'collection.v1.sqlite');
+  const govPath = path.join(tmp, 'governance.v1.sqlite');
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+    CREATE TABLE local_scan_file_state (library_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(library_root_id, relative));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: musicRoot, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+  const add = (id: string, rel: string, fields: Record<string, unknown>) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(`a-${id}`, 'r-1', 'sr-1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, `a-${id}`, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({ fields }));
+  };
+  add('t-tw', '蔡琴/机遇 [台湾首版]/01 机遇.flac', { title: '机遇', artist: '蔡琴', album: '机遇', year: '1999' });
+  add('t-jp', '蔡琴/机遇 [日本再版]/01 机遇.flac', { title: '机遇', artist: '蔡琴', album: '机遇', year: '2005' });
+  add('t-mix-1', '蔡琴/混放目录/01 机遇.flac', { title: '机遇', artist: '蔡琴', album: '机遇', year: '1999' });
+  add('t-mix-2', '蔡琴/混放目录/02 机遇.flac', { title: '机遇', artist: '蔡琴', album: '机遇', year: '1999' });
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+  store.applyOverlayBatch({
+    action: 'manual-edit',
+    title: '预置版次',
+    patches: [
+      { trackId: 't-tw', editionLabel: '台湾首版', primaryGenre: 'pop', language: 'mandarin', confidence: 1, ruleSource: 'manual' },
+      { trackId: 't-jp', editionLabel: '日本再版', primaryGenre: 'pop', language: 'mandarin', confidence: 1, ruleSource: 'manual' },
+      { trackId: 't-mix-1', editionLabel: '台湾首版', confidence: 1, ruleSource: 'manual' },
+      { trackId: 't-mix-2', editionLabel: '日本再版', confidence: 1, ruleSource: 'manual' },
+    ],
+  });
+
+  let fetchCalls = 0;
+  const svc = new LibraryGovernanceService({
+    collectionDbPath: colPath,
+    store,
+    fetchImpl: async () => { fetchCalls++; return new Response('', { status: 500 }); },
+  });
+  t.after(() => svc.shutdown());
+
+  // 1. listTracksByFacet 必须返回完整 editionLabel 与 role
+  const listed = svc.listTracksByFacet({ query: '机遇', limit: 20 });
+  const twItem = listed.items.find((x) => x.trackId === 't-tw');
+  assert.equal(twItem?.editionLabel, '台湾首版');
+  assert.equal(twItem?.role, 'playable_track');
+
+  // 2. 只改流派（不传 editionLabel）绝不得清空台湾首版，且另一版次不受影响
+  svc.updateTrackMetadata({ trackId: 't-tw', primaryGenre: 'jazz' });
+  const afterGenreOnly = svc.listTracksByFacet({ query: '机遇', limit: 20 });
+  assert.equal(afterGenreOnly.items.find((x) => x.trackId === 't-tw')?.editionLabel, '台湾首版');
+  assert.equal(afterGenreOnly.items.find((x) => x.trackId === 't-tw')?.primaryGenre, 'jazz');
+  assert.equal(afterGenreOnly.items.find((x) => x.trackId === 't-jp')?.editionLabel, '日本再版');
+
+  // 3. 显式传 editionLabel: null 才允许清空版次
+  svc.updateTrackMetadata({ trackId: 't-tw', editionLabel: null });
+  const afterExplicitClear = svc.listTracksByFacet({ query: '机遇', limit: 20 });
+  assert.equal(afterExplicitClear.items.find((x) => x.trackId === 't-tw')?.editionLabel, undefined);
+  assert.equal(afterExplicitClear.items.find((x) => x.trackId === 't-jp')?.editionLabel, '日本再版');
+
+  // 4. 混放目录（同目录含「台湾首版」与「日本再版」）手动换图（在线 URL & 本地图片）都必须直接拦截且 0 写入
+  const png600 = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]),
+    Buffer.from([0x00, 0x00, 0x02, 0x58, 0x00, 0x00, 0x02, 0x58, 0x08, 0x02, 0x00, 0x00, 0x00]),
+    Buffer.from([0x00, 0x00, 0x00, 0x00]),
+  ]);
+  await assert.rejects(
+    () => svc.applyAlbumCover({ rootId: 'r-1', relativeDir: '蔡琴/混放目录', imageUrl: 'https://example.test/cover.png' }),
+    /混放了多个不同/,
+  );
+  assert.equal(fetchCalls, 0, '混放目录必须在发起网络下载前即拦截');
+  await assert.rejects(
+    () => svc.applyLocalAlbumCover({ rootId: 'r-1', relativeDir: '蔡琴/混放目录', bytesBase64: `data:image/png;base64,${png600.toString('base64')}` }),
+    /混放了多个不同/,
+  );
+  assert.equal(store.getAllArtworkOverrides().size, 0, '混放目录拦截后不得写入任何封面覆盖记录');
+
+  // 5. 单一发行目录换图仍正常生效
+  const okCover = await svc.applyLocalAlbumCover({
+    rootId: 'r-1',
+    relativeDir: '蔡琴/机遇 [日本再版]',
+    bytesBase64: `data:image/png;base64,${png600.toString('base64')}`,
+  });
+  assert.equal(okCover.applied, true);
+  assert.equal(store.getAllArtworkOverrides().has('r-1\0蔡琴/机遇 [日本再版]'), true);
+});

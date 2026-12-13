@@ -3568,6 +3568,30 @@ export class LibraryGovernanceService {
     return hydrated;
   }
 
+  /** 目录级私有/源写封面落库前校验：同一目录混放不同专辑、年份或发行版本时拒绝整目录覆盖。 */
+  private assertDirectorySingleReleaseForCover(rootId: string, cleanRelDir: string): void {
+    const snap = this.getSnapshot(false);
+    const overlays = this.store.getAllOverlays();
+    const targetDirKey = `${rootId}\0${cleanRelDir.normalize('NFC')}`;
+    const releases = new Set<string>();
+    const editions = new Set<string>();
+    const years = new Set<number>();
+    for (const t of snap.tracksById.values()) {
+      if (t.dirKey.normalize('NFC') !== targetDirKey) continue;
+      const ov = overlays.get(t.trackId);
+      if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
+      const rel = (ov?.album ?? t.rawAlbum)?.normalize('NFKC').trim().toLowerCase();
+      if (rel) releases.add(rel);
+      const ed = ov?.editionLabel?.normalize('NFKC').trim().toLowerCase();
+      if (ed) editions.add(ed);
+      const yr = ov?.year ?? t.rawYear;
+      if (typeof yr === 'number' && yr > 0) years.add(yr);
+    }
+    if (releases.size > 1 || editions.size > 1 || years.size > 1) {
+      throw new Error('该目录混放了多个不同专辑、年份或发行版本，为避免跨版误覆盖封面，已拦截整目录换封面。');
+    }
+  }
+
   async applyAlbumCover(input: {
     rootId: string;
     relativeDir: string;
@@ -3598,6 +3622,8 @@ export class LibraryGovernanceService {
     if (!stat || !stat.isDirectory()) {
       throw new Error(`专辑目录不存在：${targetDir}`);
     }
+
+    this.assertDirectorySingleReleaseForCover(input.rootId, cleanRelDir);
 
     // 默认绝不覆盖已有封面，除非显式勾选升级覆盖（低分辨率/非方形升级场景）
     const albumKey = `${input.rootId}:${cleanRelDir}`;
@@ -4795,6 +4821,8 @@ export class LibraryGovernanceService {
     if (!stat || !stat.isDirectory()) {
       throw new Error(`专辑目录不存在：${targetDir}`);
     }
+
+    this.assertDirectorySingleReleaseForCover(input.rootId, cleanRelDir);
 
     let imageBuf: Buffer;
     if (input.bytesBase64) {
@@ -6904,6 +6932,8 @@ export class LibraryGovernanceService {
           artist:ov?.canonicalArtist??ov?.artist??t.rawArtist??'未知艺人',
           album:ov?.album??t.rawAlbum??'未知专辑',
           ...(year ? {year} : {}),...(durationMs!==undefined ? {durationMs} : {}),
+          ...(ov?.editionLabel ? { editionLabel: ov.editionLabel } : {}),
+          ...(ov?.role ? { role: ov.role } : {}),
           ...eff,
           hasLinkedSacdMaster:sacdDirs.has(t.rootId+'\0'+getRelativeDir(t.relative).normalize('NFC')),
         };

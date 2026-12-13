@@ -43,6 +43,77 @@ test('家庭队列分页完整才会播放，断线重发不重复，其他设�
   await assert.rejects(send({...command,index:35},key));
 });
 
+test('applyQueue 在音区切换或队列修订号过期时返回 409 SOURCE_CHANGED 且不执行播放', async () => {
+  const committed: MBListeningQueueRequest[] = [];
+  const queueId = randomUUID();
+  let selectedZoneId = 'zone-A';
+  let revision = '2';
+  const snapshot = (): PlaybackSnapshot => ({
+    state: 'playing',
+    selectedZoneId,
+    queue: { queueId, revision, items: [], index: 0, hasNext: false, hasPrevious: false },
+    positionMs: 0,
+    canNext: false,
+    canPrevious: false,
+    canStop: true,
+    canPause: true,
+    canResume: false,
+  });
+  const unexpected = async () => { throw new Error('unexpected remote call'); };
+  const port: MobileRoonRemotePort = {
+    getPlaybackState: async () => snapshot(),
+    getVolume: async () => null,
+    listZones: async () => ({
+      zones: [
+        { zoneId: 'zone-A', displayName: '客厅', state: 'playing', selected: selectedZoneId === 'zone-A' },
+        { zoneId: 'zone-B', displayName: '书房', state: 'stopped', selected: selectedZoneId === 'zone-B' },
+      ],
+    }),
+    setVolume: unexpected,
+    selectZone: unexpected,
+    pause: unexpected,
+    resume: unexpected,
+    next: unexpected,
+    previous: unexpected,
+    stop: unexpected,
+    playNeteaseTrack: unexpected,
+    playLocalTrack: unexpected,
+    async applyQueue(req: MBListeningQueueRequest) {
+      committed.push(req);
+      return snapshot();
+    },
+  };
+  const backend = createMobileRoonRemoteBackend({
+    auth,
+    assertCurrent() {},
+    port,
+    qualify: async (_principal, items) => items.map(row => ({ source: 'netease' as const, trackId: row.trackId })),
+  });
+  const send = (body: unknown) => backend.dispatch(input('/mobile/v1/roon/control', body, randomUUID()));
+  const sampleItem = [{ source: 'netease', trackId: '101', versionId: 'v1', contentRevision: 'r1' }];
+
+  // 1. 队列修订号过期 -> 409 SOURCE_CHANGED，不触达 applyQueue
+  await assert.rejects(
+    send({ action: 'applyQueue', mode: 'replace', zoneId: 'zone-A', items: sampleItem, index: 0, queueId, revision: '1' }),
+    (err: unknown) => typeof err === 'object' && err !== null && (err as { status?: number }).status === 409 && (err as { code?: string }).code === 'SOURCE_CHANGED',
+  );
+  assert.equal(committed.length, 0);
+
+  // 2. 当前选中房间已切换至 zone-B，旧请求目标仍是 zone-A -> 409 SOURCE_CHANGED
+  selectedZoneId = 'zone-B';
+  await assert.rejects(
+    send({ action: 'applyQueue', mode: 'replace', zoneId: 'zone-A', items: sampleItem, index: 0, queueId, revision: '2' }),
+    (err: unknown) => typeof err === 'object' && err !== null && (err as { status?: number }).status === 409 && (err as { code?: string }).code === 'SOURCE_CHANGED',
+  );
+  assert.equal(committed.length, 0);
+
+  // 3. 房间与修订号完全一致 -> 正常执行一次
+  selectedZoneId = 'zone-A';
+  const ok = await send({ action: 'applyQueue', mode: 'replace', zoneId: 'zone-A', items: sampleItem, index: 0, queueId, revision: '2' });
+  assert.equal(ok.status, 200);
+  assert.equal(committed.length, 1);
+});
+
 test('阅读本期不换歌，只有明确换一批才重新编排，同一次重试只编排一次', async () => {
   let generation = 0;
   const port = { getIssue: async ({refresh}: {refresh?: boolean}) => ({ issueId:'测试期-' + (refresh ? ++generation : generation) }) } as unknown as MobileDaily35Port;

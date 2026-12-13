@@ -383,7 +383,24 @@ export function createMobileRoonRemoteBackend(options: {
               if (!isMBListeningQueueRequest(request)) throw new MobileServiceError(400, 'INVALID_REQUEST');
               if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
               await options.auth.assertCurrent(principal);
-              const after = await applyQueue(request);
+              const zoneList = (await options.port.listZones()).zones;
+              const selectedZone = zoneList.find(z => z.selected && z.zoneId === request.zoneId);
+              const currentSnap = await options.port.getPlaybackState();
+              if (
+                (zoneList.length > 0 && !selectedZone)
+                || (typeof body.queueId === 'string' && (currentSnap.queue.queueId !== body.queueId || currentSnap.queue.revision !== body.revision))
+              ) {
+                throw new MobileServiceError(409, 'SOURCE_CHANGED');
+              }
+              let after: PlaybackSnapshot;
+              try {
+                after = await applyQueue(request);
+              } catch (err) {
+                const status = typeof err === 'object' && err !== null && 'httpStatus' in err ? (err as { httpStatus?: unknown }).httpStatus : undefined;
+                const msg = err instanceof Error ? err.message : '';
+                if (status === 409 || msg === '播放操作已取消') throw new MobileServiceError(409, 'SOURCE_CHANGED');
+                throw err;
+              }
               if (transfer) stages.delete(key);
               let message = request.action === 'replace' ? '已在家庭音响开始播放这份曲单。' : '已更新家庭音响队列。';
               if (request.action === 'replace' && typeof body.positionMs === 'number' && body.positionMs > 0) {

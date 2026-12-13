@@ -231,3 +231,180 @@ test('磁盘账本绑定缓存随追加即时失效，无 fpcalc 时仅筛选待
   assert.equal(knownLosslessFormat('WAV'), false);
 });
 
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { AutomaticRecognition } from '../src/governance/automatic-recognition.js';
+import { LibraryGovernanceStore } from '../src/governance/store.js';
+import { probeDirectoryChangesSince } from '../src/collection/dataset-domain.js';
+
+test('复查回归 #3：自动查词首次未命中写 lyric=2 退避 7 天，第 8 天无论有无 fpcalc 都能重查并命中，且定向恢复历史误标项', async (t) => {
+  // A. 调度选择器验证：lyric=0 立即执行；lyric=2 冷却期内跳过、第 8 天在 requirePendingLyrics=true/false 均重新入选；lyric=1 永久跳过
+  const mem = new DatabaseSync(':memory:');
+  t.after(() => mem.close());
+  mem.exec("CREATE TABLE work(id TEXT,version TEXT,priority INTEGER,words BLOB,lyric INTEGER,checked INTEGER,retry INTEGER);CREATE INDEX by_priority ON work(checked,priority,retry)");
+  const day0 = 1_700_000_000_000;
+  const day7 = day0 + 7 * 24 * 3600_000;
+  mem.prepare("INSERT INTO work VALUES('done_hit','v',1,NULL,1,1,0)").run();
+  mem.prepare("INSERT INTO work VALUES('done_lyr_only','v',1,NULL,1,0,0)").run();
+  mem.prepare("INSERT INTO work VALUES('miss_retryable','v',1,NULL,2,0,?)").run(day7);
+  // 第 3 天：无 fpcalc 时跳过已完成歌词和冷却期项；有 fpcalc 时只处理待指纹项而不重查 miss_retryable
+  assert.equal(nextRecognitionTarget(mem, day0 + 3 * 24 * 3600_000, 1, true), undefined);
+  assert.equal(nextRecognitionTarget(mem, day0 + 3 * 24 * 3600_000, 1, false)?.id, 'done_lyr_only');
+  mem.exec("UPDATE work SET checked=1 WHERE id='done_lyr_only'");
+  assert.equal(nextRecognitionTarget(mem, day0 + 3 * 24 * 3600_000, 1, false), undefined);
+  // 第 8 天：有无 fpcalc（requirePendingLyrics=true/false）均必须重新选中
+  assert.equal(nextRecognitionTarget(mem, day7 + 1, 1, true)?.id, 'miss_retryable');
+  assert.equal(nextRecognitionTarget(mem, day7 + 1, 1, false)?.id, 'miss_retryable');
+
+  // B. 端到端 AutomaticRecognition：首次未命中写 lyric=2 + retry，模拟历史误标 lyric=1/checked=0/retry>0 经 refresh 定向恢复，第 8 天重查成功写 lyric=1
+  const fsSync = await import('node:fs');
+  const dir = fsSync.realpathSync(mkdtempSync(path.join(os.tmpdir(), 'mousa-auto-lyric-retry-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const musicDir = path.join(dir, 'music');
+  const albumDir = path.join(musicDir, '陈百强', '偏偏喜欢你');
+  mkdirSync(albumDir, { recursive: true });
+  const songPath = path.join(albumDir, '01 偏偏喜欢你.wav');
+  // 生成真实 66 秒 8kHz 单声道 16-bit PCM WAV（供本机真实 fpcalc 正常通过或无 fpcalc 时降级运行）
+  const sampleRate = 8000;
+  const durationSec = 66;
+  const numSamples = sampleRate * durationSec;
+  const dataBytes = numSamples * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+  wav.write('RIFF', 0); wav.writeUInt32LE(36 + dataBytes, 4); wav.write('WAVE', 8);
+  wav.write('fmt ', 12); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24); wav.writeUInt32LE(sampleRate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * (220 + (i % 4000) * 0.05) * i) / sampleRate) * 12000);
+    wav.writeInt16LE(sample, 44 + i * 2);
+  }
+  writeFileSync(songPath, wav);
+  const songStat = fsSync.lstatSync(songPath, { bigint: true });
+  const rootStat = fsSync.statSync(musicDir, { bigint: true });
+  const realSig = [songStat.dev, songStat.ino, songStat.size, songStat.mtimeNs, songStat.ctimeNs].join(':');
+
+  const colPath = path.join(dir, 'collection.v1.sqlite');
+  const govPath = path.join(dir, 'governance.v1.sqlite');
+  const col = new DatabaseSync(colPath);
+  col.exec(`
+    CREATE TABLE source_roots(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots(id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets(id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks(id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations(id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides(track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources(id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_scan_file_state(library_root_id TEXT NOT NULL, relative TEXT NOT NULL, asset_id TEXT NOT NULL, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_scan_jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_scan_batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_scan_snapshot_commits(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_ledger(operation TEXT NOT NULL, request TEXT NOT NULL);
+  `);
+  col.prepare('INSERT INTO source_roots VALUES(?,?)').run('sr1', JSON.stringify({
+    id: 'sr1', path: musicDir, authorized: true, dev: String(rootStat.dev), ino: String(rootStat.ino),
+  }));
+  col.prepare('INSERT INTO local_catalog_roots VALUES(?,?,?)').run('r1', 'sr1', JSON.stringify({
+    id: 'r1', sourceRootId: 'sr1', role: 'library', revision: 'rev-1',
+  }));
+  col.prepare('INSERT INTO local_catalog_ledger VALUES(?,?)').run('local-library-management-v1', JSON.stringify({
+    kind: 'chunk', recordKind: 'binding', key: 'r1', payload: Buffer.from(JSON.stringify({ active: true })).toString('base64'),
+  }));
+  const rel = '陈百强/偏偏喜欢你/01 偏偏喜欢你.wav';
+  col.prepare('INSERT INTO local_catalog_assets VALUES(?,?,?,?,?)').run('a1', 'r1', 'sr1', rel, JSON.stringify({
+    id: 'a1', libraryRootId: 'r1', sourceRootId: 'sr1', rootRevision: 'rev-1', fileRevision: 'f1', locationRevision: 'l1',
+    dev: String(songStat.dev), ino: String(songStat.ino), size: Number(songStat.size), mtimeMs: Number(songStat.mtimeMs),
+  }));
+  col.prepare('INSERT INTO local_catalog_tracks VALUES(?,?,?)').run('t1', 'a1', JSON.stringify({ id: 't1' }));
+  col.prepare('INSERT INTO local_catalog_observations VALUES(?,?,?)').run('o1', 't1', JSON.stringify({
+    fields: { title: '偏偏喜欢你', artist: '陈百强', album: '偏偏喜欢你', albumArtist: '陈百强' },
+  }));
+  col.prepare('INSERT INTO local_scan_file_state VALUES(?,?,?,?,?)').run('r1', rel, 'a1', 't1', JSON.stringify({
+    outcome: 'accepted', signature: realSig, readFacts: { technical: { durationSeconds: 66 }, coverEvidence: [] },
+  }));
+  col.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+
+  let calls = 0;
+  let shouldHit = false;
+  const fakeLyrics = {
+    async findBestSyncedLyrics() {
+      calls++;
+      if (!shouldHit) return null;
+      return {
+        id: 'hit-1', source: 'lrclib' as const, sourceLabel: '公开资料', title: '偏偏喜欢你', artist: '陈百强',
+        durationMs: 210000, synced: true, score: 98, lrcText: '[00:02.00]愁绪挥不去\n[00:25.00]苦闷散不去\n[02:10.00]偏偏喜欢你',
+      };
+    },
+  } as unknown as import('../src/governance/multi-source-lyrics.js').MultiSourceLyricsResolver;
+
+  const auto = new AutomaticRecognition({
+    database: colPath,
+    store,
+    changed: () => {},
+    lyrics: fakeLyrics,
+    online: true,
+  });
+  await auto.refresh(true);
+  // 首次运行（未命中）
+  await auto.step();
+  assert.equal(calls, 1);
+
+  const stateFile = path.join(path.dirname(govPath), 'automatic-recognition.v1.sqlite');
+  const st1 = new DatabaseSync(stateFile);
+  const afterMiss = st1.prepare("SELECT lyric, checked, retry FROM work WHERE id='t1'").get() as { lyric: number; checked: number; retry: number };
+  assert.equal(afterMiss.lyric, 2, '首次未命中必须标记为 lyric=2 (可重试)，不得标为 1');
+  assert.equal(afterMiss.checked, 0);
+  assert.ok(afterMiss.retry > Date.now() + 6 * 24 * 3600_000, '必须设置约 7 天后重试');
+
+  // 模拟旧版本误标：改成 lyric=1、清除恢复标记后调用 refresh()，应定向恢复为 lyric=2
+  st1.exec("UPDATE work SET lyric=1 WHERE id='t1'; DELETE FROM progress WHERE name='lyric_miss_recovery_v1'");
+  st1.close();
+  await auto.refresh(false);
+  const st2 = new DatabaseSync(stateFile);
+  const afterRecover = st2.prepare("SELECT lyric FROM work WHERE id='t1'").get() as { lyric: number };
+  assert.equal(afterRecover.lyric, 2, '一次性定向恢复必须将历史误标未命中项还原为 lyric=2');
+
+  // 模拟第 8 天到期（retry 设到过去），此时查词应再次触发并写入私有歌词 + lyric=1
+  st2.prepare("UPDATE work SET retry=? WHERE id='t1'").run(Date.now() - 1000);
+  st2.close();
+  shouldHit = true;
+  (auto as unknown as { nextLyricsAt: number }).nextLyricsAt = 0;
+  await auto.step();
+  assert.equal(calls, 2, '第 8 天到期后必须再次触发在线查词');
+  assert.ok(store.getLyricsOverride('t1')?.lrcText.includes('偏偏喜欢你'), '第 8 天命中后必须写入私有同步歌词');
+  const st3 = new DatabaseSync(stateFile);
+  const afterHit = st3.prepare("SELECT lyric FROM work WHERE id='t1'").get() as { lyric: number };
+  st3.close();
+  assert.equal(afterHit.lyric, 1, '命中后必须标记为 lyric=1 (已完成)');
+});
+
+test('复查回归 #5：轻量 NAS 目录探测忽略隐藏噪音并及时发现新增 1/2 级专辑目录', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'mousa-nas-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const artistDir = path.join(root, '张国荣');
+  const oldAlbum = path.join(artistDir, '1987-Summer Romance');
+  mkdirSync(oldAlbum, { recursive: true });
+  const pastSec = Math.floor((Date.now() - 120_000) / 1000);
+  const sinceMs = Date.now() - 30_000;
+  for (const p of [oldAlbum, artistDir, root]) utimesSync(p, pastSec, pastSec);
+
+  // 1. 未发生任何变更 -> false
+  assert.equal(await probeDirectoryChangesSince(root, sinceMs, () => true), false);
+
+  // 2. 隐藏系统目录（@eaDir / .Trash）不触发误报
+  const eaDir = path.join(artistDir, '@eaDir');
+  mkdirSync(eaDir);
+  utimesSync(artistDir, pastSec, pastSec);
+  utimesSync(root, pastSec, pastSec);
+  assert.equal(await probeDirectoryChangesSince(root, sinceMs, () => true), false);
+
+  // 3. 新增二级专辑目录（mtime 更新）-> 立刻返回 true
+  const newAlbum = path.join(artistDir, '1988-Virgin Snow');
+  mkdirSync(newAlbum);
+  assert.equal(await probeDirectoryChangesSince(root, sinceMs, () => true), true);
+
+  // 4. 非静默态（正在播放）立即让步返回 false
+  assert.equal(await probeDirectoryChangesSince(root, sinceMs, () => false), false);
+});
+

@@ -536,6 +536,8 @@ export interface LibraryGovernanceFacetTrackItem {
   artist: string;
   album: string;
   year?: number;
+  editionLabel?: string;
+  role?: LibraryGovernanceTrackRole;
   audioFormat?: string;
   durationMs?: number;
   language?: string;

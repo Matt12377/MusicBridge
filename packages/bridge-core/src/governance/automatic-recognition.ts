@@ -159,11 +159,16 @@ async function verifiedFile(item: Item) {
   return file;
 }
 
+// lyric 状态：0=待查；1=已确认有词或明确排除（纯音乐/非人声/无有效署名）；2=联网未命中待退避重试。
+const LYRIC_PENDING = 0;
+const LYRIC_DONE = 1;
+const LYRIC_MISS_RETRYABLE = 2;
+
 // 等值固定前三列后直接反向读 rowid，避免每首都给整批未处理曲目排序。
 // 每八次优先取一次已到期重试，空队列不必等到下一轮。
 export function nextRecognitionTarget(state: DatabaseSync, now: number, turn: number, requirePendingLyrics = false) {
   const columns = 'SELECT id,version,priority,words,lyric,retry FROM work WHERE checked=0 AND priority=?'
-    + (requirePendingLyrics ? ' AND lyric=0' : '');
+    + (requirePendingLyrics ? ` AND lyric<>${LYRIC_DONE}` : '');
   const fresh = state.prepare(columns+' AND retry=0 ORDER BY rowid DESC LIMIT 1');
   const due = state.prepare(columns+' AND retry>0 AND retry<=? ORDER BY retry ASC LIMIT 1');
   const order = turn%3 === 0 ? [2,1,0] : [0,1,2];
@@ -236,6 +241,31 @@ export class AutomaticRecognition {
       if (db.prepare("SELECT 1 FROM local_scan_jobs WHERE json_extract(data,'$.phase') NOT IN ('completed','failed','cancelled') LIMIT 1").get()) return counts;
       const roots = activeRoots(db);
       if (!roots.size) return counts;
+      // 一次性定向恢复：仅把此前未命中被误标为 lyric=1 且无私有/内嵌歌词证据的退避项恢复为可重试状态，不重置全库。
+      if (!state.prepare("SELECT 1 FROM progress WHERE name='lyric_miss_recovery_v1'").get()) {
+        const candidates = state.prepare(`SELECT id FROM work WHERE lyric=${LYRIC_DONE} AND checked=0 AND retry>0`).all() as Array<{ id?: unknown }>;
+        if (candidates.length) {
+          this.evidence ??= loadFileEvidence(this.options.store.dbPath);
+          const recover = state.prepare(`UPDATE work SET lyric=${LYRIC_MISS_RETRYABLE} WHERE id=?`);
+          state.exec('BEGIN');
+          try {
+            for (const c of candidates) {
+              const cid = String(c.id ?? '');
+              if (!cid) continue;
+              if (this.options.store.getLyricsOverride(cid)) continue;
+              if (this.evidence.get(cid)?.embeddedLyrics === true) continue;
+              recover.run(cid);
+            }
+            state.prepare("INSERT OR REPLACE INTO progress VALUES('lyric_miss_recovery_v1','1')").run();
+            state.exec('COMMIT');
+          } catch (err) {
+            state.exec('ROLLBACK');
+            throw err;
+          }
+        } else {
+          state.prepare("INSERT OR REPLACE INTO progress VALUES('lyric_miss_recovery_v1','1')").run();
+        }
+      }
       // 本地曲目未变并不代表上次补图已经成功。让过期的未命中结果能够重新核验。
       if (!force && token === previous) {
         this.scheduleCovers(roots);
@@ -465,41 +495,55 @@ export class AutomaticRecognition {
             && (fold(fields.albumArtist) === fold(item.artist) || item.relative.split('/').slice(0,-1).some(part => fold(part) === fold(item.artist)));
           state.prepare('UPDATE work SET words=?,trusted=? WHERE id=?').run(Buffer.from(values.buffer,values.byteOffset,values.byteLength),Number(trusted),id);
         }
-        if (this.options.online && this.options.lyrics && !target.lyric && !weak && credible(item.title) && credible(item.artist) && same()
-          && lyricsEvidence(false, this.fileEvidence(item)?.embeddedLyrics === true, !!this.options.store.getLyricsOverride(id)) === 'missing' && !/纯音乐|instrumental|伴奏|karaoke|交响|协奏|奏鸣|classical/iu.test([item.album,item.title,row.genre].join(' '))) {
-          const hasLocal = async () => {
-            const stem = fold(path.parse(file).name);
-            return (await fs.readdir(path.dirname(file))).some(name => fold(name) === stem+'.lrc');
-          };
-          if (!await hasLocal()) {
-            const release = this.options.lyricsTasks?.claim(id);
-            if (this.options.lyricsTasks && !release) { postpone(60_000); return; }
-            try {
-              if (this.options.store.getLyricsOverride(id)) return;
-              const wait = this.nextLyricsAt - Date.now();
-              if (wait > 0) await sleep(wait,undefined,{signal});
-              if (!same() || this.options.store.getLyricsOverride(id)) return;
-              this.nextLyricsAt = Date.now()+2500;
-              const found = await this.options.lyrics.findBestSyncedLyrics({ signal,title:item.title,artist:item.artist,
-                ...(credible(item.album) ? {album:item.album} : {}),durationMs:Math.round(item.seconds*1000) },true);
-              if (!same()) { postpone(900_000); return; }
-              if (!found) {
-                state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
-                postpone(7*24*3600_000);
-                return;
-              }
-              if (!await verifiedFile(item) || !same()) { postpone(900_000); return; }
-              if (!await hasLocal() && !signal.aborted && !this.options.busy?.() && same() && !this.options.store.getLyricsOverride(id)) {
-                this.options.store.upsertLyricsOverride({trackId:id,lrcText:found.lrcText,sourceLabel:found.sourceLabel,updatedAt:Date.now()});
-                if (this.options.privateLyricsSaved) this.options.privateLyricsSaved(id);
-                else this.options.changed();
-              }
-            } finally { release?.(); }
+        const lyricState = Number(target.lyric ?? LYRIC_PENDING);
+        const lyricsResolver = this.options.lyrics;
+        if (canLyrics && lyricsResolver && lyricState !== LYRIC_DONE) {
+          const eligibleForLyrics = !weak && credible(item.title) && credible(item.artist) && same()
+            && lyricsEvidence(false, this.fileEvidence(item)?.embeddedLyrics === true, !!this.options.store.getLyricsOverride(id)) === 'missing'
+            && !/纯音乐|instrumental|伴奏|karaoke|交响|协奏|奏鸣|classical/iu.test([item.album,item.title,row.genre].join(' '));
+          if (eligibleForLyrics) {
+            const hasLocal = async () => {
+              const stem = fold(path.parse(file).name);
+              return (await fs.readdir(path.dirname(file))).some(name => fold(name) === stem+'.lrc');
+            };
+            if (!await hasLocal()) {
+              const release = this.options.lyricsTasks?.claim(id);
+              if (this.options.lyricsTasks && !release) { postpone(60_000); return; }
+              try {
+                if (this.options.store.getLyricsOverride(id)) {
+                  state.prepare(`UPDATE work SET lyric=${LYRIC_DONE} WHERE id=?`).run(id);
+                } else {
+                  const wait = this.nextLyricsAt - Date.now();
+                  if (wait > 0) await sleep(wait,undefined,{signal});
+                  if (!same()) { postpone(900_000); return; }
+                  if (this.options.store.getLyricsOverride(id)) {
+                    state.prepare(`UPDATE work SET lyric=${LYRIC_DONE} WHERE id=?`).run(id);
+                  } else {
+                    this.nextLyricsAt = Date.now()+2500;
+                    const found = await lyricsResolver.findBestSyncedLyrics({ signal,title:item.title,artist:item.artist,
+                      ...(credible(item.album) ? {album:item.album} : {}),durationMs:Math.round(item.seconds*1000) },true);
+                    if (!same()) { postpone(900_000); return; }
+                    if (!found) {
+                      state.prepare(`UPDATE work SET lyric=${LYRIC_MISS_RETRYABLE} WHERE id=?`).run(id);
+                      postpone(7*24*3600_000);
+                      return;
+                    }
+                    if (!await verifiedFile(item) || !same()) { postpone(900_000); return; }
+                    if (!await hasLocal() && !signal.aborted && !this.options.busy?.() && same() && !this.options.store.getLyricsOverride(id)) {
+                      this.options.store.upsertLyricsOverride({trackId:id,lrcText:found.lrcText,sourceLabel:found.sourceLabel,updatedAt:Date.now()});
+                      if (this.options.privateLyricsSaved) this.options.privateLyricsSaved(id);
+                      else this.options.changed();
+                    }
+                  }
+                }
+              } finally { release?.(); }
+            }
+            if (signal.aborted || this.options.busy?.()) return;
+            state.prepare(`UPDATE work SET lyric=${LYRIC_DONE} WHERE id=?`).run(id);
+          } else if (!weak || !canFingerprint) {
+            if (signal.aborted || this.options.busy?.()) return;
+            state.prepare(`UPDATE work SET lyric=${LYRIC_DONE} WHERE id=?`).run(id);
           }
-          if (signal.aborted || this.options.busy?.()) return;
-          state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
-        } else if (!canFingerprint && !target.lyric) {
-          state.prepare('UPDATE work SET lyric=1 WHERE id=?').run(id);
         }
         if (signal.aborted || this.options.busy?.()) return;
         if (!values || (weak && !match && !external)) postpone(values ? 24*3600_000 : 7*24*3600_000);

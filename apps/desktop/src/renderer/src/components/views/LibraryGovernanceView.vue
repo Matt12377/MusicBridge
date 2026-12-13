@@ -282,6 +282,12 @@ async function runManualLookup(): Promise<void> {
   }
 }
 
+watch(() => props.manualEditSaving, (saving, prev) => {
+  if (prev && !saving && !props.manualEditTarget && manualLookupOpen.value && manualLookupQuery.value.trim()) {
+    void runManualLookup()
+  }
+})
+
 function relativeDirOf(relativePath: string): string {
   const idx = relativePath.lastIndexOf('/')
   return idx >= 0 ? relativePath.slice(0, idx) : ''
@@ -329,6 +335,8 @@ function openManualTagCorrection(tr: LibraryGovernanceFacetTrackItem): void {
     artist: tr.artist,
     album: tr.album,
     ...(tr.year !== undefined ? { year: tr.year } : {}),
+    ...(tr.editionLabel ? { editionLabel: tr.editionLabel } : {}),
+    ...(tr.role ? { role: tr.role } : {}),
     ...(tr.primaryGenre ? { primaryGenre: tr.primaryGenre } : {}),
     ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
     reason: '手动编辑单曲标签、年份、版次与流派',
@@ -369,7 +377,7 @@ function submitPastedCoverUrl(): void {
   coverPastedUrl.value = ''
 }
 
-// 单条手工编辑表单草稿
+// 单条手工编辑表单草稿（记录打开时的初始快照，保存时仅提交用户实际修改的字段，避免误清未改动版次/年份）
 const editTitle = ref('')
 const editArtist = ref('')
 const editAlbum = ref('')
@@ -377,33 +385,98 @@ const editYear = ref('')
 const editEditionLabel = ref('')
 const editGenre = ref<PrimaryGenreCode | ''>('')
 const editRole = ref<LibraryGovernanceTrackRole>('playable_track')
+let initialManualEditDraft = {
+  title: '',
+  artist: '',
+  album: '',
+  year: '',
+  editionLabel: '',
+  genre: '' as PrimaryGenreCode | '',
+  role: 'playable_track' as LibraryGovernanceTrackRole,
+}
 
 watch(() => props.manualEditTarget, item => {
   if (!item) return
-  editTitle.value = item.proposedTitle || item.title || ''
-  editArtist.value = item.proposedArtist || item.artist || ''
-  editAlbum.value = item.proposedAlbum || item.album || ''
+  const title = (item.proposedTitle || item.title || '').trim()
+  const artist = (item.proposedArtist || item.artist || '').trim()
+  const album = (item.proposedAlbum || item.album || '').trim()
   const y = item.proposedYear ?? item.year
-  editYear.value = y !== undefined ? String(y) : ''
-  editEditionLabel.value = item.proposedEditionLabel || item.editionLabel || ''
-  editRole.value = item.role ?? 'playable_track'
-  editGenre.value = isPrimaryGenreCode(item.primaryGenre) ? item.primaryGenre : ''
+  const year = y !== undefined ? String(y) : ''
+  const editionLabel = (item.proposedEditionLabel || item.editionLabel || '').trim()
+  const role: LibraryGovernanceTrackRole = item.role ?? 'playable_track'
+  const genre: PrimaryGenreCode | '' = isPrimaryGenreCode(item.primaryGenre) ? item.primaryGenre : ''
+  editTitle.value = title
+  editArtist.value = artist
+  editAlbum.value = album
+  editYear.value = year
+  editEditionLabel.value = editionLabel
+  editRole.value = role
+  editGenre.value = genre
+  initialManualEditDraft = { title, artist, album, year, editionLabel, genre, role }
 }, { immediate: true })
 
 function submitManualEdit(): void {
   const item = props.manualEditTarget
   if (!item?.trackId) return
-  const parsedYear = editYear.value.trim() ? Number.parseInt(editYear.value.trim(), 10) : null
-  emit('save-manual-edit', {
-    trackId: item.trackId,
-    ...(editTitle.value.trim() ? { title: editTitle.value.trim() } : {}),
-    ...(editArtist.value.trim() ? { artist: editArtist.value.trim() } : {}),
-    ...(editAlbum.value.trim() ? { album: editAlbum.value.trim() } : {}),
-    year: parsedYear !== null && Number.isSafeInteger(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : null,
-    editionLabel: editEditionLabel.value.trim() || null,
-    ...(editGenre.value && editGenre.value !== item.primaryGenre ? { primaryGenre: editGenre.value } : {}),
-    role: editRole.value,
-  })
+  const nextTitle = editTitle.value.trim()
+  const nextArtist = editArtist.value.trim()
+  const nextAlbum = editAlbum.value.trim()
+  const nextYearStr = editYear.value.trim()
+  const parsedYear = nextYearStr ? Number.parseInt(nextYearStr, 10) : null
+  const validYear = parsedYear !== null && Number.isSafeInteger(parsedYear) && parsedYear >= 1900 && parsedYear <= 2100 ? parsedYear : null
+  const nextEdition = editEditionLabel.value.trim()
+
+  const payload: {
+    trackId: string
+    title?: string
+    artist?: string
+    album?: string
+    year?: number | null
+    editionLabel?: string | null
+    primaryGenre?: string
+    role?: LibraryGovernanceTrackRole
+  } = { trackId: item.trackId }
+
+  let changed = false
+  if (nextTitle && nextTitle !== initialManualEditDraft.title) {
+    payload.title = nextTitle
+    changed = true
+  }
+  if (nextArtist && nextArtist !== initialManualEditDraft.artist) {
+    payload.artist = nextArtist
+    changed = true
+  }
+  if (nextAlbum && nextAlbum !== initialManualEditDraft.album) {
+    payload.album = nextAlbum
+    changed = true
+  }
+  if (nextYearStr !== initialManualEditDraft.year) {
+    if (nextYearStr === '' && initialManualEditDraft.year !== '') {
+      payload.year = null
+      changed = true
+    } else if (validYear !== null) {
+      payload.year = validYear
+      changed = true
+    }
+  }
+  if (nextEdition !== initialManualEditDraft.editionLabel) {
+    payload.editionLabel = nextEdition || null
+    changed = true
+  }
+  if (editGenre.value && editGenre.value !== initialManualEditDraft.genre) {
+    payload.primaryGenre = editGenre.value
+    changed = true
+  }
+  if (editRole.value !== initialManualEditDraft.role) {
+    payload.role = editRole.value
+    changed = true
+  }
+
+  if (!changed) {
+    emit('close-manual-edit')
+    return
+  }
+  emit('save-manual-edit', payload)
 }
 
 function addVirtualCueSplitPoint(): void {
