@@ -8,6 +8,8 @@ export const LOCAL_ALBUM_STATUSES = ['missing-artwork', 'has-artwork', 'cue-unsp
 export type LocalAlbumStatus = typeof LOCAL_ALBUM_STATUSES[number]
 export const LOCAL_ALBUM_AUDIO_FORMATS = ['dsd', 'hires', 'flac', 'wav', 'alac', 'aiff', 'ape', 'wv', 'lossy'] as const
 export type LocalAlbumAudioFormat = typeof LOCAL_ALBUM_AUDIO_FORMATS[number]
+export const LOCAL_ALBUM_MASTER_KINDS = ['whole-disc-split', 'whole-disc-unsplit', 'studio-master'] as const
+export type LocalAlbumMasterKind = typeof LOCAL_ALBUM_MASTER_KINDS[number]
 export type LocalAlbumFilter = 'all' | LocalAlbumStatus
 export type LocalAlbumFilterCounts = Readonly<Record<LocalAlbumFilter, number>>
 
@@ -35,6 +37,8 @@ export interface LocalAlbumSummary {
   lyricsPresence?: 'unknown' | 'false' | 'true'
   /** 由组内真实文件扩展名与高解析/DSD标记汇总的音频格式集合，供前端格式筛选使用。 */
   audioFormats?: readonly LocalAlbumAudioFormat[]
+  /** 母带/整轨形态标识：区分已分轨整轨母带、未分轨整轨母带、以及 MASTER/XRCD/K2HD/LPCD/SHM-CD/24K金碟等发烧母带版。 */
+  masterKind?: LocalAlbumMasterKind
   statuses: readonly LocalAlbumStatus[]
 }
 
@@ -155,7 +159,7 @@ function audioFormats(value: unknown): boolean {
   return dense(value, LOCAL_ALBUM_AUDIO_FORMATS.length) && value.every(format => (LOCAL_ALBUM_AUDIO_FORMATS as readonly unknown[]).includes(format)) && new Set(value).size === value.length
 }
 export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary {
-  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'lyricsStats', 'artworkPrepared', 'audioFormats'])) return false
+  if (!closed(value, ['id', 'kind', 'rootId', 'editionId', 'title', 'artists', 'year', 'versionLabel', 'trackCount', 'representativeTrackId', 'revision', 'artworkAvailable', 'statuses'], ['sourceLabel', 'artworkState', 'lyricsPresence', 'lyricsStats', 'artworkPrepared', 'audioFormats', 'masterKind'])) return false
   const stats = value.lyricsStats
   if (stats !== undefined && (!closed(stats,['missing','unchecked','online','checkedAt']) || !natural(stats.missing) || !natural(stats.unchecked)
     || !natural(value.trackCount) || stats.missing + stats.unchecked > value.trackCount || typeof stats.online !== 'boolean'
@@ -169,6 +173,7 @@ export function isLocalAlbumSummary(value: unknown): value is LocalAlbumSummary 
     && typeof value.artworkAvailable === 'boolean' && statuses(value.statuses)
     && (!Object.hasOwn(value, 'artworkPrepared') || typeof value.artworkPrepared === 'boolean')
     && (!Object.hasOwn(value, 'audioFormats') || audioFormats(value.audioFormats))
+    && (!Object.hasOwn(value, 'masterKind') || (LOCAL_ALBUM_MASTER_KINDS as readonly unknown[]).includes(value.masterKind))
     && (!Object.hasOwn(value, 'artworkState') || ['available','missing','unknown','source-unavailable'].includes(String(value.artworkState)))
     && (!Object.hasOwn(value, 'lyricsPresence') || ['unknown', 'false', 'true'].includes(String(value.lyricsPresence)))
     && (value.lyricsPresence === undefined || (value.statuses as unknown[]).includes('missing-lyrics') === (value.lyricsPresence === 'false' || !!stats && stats.online === false && Number(stats.missing) > 0))

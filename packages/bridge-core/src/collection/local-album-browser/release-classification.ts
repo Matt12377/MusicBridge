@@ -1,21 +1,82 @@
 import { createHash } from 'node:crypto'
 import { isLocalCatalogText, isLocalMetadata, type LocalAlbumSummary, type LocalMetadata } from '@music-bridge/contracts'
+import { canonicalNameCandidateKey, cleanAlbumName, extractVersionTokens } from '../../library/local-name-rules.js'
 
 /** 只用于派生视图。发布版本变化时，已持久化的艺人关系也必须重新计算。 */
-export const classificationVersion = 'release-credits-3'
+export const classificationVersion = 'release-credits-4'
 // 索引规则更新不能改变同一目录已有的专辑标识。
 const albumIdentityVersion = 'release-credits-1'
-export const validCredit = (name: string) => !/^[?？�]{2,}$/u.test(name.trim())
+export const validCredit = (name: string) => !/^[?？\uFFFD]{2,}$/u.test(name.trim())
 export type ReleaseEvidence = [relative: string, album: string | null, artist: string | null, owner: string | null,
   track: number | null, disc: number | null, title: string | null, versions: string]
 export interface DirectoryRelease { title: string; owner: string; versions: string }
+export interface MultiDiscInput { directory: string; discNumber: number; rows: ReleaseEvidence[] }
+export interface MultiDiscRelease { title: string; owner: string | null; versions: string }
 const tidy = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const leaf = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 const compilation = /(?:单曲|單曲|新单|散曲|杂曲|大集合|合辑|合輯|群星|群星合集|群星精选|群星精選|各種藝人|多位艺人|\b(?:v[.]?a[.]?|various(?: artists)?|singles?|sampler|compilation|playlist|top\s*\d+|discography)\b)/iu
 const special = /(?:remaster(?:ed)?|deluxe|anniversary|mono|stereo|expanded|special edition|sacd|hi-res|dsd|flac|24bit|16bit|vinyl|gold cd|shm-cd|日版|美版|欧版|港版|台版|黑胶|母带|instrumental|伴奏|重[製制]|豪华|限定|纪念版|\b(?:cd|disc)\s*\d+)/iu
+const strictMasterMarker = /(?:remaster(?:ed)?|deluxe|mono|stereo|sacd|hi-res|dsd|24bit|16bit|gold cd|shm-cd|母带|重[製制]|豪华版)/iu
 const relation = /(?:\b(?:feat(?:uring)?|ft|with|duet)\b|合唱|合奏|合作|[、;；&＆+]|\s[/×x]\s)/iu
+const DISC_FOLDER_RE = /^(?:cd|disc|disk|d|碟|盘|盤)\s*0*([1-9]\d{0,2})$/iu
 const isAd = (s: string) => /(?:https?:\/\/|www\.|\b[\da-z-]+\.(?:com|net|org|cn)\b)/iu.test(s) && /(?:分享|下载|资源|·ÖÏí|^\[|^https?:\/\/)/iu.test(s)
 const valid = (s: string) => !!s && isLocalCatalogText(s) && !isAd(s)
+
+export function parseDiscDirectoryNumber(segment: string): number | null {
+  const cleaned = segment.normalize('NFKC').trim().replace(/[_-]+/gu, ' ').trim()
+  const match = DISC_FOLDER_RE.exec(cleaned)
+  if (!match) return null
+  const num = Number(match[1])
+  return Number.isSafeInteger(num) && num >= 1 && num <= 99 ? num : null
+}
+
+/** 识别明确子碟目录（如 CD1 / Disc 2）并解析其父级发行目录与碟号；不合并根目录直属 CDx 或合辑父目录。 */
+export function releaseParentDirectory(directory: string): { parentDir: string; discNumber: number } | null {
+  const slash = directory.lastIndexOf('/')
+  if (slash <= 0) return null
+  const discNumber = parseDiscDirectoryNumber(directory.slice(slash + 1))
+  if (discNumber === null) return null
+  const parentDir = directory.slice(0, slash)
+  if (!parentDir || compilation.test(leaf(parentDir))) return null
+  return { parentDir, discNumber }
+}
+
+/** 仅用于内部匹配同一发行的展示差异（如“纪录/记录”、“辑/集”、书名号与尾注括号），绝不改变展示原文。 */
+function albumStemKey(value: string, owner?: string): string {
+  const unwrapped = stripDiscSuffix(value)
+    .replace(/[《》〈〉「」『』]/gu, ' ')
+    .replace(/^\s*(?:19|20)\d{2}(?:[.\-/]\d{1,2}(?:[.\-/]\d{1,2})?)?\s*[-–—._]\s*/u, '')
+    .replace(/(?:\s*[(（[【][^()（）[\]【】]{1,48}[)）\]】])+\s*$/gu, '')
+    .trim()
+  const cleaned = cleanAlbumName(unwrapped, owner)
+  return canonicalNameCandidateKey(cleaned)
+    .replace(/纪录/gu, '记录')
+    .replace(/选辑/gu, '选集')
+    .replace(/精选辑/gu, '精选集')
+}
+
+export function stripDiscSuffix(title: string): string {
+  let out = title.trim()
+  // 移除括号内纯碟号，例如 "(CD1)", "[Disc 2]", "（碟1）"
+  out = out.replace(/\s*[(（[【]\s*(?:cd|disc|disk|碟|盘|盤)\s*0*[1-9]\d?\s*[)）\]】]/giu, '')
+  // 移除夹在分隔符中间的碟号，例如 "张国荣精精精选.Disc1.华星" -> "张国荣精精精选.华星"
+  out = out.replace(/([.\s_-]+)(?:cd|disc|disk|碟|盘|盤)\s*0*[1-9]\d?(?=[.\s_(\[（【-]|$)/giu, (_, sep: string) => (sep.includes('.') ? '.' : ' '))
+  // 移除紧贴结尾的碟号，例如 "张国荣告别乐坛演唱会Disc1"
+  out = out.replace(/(?:^|(?<=[\p{L}\p{N})）\]】]))\s*(?:cd|disc|disk|碟|盘|盤)\s*0*[1-9]\d?\s*$/giu, '')
+  out = out.replace(/\.\.+/gu, '.').replace(/\s{2,}/gu, ' ').replace(/^[.\s_-]+|[.\s_-]+$/gu, '')
+  return out || title.trim()
+}
+
+function folderEditionVersions(folderName: string): string[] {
+  // 去掉书名号《》后再提取版次词，避免把整个《专辑名（2010香港特别版）》误识别为一条额外版次标签。
+  const unwrapped = folderName.replace(/[《》〈〉「」『』]/gu, ' ')
+  const tokens = extractVersionTokens(unwrapped, 'album')
+    .filter(token => token.kind === 'edition' && !/^(?:\d+\s*cd|cd\s*\d+|disc\s*\d+|disk\s*\d+|原抓|抓轨|整轨|分轨|无损)$/iu.test(token.raw.trim()))
+    .map(token => token.raw.trim())
+    .filter(Boolean)
+  return [...new Set(tokens)].sort()
+}
+
 export function recoverAdvertisedArtist(relative: string, artist: string, albumArtist?: string | null): string {
   if (!isAd(artist)) return artist
   if (albumArtist && valid(albumArtist) && !compilation.test(albumArtist)) return albumArtist
@@ -35,6 +96,18 @@ export function recoverAdvertisedArtist(relative: string, artist: string, albumA
 export function classifiedAlbumKey(rootId: string, directory: string, title: string): string {
   return 'directory-' + createHash('sha256').update(JSON.stringify([albumIdentityVersion, rootId, directory, title])).digest('hex')
 }
+
+export function isClassifiedAlbumForRelative(
+  album: Pick<LocalAlbumSummary, 'id' | 'rootId' | 'title' | 'editionId'>,
+  relative: string,
+): boolean {
+  if (album.editionId !== null) return false
+  const dir = relative.slice(0, Math.max(0, relative.lastIndexOf('/')))
+  if (album.id === classifiedAlbumKey(album.rootId, dir, album.title)) return true
+  const parentInfo = releaseParentDirectory(dir)
+  return parentInfo !== null && album.id === classifiedAlbumKey(album.rootId, parentInfo.parentDir, album.title)
+}
+
 function ranked(values: string[]) {
   const counts = new Map<string,number>()
   for (const s of values) if (s) counts.set(s, (counts.get(s) ?? 0) + 1)
@@ -47,7 +120,9 @@ function sequence(values: (number | null)[]) {
 export function inferDirectoryRelease(directory: string, rows: ReleaseEvidence[]): DirectoryRelease | null {
   const n = rows.length, folder = leaf(directory)
   if (rows.some(r => r[0].length > 4096) || rows.reduce((size,r) => size + r.reduce<number>((v,x) => v + (typeof x === 'string' ? x.length : 0), 0),0) > 262144) return null
-  if (!folder || n < 4 || n > 200 || compilation.test(folder) || new Set(rows.map(r => r[5] ?? 1)).size > 1) return null
+  const discInfo = releaseParentDirectory(directory)
+  const contextFolder = discInfo ? leaf(discInfo.parentDir) : folder
+  if (!folder || !contextFolder || n < 4 || n > 200 || compilation.test(folder) || compilation.test(contextFolder) || new Set(rows.map(r => r[5] ?? 1)).size > 1) return null
   const names = ranked(rows.map(r => r[1]?.trim() ?? ''))
   if (!names.length || (names.length === 1 && names[0]![1] === n)) return null
   const owners = ranked(rows.map(r => r[3]?.trim() ?? ''))
@@ -77,22 +152,212 @@ export function inferDirectoryRelease(directory: string, rows: ReleaseEvidence[]
     if (fileNumbers.every(Boolean) && new Set(fileNumbers).size !== n) return null
   }
   if (!byTag && rows.some(r => r[4] != null && Number(/^\s*(\d{1,3})\D/u.exec(leaf(r[0]))?.[1]) !== r[4])) return null
-  const inFolder = (s: string) => tidy(s).length >= 3 && tidy(folder).includes(tidy(s))
+
+  const contextFolderTidy = tidy(contextFolder)
+  const inFolder = (s: string) => tidy(s).length >= 3 && contextFolderTidy.includes(tidy(s))
   const [title, hits] = names[0]!
-  if (!valid(title) || hits < 2) return null
-  const fragmented = names.length >= 4 && names.filter(([,count]) => count === 1).length >= Math.ceil(n * 0.25)
+  if (!valid(title)) return null
+
+  // 路径 A-1：同一物理单碟内的标签主体与发行目录名高度一致（≥70%，子碟 ≥60%），
+  // 仅因刮削工具混写了标点差异、简繁变体（纪录/记录）或零散刮削版次后缀（如主打精华版/黑胶版）导致拆卡。
+  const folderStem = albumStemKey(contextFolder, owner)
+  if (folderStem.length >= 4 && (explicit?.[1] === n || primary[1] >= n * 0.8)) {
+    const stemMatches = rows.filter(r => {
+      const raw = r[1]?.trim() ?? ''
+      return raw.length > 0 && albumStemKey(raw, owner) === folderStem
+    })
+    const requiredRatio = discInfo ? 0.6 : 0.7
+    // 若非子碟目录且存在混杂母带/声道/豪华版/SACD 等明确版次冲突（无论来自标题或版本词），仍保持保守不合并。
+    const hasStrictMasterConflict = !discInfo && rows.some(r => {
+      const raw = r[1]?.trim() ?? ''
+      const tokens = r[7] ?? '[]'
+      return (strictMasterMarker.test(raw) || (tokens !== '[]' && strictMasterMarker.test(tokens))) && !strictMasterMarker.test(contextFolder)
+    })
+    if (stemMatches.length >= Math.ceil(n * requiredRatio) && !hasStrictMasterConflict) {
+      const cleanMatching = ranked(
+        stemMatches
+          .filter(r => r[7] === '[]')
+          .map(r => stripDiscSuffix(r[1]!.trim())),
+      )
+      const folderClean = cleanAlbumName(contextFolder, owner)
+      const chosenTitle = cleanMatching[0]?.[0] ?? (valid(folderClean) ? folderClean : stripDiscSuffix(title))
+      if (valid(chosenTitle)) {
+        const editionTokens = folderEditionVersions(contextFolder)
+        return { title: chosenTitle, owner, versions: JSON.stringify(editionTokens) }
+      }
+    }
+  }
+
+  if (hits < 2) return null
+  const singletons = names.filter(([,count]) => count === 1).length
+  const fragmented = names.length >= 4 && singletons >= Math.ceil(n * 0.25)
   const supported = inFolder(title) || (explicit?.[1] === n && primary[1] >= n * 0.6 && hits >= n / 3)
   if (hits < n * 0.75 && !(fragmented && supported && hits >= n * 0.14)) return null
   if (!explicit && !inFolder(title) && primary[1] < n * 0.8) return null
-  // 两套相近版名、重复曲序或相互竞争的发行不能被多数票吞掉。
+
+  // 路径 A-2：高度碎片化的精选/纪念单碟（如 44 首被刮成 34 个散乱原专辑名），过半曲目为孤立原专辑标签，
+  // 且主标签与目录名完全印证、无母带/SACD/重制/豪华版冲突时，归并回该单碟精选集。
+  const highlyFragmentedSingleDisc = names.length >= 8 && singletons >= Math.ceil(n * 0.5) && inFolder(title)
+    && (explicit?.[1] === n || primary[1] >= n * 0.8)
   const stem = (value: string) => tidy(value.replace(/\s*[(（[【].*$/u, '').split(special)[0] ?? '')
   if (names.some(([other,count]) => other !== title && (count >= Math.max(2, hits * 0.7)
     || (special.test(other + ' ' + title) && stem(other) === stem(title))))) return null
+  if (highlyFragmentedSingleDisc) {
+    const versions = rows.find(r => r[1]?.trim() === title)![7]
+    if (rows.some(r => r[1]?.trim() && r[1].trim() !== title && strictMasterMarker.test(r[1]))) return null
+    if (rows.some(r => r[7] !== versions && strictMasterMarker.test(r[7]))) return null
+    return { title, owner, versions }
+  }
   if (rows.some(r => r[1]?.trim() && r[1].trim() !== title && special.test(r[1]))) return null
   const versions = rows.find(r => r[1]?.trim() === title)![7]
   if (rows.some(r => r[7] !== versions)) return null
   return { title, owner, versions }
 }
+
+/**
+ * 方案 B：仅合并同父级发行目录下的兄弟子碟目录（如 CD1/CD2/CD3/CD4、Disc 1/Disc 2）。
+ * 严格要求：同一物理格式、互不重复碟号、各碟主体专辑名一致、无冲突版本标识；
+ * 绝不跨独立发行目录合并（如 2006 [4CD] 与 2010 [3CD] 始终独立）。
+ */
+export function inferMultiDiscRelease(parentDir: string, discs: readonly MultiDiscInput[]): MultiDiscRelease | null {
+  const parentFolder = leaf(parentDir)
+  if (!parentDir || !parentFolder || compilation.test(parentFolder)) return null
+  if (discs.length < 2 || discs.length > 32) return null
+
+  const sortedDiscs = [...discs].sort((a, b) => a.discNumber - b.discNumber || (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0))
+  const seenDiscNumbers = new Set<number>()
+  const allExts = new Set<string>()
+  let totalTracks = 0
+  let totalBytes = 0
+
+  for (const d of sortedDiscs) {
+    if (!Number.isSafeInteger(d.discNumber) || d.discNumber < 1 || d.discNumber > 99) return null
+    if (seenDiscNumbers.has(d.discNumber)) return null
+    seenDiscNumbers.add(d.discNumber)
+    if (!d.rows.length || d.rows.length > 200) return null
+    totalTracks += d.rows.length
+    if (totalTracks > 1000) return null
+    for (const r of d.rows) {
+      if (r[0].length > 4096) return null
+      totalBytes += r.reduce<number>((v, x) => v + (typeof x === 'string' ? x.length : 0), 0)
+      if (totalBytes > 1_048_576) return null
+      const ext = leaf(r[0]).split('.').pop()?.toLowerCase() ?? ''
+      if (ext) allExts.add(ext)
+    }
+  }
+  // 不同音频封装格式（如 WAV + FLAC 或 ISO + DSF）不自动合并。
+  if (allExts.size > 1) return null
+
+  // 推断是否具有单一一致主艺人（多艺人合辑/古典多独奏者则保持 owner=null，保留原始每轨艺人）。
+  const allRows = sortedDiscs.flatMap(d => d.rows)
+  const owners = ranked(allRows.map(r => r[3]?.trim() ?? ''))
+  const artists = ranked(allRows.map(r => r[2]?.trim() ?? ''))
+  let resolvedOwner: string | null = null
+  if (owners.length === 1 && owners[0]![1] >= totalTracks * 0.8 && valid(owners[0]![0]) && validCredit(owners[0]![0]) && !compilation.test(owners[0]![0])) {
+    resolvedOwner = owners[0]![0]
+  } else if (owners.length <= 1 && artists.length > 0 && artists[0]![1] >= totalTracks * 0.8 && valid(artists[0]![0]) && validCredit(artists[0]![0]) && !compilation.test(artists[0]![0])) {
+    resolvedOwner = artists[0]![0]
+  }
+
+  const folderClean = cleanAlbumName(parentFolder, resolvedOwner ?? undefined)
+  const folderStem = albumStemKey(parentFolder, resolvedOwner ?? undefined)
+
+  interface DiscSummary {
+    title: string | null
+    stem: string
+    versions: string[]
+  }
+  const discSummaries: DiscSummary[] = []
+  for (const d of sortedDiscs) {
+    const names = ranked(d.rows.map(r => r[1]?.trim() ?? ''))
+    if (names.length === 0) {
+      // 全碟无专辑标签时允许以父目录名归并
+      discSummaries.push({ title: null, stem: folderStem, versions: [] })
+      continue
+    }
+    if (names.length === 1) {
+      const rawTitle = names[0]![0]
+      if (!valid(rawTitle)) return null
+      const stripped = stripDiscSuffix(rawTitle)
+      const parsedVersions = new Set<string>()
+      for (const r of d.rows) {
+        try {
+          for (const tok of JSON.parse(r[7]) as string[]) {
+            if (!/^(?:cd|disc|disk)\s*\d+$/iu.test(tok.trim())) parsedVersions.add(tok.trim())
+          }
+        } catch { /* ignore */ }
+      }
+      discSummaries.push({
+        title: stripped,
+        stem: albumStemKey(stripped, resolvedOwner ?? undefined),
+        versions: [...parsedVersions].sort(),
+      })
+      continue
+    }
+    // 本碟内部有多个专辑标签：先交给单碟推断（方案 A）核验，若单碟本身都存在冲突则不合并。
+    const plan = inferDirectoryRelease(d.directory, d.rows)
+    if (plan) {
+      const stripped = stripDiscSuffix(plan.title)
+      let planVersions: string[] = []
+      try {
+        planVersions = (JSON.parse(plan.versions) as string[]).filter(tok => !/^(?:cd|disc|disk)\s*\d+$/iu.test(tok.trim()))
+      } catch { /* ignore */ }
+      discSummaries.push({
+        title: stripped,
+        stem: albumStemKey(stripped, resolvedOwner ?? undefined),
+        versions: [...new Set(planVersions)].sort(),
+      })
+      continue
+    }
+    // 极少数 1–3 首附赠碟（如 Bonus CD）全部标签都共享同一主干名时也允许参与合并。
+    if (d.rows.length < 4) {
+      const stems = new Set(d.rows.map(r => albumStemKey(r[1]?.trim() ?? '', resolvedOwner ?? undefined)).filter(Boolean))
+      if (stems.size === 1) {
+        const stripped = stripDiscSuffix(names[0]![0])
+        discSummaries.push({ title: stripped, stem: [...stems][0]!, versions: [] })
+        continue
+      }
+    }
+    return null
+  }
+
+  // 所有子碟必须共享同一个专辑主干名（防止把毫无关系的 CD1/CD2 强行合并）。
+  const nonEmptyStems = new Set(discSummaries.map(s => s.stem).filter(Boolean))
+  if (nonEmptyStems.size > 1) return null
+
+  // 核查跨碟版次是否冲突：允许部分子碟漏写父目录已标注的版本词，但绝不合并互相冲突的两个明确版本（如日版 vs 美版）。
+  const nonEmptyVersionSets = discSummaries.filter(s => s.versions.length > 0).map(s => s.versions)
+  const mergedVersions = new Set<string>(folderEditionVersions(parentFolder))
+  if (nonEmptyVersionSets.length > 1) {
+    const union = new Set<string>(nonEmptyVersionSets.flat())
+    for (const set of nonEmptyVersionSets) {
+      // 若两个子碟各自包含对方完全没有的不同版次词（且非父目录自身版本词），视为版次冲突拒绝合并
+      const extras = set.filter(v => !mergedVersions.has(v))
+      for (const other of nonEmptyVersionSets) {
+        if (other === set) continue
+        const otherSet = new Set(other)
+        const otherExtras = other.filter(v => !mergedVersions.has(v))
+        if (extras.some(v => !otherSet.has(v)) && otherExtras.some(v => !new Set(set).has(v))) {
+          return null
+        }
+      }
+    }
+    for (const v of union) mergedVersions.add(v)
+  } else if (nonEmptyVersionSets.length === 1) {
+    for (const v of nonEmptyVersionSets[0]!) mergedVersions.add(v)
+  }
+
+  const candidateTitles = ranked(discSummaries.map(s => s.title ?? '').filter(Boolean))
+  const finalTitle = candidateTitles[0]?.[0] ?? (valid(folderClean) ? folderClean : parentFolder)
+  if (!valid(finalTitle)) return null
+
+  return {
+    title: finalTitle,
+    owner: resolvedOwner,
+    versions: JSON.stringify([...mergedVersions].sort()),
+  }
+}
+
 // 附加检索关系不改变表演者标签。目录和文件署名交叉印证，
 // 具名团体公演按合集收录，不能把每个成员的歌都署成团体。
 export function missingArtistLink(relative: string, albumArtists: string[]): string | undefined {
@@ -112,13 +377,12 @@ export function missingArtistLink(relative: string, albumArtists: string[]): str
 
 /** 在核对原始事实之后才应用修正，保留明确客串、多人标签和原始详情。 */
 export function releaseTrackMetadata(metadata: LocalMetadata, relative: string, album: Pick<LocalAlbumSummary, 'id' | 'rootId' | 'title' | 'artists' | 'editionId'>): LocalMetadata {
-  const dir = relative.slice(0, Math.max(0, relative.lastIndexOf('/')))
-  const inferred = album.editionId === null && album.id === classifiedAlbumKey(album.rootId, dir, album.title)
+  const inferred = isClassifiedAlbumForRelative(album, relative)
   const next = { ...metadata }
   const artist = metadata.artist ?? ''
   let credit = recoverAdvertisedArtist(relative, artist, metadata.albumArtist)
   if (inferred) {
-    const owner = album.artists[0]
+    const owner = album.artists.length === 1 ? album.artists[0] : undefined
     next.album = album.title
     if (owner && !metadata.albumArtist && !metadata.albumArtists?.length) next.albumArtist = owner
     // 目录能确定专辑归属，不能据此否定独唱嘉宾的原始署名。

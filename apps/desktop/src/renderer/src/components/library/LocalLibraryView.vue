@@ -117,7 +117,8 @@ watch(trackListVisible, visible => { if (visible) readVisibleTrackList() }, { fl
 onMounted(() => {
   if (!props.externalSessionLifecycle) { void model.activate({ deferTrackReads: !!props.browser && !trackListVisible.value }); void props.workspace?.read() }
   if (props.browser) readVisibleTrackList()
-  void props.browser?.activate()
+  // 从艺术家/搜索直达某张专辑详情时，不先抢跑全库封面墙查询，避免阻塞首张专辑曲目读取。
+  void props.browser?.activate(props.albumBackLabel ? { deferGallery: true } : undefined)
   if (props.selectedTrackId && props.selectedTrackId !== model.selectedId) void model.selectTrack(props.selectedTrackId)
   if (visibleSelectedId.value) void nextTick(() => detailHeading.value?.focus({ preventScroll: true }))
 })

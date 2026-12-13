@@ -155,3 +155,127 @@ export function evidenceFor(evidence: ReadonlyMap<string,FileEvidence>, track:st
   const hit=evidence.get(track);
   return hit && hit.asset===asset && hit.revision===revision ? hit : undefined;
 }
+
+export interface FileEvidencePointReader {
+  get(trackId: string): FileEvidence | undefined;
+  close(): void;
+}
+
+/**
+ * 按主键点查单条曲目文件证据（O(log N)），避免每日推荐刷新全表扫描 15 万行阻塞 Core 事件循环。
+ */
+export function openFileEvidencePointReader(storePath: string): FileEvidencePointReader {
+  if (!storePath || storePath === ':memory:') {
+    return { get: () => undefined, close: () => {} };
+  }
+  const file = path.join(path.dirname(storePath), 'library-genre-evidence.v2.sqlite');
+  if (!existsSync(file)) {
+    return { get: () => undefined, close: () => {} };
+  }
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    db.exec('PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;PRAGMA busy_timeout=1000;');
+    const hasStyleSupport = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='style_support_v1'").get(),
+    );
+    const hasAcousticDecisions = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='acoustic_decisions_v1'").get(),
+    );
+    const genreStmt = db.prepare(
+      'SELECT track,asset,revision,genres,has_lyrics,has_art FROM genre_evidence WHERE track = ? AND length(genres) <= 8192',
+    );
+    const styleStmt = hasStyleSupport
+      ? db.prepare('SELECT * FROM style_support_v1 WHERE track = ?')
+      : null;
+    const acousticStmt = hasAcousticDecisions
+      ? db.prepare(
+          "SELECT d.*, v.vector, h.tested, h.agree FROM acoustic_decisions_v1 d " +
+          "JOIN acoustic_vectors_v1 v ON v.track=d.track AND v.asset=d.asset AND v.revision=d.revision " +
+          "AND v.generation=d.generation AND v.purpose='target' AND length(v.vector)=1024 " +
+          "JOIN acoustic_validation_v1 h ON h.generation=d.generation AND h.genre=d.genre WHERE d.track = ?",
+        )
+      : null;
+    let closed = false;
+    return {
+      get(trackId: string): FileEvidence | undefined {
+        if (closed || !trackId) return undefined;
+        try {
+          const row = genreStmt.get(trackId) as Record<string, unknown> | undefined;
+          if (!row) return undefined;
+          const genres: unknown = JSON.parse(String(row.genres));
+          if (!Array.isArray(genres) || genres.length > 64 || genres.some(s => typeof s !== 'string' || s.length > 512 || /[\x00-\x1f]|:\/\//u.test(s))) {
+            return undefined;
+          }
+          const result: FileEvidence = {
+            asset: String(row.asset),
+            revision: String(row.revision),
+            genres,
+            embeddedLyrics: row.has_lyrics === 1,
+            embeddedArt: row.has_art === 1,
+          };
+          if (styleStmt) {
+            try {
+              const s = styleStmt.get(trackId) as Record<string, unknown> | undefined;
+              if (
+                s && result.asset === s.asset && result.revision === s.revision &&
+                isPrimaryGenreCode(s.genre) && (s.source === 'album_evidence' || s.source === 'clap_coreml') &&
+                typeof s.confidence === 'number' && s.confidence >= 0.7 && s.confidence <= 0.89 &&
+                typeof s.observation === 'number' && s.observation >= 1 &&
+                typeof s.identity === 'string' && s.identity.length <= 4096 &&
+                typeof s.relative === 'string' && typeof s.root === 'string'
+              ) {
+                result.style = {
+                  root: s.root,
+                  relative: s.relative,
+                  observation: s.observation,
+                  identity: s.identity,
+                  primaryGenre: s.genre,
+                  source: s.source,
+                  confidence: s.confidence,
+                };
+              }
+            } catch { /* ignore style_support_v1 corruption */ }
+          }
+          if (!result.style && acousticStmt) {
+            try {
+              const r = acousticStmt.get(trackId) as Record<string, unknown> | undefined;
+              if (
+                r && result.asset === r.asset && result.revision === r.revision &&
+                isPrimaryGenreCode(r.genre) && typeof r.generation === 'string' && r.generation &&
+                typeof r.tested === 'number' && Number.isSafeInteger(r.tested) && r.tested >= 50 &&
+                typeof r.agree === 'number' && Number.isSafeInteger(r.agree) && r.agree <= r.tested &&
+                r.agree / r.tested >= (r.genre === 'pop' ? 0.975 : 0.94) &&
+                typeof r.confidence === 'number' && r.confidence >= 0.70 && r.confidence <= 0.84 &&
+                typeof r.relative === 'string' && typeof r.root === 'string' && typeof r.identity === 'string' &&
+                typeof r.observation === 'number' && Number.isSafeInteger(r.observation) && r.observation >= 1 &&
+                r.vector instanceof Uint8Array && createHash('sha256').update(r.vector).digest('hex') === r.digest
+              ) {
+                result.style = {
+                  root: r.root,
+                  relative: r.relative,
+                  observation: r.observation,
+                  identity: r.identity,
+                  primaryGenre: r.genre,
+                  source: 'clap_coreml',
+                  confidence: r.confidence,
+                };
+              }
+            } catch { /* ignore acoustic_decisions_v1 corruption */ }
+          }
+          return result;
+        } catch {
+          return undefined;
+        }
+      },
+      close(): void {
+        if (closed) return;
+        closed = true;
+        try { db?.close(); } catch { /* ignore */ }
+      },
+    };
+  } catch {
+    try { db?.close(); } catch { /* ignore */ }
+    return { get: () => undefined, close: () => {} };
+  }
+}

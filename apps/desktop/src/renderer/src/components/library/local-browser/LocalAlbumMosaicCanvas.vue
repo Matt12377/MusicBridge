@@ -4,7 +4,7 @@ import { desktopArtworkKey } from '../../../../../../../../packages/bridge-core/
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumArtworkWindow, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { localAlbumIdentity } from './presentation.js'
+import { localAlbumIdentity, localAlbumPrimaryBadge, type LocalAlbumBadge } from './presentation.js'
 import { IncrementalMosaicPacker, MOSAIC_GAP_PX, MOSAIC_TILE_SIZES, queryMosaicVisible, type MosaicLayoutResult, type MosaicTile } from './mosaicLayout.js'
 import { mosaicArtworkStore } from './mosaicArtworkStore.js'
 
@@ -819,6 +819,7 @@ interface VisibleRenderItem {
   readonly showRetry: boolean
   readonly canRetry: boolean
   readonly subtitle: string
+  readonly badge: LocalAlbumBadge | null
   readonly titleAttr: string
   readonly ariaLabel: string
 }
@@ -868,6 +869,7 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
     const canRetry = canRead && artwork.status !== 'loading' && (artwork.canRetry || exhaustedError)
 
     const subtitle = album.artists.join('、') || localAlbumIdentity(album)
+    const badge = localAlbumPrimaryBadge(album)
     items.push({
       tile,
       album,
@@ -878,7 +880,8 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
       showRetry,
       canRetry,
       subtitle,
-      titleAttr: `${album.title} · ${subtitle}`,
+      badge,
+      titleAttr: badge ? `${album.title} [${badge.label}] · ${subtitle}` : `${album.title} · ${subtitle}`,
       ariaLabel: `查看 ${album.title}，${localAlbumIdentity(album)}`,
     })
   }
@@ -1077,6 +1080,7 @@ defineExpose({ focusAlbum, refresh })
             @image-error="onImageError(item, $event)"
             @image-load="onImageLoad(item, $event)"
           />
+          <span v-if="!isDenseZoom && item.badge" class="mosaic-tile-badge" :class="`is-${item.badge.tone}`">{{ item.badge.label }}</span>
           <span v-if="!isDenseZoom" class="mosaic-tile-caption">
             <strong :title="item.album.title">{{ item.album.title }}</strong>
             <small>{{ item.subtitle }}</small>
@@ -1096,6 +1100,7 @@ defineExpose({ focusAlbum, refresh })
     <!-- 全景小缩放时底部居中清晰展示当前指向的专辑名称，避免缩放过小导致贴字模糊或误触 -->
     <div v-if="isDenseZoom && hoveredAlbum && !isDragging" class="mosaic-hover-pill" aria-hidden="true">
       <strong>{{ hoveredAlbum.title }}</strong>
+      <span v-if="localAlbumPrimaryBadge(hoveredAlbum)" class="mosaic-pill-badge" :class="`is-${localAlbumPrimaryBadge(hoveredAlbum)!.tone}`">{{ localAlbumPrimaryBadge(hoveredAlbum)!.label }}</span>
       <span>{{ hoveredAlbum.artists.join('、') || localAlbumIdentity(hoveredAlbum) }}</span>
     </div>
 
@@ -1212,6 +1217,31 @@ defineExpose({ focusAlbum, refresh })
 .local-album-mosaic-stage.is-dense-zoom .mosaic-tile-art :deep(.local-album-artwork-error) {
   display: none;
 }
+.mosaic-tile-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 3;
+  max-width: calc(100% - 12px);
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+}
+.mosaic-tile-badge.is-master, .mosaic-pill-badge.is-master { background: rgba(34, 26, 12, 0.84); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.42); }
+.mosaic-tile-badge.is-dsd, .mosaic-pill-badge.is-dsd { background: rgba(28, 22, 48, 0.86); color: #d1c4ff; border: 1px solid rgba(192, 174, 255, 0.42); }
+.mosaic-tile-badge.is-hires, .mosaic-pill-badge.is-hires { background: rgba(24, 30, 38, 0.82); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
+.mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
+.mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
+.mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
 .mosaic-tile-caption {
   position: absolute;
   inset: auto 0 0 0;
@@ -1243,7 +1273,32 @@ defineExpose({ focusAlbum, refresh })
 }
 .local-album-mosaic-stage:not(.is-dragging) .mosaic-tile:hover .mosaic-tile-caption,
 .mosaic-tile:focus-within .mosaic-tile-caption,
-.local-album-mosaic-stage.is-zoomed-in .mosaic-tile-caption {
+.local-album-mosaic-stage.is-zoomed-in .mosaic-tile-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 3;
+  max-width: calc(100% - 12px);
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+}
+.mosaic-tile-badge.is-master, .mosaic-pill-badge.is-master { background: rgba(34, 26, 12, 0.84); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.42); }
+.mosaic-tile-badge.is-dsd, .mosaic-pill-badge.is-dsd { background: rgba(28, 22, 48, 0.86); color: #d1c4ff; border: 1px solid rgba(192, 174, 255, 0.42); }
+.mosaic-tile-badge.is-hires, .mosaic-pill-badge.is-hires { background: rgba(24, 30, 38, 0.82); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
+.mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
+.mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
+.mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+.mosaic-tile-caption {
   opacity: 1;
   transform: translateY(0);
 }
@@ -1374,7 +1429,32 @@ defineExpose({ focusAlbum, refresh })
 
 @media (prefers-reduced-motion: reduce) {
   .mosaic-tile-button,
-  .mosaic-tile-caption {
+  .mosaic-tile-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 3;
+  max-width: calc(100% - 12px);
+  padding: 1.5px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42);
+}
+.mosaic-tile-badge.is-master, .mosaic-pill-badge.is-master { background: rgba(34, 26, 12, 0.84); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.42); }
+.mosaic-tile-badge.is-dsd, .mosaic-pill-badge.is-dsd { background: rgba(28, 22, 48, 0.86); color: #d1c4ff; border: 1px solid rgba(192, 174, 255, 0.42); }
+.mosaic-tile-badge.is-hires, .mosaic-pill-badge.is-hires { background: rgba(24, 30, 38, 0.82); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
+.mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
+.mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
+.mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+.mosaic-tile-caption {
     transition: none !important;
   }
 }

@@ -18,9 +18,27 @@ import type { MousaDaily35PublicApi } from '../../../../preload/api.js'
 import {
   inferHeartSourceKind,
   normalizeHeartEntityId,
+  sanitizeHeartArtists,
+  sanitizeHeartArtworkUrl,
+  sanitizeHeartNonNegInt,
+  sanitizeHeartString,
   type MousaHeartProbe,
   type MousaHeartToggleInput,
 } from '../../mousa-heart-context.js'
+
+function heartIdempotencyKey(entityKey: string, targetLiked: boolean): string {
+  const suffix = `:${targetLiked ? 1 : 0}:${Date.now()}`
+  const prefix = 'ui-heart:'
+  const maxSeed = 160 - prefix.length - suffix.length
+  if (entityKey.length <= maxSeed) return `${prefix}${entityKey}${suffix}`
+  let hash = 0x811c9dc5
+  for (let i = 0; i < entityKey.length; i += 1) {
+    hash ^= entityKey.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  const tag = (hash >>> 0).toString(16).padStart(8, '0')
+  return `${prefix}${entityKey.slice(0, Math.max(1, maxSeed - 9))}:${tag}${suffix}`
+}
 
 const AUDITION_STORAGE_PREFIX = 'mousa.daily35.auditionExcludeMode'
 
@@ -239,21 +257,31 @@ export function useMousaDaily35(
     heartedTitleArtistKeys.value = optimisticTA
 
     try {
+      const cleanEntityId = sanitizeHeartString(sourceEntityId, 256)
+      if (!cleanEntityId) return undefined
+      const cleanTitle = sanitizeHeartString(input.title, 512) ?? '未知曲目'
+      const cleanArtists = sanitizeHeartArtists(input.artists)
+      const cleanAlbum = sanitizeHeartString(input.album, 512)
+      const cleanYear = sanitizeHeartNonNegInt(input.year)
+      const cleanDurationMs = sanitizeHeartNonNegInt(input.durationMs)
+      const cleanVersion = sanitizeHeartString(input.version, 256)
+      const cleanArtworkUrl = sanitizeHeartArtworkUrl(input.artworkUrl)
+      const cleanAudioFormat = sanitizeHeartString(input.audioFormat, 128)
       const result = await api.toggleHeart({
         sourceKind,
-        sourceEntityId,
+        sourceEntityId: cleanEntityId,
         entityLevel: 'track',
         liked: targetLiked,
-        title: input.title,
-        artists: input.artists.length ? [...input.artists] : ['未知艺人'],
-        ...(input.album ? { album: input.album } : {}),
-        ...(input.year ? { year: input.year } : {}),
-        ...(input.durationMs ? { durationMs: input.durationMs } : {}),
-        ...(input.version ? { version: input.version } : {}),
-        ...(input.artworkUrl ? { artworkUrl: input.artworkUrl } : {}),
-        ...(input.audioFormat ? { audioFormat: input.audioFormat } : {}),
+        title: cleanTitle,
+        artists: cleanArtists,
+        ...(cleanAlbum ? { album: cleanAlbum } : {}),
+        ...(cleanYear !== undefined ? { year: cleanYear } : {}),
+        ...(cleanDurationMs !== undefined ? { durationMs: cleanDurationMs } : {}),
+        ...(cleanVersion ? { version: cleanVersion } : {}),
+        ...(cleanArtworkUrl ? { artworkUrl: cleanArtworkUrl } : {}),
+        ...(cleanAudioFormat ? { audioFormat: cleanAudioFormat } : {}),
         ...(targetLiked ? {} : { clearAllSources: true }),
-        idempotencyKey: `ui-heart:${entityKey}:${targetLiked ? 1 : 0}:${Date.now()}`,
+        idempotencyKey: heartIdempotencyKey(entityKey, targetLiked),
       })
 
       if (daily35Issue.value) {
@@ -391,12 +419,10 @@ export function useMousaDaily35(
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
       // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
       const targetClient = await resolveDesktopTargetClient()
-      const [issue] = await Promise.all([
-        api.getIssue({ timeZone, targetClient, ...(forceRefresh ? { refresh: true } : {}) }),
-        loadProfileSummary(),
-      ])
+      const issue = await api.getIssue({ timeZone, targetClient, ...(forceRefresh ? { refresh: true } : {}) })
       daily35Issue.value = issue
       syncAccountDomain(issue.accountDomain)
+      void loadProfileSummary()
     } catch (error) {
       const message = error instanceof Error ? error.message : '读取今日私藏失败'
       const isTransient = /(?:INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(message)

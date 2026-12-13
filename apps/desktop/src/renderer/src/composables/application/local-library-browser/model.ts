@@ -599,7 +599,14 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
     detailGeneration++
     publish({ selectedAlbum: null, tracks: Object.freeze([]), trackTotal: 0, tracksHasMore: false, detailStatus: 'idle', detailLoading: false, detailRefreshing: false, detailLoadingMore: false,
       detailError: '', detailRefreshError: '', detailLoadMoreError: '', detailStale: false, returnTarget: null, ...(restoreScroll && target ? { scrollTop: target.scrollTop } : {}) })
-    if (restoreScroll) scheduleBackground()
+    if (restoreScroll && state.active && !state.loaded && !state.initialLoading) {
+      const generation = galleryGeneration
+      queueMicrotask(() => {
+        if (currentGallery(generation) && !state.selectedAlbum && !state.loaded && !state.initialLoading) void readGallery('initial')
+      })
+    } else if (restoreScroll) {
+      scheduleBackground()
+    }
     return target
   }
   function cancelArtworkRequests(): void {
@@ -970,11 +977,18 @@ export function createLocalAlbumBrowserModel(options: LocalAlbumBrowserOptions) 
       ...(state.selectedAlbum && (!albumKey || state.selectedAlbum.id === albumKey) ? { detailStale: true } : {}) })
     await Promise.all([refresh(), state.selectedAlbum && (!albumKey || state.selectedAlbum.id === albumKey) ? refreshAlbum(true) : Promise.resolve()])
   }
-  async function activate(): Promise<void> {
+  async function activate(activateOptions?: { deferGallery?: boolean }): Promise<void> {
     if (disposed || state.active) return
     publish({ active: true })
-    await Promise.all([state.loaded && options.reuseLoadedOnActivate && !state.stale ? Promise.resolve() : state.loaded ? readGallery('refresh') : readGallery('initial'),
-      state.selectedAlbum && (state.detailStale || state.detailStatus === 'idle') ? readDetail(state.detailStatus === 'idle' ? 'initial' : 'refresh') : Promise.resolve()])
+    const deferGallery = activateOptions?.deferGallery === true
+    await Promise.all([
+      deferGallery || (state.loaded && options.reuseLoadedOnActivate && !state.stale)
+        ? Promise.resolve()
+        : state.loaded ? readGallery('refresh') : readGallery('initial'),
+      state.selectedAlbum && (state.detailStale || state.detailStatus === 'idle')
+        ? readDetail(state.detailStatus === 'idle' ? 'initial' : 'refresh')
+        : Promise.resolve(),
+    ])
     scheduleBackground()
   }
   function deactivate(releaseArtwork = false): void {

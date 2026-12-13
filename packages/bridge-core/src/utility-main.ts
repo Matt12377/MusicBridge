@@ -452,7 +452,7 @@ async function dispatch(
     case 'mousaDaily35.getLocalArtworkBatch': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '本地封面服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['mousaDaily35.getLocalArtworkBatch'];
-      return runtime.mousaDaily35.getLocalArtworkBatch({
+      return runtime.mousaDaily35.getLocalArtworkBatchAsync({
         hashes: p.hashes,
         trackIds: p.trackIds,
       });

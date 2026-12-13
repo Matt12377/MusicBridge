@@ -468,3 +468,30 @@ test('4.1 返回等待渲染时新导航或销毁使旧滚动恢复失效', asyn
     assert.equal(f.navigation.backLabel.value, undefined)
   }
 })
+
+test('7.3.3 艺术家/搜索直达专辑详情：deferGallery 激活不抢跑全库封面墙查询，返回后不误发列表读取', async t => {
+  let galleryQueries = 0
+  const f = fixture(t, {
+    albumApi: {
+      queryAlbums: async request => { galleryQueries++; return albumPage(request) },
+    },
+  })
+  await f.browser.activate({ deferGallery: true })
+  assert.equal(galleryQueries, 0, 'deferGallery 激活不得先发全库封面墙查询阻塞专辑详情')
+  assert.equal(f.browser.snapshot.value.active, true)
+  await f.browser.openAlbumReference({ albumKey: album.id, rootId: album.rootId, revision: album.revision })
+  assert.equal(f.albumReads.length, 1)
+  assert.equal(f.browser.selectedAlbum.value?.id, album.id)
+  assert.equal(galleryQueries, 0)
+  // 立即切离页面再关闭详情，不触发多余封面墙加载
+  f.browser.deactivate()
+  f.browser.closeAlbum()
+  await turn()
+  assert.equal(galleryQueries, 0)
+  // 留在本地曲库页内关闭详情时，自动按需补齐封面墙
+  await f.browser.activate({ deferGallery: true })
+  await f.browser.openAlbumReference({ albumKey: album.id, rootId: album.rootId, revision: album.revision })
+  f.browser.closeAlbum()
+  await turn()
+  assert.equal(galleryQueries, 1)
+})

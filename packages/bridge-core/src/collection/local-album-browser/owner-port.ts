@@ -468,13 +468,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
           logLibraryOperation('cache', 'albums.first-page', cached ? 'hit' : 'miss', { count: page.items.length })
         }
         if (read.purpose !== 'background') {
-          for (const album of page.items) {
-            if (album.kind !== 'source-directory' || !album.representativeTrackId) continue
-            const key = anchorKey(album.rootId, album.id)
-            visibleAnchors.delete(key)
-            visibleAnchors.set(key, album.representativeTrackId)
-            if (visibleAnchors.size > 1024) visibleAnchors.delete(visibleAnchors.keys().next().value!)
-          }
+          rememberVisibleAlbums(page.items)
         }
         emitLocalAlbumNodeTrace('ok'); noteReadTiming('owner.return', 'ok'); return result
       })
@@ -509,9 +503,22 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
     })
   }
   // 只记最近打开的目录专辑定位线索，不缓存权限、音频或曲目事实。
-  // 只保留最近前台页面的定位线索。冷启动命中首页快照时也能定向查曲，成员和版本仍由 SQL 复核。
+  // 只保留最近前台页面的定位线索。冷启动命中首页快照或艺术家/搜索页直进详情时也能定向查曲，成员和版本仍由 SQL 复核。
   const visibleAnchors = new Map<string, string>()
   const anchorKey = (root: string, key: string) => JSON.stringify([root, key])
+  function recordVisibleAnchor(rootId: string, albumKey: string, trackId: string | null | undefined): void {
+    if (!trackId) return
+    const key = anchorKey(rootId, albumKey)
+    visibleAnchors.delete(key)
+    visibleAnchors.set(key, trackId)
+    if (visibleAnchors.size > 2048) visibleAnchors.delete(visibleAnchors.keys().next().value!)
+  }
+  function rememberVisibleAlbums(albums: readonly dto.LocalAlbumSummary[]): void {
+    for (const album of albums) {
+      if (album.kind !== 'source-directory' || !album.representativeTrackId) continue
+      recordVisibleAnchor(album.rootId, album.id, album.representativeTrackId)
+    }
+  }
   let displayed: { key: string; root: string; anchor: string } | undefined
   async function queryAlbumTracks(request: dto.LocalAlbumTrackQuery): Promise<dto.LocalAlbumTrackPage> {
     return protect(async () => {
@@ -580,6 +587,9 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
     return protect(async () => {
       assertRead(read)
       localAlbumPhase('owner.input'); if (!dto.isLocalAlbumArtworkRequest(request)) return invalid()
+      if (read.purpose !== 'background' && request.editionId === null && request.representativeTrackId) {
+        recordVisibleAnchor(request.rootId, request.albumKey, request.representativeTrackId)
+      }
       if (request.refresh !== true && options.readCachedArtwork) {
         const cached = options.readCachedArtwork(request)
         if (cached) {
@@ -679,7 +689,7 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
   function clearObservations(): void { visibleAnchors.clear(); displayed = undefined; queueAuditEpoch = Object.freeze({}); generation++; observations.clear(); pending.clear(); observationSourceRevision = null; observationEpoch++; observationCount = 0; lastRevision = null }
   function invalidate(): void { clearObservations(); if (datasetId) options.repository.privateLocalAlbumArtworkObservations?.removeDataset(datasetId) }
   function invalidateRoot(libraryId:string):void{queueAuditEpoch = Object.freeze({});for(const values of [observations,pending])for(const [key,value]of values)if(value.rootId===libraryId)values.delete(key);observationCount=new Set([...observations.keys(),...pending.keys()]).size;options.repository.privateLocalAlbumArtworkObservations?.removeRoot(libraryId);observationEpoch++;lastRevision=null}
-  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, inspectPlaybackAlbum, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates, warmDesktop, stopDesktop,
+  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, inspectPlaybackAlbum, rememberVisibleAlbums, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates, warmDesktop, stopDesktop,
     getCacheInfo: () => ({ mode: 'sql-paged' as const, revision: lastRevision, observationCount, bytes: Buffer.byteLength(JSON.stringify([...observations.values(), ...pending.values()])) }),
     close() { closedService = true; views = null; clearObservations() },
   }

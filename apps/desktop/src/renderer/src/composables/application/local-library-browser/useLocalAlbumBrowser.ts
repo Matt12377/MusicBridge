@@ -32,9 +32,10 @@ export function useLocalAlbumGallery(options: LocalAlbumBrowserOptions) {
   const browser = useLocalAlbumBrowser(sharedOptions)
   return {
     ...browser,
-    async activate() {
+    async activate(activateOptions?: { deferGallery?: boolean }) {
       const started = performance.now()
-      await browser.activate()
+      await browser.activate(activateOptions)
+      if (activateOptions?.deferGallery) return
       await nextTick()
       if (browser.snapshot.value.active) logLibraryOperation('ui', 'albums.first-screen', browser.loaded.value ? 'complete' : 'error', {
         elapsedMs: Math.max(0, performance.now() - started), count: browser.items.value.length, total: browser.total.value,

@@ -1,4 +1,12 @@
-import { classifiedAlbumKey, inferDirectoryRelease, recoverAdvertisedArtist, type ReleaseEvidence } from './release-classification.js'
+import {
+  classifiedAlbumKey,
+  inferDirectoryRelease,
+  inferMultiDiscRelease,
+  recoverAdvertisedArtist,
+  releaseParentDirectory,
+  type MultiDiscInput,
+  type ReleaseEvidence,
+} from './release-classification.js'
 import type { MobileStructureAlbum, MobileStructureRow, MobileStructurePage } from './mobile-structure.js'
 import { createLocalAlbumArtworkMembershipIssuer } from './artwork-membership-projection.js'
 import { createHash, type Hash } from 'node:crypto'
@@ -11,7 +19,14 @@ import { classifyDirectoryName } from '../../library/local-name-rules.js'
 import { readProjectedLocalMetadata } from '../../library/local-artist-fields.js'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import * as dto from '@music-bridge/contracts'
-import { classifyLocalAlbumTrackFormats, isLocalAlbumPrivateRelative, LocalAlbumReadError } from './grouping.js'
+import {
+  classifyLocalAlbumTrackFormats,
+  isLocalAlbumPrivateRelative,
+  isSplitTrackFilename,
+  isStudioMasterAlbum,
+  isWholeDiscImageFilename,
+  LocalAlbumReadError,
+} from './grouping.js'
 import { LOCAL_ALBUM_SQL_ENVELOPE_MAX_BYTES, LOCAL_ALBUM_SQL_DERIVED_MAX_BYTES, LOCAL_ALBUM_SQL_DERIVED_ALLOCATION_BYTES, LOCAL_ALBUM_SQL_DERIVED_MAX_ITEMS, type LocalAlbumSqlCodec, type LocalAlbumSqlScope, type LocalAlbumSqlSource, type LocalAlbumSqlMemberPage, type LocalAlbumSqlIssuePage, type LocalAlbumSqlIssueReadOptions, type LocalAlbumSqlPageEnvelope, type LocalAlbumSqlMobileQuery, type LocalAlbumSqlMobileRow, type LocalAlbumSqlMobilePage } from './sql-types.js'
 import type { LocalAlbumArtworkReadContext, LocalAlbumGroupMember, LocalAlbumIssue, LocalAlbumTrackFact } from './types.js'
 import type { LocalAlbumSourceMemberRequest, LocalAlbumSourceMemberIdentity, LocalAlbumSourceMemberResult } from './source-member-identity.js'
@@ -170,7 +185,7 @@ const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
 // 超界仍严格保存弃缓存哨兵，不能返回缓存前缀。
 const COMPACT_MAX_GROUPS = 65_536, COMPACT_MAX_BYTES = 64 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 256 * 1024 * 1024
 // 结构格式或分组UDF语义变化时推进此版本；完整实现身份另由已核启动缓存绑定。
-const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v4'
+const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v6'
 interface CompactStartupState {
   schema: 1; implementation: typeof COMPACT_STARTUP_IMPLEMENTATION; scope: string; structureOnly: boolean
   rootId: string | null; bytes: number; digest: string; rows: string[]
@@ -447,6 +462,11 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       typeof versions === 'string' ? JSON.parse(versions) as string[] : null,
     ),
   ))
+  install('mb_album_studio_master', (title, versionLabel, directory) => isStudioMasterAlbum(
+    typeof title === 'string' ? title : null,
+    typeof versionLabel === 'string' ? versionLabel : null,
+    typeof directory === 'string' ? directory : null,
+  ) ? 1 : 0)
   install('mb_album_missing', (title, artist, album) => JSON.stringify((['title','artist','album'] as const).filter((_, index) => !String([title,artist,album][index] ?? '').trim())))
   install('mb_album_sort', value => String(value).normalize('NFKD').toLocaleLowerCase('en').replace(/\d+/gu, raw => { const number = raw.replace(/^0+(?=\d)/u, ''); return `${String(number.length).padStart(6, '0')}:${number}` }))
   const tokenCount = (field: 'title' | 'artist', value: SQLOutputValue): number => typeof value === 'string' && value
@@ -469,6 +489,12 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   install('mb_album_key', memberAlbumKey)
   install('mb_release_plan', (directory, evidence) => {
     const plan = inferDirectoryRelease(String(directory), JSON.parse(String(evidence)) as ReleaseEvidence[])
+    return plan ? JSON.stringify(plan) : null
+  })
+  install('mb_release_parent', directory => releaseParentDirectory(String(directory))?.parentDir ?? null)
+  install('mb_release_disc', directory => releaseParentDirectory(String(directory))?.discNumber ?? null)
+  install('mb_multidisc_plan', (parentDir, discsJson) => {
+    const plan = inferMultiDiscRelease(String(parentDir), JSON.parse(String(discsJson)) as MultiDiscInput[])
     return plan ? JSON.stringify(plan) : null
   })
   install('mb_release_key', (root, directory, title) => classifiedAlbumKey(String(root), String(directory), String(title)))
@@ -504,11 +530,35 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (row && asset?.libraryRootId === cue.libraryRootId && typeof row.relative === 'string' && isLocalAlbumPrivateRelative(row.relative)) physical.add(parent(row.relative)); else unknown = true
       if (!root || !asset || root.id !== cue.libraryRootId || ref.sourceRootId !== cue.sourceRootId || root.sourceRootId !== ref.sourceRootId || root.revision !== ref.rootRevision || row!.relative !== ref.relative || asset.fileRevision !== ref.fileRevision || asset.locationRevision !== ref.locationRevision || scan?.signature !== ref.signature) current = false }
     const ids = result?.tracks.map(item => item.assetReference.assetId) ?? []
+    const uniqueIds = [...new Set(ids)]
     // 所有引用资产都已在当前库核出真实物理目录时，即使根/文件修订已变(unresolved)，其影响目录闭包仍完全确定；仅缺资产/未知目录才标 unknown，陈旧引用单记 stale。
     if (ids.length && !physical.size) unknown = true
     const stale = ids.length > 0 && !current
     const directory = parent(cue.item.relative)
-    return { rootId: cue.libraryRootId, directory, physical, unknown, stale, payload: JSON.stringify({ rootId: cue.libraryRootId, directory, relative: cue.item.relative, revision: hash(cue), status: cue.item.outcome === 'rejected' ? 'failed' : current ? 'ready' : 'unresolved', audioAssetIds: [...new Set(ids)], alreadySplit: current && ids.length > 0 && new Set(ids).size === ids.length }) }
+    let alreadySplit = current && ids.length > 0 && uniqueIds.length === ids.length
+    let wholeDiscMaster = false
+    // 同目录整轨母带已切分识别：当单文件多轨 CUE 指向非曲序命名的整轨镜像，且同目录已存在 >= ceil(N*0.8) 个曲序分轨音频时，不再误报为未分轨。
+    if (current && ids.length >= 2 && uniqueIds.length === 1 && physical.size === 1) {
+      const imgAssetId = uniqueIds[0]!
+      const imgDir = [...physical][0]!
+      const imgRel = previous?.id === imgAssetId && typeof previous.value.row?.relative === 'string' ? previous.value.row.relative : ''
+      if (imgRel && imgDir === directory && isWholeDiscImageFilename(basename(imgRel))) {
+        wholeDiscMaster = true
+        const siblingRows = directory === ''
+          ? statement("SELECT relative FROM local_catalog_assets WHERE root_id=? AND instr(relative,'/')=0 AND id<>?").all(cue.libraryRootId, imgAssetId)
+          : statement("SELECT relative FROM local_catalog_assets WHERE root_id=? AND relative>=? AND relative<? AND instr(substr(relative,?),'/')=0 AND id<>?").all(
+              cue.libraryRootId, `${directory}/`, `${directory}0`, directory.length + 2, imgAssetId,
+            )
+        let splitSiblings = 0
+        for (const sib of siblingRows) {
+          if (typeof sib.relative === 'string' && isSplitTrackFilename(basename(sib.relative))) splitSiblings++
+        }
+        if (splitSiblings >= Math.max(2, Math.ceil(ids.length * 0.8))) {
+          alreadySplit = true
+        }
+      }
+    }
+    return { rootId: cue.libraryRootId, directory, physical, unknown, stale, payload: JSON.stringify({ rootId: cue.libraryRootId, directory, relative: cue.item.relative, revision: hash(cue), status: cue.item.outcome === 'rejected' ? 'failed' : current ? 'ready' : 'unresolved', audioAssetIds: uniqueIds, alreadySplit, wholeDiscMaster }) }
   }
   install('mb_album_cue_row', (rowId, raw) => {
     const saved = operationCue ?? cueSnapshots.get(db)
@@ -544,11 +594,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   aggregate('mb_album_hash', 'hash'); aggregate('mb_album_artists', 'artists'); aggregate('mb_album_consensus', 'consensus'); aggregate('mb_album_versions', 'versions'); aggregate('mb_album_formats', 'formats')
   let projection = source.projectionSql
   const directoryGuard = (column: string): string => `(@hintDirectory IS NULL OR mb_album_parent(${column})=@hintDirectory)`
-  function directorySql(text: string, directory: string): string {
-    // SQL内置BINARY范围只选直属文件；length/substr同用SQLite字符计数，兼容中文及非BMP目录。
+  function directorySql(text: string, directory: string, subtree = false): string {
+    // SQL内置BINARY范围只选直属文件；多碟合并子树范围同时涵盖父目录及其子碟目录。
     for (const column of ['a.relative', 'c.relative', 'relative']) text = text.replaceAll(directoryGuard(column), directory === ''
       ? `instr(${column},'/')=0`
-      : `(${column}>=@hintPrefix AND ${column}<@hintUpper AND instr(substr(${column},length(@hintPrefix)+1),'/')=0)`)
+      : subtree
+        ? `(${column}>=@hintPrefix AND ${column}<@hintUpper)`
+        : `(${column}>=@hintPrefix AND ${column}<@hintUpper AND instr(substr(${column},length(@hintPrefix)+1),'/')=0)`)
+    if (subtree && directory !== '') {
+      text = text.replaceAll("(@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory)",
+        "(@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory OR (json_extract(value,'$.directory')>=@hintPrefix AND json_extract(value,'$.directory')<@hintUpper))")
+    }
     return rootScopedSql(text)
   }
   function rootScopedSql(text: string): string {
@@ -677,26 +733,59 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       GROUP BY s.root_id,s.directory
       HAVING max(EXISTS(SELECT 1 FROM local_catalog_edition_tracks et WHERE et.track_id=s.id AND json_extract(et.data,'$.active')=1))=0
         AND max(EXISTS(SELECT 1 FROM local_catalog_overrides ov WHERE ov.track_id=s.id))=0),
-    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,r.plan,
-      CASE WHEN r.plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,s.directory,json_extract(r.plan,'$.title'))
+    multidisc_dirs AS MATERIALIZED(
+      SELECT root_id,directory,mb_release_parent(directory) release_parent,mb_release_disc(directory) release_disc
+      FROM scan_evidence
+      WHERE directory<>'' AND coalesce(mb_album_organization(root_id),'catalog')='catalog'
+        AND mb_release_parent(directory) IS NOT NULL
+      GROUP BY root_id,directory
+      HAVING count(*) BETWEEN 1 AND 200
+        AND max(EXISTS(SELECT 1 FROM local_catalog_edition_tracks et WHERE et.track_id=scan_evidence.id AND json_extract(et.data,'$.active')=1))=0
+        AND max(EXISTS(SELECT 1 FROM local_catalog_overrides ov WHERE ov.track_id=scan_evidence.id))=0
+        AND sum(length(relative)+length(coalesce(raw_album,''))+length(coalesce(effective_artist,''))+
+          length(coalesce(release_owner,''))+length(coalesce(release_title,''))+length(versions))<=262144),
+    multidisc_parents AS MATERIALIZED(
+      SELECT root_id,release_parent FROM multidisc_dirs
+      GROUP BY root_id,release_parent
+      HAVING count(*) BETWEEN 2 AND 32 AND count(DISTINCT release_disc)=count(*)),
+    multidisc_dir_evidence AS MATERIALIZED(
+      SELECT d.root_id,d.release_parent,d.directory,d.release_disc,
+        json_group_array(json_array(s.relative,s.raw_album,s.effective_artist,s.release_owner,s.source_track,s.source_disc,s.release_title,s.versions)) evidence
+      FROM multidisc_parents p
+      JOIN multidisc_dirs d ON d.root_id=p.root_id AND d.release_parent=p.release_parent
+      JOIN scan_evidence s ON s.root_id=d.root_id AND s.directory=d.directory
+      GROUP BY d.root_id,d.release_parent,d.directory,d.release_disc),
+    multidisc_plans AS MATERIALIZED(
+      SELECT root_id,release_parent,
+        mb_multidisc_plan(release_parent,json_group_array(json_object('directory',directory,'discNumber',release_disc,'rows',json(evidence)))) multi_plan
+      FROM multidisc_dir_evidence
+      GROUP BY root_id,release_parent),
+    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,r.plan,mp.multi_plan,mp.release_parent multi_parent,
+      CASE WHEN mp.multi_plan IS NOT NULL AND l.edition_id IS NULL THEN mp.release_parent ELSE s.directory END album_directory,
+      CASE WHEN mp.multi_plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,mp.release_parent,json_extract(mp.multi_plan,'$.title'))
+        WHEN r.plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,s.directory,json_extract(r.plan,'$.title'))
         ELSE mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) END album_key,
       ${selectedRevision} selected_revision,
-      CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.disc') ELSE s.source_disc END disc,
+      CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.disc')
+        WHEN mp.multi_plan IS NOT NULL THEN mb_release_disc(s.directory)
+        ELSE s.source_disc END disc,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.trackNumber') ELSE s.source_track END track_number,
       json_extract(l.data,'$.sequence') relation_sequence
       FROM scan_evidence s LEFT JOIN release_plans r ON r.root_id=s.root_id AND r.directory=s.directory
+      LEFT JOIN multidisc_plans mp ON mp.root_id=s.root_id AND mp.release_parent=mb_release_parent(s.directory) AND mp.multi_plan IS NOT NULL
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
-    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,sort_relative,raw_album,
-      CASE WHEN plan IS NOT NULL THEN json_extract(plan,'$.owner')
+    member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,album_directory,sort_relative,raw_album,
+      CASE WHEN multi_plan IS NOT NULL AND json_extract(multi_plan,'$.owner') IS NOT NULL THEN json_extract(multi_plan,'$.owner')
+        WHEN multi_plan IS NULL AND plan IS NOT NULL THEN json_extract(plan,'$.owner')
         WHEN instr(effective_artist,'.')>0 THEN mb_release_artist(relative,effective_artist,release_owner)
         ELSE effective_artist END effective_artist,
-      coalesce(json_extract(plan,'$.title'),effective_album) effective_album,effective_year,
-      coalesce(json_extract(plan,'$.versions'),versions) versions,
+      coalesce(json_extract(multi_plan,'$.title'),json_extract(plan,'$.title'),effective_album) effective_album,effective_year,
+      coalesce(json_extract(multi_plan,'$.versions'),json_extract(plan,'$.versions'),versions) versions,
       mb_album_track_formats(relative,raw_album,versions) audio_formats,
       relation_id,edition_id,album_key,disc,track_number,relation_sequence,track_named_audio,lyrics_presence,lyrics_checked,
       coalesce(selected_revision IS NOT NULL OR json_extract(scan_json,'$.outcome')='accepted' AND json_extract(scan_json,'$.assetId')=asset_record_id AND json_extract(scan_json,'$.trackId')=id AND json_extract(scan_json,'$.embedded')=1,0) has_artwork,
       mb_album_fact_digest(json_array(source_digest,json(relation_data),selected_revision,json(scan_json))) member_digest FROM prepared),
-    members AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,raw_album,effective_artist,effective_album,effective_year,versions,audio_formats,
+    members AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,album_directory,raw_album,effective_artist,effective_album,effective_year,versions,audio_formats,
       relation_id,edition_id,album_key,disc,track_number,track_named_audio,has_artwork,member_digest,lyrics_presence,lyrics_checked,
       ROW_NUMBER() OVER(PARTITION BY album_key ORDER BY coalesce(disc,1000001),coalesce(track_number,1000001),coalesce(relation_sequence,1000001),sort_relative,id) sequence FROM member_evidence),
     directories AS(SELECT root_id,directory,count(DISTINCT album_key) n,max(edition_id IS NOT NULL) has_edition,min(album_key) only_key FROM members GROUP BY root_id,directory),
@@ -704,16 +793,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     rejected AS(SELECT json_extract(payload,'$.rootId') root_id,${eventDirectory("json_extract(payload,'$.rootId')","mb_album_parent(json_extract(payload,'$.relative'))")} directory,json_extract(payload,'$.relative') relative,json_extract(payload,'$.revision') revision,json_extract(payload,'$.metadataFailed') metadata_issue FROM scan_files WHERE json_extract(payload,'$.outcome')='rejected'),
     cue_facts AS MATERIALIZED(${cues}),
     cue_members AS(SELECT DISTINCT json_extract(c.payload,'$.rootId') root_id,${organized ? "CASE WHEN mb_album_organization(m.root_id) IN ('artist','album') THEN m.directory ELSE json_extract(c.payload,'$.directory') END" : "json_extract(c.payload,'$.directory')"} directory,m.album_key,c.payload FROM cue_facts c CROSS JOIN json_each(c.payload,'$.audioAssetIds') a CROSS JOIN members m WHERE m.root_id=json_extract(c.payload,'$.rootId') AND m.asset_record_id=a.value),
+    cue_whole_disc_assets AS(SELECT m.album_key,count(DISTINCT m.id) whole_disc_tracks,max(coalesce(json_extract(c.payload,'$.alreadySplit'),0)) has_split_whole_disc FROM cue_facts c CROSS JOIN json_each(c.payload,'$.audioAssetIds') a JOIN members m ON m.root_id=json_extract(c.payload,'$.rootId') AND m.asset_record_id=a.value WHERE coalesce(json_extract(c.payload,'$.wholeDiscMaster'),0)=1 GROUP BY m.album_key),
     cue_fallback AS(SELECT json_extract(c.payload,'$.rootId') root_id,${eventDirectory("json_extract(c.payload,'$.rootId')","json_extract(c.payload,'$.directory')")} directory,c.payload FROM cue_facts c WHERE NOT EXISTS(SELECT 1 FROM cue_members x WHERE x.payload=c.payload)),
     fallback_events AS(SELECT root_id,directory,revision,metadata_issue,0 cue_unsplit,0 name_failed,CASE WHEN metadata_issue THEN json_object('kind','metadata-read-failed','relative',relative) ELSE NULL END issue_json FROM rejected
       UNION ALL SELECT root_id,directory,json_extract(payload,'$.revision'),0,NOT json_extract(payload,'$.alreadySplit'),0,json_object('kind','cue','relative',json_extract(payload,'$.relative'),'status',json_extract(payload,'$.status')) FROM cue_fallback),
     directory_events AS(SELECT f.root_id,f.directory,CASE WHEN d.n=1 AND d.has_edition=0 THEN d.only_key ELSE mb_album_key(f.root_id,NULL,f.directory,'','[]') END album_key,f.revision,f.metadata_issue,f.cue_unsplit,f.name_failed,f.issue_json FROM fallback_events f LEFT JOIN directories d ON d.root_id=f.root_id AND d.directory=f.directory),
     names AS(SELECT json_extract(value,'$.rootId') root_id,${eventDirectory("json_extract(value,'$.rootId')","json_extract(value,'$.directory')")} directory,json_extract(value,'$.revision') revision FROM json_each(@names) WHERE json_extract(value,'$.state')='failed' AND mb_album_root(json_extract(value,'$.rootId'))=1
       AND (@root IS NULL OR json_extract(value,'$.rootId')=@root) AND (@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory)),
-    name_events AS(SELECT DISTINCT n.root_id,n.directory,m.album_key,n.revision,0 metadata_issue,0 cue_unsplit,1 name_failed,json_object('kind','name-enhancement-failed','revision',n.revision) issue_json FROM names n JOIN members m ON m.root_id=n.root_id AND m.directory=n.directory
-      UNION ALL SELECT n.root_id,n.directory,mb_album_key(n.root_id,NULL,n.directory,'','[]'),n.revision,0,0,1,json_object('kind','name-enhancement-failed','revision',n.revision) FROM names n WHERE NOT EXISTS(SELECT 1 FROM members m WHERE m.root_id=n.root_id AND m.directory=n.directory)),
+    name_events AS(SELECT DISTINCT n.root_id,n.directory,m.album_key,n.revision,0 metadata_issue,0 cue_unsplit,1 name_failed,json_object('kind','name-enhancement-failed','revision',n.revision) issue_json FROM names n JOIN members m ON m.root_id=n.root_id AND (m.directory=n.directory OR m.album_directory=n.directory)
+      UNION ALL SELECT n.root_id,n.directory,mb_album_key(n.root_id,NULL,n.directory,'','[]'),n.revision,0,0,1,json_object('kind','name-enhancement-failed','revision',n.revision) FROM names n WHERE NOT EXISTS(SELECT 1 FROM members m WHERE m.root_id=n.root_id AND (m.directory=n.directory OR m.album_directory=n.directory))),
     events AS(SELECT * FROM directory_events UNION ALL SELECT root_id,directory,album_key,json_extract(payload,'$.revision'),0,NOT json_extract(payload,'$.alreadySplit'),0,json_object('kind','cue','relative',json_extract(payload,'$.relative'),'status',json_extract(payload,'$.status')) FROM cue_members UNION ALL SELECT * FROM name_events),
-    seeds AS(SELECT album_key,root_id,edition_id,CASE WHEN edition_id IS NULL THEN directory ELSE NULL END directory,mb_album_trim(raw_album) raw_album FROM members UNION ALL SELECT album_key,root_id,NULL,directory,'' FROM events),
+    seeds AS(SELECT album_key,root_id,edition_id,CASE WHEN edition_id IS NULL THEN album_directory ELSE NULL END directory,mb_album_trim(raw_album) raw_album FROM members UNION ALL SELECT album_key,root_id,NULL,directory,'' FROM events),
     identities AS(SELECT album_key,root_id,max(edition_id) edition_id,CASE WHEN max(edition_id) IS NOT NULL THEN NULL ELSE min(directory) END directory,max(raw_album) raw_album FROM seeds GROUP BY album_key),
     member_summary AS(SELECT album_key,count(*) track_count,count(DISTINCT id) distinct_tracks,mb_album_artists(effective_artist ORDER BY sequence) artists,mb_album_consensus(effective_album) album_title,mb_album_consensus(effective_year) year,mb_album_versions(versions ORDER BY sequence) version_label,mb_album_formats(audio_formats) audio_formats,max(has_artwork) has_artwork,max(track_named_audio) track_named_audio,CASE WHEN max(lyrics_presence=1)=1 THEN 1 ELSE min(lyrics_presence) END lyrics_presence,sum(lyrics_presence=1) missing_tracks,sum(lyrics_presence=0) unchecked_tracks,max(lyrics_checked) checked_at,
       min(CASE WHEN sequence=1 THEN id END) representative_track_id,mb_album_hash(member_digest ORDER BY sequence) fingerprint FROM members GROUP BY album_key),
@@ -722,6 +812,14 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       CASE WHEN i.edition_id IS NOT NULL THEN json_extract(ed.data,'$.title') WHEN mb_album_organization(i.root_id)='album' THEN coalesce(m.album_title,nullif(mb_album_root_name(i.root_id),''),'来源目录') WHEN i.directory='' THEN CASE WHEN coalesce(m.track_count,0)>0 THEN '散落音频' ELSE '根目录待处理记录' END ELSE coalesce(m.album_title,CASE WHEN mb_album_organization(i.root_id)='artist' THEN NULL ELSE nullif(i.raw_album,'') END,nullif(mb_album_basename(i.directory),''),'来源目录') END title,m.year,
       coalesce(nullif(json_extract(ed.data,'$.edition'),''),m.version_label) version_label,
       coalesce(m.audio_formats,'[]') audio_formats,
+      CASE WHEN coalesce(e.cue_unsplit,0)=1 AND coalesce(m.track_count,0)>0 THEN 'whole-disc-unsplit'
+        WHEN coalesce(w.whole_disc_tracks,0)>0 AND coalesce(w.whole_disc_tracks,0)=coalesce(m.track_count,0) AND coalesce(w.has_split_whole_disc,0)=1 THEN 'whole-disc-split'
+        WHEN mb_album_studio_master(
+          CASE WHEN i.edition_id IS NOT NULL THEN json_extract(ed.data,'$.title') WHEN mb_album_organization(i.root_id)='album' THEN coalesce(m.album_title,nullif(mb_album_root_name(i.root_id),''),'来源目录') WHEN i.directory='' THEN CASE WHEN coalesce(m.track_count,0)>0 THEN '散落音频' ELSE '根目录待处理记录' END ELSE coalesce(m.album_title,CASE WHEN mb_album_organization(i.root_id)='artist' THEN NULL ELSE nullif(i.raw_album,'') END,nullif(mb_album_basename(i.directory),''),'来源目录') END,
+          coalesce(nullif(json_extract(ed.data,'$.edition'),''),m.version_label),
+          i.directory
+        )=1 THEN 'studio-master'
+        ELSE NULL END master_kind,
       coalesce(m.has_artwork,0) source_has_artwork,coalesce(e.metadata_issue,0) metadata_issue,coalesce(e.cue_unsplit,0) cue_unsplit,coalesce(e.name_failed,0) name_failed,
       mb_album_digest(json_array(i.album_key,i.root_id,mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,mb_album_organization_revision(i.root_id))) artwork_source_revision,
       i.directory='' AND coalesce(m.track_count,0)>0 AND coalesce(mb_album_organization(i.root_id),'')<>'album' loose_audio,coalesce(m.track_named_audio,0) track_named_audio,
@@ -730,7 +828,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       coalesce(m.missing_tracks,0) missing_tracks,coalesce(m.unchecked_tracks,0) unchecked_tracks,m.checked_at checked_at,
       m.representative_track_id,${membership} membership_digest,
       mb_album_digest(CASE WHEN mb_album_organization_revision(i.root_id) IS NULL THEN json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision) ELSE json_array(mb_album_root_view(i.root_id),json(ed.data),m.fingerprint,e.fingerprint,m.lyrics_presence,@lyricsRevision,mb_album_organization_revision(i.root_id)) END) revision,
-      mb_album_root_label(i.root_id) source_label,mb_album_online(i.root_id) online FROM identities i LEFT JOIN local_catalog_editions ed ON ed.id=i.edition_id LEFT JOIN member_summary m ON m.album_key=i.album_key LEFT JOIN event_summary e ON e.album_key=i.album_key)
+      mb_album_root_label(i.root_id) source_label,mb_album_online(i.root_id) online FROM identities i LEFT JOIN local_catalog_editions ed ON ed.id=i.edition_id LEFT JOIN member_summary m ON m.album_key=i.album_key LEFT JOIN event_summary e ON e.album_key=i.album_key LEFT JOIN cue_whole_disc_assets w ON w.album_key=i.album_key)
   `
   const factsSql = buildFactsSql(membershipSql)
   const artworkOverlay = (base: string, where = '1'): string => `artwork_observations AS(SELECT json_extract(value,'$.albumKey') album_key,json_extract(value,'$.rootId') root_id,json_extract(value,'$.state') state FROM json_each(@artwork)),
@@ -939,15 +1037,18 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     if (Number(row.track_count) !== Number(row.distinct_tracks)) return unavailable()
     const available = Number(row.has_artwork) === 1, artworkState = available ? 'available' : Number(row.online) !== 1 ? 'source-unavailable' : Number(row.missing_artwork) === 1 ? 'missing' : 'unknown'
     const audioFormats = typeof row.audio_formats === 'string' ? JSON.parse(row.audio_formats) as dto.LocalAlbumAudioFormat[] : []
+    const masterKind = typeof row.master_kind === 'string' && (dto.LOCAL_ALBUM_MASTER_KINDS as readonly string[]).includes(row.master_kind)
+      ? row.master_kind as dto.LocalAlbumMasterKind : undefined
     const value: dto.LocalAlbumSummary = { id: String(row.album_key), kind: row.edition_id === null ? 'source-directory' : 'edition', rootId: String(row.root_id), editionId: row.edition_id === null ? null : String(row.edition_id), title: dto.isLocalCatalogText(row.title) ? row.title : '来源目录', artists: JSON.parse(String(row.artists)), year: row.year === null ? null : String(row.year), versionLabel: row.version_label === null ? null : String(row.version_label), sourceLabel: dto.isLocalCatalogText(row.source_label) ? row.source_label : '本地来源', trackCount: Number(row.track_count), representativeTrackId: row.representative_track_id === null ? null : String(row.representative_track_id), revision: String(row.revision), artworkAvailable: available, artworkState,
       lyricsStats: {missing: Number(row.missing_tracks), unchecked: Number(row.unchecked_tracks), online: Number(row.online) === 1, checkedAt: typeof row.checked_at === 'string' ? row.checked_at : null},
       lyricsPresence: Number(row.lyrics_presence) === 2 ? 'true' : Number(row.lyrics_presence) === 1 ? 'false' : 'unknown',
       ...(audioFormats.length ? { audioFormats } : {}),
+      ...(masterKind ? { masterKind } : {}),
       statuses: statuses.filter((_, index) => Number(row[statusColumns[index]!]) === 1) }
     if (!dto.isLocalAlbumSummary(value)) return unavailable(); return value
   }
   install('mb_album_page_item', raw => JSON.stringify(summary(JSON.parse(String(raw)) as Record<string, unknown>)))
-  const publicSummaryColumns = ['album_key','edition_id','root_id','title','artists','year','version_label','audio_formats','source_label','track_count','distinct_tracks','representative_track_id','revision','online','lyrics_presence','missing_tracks','unchecked_tracks','checked_at',...statusColumns]
+  const publicSummaryColumns = ['album_key','edition_id','root_id','title','artists','year','version_label','audio_formats','master_kind','source_label','track_count','distinct_tracks','representative_track_id','revision','online','lyrics_presence','missing_tracks','unchecked_tracks','checked_at',...statusColumns]
   const pageFactJoins = `JOIN source_metadata m ON m.id=p.id JOIN local_catalog_tracks t ON t.id=p.id JOIN local_catalog_assets a ON a.id=t.asset_id LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id ${selection}`
   const memberIndexColumns = ['id','asset_record_id','root_id','album_key','relation_id','directory','disc','track_number','sequence','cue_member','has_artwork',...(organized ? ['name_failed_member'] : [])]
   const cueMember = `EXISTS(SELECT 1 FROM cue_members c JOIN json_each(c.payload,'$.audioAssetIds') a WHERE c.album_key=p.album_key AND a.value=p.asset_record_id AND NOT json_extract(c.payload,'$.alreadySplit'))
@@ -1063,6 +1164,29 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     const ids = directory !== undefined ? snapshot.directories.get(groupIdentity(rootId!, directory)) ?? []
       : rootId === null ? [...snapshot.payloads.keys()] : snapshot.rootRows.get(rootId) ?? []
     return `[${ids.map(id => snapshot.payloads.get(id)!).join(',')}]`
+  }
+  function hasUnsafeSubtreeCue(snapshot: CueSnapshot, rootId: string, parentDir: string): boolean {
+    const prefix = parentDir + '/'
+    for (const key of snapshot.unsafe) {
+      const [r, dir] = JSON.parse(key) as [string, string]
+      if (r === rootId && (dir === parentDir || dir.startsWith(prefix))) return true
+    }
+    return false
+  }
+  function packSubtreeCues(snapshot: CueSnapshot, rootId: string, parentDir: string): string {
+    const prefix = parentDir + '/'
+    const seen = new Set<number>(), payloads: string[] = []
+    for (const [key, list] of snapshot.directories) {
+      const [r, dir] = JSON.parse(key) as [string, string]
+      if (r !== rootId || (dir !== parentDir && !dir.startsWith(prefix))) continue
+      for (const id of list) {
+        if (seen.has(id)) continue
+        seen.add(id)
+        const payload = snapshot.payloads.get(id)
+        if (payload) payloads.push(payload)
+      }
+    }
+    return `[${payloads.join(',')}]`
   }
   function cueBindings(rootId: string | null) {
     const selectedRoot = coverageRoot(rootId), snapshot = currentCues(rootId)
@@ -1310,7 +1434,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     for(const item of path.directories){
       const view=roots.get(item.rootId),role=organizations.get(item.rootId)?.role??null
       if(!view||view.root.sourceRootId!==item.sourceRootId||view.root.revision!==item.rootRevision
-        ||role!==null&&role!=='catalog'||previous.rootId!==null&&previous.rootId!==item.rootId)return false
+        ||role!==null&&role!=='catalog'||previous.rootId!==null&&previous.rootId!==item.rootId
+        ||releaseParentDirectory(item.directory)!==null)return false
       dirty.set(groupIdentity(item.rootId,item.directory),item);rootIds.add(item.rootId)
     }
     // 扫描本身不编辑发行关系；任何现存发行或组织分组均保守回原root全集。
@@ -1389,7 +1514,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     assertReadActive()
     directoryHints.set(db, saved)
   }
-  function currentHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId'>): { directory: string; cuePayloads: string } | null {
+  function currentHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId'>): { directory: string; subtree?: boolean; cuePayloads: string } | null {
     const saved = directoryHints.get(db), key = groupIdentity(request.rootId, request.albumKey), hint = saved?.entries.get(key)
     const role = organizations.get(request.rootId)?.role ?? null
     if (!hint || request.editionId !== null || role !== null && role !== 'catalog'
@@ -1401,7 +1526,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return { directory: hint.directory, cuePayloads: packCues(cue, request.rootId, hint.directory) }
   }
   /** 冷读只借当前代表成员证明位置；原目录全集SQL仍重算组、修订、选图和全部事件。 */
-  function coldArtworkHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId' | 'representativeTrackId'>): { directory: string; cuePayloads: string } | null {
+  function coldArtworkHint(request: Pick<dto.LocalAlbumArtworkRequest, 'albumKey' | 'rootId' | 'editionId' | 'representativeTrackId'>, allowClassified = false): { directory: string; subtree?: boolean; cuePayloads: string } | null {
     assertReadActive()
     const role = organizations.get(request.rootId)?.role ?? null, root = roots.get(request.rootId)?.root
     if (!root || request.editionId !== null || !request.representativeTrackId || role !== null && role !== 'catalog' || !source.sourceLookup) return null
@@ -1417,15 +1542,29 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     const versions = [...new Set(versionTokens.filter(token => token.source === 'album'
       && (token.kind === 'edition' || token.kind === 'format')).map(token => token.raw))].sort()
     const directory = parent(seed.relative)
-    // 与mb_album_key共用原codec的title→artist→album预算；根目录组仍忽略原标题与版本词。
-    if (request.albumKey !== `directory-${hash([request.rootId, directory, directory === '' ? '' : seed.rawMetadata.album?.trim() ?? '', directory === '' ? [] : versions])}`) return null
     const cue = currentCues(request.rootId)
-    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, directory))) return null
+    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId)) return null
+    // 与mb_album_key共用原codec的title→artist→album预算；根目录组仍忽略原标题与版本词。
+    const rawAlbumKey = `directory-${hash([request.rootId, directory, directory === '' ? '' : seed.rawMetadata.album?.trim() ?? '', directory === '' ? [] : versions])}`
+    if (request.albumKey === rawAlbumKey) {
+      if (cue.unsafe.has(groupIdentity(request.rootId, directory))) return null
+      assertReadActive()
+      return { directory, cuePayloads: packCues(cue, request.rootId, directory) }
+    }
+    // 分类收束与多碟合并同样属于 directory-* 组；成员查询缩小到当前目录或其父碟子树后仍由完整CTE核验成员、组键与修订，未命中则回退全根。
+    if (!allowClassified || directory === '' || !request.albumKey.startsWith('directory-')) return null
+    const discInfo = releaseParentDirectory(directory)
+    if (discInfo) {
+      if (hasUnsafeSubtreeCue(cue, request.rootId, discInfo.parentDir)) return null
+      assertReadActive()
+      return { directory: discInfo.parentDir, subtree: true, cuePayloads: packSubtreeCues(cue, request.rootId, discInfo.parentDir) }
+    }
+    if (cue.unsafe.has(groupIdentity(request.rootId, directory))) return null
     assertReadActive()
     return { directory, cuePayloads: packCues(cue, request.rootId, directory) }
   }
   /** 详情只借同屏障完整Compact的位置；原目录facts/成员/事件和末屏障仍逐次实读。 */
-  function currentMemberHint(request: dto.LocalAlbumTrackQuery): { directory: string; cuePayloads: string } | null {
+  function currentMemberHint(request: dto.LocalAlbumTrackQuery): { directory: string; subtree?: boolean; cuePayloads: string } | null {
     assertReadActive()
     const role = organizations.get(request.rootId)?.role ?? null
     if (role !== null && role !== 'catalog') return null
@@ -1433,17 +1572,26 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     if (!value) return null
     const raw = JSON.parse(value) as Record<string, unknown>
     if (raw.root_id !== request.rootId || raw.album_key !== request.albumKey || raw.edition_id !== null
-      || Number(raw.track_count) <= 0 || typeof raw.physical_directory !== 'string'
-      || raw.directory !== raw.physical_directory || !isLocalAlbumPrivateRelative(raw.physical_directory, true)) return null
-    // 跨目录CUE、未知引用或未完整核验的CUE投影不能证明目录闭包，继续原全根SQL。
+      || Number(raw.track_count) <= 0) return null
     const cue = currentCues(request.rootId)
-    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId) || cue.unsafe.has(groupIdentity(request.rootId, raw.physical_directory))) return null
-    assertReadActive()
-    return { directory: raw.physical_directory, cuePayloads: packCues(cue, request.rootId, raw.physical_directory) }
+    if (!cue || cue.unknownRoots.has(request.rootId) || cue.staleRoots.has(request.rootId)) return null
+    if (typeof raw.physical_directory === 'string' && raw.directory === raw.physical_directory
+      && isLocalAlbumPrivateRelative(raw.physical_directory, true)) {
+      if (cue.unsafe.has(groupIdentity(request.rootId, raw.physical_directory))) return null
+      assertReadActive()
+      return { directory: raw.physical_directory, cuePayloads: packCues(cue, request.rootId, raw.physical_directory) }
+    }
+    if (raw.physical_directory === null && typeof raw.directory === 'string' && raw.directory !== ''
+      && isLocalAlbumPrivateRelative(raw.directory, true)) {
+      if (hasUnsafeSubtreeCue(cue, request.rootId, raw.directory)) return null
+      assertReadActive()
+      return { directory: raw.directory, subtree: true, cuePayloads: packSubtreeCues(cue, request.rootId, raw.directory) }
+    }
+    return null
   }
   function find(albumKey: string, rootId: string, hint?: ReturnType<typeof currentMemberHint>): { album: dto.LocalAlbumSummary; directory: string | null; artworkSourceRevision: string } {
     const snapshot = cachedDerived(), raw = snapshot?.groups.get(groupIdentity(rootId, albumKey))
-    const targetSql = hint ? directorySql(sql, hint.directory) : sql
+    const targetSql = hint ? directorySql(sql, hint.directory, hint.subtree) : sql
     const row = snapshot ? raw ? JSON.parse(raw) as Record<string, unknown> : undefined
       : statement(`${targetSql} SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId`).get({ ...rootBindings(rootId),
         hintDirectory: hint?.directory ?? null, hintPrefix: hint ? hint.directory + '/' : null,
@@ -1563,7 +1711,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     const hint = currentMemberHint(request)
     if (hint || !anchorTrackId || !request.albumKey.startsWith('directory-')) return hint
     return currentHint({ ...request, editionId: null })
-      ?? coldArtworkHint({ ...request, editionId: null, representativeTrackId: anchorTrackId })
+      ?? coldArtworkHint({ ...request, editionId: null, representativeTrackId: anchorTrackId }, true)
   }
   function queryAlbumMembers(request: dto.LocalAlbumTrackQuery, anchorTrackId?: string): LocalAlbumSqlMemberPage {
     const started = performance.now(); let derivedHit: boolean | undefined, directoryScoped = false, completed = false
@@ -1578,10 +1726,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         } else {
           // 仅借目录定位，点击曲必须仍属于该组。冷读复核目录键及 CUE 闭包，失败回退完整查询。
           const hint = memberLocation(request, anchorTrackId)
-          const targetSql = hint ? directorySql(sql, hint.directory) : sql
-          directoryScoped = hint !== null
-          // 同一原CTE完整重算目标物理目录；外层LEFT JOIN保留零成员组及越界空页的total。
-          const selected = statement(`${targetSql}, current_group AS MATERIALIZED(SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId),
+          const selectMembers = (scopedHint: typeof hint) => {
+            const targetSql = scopedHint ? directorySql(sql, scopedHint.directory, scopedHint.subtree) : sql
+            return statement(`${targetSql}, current_group AS MATERIALIZED(SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId),
             page_members AS MATERIALIZED(SELECT * FROM members WHERE album_key=@albumKey AND root_id=@rootId ORDER BY sequence LIMIT @limit OFFSET @offset)
             SELECT json_object(${[...publicSummaryColumns,'directory','artwork_source_revision'].map(column=>`'${column}',g.${column}`).join(',')}) group_json,
               ${factColumns},${selectedRevision} selected_revision,${pageScan} scan_json,p.directory,l.data relation_data,p.disc,p.track_number,p.sequence,
@@ -1590,9 +1737,17 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             FROM current_group g LEFT JOIN page_members p ON 1 LEFT JOIN source_metadata m ON m.id=p.id
             LEFT JOIN local_catalog_tracks t ON t.id=p.id LEFT JOIN local_catalog_assets a ON a.id=t.asset_id
             LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id ${selection} ORDER BY p.sequence`).all({ ...rootBindings(request.rootId),
-              hintDirectory: hint?.directory ?? null, hintPrefix: hint ? hint.directory + '/' : null,
-              hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null,
+              hintDirectory: scopedHint?.directory ?? null, hintPrefix: scopedHint ? scopedHint.directory + '/' : null,
+              hintUpper: scopedHint ? scopedHint.directory + '0' : null, cuePayloads: scopedHint?.cuePayloads ?? null,
               albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit })
+          }
+          directoryScoped = hint !== null
+          // 同一原CTE完整重算目标物理目录；外层LEFT JOIN保留零成员组及越界空页的total。
+          let selected = selectMembers(hint)
+          if (hint !== null && !selected.length) {
+            directoryScoped = false
+            selected = selectMembers(null)
+          }
           if (!selected.length) return changed()
           const group = JSON.parse(String(selected[0]!.group_json)) as Record<string, unknown>
           if (!opaque(group.artwork_source_revision)) return unavailable()
@@ -1730,13 +1885,22 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         if (directory && (organizations.get(rootId)?.role ?? 'catalog') === 'catalog') {
           const compact = cachedCompact(rootId) ?? cachedCompact(null)
           if (!compact?.groups.has(groupIdentity(rootId, albumKey))) {
-            const params = { ...rootBindings(rootId), hintDirectory: directory, hintPrefix: directory + '/',
-              hintUpper: directory + '0', seedTrackId: track.id }
-            const count = Number(statement(`SELECT count(*) n FROM (SELECT 1 FROM local_catalog_assets a
-              JOIN local_catalog_tracks t ON t.asset_id=a.id WHERE a.root_id=@root AND a.relative COLLATE BINARY>=@hintPrefix
-              AND a.relative COLLATE BINARY<@hintUpper AND instr(substr(a.relative,length(@hintPrefix)+1),'/')=0 LIMIT 201)`).get(params)?.n)
-            if (count >= 4 && count <= 200) {
-              const current = statement(directorySql(`${factsSql} SELECT album_key FROM prepared WHERE id=@seedTrackId`, directory)).get(params)
+            const discInfo = releaseParentDirectory(directory)
+            const scopeDir = discInfo ? discInfo.parentDir : directory
+            const subtree = discInfo !== null
+            const params = { ...rootBindings(rootId), hintDirectory: scopeDir, hintPrefix: scopeDir + '/',
+              hintUpper: scopeDir + '0', seedTrackId: track.id }
+            const maxScan = subtree ? 1001 : 201
+            const countSql = subtree
+              ? `SELECT count(*) n FROM (SELECT 1 FROM local_catalog_assets a
+                  JOIN local_catalog_tracks t ON t.asset_id=a.id WHERE a.root_id=@root AND a.relative COLLATE BINARY>=@hintPrefix
+                  AND a.relative COLLATE BINARY<@hintUpper LIMIT ${maxScan})`
+              : `SELECT count(*) n FROM (SELECT 1 FROM local_catalog_assets a
+                  JOIN local_catalog_tracks t ON t.asset_id=a.id WHERE a.root_id=@root AND a.relative COLLATE BINARY>=@hintPrefix
+                  AND a.relative COLLATE BINARY<@hintUpper AND instr(substr(a.relative,length(@hintPrefix)+1),'/')=0 LIMIT ${maxScan})`
+            const count = Number(statement(countSql).get(params)?.n)
+            if (subtree ? (count >= 2 && count <= 1000) : (count >= 4 && count <= 200)) {
+              const current = statement(directorySql(`${factsSql} SELECT album_key FROM prepared WHERE id=@seedTrackId`, scopeDir, subtree)).get(params)
               if (typeof current?.album_key !== 'string') return null
               albumKey = current.album_key
             }
@@ -1991,9 +2155,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           hint: NonNullable<ReturnType<typeof currentMemberHint>>; size: number; revision: unknown; artworkRevision: unknown }
         /** 只合并本次同步run中已证明的静态目录计划；成员、扫描和库存仍由原CTE逐行实读。 */
         function readPlanMembers(plans: readonly DirectoryPlan[]): Record<string, unknown>[] | null {
-          // 复杂组织仍逐目录读取；单目录没有重复物化需要消除。
+          // 复杂组织或多碟子树计划仍逐组读取；单目录没有重复物化需要消除。
           if (!source.sourceLookup || organized || plans.length < 2 || plans.length > 100
-            || !sql.startsWith('WITH ')) return null
+            || plans.some(plan => plan.hint.subtree) || !sql.startsWith('WITH ')) return null
           const packedPlans = JSON.stringify(plans.map((plan, index) => ({ ordinal: index, rootId: plan.rootId, albumKey: plan.albumKey,
             directory: plan.hint.directory, prefix: plan.hint.directory + '/', upper: plan.hint.directory + '0', offset: plan.offset, limit: plan.limit })))
           if (Buffer.byteLength(packedPlans) > LOCAL_ALBUM_SQL_ENVELOPE_MAX_BYTES) return null
@@ -2129,7 +2293,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           }
           const items: MobileSqlRow[] = []
           for (const plan of plans) {
-            const selected = readMembers(directorySql(sql, plan.hint.directory), { ...plan.values, offset: plan.offset, limit: plan.limit })
+            const selected = readMembers(directorySql(sql, plan.hint.directory, plan.hint.subtree), { ...plan.values, offset: plan.offset, limit: plan.limit })
             if (selected.length !== plan.limit) return changed()
             for (const row of selected) {
               const item = projectMember(row), group = plan.group
@@ -2158,13 +2322,18 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             if (located && typeof located.root_id === 'string' && roots.has(located.root_id)
               && typeof located.relative === 'string' && isLocalAlbumPrivateRelative(located.relative)) {
               const rootId = located.root_id, directory = parent(located.relative)
+              const discInfo = releaseParentDirectory(directory)
+              const scopeDir = discInfo ? discInfo.parentDir : directory
+              const subtree = discInfo !== null
               const role = organizations.get(rootId)?.role ?? null
               const cue = currentCues(rootId)
               if ((role === null || role === 'catalog') && cue && !cue.unknownRoots.has(rootId)
-                && !cue.staleRoots.has(rootId) && !cue.unsafe.has(groupIdentity(rootId, directory))) {
-                const target = directorySql(sql, directory)
-                const values = { ...params, ...rootBindings(rootId), hintDirectory: directory,
-                  hintPrefix: directory + '/', hintUpper: directory + '0', cuePayloads: packCues(cue, rootId, directory) }
+                && !cue.staleRoots.has(rootId)
+                && (subtree ? !hasUnsafeSubtreeCue(cue, rootId, scopeDir) : !cue.unsafe.has(groupIdentity(rootId, directory)))) {
+                const target = directorySql(sql, scopeDir, subtree)
+                const values = { ...params, ...rootBindings(rootId), hintDirectory: scopeDir,
+                  hintPrefix: scopeDir + '/', hintUpper: scopeDir + '0',
+                  cuePayloads: subtree ? packSubtreeCues(cue, rootId, scopeDir) : packCues(cue, rootId, directory) }
                 const total = Number(statement(`${target} SELECT count(*) total ${from}`).get(values)?.total)
                 const items = readMembers(target, values).map(projectMember)
                 if (!Number.isSafeInteger(total) || total < 0 || total > 1 || items.some(row => row.album.rootId !== rootId
@@ -2200,20 +2369,28 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
                   byDirectory = new Map<string, string[]>()
                   for (const [identity, raw] of compact.groups) {
                     const g = JSON.parse(raw) as Record<string, unknown>
-                    if (g.edition_id !== null || typeof g.root_id !== 'string' || typeof g.physical_directory !== 'string' || g.directory !== g.physical_directory) continue
-                    const dirKey = groupIdentity(g.root_id, g.physical_directory)
+                    if (g.edition_id !== null || typeof g.root_id !== 'string') continue
+                    const dir = typeof g.physical_directory === 'string' && g.directory === g.physical_directory
+                      ? g.physical_directory
+                      : g.physical_directory === null && typeof g.directory === 'string' && g.directory !== ''
+                        ? g.directory
+                        : null
+                    if (dir === null) continue
+                    const dirKey = groupIdentity(g.root_id, dir)
                     let list = byDirectory.get(dirKey)
                     if (!list) { list = []; byDirectory.set(dirKey, list) }
                     list.push(identity)
                   }
                   compact.byDirectory = byDirectory
                 }
+                const discInfo = releaseParentDirectory(directory)
                 const dirCandidates = byDirectory.get(groupIdentity(rootId, directory))
+                  ?? (discInfo ? byDirectory.get(groupIdentity(rootId, discInfo.parentDir)) : undefined)
                 if (dirCandidates && dirCandidates.length > 0) {
                   const firstPair = JSON.parse(dirCandidates[0]!) as [string, string]
                   const hint = currentMemberHint({ rootId: firstPair[0], albumKey: firstPair[1], offset: request.offset, limit: request.limit })
-                  if (hint && hint.directory === directory) {
-                    const targetSql = directorySql(sql, hint.directory)
+                  if (hint && (hint.directory === directory || (hint.subtree && discInfo?.parentDir === hint.directory))) {
+                    const targetSql = directorySql(sql, hint.directory, hint.subtree)
                     const localValues = { ...params, ...rootBindings(rootId), mobileGlobalTotal: compact.groups.size,
                       hintDirectory: hint.directory, hintPrefix: hint.directory + '/', hintUpper: hint.directory + '0', cuePayloads: hint.cuePayloads }
                     const count = readTotal(`${targetSql} SELECT count(*) total,@mobileGlobalTotal global_total ${from}`, localValues)
@@ -2238,7 +2415,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             const group = selected[0]!, rootId = String(group.root_id), albumKey = String(group.album_key)
             const hint = currentMemberHint({ rootId, albumKey, offset: request.offset, limit: request.limit })
             if (!hint) return null
-            const targetSql = directorySql(sql, hint.directory), localValues = { ...values, ...rootBindings(rootId), rootId, albumKey,
+            const targetSql = directorySql(sql, hint.directory, hint.subtree), localValues = { ...values, ...rootBindings(rootId), rootId, albumKey,
               hintDirectory: hint.directory, hintPrefix: hint.directory + '/', hintUpper: hint.directory + '0', cuePayloads: hint.cuePayloads }
             // track_count不是过滤后的单曲总数；保留p.id和原groupWhere，并核完整scope的分组容量。
             const count = readTotal(`${targetSql} SELECT count(*) total,@mobileGlobalTotal global_total ${from}`, localValues)
@@ -2297,7 +2474,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           for (let index = 0; index < plans.length; index++) {
             const plan = plans[index]!
             assertReadActive()
-            const rows = plannedRows === null ? readMembers(directorySql(sql, plan.hint.directory), { ...params, ...rootBindings(plan.rootId),
+            const rows = plannedRows === null ? readMembers(directorySql(sql, plan.hint.directory, plan.hint.subtree), { ...params, ...rootBindings(plan.rootId),
               rootId: plan.rootId, albumKey: plan.albumKey, offset: plan.offset, limit: plan.limit,
               hintDirectory: plan.hint.directory, hintPrefix: plan.hint.directory + '/', hintUpper: plan.hint.directory + '0', cuePayloads: plan.hint.cuePayloads })
               : plannedRows.slice(plannedOffset, plannedOffset + plan.limit)
@@ -2365,12 +2542,13 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         return { total: issues.length, items: issues.slice(request.offset,request.offset+request.limit).map(item=>JSON.parse(String((JSON.parse(item.raw) as Record<string, unknown>).issue_json)) as LocalAlbumIssue),
           rejectedTotal: rejected.length, rejectedFiles: rejected.slice(request.offset,request.offset+request.limit).map(item=>{const raw=JSON.parse(item.raw) as Record<string, unknown>;return {relative:String(raw.relative),revision:String(raw.revision)}}) }
       }
-      const targetSql = hint ? directorySql(sql, hint.directory) : sql
-      const params = { ...rootBindings(request.rootId), hintDirectory: hint?.directory ?? null, hintPrefix: hint ? hint.directory + '/' : null,
-        hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null,
-              albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit }
-      // 同一真实SELECT共享原全根CTE；目标、总数与两类有序页仍在本次完整前后屏障内核验。
-      const row = statement(`${targetSql}, ${issuesCte}, ${rejectedCte},
+      const selectIssues = (scopedHint: typeof hint) => {
+        const targetSql = scopedHint ? directorySql(sql, scopedHint.directory, scopedHint.subtree) : sql
+        const params = { ...rootBindings(request.rootId), hintDirectory: scopedHint?.directory ?? null, hintPrefix: scopedHint ? scopedHint.directory + '/' : null,
+          hintUpper: scopedHint ? scopedHint.directory + '0' : null, cuePayloads: scopedHint?.cuePayloads ?? null,
+                albumKey: request.albumKey, rootId: request.rootId, offset: request.offset, limit: request.limit }
+        // 同一真实SELECT共享原全根CTE；目标、总数与两类有序页仍在本次完整前后屏障内核验。
+        return statement(`${targetSql}, ${issuesCte}, ${rejectedCte},
         issue_result AS(SELECT count(*) total,
           json_group_array(json(issue_json) ORDER BY position) FILTER (WHERE position>@offset AND position<=@offset+@limit) issues_json
           FROM (SELECT issue_json,row_number() OVER (ORDER BY category,ordinal,issue_json) position
@@ -2381,6 +2559,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             FROM rejected_files WHERE album_key=@albumKey AND root_id=@rootId))
         SELECT g.*,i.total,r.rejected_total,i.issues_json,r.rejected_json
         FROM groups g CROSS JOIN issue_result i CROSS JOIN rejected_result r WHERE g.album_key=@albumKey AND g.root_id=@rootId /* mb_album_issues_page */`).get(params)
+      }
+      let row = selectIssues(hint)
+      if (hint !== null && !row) row = selectIssues(null)
       if (!row) return changed()
       if (!opaque(row.artwork_source_revision)) return unavailable()
       summary(row)
@@ -2427,7 +2608,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             row = rows[0]
           }
         } else {
-          const targetSql = hint ? directorySql(sql, hint.directory) : sql
+          const targetSql = hint ? directorySql(sql, hint.directory, hint.subtree) : sql
           if (hint) cacheCode = seeded ? 'DIRECTORY_SEED' : 'DIRECTORY_HINT'
           const selected = statement(`${targetSql}, current_group AS MATERIALIZED(SELECT * FROM groups WHERE album_key=@albumKey AND root_id=@rootId),
             page_members AS MATERIALIZED(SELECT * FROM members WHERE album_key=@albumKey AND root_id=@rootId ORDER BY has_artwork DESC,sequence LIMIT 1)

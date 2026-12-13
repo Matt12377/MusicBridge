@@ -7,7 +7,14 @@ import { appearanceKey } from '../../../appearance.js'
 import LocalAlbumGrid from './LocalAlbumGrid.vue'
 import LocalAlbumMosaicCanvas from './LocalAlbumMosaicCanvas.vue'
 import LocalAlbumDetail from './LocalAlbumDetail.vue'
-import { LOCAL_ALBUM_FILTER_LABELS } from './presentation.js'
+import {
+  isLocalAlbumDsd,
+  isLocalAlbumHires,
+  isLocalAlbumMaster,
+  isLocalAlbumSplit,
+  isLocalAlbumWholeDisc,
+  LOCAL_ALBUM_FILTER_LABELS,
+} from './presentation.js'
 
 const props = withDefaults(defineProps<{
   state: LocalAlbumBrowserSnapshot
@@ -47,10 +54,13 @@ const useAppleMosaic = computed(() => isAppleStyle.value && !props.showControls 
 const mosaicScopeKey = computed(() => `${props.state.rootId ?? ''}|${props.state.filter}|${quickFilter.value}|${props.state.query}`)
 const queryDraft = ref(props.state.query), rootDraft = ref(props.state.rootId ?? '')
 const filters: readonly LocalAlbumFilter[] = ['all', ...LOCAL_ALBUM_STATUSES.filter(value => value !== 'missing-artwork' && value !== 'missing-lyrics')]
-type QuickAlbumViewFilter = 'all' | 'dsd' | 'hires' | 'flac' | 'wav'
+type QuickAlbumViewFilter = 'all' | 'split' | 'whole-disc' | 'master' | 'dsd' | 'hires' | 'flac' | 'wav'
 const quickFilter = ref<QuickAlbumViewFilter>('all')
 const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string }[] = [
   { value: 'all', label: '全部格式' },
+  { value: 'split', label: '已分轨' },
+  { value: 'whole-disc', label: '整轨母带' },
+  { value: 'master', label: '母带 / 发烧版' },
   { value: 'dsd', label: 'DSD / SACD' },
   { value: 'hires', label: 'Hi-Res 高解析' },
   { value: 'flac', label: 'FLAC' },
@@ -58,10 +68,13 @@ const quickFilterOptions: readonly { value: QuickAlbumViewFilter; label: string 
 ]
 function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter): boolean {
   if (mode === 'all') return true
+  if (mode === 'split') return isLocalAlbumSplit(album)
+  if (mode === 'whole-disc') return isLocalAlbumWholeDisc(album)
+  if (mode === 'master') return isLocalAlbumMaster(album)
   const formats = album.audioFormats
   const hay = `${album.versionLabel ?? ''} ${album.sourceLabel ?? ''} ${album.title}`.toLowerCase()
-  if (mode === 'dsd') return Boolean(formats?.includes('dsd')) || /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/u.test(hay)
-  if (mode === 'hires') return Boolean(formats?.includes('hires')) || /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|24[\s._/-]*(?:48|88\.?2|96|176\.?4|192|352\.?8|384)|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/u.test(hay)
+  if (mode === 'dsd') return isLocalAlbumDsd(album)
+  if (mode === 'hires') return isLocalAlbumHires(album)
   if (mode === 'flac') return formats !== undefined ? formats.includes('flac') : /(?:^|[^a-z0-9])flac(?:$|[^a-z0-9])/u.test(hay)
   if (mode === 'wav') return formats !== undefined ? formats.includes('wav') : /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
   return true
@@ -151,7 +164,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
 
 <template>
   <section ref="root" class="local-album-browser" :class="{ view: !props.embedded, 'is-embedded': props.embedded, 'is-mosaic-active': useAppleMosaic && !props.state.selectedAlbum }" :aria-labelledby="props.state.selectedAlbum ? 'local-album-detail-heading' : 'local-album-browser-heading'" :tabindex="props.showControls ? undefined : -1" data-testid="local-album-browser">
-    <div v-show="!props.state.selectedAlbum" class="local-album-gallery">
+    <div v-show="!props.state.selectedAlbum && !(props.backLabel && props.state.detailLoading)" class="local-album-gallery">
       <h2 v-if="!props.showControls" id="local-album-browser-heading" class="visually-hidden">本地音乐</h2>
       <header v-if="props.showControls" class="view-heading"><div :class="{ 'visually-hidden': props.embedded }"><p class="section-kicker">本地数字音乐</p><h2 id="local-album-browser-heading">本地音乐</h2><p class="lede">按专辑浏览已加入的音乐，保留版本与来源。</p></div><div class="button-row"><button type="button" class="text-button" :disabled="props.state.initialLoading || props.state.refreshing || !props.readAvailable" @click="emit('retry')"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i> {{ props.state.refreshing ? '正在刷新…' : '刷新' }}</button></div></header>
       <form v-if="props.showControls" class="local-album-search" role="search" aria-label="搜索本地专辑" @submit.prevent="submitSearch()">

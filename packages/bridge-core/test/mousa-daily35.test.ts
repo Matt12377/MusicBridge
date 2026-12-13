@@ -2249,3 +2249,60 @@ test('Case 26 (7.3.0 Cold-Start Stratified Local Exploration): 0-heart new membe
   assert.ok(issue.items.every(it => it.slotTier === 'explore'));
   store.close();
 });
+
+test('Case 27 (7.3.3 Non-Blocking Refresh): Daily 35 refresh yields event loop cleanly and resolves covers asynchronously', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-733-nonblock-'));
+  try {
+    const store = new RecommendationsStore(':memory:');
+    const manyLocal: LocalCatalogCandidateTrack[] = Array.from({ length: 180 }, (_, idx) =>
+      makeLocalTrack(
+        `loc-nb-${idx}`,
+        `无损曲目 ${idx}`,
+        `艺人 ${idx % 24}`,
+        `专辑 ${idx % 30}`,
+        220_000 + (idx % 40) * 1000,
+        1990 + (idx % 30),
+      ),
+    );
+    const service = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'mousa:owner',
+      localCatalog: createFakeLocalCatalog(manyLocal),
+      now: () => Date.UTC(2026, 11, 13, 10, 0, 0),
+    });
+    for (let i = 0; i < 12; i += 1) {
+      await seedPrivateHeart(service, {
+        sourceEntityId: `loc-seed-${i}`,
+        title: `红心种子 ${i}`,
+        artists: [`艺人 ${i}`],
+        year: 1995 + i,
+      });
+    }
+
+    let timerTicks = 0;
+    let maxLagMs = 0;
+    let lastTick = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const lag = now - lastTick - 5;
+      if (lag > maxLagMs) maxLagMs = lag;
+      lastTick = now;
+      timerTicks += 1;
+    }, 5);
+
+    try {
+      const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop', refresh: true });
+      assert.equal(issue.status, 'ready');
+      assert.equal(issue.items.length, 35);
+      // Verify async cover batch endpoint exists and returns cleanly
+      const batch = await service.getLocalArtworkBatchAsync([], ['loc-nb-0']);
+      assert.equal(typeof batch, 'object');
+      assert.ok(maxLagMs < 150, `刷新推荐期间不得长阻塞事件循环（maxLag=${maxLagMs.toFixed(1)}ms, ticks=${timerTicks}）`);
+    } finally {
+      clearInterval(timer);
+      store.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

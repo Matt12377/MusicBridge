@@ -1,4 +1,14 @@
-import { classifiedAlbumKey, inferDirectoryRelease, recoverAdvertisedArtist, type DirectoryRelease, type ReleaseEvidence } from './release-classification.js'
+import {
+  classifiedAlbumKey,
+  inferDirectoryRelease,
+  inferMultiDiscRelease,
+  recoverAdvertisedArtist,
+  releaseParentDirectory,
+  type DirectoryRelease,
+  type MultiDiscInput,
+  type MultiDiscRelease,
+  type ReleaseEvidence,
+} from './release-classification.js'
 import { createHash } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import * as dto from '@music-bridge/contracts'
@@ -10,6 +20,24 @@ export const LOCAL_ALBUM_MAX_EDITION_LINKS = 1_200_000
 export const LOCAL_ALBUM_MAX_BYTES = 128 * 1024 * 1024
 const DSD_TAG_PATTERN = /(?:^|[^a-z0-9])(dsd(?:64|128|256|512|1024)?|dsf|dff|sacd)(?:$|[^a-z0-9])/iu
 const HIRES_TAG_PATTERN = /(?:^|[^a-z0-9])(hi-?res|24-?bit|32-?bit|24[\s._/-]*(?:48|88\.?2|96|176\.?4|192|352\.?8|384)|(?:88\.2|96|176\.4|192|352\.8|384)\s*k(?:hz)?|dxd|mqa)(?:$|[^a-z0-9])/iu
+const NUMBERED_TRACK_PREFIX_PATTERN = /^\s*(?:track\s*)?\d{1,3}(?:[\s._\-、]|$)/iu
+const SPLIT_SIBLING_TRACK_PATTERN = /(?:^\s*(?:track\s*|cd\s*\d+\s*[-_.\s]\s*)?\d{1,3}(?:[\s._\-、]|$)|[-_\s]\d{2,3}\s*[-_\s.])/iu
+const STUDIO_MASTER_ALBUM_PATTERN = /(?:\[\s*master\s*\]|\(\s*master\s*\)|(?:studio|tape|original|24bit|hd)\s*master|master\s*(?:edition|tape|disc|ver|版)|(?:^|[^a-z0-9])(xrcd(?:2|24)?|k2hd|lpcd(?:\d+)?|shm-?cd|u?hqcd|blu-?spec(?:\s*cd\d*)?|dxd|24k\s*(?:gold|金碟|金盘)|aqcd)(?:$|[^a-z0-9])|(?:母带|母盘|直刻))/iu
+
+/** 非曲序编号开头的文件名视为整轨母带镜像（排除 01.wav / Track01.flac 等分轨文件）。 */
+export function isWholeDiscImageFilename(filename: string): boolean {
+  const trimmed = filename.trim()
+  return trimmed.length > 0 && !NUMBERED_TRACK_PREFIX_PATTERN.test(trimmed)
+}
+/** 识别同目录中已按曲序切分出的单曲文件名（如 01 林俊杰 - 江南.wav、Track 01.flac、CD1-01.wav）。 */
+export function isSplitTrackFilename(filename: string): boolean {
+  return SPLIT_SIBLING_TRACK_PATTERN.test(filename.trim())
+}
+/** 识别母带/发烧母盘发行（如 [MASTER]、XRCD、K2HD、LPCD、SHM-CD、Blu-spec、DXD、24K金碟、母盘直刻）。 */
+export function isStudioMasterAlbum(title?: string | null, versionLabel?: string | null, directory?: string | null): boolean {
+  const dirName = directory ? basename(directory) : ''
+  return STUDIO_MASTER_ALBUM_PATTERN.test(`${title ?? ''} ${versionLabel ?? ''} ${dirName}`)
+}
 const AUDIO_EXT_MAP: Readonly<Record<string, dto.LocalAlbumAudioFormat>> = {
   dsf: 'dsd', dff: 'dsd', flac: 'flac', wav: 'wav', wave: 'wav',
   aif: 'aiff', aiff: 'aiff', ape: 'ape', wv: 'wv', m4a: 'alac', mp4: 'alac',
@@ -110,7 +138,7 @@ const ordinal = (value: string | undefined): number | null => {
 }
 const trackNamed = (relative: string): boolean => /^track(?:\d+)?$/iu.test(basename(relative).replace(/\.[^.]+$/u, ''))
 const rawVersion = (fact: LocalAlbumTrackFact): string[] => [...new Set(fact.summary.versionTokens.filter(token => token.source === 'album' && (token.kind === 'edition' || token.kind === 'format')).map(token => token.raw))].sort()
-interface Draft { id: string; rootId: string; edition: dto.AlbumEdition | null; directory: string | null; identityTitle: string; members: Array<{ fact: LocalAlbumTrackFact; link: dto.AlbumEditionTrack | null }>; memberIds: Set<string>; issues: LocalAlbumIssue[]; rejectedFiles: Array<{ relative: string; revision: string }>; revisions: unknown[]; cueAssets: Set<string>; failedNameDirectories: Set<string>; unsplitCue: boolean; nameFailed: boolean; readFailed: boolean }
+interface Draft { id: string; rootId: string; edition: dto.AlbumEdition | null; directory: string | null; identityTitle: string; members: Array<{ fact: LocalAlbumTrackFact; link: dto.AlbumEditionTrack | null }>; memberIds: Set<string>; issues: LocalAlbumIssue[]; rejectedFiles: Array<{ relative: string; revision: string }>; revisions: unknown[]; cueAssets: Set<string>; wholeDiscSplitAssets: Set<string>; failedNameDirectories: Set<string>; unsplitCue: boolean; nameFailed: boolean; readFailed: boolean }
 
 /** 对已捕获事实分组；不读文件、不建发行、不按同名跨目录合并。 */
 export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppliedBudget: Partial<LocalAlbumSnapshotBudget> = {}): LocalAlbumGroupedSnapshot {
@@ -137,15 +165,52 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
     evidence.set(key, rows)
   }
   const plans = new Map<string, DirectoryRelease>()
+  const discBuckets = new Map<string, { rootId: string; parentDir: string; discs: MultiDiscInput[]; excluded: boolean }>()
   for (const [key, rows] of evidence) {
-    const plan = inferDirectoryRelease(parent(rows[0]![0]), rows)
+    const [rootId, directory] = JSON.parse(key) as [string, string]
+    const discInfo = releaseParentDirectory(directory)
+    if (discInfo) {
+      const parentKey = directoryKey(rootId, discInfo.parentDir)
+      const bucket = discBuckets.get(parentKey) ?? { rootId, parentDir: discInfo.parentDir, discs: [], excluded: false }
+      bucket.discs.push({ directory, discNumber: discInfo.discNumber, rows })
+      discBuckets.set(parentKey, bucket)
+    }
+    const plan = inferDirectoryRelease(directory, rows)
     if (plan) plans.set(key, plan)
   }
+  for (const key of excluded) {
+    const [rootId, directory] = JSON.parse(key) as [string, string]
+    const discInfo = releaseParentDirectory(directory)
+    if (discInfo) {
+      const parentKey = directoryKey(rootId, discInfo.parentDir)
+      const bucket = discBuckets.get(parentKey)
+      if (bucket) bucket.excluded = true
+    }
+  }
+  const multiPlans = new Map<string, MultiDiscRelease>()
+  const dirToMulti = new Map<string, { parentDir: string; discNumber: number; plan: MultiDiscRelease }>()
+  for (const [parentKey, bucket] of discBuckets) {
+    if (bucket.excluded || bucket.discs.length < 2) continue
+    const multi = inferMultiDiscRelease(bucket.parentDir, bucket.discs)
+    if (!multi) continue
+    multiPlans.set(parentKey, multi)
+    for (const d of bucket.discs) {
+      dirToMulti.set(directoryKey(bucket.rootId, d.directory), { parentDir: bucket.parentDir, discNumber: d.discNumber, plan: multi })
+    }
+  }
   function draft(rootId: string, directory: string | null, edition: dto.AlbumEdition | null, identityTitle = '', version: readonly string[] = []): Draft {
-    const plan = directory ? plans.get(directoryKey(rootId, directory)) : undefined
-    const id = edition ? localEditionAlbumKey(rootId, edition.id) : plan ? classifiedAlbumKey(rootId, directory!, plan.title) : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
+    const multi = directory ? dirToMulti.get(directoryKey(rootId, directory)) : undefined
+    const plan = !multi && directory ? plans.get(directoryKey(rootId, directory)) : undefined
+    const resolvedDir = edition ? null : multi ? multi.parentDir : directory
+    const id = edition
+      ? localEditionAlbumKey(rootId, edition.id)
+      : multi
+        ? classifiedAlbumKey(rootId, multi.parentDir, multi.plan.title)
+        : plan
+          ? classifiedAlbumKey(rootId, directory!, plan.title)
+          : `directory-${hash([rootId, directory, directory === '' ? '' : identityTitle, directory === '' ? [] : version])}`
     let value = drafts.get(id)
-    if (!value) { value = { id, rootId, directory, edition, identityTitle, members: [], memberIds: new Set(), issues: [], rejectedFiles: [], revisions: [], cueAssets: new Set(), failedNameDirectories: new Set(), unsplitCue: false, nameFailed: false, readFailed: false }; drafts.set(id, value) }
+    if (!value) { value = { id, rootId, directory: resolvedDir, edition, identityTitle, members: [], memberIds: new Set(), issues: [], rejectedFiles: [], revisions: [], cueAssets: new Set(), wholeDiscSplitAssets: new Set(), failedNameDirectories: new Set(), unsplitCue: false, nameFailed: false, readFailed: false }; drafts.set(id, value) }
     return value
   }
   function attachDirectory(value: Draft, directory: string): void {
@@ -175,13 +240,39 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
     value.revisions.push(['rejected', rejected.relative, rejected.revision, rejected.metadataReadFailed])
     if (rejected.metadataReadFailed) { value.readFailed = true; value.issues.push({ kind: 'metadata-read-failed', relative: rejected.relative }) }
   }
+  const assetsByDir = new Map<string, Array<{ assetId: string; relative: string }>>()
+  const assetRelativeByKey = new Map<string, string>()
+  for (const fact of snapshot.tracks) {
+    const rid = fact.summary.asset.libraryRootId
+    if (!roots.has(rid)) continue
+    const aid = fact.summary.asset.id
+    const akey = JSON.stringify([rid, aid])
+    if (!assetRelativeByKey.has(akey)) {
+      assetRelativeByKey.set(akey, fact.relative)
+      const dkey = directoryKey(rid, parent(fact.relative))
+      const list = assetsByDir.get(dkey) ?? []
+      list.push({ assetId: aid, relative: fact.relative })
+      assetsByDir.set(dkey, list)
+    }
+  }
   for (const cue of snapshot.cues) {
     if (!roots.has(cue.rootId)) continue
     const ids = new Set(cue.audioAssetIds.flatMap(assetId => [...(byAsset.get(JSON.stringify([cue.rootId, assetId])) ?? [])]))
     const destinations = ids.size ? [...ids].map(id => drafts.get(id)!) : directoryDestinations(cue.rootId, parent(cue.relative))
+    let isWholeDiscAlreadySplit = false
+    if (cue.alreadySplit && cue.audioAssetIds.length === 1) {
+      const imgAssetId = cue.audioAssetIds[0]!
+      const imgRel = assetRelativeByKey.get(JSON.stringify([cue.rootId, imgAssetId]))
+      if (imgRel && parent(imgRel) === parent(cue.relative) && isWholeDiscImageFilename(basename(imgRel))) {
+        const sibs = assetsByDir.get(directoryKey(cue.rootId, parent(cue.relative))) ?? []
+        const splitSibs = sibs.filter(s => s.assetId !== imgAssetId && isSplitTrackFilename(basename(s.relative))).length
+        if (splitSibs >= 2) isWholeDiscAlreadySplit = true
+      }
+    }
     for (const value of destinations) {
       value.issues.push({ kind: 'cue', relative: cue.relative, status: cue.status }); value.revisions.push(['cue', cue.relative, cue.revision, cue.status, cue.alreadySplit])
       if (!cue.alreadySplit) { value.unsplitCue = true; for (const assetId of cue.audioAssetIds) value.cueAssets.add(assetId) }
+      else if (isWholeDiscAlreadySplit) { for (const assetId of cue.audioAssetIds) value.wholeDiscSplitAssets.add(assetId) }
     }
   }
   for (const enhancement of snapshot.nameEnhancements) {
@@ -192,18 +283,27 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
   }
   let bytes = 0
   const groups: LocalAlbumGroup[] = [...drafts.values()].map(value => {
-    const ordered = value.members.map(member => ({ ...member, disc: member.link?.disc ?? ordinal(member.fact.summary.metadata.disc), trackNumber: member.link?.trackNumber ?? ordinal(member.fact.summary.metadata.track) }))
+    const multiPlan = value.directory ? multiPlans.get(directoryKey(value.rootId, value.directory)) : undefined
+    const plan = !multiPlan && value.directory ? plans.get(directoryKey(value.rootId, value.directory)) : undefined
+    const ordered = value.members.map(member => {
+      const memberMulti = multiPlan ? dirToMulti.get(directoryKey(value.rootId, parent(member.fact.relative))) : undefined
+      return {
+        ...member,
+        disc: member.link?.disc ?? memberMulti?.discNumber ?? ordinal(member.fact.summary.metadata.disc),
+        trackNumber: member.link?.trackNumber ?? ordinal(member.fact.summary.metadata.track),
+      }
+    })
       .sort((left, right) => (left.disc ?? Number.MAX_SAFE_INTEGER) - (right.disc ?? Number.MAX_SAFE_INTEGER) || (left.trackNumber ?? Number.MAX_SAFE_INTEGER) - (right.trackNumber ?? Number.MAX_SAFE_INTEGER)
         || (left.link?.sequence ?? Number.MAX_SAFE_INTEGER) - (right.link?.sequence ?? Number.MAX_SAFE_INTEGER) || left.fact.relative.localeCompare(right.fact.relative, 'en', { numeric: true }) || left.fact.summary.track.id.localeCompare(right.fact.summary.track.id))
-    const plan = value.directory ? plans.get(directoryKey(value.rootId, value.directory)) : undefined
-    const distinctArtists = plan ? [plan.owner] : [...new Set(ordered.map(({fact}) =>
+    const resolvedOwner = multiPlan ? multiPlan.owner : plan?.owner ?? null
+    const distinctArtists = resolvedOwner ? [resolvedOwner] : [...new Set(ordered.map(({fact}) =>
       recoverAdvertisedArtist(fact.relative, fact.summary.metadata.artist?.trim() ?? '', fact.summary.metadata.albumArtist)).filter(Boolean))]
     // 卡片只作摘要；多艺人标记不改变任何逐轨元数据或发行身份。
     const artists = distinctArtists.length > 32 ? ['多位艺人'] : distinctArtists
     const titleCandidates = [...new Set(ordered.map(member => member.fact.summary.metadata.album?.trim()).filter(Boolean))]
-    const title = value.edition?.title ?? plan?.title ?? (value.directory === '' ? ordered.length ? '散落音频' : '根目录待处理记录' : titleCandidates.length === 1 ? titleCandidates[0]! : value.identityTitle || basename(value.directory ?? '') || '来源目录')
+    const title = value.edition?.title ?? multiPlan?.title ?? plan?.title ?? (value.directory === '' ? ordered.length ? '散落音频' : '根目录待处理记录' : titleCandidates.length === 1 ? titleCandidates[0]! : value.identityTitle || basename(value.directory ?? '') || '来源目录')
     const years = [...new Set(ordered.map(member => member.fact.summary.metadata.year?.trim()).filter((year): year is string => !!year))]
-    const versions = plan ? JSON.parse(plan.versions) as string[] : [...new Set(ordered.flatMap(member => rawVersion(member.fact)))]
+    const versions = multiPlan ? JSON.parse(multiPlan.versions) as string[] : plan ? JSON.parse(plan.versions) as string[] : [...new Set(ordered.flatMap(member => rawVersion(member.fact)))]
     const versionDescription = value.edition?.edition || versions.join(' · ') || null
     const versionLabel = versionDescription === null || dto.isLocalCatalogText(versionDescription) ? versionDescription : '多个版本'
     const states = ordered.map(member => member.fact.artworkState ?? (member.fact.hasArtwork ? 'available' : 'missing'))
@@ -221,11 +321,22 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
         ...(value.failedNameDirectories.has(parent(member.fact.relative)) ? ['parse-failed' as const] : []), ...(value.directory === '' ? ['loose-audio' as const] : []), ...(trackNamed(member.fact.relative) ? ['track-named-audio' as const] : [])] }))
     const revision = hash([value.rootId, roots.get(value.rootId)!, value.edition, members.map(member => [member.fact.summary, member.fact.rawMetadata, member.fact.artworkRevision, member.fact.hasArtwork, member.fact.artworkState ?? null, member.editionLink]), value.revisions])
     const audioFormats = mergeLocalAlbumAudioFormats(ordered.map(member => classifyLocalAlbumTrackFormats(member.fact.relative, member.fact.rawMetadata.album, rawVersion(member.fact))))
-    const summary: dto.LocalAlbumSummary = { id: value.id, kind: value.edition ? 'edition' : 'source-directory', rootId: value.rootId, editionId: value.edition?.id ?? null, title: safeLabel(title, '来源目录'),
+    const resolvedTitle = safeLabel(title, '来源目录')
+    const wholeDiscSplitTracks = members.filter(member => value.wholeDiscSplitAssets.has(member.fact.summary.asset.id)).length
+    const masterKind: dto.LocalAlbumMasterKind | undefined = value.unsplitCue && members.length > 0
+      ? 'whole-disc-unsplit'
+      : wholeDiscSplitTracks > 0 && wholeDiscSplitTracks === members.length
+        ? 'whole-disc-split'
+        : isStudioMasterAlbum(resolvedTitle, versionLabel, value.directory)
+          ? 'studio-master'
+          : undefined
+    const summary: dto.LocalAlbumSummary = { id: value.id, kind: value.edition ? 'edition' : 'source-directory', rootId: value.rootId, editionId: value.edition?.id ?? null, title: resolvedTitle,
       artists, year: years.length === 1 ? years[0]! : null, versionLabel, sourceLabel: safeLabel(roots.get(value.rootId)!.label, '本地来源'),
       lyricsStats: {missing:0,unchecked:members.length,online:roots.get(value.rootId)!.availability==='ONLINE',checkedAt:null},
       trackCount: members.length, representativeTrackId: members[0]?.fact.summary.track.id ?? null, revision, artworkAvailable: hasArtwork, artworkState,
-      ...(audioFormats.length ? { audioFormats } : {}), statuses: groupStatuses }
+      ...(audioFormats.length ? { audioFormats } : {}),
+      ...(masterKind ? { masterKind } : {}),
+      statuses: groupStatuses }
     if (!dto.isLocalAlbumSummary(summary)) return invalid()
     const group = { summary, members, directory: value.directory, issues: value.issues, rejectedFiles: value.rejectedFiles }
     bytes += Buffer.byteLength(JSON.stringify({ summary, issues: value.issues, rejectedFiles: value.rejectedFiles })) + members.length * 64

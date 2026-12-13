@@ -524,6 +524,12 @@ export function createLocalAlbumArtworkReader(options: {
         && (target.context.directory || '.') === physicalDirectory ? localArtworkDiscParentDirectory(physicalDirectory) : null
       // 明确CD自身独立图优先；完整无歧义后只探同Root父一级固定名，之后仍沿原embedded。
       if (!items.length && !independentUnresolved && parentDirectory !== null) await readIndependent(parentDirectory, true)
+      // 多碟合集以父发行目录为专辑目录时，若父目录无图，回退检查代表曲所在子碟目录（如 CD1/cover.jpg）。
+      if (!items.length && !independentUnresolved && physicalDirectory !== null
+        && physicalDirectory !== value.directory
+        && localArtworkDiscParentDirectory(physicalDirectory) === (value.directory === '.' ? '' : value.directory)) {
+        await readIndependent(physicalDirectory)
+      }
       // 目录封面完整解码成功后只核代表音频身份，不再读取其内嵌图。
       if (value.relative && mode !== 'candidate' && resolvedImage) {
         const observed = await readonlySourceCandidateMetadata(value.capability, value.relative); alive()

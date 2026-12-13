@@ -145,6 +145,14 @@ export interface AudioIndexPort {
   ): readonly AlbumLabelSiblingHit[];
   lookupTrackProfile?(ref: AudioSeedRef): AcousticTrackRecord | null;
   lookupBySourceEntityId?(sourceEntityId: string): AcousticTrackRecord | null;
+  /** 交叉比对同作品的录音室副本时长，过滤错轨 CUE 导致的曲名与音频不符副本。 */
+  isStudioDurationOutlier?(options: {
+    title: string;
+    artists: readonly string[];
+    durationMs?: number | undefined;
+    album?: string | undefined;
+    versionMarkers?: readonly string[] | undefined;
+  }): boolean;
   /** Audit #R08: Resolve Traditional/Simplified same-recording local anchor IDs to exclude from discovery channels. */
   resolveSameRecordingIdsForSeeds?(seeds: readonly AudioSeedRef[]): ReadonlySet<string>;
   computeSeedGenreWeights?(seeds: readonly AudioSeedRef[]): Map<string, number>;
@@ -371,6 +379,15 @@ interface LoadedMetaBundle {
   cueTrackCount: number;
   /** Lazily opened read-only SQLite handle — NEVER opened just for indexVersion/getIndexStats! */
   db: DatabaseSync | null;
+  /** Lazily built O(1) map for unindexed source_entity_id / local_track_id batch lookups. */
+  sourceEntityRowMap: Map<string, number> | null;
+  sourceEntityDirectLookups: number;
+  /** Bounded profile & anchor caches to avoid repeated SQLite lookups across heart seeds. */
+  profileCache: Map<string, AcousticTrackRecord | null>;
+  anchorCache: Map<string, ResolvedSeedMetaAnchor | null>;
+  studioDurationsCache: Map<string, readonly number[]>;
+  cachedGenresNoCue: string[] | null;
+  cachedGenresWithCue: string[] | null;
 }
 
 interface ResolvedSeedMetaAnchor {
@@ -748,6 +765,13 @@ export class FileAudioIndexPort implements AudioIndexPort {
         trackCount,
         cueTrackCount,
         db: null,
+        sourceEntityRowMap: null,
+        sourceEntityDirectLookups: 0,
+        profileCache: new Map(),
+        anchorCache: new Map(),
+        studioDurationsCache: new Map(),
+        cachedGenresNoCue: null,
+        cachedGenresWithCue: null,
       };
       this.cachedUnindexed = null;
       if (prev?.db) {
@@ -976,6 +1000,11 @@ export class FileAudioIndexPort implements AudioIndexPort {
    * exact recordingId -> Traditional/Simplified folded workKey -> artist anchor (up to 4 rows).
    */
   private resolveSeedAnchorMeta(bundle: LoadedMetaBundle, ref: AudioSeedRef): ResolvedSeedMetaAnchor | null {
+    const cacheKey = `${ref.recordingId}\0${ref.title}\0${ref.artists[0] ?? ''}`;
+    if (bundle.anchorCache.has(cacheKey)) {
+      const cached = bundle.anchorCache.get(cacheKey);
+      return cached ? { ...cached, seedRef: ref } : null;
+    }
     const db = this.ensureDb(bundle);
     // Tier 1: exact recording_id
     let row = db
@@ -1000,51 +1029,100 @@ export class FileAudioIndexPort implements AudioIndexPort {
           .prepare('SELECT * FROM acoustic_tracks WHERE folded_artist_key = ? ORDER BY genre_confidence DESC, is_cue_segment ASC LIMIT 4')
           .all(fak) as unknown as RawAcousticRow[];
         if (artistRows.length > 0) {
-          return {
+          const res: ResolvedSeedMetaAnchor = {
             seedRef: ref,
             anchorTrack: hydrateRow(artistRows[0]!),
             rowIndices: artistRows.map(ar => ar.row_index),
             confidenceWeight: 0.35,
           };
+          if (bundle.anchorCache.size >= 4096) bundle.anchorCache.clear();
+          bundle.anchorCache.set(cacheKey, res);
+          return res;
         }
       }
     }
 
-    if (!row) return null;
-    return {
-      seedRef: ref,
-      anchorTrack: hydrateRow(row),
-      rowIndices: [row.row_index],
-      confidenceWeight: weight,
-    };
+    const result: ResolvedSeedMetaAnchor | null = row
+      ? {
+          seedRef: ref,
+          anchorTrack: hydrateRow(row),
+          rowIndices: [row.row_index],
+          confidenceWeight: weight,
+        }
+      : null;
+    if (bundle.anchorCache.size >= 4096) bundle.anchorCache.clear();
+    bundle.anchorCache.set(cacheKey, result);
+    return result;
   }
 
   lookupTrackProfile(ref: AudioSeedRef): AcousticTrackRecord | null {
     const bundle = this.ensureMetaLoaded();
     if (!bundle) return null;
+    const cacheKey = `${ref.recordingId}\0${ref.title}\0${ref.artists[0] ?? ''}`;
+    if (bundle.profileCache.has(cacheKey)) {
+      return bundle.profileCache.get(cacheKey) ?? null;
+    }
     const db = this.ensureDb(bundle);
-    const exact = db
-      .prepare('SELECT * FROM acoustic_tracks WHERE recording_id = ? ORDER BY is_cue_segment ASC LIMIT 1')
-      .get(ref.recordingId) as RawAcousticRow | undefined;
-    if (exact) return hydrateRow(exact);
-    if (ref.title) {
+    let found: AcousticTrackRecord | null = null;
+    if (ref.recordingId) {
+      const exact = db
+        .prepare('SELECT * FROM acoustic_tracks WHERE recording_id = ? ORDER BY is_cue_segment ASC LIMIT 1')
+        .get(ref.recordingId) as RawAcousticRow | undefined;
+      if (exact) found = hydrateRow(exact);
+    }
+    if (!found && ref.title) {
       const fwk = computeFoldedWorkKey(ref.title, ref.artists);
       const byWork = db
         .prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ? ORDER BY is_cue_segment ASC LIMIT 1')
         .get(fwk) as RawAcousticRow | undefined;
-      if (byWork) return hydrateRow(byWork);
+      if (byWork) found = hydrateRow(byWork);
     }
-    return null;
+    if (bundle.profileCache.size >= 4096) bundle.profileCache.clear();
+    bundle.profileCache.set(cacheKey, found);
+    return found;
+  }
+
+  private ensureSourceEntityRowMap(bundle: LoadedMetaBundle): Map<string, number> {
+    if (bundle.sourceEntityRowMap) return bundle.sourceEntityRowMap;
+    const db = this.ensureDb(bundle);
+    const map = new Map<string, number>();
+    for (const row of db.prepare('SELECT source_entity_id, local_track_id, row_index FROM acoustic_tracks').iterate()) {
+      const rIdx = Number(row.row_index);
+      if (typeof row.source_entity_id === 'string' && row.source_entity_id && !map.has(row.source_entity_id)) {
+        map.set(row.source_entity_id, rIdx);
+      }
+      if (typeof row.local_track_id === 'string' && row.local_track_id && !map.has(row.local_track_id)) {
+        map.set(row.local_track_id, rIdx);
+      }
+    }
+    bundle.sourceEntityRowMap = map;
+    return map;
   }
 
   lookupBySourceEntityId(sourceEntityId: string): AcousticTrackRecord | null {
     const bundle = this.ensureMetaLoaded();
     if (!bundle || !sourceEntityId) return null;
-    const db = this.ensureDb(bundle);
-    const row = db
-      .prepare('SELECT * FROM acoustic_tracks WHERE source_entity_id = ? LIMIT 1')
-      .get(sourceEntityId) as RawAcousticRow | undefined;
-    return row ? hydrateRow(row) : null;
+    const cacheKey = `src:${sourceEntityId}`;
+    if (bundle.profileCache.has(cacheKey)) {
+      return bundle.profileCache.get(cacheKey) ?? null;
+    }
+    let found: AcousticTrackRecord | null = null;
+    // 单次/零星冷读走轻量点查（<2ms）；批量种子查询（>=3 次）构建一次 O(1) 内存映射，避免 120×25ms 重复全表扫描。
+    if (!bundle.sourceEntityRowMap && bundle.sourceEntityDirectLookups < 2) {
+      bundle.sourceEntityDirectLookups += 1;
+      const db = this.ensureDb(bundle);
+      const row = db
+        .prepare('SELECT * FROM acoustic_tracks WHERE source_entity_id = ? OR local_track_id = ? ORDER BY is_cue_segment ASC LIMIT 1')
+        .get(sourceEntityId, sourceEntityId) as RawAcousticRow | undefined;
+      found = row ? hydrateRow(row) : null;
+    } else {
+      const map = this.ensureSourceEntityRowMap(bundle);
+      const rowIndex = map.get(sourceEntityId);
+      found = rowIndex === undefined ? null : this.getRowByIndex(bundle, rowIndex);
+    }
+    if (bundle.profileCache.size >= 4096) bundle.profileCache.clear();
+    bundle.profileCache.set(cacheKey, found);
+    return found;
   }
 
   /**
@@ -1060,6 +1138,9 @@ export class FileAudioIndexPort implements AudioIndexPort {
     const stmt = db.prepare('SELECT * FROM acoustic_tracks WHERE folded_work_key = ?');
     for (const seed of seeds) {
       if (!seed.title) continue;
+      const fwk = computeFoldedWorkKey(seed.title, seed.artists);
+      const rows = stmt.all(fwk) as unknown as RawAcousticRow[];
+      if (rows.length === 0) continue;
       const seedIdent = computeRecordingIdentity({
         title: seed.title,
         artists: seed.artists,
@@ -1070,8 +1151,6 @@ export class FileAudioIndexPort implements AudioIndexPort {
       const seedLang = (seed.language && seed.language !== 'unknown')
         ? seed.language
         : (seedIdent.language !== 'unknown' ? seedIdent.language : '');
-      const fwk = computeFoldedWorkKey(seed.title, seed.artists);
-      const rows = stmt.all(fwk) as unknown as RawAcousticRow[];
       for (const row of rows) {
         const rec = hydrateRow(row);
         const recIdent = computeRecordingIdentity({
@@ -1381,15 +1460,21 @@ export class FileAudioIndexPort implements AudioIndexPort {
     const cueClause = options.allowCueSegments ? '' : 'AND is_cue_segment = 0';
     const maxPerArtist = Math.max(1, options.maxPerArtist ?? 1);
 
-    const genreRows = db
-      .prepare(`
-        SELECT primary_genre, COUNT(*) AS cnt
-        FROM acoustic_tracks
-        WHERE primary_genre IS NOT NULL AND TRIM(primary_genre) != '' ${cueClause}
-        GROUP BY primary_genre
-        ORDER BY cnt DESC, primary_genre ASC
-      `)
-      .all() as Array<{ primary_genre: string; cnt: number }>;
+    let genres = options.allowCueSegments ? bundle.cachedGenresWithCue : bundle.cachedGenresNoCue;
+    if (!genres) {
+      const genreRows = db
+        .prepare(`
+          SELECT primary_genre, COUNT(*) AS cnt
+          FROM acoustic_tracks
+          WHERE primary_genre IS NOT NULL AND TRIM(primary_genre) != '' ${cueClause}
+          GROUP BY primary_genre
+          ORDER BY cnt DESC, primary_genre ASC
+        `)
+        .all() as Array<{ primary_genre: string; cnt: number }>;
+      genres = genreRows.map(g => g.primary_genre);
+      if (options.allowCueSegments) bundle.cachedGenresWithCue = genres;
+      else bundle.cachedGenresNoCue = genres;
+    }
 
     const excluded = options.excludeRecordingIds ?? new Set<string>();
     const seenRec = new Set<string>(excluded);
@@ -1411,11 +1496,10 @@ export class FileAudioIndexPort implements AudioIndexPort {
       return true;
     };
 
-    if (genreRows.length > 0) {
-      const genres = genreRows.map(g => g.primary_genre);
+    if (genres.length > 0) {
       const genreOffset = Math.abs(options.seedHash) % genres.length;
       const orderedGenres = [...genres.slice(genreOffset), ...genres.slice(0, genreOffset)];
-      const perGenrePool = Math.min(240, Math.max(24, Math.ceil((options.limit * 5) / orderedGenres.length)));
+      const perGenrePool = Math.min(100, Math.max(24, Math.ceil((options.limit * 4) / orderedGenres.length)));
       const stmt = db.prepare(`
         SELECT * FROM acoustic_tracks
         WHERE primary_genre = ? ${cueClause}
@@ -1544,5 +1628,70 @@ export class FileAudioIndexPort implements AudioIndexPort {
     }
 
     return hits.slice(0, options.limit);
+  }
+
+  isStudioDurationOutlier(options: {
+    title: string;
+    artists: readonly string[];
+    durationMs?: number | undefined;
+    album?: string | undefined;
+    versionMarkers?: readonly string[] | undefined;
+  }): boolean {
+    const candidateMs = options.durationMs;
+    if (!candidateMs || !Number.isFinite(candidateMs) || candidateMs < 30_000) return false;
+    if (options.versionMarkers && options.versionMarkers.length > 0) return false;
+    const nonStudioRe = /(?:^|[^a-z])(?:live|concert|unplugged|acoustic|remix|mix|edit|extended|radio|demo|instrumental|karaoke|medley|bonus|reprise|intro|outro|interlude|dj|club|dub|overture)(?:$|[^a-z])|(?:现场|演唱会|音乐会|演奏|伴奏|纯音乐|卡拉|串烧|组曲|混音|加长|不插电|木吉他|钢琴版|交响|管弦|清唱|独白|剧场版|配乐)/iu;
+    if (nonStudioRe.test(`${options.title} ${options.album ?? ''}`)) return false;
+
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle) return false;
+    const fwk = computeFoldedWorkKey(options.title, options.artists);
+    let studioDurs = bundle.studioDurationsCache.get(fwk);
+    if (!studioDurs) {
+      const db = this.ensureDb(bundle);
+      const rows = db.prepare(`
+        SELECT duration_ms, title, album, relative_path
+        FROM acoustic_tracks
+        WHERE folded_work_key = ? AND is_cue_segment = 0 AND duration_ms >= 30000
+        LIMIT 32
+      `).all(fwk) as Array<{ duration_ms: number; title: string; album: string | null; relative_path: string }>;
+      const list: number[] = [];
+      for (const r of rows) {
+        if (nonStudioRe.test(`${r.title} ${r.album ?? ''} ${r.relative_path}`)) continue;
+        if (typeof r.duration_ms === 'number' && Number.isFinite(r.duration_ms) && r.duration_ms >= 30_000) {
+          list.push(r.duration_ms);
+        }
+      }
+      list.sort((a, b) => a - b);
+      if (bundle.studioDurationsCache.size >= 4096) bundle.studioDurationsCache.clear();
+      bundle.studioDurationsCache.set(fwk, list);
+      studioDurs = list;
+    }
+
+    if (studioDurs.length < 2) return false;
+    // 若库内有另一份录音室副本与当前候选时长一致（<= 8s），则视为可信版本（允许电台版与专辑版并存）。
+    let agreeingWithCandidate = 0;
+    const others: number[] = [];
+    for (const d of studioDurs) {
+      if (Math.abs(d - candidateMs) <= 8_000) agreeingWithCandidate += 1;
+      else others.push(d);
+    }
+    if (agreeingWithCandidate >= 2 || others.length < 2) return false;
+
+    // 寻找其它录音室副本中最大的时长一致簇（簇内跨度 <= 12s，至少 2 份副本互相印证）。
+    let bestStart = 0;
+    let bestLen = 0;
+    let left = 0;
+    for (let right = 0; right < others.length; right += 1) {
+      while (others[right]! - others[left]! > 12_000) left += 1;
+      const len = right - left + 1;
+      if (len > bestLen) {
+        bestLen = len;
+        bestStart = left;
+      }
+    }
+    if (bestLen < 2) return false;
+    const consensusMs = others[bestStart + Math.floor(bestLen / 2)]!;
+    return Math.abs(candidateMs - consensusMs) >= 20_000;
   }
 }

@@ -1,13 +1,13 @@
 import { foldTraditionalChinese } from '../smart-playlist/engine.js';
-import { matchingStyle, libraryBindings, loadFileEvidence, evidenceFor } from '../governance/catalog-evidence.js';
+import { matchingStyle, libraryBindings, openFileEvidencePointReader, type FileEvidencePointReader } from '../governance/catalog-evidence.js';
 import { normalizeRawGenreList, isPrimaryGenreCode, type MousaRecordingLanguage } from '@music-bridge/contracts';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { access, readdir, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { extractAlbumAndEdition } from '../governance/path-metadata-parser.js';
 import type {
   ArtworkOverrideRecord,
-  DurationCacheRecord,
   LibraryGovernanceStore,
   TrackGovernanceOverlayRecord,
 } from '../governance/store.js';
@@ -61,6 +61,10 @@ export interface LocalCatalogRecallPort {
     hashes?: readonly string[] | undefined;
     trackIds?: readonly string[] | undefined;
   }): Record<string, string>;
+  getArtworkBatchAsync?(request: {
+    hashes?: readonly string[] | undefined;
+    trackIds?: readonly string[] | undefined;
+  }): Promise<Record<string, string>>;
   invalidateCache?(): void;
 }
 
@@ -145,7 +149,7 @@ function parseTrackRow(row: {
 function applyGovernanceOverlay(
   track: LocalCatalogCandidateTrack,
   overlay: TrackGovernanceOverlayRecord | undefined,
-  duration: DurationCacheRecord | undefined,
+  duration: { durationMs: number } | undefined,
   pinnedPrimaryDirs?: ReadonlySet<string>,
 ): LocalCatalogCandidateTrack | null {
   if (overlay?.role === 'whole_disc_master') {
@@ -225,9 +229,53 @@ export function createReadOnlyLocalCatalogReader(
   } | null = null;
   const PLAYABLE_CACHE_TTL_MS = 5 * 60 * 1000;
 
+  let cachedPinnedPrimaryDirs: { fetchedAt: number; dirs: Set<string> } | null = null;
+
+  function getCachedPinnedPrimaryDirs(): Set<string> {
+    if (!governanceStore) return new Set();
+    const now = Date.now();
+    if (cachedPinnedPrimaryDirs && now - cachedPinnedPrimaryDirs.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
+      return cachedPinnedPrimaryDirs.dirs;
+    }
+    try {
+      const dirs = governanceStore.getPinnedPrimaryDirKeys();
+      cachedPinnedPrimaryDirs = { fetchedAt: now, dirs };
+      return dirs;
+    } catch {
+      return new Set();
+    }
+  }
+
+  function loadGovernanceForSubset(
+    trackIds: readonly string[],
+    assetIds: readonly string[],
+  ): {
+    overlays: Map<string, TrackGovernanceOverlayRecord>;
+    durations: Map<string, { durationMs: number }>;
+    pinnedPrimaryDirs: Set<string>;
+  } {
+    if (!governanceStore || (trackIds.length === 0 && assetIds.length === 0)) {
+      return { overlays: new Map(), durations: new Map(), pinnedPrimaryDirs: new Set() };
+    }
+    try {
+      const uniqueTrackIds = new Set(trackIds);
+      const uniqueAssetIds = [...new Set(assetIds)];
+      const overlays = uniqueTrackIds.size > 0 ? governanceStore.getAllOverlays(uniqueTrackIds) : new Map<string, TrackGovernanceOverlayRecord>();
+      const durations = new Map<string, { durationMs: number }>();
+      for (let i = 0; i < uniqueAssetIds.length; i += 500) {
+        for (const [aid, ms] of governanceStore.pageDurations(uniqueAssetIds.slice(i, i + 500))) {
+          durations.set(aid, { durationMs: ms });
+        }
+      }
+      return { overlays, durations, pinnedPrimaryDirs: getCachedPinnedPrimaryDirs() };
+    } catch {
+      return { overlays: new Map(), durations: new Map(), pinnedPrimaryDirs: new Set() };
+    }
+  }
+
   function loadGovernanceState(): {
     overlays: Map<string, TrackGovernanceOverlayRecord>;
-    durations: Map<string, DurationCacheRecord>;
+    durations: Map<string, { durationMs: number }>;
     artworkOverrides: Map<string, ArtworkOverrideRecord>;
     pinnedPrimaryDirs: Set<string>;
   } {
@@ -239,10 +287,80 @@ export function createReadOnlyLocalCatalogReader(
         overlays: governanceStore.getAllOverlays(),
         durations: governanceStore.getAllDurations(),
         artworkOverrides: governanceStore.getAllArtworkOverrides(),
-        pinnedPrimaryDirs: governanceStore.getPinnedPrimaryDirKeys(),
+        pinnedPrimaryDirs: getCachedPinnedPrimaryDirs(),
       };
     } catch {
       return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
+    }
+  }
+
+  async function readOverrideCoverAsDataUrlAsync(filePath: string): Promise<string | undefined> {
+    try {
+      await access(filePath);
+      const buf = await readFile(filePath);
+      if (buf.byteLength === 0 || buf.byteLength > 1_500_000) return undefined;
+      const isPng = buf.byteLength >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isWebp =
+        buf.byteLength >= 12
+        && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+        && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50;
+      const mime = isPng ? 'image/png' : isWebp ? 'image/webp' : 'image/jpeg';
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function findSafeFolderCoverPathAsync(rootPath: string, relative: string): Promise<string | undefined> {
+    try {
+      if (!rootPath) return undefined;
+      const rootReal = await realpath(rootPath);
+      const dir = relative.includes('/') ? relative.slice(0, relative.lastIndexOf('/')) : '';
+      const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+      const candidateDirs = [dir];
+      if (parentDir && /^(?:cd|disc|disk|vol\.?)\s*\d+$/iu.test(path.basename(dir))) {
+        candidateDirs.push(parentDir);
+      }
+      for (const relDir of candidateDirs) {
+        const targetDir = relDir ? path.join(rootPath, relDir) : rootPath;
+        let targetReal: string;
+        try {
+          targetReal = await realpath(targetDir);
+        } catch {
+          continue;
+        }
+        if (targetReal !== rootReal && !targetReal.startsWith(`${rootReal}${path.sep}`)) continue;
+        const entries = await readdir(targetReal, { withFileTypes: true });
+        const fileMap = new Map<string, string>();
+        const otherImages: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+          const lower = entry.name.toLowerCase();
+          if (!/\.(?:jpe?g|png|webp)$/u.test(lower)) continue;
+          if (!fileMap.has(lower)) fileMap.set(lower, entry.name);
+          if (!NON_FRONT_IMAGE_RE.test(lower)) otherImages.push(entry.name);
+        }
+        let chosenName: string | undefined;
+        for (const preferred of PREFERRED_FOLDER_COVER_NAMES) {
+          const hit = fileMap.get(preferred);
+          if (hit) {
+            chosenName = hit;
+            break;
+          }
+        }
+        if (!chosenName && otherImages.length > 0) {
+          otherImages.sort((a, b) => a.localeCompare(b));
+          chosenName = otherImages[0];
+        }
+        if (!chosenName) continue;
+        const fullPath = path.join(targetReal, chosenName);
+        const fileReal = await realpath(fullPath);
+        if (fileReal !== rootReal && !fileReal.startsWith(`${rootReal}${path.sep}`)) continue;
+        return fileReal;
+      }
+      return undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -469,169 +587,368 @@ export function createReadOnlyLocalCatalogReader(
     .flatMap(name=>name.split(/\s*[、，]\s*|\s+&\s+/u))
     .map(name=>normalizeDisambigText(foldTraditionalChinese(name))).filter(Boolean).join('\0');
 
-  let cachedRelativeIndex: {
+  interface PointLookupSchema {
     trackCount: number;
     fetchedAt: number;
-    trackIds: Set<string>;
-    tags: Map<string,RecordingTags>;
-    byRelative: Map<string, RelativeIndexCandidate[]>;
-  } | null = null;
+    unauthorizedSourceRoots: Set<string>;
+    activeRoots: Map<string, boolean>;
+    authorizedActiveRootIds: string[];
+    hasAssetData: boolean;
+    hasRootId: boolean;
+    hasSourceRootId: boolean;
+    hasObservations: boolean;
+    hasOverrides: boolean;
+  }
 
-  // 同一轮同步选歌容许数千次查找，只在这一轮的首次查找打开一次数据库。
-  let inTurn: {trackIds:Set<string>;tags:Map<string,RecordingTags>;byRelative:Map<string,RelativeIndexCandidate[]>} | undefined;
-  function loadRelativeIndex(): {
-    trackIds: Set<string>;
-    tags: Map<string,RecordingTags>;
-    byRelative: Map<string, RelativeIndexCandidate[]>;
-  } {
-    if (inTurn) return inTurn;
-    queueMicrotask(()=>{inTurn=undefined;});
-    const empty = { trackIds: new Set<string>(), tags:new Map<string,RecordingTags>(), byRelative: new Map<string, RelativeIndexCandidate[]>() };
-    return inTurn=withReadOnlyDb(empty, db => {
-      const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
-      const total = countRow?.cnt ?? 0;
-      const now = Date.now();
-      if (cachedRelativeIndex && cachedRelativeIndex.trackCount === total && now - cachedRelativeIndex.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
-        return cachedRelativeIndex;
+  let cachedSchema: PointLookupSchema | null = null;
+  const pointHasTrackCache = new Map<string, boolean>();
+  const pointTagsCache = new Map<string, RecordingTags | null>();
+  const pointByRelativeCache = new Map<string, RelativeIndexCandidate[]>();
+
+  function clearPointCaches(): void {
+    cachedSchema = null;
+    pointHasTrackCache.clear();
+    pointTagsCache.clear();
+    pointByRelativeCache.clear();
+  }
+
+  // 同一轮微任务内复用单条只读连接与点查证据句柄，绝不为了几百首候选全表扫描 15 万行。
+  interface TurnContext {
+    db: DatabaseSync | null;
+    evReader: FileEvidencePointReader | null;
+    schema: PointLookupSchema | null;
+    checkedCount: boolean;
+  }
+  let turnCtx: TurnContext | null = null;
+
+  function ensureTurnContext(): TurnContext {
+    if (turnCtx) return turnCtx;
+    const ctx: TurnContext = { db: null, evReader: null, schema: null, checkedCount: false };
+    turnCtx = ctx;
+    queueMicrotask(() => {
+      if (turnCtx === ctx) turnCtx = null;
+      try { ctx.evReader?.close(); } catch { /* ignore */ }
+      try { ctx.db?.close(); } catch { /* ignore */ }
+    });
+    if (!collectionDbPath || !existsSync(collectionDbPath)) return ctx;
+    try {
+      const db = new DatabaseSync(collectionDbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 1000;');
+      ctx.db = db;
+    } catch {
+      return ctx;
+    }
+    return ctx;
+  }
+
+  function ensureTurnSchema(ctx: TurnContext): PointLookupSchema | null {
+    if (ctx.schema) return ctx.schema;
+    const db = ctx.db;
+    if (!db) return null;
+    const now = Date.now();
+    let total = cachedSchema?.trackCount ?? 0;
+    if (!ctx.checkedCount) {
+      ctx.checkedCount = true;
+      try {
+        const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
+        total = countRow?.cnt ?? 0;
+      } catch {
+        return null;
       }
-      const trackIds = new Set<string>();
-      const tags = new Map<string,RecordingTags>();
-      const byRelative = new Map<string, RelativeIndexCandidate[]>();
-      if (total > 0) {
-        // Respect authorized source roots when source_roots table exists
-        const unauthorizedSourceRoots = new Set<string>();
-        try {
-          const srRows = db.prepare('SELECT id, data FROM source_roots').all() as Array<{ id: string; data: string }>;
-          for (const sr of srRows) {
-            const parsed = safeJson<{ authorized?: unknown }>(sr.data, {});
-            if (parsed.authorized === false) unauthorizedSourceRoots.add(sr.id);
-          }
-        } catch {
-          // Minimal test schemas may omit source_roots
-        }
-
-        const assetCols = db.prepare('PRAGMA table_info(local_catalog_assets)').all() as Array<{ name: string }>;
-        const active=libraryBindings(db);
-        const evidence = governanceStore ? loadFileEvidence(governanceStore.dbPath) : new Map();
-        const confirmed = governanceStore?.getConfirmedGenres?.();
-        const supported = Array.from(evidence).filter(([,entry])=>entry.style).map(([key])=>key);
-        const supportOverlays = new Map<string,TrackGovernanceOverlayRecord>();
-        if (governanceStore) {
-          for (let offset=0;offset<supported.length;offset+=500) {
-            for (const [id,ov] of governanceStore.overlayEntries(supported.slice(offset,offset+500))) supportOverlays.set(id,ov);
-          }
-        }
-        const overrides = new Set<string>();
-        if (supported.length && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_catalog_overrides'").get()) {
-          for (const row of db.prepare("SELECT track_id FROM local_catalog_overrides").iterate()) overrides.add(String(row.track_id));
-        }
-        const hasAssetData=assetCols.some(c=>c.name==='data');
-        const hasRootId=assetCols.some(c=>c.name==='root_id');
-        const hasSourceRootId = assetCols.some(c => c.name === 'source_root_id');
-        const hasObservations = Boolean(
-          db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_observations'").get(),
+      if (cachedSchema && (cachedSchema.trackCount !== total || now - cachedSchema.fetchedAt >= PLAYABLE_CACHE_TTL_MS)) {
+        clearPointCaches();
+      }
+    }
+    if (cachedSchema) {
+      ctx.schema = cachedSchema;
+      return cachedSchema;
+    }
+    const unauthorizedSourceRoots = new Set<string>();
+    try {
+      const srRows = db.prepare('SELECT id, data FROM source_roots').all() as Array<{ id: string; data: string }>;
+      for (const sr of srRows) {
+        const parsed = safeJson<{ authorized?: unknown }>(sr.data, {});
+        if (parsed.authorized === false) unauthorizedSourceRoots.add(sr.id);
+      }
+    } catch {
+      // Minimal test schemas may omit source_roots
+    }
+    const activeRoots = libraryBindings(db);
+    const assetCols = db.prepare('PRAGMA table_info(local_catalog_assets)').all() as Array<{ name: string }>;
+    const hasAssetData = assetCols.some(c => c.name === 'data');
+    const hasRootId = assetCols.some(c => c.name === 'root_id');
+    const hasSourceRootId = assetCols.some(c => c.name === 'source_root_id');
+    const hasObservations = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_observations'").get(),
+    );
+    const hasOverrides = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_catalog_overrides'").get(),
+    );
+    const authorizedActiveRootIds: string[] = [];
+    if (hasRootId) {
+      try {
+        const hasCatalogRoots = Boolean(
+          db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_roots'").get(),
         );
-        const rows = db.prepare(`
-          SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
-                 ${hasAssetData ? "json_extract(a.data,'$.fileRevision')" : "NULL"} AS file_revision,
-                 ${hasRootId ? "a.root_id" : "NULL"} AS root_id,
-                 ${hasSourceRootId ? 'a.source_root_id AS source_root_id,' : 'NULL AS source_root_id,'}
-                 ${hasObservations ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id ORDER BY o.rowid DESC LIMIT 1) AS obs_data' : 'NULL AS obs_data'},
-                 ${hasObservations && supported.length ? '(SELECT MAX(o.rowid) FROM local_catalog_observations o WHERE o.track_id=t.id)' : 'NULL'} AS obs_id
-          FROM local_catalog_tracks t
-          JOIN local_catalog_assets a ON a.id = t.asset_id
-        `).all() as Array<{
-          id: string;
-          asset_id: string;
-          track_data: string;
-          relative: string;
-          source_root_id: string | null;
-          file_revision: string | null;
-          obs_id: number | null;
-          root_id: string | null;
-          obs_data: string | null;
-        }>;
-        for (const row of rows) {
-          if (row.source_root_id && unauthorizedSourceRoots.has(row.source_root_id)) continue;
-          if (row.root_id && active.get(row.root_id) === false) continue;
-          trackIds.add(row.id);
-          if (!row.relative) continue;
+        if (hasCatalogRoots) {
+          const rootRows = db.prepare('SELECT id, source_root_id FROM local_catalog_roots').all() as Array<{
+            id: string;
+            source_root_id: string | null;
+          }>;
+          for (const rr of rootRows) {
+            if (rr.source_root_id && unauthorizedSourceRoots.has(rr.source_root_id)) continue;
+            if (activeRoots.get(rr.id) === false) continue;
+            authorizedActiveRootIds.push(rr.id);
+          }
+        }
+      } catch {
+        // Fallback to un-rooted relative query if table absent
+      }
+    }
+    const schema: PointLookupSchema = {
+      trackCount: total,
+      fetchedAt: now,
+      unauthorizedSourceRoots,
+      activeRoots,
+      authorizedActiveRootIds,
+      hasAssetData,
+      hasRootId,
+      hasSourceRootId,
+      hasObservations,
+      hasOverrides,
+    };
+    cachedSchema = schema;
+    ctx.schema = schema;
+    return schema;
+  }
+
+  function pointHasTrackId(trackId: string): boolean {
+    if (!trackId) return false;
+    const ctx = ensureTurnContext();
+    const schema = ensureTurnSchema(ctx);
+    if (!ctx.db || !schema || schema.trackCount === 0) return false;
+    const cached = pointHasTrackCache.get(trackId);
+    if (cached !== undefined) return cached;
+    let found = false;
+    try {
+      const row = ctx.db.prepare(`
+        SELECT ${schema.hasRootId ? 'a.root_id' : 'NULL'} AS root_id,
+               ${schema.hasSourceRootId ? 'a.source_root_id' : 'NULL'} AS source_root_id
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        WHERE t.id = ?
+      `).get(trackId) as { root_id: string | null; source_root_id: string | null } | undefined;
+      if (row) {
+        const blockedByAuth = Boolean(row.source_root_id && schema.unauthorizedSourceRoots.has(row.source_root_id));
+        const blockedByActive = Boolean(row.root_id && schema.activeRoots.get(row.root_id) === false);
+        found = !blockedByAuth && !blockedByActive;
+      }
+    } catch {
+      found = false;
+    }
+    if (pointHasTrackCache.size >= 16_384) pointHasTrackCache.clear();
+    pointHasTrackCache.set(trackId, found);
+    return found;
+  }
+
+  function pointRecordingTags(trackId: string): RecordingTags | undefined {
+    if (!trackId) return undefined;
+    const ctx = ensureTurnContext();
+    const schema = ensureTurnSchema(ctx);
+    if (!ctx.db || !schema || schema.trackCount === 0) return undefined;
+    if (pointTagsCache.has(trackId)) {
+      return pointTagsCache.get(trackId) ?? undefined;
+    }
+    let result: RecordingTags | null = null;
+    try {
+      const row = ctx.db.prepare(`
+        SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
+               ${schema.hasAssetData ? "json_extract(a.data,'$.fileRevision')" : 'NULL'} AS file_revision,
+               ${schema.hasRootId ? 'a.root_id' : 'NULL'} AS root_id,
+               ${schema.hasSourceRootId ? 'a.source_root_id' : 'NULL'} AS source_root_id,
+               ${schema.hasObservations ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id ORDER BY o.rowid DESC LIMIT 1)' : 'NULL'} AS obs_data,
+               ${schema.hasObservations ? '(SELECT MAX(o.rowid) FROM local_catalog_observations o WHERE o.track_id = t.id)' : 'NULL'} AS obs_id
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+        WHERE t.id = ?
+      `).get(trackId) as {
+        id: string;
+        asset_id: string;
+        track_data: string;
+        relative: string | null;
+        file_revision: string | null;
+        root_id: string | null;
+        source_root_id: string | null;
+        obs_data: string | null;
+        obs_id: number | null;
+      } | undefined;
+      if (row && row.relative) {
+        const blockedByAuth = Boolean(row.source_root_id && schema.unauthorizedSourceRoots.has(row.source_root_id));
+        const blockedByActive = Boolean(row.root_id && schema.activeRoots.get(row.root_id) === false);
+        if (!blockedByAuth && !blockedByActive) {
           const isSegment = row.track_data.includes('"segment":{');
           const obs = safeJson<{ fields?: Record<string, unknown> }>(row.obs_data, {});
           const fields = obs.fields ?? {};
-          const file=evidenceFor(evidence,row.id,row.asset_id,row.file_revision);
-          const values=Array.isArray(fields.genres) ? fields.genres.filter((v):v is string=>typeof v==='string')
-            : typeof fields.genre==='string' ? [fields.genre] : file?.genres;
-          const embedded=values?.length ? normalizeRawGenreList(values) : undefined;
-          const locked=confirmed?.get(row.id);
-          const support = file?.style && !isSegment && !overrides.has(row.id) && file.style.root===row.root_id &&
-            file.style.relative===row.relative && file.style.observation===row.obs_id
-            ? matchingStyle(file.style,supportOverlays.get(row.id)) : undefined;
-          const primaryGenre=locked?.manual ? locked.primaryGenre : embedded?.primaryGenre ?? locked?.primaryGenre ?? support?.primaryGenre;
-          const language=locked?.language ?? embedded?.language;
-          const explicitLanguage=language==='zh-cmn' ? 'zh' : language==='zh-yue' ? 'yue'
-            : language==='en'||language==='ja'||language==='instrumental' ? language : undefined;
-          if (primaryGenre || explicitLanguage) tags.set(row.id,{
-            ...(isPrimaryGenreCode(primaryGenre) ? {primaryGenre,genreConfidence:locked?.manual?1:embedded?.primaryGenre?embedded.confidence:locked?0.88:support?.confidence??0.88}:{}),
-            ...(explicitLanguage ? {explicitLanguage}:{})
-          });
-          const rawTitle = typeof fields.title === 'string' ? fields.title : '';
-          const rawArtists = Array.isArray(fields.artists)
-            ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-            : [];
-          const rawArtist =
-            rawArtists[0] ??
-            (typeof fields.artist === 'string' ? fields.artist : '') ??
-            (typeof fields.albumArtist === 'string' ? fields.albumArtist : '');
-          const durRaw = fields.durationMs ?? fields.duration_ms;
-          const durationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : undefined;
-          const candidate: RelativeIndexCandidate = {
-            trackId: row.id,
-            assetId: row.asset_id,
-            isSegment,
-            titleNorm: normalizeDisambigText(foldTraditionalChinese(rawTitle)),
-            artistNorm: artistCredit(rawArtists.length ? rawArtists : [rawArtist]),
-            albumNorm: normalizeDisambigText(foldTraditionalChinese(typeof fields.album==='string' ? fields.album : '')),
-            ...(/^[12][0-9]{3}$/u.test(String(fields.year)) ? {year:Number(fields.year)} : {}),
-            ...(durationMs !== undefined ? { durationMs } : {}),
-          };
-          const keys = new Set<string>([row.relative, row.relative.normalize('NFC')]);
-          for (const key of keys) {
-            let list = byRelative.get(key);
-            if (!list) {
-              list = [];
-              byRelative.set(key, list);
+          let fileEv: ReturnType<FileEvidencePointReader['get']>;
+          if (governanceStore) {
+            if (!ctx.evReader) ctx.evReader = openFileEvidencePointReader(governanceStore.dbPath);
+            const rawEv = ctx.evReader.get(row.id);
+            if (rawEv && rawEv.asset === row.asset_id && rawEv.revision === row.file_revision) {
+              fileEv = rawEv;
             }
-            if (!list.some(c => c.trackId === candidate.trackId)) {
-              list.push(candidate);
-            }
+          }
+          const values = Array.isArray(fields.genres)
+            ? fields.genres.filter((v): v is string => typeof v === 'string')
+            : typeof fields.genre === 'string'
+              ? [fields.genre]
+              : fileEv?.genres;
+          const embedded = values?.length ? normalizeRawGenreList(values) : undefined;
+          const ov = governanceStore ? governanceStore.getAllOverlays(new Set([row.id])).get(row.id) : undefined;
+          const locked = ov && ov.primaryGenre && (ov.genreSource === 'manual' || ov.genreSource === 'online_db')
+            ? {
+                primaryGenre: ov.primaryGenre,
+                manual: ov.genreSource === 'manual',
+                ...(ov.genreSource === 'manual' && ov.language ? { language: ov.language } : {}),
+              }
+            : undefined;
+          let hasOverride = false;
+          if (fileEv?.style && !isSegment && schema.hasOverrides) {
+            hasOverride = Boolean(
+              ctx.db.prepare('SELECT 1 FROM local_catalog_overrides WHERE track_id = ? LIMIT 1').get(row.id),
+            );
+          }
+          const support = fileEv?.style && !isSegment && !hasOverride && fileEv.style.root === row.root_id
+            && fileEv.style.relative === row.relative && fileEv.style.observation === row.obs_id
+            ? matchingStyle(fileEv.style, ov)
+            : undefined;
+          const primaryGenre = locked?.manual ? locked.primaryGenre : embedded?.primaryGenre ?? locked?.primaryGenre ?? support?.primaryGenre;
+          const language = locked?.language ?? embedded?.language;
+          const explicitLanguage = language === 'zh-cmn' ? 'zh' : language === 'zh-yue' ? 'yue'
+            : language === 'en' || language === 'ja' || language === 'instrumental' ? language : undefined;
+          if (primaryGenre || explicitLanguage) {
+            result = {
+              ...(isPrimaryGenreCode(primaryGenre)
+                ? { primaryGenre, genreConfidence: locked?.manual ? 1 : embedded?.primaryGenre ? embedded.confidence : locked ? 0.88 : support?.confidence ?? 0.88 }
+                : {}),
+              ...(explicitLanguage ? { explicitLanguage } : {}),
+            };
           }
         }
       }
-      cachedRelativeIndex = { trackCount: total, fetchedAt: now, trackIds, tags, byRelative };
-      return cachedRelativeIndex;
-    });
+    } catch {
+      result = null;
+    }
+    if (pointTagsCache.size >= 8_192) pointTagsCache.clear();
+    pointTagsCache.set(trackId, result);
+    return result ?? undefined;
+  }
+
+  function pointCandidatesByRelative(relativePath: string): RelativeIndexCandidate[] {
+    if (!relativePath) return [];
+    const ctx = ensureTurnContext();
+    const schema = ensureTurnSchema(ctx);
+    if (!ctx.db || !schema || schema.trackCount === 0) return [];
+    const nfc = relativePath.normalize('NFC');
+    const cached = pointByRelativeCache.get(relativePath) ?? pointByRelativeCache.get(nfc);
+    if (cached) return cached;
+
+    const relVariants = [...new Set([relativePath, nfc, relativePath.normalize('NFD')])];
+    const relPlaceholders = relVariants.map(() => '?').join(', ');
+    let rows: Array<{
+      id: string;
+      asset_id: string;
+      track_data: string;
+      relative: string;
+      root_id: string | null;
+      source_root_id: string | null;
+      obs_data: string | null;
+    }> = [];
+    try {
+      const obsSelect = schema.hasObservations
+        ? '(SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id ORDER BY o.rowid DESC LIMIT 1) AS obs_data'
+        : 'NULL AS obs_data';
+      const rootSelect = `${schema.hasRootId ? 'a.root_id' : 'NULL'} AS root_id, ${schema.hasSourceRootId ? 'a.source_root_id' : 'NULL'} AS source_root_id`;
+      if (schema.hasRootId && schema.authorizedActiveRootIds.length > 0) {
+        const rootPlaceholders = schema.authorizedActiveRootIds.map(() => '?').join(', ');
+        rows = ctx.db.prepare(`
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative, ${rootSelect}, ${obsSelect}
+          FROM local_catalog_assets a
+          JOIN local_catalog_tracks t ON t.asset_id = a.id
+          WHERE a.root_id IN (${rootPlaceholders}) AND a.relative IN (${relPlaceholders})
+        `).all(...schema.authorizedActiveRootIds, ...relVariants) as typeof rows;
+      } else {
+        rows = ctx.db.prepare(`
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative, ${rootSelect}, ${obsSelect}
+          FROM local_catalog_assets a
+          JOIN local_catalog_tracks t ON t.asset_id = a.id
+          WHERE a.relative IN (${relPlaceholders})
+        `).all(...relVariants) as typeof rows;
+      }
+    } catch {
+      rows = [];
+    }
+
+    const list: RelativeIndexCandidate[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (row.source_root_id && schema.unauthorizedSourceRoots.has(row.source_root_id)) continue;
+      if (row.root_id && schema.activeRoots.get(row.root_id) === false) continue;
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const isSegment = row.track_data.includes('"segment":{');
+      const obs = safeJson<{ fields?: Record<string, unknown> }>(row.obs_data, {});
+      const fields = obs.fields ?? {};
+      const rawTitle = typeof fields.title === 'string' ? fields.title : '';
+      const rawArtists = Array.isArray(fields.artists)
+        ? fields.artists.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+        : [];
+      const rawArtist =
+        rawArtists[0] ??
+        (typeof fields.artist === 'string' ? fields.artist : '') ??
+        (typeof fields.albumArtist === 'string' ? fields.albumArtist : '');
+      const durRaw = fields.durationMs ?? fields.duration_ms;
+      const durationMs = typeof durRaw === 'number' && Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw) : undefined;
+      list.push({
+        trackId: row.id,
+        assetId: row.asset_id,
+        isSegment,
+        titleNorm: normalizeDisambigText(foldTraditionalChinese(rawTitle)),
+        artistNorm: artistCredit(rawArtists.length ? rawArtists : [rawArtist]),
+        albumNorm: normalizeDisambigText(foldTraditionalChinese(typeof fields.album === 'string' ? fields.album : '')),
+        ...(/^[12][0-9]{3}$/u.test(String(fields.year)) ? { year: Number(fields.year) } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+    }
+    if (pointByRelativeCache.size >= 4_096) pointByRelativeCache.clear();
+    pointByRelativeCache.set(relativePath, list);
+    if (nfc !== relativePath) pointByRelativeCache.set(nfc, list);
+    return list;
   }
 
   return {
     invalidateCache() {
       cachedPlayable = null;
       cachedArtworkBindings = null;
-      cachedRelativeIndex = null;
-      inTurn = undefined;
+      cachedPinnedPrimaryDirs = null;
+      clearPointCaches();
+      if (turnCtx) {
+        try { turnCtx.evReader?.close(); } catch { /* ignore */ }
+        try { turnCtx.db?.close(); } catch { /* ignore */ }
+        turnCtx = null;
+      }
     },
 
-    recordingTags(trackId) { return loadRelativeIndex().tags.get(trackId); },
+    recordingTags(trackId) {
+      return pointRecordingTags(trackId);
+    },
 
     hasTrackId(trackId) {
-      if (!trackId) return false;
-      return loadRelativeIndex().trackIds.has(trackId);
+      return pointHasTrackId(trackId);
     },
 
     resolveByRelativePath(relativePath, hint) {
       if (!relativePath) return null;
-      const idx = loadRelativeIndex();
-      const rawList = idx.byRelative.get(relativePath) ?? idx.byRelative.get(relativePath.normalize('NFC'));
+      const rawList = pointCandidatesByRelative(relativePath);
       if (!rawList || rawList.length === 0) return null;
       // Prefer non-segment full-file candidates (whole-disc parent or standalone single file)
       const nonSegments = rawList.filter(c => !c.isSegment);
@@ -844,6 +1161,202 @@ export function createReadOnlyLocalCatalogReader(
       return result;
     },
 
+    async getArtworkBatchAsync(request) {
+      const result: Record<string, string> = {};
+      const requestedHashes = new Set<string>();
+      for (const h of request.hashes ?? []) {
+        if (/^[0-9a-f]{64}$/u.test(h)) requestedHashes.add(h);
+      }
+
+      const uniqueTrackIds = [...new Set((request.trackIds ?? []).filter(id => typeof id === 'string' && id.length > 0))].slice(0, 48);
+      const trackLocations = new Map<string, {
+        catalogRootId: string | null;
+        relative: string | null;
+        rootPath: string | null;
+        authorized: boolean;
+      }>();
+
+      if (uniqueTrackIds.length > 0) {
+        withReadOnlyDb(undefined, db => {
+          const hasRootTables = Boolean(
+            db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='local_catalog_roots'").get()
+            && db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='source_roots'").get(),
+          );
+          const rootMetaById = new Map<string, { path: string | null; authorized: boolean }>();
+          if (hasRootTables) {
+            try {
+              const rootRows = db.prepare(`
+                SELECT lcr.id AS catalog_root_id, sr.data AS sr_data
+                FROM local_catalog_roots lcr
+                JOIN source_roots sr ON sr.id = lcr.source_root_id
+              `).all() as Array<{ catalog_root_id: string; sr_data: string }>;
+              for (const rr of rootRows) {
+                const parsed = safeJson<{ path?: string; authorized?: unknown }>(rr.sr_data, {});
+                rootMetaById.set(rr.catalog_root_id, {
+                  path: typeof parsed.path === 'string' && parsed.path.trim() ? parsed.path.trim().replace(/\/+$/u, '') : null,
+                  authorized: parsed.authorized !== false,
+                });
+              }
+            } catch {
+              // minimal test schemas may omit source_roots
+            }
+          }
+          const placeholders = uniqueTrackIds.map(() => '?').join(', ');
+          const rows = db.prepare(`
+            SELECT t.id, a.root_id AS catalog_root_id, a.relative
+            FROM local_catalog_tracks t
+            JOIN local_catalog_assets a ON a.id = t.asset_id
+            WHERE t.id IN (${placeholders})
+          `).all(...uniqueTrackIds) as Array<{
+            id: string;
+            catalog_root_id?: string | null;
+            relative?: string | null;
+          }>;
+          for (const row of rows) {
+            const rootMeta = row.catalog_root_id ? rootMetaById.get(row.catalog_root_id) : undefined;
+            trackLocations.set(row.id, {
+              catalogRootId: row.catalog_root_id ?? null,
+              relative: row.relative ?? null,
+              rootPath: rootMeta?.path ?? null,
+              authorized: rootMeta ? rootMeta.authorized : true,
+            });
+          }
+        });
+      }
+
+      let artworkOverrides: Map<string, ArtworkOverrideRecord> | null = null;
+      const getArtworkOverrides = (): Map<string, ArtworkOverrideRecord> => {
+        if (artworkOverrides) return artworkOverrides;
+        if (!governanceStore) {
+          artworkOverrides = new Map();
+          return artworkOverrides;
+        }
+        try {
+          artworkOverrides = governanceStore.getAllArtworkOverrides();
+        } catch {
+          artworkOverrides = new Map();
+        }
+        return artworkOverrides;
+      };
+
+      const bindings = uniqueTrackIds.length > 0 ? loadArtworkBindings() : null;
+      const trackToResolvedHash = new Map<string, string>();
+      const folderFallbackTrackIds: string[] = [];
+      const overrideTasks: Array<{ tid: string; filePath: string }> = [];
+
+      for (const tid of uniqueTrackIds) {
+        const loc = trackLocations.get(tid);
+        if (loc && !loc.authorized) continue;
+
+        let overridePath = cachedPlayable?.trackOverrideCoverPathById.get(tid);
+        if (!overridePath && loc?.catalogRootId && loc.relative && governanceStore) {
+          const ovMap = getArtworkOverrides();
+          if (ovMap.size > 0) {
+            const dir = loc.relative.includes('/') ? loc.relative.slice(0, loc.relative.lastIndexOf('/')) : '';
+            const parentDir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+            const hit =
+              ovMap.get(`${loc.catalogRootId}\0${dir}`)
+              ?? ovMap.get(`${loc.catalogRootId}\0${dir.normalize('NFC')}`)
+              ?? (parentDir ? ovMap.get(`${loc.catalogRootId}\0${parentDir}`) : undefined)
+              ?? (parentDir ? ovMap.get(`${loc.catalogRootId}\0${parentDir.normalize('NFC')}`) : undefined);
+            overridePath = hit?.filePath;
+          }
+        }
+        if (overridePath) {
+          overrideTasks.push({ tid, filePath: overridePath });
+          continue;
+        }
+
+        const hash =
+          cachedPlayable?.trackArtworkById.get(tid)
+          ?? (bindings ? matchArtworkHash(bindings, tid, loc?.catalogRootId, loc?.relative) : undefined);
+        if (hash) {
+          trackToResolvedHash.set(tid, hash);
+          requestedHashes.add(hash);
+        } else {
+          folderFallbackTrackIds.push(tid);
+        }
+      }
+
+      // 异步读取覆盖封面，避免阻塞 Core 事件循环
+      for (const { tid, filePath } of overrideTasks) {
+        const overrideUrl = await readOverrideCoverAsDataUrlAsync(filePath);
+        if (overrideUrl) {
+          result[`track:${tid}`] = overrideUrl;
+        } else {
+          const loc = trackLocations.get(tid);
+          const hash =
+            cachedPlayable?.trackArtworkById.get(tid)
+            ?? (bindings ? matchArtworkHash(bindings, tid, loc?.catalogRootId, loc?.relative) : undefined);
+          if (hash) {
+            trackToResolvedHash.set(tid, hash);
+            requestedHashes.add(hash);
+          } else {
+            folderFallbackTrackIds.push(tid);
+          }
+        }
+      }
+
+      const uniqueHashes = [...requestedHashes].slice(0, 64);
+      const dataUrlByHash = new Map<string, string>();
+      if (uniqueHashes.length > 0) {
+        withReadOnlyArtworkDb(undefined, db => {
+          const stmt = db.prepare('SELECT metadata, jpeg FROM local_album_artwork_resources WHERE content_hash = ?');
+          for (const hash of uniqueHashes) {
+            const row = stmt.get(hash) as { metadata: string; jpeg: Uint8Array } | undefined;
+            if (!row?.jpeg || !(row.jpeg instanceof Uint8Array) || row.jpeg.byteLength === 0) continue;
+            const meta = safeJson<{
+              display?: { bytes?: number; mime?: string };
+              grid?: { bytes?: number; mime?: string } | null;
+            }>(row.metadata, {});
+            const displayBytes = typeof meta.display?.bytes === 'number' && meta.display.bytes > 0 ? meta.display.bytes : 0;
+            const hasGrid = Boolean(meta.grid && displayBytes > 0 && displayBytes < row.jpeg.byteLength);
+            const slice = hasGrid ? row.jpeg.subarray(displayBytes) : row.jpeg;
+            if (slice.byteLength === 0 || slice.byteLength > 1_500_000) continue;
+            const mime = (hasGrid ? meta.grid?.mime : meta.display?.mime) || 'image/jpeg';
+            const dataUrl = `data:${mime};base64,${Buffer.from(slice).toString('base64')}`;
+            dataUrlByHash.set(hash, dataUrl);
+          }
+        });
+      }
+
+      for (const h of request.hashes ?? []) {
+        const url = dataUrlByHash.get(h);
+        if (url) result[h] = url;
+      }
+      for (const [tid, hash] of trackToResolvedHash.entries()) {
+        const url = dataUrlByHash.get(hash);
+        if (url) {
+          result[`track:${tid}`] = url;
+        } else {
+          folderFallbackTrackIds.push(tid);
+        }
+      }
+
+      // 异步磁盘目录封面回退（NAS SMB 不再阻塞 Roon 心跳与音频流）
+      if (folderFallbackTrackIds.length > 0) {
+        const folderUrlCache = new Map<string, string | null>();
+        for (const tid of folderFallbackTrackIds) {
+          if (result[`track:${tid}`]) continue;
+          const loc = trackLocations.get(tid);
+          if (!loc?.authorized || !loc.rootPath || !loc.relative) continue;
+          const dir = loc.relative.includes('/') ? loc.relative.slice(0, loc.relative.lastIndexOf('/')) : '';
+          const cacheKey = `${loc.rootPath}\0${dir}`;
+          let url = folderUrlCache.get(cacheKey);
+          if (url === undefined) {
+            const coverPath = await findSafeFolderCoverPathAsync(loc.rootPath, loc.relative);
+            url = coverPath ? ((await readOverrideCoverAsDataUrlAsync(coverPath)) ?? null) : null;
+            folderUrlCache.set(cacheKey, url);
+          }
+          if (url) {
+            result[`track:${tid}`] = url;
+          }
+        }
+      }
+
+      return result;
+    },
+
     listAllPlayableTracks() {
       return withReadOnlyDb([], db => {
         const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
@@ -954,8 +1467,7 @@ export function createReadOnlyLocalCatalogReader(
       const cleaned = [...new Set(artistNames.map(a => a.trim()).filter(a => a.length >= 2))].slice(0, 8);
       if (!cleaned.length || limit <= 0) return [];
       return withReadOnlyDb([], db => {
-        const results: LocalCatalogCandidateTrack[] = [];
-        const gov = loadGovernanceState();
+        const rawMatches: LocalCatalogCandidateTrack[] = [];
         const seen = new Set<string>();
         const perArtist = Math.max(4, Math.ceil(limit / cleaned.length) + 2);
         const stmt = db.prepare(`
@@ -982,12 +1494,23 @@ export function createReadOnlyLocalCatalogReader(
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
             if (!rawParsed) continue;
-            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
-            if (!parsed) continue;
             seen.add(row.id);
-            results.push(parsed);
-            if (results.length >= limit) return results;
+            rawMatches.push(rawParsed);
+            if (rawMatches.length >= limit * 2) break;
           }
+          if (rawMatches.length >= limit * 2) break;
+        }
+        if (rawMatches.length === 0) return [];
+        const gov = loadGovernanceForSubset(
+          rawMatches.map(t => t.trackId),
+          rawMatches.map(t => t.assetId),
+        );
+        const results: LocalCatalogCandidateTrack[] = [];
+        for (const rawParsed of rawMatches) {
+          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
+          if (!parsed) continue;
+          results.push(parsed);
+          if (results.length >= limit) break;
         }
         return results;
       });
@@ -998,8 +1521,7 @@ export function createReadOnlyLocalCatalogReader(
       if (!validYears.length || limit <= 0) return [];
       const decades = [...new Set(validYears.map(y => Math.floor(y / 10) * 10))].slice(0, 3);
       return withReadOnlyDb([], db => {
-        const gov = loadGovernanceState();
-        const results: LocalCatalogCandidateTrack[] = [];
+        const rawMatches: LocalCatalogCandidateTrack[] = [];
         const seen = new Set<string>();
         const stmt = db.prepare(`
           SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
@@ -1025,13 +1547,22 @@ export function createReadOnlyLocalCatalogReader(
             if (seen.has(row.id)) continue;
             const rawParsed = parseTrackRow(row);
             if (!rawParsed) continue;
-            const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
-            if (!parsed) continue;
-            if (parsed.artists.some(a => excludeArtists.has(a.toLocaleLowerCase()))) continue;
             seen.add(row.id);
-            results.push(parsed);
-            if (results.length >= limit) return results;
+            rawMatches.push(rawParsed);
           }
+        }
+        if (rawMatches.length === 0) return [];
+        const gov = loadGovernanceForSubset(
+          rawMatches.map(t => t.trackId),
+          rawMatches.map(t => t.assetId),
+        );
+        const results: LocalCatalogCandidateTrack[] = [];
+        for (const rawParsed of rawMatches) {
+          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
+          if (!parsed) continue;
+          if (parsed.artists.some(a => excludeArtists.has(a.toLocaleLowerCase()))) continue;
+          results.push(parsed);
+          if (results.length >= limit) break;
         }
         return results;
       });
@@ -1063,15 +1594,10 @@ export function createReadOnlyLocalCatalogReader(
           LIMIT 1
         `);
 
-        const gov = loadGovernanceState();
         const seenTrackIds = new Set<string>();
-        const artistCounts = new Map<string, number>();
-        const albumKeys = new Set<string>();
-        const primaryPass: LocalCatalogCandidateTrack[] = [];
-        const overflowPass: LocalCatalogCandidateTrack[] = [];
-
+        const sampledRaw: LocalCatalogCandidateTrack[] = [];
         const phase = Math.abs(seedHash) % span;
-        for (let i = 0; i < probeCount && primaryPass.length < limit; i += 1) {
+        for (let i = 0; i < probeCount; i += 1) {
           const offsetInSpan = Math.floor((phase + (i * span) / probeCount) % span);
           const targetRowId = minId + offsetInSpan;
           const row = probeStmt.get(targetRowId) as
@@ -1088,7 +1614,22 @@ export function createReadOnlyLocalCatalogReader(
           seenTrackIds.add(row.id);
           const rawParsed = parseTrackRow(row);
           if (!rawParsed) continue;
-          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
+          sampledRaw.push(rawParsed);
+        }
+
+        if (sampledRaw.length === 0) return [];
+        const gov = loadGovernanceForSubset(
+          sampledRaw.map(t => t.trackId),
+          sampledRaw.map(t => t.assetId),
+        );
+        const artistCounts = new Map<string, number>();
+        const albumKeys = new Set<string>();
+        const primaryPass: LocalCatalogCandidateTrack[] = [];
+        const overflowPass: LocalCatalogCandidateTrack[] = [];
+
+        for (const rawParsed of sampledRaw) {
+          if (primaryPass.length >= limit) break;
+          const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
           if (!parsed) continue;
           const leadArtist = (parsed.artists[0] ?? 'unknown').trim().toLocaleLowerCase();
           const albKey = parsed.album ? `${leadArtist}::${parsed.album.trim().toLocaleLowerCase()}` : '';

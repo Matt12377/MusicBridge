@@ -65,7 +65,8 @@ test('同名不同发行留在各自目录，桌面详情、移动成员和艺�
     const changed = detail.items.find(i=>i.trackNumber===4)!;
     assert.equal(changed.facts.metadata.raw.album,'标签误写');
     assert.equal(changed.displayMetadata?.album,'现场专辑');
-    assert.equal(changed.displayMetadata?.artist,'发行艺人');
+    assert.equal(changed.displayMetadata?.artist,'误标姓名');
+    assert.equal(changed.displayMetadata?.albumArtist,'发行艺人');
     const mobile = localAlbums.privateMobile.current({kind:'members',rootId:seeded.rootId,albumKey:album.id,
       offset:0,limit:20,query:'',trackId:null,editionId:null,groupHash:null});
     assert.equal(mobile.total,4);

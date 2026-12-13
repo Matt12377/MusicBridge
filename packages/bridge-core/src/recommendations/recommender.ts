@@ -94,6 +94,90 @@ export interface Daily35GenerationOutput {
 
 const canonicalGenre = (key: string) => mapLegacyFlatGenreToDualAxis(key)?.primaryGenre ?? key;
 const LONG_UNHEARD_MS = 60 * 24 * 3600_000;
+const yieldToEventLoop = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+let gbkReverseMap: Map<string, readonly [number, number]> | null | undefined;
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
+
+function getGbkReverseMap(): Map<string, readonly [number, number]> | null {
+  if (gbkReverseMap !== undefined) return gbkReverseMap;
+  try {
+    const decoder = new TextDecoder('gbk');
+    const map = new Map<string, readonly [number, number]>();
+    const pair = new Uint8Array(2);
+    for (let hi = 0x81; hi <= 0xfe; hi += 1) {
+      pair[0] = hi;
+      for (let lo = 0x40; lo <= 0xfe; lo += 1) {
+        if (lo === 0x7f) continue;
+        pair[1] = lo;
+        const ch = decoder.decode(pair);
+        if (ch.length === 1 && ch !== '\uFFFD' && !map.has(ch)) {
+          map.set(ch, [hi, lo]);
+        }
+      }
+    }
+    gbkReverseMap = map;
+  } catch {
+    gbkReverseMap = null;
+  }
+  return gbkReverseMap;
+}
+
+/**
+ * 识别常见标签乱码：含替换符 U+FFFD、私用区字符（如 UTF-8 误按 GBK 解码残留）、连续 ???，
+ * 或可严格逆向编码回 GBK 后完整解码为 >= 2 个常用汉字的 UTF-8 文本（如「鍞夊０鍙规皵」→「唉声叹气」）。
+ */
+export function isMojibakeText(input: string): boolean {
+  const text = input.trim();
+  if (!text) return false;
+  if (/[\uFFFD\uE000-\uF8FF]/u.test(text) || /\?{3,}/u.test(text)) return true;
+  if (!/[^\u0000-\u007F]/u.test(text)) return false;
+  const map = getGbkReverseMap();
+  if (!map) return false;
+  const bytes: number[] = [];
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x7f) {
+      bytes.push(code);
+    } else {
+      const pair = map.get(ch);
+      if (!pair) return false;
+      bytes.push(pair[0], pair[1]);
+    }
+  }
+  if (bytes.length < 6) return false;
+  try {
+    const decoded = utf8FatalDecoder.decode(new Uint8Array(bytes));
+    if (decoded === text) return false;
+    let cjkCount = 0;
+    for (const ch of decoded) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (cp >= 0x4e00 && cp <= 0x9fff) cjkCount += 1;
+    }
+    return cjkCount >= 2;
+  } catch {
+    return false;
+  }
+}
+
+const UNKNOWN_ARTIST_RE = /^(?:未知艺人|unknown(?:\s*artist)?|various(?:\s*artists)?)$/iu;
+const GENERIC_TRACK_TITLE_RE = /^(?:audio\s*)?(?:track|音轨|未知曲目|untitled)\s*#?\d*$/iu;
+const TRACK_PREFIX_TITLE_RE = /^(?:audio\s*)?(?:track|音轨)\s*#?\d+\s*[-–—:：]/iu;
+
+/** 拦截明显乱码、无标题占位符或无艺人无专辑的未整理音轨进入今日私藏。 */
+export function isSuspiciousDaily35Candidate(summary: MousaRecordingSummary): boolean {
+  const title = summary.title?.trim() ?? '';
+  if (!title) return true;
+  if (isMojibakeText(title)) return true;
+  if (summary.artists.some(a => isMojibakeText(a))) return true;
+  if (summary.album && isMojibakeText(summary.album)) return true;
+  if (GENERIC_TRACK_TITLE_RE.test(title)) return true;
+  const allUnknownArtist = summary.artists.length === 0 || summary.artists.every(a => !a.trim() || UNKNOWN_ARTIST_RE.test(a.trim()));
+  if (allUnknownArtist && (TRACK_PREFIX_TITLE_RE.test(title) || !summary.album?.trim() || summary.album.trim() === '未知专辑')) {
+    return true;
+  }
+  return false;
+}
 
 function deterministicHash(seed: string): number {
   const hex = createHash('sha256').update(seed).digest('hex').slice(0, 8);
@@ -330,22 +414,26 @@ export async function generateDaily35Plan(options: {
   };
 
   const seedEmbeddingIds = new Set<string>();
-  for (const s of seeds.slice(0, 120)) {
+  const seedLookupCap = Math.min(seeds.length, 120);
+  for (let i = 0; i < seedLookupCap; i += 1) {
+    const s = seeds[i]!;
     seedEmbeddingIds.add(s.recording.recordingId);
     const prof = lookupAcousticProfile(s.recording.recordingId, s);
     if (prof) seedEmbeddingIds.add(prof.recordingId);
+    if ((i + 1) % 32 === 0) await yieldToEventLoop();
   }
   const seedEmbeddings = audioIndex?.getEmbeddingsByRecordingIds && seedEmbeddingIds.size > 0
     ? await audioIndex.getEmbeddingsByRecordingIds([...seedEmbeddingIds]).catch(() => new Map<string, Float32Array>())
     : new Map<string, Float32Array>();
 
   const personalTaste = buildPersonalTasteModel({
-    seeds,
+    seeds: seeds.slice(0, 240),
     recentEvents: personalEvents,
     lookupProfile: lookupAcousticProfile,
     embeddings: seedEmbeddings,
     nowMs,
   });
+  await yieldToEventLoop();
 
   const clusteredSeeds = selectSeedsFromClusters(personalTaste, seeds, 24);
   const selectedSeeds = clusteredSeeds.slice(0, 10).map(x => x.seed);
@@ -380,6 +468,14 @@ export async function generateDaily35Plan(options: {
     if (blockedIds.has(summary.recordingId)) return;
     if (matchesHeartedSameRecording(summary)) return;
     if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
+    if (isSuspiciousDaily35Candidate(summary)) return;
+    if (audioIndex?.isStudioDurationOutlier?.({
+      title: summary.title,
+      artists: summary.artists,
+      durationMs: summary.durationMs,
+      album: summary.album,
+      versionMarkers: summary.versionMarkers,
+    })) return;
 
     const analysisState = opts?.analysisState ?? (opts?.dsp ? 'current' : 'metadata_only');
     let draft = candidates.get(summary.recordingId);
@@ -595,31 +691,38 @@ export async function generateDaily35Plan(options: {
           seedHash: dateSeedHash,
           maxPerArtist: 1,
         });
-        acousticSample.forEach((tr, idx) => {
+        await yieldToEventLoop();
+        for (let idx = 0; idx < acousticSample.length; idx += 1) {
+          const tr = acousticSample[idx]!;
           const ak = primaryArtistKey(tr.artists);
-          if (coldArtists.has(ak)) return;
+          if (coldArtists.has(ak)) continue;
           coldArtists.add(ak);
           const tags = [tr.primaryGenre, '新成员试探', ...(tr.editionLabel ? [tr.editionLabel] : [])].filter(Boolean);
           registerAcousticTrack(tr, 'acoustic-genre', idx, undefined, {
             explore: true,
             tags,
           });
-        });
+          if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+        }
       } catch {
         // 声学索引异常时回退本地目录抽样
       }
     }
     if (localCatalog && candidates.size < Math.max(policy.targetCount * 2, 70)) {
+      await yieldToEventLoop();
       const sample = localCatalog.sampleDeepCuts(Math.max(policy.targetCount * 2, 70), dateSeedHash);
-      sample.forEach((tr, idx) => {
+      await yieldToEventLoop();
+      for (let idx = 0; idx < sample.length; idx += 1) {
+        const tr = sample[idx]!;
         const ak = primaryArtistKey(tr.artists);
-        if (coldArtists.size >= policy.targetCount && coldArtists.has(ak)) return;
+        if (coldArtists.size >= policy.targetCount && coldArtists.has(ak)) continue;
         coldArtists.add(ak);
         registerLocalTrack(tr, 'local-deep-cut', idx, undefined, {
           explore: true,
           tag: '新成员试探',
         });
-      });
+        if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+      }
     }
   } else {
     // 汇总多簇声学种子（按各稳定兴趣簇轮询 + 近 14 天高频主动回听）
@@ -654,14 +757,18 @@ export async function generateDaily35Plan(options: {
           language: s.recording.language,
           ...(s.recording.durationMs ? { durationMs: s.recording.durationMs } : {}),
         }));
-        for (const id of audioIndex.resolveSameRecordingIdsForSeeds(heartSeedRefs)) {
-          excludeForAcoustic.add(id);
-          trackHeartRecordingIds.add(id);
+        for (let offset = 0; offset < heartSeedRefs.length; offset += 120) {
+          for (const id of audioIndex.resolveSameRecordingIdsForSeeds(heartSeedRefs.slice(offset, offset + 120))) {
+            excludeForAcoustic.add(id);
+            trackHeartRecordingIds.add(id);
+          }
+          if (offset + 120 < heartSeedRefs.length) await yieldToEventLoop();
         }
       } catch {
         // ignore
       }
     }
+    await yieldToEventLoop();
 
     // 计算校准后的流派偏好权重（单次快切不压低整个流派；仅 ≥3 首跨曲目快切才温和降权）
     const seedGenreWeights = new Map<string, number>();
@@ -699,7 +806,8 @@ export async function generateDaily35Plan(options: {
             minSimilarity: policy.exploreAcousticMinSim,
           },
         );
-        hits.forEach((hit, idx) => {
+        for (let idx = 0; idx < hits.length; idx += 1) {
+          const hit = hits[idx]!;
           const seedMatch = acousticSeedPairs.find(p => p.seed.recording.recordingId === hit.seedRecordingId)?.seed;
           const seedMeta = {
             recordingId: hit.seedRecordingId,
@@ -723,7 +831,7 @@ export async function generateDaily35Plan(options: {
             });
           } else {
             const rec = store.getRecordingSummary(hit.recordingId);
-            if (!rec) return;
+            if (!rec) continue;
             const unknownArtist = !seedArtistKeys.has(primaryArtistKey(rec.artists));
             mergeCandidate(rec, isBridgeExplore && unknownArtist ? 'bridge-exploration' : 'audio-neighbor', idx, seedMeta, {
               adjacent: isAdj || (isBridgeExplore && !unknownArtist),
@@ -735,11 +843,13 @@ export async function generateDaily35Plan(options: {
               ...(hit.reasonDetail ? { reasonDetail: hit.reasonDetail } : {}),
             });
           }
-        });
+          if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+        }
       } catch {
         // 声学索引不可用时自然走其余本地通道
       }
     }
+    await yieldToEventLoop();
 
     // --- 通道 2：个人属性区间匹配（仅在有足够个人证据时启用低频/人声区间检索） ---
     if (audioIndex?.queryByAttributeInterval && personalTaste.attributePreferences.length > 0) {
@@ -757,7 +867,9 @@ export async function generateDaily35Plan(options: {
             limit: 60,
             seedHash: dateSeedHash,
           });
-          attrHits.forEach((tr, idx) => {
+          await yieldToEventLoop();
+          for (let idx = 0; idx < attrHits.length; idx += 1) {
+            const tr = attrHits[idx]!;
             const unknownArtist = !seedArtistKeys.has(primaryArtistKey(tr.artists));
             const topGenre = personalTaste.clusters[0]?.genreHint;
             const crossesGenre = Boolean(topGenre && canonicalGenre(tr.primaryGenre) !== topGenre);
@@ -772,12 +884,14 @@ export async function generateDaily35Plan(options: {
                 tags: ['个人听感区间', tr.primaryGenre].filter(Boolean),
               },
             );
-          });
+            if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+          }
         } catch {
           // ignore
         }
       }
     }
+    await yieldToEventLoop();
 
     // --- 通道 3：校准流派细分召回 ---
     if (audioIndex?.queryByGenres && seedGenreWeights.size > 0) {
@@ -789,18 +903,22 @@ export async function generateDaily35Plan(options: {
           excludeRecordingIds: excludeForAcoustic,
           seedHash: dateSeedHash,
         });
-        genreHits.forEach((tr, idx) => {
+        await yieldToEventLoop();
+        for (let idx = 0; idx < genreHits.length; idx += 1) {
+          const tr = genreHits[idx]!;
           const tags = [tr.primaryGenre, ...(tr.editionLabel ? [tr.editionLabel] : []), ...(tr.isCueSegment ? ['整轨 CUE'] : [])];
           registerAcousticTrack(tr, 'acoustic-genre', idx, undefined, {
             adjacent: idx < 42,
             explore: idx >= 42,
             tags,
           });
-        });
+          if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+        }
       } catch {
         // ignore
       }
     }
+    await yieldToEventLoop();
 
     // --- 通道 4：同专辑未听遗珠 + 厂牌弱关联延展 ---
     if (audioIndex?.queryAlbumAndLabelSiblings && allAcousticSeedRefs.length > 0) {
@@ -810,7 +928,9 @@ export async function generateDaily35Plan(options: {
           allowCueSegments: allowDesktopCue,
           excludeRecordingIds: excludeForAcoustic,
         });
-        siblings.forEach((hit, idx) => {
+        await yieldToEventLoop();
+        for (let idx = 0; idx < siblings.length; idx += 1) {
+          const hit = siblings[idx]!;
           const tags = [
             hit.reasonKind === 'same_album' ? '同专辑遗珠' : `厂牌 ${hit.labelHint ?? ''}`.trim(),
             hit.track.primaryGenre,
@@ -828,11 +948,13 @@ export async function generateDaily35Plan(options: {
               ...(hit.reasonKind === 'same_label' && hit.labelHint ? { labelHint: hit.labelHint } : {}),
             },
           );
-        });
+          if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+        }
       } catch {
         // ignore
       }
     }
+    await yieldToEventLoop();
 
     // --- 通道 5：私人共同收听关系（严格仅本人主动会话，排除系统日推自动连播） ---
     if (personalTaste.coListenNeighbors.size > 0) {
@@ -868,46 +990,71 @@ export async function generateDaily35Plan(options: {
         });
       });
     }
+    await yieldToEventLoop();
 
     // --- 通道 6：本地曲库只读元数据召回（完全离线可独立运行，不依赖网易云） ---
     if (localCatalog) {
       const seedArtists = [...new Set(selectedSeeds.flatMap(s => s.recording.artists))].slice(0, 8);
-      const sameArtistLocal = localCatalog.findByArtists(seedArtists, 48);
-      sameArtistLocal.forEach((track, idx) => {
-        const matchingSeed = selectedSeeds.find(s =>
-          s.recording.artists.some(a => track.artists.some(ta => ta.toLocaleLowerCase() === a.toLocaleLowerCase())),
-        );
-        const clusterId = matchingSeed ? seedClusterById.get(matchingSeed.recording.recordingId) : undefined;
-        registerLocalTrack(track, 'local-library-meta', idx, matchingSeed ?? selectedSeeds[0], {
-          tag: track.audioFormat ? `本地 ${track.audioFormat}` : '本地曲库',
-          ...(clusterId ? { clusterId } : {}),
-        });
-      });
+      const seenArtistTrackIds = new Set<string>();
+      const perArtistLimit = Math.max(6, Math.ceil(48 / Math.max(1, seedArtists.length)));
+      let artistRank = 0;
+      for (const artist of seedArtists) {
+        const artistTracks = localCatalog.findByArtists([artist], perArtistLimit);
+        await yieldToEventLoop();
+        for (const track of artistTracks) {
+          if (seenArtistTrackIds.has(track.trackId)) continue;
+          seenArtistTrackIds.add(track.trackId);
+          const matchingSeed = selectedSeeds.find(s =>
+            s.recording.artists.some(a => track.artists.some(ta => ta.toLocaleLowerCase() === a.toLocaleLowerCase())),
+          );
+          const clusterId = matchingSeed ? seedClusterById.get(matchingSeed.recording.recordingId) : undefined;
+          registerLocalTrack(track, 'local-library-meta', artistRank++, matchingSeed ?? selectedSeeds[0], {
+            tag: track.audioFormat ? `本地 ${track.audioFormat}` : '本地曲库',
+            ...(clusterId ? { clusterId } : {}),
+          });
+          if (seenArtistTrackIds.size >= 48) break;
+        }
+        if (seenArtistTrackIds.size >= 48) break;
+      }
+      await yieldToEventLoop();
 
       const decadeLimit = seedGenreWeights.size > 0 ? 16 : 36;
-      const decadeLocal = localCatalog.findByDecade(
-        seedYears.length ? seedYears : [1995, 2005],
-        seedArtistKeys,
-        decadeLimit,
-      );
-      decadeLocal.forEach((track, idx) => {
-        registerLocalTrack(track, 'local-library-meta', idx + 12, selectedSeeds[0], {
-          adjacent: true,
-          tag: track.year ? `${Math.floor(track.year / 10) * 10}s 年代` : '相邻年代',
-        });
-      });
+      const decadeSeeds = seedYears.length ? seedYears : [1995, 2005];
+      const uniqueDecades = [...new Set(decadeSeeds.map(y => Math.floor(y / 10) * 10))].slice(0, 3);
+      const seenDecadeTrackIds = new Set<string>();
+      const perDecadeLimit = Math.max(8, Math.ceil(decadeLimit / Math.max(1, uniqueDecades.length)));
+      let decadeRank = 0;
+      for (const decade of uniqueDecades) {
+        const decadeLocal = localCatalog.findByDecade([decade], seedArtistKeys, perDecadeLimit);
+        await yieldToEventLoop();
+        for (const track of decadeLocal) {
+          if (seenDecadeTrackIds.has(track.trackId)) continue;
+          seenDecadeTrackIds.add(track.trackId);
+          registerLocalTrack(track, 'local-library-meta', 12 + decadeRank++, selectedSeeds[0], {
+            adjacent: true,
+            tag: track.year ? `${Math.floor(track.year / 10) * 10}s 年代` : '相邻年代',
+          });
+          if (seenDecadeTrackIds.size >= decadeLimit) break;
+        }
+        if (seenDecadeTrackIds.size >= decadeLimit) break;
+      }
+      await yieldToEventLoop();
 
       const deepCutLimit = options.refreshRevision ? 56 : 32;
       const deepCuts = localCatalog.sampleDeepCuts(deepCutLimit, dateSeedHash);
-      deepCuts.forEach((track, idx) => {
-        if (seedArtistKeys.has(primaryArtistKey(track.artists))) return;
+      await yieldToEventLoop();
+      for (let idx = 0; idx < deepCuts.length; idx += 1) {
+        const track = deepCuts[idx]!;
+        if (seedArtistKeys.has(primaryArtistKey(track.artists))) continue;
         registerLocalTrack(track, 'local-deep-cut', idx, selectedSeeds[0], {
           explore: true,
           tag: '曲库深曲探索',
         });
-      });
+        if ((idx + 1) % 24 === 0) await yieldToEventLoop();
+      }
     }
   }
+  await yieldToEventLoop();
 
   // --- 带试听分母的语种偏好权重（未知语种保持中性 1.0，绝不惩罚） ---
   const langMultiplier = new Map<MousaRecordingLanguage, number>();

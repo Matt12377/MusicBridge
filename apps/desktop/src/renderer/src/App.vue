@@ -256,7 +256,8 @@ const albumBrowser = useLocalAlbumGallery({ api: { queryAlbums: queryLocalAlbums
 const workbenchLibrary = useLocalWorkbenchLibrary({ api: window.musicBridge, storage: window.localStorage, canChangeLibrary: () => !localLibrary.maintenanceLocked.value, onChanged: () => { void refreshLocalLibraryFromWorkbench() } })
 const startupLibraryPreview = useStartupLibraryPreview({ storage: window.localStorage, ready: desktopReadReady,
   datasetId: () => workbenchLibrary.state.value?.datasetId ?? localLibrary.displayDatasetId.value ?? undefined, snapshot: () => albumBrowser.snapshot.value })
-const { currentTrack } = useLocalPlaybackArtwork({
+const mousaArtwork = createMousaArtworkResolver(() => window.musicBridge.mousaDaily35)
+const { currentTrack: localAlbumCurrentTrack } = useLocalPlaybackArtwork({
   getDatasetId: () => workbenchLibrary.state.value?.datasetId ?? localLibrary.displayDatasetId.value,
   isReadReady: () => desktopReadReady.value && coreState.value?.runtime === 'ready' && playbackSyncStatus.value === 'ready',
   getClockIdentity: () => playbackClockIdentity.value,
@@ -264,6 +265,18 @@ const { currentTrack } = useLocalPlaybackArtwork({
   getTrack: () => sourceCurrentTrack.value,
   getOpenedAlbums: () => [{ album: albumBrowser.selectedAlbum.value, tracks: albumBrowser.tracks.value }],
   read: readLocalArtworkWithFlow,
+})
+// 今日私藏/红心/分类频道/个人歌单播放本地无损曲目时，未经过本地专辑浏览器打开专辑，
+// 需统一回落到 mousaArtwork.resolveTrackId 补齐底部播放条与全屏播放页封面。
+const currentTrack = computed(() => {
+  const track = localAlbumCurrentTrack.value
+  if (!track) return undefined
+  if (track.artworkUrl || track.artworkReference) return track
+  if ((playbackSource.value === 'local_file' || playback.playbackState.value?.source === 'local_file') && track.id) {
+    const resolvedUrl = mousaArtwork.resolveTrackId(track.id)
+    if (resolvedUrl) return { ...track, artworkUrl: resolvedUrl }
+  }
+  return track
 })
 const localLibraryViewMode = ref<'albums' | 'tracks'>('albums')
 const localLibrarySelectedTrackId = ref<string | null>(null)
@@ -1329,8 +1342,9 @@ function actionableMessage(error: unknown): string {
     case 'ROON_TRACK_ACTION_UNAVAILABLE':
       return '这首曲目的 Roon 播放操作不可用。'
     case 'ROON_LIBRARY_INVALID_REFERENCE':
-    case 'INVALID_IPC_REQUEST':
       return '这个 Roon 条目已过期，请返回专辑列表后重新打开。'
+    case 'INVALID_IPC_REQUEST':
+      return '请求参数异常，请重试。'
     default:
       return '操作暂时不可用，请稍后重试。'
   }
@@ -1481,7 +1495,6 @@ async function playAllDailyRecommendations(): Promise<void> {
 }
 
 const mousaDaily35 = useMousaDaily35(() => window.musicBridge.mousaDaily35)
-const mousaArtwork = createMousaArtworkResolver(() => window.musicBridge.mousaDaily35)
 const backgroundEngines = useBackgroundEngines()
 const smartPlaylist = useSmartPlaylist()
 const focusEnginesNonce = ref(0)

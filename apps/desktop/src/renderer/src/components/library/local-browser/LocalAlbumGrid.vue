@@ -5,7 +5,7 @@ import type { LocalAlbumArtworkInvalidation, LocalAlbumArtworkState, LocalAlbumA
 import { createGridArtworkCache, GRID_ARTWORK_DECODED_BYTES, type GridArtworkSource } from '../../../composables/application/local-library-browser/grid-artwork-cache.js'
 import { useGridWindow } from '../../../composables/useGridWindow.js'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
+import { localAlbumIdentity, localAlbumIssueLabel, localAlbumPrimaryBadge } from './presentation.js'
 
 const props = withDefaults(defineProps<{
   albums: readonly LocalAlbumSummary[]
@@ -277,7 +277,10 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
     <div ref="root" v-bind="grid.attrs.value" :style="grid.rootStyle.value" class="roon-album-grid local-album-grid" aria-label="本地专辑" :aria-busy="props.initialLoading || props.refreshing || props.loadingMore" @focusin="grid.onFocusIn" @focusout="grid.onFocusOut" @keydown="grid.onKeydown">
       <div v-for="{ item: album, index, style } in grid.rendered.value" :key="album.id" :data-grid-index="index" :style="style" class="local-album-grid-entry">
         <button type="button" class="roon-album-card" :data-local-album-id="album.id" :aria-label="`查看 ${album.title}，${localAlbumIdentity(album)}`" @click="emit('select', album, $event)">
-          <LocalAlbumArtwork :key="`${album.id}:${imageRetries[album.id] ?? 0}`" class="roon-artwork roon-album-art" :artwork="displayedArtworkFor(album)" :identity-key="requestIdentity(album)" :trace-key="desktopArtworkKey(requestIdentity(album))" :source-state="artworkCoverage(album)" :alt="`${album.title} 封面`" eager @image-error="onImageError(album, $event)" @image-load="onImageLoad(album, $event)" />
+          <span class="local-album-art-frame">
+            <LocalAlbumArtwork :key="`${album.id}:${imageRetries[album.id] ?? 0}`" class="roon-artwork roon-album-art" :artwork="displayedArtworkFor(album)" :identity-key="requestIdentity(album)" :trace-key="desktopArtworkKey(requestIdentity(album))" :source-state="artworkCoverage(album)" :alt="`${album.title} 封面`" eager @image-error="onImageError(album, $event)" @image-load="onImageLoad(album, $event)" />
+            <span v-if="localAlbumPrimaryBadge(album)" class="local-album-corner-badge" :class="`is-${localAlbumPrimaryBadge(album)!.tone}`">{{ localAlbumPrimaryBadge(album)!.label }}</span>
+          </span>
           <span class="roon-album-copy"><strong :title="album.title">{{ album.title }}</strong><small>{{ album.artists.join('、') || '未提供专辑艺术家' }}</small><small :title="localAlbumIdentity(album)">{{ localAlbumIdentity(album) }}</small><small v-if="localAlbumIssueLabel(album.statuses)" class="local-album-issue" :title="localAlbumIssueLabel(album.statuses)">{{ localAlbumIssueLabel(album.statuses) }}</small></span>
         </button>
         <button v-if="hasImageError(album) || needsExplicitRetry(album)" type="button" class="secondary-button local-album-cover-action" :disabled="!canRetryArtwork(album)" :aria-label="`重试读取 ${album.title} 的封面`" @click="retryArtwork(album)">重试封面</button>
@@ -300,6 +303,13 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
 .local-album-grid.roon-album-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .local-album-grid-entry { min-width: 0; position: relative; }
 .local-album-grid-entry > .roon-album-card { width: 100%; height: 100%; align-content: start; }
+.local-album-art-frame { position: relative; display: block; width: 100%; }
+.local-album-corner-badge { position: absolute; top: 8px; left: 8px; z-index: 2; max-width: calc(100% - 16px); padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; letter-spacing: 0.01em; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); }
+.local-album-corner-badge.is-master { background: rgba(34, 26, 12, 0.82); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.42); }
+.local-album-corner-badge.is-dsd { background: rgba(28, 22, 48, 0.84); color: #d1c4ff; border: 1px solid rgba(192, 174, 255, 0.42); }
+.local-album-corner-badge.is-hires { background: rgba(24, 30, 38, 0.8); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
+.local-album-corner-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.84); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
+.local-album-corner-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.88); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
 .local-album-grid-entry .roon-album-copy { align-self: start; }
 .local-album-cover-action { position: absolute; z-index: 3; top: 8px; right: 8px; min-height: 44px; }
 .roon-album-card.is-selected .roon-album-art { outline: 2px solid var(--mb-accent); outline-offset: 3px; }

@@ -101,6 +101,7 @@ export class MousaDaily35Service {
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
+  private readonly profileSummaryCache = new Map<string, { fetchedAt: number; indexVersion: string | undefined; summary: MousaTasteProfileSummary }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
   private readonly inFlightIssues = new Map<string, Promise<MousaDaily35Issue>>();
@@ -425,6 +426,7 @@ export class MousaDaily35Service {
       });
     }
 
+    this.profileSummaryCache.delete(accountDomain);
     return {
       recordingId: summary.recordingId,
       aggregatedLiked: state.aggregatedLiked,
@@ -604,7 +606,7 @@ export class MousaDaily35Service {
           };
         }
 
-        return this.store.saveIssue({
+        const saved = this.store.saveIssue({
           // Audit #R07: Keep existing issueId on in-place acoustic/policy upgrade or explicit refresh!
           issueId: (shouldUpgradeUnindexed || forceRefresh) && existing ? existing.issueId : `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
           accountDomain,
@@ -622,6 +624,8 @@ export class MousaDaily35Service {
           items: plan.items,
           backupPool: plan.backupPool,
         });
+        this.profileSummaryCache.delete(accountDomain);
+        return saved;
       } catch {
         const previous = this.store.getLatestIssue(accountDomain);
         if (previous) {
@@ -686,6 +690,7 @@ export class MousaDaily35Service {
       for (const slot of result.replacedSlots) replacedSlots.add(slot);
     }
 
+    if (accepted > 0) this.profileSummaryCache.delete(accountDomain);
     // Audit D07: Always adapt feedback issue replies to the requesting targetClient!
     // If targetClient was not provided, omit `issue` so the client re-fetches its own target view cleanly.
     const adaptedIssue =
@@ -705,6 +710,12 @@ export class MousaDaily35Service {
   getProfileSummary(accountDomainOverride?: string): MousaTasteProfileSummary {
     const resolvedDomain = this.resolveAccountDomain(accountDomainOverride);
     const accountDomain = resolvedDomain === 'netease:pending-identity' ? '__pending-identity-isolated__' : resolvedDomain;
+    const nowMs = this.now();
+    const liveIndexVersion = this.audioIndex?.indexVersion;
+    const cached = this.profileSummaryCache.get(accountDomain);
+    if (cached && cached.indexVersion === liveIndexVersion && nowMs - cached.fetchedAt < 30_000) {
+      return cached.summary;
+    }
     const seeds = this.store.getActiveHeartSeeds(accountDomain);
     let topGenres: Array<{ genre: string; weight: number }> | undefined;
     if (this.audioIndex?.computeSeedGenreWeights) {
@@ -725,10 +736,9 @@ export class MousaDaily35Service {
         topGenres = undefined;
       }
     }
-    const nowMs = this.now();
     const personalEvents = this.store.getPersonalBehaviorEvents(accountDomain, nowMs - 90 * 24 * 3600_000, 1500);
     const taste = buildPersonalTasteModel({
-      seeds,
+      seeds: seeds.slice(0, 120),
       recentEvents: personalEvents,
       ...(this.audioIndex?.lookupTrackProfile
         ? {
@@ -748,8 +758,8 @@ export class MousaDaily35Service {
       nowMs,
     });
     const stats = this.audioIndex?.getIndexStats?.() ?? null;
-    const base = this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres, stats);
-    return {
+    const base = this.store.getProfileSummary(accountDomain, liveIndexVersion, topGenres, stats);
+    const summary: MousaTasteProfileSummary = {
       ...base,
       policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,
       ...(taste.clusters.length > 0
@@ -775,6 +785,8 @@ export class MousaDaily35Service {
         : {}),
       ...(taste.coListenPairCount > 0 ? { coListenPairCount: taste.coListenPairCount } : {}),
     };
+    this.profileSummaryCache.set(accountDomain, { fetchedAt: nowMs, indexVersion: liveIndexVersion, summary });
+    return summary;
   }
 
   getLocalChannelPlaylist(options: {
@@ -880,6 +892,22 @@ export class MousaDaily35Service {
       hashes: options.hashes,
       trackIds: options.trackIds,
     }) ?? {};
+    return { items };
+  }
+
+  async getLocalArtworkBatchAsync(options: {
+    hashes?: readonly string[] | undefined;
+    trackIds?: readonly string[] | undefined;
+  }): Promise<MousaLocalArtworkBatchResult> {
+    const items = this.localCatalog?.getArtworkBatchAsync
+      ? await this.localCatalog.getArtworkBatchAsync({
+          hashes: options.hashes,
+          trackIds: options.trackIds,
+        })
+      : (this.localCatalog?.getArtworkBatch?.({
+          hashes: options.hashes,
+          trackIds: options.trackIds,
+        }) ?? {});
     return { items };
   }
 }

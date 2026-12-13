@@ -7,7 +7,7 @@ import type { LocalAlbumArtworkState, LocalAlbumSummary, LocalAlbumTrackItem } f
 import { localAlbumTrackPresentation } from '../../../composables/application/local-library-browser/presentation.js'
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
-import { localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
+import { localAlbumDetailBadges, localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
@@ -176,6 +176,9 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
         <div class="local-album-detail-heading">
           <h2 id="local-album-detail-heading" ref="heading" tabindex="-1">{{ props.album.title }}</h2>
           <p class="lede">{{ props.album.artists.join('、') || '未提供专辑艺术家' }}</p>
+          <div v-if="localAlbumDetailBadges(props.album).length" class="local-album-detail-badges" aria-label="母带与分轨形态">
+            <span v-for="badge in localAlbumDetailBadges(props.album)" :key="`${badge.tone}:${badge.label}`" class="local-album-detail-badge" :class="`is-${badge.tone}`">{{ badge.label }}</span>
+          </div>
           <p class="roon-album-detail-meta">{{ localAlbumIdentity(props.album) }} · {{ props.total || props.album.trackCount }} 首</p>
           <p class="local-album-source-status" role="status">{{ props.sourceStatus }}<span v-if="props.stale"> · 正在显示上次成功读取的详情</span></p>
         </div>
@@ -187,6 +190,7 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
           <p v-if="recordingNotice" class="local-album-hint" role="status">{{ recordingNotice }}</p>
           <p v-if="props.sourceUnavailable" class="local-album-hint">源目录离线或许可已撤销，恢复目录后可播放原文件。</p>
           <p v-else-if="!props.readAvailable" class="local-album-hint">专辑读取服务尚未接入，播放资格暂不可确认。</p>
+          <p v-if="props.album.masterKind === 'whole-disc-split'" class="local-album-hint">此条目为原始整轨母带文件，同目录已存在已分轨的独立曲目；可在本地曲库点击「已分轨」筛选仅看分轨专辑。</p>
           <p v-if="hasCueSegments" class="local-album-hint">CUE 段落直送尚不支持，段落信息保留；可播放的完整音轨仍沿用原播放入口。</p>
         </div>
       </div>
@@ -231,6 +235,14 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 .local-album-detail .roon-album-detail-copy h2 { width: fit-content; max-width: 100%; margin: 0 0 6px; color: var(--mb-text-primary); font-size: clamp(28px, 2.2vw, 36px); line-height: 1.2; letter-spacing: -.025em; overflow-wrap: anywhere; outline: none; }
 .local-album-detail .roon-album-detail-copy h2:focus:not(:focus-visible) { outline: none; }
 .local-album-detail .roon-album-detail-copy .lede { max-width: none; margin: 0 0 8px; color: var(--mb-accent); font-size: clamp(22px, 1.7vw, 28px); line-height: 1.25; overflow-wrap: anywhere; }
+.local-album-detail-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.local-album-detail-badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1.5; }
+.local-album-detail-badge.is-master { background: rgba(245, 211, 128, 0.14); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.38); }
+.local-album-detail-badge.is-dsd { background: rgba(192, 174, 255, 0.14); color: #d1c4ff; border: 1px solid rgba(192, 174, 255, 0.38); }
+.local-album-detail-badge.is-hires { background: rgba(140, 206, 255, 0.14); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
+.local-album-detail-badge.is-whole-disc-split { background: rgba(130, 222, 198, 0.14); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
+.local-album-detail-badge.is-whole-disc-unsplit { background: rgba(255, 168, 112, 0.16); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.45); }
+.local-album-detail-badge.is-split { background: rgba(255, 255, 255, 0.08); color: var(--mb-text-secondary); border: 1px solid var(--mb-glass-border); }
 .local-album-detail .roon-album-detail-meta { margin: 0; font-size: 12px; line-height: 1.6; }
 .local-album-detail-actions { margin: 0; gap: 12px; }
 .local-album-detail-actions button { min-height: 44px; border-radius: 999px; }

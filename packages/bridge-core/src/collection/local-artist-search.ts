@@ -1,4 +1,4 @@
-import { missingArtistLink, classificationVersion, classifiedAlbumKey, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
+import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
 import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
@@ -88,7 +88,7 @@ PRAGMA application_id=${APP_ID}; PRAGMA user_version=1;`;
 /** 独立派生库不改主库schema或账本；任何失败保留原库事实，下次可重新建立。 */
 export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
-  localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'>;
+  localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
   governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'>;
   assertCurrent(): void;
@@ -188,9 +188,8 @@ export function createLocalArtistSearchService(options: {
     const facts = { ...original, metadata };
     if (!isLocalLibraryTrackSummary(facts)) return fail('UNAVAILABLE');
     const performers = credits(localMetadataArtists(metadata)), albumArtists = credits(localMetadataArtists(metadata, 'album'));
-    const directory = row.member.fact.relative.slice(0, Math.max(0, row.member.fact.relative.lastIndexOf('/')));
     const commonOwner = row.album.editionId === null && row.album.artists.length === 1
-      && row.album.id === classifiedAlbumKey(row.album.rootId, directory, row.album.title)
+      && isClassifiedAlbumForRelative(row.album, row.member.fact.relative)
       ? credits([...row.album.artists]) : [];
     // 可靠的单艺人发行可从主艺人检索到全部曲目，原多人表演者和客串关系仍然保留。
     if (!performers.length && !commonOwner.length) {
@@ -524,7 +523,7 @@ export function createLocalArtistSearchService(options: {
   }
   function findAlbums(request: ArtistQuery) {
     const { db, revision } = current();
-    return cachedQuery(revision, JSON.stringify(['albums', request.query, request.offset, request.limit]), () => {
+    const result = cachedQuery(revision, JSON.stringify(['albums', request.query, request.offset, request.limit]), () => {
       const where = searchWhere(request.query);
       const from = `FROM albums a JOIN documents d ON d.kind='album' AND d.id=a.id WHERE ${where.sql}`;
       const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
@@ -535,6 +534,8 @@ export function createLocalArtistSearchService(options: {
       });
       return { query: request.query, ...page(request.offset, request.limit, total, revision, items) };
     });
+    options.localAlbums.rememberVisibleAlbums?.(result.items);
+    return result;
   }
   function findTracks(request: ArtistQuery) {
     const { db, revision } = current();
@@ -578,12 +579,14 @@ export function createLocalArtistSearchService(options: {
         const total = pagedTotal(db, rows, request.offset, from, values);
         const items = rows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
         const result = { ...request, ...page(request.offset, request.limit, total, revision, items) };
-        if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE'); return result;
+        if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE');
+        return result;
       };
-      if (request.offset === 0 && request.limit <= 6) {
-        return cachedQuery(revision, JSON.stringify(['artist-albums', request.artistId, request.relation, request.limit]), compute);
-      }
-      return compute();
+      const result = request.offset === 0 && request.limit <= 6
+        ? cachedQuery(revision, JSON.stringify(['artist-albums', request.artistId, request.relation, request.limit]), compute)
+        : compute();
+      options.localAlbums.rememberVisibleAlbums?.(result.items);
+      return result;
     },
     async queryArtistTracks(request: LocalArtistTracksQuery, mode: 'wait' | 'interactive' = 'wait'): Promise<LocalArtistTracksPage> {
       if (!isLocalArtistTracksQuery(request)) return fail('INVALID_REQUEST'); await refreshForRead(mode); const { db, revision } = current(); artistExists(db, request.artistId);
