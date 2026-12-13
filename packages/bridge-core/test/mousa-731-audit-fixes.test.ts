@@ -18,6 +18,17 @@ import type { RoonPort } from '../src/roon/types.js';
 import type { Logger } from '../src/logging/logger.js';
 import type { AudioIndexPort, AcousticTrackRecord } from '../src/recommendations/audio-index.js';
 import { localPlaybackSubmissionUnconfirmed } from '../../../apps/desktop/src/renderer/src/components/player/details.js';
+import { LibraryGovernanceStore } from '../src/governance/store.js';
+import { GovernanceOverlayProjector } from '../src/governance/overlay-projector.js';
+import {
+  isLocalAlbumPage,
+  isLocalArtistPage,
+  isLocalCatalogCommandResult,
+  isLocalLibraryTrackDetail,
+  type LocalAlbumPage,
+  type LocalArtistPage,
+  type LocalLibraryTrackDetail,
+} from '@music-bridge/contracts';
 
 const silentLogger: Logger = {
   info() {},
@@ -643,4 +654,176 @@ test('U3：新成员冷启动跨全流派声学分层抽样（35 位不同艺人
   const acousticHits = healed.items.filter(it => it.analysisState === 'current').length;
   assert.equal(acousticHits, 35, '接入声学索引后冷启动应为真实 35/35 声学命中');
   store.close();
+});
+
+test('7.3.2：治理投影严守 localCatalog.trackDetail / genres / missing-artwork / localArtist 分页合约，绝不触发 protocol-failure 停服', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'mousa-732-gov-contract-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const govStore = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  t.after(() => govStore.close());
+
+  const trackId = '74f00315-b7df-4042-b982-c64e628489c4';
+  const assetId = 'b25a076c-4fa7-4a3e-b0b1-6cef3c1de358';
+  const rootId = '1ea95b27-08fa-48b0-8bb2-7c32d840fa82';
+  const sourceRootId = 'e68f15a2-bab6-4521-8ef1-0b601b1a610d';
+
+  // 复现 M2 Max Matt 今日私藏第 7 首（RADWIMPS）：raw 无 year，治理侧库补了 year=2022 + canonicalArtist + 时长缓存
+  govStore.applyOverlayBatch({
+    action: 'test-732',
+    title: '7.3.2 回归样本',
+    patches: [{
+      trackId,
+      role: 'playable_track',
+      title: '病室での吐露',
+      artist: 'RADWIMPS',
+      canonicalArtist: 'RADWIMPS',
+      year: 2022,
+      language: 'ja',
+      region: '日本',
+      confidence: 0.9,
+      ruleSource: 'dual-axis:dir_prior',
+      primaryGenre: 'soundtrack_stage',
+    }],
+  });
+  govStore.upsertDurations([{
+    assetId,
+    relative: 'RADWIMPS/OST/008.flac',
+    durationMs: 100080,
+    sampleRate: 48000,
+    bitDepth: 24,
+    channels: 2,
+    scannedAt: Date.now(),
+  }]);
+  govStore.upsertArtworkOverride({
+    albumKey: 'album:radwimps-ost',
+    rootId,
+    relativeDir: 'RADWIMPS/OST',
+    filePath: path.join(dir, 'cover.jpg'),
+    sourceLabel: 'db-cover',
+    width: 600,
+    height: 600,
+    updatedAt: Date.now(),
+  });
+
+  const projector = new GovernanceOverlayProjector(govStore);
+
+  // 1) localCatalog.trackDetail：包含 genres 字段 + 治理侧库有 year=2022 与缓存时长，投影后必须通过严格合约校验
+  const rawDetail: LocalLibraryTrackDetail = {
+    track: { id: trackId, assetId, selectionRevision: '1', segment: null },
+    asset: {
+      id: assetId,
+      libraryRootId: rootId,
+      sourceRootId,
+      rootRevision: '1',
+      fileRevision: '1',
+      locationRevision: '1',
+      sampleFrames: null,
+      timebaseHz: null,
+    },
+    metadata: {
+      raw: {
+        title: '病室での吐露',
+        artist: 'RADWIMPS',
+        artists: ['RADWIMPS'],
+        album: '余命10年 (Original Soundtrack)',
+        genres: ['Soundtrack'],
+      },
+      override: null,
+      effective: {
+        title: '病室での吐露',
+        artist: 'RADWIMPS',
+        artists: ['RADWIMPS'],
+        album: '余命10年 (Original Soundtrack)',
+        genres: ['Soundtrack'],
+      },
+    },
+    versionTokens: [],
+    editions: [],
+    fileParameters: {
+      container: 'FLAC',
+      codec: 'FLAC',
+      lossless: true,
+      sampleRateHz: 48000,
+      channels: 2,
+      bitsPerSample: 24,
+      durationMs: null,
+      evidence: 'bounded-parser-reported',
+    },
+  };
+  const projectedDetail = projector.projectLocalLibraryTrackDetail(rawDetail);
+  assert.equal(isLocalLibraryTrackDetail(projectedDetail), true, 'projectLocalLibraryTrackDetail 必须通过 isLocalLibraryTrackDetail 校验');
+  assert.equal(isLocalCatalogCommandResult('localCatalog.trackDetail', projectedDetail), true, '必须通过 localCatalog.trackDetail 契约校验');
+  assert.equal(projectedDetail.fileParameters?.durationMs, 100080, '缓存时长应正常回填');
+  assert.equal(projectedDetail.metadata.effective.year, undefined, '不得破坏 raw + override === effective 不变量');
+
+  // 2) localAlbum.query(filter='missing-artwork')：即使有治理封面覆盖，也不得移除 missing-artwork 导致 isLocalAlbumPage 报错停服
+  const albumQuery = { query: '', rootId: null, filter: 'missing-artwork' as const, offset: 0, limit: 20 };
+  const albumPage: LocalAlbumPage = {
+    ...albumQuery,
+    total: 1,
+    hasMore: false,
+    counts: {
+      all: 1,
+      'has-artwork': 0,
+      'missing-artwork': 1,
+      'missing-lyrics': 0,
+      'cue-unsplit': 0,
+      'metadata-issue': 0,
+      'parse-failed': 0,
+      'loose-audio': 0,
+      'track-named-audio': 0,
+    },
+    items: [{
+      id: 'directory-' + 'a'.repeat(64),
+      kind: 'source-directory',
+      rootId,
+      editionId: null,
+      title: '余命10年 (Original Soundtrack)',
+      artists: ['RADWIMPS'],
+      year: null,
+      versionLabel: null,
+      trackCount: 1,
+      representativeTrackId: trackId,
+      revision: 'b'.repeat(64),
+      artworkAvailable: false,
+      artworkState: 'missing',
+      statuses: ['missing-artwork'],
+    }],
+  };
+  assert.equal(isLocalAlbumPage(albumPage, albumQuery), true, '测试夹具本身须符合 isLocalAlbumPage');
+  const projectedAlbumPage = projector.projectLocalAlbumPage(albumPage, () => 'RADWIMPS/OST');
+  assert.equal(isLocalAlbumPage(projectedAlbumPage, albumQuery), true, 'missing-artwork 过滤页投影后必须通过 isLocalAlbumPage 校验');
+
+  // 3) localArtist 分页：末页允许合并并修正 total，中间页（hasMore=true）绝不缩减 items.length 破坏分页不变量
+  const artistPageMid: LocalArtistPage = {
+    query: '',
+    offset: 0,
+    limit: 2,
+    total: 5,
+    hasMore: true,
+    revision: 'rev-1',
+    items: [
+      { id: 'local-artist:' + 'a'.repeat(64), name: '楊千嬅', source: 'local', albumCount: 2, trackCount: 20 },
+      { id: 'local-artist:' + 'b'.repeat(64), name: '杨千嬅', source: 'local', albumCount: 3, trackCount: 30 },
+    ],
+  };
+  const projectedMid = projector.projectLocalArtistPage(artistPageMid);
+  assert.equal(isLocalArtistPage(projectedMid), true, 'hasMore=true 分页投影必须通过 isLocalArtistPage 校验');
+
+  const artistPageEnd: LocalArtistPage = {
+    query: '杨千嬅',
+    offset: 0,
+    limit: 10,
+    total: 2,
+    hasMore: false,
+    revision: 'rev-1',
+    items: [
+      { id: 'local-artist:' + 'a'.repeat(64), name: '楊千嬅', source: 'local', albumCount: 2, trackCount: 20 },
+      { id: 'local-artist:' + 'b'.repeat(64), name: '杨千嬅', source: 'local', albumCount: 3, trackCount: 30 },
+    ],
+  };
+  const projectedEnd = projector.projectLocalArtistPage(artistPageEnd);
+  assert.equal(isLocalArtistPage(projectedEnd), true, 'hasMore=false 末页合并后必须通过 isLocalArtistPage 校验');
+  assert.equal(projectedEnd.items.length, 1);
+  assert.equal(projectedEnd.total, 1);
 });

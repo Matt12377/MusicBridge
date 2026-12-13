@@ -402,7 +402,13 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
             const altRes = await artistsFor(runtime).search({ ...payload, query: alt }, 'interactive');
             if (altRes.artists.items.length > 0 || altRes.albums.items.length > 0 || altRes.tracks.items.length > 0) {
               const altProjected = gov.projectLocalArtistSearchResult(altRes, resolveDir);
-              return { ...altProjected, query: payload.query };
+              return {
+                ...altProjected,
+                query: payload.query,
+                artists: { ...altProjected.artists, query: payload.query },
+                albums: { ...altProjected.albums, query: payload.query },
+                tracks: { ...altProjected.tracks, query: payload.query },
+              };
             }
           } catch {
             // ignore alias fallback error

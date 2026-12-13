@@ -3,8 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import {
+  isFileAudioParameters,
   isLocalArtworkImage,
   isLocalCatalogText,
+  isLocalMetadata,
   LOCAL_ARTWORK_DISPLAY_BYTES,
   LOCAL_ARTWORK_INPUT_BYTES,
   type LocalAlbumPage,
@@ -327,7 +329,9 @@ export class GovernanceOverlayProjector {
 
   getCachedDurationMs(assetId: string): number | undefined {
     const rec = this.getTables().durations.get(assetId);
-    return rec && rec.durationMs > 0 ? rec.durationMs : undefined;
+    if (!rec || !Number.isFinite(rec.durationMs) || rec.durationMs <= 0) return undefined;
+    const rounded = Math.round(rec.durationMs);
+    return Number.isSafeInteger(rounded) && rounded > 0 ? rounded : undefined;
   }
 
   isPinnedPrimaryDir(rootId: string, relativeDir: string): boolean {
@@ -498,7 +502,11 @@ export class GovernanceOverlayProjector {
     artworkPrepared?: boolean | undefined;
     artworkState?: 'available' | 'missing' | 'unknown' | 'source-unavailable' | undefined;
     statuses?: readonly string[] | undefined;
-  }>(album: T, resolveTrackDir?: (trackId: string) => string | undefined): T {
+  }>(
+    album: T,
+    resolveTrackDir?: (trackId: string) => string | undefined,
+    options?: { preserveMissingArtworkStatus?: boolean },
+  ): T {
     const ov = album.representativeTrackId ? this.getTables().overlays.get(album.representativeTrackId) : undefined;
     let changed = false;
     let title = album.title;
@@ -546,7 +554,8 @@ export class GovernanceOverlayProjector {
       }
     }
     // 治理侧库已补齐高清封面（含纯 DB db-covers/ 模式）：同步点亮本地专辑墙封面就绪态！
-    if (resolveTrackDir && album.rootId && album.representativeTrackId && this.hasAnyArtworkOverrides()) {
+    // 当调用方按 `missing-artwork` 过滤分页时，必须保持 `missing-artwork` 与 artworkState 一致，否则会违反 isLocalAlbumPage 合约。
+    if (!options?.preserveMissingArtworkStatus && resolveTrackDir && album.rootId && album.representativeTrackId && this.hasAnyArtworkOverrides()) {
       const dir = resolveTrackDir(album.representativeTrackId);
       if (dir !== undefined && this.getArtworkOverride(album.rootId, dir)) {
         if (!artworkAvailable || artworkState === 'missing' || artworkState === 'unknown') {
@@ -578,9 +587,10 @@ export class GovernanceOverlayProjector {
   }
 
   projectLocalAlbumPage(page: LocalAlbumPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalAlbumPage {
+    const preserveMissingArtworkStatus = page.filter === 'missing-artwork';
     return {
       ...page,
-      items: page.items.map(album => this.projectLocalAlbumSummary(album, resolveTrackDir)),
+      items: page.items.map(album => this.projectLocalAlbumSummary(album, resolveTrackDir, { preserveMissingArtworkStatus })),
     };
   }
 
@@ -597,20 +607,23 @@ export class GovernanceOverlayProjector {
   }
 
   projectLocalLibraryTrackDetail(detail: LocalLibraryTrackDetail): LocalLibraryTrackDetail {
-    const nextEffective = this.projectLocalMetadata(detail.track.id, detail.metadata.effective);
+    // 7.3.2 关键修复：LocalLibraryTrackDetail.metadata 必须严格满足 isLocalMetadataView(raw + override === effective)，
+    // 绝不能把治理侧库的展示补全覆写进 metadata.effective，否则 dataset-owner-client 会判定 protocol-failure 并停服！
     let nextFileParams = detail.fileParameters;
     if (nextFileParams && (nextFileParams.durationMs === null || nextFileParams.durationMs <= 0)) {
       const cachedDur = this.getCachedDurationMs(detail.asset.id);
       if (cachedDur !== undefined) {
-        nextFileParams = { ...nextFileParams, durationMs: cachedDur };
+        const candidate = { ...nextFileParams, durationMs: cachedDur };
+        if (isFileAudioParameters(candidate)) {
+          nextFileParams = candidate;
+        }
       }
     }
-    if (nextEffective === detail.metadata.effective && nextFileParams === detail.fileParameters) {
+    if (nextFileParams === detail.fileParameters) {
       return detail;
     }
     return {
       ...detail,
-      metadata: { ...detail.metadata, effective: nextEffective },
       fileParameters: nextFileParams,
     };
   }
@@ -620,10 +633,16 @@ export class GovernanceOverlayProjector {
     const items = page.items.map(item => {
       // facts 仍须通过原始标签与人工覆盖的一致性校验，展示补名不能伪装成人工编辑。
       const original = item.facts;
-      const display = this.projectLocalMetadata(original.track.id, item.displayMetadata ?? original.metadata.effective);
+      const displayCandidate = this.projectLocalMetadata(original.track.id, item.displayMetadata ?? original.metadata.effective);
+      const display = isLocalMetadata(displayCandidate) ? displayCandidate : original.metadata.effective;
       const duration = original.fileParameters && !original.fileParameters.durationMs ? this.getCachedDurationMs(original.asset.id) : undefined;
-      const facts = original.fileParameters && duration !== undefined
-        ? { ...original, fileParameters: { ...original.fileParameters, durationMs: duration } } : original;
+      let facts = original;
+      if (original.fileParameters && duration !== undefined) {
+        const candidateParams = { ...original.fileParameters, durationMs: duration };
+        if (isFileAudioParameters(candidateParams)) {
+          facts = { ...original, fileParameters: candidateParams };
+        }
+      }
       return { ...item, facts, ...(display !== original.metadata.effective ? { displayMetadata: display } : {}) };
     });
     return { ...page, album, items };
@@ -674,9 +693,19 @@ export class GovernanceOverlayProjector {
     }
 
     const items = orderedKeys.map(k => byKey.get(k)!);
+    // isLocalArtistPage 严格要求 items.length === Math.min(limit, Math.max(0, total - offset)) 且 hasMore === (offset + items.length < total)。
+    // 若分页未到底（hasMore === true），页内删行会破坏分页合约，仅在末页/完整页时合并去重并同步修正 total。
+    if (mergedDuplicates > 0 && page.hasMore) {
+      return {
+        ...page,
+        items: page.items.map(raw => this.projectLocalArtistSummary(raw)),
+      };
+    }
+    const nextTotal = mergedDuplicates > 0 ? page.offset + items.length : page.total;
     return {
       ...page,
-      total: Math.max(items.length, page.total - mergedDuplicates),
+      total: nextTotal,
+      hasMore: page.offset + items.length < nextTotal,
       items,
     };
   }

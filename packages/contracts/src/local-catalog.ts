@@ -204,7 +204,7 @@ const libraryArray = (v: unknown, max: number): v is unknown[] => {
   return true;
 };
 const libraryMetadata = (v: unknown): v is LocalMetadata => record(v) && Reflect.ownKeys(v).every(k => typeof k === 'string'
-  && [...LOCAL_METADATA_TEXT_FIELDS, ...LOCAL_METADATA_ARTIST_FIELDS].includes(k as typeof LOCAL_METADATA_TEXT_FIELDS[number]) && Object.prototype.propertyIsEnumerable.call(v, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(v, k)!, 'value')) && isLocalMetadata(v);
+  && (k === 'genres' || [...LOCAL_METADATA_TEXT_FIELDS, ...LOCAL_METADATA_ARTIST_FIELDS].includes(k as typeof LOCAL_METADATA_TEXT_FIELDS[number])) && Object.prototype.propertyIsEnumerable.call(v, k) && Object.hasOwn(Object.getOwnPropertyDescriptor(v, k)!, 'value')) && isLocalMetadata(v);
 const libraryIdentity = (v: Record<string, unknown>): boolean => record(v.track) && libraryClosed(v.track, ['id', 'assetId', 'selectionRevision', 'segment'])
   && (v.track.segment === null || record(v.track.segment) && libraryClosed(v.track.segment, ['id', 'startFrame', 'endFrameExclusive', 'timebaseHz']))
   && isLocalTrack(v.track) && record(v.asset) && libraryClosed(v.asset, ['id', 'libraryRootId', 'sourceRootId', 'rootRevision', 'fileRevision', 'locationRevision', 'sampleFrames', 'timebaseHz']) && isAudioAsset(v.asset) && v.track.assetId === v.asset.id;
