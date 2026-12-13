@@ -98,3 +98,5 @@ export * from './acoustics.js';
 export * from './genre-taxonomy.js';
 export * from './background-tasks.js';
 export * from './smart-playlist.js';
+export * from './karaoke.js';
+export * from './music-analysis.js';

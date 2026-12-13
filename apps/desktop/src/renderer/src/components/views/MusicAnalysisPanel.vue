@@ -1,0 +1,200 @@
+<script setup lang="ts">
+import { computed, inject, onMounted, ref } from 'vue'
+import { useMusicAnalysis } from '../../composables/useMusicAnalysis.js'
+import { karaokeLauncherKey } from '../../karaoke-context.js'
+
+const ma = useMusicAnalysis()
+const karaokeLauncher = inject(karaokeLauncherKey, undefined)
+
+const selectedTag = ref<string>('')
+const selectedBpm = ref<string>('')
+const searchQuery = ref('')
+
+const overview = computed(() => ma.overview.value)
+const job = computed(() => overview.value?.job ?? null)
+const running = computed(() => job.value?.status === 'running')
+const tracks = computed(() => ma.queryResult.value?.items ?? [])
+const totalMatches = computed(() => ma.queryResult.value?.total ?? 0)
+
+async function runQuery(): Promise<void> {
+  const bpmBucket = overview.value?.bpmBuckets.find((b) => b.id === selectedBpm.value)
+  await ma.queryTracks({
+    ...(selectedTag.value ? { tag: selectedTag.value } : {}),
+    ...(bpmBucket ? { bpmMin: bpmBucket.minBpm, bpmMax: bpmBucket.maxBpm } : {}),
+    ...(searchQuery.value.trim() ? { query: searchQuery.value.trim() } : {}),
+    limit: 30,
+    offset: 0,
+  })
+}
+
+async function selectTag(tag: string): Promise<void> {
+  selectedTag.value = selectedTag.value === tag ? '' : tag
+  await runQuery()
+}
+
+async function selectBpm(id: string): Promise<void> {
+  selectedBpm.value = selectedBpm.value === id ? '' : id
+  await runQuery()
+}
+
+function sendTrackToKaraoke(item: { sourceEntityId: string; title: string; artist: string; album: string }): void {
+  karaokeLauncher?.openTrackForKaraoke({
+    sourceTrackId: item.sourceEntityId,
+    title: item.title,
+    artist: item.artist,
+    album: item.album,
+  })
+}
+
+onMounted(async () => {
+  await ma.refreshOverview()
+  if ((ma.overview.value?.semanticTaggedTracks ?? 0) > 0) {
+    await runQuery()
+  }
+})
+</script>
+
+<template>
+  <section v-if="ma.available.value" class="ma-panel" data-component="MusicAnalysisPanel">
+    <div class="ma-header">
+      <div>
+        <h3>声学语义与乐理分析（CLAP 盘活 + 原生 BPM/调性）</h3>
+        <p>利用已有 CLAP 向量零重算打出场景/乐器/氛围标签，并支持红心优先增量扫描 BPM 与调性，反哺智能筛选与 K 歌定调。</p>
+      </div>
+      <div class="ma-actions">
+        <button type="button" class="primary-button" :disabled="running" @click="ma.startSemanticTagging()">
+          <i class="bi bi-stars" aria-hidden="true"></i> 一键盘活 CLAP 语义打标
+        </button>
+        <button type="button" class="secondary-button" :disabled="running || !overview?.karaokeAnalyzerAvailable" @click="ma.startTheoryScan({ limit: 300, prioritizeHearted: true })">
+          <i class="bi bi-music-note" aria-hidden="true"></i> 增量扫描 BPM / 调性 (300首)
+        </button>
+        <button v-if="running" type="button" class="secondary-button" @click="ma.stopJob()">停止</button>
+      </div>
+    </div>
+
+    <div class="ma-stats">
+      <div class="ma-stat">
+        <span>已建库 CLAP 向量</span>
+        <strong>{{ (overview?.indexedAcousticTracks ?? 0).toLocaleString() }} 首</strong>
+      </div>
+      <div class="ma-stat">
+        <span>声学语义已打标</span>
+        <strong>{{ (overview?.semanticTaggedTracks ?? 0).toLocaleString() }} 首</strong>
+      </div>
+      <div class="ma-stat">
+        <span>已提取 BPM / 调性</span>
+        <strong>{{ (overview?.theoryAnalyzedTracks ?? 0).toLocaleString() }} 首</strong>
+      </div>
+    </div>
+
+    <div v-if="job && job.status !== 'idle'" class="ma-job-strip" :class="`is-${job.status}`">
+      <span>{{ job.stageText }}</span>
+      <span v-if="job.total > 0" class="ma-job-pct">
+        {{ job.processed.toLocaleString() }} / {{ job.total.toLocaleString() }}
+      </span>
+    </div>
+    <div v-if="ma.error.value" class="ma-error">{{ ma.error.value }}</div>
+
+    <!-- Interactive Tag Cloud & BPM Filter -->
+    <div v-if="(overview?.tagBuckets.length ?? 0) > 0" class="ma-filters">
+      <div class="ma-tag-row">
+        <button
+          v-for="b in overview!.tagBuckets"
+          :key="b.tag"
+          type="button"
+          class="ma-tag-chip"
+          :class="{ 'is-active': selectedTag === b.tag }"
+          @click="selectTag(b.tag)"
+        >
+          {{ b.label }} <small>{{ b.count.toLocaleString() }}</small>
+        </button>
+      </div>
+
+      <div class="ma-search-row">
+        <div class="ma-bpm-pills">
+          <button
+            v-for="b in overview!.bpmBuckets"
+            :key="b.id"
+            type="button"
+            class="ma-bpm-chip"
+            :class="{ 'is-active': selectedBpm === b.id }"
+            :disabled="b.count === 0"
+            @click="selectBpm(b.id)"
+          >
+            {{ b.label }} ({{ b.count }})
+          </button>
+        </div>
+        <input
+          v-model="searchQuery"
+          type="search"
+          class="ma-search-input"
+          placeholder="在已分析曲目中按歌名/艺人筛选…"
+          @keydown.enter="runQuery()"
+        />
+        <button type="button" class="secondary-button" :disabled="ma.querying.value" @click="runQuery()">筛选</button>
+      </div>
+    </div>
+
+    <!-- Matched Insights Preview -->
+    <div v-if="tracks.length > 0" class="ma-results">
+      <div class="ma-results-head">
+        <span>命中 {{ totalMatches.toLocaleString() }} 首（展示前 {{ tracks.length }} 首，按高动态 DR 优先排序）</span>
+      </div>
+      <div class="ma-track-list">
+        <div v-for="item in tracks" :key="item.sourceEntityId" class="ma-track-row">
+          <div class="ma-track-info">
+            <strong>{{ item.title }}</strong>
+            <span>{{ item.artist }}<template v-if="item.album"> · {{ item.album }}</template></span>
+          </div>
+          <div class="ma-track-badges">
+            <span v-if="item.keyName" class="ma-mini">{{ item.keyName }}</span>
+            <span v-if="item.bpm" class="ma-mini">{{ Math.round(item.bpm) }} BPM</span>
+            <span v-if="item.dynamicRangeDb" class="ma-mini is-dr">DR {{ item.dynamicRangeDb.toFixed(1) }}</span>
+          </div>
+          <button
+            v-if="karaokeLauncher"
+            type="button"
+            class="secondary-button ma-ks-btn"
+            @click="sendTrackToKaraoke(item)"
+          >
+            <i class="bi bi-mic-fill" aria-hidden="true"></i> K 歌伴奏
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.ma-panel { display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 14px; background: var(--mb-surface-elevated, rgba(255,255,255,0.035)); border: 1px solid var(--mb-divider); }
+.ma-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.ma-header h3 { margin: 0 0 4px; font-size: 15px; }
+.ma-header p { margin: 0; font-size: 12px; color: var(--mb-text-secondary); max-width: 560px; line-height: 1.5; }
+.ma-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ma-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.ma-stat { padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--mb-divider); display: flex; flex-direction: column; gap: 3px; }
+.ma-stat span { font-size: 11px; color: var(--mb-text-secondary); }
+.ma-stat strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.ma-job-strip { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-radius: 9px; font-size: 12px; background: rgba(59,130,246,0.12); color: #bfdbfe; }
+.ma-job-strip.is-completed { background: rgba(34,197,94,0.12); color: #bbf7d0; }
+.ma-job-strip.is-failed { background: rgba(239,68,68,0.12); color: #fecaca; }
+.ma-error { font-size: 12px; color: #fca5a5; }
+.ma-filters { display: flex; flex-direction: column; gap: 10px; }
+.ma-tag-row, .ma-bpm-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.ma-tag-chip, .ma-bpm-chip { border: 1px solid var(--mb-divider); background: rgba(255,255,255,0.03); color: var(--mb-text-secondary); padding: 4px 10px; border-radius: 99px; font-size: 12px; cursor: pointer; }
+.ma-tag-chip small { opacity: 0.7; margin-left: 4px; }
+.ma-tag-chip.is-active, .ma-bpm-chip.is-active { border-color: var(--mb-accent, #fa243c); background: rgba(250,36,60,0.16); color: var(--mb-text-primary); }
+.ma-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ma-search-input { flex: 1 1 200px; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--mb-divider); background: var(--mb-bg, #161618); color: var(--mb-text-primary); font-size: 12px; }
+.ma-results { display: flex; flex-direction: column; gap: 6px; }
+.ma-results-head { font-size: 12px; color: var(--mb-text-secondary); }
+.ma-track-list { display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow-y: auto; }
+.ma-track-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; background: rgba(255,255,255,0.025); }
+.ma-track-info { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.ma-track-info strong { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ma-track-info span { font-size: 11px; color: var(--mb-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ma-track-badges { display: flex; gap: 5px; }
+.ma-mini { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,0.07); color: var(--mb-text-secondary); font-variant-numeric: tabular-nums; }
+.ma-mini.is-dr { background: rgba(34,197,94,0.14); color: #86efac; }
+.ma-ks-btn { height: 28px; padding: 0 10px; font-size: 11px; white-space: nowrap; }
+</style>

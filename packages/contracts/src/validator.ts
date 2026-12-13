@@ -26,6 +26,18 @@ import {
   isSmartPlaylistCommandPayload,
   isSmartPlaylistCommandResult,
 } from './smart-playlist.js';
+import {
+  isKaraokeCommand,
+  isKaraokeCommandPayload,
+  isKaraokeCommandResult,
+  isKaraokeSnapshot,
+} from './karaoke.js';
+import {
+  isMusicAnalysisCommand,
+  isMusicAnalysisCommandPayload,
+  isMusicAnalysisCommandResult,
+  isMusicAnalysisOverview,
+} from './music-analysis.js';
 import { isPreviewReferenceArchiveCatalogRequest, isImportReferenceArchiveCatalogRequest } from './reference-catalog.js';
 import { isLocalArtworkCommand, isLocalArtworkInternalCommand, isLocalArtworkCommandPayload, isLocalArtworkCommandResult } from './local-artwork.js';
 import { isLocalLegacyLinksCommand, isLocalLegacyLinksCommandPayload, isLocalLegacyLinksCommandResult, localLegacyRecord, localLegacyLinksDataSnapshot } from './local-legacy-links.js';
@@ -1095,6 +1107,8 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (isAcousticsCommand(command)) return isAcousticsCommandPayload(command, payload);
   if (isBackgroundEngineCommand(command)) return isBackgroundEngineCommandPayload(command, payload);
   if (isSmartPlaylistCommand(command)) return isSmartPlaylistCommandPayload(command, payload);
+  if (isKaraokeCommand(command)) return isKaraokeCommandPayload(command, payload);
+  if (isMusicAnalysisCommand(command)) return isMusicAnalysisCommandPayload(command, payload);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandPayload(command, payload);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandPayload(command, payload);
   if (isLocalArtworkCommand(command)) return isLocalArtworkCommandPayload(command,payload);
@@ -1761,6 +1775,8 @@ function isCommandResult(
   if (isAcousticsCommand(command)) return (allowInternalResult || !isAcousticsInternalCommand(command)) && isAcousticsCommandResult(command, value);
   if (isBackgroundEngineCommand(command)) return isBackgroundEngineCommandResult(command, value);
   if (isSmartPlaylistCommand(command)) return isSmartPlaylistCommandResult(command, value);
+  if (isKaraokeCommand(command)) return isKaraokeCommandResult(command, value);
+  if (isMusicAnalysisCommand(command)) return isMusicAnalysisCommandResult(command, value);
   if (isLocalSourceWritesCommand(command)) return isLocalSourceWritesCommandResult(command, value);
   if (isLocalRelocationPlanCommand(command)) return isLocalRelocationPlanCommandResult(command, value);
   if (isLocalArtworkCommand(command)) return (allowInternalResult || !isLocalArtworkInternalCommand(command)) && isLocalArtworkCommandResult(command,value);
@@ -2156,6 +2172,10 @@ function isEventPayload(event: IpcEventName, payload: unknown): boolean {
       return hasOnlyKeys(payload, ['state']) && isAcousticsSnapshot(payload.state);
     case 'backgroundEngines.changed':
       return hasOnlyKeys(payload, ['state']) && isBackgroundEngineSnapshot(payload.state);
+    case 'karaoke.changed':
+      return hasOnlyKeys(payload, ['state']) && isKaraokeSnapshot(payload.state);
+    case 'musicAnalysis.changed':
+      return hasOnlyKeys(payload, ['state']) && isMusicAnalysisOverview(payload.state);
   }
 }
 

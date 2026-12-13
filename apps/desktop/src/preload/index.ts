@@ -19,6 +19,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { createMobileConnectionClient } from './mobile-connection-client.js'
 import { createAudioEngineClient } from './audio-engine-client.js'
 import { createAcousticsClient } from './acoustics-client.js'
+import { createKaraokeClient, createMusicAnalysisClient } from './karaoke-client.js'
 import { createEnginesClient } from './engines-client.js'
 import type {
   RemoteCoreTunnelState,
@@ -531,6 +532,15 @@ if (process.argv?.includes('--music-bridge-audio-engine=v1')) {
   contextBridge.exposeInMainWorld('musicBridgeAudio', Object.freeze(createAudioEngineClient((channel, ...args) => invokePerformance(channel, ...args))))
   contextBridge.exposeInMainWorld('musicBridgeAcoustics', Object.freeze(createAcousticsClient((channel, ...args) => invokePerformance(channel, ...args))))
   contextBridge.exposeInMainWorld('musicBridgeEngines', Object.freeze(createEnginesClient((channel, ...args) => invokePerformance(channel, ...args))))
+  const subscribeCoreEvent = (listener: (event: { event?: string; payload?: { state?: unknown } }) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: { event?: string; payload?: { state?: unknown } }) => {
+      listener(payload)
+    }
+    ipcRenderer.on('core:event', wrapped)
+    return () => { ipcRenderer.removeListener('core:event', wrapped) }
+  }
+  contextBridge.exposeInMainWorld('musicBridgeKaraoke', Object.freeze(createKaraokeClient((channel, ...args) => invokePerformance(channel, ...args), subscribeCoreEvent)))
+  contextBridge.exposeInMainWorld('musicBridgeMusicAnalysis', Object.freeze(createMusicAnalysisClient((channel, ...args) => invokePerformance(channel, ...args), subscribeCoreEvent)))
 }
 
 /** 布局变化只通知Main重新读取真实占位；不向Renderer暴露网页对象或坐标许可。 */

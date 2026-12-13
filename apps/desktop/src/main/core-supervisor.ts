@@ -164,7 +164,9 @@ export function shouldRefreshTrayForCoreEvent(event: TypedIpcEvent): boolean {
     event.event !== 'playback.progress' &&
     event.event !== 'audioEngine.changed' &&
     event.event !== 'acoustics.changed' &&
-    event.event !== 'backgroundEngines.changed'
+    event.event !== 'backgroundEngines.changed' &&
+    event.event !== 'karaoke.changed' &&
+    event.event !== 'musicAnalysis.changed'
   )
 }
 
@@ -1097,6 +1099,7 @@ export class CoreSupervisor {
       ? PREPARED_FILE_REQUEST_TIMEOUT_MS
       : command === 'localCatalog.prepare' || command.startsWith('playback.') || command === 'roon.library.play' || command === 'roon.library.queue'
         || ['acoustics.confirmPoint', 'acoustics.startReverification', 'acoustics.runFeedbackGuard', 'acoustics.runShortLevelTest', 'acoustics.runOfflineDiagnostics', 'acoustics.exportArtifactFromMain'].includes(command)
+        || ['karaoke.setPitch', 'karaoke.exportMix', 'karaoke.stopRecord', 'karaoke.updateTakeMix', 'karaoke.loadStem', 'karaoke.fetchLyrics'].includes(command)
         ? PLAYBACK_REQUEST_TIMEOUT_MS
       : ['libraryGovernance.splitWholeDisc', 'libraryGovernance.buildVirtualCue', 'libraryGovernance.buildSilenceOnlyVirtualCue', 'libraryGovernance.applyVirtualCueSplit', 'libraryGovernance.previewFolderAlign', 'libraryGovernance.applyFolderAlign', 'libraryGovernance.applyFix', 'libraryGovernance.undoBatch', 'libraryGovernance.getHealth', 'libraryGovernance.getGenreFacets', 'libraryGovernance.listTracksByFacet', 'libraryGovernance.exportSnapshot', 'libraryGovernance.importSnapshot', 'libraryGovernance.scanSacdMasters', 'libraryGovernance.batchSetGenreLanguage', 'backgroundEngines.importLocalModelPack'].includes(command)
         ? GOVERNANCE_HEAVY_TIMEOUT_MS
@@ -1104,7 +1107,7 @@ export class CoreSupervisor {
         ? DAILY35_NETWORK_TIMEOUT_MS
       : command.startsWith('libraryGovernance.') || command.startsWith('mousaDaily35.') || command.startsWith('mousaHearts.') || command.startsWith('backgroundEngines.') || command.startsWith('smartPlaylist.')
         ? GOVERNANCE_NETWORK_TIMEOUT_MS
-      : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.') || command.startsWith('acoustics.')
+      : command.startsWith('auth.') || command.startsWith('account.') || command.startsWith('audioEngine.') || command.startsWith('acoustics.') || command.startsWith('karaoke.') || command.startsWith('musicAnalysis.')
         ? AUTH_REQUEST_TIMEOUT_MS
       : command.startsWith('library.') ||
       command.startsWith('lyrics.') ||

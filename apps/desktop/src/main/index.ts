@@ -37,6 +37,7 @@ import { createLocalWorkbenchService, createLocalWorkbenchNameMainBridge, create
 import { installLocalArtworkHandlers } from './local-artwork-ipc.js'
 import { installAudioEngineHandlers } from './audio-engine-ipc.js'
 import { installAcousticsHandlers } from './acoustics-ipc.js'
+import { installKaraokeHandlers } from './karaoke-ipc.js'
 import { installEnginesHandlers } from './engines-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
@@ -2570,6 +2571,28 @@ function registerIpcHandlers(
         properties: ['openDirectory', 'createDirectory'],
       })
       return { canceled: res.canceled, filePaths: res.filePaths }
+    },
+    ensureMicrophoneAccess: async () => {
+      if (process.platform !== 'darwin' || typeof systemPreferences?.getMediaAccessStatus !== 'function') {
+        return 'unknown'
+      }
+      const status = systemPreferences.getMediaAccessStatus('microphone')
+      if (status === 'granted') return 'granted'
+      if (status === 'not-determined' && typeof systemPreferences.askForMediaAccess === 'function') {
+        const ok = await systemPreferences.askForMediaAccess('microphone').catch(() => false)
+        return ok ? 'granted' : 'denied'
+      }
+      return status === 'denied' || status === 'restricted' ? status : 'unknown'
+    },
+  })
+  installKaraokeHandlers({
+    handle: (channel, handler) => registerPerformanceHandler(channel, handler),
+    invokeCore,
+    requireTrusted: requireTrustedRenderer,
+    fail: (code, message) => publicIpcFailure(code, message),
+    supervisor,
+    revealInFinder: (targetPath) => {
+      try { shell.showItemInFolder(targetPath) } catch { /* ignore */ }
     },
     ensureMicrophoneAccess: async () => {
       if (process.platform !== 'darwin' || typeof systemPreferences?.getMediaAccessStatus !== 'function') {

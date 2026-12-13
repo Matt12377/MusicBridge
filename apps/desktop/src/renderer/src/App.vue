@@ -41,6 +41,7 @@ import { useBackgroundEngines } from './composables/useBackgroundEngines.js'
 import { useSmartPlaylist } from './composables/useSmartPlaylist.js'
 import SmartPlaylistDraftCard from './components/catalog/SmartPlaylistDraftCard.vue'
 import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
+import { karaokeLauncherKey, type KaraokeTrackLaunchInput } from './karaoke-context.js'
 import { createMousaArtworkResolver, mousaArtworkKey } from './mousa-artwork-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
 import PlaybackInspector from './components/inspector/PlaybackInspector.vue'
@@ -95,7 +96,7 @@ import { useStartupLibraryPreview } from './composables/application/startup-libr
 import StartupLibraryPreview from './components/library/StartupLibraryPreview.vue'
 import CollectionView from './components/collection/CollectionView.vue'
 import type { CollectionReservationEntry, CollectionReturnLocation, CollectionStartEntry, RecordingPhysicalSelection, RecordingReservationNavigation } from './components/collection/collection-recording-navigation'
-import RecordingView from './components/recording/RecordingView.vue'
+import RecordingHubView, { type RecordingHubMode } from './components/recording/RecordingHubView.vue'
 import PersonalPlaylistsView from './components/PersonalPlaylistsView.vue'
 import LocalLibraryView from './components/library/LocalLibraryView.vue'
 import LocalArtworkDialog from './components/library/LocalArtworkDialog.vue'
@@ -117,6 +118,8 @@ const startupFailed = preparation.failed
 const startupMessage = preparation.message
 let preparingAuthState: PublicAuthState | undefined
 const recordingReloadRequired = ref(false)
+const recordingHubMode = ref<RecordingHubMode>('cassette')
+const pendingKaraokeTrack = ref<KaraokeTrackLaunchInput | null>(null)
 const recordingInitialPhysical = ref<RecordingPhysicalSelection>()
 const recordingReservationNavigation = ref<RecordingReservationNavigation>()
 const collectionReturnLocation = ref<CollectionReturnLocation>()
@@ -1637,6 +1640,14 @@ const homeHeartsCovers = computed<string[]>(() => {
   return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
 })
 
+provide(karaokeLauncherKey, {
+  openTrackForKaraoke(input) {
+    pendingKaraokeTrack.value = { ...input }
+    recordingHubMode.value = 'karaoke'
+    navigateSource({ type: 'recording' })
+  },
+})
+
 provide(mousaHeartKey, {
   isHearted: probe => mousaDaily35.isHearted(probe),
   isPending: probe => mousaDaily35.isPending(probe),
@@ -2507,12 +2518,15 @@ onUnmounted(() => {
           @open-reservation="openReservationFromCollection"
         />
 
-        <RecordingView
+        <RecordingHubView
           v-else-if="currentView === 'recording'"
           ref="recordingViewRef"
+          v-model:mode="recordingHubMode"
+          :pending-karaoke-track="pendingKaraokeTrack"
           :reload-required="recordingReloadRequired"
           :initial-physical="recordingInitialPhysical"
           :reservation-navigation="recordingReservationNavigation"
+          @pending-karaoke-consumed="pendingKaraokeTrack = null"
           @studio-activity="studioOutputActive = $event"
           @initial-physical-consumed="recordingInitialPhysical = undefined"
           @reservation-navigation-consumed="recordingReservationNavigation = undefined"

@@ -1,0 +1,150 @@
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const scriptPath = fileURLToPath(import.meta.url)
+const root = path.resolve(path.dirname(scriptPath), '..')
+const args = new Set(process.argv.slice(2))
+const runTests = args.has('--test')
+const requireNative = args.has('--require-native')
+
+const externalTmp = '/Volumes/LifeWeave/Developer/CommandLine/tmp'
+const tmpRoot = existsSync(externalTmp)
+  ? externalTmp
+  : (process.env.TMPDIR && existsSync(process.env.TMPDIR) ? process.env.TMPDIR : '/tmp')
+
+const sourceDir = path.join(root, 'native/karaoke-engine')
+const outDir = path.join(root, 'apps/desktop/native/karaoke-engine/darwin-arm64')
+const binPath = path.join(outDir, 'bin/mousa-karaoke-engine')
+const manifestPath = path.join(outDir, 'manifest.json')
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+
+if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+  if (requireNative) {
+    throw new Error('mousa-karaoke-engine 仅支持 darwin-arm64 构建。')
+  }
+  console.log(JSON.stringify({ ok: true, skipped: true, reason: `non-darwin-arm64 (${process.platform}-${process.arch})` }))
+  process.exit(0)
+}
+
+const sourceFiles = [
+  ...readdirSync(sourceDir)
+    .filter((name) => /\.(?:cpp|hpp)$/u.test(name))
+    .sort()
+    .map((name) => `native/karaoke-engine/${name}`),
+  'native/audio-engine/json_util.hpp',
+  'scripts/build-karaoke-engine.mjs',
+]
+
+const sourceSha256 = sha(
+  sourceFiles.map((rel) => `${rel}\0${sha(readFileSync(path.join(root, rel)))}\n`).join(''),
+)
+
+const units = [
+  'native/karaoke-engine/karaoke_dsp.cpp',
+  'native/karaoke-engine/coreaudio_duplex.cpp',
+  'native/karaoke-engine/main.cpp',
+].map((rel) => path.join(root, rel))
+
+const work = mkdtempSync(path.join(tmpRoot, 'mousa-karaoke-engine-'))
+const env = { ...process.env, TMPDIR: work, CLANG_MODULE_CACHE_PATH: path.join(work, 'module-cache') }
+
+function run(command, argv) {
+  const res = spawnSync(command, argv, { cwd: root, env, encoding: 'utf8' })
+  if (res.status !== 0) {
+    throw new Error(`命令失败 ${command}: ${res.stderr || res.stdout || res.status}`)
+  }
+  return res.stdout
+}
+
+function verifyZeroThirdPartyLibs(binaryFile) {
+  const otoolOut = run('otool', ['-L', binaryFile])
+  const lines = otoolOut.split('\n').slice(1).map((l) => l.trim()).filter(Boolean)
+  for (const line of lines) {
+    const libPath = line.split(/\s+/u)[0] ?? ''
+    const allowed =
+      libPath.startsWith('/System/Library/Frameworks/') ||
+      libPath.startsWith('/usr/lib/')
+    if (!allowed) {
+      throw new Error(`mousa-karaoke-engine 禁止链接第三方动态库: ${libPath}`)
+    }
+  }
+}
+
+try {
+  const sdk = run('xcrun', ['--sdk', 'macosx', '--show-sdk-path']).trim()
+  const baseFlags = [
+    '-std=c++20',
+    '-O2',
+    '-Wall',
+    '-Wextra',
+    '-Werror',
+    '-pthread',
+    '-arch',
+    'arm64',
+    '-mmacosx-version-min=13.0',
+    '-isysroot',
+    sdk,
+  ]
+  const frameworks = [
+    '-framework', 'CoreAudio',
+    '-framework', 'AudioToolbox',
+    '-framework', 'CoreFoundation',
+    '-framework', 'Accelerate',
+  ]
+
+  let rebuilt = true
+  if (existsSync(manifestPath) && existsSync(binPath) && !args.has('--force')) {
+    try {
+      const existing = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      if (existing.sourceSha256 === sourceSha256 && existing.binarySha256 === sha(readFileSync(binPath))) {
+        rebuilt = false
+      }
+    } catch {
+      // rebuild
+    }
+  }
+
+  if (rebuilt) {
+    mkdirSync(path.dirname(binPath), { recursive: true })
+    const tmpBin = path.join(work, 'mousa-karaoke-engine')
+    run('xcrun', ['clang++', ...baseFlags, ...units, ...frameworks, '-o', tmpBin])
+    verifyZeroThirdPartyLibs(tmpBin)
+    const binaryBytes = readFileSync(tmpBin)
+    const stagedBin = `${binPath}.staging.${process.pid}`
+    writeFileSync(stagedBin, binaryBytes, { mode: 0o755 })
+    renameSync(stagedBin, binPath)
+
+    const manifest = {
+      schemaVersion: 1,
+      engineId: 'mousa-karaoke-engine',
+      engineVersion: '1.0.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      sourceSha256,
+      binarySha256: sha(binaryBytes),
+      binaryRelativePath: 'bin/mousa-karaoke-engine',
+    }
+    const stagedManifest = `${manifestPath}.staging.${process.pid}`
+    writeFileSync(stagedManifest, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 })
+    renameSync(stagedManifest, manifestPath)
+  }
+
+  if (runTests) {
+    const testBin = path.join(work, 'karaoke-tests')
+    const testUnits = [
+      'native/karaoke-engine/karaoke_dsp.cpp',
+      'native/karaoke-engine/coreaudio_duplex.cpp',
+      'native/karaoke-engine/tests/karaoke_tests.cpp',
+    ].map((rel) => path.join(root, rel))
+    run('xcrun', ['clang++', ...baseFlags, ...testUnits, ...frameworks, '-o', testBin])
+    const testOut = run(testBin, [])
+    process.stdout.write(testOut)
+  }
+
+  console.log(JSON.stringify({ ok: true, rebuilt, sourceSha256, binPath }))
+} finally {
+  rmSync(work, { recursive: true, force: true })
+}

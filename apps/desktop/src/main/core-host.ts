@@ -13,6 +13,7 @@ import {
   resolveDesktopAcousticsEngineBinaryPath,
   resolveDesktopAudioEngineBinaryPath,
   resolveDesktopCueFfmpegPath,
+  resolveDesktopKaraokeEngineBinaryPath,
 } from './audio-engine-binary.js'
 
 /** Rust 能力只由同进程可信源码显式传入，不从环境、父启动数据或公开 IPC 选择。 */
@@ -82,6 +83,7 @@ export function runDesktopCoreHost(options: DesktopCoreHostOptions = {}): Promis
         audioEngine: {
           binaryPath: resolveDesktopAudioEngineBinaryPath(),
           acousticsBinaryPath: resolveDesktopAcousticsEngineBinaryPath(),
+          karaokeBinaryPath: resolveDesktopKaraokeEngineBinaryPath(),
           acousticWorkerBinaryPath: resolveDesktopAcousticWorkerBinaryPath(),
           ffmpegPath: resolveDesktopCueFfmpegPath(),
         },

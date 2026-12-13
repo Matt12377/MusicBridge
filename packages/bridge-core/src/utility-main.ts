@@ -1175,6 +1175,90 @@ async function dispatch(
     case 'acoustics.exportArtifactFromMain':
       if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
       return runtime.acoustics.exportArtifact(request.payload as IpcCommandPayloads['acoustics.exportArtifactFromMain']);
+    case 'karaoke.getSnapshot':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.getSnapshot();
+    case 'karaoke.refreshDevices':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.refreshDevices();
+    case 'karaoke.setDeviceConfig':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.setDeviceConfig(request.payload as IpcCommandPayloads['karaoke.setDeviceConfig']);
+    case 'karaoke.startSeparation':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.startSeparation(request.payload as IpcCommandPayloads['karaoke.startSeparation']);
+    case 'karaoke.cancelSeparation':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.cancelSeparation();
+    case 'karaoke.loadStem':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.loadStem(request.payload as IpcCommandPayloads['karaoke.loadStem']);
+    case 'karaoke.deleteStem':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.deleteStem((request.payload as IpcCommandPayloads['karaoke.deleteStem']).stemId);
+    case 'karaoke.clearUnlockedCache':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.clearUnlockedCache();
+    case 'karaoke.transportPlay':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.transportPlay(request.payload as IpcCommandPayloads['karaoke.transportPlay']);
+    case 'karaoke.transportPause':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.transportPause();
+    case 'karaoke.transportResume':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.transportResume();
+    case 'karaoke.transportSeek':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.transportSeek((request.payload as IpcCommandPayloads['karaoke.transportSeek']).positionMs);
+    case 'karaoke.transportStop':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.transportStop();
+    case 'karaoke.setGains':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.setGains(request.payload as IpcCommandPayloads['karaoke.setGains']);
+    case 'karaoke.setPitch':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.setPitch(request.payload as IpcCommandPayloads['karaoke.setPitch']);
+    case 'karaoke.startRecord':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.startRecord(request.payload as IpcCommandPayloads['karaoke.startRecord']);
+    case 'karaoke.stopRecord':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.stopRecord(request.payload as IpcCommandPayloads['karaoke.stopRecord']);
+    case 'karaoke.updateTakeMix':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.updateTakeMix(request.payload as IpcCommandPayloads['karaoke.updateTakeMix']);
+    case 'karaoke.deleteTake':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.deleteTake((request.payload as IpcCommandPayloads['karaoke.deleteTake']).takeId);
+    case 'karaoke.exportMix':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.exportMix(request.payload as IpcCommandPayloads['karaoke.exportMix']);
+    case 'karaoke.deleteRender':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.deleteRender((request.payload as IpcCommandPayloads['karaoke.deleteRender']).renderId);
+    case 'karaoke.fetchLyrics':
+      if (!runtime.karaoke) throw new BridgeError('INTERNAL_ERROR', 'K 歌伴奏录音服务未启用', { httpStatus: 503 });
+      return runtime.karaoke.fetchLyrics((request.payload as IpcCommandPayloads['karaoke.fetchLyrics']).stemId);
+    case 'musicAnalysis.getOverview':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return runtime.musicAnalysis.getOverview();
+    case 'musicAnalysis.startSemanticTagging':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return runtime.musicAnalysis.startSemanticTagging();
+    case 'musicAnalysis.startTheoryScan':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return runtime.musicAnalysis.startTheoryScan(request.payload as IpcCommandPayloads['musicAnalysis.startTheoryScan']);
+    case 'musicAnalysis.stopJob':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return runtime.musicAnalysis.stopJob();
+    case 'musicAnalysis.queryTracks':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return runtime.musicAnalysis.queryTracks(request.payload as IpcCommandPayloads['musicAnalysis.queryTracks']);
+    case 'musicAnalysis.getTrackInsight':
+      if (!runtime.musicAnalysis) throw new BridgeError('INTERNAL_ERROR', '音乐分析服务未启用', { httpStatus: 503 });
+      return { insight: runtime.musicAnalysis.getTrackInsight(request.payload as IpcCommandPayloads['musicAnalysis.getTrackInsight']) };
   }
 }
 
@@ -1717,6 +1801,29 @@ function resolveDefaultAudioEngineBinaryPath(): string | null {
   return null;
 }
 
+function resolveDefaultKaraokeEngineBinaryPath(): string | null {
+  const candidates: string[] = [];
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    candidates.push(path.join(resourcesPath, 'karaoke-engine', 'darwin-arm64', 'bin', 'mousa-karaoke-engine'));
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, '../../../apps/desktop/native/karaoke-engine/darwin-arm64/bin/mousa-karaoke-engine'),
+      path.resolve(here, '../../apps/desktop/native/karaoke-engine/darwin-arm64/bin/mousa-karaoke-engine'),
+    );
+  } catch { /* ignore */ }
+  candidates.push(
+    path.resolve(process.cwd(), 'apps/desktop/native/karaoke-engine/darwin-arm64/bin/mousa-karaoke-engine'),
+    path.resolve(process.cwd(), 'native/karaoke-engine/darwin-arm64/bin/mousa-karaoke-engine'),
+  );
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function resolveDefaultAcousticsEngineBinaryPath(): string | null {
   const candidates: string[] = [];
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
@@ -1804,6 +1911,7 @@ export async function runCoreUtilityProcess(
     readonly audioEngine?: {
       readonly binaryPath: string | null;
       readonly acousticsBinaryPath?: string | null;
+      readonly karaokeBinaryPath?: string | null;
       readonly acousticWorkerBinaryPath?: string | null;
       readonly ffmpegPath?: string | null;
     };
@@ -2008,6 +2116,9 @@ export async function runCoreUtilityProcess(
                     acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
                       ? trustedNetwork.audioEngine.acousticsBinaryPath
                       : resolveDefaultAcousticsEngineBinaryPath(),
+                    karaokeBinaryPath: trustedNetwork?.audioEngine?.karaokeBinaryPath !== undefined
+                      ? trustedNetwork.audioEngine.karaokeBinaryPath
+                      : resolveDefaultKaraokeEngineBinaryPath(),
                     acousticWorkerBinaryPath: trustedNetwork?.audioEngine?.acousticWorkerBinaryPath !== undefined
                       ? trustedNetwork.audioEngine.acousticWorkerBinaryPath
                       : resolveDefaultAcousticWorkerBinaryPath(),
@@ -2088,6 +2199,9 @@ export async function runCoreUtilityProcess(
                       acousticsBinaryPath: trustedNetwork?.audioEngine?.acousticsBinaryPath !== undefined
                         ? trustedNetwork.audioEngine.acousticsBinaryPath
                         : resolveDefaultAcousticsEngineBinaryPath(),
+                      karaokeBinaryPath: trustedNetwork?.audioEngine?.karaokeBinaryPath !== undefined
+                        ? trustedNetwork.audioEngine.karaokeBinaryPath
+                        : resolveDefaultKaraokeEngineBinaryPath(),
                       acousticWorkerBinaryPath: trustedNetwork?.audioEngine?.acousticWorkerBinaryPath !== undefined
                         ? trustedNetwork.audioEngine.acousticWorkerBinaryPath
                         : resolveDefaultAcousticWorkerBinaryPath(),

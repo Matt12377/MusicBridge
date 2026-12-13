@@ -1,6 +1,8 @@
 import { playbackIdleWindow } from './mobile/playback-idle.js';
 import { AudioEngineCoordinator } from './audio-engine/coordinator.js';
 import { AcousticsCoordinator } from './acoustics/coordinator.js';
+import { KaraokeService } from './karaoke/karaoke-service.js';
+import { MusicAnalysisService } from './music-analysis/music-analysis-service.js';
 import type { LoudnessScanCandidate, PortableLoudnessEntry } from './audio-engine/loudness-store.js';
 import type { PortableAudioEngineState } from './audio-engine/dsp-store.js';
 import { createScanReadAdmission, type ScanReadAdmission } from './library/scan-read-admission.js';
@@ -177,6 +179,8 @@ export interface CoreRuntime {
   readonly datasetOwnerEndpoint?: DatasetOwnerEndpoint;
   readonly audioEngine?: AudioEngineCoordinator;
   readonly acoustics?: AcousticsCoordinator;
+  readonly karaoke?: KaraokeService;
+  readonly musicAnalysis?: MusicAnalysisService;
   /** 仅可信Main私有消息；不增加Renderer或公开Control API。 */
   mobileContentRpc?(request: unknown, signal: AbortSignal, onSettled?: MobileContentCoreSettlementObserver): Promise<MobileContentCoreResponse>;
   /** 仅可信所有者元数据桥接使用，不属于公开IPC对象。 */
@@ -319,6 +323,7 @@ export interface BridgeRuntimeOptions {
   audioEngine?: {
     binaryPath: string | null;
     acousticsBinaryPath?: string | null;
+    karaokeBinaryPath?: string | null;
     acousticWorkerBinaryPath?: string | null;
     ffmpegPath?: string | null;
     dataDirectory: string;
@@ -515,6 +520,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let emitAudioEngineSnapshot: (state: import('@music-bridge/contracts').AudioEngineSnapshot) => void = () => undefined;
   let emitAcousticsSnapshot: (state: import('@music-bridge/contracts').AcousticsSnapshot) => void = () => undefined;
   let emitBackgroundEnginesSnapshot: (state: import('@music-bridge/contracts').BackgroundEngineSnapshot) => void = () => undefined;
+  let emitKaraokeSnapshot: (state: import('@music-bridge/contracts').KaraokeSnapshot) => void = () => undefined;
+  let emitMusicAnalysisOverview: (state: import('@music-bridge/contracts').MusicAnalysisOverview) => void = () => undefined;
   let pauseOrdinaryForAcoustics: () => Promise<void> = async () => undefined;
   let shouldYieldLoudnessScanFn: () => boolean = () => false;
   let getLoudnessConcurrencyFn: () => number = () => 6;
@@ -983,6 +990,68 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   } catch {
     backgroundEngines = undefined;
   }
+  let musicAnalysis: MusicAnalysisService | undefined;
+  let karaoke: KaraokeService | undefined;
+  if (options.audioEngine) {
+    try {
+      const runtimeDataDir = options.audioEngine.dataDirectory;
+      const resolvedCollectionDb = path.isAbsolute(collectionDbPath)
+        ? collectionDbPath
+        : path.join(runtimeDataDir, 'collection.v1.sqlite');
+      const acousticDir = path.join(runtimeDataDir, 'recommendations-index');
+      karaoke = new KaraokeService({
+        collectionDbPath: resolvedCollectionDb,
+        karaokeEngineBinaryPath: options.audioEngine.karaokeBinaryPath ?? null,
+        ffmpegPath: options.audioEngine.ffmpegPath ?? null,
+        privateLyricsReader: (trackId) => libraryGovernance?.getCachedLyricsSnapshot(trackId) ?? null,
+        onlineLyricsFetcher: async (meta) => {
+          try {
+            if (!libraryGovernance) return null;
+            const cands = await libraryGovernance.searchTrackLyrics({
+              trackId: meta.trackId,
+              query: `${meta.title} ${meta.artist}`.trim(),
+            });
+            const best = cands.find((c) => c.synced && c.lrcText?.trim());
+            return best?.lrcText ?? null;
+          } catch {
+            return null;
+          }
+        },
+        onBeforeAcquireAudioDevice: () => pauseOrdinaryForAcoustics(),
+        onTrackAnalyzed: (info) => {
+          musicAnalysis?.upsertTheoryInsight(info);
+        },
+        onChanged: (state) => emitKaraokeSnapshot(state),
+        logger,
+      });
+      musicAnalysis = new MusicAnalysisService({
+        dataDir: runtimeDataDir,
+        acousticIndexDir: acousticDir,
+        collectionDbPath: resolvedCollectionDb,
+        karaokeEngine: karaoke.engine,
+        ffmpegPath: options.audioEngine.ffmpegPath ?? null,
+        ...(backgroundEngines
+          ? { encodeTextPrompt: (promptEn: string) => backgroundEngines!.encodeTextPrompt(promptEn) }
+          : {}),
+        getHeartedSourceEntityIds: async () => {
+          const set = new Set<string>();
+          try {
+            const hearts = await mousaDaily35?.listHearts({ limit: 2000, offset: 0 });
+            for (const h of hearts?.items ?? []) {
+              for (const src of h.sources) {
+                if (src.sourceEntityId) set.add(src.sourceEntityId);
+              }
+            }
+          } catch { /* ignore */ }
+          return set;
+        },
+        onChanged: (overview) => emitMusicAnalysisOverview(overview),
+        logger,
+      });
+    } catch (err) {
+      logger.warn('karaoke/musicAnalysis init failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   const lyricsMatchRepository = options.lyricsMatchRepository ?? createLyricsMatchRepository();
   const matchCache = createMatchCache();
   let matchLibraryAvailable = roon.getLibraryService() !== undefined;
@@ -1339,6 +1408,20 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     emit({
       version: 1,
       event: 'backgroundEngines.changed',
+      payload: { state },
+    });
+  };
+  emitKaraokeSnapshot = (state) => {
+    emit({
+      version: 1,
+      event: 'karaoke.changed',
+      payload: { state },
+    });
+  };
+  emitMusicAnalysisOverview = (state) => {
+    emit({
+      version: 1,
+      event: 'musicAnalysis.changed',
       payload: { state },
     });
   };
@@ -1867,6 +1950,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     removeControllerListener();
     let roonShutdownError: unknown;
     try { await acoustics?.shutdown(); } catch (error) { roonShutdownError ??= error; }
+    try { await karaoke?.close(); } catch (error) { roonShutdownError ??= error; }
+    try { await musicAnalysis?.close(); } catch (error) { roonShutdownError ??= error; }
     try { await audioEngine?.shutdown(); } catch (error) { roonShutdownError ??= error; }
     try { await runLibraryShutdownStep('runtime.roon', () => roon.shutdown()); } catch (error) { roonShutdownError ??= error; }
     try { await runLibraryShutdownStep('runtime.lyrics', () => lyrics.shutdown()); } catch (error) { roonShutdownError ??= error; }
@@ -2026,6 +2111,8 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ...(options.datasetOwnerEndpoint ? { datasetOwnerEndpoint: options.datasetOwnerEndpoint } : {}),
     ...(audioEngine ? { audioEngine } : {}),
     ...(acoustics ? { acoustics } : {}),
+    ...(karaoke ? { karaoke } : {}),
+    ...(musicAnalysis ? { musicAnalysis } : {}),
     ...(mobileContent ? { mobileContentRpc: primaryContent } : {}),
     getDatasetRoonLibrary: () => roonLibrary,
     getDatasetScanReadAdmission: () => scanReadAdmission!,

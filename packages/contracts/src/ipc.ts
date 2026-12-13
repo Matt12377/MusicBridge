@@ -145,8 +145,18 @@ import type {
   SmartPlaylistCommandPayloads,
   SmartPlaylistCommandResults,
 } from './smart-playlist.js';
+import type {
+  KaraokeCommandPayloads,
+  KaraokeCommandResults,
+  KaraokeSnapshot,
+} from './karaoke.js';
+import type {
+  MusicAnalysisCommandPayloads,
+  MusicAnalysisCommandResults,
+  MusicAnalysisOverview,
+} from './music-analysis.js';
 
-export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, LibraryGovernanceCommandPayloads, AudioEngineCommandPayloads, AcousticsCommandPayloads, BackgroundEngineCommandPayloads, SmartPlaylistCommandPayloads, LocalArtistCommandPayloads, LocalRelocationPlanCommandPayloads, LocalSourceWritesCommandPayloads, LocalLegacyLinksCommandPayloads, LocalOrganizerCommandPayloads, LocalArtworkCommandPayloads, LocalCatalogCommandPayloads, LocalLibraryReadCommandPayloads, LocalScanCommandPayloads, LocalRelocationCommandPayloads {
+export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, LibraryGovernanceCommandPayloads, AudioEngineCommandPayloads, AcousticsCommandPayloads, BackgroundEngineCommandPayloads, SmartPlaylistCommandPayloads, KaraokeCommandPayloads, MusicAnalysisCommandPayloads, LocalArtistCommandPayloads, LocalRelocationPlanCommandPayloads, LocalSourceWritesCommandPayloads, LocalLegacyLinksCommandPayloads, LocalOrganizerCommandPayloads, LocalArtworkCommandPayloads, LocalCatalogCommandPayloads, LocalLibraryReadCommandPayloads, LocalScanCommandPayloads, LocalRelocationCommandPayloads {
   'localCatalog.prepare': LocalPlayRequest;
   'localCatalog.playReceipt': LocalPlayRequest;
   'playback.localTarget': Record<string, never>;
@@ -448,7 +458,7 @@ export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, Library
   'playback.insertNext': { items: readonly PlaybackQueueRequestItem[] };
 }
 
-export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGovernanceCommandResults, AudioEngineCommandResults, AcousticsCommandResults, BackgroundEngineCommandResults, SmartPlaylistCommandResults, LocalArtistCommandResults, LocalRelocationPlanCommandResults, LocalSourceWritesCommandResults, LocalLegacyLinksCommandResults, LocalOrganizerCommandResults, LocalArtworkCommandResults, LocalCatalogCommandResults, LocalLibraryReadCommandResults, LocalScanCommandResults, LocalRelocationCommandResults {
+export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGovernanceCommandResults, AudioEngineCommandResults, AcousticsCommandResults, BackgroundEngineCommandResults, SmartPlaylistCommandResults, KaraokeCommandResults, MusicAnalysisCommandResults, LocalArtistCommandResults, LocalRelocationPlanCommandResults, LocalSourceWritesCommandResults, LocalLegacyLinksCommandResults, LocalOrganizerCommandResults, LocalArtworkCommandResults, LocalCatalogCommandResults, LocalLibraryReadCommandResults, LocalScanCommandResults, LocalRelocationCommandResults {
   'localCatalog.prepare': LocalSourceUnsupported | LocalPlayAccepted;
   'localCatalog.playReceipt': import('./local-play-request.js').LocalPlayReceipt;
   'playback.localTarget': import('./local-play-request.js').LocalPlayTarget | null;
@@ -760,6 +770,8 @@ export interface IpcEventPayloads {
   'audioEngine.changed': { state: AudioEngineSnapshot };
   'acoustics.changed': { state: AcousticsSnapshot };
   'backgroundEngines.changed': { state: BackgroundEngineSnapshot };
+  'karaoke.changed': { state: KaraokeSnapshot };
+  'musicAnalysis.changed': { state: MusicAnalysisOverview };
 }
 
 export type IpcInternalCommand = AudioEngineInternalCommand | AcousticsInternalCommand | LocalArtworkInternalCommand | LocalCatalogInternalCommand | LocalScanInternalCommand | LocalRelocationInternalCommand | 'lyrics.display.update' | 'recordingPrintWorker.claim' | 'recordingPrintWorker.complete' | 'recordingPrintWorker.fail' | 'recordingPrintWorker.pdf' | 'spreadsheetImports.registerWorkbook' | 'spreadsheetImports.workbookReceipt' | 'recordingBackups.activationReceipt' | 'recordingBackups.authorize' | 'recordingBackups.authorizationReceipt' | 'recordingArchive.authorize' | 'recordingArchive.authorizationReceipt' | 'recordingPrepared.select' | 'recordingPrepared.selectionReceipt' | 'recordingPreparation.authorizationReceipt' | 'recordingPreparation.authorize' | 'recordingPreparation.context' | 'recordingPreparationZip.authorizeTarget' | 'recordingPreparationZip.invalidateScope' | 'auth.pollQr' | 'auth.verifyCredential' | 'recordingSources.rootReceipt' | 'recordingSources.authorize' | 'recordingSources.context' | 'recordingSources.start';

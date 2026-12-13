@@ -30,6 +30,7 @@ import type {
 } from '@music-bridge/contracts'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 import AcousticEngineSettings from '../settings/AcousticEngineSettings.vue'
+import MusicAnalysisPanel from './MusicAnalysisPanel.vue'
 import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 
 const props = defineProps<{
@@ -1592,6 +1593,19 @@ onMounted(() => {
             @trigger-incremental="backgroundEngines.triggerIncrementalIndex($event)"
             @pick-sacd-extract="backgroundEngines.pickSacdExtractBinary()"
           />
+        </div>
+      </details>
+
+      <!-- 折叠面板 B2：声学语义打标与乐理 BPM/调性分析 -->
+      <details class="mpc-drawer" open>
+        <summary>
+          <span>
+            <strong>声学语义打标与乐理分析（CLAP 盘活 + BPM / 调性）</strong>
+            <small>零重算释放 14.4 万首 CLAP 场景/乐器/氛围标签，并支持红心优先增量扫描 BPM 与调性</small>
+          </span>
+        </summary>
+        <div class="mpc-drawer-body">
+          <MusicAnalysisPanel />
         </div>
       </details>
 

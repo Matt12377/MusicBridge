@@ -4,6 +4,7 @@ import type { MatchState, TrackSummary } from '@music-bridge/contracts'
 import TrackArtwork from '../TrackArtwork.vue'
 import { calculateVirtualWindow } from '../../composables/virtualWindow.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../../mousa-heart-context.js'
+import { karaokeLauncherKey } from '../../karaoke-context.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
@@ -48,7 +49,26 @@ const emit = defineEmits<{
 }>()
 
 const mousaHeart = inject(mousaHeartKey, undefined)
+const karaokeLauncher = inject(karaokeLauncherKey, undefined)
 const contextTrack = ref<TrackSummary | null>(null)
+
+function isLocalKaraokeEligible(track: TrackSummary): boolean {
+  if (!karaokeLauncher || !track.id) return false
+  if (props.rangeWindow) return true
+  return !/^\d+$/u.test(track.id) && !track.id.startsWith('roon:') && !track.id.startsWith('netease:')
+}
+
+function sendContextToKaraoke(): void {
+  if (!contextTrack.value || !isLocalKaraokeEligible(contextTrack.value)) return
+  const tr = contextTrack.value
+  closeContextMenu()
+  karaokeLauncher?.openTrackForKaraoke({
+    sourceTrackId: tr.id,
+    title: tr.title,
+    artist: tr.artists.join(' / ') || '未知艺人',
+    ...(tr.album ? { album: tr.album } : {}),
+  })
+}
 
 function heartInputFor(track: TrackSummary) {
   return trackSummaryToHeartInput(track, props.rangeWindow ? 'local' : undefined)
@@ -298,6 +318,7 @@ onUnmounted(() => {
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play')" @click="playFromContext">播放</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play-next')" @click="playNextFromContext">下一首播放</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'queue')" @click="queueFromContext">加入队列</button>
+      <button v-if="isLocalKaraokeEligible(contextTrack)" type="button" role="menuitem" @click="sendContextToKaraoke">提取高保真伴奏 / K 歌</button>
     </div>
   </div>
 </template>

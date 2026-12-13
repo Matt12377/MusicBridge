@@ -69,6 +69,7 @@ test('实际Preload入口将输出、Attempt与档案有限API直接送到IPC，
   const mobileModule = await import('../src/preload/mobile-connection-client.js')
   const audioModule = await import('../src/preload/audio-engine-client.js')
   const acousticsModule = await import('../src/preload/acoustics-client.js')
+  const karaokeModule = await import('../src/preload/karaoke-client.js')
   const enginesModule = await import('../src/preload/engines-client.js')
   const modules: Record<string, unknown> = {
     '@music-bridge/contracts': performanceContracts,
@@ -85,6 +86,7 @@ test('实际Preload入口将输出、Attempt与档案有限API直接送到IPC，
     './mobile-connection-client.js': mobileModule,
     './audio-engine-client.js': audioModule,
     './acoustics-client.js': acousticsModule,
+    './karaoke-client.js': karaokeModule,
     './engines-client.js': enginesModule,
     './recording-replica-client.js': replicaModule,
     './recording-record-client.js': recordModule,

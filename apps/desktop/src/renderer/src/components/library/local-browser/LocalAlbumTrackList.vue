@@ -3,6 +3,7 @@ import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from '
 import type { TrackSummary } from '@music-bridge/contracts'
 import { calculateVirtualWindow } from '../../../composables/virtualWindow.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../../../mousa-heart-context.js'
+import { karaokeLauncherKey } from '../../../karaoke-context.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
@@ -35,6 +36,17 @@ const rows = computed(() => {
 })
 const contextTrackId = ref<string | null>(null)
 const mousaHeart = inject(mousaHeartKey, undefined)
+const karaokeLauncher = inject(karaokeLauncherKey, undefined)
+function sendTrackToKaraoke(track: TrackSummary): void {
+  if (!karaokeLauncher) return
+  closeMenu()
+  karaokeLauncher.openTrackForKaraoke({
+    sourceTrackId: track.id,
+    title: track.title,
+    artist: track.artists.join(' / ') || '未知艺人',
+    ...(track.album ? { album: track.album } : {}),
+  })
+}
 function localHeartInput(track: TrackSummary) {
   return trackSummaryToHeartInput(track, 'local')
 }
@@ -204,6 +216,7 @@ onUnmounted(()=>{
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('play-next', contextTrack)"><i class="bi bi-skip-end" aria-hidden="true"></i> 下一首播放</button>
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
         <button v-if="props.readableTrackIds?.has(contextTrack.id)" type="button" role="menuitem" @click="viewLyrics(contextTrack)">查看歌词</button>
+        <button v-if="karaokeLauncher" type="button" role="menuitem" @click="sendTrackToKaraoke(contextTrack)"><i class="bi bi-mic-fill" aria-hidden="true"></i> 提取高保真伴奏 / K 歌</button>
         <button type="button" class="local-album-track-detail" role="menuitem" :aria-label="`查看 ${contextTrack.title} 的版本与文件详情`" @click="request('open-track', contextTrack)"><i class="bi bi-info-circle" aria-hidden="true"></i> 版本与文件详情</button>
       </div>
     </Teleport>
