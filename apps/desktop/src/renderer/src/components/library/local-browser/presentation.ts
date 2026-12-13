@@ -58,7 +58,7 @@ export function localAlbumPrimaryBadge(album: LocalAlbumSummary): LocalAlbumBadg
     return { label: '整轨母带 · 未分轨', tone: 'whole-disc-unsplit' }
   }
   if (album.masterKind === 'whole-disc-split') {
-    return { label: '整轨母带 · 已分轨', tone: 'whole-disc-split' }
+    return { label: '整轨备份 · 另有分轨', tone: 'whole-disc-split' }
   }
   if (isLocalAlbumDsd(album)) {
     return { label: 'DSD 母盘', tone: 'dsd' }
@@ -78,7 +78,7 @@ export function localAlbumDetailBadges(album: LocalAlbumSummary): readonly Local
   if (album.masterKind === 'whole-disc-unsplit' || album.statuses.includes('cue-unsplit')) {
     badges.push({ label: '整轨母带 · 未分轨', tone: 'whole-disc-unsplit' })
   } else if (album.masterKind === 'whole-disc-split') {
-    badges.push({ label: '整轨母带 · 已分轨', tone: 'whole-disc-split' })
+    badges.push({ label: '整轨备份 · 另有分轨版', tone: 'whole-disc-split' })
   }
   if (isLocalAlbumDsd(album)) badges.push({ label: 'DSD 母盘', tone: 'dsd' })
   if (isLocalAlbumStudioMaster(album)) badges.push({ label: '母带版', tone: 'master' })
@@ -91,14 +91,14 @@ export function localAlbumDetailBadges(album: LocalAlbumSummary): readonly Local
 
 export function localAlbumFormLabel(album: LocalAlbumSummary): string {
   if (album.masterKind === 'whole-disc-unsplit' || album.statuses.includes('cue-unsplit')) return '整轨母带（未分轨）'
-  if (album.masterKind === 'whole-disc-split') return '整轨母带（同目录已分轨）'
+  if (album.masterKind === 'whole-disc-split') return '整轨备份（同目录另有分轨版）'
   if (album.trackCount >= 2) return '已分轨'
   return ''
 }
 
 export function localAlbumIdentity(album: LocalAlbumSummary): string {
   const form = album.masterKind === 'whole-disc-split'
-    ? '整轨母带 · 已分轨'
+    ? `整轨备份 · ${album.trackCount} 轨（另有分轨）`
     : album.masterKind === 'whole-disc-unsplit'
       ? '整轨母带 · 未分轨'
       : album.trackCount >= 2

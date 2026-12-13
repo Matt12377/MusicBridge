@@ -53,6 +53,7 @@ import { useCatalogExperience } from './composables/catalog/useCatalogExperience
 import { useCatalogAlbumNavigation } from './composables/catalog/useCatalogAlbumNavigation.js'
 import type { CatalogItem, CatalogSource } from './composables/catalog/catalog-presentation.js'
 import { readCatalogPlaybackPrefix, readCatalogRoonPlaybackPrefix } from './composables/catalog/catalog-playback-selection.js'
+import { clearSharedCatalogLocalAlbumArtworkCache } from './composables/catalog/local-album-artwork.js'
 import { useCatalogPlaybackRecovery } from './composables/catalog/useCatalogPlaybackRecovery.js'
 import LibraryRefreshNotice from './components/LibraryRefreshNotice.vue'
 import { createLibraryPageCache } from './composables/libraryPageCache.js'
@@ -762,6 +763,7 @@ function requestInitialScanRefresh(refresh = true): Promise<void> {
 }
 async function refreshLocalLibraryFromWorkbench(): Promise<void> {
   // 已确认写入的原业务动作独立执行，不能被只读观察的离页/换代清空。
+  clearSharedCatalogLocalAlbumArtworkCache()
   await Promise.all([albumBrowser.invalidateArtwork(), localLibrary.refresh()])
   await requestInitialScanRefresh()
 }
@@ -1556,6 +1558,7 @@ const libraryGovernance = useLibraryGovernance({
     // 离开专辑页时只标记过期。返回时再读当前页，查看歌词始终按单曲读取。
     if (kind === 'artwork') {
       mosaicArtworkStore.invalidateAlbum(albumKey ?? null)
+      clearSharedCatalogLocalAlbumArtworkCache(albumKey ?? null)
       void albumBrowser.invalidateArtwork(albumKey)
       if (!albumKey) void albumBrowser.refresh()
       void albumBrowser.refreshAlbum()

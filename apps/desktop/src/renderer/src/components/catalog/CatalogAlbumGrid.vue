@@ -15,9 +15,9 @@ function itemMetaLine(item: CatalogItem): string {
   if (item.identity.type !== 'local-album') return catalogSourceLabel[item.source]
   const album = item.identity.value
   const form = album.masterKind === 'whole-disc-split'
-    ? '整轨母带 · 已分轨'
+    ? `整轨备份 · ${album.trackCount} 轨（另有分轨）`
     : album.masterKind === 'whole-disc-unsplit' || album.statuses.includes('cue-unsplit')
-      ? '整轨母带 · 未分轨'
+      ? `整轨母带 · 未分轨 · ${album.trackCount} 轨`
       : album.trackCount >= 2
         ? `已分轨 · ${album.trackCount} 首`
         : null

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { CatalogItem } from '../../composables/catalog/catalog-presentation.js'
+import { getSharedCatalogLocalAlbumArtworkLoader } from '../../composables/catalog/local-album-artwork.js'
 import { getSharedLocalArtistArtworkLoader, type ResolvedLocalArtistArtwork } from '../../composables/catalog/local-artist-artwork.js'
 import { roonArtworkCache, type RoonArtworkLease } from '../../roon-artwork-cache.js'
 import SafeArtwork from '../SafeArtwork.vue'
@@ -10,7 +11,7 @@ const props = defineProps<{ item: CatalogItem; circular?: boolean }>()
 const root = ref<HTMLElement | null>(null), localUrl = ref<string>()
 let generation = 0, disposed = false, visible = false, observer: IntersectionObserver | undefined
 let roonLease: RoonArtworkLease | undefined, roonController: AbortController | undefined
-let removeRoonInvalidation: (() => void) | undefined, usingRoonPortrait = false
+let removeRoonInvalidation: (() => void) | undefined, removeLocalAlbumInvalidation: (() => void) | undefined, usingRoonPortrait = false
 
 function releaseRoonLease(): void {
   roonController?.abort()
@@ -78,14 +79,18 @@ async function read(): Promise<void> {
   if (!visible || item.artworkUrl) { releaseRoonLease(); localUrl.value = undefined; return }
   if (identity.type === 'local-album') {
     releaseRoonLease()
-    localUrl.value = undefined
-    if (identity.value.artworkState === 'missing') return
     const album = identity.value
+    const loader = getSharedCatalogLocalAlbumArtworkLoader()
+    const cached = loader.peek(album)
+    if (cached !== undefined) {
+      localUrl.value = cached.status === 'ready' ? cached.url : undefined
+      return
+    }
+    localUrl.value = undefined
     try {
-      const result = await window.musicBridge.getLocalAlbumArtwork({ albumKey: album.id, rootId: album.rootId, editionId: album.editionId,
-        representativeTrackId: album.representativeTrackId, revision: album.revision, variant: 'grid' })
+      const resolved = await loader.load(album, () => !disposed && visible && current === generation && targetKey.value === expectedKey)
       if (disposed || !visible || current !== generation || targetKey.value !== expectedKey) return
-      localUrl.value = result.grid?.dataUrl ?? result.image?.display.dataUrl
+      localUrl.value = resolved?.status === 'ready' ? resolved.url : undefined
     } catch { /* 保留明确的无图占位，不把封面失败升级为内容或播放失败。 */ }
     return
   }
@@ -117,14 +122,21 @@ onMounted(() => {
       if (visible) void read()
     }
   })
+  removeLocalAlbumInvalidation = getSharedCatalogLocalAlbumArtworkLoader().subscribeInvalidation(albumKey => {
+    if (props.item.identity.type !== 'local-album') return
+    if (albumKey !== null && props.item.identity.value.id !== albumKey) return
+    localUrl.value = undefined
+    if (visible) void read()
+  })
   if (typeof IntersectionObserver === 'undefined') { visible = true; void read(); return }
+  const scrollRoot = root.value?.closest<HTMLElement>('.content-scroll') ?? null
   observer = new IntersectionObserver(entries => {
     const next = entries.some(entry => entry.isIntersecting)
     if (next === visible) return
     visible = next
     if (visible) void read()
     else { generation++; releaseRoonLease(); localUrl.value = undefined }
-  }, { rootMargin: '100px' })
+  }, { root: scrollRoot, rootMargin: '200px 0px' })
   if (root.value) observer.observe(root.value)
 })
 onUnmounted(() => {
@@ -132,6 +144,8 @@ onUnmounted(() => {
   generation++
   removeRoonInvalidation?.()
   removeRoonInvalidation = undefined
+  removeLocalAlbumInvalidation?.()
+  removeLocalAlbumInvalidation = undefined
   observer?.disconnect()
   releaseRoonLease()
   localUrl.value = undefined

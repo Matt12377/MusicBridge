@@ -190,7 +190,7 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
           <p v-if="recordingNotice" class="local-album-hint" role="status">{{ recordingNotice }}</p>
           <p v-if="props.sourceUnavailable" class="local-album-hint">源目录离线或许可已撤销，恢复目录后可播放原文件。</p>
           <p v-else-if="!props.readAvailable" class="local-album-hint">专辑读取服务尚未接入，播放资格暂不可确认。</p>
-          <p v-if="props.album.masterKind === 'whole-disc-split'" class="local-album-hint">此条目为原始整轨母带文件，同目录已存在已分轨的独立曲目；可在本地曲库点击「已分轨」筛选仅看分轨专辑。</p>
+          <p v-if="props.album.masterKind === 'whole-disc-split'" class="local-album-hint">此条目为原始整轨备份文件（共 {{ props.album.trackCount }} 轨），同目录已存在已分轨的独立多曲专辑；搜索专辑名或前往艺人主页即可优先看到已分轨版本。</p>
           <p v-if="hasCueSegments" class="local-album-hint">CUE 段落直送尚不支持，段落信息保留；可播放的完整音轨仍沿用原播放入口。</p>
         </div>
       </div>

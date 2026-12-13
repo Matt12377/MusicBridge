@@ -104,6 +104,7 @@ export function createLocalArtistSearchService(options: {
     return [...new Map(canonical.map(n => [normalizeLocalArtistName(n), n])).values()];
   }
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
+  const exactFormCache: FormCache = new Map();
   const statementCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
   function stmt(db: DatabaseSync, text: string): StatementSync {
     let map = statementCache.get(db);
@@ -140,6 +141,20 @@ export function createLocalArtistSearchService(options: {
       if (version === 0 && Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get()!.n) === 0) db.exec(schema);
       else if (version !== 1 || db.prepare('PRAGMA application_id').get()?.application_id !== APP_ID) return fail('UNAVAILABLE');
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) return fail('UNAVAILABLE');
+      // 按主名与治理别名逐项校验完整匹配，避免多别名拼入 documents 后破坏艺人精准置顶。
+      db.function('mb_artist_exact', { deterministic: false }, (artistName: unknown, queryExact: unknown, queryCompact: unknown) => {
+        const name = typeof artistName === 'string' ? artistName : '';
+        const exact = typeof queryExact === 'string' ? queryExact : '';
+        const compact = typeof queryCompact === 'string' ? queryCompact : '';
+        if (!name || !exact) return 1;
+        const terms = governance?.expandAliasSearchTerms(name) ?? [name];
+        for (const term of terms) {
+          if (!term.trim()) continue;
+          const form = singleSearchForm(term, exactFormCache);
+          if (form.original === exact || form.fullSpaced === exact || form.fullCompact === compact || form.initials === exact) return 0;
+        }
+        return 1;
+      });
       database = db; return db;
     } catch (error) { db.close(); throw error; }
   }
@@ -504,15 +519,18 @@ export function createLocalArtistSearchService(options: {
     if (offset === 0) return 0;
     return Number(db.prepare(`SELECT count(*) n ${from}`).get(values)!.n);
   }
+  const wholeDiscBackupOrder = "CASE WHEN json_extract(a.payload,'$.masterKind')='whole-disc-split' THEN 1 ELSE 0 END,";
   function findArtists(request: ArtistQuery): LocalArtistPage {
     const { db, revision } = current();
     return cachedQuery(revision, JSON.stringify(['artists', request.query, request.offset, request.limit]), () => {
       const where = searchWhere(request.query);
       const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}`;
-      // 原文匹配层仍优先；同层完整原名、全拼或首字母优先，不拆复合名或改变分词召回。
-      // 艺人 full 存同一姓名的带空格及紧凑全拼；去空格后须与完整紧凑拼音的两份全等。
-      const exact = fold(request.query), exactOrder = exact ? `CASE WHEN d.original=@artistExact
-        OR replace(d.full,' ','')=(@artistCompact||@artistCompact) OR d.initials=@artistExact THEN 0 ELSE 1 END,` : '';
+      // 原文匹配层仍优先；同层完整原名/别名、全拼或首字母优先，不拆复合名或改变分词召回。
+      // 非空搜索同层内优先真实有专辑的主艺人，避免零专辑合作名挤占前排预览。
+      const exact = fold(request.query);
+      const exactOrder = exact
+        ? 'mb_artist_exact(a.name,@artistExact,@artistCompact),CASE WHEN a.album_count>0 THEN 0 ELSE 1 END,a.album_count DESC,a.track_count DESC,'
+        : '';
       const rows = db.prepare(`SELECT a.*, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}${exactOrder}a.sort_key,a.name,a.id LIMIT @limit OFFSET @offset`)
         .all({ ...where.values, ...(exact ? { artistExact: exact, artistCompact: exact.replaceAll(' ', '') } : {}), limit: request.limit, offset: request.offset });
       const total = pagedTotal(db, rows, request.offset, from, where.values);
@@ -526,7 +544,8 @@ export function createLocalArtistSearchService(options: {
     const result = cachedQuery(revision, JSON.stringify(['albums', request.query, request.offset, request.limit]), () => {
       const where = searchWhere(request.query);
       const from = `FROM albums a JOIN documents d ON d.kind='album' AND d.id=a.id WHERE ${where.sql}`;
-      const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
+      // 已分轨可播专辑与母带版优先展示；同目录已有分轨的整轨备份保留在后，不挤占首页与搜索首屏。
+      const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${where.orderPrefix}${wholeDiscBackupOrder}json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
         .all({ ...where.values, limit: request.limit, offset: request.offset });
       const total = pagedTotal(db, rows, request.offset, from, where.values);
       const items = rows.map(row => {
@@ -574,7 +593,7 @@ export function createLocalArtistSearchService(options: {
       const compute = (): LocalArtistAlbumsPage => {
         artistExists(db, request.artistId);
         const values = { artist: request.artistId, relation: request.relation }, from = 'FROM artist_albums r JOIN albums a ON a.id=r.album_id WHERE r.artist_id=@artist AND r.relation=@relation';
-        const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
+        const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${wholeDiscBackupOrder}json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
           .all({ ...values, limit: request.limit, offset: request.offset });
         const total = pagedTotal(db, rows, request.offset, from, values);
         const items = rows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
@@ -609,7 +628,7 @@ export function createLocalArtistSearchService(options: {
         .map(row => ({ rootId: String(row.root_id), albumKey: String(row.album_key) }));
     },
     async close(): Promise<void> {
-      if (closed) return; closed = true; lifetime.abort(); clearQueryCache();
+      if (closed) return; closed = true; lifetime.abort(); clearQueryCache(); exactFormCache.clear();
       await refreshTask?.catch(() => undefined); database?.close(); database = undefined;
     },
   };

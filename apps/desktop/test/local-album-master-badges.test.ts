@@ -45,8 +45,9 @@ test('Item 8: 本地曲库母带与已分轨标识区分准确', () => {
   assert.equal(isLocalAlbumSplit(wholeSplit), false)
   assert.equal(isLocalAlbumWholeDisc(wholeSplit), true)
   assert.equal(isLocalAlbumMaster(wholeSplit), true)
-  assert.deepEqual(localAlbumPrimaryBadge(wholeSplit), { label: '整轨母带 · 已分轨', tone: 'whole-disc-split' })
-  assert.match(localAlbumIdentity(wholeSplit), /整轨母带 · 已分轨/u)
+  assert.deepEqual(localAlbumPrimaryBadge(wholeSplit), { label: '整轨备份 · 另有分轨', tone: 'whole-disc-split' })
+  assert.match(localAlbumIdentity(wholeSplit), /整轨备份 · 1 轨（另有分轨）/u)
+  assert.deepEqual(localAlbumDetailBadges(wholeSplit).map(b => b.label), ['整轨备份 · 另有分轨版'])
 
   const wholeUnsplit = makeAlbum({ title: '1994-真的爱你[引进版][WAV]', trackCount: 1, masterKind: 'whole-disc-unsplit', statuses: ['has-artwork', 'cue-unsplit'] })
   assert.equal(isLocalAlbumSplit(wholeUnsplit), false)

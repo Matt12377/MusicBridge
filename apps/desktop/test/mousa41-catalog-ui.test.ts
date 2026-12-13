@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { LocalAlbumSummary, LocalArtistSummary, Page, TrackSummary } from '@music-bridge/contracts'
 import { groupCatalogArtists, localArtistItem, neteaseArtistItem, roonCatalogItem, type CatalogItem, type CatalogPage } from '../src/renderer/src/composables/catalog/catalog-presentation.js'
+import { createCatalogLocalAlbumArtworkLoader } from '../src/renderer/src/composables/catalog/local-album-artwork.js'
 import {
   createLocalArtistArtworkLoader,
   extractArtistLookupCandidates,
@@ -303,4 +304,73 @@ test('4.1 本地艺术家头像：优先Roon真实头像→网易云真实头像
   loader.clear('netease')
   await loader.load({ id: `local-artist:${'8'.repeat(64)}`, name: '测试艺人丙', source: 'local', albumCount: 0, trackCount: 1 }, () => true)
   assert.equal(neteaseCalls, authBefore + 2, '登录后 clear(netease) 应恢复网易云头像查询')
+})
+
+test('4.1 搜索专辑墙本地封面加载器：限制冷读并发避免许可争抢，自动重试暂不可用，命中缓存并支持精准失效', async () => {
+  const rootId = '22222222-2222-4222-8222-222222222222'
+  const mkAlbum = (n: number, prepared = false): LocalAlbumSummary => ({
+    id: `album-${n}`, kind: 'source-directory', rootId, editionId: null, title: `专辑 ${n}`, artists: ['林俊杰'],
+    year: '2004', versionLabel: '台湾版', trackCount: 15, representativeTrackId: `33333333-3333-4333-8333-${String(n).padStart(12, '0')}`,
+    revision: 'r1', artworkAvailable: true, artworkState: 'available', artworkPrepared: prepared, statuses: ['has-artwork'],
+  })
+
+  let inflightCold = 0, peakCold = 0, totalCalls = 0
+  const attempts = new Map<string, number>()
+  const loader = createCatalogLocalAlbumArtworkLoader({
+    maxConcurrency: 4,
+    maxSourceConcurrency: 2,
+    retryDelaysMs: [5, 10],
+    port: () => ({
+      async getLocalAlbumArtwork(req) {
+        totalCalls++
+        const count = (attempts.get(req.albumKey) ?? 0) + 1
+        attempts.set(req.albumKey, count)
+        const isCold = req.albumKey !== 'album-prepared'
+        if (isCold) {
+          inflightCold++
+          peakCold = Math.max(peakCold, inflightCold)
+        }
+        try {
+          await new Promise(resolve => setTimeout(resolve, 2))
+          // 模拟 Core 读许可短时争抢：超出 2 路或前 4 张首读返回 source-unavailable。
+          if (isCold && inflightCold > 2) return { ...req, image: null, status: 'source-unavailable' }
+          if (['album-1', 'album-2', 'album-3', 'album-4'].includes(req.albumKey) && count === 1) {
+            return { ...req, image: null, status: 'source-unavailable' }
+          }
+          const grid = { mime: 'image/jpeg' as const, bytes: 16, sha256: 'b'.repeat(64), width: 256, height: 256, dataUrl: `data:image/jpeg;base64,${req.albumKey}-v${count}` }
+          return { ...req, image: { original: { mime: 'image/jpeg', bytes: 16, sha256: 'b'.repeat(64), width: 256, height: 256 }, display: grid }, grid, status: 'ready' }
+        } finally {
+          if (isCold) inflightCold--
+        }
+      },
+    }),
+  })
+
+  // 1) 模拟搜索专辑墙首屏同时挂载 24 张冷专辑卡片：冷读并发不得超 2，且 4 张短暂 source-unavailable 自动重试后全部就绪。
+  const albums = Array.from({ length: 24 }, (_, idx) => mkAlbum(idx + 1, false))
+  const results = await Promise.all(albums.map(album => loader.load(album, () => true)))
+  assert.ok(peakCold <= 2, `冷封面并发峰值不应超过 2（实测 ${peakCold}）`)
+  for (let i = 0; i < albums.length; i++) {
+    assert.deepEqual(results[i], { status: 'ready', url: `data:image/jpeg;base64,${albums[i]!.id}-v${i < 4 ? 2 : 1}` })
+  }
+
+  // 2) 再次滑回可视区应直接同步命中内存 LRU，0 次额外 IPC。
+  const callsAfterWarm = totalCalls
+  assert.deepEqual(loader.peek(albums[0]!), { status: 'ready', url: 'data:image/jpeg;base64,album-1-v2' })
+  assert.deepEqual(await loader.load(albums[0]!, () => true), { status: 'ready', url: 'data:image/jpeg;base64,album-1-v2' })
+  assert.equal(totalCalls, callsAfterWarm)
+
+  // 3) 已离屏排队项直接跳过，不浪费 IPC。
+  const offscreen = mkAlbum(99, false)
+  assert.equal(await loader.load(offscreen, () => false), undefined)
+  assert.equal(totalCalls, callsAfterWarm)
+
+  // 4) 单专辑失效仅清目标项并触发订阅通知，不影响其他缓存项。
+  const notified: Array<string | null> = []
+  const unsub = loader.subscribeInvalidation(key => notified.push(key))
+  loader.clear('album-1')
+  unsub()
+  assert.deepEqual(notified, ['album-1'])
+  assert.equal(loader.peek(albums[0]!), undefined)
+  assert.deepEqual(loader.peek(albums[1]!), { status: 'ready', url: 'data:image/jpeg;base64,album-2-v2' })
 })

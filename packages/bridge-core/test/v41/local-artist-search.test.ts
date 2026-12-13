@@ -513,3 +513,83 @@ test('治理补名和别名在分页前建立统一关系，治理调整后撤�
   assert.equal((await service.queryArtists({ query:'旧署名',offset:0,limit:1 })).items[0]?.trackCount, 1);
   assert.equal((await service.queryArtists({ query:'重新署名',offset:0,limit:1 })).items[0]?.trackCount, 1);
 });
+
+test('治理别名扩展不破坏艺人精确置顶，且已分轨专辑在搜索与艺人主页优先于同目录整轨备份', async t => {
+  const rootId = id(1000);
+  const compounds = ['邓紫棋&林俊杰', '林俊杰&阿信', '林俊杰&蔡卓妍', '林俊杰&邓紫棋', '林俊杰&韩红', '林俊杰&金莎'];
+  const albumSpecs: Array<{
+    n: number; title: string; artist: string; albumArtist: string; year: string | null;
+    versionLabel: string | null; trackCount: number; masterKind?: LocalAlbumSummary['masterKind'];
+  }> = [
+    { n: 1, title: '2004-第二天堂[台湾版][WAV]', artist: '林俊杰', albumArtist: '林俊杰', year: null, versionLabel: null, trackCount: 1, masterKind: 'whole-disc-split' },
+    { n: 2, title: '2004-江南[内地版][WAV]', artist: '林俊杰', albumArtist: '林俊杰', year: null, versionLabel: null, trackCount: 1, masterKind: 'whole-disc-split' },
+    { n: 3, title: '第二天堂 [台湾版]', artist: '林俊杰', albumArtist: '林俊杰', year: '2004', versionLabel: '台湾版', trackCount: 15 },
+    { n: 4, title: '第二天堂 [MASTER]', artist: '林俊杰', albumArtist: '林俊杰', year: null, versionLabel: null, trackCount: 15, masterKind: 'studio-master' },
+    ...compounds.map((name, idx) => ({
+      n: 10 + idx, title: `合作单曲${idx + 1}`, artist: name, albumArtist: 'Various Artists', year: '2015', versionLabel: null, trackCount: 1,
+    })),
+  ];
+  const rows: LocalAlbumSqlMobileRow[] = albumSpecs.map(spec => {
+    const metadata: LocalMetadata = {
+      title: `${spec.title}-曲目`, album: spec.title, artist: spec.artist, artists: [spec.artist],
+      albumArtist: spec.albumArtist, albumArtists: [spec.albumArtist],
+    };
+    const album: LocalAlbumSummary = {
+      id: `album-${spec.n}`, kind: 'source-directory', rootId, editionId: null,
+      title: spec.title, artists: [spec.artist], year: spec.year, versionLabel: spec.versionLabel,
+      trackCount: spec.trackCount, representativeTrackId: id(spec.n), revision: `rev-${spec.n}`,
+      artworkAvailable: true, artworkState: 'available', statuses: ['has-artwork'],
+      ...(spec.masterKind ? { masterKind: spec.masterKind } : {}),
+    };
+    const summary: LocalLibraryTrackSummary = {
+      track: { id: id(spec.n), assetId: id(100 + spec.n), selectionRevision: '1', segment: null },
+      asset: { id: id(100 + spec.n), libraryRootId: rootId, sourceRootId: id(1001), rootRevision: '1', fileRevision: '1', locationRevision: '1', sampleFrames: null, timebaseHz: null },
+      metadata, versionTokens: [],
+    };
+    return {
+      album, groupHash: hash(spec.n), artworkSourceRevision: hash(['art', spec.n]),
+      member: { fact: { relative: `album-${spec.n}/track.wav`, summary, rawMetadata: metadata, hasArtwork: true, artworkRevision: 'a1' }, sequence: 1, disc: null, trackNumber: 1, editionLink: null, statuses: [] },
+    };
+  });
+  const current = (query: LocalAlbumSqlMobileQuery) => {
+    const selected = rows.filter(row => (!query.rootId || row.album.rootId === query.rootId) && (!query.albumKey || row.album.id === query.albumKey)
+      && (!query.trackId || row.member!.fact.summary.track.id === query.trackId));
+    const items = selected.slice(query.offset, query.offset + query.limit).map(row => query.kind === 'groups' ? { ...row, member: null } : row);
+    return { revision: 'rev-jj', total: selected.length, items };
+  };
+  const collection = { localCatalog: { privateArtistSearchChanges: (after: number) => ({ highWater: 1, rebuild: after === 0, trackIds: [] }) } } as unknown as CollectionRepository;
+  const localAlbums = { privateMobile: { refresh: async () => {}, revision: () => 'rev-jj', current } } as unknown as LocalAlbumOwnerService;
+  const governanceProjector = {
+    artistIndexRevision: () => 'gov-jj-1',
+    canonicalizeArtistName: (value: string) => value === 'JJ Lin' || value === '林俊傑' ? '林俊杰' : value,
+    expandAliasSearchTerms: (value: string) => value === '林俊杰' ? ['林俊杰', '林俊傑', 'JJ Lin'] : [value],
+    projectLocalMetadata: (_trackId: string, m: LocalMetadata) => m,
+  };
+  const service = createLocalArtistSearchService({ directory: null, collection, localAlbums, governanceProjector, assertCurrent() {} });
+  t.after(() => service.close());
+
+  for (const query of ['林俊杰', '林俊傑', 'JJ Lin', 'linjunjie', 'lin jun jie', 'ljj', 'jjlin', '林俊']) {
+    const res = await service.search({ query, offset: 0, limit: 6 });
+    assert.equal(res.artists.items[0]?.name, '林俊杰', `搜索 "${query}" 必须把主艺人林俊杰排在首位，不能被合作名挤出前 6`);
+  }
+
+  const byTitle = await service.search({ query: '第二天堂', offset: 0, limit: 10 });
+  assert.deepEqual(byTitle.albums.items.map(a => a.title), ['第二天堂 [MASTER]', '第二天堂 [台湾版]', '2004-第二天堂[台湾版][WAV]']);
+  assert.equal(byTitle.albums.total, 3, '整轨备份仍保留可见，只降序至分轨与母带专辑之后');
+
+  const byArtist = await service.search({ query: '林俊杰', offset: 0, limit: 20 });
+  const jjAlbumTitles = byArtist.albums.items.map(a => a.title);
+  assert.ok(jjAlbumTitles.indexOf('第二天堂 [MASTER]') < jjAlbumTitles.indexOf('2004-第二天堂[台湾版][WAV]'), '已分轨母带专辑必须排在 2004- 整轨备份之前');
+  assert.ok(jjAlbumTitles.indexOf('第二天堂 [台湾版]') < jjAlbumTitles.indexOf('2004-第二天堂[台湾版][WAV]'), '已分轨专辑必须排在 2004- 整轨备份之前');
+  assert.deepEqual(
+    jjAlbumTitles.slice(-2),
+    ['2004-江南[内地版][WAV]', '2004-第二天堂[台湾版][WAV]'],
+    '同目录整轨备份应排在全部可播分轨专辑之后',
+  );
+
+  const artistAlbums = await service.queryArtistAlbums({ artistId: localArtistId('林俊杰'), relation: 'albums', offset: 0, limit: 10 });
+  assert.deepEqual(
+    artistAlbums.items.map(a => a.title),
+    ['第二天堂 [台湾版]', '第二天堂 [MASTER]', '2004-江南[内地版][WAV]', '2004-第二天堂[台湾版][WAV]'],
+  );
+});
