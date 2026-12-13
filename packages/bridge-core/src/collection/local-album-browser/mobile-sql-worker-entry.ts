@@ -120,19 +120,21 @@ function runJob(input: Input, databaseFile: string, fileIdentity: string): void 
     const scope = { ...plainScope, assertReadActive: assertCurrent }, scopeKey = JSON.stringify(input.scope);
     // 只保留本Actor已完整核验快照的组件；队列纯写续接保留，未知变化及撤销统一invalidate。
     scopeComponents ??= Object.freeze({ catalog: albumCatalogRevision(db), scan: albumScanRevision(db) });
-    bindLocalAlbumScanScope(scope, { owner: scopeOwner, stable: scopeKey, revision: scope.revision, readonlyActor: true,
-      ...scopeComponents });
+    const scanBinding = { owner: scopeOwner, stable: scopeKey, revision: scope.revision, readonlyActor: true as const, ...scopeComponents };
+    bindLocalAlbumScanScope(scope, scanBinding);
     if (indexDatasetId) {
       if (input.kind !== (desktopGroups ? 'prepare' : 'read') || typeof lyricsRevision !== 'string') throw unavailable();
       store.privateWithArtistIndexLyricsRead(indexDatasetId, lyricsRevision, assertCurrent, view => {
         currentLyrics = view;
         try {
           const indexScope = { ...scope, lyricsInventory: indexLyrics };
+          bindLocalAlbumScanScope(indexScope, scanBinding);
           if (desktopGroups) {
             // 与桌面一致的成员摘要。真实封面库存及可见性由主连接稍后重核，工作线程不获取播放授权。
             const desktopScope: LocalAlbumSqlScope = { ...indexScope, lyricsInventory: desktopLyrics, artworkInventory: {
               revision: () => 'unprojected', read: () => 'unknown', readPersistedProjected: () => undefined,
             } };
+            bindLocalAlbumScanScope(desktopScope, scanBinding);
             if (!store!.privateWarmAlbumGroups(desktopScope, true)) throw unavailable();
             result = captureLocalAlbumStartupState(connection);
             if (!result) throw unavailable();

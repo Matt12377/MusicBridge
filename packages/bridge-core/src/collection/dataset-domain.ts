@@ -423,26 +423,39 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     desktopTimer.unref();
   }
   let artistWarmTimer: ReturnType<typeof setTimeout> | undefined;
+  let artistWarmRetries = 0;
   function cancelLocalArtistsWarm(): void {
     if (artistWarmTimer !== undefined) { clearTimeout(artistWarmTimer); artistWarmTimer = undefined; }
   }
-  function scheduleLocalArtistsWarm(delayMs: number): void {
+  function scheduleLocalArtistsWarm(delayMs: number, retry = false): void {
     if (!canBackgroundWarmArtists || closing || workbenchLife.signal.aborted) return;
+    if (!retry) artistWarmRetries = 0;
     cancelLocalArtistsWarm();
     const timer = setTimeout(() => {
       if (artistWarmTimer === timer) artistWarmTimer = undefined;
       if (closing || workbenchLife.signal.aborted || !scanBootReady) return;
       if (desktopWarming || mobileWarmPending || mobileRepreparePending || localScan.isActive() || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
         || (artistBackfill?.isActive() ?? false) || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground()) {
-        scheduleLocalArtistsWarm(3000);
+        scheduleLocalArtistsWarm(3000, retry);
         return;
       }
       const started = performance.now();
       logLibraryOperation('library', 'artists.background-warm', 'start');
       void localArtists.refresh().then(
-        () => logLibraryOperation('library', 'artists.background-warm', 'complete', { elapsedMs: performance.now() - started }),
-        error => logLibraryOperation('library', 'artists.background-warm', closing ? 'cancelled' : 'skipped',
-          { code: error instanceof LocalArtistSearchError ? error.code : 'UNAVAILABLE', elapsedMs: performance.now() - started }),
+        () => {
+          artistWarmRetries = 0;
+          logLibraryOperation('library', 'artists.background-warm', 'complete', { elapsedMs: performance.now() - started });
+        },
+        error => {
+          const code = (error instanceof LocalArtistSearchError || error instanceof LocalAlbumReadError) ? error.code : 'UNAVAILABLE';
+          logLibraryOperation('library', 'artists.background-warm', closing ? 'cancelled' : 'skipped',
+            { code, elapsedMs: performance.now() - started });
+          // 后台建索引期间若因队列写入/扫描批次推进导致快照变更，按有界退避自动重排，避免长期停在旧版本索引。
+          if (!closing && !workbenchLife.signal.aborted && code === 'SNAPSHOT_CHANGED' && artistWarmRetries < 6) {
+            artistWarmRetries++;
+            scheduleLocalArtistsWarm(Math.min(30_000, 4_000 * artistWarmRetries), true);
+          }
+        },
       );
     }, delayMs);
     timer.unref();

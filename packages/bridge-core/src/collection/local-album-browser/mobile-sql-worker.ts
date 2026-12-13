@@ -45,7 +45,7 @@ type Job = {
   done(): void; assertCurrent(): void;
 };
 type Actor = {
-  worker: Worker; cancellation: Int32Array; fileIdentity: string; opened: boolean; hasAudited: boolean;
+  worker: Worker; cancellation: Int32Array; fileIdentity: string; opened: boolean; hasAudited: boolean; everAudited: boolean; startupAuditPending: boolean;
   closedAck: boolean; neverOpened: boolean; closeSent: boolean; exited: boolean;
   exit: Promise<void>; finishExit(): void;
 };
@@ -135,7 +135,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
       if (audit >= 0 && job.begun && !job.entered && !job.rolledBack && job.auditPhase === audit) {
         job.auditPhase++;
         if (audit === 0) current.hasAudited = false;
-        if (audit === 2) current.hasAudited = true;
+        if (audit === 2) { current.hasAudited = true; current.everAudited = true; }
         catalogTraceEvent(audit === 0 ? 'owner.sql.audit' : audit === 1 ? 'owner.sql.audit-catalog' : 'owner.sql.audit-scan', audit === 0 ? 'begin' : 'ok'); return;
       }
       if (message.stage === 'entered' && job.begun && !job.entered && !job.rolledBack
@@ -179,7 +179,7 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
     const worker = options.workerFactory ? options.workerFactory(settings)
       : new Worker(options.entry ?? new URL('./mobile-sql-worker-entry.js', import.meta.url), settings);
     let finishExit!: () => void;
-    actor = { worker, cancellation: new Int32Array(buffer), fileIdentity, opened: false, hasAudited: false, closedAck: false, neverOpened: false,
+    actor = { worker, cancellation: new Int32Array(buffer), fileIdentity, opened: false, hasAudited: false, everAudited: false, startupAuditPending: Boolean(startupAudit), closedAck: false, neverOpened: false,
       closeSent: false, exited: false, exit: new Promise<void>(resolve => { finishExit = resolve; }), finishExit: () => finishExit() };
     const current = actor;
     worker.on('message', AsyncResource.bind(receive));
@@ -229,9 +229,12 @@ function createSqlWorker<Page extends SqlPage>(options: MobileSqlWorkerOptions, 
         const ownerUnchanged = ownerStamp && lastOwnerStamp && ownerStamp.dataVersion === lastOwnerStamp.dataVersion
           && ownerStamp.totalChanges === lastOwnerStamp.totalChanges;
         lastOwnerStamp = ownerStamp;
-        const liveAudit = current.hasAudited && queueFromJob === null && !ownerUnchanged ? (() => {
+        // 独立索引/桌面热身 Actor 在 Owner 已完成冷启动核验后按需拉起；若启动锚点已因队列/扫描推进而缺席，首作业即可复用 Owner 活审计与 Compact，避免大库阻塞 2 分钟全审。
+        const allowLiveAudit = current.everAudited || (Boolean(indexDatasetId) && !current.startupAuditPending);
+        const liveAudit = allowLiveAudit && queueFromJob === null && !ownerUnchanged ? (() => {
           try { return options.captureLiveAudit?.(); } catch { return undefined; }
         })() : undefined;
+        current.startupAuditPending = false;
         // 令牌仅留在Owner；wire只关联该Actor上一项已成功完成且未撤销的作业。
         if (queueToken) job.queueToken = queueToken;
         catalogTraceEvent('owner.sql.admission', 'ok', { count: 1 });

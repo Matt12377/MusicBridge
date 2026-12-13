@@ -7,8 +7,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { createCollectionRepository } from '../../src/collection/repository.js';
+import { createBackupWorkflowStore } from '../../src/recording/backup-workflow-store.js';
 import { captureLiveLocalAuditForActor, restoreLiveLocalAuditFromOwner } from '../../src/collection/local-startup-audit-cache.js';
-import { createMobileSqlWorker } from '../../src/collection/local-album-browser/mobile-sql-worker.js';
+import { createArtistIndexSqlWorker, createMobileSqlWorker } from '../../src/collection/local-album-browser/mobile-sql-worker.js';
 import { createLocalAlbumOwnerService } from '../../src/collection/local-album-browser/owner-port.js';
 import { authorizeSourceDirectory } from '../../src/recording/source-files.js';
 import { prepareOwnedDatasetDomain } from '../../src/collection/dataset-domain.js';
@@ -300,4 +301,185 @@ test('艺术家页已返回准备中时，后台索引仍持有前台读取权�
     const page = await artists.queryArtists(query, 'interactive');
     assert.equal(page.items[0]!.name, '合成艺人');
   } finally { release(); }
+});
+
+test('734 艺人索引 Worker 首作业在播放队列推进且启动锚点缺席时直接复用 Owner 活审计，避免重跑冷全审', { timeout: 20_000 }, async t => {
+  const dir = await mkdtemp(path.join(externalTmpDir(), 'artist-index-live-audit-'));
+  const media = path.join(dir, '合成媒体');
+  await mkdir(media, { mode: 0o700 });
+  const dbFile = path.join(dir, 'collection.v1.sqlite');
+  const maintenanceFile = path.join(dir, 'maintenance.sqlite');
+  // 贴近真实运行态：先在初始化会话建库与扫描，再冷开正式会话并写入一条播放队列推进 WAL。
+  const seedRepo = createCollectionRepository({ filePath: dbFile });
+  seedRepo.localCatalog.roots();
+  const seedMaint = createBackupWorkflowStore({ filePath: maintenanceFile });
+  const seedIdentity = seedMaint.datasetIdentities.bind('default', dbFile, false), datasetId = seedIdentity.datasetId;
+  seedRepo.localCatalog.privateBindWorkbenchDataset(seedIdentity);
+  const seeded = await seedMobileSqlWaveLibrary(seedRepo, datasetId, media, false, ['艺人专辑/01.flac']);
+  seedRepo.close();
+  seedMaint.close();
+
+  const repo = createCollectionRepository({ filePath: dbFile });
+  const maintenance = createBackupWorkflowStore({ filePath: maintenanceFile });
+  const identity = maintenance.datasetIdentities.bind('default', dbFile, false);
+  repo.localCatalog.privateBindWorkbenchDataset(identity);
+  // 模拟开播后写入播放队列，令启动静态锚点不再匹配，但 Owner 活审计仍有效
+  repo.mbQueue.save({
+    expectedRevision: '0',
+    queue: {
+      schemaVersion: '1.2', datasetId, queueId: randomUUID(), revision: '1',
+      currentEntryId: null, restartPolicy: { reResolve: true, autoplay: false }, entries: [],
+    },
+  });
+  const rootViews = [{ root: repo.localCatalog.root(seeded.rootId), label: '合成来源', availability: 'ONLINE' as const }];
+  const liveReuseEvents: string[] = [];
+  let handoffCount = 0;
+  const worker = createArtistIndexSqlWorker({
+    databaseFile: dbFile,
+    readAuditStamp: () => repo.readonlySnapshotStamp(),
+    // 模拟播放队列已推进导致启动锚点缺席，仅提供 Owner 活审计
+    captureStartupAudit: () => undefined,
+    captureLiveAudit: () => { handoffCount++; return repo.privateCaptureLiveAudit?.(); },
+    workerFactory: options => {
+      const child = new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url), {
+        ...options,
+        execArgv: ['--import', 'tsx'],
+        stdout: true,
+      });
+      let tail = '';
+      child.stdout!.on('data', chunk => {
+        tail += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        const lines = tail.split('\n'); tail = lines.pop() ?? '';
+        for (const line of lines) {
+          const rec = readLibraryOperationLine(line);
+          if (rec?.action === 'worker.audit-live-reuse' && rec.state === 'complete') liveReuseEvents.push(rec.code ?? 'OK');
+        }
+      });
+      return child;
+    },
+  }, datasetId);
+  const lyricsInventory = {
+    revision: () => repo.localCatalog.privateLyricsInventoryRevision(datasetId),
+    read: (trackId: string, rootId: string, fileRevision: string) => repo.localCatalog.privateLyricsInventoryRead(datasetId, trackId, rootId, fileRevision),
+  };
+  const service = createLocalAlbumOwnerService({
+    repository: repo,
+    datasetId,
+    lyricsInventory,
+    assertCurrent: () => {},
+    readRootViews: async () => rootViews,
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+  });
+  t.after(async () => {
+    await worker.close();
+    service.close();
+    repo.close();
+    maintenance.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await service.privateMobile.refresh();
+  const rev = service.privateMobile.revision();
+  const page = await worker.read(mobileQuery, { revision: rev, roots: rootViews, lyricsInventory }, () => {});
+  assert.equal(page.total, 1);
+  assert.equal(handoffCount, 1, '首作业在 startupAudit 缺席时应捕获一次 Owner 活审计');
+  const deadline = Date.now() + 500;
+  while (liveReuseEvents.length === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(liveReuseEvents.length, 1, '艺人索引 Worker 首作业应命中 OWNER_LIVE_MATCH 跳过全库冷审');
+  // 后续同水位分页不得重复序列化整份活审计
+  const members = await worker.read({ ...mobileQuery, kind: 'members' }, { revision: rev, roots: rootViews, lyricsInventory }, () => {});
+  assert.equal(members.total, 1);
+  assert.equal(handoffCount, 1);
+});
+
+test('734 艺人索引 Worker 跨播放队列写入延续 Compact 与 CUE 缓存（COMPACT_SCAN_UNCHANGED），不触发全库重算', { timeout: 20_000 }, async t => {
+  const dir = await mkdtemp(path.join(externalTmpDir(), 'artist-index-queue-compact-'));
+  const media = path.join(dir, '合成媒体');
+  await mkdir(media, { mode: 0o700 });
+  const dbFile = path.join(dir, 'collection.v1.sqlite');
+  const maintenanceFile = path.join(dir, 'maintenance.sqlite');
+
+  const seedRepo = createCollectionRepository({ filePath: dbFile });
+  seedRepo.localCatalog.roots();
+  const seedMaint = createBackupWorkflowStore({ filePath: maintenanceFile });
+  const seedIdentity = seedMaint.datasetIdentities.bind('default', dbFile, false), datasetId = seedIdentity.datasetId;
+  seedRepo.localCatalog.privateBindWorkbenchDataset(seedIdentity);
+  const seeded = await seedMobileSqlWaveLibrary(seedRepo, datasetId, media, false, ['专辑甲/01.flac', '专辑乙/01.flac']);
+  seedRepo.close();
+  seedMaint.close();
+
+  const repo = createCollectionRepository({ filePath: dbFile });
+  const maintenance = createBackupWorkflowStore({ filePath: maintenanceFile });
+  const identity = maintenance.datasetIdentities.bind('default', dbFile, false);
+  repo.localCatalog.privateBindWorkbenchDataset(identity);
+  const rootViews = [{ root: repo.localCatalog.root(seeded.rootId), label: '合成来源', availability: 'ONLINE' as const }];
+  const lyricsInventory = {
+    revision: () => repo.localCatalog.privateLyricsInventoryRevision(datasetId),
+    read: (trackId: string, rootId: string, fileRevision: string) => repo.localCatalog.privateLyricsInventoryRead(datasetId, trackId, rootId, fileRevision),
+  };
+  let auditBegins = 0, compactBuilds = 0, compactScanUnchanged = 0, compactFullRebuilds = 0, cueBuilds = 0;
+  const service = createLocalAlbumOwnerService({
+    repository: repo,
+    datasetId,
+    lyricsInventory,
+    assertCurrent: () => {},
+    readRootViews: async () => rootViews,
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+    mobileSqlWorker: {
+      databaseFile: dbFile,
+      readAuditStamp: () => repo.readonlySnapshotStamp(),
+      captureStartupAudit: () => undefined,
+      captureLiveAudit: () => repo.privateCaptureLiveAudit?.(),
+      workerFactory: options => {
+        const child = new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url), {
+          ...options,
+          execArgv: ['--import', 'tsx'],
+          stdout: true,
+        });
+        let tail = '';
+        child.stdout!.on('data', chunk => {
+          tail += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          const lines = tail.split('\n'); tail = lines.pop() ?? '';
+          for (const line of lines) {
+            const rec = readLibraryOperationLine(line);
+            if (!rec) continue;
+            if (rec.action === 'albums.compact-groups' && rec.code === 'COMPACT_BUILT') compactBuilds++;
+            if (rec.action === 'albums.compact-groups' && rec.code === 'COMPACT_SCAN_UNCHANGED') compactScanUnchanged++;
+            if (rec.action === 'albums.compact-invalidate' && rec.code === 'FULL_REBUILD_REQUIRED') compactFullRebuilds++;
+            if (rec.action === 'albums.cue-projection' && rec.code === 'CUE_BUILT') cueBuilds++;
+          }
+        });
+        child.on('message', value => {
+          if (value?.type === 'stage' && value.stage === 'audit-begin') auditBegins++;
+        });
+        return child;
+      },
+    },
+  });
+  t.after(async () => {
+    await Promise.allSettled([service.privateMobile.closeStructure?.(), service.privateMobile.closeIndex?.()]);
+    service.close();
+    repo.close();
+    maintenance.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await service.privateMobile.refresh();
+  const page1 = await service.privateMobile.indexRead!({ ...mobileQuery, kind: 'members', offset: 0, limit: 1 });
+  assert.equal(page1.total, 2);
+  // 模拟播放期间切歌写入 mb_playback_queue（推进主库 data_version，但不改动曲库目录）
+  repo.mbQueue.save({
+    expectedRevision: '0',
+    queue: {
+      schemaVersion: '1.2', datasetId, queueId: randomUUID(), revision: '1',
+      currentEntryId: null, restartPolicy: { reResolve: true, autoplay: false }, entries: [],
+    },
+  });
+  const page2 = await service.privateMobile.indexRead!({ ...mobileQuery, kind: 'members', offset: 1, limit: 1 });
+  assert.equal(page2.total, 2);
+  assert.equal(page2.revision, page1.revision);
+  await service.privateMobile.closeIndex?.();
+  assert.equal(auditBegins, 1, '队列写入后艺人索引 Worker 不得重跑全库冷审');
+  assert.equal(compactFullRebuilds, 0, 'indexScope 保留 scan 绑定后，队列写入不得驱逐 Compact 缓存');
+  assert.ok(compactScanUnchanged >= 1, `队列写入后应命中 COMPACT_SCAN_UNCHANGED（实际=${compactScanUnchanged}）`);
+  assert.ok(compactBuilds <= 1, `不应重复 COMPACT_BUILT（实际=${compactBuilds}）`);
+  assert.ok(cueBuilds <= 1, `不应重复 CUE_BUILT（实际=${cueBuilds}）`);
 });

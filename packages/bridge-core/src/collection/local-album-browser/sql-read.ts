@@ -268,6 +268,7 @@ const directoryHints = new WeakMap<DatabaseSync, DirectoryHints>()
 const HINT_MAX_ITEMS = 4096, HINT_MAX_BYTES = 2 * 1024 * 1024
 interface CueSnapshot {
   payloads: Map<number, string>; rootRows: Map<string, number[]>; directories: Map<string, number[]>; unsafe: Set<string>; unknownRoots: Set<string>; staleRoots: Set<string>; bytes: number
+  bySubtree?: Map<string, number[]>; unsafeSubtree?: Set<string>
 }
 interface CueEntry { barrier: string; author: SqlAuthor; rootId: string | null; snapshot: CueSnapshot | null }
 const cueSnapshots = new WeakMap<DatabaseSync, CueEntry>()
@@ -604,6 +605,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     if (subtree && directory !== '') {
       text = text.replaceAll("(@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory)",
         "(@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory OR (json_extract(value,'$.directory')>=@hintPrefix AND json_extract(value,'$.directory')<@hintUpper))")
+    } else {
+      text = text.replaceAll('AND mb_release_parent(directory) IS NOT NULL', 'AND 0')
     }
     return rootScopedSql(text)
   }
@@ -711,7 +714,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
       ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
-      mb_album_fact_digest(${packed}) source_digest FROM source_metadata m JOIN local_catalog_tracks t ON t.id=m.id JOIN local_catalog_assets a ON a.id=t.asset_id)`
+      mb_album_fact_digest(${packed}) source_digest FROM source_metadata m CROSS JOIN local_catalog_tracks t ON t.id=m.id CROSS JOIN local_catalog_assets a ON a.id=t.asset_id)`
   const eventDirectory = (root: string, directory: string): string =>
     organizedDirectory(root,directory,`mb_album_event_boundary(${root},${directory})`)
   const buildFactsSql = (membership: string): string => `${projection},
@@ -1128,37 +1131,50 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   function currentCues(rootId: string | null): CueSnapshot | null {
     const previous = cueEntry(rootId)
     if (previous) return previous.snapshot
-    const started = performance.now(), value: CueSnapshot = { payloads: new Map(), rootRows: new Map(), directories: new Map(), unsafe: new Set(), unknownRoots: new Set(), staleRoots: new Set(), bytes: 0 }
-    let complete = true, allocation = 0
-    for (const row of statement(cueRows).iterate(rootBindings(rootId))) {
-      assertReadActive()
-      const rowId = Number(row.cue_rowid)
-      if (!Number.isSafeInteger(rowId) || rowId <= 0 || typeof row.data !== 'string') return unavailable()
-      const cue = decodeCue(row.data)
-      if (cue.rootId !== row.library_root_id || !roots.has(cue.rootId) || typeof row.relative !== 'string' || parent(row.relative) !== cue.directory) return unavailable()
-      const size = Buffer.byteLength(cue.payload) + 8
-      value.bytes += size; allocation += size * 4 + 512
-      if (value.payloads.size >= CUE_MAX_ITEMS || value.bytes > CUE_MAX_BYTES || allocation > CUE_MAX_ALLOCATION) { complete = false; break }
-      value.payloads.set(rowId, cue.payload)
-      if (!value.rootRows.has(cue.rootId)) { const bytes = Buffer.byteLength(cue.rootId); value.bytes += bytes; allocation += bytes * 4 + 256 }
-      const rootRows = value.rootRows.get(cue.rootId) ?? []; rootRows.push(rowId); value.rootRows.set(cue.rootId, rootRows)
-      value.bytes += 8; allocation += 16
-      if (cue.unknown && !value.unknownRoots.has(cue.rootId)) { value.unknownRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
-      if (cue.stale && !value.staleRoots.has(cue.rootId)) { value.staleRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
-      const directories = new Set([cue.directory, ...cue.physical])
-      for (const directory of directories) {
-        const key = groupIdentity(cue.rootId, directory), list = value.directories.get(key) ?? []
-        if (!value.directories.has(key)) { const bytes = Buffer.byteLength(key); value.bytes += bytes; allocation += bytes * 4 + 256 }
-        list.push(rowId); value.directories.set(key, list); value.bytes += 8; allocation += 16
-        if (directories.size > 1 && !value.unsafe.has(key)) { value.unsafe.add(key); const bytes = Buffer.byteLength(key); value.bytes += bytes; allocation += bytes * 4 + 128 }
+    const selectedRoot = coverageRoot(rootId)
+    const buildFor = (targetRoot: string | null): CueSnapshot | null => {
+      const started = performance.now(), value: CueSnapshot = { payloads: new Map(), rootRows: new Map(), directories: new Map(), unsafe: new Set(), unknownRoots: new Set(), staleRoots: new Set(), bytes: 0 }
+      let complete = true, allocation = 0
+      for (const row of statement(cueRows).iterate(rootBindings(targetRoot))) {
+        assertReadActive()
+        const rowId = Number(row.cue_rowid)
+        if (!Number.isSafeInteger(rowId) || rowId <= 0 || typeof row.data !== 'string') return unavailable()
+        const cue = decodeCue(row.data)
+        if (cue.rootId !== row.library_root_id || !roots.has(cue.rootId) || typeof row.relative !== 'string' || parent(row.relative) !== cue.directory) return unavailable()
+        const size = Buffer.byteLength(cue.payload) + 8
+        value.bytes += size; allocation += size * 4 + 512
+        if (value.payloads.size >= CUE_MAX_ITEMS || value.bytes > CUE_MAX_BYTES || allocation > CUE_MAX_ALLOCATION) { complete = false; break }
+        value.payloads.set(rowId, cue.payload)
+        if (!value.rootRows.has(cue.rootId)) { const bytes = Buffer.byteLength(cue.rootId); value.bytes += bytes; allocation += bytes * 4 + 256 }
+        const rootRows = value.rootRows.get(cue.rootId) ?? []; rootRows.push(rowId); value.rootRows.set(cue.rootId, rootRows)
+        value.bytes += 8; allocation += 16
+        if (cue.unknown && !value.unknownRoots.has(cue.rootId)) { value.unknownRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
+        if (cue.stale && !value.staleRoots.has(cue.rootId)) { value.staleRoots.add(cue.rootId); value.bytes += Buffer.byteLength(cue.rootId); allocation += 256 }
+        const directories = new Set([cue.directory, ...cue.physical])
+        for (const directory of directories) {
+          const key = groupIdentity(cue.rootId, directory), list = value.directories.get(key) ?? []
+          if (!value.directories.has(key)) { const bytes = Buffer.byteLength(key); value.bytes += bytes; allocation += bytes * 4 + 256 }
+          list.push(rowId); value.directories.set(key, list); value.bytes += 8; allocation += 16
+          if (directories.size > 1 && !value.unsafe.has(key)) { value.unsafe.add(key); const bytes = Buffer.byteLength(key); value.bytes += bytes; allocation += bytes * 4 + 128 }
+        }
+        if (value.directories.size > CUE_MAX_ITEMS || value.bytes > CUE_MAX_BYTES || allocation > CUE_MAX_ALLOCATION) { complete = false; break }
       }
-      if (value.directories.size > CUE_MAX_ITEMS || value.bytes > CUE_MAX_BYTES || allocation > CUE_MAX_ALLOCATION) { complete = false; break }
+      const snapshot = complete ? value : null
+      assertReadActive()
+      const entry: CueEntry = { barrier: operationStructureBarrier, author: initialAuthor, rootId: coverageRoot(targetRoot), snapshot }
+      if (operationCue) operationCue = entry
+      cueSnapshots.set(db, entry)
+      logLibraryOperation('cache', 'albums.cue-projection', complete ? 'miss' : 'skipped', { code: complete ? 'CUE_BUILT' : 'CAPACITY', count: value.payloads.size, bytes: value.bytes, elapsedMs: performance.now() - started })
+      return snapshot
     }
-    const snapshot = complete ? value : null
-    assertReadActive()
-    cueSnapshots.set(db, { barrier: operationStructureBarrier, author: initialAuthor, rootId: coverageRoot(rootId), snapshot })
-    logLibraryOperation('cache', 'albums.cue-projection', complete ? 'miss' : 'skipped', { code: complete ? 'CUE_BUILT' : 'CAPACITY', count: value.payloads.size, bytes: value.bytes, elapsedMs: performance.now() - started })
-    return snapshot
+    // 同屏障已缓存另一单根 CUE 时直接升格全根一次，避免多根交错点击/分页反复驱逐并重扫 CUE；全根超预算时再退回当前单根。
+    const existing = operationCue ?? cueSnapshots.get(db)
+    if (selectedRoot !== null && roots.size > 1 && existing && existing.barrier === operationStructureBarrier
+      && sameAuthor(existing.author, initialAuthor) && existing.rootId !== null && existing.rootId !== selectedRoot) {
+      const allRoots = buildFor(null)
+      if (allRoots !== null) return allRoots
+    }
+    return buildFor(rootId)
   }
   function packCues(snapshot: CueSnapshot, rootId: string | null, directory?: string): string {
     const ids = directory !== undefined ? snapshot.directories.get(groupIdentity(rootId!, directory)) ?? []
@@ -1166,27 +1182,52 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     return `[${ids.map(id => snapshot.payloads.get(id)!).join(',')}]`
   }
   function hasUnsafeSubtreeCue(snapshot: CueSnapshot, rootId: string, parentDir: string): boolean {
-    const prefix = parentDir + '/'
-    for (const key of snapshot.unsafe) {
-      const [r, dir] = JSON.parse(key) as [string, string]
-      if (r === rootId && (dir === parentDir || dir.startsWith(prefix))) return true
+    if (snapshot.unsafe.size === 0) return false
+    let unsafeSubtree = snapshot.unsafeSubtree
+    if (!unsafeSubtree) {
+      unsafeSubtree = new Set<string>()
+      for (const key of snapshot.unsafe) {
+        const [r, dir] = JSON.parse(key) as [string, string]
+        let cur = dir
+        for (;;) {
+          unsafeSubtree.add(groupIdentity(r, cur))
+          const slash = cur.lastIndexOf('/')
+          if (slash < 0) break
+          cur = cur.slice(0, slash)
+        }
+      }
+      snapshot.unsafeSubtree = unsafeSubtree
     }
-    return false
+    return unsafeSubtree.has(groupIdentity(rootId, parentDir))
   }
   function packSubtreeCues(snapshot: CueSnapshot, rootId: string, parentDir: string): string {
-    const prefix = parentDir + '/'
-    const seen = new Set<number>(), payloads: string[] = []
-    for (const [key, list] of snapshot.directories) {
-      const [r, dir] = JSON.parse(key) as [string, string]
-      if (r !== rootId || (dir !== parentDir && !dir.startsWith(prefix))) continue
-      for (const id of list) {
-        if (seen.has(id)) continue
-        seen.add(id)
-        const payload = snapshot.payloads.get(id)
-        if (payload) payloads.push(payload)
+    let bySubtree = snapshot.bySubtree
+    if (!bySubtree) {
+      bySubtree = new Map<string, number[]>()
+      const seenByKey = new Map<string, Set<number>>()
+      for (const [key, list] of snapshot.directories) {
+        const [r, dir] = JSON.parse(key) as [string, string]
+        let cur = dir
+        for (;;) {
+          const ancestorKey = groupIdentity(r, cur)
+          let out = bySubtree.get(ancestorKey)
+          let seen = seenByKey.get(ancestorKey)
+          if (!out) { out = []; bySubtree.set(ancestorKey, out); seen = new Set<number>(); seenByKey.set(ancestorKey, seen) }
+          for (const id of list) {
+            if (seen!.has(id)) continue
+            seen!.add(id)
+            out.push(id)
+          }
+          const slash = cur.lastIndexOf('/')
+          if (slash < 0) break
+          cur = cur.slice(0, slash)
+        }
       }
+      snapshot.bySubtree = bySubtree
     }
-    return `[${payloads.join(',')}]`
+    const ids = bySubtree.get(groupIdentity(rootId, parentDir))
+    if (!ids?.length) return '[]'
+    return `[${ids.map(id => snapshot.payloads.get(id)!).join(',')}]`
   }
   function cueBindings(rootId: string | null) {
     const selectedRoot = coverageRoot(rootId), snapshot = currentCues(rootId)
@@ -2165,7 +2206,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           // 不按payload去重，也不把跨目录、未知引用或复杂组织当普通目录。
           let cuePayloads = '[]'
           if (plans.some(plan => plan.hint.cuePayloads !== '[]')) {
-            const cue = cueEntry(null)?.snapshot
+            const cue = cueEntry(request.rootId)?.snapshot
             if (!cue) return null
             const selected = new Set<number>(), payloads: string[] = []
             let bytes = Buffer.byteLength(packedPlans) + 2
@@ -2211,7 +2252,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
               .replaceAll(`(@root IS NULL OR ${root}=@root)`, `${root} IN(SELECT root_id FROM mobile_plan_directories)`)
           }
           // candidates原来允许没有Source字段的行；此路只物化本次原source_marks完整选中的位置。
+          // readPlanMembers 仅用于已证明的单目录分组（subtree=false），禁止跨批内偶然同页的子碟目录触发局部多碟合并。
           plannedSql = plannedSql.replace('FROM candidates c WHERE', 'FROM source_marks mobile_mark CROSS JOIN candidates c ON mobile_mark.id=c.id WHERE')
+            .replaceAll('AND mb_release_parent(directory) IS NOT NULL', 'AND 0')
             .replace("(@hintDirectory IS NULL OR json_extract(value,'$.directory')=@hintDirectory)",
               "EXISTS(SELECT 1 FROM mobile_plan_directories mobile_name WHERE mobile_name.root_id=json_extract(value,'$.rootId') AND mobile_name.directory=json_extract(value,'$.directory'))")
           const planSql = `WITH mobile_plans AS MATERIALIZED(SELECT CAST(key AS INTEGER) plan_ordinal,
@@ -2274,6 +2317,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             .all({ ...values, compactRows: `[${rows.join(',')}]` })
           const plans: Array<{ group: Record<string, unknown>; hint: NonNullable<ReturnType<typeof currentMemberHint>>;
             values: typeof params; offset: number; limit: number }> = []
+          // 多根搜索分页（尤其 COMPACT_REBOUND 恢复后）先建一次全根 CUE 视图，避免逐专辑按单根反复驱逐重扫。
+          if (request.rootId === null && roots.size > 1 && groups.length > 0) currentCues(null)
           let total = 0
           for (const group of groups) {
             assertReadActive()
@@ -2310,7 +2355,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           // 今日私藏按本地曲目主键定位。仅在原始目录就是完整分组范围时走窄查询，
           // 保留全库容量、跨目录 CUE、人工发行关系和原 SQL 的分组、封面及曲目校验。
           if (request.trackId !== null && request.query === '' && !organized && request.rootId === null
-            && request.albumKey === null && request.editionId === null && source.sourceLookup
+            && request.albumKey === null && request.editionId === null && request.groupHash === null && source.sourceLookup
             && !cachedCompact(null) && pointCapacityKnown()) {
             const located = statement(`SELECT a.root_id,a.relative FROM local_catalog_tracks t
               JOIN local_catalog_assets a ON a.id=t.asset_id WHERE t.id=?
@@ -2458,6 +2503,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             return rows
           })()
           const plans: DirectoryPlan[] = []
+          // 多根成员分页（尤其 COMPACT_REBOUND 恢复后）先建一次全根 CUE 视图，避免跨根专辑逐个驱逐单根缓存并让 readPlanMembers 命中全根 CUE。
+          if (request.rootId === null && roots.size > 1 && selected.length > 0) currentCues(null)
           for (const row of selected) {
             assertReadActive()
             const rootId = String(row.root_id), albumKey = String(row.album_key), size = Number(row.track_count), start = Number(row.member_offset)
@@ -2469,25 +2516,35 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             plans.push({ rootId, albumKey, offset, limit, hint, size, revision: row.revision, artworkRevision: row.artwork_source_revision })
           }
           const pageItems: MobileSqlRow[] = []
-          const plannedRows = readPlanMembers(plans)
+          const singleDirPlans: DirectoryPlan[] = []
+          const singleDirBatchOrdinal = new Map<number, number>()
+          for (let index = 0; index < plans.length; index++) {
+            const plan = plans[index]!
+            if (!plan.hint.subtree) {
+              singleDirBatchOrdinal.set(index, singleDirPlans.length)
+              singleDirPlans.push(plan)
+            }
+          }
+          const plannedRows = singleDirPlans.length >= 2 ? readPlanMembers(singleDirPlans) : null
           let plannedOffset = 0
           for (let index = 0; index < plans.length; index++) {
             const plan = plans[index]!
             assertReadActive()
-            const rows = plannedRows === null ? readMembers(directorySql(sql, plan.hint.directory, plan.hint.subtree), { ...params, ...rootBindings(plan.rootId),
+            const batchOrdinal = plannedRows !== null ? singleDirBatchOrdinal.get(index) : undefined
+            const rows = batchOrdinal === undefined ? readMembers(directorySql(sql, plan.hint.directory, plan.hint.subtree), { ...params, ...rootBindings(plan.rootId),
               rootId: plan.rootId, albumKey: plan.albumKey, offset: plan.offset, limit: plan.limit,
               hintDirectory: plan.hint.directory, hintPrefix: plan.hint.directory + '/', hintUpper: plan.hint.directory + '0', cuePayloads: plan.hint.cuePayloads })
-              : plannedRows.slice(plannedOffset, plannedOffset + plan.limit)
+              : plannedRows!.slice(plannedOffset, plannedOffset + plan.limit)
             if (rows.length !== plan.limit) return changed()
             for (let ordinal = 0; ordinal < rows.length; ordinal++) {
               const row = rows[ordinal]!
-              if (plannedRows !== null && (row.plan_ordinal !== index || row.plan_position !== plan.offset + ordinal + 1)) return changed()
+              if (batchOrdinal !== undefined && (row.plan_ordinal !== batchOrdinal || row.plan_position !== plan.offset + ordinal + 1)) return changed()
               const item = projectMember(row)
               if (item.album.rootId !== plan.rootId || item.album.id !== plan.albumKey || item.album.trackCount !== plan.size
                 || ('structureRevision' in item ? item.structureRevision : item.album.revision) !== plan.revision || item.artworkSourceRevision !== plan.artworkRevision) return changed()
               pageItems.push(item)
             }
-            plannedOffset += plan.limit
+            if (batchOrdinal !== undefined) plannedOffset += plan.limit
           }
           if (plannedRows !== null && plannedRows.length !== plannedOffset) return changed()
           return { revision: scope.revision, total: count, items: pageItems }

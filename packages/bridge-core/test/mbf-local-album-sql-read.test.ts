@@ -1940,3 +1940,91 @@ test('CD01问题单读：不同DB及原Source字段更新不能复用上一页�
   const otherAlbum=other.reader().queryAlbums(query()).items[0]!;assert.equal(otherAlbum.id,album.id)
   assert.equal(other.reader().queryAlbumIssues({...request,albumKey:otherAlbum.id},{buildDerivedIndex:false}).total,1)
 })
+
+test('734 成员分页：同页单碟子目录不触发局部多碟误合并，混排多碟与单碟保持完整一致', t => {
+  // 父目录含 CD1/CD2（同专辑名与艺人）+ CD3（不同艺人阻止整组多碟合并），全库中三个目录保持独立；
+  // 另有真实合并双碟专辑（含子碟 CUE）与两张单碟专辑，覆盖单碟批读与多碟子树混排分页。
+  const tracks = [
+    track(1, '阻断父集/CD1/01.flac', { title: '甲一', artist: '同艺人', album: '未合并集', track: '1' }),
+    track(2, '阻断父集/CD2/01.flac', { title: '乙一', artist: '同艺人', album: '未合并集', track: '1' }),
+    track(3, '阻断父集/CD3/01.flac', { title: '丙一', artist: '另一艺人', album: '完全不同专辑', track: '1' }),
+    track(4, '真双碟/CD1/01.flac', { title: '碟一曲1', artist: '双碟艺人', album: '真双碟精选', track: '1' }),
+    track(5, '真双碟/CD2/01.flac', { title: '碟二曲1', artist: '双碟艺人', album: '真双碟精选', track: '1' }),
+    track(6, '单碟甲/01.flac', { title: '单甲', artist: '艺人甲', album: '单碟甲专辑', track: '1' }),
+    track(7, '单碟乙/01.flac', { title: '单乙', artist: '艺人乙', album: '单碟乙专辑', track: '1' }),
+  ]
+  const f = fixture(t, { tracks, cues: [cue(1, '真双碟/CD1/disc1.cue', [tracks[3]!, tracks[3]!])] })
+  const reader = f.reader()
+  const groups = reader.queryMobile({ kind: 'groups', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.equal(groups.total, 6, '阻断父集3个子碟独立 + 真双碟合并为1张 + 2张单碟 = 6张')
+  // 分页每次只取 2 条成员，确保会命中 (CD1, CD2) 局部窗口以及 (单碟 + 真双碟) 混排窗口
+  const paged: ReturnType<typeof reader.queryMobile>['items'][number][] = []
+  for (let offset = 0; offset < tracks.length; offset += 2) {
+    const page = reader.queryMobile({ kind: 'members', offset, limit: 2, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+    assert.equal(page.total, tracks.length)
+    paged.push(...page.items)
+  }
+  const full = reader.queryMobile({ kind: 'members', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.deepEqual(paged, full.items, '小页批读与混排多碟页必须与全页成员逐项一致，不抛 SNAPSHOT_CHANGED')
+  const multiMembers = paged.filter(row => row.album.title === '真双碟精选')
+  assert.equal(multiMembers.length, 2)
+  assert.ok(multiMembers.every(row => row.album.trackCount === 2 && row.album.statuses.includes('cue-unsplit')))
+})
+
+test('734 多根 COMPACT_REBOUND 成员分页只建一次全根 CUE 视图，不跨根驱逐重扫并命中批读', async t => {
+  const dir = await mkdtemp(path.join(process.env.TMPDIR!, 'mbf-cue-rebound-'))
+  const dbPath = path.join(dir, 'multi-root.sqlite')
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  const tracks = [
+    track(1, '甲一/01.flac', { title: '甲一', artist: '艺人甲', album: 'A1专辑', track: '1' }, { rootId }),
+    track(2, '乙一/01.flac', { title: '乙一', artist: '艺人乙', album: 'A2专辑', track: '1' }, { rootId: otherRootId }),
+    track(3, '甲二/01.flac', { title: '甲二', artist: '艺人甲', album: 'A3专辑', track: '1' }, { rootId }),
+    track(4, '乙二/01.flac', { title: '乙二', artist: '艺人乙', album: 'A4专辑', track: '1' }, { rootId: otherRootId }),
+  ]
+  const cues = [
+    cue(1, '甲一/a1.cue', [tracks[0]!, tracks[0]!]),
+    { ...cue(2, '乙一/a2.cue', [tracks[1]!, tracks[1]!]), libraryRootId: otherRootId, sourceRootId: tracks[1]!.summary.asset.sourceRootId },
+    cue(3, '甲二/a3.cue', [tracks[2]!, tracks[2]!]),
+    { ...cue(4, '乙二/a4.cue', [tracks[3]!, tracks[3]!]), libraryRootId: otherRootId, sourceRootId: tracks[3]!.summary.asset.sourceRootId },
+  ]
+  const f = fixture(t, { tracks, cues, databasePath: dbPath })
+  const r1 = f.reader()
+  const baseline = r1.queryMobile({ kind: 'groups', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.equal(baseline.total, 4)
+  const expectedMembers = r1.queryMobile({ kind: 'members', offset: 0, limit: 100, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  const startupState = captureLocalAlbumStartupState(f.db)
+  assert.ok(startupState, '原连接应产出可复用的 Compact 启动快照')
+
+  // 在新只读连接上仅恢复 Compact 快照（不预热 cueSnapshots），模拟 artist-index Worker 的 COMPACT_REBOUND 冷态。
+  const workerDb = new DatabaseSync(dbPath, { readOnly: true })
+  t.after(() => { if (workerDb.isOpen) workerDb.close() })
+  assert.equal(restoreLocalAlbumStartupState(workerDb, startupState), true)
+
+  let cueBuilds = 0, compactRebounds = 0, readPlanQueries = 0
+  const origWrite = process.stdout.write.bind(process.stdout)
+  process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+    for (const line of String(chunk).split('\n')) {
+      const ev = readLibraryOperationLine(line)
+      if (ev?.action === 'albums.cue-projection' && ev.code === 'CUE_BUILT') cueBuilds++
+      if (ev?.action === 'albums.compact-startup' && ev.code === 'COMPACT_REBOUND') compactRebounds++
+    }
+    return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
+  }) as typeof process.stdout.write
+  t.after(() => { process.stdout.write = origWrite })
+  observeSqlExecutions615(t, workerDb, execution => {
+    if (execution.phase === 'before' && execution.step === undefined && execution.sql.includes('mobile_plans AS MATERIALIZED')) readPlanQueries++
+  })
+
+  const r2 = f.readerFor(workerDb)
+  const warm = r2.queryMobile({ kind: 'groups', offset: 0, limit: 1, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.equal(warm.total, 4)
+  assert.equal(compactRebounds, 1, '新连接首读应直接命中 COMPACT_REBOUND')
+  assert.equal(cueBuilds, 0, '仅 groups 预热不应额外扫描 CUE')
+
+  // 交错跨根分页读取全部成员（A1[根1] → A2[根2] → A3[根1] → A4[根2]）
+  const p1 = r2.queryMobile({ kind: 'members', offset: 0, limit: 2, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  const p2 = r2.queryMobile({ kind: 'members', offset: 2, limit: 2, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null })
+  assert.deepEqual([...p1.items, ...p2.items], expectedMembers.items)
+  assert.equal(cueBuilds, 1, '多根 COMPACT_REBOUND 成员分页全过程只能建立一次全根 CUE 视图，严禁跨根反复驱逐重扫')
+  assert.equal(readPlanQueries, 2, '每页跨根单目录专辑应命中 readPlanMembers 批量查询')
+})
