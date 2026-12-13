@@ -86,52 +86,51 @@ function makeDualToneWholeDiscWav(sampleRate = 44100, seg1Sec = 12, seg2Sec = 12
   return buf;
 }
 
-test('F01: syncHearts paginates past 500 items and NEVER unhearts tail items on truncated pagination', async () => {
+test('F01: 7.3.0 permanently disables external NetEase heart sync AND store reconcileSourceSnapshot preserves >500 items safely', async () => {
   const store = new RecommendationsStore(':memory:');
-  const all650: TrackSummary[] = Array.from({ length: 650 }, (_, idx) => ({
-    id: `ne-${idx + 1}`,
-    title: `Song ${idx + 1}`,
-    artists: [`Artist ${idx % 15}`],
-    album: `Album ${idx % 20}`,
-    durationMs: 210_000,
-  }));
-
-  let truncateAfterPage2 = false;
+  const nowMs = 1_750_000_000_000;
+  let neteaseLikedCalls = 0;
   const fakeNetease = {
     configured: true,
-    async getLikedTracks(params?: { offset?: number; limit?: number }) {
-      const offset = params?.offset ?? 0;
-      const limit = params?.limit ?? 100;
-      if (truncateAfterPage2 && offset >= 200) {
-        // Provider claims hasMore=true yet yields empty page -> incomplete snapshot!
-        return { items: [], total: all650.length, offset, limit, hasMore: true };
-      }
-      const slice = all650.slice(offset, offset + limit);
-      return {
-        items: slice,
-        total: all650.length,
-        offset,
-        limit,
-        hasMore: offset + slice.length < all650.length,
-      };
+    async getLikedTracks() {
+      neteaseLikedCalls += 1;
+      throw new Error('7.3.0 MUST NEVER call NetEase getLikedTracks');
     },
   } as unknown as NeteasePort;
 
   const service = new MousaDaily35Service({
     store,
     netease: fakeNetease,
-    getAccountDomain: () => 'u-f01',
-    now: () => 1_750_000_000_000,
+    getAccountDomain: () => 'mousa:owner',
+    now: () => nowMs,
   });
 
-  // 1. Full 650-track sync across 7 pages MUST keep all 650 items active (no 500-item cliff!)
-  const first = await service.syncExternalHearts({ accountDomain: 'u-f01', force: true });
-  assert.equal(first.totalActive, 650);
+  // 1. External platform sync is permanently cut off (zero NetEase calls)
+  const syncRes = await service.syncExternalHearts({ accountDomain: 'mousa:owner', force: true });
+  assert.equal(syncRes.synced, 0);
+  assert.equal(neteaseLikedCalls, 0);
 
-  // 2. Subsequent truncated sync MUST NOT mark items #201..#650 as removed!
-  truncateAfterPage2 = true;
-  const second = await service.syncExternalHearts({ accountDomain: 'u-f01', force: true });
-  assert.equal(second.totalActive, 650);
+  // 2. Store-level reconcileSourceSnapshot still handles >500 items cleanly without cliff-truncation
+  const activeMap = new Map<string, string>();
+  for (let idx = 0; idx < 650; idx += 1) {
+    const rec = store.upsertRecordingWithSource({
+      title: `Song ${idx + 1}`,
+      artists: [`Artist ${idx % 15}`],
+      album: `Album ${idx % 20}`,
+      durationMs: 210_000,
+      source: { sourceKind: 'local', sourceEntityId: `loc-${idx + 1}`, playable: true },
+      nowMs,
+    });
+    activeMap.set(`loc-${idx + 1}`, rec.recordingId);
+  }
+  store.reconcileSourceSnapshot({
+    accountDomain: 'mousa:owner',
+    sourceKind: 'local',
+    entityLevel: 'track',
+    activeEntities: activeMap,
+    nowMs,
+  });
+  assert.equal(store.getActiveHeartSeeds('mousa:owner').length, 650);
 
   store.close();
 });

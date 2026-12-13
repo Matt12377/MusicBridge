@@ -22,7 +22,7 @@ import {
   type MousaHeartToggleInput,
 } from '../../mousa-heart-context.js'
 
-const AUDITION_STORAGE_KEY = 'mousa.daily35.auditionExcludeMode'
+const AUDITION_STORAGE_PREFIX = 'mousa.daily35.auditionExcludeMode'
 
 function normalizeTextKey(value: string | undefined): string {
   return (value ?? '')
@@ -39,9 +39,19 @@ function makeTitleArtistKey(title: string | undefined, artists: readonly string[
   return a ? `${t}::${a}` : null
 }
 
-function readAuditionMode(): boolean {
+function auditionStorageKey(accountDomain: string): string {
+  return `${AUDITION_STORAGE_PREFIX}:${accountDomain || 'mousa:owner'}`
+}
+
+function readAuditionMode(accountDomain = 'mousa:owner'): boolean {
   try {
-    return typeof window !== 'undefined' && window.localStorage?.getItem(AUDITION_STORAGE_KEY) === '1'
+    if (typeof window === 'undefined' || !window.localStorage) return false
+    const scoped = window.localStorage.getItem(auditionStorageKey(accountDomain))
+    if (scoped !== null) return scoped === '1'
+    if (accountDomain === 'mousa:owner' || accountDomain === 'local-default') {
+      return window.localStorage.getItem(AUDITION_STORAGE_PREFIX) === '1'
+    }
+    return false
   } catch {
     return false
   }
@@ -49,7 +59,7 @@ function readAuditionMode(): boolean {
 
 function emptyHeartsPage(): MousaHeartPlaylistPage {
   return {
-    accountDomain: 'local-default',
+    accountDomain: 'mousa:owner',
     total: 0,
     offset: 0,
     limit: 50,
@@ -90,11 +100,14 @@ export function useMousaDaily35(
   let localChannelPreviewsInFlight: Promise<void> | null = null
   let localChannelRequestSeq = 0
   const profileSummary = ref<MousaTasteProfileSummary | null>(null)
-  const auditionExcludeMode = ref<boolean>(readAuditionMode())
+  const activeAccountDomain = ref<string>('mousa:owner')
+  const auditionExcludeMode = ref<boolean>(readAuditionMode('mousa:owner'))
 
   const impressionSentForIssue = new Set<string>()
   const activeSession = ref<{
     recordingId: string
+    canonicalRecordingId?: string
+    isBackupReplacement?: boolean
     issueId?: string
     slotIndex?: number
     origin: MousaPlaybackOrigin
@@ -108,10 +121,17 @@ export function useMousaDaily35(
 
   const hasApi = computed(() => Boolean(getApi()))
 
+  function syncAccountDomain(domain: string | undefined): void {
+    const clean = domain?.trim()
+    if (!clean || clean === activeAccountDomain.value) return
+    activeAccountDomain.value = clean
+    auditionExcludeMode.value = readAuditionMode(clean)
+  }
+
   function setAuditionExcludeMode(enabled: boolean): void {
     auditionExcludeMode.value = enabled
     try {
-      window.localStorage?.setItem(AUDITION_STORAGE_KEY, enabled ? '1' : '0')
+      window.localStorage?.setItem(auditionStorageKey(activeAccountDomain.value), enabled ? '1' : '0')
     } catch {
       // ignore storage errors
     }
@@ -305,6 +325,7 @@ export function useMousaDaily35(
         indexHeartEntries(page.items, false)
       } else {
         heartsPage.value = page
+        syncAccountDomain(page.accountDomain)
         if (heartsSourceFilter.value === 'all' && !heartsQuery.value.trim() && !page.hasMore) {
           indexHeartEntries(page.items, true)
         } else {
@@ -375,6 +396,7 @@ export function useMousaDaily35(
         loadProfileSummary(),
       ])
       daily35Issue.value = issue
+      syncAccountDomain(issue.accountDomain)
     } catch (error) {
       const message = error instanceof Error ? error.message : '读取今日私藏失败'
       const isTransient = /(?:INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(message)
@@ -397,7 +419,9 @@ export function useMousaDaily35(
     const api = getApi()
     if (!api) return
     try {
-      profileSummary.value = await api.getProfileSummary()
+      const summary = await api.getProfileSummary()
+      profileSummary.value = summary
+      syncAccountDomain(summary.accountDomain)
     } catch {
       // optional diagnostic summary
     }
@@ -436,11 +460,16 @@ export function useMousaDaily35(
     const issueId = daily35Issue.value?.issueId
     // Audit D07: Pass active targetClient ('desktop' | 'roon') so feedback replies never inject unplayable CUE slots!
     const targetClient = await resolveDesktopTargetClient()
+    const matchedItem = daily35Issue.value?.items.find(
+      it => it.recording.recordingId === recording.recordingId && (slotIndex === undefined || it.slotIndex === slotIndex),
+    )
     const result = await api.submitFeedback({
       events: [
         {
           eventType: 'dislike_recording',
           recordingId: recording.recordingId,
+          ...(matchedItem?.canonicalRecordingId ? { canonicalRecordingId: matchedItem.canonicalRecordingId } : {}),
+          ...(matchedItem?.isBackupReplacement ? { isBackupReplacement: true } : {}),
           ...(issueId ? { issueId } : {}),
           ...(slotIndex !== undefined ? { slotIndex } : {}),
           playbackOrigin: 'daily35',
@@ -484,6 +513,8 @@ export function useMousaDaily35(
 
   function beginPlaybackSession(input: {
     recordingId: string
+    canonicalRecordingId?: string
+    isBackupReplacement?: boolean
     issueId?: string
     slotIndex?: number
     origin: MousaPlaybackOrigin
@@ -498,6 +529,8 @@ export function useMousaDaily35(
           {
             eventType: 'manual_skip',
             recordingId: prev.recordingId,
+            ...(prev.canonicalRecordingId ? { canonicalRecordingId: prev.canonicalRecordingId } : {}),
+            ...(prev.isBackupReplacement ? { isBackupReplacement: true } : {}),
             ...(prev.issueId ? { issueId: prev.issueId } : {}),
             ...(prev.slotIndex !== undefined ? { slotIndex: prev.slotIndex } : {}),
             listenedMs,
@@ -507,9 +540,16 @@ export function useMousaDaily35(
         ])
       }
     }
+    const matchedItem = daily35Issue.value?.items.find(
+      it => it.recording.recordingId === input.recordingId && (input.slotIndex === undefined || it.slotIndex === input.slotIndex),
+    )
+    const canonicalRecordingId = input.canonicalRecordingId ?? matchedItem?.canonicalRecordingId
+    const isBackupReplacement = input.isBackupReplacement ?? matchedItem?.isBackupReplacement
     const isReplay = prev?.recordingId === input.recordingId && prev.effectiveLogged
     activeSession.value = {
       ...input,
+      ...(canonicalRecordingId ? { canonicalRecordingId } : {}),
+      ...(isBackupReplacement ? { isBackupReplacement: true } : {}),
       lastPosition:null, listened:0, lastSampleAt:now, excluded:auditionExcludeMode.value,
       effectiveLogged: false,
     }
@@ -517,6 +557,8 @@ export function useMousaDaily35(
       {
         eventType: isReplay ? 'replay' : 'play_start',
         recordingId: input.recordingId,
+        ...(canonicalRecordingId ? { canonicalRecordingId } : {}),
+        ...(isBackupReplacement ? { isBackupReplacement: true } : {}),
         ...(input.issueId ? { issueId: input.issueId } : {}),
         ...(input.slotIndex !== undefined ? { slotIndex: input.slotIndex } : {}),
         ...(input.durationMs ? { trackDurationMs: input.durationMs } : {}),
@@ -543,6 +585,8 @@ export function useMousaDaily35(
         {
           eventType: 'effective_listen',
           recordingId: session.recordingId,
+          ...(session.canonicalRecordingId ? { canonicalRecordingId: session.canonicalRecordingId } : {}),
+          ...(session.isBackupReplacement ? { isBackupReplacement: true } : {}),
           ...(session.issueId ? { issueId: session.issueId } : {}),
           ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
           listenedMs: session.listened,
@@ -561,6 +605,8 @@ export function useMousaDaily35(
       {
         eventType: 'system_interrupt',
         recordingId: session.recordingId,
+        ...(session.canonicalRecordingId ? { canonicalRecordingId: session.canonicalRecordingId } : {}),
+        ...(session.isBackupReplacement ? { isBackupReplacement: true } : {}),
         ...(session.issueId ? { issueId: session.issueId } : {}),
         ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
         listenedMs: session.listened,
@@ -635,7 +681,9 @@ export function useMousaDaily35(
     return job
   }
 
-  function resetOnAccountChange(): void {
+  function resetOnAccountChange(nextAccountDomain = 'mousa:owner'): void {
+    activeAccountDomain.value = nextAccountDomain
+    auditionExcludeMode.value = readAuditionMode(nextAccountDomain)
     heartsPage.value = emptyHeartsPage()
     heartedEntityKeys.value = new Set()
     heartedTitleArtistKeys.value = new Set()

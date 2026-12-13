@@ -169,7 +169,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
 
         <div class="hub-feature-card is-hearts" role="button" tabindex="0" data-hub-action="mousa-hearts" @click="emit('open-hearts')" @keydown.enter.self="emit('open-hearts')">
           <div class="hub-feature-top">
-            <span class="hub-feature-badge"><SidebarIcon name="heart" :size="14" /> 全源聚合</span>
+            <span class="hub-feature-badge"><SidebarIcon name="heart" :size="14" /> 私人红心</span>
             <button type="button" class="hub-quick-play" aria-label="立即播放红心歌单" title="立即播放" @click.stop="emit('play-hearts')">
               <SidebarIcon name="play" :size="15" />
             </button>
@@ -185,7 +185,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
             </span>
             <div class="hub-feature-body">
               <strong>红心歌单</strong>
-              <p>{{ props.heartsTotal > 0 ? `已汇聚 ${props.heartsTotal} 首红心珍藏 · 双端实时同步` : '汇总你在本地、网易云与手机端的所有红心歌曲' }}</p>
+              <p>{{ props.heartsTotal > 0 ? `已珍藏 ${props.heartsTotal} 首私人红心 · 独立于云平台` : '你的 Mousa 私人红心珍藏 · 独立于云平台账号' }}</p>
             </div>
           </div>
         </div>

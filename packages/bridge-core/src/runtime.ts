@@ -354,6 +354,7 @@ export interface BridgeRuntimeOptions {
   lyricsMatchRepository?: LyricsMatchRepository;
   recommendationsDbPath?: string;
   governanceDbPath?: string;
+  collectionDbPath?: string;
 }
 
 function publicRoonStatus(
@@ -567,38 +568,14 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     ?? (options.favoriteRepository ? ':memory:' : path.join(process.cwd(), 'recommendations.v1.sqlite'));
   const governanceDbPath = options.governanceDbPath
     ?? (options.favoriteRepository ? ':memory:' : path.join(process.cwd(), 'library-governance.v1.sqlite'));
-  const collectionDbPath = path.join(process.cwd(), 'collection.v1.sqlite');
+  const collectionDbPath = options.collectionDbPath ?? path.join(process.cwd(), 'collection.v1.sqlite');
   let recommendationsStore: RecommendationsStore | undefined;
   let mousaDaily35: MousaDaily35Service | undefined;
   let governanceStore: LibraryGovernanceStore | undefined;
   let governanceProjector: GovernanceOverlayProjector | undefined;
   let libraryGovernance: LibraryGovernanceService | undefined;
-  const migratedLegacyDomains = new Set<string>();
-  const resolveDaily35AccountDomain = (): string => {
-    if (!netease.configured) return 'local-default';
-    // Audit #20: Prefer stable, private hashed NetEase account ID over mutable displayName!
-    const privateKey = netease.getPrivateAccountKey?.();
-    if (privateKey) {
-      const legacyDisplay = accountState.status === 'ready' ? accountState.profile?.displayName : undefined;
-      if (legacyDisplay && recommendationsStore) {
-        const legacyDomain = `netease:${legacyDisplay}`;
-        const migKey = `${legacyDomain}=>${privateKey}`;
-        if (!migratedLegacyDomains.has(migKey)) {
-          migratedLegacyDomains.add(migKey);
-          try {
-            recommendationsStore.migrateAccountDomain(legacyDomain, privateKey);
-          } catch {
-            // best-effort non-fatal legacy migration
-          }
-        }
-      }
-      return privateKey;
-    }
-    if (accountState.status === 'ready' && accountState.profile?.displayName) {
-      return `netease:${accountState.profile.displayName}`;
-    }
-    return 'netease:pending-identity';
-  };
+  // 独立 Mousa 个人身份：主账号固定为稳定 `mousa:owner`（Mayers），绝不随网易云登录/登出/切换账号而变动。
+  const resolveDaily35AccountDomain = (): string => 'mousa:owner';
   try {
     governanceStore = new LibraryGovernanceStore(governanceDbPath);
     governanceProjector = new GovernanceOverlayProjector(governanceStore);
@@ -637,19 +614,17 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let acousticIndex: FileAudioIndexPort | undefined;
   try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
+    try {
+      recommendationsStore.migrateOwnerLegacyDomainsToStable('mousa:owner', options.now?.() ?? Date.now());
+    } catch {
+      // non-fatal idempotent owner migration
+    }
     const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
     const acousticIndexDir = path.join(path.dirname(recommendationsDbPath), 'recommendations-index');
     acousticIndex = new FileAudioIndexPort(acousticIndexDir);
     mousaDaily35 = new MousaDaily35Service({
       store: recommendationsStore,
       getAccountDomain: resolveDaily35AccountDomain,
-      ensureAccountIdentity: async () => {
-        if (netease.configured && !netease.getPrivateAccountKey?.()) {
-          await refreshAccountProfileState().catch(() => undefined);
-        }
-      },
-      netease,
-      localFavorites: favoriteRepository,
       localCatalog: localCatalogReader,
       audioIndex: acousticIndex,
       allowDesktopCueSegments: true,
@@ -1964,7 +1939,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     const qr=new QrLoginStateMachine(netease);
     const favoriteRepository=createLocalFavoriteRepository(recommendationsDbPath===':memory:'?undefined:path.join(directory,'favorites-'+id+'.json'));
     const store=new RecommendationsStore(recommendationsDbPath===':memory:'?':memory:':path.join(directory,'recommendations-'+id+'.sqlite'));
-    const mousaDaily35=new MousaDaily35Service({store,getAccountDomain:()=>domain,netease,localFavorites:favoriteRepository,
+    const mousaDaily35=new MousaDaily35Service({store,getAccountDomain:()=>domain,
       localCatalog:createReadOnlyLocalCatalogReader(collectionDbPath,governanceStore),...(acousticIndex?{audioIndex:acousticIndex}:{}),
       allowDesktopCueSegments:true,...(options.now?{now:options.now}:{})});
     const mobile=options.datasetOwnerEndpoint?createMobileContentRuntime({owner:options.datasetOwnerEndpoint,netease,memberDomain:domain,
@@ -2048,53 +2023,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       aggregateSearch:(q,page)=>aggregateSearch(q,page,netease),
       getLikedTracks:page=>netease.getLikedTracks(page),getTrackLikeStatus:key=>netease.isTrackLiked(key),
       getUserPlaylists:()=>netease.getUserPlaylists(),getPlaylist:(key,page)=>netease.getPlaylist(key,page),
-    likeTrack: async (trackId, liked) => {
-      const result = await netease.likeTrack(trackId, liked);
-      if (mousaDaily35) {
-        try {
-          const meta = await netease.getTrack(trackId).catch(() => undefined);
-          await mousaDaily35.toggleHeart({
-            sourceKind: 'netease',
-            sourceEntityId: trackId,
-            entityLevel: 'track',
-            liked: result.liked,
-            title: meta?.title ?? `NetEase Track ${trackId}`,
-            artists: meta?.artists ?? ['未知艺人'],
-            ...(meta?.album !== undefined ? { album: meta.album } : {}),
-            ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
-            ...(meta?.version !== undefined ? { version: meta.version } : {}),
-            ...(meta?.artworkUrl !== undefined ? { artworkUrl: meta.artworkUrl } : {}),
-          });
-        } catch {
-          // 推荐画像写入不阻断原红心操作
-        }
-      }
-      return result;
-    },
+    likeTrack: async (trackId, liked) => netease.likeTrack(trackId, liked),
     listFavorites: (kind, page) => favoriteRepository.listFavorites(kind, page),
     async checkFavorite(descriptor) {
       return { favorite: await favoriteRepository.isFavorite(descriptor) };
     },
     async setFavorite(descriptor, favorite) {
       const item = await favoriteRepository.setFavorite(descriptor, favorite);
-      if (mousaDaily35 && (descriptor.kind === 'track' || descriptor.kind === 'album')) {
-        try {
-          await mousaDaily35.toggleHeart({
-            sourceKind: 'roon',
-            sourceEntityId: item?.favoriteId ?? `${descriptor.kind}:${descriptor.title}:${descriptor.artist ?? ''}`,
-            entityLevel: descriptor.kind,
-            liked: favorite,
-            title: descriptor.title,
-            artists: descriptor.artist ? [descriptor.artist] : descriptor.subtitle ? [descriptor.subtitle] : ['未知艺人'],
-            ...(descriptor.kind === 'album' ? { album: descriptor.title } : descriptor.album !== undefined ? { album: descriptor.album } : {}),
-            ...(descriptor.year !== undefined ? { year: descriptor.year } : {}),
-            ...(descriptor.durationMs !== undefined ? { durationMs: descriptor.durationMs } : {}),
-            ...(descriptor.version !== undefined ? { version: descriptor.version } : {}),
-          });
-        } catch {
-          // 推荐画像镜像不阻断原收藏操作
-        }
-      }
       return { favorite, ...(item !== undefined ? { item } : {}) };
     },
 
@@ -2321,29 +2256,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     aggregateSearch,
     getLikedTracks: (page) => withProviderRecovery(() => netease.getLikedTracks(page)),
     getTrackLikeStatus: (trackId) => withProviderRecovery(() => netease.isTrackLiked(trackId)),
-    likeTrack: async (trackId, liked) => {
-      const result = await withProviderRecovery(() => netease.likeTrack(trackId, liked));
-      if (mousaDaily35) {
-        try {
-          const meta = await netease.getTrack(trackId).catch(() => undefined);
-          await mousaDaily35.toggleHeart({
-            sourceKind: 'netease',
-            sourceEntityId: trackId,
-            entityLevel: 'track',
-            liked: result.liked,
-            title: meta?.title ?? `NetEase Track ${trackId}`,
-            artists: meta?.artists ?? ['未知艺人'],
-            ...(meta?.album !== undefined ? { album: meta.album } : {}),
-            ...(meta?.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
-            ...(meta?.version !== undefined ? { version: meta.version } : {}),
-            ...(meta?.artworkUrl !== undefined ? { artworkUrl: meta.artworkUrl } : {}),
-          });
-        } catch {
-          // 推荐画像写入不阻断原红心操作
-        }
-      }
-      return result;
-    },
+    likeTrack: async (trackId, liked) => withProviderRecovery(() => netease.likeTrack(trackId, liked)),
     matchLibraryTrack,
     getUserPlaylists: () => withProviderRecovery(() => netease.getUserPlaylists()),
     getPlaylist: (playlistId, page) =>
@@ -2586,24 +2499,6 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     async setFavorite(descriptor, favorite) {
       const item = await favoriteRepository.setFavorite(descriptor, favorite);
-      if (mousaDaily35 && (descriptor.kind === 'track' || descriptor.kind === 'album')) {
-        try {
-          await mousaDaily35.toggleHeart({
-            sourceKind: 'roon',
-            sourceEntityId: item?.favoriteId ?? `${descriptor.kind}:${descriptor.title}:${descriptor.artist ?? ''}`,
-            entityLevel: descriptor.kind,
-            liked: favorite,
-            title: descriptor.title,
-            artists: descriptor.artist ? [descriptor.artist] : descriptor.subtitle ? [descriptor.subtitle] : ['未知艺人'],
-            ...(descriptor.kind === 'album' ? { album: descriptor.title } : descriptor.album !== undefined ? { album: descriptor.album } : {}),
-            ...(descriptor.year !== undefined ? { year: descriptor.year } : {}),
-            ...(descriptor.durationMs !== undefined ? { durationMs: descriptor.durationMs } : {}),
-            ...(descriptor.version !== undefined ? { version: descriptor.version } : {}),
-          });
-        } catch {
-          // 推荐画像镜像不阻断原收藏操作
-        }
-      }
       return { favorite, ...(item !== undefined ? { item } : {}) };
     },
     ...(mousaDaily35 ? { mousaDaily35 } : {}),

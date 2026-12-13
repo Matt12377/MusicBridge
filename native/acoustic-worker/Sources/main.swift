@@ -2,7 +2,61 @@ import Foundation
 import Accelerate
 import AVFoundation
 import CoreML
+import Darwin
 import SQLite3
+
+private var gAcousticStopRequested: sig_atomic_t = 0
+
+private func handleAcousticStopSignal(_ sig: Int32) {
+    gAcousticStopRequested = 1
+}
+
+@inline(__always)
+func computeMonoRms(_ mono: [Float]) -> Float {
+    guard !mono.isEmpty else { return 0 }
+    var sumSq: Float = 0
+    vDSP_svesq(mono, 1, &sumSq, vDSP_Length(mono.count))
+    return sqrtf(max(0, sumSq / Float(mono.count)))
+}
+
+func decodeNonSilentSlice48kStereo(
+    decoders: AudioDecoderPaths,
+    audioPath: String,
+    startSec: Double,
+    durationSec: Double,
+    minStartSec: Double,
+    maxStartSec: Double
+) -> (mono: [Float], stereo: [Float], backend: String)? {
+    guard let first = decodeAudioSlice48kStereo(decoders: decoders, audioPath: audioPath, startSec: startSec, durationSec: durationSec) else {
+        return nil
+    }
+    let silenceThreshold: Float = 0.004 // ~ -48 dBFS
+    var best = first
+    var bestRms = computeMonoRms(first.mono)
+    if bestRms >= silenceThreshold {
+        return best
+    }
+    // Shift +10s then -10s within track/CUE segment bounds to avoid silent intros / applause gaps
+    let candidates = [
+        min(maxStartSec, startSec + 10.0),
+        max(minStartSec, startSec - 10.0),
+    ]
+    for altStart in candidates {
+        if abs(altStart - startSec) < 1.0 { continue }
+        guard let alt = decodeAudioSlice48kStereo(decoders: decoders, audioPath: audioPath, startSec: altStart, durationSec: durationSec) else {
+            continue
+        }
+        let altRms = computeMonoRms(alt.mono)
+        if altRms > bestRms {
+            best = alt
+            bestRms = altRms
+        }
+        if bestRms >= silenceThreshold {
+            break
+        }
+    }
+    return best
+}
 
 // MARK: - IEEE-754 Float32 -> Float16 Bit Encoder
 
@@ -1341,6 +1395,10 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     // Warm up Audio Tower once before spawning concurrent worker threads
     try? coreml.warmupAudioModel()
 
+    gAcousticStopRequested = 0
+    signal(SIGTERM, handleAcousticStopSignal)
+    signal(SIGINT, handleAcousticStopSignal)
+
     let effectiveWorkers = max(1, min(8, min(workers, pending.count)))
     printJson([
         "type": "progress",
@@ -1384,8 +1442,11 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         queue.async {
             defer { group.leave() }
             while true {
+                if gAcousticStopRequested != 0 {
+                    return
+                }
                 indexLock.lock()
-                if cursor >= pending.count {
+                if gAcousticStopRequested != 0 || cursor >= pending.count {
                     indexLock.unlock()
                     return
                 }
@@ -1434,7 +1495,15 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                 var lastDsp = AudiophileDspProfile()
 
                 for off in offsets {
-                    guard let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: off, durationSec: sliceDur) else { continue }
+                    if gAcousticStopRequested != 0 { break }
+                    guard let pcm = decodeNonSilentSlice48kStereo(
+                        decoders: decoders,
+                        audioPath: tr.fullPath,
+                        startSec: off,
+                        durationSec: sliceDur,
+                        minStartSec: segBase,
+                        maxStartSec: maxSliceStart
+                    ) else { continue }
                     let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
                     if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
                         vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
@@ -1442,8 +1511,18 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                         lastDsp = dsp
                     }
                 }
+                if gAcousticStopRequested != 0 && sliceCount == 0 {
+                    return
+                }
                 if sliceCount == 0 && (offsets.first ?? segBase) > segBase + 0.05 {
-                    if let pcm = decodeAudioSlice48kStereo(decoders: decoders, audioPath: tr.fullPath, startSec: segBase, durationSec: sliceDur) {
+                    if let pcm = decodeNonSilentSlice48kStereo(
+                        decoders: decoders,
+                        audioPath: tr.fullPath,
+                        startSec: segBase,
+                        durationSec: sliceDur,
+                        minStartSec: segBase,
+                        maxStartSec: maxSliceStart
+                    ) {
                         let (mel, dsp) = dspEngine.extractLogMelAndDsp(mono48k: pcm.mono, stereoInterleaved48k: pcm.stereo)
                         if let emb = try? coreml.encodeAudio(mel1001x64: mel) {
                             vDSP_vadd(accumEmb, 1, emb, 1, &accumEmb, 1, 512)
@@ -1558,12 +1637,17 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     commitTx()
     try? binHandle.synchronize()
 
+    let stoppedEarly = gAcousticStopRequested != 0
     if indexedCount == 0 {
         // Avoid publishing an identical empty staging copy if nothing decoded
         try? binHandle.close()
         sqlite3_close(outDb)
         outDb = nil
         try? FileManager.default.removeItem(at: stagingDir)
+        if stoppedEarly {
+            printJson(["type": "done", "indexed": 0, "total": existingTrackCount, "partial": true])
+            return 0
+        }
         printJson([
             "type": "error",
             "message": "本次待索引 \(pending.count) 首均未能解码（跳过 \(skippedCount) 首），请检查音频挂载盘或格式支持",
@@ -1571,7 +1655,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         return 1
     }
 
-    // 4. Write manifest.json and atomically swap current.json
+    // 4. Write manifest.json and atomically swap current.json (also checkpoints partial progress on SIGTERM!)
     let manifest: [String: Any] = [
         "schemaVersion": 2,
         "indexVersion": newVersion,
@@ -1588,7 +1672,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         try? pData.write(to: pointerPath, options: .atomic)
     }
 
-    printJson(["type": "done", "indexed": indexedCount, "total": nextRow, "version": newVersion])
+    printJson(["type": "done", "indexed": indexedCount, "total": nextRow, "version": newVersion, "partial": stoppedEarly])
     return 0
 }
 
@@ -1619,9 +1703,12 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     checks.append(["name": "vdsp_logmel_1001x64", "ok": melFinite, "elements": mel.count])
     checks.append(["name": "audiophile_dsp_11dim", "ok": subBassDetected, "subBass30_60": dsp.subBass30_60, "loudnessLufs": dsp.loudnessLufs])
 
-    // Check 3: Byte-to-Unicode bijection
+    // Check 3: Byte-to-Unicode bijection & silence RMS guard
     let b2u = RobertaBPETokenizer.buildByteToUnicode()
     checks.append(["name": "roberta_byte_bijection", "ok": b2u.count == 256, "size": b2u.count])
+    let silentRms = computeMonoRms([Float](repeating: 0.0001, count: 4096))
+    let toneRms = computeMonoRms(wav)
+    checks.append(["name": "silence_rms_guard", "ok": silentRms < 0.004 && toneRms > 0.1, "silentRms": silentRms, "toneRms": toneRms])
 
     // Check 4 (optional when --model-dir supplied): Live CoreML Audio + Text Dual-Tower inference!
     if let mDir = modelDirPath {
@@ -1656,7 +1743,7 @@ func runSelfTest(modelDirPath: String?) -> Int32 {
     let allOk = checks.allSatisfy { ($0["ok"] as? Bool) == true }
     printJson([
         "ok": allOk,
-        "version": "7.1.6",
+        "version": "7.3.0",
         "backend": "coreml-ane",
         "checks": checks,
     ])

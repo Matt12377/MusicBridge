@@ -20,6 +20,10 @@ test('家庭成员独立拥有授权、收藏、红心及推荐反馈，复用�
   assert.equal((await a.runtime.checkFavorite(track)).favorite,true);
   assert.equal((await b.runtime.checkFavorite(track)).favorite,false);
   assert.equal((await root.checkFavorite(track)).favorite,false);
+  // 7.3.0: Roon/本地收藏不再自动镜像到 Mousa 私人红心账本；必须通过 Mousa 红心显式写入
+  const beforeHeart = await a.runtime.mousaDaily35!.listHearts({autoSync:false});
+  assert.equal(beforeHeart.total,0);
+  await a.runtime.mousaDaily35!.toggleHeart({sourceKind:'local',sourceEntityId:'family-one',entityLevel:'track',liked:true,title:'家庭测试',artists:['甲'],version:'台湾首版'});
   const [first, second] = await Promise.all([a,b].map(v => v.runtime.mousaDaily35!.listHearts({autoSync:false})));
   assert.equal(first!.total,1);
   assert.equal(second!.total,0);
@@ -27,4 +31,5 @@ test('家庭成员独立拥有授权、收藏、红心及推荐反馈，复用�
   await b.runtime.mousaDaily35!.toggleHeart({sourceKind:'local',sourceEntityId:'family-two',entityLevel:'track',liked:true,title:'第二首',artists:['乙']});
   assert.deepEqual((await a.runtime.mousaDaily35!.listHearts({autoSync:false})).items.map(row=>row.recording.title),['家庭测试']);
   assert.deepEqual((await b.runtime.mousaDaily35!.listHearts({autoSync:false})).items.map(row=>row.recording.title),['第二首']);
+  assert.equal((await root.mousaDaily35!.listHearts({autoSync:false})).total,0);
 });

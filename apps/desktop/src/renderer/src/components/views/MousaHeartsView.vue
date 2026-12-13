@@ -87,18 +87,15 @@ function formatDuration(durationMs: number | undefined): string {
         <div v-else class="mousa-hearts-hero-glyph" aria-hidden="true"><i class="bi bi-heart-fill"></i></div>
       </div>
       <div class="playlist-detail-copy">
-        <p class="section-kicker">Mousa 跨源红心聚合</p>
+        <p class="section-kicker">Mousa 私人红心</p>
         <h2 id="mousa-hearts-heading">红心歌单</h2>
-        <span class="playlist-count">{{ props.page.total }} 首已去重红心录音</span>
+        <span class="playlist-count">{{ props.page.total }} 首私人红心录音</span>
         <div class="apple-playlist-actions">
           <button type="button" class="apple-circle-action" aria-label="随机播放红心歌单" title="随机播放" :disabled="!props.page.items.length" @click="emit('play-all', true)">
             <i class="bi bi-shuffle" aria-hidden="true"></i>
           </button>
           <button type="button" class="primary-button" :disabled="!props.page.items.length" @click="emit('play-all', false)">
             <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
-          </button>
-          <button type="button" class="secondary-button mousa-pill-btn" :disabled="props.syncing" @click="emit('sync')">
-            <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> {{ props.syncing ? '同步中…' : '同步红心' }}
           </button>
           <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-daily35')">
             <i class="bi bi-stars" aria-hidden="true"></i> 今日私藏
@@ -136,14 +133,14 @@ function formatDuration(durationMs: number | undefined): string {
 
     <div v-if="props.loading && !props.page.items.length" class="empty-state" role="status">
       <span class="loading-line"></span>
-      <p>正在整理跨源红心歌单…</p>
+      <p>正在读取私人红心歌单…</p>
     </div>
 
     <div v-else-if="!props.page.items.length" class="empty-state">
       <span class="empty-glyph" aria-hidden="true"><i class="bi bi-heart"></i></span>
       <h3>还没有红心歌曲</h3>
-      <p>在任意页面点亮第一颗红心，或同步你的网易云与本地收藏，当天即可解锁 Mousa 今日私藏。</p>
-      <button type="button" class="secondary-button" :disabled="props.syncing" @click="emit('sync')">同步已有红心</button>
+      <p>在本地曲库、今日私藏或手机端点亮喜欢的歌曲，所有红心都归属于你的 Mousa 私人账号。</p>
+      <button type="button" class="secondary-button" @click="emit('open-daily35')">前往今日私藏</button>
     </div>
 
     <div v-else class="mousa-track-list" role="table" aria-label="Mousa 红心歌单">

@@ -19,6 +19,9 @@ export const MOUSA_DAILY35_RECALL_CHANNELS = [
   'audio-neighbor',
   'acoustic-genre',
   'album-label-sibling',
+  'personal-co-listen',
+  'personal-attribute',
+  'bridge-exploration',
   'netease-simi-song',
   'netease-simi-artist',
   'netease-simi-playlist',
@@ -283,6 +286,10 @@ export interface MousaDaily35Item {
   activeHeartSources: readonly MousaHeartSourceKind[];
   replacedCount: number;
   evidenceTags?: readonly string[];
+  familiarity?: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard';
+  canonicalRecordingId?: string;
+  isBackupReplacement?: boolean;
+  analysisState?: 'current' | 'metadata_only';
 }
 
 export interface MousaDaily35Issue {
@@ -296,6 +303,12 @@ export interface MousaDaily35Issue {
   targetCount: number;
   generatedAt: number;
   indexVersion?: string;
+  policyVersion?: string;
+  degradationReasons?: readonly string[];
+  familiarityCounts?: {
+    unheard: number;
+    heardUnhearted: number;
+  };
   tierCounts: {
     core: number;
     adjacent: number;
@@ -317,17 +330,23 @@ export interface MousaFeedbackEventInput {
   deviceId?: string;
   occurredAt?: number;
   idempotencyKey?: string;
+  sessionId?: string;
+  canonicalRecordingId?: string;
+  isBackupReplacement?: boolean;
+  playbackEndReason?: 'natural_end' | 'manual_skip' | 'manual_stop' | 'system_interrupt' | 'playback_error';
 }
 
 export interface MousaFeedbackResult {
   accepted: number;
   deduplicated: number;
+  acceptedEventIds?: readonly string[];
   issue?: MousaDaily35Issue;
   replacedSlots?: readonly number[];
 }
 
 export interface MousaTasteProfileSummary {
   accountDomain: string;
+  policyVersion?: string;
   activeTrackHearts: number;
   activeAlbumHearts: number;
   blockedRecordings: number;
@@ -346,6 +365,20 @@ export interface MousaTasteProfileSummary {
     genre: string;
     weight: number;
   }[];
+  interestClusters?: readonly {
+    id: string;
+    label: string;
+    seedCount: number;
+    recentActivity: number;
+  }[];
+  attributePreferences?: readonly {
+    attribute: string;
+    label: string;
+    direction: string;
+    confidence: 'high' | 'medium' | 'low' | 'insufficient';
+    sampleCount: number;
+  }[];
+  coListenPairCount?: number;
   indexedTrackCount?: number;
   indexedCueTrackCount?: number;
   indexVersion?: string;
@@ -522,7 +555,11 @@ function isDaily35Item(value: unknown): value is MousaDaily35Item {
     && typeof value.aggregatedLiked === 'boolean'
     && Array.isArray(value.activeHeartSources) && value.activeHeartSources.every(isMousaHeartSourceKind)
     && typeof value.replacedCount === 'number' && Number.isSafeInteger(value.replacedCount) && value.replacedCount >= 0
-    && (value.evidenceTags === undefined || (Array.isArray(value.evidenceTags) && value.evidenceTags.every(t => typeof t === 'string' && t.length <= 128)));
+    && (value.evidenceTags === undefined || (Array.isArray(value.evidenceTags) && value.evidenceTags.every(t => typeof t === 'string' && t.length <= 128)))
+    && (value.familiarity === undefined || value.familiarity === 'unheard_in_mousa' || value.familiarity === 'heard_unhearted' || value.familiarity === 'long_unheard')
+    && isOptionalString(value.canonicalRecordingId, 160)
+    && (value.isBackupReplacement === undefined || typeof value.isBackupReplacement === 'boolean')
+    && (value.analysisState === undefined || value.analysisState === 'current' || value.analysisState === 'metadata_only');
 }
 
 function isDaily35Issue(value: unknown): value is MousaDaily35Issue {
@@ -537,6 +574,9 @@ function isDaily35Issue(value: unknown): value is MousaDaily35Issue {
     && typeof value.targetCount === 'number' && Number.isSafeInteger(value.targetCount) && value.targetCount >= 1
     && typeof value.generatedAt === 'number' && Number.isSafeInteger(value.generatedAt) && value.generatedAt >= 0
     && isOptionalString(value.indexVersion, 128)
+    && isOptionalString(value.policyVersion, 64)
+    && (value.degradationReasons === undefined || (Array.isArray(value.degradationReasons) && value.degradationReasons.every(r => typeof r === 'string' && r.length <= 128)))
+    && (value.familiarityCounts === undefined || (isPlainRecord(value.familiarityCounts) && typeof value.familiarityCounts.unheard === 'number' && typeof value.familiarityCounts.heardUnhearted === 'number'))
     && isPlainRecord(value.tierCounts)
     && typeof value.tierCounts.core === 'number'
     && typeof value.tierCounts.adjacent === 'number'
@@ -557,7 +597,11 @@ export function isMousaFeedbackEventInput(value: unknown): value is MousaFeedbac
     && (value.interruptReason === undefined || isMousaInterruptReason(value.interruptReason))
     && isOptionalString(value.deviceId, 160)
     && isOptionalNonNegInt(value.occurredAt)
-    && isOptionalString(value.idempotencyKey, 160);
+    && isOptionalString(value.idempotencyKey, 160)
+    && isOptionalString(value.sessionId, 160)
+    && isOptionalString(value.canonicalRecordingId, 160)
+    && (value.isBackupReplacement === undefined || typeof value.isBackupReplacement === 'boolean')
+    && (value.playbackEndReason === undefined || value.playbackEndReason === 'natural_end' || value.playbackEndReason === 'manual_skip' || value.playbackEndReason === 'manual_stop' || value.playbackEndReason === 'system_interrupt' || value.playbackEndReason === 'playback_error');
 }
 
 export function isMousaHeartToggleRequest(value: unknown): value is MousaHeartToggleRequest {

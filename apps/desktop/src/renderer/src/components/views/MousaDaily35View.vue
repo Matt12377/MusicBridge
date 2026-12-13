@@ -145,7 +145,7 @@ function formatGenreLabel(raw: string): string {
   return GENRE_LABEL_MAP[trimmed.toLowerCase()] ?? trimmed
 }
 
-const ACOUSTIC_CHANNELS = new Set(['audio-neighbor', 'acoustic-genre', 'album-label-sibling'])
+const ACOUSTIC_CHANNELS = new Set(['audio-neighbor', 'acoustic-genre', 'album-label-sibling', 'personal-attribute', 'bridge-exploration'])
 
 function isAcousticItem(item: MousaDaily35Item): boolean {
   return item.recallChannels.some(c => ACOUSTIC_CHANNELS.has(c))
@@ -154,17 +154,23 @@ function isAcousticItem(item: MousaDaily35Item): boolean {
 function channelLabel(ch: string): string {
   switch (ch) {
     case 'audio-neighbor': return 'CLAP 声学近邻'
-    case 'acoustic-genre': return '四信号流派'
+    case 'personal-attribute': return '私人声学属性'
+    case 'acoustic-genre': return '声学流派'
     case 'album-label-sibling': return '同专辑/厂牌'
-    case 'netease-simi-song': return '相似单曲'
-    case 'netease-simi-playlist': return '歌单共现'
-    case 'netease-simi-artist': return '相似艺人'
-    case 'netease-artist-top': return '艺人精选'
-    case 'user-playlist-cooccurrence': return '自有歌单'
+    case 'personal-co-listen': return '私人共听'
+    case 'bridge-exploration': return '跨风格声学桥接'
     case 'local-library-meta': return '本地曲库'
     case 'local-deep-cut': return '本地深曲'
+    case 'exploration': return '新鲜探索'
     default: return ch
   }
+}
+
+function familiarityLabel(f?: 'unheard_in_mousa' | 'long_unheard' | 'heard_unhearted'): string | null {
+  if (f === 'unheard_in_mousa') return '曲库新发现'
+  if (f === 'long_unheard') return '近期未听'
+  if (f === 'heard_unhearted') return '听过'
+  return null
 }
 
 const activeIndexVersion = computed(() => props.issue?.indexVersion || props.profile?.indexVersion || null)
@@ -174,14 +180,42 @@ const acousticMatchCount = computed(() => (props.issue?.items ?? []).filter(isAc
 const topGenres = computed<string[]>(() => {
   const out: string[] = []
   const seen = new Set<string>()
-  for (const entry of props.profile?.topGenres ?? []) {
-    const label = formatGenreLabel(entry.genre)
+  for (const cluster of props.profile?.interestClusters ?? []) {
+    const label = cluster.label?.trim()
     if (!label || seen.has(label)) continue
     seen.add(label)
     out.push(label)
     if (out.length >= 3) break
   }
+  if (out.length < 3) {
+    for (const entry of props.profile?.topGenres ?? []) {
+      const label = formatGenreLabel(entry.genre)
+      if (!label || seen.has(label)) continue
+      seen.add(label)
+      out.push(label)
+      if (out.length >= 3) break
+    }
+  }
   return out
+})
+
+const attributeBadges = computed<string[]>(() => {
+  const attrs = props.profile?.attributePreferences ?? []
+  return attrs
+    .filter(a => a.confidence === 'high' || a.confidence === 'medium')
+    .slice(0, 2)
+    .map(a => a.label)
+})
+
+const degradationNotice = computed<string | null>(() => {
+  const reasons = props.issue?.degradationReasons ?? []
+  if (reasons.includes('cold_start_stratified_exploration')) {
+    return '当前暂无红心种子，已从本机曲库按风格分层抽样供你起步试听；点亮任意喜欢的歌曲即可切入专属口味推荐。'
+  }
+  if (reasons.includes('qualified_exploration_insufficient')) {
+    return '本期已如实展示所有达标的探索候选，未将核心曲目伪装为探索位。'
+  }
+  return null
 })
 
 const acousticTooltip = computed(() => {
@@ -259,11 +293,12 @@ function toggleReason(slotIndex: number): void {
           </template>
         </div>
         <p v-else class="mousa-hero-summary">
-          红心与本地声学画像驱动的跨源歌单，与网易云原日推独立运行
+          由你的私人红心、收听证据与本机声学画像独立驱动
         </p>
 
-        <div v-if="topGenres.length || needsAcousticRefresh" class="mousa-taste-row">
+        <div v-if="topGenres.length || attributeBadges.length || needsAcousticRefresh" class="mousa-taste-row">
           <span v-for="genre in topGenres" :key="genre" class="mousa-genre-chip">{{ genre }}</span>
+          <span v-for="attr in attributeBadges" :key="attr" class="mousa-genre-chip">{{ attr }}</span>
           <button
             v-if="needsAcousticRefresh"
             type="button"
@@ -313,9 +348,6 @@ function toggleReason(slotIndex: number): void {
             <button type="button" class="secondary-button mousa-pill-btn" @click="emit('open-hearts')">
               <i class="bi bi-heart-fill" aria-hidden="true"></i> 红心歌单
             </button>
-            <button type="button" class="text-button mousa-compare-link" @click="emit('open-netease-daily')">
-              网易云原日推 →
-            </button>
           </div>
         </div>
       </div>
@@ -324,6 +356,11 @@ function toggleReason(slotIndex: number): void {
     <p v-if="props.issue?.status === 'stale_fallback'" class="mousa-soft-notice" role="status">
       <i class="bi bi-clock-history" aria-hidden="true"></i>
       <span>当前展示 {{ props.issue.recommendationDate }} 的已固化歌单（新期候选暂不可达，已保留真实日期）。</span>
+    </p>
+
+    <p v-if="degradationNotice" class="mousa-soft-notice" role="status">
+      <i class="bi bi-stars" aria-hidden="true"></i>
+      <span>{{ degradationNotice }}</span>
     </p>
 
     <div v-if="friendlyError" class="mousa-soft-notice is-warning" role="status" :title="props.error ?? undefined">
@@ -342,9 +379,9 @@ function toggleReason(slotIndex: number): void {
     <div v-else-if="!props.issue || props.issue.status === 'needs_seed'" class="empty-state">
       <span class="empty-glyph" aria-hidden="true"><i class="bi bi-heart"></i></span>
       <h3>点亮第一颗红心即可生成今日私藏</h3>
-      <p>哪怕只有一颗红心，Mousa 当天就能为你生成专属试听歌单；也可以直接同步已有的网易云与本地收藏。</p>
+      <p>在本地曲库或歌单中点亮喜欢的歌曲，Mousa 会根据你的私人红心、收听证据与本机声学画像独立编排专属歌单。</p>
       <div class="mousa-empty-actions">
-        <button type="button" class="primary-button" @click="emit('sync-hearts')">同步已有红心并出榜</button>
+        <button type="button" class="primary-button" :disabled="props.loading" @click="emit('refresh')">刷新试听歌单</button>
         <button type="button" class="secondary-button" @click="emit('open-hearts')">打开红心歌单</button>
       </div>
     </div>
@@ -352,7 +389,7 @@ function toggleReason(slotIndex: number): void {
     <div v-else-if="!props.issue.items.length" class="empty-state">
       <span class="empty-glyph" aria-hidden="true">✦</span>
       <h3>暂未找到足够的可播候选</h3>
-      <p>当前未伪造推荐列表；请确认网易云登录或本地曲库可用后重试。</p>
+      <p>当前未伪造推荐列表；请确认本地音乐库已扫描且有可播歌曲后重试。</p>
       <button type="button" class="secondary-button" @click="emit('refresh')">重新获取</button>
     </div>
 
@@ -478,6 +515,8 @@ function toggleReason(slotIndex: number): void {
           </span>
           <span v-if="item.evidenceTags?.length"><strong>听感与版次</strong> {{ item.evidenceTags.join(' · ') }}</span>
           <span v-if="item.recording.album"><strong>专辑</strong> {{ item.recording.album }}</span>
+          <span v-if="familiarityLabel(item.familiarity)"><strong>熟悉度</strong> {{ familiarityLabel(item.familiarity) }}</span>
+          <span v-if="item.analysisState === 'metadata_only'"><strong>分析状态</strong> 仅基于曲库资料（待声学建库后升级）</span>
           <span><strong>通道</strong> {{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
           <span v-if="item.replacedCount > 0"><strong>补位</strong> 第 {{ item.replacedCount }} 次替换</span>
         </div>

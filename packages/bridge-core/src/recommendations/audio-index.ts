@@ -23,6 +23,8 @@ export interface AudiophileDspProfile {
   stereoWidth: number;
 }
 
+export type AcousticDspFeatures = AudiophileDspProfile;
+
 export interface AcousticTrackRecord {
   rowIndex: number;
   sourceEntityId: string;
@@ -100,8 +102,21 @@ export interface AudioIndexPort {
       seeds?: readonly AudioSeedRef[];
       allowCueSegments?: boolean;
       excludeRecordingIds?: ReadonlySet<string>;
+      minSimilarity?: number;
     },
   ): Promise<readonly AudioNeighborHit[]>;
+  getEmbeddingsByRecordingIds?(recordingIds: readonly string[]): Promise<Map<string, Float32Array>>;
+  queryByAttributeInterval?(options: {
+    bassMin?: number;
+    bassMax?: number;
+    vocalMin?: number;
+    vocalMax?: number;
+    vocalType?: string;
+    allowCueSegments: boolean;
+    excludeRecordingIds?: ReadonlySet<string>;
+    limit: number;
+    seedHash: number;
+  }): readonly AcousticTrackRecord[];
   queryByGenres?(
     genreWeights: ReadonlyMap<string, number>,
     options: {
@@ -503,6 +518,22 @@ parentPort.on('message', (msg) => {
     const recIds = data.recordingIds;
     const allowCue = msg.allowCue === true;
 
+    if (msg.mode === 'fetch_embeddings') {
+      const pairs = [];
+      const rowSpecs = msg.rowSpecs || [];
+      for (let i = 0; i < rowSpecs.length; i += 1) {
+        const spec = rowSpecs[i];
+        const r = spec.rowIndex;
+        if (r < 0 || r >= n) continue;
+        const vec = new Float32Array(dim);
+        const base = r * dim;
+        for (let j = 0; j < dim; j += 1) vec[j] = F16_TO_F32[u16[base + j]];
+        pairs.push({ recordingId: spec.recordingId, vector: vec });
+      }
+      parentPort.postMessage({ id: msg.id, ok: true, embeddingResults: pairs });
+      return;
+    }
+
     if (msg.mode === 'text_scan') {
       const rawVec = msg.queryVec;
       const qVec = new Float32Array(dim);
@@ -827,13 +858,14 @@ export class FileAudioIndexPort implements AudioIndexPort {
         topRows: Array<{ rowIndex: number; cos: number }>;
       }>;
       textResults?: Array<{ recordingId: string; cos: number }>;
+      embeddingResults?: Array<{ recordingId: string; vector: Float32Array }>;
       error?: string;
     }) => {
       const pending = this.pendingWorkerReqs.get(msg.id);
       if (!pending) return;
       this.pendingWorkerReqs.delete(msg.id);
       if (msg.ok) {
-        pending.resolve(msg.clusterResults ?? msg.textResults ?? true);
+        pending.resolve(msg.clusterResults ?? msg.textResults ?? msg.embeddingResults ?? true);
       } else {
         pending.reject(new Error(msg.error || 'Vector worker scan failed'));
       }
@@ -1080,6 +1112,7 @@ export class FileAudioIndexPort implements AudioIndexPort {
       seeds?: readonly AudioSeedRef[];
       allowCueSegments?: boolean;
       excludeRecordingIds?: ReadonlySet<string>;
+      minSimilarity?: number;
     },
   ): Promise<readonly AudioNeighborHit[]> {
     const bundle = this.ensureMetaLoaded();
@@ -1182,9 +1215,97 @@ export class FileAudioIndexPort implements AudioIndexPort {
       }
     }
 
+    const minSimilarity = options?.minSimilarity ?? 0;
     return [...bestHitsByRecId.values()]
+      .filter(hit => hit.similarity >= minSimilarity)
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, limit);
+  }
+
+  async getEmbeddingsByRecordingIds(recordingIds: readonly string[]): Promise<Map<string, Float32Array>> {
+    const result = new Map<string, Float32Array>();
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle || recordingIds.length === 0) return result;
+    const db = this.ensureDb(bundle);
+    const stmt = db.prepare('SELECT row_index FROM acoustic_tracks WHERE recording_id = ? ORDER BY is_cue_segment ASC LIMIT 1');
+    const rowSpecs: Array<{ recordingId: string; rowIndex: number }> = [];
+    const seen = new Set<string>();
+    for (const rid of recordingIds) {
+      if (!rid || seen.has(rid)) continue;
+      seen.add(rid);
+      const row = stmt.get(rid) as { row_index?: number } | undefined;
+      if (row && typeof row.row_index === 'number') {
+        rowSpecs.push({ recordingId: rid, rowIndex: row.row_index });
+      }
+      if (rowSpecs.length >= 1000) break;
+    }
+    if (rowSpecs.length === 0) return result;
+    const worker = this.ensureVectorWorker();
+    const reqId = this.nextWorkerReqId++;
+    const pairs = await new Promise<Array<{ recordingId: string; vector: Float32Array }>>((resolve, reject) => {
+      this.pendingWorkerReqs.set(reqId, {
+        resolve: v => resolve(v as Array<{ recordingId: string; vector: Float32Array }>),
+        reject,
+      });
+      worker.postMessage({
+        id: reqId,
+        mode: 'fetch_embeddings',
+        binPath: bundle.binPath,
+        sqlitePath: bundle.sqlitePath,
+        dim: bundle.dim,
+        trackCount: bundle.trackCount,
+        rowSpecs,
+      });
+    });
+    for (const p of pairs) {
+      result.set(p.recordingId, p.vector instanceof Float32Array ? p.vector : new Float32Array(p.vector));
+    }
+    return result;
+  }
+
+  queryByAttributeInterval(options: {
+    bassMin?: number;
+    bassMax?: number;
+    vocalMin?: number;
+    vocalMax?: number;
+    vocalType?: string;
+    allowCueSegments: boolean;
+    excludeRecordingIds?: ReadonlySet<string>;
+    limit: number;
+    seedHash: number;
+  }): readonly AcousticTrackRecord[] {
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle || options.limit <= 0) return [];
+    const db = this.ensureDb(bundle);
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (!options.allowCueSegments) where.push('is_cue_segment = 0');
+    if (options.bassMin !== undefined && options.bassMax !== undefined) {
+      where.push('(sub_bass_30_60 + bass_60_120) BETWEEN ? AND ?');
+      params.push(options.bassMin, options.bassMax);
+    }
+    if (options.vocalMin !== undefined && options.vocalMax !== undefined) {
+      where.push('vocal_ratio BETWEEN ? AND ?');
+      params.push(options.vocalMin, options.vocalMax);
+    }
+    if (options.vocalType) {
+      where.push('vocal_type = ?');
+      params.push(options.vocalType);
+    }
+    if (where.length === 0) return [];
+    const sql = `SELECT * FROM acoustic_tracks WHERE ${where.join(' AND ')} ORDER BY genre_confidence DESC LIMIT ?`;
+    params.push(Math.min(400, options.limit * 4));
+    const rows = db.prepare(sql).all(...params) as unknown as RawAcousticRow[];
+    const excluded = options.excludeRecordingIds ?? new Set<string>();
+    const hydrated: AcousticTrackRecord[] = [];
+    for (const row of rows) {
+      if (excluded.has(row.recording_id)) continue;
+      hydrated.push(hydrateRow(row));
+    }
+    if (hydrated.length === 0) return [];
+    const offset = Math.abs(options.seedHash) % hydrated.length;
+    const rotated = [...hydrated.slice(offset), ...hydrated.slice(0, offset)];
+    return rotated.slice(0, options.limit);
   }
 
   queryByGenres(

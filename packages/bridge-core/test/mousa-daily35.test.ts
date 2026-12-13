@@ -125,52 +125,122 @@ function createFakeLocalCatalog(tracks: readonly LocalCatalogCandidateTrack[]): 
   };
 }
 
-test('Case 1: 1 NetEase heart + zero local audio + sufficient graph candidates -> 35 tracks without calling NetEase dailyRec', async () => {
+function makeLocalTrack(
+  id: string,
+  title: string,
+  artist: string,
+  album = 'Album',
+  durationMs = 240_000,
+  year = 2003,
+  extra?: Partial<LocalCatalogCandidateTrack>,
+): LocalCatalogCandidateTrack {
+  return {
+    trackId: id,
+    assetId: `asset-${id}`,
+    title,
+    artists: [artist],
+    album,
+    year,
+    durationMs,
+    audioFormat: 'FLAC',
+    isCueSegment: false,
+    playableDirect: true,
+    relativePath: `华语/${artist}/${album}/${title}.flac`,
+    ...extra,
+  };
+}
+
+async function seedPrivateHeart(
+  service: MousaDaily35Service,
+  input: {
+    sourceKind?: 'local' | 'netease' | 'mobile' | 'roon';
+    sourceEntityId: string;
+    title: string;
+    artists: string[];
+    album?: string;
+    year?: number;
+    durationMs?: number;
+  },
+): Promise<void> {
+  await service.toggleHeart({
+    sourceKind: input.sourceKind ?? 'local',
+    sourceEntityId: input.sourceEntityId,
+    entityLevel: 'track',
+    liked: true,
+    title: input.title,
+    artists: input.artists,
+    ...(input.album ? { album: input.album } : {}),
+    ...(input.year ? { year: input.year } : {}),
+    ...(input.durationMs ? { durationMs: input.durationMs } : {}),
+  });
+}
+
+test('Case 1: 1 private heart + local lossless catalog -> 35 tracks completely offline with ZERO NetEase calls', async () => {
   const store = new RecommendationsStore(':memory:');
-  const seed = makeTrack('1000', '富士山下', '陈奕迅', 'What Going On');
-  const candidates: TrackSummary[] = [];
+  const localPool: LocalCatalogCandidateTrack[] = [];
   for (let i = 1; i <= 60; i += 1) {
-    candidates.push(makeTrack(`200${i}`, `候选曲目 ${i}`, `独立歌手 ${i % 25}`, `专辑 ${i}`));
+    const artist = i <= 12 ? '陈奕迅' : `独立歌手 ${i % 28}`;
+    const year = i <= 40 ? 2006 : 1978 + (i % 45);
+    localPool.push(makeLocalTrack(`loc-200${i}`, `候选曲目 ${i}`, artist, `专辑 ${i}`, 240_000, year));
   }
 
-  const fake = createFakeNetease({
-    likedTracks: [seed],
-    simiSongs: { '1000': candidates.slice(0, 30) },
-    simiPlaylists: { '1000': [{ id: 'pl-1', name: 'Simi PL', trackCount: 30 }] },
-    playlistTracks: { 'pl-1': candidates.slice(30, 60) },
-  });
+  let neteaseAnyCalls = 0;
+  const poisonNetease = {
+    configured: true,
+    async getLikedTracks() { neteaseAnyCalls += 1; throw new Error('Must never call getLikedTracks'); },
+    async likeTrack() { neteaseAnyCalls += 1; throw new Error('Must never call likeTrack'); },
+    async getDailyRecommendations() { neteaseAnyCalls += 1; throw new Error('Must never call getDailyRecommendations'); },
+    async getSimilarTracks() { neteaseAnyCalls += 1; throw new Error('Must never call getSimilarTracks'); },
+    async getSimilarPlaylists() { neteaseAnyCalls += 1; throw new Error('Must never call getSimilarPlaylists'); },
+    async getSimilarArtists() { neteaseAnyCalls += 1; throw new Error('Must never call getSimilarArtists'); },
+    async getArtistTopTracks() { neteaseAnyCalls += 1; throw new Error('Must never call getArtistTopTracks'); },
+    async getPlaylists() { neteaseAnyCalls += 1; throw new Error('Must never call getPlaylists'); },
+  } as unknown as NeteasePort;
 
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1001',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
+    netease: poisonNetease,
+    localCatalog: createFakeLocalCatalog(localPool),
     now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
+  });
+  await seedPrivateHeart(service, {
+    sourceKind: 'local',
+    sourceEntityId: 'loc-seed-1000',
+    title: '富士山下',
+    artists: ['陈奕迅'],
+    album: 'What Going On',
+    year: 2006,
+    durationMs: 258_000,
   });
 
   const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
   assert.equal(issue.status, 'ready');
   assert.equal(issue.items.length, 35);
-  assert.equal(fake.dailyRecCalls, 0, 'Must never call NetEase personalized getDailyRecommendations');
+  assert.equal(issue.policyVersion, 'daily35-independent-v2');
+  assert.equal(neteaseAnyCalls, 0, '7.3.0 Daily 35 MUST NEVER call ANY NetEase recommendation or heart API');
   assert.ok(issue.items.slice(0, 10).some(item => item.slotTier === 'explore'), 'Top 10 must contain at least 1 explore track');
   assert.ok(issue.tierCounts.explore >= 1, 'Issue must include explore tier tracks');
   store.close();
 });
 
-test('Case 2: Only 7 playable candidates -> honestly returns 7 tracks without padding', async () => {
+test('Case 2: Only 7 playable local candidates -> honestly returns 7 tracks without padding', async () => {
   const store = new RecommendationsStore(':memory:');
-  const seed = makeTrack('1000', '红豆', '王菲');
-  const seven = Array.from({ length: 7 }, (_, i) => makeTrack(`70${i}`, `精选 ${i + 1}`, `艺人 ${i + 1}`));
-
-  const fake = createFakeNetease({
-    likedTracks: [seed],
-    simiSongs: { '1000': seven },
-  });
+  const seven = Array.from({ length: 7 }, (_, i) =>
+    makeLocalTrack(`loc-70${i}`, `精选 ${i + 1}`, `艺人 ${i + 1}`, `专辑 ${i + 1}`, 220_000, 1998),
+  );
 
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1002',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: createFakeLocalCatalog(seven),
     now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
+  });
+  await seedPrivateHeart(service, {
+    sourceEntityId: 'loc-seed-1000',
+    title: '红豆',
+    artists: ['王菲'],
+    year: 1998,
   });
 
   const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -180,7 +250,7 @@ test('Case 2: Only 7 playable candidates -> honestly returns 7 tracks without pa
   store.close();
 });
 
-test('Case 3: Local FLAC + NetEase same recording merges to 1 slot; Live & Cantonese/Mandarin versions stay separate', async () => {
+test('Case 3: Local FLAC + existing NetEase source on same recording merges to 1 slot; Live & Cantonese/Mandarin versions stay separate', async () => {
   const studioLocal = computeRecordingIdentity({ title: '富士山下', artists: ['陈奕迅'], durationMs: 258_000 });
   const studioNetease = computeRecordingIdentity({ title: '富士山下', artists: ['陈奕迅'], durationMs: 259_000 });
   const liveVersion = computeRecordingIdentity({ title: '富士山下 (Live)', artists: ['陈奕迅'], durationMs: 265_000 });
@@ -195,37 +265,34 @@ test('Case 3: Local FLAC + NetEase same recording merges to 1 slot; Live & Canto
   assert.equal(ambiguousTrad.language, 'unknown');
 
   const store = new RecommendationsStore(':memory:');
-  const seed = makeTrack('900', '十年', '陈奕迅');
-  const fake = createFakeNetease({
-    likedTracks: [seed],
-    simiSongs: {
-      '900': [
-        makeTrack('901', '富士山下', '陈奕迅', 'What Going On', 258_500),
-        makeTrack('902', '富士山下 (Live)', '陈奕迅', 'DUO Concert', 265_000),
-        makeTrack('903', '富士山下 (国语版)', '陈奕迅', '国语精选', 258_000),
-      ],
-    },
+  const nowMs = Date.UTC(2026, 11, 7, 2, 0, 0);
+  // Pre-existing historical NetEase recording source on same studio recording merges with local FLAC
+  store.upsertRecordingWithSource({
+    title: '富士山下',
+    artists: ['陈奕迅'],
+    album: 'What Going On',
+    durationMs: 258_500,
+    source: { sourceKind: 'netease', sourceEntityId: '901', playable: true, trackId: '901' },
+    nowMs,
   });
+
   const localCatalog = createFakeLocalCatalog([
-    {
-      trackId: 'loc-flac-1',
-      assetId: 'asset-flac-1',
-      title: '富士山下',
-      artists: ['陈奕迅'],
-      album: 'What Going On',
-      durationMs: 258_000,
-      audioFormat: 'FLAC',
-      isCueSegment: false,
-      playableDirect: true,
-    },
+    makeLocalTrack('loc-flac-1', '富士山下', '陈奕迅', 'What Going On', 258_000, 2006),
+    makeLocalTrack('loc-flac-2', '富士山下 (Live)', '陈奕迅', 'DUO Concert', 265_000, 2010),
+    makeLocalTrack('loc-flac-3', '富士山下 (国语版)', '陈奕迅', '国语精选', 258_000, 2007),
   ]);
 
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1003',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
     localCatalog,
-    now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
+    now: () => nowMs,
+  });
+  await seedPrivateHeart(service, {
+    sourceEntityId: 'loc-seed-900',
+    title: '十年',
+    artists: ['陈奕迅'],
+    year: 2003,
   });
 
   const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -321,20 +388,30 @@ test('Case 5: Concurrent Mac + iPhone first fetch single-flight, restart persist
   const dbPath = path.join(tmpDir, 'recommendations.v1.sqlite');
   let nowMs = Date.UTC(2026, 11, 7, 2, 0, 0); // 2026-12-07 10:00 Asia/Shanghai
 
-  const seed = makeTrack('500', '七里香', '周杰伦');
-  const pool = Array.from({ length: 45 }, (_, i) => makeTrack(`55${i}`, `歌 ${i}`, `歌手 ${i % 20}`));
-  const fake = createFakeNetease({
-    likedTracks: [seed],
-    simiSongs: { '500': pool },
-    delaySimiMs: 40,
-  });
+  const pool = Array.from({ length: 45 }, (_, i) =>
+    makeLocalTrack(`loc-55${i}`, `歌 ${i}`, i < 8 ? '周杰伦' : `歌手 ${i % 20}`, `专辑 ${i}`, 220_000, 2004),
+  );
+  let sampleCalls = 0;
+  const countedCatalog: LocalCatalogRecallPort = {
+    ...createFakeLocalCatalog(pool),
+    sampleDeepCuts(limit: number) {
+      sampleCalls += 1;
+      return pool.slice(0, limit);
+    },
+  };
 
   const store1 = new RecommendationsStore(dbPath);
   const service1 = new MousaDaily35Service({
     store: store1,
-    getAccountDomain: () => 'netease:1005',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: countedCatalog,
     now: () => nowMs,
+  });
+  await seedPrivateHeart(service1, {
+    sourceEntityId: 'loc-seed-500',
+    title: '七里香',
+    artists: ['周杰伦'],
+    year: 2004,
   });
 
   // Concurrent Mac (desktop) + iPhone (mobile) first fetch
@@ -349,15 +426,15 @@ test('Case 5: Concurrent Mac + iPhone first fetch single-flight, restart persist
     macIssue.items.map(i => i.recording.recordingId),
     iosIssue.items.map(i => i.recording.recordingId),
   );
-  assert.equal(fake.simiSongCalls, 1, 'Single-flight must avoid duplicate candidate generation');
+  assert.equal(sampleCalls, 1, 'Single-flight must avoid duplicate candidate generation');
   store1.close();
 
   // Cold restart reads exact frozen issue from SQLite without regenerating
   const store2 = new RecommendationsStore(dbPath);
   const service2 = new MousaDaily35Service({
     store: store2,
-    getAccountDomain: () => 'netease:1005',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: countedCatalog,
     now: () => nowMs,
   });
   const reloaded = await service2.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -367,26 +444,26 @@ test('Case 5: Concurrent Mac + iPhone first fetch single-flight, restart persist
     macIssue.items.map(i => i.recording.recordingId),
   );
 
-  // Next day (2026-12-08) while OFFLINE -> stale_fallback preserves real prior date 2026-12-07!
+  // Next day (2026-12-08) while NAS/catalog unavailable -> stale_fallback preserves real prior date 2026-12-07!
   nowMs = Date.UTC(2026, 11, 8, 2, 0, 0);
-  const offlineFake = createFakeNetease({ likedTracks: [seed], failGraph: true });
   const offlineService = new MousaDaily35Service({
     store: store2,
-    getAccountDomain: () => 'netease:1005',
-    netease: offlineFake.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: createFakeLocalCatalog([]),
     now: () => nowMs,
   });
   const stale = await offlineService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
   assert.equal(stale.status, 'stale_fallback');
   assert.equal(stale.recommendationDate, '2026-12-07');
 
-  // Next day (2026-12-08) when ONLINE -> generates fresh issue for 2026-12-08
-  const day2Pool = Array.from({ length: 45 }, (_, i) => makeTrack(`88${i}`, `次日曲 ${i}`, `次日艺人 ${i % 20}`));
-  const onlineDay2 = createFakeNetease({ likedTracks: [seed], simiSongs: { '500': day2Pool } });
+  // Next day (2026-12-08) when local catalog mounted -> generates fresh issue for 2026-12-08
+  const day2Pool = Array.from({ length: 45 }, (_, i) =>
+    makeLocalTrack(`loc-88${i}`, `次日曲 ${i}`, `次日艺人 ${i % 20}`, `次日专辑 ${i}`, 220_000, 2004),
+  );
   const onlineService2 = new MousaDaily35Service({
     store: store2,
-    getAccountDomain: () => 'netease:1005',
-    netease: onlineDay2.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: createFakeLocalCatalog(day2Pool),
     now: () => nowMs,
   });
   const day2Issue = await onlineService2.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -400,14 +477,20 @@ test('Case 5: Concurrent Mac + iPhone first fetch single-flight, restart persist
 
 test('Case 6: New heart later today leaves today frozen; dislike_recording immediately blocks and replaces ONLY that slot with revision++', async () => {
   const store = new RecommendationsStore(':memory:');
-  const seed = makeTrack('600', '晴天', '周杰伦');
-  const pool = Array.from({ length: 50 }, (_, i) => makeTrack(`66${i}`, `备选 ${i}`, `歌手 ${i % 25}`));
-  const fake = createFakeNetease({ likedTracks: [seed], simiSongs: { '600': pool } });
+  const pool = Array.from({ length: 50 }, (_, i) =>
+    makeLocalTrack(`loc-66${i}`, `备选 ${i}`, i < 10 ? '周杰伦' : `歌手 ${i % 25}`, `专辑 ${i}`, 230_000, 2003),
+  );
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1006',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: createFakeLocalCatalog(pool),
     now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
+  });
+  await seedPrivateHeart(service, {
+    sourceEntityId: 'loc-seed-600',
+    title: '晴天',
+    artists: ['周杰伦'],
+    year: 2003,
   });
 
   const before = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -430,7 +513,7 @@ test('Case 6: New heart later today leaves today frozen; dislike_recording immed
     before.items.map(i => i.recording.recordingId),
   );
 
-  // Dislike slot 3 -> ONLY slot 3 changes, revision becomes 2, disliked recording blocked
+  // Dislike slot 3 -> ONLY slot 3 changes, revision becomes 2, disliked recording blocked, receipt returned
   const targetSlot = 3;
   const dislikedRecId = before.items[targetSlot]!.recording.recordingId;
   const fb = await service.submitFeedback({
@@ -448,6 +531,7 @@ test('Case 6: New heart later today leaves today frozen; dislike_recording immed
     targetClient: 'desktop',
   });
   assert.deepEqual(fb.replacedSlots, [targetSlot]);
+  assert.deepEqual(fb.acceptedEventIds, ['dislike-slot-3']);
   assert.ok(fb.issue);
   assert.equal(fb.issue.revision, 2);
   assert.notEqual(fb.issue.items[targetSlot]!.recording.recordingId, dislikedRecId);
@@ -455,7 +539,7 @@ test('Case 6: New heart later today leaves today frozen; dislike_recording immed
     if (i === targetSlot) continue;
     assert.equal(fb.issue.items[i]!.recording.recordingId, before.items[i]!.recording.recordingId);
   }
-  assert.ok(store.getBlockedRecordingIds('netease:1006').has(dislikedRecId));
+  assert.ok(store.getBlockedRecordingIds('mousa:owner').has(dislikedRecId));
   store.close();
 });
 
@@ -520,14 +604,13 @@ test('Case 7: system_interrupt, recording-workbench, and test-audition auto-set 
 
 test('Case 8: Unplayable unsplit CUE segments are gated out on desktop/mobile unless playable fallback exists', async () => {
   const store = new RecommendationsStore(':memory:');
-  const seed = makeTrack('800', '千千阙歌', '陈慧娴');
-  const fake = createFakeNetease({
-    likedTracks: [seed],
-    simiSongs: {
-      '800': [
-        makeTrack('801', '夜机', '陈慧娴'), // playable NetEase fallback for CUE track!
-      ],
-    },
+  const nowMs = Date.UTC(2026, 11, 7, 2, 0, 0);
+  // Pre-register a playable source on '夜机' so CUE + playable fallback merges cleanly
+  store.upsertRecordingWithSource({
+    title: '夜机',
+    artists: ['陈慧娴'],
+    source: { sourceKind: 'local', sourceEntityId: 'loc-yeji-direct', playable: true, audioFormat: 'FLAC' },
+    nowMs,
   });
   const localCatalog = createFakeLocalCatalog([
     {
@@ -540,7 +623,7 @@ test('Case 8: Unplayable unsplit CUE segments are gated out on desktop/mobile un
       playableDirect: false,
     },
     {
-      trackId: 'cue-with-netease-fallback',
+      trackId: 'cue-with-direct-fallback',
       assetId: 'asset-cue-2',
       title: '夜机',
       artists: ['陈慧娴'],
@@ -561,66 +644,63 @@ test('Case 8: Unplayable unsplit CUE segments are gated out on desktop/mobile un
 
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1008',
-    netease: fake.port,
+    getAccountDomain: () => 'mousa:owner',
     localCatalog,
-    now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
+    now: () => nowMs,
+  });
+  await seedPrivateHeart(service, {
+    sourceEntityId: 'loc-seed-800',
+    title: '千千阙歌',
+    artists: ['陈慧娴'],
   });
 
   const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
   const titles = issue.items.map(i => i.recording.title);
   assert.ok(!titles.includes('仅未切分CUE'), 'Unplayable CUE-only track must be filtered out');
-  assert.ok(titles.includes('夜机'), 'CUE track with playable NetEase fallback should remain playable');
+  assert.ok(titles.includes('夜机'), 'CUE track with playable direct fallback should remain playable');
   assert.ok(titles.includes('飘雪'), 'Direct playable FLAC should be included');
   store.close();
 });
 
 test('Case 9: Account switch strictly isolates hearts, daily issues, feedback, blocks, and profile summary', async () => {
   const store = new RecommendationsStore(':memory:');
-  let currentDomain = 'netease:alice';
-  const alicePool = Array.from({ length: 12 }, (_, i) => makeTrack(`a${i}`, `Alice Song ${i}`, `Alice Artist ${i}`));
-  const bobPool = Array.from({ length: 10 }, (_, i) => makeTrack(`b${i}`, `Bob Song ${i}`, `Bob Artist ${i}`));
-
-  const aliceNetease = createFakeNetease({
-    likedTracks: [makeTrack('a-seed', 'Alice Seed', 'Alice Artist')],
-    simiSongs: { 'a-seed': alicePool },
-  });
-  const bobNetease = createFakeNetease({
-    likedTracks: [makeTrack('b-seed', 'Bob Seed', 'Bob Artist')],
-    simiSongs: { 'b-seed': bobPool },
-  });
+  let currentDomain = 'mousa:owner';
+  const alicePool = Array.from({ length: 12 }, (_, i) => makeLocalTrack(`loc-a${i}`, `Alice Song ${i}`, 'Alice Artist', 'Alice Album', 210_000, 1995));
+  const bobPool = Array.from({ length: 10 }, (_, i) => makeLocalTrack(`loc-b${i}`, `Bob Song ${i}`, 'Bob Artist', 'Bob Album', 210_000, 2018));
 
   const aliceService = new MousaDaily35Service({
     store,
     getAccountDomain: () => currentDomain,
-    netease: aliceNetease.port,
+    localCatalog: createFakeLocalCatalog([...alicePool, ...bobPool]),
     now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
   });
+  await seedPrivateHeart(aliceService, { sourceEntityId: 'loc-a-seed', title: 'Alice Seed', artists: ['Alice Artist'], year: 1995 });
   const aliceIssue = await aliceService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
   await aliceService.submitFeedback({
     events: [{ eventType: 'dislike_recording', recordingId: aliceIssue.items[0]!.recording.recordingId, playbackOrigin: 'daily35' }],
   });
 
-  // Switch to Bob
-  currentDomain = 'netease:bob';
+  // Switch to Bob (member domain)
+  currentDomain = 'member:bob';
   const bobService = new MousaDaily35Service({
     store,
     getAccountDomain: () => currentDomain,
-    netease: bobNetease.port,
+    localCatalog: createFakeLocalCatalog([...alicePool, ...bobPool]),
     now: () => Date.UTC(2026, 11, 7, 2, 0, 0),
   });
+  await seedPrivateHeart(bobService, { sourceEntityId: 'loc-b-seed', title: 'Bob Seed', artists: ['Bob Artist'], year: 2018 });
   const bobIssue = await bobService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
 
-  assert.equal(aliceIssue.accountDomain, 'netease:alice');
-  assert.equal(bobIssue.accountDomain, 'netease:bob');
+  assert.equal(aliceIssue.accountDomain, 'mousa:owner');
+  assert.equal(bobIssue.accountDomain, 'member:bob');
   assert.notEqual(aliceIssue.issueId, bobIssue.issueId);
   assert.equal((await bobService.listHearts()).items.some(e => e.recording.title === 'Alice Seed'), false);
-  assert.equal(store.getBlockedRecordingIds('netease:bob').size, 0);
-  assert.equal(bobService.getProfileSummary().accountDomain, 'netease:bob');
+  assert.equal(store.getBlockedRecordingIds('member:bob').size, 0);
+  assert.equal(bobService.getProfileSummary().accountDomain, 'member:bob');
   store.close();
 });
 
-test('Case 10: Global unheart with clearAllSources removes both local and NetEase hearts and propagates upstream unlike', async () => {
+test('Case 10: Global unheart with clearAllSources removes all local/historical Mousa hearts and NEVER propagates to NetEase', async () => {
   const store = new RecommendationsStore(':memory:');
   const upstreamUnlikes: Array<{ trackId: string; liked: boolean }> = [];
   const fake = createFakeNetease({
@@ -632,16 +712,29 @@ test('Case 10: Global unheart with clearAllSources removes both local and NetEas
   };
   const service = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:1010',
+    getAccountDomain: () => 'mousa:owner',
     netease: fake.port,
     now: () => Date.UTC(2026, 11, 7, 3, 0, 0),
   });
 
-  await service.syncExternalHearts({ force: true });
-  const before = await service.listHearts();
-  assert.equal(before.total, 1);
+  // Historical NetEase heart + local heart on same recording
+  await seedPrivateHeart(service, {
+    sourceKind: 'netease',
+    sourceEntityId: '60187',
+    title: '天天看到你',
+    artists: ['阿杜'],
+    durationMs: 235_893,
+  });
+  await seedPrivateHeart(service, {
+    sourceKind: 'local',
+    sourceEntityId: 'mt:ds:local-60187:hash',
+    title: '天天看到你',
+    artists: ['阿杜'],
+    durationMs: 235_893,
+  });
+  assert.equal((await service.listHearts()).total, 1);
 
-  // Unheart from the local copy of the same recording with clearAllSources: true
+  // Unheart with clearAllSources: true MUST remove all Mousa sources and NEVER call NetEase likeTrack!
   const unheartRes = await service.toggleHeart(
     {
       sourceKind: 'local',
@@ -658,7 +751,7 @@ test('Case 10: Global unheart with clearAllSources removes both local and NetEas
   assert.equal(unheartRes.aggregatedLiked, false);
   assert.deepEqual(unheartRes.activeSources, []);
   assert.equal((await service.listHearts()).total, 0);
-  assert.deepEqual(upstreamUnlikes, [{ trackId: '60187', liked: false }]);
+  assert.deepEqual(upstreamUnlikes, [], '7.3.0 MUST NEVER propagate heart/unheart upstream to NetEase');
   store.close();
 });
 
@@ -1016,38 +1109,36 @@ test('Case 14: FileAudioIndexPort bridges Traditional/Simplified NetEase hearts,
     assert.equal(audioIndex.indexVersion, 'clap-dsp-test-v1');
 
     const store = new RecommendationsStore(':memory:');
-    // Seed is Simplified '叶倩文 - 祝福' on NetEase; local bundle has Traditional '葉倩文 - 祝福'
-    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
-    const fakeNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
+    const fallbackLocal = createFakeLocalCatalog([
+      makeLocalTrack('loc-9002', '漫步人生路', '邓丽君', '经典', 220_000, 1988),
+    ]);
 
     // First generate without acoustic index (simulates pre-upgrade issue today)
-    const oldService = new MousaDaily35Service({
-      store,
-      getAccountDomain: () => 'netease:acoustic-1',
-      netease: fakeNetease.port,
-      now: () => Date.UTC(2026, 11, 8, 2, 0, 0),
-    });
-    const fallbackSeed = makeTrack('9002', '漫步人生路', '邓丽君');
-    const fakeWithOne = createFakeNetease({
-      likedTracks: [neteaseSeed],
-      simiSongs: { '9001': [fallbackSeed] },
-    });
     const preUpgradeService = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:acoustic-1',
-      netease: fakeWithOne.port,
+      getAccountDomain: () => 'mousa:acoustic-1',
+      localCatalog: fallbackLocal,
       now: () => Date.UTC(2026, 11, 8, 2, 0, 0),
+    });
+    // Seed is Simplified '叶倩文 - 祝福'; local bundle has Traditional '葉倩文 - 祝福'
+    await seedPrivateHeart(preUpgradeService, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      year: 1988,
+      durationMs: 240_000,
     });
     const unindexedIssue = await preUpgradeService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
     assert.equal(unindexedIssue.indexVersion, undefined);
     assert.equal(unindexedIssue.revision, 1);
-    void oldService;
 
     // Now mount FileAudioIndexPort with desktop CUE unlocked -> upgrades today's unindexed issue ONCE (revision 2)
     const upgradedService = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:acoustic-1',
-      netease: fakeWithOne.port,
+      getAccountDomain: () => 'mousa:acoustic-1',
+      localCatalog: fallbackLocal,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 8, 3, 0, 0),
@@ -1077,18 +1168,22 @@ test('Case 14: FileAudioIndexPort bridges Traditional/Simplified NetEase hearts,
     assert.equal(frozenAgain.issueId, upgraded.issueId);
 
     // Mobile client on a fresh day STILL excludes CUE-only tracks cleanly
-    const mobileIssue = await upgradedService.getDaily35Issue({
-      timeZone: 'Asia/Shanghai',
-      targetClient: 'mobile',
-    });
-    void mobileIssue;
     const mobileService = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:acoustic-mobile-only',
-      netease: fakeWithOne.port,
+      getAccountDomain: () => 'mousa:acoustic-mobile-only',
+      localCatalog: fallbackLocal,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 9, 3, 0, 0),
+    });
+    await seedPrivateHeart(mobileService, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      year: 1988,
+      durationMs: 240_000,
     });
     const mob = await mobileService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
     assert.ok(!mob.items.some(i => i.recording.title === '秋去秋来'), 'mobile must exclude CUE-only tracks');
@@ -1150,9 +1245,7 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
     assert.equal(m2Catalog.resolveByRelativePath?.('华语/叶倩文/祝福经典/零时十分.flac',{title:'零时十分',artists:['叶倩文']})?.trackId,m2SiblingId);
 
     const store = new RecommendationsStore(':memory:');
-    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
-    const flakyNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
-    // Force NetEase simi calls to reject — must NOT break Daily 35 generation!
+    const flakyNetease = createFakeNetease({});
     const throwingNetease: NeteasePort = {
       ...flakyNetease.port,
       async getSimilarTracks() { throw new Error('Simulated NetEase 502'); },
@@ -1161,12 +1254,20 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
 
     const m2Service = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:m2max-test',
+      getAccountDomain: () => 'mousa:m2max-test',
       netease: throwingNetease,
       localCatalog: m2Catalog,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 9, 4, 0, 0),
+    });
+    await seedPrivateHeart(m2Service, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      durationMs: 240_000,
     });
 
     const issue = await m2Service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -1186,11 +1287,19 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
     const preHealStore = new RecommendationsStore(':memory:');
     const foreignGenService = new MousaDaily35Service({
       store: preHealStore,
-      getAccountDomain: () => 'netease:m2max-heal',
+      getAccountDomain: () => 'mousa:m2max-heal',
       netease: throwingNetease,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 9, 4, 0, 0),
+    });
+    await seedPrivateHeart(foreignGenService, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      durationMs: 240_000,
     });
     const rawForeign = await foreignGenService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
     assert.equal(
@@ -1200,7 +1309,7 @@ test('Case 15: Cross-Mac relative_path remapping heals foreign UUIDs (direct + C
     // Now read same persisted DB on M2 Max with m2Catalog mounted -> self-heals on read!
     const healedReaderService = new MousaDaily35Service({
       store: preHealStore,
-      getAccountDomain: () => 'netease:m2max-heal',
+      getAccountDomain: () => 'mousa:m2max-heal',
       netease: throwingNetease,
       localCatalog: m2Catalog,
       audioIndex,
@@ -1277,16 +1386,21 @@ test('Case 16 (Audit #R02): Same-Mac valid localTrackId takes priority over dupl
     );
 
     const store = new RecommendationsStore(':memory:');
-    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典');
-    const fakeNetease = createFakeNetease({ likedTracks: [neteaseSeed] });
     const svc = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:r02-test',
-      netease: fakeNetease.port,
+      getAccountDomain: () => 'mousa:r02-test',
       localCatalog: catalog,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 9, 5, 0, 0),
+    });
+    await seedPrivateHeart(svc, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      durationMs: 240_000,
     });
 
     const issue = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
@@ -1321,21 +1435,27 @@ test('Case 17 (Audit #R04 & #R07 & #R08): Desktop->Mobile/Roon same-day playabil
     const audioIndex = new FileAudioIndexPort(dir);
     const store = new RecommendationsStore(':memory:');
 
-    // NetEase heart: Simplified '叶倩文 - 祝福' (240s); local acoustic index has Traditional '葉倩文 - 祝福' (240s)!
-    const neteaseSeed = makeTrack('9001', '祝福', '叶倩文', '祝福经典', 240_000);
-    const fallbackA = makeTrack('9002', '漫步人生路', '邓丽君');
-    const fallbackB = makeTrack('9003', '千千阙歌', '陈慧娴');
-    const fakeNetease = createFakeNetease({
-      likedTracks: [neteaseSeed],
-      simiSongs: { '9001': [fallbackA, fallbackB] },
-    });
+    const fallbackLocal = createFakeLocalCatalog([
+      makeLocalTrack('loc-9002', '漫步人生路', '邓丽君', '经典', 220_000, 1988),
+      makeLocalTrack('loc-9003', '千千阙歌', '陈慧娴', '永远是你的朋友', 298_000, 1989),
+    ]);
 
     // Step 1: Generate pre-index issue (revision 1)
     const preSvc = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:r04-r07-r08',
-      netease: fakeNetease.port,
+      getAccountDomain: () => 'mousa:r04-r07-r08',
+      localCatalog: fallbackLocal,
       now: () => Date.UTC(2026, 11, 9, 2, 0, 0),
+    });
+    // Simplified '叶倩文 - 祝福' (240s); local acoustic index has Traditional '葉倩文 - 祝福' (240s)!
+    await seedPrivateHeart(preSvc, {
+      sourceKind: 'netease',
+      sourceEntityId: '9001',
+      title: '祝福',
+      artists: ['叶倩文'],
+      album: '祝福经典',
+      year: 1988,
+      durationMs: 240_000,
     });
     const rev1 = await preSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
     assert.equal(rev1.revision, 1);
@@ -1345,8 +1465,8 @@ test('Case 17 (Audit #R04 & #R07 & #R08): Desktop->Mobile/Roon same-day playabil
     // Step 2 (#R07): Mount acoustic index -> same-day upgrade MUST preserve SAME issueId & bump revision 1->2!
     const upgSvc = new MousaDaily35Service({
       store,
-      getAccountDomain: () => 'netease:r04-r07-r08',
-      netease: fakeNetease.port,
+      getAccountDomain: () => 'mousa:r04-r07-r08',
+      localCatalog: fallbackLocal,
       audioIndex,
       allowDesktopCueSegments: true,
       now: () => Date.UTC(2026, 11, 9, 3, 0, 0),
@@ -1400,56 +1520,48 @@ test('Case 17 (Audit #R04 & #R07 & #R08): Desktop->Mobile/Roon same-day playabil
   }
 });
 
-test('Case 18 (Audit #R11): Slow/hung NetEase provider calls obey hard underlying in-flight cap (<= 4)', async () => {
+test('Case 18 (7.3.0 Complete Decoupling): Hung NetEase provider calls are NEVER invoked during Daily 35 generation', async () => {
   const store = new RecommendationsStore(':memory:');
-  const seeds = Array.from({ length: 6 }, (_, i) => makeTrack(String(8000 + i), `慢种子${i}`, `慢艺人${i}`));
-  const baseFake = createFakeNetease({ likedTracks: seeds });
+  const baseFake = createFakeNetease({});
 
-  let currentInFlight = 0;
-  let peakInFlight = 0;
   let totalStarted = 0;
-  const resolvers: Array<() => void> = [];
-
-  const hangCall = <T>(fallback: T): Promise<T> => {
-    currentInFlight += 1;
+  const hangCall = <T>(): Promise<T> => {
     totalStarted += 1;
-    if (currentInFlight > peakInFlight) peakInFlight = currentInFlight;
-    return new Promise<T>(resolve => {
-      resolvers.push(() => {
-        currentInFlight -= 1;
-        resolve(fallback);
-      });
+    return new Promise<T>(() => {
+      // intentionally never resolves
     });
   };
 
   const hungNetease: NeteasePort = {
     ...baseFake.port,
-    getSimilarTracks: () => hangCall([]),
-    getSimilarPlaylists: () => hangCall([]),
-    searchArtists: () => hangCall({ items: [], total: 0, offset: 0, limit: 2, hasMore: false }),
-    getUserPlaylists: () => hangCall([]),
+    getLikedTracks: () => hangCall(),
+    getSimilarTracks: () => hangCall(),
+    getSimilarPlaylists: () => hangCall(),
+    searchArtists: () => hangCall(),
+    getUserPlaylists: () => hangCall(),
   };
 
+  const localPool = Array.from({ length: 12 }, (_, i) =>
+    makeLocalTrack(`loc-r11-${i}`, `本地曲${i}`, `本地艺人${i}`, '本地专辑', 210_000, 2005),
+  );
   const svc = new MousaDaily35Service({
     store,
-    getAccountDomain: () => 'netease:r11-hung',
+    getAccountDomain: () => 'mousa:r11-hung',
     netease: hungNetease,
-    neteaseRecallBudgetMs: 320,
-    neteasePerCallTimeoutMs: 70,
+    localCatalog: createFakeLocalCatalog(localPool),
     now: () => Date.UTC(2026, 11, 9, 6, 0, 0),
   });
+  await seedPrivateHeart(svc, { sourceEntityId: 'loc-seed-r11', title: '本地种子', artists: ['本地艺人0'], year: 2005 });
 
   const t0 = Date.now();
-  await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+  const issue = await svc.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
   const elapsed = Date.now() - t0;
 
-  assert.ok(elapsed < 1500, `超时预算生效，耗时应可控（实测 ${elapsed}ms）`);
-  assert.ok(peakInFlight <= 4, `#R11 底层在途网易云请求峰值不得超过并发上限 4（实测 peak=${peakInFlight}, started=${totalStarted}）`);
-  assert.ok(totalStarted <= 4, `#R11 4 个底层请求均卡死时，绝不能再派生第 5 个底层调用（实测 started=${totalStarted}）`);
+  assert.equal(issue.status, 'ready');
+  assert.ok(issue.items.length >= 10);
+  assert.equal(totalStarted, 0, '7.3.0 今日私藏绝不发起任何网易云接口请求');
+  assert.ok(elapsed < 500, `纯本地离线出榜应毫秒级完成（实测 ${elapsed}ms）`);
 
-  // Clean up hung promises
-  for (const r of resolvers) r();
-  assert.equal(currentInFlight, 0);
   store.close();
 });
 
@@ -1642,18 +1754,16 @@ test('Case 20 (Audit #20): Stable private NetEase account key survives rename, m
   // 2. Pending identity defers archival until ensureAccountIdentity resolves!
   let resolvedDomain = 'netease:pending-identity';
   let identityCalls = 0;
-  const fakeNetease = createFakeNetease({
-    likedTracks: [makeTrack('7777', '偏偏喜欢你', '陈百强')],
-    simiSongs: { '7777': [makeTrack('7778', '一生何求', '陈百强')] },
-  });
+  const localCatalog = createFakeLocalCatalog([
+    makeLocalTrack('loc-7778', '一生何求', '陈百强', '一生何求', 240_000, 1989),
+  ]);
   const pendingSvc = new MousaDaily35Service({
     store,
     getAccountDomain: () => resolvedDomain,
     ensureAccountIdentity: async () => {
       identityCalls += 1;
-      // First call simulates identity still unavailable -> must NOT save issue under pending-identity!
     },
-    netease: fakeNetease.port,
+    localCatalog,
     now: () => nowMs,
   });
   const deferred = await pendingSvc.getDaily35Issue({ timeZone: 'Asia/Shanghai' });
@@ -1718,7 +1828,7 @@ test('Case 21 (Audit D07 & D08): Feedback replies respect targetClient CUE filte
   assert.equal(listPending.total, 0);
   assert.equal(store.getActiveHeartSeeds('netease:pending-identity').length, 0);
 
-  // 3. Once resolved to stable account key, hearts work and persist cleanly under stable key
+  // 3. Once resolved to stable account key, hearts work and persist cleanly under stable key (without touching NetEase)
   domain = 'netease:aid:d08stablekey00001';
   await svc.toggleHeart({
     sourceKind: 'local',
@@ -1729,7 +1839,7 @@ test('Case 21 (Audit D07 & D08): Feedback replies respect targetClient CUE filte
     artists: ['测试歌手'],
   });
   const listReady = await svc.listHearts({ autoSync: true });
-  assert.ok(listReady.total >= 2);
+  assert.equal(listReady.total, 1);
   // Switching back to pending-identity on another session MUST NOT see anything from stable or shared pending!
   domain = 'netease:pending-identity';
   assert.equal((await svc.listHearts({ autoSync: false })).total, 0);
@@ -1893,4 +2003,249 @@ test('getArtworkBatch resolves governance overrides and authorized disk folder c
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Case 22 (7.3.0 Owner Identity): migrateOwnerLegacyDomainsToStable losslessly merges Mayers legacy hearts into mousa:owner and NEVER touches member:*', () => {
+  const store = new RecommendationsStore(':memory:');
+  const nowMs = Date.UTC(2026, 11, 13, 6, 0, 0);
+
+  const recShared = store.upsertRecordingWithSource({
+    title: '偏偏喜欢你',
+    artists: ['陈百强'],
+    durationMs: 211_000,
+    source: { sourceKind: 'netease', sourceEntityId: 'ne-101', playable: true },
+    nowMs,
+  });
+  const recLocal = store.upsertRecordingWithSource({
+    title: '渡口',
+    artists: ['蔡琴'],
+    durationMs: 185_000,
+    source: { sourceKind: 'local', sourceEntityId: 'loc-202', playable: true },
+    nowMs,
+  });
+  const recMatt = store.upsertRecordingWithSource({
+    title: '晴天',
+    artists: ['周杰伦'],
+    durationMs: 269_000,
+    source: { sourceKind: 'local', sourceEntityId: 'loc-matt-1', playable: true },
+    nowMs,
+  });
+
+  // Mayers legacy NetEase domain has active heart; legacy local-default has removed conflict + another active heart
+  store.setHeartSourceState({
+    accountDomain: 'netease:aid:9e87d93660eb2eff3348',
+    recordingId: recShared.recordingId,
+    sourceKind: 'netease',
+    sourceEntityId: 'ne-101',
+    entityLevel: 'track',
+    liked: true,
+    nowMs: nowMs - 10_000,
+  });
+  store.setHeartSourceState({
+    accountDomain: 'local-default',
+    recordingId: recShared.recordingId,
+    sourceKind: 'netease',
+    sourceEntityId: 'ne-101',
+    entityLevel: 'track',
+    liked: false,
+    nowMs: nowMs - 5_000,
+  });
+  store.setHeartSourceState({
+    accountDomain: 'local-default',
+    recordingId: recLocal.recordingId,
+    sourceKind: 'local',
+    sourceEntityId: 'loc-202',
+    entityLevel: 'track',
+    liked: true,
+    nowMs: nowMs - 3_000,
+  });
+  // Matt's family member domain MUST stay 100% isolated!
+  const mattDomain = 'member:2d477ff4-4548-4239-9922-974b5037b670';
+  store.setHeartSourceState({
+    accountDomain: mattDomain,
+    recordingId: recMatt.recordingId,
+    sourceKind: 'local',
+    sourceEntityId: 'loc-matt-1',
+    entityLevel: 'track',
+    liked: true,
+    nowMs,
+  });
+
+  const first = store.migrateOwnerLegacyDomainsToStable('mousa:owner', nowMs);
+  assert.ok(first.migratedDomains.includes('netease:aid:9e87d93660eb2eff3348'));
+  assert.ok(first.migratedDomains.includes('local-default'));
+
+  const ownerSeeds = store.getActiveHeartSeeds('mousa:owner');
+  assert.equal(ownerSeeds.length, 2, 'conflict merge must preserve active heart over removed and keep both Mayers hearts');
+  assert.ok(ownerSeeds.some(s => s.recording.recordingId === recShared.recordingId));
+  assert.ok(ownerSeeds.some(s => s.recording.recordingId === recLocal.recordingId));
+  assert.equal(store.getActiveHeartSeeds('netease:aid:9e87d93660eb2eff3348').length, 0);
+  assert.equal(store.getActiveHeartSeeds('local-default').length, 0);
+  // Matt's heart is completely untouched!
+  const mattSeeds = store.getActiveHeartSeeds(mattDomain);
+  assert.equal(mattSeeds.length, 1);
+  assert.equal(mattSeeds[0]!.recording.recordingId, recMatt.recordingId);
+  assert.ok(store.getMeta('owner_identity_v730'), 'audit record written to recommendations_meta');
+
+  // Idempotent on second run
+  const second = store.migrateOwnerLegacyDomainsToStable('mousa:owner', nowMs + 1000);
+  assert.equal(second.migratedDomains.length, 0);
+  assert.equal(store.getActiveHeartSeeds('mousa:owner').length, 2);
+  store.close();
+});
+
+test('Case 23 (7.3.0 Recording Aliases): Metadata/duration enrichment keeps existing hearts attached to original recordingId', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const nowMs = Date.UTC(2026, 11, 13, 6, 0, 0);
+  const service = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'mousa:owner',
+    now: () => nowMs,
+  });
+
+  // Initial scan: track has no duration yet
+  const initial = await service.toggleHeart({
+    sourceKind: 'local',
+    sourceEntityId: 'loc-uuid-alias-1',
+    entityLevel: 'track',
+    liked: true,
+    title: '海阔天空',
+    artists: ['BEYOND'],
+  });
+  assert.equal(initial.aggregatedLiked, true);
+
+  // Later duration scan & metadata governance fills in exact duration & slightly cleaned album/title -> alias resolves SAME recordingId!
+  const updated = store.upsertRecordingWithSource({
+    title: '海阔天空 (1993 Remaster)',
+    artists: ['BEYOND'],
+    album: '乐与怒',
+    year: 1993,
+    durationMs: 326_000,
+    source: { sourceKind: 'local', sourceEntityId: 'loc-uuid-alias-1', playable: true, audioFormat: 'FLAC' },
+    nowMs: nowMs + 5000,
+  });
+  assert.equal(updated.recordingId, initial.recordingId, 'alias lookup by (sourceKind, sourceEntityId) must keep existing heart attached!');
+  assert.equal((await service.listHearts()).total, 1);
+  store.close();
+});
+
+test('Case 24 (7.3.0 Granular Feedback & Personal Co-Listen): Unknown-duration manual_skip NEVER penalizes; co-listen graph excludes daily35 auto-play', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const nowMs = Date.UTC(2026, 11, 13, 8, 0, 0);
+
+  const recUnknownSkip = store.upsertRecordingWithSource({
+    title: '未知时长切歌',
+    artists: ['歌手甲'],
+    durationMs: 240_000,
+    source: { sourceKind: 'local', sourceEntityId: 'loc-u1', playable: true },
+    nowMs,
+  });
+  const recFastSkip = store.upsertRecordingWithSource({
+    title: '快速切歌',
+    artists: ['歌手乙'],
+    durationMs: 240_000,
+    source: { sourceKind: 'local', sourceEntityId: 'loc-u2', playable: true },
+    nowMs,
+  });
+
+  const service = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'mousa:owner',
+    now: () => nowMs,
+  });
+
+  // 1. Submit unknown-duration manual_skip (no listenedMs) AND real 4s fast manual_skip
+  await service.submitFeedback({
+    events: [
+      {
+        eventType: 'manual_skip',
+        recordingId: recUnknownSkip.recordingId,
+        playbackOrigin: 'daily35',
+        // intentionally omitted listenedMs -> MUST NOT be penalized as 0s fast skip!
+        idempotencyKey: 'skip-unknown-1',
+      },
+      {
+        eventType: 'manual_skip',
+        recordingId: recFastSkip.recordingId,
+        listenedMs: 4_000,
+        trackDurationMs: 240_000,
+        playbackOrigin: 'daily35',
+        idempotencyKey: 'skip-fast-1',
+      },
+    ],
+  });
+
+  const granular = store.getGranularFeedbackSignals('mousa:owner', nowMs - 86_400_000);
+  assert.equal(granular.recordingFastSkips.has(recUnknownSkip.recordingId), false, 'manual_skip without listenedMs must NOT penalize recording');
+  assert.equal(granular.recordingFastSkips.has(recFastSkip.recordingId), true, 'real <15s manual_skip must be counted');
+
+  // 2. Verify personal co-listen graph excludes daily35 auto-play, while capturing organic library sessions (>= 2 sessions)
+  const { buildPersonalCoListenGraph } = await import('../src/recommendations/personal-taste.js');
+  const graph = buildPersonalCoListenGraph([
+    // Two daily35 auto-play sessions -> MUST be excluded to prevent feedback-loop self-reinforcement!
+    { recordingId: 'rec-seed', eventType: 'effective_listen', playbackOrigin: 'daily35', occurredAt: nowMs - 10_000_000, listenedMs: 90_000, sessionId: null },
+    { recordingId: 'rec-daily-loop', eventType: 'effective_listen', playbackOrigin: 'daily35', occurredAt: nowMs - 9_900_000, listenedMs: 90_000, sessionId: null },
+    { recordingId: 'rec-seed', eventType: 'effective_listen', playbackOrigin: 'daily35', occurredAt: nowMs - 5_000_000, listenedMs: 90_000, sessionId: null },
+    { recordingId: 'rec-daily-loop', eventType: 'effective_listen', playbackOrigin: 'daily35', occurredAt: nowMs - 4_900_000, listenedMs: 90_000, sessionId: null },
+    // Two organic local-library listening sessions -> MUST produce personal co-listen edge!
+    { recordingId: 'rec-seed', eventType: 'effective_listen', playbackOrigin: 'local-library', occurredAt: nowMs - 20_000_000, listenedMs: 90_000, sessionId: 'sess-1' },
+    { recordingId: 'rec-organic-mate', eventType: 'effective_listen', playbackOrigin: 'local-library', occurredAt: nowMs - 19_900_000, listenedMs: 90_000, sessionId: 'sess-1' },
+    { recordingId: 'rec-seed', eventType: 'effective_listen', playbackOrigin: 'heart-playlist', occurredAt: nowMs - 15_000_000, listenedMs: 90_000, sessionId: 'sess-2' },
+    { recordingId: 'rec-organic-mate', eventType: 'effective_listen', playbackOrigin: 'heart-playlist', occurredAt: nowMs - 14_900_000, listenedMs: 90_000, sessionId: 'sess-2' },
+  ]);
+  const neighbors = graph.neighbors.get('rec-seed') ?? [];
+  assert.equal(neighbors.some(n => n.partnerRecordingId === 'rec-daily-loop'), false, 'daily35 auto-play must NOT pollute co-listen graph');
+  assert.equal(neighbors.some(n => n.partnerRecordingId === 'rec-organic-mate' && n.sessionCount === 2), true, 'organic sessions must build co-listen pair');
+  store.close();
+});
+
+test('Case 25 (7.3.0 Honest Exploration & Real CLAP MMR): Never fakes explore from core pool, and spreads acoustic diversity via MMR', async () => {
+  const store = new RecommendationsStore(':memory:');
+  // Only same-artist tracks -> ZERO qualified exploration candidates!
+  const sameArtistOnly = Array.from({ length: 6 }, (_, i) =>
+    makeLocalTrack(`loc-same-${i}`, `同艺人曲 ${i}`, '陈奕迅', `专辑 ${i}`, 230_000, 2006),
+  );
+  const service = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'mousa:owner',
+    localCatalog: createFakeLocalCatalog(sameArtistOnly),
+    now: () => Date.UTC(2026, 11, 13, 6, 0, 0),
+  });
+  await seedPrivateHeart(service, { sourceEntityId: 'loc-eason-seed', title: '富士山下', artists: ['陈奕迅'], year: 2006 });
+
+  const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
+  assert.equal(issue.status, 'ready');
+  assert.equal(issue.tierCounts.explore, 0, 'MUST NEVER re-label core tracks as explore when qualified exploration is empty!');
+  assert.ok(
+    issue.degradationReasons?.includes('qualified_exploration_insufficient'),
+    'must report honest degradation reason qualified_exploration_insufficient',
+  );
+  store.close();
+});
+
+test('Case 26 (7.3.0 Cold-Start Stratified Local Exploration): 0-heart new member (Matt) gets stratified local exploration instead of dead empty screen', async () => {
+  const store = new RecommendationsStore(':memory:');
+  const diverseLocal: LocalCatalogCandidateTrack[] = [
+    makeLocalTrack('loc-cs-1', '海阔天空', 'BEYOND', '乐与怒', 320_000, 1993),
+    makeLocalTrack('loc-cs-2', 'Blue in Green', 'Miles Davis', 'Kind of Blue', 327_000, 1959),
+    makeLocalTrack('loc-cs-3', 'First Love', '宇多田ヒカル', 'First Love', 257_000, 1999),
+    makeLocalTrack('loc-cs-4', 'Hotel California', 'Eagles', 'Hotel California', 391_000, 1976),
+    makeLocalTrack('loc-cs-5', '夜曲', '周杰伦', '十一月的萧邦', 226_000, 2005),
+    makeLocalTrack('loc-cs-6', 'Clair de Lune', 'Claude Debussy', 'Suite bergamasque', 300_000, 1990),
+  ];
+
+  const mattService = new MousaDaily35Service({
+    store,
+    getAccountDomain: () => 'member:matt-cold-start',
+    localCatalog: createFakeLocalCatalog(diverseLocal),
+    now: () => Date.UTC(2026, 11, 13, 6, 0, 0),
+  });
+
+  const issue = await mattService.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'mobile' });
+  assert.equal(issue.status, 'ready');
+  assert.equal(issue.seedCount, 0);
+  assert.equal(issue.items.length, 6);
+  assert.ok(issue.degradationReasons?.includes('cold_start_stratified_exploration'));
+  assert.ok(issue.items.every(it => it.slotTier === 'explore'));
+  store.close();
 });

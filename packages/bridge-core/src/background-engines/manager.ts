@@ -648,16 +648,21 @@ export class BackgroundEngineManager {
         this.acousticPausedByUser = false;
         this.stopYieldWatchTimer();
         if (this.activeWorker) {
+          const worker = this.activeWorker;
           if (this.acousticTaskState === 'paused' || this.acousticYieldPaused) {
-            this.activeWorker.kill('SIGCONT');
+            worker.kill('SIGCONT');
           }
           this.acousticYieldPaused = false;
-          this.activeWorker.kill('SIGTERM');
+          // 7.3.0: Send SIGTERM so the native Swift worker commits in-flight tracks & publishes partial progress cleanly
+          worker.kill('SIGTERM');
+          worker.once('close', () => {
+            void this.probes.reloadAudioIndex?.();
+          });
           this.activeWorker = null;
           this.acousticTaskState = 'idle';
-          this.acousticDetail = '已停止声学索引任务';
+          this.acousticDetail = '已停止声学索引任务（已完成曲目已自动保存）';
           this.emitChanged(true);
-          return { ok: true, message: '已停止声学索引' };
+          return { ok: true, message: '已停止声学索引并保存进度' };
         }
         return { ok: true, message: '声学索引未在运行' };
       }
@@ -912,7 +917,12 @@ export class BackgroundEngineManager {
       return { started: false, pendingCount, message: '未找到内置原生 mousa-acoustic-worker 二进制' };
     }
 
-    const workers = this.getEffectiveWorkerCount();
+    const rawWorkers = this.getEffectiveWorkerCount();
+    // 7.3.0: Keep acoustic CoreML decode/inference concurrency gently bounded in balanced/idle_only modes
+    // (<= 2 workers on <= 12-core Macs such as M2 Max; turbo mode still honors full user-selected cores).
+    const workers = this.policy.mode === 'turbo'
+      ? rawWorkers
+      : Math.min(rawWorkers, HOST_HW.hostCpuCores <= 12 ? 2 : 4);
     const args = [
       '--index-incremental',
       ...(params?.tracks ? ['--track-ids-stdin'] : []),

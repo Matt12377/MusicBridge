@@ -49,6 +49,7 @@ export interface MobileDaily35Port {
 
 const HEARTS_PATH = '/mobile/v1/mousa/hearts';
 const HEARTS_TOGGLE_PATH = '/mobile/v1/mousa/hearts/toggle';
+const HEARTS_SET_PATH = '/mobile/v1/mousa/hearts/set';
 const DAILY35_PATH = '/mobile/v1/mousa/daily-35';
 const DAILY35_FEEDBACK_PATH = '/mobile/v1/mousa/daily-35/feedback';
 const RENEW_PATH = DAILY35_PATH + '/renew';
@@ -61,7 +62,7 @@ export function isMobileDaily35Request(method: string, pathname: string): boolea
     return pathname === '/mobile/v1/mousa/member' || pathname === '/mobile/v1/mousa/browse' || pathname === HEARTS_PATH || pathname === DAILY35_PATH || pathname === PROFILE_PATH || pathname === RESOLVE_TRACK_PATH;
   }
   if (method === 'POST') {
-    return pathname === '/mobile/v1/mousa/member' || pathname === '/mobile/v1/mousa/lyrics-version' || pathname === '/mobile/v1/mousa/listening-action' || pathname === HEARTS_TOGGLE_PATH || pathname === DAILY35_FEEDBACK_PATH || pathname === RENEW_PATH || pathname === SYNC_PATH;
+    return pathname === '/mobile/v1/mousa/member' || pathname === '/mobile/v1/mousa/lyrics-version' || pathname === '/mobile/v1/mousa/listening-action' || pathname === HEARTS_TOGGLE_PATH || pathname === HEARTS_SET_PATH || pathname === DAILY35_FEEDBACK_PATH || pathname === RENEW_PATH || pathname === SYNC_PATH;
   }
   return false;
 }
@@ -291,7 +292,7 @@ export function createMobileDaily35Backend(options: {
         return encodeJsonReply(200, resolved.track as unknown as MobileJsonValue, combinedBeforeSend);
       }
 
-      if (input.method === 'POST' && input.path === HEARTS_TOGGLE_PATH) {
+      if (input.method === 'POST' && (input.path === HEARTS_TOGGLE_PATH || input.path === HEARTS_SET_PATH)) {
         const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS);
         if (!parsed.ok) throw new MobileServiceError(400, 'INVALID_REQUEST');
         const toggleValue: unknown = parsed.value;
@@ -324,7 +325,8 @@ export function createMobileDaily35Backend(options: {
           }
           events.push({
             ...ev,
-            deviceId: ev.deviceId ?? principal.deviceId,
+            // 服务端认证主体强制覆盖设备归属，客户端不可伪造 deviceId
+            deviceId: principal.deviceId,
             ...(ev.idempotencyKey ? {} : idemHeader ? { idempotencyKey: `${idemHeader}:${idx}` } : {}),
           });
         }

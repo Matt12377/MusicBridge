@@ -259,9 +259,33 @@ export class RecommendationsStore {
         language_confidence REAL,
         updated_at INTEGER NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS recommendations_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS recording_aliases (
+        alias_id TEXT PRIMARY KEY,
+        recording_id TEXT NOT NULL,
+        source_kind TEXT,
+        source_entity_id TEXT,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_recording_aliases_rec
+        ON recording_aliases(recording_id);
     `);
     this.ensureColumn('recording_identities', 'genre_meta_json', 'TEXT');
     this.ensureColumn('recording_sources', 'cue_segment_json', 'TEXT');
+    this.ensureColumn('daily35_issues', 'policy_version', 'TEXT');
+    this.ensureColumn('daily35_issues', 'degradation_reasons_json', 'TEXT');
+    this.ensureColumn('daily35_items', 'familiarity', 'TEXT');
+    this.ensureColumn('daily35_items', 'analysis_state', 'TEXT');
+    this.ensureColumn('taste_events', 'session_id', 'TEXT');
+    this.ensureColumn('taste_events', 'canonical_recording_id', 'TEXT');
+    this.ensureColumn('taste_events', 'is_backup_replacement', 'INTEGER');
+    this.ensureColumn('taste_events', 'playback_end_reason', 'TEXT');
   }
 
   private ensureColumn(table: string, column: string, sqlType: string): void {
@@ -272,9 +296,10 @@ export class RecommendationsStore {
   }
 
   /**
-   * Audit #20: Safely migrate legacy nickname-scoped ledger rows (`netease:<displayName>`)
-   * into the stable private account domain (`netease:aid:<hash>`).
-   * Preserves any existing target rows cleanly without overwriting or merging ambiguous fallback keys.
+   * 冲突安全的账号域迁移：
+   * - heart_ledger 冲突时优先保留 state='active'、最早 first_observed_at 与最新 updated_at，绝不静默丢弃活跃红心；
+   * - daily35_issues 冲突时优先保留更高 revision 或更新的日榜；
+   * - taste_events / blocked_recordings 无损迁移。
    */
   migrateAccountDomain(
     fromDomain: string,
@@ -287,9 +312,50 @@ export class RecommendationsStore {
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const hRes = this.db
-        .prepare('UPDATE OR IGNORE heart_ledger SET account_domain = ? WHERE account_domain = ?')
-        .run(dst, src);
+      const srcHearts = this.db
+        .prepare(`
+          SELECT recording_id, source_kind, source_entity_id, entity_level, state,
+                 source_liked_at, first_observed_at, updated_at, idempotency_key
+          FROM heart_ledger WHERE account_domain = ?
+        `)
+        .all(src) as Array<{
+          recording_id: string;
+          source_kind: string;
+          source_entity_id: string;
+          entity_level: string;
+          state: string;
+          source_liked_at: number | null;
+          first_observed_at: number;
+          updated_at: number;
+          idempotency_key: string | null;
+        }>;
+      const upsertHeart = this.db.prepare(`
+        INSERT INTO heart_ledger (
+          account_domain, recording_id, source_kind, source_entity_id, entity_level,
+          state, source_liked_at, first_observed_at, updated_at, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_domain, recording_id, source_kind, source_entity_id, entity_level) DO UPDATE SET
+          state = CASE WHEN heart_ledger.state = 'active' OR excluded.state = 'active' THEN 'active' ELSE 'removed' END,
+          source_liked_at = COALESCE(heart_ledger.source_liked_at, excluded.source_liked_at),
+          first_observed_at = MIN(heart_ledger.first_observed_at, excluded.first_observed_at),
+          updated_at = MAX(heart_ledger.updated_at, excluded.updated_at)
+      `);
+      let heartsMoved = 0;
+      for (const h of srcHearts) {
+        upsertHeart.run(
+          dst,
+          h.recording_id,
+          h.source_kind,
+          h.source_entity_id,
+          h.entity_level,
+          h.state,
+          h.source_liked_at,
+          h.first_observed_at,
+          h.updated_at,
+          h.idempotency_key ? `mig:${h.idempotency_key}` : null,
+        );
+        heartsMoved += 1;
+      }
       this.db.prepare('DELETE FROM heart_ledger WHERE account_domain = ?').run(src);
 
       const iRes = this.db
@@ -309,7 +375,7 @@ export class RecommendationsStore {
 
       this.db.exec('COMMIT');
       return {
-        heartsMoved: Number(hRes.changes ?? 0),
+        heartsMoved,
         issuesMoved: Number(iRes.changes ?? 0),
         eventsMoved: Number(eRes.changes ?? 0),
         blocksMoved: Number(bRes.changes ?? 0),
@@ -318,6 +384,87 @@ export class RecommendationsStore {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  /**
+   * 一次性幂等迁移：将主机 Owner 库中遗留的平台/本地账号域（`netease:*` / `local-default`）
+   * 全部无损归属至稳定 Mousa 身份（`mousa:owner`，即 Mayers 账号），绝不触碰任何 `member:*` 分区。
+   */
+  getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM recommendations_meta WHERE key = ?').get(key) as { value?: string } | undefined;
+    return typeof row?.value === 'string' ? row.value : null;
+  }
+
+  migrateOwnerLegacyDomainsToStable(targetDomain = 'mousa:owner', nowMs = Date.now()): {
+    migratedDomains: string[];
+    heartsMoved: number;
+    issuesMoved: number;
+    eventsMoved: number;
+    blocksMoved: number;
+  } {
+    const dst = targetDomain.trim() || 'mousa:owner';
+    const domainRows = this.db
+      .prepare(`
+        SELECT DISTINCT account_domain FROM heart_ledger
+        UNION SELECT DISTINCT account_domain FROM daily35_issues
+        UNION SELECT DISTINCT account_domain FROM taste_events
+        UNION SELECT DISTINCT account_domain FROM blocked_recordings
+      `)
+      .all() as Array<{ account_domain: string }>;
+    const legacyDomains = domainRows
+      .map(r => r.account_domain)
+      .filter(d =>
+        d !== dst
+        && !d.startsWith('member:')
+        && (d === 'local-default' || d.startsWith('netease:')),
+      )
+      .sort();
+
+    if (legacyDomains.length === 0) {
+      const existingMeta = this.db
+        .prepare("SELECT value FROM recommendations_meta WHERE key = 'owner_identity_v730'")
+        .get();
+      if (!existingMeta) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO recommendations_meta(key, value, updated_at) VALUES('owner_identity_v730', ?, ?)")
+          .run(JSON.stringify({ targetDomain: dst, migratedDomains: [], heartsMoved: 0, migratedAt: nowMs }), nowMs);
+      }
+      return { migratedDomains: [], heartsMoved: 0, issuesMoved: 0, eventsMoved: 0, blocksMoved: 0 };
+    }
+
+    let heartsMoved = 0;
+    let issuesMoved = 0;
+    let eventsMoved = 0;
+    let blocksMoved = 0;
+    for (const src of legacyDomains) {
+      const moved = this.migrateAccountDomain(src, dst);
+      heartsMoved += moved.heartsMoved;
+      issuesMoved += moved.issuesMoved;
+      eventsMoved += moved.eventsMoved;
+      blocksMoved += moved.blocksMoved;
+    }
+    this.db
+      .prepare("INSERT OR REPLACE INTO recommendations_meta(key, value, updated_at) VALUES('owner_identity_v730', ?, ?)")
+      .run(
+        JSON.stringify({
+          targetDomain: dst,
+          migratedDomains: legacyDomains,
+          heartsMoved,
+          issuesMoved,
+          eventsMoved,
+          blocksMoved,
+          migratedAt: nowMs,
+        }),
+        nowMs,
+      );
+    return { migratedDomains: legacyDomains, heartsMoved, issuesMoved, eventsMoved, blocksMoved };
+  }
+
+  resolveCanonicalRecordingId(recordingId: string): string {
+    const alias = this.db
+      .prepare('SELECT recording_id FROM recording_aliases WHERE alias_id = ? LIMIT 1')
+      .get(recordingId) as { recording_id: string } | undefined;
+    return alias?.recording_id ?? recordingId;
   }
 
   close(): void {
@@ -344,14 +491,27 @@ export class RecommendationsStore {
     source: MousaRecordingSourceRef;
     nowMs: number;
   }): MousaRecordingSummary {
-    let resolvedRecordingId = input.recordingId;
-    // 同一已绑定音源沿用原录音 ID。索引换版和补语种不生成平行的红心历史。
-    if (!resolvedRecordingId || input.source.sourceKind === 'local') {
-      const knownSource = this.db
-        .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
-        .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;
-      if (knownSource?.recording_id) {
-        resolvedRecordingId = knownSource.recording_id;
+    let resolvedRecordingId = input.recordingId ? this.resolveCanonicalRecordingId(input.recordingId) : undefined;
+    // 同一已绑定音源沿用原稳定录音 ID：补齐元数据/精准时长/换版绝不拆裂既有红心与收听历史。
+    const knownSource = this.db
+      .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
+      .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;
+    if (knownSource?.recording_id) {
+      resolvedRecordingId = this.resolveCanonicalRecordingId(knownSource.recording_id);
+    }
+
+    const computedHashIdentity = computeRecordingIdentity({
+      title: input.title,
+      artists: input.artists,
+      ...(input.album !== undefined ? { album: input.album } : {}),
+      ...(input.version !== undefined ? { version: input.version } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.explicitLanguage !== undefined ? { explicitLanguage: input.explicitLanguage } : {}),
+    });
+    if (!resolvedRecordingId) {
+      const aliased = this.resolveCanonicalRecordingId(computedHashIdentity.recordingId);
+      if (aliased !== computedHashIdentity.recordingId) {
+        resolvedRecordingId = aliased;
       }
     }
 
@@ -364,6 +524,20 @@ export class RecommendationsStore {
       ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
       ...(input.explicitLanguage !== undefined ? { explicitLanguage: input.explicitLanguage } : {}),
     });
+    if (computedHashIdentity.recordingId !== identity.recordingId) {
+      this.db
+        .prepare(`
+          INSERT OR IGNORE INTO recording_aliases (alias_id, recording_id, source_kind, source_entity_id, created_at)
+          VALUES (?, ?, ?, ?, ?)
+        `)
+        .run(
+          computedHashIdentity.recordingId,
+          identity.recordingId,
+          input.source.sourceKind,
+          input.source.sourceEntityId,
+          input.nowMs,
+        );
+    }
 
     const existing = this.db
       .prepare('SELECT album, year, duration_ms, language, language_source, artwork_url FROM recording_identities WHERE recording_id = ?')
@@ -993,7 +1167,7 @@ export class RecommendationsStore {
     const row = this.db
       .prepare(`
         SELECT issue_id, account_domain, recommendation_date, time_zone, revision,
-               status, seed_count, target_count, index_version, generated_at
+               status, seed_count, target_count, index_version, policy_version, degradation_reasons_json, generated_at
         FROM daily35_issues
         WHERE account_domain = ? AND recommendation_date = ?
       `)
@@ -1008,6 +1182,8 @@ export class RecommendationsStore {
           seed_count: number;
           target_count: number;
           index_version: string | null;
+          policy_version: string | null;
+          degradation_reasons_json: string | null;
           generated_at: number;
         }
       | undefined;
@@ -1019,7 +1195,7 @@ export class RecommendationsStore {
     const row = this.db
       .prepare(`
         SELECT issue_id, account_domain, recommendation_date, time_zone, revision,
-               status, seed_count, target_count, index_version, generated_at
+               status, seed_count, target_count, index_version, policy_version, degradation_reasons_json, generated_at
         FROM daily35_issues
         WHERE account_domain = ?
         ORDER BY recommendation_date DESC, generated_at DESC
@@ -1036,6 +1212,8 @@ export class RecommendationsStore {
           seed_count: number;
           target_count: number;
           index_version: string | null;
+          policy_version: string | null;
+          degradation_reasons_json: string | null;
           generated_at: number;
         }
       | undefined;
@@ -1053,12 +1231,15 @@ export class RecommendationsStore {
     seed_count: number;
     target_count: number;
     index_version: string | null;
+    policy_version: string | null;
+    degradation_reasons_json: string | null;
     generated_at: number;
   }): MousaDaily35Issue {
     const itemRows = this.db
       .prepare(`
         SELECT slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
-               recall_channels_json, reason_text, evidence_tags_json, replaced_count
+               recall_channels_json, reason_text, evidence_tags_json, replaced_count,
+               familiarity, analysis_state
         FROM daily35_items
         WHERE issue_id = ?
         ORDER BY slot_index ASC
@@ -1073,10 +1254,13 @@ export class RecommendationsStore {
         reason_text: string;
         evidence_tags_json: string | null;
         replaced_count: number;
+        familiarity: string | null;
+        analysis_state: string | null;
       }>;
 
     const items: MousaDaily35Item[] = [];
     const tierCounts = { core: 0, adjacent: 0, explore: 0 };
+    const familiarityCounts = { unheard: 0, heardUnhearted: 0 };
     for (const itemRow of itemRows) {
       const recording = this.getRecordingSummary(itemRow.recording_id);
       if (!recording) continue;
@@ -1084,6 +1268,16 @@ export class RecommendationsStore {
       const tier = itemRow.slot_tier as MousaDaily35SlotTier;
       tierCounts[tier] += 1;
       const evidenceTags = safeJsonParse<string[] | undefined>(itemRow.evidence_tags_json, undefined);
+      const familiarity =
+        itemRow.familiarity === 'unheard_in_mousa' || itemRow.familiarity === 'heard_unhearted' || itemRow.familiarity === 'long_unheard'
+          ? itemRow.familiarity
+          : undefined;
+      if (familiarity === 'unheard_in_mousa') familiarityCounts.unheard += 1;
+      else if (familiarity === 'heard_unhearted' || familiarity === 'long_unheard') familiarityCounts.heardUnhearted += 1;
+      const analysisState =
+        itemRow.analysis_state === 'current' || itemRow.analysis_state === 'metadata_only'
+          ? itemRow.analysis_state
+          : undefined;
       items.push({
         slotIndex: itemRow.slot_index,
         recording,
@@ -1096,8 +1290,11 @@ export class RecommendationsStore {
         activeHeartSources: heartState.activeSources,
         replacedCount: itemRow.replaced_count,
         ...(evidenceTags?.length ? { evidenceTags } : {}),
+        ...(familiarity ? { familiarity } : {}),
+        ...(analysisState ? { analysisState } : {}),
       });
     }
+    const degradationReasons = safeJsonParse<string[] | undefined>(row.degradation_reasons_json, undefined);
 
     return {
       issueId: row.issue_id,
@@ -1110,6 +1307,9 @@ export class RecommendationsStore {
       targetCount: row.target_count,
       generatedAt: row.generated_at,
       ...(row.index_version ? { indexVersion: row.index_version } : {}),
+      ...(row.policy_version ? { policyVersion: row.policy_version } : {}),
+      ...(degradationReasons?.length ? { degradationReasons } : {}),
+      ...(familiarityCounts.unheard + familiarityCounts.heardUnhearted > 0 ? { familiarityCounts } : {}),
       tierCounts,
       items,
     };
@@ -1183,6 +1383,8 @@ export class RecommendationsStore {
     seedCount: number;
     targetCount: number;
     indexVersion?: string | undefined;
+    policyVersion?: string | undefined;
+    degradationReasons?: readonly string[] | undefined;
     replaceIfUnindexed?: boolean | undefined;
     replaceExisting?: boolean | undefined;
     generatedAt: number;
@@ -1195,6 +1397,8 @@ export class RecommendationsStore {
       recallChannels: readonly MousaDaily35RecallChannel[];
       reasonText: string;
       evidenceTags?: readonly string[] | undefined;
+      familiarity?: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard' | undefined;
+      analysisState?: 'current' | 'metadata_only' | undefined;
     }[];
     backupPool: readonly BackupCandidateRecord[];
   }): MousaDaily35Issue {
@@ -1208,6 +1412,7 @@ export class RecommendationsStore {
       let effectiveIssueId = input.issueId;
       let nextRevision = 1;
       let upgradingInPlace = false;
+      const degradationJson = input.degradationReasons?.length ? JSON.stringify([...input.degradationReasons]) : null;
       if (existing) {
         if (input.replaceExisting || (input.replaceIfUnindexed && !existing.index_version && input.indexVersion)) {
           // Audit #R07: Preserve the EXACT SAME `issue_id` on same-day acoustic index upgrade or explicit user refresh,
@@ -1234,7 +1439,7 @@ export class RecommendationsStore {
             .prepare(`
               UPDATE daily35_issues
               SET time_zone = ?, revision = ?, status = ?, seed_count = ?, target_count = ?,
-                  index_version = ?, updated_at = ?
+                  index_version = ?, policy_version = ?, degradation_reasons_json = ?, updated_at = ?
               WHERE issue_id = ?
             `)
             .run(
@@ -1244,6 +1449,8 @@ export class RecommendationsStore {
               input.seedCount,
               input.targetCount,
               input.indexVersion ?? null,
+              input.policyVersion ?? null,
+              degradationJson,
               input.generatedAt,
               existing.issue_id,
             );
@@ -1258,8 +1465,8 @@ export class RecommendationsStore {
           .prepare(`
             INSERT INTO daily35_issues (
               issue_id, account_domain, recommendation_date, time_zone, revision,
-              status, seed_count, target_count, index_version, generated_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              status, seed_count, target_count, index_version, policy_version, degradation_reasons_json, generated_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `)
           .run(
             effectiveIssueId,
@@ -1271,6 +1478,8 @@ export class RecommendationsStore {
             input.seedCount,
             input.targetCount,
             input.indexVersion ?? null,
+            input.policyVersion ?? null,
+            degradationJson,
             input.generatedAt,
             input.generatedAt,
           );
@@ -1279,8 +1488,8 @@ export class RecommendationsStore {
       const insertItem = this.db.prepare(`
         INSERT INTO daily35_items (
           issue_id, slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
-          recall_channels_json, reason_text, evidence_tags_json, replaced_count, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          recall_channels_json, reason_text, evidence_tags_json, familiarity, analysis_state, replaced_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `);
       for (const item of input.items) {
         insertItem.run(
@@ -1293,6 +1502,8 @@ export class RecommendationsStore {
           JSON.stringify(item.recallChannels),
           item.reasonText,
           item.evidenceTags ? JSON.stringify(item.evidenceTags) : null,
+          item.familiarity ?? null,
+          item.analysisState ?? null,
           input.generatedAt,
         );
       }
@@ -1460,13 +1671,14 @@ export class RecommendationsStore {
           INSERT OR IGNORE INTO taste_events (
             event_id, account_domain, recording_id, issue_id, slot_index, event_type,
             listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
-            interrupt_reason, device_id, idempotency_key, occurred_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            interrupt_reason, device_id, idempotency_key, occurred_at,
+            session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           input.eventId,
           input.accountDomain,
-          input.event.recordingId,
+          this.resolveCanonicalRecordingId(input.event.recordingId),
           input.event.issueId ?? null,
           input.event.slotIndex ?? null,
           input.event.eventType,
@@ -1478,6 +1690,10 @@ export class RecommendationsStore {
           input.event.deviceId ?? null,
           input.event.idempotencyKey ?? null,
           input.event.occurredAt ?? input.nowMs,
+          input.event.sessionId ?? null,
+          input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
+          input.event.isBackupReplacement ? 1 : 0,
+          input.event.playbackEndReason ?? null,
         );
       return { accepted: Number(result.changes) > 0 };
     } catch {
@@ -1604,7 +1820,8 @@ export class RecommendationsStore {
       const genre = r.genre_meta_json
         ? safeJsonParse<{ primaryGenre?: string }>(r.genre_meta_json, {}).primaryGenre
         : undefined;
-      if (r.event_type === 'manual_skip' && (r.listened_ms === null || r.listened_ms < 15_000)) {
+      // D35-11 修复：manual_skip 时长缺失（listened_ms === null）必须视为未知，绝不再按 0 秒秒切扣分！
+      if (r.event_type === 'manual_skip' && r.listened_ms !== null && r.listened_ms < 15_000) {
         recordingFastSkips.add(r.recording_id);
         artistFastSkips.set(r.primary_artist_key, (artistFastSkips.get(r.primary_artist_key) ?? 0) + 1);
         if (genre) genreFastSkips.set(genre, (genreFastSkips.get(genre) ?? 0) + 1);
@@ -1615,6 +1832,63 @@ export class RecommendationsStore {
     }
 
     return { artistFastSkips, genreFastSkips, genrePositiveListens, recordingFastSkips };
+  }
+
+  /** 返回当前成员在 Mousa 中有过有效收听或回听记录的录音及其最近收听时间（用于熟悉度独立控制）。 */
+  getHeardRecordingsMap(accountDomain: string): Map<string, { lastHeardAt: number; count: number }> {
+    const rows = this.db
+      .prepare(`
+        SELECT recording_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt
+        FROM taste_events
+        WHERE account_domain = ?
+          AND exclude_from_learning = 0
+          AND event_type IN ('effective_listen', 'replay')
+        GROUP BY recording_id
+      `)
+      .all(accountDomain) as Array<{ recording_id: string; last_at: number; cnt: number }>;
+    const map = new Map<string, { lastHeardAt: number; count: number }>();
+    for (const r of rows) {
+      map.set(r.recording_id, { lastHeardAt: r.last_at, count: r.cnt });
+    }
+    return map;
+  }
+
+  /** 返回当前成员按时间排序的有意义听歌事件（严格按成员隔离，用于个人属性偏好与私人共同收听关系计算）。 */
+  getPersonalBehaviorEvents(accountDomain: string, cutoffMs: number, limit = 2000): Array<{
+    recordingId: string;
+    eventType: string;
+    playbackOrigin: string;
+    listenedMs: number | null;
+    occurredAt: number;
+    sessionId: string | null;
+  }> {
+    const rows = this.db
+      .prepare(`
+        SELECT recording_id, event_type, playback_origin, listened_ms, occurred_at, session_id
+        FROM taste_events
+        WHERE account_domain = ?
+          AND exclude_from_learning = 0
+          AND occurred_at >= ?
+          AND event_type IN ('effective_listen', 'replay', 'heart', 'manual_skip', 'play_start')
+        ORDER BY occurred_at ASC
+        LIMIT ?
+      `)
+      .all(accountDomain, cutoffMs, limit) as Array<{
+        recording_id: string;
+        event_type: string;
+        playback_origin: string;
+        listened_ms: number | null;
+        occurred_at: number;
+        session_id: string | null;
+      }>;
+    return rows.map(r => ({
+      recordingId: r.recording_id,
+      eventType: r.event_type,
+      playbackOrigin: r.playback_origin,
+      listenedMs: r.listened_ms,
+      occurredAt: r.occurred_at,
+      sessionId: r.session_id,
+    }));
   }
 
   getProfileSummary(

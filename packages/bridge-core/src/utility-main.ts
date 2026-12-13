@@ -405,9 +405,7 @@ async function dispatch(
     case 'mousaDaily35.heartsToggle': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '红心歌单服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['mousaDaily35.heartsToggle'];
-      return runtime.mousaDaily35.toggleHeart(p, {
-        propagateToUpstream: p.sourceKind === 'netease' || (p.liked === false && p.clearAllSources === true),
-      });
+      return runtime.mousaDaily35.toggleHeart(p);
     }
     case 'mousaDaily35.heartsSync': {
       if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '红心歌单服务未就绪', { httpStatus: 503 });

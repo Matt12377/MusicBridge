@@ -22,7 +22,9 @@ import type { NeteasePort } from '../netease/types.js';
 import { BridgeError } from '../shared/errors.js';
 import type { LocalCatalogRecallPort } from './local-catalog-reader.js';
 import { buildLocalChannelPlaylist } from './local-channel-recommender.js';
+import { buildPersonalTasteModel } from './personal-taste.js';
 import { generateDaily35Plan, type AudioIndexPort } from './recommender.js';
+import { DEFAULT_DAILY35_POLICY } from './reranker.js';
 import { RecommendationsStore } from './store.js';
 
 export const DEFAULT_DAILY35_TIME_ZONE = 'Asia/Shanghai';
@@ -94,34 +96,23 @@ export class MousaDaily35Service {
   private readonly store: RecommendationsStore;
   private readonly getAccountDomain: () => string;
   private readonly ensureAccountIdentity: (() => Promise<void>) | undefined;
-  private readonly netease: NeteasePort | undefined;
-  private readonly localFavorites: LocalFavoriteRepository | undefined;
-  private readonly getMobileFavoritesSnapshot: ((accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>) | undefined;
   private readonly localCatalog: LocalCatalogRecallPort | undefined;
   private readonly audioIndex: AudioIndexPort | undefined;
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
-  private readonly neteaseRecallBudgetMs: number | undefined;
-  private readonly neteasePerCallTimeoutMs: number | undefined;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
   private readonly inFlightIssues = new Map<string, Promise<MousaDaily35Issue>>();
-  private readonly lastSyncedAt = new Map<string, number>();
 
   constructor(options: MousaDaily35ServiceOptions) {
     this.store = options.store;
     this.getAccountDomain = options.getAccountDomain;
     this.ensureAccountIdentity = options.ensureAccountIdentity;
-    this.netease = options.netease;
-    this.localFavorites = options.localFavorites;
-    this.getMobileFavoritesSnapshot = options.getMobileFavoritesSnapshot;
     this.localCatalog = options.localCatalog;
     this.audioIndex = options.audioIndex;
     this.allowDesktopCueSegments = options.allowDesktopCueSegments ?? false;
     this.now = options.now ?? (() => Date.now());
-    this.neteaseRecallBudgetMs = options.neteaseRecallBudgetMs;
-    this.neteasePerCallTimeoutMs = options.neteasePerCallTimeoutMs;
   }
 
   /**
@@ -185,7 +176,10 @@ export class MousaDaily35Service {
         adaptedItems.push({
           ...pick,
           slotIndex: item.slotIndex,
-          slotTier: item.slotTier,
+          // 保留备用曲真实分组，同时记录原主单槽位录音 ID 与替补标识，确保手机端反馈归因到实际播放录音。
+          slotTier: pick.slotTier,
+          canonicalRecordingId: item.recording.recordingId,
+          isBackupReplacement: true,
         });
       }
     }
@@ -206,7 +200,7 @@ export class MousaDaily35Service {
 
   private resolveAccountDomain(override?: string): string {
     const domain = (override ?? this.getAccountDomain()).trim();
-    return domain || 'local-default';
+    return domain || 'mousa:owner';
   }
 
   private async resolveAccountDomainReady(override?: string): Promise<string> {
@@ -222,185 +216,17 @@ export class MousaDaily35Service {
     return domain;
   }
 
+  /**
+   * D35-05：已彻底切断网易云/Roon 外部红心双向同步。
+   * 保留方法签名以兼容旧客户端与 IPC 调用，直接返回当前 Mousa 私人红心总数，绝不拉取或覆盖平台红心。
+   */
   async syncExternalHearts(options: { accountDomain?: string | undefined; force?: boolean | undefined } = {}): Promise<{ synced: number; totalActive: number }> {
-    // Audit D08: Resolve stable account identity FIRST; never read or write a shared pending-identity partition!
     const accountDomain = await this.resolveAccountDomainReady(options.accountDomain);
     if (accountDomain === 'netease:pending-identity') {
       return { synced: 0, totalActive: 0 };
     }
-    const nowMs = this.now();
-    const last = this.lastSyncedAt.get(accountDomain) ?? 0;
-    if (!options.force && nowMs - last < 60_000) {
-      const page = this.store.listAggregatedHearts({ accountDomain, offset: 0, limit: 1 });
-      return { synced: 0, totalActive: page.total };
-    }
-
-    let synced = 0;
-
-    // 1. 同步网易云红心歌单（完整翻页直至遍历结束；若未证明遍历完严禁执行取消红心对账）
-    const MAX_SYNC_PAGES = 1000;
-    if (this.netease?.configured) {
-      try {
-        const activeMap = new Map<string, string>();
-        let offset = 0;
-        const limit = 100;
-        let completedAllPages = false;
-        for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES; pageIndex += 1) {
-          const page = await this.netease.getLikedTracks({ offset, limit });
-          for (const track of page.items) {
-            const rec = this.store.upsertRecordingWithSource({
-              title: track.title,
-              artists: track.artists,
-              album: track.album,
-              durationMs: track.durationMs,
-              version: track.version,
-              artworkUrl: track.artworkUrl,
-              source: {
-                sourceKind: 'netease',
-                sourceEntityId: track.id,
-                playable: true,
-                ...(track.artworkUrl ? { artworkUrl: track.artworkUrl } : {}),
-                trackId: track.id,
-              },
-              nowMs,
-            });
-            activeMap.set(track.id, rec.recordingId);
-          }
-          if (!page.hasMore) {
-            completedAllPages = true;
-            break;
-          }
-          if (page.items.length === 0) {
-            // 提供方宣称仍有下一页但返回空页：视为未完整遍历，避免误删尾部红心
-            completedAllPages = false;
-            break;
-          }
-          offset += page.items.length;
-        }
-        synced += this.store.reconcileSourceSnapshot({
-          accountDomain,
-          sourceKind: 'netease',
-          entityLevel: 'track',
-          activeEntities: activeMap,
-          nowMs,
-          reconcileRemovals: completedAllPages,
-        });
-      } catch {
-        // 网易云离线或未登录时保留已有账本，不清空
-      }
-    }
-
-    // 2. 同步桌面端本地/Roon 收藏（严格区分 track 与 album；完整翻页后才允许删除式对账）
-    if (this.localFavorites) {
-      try {
-        const activeTrackMap = new Map<string, string>();
-        const activeAlbumMap = new Map<string, string>();
-        let offset = 0;
-        let completedAllPages = false;
-        for (let pageIndex = 0; pageIndex < MAX_SYNC_PAGES; pageIndex += 1) {
-          const page = await this.localFavorites.listFavorites(undefined, { offset, limit: 100 });
-          for (const item of page.items) {
-            if (item.kind !== 'track' && item.kind !== 'album') continue;
-            const rec = this.store.upsertRecordingWithSource({
-              title: item.title,
-              artists: item.artist ? [item.artist] : item.subtitle ? [item.subtitle] : ['未知艺人'],
-              album: item.kind === 'album' ? item.title : item.album,
-              year: item.year,
-              durationMs: item.durationMs,
-              version: item.version,
-              source: {
-                sourceKind: 'roon',
-                sourceEntityId: item.favoriteId,
-                playable: true,
-              },
-              nowMs,
-            });
-            if (item.kind === 'track') {
-              activeTrackMap.set(item.favoriteId, rec.recordingId);
-            } else {
-              activeAlbumMap.set(item.favoriteId, rec.recordingId);
-            }
-          }
-          if (!page.hasMore) {
-            completedAllPages = true;
-            break;
-          }
-          if (page.items.length === 0) {
-            completedAllPages = false;
-            break;
-          }
-          offset += page.items.length;
-        }
-        synced += this.store.reconcileSourceSnapshot({
-          accountDomain,
-          sourceKind: 'roon',
-          entityLevel: 'track',
-          activeEntities: activeTrackMap,
-          nowMs,
-          reconcileRemovals: completedAllPages,
-        });
-        synced += this.store.reconcileSourceSnapshot({
-          accountDomain,
-          sourceKind: 'roon',
-          entityLevel: 'album',
-          activeEntities: activeAlbumMap,
-          nowMs,
-          reconcileRemovals: completedAllPages,
-        });
-      } catch {
-        // 忽略本地收藏读取异常
-      }
-    }
-
-    // 3. 同步移动端加密收藏快照（我的收藏）
-    if (this.getMobileFavoritesSnapshot) {
-      try {
-        const items = await this.getMobileFavoritesSnapshot(accountDomain);
-        const activeMobileTracks = new Map<string, string>();
-        const activeMobileAlbums = new Map<string, string>();
-        for (const item of items) {
-          const rec = this.store.upsertRecordingWithSource({
-            title: item.title,
-            artists: item.artists,
-            album: item.album,
-            durationMs: item.durationMs,
-            artworkUrl: item.artworkUrl,
-            source: {
-              sourceKind: item.sourceKind === 'local' ? 'local' : item.sourceKind === 'netease' ? 'netease' : 'mobile',
-              sourceEntityId: item.sourceEntityId,
-              playable: true,
-              ...(item.artworkUrl ? { artworkUrl: item.artworkUrl } : {}),
-            },
-            nowMs,
-          });
-          if (item.entityLevel === 'track') {
-            activeMobileTracks.set(item.sourceEntityId, rec.recordingId);
-          } else {
-            activeMobileAlbums.set(item.sourceEntityId, rec.recordingId);
-          }
-        }
-        synced += this.store.reconcileSourceSnapshot({
-          accountDomain,
-          sourceKind: 'mobile',
-          entityLevel: 'track',
-          activeEntities: activeMobileTracks,
-          nowMs,
-        });
-        synced += this.store.reconcileSourceSnapshot({
-          accountDomain,
-          sourceKind: 'mobile',
-          entityLevel: 'album',
-          activeEntities: activeMobileAlbums,
-          nowMs,
-        });
-      } catch {
-        // 移动端加密收藏未初始化时跳过
-      }
-    }
-
-    this.lastSyncedAt.set(accountDomain, nowMs);
     const page = this.store.listAggregatedHearts({ accountDomain, offset: 0, limit: 1 });
-    return { synced, totalActive: page.total };
+    return { synced: 0, totalActive: page.total };
   }
 
   async listHearts(options: {
@@ -425,9 +251,6 @@ export class MousaDaily35Service {
         hasMore: false,
         sourceCounts: { netease: 0, local: 0, roon: 0, mobile: 0 },
       };
-    }
-    if (options.autoSync !== false) {
-      await this.syncExternalHearts({ accountDomain });
     }
     const page = this.store.listAggregatedHearts({
       accountDomain,
@@ -566,27 +389,7 @@ export class MousaDaily35Service {
 
     const entityLevel = request.entityLevel ?? 'track';
     const shouldClearAll = !request.liked && request.clearAllSources === true;
-
-    // 收集需要同步到网易云上游的曲目 ID（跨源取消红心时，把该录音关联的活跃网易云红心一并取消）
-    if (options.propagateToUpstream && this.netease?.configured) {
-      const neteaseIdsToSync = new Set<string>();
-      if (request.sourceKind === 'netease') {
-        neteaseIdsToSync.add(request.sourceEntityId);
-      }
-      if (shouldClearAll) {
-        const activeRows = this.store.listActiveHeartSourcesForRecording(accountDomain, summary.recordingId, entityLevel);
-        for (const row of activeRows) {
-          if (row.sourceKind === 'netease') neteaseIdsToSync.add(row.sourceEntityId);
-        }
-      }
-      for (const neteaseId of neteaseIdsToSync) {
-        try {
-          await this.netease.likeTrack(neteaseId, request.liked);
-        } catch {
-          // 网易云上游偶发失败/风控时仍保留 Mousa 红心账本操作，避免手机或桌面红心回弹
-        }
-      }
-    }
+    // D35-05：彻底切断 Mousa 红心向网易云上游 `likeTrack` 回写，私人红心仅操作当前成员的 Mousa 原生账本。
 
     const state = shouldClearAll
       ? this.store.clearAllHeartSourcesForRecording({
@@ -666,7 +469,12 @@ export class MousaDaily35Service {
     const liveIndexVersion = this.audioIndex?.indexVersion;
     const forceRefresh = options.refresh === true;
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
-    const shouldUpgradeUnindexed = Boolean(existing && !existing.indexVersion && liveIndexVersion);
+    const shouldUpgradeUnindexed = Boolean(
+      existing && (
+        (!existing.indexVersion && liveIndexVersion)
+        || existing.policyVersion !== DEFAULT_DAILY35_POLICY.policyVersion
+      ),
+    );
     if (existing && !shouldUpgradeUnindexed && !forceRefresh) {
       return this.enrichIssueArtwork(this.adaptIssueForTargetClient(existing, targetClient));
     }
@@ -680,25 +488,9 @@ export class MousaDaily35Service {
     }
 
     const job = (async (): Promise<MousaDaily35Issue> => {
-      if (!options.skipExternalSync) {
-        let syncTimer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          await Promise.race([
-            this.syncExternalHearts({ accountDomain }).catch(() => undefined),
-            new Promise<void>(resolve => {
-              syncTimer = setTimeout(resolve, 8_000);
-              if (typeof syncTimer === 'object' && syncTimer !== null && 'unref' in syncTimer && typeof syncTimer.unref === 'function') {
-                syncTimer.unref();
-              }
-            }),
-          ]);
-        } finally {
-          if (syncTimer !== undefined) clearTimeout(syncTimer);
-        }
-      }
+      // D35-01 / D35-05：严禁在出榜前触发网易云外部红心同步；完全依赖当前成员的 Mousa 原生红心与收听证据。
       const seeds = this.store.getActiveHeartSeeds(accountDomain);
-      if (seeds.length === 0) {
-        // 无任何红心：不生成空日榜占位（这样当用户点下首颗红心时当天立即出榜！）
+      if (seeds.length === 0 && !this.localCatalog) {
         return {
           issueId: `needs-seed:${recommendationDate}`,
           accountDomain,
@@ -709,6 +501,7 @@ export class MousaDaily35Service {
           seedCount: 0,
           targetCount: MOUSA_DAILY35_TARGET_COUNT,
           generatedAt: nowMs,
+          policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,
           tierCounts: { core: 0, adjacent: 0, explore: 0 },
           items: [],
         };
@@ -734,6 +527,12 @@ export class MousaDaily35Service {
           accountDomain,
           nowMs - 30 * 86_400_000,
         );
+        const heardMap = this.store.getHeardRecordingsMap(accountDomain);
+        const personalEvents = this.store.getPersonalBehaviorEvents(
+          accountDomain,
+          nowMs - 90 * 24 * 3600_000,
+          2000,
+        );
         const refreshRevision = forceRefresh ? (existing ? existing.revision + 1 : 1) : undefined;
 
         const plan = await generateDaily35Plan({
@@ -742,23 +541,37 @@ export class MousaDaily35Service {
           recommendationDate,
           seeds,
           recentActivity,
+          personalEvents,
+          heardMap,
           languageStats,
           granularFeedback,
           blockedIds,
           cooldownIds,
           targetClient,
           allowDesktopCueSegments: this.allowDesktopCueSegments,
-          netease: this.netease,
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
           nowMs,
           ...(refreshRevision !== undefined ? { refreshRevision } : {}),
-          ...(this.neteaseRecallBudgetMs !== undefined ? { neteaseRecallBudgetMs: this.neteaseRecallBudgetMs } : {}),
-          ...(this.neteasePerCallTimeoutMs !== undefined ? { neteasePerCallTimeoutMs: this.neteasePerCallTimeoutMs } : {}),
         });
 
         if (plan.items.length === 0) {
-          // 所有外部与本地候选均不可达时，展示带真实日期的上一期缓存
+          if (seeds.length === 0) {
+            return {
+              issueId: `needs-seed:${recommendationDate}`,
+              accountDomain,
+              recommendationDate,
+              timeZone,
+              revision: 1,
+              status: 'needs_seed',
+              seedCount: 0,
+              targetCount: MOUSA_DAILY35_TARGET_COUNT,
+              generatedAt: nowMs,
+              policyVersion: plan.policyVersion,
+              tierCounts: { core: 0, adjacent: 0, explore: 0 },
+              items: [],
+            };
+          }
           const previous = this.store.getLatestIssue(accountDomain);
           if (previous) {
             return { ...previous, status: 'stale_fallback' };
@@ -773,13 +586,15 @@ export class MousaDaily35Service {
             seedCount: seeds.length,
             targetCount: MOUSA_DAILY35_TARGET_COUNT,
             generatedAt: nowMs,
+            policyVersion: plan.policyVersion,
+            degradationReasons: plan.degradationReasons,
             tierCounts: { core: 0, adjacent: 0, explore: 0 },
             items: [],
           };
         }
 
         return this.store.saveIssue({
-          // Audit #R07: Keep existing issueId on in-place acoustic upgrade or explicit refresh!
+          // Audit #R07: Keep existing issueId on in-place acoustic/policy upgrade or explicit refresh!
           issueId: (shouldUpgradeUnindexed || forceRefresh) && existing ? existing.issueId : `d35:${recommendationDate}:${randomUUID().slice(0, 8)}`,
           accountDomain,
           recommendationDate,
@@ -788,8 +603,10 @@ export class MousaDaily35Service {
           seedCount: seeds.length,
           targetCount: MOUSA_DAILY35_TARGET_COUNT,
           indexVersion: plan.indexVersion,
+          policyVersion: plan.policyVersion,
+          degradationReasons: plan.degradationReasons,
           replaceIfUnindexed: shouldUpgradeUnindexed,
-          replaceExisting: forceRefresh,
+          replaceExisting: forceRefresh || shouldUpgradeUnindexed,
           generatedAt: nowMs,
           items: plan.items,
           backupPool: plan.backupPool,
@@ -836,6 +653,7 @@ export class MousaDaily35Service {
     let deduplicated = 0;
     let latestIssue: MousaDaily35Issue | undefined;
     const replacedSlots = new Set<number>();
+    const acceptedEventIds: string[] = [];
 
     for (const event of options.events) {
       const result = this.store.recordFeedbackEvent({
@@ -844,6 +662,9 @@ export class MousaDaily35Service {
         event,
         nowMs,
       });
+      if (event.idempotencyKey) {
+        acceptedEventIds.push(event.idempotencyKey);
+      }
       if (result.accepted) {
         accepted += 1;
       } else {
@@ -852,9 +673,11 @@ export class MousaDaily35Service {
       }
 
       if (event.eventType === 'dislike_recording') {
+        // 备用曲屏蔽仅屏蔽实际展示/播放的录音，绝不误屏蔽原主单槽位录音
+        const targetRecordingId = this.store.resolveCanonicalRecordingId(event.recordingId);
         const swapped = this.store.blockRecordingAndReplaceSlot({
           accountDomain,
-          recordingId: event.recordingId,
+          recordingId: targetRecordingId,
           recommendationDate,
           nowMs,
         });
@@ -873,6 +696,7 @@ export class MousaDaily35Service {
     return {
       accepted,
       deduplicated,
+      ...(acceptedEventIds.length > 0 ? { acceptedEventIds } : {}),
       ...(adaptedIssue ? { issue: adaptedIssue } : {}),
       ...(replacedSlots.size > 0 ? { replacedSlots: [...replacedSlots].sort((a, b) => a - b) } : {}),
     };
@@ -881,10 +705,10 @@ export class MousaDaily35Service {
   getProfileSummary(accountDomainOverride?: string): MousaTasteProfileSummary {
     const resolvedDomain = this.resolveAccountDomain(accountDomainOverride);
     const accountDomain = resolvedDomain === 'netease:pending-identity' ? '__pending-identity-isolated__' : resolvedDomain;
+    const seeds = this.store.getActiveHeartSeeds(accountDomain);
     let topGenres: Array<{ genre: string; weight: number }> | undefined;
     if (this.audioIndex?.computeSeedGenreWeights) {
       try {
-        const seeds = this.store.getActiveHeartSeeds(accountDomain);
         const weights = this.audioIndex.computeSeedGenreWeights(
           seeds.slice(0, 80).map(s => ({
             recordingId: s.recording.recordingId,
@@ -901,8 +725,56 @@ export class MousaDaily35Service {
         topGenres = undefined;
       }
     }
+    const nowMs = this.now();
+    const personalEvents = this.store.getPersonalBehaviorEvents(accountDomain, nowMs - 90 * 24 * 3600_000, 1500);
+    const taste = buildPersonalTasteModel({
+      seeds,
+      recentEvents: personalEvents,
+      ...(this.audioIndex?.lookupTrackProfile
+        ? {
+            lookupProfile: (recordingId, seed) =>
+              this.audioIndex!.lookupTrackProfile!(
+                seed
+                  ? {
+                      recordingId: seed.recording.recordingId,
+                      title: seed.recording.title,
+                      artists: seed.recording.artists,
+                      ...(seed.recording.album ? { album: seed.recording.album } : {}),
+                    }
+                  : { recordingId, title: '', artists: [] },
+              ),
+          }
+        : {}),
+      nowMs,
+    });
     const stats = this.audioIndex?.getIndexStats?.() ?? null;
-    return this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres, stats);
+    const base = this.store.getProfileSummary(accountDomain, this.audioIndex?.indexVersion, topGenres, stats);
+    return {
+      ...base,
+      policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,
+      ...(taste.clusters.length > 0
+        ? {
+            interestClusters: taste.clusters.map(c => ({
+              id: c.id,
+              label: c.label,
+              seedCount: c.seedCount,
+              recentActivity: c.recentActivity,
+            })),
+          }
+        : {}),
+      ...(taste.attributePreferences.length > 0
+        ? {
+            attributePreferences: taste.attributePreferences.map(p => ({
+              attribute: p.attribute,
+              label: p.label,
+              direction: p.direction,
+              confidence: p.confidence,
+              sampleCount: p.sampleCount,
+            })),
+          }
+        : {}),
+      ...(taste.coListenPairCount > 0 ? { coListenPairCount: taste.coListenPairCount } : {}),
+    };
   }
 
   getLocalChannelPlaylist(options: {
