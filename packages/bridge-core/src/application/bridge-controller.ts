@@ -2274,6 +2274,33 @@ export class BridgeController {
     });
   }
 
+  /**
+   * U2: 用户显式核对播放状态并解除本地未确认/失权锁定（如 SUBMISSION_UNKNOWN 或 OWNERSHIP_LOST）。
+   * 不自动重试或重放旧点播，先尽力停止当前会话，再显式清空 localObservation 并回到 idle，避免永久死锁必须重启 App。
+   */
+  async recoverLocalUnconfirmed(): Promise<BridgeState> {
+    return this.withDisplayReadPriority(() => {
+      this.markLocalStopRequested();
+      this.cancelQueueContext();
+      ++this.commandEpoch;
+      this.owner?.abort.abort();
+      return this.enqueue(async () => {
+        this.cancelNextPreparation();
+        try {
+          await this.stopActive(true);
+        } catch {
+          // 失权或 Roon 已停止时允许直接清理残留锁定态
+        }
+        this.clearActiveResources();
+        this.localObservation = undefined;
+        this.playbackState = 'idle';
+        this.clearPlaybackIssue();
+        this.notifyPlaybackChanged('full');
+        return this.getState();
+      });
+    });
+  }
+
   async pause(target?: import('@music-bridge/contracts').RecordingPlaybackTarget): Promise<BridgeState> {
     return this.enqueueControl(async () => {
       const owner = this.owner;

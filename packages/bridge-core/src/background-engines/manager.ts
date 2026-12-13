@@ -165,6 +165,9 @@ export class BackgroundEngineManager {
   private acousticPausedByUser = false;
   /** BG01: 仅在向子进程下发 SIGSTOP 实际生效后置 true，避免界面虚报“让行”但后台继续推进。 */
   private acousticYieldPaused = false;
+  /** C8: 停止中过渡态，保持 activeWorker 所有权直至子进程确认落盘并退出，防止双并发与伪报成功。 */
+  private acousticStopping = false;
+  private acousticStopKillTimer: ReturnType<typeof setTimeout> | null = null;
   private activeWorker: ChildProcess | null = null;
   private yieldWatchTimer: ReturnType<typeof setInterval> | null = null;
   private transferAbort: AbortController | null = null;
@@ -494,10 +497,10 @@ export class BackgroundEngineManager {
         ...(this.acousticError ? { error: this.acousticError } : {}),
         ...(this.acousticStartedAt ? { startedAt: this.acousticStartedAt } : {}),
         updatedAt: now,
-        canPause: this.acousticTaskState === 'running',
-        canResume: this.acousticTaskState === 'paused',
-        canStart: this.acousticTaskState !== 'running' && this.modelState === 'ready' && workerPresent,
-        canStop: this.acousticTaskState === 'running' || this.acousticTaskState === 'paused',
+        canPause: this.acousticTaskState === 'running' && !this.acousticStopping,
+        canResume: this.acousticTaskState === 'paused' && !this.acousticStopping,
+        canStart: !this.activeWorker && !this.acousticStopping && this.acousticTaskState !== 'running' && this.modelState === 'ready' && workerPresent,
+        canStop: (this.acousticTaskState === 'running' || this.acousticTaskState === 'paused') && !this.acousticStopping,
       },
       this.buildTaskRow('library-scan', '本地曲库扫描', 'Rust 媒体 Worker 增量扫描与 FSEvents 监听', this.probes.getLibraryScanStatus?.(), now),
       this.buildTaskRow('artwork-queue', '专辑封面队列', '内嵌与目录封面压缩缓存队列', this.probes.getArtworkQueueStatus?.(), now),
@@ -648,21 +651,29 @@ export class BackgroundEngineManager {
         this.acousticPausedByUser = false;
         this.stopYieldWatchTimer();
         if (this.activeWorker) {
+          if (this.acousticStopping) {
+            return { ok: true, message: '正在等待声学索引保存进度并退出…' };
+          }
           const worker = this.activeWorker;
+          this.acousticStopping = true;
           if (this.acousticTaskState === 'paused' || this.acousticYieldPaused) {
-            worker.kill('SIGCONT');
+            try { worker.kill('SIGCONT'); } catch { /* ignore */ }
           }
           this.acousticYieldPaused = false;
-          // 7.3.0: Send SIGTERM so the native Swift worker commits in-flight tracks & publishes partial progress cleanly
-          worker.kill('SIGTERM');
-          worker.once('close', () => {
-            void this.probes.reloadAudioIndex?.();
-          });
-          this.activeWorker = null;
-          this.acousticTaskState = 'idle';
-          this.acousticDetail = '已停止声学索引任务（已完成曲目已自动保存）';
+          this.acousticTaskState = 'running';
+          this.acousticDetail = '正在停止声学索引并等待已处理曲目安全落盘…';
+          // C8: 保持 activeWorker 所有权直至 close 确认退出码与 done 回执，不提前清空或误报已保存
+          try { worker.kill('SIGTERM'); } catch { /* ignore */ }
+          if (this.acousticStopKillTimer) clearTimeout(this.acousticStopKillTimer);
+          this.acousticStopKillTimer = setTimeout(() => {
+            if (this.activeWorker === worker && this.acousticStopping) {
+              this.acousticError = '声学索引停止超时未确认落盘，已强制结束并保留上次有效索引';
+              try { worker.kill('SIGKILL'); } catch { /* ignore */ }
+            }
+          }, 15_000);
+          this.acousticStopKillTimer.unref();
           this.emitChanged(true);
-          return { ok: true, message: '已停止声学索引并保存进度' };
+          return { ok: true, message: '已请求停止声学索引，正在等待已处理进度安全保存…' };
         }
         return { ok: true, message: '声学索引未在运行' };
       }
@@ -904,8 +915,12 @@ export class BackgroundEngineManager {
     const pendingCount = snap.acousticModel.pendingTrackCount;
     const bin = this.getWorkerBinaryPath();
 
-    if (this.activeWorker || this.acousticTaskState === 'running' || this.acousticTaskState === 'paused') {
-      return { started: false, pendingCount, message: '声学增量索引已在运行中' };
+    if (this.activeWorker || this.acousticStopping || this.acousticTaskState === 'running' || this.acousticTaskState === 'paused') {
+      return {
+        started: false,
+        pendingCount,
+        message: this.acousticStopping ? '声学索引正在停止并保存进度，请稍候再试' : '声学增量索引已在运行中',
+      };
     }
     if (this.policy.pauseOnAcousticsMeasurement && this.probes.isAcousticsMeasurementActive?.()) {
       return { started: false, pendingCount, message: '听音室声学测量进行中，已暂停启动后台声学索引' };
@@ -952,8 +967,9 @@ export class BackgroundEngineManager {
     this.syncAcousticYieldState();
 
     let buf = '';
+    let doneReceipt: { indexed?: number; total?: number; partial?: boolean } | null = null;
     child.stdout?.on('data', chunk => {
-      if (this.syncAcousticYieldState()) this.emitChanged(true);
+      if (!this.acousticStopping && this.syncAcousticYieldState()) this.emitChanged(true);
       if (this.activeWorker !== child) return;
       buf += String(chunk);
       const lines = buf.split('\n');
@@ -973,6 +989,7 @@ export class BackgroundEngineManager {
             detail?: string;
             message?: string;
             published?: boolean;
+            partial?: boolean;
           };
           if (ev.type === 'progress') {
             const cur = typeof ev.current === 'number' ? ev.current : ev.done;
@@ -980,21 +997,19 @@ export class BackgroundEngineManager {
             if (typeof cur === 'number') this.acousticCurrent = cur;
             if (typeof ev.total === 'number') this.acousticTotal = ev.total;
             if (typeof rate === 'number') this.acousticRatePerSec = Math.round(rate * 10) / 10;
-            if (ev.detail) this.acousticDetail = ev.detail;
-            if (ev.published) void this.probes.reloadAudioIndex?.();
+            if (ev.detail && !this.acousticStopping) this.acousticDetail = ev.detail;
+            if (ev.published && !this.acousticStopping) void this.probes.reloadAudioIndex?.();
             this.emitChanged();
           } else if (ev.type === 'done') {
+            doneReceipt = {
+              ...(typeof ev.indexed === 'number' ? { indexed: ev.indexed } : {}),
+              ...(typeof ev.total === 'number' ? { total: ev.total } : {}),
+              ...(typeof ev.partial === 'boolean' ? { partial: ev.partial } : {}),
+            };
             if (typeof ev.total === 'number') {
               this.acousticCurrent = ev.total;
               this.acousticTotal = ev.total;
             }
-            if (typeof ev.indexed === 'number') {
-              this.acousticDetail = ev.indexed > 0
-                ? `本次增量完成 ${ev.indexed.toLocaleString()} 首并已热重载`
-                : '本批未新增声学索引';
-            }
-            void this.probes.reloadAudioIndex?.();
-            this.emitChanged(true);
           } else if (ev.type === 'error' && ev.message) {
             this.acousticError = ev.message;
             this.emitChanged(true);
@@ -1007,9 +1022,17 @@ export class BackgroundEngineManager {
 
     let errLog = '';
     child.stderr?.on('data', chunk => { errLog += String(chunk).slice(-1000); });
+    const clearStopTimer = () => {
+      if (this.acousticStopKillTimer) {
+        clearTimeout(this.acousticStopKillTimer);
+        this.acousticStopKillTimer = null;
+      }
+    };
     child.on('error', err => {
       if (this.activeWorker !== child) return;
+      clearStopTimer();
       this.activeWorker = null;
+      this.acousticStopping = false;
       this.acousticYieldPaused = false;
       this.stopYieldWatchTimer();
       this.acousticTaskState = 'error';
@@ -1018,16 +1041,37 @@ export class BackgroundEngineManager {
     });
     child.on('close', code => {
       if (this.activeWorker !== child) return;
+      clearStopTimer();
+      const wasStopping = this.acousticStopping;
+      this.acousticStopping = false;
       this.activeWorker = null;
       this.acousticYieldPaused = false;
       this.stopYieldWatchTimer();
-      if (code === 0 && !this.acousticError) {
-        this.acousticTaskState = 'completed';
-        this.acousticDetail ??= '声学索引任务已结束';
+      if (code === 0 && !this.acousticError && doneReceipt !== null) {
+        const indexed = doneReceipt.indexed ?? 0;
+        if (wasStopping || doneReceipt.partial) {
+          this.acousticTaskState = 'idle';
+          this.acousticDetail = indexed > 0
+            ? `已停止声学索引，已安全保存 ${indexed.toLocaleString()} 首并热重载`
+            : '已停止声学索引（本次无新增写入）';
+        } else {
+          this.acousticTaskState = 'completed';
+          this.acousticDetail = indexed > 0
+            ? `本次增量完成 ${indexed.toLocaleString()} 首并已热重载`
+            : '本批未新增声学索引';
+        }
         void this.probes.reloadAudioIndex?.();
-      } else if (this.acousticTaskState !== 'idle') {
+      } else {
+        // C8: 非 0 退出、被强杀或缺少 done 回执时不触发 reloadAudioIndex，保留原有效索引并暴露可重试错误
         this.acousticTaskState = 'error';
-        this.acousticError = errLog.trim() || `mousa-acoustic-worker exited with code ${code}`;
+        this.acousticError = this.acousticError
+          || errLog.trim()
+          || (wasStopping
+            ? `声学索引停止时未能确认落盘（退出码 ${code ?? 'signal'}），已保留原有效索引，可重试`
+            : `mousa-acoustic-worker exited with code ${code ?? 'signal'}`);
+        this.acousticDetail = wasStopping
+          ? '停止保存未获确认，已保留上次有效索引'
+          : '声学索引异常中止，已保留上次有效索引';
       }
       this.emitChanged(true);
     });
@@ -1375,6 +1419,11 @@ export class BackgroundEngineManager {
     this.clearScanCompletionWatcher();
     this.transferAbort?.abort();
     this.stopYieldWatchTimer();
+    if (this.acousticStopKillTimer) {
+      clearTimeout(this.acousticStopKillTimer);
+      this.acousticStopKillTimer = null;
+    }
+    this.acousticStopping = false;
     if (this.activeWorker) {
       if (this.acousticTaskState === 'paused' || this.acousticYieldPaused) {
         try { this.activeWorker.kill('SIGCONT'); } catch { /* ignore */ }

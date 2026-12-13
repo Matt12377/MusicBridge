@@ -2087,6 +2087,7 @@ function isCommandResult(
     case 'playback.pause':
     case 'playback.resume':
     case 'playback.stop':
+    case 'playback.recoverLocalUnconfirmed':
     case 'playback.next':
     case 'playback.previous':
     case 'playback.setMode':

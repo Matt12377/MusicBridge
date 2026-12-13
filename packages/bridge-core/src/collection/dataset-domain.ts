@@ -159,56 +159,97 @@ export type TestDatasetDomain = Omit<DatasetDomain, 'physicalLinks' | 'masterDra
 };
 
 /** 票据跨线程，事务回调留在owner；许可期间没有异步数据库事务或第二读取连接。 */
+export interface DirectoryProbeCursor {
+  queue: Array<{ dir: string; depth: number; checked?: boolean }>;
+}
+
+export interface DirectoryProbeResult {
+  status: 'changed' | 'clean' | 'incomplete' | 'error';
+  cursor: DirectoryProbeCursor | null;
+  inspected: number;
+}
+
 /**
- * 轻量只读 SMB/NAS 目录变更探测（最多检查根目录及 1~2 级子目录 mtime，有界限流、零写库）。
- * 用于在保留 7 天全量复核上限以防扫描回执膨胀的同时，当 SMB 未触发本机 FSEvents 时也能及时发现新增专辑。
+ * 轻量只读 SMB/NAS 目录变更增量探测（广度优先遍历至 6 级子目录，支持跨轮游标续扫、有界限流、零写库）。
+ * - 发现任意目录 mtime 晚于 sinceMs+2s 即刻返回 `changed` 并重置游标；
+ * - 触达单轮限流上限或前台播放打断时返回 `incomplete` 并保留游标，下轮继续向深层/后续目录推进；
+ * - 整棵目录树扫描完成无变更才返回 `clean`；
+ * - 根目录离线或读取失败返回 `error`，不伪装为 `clean`。
  */
+export async function probeDirectoryChangesIncremental(
+  rootPath: string,
+  sinceMs: number,
+  options?: {
+    isQuiet?: () => boolean;
+    maxDirs?: number;
+    maxDepth?: number;
+    cursor?: DirectoryProbeCursor | null;
+  },
+): Promise<DirectoryProbeResult> {
+  const isQuiet = options?.isQuiet ?? (() => true);
+  const maxDirs = Math.max(1, options?.maxDirs ?? 2000);
+  const maxDepth = Math.max(1, Math.min(12, options?.maxDepth ?? 6));
+  if (!isQuiet() || !(sinceMs > 0)) {
+    return { status: 'incomplete', cursor: options?.cursor ?? null, inspected: 0 };
+  }
+  const thresholdMs = sinceMs + 2000;
+  let inspected = 0;
+  const skipName = (name: string) => name.startsWith('.') || name === '@eaDir' || name === '#recycle' || name === '$RECYCLE.BIN';
+
+  const queue: Array<{ dir: string; depth: number; checked?: boolean }> = options?.cursor
+    ? options.cursor.queue.map(item => ({ dir: item.dir, depth: item.depth, ...(item.checked ? { checked: true } : {}) }))
+    : [{ dir: rootPath, depth: 0 }];
+
+  try {
+    while (queue.length > 0) {
+      if (inspected >= maxDirs || !isQuiet()) {
+        return { status: 'incomplete', cursor: { queue }, inspected };
+      }
+      const current = queue.shift()!;
+      if (!current.checked) {
+        inspected++;
+        if (inspected % 32 === 0) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (!isQuiet()) {
+            queue.unshift(current);
+            return { status: 'incomplete', cursor: { queue }, inspected };
+          }
+        }
+        const st = await lstat(current.dir).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+          if (current.depth === 0) return { status: 'error', cursor: null, inspected };
+          continue;
+        }
+        if (st.mtimeMs > thresholdMs) {
+          return { status: 'changed', cursor: null, inspected };
+        }
+      }
+      if (current.depth >= maxDepth) continue;
+      const entries = await readdir(current.dir, { withFileTypes: true }).catch(() => null);
+      if (!entries) {
+        if (current.depth === 0) return { status: 'error', cursor: null, inspected };
+        continue;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (skipName(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        queue.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
+      }
+    }
+    return { status: 'clean', cursor: null, inspected };
+  } catch {
+    return { status: 'error', cursor: null, inspected };
+  }
+}
+
 export async function probeDirectoryChangesSince(
   rootPath: string,
   sinceMs: number,
   isQuiet: () => boolean = () => true,
   maxDirs = 2000,
 ): Promise<boolean> {
-  if (!isQuiet() || !(sinceMs > 0)) return false;
-  const thresholdMs = sinceMs + 2000;
-  let inspected = 0;
-  const skipName = (name: string) => name.startsWith('.') || name === '@eaDir' || name === '#recycle' || name === '$RECYCLE.BIN';
-  try {
-    const rootStat = await lstat(rootPath);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
-    if (rootStat.mtimeMs > thresholdMs) return true;
-    const level1 = await readdir(rootPath, { withFileTypes: true });
-    for (const entry1 of level1) {
-      if (inspected >= maxDirs || !isQuiet()) return false;
-      if (skipName(entry1.name) || entry1.isSymbolicLink() || !entry1.isDirectory()) continue;
-      inspected++;
-      if (inspected % 32 === 0) {
-        await new Promise<void>(resolve => setImmediate(resolve));
-        if (!isQuiet()) return false;
-      }
-      const p1 = path.join(rootPath, entry1.name);
-      const st1 = await lstat(p1).catch(() => null);
-      if (!st1 || st1.isSymbolicLink() || !st1.isDirectory()) continue;
-      if (st1.mtimeMs > thresholdMs) return true;
-      const level2 = await readdir(p1, { withFileTypes: true }).catch(() => null);
-      if (!level2) continue;
-      for (const entry2 of level2) {
-        if (inspected >= maxDirs || !isQuiet()) return false;
-        if (skipName(entry2.name) || entry2.isSymbolicLink() || !entry2.isDirectory()) continue;
-        inspected++;
-        if (inspected % 32 === 0) {
-          await new Promise<void>(resolve => setImmediate(resolve));
-          if (!isQuiet()) return false;
-        }
-        const st2 = await lstat(path.join(p1, entry2.name)).catch(() => null);
-        if (!st2 || st2.isSymbolicLink() || !st2.isDirectory()) continue;
-        if (st2.mtimeMs > thresholdMs) return true;
-      }
-    }
-  } catch {
-    return false;
-  }
-  return false;
+  const result = await probeDirectoryChangesIncremental(rootPath, sinceMs, { isQuiet, maxDirs });
+  return result.status === 'changed';
 }
 
 export function createCollectionRoonProjectionPort(port: DatasetProjectionPort, assertCurrent: () => void): CollectionRoonProjectionPort {
@@ -1252,6 +1293,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   }
   const discoveredAt = new Map<string,number>();
   const probedAt = new Map<string,number>();
+  const probeCursors = new Map<string, DirectoryProbeCursor>();
   async function discoverNewMedia(): Promise<boolean> {
     const quiet = () => !closing && scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive()
       && !desktopWarming && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
@@ -1287,33 +1329,50 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         return 0;
       }
     };
-    const DISCOVERY_INTERVAL_COMPLETED_MS = 7 * 24 * 3600_000;
-    const DISCOVERY_INTERVAL_RETRY_MS = 6 * 3600_000;
-    const DISCOVERY_PROBE_INTERVAL_MS = 30 * 60_000;
-    for (const {root,availability} of [...roots].sort((a,b) => Number(failedRead(b.root.id))-Number(failedRead(a.root.id)))) {
-      if (!quiet()) return false;
-      const previous = last.get(root.id);
-      if (previous && (previous.phase === 'cancelled' || previous.rootRevision !== root.revision
-        || previous.sourceRootId !== root.sourceRootId || (previous.phase === 'failed' && !failedRead(root.id)))) continue;
-      if (root.role !== 'library' || availability !== 'ONLINE' || blocked.has(root.id)) continue;
-      const lastRecordedAt = Math.max(discoveredAt.get(root.id) ?? 0, previous ? lastJobTime(previous.jobId) : 0);
-      const cooldownMs = failedRead(root.id) ? DISCOVERY_INTERVAL_RETRY_MS : DISCOVERY_INTERVAL_COMPLETED_MS;
-      const now = Date.now();
-      const cooldownExpired = !(lastRecordedAt > 0 && now - lastRecordedAt < cooldownMs);
-      if (!cooldownExpired) {
-        // 冷却期内做低成本只读目录 mtime 增量探测（每根最多 30 分钟一次，无改动零写库）；仅确认有真实新增/修改目录时才提前触发增量扫描。
-        if (failedRead(root.id) || now - lastRecordedAt < DISCOVERY_PROBE_INTERVAL_MS
-          || now - (probedAt.get(root.id) ?? 0) < DISCOVERY_PROBE_INTERVAL_MS) continue;
-        probedAt.set(root.id, now);
-        let sourcePath = '';
-        try {
-          const source = collection.sources.root(root.sourceRootId);
-          if (source.authorized) sourcePath = source.path;
-        } catch {
-          sourcePath = '';
+      const DISCOVERY_INTERVAL_COMPLETED_MS = 7 * 24 * 3600_000;
+      const DISCOVERY_INTERVAL_RETRY_MS = 6 * 3600_000;
+      const DISCOVERY_PROBE_INTERVAL_MS = 30 * 60_000;
+      const DISCOVERY_PROBE_RESUME_MS = 2 * 60_000;
+      for (const {root,availability} of [...roots].sort((a,b) => Number(failedRead(b.root.id))-Number(failedRead(a.root.id)))) {
+        if (!quiet()) return false;
+        const previous = last.get(root.id);
+        if (previous && (previous.phase === 'cancelled' || previous.rootRevision !== root.revision
+          || previous.sourceRootId !== root.sourceRootId || (previous.phase === 'failed' && !failedRead(root.id)))) continue;
+        if (root.role !== 'library' || availability !== 'ONLINE' || blocked.has(root.id)) continue;
+        const lastRecordedAt = Math.max(discoveredAt.get(root.id) ?? 0, previous ? lastJobTime(previous.jobId) : 0);
+        const cooldownMs = failedRead(root.id) ? DISCOVERY_INTERVAL_RETRY_MS : DISCOVERY_INTERVAL_COMPLETED_MS;
+        const now = Date.now();
+        const cooldownExpired = !(lastRecordedAt > 0 && now - lastRecordedAt < cooldownMs);
+        if (!cooldownExpired) {
+          // 冷却期内做低成本只读目录 mtime 增量探测（支持深层目录与跨轮游标续扫，无改动零写库）；仅确认有真实新增/修改目录时才提前触发增量扫描。
+          const pendingCursor = probeCursors.get(root.id) ?? null;
+          const minProbeWait = pendingCursor ? DISCOVERY_PROBE_RESUME_MS : DISCOVERY_PROBE_INTERVAL_MS;
+          if (failedRead(root.id) || now - lastRecordedAt < DISCOVERY_PROBE_INTERVAL_MS
+            || now - (probedAt.get(root.id) ?? 0) < minProbeWait) continue;
+          let sourcePath = '';
+          try {
+            const source = collection.sources.root(root.sourceRootId);
+            if (source.authorized) sourcePath = source.path;
+          } catch {
+            sourcePath = '';
+          }
+          if (!sourcePath) continue;
+          const probe = await probeDirectoryChangesIncremental(sourcePath, lastRecordedAt, {
+            isQuiet: quiet,
+            maxDirs: 1500,
+            maxDepth: 6,
+            cursor: pendingCursor,
+          });
+          probedAt.set(root.id, Date.now());
+          if (probe.status === 'incomplete' && probe.cursor) {
+            probeCursors.set(root.id, probe.cursor);
+            continue;
+          }
+          probeCursors.delete(root.id);
+          if (probe.status !== 'changed') continue;
+        } else {
+          probeCursors.delete(root.id);
         }
-        if (!sourcePath || !(await probeDirectoryChangesSince(sourcePath, lastRecordedAt, quiet))) continue;
-      }
       const binding = collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
       if (!binding?.active || binding.rootRevision !== root.revision || binding.sourceRootId !== root.sourceRootId
         || !collection.localCatalog.privateLibraryManagementRootAvailable(root.id)) continue;

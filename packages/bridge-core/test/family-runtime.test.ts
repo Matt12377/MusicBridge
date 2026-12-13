@@ -13,7 +13,8 @@ test('家庭成员独立拥有授权、收藏、红心及推荐反馈，复用�
   const b = root.familyRuntime!(randomUUID());
   assert.equal(root.familyRuntime!(id).runtime, a.runtime);
   assert.throws(() => root.familyRuntime!('../owner'));
-  assert.notEqual(a.provider,b.provider);
+  // U1: 家庭成员共用主账号的网易云云端曲库与家庭曲库，同时严格隔离个人收藏、红心与今日私藏
+  assert.equal(a.provider, b.provider);
   assert.equal(a.runtime.libraryGovernance,root.libraryGovernance);
   const track={kind:'track',title:'家庭测试',artist:'甲',version:'台湾首版'} as const;
   await a.runtime.setFavorite(track,true);

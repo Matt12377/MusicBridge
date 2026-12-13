@@ -102,7 +102,7 @@ onUnmounted(()=>{
   <Teleport v-if="api" to="body">
     <dialog ref="panel" aria-labelledby="family-title" class="family-panel" @cancel="cancel">
       <header><h2 id="family-title">家庭成员</h2><button type="button" @click="panel?.close()">完成</button></header>
-      <p>共用本地曲库和家庭音响。每个人都有自己的红心、收藏、歌单和今日私藏。</p>
+      <p>共用本地曲库、网易云曲库和家庭音响。每个人都有自己的红心、收藏、歌单和今日私藏。</p>
       <p v-if="error" role="alert">{{ error }}</p>
       <div v-for="m in state?.members" :key="m.id" class="person">
         <span class="portrait" aria-hidden="true">{{ Array.from(m.name)[0] }}</span>
@@ -119,7 +119,7 @@ onUnmounted(()=>{
         <button v-else type="button" :disabled="busy" :aria-label="'切换到' + m.name" @click="manage({action:'select',id:m.id})">切换</button>
         </template>
       </div>
-      <p>切换后，可在网易云音乐页面扫码登录自己的账号。手机仍使用各自绑定的成员。</p>
+      <p>切换后，本地与网易云曲库保持可用，仅切换当前听众的红心、歌单与今日私藏。手机仍使用各自绑定的成员。</p>
       <template v-if="state?.current === 'owner'">
         <form @submit.prevent="manage({action:'create',name})">
           <input v-model="name" placeholder="新成员名字" aria-label="新成员名字" maxlength="32" required />
@@ -154,7 +154,7 @@ onUnmounted(()=>{
                 <button type="button" :disabled="busy || !target[deviceKey(d)]" @click="move(d)">确认转交</button>
               </template>
             </div>
-            <p v-if="d.member" class="warning">将 {{ d.name }} 从「{{ memberName(d.member) }}」转给「{{ memberName(target[deviceKey(d)]) ?? '请选择成员' }}」。仅更改设备归属，红心、歌单和网易云账号留在原成员。全部手机连接会短暂重启，请先停止播放并退出该手机上的 Mousa。</p>
+            <p v-if="d.member" class="warning">将 {{ d.name }} 从「{{ memberName(d.member) }}」转给「{{ memberName(target[deviceKey(d)]) ?? '请选择成员' }}」。仅更改设备归属，红心、收藏与个人歌单留在原成员。全部手机连接会短暂重启，请先停止播放并退出该手机上的 Mousa。</p>
           </template>
           <div v-else class="device-line actions">
             <button type="button" :disabled="busy" @click="edit(deviceKey(d),d.alias)">修改备注</button>

@@ -1062,6 +1062,30 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     await stopPlaybackForSource(playbackSource.value)
   }
 
+  async function recoverLocalUnconfirmed(): Promise<boolean> {
+    if (disposed || playbackStartPending.value) return false
+    invalidateCollectionOperation()
+    const operation = collectionOperation
+    cancelRoonPlaybackPreparation()
+    playbackStartPending.value = true
+    clearActionError()
+    try {
+      const recover = typeof api.recoverLocalPlaybackUnconfirmed === 'function'
+        ? api.recoverLocalPlaybackUnconfirmed
+        : api.stop
+      const snapshot = await recover()
+      if (operation !== collectionOperation || disposed) return false
+      applyNeteasePlayback(snapshot)
+      retryStopSource = undefined
+      return true
+    } catch (error) {
+      if (operation === collectionOperation && !disposed) onError(error)
+      return false
+    } finally {
+      playbackStartPending.value = false
+    }
+  }
+
   async function stopPlaybackForSource(source: 'roon' | 'netease' | 'local_file'): Promise<void> {
     invalidateCollectionOperation()
     const operation = collectionOperation
@@ -1279,7 +1303,7 @@ export function usePlaybackSession(options: PlaybackSessionOptions) {
     selectLocalLyricsMatch, revokeLocalLyricsMatch, toggleTrackLike, refreshPlayback,
     playTrack, playLocalLibrarySelection, playLocalCatalogSelection, readLocalLibraryPlayReceipt, playRoonLibraryTrack, queueRoonLibraryTrack, appendTrack, insertTrackNext,
     replaceAndPlayCollection, appendCollection, playTracks, invalidateCollectionOperation,
-    playQueueItem, editQueueEntry, togglePlayback, stopPlayback, retryLastPlaybackAction, nextTrack, previousTrack, toggleShuffle, cycleRepeatMode, seekPlayback,
+    playQueueItem, editQueueEntry, togglePlayback, stopPlayback, recoverLocalUnconfirmed, retryLastPlaybackAction, nextTrack, previousTrack, toggleShuffle, cycleRepeatMode, seekPlayback,
     cancelRoonPlaybackPreparation, resetRoonSession, dispose,
   }
 }

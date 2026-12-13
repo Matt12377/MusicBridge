@@ -1040,38 +1040,77 @@ export function createReadOnlyLocalCatalogReader(
     sampleDeepCuts(limit, seedHash) {
       if (limit <= 0) return [];
       return withReadOnlyDb([], db => {
-        const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
-        const total = countRow?.cnt ?? 0;
-        if (total === 0) return [];
-        const stride = Math.max(1, Math.floor(total / Math.max(limit * 3, 24)));
-        const startOffset = Math.abs(seedHash) % Math.max(1, total - Math.min(total, limit * 2));
-        const rows = db
-          .prepare(`
-            SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
-                   o.data AS obs_data, ov.data AS override_data
-            FROM local_catalog_tracks t
-            JOIN local_catalog_assets a ON a.id = t.asset_id
-            JOIN local_catalog_observations o ON o.rowid = (SELECT MAX(v.rowid) FROM local_catalog_observations v WHERE v.track_id=t.id)
-            LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
-            LIMIT ? OFFSET ?
-          `)
-          .all(Math.min(limit * 3, 90), startOffset) as Array<{
-            id: string;
-            asset_id: string;
-            track_data: string;
-            relative: string;
-            obs_data: string;
-            override_data: string | null;
-          }>;
+        const bounds = db
+          .prepare('SELECT COUNT(*) AS cnt, MIN(rowid) AS minId, MAX(rowid) AS maxId FROM local_catalog_tracks')
+          .get() as { cnt: number; minId: number | null; maxId: number | null } | undefined;
+        const total = bounds?.cnt ?? 0;
+        if (!bounds || total === 0 || bounds.minId === null || bounds.maxId === null) return [];
+
+        const minId = bounds.minId;
+        const maxId = bounds.maxId;
+        const span = Math.max(1, maxId - minId + 1);
+        // U3: 跨全库均匀分桶抽样（不再截取连续 90 行单艺人合集），首轮严格限制每艺人至多 1 首
+        const probeCount = Math.min(total, Math.max(limit * 4, 160));
+        const probeStmt = db.prepare(`
+          SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
+                 o.data AS obs_data, ov.data AS override_data
+          FROM local_catalog_tracks t
+          JOIN local_catalog_assets a ON a.id = t.asset_id
+          JOIN local_catalog_observations o ON o.rowid = (SELECT MAX(v.rowid) FROM local_catalog_observations v WHERE v.track_id=t.id)
+          LEFT JOIN local_catalog_overrides ov ON ov.track_id = t.id
+          WHERE t.rowid >= ?
+          ORDER BY t.rowid ASC
+          LIMIT 1
+        `);
 
         const gov = loadGovernanceState();
-        const results: LocalCatalogCandidateTrack[] = [];
-        for (let i = 0; i < rows.length && results.length < limit; i += Math.max(1, Math.min(stride, 3))) {
-          const row = rows[i]!;
+        const seenTrackIds = new Set<string>();
+        const artistCounts = new Map<string, number>();
+        const albumKeys = new Set<string>();
+        const primaryPass: LocalCatalogCandidateTrack[] = [];
+        const overflowPass: LocalCatalogCandidateTrack[] = [];
+
+        const phase = Math.abs(seedHash) % span;
+        for (let i = 0; i < probeCount && primaryPass.length < limit; i += 1) {
+          const offsetInSpan = Math.floor((phase + (i * span) / probeCount) % span);
+          const targetRowId = minId + offsetInSpan;
+          const row = probeStmt.get(targetRowId) as
+            | {
+                id: string;
+                asset_id: string;
+                track_data: string;
+                relative: string;
+                obs_data: string;
+                override_data: string | null;
+              }
+            | undefined;
+          if (!row || seenTrackIds.has(row.id)) continue;
+          seenTrackIds.add(row.id);
           const rawParsed = parseTrackRow(row);
           if (!rawParsed) continue;
           const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(row.id), gov.durations.get(row.asset_id), gov.pinnedPrimaryDirs);
-          if (parsed) results.push(parsed);
+          if (!parsed) continue;
+          const leadArtist = (parsed.artists[0] ?? 'unknown').trim().toLocaleLowerCase();
+          const albKey = parsed.album ? `${leadArtist}::${parsed.album.trim().toLocaleLowerCase()}` : '';
+          const cnt = artistCounts.get(leadArtist) ?? 0;
+          if (cnt === 0 && (!albKey || !albumKeys.has(albKey))) {
+            artistCounts.set(leadArtist, 1);
+            if (albKey) albumKeys.add(albKey);
+            primaryPass.push(parsed);
+          } else if (cnt < 2 && overflowPass.length < limit) {
+            overflowPass.push(parsed);
+          }
+        }
+
+        if (primaryPass.length >= limit) return primaryPass.slice(0, limit);
+        const results = [...primaryPass];
+        for (const extra of overflowPass) {
+          if (results.length >= limit) break;
+          const leadArtist = (extra.artists[0] ?? 'unknown').trim().toLocaleLowerCase();
+          const cnt = artistCounts.get(leadArtist) ?? 0;
+          if (cnt >= 2) continue;
+          artistCounts.set(leadArtist, cnt + 1);
+          results.push(extra);
         }
         return results;
       });

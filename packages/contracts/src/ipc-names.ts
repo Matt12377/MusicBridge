@@ -307,6 +307,7 @@ export const IPC_COMMANDS = [
   'roon.volume.get',
   'roon.volume.set',
   'playback.stop',
+  'playback.recoverLocalUnconfirmed',
   'playback.next',
   'playback.previous',
   'playback.setMode',

@@ -50,38 +50,40 @@ test('私有 IPC 按成员隔离网易云会话与独立今日私藏，登出不
     postMessage(value) { const msg=value as Reply; pending.get(msg.id)?.(msg); pending.delete(msg.id); }
   };
   await attachCoreRuntimePort(port,root);
-  async function call(member:string,command:string,payload:unknown={}) {
+  async function call(member:string,command:string,payload:unknown={},expectOk=true) {
     const id=randomUUID();
     const message={version:1,id,command,payload};
     const reply=await new Promise<Reply>(resolve=>{
       pending.set(id,resolve);
       send({data:member?{type:'family-route-v1',member,message}:message});
     });
-    assert.equal(reply.ok,true,command);
+    assert.equal(reply.ok,expectOk,command);
     return reply.result;
   }
   const a=randomUUID(),b=randomUUID();
   let neteaseRecCalls=0;
-  async function login(id:string,name:string,prefix:string){
-    const {provider}=root.familyRuntime!(id);
-    t.mock.method(provider,'getPublicAccountProfile',async()=>({displayName:name}));
-    t.mock.method(provider,'getUserPlaylists',async()=>{neteaseRecCalls+=1;return [];});
-    t.mock.method(provider,'getLikedTracks',async()=>{neteaseRecCalls+=1;return {items:[],limit:100,offset:0,total:0,hasMore:false};});
-    t.mock.method(provider,'getSimilarTracks',async()=>{neteaseRecCalls+=1;return [];});
-    t.mock.method(provider,'getSimilarPlaylists',async()=>{neteaseRecCalls+=1;return [];});
-    t.mock.method(provider,'logout',async()=>undefined);
-    await call(id,'auth.setCredential',{credential:randomUUID()});
-    // Seed each member's private Mousa heart directly (independent of NetEase!)
+  // U1: 网易云由主账号登录并全家庭共享云端曲库，各成员无需重复登录也不会在切换时登出
+  const sharedProvider = root.familyRuntime!(a).provider;
+  assert.equal(sharedProvider, root.familyRuntime!(b).provider);
+  t.mock.method(sharedProvider,'getPublicAccountProfile',async()=>({displayName:'家庭主账号'}));
+  t.mock.method(sharedProvider,'getUserPlaylists',async()=>{neteaseRecCalls+=1;return [];});
+  t.mock.method(sharedProvider,'getLikedTracks',async()=>{neteaseRecCalls+=1;return {items:[],limit:100,offset:0,total:0,hasMore:false};});
+  t.mock.method(sharedProvider,'getSimilarTracks',async()=>{neteaseRecCalls+=1;return [];});
+  t.mock.method(sharedProvider,'getSimilarPlaylists',async()=>{neteaseRecCalls+=1;return [];});
+  t.mock.method(sharedProvider,'logout',async()=>undefined);
+  await call('','auth.setCredential',{credential:randomUUID()});
+
+  async function seedMember(id:string,name:string,prefix:string){
     await call(id,'mousaDaily35.heartsToggle',{
       sourceKind:'local',sourceEntityId:`track-${prefix}-0`,entityLevel:'track',liked:true,
       title:`${name}曲目0`,artists:[`${name}歌手`],album:`${name}专辑`,durationMs:200000,
     });
   }
-  await Promise.all([login(a,'甲','a'),login(b,'乙','b')]);
+  await Promise.all([seedMember(a,'甲','a'),seedMember(b,'乙','b')]);
   const [left,right,owner]=await Promise.all([a,b,''].map(id=>call(id,'account.getState')));
-  assert.deepEqual(left,{status:'ready',profile:{displayName:'甲'}});
-  assert.deepEqual(right,{status:'ready',profile:{displayName:'乙'}});
-  assert.equal((owner as {status:string}).status,'missing');
+  assert.deepEqual(owner,{status:'ready',profile:{displayName:'家庭主账号'}});
+  assert.deepEqual(left,owner,'切换成员后应保留家庭共享网易云云端曲库会话');
+  assert.deepEqual(right,owner,'切换成员后应保留家庭共享网易云云端曲库会话');
   const issue=async(id:string,targetClient:string)=>await call(id,'mousaDaily35.getIssue',{timeZone:'Asia/Shanghai',targetClient}) as {
     issueId:string;accountDomain:string;items:unknown[]
   };
@@ -95,11 +97,12 @@ test('私有 IPC 按成员隔离网易云会话与独立今日私藏，登出不
   const [heartsA,heartsB]=await Promise.all([call(a,'mousaDaily35.heartsList',{}),call(b,'mousaDaily35.heartsList',{})]) as [{items:unknown[]},{items:unknown[]}];
   assert.doesNotMatch(JSON.stringify(heartsB.items),/甲曲目/);
   assert.doesNotMatch(JSON.stringify(heartsA.items),/乙曲目/);
-  await call(a,'auth.logout');
-  assert.equal(root.familyRuntime!(a).provider.configured,false);
-  assert.equal(root.familyRuntime!(b).provider.configured,true);
-  assert.deepEqual(await call(b,'account.getState'),right);
-  // 登出网易云后，成员甲的私人红心与今日私藏保持不变
+  // 非主账号禁止误退出家庭共用网易云账号
+  await call(a,'auth.logout',{},false);
+  assert.equal(sharedProvider.configured,true,'非主账号不得误退出家庭共享网易云会话');
+  // 即使主账号登出网易云，成员甲的私人红心与今日私藏也保持完全不变
+  await call('','auth.logout');
+  assert.equal(sharedProvider.configured,false);
   const afterLogout=await issue(a,'mobile');
   assert.equal(afterLogout.issueId,mac.issueId);
 });

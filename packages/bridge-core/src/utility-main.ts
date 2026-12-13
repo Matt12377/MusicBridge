@@ -989,6 +989,9 @@ async function dispatch(
       );
     case 'playback.stop':
       return runtime.playbackStop();
+    case 'playback.recoverLocalUnconfirmed':
+      if (!runtime.playbackRecoverLocalUnconfirmed) return runtime.playbackStop();
+      return runtime.playbackRecoverLocalUnconfirmed();
     case 'playback.next':
       return runtime.playbackNext();
     case 'playback.previous':

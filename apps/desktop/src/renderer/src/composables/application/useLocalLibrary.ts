@@ -401,6 +401,15 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
     }
     return false
   }
+  function resetUnconfirmedPlay(): void {
+    unconfirmedPlay.value = null
+    if (lastPlay.value?.outcome === 'unknown' || lastPlay.value?.outcome === 'pending') {
+      lastPlay.value = null
+    }
+    if (actionError.value === blockedPlayMessage || actionError.value === uncertainPlayMessage) {
+      actionError.value = ''
+    }
+  }
   async function readOriginalPlay():Promise<void>{
     const binding=lastPlay.value, read=options.readPlayReceipt ?? options.api.getLocalLibraryPlayReceipt
     if(!binding || !read || actionBusy.value || !active || disposed)return
@@ -496,7 +505,7 @@ export function useLocalLibrary(options: LocalLibraryOptions) {
     || organizer.confirming.value || organizer.undoing.value || organizer.cancelling.value || organizer.unknown.value
     || artwork.applying.value || artwork.creating.value || !!artwork.pendingApply.value || !!artwork.pendingEdition.value || !!pendingOverride.value || relocationUnknown.value)
   return { displayDatasetId: readonly(displayDatasetId), maintenanceLocked, query, rootId, total, scrollTop, loaded, loading, stale, error, roots, rootsLoaded, rootsError, target, targetLabel, rangeWindow, tracks, cachePageCount,
-    selectedId, detail, detailLoading, detailStale, detailError, detailReturnTarget, selectedRoot, actionBusy, actionError, titleDraft, pendingOverride, lastPlay,canReadOriginalPlay,needsPlayCheck,readOriginalPlay,
+    selectedId, detail, detailLoading, detailStale, detailError, detailReturnTarget, selectedRoot, actionBusy, actionError, titleDraft, pendingOverride, lastPlay,canReadOriginalPlay,needsPlayCheck,readOriginalPlay,resetUnconfirmedPlay,
     candidates, relocationSelection, relocationConfirmed, relocationUnknown, pendingRelocation,
     artwork, detailArtwork, organizer, sourceWrites, relocationPlans, selectionMode, selectedTrackIds, selectionError, toggleTrackSelection, clearTrackSelection, openRelocationTrack, openRelocationBatch, openRelocationTracks,
     activate, suspend, dispose, refresh, refreshContext, observeOutbox, search, ensureRange, selectTrack, closeDetail, playTrack, saveTitle, locateSelected, confirmCandidate }

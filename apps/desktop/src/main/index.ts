@@ -425,11 +425,6 @@ let commandOutbox: CommandOutboxService | undefined
 let coreMode: RemoteCoreMode = 'local-core'
 let familyDirectory: FamilyDirectory | undefined
 let prepareFamily: ((id:string)=>Promise<void>) | undefined
-function memberVault(vault: CredentialVault, member = familySession.getStore() ?? primaryMember) {
-  if (member===primaryMember) return vault
-  if (!coreDataDirectory || !familyDirectory) throw new Error('家庭服务未就绪')
-  return new CredentialVault({filePath:path.join(coreDataDirectory,'netease-'+familyDirectory.member(member).id+'.credential'),storage:safeStorage})
-}
 let coreDataDirectory: string | undefined
 let cassetteCatalogService: ReturnType<typeof createCassetteCatalogService> | undefined
 let remoteStreamPort: number | undefined
@@ -457,7 +452,8 @@ const registerPerformanceHandler: typeof ipcMain.handle = (channel, listener) =>
   const withScaleObservation = collectionScaleProbe ? collectionScaleProbe.observeIpc({ channel, listener: withCollectionObservation, trustedSender: event => {
     try { requireTrustedRenderer(event); return { webContentsId: event.sender.id, rendererPid: event.sender.getOSProcessId(), frameUrl: event.senderFrame?.url ?? '', trusted: true as const } } catch { return undefined }
   } }) : withCollectionObservation
-  const scoped: typeof listener = /^(auth|account|library|favorites|mousaDaily35|playback|smartPlaylist|desktop):/.test(channel)
+  // U1 & U2: 本地/网易云曲库与家庭硬件播放器均为全家庭共享；仅个人收藏、今日私藏、智能歌单保存与桌面个人内容按成员隔离。
+  const scoped: typeof listener = /^(favorites|mousaDaily35|smartPlaylist|desktop):/.test(channel)
     ? (event,...args) => {
       const member=familyDirectory?.current ?? primaryMember
       if (member===primaryMember) return familySession.run(primaryMember,async()=>{
@@ -1846,7 +1842,7 @@ function registerIpcHandlers(
         challengeId: requireChallengeId(challengeId),
       })
       if (result.credential !== undefined) {
-        await saveQrCredential(supervisor, memberVault(credentialVault), result.credential)
+        await saveQrCredential(supervisor, credentialVault, result.credential)
       }
       return result.state
     }),
@@ -1860,6 +1856,9 @@ function registerIpcHandlers(
   )
   registerPerformanceHandler('auth:logout', (event) =>
     invokeCore(event, async (): Promise<PublicAuthState> => {
+      if (familyDirectory && familyDirectory.current !== primaryMember) {
+        throw new Error('网易云曲库为家庭共用，请切回主账号退出登录')
+      }
       let state: PublicAuthState | undefined
       let failure: unknown
       try {
@@ -1868,7 +1867,7 @@ function registerIpcHandlers(
         failure = error
       }
       try {
-        await memberVault(credentialVault).delete()
+        await credentialVault.delete()
       } catch (error) {
         failure ??= error
       }
@@ -2783,6 +2782,9 @@ function registerIpcHandlers(
   registerPerformanceHandler('playback:stop', (event) =>
     invokeCore(event, () => supervisor.request('playback.stop', {})),
   )
+  registerPerformanceHandler('playback:recover-local-unconfirmed', (event) =>
+    invokeCore(event, () => supervisor.request('playback.recoverLocalUnconfirmed', {})),
+  )
   registerPerformanceHandler('playback:next', (event) =>
     invokeCore(event, () => supervisor.request('playback.next', {})),
   )
@@ -3214,7 +3216,6 @@ function createCoreSupervisor(
       options.onEvent?.(event)
       if (shouldRefreshTrayForCoreEvent(event)) requestTrayRefresh()
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if ((event.event==='auth.changed'||event.event==='account.changed') && familyDirectory && familyDirectory.current!==primaryMember) return
         mainWindow.webContents.send('core:event', event)
       }
     },
@@ -3545,22 +3546,11 @@ async function bootstrap(): Promise<void> {
   mobilePairingPrompts = pairingPrompts
   const family = new FamilyDirectory(prepared.dataDirectory)
   familyDirectory = family
-  const restores = new Map<string,Promise<void>>()
-  let restoreGeneration = supervisor.launchGeneration
   const prepareListener = (member:string):Promise<void> => {
     if (member===primaryMember) return Promise.resolve()
     family.member(member)
-    if (restoreGeneration!==supervisor.launchGeneration) { restores.clear(); restoreGeneration=supervisor.launchGeneration }
-    const prior=restores.get(member)
-    if (prior) return prior
-    const work=familySession.run(member,async()=>{
-      const stored=await memberVault(prepared.credentialVault,member).read()
-      if(stored.status==='configured') await supervisor.request('auth.setCredential',{credential:stored.credential})
-      else if (stored.status!=='missing') throw new Error('成员网易云授权暂时无法读取')
-    })
-    restores.set(member,work)
-    void work.catch(()=>{if(restores.get(member)===work) restores.delete(member)})
-    return work
+    // U1: 网易云已作为家庭共用云端曲库由主账号提供，成员切换不再读写各自独立凭据或清空云端曲库
+    return Promise.resolve()
   }
   prepareFamily=prepareListener
   registerPerformanceHandler('family:manage',async(event,raw:unknown)=>{

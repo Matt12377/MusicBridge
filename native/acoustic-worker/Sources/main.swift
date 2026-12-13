@@ -1385,11 +1385,14 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
             txOpen = true
         }
     }
-    func commitTx() {
+    @discardableResult
+    func commitTx() -> Bool {
         if txOpen {
-            sqlite3_exec(outDb, "COMMIT;", nil, nil, nil)
+            let rc = sqlite3_exec(outDb, "COMMIT;", nil, nil, nil)
             txOpen = false
+            return rc == SQLITE_OK
         }
+        return true
     }
 
     // Warm up Audio Tower once before spawning concurrent worker threads
@@ -1634,8 +1637,26 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         }
     }
     group.wait()
-    commitTx()
-    try? binHandle.synchronize()
+    let commitOk = commitTx()
+    let syncOk: Bool = {
+        do {
+            try binHandle.synchronize()
+            return true
+        } catch {
+            printJson(["type": "error", "message": "声学向量文件同步落盘失败：\(error.localizedDescription)"])
+            return false
+        }
+    }()
+    if !commitOk || !syncOk {
+        if !commitOk {
+            printJson(["type": "error", "message": "声学元数据 SQLite 事务提交失败，已保留原有效索引"])
+        }
+        try? binHandle.close()
+        sqlite3_close(outDb)
+        outDb = nil
+        try? FileManager.default.removeItem(at: stagingDir)
+        return 1
+    }
 
     let stoppedEarly = gAcousticStopRequested != 0
     if indexedCount == 0 {
@@ -1655,6 +1676,24 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         return 1
     }
 
+    // Close DB and binary handle cleanly BEFORE publishing manifest & current.json
+    do {
+        try binHandle.close()
+    } catch {
+        printJson(["type": "error", "message": "声学向量文件关闭失败：\(error.localizedDescription)"])
+        sqlite3_close(outDb)
+        outDb = nil
+        try? FileManager.default.removeItem(at: stagingDir)
+        return 1
+    }
+    let closeRc = sqlite3_close(outDb)
+    outDb = nil
+    if closeRc != SQLITE_OK {
+        printJson(["type": "error", "message": "声学索引库关闭失败（SQLite rc=\(closeRc)），已保留原有效索引"])
+        try? FileManager.default.removeItem(at: stagingDir)
+        return 1
+    }
+
     // 4. Write manifest.json and atomically swap current.json (also checkpoints partial progress on SIGTERM!)
     let manifest: [String: Any] = [
         "schemaVersion": 2,
@@ -1664,12 +1703,16 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
         "cueTrackCount": existingCueCount + cueIndexedCount,
         "updatedAt": Int(Date().timeIntervalSince1970 * 1000),
     ]
-    if let mData = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {
-        try? mData.write(to: stagingDir.appendingPathComponent("manifest.json"), options: .atomic)
-    }
     let pointer: [String: Any] = ["version": newVersion, "dir": newVersion, "updatedAt": Int(Date().timeIntervalSince1970 * 1000)]
-    if let pData = try? JSONSerialization.data(withJSONObject: pointer, options: [.prettyPrinted]) {
-        try? pData.write(to: pointerPath, options: .atomic)
+    do {
+        let mData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted])
+        try mData.write(to: stagingDir.appendingPathComponent("manifest.json"), options: .atomic)
+        let pData = try JSONSerialization.data(withJSONObject: pointer, options: [.prettyPrinted])
+        try pData.write(to: pointerPath, options: .atomic)
+    } catch {
+        printJson(["type": "error", "message": "声学索引清单/指针写入失败：\(error.localizedDescription)"])
+        try? FileManager.default.removeItem(at: stagingDir)
+        return 1
     }
 
     printJson(["type": "done", "indexed": indexedCount, "total": nextRow, "version": newVersion, "partial": stoppedEarly])

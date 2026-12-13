@@ -434,6 +434,7 @@ export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, Library
   'roon.volume.get': Record<string, never>;
   'roon.volume.set': VolumeRequest;
   'playback.stop': Record<string, never>;
+  'playback.recoverLocalUnconfirmed': Record<string, never>;
   'playback.next': Record<string, never>;
   'playback.previous': Record<string, never>;
   'playback.setMode': import('./playback.js').PlaybackModeRequest;
@@ -728,6 +729,7 @@ export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGo
   'roon.volume.get': VolumeSnapshot;
   'roon.volume.set': VolumeSnapshot;
   'playback.stop': PlaybackSnapshot;
+  'playback.recoverLocalUnconfirmed': PlaybackSnapshot;
   'playback.next': PlaybackSnapshot;
   'playback.previous': PlaybackSnapshot;
   'playback.setMode': PlaybackSnapshot;

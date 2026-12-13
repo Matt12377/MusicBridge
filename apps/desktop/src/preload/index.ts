@@ -518,6 +518,7 @@ contextBridge.exposeInMainWorld(
       stopSacdExtract: () => invokePerformance('libraryGovernance:stop-sacd-extract', {}),
       getSacdExtractStatus: () => invokePerformance('libraryGovernance:sacd-extract-status', {}),
     },
+    () => invokePerformance('playback:recover-local-unconfirmed'),
   ),
 )
 

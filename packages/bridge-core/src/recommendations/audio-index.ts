@@ -127,6 +127,14 @@ export interface AudioIndexPort {
       seedHash: number;
     },
   ): readonly AcousticTrackRecord[];
+  /** U3: Stratified acoustic sampling across ALL distinct primary genres for cold-start new members (strictly <= maxPerArtist per artist). */
+  sampleStratifiedDiverse?(options: {
+    limit: number;
+    allowCueSegments: boolean;
+    excludeRecordingIds?: ReadonlySet<string>;
+    seedHash: number;
+    maxPerArtist?: number;
+  }): readonly AcousticTrackRecord[];
   queryAlbumAndLabelSiblings?(
     seeds: readonly AudioSeedRef[],
     options: {
@@ -1358,6 +1366,114 @@ export class FileAudioIndexPort implements AudioIndexPort {
       }
     }
     return results.slice(0, options.limit);
+  }
+
+  sampleStratifiedDiverse(options: {
+    limit: number;
+    allowCueSegments: boolean;
+    excludeRecordingIds?: ReadonlySet<string>;
+    seedHash: number;
+    maxPerArtist?: number;
+  }): readonly AcousticTrackRecord[] {
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle || options.limit <= 0) return [];
+    const db = this.ensureDb(bundle);
+    const cueClause = options.allowCueSegments ? '' : 'AND is_cue_segment = 0';
+    const maxPerArtist = Math.max(1, options.maxPerArtist ?? 1);
+
+    const genreRows = db
+      .prepare(`
+        SELECT primary_genre, COUNT(*) AS cnt
+        FROM acoustic_tracks
+        WHERE primary_genre IS NOT NULL AND TRIM(primary_genre) != '' ${cueClause}
+        GROUP BY primary_genre
+        ORDER BY cnt DESC, primary_genre ASC
+      `)
+      .all() as Array<{ primary_genre: string; cnt: number }>;
+
+    const excluded = options.excludeRecordingIds ?? new Set<string>();
+    const seenRec = new Set<string>(excluded);
+    const artistCount = new Map<string, number>();
+    const albumSeen = new Set<string>();
+    const results: AcousticTrackRecord[] = [];
+
+    const tryTake = (row: RawAcousticRow, relaxAlbum: boolean): boolean => {
+      if (seenRec.has(row.recording_id)) return false;
+      const tr = hydrateRow(row);
+      const artistKey = tr.foldedArtistKey || normalizeCanonicalText(tr.artists[0] ?? 'unknown');
+      if ((artistCount.get(artistKey) ?? 0) >= maxPerArtist) return false;
+      const albumKey = tr.album ? `${artistKey}::${normalizeCanonicalText(tr.album)}` : '';
+      if (!relaxAlbum && albumKey && albumSeen.has(albumKey)) return false;
+      seenRec.add(row.recording_id);
+      artistCount.set(artistKey, (artistCount.get(artistKey) ?? 0) + 1);
+      if (albumKey) albumSeen.add(albumKey);
+      results.push(tr);
+      return true;
+    };
+
+    if (genreRows.length > 0) {
+      const genres = genreRows.map(g => g.primary_genre);
+      const genreOffset = Math.abs(options.seedHash) % genres.length;
+      const orderedGenres = [...genres.slice(genreOffset), ...genres.slice(0, genreOffset)];
+      const perGenrePool = Math.min(240, Math.max(24, Math.ceil((options.limit * 5) / orderedGenres.length)));
+      const stmt = db.prepare(`
+        SELECT * FROM acoustic_tracks
+        WHERE primary_genre = ? ${cueClause}
+        ORDER BY genre_confidence DESC, dynamic_range_db DESC
+        LIMIT ?
+      `);
+      const buckets: RawAcousticRow[][] = [];
+      for (let gi = 0; gi < orderedGenres.length; gi += 1) {
+        const rows = stmt.all(orderedGenres[gi]!, perGenrePool) as unknown as RawAcousticRow[];
+        if (rows.length === 0) continue;
+        const rot = Math.abs(options.seedHash + gi * 31) % rows.length;
+        const stride = Math.max(1, Math.floor(rows.length / Math.min(rows.length, 40)));
+        const spread: RawAcousticRow[] = [];
+        const pickedIdx = new Set<number>();
+        for (let step = 0; step < rows.length && spread.length < rows.length; step += 1) {
+          const idx = (rot + step * stride) % rows.length;
+          if (pickedIdx.has(idx)) continue;
+          pickedIdx.add(idx);
+          spread.push(rows[idx]!);
+        }
+        for (let idx = 0; idx < rows.length; idx += 1) {
+          if (!pickedIdx.has(idx)) spread.push(rows[idx]!);
+        }
+        buckets.push(spread);
+      }
+
+      const cursors = buckets.map(() => 0);
+      let progressed = true;
+      while (results.length < options.limit && progressed) {
+        progressed = false;
+        for (let bi = 0; bi < buckets.length && results.length < options.limit; bi += 1) {
+          const bucket = buckets[bi]!;
+          let c = cursors[bi]!;
+          while (c < bucket.length) {
+            const row = bucket[c++]!;
+            if (tryTake(row, false)) {
+              progressed = true;
+              break;
+            }
+          }
+          cursors[bi] = c;
+        }
+      }
+    }
+
+    if (results.length < options.limit && bundle.trackCount > 0) {
+      const probeCount = Math.min(bundle.trackCount, Math.max(options.limit * 4, 160));
+      const stride = Math.max(1, Math.floor(bundle.trackCount / probeCount));
+      const phase = Math.abs(options.seedHash * 13 + 7) % bundle.trackCount;
+      const byRow = db.prepare(`SELECT * FROM acoustic_tracks WHERE row_index >= ? ${cueClause} ORDER BY row_index ASC LIMIT 1`);
+      for (let i = 0; i < probeCount && results.length < options.limit; i += 1) {
+        const targetIdx = (phase + i * stride) % bundle.trackCount;
+        const row = byRow.get(targetIdx) as unknown as RawAcousticRow | undefined;
+        if (row) tryTake(row, true);
+      }
+    }
+
+    return results;
   }
 
   queryAlbumAndLabelSiblings(

@@ -358,27 +358,96 @@ export class RecommendationsStore {
       }
       this.db.prepare('DELETE FROM heart_ledger WHERE account_domain = ?').run(src);
 
-      const iRes = this.db
-        .prepare('UPDATE OR IGNORE daily35_issues SET account_domain = ? WHERE account_domain = ?')
-        .run(dst, src);
-      this.db.prepare('DELETE FROM daily35_issues WHERE account_domain = ?').run(src);
+      const srcIssues = this.db
+        .prepare(`
+          SELECT d.issue_id, d.recommendation_date, d.revision, d.generated_at, d.updated_at,
+                 COALESCE(ic.cnt, 0) AS item_count
+          FROM daily35_issues d
+          LEFT JOIN (
+            SELECT issue_id, COUNT(*) AS cnt FROM daily35_items GROUP BY issue_id
+          ) ic ON ic.issue_id = d.issue_id
+          WHERE d.account_domain = ?
+        `)
+        .all(src) as Array<{
+          issue_id: string;
+          recommendation_date: string;
+          revision: number;
+          generated_at: number;
+          updated_at: number;
+          item_count: number;
+        }>;
+      const getDstIssue = this.db.prepare(`
+        SELECT d.issue_id, d.revision, d.generated_at, d.updated_at,
+               COALESCE(ic.cnt, 0) AS item_count
+        FROM daily35_issues d
+        LEFT JOIN (
+          SELECT issue_id, COUNT(*) AS cnt FROM daily35_items GROUP BY issue_id
+        ) ic ON ic.issue_id = d.issue_id
+        WHERE d.account_domain = ? AND d.recommendation_date = ?
+        LIMIT 1
+      `);
+      const deleteIssue = this.db.prepare('DELETE FROM daily35_issues WHERE issue_id = ?');
+      const moveIssue = this.db.prepare('UPDATE daily35_issues SET account_domain = ? WHERE issue_id = ?');
+      let issuesMoved = 0;
+      for (const srcIssue of srcIssues) {
+        const dstIssue = getDstIssue.get(dst, srcIssue.recommendation_date) as
+          | {
+              issue_id: string;
+              revision: number;
+              generated_at: number;
+              updated_at: number;
+              item_count: number;
+            }
+          | undefined;
+        if (!dstIssue) {
+          moveIssue.run(dst, srcIssue.issue_id);
+          issuesMoved += 1;
+        } else {
+          const srcWins =
+            srcIssue.updated_at !== dstIssue.updated_at
+              ? srcIssue.updated_at > dstIssue.updated_at
+              : srcIssue.revision !== dstIssue.revision
+                ? srcIssue.revision > dstIssue.revision
+                : srcIssue.item_count !== dstIssue.item_count
+                  ? srcIssue.item_count > dstIssue.item_count
+                  : srcIssue.generated_at > dstIssue.generated_at;
+          if (srcWins) {
+            deleteIssue.run(dstIssue.issue_id);
+            moveIssue.run(dst, srcIssue.issue_id);
+            issuesMoved += 1;
+          } else {
+            deleteIssue.run(srcIssue.issue_id);
+          }
+        }
+      }
 
       const eRes = this.db
         .prepare('UPDATE OR IGNORE taste_events SET account_domain = ? WHERE account_domain = ?')
         .run(dst, src);
       this.db.prepare('DELETE FROM taste_events WHERE account_domain = ?').run(src);
 
-      const bRes = this.db
-        .prepare('UPDATE OR IGNORE blocked_recordings SET account_domain = ? WHERE account_domain = ?')
-        .run(dst, src);
+      const srcBlocks = this.db
+        .prepare('SELECT recording_id, reason, created_at FROM blocked_recordings WHERE account_domain = ?')
+        .all(src) as Array<{ recording_id: string; reason: string; created_at: number }>;
+      const upsertBlock = this.db.prepare(`
+        INSERT INTO blocked_recordings (account_domain, recording_id, reason, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(account_domain, recording_id) DO UPDATE SET
+          created_at = MAX(blocked_recordings.created_at, excluded.created_at)
+      `);
+      let blocksMoved = 0;
+      for (const b of srcBlocks) {
+        upsertBlock.run(dst, b.recording_id, b.reason, b.created_at);
+        blocksMoved += 1;
+      }
       this.db.prepare('DELETE FROM blocked_recordings WHERE account_domain = ?').run(src);
 
       this.db.exec('COMMIT');
       return {
         heartsMoved,
-        issuesMoved: Number(iRes.changes ?? 0),
+        issuesMoved,
         eventsMoved: Number(eRes.changes ?? 0),
-        blocksMoved: Number(bRes.changes ?? 0),
+        blocksMoved,
       };
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -491,15 +560,6 @@ export class RecommendationsStore {
     source: MousaRecordingSourceRef;
     nowMs: number;
   }): MousaRecordingSummary {
-    let resolvedRecordingId = input.recordingId ? this.resolveCanonicalRecordingId(input.recordingId) : undefined;
-    // 同一已绑定音源沿用原稳定录音 ID：补齐元数据/精准时长/换版绝不拆裂既有红心与收听历史。
-    const knownSource = this.db
-      .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
-      .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;
-    if (knownSource?.recording_id) {
-      resolvedRecordingId = this.resolveCanonicalRecordingId(knownSource.recording_id);
-    }
-
     const computedHashIdentity = computeRecordingIdentity({
       title: input.title,
       artists: input.artists,
@@ -508,10 +568,73 @@ export class RecommendationsStore {
       ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
       ...(input.explicitLanguage !== undefined ? { explicitLanguage: input.explicitLanguage } : {}),
     });
+
+    const isCompatibleIdentity = (candidateRow: {
+      work_key: string;
+      primary_artist_key: string;
+      version_markers_json: string;
+      language: string;
+    }): boolean => {
+      const sameWork =
+        candidateRow.work_key === computedHashIdentity.workKey
+        || candidateRow.primary_artist_key === 'unknown'
+        || !candidateRow.work_key;
+      const existingMarkers = safeJsonParse<string[]>(candidateRow.version_markers_json, []).sort();
+      const incomingMarkers = [...computedHashIdentity.versionMarkers].sort();
+      const sameMarkers = JSON.stringify(existingMarkers) === JSON.stringify(incomingMarkers);
+      const compatibleLang =
+        candidateRow.language === 'unknown'
+        || computedHashIdentity.language === 'unknown'
+        || candidateRow.language === computedHashIdentity.language;
+      return sameWork && sameMarkers && compatibleLang;
+    };
+
+    const readIdentityMeta = (recId: string) =>
+      this.db
+        .prepare(`
+          SELECT work_key, primary_artist_key, version_markers_json, language, title, artists_json
+          FROM recording_identities WHERE recording_id = ? LIMIT 1
+        `)
+        .get(recId) as
+        | {
+            work_key: string;
+            primary_artist_key: string;
+            version_markers_json: string;
+            language: string;
+            title: string;
+            artists_json: string;
+          }
+        | undefined;
+
+    let resolvedRecordingId = input.recordingId ? this.resolveCanonicalRecordingId(input.recordingId) : undefined;
+    let rebindFromRecordingId: string | undefined;
+
+    // 同一已绑定音源：仅在作品/版本/语种无实质冲突时沿用原稳定录音 ID（如补齐时长或轻度元数据修复）；
+    // 若已变更为不同版本（如 Studio ↔ Live、国语 ↔ 粤语）或不同作品，则仅迁出该音源行，不劫持或合并原录音。
+    const knownSource = this.db
+      .prepare('SELECT recording_id FROM recording_sources WHERE source_kind = ? AND source_entity_id = ? LIMIT 1')
+      .get(input.source.sourceKind, input.source.sourceEntityId) as { recording_id: string } | undefined;
+    if (knownSource?.recording_id) {
+      const priorId = this.resolveCanonicalRecordingId(knownSource.recording_id);
+      const priorMeta = readIdentityMeta(priorId);
+      if (!priorMeta || isCompatibleIdentity(priorMeta)) {
+        resolvedRecordingId = priorId;
+      } else {
+        // 身份发生实质变更：解绑旧录音映射，迁往新录音 ID（并保留其他音源在旧录音上）
+        if (resolvedRecordingId === priorId) {
+          resolvedRecordingId = undefined;
+        }
+        rebindFromRecordingId = knownSource.recording_id;
+      }
+    }
+
     if (!resolvedRecordingId) {
       const aliased = this.resolveCanonicalRecordingId(computedHashIdentity.recordingId);
       if (aliased !== computedHashIdentity.recordingId) {
-        resolvedRecordingId = aliased;
+        const aliasMeta = readIdentityMeta(aliased);
+        if (aliasMeta && isCompatibleIdentity(aliasMeta)) {
+          resolvedRecordingId = aliased;
+        }
       }
     }
 
@@ -524,25 +647,35 @@ export class RecommendationsStore {
       ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
       ...(input.explicitLanguage !== undefined ? { explicitLanguage: input.explicitLanguage } : {}),
     });
-    if (computedHashIdentity.recordingId !== identity.recordingId) {
-      this.db
-        .prepare(`
-          INSERT OR IGNORE INTO recording_aliases (alias_id, recording_id, source_kind, source_entity_id, created_at)
-          VALUES (?, ?, ?, ?, ?)
-        `)
-        .run(
-          computedHashIdentity.recordingId,
-          identity.recordingId,
-          input.source.sourceKind,
-          input.source.sourceEntityId,
-          input.nowMs,
-        );
+
+    // 仅当新哈希尚未对应任何独立录音身份时，才写入兼容别称映射，绝不劫持既有独立录音。
+    if (!rebindFromRecordingId && computedHashIdentity.recordingId !== identity.recordingId) {
+      const hashAlreadyExists = this.db
+        .prepare('SELECT 1 FROM recording_identities WHERE recording_id = ? LIMIT 1')
+        .get(computedHashIdentity.recordingId);
+      if (!hashAlreadyExists) {
+        this.db
+          .prepare(`
+            INSERT OR IGNORE INTO recording_aliases (alias_id, recording_id, source_kind, source_entity_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+          `)
+          .run(
+            computedHashIdentity.recordingId,
+            identity.recordingId,
+            input.source.sourceKind,
+            input.source.sourceEntityId,
+            input.nowMs,
+          );
+      }
     }
 
     const existing = this.db
-      .prepare('SELECT album, year, duration_ms, language, language_source, artwork_url FROM recording_identities WHERE recording_id = ?')
+      .prepare('SELECT title, artists_json, primary_artist_key, album, year, duration_ms, language, language_source, artwork_url FROM recording_identities WHERE recording_id = ?')
       .get(identity.recordingId) as
       | {
+          title: string;
+          artists_json: string;
+          primary_artist_key: string;
           album: string | null;
           year: number | null;
           duration_ms: number | null;
@@ -565,6 +698,13 @@ export class RecommendationsStore {
           ? 'explicit_meta'
           : (existing?.language_source ?? 'inferred');
 
+    const incomingArtistKey = primaryArtistKey(identity.artists);
+    const keepExistingArtists =
+      Boolean(existing) && existing!.primary_artist_key !== 'unknown' && incomingArtistKey === 'unknown';
+    const mergedTitle = identity.canonicalTitle.trim() || existing?.title || '未知曲目';
+    const mergedArtistsJson = keepExistingArtists ? existing!.artists_json : JSON.stringify(identity.artists);
+    const mergedPrimaryArtistKey = keepExistingArtists ? existing!.primary_artist_key : incomingArtistKey;
+
     const mergedAlbum = input.album?.trim() || existing?.album || null;
     const mergedYear = input.year ?? existing?.year ?? null;
     const mergedDuration = input.durationMs ?? existing?.duration_ms ?? null;
@@ -586,6 +726,11 @@ export class RecommendationsStore {
           album, year, duration_ms, version_markers_json, language, language_source, artwork_url, genre_meta_json, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(recording_id) DO UPDATE SET
+          work_key = excluded.work_key,
+          title = excluded.title,
+          artists_json = excluded.artists_json,
+          primary_artist_key = excluded.primary_artist_key,
+          version_markers_json = excluded.version_markers_json,
           album = COALESCE(excluded.album, recording_identities.album),
           year = COALESCE(excluded.year, recording_identities.year),
           duration_ms = COALESCE(excluded.duration_ms, recording_identities.duration_ms),
@@ -598,9 +743,9 @@ export class RecommendationsStore {
       .run(
         identity.recordingId,
         identity.workKey,
-        identity.canonicalTitle,
-        JSON.stringify(identity.artists),
-        primaryArtistKey(identity.artists),
+        mergedTitle,
+        mergedArtistsJson,
+        mergedPrimaryArtistKey,
         mergedAlbum,
         mergedYear,
         mergedDuration,
@@ -620,6 +765,60 @@ export class RecommendationsStore {
           ...(input.source.cueTimebaseHz !== undefined ? { cueTimebaseHz: input.source.cueTimebaseHz } : {}),
         })
       : null;
+
+    if (rebindFromRecordingId && rebindFromRecordingId !== identity.recordingId) {
+      // 迁出冲突音源：移除旧录音上的该音源绑定，并将该音源专属红心记录同步迁至新录音
+      this.db
+        .prepare('DELETE FROM recording_sources WHERE recording_id = ? AND source_kind = ? AND source_entity_id = ?')
+        .run(rebindFromRecordingId, input.source.sourceKind, input.source.sourceEntityId);
+      const priorHearts = this.db
+        .prepare(`
+          SELECT account_domain, entity_level, state, source_liked_at, first_observed_at, updated_at, idempotency_key
+          FROM heart_ledger
+          WHERE recording_id = ? AND source_kind = ? AND source_entity_id = ?
+        `)
+        .all(rebindFromRecordingId, input.source.sourceKind, input.source.sourceEntityId) as Array<{
+          account_domain: string;
+          entity_level: string;
+          state: string;
+          source_liked_at: number | null;
+          first_observed_at: number;
+          updated_at: number;
+          idempotency_key: string | null;
+        }>;
+      const upsertMigratedHeart = this.db.prepare(`
+        INSERT INTO heart_ledger (
+          account_domain, recording_id, source_kind, source_entity_id, entity_level,
+          state, source_liked_at, first_observed_at, updated_at, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_domain, recording_id, source_kind, source_entity_id, entity_level) DO UPDATE SET
+          state = CASE WHEN excluded.updated_at >= heart_ledger.updated_at THEN excluded.state ELSE heart_ledger.state END,
+          source_liked_at = COALESCE(excluded.source_liked_at, heart_ledger.source_liked_at),
+          first_observed_at = MIN(heart_ledger.first_observed_at, excluded.first_observed_at),
+          updated_at = MAX(heart_ledger.updated_at, excluded.updated_at)
+      `);
+      for (const h of priorHearts) {
+        upsertMigratedHeart.run(
+          h.account_domain,
+          identity.recordingId,
+          input.source.sourceKind,
+          input.source.sourceEntityId,
+          h.entity_level,
+          h.state,
+          h.source_liked_at,
+          h.first_observed_at,
+          h.updated_at,
+          h.idempotency_key ? `rebind:${h.idempotency_key}` : null,
+        );
+      }
+      this.db
+        .prepare('DELETE FROM heart_ledger WHERE recording_id = ? AND source_kind = ? AND source_entity_id = ?')
+        .run(rebindFromRecordingId, input.source.sourceKind, input.source.sourceEntityId);
+      // 清除可能曾由该音源生成的过期别称
+      this.db
+        .prepare('DELETE FROM recording_aliases WHERE source_kind = ? AND source_entity_id = ? AND recording_id = ?')
+        .run(input.source.sourceKind, input.source.sourceEntityId, rebindFromRecordingId);
+    }
 
     this.db
       .prepare(`
@@ -1541,6 +1740,107 @@ export class RecommendationsStore {
   /**
    * 明确屏蔽某录音：永久记入 blocked_recordings；若命中当日歌单槽位，仅原位替换受影响槽位并递增 revision。
    */
+  private applyBlockAndReplaceInTx(input: {
+    accountDomain: string;
+    recordingId: string;
+    recommendationDate: string;
+    nowMs: number;
+  }): { touchedIssue: boolean; replacedSlots: number[] } {
+    const replacedSlots: number[] = [];
+    let touchedIssue = false;
+
+    this.db
+      .prepare(`
+        INSERT INTO blocked_recordings (account_domain, recording_id, reason, created_at)
+        VALUES (?, ?, 'user_dislike', ?)
+        ON CONFLICT(account_domain, recording_id) DO UPDATE SET created_at = excluded.created_at
+      `)
+      .run(input.accountDomain, input.recordingId, input.nowMs);
+
+    const issueRow = this.db
+      .prepare('SELECT issue_id, revision FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
+      .get(input.accountDomain, input.recommendationDate) as { issue_id: string; revision: number } | undefined;
+
+    if (issueRow) {
+      const matchingSlots = this.db
+        .prepare('SELECT slot_index, slot_tier, replaced_count FROM daily35_items WHERE issue_id = ? AND recording_id = ?')
+        .all(issueRow.issue_id, input.recordingId) as Array<{ slot_index: number; slot_tier: string; replaced_count: number }>;
+
+      if (matchingSlots.length > 0) {
+        touchedIssue = true;
+        const activeIds = new Set(
+          (this.db.prepare('SELECT recording_id FROM daily35_items WHERE issue_id = ?').all(issueRow.issue_id) as Array<{ recording_id: string }>).map(
+            r => r.recording_id,
+          ),
+        );
+        const blockedIds = this.getBlockedRecordingIds(input.accountDomain);
+        const backups = this.db
+          .prepare(`
+            SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
+                   recall_channels_json, reason_text, evidence_tags_json
+            FROM daily35_backup_pool
+            WHERE issue_id = ? AND consumed = 0
+            ORDER BY rank_order ASC
+          `)
+          .all(issueRow.issue_id) as Array<{
+            rank_order: number;
+            recording_id: string;
+            slot_tier: string;
+            seed_recording_id: string | null;
+            seed_title: string | null;
+            recall_channels_json: string;
+            reason_text: string;
+            evidence_tags_json: string | null;
+          }>;
+
+        for (const slot of matchingSlots) {
+          const pick =
+            backups.find(b => b.slot_tier === slot.slot_tier && !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id))
+            ?? backups.find(b => !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id));
+
+          if (pick) {
+            activeIds.add(pick.recording_id);
+            this.db
+              .prepare('UPDATE daily35_backup_pool SET consumed = 1 WHERE issue_id = ? AND rank_order = ?')
+              .run(issueRow.issue_id, pick.rank_order);
+            this.db
+              .prepare(`
+                UPDATE daily35_items
+                SET recording_id = ?, slot_tier = ?, seed_recording_id = ?, seed_title = ?,
+                    recall_channels_json = ?, reason_text = ?, evidence_tags_json = ?,
+                    replaced_count = replaced_count + 1, updated_at = ?
+                WHERE issue_id = ? AND slot_index = ?
+              `)
+              .run(
+                pick.recording_id,
+                slot.slot_tier,
+                pick.seed_recording_id,
+                pick.seed_title,
+                pick.recall_channels_json,
+                pick.reason_text,
+                pick.evidence_tags_json,
+                input.nowMs,
+                issueRow.issue_id,
+                slot.slot_index,
+              );
+          } else {
+            // 备用池已空时移除该槽位，宁缺毋滥
+            this.db
+              .prepare('DELETE FROM daily35_items WHERE issue_id = ? AND slot_index = ?')
+              .run(issueRow.issue_id, slot.slot_index);
+          }
+          replacedSlots.push(slot.slot_index);
+        }
+
+        this.db
+          .prepare('UPDATE daily35_issues SET revision = revision + 1, updated_at = ? WHERE issue_id = ?')
+          .run(input.nowMs, issueRow.issue_id);
+      }
+    }
+
+    return { touchedIssue, replacedSlots };
+  }
+
   blockRecordingAndReplaceSlot(input: {
     accountDomain: string;
     recordingId: string;
@@ -1548,95 +1848,92 @@ export class RecommendationsStore {
     nowMs: number;
   }): { issue?: MousaDaily35Issue; replacedSlots: number[] } {
     this.db.exec('BEGIN IMMEDIATE');
-    const replacedSlots: number[] = [];
-    let touchedIssue = false;
+    let result: { touchedIssue: boolean; replacedSlots: number[] };
     try {
-      this.db
+      result = this.applyBlockAndReplaceInTx(input);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    const refreshedIssue = result.touchedIssue ? this.getIssueByDate(input.accountDomain, input.recommendationDate) : null;
+    return {
+      ...(refreshedIssue ? { issue: refreshedIssue } : {}),
+      replacedSlots: result.replacedSlots,
+    };
+  }
+
+  /**
+   * 原子化写入单条反馈事件，并在同一 SQLite 事务内完成 dislike_recording 的屏蔽与日榜换槽。
+   * 任何底层写库异常都会直接向上抛出并回滚，绝不伪装成幂等去重吞掉。
+   */
+  recordFeedbackAndApply(input: {
+    eventId: string;
+    accountDomain: string;
+    event: MousaFeedbackEventInput;
+    recommendationDate: string;
+    nowMs: number;
+  }): { accepted: boolean; issue?: MousaDaily35Issue; replacedSlots: number[] } {
+    const excludeFromLearning =
+      input.event.excludeFromLearning === true
+      || input.event.playbackOrigin === 'recording-workbench'
+      || input.event.playbackOrigin === 'test-audition'
+      || input.event.eventType === 'system_interrupt';
+
+    this.db.exec('BEGIN IMMEDIATE');
+    let accepted = false;
+    let touchedIssue = false;
+    let replacedSlots: number[] = [];
+    try {
+      const targetRecordingId = this.resolveCanonicalRecordingId(input.event.recordingId);
+      const result = this.db
         .prepare(`
-          INSERT INTO blocked_recordings (account_domain, recording_id, reason, created_at)
-          VALUES (?, ?, 'user_dislike', ?)
-          ON CONFLICT(account_domain, recording_id) DO UPDATE SET created_at = excluded.created_at
+          INSERT OR IGNORE INTO taste_events (
+            event_id, account_domain, recording_id, issue_id, slot_index, event_type,
+            listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
+            interrupt_reason, device_id, idempotency_key, occurred_at,
+            session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(input.accountDomain, input.recordingId, input.nowMs);
+        .run(
+          input.eventId,
+          input.accountDomain,
+          targetRecordingId,
+          input.event.issueId ?? null,
+          input.event.slotIndex ?? null,
+          input.event.eventType,
+          input.event.listenedMs ?? null,
+          input.event.trackDurationMs ?? null,
+          input.event.playbackOrigin ?? 'other',
+          excludeFromLearning ? 1 : 0,
+          input.event.interruptReason ?? null,
+          input.event.deviceId ?? null,
+          input.event.idempotencyKey ?? null,
+          input.event.occurredAt ?? input.nowMs,
+          input.event.sessionId ?? null,
+          input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
+          input.event.isBackupReplacement ? 1 : 0,
+          input.event.playbackEndReason ?? null,
+        );
+      accepted = Number(result.changes) > 0;
 
-      const issueRow = this.db
-        .prepare('SELECT issue_id, revision FROM daily35_issues WHERE account_domain = ? AND recommendation_date = ?')
-        .get(input.accountDomain, input.recommendationDate) as { issue_id: string; revision: number } | undefined;
-
-      if (issueRow) {
-        const matchingSlots = this.db
-          .prepare('SELECT slot_index, slot_tier, replaced_count FROM daily35_items WHERE issue_id = ? AND recording_id = ?')
-          .all(issueRow.issue_id, input.recordingId) as Array<{ slot_index: number; slot_tier: string; replaced_count: number }>;
-
-        if (matchingSlots.length > 0) {
-          touchedIssue = true;
-          const activeIds = new Set(
-            (this.db.prepare('SELECT recording_id FROM daily35_items WHERE issue_id = ?').all(issueRow.issue_id) as Array<{ recording_id: string }>).map(
-              r => r.recording_id,
-            ),
-          );
-          const blockedIds = this.getBlockedRecordingIds(input.accountDomain);
-          const backups = this.db
-            .prepare(`
-              SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
-                     recall_channels_json, reason_text, evidence_tags_json
-              FROM daily35_backup_pool
-              WHERE issue_id = ? AND consumed = 0
-              ORDER BY rank_order ASC
-            `)
-            .all(issueRow.issue_id) as Array<{
-              rank_order: number;
-              recording_id: string;
-              slot_tier: string;
-              seed_recording_id: string | null;
-              seed_title: string | null;
-              recall_channels_json: string;
-              reason_text: string;
-              evidence_tags_json: string | null;
-            }>;
-
-          for (const slot of matchingSlots) {
-            const pick =
-              backups.find(b => b.slot_tier === slot.slot_tier && !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id))
-              ?? backups.find(b => !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id));
-
-            if (pick) {
-              activeIds.add(pick.recording_id);
-              this.db
-                .prepare('UPDATE daily35_backup_pool SET consumed = 1 WHERE issue_id = ? AND rank_order = ?')
-                .run(issueRow.issue_id, pick.rank_order);
-              this.db
-                .prepare(`
-                  UPDATE daily35_items
-                  SET recording_id = ?, slot_tier = ?, seed_recording_id = ?, seed_title = ?,
-                      recall_channels_json = ?, reason_text = ?, evidence_tags_json = ?,
-                      replaced_count = replaced_count + 1, updated_at = ?
-                  WHERE issue_id = ? AND slot_index = ?
-                `)
-                .run(
-                  pick.recording_id,
-                  slot.slot_tier,
-                  pick.seed_recording_id,
-                  pick.seed_title,
-                  pick.recall_channels_json,
-                  pick.reason_text,
-                  pick.evidence_tags_json,
-                  input.nowMs,
-                  issueRow.issue_id,
-                  slot.slot_index,
-                );
-            } else {
-              // 备用池已空时移除该槽位，宁缺毋滥
-              this.db
-                .prepare('DELETE FROM daily35_items WHERE issue_id = ? AND slot_index = ?')
-                .run(issueRow.issue_id, slot.slot_index);
-            }
-            replacedSlots.push(slot.slot_index);
-          }
-
+      if (input.event.eventType === 'dislike_recording') {
+        // 即使遇到历史半成功幂等重试（taste_events 已存在但屏蔽未落盘），仍在同一事务内补齐屏蔽与换槽
+        const alreadyBlocked = !accepted && Boolean(
           this.db
-            .prepare('UPDATE daily35_issues SET revision = revision + 1, updated_at = ? WHERE issue_id = ?')
-            .run(input.nowMs, issueRow.issue_id);
+            .prepare('SELECT 1 FROM blocked_recordings WHERE account_domain = ? AND recording_id = ? LIMIT 1')
+            .get(input.accountDomain, targetRecordingId),
+        );
+        if (accepted || !alreadyBlocked) {
+          const swapped = this.applyBlockAndReplaceInTx({
+            accountDomain: input.accountDomain,
+            recordingId: targetRecordingId,
+            recommendationDate: input.recommendationDate,
+            nowMs: input.nowMs,
+          });
+          touchedIssue = swapped.touchedIssue;
+          replacedSlots = swapped.replacedSlots;
         }
       }
 
@@ -1648,6 +1945,7 @@ export class RecommendationsStore {
 
     const refreshedIssue = touchedIssue ? this.getIssueByDate(input.accountDomain, input.recommendationDate) : null;
     return {
+      accepted,
       ...(refreshedIssue ? { issue: refreshedIssue } : {}),
       replacedSlots,
     };
@@ -1665,40 +1963,36 @@ export class RecommendationsStore {
       || input.event.playbackOrigin === 'test-audition'
       || input.event.eventType === 'system_interrupt';
 
-    try {
-      const result = this.db
-        .prepare(`
-          INSERT OR IGNORE INTO taste_events (
-            event_id, account_domain, recording_id, issue_id, slot_index, event_type,
-            listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
-            interrupt_reason, device_id, idempotency_key, occurred_at,
-            session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `)
-        .run(
-          input.eventId,
-          input.accountDomain,
-          this.resolveCanonicalRecordingId(input.event.recordingId),
-          input.event.issueId ?? null,
-          input.event.slotIndex ?? null,
-          input.event.eventType,
-          input.event.listenedMs ?? null,
-          input.event.trackDurationMs ?? null,
-          input.event.playbackOrigin ?? 'other',
-          excludeFromLearning ? 1 : 0,
-          input.event.interruptReason ?? null,
-          input.event.deviceId ?? null,
-          input.event.idempotencyKey ?? null,
-          input.event.occurredAt ?? input.nowMs,
-          input.event.sessionId ?? null,
-          input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
-          input.event.isBackupReplacement ? 1 : 0,
-          input.event.playbackEndReason ?? null,
-        );
-      return { accepted: Number(result.changes) > 0 };
-    } catch {
-      return { accepted: false };
-    }
+    const result = this.db
+      .prepare(`
+        INSERT OR IGNORE INTO taste_events (
+          event_id, account_domain, recording_id, issue_id, slot_index, event_type,
+          listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
+          interrupt_reason, device_id, idempotency_key, occurred_at,
+          session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.eventId,
+        input.accountDomain,
+        this.resolveCanonicalRecordingId(input.event.recordingId),
+        input.event.issueId ?? null,
+        input.event.slotIndex ?? null,
+        input.event.eventType,
+        input.event.listenedMs ?? null,
+        input.event.trackDurationMs ?? null,
+        input.event.playbackOrigin ?? 'other',
+        excludeFromLearning ? 1 : 0,
+        input.event.interruptReason ?? null,
+        input.event.deviceId ?? null,
+        input.event.idempotencyKey ?? null,
+        input.event.occurredAt ?? input.nowMs,
+        input.event.sessionId ?? null,
+        input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
+        input.event.isBackupReplacement ? 1 : 0,
+        input.event.playbackEndReason ?? null,
+      );
+    return { accepted: Number(result.changes) > 0 };
   }
 
   getBlockedRecordingIds(accountDomain: string): Set<string> {
@@ -1870,7 +2164,7 @@ export class RecommendationsStore {
           AND exclude_from_learning = 0
           AND occurred_at >= ?
           AND event_type IN ('effective_listen', 'replay', 'heart', 'manual_skip', 'play_start')
-        ORDER BY occurred_at ASC
+        ORDER BY occurred_at DESC, rowid DESC
         LIMIT ?
       `)
       .all(accountDomain, cutoffMs, limit) as Array<{
@@ -1881,6 +2175,7 @@ export class RecommendationsStore {
         occurred_at: number;
         session_id: string | null;
       }>;
+    rows.reverse();
     return rows.map(r => ({
       recordingId: r.recording_id,
       eventType: r.event_type,

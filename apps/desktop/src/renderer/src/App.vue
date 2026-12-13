@@ -23,7 +23,7 @@ import AlbumAmbientBackground from './components/AlbumAmbientBackground.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
 import AudioDspDrawer from './components/audio/AudioDspDrawer.vue'
 import ListeningRoomView from './components/acoustics/ListeningRoomView.vue'
-import { localPlaybackSeekAllowed } from './components/player/details.js'
+import { localPlaybackSeekAllowed, localPlaybackSubmissionUnconfirmed } from './components/player/details.js'
 import HomeView from './components/HomeView.vue'
 import SafeArtwork from './components/SafeArtwork.vue'
 import NowPlayingView from './components/NowPlayingView.vue'
@@ -1241,10 +1241,19 @@ watch(() => [selectedZone.value?.zoneId, coreState.value?.roon], () => {
   if (desktopReadReady.value && (currentView.value === 'local-library') && !deferInitialAlbumContextReads()) void localLibrary.refreshContext()
 })
 const hasPlaybackIssue = computed(() => Boolean(playbackState.value?.lastIssue || actionError.value))
+const localPlaybackUnconfirmed = computed(() => localPlaybackSubmissionUnconfirmed(playbackState.value))
 const playbackFailureMessage = computed(() => playbackFailureNotice({
   ready: playbackSyncStatus.value === 'ready', diagnostics: currentView.value === 'diagnostics',
   unconfirmed: Boolean(catalogLocalUnconfirmed.value), snapshot: playbackState.value,
 }))
+async function recoverLocalPlaybackLock(): Promise<void> {
+  const ok = await playback.recoverLocalUnconfirmed()
+  if (ok) {
+    localLibrary.resetUnconfirmedPlay()
+    catalogPlaybackRecovery.message.value = ''
+    showToast('已重置播放锁定，可以重新点播')
+  }
+}
 const greeting = computed(() => {
   const hour = new Date().getHours()
   return hour >= 5 && hour < 12 ? '早上好' : hour >= 12 && hour < 18 ? '下午好' : '晚上好'
@@ -2470,7 +2479,7 @@ onUnmounted(() => {
           @open-settings="navigate('settings')"
         />
 
-        <LocalLibraryView @open-settings="navigate('settings')" :scan-jobs="initialScanJobs" :scan-status-error="initialScanStatusError" @updated="refreshLocalBrowserViews" v-else-if="currentView === 'local-library'" ref="localLibraryViewRef" v-model:view-mode="localLibraryViewMode" v-model:selected-track-id="localLibrarySelectedTrackId" :album-back-label="catalogAlbumNavigation.backLabel.value" @back-album="catalogAlbumNavigation.back" @select-album="catalogAlbumNavigation.clear" external-relocation-dialog external-maintenance-dialogs external-session-lifecycle :browser="albumBrowser" :workspace="workbenchLibrary" :session="localLibrary" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" />
+        <LocalLibraryView @open-settings="navigate('settings')" :scan-jobs="initialScanJobs" :scan-status-error="initialScanStatusError" @updated="refreshLocalBrowserViews" v-else-if="currentView === 'local-library'" ref="localLibraryViewRef" v-model:view-mode="localLibraryViewMode" v-model:selected-track-id="localLibrarySelectedTrackId" :album-back-label="catalogAlbumNavigation.backLabel.value" @back-album="catalogAlbumNavigation.back" @select-album="catalogAlbumNavigation.clear" external-relocation-dialog external-maintenance-dialogs external-session-lifecycle :browser="albumBrowser" :workspace="workbenchLibrary" :session="localLibrary" :playback-state="playbackState" @open-queue="openQueue" @open-outbox="commandOutboxOpen = true" @recover-local-lock="recoverLocalPlaybackLock" />
 
 
         <CollectionView
@@ -3092,6 +3101,7 @@ onUnmounted(() => {
       <button v-if="catalogLocalUnconfirmed" type="button" class="text-button" :disabled="catalogPlaybackRecovery.checking.value || playbackStartPending" @click="catalogPlaybackRecovery.check">{{ catalogPlaybackRecovery.checking.value ? '正在核对…' : '核对播放请求' }}</button>
       <button v-else-if="playbackFailureMessage" type="button" class="text-button" @click="navigate('diagnostics')">查看诊断</button>
       <button v-else type="button" class="text-button" aria-label="关闭播放请求提示" @click="catalogPlaybackRecovery.message.value = ''">关闭</button>
+      <button v-if="localPlaybackUnconfirmed" type="button" class="text-button" :disabled="playbackStartPending" @click="recoverLocalPlaybackLock">解除播放锁定</button>
     </aside>
     <LocalArtworkDialog v-if="localLibrary.artwork.isOpen.value" :session="localLibrary.artwork" :source-writes-available="localLibrary.sourceWrites.capable" @source-writes="sourceFromArtwork" />
     <LocalOrganizerDialog v-if="localLibrary.organizer.isOpen.value" :session="localLibrary.organizer" :source-writes-available="localLibrary.sourceWrites.capable" @open-outbox="commandOutboxOpen = true" @return-focus="returnLocalMaintenanceFocus" @source-writes="sourceFromOrganizer" />

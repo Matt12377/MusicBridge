@@ -242,6 +242,7 @@ export interface MusicBridgePublicApi extends LocalAlbumLibraryPublicApi, LocalW
   pause: (target?: import('@music-bridge/contracts').RecordingPlaybackTarget) => Promise<PlaybackSnapshot>
   resume: () => Promise<PlaybackSnapshot>
   stop: () => Promise<PlaybackSnapshot>
+  recoverLocalPlaybackUnconfirmed: () => Promise<PlaybackSnapshot>
   next: () => Promise<PlaybackSnapshot>
   previous: () => Promise<PlaybackSnapshot>
   setPlaybackMode: (request: import('@music-bridge/contracts').PlaybackModeRequest) => Promise<PlaybackSnapshot>
@@ -556,6 +557,7 @@ export const PUBLIC_API_KEYS = [
   'pause',
   'resume',
   'stop',
+  'recoverLocalPlaybackUnconfirmed',
   'next',
   'previous',
   'setPlaybackMode',
@@ -784,6 +786,7 @@ export function createPreloadApi(
   mousaDaily35Api?: MousaDaily35PublicApi,
   cassetteBookApi?: CassetteBookPublicApi,
   libraryGovernanceApi?: LibraryGovernancePublicApi,
+  recoverLocalPlaybackUnconfirmed?: () => Promise<PlaybackSnapshot>,
 ): MusicBridgePublicApi {
   const collectionUnavailable = async (): Promise<never> => { throw new Error('库存服务暂时不可用') }
   const legacyUnavailable = async (): Promise<never> => { throw new Error('[NOT_READY] 本地关联服务尚未就绪，请重新读取；已有记录保留。') }
@@ -978,6 +981,7 @@ export function createPreloadApi(
     pause,
     resume,
     stop,
+    recoverLocalPlaybackUnconfirmed: recoverLocalPlaybackUnconfirmed ?? stop,
     next,
     previous,
     setPlaybackMode: setPlaybackMode ?? collectionUnavailable,

@@ -469,10 +469,21 @@ export class MousaDaily35Service {
     const liveIndexVersion = this.audioIndex?.indexVersion;
     const forceRefresh = options.refresh === true;
     const existing = this.store.getIssueByDate(accountDomain, recommendationDate);
+    const isDegenerateColdStart = Boolean(
+      existing
+      && existing.seedCount === 0
+      && existing.items.length >= 10
+      && (
+        new Set(existing.items.map(it => (it.recording.artists[0] ?? '').trim().toLocaleLowerCase())).size
+          <= Math.min(3, Math.floor(existing.items.length / 4))
+        || (liveIndexVersion && existing.items.every(it => it.analysisState === 'metadata_only'))
+      ),
+    );
     const shouldUpgradeUnindexed = Boolean(
       existing && (
         (!existing.indexVersion && liveIndexVersion)
         || existing.policyVersion !== DEFAULT_DAILY35_POLICY.policyVersion
+        || isDegenerateColdStart
       ),
     );
     if (existing && !shouldUpgradeUnindexed && !forceRefresh) {
@@ -656,10 +667,11 @@ export class MousaDaily35Service {
     const acceptedEventIds: string[] = [];
 
     for (const event of options.events) {
-      const result = this.store.recordFeedbackEvent({
+      const result = this.store.recordFeedbackAndApply({
         eventId: randomUUID(),
         accountDomain,
         event,
+        recommendationDate,
         nowMs,
       });
       if (event.idempotencyKey) {
@@ -669,21 +681,9 @@ export class MousaDaily35Service {
         accepted += 1;
       } else {
         deduplicated += 1;
-        continue;
       }
-
-      if (event.eventType === 'dislike_recording') {
-        // 备用曲屏蔽仅屏蔽实际展示/播放的录音，绝不误屏蔽原主单槽位录音
-        const targetRecordingId = this.store.resolveCanonicalRecordingId(event.recordingId);
-        const swapped = this.store.blockRecordingAndReplaceSlot({
-          accountDomain,
-          recordingId: targetRecordingId,
-          recommendationDate,
-          nowMs,
-        });
-        if (swapped.issue) latestIssue = swapped.issue;
-        for (const slot of swapped.replacedSlots) replacedSlots.add(slot);
-      }
+      if (result.issue) latestIssue = result.issue;
+      for (const slot of result.replacedSlots) replacedSlots.add(slot);
     }
 
     // Audit D07: Always adapt feedback issue replies to the requesting targetClient!

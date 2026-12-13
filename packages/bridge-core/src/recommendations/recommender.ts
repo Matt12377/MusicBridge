@@ -582,12 +582,39 @@ export async function generateDaily35Plan(options: {
     );
   };
 
-  // --- 冷启动分支：新成员无红心时，提供可解释的纯本地分层试探列表（绝不借用家人或平台数据） ---
+  // --- 冷启动分支：新成员无红心时，优先从声学索引跨全流派分层抽样（严格一艺人一曲），再由本地跨库抽样补足 ---
   const isColdStart = seeds.length === 0;
   if (isColdStart) {
-    if (localCatalog) {
+    const coldArtists = new Set<string>();
+    if (audioIndex?.sampleStratifiedDiverse) {
+      try {
+        const acousticSample = audioIndex.sampleStratifiedDiverse({
+          limit: Math.max(policy.targetCount * 3, 105),
+          allowCueSegments: allowDesktopCue,
+          excludeRecordingIds: blockedIds,
+          seedHash: dateSeedHash,
+          maxPerArtist: 1,
+        });
+        acousticSample.forEach((tr, idx) => {
+          const ak = primaryArtistKey(tr.artists);
+          if (coldArtists.has(ak)) return;
+          coldArtists.add(ak);
+          const tags = [tr.primaryGenre, '新成员试探', ...(tr.editionLabel ? [tr.editionLabel] : [])].filter(Boolean);
+          registerAcousticTrack(tr, 'acoustic-genre', idx, undefined, {
+            explore: true,
+            tags,
+          });
+        });
+      } catch {
+        // 声学索引异常时回退本地目录抽样
+      }
+    }
+    if (localCatalog && candidates.size < Math.max(policy.targetCount * 2, 70)) {
       const sample = localCatalog.sampleDeepCuts(Math.max(policy.targetCount * 2, 70), dateSeedHash);
       sample.forEach((tr, idx) => {
+        const ak = primaryArtistKey(tr.artists);
+        if (coldArtists.size >= policy.targetCount && coldArtists.has(ak)) return;
+        coldArtists.add(ak);
         registerLocalTrack(tr, 'local-deep-cut', idx, undefined, {
           explore: true,
           tag: '新成员试探',
@@ -1029,9 +1056,12 @@ export async function generateDaily35Plan(options: {
   });
 
   const rotationOffset = (dayOfYear(options.recommendationDate) + (options.refreshRevision ?? 0)) % 3;
+  const effectivePolicy: Daily35PolicyConfig = isColdStart
+    ? { ...policy, maxPerPrimaryArtist: 1, maxPerAlbum: 1 }
+    : policy;
   const reranked = selectDaily35WithMMR({
     candidates: rerankInputs,
-    policy,
+    policy: effectivePolicy,
     rotationOffset,
   });
 

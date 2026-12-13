@@ -283,6 +283,7 @@ export interface CoreRuntime {
   setVolume(request: VolumeRequest): Promise<VolumeSnapshot>;
   seekPlayback(positionMs: number): Promise<{ positionMs: number }>;
   playbackStop(): Promise<PlaybackSnapshot>;
+  playbackRecoverLocalUnconfirmed?(): Promise<PlaybackSnapshot>;
   playbackNext(): Promise<PlaybackSnapshot>;
   playbackPrevious(): Promise<PlaybackSnapshot>;
   playbackSetMode?(request: import('@music-bridge/contracts').PlaybackModeRequest): Promise<PlaybackSnapshot>;
@@ -571,6 +572,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   const collectionDbPath = options.collectionDbPath ?? path.join(process.cwd(), 'collection.v1.sqlite');
   let recommendationsStore: RecommendationsStore | undefined;
   let mousaDaily35: MousaDaily35Service | undefined;
+  let sharedLocalCatalogReader: ReturnType<typeof createReadOnlyLocalCatalogReader> | undefined;
   let governanceStore: LibraryGovernanceStore | undefined;
   let governanceProjector: GovernanceOverlayProjector | undefined;
   let libraryGovernance: LibraryGovernanceService | undefined;
@@ -620,6 +622,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       // non-fatal idempotent owner migration
     }
     const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
+    sharedLocalCatalogReader = localCatalogReader;
     const acousticIndexDir = path.join(path.dirname(recommendationsDbPath), 'recommendations-index');
     acousticIndex = new FileAudioIndexPort(acousticIndexDir);
     mousaDaily35 = new MousaDaily35Service({
@@ -1202,6 +1205,9 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let shutdownStarted = false;
   let shutdownFlight: Promise<void> | undefined;
   const mobileContentRuntimes = new Set<ReturnType<typeof createMobileContentRuntime>>();
+  const notifyAllMobileContentProviderChanged = async (): Promise<void> => {
+    await Promise.allSettled([...mobileContentRuntimes].map(candidate => candidate.providerChanged()));
+  };
   const forgetDeviceScopeExcept = (source: ReturnType<typeof createMobileContentRuntime> | undefined, deviceId: string): void => {
     for (const candidate of mobileContentRuntimes) {
       if (candidate !== source) candidate.forgetDeviceScope(deviceId);
@@ -1927,7 +1933,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   }
   const members=new Map<string,{runtime:CoreRuntime;provider:NeteaseClient;close():Promise<void>}>();
   const runtimeNetease=new WeakMap<object, NeteaseClient>();
-  // 每个成员独立的联网会话和私人记录，共享同一只读曲库、声学索引及唯一数据所有者。
+  // 每个成员拥有独立的红心、今日私藏、收藏与个人歌单，共享家庭只读本地曲库、网易云云端曲库、声学索引与音响输出。
   function openMember(id:string, shared:CoreRuntime) {
     if(!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(id) || shutdownStarted) throw new MobileServiceError(403,'RESOURCE_REVOKED');
     const existing=members.get(id);
@@ -1935,38 +1941,19 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     if(members.size>=15) throw new MobileServiceError(429,'BUSY');
     const domain='member:'+id;
     const directory=path.dirname(recommendationsDbPath);
-    const netease=new NeteaseClient(undefined,undefined,undefined,{requestMaximumActive:8,requestMaximumInteractive:6,requestMaximumQueued:32});
-    const qr=new QrLoginStateMachine(netease);
     const favoriteRepository=createLocalFavoriteRepository(recommendationsDbPath===':memory:'?undefined:path.join(directory,'favorites-'+id+'.json'));
     const store=new RecommendationsStore(recommendationsDbPath===':memory:'?':memory:':path.join(directory,'recommendations-'+id+'.sqlite'));
+    // U4-1: 复用同一只读 LocalCatalogReader，确保媒体治理更新后所有家庭成员立即可见最新元数据与封面
+    const memberLocalCatalog = sharedLocalCatalogReader ?? createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
     const mousaDaily35=new MousaDaily35Service({store,getAccountDomain:()=>domain,
-      localCatalog:createReadOnlyLocalCatalogReader(collectionDbPath,governanceStore),...(acousticIndex?{audioIndex:acousticIndex}:{}),
+      localCatalog:memberLocalCatalog,...(acousticIndex?{audioIndex:acousticIndex}:{}),
       allowDesktopCueSegments:true,...(options.now?{now:options.now}:{})});
+    // U1: 网易云作为家庭共用云端曲库，各成员共享主账号的 NetEase 会话，但个人红心/歌单/今日私藏严格按 memberDomain 隔离
     const mobile=options.datasetOwnerEndpoint?createMobileContentRuntime({owner:options.datasetOwnerEndpoint,netease,memberDomain:domain,
       onDeviceScopeUpdated:(deviceId)=>forgetDeviceScopeExcept(mobile,deviceId),
       assertCurrent:()=>{if(runtime!=='ready'||shutdownStarted)throw new MobileServiceError(503,'BUSY');}}):undefined;
     if (mobile) mobileContentRuntimes.add(mobile);
-    let initialization:Promise<void>|undefined, generation=0;
-    let account:PublicAccountState={status:'missing'};
-    const refresh=async()=>{
-      const request=generation;
-      if(!netease.configured) return account;
-      try {
-        const profile=await netease.getPublicAccountProfile();
-        if(request===generation) account={status:'ready',profile};
-      } catch(error) {
-        if(request===generation) {
-          account={status:'unavailable'};
-          if(asBridgeError(error).code==='AUTH_EXPIRED') { qr.markExpired(); netease.clearCredential(); await mobile?.providerChanged(); }
-        }
-      }
-      return account;
-    };
-    const clear=async()=>{
-      generation++;
-      account={status:'missing'};netease.clearCredential();qr.markMissing();
-      await mobile?.providerChanged();
-    };
+    let initialization:Promise<void>|undefined;
     const personal:Partial<CoreRuntime>={
       mousaDaily35,
       async mobileContentRpc(call,signal,onSettled) {
@@ -1982,62 +1969,25 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         signal.throwIfAborted();
         return mobile.request(call,signal,onSettled);
       },
-      async verifyProviderCredential(credential){return {status:await netease.verifyCredentialStatus(credential)};},
-      async setProviderCredential(credential){
-        generation++;netease.setCredential(credential);account={status:'loading'};qr.markAuthorized();
-        await mobile?.providerChanged();
-        const refreshFlight = refresh();
-        await Promise.race([
-          refreshFlight,
-          new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, 1500);
-            timer.unref();
-          }),
-        ]);
-        return shared.getState();
+      async clearProviderCredential(){
+        throw new BridgeError('BAD_REQUEST','网易云曲库为家庭共用，请切回主账号退出登录',{httpStatus:403});
       },
-      async clearProviderCredential(){await clear();return shared.getState();},
-      getAuthState:()=>qr.getState(),beginQrLogin:()=>qr.begin(),pollQrLogin:key=>qr.poll(key),cancelQrLogin:key=>qr.cancel(key),
-      async logoutProvider(){try{return await qr.logout();}finally{await clear();}},
-      getAccountState:()=>account,refreshAccountProfile:refresh,
-      getDailyRecommendations:()=>netease.getDailyRecommendations(),
-      getLyrics:(trackId)=>netease.getLyrics(trackId),
-      mobileLyricsMatch: createMobileLyricsMatcher(lyricsMatchRepository, {
-        get configured() { return netease.configured; },
-        searchTracks: (query, page) => netease.searchTracks(query, page),
-        getLyrics: trackId => netease.getLyrics(trackId),
-      }, trackId => {
-        const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
-        return ctx?.kind === 'local-file' && ctx.localTrackId === trackId ? ctx.signature : undefined;
-      }, async signature => {
-        lyricsResolver.invalidate(signature.key);
-        const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
-        if (ctx?.kind === 'local-file' && ctx.signature?.key === signature.key) {
-          await lyrics.reloadActiveLocalLyrics({ ...ctx, signature, manualEligible: true });
-        }
-      }),
-      searchTracks:(q,page)=>netease.searchTracks(q,page),searchAlbums:(q,page)=>netease.searchAlbums(q,page),
-      searchArtists:(q,page)=>netease.searchArtists(q,page),searchSuggestions:q=>netease.searchSuggestions(q),
-      getArtistProfile:artist=>netease.getArtistProfile(artist),getArtistAlbums:(artist,page)=>netease.getArtistAlbums(artist,page),
-      getArtist:(artist,page)=>netease.getArtist(artist,page),getAlbum:(album,page)=>netease.getAlbum(album,page),
-      aggregateSearch:(q,page)=>aggregateSearch(q,page,netease),
-      getLikedTracks:page=>netease.getLikedTracks(page),getTrackLikeStatus:key=>netease.isTrackLiked(key),
-      getUserPlaylists:()=>netease.getUserPlaylists(),getPlaylist:(key,page)=>netease.getPlaylist(key,page),
-    likeTrack: async (trackId, liked) => netease.likeTrack(trackId, liked),
-    listFavorites: (kind, page) => favoriteRepository.listFavorites(kind, page),
-    async checkFavorite(descriptor) {
-      return { favorite: await favoriteRepository.isFavorite(descriptor) };
-    },
-    async setFavorite(descriptor, favorite) {
-      const item = await favoriteRepository.setFavorite(descriptor, favorite);
-      return { favorite, ...(item !== undefined ? { item } : {}) };
-    },
-
+      async logoutProvider(){
+        throw new BridgeError('BAD_REQUEST','网易云曲库为家庭共用，请切回主账号退出登录',{httpStatus:403});
+      },
+      listFavorites: (kind, page) => favoriteRepository.listFavorites(kind, page),
+      async checkFavorite(descriptor) {
+        return { favorite: await favoriteRepository.isFavorite(descriptor) };
+      },
+      async setFavorite(descriptor, favorite) {
+        const item = await favoriteRepository.setFavorite(descriptor, favorite);
+        return { favorite, ...(item !== undefined ? { item } : {}) };
+      },
     };
     const memberRuntime = Object.assign(Object.create(shared) as CoreRuntime, personal);
     runtimeNetease.set(memberRuntime, netease);
     const layer={runtime:memberRuntime,provider:netease,
-      async close(){try{if(mobile) mobileContentRuntimes.delete(mobile); await mobile?.close();}finally{netease.clearCredential();store.close();}}};
+      async close(){try{if(mobile) mobileContentRuntimes.delete(mobile); await mobile?.close();}finally{store.close();}}};
     members.set(id,layer);
     return layer;
   }
@@ -2158,14 +2108,14 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       if (status === 'expired') {
         netease.clearCredential();
         notifyProviderExpired();
-        await mobileContent?.providerChanged();
+        await notifyAllMobileContentProviderChanged();
       }
       return { status };
     },
 
     async setProviderCredential(credential: string): Promise<PublicBridgeState> {
       netease.setCredential(credential);
-      await mobileContent?.providerChanged();
+      await notifyAllMobileContentProviderChanged();
       credentialGeneration += 1;
       accountRequest = undefined;
       accountRequestGeneration = -1;
@@ -2187,7 +2137,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
 
     async clearProviderCredential(): Promise<PublicBridgeState> {
       netease.clearCredential();
-      await mobileContent?.providerChanged();
+      await notifyAllMobileContentProviderChanged();
       clearAccount('missing');
       emit(eventWithAuthState(qrLogin.markMissing()));
       const state = publicState();
@@ -2223,7 +2173,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       const state = await qrLogin.logout();
       netease.clearCredential();
       try {
-        await mobileContent?.providerChanged();
+        await notifyAllMobileContentProviderChanged();
       } catch {
         // 移动内容层通知失败不应阻止本地登出收口。
       }
@@ -2373,6 +2323,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     },
     async playbackStop() {
       await controller.stop();
+      return readPlayback();
+    },
+    async playbackRecoverLocalUnconfirmed() {
+      await controller.recoverLocalUnconfirmed();
       return readPlayback();
     },
     async playbackPause(target) {
@@ -3120,6 +3074,19 @@ export function createTestBridgeRuntime(options: TestBridgeRuntimeOptions = {}):
       syntheticGeneration += 1;
       playbackState = {
         ...playbackState,
+        state: 'idle',
+        positionMs: 0,
+        canStop: false,
+        canPause: false,
+        canResume: false,
+      };
+      return publishPlayback();
+    },
+    async playbackRecoverLocalUnconfirmed() {
+      syntheticGeneration += 1;
+      const { local: _droppedLocal, lastError: _droppedErr, lastIssue: _droppedIssue, ...rest } = playbackState;
+      playbackState = {
+        ...rest,
         state: 'idle',
         positionMs: 0,
         canStop: false,
