@@ -244,7 +244,7 @@ export function createReadOnlyLocalCatalogReader(
     trackArtworkById: ReadonlyMap<string, string>;
     trackOverrideCoverPathById: ReadonlyMap<string, string>;
   } | null = null;
-  const PLAYABLE_CACHE_TTL_MS = 5 * 60 * 1000;
+  const PLAYABLE_CACHE_TTL_MS = 30 * 60 * 1000;
 
   let cachedPinnedPrimaryDirs: { fetchedAt: number; dirs: Set<string> } | null = null;
 

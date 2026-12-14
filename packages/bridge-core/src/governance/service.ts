@@ -1335,9 +1335,21 @@ export class LibraryGovernanceService {
   private automaticRecognition?: AutomaticRecognition;
   private idleTimer?: NodeJS.Timeout;
   private idleJob: Promise<void> | undefined;
+  private lastBackgroundMutatedAt = 0;
+
+  /** 后台自动补词/补图/响度回填高频写入时不每 10 秒清空全库推荐缓存；最多每 15 分钟温和刷新一次。 */
+  private notifyBackgroundGovernanceMutated(): void {
+    this.invalidate();
+    const now = Date.now();
+    if (now - this.lastBackgroundMutatedAt >= 15 * 60 * 1000) {
+      this.lastBackgroundMutatedAt = now;
+      this.onGovernanceMutated?.();
+    }
+  }
+
   private startIdleBackfill(dataset:string, busy:()=>boolean, audio?:IdleLoudness):void {
     const work=new IdleBackfill(this.collectionDbPath,dataset,this.store,()=>{
-      this.invalidate(); this.onGovernanceMutated?.();
+      this.notifyBackgroundGovernanceMutated();
     },audio);
     const blocked=()=>this.genreClosed || busy() || !this.automaticProcessingEnabled();
     const run=async()=>{
@@ -1381,7 +1393,7 @@ export class LibraryGovernanceService {
     this.automaticRecognition = new AutomaticRecognition({
       database:this.collectionDbPath,store:this.store,online,busy:() => busy() || !!batchActive?.(),lyrics:this.lyricsResolver,lyricsTasks:this.lyricsTasks,
       artistDatabase:path.join(root,'artist-search',datasetId,'catalog.sqlite'),
-      changed:() => { this.invalidate(); this.onGovernanceMutated?.(); },
+      changed:() => { this.notifyBackgroundGovernanceMutated(); },
       privateLyricsSaved: trackId => this.notePrivateLyrics(trackId),
       covers:active => {
         if (this.artworkBatchStatus.state==='running' || busy() || !this.automaticProcessingEnabled()) return false;

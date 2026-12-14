@@ -223,6 +223,7 @@ export class MusicAnalysisService {
   private stopRequested = false;
   private activeWorker: Worker | null = null;
   private cachedOverviewBase: MusicAnalysisOverview | null = null;
+  private cachedOverviewAtMs = 0;
   private cachedSemanticLookup: SemanticInsightLookup | null = null;
   private lastProgressEmitMs = 0;
   private job: MusicAnalysisJobStatus = {
@@ -330,14 +331,19 @@ export class MusicAnalysisService {
         });
         return;
       }
-      const full = this.getOverview();
+      if (forceFullQuery) this.cachedOverviewAtMs = 0;
+      const full = this.getOverview(forceFullQuery);
       this.cachedOverviewBase = full;
+      this.cachedOverviewAtMs = Date.now();
       this.lastProgressEmitMs = Date.now();
       this.onChanged?.(full);
     } catch { /* ignore */ }
   }
 
-  getOverview(): MusicAnalysisOverview {
+  getOverview(forceRefresh = false): MusicAnalysisOverview {
+    if (!forceRefresh && this.cachedOverviewBase && Date.now() - this.cachedOverviewAtMs < 60_000) {
+      return { ...this.cachedOverviewBase, job: { ...this.job } };
+    }
     const bundle = this.resolveAcousticBundle();
     const counts = this.db.prepare(`
       SELECT
@@ -396,7 +402,7 @@ export class MusicAnalysisService {
       count: Number(r.cnt),
     }));
 
-    return {
+    const overview: MusicAnalysisOverview = {
       indexedAcousticTracks: bundle?.trackCount ?? 0,
       semanticTaggedTracks: Number(counts?.semantic_count ?? 0),
       theoryAnalyzedTracks: Number(counts?.theory_count ?? 0),
@@ -408,6 +414,9 @@ export class MusicAnalysisService {
       job: { ...this.job },
       lastUpdatedAt: counts?.last_updated ?? null,
     };
+    this.cachedOverviewBase = overview;
+    this.cachedOverviewAtMs = Date.now();
+    return overview;
   }
 
   /** Called directly when Karaoke Studio finishes analyzing a track so BPM/Key immediately feed back into Media Center! */
@@ -454,6 +463,7 @@ export class MusicAnalysisService {
       now,
     );
     this.cachedSemanticLookup = null;
+    this.cachedOverviewAtMs = 0;
     if (!input.silent) {
       this.onMutated?.();
       this.emitChanged(true);

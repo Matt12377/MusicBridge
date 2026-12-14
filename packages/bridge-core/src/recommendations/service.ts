@@ -933,7 +933,7 @@ export class MousaDaily35Service {
     const cacheKey = `${accountDomain}::${generatedDate}`;
 
     const cached = this.localChannelPreviewsCache.get(cacheKey);
-    if (cached && nowMs - cached.fetchedAt < 5 * 60 * 1000) {
+    if (cached && nowMs - cached.fetchedAt < 60 * 60 * 1000) {
       return cached.result;
     }
 

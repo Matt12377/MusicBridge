@@ -646,6 +646,13 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       allowDesktopCueSegments: true,
       ...(options.now ? { now: options.now } : {}),
     });
+    if (recommendationsDbPath !== ':memory:' && collectionDbPath) {
+      const warmTimer = setTimeout(() => {
+        if (shutdownStarted) return;
+        void mousaDaily35?.getLocalChannelPreviewsAsync().catch(() => {});
+      }, 12_000);
+      warmTimer.unref();
+    }
     if (governanceStore) {
       libraryGovernance = new LibraryGovernanceService({
         collectionDbPath,
