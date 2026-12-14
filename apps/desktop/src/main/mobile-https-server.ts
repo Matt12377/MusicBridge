@@ -469,7 +469,13 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
         }
         if (isMobileDaily35Request(request.method ?? '', target.path)) {
           if (!options.daily35) throw serviceFailure(404, 'INVALID_REQUEST')
-          if (controls.size >= MOBILE_HTTPS_LIMITS.concurrentRequests) throw serviceFailure(429, 'BUSY')
+          const isBrowseOrDaily = target.path === '/mobile/v1/mousa/browse' || target.path === '/mobile/v1/mousa/daily-35' || target.path === '/mobile/v1/mousa/daily-35/renew'
+          const dailyLimit = isBrowseOrDaily ? MOBILE_HTTPS_LIMITS.concurrentRequests * 2 : MOBILE_HTTPS_LIMITS.concurrentRequests * 2
+          if (controls.size >= dailyLimit) throw serviceFailure(429, 'BUSY')
+          if (isBrowseOrDaily) {
+            clearTimeout(deadline)
+            deadline = setTimeout(() => { cancel(); response.destroy() }, 60_000)
+          }
           controls.add(controller)
           socketTurn = socketGate.enter(request.socket, controller.signal)
           await withAbort(socketTurn.ready, controller.signal)

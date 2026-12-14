@@ -104,6 +104,8 @@ export class MousaDaily35Service {
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
+  private readonly localChannelPreviewsCache = new Map<string, { fetchedAt: number; result: MousaLocalChannelPreviewsResult }>();
+  private readonly inFlightChannelPreviews = new Map<string, Promise<MousaLocalChannelPreviewsResult>>();
   private readonly profileSummaryCache = new Map<string, { fetchedAt: number; indexVersion: string | undefined; summary: MousaTasteProfileSummary }>();
 
   // 按 (accountDomain, recommendationDate) 单飞，确保 Mac 与 iPhone 并发首取拿到同一期、同顺序
@@ -122,6 +124,7 @@ export class MousaDaily35Service {
 
   invalidateLocalChannelCache(): void {
     this.localChannelCache.clear();
+    this.localChannelPreviewsCache.clear();
   }
 
   /**
@@ -918,47 +921,80 @@ export class MousaDaily35Service {
     return playlist;
   }
 
-  /** 异步让出事件循环版本：7 个本地分类频道逐个计算并在频道间让出事件循环，保障 Roon 心跳与音频网关实时响应。 */
+  /** 异步让出事件循环版本：11 个本地分类频道按日单飞去重并共享缓存，避免并发请求踩踏阻塞 Roon 与移动端网关。 */
   async getLocalChannelPreviewsAsync(options: {
     timeZone?: string | undefined;
     accountDomain?: string | undefined;
   } = {}): Promise<MousaLocalChannelPreviewsResult> {
-    const channels: MousaLocalChannelPreview[] = [];
-    for (const channelId of MOUSA_LOCAL_CHANNEL_IDS) {
+    const accountDomain = this.resolveAccountDomain(options.accountDomain);
+    const timeZone = resolveValidTimeZone(options.timeZone);
+    const nowMs = this.now();
+    const generatedDate = formatServiceDate(nowMs, timeZone);
+    const cacheKey = `${accountDomain}::${generatedDate}`;
+
+    const cached = this.localChannelPreviewsCache.get(cacheKey);
+    if (cached && nowMs - cached.fetchedAt < 5 * 60 * 1000) {
+      return cached.result;
+    }
+
+    const existingFlight = this.inFlightChannelPreviews.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const work = (async (): Promise<MousaLocalChannelPreviewsResult> => {
+      // 预先加载一次可播曲库，使后续 11 个频道全部命中 localCatalog 内存缓存。
       await new Promise<void>(resolve => setImmediate(resolve));
-      const playlist = this.getLocalChannelPlaylist({
-        channelId,
-        timeZone: options.timeZone,
-        accountDomain: options.accountDomain,
-      });
-      const distinctHashes: string[] = [];
-      const sampleTrackIds: string[] = [];
-      const seen = new Set<string>();
-      for (const item of playlist.items) {
-        const hash = item.recording.localArtworkHash;
-        if (hash && !seen.has(hash)) {
-          seen.add(hash);
-          distinctHashes.push(hash);
-          if (item.localTrackId) sampleTrackIds.push(item.localTrackId);
-          if (distinctHashes.length >= 4) break;
-        }
-      }
-      if (sampleTrackIds.length < 4) {
+      this.localCatalog?.listAllPlayableTracks?.();
+
+      const channels: MousaLocalChannelPreview[] = [];
+      for (const channelId of MOUSA_LOCAL_CHANNEL_IDS) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const playlist = this.getLocalChannelPlaylist({
+          channelId,
+          timeZone,
+          accountDomain,
+        });
+        const distinctHashes: string[] = [];
+        const sampleTrackIds: string[] = [];
+        const seen = new Set<string>();
         for (const item of playlist.items) {
-          if (item.localTrackId && !sampleTrackIds.includes(item.localTrackId)) {
-            sampleTrackIds.push(item.localTrackId);
-            if (sampleTrackIds.length >= 4) break;
+          const hash = item.recording.localArtworkHash;
+          if (hash && !seen.has(hash)) {
+            seen.add(hash);
+            distinctHashes.push(hash);
+            if (item.localTrackId) sampleTrackIds.push(item.localTrackId);
+            if (distinctHashes.length >= 4) break;
           }
         }
+        if (sampleTrackIds.length < 4) {
+          for (const item of playlist.items) {
+            if (item.localTrackId && !sampleTrackIds.includes(item.localTrackId)) {
+              sampleTrackIds.push(item.localTrackId);
+              if (sampleTrackIds.length >= 4) break;
+            }
+          }
+        }
+        channels.push({
+          channelId,
+          totalMatched: playlist.totalMatched,
+          artworkHashes: distinctHashes,
+          ...(sampleTrackIds.length > 0 ? { sampleTrackIds } : {}),
+        });
       }
-      channels.push({
-        channelId,
-        totalMatched: playlist.totalMatched,
-        artworkHashes: distinctHashes,
-        ...(sampleTrackIds.length > 0 ? { sampleTrackIds } : {}),
-      });
+      const result: MousaLocalChannelPreviewsResult = { channels };
+      this.localChannelPreviewsCache.set(cacheKey, { fetchedAt: this.now(), result });
+      return result;
+    })();
+
+    this.inFlightChannelPreviews.set(cacheKey, work);
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightChannelPreviews.get(cacheKey) === work) {
+        this.inFlightChannelPreviews.delete(cacheKey);
+      }
     }
-    return { channels };
   }
 
   getLocalArtworkBatch(options: {
