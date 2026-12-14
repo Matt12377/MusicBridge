@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalRootView } from '@music-bridge/contracts'
+import { foldAlbumsIntoWorks, type FoldedAlbumEditionRef } from '../../../../../../../../packages/bridge-core/src/governance/work-folding.js'
 import type { LocalAlbumArtworkWindow, LocalAlbumBrowserSnapshot, LocalAlbumFilter, LocalAlbumSummary } from '../../../composables/application/local-library-browser/types.js'
 import { LOCAL_ALBUM_STATUSES } from '../../../composables/application/local-library-browser/types.js'
 import { appearanceKey } from '../../../appearance.js'
@@ -50,8 +51,9 @@ const grid = ref<{ focusAlbum(albumId: string): boolean; refresh(): void } | nul
 const appearance = inject(appearanceKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 const appleWallMode = ref<'mosaic' | 'grid'>('mosaic')
+const foldEditions = ref(true)
 const useAppleMosaic = computed(() => isAppleStyle.value && !props.showControls && appleWallMode.value === 'mosaic')
-const mosaicScopeKey = computed(() => `${props.state.rootId ?? ''}|${props.state.filter}|${quickFilter.value}|${props.state.query}`)
+const mosaicScopeKey = computed(() => `${props.state.rootId ?? ''}|${props.state.filter}|${quickFilter.value}|${props.state.query}|${foldEditions.value ? 'folded' : 'all'}`)
 const queryDraft = ref(props.state.query), rootDraft = ref(props.state.rootId ?? '')
 const filters: readonly LocalAlbumFilter[] = ['all', ...LOCAL_ALBUM_STATUSES.filter(value => value !== 'missing-artwork' && value !== 'missing-lyrics')]
 type QuickAlbumViewFilter = 'all' | 'split' | 'whole-disc' | 'master' | 'dsd' | 'hires' | 'flac' | 'wav'
@@ -79,7 +81,42 @@ function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter
   if (mode === 'wav') return formats !== undefined ? formats.includes('wav') : /(?:^|[^a-z0-9])wav(?:e)?(?:$|[^a-z0-9])/u.test(hay)
   return true
 }
-const displayedAlbums = computed(() => quickFilter.value === 'all' ? props.state.items : props.state.items.filter(album => matchesQuickFilter(album, quickFilter.value)))
+const foldedLookup = computed(() => foldAlbumsIntoWorks(props.state.items, {
+  foldMultiEditions: true,
+  includeWholeDiscBackups: false,
+  includeEmptyAlbums: false,
+}))
+const foldingActive = computed(() => foldEditions.value && props.state.filter === 'all' && !props.state.query.trim() && quickFilter.value !== 'whole-disc')
+const foldedHiddenCount = computed(() =>
+  foldedLookup.value.stats.foldedMultiEditionCards + foldedLookup.value.stats.foldedWholeDiscBackupCount + foldedLookup.value.stats.hiddenEmptyCount,
+)
+const editionCountByAlbumId = computed<Readonly<Record<string, number>>>(() => {
+  if (!foldingActive.value) return {}
+  const map: Record<string, number> = {}
+  for (const work of foldedLookup.value.works) {
+    if (work.editionCount >= 2) map[work.primary.id] = work.editionCount
+  }
+  return map
+})
+const selectedWorkEditions = computed<readonly FoldedAlbumEditionRef[]>(() => {
+  const album = props.state.selectedAlbum
+  if (!album) return []
+  return foldedLookup.value.workByAlbumKey.get(`${album.rootId}\0${album.id}`)?.editions ?? []
+})
+const displayedAlbums = computed(() => {
+  const base = foldingActive.value
+    ? foldedLookup.value.works.map(work => work.primary)
+    : props.state.filter === 'all'
+      ? props.state.items.filter(album => album.trackCount > 0)
+      : props.state.items
+  return quickFilter.value === 'all' ? base : base.filter(album => matchesQuickFilter(album, quickFilter.value))
+})
+function selectWorkEdition(edition: FoldedAlbumEditionRef): void {
+  const target = props.state.items.find(item => item.id === edition.id && item.rootId === edition.rootId)
+  if (!target) return
+  if (props.state.selectedAlbum?.id === target.id && props.state.selectedAlbum?.rootId === target.rootId) return
+  emit('select', target, origin?.scrollTop ?? props.state.scrollTop)
+}
 function selectQuickFilter(mode: QuickAlbumViewFilter): void {
   quickFilter.value = mode
 }
@@ -185,6 +222,18 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         >
           {{ opt.label }}
         </button>
+        <button
+          v-if="props.state.filter === 'all' && !props.state.query.trim() && quickFilter !== 'whole-disc'"
+          type="button"
+          class="quick-filter-chip"
+          :class="{ 'is-active': foldEditions }"
+          :aria-pressed="foldEditions"
+          :disabled="!props.readAvailable"
+          :title="foldEditions ? '当前按作品折叠多版本与整轨备份，点击展开全部独立发行' : '当前已展开全部独立发行，点击恢复按作品折叠'"
+          @click="foldEditions = !foldEditions"
+        >
+          {{ foldEditions ? (foldedHiddenCount > 0 ? `合并多版本 · 已收拢 ${foldedHiddenCount}` : '合并多版本') : '展开全部发行' }}
+        </button>
         <span v-if="quickFilter !== 'all'" class="quick-filter-count">{{ `当前匹配 ${displayedAlbums.length} / ${props.state.items.length} 张` }}</span>
         <button
           v-if="isAppleStyle && !props.showControls && appleWallMode === 'grid'"
@@ -207,6 +256,7 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         v-if="useAppleMosaic"
         ref="grid"
         :albums="displayedAlbums"
+        :edition-counts="editionCountByAlbumId"
         :scope-key="mosaicScopeKey"
         :empty-title="props.emptyTitle"
         :empty-copy="props.emptyCopy"
@@ -233,9 +283,9 @@ onUnmounted(() => { focusGeneration++; scrollRoot?.removeEventListener('scroll',
         @retry-artwork="emit('retry-artwork', $event)"
         @switch-grid="appleWallMode = 'grid'"
       />
-      <LocalAlbumGrid v-else ref="grid" :albums="displayedAlbums" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all' || quickFilter !== 'all'" :read-available="props.readAvailable" @select="selectAlbum" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" />
+      <LocalAlbumGrid v-else ref="grid" :albums="displayedAlbums" :edition-counts="editionCountByAlbumId" :empty-title="props.emptyTitle" :empty-copy="props.emptyCopy" :show-page-status="!props.state.backgroundArtwork" :artwork="props.state.artwork" :artwork-invalidation="props.state.artworkInvalidation" :active="props.state.active && !props.state.selectedAlbum" :loaded="props.state.loaded" :initial-loading="props.state.initialLoading" :refreshing="props.state.refreshing" :reconciling="props.state.reconciling" :loading-more="props.state.loadingMore" :has-more="props.state.hasMore" :total="foldingActive ? displayedAlbums.length : props.state.total" :error="props.state.error" :load-more-error="props.state.loadMoreError" :searching="!!props.state.query" :filtering="props.state.filter !== 'all' || quickFilter !== 'all'" :read-available="props.readAvailable" @select="selectAlbum" @retry="emit('retry')" @load-more="emit('load-more')" @artwork-window="updateArtworkWindow" @ensure-artwork="emit('ensure-artwork', $event)" @retry-artwork="emit('retry-artwork', $event)" />
     </div>
-    <LocalAlbumDetail v-if="props.state.selectedAlbum" ref="detail" :back-label="props.backLabel" :album="props.state.selectedAlbum" :tracks="props.state.tracks" :artwork="props.state.artwork[props.state.selectedAlbum.id]" :total="props.state.trackTotal" :has-more="props.state.tracksHasMore" :initial-loading="props.state.detailLoading" :loading-more="props.state.detailLoadingMore" :error="props.state.detailError" :refresh-error="props.state.detailRefreshError" :load-more-error="props.state.detailLoadMoreError" :stale="props.state.detailStale" :playback-pending="props.playbackPending" :read-available="props.readAvailable" :source-unavailable="sourceUnavailable" :source-status="sourceStatus" @back="emit('back')" @play="emit('play', $event)" @queue="emit('queue', $event)" @play-next="emit('play-next', $event)" @open-track="emit('open-track', $event)" @retry="emit('retry-detail')" @load-more="emit('load-more-tracks')" @retry-artwork="emit('retry-artwork', $event)" />
+    <LocalAlbumDetail v-if="props.state.selectedAlbum" ref="detail" :back-label="props.backLabel" :album="props.state.selectedAlbum" :work-editions="selectedWorkEditions" :tracks="props.state.tracks" :artwork="props.state.artwork[props.state.selectedAlbum.id]" :total="props.state.trackTotal" :has-more="props.state.tracksHasMore" :initial-loading="props.state.detailLoading" :loading-more="props.state.detailLoadingMore" :error="props.state.detailError" :refresh-error="props.state.detailRefreshError" :load-more-error="props.state.detailLoadMoreError" :stale="props.state.detailStale" :playback-pending="props.playbackPending" :read-available="props.readAvailable" :source-unavailable="sourceUnavailable" :source-status="sourceStatus" @back="emit('back')" @select-edition="selectWorkEdition" @play="emit('play', $event)" @queue="emit('queue', $event)" @play-next="emit('play-next', $event)" @open-track="emit('open-track', $event)" @retry="emit('retry-detail')" @load-more="emit('load-more-tracks')" @retry-artwork="emit('retry-artwork', $event)" />
   </section>
 </template>
 

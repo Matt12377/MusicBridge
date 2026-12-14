@@ -3,6 +3,7 @@ import { desktopArtworkKey } from '../../../../../../../../packages/bridge-core/
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { logLibraryOperation } from '../../../../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 const isRoonAlbumReference = (v: unknown): v is string => typeof v === 'string' && /^musicbridge-v2-entity-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(v)
+import type { FoldedAlbumEditionRef } from '../../../../../../../../packages/bridge-core/src/governance/work-folding.js'
 import type { LocalAlbumArtworkState, LocalAlbumSummary, LocalAlbumTrackItem } from '../../../composables/application/local-library-browser/types.js'
 import { localAlbumTrackPresentation } from '../../../composables/application/local-library-browser/presentation.js'
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
@@ -11,6 +12,7 @@ import { localAlbumDetailBadges, localAlbumIdentity, localAlbumIssueLabel } from
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
+  workEditions?: readonly FoldedAlbumEditionRef[]
   tracks: readonly LocalAlbumTrackItem[]
   artwork?: LocalAlbumArtworkState
   total?: number
@@ -33,6 +35,7 @@ const props = withDefaults(defineProps<{
 })
 const emit = defineEmits<{
   back: []
+  'select-edition': [edition: FoldedAlbumEditionRef]
   play: [trackId: string]
   queue: [trackId: string]
   'play-next': [trackId: string]
@@ -59,6 +62,15 @@ const artworkError = computed(() => imageFailed.value || props.artwork?.status =
 const artworkCoverage = computed(() => props.album.artworkState ?? (props.album.artworkAvailable ? 'available' : 'missing'))
 const artworkIdentity = computed(() => JSON.stringify([props.album.id, props.album.rootId, props.album.editionId, props.album.representativeTrackId, props.album.revision]))
 const canRetryArtwork = computed(() => props.readAvailable && props.artwork?.status !== 'loading' && (imageFailed.value || props.artwork?.canRetry))
+const hasMultipleEditions = computed(() => (props.workEditions?.length ?? 0) >= 2)
+function editionPillLabel(edition: FoldedAlbumEditionRef): string {
+  const base = edition.versionLabel?.trim() || (edition.isWholeDiscBackup ? '整轨母带备份' : edition.year ? `${edition.year} 版` : edition.title)
+  const formats = edition.audioFormats.length ? edition.audioFormats.slice(0, 2).map(f => f.toUpperCase()).join('/') : ''
+  const parts = [base]
+  if (edition.isWholeDiscBackup && !/整轨/u.test(base)) parts.push('整轨备份')
+  if (formats && !base.toUpperCase().includes(formats)) parts.push(formats)
+  return parts.join(' · ')
+}
 
 watch(() => [props.artwork?.dataUrl, props.artwork?.status], () => { imageFailed.value = false })
 function requestPlayback(action: 'play' | 'queue' | 'play-next', trackId: string | undefined): void {
@@ -196,6 +208,27 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
       </div>
     </div>
 
+    <div v-if="hasMultipleEditions" class="local-album-editions-strip" role="region" aria-label="同作品发行版本切换">
+      <div class="local-album-editions-header">
+        <span class="local-album-editions-title">发行版本切换</span>
+        <span class="local-album-editions-count">共 {{ props.workEditions!.length }} 版</span>
+      </div>
+      <div class="local-album-editions-pills">
+        <button
+          v-for="ed in props.workEditions"
+          :key="`${ed.rootId}:${ed.id}`"
+          type="button"
+          class="local-album-edition-pill"
+          :class="{ 'is-current': ed.id === props.album.id && ed.rootId === props.album.rootId, 'is-backup': ed.isWholeDiscBackup }"
+          :aria-pressed="ed.id === props.album.id && ed.rootId === props.album.rootId"
+          @click="emit('select-edition', ed)"
+        >
+          <span class="edition-pill-label">{{ editionPillLabel(ed) }}</span>
+          <span class="edition-pill-tracks">{{ ed.trackCount }} 首</span>
+        </button>
+      </div>
+    </div>
+
     <p v-if="props.error || props.refreshError" class="persistent-error" role="alert">{{ props.error || props.refreshError }} <button type="button" class="inline-action" :disabled="props.initialLoading" @click="emit('retry')">重试曲目读取</button></p>
     <LocalAlbumTrackList v-if="!props.error || props.tracks.length" :key="artworkIdentity" :tracks="tracks" @view-lyrics="previewLyrics" :readable-track-ids="readableTrackIds" :playable-track-ids="playableTrackIds" :busy="playbackLocked" :initial-loading="props.initialLoading" :loading-more="props.loadingMore" :has-more="props.hasMore" :total="props.total" :load-more-error="props.loadMoreError" @play="requestPlayback('play', $event.id)" @queue="requestPlayback('queue', $event.id)" @play-next="requestPlayback('play-next', $event.id)" @open-track="openTrack($event.id)" @load-more="emit('load-more')" />
 
@@ -250,6 +283,16 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 .local-album-source-status, .local-album-hint { color: var(--mb-text-secondary); font-size: 12px; line-height: 1.6; }
 .local-album-source-status { margin: 6px 0 0; }
 .local-album-hint { margin: 10px 0 0; }
+.local-album-editions-strip { margin: 0 0 22px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--mb-glass-border); background: var(--mb-glass-clear); }
+.local-album-editions-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.local-album-editions-title { font-size: 12px; font-weight: 600; color: var(--mb-text-primary); letter-spacing: 0.02em; }
+.local-album-editions-count { font-size: 11px; color: var(--mb-text-secondary); }
+.local-album-editions-pills { display: flex; flex-wrap: nowrap; gap: 8px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.local-album-edition-pill { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; min-height: 34px; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--mb-glass-border); background: rgba(255, 255, 255, 0.04); color: var(--mb-text-secondary); font-size: 12px; cursor: pointer; transition: background 140ms ease, color 140ms ease, border-color 140ms ease; }
+.local-album-edition-pill:hover { color: var(--mb-text-primary); background: rgba(255, 255, 255, 0.09); }
+.local-album-edition-pill.is-current { background: rgba(245, 211, 128, 0.16); color: #f5d380; border-color: rgba(245, 211, 128, 0.48); font-weight: 600; }
+.local-album-edition-pill.is-backup:not(.is-current) { border-style: dashed; color: #a7e4d4; border-color: rgba(130, 222, 198, 0.36); }
+.edition-pill-tracks { font-size: 11px; opacity: 0.72; }
 .local-album-tools { margin: 24px 0 0; border-top: 1px solid var(--mb-divider); }
 .local-album-tools summary { min-height: 44px; line-height: 44px; color: var(--mb-text-secondary); cursor: pointer; }
 .local-album-facts { display: grid; gap: 10px; margin: 0 0 16px; font-size: 12px; }

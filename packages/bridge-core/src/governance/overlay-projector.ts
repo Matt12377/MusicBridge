@@ -32,6 +32,7 @@ import {
   type ArtworkOverrideRecord,
   type DurationCacheRecord,
   type TrackGovernanceOverlayRecord,
+  type TrackSourceBindingRecord,
 } from './store.js';
 
 function cleanCatalogText(raw: string | undefined | null): string | undefined {
@@ -59,9 +60,43 @@ interface CachedGovernanceTables {
   overlays: Map<string, TrackGovernanceOverlayRecord>;
   durations: Map<string, DurationCacheRecord>;
   artworkOverrides: Map<string, ArtworkOverrideRecord>;
+  artworkOverridesByAlbumKey: Map<string, ArtworkOverrideRecord>;
   aliasToCanonical: Map<string, string>;
   canonicalToAliases: Map<string, string[]>;
   pinnedPrimaryDirs: Set<string>;
+  suppressedTracks: Map<string, TrackSourceBindingRecord>;
+  suppressedCountByDir: Map<string, number>;
+  primaryCountByDir: Map<string, number>;
+  quarantineByDir: Map<string, { corruptCount: number; redundantCount: number; reason: string }>;
+}
+
+function indexTrackBindings(bindings: ReadonlyMap<string, TrackSourceBindingRecord>): {
+  suppressedTracks: Map<string, TrackSourceBindingRecord>;
+  suppressedCountByDir: Map<string, number>;
+  primaryCountByDir: Map<string, number>;
+  quarantineByDir: Map<string, { corruptCount: number; redundantCount: number; reason: string }>;
+} {
+  const suppressedTracks = new Map<string, TrackSourceBindingRecord>();
+  const suppressedCountByDir = new Map<string, number>();
+  const primaryCountByDir = new Map<string, number>();
+  const quarantineByDir = new Map<string, { corruptCount: number; redundantCount: number; reason: string }>();
+  for (const b of bindings.values()) {
+    if (b.sourceRole === 'primary') {
+      const pKey = `${b.rootId}\x00${b.relativeDir}`;
+      primaryCountByDir.set(pKey, (primaryCountByDir.get(pKey) ?? 0) + 1);
+      continue;
+    }
+    if (b.sourceRole !== 'redundant_format_archived' && b.sourceRole !== 'corrupted_duplicate') continue;
+    suppressedTracks.set(b.trackId, b);
+    const dKey = `${b.rootId}\0${b.relativeDir}`;
+    suppressedCountByDir.set(dKey, (suppressedCountByDir.get(dKey) ?? 0) + 1);
+    const cur = quarantineByDir.get(dKey) ?? { corruptCount: 0, redundantCount: 0, reason: '' };
+    if (b.sourceRole === 'corrupted_duplicate') cur.corruptCount++;
+    else cur.redundantCount++;
+    if (!cur.reason && b.reason) cur.reason = b.reason;
+    quarantineByDir.set(dKey, cur);
+  }
+  return { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir };
 }
 
 /**
@@ -81,6 +116,7 @@ const creditDefaults = new Map([...creditAliases].map(([name, canonical]) => [no
 
 export class GovernanceOverlayProjector {
   private creditMark?: { tables: CachedGovernanceTables; digest: string };
+  private foldMark?: { tables: CachedGovernanceTables; digest: string };
 
   /** 只对会改变索引关系的字段取摘要，封面、歌词及响度缓存更新不触发全库重建。 */
   artistIndexRevision(): string {
@@ -90,9 +126,33 @@ export class GovernanceOverlayProjector {
     for (const [id, ov] of tables.overlays) {
       if (ov.artist || ov.canonicalArtist || ov.album || ov.title) h.update(JSON.stringify([id, ov.artist, ov.canonicalArtist, ov.album, ov.title]));
     }
+    for (const [id, b] of tables.suppressedTracks) {
+      h.update(JSON.stringify(['suppressed', id, b.sourceRole, b.primaryTrackId ?? null]));
+    }
     h.update(JSON.stringify([...tables.aliasToCanonical])).update(JSON.stringify([...tables.canonicalToAliases]));
     this.creditMark = { tables, digest: h.digest('hex') };
     return this.creditMark.digest;
+  }
+
+  /** 影响作品多版本折叠或曲目屏蔽的治理摘要（供手机目录修订号感知治理变更）。 */
+  foldingRevision(): string {
+    const tables = this.getTables();
+    if (this.foldMark?.tables === tables) return this.foldMark.digest;
+    const h = createHash('sha256');
+    h.update('fold-v1');
+    for (const dir of tables.pinnedPrimaryDirs) h.update(dir).update('\0');
+    for (const [id, b] of tables.suppressedTracks) {
+      h.update(id).update(':').update(b.sourceRole).update('\0');
+    }
+    this.foldMark = { tables, digest: h.digest('hex').slice(0, 24) };
+    return this.foldMark.digest;
+  }
+
+  /** 判定某张专辑是否已被人工锁定为首选发行版。 */
+  isPinnedPrimaryAlbum(rootId: string, sourceLabelOrDir: string | null | undefined): boolean {
+    if (!sourceLabelOrDir) return false;
+    const tables = this.getTables();
+    return tables.pinnedPrimaryDirs.has(`${rootId}\0${sourceLabelOrDir}`) || tables.pinnedPrimaryDirs.has(sourceLabelOrDir);
   }
 
   private cached: CachedGovernanceTables | null = null;
@@ -150,6 +210,7 @@ export class GovernanceOverlayProjector {
       const overlays = this.store.getAllOverlays();
       const durations = this.store.getAllDurations();
       const artworkOverrides = this.store.getAllArtworkOverrides();
+      const artworkOverridesByAlbumKey = this.store.getAllArtworkOverridesByAlbumKey();
       const aliasToCanonical = new Map<string, string>();
       const canonicalToAliases = new Map<string, string[]>();
       for (const rule of this.store.listArtistAliases()) {
@@ -165,7 +226,18 @@ export class GovernanceOverlayProjector {
         }
       }
       const pinnedPrimaryDirs = this.store.getPinnedPrimaryDirKeys();
-      this.cached = { overlays, durations, artworkOverrides, aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs };
+      for (const work of this.store.getAllAlbumWorks().values()) {
+        if (work.pinnedByUser && work.primaryRootId && work.primaryRelativeDir) {
+          pinnedPrimaryDirs.add(`${work.primaryRootId}\0${work.primaryRelativeDir}`);
+          pinnedPrimaryDirs.add(work.primaryRelativeDir);
+        }
+      }
+      const { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir } = indexTrackBindings(this.store.getAllTrackSourceBindings());
+      this.cached = {
+        overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
+        aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
+        suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir,
+      };
       return this.cached;
     }
 
@@ -187,9 +259,14 @@ export class GovernanceOverlayProjector {
         overlays: new Map(),
         durations: new Map(),
         artworkOverrides: new Map(),
+        artworkOverridesByAlbumKey: new Map(),
         aliasToCanonical: new Map(),
         canonicalToAliases: new Map(),
         pinnedPrimaryDirs: new Set(),
+        suppressedTracks: new Map(),
+        suppressedCountByDir: new Map(),
+        primaryCountByDir: new Map(),
+        quarantineByDir: new Map(),
       };
       this.cached = empty;
       this.lastMtimeKey = '';
@@ -201,9 +278,11 @@ export class GovernanceOverlayProjector {
     const overlays = new Map<string, TrackGovernanceOverlayRecord>();
     const durations = new Map<string, DurationCacheRecord>();
     const artworkOverrides = new Map<string, ArtworkOverrideRecord>();
+    const artworkOverridesByAlbumKey = new Map<string, ArtworkOverrideRecord>();
     const aliasToCanonical = new Map<string, string>();
     const canonicalToAliases = new Map<string, string[]>();
     const pinnedPrimaryDirs = new Set<string>();
+    const allBindings = new Map<string, TrackSourceBindingRecord>();
     try {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -275,11 +354,46 @@ export class GovernanceOverlayProjector {
               updatedAt: Number(r.updated_at ?? 0),
             };
             artworkOverrides.set(`${rid}\0${rdir}`, rec);
+            if (rec.albumKey) artworkOverridesByAlbumKey.set(rec.albumKey, rec);
             const nfc = rdir.normalize('NFC');
             if (nfc !== rdir) artworkOverrides.set(`${rid}\0${nfc}`, rec);
           }
         } catch {
           // 旧版侧库尚无 artwork_overrides 表时忽略
+        }
+        try {
+          for (const r of db.prepare('SELECT primary_root_id, primary_relative_dir FROM governance_album_works WHERE pinned_by_user = 1').all() as Array<Record<string, unknown>>) {
+            const rid = String(r.primary_root_id ?? '');
+            const rdir = String(r.primary_relative_dir ?? '');
+            if (rid && rdir) {
+              pinnedPrimaryDirs.add(`${rid}\0${rdir}`);
+              pinnedPrimaryDirs.add(rdir);
+            }
+          }
+        } catch {
+          // 旧版侧库尚无 governance_album_works 表时忽略
+        }
+        try {
+          for (const r of db.prepare('SELECT * FROM governance_track_source_bindings').all() as Array<Record<string, unknown>>) {
+            const role = String(r.source_role ?? '');
+            if (role !== 'redundant_format_archived' && role !== 'corrupted_duplicate') continue;
+            allBindings.set(String(r.track_id), {
+              trackId: String(r.track_id),
+              assetId: String(r.asset_id),
+              rootId: String(r.root_id),
+              relativeDir: String(r.relative_dir),
+              relativePath: String(r.relative_path),
+              sourceRole: role,
+              ...(typeof r.primary_track_id === 'string' ? { primaryTrackId: r.primary_track_id } : {}),
+              ...(typeof r.pcm_sha256 === 'string' ? { pcmSha256: r.pcm_sha256 } : {}),
+              ...(typeof r.format === 'string' ? { format: r.format } : {}),
+              ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
+              ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
+              updatedAt: Number(r.updated_at ?? 0),
+            });
+          }
+        } catch {
+          // 旧版侧库尚无 governance_track_source_bindings 表时忽略
         }
       } finally {
         try { db.close(); } catch { /* ignore */ }
@@ -287,7 +401,12 @@ export class GovernanceOverlayProjector {
     } catch {
       // 侧库暂不可读时回退空视图，绝不阻断原曲库浏览
     }
-    this.cached = { overlays, durations, artworkOverrides, aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs };
+    const { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir } = indexTrackBindings(allBindings);
+    this.cached = {
+      overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
+      aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
+      suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir,
+    };
     this.lastMtimeKey = mtimeKey;
     return this.cached;
   }
@@ -339,12 +458,39 @@ export class GovernanceOverlayProjector {
     return set.has(`${rootId}\0${relativeDir}`) || set.has(relativeDir);
   }
 
+  isSuppressedTrack(trackId: string): boolean {
+    return this.getTables().suppressedTracks.has(trackId);
+  }
+
+  hasSuppressedTracks(): boolean {
+    return this.getTables().suppressedTracks.size > 0;
+  }
+
+  getSuppressedTrackBinding(trackId: string): TrackSourceBindingRecord | undefined {
+    return this.getTables().suppressedTracks.get(trackId);
+  }
+
+  getSuppressedCountForDir(rootId: string, relativeDir: string): number {
+    const map = this.getTables().suppressedCountByDir;
+    return map.get(`${rootId}\0${relativeDir}`) ?? map.get(`${rootId}\0${relativeDir.normalize('NFC')}`) ?? 0;
+  }
+
+  getQuarantineSummaryForDir(rootId: string, relativeDir: string): { corruptCount: number; redundantCount: number; reason: string } | null {
+    const map = this.getTables().quarantineByDir;
+    return map.get(`${rootId}\0${relativeDir}`) ?? map.get(`${rootId}\0${relativeDir.normalize('NFC')}`) ?? null;
+  }
+
   hasAnyArtworkOverrides(): boolean {
     return this.getTables().artworkOverrides.size > 0;
   }
 
-  getArtworkOverride(rootId: string, relativeDir: string): ArtworkOverrideRecord | undefined {
-    const map = this.getTables().artworkOverrides;
+  getArtworkOverride(rootId: string, relativeDir: string, albumKey?: string): ArtworkOverrideRecord | undefined {
+    const tables = this.getTables();
+    if (albumKey) {
+      const byAlbum = tables.artworkOverridesByAlbumKey.get(albumKey) ?? tables.artworkOverridesByAlbumKey.get(`${rootId}:${albumKey}`);
+      if (byAlbum) return byAlbum;
+    }
+    const map = tables.artworkOverrides;
     return map.get(`${rootId}\0${relativeDir}`) ?? map.get(`${rootId}\0${relativeDir.normalize('NFC')}`);
   }
 
@@ -352,8 +498,8 @@ export class GovernanceOverlayProjector {
    * 从治理侧库 `artwork_overrides`（含纯 DB 模式下的 `db-covers/` 高清封面）读取并构造严格符合
    * `LocalArtworkImage` 合约的封面响应，使桌面「本地专辑墙 / 专辑详情」无需改写 NAS 源文件即可实时出图。
    */
-  readGovernanceArtworkImage(rootId: string, relativeDir: string): LocalArtworkImage | null {
-    const rec = this.getArtworkOverride(rootId, relativeDir);
+  readGovernanceArtworkImage(rootId: string, relativeDir: string, albumKey?: string): LocalArtworkImage | null {
+    const rec = this.getArtworkOverride(rootId, relativeDir, albumKey);
     if (!rec?.filePath) return null;
     try {
       const source=fs.lstatSync(rec.filePath);
@@ -492,11 +638,15 @@ export class GovernanceOverlayProjector {
   }
 
   projectLocalAlbumSummary<T extends {
+    id?: string | undefined;
     rootId?: string | undefined;
     title: string;
     artists: readonly string[];
     versionLabel: string | null;
     year?: string | null | undefined;
+    trackCount?: number | undefined;
+    lyricsStats?: { missing: number; unchecked: number; online: boolean; checkedAt: string | null } | undefined;
+    masterKind?: string | undefined;
     representativeTrackId?: string | null | undefined;
     artworkAvailable?: boolean | undefined;
     artworkPrepared?: boolean | undefined;
@@ -507,16 +657,47 @@ export class GovernanceOverlayProjector {
     resolveTrackDir?: (trackId: string) => string | undefined,
     options?: { preserveMissingArtworkStatus?: boolean },
   ): T {
-    const ov = album.representativeTrackId ? this.getTables().overlays.get(album.representativeTrackId) : undefined;
+    const tables = this.getTables();
+    let representativeTrackId = album.representativeTrackId;
     let changed = false;
+    if (representativeTrackId) {
+      const sup = tables.suppressedTracks.get(representativeTrackId);
+      if (sup?.primaryTrackId && sup.primaryTrackId !== representativeTrackId) {
+        representativeTrackId = sup.primaryTrackId;
+        changed = true;
+      }
+    }
+    const ov = representativeTrackId ? tables.overlays.get(representativeTrackId) : undefined;
     let title = album.title;
     let artists = album.artists;
     let year = album.year;
     let versionLabel = album.versionLabel;
+    let trackCount = album.trackCount;
+    let lyricsStats = album.lyricsStats;
     let artworkAvailable = album.artworkAvailable;
     let artworkPrepared = album.artworkPrepared;
     let artworkState = album.artworkState;
     let statuses = album.statuses;
+
+    // 同步扣除该目录内已被 PCM 实证归档或隔离的冗余/坏轨曲目数（不作用于单轨整轨备份卡）
+    if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedCountByDir.size > 0) {
+      const dir = resolveTrackDir?.(representativeTrackId) ?? tables.suppressedTracks.get(album.representativeTrackId ?? '')?.relativeDir;
+      if (dir !== undefined) {
+        const supCnt = this.getSuppressedCountForDir(album.rootId, dir);
+        const primCnt = tables.primaryCountByDir.get(`${album.rootId}\x00${dir}`) ?? tables.primaryCountByDir.get(`${album.rootId}\x00${dir.normalize('NFC')}`) ?? 0;
+        // 若用户后续按清理清单物理移除了冗余/坏轨文件并重扫，trackCount 已降回 primCnt，绝不再重复扣除
+        const shouldDeduct = supCnt > 0 && (primCnt > 0 ? trackCount >= primCnt + supCnt : trackCount > supCnt);
+        if (shouldDeduct) {
+          trackCount = trackCount - supCnt;
+          if (lyricsStats && lyricsStats.missing + lyricsStats.unchecked > trackCount) {
+            const unchecked = Math.min(lyricsStats.unchecked, trackCount);
+            const missing = Math.min(lyricsStats.missing, Math.max(0, trackCount - unchecked));
+            lyricsStats = { ...lyricsStats, missing, unchecked };
+          }
+          changed = true;
+        }
+      }
+    }
 
     if (ov?.album) {
       const clean = cleanCatalogText(ov.album);
@@ -555,9 +736,9 @@ export class GovernanceOverlayProjector {
     }
     // 治理侧库已补齐高清封面（含纯 DB db-covers/ 模式）：同步点亮本地专辑墙封面就绪态！
     // 当调用方按 `missing-artwork` 过滤分页时，必须保持 `missing-artwork` 与 artworkState 一致，否则会违反 isLocalAlbumPage 合约。
-    if (!options?.preserveMissingArtworkStatus && resolveTrackDir && album.rootId && album.representativeTrackId && this.hasAnyArtworkOverrides()) {
-      const dir = resolveTrackDir(album.representativeTrackId);
-      if (dir !== undefined && this.getArtworkOverride(album.rootId, dir)) {
+    if (!options?.preserveMissingArtworkStatus && resolveTrackDir && album.rootId && representativeTrackId && this.hasAnyArtworkOverrides()) {
+      const dir = resolveTrackDir(representativeTrackId);
+      if (dir !== undefined && this.getArtworkOverride(album.rootId, dir, album.id)) {
         if (!artworkAvailable || artworkState === 'missing' || artworkState === 'unknown') {
           artworkAvailable = true;
           artworkPrepared = true;
@@ -579,6 +760,9 @@ export class GovernanceOverlayProjector {
       artists,
       ...(year !== undefined ? { year } : {}),
       versionLabel,
+      ...(trackCount !== undefined ? { trackCount } : {}),
+      ...(lyricsStats !== undefined ? { lyricsStats } : {}),
+      ...(representativeTrackId !== undefined ? { representativeTrackId } : {}),
       ...(artworkAvailable !== undefined ? { artworkAvailable } : {}),
       ...(artworkPrepared !== undefined ? { artworkPrepared } : {}),
       ...(artworkState !== undefined ? { artworkState } : {}),
@@ -629,8 +813,13 @@ export class GovernanceOverlayProjector {
   }
 
   projectLocalAlbumTrackPage(page: LocalAlbumTrackPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalAlbumTrackPage {
-    const album = this.projectLocalAlbumSummary(page.album, resolveTrackDir);
-    const items = page.items.map(item => {
+    const rawProjectedAlbum = this.projectLocalAlbumSummary(page.album, resolveTrackDir);
+    const suppressActive = !page.lyricsFor && this.hasSuppressedTracks();
+    const visibleRawItems = suppressActive
+      ? page.items.filter(item => !this.isSuppressedTrack(item.facts.track.id))
+      : page.items;
+    const removedInPage = page.items.length - visibleRawItems.length;
+    const items = visibleRawItems.map(item => {
       // facts 仍须通过原始标签与人工覆盖的一致性校验，展示补名不能伪装成人工编辑。
       const original = item.facts;
       const displayCandidate = this.projectLocalMetadata(original.track.id, item.displayMetadata ?? original.metadata.effective);
@@ -645,7 +834,29 @@ export class GovernanceOverlayProjector {
       }
       return { ...item, facts, ...(display !== original.metadata.effective ? { displayMetadata: display } : {}) };
     });
-    return { ...page, album, items };
+    if (removedInPage > 0) {
+      const nextTotal = Math.max(page.offset + items.length, page.total - removedInPage);
+      const nextHasMore = page.offset + items.length < nextTotal;
+      let nextLyricsStats = rawProjectedAlbum.lyricsStats;
+      if (nextLyricsStats && nextLyricsStats.missing + nextLyricsStats.unchecked > nextTotal) {
+        const unchecked = Math.min(nextLyricsStats.unchecked, nextTotal);
+        const missing = Math.min(nextLyricsStats.missing, Math.max(0, nextTotal - unchecked));
+        nextLyricsStats = { ...nextLyricsStats, missing, unchecked };
+      }
+      const nextRep = nextTotal === 0
+        ? null
+        : (rawProjectedAlbum.representativeTrackId && !this.isSuppressedTrack(rawProjectedAlbum.representativeTrackId)
+          ? rawProjectedAlbum.representativeTrackId
+          : (items[0]?.facts.track.id ?? rawProjectedAlbum.representativeTrackId));
+      const album = {
+        ...rawProjectedAlbum,
+        trackCount: nextTotal,
+        representativeTrackId: nextRep,
+        ...(nextLyricsStats !== undefined ? { lyricsStats: nextLyricsStats } : {}),
+      };
+      return { ...page, album, total: nextTotal, hasMore: nextHasMore, items };
+    }
+    return { ...page, album: rawProjectedAlbum, items };
   }
 
   projectLocalCatalogQueryPage(page: LocalLibraryQueryPage): LocalLibraryQueryPage {

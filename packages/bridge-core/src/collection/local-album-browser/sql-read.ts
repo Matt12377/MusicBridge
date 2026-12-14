@@ -1,7 +1,9 @@
 import {
   classifiedAlbumKey,
+  extractAlbumDiscNumber,
   inferDirectoryRelease,
   inferMultiDiscRelease,
+  isWholeDiscBackupEvidence,
   recoverAdvertisedArtist,
   releaseParentDirectory,
   type MultiDiscInput,
@@ -185,7 +187,7 @@ const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
 // 超界仍严格保存弃缓存哨兵，不能返回缓存前缀。
 const COMPACT_MAX_GROUPS = 65_536, COMPACT_MAX_BYTES = 64 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 256 * 1024 * 1024
 // 结构格式或分组UDF语义变化时推进此版本；完整实现身份另由已核启动缓存绑定。
-const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v6'
+const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v7'
 interface CompactStartupState {
   schema: 1; implementation: typeof COMPACT_STARTUP_IMPLEMENTATION; scope: string; structureOnly: boolean
   rootId: string | null; bytes: number; digest: string; rows: string[]
@@ -500,6 +502,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   })
   install('mb_release_key', (root, directory, title) => classifiedAlbumKey(String(root), String(directory), String(title)))
   install('mb_release_artist', (relative, artist, owner) => recoverAdvertisedArtist(String(relative), String(artist ?? ''), String(owner ?? '')) || null)
+  install('mb_release_backup_row', (relative, rawAlbum, track) => isWholeDiscBackupEvidence(String(relative), rawAlbum == null ? null : String(rawAlbum), typeof track === 'number' ? track : null) ? 1 : 0)
+  install('mb_release_album_disc', rawAlbum => extractAlbumDiscNumber(rawAlbum == null ? null : String(rawAlbum)))
   install('mb_album_digest', value => hash(JSON.parse(String(value))))
   install('mb_album_group_hash', (rootId, albumKey) => typeof rootId === 'string' && roots.has(rootId) && opaque(albumKey) ? hash([rootId, albumKey]) : unavailable())
   // 输入只由固定SQL的json_object/json_array构造；按完整编码字节分层hash，不生成全库JS对象。
@@ -731,7 +735,9 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           length(coalesce(release_owner,''))+length(coalesce(release_title,''))+length(versions))<=262144),
     release_plans AS MATERIALIZED(
       SELECT s.root_id,s.directory,mb_release_plan(s.directory,json_group_array(json_array(
-        s.relative,s.raw_album,s.effective_artist,s.release_owner,s.source_track,s.source_disc,s.release_title,s.versions))) plan
+        s.relative,s.raw_album,s.effective_artist,s.release_owner,s.source_track,s.source_disc,s.release_title,s.versions))) plan,
+        CASE WHEN sum(mb_release_backup_row(s.relative,s.raw_album,s.source_track)) BETWEEN 1 AND 8
+          AND count(*)-sum(mb_release_backup_row(s.relative,s.raw_album,s.source_track))>=4 THEN 1 ELSE 0 END has_backup_split
       FROM release_candidates r JOIN scan_evidence s ON s.root_id=r.root_id AND s.directory=r.directory
       GROUP BY s.root_id,s.directory
       HAVING max(EXISTS(SELECT 1 FROM local_catalog_edition_tracks et WHERE et.track_id=s.id AND json_extract(et.data,'$.active')=1))=0
@@ -763,14 +769,20 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         mb_multidisc_plan(release_parent,json_group_array(json_object('directory',directory,'discNumber',release_disc,'rows',json(evidence)))) multi_plan
       FROM multidisc_dir_evidence
       GROUP BY root_id,release_parent),
-    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,r.plan,mp.multi_plan,mp.release_parent multi_parent,
+    prepared AS(SELECT s.*,l.id relation_id,l.data relation_data,l.edition_id,
+      CASE WHEN coalesce(r.has_backup_split,0)=1 AND mb_release_backup_row(s.relative,s.raw_album,s.source_track)=1 THEN NULL ELSE r.plan END plan,
+      mp.multi_plan,mp.release_parent multi_parent,
       CASE WHEN mp.multi_plan IS NOT NULL AND l.edition_id IS NULL THEN mp.release_parent ELSE s.directory END album_directory,
       CASE WHEN mp.multi_plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,mp.release_parent,json_extract(mp.multi_plan,'$.title'))
-        WHEN r.plan IS NOT NULL AND l.edition_id IS NULL THEN mb_release_key(s.root_id,s.directory,json_extract(r.plan,'$.title'))
+        WHEN (CASE WHEN coalesce(r.has_backup_split,0)=1 AND mb_release_backup_row(s.relative,s.raw_album,s.source_track)=1 THEN NULL ELSE r.plan END) IS NOT NULL AND l.edition_id IS NULL
+          THEN mb_release_key(s.root_id,s.directory,json_extract(r.plan,'$.title'))
         ELSE mb_album_key(s.root_id,l.edition_id,s.directory,s.raw_album,s.versions) END album_key,
       ${selectedRevision} selected_revision,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.disc')
         WHEN mp.multi_plan IS NOT NULL THEN mb_release_disc(s.directory)
+        WHEN s.source_disc IS NOT NULL THEN s.source_disc
+        WHEN (CASE WHEN coalesce(r.has_backup_split,0)=1 AND mb_release_backup_row(s.relative,s.raw_album,s.source_track)=1 THEN NULL ELSE r.plan END) IS NOT NULL
+          AND json_extract(r.plan,'$.discFromAlbumTag')=1 THEN mb_release_album_disc(s.raw_album)
         ELSE s.source_disc END disc,
       CASE WHEN l.data IS NOT NULL THEN json_extract(l.data,'$.trackNumber') ELSE s.source_track END track_number,
       json_extract(l.data,'$.sequence') relation_sequence
@@ -2702,7 +2714,26 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       return true
     })
   }
-  const fullReader = { warmGroups, queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
+  function queryAllMobileGroups(): LocalAlbumSqlMobilePage {
+    return run(() => {
+      const compact = compactGroups(null)
+      const order = 'mb_album_sort(g.title),g.album_key'
+      const rawRows = compact ? [...compact.groups.values()] : null
+      if (rawRows && rawRows.length === 0) return { revision: scope.revision, total: 0, items: [] }
+      const rows = rawRows
+        ? statement(`${compactFactsSql()}, mobile_page_groups AS MATERIALIZED(SELECT * FROM group_facts),${artworkOverlay('mobile_page_groups')}
+            SELECT g.* FROM groups g ORDER BY ${order}`).all({ ...rootBindings(null), compactRows: `[${rawRows.join(',')}]` })
+        : statement(`${sql} SELECT g.* FROM groups g ORDER BY ${order}`).all(cueBindings(null))
+      const items: LocalAlbumSqlMobileRow[] = rows.map(row => {
+        const album = summary(row)
+        if (!roots.has(album.rootId) || row.root_id !== album.rootId || row.album_key !== album.id
+          || typeof row.artwork_source_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(row.artwork_source_revision)) return unavailable()
+        return { album, groupHash: hash([album.rootId, album.id]), artworkSourceRevision: row.artwork_source_revision, member: null }
+      })
+      return { revision: scope.revision, total: items.length, items }
+    })
+  }
+  const fullReader = { warmGroups, queryAlbums, queryBackgroundCandidates, queryAlbumMembers, queryMobile, queryAllMobileGroups, queryAlbumIssues, getArtworkContext, sourceMemberIdentity }
   const structureReader = { queryMobile: (request: LocalAlbumSqlMobileQuery): MobileStructurePage => queryMobile(request) as MobileStructurePage }
   const current: object = structureOnly ? structureReader : fullReader
   installedAuthors.set(db, { author: initialAuthor, scope: initialScope, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory })

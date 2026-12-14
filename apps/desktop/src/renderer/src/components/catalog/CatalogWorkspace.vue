@@ -101,7 +101,13 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
       <div class="view-heading catalog-page-heading"><div><p class="section-kicker">音乐库</p><h2>艺术家</h2></div><nav class="catalog-source-switch" aria-label="艺术家音乐库"><button type="button" :aria-pressed="artistSource === 'local'" @click="sourceArtist('local')">本地</button><button type="button" :aria-pressed="artistSource === 'roon'" @click="sourceArtist('roon')">Roon</button></nav></div>
       <slot v-if="artistSource === 'roon'" name="roon" />
       <template v-else>
-        <div class="catalog-library-toolbar"><label><span class="visually-hidden">搜索本地艺术家</span><input type="search" :value="artistDraft" placeholder="搜索本地艺术家" maxlength="200" @input="!($event as InputEvent).isComposing && changeArtistQuery(($event.target as HTMLInputElement).value)" @compositionend="changeArtistQuery(($event.target as HTMLInputElement).value)" /></label><span v-if="model.library.total !== undefined">{{ model.library.total }} 位艺术家</span></div>
+        <div class="catalog-library-toolbar">
+          <label><span class="visually-hidden">搜索本地艺术家</span><input type="search" :value="artistDraft" placeholder="搜索本地艺术家" maxlength="200" @input="!($event as InputEvent).isComposing && changeArtistQuery(($event.target as HTMLInputElement).value)" @compositionend="changeArtistQuery(($event.target as HTMLInputElement).value)" /></label>
+          <div class="catalog-library-toolbar-meta">
+            <button v-if="!artistDraft.trim()" type="button" class="catalog-primary-filter-pill" :class="{ 'is-active': model.primaryArtistsOnly.value }" :aria-pressed="model.primaryArtistsOnly.value" @click="model.setPrimaryArtistsOnly(!model.primaryArtistsOnly.value)">{{ model.primaryArtistsOnly.value ? '仅专辑主艺人' : '显示全部参与艺人' }}</button>
+            <span v-if="model.library.total !== undefined">{{ model.library.total }} 位艺术家</span>
+          </div>
+        </div>
         <p v-if="model.library.error" class="catalog-source-error">{{ model.library.error }} <button type="button" class="text-button" @click="model.loadArtists(artistDraft)">重试</button></p>
         <CatalogArtistGrid :cards="model.libraryCards.value" @select="emit('select', $event)" />
         <p v-if="model.library.loading" role="status" class="catalog-section-status">{{ model.library.preparing ? model.preparationMessage : '正在读取本地艺术家…' }}</p>
@@ -150,7 +156,11 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
 .catalog-source-switch button, .catalog-source-filters button { border: 0; border-radius: 15px; padding: 7px 16px; background: transparent; color: var(--mb-text-secondary); cursor: pointer; font-size: 12px; }
 .catalog-source-switch button[aria-pressed='true'], .catalog-source-filters button[aria-pressed='true'] { background: var(--mb-glass-strong); color: var(--mb-text-primary); box-shadow: 0 2px 8px #1118270b; }
 .catalog-source-filters { margin: 20px 0 30px; flex-wrap: wrap; }
-.catalog-library-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: 0 0 28px; }
+.catalog-library-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: 0 0 28px; flex-wrap: wrap; }
+.catalog-library-toolbar-meta { display: flex; align-items: center; gap: 12px; color: var(--mb-text-secondary); font-size: 12px; }
+.catalog-primary-filter-pill { border: 1px solid var(--mb-glass-border); border-radius: 999px; padding: 5px 12px; background: var(--mb-glass-clear); color: var(--mb-text-secondary); font-size: 12px; cursor: pointer; transition: background 140ms ease, color 140ms ease, border-color 140ms ease; }
+.catalog-primary-filter-pill.is-active { background: rgba(245, 211, 128, 0.14); color: #f5d380; border-color: rgba(245, 211, 128, 0.4); }
+.catalog-primary-filter-pill:hover { color: var(--mb-text-primary); }
 .catalog-library-toolbar input, .catalog-binding-search input { box-sizing: border-box; width: min(300px, 100%); padding: 10px 14px; border: 1px solid var(--mb-glass-border); border-radius: 10px; background: var(--mb-glass-clear); color: var(--mb-text-primary); font: inherit; font-size: 13px; }
 .catalog-result-section { margin: 30px 0 42px; }
 .catalog-source-status { display: flex; flex-wrap: wrap; gap: 14px; margin: -9px 0 14px; min-height: 0; font-size: 12px; color: var(--mb-text-secondary); }

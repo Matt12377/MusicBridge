@@ -348,6 +348,13 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       return readCurrentMobile(request)
     }),
     current: readCurrentMobile,
+    ...(sql.privateAlbumBrowserAllMobileGroups ? { allGroups: (): ReturnType<LocalAlbumSqlPort['privateAlbumBrowserMobile']> => withInventoryRead(() => {
+      const current = scope(false)
+      options.assertReadActive?.()
+      const page = sql.privateAlbumBrowserAllMobileGroups!(current)
+      seal(current)
+      return page
+    }) } : {}),
   }
   function assertRead(read: LocalAlbumPrivateReadOptions): void {
     options.assertCurrent()

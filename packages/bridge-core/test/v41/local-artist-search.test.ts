@@ -593,3 +593,20 @@ test('治理别名扩展不破坏艺人精确置顶，且已分轨专辑在搜�
     ['第二天堂 [台湾版]', '第二天堂 [MASTER]', '2004-江南[内地版][WAV]', '2004-第二天堂[台湾版][WAV]'],
   );
 });
+
+test('Phase 1 艺人源头清洗：剥离引号、乱码分隔符与古典角色粘连，过滤纯标点噪声，保留乐队组合', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  f.change(1, { title: 'Hero', album: 'Music Box', artist: '"Mariah Carey"', artists: ['"Mariah Carey"'], albumArtist: '"Mariah Carey"', albumArtists: ['"Mariah Carey"'] });
+  f.change(2, { title: 'Gloria', album: 'Vivaldi', artist: '& Ann Monoyios [Soprano]Marinella Pennicchi [Soprano] & Claudio Abbado [Conductor]', artists: ['& Ann Monoyios [Soprano]Marinella Pennicchi [Soprano] & Claudio Abbado [Conductor]'], albumArtist: 'Wiener Philharmoniker [Orchestra] & Claudio Abbado [Conductor]', albumArtists: ['Wiener Philharmoniker [Orchestra] & Claudio Abbado [Conductor]'] });
+  f.change(3, { title: 'Collab', album: 'Mix', artist: 'Beau Di Angelo¡¢Bowie¡¢Rihanna', artists: ['Beau Di Angelo¡¢Bowie¡¢Rihanna'], albumArtist: '....', albumArtists: ['....'] });
+  f.change(4, { title: 'September', album: 'Live', artist: 'Earth, Wind & Fire', artists: ['Earth, Wind & Fire'], albumArtist: 'Earth, Wind & Fire', albumArtists: ['Earth, Wind & Fire'] });
+
+  const page = await f.service.queryArtists({ query: '', offset: 0, limit: 100 });
+  const names = new Set(page.items.map(a => a.name));
+  assert.ok(names.has('Mariah Carey'), '引号包裹的艺人应归一化为纯姓名');
+  assert.ok(!names.has('"Mariah Carey"'));
+  assert.ok(names.has('Ann Monoyios') && names.has('Marinella Pennicchi') && names.has('Claudio Abbado') && names.has('Wiener Philharmoniker'), '古典角色粘连应按角色干净拆分为独立演奏家与乐团');
+  assert.ok(names.has('Beau Di Angelo') && names.has('Bowie') && names.has('Rihanna'), '乱码分隔符 ¡¢ 应恢复拆分');
+  assert.ok(!names.has('....'), '纯标点噪声必须丢弃');
+  assert.ok(names.has('Earth, Wind & Fire'), '常规含标点乐队名不可误拆');
+});

@@ -70,6 +70,7 @@ export interface LocalAlbumSqlPort {
   privateAlbumBrowserQuery(request: LocalAlbumQuery, scope: LocalAlbumSqlScope): LocalAlbumPage
   privateAlbumBrowserBackgroundCandidates(request: LocalAlbumBackgroundCandidateQuery, scope: LocalAlbumSqlScope): LocalAlbumBackgroundCandidatePage
   privateAlbumBrowserMobile(request: LocalAlbumSqlMobileQuery, scope: LocalAlbumSqlScope): LocalAlbumSqlMobilePage
+  privateAlbumBrowserAllMobileGroups?(scope: LocalAlbumSqlScope): LocalAlbumSqlMobilePage
   privateAlbumBrowserMembers(request: LocalAlbumTrackQuery, scope: LocalAlbumSqlScope, anchorTrackId?: string): LocalAlbumSqlMemberPage
   privateAlbumBrowserIssues(request: LocalAlbumTrackQuery, scope: LocalAlbumSqlScope, readOptions?: LocalAlbumSqlIssueReadOptions): LocalAlbumSqlIssuePage
   privateAlbumBrowserArtwork(request: LocalAlbumArtworkRequest, scope: LocalAlbumSqlScope): LocalAlbumArtworkReadContext

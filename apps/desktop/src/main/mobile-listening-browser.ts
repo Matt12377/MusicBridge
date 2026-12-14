@@ -3,6 +3,8 @@ import {
   type IpcCommand, type IpcCommandPayloads, type IpcCommandResults,
 } from '@music-bridge/contracts';
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js';
+import { mobileAlbumId, parseMobileAlbumId } from '../../../../packages/bridge-core/src/mobile/local-album-identity.js';
+import { extractPureAlbumTitle, foldAlbumsIntoWorks } from '../../../../packages/bridge-core/src/governance/work-folding.js';
 
 type Read = <C extends IpcCommand>(command: C, payload: IpcCommandPayloads[C]) => Promise<IpcCommandResults[C]>;
 
@@ -54,18 +56,55 @@ export interface ListeningPage {
 
 function invalid(): never { throw new MobileServiceError(400, 'INVALID_REQUEST'); }
 
-export async function browseListening(query: ReadonlyMap<string, string>, read: Read): Promise<ListeningPage> {
+export async function browseListening(query: ReadonlyMap<string, string>, read: Read, datasetId?: string): Promise<ListeningPage> {
   const kind = query.get('kind');
   const id = query.get('id') ?? '';
   const q = query.get('q')?.trim() ?? '';
   const offset = Number(query.get('offset') ?? '0');
   const limit = 60;
-  if (q.length > 200 || id.length > 200 || !Number.isSafeInteger(offset) || offset < 0) return invalid();
+  if (q.length > 200 || id.length > 256 || !Number.isSafeInteger(offset) || offset < 0) return invalid();
   const page = { offset, limit };
   const slice = (title: string, rows: ListeningRow[], revision?: string): ListeningPage => ({
     title, rows: rows.slice(offset, offset + limit), total: rows.length,
     next: offset + limit < rows.length ? offset + limit : null, ...(revision ? { revision } : {}),
   });
+  if (kind === 'album-editions') {
+    if (!id || !datasetId) return slice('发行版本', []);
+    const parsed = parseMobileAlbumId(id, datasetId);
+    if (!parsed) return slice('发行版本', []);
+    const artistHint = query.get('tag')?.trim() || undefined;
+    const pureTitle = extractPureAlbumTitle(q, artistHint);
+    if (!pureTitle || pureTitle.length < 2) return slice('发行版本', []);
+    try {
+      const searched = await read('localArtist.search', { query: pureTitle, offset: 0, limit: 100 });
+      const folded = foldAlbumsIntoWorks(searched.albums.items, {
+        foldMultiEditions: true,
+        includeWholeDiscBackups: false,
+        includeEmptyAlbums: false,
+      });
+      const work = parsed.kind === 'canonical'
+        ? folded.workByAlbumKey.get(`${parsed.rootId}\0${parsed.albumKey}`)
+        : folded.works.find(w => w.editions.some(ed => ed.id === parsed.editionId));
+      if (!work || work.editions.length < 2) return slice(pureTitle, []);
+      const rows: ListeningRow[] = work.editions.map(ed => {
+        const base = ed.versionLabel?.trim() || (ed.isWholeDiscBackup ? '整轨母带备份' : ed.year ? `${ed.year} 版` : ed.title);
+        const fmts = ed.audioFormats.slice(0, 2).map(f => f.toUpperCase()).join('/');
+        const versionParts = [ed.year, fmts].filter(Boolean);
+        return {
+          id: mobileAlbumId(datasetId, ed.rootId, ed.id),
+          kind: ed.isWholeDiscBackup ? 'whole-disc-backup' : 'edition',
+          title: base,
+          ...(versionParts.length ? { version: versionParts.join(' · ') } : {}),
+          ...(ed.isWholeDiscBackup ? { badge: '整轨备份' } : ed.isPrimary ? { badge: '首选' } : {}),
+          count: ed.trackCount,
+          album: ed.title,
+        };
+      });
+      return { title: pureTitle, rows, total: rows.length, next: null };
+    } catch {
+      return slice(pureTitle, []);
+    }
+  }
   if (kind === 'channels') {
     const previews = await read('mousaDaily35.getLocalChannelPreviews', {});
     return slice('本地精选频道', MOUSA_LOCAL_CHANNELS.map(channel => {

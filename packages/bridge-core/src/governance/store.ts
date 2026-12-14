@@ -68,6 +68,62 @@ export interface LyricsOverrideRecord {
   updatedAt: number;
 }
 
+export type TrackSourceBindingRole =
+  | 'primary'
+  | 'redundant_format_archived'
+  | 'corrupted_duplicate'
+  | 'alternate_format'
+  | 'whole_disc_mirror';
+
+export interface TrackSourceBindingRecord {
+  trackId: string;
+  assetId: string;
+  rootId: string;
+  relativeDir: string;
+  relativePath: string;
+  sourceRole: TrackSourceBindingRole;
+  primaryTrackId?: string;
+  pcmSha256?: string;
+  format?: string;
+  sampleRate?: number;
+  bitDepth?: number;
+  fileBytes?: number;
+  reason?: string;
+  batchId?: string;
+  updatedAt: number;
+}
+
+export interface AlbumWorkRecord {
+  workKey: string;
+  canonicalArtist: string;
+  pureTitle: string;
+  primaryRootId: string;
+  primaryAlbumKey?: string;
+  primaryRelativeDir: string;
+  pinnedByUser: boolean;
+  editionCount: number;
+  batchId?: string;
+  updatedAt: number;
+}
+
+export interface AlbumIdAliasRecord {
+  oldAlbumKey: string;
+  rootId: string;
+  newAlbumKey: string;
+  workKey?: string;
+  updatedAt: number;
+}
+
+export interface MediaFallbackRecord {
+  rootId: string;
+  relativePath: string;
+  kind: 'audio_ffprobe' | 'cue_virtual' | 'cue_redundant_split';
+  status: string;
+  payloadJson: string;
+  batchId?: string;
+  updatedAt: number;
+}
+
 export function normalizeArtistAliasKey(raw: string): string {
   return raw
     .normalize('NFKC')
@@ -349,6 +405,62 @@ export class LibraryGovernanceStore {
         scanned_at INTEGER NOT NULL,
         PRIMARY KEY (root_id, relative_dir)
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS governance_track_source_bindings (
+        track_id TEXT PRIMARY KEY,
+        asset_id TEXT NOT NULL,
+        root_id TEXT NOT NULL,
+        relative_dir TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        source_role TEXT NOT NULL,
+        primary_track_id TEXT,
+        pcm_sha256 TEXT,
+        format TEXT,
+        sample_rate INTEGER,
+        bit_depth INTEGER,
+        file_bytes INTEGER,
+        reason TEXT,
+        batch_id TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_tsb_role ON governance_track_source_bindings(source_role);
+      CREATE INDEX IF NOT EXISTS idx_gov_tsb_dir ON governance_track_source_bindings(root_id, relative_dir);
+      CREATE INDEX IF NOT EXISTS idx_gov_tsb_batch ON governance_track_source_bindings(batch_id);
+
+      CREATE TABLE IF NOT EXISTS governance_album_works (
+        work_key TEXT PRIMARY KEY,
+        canonical_artist TEXT NOT NULL,
+        pure_title TEXT NOT NULL,
+        primary_root_id TEXT NOT NULL,
+        primary_album_key TEXT,
+        primary_relative_dir TEXT NOT NULL,
+        pinned_by_user INTEGER NOT NULL DEFAULT 0,
+        edition_count INTEGER NOT NULL DEFAULT 1,
+        batch_id TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_works_dir ON governance_album_works(primary_root_id, primary_relative_dir);
+
+      CREATE TABLE IF NOT EXISTS governance_album_id_aliases (
+        old_album_key TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        new_album_key TEXT NOT NULL,
+        work_key TEXT,
+        updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_alias_new ON governance_album_id_aliases(root_id, new_album_key);
+
+      CREATE TABLE IF NOT EXISTS governance_media_fallbacks (
+        root_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        batch_id TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (root_id, relative_path)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_fallback_kind ON governance_media_fallbacks(kind, status);
     `);
 
     // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 7.1 双轴流派与母盘关联列
@@ -1358,5 +1470,369 @@ export class LibraryGovernanceStore {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
+  }
+
+  // ===== 四层模型：物理音源绑定 / 作品聚合 / 专辑ID别名 / 媒体兜底（全批次可一键回滚） =====
+
+  getAllArtworkOverridesByAlbumKey(): Map<string, ArtworkOverrideRecord> {
+    const rows = this.db.prepare('SELECT * FROM artwork_overrides').all() as Array<Record<string, unknown>>;
+    const map = new Map<string, ArtworkOverrideRecord>();
+    for (const r of rows) {
+      const albumKey = String(r.album_key ?? '');
+      if (!albumKey) continue;
+      map.set(albumKey, {
+        albumKey,
+        rootId: String(r.root_id ?? ''),
+        relativeDir: String(r.relative_dir ?? ''),
+        filePath: String(r.file_path ?? ''),
+        sourceLabel: String(r.source_label ?? 'governance-cover'),
+        width: Number(r.width ?? 0),
+        height: Number(r.height ?? 0),
+        updatedAt: Number(r.updated_at ?? 0),
+      });
+    }
+    return map;
+  }
+
+  getAllTrackSourceBindings(): Map<string, TrackSourceBindingRecord> {
+    const rows = this.db.prepare('SELECT * FROM governance_track_source_bindings').all() as Array<Record<string, unknown>>;
+    const map = new Map<string, TrackSourceBindingRecord>();
+    for (const r of rows) {
+      const role = String(r.source_role ?? 'primary');
+      if (!['primary', 'redundant_format_archived', 'corrupted_duplicate', 'alternate_format', 'whole_disc_mirror'].includes(role)) continue;
+      map.set(String(r.track_id), {
+        trackId: String(r.track_id),
+        assetId: String(r.asset_id),
+        rootId: String(r.root_id),
+        relativeDir: String(r.relative_dir),
+        relativePath: String(r.relative_path),
+        sourceRole: role as TrackSourceBindingRole,
+        ...(typeof r.primary_track_id === 'string' ? { primaryTrackId: r.primary_track_id } : {}),
+        ...(typeof r.pcm_sha256 === 'string' ? { pcmSha256: r.pcm_sha256 } : {}),
+        ...(typeof r.format === 'string' ? { format: r.format } : {}),
+        ...(typeof r.sample_rate === 'number' ? { sampleRate: r.sample_rate } : {}),
+        ...(typeof r.bit_depth === 'number' ? { bitDepth: r.bit_depth } : {}),
+        ...(typeof r.file_bytes === 'number' ? { fileBytes: r.file_bytes } : {}),
+        ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
+        ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
+        updatedAt: Number(r.updated_at ?? 0),
+      });
+    }
+    return map;
+  }
+
+  /**
+   * 原子写入一批音源绑定（例如 WAV 主源 + 冗余 APE 隐藏、或坏轨 WAV 隔离）及伴随的标签继承覆盖，
+   * 同步在 governance_batches 记录完整前镜像以支持一键回滚。
+   */
+  applyTrackSourceBindingsBatch(input: {
+    batchId?: string;
+    action: string;
+    title: string;
+    bindings: readonly TrackSourceBindingRecord[];
+    overlayUpserts?: readonly TrackGovernanceOverlayRecord[];
+  }): { batchId: string; bindingsCount: number; overlaysCount: number } {
+    const batchId = input.batchId ?? `tsb-${randomUUID()}`;
+    const now = Date.now();
+    const overlayUpserts = input.overlayUpserts ?? [];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const prevBindings: TrackSourceBindingRecord[] = [];
+      const prevBindingIds: string[] = [];
+      const selectBinding = this.db.prepare('SELECT * FROM governance_track_source_bindings WHERE track_id = ?');
+      for (const b of input.bindings) {
+        prevBindingIds.push(b.trackId);
+        const existing = selectBinding.get(b.trackId) as Record<string, unknown> | undefined;
+        if (existing) {
+          prevBindings.push({
+            trackId: String(existing.track_id),
+            assetId: String(existing.asset_id),
+            rootId: String(existing.root_id),
+            relativeDir: String(existing.relative_dir),
+            relativePath: String(existing.relative_path),
+            sourceRole: String(existing.source_role) as TrackSourceBindingRole,
+            ...(typeof existing.primary_track_id === 'string' ? { primaryTrackId: existing.primary_track_id } : {}),
+            ...(typeof existing.pcm_sha256 === 'string' ? { pcmSha256: existing.pcm_sha256 } : {}),
+            ...(typeof existing.format === 'string' ? { format: existing.format } : {}),
+            ...(typeof existing.sample_rate === 'number' ? { sampleRate: existing.sample_rate } : {}),
+            ...(typeof existing.bit_depth === 'number' ? { bitDepth: existing.bit_depth } : {}),
+            ...(typeof existing.file_bytes === 'number' ? { fileBytes: existing.file_bytes } : {}),
+            ...(typeof existing.reason === 'string' ? { reason: existing.reason } : {}),
+            ...(typeof existing.batch_id === 'string' ? { batchId: existing.batch_id } : {}),
+            updatedAt: Number(existing.updated_at ?? 0),
+          });
+        }
+      }
+
+      const prevOverlays: Array<{ trackId: string; row: Record<string, unknown> | null }> = [];
+      const selectOverlay = this.db.prepare('SELECT * FROM track_governance_overlay WHERE track_id = ?');
+      for (const ov of overlayUpserts) {
+        const existing = selectOverlay.get(ov.trackId) as Record<string, unknown> | undefined;
+        prevOverlays.push({ trackId: ov.trackId, row: existing ? { ...existing } : null });
+      }
+
+      const upsertBinding = this.db.prepare(`
+        INSERT INTO governance_track_source_bindings (
+          track_id, asset_id, root_id, relative_dir, relative_path,
+          source_role, primary_track_id, pcm_sha256, format,
+          sample_rate, bit_depth, file_bytes, reason, batch_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          asset_id = excluded.asset_id,
+          root_id = excluded.root_id,
+          relative_dir = excluded.relative_dir,
+          relative_path = excluded.relative_path,
+          source_role = excluded.source_role,
+          primary_track_id = excluded.primary_track_id,
+          pcm_sha256 = excluded.pcm_sha256,
+          format = excluded.format,
+          sample_rate = excluded.sample_rate,
+          bit_depth = excluded.bit_depth,
+          file_bytes = excluded.file_bytes,
+          reason = excluded.reason,
+          batch_id = excluded.batch_id,
+          updated_at = excluded.updated_at
+      `);
+      for (const b of input.bindings) {
+        upsertBinding.run(
+          b.trackId, b.assetId, b.rootId, b.relativeDir, b.relativePath,
+          b.sourceRole, b.primaryTrackId ?? null, b.pcmSha256 ?? null, b.format ?? null,
+          b.sampleRate ?? null, b.bitDepth ?? null, b.fileBytes ?? null, b.reason ?? null,
+          batchId, b.updatedAt || now,
+        );
+      }
+
+      const upsertOverlay = this.db.prepare(`
+        INSERT INTO track_governance_overlay (
+          track_id, role, title, artist, canonical_artist, album, year,
+          edition_label, confidence, rule_source, batch_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          role = excluded.role,
+          title = COALESCE(excluded.title, track_governance_overlay.title),
+          artist = COALESCE(excluded.artist, track_governance_overlay.artist),
+          canonical_artist = COALESCE(excluded.canonical_artist, track_governance_overlay.canonical_artist),
+          album = COALESCE(excluded.album, track_governance_overlay.album),
+          year = COALESCE(excluded.year, track_governance_overlay.year),
+          edition_label = COALESCE(excluded.edition_label, track_governance_overlay.edition_label),
+          confidence = excluded.confidence,
+          rule_source = excluded.rule_source,
+          batch_id = excluded.batch_id,
+          updated_at = excluded.updated_at
+      `);
+      for (const ov of overlayUpserts) {
+        upsertOverlay.run(
+          ov.trackId, ov.role, ov.title ?? null, ov.artist ?? null, ov.canonicalArtist ?? null,
+          ov.album ?? null, ov.year ?? null, ov.editionLabel ?? null,
+          ov.confidence, ov.ruleSource, batchId, ov.updatedAt || now,
+        );
+      }
+
+      const snapshot = JSON.stringify({
+        kind: 'track-source-bindings-v1',
+        bindingIds: prevBindingIds,
+        prevBindings,
+        prevOverlays,
+      });
+      this.db.prepare(`
+        INSERT INTO governance_batches (batch_id, action, title, affected_count, snapshot_json, created_at, reverted_at)
+        VALUES (?, ?, ?, ?, ?, ?, NULL)
+      `).run(batchId, input.action, input.title, input.bindings.length + overlayUpserts.length, snapshot, now);
+
+      this.db.exec('COMMIT');
+      return { batchId, bindingsCount: input.bindings.length, overlaysCount: overlayUpserts.length };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  revertTrackSourceBindingsBatch(batchId: string): { revertedBindings: number; revertedOverlays: number } {
+    const row = this.db.prepare('SELECT snapshot_json, reverted_at FROM governance_batches WHERE batch_id = ?').get(batchId) as
+      | { snapshot_json: string; reverted_at: number | null }
+      | undefined;
+    if (!row) throw new Error(`治理批次不存在：${batchId}`);
+    if (row.reverted_at !== null) return { revertedBindings: 0, revertedOverlays: 0 };
+    const snap = JSON.parse(row.snapshot_json) as {
+      kind?: string;
+      bindingIds?: string[];
+      prevBindings?: TrackSourceBindingRecord[];
+      prevOverlays?: Array<{ trackId: string; row: Record<string, unknown> | null }>;
+    };
+    if (snap.kind !== 'track-source-bindings-v1') throw new Error(`批次类型不支持音源绑定回滚：${batchId}`);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const delBinding = this.db.prepare('DELETE FROM governance_track_source_bindings WHERE track_id = ? AND batch_id = ?');
+      let revertedBindings = 0;
+      for (const tid of snap.bindingIds ?? []) {
+        revertedBindings += Number(delBinding.run(tid, batchId).changes);
+      }
+      const restoreBinding = this.db.prepare(`
+        INSERT OR REPLACE INTO governance_track_source_bindings (
+          track_id, asset_id, root_id, relative_dir, relative_path,
+          source_role, primary_track_id, pcm_sha256, format,
+          sample_rate, bit_depth, file_bytes, reason, batch_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const b of snap.prevBindings ?? []) {
+        restoreBinding.run(
+          b.trackId, b.assetId, b.rootId, b.relativeDir, b.relativePath,
+          b.sourceRole, b.primaryTrackId ?? null, b.pcmSha256 ?? null, b.format ?? null,
+          b.sampleRate ?? null, b.bitDepth ?? null, b.fileBytes ?? null, b.reason ?? null,
+          b.batchId ?? null, b.updatedAt,
+        );
+      }
+
+      let revertedOverlays = 0;
+      const delOverlay = this.db.prepare('DELETE FROM track_governance_overlay WHERE track_id = ? AND batch_id = ?');
+      const cols = (this.db.prepare('PRAGMA table_info(track_governance_overlay)').all() as Array<{ name: string }>).map(c => c.name);
+      for (const prev of snap.prevOverlays ?? []) {
+        if (!prev.row) {
+          revertedOverlays += Number(delOverlay.run(prev.trackId, batchId).changes);
+        } else {
+          const validCols = cols.filter(c => Object.hasOwn(prev.row!, c));
+          const placeholders = validCols.map(() => '?').join(', ');
+          this.db.prepare(`INSERT OR REPLACE INTO track_governance_overlay (${validCols.join(', ')}) VALUES (${placeholders})`)
+            .run(...validCols.map(c => (prev.row![c] as string | number | null) ?? null));
+          revertedOverlays++;
+        }
+      }
+
+      this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(Date.now(), batchId);
+      this.db.exec('COMMIT');
+      return { revertedBindings, revertedOverlays };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  getAllAlbumWorks(): Map<string, AlbumWorkRecord> {
+    const rows = this.db.prepare('SELECT * FROM governance_album_works').all() as Array<Record<string, unknown>>;
+    const map = new Map<string, AlbumWorkRecord>();
+    for (const r of rows) {
+      map.set(String(r.work_key), {
+        workKey: String(r.work_key),
+        canonicalArtist: String(r.canonical_artist),
+        pureTitle: String(r.pure_title),
+        primaryRootId: String(r.primary_root_id),
+        ...(typeof r.primary_album_key === 'string' ? { primaryAlbumKey: r.primary_album_key } : {}),
+        primaryRelativeDir: String(r.primary_relative_dir),
+        pinnedByUser: Number(r.pinned_by_user) === 1,
+        editionCount: Number(r.edition_count ?? 1),
+        ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
+        updatedAt: Number(r.updated_at ?? 0),
+      });
+    }
+    return map;
+  }
+
+  upsertAlbumWorksBatch(works: readonly AlbumWorkRecord[]): void {
+    if (works.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO governance_album_works (
+        work_key, canonical_artist, pure_title, primary_root_id, primary_album_key,
+        primary_relative_dir, pinned_by_user, edition_count, batch_id, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(work_key) DO UPDATE SET
+        canonical_artist = excluded.canonical_artist,
+        pure_title = excluded.pure_title,
+        primary_root_id = CASE WHEN governance_album_works.pinned_by_user = 1 AND excluded.pinned_by_user = 0 THEN governance_album_works.primary_root_id ELSE excluded.primary_root_id END,
+        primary_album_key = CASE WHEN governance_album_works.pinned_by_user = 1 AND excluded.pinned_by_user = 0 THEN governance_album_works.primary_album_key ELSE excluded.primary_album_key END,
+        primary_relative_dir = CASE WHEN governance_album_works.pinned_by_user = 1 AND excluded.pinned_by_user = 0 THEN governance_album_works.primary_relative_dir ELSE excluded.primary_relative_dir END,
+        pinned_by_user = MAX(governance_album_works.pinned_by_user, excluded.pinned_by_user),
+        edition_count = excluded.edition_count,
+        batch_id = excluded.batch_id,
+        updated_at = excluded.updated_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const w of works) {
+        stmt.run(
+          w.workKey, w.canonicalArtist, w.pureTitle, w.primaryRootId, w.primaryAlbumKey ?? null,
+          w.primaryRelativeDir, w.pinnedByUser ? 1 : 0, w.editionCount, w.batchId ?? null, w.updatedAt,
+        );
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  upsertAlbumIdAliases(aliases: readonly AlbumIdAliasRecord[]): void {
+    if (aliases.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO governance_album_id_aliases (old_album_key, root_id, new_album_key, work_key, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(old_album_key) DO UPDATE SET
+        root_id = excluded.root_id,
+        new_album_key = excluded.new_album_key,
+        work_key = excluded.work_key,
+        updated_at = excluded.updated_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const a of aliases) {
+        stmt.run(a.oldAlbumKey, a.rootId, a.newAlbumKey, a.workKey ?? null, a.updatedAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  resolveAlbumIdAlias(oldAlbumKey: string): AlbumIdAliasRecord | undefined {
+    const r = this.db.prepare('SELECT * FROM governance_album_id_aliases WHERE old_album_key = ?').get(oldAlbumKey) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      oldAlbumKey: String(r.old_album_key),
+      rootId: String(r.root_id),
+      newAlbumKey: String(r.new_album_key),
+      ...(typeof r.work_key === 'string' ? { workKey: r.work_key } : {}),
+      updatedAt: Number(r.updated_at ?? 0),
+    };
+  }
+
+  upsertMediaFallbacksBatch(entries: readonly MediaFallbackRecord[]): void {
+    if (entries.length === 0) return;
+    const stmt = this.db.prepare(`
+      INSERT INTO governance_media_fallbacks (root_id, relative_path, kind, status, payload_json, batch_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(root_id, relative_path) DO UPDATE SET
+        kind = excluded.kind,
+        status = excluded.status,
+        payload_json = excluded.payload_json,
+        batch_id = excluded.batch_id,
+        updated_at = excluded.updated_at
+    `);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of entries) {
+        stmt.run(e.rootId, e.relativePath, e.kind, e.status, e.payloadJson, e.batchId ?? null, e.updatedAt);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  getMediaFallbacks(kind?: MediaFallbackRecord['kind']): MediaFallbackRecord[] {
+    const rows = (kind
+      ? this.db.prepare('SELECT * FROM governance_media_fallbacks WHERE kind = ?').all(kind)
+      : this.db.prepare('SELECT * FROM governance_media_fallbacks').all()) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      rootId: String(r.root_id),
+      relativePath: String(r.relative_path),
+      kind: String(r.kind) as MediaFallbackRecord['kind'],
+      status: String(r.status),
+      payloadJson: String(r.payload_json),
+      ...(typeof r.batch_id === 'string' ? { batchId: r.batch_id } : {}),
+      updatedAt: Number(r.updated_at ?? 0),
+    }));
   }
 }

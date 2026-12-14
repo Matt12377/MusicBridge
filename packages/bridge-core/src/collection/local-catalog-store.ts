@@ -3000,6 +3000,11 @@ export function createLocalCatalogStore(access: Access) {
         return albumReader(db, scope).queryMobile(request);
       });
     },
+    privateAlbumBrowserAllMobileGroups(scope: LocalAlbumSqlScope): LocalAlbumSqlMobilePage {
+      return readWithLocalAlbumSqlErrors(access.read, db => {
+        return albumReader(db, scope).queryAllMobileGroups();
+      });
+    },
     privateAlbumBrowserArtwork(request: dto.LocalAlbumArtworkRequest, scope: LocalAlbumSqlScope) {
       if (!dto.isLocalAlbumArtworkRequest(request)) return access.conflict('专辑封面读取范围无效。');
       return readWithLocalAlbumSqlErrors(access.read, db => {

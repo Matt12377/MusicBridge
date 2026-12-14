@@ -18,7 +18,7 @@ export interface CatalogArtistProfile {
 export interface CatalogDataPort {
   search(source: CatalogSource, kind: CatalogKind, query: string, page: { offset: number; limit: number }): Promise<CatalogPage>
   suggest(query: string): Promise<readonly string[]>
-  artists(query: string, page: { offset: number; limit: number }): Promise<CatalogPage>
+  artists(query: string, page: { offset: number; limit: number }, primaryOnly?: boolean): Promise<CatalogPage>
   artist(artistId: string): Promise<CatalogArtistProfile>
   artistAlbums(artistId: string, relation: 'albums' | 'appearsOn', page: { offset: number; limit: number }): Promise<CatalogPage>
   artistTracks(artistId: string, page: { offset: number; limit: number }): Promise<CatalogPage>
@@ -77,6 +77,7 @@ export function useCatalogExperience(port: CatalogDataPort) {
   const query = ref(''), draft = ref(''), category = ref<CatalogCategory>('all'), sourceFilter = ref<CatalogSource | 'all'>('all')
   const searchSections = reactive(cells())
   const library = reactive(emptyCatalogSection()), artistQuery = ref('')
+  const primaryArtistsOnly = ref(true)
   const artistSource = ref<'local' | 'roon'>('local')
   const detail = shallowRef<CatalogDetail | null>(null)
   const previewSections = reactive(cells()), previewQuery = ref(''), previewKeywords = ref<readonly string[]>([]), previewPending = ref(0), previewErrors = ref(0)
@@ -184,14 +185,20 @@ export function useCatalogExperience(port: CatalogDataPort) {
     if (disposed || append && (library.loading || !library.hasMore)) return
     if (!append) { waiters.cancel('library'); artistGeneration++; artistQuery.value = value; Object.assign(library, emptyCatalogSection()) }
     const current = artistGeneration, selectedQuery = artistQuery.value.trim(), offset = append ? library.nextOffset : 0
+    const primaryOnly = primaryArtistsOnly.value && selectedQuery === ''
     library.loading = true; library.error = ''
     try {
       const page = await waiters.read({ scope: 'library', source: 'local', current: () => !disposed && current === artistGeneration,
-        preparing: value => { library.preparing = value }, operation: () => port.artists(selectedQuery, { offset, limit: 48 }) })
+        preparing: value => { library.preparing = value }, operation: () => port.artists(selectedQuery, { offset, limit: 48 }, primaryOnly) })
       if (page && !disposed && current === artistGeneration) publish(library, page, append)
     }
     catch (error) { if (!disposed && current === artistGeneration) library.error = catalogFailureMessage(error) }
     finally { if (!disposed && current === artistGeneration) library.loading = false }
+  }
+  function setPrimaryArtistsOnly(enabled: boolean): void {
+    if (primaryArtistsOnly.value === enabled) return
+    primaryArtistsOnly.value = enabled
+    if (artistSource.value === 'local') void loadArtists(artistQuery.value, false)
   }
   function closeDetail(): void { waiters.cancel('detail'); waiters.cancel('matches'); detailGeneration++; detail.value = null; bindingOpen.value = false; matchGeneration++; matches.value = []; matchesLoading.value = false; matchesPreparing.value = false; bindingError.value = ''; bindingBusy.value = false }
   function captureReturnLocation(mode: 'artists' | 'search'): CatalogReturnLocation {
@@ -359,7 +366,7 @@ export function useCatalogExperience(port: CatalogDataPort) {
     resumeSearch()
   }
   function dispose(): void { disposed = true; generation++; previewGeneration++; detailGeneration++; artistGeneration++; matchGeneration++; waiters.dispose(); clearSharedLocalArtistArtworkCache(); clearSharedCatalogLocalAlbumArtworkCache() }
-  return { query, draft, category, sourceFilter, artistSource, searchSections, selectedSources, artistCards, albumItems, trackItems, library, artistQuery, libraryCards,
+  return { query, draft, category, sourceFilter, artistSource, searchSections, selectedSources, artistCards, albumItems, trackItems, library, artistQuery, primaryArtistsOnly, libraryCards,
     detail, suggestions, previewPending, previewMessage, previewKeywords, bindingOpen, matches, matchQuery, matchesLoading, matchesPreparing, matchError, bindingBusy, bindingError, preparationMessage: catalogPreparationMessage,
-    search, readSearch, preview, invalidatePreview, previewItem, localPlaybackContext, loadArtists, stopArtists, activateWorkspace, suspendWorkspace, resumeSearch, selectSource, captureReturnLocation, closeDetail, openDetail, readDetailSection, openBinding, closeBinding, loadMatches, bind, refreshProfile, invalidateSource, dispose }
+    search, readSearch, preview, invalidatePreview, previewItem, localPlaybackContext, loadArtists, setPrimaryArtistsOnly, stopArtists, activateWorkspace, suspendWorkspace, resumeSearch, selectSource, captureReturnLocation, closeDetail, openDetail, readDetailSection, openBinding, closeBinding, loadMatches, bind, refreshProfile, invalidateSource, dispose }
 }

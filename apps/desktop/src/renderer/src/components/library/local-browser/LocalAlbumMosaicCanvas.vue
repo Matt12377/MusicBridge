@@ -10,6 +10,7 @@ import { mosaicArtworkStore } from './mosaicArtworkStore.js'
 
 const props = withDefaults(defineProps<{
   albums: readonly LocalAlbumSummary[]
+  editionCounts?: Readonly<Record<string, number>>
   artwork: Readonly<Record<string, LocalAlbumArtworkState>>
   artworkInvalidation?: Readonly<LocalAlbumArtworkInvalidation>
   active?: boolean
@@ -820,6 +821,7 @@ interface VisibleRenderItem {
   readonly canRetry: boolean
   readonly subtitle: string
   readonly badge: LocalAlbumBadge | null
+  readonly editionCount: number
   readonly titleAttr: string
   readonly ariaLabel: string
 }
@@ -870,6 +872,7 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
 
     const subtitle = album.artists.join('、') || localAlbumIdentity(album)
     const badge = localAlbumPrimaryBadge(album)
+    const editionCount = props.editionCounts?.[album.id] ?? 1
     items.push({
       tile,
       album,
@@ -881,6 +884,7 @@ const visibleRenderItems = computed<readonly VisibleRenderItem[]>(() => {
       canRetry,
       subtitle,
       badge,
+      editionCount,
       titleAttr: badge ? `${album.title} [${badge.label}] · ${subtitle}` : `${album.title} · ${subtitle}`,
       ariaLabel: `查看 ${album.title}，${localAlbumIdentity(album)}`,
     })
@@ -1081,6 +1085,7 @@ defineExpose({ focusAlbum, refresh })
             @image-load="onImageLoad(item, $event)"
           />
           <span v-if="!isDenseZoom && item.badge" class="mosaic-tile-badge" :class="`is-${item.badge.tone}`">{{ item.badge.label }}</span>
+          <span v-if="!isDenseZoom && item.editionCount >= 2" class="mosaic-tile-edition-badge">{{ item.editionCount }} 版本</span>
           <span v-if="!isDenseZoom" class="mosaic-tile-caption">
             <strong :title="item.album.title">{{ item.album.title }}</strong>
             <small>{{ item.subtitle }}</small>
@@ -1101,6 +1106,7 @@ defineExpose({ focusAlbum, refresh })
     <div v-if="isDenseZoom && hoveredAlbum && !isDragging" class="mosaic-hover-pill" aria-hidden="true">
       <strong>{{ hoveredAlbum.title }}</strong>
       <span v-if="localAlbumPrimaryBadge(hoveredAlbum)" class="mosaic-pill-badge" :class="`is-${localAlbumPrimaryBadge(hoveredAlbum)!.tone}`">{{ localAlbumPrimaryBadge(hoveredAlbum)!.label }}</span>
+      <span v-if="(props.editionCounts?.[hoveredAlbum.id] ?? 0) >= 2" class="mosaic-pill-badge is-master">{{ props.editionCounts![hoveredAlbum.id] }} 版本</span>
       <span>{{ hoveredAlbum.artists.join('、') || localAlbumIdentity(hoveredAlbum) }}</span>
     </div>
 
@@ -1242,6 +1248,7 @@ defineExpose({ focusAlbum, refresh })
 .mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
 .mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
 .mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+.mosaic-tile-edition-badge { position: absolute; top: 6px; right: 6px; z-index: 3; padding: 1.5px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; background: rgba(24, 20, 12, 0.86); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.46); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42); }
 .mosaic-tile-caption {
   position: absolute;
   inset: auto 0 0 0;
@@ -1298,6 +1305,7 @@ defineExpose({ focusAlbum, refresh })
 .mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
 .mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
 .mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+.mosaic-tile-edition-badge { position: absolute; top: 6px; right: 6px; z-index: 3; padding: 1.5px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; background: rgba(24, 20, 12, 0.86); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.46); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42); }
 .mosaic-tile-caption {
   opacity: 1;
   transform: translateY(0);
@@ -1454,6 +1462,7 @@ defineExpose({ focusAlbum, refresh })
 .mosaic-tile-badge.is-whole-disc-split, .mosaic-pill-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.86); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
 .mosaic-tile-badge.is-whole-disc-unsplit, .mosaic-pill-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.9); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
 .mosaic-pill-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; flex-shrink: 0; }
+.mosaic-tile-edition-badge { position: absolute; top: 6px; right: 6px; z-index: 3; padding: 1.5px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; background: rgba(24, 20, 12, 0.86); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.46); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.42); }
 .mosaic-tile-caption {
     transition: none !important;
   }

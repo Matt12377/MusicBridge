@@ -90,16 +90,41 @@ export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
   localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
-  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'>;
+  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack'>>;
   assertCurrent(): void;
   withRefresh?(action: () => Promise<void>, mode: 'read' | 'prepare' | 'background'): Promise<void>;
 }) {
   const governance = options.governanceProjector;
   const creditRevision = () => classificationVersion + ':' + (governance?.artistIndexRevision() ?? '');
+  const CLASSICAL_ROLE_RE = /\s*\[(?:soprano|mezzo-?soprano|alto|contralto|tenor|baritone|bass|conductor|piano|violin|viola|cello|orchestra|choir|chorus|organ|flute|harpsichord|ensemble|vocals?|guitar|drums|trumpet|clarinet|oboe|harp)\]/giu;
+  function sanitizeCreditToken(raw: string): string[] {
+    let text = raw.replaceAll('¡¢', ';').trim();
+    if (!text) return [];
+    const hasClassicalRole = CLASSICAL_ROLE_RE.test(text);
+    CLASSICAL_ROLE_RE.lastIndex = 0;
+    if (hasClassicalRole) {
+      // 古典乐手角色后缀粘连（如 `& Ann Monoyios [Soprano]Marinella Pennicchi [Soprano]`、`Wiener Philharmoniker [Orchestra] & Claudio Abbado [Conductor]`）
+      text = text.replace(CLASSICAL_ROLE_RE, ';').replace(/\s+(?:&|and)\s+/giu, ';');
+    }
+    const splitParts = text.split(/[;；、]/u);
+    const cleaned: string[] = [];
+    for (let part of splitParts) {
+      part = part.trim();
+      // 剥离成对或孤立的引号与非法前导连接符（如 `"Mariah Carey"`、`& Edith Mathis`）
+      part = part.replace(/^["“”'‘’]+|["“”'‘’]+$/gu, '').replace(/^[&,.;:+\s]+/u, '').trim();
+      if (!part) continue;
+      // 丢弃纯标点/占位垃圾（如 `....`、`"`、`---`）
+      if (!/[\p{L}\p{N}]/u.test(part)) continue;
+      if (validCredit(part)) cleaned.push(part);
+    }
+    return cleaned;
+  }
   function credits(names: string[]): string[] {
-    // 结构化多人标签优先。标量只取明确的分号和顿号，绝不拆 AC/DC、Simon & Garfunkel 等组合。
-    const parts = names.length === 1 ? names[0]!.split(/[;；、]/u).map(n => n.trim()).filter(Boolean) : names;
-    const values = parts.length > 0 && parts.length <= 32 ? parts : names;
+    // 结构化多人标签优先。标量只取明确的分号、顿号、乱码分隔符与古典角色粘连，绝不拆 AC/DC、Earth, Wind & Fire 等组合。
+    const parts = names.length === 1
+      ? sanitizeCreditToken(names[0]!)
+      : names.flatMap(sanitizeCreditToken);
+    const values = parts.length > 0 && parts.length <= 32 ? parts : names.filter(n => /[\p{L}\p{N}]/u.test(n) && validCredit(n));
     const canonical = values.filter(validCredit).map(n => governance?.canonicalizeArtistName(n) ?? n).filter(validCredit);
     return [...new Map(canonical.map(n => [normalizeLocalArtistName(n), n])).values()];
   }
@@ -198,6 +223,8 @@ export function createLocalArtistSearchService(options: {
   function putTrack(db: DatabaseSync, row: LocalAlbumSqlMobileRow, touchedAlbums: Set<string>, touchedArtists: Set<string>, bulk = false, formCache?: FormCache): void {
     if (!row.member || !isLocalAlbumSummary(row.album) || !isLocalLibraryTrackSummary(row.member.fact.summary)) return fail('UNAVAILABLE');
     const original = row.member.fact.summary;
+    // 已被四层治理层 PCM 实证归档（冗余副格式）或隔离（实锤坏轨 WAV）的物理文件不再进入检索与曲目计数。
+    if (governance?.isSuppressedTrack?.(original.track.id)) return;
     const corrected = releaseTrackMetadata(original.metadata, row.member.fact.relative, row.album);
     const metadata = governance?.projectLocalMetadata(original.track.id, corrected) ?? corrected;
     const facts = { ...original, metadata };
@@ -522,9 +549,11 @@ export function createLocalArtistSearchService(options: {
   const wholeDiscBackupOrder = "CASE WHEN json_extract(a.payload,'$.masterKind')='whole-disc-split' THEN 1 ELSE 0 END,";
   function findArtists(request: ArtistQuery): LocalArtistPage {
     const { db, revision } = current();
-    return cachedQuery(revision, JSON.stringify(['artists', request.query, request.offset, request.limit]), () => {
+    const primaryOnly = request.primaryOnly === true;
+    return cachedQuery(revision, JSON.stringify(['artists', request.query, request.offset, request.limit, primaryOnly]), () => {
       const where = searchWhere(request.query);
-      const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}`;
+      const primaryClause = primaryOnly ? ' AND a.album_count>0' : '';
+      const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}${primaryClause}`;
       // 原文匹配层仍优先；同层完整原名/别名、全拼或首字母优先，不拆复合名或改变分词召回。
       // 非空搜索同层内优先真实有专辑的主艺人，避免零专辑合作名挤占前排预览。
       const exact = fold(request.query);

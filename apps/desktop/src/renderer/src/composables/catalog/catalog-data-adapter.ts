@@ -52,7 +52,7 @@ export function createCatalogDataAdapter(api: MusicBridgePublicApi, getCatalog: 
       return page(await reads.read('library.search', { query, page: window }, () => api.searchTracks(query, window)), neteaseTrackItem)
     },
     async suggest(query) { return (await catalog().suggest({ query })).keywords },
-    async artists(query, window) { return page(await localRead(() => catalog().listArtists({ query, ...window })), item => localArtistItem(item, item.artworkUrl)) },
+    async artists(query, window, primaryOnly) { return page(await localRead(() => catalog().listArtists({ query, ...window, ...(primaryOnly ? { primaryOnly: true } : {}) })), item => localArtistItem(item, item.artworkUrl)) },
     async artist(artistId) { return profile(await localRead(() => catalog().getArtist({ artistId }))) },
     async artistAlbums(artistId, relation, window) { return page(await localRead(() => catalog().listArtistAlbums({ artistId, relation, ...window })), localAlbumItem) },
     async artistTracks(artistId, window) { return page(await localRead(() => catalog().listArtistTracks({ artistId, ...window })), localTrackItem) },

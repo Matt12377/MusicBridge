@@ -1,7 +1,9 @@
 import {
   classifiedAlbumKey,
+  extractAlbumDiscNumber,
   inferDirectoryRelease,
   inferMultiDiscRelease,
+  isWholeDiscBackupEvidence,
   recoverAdvertisedArtist,
   releaseParentDirectory,
   type DirectoryRelease,
@@ -198,9 +200,9 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
       dirToMulti.set(directoryKey(bucket.rootId, d.directory), { parentDir: bucket.parentDir, discNumber: d.discNumber, plan: multi })
     }
   }
-  function draft(rootId: string, directory: string | null, edition: dto.AlbumEdition | null, identityTitle = '', version: readonly string[] = []): Draft {
-    const multi = directory ? dirToMulti.get(directoryKey(rootId, directory)) : undefined
-    const plan = !multi && directory ? plans.get(directoryKey(rootId, directory)) : undefined
+  function draft(rootId: string, directory: string | null, edition: dto.AlbumEdition | null, identityTitle = '', version: readonly string[] = [], excludeDirectoryPlan = false): Draft {
+    const multi = directory && !excludeDirectoryPlan ? dirToMulti.get(directoryKey(rootId, directory)) : undefined
+    const plan = !multi && directory && !excludeDirectoryPlan ? plans.get(directoryKey(rootId, directory)) : undefined
     const resolvedDir = edition ? null : multi ? multi.parentDir : directory
     const id = edition
       ? localEditionAlbumKey(rootId, edition.id)
@@ -216,12 +218,19 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
   function attachDirectory(value: Draft, directory: string): void {
     const key = directoryKey(value.rootId, directory), groups = byDirectory.get(key) ?? new Set(); groups.add(value.id); byDirectory.set(key, groups)
   }
+  const hasWholeDiscBackupSplit = new Set<string>()
+  for (const [key, rows] of evidence) {
+    const backups = rows.filter(r => isWholeDiscBackupEvidence(r[0], r[1], r[4])).length
+    if (backups > 0 && backups <= 8 && rows.length - backups >= 4) hasWholeDiscBackupSplit.add(key)
+  }
   for (const fact of snapshot.tracks) {
     const rootId = fact.summary.asset.libraryRootId
     if (!roots.has(rootId)) continue
     const directory = parent(fact.relative), activeLinks = linksByTrack.get(fact.summary.track.id) ?? []
+    const isBackupRow = hasWholeDiscBackupSplit.has(directoryKey(rootId, directory))
+      && isWholeDiscBackupEvidence(fact.relative, fact.rawMetadata.album ?? null, ordinal(fact.summary.metadata.track))
     const destinations = activeLinks.length ? activeLinks.map(link => ({ value: draft(rootId, null, editions.get(link.editionId)!), link }))
-      : [{ value: draft(rootId, directory, null, fact.rawMetadata.album?.trim() ?? '', rawVersion(fact)), link: null }]
+      : [{ value: draft(rootId, directory, null, fact.rawMetadata.album?.trim() ?? '', rawVersion(fact), isBackupRow), link: null }]
     for (const { value, link } of destinations) {
       if (value.memberIds.has(fact.summary.track.id)) return invalid()
       value.memberIds.add(fact.summary.track.id); value.members.push({ fact, link }); attachDirectory(value, directory)
@@ -283,13 +292,16 @@ export function groupLocalAlbumSnapshot(snapshot: LocalAlbumReadSnapshot, suppli
   }
   let bytes = 0
   const groups: LocalAlbumGroup[] = [...drafts.values()].map(value => {
-    const multiPlan = value.directory ? multiPlans.get(directoryKey(value.rootId, value.directory)) : undefined
-    const plan = !multiPlan && value.directory ? plans.get(directoryKey(value.rootId, value.directory)) : undefined
+    const multiPlan = value.directory && value.id === classifiedAlbumKey(value.rootId, value.directory, multiPlans.get(directoryKey(value.rootId, value.directory))?.title ?? '')
+      ? multiPlans.get(directoryKey(value.rootId, value.directory)) : undefined
+    const plan = !multiPlan && value.directory && value.id === classifiedAlbumKey(value.rootId, value.directory, plans.get(directoryKey(value.rootId, value.directory))?.title ?? '')
+      ? plans.get(directoryKey(value.rootId, value.directory)) : undefined
     const ordered = value.members.map(member => {
       const memberMulti = multiPlan ? dirToMulti.get(directoryKey(value.rootId, parent(member.fact.relative))) : undefined
       return {
         ...member,
-        disc: member.link?.disc ?? memberMulti?.discNumber ?? ordinal(member.fact.summary.metadata.disc),
+        disc: member.link?.disc ?? memberMulti?.discNumber ?? ordinal(member.fact.summary.metadata.disc)
+          ?? (plan?.discFromAlbumTag ? extractAlbumDiscNumber(member.fact.rawMetadata.album) : null),
         trackNumber: member.link?.trackNumber ?? ordinal(member.fact.summary.metadata.track),
       }
     })

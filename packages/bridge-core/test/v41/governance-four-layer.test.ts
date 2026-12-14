@@ -1,0 +1,269 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
+import type { LocalAlbumSummary, LocalAlbumTrackPage, LocalLibraryTrackDetail } from '@music-bridge/contracts';
+import { isLocalAlbumTrackPage } from '@music-bridge/contracts';
+import { LibraryGovernanceStore } from '../../src/governance/store.js';
+import { GovernanceOverlayProjector } from '../../src/governance/overlay-projector.js';
+import { foldAlbumsIntoWorks } from '../../src/governance/work-folding.js';
+
+function tmpDir(prefix: string): string {
+  const root = process.env.TMPDIR ?? '/Volumes/LifeWeave/Developer/CommandLine/tmp';
+  return mkdtempSync(path.join(root, prefix));
+}
+
+const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+function makeTrackDetail(n: number, rootId: string, title: string, artist?: string, album?: string): LocalLibraryTrackDetail {
+  const meta = { title, ...(artist ? { artist } : {}), ...(album ? { album } : {}) };
+  return {
+    track: { id: uid(n), assetId: uid(1000 + n), selectionRevision: '1', segment: null },
+    asset: {
+      id: uid(1000 + n), libraryRootId: rootId, sourceRootId: uid(9001),
+      rootRevision: '1', fileRevision: '1', locationRevision: '1', sampleFrames: '4410000', timebaseHz: 44100,
+    },
+    metadata: {
+      raw: meta,
+      override: null,
+      effective: meta,
+    },
+    versionTokens: [],
+    editions: [],
+    fileParameters: null,
+  };
+}
+
+function makeAlbum(partial: Partial<LocalAlbumSummary> & { id: string; rootId: string; title: string }): LocalAlbumSummary {
+  return {
+    kind: 'source-directory',
+    editionId: null,
+    artists: ['张学友'],
+    year: '1992',
+    versionLabel: null,
+    trackCount: 10,
+    representativeTrackId: uid(1),
+    revision: 'rev-1',
+    artworkAvailable: true,
+    artworkState: 'available',
+    statuses: ['has-artwork'],
+    ...partial,
+  };
+}
+
+test('Phase 2 标杆闭环 1 & 2：陈明双格式 WAV 优先+APE 标签继承与一键回滚；Taylor Swift 1989 坏轨 WAV 隔离保用 FLAC', t => {
+  const dir = tmpDir('mousa-gov-p2-');
+  const dbPath = path.join(dir, 'library-governance.v1.sqlite');
+  const store = new LibraryGovernanceStore(dbPath);
+  const projector = new GovernanceOverlayProjector(store);
+  const roProjector = new GovernanceOverlayProjector(dbPath);
+  t.after(() => { store.close(); roProjector.invalidate(); rmSync(dir, { recursive: true, force: true }); });
+
+  const rootId = uid(500);
+  const chenDir = '陈明/红颜知己';
+  // 模拟 3 对 WAV + APE（陈明模式）：WAV 无内嵌标签，APE 有完整标签
+  const rawItems = [1, 2, 3].flatMap((i, idx) => [
+    { facts: makeTrackDetail(i, rootId, `0${i}`, '', ''), disc: 1, trackNumber: i, sequence: idx * 2 + 1, statuses: ['has-artwork' as const] },
+    { facts: makeTrackDetail(10 + i, rootId, `曲目${i}`, '陈明', '红颜知己'), disc: 1, trackNumber: i, sequence: idx * 2 + 2, statuses: ['has-artwork' as const] },
+  ]);
+  const baseAlbum = makeAlbum({
+    id: 'directory-chenming', rootId, title: '红颜知己', artists: ['陈明'], trackCount: 6,
+    representativeTrackId: uid(11), // 故意指向即将被隐藏的 APE 曲目
+    lyricsStats: { missing: 6, unchecked: 0, online: true, checkedAt: null },
+    lyricsPresence: 'false',
+    statuses: ['has-artwork', 'missing-lyrics'],
+  });
+  const basePage: LocalAlbumTrackPage = {
+    albumKey: baseAlbum.id, rootId, offset: 0, limit: 100, album: baseAlbum, total: 6, hasMore: false, items: rawItems,
+  };
+
+  // 应用批次：WAV 设为主源 + 继承 APE 标签，APE 标为 redundant_format_archived
+  const batch = store.applyTrackSourceBindingsBatch({
+    action: 'pcm_dedup_wav_primary',
+    title: '陈明《红颜知己》PCM 实证 WAV 优先合并',
+    bindings: [1, 2, 3].flatMap(i => [
+      {
+        trackId: uid(i), assetId: uid(1000 + i), rootId, relativeDir: chenDir, relativePath: `${chenDir}/0${i}.wav`,
+        sourceRole: 'primary' as const, pcmSha256: `sha-${i}`, format: 'WAV', sampleRate: 44100, bitDepth: 16, updatedAt: Date.now(),
+      },
+      {
+        trackId: uid(10 + i), assetId: uid(1010 + i), rootId, relativeDir: chenDir, relativePath: `${chenDir}/0${i}.ape`,
+        sourceRole: 'redundant_format_archived' as const, primaryTrackId: uid(i), pcmSha256: `sha-${i}`, format: 'APE',
+        sampleRate: 44100, bitDepth: 16, reason: 'PCM 1:1 全同，已由 WAV 接管主源并继承标签', updatedAt: Date.now(),
+      },
+    ]),
+    overlayUpserts: [1, 2, 3].map(i => ({
+      trackId: uid(i), role: 'playable_track' as const, title: `曲目${i}`, artist: '陈明', canonicalArtist: '陈明',
+      album: '红颜知己', confidence: 1.0, ruleSource: 'pcm-mirror-inherit', updatedAt: Date.now(),
+    })),
+  });
+  projector.invalidate();
+  roProjector.invalidate();
+
+  const resolveDir = () => chenDir;
+  const projected = projector.projectLocalAlbumTrackPage(basePage, resolveDir);
+  assert.equal(projected.total, 3, '陈明专辑曲目应从 6 首精确收敛为 3 首 WAV');
+  assert.equal(projected.album.trackCount, 3);
+  assert.equal(projected.album.representativeTrackId, uid(1), '代表曲目应自动切至存活 WAV 主源');
+  assert.deepEqual(projected.items.map(i => i.facts.track.id), [uid(1), uid(2), uid(3)]);
+  assert.deepEqual(projected.items.map(i => i.displayMetadata?.title), ['曲目1', '曲目2', '曲目3'], 'WAV 应无损继承 APE 曲名');
+  assert.ok(isLocalAlbumTrackPage(projected, { albumKey: baseAlbum.id, rootId, offset: 0, limit: 100 }, projected.album), '过滤后必须严格满足 LocalAlbumTrackPage 合约');
+
+  // 跨线程只读 WAL 投影器验证（Mobile / Dataset Owner Worker 同口径）
+  assert.equal(roProjector.isSuppressedTrack(uid(11)), true);
+  assert.equal(roProjector.isSuppressedTrack(uid(1)), false);
+  assert.equal(roProjector.getQuarantineSummaryForDir(rootId, chenDir)?.redundantCount, 3);
+
+  // 一键回滚验证：必须 100% 恢复原 6 首状态且移除继承的覆盖
+  const rev = store.revertTrackSourceBindingsBatch(batch.batchId);
+  assert.equal(rev.revertedBindings, 6);
+  assert.equal(rev.revertedOverlays, 3);
+  projector.invalidate();
+  const afterRevert = projector.projectLocalAlbumTrackPage(basePage, resolveDir);
+  assert.equal(afterRevert.total, 6);
+  assert.equal(afterRevert.items[0]!.displayMetadata, undefined);
+
+  // 坏轨 WAV 隔离验证（Taylor Swift 1989 模式）：坏 WAV 标 corrupted_duplicate，完好 FLAC 保留
+  const tsDir = 'Taylor Swift/Taylor Swift - 1989 (2014) [Vinyl] [24bit FLAC]';
+  store.applyTrackSourceBindingsBatch({
+    action: 'pcm_quarantine_corrupt_wav',
+    title: 'Taylor Swift 1989 实锤坏轨 WAV 隔离',
+    bindings: [
+      {
+        trackId: uid(201), assetId: uid(1201), rootId, relativeDir: tsDir, relativePath: `${tsDir}/01 Clean.wav`,
+        sourceRole: 'corrupted_duplicate', pcmSha256: 'same-clean-sha', format: 'WAV', reason: '13 份 WAV 解码全同为 Clean', updatedAt: Date.now(),
+      },
+      {
+        trackId: uid(202), assetId: uid(1202), rootId, relativeDir: tsDir, relativePath: `${tsDir}/01 Welcome to New York.flac`,
+        sourceRole: 'primary', pcmSha256: 'intact-flac-1', format: 'FLAC', sampleRate: 96000, bitDepth: 24, updatedAt: Date.now(),
+      },
+    ],
+  });
+  projector.invalidate();
+  assert.equal(projector.isSuppressedTrack(uid(201)), true, '实锤坏轨 WAV 必须隐藏且禁播');
+  assert.equal(projector.isSuppressedTrack(uid(202)), false, '完好 24/96 FLAC 必须保留为主源');
+  assert.equal(projector.getQuarantineSummaryForDir(rootId, tsDir)?.corruptCount, 1);
+
+  // 物理清理后重扫幂等门禁：当 1 首坏轨 WAV 已从磁盘移除、专辑仅剩 1 首主轨（或加新歌变为 2 首但不再满足 prim+sup）时，trackCount 不被误扣为 0
+  const postCleanupAlbum = makeAlbum({ id: 'ts-1989', rootId, title: '1989', trackCount: 2, representativeTrackId: uid(202) });
+  const preCleanupProjected = projector.projectLocalAlbumSummary(postCleanupAlbum, () => tsDir);
+  assert.equal(preCleanupProjected.trackCount, 1, '清理前 2 轨（1 主 + 1 坏轨）准确扣减为 1 轨');
+  const alreadyCleanedAlbum = makeAlbum({ id: 'ts-1989', rootId, title: '1989', trackCount: 1, representativeTrackId: uid(202) });
+  const postCleanupProjected = projector.projectLocalAlbumSummary(alreadyCleanedAlbum, () => tsDir);
+  assert.equal(postCleanupProjected.trackCount, 1, '物理清理重扫后已只剩 1 主轨，绝不重复扣减');
+
+  // 封面按 album_key 优先隔离（解决混放目录串封面）
+  store.upsertArtworkOverride({
+    albumKey: 'directory-ed-A', rootId, relativeDir: '混放目录', filePath: '/tmp/a.jpg', sourceLabel: 'manual', width: 600, height: 600, updatedAt: Date.now(),
+  });
+  store.upsertArtworkOverride({
+    albumKey: 'directory-ed-B', rootId, relativeDir: '混放目录', filePath: '/tmp/b.jpg', sourceLabel: 'manual', width: 600, height: 600, updatedAt: Date.now(),
+  });
+  projector.invalidate();
+  assert.equal(projector.getArtworkOverride(rootId, '混放目录', 'directory-ed-A')?.filePath, '/tmp/a.jpg');
+  assert.equal(projector.getArtworkOverride(rootId, '混放目录', 'directory-ed-B')?.filePath, '/tmp/b.jpg');
+});
+
+test('Phase 2 标杆闭环 5 & 6：多版本作品折叠（张学友《真情流露》多版 + 整轨备份收纳 + 空占位隐藏 + 锁定首选优先）', () => {
+  const rootId = uid(600);
+  const albums: LocalAlbumSummary[] = [
+    makeAlbum({ id: 'a-t113', rootId, title: '真情流露 [T113-01胶圈版]', versionLabel: 'T113-01胶圈版', audioFormats: ['wav'] }),
+    makeAlbum({ id: 'a-dsd', rootId, title: '真情流露 [香港DSD版]', versionLabel: '香港DSD版', audioFormats: ['dsd', 'wav'], masterKind: 'studio-master' }),
+    makeAlbum({ id: 'a-flac', rootId, title: '真情流露 [引进版]', versionLabel: '引进版', audioFormats: ['flac'] }),
+    makeAlbum({ id: 'a-backup', rootId, title: '1992-真情流露[香港首版][WAV]', trackCount: 1, masterKind: 'whole-disc-split', audioFormats: ['wav'] }),
+    makeAlbum({ id: 'a-empty', rootId, title: '2001-坏CUE空壳', trackCount: 0, representativeTrackId: null, artworkAvailable: false, artworkState: 'missing', statuses: ['missing-artwork', 'cue-unsplit'] }),
+    // 不同年份演唱会绝不可误折叠
+    makeAlbum({ id: 'c-87', rootId, artists: ['谭咏麟'], title: '1987 演唱会 Live', year: '1987', audioFormats: ['wav'] }),
+    makeAlbum({ id: 'c-89', rootId, artists: ['谭咏麟'], title: '1989 演唱会 Live', year: '1989', audioFormats: ['wav'] }),
+  ];
+
+  // 1. 默认自动选主：DSD/母带胜出，整轨备份收纳，0 曲目空壳隐藏，两场不同年份演唱会独立保留
+  const autoRes = foldAlbumsIntoWorks(albums);
+  assert.equal(autoRes.stats.hiddenEmptyCount, 1);
+  assert.equal(autoRes.stats.foldedWholeDiscBackupCount, 1);
+  assert.equal(autoRes.works.length, 3, '张学友 1 主卡 + 谭咏麟 87/89 两场独立演唱会');
+  const jacky = autoRes.works.find(w => w.primary.artists[0] === '张学友')!;
+  assert.equal(jacky.primary.id, 'a-dsd', '未手工锁定时 DSD/母带优先为主卡');
+  assert.equal(jacky.editionCount, 3, '独立可播版本数为 3（不含整轨备份）');
+  assert.equal(jacky.wholeDiscBackupCount, 1, '整轨备份收纳进抽屉');
+  assert.equal(jacky.editions.length, 4, '抽屉内可切换全部 3 个发行版 + 1 个整轨备份');
+  assert.equal(jacky.editions.at(-1)!.isWholeDiscBackup, true);
+
+  // 2. 人工锁定首选（T113-01胶圈版）优先级高于自动选主
+  const pinnedRes = foldAlbumsIntoWorks(albums, { isPinnedPrimary: a => a.id === 'a-t113' });
+  const pinnedJacky = pinnedRes.works.find(w => w.primary.artists[0] === '张学友')!;
+  assert.equal(pinnedJacky.primary.id, 'a-t113', '人工锁定首选版必须永远优先');
+});
+
+test('Phase 3 手机端作品折叠与精确分页校验（零 409 + 修订号联动）', async t => {
+  const { createMobileLocalAlbumProjection } = await import('../../src/mobile/local-album-projection.js');
+  const { mobileGroupHash } = await import('../../src/mobile/local-album-identity.js');
+  const dir = tmpDir('mb-gov-p3-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  t.after(() => store.close());
+  const projector = new GovernanceOverlayProjector(store);
+
+  const datasetId = uid(700);
+  const rootId = uid(701);
+  const a1 = makeAlbum({ id: `directory-${'1'.repeat(64)}`, rootId, title: '真情流露 [香港DSD版]', versionLabel: '香港DSD版', audioFormats: ['dsd'], masterKind: 'studio-master' });
+  const a2 = makeAlbum({ id: `directory-${'2'.repeat(64)}`, rootId, title: '真情流露 [台湾首版]', versionLabel: '台湾首版', audioFormats: ['wav'] });
+  const a3 = makeAlbum({ id: `directory-${'3'.repeat(64)}`, rootId, title: '1992-真情流露[整轨]', trackCount: 1, masterKind: 'whole-disc-split', audioFormats: ['wav'] });
+  const a4 = makeAlbum({ id: `directory-${'4'.repeat(64)}`, rootId, title: '0曲目空壳', trackCount: 0, representativeTrackId: null, artworkAvailable: false, artworkState: 'missing' });
+  const a5 = makeAlbum({ id: `directory-${'5'.repeat(64)}`, rootId, artists: ['王菲'], title: '浮躁', versionLabel: '香港首版', audioFormats: ['wav'] });
+  const allRows = [a1, a2, a3, a4, a5].map(album => ({
+    album,
+    groupHash: mobileGroupHash(album.rootId, album.id),
+    artworkSourceRevision: 'a'.repeat(64),
+    member: null,
+  }));
+
+  const proj = createMobileLocalAlbumProjection({
+    collection: {} as never,
+    datasetId,
+    ownerEpoch: uid(702),
+    assertCurrent() {},
+    governanceProjector: projector,
+    localAlbums: {
+      privateMobile: {
+        refresh: async () => {},
+        revision: () => 'rev-p3-1',
+        read: async () => ({ revision: 'rev-p3-1', total: allRows.length, items: allRows }),
+        current: () => ({ revision: 'rev-p3-1', total: allRows.length, items: allRows }),
+        allGroups: () => ({ revision: 'rev-p3-1', total: allRows.length, items: allRows }),
+      },
+      getArtwork: async () => { throw new Error('unused'); },
+    },
+  });
+
+  // 1. 手机端分页读取：5 张原始专辑 → 折叠为 2 张主卡（张学友《真情流露》+ 王菲《浮躁》），整轨与空壳收拢
+  const page1 = proj.catalog({
+    operation: 'listAlbums', serverId: uid(703), offset: 0, limit: 1, q: '', albumId: null, itemId: null, expectedRevision: null,
+  });
+  assert.equal(page1.total, 2, '手机端主专辑墙应折叠为 2 张主卡');
+  assert.equal(page1.items.length, 1);
+  assert.equal(page1.items[0]!.title, '真情流露 [香港DSD版]');
+  assert.equal((page1.items[0] as { editionLabel: string }).editionLabel, '香港DSD版 · 2版');
+
+  const page2 = proj.catalog({
+    operation: 'listAlbums', serverId: uid(703), offset: 1, limit: 1, q: '', albumId: null, itemId: null, expectedRevision: page1.libraryRevision,
+  });
+  assert.equal(page2.total, 2);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0]!.title, '浮躁');
+  assert.equal((page2.items[0] as { editionLabel: string }).editionLabel, '香港首版');
+
+  // 2. 治理状态变化时 libraryRevision 必须自动推进，促使 iOS 刷新缓存
+  const revBefore = proj.catalogRevision();
+  store.applyTrackSourceBindingsBatch({
+    action: 'pcm_quarantine_corrupt_wav',
+    title: '触发修订推进测试',
+    bindings: [{
+      trackId: uid(799), assetId: uid(1799), rootId, relativeDir: 'x', relativePath: 'x/01.wav',
+      sourceRole: 'corrupted_duplicate', updatedAt: Date.now(),
+    }],
+  });
+  projector.invalidate();
+  const revAfter = proj.catalogRevision();
+  assert.notEqual(revAfter, revBefore, '治理库屏蔽变更必须推进手机端 libraryRevision');
+});

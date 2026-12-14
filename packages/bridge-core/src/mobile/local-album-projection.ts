@@ -23,6 +23,7 @@ import { MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCa
 import { isMobileOwnerCatalogSelectedRequest } from './owner-protocol.js';
 import { projectMobileOwnerLocalTrack } from './catalog-service.js';
 import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
+import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
 
 type ProjectionRow = LocalAlbumSqlMobileRow | MobileProjectionRow;
 type GroupHeader = Pick<ProjectionRow, 'album' | 'groupHash' | 'artworkSourceRevision'>;
@@ -147,14 +148,60 @@ export function createMobileLocalAlbumProjection(options: {
     return row.album.artworkState === 'missing' || row.album.artworkState === 'source-unavailable' ? undefined
       : mobileArtworkId(datasetId, row.album.id, row.artworkSourceRevision);
   }
-  function album(row: GroupHeader, legacyEditionId: string | null = null): MobileAlbum {
+  let foldedMobileCache: {
+    key: string;
+    rows: readonly LocalAlbumSqlMobileRow[];
+    editionCountByKey: ReadonlyMap<string, number>;
+  } | null = null;
+  function getFoldedMobileAlbums(initial: string): {
+    rows: readonly LocalAlbumSqlMobileRow[];
+    editionCountByKey: ReadonlyMap<string, number>;
+  } | null {
+    const gov = options.governanceProjector;
+    const readAll = localAlbums.privateMobile.allGroups;
+    if (!gov || !readAll) return null;
+    const key = `${initial}\0${gov.foldingRevision()}`;
+    if (foldedMobileCache && foldedMobileCache.key === key) {
+      return { rows: foldedMobileCache.rows, editionCountByKey: foldedMobileCache.editionCountByKey };
+    }
+    const all = guarded(() => readAll());
+    if (all.revision !== initial) return changed();
+    const rowByKey = new Map<string, LocalAlbumSqlMobileRow>();
+    const projectedSummaries = all.items.map(row => {
+      rowByKey.set(`${row.album.rootId}\0${row.album.id}`, row);
+      return gov.projectLocalAlbumSummary(row.album);
+    });
+    const folded = foldAlbumsIntoWorks(projectedSummaries, {
+      foldMultiEditions: true,
+      includeWholeDiscBackups: false,
+      includeEmptyAlbums: false,
+      canonicalizeArtist: name => gov.canonicalizeArtistName(name),
+      isPinnedPrimary: item => gov.isPinnedPrimaryAlbum(item.rootId, item.sourceLabel),
+    });
+    const rows: LocalAlbumSqlMobileRow[] = [];
+    const editionCountByKey = new Map<string, number>();
+    for (const work of folded.works) {
+      const k = `${work.primary.rootId}\0${work.primary.id}`;
+      const orig = rowByKey.get(k);
+      if (!orig) continue;
+      rows.push(orig);
+      if (work.editionCount >= 2) editionCountByKey.set(k, work.editionCount);
+    }
+    foldedMobileCache = { key, rows, editionCountByKey };
+    return { rows, editionCountByKey };
+  }
+  function album(row: GroupHeader, legacyEditionId: string | null = null, foldedEditionCount?: number): MobileAlbum {
     const artworkId = cover(row);
     const summary = options.governanceProjector
       ? options.governanceProjector.projectLocalAlbumSummary(row.album)
       : row.album;
+    const baseEdition = summary.versionLabel ?? '';
+    const editionLabel = foldedEditionCount !== undefined && foldedEditionCount >= 2
+      ? (baseEdition ? `${baseEdition} · ${foldedEditionCount}版` : `${foldedEditionCount} 个版本`)
+      : baseEdition;
     const result = mobileCatalogResponseSnapshot('album', {
       id: legacyEditionId === null ? mobileAlbumId(datasetId, summary.rootId, summary.id) : `la:${datasetId}:${legacyEditionId}`,
-      title: summary.title, artists: [...summary.artists], source: 'local', editionLabel: summary.versionLabel ?? '',
+      title: summary.title, artists: [...summary.artists], source: 'local', editionLabel,
       trackCount: summary.trackCount, ...(artworkId === undefined ? {} : { artworkId }),
     });
     if (!result.ok) return unavailable(); return result.value;
@@ -219,7 +266,8 @@ export function createMobileLocalAlbumProjection(options: {
     const rootId = row.album.rootId, albumKey = row.album.id, groupHash = row.groupHash, versionLabel = effectiveEditionLabel || row.album.versionLabel;
     retain?.({ detail: detailForAvailability, rootId, albumKey, groupHash, versionLabel, title: effectiveTitle, duration, audio: audio.value,
       content, artworkId: artworkId ?? null, enabled, legacyEditionId, rowOrdinal });
-    const checkAvailability = duration !== null && enabled;
+    const suppressed = options.governanceProjector?.isSuppressedTrack(detail.track.id) === true;
+    const checkAvailability = !suppressed && duration !== null && enabled;
     const build = (available: boolean): MobileTrack => {
       const availability = available ? 'available' as const : 'unavailable' as const;
       if (legacyEditionId !== null) {
@@ -279,6 +327,7 @@ export function createMobileLocalAlbumProjection(options: {
     prepareTrack(row, enabled, legacyEditionId, rowOrdinal)();
   const revision = (scopeRevision: string, enabled: boolean): string => 'mr:' + hash([
     datasetId, ownerEpoch, scopeRevision, 'MOBILE_DIRECTORY_V1', enabled, options.dsdToPcmAvailable?.() === true,
+    ...(options.governanceProjector ? ['GOV_FOLD_V1', options.governanceProjector.foldingRevision()] : []),
   ]);
   // 与目录 DTO 共用唯一修订作者；内容围栏不为取得水位执行整页 SQL。
   const catalogRevision = (enabled = false): string => guarded(() => revision(currentRevision(), enabled));
@@ -307,10 +356,38 @@ export function createMobileLocalAlbumProjection(options: {
         filter = { ...filter, rootId: selected.row.album.rootId, albumKey: selected.row.album.id, trackId: selected.detail.track.id };
         legacyEditionId = selected.legacyEditionId;
       }
-      const page = catalogTraceStep('owner.sql-page', () => read(filter));
-      catalogTraceEvent('owner.sql-page','ok',{count:page.items.length});
-      if (request.operation.startsWith('get') && page.total !== 1) return missing();
-      return { enabled, initial, start, albums, legacyEditionId, page };
+      if (request.operation === 'listAlbums' && request.q === '' && request.albumId === null) {
+        const folded = getFoldedMobileAlbums(initial);
+        if (folded) {
+          const items = folded.rows.slice(request.offset, request.offset + request.limit);
+          return {
+            enabled, initial, start, albums, legacyEditionId: null,
+            editionCountByKey: folded.editionCountByKey,
+            page: { revision: initial, total: folded.rows.length, items },
+          };
+        }
+      }
+      const rawPage = catalogTraceStep('owner.sql-page', () => read(filter));
+      catalogTraceEvent('owner.sql-page','ok',{count:rawPage.items.length});
+      if (request.operation.startsWith('get') && rawPage.total !== 1) return missing();
+      const page = !albums && request.operation === 'listTracks' && request.albumId !== null && options.governanceProjector?.hasSuppressedTracks()
+        ? (() => {
+          const allMembers: LocalAlbumSqlMobileRow[] = [];
+          if (request.offset === 0 && rawPage.total <= request.limit) {
+            allMembers.push(...rawPage.items);
+          } else {
+            for (let off = 0; off < rawPage.total; off += 100) {
+              const chunk = read({ ...filter, offset: off, limit: 100 });
+              if (chunk.revision !== initial) return changed();
+              allMembers.push(...chunk.items);
+              if (chunk.items.length === 0) break;
+            }
+          }
+          const kept = allMembers.filter(row => !row.member || !options.governanceProjector!.isSuppressedTrack(row.member.fact.summary.track.id));
+          return { ...rawPage, total: kept.length, items: kept.slice(request.offset, request.offset + request.limit) };
+        })()
+        : rawPage;
+      return { enabled, initial, start, albums, legacyEditionId, editionCountByKey: undefined as ReadonlyMap<string, number> | undefined, page };
   }
   function withParametersFrame<T>(read: () => T): T {
     return typeof collection.localScan.privateWithDisplayFileParametersRead === 'function'
@@ -526,8 +603,10 @@ export function createMobileLocalAlbumProjection(options: {
   }
   function catalog(request: MobileOwnerCatalogRequest): MobileOwnerCatalogSnapshot {
     return guarded(() => {
-      const selected = catalogPage(request), { page, enabled, albums, legacyEditionId } = selected;
-      const mapItems = () => page.items.map((row,index) => albums ? album(row, legacyEditionId) : track(row, enabled, legacyEditionId,index+1));
+      const selected = catalogPage(request), { page, enabled, albums, legacyEditionId, editionCountByKey } = selected;
+      const mapItems = () => page.items.map((row,index) => albums
+        ? album(row, legacyEditionId, editionCountByKey?.get(`${row.album.rootId}\0${row.album.id}`))
+        : track(row, enabled, legacyEditionId,index+1));
       // 旧只读注入端口仍走原逐项核验；真实Store只为同步曲目页建立解析帧。
       const items = !albums ? withParametersFrame(mapItems) : mapItems();
       return sealCatalog(request, selected, items);
@@ -597,8 +676,35 @@ export function createMobileLocalAlbumProjection(options: {
       guarded(() => detailFor(found.row, legacyEditionId));
       directPage = { revision: found.revision, total: 1, items: [found.row] };
     }
-    const page = directPage ?? await readPage(filter);
-    if (request.operation.startsWith('get') && page.total !== 1) return missing();
+    let foldedEditionCounts: ReadonlyMap<string, number> | undefined;
+    if (request.operation === 'listAlbums' && request.q === '' && request.albumId === null) {
+      const folded = getFoldedMobileAlbums(initial);
+      if (folded) {
+        foldedEditionCounts = folded.editionCountByKey;
+        const sliced = folded.rows.slice(request.offset, request.offset + request.limit);
+        const items: MobileAlbum[] = guarded(() => sliced.map(row => album(row, null, foldedEditionCounts?.get(`${row.album.rootId}\0${row.album.id}`))));
+        return guarded(() => sealCatalog(request, { page: { revision: initial, total: folded.rows.length }, initial, start }, items));
+      }
+    }
+    const rawPage = directPage ?? await readPage(filter);
+    if (request.operation.startsWith('get') && rawPage.total !== 1) return missing();
+    const page = !albums && request.operation === 'listTracks' && request.albumId !== null && options.governanceProjector?.hasSuppressedTracks()
+      ? await (async () => {
+        const allMembers: MobileProjectionRow[] = [];
+        if (request.offset === 0 && rawPage.total <= request.limit) {
+          allMembers.push(...rawPage.items);
+        } else {
+          for (let off = 0; off < rawPage.total; off += 100) {
+            const chunk = await readPage({ ...filter, offset: off, limit: 100 });
+            if (chunk.revision !== initial) return changed();
+            allMembers.push(...chunk.items);
+            if (chunk.items.length === 0) break;
+          }
+        }
+        const kept = allMembers.filter(row => !row.member || !options.governanceProjector!.isSuppressedTrack(row.member.fact.summary.track.id));
+        return { ...rawPage, total: kept.length, items: kept.slice(request.offset, request.offset + request.limit) };
+      })()
+      : rawPage;
     let held = 0;
     const retain = (value: unknown): number => {
       const bytes = Buffer.byteLength(JSON.stringify(value));

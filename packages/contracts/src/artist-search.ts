@@ -14,7 +14,7 @@ export interface LocalArtistSummary {
   artworkId?: string;
   linkedNeteaseId?: string;
 }
-export interface ArtistQuery { query: string; offset: number; limit: number }
+export interface ArtistQuery { query: string; offset: number; limit: number; primaryOnly?: boolean }
 export interface ArtistPageBase<T> { offset: number; limit: number; total: number; hasMore: boolean; revision: string; items: readonly T[] }
 export interface LocalArtistPage extends ArtistQuery, ArtistPageBase<LocalArtistSummary> {}
 export interface LocalArtistAlbumsQuery { artistId: string; relation: 'albums' | 'appearsOn'; offset: number; limit: number }
@@ -60,7 +60,9 @@ export function isLocalArtistSummary(v: unknown): v is LocalArtistSummary {
     && (!Object.hasOwn(v, 'linkedNeteaseId') || typeof v.linkedNeteaseId === 'string' && /^[1-9][0-9]{0,19}$/u.test(v.linkedNeteaseId));
 }
 export function isArtistQuery(v: unknown): v is ArtistQuery {
-  return closed(v, ['query', 'offset', 'limit']) && isLocalCatalogText(v.query, true) && [...v.query].length <= 256 && window(v);
+  return closed(v, ['query', 'offset', 'limit'], ['primaryOnly'])
+    && (!Object.hasOwn(v, 'primaryOnly') || typeof v.primaryOnly === 'boolean')
+    && isLocalCatalogText(v.query, true) && [...v.query].length <= 256 && window(v);
 }
 export function isLocalArtistAlbumsQuery(v: unknown): v is LocalArtistAlbumsQuery {
   return closed(v, ['artistId', 'relation', 'offset', 'limit']) && isLocalArtistId(v.artistId)

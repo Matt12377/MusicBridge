@@ -240,3 +240,122 @@ test('7.3.3 SQL 多碟聚合 + 冷读锚点快路（Item 1 & Item 5）：remembe
   const memberEvent = events.slice(before).find(e => e.action === 'albums.members-page');
   assert.equal(memberEvent?.code, 'DIRECTORY_HINT', '冷读艺术家页进入多碟专辑应命中目录子树锚点而非全库扫描');
 });
+
+test('Phase 1 源头治理：同目录多碟(CD1/CD2)+排除整轨备份、错刮外语专辑抢救、书名号精选与具名子碟目录合并', async t => {
+  // 1. 同目录 2CD（徐小凤/谭咏麟模式）含 2 个无标签整轨备份镜像：分轨合并为 1 张 2CD 专辑且自动推碟号，整轨镜像不混入曲目表
+  const dir2cd = '徐小凤/2000-1双情缘系列 2CD[香港版][WAV]/2000-1双情缘系列 2CD[香港版][WAV]';
+  const rows2cd: ReleaseEvidence[] = [
+    [`${dir2cd}/徐小凤.-.[1双情缘系列 CD1].wav`, null, null, null, null, null, null, '[]'],
+    [`${dir2cd}/徐小凤.-.[1双情缘系列 CD2].wav`, null, null, null, null, null, null, '[]'],
+    ...Array.from({ length: 6 }, (_, i): ReleaseEvidence => [
+      `${dir2cd}/${String(i + 1).padStart(2, '0')} 曲A${i + 1}.wav`, '1双情缘系列   CD1 [香港版]', '徐小凤', '徐小凤', i + 1, null, `曲A${i + 1}`, '["香港版"]',
+    ]),
+    ...Array.from({ length: 6 }, (_, i): ReleaseEvidence => [
+      `${dir2cd}/${String(i + 1).padStart(2, '0')} 曲B${i + 1}.wav`, '1双情缘系列   CD2 [香港版]', '徐小凤', '徐小凤', i + 1, null, `曲B${i + 1}`, '["香港版"]',
+    ]),
+  ];
+  const plan2cd = inferDirectoryRelease(dir2cd, rows2cd);
+  assert.ok(plan2cd, '同目录 CD1/CD2 应合并为单一多碟发行');
+  assert.equal(plan2cd.title, '1双情缘系列 [香港版]');
+  assert.equal(plan2cd.owner, '徐小凤');
+  assert.equal(plan2cd.discFromAlbumTag, true);
+
+  // 同目录 CD1 [香港版] 与 CD2 [日本版] 版本冲突仍拒绝合并
+  const conflict2cd: ReleaseEvidence[] = [
+    ...Array.from({ length: 4 }, (_, i): ReleaseEvidence => [
+      `艺人/专辑/${String(i + 1).padStart(2, '0')} A.wav`, '某专辑 CD1 [香港版]', '艺人', '艺人', i + 1, null, `A${i}`, '["香港版"]',
+    ]),
+    ...Array.from({ length: 4 }, (_, i): ReleaseEvidence => [
+      `艺人/专辑/${String(i + 1).padStart(2, '0')} B.wav`, '某专辑 CD2 [日本版]', '艺人', '艺人', i + 1, null, `B${i}`, '["日本版"]',
+    ]),
+  ];
+  assert.equal(inferDirectoryRelease('艺人/专辑', conflict2cd), null, '不同地区的 CD1/CD2 绝不自动合并');
+
+  // 2. 杨千嬅 Live 2015 模式：36 首全同 albumArtist，但部分单曲被错刮为毫不相干的外语 Deluxe 专辑
+  const dirMiriam = "杨千嬅/[Hires]杨千嬅《Miriam Yeung Let's Begin World Tour Live 2015》[MORA 24-48]";
+  const miriamRows: ReleaseEvidence[] = Array.from({ length: 16 }, (_, i) => [
+    `${dirMiriam}/${String(i + 1).padStart(3, '0')}-Track${i + 1}.flac`,
+    i < 5 ? "Miriam Yeung Let's Begin World Tour Live 2015"
+      : i === 6 ? 'Frozen 2 (Original Motion Picture Soundtrack/Deluxe Edition)'
+      : `Random Album ${i}`,
+    i < 5 ? 'Miriam Yeung' : `Wrong Artist ${i}`,
+    'Miriam Yeung',
+    i + 1,
+    1,
+    `Track ${i + 1}`,
+    i === 6 ? '["Deluxe"]' : '[]',
+  ]);
+  const miriamPlan = inferDirectoryRelease(dirMiriam, miriamRows);
+  assert.equal(miriamPlan?.title, "Miriam Yeung Let's Begin World Tour Live 2015");
+  assert.equal(miriamPlan?.owner, 'Miriam Yeung');
+
+  // 3. 陈慧娴/林子祥书名号精选模式：每首歌写了原出处专辑，但目录名有明确《专辑名》且双路 1..N 连续
+  const dirPriscilla = '陈慧娴/[Hires]陈慧娴《永远是你的陈慧娴》24-96';
+  const priscillaRows: ReleaseEvidence[] = Array.from({ length: 10 }, (_, i) => [
+    `${dirPriscilla}/${String(i + 1).padStart(2, '0')} 曲${i + 1}.flac`,
+    `原专辑 ${i + 1}`,
+    '陈慧娴',
+    null,
+    i + 1,
+    null,
+    `曲${i + 1}`,
+    '[]',
+  ]);
+  const priscillaPlan = inferDirectoryRelease(dirPriscilla, priscillaRows);
+  assert.equal(priscillaPlan?.title, '永远是你的陈慧娴');
+  assert.equal(priscillaPlan?.owner, '陈慧娴');
+
+  // 4. 扁平单目录显式多碟（disc=1, disc=2，每碟均连贯 >=2 首）
+  const flatMultiRows: ReleaseEvidence[] = [
+    ...Array.from({ length: 4 }, (_, i): ReleaseEvidence => [
+      `艺人/双碟专辑/1-${String(i + 1).padStart(2, '0')}.flac`, i === 0 ? '双碟专辑' : `散落${i}`, '艺人', '艺人', i + 1, 1, `D1T${i + 1}`, '[]',
+    ]),
+    ...Array.from({ length: 4 }, (_, i): ReleaseEvidence => [
+      `艺人/双碟专辑/2-${String(i + 1).padStart(2, '0')}.flac`, '双碟专辑', '艺人', '艺人', i + 1, 2, `D2T${i + 1}`, '[]',
+    ]),
+  ];
+  const flatMultiPlan = inferDirectoryRelease('艺人/双碟专辑', flatMultiRows);
+  assert.equal(flatMultiPlan?.title, '双碟专辑');
+
+  // 5. SQL 端到端验证：同目录 2CD + 2 个无标签整轨镜像，SQL 与 JS 一致分成 1 张 2CD 分轨专辑（disc=1/2）与独立整轨组
+  const temporary = process.env.TMPDIR!;
+  assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  const directory = await mkdtemp(path.join(temporary, 'mousa-phase1-same-dir-2cd-'));
+  const media = path.join(directory, 'media');
+  await mkdir(media, { recursive: true });
+  const repo = createCollectionRepository({ filePath: path.join(directory, 'collection.sqlite') });
+  const owner = createLocalAlbumOwnerService({
+    repository: repo,
+    assertCurrent() {},
+    readRootViews: async () => [{ root: repo.localCatalog.root(root.id), label: '华语', availability: 'ONLINE' }],
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+  });
+  t.after(async () => { owner.close(); repo.close(); await rm(directory, { recursive: true, force: true }); });
+  const source = repo.sources.authorize(randomUUID(), await authorizeSourceDirectory(media));
+  const root = repo.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: source.id, role: 'library' });
+  const addTrack = (relative: string, fields: Record<string, string>) => {
+    const asset = repo.localCatalog.registerAsset({
+      commandId: randomUUID(), libraryRootId: root.id, expectedRootRevision: root.revision,
+      relative, sha256: null, sampleFrames: null, timebaseHz: null,
+    });
+    const track = repo.localCatalog.createTrack({ commandId: randomUUID(), assetId: asset.id, segment: null });
+    if (Object.keys(fields).length > 0) {
+      repo.localCatalog.observeMetadata({ commandId: randomUUID(), trackId: track.id, source: 'synthetic', parserVersion: 'p1', fields });
+    }
+  };
+  addTrack(`${dir2cd}/徐小凤.-.[1双情缘系列 CD1].wav`, {});
+  addTrack(`${dir2cd}/徐小凤.-.[1双情缘系列 CD2].wav`, {});
+  for (const disc of [1, 2]) {
+    for (let trk = 1; trk <= 4; trk++) {
+      addTrack(`${dir2cd}/${String(trk).padStart(2, '0')} 曲${disc}_${trk}.wav`, {
+        title: `曲${disc}_${trk}`, artist: '徐小凤', albumArtist: '徐小凤', album: `1双情缘系列   CD${disc} [香港版]`, track: String(trk),
+      });
+    }
+  }
+  const page = await owner.queryAlbums({ rootId: root.id, query: '', filter: 'all', offset: 0, limit: 20 });
+  const splitAlbum = page.items.find(a => a.trackCount === 8);
+  assert.ok(splitAlbum, '应合并出 1 张包含 8 首分轨的 2CD 专辑');
+  assert.equal(splitAlbum.title, '1双情缘系列 [香港版]');
+  const detail = await owner.queryAlbumTracks({ rootId: root.id, albumKey: splitAlbum.id, offset: 0, limit: 20 });
+  assert.deepEqual(detail.items.map(i => [i.disc, i.trackNumber]), [[1, 1], [1, 2], [1, 3], [1, 4], [2, 1], [2, 2], [2, 3], [2, 4]]);
+});

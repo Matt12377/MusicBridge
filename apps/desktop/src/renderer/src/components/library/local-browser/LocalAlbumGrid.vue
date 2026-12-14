@@ -9,6 +9,7 @@ import { localAlbumIdentity, localAlbumIssueLabel, localAlbumPrimaryBadge } from
 
 const props = withDefaults(defineProps<{
   albums: readonly LocalAlbumSummary[]
+  editionCounts?: Readonly<Record<string, number>>
   artwork: Readonly<Record<string, LocalAlbumArtworkState>>
   artworkInvalidation?: Readonly<LocalAlbumArtworkInvalidation>
   active?: boolean
@@ -280,6 +281,7 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
           <span class="local-album-art-frame">
             <LocalAlbumArtwork :key="`${album.id}:${imageRetries[album.id] ?? 0}`" class="roon-artwork roon-album-art" :artwork="displayedArtworkFor(album)" :identity-key="requestIdentity(album)" :trace-key="desktopArtworkKey(requestIdentity(album))" :source-state="artworkCoverage(album)" :alt="`${album.title} 封面`" eager @image-error="onImageError(album, $event)" @image-load="onImageLoad(album, $event)" />
             <span v-if="localAlbumPrimaryBadge(album)" class="local-album-corner-badge" :class="`is-${localAlbumPrimaryBadge(album)!.tone}`">{{ localAlbumPrimaryBadge(album)!.label }}</span>
+            <span v-if="(props.editionCounts?.[album.id] ?? 0) >= 2" class="local-album-edition-badge">{{ props.editionCounts![album.id] }} 版本</span>
           </span>
           <span class="roon-album-copy"><strong :title="album.title">{{ album.title }}</strong><small>{{ album.artists.join('、') || '未提供专辑艺术家' }}</small><small :title="localAlbumIdentity(album)">{{ localAlbumIdentity(album) }}</small><small v-if="localAlbumIssueLabel(album.statuses)" class="local-album-issue" :title="localAlbumIssueLabel(album.statuses)">{{ localAlbumIssueLabel(album.statuses) }}</small></span>
         </button>
@@ -310,6 +312,7 @@ defineExpose({ focusAlbum, refresh: grid.refresh })
 .local-album-corner-badge.is-hires { background: rgba(24, 30, 38, 0.8); color: #9fd8ff; border: 1px solid rgba(140, 206, 255, 0.36); }
 .local-album-corner-badge.is-whole-disc-split { background: rgba(22, 34, 38, 0.84); color: #a7e4d4; border: 1px solid rgba(130, 222, 198, 0.38); }
 .local-album-corner-badge.is-whole-disc-unsplit { background: rgba(54, 28, 16, 0.88); color: #ffb98a; border: 1px solid rgba(255, 168, 112, 0.48); }
+.local-album-edition-badge { position: absolute; right: 8px; bottom: 8px; z-index: 2; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 1.45; white-space: nowrap; background: rgba(20, 18, 14, 0.84); color: #f5d380; border: 1px solid rgba(245, 211, 128, 0.44); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.38); }
 .local-album-grid-entry .roon-album-copy { align-self: start; }
 .local-album-cover-action { position: absolute; z-index: 3; top: 8px; right: 8px; min-height: 44px; }
 .roon-album-card.is-selected .roon-album-art { outline: 2px solid var(--mb-accent); outline-offset: 3px; }

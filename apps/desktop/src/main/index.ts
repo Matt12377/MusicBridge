@@ -3752,6 +3752,7 @@ async function bootstrap(): Promise<void> {
             principal.datasetId,
             signal,
           ),
+          principal.datasetId,
         )
         if (scope) await ctx.contentPort.assertScope(scope)
         return page

@@ -295,19 +295,27 @@ export function createReadOnlyLocalCatalogReader(
     durations: Map<string, { durationMs: number }>;
     artworkOverrides: Map<string, ArtworkOverrideRecord>;
     pinnedPrimaryDirs: Set<string>;
+    suppressedTrackIds: Set<string>;
   } {
     if (!governanceStore) {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set(), suppressedTrackIds: new Set() };
     }
     try {
+      const suppressedTrackIds = new Set<string>();
+      for (const b of governanceStore.getAllTrackSourceBindings().values()) {
+        if (b.sourceRole === 'redundant_format_archived' || b.sourceRole === 'corrupted_duplicate') {
+          suppressedTrackIds.add(b.trackId);
+        }
+      }
       return {
         overlays: governanceStore.getAllOverlays(),
         durations: governanceStore.getAllDurations(),
         artworkOverrides: governanceStore.getAllArtworkOverrides(),
         pinnedPrimaryDirs: getCachedPinnedPrimaryDirs(),
+        suppressedTrackIds,
       };
     } catch {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set(), suppressedTrackIds: new Set() };
     }
   }
 
@@ -1450,6 +1458,7 @@ export function createReadOnlyLocalCatalogReader(
         const trackOverrideCoverPathById = new Map<string, string>();
         for (const row of rows) {
           if (row.catalog_root_id && overlappedRootIds.has(row.catalog_root_id)) continue;
+          if (gov.suppressedTrackIds.has(row.id)) continue;
           const rawParsed = parseTrackRow({
             ...row,
             root_path: row.catalog_root_id ? (rootPathByCatalogRootId.get(row.catalog_root_id) ?? null) : null,

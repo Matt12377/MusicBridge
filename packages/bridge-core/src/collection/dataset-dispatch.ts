@@ -56,7 +56,7 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
   if (!reader) throw new CollectionError('INVENTORY_UNAVAILABLE', '本地专辑读取服务尚未就绪。');
   runtime.assertOpen?.();
   const gov = runtime.governanceProjector;
-  const resolveTrackDir = gov?.hasAnyArtworkOverrides() ? createTrackDirResolver(runtime) : undefined;
+  const resolveTrackDir = (gov?.hasAnyArtworkOverrides() || gov?.hasSuppressedTracks()) ? createTrackDirResolver(runtime) : undefined;
   switch (request.command) {
     case 'localAlbum.query': {
       const res = await reader.queryAlbums(request.payload);
@@ -75,7 +75,7 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
       if (gov && resolveTrackDir && request.payload.representativeTrackId && gov.hasAnyArtworkOverrides()) {
         const dir = resolveTrackDir(request.payload.representativeTrackId);
         if (dir !== undefined) {
-          const overrideImg = gov.readGovernanceArtworkImage(request.payload.rootId, dir);
+          const overrideImg = gov.readGovernanceArtworkImage(request.payload.rootId, dir, request.payload.albumKey);
           if (overrideImg) {
             return projectLocalAlbumArtworkReply(request.payload, { image: overrideImg, status: 'ready' });
           }
