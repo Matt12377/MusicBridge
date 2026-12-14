@@ -335,6 +335,7 @@ export function createMobileLocalAlbumProjection(options: {
     const release = (bytes: number): void => { preparationBytes -= bytes; held -= bytes; };
     type SelectedGroup = { row: ProjectionRow; legacyEditionId: string | null };
     const structure = localAlbums.privateMobile.structure, headers = new Map<string, SelectedGroup>();
+    const headerFlights = new Map<string, Promise<SelectedGroup>>();
     async function isolatedOne(filter: LocalAlbumSqlMobileQuery): Promise<MobileProjectionRow> {
       let page: MobileProjectionPage;
       try { page = await structure!({ ...filter, offset: 0, limit: 2 }); }
@@ -348,16 +349,25 @@ export function createMobileLocalAlbumProjection(options: {
     }
     async function header(id: string): Promise<SelectedGroup> {
       const saved = headers.get(id); if (saved) return saved;
-      let value: SelectedGroup;
-      if (!structure) value = guarded(() => group(id));
-      else {
-        const identity = parseMobileAlbumId(id, datasetId); if (!identity) return missing();
-        const row = await isolatedOne(query(identity.kind === 'canonical'
-          ? { rootId: identity.rootId, albumKey: identity.albumKey } : { editionId: identity.editionId }));
-        if (identity.kind === 'legacy' && row.album.editionId !== identity.editionId) return changed();
-        value = { row, legacyEditionId: identity.kind === 'legacy' ? identity.editionId : null };
-      }
-      check(); retain(value); headers.set(id, value); return value;
+      const inflight = headerFlights.get(id); if (inflight) return inflight;
+      const load = (async (): Promise<SelectedGroup> => {
+        let value: SelectedGroup;
+        if (!structure) value = guarded(() => group(id));
+        else {
+          const identity = parseMobileAlbumId(id, datasetId); if (!identity) return missing();
+          const row = await isolatedOne(query(identity.kind === 'canonical'
+            ? { rootId: identity.rootId, albumKey: identity.albumKey } : { editionId: identity.editionId }));
+          if (identity.kind === 'legacy' && row.album.editionId !== identity.editionId) return changed();
+          value = { row, legacyEditionId: identity.kind === 'legacy' ? identity.editionId : null };
+        }
+        check();
+        const existing = headers.get(id);
+        if (existing) return existing;
+        retain(value); headers.set(id, value); return value;
+      })();
+      headerFlights.set(id, load);
+      try { return await load; }
+      finally { if (headerFlights.get(id) === load) headerFlights.delete(id); }
     }
     async function exactTrack(id: string): Promise<SelectedGroup> {
       if (!structure) return guarded(() => resolveTrack(id));
@@ -372,14 +382,41 @@ export function createMobileLocalAlbumProjection(options: {
     const items: Array<MobileAlbum | MobileTrack> = [];
     try {
       if (request.kind === 'albums') {
-        for (let index = 0; index < request.ids.length; index++) {
+        if (structure && request.ids.length > 1) {
+          const uniqueIds = [...new Set(request.ids)];
+          const HEADER_CONCURRENCY = 12;
+          let nextIdx = 0, firstError: unknown = null, hasError = false;
+          await Promise.all(Array.from({ length: Math.min(HEADER_CONCURRENCY, uniqueIds.length) }, async () => {
+            while (!hasError && nextIdx < uniqueIds.length) {
+              const targetId = uniqueIds[nextIdx++]!;
+              try {
+                check();
+                await header(targetId);
+              } catch (error) {
+                if (!hasError) { hasError = true; firstError = error; }
+                return;
+              }
+            }
+          }));
+          if (hasError) throw firstError;
+          await yieldOwner();
           check();
-          const id = request.ids[index]!;
-          const value = await header(id); check();
-          const item = guarded(() => album(value.row, value.legacyEditionId));
-          if (item.id !== id) return changed();
-          retain(item); items.push(item);
-          if (index + 1 < request.ids.length) await yieldOwner();
+          for (const id of request.ids) {
+            const value = headers.get(id) ?? await header(id);
+            const item = guarded(() => album(value.row, value.legacyEditionId));
+            if (item.id !== id) return changed();
+            retain(item); items.push(item);
+          }
+        } else {
+          for (let index = 0; index < request.ids.length; index++) {
+            check();
+            const id = request.ids[index]!;
+            const value = await header(id); check();
+            const item = guarded(() => album(value.row, value.legacyEditionId));
+            if (item.id !== id) return changed();
+            retain(item); items.push(item);
+            if (index + 1 < request.ids.length) await yieldOwner();
+          }
         }
       } else {
         type ParsedTrackId = NonNullable<ReturnType<typeof parseMobileTrackId>>;
@@ -749,9 +786,9 @@ export function createMobileLocalAlbumProjection(options: {
       return unavailable();
     }
     if (!result.image) return missing();
-    const display = result.image.display, bytes = Buffer.from(display.dataUrl.slice(23), 'base64');
+    const display = result.image.display, encoded = display.dataUrl.slice(23), bytes = Buffer.from(encoded, 'base64');
     if (bytes.length !== display.bytes || bytes.length > 1024 * 1024 || bytes.length < 4
-      || bytes.toString('base64') !== display.dataUrl.slice(23) || createHash('sha256').update(bytes).digest('hex') !== display.sha256
+      || (!cached && bytes.toString('base64') !== encoded) || createHash('sha256').update(bytes).digest('hex') !== display.sha256
       || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return unavailable();
     options.assertCurrent();
     return { datasetId, ownerEpoch, libraryRevision: revision(initial, false), artworkId: request.artworkId,

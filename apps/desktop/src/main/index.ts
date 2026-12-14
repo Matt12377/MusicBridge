@@ -3796,8 +3796,11 @@ async function bootstrap(): Promise<void> {
       }
       const image = nativeImage.createFromBuffer(Buffer.from(bytes)); if (image.isEmpty()) throw new Error('当前封面无法解码。');
       const original = image.getSize(); if (original.width < 1 || original.height < 1 || original.width > 1200 || original.height > 1200) throw new Error('当前封面尺寸无效。');
-      const scale = size / Math.max(original.width, original.height), resized = image.resize({ width: Math.max(1, Math.round(original.width * scale)), height: Math.max(1, Math.round(original.height * scale)), quality: 'best' });
-      return new Uint8Array(resized.toJPEG(90));
+      const scale = size / Math.max(original.width, original.height);
+      const resized = (original.width <= size && original.height <= size)
+        ? image
+        : image.resize({ width: Math.max(1, Math.round(original.width * scale)), height: Math.max(1, Math.round(original.height * scale)), quality: 'good' });
+      return new Uint8Array(resized.toJPEG(size <= 256 ? 82 : 86));
     } })
   if (!isStartupTest && !isUiE2e) await mobileConnectionSettings.restore()
   remoteCoreStartup?.assertCurrent()

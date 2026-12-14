@@ -46,7 +46,7 @@ export const MOBILE_HTTPS_LIMITS = Object.freeze({
   headerBytes: 16 * 1024, headers: 64, urlBytes: 4096,
   bodyMs: 5000, headersMs: 10_000, requestMs: 15_000,
   handshakeMs: 10_000, startMs: 5000, closeMs: 1000,
-  responseWriteMs: 5000, connections: 32, concurrentRequests: 16, concurrentArtworkRequests: 8, concurrentPlaybackControlRequests: 16,
+  responseWriteMs: 5000, connections: 40, concurrentRequests: 16, concurrentArtworkRequests: 12, concurrentPlaybackControlRequests: 16,
 })
 
 export interface MobileHttpsServerOptions {

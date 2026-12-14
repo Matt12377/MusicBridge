@@ -139,6 +139,30 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
   domainKey.fill(0);
   const lifecycle = new AbortController(), active = new Set<Promise<unknown>>(), controllers = new Set<AbortController>();
   let closing = false, closeFlight: Promise<void> | undefined;
+  let artistArtworkCacheScope = '';
+  const artistArtworkCache = new Map<string, string | null>();
+  const MAX_ARTIST_ARTWORK_CACHE = 4096;
+  function readArtistArtworkCache(datasetId: string, stamp: string, artistId: string): string | null | undefined {
+    const scopeKey = `${datasetId}\0${stamp}`;
+    if (artistArtworkCacheScope !== scopeKey) {
+      artistArtworkCacheScope = scopeKey;
+      artistArtworkCache.clear();
+      return undefined;
+    }
+    return artistArtworkCache.get(artistId);
+  }
+  function writeArtistArtworkCache(datasetId: string, stamp: string, artistId: string, artworkId: string | null): void {
+    const scopeKey = `${datasetId}\0${stamp}`;
+    if (artistArtworkCacheScope !== scopeKey) {
+      artistArtworkCacheScope = scopeKey;
+      artistArtworkCache.clear();
+    }
+    if (artistArtworkCache.size >= MAX_ARTIST_ARTWORK_CACHE) {
+      const oldest = artistArtworkCache.keys().next().value;
+      if (oldest !== undefined) artistArtworkCache.delete(oldest);
+    }
+    artistArtworkCache.set(artistId, artworkId);
+  }
   function current(signal: AbortSignal): void {
     if (closing || signal.aborted) return fail(503, 'BUSY');
     options.assertCurrent?.();
@@ -284,7 +308,23 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
       if (value.source !== 'local') return fail(503, 'BUSY');
       return value;
     });
-    const candidatesByArtist = await mapBounded(base, async value => {
+    const uncachedIndices: number[] = [];
+    const cachedArtworks = new Map<number, string | null>();
+    for (let index = 0; index < base.length; index++) {
+      const hit = readArtistArtworkCache(principal.datasetId, stamp, base[index]!.id);
+      if (hit !== undefined) cachedArtworks.set(index, hit);
+      else uncachedIndices.push(index);
+    }
+    if (uncachedIndices.length === 0) {
+      return base.map((value, index) => {
+        const hit = cachedArtworks.get(index);
+        if (hit) value.artworkId = hit;
+        const checked = captureMobileArtist(value);
+        return checked.ok ? checked.value : fail(503, 'BUSY');
+      });
+    }
+    const uncachedArtists = uncachedIndices.map(index => base[index]!);
+    const candidatesByUncached = await mapBounded(uncachedArtists, async value => {
       const relations: Array<'albums' | 'appearsOn'> = value.albumCount > 0
         ? (value.trackCount > 0 ? ['albums', 'appearsOn'] : ['albums'])
         : (value.trackCount > 0 ? ['appearsOn'] : []);
@@ -300,10 +340,10 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
         } catch (error) { if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error; }
       }
       return picks;
-    }, 12);
+    }, 16);
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
-    for (const picks of candidatesByArtist) {
+    for (const picks of candidatesByUncached) {
       for (const pick of picks) {
         const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
         if (!seen.has(id)) { seen.add(id); uniqueIds.push(id); }
@@ -325,7 +365,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
       } catch (error) {
         if (signal.aborted || error instanceof MobileServiceError && [401, 403, 409].includes(error.status)) throw error;
         // 若某单个候选在整批中暂时不可用，仅对该小批回退逐项查询以保持单艺人故障隔离。
-        for (const picks of candidatesByArtist) {
+        for (const picks of candidatesByUncached) {
           for (const pick of picks) {
             const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
             if (!chunk.includes(id) || resolvedById.has(id)) continue;
@@ -335,11 +375,27 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
         }
       }
     }
+    const uncachedPosition = new Map<number, number>();
+    uncachedIndices.forEach((baseIndex, pos) => uncachedPosition.set(baseIndex, pos));
     return base.map((value, index) => {
-      for (const pick of candidatesByArtist[index]!) {
-        const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
-        const representative = resolvedById.get(id);
-        if (representative?.artworkId !== undefined) { value.artworkId = representative.artworkId; break; }
+      if (cachedArtworks.has(index)) {
+        const hit = cachedArtworks.get(index);
+        if (hit) value.artworkId = hit;
+      } else {
+        const picks = candidatesByUncached[uncachedPosition.get(index)!]!;
+        let resolvedArtwork: string | null = null;
+        for (const pick of picks) {
+          const id = mobileAlbumId(principal.datasetId, pick.rootId, pick.id);
+          const representative = resolvedById.get(id);
+          if (representative?.artworkId !== undefined) {
+            value.artworkId = representative.artworkId;
+            resolvedArtwork = representative.artworkId;
+            break;
+          }
+        }
+        if (picks.length === 0 || resolvedArtwork !== null) {
+          writeArtistArtworkCache(principal.datasetId, stamp, value.id, resolvedArtwork);
+        }
       }
       const checked = captureMobileArtist(value);
       return checked.ok ? checked.value : fail(503, 'BUSY');
@@ -548,7 +604,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     },
     close() {
       if (closeFlight) return closeFlight;
-      closing = true; lifecycle.abort(); controllers.forEach(controller => controller.abort()); cursor.close();
+      closing = true; artistArtworkCache.clear(); artistArtworkCacheScope = ''; lifecycle.abort(); controllers.forEach(controller => controller.abort()); cursor.close();
       closeFlight = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new MobileServiceError(503, 'BUSY')), closeMs);
         void Promise.allSettled([...active]).then(() => { clearTimeout(timer); resolve(); });

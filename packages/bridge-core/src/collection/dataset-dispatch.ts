@@ -301,7 +301,10 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
       const resolveDir = gov.hasAnyArtworkOverrides() ? createTrackDirResolver(runtime) : undefined;
       const projected = gov.projectLocalArtistAlbumsPage(res, resolveDir);
       // 自动合并同名/别名艺人（如 `陈奕迅` + `陳奕迅` + `Eason Chan`、`王菲` + `王靖雯`）的专辑列表
-      if (payload.offset === 0) {
+      // 艺术家列表选代表封面仅拉 limit <= 6，若本艺人自身已有可用封面专辑则跳过 5 路别名扩展查询，避免首页/照片墙 10x 放大。
+      const needsAliasMerge = payload.offset === 0
+        && (payload.limit > 6 || !projected.items.some(a => a.artworkState !== 'missing' && (a.artworkAvailable || a.artworkState === 'available')));
+      if (needsAliasMerge) {
         try {
           const selfArtist = await artistSvc.artist(payload.artistId, 'interactive');
           const canonName = gov.canonicalizeArtistName(selfArtist.name);

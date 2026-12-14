@@ -56,8 +56,8 @@ export function createMobileBackend(options: {
   const resizedArtworkCacheEnabled = options.environment === 'production';
   const resizedArtworkCache = new Map<string, Uint8Array>();
   let resizedArtworkCacheBytes = 0;
-  const MAX_RESIZED_ARTWORK_ENTRIES = 512;
-  const MAX_RESIZED_ARTWORK_BYTES = 32 * 1024 * 1024;
+  const MAX_RESIZED_ARTWORK_ENTRIES = 2048;
+  const MAX_RESIZED_ARTWORK_BYTES = 96 * 1024 * 1024;
   function getResizedArtwork(cacheKey: string): Uint8Array | undefined {
     if (!resizedArtworkCacheEnabled) return undefined;
     const hit = resizedArtworkCache.get(cacheKey);
