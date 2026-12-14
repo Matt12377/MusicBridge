@@ -37,16 +37,6 @@ async function handleStartSemantic(): Promise<void> {
   }
 }
 
-async function handleStartTheory(): Promise<void> {
-  if (running.value) return
-  starting.value = true
-  try {
-    await ma.startTheoryScan({ limit: 300, prioritizeHearted: true })
-  } finally {
-    starting.value = false
-  }
-}
-
 async function runQuery(): Promise<void> {
   const bpmBucket = overview.value?.bpmBuckets.find((b) => b.id === selectedBpm.value)
   await ma.queryTracks({
@@ -89,15 +79,12 @@ onMounted(async () => {
   <section v-if="ma.available.value" class="ma-panel" data-component="MusicAnalysisPanel">
     <div class="ma-header">
       <div>
-        <h3>声学语义与乐理分析（CLAP 盘活 + 原生 BPM/调性）</h3>
-        <p>利用已有 CLAP 向量零重算打出场景/乐器/氛围标签，并支持红心优先增量扫描 BPM 与调性，反哺智能筛选与 K 歌定调。</p>
+        <h3>声学语义标签（CLAP 盘活）</h3>
+        <p>利用已有 CLAP 向量零重算打出场景、乐器与氛围标签；歌曲送入 K 歌台时会自动提取 BPM 与调性并同步回写。</p>
       </div>
       <div class="ma-actions">
         <button type="button" class="primary-button" :disabled="running" @click="handleStartSemantic()">
           <i class="bi bi-stars" aria-hidden="true"></i> {{ running && job?.kind === 'semantic' ? `CLAP 打标中 (${progressPct}%)…` : '一键盘活 CLAP 语义打标' }}
-        </button>
-        <button type="button" class="secondary-button" :disabled="running || !overview?.karaokeAnalyzerAvailable" @click="handleStartTheory()">
-          <i class="bi bi-music-note" aria-hidden="true"></i> {{ running && job?.kind === 'theory' ? `扫描中 (${progressPct}%)…` : '增量扫描 BPM / 调性 (300首)' }}
         </button>
         <button v-if="job?.status === 'running'" type="button" class="secondary-button" @click="ma.stopJob()">停止</button>
       </div>
@@ -113,7 +100,7 @@ onMounted(async () => {
         <strong>{{ (overview?.semanticTaggedTracks ?? 0).toLocaleString() }} 首</strong>
       </div>
       <div class="ma-stat">
-        <span>已提取 BPM / 调性</span>
+        <span>K 歌已解析 BPM / 调性</span>
         <strong>{{ (overview?.theoryAnalyzedTracks ?? 0).toLocaleString() }} 首</strong>
       </div>
     </div>
@@ -147,7 +134,7 @@ onMounted(async () => {
       </div>
 
       <div class="ma-search-row">
-        <div class="ma-bpm-pills">
+        <div v-if="(overview?.theoryAnalyzedTracks ?? 0) > 0" class="ma-bpm-pills">
           <button
             v-for="b in overview!.bpmBuckets"
             :key="b.id"
@@ -164,7 +151,7 @@ onMounted(async () => {
           v-model="searchQuery"
           type="search"
           class="ma-search-input"
-          placeholder="在已分析曲目中按歌名/艺人筛选…"
+          placeholder="在已打标曲目中按歌名/艺人筛选…"
           @keydown.enter="runQuery()"
         />
         <button type="button" class="secondary-button" :disabled="ma.querying.value" @click="runQuery()">筛选</button>
@@ -174,7 +161,7 @@ onMounted(async () => {
     <!-- Matched Insights Preview -->
     <div v-if="tracks.length > 0" class="ma-results">
       <div class="ma-results-head">
-        <span>命中 {{ totalMatches.toLocaleString() }} 首（展示前 {{ tracks.length }} 首，按高动态 DR 优先排序）</span>
+        <span>命中 {{ totalMatches.toLocaleString() }} 首（展示前 {{ tracks.length }} 首，按高动态录音优先排序）</span>
       </div>
       <div class="ma-track-list">
         <div v-for="item in tracks" :key="item.sourceEntityId" class="ma-track-row">

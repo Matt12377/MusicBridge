@@ -947,10 +947,13 @@ export class MusicAnalysisService {
       .get(...args) as { total: number } | undefined;
     const total = Number(countRow?.total ?? 0);
 
+    const orderSql =
+      'ORDER BY (t.bpm IS NOT NULL) DESC, CASE WHEN t.dynamic_range_db IS NOT NULL AND t.dynamic_range_db <= 28 THEN t.dynamic_range_db ELSE 0 END DESC, t.updated_at DESC';
+
     const rows = this.db
       .prepare(`
         SELECT t.* FROM track_music_analysis t ${joinSql} ${whereSql}
-        ORDER BY COALESCE(t.dynamic_range_db, 0) DESC, t.updated_at DESC
+        ${orderSql}
         LIMIT ? OFFSET ?
       `)
       .all(...args, limit, offset) as Array<Record<string, unknown>>;
