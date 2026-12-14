@@ -250,7 +250,7 @@ onMounted(()=>{void props.workspace?.read();void reload();if(relocation.capable)
 
           <details v-if="props.workspace&&card.managed" class="library-options"><summary>音乐库选项</summary><div class="tool-content">
             <div class="field-action"><label class="field">本地显示名<input v-model="libraryNames[card.id]" maxlength="256" :disabled="props.workspace.locked.value"></label><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.rename(card.id,libraryNames[card.id]||'')">保存本地库名称</button></div>
-            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="void onToggleWatch(card.id,$event)"><span>记录目录变化监听标记<small>NAS / SMB 网络盘建议在媒体处理中心手动点击「扫描新歌」，完成后自动运行 6 步后台处理。</small></span></label>
+            <label class="check-row"><input type="checkbox" :checked="card.managed.watching" :disabled="props.workspace.locked.value" @change="void onToggleWatch(card.id,$event)"><span>记录目录变化监听标记<small>NAS / SMB 网络盘建议在媒体处理中心手动点击「扫描新歌」，完成后自动运行 7 步后台处理。</small></span></label>
             <div class="button-row"><button type="button" :disabled="props.workspace.locked.value||!card.managed.latestSnapshotId" @click="props.workspace.snapshot(card.id,'load')">加载上次扫描快照</button><button type="button" :disabled="props.workspace.locked.value" @click="props.workspace.snapshot(card.id,'retry')">仅重试原快照保存</button></div>
           </div></details>
         </li>

@@ -18,6 +18,7 @@ import {
   type AudioNeighborHit,
   type AudioSeedRef,
 } from './audio-index.js';
+import { SEMANTIC_TAG_LABELS, type SemanticInsightLookup } from '../music-analysis/music-analysis-service.js';
 import type { LocalCatalogCandidateTrack, LocalCatalogRecallPort } from './local-catalog-reader.js';
 import {
   buildPersonalTasteModel,
@@ -329,6 +330,7 @@ export async function generateDaily35Plan(options: {
   netease?: unknown;
   localCatalog?: LocalCatalogRecallPort | undefined;
   audioIndex?: AudioIndexPort | undefined;
+  semanticInsights?: SemanticInsightLookup | null | undefined;
   policy?: Partial<Daily35PolicyConfig> | undefined;
   nowMs: number;
   refreshRevision?: number | undefined;
@@ -346,6 +348,7 @@ export async function generateDaily35Plan(options: {
     targetClient,
     localCatalog,
     audioIndex,
+    semanticInsights,
     nowMs,
   } = options;
   const policy: Daily35PolicyConfig = { ...DEFAULT_DAILY35_POLICY, ...options.policy };
@@ -469,6 +472,7 @@ export async function generateDaily35Plan(options: {
     if (matchesHeartedSameRecording(summary)) return;
     if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
     if (isSuspiciousDaily35Candidate(summary)) return;
+    if (opts?.dsp && opts.dsp.dynamicRangeDb >= 35) return;
     if (audioIndex?.isStudioDurationOutlier?.({
       title: summary.title,
       artists: summary.artists,
@@ -600,6 +604,34 @@ export async function generateDaily35Plan(options: {
       trackId: resolvedTrackId,
     };
     const verified = localCatalog?.recordingTags?.(resolvedTrackId);
+    const sem = semanticInsights?.bySourceId.get(sourceEntityId)
+      ?? semanticInsights?.bySourceId.get(resolvedTrackId)
+      ?? semanticInsights?.byRecordingId.get(track.recordingId);
+    if (sem?.dynamicRangeDb !== null && sem?.dynamicRangeDb !== undefined && sem.dynamicRangeDb >= 35) {
+      return;
+    }
+    const calibratedLabels = (sem?.semanticTags ?? [])
+      .map(t => SEMANTIC_TAG_LABELS[t])
+      .filter((x): x is string => Boolean(x));
+    const mergedMoodTags = calibratedLabels.length > 0
+      ? [...new Set([...calibratedLabels, ...track.moodTags])].slice(0, 5)
+      : track.moodTags;
+
+    // 优先采用已校准的 CLAP 语义标签或治理库真实流派来生成推荐理由，彻底摆脱旧声学索引的「粤语流行」偏斜
+    let refinedReasonDetail = opts?.reasonDetail;
+    const isStaleCantoFallback = Boolean(refinedReasonDetail && /粤语流行声学质感相近/u.test(refinedReasonDetail) && verified?.explicitLanguage && verified.explicitLanguage !== 'yue');
+    if (calibratedLabels.length > 0 && (!refinedReasonDetail || isStaleCantoFallback || /声学质感相近|声场轮廓相近/u.test(refinedReasonDetail))) {
+      refinedReasonDetail = `${calibratedLabels.slice(0, 2).join(' · ')}听感接近`;
+    } else if (isStaleCantoFallback) {
+      const verifiedGenreLabel = verified?.primaryGenre && isPrimaryGenreCode(verified.primaryGenre)
+        ? getPrimaryGenreLabel(verified.primaryGenre)
+        : '';
+      refinedReasonDetail = verifiedGenreLabel ? `${verifiedGenreLabel}声学质感相近` : '音色与声场轮廓相近';
+    }
+    const refinedTags = calibratedLabels.length > 0
+      ? [...new Set([...calibratedLabels.slice(0, 2), ...(opts?.tags ?? [])])].slice(0, 4)
+      : opts?.tags;
+
     const summary = store.upsertRecordingWithSource({
       recordingId: track.recordingId,
       title: track.title,
@@ -610,8 +642,8 @@ export async function generateDaily35Plan(options: {
       primaryGenre: verified?.primaryGenre ?? track.primaryGenre,
       subGenres: verified?.primaryGenre && canonicalGenre(track.primaryGenre) !== verified.primaryGenre ? [] : track.subGenres,
       explicitLanguage: verified?.explicitLanguage,
-      vocalType: track.vocalType,
-      moodTags: track.moodTags,
+      vocalType: sem?.vocalType && sem.vocalType !== 'unknown' ? sem.vocalType : track.vocalType,
+      moodTags: mergedMoodTags,
       genreConfidence: verified?.genreConfidence ?? track.genreConfidence,
       source: sourceRef,
       nowMs,
@@ -619,8 +651,8 @@ export async function generateDaily35Plan(options: {
     mergeCandidate(summary, channel, rank, seed, {
       ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
       ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
-      ...(opts?.tags ? { tags: opts.tags } : {}),
-      ...(opts?.reasonDetail ? { reasonDetail: opts.reasonDetail } : {}),
+      ...(refinedTags ? { tags: refinedTags } : {}),
+      ...(refinedReasonDetail ? { reasonDetail: refinedReasonDetail } : {}),
       ...(opts?.labelHint ? { labelHint: opts.labelHint } : {}),
       ...(opts?.albumSiblingAnchor ? { albumSiblingAnchor: opts.albumSiblingAnchor } : {}),
       ...(opts?.acousticSimilarity !== undefined ? { acousticSimilarity: opts.acousticSimilarity } : {}),

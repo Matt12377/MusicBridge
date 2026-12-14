@@ -8,6 +8,8 @@ import { DEFAULT_KARAOKE_VOCAL_MIX_PARAMS } from '@music-bridge/contracts';
 import { KaraokeEngineProcess } from '../src/karaoke/karaoke-engine-process.js';
 import { KaraokeStore } from '../src/karaoke/karaoke-store.js';
 import { MusicAnalysisService } from '../src/music-analysis/music-analysis-service.js';
+import { classifyTrackForLocalChannel } from '../src/recommendations/local-channel-recommender.js';
+import { buildSmartPlaylistDraft } from '../src/smart-playlist/engine.js';
 import type { Logger } from '../src/shared/logger.js';
 
 const testLogger: Logger = {
@@ -327,8 +329,119 @@ test('MusicAnalysisService runs off-thread CLAP FP16 semantic tagging and querie
     assert.equal(insight?.bpm, 74.5);
     assert.equal(insight?.keyName, 'Eb Major');
 
+    // Verify fast cached semantic lookup & pipeline skip when already synced
+    const lookup = service.getSemanticInsightLookup();
+    assert.equal(lookup.bySourceId.size, 3);
+    assert.ok(lookup.bySourceId.get('loc-1')?.semanticTags.includes('piano_focus'));
+    assert.equal(service.getPendingSemanticCount(), 0);
+    const pipeRes = await service.runSemanticTaggingForPipeline();
+    assert.equal(pipeRes.skipped, true);
+
     await service.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('11 local channels consume governance genres/languages and calibrated CLAP semantic tags while rejecting DR>=35 outliers', () => {
+  const classicalTrack = {
+    trackId: 't-class',
+    assetId: 'a-class',
+    title: 'Symphony No. 9 in D Minor, Op. 125',
+    artists: ['Herbert von Karajan'],
+    album: 'Beethoven Symphonies',
+    audioFormat: 'FLAC',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'classical' as const,
+    language: 'instrumental' as const,
+    vocalType: 'instrumental',
+    semanticTags: ['strings_orch', 'instrumental'],
+    dynamicRangeDb: 18.2,
+  };
+  assert.equal(classifyTrackForLocalChannel(classicalTrack, 'classical').matched, true);
+  assert.equal(classifyTrackForLocalChannel(classicalTrack, 'western').matched, false);
+
+  const jazzTrack = {
+    trackId: 't-jazz',
+    assetId: 'a-jazz',
+    title: 'Waltz for Debby',
+    artists: ['Bill Evans Trio'],
+    album: 'Waltz for Debby',
+    audioFormat: 'DSF',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'jazz' as const,
+    semanticTags: ['jazz_ensemble', 'piano_focus', 'late_night'],
+    vocalType: 'instrumental',
+    dynamicRangeDb: 15.6,
+  };
+  assert.equal(classifyTrackForLocalChannel(jazzTrack, 'jazz').matched, true);
+  assert.equal(classifyTrackForLocalChannel(jazzTrack, 'late-night').matched, true);
+
+  const vocalBallad = {
+    trackId: 't-vocal',
+    assetId: 'a-vocal',
+    title: '深夜微光',
+    artists: ['王菲'],
+    album: '国语精选',
+    audioFormat: 'WAV',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'pop' as const,
+    language: 'zh-cmn' as const,
+    vocalType: 'female_vocal',
+    semanticTags: ['late_night', 'audiophile_vocal', 'warm_healing'],
+    dynamicRangeDb: 14.5,
+  };
+  assert.equal(classifyTrackForLocalChannel(vocalBallad, 'mandopop').matched, true);
+  assert.equal(classifyTrackForLocalChannel(vocalBallad, 'cantopop').matched, false);
+  assert.equal(classifyTrackForLocalChannel(vocalBallad, 'late-night').matched, true);
+  assert.equal(classifyTrackForLocalChannel(vocalBallad, 'live-audiophile').matched, true);
+  assert.equal(classifyTrackForLocalChannel(vocalBallad, 'instrumental').matched, false);
+
+  // Whisper / unsplit outlier (DR 40.0) must be rejected by live-audiophile & late-night
+  const drOutlier = { ...vocalBallad, trackId: 't-outlier', dynamicRangeDb: 40.0 };
+  assert.equal(classifyTrackForLocalChannel(drOutlier, 'live-audiophile').matched, false);
+  assert.equal(classifyTrackForLocalChannel(drOutlier, 'late-night').matched, false);
+
+  // Smart playlist semantic tag boost ranks calibrated late_night female_vocal ahead
+  const draft = buildSmartPlaylistDraft(
+    '深夜女声爵士',
+    {
+      candidates: [
+        {
+          trackId: 'c1',
+          recordingId: 'r1',
+          workKey: 'w1',
+          title: 'Moonlight',
+          artist: 'Artist A',
+          canonicalArtist: 'Artist A',
+          album: 'Jazz Club',
+          primaryGenre: 'jazz',
+          audioFormat: 'FLAC',
+        },
+        {
+          trackId: 'c2',
+          recordingId: 'r2',
+          workKey: 'w2',
+          title: 'Midnight Velvet',
+          artist: 'Artist B',
+          canonicalArtist: 'Artist B',
+          album: 'Late Night',
+          primaryGenre: 'jazz',
+          audioFormat: 'FLAC',
+        },
+      ],
+      semanticInsights: {
+        bySourceId: new Map([
+          ['c2', { sourceEntityId: 'c2', recordingId: 'r2', vocalType: 'female_vocal', semanticTags: ['late_night', 'jazz_ensemble'], dynamicRangeDb: 13.5, bpm: null, keyName: null }],
+        ]),
+        byRecordingId: new Map(),
+      },
+    },
+    10,
+  );
+  assert.equal(draft.tracks[0]?.trackId, 'c2');
+  assert.ok(draft.tracks[0]?.matchReasons.some((r) => r.includes('语义命中')));
 });

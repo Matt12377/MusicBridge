@@ -1,6 +1,7 @@
 import { foldTraditionalChinese } from '../smart-playlist/engine.js';
 import { matchingStyle, libraryBindings, openFileEvidencePointReader, type FileEvidencePointReader } from '../governance/catalog-evidence.js';
-import { normalizeRawGenreList, isPrimaryGenreCode, type MousaRecordingLanguage } from '@music-bridge/contracts';
+import { normalizeRawGenreList, isPrimaryGenreCode, type LanguageCode, type MousaRecordingLanguage, type PrimaryGenreCode } from '@music-bridge/contracts';
+import type { SemanticInsightLookup, TrackSemanticInsightLite } from '../music-analysis/music-analysis-service.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { access, readdir, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -28,6 +29,11 @@ export interface LocalCatalogCandidateTrack {
   rootPath?: string;
   relativePath?: string;
   artworkContentHash?: string;
+  primaryGenre?: PrimaryGenreCode;
+  language?: LanguageCode;
+  semanticTags?: readonly string[];
+  vocalType?: string;
+  dynamicRangeDb?: number;
 }
 
 export interface LocalCatalogRelativeHint {
@@ -151,6 +157,7 @@ function applyGovernanceOverlay(
   overlay: TrackGovernanceOverlayRecord | undefined,
   duration: { durationMs: number } | undefined,
   pinnedPrimaryDirs?: ReadonlySet<string>,
+  semantic?: TrackSemanticInsightLite | undefined,
 ): LocalCatalogCandidateTrack | null {
   if (overlay?.role === 'whole_disc_master') {
     return null;
@@ -181,6 +188,10 @@ function applyGovernanceOverlay(
   const editionLabel = richEdition
     ? (track.audioFormat ? `${richEdition} · ${track.audioFormat}` : richEdition)
     : track.editionLabel;
+  const primaryGenre = overlay?.primaryGenre && isPrimaryGenreCode(overlay.primaryGenre)
+    ? overlay.primaryGenre
+    : undefined;
+  const language = overlay?.language ? (overlay.language as LanguageCode) : undefined;
   return {
     ...track,
     title,
@@ -190,6 +201,11 @@ function applyGovernanceOverlay(
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(editionLabel ? { editionLabel } : {}),
     ...(isPinnedPrimary ? { isPinnedPrimary: true } : {}),
+    ...(primaryGenre ? { primaryGenre } : {}),
+    ...(language ? { language } : {}),
+    ...(semantic?.semanticTags.length ? { semanticTags: semantic.semanticTags } : {}),
+    ...(semantic?.vocalType && semantic.vocalType !== 'unknown' ? { vocalType: semantic.vocalType } : {}),
+    ...(semantic?.dynamicRangeDb !== null && semantic?.dynamicRangeDb !== undefined ? { dynamicRangeDb: semantic.dynamicRangeDb } : {}),
   };
 }
 
@@ -201,6 +217,7 @@ function applyGovernanceOverlay(
 export function createReadOnlyLocalCatalogReader(
   collectionDbPath: string,
   governanceStore?: LibraryGovernanceStore,
+  getSemanticInsights?: () => SemanticInsightLookup | null | undefined,
 ): LocalCatalogRecallPort {
   function withReadOnlyDb<T>(fallback: T, fn: (db: DatabaseSync) => T): T {
     if (!collectionDbPath || !existsSync(collectionDbPath)) return fallback;
@@ -1378,6 +1395,7 @@ export function createReadOnlyLocalCatalogReader(
 
         const bindings = loadArtworkBindings();
         const gov = loadGovernanceState();
+        const semanticLookup = getSemanticInsights?.() ?? null;
 
         // 读取根目录路径映射（source_roots + local_catalog_roots），并自动跳过被父根覆盖的重叠子根
         const rootPathByCatalogRootId = new Map<string, string>();
@@ -1442,6 +1460,7 @@ export function createReadOnlyLocalCatalogReader(
             gov.overlays.get(row.id),
             gov.durations.get(row.asset_id),
             gov.pinnedPrimaryDirs,
+            semanticLookup?.bySourceId.get(row.id),
           );
           if (!parsed) continue;
           if (row.catalog_root_id && row.relative && gov.artworkOverrides.size > 0) {

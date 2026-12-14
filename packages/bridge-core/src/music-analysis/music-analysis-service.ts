@@ -50,8 +50,29 @@ const VOCAL_LABELS: Record<string, string> = {
   female_vocal: '女声',
   male_vocal: '男声',
   instrumental: '纯音乐',
+  choir_duet: '合唱/对唱',
   duet_choir: '合唱/对唱',
 };
+
+export const SEMANTIC_TAG_LABELS: Readonly<Record<string, string>> = Object.fromEntries([
+  ...MUSIC_ANALYSIS_PROTOTYPES.map((p) => [p.tag, p.label]),
+  ...Object.entries(VOCAL_LABELS),
+]);
+
+export interface TrackSemanticInsightLite {
+  sourceEntityId: string;
+  recordingId: string;
+  vocalType: string;
+  semanticTags: readonly string[];
+  dynamicRangeDb: number | null;
+  bpm: number | null;
+  keyName: string | null;
+}
+
+export interface SemanticInsightLookup {
+  bySourceId: ReadonlyMap<string, TrackSemanticInsightLite>;
+  byRecordingId: ReadonlyMap<string, TrackSemanticInsightLite>;
+}
 
 const TAG_LABEL_MAP = new Map<string, { label: string; category: MusicAnalysisTagCategory }>([
   ...MUSIC_ANALYSIS_PROTOTYPES.map((p): [string, { label: string; category: MusicAnalysisTagCategory }] => [p.tag, { label: p.label, category: p.category }]),
@@ -160,6 +181,7 @@ export interface MusicAnalysisServiceOptions {
   encodeTextPrompt?: ((promptEn: string) => Promise<Float32Array | number[] | null>) | undefined;
   getHeartedSourceEntityIds?: (() => Promise<Set<string>>) | undefined;
   onChanged?: ((overview: MusicAnalysisOverview) => void) | undefined;
+  onMutated?: (() => void) | undefined;
   logger: Logger;
 }
 
@@ -195,11 +217,13 @@ export class MusicAnalysisService {
   private readonly encodeTextPrompt: MusicAnalysisServiceOptions['encodeTextPrompt'];
   private readonly getHeartedSourceEntityIds: MusicAnalysisServiceOptions['getHeartedSourceEntityIds'];
   private readonly onChanged: MusicAnalysisServiceOptions['onChanged'];
+  private readonly onMutated: MusicAnalysisServiceOptions['onMutated'];
   private readonly logger: Logger;
 
   private stopRequested = false;
   private activeWorker: Worker | null = null;
   private cachedOverviewBase: MusicAnalysisOverview | null = null;
+  private cachedSemanticLookup: SemanticInsightLookup | null = null;
   private lastProgressEmitMs = 0;
   private job: MusicAnalysisJobStatus = {
     kind: 'idle',
@@ -228,6 +252,7 @@ export class MusicAnalysisService {
     this.encodeTextPrompt = options.encodeTextPrompt;
     this.getHeartedSourceEntityIds = options.getHeartedSourceEntityIds;
     this.onChanged = options.onChanged;
+    this.onMutated = options.onMutated;
     this.logger = options.logger;
   }
 
@@ -428,7 +453,110 @@ export class MusicAnalysisService {
       input.dynamicRangeDb ?? null,
       now,
     );
-    if (!input.silent) this.emitChanged(true);
+    this.cachedSemanticLookup = null;
+    if (!input.silent) {
+      this.onMutated?.();
+      this.emitChanged(true);
+    }
+  }
+
+  getPendingSemanticCount(): number {
+    const bundle = this.resolveAcousticBundle();
+    const indexed = bundle?.trackCount ?? 0;
+    if (indexed <= 0) return 0;
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM track_music_analysis WHERE semantic_tags_json != \'[]\'').get() as { c: number } | undefined;
+    const tagged = Number(row?.c ?? 0);
+    return Math.max(0, indexed - tagged);
+  }
+
+  /**
+   * 后台自动流水线（第 7 步）专用：若 CLAP 声学向量比已打标曲目多，自动跑完一键盘活并等待结束；
+   * 已全部同步时零耗时跳过，不重复计算。
+   */
+  async runSemanticTaggingForPipeline(): Promise<{ taggedCount: number; skipped: boolean; summary: string }> {
+    const pending = this.getPendingSemanticCount();
+    if (pending <= 0) {
+      return { taggedCount: 0, skipped: true, summary: '声学语义标签已与最新向量同步' };
+    }
+    if (this.job.status === 'running') {
+      return { taggedCount: 0, skipped: true, summary: '已有语义分析任务正在运行' };
+    }
+    const bundle = this.resolveAcousticBundle();
+    if (!bundle || bundle.trackCount === 0) {
+      return { taggedCount: 0, skipped: true, summary: '尚未检测到声学索引库' };
+    }
+    this.stopRequested = false;
+    this.cachedOverviewBase = this.getOverview();
+    this.job = {
+      kind: 'semantic',
+      status: 'running',
+      processed: 0,
+      total: bundle.trackCount,
+      succeeded: 0,
+      failed: 0,
+      stageText: '自动流水线 · 正在为新增声学向量同步语义标签…',
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    this.emitChanged(true);
+    await this.runSemanticTaggingAsync(bundle);
+    const ok = this.job.status === 'completed';
+    return {
+      taggedCount: this.job.succeeded,
+      skipped: !ok && this.job.succeeded === 0,
+      summary: this.job.stageText,
+    };
+  }
+
+  /**
+   * 高速只读内存视图，供本地分类推荐频道、今日私藏（Daily35）和智能搜索歌单直接消费。
+   * 仅缓存轻量标量与标签数组，语义打标或 K 歌回写后自动失效重建。
+   */
+  getSemanticInsightLookup(): SemanticInsightLookup {
+    if (this.cachedSemanticLookup) return this.cachedSemanticLookup;
+    const bySourceId = new Map<string, TrackSemanticInsightLite>();
+    const byRecordingId = new Map<string, TrackSemanticInsightLite>();
+    try {
+      const rows = this.db.prepare(`
+        SELECT source_entity_id, recording_id, vocal_type, semantic_tags_json, dynamic_range_db, bpm, key_name
+        FROM track_music_analysis
+      `).all() as Array<{
+        source_entity_id: string;
+        recording_id: string;
+        vocal_type: string | null;
+        semantic_tags_json: string | null;
+        dynamic_range_db: number | null;
+        bpm: number | null;
+        key_name: string | null;
+      }>;
+      for (const r of rows) {
+        let semanticTags: string[] = [];
+        if (r.semantic_tags_json && r.semantic_tags_json.length > 2) {
+          try {
+            const parsed = JSON.parse(r.semantic_tags_json);
+            if (Array.isArray(parsed)) {
+              semanticTags = parsed.filter((x): x is string => typeof x === 'string');
+            }
+          } catch { /* ignore */ }
+        }
+        const entry: TrackSemanticInsightLite = {
+          sourceEntityId: r.source_entity_id,
+          recordingId: r.recording_id,
+          vocalType: r.vocal_type || 'unknown',
+          semanticTags,
+          dynamicRangeDb: r.dynamic_range_db === null || r.dynamic_range_db === undefined ? null : Number(r.dynamic_range_db),
+          bpm: r.bpm === null || r.bpm === undefined ? null : Number(r.bpm),
+          keyName: typeof r.key_name === 'string' && r.key_name.length > 0 ? r.key_name : null,
+        };
+        bySourceId.set(entry.sourceEntityId, entry);
+        if (entry.recordingId && !byRecordingId.has(entry.recordingId)) {
+          byRecordingId.set(entry.recordingId, entry);
+        }
+      }
+    } catch { /* ignore read errors */ }
+    this.cachedSemanticLookup = { bySourceId, byRecordingId };
+    return this.cachedSemanticLookup;
   }
 
   async startSemanticTagging(): Promise<MusicAnalysisOverview> {
@@ -681,6 +809,8 @@ export class MusicAnalysisService {
         srcDb.close();
       }
 
+      this.cachedSemanticLookup = null;
+      this.onMutated?.();
       this.job.status = this.stopRequested ? 'stopped' : 'completed';
       this.job.processed = this.stopRequested ? this.job.processed : bundle.trackCount;
       this.job.succeeded = totalDone;
@@ -948,7 +1078,7 @@ export class MusicAnalysisService {
     const total = Number(countRow?.total ?? 0);
 
     const orderSql =
-      'ORDER BY (t.bpm IS NOT NULL) DESC, CASE WHEN t.dynamic_range_db IS NOT NULL AND t.dynamic_range_db <= 28 THEN t.dynamic_range_db ELSE 0 END DESC, t.updated_at DESC';
+      'ORDER BY (t.bpm IS NOT NULL) DESC, CASE WHEN t.dynamic_range_db IS NOT NULL AND t.dynamic_range_db < 35 THEN t.dynamic_range_db ELSE 0 END DESC, t.updated_at DESC';
 
     const rows = this.db
       .prepare(`

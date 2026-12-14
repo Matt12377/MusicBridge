@@ -199,7 +199,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
           <h3 id="local-hub-channels-heading">分类推荐歌单</h3>
           <p class="hub-section-desc">严格仅从本机已扫描的无损文件实时精选，结合你的红心画像编排，绝不混入在线曲目。</p>
         </div>
-        <span class="hub-pure-pill">纯本地无损 · 7 频道</span>
+        <span class="hub-pure-pill">纯本地无损 · {{ MOUSA_LOCAL_CHANNELS.length }} 频道</span>
       </div>
       <div class="hub-channel-wall">
         <div

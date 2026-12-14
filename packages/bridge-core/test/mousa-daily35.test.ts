@@ -2349,9 +2349,9 @@ test('Case 28 (7.3.6 Non-Blocking Local Channel Previews): getLocalChannelPrevie
     running = false;
 
     const syncPreviews = service.getLocalChannelPreviews({ timeZone: 'Asia/Shanghai' });
-    assert.equal(asyncPreviews.channels.length, 7);
+    assert.equal(asyncPreviews.channels.length, 11);
     assert.deepEqual(asyncPreviews, syncPreviews);
-    assert.ok(yieldsObserved >= 6, `7 个本地分类频道计算期间必须逐频道让出事件循环（实测让出 ${yieldsObserved} 次）`);
+    assert.ok(yieldsObserved >= 10, `11 个本地分类频道计算期间必须逐频道让出事件循环（实测让出 ${yieldsObserved} 次）`);
 
     const singleAsync = await service.getLocalChannelPlaylistAsync({
       channelId: 'hk-tw-pop',

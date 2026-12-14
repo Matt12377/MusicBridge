@@ -621,6 +621,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       }
     : undefined;
   let acousticIndex: FileAudioIndexPort | undefined;
+  let musicAnalysis: MusicAnalysisService | undefined;
   try {
     recommendationsStore = new RecommendationsStore(recommendationsDbPath);
     try {
@@ -628,7 +629,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     } catch {
       // non-fatal idempotent owner migration
     }
-    const localCatalogReader = createReadOnlyLocalCatalogReader(collectionDbPath, governanceStore);
+    const localCatalogReader = createReadOnlyLocalCatalogReader(
+      collectionDbPath,
+      governanceStore,
+      () => musicAnalysis?.getSemanticInsightLookup(),
+    );
     sharedLocalCatalogReader = localCatalogReader;
     const acousticIndexDir = path.join(path.dirname(recommendationsDbPath), 'recommendations-index');
     acousticIndex = new FileAudioIndexPort(acousticIndexDir);
@@ -637,6 +642,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       getAccountDomain: resolveDaily35AccountDomain,
       localCatalog: localCatalogReader,
       audioIndex: acousticIndex,
+      getSemanticInsights: () => musicAnalysis?.getSemanticInsightLookup(),
       allowDesktopCueSegments: true,
       ...(options.now ? { now: options.now } : {}),
     });
@@ -647,6 +653,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         netease,
         onGovernanceMutated: () => {
           localCatalogReader.invalidateCache?.();
+          mousaDaily35?.invalidateLocalChannelCache();
           governanceProjector?.invalidate();
         },
         ...(exportAudioSyncData ? { exportAudioSyncData } : {}),
@@ -955,6 +962,11 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           const st = libraryGovernance.startLyricsBatch({ privateOnly: true, scope });
           return st.state === 'running';
         },
+        runSemanticTagging: () => musicAnalysis
+          ? musicAnalysis.runSemanticTaggingForPipeline()
+          : Promise.resolve({ taggedCount: 0, skipped: true, summary: '未挂载声学语义分析服务' }),
+        stopSemanticTagging: () => musicAnalysis?.stopJob(),
+        getPendingSemanticCount: () => musicAnalysis?.getPendingSemanticCount() ?? 0,
         getAutoPipelinePendingCounts: () => {
           try {
             // 始终优先读取零阻塞缓存快照，严禁在同步探针回调里触发 15 万首冷重建卡死 Roon 心跳。
@@ -990,7 +1002,6 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   } catch {
     backgroundEngines = undefined;
   }
-  let musicAnalysis: MusicAnalysisService | undefined;
   let karaoke: KaraokeService | undefined;
   if (options.audioEngine) {
     try {
@@ -1046,6 +1057,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           return set;
         },
         onChanged: (overview) => emitMusicAnalysisOverview(overview),
+        onMutated: () => {
+          sharedLocalCatalogReader?.invalidateCache?.();
+          mousaDaily35?.invalidateLocalChannelCache();
+        },
         logger,
       });
     } catch (err) {
@@ -2665,6 +2680,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         ? new Set(request.excludeRecordingIds)
         : undefined;
 
+      const semanticInsights = musicAnalysis?.getSemanticInsightLookup() ?? null;
       return buildSmartPlaylistDraft(
         request.query,
         {
@@ -2672,6 +2688,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
           knownArtists,
           ...(neteasePopularityByWorkKey.size > 0 ? { neteasePopularityByWorkKey } : {}),
           ...(clapVibeScoreByRecordingId.size > 0 ? { clapVibeScoreByRecordingId } : {}),
+          ...(semanticInsights ? { semanticInsights } : {}),
           ...(request.shuffleSeed !== undefined ? { shuffleSeed: request.shuffleSeed } : {}),
           ...(excludeSet ? { excludeRecordingIds: excludeSet } : {}),
         },

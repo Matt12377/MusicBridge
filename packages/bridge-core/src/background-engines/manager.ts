@@ -87,6 +87,9 @@ export interface BackgroundEngineExternalProbes {
   runSafeAutoRules?: (scope?: ScanScope) => Promise<{ appliedTotal: number; appliedRules: string[]; summary: string }> | { appliedTotal: number; appliedRules: string[]; summary: string };
   startPrivateArtworkBatch?: (scope?: ScanScope, localOnly?: boolean) => Promise<boolean> | boolean;
   startPrivateLyricsBatch?: (scope?: ScanScope) => Promise<boolean> | boolean;
+  runSemanticTagging?: () => Promise<{ taggedCount: number; skipped?: boolean; summary: string }>;
+  stopSemanticTagging?: () => Promise<unknown> | void;
+  getPendingSemanticCount?: () => number;
   getAutoPipelinePendingCounts?: () => {
     rulesPending: number;
     durationMissing: number;
@@ -195,6 +198,7 @@ export class BackgroundEngineManager {
       { id: 'acoustic-index', label: '声学向量与 9×55 流派索引', description: '原生 CoreML ANE 只算新歌，不重算旧库', state: 'pending' },
       { id: 'artwork-batch', label: '高置信封面补齐', description: '五重曲目验真后存入 Mousa 私有库，不改 NAS 原目录', state: 'pending' },
       { id: 'lyrics-batch', label: '高置信同步歌词补齐', description: '五路多源检索存入私有库，不覆盖已有 .lrc', state: 'pending' },
+      { id: 'semantic-tagging', label: '声学语义标签同步（CLAP 盘活）', description: '利用已建好的 CLAP 向量零重算同步场景/乐器/氛围标签，反哺分类频道与今日私藏', state: 'pending' },
     ];
   }
 
@@ -1210,6 +1214,9 @@ export class BackgroundEngineManager {
             ok = (await this.controlTask(owned.id,'stop')).ok;
           }
         }
+        if (this.autoPipelineCurrentStage === 'semantic-tagging') {
+          await this.probes.stopSemanticTagging?.();
+        }
         // 用户停止只确认本次已知且已终态的扫描，绝不提前消费仍在运行中的扫描任务。
         const entries = (this.activeBatch.length ? this.activeBatch : this.pendingScans)
           .filter(j => ['completed', 'failed', 'cancelled'].includes(j.phase));
@@ -1386,6 +1393,15 @@ export class BackgroundEngineManager {
             if (!start || !status) { skip('资料服务未就绪'); break; }
             if (art && counts()?.artworkMissing === 0) { skip('暂无待补封面'); break; }
             await runTask(id,art ? 'artwork-queue' : id,status,async () => start(scope, !!scope && p.onlineAllowed?.() !== true));
+            break;
+          }
+          case 'semantic-tagging': {
+            if (!p.runSemanticTagging) { skip('未挂载声学语义分析服务'); break; }
+            const pendingSem = p.getPendingSemanticCount?.();
+            if (!scope && pendingSem !== undefined && pendingSem <= 0) { skip('声学语义标签已与最新向量同步'); break; }
+            const res = await p.runSemanticTagging();
+            if (stale()) return;
+            this.setPipelineStage(id, res.skipped ? 'skipped' : 'completed', res.summary);
             break;
           }
         }

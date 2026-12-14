@@ -77,6 +77,10 @@ export const MOUSA_LOCAL_CHANNEL_IDS = [
   'western',
   'live-audiophile',
   'golden-8090',
+  'classical',
+  'jazz',
+  'instrumental',
+  'late-night',
 ] as const;
 export type MousaLocalChannelId = (typeof MOUSA_LOCAL_CHANNEL_IDS)[number];
 
@@ -145,6 +149,38 @@ export const MOUSA_LOCAL_CHANNELS: readonly MousaLocalChannelDescriptor[] = [
     subtitle: '1980–1999 黄金时代原版录制 · 纯本地无损',
     badge: '80·90s',
     accent: '#eab308',
+  },
+  {
+    id: 'classical',
+    title: '古典音乐',
+    shortTitle: '古典音乐',
+    subtitle: '交响、协奏、室内乐与独奏名演 · 纯本地无损',
+    badge: '古典',
+    accent: '#6366f1',
+  },
+  {
+    id: 'jazz',
+    title: '爵士精选',
+    shortTitle: '爵士精选',
+    subtitle: '人声爵士、器乐三重奏与黑胶小品 · 纯本地无损',
+    badge: 'Jazz',
+    accent: '#0ea5e9',
+  },
+  {
+    id: 'instrumental',
+    title: '纯音乐 / 器乐',
+    shortTitle: '纯音乐',
+    subtitle: '钢琴、弦乐、新世纪与发烧器乐 · 纯本地无损',
+    badge: '器乐',
+    accent: '#14b8a6',
+  },
+  {
+    id: 'late-night',
+    title: '深夜独听',
+    shortTitle: '深夜独听',
+    subtitle: '温暖人声、低密度治愈听感 · CLAP 声学精选',
+    badge: '深夜',
+    accent: '#8b5cf6',
   },
 ] as const;
 

@@ -152,6 +152,12 @@ const RE_JP_KR_PATH = /((?:^|\/)(?:日韩|日韓|日本|韩国|韓國|日语|日
 const RE_WESTERN_PATH = /(欧美|歐美|英文|英语|英語|western|english|billboard|grammy)/iu;
 const RE_LIVE_MARK = /(演唱会|演唱會|live|unplugged|音乐会|音樂會|现场|現場|in\s*concert|拉阔|拉闊|红馆|紅館|巡回|巡迴|实况|實況|告别|告別|acoustics?\s*live)/iu;
 const RE_AUDIOPHILE_MARK = /(sacd|xr?cd|hdcd|dxd|dsd|hqcd|k2hd|lpcd|母带|母帶|试音|試音|发烧|發燒|金碟|黑胶|黑膠|24bit|96khz|192khz|hi-?res|雨果|柏菲|瑞鸣|瑞鳴|妙音|风林|風林|天艺|天藝)/iu;
+const RE_CLASSICAL_PATH = /(?:^|\/)(?:古典|classical|交响|交響|室内乐|室內樂|协奏曲|協奏曲)(?:\/|$)/iu;
+const RE_CLASSICAL_META = /(beethoven|mozart|bach|chopin|tchaikovsky|mahler|vivaldi|rachmanin|debussy|brahms|schubert|liszt|haydn|handel|dvorak|prokofiev|shostakovich|mendelssohn|ravel|stravinsky|symphony|concerto|sonata|quartet|requiem|nocturne|\bop\.\s*\d+|\bbwv\s*\d+|贝多芬|莫扎特|巴赫|肖邦|柴可夫斯基|马勒|维瓦尔第|拉赫玛尼诺夫|德彪西|勃拉姆斯|舒伯特|李斯特|海顿|交响曲|协奏曲|奏鸣曲|弦乐四重奏|安魂曲)/iu;
+const RE_JAZZ_PATH = /(?:^|\/)(?:爵士|jazz|bossa\s*nova|swing|bebop)(?:\/|$)/iu;
+const RE_JAZZ_META = /(jazz|bossa\s*nova|quartet|trio|quintet|saxophone|blue\s*note|verve|miles\s*davis|bill\s*evans|chet\s*baker|john\s*coltrane|stan\s*getz|ella\s*fitzgerald|nina\s*simone|diana\s*krall|norah\s*jones|lisa\s*ono|小野丽莎|爵士)/iu;
+const RE_INSTRUMENTAL_PATH = /(?:^|\/)(?:纯音乐|純音樂|轻音乐|輕音樂|器乐|器樂|new\s*age|instrumental|钢琴|鋼琴|古筝|古箏|二胡)(?:\/|$)/iu;
+const RE_LATE_NIGHT_META = /(深夜|夜曲|晚安|微醺|unplugged|不插电|不插電|nocturne|lullaby|midnight|after\s*hours)/iu;
 
 export interface LocalChannelClassification {
   matched: boolean;
@@ -203,6 +209,14 @@ export function classifyTrackForLocalChannel(
   const hasMandarinMark = RE_MANDARIN_MARK.test(allText);
   const hasHkTwMark = RE_HK_TW_MARK.test(allText);
 
+  const govGenre = track.primaryGenre;
+  const govLang = track.language;
+  const semTags = track.semanticTags ?? [];
+  const hasSem = (tag: string): boolean => semTags.includes(tag);
+  const vocalType = track.vocalType ?? 'unknown';
+  const dr = track.dynamicRangeDb;
+  const isDrOutlier = dr !== undefined && dr >= 35;
+
   const signals: string[] = [];
 
   switch (channelId) {
@@ -212,6 +226,10 @@ export function classifyTrackForLocalChannel(
       if (isHkBilingual) { score += 1.0; signals.push('港台双语代表'); }
       if (isCantoPrimary) { score += 0.9; signals.push('香港乐坛经典'); }
       if (hasHkTwMark && !isMainland && !isJpKrArtist) { score += 0.65; signals.push('港台版次/厂牌'); }
+      if (govGenre === 'classical' || govGenre === 'jazz') score = 0;
+      if (govLang === 'ja' || govLang === 'ko' || govLang === 'en' || govLang === 'eu-other' || govLang === 'instrumental') {
+        if (!isTwSg && !isHkBilingual && !isCantoPrimary) score = 0;
+      }
       if (isMainland && !isTwSg && !isHkBilingual && !isCantoPrimary) score = 0;
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score <= 0) return { matched: false, confidence: 0, signals: [], reasonText: '' };
@@ -226,6 +244,10 @@ export function classifyTrackForLocalChannel(
 
     case 'cantopop': {
       let score = 0;
+      if (govLang === 'zh-yue' || (govLang as string | undefined) === 'yue') {
+        score += 0.95;
+        signals.push('治理语种 · 粤语');
+      }
       if (hasCantoChar) { score += 1.0; signals.push('粤语词韵'); }
       if (hasCantoMark) { score += 0.85; signals.push('粤语/港版标注'); }
       if (isCantoPrimary) {
@@ -237,14 +259,15 @@ export function classifyTrackForLocalChannel(
         if (hasCantoMark || hasCantoChar) {
           score += 0.95;
           signals.push('香港歌手粤语版');
-        } else if (!hasMandarinMark) {
+        } else if (!hasMandarinMark && govLang !== 'zh-cmn') {
           score += 0.55;
           signals.push('香港经典乐坛');
         }
       }
-      if (hasMandarinMark && !hasCantoChar && !/粤|粵|cantonese/iu.test(title + album)) {
+      if ((hasMandarinMark || govLang === 'zh-cmn') && !hasCantoChar && !/粤|粵|cantonese/iu.test(title + album) && govLang !== 'zh-yue') {
         score = 0;
       }
+      if (govLang === 'ja' || govLang === 'ko' || govLang === 'en' || govLang === 'instrumental') score = 0;
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score < 0.55) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
@@ -258,17 +281,25 @@ export function classifyTrackForLocalChannel(
 
     case 'mandopop': {
       let score = 0;
+      if (govLang === 'zh-cmn' && govGenre !== 'classical' && vocalType !== 'instrumental') {
+        score += 0.95;
+        signals.push('治理语种 · 国语');
+      }
       if (hasMandarinMark) { score += 0.95; signals.push('国语版标注'); }
       if (isMainland) { score += 0.95; signals.push('华语国语艺人'); }
       if (isTwSg) { score += 0.9; signals.push('港台国语经典'); }
-      if (isHkBilingual && hasMandarinMark) { score += 0.9; signals.push('双语艺人国语名作'); }
+      if (isHkBilingual && (hasMandarinMark || govLang === 'zh-cmn')) { score += 0.9; signals.push('双语艺人国语名作'); }
       // 兜底：包含中文曲名/专辑、非日韩、非纯粤语艺人/特征词
-      if (score === 0 && hasHan && !hasKana && !hasHangul && !hasCantoChar && !hasCantoMark && !isCantoPrimary && !isHkBilingual && !isJpKrArtist) {
+      if (score === 0 && hasHan && !hasKana && !hasHangul && !hasCantoChar && !hasCantoMark && !isCantoPrimary && !isHkBilingual && !isJpKrArtist && govGenre !== 'classical' && vocalType !== 'instrumental') {
         score = 0.55;
         signals.push('华语本地曲目');
       }
-      if (hasCantoChar || (hasCantoMark && !hasMandarinMark)) score = 0;
-      if (isCantoPrimary && !hasMandarinMark) score = 0;
+      if (govLang === 'zh-yue' || (govLang as string | undefined) === 'yue' || govLang === 'ja' || govLang === 'ko' || govLang === 'en' || govLang === 'instrumental') {
+        score = 0;
+      }
+      if (govGenre === 'classical') score = 0;
+      if (hasCantoChar || (hasCantoMark && !hasMandarinMark && govLang !== 'zh-cmn')) score = 0;
+      if (isCantoPrimary && !hasMandarinMark && govLang !== 'zh-cmn') score = 0;
       if (hasKana || hasHangul || isJpKrArtist) score = 0;
       if (score < 0.55) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
@@ -282,6 +313,8 @@ export function classifyTrackForLocalChannel(
 
     case 'jp-kr': {
       let score = 0;
+      if (govLang === 'ja') { score += 0.95; signals.push('治理语种 · 日语'); }
+      if (govLang === 'ko') { score += 0.95; signals.push('治理语种 · 韩语'); }
       if (hasKana) { score += 1.0; signals.push('日语原盘'); }
       if (hasHangul) { score += 1.0; signals.push('韩语原盘'); }
       if (isJpKrArtist) { score += 0.95; signals.push('日韩代表艺人'); }
@@ -289,8 +322,8 @@ export function classifyTrackForLocalChannel(
         score += 0.85;
         signals.push('日韩目录');
       }
-      // 避免把港台歌手的“日本压盘限量版 SACD”误判进日韩（除非曲名含假名）
-      if ((isCantoPrimary || isHkBilingual || isTwSg || isMainland) && !hasKana && !hasHangul) {
+      // 避免把港台歌手的“日本压盘限量版 SACD”误判进日韩（除非曲名含假名或治理语种已确认为日/韩）
+      if ((isCantoPrimary || isHkBilingual || isTwSg || isMainland) && !hasKana && !hasHangul && govLang !== 'ja' && govLang !== 'ko') {
         score = 0;
       }
       if (score < 0.7) return { matched: false, confidence: 0, signals: [], reasonText: '' };
@@ -308,9 +341,14 @@ export function classifyTrackForLocalChannel(
       const inWesternPath = RE_WESTERN_PATH.test(fullPath);
       const isPureLatinMeta = !hasHan && !hasKana && !hasHangul && RE_LATIN_WORD.test(title) && RE_LATIN_WORD.test(artistList.join(' '));
       if (inWesternPath) { score += 0.95; signals.push('欧美曲库目录'); }
+      if ((govLang === 'en' || govLang === 'eu-other') && govGenre !== 'classical') {
+        score += 0.88;
+        signals.push('治理语种 · 欧美');
+      }
       if (isPureLatinMeta && !isAsianLatin) { score += 0.85; signals.push('英文原声曲目'); }
       // 即使在华语库里，纯英文标题+非已知亚洲歌手英文名，也收录（排除中文伴奏/器乐编号如 Track 01）
       if (/^(track|disc|cd)\s*\d+$/iu.test(title.trim())) score = 0;
+      if (govGenre === 'classical') score = 0;
       if (isAsianLatin || isCantoPrimary || isHkBilingual || isTwSg || isMainland || isJpKrArtist) {
         if (!inWesternPath) score = 0;
       }
@@ -328,6 +366,7 @@ export function classifyTrackForLocalChannel(
     }
 
     case 'live-audiophile': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       let score = 0;
       const isLive = RE_LIVE_MARK.test(allText);
       const isAudiophile = RE_AUDIOPHILE_MARK.test(allText);
@@ -336,6 +375,16 @@ export function classifyTrackForLocalChannel(
       if (isLive) { score += 0.95; signals.push('演唱会实况 Live'); }
       if (isAudiophile) { score += 0.95; signals.push('发烧母带 / SACD·XRCD'); }
       if (isAudiophileArtist) { score += 0.75; signals.push('人声试音代表'); }
+      if (hasSem('live_concert')) { score += 0.85; signals.push('CLAP 现场实况'); }
+      if (hasSem('audiophile_vocal')) { score += 0.85; signals.push('CLAP 人声试音'); }
+      if (hasSem('studio_hifi') && (isHiResFmt || (dr !== undefined && dr >= 13.5))) {
+        score += 0.8;
+        signals.push('CLAP 发烧录音室');
+      }
+      if (dr !== undefined && dr >= 14.0 && score > 0) {
+        score += 0.15;
+        signals.push(`高动态 DR ${dr.toFixed(1)}`);
+      }
       if (isHiResFmt && score > 0) { score += 0.15; signals.push(`高规格 ${fmt}`); }
       if (score < 0.7) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       const badge = track.editionLabel;
@@ -348,6 +397,7 @@ export function classifyTrackForLocalChannel(
     }
 
     case 'golden-8090': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       let year = track.year;
       if (year === undefined) {
         const yearMatch = /(?:^|[^\d])(198\d|199\d)(?:[^\d]|$)/u.exec(`${album} ${track.relativePath ?? ''}`);
@@ -365,6 +415,102 @@ export function classifyTrackForLocalChannel(
         confidence: track.year !== undefined ? 1.0 : 0.85,
         signals,
         reasonText: signals.join(' · '),
+      };
+    }
+
+    case 'classical': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      let score = 0;
+      if (govGenre === 'classical') { score += 1.0; signals.push('治理流派 · 古典'); }
+      if (RE_CLASSICAL_PATH.test(fullPath)) { score += 0.95; signals.push('古典曲库目录'); }
+      if (RE_CLASSICAL_META.test(metaText)) { score += 0.85; signals.push('古典名作特征'); }
+      if (hasSem('strings_orch') && vocalType === 'instrumental') {
+        score += score > 0 ? 0.2 : 0.5;
+        signals.push('CLAP 弦乐交响');
+      }
+      if (govGenre && govGenre !== 'classical' && !RE_CLASSICAL_PATH.test(fullPath)) {
+        score = 0;
+      }
+      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (dr !== undefined && dr >= 14 ? `DR ${dr.toFixed(1)}` : track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+      return {
+        matched: true,
+        confidence: Math.min(1, score),
+        signals,
+        reasonText: `${signals[0] ?? '古典音乐'} · ${badge}`,
+      };
+    }
+
+    case 'jazz': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      let score = 0;
+      if (govGenre === 'jazz') { score += 1.0; signals.push('治理流派 · 爵士'); }
+      if (RE_JAZZ_PATH.test(fullPath)) { score += 0.95; signals.push('爵士曲库目录'); }
+      if (RE_JAZZ_META.test(metaText)) { score += 0.82; signals.push('爵士乐手/厂牌'); }
+      if (hasSem('jazz_ensemble') && !hasSem('rock_band')) {
+        score += 0.8;
+        signals.push('CLAP 爵士编制');
+      }
+      if (govGenre === 'classical' || govGenre === 'hiphop_rap') score = 0;
+      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+      return {
+        matched: true,
+        confidence: Math.min(1, score),
+        signals,
+        reasonText: `${signals[0] ?? '爵士精选'} · ${badge}`,
+      };
+    }
+
+    case 'instrumental': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      // 严禁人声演唱混入纯音乐频道
+      if (vocalType === 'female_vocal' || vocalType === 'male_vocal' || vocalType === 'choir_duet') {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+      let score = 0;
+      if (govLang === 'instrumental') { score += 0.95; signals.push('治理语种 · 纯器乐'); }
+      if (govGenre === 'instrumental_newage_electronic') { score += 0.9; signals.push('纯音乐 / 新世纪'); }
+      if (RE_INSTRUMENTAL_PATH.test(fullPath)) { score += 0.95; signals.push('纯音乐目录'); }
+      if (vocalType === 'instrumental' || hasSem('instrumental')) {
+        if (hasSem('piano_focus')) { score += 0.85; signals.push('CLAP 钢琴器乐'); }
+        else if (hasSem('acoustic_guitar') || hasSem('unplugged')) { score += 0.82; signals.push('CLAP 原声器乐'); }
+        else if (govGenre !== 'classical') { score += 0.8; signals.push('CLAP 纯器乐'); }
+      }
+      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+      return {
+        matched: true,
+        confidence: Math.min(1, score),
+        signals,
+        reasonText: `${signals[0] ?? '纯音乐'} · ${badge}`,
+      };
+    }
+
+    case 'late-night': {
+      if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      if (hasSem('upbeat_groove') || hasSem('rock_band') || hasSem('electronic_synth') || govGenre === 'hiphop_rap') {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+      let score = 0;
+      if (hasSem('late_night')) { score += 0.95; signals.push('CLAP 深夜静听'); }
+      if (hasSem('warm_healing')) { score += 0.55; signals.push('温暖抒情'); }
+      if (hasSem('audiophile_vocal')) { score += 0.3; signals.push('亲近人声'); }
+      if (hasSem('unplugged') || hasSem('piano_focus') || hasSem('jazz_ensemble')) {
+        score += 0.25;
+        signals.push(hasSem('jazz_ensemble') ? '微醺爵士' : hasSem('piano_focus') ? '柔美钢琴' : '不插电原声');
+      }
+      if (score === 0 && RE_LATE_NIGHT_META.test(metaText)) {
+        score = 0.75;
+        signals.push('深夜氛围曲目');
+      }
+      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const badge = track.editionLabel || (dr !== undefined && dr >= 12 ? `DR ${dr.toFixed(1)}` : track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+      return {
+        matched: true,
+        confidence: Math.min(1, score),
+        signals,
+        reasonText: `${signals.slice(0, 2).join(' · ')} · ${badge}`,
       };
     }
   }

@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, ref, watch } from 'vue'
+import type { LibraryGovernanceFacetTrackItem, MusicAnalysisTrackInsight } from '@music-bridge/contracts'
 import { useMusicAnalysis } from '../../composables/useMusicAnalysis.js'
 import { karaokeLauncherKey } from '../../karaoke-context.js'
+
+const emit = defineEmits<{
+  'play-tracks': [tracks: readonly LibraryGovernanceFacetTrackItem[]]
+}>()
 
 const ma = useMusicAnalysis()
 const karaokeLauncher = inject(karaokeLauncherKey, undefined)
@@ -10,6 +15,9 @@ const selectedTag = ref<string>('')
 const selectedBpm = ref<string>('')
 const searchQuery = ref('')
 const starting = ref(false)
+const savingPlaylist = ref(false)
+const playlistNotice = ref('')
+const playlistError = ref('')
 
 const overview = computed(() => ma.overview.value)
 const job = computed(() => overview.value?.job ?? null)
@@ -56,6 +64,58 @@ async function selectTag(tag: string): Promise<void> {
 async function selectBpm(id: string): Promise<void> {
   selectedBpm.value = selectedBpm.value === id ? '' : id
   await runQuery()
+}
+
+function toPlayableFacetTrack(item: MusicAnalysisTrackInsight): LibraryGovernanceFacetTrackItem {
+  return {
+    trackId: item.sourceEntityId,
+    rootId: '',
+    relativePath: '',
+    title: item.title,
+    artist: item.artist,
+    album: item.album,
+  }
+}
+
+function playSingleTrack(item: MusicAnalysisTrackInsight): void {
+  emit('play-tracks', [toPlayableFacetTrack(item)])
+}
+
+function playAllMatched(): void {
+  if (!tracks.value.length) return
+  emit('play-tracks', tracks.value.map(toPlayableFacetTrack))
+}
+
+async function saveMatchedAsPlaylist(): Promise<void> {
+  if (savingPlaylist.value || !tracks.value.length) return
+  const enginesApi = window.musicBridgeEngines
+  if (!enginesApi?.saveSmartPlaylistToPersonal) {
+    playlistError.value = '个人歌单服务尚未就绪'
+    return
+  }
+  savingPlaylist.value = true
+  playlistNotice.value = ''
+  playlistError.value = ''
+  try {
+    const tagLabel = overview.value?.tagBuckets.find((b) => b.tag === selectedTag.value)?.label
+    const bpmLabel = overview.value?.bpmBuckets.find((b) => b.id === selectedBpm.value)?.label
+    const q = searchQuery.value.trim()
+    const parts = [tagLabel, bpmLabel, q].filter(Boolean)
+    const name = parts.length > 0 ? `声学精选 · ${parts.join(' · ')}` : '声学高动态精选'
+    const ids = tracks.value.map((t) => t.sourceEntityId)
+    const res = await enginesApi.saveSmartPlaylistToPersonal({
+      name,
+      description: `由 Mousa 声学语义筛选生成（共 ${ids.length} 首无损曲目）`,
+      trackIds: ids,
+    })
+    playlistNotice.value = res.playlistId.startsWith('smart-')
+      ? `已在 Mac 暂存歌单「${res.name}」（${res.savedCount} 首）`
+      : `已保存到个人歌单「${res.name}」（${res.savedCount} 首）`
+  } catch (err) {
+    playlistError.value = err instanceof Error ? err.message : '保存歌单失败，请稍后重试'
+  } finally {
+    savingPlaylist.value = false
+  }
 }
 
 function sendTrackToKaraoke(item: { sourceEntityId: string; title: string; artist: string; album: string }): void {
@@ -162,7 +222,17 @@ onMounted(async () => {
     <div v-if="tracks.length > 0" class="ma-results">
       <div class="ma-results-head">
         <span>命中 {{ totalMatches.toLocaleString() }} 首（展示前 {{ tracks.length }} 首，按高动态录音优先排序）</span>
+        <div class="ma-results-actions">
+          <button type="button" class="secondary-button ma-ks-btn" @click="playAllMatched()">
+            <i class="bi bi-play-fill" aria-hidden="true"></i> 播放列表
+          </button>
+          <button type="button" class="secondary-button ma-ks-btn" :disabled="savingPlaylist" @click="saveMatchedAsPlaylist()">
+            <i class="bi bi-music-note-list" aria-hidden="true"></i> {{ savingPlaylist ? '保存中…' : '存为个人歌单' }}
+          </button>
+        </div>
       </div>
+      <div v-if="playlistNotice" class="ma-notice">{{ playlistNotice }}</div>
+      <div v-if="playlistError" class="ma-error">{{ playlistError }}</div>
       <div class="ma-track-list">
         <div v-for="item in tracks" :key="item.sourceEntityId" class="ma-track-row">
           <div class="ma-track-info">
@@ -174,14 +244,24 @@ onMounted(async () => {
             <span v-if="item.bpm" class="ma-mini">{{ Math.round(item.bpm) }} BPM</span>
             <span v-if="item.dynamicRangeDb" class="ma-mini is-dr">DR {{ item.dynamicRangeDb.toFixed(1) }}</span>
           </div>
-          <button
-            v-if="karaokeLauncher"
-            type="button"
-            class="secondary-button ma-ks-btn"
-            @click="sendTrackToKaraoke(item)"
-          >
-            <i class="bi bi-mic-fill" aria-hidden="true"></i> K 歌伴奏
-          </button>
+          <div class="ma-row-btns">
+            <button
+              type="button"
+              class="secondary-button ma-ks-btn"
+              title="立即播放"
+              @click="playSingleTrack(item)"
+            >
+              <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
+            </button>
+            <button
+              v-if="karaokeLauncher"
+              type="button"
+              class="secondary-button ma-ks-btn"
+              @click="sendTrackToKaraoke(item)"
+            >
+              <i class="bi bi-mic-fill" aria-hidden="true"></i> K 歌
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -213,7 +293,9 @@ onMounted(async () => {
 .ma-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ma-search-input { flex: 1 1 200px; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--mb-divider); background: var(--mb-bg, #161618); color: var(--mb-text-primary); font-size: 12px; }
 .ma-results { display: flex; flex-direction: column; gap: 6px; }
-.ma-results-head { font-size: 12px; color: var(--mb-text-secondary); }
+.ma-results-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--mb-text-secondary); }
+.ma-results-actions, .ma-row-btns { display: flex; align-items: center; gap: 6px; }
+.ma-notice { font-size: 12px; color: #86efac; }
 .ma-track-list { display: flex; flex-direction: column; gap: 4px; max-height: 280px; overflow-y: auto; }
 .ma-track-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; background: rgba(255,255,255,0.025); }
 .ma-track-info { flex: 1; min-width: 0; display: flex; flex-direction: column; }

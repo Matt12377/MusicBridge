@@ -237,7 +237,7 @@ onMounted(() => {
               <div class="settings-row">
                 <div class="settings-row-copy">
                   <h4>媒体处理中心 <span class="settings-subtle-badge">曲库状态与全部引擎</span></h4>
-                  <p>一站式查看本地音乐库处理状态、手动扫描新歌、6 步自动后台流水线（时长 / 响度 / 声学流派 / 封面 / 歌词）、整轨无损分轨与 SACD 解包。</p>
+                  <p>一站式查看本地音乐库处理状态、手动扫描新歌、7 步自动后台流水线（时长 / 响度 / 声学向量 / 封面 / 歌词 / 语义打标）、整轨无损分轨与 SACD 解包。</p>
                 </div>
                 <button type="button" class="primary-button" data-settings-action="open-governance" @click="emit('open-governance')">打开媒体处理中心</button>
               </div>

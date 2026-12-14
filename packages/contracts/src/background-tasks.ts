@@ -141,6 +141,7 @@ export const MEDIA_AUTO_PIPELINE_STAGE_IDS = [
   'acoustic-index',
   'artwork-batch',
   'lyrics-batch',
+  'semantic-tagging',
 ] as const;
 
 export type MediaAutoPipelineStageId = (typeof MEDIA_AUTO_PIPELINE_STAGE_IDS)[number];

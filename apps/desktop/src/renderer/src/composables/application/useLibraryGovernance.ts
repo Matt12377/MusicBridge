@@ -1109,7 +1109,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         })
         actionNotice.value = clear
           ? '已取消该专辑的首选版本锁定，恢复按发烧音质规格自动优选。'
-          : `已将「${edition.editionLabel || edition.primaryFormat}」锁定为首选版本（每日 35 首与 7 大纯本地频道将最优先推送此版本）。`
+          : `已将「${edition.editionLabel || edition.primaryFormat}」锁定为首选版本（每日 35 首与 11 大纯本地频道将最优先推送此版本）。`
       }
       await loadMultiEditions(0, multiEditionQuery.value)
       await loadHealth(true)

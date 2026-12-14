@@ -3025,6 +3025,7 @@ onUnmounted(() => {
               @start-artwork-batch="libraryGovernance.startArtworkBatch"
               @stop-artwork-batch="libraryGovernance.stopArtworkBatch"
               @remove-overlapping-root="removeOverlappingGovernanceRoot"
+              @play-facet-tracks="playFacetTracksFromHub"
               @open-cue-split-preview="libraryGovernance.openCueSplitPreview"
               @close-cue-split-preview="libraryGovernance.closeCueSplitPreview"
               @update:cue-split-mark-as-master="libraryGovernance.cueSplitMarkAsMaster.value = $event"

@@ -183,6 +183,7 @@ const emit = defineEmits<{
   'pick-sacd-extract-binary': []
   'start-sacd-extract': [assetIds?: readonly string[]]
   'stop-sacd-extract': []
+  'play-facet-tracks': [tracks: readonly LibraryGovernanceFacetTrackItem[]]
 }>()
 
 const aliasModalOpen = ref(false)
@@ -665,7 +666,7 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
   },
   'multi-editions': {
     label: '多版本专辑 · 首选锁定',
-    hint: '按 Roon Versions 理念聚合同一专辑的多个独立版本目录，可手动锁定首选版本，让每日 35 首与 7 大纯本地频道最优先推送。',
+    hint: '按 Roon Versions 理念聚合同一专辑的多个独立版本目录，可手动锁定首选版本，让每日 35 首与 11 大纯本地频道最优先推送。',
   },
   'missing-artwork': {
     label: '缺失专辑封面',
@@ -1073,11 +1074,11 @@ const overallBanner = computed(() => {
   if (isPipelineRunning.value) {
     const done = autoPipeline.value?.completedStages ?? 0
     const skipped = autoPipeline.value?.stages.filter(s => s.state === 'skipped').length ?? 0
-    const total = autoPipeline.value?.totalStages ?? 6
+    const total = autoPipeline.value?.totalStages ?? 7
     return {
       tone: 'is-running',
       badge: `完成 ${done}/${total} · 跳过 ${skipped}`,
-      title: autoPipeline.value?.summary || '正在静默执行 6 步后台自动流水线…',
+      title: autoPipeline.value?.summary || '正在静默执行 7 步后台自动流水线…',
       subtitle: '结果保存在 Mousa 私有库。播放和声学测量优先，空闲后自动继续。',
     }
   }
@@ -1221,6 +1222,18 @@ const pipelineStageRows = computed(() => {
         !!h && !h.missingLyricsCount && !h.lyricsUncheckedCount,
         `待检索 ${(h?.missingLyricsCount ?? 0).toLocaleString()} 首，待核对 ${(h?.lyricsUncheckedCount ?? 0).toLocaleString()} 首（线索覆盖率 ${lyricsPct.value}%）`,
         `已核对曲目均有歌词线索 (${lyricsPct.value}%)`,
+      ),
+    },
+    {
+      id: 'semantic-tagging',
+      step: '07',
+      label: '声学语义标签同步（CLAP 盘活）',
+      scope: '零解码 · 反哺频道与私藏',
+      ...liveState(
+        'semantic-tagging',
+        acousticModel.value?.state === 'ready' && acousticPendingCount.value === 0,
+        '新歌算完声学向量后自动同步场景/乐器/氛围标签',
+        '语义标签已与最新声学向量同步',
       ),
     },
   ]
@@ -1494,7 +1507,7 @@ onMounted(() => {
             :disabled="backgroundEngines.busy.value"
             @click="startOrStopAutoPipeline"
           >
-            {{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 6 步' }}
+            {{ isPipelineRunning || isPipelineArmed ? '停止本批处理' : autoPendingStepCount > 0 ? `一键运行剩余 ${autoPendingStepCount} 步` : '重新核验全部 7 步' }}
           </button>
         </div>
       </div>
@@ -1596,16 +1609,16 @@ onMounted(() => {
         </div>
       </details>
 
-      <!-- 折叠面板 B2：声学语义打标与乐理 BPM/调性分析 -->
+      <!-- 折叠面板 B2：声学语义标签与智能筛选 -->
       <details class="mpc-drawer" open>
         <summary>
           <span>
-            <strong>声学语义打标与乐理分析（CLAP 盘活 + BPM / 调性）</strong>
-            <small>零重算释放 14.4 万首 CLAP 场景/乐器/氛围标签，并支持红心优先增量扫描 BPM 与调性</small>
+            <strong>声学语义标签（CLAP 盘活）</strong>
+            <small>零重算释放场景/乐器/氛围标签，已接入后台第 7 步自动同步，反哺 11 大本地频道与今日私藏；支持直接播放与存歌单</small>
           </span>
         </summary>
         <div class="mpc-drawer-body">
-          <MusicAnalysisPanel />
+          <MusicAnalysisPanel @play-tracks="emit('play-facet-tracks', $event)" />
         </div>
       </details>
 

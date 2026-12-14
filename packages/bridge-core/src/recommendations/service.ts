@@ -17,6 +17,7 @@ import type {
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts';
 import { MOUSA_DAILY35_TARGET_COUNT, MOUSA_LOCAL_CHANNEL_IDS } from '@music-bridge/contracts';
+import type { SemanticInsightLookup } from '../music-analysis/music-analysis-service.js';
 import type { LocalFavoriteRepository } from '../favorites/repository.js';
 import type { NeteasePort } from '../netease/types.js';
 import { BridgeError } from '../shared/errors.js';
@@ -52,6 +53,7 @@ export interface MousaDaily35ServiceOptions {
   getMobileFavoritesSnapshot?: (accountDomain: string) => Promise<readonly MobileFavoritesSnapshotItem[]>;
   localCatalog?: LocalCatalogRecallPort;
   audioIndex?: AudioIndexPort;
+  getSemanticInsights?: () => SemanticInsightLookup | null | undefined;
   allowDesktopCueSegments?: boolean;
   now?: () => number;
   neteaseRecallBudgetMs?: number;
@@ -98,6 +100,7 @@ export class MousaDaily35Service {
   private readonly ensureAccountIdentity: (() => Promise<void>) | undefined;
   private readonly localCatalog: LocalCatalogRecallPort | undefined;
   private readonly audioIndex: AudioIndexPort | undefined;
+  private readonly getSemanticInsights: (() => SemanticInsightLookup | null | undefined) | undefined;
   private readonly allowDesktopCueSegments: boolean;
   private readonly now: () => number;
   private readonly localChannelCache = new Map<string, { playlist: MousaLocalChannelPlaylist; seedSalt: number }>();
@@ -112,8 +115,13 @@ export class MousaDaily35Service {
     this.ensureAccountIdentity = options.ensureAccountIdentity;
     this.localCatalog = options.localCatalog;
     this.audioIndex = options.audioIndex;
+    this.getSemanticInsights = options.getSemanticInsights;
     this.allowDesktopCueSegments = options.allowDesktopCueSegments ?? false;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  invalidateLocalChannelCache(): void {
+    this.localChannelCache.clear();
   }
 
   /**
@@ -564,6 +572,7 @@ export class MousaDaily35Service {
           allowDesktopCueSegments: this.allowDesktopCueSegments,
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
+          semanticInsights: this.getSemanticInsights?.() ?? null,
           nowMs,
           ...(refreshRevision !== undefined ? { refreshRevision } : {}),
         });

@@ -1946,7 +1946,7 @@ test('Mousa 7.1.15: Media Processing Center 6-stage autoPipeline runs sequential
     assert.equal(snap.autoPipeline?.state, 'completed');
     assert.equal(snap.autoPipeline?.trigger, 'post-scan');
     assert.equal(snap.autoPipeline?.completedStages, 5);
-    assert.match(snap.autoPipeline!.summary,/跳过 1 步/u);
+    assert.match(snap.autoPipeline!.summary,/跳过 2 步/u);
     assert.deepEqual(order, [
       'rules-normalize',
       'duration-scan',

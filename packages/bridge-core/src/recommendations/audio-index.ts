@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
+import { getPrimaryGenreLabel, isPrimaryGenreCode } from '@music-bridge/contracts';
 import {
   computeRecordingIdentity,
   normalizeCanonicalText,
@@ -334,7 +335,7 @@ function describeAcousticMatch(seed: AcousticTrackRecord, cand: AcousticTrackRec
   const tags: string[] = [cand.primaryGenre];
   const reasons: string[] = [];
 
-  if (cand.dsp.dynamicRangeDb >= 13.0 && Math.abs(seed.dsp.dynamicRangeDb - cand.dsp.dynamicRangeDb) <= 4.0) {
+  if (cand.dsp.dynamicRangeDb >= 13.0 && cand.dsp.dynamicRangeDb < 35.0 && Math.abs(seed.dsp.dynamicRangeDb - cand.dsp.dynamicRangeDb) <= 4.0) {
     tags.push(`DR ${cand.dsp.dynamicRangeDb.toFixed(0)}dB`);
     reasons.push('高动态层次相近');
   }
@@ -364,7 +365,8 @@ function describeAcousticMatch(seed: AcousticTrackRecord, cand: AcousticTrackRec
   if (cand.moodTags[0] && tags.length < 4) {
     tags.push(cand.moodTags[0]);
   }
-  const detail = reasons[0] ?? `${cand.primaryGenre}声学质感相近`;
+  const cleanGenreLabel = isPrimaryGenreCode(cand.primaryGenre) ? getPrimaryGenreLabel(cand.primaryGenre) : '';
+  const detail = reasons[0] ?? (cleanGenreLabel ? `${cleanGenreLabel}声学质感相近` : '音色与声场轮廓相近');
   return { tags: [...new Set(tags)].slice(0, 4), detail };
 }
 

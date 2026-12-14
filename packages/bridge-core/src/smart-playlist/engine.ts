@@ -24,6 +24,7 @@ import type {
   SmartPlaylistQueryIntent,
 } from '@music-bridge/contracts';
 import { getLanguageLabel, getPrimaryGenreLabel } from '@music-bridge/contracts';
+import { SEMANTIC_TAG_LABELS, type SemanticInsightLookup } from '../music-analysis/music-analysis-service.js';
 import { normalizeCanonicalText, stripVersionParentheticals } from '../recommendations/recording-identity.js';
 
 const TRAD_SIMP_PAIRS: ReadonlyArray<readonly [string, string]> = [
@@ -389,9 +390,28 @@ export interface SmartPlaylistDeps {
   neteasePopularityByWorkKey?: ReadonlyMap<string, number>;
   /** Optional CLAP text-tower cosine scores by recordingId [0..1] */
   clapVibeScoreByRecordingId?: ReadonlyMap<string, number>;
+  /** Optional calibrated CLAP semantic tags & vocal types from MusicAnalysisService */
+  semanticInsights?: SemanticInsightLookup | null | undefined;
   shuffleSeed?: number;
   excludeRecordingIds?: ReadonlySet<string>;
 }
+
+const QUERY_SEMANTIC_TAG_RULES: ReadonlyArray<{ re: RegExp; tags: readonly string[] }> = [
+  { re: /深夜|午夜|夜晚|晚安|静听|靜聽/iu, tags: ['late_night'] },
+  { re: /微醺|慵懒|慵懶|放松|放鬆|惬意|咖啡|治愈|疗愈|温暖|溫柔|抒情/iu, tags: ['warm_healing', 'late_night'] },
+  { re: /女声|女聲/iu, tags: ['female_vocal'] },
+  { re: /男声|男聲/iu, tags: ['male_vocal'] },
+  { re: /试音|試音|发烧|發燒|人声发烧|Hi-?Fi/iu, tags: ['audiophile_vocal', 'studio_hifi'] },
+  { re: /现场|現場|演唱会|演唱會|\blive\b/iu, tags: ['live_concert'] },
+  { re: /不插电|不插電|原声|木吉他|吉他/iu, tags: ['unplugged', 'acoustic_guitar'] },
+  { re: /钢琴|鋼琴/iu, tags: ['piano_focus'] },
+  { re: /爵士|萨克斯|薩克斯|\bjazz\b/iu, tags: ['jazz_ensemble'] },
+  { re: /弦乐|弦樂|交响|交響|小提琴|大提琴|大编制|大編制/iu, tags: ['strings_orch'] },
+  { re: /摇滚|搖滾|\brock\b/iu, tags: ['rock_band'] },
+  { re: /电子|電子|电音|合成器/iu, tags: ['electronic_synth'] },
+  { re: /开车|開車|公路|兜风|欢快|律动|运动|跑步/iu, tags: ['upbeat_groove'] },
+  { re: /纯音乐|純音樂|器乐|器樂|无歌词/iu, tags: ['instrumental'] },
+];
 
 /**
  * Rank, deduplicate by canonical work_key (keeping highest audiophile quality), and emit a SmartPlaylistDraftResult.
@@ -463,9 +483,11 @@ export function buildSmartPlaylistDraft(
         if (!LOSSLESS_AUDIO_FORMATS.has(f) && !f.startsWith('dsd')) continue;
       }
     }
-    if (intent.versionFilter === 'live' && !LIVE_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
-    if (intent.versionFilter === 'acoustic' && !ACOUSTIC_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
-    if (intent.versionFilter === 'instrumental' && c.language !== 'instrumental' && !INSTRUMENTAL_VERSION_RE.test(`${c.title} ${c.album}`)) continue;
+    const semCheck = deps.semanticInsights?.bySourceId.get(c.trackId)
+      ?? deps.semanticInsights?.byRecordingId.get(c.recordingId);
+    if (intent.versionFilter === 'live' && !LIVE_VERSION_RE.test(`${c.title} ${c.album}`) && !semCheck?.semanticTags.includes('live_concert')) continue;
+    if (intent.versionFilter === 'acoustic' && !ACOUSTIC_VERSION_RE.test(`${c.title} ${c.album}`) && !semCheck?.semanticTags.includes('unplugged') && !semCheck?.semanticTags.includes('acoustic_guitar')) continue;
+    if (intent.versionFilter === 'instrumental' && c.language !== 'instrumental' && !INSTRUMENTAL_VERSION_RE.test(`${c.title} ${c.album}`) && semCheck?.vocalType !== 'instrumental') continue;
     filtered.push(c);
   }
 
@@ -492,6 +514,12 @@ export function buildSmartPlaylistDraft(
 
   const scored: SmartPlaylistDraftTrack[] = [];
   const seed = deps.shuffleSeed ?? 0;
+  const requestedSemanticTags = new Set<string>();
+  for (const rule of QUERY_SEMANTIC_TAG_RULES) {
+    if (rule.re.test(rawQuery)) {
+      for (const t of rule.tags) requestedSemanticTags.add(t);
+    }
+  }
 
   for (const [wk, c] of bestByWork.entries()) {
     let score = 0;
@@ -541,6 +569,27 @@ export function buildSmartPlaylistDraft(
       if (clapSim >= 0.25) {
         reasons.push(`声学氛围吻合 ${(clapSim * 100).toFixed(0)}%`);
         popSource = 'clap_vibe';
+      }
+    }
+
+    // Signal E2: Calibrated CLAP semantic tag & vocal type boost from MusicAnalysisService
+    const semEntry = deps.semanticInsights?.bySourceId.get(c.trackId)
+      ?? deps.semanticInsights?.byRecordingId.get(c.recordingId);
+    if (semEntry && requestedSemanticTags.size > 0) {
+      const trackTagSet = new Set<string>(semEntry.semanticTags);
+      if (semEntry.vocalType && semEntry.vocalType !== 'unknown') trackTagSet.add(semEntry.vocalType);
+      const matchedLabels: string[] = [];
+      for (const reqTag of requestedSemanticTags) {
+        if (trackTagSet.has(reqTag)) {
+          score += reqTag === 'female_vocal' || reqTag === 'male_vocal' || reqTag === 'instrumental' ? 18 : 26;
+          const lbl = SEMANTIC_TAG_LABELS[reqTag];
+          if (lbl && !matchedLabels.includes(lbl)) matchedLabels.push(lbl);
+        }
+      }
+      if (matchedLabels.length > 0) {
+        usedClapTextTower = true;
+        reasons.push(`语义命中 · ${matchedLabels.slice(0, 2).join('/')}`);
+        if (popSource === 'catalog_match') popSource = 'clap_vibe';
       }
     }
 

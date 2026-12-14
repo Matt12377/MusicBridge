@@ -106,7 +106,7 @@ test('点击本地音乐模块打开总览页并常驻展开二级菜单（含 7
   const channels = f.byClass('sidebar-inline-channel')
   assert.deepEqual(
     channels.map(c => c.props['data-inline-channel']),
-    ['hk-tw-pop', 'cantopop', 'mandopop', 'jp-kr', 'western', 'live-audiophile', 'golden-8090'],
+    ['hk-tw-pop', 'cantopop', 'mandopop', 'jp-kr', 'western', 'live-audiophile', 'golden-8090', 'classical', 'jazz', 'instrumental', 'late-night'],
   )
 
   // 鼠标移出侧栏后保持展开不缩回
