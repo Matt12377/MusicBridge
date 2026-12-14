@@ -225,6 +225,7 @@ export class MusicAnalysisService {
   private cachedOverviewBase: MusicAnalysisOverview | null = null;
   private cachedOverviewAtMs = 0;
   private cachedSemanticLookup: SemanticInsightLookup | null = null;
+  private cachedAcousticRelPaths: { sqlitePath: string; bySourceId: Map<string, string> } | null = null;
   private lastProgressEmitMs = 0;
   private job: MusicAnalysisJobStatus = {
     kind: 'idle',
@@ -820,6 +821,7 @@ export class MusicAnalysisService {
       }
 
       this.cachedSemanticLookup = null;
+      this.cachedAcousticRelPaths = null;
       this.onMutated?.();
       this.job.status = this.stopRequested ? 'stopped' : 'completed';
       this.job.processed = this.stopRequested ? this.job.processed : bundle.trackCount;
@@ -1108,6 +1110,33 @@ export class MusicAnalysisService {
     };
   }
 
+  private getAcousticRelativePaths(): ReadonlyMap<string, string> {
+    const bundle = this.resolveAcousticBundle();
+    if (!bundle) return new Map();
+    if (this.cachedAcousticRelPaths?.sqlitePath === bundle.sqlitePath) {
+      return this.cachedAcousticRelPaths.bySourceId;
+    }
+    const bySourceId = new Map<string, string>();
+    let srcDb: DatabaseSync | undefined;
+    try {
+      srcDb = new DatabaseSync(bundle.sqlitePath, { readOnly: true });
+      const rows = srcDb
+        .prepare('SELECT source_entity_id, relative_path FROM acoustic_tracks WHERE relative_path IS NOT NULL AND is_cue_segment = 0')
+        .all() as Array<{ source_entity_id?: string; relative_path?: string }>;
+      for (const r of rows) {
+        if (typeof r.source_entity_id === 'string' && r.source_entity_id && typeof r.relative_path === 'string' && r.relative_path) {
+          bySourceId.set(r.source_entity_id, r.relative_path);
+        }
+      }
+      this.cachedAcousticRelPaths = { sqlitePath: bundle.sqlitePath, bySourceId };
+    } catch {
+      return new Map();
+    } finally {
+      try { srcDb?.close(); } catch { /* ignore */ }
+    }
+    return bySourceId;
+  }
+
   getTrackIdsForSemanticTag(tag: string): ReadonlySet<string> {
     const clean = tag.trim();
     if (!clean) return new Set();
@@ -1115,6 +1144,32 @@ export class MusicAnalysisService {
       .prepare('SELECT source_entity_id FROM track_semantic_tag_index WHERE tag = ?')
       .all(clean) as Array<{ source_entity_id: string }>;
     return new Set(rows.map((r) => String(r.source_entity_id)));
+  }
+
+  /**
+   * 返回某声学标签对应的两套精确匹配键：
+   * - sourceEntityIds：同机直连 UUID 精确命中；
+   * - relativePaths：跨机迁移声学索引（如 M5 Ultra → M2 Max 重建曲库 UUID 后）按原始相对路径 NFC 精确对齐。
+   */
+  getSemanticTagMatchCriteria(tag: string): {
+    sourceEntityIds: ReadonlySet<string>;
+    relativePaths: ReadonlySet<string>;
+  } {
+    const sourceEntityIds = this.getTrackIdsForSemanticTag(tag);
+    const relativePaths = new Set<string>();
+    if (sourceEntityIds.size > 0) {
+      const relMap = this.getAcousticRelativePaths();
+      if (relMap.size > 0) {
+        for (const sid of sourceEntityIds) {
+          const rel = relMap.get(sid);
+          if (!rel) continue;
+          relativePaths.add(rel);
+          const nfc = rel.normalize('NFC');
+          if (nfc !== rel) relativePaths.add(nfc);
+        }
+      }
+    }
+    return { sourceEntityIds, relativePaths };
   }
 
   getTrackInsight(req: { sourceEntityId?: string; recordingId?: string }): MusicAnalysisTrackInsight | null {

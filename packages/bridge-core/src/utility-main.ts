@@ -725,15 +725,18 @@ async function dispatch(
       const p = request.payload as IpcCommandPayloads['libraryGovernance.listTracksByFacet'];
       await runtime.libraryGovernance.prepareGenreBrowser();
       const semanticTag = p.semanticTag?.trim() || undefined;
-      const semanticTrackIds = semanticTag
-        ? (runtime.musicAnalysis ? runtime.musicAnalysis.getTrackIdsForSemanticTag(semanticTag) : new Set<string>())
+      const semanticMatch = semanticTag
+        ? (runtime.musicAnalysis
+          ? runtime.musicAnalysis.getSemanticTagMatchCriteria(semanticTag)
+          : { sourceEntityIds: new Set<string>(), relativePaths: new Set<string>() })
         : undefined;
       return runtime.libraryGovernance.listTracksByFacet({
         language: p.language,
         primaryGenre: p.primaryGenre,
         subGenre: p.subGenre,
         semanticTag,
-        semanticTrackIds,
+        semanticTrackIds: semanticMatch?.sourceEntityIds,
+        semanticRelativePaths: semanticMatch?.relativePaths,
         query: p.query,
         offset: p.offset,
         limit: p.limit,

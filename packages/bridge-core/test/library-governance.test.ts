@@ -2138,3 +2138,62 @@ test('Mousa 7.3.7: getHealthReportAsync 协同时间片让出事件循环（保�
   assert.equal(staleHit.totalTracks, 2000);
   assert.equal(internal.cachedSnapshot.computedAt, 1, '播放期间即使快照超过 TTL，非强刷也应直接返回 stale 缓存而不触发冷重建');
 });
+
+test('listTracksByFacet matches semanticTag across migrated machines via semanticRelativePaths when UUIDs differ', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-gov-semrel-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const colPath = path.join(tmp, 'collection.v1.sqlite');
+  const govPath = path.join(tmp, 'library-governance.v1.sqlite');
+
+  const colDb = new DatabaseSync(colPath);
+  colDb.exec(`
+    CREATE TABLE source_roots (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_roots (id TEXT PRIMARY KEY, source_root_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, source_root_id TEXT NOT NULL, relative TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_observations (id TEXT PRIMARY KEY, track_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_catalog_overrides (track_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE local_cue_sources (id TEXT PRIMARY KEY, sidecar_id TEXT NOT NULL, library_root_id TEXT NOT NULL, relative TEXT NOT NULL, batch_id TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE local_cue_tracks (snapshot_id TEXT NOT NULL, ordinal INTEGER NOT NULL, asset_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(snapshot_id, ordinal));
+  `);
+  colDb.prepare('INSERT INTO source_roots VALUES (?, ?)').run('sr-1', JSON.stringify({ path: tmp, label: '华语' }));
+  colDb.prepare('INSERT INTO local_catalog_roots VALUES (?, ?, ?)').run('r-1', 'sr-1', JSON.stringify({ label: '华语' }));
+  const add = (id: string, aid: string, rel: string, title: string, artist: string) => {
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?, ?, ?, ?)').run(aid, 'r-1', 'sr-1', rel, '{}');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run(id, aid, '{}');
+    colDb.prepare('INSERT INTO local_catalog_observations VALUES (?, ?, ?)').run(`o-${id}`, id, JSON.stringify({
+      fields: { title, artist, album: '精选', genre: 'Pop' },
+    }));
+  };
+  add('m2-track-1', 'a-1', '张国荣/2001-FOREVER/01-心跳呼吸正常.flac', '心跳呼吸正常', '张国荣');
+  add('m2-track-2', 'a-2', '王菲/1994-天空/01-天空.flac', '天空', '王菲');
+  colDb.close();
+
+  const store = new LibraryGovernanceStore(govPath);
+  t.after(() => store.close());
+  const svc = new LibraryGovernanceService({ collectionDbPath: colPath, store });
+  t.after(() => svc.shutdown());
+  svc.batchSetGenreLanguage({ trackIds: ['m2-track-1', 'm2-track-2'], language: 'zh-yue', primaryGenre: 'pop' });
+
+  // 模拟从另一台 Mac 迁移的声学索引：UUID 完全不同，仅 relativePath 相同
+  const page = svc.listTracksByFacet({
+    language: 'zh-yue',
+    primaryGenre: 'pop',
+    semanticTag: 'late_night',
+    semanticTrackIds: new Set(['m5-old-uuid-1']),
+    semanticRelativePaths: new Set(['张国荣/2001-FOREVER/01-心跳呼吸正常.flac']),
+  });
+  assert.equal(page.total, 1);
+  assert.equal(page.items[0]?.trackId, 'm2-track-1');
+
+  // 直连同机 UUID 仍可精确命中
+  const direct = svc.listTracksByFacet({
+    language: 'zh-yue',
+    primaryGenre: 'pop',
+    semanticTag: 'female_vocal',
+    semanticTrackIds: new Set(['m2-track-2']),
+    semanticRelativePaths: new Set(),
+  });
+  assert.equal(direct.total, 1);
+  assert.equal(direct.items[0]?.trackId, 'm2-track-2');
+});
