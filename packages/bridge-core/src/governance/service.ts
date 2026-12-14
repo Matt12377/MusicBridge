@@ -7209,6 +7209,8 @@ export class LibraryGovernanceService {
     language?: string | undefined;
     primaryGenre?: string | undefined;
     subGenre?: string | undefined;
+    semanticTag?: string | undefined;
+    semanticTrackIds?: ReadonlySet<string> | undefined;
     query?: string | undefined;
     offset?: number | undefined;
     limit?: number | undefined;
@@ -7216,7 +7218,7 @@ export class LibraryGovernanceService {
     const projection=this.currentProjection();
     const snap=projection;
     const overlays=projection.overlays;
-    const key=JSON.stringify([input.language,input.primaryGenre,input.subGenre,input.query]);
+    const key=JSON.stringify([input.language,input.primaryGenre,input.subGenre,input.semanticTag,input.query]);
     const offset=Math.max(0,input.offset??0), limit=Math.max(1,Math.min(200,input.limit??50));
     const materialize = (page:NonNullable<GenreView['page']>): LibraryGovernanceFacetTrackPage => {
       const tracks=page.tracks.slice(offset,offset+limit);
@@ -7262,6 +7264,7 @@ export class LibraryGovernanceService {
       if (input.language && eff.language !== input.language) continue;
       if (input.primaryGenre === 'unclassified' ? !!eff.primaryGenre : input.primaryGenre && eff.primaryGenre !== input.primaryGenre) continue;
       if (input.subGenre && !eff.subGenres.includes(input.subGenre)) continue;
+      if (input.semanticTrackIds && !input.semanticTrackIds.has(t.trackId)) continue;
 
       const title = ov?.title ?? t.rawTitle ?? path.basename(t.relative);
       const artist = ov?.canonicalArtist ?? ov?.artist ?? t.rawArtist ?? '未知艺人';

@@ -181,3 +181,55 @@ test('createBrowseIpcReader 仅对 LIBRARY_READ_COMMANDS 传递读取取消协�
     { command: 'library.playlists', hasRead: true },
   ]);
 });
+
+test('kind=explore 同时叠加语种、流派、子流派与声学标签，并返回三轴维度列表', async () => {
+  const captured: unknown[] = [];
+  const read = (async (command: string, payload: unknown) => {
+    if (command === 'libraryGovernance.getGenreFacets') {
+      return {
+        languages: [{ code: 'zh-yue', label: '粤语', trackCount: 420 }],
+        genres: [{ code: 'pop', label: '流行', trackCount: 800, subGenres: [{ code: 'ballad', label: '抒情', trackCount: 300 }] }],
+        updatedAt: Date.now(),
+      };
+    }
+    if (command === 'musicAnalysis.getOverview') {
+      return { tagBuckets: [{ tag: 'late-night', label: '深夜静听', count: 500 }, { tag: 'empty-tag', label: '空', count: 0 }] };
+    }
+    if (command === 'libraryGovernance.listTracksByFacet') {
+      captured.push(payload);
+      return {
+        total: 1,
+        revision: 'explore-rev-1',
+        items: [{
+          trackId: 't-100', title: '当年情', artist: '陈洁丽', album: '醉花荫',
+          editionLabel: '香港首版', audioFormat: 'FLAC',
+        }],
+      };
+    }
+    throw new Error('unexpected command ' + command);
+  }) as Parameters<typeof browseListening>[1];
+
+  const page = await browseListening(new Map([
+    ['kind', 'explore'],
+    ['language', 'zh-yue'],
+    ['genre', 'pop'],
+    ['sub', 'ballad'],
+    ['tag', 'late-night'],
+    ['q', '当年'],
+  ]), read);
+
+  assert.deepEqual(captured[0], {
+    offset: 0,
+    limit: 60,
+    language: 'zh-yue',
+    primaryGenre: 'pop',
+    subGenre: 'ballad',
+    semanticTag: 'late-night',
+    query: '当年',
+  });
+  assert.equal(page.total, 1);
+  assert.equal(page.languages?.length, 1);
+  assert.equal(page.genres?.length, 1);
+  assert.deepEqual(page.semanticTags, [{ code: 'late-night', label: '深夜静听', trackCount: 500 }]);
+  assert.equal(page.rows[0]?.version, '香港首版');
+});

@@ -122,31 +122,58 @@ export async function browseListening(query: ReadonlyMap<string, string>, read: 
       }),
     };
   }
-  if (kind === 'genres') {
-    const language = query.get('language') || undefined, primaryGenre = query.get('genre') || undefined, subGenre = query.get('sub') || undefined;
-    if ([language, primaryGenre, subGenre].some(value => value && value.length > 100)) return invalid();
+  if (kind === 'explore' || kind === 'genres') {
+    const language = query.get('language') || undefined;
+    const primaryGenre = query.get('genre') || undefined;
+    const subGenre = query.get('sub') || undefined;
+    const semanticTag = (query.get('tag') || (kind === 'explore' ? query.get('type') : '') || '').trim() || undefined;
+    if ([language, primaryGenre, subGenre, semanticTag].some(value => value && value.length > 100)) return invalid();
     const filters = { ...(language ? { language } : {}), ...(primaryGenre ? { primaryGenre } : {}) };
-    const facets = await read('libraryGovernance.getGenreFacets', filters);
+    const [facets, semanticOverview] = await Promise.all([
+      read('libraryGovernance.getGenreFacets', filters),
+      kind === 'explore'
+        ? read('musicAnalysis.getOverview', {}).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const semanticTags = semanticOverview
+      ? semanticOverview.tagBuckets.filter(b => b.count > 0).map(b => ({ code: b.tag, label: b.label, trackCount: b.count }))
+      : undefined;
     try {
-      const result = await read('libraryGovernance.listTracksByFacet', { ...page, ...filters, ...(subGenre ? { subGenre } : {}), ...(q ? { query: q } : {}) });
+      const result = await read('libraryGovernance.listTracksByFacet', {
+        ...page,
+        ...filters,
+        ...(subGenre ? { subGenre } : {}),
+        ...(semanticTag ? { semanticTag } : {}),
+        ...(q ? { query: q } : {}),
+      });
       return {
-        title: '流派与语种',
+        title: kind === 'explore' ? '电台与风格' : '流派与语种',
         total: result.total,
         next: offset + result.items.length < result.total ? offset + result.items.length : null,
         languages: [...facets.languages],
         genres: [...facets.genres],
+        ...(semanticTags ? { semanticTags } : {}),
         revision: result.revision,
-        rows: result.items.map(t => ({ source: 'local', id: t.trackId, title: t.title, artist: t.artist, album: t.album, format: t.audioFormat })),
+        rows: result.items.map(t => ({
+          source: 'local',
+          id: t.trackId,
+          title: t.title,
+          artist: t.artist,
+          album: t.album,
+          ...(t.editionLabel ? { version: t.editionLabel } : {}),
+          format: t.audioFormat,
+        })),
       };
     } catch (error) {
-      if (offset === 0 && (facets.languages.length > 0 || facets.genres.length > 0)) {
+      if (offset === 0 && (facets.languages.length > 0 || facets.genres.length > 0 || (semanticTags?.length ?? 0) > 0)) {
         return {
-          title: '流派与语种',
+          title: kind === 'explore' ? '电台与风格' : '流派与语种',
           total: 0,
           next: null,
           languages: [...facets.languages],
           genres: [...facets.genres],
-          conditions: ['流派索引正在刷新，请稍后重试或点选具体语种/流派。'],
+          ...(semanticTags ? { semanticTags } : {}),
+          conditions: ['曲库索引正在刷新，请稍后重试或点选具体条件。'],
           rows: [],
         };
       }

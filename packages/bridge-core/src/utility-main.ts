@@ -724,10 +724,16 @@ async function dispatch(
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.listTracksByFacet'];
       await runtime.libraryGovernance.prepareGenreBrowser();
+      const semanticTag = p.semanticTag?.trim() || undefined;
+      const semanticTrackIds = semanticTag
+        ? (runtime.musicAnalysis ? runtime.musicAnalysis.getTrackIdsForSemanticTag(semanticTag) : new Set<string>())
+        : undefined;
       return runtime.libraryGovernance.listTracksByFacet({
         language: p.language,
         primaryGenre: p.primaryGenre,
         subGenre: p.subGenre,
+        semanticTag,
+        semanticTrackIds,
         query: p.query,
         offset: p.offset,
         limit: p.limit,

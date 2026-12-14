@@ -1108,6 +1108,15 @@ export class MusicAnalysisService {
     };
   }
 
+  getTrackIdsForSemanticTag(tag: string): ReadonlySet<string> {
+    const clean = tag.trim();
+    if (!clean) return new Set();
+    const rows = this.db
+      .prepare('SELECT source_entity_id FROM track_semantic_tag_index WHERE tag = ?')
+      .all(clean) as Array<{ source_entity_id: string }>;
+    return new Set(rows.map((r) => String(r.source_entity_id)));
+  }
+
   getTrackInsight(req: { sourceEntityId?: string; recordingId?: string }): MusicAnalysisTrackInsight | null {
     const row = req.sourceEntityId
       ? (this.db.prepare('SELECT * FROM track_music_analysis WHERE source_entity_id = ? LIMIT 1').get(req.sourceEntityId) as Record<string, unknown> | undefined)

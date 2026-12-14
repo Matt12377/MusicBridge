@@ -716,6 +716,7 @@ export interface LibraryGovernanceCommandPayloads {
     language?: string;
     primaryGenre?: string;
     subGenre?: string;
+    semanticTag?: string;
     query?: string;
     offset?: number;
     limit?: number;
@@ -999,6 +1000,7 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
       return isOptionalString(payload.language, 40)
         && isOptionalString(payload.primaryGenre, 64)
         && isOptionalString(payload.subGenre, 64)
+        && isOptionalString(payload.semanticTag, 100)
         && isOptionalString(payload.query, 200)
         && isOptionalNonNegInt(payload.offset)
         && (payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 200));
