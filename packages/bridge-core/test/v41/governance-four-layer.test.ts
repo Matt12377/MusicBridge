@@ -527,3 +527,166 @@ test('7.6.2：只读投影器跳过 lyrics_overrides WAL 写入不重载 + 乱�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('7.6.3：Mariah Carey #1\'s / #1 to Infinity / 客串多艺人 / 单字标题 / 别名多版本全链路折叠与版本徽标', async t => {
+  const dir = tmpDir('mb-gov-763-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  t.after(() => store.close());
+  const projector = new GovernanceOverlayProjector(store);
+  const rootId = uid(950);
+
+  // 1. Mariah Carey #1's (3版含客串/复合主艺人) vs Destiny's Child #1's (必须独立)
+  const albums: LocalAlbumSummary[] = [
+    makeAlbum({ id: 'mc-1s-1', rootId, title: "#1's", artists: ['Mariah Carey'], trackCount: 17, audioFormats: ['flac'], artworkAvailable: true }),
+    makeAlbum({ id: 'mc-1s-2', rootId, title: "#1's", artists: ['Jermaine Dupri、Mariah Carey', 'Mariah Carey'], trackCount: 19, audioFormats: ['wav'], artworkAvailable: true }),
+    makeAlbum({ id: 'mc-1s-3', rootId, title: "#1's", artists: ['JD', 'Mariah Carey'], trackCount: 19, audioFormats: ['flac'], artworkAvailable: false }),
+    makeAlbum({ id: 'dc-1s-1', rootId, title: "#1's", artists: ["Destiny's Child"], trackCount: 16, audioFormats: ['flac'], artworkAvailable: true }),
+    // #1 to Infinity (4版含 U.S Version + 中文译名括注 + Explicit + 日版)
+    makeAlbum({ id: 'mc-inf-1', rootId, title: '#1 to Infinity', artists: ['Mariah Carey'], trackCount: 18, audioFormats: ['flac'], artworkAvailable: true }),
+    makeAlbum({ id: 'mc-inf-2', rootId, title: '#1 to Infinity (U.S Version) (1到无限)', artists: ['Mariah Carey'], trackCount: 18, audioFormats: ['wav'], artworkAvailable: true }),
+    makeAlbum({ id: 'mc-inf-3', rootId, title: '#1 to Infinity (Explicit)', artists: ['Mariah Carey'], trackCount: 18, audioFormats: ['flac'], artworkAvailable: true }),
+    makeAlbum({ id: 'mc-inf-4', rootId, title: '#1 to Infinity [日本首版]', artists: ['Mariah'], trackCount: 19, audioFormats: ['flac'], artworkAvailable: true }),
+    // #Beautiful / Caution / 1-char title Beatles "1" / typo alias Taylo Swift
+    makeAlbum({ id: 'mc-beau-1', rootId, title: '#Beautiful', artists: ['Mariah Carey'], trackCount: 2, audioFormats: ['flac'] }),
+    makeAlbum({ id: 'mc-beau-2', rootId, title: '#Beautiful (feat. Miguel) - Single', artists: ['Mariah Carey'], trackCount: 1, audioFormats: ['m4a'] }),
+    makeAlbum({ id: 'mc-caut-1', rootId, title: 'Caution', artists: ['Mariah Carey'], trackCount: 10, audioFormats: ['flac'] }),
+    makeAlbum({ id: 'mc-caut-2', rootId, title: 'Caution (Explicit)', artists: ['Mariah Carey'], trackCount: 10, audioFormats: ['wav'] }),
+    makeAlbum({ id: 'bt-1-a', rootId, title: '1', artists: ['The Beatles'], trackCount: 27, audioFormats: ['flac'] }),
+    makeAlbum({ id: 'bt-1-b', rootId, title: '1 (Remastered)', artists: ['Beatles'], trackCount: 27, audioFormats: ['wav'] }),
+    makeAlbum({ id: 'bt-1-c', rootId, title: '1', artists: ['The Beatles(披头士)'], trackCount: 27, audioFormats: ['flac'] }),
+    makeAlbum({ id: 'ts-1989-a', rootId, title: '1989', artists: ['Taylor Swift'], trackCount: 13, audioFormats: ['flac'] }),
+    makeAlbum({ id: 'ts-1989-b', rootId, title: '1989 (Deluxe)', artists: ['Taylo Swift'], trackCount: 16, audioFormats: ['wav'] }),
+  ];
+
+  const folded = foldAlbumsIntoWorks(albums, {
+    foldMultiEditions: true,
+    includeWholeDiscBackups: false,
+    includeEmptyAlbums: false,
+    canonicalizeArtist: name => projector.canonicalizeArtistName(name),
+  });
+  assert.equal(folded.works.length, 7, '17 个原始多版本条目应精准折叠为 7 个独立作品');
+  const workMc1s = folded.workByAlbumKey.get(`${rootId}\0mc-1s-1`);
+  const workDc1s = folded.workByAlbumKey.get(`${rootId}\0dc-1s-1`);
+  const workInf = folded.workByAlbumKey.get(`${rootId}\0mc-inf-1`);
+  const workBeau = folded.workByAlbumKey.get(`${rootId}\0mc-beau-1`);
+  const workCaut = folded.workByAlbumKey.get(`${rootId}\0mc-caut-1`);
+  const workBeatles1 = folded.workByAlbumKey.get(`${rootId}\0bt-1-a`);
+  const work1989 = folded.workByAlbumKey.get(`${rootId}\0ts-1989-a`);
+  assert.equal(workMc1s?.editionCount, 3, 'Mariah Carey #1\'s 3版（含 JD 与复合主艺人）应折为 1 张');
+  assert.equal(workDc1s?.editionCount, 1, 'Destiny\'s Child #1\'s 绝不可与 Mariah Carey 混折');
+  assert.notEqual(workMc1s?.workKey, workDc1s?.workKey);
+  assert.equal(workInf?.editionCount, 4, '#1 to Infinity 4版（含 U.S Version + 中文译名 + Explicit + Mariah 别名）应折为 1 张');
+  assert.equal(workBeau?.editionCount, 2, '#Beautiful (feat. Miguel) - Single 应折入 #Beautiful');
+  assert.equal(workCaut?.editionCount, 2, 'Caution (Explicit) 应折入 Caution');
+  assert.equal(workBeatles1?.editionCount, 3, 'The Beatles / Beatles / The Beatles(披头士) 单字专辑《1》应折为 1 张');
+  assert.equal(work1989?.editionCount, 2, 'Taylo Swift / Taylor Swift 1989 应折为 1 张');
+
+  // 2. local-artist-search.ts：空查询封面墙与艺人主页自动折叠；非空搜索保持原始版本供版本切换器使用
+  const mkAlbumRow = (idx: number, id: string, title: string, albumArtists: string[], trackArtist = albumArtists[0]!) => {
+    const tid = uid(9500 + idx);
+    const summary: LocalAlbumSummary = makeAlbum({
+      id, rootId, title, artists: albumArtists, trackCount: 18, representativeTrackId: tid, audioFormats: ['flac'],
+    });
+    return {
+      album: summary,
+      groupHash: 'c'.repeat(64),
+      artworkSourceRevision: 'd'.repeat(64),
+      member: {
+        fact: {
+          relative: `${albumArtists[0]}/${title}-${idx}/01 Song.flac`,
+          summary: {
+            track: { id: tid, assetId: uid(19500 + idx), selectionRevision: '1', segment: null },
+            asset: { id: uid(19500 + idx), libraryRootId: rootId, sourceRootId: uid(9901), rootRevision: '1', fileRevision: '1', locationRevision: '1', sampleFrames: null, timebaseHz: null },
+            metadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0], albumArtists },
+            versionTokens: [],
+          },
+          rawMetadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0], albumArtists },
+          hasArtwork: true,
+          artworkRevision: '1',
+          artworkState: 'available' as const,
+        },
+        editionLink: null,
+        disc: 1,
+        trackNumber: 1,
+        sequence: 1,
+        statuses: ['has-artwork' as const],
+      },
+    };
+  };
+  const catalogRows = [
+    mkAlbumRow(1, `directory-${'1'.padStart(64, '0')}`, "#1's", ['Mariah Carey']),
+    mkAlbumRow(2, `directory-${'2'.padStart(64, '0')}`, "#1's", ['JD', 'Mariah Carey']),
+    mkAlbumRow(3, `directory-${'3'.padStart(64, '0')}`, "#1's", ["Destiny's Child"]),
+    mkAlbumRow(4, `directory-${'4'.padStart(64, '0')}`, '#1 to Infinity', ['Mariah Carey']),
+    mkAlbumRow(5, `directory-${'5'.padStart(64, '0')}`, '#1 to Infinity (U.S Version) (1到无限)', ['Mariah Carey']),
+  ];
+  const groupRows = catalogRows.map(r => ({ ...r, member: null }));
+  const searchSvc = createLocalArtistSearchService({
+    directory: null,
+    collection: { localCatalog: { privateArtistSearchChanges: () => ({ highWater: 1, rebuild: true, trackIds: [] }) } as never },
+    localAlbums: {
+      privateMobile: {
+        refresh: async () => {},
+        revision: () => 'rev-763',
+        read: async q => ({ revision: 'rev-763', total: (q.kind === 'groups' ? groupRows : catalogRows).length, items: (q.kind === 'groups' ? groupRows : catalogRows).slice(q.offset, q.offset + q.limit) }),
+        current: q => ({ revision: 'rev-763', total: (q.kind === 'groups' ? groupRows : catalogRows).length, items: (q.kind === 'groups' ? groupRows : catalogRows).slice(q.offset, q.offset + q.limit) }),
+      },
+    },
+    governanceProjector: projector,
+    assertCurrent() {},
+  });
+  t.after(() => searchSvc.close());
+
+  const wallRes = await searchSvc.search({ query: '', offset: 0, limit: 20 });
+  assert.equal(wallRes.albums.total, 3, '空查询专辑墙必须返回折叠后的 3 张作品（Mariah #1\'s + Mariah #1 to Infinity + Destiny\'s Child #1\'s）');
+
+  const mcAlbums = await searchSvc.queryArtistAlbums({ artistId: localArtistId('Mariah Carey'), relation: 'albums', offset: 0, limit: 20 });
+  assert.equal(mcAlbums.total, 2, 'Mariah Carey 艺人主页必须折叠为 2 张作品而非 4 张平铺');
+
+  const rawSearch = await searchSvc.search({ query: '#1', offset: 0, limit: 20 });
+  assert.equal(rawSearch.albums.total, 5, '带查询词搜索保持原始 5 张发行以便版本切换器检索所有版本');
+
+  // 3. local-album-projection.ts selected() 也要透出「· N版」多版本徽标
+  const { createMobileLocalAlbumProjection } = await import('../../src/mobile/local-album-projection.js');
+  const { mobileAlbumId, mobileGroupHash } = await import('../../src/mobile/local-album-identity.js');
+  const datasetId = uid(951);
+  const projGroupRows = groupRows.map(row => ({
+    ...row,
+    groupHash: mobileGroupHash(row.album.rootId, row.album.id),
+  }));
+  const proj = createMobileLocalAlbumProjection({
+    collection: { readonlySnapshotStamp: () => 'stamp-763', localScan: {} } as never,
+    datasetId,
+    ownerEpoch: uid(952),
+    assertCurrent() {},
+    governanceProjector: projector,
+    localAlbums: {
+      privateMobile: {
+        refresh: async () => {},
+        revision: () => 'rev-763',
+        read: async q => {
+          const filtered = projGroupRows.filter(r => (!q.rootId || r.album.rootId === q.rootId) && (!q.albumKey || r.album.id === q.albumKey));
+          return { revision: 'rev-763', total: filtered.length, items: filtered.slice(q.offset, q.offset + q.limit) };
+        },
+        current: q => {
+          const filtered = projGroupRows.filter(r => (!q.rootId || r.album.rootId === q.rootId) && (!q.albumKey || r.album.id === q.albumKey));
+          return { revision: 'rev-763', total: filtered.length, items: filtered.slice(q.offset, q.offset + q.limit) };
+        },
+        allGroups: () => ({ revision: 'rev-763', total: projGroupRows.length, items: projGroupRows }),
+      },
+      getArtwork: async () => { throw new Error('unused'); },
+    },
+  });
+  const selectedPage = await proj.selected({
+    kind: 'albums',
+    serverId: uid(953),
+    sourceRevision: 'rev-763',
+    ids: [
+      mobileAlbumId(datasetId, rootId, `directory-${'1'.padStart(64, '0')}`),
+      mobileAlbumId(datasetId, rootId, `directory-${'4'.padStart(64, '0')}`),
+    ],
+  });
+  assert.equal((selectedPage.items[0] as { editionLabel: string }).editionLabel, '2 个版本', 'selected() 应透出 Mariah #1\'s 的多版本徽标');
+  assert.equal((selectedPage.items[1] as { editionLabel: string }).editionLabel, '2 个版本', 'selected() 应透出 #1 to Infinity 的多版本徽标');
+});

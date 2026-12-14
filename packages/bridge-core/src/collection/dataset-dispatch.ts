@@ -22,6 +22,7 @@ import { isDatasetCommand } from './dataset-owner-protocol.js';
 import type { DatasetServices } from './dataset-services.js';
 import { isLocalAlbumOwnerReadRequest, type LocalAlbumOwnerPublicReadRequest, type LocalAlbumOwnerReadResult } from './local-album-browser/owner-protocol.js';
 import { projectLocalAlbumArtworkReply } from './local-album-browser/artwork-reply.js';
+import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
 
 export type DatasetDispatchTarget = Partial<DatasetServices>;
 
@@ -330,11 +331,20 @@ async function dispatchDataset(runtime: DatasetDispatchTarget, request: IpcReque
               }
             }
             if (mergedItems.length > projected.items.length) {
+              const finalMerged = payload.relation === 'albums'
+                ? foldAlbumsIntoWorks(mergedItems, {
+                  foldMultiEditions: true,
+                  includeWholeDiscBackups: false,
+                  includeEmptyAlbums: false,
+                  canonicalizeArtist: name => gov.canonicalizeArtistName(name),
+                  isPinnedPrimary: item => gov.isPinnedPrimaryAlbum(item.rootId, item.sourceLabel),
+                }).works.map(work => work.primary)
+                : mergedItems;
               return {
                 ...projected,
-                total: Math.max(projected.total, mergedItems.length),
-                items: mergedItems.slice(0, payload.limit),
-                hasMore: projected.hasMore || mergedItems.length > payload.limit,
+                total: Math.max(projected.total, finalMerged.length),
+                items: finalMerged.slice(0, payload.limit),
+                hasMore: projected.hasMore || finalMerged.length > payload.limit,
               };
             }
           }

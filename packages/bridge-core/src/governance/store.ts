@@ -275,6 +275,14 @@ const BUILTIN_ARTIST_ALIASES: ReadonlyArray<[string, string]> = [
   ['いきものがかり', '生物股长'],
   ['生物股長', '生物股长'],
   ['ヨルシカ', 'Yorushika'],
+  ['Beatles', 'The Beatles'],
+  ['The Beatles(披头士)', 'The Beatles'],
+  ['Taylo Swift', 'Taylor Swift'],
+  ['Mariah', 'Mariah Carey'],
+  ['MARIAH CAREY', 'Mariah Carey'],
+  ['Lady GaGa', 'Lady Gaga'],
+  ['LADY GAGA', 'Lady Gaga'],
+  ['WestLife', 'Westlife'],
 ];
 
 /**

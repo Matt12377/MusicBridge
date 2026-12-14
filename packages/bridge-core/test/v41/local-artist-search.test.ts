@@ -587,10 +587,11 @@ test('治理别名扩展不破坏艺人精确置顶，且已分轨专辑在搜�
     '同目录整轨备份应排在全部可播分轨专辑之后',
   );
 
+  // 7.6.3 起艺人主页自动按作品折叠多版本并收纳同目录整轨备份，母带分轨版优先出列
   const artistAlbums = await service.queryArtistAlbums({ artistId: localArtistId('林俊杰'), relation: 'albums', offset: 0, limit: 10 });
   assert.deepEqual(
     artistAlbums.items.map(a => a.title),
-    ['第二天堂 [台湾版]', '第二天堂 [MASTER]', '2004-江南[内地版][WAV]', '2004-第二天堂[台湾版][WAV]'],
+    ['第二天堂 [MASTER]'],
   );
 });
 

@@ -190,7 +190,7 @@ export class GovernanceOverlayProjector {
     const tables = this.getTables();
     if (this.foldMark?.tables === tables) return this.foldMark.digest;
     const h = createHash('sha256');
-    h.update('fold-v1');
+    h.update('fold-v2');
     for (const dir of tables.pinnedPrimaryDirs) h.update(dir).update('\0');
     for (const [id, b] of tables.suppressedTracks) {
       h.update(id).update(':').update(b.sourceRole).update('\0');

@@ -459,6 +459,8 @@ export function createMobileLocalAlbumProjection(options: {
     const items: Array<MobileAlbum | MobileTrack> = [];
     try {
       if (request.kind === 'albums') {
+        const editionCountByKey = getFoldedMobileAlbums(initial)?.editionCountByKey;
+        const editionFor = (row: GroupHeader) => editionCountByKey?.get(`${row.album.rootId}\0${row.album.id}`);
         if (structure && request.ids.length > 1) {
           const uniqueIds = [...new Set(request.ids)];
           const HEADER_CONCURRENCY = 12;
@@ -480,7 +482,7 @@ export function createMobileLocalAlbumProjection(options: {
           check();
           for (const id of request.ids) {
             const value = headers.get(id) ?? await header(id);
-            const item = guarded(() => album(value.row, value.legacyEditionId));
+            const item = guarded(() => album(value.row, value.legacyEditionId, editionFor(value.row)));
             if (item.id !== id) return changed();
             retain(item); items.push(item);
           }
@@ -489,7 +491,7 @@ export function createMobileLocalAlbumProjection(options: {
             check();
             const id = request.ids[index]!;
             const value = await header(id); check();
-            const item = guarded(() => album(value.row, value.legacyEditionId));
+            const item = guarded(() => album(value.row, value.legacyEditionId, editionFor(value.row)));
             if (item.id !== id) return changed();
             retain(item); items.push(item);
             if (index + 1 < request.ids.length) await yieldOwner();

@@ -1,5 +1,6 @@
 import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
 import { isGarbledArtistCredit, sanitizeArtistCredit, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
+import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
@@ -90,7 +91,7 @@ export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
   localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
-  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack' | 'projectLocalAlbumSummary'>>;
+  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack' | 'projectLocalAlbumSummary' | 'isPinnedPrimaryAlbum' | 'foldingRevision'>>;
   assertCurrent(): void;
   withRefresh?(action: () => Promise<void>, mode: 'read' | 'prepare' | 'background'): Promise<void>;
 }) {
@@ -602,7 +603,17 @@ export function createLocalArtistSearchService(options: {
   const MAX_QUERY_CACHE = 256;
   let queryCacheRevision: string | null = null;
   const queryCache = new Map<string, unknown>();
-  function clearQueryCache(): void { queryCache.clear(); queryCacheRevision = null; }
+  let foldedWallCache: { key: string; items: readonly LocalAlbumSummary[] } | null = null;
+  let foldedArtistAlbumsCache: { key: string; byArtist: Map<string, readonly LocalAlbumSummary[]> } | null = null;
+  function clearQueryCache(): void {
+    queryCache.clear();
+    queryCacheRevision = null;
+    foldedWallCache = null;
+    foldedArtistAlbumsCache = null;
+  }
+  function foldCacheKey(revision: string): string {
+    return `${revision}:${governance?.foldingRevision?.() ?? ''}`;
+  }
   function cachedQuery<T>(revision: string, key: string, compute: () => T): T {
     if (queryCacheRevision !== revision) { queryCache.clear(); queryCacheRevision = revision; }
     const hit = queryCache.get(key);
@@ -646,8 +657,43 @@ export function createLocalArtistSearchService(options: {
       if (!isLocalArtistPage(result)) return fail('UNAVAILABLE'); return result;
     });
   }
+  function foldCatalogAlbums(items: readonly LocalAlbumSummary[]): LocalAlbumSummary[] {
+    if (!governance || items.length === 0) return [...items];
+    const folded = foldAlbumsIntoWorks(items, {
+      foldMultiEditions: true,
+      includeWholeDiscBackups: false,
+      includeEmptyAlbums: false,
+      canonicalizeArtist: name => governance.canonicalizeArtistName(name),
+      ...(governance.isPinnedPrimaryAlbum
+        ? { isPinnedPrimary: item => governance.isPinnedPrimaryAlbum!(item.rootId, item.sourceLabel) }
+        : {}),
+    });
+    return folded.works.map(work => work.primary);
+  }
   function findAlbums(request: ArtistQuery) {
     const { db, revision } = current();
+    const isBrowseWall = Boolean(governance) && request.query.trim() === '';
+    if (isBrowseWall) {
+      const fKey = foldCacheKey(revision);
+      let foldedAll: readonly LocalAlbumSummary[];
+      if (foldedWallCache && foldedWallCache.key === fKey) {
+        foldedAll = foldedWallCache.items;
+      } else {
+        const rows = db.prepare(`SELECT a.payload FROM albums a ORDER BY ${wholeDiscBackupOrder}json_extract(a.payload,'$.title'),a.id`).all();
+        const all: LocalAlbumSummary[] = [];
+        for (const row of rows) {
+          const album: unknown = JSON.parse(String(row.payload));
+          if (!isLocalAlbumSummary(album)) return fail('UNAVAILABLE');
+          all.push(album);
+        }
+        foldedAll = foldCatalogAlbums(all);
+        foldedWallCache = { key: fKey, items: foldedAll };
+      }
+      const items = foldedAll.slice(request.offset, request.offset + request.limit).map(item => structuredClone(item));
+      const result = { query: request.query, ...page(request.offset, request.limit, foldedAll.length, revision, items) };
+      options.localAlbums.rememberVisibleAlbums?.(result.items);
+      return result;
+    }
     const result = cachedQuery(revision, JSON.stringify(['albums', request.query, request.offset, request.limit]), () => {
       const where = searchWhere(request.query);
       const from = `FROM albums a JOIN documents d ON d.kind='album' AND d.id=a.id WHERE ${where.sql}`;
@@ -700,6 +746,27 @@ export function createLocalArtistSearchService(options: {
       const compute = (): LocalArtistAlbumsPage => {
         artistExists(db, request.artistId);
         const values = { artist: request.artistId, relation: request.relation }, from = 'FROM artist_albums r JOIN albums a ON a.id=r.album_id WHERE r.artist_id=@artist AND r.relation=@relation';
+        if (governance && request.relation === 'albums') {
+          const fKey = foldCacheKey(revision);
+          if (!foldedArtistAlbumsCache || foldedArtistAlbumsCache.key !== fKey) {
+            foldedArtistAlbumsCache = { key: fKey, byArtist: new Map() };
+          }
+          let foldedArtist = foldedArtistAlbumsCache.byArtist.get(request.artistId);
+          if (!foldedArtist) {
+            const allRows = db.prepare(`SELECT a.payload ${from} ORDER BY ${wholeDiscBackupOrder}json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id`).all(values);
+            const all = allRows.map(row => JSON.parse(String(row.payload)) as LocalAlbumSummary);
+            foldedArtist = foldCatalogAlbums(all);
+            if (foldedArtistAlbumsCache.byArtist.size >= MAX_QUERY_CACHE) {
+              const oldest = foldedArtistAlbumsCache.byArtist.keys().next().value;
+              if (oldest !== undefined) foldedArtistAlbumsCache.byArtist.delete(oldest);
+            }
+            foldedArtistAlbumsCache.byArtist.set(request.artistId, foldedArtist);
+          }
+          const items = foldedArtist.slice(request.offset, request.offset + request.limit).map(item => structuredClone(item));
+          const result = { ...request, ...page(request.offset, request.limit, foldedArtist.length, revision, items) };
+          if (!isLocalArtistAlbumsPage(result)) return fail('UNAVAILABLE');
+          return result;
+        }
         const rows = db.prepare(`SELECT a.payload, count(*) OVER() AS _total ${from} ORDER BY ${wholeDiscBackupOrder}json_extract(a.payload,'$.year') DESC,json_extract(a.payload,'$.title'),a.id LIMIT @limit OFFSET @offset`)
           .all({ ...values, limit: request.limit, offset: request.offset });
         const total = pagedTotal(db, rows, request.offset, from, values);
@@ -709,7 +776,7 @@ export function createLocalArtistSearchService(options: {
         return result;
       };
       const result = request.offset === 0 && request.limit <= 6
-        ? cachedQuery(revision, JSON.stringify(['artist-albums', request.artistId, request.relation, request.limit]), compute)
+        ? cachedQuery(revision, JSON.stringify(['artist-albums', request.artistId, request.relation, request.limit, governance?.foldingRevision?.() ?? '']), compute)
         : compute();
       options.localAlbums.rememberVisibleAlbums?.(result.items);
       return result;

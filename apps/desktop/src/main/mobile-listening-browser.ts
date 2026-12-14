@@ -74,7 +74,7 @@ export async function browseListening(query: ReadonlyMap<string, string>, read: 
     if (!parsed) return slice('发行版本', []);
     const artistHint = query.get('tag')?.trim() || undefined;
     const pureTitle = extractPureAlbumTitle(q, artistHint);
-    if (!pureTitle || pureTitle.length < 2) return slice('发行版本', []);
+    if (!pureTitle || pureTitle.length < 1) return slice('发行版本', []);
     try {
       const searched = await read('localArtist.search', { query: pureTitle, offset: 0, limit: 100 });
       const folded = foldAlbumsIntoWorks(searched.albums.items, {

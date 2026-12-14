@@ -5,11 +5,20 @@ import type { LocalAlbumSummary } from '@music-bridge/contracts';
  * 供 Mac 桌面专辑墙/艺人页、iOS 照片墙/专辑网格与治理批量引擎共用，确保双端折叠结果 100% 一致。
  */
 
-const EDITION_BRACKET_RE = /[\[(（【][^\]\)）】]*(?:版|首版|再版|复刻|引进|港版|台版|日版|美版|欧版|德版|韩版|英版|新马|新加坡|内地|台湾|香港|日本|西德|德国|法国|美国|韩国|英国|SACD|DSD|LP|黑胶|24[-/·]?(?:48|88\.?2|96|176\.?4|192)|16[-/·]?44|母带|母盘|直刻|HQCD|UHQCD|XRCD\d*|K2HD|LPCD\d*|SHM-?CD|Blu-?spec|AQCD|Remaster(?:ed)?|Deluxe|Expanded|Special|Anniversary|Edition|Bonus|WAV|FLAC|APE|DFF|DSF|AIFF|ALAC|Hi-?Res|MORA|HDTracks|MFSL|DCC|Analogue|珍藏|限量|编号|金碟|胶圈|银圈|透明圈|东芝|三洋|天龙|索尼|宝丽金|滚石|飞碟|华纳|新艺宝|百代|环球|华星|福茂|上华|海蝶|杰威尔|EMI|SONY|BMG|T113|1A1|1MM1|\d+\s*CD|CD\s*\d+|Disc\s*\d+|DSD\d*|24K|黑胶版)[^\]\)）】]*[\])）】]/giu;
-const TRAILING_FORMAT_RE = /(?:\s+(?:SACD|DSD\d*|K2HD|LPCD\d*|XRCD\d*|SHM-?SACD|SHM-?CD|U?HQCD|Blu-?spec(?:\s*CD\d*)?|AQCD|WAV|FLAC|APE|DSF|DFF|Hi-?Res|24[-/·]?(?:48|88\.?2|96|176\.?4|192)|24bit|16bit|Remaster(?:ed)?|Deluxe(?:\s+Edition)?|Expanded(?:\s+Edition)?|Special(?:\s+Edition)?|24K\s*(?:Gold|金碟)|日本版|香港版|台湾版|内地版|引进版|复刻版|限量版|珍藏版|首版|再版|黑胶版|母带版|原抓|无损|\d+\s*CD))+$/giu;
+const EDITION_BRACKET_RE = /[\[(（【][^\]\)）】]*(?:版|首版|再版|复刻|引进|港版|台版|日版|美版|欧版|德版|韩版|英版|新马|新加坡|内地|台湾|香港|日本|西德|德国|法国|美国|韩国|英国|SACD|DSD|LP|黑胶|24[-/·]?(?:48|88\.?2|96|176\.?4|192)|16[-/·]?44|母带|母盘|直刻|HQCD|UHQCD|XRCD\d*|K2HD|LPCD\d*|SHM-?CD|Blu-?spec|AQCD|Remaster(?:ed)?|\bMaster(?:ed|ing)?\b(?!\s+of\b)|Deluxe|Expanded|Special|Anniversary|Edition|Bonus|WAV|FLAC|APE|DFF|DSF|AIFF|ALAC|Hi-?Res|MORA|HDTracks|MFSL|DCC|Analogue|珍藏|限量|编号|金碟|胶圈|银圈|透明圈|东芝|三洋|天龙|索尼|宝丽金|滚石|飞碟|华纳|新艺宝|百代|环球|华星|福茂|上华|海蝶|杰威尔|EMI|SONY|BMG|T113|1A1|1MM1|\d+\s*CD|CD\s*\d+|Disc\s*\d+|DSD\d*|24K|黑胶版|Explicit|Clean|Version|Ver\.?|Single|Int'?l|International|Standard|Platinum|MC\d+|Exclusive|iTunes|U\.?S\.?|U\.?K\.?|Japanese|Import|Mono|Stereo|feat\.?|ft\.?)[^\]\)）】]*[\])）】]/giu;
+const TRAILING_FORMAT_RE = /(?:\s+(?:SACD|DSD\d*|K2HD|LPCD\d*|XRCD\d*|SHM-?SACD|SHM-?CD|U?HQCD|Blu-?spec(?:\s*CD\d*)?|AQCD|WAV|FLAC|APE|DSF|DFF|Hi-?Res|24[-/·]?(?:48|88\.?2|96|176\.?4|192)|24bit|16bit|Remaster(?:ed)?|Deluxe(?:\s+Edition)?|Expanded(?:\s+Edition)?|Special(?:\s+Edition)?|24K\s*(?:Gold|金碟)|日本版|香港版|台湾版|内地版|引进版|复刻版|限量版|珍藏版|首版|再版|黑胶版|母带版|原抓|无损|\d+\s*CD)|\s*[-–—]\s*Single)+$/giu;
+const TRAILING_ZH_TRANSLATION_RE = /\s*[(（][^()（）]*[\u4e00-\u9fff]{2,}[^()（）]*[)）]\s*$/u;
 const LEADING_YEAR_RE = /^\s*(?:19[5-9]\d|20[0-2]\d)(?:[.\-/]\d{1,2}(?:[.\-/]\d{1,2})?)?\s*[-–—._\s]+/u;
 const GENERIC_NON_FOLDABLE_RE = /^(?:greatest\s*hits?|best\s*of|the\s*best|the\s*essential|anthology|collection|singles?|live|unplugged|concert|精[选選]集?|金曲精[选選]?|新歌\+精[选選]|演唱[会會]|散落音频|根目录待处理记录|来源目录|untitled|unknown|album)$/iu;
 const YEAR_CONCERT_RE = /(?:19[5-9]\d|20[0-2]\d).*?(?:演唱[会會]|live|concert|tour)|(?:演唱[会會]|live|concert|tour).*?(?:19[5-9]\d|20[0-2]\d)/iu;
+const COMPOUND_ARTIST_SEP_RE = /[、;；,&＆/]|(?:\s+(?:feat\.?|ft\.?|with)\s+)/iu;
+const PROTECTED_BAND_KEYS = new Set(['小娟山谷里的居民']);
+const BUILTIN_WORK_ARTIST_ALIASES: Readonly<Record<string, string>> = {
+  beatles: 'The Beatles',
+  thebeatles披头士: 'The Beatles',
+  tayloswift: 'Taylor Swift',
+  mariah: 'Mariah Carey',
+};
 
 const TRAD_TO_SIMP: ReadonlyArray<[RegExp, string]> = [
   [/紀錄/gu, '记录'], [/記錄/gu, '记录'], [/精選/gu, '精选'], [/選輯/gu, '选集'], [/选辑/gu, '选集'],
@@ -41,22 +50,42 @@ export function extractPureAlbumTitle(rawTitle: string, primaryArtist?: string):
   text = text.replace(/[《》〈〉「」『』]/gu, ' ');
   // 保留年份演唱会的核心年份以免把不同年份演唱会（如 1987 演唱会 vs 1989 演唱会）误折成一张
   const keepConcertYear = YEAR_CONCERT_RE.test(text);
-  if (!keepConcertYear) {
-    text = text.replace(LEADING_YEAR_RE, '');
-  }
-  if (primaryArtist) {
-    const escaped = primaryArtist.trim().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    if (escaped.length >= 2) {
-      text = text.replace(new RegExp(`^${escaped}\\s*[-–—._·:：\\s]+`, 'iu'), '');
+  const stripEditionSuffixes = (input: string): string => {
+    let cur = input.trim();
+    let prev = '';
+    for (let i = 0; i < 4 && cur !== prev; i++) {
+      prev = cur;
+      cur = cur.replace(EDITION_BRACKET_RE, ' ').replace(TRAILING_FORMAT_RE, '').trim();
+      // 纯英文标题后紧跟中文译名括号（如 `#1 to Infinity (1到无限)`、`The Remixes:Chapter II (混音精选：第二章)`）
+      const zhMatch = TRAILING_ZH_TRANSLATION_RE.exec(cur);
+      if (zhMatch) {
+        const prefix = cur.slice(0, zhMatch.index).trim();
+        if (/[A-Za-z]{2,}/u.test(prefix) && !/[\u4e00-\u9fff]/u.test(prefix)) {
+          cur = prefix;
+        }
+      }
     }
-  }
-  let prev = '';
-  for (let i = 0; i < 4 && text !== prev; i++) {
-    prev = text;
-    text = text.replace(EDITION_BRACKET_RE, ' ').replace(TRAILING_FORMAT_RE, '').trim();
-  }
+    return cur;
+  };
+  const stripPrimaryArtist = (input: string): string => {
+    if (!primaryArtist) return input;
+    const escaped = primaryArtist.trim().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    if (escaped.length < 2) return input;
+    const stripped = input.replace(new RegExp(`^${escaped}\\s*[-–—._·:：\\s]+`, 'iu'), '').trim();
+    return stripped || input;
+  };
+  // 先剥版本/格式括注再剥前导年份，防止 `1989 (Deluxe)` / `1999 (Super Deluxe Edition)` 被误当成前导年份清空
+  text = stripEditionSuffixes(text);
+  text = stripPrimaryArtist(text);
   if (!keepConcertYear) {
-    text = text.replace(/\s*\((?:19[5-9]\d|20[0-2]\d)\)\s*$/u, '').trim();
+    const withoutYear = text.replace(LEADING_YEAR_RE, '').trim();
+    if (withoutYear) text = withoutYear;
+  }
+  text = stripPrimaryArtist(text);
+  text = stripEditionSuffixes(text);
+  if (!keepConcertYear) {
+    const withoutTrailingYear = text.replace(/\s*\((?:19[5-9]\d|20[0-2]\d)\)\s*$/u, '').trim();
+    if (withoutTrailingYear) text = withoutTrailingYear;
   }
   text = text.replace(/\s+/gu, ' ').replace(/^[-–—._·:：\s]+|[-–—._·:：\s]+$/gu, '');
   return text || rawTitle.trim();
@@ -66,21 +95,61 @@ export function normalizeWorkToken(text: string): string {
   return foldZh(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
+function resolveCanonicalArtist(raw: string, canonicalizeArtist?: (name: string) => string): string {
+  const step1 = (canonicalizeArtist ? canonicalizeArtist(raw) : raw).trim();
+  const tok = normalizeWorkToken(step1);
+  return BUILTIN_WORK_ARTIST_ALIASES[tok] ?? step1;
+}
+
+function isVariousArtist(name: string): boolean {
+  const trimmed = name.trim();
+  return !trimmed || trimmed === '多位艺人' || /^various(?:\s+artists)?$/iu.test(trimmed) || trimmed === '群星' || /^va$/iu.test(trimmed);
+}
+
+function extractArtistTokens(artists: readonly string[], canonicalizeArtist?: (name: string) => string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const canon = resolveCanonicalArtist(raw, canonicalizeArtist);
+    if (isVariousArtist(canon)) return;
+    const tok = normalizeWorkToken(canon);
+    if (tok && !seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  };
+  for (const credit of artists) {
+    const trimmed = credit.trim();
+    if (!trimmed) continue;
+    push(trimmed);
+    const fullTok = normalizeWorkToken(trimmed);
+    if (PROTECTED_BAND_KEYS.has(fullTok)) continue;
+    if (COMPOUND_ARTIST_SEP_RE.test(trimmed)) {
+      for (const seg of trimmed.split(COMPOUND_ARTIST_SEP_RE)) {
+        if (seg.trim()) push(seg.trim());
+      }
+    }
+  }
+  return out;
+}
+
 /** 计算专辑所属作品的稳定 workKey；无法安全归并的泛化/无艺人标题返回 null（独立展示不误折）。 */
 export function computeAlbumWorkKey(
   album: Pick<LocalAlbumSummary, 'title' | 'artists' | 'year' | 'id' | 'rootId'>,
   canonicalizeArtist?: (name: string) => string,
 ): { workKey: string; pureTitle: string; canonicalArtist: string } | null {
   const rawArtist = album.artists[0]?.trim() ?? '';
-  if (!rawArtist || rawArtist === '多位艺人' || /^various(?:\s+artists)?$/iu.test(rawArtist) || rawArtist === '群星') {
+  if (isVariousArtist(rawArtist)) {
     return null;
   }
-  const canonicalArtist = (canonicalizeArtist ? canonicalizeArtist(rawArtist) : rawArtist).trim();
+  const canonicalArtist = resolveCanonicalArtist(rawArtist, canonicalizeArtist);
+  if (isVariousArtist(canonicalArtist)) return null;
   const pureTitle = extractPureAlbumTitle(album.title, canonicalArtist);
   if (!pureTitle || GENERIC_NON_FOLDABLE_RE.test(pureTitle)) return null;
   const artistTok = normalizeWorkToken(canonicalArtist);
   const titleTok = normalizeWorkToken(pureTitle);
-  if (artistTok.length < 1 || titleTok.length < 2) return null;
+  if (artistTok.length < 1 || titleTok.length < 1) return null;
+  if (titleTok.length === 1 && artistTok.length < 2) return null;
   return {
     workKey: `${artistTok}::${titleTok}`,
     pureTitle,
@@ -202,20 +271,77 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
   const orderedKeys: string[] = [];
   let hiddenEmptyCount = 0;
 
+  // 第一轮：统计每张专辑的规范纯标题与「单艺人独署」可信主艺人（如 `['Mariah Carey']` 对 `#1's`），
+  // 供第二轮把同标题但首轨标成客串/复合署名（如 `['JD', 'Mariah Carey']`、`['Jermaine Dupri、Mariah Carey', ...]`）
+  // 的同作品多版本精准归并，同时绝不把不同艺人的同名专辑（如 Destiny's Child - #1's）误并。
+  const soloOwnersByTitleTok = new Map<string, Set<string>>();
+  const leadOwnersByTitleTok = new Map<string, Map<string, number>>();
+  const staged: Array<{
+    album: T;
+    wk: { workKey: string; pureTitle: string; canonicalArtist: string } | null;
+    titleTok: string;
+    artistTok: string;
+    allTokens: string[];
+  }> = [];
+
   for (const album of albums) {
     if (!includeEmptyAlbums && album.trackCount === 0) {
       hiddenEmptyCount++;
       continue;
     }
     const wk = foldMultiEditions ? computeAlbumWorkKey(album, options.canonicalizeArtist) : null;
-    const mapKey = wk ? `w:${wk.workKey}` : `s:${album.rootId}\0${album.id}`;
+    if (!wk) {
+      staged.push({ album, wk: null, titleTok: '', artistTok: '', allTokens: [] });
+      continue;
+    }
+    const sepIdx = wk.workKey.indexOf('::');
+    const artistTok = wk.workKey.slice(0, sepIdx);
+    const titleTok = wk.workKey.slice(sepIdx + 2);
+    const allTokens = extractArtistTokens(album.artists, options.canonicalizeArtist);
+    const raw0 = album.artists[0]?.trim() ?? '';
+    const isPureSolo = album.artists.length === 1 && !COMPOUND_ARTIST_SEP_RE.test(raw0) && artistTok.length >= 2;
+    if (isPureSolo) {
+      let set = soloOwnersByTitleTok.get(titleTok);
+      if (!set) { set = new Set(); soloOwnersByTitleTok.set(titleTok, set); }
+      set.add(artistTok);
+    }
+    if (!COMPOUND_ARTIST_SEP_RE.test(raw0) && artistTok.length >= 2) {
+      let map = leadOwnersByTitleTok.get(titleTok);
+      if (!map) { map = new Map(); leadOwnersByTitleTok.set(titleTok, map); }
+      map.set(artistTok, (map.get(artistTok) ?? 0) + 1);
+    }
+    staged.push({ album, wk, titleTok, artistTok, allTokens });
+  }
+
+  for (const entry of staged) {
+    let resolvedKey: string | null = entry.wk?.workKey ?? null;
+    if (resolvedKey && entry.titleTok) {
+      const soloOwners = soloOwnersByTitleTok.get(entry.titleTok);
+      if (soloOwners && !soloOwners.has(entry.artistTok)) {
+        const hit = entry.allTokens.find(tok => soloOwners.has(tok));
+        if (hit) {
+          resolvedKey = `${hit}::${entry.titleTok}`;
+        }
+      } else if (!soloOwners) {
+        // 无纯单艺人版时，若首艺人含复合分隔符（如 `Mariah Carey、Jermaine Dupri`），归并至同标题高频单名主艺人
+        const raw0 = entry.album.artists[0]?.trim() ?? '';
+        const leads = leadOwnersByTitleTok.get(entry.titleTok);
+        if (leads && COMPOUND_ARTIST_SEP_RE.test(raw0)) {
+          const hit = entry.allTokens.find(tok => leads.has(tok));
+          if (hit) {
+            resolvedKey = `${hit}::${entry.titleTok}`;
+          }
+        }
+      }
+    }
+    const mapKey = resolvedKey ? `w:${resolvedKey}` : `s:${entry.album.rootId}\0${entry.album.id}`;
     let bucket = grouped.get(mapKey);
     if (!bucket) {
-      bucket = { workKey: wk?.workKey ?? null, items: [] };
+      bucket = { workKey: resolvedKey, items: [] };
       grouped.set(mapKey, bucket);
       orderedKeys.push(mapKey);
     }
-    bucket.items.push(album);
+    bucket.items.push(entry.album);
   }
 
   const works: FoldedAlbumWork<T>[] = [];
