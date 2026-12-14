@@ -317,6 +317,7 @@ export class LibraryGovernanceStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_overlay_role ON track_governance_overlay(role);
       CREATE INDEX IF NOT EXISTS idx_gov_overlay_batch ON track_governance_overlay(batch_id);
+      CREATE INDEX IF NOT EXISTS idx_gov_overlay_updated ON track_governance_overlay(updated_at);
 
       CREATE TABLE IF NOT EXISTS duration_cache (
         asset_id TEXT PRIMARY KEY,
@@ -327,6 +328,7 @@ export class LibraryGovernanceStore {
         channels INTEGER,
         scanned_at INTEGER NOT NULL
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_gov_duration_scanned ON duration_cache(scanned_at);
 
       CREATE TABLE IF NOT EXISTS artist_alias_rules (
         alias_key TEXT PRIMARY KEY,

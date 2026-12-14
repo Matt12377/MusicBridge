@@ -1,5 +1,5 @@
 import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
-import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
+import { isGarbledArtistCredit, sanitizeArtistCredit, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
@@ -126,6 +126,7 @@ export function createLocalArtistSearchService(options: {
       part = part.trim();
       // 剥离成对或孤立的引号与非法前导连接符（如 `"Mariah Carey"`、`& Edith Mathis`）
       part = part.replace(/^["“”'‘’]+|["“”'‘’]+$/gu, '').replace(/^[&,.;:+\s]+/u, '').trim();
+      part = sanitizeArtistCredit(part);
       if (!part) continue;
       // 丢弃纯标点/占位垃圾（如 `....`、`"`、`---`）
       if (!/[\p{L}\p{N}]/u.test(part)) continue;
@@ -140,7 +141,9 @@ export function createLocalArtistSearchService(options: {
       : names.flatMap(sanitizeCreditToken);
     const values = parts.length > 0 && parts.length <= 32 ? parts : names.filter(n => /[\p{L}\p{N}]/u.test(n) && validCredit(n));
     const canonical = values.filter(validCredit).map(n => governance?.canonicalizeArtistName(n) ?? n).filter(validCredit);
-    return [...new Map(canonical.map(n => [normalizeLocalArtistName(n), n])).values()];
+    const deduped = [...new Map(canonical.map(n => [normalizeLocalArtistName(n), n])).values()];
+    const cleanOnly = deduped.filter(n => !isGarbledArtistCredit(n));
+    return cleanOnly.length > 0 ? cleanOnly : deduped;
   }
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
   function projectAlbumForStore(album: LocalAlbumSummary): LocalAlbumSummary {

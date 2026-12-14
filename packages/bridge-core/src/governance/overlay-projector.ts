@@ -56,6 +56,54 @@ function dedupeCatalogTexts(items: readonly string[]): string[] {
   return out;
 }
 
+const FORUM_SPAM_ARTIST_RE = /烧客\s*hifi\s*论坛|炫音音乐论坛|巅峰无损音乐论坛|正版cd低速原抓/iu;
+const BRACKET_SITE_TAG_RE = /[\[【][^\]】]*(?:www?\.|\.com|\.cn|\.net|pt80|zyt8)[^\]】]*[\]】]/giu;
+const BARE_SITE_TAG_RE = /(?:https?:\/\/)?\bwww?\.[a-z0-9-]+\.(?:com|cn|net|org)\b/giu;
+const QMARK_PREFIX_PAREN_RE = /^[?.·•\-\s]+[(（]([^()（）]{2,80})[)）]$/u;
+
+/** 清洗艺人标签中的站点水印、问号乱码前缀（如 `??.??(Hans Zimmer)` → `Hans Zimmer`、`G. E. M.[www.zyt8.com]` → `G. E. M.`）。 */
+export function sanitizeArtistCredit(raw: string): string {
+  let text = raw.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim();
+  if (!text) return '';
+  text = text.replace(BRACKET_SITE_TAG_RE, ' ').replace(BARE_SITE_TAG_RE, ' ').trim();
+  const qParen = text.match(QMARK_PREFIX_PAREN_RE);
+  if (qParen?.[1]) text = qParen[1].trim();
+  text = text.replace(/[(（]\?{2,}[)）]\s*$/u, '').trim();
+  if (/[\p{L}\p{N}]{2}\?{2,}$/u.test(text)) {
+    text = text.replace(/\?{2,}$/u, '').trim();
+  }
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+/** 识别明确乱码/损坏编码/论坛垃圾艺人标签（严格放行 `Carlos Núñez`、`Céline Dion`、`汉斯·季默`、`倖田來未 × 湘南乃風` 等合法艺名）。 */
+export function isGarbledArtistCredit(raw: string): boolean {
+  const text = raw.trim();
+  if (!text || !/[\p{L}\p{N}]/u.test(text)) return true;
+  if (/[\ufffd\u0080-\u009f]|\?{2,}/u.test(text)) return true;
+  if (/1⁄4|§ß|§à|¡£|¡¤|£¨|£©|δ֪|锟斤拷/u.test(text)) return true;
+  if (FORUM_SPAM_ARTIST_RE.test(text)) return true;
+  const withoutCross = text.replace(/\s×\s/gu, ' ');
+  if (/[\u00a1-\u00b1\u00b5\u00b6\u00b8-\u00bf\u00d7\u00f7]/u.test(withoutCross)) return true;
+  if (/\u00b7[\u00a1-\u00ff]/u.test(withoutCross)) return true;
+  if (/[\u00a1-\u00ff]{3,}/u.test(withoutCross)) return true;
+  if (/[\u00c0-\u00df][\u00c0-\u00ff]|[\u00e0-\u00ff][\u00c0-\u00df]/u.test(withoutCross)) return true;
+  return false;
+}
+
+/** 清洗并规范化艺人列表；当列表内已有干净艺人名时，自动剔除伴随的乱码/坏编码副标签（如 `['许茹芸', 'ÐíÈãÜ¿']` → `['许茹芸']`）。 */
+export function cleanArtistCreditList(rawList: readonly string[], canonicalize: (name: string) => string): string[] {
+  const mapped: string[] = [];
+  for (const raw of rawList) {
+    const cleaned = sanitizeArtistCredit(raw);
+    if (!cleaned) continue;
+    const canon = cleanCatalogText(canonicalize(cleaned));
+    if (canon) mapped.push(canon);
+  }
+  const deduped = dedupeCatalogTexts(mapped);
+  const nonGarbled = deduped.filter(name => !isGarbledArtistCredit(name));
+  return nonGarbled.length > 0 ? nonGarbled : deduped;
+}
+
 interface CachedGovernanceTables {
   overlays: Map<string, TrackGovernanceOverlayRecord>;
   durations: Map<string, DurationCacheRecord>;
@@ -123,6 +171,7 @@ export class GovernanceOverlayProjector {
     const tables = this.getTables();
     if (this.creditMark?.tables === tables) return this.creditMark.digest;
     const h = createHash('sha256');
+    h.update('artist-index-v2-clean-credits\0');
     for (const [id, ov] of tables.overlays) {
       if (ov.artist || ov.canonicalArtist || ov.album || ov.title || ov.year !== undefined || ov.role === 'whole_disc_master') {
         h.update(JSON.stringify([id, ov.artist, ov.canonicalArtist, ov.album, ov.title, ov.year, ov.role]));
@@ -161,6 +210,7 @@ export class GovernanceOverlayProjector {
   private readonly store: LibraryGovernanceStore | null;
   private readonly readOnlyDbPath: string | null;
   private lastMtimeKey = '';
+  private lastTableWatermark = '';
   private lastStatCheckAt = 0;
   private mobileReadHandle: {
     db: DatabaseSync;
@@ -203,7 +253,38 @@ export class GovernanceOverlayProjector {
   invalidate(): void {
     this.cached = null;
     this.lastMtimeKey = '';
+    this.lastTableWatermark = '';
     this.closeMobileReadHandle();
+  }
+
+  /**
+   * 仅检测投影器真正依赖的 7 张表的水位摘要（跳过 lyrics_overrides / dir_lrc_index 等高频后台写入表），
+   * 防止自动识别每写入 1 条歌词触发跨线程 32 万行全量重载导致 CPU/内存雪崩。
+   */
+  private readRelevantTableWatermark(db: DatabaseSync): string {
+    const existing = new Set(
+      (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(r => String(r.name)),
+    );
+    const probe = (table: string, tsCol: string, where = ''): string => {
+      if (!existing.has(table)) return '-';
+      try {
+        const row = db.prepare(`SELECT count(*) AS cnt, coalesce(max(${tsCol}), 0) AS ts FROM ${table}${where}`).get() as
+          | { cnt?: number; ts?: number }
+          | undefined;
+        return `${Number(row?.cnt ?? 0)}:${Number(row?.ts ?? 0)}`;
+      } catch {
+        return 'err';
+      }
+    };
+    return [
+      probe('track_governance_overlay', 'updated_at'),
+      probe('duration_cache', 'scanned_at'),
+      probe('artist_alias_rules', 'updated_at'),
+      probe('artwork_overrides', 'updated_at'),
+      probe('album_primary_edition', 'updated_at'),
+      probe('governance_album_works', 'updated_at', ' WHERE pinned_by_user = 1'),
+      probe('governance_track_source_bindings', 'updated_at'),
+    ].join('|');
   }
 
   private getTables(): CachedGovernanceTables {
@@ -246,7 +327,7 @@ export class GovernanceOverlayProjector {
     // 跨线程只读模式（供 Dataset Owner Worker / iPhone 手机端投影只读跟随 WAL 变更，绝不加写锁）
     const dbPath = this.readOnlyDbPath!;
     const now = Date.now();
-    if (this.cached && now - this.lastStatCheckAt < 1500) {
+    if (this.cached && now - this.lastStatCheckAt < 3000) {
       return this.cached;
     }
     this.lastStatCheckAt = now;
@@ -272,6 +353,7 @@ export class GovernanceOverlayProjector {
       };
       this.cached = empty;
       this.lastMtimeKey = '';
+      this.lastTableWatermark = '';
       return empty;
     }
     if (this.cached && mtimeKey === this.lastMtimeKey) {
@@ -285,10 +367,16 @@ export class GovernanceOverlayProjector {
     const canonicalToAliases = new Map<string, string[]>();
     const pinnedPrimaryDirs = new Set<string>();
     const allBindings = new Map<string, TrackSourceBindingRecord>();
+    let tableWatermark = '';
     try {
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
         db.exec('PRAGMA busy_timeout = 1500;');
+        tableWatermark = this.readRelevantTableWatermark(db);
+        if (this.cached && this.lastTableWatermark && tableWatermark === this.lastTableWatermark) {
+          this.lastMtimeKey = mtimeKey;
+          return this.cached;
+        }
         const ovCols = (db.prepare('PRAGMA table_info(track_governance_overlay)').all() as Array<{ name: string }>).map(c => c.name);
         const hasEdCol = ovCols.includes('edition_label');
         for (const r of db.prepare('SELECT * FROM track_governance_overlay').all() as Array<Record<string, unknown>>) {
@@ -410,6 +498,7 @@ export class GovernanceOverlayProjector {
       suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir,
     };
     this.lastMtimeKey = mtimeKey;
+    if (tableWatermark) this.lastTableWatermark = tableWatermark;
     return this.cached;
   }
 
@@ -589,54 +678,70 @@ export class GovernanceOverlayProjector {
         changed = true;
       }
     }
+    const rawPrimaryArtist = next.artist;
+    const canon = (a: string): string => this.canonicalizeArtistName(a);
     const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
     if (governedArtist) {
-      if (next.artist !== governedArtist) {
-        next.artist = governedArtist;
+      const cleanGoverned = cleanCatalogText(this.canonicalizeArtistName(sanitizeArtistCredit(governedArtist) || governedArtist)) ?? governedArtist;
+      if (next.artist !== cleanGoverned) {
+        next.artist = cleanGoverned;
         changed = true;
       }
       if (next.artists && next.artists.length > 0) {
-        const mapped = dedupeCatalogTexts([governedArtist, ...next.artists.slice(1).map(a => this.canonicalizeArtistName(a))]);
-        if (mapped.length > 0) {
+        const mapped = cleanArtistCreditList([cleanGoverned, ...next.artists.slice(1)], canon);
+        if (mapped.length > 0 && mapped.join('\0') !== next.artists.join('\0')) {
           next.artists = mapped;
           changed = true;
         }
       } else {
-        next.artists = [governedArtist];
+        next.artists = [cleanGoverned];
         changed = true;
       }
-      if (!next.albumArtist && !next.albumArtists?.length && ov?.canonicalArtist) {
-        next.albumArtist = governedArtist;
-        next.albumArtists = [governedArtist];
+      const albumArtistNeedsGov = (!next.albumArtist && !next.albumArtists?.length && Boolean(ov?.canonicalArtist))
+        || (Boolean(next.albumArtist) && (isGarbledArtistCredit(next.albumArtist!) || (Boolean(rawPrimaryArtist) && next.albumArtist === rawPrimaryArtist)))
+        || (Boolean(next.albumArtists?.length) && next.albumArtists!.every(a => isGarbledArtistCredit(a)));
+      if (albumArtistNeedsGov) {
+        next.albumArtist = cleanGoverned;
+        next.albumArtists = [cleanGoverned];
         changed = true;
       }
     } else if (next.artist || next.artists?.length) {
       if (next.artist) {
-        const canon = cleanCatalogText(this.canonicalizeArtistName(next.artist));
-        if (canon && canon !== next.artist) {
-          next.artist = canon;
+        const sanitized = sanitizeArtistCredit(next.artist);
+        const mappedArtist = cleanCatalogText(this.canonicalizeArtistName(sanitized || next.artist));
+        if (mappedArtist && mappedArtist !== next.artist) {
+          next.artist = mappedArtist;
           changed = true;
         }
       }
       if (next.artists?.length) {
-        const mapped = dedupeCatalogTexts(next.artists.map(a => this.canonicalizeArtistName(a)));
+        const mapped = cleanArtistCreditList(next.artists, canon);
         if (mapped.length > 0 && mapped.join('\0') !== next.artists.join('\0')) {
           next.artists = mapped;
+          changed = true;
+        }
+        if (next.artist && isGarbledArtistCredit(next.artist) && mapped.length > 0 && !isGarbledArtistCredit(mapped[0]!)) {
+          next.artist = mapped[0]!;
           changed = true;
         }
       }
     }
     if (next.albumArtist) {
-      const canonAlbumArtist = cleanCatalogText(this.canonicalizeArtistName(next.albumArtist));
+      const sanitizedAlb = sanitizeArtistCredit(next.albumArtist);
+      const canonAlbumArtist = cleanCatalogText(this.canonicalizeArtistName(sanitizedAlb || next.albumArtist));
       if (canonAlbumArtist && canonAlbumArtist !== next.albumArtist) {
         next.albumArtist = canonAlbumArtist;
         changed = true;
       }
     }
     if (next.albumArtists?.length) {
-      const mappedAlbumArtists = dedupeCatalogTexts(next.albumArtists.map(a => this.canonicalizeArtistName(a)));
+      const mappedAlbumArtists = cleanArtistCreditList(next.albumArtists, canon);
       if (mappedAlbumArtists.length > 0 && mappedAlbumArtists.join('\0') !== next.albumArtists.join('\0')) {
         next.albumArtists = mappedAlbumArtists;
+        changed = true;
+      }
+      if (next.albumArtist && isGarbledArtistCredit(next.albumArtist) && mappedAlbumArtists.length > 0 && !isGarbledArtistCredit(mappedAlbumArtists[0]!)) {
+        next.albumArtist = mappedAlbumArtists[0]!;
         changed = true;
       }
     }
@@ -751,14 +856,15 @@ export class GovernanceOverlayProjector {
       }
     }
     const governedArtist = cleanCatalogText(ov?.canonicalArtist ?? ov?.artist);
+    const canonAlbum = (a: string): string => this.canonicalizeArtistName(a);
     if (governedArtist) {
-      const nextArtists = dedupeCatalogTexts([governedArtist, ...album.artists.slice(1).map(a => this.canonicalizeArtistName(a))]);
+      const nextArtists = cleanArtistCreditList([governedArtist, ...album.artists.slice(1)], canonAlbum);
       if (nextArtists.length > 0 && nextArtists.join('\0') !== artists.join('\0')) {
         artists = nextArtists;
         changed = true;
       }
     } else if (album.artists.length > 0) {
-      const nextArtists = dedupeCatalogTexts(album.artists.map(a => this.canonicalizeArtistName(a)));
+      const nextArtists = cleanArtistCreditList(album.artists, canonAlbum);
       if (nextArtists.length > 0 && nextArtists.join('\0') !== artists.join('\0')) {
         artists = nextArtists;
         changed = true;

@@ -5,7 +5,12 @@ import path from 'node:path';
 import type { LocalAlbumSummary, LocalAlbumTrackPage, LocalLibraryTrackDetail } from '@music-bridge/contracts';
 import { isLocalAlbumTrackPage } from '@music-bridge/contracts';
 import { LibraryGovernanceStore } from '../../src/governance/store.js';
-import { GovernanceOverlayProjector } from '../../src/governance/overlay-projector.js';
+import {
+  GovernanceOverlayProjector,
+  cleanArtistCreditList,
+  isGarbledArtistCredit,
+  sanitizeArtistCredit,
+} from '../../src/governance/overlay-projector.js';
 import { foldAlbumsIntoWorks } from '../../src/governance/work-folding.js';
 import { inferDirectoryRelease, type ReleaseEvidence } from '../../src/collection/local-album-browser/release-classification.js';
 import { createLocalArtistSearchService, localArtistId } from '../../src/collection/local-artist-search.js';
@@ -417,4 +422,108 @@ test('Round 2 精准治理：A03 大小写/缺专辑分轨归并、A05 古典乐
   assert.equal(ksTracks.total, 2, '金莎个人主页应自动补联《发现爱》');
   const bandRes = await searchSvc.queryArtists({ query: '小娟', offset: 0, limit: 10 });
   assert.deepEqual(bandRes.items.map(a => a.name), ['小娟&山谷里的居民'], '固定组合 小娟&山谷里的居民 绝不可拆分');
+});
+
+test('7.6.2：只读投影器跳过 lyrics_overrides WAL 写入不重载 + 乱码/站点水印艺人清洗不误伤欧洲变音艺名', () => {
+  const dir = tmpDir('mb-gov-762-');
+  const dbPath = path.join(dir, 'library-governance.v1.sqlite');
+  const writer = new LibraryGovernanceStore(dbPath);
+  const roProjector = new GovernanceOverlayProjector(dbPath);
+  try {
+    const tId = uid(701);
+    writer.applyOverlayBatch({
+      action: 'test-762-1',
+      title: '测试7.6.2乱码覆盖',
+      patches: [{
+        trackId: tId,
+        role: 'playable_track',
+        artist: '椎名林檎',
+        album: '唄ひ手冥利〜其ノ壱〜',
+        confidence: 1,
+        ruleSource: 'test-mojibake',
+      }],
+    });
+    // 1. 首次读取加载
+    const beforeMeta = roProjector.projectLocalMetadata(tId, {
+      title: '君を愛す',
+      artist: '×µÃûÁÖéÕ',
+      artists: ['×µÃûÁÖéÕ'],
+      album: '???',
+      albumArtist: '×µÃûÁÖéÕ',
+      albumArtists: ['×µÃûÁÖéÕ'],
+    });
+    assert.equal(beforeMeta.artist, '椎名林檎');
+    assert.equal(beforeMeta.albumArtist, '椎名林檎', '乱码 albumArtist 应同步被治理艺人覆盖');
+    assert.deepEqual(beforeMeta.albumArtists, ['椎名林檎']);
+
+    // 2. 写入 lyrics_overrides 改变 WAL mtime，但只读投影器必须命中表级水位跳过全量重载
+    const cachedBefore = (roProjector as unknown as { cached: unknown }).cached;
+    writer.upsertLyricsOverride({
+      trackId: tId,
+      lrcText: '[00:00.00]test lyrics',
+      sourceLabel: 'auto-test',
+      updatedAt: Date.now(),
+    });
+    (roProjector as unknown as { lastStatCheckAt: number }).lastStatCheckAt = 0;
+    roProjector.getOverlay(tId);
+    const cachedAfterLyrics = (roProjector as unknown as { cached: unknown }).cached;
+    assert.equal(cachedAfterLyrics, cachedBefore, '仅写 lyrics_overrides 不得触发 32 万行全量重载');
+
+    // 3. 真正更新 track_governance_overlay 时，只读投影器必须检测到水位变更并刷新
+    writer.applyOverlayBatch({
+      action: 'test-762-2',
+      title: '测试7.6.2增量刷新',
+      patches: [{
+        trackId: uid(702),
+        role: 'playable_track',
+        artist: '许茹芸',
+        confidence: 1,
+        ruleSource: 'test-update',
+      }],
+    });
+    (roProjector as unknown as { lastStatCheckAt: number }).lastStatCheckAt = 0;
+    const newlyAdded = roProjector.getOverlay(uid(702));
+    assert.equal(newlyAdded?.artist, '许茹芸', 'track_governance_overlay 真实变更必须立刻刷新');
+
+    // 4. 乱码与水印清洗 + 合法欧洲艺名/中文间隔点 100% 保护
+    assert.equal(sanitizeArtistCredit('??.??(Hans Zimmer)'), 'Hans Zimmer');
+    assert.equal(sanitizeArtistCredit('???(S.E.N.S)'), 'S.E.N.S');
+    assert.equal(sanitizeArtistCredit('G. E. M.[www.zyt8.com]'), 'G. E. M.');
+    assert.equal(sanitizeArtistCredit('[捌零音乐WWW.PT80.COM]陈绮贞'), '陈绮贞');
+    assert.equal(sanitizeArtistCredit('Prince(??)'), 'Prince');
+    assert.equal(sanitizeArtistCredit('Ayasa??'), 'Ayasa');
+    assert.deepEqual(cleanArtistCreditList(['许茹芸', 'ÐíÈãÜ¿'], s => s), ['许茹芸']);
+    assert.deepEqual(cleanArtistCreditList(['汉斯·季默(Hans Zimmer)', '??.??(Hans Zimmer)'], s => s), ['汉斯·季默(Hans Zimmer)', 'Hans Zimmer']);
+    assert.deepEqual(cleanArtistCreditList(['王菀之', 'ÍõÝÒÖ®'], s => s), ['王菀之']);
+    assert.deepEqual(cleanArtistCreditList(['方大同', '·½´óÍ¬'], s => s), ['方大同']);
+    for (const safeName of [
+      'Carlos Núñez',
+      'Maria João Pires',
+      'Céline Dion',
+      'Hildur Guðnadóttir',
+      'Frédéric Chopin',
+      '汉斯·季默(Hans Zimmer)',
+      '倖田來未 × 湘南乃風',
+      "μ's",
+    ]) {
+      assert.equal(isGarbledArtistCredit(safeName), false, `合法艺名不应误判为乱码: ${safeName}`);
+    }
+    for (const badName of [
+      'ÐíÈãÜ¿',
+      '×µÃûÁÖéÕ',
+      'ÍõÝÒÖ®',
+      '·É¶ùÀÖÍÅ',
+      '1⁄4ôμ¶ÊÖ°®1⁄2Ü¿Ë',
+      '§ß§à§é§ß§Ñ§ñ §Ó§Ú§Ý§Ü§Ñ',
+      '\ufffd\ufffd\ufffdѸ',
+      '???2008??????24K????????? ??HIFI??',
+      '炫音音乐论坛 正版CD低速原抓',
+    ]) {
+      assert.equal(isGarbledArtistCredit(badName), true, `明确乱码/论坛垃圾应被识别: ${badName}`);
+    }
+  } finally {
+    roProjector.invalidate();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
