@@ -7,6 +7,8 @@ import { isLocalAlbumTrackPage } from '@music-bridge/contracts';
 import { LibraryGovernanceStore } from '../../src/governance/store.js';
 import { GovernanceOverlayProjector } from '../../src/governance/overlay-projector.js';
 import { foldAlbumsIntoWorks } from '../../src/governance/work-folding.js';
+import { inferDirectoryRelease, type ReleaseEvidence } from '../../src/collection/local-album-browser/release-classification.js';
+import { createLocalArtistSearchService, localArtistId } from '../../src/collection/local-artist-search.js';
 
 function tmpDir(prefix: string): string {
   const root = process.env.TMPDIR ?? '/Volumes/LifeWeave/Developer/CommandLine/tmp';
@@ -266,4 +268,153 @@ test('Phase 3 手机端作品折叠与精确分页校验（零 409 + 修订号�
   projector.invalidate();
   const revAfter = proj.catalogRevision();
   assert.notEqual(revAfter, revBefore, '治理库屏蔽变更必须推进手机端 libraryRevision');
+});
+
+test('Round 2 精准治理：A03 大小写/缺专辑分轨归并、A05 古典乐章归并、C06 中文合唱个人补链与保护、E02 异常年份清洗、F02 整轨标识同步', async t => {
+  const dir = tmpDir('mb-gov-r2-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  t.after(() => store.close());
+  const projector = new GovernanceOverlayProjector(store);
+  const rootId = uid(800);
+
+  // 1. A03 路径 A-0a：大小写/全半角差异 + 跨格式（...3mm vs ...3MM, Coldplay 2首单曲, LoveLive全半角, Grammy VA）
+  const easonRows: ReleaseEvidence[] = [
+    ['陈奕迅/2012-08-10 ...3mm/01 重口味.flac', '...3mm', '陈奕迅', null, 1, null, '重口味', '[]'],
+    ['陈奕迅/2012-08-10 ...3mm/02 非礼.flac', '...3mm', '陈奕迅', null, 2, null, '非礼', '[]'],
+    ['陈奕迅/2012-08-10 ...3mm/04 碌卡.m4a', '...3MM', '陈奕迅', null, 4, null, '碌卡', '[]'],
+  ];
+  assert.equal(inferDirectoryRelease('陈奕迅/2012-08-10 ...3mm', easonRows)?.title, '...3mm');
+
+  const coldplayRows: ReleaseEvidence[] = [
+    ['Coldplay/2008-11-04 Lovers in Japan (2首)/01. Coldplay - Lovers In Japan.mp3', 'Lovers In Japan', 'Coldplay', null, null, null, 'Lovers In Japan', '[]'],
+    ['Coldplay/2008-11-04 Lovers in Japan (2首)/02. Coldplay - Lovers in Japan.flac', 'Lovers in Japan', 'Coldplay', null, null, null, 'Lovers in Japan', '[]'],
+  ];
+  assert.ok(inferDirectoryRelease('Coldplay/2008-11-04 Lovers in Japan (2首)', coldplayRows), '2首单曲仅大小写差异应合并');
+
+  const loveliveRows: ReleaseEvidence[] = [
+    ['LoveLive/START/01.flac', 'ススメ→トゥモロウ / START:DASH!!', 'μ\'s', null, 1, null, 'A', '[]'],
+    ['LoveLive/START/02.flac', 'ススメ→トゥモロウ / START：DASH！！', 'μ\'s', null, 2, null, 'B', '[]'],
+  ];
+  assert.ok(inferDirectoryRelease('LoveLive/START', loveliveRows), '全半角冒号感叹号差异应合并');
+
+  const grammyRows: ReleaseEvidence[] = [
+    ['Various Artists/Grammy Nominees 2015/01.flac', '2015 GRAMMY Nominees', 'Taylor Swift', 'Various Artists', 1, null, 'Shake It Off', '[]'],
+    ['Various Artists/Grammy Nominees 2015/02.flac', '2015 GRAMMY Nominees', 'Ed Sheeran', 'Various Artists', 2, null, 'Sing', '[]'],
+    ['Various Artists/Grammy Nominees 2015/03.flac', '2015 Grammy Nominees', 'Sia', 'Various Artists', 3, null, 'Chandelier', '[]'],
+  ];
+  const grammyPlan = inferDirectoryRelease('Various Artists/Grammy Nominees 2015', grammyRows);
+  assert.equal(grammyPlan?.title, '2015 GRAMMY Nominees');
+  assert.equal(grammyPlan?.owner, null, 'VA 合辑不应被覆写为单一艺人');
+
+  // 2. A03 路径 A-0b：部分带曲序分轨漏写专辑标签（Beyond / Bruno Mars）
+  const beyondRows: ReleaseEvidence[] = [
+    ['Beyond/1986-永远等待/01 Water Boy.wav', '永远等待 [25周年限量版]', 'BEYOND', null, 1, null, 'Water Boy', '["25周年限量版"]'],
+    ['Beyond/1986-永远等待/02 昔日舞曲.wav', '永远等待 [25周年限量版]', 'BEYOND', null, 2, null, '昔日舞曲', '["25周年限量版"]'],
+    ['Beyond/1986-永远等待/05 BEYOND - Track 05.wav', null, 'BEYOND', null, null, null, 'Track 05', '[]'],
+  ];
+  assert.equal(inferDirectoryRelease('Beyond/1986-永远等待', beyondRows)?.title, '永远等待 [25周年限量版]');
+
+  // 3. A05 古典乐章错写入 ALBUM 标签（Richard Strauss 22乐章）
+  const straussRows: ReleaseEvidence[] = [
+    ['Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt/1-Intro.flac', 'Introduction', 'Karajan', null, 1, null, 'Intro', '[]'],
+    ['Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt/2-Theme.flac', 'Theme', 'Karajan', null, 2, null, 'Theme', '[]'],
+    ['Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt/3-Var1.flac', 'Variation I', 'Karajan', null, 3, null, 'Var I', '[]'],
+    ['Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt/4-Var2.flac', 'Variation II', 'Karajan', null, 4, null, 'Var II', '[]'],
+  ];
+  assert.equal(
+    inferDirectoryRelease('Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt', straussRows)?.title,
+    'Also sprach Zarathustra, Op.30',
+  );
+
+  // 4. E02 异常年份清洗（0 / 2062）与 F02 whole_disc_master 同步 masterKind
+  const tBadYear = uid(811);
+  const tFixedYear = uid(812);
+  const tWholeSplit = uid(813);
+  const tWholeUnsplit = uid(814);
+  store.applyOverlayBatch({
+    action: 'r2-test',
+    title: 'Round 2 单元测试',
+    patches: [
+      { trackId: tFixedYear, role: 'playable_track', year: 2012, confidence: 1, ruleSource: 'r2-year-fix' },
+      { trackId: tWholeSplit, role: 'whole_disc_master', confidence: 1, ruleSource: 'failed-cue-coexists-with-splits' },
+      { trackId: tWholeUnsplit, role: 'whole_disc_master', confidence: 1, ruleSource: 'verified-cue-and-directory-v1' },
+    ],
+  });
+  projector.invalidate();
+
+  const metaBadYear = projector.projectLocalMetadata(tBadYear, { title: 'Song', year: '2062' });
+  assert.equal(metaBadYear.year, undefined, '超出 2026 的异常年份应被自动清洗');
+  const metaFixed = projector.projectLocalMetadata(tFixedYear, { title: 'Holy Ground', year: '0' });
+  assert.equal(metaFixed.year, '2012', '合法治理年份应覆写异常 0 年');
+
+  const albBadYear = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: 'LL', year: '2062', representativeTrackId: tBadYear }));
+  assert.equal(albBadYear.year, null);
+  const albFixedYear = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: 'Holy Ground', year: '0', representativeTrackId: tFixedYear }));
+  assert.equal(albFixedYear.year, '2012');
+
+  const albWholeSplit = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: '经典重现 CD2', trackCount: 1, representativeTrackId: tWholeSplit }));
+  assert.equal(albWholeSplit.masterKind, 'whole-disc-split', 'F02 failed-cue-coexists-with-splits 应同步标为 whole-disc-split');
+  const albWholeUnsplit = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: '未分轨整轨', trackCount: 1, representativeTrackId: tWholeUnsplit }));
+  assert.equal(albWholeUnsplit.masterKind, 'whole-disc-unsplit', '独立整轨母带应同步标为 whole-disc-unsplit');
+
+  // 5. C06 中文合唱个人补链：林俊杰&金莎 自动补联至两人主页，固定组合 小娟&山谷里的居民 绝不拆分
+  const mkRow = (idx: number, title: string, artist: string, albumTitle: string) => {
+    const tid = uid(900 + idx);
+    const aid = `directory-${String(idx).padStart(64, '0')}`;
+    const summary: LocalAlbumSummary = makeAlbum({ id: aid, rootId, title: albumTitle, artists: [artist], trackCount: 1, representativeTrackId: tid });
+    return {
+      album: summary,
+      groupHash: 'a'.repeat(64),
+      artworkSourceRevision: 'b'.repeat(64),
+      member: {
+        fact: {
+          relative: `${artist}/${albumTitle}/01 ${title}.flac`,
+          summary: {
+            track: { id: tid, assetId: uid(1900 + idx), selectionRevision: '1', segment: null },
+            asset: { id: uid(1900 + idx), libraryRootId: rootId, sourceRootId: uid(9001), rootRevision: '1', fileRevision: '1', locationRevision: '1', sampleFrames: null, timebaseHz: null },
+            metadata: { title, artist, artists: [artist], album: albumTitle, albumArtist: artist, albumArtists: [artist] },
+            versionTokens: [],
+          },
+          rawMetadata: { title, artist, artists: [artist], album: albumTitle, albumArtist: artist, albumArtists: [artist] },
+          hasArtwork: true,
+          artworkRevision: '1',
+          artworkState: 'available' as const,
+        },
+        editionLink: null,
+        disc: 1,
+        trackNumber: 1,
+        sequence: 1,
+        statuses: ['has-artwork' as const],
+      },
+    };
+  };
+  const rows = [
+    mkRow(1, '江南', '林俊杰', '第二天堂'),
+    mkRow(2, '星月神话', '金莎', '星月神话'),
+    mkRow(3, '发现爱', '林俊杰&金莎', '西界'),
+    mkRow(4, '我的家', '小娟&山谷里的居民', '细说往事'),
+  ];
+  const groupRows = rows.map(r => ({ ...r, member: null }));
+  const searchSvc = createLocalArtistSearchService({
+    directory: null,
+    collection: { localCatalog: { privateArtistSearchChanges: () => ({ highWater: 1, rebuild: true, trackIds: [] }) } as never },
+    localAlbums: {
+      privateMobile: {
+        refresh: async () => {},
+        revision: () => 'rev-c06',
+        read: async q => ({ revision: 'rev-c06', total: (q.kind === 'groups' ? groupRows : rows).length, items: (q.kind === 'groups' ? groupRows : rows).slice(q.offset, q.offset + q.limit) }),
+        current: q => ({ revision: 'rev-c06', total: (q.kind === 'groups' ? groupRows : rows).length, items: (q.kind === 'groups' ? groupRows : rows).slice(q.offset, q.offset + q.limit) }),
+      },
+    },
+    governanceProjector: projector,
+    assertCurrent() {},
+  });
+  t.after(() => searchSvc.close());
+  const jjTracks = await searchSvc.queryArtistTracks({ artistId: localArtistId('林俊杰'), offset: 0, limit: 20 });
+  const ksTracks = await searchSvc.queryArtistTracks({ artistId: localArtistId('金莎'), offset: 0, limit: 20 });
+  assert.equal(jjTracks.total, 2, '林俊杰个人主页应自动补联《发现爱》');
+  assert.equal(ksTracks.total, 2, '金莎个人主页应自动补联《发现爱》');
+  const bandRes = await searchSvc.queryArtists({ query: '小娟', offset: 0, limit: 10 });
+  assert.deepEqual(bandRes.items.map(a => a.name), ['小娟&山谷里的居民'], '固定组合 小娟&山谷里的居民 绝不可拆分');
 });

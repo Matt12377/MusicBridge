@@ -90,13 +90,27 @@ export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
   localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
-  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack'>>;
+  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack' | 'projectLocalAlbumSummary'>>;
   assertCurrent(): void;
   withRefresh?(action: () => Promise<void>, mode: 'read' | 'prepare' | 'background'): Promise<void>;
 }) {
   const governance = options.governanceProjector;
   const creditRevision = () => classificationVersion + ':' + (governance?.artistIndexRevision() ?? '');
   const CLASSICAL_ROLE_RE = /\s*\[(?:soprano|mezzo-?soprano|alto|contralto|tenor|baritone|bass|conductor|piano|violin|viola|cello|orchestra|choir|chorus|organ|flute|harpsichord|ensemble|vocals?|guitar|drums|trumpet|clarinet|oboe|harp)\]/giu;
+  const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/u;
+  const PROTECTED_CJK_AMP_BANDS = new Set(['小娟&山谷里的居民', '小娟＆山谷里的居民']);
+  const NON_SPLIT_AMP_SEGMENT_RE = /(?:メンバー|居民|合唱[团團]|乐[团團]|樂[团團]|乐队|樂隊|交响|交響|管弦|室内乐|室內樂|\d+年)/u;
+  function splitCjkAmpersandCollab(token: string): string[] {
+    if (!/[&＆]/u.test(token) || /[:：()（）[\]【】,，]/u.test(token)) return [token];
+    const compact = token.replace(/\s+/gu, '');
+    if (PROTECTED_CJK_AMP_BANDS.has(compact)) return [token];
+    const segs = token.split(/\s*[&＆]\s*/u).map(s => s.trim()).filter(Boolean);
+    if (segs.length >= 2 && segs.length <= 6
+      && segs.every(s => s.length >= 2 && s.length <= 20 && CJK_CHAR_RE.test(s) && !NON_SPLIT_AMP_SEGMENT_RE.test(s))) {
+      return segs;
+    }
+    return [token];
+  }
   function sanitizeCreditToken(raw: string): string[] {
     let text = raw.replaceAll('¡¢', ';').trim();
     if (!text) return [];
@@ -129,6 +143,59 @@ export function createLocalArtistSearchService(options: {
     return [...new Map(canonical.map(n => [normalizeLocalArtistName(n), n])).values()];
   }
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
+  function projectAlbumForStore(album: LocalAlbumSummary): LocalAlbumSummary {
+    const projected = governance?.projectLocalAlbumSummary?.(album) ?? album;
+    return isLocalAlbumSummary(projected) ? projected : album;
+  }
+  function linkVerifiedCjkCollabParticipants(db: DatabaseSync, bulk: boolean, formCache?: FormCache): void {
+    const collabRows = stmt(db, "SELECT id, name FROM artists WHERE instr(name, '&') > 0 OR instr(name, '＆') > 0").all();
+    if (!collabRows.length) return;
+    const existingArtist = stmt(db, 'SELECT name FROM artists WHERE id = ?');
+    const collabTracksStmt = stmt(db, 'SELECT track_id FROM track_artists WHERE artist_id = ?');
+    const collabAlbumsStmt = stmt(db, 'SELECT DISTINCT album_id FROM artist_albums WHERE artist_id = ?');
+    const insertTrackArtist = stmt(db, 'INSERT OR IGNORE INTO track_artists VALUES(?,?,?)');
+    const hasPrimaryAlbum = stmt(db, "SELECT 1 FROM artist_albums WHERE artist_id = ? AND album_id = ? AND relation = 'albums'");
+    const insertAppearsOn = stmt(db, "INSERT OR IGNORE INTO artist_albums VALUES(?,?,'appearsOn',?)");
+    const updatedParticipants = new Set<string>();
+    for (const row of collabRows) {
+      const collabId = String(row.id);
+      const collabName = String(row.name);
+      const parts = splitCjkAmpersandCollab(collabName);
+      if (parts.length < 2) continue;
+      const resolved: Array<{ id: string; name: string }> = [];
+      let allExist = true;
+      for (const rawPart of parts) {
+        const canon = governance?.canonicalizeArtistName(rawPart) ?? rawPart;
+        if (!validCredit(canon)) { allExist = false; break; }
+        const pid = localArtistId(canon);
+        if (pid === collabId) { allExist = false; break; }
+        const found = existingArtist.get(pid);
+        if (!found || typeof found.name !== 'string') { allExist = false; break; }
+        resolved.push({ id: pid, name: found.name });
+      }
+      if (!allExist || resolved.length < 2) continue;
+      const trackRows = collabTracksStmt.all(collabId);
+      const albumRows = collabAlbumsStmt.all(collabId);
+      for (const participant of resolved) {
+        let linkedAny = false;
+        for (const tr of trackRows) {
+          const res = insertTrackArtist.run(String(tr.track_id), participant.id, participant.name);
+          if (Number(res.changes) > 0) linkedAny = true;
+        }
+        for (const al of albumRows) {
+          const aid = String(al.album_id);
+          if (!hasPrimaryAlbum.get(participant.id, aid)) {
+            const res = insertAppearsOn.run(participant.id, aid, participant.name);
+            if (Number(res.changes) > 0) linkedAny = true;
+          }
+        }
+        if (linkedAny) updatedParticipants.add(participant.id);
+      }
+    }
+    for (const pid of updatedParticipants) {
+      rebuildArtist(db, pid, bulk, formCache);
+    }
+  }
   const exactFormCache: FormCache = new Map();
   const statementCache = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
   function stmt(db: DatabaseSync, text: string): StatementSync {
@@ -236,15 +303,20 @@ export function createLocalArtistSearchService(options: {
     // 可靠的单艺人发行可从主艺人检索到全部曲目，原多人表演者和客串关系仍然保留。
     if (!performers.length && !commonOwner.length) {
       const link = missingArtistLink(row.member.fact.relative, albumArtists);
-      if (link) commonOwner.push(...credits([link]));
+      if (link) {
+        const linked = credits([link]);
+        commonOwner.push(...linked);
+        if (!albumArtists.length) albumArtists.push(...linked);
+      }
     }
     const related = [...new Set([...performers, ...commonOwner])];
     const albumId = albumIdentity(row.album.rootId, row.album.id);
     if (facts.asset.libraryRootId !== row.album.rootId) return fail('SNAPSHOT_CHANGED');
     stmt(db, 'INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,performers=excluded.performers,album_artists=excluded.album_artists')
       .run(facts.track.id, JSON.stringify(facts), JSON.stringify(performers), JSON.stringify(albumArtists));
+    const albumForStore = projectAlbumForStore(row.album);
     stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload')
-      .run(albumId, row.album.rootId, row.album.id, JSON.stringify(row.album));
+      .run(albumId, albumForStore.rootId, albumForStore.id, JSON.stringify(albumForStore));
     stmt(db, 'INSERT OR IGNORE INTO members VALUES(?,?)').run(albumId, facts.track.id);
     for (const name of related) {
       const id = localArtistId(name); touchedArtists.add(id);
@@ -339,7 +411,8 @@ export function createLocalArtistSearchService(options: {
           if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
           for (const row of page.items) {
             const id = albumIdentity(row.album.rootId, row.album.id);
-            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, row.album.rootId, row.album.id, JSON.stringify(row.album));
+            const albumForStore = projectAlbumForStore(row.album);
+            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, albumForStore.rootId, albumForStore.id, JSON.stringify(albumForStore));
             touchedAlbums.add(id);
             const pause = yieldSlice(); if (pause) await pause;
           }
@@ -369,7 +442,8 @@ export function createLocalArtistSearchService(options: {
           for (const row of page.items) {
             const id = albumIdentity(row.album.rootId, row.album.id);
             liveAlbums.add(id);
-            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, row.album.rootId, row.album.id, JSON.stringify(row.album));
+            const albumForStore = projectAlbumForStore(row.album);
+            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, albumForStore.rootId, albumForStore.id, JSON.stringify(albumForStore));
             const pause = yieldSlice(); if (pause) await pause;
           }
           if (offset + page.items.length >= page.total) break;
@@ -403,7 +477,7 @@ export function createLocalArtistSearchService(options: {
           const [rootId, albumKey] = JSON.parse(id) as [string, string];
           const page = await readPage(mobileQuery({ kind: 'groups', rootId, albumKey, limit: 1 }));
           if (page.revision !== revision || page.total > 1) return fail('SNAPSHOT_CHANGED');
-          if (page.items[0]) stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(page.items[0].album), id);
+          if (page.items[0]) stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(projectAlbumForStore(page.items[0].album)), id);
           const pause = yieldSlice(); if (pause) await pause;
         }
       }
@@ -416,6 +490,7 @@ export function createLocalArtistSearchService(options: {
         check(); rebuildArtist(db, id, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
+      linkVerifiedCjkCollabParticipants(db, rebuild, formCache);
       check();
       if (rebuild) {
         db.exec("INSERT INTO documents_fts(documents_fts) VALUES('rebuild')");

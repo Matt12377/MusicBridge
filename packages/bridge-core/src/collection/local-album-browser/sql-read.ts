@@ -187,7 +187,7 @@ const compactSnapshots = new WeakMap<DatabaseSync, CompactEntry>()
 // 超界仍严格保存弃缓存哨兵，不能返回缓存前缀。
 const COMPACT_MAX_GROUPS = 65_536, COMPACT_MAX_BYTES = 64 * 1024 * 1024, COMPACT_MAX_ALLOCATION = 256 * 1024 * 1024
 // 结构格式或分组UDF语义变化时推进此版本；完整实现身份另由已核启动缓存绑定。
-const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v7'
+const COMPACT_STARTUP_IMPLEMENTATION = 'local-album-compact-v8'
 interface CompactStartupState {
   schema: 1; implementation: typeof COMPACT_STARTUP_IMPLEMENTATION; scope: string; structureOnly: boolean
   rootId: string | null; bytes: number; digest: string; rows: string[]
@@ -729,7 +729,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     release_candidates AS MATERIALIZED(
       SELECT root_id,directory FROM scan_evidence
       WHERE directory<>'' AND coalesce(mb_album_organization(root_id),'catalog')='catalog'
-      GROUP BY root_id,directory HAVING count(*) BETWEEN 4 AND 200
+      GROUP BY root_id,directory HAVING count(*) BETWEEN 2 AND 200
         AND min(coalesce(raw_album,''))<>max(coalesce(raw_album,''))
         AND sum(length(relative)+length(coalesce(raw_album,''))+length(coalesce(effective_artist,''))+
           length(coalesce(release_owner,''))+length(coalesce(release_title,''))+length(versions))<=262144),
@@ -791,7 +791,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       LEFT JOIN local_catalog_edition_tracks l ON l.track_id=s.id AND json_extract(l.data,'$.active')=1 ${selection}),
     member_evidence AS MATERIALIZED(SELECT id,asset_record_id,root_id,directory,album_directory,sort_relative,raw_album,
       CASE WHEN multi_plan IS NOT NULL AND json_extract(multi_plan,'$.owner') IS NOT NULL THEN json_extract(multi_plan,'$.owner')
-        WHEN multi_plan IS NULL AND plan IS NOT NULL THEN json_extract(plan,'$.owner')
+        WHEN multi_plan IS NULL AND plan IS NOT NULL AND json_extract(plan,'$.owner') IS NOT NULL THEN json_extract(plan,'$.owner')
         WHEN instr(effective_artist,'.')>0 THEN mb_release_artist(relative,effective_artist,release_owner)
         ELSE effective_artist END effective_artist,
       coalesce(json_extract(multi_plan,'$.title'),json_extract(plan,'$.title'),effective_album) effective_album,effective_year,

@@ -124,7 +124,9 @@ export class GovernanceOverlayProjector {
     if (this.creditMark?.tables === tables) return this.creditMark.digest;
     const h = createHash('sha256');
     for (const [id, ov] of tables.overlays) {
-      if (ov.artist || ov.canonicalArtist || ov.album || ov.title) h.update(JSON.stringify([id, ov.artist, ov.canonicalArtist, ov.album, ov.title]));
+      if (ov.artist || ov.canonicalArtist || ov.album || ov.title || ov.year !== undefined || ov.role === 'whole_disc_master') {
+        h.update(JSON.stringify([id, ov.artist, ov.canonicalArtist, ov.album, ov.title, ov.year, ov.role]));
+      }
     }
     for (const [id, b] of tables.suppressedTracks) {
       h.update(JSON.stringify(['suppressed', id, b.sourceRole, b.primaryTrackId ?? null]));
@@ -603,6 +605,11 @@ export class GovernanceOverlayProjector {
         next.artists = [governedArtist];
         changed = true;
       }
+      if (!next.albumArtist && !next.albumArtists?.length && ov?.canonicalArtist) {
+        next.albumArtist = governedArtist;
+        next.albumArtists = [governedArtist];
+        changed = true;
+      }
     } else if (next.artist || next.artists?.length) {
       if (next.artist) {
         const canon = cleanCatalogText(this.canonicalizeArtistName(next.artist));
@@ -619,6 +626,20 @@ export class GovernanceOverlayProjector {
         }
       }
     }
+    if (next.albumArtist) {
+      const canonAlbumArtist = cleanCatalogText(this.canonicalizeArtistName(next.albumArtist));
+      if (canonAlbumArtist && canonAlbumArtist !== next.albumArtist) {
+        next.albumArtist = canonAlbumArtist;
+        changed = true;
+      }
+    }
+    if (next.albumArtists?.length) {
+      const mappedAlbumArtists = dedupeCatalogTexts(next.albumArtists.map(a => this.canonicalizeArtistName(a)));
+      if (mappedAlbumArtists.length > 0 && mappedAlbumArtists.join('\0') !== next.albumArtists.join('\0')) {
+        next.albumArtists = mappedAlbumArtists;
+        changed = true;
+      }
+    }
 
     if (ov?.album) {
       const clean = cleanCatalogText(ov.album);
@@ -627,12 +648,25 @@ export class GovernanceOverlayProjector {
         changed = true;
       }
     }
+    const isValidYearNumber = (y: number): boolean => Number.isInteger(y) && y >= 1900 && y <= 2026;
+    const isValidYearStr = (s: string | undefined): boolean => {
+      if (!s || !/^\d{4}$/u.test(s.trim())) return false;
+      return isValidYearNumber(Number(s.trim()));
+    };
     if (ov?.year !== undefined) {
-      const yStr = String(ov.year);
-      if (next.year !== yStr && isLocalCatalogText(yStr)) {
-        next.year = yStr;
+      if (isValidYearNumber(ov.year)) {
+        const yStr = String(ov.year);
+        if (next.year !== yStr && isLocalCatalogText(yStr)) {
+          next.year = yStr;
+          changed = true;
+        }
+      } else if (next.year !== undefined) {
+        delete next.year;
         changed = true;
       }
+    } else if (next.year !== undefined && /^\d+$/u.test(next.year.trim()) && !isValidYearStr(next.year)) {
+      delete next.year;
+      changed = true;
     }
     return changed ? next : metadata;
   }
@@ -678,6 +712,16 @@ export class GovernanceOverlayProjector {
     let artworkPrepared = album.artworkPrepared;
     let artworkState = album.artworkState;
     let statuses = album.statuses;
+    let masterKind = album.masterKind;
+
+    // F02 整轨标识对齐：若处理中心已将该唯一单轨标为 whole_disc_master 而扫描侧未产生 CUE 整轨标记，同步补齐 masterKind
+    if (trackCount === 1 && ov?.role === 'whole_disc_master' && masterKind !== 'whole-disc-split' && masterKind !== 'whole-disc-unsplit') {
+      const coexistsWithSplits = ov.ruleSource === 'failed-cue-coexists-with-splits'
+        || ov.ruleSource === 'cue-coexists-with-splits'
+        || ov.ruleSource === 'cue-split-master';
+      masterKind = coexistsWithSplits ? 'whole-disc-split' : 'whole-disc-unsplit';
+      changed = true;
+    }
 
     // 同步扣除该目录内已被 PCM 实证归档或隔离的冗余/坏轨曲目数（不作用于单轨整轨备份卡）
     if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedCountByDir.size > 0) {
@@ -720,10 +764,18 @@ export class GovernanceOverlayProjector {
         changed = true;
       }
     }
-    if ('year' in album && ov?.year !== undefined && (!year || year.trim() === '')) {
-      const yStr = String(ov.year);
-      if (isLocalCatalogText(yStr)) {
-        year = yStr;
+    if ('year' in album) {
+      const trimmedYear = typeof year === 'string' ? year.trim() : '';
+      const rawYearNumeric = /^\d+$/u.test(trimmedYear) ? Number(trimmedYear) : NaN;
+      const yearInvalid = trimmedYear === '' || (Number.isFinite(rawYearNumeric) && (rawYearNumeric < 1900 || rawYearNumeric > 2026));
+      if (ov?.year !== undefined && Number.isInteger(ov.year) && ov.year >= 1900 && ov.year <= 2026) {
+        const yStr = String(ov.year);
+        if ((yearInvalid || year !== yStr) && isLocalCatalogText(yStr)) {
+          year = yStr;
+          changed = true;
+        }
+      } else if (trimmedYear !== '' && Number.isFinite(rawYearNumeric) && (rawYearNumeric < 1900 || rawYearNumeric > 2026)) {
+        year = null;
         changed = true;
       }
     }
@@ -767,6 +819,7 @@ export class GovernanceOverlayProjector {
       ...(artworkPrepared !== undefined ? { artworkPrepared } : {}),
       ...(artworkState !== undefined ? { artworkState } : {}),
       ...(statuses !== undefined ? { statuses } : {}),
+      ...(masterKind !== undefined ? { masterKind } : {}),
     };
   }
 
