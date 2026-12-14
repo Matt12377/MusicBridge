@@ -83,6 +83,40 @@ const CHUNK_ROWS = 4096;
 const byteBuf = Buffer.allocUnsafe(CHUNK_ROWS * dim * 2);
 
 try {
+  // Pass 0 (for real libraries >= 64 tracks): sample up to 4096 evenly-spaced vectors (~30ms)
+  // to compute per-prototype mean & std so generic prompts never over-tag 50% of the library!
+  const effectiveThresholds = protoThresholds.slice();
+  if (trackCount >= 64 && numProtos > 0) {
+    const sampleCount = Math.min(4096, trackCount);
+    const step = Math.max(1, Math.floor(trackCount / sampleCount));
+    const singleBuf = Buffer.allocUnsafe(dim * 2);
+    const sums = new Float64Array(numProtos);
+    const sumSqs = new Float64Array(numProtos);
+    let n = 0;
+    for (let row = 0; row < trackCount && n < sampleCount; row += step) {
+      const br = fs.readSync(fd, singleBuf, 0, dim * 2, row * dim * 2);
+      if (br < dim * 2) break;
+      const u16 = new Uint16Array(singleBuf.buffer, singleBuf.byteOffset, dim);
+      for (let p = 0; p < numProtos; p++) {
+        const pv = protoVectors[p];
+        let dot = 0;
+        for (let d = 0; d < dim; d++) dot += f16Lut[u16[d]] * pv[d];
+        sums[p] += dot;
+        sumSqs[p] += dot * dot;
+      }
+      n += 1;
+    }
+    if (n >= 32) {
+      for (let p = 0; p < numProtos; p++) {
+        const mean = sums[p] / n;
+        const variance = Math.max(1e-6, sumSqs[p] / n - mean * mean);
+        const std = Math.sqrt(variance);
+        // Top ~8-12% most characteristic tracks per semantic concept
+        effectiveThresholds[p] = Math.max(protoThresholds[p], mean + 1.38 * std);
+      }
+    }
+  }
+
   for (let startRow = 0; startRow < trackCount; startRow += CHUNK_ROWS) {
     const rows = Math.min(CHUNK_ROWS, trackCount - startRow);
     const bytesToRead = rows * dim * 2;
@@ -99,13 +133,13 @@ try {
         for (let d = 0; d < dim; d++) {
           dot += f16Lut[u16[base + d]] * pv[d];
         }
-        if (dot >= protoThresholds[p]) {
-          scored.push([p, dot]);
+        if (dot >= effectiveThresholds[p]) {
+          scored.push([p, dot - effectiveThresholds[p]]);
         }
       }
       if (scored.length > 0) {
         scored.sort((a, b) => b[1] - a[1]);
-        const topTags = scored.slice(0, 4).map((x) => protoTags[x[0]]);
+        const topTags = scored.slice(0, 3).map((x) => protoTags[x[0]]);
         matches.push([startRow + r, topTags]);
       }
     }
@@ -165,6 +199,8 @@ export class MusicAnalysisService {
 
   private stopRequested = false;
   private activeWorker: Worker | null = null;
+  private cachedOverviewBase: MusicAnalysisOverview | null = null;
+  private lastProgressEmitMs = 0;
   private job: MusicAnalysisJobStatus = {
     kind: 'idle',
     status: 'idle',
@@ -257,9 +293,22 @@ export class MusicAnalysisService {
     return null;
   }
 
-  private emitChanged(): void {
+  private emitChanged(forceFullQuery = false): void {
     try {
-      this.onChanged?.(this.getOverview());
+      if (!forceFullQuery && this.job.status === 'running' && this.cachedOverviewBase) {
+        const now = Date.now();
+        if (now - this.lastProgressEmitMs < 250) return;
+        this.lastProgressEmitMs = now;
+        this.onChanged?.({
+          ...this.cachedOverviewBase,
+          job: { ...this.job },
+        });
+        return;
+      }
+      const full = this.getOverview();
+      this.cachedOverviewBase = full;
+      this.lastProgressEmitMs = Date.now();
+      this.onChanged?.(full);
     } catch { /* ignore */ }
   }
 
@@ -349,6 +398,7 @@ export class MusicAnalysisService {
     camelotKey: string | null;
     keyConfidence: number | null;
     dynamicRangeDb?: number | null;
+    silent?: boolean;
   }): void {
     const now = new Date().toISOString();
     this.db.prepare(`
@@ -378,7 +428,7 @@ export class MusicAnalysisService {
       input.dynamicRangeDb ?? null,
       now,
     );
-    this.emitChanged();
+    if (!input.silent) this.emitChanged(true);
   }
 
   async startSemanticTagging(): Promise<MusicAnalysisOverview> {
@@ -401,6 +451,7 @@ export class MusicAnalysisService {
       return this.getOverview();
     }
 
+    this.cachedOverviewBase = this.getOverview();
     this.stopRequested = false;
     this.job = {
       kind: 'semantic',
@@ -409,15 +460,15 @@ export class MusicAnalysisService {
       total: bundle.trackCount,
       succeeded: 0,
       failed: 0,
-      stageText: '正在编码 CLAP 语义原型向量…',
+      stageText: '正在编码 CLAP 语义原型向量 (0/13)…',
       error: null,
       startedAt: new Date().toISOString(),
       finishedAt: null,
     };
-    this.emitChanged();
+    this.emitChanged(false);
 
     void this.runSemanticTaggingAsync(bundle);
-    return this.getOverview();
+    return { ...this.cachedOverviewBase, job: { ...this.job } };
   }
 
   private async runSemanticTaggingAsync(bundle: { sqlitePath: string; binPath: string; dim: number; trackCount: number }): Promise<void> {
@@ -428,8 +479,13 @@ export class MusicAnalysisService {
       const protoThresholds: number[] = [];
 
       if (this.encodeTextPrompt && bundle.binPath && statSync(bundle.binPath).size === bundle.trackCount * bundle.dim * 2) {
+        let encodedIdx = 0;
         for (const p of MUSIC_ANALYSIS_PROTOTYPES) {
           if (this.stopRequested) break;
+          encodedIdx += 1;
+          this.job.stageText = `正在编码 CLAP 语义原型向量 (${encodedIdx}/${MUSIC_ANALYSIS_PROTOTYPES.length} · ${p.label})…`;
+          this.lastProgressEmitMs = 0;
+          this.emitChanged(false);
           try {
             const vec = await Promise.race([
               this.encodeTextPrompt(p.promptEn),
@@ -568,19 +624,23 @@ export class MusicAnalysisService {
               } catch { /* ignore */ }
 
               const semanticSet = new Set<string>(clapTagsByRow.get(rowIdx) ?? []);
-              // Add high-confidence deterministic physical/metadata cues so even offline tracks get rich tags
+              // Add high-confidence physical/metadata cues calibrated to real audio_features.v1.sqlite scales:
+              // onset_density in [0..0.30] (p10=0.072, p50=0.124, p90=0.157); dynamic_range_db (p50=10.7, p90=17.0)
+              const dr = Number(r.dynamic_range_db ?? 0);
+              const vr = Number(r.vocal_ratio ?? 0);
+              const od = Number(r.onset_density ?? 0);
               if (/\b(?:live|concert|unplugged)\b|现场|演唱会|音乐会/iu.test(`${title} ${album}`)) {
                 semanticSet.add('live_concert');
               }
-              if (Number(r.dynamic_range_db ?? 0) >= 12.5) {
+              if (dr >= 15.5) {
                 semanticSet.add('studio_hifi');
               }
-              if (Number(r.vocal_ratio ?? 0) >= 0.55 && Number(r.dynamic_range_db ?? 0) >= 10) {
+              if (vr >= 0.65 && dr >= 13.5) {
                 semanticSet.add('audiophile_vocal');
               }
-              if (Number(r.onset_density ?? 0) >= 4.2) {
+              if (od >= 0.168) {
                 semanticSet.add('upbeat_groove');
-              } else if (Number(r.onset_density ?? 0) > 0 && Number(r.onset_density ?? 0) <= 1.8) {
+              } else if (od > 0 && od <= 0.072 && dr >= 9.0) {
                 semanticSet.add('late_night');
               }
 
@@ -628,7 +688,7 @@ export class MusicAnalysisService {
         ? `已停止（已完成 ${totalDone.toLocaleString()} 首）`
         : `已完成 ${totalDone.toLocaleString()} 首声学语义打标`;
       this.job.finishedAt = new Date().toISOString();
-      this.emitChanged();
+      this.emitChanged(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.warn?.('music analysis semantic tagging failed', { error: msg });
@@ -663,6 +723,7 @@ export class MusicAnalysisService {
     }
 
     const limit = Math.max(1, Math.min(20000, Math.round(req.limit ?? 300)));
+    this.cachedOverviewBase = this.getOverview();
     this.stopRequested = false;
     this.job = {
       kind: 'theory',
@@ -796,6 +857,7 @@ export class MusicAnalysisService {
               camelotKey: res.camelotKey || null,
               keyConfidence: res.keyConfidence,
               dynamicRangeDb: res.dynamicRangeDb,
+              silent: true,
             });
             this.job.succeeded += 1;
           } else {
@@ -815,14 +877,14 @@ export class MusicAnalysisService {
         ? `已停止（已完成 ${this.job.succeeded} 首）`
         : `完成 ${this.job.succeeded} 首 BPM/调性分析`;
       this.job.finishedAt = new Date().toISOString();
-      this.emitChanged();
+      this.emitChanged(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.job.status = 'failed';
       this.job.error = msg;
       this.job.stageText = `BPM/调性扫描失败: ${msg}`;
       this.job.finishedAt = new Date().toISOString();
-      this.emitChanged();
+      this.emitChanged(true);
     } finally {
       try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }

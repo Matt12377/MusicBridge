@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref, watch } from 'vue'
 import { useMusicAnalysis } from '../../composables/useMusicAnalysis.js'
 import { karaokeLauncherKey } from '../../karaoke-context.js'
 
@@ -9,12 +9,43 @@ const karaokeLauncher = inject(karaokeLauncherKey, undefined)
 const selectedTag = ref<string>('')
 const selectedBpm = ref<string>('')
 const searchQuery = ref('')
+const starting = ref(false)
 
 const overview = computed(() => ma.overview.value)
 const job = computed(() => overview.value?.job ?? null)
-const running = computed(() => job.value?.status === 'running')
+const running = computed(() => starting.value || job.value?.status === 'running')
+const progressPct = computed(() => {
+  if (!job.value || job.value.total <= 0) return 0
+  return Math.max(0, Math.min(100, Math.round((job.value.processed / job.value.total) * 100)))
+})
 const tracks = computed(() => ma.queryResult.value?.items ?? [])
 const totalMatches = computed(() => ma.queryResult.value?.total ?? 0)
+
+watch(() => job.value?.status, (next, prev) => {
+  if (prev === 'running' && (next === 'completed' || next === 'stopped')) {
+    void runQuery()
+  }
+})
+
+async function handleStartSemantic(): Promise<void> {
+  if (running.value) return
+  starting.value = true
+  try {
+    await ma.startSemanticTagging()
+  } finally {
+    starting.value = false
+  }
+}
+
+async function handleStartTheory(): Promise<void> {
+  if (running.value) return
+  starting.value = true
+  try {
+    await ma.startTheoryScan({ limit: 300, prioritizeHearted: true })
+  } finally {
+    starting.value = false
+  }
+}
 
 async function runQuery(): Promise<void> {
   const bpmBucket = overview.value?.bpmBuckets.find((b) => b.id === selectedBpm.value)
@@ -62,13 +93,13 @@ onMounted(async () => {
         <p>利用已有 CLAP 向量零重算打出场景/乐器/氛围标签，并支持红心优先增量扫描 BPM 与调性，反哺智能筛选与 K 歌定调。</p>
       </div>
       <div class="ma-actions">
-        <button type="button" class="primary-button" :disabled="running" @click="ma.startSemanticTagging()">
-          <i class="bi bi-stars" aria-hidden="true"></i> 一键盘活 CLAP 语义打标
+        <button type="button" class="primary-button" :disabled="running" @click="handleStartSemantic()">
+          <i class="bi bi-stars" aria-hidden="true"></i> {{ running && job?.kind === 'semantic' ? `CLAP 打标中 (${progressPct}%)…` : '一键盘活 CLAP 语义打标' }}
         </button>
-        <button type="button" class="secondary-button" :disabled="running || !overview?.karaokeAnalyzerAvailable" @click="ma.startTheoryScan({ limit: 300, prioritizeHearted: true })">
-          <i class="bi bi-music-note" aria-hidden="true"></i> 增量扫描 BPM / 调性 (300首)
+        <button type="button" class="secondary-button" :disabled="running || !overview?.karaokeAnalyzerAvailable" @click="handleStartTheory()">
+          <i class="bi bi-music-note" aria-hidden="true"></i> {{ running && job?.kind === 'theory' ? `扫描中 (${progressPct}%)…` : '增量扫描 BPM / 调性 (300首)' }}
         </button>
-        <button v-if="running" type="button" class="secondary-button" @click="ma.stopJob()">停止</button>
+        <button v-if="job?.status === 'running'" type="button" class="secondary-button" @click="ma.stopJob()">停止</button>
       </div>
     </div>
 
@@ -88,10 +119,15 @@ onMounted(async () => {
     </div>
 
     <div v-if="job && job.status !== 'idle'" class="ma-job-strip" :class="`is-${job.status}`">
-      <span>{{ job.stageText }}</span>
-      <span v-if="job.total > 0" class="ma-job-pct">
-        {{ job.processed.toLocaleString() }} / {{ job.total.toLocaleString() }}
-      </span>
+      <div class="ma-job-row">
+        <span>{{ job.stageText }}</span>
+        <span v-if="job.total > 0" class="ma-job-pct">
+          {{ job.processed.toLocaleString() }} / {{ job.total.toLocaleString() }} ({{ progressPct }}%)
+        </span>
+      </div>
+      <div v-if="job.status === 'running'" class="ma-progress-track">
+        <div class="ma-progress-fill" :style="{ width: `${Math.max(4, progressPct)}%` }"></div>
+      </div>
     </div>
     <div v-if="ma.error.value" class="ma-error">{{ ma.error.value }}</div>
 
@@ -175,7 +211,10 @@ onMounted(async () => {
 .ma-stat { padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.03); border: 1px solid var(--mb-divider); display: flex; flex-direction: column; gap: 3px; }
 .ma-stat span { font-size: 11px; color: var(--mb-text-secondary); }
 .ma-stat strong { font-size: 18px; font-variant-numeric: tabular-nums; }
-.ma-job-strip { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-radius: 9px; font-size: 12px; background: rgba(59,130,246,0.12); color: #bfdbfe; }
+.ma-job-strip { display: flex; flex-direction: column; gap: 6px; padding: 9px 12px; border-radius: 9px; font-size: 12px; background: rgba(59,130,246,0.12); color: #bfdbfe; }
+.ma-job-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.ma-progress-track { height: 6px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
+.ma-progress-fill { height: 100%; background: var(--mb-accent, #fa243c); transition: width 0.25s ease; }
 .ma-job-strip.is-completed { background: rgba(34,197,94,0.12); color: #bbf7d0; }
 .ma-job-strip.is-failed { background: rgba(239,68,68,0.12); color: #fecaca; }
 .ma-error { font-size: 12px; color: #fca5a5; }
