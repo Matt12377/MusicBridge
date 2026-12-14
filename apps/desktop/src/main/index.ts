@@ -41,7 +41,7 @@ import { installKaraokeHandlers } from './karaoke-ipc.js'
 import { installEnginesHandlers } from './engines-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
-import { browseListening } from './mobile-listening-browser.js'
+import { browseListening, createBrowseIpcReader } from './mobile-listening-browser.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
 import { createMobileBonjourPublisher } from './mobile-bonjour.js'
 import { createMobilePairingPromptCoordinator } from './mobile-pairing-prompt.js'
@@ -3745,7 +3745,14 @@ async function bootstrap(): Promise<void> {
         const providerPage = ['netease', 'netease-list'].includes(query.get('kind') ?? '')
         const scope = providerPage ? await ctx.contentPort.resolveScope(principal, signal) : null
         if (scope && scope.providerEpoch === null) throw new MobileServiceError(403, 'RESOURCE_REVOKED')
-        const page = await browseListening(query, (command, payload) => supervisor.request(command, payload, principal.datasetId, { signal }))
+        const page = await browseListening(
+          query,
+          createBrowseIpcReader(
+            (command, payload, datasetId, read) => supervisor.request(command, payload, datasetId, read),
+            principal.datasetId,
+            signal,
+          ),
+        )
         if (scope) await ctx.contentPort.assertScope(scope)
         return page
       },

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import type { MBListeningQueueRequest, MobileHeaderPairs, PlaybackSnapshot } from '@music-bridge/contracts';
+import { isLibraryReadCommand, type MBListeningQueueRequest, type MobileHeaderPairs, type PlaybackSnapshot } from '@music-bridge/contracts';
 import { createMobileRoonRemoteBackend, type MobileRoonRemotePort } from '../src/main/mobile-roon-remote-backend.js';
 import { createMobileDaily35Backend, type MobileDaily35Port } from '../src/main/mobile-daily35-backend.js';
-import { browseListening } from '../src/main/mobile-listening-browser.js';
+import { browseListening, createBrowseIpcReader } from '../src/main/mobile-listening-browser.js';
 import type { MobileAuthService } from '../../../packages/bridge-core/src/mobile/types.js';
 
 const auth = {
@@ -142,4 +142,42 @@ test('流派、子类、语种及文本同时送到查询，第二页延续同�
   const last = await browseListening(filters,read);
   assert.deepEqual(captured[1],{offset:60,limit:60,language:'粤语',primaryGenre:'爵士',subGenre:'人声',query:'现场'});
   assert.equal(last.next,null); assert.equal(first.revision,last.revision); assert.equal(last.rows[0]?.id,'60');
+});
+
+test('createBrowseIpcReader 仅对 LIBRARY_READ_COMMANDS 传递读取取消协议，本地频道/流派/声学不被 CoreSupervisor 拒绝', async () => {
+  const signal = new AbortController().signal;
+  const observed: Array<{ command: string; hasRead: boolean }> = [];
+  const supervisorRequest = (async (command: string, _payload: unknown, _datasetId?: string, read?: { signal?: AbortSignal }) => {
+    if (read && !isLibraryReadCommand(command)) {
+      throw new Error('写命令不能使用读取取消协议');
+    }
+    observed.push({ command, hasRead: Boolean(read) });
+    if (command === 'mousaDaily35.getLocalChannelPreviews') return { channels: [] };
+    if (command === 'mousaDaily35.getLocalChannel') {
+      return { channel: { id: 'hk-tw-pop', title: '港台流行' }, generatedDate: '2026-12-14', seedSalt: 0, items: [] };
+    }
+    if (command === 'libraryGovernance.getGenreFacets') return { languages: [], genres: [], updatedAt: 0 };
+    if (command === 'libraryGovernance.listTracksByFacet') return { total: 0, revision: 'r1', items: [] };
+    if (command === 'musicAnalysis.getOverview') return { tagBuckets: [] };
+    if (command === 'musicAnalysis.queryTracks') return { total: 0, hasMore: false, items: [] };
+    if (command === 'library.playlists') return [];
+    throw new Error('unexpected command ' + command);
+  }) as Parameters<typeof createBrowseIpcReader>[0];
+
+  const reader = createBrowseIpcReader(supervisorRequest, 'dataset-1', signal);
+  await browseListening(new Map([['kind', 'channels']]), reader);
+  await browseListening(new Map([['kind', 'channel'], ['id', 'hk-tw-pop']]), reader);
+  await browseListening(new Map([['kind', 'genres']]), reader);
+  await browseListening(new Map([['kind', 'semantic']]), reader);
+  await browseListening(new Map([['kind', 'netease']]), reader);
+
+  assert.deepEqual(observed, [
+    { command: 'mousaDaily35.getLocalChannelPreviews', hasRead: false },
+    { command: 'mousaDaily35.getLocalChannel', hasRead: false },
+    { command: 'libraryGovernance.getGenreFacets', hasRead: false },
+    { command: 'libraryGovernance.listTracksByFacet', hasRead: false },
+    { command: 'musicAnalysis.getOverview', hasRead: false },
+    { command: 'musicAnalysis.queryTracks', hasRead: false },
+    { command: 'library.playlists', hasRead: true },
+  ]);
 });

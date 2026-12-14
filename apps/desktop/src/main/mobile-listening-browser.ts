@@ -1,9 +1,27 @@
 import {
-  MOUSA_LOCAL_CHANNELS, isMousaLocalChannelId, type IpcCommand, type IpcCommandPayloads, type IpcCommandResults,
+  isLibraryReadCommand, MOUSA_LOCAL_CHANNELS, isMousaLocalChannelId,
+  type IpcCommand, type IpcCommandPayloads, type IpcCommandResults,
 } from '@music-bridge/contracts';
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js';
 
 type Read = <C extends IpcCommand>(command: C, payload: IpcCommandPayloads[C]) => Promise<IpcCommandResults[C]>;
+
+/** 仅对受读取取消协议支持的命令透传 `{ signal }`，避免 CoreSupervisor 以 INVALID_IPC_REQUEST 拒绝本地频道/流派/声学只读查询。 */
+export function createBrowseIpcReader(
+  request: <C extends IpcCommand>(
+    command: C,
+    payload: IpcCommandPayloads[C],
+    expectedDatasetId?: string,
+    read?: { signal?: AbortSignal },
+  ) => Promise<IpcCommandResults[C]>,
+  datasetId: string,
+  signal: AbortSignal,
+): Read {
+  return (command, payload) =>
+    isLibraryReadCommand(command)
+      ? request(command, payload, datasetId, { signal })
+      : request(command, payload, datasetId);
+}
 
 interface ListeningRow {
   id: string;
