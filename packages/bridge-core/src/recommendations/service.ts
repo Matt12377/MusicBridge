@@ -875,19 +875,30 @@ export class MousaDaily35Service {
         accountDomain: options.accountDomain,
       });
       const distinctHashes: string[] = [];
+      const sampleTrackIds: string[] = [];
       const seen = new Set<string>();
       for (const item of playlist.items) {
         const hash = item.recording.localArtworkHash;
         if (hash && !seen.has(hash)) {
           seen.add(hash);
           distinctHashes.push(hash);
+          if (item.localTrackId) sampleTrackIds.push(item.localTrackId);
           if (distinctHashes.length >= 4) break;
+        }
+      }
+      if (sampleTrackIds.length < 4) {
+        for (const item of playlist.items) {
+          if (item.localTrackId && !sampleTrackIds.includes(item.localTrackId)) {
+            sampleTrackIds.push(item.localTrackId);
+            if (sampleTrackIds.length >= 4) break;
+          }
         }
       }
       channels.push({
         channelId,
         totalMatched: playlist.totalMatched,
         artworkHashes: distinctHashes,
+        ...(sampleTrackIds.length > 0 ? { sampleTrackIds } : {}),
       });
     }
     return { channels };
@@ -921,19 +932,30 @@ export class MousaDaily35Service {
         accountDomain: options.accountDomain,
       });
       const distinctHashes: string[] = [];
+      const sampleTrackIds: string[] = [];
       const seen = new Set<string>();
       for (const item of playlist.items) {
         const hash = item.recording.localArtworkHash;
         if (hash && !seen.has(hash)) {
           seen.add(hash);
           distinctHashes.push(hash);
+          if (item.localTrackId) sampleTrackIds.push(item.localTrackId);
           if (distinctHashes.length >= 4) break;
+        }
+      }
+      if (sampleTrackIds.length < 4) {
+        for (const item of playlist.items) {
+          if (item.localTrackId && !sampleTrackIds.includes(item.localTrackId)) {
+            sampleTrackIds.push(item.localTrackId);
+            if (sampleTrackIds.length >= 4) break;
+          }
         }
       }
       channels.push({
         channelId,
         totalMatched: playlist.totalMatched,
         artworkHashes: distinctHashes,
+        ...(sampleTrackIds.length > 0 ? { sampleTrackIds } : {}),
       });
     }
     return { channels };

@@ -212,6 +212,7 @@ export interface MousaLocalChannelPreview {
   channelId: MousaLocalChannelId;
   totalMatched: number;
   artworkHashes: readonly string[];
+  sampleTrackIds?: readonly string[];
 }
 
 export interface MousaLocalChannelPreviewsResult {
@@ -763,7 +764,8 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
           isPlainRecord(ch)
           && isMousaLocalChannelId(ch.channelId)
           && typeof ch.totalMatched === 'number' && Number.isSafeInteger(ch.totalMatched) && ch.totalMatched >= 0
-          && Array.isArray(ch.artworkHashes) && ch.artworkHashes.length <= 8 && ch.artworkHashes.every(isHex64),
+          && Array.isArray(ch.artworkHashes) && ch.artworkHashes.length <= 8 && ch.artworkHashes.every(isHex64)
+          && (ch.sampleTrackIds === undefined || (Array.isArray(ch.sampleTrackIds) && ch.sampleTrackIds.length <= 8 && ch.sampleTrackIds.every(id => isNonEmptyString(id, 256)))),
         );
     case 'mousaDaily35.getLocalArtworkBatch':
       return isPlainRecord(value.items)

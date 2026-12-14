@@ -8,6 +8,10 @@ type Read = <C extends IpcCommand>(command: C, payload: IpcCommandPayloads[C]) =
 interface ListeningRow {
   id: string;
   title: string;
+  shortTitle?: string | undefined;
+  badge?: string | undefined;
+  accent?: string | undefined;
+  sampleTrackIds?: string[] | undefined;
   detail?: string | undefined;
   kind?: string | undefined;
   source?: 'local' | 'netease';
@@ -27,6 +31,7 @@ export interface ListeningPage {
   conditions?: string[];
   languages?: { code: string; label: string; trackCount: number }[];
   genres?: { code: string; label: string; trackCount: number; subGenres: readonly { code: string; label: string; trackCount: number }[] }[];
+  semanticTags?: { code: string; label: string; trackCount: number }[];
 }
 
 function invalid(): never { throw new MobileServiceError(400, 'INVALID_REQUEST'); }
@@ -45,20 +50,59 @@ export async function browseListening(query: ReadonlyMap<string, string>, read: 
   });
   if (kind === 'channels') {
     const previews = await read('mousaDaily35.getLocalChannelPreviews', {});
-    return slice('本地精选频道', MOUSA_LOCAL_CHANNELS.map(channel => ({
-      id: channel.id, kind: 'channel', title: channel.title, detail: channel.subtitle,
-      count: previews.channels.find(item => item.channelId === channel.id)?.totalMatched ?? 0,
-    })));
+    return slice('本地精选频道', MOUSA_LOCAL_CHANNELS.map(channel => {
+      const preview = previews.channels.find(item => item.channelId === channel.id);
+      return {
+        id: channel.id,
+        kind: 'channel',
+        title: channel.title,
+        shortTitle: channel.shortTitle,
+        badge: channel.badge,
+        accent: channel.accent,
+        detail: channel.subtitle,
+        count: preview?.totalMatched ?? 0,
+        ...(preview?.sampleTrackIds?.length ? { sampleTrackIds: [...preview.sampleTrackIds] } : {}),
+      };
+    }));
   }
   if (kind === 'channel') {
     if (!isMousaLocalChannelId(id)) return invalid();
-    const result = await read('mousaDaily35.getLocalChannel', { channelId: id });
+    const seed = Number(query.get('seed') ?? '0');
+    const result = await read('mousaDaily35.getLocalChannel', { channelId: id, ...(seed > 0 ? { refresh: true } : {}) });
     return slice(result.channel.title, result.items.flatMap(({ recording, localTrackId, audioFormat, reasonText }) => {
       const source = recording.sources.find(s => s.sourceKind === 'local' && (s.sourceEntityId === localTrackId || s.trackId === localTrackId));
       if (source?.isCueSegment) return [];
       return [{ source: 'local', id: localTrackId, title: recording.title, artist: recording.artists.join(' / '),
         album: recording.album, version: source?.editionLabel ?? recording.versionMarkers.join(' · '), format: audioFormat, detail: reasonText }];
     }), [result.generatedDate, result.seedSalt].join('/'));
+  }
+  if (kind === 'semantic') {
+    const tag = query.get('genre') || undefined;
+    if (tag && tag.length > 100) return invalid();
+    const [overview, result] = await Promise.all([
+      read('musicAnalysis.getOverview', {}),
+      read('musicAnalysis.queryTracks', { ...(tag ? { tag } : {}), ...(q ? { query: q } : {}), limit, offset }),
+    ]);
+    return {
+      title: '声学语义标签',
+      total: result.total,
+      next: result.hasMore ? offset + result.items.length : null,
+      semanticTags: overview.tagBuckets.map(b => ({ code: b.tag, label: b.label, trackCount: b.count })),
+      rows: result.items.map(t => {
+        const meta: string[] = [];
+        if (t.keyName) meta.push(t.keyName);
+        if (t.bpm) meta.push(`${Math.round(t.bpm)} BPM`);
+        if (t.dynamicRangeDb && t.dynamicRangeDb < 35) meta.push(`DR ${t.dynamicRangeDb.toFixed(1)}`);
+        return {
+          source: 'local' as const,
+          id: t.sourceEntityId,
+          title: t.title,
+          artist: t.artist,
+          album: t.album || undefined,
+          detail: meta.length > 0 ? meta.join(' · ') : undefined,
+        };
+      }),
+    };
   }
   if (kind === 'genres') {
     const language = query.get('language') || undefined, primaryGenre = query.get('genre') || undefined, subGenre = query.get('sub') || undefined;
