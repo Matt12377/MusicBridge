@@ -153,9 +153,12 @@ const RE_WESTERN_PATH = /(欧美|歐美|英文|英语|英語|western|english|bil
 const RE_LIVE_MARK = /(演唱会|演唱會|live|unplugged|音乐会|音樂會|现场|現場|in\s*concert|拉阔|拉闊|红馆|紅館|巡回|巡迴|实况|實況|告别|告別|acoustics?\s*live)/iu;
 const RE_AUDIOPHILE_MARK = /(sacd|xr?cd|hdcd|dxd|dsd|hqcd|k2hd|lpcd|母带|母帶|试音|試音|发烧|發燒|金碟|黑胶|黑膠|24bit|96khz|192khz|hi-?res|雨果|柏菲|瑞鸣|瑞鳴|妙音|风林|風林|天艺|天藝)/iu;
 const RE_CLASSICAL_PATH = /(?:^|\/)(?:古典|classical|交响|交響|室内乐|室內樂|协奏曲|協奏曲)(?:\/|$)/iu;
-const RE_CLASSICAL_META = /(beethoven|mozart|bach|chopin|tchaikovsky|mahler|vivaldi|rachmanin|debussy|brahms|schubert|liszt|haydn|handel|dvorak|prokofiev|shostakovich|mendelssohn|ravel|stravinsky|symphony|concerto|sonata|quartet|requiem|nocturne|\bop\.\s*\d+|\bbwv\s*\d+|贝多芬|莫扎特|巴赫|肖邦|柴可夫斯基|马勒|维瓦尔第|拉赫玛尼诺夫|德彪西|勃拉姆斯|舒伯特|李斯特|海顿|交响曲|协奏曲|奏鸣曲|弦乐四重奏|安魂曲)/iu;
+const RE_STRICT_CLASSICAL_WORK = /(?:\b(?:beethoven|mozart|bach|chopin|tchaikovsky|mahler|vivaldi|rachmanin\w*|debussy|brahms|schubert|liszt|haydn|handel|dvorak|prokofiev|shostakovich|mendelssohn|ravel|stravinsky|corelli|schumann|wagner|sibelius|paganini|puccini|verdi|berlioz|elgar|bruckner|saint-sa[eë]ns|scarlatti|telemann|albinoni|pachelbel|respighi|bart[oó]k|symphony\s+no\.|piano\s+concerto|violin\s+concerto|cello\s+concerto|piano\s+sonata|string\s+quartet|philharmonic|chamber\s+orchestra|sinfonia)\b|\b(?:bwv|op\.|rv|wq\.?|hob\.|k\.|d\.)\s*\d+|贝多芬|莫扎特|巴赫|柴可夫斯基|马勒|维瓦尔第|拉赫玛尼诺夫|德彪西|勃拉姆斯|舒伯特|李斯特|海顿|亨德尔|德沃夏克|科莱里|舒曼|瓦格纳|斯特拉文斯基|肖斯塔科维奇|门德尔松|拉威尔|西贝柳斯|帕格尼尼|威尔第|普契尼|布鲁克纳)/iu;
+const RE_NON_CLASSICAL_POLLUTION = /(?:アニメ|サントラ|サウンドトラック|soundtrack|original\s*score|\bost\b|劇場版|tv\s*animation|电影原声|電影原聲|游戏原声|遊戲原聲|午夜剧院|中国人中国心|超级精装|經典金曲|经典金曲|钢琴精选集|鋼琴精選集|演唱会|演唱會|音乐会|音樂會|金曲)/iu;
+const RE_OTHER_POP_ROOT_PATH = /(?:^|\/)(?:华语|華語|日韩|日韓|爵士|纯音乐|純音樂)(?:\/|$)/iu;
 const RE_JAZZ_PATH = /(?:^|\/)(?:爵士|jazz|bossa\s*nova|swing|bebop)(?:\/|$)/iu;
-const RE_JAZZ_META = /(jazz|bossa\s*nova|quartet|trio|quintet|saxophone|blue\s*note|verve|miles\s*davis|bill\s*evans|chet\s*baker|john\s*coltrane|stan\s*getz|ella\s*fitzgerald|nina\s*simone|diana\s*krall|norah\s*jones|lisa\s*ono|小野丽莎|爵士)/iu;
+const RE_JAZZ_META = /(jazz|bossa\s*nova|quartet|trio|quintet|saxophone|blue\s*note|verve|miles\s*davis|bill\s*evans|chet\s*baker|john\s*coltrane|stan\s*getz|ella\s*fitzgerald|nina\s*simone|diana\s*krall|norah\s*jones|lisa\s*ono|joanna\s*wang|susan\s*wong|小野丽莎|王若琳|爵士)/iu;
+const JAZZ_CROSSOVER_ASIAN_ARTISTS = makeArtistSet(['王若琳', 'joannawang', '小野丽莎', 'lisaono', 'susanwong']);
 const RE_INSTRUMENTAL_PATH = /(?:^|\/)(?:纯音乐|純音樂|轻音乐|輕音樂|器乐|器樂|new\s*age|instrumental|钢琴|鋼琴|古筝|古箏|二胡)(?:\/|$)/iu;
 const RE_LATE_NIGHT_META = /(深夜|夜曲|晚安|微醺|unplugged|不插电|不插電|nocturne|lullaby|midnight|after\s*hours)/iu;
 
@@ -420,22 +423,50 @@ export function classifyTrackForLocalChannel(
 
     case 'classical': {
       if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const inClassicalDir = RE_CLASSICAL_PATH.test(fullPath);
+      if (inClassicalDir) {
+        signals.push('古典曲库目录');
+        if (hasSem('strings_orch')) signals.push('弦乐交响');
+        else if (hasSem('piano_focus')) signals.push('钢琴独奏');
+        const badge = track.editionLabel || (dr !== undefined && dr >= 14 ? `DR ${dr.toFixed(1)}` : track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+        return {
+          matched: true,
+          confidence: 1.0,
+          signals,
+          reasonText: `${signals.slice(0, 2).join(' · ')} · ${badge}`,
+        };
+      }
+
+      // 严禁华语/日韩流行歌手、动漫/影视/游戏 OST 借脏 ID3 标签混入古典频道
+      if (isCantoPrimary || isHkBilingual || isTwSg || isMainland || isJpKrArtist || isAsianLatin) {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+      if (RE_NON_CLASSICAL_POLLUTION.test(allText)) {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+      if (govGenre && govGenre !== 'classical') {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+
+      const hasStrictWork = RE_STRICT_CLASSICAL_WORK.test(allText);
+      const inOtherPopRoot = RE_OTHER_POP_ROOT_PATH.test(fullPath);
+      // 位于 /华语 /日韩 /爵士 /纯音乐 目录下的曲目，必须明确命中西方严肃古典作曲家或作品编号才允许收录
+      if (inOtherPopRoot && !hasStrictWork) {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+
       let score = 0;
-      if (govGenre === 'classical') { score += 1.0; signals.push('治理流派 · 古典'); }
-      if (RE_CLASSICAL_PATH.test(fullPath)) { score += 0.95; signals.push('古典曲库目录'); }
-      if (RE_CLASSICAL_META.test(metaText)) { score += 0.85; signals.push('古典名作特征'); }
-      if (hasSem('strings_orch') && vocalType === 'instrumental') {
-        score += score > 0 ? 0.2 : 0.5;
+      if (hasStrictWork) { score += 0.9; signals.push('古典作曲家/作品编号'); }
+      if (govGenre === 'classical' && !inOtherPopRoot) { score += 0.85; signals.push('治理流派 · 古典'); }
+      if (hasSem('strings_orch') && vocalType === 'instrumental' && score > 0) {
+        score += 0.1;
         signals.push('CLAP 弦乐交响');
       }
-      if (govGenre && govGenre !== 'classical' && !RE_CLASSICAL_PATH.test(fullPath)) {
-        score = 0;
-      }
-      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      if (score < 0.85) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       const badge = track.editionLabel || (dr !== undefined && dr >= 14 ? `DR ${dr.toFixed(1)}` : track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
-        confidence: Math.min(1, score),
+        confidence: Math.min(0.92, score),
         signals,
         reasonText: `${signals[0] ?? '古典音乐'} · ${badge}`,
       };
@@ -443,20 +474,39 @@ export function classifyTrackForLocalChannel(
 
     case 'jazz': {
       if (isDrOutlier) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      const inJazzDir = RE_JAZZ_PATH.test(fullPath);
+      if (inJazzDir) {
+        signals.push('爵士曲库目录');
+        if (hasSem('jazz_ensemble')) signals.push('CLAP 爵士编制');
+        const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
+        return {
+          matched: true,
+          confidence: 1.0,
+          signals,
+          reasonText: `${signals.slice(0, 2).join(' · ')} · ${badge}`,
+        };
+      }
+      if (govGenre === 'classical' || govGenre === 'hiphop_rap' || hasSem('rock_band')) {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
+      const isKnownJazzCrossover = hasAnyArtist(JAZZ_CROSSOVER_ASIAN_ARTISTS);
+      const hasJazzMeta = RE_JAZZ_META.test(metaText);
+      // 严禁华语/日韩普通老歌借脏 ID3「Jazz」标签混入爵士频道（保留明确爵士跨界艺人如王若琳/小野丽莎）
+      if ((isCantoPrimary || isHkBilingual || isTwSg || isMainland || isJpKrArtist) && !isKnownJazzCrossover && !/jazz|bossa\s*nova|爵士/iu.test(`${title} ${album}`)) {
+        return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      }
       let score = 0;
-      if (govGenre === 'jazz') { score += 1.0; signals.push('治理流派 · 爵士'); }
-      if (RE_JAZZ_PATH.test(fullPath)) { score += 0.95; signals.push('爵士曲库目录'); }
-      if (RE_JAZZ_META.test(metaText)) { score += 0.82; signals.push('爵士乐手/厂牌'); }
+      if (govGenre === 'jazz') { score += 0.92; signals.push('治理流派 · 爵士'); }
+      if (hasJazzMeta) { score += 0.85; signals.push('爵士乐手/厂牌'); }
       if (hasSem('jazz_ensemble') && !hasSem('rock_band')) {
         score += 0.8;
         signals.push('CLAP 爵士编制');
       }
-      if (govGenre === 'classical' || govGenre === 'hiphop_rap') score = 0;
-      if (score < 0.75) return { matched: false, confidence: 0, signals: [], reasonText: '' };
+      if (score < 0.78) return { matched: false, confidence: 0, signals: [], reasonText: '' };
       const badge = track.editionLabel || (track.audioFormat ? `本地 ${track.audioFormat}` : '本地无损');
       return {
         matched: true,
-        confidence: Math.min(1, score),
+        confidence: Math.min(0.94, score),
         signals,
         reasonText: `${signals[0] ?? '爵士精选'} · ${badge}`,
       };

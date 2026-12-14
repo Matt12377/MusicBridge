@@ -405,6 +405,82 @@ test('11 local channels consume governance genres/languages and calibrated CLAP 
   assert.equal(classifyTrackForLocalChannel(drOutlier, 'live-audiophile').matched, false);
   assert.equal(classifyTrackForLocalChannel(drOutlier, 'late-night').matched, false);
 
+  // Dirty-ID3 pop/anime tracks in /华语 & /日韩 must NEVER leak into Classical or Jazz channels
+  const dirtyCantopopInClassical = {
+    trackId: 't-dirty-canto',
+    assetId: 'a-dirty-canto',
+    title: '你的名字我的姓氏',
+    artists: ['张学友'],
+    album: '1996-爱与交响曲[香港首版][WAV]',
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/华语',
+    relativePath: '张学友/1996-爱与交响曲[香港首版][WAV]/01.wav',
+    audioFormat: 'WAV',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'classical' as const,
+  };
+  assert.equal(classifyTrackForLocalChannel(dirtyCantopopInClassical, 'classical').matched, false);
+
+  const dirtyAnimeOstInClassical = {
+    trackId: 't-dirty-ost',
+    assetId: 'a-dirty-ost',
+    title: 'すずめ',
+    artists: ['RADWIMPS'],
+    album: 'すずめの戸締まり サウンドトラック',
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/日韩',
+    relativePath: 'RADWIMPS/すずめの戸締まり/01.flac',
+    audioFormat: 'FLAC',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'classical' as const,
+  };
+  assert.equal(classifyTrackForLocalChannel(dirtyAnimeOstInClassical, 'classical').matched, false);
+
+  const realClassicalInJpRoot = {
+    trackId: 't-kodama',
+    assetId: 'a-kodama',
+    title: 'Piano Sonata No. 25 in G Major, Op. 79',
+    artists: ['Mari Kodama'],
+    album: 'Beethoven: Piano Sonatas',
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/日韩',
+    relativePath: 'Mari Kodama/Beethoven. Piano Sonatas/01.flac',
+    audioFormat: 'FLAC',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'classical' as const,
+  };
+  assert.equal(classifyTrackForLocalChannel(realClassicalInJpRoot, 'classical').matched, true);
+
+  const dirtyOldieInJazz = {
+    trackId: 't-dirty-jazz',
+    assetId: 'a-dirty-jazz',
+    title: '粉红色的回忆',
+    artists: ['韩宝仪'],
+    album: '韩宝仪金曲',
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/华语',
+    relativePath: '韩宝仪/韩宝仪金曲/01.wav',
+    audioFormat: 'WAV',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'jazz' as const,
+  };
+  assert.equal(classifyTrackForLocalChannel(dirtyOldieInJazz, 'jazz').matched, false);
+
+  const realJazzCrossover = {
+    trackId: 't-joanna',
+    assetId: 'a-joanna',
+    title: 'Let\'s Start From Here',
+    artists: ['王若琳'],
+    album: 'Start From Here (SACD)',
+    rootPath: '/Volumes/RoonMusic-4/RoonMusic/华语',
+    relativePath: '王若琳/Start From Here/01.flac',
+    audioFormat: 'FLAC',
+    isCueSegment: false,
+    playableDirect: true,
+    primaryGenre: 'jazz' as const,
+  };
+  assert.equal(classifyTrackForLocalChannel(realJazzCrossover, 'jazz').matched, true);
+
   // Smart playlist semantic tag boost ranks calibrated late_night female_vocal ahead
   const draft = buildSmartPlaylistDraft(
     '深夜女声爵士',
