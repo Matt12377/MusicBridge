@@ -30,7 +30,7 @@ function choose(candidate: LocalLyricsMatchCandidate): void {
 
 function focusableElements(): HTMLElement[] {
   if (!drawer.value) return []
-  return [...drawer.value.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+  return [...drawer.value.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
 }
 
 function keepFocusInside(event: KeyboardEvent): void {
@@ -70,10 +70,11 @@ onUnmounted(() => previousFocus?.focus())
         class="sidebar-popover lyrics-match-drawer"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="lyrics-match-heading"
+        :aria-labelledby="$slots.default ? undefined : 'lyrics-match-heading'" :aria-label="$slots.default ? '匹配或更换歌词' : undefined" :class="{'is-governance':$slots.default}"
         @keydown.esc.stop.prevent="emit('close')"
         @keydown="keepFocusInside"
       >
+      <slot>
       <div class="popover-heading">
         <div><small>本地音乐歌词</small><strong id="lyrics-match-heading">候选歌曲</strong></div>
         <button type="button" class="popover-close" aria-label="关闭歌词匹配" @click="emit('close')">×</button>
@@ -108,6 +109,7 @@ onUnmounted(() => previousFocus?.focus())
         <button v-if="state.canRevoke" type="button" class="text-button lyrics-match-revoke" :disabled="busy" @click="emit('revoke')">取消匹配</button>
         <button type="button" class="secondary-button" @click="emit('close')">关闭</button>
       </div>
+      </slot>
       </section>
     </div>
   </Teleport>
@@ -116,7 +118,7 @@ onUnmounted(() => previousFocus?.focus())
 <style scoped>
 .lyrics-match-backdrop {
   position: fixed;
-  z-index: 40;
+  z-index: 18000;
   inset: 0;
   display: flex;
   justify-content: flex-end;
@@ -126,6 +128,7 @@ onUnmounted(() => previousFocus?.focus())
   backdrop-filter: blur(8px);
 }
 
+.lyrics-match-drawer.is-governance { width:min(740px,95vw); padding:0; }
 .lyrics-match-drawer {
   display: flex;
   box-sizing: border-box;

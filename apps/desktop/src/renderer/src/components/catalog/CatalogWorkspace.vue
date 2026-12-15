@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useCorrections } from '../../manual-corrections.js'
+const corrections = useCorrections()
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { catalogKindLabel, catalogKinds, catalogSourceLabel, type CatalogCategory, type CatalogItem, type CatalogKind } from '../../composables/catalog/catalog-presentation.js'
 import type { CatalogSection, useCatalogExperience } from '../../composables/catalog/useCatalogExperience.js'
@@ -17,6 +19,8 @@ let artistTimer: ReturnType<typeof setTimeout> | undefined, returnFocus: HTMLEle
 const selected = computed(() => props.model.detail.value)
 const categories: readonly { id: CatalogCategory; label: string }[] = [{ id: 'all', label: '综合' }, { id: 'tracks', label: '歌曲' }, { id: 'albums', label: '专辑' }, { id: 'artists', label: '艺术家' }]
 const shownKinds = computed(() => props.model.category.value === 'all' ? catalogKinds : [props.model.category.value])
+const albumTracks = computed(()=>selected.value?.tracks.items.flatMap(item=>item.identity.type==='local-track'
+  ? [{id:item.identity.value.track.id,title:item.title}] : [])??[])
 const localDetail = computed(() => selected.value?.item.identity.type === 'local-artist')
 const artistProfile = computed(() => selected.value?.profile)
 function pending(kind: CatalogKind): boolean { return props.model.selectedSources.value.some(source => props.model.searchSections[source][kind].loading) }
@@ -65,6 +69,10 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
       <header class="catalog-detail-hero">
         <CatalogArtwork :item="selected.item" :circular="selected.item.kind === 'artists'" />
         <div class="catalog-detail-title"><p class="section-kicker">{{ catalogSourceLabel[selected.item.source] }} · {{ selected.item.kind === 'artists' ? '艺术家' : '专辑' }}</p><h2>{{ selected.item.title }}</h2><p class="lede">{{ selected.item.subtitle }}</p>
+          <div v-if="corrections && selected.item.identity.type==='local-album' && selected.item.identity.value.representativeTrackId" class="button-row">
+            <button type="button" class="secondary-button" @click="corrections.open('cover',selected.item.identity.value.representativeTrackId,selected.item.identity.value)">更换封面</button>
+            <button type="button" class="secondary-button" @click="corrections.open('info',albumTracks[0]?.id||selected.item.identity.value.representativeTrackId,selected.item.identity.value,albumTracks)">整理专辑信息</button>
+          </div>
           <button v-if="localDetail" type="button" class="text-button catalog-link-action" @click="model.openBinding">{{ artistProfile?.artist.linkedNeteaseId ? '更正资料关联' : '关联艺术家资料' }}</button>
         </div>
       </header>

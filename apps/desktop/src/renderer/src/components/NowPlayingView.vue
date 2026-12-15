@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useCorrections } from '../manual-corrections.js'
+const corrections = useCorrections()
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalLyricsMatchSnapshot, LyricsSnapshot, PlaybackIssue, PlaybackSnapshot, TrackSummary } from '@music-bridge/contracts'
 import SidebarIcon from './sidebar/SidebarIcon.vue'
@@ -298,7 +300,8 @@ const actualQualityDetail = computed(() => {
       </div>
 
       <div class="now-playing-lyrics" aria-label="歌词滚动区域">
-        <div v-if="props.lyricsSnapshot.source || props.localLyricsMatchState.status !== 'hidden'" class="now-playing-lyrics-toolbar">
+        <div v-if="props.playbackSource==='local_file' || props.lyricsSnapshot.source || props.localLyricsMatchState.status !== 'hidden'" class="now-playing-lyrics-toolbar">
+          <button v-if="corrections && props.playbackSource==='local_file' && currentTrack" class="lyrics-match-trigger" type="button" @click="corrections.open('lyrics',playbackState?.local?.local_track_id || currentTrack.id)">匹配/更换歌词</button>
           <span v-if="props.lyricsSnapshot.source === 'roon-display'" class="lyrics-source-label">歌词来源：Roon Web Display</span>
           <span v-if="props.lyricsSnapshot.source === 'netease'" class="lyrics-source-label">歌词来源：网易云</span>
           <button

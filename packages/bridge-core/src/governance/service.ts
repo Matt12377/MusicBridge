@@ -1,3 +1,5 @@
+import type { LibraryManualAction, LibraryManualStatus } from '@music-bridge/contracts';
+import { writeManualSelection } from './manual-write.js';
 import type { ScanScope } from '../background-engines/scan-followup.js';
 import { lyricsEvidence, LyricsTasks } from './lyrics-policy.js';
 import { matchingStyle, type VerifiedStyle, libraryBindings, loadFileEvidence, evidenceFor, readEvidencePages } from './catalog-evidence.js';
@@ -164,11 +166,12 @@ export interface ControlledSourceWriteJournalEntry {
   id: string;
   timestamp: string;
   phase: 'intent' | 'committed' | 'rolled_back' | 'restored';
-  kind: 'artwork' | 'lyrics' | 'cue';
+  kind: 'artwork' | 'lyrics' | 'cue' | 'tags';
   destPath: string;
   beforeSha256: string | null;
   afterSha256: string;
   backupPath: string | null;
+  quarantine?: true;
   error?: string;
 }
 
@@ -527,6 +530,7 @@ export interface LibraryGovernanceServiceOptions {
   store: LibraryGovernanceStore;
   netease?: GovernanceNeteaseAlbumSearchPort | undefined;
   onGovernanceMutated?: (() => void) | undefined;
+  onLyricsConfirmed?: ((trackId: string) => void) | undefined;
   fetchImpl?: typeof fetch | undefined;
   /**
    * Audit #06: Controls whether governance is permitted to write/overwrite files inside user music directories.
@@ -581,6 +585,7 @@ export class LibraryGovernanceService {
   private readonly acousticIndexDir: string;
   private readonly store: LibraryGovernanceStore;
   private readonly netease?: GovernanceNeteaseAlbumSearchPort | undefined;
+  private readonly onLyricsConfirmed?: ((trackId:string) => void) | undefined;
   private readonly onGovernanceMutated?: (() => void) | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly lyricsResolver: MultiSourceLyricsResolver;
@@ -699,6 +704,7 @@ export class LibraryGovernanceService {
     });
     this.netease = options.netease;
     this.onGovernanceMutated = options.onGovernanceMutated;
+    this.onLyricsConfirmed = options.onLyricsConfirmed;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.lyricsResolver = new MultiSourceLyricsResolver(this.fetchImpl, this.netease);
     this.isSourceWriteEnabledOverride = options.isSourceWriteEnabled;
@@ -1237,6 +1243,7 @@ export class LibraryGovernanceService {
     if (!committed) {
       throw new Error(`未找到可恢复的受控写入日志记录：${journalId}`);
     }
+    if (committed.quarantine) throw new Error('本次原件保存在隔离区，请按对应 manifest.csv 核对后恢复');
     this.assertPathWithinAuthorizedRoot(committed.destPath, '恢复受控源写入备份');
 
     // Audit D06: Reject duplicate restore of an already-restored journal entry!
@@ -3248,6 +3255,123 @@ export class LibraryGovernanceService {
     return snap.health;
   }
 
+  /** 随手修按曲目编号精确读取，不依赖全库健康检查已完成。 */
+  private manualTrack(trackId: string): RawTrack {
+    const track = this.withReadOnlyDb<RawTrack | undefined>(this.collectionDbPath,undefined,db=>{
+      const bindings = libraryBindings(db);
+      const scope: ScanScope = { tracks:new Set([trackId]), neighbors:new Set([trackId]), assets:new Set(), directories:new Set(), neighborAssets:new Set() };
+      return [...this.catalogueTracks(db,bindings,new Map(),this.catalogueRoots(db,bindings),scope)][0];
+    });
+    if (!track?.rootPath) throw new Error('曲目已变动或曲库未就绪，请重新打开专辑');
+    return track;
+  }
+
+  private readonly writing = new Set<string>();
+
+  async manualAction(input: LibraryManualAction): Promise<LibraryManualStatus> {
+    const enabled = this.isSourceWriteEnabled();
+    if (input.action==='settings') {
+      const saved = this.store.manualEntries('review');
+      // 持久化决定长期保留，但只从当前仍存在的同一条异常里扣数。
+      let reviews = saved;
+      if (saved.length && this.cachedSnapshot) {
+        const active = new Set<string>();
+        for (const [bucket,items] of Object.entries(this.cachedSnapshot.buckets)) {
+          for (const issue of items) active.add(JSON.stringify([bucket,issue.id]));
+        }
+        reviews=saved.filter(([key])=>active.has(key));
+      }
+      return {
+        enabled, groups:this.store.manualEntries('group'), reviews,
+        hidden:this.store.manualEntries('hidden').map(([id,s])=>[id,JSON.parse(s).relativePath]),
+      };
+    }
+    if (input.action==='review') {
+      this.store.decide('review',JSON.stringify([input.bucket,input.issueId]),input.state==='clear'?null:input.state);
+      return {enabled};
+    }
+    if (input.action==='group') {
+      this.store.decide('group',input.albumId,input.group.trim() || null);
+      return {enabled};
+    }
+    if (input.action==='write') {
+      this.assertSourceWriteAllowed('同步已确认的资料');
+      if (input.confirmed!==true) throw new Error('本次写入未经确认');
+      let rootPath: string, relative: string, content: string;
+      let signature: string | undefined;
+      let tags: Record<string,string> | undefined;
+      if (input.field==='cover') {
+        const root = this.getRootByIdFast(input.rootId);
+        const art = this.store.getAllArtworkOverrides().get(input.rootId+'\0'+input.relativeDir);
+        if (!root || !art || !this.store.manualValue('artwork',art.albumKey)) throw new Error('请先确认主封面');
+        this.assertDirectorySingleReleaseForCover(input.rootId,input.relativeDir);
+        rootPath=root.path; relative=input.relativeDir; content=art.filePath;
+      } else {
+        const t = this.manualTrack(input.trackId);
+        if (t.isCueSegment) throw new Error('整轨分段不能写回整张母带，请保留私有修改');
+        rootPath=t.rootPath; relative=t.relative;
+        signature=this.withReadOnlyDb<string|undefined>(this.collectionDbPath, undefined, db => {
+          const row=db.prepare('SELECT data FROM local_catalog_observations WHERE track_id=? ORDER BY rowid DESC LIMIT 1').get(t.trackId);
+          const sig=typeof row?.data==='string' ? safeJson<{signature?:unknown}>(row.data,{}).signature : undefined;
+          return typeof sig==='string' ? sig : t.fileSignature;
+        });
+        if (input.field==='lyrics') {
+          const lyric=this.store.getLyricsOverride(input.trackId);
+          if (!lyric || !this.store.manualValue('lyrics',input.trackId)) throw new Error('请先确认歌词');
+          content=lyric.lrcText;
+        } else {
+          const ov=this.store.getAllOverlays(new Set([t.trackId])).get(t.trackId);
+          const locks = this.store.manualValue('metadata',t.trackId);
+          if (!ov || !locks) throw new Error('请先确认标签');
+          tags={};
+          const values = {title:ov.title,artist:ov.artist,album:ov.album,year:ov.year,editionLabel:ov.editionLabel,primaryGenre:ov.primaryGenre};
+          for (const [k,v] of Object.entries(values)) if (k in JSON.parse(locks) && v!==undefined) tags[k]=String(v);
+          if (!Object.keys(tags).length) throw new Error('没有可写回的非空标准标签');
+          content='';
+        }
+      }
+      const key=path.join(rootPath,relative).normalize('NFC').toLowerCase();
+      if (this.writing.has(key)) throw new Error('正在写入，请勿重复提交');
+      this.writing.add(key);
+      try {
+        await writeManualSelection({rootPath,relative,field:input.field,content,tags,signature,
+          journal: entry=>this.appendControlledWriteJournal(entry),
+          authorize:()=>{
+            this.assertSourceWriteAllowed('同步已确认的资料');
+            this.assertPathWithinAuthorizedRoot(path.join(rootPath,relative), '同步已确认的资料');
+          }});
+      } finally { this.writing.delete(key); }
+      return {enabled};
+    }
+    if (input.action==='unhide') {
+      this.store.decide('hidden',input.trackId,null);
+      this.invalidate(); this.onGovernanceMutated?.();
+      return {enabled};
+    }
+    const t=this.manualTrack(input.trackId);
+    if (input.action==='hide') {
+      this.store.decide('hidden',t.trackId,JSON.stringify({
+        trackId:t.trackId, assetId:t.assetId, rootId:t.rootId, relativeDir:getRelativeDir(t.relative),
+        relativePath:t.relative, sourceRole:'manual_hidden', reason:'手动隐藏', updatedAt:Date.now(),
+      }));
+      this.invalidate(); this.onGovernanceMutated?.();
+      return {enabled};
+    }
+    const ov=this.store.getAllOverlays(new Set([t.trackId])).get(t.trackId);
+    const year=ov?.year ?? t.rawYear;
+    return {enabled, chinese:path.basename(t.rootPath)==='华语',item:{
+      id:'manual-edit:'+t.trackId, bucket:'missing-metadata', trackId:t.trackId, rootId:t.rootId,
+      relativePath:t.relative, audioFormat:t.audioFormat, reason:'人工确认', title:ov?.title ?? t.rawTitle ?? '',
+      artist:ov?.artist ?? t.rawArtist ?? '', album:ov?.album ?? t.rawAlbum ?? '',
+      ...(year ? {year}:{}), ...(ov?.role ? {role:ov.role}:{}),
+      ...(ov?.editionLabel ? {editionLabel:ov.editionLabel}:{}), ...(ov?.primaryGenre ? {primaryGenre:ov.primaryGenre}:{}),
+    }};
+  }
+
+  getLockedLyrics(trackId:string): LyricsSnapshot | null {
+    return this.store.manualValue('lyrics',trackId) ? this.getCachedLyricsSnapshot(trackId) : null;
+  }
+
   listIssues(input: {
     bucket: LibraryGovernanceBucket;
     offset?: number | undefined;
@@ -3808,13 +3932,24 @@ export class LibraryGovernanceService {
 
   /** 目录级私有/源写封面落库前校验：同一目录混放不同专辑、年份或发行版本时拒绝整目录覆盖。 */
   private assertDirectorySingleReleaseForCover(rootId: string, cleanRelDir: string): void {
-    const snap = this.getSnapshot(false);
-    const overlays = this.store.getAllOverlays();
+    // 只核对当前目录，避免点一次换图就同步重建全库快照。
+    const members = this.withReadOnlyDb<RawTrack[]>(this.collectionDbPath,[], db => {
+      const rel = cleanRelDir ? cleanRelDir + '/' : '';
+      const rows = db.prepare(`SELECT t.id FROM local_catalog_assets a JOIN local_catalog_tracks t ON a.id=t.asset_id
+        WHERE a.root_id=? AND a.relative>=? AND a.relative<? AND instr(substr(a.relative,length(?)+1),'/')=0`)
+        .all(rootId,rel,rel ? cleanRelDir+'0' : '\u{10ffff}',rel);
+      const ids = new Set(rows.map(row=>String(row.id)));
+      const bindings = libraryBindings(db);
+      const scope: ScanScope = {tracks:ids,neighbors:ids,assets:new Set(),directories:new Set(),neighborAssets:new Set()};
+      return [...this.catalogueTracks(db,bindings,new Map(),this.catalogueRoots(db,bindings),scope)];
+    });
+    if (!members.length) throw new Error('该目录没有可核对的曲目，请先刷新入库记录');
+    const overlays = this.store.getAllOverlays(new Set(members.map(t=>t.trackId)));
     const targetDirKey = `${rootId}\0${cleanRelDir.normalize('NFC')}`;
     const releases = new Set<string>();
     const editions = new Set<string>();
     const years = new Set<number>();
-    for (const t of snap.tracksById.values()) {
+    for (const t of members) {
       if (t.dirKey.normalize('NFC') !== targetDirKey) continue;
       const ov = overlays.get(t.trackId);
       if (ov?.role === 'whole_disc_master' || ov?.role === 'sacd_iso_master') continue;
@@ -3831,6 +3966,7 @@ export class LibraryGovernanceService {
   }
 
   async applyAlbumCover(input: {
+    manual?: boolean | undefined;
     rootId: string;
     relativeDir: string;
     imageUrl: string;
@@ -3912,7 +4048,8 @@ export class LibraryGovernanceService {
     // Audit #06: When controlled source writes are disabled (default) or privateOnly is requested (auto pipeline),
     // store purely in Mousa app-data DB path with ZERO mutation to the user's music folder.
     let destPath: string;
-    if (!input.privateOnly && this.isSourceWriteEnabled()) {
+    if (!input.manual && this.store.manualValue('artwork',albumKey)) throw new Error('已保留手选封面');
+    if (!input.manual && !input.privateOnly && this.isSourceWriteEnabled()) {
       const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
       destPath = path.join(targetDir, fileName);
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录专辑封面');
@@ -3935,7 +4072,7 @@ export class LibraryGovernanceService {
       width: info.width,
       height: info.height,
       updatedAt: Date.now(),
-    });
+    }, input.manual);
 
     if (!input.deferInvalidate) {
       this.invalidate();
@@ -4993,6 +5130,7 @@ export class LibraryGovernanceService {
 
   updateTrackMetadata(input: {
     trackId: string;
+    albumTrackIds?: readonly string[] | undefined;
     title?: string | undefined;
     artist?: string | undefined;
     album?: string | undefined;
@@ -5005,11 +5143,7 @@ export class LibraryGovernanceService {
     role?: LibraryGovernanceTrackRole | undefined;
   }): LibraryGovernanceBatchReceipt {
     if (input.primaryGenre != null && !isPrimaryGenreCode(input.primaryGenre)) throw new Error('请选择已支持的流派。');
-    const snap = this.getSnapshot(false);
-    const track = snap.tracksById.get(input.trackId);
-    if (!track) {
-      throw new Error('未找到对应的曲目记录');
-    }
+    const track = this.manualTrack(input.trackId);
     const canonicalizeArtist = this.buildCanonicalizer();
     const cleanedTitle = input.title !== undefined ? input.title.trim() : undefined;
     const cleanedArtist = input.artist !== undefined ? input.artist.trim() : undefined;
@@ -5035,12 +5169,35 @@ export class LibraryGovernanceService {
       ruleSource: 'manual-edit',
     };
 
+    const patches = [patch];
+    if (input.albumTrackIds && (cleanedAlbum || input.year !== undefined || cleanedEdition !== undefined)) {
+      const ids = new Set(input.albumTrackIds);
+      if (!ids.has(track.trackId) || ids.size > 1000) throw new Error('无效的发行版范围');
+      const members = this.withReadOnlyDb<RawTrack[]>(this.collectionDbPath, [], db => {
+        const bindings = libraryBindings(db);
+        const scope: ScanScope = { tracks: ids, neighbors: ids, assets: new Set(), directories: new Set(), neighborAssets: new Set() };
+        return [...this.catalogueTracks(db, bindings, new Map(), this.catalogueRoots(db, bindings), scope)];
+      });
+      const releaseDir = (t: RawTrack) => getRelativeDir(t.relative).normalize('NFC').replace(/\/(?:cd|disc|disk)\s*0*\d+$/iu, '');
+      if (ids.size !== members.length || members.some(t=>t.rootId !== track.rootId || releaseDir(t) !== releaseDir(track))) {
+        throw new Error('曲目跨发行目录或已变化，请按发行版分别确认');
+      }
+      for (const member of members) {
+        if (member.trackId !== track.trackId) patches.push({
+          trackId: member.trackId,
+          ...(cleanedAlbum ? { album: cleanedAlbum } : {}),
+          ...(input.year !== undefined ? {year: input.year} : {}),
+          ...(cleanedEdition !== undefined ? {editionLabel: cleanedEdition} : {}),
+          confidence: 1, ruleSource: 'manual-edit',
+        });
+      }
+    }
     const label = cleanedTitle || track.rawTitle || path.basename(track.relative);
     const title = `手工编辑曲目标签：${label}`;
     const receipt = this.store.applyOverlayBatch({
       action: 'manual-edit',
       title,
-      patches: [patch],
+      patches,
     });
     this.invalidate();
     this.onGovernanceMutated?.();
@@ -5072,6 +5229,7 @@ export class LibraryGovernanceService {
   }
 
   async applyLocalAlbumCover(input: {
+    manual?: boolean | undefined;
     rootId: string;
     relativeDir: string;
     bytesBase64?: string | undefined;
@@ -5087,7 +5245,7 @@ export class LibraryGovernanceService {
         return this.applyLocalAlbumCover({
           rootId: input.rootId,
           relativeDir: input.relativeDir,
-          bytesBase64: input.imageUrl,
+          bytesBase64: input.imageUrl, manual: input.manual,
           sourceLabel: input.sourceLabel || 'embedded-cover',
           overwriteExisting: input.overwriteExisting,
           deferInvalidate: input.deferInvalidate,
@@ -5098,7 +5256,7 @@ export class LibraryGovernanceService {
         rootId: input.rootId,
         relativeDir: input.relativeDir,
         imageUrl: input.imageUrl,
-        sourceLabel: input.sourceLabel || 'pasted-url',
+        sourceLabel: input.sourceLabel || 'pasted-url', manual: input.manual,
         overwriteExisting: input.overwriteExisting,
         deferInvalidate: input.deferInvalidate,
         privateOnly: input.privateOnly,
@@ -5175,7 +5333,8 @@ export class LibraryGovernanceService {
     // Audit #06: When controlled source writes are disabled (default) or privateOnly is requested (auto pipeline),
     // keep pure-DB cover selection path inside Mousa's app-data dir (never writing/overwriting files in the music folder).
     let destPath: string;
-    if (!input.privateOnly && this.isSourceWriteEnabled()) {
+    if (!input.manual && this.store.manualValue('artwork',albumKey)) throw new Error('已保留手选封面');
+    if (!input.manual && !input.privateOnly && this.isSourceWriteEnabled()) {
       const fileName = info.ext === '.png' ? 'cover.png' : 'cover.jpg';
       destPath = path.join(targetDir, fileName);
       await this.writeControlledSourceFile(destPath, imageBuf, 'artwork', '写入源目录本地封面');
@@ -5198,7 +5357,7 @@ export class LibraryGovernanceService {
       width: info.width,
       height: info.height,
       updatedAt: Date.now(),
-    });
+    }, input.manual);
 
     if (!input.deferInvalidate) {
       this.invalidate();
@@ -5934,11 +6093,9 @@ export class LibraryGovernanceService {
     trackId: string;
     query?: string | undefined;
   }): Promise<readonly LibraryGovernanceLyricsCandidate[]> {
-    const snap = this.getSnapshot(false);
-    const track = snap.tracksById.get(input.trackId);
-    if (!track) throw new Error('未找到对应的曲目记录');
-    const ov = this.store.getAllOverlays().get(input.trackId);
-    const durRec = this.store.getAllDurations().get(track.assetId);
+    const track = this.manualTrack(input.trackId);
+    const ov = this.store.getAllOverlays(new Set([input.trackId])).get(input.trackId);
+    const durRec = this.store.getAllDurations(new Set([track.assetId])).get(track.assetId);
     const localDurMs = (durRec && durRec.durationMs > 0 ? durRec.durationMs : undefined) ?? track.rawDurationMs;
     const effTitle = ov?.title ?? track.rawTitle ?? path.basename(track.relative, path.extname(track.relative));
     const effArtist = ov?.canonicalArtist ?? ov?.artist ?? track.rawArtist ?? '';
@@ -5986,6 +6143,7 @@ export class LibraryGovernanceService {
   }
 
   async applyTrackLyrics(input: {
+    manual?: boolean;
     trackId: string;
     lrcText: string;
     overwriteExisting?: boolean | undefined;
@@ -5994,13 +6152,15 @@ export class LibraryGovernanceService {
     privateOnly?: boolean | undefined;
     resolvedTrack?: { rootPath: string; relative: string; dirKey: string } | undefined;
   }): Promise<{ written: boolean; lrcFilePath: string }> {
-    const track = input.resolvedTrack ?? this.getSnapshot(false).tracksById.get(input.trackId);
+    const track = input.resolvedTrack ?? this.manualTrack(input.trackId);
     if (!track) throw new Error('未找到对应的曲目记录');
     const { sourcePath, targetDir } = this.resolveSafeTrackPaths(track);
     const stem = path.basename(sourcePath, path.extname(sourcePath));
     const lrcFilePath = path.join(targetDir, `${stem}.lrc`);
     const normalizedText = input.lrcText.replace(/\r\n/gu, '\n').trim() + '\n';
-    const sourceWriteOn = !input.privateOnly && this.isSourceWriteEnabled();
+    if (input.manual && parsePrivateLyrics(normalizedText).status!=='ready') throw new Error('此歌词缺少有效时间轴，请选择可同步播放的候选');
+    if (!input.manual && this.store.manualValue('lyrics',input.trackId)) throw new Error('已保留手选歌词');
+    const sourceWriteOn = !input.manual && !input.privateOnly && this.isSourceWriteEnabled();
 
     if (sourceWriteOn) {
       const targetExists = await fsp.stat(targetDir).then(s => s.isDirectory(), () => false);
@@ -6041,7 +6201,7 @@ export class LibraryGovernanceService {
     const lrcExists = cachedDirStems
       ? cachedDirStems.has(stem.normalize('NFC').toLowerCase())
       : await fsp.access(lrcFilePath).then(() => true, () => false);
-    if (lrcExists) {
+    if (lrcExists && !(input.manual && input.overwriteExisting)) {
       if (input.overwriteExisting) {
         this.assertSourceWriteAllowed('写入源目录歌词 .lrc');
       }
@@ -6055,9 +6215,10 @@ export class LibraryGovernanceService {
       lrcText: normalizedText,
       sourceLabel: input.sourceLabel ?? '多源同步歌词',
       updatedAt: Date.now(),
-    });
+    }, input.manual);
     this.lyricsFilledInSession += 1;
     if (!input.deferInvalidate) this.notePrivateLyrics(input.trackId);
+    if (input.manual) this.onLyricsConfirmed?.(input.trackId);
     return { written: true, lrcFilePath: `mousa-db://lyrics/${input.trackId}` };
   }
 

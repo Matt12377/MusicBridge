@@ -138,7 +138,7 @@ function showContextMenu(event: MouseEvent, track: TrackSummary): void {
   contextTrack.value = track
   contextPosition.value = {
     x: Math.min(event.clientX, window.innerWidth - 190),
-    y: Math.min(event.clientY, Math.max(12, window.innerHeight - 230)),
+    y: Math.min(event.clientY, Math.max(12, window.innerHeight - 292)),
   }
 }
 
@@ -314,6 +314,7 @@ onUnmounted(() => {
       @click.stop
     >
       <strong>{{ contextTrack.title }}</strong>
+      <slot name="context-extra" :track="contextTrack" :close="closeContextMenu" />
       <button v-if="mousaHeart" type="button" role="menuitem" @click="toggleHeartFromContext">{{ isTrackHearted(contextTrack) ? '取消红心' : '加入红心歌单' }}</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play')" @click="playFromContext">播放</button>
       <button type="button" role="menuitem" :disabled="!canRequest(contextTrack, 'play-next')" @click="playNextFromContext">下一首播放</button>

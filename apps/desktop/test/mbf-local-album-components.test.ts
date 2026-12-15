@@ -20,6 +20,9 @@ import * as gridArtworkCache from '../src/renderer/src/composables/application/l
 import * as gridDisplayBudget from '../src/renderer/src/composables/application/local-library-browser/grid-display-budget.js'
 import { useGridWindow } from '../src/renderer/src/composables/useGridWindow.js'
 import { calculateVirtualWindow } from '../src/renderer/src/composables/virtualWindow.js'
+import * as karaokeContext from '../src/renderer/src/karaoke-context.js'
+import * as manualCorrections from '../src/renderer/src/manual-corrections.js'
+import * as workFolding from '../../../packages/bridge-core/src/governance/work-folding.js'
 import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import { installSyntheticDocumentRealm, syntheticRootNode } from './helpers/synthetic-dom-realm.js'
 
@@ -48,7 +51,7 @@ interface Host {
   getBoundingClientRect(): { top: number; left: number; bottom: number; right: number; width: number; height: number }
   readonly ownerDocument: object
 }
-async function mounted(t: test.TestContext, filename: string, initial: Record<string, unknown>) {
+async function mounted(t: test.TestContext, filename: string, initial: Record<string, unknown>, correctionCalls?: unknown[][]) {
   const document = { activeElement: null as Host | null, addEventListener() {}, removeEventListener() {} }
   // 复用正式测试 realm：Document/ShadowRoot 身份与 activeElement 均由真实 directive 判断。
   const restoreRealm = installSyntheticDocumentRealm(document)
@@ -108,6 +111,9 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
       if (resolved.endsWith('/local-library-browser/grid-display-budget.js')) return gridDisplayBudget
       if (name.endsWith('/useGridWindow.js')) return { useGridWindow }
       if (name.endsWith('/virtualWindow.js')) return { calculateVirtualWindow }
+      if (name.endsWith('/karaoke-context.js')) return karaokeContext
+      if (name.endsWith('/manual-corrections.js')) return manualCorrections
+      if (name.endsWith('/work-folding.js')) return workFolding
       if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       return localRequire(name)
     }
@@ -127,6 +133,10 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
   }, insert: (el, parent, anchor) => { remove(el); el.parent = parent; const index = anchor ? parent.children.indexOf(anchor) : -1; parent.children.splice(index < 0 ? parent.children.length : index, 0, el) }, remove, parentNode: el => el.parent, nextSibling: el => el.parent?.children[el.parent.children.indexOf(el) + 1] ?? null,
     querySelector: selector => selector === 'body' ? portal : null })
   const props = vue.reactive(initial), host = node('root'), app = renderer.createApp({ render: () => vue.h('div', { class: 'content-scroll' }, [vue.h(load(path.join(componentRoot, filename)), props)]) })
+  if (correctionCalls) app.provide(manualCorrections.correctionsKey, {
+    groups: vue.computed(() => new Map()),
+    open(...args: unknown[]) { correctionCalls.push(args) },
+  } as unknown as ReturnType<typeof manualCorrections.manualCorrections>)
   mountedRoot = host
   app.mount(host); t.after(() => app.unmount())
   const text = (el: Host = host): string => el.text + el.children.map(child => text(child)).join('')
@@ -137,6 +147,16 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
   await settle()
   return { props, all: (el?: Host) => el ? all(el) : [...all(host), ...all(portal)], text, settle, event, click, input, active: () => document.activeElement, scroll: () => all(host).find(el => el.props.class === 'content-scroll')! }
 }
+
+test('专辑入口传递真实曲目与发行版，不会因单击封面操作直接触发源写', async t => {
+  const id = track().facts.track.id
+  const selected = album(1, {representativeTrackId:id})
+  const calls: unknown[][] = []
+  const f = await mounted(t, 'LocalAlbumBrowser.vue', { state: snapshot({ selectedAlbum:selected, tracks:[track()], trackTotal:1, detailStatus:'ready' }),
+    roots:[libraryRoot], showControls:false }, calls)
+  for (const label of ['更换封面','整理专辑信息']) await f.click(f.all().find(el=>el.type==='button' && f.text(el).includes(label)))
+  assert.deepEqual(calls.map(([kind, trackId, album])=>[kind,trackId,(album as LocalAlbumSummary).id]),[['cover',id,selected.id],['info',id,selected.id]])
+})
 
 test('浏览只提供曲库筛选和播放，不分发补词或补图请求', async t => {
   const searches: unknown[] = [], actions: unknown[] = []

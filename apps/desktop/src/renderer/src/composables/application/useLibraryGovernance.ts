@@ -56,6 +56,23 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   const undoingBatchId = ref('')
   const actionNotice = ref('')
   const actionError = ref('')
+  const syncCover = ref(false)
+  const syncLyrics = ref(false)
+  const syncTags = ref(false)
+  const savePrivateOnly = '已确认并保存在 Mousa 私有库，未改动源文件。'
+  const saveAndSync = '已锁定私有资料，并完成源目录写回。'
+  async function syncManual(request: Extract<import('@music-bridge/contracts').LibraryManualAction,{action:'write'}>) {
+    try {
+      if (!options.api) throw new Error('媒体处理中心未就绪')
+      await options.api.manualAction(request)
+    } catch (e) {
+      throw new Error('私有修改已锁定。同步未完成，请检查隔离清单。'+(e instanceof Error ? e.message : ''))
+    }
+  }
+  async function afterManualSave(kind?: 'artwork'|'lyrics',key?:string) {
+    options.onMutated?.(kind,key)
+    if (health.value) await loadHealth(true)
+  }
 
   const artistAliases = shallowRef<readonly LibraryGovernanceArtistAliasRule[]>([])
   const aliasesLoading = ref(false)
@@ -581,6 +598,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     const session = ++coverSession
     ++coverQuery
     coverSearching.value = false
+    syncCover.value = false
     coverTarget.value = item
     coverOverwriteExisting.value = item.bucket !== 'missing-artwork'
     const defaultQuery = cleanFolderSearchGuess(item.relativePath, item.artist, item.album)
@@ -662,11 +680,13 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
           sourceLabel: candidate.sourceLabel,
           overwriteExisting: coverOverwriteExisting.value,
         })
-      const destLabel = res.filePath.includes('/db-covers/') ? 'Mousa 私有封面库（不改写源目录）' : res.filePath
-      actionNotice.value = `已将高清封面写入 ${destLabel}（${res.width}×${res.height}）。`
+      if (!res.applied) throw new Error('未能确认封面')
+      if (syncCover.value) await syncManual({action:'write',field:'cover',rootId:coverTarget.value.rootId,
+        relativeDir:coverTarget.value.relativePath,confirmed:true})
+      actionNotice.value = syncCover.value ? saveAndSync : savePrivateOnly
+      coverApplyingUrl.value = ''
       closeCoverPicker()
-      await loadHealth(true)
-      options.onMutated?.('artwork', key)
+      await afterManualSave('artwork',key)
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入封面失败'
     } finally {
@@ -689,11 +709,13 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         sourceLabel: payload.sourceLabel || '手动导入封面',
         overwriteExisting: coverOverwriteExisting.value,
       })
-      const destLabel = res.filePath.includes('/db-covers/') ? 'Mousa 私有封面库（不改写源目录）' : res.filePath
-      actionNotice.value = `已将自定义封面写入 ${destLabel}（${res.width}×${res.height}）。`
+      if (!res.applied) throw new Error('未能确认封面')
+      if (syncCover.value) await syncManual({action:'write',field:'cover',rootId:coverTarget.value.rootId,
+        relativeDir:coverTarget.value.relativePath,confirmed:true})
+      actionNotice.value = syncCover.value ? saveAndSync : savePrivateOnly
+      coverApplyingUrl.value = ''
       closeCoverPicker()
-      await loadHealth(true)
-      options.onMutated?.('artwork', key)
+      await afterManualSave('artwork',key)
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入自定义封面失败'
     } finally {
@@ -1024,6 +1046,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   function openManualEdit(item: LibraryGovernanceIssueItem): void {
     if (!item.trackId) return
     actionError.value = ''
+    syncTags.value = false
     manualEditTarget.value = item
   }
 
@@ -1034,6 +1057,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
 
   async function saveManualEdit(payload: {
     trackId: string
+    albumTrackIds?: readonly string[]
     title?: string
     artist?: string
     album?: string
@@ -1048,10 +1072,10 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     actionNotice.value = ''
     try {
       const receipt = await options.api.updateTrackMetadata(payload)
+      if(syncTags.value)await syncManual({action:'write',field:'tags',trackId:payload.trackId,confirmed:true})
       manualEditTarget.value = null
-      actionNotice.value = `已保存「${receipt.title}」（写入独立治理库，支持一键撤回）。`
-      await loadHealth(true)
-      options.onMutated?.()
+      actionNotice.value = receipt.affectedCount ? (syncTags.value?saveAndSync:savePrivateOnly) : '未修改任何字段'
+      await afterManualSave()
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '保存手工标签失败'
     } finally {
@@ -1124,6 +1148,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
   async function openLyricsModal(item: LibraryGovernanceIssueItem): Promise<void> {
     if (!item.trackId) return
     if (lyricsApplyingId.value) return
+    syncLyrics.value = false
     lyricsTarget.value = item
     lyricsCandidates.value = []
     lyricsOverwriteExisting.value = item.id.startsWith('manual-lyrics:')
@@ -1175,12 +1200,12 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
         lrcText: candidate.lrcText,
         overwriteExisting: lyricsOverwriteExisting.value,
       })
-      const destLabel = res.lrcFilePath.startsWith('mousa-db://') ? 'Mousa 私有歌词库（不改写源目录）' : res.lrcFilePath
-      actionNotice.value = `已将同步歌词写入 ${destLabel}。`
+      if (!res.written) throw new Error('未能确认歌词')
+      if(syncLyrics.value)await syncManual({action:'write',trackId:lyricsTarget.value.trackId,field:'lyrics',confirmed:true})
+      actionNotice.value = syncLyrics.value ? saveAndSync : savePrivateOnly
       lyricsTarget.value = null
       lyricsCandidates.value = []
-      await loadHealth(true)
-      options.onMutated?.('lyrics')
+      await afterManualSave('lyrics')
     } catch (err) {
       actionError.value = err instanceof Error ? err.message : '写入歌词文件失败'
     } finally {
@@ -1434,6 +1459,7 @@ export function useLibraryGovernance(options: UseLibraryGovernanceOptions) {
     previewLoading,
     applyingFix,
     undoingBatchId,
+    syncCover, syncTags, syncLyrics,
     actionNotice,
     actionError,
     artistAliases,

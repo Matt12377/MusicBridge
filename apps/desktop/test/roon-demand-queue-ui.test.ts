@@ -21,6 +21,7 @@ async function mounted(t: test.TestContext, name: 'inspector/PlaybackInspector' 
   const component = { exports: {} as { default: import('vue').Component } }
   const contextStatusModule = await import('../src/renderer/src/roon-queue-context-status.js')
   const appearance = await import('../src/renderer/src/appearance.js')
+  const manualCorrections = await import('../src/renderer/src/manual-corrections.js')
   const mousaHeartContext = await import('../src/renderer/src/mousa-heart-context.js')
   const audioEngine = await import('../src/renderer/src/composables/useAudioEngine.js')
   const load = (path: string) => path === 'vue' ? vue
@@ -29,6 +30,7 @@ async function mounted(t: test.TestContext, name: 'inspector/PlaybackInspector' 
     : path.endsWith('playbackClock.js') ? clock
     : path.endsWith('roon-queue-context-status.js') ? contextStatusModule
     : path.endsWith('appearance.js') ? appearance
+    : path.endsWith('manual-corrections.js') ? manualCorrections
     : path.endsWith('mousa-heart-context.js') ? mousaHeartContext
     : path.endsWith('useAudioEngine.js') ? audioEngine
     : path.endsWith('.vue') ? { default: { render: () => null } } : require(path)

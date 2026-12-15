@@ -234,6 +234,7 @@ export interface FoldedAlbumWork<T extends LocalAlbumSummary = LocalAlbumSummary
 }
 
 export interface FoldAlbumsOptions {
+  manualGroups?: ReadonlyMap<string,string>;
   /** 是否保留 whole-disc-split 整轨备份作为独立墙面卡片（默认 false，收纳至对应作品抽屉）。 */
   includeWholeDiscBackups?: boolean;
   /** 是否保留 0 曲目占位空专辑（默认 false）。 */
@@ -375,6 +376,8 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
         }
       }
     }
+    const manual = options.manualGroups?.get(entry.album.id);
+    if (manual && options.foldMultiEditions !== false) resolvedKey = manual === '@solo' ? null : 'user::' + manual;
     const mapKey = resolvedKey ? `w:${resolvedKey}` : `s:${entry.album.rootId}\0${entry.album.id}`;
     let bucket = grouped.get(mapKey);
     if (!bucket) {

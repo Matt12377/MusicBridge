@@ -583,6 +583,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
   let governanceStore: LibraryGovernanceStore | undefined;
   let governanceProjector: GovernanceOverlayProjector | undefined;
   let libraryGovernance: LibraryGovernanceService | undefined;
+  let refreshConfirmedLyrics: ((id:string) => void) | undefined;
   // 独立 Mousa 个人身份：主账号固定为稳定 `mousa:owner`（Mayers），绝不随网易云登录/登出/切换账号而变动。
   const resolveDaily35AccountDomain = (): string => 'mousa:owner';
   try {
@@ -658,6 +659,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         collectionDbPath,
         store: governanceStore,
         netease,
+        onLyricsConfirmed: id => refreshConfirmedLyrics?.(id),
         onGovernanceMutated: () => {
           localCatalogReader.invalidateCache?.();
           mousaDaily35?.invalidateLocalChannelCache();
@@ -677,6 +679,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         collectionDbPath,
         store: governanceStore,
         netease,
+        onLyricsConfirmed: id => refreshConfirmedLyrics?.(id),
         onGovernanceMutated: () => {
           governanceProjector?.invalidate();
         },
@@ -1712,10 +1715,19 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
       });
     },
   });
+  refreshConfirmedLyrics = id => {
+    const ctx = createLyricsRequestContext(controller.getPlaybackState(), controller.getPlaybackGeneration());
+    if (ctx?.kind === 'local-file' && ctx.localTrackId === id && ctx.signature) {
+      lyricsResolver.invalidate(ctx.signature.key);
+      void lyrics.reloadActiveLocalLyrics({...ctx, signature:ctx.signature, manualEligible:true}).catch(()=>{});
+    }
+  };
   lyrics = new LyricsCoordinator({
     localFile: {
       isCurrent: context => controller.isCurrentLocalLyrics(context),
       read: async context => {
+        const locked = libraryGovernance?.getLockedLyrics(context.localTrackId);
+        if (locked && isLocalSourceLyricsSnapshot(locked)) return locked;
         if (context.signature) {
           const binding = await lyricsMatchRepository.get(context.signature.key, LYRICS_MATCH_ALGORITHM_VERSION);
           if (binding?.source === 'MANUAL') {

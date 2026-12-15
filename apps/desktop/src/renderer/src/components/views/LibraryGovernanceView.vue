@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import IngestWorkbench from './IngestWorkbench.vue'
+import LocalLyricsMatchDrawer from '../LocalLyricsMatchDrawer.vue'
+import { useCorrections } from '../../manual-corrections.js'
+import { simplify } from '../../../../shared/ingest-simplify.js'
 import { PRIMARY_GENRE_CODES, getPrimaryGenreLabel, isPrimaryGenreCode, type PrimaryGenreCode } from '@music-bridge/contracts'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type {
@@ -33,7 +37,18 @@ import AcousticEngineSettings from '../settings/AcousticEngineSettings.vue'
 import MusicAnalysisPanel from './MusicAnalysisPanel.vue'
 import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 
+const corrections = useCorrections()
+const inboxOpen = ref(false)
+const reviewHistory = ref(false)
+const groupName = ref('')
+const confirmHide = ref(false)
+const syncCover = defineModel<boolean>('syncCover',{default:false})
+const syncLyrics = defineModel<boolean>('syncLyrics',{default:false})
+const syncTags = defineModel<boolean>('syncTags',{default:false})
+const sourceEnabled = computed(()=>corrections?.state.value.enabled===true)
+const writeHint = computed(()=>sourceEnabled.value?'原件将先移入隔离区并保留恢复清单。':'当前仅保存到 Mousa。需要写回时请先在设置中允许修改源文件。')
 const props = defineProps<{
+  quickMode?: boolean
   health: LibraryGovernanceHealthReport | null
   healthLoading: boolean
   healthError: string
@@ -157,6 +172,7 @@ const emit = defineEmits<{
   'close-manual-edit': []
   'save-manual-edit': [payload: {
     trackId: string
+    albumTrackIds?: readonly string[]
     title?: string
     artist?: string
     album?: string
@@ -380,6 +396,39 @@ function submitPastedCoverUrl(): void {
 }
 
 // 单条手工编辑表单草稿（记录打开时的初始快照，保存时仅提交用户实际修改的字段，避免误清未改动版次/年份）
+const applyAlbum = ref(false)
+const editAlbumContext = computed(()=>props.quickMode ? corrections?.album.value : undefined)
+const reviews = computed(()=>corrections?.reviews.value ?? new Map<string,string>())
+watch(()=>props.health,()=>{ if(!props.quickMode) void corrections?.refresh().catch(()=>{}) },{immediate:true})
+const reviewCount = computed(()=>{
+  const counts=new Map<string,number>()
+  for (const key of reviews.value.keys()) {
+    const [bucket] = JSON.parse(key)
+    counts.set(bucket,(counts.get(bucket)??0)+1)
+  }
+  return counts
+})
+function reviewed(item:LibraryGovernanceIssueItem) {
+  return corrections && reviews.value.get(corrections.reviewKey(item))
+}
+const visibleIssues = computed(()=>props.issuePage?.items.filter(item=>reviewHistory.value || !reviewed(item))??[])
+function correctChinese() {
+  if(!corrections?.chinese.value)return
+  for(const field of [editTitle, editAlbum, editArtist, editEditionLabel]) {
+    if(!/[ぁ-ヿ가-힣]/u.test(field.value)) field.value=simplify(field.value)
+  }
+}
+async function saveGrouping(group:string){
+  const albumId=editAlbumContext.value?.id
+  if(!albumId||!corrections)return
+  if(await corrections.perform({action:'group',albumId,group}))groupName.value=group
+}
+async function hideTrack(){
+  const trackId=props.manualEditTarget?.trackId
+  if(!trackId||!corrections)return
+  if(!confirmHide.value){confirmHide.value=true;return}
+  if(await corrections.perform({action:'hide',trackId}))emit('close-manual-edit')
+}
 const editTitle = ref('')
 const editArtist = ref('')
 const editAlbum = ref('')
@@ -399,6 +448,9 @@ let initialManualEditDraft = {
 
 watch(() => props.manualEditTarget, item => {
   if (!item) return
+  groupName.value=corrections?.groups.value.get(editAlbumContext.value?.id??'')??''
+  confirmHide.value=false
+  applyAlbum.value=false
   const title = (item.proposedTitle || item.title || '').trim()
   const artist = (item.proposedArtist || item.artist || '').trim()
   const album = (item.proposedAlbum || item.album || '').trim()
@@ -478,7 +530,10 @@ function submitManualEdit(): void {
     emit('close-manual-edit')
     return
   }
-  emit('save-manual-edit', payload)
+  const albumTrackIds = applyAlbum.value && corrections && editAlbumContext.value &&
+    (payload.album !== undefined || payload.editionLabel !== undefined || payload.year !== undefined)
+    ? corrections.tracks.value.map(t=>t.id) : undefined
+  emit('save-manual-edit', albumTrackIds ? {...payload, albumTrackIds} : payload)
 }
 
 function addVirtualCueSplitPoint(): void {
@@ -611,7 +666,7 @@ const durationPct = computed(() => {
 
 const wholeDiscUnmarked = computed(() => {
   if (!props.health) return 0
-  return Math.max(0, props.health.wholeDiscWithSplitsTotal - props.health.wholeDiscMarkedCount)
+  return Math.max(0, bucketCount('whole-disc-with-splits') - props.health.wholeDiscMarkedCount)
 })
 
 const filteredAliases = computed(() => {
@@ -670,7 +725,7 @@ const bucketMeta: Record<LibraryGovernanceBucket, { label: string; hint: string;
   },
   'missing-artwork': {
     label: '缺失专辑封面',
-    hint: '从本地图片、内嵌封面或在线来源补图。也可拖入图片，结果仅保存在 Mousa 私有库。',
+    hint: '从本地图片、内嵌封面或在线来源补图。也可拖入图片。默认只保存到 Mousa。',
   },
   'low-res-artwork': {
     label: '低分辨率封面 (<400px)',
@@ -720,6 +775,9 @@ const bucketOrder: readonly LibraryGovernanceBucket[] = [
 ]
 
 function bucketCount(bucket: LibraryGovernanceBucket): number {
+  return Math.max(0,rawBucketCount(bucket) - (reviewCount.value.get(bucket)??0))
+}
+function rawBucketCount(bucket: LibraryGovernanceBucket): number {
   const h = props.health
   if (!h) return 0
   switch (bucket) {
@@ -891,8 +949,20 @@ interface ManualActionCard {
 }
 
 const manualActionCards = computed<ManualActionCard[]>(() => {
-  const h = props.health
-  if (!h) return []
+  if (!props.health) return []
+  const h = {
+    ...props.health,
+    standaloneWholeDiscCount: bucketCount('standalone-whole-disc'),
+    uncuedWholeDiscCount: bucketCount('uncued-whole-disc'),
+    sacdIsoPendingExtractCount: Math.max(0,(props.health.sacdIsoPendingExtractCount??0) - (reviewCount.value.get('sacd-iso-masters')??0)),
+    overlappingRootsCount: bucketCount('overlapping-roots'),
+    rejectedFilesCount: bucketCount('rejected-files'),
+    genericTrackDirsCount: bucketCount('generic-track-names'),
+    artworkMissingCount: bucketCount('missing-artwork'),
+    artworkLowResCount: bucketCount('low-res-artwork'),
+    artworkNonSquareCount: bucketCount('non-square-artwork'),
+    missingLyricsCount: bucketCount('missing-lyrics'),
+  }
   const list: ManualActionCard[] = []
 
   // A. 写入 NAS 文件（必须人工确认）
@@ -1260,6 +1330,10 @@ async function startOrStopAutoPipeline(): Promise<void> {
 }
 
 onMounted(() => {
+  if (props.quickMode) {
+    void nextTick(() => topRef.value?.querySelector<HTMLButtonElement>('[role=dialog] button:not(:disabled)')?.focus())
+    return
+  }
   if (!props.health && !props.healthLoading) {
     emit('refresh')
   }
@@ -1268,7 +1342,20 @@ onMounted(() => {
 </script>
 
 <template>
-  <section ref="topRef" class="view gov-view" aria-labelledby="gov-heading">
+  <section ref="topRef" class="view gov-view" :class="{ 'quick-correction': quickMode }" :aria-labelledby="quickMode ? undefined : 'gov-heading'">
+    <template v-if="!quickMode">
+    <nav class="manual-tabs" aria-label="媒体处理工作区">
+      <button type="button" class="gov-btn-subtle" :aria-pressed="!inboxOpen" @click="inboxOpen=false">曲库管理</button>
+      <button type="button" class="gov-btn-subtle" :aria-pressed="inboxOpen" @click="inboxOpen=true">新歌入库预检台</button>
+    </nav>
+    <IngestWorkbench v-if="inboxOpen"/>
+    <template v-else>
+        <details v-if="corrections?.state.value.hidden?.length">
+          <summary>已隐藏曲目（{{ corrections.state.value.hidden.length }}）</summary>
+          <div v-for="[id,name] in corrections.state.value.hidden" :key="id">{{ name }}
+            <button type="button" class="gov-btn-subtle" @click="corrections.perform({action:'unhide',trackId:id})">恢复显示</button>
+          </div>
+        </details>
     <!-- 顶栏导航 -->
     <div class="gov-topbar">
       <button type="button" class="hub-back-pill" @click="emit('back')">
@@ -1631,7 +1718,7 @@ onMounted(() => {
         <summary>
           <span>
             <strong>单张专辑 / 单曲手动纠错</strong>
-            <small>按歌名、艺人或专辑名检索任意曲目，直接替换错图封面、错词或编辑标签（仅写 Mousa 私有库，不影响后台任务）</small>
+            <small>按歌名、艺人或专辑名检索任意曲目，直接替换错图封面、错词或编辑标签（默认只保存到 Mousa）</small>
           </span>
         </summary>
         <div class="mpc-drawer-body">
@@ -1962,12 +2049,16 @@ onMounted(() => {
       </template>
 
       <template v-else>
+      <div class="manual-tabs">
+        <label><input type="checkbox" v-model="reviewHistory" /> 显示已核实和忽略项</label>
+
+      </div>
       <div v-if="issueLoading && !issuePage?.items.length" class="gov-empty-state">正在加载明细列表…</div>
-      <div v-else-if="!issuePage || issuePage.items.length === 0" class="gov-empty-state">
+      <div v-else-if="!issuePage || (!visibleIssues.length && !issuePage.hasMore)" class="gov-empty-state">
         当前分类下没有待处理项目。
       </div>
       <div v-else class="gov-issue-list">
-        <div v-for="item in issuePage.items" :key="item.id" class="gov-issue-row">
+        <div v-for="item in visibleIssues" :key="item.id" class="gov-issue-row">
           <div class="gov-issue-main">
             <div class="gov-issue-title-line">
               <span v-if="item.audioFormat" class="gov-fmt-badge" :class="{ 'is-wav': item.audioFormat === 'WAV' }">
@@ -2039,6 +2130,13 @@ onMounted(() => {
           </div>
 
           <div class="gov-issue-actions">
+            <template v-if="corrections">
+              <button v-if="reviewed(item)" type="button" class="gov-btn-subtle" @click="corrections.perform({action:'review',state:'clear',issueId:item.id,bucket:item.bucket})">{{ reviewed(item)==='ignore'?'已忽略':'已核实' }} · 恢复提醒</button>
+              <template v-else>
+                <button type="button" class="gov-btn-subtle" @click="corrections.perform({action:'review',state:'verified',issueId:item.id,bucket:item.bucket})">已核实</button>
+                <button type="button" class="gov-btn-ghost" @click="corrections.perform({action:'review',state:'ignore',issueId:item.id,bucket:item.bucket})">忽略不再提醒</button>
+              </template>
+            </template>
             <!-- 重复根目录：安全移除子根登记 -->
             <button
               v-if="item.bucket === 'overlapping-roots' && item.rootId"
@@ -2288,6 +2386,8 @@ onMounted(() => {
       </div>
     </div>
 
+    </template>
+    </template>
     <!-- 弹窗 3：专辑封面检索与 私有封面保存（含本机扫图/内嵌提取 + 拖拽/粘贴/选文件 + 在线多源） -->
     <div
       v-if="coverTarget"
@@ -2295,12 +2395,13 @@ onMounted(() => {
       role="dialog"
       aria-modal="true"
       @click.self="emit('close-cover-picker')"
+      tabindex="-1" @keydown.esc.prevent.stop="emit('close-cover-picker')"
       @paste="handleCoverPaste"
     >
       <div class="gov-modal is-wide">
         <header class="gov-modal-head">
           <div>
-            <p class="section-kicker">仅保存至 Mousa 私有封面库</p>
+            <p class="section-kicker">锁定所选专辑封面</p>
             <h3>{{ coverTarget.album || coverTarget.relativePath }}</h3>
             <p class="gov-modal-desc">目标目录：{{ coverTarget.relativePath }}</p>
           </div>
@@ -2338,6 +2439,7 @@ onMounted(() => {
         </div>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
 
+        <label class="gov-overwrite-toggle"><input v-model="syncCover" type="checkbox" :disabled="!sourceEnabled||!!coverApplyingUrl" /> 同步写回封面到原目录 · {{ writeHint }}</label>
         <!-- 本机拖拽 / 选文件 / Cmd+V 粘贴图片 / 粘贴 URL -->
         <div
           class="gov-cover-dropzone"
@@ -2374,7 +2476,7 @@ onMounted(() => {
             :checked="coverOverwriteExisting"
             @change="emit('update:coverOverwriteExisting', ($event.target as HTMLInputElement).checked)"
           />
-          <span>允许替换 Mousa 私有库已保存的封面，保留原目录图片。</span>
+          <span>允许替换 Mousa 中已保存的封面。</span>
         </label>
 
         <div class="gov-modal-body">
@@ -2425,7 +2527,7 @@ onMounted(() => {
                 :disabled="coverApplyingUrl.length > 0"
                 @click="emit('apply-cover', cand)"
               >
-                {{ coverApplyingUrl === cand.id || coverApplyingUrl === cand.imageUrl ? '正在写入…' : '保存至私有库' }}
+                {{ coverApplyingUrl === cand.id || coverApplyingUrl === cand.imageUrl ? '正在写入…' : syncCover ? '保存并同步' : '保存至私有库' }}
               </button>
             </div>
           </div>
@@ -2752,18 +2854,37 @@ onMounted(() => {
     </div>
 
     <!-- 弹窗 7：单条手工编辑曲目标签 -->
-    <div v-if="manualEditTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-manual-edit')">
+    <div v-if="manualEditTarget" @keydown.esc.stop.prevent="emit('close-manual-edit')" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-manual-edit')">
       <div class="gov-modal">
         <header class="gov-modal-head">
           <div>
-            <p class="section-kicker">非破坏性单条标签编辑（写入独立治理库，支持一键撤回）</p>
-            <h3>编辑曲目标签</h3>
+            <p class="section-kicker">锁定人工修改的字段 · 自动补齐将保留这些选择</p>
+            <h3>{{ editAlbumContext?'整理专辑信息':'编辑曲目标签' }}</h3>
             <p class="gov-modal-desc">{{ manualEditTarget.relativePath }}</p>
           </div>
           <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="emit('close-manual-edit')">关闭</button>
         </header>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
-        <form class="gov-edit-form" @submit.prevent="submitManualEdit">
+        <form class="gov-edit-form manual-fields" @submit.prevent="submitManualEdit">
+          <details v-if="editAlbumContext && corrections">
+            <summary>合并 / 拆分版本 · {{ groupName==='@solo'?'独立展示':groupName||'自动分组' }}</summary>
+            <p>在要合并的每个发行版填写相同组名。只折叠专辑墙，保留各版曲目和文件。</p>
+            <input v-model="groupName" class="gov-search-input" type="text" maxlength="160" placeholder="艺人 · 作品名" />
+            <div class="manual-tabs">
+              <button type="button" class="gov-btn-subtle" :disabled="!groupName.trim()||groupName==='@solo'" @click="saveGrouping(groupName.trim())">合并到此组</button>
+              <button type="button" class="gov-btn-subtle" @click="saveGrouping('@solo')">拆分为独立专辑</button>
+              <button type="button" class="gov-btn-subtle" @click="saveGrouping('')">恢复自动分组</button>
+            </div>
+          </details>
+          <label v-if="editAlbumContext && corrections && corrections.tracks.value.length" class="gov-edit-field">当前曲目
+            <select class="gov-search-input" :value="manualEditTarget.trackId" @change="corrections.open('info',($event.target as HTMLSelectElement).value,editAlbumContext,corrections.tracks.value)">
+              <option v-for="tr in corrections.tracks.value" :key="tr.id" :value="tr.id">{{ tr.title }}</option>
+            </select>
+          </label>
+          <div v-if="corrections" class="manual-tabs">
+            <button v-if="quickMode && corrections.chinese.value" type="button" class="gov-btn-subtle" @click="correctChinese">华语转简体 · 预览</button>
+            <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving || corrections.pending.value" @click="hideTrack">{{ confirmHide?'确认隐藏此曲，保留文件':'隐藏异常轨' }}</button>
+          </div>
           <label class="gov-edit-field">
             <span>曲名</span>
             <input v-model="editTitle" type="text" class="gov-search-input" placeholder="曲目标题" />
@@ -2800,10 +2921,14 @@ onMounted(() => {
               <option value="whole_disc_master">整轨母带（保留给录音模块，日常推荐隐藏）</option>
             </select>
           </label>
+          <label v-if="editAlbumContext && corrections && corrections.tracks.value.length>1" class="gov-overwrite-toggle">
+            <input type="checkbox" v-model="applyAlbum" />将改动的专辑名、年份和版次应用到这版已加载的 {{ corrections.tracks.value.length }} 首，仅在 Mousa 内生效
+          </label>
+          <label class="gov-overwrite-toggle"><input v-model="syncTags" type="checkbox" :disabled="!sourceEnabled||manualEditSaving" /> 同步写回当前单曲标准标签（WAV / FLAC）· {{ writeHint }}</label>
           <footer class="gov-modal-foot">
             <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="emit('close-manual-edit')">取消</button>
             <button type="submit" class="gov-btn-primary" :disabled="manualEditSaving">
-              {{ manualEditSaving ? '正在保存…' : '保存修改（可撤回）' }}
+              {{ manualEditSaving ? '正在保存…' : syncTags ? '保存并同步本曲' : '保存修改（可撤回）' }}
             </button>
           </footer>
         </form>
@@ -2811,8 +2936,8 @@ onMounted(() => {
     </div>
 
     <!-- 弹窗 8：单曲歌词候选与私有保存 -->
-    <div v-if="lyricsTarget" class="gov-modal-backdrop" role="dialog" aria-modal="true" @keydown.esc.prevent.stop="emit('close-lyrics-modal')" @click.self="emit('close-lyrics-modal')">
-      <div class="gov-modal is-wide">
+    <LocalLyricsMatchDrawer v-if="lyricsTarget" :state="{status:'hidden',candidates:[],canRevoke:false}" @close="emit('close-lyrics-modal')">
+      <div class="gov-modal is-wide manual-lyrics">
         <header class="gov-modal-head">
           <div>
             <p class="section-kicker">五路多源同步歌词检索（网易云 / QQ / 酷狗 / 酷我 / LRCLIB，默认安全存入私有歌词库）</p>
@@ -2821,6 +2946,7 @@ onMounted(() => {
           </div>
           <button type="button" class="gov-btn-ghost" :disabled="!!lyricsApplyingId" @click="emit('close-lyrics-modal')">关闭</button>
         </header>
+        <label class="gov-overwrite-toggle"><input v-model="syncLyrics" type="checkbox" :disabled="!sourceEnabled||!!lyricsApplyingId" /> 同步写回 .lrc 到原目录 · {{ writeHint }}</label>
         <form class="gov-cover-search-bar" @submit.prevent="emit('search-lyrics')">
           <input
             type="search"
@@ -2840,7 +2966,7 @@ onMounted(() => {
             :checked="lyricsOverwriteExisting"
             @change="emit('update:lyricsOverwriteExisting', ($event.target as HTMLInputElement).checked)"
           />
-          <span>允许替换 Mousa 私有库中的歌词，保留同名歌词文件。</span>
+          <span>允许替换 Mousa 中已保存的歌词。</span>
         </label>
         <div class="gov-modal-body">
           <div v-if="lyricsSearching" class="gov-empty-state">正在并发检索网易云 / QQ / 酷狗 / 酷我 / LRCLIB 同步歌词…</div>
@@ -2864,10 +2990,10 @@ onMounted(() => {
                   <button
                     type="button"
                     class="gov-btn-primary"
-                    :disabled="!!lyricsApplyingId"
+                    :disabled="!!lyricsApplyingId || !cand.synced"
                     @click="emit('apply-lyrics', cand)"
                   >
-                    {{ lyricsApplyingId === cand.id ? '写入中…' : '采纳此歌词' }}
+                    {{ lyricsApplyingId === cand.id ? '写入中…' : !cand.synced ? '仅供预览' : syncLyrics ? '保存并同步' : '采纳此歌词' }}
                   </button>
                 </div>
               </div>
@@ -2876,7 +3002,7 @@ onMounted(() => {
           </div>
         </div>
       </div>
-    </div>
+    </LocalLyricsMatchDrawer>
 
     <!-- 弹窗 9：双机共享盘治理快照同步（M5 Ultra ↔ M2 Max） -->
     <div v-if="snapshotModalOpen" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="snapshotModalOpen = false">
@@ -2915,6 +3041,14 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.quick-correction { display:contents; }
+.gov-modal-backdrop { z-index:17000; }
+.manual-fields,.gov-modal { min-height:0; overflow:auto; overscroll-behavior:contain; }
+.manual-lyrics.gov-modal { width:100%; height:100%; max-height:100%; }
+.manual-tabs { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-block:8px; font-size:13px; }
+.manual-tabs [aria-pressed=true] { background:var(--mb-accent);color:white; }
+.manual-tabs details { max-width:100%; overflow-wrap:anywhere; }
+
 .gov-sacd-bar {
   display: flex;
   flex-wrap: wrap;

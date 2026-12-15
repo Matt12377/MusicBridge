@@ -17,11 +17,13 @@ async function mounted(t: test.TestContext, name: 'player/PlayerProgress' | 'Now
   const details = await import('../src/renderer/src/components/player/details.js'), clock = await import('../src/renderer/src/components/player/playbackClock.js')
   const status = await import('../src/renderer/src/roon-queue-context-status.js')
   const appearance = await import('../src/renderer/src/appearance.js')
+  const manualCorrections = await import('../src/renderer/src/manual-corrections.js')
   const mousaHeartContext = await import('../src/renderer/src/mousa-heart-context.js')
   const audioEngine = await import('../src/renderer/src/composables/useAudioEngine.js')
   const load = (path: string) => path === 'vue' ? vue : path.endsWith('details.js') ? details
     : path.endsWith('playbackClock.js') ? clock : path.endsWith('roon-queue-context-status.js') ? status
     : path.endsWith('appearance.js') ? appearance
+    : path.endsWith('manual-corrections.js') ? manualCorrections
     : path.endsWith('mousa-heart-context.js') ? mousaHeartContext
     : path.endsWith('useAudioEngine.js') ? audioEngine
     : path.endsWith('.vue') ? { default: { render: () => null } } : require(path)

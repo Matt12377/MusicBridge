@@ -36,6 +36,7 @@ import LibraryGovernanceView from './components/views/LibraryGovernanceView.vue'
 import RoonHubView from './components/views/RoonHubView.vue'
 import NeteaseHubView from './components/views/NeteaseHubView.vue'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
+import { manualCorrections, correctionsKey } from './manual-corrections.js'
 import { useLibraryGovernance } from './composables/application/useLibraryGovernance.js'
 import { useBackgroundEngines } from './composables/useBackgroundEngines.js'
 import { useSmartPlaylist } from './composables/useSmartPlaylist.js'
@@ -1719,6 +1720,16 @@ const libraryGovernance = useLibraryGovernance({
     if (kind !== 'lyrics') void mousaDaily35.loadLocalChannelPreviews()
   },
 })
+const corrections = manualCorrections(libraryGovernance, () => {
+  void albumBrowser.refresh()
+  void albumBrowser.refreshAlbum()
+})
+provide(correctionsKey, corrections)
+watch(desktopReadReady, ready => {
+  if (ready) void corrections.refresh().catch(()=>{})
+}, { immediate:true })
+const editingInPlace = computed(() => Boolean(libraryGovernance.coverTarget.value ||
+  libraryGovernance.manualEditTarget.value || libraryGovernance.lyricsTarget.value))
 const removingGovernanceRootId = ref('')
 const rescanningGovernanceLibrary = ref(false)
 async function rescanGovernanceLibrary(): Promise<void> {
@@ -3081,8 +3092,41 @@ onUnmounted(() => {
           @update:remote-auto-start="updateRemoteAutoStart"
           @update:remote-ssh-target="updateRemoteSshTarget"
         >
-          <template #governance>
+          <template #application-tools>
+            <button ref="commandOutboxTrigger" type="button" class="command-outbox-entry" aria-haspopup="dialog" @click="commandOutboxOpen = true">未确认操作</button>
+          </template>
+        </SettingsView>
+
+        <section v-else class="view view-diagnostics" aria-labelledby="diagnostics-heading">
+          <div class="view-heading"><div><p class="section-kicker">Read-only signal</p><h2 id="diagnostics-heading">Diagnostics</h2><p class="lede">这里只展示公开状态、可操作建议和诊断标识，不导出 Provider 原始内容。</p></div><div class="button-row"><button type="button" class="secondary-button" @click="refreshPlayback">刷新状态</button><button type="button" class="secondary-button" :disabled="diagnosticExportState === 'working'" @click="exportDiagnostics">{{ diagnosticExportState === 'working' ? '导出中…' : '导出诊断文件' }}</button></div></div>
+          <p v-if="diagnosticExportState === 'done'" class="notice-card">诊断文件已导出，仅包含脱敏运行信息。</p>
+          <p v-else-if="diagnosticExportState === 'cancelled'" class="notice-card">已取消诊断文件导出。</p>
+          <p v-if="hasPlaybackIssue" class="persistent-error">{{ actionError ?? playbackState?.lastIssue?.message }}<span v-if="actionDiagnosticId ?? playbackState?.lastIssue?.diagnosticId">诊断标识：{{ actionDiagnosticId ?? playbackState?.lastIssue?.diagnosticId }}</span><button v-if="playbackState?.lastIssue?.retryable || actionError" type="button" class="inline-action" @click="retryAction">重试</button></p>
+          <p v-if="diagnosticNotice" class="notice-card">{{ diagnosticNotice.code }}<span v-if="diagnosticNotice.message">{{ diagnosticNotice.message }}</span></p>
+          <div class="diagnostic-grid"><article class="diagnostic-card"><span>Bridge Core</span><strong>{{ coreState?.runtime ?? 'starting' }}</strong><small>活动流 {{ coreState?.activeStreamCount ?? 0 }}</small></article><article class="diagnostic-card"><span>Roon</span><strong>{{ coreState?.roon ?? 'disconnected' }}</strong><small>{{ selectedZone?.displayName ?? '未选择 Zone' }}</small></article><article class="diagnostic-card"><span>Provider</span><strong>{{ coreState?.provider ?? 'missing' }}</strong><small>凭据状态仅显示公开枚举</small></article><article class="diagnostic-card"><span>Playback</span><strong>{{ playbackState?.state ?? 'idle' }}</strong><small>{{ coreState?.activePlaybackPresent ? '活动播放存在' : '无活动播放' }}</small></article></div>
+          <div class="diagnostic-checks"><h3>安全边界</h3><ul><li>Renderer 无 Node / Electron 访问</li><li>导航与新窗口默认拒绝</li><li>控制与诊断仅限本机，Roon 媒体仅向已配对 Core 开放</li><li>歌词只在内存中处理</li></ul></div>
+        </section>
+      </div>
+      <PlaybackInspector
+        v-if="inspectorOpen && !isImmersiveNowPlaying"
+        :current-track="currentTrack"
+        :playback-state="playbackState"
+        :quality-label="qualityLabel"
+        @close="closeInspector"
+        @play-queue-item="playQueueItem"
+        @edit-queue-entry="editQueueEntry"
+      />
+      </div>
+
+      </section>
+    </div>
+
+    <Teleport v-if="currentView === 'library-governance' || editingInPlace" :key="currentView === 'library-governance' ? 'center' : 'correction'" defer :to="currentView === 'library-governance' ? '#settings-pane-library' : 'body'">
             <LibraryGovernanceView
+              :quick-mode="currentView !== 'library-governance'"
+              v-model:sync-cover="libraryGovernance.syncCover.value"
+              v-model:sync-tags="libraryGovernance.syncTags.value"
+              v-model:sync-lyrics="libraryGovernance.syncLyrics.value"
               :health="libraryGovernance.health.value"
               :health-loading="libraryGovernance.healthLoading.value"
               :health-error="libraryGovernance.healthError.value"
@@ -3222,35 +3266,11 @@ onUnmounted(() => {
               @start-sacd-extract="libraryGovernance.startSacdExtract($event)"
               @stop-sacd-extract="libraryGovernance.stopSacdExtract()"
             />
-          </template>
-          <template #application-tools>
-            <button ref="commandOutboxTrigger" type="button" class="command-outbox-entry" aria-haspopup="dialog" @click="commandOutboxOpen = true">未确认操作</button>
-          </template>
-        </SettingsView>
-
-        <section v-else class="view view-diagnostics" aria-labelledby="diagnostics-heading">
-          <div class="view-heading"><div><p class="section-kicker">Read-only signal</p><h2 id="diagnostics-heading">Diagnostics</h2><p class="lede">这里只展示公开状态、可操作建议和诊断标识，不导出 Provider 原始内容。</p></div><div class="button-row"><button type="button" class="secondary-button" @click="refreshPlayback">刷新状态</button><button type="button" class="secondary-button" :disabled="diagnosticExportState === 'working'" @click="exportDiagnostics">{{ diagnosticExportState === 'working' ? '导出中…' : '导出诊断文件' }}</button></div></div>
-          <p v-if="diagnosticExportState === 'done'" class="notice-card">诊断文件已导出，仅包含脱敏运行信息。</p>
-          <p v-else-if="diagnosticExportState === 'cancelled'" class="notice-card">已取消诊断文件导出。</p>
-          <p v-if="hasPlaybackIssue" class="persistent-error">{{ actionError ?? playbackState?.lastIssue?.message }}<span v-if="actionDiagnosticId ?? playbackState?.lastIssue?.diagnosticId">诊断标识：{{ actionDiagnosticId ?? playbackState?.lastIssue?.diagnosticId }}</span><button v-if="playbackState?.lastIssue?.retryable || actionError" type="button" class="inline-action" @click="retryAction">重试</button></p>
-          <p v-if="diagnosticNotice" class="notice-card">{{ diagnosticNotice.code }}<span v-if="diagnosticNotice.message">{{ diagnosticNotice.message }}</span></p>
-          <div class="diagnostic-grid"><article class="diagnostic-card"><span>Bridge Core</span><strong>{{ coreState?.runtime ?? 'starting' }}</strong><small>活动流 {{ coreState?.activeStreamCount ?? 0 }}</small></article><article class="diagnostic-card"><span>Roon</span><strong>{{ coreState?.roon ?? 'disconnected' }}</strong><small>{{ selectedZone?.displayName ?? '未选择 Zone' }}</small></article><article class="diagnostic-card"><span>Provider</span><strong>{{ coreState?.provider ?? 'missing' }}</strong><small>凭据状态仅显示公开枚举</small></article><article class="diagnostic-card"><span>Playback</span><strong>{{ playbackState?.state ?? 'idle' }}</strong><small>{{ coreState?.activePlaybackPresent ? '活动播放存在' : '无活动播放' }}</small></article></div>
-          <div class="diagnostic-checks"><h3>安全边界</h3><ul><li>Renderer 无 Node / Electron 访问</li><li>导航与新窗口默认拒绝</li><li>控制与诊断仅限本机，Roon 媒体仅向已配对 Core 开放</li><li>歌词只在内存中处理</li></ul></div>
-        </section>
-      </div>
-      <PlaybackInspector
-        v-if="inspectorOpen && !isImmersiveNowPlaying"
-        :current-track="currentTrack"
-        :playback-state="playbackState"
-        :quality-label="qualityLabel"
-        @close="closeInspector"
-        @play-queue-item="playQueueItem"
-        @edit-queue-entry="editQueueEntry"
-      />
-      </div>
-
-      </section>
-    </div>
+    </Teleport>
+    <Teleport to="body">
+      <button v-if="corrections.error.value" class="manual-toast" role="alert" @click="corrections.error.value=''">{{ corrections.error.value }} · 关闭</button>
+      <button v-else-if="currentView !== 'library-governance' && libraryGovernance.actionNotice.value && !editingInPlace" class="manual-toast" @click="libraryGovernance.actionNotice.value=''">{{ libraryGovernance.actionNotice.value }} · 关闭</button>
+    </Teleport>
 
     <BottomPlayer
       :inert="studioOutputActive"
@@ -3318,4 +3338,8 @@ onUnmounted(() => {
 .playback-failure-notice { border-color: var(--mb-danger); }
 .playback-failure-notice span { color: var(--mb-danger); }
 @media (hover: hover) and (pointer: fine) { .command-outbox-entry:hover { border-color: var(--mb-accent); } }
+</style>
+
+<style scoped>
+.manual-toast { position:fixed; left:50%; top:42px; transform:translateX(-50%); z-index:19000; max-width:70vw; border-radius:14px; padding:12px 20px; background:#28282b; color:white; box-shadow:0 8px 24px #0002; }
 </style>

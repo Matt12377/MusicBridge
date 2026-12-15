@@ -153,7 +153,7 @@ test('实际Catalog组件准备期保存最新查询，放行只恢复当前页�
   const result: { changeQuery?: (value: string) => void } = {}
   scope.run(() => runInNewContext(ts.transpileModule(script + '\nresult.changeQuery = changeArtistQuery', {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText, { result, computed, ref, watch, nextTick, onUnmounted: () => {}, defineProps: () => actualProps,
+  }).outputText, { result, computed, ref, watch, nextTick, useCorrections: () => undefined, onUnmounted: () => {}, defineProps: () => actualProps,
     withDefaults: (value: unknown) => value, defineEmits: () => () => {}, setTimeout, clearTimeout, catalogKinds: ['artists', 'albums', 'tracks'] }))
   result.changeQuery!('最初查询'); result.changeQuery!('最新查询')
   await nextTick(); assert.deepEqual(reads, [])

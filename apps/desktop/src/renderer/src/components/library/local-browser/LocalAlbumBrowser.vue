@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useCorrections } from '../../../manual-corrections.js'
+const corrections = useCorrections()
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { LocalRootView } from '@music-bridge/contracts'
 import { foldAlbumsIntoWorks, type FoldedAlbumEditionRef } from '../../../../../../../../packages/bridge-core/src/governance/work-folding.js'
@@ -82,6 +84,7 @@ function matchesQuickFilter(album: LocalAlbumSummary, mode: QuickAlbumViewFilter
   return true
 }
 const foldedLookup = computed(() => foldAlbumsIntoWorks(props.state.items, {
+  ...(corrections ? { manualGroups:corrections.groups.value } : {}),
   foldMultiEditions: true,
   includeWholeDiscBackups: false,
   includeEmptyAlbums: false,
