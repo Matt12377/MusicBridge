@@ -126,7 +126,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         logLibraryOperation('artwork', 'artwork.background.item', 'skipped', { id: claim.id, code: 'RETIRED_OBSOLETE_ALBUM', elapsedMs: performance.now() - began })
         return
       }
-      if (!aborted && claim.attempts >= MAX_ONLINE_UNRESOLVABLE_ATTEMPTS && (code === 'SNAPSHOT_CHANGED' || code === 'ARTWORK_RECORD_INVALID')) {
+      if (!aborted && claim.attempts >= MAX_ONLINE_UNRESOLVABLE_ATTEMPTS && (code === 'SNAPSHOT_CHANGED' || code === 'ARTWORK_RECORD_INVALID' || code === 'UNAVAILABLE')) {
         let persistedState: ArtworkPersistedState = null
         try { persistedState = options.readPersistedArtwork?.(claim.request) ?? null } catch { /* 持久状态不可用时按退场处理 */ }
         if (persistedState === 'available' || persistedState === 'missing') {

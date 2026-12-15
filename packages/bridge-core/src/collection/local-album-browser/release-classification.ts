@@ -3,7 +3,7 @@ import { isLocalCatalogText, isLocalMetadata, type LocalAlbumSummary, type Local
 import { canonicalNameCandidateKey, cleanAlbumName, extractVersionTokens } from '../../library/local-name-rules.js'
 
 /** 只用于派生视图。发布版本变化时，已持久化的艺人关系也必须重新计算。 */
-export const classificationVersion = 'release-credits-6'
+export const classificationVersion = 'release-credits-7'
 // 索引规则更新不能改变同一目录已有的专辑标识。
 const albumIdentityVersion = 'release-credits-1'
 export const validCredit = (name: string) => !/^[?？\uFFFD]{2,}$/u.test(name.trim())
