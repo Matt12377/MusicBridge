@@ -277,7 +277,7 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
         log(job, start, "parse", "正在解析媒体标签");
         for (at, bytes) in &container.id3_ranges {
             // DSF/DFF 尾部 ID3 若内嵌超大封面超过单次分配预算，改用有界逐帧读取跳过超限图片、保留文本标签。
-            let id3_result = if *bytes > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) {
+            let id3_result = if container.name == "WAVE" || *bytes > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) {
                 wave_id3::read(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork)
             } else {
                 read_id3(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork)

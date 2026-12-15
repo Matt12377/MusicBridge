@@ -4,6 +4,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 fn run_metadata_job(bytes: &[u8]) -> Value {
+    run_job("metadata", bytes, 0, &[])
+}
+
+// 用稀疏的零区模拟长轨，4 GiB 之后的标签仍由真实 RPC 按偏移读取。
+fn run_job(operation: &str, bytes: &[u8], silence: usize, suffix: &[u8]) -> Value {
+    let tail = bytes.len() + silence;
+    let size = tail + suffix.len();
+    let lyrics = operation == "embedded-lyrics";
     let mut child = Command::new(env!("CARGO_BIN_EXE_musicbridge-media-worker"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -19,19 +27,20 @@ fn run_metadata_job(bytes: &[u8]) -> Value {
         "kind": "job",
         "protocol": 1,
         "jobId": job_id,
-        "operation": "metadata",
+        "operation": operation,
+        "includeEmbeddedArtwork": !lyrics,
         "queueWaitMs": 0.0,
         "slowThresholdMs": 5000.0,
-        "size": bytes.len(),
+        "size": size,
         "budget": {
             "textFieldBytes": 4096,
             "totalTextBytes": 65536,
             "coverBytes": 1048576,
-            "totalReadBytes": 1048576,
+            "totalReadBytes": if lyrics { 524288 } else { 1048576 },
             "singleReadBytes": 65536,
-            "singleAllocationBytes": 1048576,
+            "singleAllocationBytes": if lyrics { 131072 } else { 1048576 },
             "totalAllocationBytes": 4194304,
-            "timeoutMs": 5000
+            "timeoutMs": 2000
         }
     });
     writeln!(stdin, "{}", job).unwrap();
@@ -48,12 +57,11 @@ fn run_metadata_job(bytes: &[u8]) -> Value {
                 let req_id = msg["requestId"].as_u64().unwrap();
                 let offset = msg["offset"].as_u64().unwrap() as usize;
                 let length = msg["length"].as_u64().unwrap() as usize;
-                let slice = if offset >= bytes.len() {
-                    &[][..]
-                } else {
-                    let end = (offset + length).min(bytes.len());
-                    &bytes[offset..end]
-                };
+                assert!(length <= 65536 && offset + length <= size);
+                if lyrics { assert!(offset + length <= bytes.len() || offset >= tail); }
+                let slice: Vec<u8> = (offset..offset + length).map(|n| {
+                    if n >= tail { suffix[n - tail] } else { bytes.get(n).copied().unwrap_or(0) }
+                }).collect();
                 let reply = json!({
                     "kind": "read-result",
                     "jobId": job_id,
@@ -70,6 +78,70 @@ fn run_metadata_job(bytes: &[u8]) -> Value {
             }
             other => panic!("unexpected worker message kind: {:?}", other),
         }
+    }
+}
+
+fn rf64_header(frames: u64, tail: usize, table: &[([u8; 4], u64)]) -> Vec<u8> {
+    let data = frames * 6;
+    let mut h = b"RF64\xff\xff\xff\xffWAVEds64".to_vec();
+    h.extend((28 + 12 * table.len() as u32).to_le_bytes());
+    h.extend((72 + 12 * table.len() as u64 + data + tail as u64).to_le_bytes());
+    h.extend(data.to_le_bytes());
+    h.extend(frames.to_le_bytes());
+    h.extend((table.len() as u32).to_le_bytes());
+    for (id, size) in table {
+        h.extend(id);
+        h.extend(size.to_le_bytes());
+    }
+    h.extend(b"fmt \x10\0\0\0\x01\0\x02\0");
+    h.extend(48000u32.to_le_bytes());
+    h.extend(288000u32.to_le_bytes());
+    h.extend(b"\x06\0\x18\0data\xff\xff\xff\xff");
+    h
+}
+
+#[test]
+fn rf64_long_pcm_and_tail_tags_use_64_bit_offsets() {
+    let info = b"LIST\x10\0\0\0INFOINAM\x04\0\0\0abc\0";
+    let id3 = b"id3 \x18\0\0\0ID3\x04\0\0\0\0\0\x0eTIT2\0\0\0\x04\0\0\x03xyz";
+    for (frames, tail, title) in [(430906645u64, info.as_slice(), "abc"), (1_000_000_000, id3.as_slice(), "xyz")] {
+        let h = rf64_header(frames, tail.len(), &[]);
+        let result = run_job("metadata", &h, frames as usize * 6, tail);
+        assert_eq!(result["ok"], true, "{result}");
+        let value = &result["value"];
+        assert_eq!(value["fields"]["title"], title);
+        assert_eq!(value["technical"]["container"], "WAVE");
+        assert_eq!(value["technical"]["bitsPerSample"], 24);
+        assert_eq!(value["technical"]["sampleRateHz"], 48000);
+        assert!((value["technical"]["durationSeconds"].as_f64().unwrap() - frames as f64 / 48000.0).abs() < 1e-7);
+        assert!(value["readEvidence"]["bytesRead"].as_u64().unwrap() < 70_000);
+        let lyrics = run_job("embedded-lyrics", &h, frames as usize * 6, tail);
+        assert_eq!(lyrics["ok"], true, "{lyrics}");
+    }
+}
+
+#[test]
+fn rf64_table_resolves_only_declared_sentinel_chunks() {
+    let suffix = b"JUNK\xff\xff\xff\xff123\0";
+    for (name, expected) in [(*b"JUNK", true), (*b"DISP", false)] {
+        let h = rf64_header(2, suffix.len(), &[(name, 3)]);
+        let res = run_job("metadata", &h, 12, suffix);
+        assert_eq!(res["ok"], expected, "{res}");
+    }
+}
+
+#[test]
+fn rf64_rejects_invalid_sizes_tables_and_pcm() {
+    for (at, bytes) in [
+        (4, &0u32.to_le_bytes()[..]), (12, b"JUNK"), (16, &27u32.to_le_bytes()),
+        (20, &u64::MAX.to_le_bytes()), (28, &13u64.to_le_bytes()), (28, &11u64.to_le_bytes()),
+        (36, &3u64.to_le_bytes()), (44, &u32::MAX.to_le_bytes()),
+        (64, &8u32.to_le_bytes()), (68, &4u16.to_le_bytes()),
+    ] {
+        let mut h = rf64_header(2, 0, &[]);
+        h[at..at + bytes.len()].copy_from_slice(bytes);
+        let res = run_job("metadata", &h, 12, &[]);
+        assert_eq!(res["code"], "PARSE_FAILED", "offset={at}, {res}");
     }
 }
 

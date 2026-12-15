@@ -226,17 +226,13 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
         log(job, start, "parse", "正在读取FLAC内嵌同步歌词");
         return flac(reader);
     }
-    if !header.starts_with(b"RIFF") || &header[8..12] != b"WAVE" { return Err(Failure("UNSUPPORTED")); }
-    if u64::from(formats::le32(&header, 4)) + 8 != reader.size { return Err(Failure("PARSE_FAILED")); }
-    let container = formats::wave(reader, 0)?;
-    let mut lyrics = Lyrics::default(); let mut at = 12;
+    if !matches!(&header[..4], b"RIFF" | b"RF64") || &header[8..12] != b"WAVE" { return Err(Failure("UNSUPPORTED")); }
+    let container = formats::wave(reader, 0, true)?;
+    let mut lyrics = Lyrics::default();
     log(job, start, "parse", "正在读取内嵌同步歌词");
-    for _ in 0..4096 {
-        reader.check()?; if at == reader.size { return Ok(json!({"items":lyrics.items,"readEvidence":reader.evidence()})); }
-        let h = reader.range(at, 8)?; let n = u64::from(formats::le32(&h, 4)); let end = formats::end(at + 8, n, reader.size)?;
-        if &h[..4] == b"id3 " || &h[..4] == b"ID3 " { tag(reader, at + 8, n, &mut lyrics)?; }
-        if n % 2 == 1 && end == reader.size && container.wave_tail_padding { at = end; }
-        else { at = formats::end(end, n % 2, reader.size)?; }
+    for (at, n) in container.id3_ranges {
+        reader.check()?;
+        tag(reader, at, n as u64, &mut lyrics)?;
     }
-    if at == reader.size { Ok(json!({"items":lyrics.items,"readEvidence":reader.evidence()})) } else { Err(Failure("BUDGET_EXCEEDED")) }
+    Ok(json!({"items":lyrics.items,"readEvidence":reader.evidence()}))
 }

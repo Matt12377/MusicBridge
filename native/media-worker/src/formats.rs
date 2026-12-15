@@ -93,7 +93,7 @@ pub fn inspect(reader: &mut RemoteReader<'_>, dsd_enabled: bool, cue_enabled: bo
         container.facts = Some(facts("FLAC", "FLAC", Some(true), rate, channels, Some(bits), if samples > 0 { Some(samples as f64 / f64::from(rate)) } else { None }));
         return Ok(container);
     }
-    if header.starts_with(b"RIFF") { return wave(reader, at); }
+    if header.starts_with(b"RIFF") || header.starts_with(b"RF64") { return wave(reader, at, false); }
     if header.starts_with(b"FORM") { return aiff(reader, at); }
     if header.len() >= 12 && &header[4..8] == b"ftyp" { return mp4(reader); }
     if header.starts_with(b"OggS") {
@@ -139,11 +139,44 @@ pub fn inspect(reader: &mut RemoteReader<'_>, dsd_enabled: bool, cue_enabled: bo
     Err(Failure("UNSUPPORTED"))
 }
 
-pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> {
+// ds64 单独记录首个 data。后续 0xffffffff 块依次消耗尺寸表，允许同名块重复。
+struct Rf64 {
+    data: u64,
+    samples: u64,
+    entries: std::vec::IntoIter<([u8; 4], u64)>,
+}
+fn read_ds64(reader: &mut RemoteReader<'_>, at: u64) -> Result<(u64, u64, Rf64)> {
+    end(at, 48, reader.size)?;
+    let ds = reader.range(at + 12, 36)?;
+    let count = le32(&ds, 32);
+    if &ds[..4] != b"ds64" || count > 4096 || le32(&ds, 4) != 28 + 12 * count {
+        return Err(Failure("PARSE_FAILED"));
+    }
+    let limit = end(at + 8, le64(&ds, 8), reader.size)?;
+    if limit != reader.size { return Err(Failure("PARSE_FAILED")); }
+    let bytes = count as usize * 12;
+    let pos = end(at + 48, bytes as u64, limit)?;
+    let mut entries = Vec::with_capacity(count as usize);
+    if bytes > 0 {
+        for row in reader.range(at + 48, bytes)?.chunks_exact(12) {
+            entries.push((row[..4].try_into().unwrap(), le64(row, 4)));
+        }
+    }
+    Ok((pos, limit, Rf64 { data: le64(&ds, 16), samples: le64(&ds, 24), entries: entries.into_iter() }))
+}
+
+pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64, lyrics: bool) -> Result<Container> {
     let h = reader.range(at, 12)?;
     if &h[8..12] != b"WAVE" { return Err(Failure("UNSUPPORTED")); }
-    let limit = end(at + 8, u64::from(le32(&h, 4)), reader.size)?;
-    let mut pos = at + 12; let mut technical = None; let mut audio_bytes = 0u64; let mut data_sizes = vec![]; let mut data = false; let mut align = 0u64;
+    let (mut pos, limit, mut rf64) = if h.starts_with(b"RF64") {
+        if le32(&h, 4) != u32::MAX { return Err(Failure("PARSE_FAILED")); }
+        let (pos, limit, sizes) = read_ds64(reader, at)?;
+        (pos, limit, Some(sizes))
+    } else {
+        (at + 12, end(at + 8, u64::from(le32(&h, 4)), reader.size)?, None)
+    };
+    if lyrics && limit != reader.size { return Err(Failure("PARSE_FAILED")); }
+    let mut technical = None; let mut audio_bytes = 0u64; let mut data_sizes = vec![]; let mut data = false; let mut align = 0u64;
     let mut fact_samples = None;
     let mut id3_ranges = vec![]; let mut wave_tag_lists = vec![]; let mut wave_tail_padding = false; let mut wave_info_ranges = vec![];
     for _ in 0..4096 {
@@ -153,7 +186,20 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             if tail.iter().all(|b| *b == 0) { pos = limit; break; }
             return Err(Failure("PARSE_FAILED"));
         }
-        let h = reader.range(pos, 8)?; let n = u64::from(le32(&h, 4)); let start = pos + 8;
+        let h = reader.range(pos, 8)?; let raw = le32(&h, 4); let start = pos + 8;
+        let n = match rf64.as_mut() {
+            Some(_) if &h[..4] == b"ds64" => return Err(Failure("PARSE_FAILED")),
+            Some(sizes) if !data && &h[..4] == b"data" => {
+                if raw != u32::MAX { return Err(Failure("PARSE_FAILED")); }
+                sizes.data
+            }
+            Some(sizes) if raw == u32::MAX => {
+                let (name, length) = sizes.entries.next().ok_or(Failure("PARSE_FAILED"))?;
+                if name != h[..4] { return Err(Failure("PARSE_FAILED")); }
+                length
+            }
+            _ => u64::from(raw),
+        };
         // 少数整轨把 APEv2 标签放在 data 与下一块之间。只承认头尾、大小、标志均吻合的标签。
         // 不把标签算作采样，不读取标签载荷，也不把大块内容分配进内存。
         if data && h == b"APETAGEX" {
@@ -204,7 +250,7 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
             if n < 4 { return Err(Failure("PARSE_FAILED")); }
             if fact_samples.unwrap_or(0) == 0 { fact_samples = Some(le32(&reader.range(start, 4)?, 0)); }
         } else if &h[..4] == b"data" { if n == 0 { return Err(Failure("PARSE_FAILED")); } data = true; audio_bytes += next - start; data_sizes.push(next - start); }
-        else if matches!(&h[..4], b"ID3 " | b"id3 ") && n > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) as u64 {
+        else if matches!(&h[..4], b"ID3 " | b"id3 ") && (lyrics || rf64.is_some() || n > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) as u64) {
             // Lofty 会先分配整个 RIFF 标签块；超过单次预算时改用逐帧读取。
             id3_ranges.push((start, n as usize)); wave_tag_lists.push((pos, None));
         }
@@ -218,16 +264,20 @@ pub(crate) fn wave(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> 
         if n % 2 == 1 && next == limit && limit <= reader.size { wave_tail_padding = true; pos = limit; break; }
         pos = end(next, n % 2, limit)?;
     }
-    if pos != limit || !data { return Err(Failure("PARSE_FAILED")); }
+    if pos != limit || !data || rf64.as_ref().is_some_and(|ds| ds.entries.len() > 0) { return Err(Failure("PARSE_FAILED")); }
     let mut technical = technical.ok_or(Failure("PARSE_FAILED"))?;
     if technical.lossless == Some(true) {
         if align == 0 || audio_bytes < align || data_sizes.iter().any(|size| *size % align != 0) { return Err(Failure("PARSE_FAILED")); }
-        technical.duration_seconds = Some((audio_bytes / align) as f64 / f64::from(technical.sample_rate_hz));
+        let frames = audio_bytes / align;
+        if rf64.as_ref().is_some_and(|ds| ds.samples > 0 && ds.samples != frames) { return Err(Failure("PARSE_FAILED")); }
+        technical.duration_seconds = Some(frames as f64 / f64::from(technical.sample_rate_hz));
     } else if let Some(samples) = fact_samples.filter(|samples| *samples > 0) {
         // 未知编码只沿真实fact样本数给出时长，不从数据长度猜PCM或赋予无损资格。
         technical.duration_seconds = Some(f64::from(samples) / f64::from(technical.sample_rate_hz));
     }
-    Ok(Container { name: "WAVE", file_type: Some(FileType::Wav), facts: Some(technical), id3_ranges, wave_tag_lists, wave_tail_padding, wave_info_ranges })
+    // Lofty 的 RIFF 遍历只有 32 位长度。RF64 直接复用已核实的 ID3 和 INFO 区间。
+    let file_type = rf64.is_none().then_some(FileType::Wav);
+    Ok(Container { name: "WAVE", file_type, facts: Some(technical), id3_ranges, wave_tag_lists, wave_tail_padding, wave_info_ranges })
 }
 
 fn aiff(reader: &mut RemoteReader<'_>, at: u64) -> Result<Container> {
