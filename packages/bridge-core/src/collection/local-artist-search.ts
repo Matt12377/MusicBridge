@@ -297,7 +297,10 @@ export function createLocalArtistSearchService(options: {
     // 已被四层治理层 PCM 实证归档（冗余副格式）或隔离（实锤坏轨 WAV）的物理文件不再进入检索与曲目计数。
     if (governance?.isSuppressedTrack?.(original.track.id)) return;
     const corrected = releaseTrackMetadata(original.metadata, row.member.fact.relative, row.album);
-    const metadata = governance?.projectLocalMetadata(original.track.id, corrected) ?? corrected;
+    const projectedMeta = governance?.projectLocalMetadata(original.track.id, corrected) ?? corrected;
+    const metadata = !projectedMeta.disc && row.member.disc !== null && Number.isSafeInteger(row.member.disc) && row.member.disc > 0
+      ? { ...projectedMeta, disc: String(row.member.disc) }
+      : projectedMeta;
     const facts = { ...original, metadata };
     if (!isLocalLibraryTrackSummary(facts)) return fail('UNAVAILABLE');
     const performers = credits(localMetadataArtists(metadata)), albumArtists = credits(localMetadataArtists(metadata, 'album'));

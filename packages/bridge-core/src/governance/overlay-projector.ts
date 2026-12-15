@@ -115,6 +115,8 @@ interface CachedGovernanceTables {
   suppressedTracks: Map<string, TrackSourceBindingRecord>;
   suppressedCountByDir: Map<string, number>;
   primaryCountByDir: Map<string, number>;
+  dirByBoundTrackId: Map<string, string>;
+  suppressedDirsByRoot: Map<string, Set<string>>;
   quarantineByDir: Map<string, { corruptCount: number; redundantCount: number; reason: string }>;
 }
 
@@ -122,29 +124,43 @@ function indexTrackBindings(bindings: ReadonlyMap<string, TrackSourceBindingReco
   suppressedTracks: Map<string, TrackSourceBindingRecord>;
   suppressedCountByDir: Map<string, number>;
   primaryCountByDir: Map<string, number>;
+  dirByBoundTrackId: Map<string, string>;
+  suppressedDirsByRoot: Map<string, Set<string>>;
   quarantineByDir: Map<string, { corruptCount: number; redundantCount: number; reason: string }>;
 } {
   const suppressedTracks = new Map<string, TrackSourceBindingRecord>();
   const suppressedCountByDir = new Map<string, number>();
   const primaryCountByDir = new Map<string, number>();
+  const dirByBoundTrackId = new Map<string, string>();
+  const suppressedDirsByRoot = new Map<string, Set<string>>();
   const quarantineByDir = new Map<string, { corruptCount: number; redundantCount: number; reason: string }>();
   for (const b of bindings.values()) {
     if (b.sourceRole === 'primary') {
+      dirByBoundTrackId.set(b.trackId, b.relativeDir);
       const pKey = `${b.rootId}\x00${b.relativeDir}`;
       primaryCountByDir.set(pKey, (primaryCountByDir.get(pKey) ?? 0) + 1);
       continue;
     }
     if (b.sourceRole !== 'redundant_format_archived' && b.sourceRole !== 'corrupted_duplicate') continue;
     suppressedTracks.set(b.trackId, b);
+    dirByBoundTrackId.set(b.trackId, b.relativeDir);
     const dKey = `${b.rootId}\0${b.relativeDir}`;
     suppressedCountByDir.set(dKey, (suppressedCountByDir.get(dKey) ?? 0) + 1);
+    let rootDirs = suppressedDirsByRoot.get(b.rootId);
+    if (!rootDirs) {
+      rootDirs = new Set();
+      suppressedDirsByRoot.set(b.rootId, rootDirs);
+    }
+    rootDirs.add(b.relativeDir);
+    const nfcDir = b.relativeDir.normalize('NFC');
+    if (nfcDir !== b.relativeDir) rootDirs.add(nfcDir);
     const cur = quarantineByDir.get(dKey) ?? { corruptCount: 0, redundantCount: 0, reason: '' };
     if (b.sourceRole === 'corrupted_duplicate') cur.corruptCount++;
     else cur.redundantCount++;
     if (!cur.reason && b.reason) cur.reason = b.reason;
     quarantineByDir.set(dKey, cur);
   }
-  return { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir };
+  return { suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir };
 }
 
 /**
@@ -185,15 +201,26 @@ export class GovernanceOverlayProjector {
     return this.creditMark.digest;
   }
 
-  /** 影响作品多版本折叠或曲目屏蔽的治理摘要（供手机目录修订号感知治理变更）。 */
+  /** 影响作品多版本折叠、曲目屏蔽、改名/别名或封面覆盖的治理摘要（供手机目录修订号感知治理变更；纯写歌词不触发重折叠）。 */
   foldingRevision(): string {
     const tables = this.getTables();
     if (this.foldMark?.tables === tables) return this.foldMark.digest;
     const h = createHash('sha256');
-    h.update('fold-v2');
+    h.update('fold-v3\0');
     for (const dir of tables.pinnedPrimaryDirs) h.update(dir).update('\0');
     for (const [id, b] of tables.suppressedTracks) {
-      h.update(id).update(':').update(b.sourceRole).update('\0');
+      h.update('s:').update(id).update(':').update(b.sourceRole).update(':').update(b.primaryTrackId ?? '').update('\0');
+    }
+    for (const [id, ov] of tables.overlays) {
+      if (ov.artist || ov.canonicalArtist || ov.album || ov.editionLabel || ov.role === 'whole_disc_master') {
+        h.update('o:').update(JSON.stringify([id, ov.artist ?? null, ov.canonicalArtist ?? null, ov.album ?? null, ov.editionLabel ?? null, ov.role])).update('\0');
+      }
+    }
+    for (const [aliasKey, canon] of tables.aliasToCanonical) {
+      h.update('a:').update(aliasKey).update('=').update(canon).update('\0');
+    }
+    for (const [artKey, rec] of tables.artworkOverrides) {
+      h.update('c:').update(artKey).update(':').update(rec.filePath).update(':').update(String(rec.updatedAt)).update('\0');
     }
     this.foldMark = { tables, digest: h.digest('hex').slice(0, 24) };
     return this.foldMark.digest;
@@ -258,25 +285,35 @@ export class GovernanceOverlayProjector {
   }
 
   /**
-   * 仅检测投影器真正依赖的 7 张表的水位摘要（跳过 lyrics_overrides / dir_lrc_index 等高频后台写入表），
-   * 防止自动识别每写入 1 条歌词触发跨线程 32 万行全量重载导致 CPU/内存雪崩。
+   * 优先读取事务内单调递增的 `governance_revisions`（精确捕获中间批次撤销/同毫秒覆写），
+   * 并辅以拆分的轻量表级水位检查（跳过 lyrics_overrides / dir_lrc_index 等高频后台写入表），
+   * 既保证零漏检，又防止自动补词触发跨线程 32 万行全量重载。
    */
   private readRelevantTableWatermark(db: DatabaseSync): string {
     const existing = new Set(
       (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(r => String(r.name)),
     );
+    let revPart = '-';
+    if (existing.has('governance_revisions')) {
+      try {
+        const rows = db.prepare('SELECT domain, seq FROM governance_revisions ORDER BY domain').all() as Array<{ domain: string; seq: number }>;
+        revPart = rows.map(r => `${r.domain}=${Number(r.seq)}`).join(',');
+      } catch {
+        revPart = 'err';
+      }
+    }
     const probe = (table: string, tsCol: string, where = ''): string => {
       if (!existing.has(table)) return '-';
       try {
-        const row = db.prepare(`SELECT count(*) AS cnt, coalesce(max(${tsCol}), 0) AS ts FROM ${table}${where}`).get() as
-          | { cnt?: number; ts?: number }
-          | undefined;
-        return `${Number(row?.cnt ?? 0)}:${Number(row?.ts ?? 0)}`;
+        const cntRow = db.prepare(`SELECT count(*) AS cnt FROM ${table}${where}`).get() as { cnt?: number } | undefined;
+        const tsRow = db.prepare(`SELECT coalesce(max(${tsCol}), 0) AS ts FROM ${table}${where}`).get() as { ts?: number } | undefined;
+        return `${Number(cntRow?.cnt ?? 0)}:${Number(tsRow?.ts ?? 0)}`;
       } catch {
         return 'err';
       }
     };
     return [
+      revPart,
       probe('track_governance_overlay', 'updated_at'),
       probe('duration_cache', 'scanned_at'),
       probe('artist_alias_rules', 'updated_at'),
@@ -315,11 +352,11 @@ export class GovernanceOverlayProjector {
           pinnedPrimaryDirs.add(work.primaryRelativeDir);
         }
       }
-      const { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir } = indexTrackBindings(this.store.getAllTrackSourceBindings());
+      const { suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir } = indexTrackBindings(this.store.getAllTrackSourceBindings());
       this.cached = {
         overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
         aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
-        suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir,
+        suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir,
       };
       return this.cached;
     }
@@ -349,6 +386,8 @@ export class GovernanceOverlayProjector {
         suppressedTracks: new Map(),
         suppressedCountByDir: new Map(),
         primaryCountByDir: new Map(),
+        dirByBoundTrackId: new Map(),
+        suppressedDirsByRoot: new Map(),
         quarantineByDir: new Map(),
       };
       this.cached = empty;
@@ -466,7 +505,7 @@ export class GovernanceOverlayProjector {
         try {
           for (const r of db.prepare('SELECT * FROM governance_track_source_bindings').all() as Array<Record<string, unknown>>) {
             const role = String(r.source_role ?? '');
-            if (role !== 'redundant_format_archived' && role !== 'corrupted_duplicate') continue;
+            if (role !== 'primary' && role !== 'redundant_format_archived' && role !== 'corrupted_duplicate') continue;
             allBindings.set(String(r.track_id), {
               trackId: String(r.track_id),
               assetId: String(r.asset_id),
@@ -491,11 +530,11 @@ export class GovernanceOverlayProjector {
     } catch {
       // 侧库暂不可读时回退空视图，绝不阻断原曲库浏览
     }
-    const { suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir } = indexTrackBindings(allBindings);
+    const { suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir } = indexTrackBindings(allBindings);
     this.cached = {
       overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
       aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
-      suppressedTracks, suppressedCountByDir, primaryCountByDir, quarantineByDir,
+      suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir,
     };
     this.lastMtimeKey = mtimeKey;
     if (tableWatermark) this.lastTableWatermark = tableWatermark;
@@ -564,6 +603,20 @@ export class GovernanceOverlayProjector {
   getSuppressedCountForDir(rootId: string, relativeDir: string): number {
     const map = this.getTables().suppressedCountByDir;
     return map.get(`${rootId}\0${relativeDir}`) ?? map.get(`${rootId}\0${relativeDir.normalize('NFC')}`) ?? 0;
+  }
+
+  getBoundDirForTrack(trackId: string): string | undefined {
+    return this.getTables().dirByBoundTrackId.get(trackId);
+  }
+
+  /** 判断某库根下指定目录（或其父目录，多碟子目录场景）是否存在被隐藏曲目；未命中时免去大专辑全量重扫。 */
+  hasSuppressedTracksInDirScope(rootId: string, relativeDir: string | undefined): boolean {
+    const rootDirs = this.getTables().suppressedDirsByRoot.get(rootId);
+    if (!rootDirs || rootDirs.size === 0) return false;
+    if (relativeDir === undefined) return true;
+    const norm = relativeDir.normalize('NFC');
+    if (rootDirs.has(relativeDir) || rootDirs.has(norm)) return true;
+    return false;
   }
 
   getQuarantineSummaryForDir(rootId: string, relativeDir: string): { corruptCount: number; redundantCount: number; reason: string } | null {
@@ -830,7 +883,9 @@ export class GovernanceOverlayProjector {
 
     // 同步扣除该目录内已被 PCM 实证归档或隔离的冗余/坏轨曲目数（不作用于单轨整轨备份卡）
     if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedCountByDir.size > 0) {
-      const dir = resolveTrackDir?.(representativeTrackId) ?? tables.suppressedTracks.get(album.representativeTrackId ?? '')?.relativeDir;
+      const dir = resolveTrackDir?.(representativeTrackId)
+        ?? tables.dirByBoundTrackId.get(representativeTrackId)
+        ?? tables.dirByBoundTrackId.get(album.representativeTrackId ?? '');
       if (dir !== undefined) {
         const supCnt = this.getSuppressedCountForDir(album.rootId, dir);
         const primCnt = tables.primaryCountByDir.get(`${album.rootId}\x00${dir}`) ?? tables.primaryCountByDir.get(`${album.rootId}\x00${dir.normalize('NFC')}`) ?? 0;
@@ -894,9 +949,11 @@ export class GovernanceOverlayProjector {
     }
     // 治理侧库已补齐高清封面（含纯 DB db-covers/ 模式）：同步点亮本地专辑墙封面就绪态！
     // 当调用方按 `missing-artwork` 过滤分页时，必须保持 `missing-artwork` 与 artworkState 一致，否则会违反 isLocalAlbumPage 合约。
-    if (!options?.preserveMissingArtworkStatus && resolveTrackDir && album.rootId && representativeTrackId && this.hasAnyArtworkOverrides()) {
-      const dir = resolveTrackDir(representativeTrackId);
-      if (dir !== undefined && this.getArtworkOverride(album.rootId, dir, album.id)) {
+    if (!options?.preserveMissingArtworkStatus && album.rootId && this.hasAnyArtworkOverrides()) {
+      const dir = (representativeTrackId
+        ? (resolveTrackDir?.(representativeTrackId) ?? tables.dirByBoundTrackId.get(representativeTrackId))
+        : undefined) ?? '';
+      if (this.getArtworkOverride(album.rootId, dir, album.id)) {
         if (!artworkAvailable || artworkState === 'missing' || artworkState === 'unknown') {
           artworkAvailable = true;
           artworkPrepared = true;
@@ -971,14 +1028,20 @@ export class GovernanceOverlayProjector {
     };
   }
 
-  projectLocalAlbumTrackPage(page: LocalAlbumTrackPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalAlbumTrackPage {
-    const rawProjectedAlbum = this.projectLocalAlbumSummary(page.album, resolveTrackDir);
-    const suppressActive = !page.lyricsFor && this.hasSuppressedTracks();
+  projectLocalAlbumTrackPage(
+    page: LocalAlbumTrackPage,
+    resolveTrackDir?: (trackId: string) => string | undefined,
+    options?: { alreadyFiltered?: boolean },
+  ): LocalAlbumTrackPage {
+    const rawProjectedAlbum = options?.alreadyFiltered
+      ? { ...this.projectLocalAlbumSummary(page.album, resolveTrackDir), trackCount: page.total }
+      : this.projectLocalAlbumSummary(page.album, resolveTrackDir);
+    const suppressActive = !options?.alreadyFiltered && !page.lyricsFor && this.hasSuppressedTracks();
     const visibleRawItems = suppressActive
       ? page.items.filter(item => !this.isSuppressedTrack(item.facts.track.id))
       : page.items;
     const removedInPage = page.items.length - visibleRawItems.length;
-    const items = visibleRawItems.map(item => {
+    const items = visibleRawItems.map((item, idx) => {
       // facts 仍须通过原始标签与人工覆盖的一致性校验，展示补名不能伪装成人工编辑。
       const original = item.facts;
       const displayCandidate = this.projectLocalMetadata(original.track.id, item.displayMetadata ?? original.metadata.effective);
@@ -991,10 +1054,16 @@ export class GovernanceOverlayProjector {
           facts = { ...original, fileParameters: candidateParams };
         }
       }
-      return { ...item, facts, ...(display !== original.metadata.effective ? { displayMetadata: display } : {}) };
+      const sequence = removedInPage > 0 ? page.offset + idx + 1 : item.sequence;
+      return { ...item, sequence, facts, ...(display !== original.metadata.effective ? { displayMetadata: display } : {}) };
     });
     if (removedInPage > 0) {
-      const nextTotal = Math.max(page.offset + items.length, page.total - removedInPage);
+      // 若调用方传入未预分页的原始单页且删去隐藏项导致不足页长，同步校准 total 使 isLocalAlbumTrackPage 保持一致
+      const projectedCap = typeof rawProjectedAlbum.trackCount === 'number' ? rawProjectedAlbum.trackCount : page.total - removedInPage;
+      let nextTotal = Math.max(page.offset + items.length, Math.min(page.total - removedInPage, projectedCap));
+      if (items.length < page.limit) {
+        nextTotal = page.offset + items.length;
+      }
       const nextHasMore = page.offset + items.length < nextTotal;
       let nextLyricsStats = rawProjectedAlbum.lyricsStats;
       if (nextLyricsStats && nextLyricsStats.missing + nextLyricsStats.unchecked > nextTotal) {
@@ -1015,7 +1084,10 @@ export class GovernanceOverlayProjector {
       };
       return { ...page, album, total: nextTotal, hasMore: nextHasMore, items };
     }
-    return { ...page, album: rawProjectedAlbum, items };
+    const alignedAlbum = rawProjectedAlbum.trackCount !== page.total
+      ? { ...rawProjectedAlbum, trackCount: page.total }
+      : rawProjectedAlbum;
+    return { ...page, album: alignedAlbum, items };
   }
 
   projectLocalCatalogQueryPage(page: LocalLibraryQueryPage): LocalLibraryQueryPage {

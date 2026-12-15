@@ -226,6 +226,24 @@ export class MusicAnalysisService {
   private cachedOverviewAtMs = 0;
   private cachedSemanticLookup: SemanticInsightLookup | null = null;
   private cachedAcousticRelPaths: { sqlitePath: string; bySourceId: Map<string, string> } | null = null;
+  private cachedAcousticTrackMeta: {
+    sqlitePath: string;
+    bySourceId: Map<string, {
+      localTrackId: string | null;
+      relativePath: string | null;
+      isCueSegment: boolean;
+      cueStartFrame: number | null;
+      cueEndFrame: number | null;
+      cueTimebaseHz: number | null;
+    }>;
+  } | null = null;
+  private cachedActiveCatalogIndex: {
+    dbPath: string;
+    mtimeKey: string;
+    checkedAtMs: number;
+    byTrackId: Map<string, { trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>;
+    byRelAndSeg: Map<string, Array<{ trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>>;
+  } | null = null;
   private lastProgressEmitMs = 0;
   private job: MusicAnalysisJobStatus = {
     kind: 'idle',
@@ -1100,13 +1118,183 @@ export class MusicAnalysisService {
       `)
       .all(...args, limit, offset) as Array<Record<string, unknown>>;
 
-    const items: MusicAnalysisTrackInsight[] = rows.map((r) => this.rowToInsight(r));
+    const items: MusicAnalysisTrackInsight[] = rows.map((r) => this.enrichWithActiveCatalog(this.rowToInsight(r)));
     return {
       items,
       total,
       limit,
       offset,
       hasMore: offset + items.length < total,
+    };
+  }
+
+  private getAcousticTrackMeta(): ReadonlyMap<string, {
+    localTrackId: string | null;
+    relativePath: string | null;
+    isCueSegment: boolean;
+    cueStartFrame: number | null;
+    cueEndFrame: number | null;
+    cueTimebaseHz: number | null;
+  }> {
+    const bundle = this.resolveAcousticBundle();
+    if (!bundle) return new Map();
+    if (this.cachedAcousticTrackMeta?.sqlitePath === bundle.sqlitePath) {
+      return this.cachedAcousticTrackMeta.bySourceId;
+    }
+    const bySourceId = new Map<string, {
+      localTrackId: string | null;
+      relativePath: string | null;
+      isCueSegment: boolean;
+      cueStartFrame: number | null;
+      cueEndFrame: number | null;
+      cueTimebaseHz: number | null;
+    }>();
+    let srcDb: DatabaseSync | undefined;
+    try {
+      srcDb = new DatabaseSync(bundle.sqlitePath, { readOnly: true });
+      const rows = srcDb
+        .prepare('SELECT source_entity_id, local_track_id, relative_path, is_cue_segment, cue_start_frame, cue_end_frame, cue_timebase_hz FROM acoustic_tracks')
+        .all() as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const sid = typeof r.source_entity_id === 'string' ? r.source_entity_id : '';
+        if (!sid) continue;
+        bySourceId.set(sid, {
+          localTrackId: typeof r.local_track_id === 'string' && r.local_track_id ? r.local_track_id : null,
+          relativePath: typeof r.relative_path === 'string' && r.relative_path ? r.relative_path : null,
+          isCueSegment: Number(r.is_cue_segment ?? 0) === 1,
+          cueStartFrame: typeof r.cue_start_frame === 'number' ? r.cue_start_frame : null,
+          cueEndFrame: typeof r.cue_end_frame === 'number' ? r.cue_end_frame : null,
+          cueTimebaseHz: typeof r.cue_timebase_hz === 'number' ? r.cue_timebase_hz : null,
+        });
+      }
+      this.cachedAcousticTrackMeta = { sqlitePath: bundle.sqlitePath, bySourceId };
+    } catch {
+      return new Map();
+    } finally {
+      try { srcDb?.close(); } catch { /* ignore */ }
+    }
+    return bySourceId;
+  }
+
+  private getActiveCatalogIndex(): {
+    byTrackId: ReadonlyMap<string, { trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>;
+    byRelAndSeg: ReadonlyMap<string, ReadonlyArray<{ trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>>;
+  } | null {
+    const dbPath = this.collectionDbPath;
+    if (!dbPath || !existsSync(dbPath)) return null;
+    const now = Date.now();
+    if (this.cachedActiveCatalogIndex && this.cachedActiveCatalogIndex.dbPath === dbPath && now - this.cachedActiveCatalogIndex.checkedAtMs < 5_000) {
+      return this.cachedActiveCatalogIndex;
+    }
+    let mtimeKey = '';
+    try {
+      const st = statSync(dbPath);
+      let walMtime = 0;
+      try { walMtime = statSync(`${dbPath}-wal`).mtimeMs; } catch { /* no wal */ }
+      mtimeKey = `${st.size}:${st.mtimeMs}:${walMtime}`;
+    } catch {
+      return null;
+    }
+    if (this.cachedActiveCatalogIndex && this.cachedActiveCatalogIndex.dbPath === dbPath && this.cachedActiveCatalogIndex.mtimeKey === mtimeKey) {
+      this.cachedActiveCatalogIndex.checkedAtMs = now;
+      return this.cachedActiveCatalogIndex;
+    }
+    const byTrackId = new Map<string, { trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>();
+    const byRelAndSeg = new Map<string, Array<{ trackId: string; assetId: string; rootId: string; relative: string; isCueSegment: boolean }>>();
+    let colDb: DatabaseSync | undefined;
+    try {
+      colDb = new DatabaseSync(dbPath, { readOnly: true });
+      colDb.exec('PRAGMA busy_timeout = 1000;');
+      const rows = colDb.prepare(`
+        SELECT t.id AS track_id, t.asset_id AS asset_id, t.data AS track_data, a.root_id AS root_id, a.relative AS relative
+        FROM local_catalog_tracks t
+        JOIN local_catalog_assets a ON a.id = t.asset_id
+      `).all() as Array<{ track_id?: string; asset_id?: string; track_data?: string; root_id?: string; relative?: string }>;
+      for (const r of rows) {
+        const trackId = typeof r.track_id === 'string' ? r.track_id : '';
+        const assetId = typeof r.asset_id === 'string' ? r.asset_id : '';
+        const rootId = typeof r.root_id === 'string' ? r.root_id : '';
+        const relative = typeof r.relative === 'string' ? r.relative : '';
+        if (!trackId || !assetId || !rootId || !relative) continue;
+        let segKey = 'full';
+        let isCueSegment = false;
+        if (typeof r.track_data === 'string' && r.track_data.includes('"segment"') && !r.track_data.includes('"segment":null')) {
+          try {
+            const parsed = JSON.parse(r.track_data) as {
+              segment?: { startFrame?: number | string | null; endFrame?: number | string | null; timebaseHz?: number | null } | null;
+            };
+            if (parsed.segment && parsed.segment.startFrame !== undefined && parsed.segment.startFrame !== null) {
+              isCueSegment = true;
+              segKey = `seg:${parsed.segment.startFrame}:${parsed.segment.endFrame ?? ''}:${parsed.segment.timebaseHz ?? ''}`;
+            }
+          } catch { /* ignore malformed segment json */ }
+        }
+        const entry = { trackId, assetId, rootId, relative, isCueSegment };
+        byTrackId.set(trackId, entry);
+        const relKey = `${relative.normalize('NFC')}\0${segKey}`;
+        let list = byRelAndSeg.get(relKey);
+        if (!list) {
+          list = [];
+          byRelAndSeg.set(relKey, list);
+        }
+        list.push(entry);
+      }
+      this.cachedActiveCatalogIndex = { dbPath, mtimeKey, checkedAtMs: now, byTrackId, byRelAndSeg };
+      return this.cachedActiveCatalogIndex;
+    } catch {
+      return null;
+    } finally {
+      try { colDb?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  /** 将分析库 sourceEntityId 精准解析为当前现役本地曲目身份；跨库重建按唯一相对路径与分段边界对齐，不唯一时不按歌名猜测。 */
+  private enrichWithActiveCatalog(insight: MusicAnalysisTrackInsight): MusicAnalysisTrackInsight {
+    const active = this.getActiveCatalogIndex();
+    const meta = this.getAcousticTrackMeta().get(insight.sourceEntityId);
+    const isCueSegment = meta?.isCueSegment ?? insight.sourceEntityId.startsWith('cue:');
+    if (!active) {
+      return { ...insight, isCueSegment };
+    }
+    const direct = active.byTrackId.get(insight.sourceEntityId)
+      ?? (!isCueSegment && meta?.localTrackId ? active.byTrackId.get(meta.localTrackId) : undefined);
+    if (direct) {
+      return {
+        ...insight,
+        resolvedLocalTrackId: direct.trackId,
+        resolvedRootId: direct.rootId,
+        resolvedAssetId: direct.assetId,
+        resolvedRelativePath: direct.relative,
+        isCueSegment: direct.isCueSegment,
+        playable: true,
+      };
+    }
+    if (meta?.relativePath) {
+      const segKey = isCueSegment
+        ? `seg:${meta.cueStartFrame ?? ''}:${meta.cueEndFrame ?? ''}:${meta.cueTimebaseHz ?? ''}`
+        : 'full';
+      const candidates = active.byRelAndSeg.get(`${meta.relativePath.normalize('NFC')}\0${segKey}`);
+      if (candidates && candidates.length === 1) {
+        const hit = candidates[0]!;
+        return {
+          ...insight,
+          resolvedLocalTrackId: hit.trackId,
+          resolvedRootId: hit.rootId,
+          resolvedAssetId: hit.assetId,
+          resolvedRelativePath: hit.relative,
+          isCueSegment: hit.isCueSegment,
+          playable: true,
+        };
+      }
+    }
+    return {
+      ...insight,
+      resolvedLocalTrackId: null,
+      resolvedRootId: null,
+      resolvedAssetId: null,
+      resolvedRelativePath: meta?.relativePath ?? null,
+      isCueSegment,
+      playable: false,
     };
   }
 
@@ -1178,7 +1366,7 @@ export class MusicAnalysisService {
       : req.recordingId
         ? (this.db.prepare('SELECT * FROM track_music_analysis WHERE recording_id = ? LIMIT 1').get(req.recordingId) as Record<string, unknown> | undefined)
         : undefined;
-    return row ? this.rowToInsight(row) : null;
+    return row ? this.enrichWithActiveCatalog(this.rowToInsight(row)) : null;
   }
 
   private rowToInsight(r: Record<string, unknown>): MusicAnalysisTrackInsight {

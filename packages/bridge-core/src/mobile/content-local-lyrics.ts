@@ -168,9 +168,33 @@ export function createMobileContentLocalLyrics(options: {
           check(); return result;
         }, check);
         sidecarHash = digest(bytes);
-        let text: string;
-        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return unavailable(); }
-        lyrics = parse(text, selection, sidecarHash);
+        let parsedFromSidecar: MobileLyricsContent | null = null;
+        let sidecarFormatError: unknown = null;
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          parsedFromSidecar = parse(text, selection, sidecarHash);
+        } catch (err) {
+          // 仅对旁置文件自身格式错误（坏 UTF-8 / 混合行 / 坏时间戳）尝试已核验的内嵌或私有歌词回退；
+          // 超限（CONTENT_LIMIT_EXCEEDED）、目录/文件变更（409）或取消绝不回退。
+          if (err instanceof MobileServiceError && err.code === 'CONTENT_LIMIT_EXCEEDED') throw err;
+          if (err instanceof MobileServiceError && err.status === 409) throw err;
+          sidecarFormatError = err;
+        }
+        if (parsedFromSidecar) {
+          lyrics = parsedFromSidecar;
+        } else {
+          await verifyDirectories(); await media.verify(); check();
+          const fallbackText = formatTimedLyrics(await readLocalPlaybackLyrics(before, signal, check, options.privateLyrics, true));
+          await verifyDirectories(); await media.verify(); check();
+          if (fallbackText) {
+            if (Buffer.byteLength(fallbackText) > MOBILE_LOCAL_LYRICS_MAX_SOURCE_BYTES) return limited();
+            sidecarHash = `${sidecarHash}:${digest(fallbackText)}`;
+            lyrics = parse(fallbackText, selection, sidecarHash);
+          } else {
+            if (sidecarFormatError instanceof MobileServiceError) throw sidecarFormatError;
+            return unavailable();
+          }
+        }
       }
       await verifyDirectories(); await media.verify();
       const after = facts(selection, detail); if (!same(before, after)) return sourceChanged();

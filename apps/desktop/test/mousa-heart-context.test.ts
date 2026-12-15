@@ -25,6 +25,7 @@ test('7.3.3 播放栏红心：剔除大体积 data: base64 封面、归一化浮
     id: 'nt:186016',
     title: '晴天',
     artists: ['周杰伦'],
+    album: '叶惠美',
     artworkUrl: 'https://p2.music.126.net/cover.jpg',
   }
   const neteaseInput = trackSummaryToHeartInput(neteaseTrack, 'netease')

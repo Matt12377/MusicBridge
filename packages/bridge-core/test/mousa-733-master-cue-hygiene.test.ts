@@ -129,7 +129,7 @@ function buildSqlFixture(t: test.TestContext, tracks: readonly LocalAlbumTrackFa
       trackId: summary.track.id,
       failureCode: null,
       readFacts: {
-        technical: { container: 'WAV', codec: 'PCM', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 240, evidence: 'bounded-parser-reported' },
+        technical: { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 240, evidence: 'bounded-parser-reported' },
         coverEvidence: [{ mime: 'image/jpeg', bytes: 4, sha256: 'a'.repeat(64), evidence: 'encoded-bytes-magic-and-digest' }],
         readEvidence: { bytesRead: 1024, readCalls: 1, maxReadBytes: 1024, allocationBytes: 1024, elapsedMs: 1, wholeAudioHash: false, wholeAudioDecode: false },
       },
@@ -149,7 +149,7 @@ function buildSqlFixture(t: test.TestContext, tracks: readonly LocalAlbumTrackFa
   const codec: LocalAlbumSqlCodec = {
     boundedRow() {},
     track: row => JSON.parse(String(row.data)) as dto.LocalTrack,
-    asset: row => JSON.parse(String(row.data)) as dto.LocalAsset,
+    asset: row => JSON.parse(String(row.data)) as dto.AudioAsset,
     versionTokens: raw => tokens(raw),
     scanState(rid, relative) {
       const row = db.prepare('SELECT data FROM local_scan_file_state WHERE library_root_id=? AND relative=?').get(rid, relative)
@@ -260,7 +260,7 @@ test('Item 9: UTF-8-as-GBK 乱码与占位曲目拦截精准无误伤', () => {
     album: '感情的分礼',
     durationMs: 258_000,
     versionMarkers: [],
-    language: 'cantonese',
+    language: 'yue',
     sources: [],
   }
   assert.equal(isSuspiciousDaily35Candidate(base), false)

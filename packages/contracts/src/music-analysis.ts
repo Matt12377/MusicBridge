@@ -65,6 +65,13 @@ export interface MusicAnalysisTrackInsight {
   dynamicRangeDb: number | null;
   loudnessLufs: number | null;
   updatedAt: string;
+  /** 经 Owner 解析对齐后的当前现役本地曲目身份；未唯一匹配（如无现役分段记录的 CUE 条目或已移除文件）为 null 且 playable=false。 */
+  resolvedLocalTrackId?: string | null;
+  resolvedRootId?: string | null;
+  resolvedAssetId?: string | null;
+  resolvedRelativePath?: string | null;
+  isCueSegment?: boolean;
+  playable?: boolean;
 }
 
 export interface MusicAnalysisQueryRequest {

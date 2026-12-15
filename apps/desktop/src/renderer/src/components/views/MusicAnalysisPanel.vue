@@ -66,24 +66,38 @@ async function selectBpm(id: string): Promise<void> {
   await runQuery()
 }
 
-function toPlayableFacetTrack(item: MusicAnalysisTrackInsight): LibraryGovernanceFacetTrackItem {
+function resolvePlayableTrackId(item: MusicAnalysisTrackInsight): string | null {
+  if (item.playable === false) return null
+  if (typeof item.resolvedLocalTrackId === 'string' && item.resolvedLocalTrackId) return item.resolvedLocalTrackId
+  if (item.resolvedLocalTrackId === null) return null
+  return item.isCueSegment ? null : item.sourceEntityId
+}
+
+function toPlayableFacetTrack(item: MusicAnalysisTrackInsight): LibraryGovernanceFacetTrackItem | null {
+  const trackId = resolvePlayableTrackId(item)
+  if (!trackId) return null
   return {
-    trackId: item.sourceEntityId,
-    rootId: '',
-    relativePath: '',
+    trackId,
+    rootId: item.resolvedRootId ?? '',
+    relativePath: item.resolvedRelativePath ?? '',
     title: item.title,
     artist: item.artist,
     album: item.album,
+    subGenres: [],
   }
 }
 
+const playableTracks = computed(() => tracks.value.map(toPlayableFacetTrack).filter((t): t is LibraryGovernanceFacetTrackItem => t !== null))
+
 function playSingleTrack(item: MusicAnalysisTrackInsight): void {
-  emit('play-tracks', [toPlayableFacetTrack(item)])
+  const playable = toPlayableFacetTrack(item)
+  if (!playable) return
+  emit('play-tracks', [playable])
 }
 
 function playAllMatched(): void {
-  if (!tracks.value.length) return
-  emit('play-tracks', tracks.value.map(toPlayableFacetTrack))
+  if (!playableTracks.value.length) return
+  emit('play-tracks', playableTracks.value)
 }
 
 async function saveMatchedAsPlaylist(): Promise<void> {
@@ -102,7 +116,11 @@ async function saveMatchedAsPlaylist(): Promise<void> {
     const q = searchQuery.value.trim()
     const parts = [tagLabel, bpmLabel, q].filter(Boolean)
     const name = parts.length > 0 ? `声学精选 · ${parts.join(' · ')}` : '声学高动态精选'
-    const ids = tracks.value.map((t) => t.sourceEntityId)
+    const ids = playableTracks.value.map((t) => t.trackId)
+    if (!ids.length) {
+      playlistError.value = '当前筛选结果暂无可唯一匹配的现役本地曲目'
+      return
+    }
     const res = await enginesApi.saveSmartPlaylistToPersonal({
       name,
       description: `由 Mousa 声学语义筛选生成（共 ${ids.length} 首无损曲目）`,
@@ -118,9 +136,11 @@ async function saveMatchedAsPlaylist(): Promise<void> {
   }
 }
 
-function sendTrackToKaraoke(item: { sourceEntityId: string; title: string; artist: string; album: string }): void {
+function sendTrackToKaraoke(item: MusicAnalysisTrackInsight): void {
+  const trackId = resolvePlayableTrackId(item)
+  if (!trackId) return
   karaokeLauncher?.openTrackForKaraoke({
-    sourceTrackId: item.sourceEntityId,
+    sourceTrackId: trackId,
     title: item.title,
     artist: item.artist,
     album: item.album,
@@ -223,10 +243,10 @@ onMounted(async () => {
       <div class="ma-results-head">
         <span>命中 {{ totalMatches.toLocaleString() }} 首（展示前 {{ tracks.length }} 首，按高动态录音优先排序）</span>
         <div class="ma-results-actions">
-          <button type="button" class="secondary-button ma-ks-btn" @click="playAllMatched()">
+          <button type="button" class="secondary-button ma-ks-btn" :disabled="!playableTracks.length" @click="playAllMatched()">
             <i class="bi bi-play-fill" aria-hidden="true"></i> 播放列表
           </button>
-          <button type="button" class="secondary-button ma-ks-btn" :disabled="savingPlaylist" @click="saveMatchedAsPlaylist()">
+          <button type="button" class="secondary-button ma-ks-btn" :disabled="savingPlaylist || !playableTracks.length" @click="saveMatchedAsPlaylist()">
             <i class="bi bi-music-note-list" aria-hidden="true"></i> {{ savingPlaylist ? '保存中…' : '存为个人歌单' }}
           </button>
         </div>
@@ -243,12 +263,14 @@ onMounted(async () => {
             <span v-if="item.keyName" class="ma-mini">{{ item.keyName }}</span>
             <span v-if="item.bpm" class="ma-mini">{{ Math.round(item.bpm) }} BPM</span>
             <span v-if="item.dynamicRangeDb" class="ma-mini is-dr">DR {{ item.dynamicRangeDb.toFixed(1) }}</span>
+            <span v-if="!resolvePlayableTrackId(item)" class="ma-mini">未匹配现役曲目</span>
           </div>
           <div class="ma-row-btns">
             <button
               type="button"
               class="secondary-button ma-ks-btn"
-              title="立即播放"
+              :disabled="!resolvePlayableTrackId(item)"
+              :title="resolvePlayableTrackId(item) ? '立即播放' : '该分析条目为整轨 CUE 分段或尚未在现役曲库唯一匹配'"
               @click="playSingleTrack(item)"
             >
               <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
@@ -257,6 +279,7 @@ onMounted(async () => {
               v-if="karaokeLauncher"
               type="button"
               class="secondary-button ma-ks-btn"
+              :disabled="!resolvePlayableTrackId(item)"
               @click="sendTrackToKaraoke(item)"
             >
               <i class="bi bi-mic-fill" aria-hidden="true"></i> K 歌

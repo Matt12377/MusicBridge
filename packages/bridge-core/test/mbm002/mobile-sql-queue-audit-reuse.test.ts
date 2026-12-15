@@ -90,7 +90,7 @@ test('已确认的单行队列CAS不使隔离只读Actor重复全库开库审计
 });
 
 test('同Actor的25个精确专辑热读及队列续接只计算首份catalog/scan水印', { timeout: 20_000 }, async t => {
-  const f = await fixture(t, Array.from({ length: 25 }, (_, i) => `合成目录/${i + 1}.wav`));
+  const f = await fixture(t, Array.from({ length: 25 }, (_, i) => `合成目录${i + 1}/1.wav`));
   for (let i = 0; i < f.seeded.trackIds.length; i++) {
     f.repository.localCatalog.observeMetadata({ commandId: randomUUID(), trackId: f.seeded.trackIds[i]!, source: 'synthetic',
       parserVersion: 'actor-watermark-hot-v1', fields: { title: `合成曲目${i + 1}`, artist: '合成艺人', album: `热读专辑${i + 1}` } });

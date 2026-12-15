@@ -273,8 +273,21 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
 
   // 第一轮：统计每张专辑的规范纯标题与「单艺人独署」可信主艺人（如 `['Mariah Carey']` 对 `#1's`），
   // 供第二轮把同标题但首轨标成客串/复合署名（如 `['JD', 'Mariah Carey']`、`['Jermaine Dupri、Mariah Carey', ...]`）
-  // 的同作品多版本精准归并，同时绝不把不同艺人的同名专辑（如 Destiny's Child - #1's）误并。
-  const soloOwnersByTitleTok = new Map<string, Set<string>>();
+  // 的同作品多版本精准归并；非复合客串归并须同时满足相近曲数与年份一致（或明确重制/Hi-Res/版本标识），
+  // 绝不把不同主艺人的同名独立专辑（如 1990 甲乐队 vs 2025 乙乐队含甲乐队客串）误折成一张。
+  const REISSUE_EVIDENCE_RE = /remaster|reissue|anniversary|hi-?res|24[-/·]?\s*(?:bit|44|48|88|96|176|192)|dsd|sacd|xrcd|k2hd|shm|uhqcd|hqcd|deluxe|special|edition|version|复刻|再版|首版|周年|母带|珍藏/iu;
+  const parseYearNum = (y: string | null | undefined): number | null => {
+    if (!y) return null;
+    const m = /(19[5-9]\d|20[0-2]\d)/u.exec(y);
+    return m ? Number(m[1]) : null;
+  };
+  const hasReissueOrEditionEvidence = (alb: LocalAlbumSummary): boolean => {
+    if (alb.versionLabel && alb.versionLabel.trim().length > 0) return true;
+    if (alb.audioFormats?.some(f => f === 'hires' || f === 'dsd')) return true;
+    if (alb.masterKind === 'studio-master' || alb.masterKind === 'whole-disc-split') return true;
+    return REISSUE_EVIDENCE_RE.test(alb.title);
+  };
+  const soloOwnersByTitleTok = new Map<string, Map<string, T[]>>();
   const leadOwnersByTitleTok = new Map<string, Map<string, number>>();
   const staged: Array<{
     album: T;
@@ -282,6 +295,7 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
     titleTok: string;
     artistTok: string;
     allTokens: string[];
+    leadCompoundTokens: string[];
   }> = [];
 
   for (const album of albums) {
@@ -291,7 +305,7 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
     }
     const wk = foldMultiEditions ? computeAlbumWorkKey(album, options.canonicalizeArtist) : null;
     if (!wk) {
-      staged.push({ album, wk: null, titleTok: '', artistTok: '', allTokens: [] });
+      staged.push({ album, wk: null, titleTok: '', artistTok: '', allTokens: [], leadCompoundTokens: [] });
       continue;
     }
     const sepIdx = wk.workKey.indexOf('::');
@@ -299,18 +313,23 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
     const titleTok = wk.workKey.slice(sepIdx + 2);
     const allTokens = extractArtistTokens(album.artists, options.canonicalizeArtist);
     const raw0 = album.artists[0]?.trim() ?? '';
+    const leadCompoundTokens = COMPOUND_ARTIST_SEP_RE.test(raw0)
+      ? extractArtistTokens([raw0], options.canonicalizeArtist)
+      : [];
     const isPureSolo = album.artists.length === 1 && !COMPOUND_ARTIST_SEP_RE.test(raw0) && artistTok.length >= 2;
     if (isPureSolo) {
-      let set = soloOwnersByTitleTok.get(titleTok);
-      if (!set) { set = new Set(); soloOwnersByTitleTok.set(titleTok, set); }
-      set.add(artistTok);
+      let byOwner = soloOwnersByTitleTok.get(titleTok);
+      if (!byOwner) { byOwner = new Map(); soloOwnersByTitleTok.set(titleTok, byOwner); }
+      let refs = byOwner.get(artistTok);
+      if (!refs) { refs = []; byOwner.set(artistTok, refs); }
+      refs.push(album);
     }
     if (!COMPOUND_ARTIST_SEP_RE.test(raw0) && artistTok.length >= 2) {
       let map = leadOwnersByTitleTok.get(titleTok);
       if (!map) { map = new Map(); leadOwnersByTitleTok.set(titleTok, map); }
       map.set(artistTok, (map.get(artistTok) ?? 0) + 1);
     }
-    staged.push({ album, wk, titleTok, artistTok, allTokens });
+    staged.push({ album, wk, titleTok, artistTok, allTokens, leadCompoundTokens });
   }
 
   for (const entry of staged) {
@@ -318,16 +337,38 @@ export function foldAlbumsIntoWorks<T extends LocalAlbumSummary>(
     if (resolvedKey && entry.titleTok) {
       const soloOwners = soloOwnersByTitleTok.get(entry.titleTok);
       if (soloOwners && !soloOwners.has(entry.artistTok)) {
-        const hit = entry.allTokens.find(tok => soloOwners.has(tok));
-        if (hit) {
-          resolvedKey = `${hit}::${entry.titleTok}`;
+        // 1. 复合主艺人首项直接包含该独唱主艺人（如 `Jermaine Dupri、Mariah Carey`）→ 直接归并
+        const compoundHit = entry.leadCompoundTokens.find(tok => soloOwners.has(tok));
+        if (compoundHit) {
+          resolvedKey = `${compoundHit}::${entry.titleTok}`;
+        } else {
+          // 2. 非复合不同主艺人（如首轨客串导致 `['JD', 'Mariah Carey']`）→ 必须有相近曲数 + 相近年份或明确重制/母带版本证据
+          const guestHit = entry.allTokens.find(tok => {
+            const refs = soloOwners.get(tok);
+            if (!refs || refs.length === 0) return false;
+            const yCand = parseYearNum(entry.album.year);
+            const hasEdEvidence = hasReissueOrEditionEvidence(entry.album);
+            return refs.some(ref => {
+              const maxTracks = Math.max(entry.album.trackCount, ref.trackCount);
+              const trackTol = Math.max(3, Math.round(maxTracks * 0.25));
+              if (Math.abs(entry.album.trackCount - ref.trackCount) > trackTol) return false;
+              const yRef = parseYearNum(ref.year);
+              if (yCand !== null && yRef !== null && Math.abs(yCand - yRef) > 3) {
+                return hasEdEvidence || hasReissueOrEditionEvidence(ref);
+              }
+              return true;
+            });
+          });
+          if (guestHit) {
+            resolvedKey = `${guestHit}::${entry.titleTok}`;
+          }
         }
       } else if (!soloOwners) {
         // 无纯单艺人版时，若首艺人含复合分隔符（如 `Mariah Carey、Jermaine Dupri`），归并至同标题高频单名主艺人
         const raw0 = entry.album.artists[0]?.trim() ?? '';
         const leads = leadOwnersByTitleTok.get(entry.titleTok);
         if (leads && COMPOUND_ARTIST_SEP_RE.test(raw0)) {
-          const hit = entry.allTokens.find(tok => leads.has(tok));
+          const hit = entry.leadCompoundTokens.find(tok => leads.has(tok));
           if (hit) {
             resolvedKey = `${hit}::${entry.titleTok}`;
           }

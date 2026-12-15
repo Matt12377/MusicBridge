@@ -48,7 +48,7 @@ async function fixture(t: TestContext) {
       start: request.start, bytes: bytes.slice(request.start, request.start + request.maxBytes) };
     else if (request.operation === 'capabilities') result = { kind: 'mobile-source-capabilities', resourceDsdToPcm: false };
     else if (request.operation === 'status') throw new Error('合成直接来源不请求DSD状态。');
-    else { if (request.operation === 'verify' && holdVerify) { entered.resolve(); await verify.promise; signal.throwIfAborted(); }
+    else { if ((request.operation === 'verify' || request.operation === 'renew') && holdVerify) { entered.resolve(); await verify.promise; signal.throwIfAborted(); }
       result = { kind: 'mobile-source-ack', operation: request.operation, handle: request.handle,
         readId: request.operation === 'close-read' ? request.readId : null, quiet: true }; }
     return { source: 'local', result };

@@ -353,14 +353,14 @@ test('Round 2 精准治理：A03 大小写/缺专辑分轨归并、A05 古典乐
   const metaFixed = projector.projectLocalMetadata(tFixedYear, { title: 'Holy Ground', year: '0' });
   assert.equal(metaFixed.year, '2012', '合法治理年份应覆写异常 0 年');
 
-  const albBadYear = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: 'LL', year: '2062', representativeTrackId: tBadYear }));
+  const albBadYear = projector.projectLocalAlbumSummary(makeAlbum({ id: 'alb-bad-year', rootId, title: 'LL', year: '2062', representativeTrackId: tBadYear }));
   assert.equal(albBadYear.year, null);
-  const albFixedYear = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: 'Holy Ground', year: '0', representativeTrackId: tFixedYear }));
+  const albFixedYear = projector.projectLocalAlbumSummary(makeAlbum({ id: 'alb-fixed-year', rootId, title: 'Holy Ground', year: '0', representativeTrackId: tFixedYear }));
   assert.equal(albFixedYear.year, '2012');
 
-  const albWholeSplit = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: '经典重现 CD2', trackCount: 1, representativeTrackId: tWholeSplit }));
+  const albWholeSplit = projector.projectLocalAlbumSummary(makeAlbum({ id: 'alb-whole-split', rootId, title: '经典重现 CD2', trackCount: 1, representativeTrackId: tWholeSplit }));
   assert.equal(albWholeSplit.masterKind, 'whole-disc-split', 'F02 failed-cue-coexists-with-splits 应同步标为 whole-disc-split');
-  const albWholeUnsplit = projector.projectLocalAlbumSummary(makeAlbum({ rootId, title: '未分轨整轨', trackCount: 1, representativeTrackId: tWholeUnsplit }));
+  const albWholeUnsplit = projector.projectLocalAlbumSummary(makeAlbum({ id: 'alb-whole-unsplit', rootId, title: '未分轨整轨', trackCount: 1, representativeTrackId: tWholeUnsplit }));
   assert.equal(albWholeUnsplit.masterKind, 'whole-disc-unsplit', '独立整轨母带应同步标为 whole-disc-unsplit');
 
   // 5. C06 中文合唱个人补链：林俊杰&金莎 自动补联至两人主页，固定组合 小娟&山谷里的居民 绝不拆分
@@ -549,7 +549,7 @@ test('7.6.3：Mariah Carey #1\'s / #1 to Infinity / 客串多艺人 / 单字标�
     makeAlbum({ id: 'mc-inf-4', rootId, title: '#1 to Infinity [日本首版]', artists: ['Mariah'], trackCount: 19, audioFormats: ['flac'], artworkAvailable: true }),
     // #Beautiful / Caution / 1-char title Beatles "1" / typo alias Taylo Swift
     makeAlbum({ id: 'mc-beau-1', rootId, title: '#Beautiful', artists: ['Mariah Carey'], trackCount: 2, audioFormats: ['flac'] }),
-    makeAlbum({ id: 'mc-beau-2', rootId, title: '#Beautiful (feat. Miguel) - Single', artists: ['Mariah Carey'], trackCount: 1, audioFormats: ['m4a'] }),
+    makeAlbum({ id: 'mc-beau-2', rootId, title: '#Beautiful (feat. Miguel) - Single', artists: ['Mariah Carey'], trackCount: 1, audioFormats: ['alac'] }),
     makeAlbum({ id: 'mc-caut-1', rootId, title: 'Caution', artists: ['Mariah Carey'], trackCount: 10, audioFormats: ['flac'] }),
     makeAlbum({ id: 'mc-caut-2', rootId, title: 'Caution (Explicit)', artists: ['Mariah Carey'], trackCount: 10, audioFormats: ['wav'] }),
     makeAlbum({ id: 'bt-1-a', rootId, title: '1', artists: ['The Beatles'], trackCount: 27, audioFormats: ['flac'] }),
@@ -598,10 +598,10 @@ test('7.6.3：Mariah Carey #1\'s / #1 to Infinity / 客串多艺人 / 单字标�
           summary: {
             track: { id: tid, assetId: uid(19500 + idx), selectionRevision: '1', segment: null },
             asset: { id: uid(19500 + idx), libraryRootId: rootId, sourceRootId: uid(9901), rootRevision: '1', fileRevision: '1', locationRevision: '1', sampleFrames: null, timebaseHz: null },
-            metadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0], albumArtists },
+            metadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0]!, albumArtists },
             versionTokens: [],
           },
-          rawMetadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0], albumArtists },
+          rawMetadata: { title: `Track ${idx}`, artist: trackArtist, artists: [trackArtist], album: title, albumArtist: albumArtists[0]!, albumArtists },
           hasArtwork: true,
           artworkRevision: '1',
           artworkState: 'available' as const,
@@ -689,4 +689,75 @@ test('7.6.3：Mariah Carey #1\'s / #1 to Infinity / 客串多艺人 / 单字标�
   });
   assert.equal((selectedPage.items[0] as { editionLabel: string }).editionLabel, '2 个版本', 'selected() 应透出 Mariah #1\'s 的多版本徽标');
   assert.equal((selectedPage.items[1] as { editionLabel: string }).editionLabel, '2 个版本', 'selected() 应透出 #1 to Infinity 的多版本徽标');
+});
+
+test('7.6.4 审计闭环：撤回中间批次、折叠修订、同名跨年代客串防误并、只读主绑定对齐', t => {
+  const dir = tmpDir('mousa-gov-764-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'governance.sqlite');
+  const store = new LibraryGovernanceStore(dbPath);
+  const readOnly = new GovernanceOverlayProjector(dbPath);
+  const storeProj = new GovernanceOverlayProjector(store);
+  t.after(() => { store.close(); });
+
+  const rootId = uid(9601);
+  const t1 = uid(9611);
+  const t2 = uid(9612);
+  const t3 = uid(9613);
+  const tDup = uid(9614);
+
+  // #10: 撤回中间批次必须推动事务内单调修订，旧只读投影不复用过期缓存
+  const b1 = store.applyOverlayBatch({
+    action: 'audit-764-b1',
+    title: 'first',
+    patches: [{ trackId: t1, title: '第一名', artist: '艺人甲', confidence: 1, ruleSource: 'audit-764-b1' }],
+  });
+  const b2 = store.applyOverlayBatch({
+    action: 'audit-764-b2',
+    title: 'second',
+    patches: [{ trackId: t1, title: '第二名', artist: '艺人乙', confidence: 1, ruleSource: 'audit-764-b2' }],
+  });
+  const b3 = store.applyOverlayBatch({
+    action: 'audit-764-b3',
+    title: 'third',
+    patches: [{ trackId: t2, title: '其他曲', artist: '艺人丙', confidence: 1, ruleSource: 'audit-764-b3' }],
+  });
+  assert.equal(readOnly.projectLocalMetadata(t1, { title: '原名' }).title, '第二名');
+  const revBeforeUndo = readOnly.foldingRevision();
+  store.undoBatch(b2.batchId);
+  (readOnly as unknown as { lastStatCheckAt: number }).lastStatCheckAt = 0;
+  assert.equal(readOnly.projectLocalMetadata(t1, { title: '原名' }).title, '第一名', '撤回中间批次后只读投影必须立即可见回退结果');
+  assert.notEqual(readOnly.foldingRevision(), revBeforeUndo, '#13: 艺人/标题变更后折叠修订必须变化');
+  assert.ok(b1.batchId && b3.batchId);
+
+  // #11: 只读投影与 Store 投影对 primary + redundant_format_archived 绑定目录统计一致
+  const now = Date.now();
+  store.applyTrackSourceBindingsBatch({
+    action: 'audit-764-bindings',
+    title: 'bindings',
+    bindings: [
+      { trackId: t1, assetId: uid(19611), rootId, relativeDir: '艺人甲/专辑A', relativePath: '艺人甲/专辑A/01.wav', sourceRole: 'primary', format: 'WAV', updatedAt: now },
+      { trackId: t2, assetId: uid(19612), rootId, relativeDir: '艺人甲/专辑A', relativePath: '艺人甲/专辑A/02.wav', sourceRole: 'primary', format: 'WAV', updatedAt: now },
+      { trackId: t3, assetId: uid(19613), rootId, relativeDir: '艺人甲/专辑A', relativePath: '艺人甲/专辑A/03.wav', sourceRole: 'primary', format: 'WAV', updatedAt: now },
+      { trackId: tDup, assetId: uid(19614), rootId, relativeDir: '艺人甲/专辑A', relativePath: '艺人甲/专辑A/01.flac', sourceRole: 'redundant_format_archived', primaryTrackId: t1, format: 'FLAC', updatedAt: now },
+    ],
+  });
+  (readOnly as unknown as { lastStatCheckAt: number }).lastStatCheckAt = 0;
+  storeProj.invalidate();
+  const rawAlbum = makeAlbum({ id: 'alb-764', rootId, title: '专辑A', artists: ['艺人甲'], trackCount: 4, representativeTrackId: t1 });
+  assert.equal(readOnly.projectLocalAlbumSummary(rawAlbum).trackCount, 3, '#02/#11: 无需外部 resolver 且只读模式应扣除被抑制曲目');
+  assert.equal(storeProj.projectLocalAlbumSummary(rawAlbum).trackCount, 3);
+  assert.equal(readOnly.hasSuppressedTracksInDirScope(rootId, '艺人甲/专辑A'), true, '#16: 精确目录交集命中');
+  assert.equal(readOnly.hasSuppressedTracksInDirScope(rootId, '艺人甲/专辑A/子目录'), false, '#16: 无关子目录不触发全组扫描');
+
+  // #15: 不同主艺人且跨年代无证据的同名专辑不得因客串误并
+  const foldedDifferentEra = foldAlbumsIntoWorks([
+    makeAlbum({ id: 'coast-1990', rootId, title: '海岸星光', artists: ['甲乐队'], year: '1990', trackCount: 10 }),
+    makeAlbum({ id: 'coast-2025', rootId, title: '海岸星光', artists: ['乙乐队', '甲乐队'], year: '2025', trackCount: 12 }),
+  ], {
+    foldMultiEditions: true,
+    includeWholeDiscBackups: false,
+    includeEmptyAlbums: false,
+  });
+  assert.equal(foldedDifferentEra.works.length, 2, '#15: 跨年代不同主艺人的同名专辑应保持 2 张独立作品');
 });

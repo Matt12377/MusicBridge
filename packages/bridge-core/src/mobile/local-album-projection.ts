@@ -144,9 +144,71 @@ export function createMobileLocalAlbumProjection(options: {
         identity.kind === 'legacy' ? identity.editionId : null) };
     });
   }
+  const dirOfRelative = (rel: string | undefined): string | undefined => {
+    if (typeof rel !== 'string') return undefined;
+    const slash = rel.lastIndexOf('/');
+    return slash >= 0 ? rel.slice(0, slash) : '';
+  };
+  const trackDirMemo = new Map<string, string | undefined>();
+  function resolveTrackDir(trackId: string): string | undefined {
+    const gov = options.governanceProjector;
+    const boundDir = gov?.getBoundDirForTrack(trackId);
+    if (boundDir !== undefined) return boundDir;
+    if (trackDirMemo.has(trackId)) return trackDirMemo.get(trackId);
+    let resolved: string | undefined;
+    try {
+      const cat = collection?.localCatalog as Partial<CollectionRepository['localCatalog']> | undefined;
+      if (cat && typeof cat.trackDetail === 'function' && typeof cat.privateAssetLocator === 'function') {
+        const detail = cat.trackDetail(trackId);
+        const loc = detail?.asset?.id ? cat.privateAssetLocator(detail.asset.id) : undefined;
+        resolved = dirOfRelative(loc?.relative);
+      }
+    } catch {
+      resolved = undefined;
+    }
+    if (trackDirMemo.size >= 32_768) trackDirMemo.clear();
+    trackDirMemo.set(trackId, resolved);
+    return resolved;
+  }
+  function resolveRowDir(row: GroupHeader): string | undefined {
+    const memberRel = 'member' in row ? (row as { member?: { fact?: { relative?: string } } | null }).member?.fact?.relative : undefined;
+    const memberDir = dirOfRelative(memberRel);
+    if (memberDir !== undefined) return memberDir;
+    const rep = row.album.representativeTrackId;
+    if (rep) {
+      const found = resolveTrackDir(rep);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  function effectiveArtworkSourceRevision(row: GroupHeader): string {
+    const gov = options.governanceProjector;
+    if (gov?.hasAnyArtworkOverrides()) {
+      const dir = resolveRowDir(row) ?? '';
+      const rec = gov.getArtworkOverride(row.album.rootId, dir, row.album.id);
+      if (rec) return hash([row.artworkSourceRevision, 'gov-art', rec.filePath, rec.updatedAt]);
+    }
+    return row.artworkSourceRevision;
+  }
   function cover(row: GroupHeader): string | undefined {
+    const gov = options.governanceProjector;
+    if (gov?.hasAnyArtworkOverrides()) {
+      const dir = resolveRowDir(row) ?? '';
+      const rec = gov.getArtworkOverride(row.album.rootId, dir, row.album.id);
+      if (rec) {
+        return mobileArtworkId(datasetId, row.album.id, hash([row.artworkSourceRevision, 'gov-art', rec.filePath, rec.updatedAt]));
+      }
+    }
     return row.album.artworkState === 'missing' || row.album.artworkState === 'source-unavailable' ? undefined
       : mobileArtworkId(datasetId, row.album.id, row.artworkSourceRevision);
+  }
+  const filteredAlbumMembersCache = new Map<string, readonly ProjectionRow[]>();
+  function cacheFilteredMembers(key: string, rows: readonly ProjectionRow[]): void {
+    if (filteredAlbumMembersCache.size >= 8) {
+      const oldest = filteredAlbumMembersCache.keys().next().value;
+      if (oldest !== undefined) filteredAlbumMembersCache.delete(oldest);
+    }
+    filteredAlbumMembersCache.set(key, rows);
   }
   let foldedMobileCache: {
     key: string;
@@ -169,7 +231,7 @@ export function createMobileLocalAlbumProjection(options: {
     const rowByKey = new Map<string, LocalAlbumSqlMobileRow>();
     const projectedSummaries = all.items.map(row => {
       rowByKey.set(`${row.album.rootId}\0${row.album.id}`, row);
-      return gov.projectLocalAlbumSummary(row.album);
+      return gov.projectLocalAlbumSummary(row.album, resolveTrackDir);
     });
     const folded = foldAlbumsIntoWorks(projectedSummaries, {
       foldMultiEditions: true,
@@ -193,7 +255,7 @@ export function createMobileLocalAlbumProjection(options: {
   function album(row: GroupHeader, legacyEditionId: string | null = null, foldedEditionCount?: number): MobileAlbum {
     const artworkId = cover(row);
     const summary = options.governanceProjector
-      ? options.governanceProjector.projectLocalAlbumSummary(row.album)
+      ? options.governanceProjector.projectLocalAlbumSummary(row.album, resolveTrackDir)
       : row.album;
     const baseEdition = summary.versionLabel ?? '';
     const editionLabel = foldedEditionCount !== undefined && foldedEditionCount >= 2
@@ -372,18 +434,32 @@ export function createMobileLocalAlbumProjection(options: {
       if (request.operation.startsWith('get') && rawPage.total !== 1) return missing();
       const page = !albums && request.operation === 'listTracks' && request.albumId !== null && options.governanceProjector?.hasSuppressedTracks()
         ? (() => {
-          const allMembers: LocalAlbumSqlMobileRow[] = [];
-          if (request.offset === 0 && rawPage.total <= request.limit) {
-            allMembers.push(...rawPage.items);
-          } else {
-            for (let off = 0; off < rawPage.total; off += 100) {
-              const chunk = read({ ...filter, offset: off, limit: 100 });
-              if (chunk.revision !== initial) return changed();
-              allMembers.push(...chunk.items);
-              if (chunk.items.length === 0) break;
+          const gov = options.governanceProjector!;
+          const sampleRow = rawPage.items[0];
+          const sampleRoot = filter.rootId ?? sampleRow?.album.rootId ?? '';
+          const sampleDir = sampleRow ? resolveRowDir(sampleRow) : undefined;
+          const albumAffected = gov.hasSuppressedTracksInDirScope(sampleRoot, sampleDir)
+            || rawPage.items.some(row => row.member && gov.isSuppressedTrack(row.member.fact.summary.track.id));
+          if (!albumAffected) return rawPage;
+          const cacheKey = `${initial}\0${gov.foldingRevision()}\0${filter.rootId ?? ''}\0${filter.albumKey ?? ''}`;
+          let kept = filteredAlbumMembersCache.get(cacheKey) as LocalAlbumSqlMobileRow[] | undefined;
+          if (!kept) {
+            const allMembers: LocalAlbumSqlMobileRow[] = [];
+            if (request.offset === 0 && rawPage.total <= request.limit) {
+              allMembers.push(...rawPage.items);
+            } else {
+              for (let off = 0; off < rawPage.total; off += 100) {
+                const chunk = off === request.offset && request.limit === 100
+                  ? rawPage
+                  : read({ ...filter, offset: off, limit: 100 });
+                if (chunk.revision !== initial) return changed();
+                allMembers.push(...chunk.items);
+                if (chunk.items.length === 0) break;
+              }
             }
+            kept = allMembers.filter(row => !row.member || !gov.isSuppressedTrack(row.member.fact.summary.track.id));
+            cacheFilteredMembers(cacheKey, kept);
           }
-          const kept = allMembers.filter(row => !row.member || !options.governanceProjector!.isSuppressedTrack(row.member.fact.summary.track.id));
           return { ...rawPage, total: kept.length, items: kept.slice(request.offset, request.offset + request.limit) };
         })()
         : rawPage;
@@ -692,18 +768,32 @@ export function createMobileLocalAlbumProjection(options: {
     if (request.operation.startsWith('get') && rawPage.total !== 1) return missing();
     const page = !albums && request.operation === 'listTracks' && request.albumId !== null && options.governanceProjector?.hasSuppressedTracks()
       ? await (async () => {
-        const allMembers: MobileProjectionRow[] = [];
-        if (request.offset === 0 && rawPage.total <= request.limit) {
-          allMembers.push(...rawPage.items);
-        } else {
-          for (let off = 0; off < rawPage.total; off += 100) {
-            const chunk = await readPage({ ...filter, offset: off, limit: 100 });
-            if (chunk.revision !== initial) return changed();
-            allMembers.push(...chunk.items);
-            if (chunk.items.length === 0) break;
+        const gov = options.governanceProjector!;
+        const sampleRow = rawPage.items[0];
+        const sampleRoot = filter.rootId ?? sampleRow?.album.rootId ?? '';
+        const sampleDir = sampleRow ? resolveRowDir(sampleRow) : undefined;
+        const albumAffected = gov.hasSuppressedTracksInDirScope(sampleRoot, sampleDir)
+          || rawPage.items.some(row => row.member && gov.isSuppressedTrack(row.member.fact.summary.track.id));
+        if (!albumAffected) return rawPage;
+        const cacheKey = `${initial}\0${gov.foldingRevision()}\0${filter.rootId ?? ''}\0${filter.albumKey ?? ''}`;
+        let kept = filteredAlbumMembersCache.get(cacheKey);
+        if (!kept) {
+          const allMembers: MobileProjectionRow[] = [];
+          if (request.offset === 0 && rawPage.total <= request.limit) {
+            allMembers.push(...rawPage.items);
+          } else {
+            for (let off = 0; off < rawPage.total; off += 100) {
+              const chunk = off === request.offset && request.limit === 100
+                ? rawPage
+                : await readPage({ ...filter, offset: off, limit: 100 });
+              if (chunk.revision !== initial) return changed();
+              allMembers.push(...chunk.items);
+              if (chunk.items.length === 0) break;
+            }
           }
+          kept = allMembers.filter(row => !row.member || !gov.isSuppressedTrack(row.member.fact.summary.track.id));
+          cacheFilteredMembers(cacheKey, kept);
         }
-        const kept = allMembers.filter(row => !row.member || !options.governanceProjector!.isSuppressedTrack(row.member.fact.summary.track.id));
         return { ...rawPage, total: kept.length, items: kept.slice(request.offset, request.offset + request.limit) };
       })()
       : rawPage;
@@ -845,6 +935,31 @@ export function createMobileLocalAlbumProjection(options: {
       return guarded(() => sealCatalog(request, selected, items));
     } finally { release(); }
   }
+  const hotArtworkCache = new Map<string, { selectionRevision: string; bytes: Uint8Array }>();
+  let hotArtworkCacheBytes = 0;
+  const MAX_HOT_ARTWORK_ENTRIES = 128;
+  const MAX_HOT_ARTWORK_BYTES = 24 * 1024 * 1024;
+  function getHotArtwork(revKey: string): { selectionRevision: string; bytes: Uint8Array } | undefined {
+    const hit = hotArtworkCache.get(revKey);
+    if (!hit) return undefined;
+    hotArtworkCache.delete(revKey);
+    hotArtworkCache.set(revKey, hit);
+    return hit;
+  }
+  function putHotArtwork(revKey: string, value: { selectionRevision: string; bytes: Uint8Array }): void {
+    if (value.bytes.byteLength > 1024 * 1024) return;
+    const prev = hotArtworkCache.get(revKey);
+    if (prev) { hotArtworkCache.delete(revKey); hotArtworkCacheBytes -= prev.bytes.byteLength; }
+    while (hotArtworkCache.size >= MAX_HOT_ARTWORK_ENTRIES || hotArtworkCacheBytes + value.bytes.byteLength > MAX_HOT_ARTWORK_BYTES) {
+      const oldest = hotArtworkCache.keys().next().value;
+      if (oldest === undefined) break;
+      const victim = hotArtworkCache.get(oldest)!;
+      hotArtworkCache.delete(oldest);
+      hotArtworkCacheBytes -= victim.bytes.byteLength;
+    }
+    hotArtworkCache.set(revKey, value);
+    hotArtworkCacheBytes += value.bytes.byteLength;
+  }
   async function artwork(request: { serverId: string; artworkId: string }): Promise<MobileOwnerArtworkSnapshot> {
     const identity = parseMobileArtworkId(request.artworkId, datasetId); if (!identity) return missing();
     await refresh(); const initial = currentRevision();
@@ -855,7 +970,7 @@ export function createMobileLocalAlbumProjection(options: {
       if (!compact && !localAlbums.privateMobile.indexRead) {
         const found = single(filter);
         if (found.album.id !== identity.albumKey || (filter.rootId !== null && filter.rootId !== found.album.rootId)
-          || mobileArtworkRevisionHash(found.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
+          || mobileArtworkRevisionHash(effectiveArtworkSourceRevision(found)) !== identity.artworkRevisionHash) return changed();
         return found;
       }
       let page: { revision: string; total: number; items: readonly ProjectionRow[] };
@@ -866,7 +981,7 @@ export function createMobileLocalAlbumProjection(options: {
       const found = page.items[0]!;
       if (found.groupHash !== mobileGroupHash(found.album.rootId, found.album.id)
         || found.album.id !== identity.albumKey || (filter.rootId !== null && filter.rootId !== found.album.rootId)
-        || mobileArtworkRevisionHash(found.artworkSourceRevision) !== identity.artworkRevisionHash) return changed();
+        || mobileArtworkRevisionHash(effectiveArtworkSourceRevision(found)) !== identity.artworkRevisionHash) return changed();
       return found;
     };
     const filter = query({ albumKey: identity.albumKey });
@@ -874,10 +989,28 @@ export function createMobileLocalAlbumProjection(options: {
     // 读不到经过核验的副本时，仍由完整摘要提供真实修订，再进入原来的源文件读口。
     const canUseCache = structure && cachedArtwork && localAlbums.privateMobile.isPrepared?.() !== false;
     let row = await lookup(filter, !!canUseCache);
-    const cached = canUseCache && 'structureRevision' in row ? guarded(() => cachedArtwork!(row as MobileProjectionRow)) : null;
+    const effRev = effectiveArtworkSourceRevision(row);
+    const hotKey = `${row.album.rootId}\0${row.album.id}\0${effRev}`;
+    const hotHit = getHotArtwork(hotKey);
+    if (hotHit) {
+      options.assertCurrent();
+      if (currentRevision() !== initial) return changed();
+      return { datasetId, ownerEpoch, libraryRevision: revision(initial, false), artworkId: request.artworkId,
+        selectionRevision: hotHit.selectionRevision, contentType: 'image/jpeg', bytes: new Uint8Array(hotHit.bytes) };
+    }
+    const gov = options.governanceProjector;
+    let govOverrideImg: ReturnType<GovernanceOverlayProjector['readGovernanceArtworkImage']> = null;
+    if (gov?.hasAnyArtworkOverrides()) {
+      const dir = resolveRowDir(row) ?? '';
+      govOverrideImg = gov.readGovernanceArtworkImage(row.album.rootId, dir, row.album.id);
+    }
+    const cached = !govOverrideImg && canUseCache && 'structureRevision' in row ? guarded(() => cachedArtwork!(row as MobileProjectionRow)) : null;
     let result: Pick<Awaited<ReturnType<MobileLocalAlbums['getArtwork']>>, 'image' | 'status'>;
-    if (cached) result = cached;
-    else {
+    if (govOverrideImg) {
+      result = { image: govOverrideImg, status: 'ready' };
+    } else if (cached) {
+      result = cached;
+    } else {
       if (canUseCache) row = await lookup(filter, false);
       const summary = row.album;
       if (!('revision' in summary)) return unavailable();
@@ -885,8 +1018,8 @@ export function createMobileLocalAlbumProjection(options: {
         representativeTrackId: summary.representativeTrackId, revision: summary.revision }); }
       catch (error) { return guarded(() => { throw error; }); }
     }
-    const latest = await lookup(query({ rootId: row.album.rootId, albumKey: row.album.id }), !!cached);
-    if (latest.artworkSourceRevision !== row.artworkSourceRevision || currentRevision() !== initial) return changed();
+    const latest = await lookup(query({ rootId: row.album.rootId, albumKey: row.album.id }), !!cached || !!govOverrideImg);
+    if (effectiveArtworkSourceRevision(latest) !== effectiveArtworkSourceRevision(row) || currentRevision() !== initial) return changed();
     if (result.status === 'source-unavailable') {
       // 有效目录中的源读取槽短暂紧张时，允许 Main 在原请求期限内重试一次。
       // 已离线、身份变化、校验失败仍按原错误返回。
@@ -899,9 +1032,12 @@ export function createMobileLocalAlbumProjection(options: {
       || (!cached && bytes.toString('base64') !== encoded) || createHash('sha256').update(bytes).digest('hex') !== display.sha256
       || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return unavailable();
     options.assertCurrent();
+    const selRev = 'ar:' + hash([effectiveArtworkSourceRevision(row), result.image.original.sha256, display.sha256]);
+    const outBytes = new Uint8Array(bytes);
+    putHotArtwork(hotKey, { selectionRevision: selRev, bytes: outBytes });
     return { datasetId, ownerEpoch, libraryRevision: revision(initial, false), artworkId: request.artworkId,
-      selectionRevision: 'ar:' + hash([row.artworkSourceRevision, result.image.original.sha256, display.sha256]),
-      contentType: 'image/jpeg', bytes: new Uint8Array(bytes) };
+      selectionRevision: selRev,
+      contentType: 'image/jpeg', bytes: new Uint8Array(outBytes) };
   }
   return { refresh, catalogRevision, catalog, catalogAsync, selected, resolveTrack, resolveSourceTrack, resolveAlbum: group, artwork };
 }

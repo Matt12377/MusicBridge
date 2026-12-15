@@ -29,6 +29,7 @@ test('真实Owner Worker/SQLite：扫描UUID→既有播放ticket→同stem歌�
   const endpoint = createDatasetOwnerClient({ worker, onFatal: reason => fatals.push(reason), projection: async (command, payload, context) => {
     const scope = { epoch: context.epoch, datasetId: context.datasetId! };
     if (command === 'scanReadAcquire') return admission.acquire(scope) as DatasetProjectionCommandResults[typeof command];
+    if (command === 'scanReadBudget') return admission.budget(scope) as DatasetProjectionCommandResults[typeof command];
     if (command === 'scanReadWatchRevocation') return await admission.watchRevocation(scope, (payload as { permitId: string }).permitId) as DatasetProjectionCommandResults[typeof command];
     if (command === 'scanReadRelease') return admission.release(scope, (payload as { permitId: string }).permitId) as DatasetProjectionCommandResults[typeof command];
     throw new Error('本地LRC Gate不启动Provider或外部服务');

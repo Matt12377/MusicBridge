@@ -1717,7 +1717,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       const read = () => request.command==='localAlbum.materializeQueue'
         ? request.payload.selection.context
           ? materializeLocalSearchQueue(collection,localArtists,request.payload.selection,request.payload.expiresAtMs,current)
-          : materializeLocalAlbumQueue(collection,albumRuntime.localAlbums,request.payload.selection,identity.datasetId,request.payload.expiresAtMs,current)
+          : materializeLocalAlbumQueue(collection,albumRuntime.localAlbums,request.payload.selection,identity.datasetId,request.payload.expiresAtMs,current,governanceProjector)
         : dispatchLocalAlbumRead(domain, request);
       // 只有用户的首屏、进入专辑和点播让主动扫描让路。离屏翻页及批量封面不续期。
       const interactive = request.command === 'localAlbum.materializeQueue' || request.command === 'localAlbum.tracks'

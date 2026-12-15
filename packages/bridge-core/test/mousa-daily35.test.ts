@@ -2295,7 +2295,7 @@ test('Case 27 (7.3.3 Non-Blocking Refresh): Daily 35 refresh yields event loop c
       assert.equal(issue.status, 'ready');
       assert.equal(issue.items.length, 35);
       // Verify async cover batch endpoint exists and returns cleanly
-      const batch = await service.getLocalArtworkBatchAsync([], ['loc-nb-0']);
+      const batch = await service.getLocalArtworkBatchAsync({ hashes: [], trackIds: ['loc-nb-0'] });
       assert.equal(typeof batch, 'object');
       assert.ok(maxLagMs < 150, `刷新推荐期间不得长阻塞事件循环（maxLag=${maxLagMs.toFixed(1)}ms, ticks=${timerTicks}）`);
     } finally {
@@ -2312,7 +2312,7 @@ test('Case 28 (7.3.6 Non-Blocking Local Channel Previews): getLocalChannelPrevie
   try {
     const artistPool = ['周杰伦', '陈奕迅', '张学友', '宇多田ヒカル', 'Eagles', 'BEYOND', '林俊杰'] as const;
     const manyLocal: LocalCatalogCandidateTrack[] = Array.from({ length: 140 }, (_, idx) => {
-      const langPool = ['mandarin', 'cantonese', 'cantonese', 'japanese', 'english', 'cantonese', 'mandarin'] as const;
+      const langPool = ['zh-cmn', 'zh-yue', 'zh-yue', 'ja', 'en', 'zh-yue', 'zh-cmn'] as const;
       const slot = idx % artistPool.length;
       return {
         ...makeLocalTrack(

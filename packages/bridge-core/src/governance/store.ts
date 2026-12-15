@@ -471,6 +471,11 @@ export class LibraryGovernanceStore {
         PRIMARY KEY (root_id, relative_path)
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_fallback_kind ON governance_media_fallbacks(kind, status);
+
+      CREATE TABLE IF NOT EXISTS governance_revisions (
+        domain TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
     `);
 
     // 幂等列迁移：兼容已存在的 library-governance.v1.sqlite 升级增加 7.1 双轴流派与母盘关联列
@@ -500,17 +505,25 @@ export class LibraryGovernanceStore {
     `);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      let inserted = 0;
       for (const [alias, canonical] of BUILTIN_ARTIST_ALIASES) {
         if (alias === canonical) continue;
         const key = normalizeArtistAliasKey(alias);
         if (!key) continue;
-        stmt.run(key, alias, canonical, now);
+        inserted += Number(stmt.run(key, alias, canonical, now).changes ?? 0);
       }
+      if (inserted > 0) this.bumpRevision('alias');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
     }
+  }
+
+  private bumpRevision(domain: 'overlay' | 'duration' | 'alias' | 'artwork' | 'primary' | 'works' | 'bindings'): void {
+    this.db.prepare(
+      'INSERT INTO governance_revisions (domain, seq) VALUES (?, 1) ON CONFLICT(domain) DO UPDATE SET seq = seq + 1',
+    ).run(domain);
   }
 
   close(): void {
@@ -772,6 +785,7 @@ export class LibraryGovernanceStore {
         VALUES (?, ?, ?, ?, ?, ?, NULL)
       `).run(batchId, options.action, options.title, options.patches.length, JSON.stringify(snapshots), now);
       this.setSetting('genre_overlay_revision', batchId);
+      this.bumpRevision('overlay');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -1069,6 +1083,7 @@ export class LibraryGovernanceStore {
       }
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(now, batchId);
       this.setSetting('genre_overlay_revision', randomUUID());
+      if (revertedCount > 0) this.bumpRevision('overlay');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -1150,12 +1165,15 @@ export class LibraryGovernanceStore {
         built_in = 0,
         updated_at = excluded.updated_at
     `).run(aliasKey, cleanAlias, cleanCanonical, now);
+    this.bumpRevision('alias');
     return { aliasKey, aliasDisplay: cleanAlias, canonicalName: cleanCanonical, builtIn: false, updatedAt: now };
   }
 
   deleteArtistAlias(aliasKey: string): boolean {
     const info = this.db.prepare('DELETE FROM artist_alias_rules WHERE alias_key = ?').run(aliasKey);
-    return Number(info.changes) > 0;
+    const changed = Number(info.changes) > 0;
+    if (changed) this.bumpRevision('alias');
+    return changed;
   }
 
   getAllDurations(assets?: ReadonlySet<string>): Map<string, DurationCacheRecord> {
@@ -1210,6 +1228,7 @@ export class LibraryGovernanceStore {
           r.scannedAt,
         );
       }
+      this.bumpRevision('duration');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -1264,11 +1283,14 @@ export class LibraryGovernanceStore {
       rec.height,
       rec.updatedAt,
     );
+    this.bumpRevision('artwork');
   }
 
   deleteArtworkOverride(albumKey: string): boolean {
     const info = this.db.prepare('DELETE FROM artwork_overrides WHERE album_key = ?').run(albumKey);
-    return Number(info.changes ?? 0) > 0;
+    const changed = Number(info.changes ?? 0) > 0;
+    if (changed) this.bumpRevision('artwork');
+    return changed;
   }
 
   getAllPrimaryEditions(): Map<string, PrimaryEditionRecord> {
@@ -1316,11 +1338,14 @@ export class LibraryGovernanceStore {
         edition_label = excluded.edition_label,
         updated_at = excluded.updated_at
     `).run(rec.groupKey, rec.rootId, rec.relativeDir, rec.editionLabel ?? null, rec.updatedAt);
+    this.bumpRevision('primary');
   }
 
   clearPrimaryEdition(groupKey: string): boolean {
     const info = this.db.prepare('DELETE FROM album_primary_edition WHERE group_key = ?').run(groupKey);
-    return Number(info.changes) > 0;
+    const changed = Number(info.changes) > 0;
+    if (changed) this.bumpRevision('primary');
+    return changed;
   }
 
   upsertSacdMaster(rec: LibraryGovernanceSacdMasterRecord): void {
@@ -1649,6 +1674,8 @@ export class LibraryGovernanceStore {
         INSERT INTO governance_batches (batch_id, action, title, affected_count, snapshot_json, created_at, reverted_at)
         VALUES (?, ?, ?, ?, ?, ?, NULL)
       `).run(batchId, input.action, input.title, input.bindings.length + overlayUpserts.length, snapshot, now);
+      if (input.bindings.length > 0) this.bumpRevision('bindings');
+      if (overlayUpserts.length > 0) this.bumpRevision('overlay');
 
       this.db.exec('COMMIT');
       return { batchId, bindingsCount: input.bindings.length, overlaysCount: overlayUpserts.length };
@@ -1711,6 +1738,8 @@ export class LibraryGovernanceStore {
       }
 
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(Date.now(), batchId);
+      if (revertedBindings > 0) this.bumpRevision('bindings');
+      if (revertedOverlays > 0) this.bumpRevision('overlay');
       this.db.exec('COMMIT');
       return { revertedBindings, revertedOverlays };
     } catch (err) {
@@ -1765,6 +1794,7 @@ export class LibraryGovernanceStore {
           w.primaryRelativeDir, w.pinnedByUser ? 1 : 0, w.editionCount, w.batchId ?? null, w.updatedAt,
         );
       }
+      this.bumpRevision('works');
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }

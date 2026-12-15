@@ -15,7 +15,7 @@ import { StreamRegistry } from '../src/stream/registry.js';
 import type { StreamGateway } from '../src/stream/gateway.js';
 import type { NeteasePort } from '../src/netease/types.js';
 import type { RoonPort } from '../src/roon/types.js';
-import type { Logger } from '../src/logging/logger.js';
+import type { Logger } from '../src/shared/logger.js';
 import type { AudioIndexPort, AcousticTrackRecord } from '../src/recommendations/audio-index.js';
 import { localPlaybackSubmissionUnconfirmed } from '../../../apps/desktop/src/renderer/src/components/player/details.js';
 import { LibraryGovernanceStore } from '../src/governance/store.js';
@@ -399,7 +399,9 @@ setInterval(() => {}, 1000);
     workerBinaryPath: failScript,
     probes: {
       reloadAudioIndex: () => { reloadCountFail += 1; },
-      getAcousticIndexStats: () => ({ indexedCount: 0, pendingCount: 10, totalTracks: 10, cueTrackCount: 0 }),
+      getAudioIndexStats: () => ({ trackCount: 0, cueTrackCount: 0 }),
+      getTotalCatalogTracks: () => 10,
+      getPendingAcousticTrackCount: () => 10,
     },
   });
   t.after(() => mgrFail.dispose());
@@ -438,7 +440,9 @@ setInterval(() => {}, 1000);
     workerBinaryPath: okScript,
     probes: {
       reloadAudioIndex: () => { reloadCountOk += 1; },
-      getAcousticIndexStats: () => ({ indexedCount: 5, pendingCount: 5, totalTracks: 10, cueTrackCount: 0 }),
+      getAudioIndexStats: () => ({ trackCount: 5, cueTrackCount: 0 }),
+      getTotalCatalogTracks: () => 10,
+      getPendingAcousticTrackCount: () => 5,
     },
   });
   t.after(() => mgrOk.dispose());
@@ -457,11 +461,6 @@ test('U2：recoverLocalUnconfirmed 可显式解除 SUBMISSION_UNKNOWN / OWNERSHI
   let stopCalls = 0;
   const roon: RoonPort = {
     getState: () => ({ status: 'ready', coreName: 'Synthetic', selectedZoneId: 'z1', selectedZoneName: 'Studio', transportState: 'stopped' }),
-    listZones: () => [{ zone_id: 'z1', display_name: 'Studio' }],
-    selectZone: () => {},
-    getVolume: () => ({ available: false, muted: false }),
-    setVolume: async () => ({ available: false, muted: false }),
-    setStateHandler: () => {},
     setTerminalHandler: () => {},
     setTimeHandler: () => {},
     start: async () => {},

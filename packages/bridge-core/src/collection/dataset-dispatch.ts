@@ -69,7 +69,66 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
     }
     case 'localAlbum.tracks': {
       const res = await reader.queryAlbumTracks(request.payload);
-      return gov ? gov.projectLocalAlbumTrackPage(res, resolveTrackDir) : res;
+      if (!gov) return res;
+      if (request.payload.lyricsFor || !gov.hasSuppressedTracks()) {
+        return gov.projectLocalAlbumTrackPage(res, resolveTrackDir, { alreadyFiltered: true });
+      }
+      const albumDir = res.album.representativeTrackId
+        ? (resolveTrackDir?.(res.album.representativeTrackId) ?? gov.getBoundDirForTrack(res.album.representativeTrackId))
+        : undefined;
+      const mayHaveSuppressed = gov.hasSuppressedTracksInDirScope(request.payload.rootId, albumDir)
+        || res.items.some(item => gov.isSuppressedTrack(item.facts.track.id));
+      if (!mayHaveSuppressed) {
+        return gov.projectLocalAlbumTrackPage(res, resolveTrackDir, { alreadyFiltered: true });
+      }
+      // 在分页切片前生成同一修订下的完整可见成员清单，确保跨页专辑（>100首）严格满足 isLocalAlbumTrackPage 合同。
+      let allRaw = [...res.items];
+      if (request.payload.offset > 0 || res.hasMore) {
+        allRaw = [];
+        for (let off = 0; off < res.total; off += 200) {
+          const chunk = await reader.queryAlbumTracks({
+            albumKey: request.payload.albumKey,
+            rootId: request.payload.rootId,
+            offset: off,
+            limit: 200,
+          });
+          if (chunk.album.revision !== res.album.revision) {
+            throw new CollectionError('INVENTORY_CONFLICT', '本地专辑已更新，请重新读取。');
+          }
+          allRaw.push(...chunk.items);
+          if (chunk.items.length === 0) break;
+        }
+      }
+      const visibleAll = allRaw
+        .filter(item => !gov.isSuppressedTrack(item.facts.track.id))
+        .map((item, idx) => ({ ...item, sequence: idx + 1 }));
+      const sliced = visibleAll.slice(request.payload.offset, request.payload.offset + request.payload.limit);
+      const nextTotal = visibleAll.length;
+      const nextHasMore = request.payload.offset + sliced.length < nextTotal;
+      let nextLyricsStats = res.album.lyricsStats;
+      if (nextLyricsStats && nextLyricsStats.missing + nextLyricsStats.unchecked > nextTotal) {
+        const unchecked = Math.min(nextLyricsStats.unchecked, nextTotal);
+        const missing = Math.min(nextLyricsStats.missing, Math.max(0, nextTotal - unchecked));
+        nextLyricsStats = { ...nextLyricsStats, missing, unchecked };
+      }
+      const nextRep = nextTotal === 0
+        ? null
+        : (res.album.representativeTrackId && !gov.isSuppressedTrack(res.album.representativeTrackId)
+          ? res.album.representativeTrackId
+          : (visibleAll[0]?.facts.track.id ?? res.album.representativeTrackId));
+      const filteredPage = {
+        ...res,
+        total: nextTotal,
+        hasMore: nextHasMore,
+        items: sliced,
+        album: {
+          ...res.album,
+          trackCount: nextTotal,
+          representativeTrackId: nextRep,
+          ...(nextLyricsStats !== undefined ? { lyricsStats: nextLyricsStats } : {}),
+        },
+      };
+      return gov.projectLocalAlbumTrackPage(filteredPage, resolveTrackDir, { alreadyFiltered: true });
     }
     case 'localAlbum.artwork': {
       const res = await reader.getArtwork(request.payload);

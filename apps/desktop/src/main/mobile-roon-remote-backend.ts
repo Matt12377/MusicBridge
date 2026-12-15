@@ -448,7 +448,26 @@ export function createMobileRoonRemoteBackend(options: {
                 const lyrics = await options.port.lyrics(snap.currentTrack.id);
                 const latest = await options.port.getPlaybackState();
                 if (latest.queue.items[latest.queue.index]?.entryId !== body.entryId || latest.selectedZoneId !== snap.selectedZoneId) throw new MobileServiceError(409, 'SOURCE_CHANGED');
-                return encodeJsonReply(200, { ok: true, entryId: body.entryId, lines: lyrics.lines.slice(0, 2000).map(line => ({ text: line.text, startMs: line.startMs ?? 0 })) });
+                const mappedLines = lyrics.lines.slice(0, 2000).map(line => ({ text: line.text, startMs: line.startMs ?? 0 }));
+                const lyricsStatus =
+                  lyrics.status === 'loading' || lyrics.status === 'idle'
+                    ? 'loading'
+                    : lyrics.status === 'ready'
+                      ? (mappedLines.length > 0 ? 'ready' : 'missing')
+                      : lyrics.status === 'instrumental'
+                        ? 'missing'
+                        : 'unavailable';
+                const lyricsRevision = createHash('sha256')
+                  .update(JSON.stringify([lyricsStatus, lyrics.source ?? '', snap.currentTrack.id, mappedLines.length, mappedLines[0]?.text ?? '', mappedLines.at(-1)?.text ?? '']))
+                  .digest('hex')
+                  .slice(0, 16);
+                return encodeJsonReply(200, {
+                  ok: true,
+                  entryId: body.entryId,
+                  status: lyricsStatus,
+                  revision: lyricsRevision,
+                  lines: mappedLines,
+                });
               }
             }
             message = '已更新家庭播放状态。';

@@ -14,7 +14,7 @@ import { MobileServiceError } from './types.js';
 import { captureMobileCapabilityContext, mobileContentDiagnosticReject, observeMobileSourcePreparationTrace, type MobileCapabilityStage } from './capability-trace.js';
 
 const defaults: Readonly<MobileNeteaseSourceLimits> = Object.freeze({liveResources:8,storedResources:2048,readers:32,resourceReaders:4,readIds:4096,
-  prepareMs:10000,readMs:5000,releaseMs:10000,leaseMs:300000,maxLifetimeMs:43200000});
+  prepareMs:20000,readMs:18000,releaseMs:10000,leaseMs:300000,maxLifetimeMs:43200000});
 const leaseKeys = ['account','selection','sourceIdentity','size','expiresAtMs','rangeSupported','verify','renew','read','closeRead','release'] as const;
 const methods = ['verify','renew','read','closeRead','release'] as const;
 type LeaseFunctions = Pick<MobileNeteaseStreamLease, typeof methods[number]>;

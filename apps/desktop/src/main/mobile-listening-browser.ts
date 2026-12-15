@@ -1,10 +1,11 @@
 import {
   isLibraryReadCommand, MOUSA_LOCAL_CHANNELS, isMousaLocalChannelId,
-  type IpcCommand, type IpcCommandPayloads, type IpcCommandResults,
+  type IpcCommand, type IpcCommandPayloads, type IpcCommandResults, type LocalAlbumSummary,
 } from '@music-bridge/contracts';
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js';
 import { mobileAlbumId, parseMobileAlbumId } from '../../../../packages/bridge-core/src/mobile/local-album-identity.js';
 import { extractPureAlbumTitle, foldAlbumsIntoWorks } from '../../../../packages/bridge-core/src/governance/work-folding.js';
+import { normalizeArtistAliasKey } from '../../../../packages/bridge-core/src/governance/store.js';
 
 type Read = <C extends IpcCommand>(command: C, payload: IpcCommandPayloads[C]) => Promise<IpcCommandResults[C]>;
 
@@ -56,7 +57,17 @@ export interface ListeningPage {
 
 function invalid(): never { throw new MobileServiceError(400, 'INVALID_REQUEST'); }
 
-export async function browseListening(query: ReadonlyMap<string, string>, read: Read, datasetId?: string): Promise<ListeningPage> {
+export interface BrowseListeningOptions {
+  canonicalizeArtist?: (name: string) => string;
+  isPinnedPrimary?: (album: LocalAlbumSummary) => boolean;
+}
+
+export async function browseListening(
+  query: ReadonlyMap<string, string>,
+  read: Read,
+  datasetId?: string,
+  options?: BrowseListeningOptions,
+): Promise<ListeningPage> {
   const kind = query.get('kind');
   const id = query.get('id') ?? '';
   const q = query.get('q')?.trim() ?? '';
@@ -76,11 +87,40 @@ export async function browseListening(query: ReadonlyMap<string, string>, read: 
     const pureTitle = extractPureAlbumTitle(q, artistHint);
     if (!pureTitle || pureTitle.length < 1) return slice('发行版本', []);
     try {
-      const searched = await read('localArtist.search', { query: pureTitle, offset: 0, limit: 100 });
-      const folded = foldAlbumsIntoWorks(searched.albums.items, {
+      // 完整拉取同名候选（分页上限 1000 条），避免热门/通用标题超过 100 条时漏掉目标专辑与同作品其他版本
+      const collected: LocalAlbumSummary[] = [];
+      const seenKeys = new Set<string>();
+      for (let searchOffset = 0; searchOffset < 1000; searchOffset += 100) {
+        const searched = await read('localArtist.search', { query: pureTitle, offset: searchOffset, limit: 100 });
+        const batch = searched?.albums?.items ?? [];
+        for (const alb of batch) {
+          const k = `${alb.rootId}\0${alb.id}`;
+          if (!seenKeys.has(k)) {
+            seenKeys.add(k);
+            collected.push(alb);
+          }
+        }
+        const total = typeof searched?.albums?.total === 'number' ? searched.albums.total : collected.length;
+        if (batch.length === 0 || searchOffset + batch.length >= total) break;
+      }
+      let canonicalizeArtist = options?.canonicalizeArtist;
+      if (!canonicalizeArtist) {
+        try {
+          const aliasReply = await read('libraryGovernance.listArtistAliases', {}) as { rules?: readonly { aliasKey: string; canonicalName: string }[] } | undefined;
+          if (aliasReply?.rules && Array.isArray(aliasReply.rules) && aliasReply.rules.length > 0) {
+            const aliasMap = new Map(aliasReply.rules.map(r => [r.aliasKey, r.canonicalName]));
+            canonicalizeArtist = (name: string) => aliasMap.get(normalizeArtistAliasKey(name)) ?? name;
+          }
+        } catch {
+          // 离线/单测桩未实现治理别名查询时安全回退
+        }
+      }
+      const folded = foldAlbumsIntoWorks(collected, {
         foldMultiEditions: true,
         includeWholeDiscBackups: false,
         includeEmptyAlbums: false,
+        ...(canonicalizeArtist ? { canonicalizeArtist } : {}),
+        ...(options?.isPinnedPrimary ? { isPinnedPrimary: options.isPinnedPrimary } : {}),
       });
       const work = parsed.kind === 'canonical'
         ? folded.workByAlbumKey.get(`${parsed.rootId}\0${parsed.albumKey}`)
@@ -145,19 +185,22 @@ export async function browseListening(query: ReadonlyMap<string, string>, read: 
       total: result.total,
       next: result.hasMore ? offset + result.items.length : null,
       semanticTags: overview.tagBuckets.map(b => ({ code: b.tag, label: b.label, trackCount: b.count })),
-      rows: result.items.map(t => {
+      rows: result.items.flatMap(t => {
+        if (t.playable === false || t.resolvedLocalTrackId === null) return [];
+        const localId = t.resolvedLocalTrackId ?? (t.isCueSegment ? null : t.sourceEntityId);
+        if (!localId) return [];
         const meta: string[] = [];
         if (t.keyName) meta.push(t.keyName);
         if (t.bpm) meta.push(`${Math.round(t.bpm)} BPM`);
         if (t.dynamicRangeDb && t.dynamicRangeDb < 35) meta.push(`DR ${t.dynamicRangeDb.toFixed(1)}`);
-        return {
+        return [{
           source: 'local' as const,
-          id: t.sourceEntityId,
+          id: localId,
           title: t.title,
           artist: t.artist,
           album: t.album || undefined,
           detail: meta.length > 0 ? meta.join(' · ') : undefined,
-        };
+        }];
       }),
     };
   }

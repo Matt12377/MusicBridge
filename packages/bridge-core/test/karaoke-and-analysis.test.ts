@@ -13,6 +13,7 @@ import { buildSmartPlaylistDraft } from '../src/smart-playlist/engine.js';
 import type { Logger } from '../src/shared/logger.js';
 
 const testLogger: Logger = {
+  debug: () => {},
   info: () => {},
   warn: () => {},
   error: () => {},
@@ -520,4 +521,98 @@ test('11 local channels consume governance genres/languages and calibrated CLAP 
   );
   assert.equal(draft.tracks[0]?.trackId, 'c2');
   assert.ok(draft.tracks[0]?.matchReasons.some((r) => r.includes('语义命中')));
+});
+
+test('7.6.4 #03 音乐分析：通过活动曲库相对路径映射历史 track_id，并对无现存分段资产的 CUE 标记不可直播', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-analysis-764-'));
+  try {
+    const acousticDir = path.join(dir, 'audio-index');
+    const verDir = path.join(acousticDir, 'v1');
+    fs.mkdirSync(verDir, { recursive: true });
+    fs.writeFileSync(path.join(acousticDir, 'current.json'), JSON.stringify({ currentDir: 'v1' }));
+    fs.writeFileSync(path.join(verDir, 'manifest.json'), JSON.stringify({
+      embeddingDim: 4,
+      trackCount: 2,
+    }));
+    const featDb = new DatabaseSync(path.join(verDir, 'audio_features.v1.sqlite'));
+    featDb.exec(`
+      CREATE TABLE acoustic_tracks (
+        row_index INTEGER PRIMARY KEY,
+        source_entity_id TEXT,
+        local_track_id TEXT,
+        recording_id TEXT,
+        root_id TEXT,
+        relative_path TEXT,
+        is_cue_segment INTEGER NOT NULL DEFAULT 0,
+        cue_start_frame INTEGER,
+        cue_end_frame INTEGER,
+        cue_timebase_hz INTEGER,
+        title TEXT,
+        artists_json TEXT,
+        album TEXT
+      );
+    `);
+    featDb.prepare(`
+      INSERT INTO acoustic_tracks VALUES
+        (0, 'stale-track-1', 'stale-track-1', 'rec-1', 'old-root', 'Singer/Album/01.flac', 0, NULL, NULL, NULL, 'Song One', '["Singer"]', 'Album'),
+        (1, 'stale-cue-2', 'stale-cue-2', 'rec-2', 'old-root', 'Singer/Whole/CD.wav', 1, 0, 18000, 75, 'Cue Track', '["Singer"]', 'Whole')
+    `).run();
+    featDb.close();
+
+    const collectionDbPath = path.join(dir, 'collection.sqlite');
+    const colDb = new DatabaseSync(collectionDbPath);
+    colDb.exec(`
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, relative TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    `);
+    colDb.prepare(`INSERT INTO local_catalog_assets VALUES ('active-asset-1', 'active-root', 'Singer/Album/01.flac'), ('active-asset-2', 'active-root', 'Singer/Whole/CD.wav')`).run();
+    colDb.prepare(`INSERT INTO local_catalog_tracks VALUES ('active-track-1', 'active-asset-1', '{}'), ('active-whole-2', 'active-asset-2', '{}')`).run();
+    colDb.close();
+
+    const svc = new MusicAnalysisService({
+      dataDir: dir,
+      acousticIndexDir: acousticDir,
+      collectionDbPath,
+      logger: testLogger,
+    });
+    svc.upsertTheoryInsight({
+      sourceEntityId: 'stale-track-1',
+      recordingId: 'rec-1',
+      title: 'Song One',
+      artist: 'Singer',
+      album: 'Album',
+      bpm: 120,
+      bpmConfidence: 0.9,
+      keyName: 'C major',
+      camelotKey: '8B',
+      keyConfidence: 0.85,
+      silent: true,
+    });
+    svc.upsertTheoryInsight({
+      sourceEntityId: 'stale-cue-2',
+      recordingId: 'rec-2',
+      title: 'Cue Track',
+      artist: 'Singer',
+      album: 'Whole',
+      bpm: 110,
+      bpmConfidence: 0.9,
+      keyName: 'G major',
+      camelotKey: '9B',
+      keyConfidence: 0.85,
+      silent: true,
+    });
+
+    const res = svc.queryTracks({ limit: 20 });
+    const song = res.items.find(i => i.sourceEntityId === 'stale-track-1');
+    const cue = res.items.find(i => i.sourceEntityId === 'stale-cue-2');
+    assert.equal(song?.playable, true);
+    assert.equal(song?.resolvedLocalTrackId, 'active-track-1');
+    assert.equal(song?.resolvedRootId, 'active-root');
+    assert.equal(cue?.isCueSegment, true);
+    assert.equal(cue?.playable, false, 'CUE 分段在活动曲库无对应分段曲目时绝不可误映射到整轨文件');
+    assert.equal(cue?.resolvedLocalTrackId, null);
+    svc.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
