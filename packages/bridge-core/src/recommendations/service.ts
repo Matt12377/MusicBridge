@@ -13,6 +13,7 @@ import type {
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreview,
   MousaLocalChannelPreviewsResult,
+  MousaRecordingSourceRef,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts';
@@ -92,6 +93,14 @@ function resolveValidTimeZone(raw: string | undefined): string {
   } catch {
     return DEFAULT_DAILY35_TIME_ZONE;
   }
+}
+
+const MOBILE_LOCAL_TRACK_ID_RE = /^(?:mt|lt):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[0-9a-f-]+$/iu;
+
+function normalizeLocalTrackEntityId(rawId: string): string {
+  const trimmed = rawId.trim();
+  const match = MOBILE_LOCAL_TRACK_ID_RE.exec(trimmed);
+  return match ? match[1]! : trimmed;
 }
 
 export class MousaDaily35Service {
@@ -284,11 +293,47 @@ export class MousaDaily35Service {
     let sources = recording.sources;
     let remappedArtworkHash: string | undefined;
 
+    // 兼容历史手机端误存的临时 mt:/lt: 地址，统一还原为本机 collection 原生 trackId UUID 并去重。
+    if (sources.some(src => src.sourceKind === 'local' && (MOBILE_LOCAL_TRACK_ID_RE.test(src.sourceEntityId) || (src.trackId ? MOBILE_LOCAL_TRACK_ID_RE.test(src.trackId) : false)))) {
+      const deduped: MousaRecordingSourceRef[] = [];
+      const seenLocal = new Map<string, number>();
+      for (const src of sources) {
+        if (src.sourceKind !== 'local') {
+          deduped.push(src);
+          continue;
+        }
+        const normEntity = normalizeLocalTrackEntityId(src.sourceEntityId);
+        const normTrack = src.trackId ? normalizeLocalTrackEntityId(src.trackId) : normEntity;
+        const normalized: MousaRecordingSourceRef = {
+          ...src,
+          sourceEntityId: normEntity,
+          trackId: normTrack,
+        };
+        const key = `${normalized.isCueSegment ? 'cue' : 'track'}:${normTrack}`;
+        const existingIdx = seenLocal.get(key);
+        if (existingIdx === undefined) {
+          seenLocal.set(key, deduped.length);
+          deduped.push(normalized);
+        } else {
+          const prev = deduped[existingIdx]!;
+          deduped[existingIdx] = {
+            ...prev,
+            playable: prev.playable || normalized.playable,
+            ...(prev.editionLabel || normalized.editionLabel ? { editionLabel: prev.editionLabel ?? normalized.editionLabel } : {}),
+            ...(prev.audioFormat || normalized.audioFormat ? { audioFormat: prev.audioFormat ?? normalized.audioFormat } : {}),
+            ...(prev.artworkUrl || normalized.artworkUrl ? { artworkUrl: prev.artworkUrl ?? normalized.artworkUrl } : {}),
+            ...(prev.albumId || normalized.albumId ? { albumId: prev.albumId ?? normalized.albumId } : {}),
+          };
+        }
+      }
+      sources = deduped;
+    }
+
     // 跨机自愈：若持久化来源里记录的是另一台 Mac（如 M5 Ultra）生成的 UUID，
     // 按声学索引中的 NAS relative_path 实时映射为本机 collection.v1.sqlite 的原生 trackId。
     if (this.localCatalog?.hasTrackId && this.localCatalog?.resolveByRelativePath && (this.audioIndex?.lookupBySourceEntityId || this.audioIndex?.lookupTrackProfile)) {
       let mutated = false;
-      const nextSources = recording.sources.map(src => {
+      const nextSources = sources.map(src => {
         if (src.sourceKind !== 'local') return src;
         const effectiveTid = src.isCueSegment ? (src.parentTrackId ?? src.trackId) : (src.trackId ?? src.sourceEntityId);
         if (!effectiveTid || this.localCatalog!.hasTrackId!(effectiveTid)) return src;
@@ -377,6 +422,9 @@ export class MousaDaily35Service {
       );
     }
     const nowMs = this.now();
+    const normalizedSourceEntityId = request.sourceKind === 'local'
+      ? normalizeLocalTrackEntityId(request.sourceEntityId)
+      : request.sourceEntityId;
 
     const summary = this.store.upsertRecordingWithSource({
       recordingId: request.recordingId,
@@ -389,12 +437,12 @@ export class MousaDaily35Service {
       artworkUrl: request.artworkUrl,
       source: {
         sourceKind: request.sourceKind,
-        sourceEntityId: request.sourceEntityId,
+        sourceEntityId: normalizedSourceEntityId,
         playable: !request.isCueSegment,
         ...(request.audioFormat !== undefined ? { audioFormat: request.audioFormat } : {}),
         ...(request.isCueSegment !== undefined ? { isCueSegment: request.isCueSegment } : {}),
         ...(request.artworkUrl !== undefined ? { artworkUrl: request.artworkUrl } : {}),
-        trackId: request.sourceEntityId,
+        trackId: normalizedSourceEntityId,
       },
       nowMs,
     });
@@ -415,7 +463,7 @@ export class MousaDaily35Service {
           accountDomain,
           recordingId: summary.recordingId,
           sourceKind: request.sourceKind,
-          sourceEntityId: request.sourceEntityId,
+          sourceEntityId: normalizedSourceEntityId,
           entityLevel,
           liked: request.liked,
           sourceLikedAt: request.sourceLikedAt,

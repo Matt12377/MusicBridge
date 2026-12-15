@@ -146,17 +146,18 @@ function completeCreditLine(raw: string): CompleteLyricLine | null {
 function completeLrc(source: string): CompleteLyricLine[] {
   if (mobileUtf8Bytes(source) > LYRIC_BODY_BYTES || /\r(?!\n)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(source)) return busy();
   const parsed: CompleteLyricLine[] = []; let offset = 0, hasOffset = false, entries = 0;
-  for (const raw of source.split(/\r?\n/u)) {
-    if (!raw.trim()) continue;
+  for (const lineRaw of source.split(/\r?\n/u)) {
+    const raw = lineRaw.replace(/^\uFEFF/u, '').trimStart();
+    if (!raw) continue;
     const credit = completeCreditLine(raw);
     if (credit) {
       if (++entries > LYRIC_LINES) return busy();
       parsed.push(credit); continue;
     }
-    const metadata = /^\[(ar|ti|al|by|re|ve|length|offset):([^\]\r\n]*)\](?![\s\S])/u.exec(raw);
+    const metadata = /^\[(ar|ti|al|au|by|re|ve|length|offset|id|hash|sign|qq|total):([^\]\r\n]*)\](?![\s\S])/iu.exec(raw);
     if (metadata) {
       if (mobileUtf8Bytes(metadata[2]!) > LYRIC_TEXT_BYTES) return busy();
-      if (metadata[1] === 'offset') {
+      if (metadata[1]!.toLowerCase() === 'offset') {
         if (hasOffset || !/^(?:0|-?[1-9][0-9]{0,8})(?![\s\S])/u.test(metadata[2]!)) return busy();
         offset = Number(metadata[2]); hasOffset = true;
       }
@@ -193,8 +194,9 @@ function completeLrc(source: string): CompleteLyricLine[] {
 function completeYrc(source: string): CompleteLyricLine[] {
   if (mobileUtf8Bytes(source) > LYRIC_BODY_BYTES || /\r(?!\n)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(source)) return busy();
   const output: CompleteLyricLine[] = [];
-  for (const raw of source.split(/\r?\n/u)) {
-    if (!raw.trim()) continue;
+  for (const lineRaw of source.split(/\r?\n/u)) {
+    const raw = lineRaw.replace(/^\uFEFF/u, '').trimStart();
+    if (!raw) continue;
     const credit = completeCreditLine(raw);
     if (credit) {
       output.push(credit); if (output.length > LYRIC_LINES) return busy();
@@ -920,18 +922,60 @@ export function createActualMobileNeteasePorts(options: ActualMobileNeteasePorts
       if(value!==undefined&&(!mobileRecord(value)||value.lyric!==undefined&&typeof value.lyric!=='string'))return busy();
       if(mobileRecord(value)&&typeof value.lyric==='string'){sources[field]=value.lyric;sourceBytes+=mobileUtf8Bytes(value.lyric);}}
     if(sourceBytes>LYRIC_BODY_BYTES)return busy();
-    const lrcLines=sources.lrc?.trim()?completeLrc(sources.lrc):[],yrcLines=sources.yrc?.trim()?completeYrc(sources.yrc):[];
-    const translation=sources.tlyric?.trim()?completeLrc(sources.tlyric):[];
-    // Romanization 是另一完整可选表示；不能以预算为由静默截尾或跳坏行。
-    for(const field of ['romalrc','yromalrc'] as const)if(sources[field]?.trim())completeLrc(sources[field]!);
+    let lrcLines: CompleteLyricLine[] = [], yrcLines: CompleteLyricLine[] = [];
+    if (sources.lrc?.trim()) {
+      try { lrcLines = completeLrc(sources.lrc); }
+      catch (lrcError) {
+        if (sources.yrc?.trim()) { yrcLines = completeYrc(sources.yrc); }
+        else throw lrcError;
+      }
+    }
+    if (!lrcLines.length && !yrcLines.length && sources.yrc?.trim()) {
+      yrcLines = completeYrc(sources.yrc);
+    }
+    let translation: CompleteLyricLine[] = [];
+    if (sources.tlyric?.trim()) {
+      try { translation = completeLrc(sources.tlyric); }
+      catch {
+        // 网易云部分外语歌曲的翻译轨带异常头或坏行，只降级忽略可选翻译，不误杀完整主歌词。
+        if (!lrcLines.length && !yrcLines.length) return busy();
+        translation = [];
+      }
+    }
+    // 音译轨为可选附注（yromalrc 常为逐字 YRC 格式）；仅做安全校验，不因附注格式差异误杀完整主歌词。
+    if (sources.romalrc?.trim()) {
+      try { completeLrc(sources.romalrc); } catch { /* 忽略可选音译解析异常 */ }
+    }
+    if (sources.yromalrc?.trim()) {
+      try { completeYrc(sources.yromalrc); }
+      catch { try { completeLrc(sources.yromalrc); } catch { /* 忽略可选逐字音译解析异常 */ } }
+    }
     const lines=lrcLines.length?lrcLines:yrcLines;
     const identity={trackId:selection.trackId,source:'netease' as const,versionId:selection.versionId,contentRevision:selection.contentRevision};let body:MobileLyricsContent;
     const instrumental=['pureMusic','instrumental','nolyric'].some(field=>[true,1,'1'].includes(inner[field] as true|1|'1')||[true,1,'1'].includes(raw[field] as true|1|'1'));
     if(lines.length){
-      if(instrumental)return busy();const synchronized=lines.every(line=>line.startMs!==null);
-      if(translation.length){if(translation.some(line=>line.startMs===null)||!synchronized)return busy();
-        const side=new Map<number,string>();for(const line of translation){const time=line.startMs!;if(side.has(time)||!lines.some(v=>v.startMs===time))return busy();side.set(time,line.text);}
-        for(const line of lines){const secondaryText=side.get(line.startMs!);if(secondaryText!==undefined)line.secondaryText=secondaryText;}}
+      const synchronized=lines.every(line=>line.startMs!==null);
+      if(translation.length && synchronized){
+        const usedIndices=new Set<number>();
+        for(const tLine of translation){
+          if(tLine.startMs===null) continue;
+          let targetIdx=lines.findIndex((v,idx)=>v.startMs===tLine.startMs && !usedIndices.has(idx));
+          if(targetIdx===-1){
+            let bestDiff=251;
+            for(let idx=0;idx<lines.length;idx++){
+              if(usedIndices.has(idx)) continue;
+              const start=lines[idx]!.startMs;
+              if(start===null) continue;
+              const diff=Math.abs(start-tLine.startMs);
+              if(diff<bestDiff){ bestDiff=diff; targetIdx=idx; }
+            }
+          }
+          if(targetIdx!==-1){
+            usedIndices.add(targetIdx);
+            lines[targetIdx]!.secondaryText=tLine.text;
+          }
+        }
+      }
       body={...identity,status:'ready',lyricRevision:'nr:'+digest('NETEASE_LYRICS',[selection,raw]),synchronized,
         lines:lines.map((line,index)=>({id:'nl:'+digest('NETEASE_LYRIC_LINE',[selection,index,line]),...line}))};
     }else if(translation.length)return busy();

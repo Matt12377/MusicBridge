@@ -436,6 +436,21 @@ test('网易云LRC与音译允许空同步标记，空标记仍计入完整行�
   f.lyrics({ code: 200, lrc: { lyric: '[00:00.000]正文\n' + '[00:00.500]\n'.repeat(2000) } });
   await assert.rejects(f.actual.resolveLyrics(f.scope, selected, signal()), safeError('BUSY', 503));
 });
+test('网易云双语翻译轻微时间偏移、译者行与逐字yromalrc不误杀主歌词', async t => {
+  const f = await fixture(t), selected = selection((await f.daily()).reply.body.items[0]!);
+  f.lyrics({
+    code: 200,
+    lrc: { lyric: '[AU:歌手]\n[00:01.000]Hello world\n[00:05.000]Second line' },
+    tlyric: { lyric: '[00:00.000]翻译：某译者\n[00:01.120]你好世界\n[00:05.000]第二行' },
+    yromalrc: { lyric: '[1000,500](1000,250,0)he (1250,250,0)llo' },
+  });
+  const result = await f.actual.resolveLyrics(f.scope, selected, signal());
+  assert.equal(result.body.status, 'ready');
+  assert.equal(result.body.lines.length, 2);
+  assert.equal(result.body.lines[0]!.text, 'Hello world');
+  assert.equal(result.body.lines[0]!.secondaryText, '你好世界');
+  assert.equal(result.body.lines[1]!.secondaryText, '第二行');
+});
 test('网易云署名时间、文字形状和完整行数继续受原合同约束', async t => {
   const f = await fixture(t), selected = selection((await f.daily()).reply.body.items[0]!);
   for (const bad of [{ t: -1, c: [{ tx: '署名' }] }, { t: 0, c: [{ tx: 123 }] }, { t: 0, c: [{ tx: '字'.repeat(1366) }] }]) {

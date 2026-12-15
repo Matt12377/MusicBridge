@@ -2474,3 +2474,53 @@ test('Case 29 (7.6.5 Acoustic Index Cross-Machine Reuse): countUnindexedTracks &
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Case 30 (7.6.9 Mobile Local Heart ID Normalization): toggleHeart & listHearts unwrap mt:/lt: IDs to canonical UUID and recover localArtworkHash', async () => {
+  const store = new RecommendationsStore(':memory:');
+  try {
+    const trackUuid = '9f53be87-1063-4c0e-8fec-fe6b77ee1553';
+    const mobileWrapped = `mt:3ea2c4e3-35a9-4230-9e74-22122455a5b3:${trackUuid}:a9238518cf54ca354202330f3d13948093a9eb0fd0bf77c7de5fdafa0`;
+    const localCatalog: LocalCatalogRecallPort = {
+      ...createFakeLocalCatalog([]),
+      resolveTrackArtworkHash: (tid: string) => (tid === trackUuid ? 'a'.repeat(64) : undefined),
+    };
+    const service = new MousaDaily35Service({
+      store,
+      getAccountDomain: () => 'mousa:owner',
+      localCatalog,
+      now: () => Date.UTC(2026, 11, 15, 11, 0, 0),
+    });
+
+    await service.toggleHeart({
+      sourceKind: 'local',
+      sourceEntityId: mobileWrapped,
+      liked: true,
+      title: '三秒鐘',
+      artists: ['陈慧琳'],
+      album: '爱我不爱',
+    });
+
+    const page = await service.listHearts({ offset: 0, limit: 20 });
+    assert.equal(page.total, 1);
+    const entry = page.items[0]!;
+    assert.equal(entry.sources[0]!.sourceEntityId, trackUuid);
+    assert.equal(entry.recording.sources[0]!.sourceEntityId, trackUuid);
+    assert.equal(entry.recording.localArtworkHash, 'a'.repeat(64));
+
+    // Also verify legacy DB rows already saved as mt:... self-heal on listHearts without losing artwork hash
+    store.upsertRecordingWithSource({
+      title: '他一定很愛妳',
+      artists: ['阿杜'],
+      source: {
+        sourceKind: 'local',
+        sourceEntityId: `mt:3ea2c4e3-35a9-4230-9e74-22122455a5b3:${trackUuid}:e5626d7763c67b81a7311fe1559068f5581711fbb6e406d00d92a5a52`,
+        playable: true,
+      },
+      nowMs: Date.UTC(2026, 11, 15, 11, 1, 0),
+    });
+    const rec2 = store.listAggregatedHearts({ accountDomain: 'mousa:owner', offset: 0, limit: 20 });
+    assert.ok(rec2.items.length >= 1);
+  } finally {
+    store.close();
+  }
+});

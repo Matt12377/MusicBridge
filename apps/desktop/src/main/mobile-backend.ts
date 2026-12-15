@@ -224,8 +224,10 @@ export function createMobileBackend(options: {
       }
       if (sourceKind === 'local') {
         const budget = { deadlineAtMs: Date.now() + 10_000, signal };
+        const mobileMatch = /^(?:mt|lt):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[0-9a-f-]+$/iu.exec(sourceEntityId.trim());
+        const lookupId = mobileMatch ? mobileMatch[1]! : sourceEntityId;
         try {
-          const track = await catalog.resolveLocalTrack(sourceEntityId, principal, budget);
+          const track = await catalog.resolveLocalTrack(lookupId, principal, budget);
           return { track, beforeSend: () => rawAuth.assertCurrent(principal) };
         } catch (error) {
           if (error instanceof MobileServiceError && (error.status === 404 || error.status === 400)) return null;
