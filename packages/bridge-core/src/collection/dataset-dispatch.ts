@@ -26,27 +26,46 @@ import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
 
 export type DatasetDispatchTarget = Partial<DatasetServices>;
 
+const dispatchTrackDirCache = new WeakMap<CollectionRepository, Map<string, string | undefined>>();
+
 function createTrackDirResolver(runtime: DatasetDispatchTarget): ((trackId: string) => string | undefined) | undefined {
-  const catalog = runtime.collection?.localCatalog;
-  if (!catalog) return undefined;
-  const memo = new Map<string, string | undefined>();
+  const collection = runtime.collection;
+  const catalog = collection?.localCatalog;
+  if (!collection || !catalog) return undefined;
+  let memo = dispatchTrackDirCache.get(collection);
+  if (!memo) {
+    memo = new Map<string, string | undefined>();
+    dispatchTrackDirCache.set(collection, memo);
+  }
+  const cache = memo;
   return (trackId: string): string | undefined => {
-    if (memo.has(trackId)) return memo.get(trackId);
+    if (cache.has(trackId)) return cache.get(trackId);
+    let resolved: string | undefined;
     try {
-      const detail = catalog.trackDetail(trackId);
-      const loc = detail?.asset?.id ? catalog.privateAssetLocator(detail.asset.id) : undefined;
-      const rel = loc?.relative;
-      if (typeof rel === 'string') {
-        const slash = rel.lastIndexOf('/');
-        const dir = slash >= 0 ? rel.slice(0, slash) : '';
-        memo.set(trackId, dir);
-        return dir;
+      if (typeof catalog.privateRead === 'function') {
+        const rel = catalog.privateRead(db => {
+          const hit = db.prepare('SELECT a.relative FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id = t.asset_id WHERE t.id = ?').get(trackId);
+          return typeof hit?.relative === 'string' ? hit.relative : undefined;
+        });
+        if (typeof rel === 'string') {
+          const slash = rel.lastIndexOf('/');
+          resolved = slash >= 0 ? rel.slice(0, slash) : '';
+        }
+      } else {
+        const detail = catalog.trackDetail(trackId);
+        const loc = detail?.asset?.id ? catalog.privateAssetLocator(detail.asset.id) : undefined;
+        const rel = loc?.relative;
+        if (typeof rel === 'string') {
+          const slash = rel.lastIndexOf('/');
+          resolved = slash >= 0 ? rel.slice(0, slash) : '';
+        }
       }
     } catch {
-      // track missing or unavailable
+      resolved = undefined;
     }
-    memo.set(trackId, undefined);
-    return undefined;
+    if (cache.size >= 32_768) cache.clear();
+    cache.set(trackId, resolved);
+    return resolved;
   };
 }
 
@@ -132,8 +151,9 @@ export async function dispatchLocalAlbumRead(runtime: DatasetDispatchTarget, req
     }
     case 'localAlbum.artwork': {
       const res = await reader.getArtwork(request.payload);
-      if (gov && resolveTrackDir && request.payload.representativeTrackId && gov.hasAnyArtworkOverrides()) {
-        const dir = resolveTrackDir(request.payload.representativeTrackId);
+      if (gov && request.payload.representativeTrackId && gov.hasArtworkOverrideForRoot(request.payload.rootId)) {
+        const byKey = gov.getArtworkOverrideByAlbumKey(request.payload.rootId, request.payload.albumKey);
+        const dir = byKey?.relativeDir ?? resolveTrackDir?.(request.payload.representativeTrackId);
         if (dir !== undefined) {
           const overrideImg = gov.readGovernanceArtworkImage(request.payload.rootId, dir, request.payload.albumKey);
           if (overrideImg) {

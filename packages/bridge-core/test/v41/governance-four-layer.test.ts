@@ -843,3 +843,92 @@ test('7.6.5 收尾：最后 3 个 A01 连续曲序分拆目录（古典乐章交
   ];
   assert.equal(inferDirectoryRelease(mixedDir, mixedRows), null, '多乐团混放目录绝不可误并');
 });
+
+test('7.6.6 手机端折叠性能与零热路径 lstat/trackDetail：直用 row.directory，多版本精确折叠且封面覆写生效', async t => {
+  const { createMobileLocalAlbumProjection } = await import('../../src/mobile/local-album-projection.js');
+  const { mobileGroupHash } = await import('../../src/mobile/local-album-identity.js');
+  const dir = tmpDir('mb-gov-766-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  t.after(() => store.close());
+  const rootId = uid(766);
+
+  // 写入 1 条屏蔽曲目 + 1 条与 M2 Max 生产口径一致的 `${rootId}:${relativeDir}` 封面覆写
+  store.applyTrackSourceBindingsBatch({
+    action: 'pcm_dedup_wav_primary',
+    title: '激活 suppressedTracks',
+    bindings: [{
+      trackId: uid(7669), assetId: uid(8669), rootId, relativeDir: '其他目录/重复盘', relativePath: '其他目录/重复盘/01.ape',
+      sourceRole: 'redundant_format_archived', primaryTrackId: uid(7668), updatedAt: Date.now(),
+    }],
+  });
+  const overrideDir = 'Mariah Carey/#1 to Infinity [DSD]';
+  store.upsertArtworkOverride({
+    albumKey: `${rootId}:${overrideDir}`,
+    rootId,
+    relativeDir: overrideDir,
+    filePath: path.join(dir, 'custom-cover.jpg'),
+    sourceLabel: 'musicbrainz',
+    width: 600,
+    height: 600,
+    updatedAt: Date.now(),
+  });
+  const projector = new GovernanceOverlayProjector(store);
+
+  const mkMob = (hex: string, title: string, versionLabel: string, directory: string, audioFormats: NonNullable<LocalAlbumSummary['audioFormats']>, masterKind?: LocalAlbumSummary['masterKind']) => {
+    const id = `directory-${hex.repeat(64)}`;
+    const summary = makeAlbum({
+      id, rootId, artists: ['Mariah Carey'], title, versionLabel, audioFormats,
+      ...(masterKind ? { masterKind } : {}),
+      representativeTrackId: uid(7660 + parseInt(hex, 16)),
+    });
+    return { album: summary, directory, groupHash: mobileGroupHash(rootId, id), artworkSourceRevision: 'c'.repeat(64), member: null };
+  };
+  const rows = [
+    mkMob('1', '#1 to Infinity [DSD]', 'DSD版', overrideDir, ['dsd'], 'studio-master'),
+    mkMob('2', '#1 to Infinity [日版]', '日版', 'Mariah Carey/#1 to Infinity [日版]', ['wav']),
+    mkMob('3', '#1 to Infinity [美版]', '美版', 'Mariah Carey/#1 to Infinity [美版]', ['flac']),
+    mkMob('4', '#1 to Infinity [欧版]', '欧版', 'Mariah Carey/#1 to Infinity [欧版]', ['wav']),
+    mkMob('5', "#1's [港版]", '港版', "Mariah Carey/#1's [港版]", ['wav']),
+    mkMob('6', "#1's [美版]", '美版', "Mariah Carey/#1's [美版]", ['flac']),
+    mkMob('7', "#1's [日版]", '日版', "Mariah Carey/#1's [日版]", ['wav']),
+  ];
+
+  let forbiddenCalls = 0;
+  const proj = createMobileLocalAlbumProjection({
+    collection: {
+      localCatalog: {
+        trackDetail() { forbiddenCalls++; throw new Error('折叠专辑墙不得逐张触发 trackDetail()'); },
+        privateAssetLocator() { forbiddenCalls++; throw new Error('折叠专辑墙不得逐张触发 privateAssetLocator/lstat()'); },
+      },
+    } as never,
+    datasetId: uid(767),
+    ownerEpoch: uid(768),
+    assertCurrent() {},
+    governanceProjector: projector,
+    localAlbums: {
+      privateMobile: {
+        refresh: async () => {},
+        revision: () => 'rev-766',
+        read: async () => ({ revision: 'rev-766', total: rows.length, items: rows }),
+        current: () => ({ revision: 'rev-766', total: rows.length, items: rows }),
+        allGroups: () => ({ revision: 'rev-766', total: rows.length, items: rows }),
+      },
+      getArtwork: async () => { throw new Error('unused'); },
+    },
+  });
+
+  const page = proj.catalog({
+    operation: 'listAlbums', serverId: uid(769), offset: 0, limit: 100, q: '', albumId: null, itemId: null, expectedRevision: null,
+  });
+  assert.equal(forbiddenCalls, 0, '必须完全零次调用 trackDetail 与 privateAssetLocator');
+  assert.equal(page.total, 2, '7 张 Mariah Carey 多版本专辑必须折叠为 2 张作品主卡');
+  const inf = page.items.find(i => i.title.includes('#1 to Infinity')) as { editionLabel: string; artworkId?: string };
+  const ones = page.items.find(i => i.title.includes("#1's")) as { editionLabel: string; artworkId?: string };
+  assert.ok(inf && ones);
+  assert.equal(inf.editionLabel, 'DSD版 · 4版');
+  assert.equal(ones.editionLabel, '港版 · 3版');
+  assert.ok(inf.artworkId && ones.artworkId);
+  // 覆写封面应生成与基础 artworkSourceRevision 不同的 artworkId（避免误跳 dir 查表丢失 124 条封面覆写）
+  assert.notEqual(inf.artworkId.split(':').at(-1), ones.artworkId.split(':').at(-1), '带治理封面覆写的专辑必须产生独立修订的 artworkId');
+});

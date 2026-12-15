@@ -37,7 +37,7 @@ export interface LocalAlbumSqlMobileQuery {
   kind: 'groups' | 'members'; offset: number; limit: number; query: string
   rootId: string | null; albumKey: string | null; trackId: string | null; editionId: string | null; groupHash: string | null
 }
-export interface LocalAlbumSqlMobileRow { album: LocalAlbumSummary; groupHash: string; artworkSourceRevision: string; member: LocalAlbumGroupMember | null }
+export interface LocalAlbumSqlMobileRow { album: LocalAlbumSummary; groupHash: string; artworkSourceRevision: string; member: LocalAlbumGroupMember | null; directory?: string | null }
 export interface LocalAlbumSqlMobilePage { revision: string; total: number; items: readonly LocalAlbumSqlMobileRow[] }
 /** 私有读取策略；完整捕获只复用有效缓存，冷读保留原问题与拒收SQL。 */
 export interface LocalAlbumSqlIssueReadOptions { buildDerivedIndex?: boolean; anchorTrackId?: string }

@@ -109,6 +109,7 @@ interface CachedGovernanceTables {
   durations: Map<string, DurationCacheRecord>;
   artworkOverrides: Map<string, ArtworkOverrideRecord>;
   artworkOverridesByAlbumKey: Map<string, ArtworkOverrideRecord>;
+  artworkOverrideRoots: Set<string>;
   aliasToCanonical: Map<string, string>;
   canonicalToAliases: Map<string, string[]>;
   pinnedPrimaryDirs: Set<string>;
@@ -331,6 +332,10 @@ export class GovernanceOverlayProjector {
       const durations = this.store.getAllDurations();
       const artworkOverrides = this.store.getAllArtworkOverrides();
       const artworkOverridesByAlbumKey = this.store.getAllArtworkOverridesByAlbumKey();
+      const artworkOverrideRoots = new Set<string>();
+      for (const rec of artworkOverrides.values()) {
+        if (rec.rootId) artworkOverrideRoots.add(rec.rootId);
+      }
       const aliasToCanonical = new Map<string, string>();
       const canonicalToAliases = new Map<string, string[]>();
       for (const rule of this.store.listArtistAliases()) {
@@ -354,7 +359,7 @@ export class GovernanceOverlayProjector {
       }
       const { suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir } = indexTrackBindings(this.store.getAllTrackSourceBindings());
       this.cached = {
-        overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
+        overlays, durations, artworkOverrides, artworkOverridesByAlbumKey, artworkOverrideRoots,
         aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
         suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir,
       };
@@ -380,6 +385,7 @@ export class GovernanceOverlayProjector {
         durations: new Map(),
         artworkOverrides: new Map(),
         artworkOverridesByAlbumKey: new Map(),
+        artworkOverrideRoots: new Set(),
         aliasToCanonical: new Map(),
         canonicalToAliases: new Map(),
         pinnedPrimaryDirs: new Set(),
@@ -402,6 +408,7 @@ export class GovernanceOverlayProjector {
     const durations = new Map<string, DurationCacheRecord>();
     const artworkOverrides = new Map<string, ArtworkOverrideRecord>();
     const artworkOverridesByAlbumKey = new Map<string, ArtworkOverrideRecord>();
+    const artworkOverrideRoots = new Set<string>();
     const aliasToCanonical = new Map<string, string>();
     const canonicalToAliases = new Map<string, string[]>();
     const pinnedPrimaryDirs = new Set<string>();
@@ -483,6 +490,7 @@ export class GovernanceOverlayProjector {
               updatedAt: Number(r.updated_at ?? 0),
             };
             artworkOverrides.set(`${rid}\0${rdir}`, rec);
+            artworkOverrideRoots.add(rid);
             if (rec.albumKey) artworkOverridesByAlbumKey.set(rec.albumKey, rec);
             const nfc = rdir.normalize('NFC');
             if (nfc !== rdir) artworkOverrides.set(`${rid}\0${nfc}`, rec);
@@ -532,7 +540,7 @@ export class GovernanceOverlayProjector {
     }
     const { suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir } = indexTrackBindings(allBindings);
     this.cached = {
-      overlays, durations, artworkOverrides, artworkOverridesByAlbumKey,
+      overlays, durations, artworkOverrides, artworkOverridesByAlbumKey, artworkOverrideRoots,
       aliasToCanonical, canonicalToAliases, pinnedPrimaryDirs,
       suppressedTracks, suppressedCountByDir, primaryCountByDir, dirByBoundTrackId, suppressedDirsByRoot, quarantineByDir,
     };
@@ -626,6 +634,16 @@ export class GovernanceOverlayProjector {
 
   hasAnyArtworkOverrides(): boolean {
     return this.getTables().artworkOverrides.size > 0;
+  }
+
+  hasArtworkOverrideForRoot(rootId: string): boolean {
+    return this.getTables().artworkOverrideRoots.has(rootId);
+  }
+
+  getArtworkOverrideByAlbumKey(rootId: string, albumKey?: string): ArtworkOverrideRecord | undefined {
+    if (!albumKey) return undefined;
+    const tables = this.getTables();
+    return tables.artworkOverridesByAlbumKey.get(albumKey) ?? tables.artworkOverridesByAlbumKey.get(`${rootId}:${albumKey}`);
   }
 
   getArtworkOverride(rootId: string, relativeDir: string, albumKey?: string): ArtworkOverrideRecord | undefined {
@@ -881,11 +899,22 @@ export class GovernanceOverlayProjector {
       changed = true;
     }
 
+    // 同一专辑摘要内最多解析一次目录（优先 O(1) 绑定表命中，免除万级专辑重复查库/lstat）
+    let resolvedDir: string | undefined;
+    let dirLookupDone = false;
+    const lookupDir = (): string | undefined => {
+      if (dirLookupDone) return resolvedDir;
+      dirLookupDone = true;
+      if (!representativeTrackId) return undefined;
+      resolvedDir = tables.dirByBoundTrackId.get(representativeTrackId)
+        ?? tables.dirByBoundTrackId.get(album.representativeTrackId ?? '')
+        ?? resolveTrackDir?.(representativeTrackId);
+      return resolvedDir;
+    };
+
     // 同步扣除该目录内已被 PCM 实证归档或隔离的冗余/坏轨曲目数（不作用于单轨整轨备份卡）
-    if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedCountByDir.size > 0) {
-      const dir = resolveTrackDir?.(representativeTrackId)
-        ?? tables.dirByBoundTrackId.get(representativeTrackId)
-        ?? tables.dirByBoundTrackId.get(album.representativeTrackId ?? '');
+    if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedDirsByRoot.has(album.rootId)) {
+      const dir = lookupDir();
       if (dir !== undefined) {
         const supCnt = this.getSuppressedCountForDir(album.rootId, dir);
         const primCnt = tables.primaryCountByDir.get(`${album.rootId}\x00${dir}`) ?? tables.primaryCountByDir.get(`${album.rootId}\x00${dir.normalize('NFC')}`) ?? 0;
@@ -949,11 +978,10 @@ export class GovernanceOverlayProjector {
     }
     // 治理侧库已补齐高清封面（含纯 DB db-covers/ 模式）：同步点亮本地专辑墙封面就绪态！
     // 当调用方按 `missing-artwork` 过滤分页时，必须保持 `missing-artwork` 与 artworkState 一致，否则会违反 isLocalAlbumPage 合约。
-    if (!options?.preserveMissingArtworkStatus && album.rootId && this.hasAnyArtworkOverrides()) {
-      const dir = (representativeTrackId
-        ? (resolveTrackDir?.(representativeTrackId) ?? tables.dirByBoundTrackId.get(representativeTrackId))
-        : undefined) ?? '';
-      if (this.getArtworkOverride(album.rootId, dir, album.id)) {
+    if (!options?.preserveMissingArtworkStatus && album.rootId && tables.artworkOverrideRoots.has(album.rootId)) {
+      const override = this.getArtworkOverrideByAlbumKey(album.rootId, album.id)
+        ?? this.getArtworkOverride(album.rootId, lookupDir() ?? '', album.id);
+      if (override) {
         if (!artworkAvailable || artworkState === 'missing' || artworkState === 'unknown') {
           artworkAvailable = true;
           artworkPrepared = true;

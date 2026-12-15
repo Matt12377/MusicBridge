@@ -251,7 +251,15 @@ export function createLocalArtistSearchService(options: {
         }
         return 1;
       });
-      database = db; return db;
+      database = db;
+      // 若历史异常退出或全量重建遗留超大 WAL（>32 MiB），打开时做一次无阻塞 PASSIVE 收缩
+      if (options.directory !== null) {
+        try {
+          const walStat = lstatSync(file + '-wal');
+          if (walStat.size > 32 * 1024 * 1024) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+        } catch { /* 无 WAL 或并发占用时忽略 */ }
+      }
+      return db;
     } catch (error) { db.close(); throw error; }
   }
   function sourceMark(db: DatabaseSync): SourceMark | null {
@@ -507,6 +515,10 @@ export function createLocalArtistSearchService(options: {
       if (creditRevision() !== credits) return fail('SNAPSHOT_CHANGED');
       stmt(db, "INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify({ revision, highWater: changes.highWater, credits }));
       db.exec('COMMIT'); clearQueryCache();
+      // 全量重建后主动收缩 WAL，防止数百 MB 的 WAL 滞留拖慢后续艺人/专辑分页查询
+      if (rebuild && options.directory !== null) {
+        try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* 并发只读连接占用时跳过，下轮再收缩 */ }
+      }
     } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
     finally { formCache.clear(); }
   }

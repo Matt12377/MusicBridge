@@ -240,3 +240,50 @@ test('详情参数：真实关闭重开后原job/batch/raw与技术事实不变�
   assert.equal(observed.counts.direct, 2); assert.equal(observed.counts.history, 0); assert.equal(observed.counts.ledgerRows, 2)
   assert.equal(db.prepare('SELECT total_changes() n').get()!.n, before)
 })
+
+test('详情参数：NAS重挂更换st_dev且首次重扫瞬态拒收后恢复，仍凭同文件身份与不可变账本O(1)通过并拒绝异文件', async t => {
+  const f = await fixture(t, 1)
+  const rel = '重挂测试/04 蔡依林 - Baby Face.wav'
+  const dev1Sig = '905969982:278480560:40768556:1744028400000:1744028400000'
+  const dev2Sig = '905969670:278480560:40768556:1744028400000:1744028400000'
+  const diffInoSig = '905969670:999999999:40768556:1744028400000:1744028400000'
+  // 1. 首次在 dev1 上注册资产
+  f.commit([audio(rel, 4, dev1Sig)])
+  const state1 = f.repository.localScan.privateCurrentFileState(f.root.id, rel)!
+  assert.ok(state1.value.trackId && state1.value.assetId)
+  const trackId = state1.value.trackId, asset = f.repository.localCatalog.asset(state1.value.assetId)
+  assert.deepEqual(f.repository.localScan.privateDisplayFileParameters(trackId, asset), expected)
+  // 2. NAS 重挂至 dev2 后首次重扫遇瞬态 TIMEOUT 拒收（覆盖 signature 但保持原 fileRevision）
+  f.commit([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
+  // 3. 下一次扫描重读成功（accepted, reused=false, 同 dev2Sig），privateCommitBatch 因签名已同拒收行而不发 replace-asset
+  f.commit([audio(rel, 4, dev2Sig)])
+  // 4. 随后常规增量复扫（reused=true）：先测无热索引时的 SQL 兜底路径也能通过
+  f.commit([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
+  assert.equal(f.repository.localCatalog.asset(asset.id).fileRevision, asset.fileRevision)
+  assert.deepEqual(f.repository.localScan.privateDisplayFileParameters(trackId, asset), expected, 'SQL 兜底路径应凭同文件身份(ino:size:mtime:ctime)与原账本通过')
+  // 5. 关闭重开（冷启动重建 scanOriginIndex）：必须 O(1) 命中，零全历史扫描
+  f.repository.close()
+  const reopened = createCollectionRepository({ filePath: f.filePath }); f.copies.add(reopened)
+  reopened.localCatalog.roots()
+  const db2 = reopened.localCatalog.privateRead(v => v), observedCold = observe(t, db2)
+  assert.deepEqual(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), expected, '冷重启重建索引后应 O(1) 通过')
+  assert.equal(observedCold.counts.history, 0, '冷重启重建索引后不得退化为全历史扫描')
+  // 6. 在热索引上再追加常规增量批（publishOrigins 增量续接）：仍 O(1) 命中
+  const commitOn = (items: ScanPreparedItem[]) => {
+    const cur = reopened.localCatalog.root(f.root.id)
+    const pending = reopened.localScan.start({ commandId: randomUUID(), datasetId: randomUUID(), libraryRootId: cur.id, expectedRootRevision: cur.revision, parserVersion }).job
+    const job = reopened.localScan.resume({ commandId: randomUUID(), jobId: pending.jobId, expectedRevision: pending.jobRevision })
+    const batch: ScanPreparedBatch = { batchId: randomUUID(), jobId: job.jobId, expectedJobRevision: job.jobRevision, checkpointBefore: job.checkpointRef, items, frontier: [], completed: true }
+    reopened.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job.jobId, batch })
+    reopened.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job.jobId, batchId: batch.batchId, expectedRevision: job.jobRevision })
+  }
+  commitOn([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
+  observedCold.counts.history = 0
+  assert.deepEqual(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), expected, '热索引续接增量批后仍应 O(1) 通过')
+  assert.equal(observedCold.counts.history, 0, '热索引续接增量批后不得退化为全历史扫描')
+  observedCold.restore()
+  // 7. 负向安全保护：若物理文件身份(ino:size:mtime:ctime)发生变化且同样经拒收+恢复绕过 replace-asset，绝不可借旧资产账本通过
+  commitOn([{ relative: rel, signature: diffInoSig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
+  commitOn([audio(rel, 4, diffInoSig)])
+  assert.equal(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), null, '不同物理文件(ino不同)绝不可复用旧资产账本证明')
+})

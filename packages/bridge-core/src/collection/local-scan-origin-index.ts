@@ -26,8 +26,14 @@ const pureIndexes = new WeakMap<DatabaseSync, ScanOriginIndex>()
 const writePoints = new WeakMap<ScanOriginIndex, { catalog: LocalAuditWritePoint; scan: LocalAuditWritePoint; version: number; schema: number }>()
 export const SCAN_ORIGIN_INDEX_MAX_BYTES = 256 * 1024 * 1024
 const MAX_BYTES = SCAN_ORIGIN_INDEX_MAX_BYTES
+export const scanSignatureIdentity = (signature: string): string | null => {
+  const colon = signature.indexOf(':')
+  return colon > 0 && colon < signature.length - 1 ? signature.slice(colon + 1) : null
+}
 export const scanOriginKey = (root: string, asset: string, track: string, relative: string, signature: string): string =>
   createHash('sha256').update(JSON.stringify([root, asset, track, relative, signature])).digest('base64')
+export const scanOriginIdentityKey = (root: string, asset: string, track: string, relative: string, signatureIdentity: string): string =>
+  createHash('sha256').update(JSON.stringify(['sig-id', root, asset, track, relative, signatureIdentity])).digest('base64')
 const key = scanOriginKey
 function point(db: DatabaseSync): string | undefined {
   const changes = db.prepare('SELECT total_changes() n').get()?.n
@@ -133,13 +139,9 @@ export function currentScanOriginIndex(db: DatabaseSync, allowPending = false): 
 }
 export function addScanOriginBatch(index: ScanOriginIndex, position: OriginPosition, rootId: string,
   items: readonly { reused: boolean }[], files: readonly { assetId: string | null; trackId: string | null; relative: string; signature: string }[],
-  liveKeys?: ReadonlySet<string>): void {
+  liveKeys?: ReadonlySet<string>, liveIdentityKeys?: ReadonlySet<string>): void {
   if (index.overflow) return
-  for (const [itemIndex, file] of files.entries()) {
-    // 与原origin SQL一致：无新资产作者的fresh项仍占候选名额；reused项不占名额。
-    if (items[itemIndex]?.reused !== false || file.assetId === null || file.trackId === null) continue
-    const identity = key(rootId, file.assetId, file.trackId, file.relative, file.signature)
-    if (liveKeys && !liveKeys.has(identity)) continue
+  const recordEntry = (identity: string): boolean => {
     let positions = index.entries.get(identity)
     if (!positions) { positions = []; index.entries.set(identity, positions); index.bytes += identity.length * 2 + 192 }
     if (!index.batches.has(position.ordinal)) {
@@ -152,7 +154,25 @@ export function addScanOriginBatch(index: ScanOriginIndex, position: OriginPosit
       else index.bytes += 8
     }
     if (index.bytes > MAX_BYTES) {
-      index.overflow = true; index.entries.clear(); index.batches.clear(); return
+      index.overflow = true; index.entries.clear(); index.batches.clear(); return false
+    }
+    return true
+  }
+  for (const [itemIndex, file] of files.entries()) {
+    // 与原origin SQL一致：无新资产作者的fresh项仍占候选名额；reused项不占名额。
+    if (items[itemIndex]?.reused !== false || file.assetId === null || file.trackId === null) continue
+    const identity = key(rootId, file.assetId, file.trackId, file.relative, file.signature)
+    const exactLive = !liveKeys || liveKeys.has(identity)
+    if (exactLive && !recordEntry(identity)) return
+    // NAS 重挂后 st_dev 变化但 ino:size:mtime:ctime 不变：仅对不同 dev 的历史资产注册批补建 identity 键，
+    // 让重挂后经暂态拒收再恢复的旧 fileRevision 曲目仍可在 O(1) 内追溯原 register-asset 账本证明。
+    const sigId = scanSignatureIdentity(file.signature)
+    if (sigId !== null) {
+      const idKey = scanOriginIdentityKey(rootId, file.assetId, file.trackId, file.relative, sigId)
+      const wantsIdentity = liveIdentityKeys
+        ? (liveIdentityKeys.has(idKey) && !(liveKeys && liveKeys.has(identity)))
+        : !liveKeys
+      if (wantsIdentity && !recordEntry(idKey)) return
     }
   }
 }
@@ -200,4 +220,7 @@ export function captureScanOriginQueueWrite(db: DatabaseSync): { approve(): void
 }
 export function scanOriginPositions(index: ScanOriginIndex, root: string, asset: string, track: string, relative: string, signature: string): readonly OriginPosition[] {
   return (index.entries.get(key(root, asset, track, relative, signature)) ?? []).map(ordinal => index.batches.get(ordinal)!)
+}
+export function scanOriginIdentityPositions(index: ScanOriginIndex, root: string, asset: string, track: string, relative: string, signatureIdentity: string): readonly OriginPosition[] {
+  return (index.entries.get(scanOriginIdentityKey(root, asset, track, relative, signatureIdentity)) ?? []).map(ordinal => index.batches.get(ordinal)!)
 }

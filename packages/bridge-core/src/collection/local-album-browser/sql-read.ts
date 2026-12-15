@@ -2741,7 +2741,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         const album = summary(row)
         if (!roots.has(album.rootId) || row.root_id !== album.rootId || row.album_key !== album.id
           || typeof row.artwork_source_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(row.artwork_source_revision)) return unavailable()
-        return { album, groupHash: hash([album.rootId, album.id]), artworkSourceRevision: row.artwork_source_revision, member: null }
+        const directory = typeof row.directory === 'string' ? row.directory : null
+        return { album, groupHash: hash([album.rootId, album.id]), artworkSourceRevision: row.artwork_source_revision, member: null, directory }
       })
       return { revision: scope.revision, total: items.length, items }
     })

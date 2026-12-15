@@ -18,7 +18,7 @@ import type { RelocationReadAccess } from './source-relocation-verify.js';
 import type { ScanReadFacts, ScanFileState } from './local-scan-facts.js';
 import { METADATA_PARSER_VERSION, RUST_MEDIA_METADATA_PARSER_VERSION, CUE_HEADER_METADATA_PARSER_VERSION, CUE_INPUT_SCAN_VERSION } from '../library/metadata-reader-types.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
-import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, scanOriginKey, continueReadonlyQueueScanOrigins,
+import { SCAN_ORIGIN_INDEX_MAX_BYTES, createScanOriginIndex, currentScanOriginIndex, ownsScanOriginIndex, discardScanOriginIndex, addScanOriginBatch, publishScanOriginIndex, stageScanOriginIndex, scanOriginPositions, scanOriginIdentityPositions, scanOriginKey, scanOriginIdentityKey, scanSignatureIdentity, continueReadonlyQueueScanOrigins,
   captureScanOriginIndexState, restoreScanOriginIndexState, type ScanOriginIndexState } from './local-scan-origin-index.js';
 import type { LocalWorkbenchDirectoryFactsRequest, LocalWorkbenchDirectoryFacts } from './local-library-workbench/read-service.js';
 import { catalogFileParametersBranch, type CatalogFileParametersBranchStage } from '../mobile/catalog-private-trace.js';
@@ -471,6 +471,7 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
     // 15 万条存活键一次同步取完会卡住移动鉴权。每页都核对同一个 SQL 点，
     // 关闭游标再让出事件循环。任一页过期就丢弃整个候选，不发布半份索引。
     const liveOriginKeys = new Set<string>();
+    const liveIdentityKeys = new Set<string>();
     let lastState: number | undefined;
     for (;;) {
       const count = read(current => {
@@ -486,6 +487,10 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
           if (typeof row.library_root_id === 'string' && typeof row.asset_id === 'string' && typeof row.track_id === 'string'
             && typeof row.relative === 'string' && typeof row.signature === 'string') {
             liveOriginKeys.add(scanOriginKey(row.library_root_id, row.asset_id, row.track_id, row.relative, row.signature));
+            const sigId = scanSignatureIdentity(row.signature);
+            if (sigId !== null) {
+              liveIdentityKeys.add(scanOriginIdentityKey(row.library_root_id, row.asset_id, row.track_id, row.relative, sigId));
+            }
           }
         }
         return page.length;
@@ -513,13 +518,14 @@ function rebuildScanOrigins(db: DatabaseSync, read: ScanAccess['read']): Promise
             return file.libraryRootId !== rootId || file.relative !== item.relative || file.signature !== item.signature || file.parserVersion !== item.parserVersion
               || file.outcome !== item.outcome || file.failureCode !== item.failureCode || !item.reused && !equal(file.readFacts, item.readFacts);
           })) return corrupt();
-          addScanOriginBatch(index, { ordinal, batchId: batch.batchId, jobId: batch.jobId }, rootId, batch.items, result.files, liveOriginKeys);
+          addScanOriginBatch(index, { ordinal, batchId: batch.batchId, jobId: batch.jobId }, rootId, batch.items, result.files, liveOriginKeys, liveIdentityKeys);
           cursor = ordinal; processed++;
         }
       });
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     liveOriginKeys.clear();
+    liveIdentityKeys.clear();
     read(current => {
       if (current !== db || !same() || index.overflow) throw new Error('扫描候选读取已过期或超过预算。');
       scanAuditFor(db); publishScanOriginIndex(db, index);
@@ -705,12 +711,17 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
   // 只索引当前 local_scan_file_state 仍存在的候选键，避免已退役/被替代的历史批撑爆索引与启动核验缓存；
   // 下方 local_scan_file_state 循环仍逐行完整核验 JSON 与原批一致性，此处若遇到坏 JSON 直接按损坏处理。
   const liveOriginKeys = new Set<string>();
+  const liveIdentityKeys = new Set<string>();
   try {
     for (const stateRow of prepare("SELECT library_root_id,asset_id,track_id,relative,json_extract(data,'$.signature') AS signature FROM local_scan_file_state WHERE asset_id IS NOT NULL AND track_id IS NOT NULL").iterate()) {
       assertReadActive?.();
       if (typeof stateRow.library_root_id === 'string' && typeof stateRow.asset_id === 'string' && typeof stateRow.track_id === 'string'
         && typeof stateRow.relative === 'string' && typeof stateRow.signature === 'string') {
         liveOriginKeys.add(scanOriginKey(stateRow.library_root_id, stateRow.asset_id, stateRow.track_id, stateRow.relative, stateRow.signature));
+        const sigId = scanSignatureIdentity(stateRow.signature);
+        if (sigId !== null) {
+          liveIdentityKeys.add(scanOriginIdentityKey(stateRow.library_root_id, stateRow.asset_id, stateRow.track_id, stateRow.relative, sigId));
+        }
       }
     }
   } catch (error) {
@@ -788,10 +799,11 @@ function verifyLocalScanDatabaseState(db: DatabaseSync, assertReadActive: (() =>
         for (const item of counted) if (item.outcome === 'accepted') acceptedCount++;
         committedBatchSummaries.set(batchKey, { checkpointBefore: batch.checkpointBefore, frontier: batch.frontier, progress: result.progress, checkpointRef: result.checkpointRef, countedLength: counted.length, accepted: acceptedCount });
       }
-      addScanOriginBatch(originIndex, { ordinal: Number(row._origin_ordinal), batchId: batch.batchId, jobId: batch.jobId }, job.libraryRootId, batch.items, committedBatch.files, liveOriginKeys);
+      addScanOriginBatch(originIndex, { ordinal: Number(row._origin_ordinal), batchId: batch.batchId, jobId: batch.jobId }, job.libraryRootId, batch.items, committedBatch.files, liveOriginKeys, liveIdentityKeys);
     } else return corrupt();
   }
   liveOriginKeys.clear();
+  liveIdentityKeys.clear();
   preparedBatchFingerprints?.clear();
   committedBatchReceipts?.clear();
   const checkpointSummaries = reads.reusesOriginalTransaction ? new Map<string, { sequence: string; progress: dto.ScanJobProgress }>() : undefined;
@@ -1633,22 +1645,31 @@ export function createLocalScanStore(access: ScanAccess) {
         const originBindings = {root:root.id,asset:asset.id,track:trackId,relative:locator.relative,signature:state.signature};
         // 只保存最后一个被拒候选的固定分类；成功后不输出，失败也只输出一次，不断言它是唯一根因。
         let originFailure: CatalogFileParametersBranchStage = 'owner.item.file-parameters.null.origin-none';
+        let verifiedCurrentFacts = false;
+        let ledgerAssetMismatch = false;
         exception = 'owner.item.file-parameters.throw.origin';
         const provesOrigin = (origin: Row): boolean => {
           const original = displayBatch(frame, db, origin.request), originalJob = parse(origin.job_data, dto.isScanJobRecord);
           if (originalJob.rootRevision !== root.revision || originalJob.sourceRootId !== source.id) { originFailure = 'owner.item.file-parameters.null.origin-job-binding'; return false; }
           const originalIndex = original.items.findIndex(v => v.relative === locator.relative && v.signature === state.signature);
           if (originalIndex < 0) { originFailure = 'owner.item.file-parameters.null.origin-item'; return false; }
+          const originalItem = original.items[originalIndex]!;
           const relocation = relocationOriginFact(db, originalJob.jobId, original.batchId, originalIndex);
           if (relocation && equal(relocation.afterAsset, asset) && relocation.tracks.some(track => track.id === trackId)
             && equal(relocation.scan.state.readFacts, state.readFacts)) {
             verifyRelocationOrigin(db, originalJob, original, originalIndex, relocation.scan.state); return true;
           }
           const created = db.prepare('SELECT result FROM local_catalog_ledger WHERE command_id IN (?,?)').all(childCommand(original.batchId, originalIndex, 'register-asset'), childCommand(original.batchId, originalIndex, 'replace-asset'));
-          if (created.length !== 1) { originFailure = 'owner.item.file-parameters.null.origin-ledger-count'; return false; }
+          if (created.length !== 1) {
+            if (created.length === 0 && originalItem.outcome === 'accepted' && !originalItem.reused && equal(originalItem.readFacts, state.readFacts)) {
+              verifiedCurrentFacts = true;
+            }
+            originFailure = 'owner.item.file-parameters.null.origin-ledger-count';
+            return false;
+          }
           const proven = parse(created[0]!.result, dto.isAudioAsset);
           const matches = equal(proven, asset);
-          if (!matches) originFailure = 'owner.item.file-parameters.null.origin-ledger-asset';
+          if (!matches) { originFailure = 'owner.item.file-parameters.null.origin-ledger-asset'; ledgerAssetMismatch = true; }
           return matches;
         };
         let provenCurrent = false;
@@ -1676,6 +1697,56 @@ export function createLocalScanStore(access: ScanAccess) {
             void rebuildScanOrigins(db, access.read);
             const origins = db.prepare(`${originSql} ORDER BY b.rowid DESC LIMIT 200`).iterate(originBindings);
             for (const origin of origins) if (provesOrigin(origin)) { provenCurrent = true; break; }
+          }
+        }
+        // NAS 重挂后若某文件在首次重扫时遇瞬态拒收（写入新 st_dev 签名但保留原 fileRevision），
+        // 下一次扫描重读成功且 readFacts 已由已提交批证明，但因签名已与拒收行相同而未再发 replace-asset；
+        // 此时沿同物理文件身份(ino:size:mtime:ctime)核对原 register-asset/replace-asset 不可变账本证明。
+        if (!provenCurrent && verifiedCurrentFacts && !ledgerAssetMismatch) {
+          const expectedIdentity = scanSignatureIdentity(state.signature);
+          if (expectedIdentity !== null) {
+            const identityOriginSql = `SELECT b.request,j.data AS job_data FROM local_scan_batches b
+              JOIN local_scan_jobs j ON j.id=b.job_id JOIN json_each(b.result,'$.files') f
+              WHERE b.phase='committed' AND j.library_root_id=@root
+                AND json_extract(f.value,'$.outcome')='accepted'
+                AND json_extract(f.value,'$.assetId')=@asset AND json_extract(f.value,'$.trackId')=@track
+                AND json_extract(f.value,'$.relative')=@relative
+                AND json_extract(b.request,'$.items[' || f.key || '].reused')=0`;
+            const provesIdentityAsset = (origin: Row): boolean => {
+              const original = displayBatch(frame, db, origin.request), originalJob = parse(origin.job_data, dto.isScanJobRecord);
+              if (originalJob.rootRevision !== root.revision || originalJob.sourceRootId !== source.id) return false;
+              const originalIndex = original.items.findIndex(v => v.relative === locator.relative && v.outcome === 'accepted'
+                && !v.reused && v.readFacts !== null && scanSignatureIdentity(v.signature) === expectedIdentity);
+              if (originalIndex < 0) return false;
+              const relocation = relocationOriginFact(db, originalJob.jobId, original.batchId, originalIndex);
+              if (relocation && equal(relocation.afterAsset, asset) && relocation.tracks.some(track => track.id === trackId)) {
+                verifyRelocationOrigin(db, originalJob, original, originalIndex, relocation.scan.state);
+                return true;
+              }
+              const created = db.prepare('SELECT result FROM local_catalog_ledger WHERE command_id IN (?,?)')
+                .all(childCommand(original.batchId, originalIndex, 'register-asset'), childCommand(original.batchId, originalIndex, 'replace-asset'));
+              if (created.length !== 1) return false;
+              const proven = parse(created[0]!.result, dto.isAudioAsset);
+              return equal(proven, asset);
+            };
+            const index = currentScanOriginIndex(db);
+            let checkedIndexed = false;
+            if (index) {
+              const idPositions = scanOriginIdentityPositions(index, root.id, asset.id, trackId, locator.relative, expectedIdentity);
+              if (idPositions.length > 0) {
+                checkedIndexed = true;
+                for (const position of idPositions) {
+                  const origin = db.prepare(`${identityOriginSql} AND b.id=@batch AND b.job_id=@job AND b.rowid=@ordinal`)
+                    .get({ root: root.id, asset: asset.id, track: trackId, relative: locator.relative, batch: position.batchId, job: position.jobId, ordinal: position.ordinal });
+                  if (origin && provesIdentityAsset(origin)) { provenCurrent = true; break; }
+                }
+              }
+            }
+            if (!provenCurrent && !checkedIndexed) {
+              const identityOrigins = db.prepare(`${identityOriginSql} AND instr(b.result,@asset)>0 ORDER BY b.rowid DESC LIMIT 200`)
+                .iterate({ root: root.id, asset: asset.id, track: trackId, relative: locator.relative });
+              for (const origin of identityOrigins) if (provesIdentityAsset(origin)) { provenCurrent = true; break; }
+            }
           }
         }
         if (!provenCurrent) return absent(originFailure);
