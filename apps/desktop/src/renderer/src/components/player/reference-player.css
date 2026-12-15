@@ -133,7 +133,8 @@
   line-height: 16px;
   font-weight: 500;
 }
-:root .global-player.is-reference-player .player-heart-button {
+:root .global-player.is-reference-player .player-heart-button,
+:root .global-player.is-reference-player .player-album-button {
   flex: 0 0 auto;
   display: inline-grid;
   place-items: center;
@@ -150,11 +151,13 @@
   cursor: pointer;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s ease, background-color 0.16s ease;
 }
-:root .global-player.is-reference-player .player-heart-button:hover:not(:disabled) {
+:root .global-player.is-reference-player .player-heart-button:hover:not(:disabled),
+:root .global-player.is-reference-player .player-album-button:hover:not(:disabled) {
   color: #fff;
   background: rgb(255 255 255 / 10%);
 }
-:root .global-player.is-reference-player .player-heart-button:active:not(:disabled) {
+:root .global-player.is-reference-player .player-heart-button:active:not(:disabled),
+:root .global-player.is-reference-player .player-album-button:active:not(:disabled) {
   transform: scale(0.88);
 }
 :root .global-player.is-reference-player .player-heart-button.is-liked {

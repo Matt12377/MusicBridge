@@ -2358,14 +2358,16 @@
     0 0 34px rgba(255, 46, 147, 0.46),
     inset 0 1.5px 1px rgba(255, 255, 255, 0.72);
 }
-:root[data-ui-style='suno'] .now-playing-like {
+:root[data-ui-style='suno'] .now-playing-like,
+:root[data-ui-style='suno'] .now-playing-album {
   border-color: rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.06);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   transition: transform 200ms var(--mb-ease-spring), border-color 180ms ease, background-color 180ms ease, color 180ms ease;
 }
-:root[data-ui-style='suno'] .now-playing-like:hover {
+:root[data-ui-style='suno'] .now-playing-like:hover,
+:root[data-ui-style='suno'] .now-playing-album:hover {
   background: rgba(255, 255, 255, 0.14);
   border-color: rgba(255, 255, 255, 0.36);
   transform: scale(1.08);

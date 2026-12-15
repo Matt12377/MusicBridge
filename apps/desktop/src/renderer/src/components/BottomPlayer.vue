@@ -23,6 +23,7 @@ const props = defineProps<{
   roonStatus: string
   zoneStatus: ZoneLifecycleStatus
   selectedQuality: PlaybackQualityPreference
+  canOpenAlbum?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   'toggle-shuffle': []
   'cycle-repeat': []
   'open-now-playing': []
+  'open-album': []
   'open-queue': []
   'open-audio-dsp': []
   'select-zone': [zoneId: string]
@@ -111,6 +113,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
             <small>{{ currentTrack.artists.join('、') }}<template v-if="currentTrack.album"> — {{ currentTrack.album }}</template></small>
             <span class="visually-hidden" aria-label="文件与来源音质参数">{{ playbackState?.source === 'local_file' ? audioQualityDetails(playbackState).file : qualityDetails(playbackState ?? {}) }}</span>
           </div>
+        </button>
+        <button
+          v-if="canOpenAlbum"
+          type="button"
+          class="player-album-button"
+          aria-label="查看整张专辑"
+          :title="currentTrack.album ? `查看整张专辑：${currentTrack.album}` : '查看整张专辑'"
+          @click.stop="emit('open-album')"
+        >
+          <i class="bi bi-disc" aria-hidden="true"></i>
         </button>
         <button
           v-if="mousaHeart && currentHeartInput"

@@ -52,7 +52,8 @@ import type { SidebarSearchSuggestion } from './components/sidebar/sidebar-searc
 import { createCatalogDataAdapter } from './composables/catalog/catalog-data-adapter.js'
 import { useCatalogExperience } from './composables/catalog/useCatalogExperience.js'
 import { useCatalogAlbumNavigation } from './composables/catalog/useCatalogAlbumNavigation.js'
-import type { CatalogItem, CatalogSource } from './composables/catalog/catalog-presentation.js'
+import { neteaseAlbumItem, type CatalogItem, type CatalogSource } from './composables/catalog/catalog-presentation.js'
+import { resolveLocalTrackAlbumReference, resolveNeteaseAlbumSummary } from './composables/catalog/resolveTrackAlbumTarget.js'
 import { readCatalogPlaybackPrefix, readCatalogRoonPlaybackPrefix } from './composables/catalog/catalog-playback-selection.js'
 import { clearSharedCatalogLocalAlbumArtworkCache } from './composables/catalog/local-album-artwork.js'
 import { useCatalogPlaybackRecovery } from './composables/catalog/useCatalogPlaybackRecovery.js'
@@ -1042,6 +1043,152 @@ const preparationViewTitle = computed(() => ({
 
 const catalogAlbumNavigation = useCatalogAlbumNavigation({ journey, catalog, browser: albumBrowser,
   selectAlbumView: () => { localLibraryViewMode.value = 'albums' } })
+
+const remoteAlbumReturnOrigin = shallowRef<{
+  view: typeof currentView.value
+  source: SidebarSource
+  scrollTop: number
+  label: string
+} | null>(null)
+let trackAlbumNavigationGeneration = 0
+
+watch(currentView, view => {
+  if (remoteAlbumReturnOrigin.value && view !== 'search') remoteAlbumReturnOrigin.value = null
+}, { flush: 'sync' })
+
+function albumReturnLabelForView(view: typeof currentView.value): string {
+  if (view === 'mousa-daily35') return '返回今日私藏'
+  if (view === 'mousa-hearts') return '返回红心歌单'
+  if (view === 'mousa-local-channel') return '返回分类推荐'
+  if (view === 'now-playing') return '返回正在播放'
+  if (view === 'local-hub') return '返回本地音乐'
+  if (view === 'home') return '返回首页'
+  return '返回'
+}
+
+function returnFromRemoteAlbumDetail(): void {
+  const origin = remoteAlbumReturnOrigin.value
+  remoteAlbumReturnOrigin.value = null
+  catalog.closeDetail()
+  if (!origin) return
+  navigate(origin.view, false)
+  if (currentView.value === origin.view) {
+    sidebar.setActiveSource(origin.source)
+    void nextTick(() => contentScroll.value?.scrollTo({ top: origin.scrollTop }))
+  }
+}
+
+async function openResolvedNeteaseAlbum(album: import('@music-bridge/contracts').AlbumSummary): Promise<void> {
+  const previousView = currentView.value
+  const previousOrigin = previousView !== 'search'
+    ? {
+        view: previousView,
+        source: { ...sidebar.activeSource.value },
+        scrollTop: contentScroll.value?.scrollTop ?? 0,
+        label: albumReturnLabelForView(previousView),
+      }
+    : remoteAlbumReturnOrigin.value
+  catalogAlbumNavigation.clear()
+  navigate('search', false)
+  if (currentView.value !== 'search') return
+  remoteAlbumReturnOrigin.value = previousOrigin
+  await catalog.openDetail(neteaseAlbumItem(album))
+  void nextTick(() => contentScroll.value?.scrollTo({ top: 0 }))
+}
+
+const currentTrackCanOpenAlbum = computed(() => {
+  const track = currentTrack.value
+  if (!track) return false
+  if (playbackSource.value === 'local_file') {
+    return Boolean(playbackState.value?.local?.local_track_id || track.id)
+  }
+  if (playbackSource.value === 'netease') {
+    return Boolean(track.album?.trim())
+  }
+  return false
+})
+
+async function openRecordingAlbum(recording: MousaRecordingSummary): Promise<void> {
+  const generation = ++trackAlbumNavigationGeneration
+  const returnLabel = albumReturnLabelForView(currentView.value)
+  const localSource = recording.sources.find(s => s.playable && s.sourceKind === 'local')
+  if (localSource) {
+    const localTrackId = localSource.trackId || localSource.sourceEntityId
+    const target = await resolveLocalTrackAlbumReference(
+      {
+        trackId: localTrackId,
+        albumHint: recording.album,
+        artists: recording.artists,
+        title: recording.title,
+      },
+      window.musicBridge,
+    )
+    if (generation !== trackAlbumNavigationGeneration) return
+    if (target) {
+      await catalogAlbumNavigation.openReference(target, returnLabel)
+      return
+    }
+  }
+  const neteaseSource = recording.sources.find(s => s.playable && s.sourceKind === 'netease')
+  if (neteaseSource && (neteaseSource.albumId?.trim() || recording.album?.trim())) {
+    const album = await resolveNeteaseAlbumSummary(
+      {
+        ...(neteaseSource.albumId ? { albumId: neteaseSource.albumId } : {}),
+        ...(recording.album ? { albumTitle: recording.album } : {}),
+        artists: recording.artists,
+      },
+      window.musicBridge,
+    )
+    if (generation !== trackAlbumNavigationGeneration) return
+    if (album) {
+      await openResolvedNeteaseAlbum(album)
+      return
+    }
+  }
+  if (generation === trackAlbumNavigationGeneration) {
+    showToast('未找到这首歌对应的整张专辑。')
+  }
+}
+
+async function openCurrentTrackAlbum(): Promise<void> {
+  const track = currentTrack.value
+  if (!track) return
+  const generation = ++trackAlbumNavigationGeneration
+  const returnLabel = albumReturnLabelForView(currentView.value)
+  if (playbackSource.value === 'local_file') {
+    const localTrackId = playbackState.value?.local?.local_track_id || track.id
+    const target = await resolveLocalTrackAlbumReference(
+      {
+        trackId: localTrackId,
+        albumHint: track.album,
+        artists: track.artists,
+        title: track.title,
+      },
+      window.musicBridge,
+    )
+    if (generation !== trackAlbumNavigationGeneration) return
+    if (target) {
+      await catalogAlbumNavigation.openReference(target, returnLabel)
+      return
+    }
+  } else if (playbackSource.value === 'netease' && track.album?.trim()) {
+    const album = await resolveNeteaseAlbumSummary(
+      {
+        albumTitle: track.album,
+        artists: track.artists,
+      },
+      window.musicBridge,
+    )
+    if (generation !== trackAlbumNavigationGeneration) return
+    if (album) {
+      await openResolvedNeteaseAlbum(album)
+      return
+    }
+  }
+  if (generation === trackAlbumNavigationGeneration) {
+    showToast('未找到当前歌曲对应的整张专辑。')
+  }
+}
 
 function updateCatalogDraft(value: string): void { catalog.invalidatePreview(value) }
 function clearCatalogSearch(): void {
@@ -2569,6 +2716,7 @@ onUnmounted(() => {
           @open-daily35="navigateSource({ type: 'mousa-daily35' })"
           @play="playMousaRecording($event, { origin: 'heart-playlist' })"
           @play-all="playAllMousaRecordings(mousaDaily35.heartsPage.value.items.map(i => i.recording), 'heart-playlist', $event)"
+          @open-album="openRecordingAlbum"
           @unheart-source="unheartMousaSource"
           @load-more="mousaDaily35.loadHearts({ offset: mousaDaily35.heartsPage.value.items.length, append: true })"
         />
@@ -2590,6 +2738,7 @@ onUnmounted(() => {
           @play="playMousaDaily35Item"
           @play-all="playAllMousaRecordings((mousaDaily35.daily35Issue.value?.items ?? []).map(i => i.recording), 'daily35', $event)"
           @toggle-heart="toggleMousaDaily35Heart"
+          @open-album="openRecordingAlbum"
           @dislike="(recording, slotIndex) => mousaDaily35.dislikeRecording(recording, slotIndex)"
         />
 
@@ -2804,7 +2953,7 @@ onUnmounted(() => {
             @try-example="q => { updateCatalogDraft(q); submitCatalogSearch(q) }"
             @reveal-track="tr => tr.rootId && tr.relativePath && libraryGovernance.revealInFinder({ rootId: tr.rootId, relativePath: tr.relativePath })"
           />
-          <CatalogWorkspace :model="catalog" mode="search" :read-ready="desktopReadReady" :busy="playbackStartPending || catalogActionPending || !!catalogLocalUnconfirmed" @select="openCatalogItem" @play="playCatalogItem($event)" @queue="playCatalogItem($event, 'APPEND_MB_QUEUE')" @next="playCatalogItem($event, 'PLAY_NEXT_MB_QUEUE')" />
+          <CatalogWorkspace :model="catalog" mode="search" :read-ready="desktopReadReady" :busy="playbackStartPending || catalogActionPending || !!catalogLocalUnconfirmed" :detail-back-label="remoteAlbumReturnOrigin?.label" @back-detail="returnFromRemoteAlbumDetail" @select="openCatalogItem" @play="playCatalogItem($event)" @queue="playCatalogItem($event, 'APPEND_MB_QUEUE')" @next="playCatalogItem($event, 'PLAY_NEXT_MB_QUEUE')" />
         </section>
 
         <section v-else-if="currentView === 'liked'" class="view view-library view-liked" aria-labelledby="liked-heading">
@@ -2875,6 +3024,7 @@ onUnmounted(() => {
           :playback-issue-message="playbackIssueMessage"
           :track-like-state="trackLikeState"
           :track-like-available="playbackSource === 'netease' || nativeRoonHasNeteaseMatch || localTrackFavoriteDescriptor !== null"
+          :can-open-album="currentTrackCanOpenAlbum"
           :playback-source="playbackSource"
           :seek-allowed="selectedZone?.seekAllowed === true && playbackSyncStatus === 'ready' && localPlaybackSeekAllowed(playbackState, selectedZone?.zoneId)"
           @back="exitNowPlaying"
@@ -2884,6 +3034,7 @@ onUnmounted(() => {
           @toggle-shuffle="toggleShuffle"
           @cycle-repeat="cycleRepeatMode"
           @toggle-like="toggleTrackLike"
+          @open-album="openCurrentTrackAlbum"
           @seek="seekPlayback"
           @open-audio-dsp="audioDspOpen = true"
           @select-lyrics-match="selectLocalLyricsMatch"
@@ -3113,6 +3264,7 @@ onUnmounted(() => {
       :roon-status="coreState?.roon ?? 'disconnected'"
       :zone-status="zoneLifecycleStatus"
       :selected-quality="selectedQuality"
+      :can-open-album="currentTrackCanOpenAlbum"
       @seek="seekPlayback"
       @previous="previousTrack"
       @toggle-playback="togglePlayback"
@@ -3120,6 +3272,7 @@ onUnmounted(() => {
       @toggle-shuffle="toggleShuffle"
       @cycle-repeat="cycleRepeatMode"
       @open-now-playing="openNowPlaying"
+      @open-album="openCurrentTrackAlbum"
       @open-queue="openQueue"
       @open-audio-dsp="audioDspOpen = true"
       @select-zone="selectZone"

@@ -28,6 +28,7 @@ const props = defineProps<{
   localLyricsMatchState: LocalLyricsMatchSnapshot
   localLyricsMatchBusy?: boolean
   localLyricsMatchError?: boolean
+  canOpenAlbum?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -38,6 +39,7 @@ const emit = defineEmits<{
   'toggle-shuffle': []
   'cycle-repeat': []
   'toggle-like': []
+  'open-album': []
   seek: [positionMs: number, settle: (positionMs?: number) => void]
   'open-audio-dsp': []
   'select-lyrics-match': [matchSessionId: string, candidateId: string]
@@ -224,7 +226,7 @@ const actualQualityDetail = computed(() => {
         <div class="now-playing-copy">
           <div class="now-playing-track-heading">
             <p class="section-kicker">正在播放 <span class="mb-live-eq" :data-playing="isPlaying" aria-hidden="true"><i></i><i></i><i></i><i></i></span></p>
-            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="effectiveLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': effectiveLiked }" :disabled="effectiveLikePending" :aria-pressed="effectiveLiked" :aria-label="effectiveLiked ? '取消红心' : '喜欢这首歌'" :title="effectiveLiked ? '已红心（⇧⌘H）' : '加入红心歌单（⇧⌘H）'" @click="onNowPlayingHeartClick"><i class="bi" :class="effectiveLiked ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button></div>
+            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="props.canOpenAlbum" type="button" class="now-playing-album" aria-label="查看整张专辑" :title="props.currentTrack?.album ? `查看整张专辑：${props.currentTrack.album}` : '查看整张专辑'" @click="emit('open-album')"><i class="bi bi-disc" aria-hidden="true"></i></button><button v-if="effectiveLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': effectiveLiked }" :disabled="effectiveLikePending" :aria-pressed="effectiveLiked" :aria-label="effectiveLiked ? '取消红心' : '喜欢这首歌'" :title="effectiveLiked ? '已红心（⇧⌘H）' : '加入红心歌单（⇧⌘H）'" @click="onNowPlayingHeartClick"><i class="bi" :class="effectiveLiked ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button></div>
             <p class="artist-line">{{ props.currentTrack ? `${props.currentTrack.artists.join('、')} · ${props.currentTrack.album}` : '从歌曲列表选择内容开始。' }}</p>
           </div>
           <div class="now-playing-progress" aria-label="播放进度">

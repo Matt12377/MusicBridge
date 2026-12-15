@@ -7,8 +7,8 @@ import CatalogArtistGrid from './CatalogArtistGrid.vue'
 import CatalogAlbumGrid from './CatalogAlbumGrid.vue'
 import CatalogTrackList from './CatalogTrackList.vue'
 
-const props = withDefaults(defineProps<{ model: ReturnType<typeof useCatalogExperience>; mode: 'artists' | 'search'; busy?: boolean; readReady?: boolean }>(), { readReady: true })
-const emit = defineEmits<{ select: [item: CatalogItem]; play: [item: CatalogItem]; queue: [item: CatalogItem]; next: [item: CatalogItem]; 'load-roon': [] }>()
+const props = withDefaults(defineProps<{ model: ReturnType<typeof useCatalogExperience>; mode: 'artists' | 'search'; busy?: boolean; readReady?: boolean; detailBackLabel?: string }>(), { readReady: true })
+const emit = defineEmits<{ select: [item: CatalogItem]; play: [item: CatalogItem]; queue: [item: CatalogItem]; next: [item: CatalogItem]; 'load-roon': []; 'back-detail': [] }>()
 const artistSource = props.model.artistSource
 const artistDraft = ref(props.model.artistQuery.value)
 const bindingRoot = ref<HTMLElement | null>(null), bindingInput = ref<HTMLInputElement | null>(null)
@@ -61,7 +61,7 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
   <div class="catalog-workspace" :class="{ 'catalog-search': mode === 'search' }">
     <p v-if="!readReady" class="catalog-section-status" role="status">正在准备音乐库，就绪后会读取当前页面。</p>
     <template v-else-if="selected">
-      <button type="button" class="back-link" @click="model.closeDetail">← 返回{{ mode === 'artists' ? '艺术家' : '搜索结果' }}</button>
+      <button type="button" class="back-link" @click="detailBackLabel ? emit('back-detail') : model.closeDetail()">← {{ detailBackLabel || (mode === 'artists' ? '返回艺术家' : '返回搜索结果') }}</button>
       <header class="catalog-detail-hero">
         <CatalogArtwork :item="selected.item" :circular="selected.item.kind === 'artists'" />
         <div class="catalog-detail-title"><p class="section-kicker">{{ catalogSourceLabel[selected.item.source] }} · {{ selected.item.kind === 'artists' ? '艺术家' : '专辑' }}</p><h2>{{ selected.item.title }}</h2><p class="lede">{{ selected.item.subtitle }}</p>

@@ -11,6 +11,7 @@ import type {
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import { canOpenRecordingAlbum } from '../../composables/catalog/resolveTrackAlbumTarget.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
@@ -33,6 +34,7 @@ const emit = defineEmits<{
   play: [item: MousaDaily35Item]
   'play-all': [shuffle: boolean]
   'toggle-heart': [item: MousaDaily35Item]
+  'open-album': [recording: MousaRecordingSummary]
   dislike: [recording: MousaRecordingSummary, slotIndex: number]
 }>()
 
@@ -487,6 +489,16 @@ function toggleReason(slotIndex: number): void {
               <i class="bi bi-info-circle" aria-hidden="true"></i>
             </button>
             <button
+              v-if="canOpenRecordingAlbum(item.recording)"
+              type="button"
+              class="mousa-icon-btn mousa-action-hover"
+              aria-label="查看整张专辑"
+              :title="item.recording.album ? `查看整张专辑：${item.recording.album}` : '查看整张专辑'"
+              @click.stop="emit('open-album', item.recording)"
+            >
+              <i class="bi bi-disc" aria-hidden="true"></i>
+            </button>
+            <button
               type="button"
               class="mousa-icon-btn"
               :class="item.aggregatedLiked ? 'is-hearted' : 'mousa-action-hover'"
@@ -712,7 +724,7 @@ function toggleReason(slotIndex: number): void {
 }
 .mousa-daily-header {
   display: grid;
-  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 94px;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 124px;
   gap: 12px;
   height: 32px;
   padding: 0 10px;
@@ -731,7 +743,7 @@ function toggleReason(slotIndex: number): void {
 }
 .mousa-daily-row {
   display: grid;
-  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 94px;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 124px;
   gap: 12px;
   height: 60px;
   padding: 0 10px;
@@ -991,7 +1003,7 @@ function toggleReason(slotIndex: number): void {
   }
   .mousa-daily-header,
   .mousa-daily-row {
-    grid-template-columns: 28px minmax(180px, 1.5fr) minmax(88px, 0.75fr) minmax(110px, 0.78fr) 46px 88px;
+    grid-template-columns: 28px minmax(180px, 1.5fr) minmax(88px, 0.75fr) minmax(110px, 0.78fr) 46px 116px;
     gap: 8px;
   }
 }
