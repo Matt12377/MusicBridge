@@ -2,7 +2,7 @@ import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { Dir } from 'node:fs';
+import { Dir, utimesSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createCollectionRepository } from '../../src/collection/repository.js';
@@ -30,7 +30,7 @@ function admission(datasetId: string) {
   return { gate, port };
 }
 
-function directoryHandles(t: TestContext, failReadPath?: string) {
+function directoryHandles(t: TestContext, failReadPath?: string, fault?: (dir: Dir, phase: 'read'|'close') => string | undefined) {
   const opened = new Set<Dir>(), active = new Set<Dir>(), counts = new Map<string, number>();
   const read = Dir.prototype.read, close = Dir.prototype.close;
   let peak = 0;
@@ -39,11 +39,13 @@ function directoryHandles(t: TestContext, failReadPath?: string) {
       opened.add(this); active.add(this); peak = Math.max(peak, active.size);
       counts.set(String(this.path), (counts.get(String(this.path)) ?? 0) + 1);
     }
-    if (String(this.path) === failReadPath && args.length === 0)
-      return Promise.reject(Object.assign(new Error('合成目录错误正文不得进入诊断。'), { code: 'EACCES', path: failReadPath }));
+    const code = args.length === 0 && (String(this.path) === failReadPath ? 'EACCES' : fault?.(this, 'read'));
+    if (code) return Promise.reject(Object.assign(new Error('合成目录错误正文不得进入诊断。'), { code, path: this.path }));
     return Reflect.apply(read, this, args);
   });
   t.mock.method(Dir.prototype, 'close', function(this: Dir, callback?: (error: NodeJS.ErrnoException | null) => void) {
+    const code = !callback && fault?.(this, 'close');
+    if (code) return Promise.reject(Object.assign(new Error('合成目录关闭失败。'), { code }));
     const finish = (error: NodeJS.ErrnoException | null) => { if (!error) active.delete(this); callback?.(error); };
     if (callback) return Reflect.apply(close, this, [finish]);
     return new Promise<void>((resolve, reject) => Reflect.apply(close, this, [(error: NodeJS.ErrnoException | null) => {
@@ -125,6 +127,59 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   function unblock() { blocked = false; for (const release of [...unblockers]) release(); }
   return { media, datasetId, root, reads, completedReads, committed, discoveries, partial, reopen,
     unblock, coordinator: () => coordinator, repository: () => repository };
+}
+
+test('一次性入库：目录第二页两次暂态错误后从已提交游标重放，首批不重复、尾部不遗漏', async t => {
+  const relatives = Array.from({length: 73}, (_, i) => '专辑/曲目' + i + '.wav');
+  const f = await fixture(t, relatives), album = path.join(f.media, '专辑');
+  let attempts = 0, secondPage = 0;
+  const handles = directoryHandles(t, undefined, (dir, phase) => {
+    if (phase !== 'read' || String(dir.path) !== album || f.discoveries.length !== 1) return;
+    if (++secondPage === 3 || secondPage === 70) return ['EIO','ETIMEDOUT'][attempts++];
+  });
+  const started = f.coordinator().start({commandId: randomUUID(), libraryRootId: f.root.id, expectedRootRevision: f.root.revision}, 'ingest-v1');
+  await f.coordinator().privateWait(started.jobId);
+  assert.equal(f.coordinator().get(started.jobId).phase, 'completed');
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.discoveries.map(d => d.entries.length), [64, 9]);
+  assert.deepEqual(f.completedReads.slice().sort(), relatives.slice().sort());
+  assert.equal(handles.counts.get(album), 3);
+  assert.equal(handles.peak(), 2);
+  assert.equal(handles.active.size, 0);
+});
+
+for (const mode of ['暂态耗尽','手动扫描','权限错误','关闭错误','目录变化','账本错误'] as const) {
+  test('一次性入库：' + mode + ' 不得越过目录或无限重试', async t => {
+    const f = await fixture(t, ['专辑/曲目.wav']), album = path.join(f.media, '专辑');
+    let faults = 0;
+    const handles = directoryHandles(t, undefined, (dir, phase) => {
+      if (String(dir.path) !== album || mode === '账本错误') return;
+      if (mode === '关闭错误') {
+        if (phase === 'close' && faults === 0) { faults++; return 'EIO'; }
+        return;
+      }
+      if (phase !== 'read') return;
+      faults++;
+      if (mode === '目录变化') {
+        const now = new Date(Date.now()+3000);
+        utimesSync(album, now, now);
+        return 'ESTALE';
+      }
+      return mode === '权限错误' ? 'EACCES' : mode === '暂态耗尽' ? 'EAGAIN' : 'EIO';
+    });
+    if (mode === '账本错误') t.mock.method(f.repository().localScan, 'privateRecordDiscovery', () => {
+      faults++; throw Object.assign(new Error('合成账本错误'), {code: 'EIO'});
+    });
+    const started = f.coordinator().start({commandId: randomUUID(), libraryRootId:f.root.id,expectedRootRevision:f.root.revision},
+      mode === '手动扫描' ? undefined : 'ingest-v1');
+    await f.coordinator().privateWait(started.jobId);
+    assert.equal(f.coordinator().get(started.jobId).phase, 'failed');
+    assert.equal(faults, mode === '暂态耗尽' ? 3 : 1);
+    assert.equal(handles.counts.get(album), mode === '暂态耗尽' ? 3 : 1);
+    assert.equal(handles.active.size, 0);
+    assert.equal(f.discoveries.length, 0);
+    assert.equal(f.reads.length, 0);
+  });
 }
 
 test('新歌优先：排序凭据绑定库、命令、根和修订，拒绝其他目录或上级路径',async()=>{

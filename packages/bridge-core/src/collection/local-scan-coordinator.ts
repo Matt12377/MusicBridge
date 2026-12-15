@@ -44,7 +44,9 @@ class ScanRetry extends Error {}
 class ScanFatal extends Error { constructor(message: string, cause?: unknown) { super(message,{cause}); } }
 type ScanDiscoveryFailureCode = 'DISCOVERY_FRONTIER_LIMIT'|'DISCOVERY_CURSOR_INVALID'|'DISCOVERY_DIRECTORY_CHECK_FAILED'
   |'DISCOVERY_DIRECTORY_OPEN_FAILED'|'DISCOVERY_DIRECTORY_READ_FAILED'|'DISCOVERY_DIRECTORY_CLOSE_FAILED';
-class ScanDiscoveryFailure extends Error { constructor(readonly code:ScanDiscoveryFailureCode) { super('扫描目录发现失败。'); } }
+class ScanDiscoveryFailure extends Error {
+  constructor(readonly code:ScanDiscoveryFailureCode, readonly transient?: string) { super('扫描目录发现失败。'); }
+}
 async function discoveryOperation<T>(code:ScanDiscoveryFailureCode,root:RootCapability,operation:()=>Promise<T>):Promise<T> {
   try {return await operation();}
   catch(error) {
@@ -52,7 +54,9 @@ async function discoveryOperation<T>(code:ScanDiscoveryFailureCode,root:RootCapa
     if(error instanceof SourceFileError && ['REVOKED','SOURCE_ROOT_OFFLINE'].includes(error.code))throw error;
     const availability=await sourceRootAvailability(root);
     if(availability !== 'ONLINE')throw new SourceFileError(availability);
-    throw new ScanDiscoveryFailure(code);
+    const errno = error instanceof Error && !(error instanceof SourceFileError) ? (error as NodeJS.ErrnoException).code : undefined;
+    const retryable = code !== 'DISCOVERY_DIRECTORY_CLOSE_FAILED' && errno && ['EIO','ETIMEDOUT','ESTALE','EAGAIN'].includes(errno);
+    throw new ScanDiscoveryFailure(code, retryable ? errno : undefined);
   }
 }
 interface Cursor { relative: string; skip: number; signature: string | null }
@@ -94,7 +98,10 @@ async function directory(root:RootCapability,relative:string,signal:AbortSignal)
         if (!entry) break;
         if (entry.name===name) { found=entry.isDirectory() && !entry.isSymbolicLink(); break; }
       }
-    } finally { await handle.close(); }
+    } finally {
+      // ENOENT 复核时另开的父目录句柄也必须确认关闭。不能将 close 的 EIO 当作目录查询暂态。
+      await discoveryOperation('DISCOVERY_DIRECTORY_CLOSE_FAILED', root, () => handle.close());
+    }
     if (!found) throw error;
     // NAS 目录缓存可能在重新列出后仍短暂失效。仅此同名目录允许有限退避，
     // 等待时不持有本次复查的目录句柄，取消/暂停不必等完整个退避周期。
@@ -157,7 +164,23 @@ class Walk {
     }
     this.opened.delete(cursor.relative);this.opened.set(cursor.relative,opened);return opened;
   }
-  async next(frontier:readonly string[],budget=2000,priority?:PrioritizedFolder):Promise<{relatives:string[];frontiers:string[][];frontier:string[];cueRelatives:string[];cueAware:boolean}> {
+  async next(frontier:readonly string[],budget=2000,priority?:PrioritizedFolder,ingestJobId?:string) {
+    if (!ingestJobId) return this.page(frontier,budget,priority);
+    // 仅一次性入库的未持久页允许重放。沿用原游标，复核本页已见目录的身份，绝不跨越失败目录。
+    const identities = new Map<string,string>();
+    for (let attempt=0; ; attempt++) {
+      try { return await this.page(frontier,budget,priority,identities,attempt>0); }
+      catch (error) {
+        if (!(error instanceof ScanDiscoveryFailure) || !error.transient || attempt>=2) throw error;
+        await this.close();
+        this.check();
+        logLibraryOperation('scan','scan.discovery-retry','progress',{id:ingestJobId,code:error.transient,count:attempt+1});
+        await waitBriefly(attempt===0 ? 150 : 600,this.signal);
+        this.check();
+      }
+    }
+  }
+  private async page(frontier:readonly string[],budget:number,priority?:PrioritizedFolder,identities?:Map<string,string>,retry=false):Promise<{relatives:string[];frontiers:string[][];frontier:string[];cueRelatives:string[];cueAware:boolean}> {
     const queue=[...frontier],relatives:string[]=[],frontiers:string[][]=[],cueRelatives:string[]=[];
     // 优先目录结束立即提交首批，不让后续根枚举或大目录统计拖住专辑出现的时间。
     const priorityPass=!this.cueMode&&queue.length>1&&queue[queue.length-1]==='';
@@ -171,7 +194,14 @@ class Walk {
       catch {throw new ScanDiscoveryFailure('DISCOVERY_CURSOR_INVALID');}
       // 每个有界发现片段只核一次目录；源 FD 的真实读前/读后身份检查仍由原 Reader 完成。
       let observed=directories.get(cursor.relative);
-      if(!observed) {observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,cursor.relative,this.signal));directories.set(cursor.relative,observed);}this.check();
+      if(!observed) {
+        observed=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,cursor.relative,this.signal));
+        const expected=identities?.get(cursor.relative) ?? cursor.signature;
+        if(retry && expected!==null && expected!==observed.signature)throw new ScanDiscoveryFailure('DISCOVERY_DIRECTORY_CHECK_FAILED');
+        identities?.set(cursor.relative,observed.signature);
+        directories.set(cursor.relative,observed);
+      }
+      this.check();
       if(cursor.signature !== null && cursor.signature !== statSignature(observed)) {await this.closeDirectory(cursor.relative);cursor={relative:cursor.relative,skip:0,signature:null};}
       const opened=await this.open(cursor,observed);
       this.check();const entry=await discoveryOperation('DISCOVERY_DIRECTORY_READ_FAILED',this.root,()=>opened.dir.read());this.check();
@@ -878,7 +908,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
                 }
               }
             }
-            const found=await walk.next(first,2000,prioritized.get(jobId));
+            const found=await walk.next(first,2000,prioritized.get(jobId),ingestJobs.has(jobId) ? jobId : undefined);
             discovery={discoveryId:randomUUID(),jobId,checkpointBefore:job.checkpointRef,
               entries:found.relatives.map((relative,index)=>({relative,frontier:found.frontiers[index]!})),frontier:found.frontier,
               cueRelatives:found.cueRelatives,cueAware:found.cueAware,cueMode};
