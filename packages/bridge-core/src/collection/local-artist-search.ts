@@ -784,6 +784,17 @@ export function createLocalArtistSearchService(options: {
     refresh,
     get preparing(): boolean { return refreshTask !== null; },
     async revision(): Promise<string> { await refresh(); return current().revision; },
+    /** 等待派生事务提交，再同时核对目录修订、屏蔽/署名摘要、权威账本水位与可见成员数。 */
+    async privateIngestState() {
+      await refresh();
+      const { db } = current();
+      const indexHighWater = sourceMark(db)!.highWater;
+      const ownerHighWater = options.collection.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater;
+      const albumCountMismatches = Number(db.prepare(
+        'SELECT count(*) n FROM albums a WHERE a.track_count IS NOT (SELECT count(*) FROM members m WHERE m.album_id=a.id)',
+      ).get()!.n);
+      return { ownerHighWater, indexHighWater, albumCountMismatches };
+    },
     /** 只撤销派生水位；下一次原作者快照完整替换索引，主库和旧资料不变。 */
     async rebuild(): Promise<void> {
       await refreshTask?.catch(() => undefined); assertCurrent();

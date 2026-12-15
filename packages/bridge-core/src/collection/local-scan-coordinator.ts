@@ -263,6 +263,8 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
   const cueReader=options.cueReader ?? createCueSidecarReader();
   let cueBulkReader:ReturnType<typeof createCueSidecarBulkReader>|undefined;
   const runs=new Map<string,Running>();let closing=false,fatal:ScanFatal|undefined,closed:Promise<void>|undefined;
+  // 旧解析器把 RF64 记作 UNSUPPORTED。仅本次授权的增量扫描重读此类 WAV 头，不失效已收录的文件。
+  const ingestJobs = new Set<string>();
   let recoveryEnabled=false,recoveryTimer:ReturnType<typeof setTimeout>|undefined,recoveryActive:Promise<void>|undefined,mediaYielding=0;
   let foregroundReads=0,foregroundQuietUntil=0,foregroundReady:Promise<void>|undefined;
   const controlFlights=new Set<Promise<unknown>>();
@@ -629,9 +631,21 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if (observed.status === 'ok' && observed.skipped) return null;
     }
     const previous=store.privateCurrentFileState(job.libraryRootId,relative);
+    if (ingestJobs.has(job.jobId)) {
+      // 同一文件名若在 SMB 往返中改变 Unicode 组合形式，不能给它创建第二份资产。
+      // 仅精确路径可复用，发现疑似别名或设备整体变化时停止，绝不据此合并、重写或重读整库。
+      if (!previous) {
+        for (const alias of new Set([relative.normalize('NFC'), relative.normalize('NFD')])) {
+          if (alias !== relative && scanRelativePath(alias) && store.privateCurrentFileState(job.libraryRootId, alias))
+            throw new Error('增量扫描发现路径规范化冲突。');
+        }
+      } else if (previous.value.signature.split(':',1)[0] !== stat.signature.split(':',1)[0])
+        throw new Error('增量扫描的原设备身份发生变化。');
+    }
     const cachedContainer = previous?.value.readFacts?.technical.container, parserVersion = itemParser(job, relative, cachedContainer);
     const cacheAllowed = cueInputJob(job) || cachedContainer === undefined || ['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF'].includes(cachedContainer);
-    if (previous && reusableRejection(previous.value,stat.signature,parserVersion,'audio')) {
+    if (previous && reusableRejection(previous.value,stat.signature,parserVersion,'audio')
+      && !(ingestJobs.has(job.jobId) && /\.wave?$/iu.test(relative))) {
       const prior = scoped(previous.jobId);
       if (prior.libraryRootId===job.libraryRootId && prior.sourceRootId===job.sourceRootId
         && prior.rootRevision===job.rootRevision && store.privateJobParserVersion(prior.jobId)===store.privateJobParserVersion(job.jobId)) {
@@ -1013,9 +1027,14 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       catch (error) { if (error instanceof ScanYield) throw new ArtistMetadataBackfillDeferred(); throw error; }
     },
     privateWithForegroundRead, privateAfterForeground,
-    start(request:LocalScanStartRequest):ScanJobRecord {assertWritable();const result=store.start({...request,datasetId:options.datasetId,parserVersion:cueInputMetadataEnabled ? CUE_INPUT_SCAN_VERSION : PARSER});
+    start(request:LocalScanStartRequest, origin?: 'ingest-v1'):ScanJobRecord {assertWritable();const result=store.start({...request,datasetId:options.datasetId,parserVersion:cueInputMetadataEnabled ? CUE_INPUT_SCAN_VERSION : PARSER});
       // public原start回执固定pending；仅首次明确创建启动，不把UNKNOWN同body重试当自动恢复。
-      if(result.created) {const running=store.resume({commandId:randomUUID(),jobId:result.job.jobId,expectedRevision:result.job.jobRevision});launch(running,true);}return result.job;},
+      if(result.created) {
+        const running=store.resume({commandId:randomUUID(),jobId:result.job.jobId,expectedRevision:result.job.jobRevision});
+        if (origin === 'ingest-v1') ingestJobs.add(running.jobId);
+        launch(running,true);
+      }return result.job;},
+    privateEndIngestObservation(): void { ingestJobs.clear(); },
     async pause(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {return control(async()=>{assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.pause(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();const result=store.pause(request);logLibraryOperation('scan','scan.job','paused',{id:request.jobId,code:'MANUAL_PAUSE'});return result;}finally{controlledJobs.delete(request.jobId);}});},
     async cancel(request:LocalScanTransitionRequest):Promise<ScanJobRecord> {return control(async()=>{assertEntry();const job=scoped(request.jobId);if(store.receipt(request.commandId) || job.jobRevision !== request.expectedRevision) return store.cancel(request);controlledJobs.add(request.jobId);try{await quiet(request.jobId);assertEntry();const result=store.cancel(request);logLibraryOperation('scan','scan.job','cancelled',{id:request.jobId});return result;}finally{controlledJobs.delete(request.jobId);}});},
     resume(request:LocalScanTransitionRequest):ScanJobRecord {assertWritable();scoped(request.jobId);const old=store.receipt(request.commandId),result=store.resume(request);if(!old) launch(result);return result;},

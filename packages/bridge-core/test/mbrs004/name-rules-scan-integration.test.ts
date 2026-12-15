@@ -14,6 +14,10 @@ import type { MetadataReadBudget, MetadataReaderLifecycle, MetadataReaderPort, M
 import { RUST_MEDIA_METADATA_PARSER_VERSION } from '../../src/library/metadata-reader-types.js';
 import type { RustMediaWorkerPool, RustMetadataReadResult } from '../../src/library/rust-media-worker.js';
 import { buildStoragePolicy } from '../../../../apps/desktop/scripts/build-storage-root.mjs';
+import { closeFreshMetadataReaderPool } from '../helpers/mbrs003-audio-fixtures.js';
+
+// 真实 Reader 与合成 Owner 来自两套编译图。结束时同时归还编译图的进程级 Worker。
+test.after(closeFreshMetadataReaderPool);
 
 test('MBRS004 AT005/006：关闭AI，实际扫描入库与重扫保留人工名称、发行版成员和CD边界', { timeout: 30_000 }, async t => {
   const policy = buildStoragePolicy(), temporary = policy.check(process.env.TMPDIR!, { mustExist: true });

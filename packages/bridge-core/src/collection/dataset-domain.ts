@@ -16,6 +16,7 @@ import type { MobileDsdDomainOptions, MobilePreparedCache } from '../mobile/prep
 import { isMobileOwnerPrivateRequest } from '../mobile/owner-protocol.js';
 import {materializeMBEdition,materializeLocalAlbumQueue,materializeLocalSearchQueue} from './mb-queue-materializer.js';
 import { createLocalArtistSearchService, LocalArtistSearchError } from './local-artist-search.js';
+import { isProductionIngestOwner, runIngestOnce } from './library-ingest-once.js';
 import { createArtistMetadataBackfillCoordinator, type ArtistMetadataBackfillCoordinator } from './local-artist-metadata-backfill.js';
 import { createLocalSourceTickets } from './local-source-tickets.js';
 import {createLocalRelocationCoordinator} from './local-relocation-coordinator.js';
@@ -322,7 +323,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     }}:{}),
     ...(sourceProjection ? {projection:sourceProjection}:{}),...(test?.scanMetadataReader ? {reader:test.scanMetadataReader}:{})});
   /** 原目录操作command关联一次扫描；旧回执只查询当前job，不重放parser或恢复旧运行。 */
-  async function startInitialLibraryScan(commandId:string,root:Readonly<workbenchDto.LibraryRoot>):Promise<void>{
+  async function startInitialLibraryScan(commandId:string,root:Readonly<workbenchDto.LibraryRoot>,ingestPath?:string):Promise<void>{
     assertOpen();if(!workbenchDto.isCollectionId(commandId)||!workbenchDto.isLibraryRoot(root)||root.role!=='library')throw new LocalWorkbenchPlanError('CHANGED','目录扫描的原操作或Root身份无效。');
     root=Object.freeze({...root});
     let receipt=localScan.receipt(commandId);
@@ -330,6 +331,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       const source=collection.sources.root(root.sourceRootId);
       const checkNew=()=>{
         assertOpen();const current=collection.localCatalog.root(root.id),actual=collection.sources.root(root.sourceRootId);
+        if (ingestPath && (actual.path !== ingestPath || !ingestReady())) throw new DatasetWorkbenchWireError('NOT_READY');
         if(!scanBootReady||current.role!=='library'||current.sourceRootId!==root.sourceRootId||current.revision!==root.revision
           ||!collection.localCatalog.privateLibraryManagementRootAvailable(root.id)||!source.authorized||!actual.authorized
           ||actual.id!==source.id||actual.path!==source.path||actual.dev!==source.dev||actual.ino!==source.ino)
@@ -337,7 +339,11 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       };
       checkNew();if(await sourceRootAvailability(source)!=='ONLINE')throw new LocalWorkbenchPlanError('CHANGED','目录扫描的原来源尚未在线，原Root与命令保留。');checkNew();
       receipt=localScan.receipt(commandId);
-      if(!receipt){localScan.start({commandId,libraryRootId:root.id,expectedRootRevision:root.revision});receipt=localScan.receipt(commandId);}
+      if(!receipt){
+        const request={commandId,libraryRootId:root.id,expectedRootRevision:root.revision};
+        if (ingestPath) localScan.start(request,'ingest-v1'); else localScan.start(request);
+        receipt=localScan.receipt(commandId);
+      }
     }
     if(!receipt||receipt.operation!=='start'||receipt.commandId!==commandId||receipt.result.datasetId!==identity.datasetId
       ||receipt.result.libraryRootId!==root.id||receipt.result.sourceRootId!==root.sourceRootId||receipt.result.rootRevision!==root.revision)
@@ -1309,6 +1315,84 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const discoveredAt = new Map<string,number>();
   const probedAt = new Map<string,number>();
   const probeCursors = new Map<string, DirectoryProbeCursor>();
+  // 只在正式 Owner 完成启动后检查一次，复用播放优先级、当前根许可与原扫描指令的回执。
+  let ingestChecked = false;
+  function ingestReady(): boolean {
+    assertOpen();
+    if (mobileWarmFailed) throw new DatasetWorkbenchWireError('NOT_READY');
+    return scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive() && !desktopWarming
+      && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
+      && pendingDispatches.size <= 1 && !albumRuntime.deferBackground() && !artistBackfill?.isActive()
+      && performance.now() >= artistInteractionQuietUntil;
+  }
+  function checkIngestOnce(): void {
+    if (ingestChecked || !canBackgroundWarmArtists || !options.mobileSqlWorker || !options.projection
+      || !options.governanceDbPath || test || closing) return;
+    ingestChecked = true;
+    const directory = path.dirname(options.governanceDbPath);
+    if (!isProductionIngestOwner(directory)) return;
+    const paths = new Map<string, string>();
+    const task = runIngestOnce(directory, {
+      signal: workbenchLife.signal, idle: ingestReady,
+      async resolveRoot(expected) {
+        assertOpen();
+        // 旧库可能仍有单艺人根。只对完整路径一致的已登记大类根检查在线状态。
+        const matches = collection.localCatalog.roots().filter(root => {
+          if (root.role !== 'library') return false;
+          const source = collection.sources.root(root.sourceRootId);
+          if (!source.authorized || source.path !== expected || !collection.localCatalog.privateLibraryManagementRootAvailable(root.id)) return false;
+          const binding = collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
+          return binding?.active && binding.rootRevision === root.revision && binding.sourceRootId === root.sourceRootId;
+        });
+        const root = matches[0];
+        if (!root || matches.length !== 1 || await realpath(expected) !== expected
+          || await sourceRootAvailability(collection.sources.root(root.sourceRootId)) !== 'ONLINE') return null;
+        paths.set(root.id, expected);
+        return root;
+      },
+      async start(commandId, root) {
+        return localScan.privateAfterForeground(async () => {
+          assertOpen();
+          const expected = paths.get(root.id);
+          if (!expected || await realpath(expected) !== expected) throw new DatasetWorkbenchWireError('NOT_READY');
+          // 既不挤占前台，也不绕过用户对旧任务的手动暂停。
+          for (let offset = 0;;) {
+            const page = localScan.page({ offset, limit: 200 });
+            if (page.items.some(job => job.libraryRootId === root.id && job.rootRevision === root.revision
+              && ['paused','pending','running'].includes(job.phase))) throw new DatasetWorkbenchWireError('NOT_READY');
+            if (!page.hasMore) break;
+            offset += page.items.length;
+          }
+          await startInitialLibraryScan(commandId, root, expected);
+          discoveredAt.set(root.id, Date.now());
+          return localScan.receipt(commandId)!.jobId;
+        });
+      },
+      get: jobId => localScan.get(jobId),
+      mayAutoResume(jobId) {
+        for (let after = 0;;) {
+          const page = collection.localScan.privateAutomaticResumePage(identity.datasetId, after, 200);
+          if (page.items.some(item => item.jobId === jobId)) return true;
+          if (!page.hasMore) return false;
+          after = page.nextRow;
+        }
+      },
+      async index() {
+        try {
+          const state = await localArtists.privateIngestState();
+          assertOpen();
+          return localScan.isActive() || mobileWarmPending || mobileRepreparePending ? null : state;
+        }
+        catch (error) {
+          if ((error instanceof LocalArtistSearchError || error instanceof LocalAlbumReadError)
+            && (error.code === 'SNAPSHOT_CHANGED' || error.code === 'PREPARING')) return null;
+          throw error;
+        }
+      },
+    }).catch(() => logLibraryOperation('scan','scan.ingest','error',{code:'STATUS_UNAVAILABLE'}));
+    pendingDispatches.add(task);
+    void task.then(() => { pendingDispatches.delete(task); localScan.privateEndIngestObservation(); });
+  }
   async function discoverNewMedia(): Promise<boolean> {
     const quiet = () => !closing && scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive()
       && !desktopWarming && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
@@ -1797,6 +1881,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       void collection.localScan.privateWarmDisplayFileParameters();
       // 原持久目录事实已可查询；后台仅续跑有系统中断证据且当前ONLINE的任务。
       if(!backgroundWarm && options.collectionDatasetIdentity && options.projection)localScan.privateStartRecovery();
+      checkIngestOnce();
     },
     readonlySnapshotStamp() {
       assertOpen();

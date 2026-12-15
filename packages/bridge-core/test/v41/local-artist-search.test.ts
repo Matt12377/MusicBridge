@@ -82,6 +82,7 @@ test('首次写入、仅摘要刷新和曲目增量均以可见成员校准计�
   f.refreshGroups(); await verify();
   f.change(1, { ...f.facts(1).metadata, title: '七里香新版' }); await verify();
   assert.equal(f.scans(), 1);
+  assert.deepEqual(await f.service.privateIngestState(), { ownerHighWater: 2, indexHighWater: 2, albumCountMismatches: 0 });
 });
 
 test('旧版派生索引在原水位修正摘要，保留搜索文档、成员与旧版四列写法', async t => {
