@@ -1644,7 +1644,9 @@ function registerIpcHandlers(
 ): void {
   if (!coreDataDirectory) throw new Error('命令outbox缺少私有数据目录')
   if (!mobileConnectionSettings) throw new Error('移动连接设置尚未初始化。')
-  registerPerformanceHandler('libraryIngest:command', ingestHandler(supervisor, requireTrustedRenderer))
+  if (process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development') {
+    registerPerformanceHandler('libraryIngest:command', ingestHandler(supervisor, requireTrustedRenderer))
+  }
   const desktopPersonalContent = createDesktopPersonalContentService({
     getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
     getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
@@ -2900,7 +2902,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       ...buildBrowserWindowWebPreferences(),
       ...(isUiE2e ? { backgroundThrottling: false } : {}),
       preload: path.join(currentDirectory, '../preload/index.cjs'),
-      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
+      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1','--music-bridge-library-ingest=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
     },
   })
   mainWindow = window
