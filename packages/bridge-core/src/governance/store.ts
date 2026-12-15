@@ -292,6 +292,7 @@ const BUILTIN_ARTIST_ALIASES: ReadonlyArray<[string, string]> = [
  */
 export class LibraryGovernanceStore {
   private readonly db: DatabaseSync;
+  private readonly revisionHasTimestamp: boolean;
   private closed = false;
 
   constructor(readonly dbPath: string) {
@@ -302,6 +303,9 @@ export class LibraryGovernanceStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 3000;');
     this.initSchema();
+    // 已部署的部分侧库还要求 updated_at。兼容两种表定义，不重建或重置既有修订号。
+    this.revisionHasTimestamp = this.db.prepare('PRAGMA table_info(governance_revisions)').all()
+      .some(column => column.name === 'updated_at');
     this.seedBuiltinArtistAliases();
   }
 
@@ -556,6 +560,13 @@ export class LibraryGovernanceStore {
   }
 
   private bumpRevision(domain: 'overlay' | 'duration' | 'alias' | 'artwork' | 'primary' | 'works' | 'bindings'): void {
+    if (this.revisionHasTimestamp) {
+      this.db.prepare(
+        'INSERT INTO governance_revisions (domain, seq, updated_at) VALUES (?, 1, ?) ' +
+        'ON CONFLICT(domain) DO UPDATE SET seq = seq + 1, updated_at = excluded.updated_at',
+      ).run(domain, Date.now());
+      return;
+    }
     this.db.prepare(
       'INSERT INTO governance_revisions (domain, seq) VALUES (?, 1) ON CONFLICT(domain) DO UPDATE SET seq = seq + 1',
     ).run(domain);

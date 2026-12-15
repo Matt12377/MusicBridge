@@ -233,3 +233,23 @@ test('合成库逐次演练显式同步、原件隔离、写入失败回滚、�
     await assert.rejects(publishConfirmedSelection(volume,req),/不一致/);
   }
 });
+
+test('已有治理库要求更新时间时保留既有序号，人工修正仍可提交', () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'mousa-revision-')), 'governance.sqlite');
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`CREATE TABLE governance_revisions (
+    domain TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO governance_revisions VALUES ('alias', 41, 5), ('overlay', 7, 6);`);
+  legacy.close();
+  const store = new LibraryGovernanceStore(file);
+  try {
+    store.upsertArtistAlias('测试艺人别名', '测试艺人');
+  } finally { store.close(); }
+  const verify = new DatabaseSync(file, { readOnly: true });
+  try {
+    const alias = verify.prepare("SELECT seq, updated_at FROM governance_revisions WHERE domain='alias'").get()!;
+    assert.ok(Number(alias.seq)>41 && Number(alias.updated_at)>5);
+    assert.equal(verify.prepare("SELECT seq FROM governance_revisions WHERE domain='overlay'").get()!.seq, 7);
+  } finally { verify.close(); }
+});
