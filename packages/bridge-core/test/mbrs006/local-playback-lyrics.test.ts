@@ -6,7 +6,7 @@ import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import type { LyricsSnapshot } from '@music-bridge/contracts';
-import { parseLocalPlaybackLrc } from '../../src/library/local-playback-lyrics.js';
+import { parseLocalPlaybackLrc, readLocalPlaybackLyrics } from '../../src/library/local-playback-lyrics.js';
 import { closeRustMediaWorkerPool } from '../../src/library/rust-media-worker.js';
 import { isLocalSourceLyricsSnapshot } from '../../src/collection/local-source-ticket-types.js';
 import { LocalSourceFence, LocalFactsFenceBusy, withLocalFactsMutation } from '../../src/stream/local-source-fence.js';
@@ -98,6 +98,18 @@ test('本地LRC私有回执：拒Provider/伪纯音乐/loading/正文错位/未�
     { ...valid, status: 'loading' }, { ...valid, activeLineIndex: 0 }, { ...valid, status: 'ready', lines: [] },
     { ...valid, status: 'unavailable' }, { ...valid, extra: true },
     { ...valid, lines: Array.from({ length: 500 }, (_, i) => ({ startMs: i, text: 'x'.repeat(2048) })) }]) assert.equal(isLocalSourceLyricsSnapshot(value), false);
+});
+
+test('随手修手选歌词优先于旧同名 LRC，普通缓存仍在同名歌词之后', async t => {
+  const f = await catalog(t), capture = f.tickets.capture(f.requests[0]!);
+  const confirmed = (id:string) => id===capture.facts.track.id ? '[00:01.00]手选歌词\n' : null;
+  const reader = () => '[00:01.00]自动缓存\n';
+  const before = await readLocalPlaybackLyrics(capture.facts, AbortSignal.timeout(2500), ()=>{}, reader);
+  assert.equal(before.lines[0]?.text, '第一行');
+  const after = await readLocalPlaybackLyrics(capture.facts, AbortSignal.timeout(2500), ()=>{}, Object.assign(reader,{confirmed}));
+  assert.equal(after.lines[0]?.text,'手选歌词');
+  assert.ok(isLocalSourceLyricsSnapshot(after));
+  assert.equal(await fsp.readFile(path.join(f.media,sidecar(capture.facts.relative)),'utf8'),sourceText);
 });
 
 test('真实Owner扫描票据读取：同stem正文、原Source签名、真实只读FD及闭集日志，音频内容读取为零', async t => {

@@ -267,13 +267,18 @@ export class GovernanceOverlayProjector {
     }
   }
 
-  readPrivateLyrics(trackId: string): string | null {
-    if (this.store) return this.store.getLyricsOverride(trackId)?.lrcText ?? null;
+  readPrivateLyrics(trackId: string, confirmedOnly = false): string | null {
+    if (this.store) {
+      if (confirmedOnly && !this.store.manualValue('lyrics', trackId)) return null;
+      return this.store.getLyricsOverride(trackId)?.lrcText ?? null;
+    }
     if (!this.readOnlyDbPath || !fs.existsSync(this.readOnlyDbPath)) return null;
     const db = new DatabaseSync(this.readOnlyDbPath, { readOnly: true });
     try {
       const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lyrics_overrides'").get();
       if (!table) return null;
+      if (confirmedOnly && (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='manual_decisions'").get()
+        || !db.prepare("SELECT 1 FROM manual_decisions WHERE kind='lyrics' AND target=?").get(trackId))) return null;
       const row = db.prepare('SELECT lrc_text FROM lyrics_overrides WHERE track_id = ?').get(trackId);
       return typeof row?.lrc_text === 'string' ? row.lrc_text : null;
     } finally { db.close(); }

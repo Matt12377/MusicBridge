@@ -299,7 +299,9 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   let artistBackfill: ArtistMetadataBackfillCoordinator | undefined;
   let artistMainReady = false;
   const mobileOwnerEpoch = options.localSourceEpoch ?? randomUUID();
-  const privateLyrics = (id: string) => governanceProjector?.readPrivateLyrics(id) ?? null;
+  const privateLyrics = Object.assign((id: string) => governanceProjector?.readPrivateLyrics(id) ?? null, {
+    confirmed: (id: string) => governanceProjector?.readPrivateLyrics(id, true) ?? null,
+  });
   const localTickets = createLocalSourceTickets(collection, options.localSourceEpoch ?? randomUUID(), identity.datasetId, () => { assertOpen(); if (!scanBootReady) throw new Error('本地事实Owner尚未boot。'); }, privateLyrics);
   const localScan=createLocalScanCoordinator({repository:collection,datasetId:identity.datasetId,assertCurrent:assertDataset,dsdMetadataEnabled:mobilePreparedCache?.qualified === true,cueInputMetadataEnabled:options.localWorkbenchNative?.cue !== null && options.localWorkbenchNative?.cue !== undefined,assertReady:()=>{if(!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE','扫描owner尚未commitBoot。');},
     ...(options.localScanReadProfile ? {localScanReadProfile:options.localScanReadProfile}:{}),

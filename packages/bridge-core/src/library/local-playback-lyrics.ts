@@ -22,7 +22,10 @@ function embeddedLyrics(items: readonly MetadataEmbeddedLyricsCandidate[]): { sn
   if (choices.size !== 1) return { snapshot: unavailable(), code: choices.size > 1 ? 'EMBEDDED_AMBIGUOUS' : items.length ? 'INVALID_EMBEDDED_LYRICS' : 'NO_EMBEDDED_LYRICS' };
   return { snapshot: choices.values().next().value!, code: 'READY_EMBEDDED' };
 }
-export type PrivateLyricsReader = (trackId: string) => string | null;
+export type PrivateLyricsReader = {
+  (trackId: string): string | null;
+  confirmed?: (trackId: string) => string | null;
+};
 
 /** 专辑、播放及手机共用同一条已授权的只读链。只有音频身份核实后才查该曲目的私有歌词。 */
 export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>, signal: AbortSignal, assertCurrent: () => void,
@@ -86,6 +89,13 @@ export async function readLocalPlaybackLyrics(facts: Readonly<LocalSourceFacts>,
         check(); const began = performance.now(), parsed = parseLocalPlaybackLrc(bytes); resultCode = parsed.status === 'ready' ? 'READY' : 'INVALID_LRC';
         logLibraryOperation('metadata', 'lyrics.local.parse', parsed.status === 'ready' ? 'complete' : 'skipped', { code: resultCode, count: parsed.lines.length, bytes: bytes.byteLength, elapsedMs: performance.now() - began });
         return parsed.status === 'ready' ? parsed : null;
+      }
+      // 人工选定的同步歌词优先于旧同名 LRC，仍在同一音频只读保护和曲目校验内。
+      const locked = privateLyrics?.confirmed?.(facts.track.id);
+      if (locked) {
+        const saved = parsePrivateLyrics(locked);
+        check();
+        if (saved.status === 'ready') { resultCode = 'READY_PRIVATE'; return saved; }
       }
       const preferred = await sidecar(); if (preferred) return preferred;
       check(); logLibraryOperation('metadata', 'lyrics.local.sidecar-fallback', 'skipped', { code: resultCode });
