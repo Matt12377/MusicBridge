@@ -64,7 +64,7 @@
   },
   "build": {
     "appId": "com.musicbridge.mousa.desktop",
-    "buildVersion": "243",
+    "buildVersion": "244",
     "artifactName": "Mousa-${version}-${arch}.${ext}",
     "directories": {
       "output": "release",
