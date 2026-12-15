@@ -1,0 +1,172 @@
+import { strict as assert } from 'node:assert'
+import { test } from 'node:test'
+import { mkdtemp, realpath, readFile, readdir, symlink, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { tmpdir } from 'node:os'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { simplify } from '../src/shared/ingest-simplify.js'
+import { clean, cueFile, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
+import { readAlbum, plan, rawIssues, suggestions, type RecordSet, type Song } from '../src/main/ingest/album.js'
+import { inventory, publish, subdir } from '../src/main/ingest/storage.js'
+import { IngestService, type IngestPorts } from '../src/main/ingest/service.js'
+import { desktopIngestPorts } from '../src/main/ingest/ports.js'
+import { closeRustMediaWorkerPool } from '../../../packages/bridge-core/src/library/rust-media-worker.js'
+
+test('华语词典归一不会误改日文、韩文和真实组合',()=>{
+  assert.equal(simplify('縱貫線 之後 頭髮 出發 公里 裡面 他一定很愛妳'),'纵贯线 之后 头发 出发 公里 里面 他一定很爱你')
+  assert.equal(clean('雪の華','日韩'),'雪の華')
+  assert.equal(clean('宇多田ヒカル','华语'),'宇多田ヒカル')
+  assert.equal(clean('宇多田壽','日韩'),'宇多田壽')
+  assert.equal(clean('01. 之後[60yp.com]分享','华语','title'),'之后')
+  assert.equal(clean('陳慧琳 CD2[香港首版][FLAC]','华语','album'),'陈慧琳')
+  assert.equal(clean('Earth, Wind & Fire; ac/dc','欧美','artist'),'Earth, Wind & Fire; AC/DC')
+  assert.equal(clean('The Beatles(披头士)','欧美','artist'),'The Beatles')
+  assert.notEqual(clean('陳潔儀','华语'),clean('陳潔麗','华语'))
+})
+test('拒绝目录逃逸、网址及异常字符',()=>{
+  for(const name of ['.','..','...','\t','???','\0bad','www.example.com']) assert.throws(()=>safeName(name))
+  assert.equal(safeName('AC/DC'),'AC／DC')
+})
+test('同步歌词仅接受 LF、UTF-8 及白名单元标记和时间戳',()=>{
+  assert.ok(validLrc(Buffer.from('[ar:歌手]\n[00:00.00]第一行\n[03:50.100]第二行\n')))
+  for(const invalid of ['[00:00.00]一\n二','\uFEFF[00:00.00]词','[00:00.00]一\r\n','[00:61.02]词','[00:01.00]','[artist:其他]\n[00:01.00]词','[00:01.00]词\n'.repeat(2001)])
+    assert.equal(validLrc(Buffer.from(invalid)),false)
+  assert.equal(validLrc(Buffer.from([255,254,0])),false)
+})
+test('CUE 拒绝文件路径穿越、失联、数据轨、重复时间和超出时长',()=>{
+  const cue='FILE "歌.wav" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n TRACK 02 AUDIO\n INDEX 01 00:10:00'
+  const read=(s:string)=>cueFile(Buffer.from(s),'歌.wav',30)
+  assert.equal(read(cue),cue)
+  for(const [a,b] of [['歌.wav','../歌.wav'],['歌.wav','歌.flac'],['02 AUDIO','02 DATA'],['00:10:00','00:00:00'],['00:10:00','00:10:75'],['00:10:00','01:00:00'],['02 AUDIO','04 AUDIO']]) assert.throws(()=>read(cue.replace(a,b)))
+})
+function mockRecord(specs:Array<[string,number,string,number?]>):RecordSet {
+  const songs:Song[]=specs.map(([ext,number,sha,bits=16],id)=>({
+    id,entry:{rel:number+'.'+ext,bytes:100,disc:1,ext,stamp:'test'},
+    info:{tags:{title:'歌曲'+number,performer:'测试',artist:'测试',album:'样本',number,total:2,disc:1,discs:1,year:'2025',genre:'流行',edition:'',composer:''},codec:ext==='wav'?'pcm_s16le':ext,rate:44100,seconds:60,bits,channels:2,imageSize:0,metadataBytes:10,sha},
+  }))
+  return {files:{dir:'测试',files:[],stamp:'test'},songs,red:[],yellow:[],rejected:[]}
+}
+test('同规格且 PCM 一致优先 WAV，单一 FLAC 保留，双高规格阻断',()=>{
+  const record=mockRecord([['flac',1,'a'],['wav',1,'a'],['wav',2,'b']])
+  const o=suggestions(record,'华语'), valid=plan(record,o,false)
+  assert.deepEqual([...valid.retained],[1,2])
+  assert.equal(valid.folder,'2025-样本[WAV]')
+  assert.equal(valid.red.length,0)
+  assert.ok(rawIssues(record,o,valid).length)
+  assert.throws(()=>validateOptions({...o,tracks:[o.tracks[0]]},3))
+  const conflict=mockRecord([['flac',1,'a',24],['wav',1,'a']])
+  assert.ok(plan(conflict,suggestions(conflict,'华语'),false).red.length)
+  const flac=mockRecord([['flac',1,'a']])
+  assert.equal(plan(flac,suggestions(flac,'华语'),false).folder,'2025-样本[FLAC]')
+})
+test('两条曲序的相同 PCM 仅在存在完整独立对照时去除覆写副本',()=>{
+  const record=mockRecord([['wav',1,'bad'],['wav',2,'bad']])
+  assert.ok(plan(record,suggestions(record,'欧美'),false).red.some(x=>x.includes('PCM')))
+  const complete=mockRecord([['wav',1,'bad'],['wav',2,'bad'],['flac',1,'a'],['flac',2,'b']])
+  const repair=plan(complete,suggestions(complete,'欧美'),false)
+  assert.deepEqual([...repair.retained],[2,3])
+  assert.equal(repair.red.length,0)
+})
+test('有损来源必须经用户确认，已有无损对照时只允许保留无损',()=>{
+  const record=mockRecord([['mp3',1,'a']]),o=suggestions(record,'欧美')
+  assert.ok(plan(record,o,false).red.some(r=>r.includes('绝版')))
+  assert.equal(plan(record,{...o,rareLossy:true},false).red.length,0)
+  const mix=mockRecord([['mp3',1,'a'],['flac',1,'b']])
+  assert.deepEqual([...plan(mix,suggestions(mix,'欧美'),false).retained],[1])
+})
+test('查重提示区分同名版次、近名艺术家，增量扫描限定当前库和目标根',async()=>{
+  const calls:Array<[string,any,string?]>=[]
+  const core={async request(k:string,q:any,id?:string){
+    calls.push([k,q,id])
+    switch(k){
+      case 'commandOutbox.context':return {datasetId:'a'}
+      case 'libraryGovernance.getHealth':return {roots:[{rootId:'root',path:'/test/华语',sourceRootId:'s'}]}
+      case 'localRelocation.roots':return [{root:{id:'root',sourceRootId:'s',revision:'123',role:'library'},availability:'ONLINE'}]
+      case 'localArtist.search':return {albums:{items:[{title:'样本',artists:['陈洁仪'],trackCount:13,versionLabel:'首版'}]}}
+      case 'localArtist.list':return {items:[{name:'陈洁丽'},{name:'陈洁仪'}]}
+      case 'localScan.start':return {}
+      default:throw new Error(k)
+    }
+  }}
+  const ports=desktopIngestPorts(core as Parameters<typeof desktopIngestPorts>[0])
+  const result=await ports.lookup('a',{...suggestions(mockRecord([['wav',1,'a']]),'华语'),artist:'陈洁仪'})
+  assert.deepEqual(result.artists,['陈洁丽']);assert.equal(result.editions.length,1)
+  await assert.rejects(ports.scan('b','/test/华语'))
+  await assert.rejects(ports.scan('a','/test/华语/歌手'))
+  await ports.scan('a','/test/华语')
+  const scan=calls.filter(([k])=>k==='localScan.start')
+  assert.equal(scan.length,1);assert.equal(scan[0][1].libraryRootId,'root');assert.equal(scan[0][2],'a')
+})
+async function fixture(){
+  const mount=await mkdtemp(path.join(await realpath(tmpdir()),'ingest-test-'))
+  const inbox=await subdir(mount,'_Mousa_Inbox',true)
+  const root=await subdir(await subdir(mount,'RoonMusic',true),'华语',true)
+  const source=await subdir(inbox,'測試',true)
+  return {mount,inbox,root,source}
+}
+test('路径不能为符号链接或使用上级路径',async()=>{
+  const {mount,inbox,root}=await fixture()
+  await assert.rejects(subdir(mount,'..'))
+  await symlink(root,path.join(inbox,'虚假目录'))
+  await assert.rejects(inventory(inbox))
+})
+test('预检后如发生源文件变化，禁止发布',async()=>{
+  const {mount,inbox,root,source}=await fixture()
+  const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
+  await writeFile(path.join(source,'sound.wav'),'1')
+  const original=await inventory(source),target=path.join(root,'测试')
+  await writeFile(path.join(source,'sound.wav'),'changed')
+  await assert.rejects(publish({mount,source:original,staged:await inventory(stage),target,fromInbox:true,check:async()=>{},proof:[]}),/文件已变化/u)
+  assert.equal(await readFile(path.join(source,'sound.wav'),'utf8'),'changed')
+  assert.deepEqual(await readdir(root),[])
+})
+test('目标已有空目录也不能覆盖',async()=>{
+  const {mount,inbox,root,source}=await fixture()
+  const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
+  const target=await subdir(root,'同名发行',true)
+  await assert.rejects(publish({mount,source:await inventory(source),staged:await inventory(stage),target,fromInbox:true,check:async()=>{},proof:[]}),/目标目录已存在/u)
+  assert.deepEqual(await readdir(target),[])
+})
+const media=process.platform==='darwin' && process.env.MOUSA_INGEST_MEDIA_TEST==='1'
+test('本机编解码验证：初检拦截、标准化、歌词补齐、查重确认、原子发布与隔离清单',{skip:!media},async()=>{
+  const {mount,root,source}=await fixture()
+  const run=promisify(execFile)
+  const audio=path.join(source,'01. 之後.wav')
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=880:duration=3',audio])
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-i',audio,path.join(source,'01. 之後.flac')])
+  const jpg=path.join(mount,'cover-sample.jpg')
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','color=c=red:s=900x900','-frames:v','1',jpg])
+  const calls:string[]=[]
+  const ports:IngestPorts={
+    dataset:async()=>'test',assertActive:async()=>{},scan:async(_,dir)=>{calls.push(dir)},
+    lyrics:async()=>Buffer.from('[00:00.20]歌词测试\n'),cover:async()=>readFile(jpg),
+    lookup:async()=>({artists:['陈洁丽'],editions:['首版']}),
+  }
+  try {
+    const service=new IngestService(ports,mount)
+    const initial=await service.open((await service.list())[0].id,'华语')
+    assert.ok(initial.red.length)
+    const edits=initial.options
+    edits.artist='陳潔儀';edits.year='2020';edits.edition='测试版';edits.genre='流行'
+    for (const t of edits.tracks){ t.artist='陳潔儀';t.title='之後' }
+    const approve={acceptWarnings:true,newEdition:true,distinctArtist:true}
+    await assert.rejects(service.commit(initial.id,approve))
+    const candidate=await service.prepare(initial.id,edits,true)
+    assert.deepEqual(candidate.red,[]);assert.deepEqual(candidate.yellow,[])
+    assert.ok(candidate.coverPreview?.startsWith('data:image/jpeg;base64,'))
+    assert.equal(candidate.tracks.length,1);assert.equal(candidate.tracks[0].sha,initial.tracks[0].sha)
+    await assert.rejects(service.commit(candidate.id,{...approve,distinctArtist:false}))
+    await assert.rejects(service.commit(candidate.id,{...approve,newEdition:false}))
+    const output=await service.commit(candidate.id,approve)
+    assert.ok(output.scanned);assert.deepEqual(calls,[root])
+    const dir=path.join(mount,'RoonMusic',output.target)
+    assert.deepEqual((await readdir(dir)).sort(),['01 之后.lrc','01 之后.wav','cover.jpg'])
+    const stored=await readAlbum(await inventory(dir),()=>{})
+    assert.equal(stored.songs[0].info?.tags.artist,'陈洁仪')
+    const q=path.join(mount,'_Mousa_Quarantine'),batch=path.join(q,(await readdir(q))[0])
+    assert.equal((await readFile(path.join(batch,'manifest.csv'),'utf8')).split('\r\n').filter(Boolean).length,3)
+    assert.equal((await readdir(path.join(batch,'_Mousa_Inbox','測試'))).length,2)
+    await assert.rejects(service.commit(candidate.id,approve))
+  }finally{await closeRustMediaWorkerPool()}
+})
