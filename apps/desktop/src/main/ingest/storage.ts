@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises'
+import { lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { extension, requireGate, GateError } from './rules.js'
@@ -57,9 +57,31 @@ export async function boundedFile(file:string,limit:number) {
     return data
   } finally {await handle.close()}
 }
+/** SMB 的目录编号、ctime 及时间精度都可能变化。只对独立普通文件取完整字节摘要，元数据不能代替内容核验。 */
+async function fileDigest(file:string,bytes:number,dev:number,buffer:Buffer) {
+  const handle=await open(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+  const check=async()=>{
+    const st=await handle.stat()
+    requireGate(st.isFile()&&st.dev===dev&&st.nlink===1&&st.size===bytes,'核对过程中来源发生变化，请重新预检。')
+  }
+  try {
+    await check()
+    const hash=createHash('sha256')
+    let read=0
+    while(read<bytes) {
+      const {bytesRead}=await handle.read(buffer,0,Math.min(buffer.length,bytes-read),read)
+      requireGate(bytesRead>0,'读取中断，无法校验完整文件。')
+      hash.update(buffer.subarray(0,bytesRead))
+      read+=bytesRead
+    }
+    await check()
+    return hash.digest('hex')
+  } finally {await handle.close()}
+}
 export async function inventory(dir:string):Promise<Inventory> {
   const root=await directory(dir)
-  const stamp=createHash('sha256').update([root.dev,root.ino].join(':')), files:Entry[]=[]
+  const stamp=createHash('sha256').update('inventory-sha256-v1'), files:Entry[]=[]
+  const buffer=Buffer.allocUnsafe(1024*1024)
   let seen=0
   async function walk(p:string,depth:number,disc:number) {
     requireGate(depth<=3, '存在多层子目录。请一次选择一个发行目录。')
@@ -70,34 +92,66 @@ export async function inventory(dir:string):Promise<Inventory> {
       const f=path.join(p,name), st=await lstat(f,{bigint:true})
       requireGate(!st.isSymbolicLink() && Number(st.dev)===root.dev,'目录含链接或嵌套卷，已停止。')
       const rel=path.relative(dir,f)
-      const serial=JSON.stringify([rel,st.ino.toString(),st.size.toString(),st.mtimeNs.toString(),st.ctimeNs.toString()])
-      stamp.update(serial)
       if (st.isDirectory()) {
+        stamp.update(JSON.stringify(['dir',rel]))
         const cd=/^(?:cd|disc)\s*([1-9]\d?)$/iu.exec(name)
         await walk(f,depth+1,cd&&!depth ? +cd[1] : -1)
       } else {
         requireGate(st.isFile() && st.nlink===1n,'不接受硬链接和非常规文件。')
-        files.push({rel,bytes:Number(st.size),ext:extension(f),disc,stamp:serial})
+        const bytes=Number(st.size)
+        requireGate(Number.isSafeInteger(bytes),'文件大小异常，无法校验。')
+        const digest=await fileDigest(f,bytes,root.dev,buffer)
+        stamp.update(JSON.stringify(['file',rel,bytes,digest]))
+        files.push({rel,bytes,ext:extension(f),disc,stamp:digest})
       }
     }
+    requireGate(JSON.stringify((await readdir(p)).sort())===JSON.stringify(names),'清单核对时目录内容已变化，请重新预检。')
   }
   await walk(dir,0,1)
   return {dir,files,stamp:stamp.digest('hex')}
 }
 
-// Node 的 rename() 会覆盖已存在的空目录；使用 macOS RENAME_EXCL，即使网络卷不支持也绝不降级。
+// 优先使用 RENAME_EXCL。只有明确返回 ENOTSUP 时才允许申请新的空目录作为保留位置。
 const exclusiveRename=[
-  'import os,ctypes,sys',
+  'import os,ctypes,sys,errno',
   'lib=ctypes.CDLL(None,use_errno=True)',
   'f=lib.renamex_np',
   'f.argtypes=(ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint)',
-  'if f(os.fsencode(sys.argv[1]),os.fsencode(sys.argv[2]),4)!=0: sys.exit(1)',
+  'if f(os.fsencode(sys.argv[1]),os.fsencode(sys.argv[2]),4)!=0:',
+  '  sys.exit(45 if ctypes.get_errno() in (errno.ENOTSUP,errno.EOPNOTSUPP) else 1)',
 ].join('\n')
+/** 在不支持 RENAME_EXCL 的卷上排他占用空目录，仅将整张专辑一次移入自己的预留位置。 */
+export async function moveToReservedDirectory(src:string,dst:string) {
+  const from=await directory(src),parent=await directory(path.dirname(dst))
+  requireGate(from.dev===parent.dev && !sameOrInside(src,dst),'移动目录不在同一卷或互相嵌套。')
+  try {await mkdir(dst,{mode:0o700})}
+  catch {throw new GateError('目标目录已存在或不可写，禁止覆盖。')}
+  const held=await open(dst,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW)
+  try {
+    const st=await held.stat({bigint:true})
+    requireGate(st.isDirectory() && st.ino!==0n && Number(st.dev)===parent.dev
+      && !(await readdir(dst)).length,'预留目录已发生变化。')
+    await directory(src)
+    const current=await lstat(dst,{bigint:true})
+    requireGate(current.isDirectory()&&current.dev===st.dev&&current.ino===st.ino,'预留目录身份已变化。')
+    // 不能将完整目录移入空位时保留现场，不对 NAS 发出删除指令、拆分曲目或逐个覆盖。
+    await rename(src,dst)
+  } finally {await held.close()}
+}
 async function move(src:string,dst:string) {
   await directory(src);await directory(path.dirname(dst))
   requireGate(!await exists(dst),'目标目录已存在，禁止覆盖。')
   try { await promisify(execFile)('/usr/bin/python3',['-I','-S','-B','-c',exclusiveRename,src,dst],{timeout:60000}) }
-  catch { throw new GateError('独占移动失败，请检查卷、目录冲突及隔离清单。') }
+  catch (e) {
+    if((e as {code?:number}).code===45){
+      try {await moveToReservedDirectory(src,dst);return}
+      catch(err){
+        if(err instanceof GateError)throw err
+        throw new GateError('卷不支持整目录移入预留位置，请检查隔离清单和目标空目录。')
+      }
+    }
+    throw new GateError('独占移动失败，请检查卷、目录冲突及隔离清单。')
+  }
 }
 async function writeNew(file:string,text:string) {
   const h=await open(file,'wx',0o600)
@@ -127,12 +181,15 @@ export async function publish(input:{
   const quarantine=await subdir(mount,QUARANTINE,true)
   const batch=await subdir(quarantine,id,true)
   const backup=path.join(await subdir(batch,INBOX,true),path.basename(source.dir))
-  const manifest=[['操作','来源','隔离位置','字节数','原始文件指纹','标准入库目录'],...source.files.map(f=>[
+  const manifest=[['操作','来源','隔离位置','字节数','原始文件 SHA-256','标准入库目录'],...source.files.map(f=>[
     fromInbox?'隔离':'保留本地来源',path.join(source.dir,f.rel),fromInbox?path.join(backup,f.rel):'',String(f.bytes),f.stamp,target,
   ])].map(row=>row.map(csv).join(',')).join('\r\n')
   await writeNew(path.join(batch,'manifest.csv'),'\uFEFF'+manifest+'\r\n')
-  await writeNew(path.join(batch,'verification.json'),JSON.stringify({id,source:source.stamp,prepared:staged.stamp,target,proof:input.proof},null,2))
-  requireGate((await inventory(source.dir)).stamp===source.stamp && (await inventory(staged.dir)).stamp===staged.stamp,'文件已变化，请重新预检。')
+  const hashes=(v:Inventory)=>v.files.map(f=>({name:f.rel,bytes:f.bytes,sha256:f.stamp}))
+  await writeNew(path.join(batch,'verification.json'),JSON.stringify({id,source:source.stamp,prepared:staged.stamp,target,proof:input.proof,
+    originalFiles:hashes(source),preparedFiles:hashes(staged)},null,2))
+  requireGate((await inventory(source.dir)).stamp===source.stamp,'原始文件已变化，请重新预检。')
+  requireGate((await inventory(staged.dir)).stamp===staged.stamp,'候选文件已变化，请重新预检。')
   await input.check()
   if (fromInbox) {
     await move(source.dir,backup)

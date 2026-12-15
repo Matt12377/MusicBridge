@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { mkdtemp, realpath, readFile, readdir, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, realpath, readFile, readdir, rename, symlink, utimes, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
@@ -8,7 +9,7 @@ import { promisify } from 'node:util'
 import { simplify } from '../src/shared/ingest-simplify.js'
 import { clean, cueFile, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
 import { readAlbum, plan, rawIssues, suggestions, type RecordSet, type Song } from '../src/main/ingest/album.js'
-import { inventory, publish, subdir, MOUNT, LIBRARY } from '../src/main/ingest/storage.js'
+import { inventory, publish, subdir, MOUNT, LIBRARY, moveToReservedDirectory } from '../src/main/ingest/storage.js'
 import { IngestService, type IngestPorts } from '../src/main/ingest/service.js'
 import { desktopIngestPorts } from '../src/main/ingest/ports.js'
 import { closeRustMediaWorkerPool } from '../../../packages/bridge-core/src/library/rust-media-worker.js'
@@ -122,6 +123,24 @@ test('路径不能为符号链接或使用上级路径',async()=>{
   await symlink(root,path.join(inbox,'虚假目录'))
   await assert.rejects(inventory(inbox))
 })
+test('网络卷目录号、时间及文件号变化不误报，同尺寸同时间改动仍按逐文件哈希拦截',async()=>{
+  const {mount,source}=await fixture()
+  const replica=await subdir(mount,'另一目录',true)
+  const data=Buffer.alloc(1024*1024+31,0x3c)
+  const input=path.join(source,'测试.wav'),copied=path.join(replica,'测试.wav')
+  await writeFile(input,data);await copyFile(input,copied)
+  const original=await inventory(source)
+  assert.equal(original.files[0].stamp,createHash('sha256').update(data).digest('hex'))
+  await utimes(copied,100,100)
+  assert.equal((await inventory(replica)).stamp,original.stamp)
+  data[data.length-1]=0x4b
+  await writeFile(copied,data);await utimes(copied,100,100)
+  assert.notEqual((await inventory(replica)).stamp,original.stamp)
+  await copyFile(input,copied)
+  assert.equal((await inventory(replica)).stamp,original.stamp)
+  await rename(copied,path.join(replica,'另一首.wav'))
+  assert.notEqual((await inventory(replica)).stamp,original.stamp)
+})
 test('预检后如发生源文件变化，禁止发布',async()=>{
   const {mount,inbox,root,source}=await fixture()
   const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
@@ -139,6 +158,23 @@ test('目标已有空目录也不能覆盖',async()=>{
   const target=await subdir(await subdir(root,'艺人',true),'同名发行',true)
   await assert.rejects(publish({mount,source:await inventory(source),staged:await inventory(stage),target,fromInbox:true,check:async()=>{},proof:[]}),/目标目录已存在/u)
   assert.deepEqual(await readdir(target),[])
+})
+test('不支持独占改名时拒绝既存空目录，只向刚预留的精确目标整体移动',async()=>{
+  const {root,source}=await fixture()
+  const artist=await subdir(root,'艺人',true)
+  const first=await subdir(artist,'已有空目录',true)
+  const next=path.join(artist,'新发行')
+  await writeFile(path.join(source,'第1首.wav'),'样本')
+  await writeFile(path.join(source,'第1首.lrc'),'[00:01.00]歌词')
+  const original=await inventory(source)
+  await assert.rejects(moveToReservedDirectory(source,first),/禁止覆盖/u)
+  assert.deepEqual(await readdir(first),[])
+  assert.equal((await inventory(source)).stamp,original.stamp)
+  await moveToReservedDirectory(source,next)
+  assert.deepEqual((await readdir(next)).sort(),['第1首.lrc','第1首.wav'])
+  assert.equal((await inventory(next)).stamp,original.stamp)
+  await assert.rejects(moveToReservedDirectory(first,next),/禁止覆盖/u)
+  assert.equal((await inventory(next)).stamp,original.stamp)
 })
 const media=process.platform==='darwin' && process.env.MOUSA_INGEST_MEDIA_TEST==='1'
 test('拒绝非六库、专辑下嵌套、非预检区纯净候选的跨界发布',async()=>{
@@ -215,6 +251,10 @@ test('本机编解码验证：初检拦截、标准化、歌词补齐、查重�
     assert.equal(stored.songs[0].info?.tags.artist,'陈洁仪')
     const q=path.join(mount,'_Mousa_Quarantine'),batch=path.join(q,(await readdir(q))[0])
     assert.equal((await readFile(path.join(batch,'manifest.csv'),'utf8')).split('\r\n').filter(Boolean).length,3)
+    const verified=JSON.parse(await readFile(path.join(batch,'verification.json'),'utf8'))
+    for(const [folder,rows] of [[dir,verified.preparedFiles],[path.join(batch,'_Mousa_Inbox','測試'),verified.originalFiles]]) {
+      for (const item of rows)assert.equal(createHash('sha256').update(await readFile(path.join(folder,item.name))).digest('hex'),item.sha256)
+    }
     assert.equal((await readdir(path.join(batch,'_Mousa_Inbox','測試'))).length,2)
     await assert.rejects(service.commit(candidate.id,approve))
   }finally{await closeRustMediaWorkerPool()}
