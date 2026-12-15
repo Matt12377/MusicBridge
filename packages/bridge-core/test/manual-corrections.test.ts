@@ -118,6 +118,17 @@ test('总开关已开时，手选封面和歌词默认仍只写私有库，后�
   } finally {store.close();}
 });
 
+test('旧版仅 manual 标记的人工选择跨后台流派补齐仍然有效',()=>{
+  const store=new LibraryGovernanceStore(':memory:');
+  try {
+    const manual={trackId:'manual',ruleSource:'manual',confidence:1};
+    store.applyOverlayBatch({action:'init',title:'仅人工标记',patches:[manual]});
+    assert.equal(store.getAllOverlays().get('manual')?.ruleSource,'manual');
+    store.applyOverlayBatch({action:'backfill',title:'自动重扫',patches:[{...manual,ruleSource:'auto',primaryGenre:'jazz'}]});
+    assert.equal(store.getAllOverlays().get('manual')?.primaryGenre,undefined);
+  } finally {store.close();}
+});
+
 test('手动合并、拆开只影响作品折叠，不更改目录与发行版',()=>{
   const album=(id:string):LocalAlbumSummary=>({
     kind:'source-directory',id,rootId:'r',title:'标题'+id,artists:['歌手'],year:'1999',trackCount:12,

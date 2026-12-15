@@ -746,9 +746,11 @@ export class LibraryGovernanceStore {
         const patch = { ...original };
         const manual = patch.ruleSource.startsWith('manual');
         const fields: Record<string, string> = JSON.parse(locks.get(patch.trackId) ?? '{}');
-        for (const field of Object.keys(patch)) {
-          if (['trackId','confidence','ruleSource'].includes(field)) continue;
-          if (!manual && fields[field]) Reflect.deleteProperty(patch, field);
+        // 旧版手动确认可只写 ruleSource，不带字段。这是有效的整条保护，不能按空补丁过滤。
+        const fieldNames = Object.keys(patch).filter(k=>!['trackId','confidence','ruleSource'].includes(k) && Reflect.get(patch,k)!==undefined);
+        if (manual && !fieldNames.length) fields['*'] = batchId;
+        for (const field of fieldNames) {
+          if (!manual && (fields['*'] || fields[field])) Reflect.deleteProperty(patch, field);
           else if (manual && Reflect.get(patch,field) !== undefined) fields[field] = batchId;
         }
         if (manual) this.decide('metadata', patch.trackId, JSON.stringify(fields));
@@ -796,7 +798,7 @@ export class LibraryGovernanceStore {
         if (patch.editionKind !== undefined) touched.edition_kind = nextEditionKind;
         if (patch.editionLabel !== undefined) touched.edition_label = nextEditionLabel;
 
-        if (Object.keys(touched).length===0) continue;
+        if (!manual && fieldNames.length && Object.keys(touched).length===0) continue;
         snapshots.push({
           trackId: patch.trackId,
           before: existing ? { ...existing } : null,
