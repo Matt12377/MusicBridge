@@ -46,11 +46,11 @@ export async function readDsdContainerFacts(size: number,
     if (layoutChannels !== channels) fail();
     const packing = v.getUint32(60,true), samples = safe(v.getBigUint64(64,true));
     if (packing !== 1 && packing !== 8) fail('UNSUPPORTED');
-    if (samples < 8 || samples % 8 !== 0) fail('UNSUPPORTED');
+    if (samples < 8) fail('UNSUPPORTED');
     const block = v.getUint32(72,true);
     if (block !== 4_096 || v.getUint32(76,true) !== 0 || text(h,80,4) !== 'data') fail();
     const dataBytes = safe(v.getBigUint64(84,true)) - 12;
-    const expectedBytes = Math.ceil(samples / 8 / block) * block * channels;
+    const expectedBytes = Math.ceil(Math.ceil(samples / 8) / block) * block * channels;
     if (!Number.isSafeInteger(expectedBytes) || dataBytes !== expectedBytes || dataBytes > size - 92) fail();
     const dataEnd = 92 + dataBytes, metadata = safe(v.getBigUint64(20,true));
     if (metadata === 0) { if (dataEnd !== size) fail(); }

@@ -679,7 +679,9 @@ export async function generateDaily35Plan(options: {
       isCueSegment: track.isCueSegment,
       trackId: track.trackId,
     };
-    const acousticHit = audioIndex?.lookupBySourceEntityId?.(track.trackId) ?? null;
+    const acousticHit = audioIndex?.lookupBySourceEntityId?.(track.trackId)
+      ?? (!track.isCueSegment && track.relativePath ? audioIndex?.lookupByRelativePath?.(track.relativePath) : null)
+      ?? null;
     const summary = store.upsertRecordingWithSource({
       title: track.title,
       artists: track.artists,

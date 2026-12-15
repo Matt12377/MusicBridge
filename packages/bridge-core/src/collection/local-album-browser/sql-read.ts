@@ -44,9 +44,20 @@ const unavailable = (): never => { throw new LocalAlbumReadError('UNAVAILABLE', 
 const changed = (): never => { throw new LocalAlbumReadError('SNAPSHOT_CHANGED', '音乐库或来源信息已变化，请重新读取。') }
 /** 仅artwork已核当前组的错配或完整当前集合/目标SQL确认缺组；一次消费，公开code或旧异常重放均无资格。 */
 const artworkClaimMismatches = new WeakSet<LocalAlbumReadError>()
+/** 仅当完整当前集合（derived/compact/无hint全根SQL）或目标目录SQL确认该album_key已不存在时标记；供后台封面队列退场过期任务。 */
+const missingArtworkAlbums = new WeakSet<LocalAlbumReadError>()
+export function consumeMissingArtworkAlbumError(error: unknown): boolean {
+  return error instanceof LocalAlbumReadError && missingArtworkAlbums.delete(error)
+}
 const staleArtworkClaim = (): never => {
   const error = new LocalAlbumReadError('SNAPSHOT_CHANGED', '音乐库或来源信息已变化，请重新读取。')
   artworkClaimMismatches.add(error); throw error
+}
+const missingArtworkAlbum = (): never => {
+  const error = new LocalAlbumReadError('SNAPSHOT_CHANGED', '音乐库或来源信息已变化，请重新读取。')
+  artworkClaimMismatches.add(error)
+  missingArtworkAlbums.add(error)
+  throw error
 }
 const limited = (): never => { throw new LocalAlbumReadError('CONTENT_LIMIT_EXCEEDED', '本地专辑读取范围超过预算，本次未返回截断内容。') }
 function noteSqlTiming(stage: LocalAlbumTraceStage, outcome: 'begin' | 'ok'): void {
@@ -294,17 +305,19 @@ export function readWithLocalAlbumSqlErrors<T>(
     CONTENT_LIMIT_EXCEEDED: '本地专辑读取范围超过预算，本次未返回截断内容。',
     UNAVAILABLE: '本地专辑事实暂时无法读取，请重试。',
   }
-  type Outcome = { ok: true; value: T } | { ok: false; code: LocalAlbumReadError['code'] }
+  type Outcome = { ok: true; value: T } | { ok: false; code: LocalAlbumReadError['code']; missingAlbum?: boolean }
   const result = read<Outcome>(db => {
     try { return { ok: true, value: action(db) } }
     catch (error) {
       // 原完整性、资源预算、未知异常继续由原guard处理；不能按message猜测业务码。
       if (!(error instanceof LocalAlbumReadError) || !Object.hasOwn(messages, error.code)) throw error
-      return { ok: false, code: error.code }
+      return { ok: false, code: error.code, ...(missingArtworkAlbums.delete(error) ? { missingAlbum: true } : {}) }
     }
   })
   if (result.ok) return result.value
-  throw new LocalAlbumReadError(result.code, messages[result.code])
+  const rebuilt = new LocalAlbumReadError(result.code, messages[result.code])
+  if (result.missingAlbum) missingArtworkAlbums.add(rebuilt)
+  throw rebuilt
 }
 
 /** 每次读取都校验完整当前scope；回调身份由原catalog缓存另行比较。 */
@@ -2656,7 +2669,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         cacheCode = snapshot ? 'DERIVED_HIT' : compact ? 'COMPACT_HIT' : 'DERIVED_MISS'
         let found: ReturnType<typeof find>, row: Record<string, unknown> | undefined
         if (snapshot) {
-          if (!snapshot.groups.has(groupIdentity(request.rootId, request.albumKey))) return staleArtworkClaim()
+          if (!snapshot.groups.has(groupIdentity(request.rootId, request.albumKey))) return missingArtworkAlbum()
           found = find(request.albumKey, request.rootId)
           if (found.album.revision !== request.revision || found.album.editionId !== request.editionId || found.album.representativeTrackId !== request.representativeTrackId) return staleArtworkClaim()
           // 公开代表成员保持原顺序；物理图源只从同组当前证据选取，再读原track/asset/扫描行。
@@ -2664,7 +2677,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           row = indexedRows(snapshot,request.albumKey,request.rootId,Math.max(0,artworkIndex),1)[0]
         } else if (compact) {
           const raw = compact.groups.get(groupIdentity(request.rootId, request.albumKey))
-          if (!raw) return staleArtworkClaim()
+          if (!raw) return missingArtworkAlbum()
           const group = JSON.parse(raw) as Record<string, unknown>
           const current = compactSql(compact, request.albumKey, request.rootId)
           const overlaid = statement(`${current.sql} SELECT * FROM groups`).get({ ...rootBindings(request.rootId), compactRows: current.compactRows })
@@ -2688,7 +2701,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id ${selection}`).get({ ...rootBindings(request.rootId), hintDirectory: hint?.directory ?? null,
               hintPrefix: hint ? hint.directory + '/' : null, hintUpper: hint ? hint.directory + '0' : null, cuePayloads: hint?.cuePayloads ?? null,
               albumKey: request.albumKey, rootId: request.rootId })
-          if (!selected) return staleArtworkClaim()
+          if (!selected) return missingArtworkAlbum()
           const group = JSON.parse(String(selected.group_json)) as Record<string, unknown>
           if (!opaque(group.artwork_source_revision)) return unavailable()
           found = { album: summary(group), directory: group.directory === null ? null : String(group.directory), artworkSourceRevision: group.artwork_source_revision }

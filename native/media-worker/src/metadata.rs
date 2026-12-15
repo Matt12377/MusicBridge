@@ -276,7 +276,13 @@ pub fn process(job: &Job, reader: &mut RemoteReader<'_>, start: Instant) -> Resu
     } else if container.file_type.is_none() {
         log(job, start, "parse", "正在解析媒体标签");
         for (at, bytes) in &container.id3_ranges {
-            if let Err(err) = read_id3(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork) {
+            // DSF/DFF 尾部 ID3 若内嵌超大封面超过单次分配预算，改用有界逐帧读取跳过超限图片、保留文本标签。
+            let id3_result = if *bytes > reader.budget.single_allocation_bytes.min(reader.budget.cover_bytes) {
+                wave_id3::read(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork)
+            } else {
+                read_id3(reader, *at, *bytes, &mut tags, artwork, artwork || job.include_embedded_artwork)
+            };
+            if let Err(err) = id3_result {
                 // DFF 文件常带非标 ID3 块：元数据扫描时若容器技术事实已验证通过，忽略损坏 ID3 而不拒收整首 DSD。
                 if artwork || container.name != "DFF" || matches!(err.0, "TIMEOUT" | "BUDGET_EXCEEDED") {
                     return Err(err);

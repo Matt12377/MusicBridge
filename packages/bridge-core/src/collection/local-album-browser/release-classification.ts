@@ -96,6 +96,7 @@ function albumStemKey(value: string, owner?: string): string {
     .replace(/輯/gu, '辑')
     .replace(/紀/gu, '纪')
     .replace(/樂/gu, '乐')
+    .replace(/題/gu, '题')
     .replace(/orchestral/gu, 'orchestra')
 }
 
@@ -271,12 +272,34 @@ export function inferDirectoryRelease(directory: string, rawRows: ReleaseEvidenc
   if (new Set(rows.map(r => leaf(r[0]).split('.').pop()?.toLowerCase())).size > 1) return null
   if (owners.length > 1 || !artists.length) return null
   const explicit = owners[0], primary = artists[0]!
-  const owner = explicit?.[0] ?? primary[0]
+  const tidyOwnerMatch = (artistRaw: string, targetOwner: string): boolean => {
+    const target = tidy(targetOwner)
+    if (!target) return false
+    const clean = artistRaw.trim()
+    if (!clean) return false
+    if (tidy(clean) === target) return true
+    return clean
+      .split(/\s*(?:[,，、/&＆+]|(?:\b(?:feat(?:uring)?|ft|with)\b\.?))\s*/iu)
+      .some(part => tidy(part) === target)
+  }
+  // 古典多乐章专辑常见“乐团/指挥 + 独奏者”前缀分化（如 Karajan Berlin Philharmonic vs Karajan Berlin Philharmonic + Rostropovich），
+  // 仅当全部 n 轨均有非空艺人且 100% 共享同一长度 >=12 的公共乐团/指挥前缀，且每轨 ALBUM 互不相同（错写入乐章名）时采信。
+  let sharedEnsembleOwner: string | null = null
+  if (!explicit && names.length === n && artists.length >= 2 && artists.length <= 4 && rows.every(r => (r[2]?.trim() ?? '').length > 0)) {
+    const shortest = [...artists].map(([name]) => name).sort((a, b) => a.length - b.length)[0]!
+    const shortTidy = tidy(shortest)
+    if (shortTidy.length >= 12 && valid(shortest) && validCredit(shortest) && !compilation.test(shortest)
+      && rows.every(r => tidy(r[2]!).startsWith(shortTidy))) {
+      sharedEnsembleOwner = shortest
+    }
+  }
+  const owner = explicit?.[0] ?? sharedEnsembleOwner ?? primary[0]
+  const ownerArtistCount = rows.filter(r => tidyOwnerMatch(r[2] ?? '', owner)).length
   const nonEmptyArtistCount = rows.filter(r => (r[2]?.trim() ?? '').length > 0).length
   const parentFolderName = directory.includes('/') ? leaf(directory.slice(0, directory.lastIndexOf('/'))) : ''
   const ownerMatchesParentFolder = parentFolderName.length > 0 && tidy(parentFolderName) === tidy(owner)
-  const wavPartialArtistOk = !explicit && ownerMatchesParentFolder && nonEmptyArtistCount >= 4 && primary[1] >= nonEmptyArtistCount * 0.65
-  if (!valid(owner) || !validCredit(owner) || compilation.test(owner) || (!explicit && primary[1] < n * 0.6 && !wavPartialArtistOk)) return null
+  const wavPartialArtistOk = !explicit && ownerMatchesParentFolder && nonEmptyArtistCount >= 4 && ownerArtistCount >= nonEmptyArtistCount * 0.65
+  if (!valid(owner) || !validCredit(owner) || compilation.test(owner) || (!explicit && !sharedEnsembleOwner && ownerArtistCount < n * 0.6 && !wavPartialArtistOk)) return null
 
   // 路径 A-3a：同一物理目录内平铺多碟（标签仅因 CD1 / CD2 / Disc 1 / Disc 2 后缀拆分为多张专辑，如 2CD/3CD/4CD 发烧目录）。
   const albumDiscPairs = rows.map(r => ({ row: r, disc: extractAlbumDiscNumber(r[1]) }))
@@ -408,11 +431,11 @@ export function inferDirectoryRelease(directory: string, rawRows: ReleaseEvidenc
 
   const singletons = names.filter(([,count]) => count === 1).length
 
-  // 路径 A-4：明确书名号《专辑名》发行/精选集（如陈慧娴《永远是你的陈慧娴》、林子祥《精裝林子祥20》、姚璎格《意乱情迷》、KENNY G《凯丽金萨克斯·黄金珍藏版》），
+  // 路径 A-4：明确书名号《专辑名》发行/精选集（如陈慧娴《永远是你的陈慧娴》、林子祥《精裝林子祥20》、姚璎格《意乱情迷》、曹格《曹小格》、KENNY G《凯丽金萨克斯·黄金珍藏版》），
   // 曲目被刮成各自原出处专辑，但目录名有完整《专辑名》+ 艺人印证 + 严格 1..N 曲序。
   const bookTitleMatch = /《([^《》]{2,64})》/u.exec(folder)
   if (bookTitleMatch && (byTag || byFile) && n >= 6 && names.length >= 4
-    && (explicit?.[1] === n || (tidy(folder).includes(tidy(owner)) && primary[1] >= n * 0.6))
+    && (explicit?.[1] === n || (tidy(folder).includes(tidy(owner)) && ownerArtistCount >= n * 0.6))
     && !hasHardFormatConflict(rows)) {
     const bookTitle = bookTitleMatch[1]!.trim()
     if (valid(bookTitle) && !compilation.test(bookTitle)) {
@@ -421,9 +444,13 @@ export function inferDirectoryRelease(directory: string, rawRows: ReleaseEvidenc
   }
 
   // 路径 A-5：古典/器乐专辑将各乐章标题错写入每轨 ALBUM 标签（如 Richard Strauss《Also sprach Zarathustra》22 乐章拆成 22 张、柴可夫斯基/格里格 6 乐章拆成 6 张），
-  // 全目录 100% 单一表演者/专辑艺人 + 每一轨 ALBUM 互不相同（names.length === n）+ 严格 1..N 曲序。
+  // 全目录 100% 单一表演者/专辑艺人（或全部共享同一指挥/乐团前缀且 TITLE 仅含 1–3 个作品名并印证目录名）+ 每一轨 ALBUM 互不相同（names.length === n）+ 严格 1..N 曲序。
+  const distinctTitles = ranked(rows.map(r => r[6]?.trim() ?? ''))
+  const swappedWorkTitleMatchesFolder = sharedEnsembleOwner !== null
+    && distinctTitles.length >= 1 && distinctTitles.length <= 3
+    && distinctTitles.some(([workTitle]) => inFolder(workTitle))
   if (n >= 4 && names.length === n && (byTag || byFile)
-    && (explicit?.[1] === n || primary[1] === n)
+    && (explicit?.[1] === n || primary[1] === n || swappedWorkTitleMatchesFolder)
     && !hasHardFormatConflict(rows)) {
     const baseFolderTitle = contextFolder.split(/[／|]/u)[0]?.trim() ?? contextFolder
     const cleanFolderTitle = cleanAlbumName(baseFolderTitle, owner) || baseFolderTitle

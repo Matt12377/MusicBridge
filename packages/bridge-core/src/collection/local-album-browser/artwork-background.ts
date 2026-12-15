@@ -3,6 +3,9 @@ import type { LocalAlbumBackgroundCandidateQuery, LocalAlbumBackgroundCandidateP
 import { logLibraryOperation } from '../../shared/library-operation-log.js'
 import { randomUUID } from 'node:crypto'
 import type { ArtworkBackgroundClaim, ArtworkDiscoveryCursor, ArtworkPersistedState, LocalAlbumArtworkQueue } from './artwork-background-queue.js'
+import { consumeMissingArtworkAlbumError } from './sql-read.js'
+
+const MAX_ONLINE_UNRESOLVABLE_ATTEMPTS = 12
 
 export interface ArtworkBackgroundReadOptions { purpose: 'background'; signal: AbortSignal }
 export interface LocalAlbumArtworkBackgroundOptions {
@@ -84,6 +87,20 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         queue.retry(claim, Date.now(), { countFailure: false })
         logLibraryOperation('artwork', 'artwork.background.item', 'cancelled', { id: claim.id, elapsedMs: performance.now() - began })
       } else if (result.status === 'source-unavailable') {
+        if (claim.attempts >= MAX_ONLINE_UNRESOLVABLE_ATTEMPTS) {
+          // 连续 >=12 次在线指数退避（累计超 4 小时）仍无法从目录/内嵌源得到唯一证明（例如多张非固定名扫图且无内嵌封面），
+          // 已有本地持久封面则直接收口 complete，否则从后台队列退场（不伪装为 missing，下次重扫或目录变更自动重发现）。
+          let persistedState: ArtworkPersistedState = null
+          try { persistedState = options.readPersistedArtwork?.(claim.request) ?? null } catch { /* 持久状态不可用时按退场处理 */ }
+          if (persistedState === 'available' || persistedState === 'missing') {
+            queue.complete(claim)
+            logLibraryOperation('artwork', 'artwork.background.item', 'complete', { id: claim.id, code: 'RETIRED_PERSISTED', elapsedMs: performance.now() - began })
+          } else {
+            queue.retireJob(claim)
+            logLibraryOperation('artwork', 'artwork.background.item', 'skipped', { id: claim.id, code: 'RETIRED_UNRESOLVABLE_SOURCE', elapsedMs: performance.now() - began })
+          }
+          return
+        }
         // 连续 5 次以内保持 30 秒重试，超过 5 次后指数退避（最长 6 小时），避免不可读/超时专辑每 30 秒无限占用 Dataset Owner
         const retryDelayMs = claim.attempts <= 5
           ? 30_000
@@ -97,11 +114,30 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
       }
     } catch (error) {
       const aborted = controller.signal.aborted || closed
+      const missingAlbum = !aborted && consumeMissingArtworkAlbumError(error)
       let code: unknown = null
       try {
         const descriptor = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code') : undefined
         if (descriptor && 'value' in descriptor) code = descriptor.value
       } catch { /* 错误诊断不改变原领取的重试与落盘资格。 */ }
+      if (!aborted && missingAlbum && claim.attempts >= 2) {
+        // 已至少经过一轮发现且 SQL 仍确认该 albumKey 在当前目录结构中不存在（如拆卡合并/多碟归并留下的旧键），永久退场。
+        queue.retireJob(claim)
+        logLibraryOperation('artwork', 'artwork.background.item', 'skipped', { id: claim.id, code: 'RETIRED_OBSOLETE_ALBUM', elapsedMs: performance.now() - began })
+        return
+      }
+      if (!aborted && claim.attempts >= MAX_ONLINE_UNRESOLVABLE_ATTEMPTS && (code === 'SNAPSHOT_CHANGED' || code === 'ARTWORK_RECORD_INVALID')) {
+        let persistedState: ArtworkPersistedState = null
+        try { persistedState = options.readPersistedArtwork?.(claim.request) ?? null } catch { /* 持久状态不可用时按退场处理 */ }
+        if (persistedState === 'available' || persistedState === 'missing') {
+          queue.complete(claim)
+          logLibraryOperation('artwork', 'artwork.background.item', 'complete', { id: claim.id, code: 'RETIRED_PERSISTED', elapsedMs: performance.now() - began })
+        } else {
+          queue.retireJob(claim)
+          logLibraryOperation('artwork', 'artwork.background.item', 'skipped', { id: claim.id, code: 'RETIRED_STALE_JOB', elapsedMs: performance.now() - began })
+        }
+        return
+      }
       if (!aborted && code === 'SNAPSHOT_CHANGED') queue.dirtyDiscovery(datasetId, claim.request.rootId, options.readRevision())
       // 超过 5 次连续失败后指数退避（最长 6 小时），防止失效/损坏的旧专辑任务 100% CPU 死循环并饿死新曲库
       const retryDelayMs = aborted

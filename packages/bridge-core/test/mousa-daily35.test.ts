@@ -2363,3 +2363,114 @@ test('Case 28 (7.3.6 Non-Blocking Local Channel Previews): getLocalChannelPrevie
     store.close();
   }
 });
+
+test('Case 29 (7.6.5 Acoustic Index Cross-Machine Reuse): countUnindexedTracks & lookupByRelativePath match NFC/NFD paths and isolate CUE segments', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mousa-ac-rel-'));
+  try {
+    const version = 'v2-rel-test';
+    const bundleDir = path.join(dir, version);
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const dim = 16;
+    const N = 2;
+    fs.writeFileSync(path.join(bundleDir, 'embeddings_fp16.bin'), Buffer.alloc(N * dim * 2));
+    const acDb = new DatabaseSync(path.join(bundleDir, 'audio_features.v1.sqlite'));
+    acDb.exec(`
+      CREATE TABLE acoustic_tracks (
+        row_index INTEGER PRIMARY KEY,
+        source_entity_id TEXT NOT NULL,
+        recording_id TEXT NOT NULL,
+        work_key TEXT NOT NULL,
+        folded_work_key TEXT NOT NULL,
+        folded_artist_key TEXT NOT NULL,
+        local_track_id TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        is_cue_segment INTEGER NOT NULL,
+        cue_start_frame INTEGER,
+        cue_end_frame INTEGER,
+        cue_timebase_hz INTEGER,
+        title TEXT NOT NULL,
+        artists_json TEXT NOT NULL,
+        album TEXT,
+        year INTEGER,
+        duration_ms INTEGER,
+        audio_format TEXT,
+        edition_label TEXT,
+        label_hint TEXT,
+        relative_path TEXT NOT NULL,
+        primary_genre TEXT NOT NULL,
+        sub_genres_json TEXT NOT NULL,
+        vocal_type TEXT NOT NULL,
+        mood_tags_json TEXT NOT NULL,
+        genre_confidence REAL NOT NULL,
+        genre_sources_json TEXT NOT NULL,
+        sub_bass_30_60 REAL NOT NULL,
+        bass_60_120 REAL NOT NULL,
+        low_mid_120_250 REAL NOT NULL,
+        sustained_bass_vs_kick REAL NOT NULL,
+        dynamic_range_db REAL NOT NULL,
+        loudness_lufs REAL NOT NULL,
+        spectral_centroid_hz REAL NOT NULL,
+        vocal_ratio REAL NOT NULL,
+        harmonic_ratio REAL NOT NULL,
+        onset_density REAL NOT NULL,
+        stereo_width REAL NOT NULL
+      );
+    `);
+    const ins = acDb.prepare(`
+      INSERT INTO acoustic_tracks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `);
+    // Row 0: non-CUE track indexed on old Mac (M5 Ultra UUID, NFC Japanese path)
+    ins.run(
+      0, 'local:old-m5-tid-1', 'rec:1', 'wk:1', 'fwk:1', 'fak:1', 'old-m5-tid-1', 'old-m5-aid-1',
+      0, null, null, null, 'プラチナ', '["坂本真綾"]', '主題歌コレクション', 1999, 240000, 'FLAC', null, null,
+      '日韩/さくら/03. プラチナ.flac'.normalize('NFC'), 'j_pop', '[]', 'female_vocal', '[]', 0.9, '["clap"]',
+      0.1, 0.2, 0.2, 0.3, 10, -12, 2200, 0.7, 0.8, 0.4, 0.6,
+    );
+    // Row 1: CUE segment on old Mac
+    ins.run(
+      1, 'local:old-m5-cue-1', 'rec:2', 'wk:2', 'fwk:2', 'fak:2', 'old-m5-cue-1', 'old-m5-aid-2',
+      1, 0, 18000, 75, '第一首', '["王菲"]', '天空', 1994, 240000, 'WAV', null, null,
+      '王菲/天空/CDImage.wav', 'canto_pop', '[]', 'female_vocal', '[]', 0.9, '["clap"]',
+      0.1, 0.2, 0.2, 0.3, 10, -12, 2200, 0.7, 0.8, 0.4, 0.6,
+    );
+    acDb.close();
+    fs.writeFileSync(path.join(bundleDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, indexVersion: version, embeddingDim: dim, trackCount: N, cueTrackCount: 1 }));
+    fs.writeFileSync(path.join(dir, 'current.json'), JSON.stringify({ version, dir: version }));
+
+    // Build M2 Max collection.v1.sqlite with fresh UUIDs & NFD Japanese path
+    const colPath = path.join(dir, 'collection.v1.sqlite');
+    const colDb = new DatabaseSync(colPath);
+    colDb.exec(`
+      CREATE TABLE local_catalog_assets (id TEXT PRIMARY KEY, relative TEXT NOT NULL);
+      CREATE TABLE local_catalog_tracks (id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, data TEXT NOT NULL);
+    `);
+    // 1. Same non-CUE file with NFD path and NEW M2 Max UUID -> MUST be recognized as already indexed!
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?)').run('new-m2-aid-1', '日韩/さくら/03. プラチナ.flac'.normalize('NFD'));
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('new-m2-tid-1', 'new-m2-aid-1', JSON.stringify({ segment: null }));
+    // 2. Same CUE segment with matching frame boundaries -> MUST be recognized as already indexed!
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?)').run('new-m2-aid-2', '王菲/天空/CDImage.wav');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('new-m2-tid-2', 'new-m2-aid-2', JSON.stringify({ segment: { startFrame: 0, endFrameExclusive: 18000, timebaseHz: 75 } }));
+    // 3. Different CUE segment on SAME wav file -> MUST count as unindexed!
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('new-m2-tid-3', 'new-m2-aid-2', JSON.stringify({ segment: { startFrame: 18000, endFrameExclusive: 36000, timebaseHz: 75 } }));
+    // 4. Whole-disc non-CUE track on SAME wav file (which only had CUE row in acoustic_tracks) -> MUST count as unindexed!
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('new-m2-tid-4', 'new-m2-aid-2', JSON.stringify({ segment: null }));
+    // 5. Truly new track -> MUST count as unindexed!
+    colDb.prepare('INSERT INTO local_catalog_assets VALUES (?, ?)').run('new-m2-aid-5', '林俊杰/江南/01.flac');
+    colDb.prepare('INSERT INTO local_catalog_tracks VALUES (?, ?, ?)').run('new-m2-tid-5', 'new-m2-aid-5', JSON.stringify({ segment: null }));
+    colDb.close();
+
+    const audioIndex = new FileAudioIndexPort(dir);
+    try {
+      assert.equal(audioIndex.countUnindexedTracks(colPath), 3, '跨机 NFC/NFD 同路径非分轨与同边界 CUE 必须复用，不同分轨/整轨/新曲目计为待索引');
+      const byNfd = audioIndex.lookupByRelativePath('日韩/さくら/03. プラチナ.flac'.normalize('NFD'));
+      assert.equal(byNfd?.title, 'プラチナ');
+      const cueHit = audioIndex.lookupByRelativePath('王菲/天空/CDImage.wav', { startFrame: 0, endFrame: 18000, timebaseHz: 75 });
+      assert.equal(cueHit?.title, '第一首');
+      assert.equal(audioIndex.lookupByRelativePath('王菲/天空/CDImage.wav'), null, '仅有 CUE 分段记录时不得误命中整轨非分轨查询');
+    } finally {
+      audioIndex.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

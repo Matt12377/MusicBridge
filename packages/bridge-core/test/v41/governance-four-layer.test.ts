@@ -761,3 +761,85 @@ test('7.6.4 审计闭环：撤回中间批次、折叠修订、同名跨年代�
   });
   assert.equal(foldedDifferentEra.works.length, 2, '#15: 跨年代不同主艺人的同名专辑应保持 2 张独立作品');
 });
+
+test('7.6.5 收尾：最后 3 个 A01 连续曲序分拆目录（古典乐章交换/曹格书名号合作轨/日文主題歌简繁）全部在底层归并且不误并杂锦', () => {
+  // 1. 施特劳斯 HDTT：22 乐章错写入 ALBUM，TITLE 仅含 2 个作品名，艺人共享 Karajan 乐团前缀（前半加 Rostropovich 独奏者）
+  const straussDir = '原厂数码母带／古典乐7/理查德·施特劳斯／Richard Strauss/Also sprach Zarathustra, Op.30／24bit／96khz／hdtt';
+  const karajan = 'Herbert Von Karajan Conducts the Berlin Philharmonic Orchestra';
+  const karajanCello = `${karajan} M. Rostropovich (Cello)`;
+  const straussRows: ReleaseEvidence[] = [
+    ...Array.from({ length: 13 }, (_, i): ReleaseEvidence => [
+      `${straussDir}/${i + 1}-HVKDonQuixote${i + 1}.flac`,
+      `Don Quixote Movement ${i + 1}`,
+      karajanCello,
+      null,
+      i + 1,
+      null,
+      'Richard Strauss Don Quixote',
+      '[]',
+    ]),
+    ...Array.from({ length: 9 }, (_, i): ReleaseEvidence => [
+      `${straussDir}/${i + 14}-HVKAlsoSprach${i + 1}.flac`,
+      `Zarathustra Section ${i + 1}`,
+      karajan,
+      null,
+      i + 14,
+      null,
+      'Also sprach Zarathustra, Op. 30',
+      '[]',
+    ]),
+  ];
+  const straussPlan = inferDirectoryRelease(straussDir, straussRows);
+  assert.equal(straussPlan?.title, 'Also sprach Zarathustra, Op.30');
+  assert.equal(straussPlan?.owner, karajan);
+
+  // 2. 曹格《曹小格》：11 首 WAV，含 1 首合作轨「曹格, 吕婕菲」、1 首空标签、3 首误识别异艺人标签，文件 01..11 连序
+  const garyDir = '曹格/[Hires]曹格.2019 -《曹小格》【滚石】【WAV】（24Bit）';
+  const garyRows: ReleaseEvidence[] = [
+    [`${garyDir}/01. 慢动作.wav`, '白夜克拉克+', '张栋梁', null, null, null, '慢动作', '[]'],
+    [`${garyDir}/02. 寂寞寂寞不好.wav`, '寂寞寂寞不好', '曹格', null, null, null, '寂寞寂寞不好', '[]'],
+    [`${garyDir}/03. 文青.wav`, '曹小格 / Super Junior', '曹格', null, null, null, '文青', '[]'],
+    [`${garyDir}/04. 你的天堂.wav`, '曹小格SuperJunior', '曹格', null, null, null, '你的天堂', '[]'],
+    [`${garyDir}/05. Summer Holiday.wav`, '等你吃饭', '旅行团乐队', null, null, null, 'Summer Holiday', '[]'],
+    [`${garyDir}/06. 清醒装醉中.wav`, null, null, null, null, null, '清醒装醉中', '[]'],
+    [`${garyDir}/07. 好走不见.wav`, '曹小格SuperJunior', '曹格', null, null, null, '好走不见', '[]'],
+    [`${garyDir}/08. Hello.wav`, 'Hello!', '王杰', null, null, null, 'Hello', '[]'],
+    [`${garyDir}/09. 非你勿视.wav`, '曹小格SuperJunior', '曹格', null, null, null, '非你勿视', '[]'],
+    [`${garyDir}/10.  一路靠北.wav`, '曹小格SuperJunior', '曹格', null, null, null, '一路靠北', '[]'],
+    [`${garyDir}/11. 生日快乐2019(+吕程程).wav`, '曹小格SuperJunior', '曹格, 吕婕菲', null, null, null, '生日快乐2019', '[]'],
+  ];
+  const garyPlan = inferDirectoryRelease(garyDir, garyRows);
+  assert.equal(garyPlan?.title, '曹小格');
+  assert.equal(garyPlan?.owner, '曹格');
+
+  // 3. 百变小樱主题歌合辑：NFD 日文目录「主題歌コレクション」与曲目标签「主题歌コレクション」繁简差异
+  const sakuraDir = '[Hi-Res] カート\u3099キャフ\u309aターさくら 主題歌コレクション';
+  const sakuraAA = 'グミ、ANZA、坂本 真綾 他';
+  const sakuraRows: ReleaseEvidence[] = [
+    [`${sakuraDir}/01. Catch You Catch Me.flac`, 'カードキャプターさくら\u3000ソングコレクション 1998.4～1999.2', 'グミ', sakuraAA, 1, 1, 'Catch You Catch Me', '[]'],
+    [`${sakuraDir}/02. 扉をあけて.flac`, 'カードキャプターさくら 主题歌コレクション', 'ANZA', sakuraAA, 2, 1, '扉をあけて', '[]'],
+    [`${sakuraDir}/03. プラチナ.flac`, 'カードキャプターさくら 主题歌コレクション', '坂本真綾', sakuraAA, 3, 1, 'プラチナ', '[]'],
+    [`${sakuraDir}/04. 遠いこの街で.flac`, 'カードキャプターさくら 主题歌コレクション', '皆谷尚美', sakuraAA, 4, 1, '遠いこの街で', '[]'],
+    [`${sakuraDir}/05. 明日へのメロディー.flac`, 'カードキャプターさくら 主題歌コレクション', 'CHAKA', sakuraAA, 5, 1, '明日へのメロディー', '[]'],
+    [`${sakuraDir}/06. Groovy!.flac`, 'カードキャプターさくら 主题歌コレクション', '広瀬香美', sakuraAA, 6, 1, 'Groovy!', '[]'],
+    [`${sakuraDir}/07. Honey.flac`, 'Honey', 'CHIHIRO', sakuraAA, 7, 1, 'Honey', '[]'],
+    [`${sakuraDir}/08. FRUITS CANDY.flac`, 'カードキャプターさくら 主题歌コレクション', 'こじまめぐみ', sakuraAA, 8, 1, 'FRUITS CANDY', '[]'],
+    [`${sakuraDir}/09. おかしのうた.flac`, 'カードキャプターさくら 主题歌コレクション', '冬馬由美', sakuraAA, 9, 1, 'おかしのうた', '[]'],
+    [`${sakuraDir}/10. ありがとう.flac`, 'カードキャプターさくら\u3000ソングコレクション 1999.4～2001.2', '木之本\u3000桜（丹下\u3000桜）', sakuraAA, 10, 1, 'ありがとう', '[]'],
+    [`${sakuraDir}/11. 夜の歌.flac`, 'カードキャプターさくら 主题歌コレクション', '岩男潤子', sakuraAA, 11, 1, '夜の歌', '[]'],
+    [`${sakuraDir}/12. GET YOUR LOVE.flac`, 'カードキャプターさくら 主题歌コレクション', '丹下桜', sakuraAA, 12, 1, 'GET YOUR LOVE', '[]'],
+  ];
+  const sakuraPlan = inferDirectoryRelease(sakuraDir, sakuraRows);
+  assert.ok(sakuraPlan, '百变小樱主題歌コレクション应归并为单一发行');
+  assert.equal(sakuraPlan.owner, sakuraAA);
+
+  // 负向保护：无共享乐团前缀、不同作品名的混放目录绝不误并
+  const mixedDir = 'Classical/Mixed Pieces';
+  const mixedRows: ReleaseEvidence[] = [
+    [`${mixedDir}/01.flac`, 'Symphony No.1', 'Berlin Philharmonic', null, 1, null, 'Track A', '[]'],
+    [`${mixedDir}/02.flac`, 'Symphony No.2', 'Vienna Philharmonic', null, 2, null, 'Track B', '[]'],
+    [`${mixedDir}/03.flac`, 'Symphony No.3', 'London Symphony', null, 3, null, 'Track C', '[]'],
+    [`${mixedDir}/04.flac`, 'Symphony No.4', 'New York Philharmonic', null, 4, null, 'Track D', '[]'],
+  ];
+  assert.equal(inferDirectoryRelease(mixedDir, mixedRows), null, '多乐团混放目录绝不可误并');
+});

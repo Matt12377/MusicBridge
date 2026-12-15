@@ -746,3 +746,30 @@ test('普通重扫不清除长期不可读任务的退避，到期仍重验独�
   assert.equal(next.attempts,6)
   assert.equal(queue.complete(next),true)
 })
+
+test('7.6.5 退场机制：连续 12 次在线不可解析来源自动退场不无限重试，已有持久封面直接收口 complete，且不修改队列 schema', async t => {
+  const f = await fixture(t), queue = f.open(), albums = f.albums(2)
+  let now = 1_900_000_000_000
+  t.mock.method(Date, 'now', () => now)
+  const persisted = new Map<string, 'available' | 'missing'>([[albums[1]!.id, 'available']])
+  const run = scheduler(
+    t, queue, f, albums,
+    async value => ({ ...value, image: null, status: 'source-unavailable' }),
+    undefined,
+    value => persisted.get(value.albumKey) ?? null,
+  )
+  run.worker.start()
+  // Advance through 12 consecutive ONLINE attempts for both albums
+  for (let step = 0; step < 30; step++) {
+    await run.worker.runPending()
+    now += 7 * 3600_000
+  }
+  const state = queue.inspect(f.datasetId)
+  assert.equal(state.pending, 0, '连续 12 次在线 source-unavailable 后不应残留永久待重试僵尸任务')
+  assert.equal(state.complete, 1, '已有本地持久封面的专辑应直接收口 complete，无持久封面的多图歧义专辑应删除退场')
+  // 真实新来源重扫后，已退场专辑自动重新发现入队
+  albums[0] = { ...albums[0]!, revision: revision('after-rescan') }
+  queue.refreshRoot(f.datasetId, f.rootId, 'rescan-2:completed')
+  await run.worker.runPending()
+  assert.equal(queue.inspect(f.datasetId).pending >= 1, true, '新扫描后退场专辑应重新进入发现队列')
+})

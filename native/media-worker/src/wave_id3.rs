@@ -67,7 +67,7 @@ pub(super) fn read(reader: &mut RemoteReader<'_>, at: u64, size: usize, tags: &m
         if old || frame[9] == 0 {
             if include_pictures && matches!(id, b"APIC" | b"PIC") {
                 read_picture(reader, pos, len, tags, artwork, old)?;
-            } else if matches!(id, b"TIT2" | b"TT2" | b"TALB" | b"TAL" | b"TPE1" | b"TP1" | b"TPE2" | b"TP2" | b"TDRC" | b"TYER" | b"TYE" | b"TRCK" | b"TRK" | b"TPOS" | b"TPA") {
+            } else if matches!(id, b"TIT2" | b"TT2" | b"TALB" | b"TAL" | b"TPE1" | b"TP1" | b"TPE2" | b"TP2" | b"TDRC" | b"TYER" | b"TYE" | b"TRCK" | b"TRK" | b"TPOS" | b"TPA" | b"TCON" | b"TCO") {
                 if len > 2 * reader.budget.text_field_bytes + 3 { return Err(Failure("BUDGET_EXCEEDED")); }
                 let value = reader.range(pos, len)?;
                 apply_id3_text(id, &value, tags, reader)?;

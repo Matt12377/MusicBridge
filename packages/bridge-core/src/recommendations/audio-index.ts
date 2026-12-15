@@ -146,6 +146,10 @@ export interface AudioIndexPort {
   ): readonly AlbumLabelSiblingHit[];
   lookupTrackProfile?(ref: AudioSeedRef): AcousticTrackRecord | null;
   lookupBySourceEntityId?(sourceEntityId: string): AcousticTrackRecord | null;
+  lookupByRelativePath?(
+    relativePath: string,
+    cue?: { startFrame?: number | null; endFrame?: number | null; timebaseHz?: number | null },
+  ): AcousticTrackRecord | null;
   /** 交叉比对同作品的录音室副本时长，过滤错轨 CUE 导致的曲名与音频不符副本。 */
   isStudioDurationOutlier?(options: {
     title: string;
@@ -384,6 +388,9 @@ interface LoadedMetaBundle {
   /** Lazily built O(1) map for unindexed source_entity_id / local_track_id batch lookups. */
   sourceEntityRowMap: Map<string, number> | null;
   sourceEntityDirectLookups: number;
+  /** Lazily built O(1) NFC relative_path maps so cross-machine UUID migrations reuse existing CLAP vectors. */
+  relativePathRowMap: Map<string, number> | null;
+  cueRelativeRowMap: Map<string, number> | null;
   /** Bounded profile & anchor caches to avoid repeated SQLite lookups across heart seeds. */
   profileCache: Map<string, AcousticTrackRecord | null>;
   anchorCache: Map<string, ResolvedSeedMetaAnchor | null>;
@@ -769,6 +776,8 @@ export class FileAudioIndexPort implements AudioIndexPort {
         db: null,
         sourceEntityRowMap: null,
         sourceEntityDirectLookups: 0,
+        relativePathRowMap: null,
+        cueRelativeRowMap: null,
         profileCache: new Map(),
         anchorCache: new Map(),
         studioDurationsCache: new Map(),
@@ -839,15 +848,40 @@ export class FileAudioIndexPort implements AudioIndexPort {
       const existingSrc = new Set<string>();
       const existingTid = new Set<string>();
       const existingAid = new Set<string>();
+      const existingNonCueRel = new Set<string>();
+      const existingCueKeys = new Set<string>();
+      const makeCueKey = (rel: string, sf: number, ef: number | null | undefined, tb: number) =>
+        `${rel.normalize('NFC')}\0${sf}\0${ef ?? ''}\0${Math.round(tb)}`;
       if (b) {
         const acDb = this.ensureDb(b);
         const rows = acDb
-          .prepare('SELECT source_entity_id, local_track_id, asset_id, is_cue_segment FROM acoustic_tracks')
-          .all() as Array<{ source_entity_id?: string; local_track_id?: string; asset_id?: string; is_cue_segment?: number }>;
+          .prepare('SELECT source_entity_id, local_track_id, asset_id, is_cue_segment, relative_path, cue_start_frame, cue_end_frame, cue_timebase_hz FROM acoustic_tracks')
+          .all() as Array<{
+            source_entity_id?: string;
+            local_track_id?: string;
+            asset_id?: string;
+            is_cue_segment?: number;
+            relative_path?: string;
+            cue_start_frame?: number | null;
+            cue_end_frame?: number | null;
+            cue_timebase_hz?: number | null;
+          }>;
         for (const r of rows) {
           if (r.source_entity_id) existingSrc.add(r.source_entity_id);
           if (r.local_track_id) existingTid.add(r.local_track_id);
           if (r.asset_id && r.is_cue_segment === 0) existingAid.add(r.asset_id);
+          if (r.relative_path) {
+            if (r.is_cue_segment === 0) {
+              existingNonCueRel.add(r.relative_path.normalize('NFC'));
+            } else if (
+              r.is_cue_segment === 1
+              && typeof r.cue_start_frame === 'number'
+              && typeof r.cue_timebase_hz === 'number'
+              && r.cue_timebase_hz > 0
+            ) {
+              existingCueKeys.add(makeCueKey(r.relative_path, r.cue_start_frame, r.cue_end_frame, r.cue_timebase_hz));
+            }
+          }
         }
       }
       const colDb = new DatabaseSync(collectionDbPath, { readOnly: true });
@@ -862,7 +896,23 @@ export class FileAudioIndexPort implements AudioIndexPort {
           .all() as Array<{ tid: string; aid: string; rel: string; seg: unknown }>;
         for (const r of rows) {
           if (existingSrc.has(r.tid) || existingSrc.has(`local:${r.tid}`) || existingTid.has(r.tid)) continue;
-          if (r.seg == null && existingAid.has(r.aid)) continue;
+          if (r.seg == null) {
+            if (existingAid.has(r.aid)) continue;
+            if (r.rel && existingNonCueRel.has(r.rel.normalize('NFC'))) continue;
+          } else if (r.rel && existingCueKeys.size > 0 && typeof r.seg === 'string') {
+            try {
+              const segObj = JSON.parse(r.seg) as { startFrame?: number; endFrameExclusive?: number; endFrame?: number; timebaseHz?: number };
+              const sf = Number(segObj.startFrame);
+              const efRaw = segObj.endFrameExclusive ?? segObj.endFrame;
+              const ef = efRaw != null ? Number(efRaw) : null;
+              const tb = Number(segObj.timebaseHz);
+              if (Number.isFinite(sf) && Number.isFinite(tb) && tb > 0 && existingCueKeys.has(makeCueKey(r.rel, sf, Number.isFinite(ef as number) ? ef : null, tb))) {
+                continue;
+              }
+            } catch {
+              // ignore malformed segment JSON
+            }
+          }
           const dot = r.rel.lastIndexOf('.');
           const ext = dot >= 0 ? r.rel.slice(dot + 1).toLowerCase() : '';
           if (ext === 'iso' || ext === 'cue' || ext === 'rar' || ext === 'zip') continue;
@@ -1122,6 +1172,53 @@ export class FileAudioIndexPort implements AudioIndexPort {
       const rowIndex = map.get(sourceEntityId);
       found = rowIndex === undefined ? null : this.getRowByIndex(bundle, rowIndex);
     }
+    if (bundle.profileCache.size >= 4096) bundle.profileCache.clear();
+    bundle.profileCache.set(cacheKey, found);
+    return found;
+  }
+
+  private ensureRelativePathRowMaps(bundle: LoadedMetaBundle): { nonCue: Map<string, number>; cue: Map<string, number> } {
+    if (bundle.relativePathRowMap && bundle.cueRelativeRowMap) {
+      return { nonCue: bundle.relativePathRowMap, cue: bundle.cueRelativeRowMap };
+    }
+    const db = this.ensureDb(bundle);
+    const nonCue = new Map<string, number>();
+    const cue = new Map<string, number>();
+    for (const row of db.prepare('SELECT relative_path, is_cue_segment, cue_start_frame, cue_end_frame, cue_timebase_hz, row_index FROM acoustic_tracks').iterate()) {
+      const rel = typeof row.relative_path === 'string' ? row.relative_path : '';
+      if (!rel) continue;
+      const nfc = rel.normalize('NFC');
+      const rIdx = Number(row.row_index);
+      if (Number(row.is_cue_segment) === 0) {
+        if (!nonCue.has(nfc)) nonCue.set(nfc, rIdx);
+      } else if (typeof row.cue_start_frame === 'number' && typeof row.cue_timebase_hz === 'number' && row.cue_timebase_hz > 0) {
+        const key = `${nfc}\0${row.cue_start_frame}\0${row.cue_end_frame ?? ''}\0${Math.round(row.cue_timebase_hz)}`;
+        if (!cue.has(key)) cue.set(key, rIdx);
+      }
+    }
+    bundle.relativePathRowMap = nonCue;
+    bundle.cueRelativeRowMap = cue;
+    return { nonCue, cue };
+  }
+
+  lookupByRelativePath(
+    relativePath: string,
+    cue?: { startFrame?: number | null; endFrame?: number | null; timebaseHz?: number | null },
+  ): AcousticTrackRecord | null {
+    const bundle = this.ensureMetaLoaded();
+    if (!bundle || !relativePath) return null;
+    const nfc = relativePath.normalize('NFC');
+    const isCue = cue && typeof cue.startFrame === 'number' && typeof cue.timebaseHz === 'number' && cue.timebaseHz > 0;
+    const lookupKey = isCue
+      ? `${nfc}\0${cue.startFrame}\0${cue.endFrame ?? ''}\0${Math.round(cue.timebaseHz!)}`
+      : nfc;
+    const cacheKey = isCue ? `relcue:${lookupKey}` : `rel:${lookupKey}`;
+    if (bundle.profileCache.has(cacheKey)) {
+      return bundle.profileCache.get(cacheKey) ?? null;
+    }
+    const maps = this.ensureRelativePathRowMaps(bundle);
+    const rowIndex = isCue ? maps.cue.get(lookupKey) : maps.nonCue.get(lookupKey);
+    const found = rowIndex === undefined ? null : this.getRowByIndex(bundle, rowIndex);
     if (bundle.profileCache.size >= 4096) bundle.profileCache.clear();
     bundle.profileCache.set(cacheKey, found);
     return found;

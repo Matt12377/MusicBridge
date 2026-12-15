@@ -53,7 +53,18 @@ pub fn inspect(reader: &mut RemoteReader<'_>, dsd_enabled: bool, cue_enabled: bo
         if length > reader.budget.single_allocation_bytes { return Err(Failure("BUDGET_EXCEEDED")); }
         at = end(10, length as u64 + if first[3] == 4 && first[5] & 16 != 0 { 10 } else { 0 }, reader.size)?;
     }
-    let header = if at == 0 { first } else { reader.range(at, (reader.size - at).min(64) as usize)? };
+    let mut header = if at == 0 { first } else { reader.range(at, (reader.size - at).min(64) as usize)? };
+    // 部分 MP3 在 ID3v2 标签与首个 MPEG 帧同步字之间包含合法 0x00 填充；有界跳过最多 4 KiB 纯零字节。
+    if at > 0 && header.first() == Some(&0) {
+        let probe_len = (reader.size - at).min(4096) as usize;
+        let probe = reader.range(at, probe_len)?;
+        if let Some(offset) = probe.iter().position(|&b| b != 0) {
+            if probe.get(offset) == Some(&255) && probe.get(offset + 1).is_some_and(|&b| b & 224 == 224) {
+                at += offset as u64;
+                header = reader.range(at, (reader.size - at).min(64) as usize)?;
+            }
+        }
+    }
     if header.starts_with(b"DSD ") || header.starts_with(b"FRM8") {
         if !artwork && !dsd_enabled { return Err(Failure("UNSUPPORTED")); }
         return dsd(reader);
@@ -432,10 +443,10 @@ fn dsd(reader: &mut RemoteReader<'_>) -> Result<Container> {
         let layout = [0,1,2,3,4,4,5,6].get(kind as usize).copied().ok_or(Failure("UNSUPPORTED"))?;
         if layout == 0 || layout != channels { return Err(Failure("PARSE_FAILED")); }
         let packing = le32(&h, 60); let samples = le64(&h, 64); let block = le32(&h, 72);
-        if ![1,8].contains(&packing) || samples < 8 || samples > 9_007_199_254_740_991 || samples % 8 != 0 { return Err(Failure("UNSUPPORTED")); }
+        if ![1,8].contains(&packing) || samples < 8 || samples > 9_007_199_254_740_991 { return Err(Failure("UNSUPPORTED")); }
         if block != 4096 || le32(&h, 76) != 0 || &h[80..84] != b"data" { return Err(Failure("PARSE_FAILED")); }
         let data_bytes = le64(&h, 84).checked_sub(12).ok_or(Failure("PARSE_FAILED"))?;
-        let expected = (samples / 8).div_ceil(u64::from(block)).checked_mul(u64::from(block)).and_then(|n| n.checked_mul(u64::from(channels))).ok_or(Failure("PARSE_FAILED"))?;
+        let expected = samples.div_ceil(8).div_ceil(u64::from(block)).checked_mul(u64::from(block)).and_then(|n| n.checked_mul(u64::from(channels))).ok_or(Failure("PARSE_FAILED"))?;
         if data_bytes != expected { return Err(Failure("PARSE_FAILED")); }
         let data_end = end(92, data_bytes, reader.size)?; let metadata = le64(&h, 20); let mut ranges = vec![];
         if metadata == 0 { if data_end != reader.size { return Err(Failure("PARSE_FAILED")); } }

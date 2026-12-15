@@ -53,6 +53,11 @@ test('MBM003 DSF完整边界：截尾、假长度、sample/payload及尾部ID3�
   const reserved=copy(base);reserved.writeUInt32LE(1,76);await rejected(reserved);
   const withTag=Buffer.concat([base,Buffer.from([73,68,51,3,0,0,0,0,0,0])]);withTag.writeBigUInt64LE(BigInt(withTag.length),12);withTag.writeBigUInt64LE(BigInt(base.length),20);
   assert.equal((await inspect(withTag)).facts.dataBytes,8192);
+  // Sony DSF v1.01 允许单声道 1-bit 样本数非 8 的整数倍（末字节以 0 填充至 4096 字节块边界）
+  const oddSamples = copy(base); oddSamples.writeBigUInt64LE(32_765n, 64);
+  const oddResult = await inspect(oddSamples);
+  assert.equal(oddResult.facts.oneBitSamples, 32_765);
+  assert.equal(oddResult.facts.dataBytes, 8192);
 });
 test('MBM003 DFF闭合：DST、重复属性、错FORM/required chunk和padding拒绝',async () => {
   const base=await readFile(new URL('synthetic-balanced-dsd64.dff',fixtures));

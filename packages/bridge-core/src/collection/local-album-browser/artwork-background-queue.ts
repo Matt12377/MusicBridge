@@ -191,6 +191,10 @@ export function createLocalAlbumArtworkQueue(options: { filePath: string }) {
     complete(claim: ArtworkBackgroundClaim): boolean {
       return Number(connection().prepare("UPDATE artwork_queue_jobs SET state='complete',token=NULL,request=json_remove(request,'$.refresh') WHERE id=? AND token=? AND state='running'").run(claim.id, claim.token).changes) === 1
     },
+    /** 退场已从目录结构消失或连续在线重试超限的封面任务；不改变 schema，也不伪装为 complete 触发对账复活。 */
+    retireJob(claim: ArtworkBackgroundClaim): boolean {
+      return Number(connection().prepare("DELETE FROM artwork_queue_jobs WHERE id=? AND token=? AND state='running'").run(claim.id, claim.token).changes) === 1
+    },
     retry(claim: ArtworkBackgroundClaim, notBeforeMs: number, options?: { countFailure?: boolean }): boolean {
       if (!Number.isSafeInteger(notBeforeMs) || notBeforeMs < 0) throw new LocalAlbumArtworkQueueError()
       // AR01: 用户暂停/前台抢占取消回退时撤回本次领取的 attempts+1，避免暂停累加触发真实来源不可读的 120s 指数退避

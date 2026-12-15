@@ -1086,6 +1086,14 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
     var existingSourceIds = Set<String>()
     var existingLocalTrackIds = Set<String>()
     var existingAssetIds = Set<String>()
+    var existingNonCueRelPaths = Set<String>()
+    var existingCueRelKeys = Set<String>()
+
+    func makeCueRelKey(_ rel: String, _ startFrame: Int64, _ endFrame: Int64?, _ timebaseHz: Int) -> String {
+        let nfc = rel.precomposedStringWithCanonicalMapping
+        let efStr = endFrame.map(String.init) ?? ""
+        return "\(nfc)\u{0}\(startFrame)\u{0}\(efStr)\u{0}\(timebaseHz)"
+    }
 
     if let pData = try? Data(contentsOf: pointerPath),
        let pJson = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
@@ -1098,7 +1106,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
             var db: OpaquePointer?
             if sqlite3_open_v2(dbFile.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK {
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, "SELECT source_entity_id, local_track_id, asset_id, is_cue_segment FROM acoustic_tracks", -1, &stmt, nil) == SQLITE_OK {
+                if sqlite3_prepare_v2(db, "SELECT source_entity_id, local_track_id, asset_id, is_cue_segment, relative_path, cue_start_frame, cue_end_frame, cue_timebase_hz FROM acoustic_tracks", -1, &stmt, nil) == SQLITE_OK {
                     while sqlite3_step(stmt) == SQLITE_ROW {
                         if let cStr = sqlite3_column_text(stmt, 0) {
                             existingSourceIds.insert(String(cString: cStr))
@@ -1106,10 +1114,26 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                         if let lStr = sqlite3_column_text(stmt, 1) {
                             existingLocalTrackIds.insert(String(cString: lStr))
                         }
-                        if let aStr = sqlite3_column_text(stmt, 2), sqlite3_column_int(stmt, 3) == 0 {
+                        let isCue = sqlite3_column_int(stmt, 3) == 1
+                        if let aStr = sqlite3_column_text(stmt, 2), !isCue {
                             existingAssetIds.insert(String(cString: aStr))
                         }
-                        if sqlite3_column_int(stmt, 3) == 1 { existingCueCount += 1 }
+                        if let rStr = sqlite3_column_text(stmt, 4) {
+                            let relPath = String(cString: rStr)
+                            if !relPath.isEmpty {
+                                if !isCue {
+                                    existingNonCueRelPaths.insert(relPath.precomposedStringWithCanonicalMapping)
+                                } else if sqlite3_column_type(stmt, 5) == SQLITE_INTEGER && sqlite3_column_type(stmt, 7) == SQLITE_INTEGER {
+                                    let sf = sqlite3_column_int64(stmt, 5)
+                                    let ef: Int64? = sqlite3_column_type(stmt, 6) == SQLITE_INTEGER ? sqlite3_column_int64(stmt, 6) : nil
+                                    let tb = Int(sqlite3_column_int(stmt, 7))
+                                    if tb > 0 {
+                                        existingCueRelKeys.insert(makeCueRelKey(relPath, sf, ef, tb))
+                                    }
+                                }
+                            }
+                        }
+                        if isCue { existingCueCount += 1 }
                         existingTrackCount += 1
                     }
                 }
@@ -1231,7 +1255,7 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
             let isSegment = segJsonStr != nil && !segJsonStr!.isEmpty
             let srcId = "local:\(tid)"
             if existingSourceIds.contains(srcId) || existingSourceIds.contains(tid) || existingLocalTrackIds.contains(tid) { continue }
-            if !isSegment && existingAssetIds.contains(aid) { continue }
+            if !isSegment && (existingAssetIds.contains(aid) || (!rel.isEmpty && existingNonCueRelPaths.contains(rel.precomposedStringWithCanonicalMapping))) { continue }
             let ext = URL(fileURLWithPath: rel).pathExtension.lowercased()
             if ext == "iso" || ext == "cue" || ext == "rar" || ext == "zip" { continue }
             guard let authRoot = roots[rid] else { continue }
@@ -1271,6 +1295,10 @@ func runIncrementalIndex(dataDir: URL, modelDir: URL, decoders: AudioDecoderPath
                         segDurationSec = Double(d) / 1000.0
                     }
                 }
+            }
+            if resolvedIsCueSegment, let sfVal = cueStartFrame, let tbVal = cueTimebaseHz, tbVal > 0,
+               existingCueRelKeys.contains(makeCueRelKey(rel, sfVal, cueEndFrame, tbVal)) {
+                continue
             }
 
             let fmt = ext.uppercased()
