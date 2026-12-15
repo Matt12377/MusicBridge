@@ -208,6 +208,30 @@ const newAliasInput = ref('')
 const newCanonicalInput = ref('')
 const aliasFilter = ref('')
 const topRef = ref<HTMLElement | null>(null)
+// 弹窗单独传送至 body，原页面不是它的 DOM 祖先。只聚焦本弹窗，关闭时还原入口。
+const dialogClose = ref<HTMLButtonElement | null>(null)
+watch(dialogClose, (button, _, onCleanup) => {
+  if (!button) return
+  const opener = document.activeElement
+  button.focus({ preventScroll: true })
+  onCleanup(() => {
+    if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true })
+  })
+}, { flush: 'post' })
+
+function keepDialogFocus(event: KeyboardEvent): void {
+  if (event.key !== 'Tab' || !(event.currentTarget instanceof HTMLElement)) return
+  const candidates = [...event.currentTarget.querySelectorAll<HTMLElement>(
+    'button:enabled,input:enabled,textarea:enabled,select:enabled,summary,a[href],[tabindex="0"]',
+  )].filter(item => item.tabIndex >= 0 && item.getClientRects().length > 0)
+  const first = candidates[0], last = candidates.at(-1)
+  if (!first || !last) return
+  if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+    event.preventDefault()
+    const target = event.shiftKey ? last : first
+    target.focus()
+  }
+}
 const detailPanelRef = ref<HTMLElement | null>(null)
 const detailPulse = ref(false)
 let detailPulseTimer: ReturnType<typeof setTimeout> | null = null
@@ -446,7 +470,23 @@ let initialManualEditDraft = {
   role: 'playable_track' as LibraryGovernanceTrackRole,
 }
 
+const confirmDiscard = ref(false)
+const keepEditing = ref<HTMLButtonElement | null>(null)
+function requestManualClose(): void {
+  if (props.manualEditSaving || !props.manualEditTarget) return
+  const old = initialManualEditDraft
+  const group = corrections?.groups.value.get(editAlbumContext.value?.id ?? '') ?? ''
+  if (editTitle.value !== old.title || editArtist.value !== old.artist || editAlbum.value !== old.album ||
+    editYear.value !== old.year || editEditionLabel.value !== old.editionLabel ||
+    editGenre.value !== old.genre || editRole.value !== old.role || groupName.value !== group) {
+    confirmDiscard.value = true
+    void nextTick(() => keepEditing.value?.focus())
+    return
+  }
+  emit('close-manual-edit')
+}
 watch(() => props.manualEditTarget, item => {
+  confirmDiscard.value = false
   if (!item) return
   groupName.value=corrections?.groups.value.get(editAlbumContext.value?.id??'')??''
   confirmHide.value=false
@@ -1330,10 +1370,7 @@ async function startOrStopAutoPipeline(): Promise<void> {
 }
 
 onMounted(() => {
-  if (props.quickMode) {
-    void nextTick(() => topRef.value?.querySelector<HTMLButtonElement>('[role=dialog] button:not(:disabled)')?.focus())
-    return
-  }
+  if (props.quickMode) return
   if (!props.health && !props.healthLoading) {
     emit('refresh')
   }
@@ -2395,7 +2432,7 @@ onMounted(() => {
       role="dialog"
       aria-modal="true"
       @click.self="emit('close-cover-picker')"
-      tabindex="-1" @keydown.esc.prevent.stop="emit('close-cover-picker')"
+      tabindex="-1" @keydown="keepDialogFocus" @keydown.esc.prevent.stop="emit('close-cover-picker')"
       @paste="handleCoverPaste"
     >
       <div class="gov-modal is-wide">
@@ -2414,7 +2451,7 @@ onMounted(() => {
             >
               Finder 打开目录
             </button>
-            <button type="button" class="gov-btn-ghost" @click="emit('close-cover-picker')">关闭</button>
+            <button ref="dialogClose" type="button" class="gov-btn-ghost" @click="emit('close-cover-picker')">关闭</button>
           </div>
         </header>
 
@@ -2854,7 +2891,7 @@ onMounted(() => {
     </div>
 
     <!-- 弹窗 7：单条手工编辑曲目标签 -->
-    <div v-if="manualEditTarget" @keydown.esc.stop.prevent="emit('close-manual-edit')" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-manual-edit')">
+    <div v-if="manualEditTarget" @keydown="keepDialogFocus" @keydown.esc.stop.prevent="requestManualClose" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="requestManualClose">
       <div class="gov-modal">
         <header class="gov-modal-head">
           <div>
@@ -2862,9 +2899,14 @@ onMounted(() => {
             <h3>{{ editAlbumContext?'整理专辑信息':'编辑曲目标签' }}</h3>
             <p class="gov-modal-desc">{{ manualEditTarget.relativePath }}</p>
           </div>
-          <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="emit('close-manual-edit')">关闭</button>
+          <button ref="dialogClose" type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="requestManualClose">关闭</button>
         </header>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
+        <div v-if="confirmDiscard" class="manual-tabs" role="alert">
+          有修改尚未保存。
+          <button ref="keepEditing" type="button" class="gov-btn-subtle" @click="confirmDiscard=false; dialogClose?.focus()">继续编辑</button>
+          <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="emit('close-manual-edit')">放弃修改并关闭</button>
+        </div>
         <form class="gov-edit-form manual-fields" @submit.prevent="submitManualEdit">
           <details v-if="editAlbumContext && corrections">
             <summary>合并 / 拆分版本 · {{ groupName==='@solo'?'独立展示':groupName||'自动分组' }}</summary>
@@ -2926,7 +2968,7 @@ onMounted(() => {
           </label>
           <label class="gov-overwrite-toggle"><input v-model="syncTags" type="checkbox" :disabled="!sourceEnabled||manualEditSaving" /> 同步写回当前单曲标准标签（WAV / FLAC）· {{ writeHint }}</label>
           <footer class="gov-modal-foot">
-            <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="emit('close-manual-edit')">取消</button>
+            <button type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="requestManualClose">取消</button>
             <button type="submit" class="gov-btn-primary" :disabled="manualEditSaving">
               {{ manualEditSaving ? '正在保存…' : syncTags ? '保存并同步本曲' : '保存修改（可撤回）' }}
             </button>
