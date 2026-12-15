@@ -466,6 +466,7 @@ contextBridge.exposeInMainWorld(
     },
     {
       getHealth: (request) => invokePerformance('libraryGovernance:get-health', request ?? {}),
+      manualAction: request => invokePerformance('libraryGovernance:manual-action', request),
       listIssues: (request) => invokePerformance('libraryGovernance:list-issues', request),
       previewFix: (request) => invokePerformance('libraryGovernance:preview-fix', request),
       applyFix: (request) => invokePerformance('libraryGovernance:apply-fix', request),

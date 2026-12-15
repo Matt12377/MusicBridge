@@ -82,6 +82,7 @@ import type {
 
 export interface LibraryGovernancePublicApi {
   getHealth: (request?: LibraryGovernanceCommandPayloads['libraryGovernance.getHealth']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.getHealth']>
+  manualAction: (request: LibraryGovernanceCommandPayloads['libraryGovernance.manualAction']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.manualAction']>
   listIssues: (request: LibraryGovernanceCommandPayloads['libraryGovernance.listIssues']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.listIssues']>
   previewFix: (request: LibraryGovernanceCommandPayloads['libraryGovernance.previewFix']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.previewFix']>
   applyFix: (request: LibraryGovernanceCommandPayloads['libraryGovernance.applyFix']) => Promise<LibraryGovernanceCommandResults['libraryGovernance.applyFix']>

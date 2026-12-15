@@ -2353,6 +2353,9 @@ function registerIpcHandlers(
       })
     }),
   )
+  registerPerformanceHandler('libraryGovernance:manual-action', (event, payload: unknown) =>
+    invokeCore(event, () => supervisor.request('libraryGovernance.manualAction', payload as import('@music-bridge/contracts').LibraryManualAction)),
+  )
   registerPerformanceHandler('libraryGovernance:list-issues', (event, payload: unknown) =>
     invokeCore(event, () => supervisor.request('libraryGovernance.listIssues', payload as import('@music-bridge/contracts').LibraryGovernanceCommandPayloads['libraryGovernance.listIssues'])),
   )

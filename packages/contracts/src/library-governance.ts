@@ -443,7 +443,25 @@ export interface LibraryGovernanceSnapshotSyncResult {
   timestamp: number;
 }
 
+export type LibraryManualAction =
+  | { action: 'settings' }
+  | { action: 'inspect' | 'hide' | 'unhide'; trackId: string }
+  | { action: 'group'; albumId: string; group: string }
+  | { action: 'review'; bucket: LibraryGovernanceBucket; issueId: string; state: 'verified' | 'ignore' | 'clear' }
+  | { action: 'write'; trackId: string; field: 'lyrics' | 'tags'; confirmed: true }
+  | { action: 'write'; rootId: string; relativeDir: string; field: 'cover'; confirmed: true };
+
+export interface LibraryManualStatus {
+  enabled: boolean;
+  item?: LibraryGovernanceIssueItem;
+  chinese?: boolean;
+  groups?: [string,string][];
+  reviews?: [string,string][];
+  hidden?: [string,string][];
+}
+
 export const LIBRARY_GOVERNANCE_COMMANDS = [
+  'libraryGovernance.manualAction',
   'libraryGovernance.getHealth',
   'libraryGovernance.listIssues',
   'libraryGovernance.previewFix',
@@ -601,6 +619,7 @@ export interface LibraryGovernanceSacdExtractJobStatus {
 }
 
 export interface LibraryGovernanceCommandPayloads {
+  'libraryGovernance.manualAction': LibraryManualAction;
   'libraryGovernance.getHealth': { refresh?: boolean };
   'libraryGovernance.listIssues': {
     bucket: LibraryGovernanceBucket;
@@ -651,6 +670,7 @@ export interface LibraryGovernanceCommandPayloads {
   'libraryGovernance.setTrackRole': { trackId: string; role: LibraryGovernanceTrackRole };
   'libraryGovernance.updateTrackMetadata': {
     trackId: string;
+    albumTrackIds?: readonly string[];
     title?: string;
     artist?: string;
     album?: string;
@@ -745,6 +765,7 @@ export interface LibraryGovernanceCommandPayloads {
 }
 
 export interface LibraryGovernanceCommandResults {
+  'libraryGovernance.manualAction': LibraryManualStatus;
   'libraryGovernance.getHealth': LibraryGovernanceHealthReport;
   'libraryGovernance.listIssues': LibraryGovernanceIssuePage;
   'libraryGovernance.previewFix': LibraryGovernanceFixPreview;
@@ -864,6 +885,24 @@ export function isLibraryGovernanceCommand(command: string): command is LibraryG
 export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceCommand, payload: unknown): boolean {
   if (!isPlainRecord(payload)) return false;
   switch (command) {
+    case 'libraryGovernance.manualAction': {
+      const keys = (...allowed: string[]) => Object.keys(payload).every(k=>k==='action'||allowed.includes(k));
+      const id = (v: unknown) => isNonEmptyString(v, 512) && !/[\u0000-\u001f]/u.test(String(v));
+      switch (payload.action) {
+        case 'settings': return keys();
+        case 'inspect': case 'hide': case 'unhide': return keys('trackId') && id(payload.trackId);
+        case 'group': return keys('albumId','group') && id(payload.albumId) && typeof payload.group==='string' && payload.group.length<=160 && !/[\u0000-\u001f]/u.test(payload.group);
+        case 'review': return keys('bucket','issueId','state') && isLibraryGovernanceBucket(payload.bucket) && isNonEmptyString(payload.issueId,4096)
+          && (payload.state==='verified'||payload.state==='ignore'||payload.state==='clear');
+        case 'write':
+          if (payload.confirmed !== true) return false;
+          if (payload.field==='cover') return keys('confirmed','field','rootId','relativeDir') && id(payload.rootId)
+            && isNonEmptyString(payload.relativeDir,2048) && !/[\u0000-\u001f\\]/u.test(String(payload.relativeDir))
+            && !String(payload.relativeDir).split('/').some(s=> !s || s==='.' || s==='..');
+          return keys('confirmed','field','trackId') && id(payload.trackId) && (payload.field==='lyrics'||payload.field==='tags');
+        default: return false;
+      }
+    }
     case 'libraryGovernance.getHealth':
       return payload.refresh === undefined || typeof payload.refresh === 'boolean';
     case 'libraryGovernance.listIssues':
@@ -924,6 +963,9 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
       return isNonEmptyString(payload.trackId, 256) && isLibraryGovernanceTrackRole(payload.role);
     case 'libraryGovernance.updateTrackMetadata':
       return isNonEmptyString(payload.trackId, 256)
+        && (payload.albumTrackIds === undefined || (Array.isArray(payload.albumTrackIds)
+          && payload.albumTrackIds.length <= 1000 && payload.albumTrackIds.includes(payload.trackId)
+          && payload.albumTrackIds.every(id => isNonEmptyString(id, 256))))
         && isOptionalString(payload.title, 300)
         && isOptionalString(payload.artist, 200)
         && isOptionalString(payload.album, 300)
@@ -1036,6 +1078,10 @@ export function isLibraryGovernanceCommandPayload(command: LibraryGovernanceComm
 export function isLibraryGovernanceCommandResult(command: LibraryGovernanceCommand, value: unknown): boolean {
   if (!isPlainRecord(value)) return false;
   switch (command) {
+    case 'libraryGovernance.manualAction':
+      return typeof value.enabled === 'boolean'
+        && (value.item === undefined || (isPlainRecord(value.item) && isNonEmptyString(value.item.trackId,512) && typeof value.item.relativePath==='string'))
+        && [value.groups,value.reviews,value.hidden].every(list=>list===undefined || (Array.isArray(list) && list.every(pair=>Array.isArray(pair) && pair.length===2 && pair.every(s=>typeof s==='string'))));
     case 'libraryGovernance.getHealth':
       return typeof value.healthScore === 'number'
         && typeof value.totalTracks === 'number'
