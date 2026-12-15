@@ -7,6 +7,7 @@ import { key, requireGate } from './rules.js'
 import { coverHealth } from './album.js'
 import { ingestCategories } from '../../shared/ingest.js'
 import { MOUNT, LIBRARY } from './storage.js'
+import { offerIngestOrder, validAlbumPath } from '../../../../../packages/bridge-core/src/collection/ingest-priority.js'
 
 function near(a:string,b:string):boolean {
   if (a===b || Math.min(a.length,b.length)<3 || Math.abs(a.length-b.length)>1)return false
@@ -37,7 +38,7 @@ async function fetchCover(href:string) {
   } finally {await reader.cancel().catch(()=>undefined)}
 }
 
-export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>):IngestPorts {
+export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>,directory?:string):IngestPorts {
   const dataset=async()=>(await core.request('commandOutbox.context',{})).datasetId
   const lyrics=new MultiSourceLyricsResolver(fetch)
   async function root(id:string,dir:string){
@@ -55,9 +56,13 @@ export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>):IngestPo
   return {
     dataset,
     async assertActive(id,dir){return (await root(id,dir)).authority},
-    async scan(id,dir,expected,commandId){
+    async scan(id,dir,expected,commandId,album){
       const {target,authority}=await root(id,dir)
       requireGate(expected===authority,'入库目标已变化，请核对原音乐库。')
+      requireGate(validAlbumPath(album),'扫描的目标专辑路径无效。')
+      // 私有排序提示不能取代授权。即使提示写入失败，原增量扫描仍然覆盖这张专辑。
+      if(directory)await offerIngestOrder(directory,{commandId,datasetId:id,libraryRootId:target.id,sourceRootId:target.sourceRootId,
+        rootRevision:target.revision,rootPath:dir},album).catch(()=>false)
       const job=await core.request('localScan.start',{commandId,libraryRootId:target.id,expectedRootRevision:target.revision},id)
       requireGate(job?.jobId && job.datasetId===id && job.libraryRootId===target.id && job.sourceRootId===target.sourceRootId
         && job.rootRevision===target.revision && ['pending','running','completed'].includes(job.phase),'增量扫描尚未确认。')

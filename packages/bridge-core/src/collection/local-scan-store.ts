@@ -6,6 +6,7 @@ import { beginLocalAlbumScanDelta, recordLocalAlbumScanWrites, recordLocalAlbumS
 import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import * as dto from '@music-bridge/contracts';
+import { isIngestCommand } from './ingest-priority.js';
 import type { MetadataTechnical, MetadataCoverEvidence, MetadataReadEvidence } from '../library/metadata-reader-types.js';
 import { LocalCatalogBudgetError, copyLocalAuditSnapshotData, hasCurrentCatalogIntegrityCheck, sourceWritesProjectionForDatabase, relocationProjectionForDatabase, lyricsPhysicalPublicationsForDatabase } from './local-catalog-audit-state.js';
 import { currentLocalAuditWritePoint, publishLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
@@ -1395,6 +1396,19 @@ export function createLocalScanStore(access: ScanAccess) {
         if(checkpointRef===null)return true;
         const row=db.prepare('SELECT b.request FROM local_scan_checkpoints c JOIN local_scan_batches b ON b.id=c.batch_id WHERE c.id=? AND c.job_id=?').get(checkpointRef,jobId);
         if(!row)return corrupt();return parse(row.request,isScanPreparedBatch).kind!=='cue-sidecars-v1';
+      });
+    },
+    /** 仅在恢复扫描时读取原始命令与首批游标，避免同一发行在完整根遍历时重复提交。 */
+    privateIngestResume(jobId: string): { commandId:string; first:string[] } | null {
+      if (!dto.isCollectionId(jobId)) return null;
+      return access.read(db=>{
+        const row=db.prepare("SELECT command_id FROM local_scan_receipts WHERE job_id=? AND operation='start' LIMIT 1").get(jobId);
+        if(!row||typeof row.command_id!=='string'||!isIngestCommand(row.command_id))return null;
+        const first=db.prepare("SELECT request FROM local_scan_receipts WHERE job_id=? AND operation='discover' ORDER BY rowid LIMIT 1").get(jobId);
+        if(!first)return {commandId:row.command_id,first:[]};
+        const saved=parse(first.request,(v):v is Row & {commandId:string;jobId:string}=>isScanReceiptRequest('discover',v)).discovery as ScanDiscovery;
+        if(saved.checkpointBefore!==null||saved.cueMode||saved.jobId!==jobId)return null;
+        return {commandId:row.command_id,first:saved.entries[0]?.frontier??[]};
       });
     },
     receipt(commandId: string): dto.LocalScanReceipt | null {

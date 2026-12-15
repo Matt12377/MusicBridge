@@ -2,6 +2,7 @@ import path from 'node:path'
 import { constants } from 'node:fs'
 import { copyFile, lstat, mkdir, readdir, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { ingestCommandId } from '../../../../../packages/bridge-core/src/collection/ingest-priority.js'
 import type { IngestOptions, IngestDecision, IngestReport, Category } from '../../shared/ingest.js'
 import { ingestCategories } from '../../shared/ingest.js'
 import { getRustMediaWorkerPool } from '../../../../../packages/bridge-core/src/library/rust-media-worker.js'
@@ -16,7 +17,7 @@ export interface IngestPorts {
   lookup(dataset:string,options:IngestOptions):Promise<{editions:string[];artists:string[]}>
   lyrics(tags:Tags,duration:number):Promise<Buffer|undefined>
   cover(o:IngestOptions):Promise<Buffer|undefined>
-  scan(dataset:string,root:string,authority:string,commandId:string):Promise<void>
+  scan(dataset:string,root:string,authority:string,commandId:string,album:string):Promise<void>
 }
 interface Session {
   id:string
@@ -34,7 +35,7 @@ export class IngestService {
   private folders=new Map<string,string>()
   private busy=false
   private state=''
-  private retry?:{dataset:string;root:string;authority:string;commandId:string}
+  private retry?:{dataset:string;root:string;authority:string;commandId:string;album:string}
   constructor(private ports:IngestPorts,private mount=MOUNT){}
   progress(){return this.state}
   pendingScan(){return Boolean(this.retry)}
@@ -231,7 +232,7 @@ export class IngestService {
       requireGate(path.dirname(target)===parent,'目标目录异常。')
       await publish({mount:this.mount,source:scope.original.files,staged:files,target,fromInbox:scope.fromInbox,proof,check})
       this.current=undefined
-      this.retry={dataset:scope.dataset,root,authority,commandId:randomUUID()}
+      this.retry={dataset:scope.dataset,root,authority,commandId:ingestCommandId(),album:path.relative(root,target)}
       this.state='启动目标音乐库增量扫描'
       return {target:report.target,scanned:await this.startScan()}
     })
@@ -240,7 +241,7 @@ export class IngestService {
     const request=this.retry
     if(!request)return false
     try {
-      await this.ports.scan(request.dataset,request.root,request.authority,request.commandId)
+      await this.ports.scan(request.dataset,request.root,request.authority,request.commandId,request.album)
       this.retry=undefined
       return true
     }catch{return false}

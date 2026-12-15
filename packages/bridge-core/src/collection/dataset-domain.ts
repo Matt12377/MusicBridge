@@ -17,6 +17,7 @@ import { isMobileOwnerPrivateRequest } from '../mobile/owner-protocol.js';
 import {materializeMBEdition,materializeLocalAlbumQueue,materializeLocalSearchQueue} from './mb-queue-materializer.js';
 import { createLocalArtistSearchService, LocalArtistSearchError } from './local-artist-search.js';
 import { isProductionIngestOwner, runIngestOnce } from './library-ingest-once.js';
+import { readIngestOrder } from './ingest-priority.js';
 import { createArtistMetadataBackfillCoordinator, type ArtistMetadataBackfillCoordinator } from './local-artist-metadata-backfill.js';
 import { createLocalSourceTickets } from './local-source-tickets.js';
 import {createLocalRelocationCoordinator} from './local-relocation-coordinator.js';
@@ -306,12 +307,22 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   const localTickets = createLocalSourceTickets(collection, options.localSourceEpoch ?? randomUUID(), identity.datasetId, () => { assertOpen(); if (!scanBootReady) throw new Error('本地事实Owner尚未boot。'); }, privateLyrics);
   const localScan=createLocalScanCoordinator({repository:collection,datasetId:identity.datasetId,assertCurrent:assertDataset,dsdMetadataEnabled:mobilePreparedCache?.qualified === true,cueInputMetadataEnabled:options.localWorkbenchNative?.cue !== null && options.localWorkbenchNative?.cue !== undefined,assertReady:()=>{if(!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE','扫描owner尚未commitBoot。');},
     ...(options.localScanReadProfile ? {localScanReadProfile:options.localScanReadProfile}:{}),
+    ...(options.governanceDbPath&&options.collectionDatasetIdentity&&!test&&isProductionIngestOwner(path.dirname(options.governanceDbPath))?
+      {readIngestOrder:async scope=>{
+        assertOpen();
+        const root=collection.localCatalog.root(scope.libraryRootId);
+        const binding=collection.localCatalog.privateLibraryManagementRead(identity,'binding',root.id)?.record;
+        if(!binding?.active||root.role!=='library'||root.sourceRootId!==scope.sourceRootId||root.revision!==scope.rootRevision
+          ||binding.rootRevision!==root.revision||binding.sourceRootId!==root.sourceRootId
+          ||!collection.localCatalog.privateLibraryManagementRootAvailable(root.id))return;
+        return readIngestOrder(path.dirname(options.governanceDbPath!),scope);
+      }}:{}),
     corePlaybackBudget: sourceProjection !== undefined,
-    onCommitted: job => {
+    onCommitted: (job,firstIngestBatch) => {
       if (closing) return;
       // 分批提交会改变目录水位，新增专辑由分页发现。独立封面只在本轮结束后重验一次。
       if (job.phase === 'completed') notifyArtworkBatch(job.libraryRootId, job.jobId + ':completed');
-      scheduleDesktopWarm(job.phase === 'completed' ? 400 : 1500);
+      scheduleDesktopWarm(firstIngestBatch ? 100 : job.phase === 'completed' ? 400 : 1500);
     },
     ...(scanSettings?{identity:options.collectionDatasetIdentity!,settings:scanSettings}:{}),
     ...(completedScanSnapshots?{onCompleted:async(job,context)=>{

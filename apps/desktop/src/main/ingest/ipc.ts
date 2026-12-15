@@ -9,8 +9,8 @@ function category(value:unknown):Category {
   requireGate(ingestCategories.includes(value as Category),'请选择音乐分类。')
   return value as Category
 }
-export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeEvent)=>BrowserWindow) {
-  const service=new IngestService(desktopIngestPorts(core))
+export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeEvent)=>BrowserWindow, directory:string) {
+  const service=new IngestService(desktopIngestPorts(core,directory))
   let owner:Electron.WebFrameMain|null=null
   return async (event:IpcMainInvokeEvent, op:unknown, ...args:unknown[])=>{
     const window=trusted(event)

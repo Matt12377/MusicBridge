@@ -1,4 +1,5 @@
 import { withLocalFactsMutation } from '../stream/local-source-fence.js';
+import { isIngestCommand, validAlbumPath, type IngestOrder } from './ingest-priority.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { createScanReaderTurn, scheduleScanAlbums, LOCAL_SCAN_DEFAULT_SETTINGS, type LocalScanSettingsStore, type LocalScanFrozenSettings } from './local-scan-settings.js';
 import type { DatasetIdentity } from '../recording/dataset-identity.js';
@@ -124,6 +125,7 @@ async function checkedDirectory(root:RootCapability,relative:string):Promise<{ab
   return {absolute,signature:[s.dev,s.ino,s.mtimeNs,s.ctimeNs].join(':')};
 }
 interface OpenDirectory {dir:Dir;relative:string;skip:number;signature:string}
+interface PrioritizedFolder { relative:string;signature:string;notified?:boolean }
 /** 深度优先游标沿用原持久格式；少量只读目录句柄保留父级位置，冷恢复仍只重放对应目录的 skip。 */
 class Walk {
   private readonly opened=new Map<string,OpenDirectory>();
@@ -155,12 +157,15 @@ class Walk {
     }
     this.opened.delete(cursor.relative);this.opened.set(cursor.relative,opened);return opened;
   }
-  async next(frontier:readonly string[],budget=2000):Promise<{relatives:string[];frontiers:string[][];frontier:string[];cueRelatives:string[];cueAware:boolean}> {
+  async next(frontier:readonly string[],budget=2000,priority?:PrioritizedFolder):Promise<{relatives:string[];frontiers:string[][];frontier:string[];cueRelatives:string[];cueAware:boolean}> {
     const queue=[...frontier],relatives:string[]=[],frontiers:string[][]=[],cueRelatives:string[]=[];
+    // 优先目录结束立即提交首批，不让后续根枚举或大目录统计拖住专辑出现的时间。
+    const priorityPass=!this.cueMode&&queue.length>1&&queue[queue.length-1]==='';
     const seenCues=new Set<string>();
     const directories=new Map<string,Awaited<ReturnType<typeof directory>>>();
     let inspected=0,manifestBytes=0,foundCue=this.allowCueTokens || frontier.some(p=>p.startsWith('~scan-cue-v1/'));
     while(queue.length && relatives.length<(this.cueMode ? 1:64) && inspected<budget && manifestBytes<DISCOVERY_TARGET_BYTES) {
+      if(priorityPass && queue.length===1)break;
       this.check();let cursor:Cursor;
       try {cursor=cursorFrom(queue[0]!,this.allowCueTokens || this.cueMode);}
       catch {throw new ScanDiscoveryFailure('DISCOVERY_CURSOR_INVALID');}
@@ -175,6 +180,12 @@ class Walk {
       queue[0]=cursorToken({relative:cursor.relative,skip:opened.skip,signature:observed.signature},this.cueMode ? 'cue':'audio');
       const relative=cursor.relative ? `${cursor.relative}/${entry.name}` : entry.name;
       if(!scanRelativePath(relative) || entry.isSymbolicLink()) continue;
+      if(!this.cueMode&&!priorityPass&&entry.isDirectory()&&relative===priority?.relative){
+        // 仅同进程复用本任务已读的目录；变化、冷恢复或身份不明时按原流程复核。
+        const again=await discoveryOperation('DISCOVERY_DIRECTORY_CHECK_FAILED',this.root,()=>directory(this.root,relative,this.signal));
+        this.check();
+        if(again.signature===priority.signature)continue;
+      }
       // 父级续读位置留在 frontier，先完成新子目录；宽目录不再同时积压全部兄弟目录。
       if(entry.isDirectory()) {if(queue.length>=200)throw new ScanDiscoveryFailure('DISCOVERY_FRONTIER_LIMIT');queue.unshift(cursorToken({relative,skip:0,signature:null},this.cueMode ? 'cue':'audio'));}
       else if(entry.isFile()) {
@@ -233,13 +244,15 @@ function admitScannedMetadata(raw: MetadataRawFields): ReturnType<typeof admitSc
 
 interface Running { controller:AbortController; done:Promise<void> }
 export interface LocalScanCoordinatorOptions {
+  /** 仅限正式预检提交。无提示时一律按原根顺序执行，不改变已有检查点。 */
+  readIngestOrder?(scope:IngestOrder):Promise<string|undefined>;
   /** 仅生产 Owner 组合显式选择；旧任务始终使用原 launch 冻结值。 */
   localScanReadProfile?: 'bulk-v2';
   identity?: DatasetIdentity;
   settings?: LocalScanSettingsStore;
   onCompleted?(job: ScanJobRecord, context?: { retry: boolean }): Promise<void>;
   /** 已提交批次的派生工作只唤醒，不参与扫描原事务与成功判定。 */
-  onCommitted?(job: ScanJobRecord): void;
+  onCommitted?(job: ScanJobRecord, firstIngestBatch?:boolean): void;
   /** 同Owner资格开启；原扫描范围与旧Reader默认保持。 */
   dsdMetadataEnabled?: boolean;
   /** 私有显式开启；只给新 CUE 输入 job 扩展音频族，不升级旧 job。 */
@@ -265,6 +278,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
   const runs=new Map<string,Running>();let closing=false,fatal:ScanFatal|undefined,closed:Promise<void>|undefined;
   // 旧解析器把 RF64 记作 UNSUPPORTED。仅本次授权的增量扫描重读此类 WAV 头，不失效已收录的文件。
   const ingestJobs = new Set<string>();
+  const orderedCommands=new Map<string,string>(),prioritized=new Map<string,PrioritizedFolder>();
   let recoveryEnabled=false,recoveryTimer:ReturnType<typeof setTimeout>|undefined,recoveryActive:Promise<void>|undefined,mediaYielding=0;
   let foregroundReads=0,foregroundQuietUntil=0,foregroundReady:Promise<void>|undefined;
   const controlFlights=new Set<Promise<unknown>>();
@@ -737,7 +751,12 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       assertEntry();signal?.throwIfAborted();
     });
       logLibraryOperation('scan','scan.commit','complete',{id:request.jobId,elapsedMs:performance.now()-started,commitMs});
-      try{options.onCommitted?.(result);}catch{logLibraryOperation('artwork','artwork.background.notify','error',{id:request.jobId,code:'BACKGROUND_QUEUE_FAILED'});}return result;
+      const priority=prioritized.get(request.jobId);
+      try{
+        if(priority&&!priority.notified){priority.notified=true;options.onCommitted?.(result,true);}
+        else options.onCommitted?.(result);
+      }catch{logLibraryOperation('artwork','artwork.background.notify','error',{id:request.jobId,code:'BACKGROUND_QUEUE_FAILED'});}
+      return result;
     } catch(error){logLibraryOperation('scan','scan.commit',signal?.aborted ? 'cancelled':'error',{id:request.jobId,elapsedMs:performance.now()-started,commitMs});throw error;}
   }
   /** 新八槽manifest只预读未来有限项；每个持久discovery与commit仍严格一项。 */
@@ -785,7 +804,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       async close():Promise<void>{control.abort();await done;},
     };
   }
-  async function execute(jobId:string,signal:AbortSignal):Promise<void> {
+  async function execute(jobId:string,signal:AbortSignal,newJob=false):Promise<void> {
     const started = performance.now();
     let walk:Walk|undefined,walkCue=false,walkTokens=false;
     let failureStage = 'OPEN';
@@ -793,6 +812,19 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     logLibraryOperation('scan', 'scan.job', 'start', { id: jobId });
     try {
       let job=scoped(jobId);
+      if(!newJob&&options.readIngestOrder&&!prioritized.has(jobId)){
+        const resume=store.privateIngestResume?.(jobId);
+        if(resume&&isIngestCommand(resume.commandId)){
+          orderedCommands.set(jobId,resume.commandId);
+          const token=resume.first.at(-2);
+          if(token&&resume.first.at(-1)===''){
+            const cursor=cursorFrom(token);
+            const saved=await options.readIngestOrder({commandId:resume.commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
+              sourceRootId:job.sourceRootId,rootRevision:job.rootRevision,rootPath:authority(job).path}).catch(()=>undefined);
+            if(validAlbumPath(saved)&&cursor.relative===saved&&cursor.signature)prioritized.set(jobId,{relative:saved,signature:cursor.signature});
+          }
+        }
+      }
       const flushItems=frozenSettings.get(jobId)?.readerConcurrency===8 ? 64:SCAN_FLUSH_ITEMS;
       // 失去本私有能力时保原 job/checkpoint；不能忽略新族文件后宣称 completed。
       if (!cueInputMetadataEnabled && typeof store.privateJobParserVersion === 'function'
@@ -831,7 +863,22 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
               entries:page.relatives.map(relative=>({relative,frontier:next})),frontier:next,cueRelatives:[],cueAware:true,cueMode:true};
           } else {
             if(cueMode !== walkCue || allowCueTokens !== walkTokens){await walk.close();walk=new Walk(authority(job),signal,()=>{authority(job);},cueMode,allowCueTokens,options.dsdMetadataEnabled === true,cueInputJob(job),store.privateUseCueDiscoveryManifest?.(jobId) ?? false);walkCue=cueMode;walkTokens=allowCueTokens;}
-            const found=await walk.next(frontier);
+            let first=frontier;
+            const commandId=orderedCommands.get(jobId);
+            if(!before&&commandId&&options.readIngestOrder&&!cueMode){
+              const source=authority(job);
+              const relative=await options.readIngestOrder({commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
+                sourceRootId:job.sourceRootId,rootRevision:job.rootRevision,rootPath:source.path}).catch(()=>undefined);
+              if(validAlbumPath(relative)&&scanRelativePath(relative)){
+                const target=await checkedDirectory(source,relative).catch(()=>undefined);
+                authority(job);signal.throwIfAborted();
+                if(target){
+                  prioritized.set(jobId,{relative,signature:target.signature});
+                  first=[cursorToken({relative,skip:0,signature:target.signature}),''];
+                }
+              }
+            }
+            const found=await walk.next(first,2000,prioritized.get(jobId));
             discovery={discoveryId:randomUUID(),jobId,checkpointBefore:job.checkpointRef,
               entries:found.relatives.map((relative,index)=>({relative,frontier:found.frontiers[index]!})),frontier:found.frontier,
               cueRelatives:found.cueRelatives,cueAware:found.cueAware,cueMode};
@@ -964,7 +1011,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     jobTurns.set(job.jobId, createScanReaderTurn(frozen.readerConcurrency));
     verifiedEmbeddedDirectories.set(job.jobId,new Set());
     const controller=new AbortController();
-    const done=Promise.resolve().then(()=>execute(job.jobId,controller.signal)).catch(error=>{fatal=error instanceof ScanFatal ? error:new ScanFatal('扫描资源收口失败。',error);}).finally(()=>{runs.delete(job.jobId);jobTurns.get(job.jobId)?.close();jobTurns.delete(job.jobId);verifiedEmbeddedDirectories.delete(job.jobId);});
+    const done=Promise.resolve().then(()=>execute(job.jobId,controller.signal,newJob)).catch(error=>{fatal=error instanceof ScanFatal ? error:new ScanFatal('扫描资源收口失败。',error);}).finally(()=>{runs.delete(job.jobId);jobTurns.get(job.jobId)?.close();jobTurns.delete(job.jobId);verifiedEmbeddedDirectories.delete(job.jobId);orderedCommands.delete(job.jobId);prioritized.delete(job.jobId);});
     runs.set(job.jobId,{controller,done});
   }
   async function quiet(jobId:string):Promise<void> {
@@ -1032,6 +1079,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if(result.created) {
         const running=store.resume({commandId:randomUUID(),jobId:result.job.jobId,expectedRevision:result.job.jobRevision});
         if (origin === 'ingest-v1') ingestJobs.add(running.jobId);
+        if(options.readIngestOrder && isIngestCommand(request.commandId))orderedCommands.set(running.jobId,request.commandId);
         launch(running,true);
       }return result.job;},
     privateEndIngestObservation(): void { ingestJobs.clear(); },

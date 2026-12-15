@@ -7,6 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, utimes, writeFile } from 'node:fs/prom
 import path from 'node:path';
 import { createCollectionRepository } from '../../src/collection/repository.js';
 import { createLocalScanCoordinator } from '../../src/collection/local-scan-coordinator.js';
+import { ingestCommandId, offerIngestOrder, readIngestOrder, type IngestOrder } from '../../src/collection/ingest-priority.js';
 import { authorizeSourceDirectory } from '../../src/recording/source-files.js';
 import { createScanReadAdmission } from '../../src/library/scan-read-admission.js';
 import { RUST_MEDIA_METADATA_PARSER_VERSION, type MetadataReaderPort, type MetadataReadResult } from '../../src/library/metadata-reader-types.js';
@@ -57,7 +58,7 @@ const metadata = (): MetadataReadResult => ({ status: 'ok', parserVersion: RUST_
   technical: { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz: 48000, channels: 2, bitsPerSample: 16, durationSeconds: 1, evidence: 'bounded-parser-reported' },
   coverEvidence: [], readEvidence: { bytesRead: 0, readCalls: 0, maxReadBytes: 0, allocationBytes: 0, elapsedMs: 0, wholeAudioHash: false, wholeAudioDecode: false } });
 
-async function fixture(t: TestContext, relatives: string[], blockAfter = Infinity) {
+async function fixture(t: TestContext, relatives: string[], blockAfter = Infinity, order?:(scope:IngestOrder)=>Promise<string|undefined>) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
   if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp'));
@@ -97,6 +98,7 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   }
   observeDiscovery();
   const create = () => createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, projection: admitted.port,
+    ...(order ? {readIngestOrder:order}:{}),
     onCommitted(job) { committed.push(Number(job.progress.visited)); } });
   let coordinator = create();
   t.after(async () => {
@@ -124,6 +126,63 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   return { media, datasetId, root, reads, completedReads, committed, discoveries, partial, reopen,
     unblock, coordinator: () => coordinator, repository: () => repository };
 }
+
+test('新歌优先：排序凭据绑定库、命令、根和修订，拒绝其他目录或上级路径',async()=>{
+  const directory=await mkdtemp(path.join(process.env.TMPDIR!, 'musicbridge-scan-order-'));
+  const request:IngestOrder={commandId:ingestCommandId(),datasetId:randomUUID(),libraryRootId:randomUUID(),
+    sourceRootId:randomUUID(),rootRevision:'1',rootPath:'/Volumes/RoonMusic-4/RoonMusic/华语'};
+  for(const relative of ['../逃逸','艺术家/专辑/碟','/绝对','艺术家/.隐藏','艺术家/..','艺术家\\../专辑'])
+    assert.equal(await offerIngestOrder(directory,request,relative),false);
+  assert.equal(await offerIngestOrder(directory,{...request,rootPath:request.rootPath+'/歌手'},'歌手/新专辑'),false);
+  assert.equal(await offerIngestOrder(directory,request,'歌手/新专辑'),true);
+  assert.equal(await readIngestOrder(directory,request),'歌手/新专辑');
+  await assert.rejects(offerIngestOrder(directory,request,'歌手/其他专辑'));
+  for(const override of [{rootRevision:'2'},{sourceRootId:randomUUID()},{datasetId:randomUUID()},{commandId:ingestCommandId()},
+    {libraryRootId:randomUUID()}])assert.equal(await readIngestOrder(directory,{...request,...override}).catch(()=>undefined),undefined);
+});
+test('新歌优先：先提交刚入库的专辑，再按原根完整增量扫描，其他发行不遗漏，目标不重复',async t=>{
+  const first=['目标/新发行/CD1/单曲.wav','目标/新发行/CD2/单曲.wav'];
+  const relatives=[...Array.from({length:78},(_,i)=>'已有艺人/专辑'+i+'/旧曲.wav'),'目标/其他发行/单曲.wav',...first];
+  const seen:IngestOrder[]=[];
+  const f=await fixture(t,relatives,Infinity,async order=>{seen.push(order);return '目标/新发行';});
+  const commandId=ingestCommandId();
+  const started=f.coordinator().start({commandId,libraryRootId:f.root.id,expectedRootRevision:f.root.revision});
+  await f.coordinator().privateWait(started.jobId);
+  const completed=f.coordinator().get(started.jobId);
+  assert.equal(completed.phase,'completed');
+  assert.deepEqual(seen,[{datasetId:f.datasetId,rootPath:f.media,commandId,libraryRootId:f.root.id,
+    sourceRootId:f.root.sourceRootId,rootRevision:f.root.revision}]);
+  assert.deepEqual(f.discoveries[0]?.entries.map(e=>e.relative).sort(),first);
+  assert.equal(f.committed[0],first.length);
+  assert.deepEqual([...f.completedReads].sort(),relatives.sort());
+  assert.equal(completed.progress.accepted,String(relatives.length));
+});
+test('新歌优先：播放中断后冷重启，从原检查点继续，不漏扫也不重复计数',async t=>{
+  const relatives=[...Array.from({length:38},(_,i)=>'目标/新发行/新曲'+i+'.wav'),'已有/首版/单曲.wav'];
+  const f=await fixture(t,relatives,18,async()=> '目标/新发行');
+  const started=f.coordinator().start({commandId:ingestCommandId(),libraryRootId:f.root.id,expectedRootRevision:f.root.revision});
+  const partial=await f.partial(started.jobId);
+  await f.coordinator().yieldForMedia();
+  assert.equal(f.coordinator().get(started.jobId).phase,'paused');
+  await f.reopen();
+  await f.coordinator().privateRecoverAvailable();await f.coordinator().privateWait(partial.jobId);
+  const done=f.coordinator().get(partial.jobId);
+  assert.equal(done.phase,'completed');
+  assert.deepEqual(done.progress,{visited:'39',accepted:'39',rejected:'0'});
+  assert.equal(f.repository().localCatalog.pageTracks({offset:0,limit:200}).total,39);
+  assert.deepEqual([...new Set(f.completedReads)].sort(),relatives.sort());
+});
+test('新歌优先：普通任务不加载预检凭据，伪造或过期目录按原完整扫描',async t=>{
+  for(const [hint,commandId] of [['目标/专辑',randomUUID()],['../非法',ingestCommandId()],['目标/不存在',ingestCommandId()]] as const){
+    let calls=0;
+    const f=await fixture(t,['目标/专辑/单曲.wav'],Infinity,async()=>{calls++;return hint});
+    const started=f.coordinator().start({commandId,libraryRootId:f.root.id,expectedRootRevision:f.root.revision});
+    await f.coordinator().privateWait(started.jobId);
+    assert.equal(f.coordinator().get(started.jobId).phase,'completed');
+    assert.equal(calls,hint==='目标/专辑'?0:1);
+    assert.deepEqual(f.reads,['目标/专辑/单曲.wav']);
+  }
+});
 
 function assertDiscoveryBudget(discoveries: ScanDiscovery[]) {
   assert.ok(discoveries.length > 1);

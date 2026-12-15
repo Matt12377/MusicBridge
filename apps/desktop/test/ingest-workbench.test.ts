@@ -95,19 +95,19 @@ test('查重提示区分同名版次、近名艺术家，增量扫描限定当�
   const result=await ports.lookup('a',{...suggestions(mockRecord([['wav',1,'a']]),'华语'),artist:'陈洁仪'})
   assert.deepEqual(result.artists,['陈洁丽']);assert.equal(result.editions.length,1)
   const authority=await ports.assertActive('a',dir)
-  await assert.rejects(ports.scan('b',dir,authority,'cmd'))
-  await assert.rejects(ports.scan('a',dir+'/歌手',authority,'cmd'))
+  await assert.rejects(ports.scan('b',dir,authority,'cmd','陈洁仪/样本'))
+  await assert.rejects(ports.scan('a',dir+'/歌手',authority,'cmd','陈洁仪/样本'))
   revision='124'
-  await assert.rejects(ports.scan('a',dir,authority,'cmd'))
+  await assert.rejects(ports.scan('a',dir,authority,'cmd','陈洁仪/样本'))
   revision='123'
   registered=path.join(MOUNT,LIBRARY,'非正式')
   await assert.rejects(ports.assertActive('a',registered))
   registered=dir
-  await ports.scan('a',dir,authority,'cmd')
+  await ports.scan('a',dir,authority,'cmd','陈洁仪/样本')
   const scan=calls.filter(([k])=>k==='localScan.start')
   assert.equal(scan.length,1);assert.equal(scan[0][1].libraryRootId,'root');assert.equal(scan[0][2],'a')
   ack='failed'
-  await assert.rejects(ports.scan('a',dir,authority,'cmd'))
+  await assert.rejects(ports.scan('a',dir,authority,'cmd','陈洁仪/样本'))
 })
 async function fixture(){
   const mount=await mkdtemp(path.join(await realpath(tmpdir()),'ingest-test-'))
@@ -177,7 +177,8 @@ test('本机编解码验证：初检拦截、标准化、歌词补齐、查重�
   const calls:string[]=[],commands:string[]=[]
   let authority='original'
   const ports:IngestPorts={
-    dataset:async()=>'test',assertActive:async()=>authority,scan:async(_,dir,expected,cmd)=>{
+    dataset:async()=>'test',assertActive:async()=>authority,scan:async(_,dir,expected,cmd,album)=>{
+      assert.ok(album.includes('测试版'))
       assert.equal(expected,'original')
       commands.push(cmd);calls.push(dir)
       if(calls.length===1) throw new Error('模拟扫描回执超时')

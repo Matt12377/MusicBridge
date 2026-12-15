@@ -1645,7 +1645,7 @@ function registerIpcHandlers(
   if (!coreDataDirectory) throw new Error('命令outbox缺少私有数据目录')
   if (!mobileConnectionSettings) throw new Error('移动连接设置尚未初始化。')
   if (process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development') {
-    registerPerformanceHandler('libraryIngest:command', ingestHandler(supervisor, requireTrustedRenderer))
+    registerPerformanceHandler('libraryIngest:command', ingestHandler(supervisor, requireTrustedRenderer, coreDataDirectory))
   }
   const desktopPersonalContent = createDesktopPersonalContentService({
     getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
