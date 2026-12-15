@@ -2283,6 +2283,8 @@ onMounted(() => {
       </div>
     </section>
 
+    </template>
+    </template>
     <!-- 弹窗 1：批量修复 Before -> After 预览确认 -->
     <Teleport to="body">
     <div v-if="preview" class="gov-modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close-preview')">
@@ -2386,8 +2388,6 @@ onMounted(() => {
       </div>
     </div>
 
-    </template>
-    </template>
     <!-- 弹窗 3：专辑封面检索与 私有封面保存（含本机扫图/内嵌提取 + 拖拽/粘贴/选文件 + 在线多源） -->
     <div
       v-if="coverTarget"
