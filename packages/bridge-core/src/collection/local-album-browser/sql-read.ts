@@ -988,6 +988,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
         clearQueryPages('READ_BARRIER_CHANGED', queryIndex?.structureBarrier === operationStructureBarrier); queryPageBarrier = operationBarrier
         queryPageLyricsInventory = scope.lyricsInventory; queryPageArtworkInventory = scope.artworkInventory
       }
+      if (memberLocations && memberLocations.barrier !== operationBarrier) memberLocations = undefined
       const saved = derivedSnapshots.get(db)
       if (saved && (saved.barrier !== operationBarrier || !sameAuthor(saved.author, initialAuthor) || saved.inventory !== scope.lyricsInventory || saved.artworkInventory !== scope.artworkInventory)) derivedSnapshots.delete(db)
       const compact = compactSnapshots.get(db)
@@ -1042,6 +1043,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       if (retain) logLibraryOperation('cache', 'albums.read-cache', 'hit', { code: rejectedInput ? 'INVALID_REQUEST_RETAINED' : 'ARTWORK_CLAIM_STALE' })
       else {
         clearQueryPages(failureCode)
+        memberLocations = undefined
         derivedSnapshots.delete(db); compactSnapshots.delete(db); cueSnapshots.delete(db); currentReaders.delete(db)
         compactStartupWitnesses.delete(db)
         statements.clear(); statementBytes = 0
@@ -1335,8 +1337,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   }
   // sqlite3_step 返回首行之前，Node 会保留 UDF 参数。按完整顶层目录分批，
   // 独立的直存文件也只读一次。明确版次、跨目录 CUE、目录组织规则沿用原根查询。
-  function* compactGroupRows(rootId: string | null) {
-    const text = compactGroupSql()
+  function* compactGroupRows(rootId: string | null, text = compactGroupSql()) {
     if (!roots.size || !statement('SELECT 1 FROM local_catalog_tracks LIMIT 1 OFFSET 8192 /* mb_album_large_catalog */').get()) {
       yield* statement(text).iterate(cueBindings(rootId))
       return
@@ -1417,6 +1418,50 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     compactSnapshots.set(db, { barrier: operationStructureBarrier, author: initialAuthor, inventory: scope.lyricsInventory, artworkInventory: scope.artworkInventory, rootId: coverageRoot(rootId), snapshot, ...(scan ? { scan } : {}) })
     logLibraryOperation('cache', 'albums.compact-groups', complete ? 'miss' : 'skipped', { code: complete ? 'COMPACT_BUILT' : 'CAPACITY', count: value.groups.size, bytes: value.bytes, elapsedMs: performance.now() - started })
     return snapshot
+  }
+  // 只有独立只读索引线程可复用这些位置。它们不进入启动缓存、移动端响应或 Owner，
+  // 不包含来源路径、标签或读许可。完整 Compact、物理水位和前后读屏障必须仍然相同。
+  let memberLocations: { snapshot: CompactSnapshot; barrier: string; rows: Map<string,string> | null } | undefined
+  function indexMemberLocations(snapshot: CompactSnapshot, total: number): Map<string,string> | null {
+    if (memberLocations?.snapshot === snapshot && memberLocations.barrier === operationBarrier) return memberLocations.rows
+    const started = performance.now(), rows = new Map<string,string>()
+    let bytes = 0, allocation = 0, count = 0
+    // 与 cueMember 相同的两支 EXISTS 先按键去重，避免逐曲重扫所有 CUE。
+    // 用原 members 的真实 sequence 和发行关系，保留同曲多版、跨目录及无引用的失败侧车。
+    const text = `${factsSql},
+      unsplit_members AS MATERIALIZED(SELECT DISTINCT c.album_key,CAST(a.value AS TEXT) asset_id
+        FROM cue_members c JOIN json_each(c.payload,'$.audioAssetIds') a WHERE NOT json_extract(c.payload,'$.alreadySplit')),
+      unsplit_groups AS MATERIALIZED(SELECT DISTINCT CASE WHEN d.n=1 AND d.has_edition=0 THEN d.only_key
+          ELSE mb_album_key(c.root_id,NULL,c.directory,'','[]') END album_key
+        FROM cue_fallback c LEFT JOIN directories d ON d.root_id=c.root_id AND d.directory=c.directory
+        WHERE json_array_length(c.payload,'$.audioAssetIds')=0 AND NOT json_extract(c.payload,'$.alreadySplit'))
+      SELECT p.root_id,p.album_key,count(*) n,json_group_array(json_array(t.rowid,l.rowid,p.disc,p.track_number,p.sequence,
+        u.asset_id IS NOT NULL OR g.album_key IS NOT NULL${organized ? ',EXISTS(SELECT 1 FROM names n WHERE n.root_id=p.root_id AND n.directory=p.directory)' : ''})
+        ORDER BY p.sequence) positions
+      FROM members p JOIN local_catalog_tracks t ON t.id=p.id LEFT JOIN local_catalog_edition_tracks l ON l.id=p.relation_id
+        LEFT JOIN unsplit_members u ON u.album_key=p.album_key AND u.asset_id=p.asset_record_id
+        LEFT JOIN unsplit_groups g ON g.album_key=p.album_key
+      GROUP BY p.root_id,p.album_key /* mb_album_index_locations */`
+    for (const row of compactGroupRows(null, text)) {
+      assertReadActive()
+      const key = groupIdentity(String(row.root_id), String(row.album_key)), group = snapshot.groups.get(key)
+      if (!group || rows.has(key) || typeof row.positions !== 'string'
+        || JSON.parse(group).track_count !== row.n || !Number.isSafeInteger(row.n)) return changed()
+      count += Number(row.n)
+      const size = Buffer.byteLength(row.positions) + Buffer.byteLength(key)
+      bytes += size; allocation += size * 2 + 256
+      if (bytes > LOCAL_ALBUM_SQL_DERIVED_MAX_BYTES || allocation > LOCAL_ALBUM_SQL_DERIVED_ALLOCATION_BYTES
+        || Buffer.byteLength(row.positions) > LOCAL_ALBUM_SQL_ENVELOPE_MAX_BYTES) {
+        memberLocations = { snapshot, barrier: operationBarrier, rows: null }
+        return null
+      }
+      rows.set(key, row.positions)
+    }
+    if (count !== total) return changed()
+    assertReadActive()
+    memberLocations = { snapshot, barrier: operationBarrier, rows }
+    logLibraryOperation('cache','albums.index-locations','miss',{code:'POSITIONS_BUILT',count,bytes,elapsedMs:performance.now()-started})
+    return rows
   }
   function scanCueProjection(previous: CueSnapshot, path: LocalAlbumScanPath): CueSnapshot | null {
     const selected=new Map<string,{rootId:string;relative:string}>()
@@ -2529,6 +2574,50 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             }
             return rows
           })()
+          // 绝不将未知 CUE 或版次当作安全目录。只读索引枚举一旦需要全集，则整页用同一份完整位置表，
+          // 本页仍逐条核原 Source、资产、扫描、版次及当前库存，不让每 100 首再做一次全库排序。
+          function locationPage(): MobileSqlPage | null {
+            if (!compact || !readOnlyConnection || !db.isTransaction || structureOnly || !source.sourceLookup
+              || localAlbumScanScopeOrigin(scope)?.readonlyActor !== true || !operationScanPoint
+              || request.query !== '' || request.rootId !== null || request.albumKey !== null
+              || request.editionId !== null || request.groupHash !== null || request.trackId !== null) return null
+            const locations = indexMemberLocations(compact, count)
+            if (!locations) return null
+            const page: unknown[] = [], groups: string[] = []
+            for (const row of selected) {
+              const key = groupIdentity(String(row.root_id), String(row.album_key)), packed = locations.get(key)
+              if (!packed) return changed()
+              groups.push(compact.groups.get(key)!)
+              const positions = JSON.parse(packed) as (number | null)[][], start = Number(row.member_offset)
+              const end = Math.min(positions.length, request.offset + request.limit - start)
+              for (let i = Math.max(0, request.offset - start); i < end; i++) {
+                const pos = positions[i]!
+                if (!Number.isSafeInteger(pos[0]) || pos[1] !== null && !Number.isSafeInteger(pos[1]) || pos[4] !== i + 1) return changed()
+                page.push([row.root_id,row.album_key,...pos])
+              }
+            }
+            const projected = projection.replace(sourceMarks(false), `SELECT DISTINCT t.id,mb_album_source_ordinal(t.id) ordinal
+              FROM json_each(@memberPage) j CROSS JOIN local_catalog_tracks t ON t.rowid=json_extract(j.value,'$[2]')`)
+            const text = `${projected},${compactFactsSql().slice('WITH '.length)},${artworkOverlay('group_facts')},
+              source_metadata AS(SELECT c.id,${fields.flatMap(field=>[`c.raw_${field}`,`c.effective_${field}`]).join(',')} FROM candidates c),
+              page_members AS MATERIALIZED(SELECT j.key position,json_extract(j.value,'$[0]') root_id,json_extract(j.value,'$[1]') album_key,
+                t.id,t.asset_id asset_record_id,l.id relation_id,json_extract(j.value,'$[4]') disc,json_extract(j.value,'$[5]') track_number,
+                json_extract(j.value,'$[6]') sequence,json_extract(j.value,'$[7]') cue_member,json_extract(j.value,'$[8]') name_failed_member
+                FROM json_each(@memberPage) j CROSS JOIN local_catalog_tracks t ON t.rowid=json_extract(j.value,'$[2]')
+                LEFT JOIN local_catalog_edition_tracks l ON l.rowid=json_extract(j.value,'$[3]'))
+              SELECT ${factColumns},${selectedRevision} selected_revision,${pageScan} scan_json,mb_album_parent(a.relative) directory,l.data relation_data,
+                p.root_id member_root_id,p.album_key member_album_key,p.id member_track_id,p.asset_record_id member_asset_id,
+                p.disc,p.track_number,p.sequence,${groupJson} album_json,p.cue_member,p.name_failed_member
+              FROM page_members p ${pageFactJoins} JOIN groups g ON g.root_id=p.root_id AND g.album_key=p.album_key ORDER BY p.position`
+            const items = statement(text).all({ ...params, memberPage: JSON.stringify(page), compactRows: '[' + groups.join(',') + ']' }).map(projectMember)
+            if (items.length !== page.length) return changed()
+            code = 'INDEX_POSITIONS'
+            return { revision: scope.revision, total: count, items }
+          }
+          if (memberLocations?.snapshot === compact && memberLocations.rows) {
+            const located = locationPage()
+            if (located) return located
+          }
           const plans: DirectoryPlan[] = []
           // 多根成员分页（尤其 COMPACT_REBOUND 恢复后）先建一次全根 CUE 视图，避免跨根专辑逐个驱逐单根缓存并让 readPlanMembers 命中全根 CUE。
           if (request.rootId === null && roots.size > 1 && selected.length > 0) currentCues(null)
@@ -2538,8 +2627,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             if (!roots.has(rootId) || !Number.isSafeInteger(size) || size <= 0 || !Number.isSafeInteger(start) || start < 0) return unavailable()
             const offset = Math.max(0, request.offset - start), limit = Math.min(size - offset, request.offset + request.limit - start - offset)
             const hint = currentMemberHint({ rootId, albumKey, offset, limit })
-            // 必须先证明全部待读组；任何一个不具备目录/CUE闭包就整页回原SQL。
-            if (!hint) return null
+            // 必须先证明全部待读组；任何一个不具备目录/CUE闭包就整页使用原全集。
+            if (!hint) return locationPage()
             plans.push({ rootId, albumKey, offset, limit, hint, size, revision: row.revision, artworkRevision: row.artwork_source_revision })
           }
           const pageItems: MobileSqlRow[] = []
@@ -2577,7 +2666,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
           return { revision: scope.revision, total: count, items: pageItems }
         }
         const selected = params.query === '' ? directoryPage() : searchDirectoryPage()
-        if (selected) { code = params.query === '' ? 'DIRECTORY_FAST' : 'SEARCH_DIRECTORY_FAST'; total = selected.total; items = selected.items }
+        if (selected) { if (code !== 'INDEX_POSITIONS') code = params.query === '' ? 'DIRECTORY_FAST' : 'SEARCH_DIRECTORY_FAST'; total = selected.total; items = selected.items }
         else {
           code = 'FULL_FALLBACK'
           // 仅本条非空成员搜索物化Source字段，避免12个字段表达式重复跨入JS；不跨语句或请求缓存。

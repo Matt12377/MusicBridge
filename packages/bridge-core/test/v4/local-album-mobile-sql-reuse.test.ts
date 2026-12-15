@@ -3,6 +3,7 @@ import test from 'node:test'
 import { DatabaseSync, StatementSync } from 'node:sqlite'
 import * as dto from '@music-bridge/contracts'
 import { createLocalAlbumMobileStructureSqlReader, createLocalAlbumSqlReader, isCurrentLocalAlbumSqlReader } from '../../src/collection/local-album-browser/sql-read.js'
+import { bindLocalAlbumScanScope } from '../../src/collection/local-album-browser/scan-delta.js'
 import { createCollectionRepository } from '../../src/collection/repository.js'
 import { LocalAlbumReadError } from '../../src/collection/local-album-browser/grouping.js'
 import { extractVersionTokens } from '../../src/library/local-name-rules.js'
@@ -400,6 +401,45 @@ test('当前catalog组织和完整CUE闭包保持原歌曲页，首屏无需回�
   reader.queryAlbums(desktop()); f.reset()
   assert.deepEqual(reader.queryMobile(request), expected)
   assert.equal(f.fullRootReads(), 0, 'catalog角色不会因启用组织事实而丢失原目录闭包')
+})
+
+test('只读索引多页复用全目录成员位置，跨根、未知和跨目录 CUE、人工版次均与完整 SQL 一致', t => {
+  const f = fixture(t), root = f.roots[0]!.root
+  for (let i = 6; i <= 231; i++) f.add(i, '索引' + Math.floor(i/11), '索引' + Math.floor(i/11))
+  const edition: dto.AlbumEdition = { id: id(9000), title: 'Album 3 Edition', edition: '合成版', revision: '1' }
+  const link: dto.AlbumEditionTrack = { id: id(9001), editionId: edition.id, trackId: f.facts[1]!.summary.track.id,
+    disc: 2, trackNumber: 5, sequence: 1, revision: '1', active: true }
+  f.db.prepare('INSERT INTO local_catalog_editions VALUES(?,?)').run(edition.id, JSON.stringify(edition))
+  f.db.prepare('INSERT INTO local_catalog_edition_tracks VALUES(?,?,?,?)').run(link.id, link.trackId, link.editionId, JSON.stringify(link))
+  for (const [index, assetId] of [id(99990), f.facts[0]!.summary.asset.id, null].entries()) {
+    const cue = { id: id(8100+index), sidecarId: id(8200+index), libraryRootId: root.id, sourceRootId: root.sourceRootId, rootRevision: root.revision,
+      item: { relative: '索引1/合成' + index + '.cue', outcome: assetId ? 'accepted' : 'rejected', result: assetId ? { tracks: [{ assetReference: {
+        libraryRootId: root.id, sourceRootId: root.sourceRootId, rootRevision: root.revision, assetId, relative: f.facts[0]!.relative,
+        fileRevision: '1', locationRevision: '1', signature: 'synthetic-signature' } }] } : null } }
+    f.db.prepare('INSERT INTO local_cue_sources VALUES(?,?,?)').run(root.id, cue.item.relative, JSON.stringify(cue))
+  }
+  const requests = [0, 100, 200].map(offset => mobile({ kind: 'members', offset }))
+  const expected = requests.map(request => f.reader.queryMobile(request))
+  assert.equal(expected.flatMap(page => page.items).length, 231)
+  assert.ok(expected.flatMap(page => page.items).some(row => row.member?.statuses.includes('cue-unsplit')))
+  f.db.exec('PRAGMA query_only=ON; BEGIN')
+  bindLocalAlbumScanScope(f.scope, { owner: {}, stable: 'scope', revision: f.scope.revision, catalog: '1', scan: '1', readonlyActor: true })
+  const actor = f.makeReader()
+  actor.queryMobile(mobile()); f.reset()
+  for (const [index, request] of requests.entries()) {
+    assert.deepEqual(actor.queryMobile(request), expected[index])
+    f.db.exec('ROLLBACK; BEGIN')
+  }
+  assert.ok(f.fullReads() <= 1, '同一只读快照跨页最多派生一次成员位置')
+  f.reset()
+  f.db.exec('ROLLBACK; PRAGMA query_only=OFF')
+  f.add(232, '新增', '新增')
+  f.db.exec('PRAGMA query_only=ON; BEGIN')
+  actor.queryMobile(mobile())
+  assert.equal(actor.queryMobile(requests[0]!).total, 232)
+  f.afterRead(sql => { if (sql.includes('page_members AS')) f.scope.revision = '已撤销' })
+  assert.throws(() => actor.queryMobile(requests[1]!), { code: 'SNAPSHOT_CHANGED' })
+  assert.equal(isCurrentLocalAlbumSqlReader(f.db, actor), false)
 })
 
 test('未知CUE引用拒绝目录快页；已知失败侧车仍沿完整目录闭包核验', t => {
