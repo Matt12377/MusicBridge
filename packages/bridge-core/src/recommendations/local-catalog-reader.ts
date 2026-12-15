@@ -303,7 +303,7 @@ export function createReadOnlyLocalCatalogReader(
     try {
       const suppressedTrackIds = new Set<string>();
       for (const b of governanceStore.getAllTrackSourceBindings().values()) {
-        if (b.sourceRole === 'redundant_format_archived' || b.sourceRole === 'corrupted_duplicate') {
+        if (b.sourceRole === 'redundant_format_archived' || b.sourceRole === 'corrupted_duplicate' || b.sourceRole === 'manual_hidden') {
           suppressedTrackIds.add(b.trackId);
         }
       }

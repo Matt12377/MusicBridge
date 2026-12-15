@@ -142,7 +142,7 @@ function indexTrackBindings(bindings: ReadonlyMap<string, TrackSourceBindingReco
       primaryCountByDir.set(pKey, (primaryCountByDir.get(pKey) ?? 0) + 1);
       continue;
     }
-    if (b.sourceRole !== 'redundant_format_archived' && b.sourceRole !== 'corrupted_duplicate') continue;
+    if (b.sourceRole !== 'redundant_format_archived' && b.sourceRole !== 'corrupted_duplicate' && b.sourceRole !== 'manual_hidden') continue;
     suppressedTracks.set(b.trackId, b);
     dirByBoundTrackId.set(b.trackId, b.relativeDir);
     const dKey = `${b.rootId}\0${b.relativeDir}`;
@@ -155,6 +155,7 @@ function indexTrackBindings(bindings: ReadonlyMap<string, TrackSourceBindingReco
     rootDirs.add(b.relativeDir);
     const nfcDir = b.relativeDir.normalize('NFC');
     if (nfcDir !== b.relativeDir) rootDirs.add(nfcDir);
+    if (b.sourceRole === 'manual_hidden') continue;
     const cur = quarantineByDir.get(dKey) ?? { corruptCount: 0, redundantCount: 0, reason: '' };
     if (b.sourceRole === 'corrupted_duplicate') cur.corruptCount++;
     else cur.redundantCount++;
@@ -532,6 +533,12 @@ export class GovernanceOverlayProjector {
         } catch {
           // 旧版侧库尚无 governance_track_source_bindings 表时忽略
         }
+        try {
+          for (const r of db.prepare("SELECT target,value FROM manual_decisions WHERE kind='hidden'").all()) {
+            const b = JSON.parse(String(r.value)) as TrackSourceBindingRecord;
+            if (b.trackId===r.target && b.sourceRole==='manual_hidden') allBindings.set(b.trackId,b);
+          }
+        } catch { /* 历史侧库尚无人工隐藏记录 */ }
       } finally {
         try { db.close(); } catch { /* ignore */ }
       }

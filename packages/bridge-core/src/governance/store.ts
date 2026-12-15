@@ -73,7 +73,8 @@ export type TrackSourceBindingRole =
   | 'redundant_format_archived'
   | 'corrupted_duplicate'
   | 'alternate_format'
-  | 'whole_disc_mirror';
+  | 'whole_disc_mirror'
+  | 'manual_hidden';
 
 export interface TrackSourceBindingRecord {
   trackId: string;
@@ -357,6 +358,10 @@ export class LibraryGovernanceStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS idx_gov_batches_created ON governance_batches(created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS manual_decisions (
+        kind TEXT NOT NULL, target TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY(kind, target)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS artwork_overrides (
         album_key TEXT PRIMARY KEY,
         root_id TEXT NOT NULL,
@@ -517,6 +522,36 @@ export class LibraryGovernanceStore {
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
+    }
+  }
+
+  // 人工决定独立于自动批次，按字段保护，避免编辑歌名后停掉流派等后台补齐。
+  manualValue(kind: string, target: string): string | undefined {
+    const v = this.db.prepare('SELECT value FROM manual_decisions WHERE kind=? AND target=?').get(kind, target)?.value;
+    return typeof v === 'string' ? v : undefined;
+  }
+  manualEntries(kind: string): [string, string][] {
+    return this.db.prepare('SELECT target,value FROM manual_decisions WHERE kind=? ORDER BY target').all(kind)
+      .map(r => [String(r.target), String(r.value)]);
+  }
+  decide(kind: string, target: string, value: string | null): void {
+    if (value === null) this.db.prepare('DELETE FROM manual_decisions WHERE kind=? AND target=?').run(kind,target);
+    else this.db.prepare('INSERT OR REPLACE INTO manual_decisions(kind,target,value,updated_at) VALUES(?,?,?,?)')
+      .run(kind,target,value,Date.now());
+    if (kind === 'hidden') this.bumpRevision('bindings');
+    if (kind === 'group') this.bumpRevision('works');
+  }
+
+  private saveChoice(kind: 'artwork'|'lyrics', key: string, manual: boolean, apply: () => void): void {
+    this.db.exec('SAVEPOINT user_confirmation');
+    try {
+      if (!manual && this.manualValue(kind,key)) throw new Error('已保留人工选择');
+      apply();
+      if (manual) this.decide(kind,key,'locked');
+      this.db.exec('RELEASE user_confirmation');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO user_confirmation; RELEASE user_confirmation');
+      throw error;
     }
   }
 
@@ -706,7 +741,17 @@ export class LibraryGovernanceStore {
     }> = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for (const patch of options.patches) {
+      const locks = new Map(this.manualEntries('metadata'));
+      for (const original of options.patches) {
+        const patch = { ...original };
+        const manual = patch.ruleSource.startsWith('manual');
+        const fields: Record<string, string> = JSON.parse(locks.get(patch.trackId) ?? '{}');
+        for (const field of Object.keys(patch)) {
+          if (['trackId','confidence','ruleSource'].includes(field)) continue;
+          if (!manual && fields[field]) Reflect.deleteProperty(patch, field);
+          else if (manual && Reflect.get(patch,field) !== undefined) fields[field] = batchId;
+        }
+        if (manual) this.decide('metadata', patch.trackId, JSON.stringify(fields));
         const existing = selectExisting.get(patch.trackId) as Record<string, unknown> | undefined;
         const strOrNull = (val: string | null | undefined, prev: unknown): string | null =>
           val === null ? null : val !== undefined ? val : (typeof prev === 'string' ? prev : null);
@@ -751,6 +796,7 @@ export class LibraryGovernanceStore {
         if (patch.editionKind !== undefined) touched.edition_kind = nextEditionKind;
         if (patch.editionLabel !== undefined) touched.edition_label = nextEditionLabel;
 
+        if (Object.keys(touched).length===0) continue;
         snapshots.push({
           trackId: patch.trackId,
           before: existing ? { ...existing } : null,
@@ -783,7 +829,7 @@ export class LibraryGovernanceStore {
       this.db.prepare(`
         INSERT INTO governance_batches (batch_id, action, title, affected_count, snapshot_json, created_at, reverted_at)
         VALUES (?, ?, ?, ?, ?, ?, NULL)
-      `).run(batchId, options.action, options.title, options.patches.length, JSON.stringify(snapshots), now);
+      `).run(batchId, options.action, options.title, snapshots.length, JSON.stringify(snapshots), now);
       this.setSetting('genre_overlay_revision', batchId);
       this.bumpRevision('overlay');
       this.db.exec('COMMIT');
@@ -793,7 +839,7 @@ export class LibraryGovernanceStore {
     }
 
     for (const notify of this.genreObservers) notify(options.patches.map(p=>p.trackId));
-    return { batchId, affectedCount: options.patches.length, createdAt: now };
+    return { batchId, affectedCount: snapshots.length, createdAt: now };
   }
 
   private static readonly OVERLAY_DATA_COLUMNS = [
@@ -1083,7 +1129,13 @@ export class LibraryGovernanceStore {
       }
       this.db.prepare('UPDATE governance_batches SET reverted_at = ? WHERE batch_id = ?').run(now, batchId);
       this.setSetting('genre_overlay_revision', randomUUID());
-      if (revertedCount > 0) this.bumpRevision('overlay');
+      if (revertedCount > 0) {
+        for (const [key, raw] of this.manualEntries('metadata')) {
+          const locks = Object.entries(JSON.parse(raw)).filter(([,id])=>id!==batchId);
+          if (raw.includes(batchId)) this.decide('metadata',key, locks.length ? JSON.stringify(Object.fromEntries(locks)) : null);
+        }
+        this.bumpRevision('overlay');
+      }
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -1263,7 +1315,8 @@ export class LibraryGovernanceStore {
     return map;
   }
 
-  upsertArtworkOverride(rec: ArtworkOverrideRecord): void {
+  upsertArtworkOverride(rec: ArtworkOverrideRecord, manual = false): void {
+    this.saveChoice('artwork',rec.albumKey,manual,()=> {
     this.db.prepare(`
       INSERT INTO artwork_overrides (album_key, root_id, relative_dir, file_path, source_label, width, height, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1284,6 +1337,7 @@ export class LibraryGovernanceStore {
       rec.updatedAt,
     );
     this.bumpRevision('artwork');
+    });
   }
 
   deleteArtworkOverride(albumKey: string): boolean {
@@ -1432,7 +1486,8 @@ export class LibraryGovernanceStore {
     `).run(key, value, Date.now());
   }
 
-  upsertLyricsOverride(rec: LyricsOverrideRecord): void {
+  upsertLyricsOverride(rec: LyricsOverrideRecord, manual = false): void {
+    this.saveChoice('lyrics',rec.trackId,manual,()=> {
     this.db.prepare(`
       INSERT INTO lyrics_overrides (track_id, lrc_text, source_label, updated_at)
       VALUES (?, ?, ?, ?)
@@ -1441,6 +1496,7 @@ export class LibraryGovernanceStore {
         source_label = excluded.source_label,
         updated_at = excluded.updated_at
     `).run(rec.trackId, rec.lrcText, rec.sourceLabel, rec.updatedAt);
+    });
   }
 
   getLyricsOverride(trackId: string): LyricsOverrideRecord | undefined {
@@ -1553,6 +1609,10 @@ export class LibraryGovernanceStore {
         updatedAt: Number(r.updated_at ?? 0),
       });
     }
+    for (const [id,json] of this.manualEntries('hidden')) {
+      const b = JSON.parse(json) as TrackSourceBindingRecord;
+      if (b.trackId === id && b.sourceRole === 'manual_hidden') map.set(id,b);
+    }
     return map;
   }
 
@@ -1657,6 +1717,7 @@ export class LibraryGovernanceStore {
           updated_at = excluded.updated_at
       `);
       for (const ov of overlayUpserts) {
+        if (this.manualValue('metadata', ov.trackId)) continue;
         upsertOverlay.run(
           ov.trackId, ov.role, ov.title ?? null, ov.artist ?? null, ov.canonicalArtist ?? null,
           ov.album ?? null, ov.year ?? null, ov.editionLabel ?? null,
