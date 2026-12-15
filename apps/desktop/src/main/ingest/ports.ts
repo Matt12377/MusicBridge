@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { CoreSupervisor } from '../core-supervisor.js'
 import type { IngestPorts } from './service.js'
@@ -6,6 +5,8 @@ import { simplify } from '../../shared/ingest-simplify.js'
 import { MultiSourceLyricsResolver } from '../../../../../packages/bridge-core/src/governance/multi-source-lyrics.js'
 import { key, requireGate } from './rules.js'
 import { coverHealth } from './album.js'
+import { ingestCategories } from '../../shared/ingest.js'
+import { MOUNT, LIBRARY } from './storage.js'
 
 function near(a:string,b:string):boolean {
   if (a===b || Math.min(a.length,b.length)<3 || Math.abs(a.length-b.length)>1)return false
@@ -40,6 +41,7 @@ export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>):IngestPo
   const dataset=async()=>(await core.request('commandOutbox.context',{})).datasetId
   const lyrics=new MultiSourceLyricsResolver(fetch)
   async function root(id:string,dir:string){
+    requireGate(ingestCategories.some(c=>dir===path.join(MOUNT,LIBRARY,c)),'仅允许六个正式音乐库。')
     requireGate(id===await dataset(),'工作库已变更，请重新预检。')
     const health=await core.request('libraryGovernance.getHealth',{})
     const rootPath=path.normalize(dir).normalize('NFC')
@@ -48,14 +50,17 @@ export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>):IngestPo
     const entries=await core.request('localRelocation.roots',{},id)
     const entry=entries.find(r=>r.root.id===roots[0].rootId && r.root.sourceRootId===roots[0].sourceRootId)
     requireGate(entry && entry.availability==='ONLINE' && entry.root.role==='library','目标音乐库不在线。')
-    return entry.root
+    return {target:entry.root,authority:JSON.stringify([id,dir,entry.root.id,entry.root.sourceRootId,entry.root.revision])}
   }
   return {
     dataset,
-    async assertActive(id,dir){await root(id,dir)},
-    async scan(id,dir){
-      const target=await root(id,dir)
-      await core.request('localScan.start',{commandId:randomUUID(),libraryRootId:target.id,expectedRootRevision:target.revision},id)
+    async assertActive(id,dir){return (await root(id,dir)).authority},
+    async scan(id,dir,expected,commandId){
+      const {target,authority}=await root(id,dir)
+      requireGate(expected===authority,'入库目标已变化，请核对原音乐库。')
+      const job=await core.request('localScan.start',{commandId,libraryRootId:target.id,expectedRootRevision:target.revision},id)
+      requireGate(job?.jobId && job.datasetId===id && job.libraryRootId===target.id && job.sourceRootId===target.sourceRootId
+        && job.rootRevision===target.revision && ['pending','running','completed'].includes(job.phase),'增量扫描尚未确认。')
     },
     async lookup(id,o){
       const fold=(v:string)=>key(o.category==='华语'?simplify(v):v)

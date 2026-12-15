@@ -135,6 +135,7 @@ function ingestClient(invoke:(channel:string,...args:unknown[])=>Promise<any>,ge
     prepare:(id,options,supplement)=>request('prepare',id,options,supplement),
     commit:(id,decision)=>request('commit',id,decision),
     retryScan:()=>request('retryScan'),
+    pendingScan:()=>request('pendingScan'),
     progress:()=>request('progress'),
   }
 }

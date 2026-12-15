@@ -22,6 +22,7 @@ export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeE
       switch(op){
         case 'list':return await service.list()
         case 'progress':return service.progress()
+        case 'pendingScan':return service.pendingScan()
         case 'open':
           requireGate(typeof a==='string','请选择预检目录。')
           {const result=await service.open(a,category(b));recheck();owner=frame;return result}
@@ -48,7 +49,7 @@ export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeE
         case 'commit':{
           requireGate(owner===frame && typeof a==='string' && b && typeof b==='object','请重新预检。')
           const choice=await dialog.showMessageBox(window,{type:'question',buttons:['取消','确认标准入库'],defaultId:0,cancelId:0,
-            message:'将复验通过的版本发布到正式曲库？',detail:'预检区原件将整目录移入隔离区并保留回滚清单。本机拖入的原件留在原地。入库后只启动目标分类的增量扫描。'})
+            message:'将复验通过的版本发布到正式曲库？',detail:service.confirmation(a)+'\n\n预检区原件将整目录移入隔离区并保留回滚清单。本机拖入的原件留在原地。入库后只启动目标分类的增量扫描。'})
           requireGate(choice.response===1,'已取消入库。')
           recheck()
           return await service.commit(a,b as IngestDecision)

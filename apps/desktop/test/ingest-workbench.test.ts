@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { simplify } from '../src/shared/ingest-simplify.js'
 import { clean, cueFile, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
 import { readAlbum, plan, rawIssues, suggestions, type RecordSet, type Song } from '../src/main/ingest/album.js'
-import { inventory, publish, subdir } from '../src/main/ingest/storage.js'
+import { inventory, publish, subdir, MOUNT, LIBRARY } from '../src/main/ingest/storage.js'
 import { IngestService, type IngestPorts } from '../src/main/ingest/service.js'
 import { desktopIngestPorts } from '../src/main/ingest/ports.js'
 import { closeRustMediaWorkerPool } from '../../../packages/bridge-core/src/library/rust-media-worker.js'
@@ -77,26 +77,37 @@ test('有损来源必须经用户确认，已有无损对照时只允许保留�
 })
 test('查重提示区分同名版次、近名艺术家，增量扫描限定当前库和目标根',async()=>{
   const calls:Array<[string,any,string?]>=[]
+  const dir=path.join(MOUNT,LIBRARY,'华语')
+  let revision='123',registered=dir,ack='pending'
   const core={async request(k:string,q:any,id?:string){
     calls.push([k,q,id])
     switch(k){
       case 'commandOutbox.context':return {datasetId:'a'}
-      case 'libraryGovernance.getHealth':return {roots:[{rootId:'root',path:'/test/华语',sourceRootId:'s'}]}
-      case 'localRelocation.roots':return [{root:{id:'root',sourceRootId:'s',revision:'123',role:'library'},availability:'ONLINE'}]
+      case 'libraryGovernance.getHealth':return {roots:[{rootId:'root',path:registered,sourceRootId:'s'}]}
+      case 'localRelocation.roots':return [{root:{id:'root',sourceRootId:'s',revision,role:'library'},availability:'ONLINE'}]
       case 'localArtist.search':return {albums:{items:[{title:'样本',artists:['陈洁仪'],trackCount:13,versionLabel:'首版'}]}}
       case 'localArtist.list':return {items:[{name:'陈洁丽'},{name:'陈洁仪'}]}
-      case 'localScan.start':return {}
+      case 'localScan.start':return {phase:ack,jobId:'job',libraryRootId:'root',sourceRootId:'s',rootRevision:revision,datasetId:'a'}
       default:throw new Error(k)
     }
   }}
   const ports=desktopIngestPorts(core as Parameters<typeof desktopIngestPorts>[0])
   const result=await ports.lookup('a',{...suggestions(mockRecord([['wav',1,'a']]),'华语'),artist:'陈洁仪'})
   assert.deepEqual(result.artists,['陈洁丽']);assert.equal(result.editions.length,1)
-  await assert.rejects(ports.scan('b','/test/华语'))
-  await assert.rejects(ports.scan('a','/test/华语/歌手'))
-  await ports.scan('a','/test/华语')
+  const authority=await ports.assertActive('a',dir)
+  await assert.rejects(ports.scan('b',dir,authority,'cmd'))
+  await assert.rejects(ports.scan('a',dir+'/歌手',authority,'cmd'))
+  revision='124'
+  await assert.rejects(ports.scan('a',dir,authority,'cmd'))
+  revision='123'
+  registered=path.join(MOUNT,LIBRARY,'非正式')
+  await assert.rejects(ports.assertActive('a',registered))
+  registered=dir
+  await ports.scan('a',dir,authority,'cmd')
   const scan=calls.filter(([k])=>k==='localScan.start')
   assert.equal(scan.length,1);assert.equal(scan[0][1].libraryRootId,'root');assert.equal(scan[0][2],'a')
+  ack='failed'
+  await assert.rejects(ports.scan('a',dir,authority,'cmd'))
 })
 async function fixture(){
   const mount=await mkdtemp(path.join(await realpath(tmpdir()),'ingest-test-'))
@@ -115,20 +126,46 @@ test('预检后如发生源文件变化，禁止发布',async()=>{
   const {mount,inbox,root,source}=await fixture()
   const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
   await writeFile(path.join(source,'sound.wav'),'1')
-  const original=await inventory(source),target=path.join(root,'测试')
+  const artist=await subdir(root,'艺人',true)
+  const original=await inventory(source),target=path.join(artist,'测试')
   await writeFile(path.join(source,'sound.wav'),'changed')
   await assert.rejects(publish({mount,source:original,staged:await inventory(stage),target,fromInbox:true,check:async()=>{},proof:[]}),/文件已变化/u)
   assert.equal(await readFile(path.join(source,'sound.wav'),'utf8'),'changed')
-  assert.deepEqual(await readdir(root),[])
+  assert.deepEqual(await readdir(artist),[])
 })
 test('目标已有空目录也不能覆盖',async()=>{
   const {mount,inbox,root,source}=await fixture()
   const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
-  const target=await subdir(root,'同名发行',true)
+  const target=await subdir(await subdir(root,'艺人',true),'同名发行',true)
   await assert.rejects(publish({mount,source:await inventory(source),staged:await inventory(stage),target,fromInbox:true,check:async()=>{},proof:[]}),/目标目录已存在/u)
   assert.deepEqual(await readdir(target),[])
 })
 const media=process.platform==='darwin' && process.env.MOUSA_INGEST_MEDIA_TEST==='1'
+test('拒绝非六库、专辑下嵌套、非预检区纯净候选的跨界发布',async()=>{
+  const {mount,inbox,root,source}=await fixture()
+  const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
+  const different=await subdir(await subdir(path.dirname(root),'其他',true),'艺人',true)
+  const artist=await subdir(root,'艺人',true)
+  const input={mount,source:await inventory(source),staged:await inventory(stage),target:path.join(artist,'测试'),fromInbox:true,check:async()=>{},proof:[]}
+  await assert.rejects(publish({...input,target:path.join(different,'专辑')}),/目录范围/u)
+  await assert.rejects(publish({...input,target:path.join(artist,'专辑','CD1')}),/目录范围/u)
+  await assert.rejects(publish({...input,staged:await inventory(source)}),/目录范围/u)
+  assert.deepEqual(await readdir(artist),[])
+})
+test('复验后目标抢先出现，保住已有发行并回滚待入库原件',{skip:!media},async()=>{
+  const {mount,inbox,root,source}=await fixture()
+  const stage=await subdir(await subdir(inbox,'.mousa-staging',true),'1',true)
+  const artist=await subdir(root,'艺人',true),target=path.join(artist,'发行')
+  await writeFile(path.join(source,'歌曲.wav'),'原件')
+  await writeFile(path.join(stage,'歌曲.wav'),'标准副本')
+  let n=0
+  const check=async()=>{
+    if(++n===2)await writeFile(path.join(await subdir(artist,'发行',true),'歌曲.wav'),'已有发行')
+  }
+  await assert.rejects(publish({mount,source:await inventory(source),staged:await inventory(stage),target,fromInbox:true,check,proof:[]}),/禁止覆盖/u)
+  for(const [dir,value] of [[source,'原件'],[stage,'标准副本'],[target,'已有发行']])
+    assert.equal(await readFile(path.join(dir,'歌曲.wav'),'utf8'),value)
+})
 test('本机编解码验证：初检拦截、标准化、歌词补齐、查重确认、原子发布与隔离清单',{skip:!media},async()=>{
   const {mount,root,source}=await fixture()
   const run=promisify(execFile)
@@ -137,9 +174,14 @@ test('本机编解码验证：初检拦截、标准化、歌词补齐、查重�
   await run('/opt/homebrew/bin/ffmpeg',['-v','error','-i',audio,path.join(source,'01. 之後.flac')])
   const jpg=path.join(mount,'cover-sample.jpg')
   await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','color=c=red:s=900x900','-frames:v','1',jpg])
-  const calls:string[]=[]
+  const calls:string[]=[],commands:string[]=[]
+  let authority='original'
   const ports:IngestPorts={
-    dataset:async()=>'test',assertActive:async()=>{},scan:async(_,dir)=>{calls.push(dir)},
+    dataset:async()=>'test',assertActive:async()=>authority,scan:async(_,dir,expected,cmd)=>{
+      assert.equal(expected,'original')
+      commands.push(cmd);calls.push(dir)
+      if(calls.length===1) throw new Error('模拟扫描回执超时')
+    },
     lyrics:async()=>Buffer.from('[00:00.20]歌词测试\n'),cover:async()=>readFile(jpg),
     lookup:async()=>({artists:['陈洁丽'],editions:['首版']}),
   }
@@ -158,8 +200,14 @@ test('本机编解码验证：初检拦截、标准化、歌词补齐、查重�
     assert.equal(candidate.tracks.length,1);assert.equal(candidate.tracks[0].sha,initial.tracks[0].sha)
     await assert.rejects(service.commit(candidate.id,{...approve,distinctArtist:false}))
     await assert.rejects(service.commit(candidate.id,{...approve,newEdition:false}))
+    authority='changed'
+    await assert.rejects(service.commit(candidate.id,approve),/音乐库授权/u)
+    authority='original'
+    assert.ok(service.confirmation(candidate.id).includes('测试版'))
     const output=await service.commit(candidate.id,approve)
-    assert.ok(output.scanned);assert.deepEqual(calls,[root])
+    assert.equal(output.scanned,false);assert.deepEqual(calls,[root]);assert.ok(service.pendingScan())
+    assert.equal(await service.retryScan(),true);assert.equal(service.pendingScan(),false)
+    assert.equal(commands[0],commands[1]);assert.deepEqual(calls,[root,root])
     const dir=path.join(mount,'RoonMusic',output.target)
     assert.deepEqual((await readdir(dir)).sort(),['01 之后.lrc','01 之后.wav','cover.jpg'])
     const stored=await readAlbum(await inventory(dir),()=>{})

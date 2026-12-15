@@ -14,7 +14,7 @@ try {
   requireGate(ingestCategories.includes(category as Category),'必须指定六库之一。')
   requireGate(process.env.MB_MEDIA_WORKER_BINARY && /^[a-f0-9]{64}$/u.test(process.env.MB_MEDIA_WORKER_BINARY_SHA256??''),'请设置已核验的 media-worker 及 SHA-256。')
   const service=new IngestService({
-    dataset:async()=> 'test-only',assertActive:async()=>{},lookup:async()=>({artists:[],editions:[]}),
+    dataset:async()=> 'test-only',assertActive:async()=> 'test-root',lookup:async()=>({artists:[],editions:[]}),
     lyrics:async()=>undefined, cover:async()=>undefined,
     scan:async()=>{throw new Error('测试副本不连接真实曲库。')},
   },mount)

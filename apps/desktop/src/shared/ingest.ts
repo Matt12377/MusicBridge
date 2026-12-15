@@ -42,6 +42,7 @@ export interface IngestApi {
   prepare(id: string, options: IngestOptions, supplement: boolean): Promise<IngestReport>
   commit(id: string, decision: IngestDecision): Promise<{target: string; scanned: boolean}>
   retryScan(): Promise<boolean>
+  pendingScan(): Promise<boolean>
   progress(): Promise<string>
 }
 declare global {

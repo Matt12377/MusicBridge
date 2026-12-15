@@ -12,11 +12,11 @@ import { GateError, requireGate, safeName, validLrc, validateOptions } from './r
 
 export interface IngestPorts {
   dataset():Promise<string>
-  assertActive(dataset:string,root:string):Promise<void>
+  assertActive(dataset:string,root:string):Promise<string>
   lookup(dataset:string,options:IngestOptions):Promise<{editions:string[];artists:string[]}>
   lyrics(tags:Tags,duration:number):Promise<Buffer|undefined>
   cover(o:IngestOptions):Promise<Buffer|undefined>
-  scan(dataset:string,root:string):Promise<void>
+  scan(dataset:string,root:string,authority:string,commandId:string):Promise<void>
 }
 interface Session {
   id:string
@@ -25,7 +25,7 @@ interface Session {
   original:RecordSet
   fromInbox:boolean
   candidate?:{
-    files:Inventory;target:string;root:string;report:IngestReport;proof:unknown
+    files:Inventory;target:string;root:string;authority:string;report:IngestReport;proof:unknown
   }
 }
 const albumName=(e:string)=>e.normalize('NFC')
@@ -34,9 +34,15 @@ export class IngestService {
   private folders=new Map<string,string>()
   private busy=false
   private state=''
-  private retry?:{dataset:string;root:string}
+  private retry?:{dataset:string;root:string;authority:string;commandId:string}
   constructor(private ports:IngestPorts,private mount=MOUNT){}
   progress(){return this.state}
+  pendingScan(){return Boolean(this.retry)}
+  confirmation(id:string){
+    const scope=this.current
+    requireGate(scope&&scope.id===id&&scope.candidate,'请先完成标准化及复验。')
+    return scope.name+' → '+scope.candidate.report.target
+  }
   private progressLine=(s:string)=>{this.state=s}
   private async exclusive<T>(run:()=>Promise<T>) {
     requireGate(!this.busy,'上一项预检任务尚未结束。')
@@ -96,6 +102,7 @@ export class IngestService {
       red.push('正式库查重未完成，请稍后重新预检')
       return {editions:[],artists:[]}
     }):{editions:[],artists:[]}
+    if(lookup.editions.length&&!options.edition)red.push('已存在同名候选，作为新版本入库须填写独立版次')
     let coverPreview:string|undefined
     if (record.cover && record.cover.bytes<4194304) {
       try {
@@ -186,8 +193,8 @@ export class IngestService {
       requireGate(!draft.red.length,draft.red.slice(0,3).join(' · '))
       await volume(this.mount)
       requireGate((await inventory(original.files.dir)).stamp===original.files.stamp,'源目录已变化，请重新打开。')
-      const root=path.join(this.mount,LIBRARY,o.category)
-      await this.ports.assertActive(scope.dataset,root)
+      const root=await subdir(await subdir(this.mount,LIBRARY),o.category)
+      const authority=await this.ports.assertActive(scope.dataset,root)
       const inbox=await subdir(this.mount,INBOX)
       const stageRoot=await subdir(inbox,'.mousa-staging',true)
       const stage=path.join(stageRoot,randomUUID())
@@ -197,7 +204,7 @@ export class IngestService {
       candidate.notes=[...draft.notes,...candidate.notes]
       const target=path.join(this.mount,LIBRARY,candidate.target)
       scope.id=candidate.id=randomUUID()
-      if(!candidate.red.length)scope.candidate={files:staged.files,target,root,report:structuredClone(candidate),proof}
+      if(!candidate.red.length)scope.candidate={files:staged.files,target,root,authority,report:structuredClone(candidate),proof}
       else scope.candidate=undefined
       return candidate
     })
@@ -206,10 +213,15 @@ export class IngestService {
     return this.exclusive(async()=>{
       const scope=this.current
       requireGate(scope&&scope.id===id&&scope.candidate,'请先完成标准化及复验。')
-      const {files,target,root,report,proof}=scope.candidate
+      requireGate(!this.retry,'请先完成上一张专辑的扫描重试。')
+      const {files,target,root,authority,report,proof}=scope.candidate
       requireGate(!report.red.length && decision && (!report.yellow.length||decision.acceptWarnings===true)
         && (!report.editions.length||decision.newEdition===true)&&(!report.artists.length||decision.distinctArtist===true),'请逐项确认查重结果与待补资料。')
-      const check=async()=>this.ports.assertActive(scope.dataset,root)
+      const check=async()=>{
+        await volume(this.mount)
+        requireGate(root===await subdir(await subdir(this.mount,LIBRARY),report.options.category)
+          && authority===await this.ports.assertActive(scope.dataset,root),'音乐库授权或目录已变化，请重新预检。')
+      }
       await check()
       const lookup=await this.ports.lookup(scope.dataset,report.options)
       requireGate(JSON.stringify(lookup.editions)===JSON.stringify(report.editions)
@@ -219,7 +231,7 @@ export class IngestService {
       requireGate(path.dirname(target)===parent,'目标目录异常。')
       await publish({mount:this.mount,source:scope.original.files,staged:files,target,fromInbox:scope.fromInbox,proof,check})
       this.current=undefined
-      this.retry={dataset:scope.dataset,root}
+      this.retry={dataset:scope.dataset,root,authority,commandId:randomUUID()}
       this.state='启动目标音乐库增量扫描'
       return {target:report.target,scanned:await this.startScan()}
     })
@@ -228,7 +240,7 @@ export class IngestService {
     const request=this.retry
     if(!request)return false
     try {
-      await this.ports.scan(request.dataset,request.root)
+      await this.ports.scan(request.dataset,request.root,request.authority,request.commandId)
       this.retry=undefined
       return true
     }catch{return false}

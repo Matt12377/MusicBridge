@@ -20,7 +20,7 @@ const busy = ref(false)
 const showLossy = computed(()=>report.value?.tracks.some(t => /^(MP3|M4A)/u.test(t.format)))
 const ready = computed(()=>{
   const d=report.value
-  return !busy.value && d?.prepared && !d.red.length && (!d.yellow.length||decision.acceptWarnings)
+  return !busy.value && !retry.value && d?.prepared && !d.red.length && (!d.yellow.length||decision.acceptWarnings)
     && (!d.editions.length||decision.newEdition)&&(!d.artists.length||decision.distinctArtist)
 })
 let listing=false
@@ -30,7 +30,7 @@ let pending=0
 async function refresh(){
   if(!api||busy.value||listing||report.value)return
   listing=true
-  try{ folders.value=await api.list();offline.value=false }
+  try{ retry.value=await api.pendingScan();folders.value=await api.list();offline.value=false }
   catch {offline.value=true;folders.value=[]}
   finally {listing=false}
 }
@@ -105,7 +105,7 @@ onBeforeUnmount(()=>{window.clearInterval(watchId);window.clearInterval(pending)
     <p v-if="error" class="red hint" role="alert">{{ error }}</p>
     <div v-if="notice||retry" class="hint line" role="status">
       <span class="grow">{{ notice }}</span>
-      <button v-if="retry" type="button" :disabled="busy" @click="rescan">重试增量扫描</button>
+      <button v-if="retry" type="button" :disabled="busy" @click="rescan">重试上次入库的增量扫描</button>
     </div>
     <div v-if="busy" class="hint" role="status"><progress /> {{ phase }}</div>
 

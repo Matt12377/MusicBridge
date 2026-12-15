@@ -5,6 +5,7 @@ import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { extension, requireGate, GateError } from './rules.js'
+import { ingestCategories } from '../../shared/ingest.js'
 
 export const MOUNT='/Volumes/RoonMusic-4'
 export const INBOX='_Mousa_Inbox'
@@ -111,8 +112,15 @@ export async function publish(input:{
   await volume(mount)
   const inbox=await subdir(mount,INBOX)
   const library=await subdir(mount,LIBRARY)
-  requireGate(sameOrInside(library,target) && path.dirname(path.dirname(staged.dir))===inbox
-    && (!fromInbox || path.dirname(source.dir)===inbox),'目录范围不匹配。')
+  const parts=path.relative(library,target).split(path.sep)
+  const stageRoot=await subdir(inbox,'.mousa-staging')
+  requireGate(parts.length===3 && ingestCategories.some(c=>c===parts[0])
+    && parts.every(name=>name.length>0 && !name.startsWith('.')) && target===path.join(library,...parts)
+    && path.dirname(staged.dir)===stageRoot && staged.dir===path.resolve(staged.dir)
+    && (fromInbox ? path.dirname(source.dir)===inbox && !path.basename(source.dir).startsWith('.')
+      : !sameOrInside(mount,source.dir) && !sameOrInside(source.dir,mount) && (await directory(source.dir)).dev!==(await directory(mount)).dev),
+    '目录范围不匹配。')
+  await subdir(await subdir(library,parts[0]),parts[1])
   requireGate(!await exists(target),'目标目录已存在，无法覆盖，请另选版次。')
   await directory(path.dirname(target))
   const id=new Date().toISOString().slice(0,10).replaceAll('-','')+'-Inbox-'+randomUUID()
@@ -134,7 +142,8 @@ export async function publish(input:{
     await input.check()
     await move(staged.dir,target)
   } catch(e) {
-    if (fromInbox && !await exists(target) && !await exists(source.dir)) {
+    // 复验后若别人先创建了目标，候选目录仍在才能确认移动尚未发生。
+    if (fromInbox && await exists(staged.dir) && !await exists(source.dir)) {
       try {
         await move(backup,source.dir)
         await writeNew(path.join(batch,'rolled-back.json'),JSON.stringify({id,rolledBack:true}))
