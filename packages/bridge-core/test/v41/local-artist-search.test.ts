@@ -52,8 +52,63 @@ function fixture(directory: string | null = null) {
   const localAlbums = { privateMobile: { refresh: async () => {}, revision: () => revision, current } } as unknown as LocalAlbumOwnerService;
   const options = { directory, collection, localAlbums, assertCurrent() {} };
   return { options, service: createLocalArtistSearchService(options), reopen: () => createLocalArtistSearchService(options), facts,
-    scans: () => scans, change(n: number, fields: LocalMetadata) { metadata.set(n, fields); highWater++; revision = `revision-${highWater}`; changed = [id(n)]; } };
+    scans: () => scans, refreshGroups() { revision += '-artwork'; },
+    change(n: number, fields: LocalMetadata) { metadata.set(n, fields); highWater++; revision = `revision-${highWater}`; changed = [id(n)]; } };
 }
+
+test('首次写入、仅摘要刷新和曲目增量均以可见成员校准计数、代表轨和歌词上限', async t => {
+  const f = fixture();
+  const port = f.options.localAlbums.privateMobile, original = port.current;
+  port.current = query => {
+    const page = original(query);
+    return {
+      ...page, items: page.items.map(row => row.album.id === 'album-1' ? {
+        ...row, album: { ...row.album, trackCount: 3, representativeTrackId: id(301),
+          lyricsStats: { missing: 1, unchecked: 2, online: true, checkedAt: null } },
+      } : row),
+    };
+  };
+  t.after(() => f.service.close());
+  const verify = async () => {
+    const search = await f.service.search({ query: '七里香', offset: 0, limit: 10 });
+    const artist = await f.service.queryArtistAlbums({ artistId: localArtistId('周杰伦'), relation: 'albums', offset: 0, limit: 10 });
+    for (const album of [search.albums.items[0]!, artist.items[0]!]) {
+      assert.equal(album.trackCount, 1);
+      assert.equal(album.representativeTrackId, id(1));
+      assert.equal(album.lyricsStats!.missing + album.lyricsStats!.unchecked, 1);
+    }
+  };
+  await verify();
+  f.refreshGroups(); await verify();
+  f.change(1, { ...f.facts(1).metadata, title: '七里香新版' }); await verify();
+  assert.equal(f.scans(), 1);
+});
+
+test('旧版派生索引在原水位修正摘要，保留搜索文档、成员与旧版四列写法', async t => {
+  const dir = temporaryDirectory(), f = fixture(dir);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const request = { query: '七里香', offset: 0, limit: 10 };
+  const before = await f.service.search(request); await f.service.close();
+  const file = path.join(dir, 'catalog.sqlite');
+  const snapshot = (db: DatabaseSync) => ['documents', 'members', 'state'].map(name => db.prepare('SELECT rowid,* FROM ' + name + ' ORDER BY rowid').all());
+  const db = new DatabaseSync(file);
+  const saved = snapshot(db);
+  try {
+    if (db.prepare('PRAGMA table_xinfo(albums)').all().some(c => c.name === 'track_count')) db.exec('ALTER TABLE albums DROP COLUMN track_count');
+    db.exec("UPDATE albums SET payload=json_set(payload,'$.trackCount',9) WHERE album_key='album-1'");
+  } finally { db.close(); }
+  const svc = f.reopen();
+  try {
+    assert.deepEqual(await svc.search(request), before);
+    assert.equal(f.scans(), 1, '不得重新枚举原库');
+  } finally { await svc.close(); }
+  const verified = new DatabaseSync(file);
+  try {
+    assert.deepEqual(snapshot(verified), saved);
+    verified.exec("INSERT INTO albums VALUES('empty','root','key','{\"trackCount\":0}')");
+    assert.equal(verified.prepare('SELECT count(*) n FROM albums a WHERE a.track_count IS NOT (SELECT count(*) FROM members m WHERE m.album_id=a.id)').get()?.n, 0);
+  } finally { verified.close(); }
+});
 
 test('本地艺人区分专辑归属与歌曲参与，保留结构化多人及含标点原名', async t => {
   const f = fixture(); t.after(() => f.service.close());

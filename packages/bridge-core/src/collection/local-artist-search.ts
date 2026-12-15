@@ -71,10 +71,12 @@ const mobileQuery = (patch: Partial<LocalAlbumSqlMobileQuery> = {}): LocalAlbumS
 });
 const APP_ID = 0x4d424153;
 const INDEX_WORK_SLICE_MS = 10;
+// 只读虚拟列与既有四列写入兼容，摘要和验收 SQL 共用一个值。
+const countColumn = "track_count INTEGER GENERATED ALWAYS AS (json_extract(payload,'$.trackCount')) VIRTUAL";
 const schema = `
 CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE tracks(id TEXT PRIMARY KEY,payload TEXT NOT NULL,performers TEXT NOT NULL,album_artists TEXT NOT NULL) STRICT;
-CREATE TABLE albums(id TEXT PRIMARY KEY,root_id TEXT NOT NULL,album_key TEXT NOT NULL,payload TEXT NOT NULL) STRICT;
+CREATE TABLE albums(id TEXT PRIMARY KEY,root_id TEXT NOT NULL,album_key TEXT NOT NULL,payload TEXT NOT NULL,${countColumn}) STRICT;
 CREATE TABLE members(album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,PRIMARY KEY(album_id,track_id)) STRICT;
 CREATE INDEX members_track ON members(track_id,album_id);
 CREATE TABLE track_artists(track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,artist_id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(track_id,artist_id)) STRICT;
@@ -210,6 +212,42 @@ export function createLocalArtistSearchService(options: {
     return prepared;
   }
   const lifetime = new AbortController();
+  // 治理层可隐藏曲目，同目录也可能有不同版次。校准只认这一张卡片的实际成员。
+  function alignSummary(db: DatabaseSync, id: string, album: LocalAlbumSummary, count: number, representative: string | null): void {
+    if (count === album.trackCount && representative === album.representativeTrackId) return;
+    const next = { ...album, trackCount: count, representativeTrackId: representative };
+    const stats = album.lyricsStats;
+    if (stats && stats.missing + stats.unchecked > count) {
+      const unchecked = Math.min(count, stats.unchecked);
+      next.lyricsStats = { ...stats, unchecked, missing: Math.min(stats.missing, count - unchecked) };
+    }
+    if (!isLocalAlbumSummary(next)) return fail('UNAVAILABLE');
+    stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(next), id);
+  }
+  function reconcileSummaries(db: DatabaseSync): void {
+    const rows = stmt(db, `SELECT a.id,a.payload,
+      (SELECT count(*) FROM members WHERE album_id=a.id) AS visible,
+      (SELECT min(track_id) FROM members WHERE album_id=a.id) AS first_id
+      FROM albums a WHERE a.track_count IS NOT (SELECT count(*) FROM members WHERE album_id=a.id)
+      OR (a.track_count=0 AND json_extract(a.payload,'$.representativeTrackId') IS NOT NULL)
+      OR (a.track_count>0 AND NOT EXISTS (SELECT 1 FROM members WHERE album_id=a.id AND track_id=json_extract(a.payload,'$.representativeTrackId')))`).all();
+    for (const row of rows) {
+      const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
+      const id = String(row.id), rep = album.representativeTrackId;
+      const keep = rep !== null && stmt(db, 'SELECT 1 FROM members WHERE album_id=? AND track_id=?').get(id, rep);
+      alignSummary(db, id, album, Number(row.visible), keep ? rep : row.first_id === null ? null : String(row.first_id));
+    }
+  }
+  function migrateAlbumCounts(db: DatabaseSync): void {
+    if (db.prepare('PRAGMA table_xinfo(albums)').all().some(row => row.name === 'track_count')) return;
+    // 只校准已有派生摘要，不重建全文索引，不推进 source 水位。中断会连同加列一起回滚。
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE albums ADD COLUMN ' + countColumn);
+      reconcileSummaries(db);
+      db.exec('COMMIT');
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+  }
   let refreshReadiness: Promise<'ready' | 'preparing'> | null = null;
   let preparationFailure: { error: unknown; revision: string | null; atMs: number } | null = null;
   const assertCurrent = () => { if (closed) fail('CLOSED'); options.assertCurrent(); };
@@ -237,6 +275,7 @@ export function createLocalArtistSearchService(options: {
       if (version === 0 && Number(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get()!.n) === 0) db.exec(schema);
       else if (version !== 1 || db.prepare('PRAGMA application_id').get()?.application_id !== APP_ID) return fail('UNAVAILABLE');
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) return fail('UNAVAILABLE');
+      migrateAlbumCounts(db);
       // 按主名与治理别名逐项校验完整匹配，避免多别名拼入 documents 后破坏艺人精准置顶。
       db.function('mb_artist_exact', { deterministic: false }, (artistName: unknown, queryExact: unknown, queryCompact: unknown) => {
         const name = typeof artistName === 'string' ? artistName : '';
@@ -355,11 +394,14 @@ export function createLocalArtistSearchService(options: {
     const row = stmt(db, 'SELECT payload FROM albums WHERE id=?').get(id);
     if (!row) return;
     const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
-    const members = stmt(db, 'SELECT t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=?').all(id);
+    const members = stmt(db, 'SELECT m.track_id,t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=? ORDER BY m.track_id').all(id);
     if (!members.length && album.trackCount !== 0) {
       forgetDocument(db, 'album', id, bulk);
       stmt(db, 'DELETE FROM albums WHERE id=?').run(id); return;
     }
+    const representative = members.some(member => member.track_id === album.representativeTrackId)
+      ? album.representativeTrackId : members.length ? String(members[0]!.track_id) : null;
+    alignSummary(db, id, album, members.length, representative);
     const performers = new Map<string, string>(), explicitOwners = new Map<string, string>();
     const sets = new Set<string>();
     for (const member of members) {
@@ -472,6 +514,8 @@ export function createLocalArtistSearchService(options: {
             touchedAlbums.add(id);
           }
         }
+        // 仅更新封面等摘要时不会调用 rebuildAlbum，也不能把目录原始计数写回索引。
+        reconcileSummaries(db);
       } else {
         for (const trackId of changes.trackIds) {
           check(); forgetTrack(db, trackId, touchedAlbums, touchedArtists);

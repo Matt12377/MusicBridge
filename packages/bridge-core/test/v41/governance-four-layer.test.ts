@@ -747,6 +747,15 @@ test('7.6.4 审计闭环：撤回中间批次、折叠修订、同名跨年代�
   const rawAlbum = makeAlbum({ id: 'alb-764', rootId, title: '专辑A', artists: ['艺人甲'], trackCount: 4, representativeTrackId: t1 });
   assert.equal(readOnly.projectLocalAlbumSummary(rawAlbum).trackCount, 3, '#02/#11: 无需外部 resolver 且只读模式应扣除被抑制曲目');
   assert.equal(storeProj.projectLocalAlbumSummary(rawAlbum).trackCount, 3);
+  // 部分曲目未绑定治理记录时，目录推算只适用于原始摘要。检索结果已有可见成员数。
+  const indexedPage = { offset: 0, limit: 10, total: 1, hasMore: false, revision: 'r1', items: [rawAlbum] };
+  const indexedArtist = storeProj.projectLocalArtistAlbumsPage({ ...indexedPage, artistId: 'artist', relation: 'albums' });
+  assert.equal(indexedArtist.items[0]?.trackCount, 4);
+  const emptyPage = { ...indexedPage, query: '', total: 0, items: [] };
+  const indexedSearch = storeProj.projectLocalArtistSearchResult({
+    query: '', revision: 'r1', artists: emptyPage, albums: { ...indexedPage, query: '' }, tracks: emptyPage,
+  });
+  assert.equal(indexedSearch.albums.items[0]?.trackCount, 4);
   assert.equal(readOnly.hasSuppressedTracksInDirScope(rootId, '艺人甲/专辑A'), true, '#16: 精确目录交集命中');
   assert.equal(readOnly.hasSuppressedTracksInDirScope(rootId, '艺人甲/专辑A/子目录'), false, '#16: 无关子目录不触发全组扫描');
 

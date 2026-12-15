@@ -872,7 +872,7 @@ export class GovernanceOverlayProjector {
   }>(
     album: T,
     resolveTrackDir?: (trackId: string) => string | undefined,
-    options?: { preserveMissingArtworkStatus?: boolean },
+    options?: { preserveMissingArtworkStatus?: boolean; visibleMembers?: boolean },
   ): T {
     const tables = this.getTables();
     let representativeTrackId = album.representativeTrackId;
@@ -920,7 +920,8 @@ export class GovernanceOverlayProjector {
     };
 
     // 同步扣除该目录内已被 PCM 实证归档或隔离的冗余/坏轨曲目数（不作用于单轨整轨备份卡）
-    if (album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedDirsByRoot.has(album.rootId)) {
+    // 艺人页和搜索结果已按 members 计数，不能再按目录扣除其他版本或已隔离的曲目。
+    if (!options?.visibleMembers && album.rootId && representativeTrackId && typeof trackCount === 'number' && trackCount > 1 && album.masterKind !== 'whole-disc-split' && tables.suppressedDirsByRoot.has(album.rootId)) {
       const dir = lookupDir();
       if (dir !== undefined) {
         const supCnt = this.getSuppressedCountForDir(album.rootId, dir);
@@ -1190,7 +1191,7 @@ export class GovernanceOverlayProjector {
   projectLocalArtistAlbumsPage(page: LocalArtistAlbumsPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalArtistAlbumsPage {
     return {
       ...page,
-      items: page.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir)),
+      items: page.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true })),
     };
   }
 
@@ -1207,7 +1208,7 @@ export class GovernanceOverlayProjector {
       artists: this.projectLocalArtistPage(result.artists),
       albums: {
         ...result.albums,
-        items: result.albums.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir)),
+        items: result.albums.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true })),
       },
       tracks: {
         ...result.tracks,
