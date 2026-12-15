@@ -1,3 +1,4 @@
+import { ingestHandler } from './ingest/ipc.js'
 import {FamilyDirectory, listener as familySession, owner as primaryMember, routedMember} from './family-directory.js'
 import { isLibraryHistoryCommand, isRetiredProcessingCommand } from './local-library-workbench/history-access.js'
 import { MobileServiceError } from '../../../../packages/bridge-core/src/mobile/types.js'
@@ -1643,6 +1644,7 @@ function registerIpcHandlers(
 ): void {
   if (!coreDataDirectory) throw new Error('命令outbox缺少私有数据目录')
   if (!mobileConnectionSettings) throw new Error('移动连接设置尚未初始化。')
+  registerPerformanceHandler('libraryIngest:command', ingestHandler(supervisor, requireTrustedRenderer))
   const desktopPersonalContent = createDesktopPersonalContentService({
     getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
     getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,

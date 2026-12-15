@@ -1,0 +1,49 @@
+export const ingestCategories = ['华语', '欧美', '日韩', '古典', '爵士', '纯音乐'] as const
+export type Category = typeof ingestCategories[number]
+export interface Release {
+  artist: string
+  album: string
+  year: string
+  edition: string
+  genre: string
+  composer: string
+}
+export interface IngestOptions extends Release {
+  category: Category
+  /** 审核后方可选择绝版有损来源。 */
+  rareLossy: boolean
+  tracks: Array<{ id: number; title: string; artist: string; number: number }>
+}
+export interface IngestReport {
+  id: string
+  name: string
+  options: IngestOptions
+  coverPreview?: string
+  prepared: boolean
+  target: string
+  tracks: Array<{ id: number; file: string; disc: number; format: string; duration: number; sha: string; retain: boolean }>
+  red: string[]
+  yellow: string[]
+  editions: string[]
+  artists: string[]
+  notes: string[]
+}
+export type IngestDecision = {
+  acceptWarnings: boolean
+  newEdition: boolean
+  distinctArtist: boolean
+}
+export interface IngestApi {
+  list(): Promise<Array<{ name: string; id: string; version: string }>>
+  open(id: string, category: Category): Promise<IngestReport>
+  choose(category: Category): Promise<IngestReport | null>
+  onDrop(handler:(ticket:string)=>void):()=>void
+  drop(ticket:string, category: Category): Promise<IngestReport | null>
+  prepare(id: string, options: IngestOptions, supplement: boolean): Promise<IngestReport>
+  commit(id: string, decision: IngestDecision): Promise<{target: string; scanned: boolean}>
+  retryScan(): Promise<boolean>
+  progress(): Promise<string>
+}
+declare global {
+  interface Window { mousaIngest?: IngestApi }
+}

@@ -1,3 +1,4 @@
+import { ingestClient } from './ingest-client.js'
 import { createLocalAlbumClient } from './local-album-client.js'
 import { createArtistCatalogClient } from './artist-catalog-client.js'
 import { createLocalWorkbenchClient, installTrustedDirectoryDrop, type TrustedDirectoryDropEvent } from './local-workbench-client.js'
@@ -91,6 +92,7 @@ const preparationZipClient = createPreparationZipClient(invokeScoped, getDataset
 const localAlbumClient = createLocalAlbumClient(invokeScoped, getDatasetId)
 const localWorkbenchClient = createLocalWorkbenchClient(invokeScoped, getDatasetId)
 
+contextBridge.exposeInMainWorld('mousaIngest', Object.freeze(ingestClient(invokePerformance, file => webUtils.getPathForFile(file))))
 contextBridge.exposeInMainWorld('musicBridgeCatalog', Object.freeze(createArtistCatalogClient(invokeScoped, getDatasetId)))
 
 contextBridge.exposeInMainWorld(
