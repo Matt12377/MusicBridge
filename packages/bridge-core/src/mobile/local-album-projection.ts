@@ -422,7 +422,7 @@ export function createMobileLocalAlbumProjection(options: {
     prepareTrack(row, enabled, legacyEditionId, rowOrdinal)();
   const revision = (scopeRevision: string, enabled: boolean): string => 'mr:' + hash([
     datasetId, ownerEpoch, scopeRevision, 'MOBILE_DIRECTORY_V1', enabled, options.dsdToPcmAvailable?.() === true,
-    ...(options.governanceProjector ? ['GOV_FOLD_V1', options.governanceProjector.foldingRevision()] : []),
+    ...(options.governanceProjector ? ['GOV_FOLD_V2', options.governanceProjector.foldingRevision()] : []),
   ]);
   // 与目录 DTO 共用唯一修订作者；内容围栏不为取得水位执行整页 SQL。
   const catalogRevision = (enabled = false): string => guarded(() => revision(currentRevision(), enabled));

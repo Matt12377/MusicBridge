@@ -932,3 +932,107 @@ test('7.6.6 手机端折叠性能与零热路径 lstat/trackDetail：直用 row.
   // 覆写封面应生成与基础 artworkSourceRevision 不同的 artworkId（避免误跳 dir 查表丢失 124 条封面覆写）
   assert.notEqual(inf.artworkId.split(':').at(-1), ones.artworkId.split(':').at(-1), '带治理封面覆写的专辑必须产生独立修订的 artworkId');
 });
+
+test('7.6.7 真实 OwnerRuntime -> MobileOwner 端到端折叠：allGroups 必须透传，Mariah Carey #1 多版绝不平铺', async t => {
+  const { randomUUID } = await import('node:crypto');
+  const { mkdir } = await import('node:fs/promises');
+  const { createCollectionRepository } = await import('../../src/collection/repository.js');
+  const { createLocalAlbumOwnerRuntime } = await import('../../src/collection/local-album-browser/owner-runtime.js');
+  const { createMobileOwnerService } = await import('../../src/mobile/owner-service.js');
+  const { authorizeSourceDirectory, sourceRootAvailability } = await import('../../src/recording/source-files.js');
+
+  const dir = tmpDir('mb-gov-767-e2e-');
+  const media = path.join(dir, 'music');
+  await mkdir(media, { recursive: true });
+  const repo = createCollectionRepository({ filePath: path.join(dir, 'collection.sqlite') });
+  const govStore = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  const projector = new GovernanceOverlayProjector(govStore);
+  let albumRuntime: ReturnType<typeof createLocalAlbumOwnerRuntime> | undefined;
+  t.after(async () => {
+    await albumRuntime?.close();
+    govStore.close();
+    repo.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const source = repo.sources.authorize(randomUUID(), await authorizeSourceDirectory(media));
+  const root = repo.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: source.id, role: 'library' });
+  const datasetId = randomUUID();
+  const parserVersion = 'music-metadata-11.15.0/mbrs003-v1';
+  const mkItem = (relative: string, albumTitle: string, artist: string, trackNo: number, year: string) => ({
+    relative,
+    signature: `905969670:${trackNo}:1000:1700000000:1700000000`,
+    parserVersion,
+    outcome: 'accepted' as const,
+    fields: { title: `Track ${trackNo}`, artist, album: albumTitle, year, disc: '1', track: String(trackNo) },
+    failureCode: null,
+    reused: false,
+    readFacts: {
+      technical: { container: 'FLAC' as const, codec: 'FLAC', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 200, evidence: 'bounded-parser-reported' as const },
+      coverEvidence: [],
+      readEvidence: { bytesRead: 64, readCalls: 1, maxReadBytes: 64, allocationBytes: 64, elapsedMs: 1, wholeAudioHash: false as const, wholeAudioDecode: false as const },
+    },
+  });
+
+  const cur = repo.localCatalog.root(root.id);
+  const pending = repo.localScan.start({ commandId: randomUUID(), datasetId, libraryRootId: cur.id, expectedRootRevision: cur.revision, parserVersion }).job;
+  const job = repo.localScan.resume({ commandId: randomUUID(), jobId: pending.jobId, expectedRevision: pending.jobRevision });
+  const batch = {
+    batchId: randomUUID(),
+    jobId: job.jobId,
+    expectedJobRevision: job.jobRevision,
+    checkpointBefore: job.checkpointRef,
+    items: [
+      mkItem('Mariah Carey/#1 to Infinity [US]/01.flac', '#1 to Infinity', 'Mariah Carey', 1, '2015'),
+      mkItem('Mariah Carey/#1 to Infinity [JP]/01.flac', '#1 To Infinity', 'Mariah Carey', 2, '2015'),
+      mkItem('Mariah Carey/#1 to Infinity [Deluxe]/01.flac', '#1 to Infinity (U.S Version) (1到无限)', 'Mariah Carey', 3, '2015'),
+      mkItem("Mariah Carey/#1's [1998]/01.flac", "#1's", 'Mariah Carey', 4, '1998'),
+      mkItem("Mariah Carey/#1's [HiRes]/01.flac", "#1's", 'Mariah Carey', 5, '2022'),
+    ],
+    frontier: [],
+    completed: true,
+  };
+  repo.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job.jobId, batch });
+  repo.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job.jobId, batchId: batch.batchId, expectedRevision: job.jobRevision });
+
+  albumRuntime = createLocalAlbumOwnerRuntime({
+    repository: repo,
+    datasetId,
+    assertCurrent() {},
+    readRootViews: async () => Promise.all(repo.localCatalog.roots().map(async r => ({
+      root: r,
+      label: 'NAS',
+      availability: await sourceRootAvailability(repo.sources.root(r.sourceRootId)),
+    }))),
+  });
+  assert.equal(typeof albumRuntime.localAlbums.privateMobile.allGroups, 'function', 'owner-runtime 必须向 mobileOwner 透传 privateMobile.allGroups');
+
+  const mobileOwner = createMobileOwnerService({
+    collection: repo,
+    datasetId,
+    ownerEpoch: randomUUID(),
+    localAlbums: albumRuntime.localAlbums,
+    governanceProjector: projector,
+    assertCurrent() {},
+  });
+  const reply = await mobileOwner.dispatch({
+    kind: 'catalog',
+    datasetId,
+    request: {
+      operation: 'listAlbums',
+      serverId: randomUUID(),
+      offset: 0,
+      limit: 100,
+      q: '',
+      albumId: null,
+      itemId: null,
+      expectedRevision: null,
+    },
+  });
+  assert.ok('items' in reply && 'total' in reply, 'mobileOwner.dispatch 应返回正常目录快照');
+  assert.equal(reply.total, 2, '5 张 Mariah Carey #1 原始目录专辑必须经真实 OwnerRuntime 折叠为 2 部作品');
+  assert.equal(reply.items.length, 2);
+  const labels = reply.items.map(i => (i as { title: string; editionLabel: string }).editionLabel).sort();
+  assert.ok(labels.some(l => l.includes('3版') || l.includes('3 个版本')), `应包含 3 版标识，实际: ${JSON.stringify(labels)}`);
+  assert.ok(labels.some(l => l.includes('2版') || l.includes('2 个版本')), `应包含 2 版标识，实际: ${JSON.stringify(labels)}`);
+});

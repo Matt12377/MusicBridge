@@ -149,6 +149,7 @@ export function createLocalAlbumOwnerRuntime(options: {
       read: (...args: Parameters<typeof service.privateMobile.read>) => foreground(() => service.privateMobile.read(...args)),
       current: (...args: Parameters<typeof service.privateMobile.current>) => foregroundSync(() => service.privateMobile.current(...args)),
       revision: () => foregroundSync(() => service.privateMobile.revision()),
+      ...(service.privateMobile.allGroups ? { allGroups: () => foregroundSync(() => service.privateMobile.allGroups!()) } : {}),
     },
     queryAlbums: (...args: Parameters<typeof service.queryAlbums>) => args[1]?.purpose === 'background'
       ? service.queryAlbums(...args) : foreground(() => service.queryAlbums(...args)),

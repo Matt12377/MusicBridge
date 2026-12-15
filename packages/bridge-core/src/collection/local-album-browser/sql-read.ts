@@ -412,7 +412,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   install('mb_album_root_view', value => JSON.stringify(roots.get(String(value)) ?? null))
   install('mb_album_root_label', value => roots.get(String(value))?.label ?? '本地来源')
   install('mb_album_online', value => roots.get(String(value))?.availability === 'ONLINE' ? 1 : 0)
-  install('mb_album_artwork_state', (albumKey, rootId, editionId, representativeTrackId, membershipDigest) => {
+  const resolveArtworkState = (albumKey: unknown, rootId: unknown, editionId: unknown, representativeTrackId: unknown, membershipDigest: unknown): string | null => {
     if (typeof albumKey !== 'string' || typeof rootId !== 'string' || !roots.has(rootId)) return unavailable()
     // 同组的三处状态表达式共用本次run的有界缓存；空串只代表内部unknown，finally即清除。
     const result = cached(JSON.stringify(['artwork-state', albumKey, rootId]), () => {
@@ -425,7 +425,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       return roots.get(rootId)?.availability === 'ONLINE' && value !== 'unknown' ? value : ''
     })
     return result || null
-  })
+  }
+  install('mb_album_artwork_state', resolveArtworkState)
   install('mb_album_organization', value => organizations.get(String(value))?.role ?? null)
   install('mb_album_organization_revision', value => { const fact=organizations.get(String(value)); return fact ? JSON.stringify(fact) : null })
   install('mb_album_root_name', value => organizations.get(String(value))?.rootName ?? '')
@@ -484,7 +485,8 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     typeof directory === 'string' ? directory : null,
   ) ? 1 : 0)
   install('mb_album_missing', (title, artist, album) => JSON.stringify((['title','artist','album'] as const).filter((_, index) => !String([title,artist,album][index] ?? '').trim())))
-  install('mb_album_sort', value => String(value).normalize('NFKD').toLocaleLowerCase('en').replace(/\d+/gu, raw => { const number = raw.replace(/^0+(?=\d)/u, ''); return `${String(number.length).padStart(6, '0')}:${number}` }))
+  const albumSortKey = (value: unknown): string => String(value).normalize('NFKD').toLocaleLowerCase('en').replace(/\d+/gu, raw => { const number = raw.replace(/^0+(?=\d)/u, ''); return `${String(number.length).padStart(6, '0')}:${number}` })
+  install('mb_album_sort', albumSortKey)
   const tokenCount = (field: 'title' | 'artist', value: SQLOutputValue): number => typeof value === 'string' && value
     ? Number(cached(JSON.stringify(['token-count', field, value]), () => String(codec.versionTokens({ [field]: value }).length))) : 0
   install('mb_album_version', (title, artist, album) => {
@@ -2730,13 +2732,36 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   function queryAllMobileGroups(): LocalAlbumSqlMobilePage {
     return run(() => {
       const compact = compactGroups(null)
+      if (compact) {
+        if (compact.groups.size === 0) return { revision: scope.revision, total: 0, items: [] }
+        const obsByKey = new Map<string, string>()
+        for (const obs of observations) obsByKey.set(`${obs.rootId}\0${obs.albumKey}`, obs.state)
+        const keyed: Array<{ sortKey: string; albumKey: string; row: LocalAlbumSqlMobileRow }> = []
+        for (const payload of compact.groups.values()) {
+          assertReadActive()
+          const raw = JSON.parse(payload) as Record<string, unknown>
+          const rootId = String(raw.root_id), albumKey = String(raw.album_key)
+          const invState = resolveArtworkState(albumKey, rootId, raw.edition_id ?? null, raw.representative_track_id ?? null, raw.membership_digest ?? null)
+          const online = Number(raw.online) === 1
+          const currentState = invState ?? (online ? (obsByKey.get(`${rootId}\0${albumKey}`) ?? null) : null)
+          const hasArtwork = currentState === 'missing' ? 0 : currentState === 'available' ? 1 : Number(raw.source_has_artwork)
+          const missingArtwork = online && currentState === 'missing' ? 1 : 0
+          const album = summary({ ...raw, has_artwork: hasArtwork, missing_artwork: missingArtwork })
+          if (!roots.has(album.rootId) || rootId !== album.rootId || albumKey !== album.id
+            || typeof raw.artwork_source_revision !== 'string' || !/^[a-f0-9]{64}$/u.test(raw.artwork_source_revision)) return unavailable()
+          const directory = typeof raw.directory === 'string' ? raw.directory : null
+          keyed.push({
+            sortKey: albumSortKey(raw.title),
+            albumKey: album.id,
+            row: { album, groupHash: hash([album.rootId, album.id]), artworkSourceRevision: raw.artwork_source_revision, member: null, directory },
+          })
+        }
+        keyed.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : a.albumKey < b.albumKey ? -1 : a.albumKey > b.albumKey ? 1 : 0))
+        const items = keyed.map(entry => entry.row)
+        return { revision: scope.revision, total: items.length, items }
+      }
       const order = 'mb_album_sort(g.title),g.album_key'
-      const rawRows = compact ? [...compact.groups.values()] : null
-      if (rawRows && rawRows.length === 0) return { revision: scope.revision, total: 0, items: [] }
-      const rows = rawRows
-        ? statement(`${compactFactsSql()}, mobile_page_groups AS MATERIALIZED(SELECT * FROM group_facts),${artworkOverlay('mobile_page_groups')}
-            SELECT g.* FROM groups g ORDER BY ${order}`).all({ ...rootBindings(null), compactRows: `[${rawRows.join(',')}]` })
-        : statement(`${sql} SELECT g.* FROM groups g ORDER BY ${order}`).all(cueBindings(null))
+      const rows = statement(`${sql} SELECT g.* FROM groups g ORDER BY ${order}`).all(cueBindings(null))
       const items: LocalAlbumSqlMobileRow[] = rows.map(row => {
         const album = summary(row)
         if (!roots.has(album.rootId) || row.root_id !== album.rootId || row.album_key !== album.id
