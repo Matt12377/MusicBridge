@@ -41,3 +41,7 @@ clang -O3 -fmodules-cache-path="$root/Caches/clang" -I"$dst" scripts/library-ing
 ```
 
 桌面端解析工具位于 M2 Max 当前用户的 `Library/Application Support/Mousa/Tools/mousa-dst`。它与 Homebrew 的 ffmpeg、ffprobe 分开校验，均在应用签名资源目录之外。应用更新不能重签 Resources 内已封签的原生程序。
+
+### 在用索引与 CUE 末段
+
+采集只统计 current.json 指向的声学索引。若采集中切换代次，或同一代有重复身份，核验失败。原始逐帧比较保留 CUE 末轨没有终点的提示。另用 CUE旧尾段只读核对.csv 的 ffprobe 采样数与音频时基精确相乘，原路径、未改变的源文件、末轨起点、旧声学终点均相符才计入补证。复核脚本不会用相似歌名或近似时长替代。

@@ -6,6 +6,30 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 def read(p):
     with p.open('rt',encoding='utf-8-sig')as f:return list(csv.DictReader(f))
+def verify_tail(o):
+    # 已有 22 条整轨的末段在 CUE 未填写终点，不能凭起点或标题相同就判为同一段。
+    from links import key,nfc
+    from fractions import Fraction
+    old,new=[set(json.load(gzip.open(o/('links-'+label+'.gz')))['cue']) for label in ('before','after')]
+    frames={}
+    for r in read(o/'CUE旧尾段只读核对.csv'):
+        p=nfc(r['文件'].split('/',1)[1])
+        start,end,hz=int(r['起点']),int(r['旧声学终点']),int(r['每秒帧数'])
+        if not (0<=start<end and hz>0 and Fraction(r['时基'])*int(r['ffprobe总采样'])*hz==end):
+            raise ValueError('整轨末段采样数不一致')
+        if key([p,start,None,hz]) not in old&new:raise ValueError('整轨末段起点未命中')
+        frames[p,start,end,hz]=r['文件']
+    for label,marks in [('before',old),('after',new)]:
+        missing=set()
+        for row in map(json.loads,gzip.open(o/'anchor.gz')):
+            _,_,p,cue,s,e,hz=row
+            if cue and key([nfc(p),s,e,hz])not in marks:missing.add((nfc(p),s,e,hz))
+        if missing!=frames.keys():raise ValueError('原始 CUE 与实测末段仍有未核对差异')
+        snapshot=json.load(gzip.open(o/(label+'.gz')))
+        current={k:snapshot['files'][k]for k in frames.values()}
+        if label=='before':original=current
+        elif current!=original:raise ValueError('整轨源文件变化，需重新核对')
+    print('原始 CUE 缺终点，已从未变动音源的实际采样数逐帧核准',len(frames))
 def inspect(o):
     plan=json.loads((o/'plan.json').read_text())
     rows=[]
@@ -53,6 +77,7 @@ def inspect(o):
     print('正式路径与文件尺寸、900 项 PCM、248 首解析与解码回执一致')
 def main(o):
     inspect(o)
+    verify_tail(o)
     tools=Path(__file__).resolve().parent
     jobs=[
         ('audit.py','--before','before.gz','--after','after.gz','--plan','plan.json'),

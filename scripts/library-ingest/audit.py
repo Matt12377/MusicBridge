@@ -78,8 +78,15 @@ def open_db(p):
 def capture():
     root=Path.home()/'Library/Application Support/Mousa/data'
     files=inventory()
-    ids=subprocess.check_output(['pgrep','-f','^/Applications/Mousa.app/Contents/'],text=True).split()
-    opened=subprocess.check_output(['lsof','-nP','-p',','.join(ids),'-Fn'],text=True).splitlines()
+    # 媒体子进程可能在枚举途中退出。只采信一次完整成功的进程快照。
+    for attempt in range(4):
+        ids=subprocess.check_output(['pgrep','-f','^/Applications/Mousa.app/Contents/'],text=True).split()
+        try:
+            opened=subprocess.check_output(['lsof','-nP','-p',','.join(ids),'-Fn'],text=True).splitlines()
+            break
+        except subprocess.CalledProcessError:
+            if attempt==3:raise
+            time.sleep(.25)
     catalogs=[p for p in root.glob('artist-search/*/catalog.sqlite') if 'n'+str(p) in opened]
     if len(catalogs)!=1:raise RuntimeError('未定位到正在使用的唯一索引，请等待启动完成')
     cat=open_db(root/'collection.v1.sqlite');gov=open_db(root/'library-governance.v1.sqlite');idx=open_db(catalogs[0])
@@ -101,9 +108,20 @@ def capture():
             active.append(sha((p.name,*r)))
     keys['hearts']=sorted(active);stats['hearts']=len(active)
     vectors=[]
-    for p in root.glob('recommendations-index/*/audio_features.v1.sqlite'):
+    # 每次更新均保留上一代文件，不能把历史副本累加到在用向量，也不能用旧版补齐缺口。
+    index=root/'recommendations-index'
+    pointer=index/'current.json'
+    marker=pointer.read_bytes()
+    active=json.loads(marker)['dir']
+    if not isinstance(active,str) or not active or active.startswith('.') or Path(active).name!=active:
+        raise ValueError('当前声学索引代次无效')
+    generation=index/active
+    if generation.resolve(strict=True)!=generation:raise ValueError('当前声学索引路径异常')
+    for p in [generation/'audio_features.v1.sqlite']:
         db=open_db(p);num=db.execute('select count(*) from acoustic_tracks').fetchone()[0]
-        if num<143980:continue
+        stats['clapGeneration']=active
+        if db.execute('select count(distinct source_entity_id) from acoustic_tracks').fetchone()[0]!=num:
+            raise ValueError('声学索引身份重复')
         meta=json.loads(p.with_name('manifest.json').read_text());width=2*int(meta['embeddingDim'])
         with p.with_name('embeddings_fp16.bin').open('rb')as f:
             if os.fstat(f.fileno()).st_size!=width*num:raise ValueError('向量文件尺寸不符')
@@ -111,6 +129,7 @@ def capture():
                 f.seek(i*width);b=f.read(width)
                 if len(b)!=width:raise ValueError('声学向量不完整')
                 vectors.append(sha([k,hashlib.sha256(b).hexdigest()]))
+    if pointer.read_bytes()!=marker:raise ValueError('采集期间声学代次变化，请重试')
     keys['clap']=sorted(vectors);stats['clap']=len(vectors)
     rids={rid:p[len(base)+1:] for rid,p in cat.execute("select r.id,json_extract(s.data,'$.path') from local_catalog_roots r join source_roots s on s.id=r.source_root_id") if p in [base+'/'+a for a in roots]}
     if len(rids)!=6 or set(rids.values())!=set(roots):raise ValueError('六库根不匹配')
