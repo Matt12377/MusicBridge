@@ -14,6 +14,7 @@ export interface UpnpStreamDescriptor {
   sourceLoopbackUrl: string;
   formatHint: string;
   mimeType: string;
+  durationMs?: number;
   localFilePath?: string;
   ffmpegPath?: string;
   startPositionMs?: number;
@@ -23,6 +24,21 @@ export interface UpnpStreamDescriptor {
   sourceTruePeakDb?: number | undefined;
   resolvedIrPath?: string | null;
   sessionId: string;
+}
+
+const WAV_HEADER_BYTES = 44;
+const MAX_STREAMING_WAV_DATA_BYTES = 2_147_483_388; // Matches LpcmStreamOutput kAlignedStreamingWavBytes (exact multiple of 6)
+const MAX_EOF_SILENCE_PAD_BYTES = 131_072; // <= ~0.5s @ 44.1kHz/24-bit; closes tiny rounding deficits cleanly
+const DSP_STREAM_STARTUP_TIMEOUT_MS = 15_000;
+
+interface PendingLpcmEntry {
+  sessionId: string;
+  descriptor: UpnpStreamDescriptor;
+  stream: PassThrough;
+  res: ServerResponse;
+  headersReady: boolean;
+  abortBeforeHeaders: (statusCode: number) => void;
+  markHeadersReady: () => void;
 }
 
 function normalizeRemoteIp(addr: string | undefined): string {
@@ -45,7 +61,7 @@ export class UpnpMediaServer {
 
   private lpcmIngressServer: NetServer | null = null;
   private lpcmIngressPort = 0;
-  private readonly pendingLpcmStreams = new Map<string, { sessionId: string; stream: PassThrough }>();
+  private readonly pendingLpcmStreams = new Map<string, PendingLpcmEntry>();
 
   private readonly descriptors = new Map<string, UpnpStreamDescriptor>();
 
@@ -112,62 +128,185 @@ export class UpnpMediaServer {
   }
 
   private handleLpcmSocket(socket: Socket): void {
-    let headerBuf = Buffer.alloc(0);
-    let targetStream: PassThrough | null = null;
-    let headerDone = false;
+    let preambleBuf: Buffer = Buffer.alloc(0);
+    let wavHdrBuf: Buffer = Buffer.alloc(0);
+    let entry: PendingLpcmEntry | null = null;
+    let preambleDone = false;
+    let wavHeaderDone = false;
+    let streamFinished = false;
+    let sampleRateHz = 0;
+    let totalContentLength: number | null = null;
+    let bytesWritten = 0;
 
-    const writeWithBackpressure = (buf: Buffer) => {
-      if (!targetStream || targetStream.destroyed) {
+    const writeFramed = (buf: Buffer): void => {
+      if (streamFinished || buf.length === 0) return;
+      if (!entry || entry.stream.destroyed) {
         socket.destroy();
         return;
       }
-      if (!targetStream.write(buf)) {
+      let slice = buf;
+      if (totalContentLength !== null) {
+        const remaining = totalContentLength - bytesWritten;
+        if (remaining <= 0) {
+          streamFinished = true;
+          entry.stream.end();
+          return;
+        }
+        if (slice.length > remaining) {
+          slice = slice.subarray(0, remaining);
+        }
+      }
+      bytesWritten += slice.length;
+      const reachedLimit = totalContentLength !== null && bytesWritten >= totalContentLength;
+      if (!entry.stream.write(slice) && !reachedLimit) {
         // Real TCP backpressure: pause loopback TCP reads until HTTP renderer drains PassThrough!
         socket.pause();
-        targetStream.once('drain', () => {
+        entry.stream.once('drain', () => {
           if (!socket.destroyed) socket.resume();
         });
       }
+      if (reachedLimit) {
+        streamFinished = true;
+        entry.stream.end();
+      }
+    };
+
+    const consumeWavHeader = (incoming: Buffer): void => {
+      if (!entry) return;
+      wavHdrBuf = wavHdrBuf.length === 0 ? incoming : Buffer.concat([wavHdrBuf, incoming]);
+      if (wavHdrBuf.length < WAV_HEADER_BYTES) return;
+
+      const wavHeader = Buffer.from(wavHdrBuf.subarray(0, WAV_HEADER_BYTES));
+      const firstPcm = wavHdrBuf.subarray(WAV_HEADER_BYTES);
+      wavHdrBuf = Buffer.alloc(0);
+      wavHeaderDone = true;
+
+      const validWav =
+        wavHeader.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        wavHeader.subarray(8, 12).toString('ascii') === 'WAVE' &&
+        wavHeader.subarray(36, 40).toString('ascii') === 'data';
+
+      if (validWav) {
+        let dataBytes = wavHeader.readUInt32LE(40);
+        // When native decoder doesn't know duration (e.g. FFmpeg pipe for APE/WV/OGG),
+        // patch the RIFF/data sizes from catalog metadata duration so renderers display true length.
+        if (
+          dataBytes === MAX_STREAMING_WAV_DATA_BYTES &&
+          entry.descriptor.durationMs &&
+          entry.descriptor.durationMs > 0 &&
+          Number.isFinite(sampleRateHz) &&
+          sampleRateHz > 0
+        ) {
+          const startMs = Math.max(0, entry.descriptor.startPositionMs ?? 0);
+          const endMs =
+            entry.descriptor.endPositionMs && entry.descriptor.endPositionMs > startMs
+              ? entry.descriptor.endPositionMs
+              : entry.descriptor.durationMs;
+          const effectiveMs = Math.max(1_000, endMs - startMs);
+          const estFrames = Math.round((effectiveMs * sampleRateHz) / 1000);
+          const patchedDataBytes = Math.min(MAX_STREAMING_WAV_DATA_BYTES, Math.max(6, estFrames * 6));
+          wavHeader.writeUInt32LE(patchedDataBytes + 36, 4);
+          wavHeader.writeUInt32LE(patchedDataBytes, 40);
+          dataBytes = patchedDataBytes;
+        }
+        totalContentLength = WAV_HEADER_BYTES + dataBytes;
+      }
+
+      if (entry.res.destroyed || entry.res.writableEnded) {
+        socket.destroy();
+        return;
+      }
+
+      entry.markHeadersReady();
+      if (!entry.res.headersSent) {
+        const headers: Record<string, string> = {
+          'Content-Type': 'audio/wav',
+          'transferMode.dlna.org': 'Streaming',
+          'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
+          'Cache-Control': 'no-store',
+        };
+        // Explicit Content-Length is required by strict MPD/UPnP renderers (e.g. Aurender N200)
+        // which abort chunked audio/wav streams immediately. Deliberately omit Accept-Ranges: none
+        // so MPD fetches the stream in a single clean GET without Range retry loops.
+        if (totalContentLength !== null && totalContentLength > WAV_HEADER_BYTES) {
+          headers['Content-Length'] = String(totalContentLength);
+        }
+        entry.res.writeHead(200, headers);
+      }
+      entry.stream.pipe(entry.res);
+
+      writeFramed(wavHeader);
+      if (firstPcm.length > 0) writeFramed(firstPcm);
     };
 
     const onData = (chunk: Buffer) => {
-      if (headerDone) {
-        writeWithBackpressure(chunk);
+      if (wavHeaderDone) {
+        writeFramed(chunk);
         return;
       }
-      headerBuf = Buffer.concat([headerBuf, chunk]);
-      const nl = headerBuf.indexOf(0x0a);
+      if (preambleDone) {
+        consumeWavHeader(chunk);
+        return;
+      }
+      preambleBuf = Buffer.concat([preambleBuf, chunk]);
+      const nl = preambleBuf.indexOf(0x0a);
       if (nl < 0) {
-        if (headerBuf.length > 256) socket.destroy();
+        if (preambleBuf.length > 256) socket.destroy();
         return;
       }
-      const line = headerBuf.subarray(0, nl).toString('utf8').trim();
-      const rest = headerBuf.subarray(nl + 1);
-      headerDone = true;
+      const line = preambleBuf.subarray(0, nl).toString('utf8').trim();
+      const rest = preambleBuf.subarray(nl + 1);
+      preambleBuf = Buffer.alloc(0);
+      preambleDone = true;
       const parts = line.split(' ');
       if (parts[0] !== 'MOUSA-LPCM-V1' || !parts[1]) {
         socket.destroy();
         return;
       }
       const streamId = parts[1];
-      const entry = this.pendingLpcmStreams.get(streamId);
-      targetStream = entry?.stream ?? null;
-      if (!targetStream || targetStream.destroyed) {
+      sampleRateHz = Number(parts[2] ?? 0);
+      const found = this.pendingLpcmStreams.get(streamId);
+      if (!found || found.stream.destroyed || found.res.destroyed || found.res.writableEnded) {
         socket.destroy();
         return;
       }
-      targetStream.once('close', () => {
+      entry = found;
+      entry.stream.once('close', () => {
         if (!socket.destroyed) socket.destroy();
       });
-      if (rest.length > 0) writeWithBackpressure(rest);
+      if (rest.length > 0) consumeWavHeader(rest);
     };
 
     socket.on('data', onData);
     socket.on('end', () => {
-      targetStream?.end();
+      if (!entry) return;
+      if (!entry.headersReady) {
+        entry.abortBeforeHeaders(502);
+        return;
+      }
+      if (!streamFinished && totalContentLength !== null && bytesWritten < totalContentLength) {
+        const deficit = totalContentLength - bytesWritten;
+        if (deficit > 0 && deficit <= MAX_EOF_SILENCE_PAD_BYTES && !entry.stream.destroyed) {
+          // Pad tiny ms-to-frame rounding deficit with digital silence so HTTP Content-Length completes cleanly
+          entry.stream.write(Buffer.alloc(deficit));
+          bytesWritten += deficit;
+        }
+      }
+      if (!streamFinished) {
+        streamFinished = true;
+        entry.stream.end();
+      }
     });
     socket.on('error', () => {
-      targetStream?.end();
+      if (!entry) return;
+      if (!entry.headersReady) {
+        entry.abortBeforeHeaders(502);
+        return;
+      }
+      if (!streamFinished) {
+        streamFinished = true;
+        entry.stream.end();
+      }
     });
   }
 
@@ -190,7 +329,11 @@ export class UpnpMediaServer {
     if (desc) {
       for (const [streamId, entry] of [...this.pendingLpcmStreams.entries()]) {
         if (entry.sessionId === desc.sessionId) {
-          entry.stream.end();
+          if (!entry.headersReady) {
+            entry.abortBeforeHeaders(503);
+          } else {
+            entry.stream.end();
+          }
           this.pendingLpcmStreams.delete(streamId);
         }
       }
@@ -245,26 +388,80 @@ export class UpnpMediaServer {
     }
 
     // Per-connection unique streamId prevents a probe GET closing from deleting a subsequent playback stream!
+    // Defer HTTP 200 headers until the native engine writes the 44-byte RIFF/WAVE header so we send
+    // an exact Content-Length (required by Aurender N200 / MPD renderers) and return 502 cleanly on open errors.
     const lpcmStreamId = `${descriptor.sessionId}-${randomBytes(4).toString('hex')}`;
     const pt = new PassThrough({ highWaterMark: 128 * 1024 });
-    this.pendingLpcmStreams.set(lpcmStreamId, { sessionId: descriptor.sessionId, stream: pt });
 
-    res.writeHead(200, {
-      'Content-Type': 'audio/wav',
-      'transferMode.dlna.org': 'Streaming',
-      'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
-      'Cache-Control': 'no-store',
-    });
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    let detachEngineError: (() => void) | null = null;
 
-    res.on('close', () => {
-      pt.destroy();
+    const cleanupStartup = () => {
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      if (detachEngineError) {
+        detachEngineError();
+        detachEngineError = null;
+      }
+    };
+
+    const removeEntry = () => {
       const cur = this.pendingLpcmStreams.get(lpcmStreamId);
       if (cur?.stream === pt) {
         this.pendingLpcmStreams.delete(lpcmStreamId);
       }
+    };
+
+    const entry: PendingLpcmEntry = {
+      sessionId: descriptor.sessionId,
+      descriptor,
+      stream: pt,
+      res,
+      headersReady: false,
+      markHeadersReady: () => {
+        entry.headersReady = true;
+        cleanupStartup();
+      },
+      abortBeforeHeaders: (statusCode: number) => {
+        cleanupStartup();
+        removeEntry();
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          res.writeHead(statusCode, { 'Cache-Control': 'no-store' });
+          res.end();
+        }
+        pt.destroy();
+      },
+    };
+
+    this.pendingLpcmStreams.set(lpcmStreamId, entry);
+
+    startupTimer = setTimeout(() => {
+      if (!entry.headersReady) {
+        this.logger.warn('upnp_dsp_wav_header_timeout', { sessionId: descriptor.sessionId });
+        entry.abortBeforeHeaders(502);
+      }
+    }, DSP_STREAM_STARTUP_TIMEOUT_MS);
+    startupTimer.unref();
+
+    detachEngineError = this.engine.addListener({
+      onError: (sid, message) => {
+        if (
+          !entry.headersReady &&
+          (sid === '*' || sid === descriptor.sessionId) &&
+          !message.includes('下游已断开')
+        ) {
+          entry.abortBeforeHeaders(502);
+        }
+      },
     });
 
-    pt.pipe(res);
+    res.on('close', () => {
+      cleanupStartup();
+      pt.destroy();
+      removeEntry();
+    });
 
     const started = await this.engine.play({
       sessionId: descriptor.sessionId,
@@ -282,12 +479,8 @@ export class UpnpMediaServer {
       ...(descriptor.sourceTruePeakDb !== undefined ? { sourceTruePeakDb: descriptor.sourceTruePeakDb } : {}),
       resolvedIrPath: descriptor.resolvedIrPath ?? null,
     });
-    if (!started) {
-      pt.end();
-      const cur = this.pendingLpcmStreams.get(lpcmStreamId);
-      if (cur?.stream === pt) {
-        this.pendingLpcmStreams.delete(lpcmStreamId);
-      }
+    if (!started && !entry.headersReady) {
+      entry.abortBeforeHeaders(502);
     }
   }
 
@@ -297,7 +490,9 @@ export class UpnpMediaServer {
     res: ServerResponse,
   ): Promise<void> {
     const controller = new AbortController();
-    req.on('close', () => controller.abort());
+    res.on('close', () => {
+      if (!res.writableFinished) controller.abort();
+    });
     try {
       const headers: Record<string, string> = {};
       if (typeof req.headers.range === 'string') headers.Range = req.headers.range;

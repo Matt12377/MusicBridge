@@ -244,10 +244,15 @@ test('UpnpMediaServer enforces peer IP allowlist and streams live 64-bit DSP WAV
     const response = await fetch(publicUrl);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'audio/wav');
+    const contentLengthHeader = response.headers.get('content-length');
+    assert.ok(contentLengthHeader && Number(contentLengthHeader) > 44, `dsp-wav 必须携带精确 Content-Length（实测 ${contentLengthHeader}）`);
+    assert.equal(response.headers.get('accept-ranges'), null, 'dsp-wav 不得发送 Accept-Ranges: none 以免触发 MPD Range 重试');
     const streamed = Buffer.from(await response.arrayBuffer());
+    assert.equal(streamed.length, Number(contentLengthHeader), 'dsp-wav 实际响应字节数必须严格等于 Content-Length');
     assert.equal(streamed.subarray(0, 4).toString('ascii'), 'RIFF');
     assert.equal(streamed.subarray(8, 12).toString('ascii'), 'WAVE');
     assert.equal(streamed.readUInt16LE(34), 24); // 24-bit output!
+    assert.equal(streamed.readUInt32LE(40) + 44, streamed.length);
     assert.ok(streamed.length > 44 + 48000 * 6 * 0.5);
 
     // Revoked token returns 404
@@ -1145,6 +1150,132 @@ test('getTrackLoudness 支持 mt:/lt:/track:/裸UUID 与 relativePath 回退查�
 
     assert.deepEqual(coordinator.getTrackLoudness('44444444-4444-4444-8444-444444444444'), { found: false });
     await coordinator.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UpnpMediaServer 对未知时长 WAV 按 durationMs 补齐 Content-Length、静音补尾，并忽略下游断开误报', async () => {
+  const { createConnection } = await import('node:net');
+  const dir = makeTmpDir('mb-upnp-cl-');
+  const logger = createLogger('error');
+  try {
+    let listener: { onError?: (sid: string, msg: string) => void } = {};
+    let mode: 'patch-and-pad' | 'startup-error' = 'patch-and-pad';
+    const fakeEngine = {
+      isAvailable: () => true,
+      addListener: (l: typeof listener) => {
+        listener = l;
+        return () => {
+          if (listener === l) listener = {};
+        };
+      },
+      play: async (cmd: { sessionId: string; lpcmPort?: number; lpcmStreamId?: string }) => {
+        if (mode === 'startup-error') {
+          setTimeout(() => listener.onError?.(cmd.sessionId, 'AudioToolbox 无法识别该音频容器'), 10);
+          return true;
+        }
+        const sock = createConnection({ host: '127.0.0.1', port: cmd.lpcmPort! }, () => {
+          const sr = 44100;
+          const unknownDataBytes = 2_147_483_388; // LpcmStreamOutput kAlignedStreamingWavBytes
+          const hdr = Buffer.alloc(44);
+          hdr.write('RIFF', 0, 'ascii');
+          hdr.writeUInt32LE(unknownDataBytes + 36, 4);
+          hdr.write('WAVE', 8, 'ascii');
+          hdr.write('fmt ', 12, 'ascii');
+          hdr.writeUInt32LE(16, 16);
+          hdr.writeUInt16LE(1, 20);
+          hdr.writeUInt16LE(2, 22);
+          hdr.writeUInt32LE(sr, 24);
+          hdr.writeUInt32LE(sr * 6, 28);
+          hdr.writeUInt16LE(6, 32);
+          hdr.writeUInt16LE(24, 34);
+          hdr.write('data', 36, 'ascii');
+          hdr.writeUInt32LE(unknownDataBytes, 40);
+          // Send 1.0s duration metadata -> expected 44100*6 = 264600 bytes; send 120 bytes fewer to test silence padding!
+          const pcm = Buffer.alloc(44100 * 6 - 120, 0x11);
+          sock.write(`MOUSA-LPCM-V1 ${cmd.lpcmStreamId} ${sr} 24 2\n`);
+          sock.write(hdr);
+          sock.end(pcm);
+        });
+        return true;
+      },
+      stop: () => undefined,
+      setTelemetry: () => undefined,
+      getTelemetry: () => ({ state: 'idle' }),
+      shutdown: async () => undefined,
+    } as unknown as AudioEngineProcess;
+
+    const mediaServer = new UpnpMediaServer(fakeEngine, logger);
+    await mediaServer.ensureListeningForPeer('127.0.0.1');
+    try {
+      const { publicUrl } = mediaServer.registerStream({
+        peerIp: '127.0.0.1',
+        mode: 'dsp-wav',
+        sourceLoopbackUrl: 'http://127.0.0.1:1/unused.ape',
+        formatHint: 'ape',
+        mimeType: 'audio/wav',
+        durationMs: 1_000,
+        dspConfig: createDefaultAudioDspConfig(),
+        effectiveLevelingDb: 0,
+        resolvedIrPath: null,
+        sessionId: 'sess-ape-cl',
+      });
+      const res = await fetch(publicUrl);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-length'), String(44 + 44100 * 6));
+      assert.equal(res.headers.get('accept-ranges'), null);
+      const body = Buffer.from(await res.arrayBuffer());
+      assert.equal(body.length, 44 + 44100 * 6);
+      assert.equal(body.readUInt32LE(40), 44100 * 6);
+      assert.equal(body.readUInt32LE(4), 44100 * 6 + 36);
+      // Trailing 120 bytes must be zero-padded digital silence
+      assert.ok(body.subarray(body.length - 120).every((b) => b === 0));
+
+      // Startup decode failure before WAV header must return 502 cleanly
+      mode = 'startup-error';
+      const { publicUrl: errUrl } = mediaServer.registerStream({
+        peerIp: '127.0.0.1',
+        mode: 'dsp-wav',
+        sourceLoopbackUrl: 'http://127.0.0.1:1/broken.flac',
+        formatHint: 'flac',
+        mimeType: 'audio/wav',
+        durationMs: 1_000,
+        dspConfig: createDefaultAudioDspConfig(),
+        effectiveLevelingDb: 0,
+        resolvedIrPath: null,
+        sessionId: 'sess-broken',
+      });
+      const errRes = await fetch(errUrl);
+      assert.equal(errRes.status, 502);
+    } finally {
+      await mediaServer.shutdown();
+    }
+
+    // UpnpOutputAdapter.handleEngineError must ignore downstream disconnect while honoring real decode errors
+    let adapterListener: { onError?: (sid: string, msg: string) => void } = {};
+    const adapterEngine = {
+      isAvailable: () => true,
+      addListener: (l: typeof adapterListener) => { adapterListener = l; return () => undefined; },
+      stop: () => undefined,
+      setTelemetry: () => undefined,
+      getTelemetry: () => ({ state: 'playing' }),
+      shutdown: async () => undefined,
+    } as unknown as AudioEngineProcess;
+    const store = new AudioDspStore(path.join(dir, 'dsp'));
+    const upnp = new UpnpOutputAdapter(adapterEngine, store, logger);
+    const terminals: string[] = [];
+    upnp.setTerminalHandler((r) => terminals.push(r));
+    (upnp as unknown as { activeSessionId: string }).activeSessionId = 'upnp-sess-1';
+    (upnp as unknown as { transportState: string }).transportState = 'playing';
+
+    adapterListener.onError?.('upnp-sess-1', 'UPnP 音频流下游已断开');
+    assert.deepEqual(terminals, [], '下游 HTTP 断开不得立即触发 media_error');
+    assert.equal((upnp as unknown as { activeSessionId?: string }).activeSessionId, 'upnp-sess-1');
+
+    adapterListener.onError?.('upnp-sess-1', 'AudioToolbox 无法识别该音频容器');
+    assert.deepEqual(terminals, ['media_error'], '真实解码失败必须立即触发 media_error');
+    await upnp.shutdown();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

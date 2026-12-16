@@ -493,6 +493,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
       mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(baseStartMs > 0 ? { startPositionMs: baseStartMs } : {}),
@@ -576,6 +577,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
       mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
@@ -713,6 +715,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
       mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(request.segmentStartMs !== undefined && request.segmentStartMs > 0 ? { startPositionMs: request.segmentStartMs } : {}),
@@ -1126,8 +1129,16 @@ export class UpnpOutputAdapter implements RoonPort {
     this.telemetryChangeHandler?.(pub);
   }
 
-  private handleEngineError(sessionId: string, _message: string): void {
+  private handleEngineError(sessionId: string, message: string): void {
     if (!this.activeSessionId || (sessionId !== '*' && sessionId !== this.activeSessionId)) return;
+    // Downstream HTTP socket close (e.g. renderer probe GET, reconnect, or hardware Stop on Aurender Conductor)
+    // must NOT immediately revoke the active stream or misclassify as fatal media_error;
+    // AVTransport polling accurately tracks STOPPED / ended / media_error from the renderer itself.
+    if (message.includes('下游已断开')) {
+      this.logger.debug('upnp_lpcm_downstream_closed', { sessionId });
+      return;
+    }
+    this.logger.warn('upnp_engine_error', { sessionId, message });
     this.stopPolling();
     const req = this.activeRequest;
     const gen = this.activeGeneration;
