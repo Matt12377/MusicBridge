@@ -302,6 +302,7 @@ const actualQualityDetail = computed(() => {
       <div class="now-playing-lyrics" aria-label="歌词滚动区域">
         <div v-if="props.playbackSource==='local_file' || props.lyricsSnapshot.source || props.localLyricsMatchState.status !== 'hidden'" class="now-playing-lyrics-toolbar">
           <button v-if="corrections && props.playbackSource==='local_file' && currentTrack" class="lyrics-match-trigger" type="button" @click="corrections.open('lyrics',playbackState?.local?.local_track_id || currentTrack.id)">匹配/更换歌词</button>
+          <button v-if="corrections && props.playbackSource==='local_file' && currentTrack" class="lyrics-match-trigger" type="button" @click="corrections.reveal(playbackState?.local?.local_track_id || currentTrack.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
           <span v-if="props.lyricsSnapshot.source === 'roon-display'" class="lyrics-source-label">歌词来源：Roon Web Display</span>
           <span v-if="props.lyricsSnapshot.source === 'netease'" class="lyrics-source-label">歌词来源：网易云</span>
           <button

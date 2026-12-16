@@ -10,6 +10,7 @@ import TrackArtwork from './TrackArtwork.vue'
 import PlayerReferenceIcon from './player/PlayerReferenceIcon.vue'
 import type { ZoneLifecycleStatus } from '../zone-lifecycle.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
+import { useCorrections } from '../manual-corrections.js'
 import { useAudioEngine } from '../composables/useAudioEngine.js'
 import { useAcoustics } from '../composables/useAcoustics.js'
 
@@ -42,6 +43,7 @@ const emit = defineEmits<{
 }>()
 
 const mousaHeart = inject(mousaHeartKey, undefined)
+const corrections = useCorrections()
 const audioEngine = useAudioEngine()
 const acoustics = useAcoustics()
 const audioDspStatusClass = computed(() => {
@@ -123,6 +125,16 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
           @click.stop="emit('open-album')"
         >
           <i class="bi bi-disc" aria-hidden="true"></i>
+        </button>
+        <button
+          v-if="corrections && playbackState?.source === 'local_file'"
+          type="button"
+          class="player-album-button"
+          aria-label="在访达中打开所在文件夹"
+          title="在访达中打开所在文件夹"
+          @click.stop="corrections.reveal(playbackState.local?.local_track_id || currentTrack.id)"
+        >
+          <i class="bi bi-folder2-open" aria-hidden="true"></i>
         </button>
         <button
           v-if="mousaHeart && currentHeartInput"

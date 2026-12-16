@@ -202,6 +202,7 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
             <template v-if="corrections && tracks.length">
               <button type="button" class="secondary-button" @click="corrections.open('cover', tracks[0]?.id, album)">更换封面</button>
               <button type="button" class="secondary-button" @click="corrections.open('info', tracks.find(t=>t.id===album.representativeTrackId)?.id || tracks[0]?.id, album, tracks)">整理专辑信息</button>
+              <button type="button" class="secondary-button" @click="corrections.reveal(tracks.find(t=>t.id===album.representativeTrackId)?.id || tracks[0]?.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
             </template>
             <button type="button" class="secondary-button" :disabled="sendingToRecording || !props.tracks.length" @click="sendAlbumToRecordingDraft"><i class="bi bi-vinyl" aria-hidden="true"></i> {{ sendingToRecording ? '正在发送…' : '发送到录音草稿' }}</button>
           </div>

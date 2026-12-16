@@ -12,6 +12,7 @@ import type {
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
 import { canOpenRecordingAlbum } from '../../composables/catalog/resolveTrackAlbumTarget.js'
+import { localRevealTrackIdFromRecording, useCorrections } from '../../manual-corrections.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
@@ -64,6 +65,7 @@ const vVisibleItem: ObjectDirective<HTMLElement,MousaDaily35Item> = {
 
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
+const corrections = useCorrections()
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 const expandedSlot = ref<number | null>(null)
 
@@ -499,6 +501,16 @@ function toggleReason(slotIndex: number): void {
               <i class="bi bi-disc" aria-hidden="true"></i>
             </button>
             <button
+              v-if="corrections && localRevealTrackIdFromRecording(item.recording)"
+              type="button"
+              class="mousa-icon-btn mousa-action-hover"
+              aria-label="在访达中打开所在文件夹"
+              title="在访达中打开所在文件夹"
+              @click.stop="corrections.reveal(localRevealTrackIdFromRecording(item.recording))"
+            >
+              <i class="bi bi-folder2-open" aria-hidden="true"></i>
+            </button>
+            <button
               type="button"
               class="mousa-icon-btn"
               :class="item.aggregatedLiked ? 'is-hearted' : 'mousa-action-hover'"
@@ -724,7 +736,7 @@ function toggleReason(slotIndex: number): void {
 }
 .mousa-daily-header {
   display: grid;
-  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 124px;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 158px;
   gap: 12px;
   height: 32px;
   padding: 0 10px;
@@ -743,7 +755,7 @@ function toggleReason(slotIndex: number): void {
 }
 .mousa-daily-row {
   display: grid;
-  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 124px;
+  grid-template-columns: 32px minmax(230px, 1.65fr) minmax(110px, 0.78fr) minmax(132px, 0.82fr) 50px 158px;
   gap: 12px;
   height: 60px;
   padding: 0 10px;

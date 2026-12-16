@@ -5111,8 +5111,7 @@ export class LibraryGovernanceService {
   }
 
   resolvePath(input: { rootId: string; relativePath: string }): { fullPath: string; exists: boolean } {
-    const snap = this.getSnapshot(false);
-    const root = snap.rootsById.get(input.rootId);
+    const root = this.getRootByIdFast(input.rootId);
     if (!root || !root.path) {
       throw new Error('未找到对应的本地曲库根目录');
     }

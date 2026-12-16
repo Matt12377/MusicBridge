@@ -8,6 +8,7 @@ import {
 } from '@music-bridge/contracts'
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
+import { useCorrections } from '../../manual-corrections.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
+const corrections = useCorrections()
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 
 const activeChannel = computed(() =>
@@ -220,6 +222,16 @@ function formatDuration(durationMs: number | undefined): string {
         <span class="mousa-track-duration" role="cell">{{ formatDuration(item.recording.durationMs) }}</span>
         <div class="mousa-track-actions" role="cell">
           <button
+            v-if="corrections"
+            type="button"
+            class="mousa-icon-btn"
+            aria-label="在访达中打开所在文件夹"
+            title="在访达中打开所在文件夹"
+            @click.stop="corrections.reveal(item.localTrackId)"
+          >
+            <i class="bi bi-folder2-open" aria-hidden="true"></i>
+          </button>
+          <button
             type="button"
             class="mousa-icon-btn"
             aria-label="加入播放队列"
@@ -272,8 +284,8 @@ function formatDuration(durationMs: number | undefined): string {
 }
 .mousa-channel-dot { width: 7px; height: 7px; border-radius: 999px; flex: 0 0 7px; }
 
-.mousa-channel-header { display: grid; grid-template-columns: 32px minmax(200px, 1.45fr) minmax(90px, 0.72fr) minmax(110px, 0.85fr) 62px 52px 72px; gap: 10px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(128, 128, 128, 0.16); font-size: 11.5px; opacity: 0.54; }
-.mousa-channel-row { display: grid; grid-template-columns: 32px minmax(200px, 1.45fr) minmax(90px, 0.72fr) minmax(110px, 0.85fr) 62px 52px 72px; gap: 10px; height: 54px; padding: 0 10px; align-items: center; border-radius: 7px; border-bottom: 1px solid rgba(128, 128, 128, 0.09); transition: background-color 120ms ease; }
+.mousa-channel-header { display: grid; grid-template-columns: 32px minmax(200px, 1.45fr) minmax(90px, 0.72fr) minmax(110px, 0.85fr) 62px 52px 104px; gap: 10px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(128, 128, 128, 0.16); font-size: 11.5px; opacity: 0.54; }
+.mousa-channel-row { display: grid; grid-template-columns: 32px minmax(200px, 1.45fr) minmax(90px, 0.72fr) minmax(110px, 0.85fr) 62px 52px 104px; gap: 10px; height: 54px; padding: 0 10px; align-items: center; border-radius: 7px; border-bottom: 1px solid rgba(128, 128, 128, 0.09); transition: background-color 120ms ease; }
 .mousa-channel-row:hover, .mousa-channel-row:focus-within { background: rgba(128, 128, 128, 0.10); }
 .mousa-slot-num { font-size: 12px; opacity: 0.48; font-variant-numeric: tabular-nums; text-align: center; }
 .mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }

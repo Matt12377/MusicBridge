@@ -11,6 +11,9 @@ import LocalOrganizerDialog from './LocalOrganizerDialog.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 import { localLibraryScanPresentation } from '../../composables/application/local-library-browser/scan-presentation.js'
 import { localLibraryPlaybackStatus, localPlaybackSubmissionUnconfirmed, mbQueueOwnershipStatus } from '../player/details.js'
+import { useCorrections } from '../../manual-corrections.js'
+
+const corrections = useCorrections()
 
 const props = defineProps<{ session: ReturnType<typeof useLocalLibrary>; playbackState: PlaybackSnapshot | null; browser?: ReturnType<typeof useLocalAlbumBrowser>; workspace?: LocalWorkbenchLibrary; scanJobs?: readonly ScanJobRecord[]; scanStatusError?: string; externalRelocationDialog?: boolean; externalMaintenanceDialogs?: boolean; externalSessionLifecycle?: boolean; viewMode?: 'albums' | 'tracks'; selectedTrackId?: string | null; albumBackLabel?: string }>()
 const emit = defineEmits<{ 'open-queue': []; 'open-outbox': []; 'open-settings': []; 'recover-local-lock': []; updated: []; 'update:viewMode': [value: 'albums' | 'tracks']; 'update:selectedTrackId': [value: string | null]; 'back-album': []; 'select-album': [] }>()
@@ -179,6 +182,7 @@ defineExpose({ returnMaintenanceFocus: organizerReturnFocus })
           @visible-range="model.ensureRange" @update:scroll-top="model.scrollTop = $event"
           @play="model.playTrack($event.id)" @queue="model.playTrack($event.id, 'APPEND_MB_QUEUE')" @play-next="model.playTrack($event.id, 'PLAY_NEXT_MB_QUEUE')">
           <template #row-detail="{ track }"><button type="button" class="row-action local-detail-button" :data-local-detail-track="track.id" :aria-label="`查看 ${track.title} 的版本与文件详情`" @click.stop="openDetail(track, $event)">详情</button></template>
+          <template #context-extra="{ track, close }"><button v-if="corrections" type="button" role="menuitem" @click="corrections.reveal(track.id); close()"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button></template>
           <template v-if="!props.browser && model.selectionMode" #row-leading="{ track }"><label class="local-track-choice" @click.stop @dblclick.stop @keydown.enter.stop><input type="checkbox" :checked="model.selectedTrackIds.includes(track.id)" :aria-label="`选择 ${track.title}`" @change="model.toggleTrackSelection(track.id)"></label></template>
         </TrackTable>
         <p v-else class="local-note" role="status">尚未成功读取本地音乐库，请重试读取。</p>
@@ -189,7 +193,7 @@ defineExpose({ returnMaintenanceFocus: organizerReturnFocus })
         <template v-if="visibleDetail">
           <p v-if="model.detailStale" class="local-note">正在显示上次成功读取的详情。</p>
           <p class="local-note">{{ model.selectedRoot ? rootAvailability[model.selectedRoot.availability] : '目录状态暂未读取' }} · 本地原文件</p>
-          <div class="local-detail-actions"><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id)">原文件直送</button><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id, 'APPEND_MB_QUEUE')">加入 MB 队列</button><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id, 'PLAY_NEXT_MB_QUEUE')">MB 下一首</button></div>
+          <div class="local-detail-actions"><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id)">原文件直送</button><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id, 'APPEND_MB_QUEUE')">加入 MB 队列</button><button type="button" :disabled="model.actionBusy || visibleDetail.track.segment !== null" @click="model.playTrack(visibleDetail.track.id, 'PLAY_NEXT_MB_QUEUE')">MB 下一首</button><button v-if="corrections" type="button" @click="corrections.reveal(visibleDetail.track.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button></div>
           <p v-if="visibleDetail.track.segment !== null" class="local-note">这是已保存的 CUE 段落；段落直送尚不支持，曲目身份与信息保留。</p>
           <div v-if="!props.browser" class="local-detail-actions"><button type="button" @click="props.session.artwork.open(visibleDetail.track.id)">选择封面</button><span class="local-note">只保存到 MB；封面不改变版本与音质信息。</span></div>
           <div v-if="!props.browser" class="local-detail-actions"><button type="button" @click="openOrganizerTrack">整理此曲目信息</button><button type="button" :disabled="!props.session.sourceWrites?.capable" @click="openSourceTrack">预览此曲目源写</button></div>

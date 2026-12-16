@@ -253,3 +253,26 @@ test('已有治理库要求更新时间时保留既有序号，人工修正仍�
     assert.equal(verify.prepare("SELECT seq FROM governance_revisions WHERE domain='overlay'").get()!.seq, 7);
   } finally { verify.close(); }
 });
+
+test('resolvePath 走单根快速路径解析原文件，不触发全库快照重建并拒绝越界路径', async () => {
+  const { source, open } = fixture();
+  const audioFile = path.join(path.dirname(source), 'a.wav');
+  writeFileSync(audioFile, 'fake-wav');
+  const { store, svc } = open();
+  try {
+    const inspect = await svc.manualAction({ action: 'inspect', trackId: 'a' });
+    assert.ok(inspect.item?.rootId);
+    assert.ok(inspect.item?.relativePath);
+    const resolved = svc.resolvePath({
+      rootId: inspect.item.rootId,
+      relativePath: inspect.item.relativePath,
+    });
+    assert.equal(resolved.exists, true);
+    assert.equal(resolved.fullPath, path.resolve(audioFile));
+    assert.equal((svc as unknown as { cachedSnapshot: unknown }).cachedSnapshot, null);
+    assert.throws(
+      () => svc.resolvePath({ rootId: inspect.item!.rootId!, relativePath: '../outside.wav' }),
+      /非法的相对路径/u,
+    );
+  } finally { store.close(); }
+});

@@ -2899,7 +2899,17 @@ onMounted(() => {
             <h3>{{ editAlbumContext?'整理专辑信息':'编辑曲目标签' }}</h3>
             <p class="gov-modal-desc">{{ manualEditTarget.relativePath }}</p>
           </div>
-          <button ref="dialogClose" type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="requestManualClose">关闭</button>
+          <div class="gov-issue-actions">
+            <button
+              v-if="manualEditTarget.rootId && manualEditTarget.relativePath"
+              type="button"
+              class="gov-btn-ghost"
+              @click="emit('reveal-in-finder', manualEditTarget)"
+            >
+              在访达中打开
+            </button>
+            <button ref="dialogClose" type="button" class="gov-btn-ghost" :disabled="manualEditSaving" @click="requestManualClose">关闭</button>
+          </div>
         </header>
         <p v-if="actionError" class="gov-banner is-error" role="alert">{{ actionError }}</p>
         <div v-if="confirmDiscard" class="manual-tabs" role="alert">
@@ -2986,7 +2996,17 @@ onMounted(() => {
             <h3>{{ lyricsTarget.title || lyricsTarget.relativePath }}</h3>
             <p class="gov-modal-desc">{{ [lyricsTarget.artist, lyricsTarget.album, lyricsTarget.relativePath].filter(Boolean).join(' · ') }}</p>
           </div>
-          <button type="button" class="gov-btn-ghost" :disabled="!!lyricsApplyingId" @click="emit('close-lyrics-modal')">关闭</button>
+          <div class="gov-issue-actions">
+            <button
+              v-if="lyricsTarget.rootId && lyricsTarget.relativePath"
+              type="button"
+              class="gov-btn-ghost"
+              @click="emit('reveal-in-finder', lyricsTarget)"
+            >
+              在访达中打开
+            </button>
+            <button type="button" class="gov-btn-ghost" :disabled="!!lyricsApplyingId" @click="emit('close-lyrics-modal')">关闭</button>
+          </div>
         </header>
         <label class="gov-overwrite-toggle"><input v-model="syncLyrics" type="checkbox" :disabled="!sourceEnabled||!!lyricsApplyingId" /> 同步写回 .lrc 到原目录 · {{ writeHint }}</label>
         <form class="gov-cover-search-bar" @submit.prevent="emit('search-lyrics')">

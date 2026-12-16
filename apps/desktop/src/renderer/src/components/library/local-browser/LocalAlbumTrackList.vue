@@ -219,6 +219,7 @@ onUnmounted(()=>{
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
         <button v-if="corrections" type="button" role="menuitem" @click="corrections.open('lyrics',contextTrack.id);closeMenu()">匹配/更换歌词</button>
         <button v-if="corrections" type="button" role="menuitem" @click="corrections.open('info',contextTrack.id);closeMenu()">整理曲目信息</button>
+        <button v-if="corrections" type="button" role="menuitem" @click="corrections.reveal(contextTrack.id);closeMenu()"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
         <button v-if="props.readableTrackIds?.has(contextTrack.id)" type="button" role="menuitem" @click="viewLyrics(contextTrack)">查看歌词</button>
         <button v-if="karaokeLauncher" type="button" role="menuitem" @click="sendTrackToKaraoke(contextTrack)"><i class="bi bi-mic-fill" aria-hidden="true"></i> 提取高保真伴奏 / K 歌</button>
         <button type="button" class="local-album-track-detail" role="menuitem" :aria-label="`查看 ${contextTrack.title} 的版本与文件详情`" @click="request('open-track', contextTrack)"><i class="bi bi-info-circle" aria-hidden="true"></i> 版本与文件详情</button>

@@ -8,6 +8,7 @@ import type {
   MobileTrackSelection,
 } from '@music-bridge/contracts'
 import { mousaArtworkKey } from '../mousa-artwork-context.js'
+import { useCorrections } from '../manual-corrections.js'
 import SafeArtwork from './SafeArtwork.vue'
 
 const emit = defineEmits<{
@@ -16,6 +17,7 @@ const emit = defineEmits<{
 }>()
 
 const mousaArtwork = inject(mousaArtworkKey, undefined)
+const corrections = useCorrections()
 
 function personalTrackArtwork(track: MobileTrack): string | undefined {
   if (!mousaArtwork || track.source !== 'local') return undefined
@@ -602,6 +604,14 @@ onMounted(() => {
                 <span class="source-pill">{{ track.source === 'local' ? '本地' : '网易云' }}</span>
                 <span class="row-dur">{{ formatDuration(track.durationMs) }}</span>
                 <div class="row-actions">
+                  <button
+                    v-if="corrections && track.source === 'local'"
+                    type="button"
+                    class="icon-btn"
+                    aria-label="在访达中打开所在文件夹"
+                    title="在访达中打开所在文件夹"
+                    @click="corrections.reveal(track.sourceItemId || track.id)"
+                  ><i class="bi bi-folder2-open" aria-hidden="true"></i></button>
                   <button type="button" class="icon-btn" :disabled="busy || index === 0" title="上移" @click="moveTrack(index, -1)">↑</button>
                   <button type="button" class="icon-btn" :disabled="busy || index === playlistTracks.length - 1" title="下移" @click="moveTrack(index, 1)">↓</button>
                   <button type="button" class="text-button danger" :disabled="busy" @click="removeTrack(track)">移出</button>

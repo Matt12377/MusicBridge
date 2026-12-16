@@ -9,6 +9,7 @@ import type {
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
 import { canOpenRecordingAlbum } from '../../composables/catalog/resolveTrackAlbumTarget.js'
+import { localRevealTrackIdFromRecording, useCorrections } from '../../manual-corrections.js'
 import CoverMosaic from '../media/CoverMosaic.vue'
 import SafeArtwork from '../SafeArtwork.vue'
 
@@ -36,6 +37,7 @@ const emit = defineEmits<{
 
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
+const corrections = useCorrections()
 const isAppleStyle = computed(() => appearance?.style.value === 'apple')
 
 const heroMosaicSrcs = computed<string[]>(() => {
@@ -196,6 +198,16 @@ function formatDuration(durationMs: number | undefined): string {
             <i class="bi bi-disc" aria-hidden="true"></i>
           </button>
           <button
+            v-if="corrections && localRevealTrackIdFromRecording(entry.recording)"
+            type="button"
+            class="mousa-icon-btn"
+            aria-label="在访达中打开所在文件夹"
+            title="在访达中打开所在文件夹"
+            @click.stop="corrections.reveal(localRevealTrackIdFromRecording(entry.recording))"
+          >
+            <i class="bi bi-folder2-open" aria-hidden="true"></i>
+          </button>
+          <button
             v-if="entry.sources[0]"
             type="button"
             class="mousa-icon-btn is-hearted"
@@ -225,8 +237,8 @@ function formatDuration(durationMs: number | undefined): string {
 .mousa-chip-count { opacity: 0.7; font-size: 11px; font-variant-numeric: tabular-nums; }
 .mousa-inline-search { height: 30px; min-width: 200px; max-width: 260px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.05); color: inherit; font-size: 12.5px; }
 .mousa-track-list { width: 100%; min-width: 0; }
-.mousa-track-header { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 102px; gap: 12px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 11.5px; opacity: 0.55; }
-.mousa-track-row { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 102px; gap: 12px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
+.mousa-track-header { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 136px; gap: 12px; height: 30px; padding: 0 10px; align-items: center; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 11.5px; opacity: 0.55; }
+.mousa-track-row { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(110px, 0.85fr) minmax(110px, 0.8fr) 52px 136px; gap: 12px; height: 54px; padding: 0 10px; align-items: center; border-radius: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.055); transition: background-color 120ms ease; }
 .mousa-track-row:hover, .mousa-track-row:focus-within { background: rgba(255, 255, 255, 0.06); }
 .mousa-track-song { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .mousa-track-art { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 6px; overflow: hidden; background: rgba(128, 128, 128, 0.14); }

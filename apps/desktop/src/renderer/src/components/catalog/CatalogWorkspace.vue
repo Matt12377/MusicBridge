@@ -72,6 +72,7 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
           <div v-if="corrections && selected.item.identity.type==='local-album' && selected.item.identity.value.representativeTrackId" class="button-row">
             <button type="button" class="secondary-button" @click="corrections.open('cover',selected.item.identity.value.representativeTrackId,selected.item.identity.value)">更换封面</button>
             <button type="button" class="secondary-button" @click="corrections.open('info',albumTracks[0]?.id||selected.item.identity.value.representativeTrackId,selected.item.identity.value,albumTracks)">整理专辑信息</button>
+            <button type="button" class="secondary-button" @click="corrections.reveal(albumTracks[0]?.id||selected.item.identity.value.representativeTrackId)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
           </div>
           <button v-if="localDetail" type="button" class="text-button catalog-link-action" @click="model.openBinding">{{ artistProfile?.artist.linkedNeteaseId ? '更正资料关联' : '关联艺术家资料' }}</button>
         </div>

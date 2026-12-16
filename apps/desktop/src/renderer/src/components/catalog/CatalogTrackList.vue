@@ -24,6 +24,7 @@ function localId(track:TrackSummary) {
   <TrackTable :tracks="tracks" :busy="busy" :can-request-action="canRequest" :initial-loading="pending && !items.length" :loading-more="pending && !!items.length" :has-more="hasMore && !refreshing && !refreshError" :total="total" :load-more-error="error" empty-title="没有匹配的歌曲" empty-copy="可更换关键词或查看其它来源。" @play="action('play', $event)" @queue="action('queue', $event)" @play-next="action('next', $event)" @load-more="emit('more')">
     <template #context-extra="{track,close}">
       <button v-if="corrections && localId(track)" type="button" role="menuitem" @click="corrections.open('lyrics',localId(track));close()">匹配/更换歌词</button>
+      <button v-if="corrections && localId(track)" type="button" role="menuitem" @click="corrections.reveal(localId(track));close()"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
     </template>
   </TrackTable>
 </template>

@@ -136,6 +136,7 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
   if (correctionCalls) app.provide(manualCorrections.correctionsKey, {
     groups: vue.computed(() => new Map()),
     open(...args: unknown[]) { correctionCalls.push(args) },
+    reveal(trackId?: string | null) { correctionCalls.push(['reveal', trackId]); return Promise.resolve(true) },
   } as unknown as ReturnType<typeof manualCorrections.manualCorrections>)
   mountedRoot = host
   app.mount(host); t.after(() => app.unmount())
@@ -156,6 +157,13 @@ test('专辑入口传递真实曲目与发行版，不会因单击封面操作�
     roots:[libraryRoot], showControls:false }, calls)
   for (const label of ['更换封面','整理专辑信息']) await f.click(f.all().find(el=>el.type==='button' && f.text(el).includes(label)))
   assert.deepEqual(calls.map(([kind, trackId, album])=>[kind,trackId,(album as LocalAlbumSummary).id]),[['cover',id,selected.id],['info',id,selected.id]])
+  await f.click(f.all().find(el=>el.type==='button' && f.text(el).includes('在访达中打开')))
+  assert.deepEqual(calls.at(-1), ['reveal', id])
+  const moreBtn = f.all().find(el => el.type === 'button' && el.props['aria-label'] === '打开 合成曲目 1 的更多操作')
+  await f.click(moreBtn)
+  const menuReveal = f.all().find(el => el.props.role === 'menuitem' && f.text(el).includes('在访达中打开'))
+  await f.click(menuReveal)
+  assert.deepEqual(calls.at(-1), ['reveal', id])
 })
 
 test('浏览只提供曲库筛选和播放，不分发补词或补图请求', async t => {

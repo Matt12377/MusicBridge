@@ -15,6 +15,7 @@ import { useLocalLibrary, type LocalLibraryOptions } from '../src/renderer/src/c
 import { usePlaybackSession } from '../src/renderer/src/composables/application/usePlaybackSession.js'
 import * as localScanPresentation from '../src/renderer/src/composables/application/local-library-browser/scan-presentation.js'
 import * as playbackDetails from '../src/renderer/src/components/player/details.js'
+import * as manualCorrections from '../src/renderer/src/manual-corrections.js'
 import type { MusicBridgePublicApi } from '../src/preload/api.js'
 import { createLocalLibraryClient } from '../src/preload/local-library-client.js'
 import { createCommandOutboxDatasetScope } from '../src/preload/command-outbox-client.js'
@@ -853,6 +854,7 @@ async function mountLibraryView(t: TestContext, model: ReturnType<typeof useLoca
     if (name.endsWith('/details.js')) return playbackDetails
     // .vue issuer 的 CommonJS require 不做 .js→.ts 映射，交回实际 ESM 模块。
     if (name.endsWith('/local-library-browser/scan-presentation.js')) return localScanPresentation
+    if (name.endsWith('/manual-corrections.js')) return manualCorrections
     return createRequire(path.resolve(filename))(name)
   }
   const compile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
