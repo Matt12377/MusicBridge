@@ -129,6 +129,8 @@ export class UpnpOutputAdapter implements RoonPort {
   private positionMs = 0;
   private cachedVolumeByUdn = new Map<string, { volume: number; muted: boolean }>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private discoveryTimer: ReturnType<typeof setInterval> | undefined;
+  private discoveryInFlight: Promise<AudioUpnpDevice[]> | undefined;
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
   private gaplessAdvanceHandler: ((event: RoonGaplessAdvanceEvent) => void) | undefined;
@@ -264,10 +266,21 @@ export class UpnpOutputAdapter implements RoonPort {
   }
 
   async discover(): Promise<AudioUpnpDevice[]> {
-    const found = await discoverLanUpnpRenderers();
-    this.mergeDevices(found);
-    this.devicesChangeHandler?.();
-    return this.listUpnpDevices();
+    if (this.discoveryInFlight) return this.discoveryInFlight;
+    const work = (async () => {
+      const found = await discoverLanUpnpRenderers();
+      this.mergeDevices(found);
+      this.devicesChangeHandler?.();
+      return this.listUpnpDevices();
+    })();
+    this.discoveryInFlight = work;
+    try {
+      return await work;
+    } finally {
+      if (this.discoveryInFlight === work) {
+        this.discoveryInFlight = undefined;
+      }
+    }
   }
 
   async addManual(request: {
@@ -379,6 +392,13 @@ export class UpnpOutputAdapter implements RoonPort {
 
   async start(): Promise<void> {
     void this.discover().catch(() => {});
+    if (!this.discoveryTimer) {
+      this.discoveryTimer = setInterval(() => {
+        if (this.transportState === 'playing' || this.discoveryInFlight) return;
+        void this.discover().catch(() => {});
+      }, 45_000);
+      this.discoveryTimer.unref?.();
+    }
   }
 
   async stop(_options?: RoonOperationOptions): Promise<void> {
@@ -421,6 +441,10 @@ export class UpnpOutputAdapter implements RoonPort {
   }
 
   async shutdown(): Promise<void> {
+    if (this.discoveryTimer) {
+      clearInterval(this.discoveryTimer);
+      this.discoveryTimer = undefined;
+    }
     await this.stop();
     this.detachListener?.();
     this.detachListener = undefined;

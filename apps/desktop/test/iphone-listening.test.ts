@@ -290,3 +290,33 @@ test('GET /mobile/v1/audio-engine/track-loudness 鉴权、参数校验与返回�
     }),
   );
 });
+
+test('POST /mobile/v1/roon/control action=discoverUpnp 触发 UPnP 扫描并返回最新设备状态', async () => {
+  let discovered = false;
+  const snapshot: PlaybackSnapshot = { state: 'idle', queue: { items: [], index: -1, hasNext: false, hasPrevious: false },
+    positionMs: 0, canNext: false, canPrevious: false, canStop: false, canPause: false, canResume: false };
+  const unexpected = async () => { throw new Error('unexpected'); };
+  const port: MobileRoonRemotePort = {
+    getPlaybackState: async () => snapshot,
+    getVolume: async () => null,
+    listZones: async () => ({
+      zones: discovered ? [{ zoneId: 'mousa-upnp:n200', displayName: 'Aurender N200', state: 'stopped', selected: false }] : [],
+    }),
+    setVolume: unexpected, selectZone: unexpected, pause: unexpected, resume: unexpected, next: unexpected, previous: unexpected,
+    stop: unexpected, playNeteaseTrack: unexpected, playLocalTrack: unexpected,
+    discoverUpnp: async () => {
+      discovered = true;
+      return {
+        upnpDevices: [{ udn: 'uuid:n200', friendlyName: 'Aurender N200', host: '192.168.5.46', port: 49152, online: true, supportsDsd: true, supportsGapless: true }],
+      } as never;
+    },
+  };
+  const backend = createMobileRoonRemoteBackend({ auth, assertCurrent() {}, port });
+  const reply = await backend.dispatch(input('/mobile/v1/roon/control', { action: 'discoverUpnp' }, randomUUID()));
+  assert.equal(reply.status, 200);
+  const parsed = JSON.parse(new TextDecoder().decode(reply.body));
+  assert.equal(parsed.ok, true);
+  assert.match(parsed.message, /1 台局域网 UPnP/);
+  assert.equal(parsed.state.zones.length, 1);
+  assert.equal(parsed.state.zones[0].zoneId, 'mousa-upnp:n200');
+});

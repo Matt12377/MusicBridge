@@ -50,6 +50,7 @@ export interface MobileRoonRemotePort {
   getAudioEngineSnapshot?(): Promise<AudioEngineSnapshot | null>;
   applyAudioPreset?(presetId: string): Promise<AudioEngineSnapshot>;
   updateAudioConfig?(config: AudioDspConfig): Promise<AudioEngineSnapshot>;
+  discoverUpnp?(): Promise<AudioEngineSnapshot>;
   getTrackLoudness?(trackId: string): Promise<AudioTrackLoudnessResult>;
 }
 
@@ -591,6 +592,19 @@ export function createMobileRoonRemoteBackend(options: {
             }
             await options.port.selectZone(body.zoneId.trim());
             message = '已切换目标播放设备。';
+            break;
+          }
+          case 'discoverUpnp': {
+            if (!options.port.discoverUpnp) {
+              ok = false;
+              message = 'Mac 端 64-bit 音频引擎未就绪。';
+              break;
+            }
+            const snap = await options.port.discoverUpnp();
+            const count = snap.upnpDevices.filter((d) => d.online).length;
+            message = count > 0
+              ? `已扫描到 ${count} 台局域网 UPnP 网播设备，可在下方直接切换。`
+              : '暂未扫描到 UPnP 网播设备，请确认音响（如 Aurender Conductor）已开启 Network Renderer。';
             break;
           }
           case 'applyPreset': {

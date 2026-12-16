@@ -978,8 +978,14 @@ export class BridgeController {
         continue;
       }
       this.assertLocalProtocol();
+      if (!this.dependencies.localSources) throw this.cancelled();
+      if (!this.queueDatasetId && this.dependencies.localSources.prepare) {
+        const identity = await this.dependencies.localSources.prepare();
+        check();
+        this.queueDatasetId = identity.datasetId;
+      }
       const dataset = this.queueDatasetId;
-      if (!dataset || !this.dependencies.localSources) throw this.cancelled();
+      if (!dataset) throw this.cancelled();
       const detail = await this.dependencies.localSources.dispatch({ version: 1, id: randomUUID(),
         command: 'localCatalog.trackDetail', payload: { trackId: selected.trackId }, expectedDatasetId: dataset });
       check();
