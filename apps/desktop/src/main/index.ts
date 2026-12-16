@@ -3713,6 +3713,8 @@ async function bootstrap(): Promise<void> {
       getAudioEngineSnapshot: () => supervisor.request('audioEngine.getSnapshot', {}).catch(() => null),
       applyAudioPreset: (presetId) => supervisor.request('audioEngine.applyPreset', { presetId }),
       updateAudioConfig: (config) => supervisor.request('audioEngine.updateConfig', { config }),
+      getTrackLoudness: (trackId) =>
+        supervisor.request('audioEngine.getTrackLoudness', { trackId }).catch(() => ({ found: false as const })),
       pause: () => supervisor.request('playback.pause', {}),
       resume: () => supervisor.request('playback.resume', {}),
       next: () => supervisor.request('playback.next', {}),

@@ -6,6 +6,7 @@ import type {
   AudioLoudnessStatus,
   AudioRoomCorrectionRuntimeConfig,
   AudioSavePresetRequest,
+  AudioTrackLoudnessResult,
   AudioUpnpAddManualRequest,
 } from '@music-bridge/contracts';
 import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
@@ -22,6 +23,7 @@ import {
   computeEffectiveLevelingDb,
   type LoudnessScanCandidate,
 } from './loudness-store.js';
+import { lookupLocalTrackRelativePath } from './local-loudness-candidates.js';
 import { NativeCoreAudioAdapter, type LevelingGainResolver, type ResolvedLevelingInfo } from './native-output-adapter.js';
 import { UpnpOutputAdapter } from '../upnp/upnp-output-adapter.js';
 
@@ -268,6 +270,67 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
     options?: { isLiveUpdate?: boolean; commitActiveContext?: boolean },
   ): number {
     return this.resolveTrackLevelingInfo(request, options).levelingDb;
+  }
+
+  getTrackLoudness(trackId: string, relativePath?: string): AudioTrackLoudnessResult {
+    const trimmed = trackId.trim();
+    if (!trimmed) return { found: false };
+
+    let coreId = trimmed;
+    let record = null;
+    if (trimmed.startsWith('cue:')) {
+      coreId = trimmed.slice(4);
+      record = this.loudnessStore.getTrack(trimmed) ?? this.loudnessStore.getTrack(coreId);
+    } else {
+      const mobileMatch =
+        /^(?:mt|lt):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[0-9a-f-]+$/iu.exec(
+          trimmed,
+        );
+      coreId = mobileMatch
+        ? mobileMatch[1]!
+        : trimmed.startsWith('track:')
+          ? trimmed.slice('track:'.length)
+          : trimmed;
+
+      record =
+        this.loudnessStore.getTrack(`track:${coreId}`) ??
+        this.loudnessStore.getTrack(trimmed) ??
+        (coreId !== trimmed ? this.loudnessStore.getTrack(coreId) : null);
+    }
+
+    const resolvedRel =
+      relativePath && relativePath.trim().length > 0
+        ? relativePath.trim()
+        : !record && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(coreId)
+          ? lookupLocalTrackRelativePath(this.options.dataDirectory, coreId)
+          : null;
+
+    if (!record && resolvedRel) {
+      const normRel = resolvedRel.normalize('NFC');
+      record =
+        this.loudnessStore.getTrackByRelativePath(normRel) ??
+        this.loudnessStore.getTrack(`rel:${normRel}`);
+    }
+
+    if (!record || !Number.isFinite(record.integratedLufs) || record.integratedLufs <= -65) {
+      return { found: false };
+    }
+
+    const albumSummary = record.albumKey ? this.loudnessStore.getAlbumSummary(record.albumKey) : null;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+    return {
+      found: true,
+      integratedLufs: round2(record.integratedLufs),
+      ...(Number.isFinite(record.truePeakDbtp) ? { truePeakDbtp: round2(record.truePeakDbtp) } : {}),
+      ...(albumSummary && Number.isFinite(albumSummary.integratedLufs) && albumSummary.integratedLufs > -65
+        ? {
+            albumIntegratedLufs: round2(albumSummary.integratedLufs),
+            ...(Number.isFinite(albumSummary.truePeakDbtp)
+              ? { albumTruePeakDbtp: round2(albumSummary.truePeakDbtp) }
+              : {}),
+          }
+        : {}),
+    };
   }
 
   getSnapshot(): AudioEngineSnapshot {

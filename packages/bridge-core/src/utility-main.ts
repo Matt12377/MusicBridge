@@ -1095,6 +1095,11 @@ async function dispatch(
     case 'audioEngine.resetClipCounter':
       if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
       return runtime.audioEngine.resetClipCounter();
+    case 'audioEngine.getTrackLoudness': {
+      if (!runtime.audioEngine) throw new BridgeError('INTERNAL_ERROR', '64-bit 原生音频引擎未启用', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['audioEngine.getTrackLoudness'];
+      return runtime.audioEngine.getTrackLoudness(p.trackId, p.relativePath);
+    }
     case 'acoustics.getSnapshot':
       if (!runtime.acoustics) throw new BridgeError('INTERNAL_ERROR', '原生声学测量引擎未启用', { httpStatus: 503 });
       return runtime.acoustics.getSnapshot();

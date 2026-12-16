@@ -3,7 +3,7 @@ import {
   isMBListeningQueueRequest, isMBQueueEditRequest, isMBQueuePlayEntryRequest,
   mobileCanonicalJson, parseMobileJson, MOBILE_CODEC_LIMITS,
   type MBListeningQueueRequest, type MBQueueEditRequest, type MBQueuePlayEntryRequest, type LyricsSnapshot, type MobileTrackSelection,
-  type AudioDspConfig, type AudioEngineSnapshot,
+  type AudioDspConfig, type AudioEngineSnapshot, type AudioTrackLoudnessResult,
   type LocalPlayRequest, type PlaybackSnapshot, type VolumeRequest, type VolumeSnapshot,
   type MobileHeaderPairs, type MobileJsonValue,
 } from '@music-bridge/contracts';
@@ -50,17 +50,26 @@ export interface MobileRoonRemotePort {
   getAudioEngineSnapshot?(): Promise<AudioEngineSnapshot | null>;
   applyAudioPreset?(presetId: string): Promise<AudioEngineSnapshot>;
   updateAudioConfig?(config: AudioDspConfig): Promise<AudioEngineSnapshot>;
+  getTrackLoudness?(trackId: string): Promise<AudioTrackLoudnessResult>;
 }
 
 const STATE_PATH = '/mobile/v1/roon/state';
 const CONTROL_PATH = '/mobile/v1/roon/control';
 const AUDIO_ENGINE_STATE_PATH = '/mobile/v1/audio-engine/state';
+const AUDIO_ENGINE_TRACK_LOUDNESS_PATH = '/mobile/v1/audio-engine/track-loudness';
 const AUDIO_ENGINE_PRESET_PATH = '/mobile/v1/audio-engine/preset';
 const AUDIO_ENGINE_LOUDNESS_PATH = '/mobile/v1/audio-engine/loudness';
 const AUDIO_ENGINE_PURE_DIRECT_PATH = '/mobile/v1/audio-engine/pure-direct';
 
 export function isMobileRoonRemoteRequest(method: string, pathname: string): boolean {
-  if (method === 'GET' && (pathname === STATE_PATH || pathname === AUDIO_ENGINE_STATE_PATH)) return true;
+  if (
+    method === 'GET' &&
+    (pathname === STATE_PATH ||
+      pathname === AUDIO_ENGINE_STATE_PATH ||
+      pathname === AUDIO_ENGINE_TRACK_LOUDNESS_PATH)
+  ) {
+    return true;
+  }
   if (
     method === 'POST' &&
     (pathname === CONTROL_PATH ||
@@ -233,6 +242,17 @@ export function createMobileRoonRemoteBackend(options: {
       if (input.method === 'GET' && input.path === AUDIO_ENGINE_STATE_PATH) {
         const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
         return encodeJsonReply(200, (summarizeAudioEngine(ae) ?? { available: false }) as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'GET' && input.path === AUDIO_ENGINE_TRACK_LOUDNESS_PATH) {
+        const rawTrackId = input.query.find(([key]) => key === 'trackId')?.[1]?.trim() ?? '';
+        if (!rawTrackId || rawTrackId.length > 240 || /[\u0000-\u001f\u007f]/u.test(rawTrackId)) {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const loudness = options.port.getTrackLoudness
+          ? await options.port.getTrackLoudness(rawTrackId).catch(() => ({ found: false as const }))
+          : { found: false as const };
+        return encodeJsonReply(200, loudness as unknown as MobileJsonValue);
       }
 
       const applyAudioPresetAction = async (presetId: string): Promise<{ ok: boolean; message: string }> => {

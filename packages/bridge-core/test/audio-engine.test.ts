@@ -1090,3 +1090,62 @@ test('家庭调音不会覆盖房间校正，原声直通不会清除卷积、�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('getTrackLoudness 支持 mt:/lt:/track:/裸UUID 与 relativePath 回退查询', async () => {
+  const dir = makeTmpDir('mb-track-loudness-');
+  try {
+    const logger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+    const roon = new RoonAudioInputAdapter(logger);
+    const coordinator = new AudioEngineCoordinator({ binaryPath: null, dataDirectory: dir, roon, logger });
+
+    const dsfUuid = '73c90bfa-3be6-4a53-8c66-e3045d25b4e8';
+    const relPath = '陈洁丽/陈洁丽 黄金时代 新曲+精华 2021 [SACDISO]/15 陈洁丽 - 天舆地.dsf';
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: `track:${dsfUuid}`,
+      albumKey: 'album:黄金时代 新曲+精华::陈洁丽',
+      relativePath: relPath,
+      fileSignature: 'sig-dsf',
+      integratedLufs: -28.1121,
+      truePeakDbtp: -13.7013,
+      sampleRateHz: 2822400,
+      durationMs: 240000,
+      analyzedAt: new Date().toISOString(),
+    });
+    coordinator.loudnessStore.upsertTrack({
+      trackKey: 'rel:legacy/track.wav',
+      albumKey: 'album:legacy::artist',
+      relativePath: 'legacy/track.wav',
+      fileSignature: 'sig-rel',
+      integratedLufs: -12.345,
+      truePeakDbtp: -0.42,
+      sampleRateHz: 44100,
+      durationMs: 200000,
+      analyzedAt: new Date().toISOString(),
+    });
+
+    const dsUuid = '11111111-1111-4111-8111-111111111111';
+    const edUuid = '22222222-2222-4222-8222-222222222222';
+    for (const id of [
+      `mt:${dsUuid}:${dsfUuid}:abcdef0123456789`,
+      `lt:${dsUuid}:${dsfUuid}:${edUuid}`,
+      `track:${dsfUuid}`,
+      dsfUuid,
+    ]) {
+      const res = coordinator.getTrackLoudness(id);
+      assert.equal(res.found, true, id);
+      assert.equal(res.integratedLufs, -28.11);
+      assert.equal(res.truePeakDbtp, -13.7);
+      assert.equal(res.albumIntegratedLufs, -28.11);
+    }
+
+    const byRel = coordinator.getTrackLoudness('33333333-3333-4333-8333-333333333333', 'legacy/track.wav');
+    assert.equal(byRel.found, true);
+    assert.equal(byRel.integratedLufs, -12.34);
+    assert.equal(byRel.truePeakDbtp, -0.42);
+
+    assert.deepEqual(coordinator.getTrackLoudness('44444444-4444-4444-8444-444444444444'), { found: false });
+    await coordinator.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

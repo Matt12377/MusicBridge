@@ -74,6 +74,29 @@ function findActiveCollectionDatabaseFile(dataDirectory: string): string | null 
   return null;
 }
 
+export function lookupLocalTrackRelativePath(dataDirectory: string, trackId: string): string | null {
+  const dbPath = findActiveCollectionDatabaseFile(dataDirectory);
+  if (!dbPath) return null;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 300;');
+    const row = db
+      .prepare(
+        `SELECT a.relative AS relative
+         FROM local_catalog_tracks t
+         JOIN local_catalog_assets a ON a.id = t.asset_id
+         WHERE t.id = ? LIMIT 1`,
+      )
+      .get(trackId) as { relative?: unknown } | undefined;
+    return typeof row?.relative === 'string' && row.relative.trim().length > 0 ? row.relative.trim() : null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 interface GovernanceOverlayRow {
   role: string;
   title?: string;

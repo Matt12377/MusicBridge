@@ -280,6 +280,19 @@ export interface AudioConvolutionImportResult {
   error?: string;
 }
 
+export interface AudioTrackLoudnessRequest {
+  trackId: string;
+  relativePath?: string;
+}
+
+export interface AudioTrackLoudnessResult {
+  found: boolean;
+  integratedLufs?: number;
+  truePeakDbtp?: number;
+  albumIntegratedLufs?: number;
+  albumTruePeakDbtp?: number;
+}
+
 export const AUDIO_ENGINE_INTERNAL_COMMANDS = [
   'audioEngine.setConvolutionIr',
 ] as const;
@@ -301,6 +314,7 @@ export const AUDIO_ENGINE_COMMANDS = [
   'audioEngine.stopLoudnessScan',
   'audioEngine.resetClipCounter',
   'audioEngine.clearConvolutionIr',
+  'audioEngine.getTrackLoudness',
   ...AUDIO_ENGINE_INTERNAL_COMMANDS,
 ] as const;
 
@@ -321,6 +335,7 @@ export interface AudioEngineCommandPayloads {
   'audioEngine.stopLoudnessScan': Record<string, never>;
   'audioEngine.resetClipCounter': Record<string, never>;
   'audioEngine.clearConvolutionIr': Record<string, never>;
+  'audioEngine.getTrackLoudness': AudioTrackLoudnessRequest;
   'audioEngine.setConvolutionIr': {
     irFileId: string;
     irDisplayName: string;
@@ -345,6 +360,7 @@ export interface AudioEngineCommandResults {
   'audioEngine.stopLoudnessScan': AudioLoudnessStatus;
   'audioEngine.resetClipCounter': AudioEngineTelemetry;
   'audioEngine.clearConvolutionIr': AudioEngineSnapshot;
+  'audioEngine.getTrackLoudness': AudioTrackLoudnessResult;
   'audioEngine.setConvolutionIr': AudioEngineSnapshot;
 }
 
@@ -862,6 +878,13 @@ export function isAudioEngineCommandPayload(command: AudioEngineCommand, payload
       );
     case 'audioEngine.removeManualUpnp':
       return Object.keys(payload).length === 1 && strIn(payload.udn, 1, 256);
+    case 'audioEngine.getTrackLoudness':
+      return (
+        hasOnlyKeys(payload, ['trackId', 'relativePath']) &&
+        strIn(payload.trackId, 1, 240) &&
+        payload.trackId.trim().length > 0 &&
+        (payload.relativePath === undefined || strIn(payload.relativePath, 1, 1024))
+      );
   }
 }
 
@@ -932,6 +955,18 @@ export function isAudioEngineSnapshot(value: unknown): value is AudioEngineSnaps
   );
 }
 
+export function isAudioTrackLoudnessResult(value: unknown): value is AudioTrackLoudnessResult {
+  if (!rec(value) || !hasOnlyKeys(value, ['found', 'integratedLufs', 'truePeakDbtp', 'albumIntegratedLufs', 'albumTruePeakDbtp'])) {
+    return false;
+  }
+  if (typeof value.found !== 'boolean') return false;
+  if (value.integratedLufs !== undefined && !finiteIn(value.integratedLufs, -120, 24)) return false;
+  if (value.truePeakDbtp !== undefined && !finiteIn(value.truePeakDbtp, -120, 24)) return false;
+  if (value.albumIntegratedLufs !== undefined && !finiteIn(value.albumIntegratedLufs, -120, 24)) return false;
+  if (value.albumTruePeakDbtp !== undefined && !finiteIn(value.albumTruePeakDbtp, -120, 24)) return false;
+  return true;
+}
+
 export function isAudioEngineCommandResult(command: AudioEngineCommand, result: unknown): boolean {
   switch (command) {
     case 'audioEngine.startLoudnessScan':
@@ -939,6 +974,8 @@ export function isAudioEngineCommandResult(command: AudioEngineCommand, result: 
       return isAudioLoudnessStatus(result);
     case 'audioEngine.resetClipCounter':
       return isAudioEngineTelemetry(result);
+    case 'audioEngine.getTrackLoudness':
+      return isAudioTrackLoudnessResult(result);
     default:
       return isAudioEngineSnapshot(result);
   }

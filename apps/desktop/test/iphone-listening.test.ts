@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { isLibraryReadCommand, type MBListeningQueueRequest, type MobileHeaderPairs, type PlaybackSnapshot } from '@music-bridge/contracts';
-import { createMobileRoonRemoteBackend, type MobileRoonRemotePort } from '../src/main/mobile-roon-remote-backend.js';
+import { createMobileRoonRemoteBackend, isMobileRoonRemoteRequest, type MobileRoonRemotePort } from '../src/main/mobile-roon-remote-backend.js';
 import { createMobileDaily35Backend, type MobileDaily35Port } from '../src/main/mobile-daily35-backend.js';
 import { browseListening, createBrowseIpcReader } from '../src/main/mobile-listening-browser.js';
 import type { MobileAuthService } from '../../../packages/bridge-core/src/mobile/types.js';
@@ -232,4 +232,61 @@ test('kind=explore 同时叠加语种、流派、子流派与声学标签，并�
   assert.equal(page.genres?.length, 1);
   assert.deepEqual(page.semanticTags, [{ code: 'late-night', label: '深夜静听', trackCount: 500 }]);
   assert.equal(page.rows[0]?.version, '香港首版');
+});
+
+test('GET /mobile/v1/audio-engine/track-loudness 鉴权、参数校验与返回曲目响度', async () => {
+  assert.equal(isMobileRoonRemoteRequest('GET', '/mobile/v1/audio-engine/track-loudness'), true);
+  assert.equal(isMobileRoonRemoteRequest('POST', '/mobile/v1/audio-engine/track-loudness'), false);
+
+  const seen: string[] = [];
+  const snapshot: PlaybackSnapshot = { state: 'idle', queue: { items: [], index: -1, hasNext: false, hasPrevious: false },
+    positionMs: 0, canNext: false, canPrevious: false, canStop: false, canPause: false, canResume: false };
+  const unexpected = async () => { throw new Error('unexpected'); };
+  const port: MobileRoonRemotePort = {
+    getPlaybackState: async () => snapshot, getVolume: async () => null, listZones: async () => ({ zones: [] }),
+    setVolume: unexpected, selectZone: unexpected, pause: unexpected, resume: unexpected, next: unexpected, previous: unexpected,
+    stop: unexpected, playNeteaseTrack: unexpected, playLocalTrack: unexpected,
+    getTrackLoudness: async (trackId) => {
+      seen.push(trackId);
+      return { found: true, integratedLufs: -28.11, truePeakDbtp: -13.7 };
+    },
+  };
+  const backend = createMobileRoonRemoteBackend({ auth, assertCurrent() {}, port });
+
+  const reply = await backend.dispatch({
+    method: 'GET',
+    path: '/mobile/v1/audio-engine/track-loudness',
+    query: [['trackId', 'mt:11111111-1111-4111-8111-111111111111:73c90bfa-3be6-4a53-8c66-e3045d25b4e8:deadbeef']],
+    headers: [],
+    body: new Uint8Array(),
+    accessToken: '合成手机甲',
+    signal: new AbortController().signal,
+  });
+  assert.equal(reply.status, 200);
+  const parsed = JSON.parse(new TextDecoder().decode(reply.body));
+  assert.deepEqual(parsed, { found: true, integratedLufs: -28.11, truePeakDbtp: -13.7 });
+  assert.deepEqual(seen, ['mt:11111111-1111-4111-8111-111111111111:73c90bfa-3be6-4a53-8c66-e3045d25b4e8:deadbeef']);
+
+  await assert.rejects(
+    backend.dispatch({
+      method: 'GET',
+      path: '/mobile/v1/audio-engine/track-loudness',
+      query: [],
+      headers: [],
+      body: new Uint8Array(),
+      accessToken: '合成手机甲',
+      signal: new AbortController().signal,
+    }),
+  );
+  await assert.rejects(
+    backend.dispatch({
+      method: 'GET',
+      path: '/mobile/v1/audio-engine/track-loudness',
+      query: [['trackId', 'track:1']],
+      headers: [],
+      body: new Uint8Array(),
+      accessToken: null,
+      signal: new AbortController().signal,
+    }),
+  );
 });

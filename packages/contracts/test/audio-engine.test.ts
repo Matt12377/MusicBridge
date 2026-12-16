@@ -132,6 +132,26 @@ test('audioEngine response and event validators accept valid snapshots', () => {
   });
   assert.equal(evt.ok, true);
   assert.equal(AUDIO_ENGINE_INTERNAL_COMMANDS.length, 1);
+
+  const loudnessReq = validateIpcRequest({
+    version: IPC_VERSION,
+    id: 'req-loud-1',
+    command: 'audioEngine.getTrackLoudness',
+    payload: { trackId: 'mt:11111111-1111-4111-8111-111111111111:73c90bfa-3be6-4a53-8c66-e3045d25b4e8:deadbeef' },
+  });
+  assert.equal(loudnessReq.ok, true);
+  const badLoudnessReq = validateIpcRequest({
+    version: IPC_VERSION,
+    id: 'req-loud-2',
+    command: 'audioEngine.getTrackLoudness',
+    payload: { trackId: '   ' },
+  });
+  assert.equal(badLoudnessReq.ok, false);
+  const loudnessRes = validateIpcResponseForCommand(
+    { version: IPC_VERSION, id: 'req-loud-1', ok: true, result: { found: true, integratedLufs: -28.11, truePeakDbtp: -13.7 } },
+    'audioEngine.getTrackLoudness',
+  );
+  assert.equal(loudnessRes.ok, true);
 });
 
 test('audioEngine validators block SSRF hosts, whitespace preset names, unknown keys, and accept DSD512 & 4ch IR', () => {
