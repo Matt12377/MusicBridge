@@ -434,7 +434,7 @@ function libraryMetadata(db: DatabaseSync, trackId: string): dto.LocalMetadataVi
 function libraryVersionTokens(fields: dto.LocalMetadata): dto.VersionNameToken[] {
   return (['title', 'artist', 'album'] as const).flatMap(source => fields[source] ? extractVersionTokens(fields[source]!, source) : []).slice(0, 64);
 }
-const libraryFields = [...dto.LOCAL_METADATA_TEXT_FIELDS, ...dto.LOCAL_METADATA_ARTIST_FIELDS];
+const libraryFields = [...dto.LOCAL_METADATA_TEXT_FIELDS, ...dto.LOCAL_METADATA_ARTIST_FIELDS, 'genres'] as const;
 // 每个字段按原观察历史的最后一次存在值读取；部分标签观察不会抹掉未提供字段。
 const libraryObservationCurrent = `CASE
   WHEN sf.ordinal IS NULL THEN 1

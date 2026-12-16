@@ -4,7 +4,7 @@ import { LOCAL_METADATA_TEXT_FIELDS, LOCAL_METADATA_ARTIST_FIELDS, isLocalMetada
 export function readProjectedLocalMetadata(row: Record<string, unknown>, prefix: 'raw' | 'effective'): LocalMetadata {
   const result: LocalMetadata = {};
   for (const key of LOCAL_METADATA_TEXT_FIELDS) if (typeof row[`${prefix}_${key}`] === 'string') result[key] = row[`${prefix}_${key}`] as string;
-  for (const key of LOCAL_METADATA_ARTIST_FIELDS) {
+  for (const key of [...LOCAL_METADATA_ARTIST_FIELDS, 'genres'] as const) {
     const value = row[`${prefix}_${key}`];
     if (value === null || value === undefined) continue;
     if (typeof value !== 'string') throw new Error('艺人元数据投影无效。');

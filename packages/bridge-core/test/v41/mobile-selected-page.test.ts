@@ -245,3 +245,43 @@ test('selected-page：私有协议拒绝重复、稀疏、超100、额外字段�
   assert.equal(isMobileOwnerPrivateResult({ ...result, datasetId: randomUUID() }, call), false);
   assert.equal(isMobileOwnerPrivateResult({ ...result, sourceRevision: 'other:revision' }, call), false);
 });
+
+test('selected-page：含 genres 观察标签的曲目在 SQL 投影、selected 检索页与详情核验间保持完全一致且不触发 409', { timeout: 20_000 }, async t => {
+  const f = await fixture(t, 2, true);
+  const beforeGroups = f.service.privateMobile.current({ kind: 'groups', offset: 0, limit: 10, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null });
+  const untouchedTrackId = f.seeded.trackIds[1]!;
+  const beforeUntouched = beforeGroups.items.find(row => row.album.representativeTrackId === untouchedTrackId)!;
+  const targetTrackId = f.seeded.trackIds[0]!;
+  f.repository.localCatalog.observeMetadata({
+    commandId: randomUUID(),
+    trackId: targetTrackId,
+    source: 'tag',
+    parserVersion: 'genres-projection-regression-v1',
+    fields: { title: '从今开始', artist: '王杰', album: '从今开始', year: '2000', genres: ['Pop'] },
+  });
+  await f.service.privateMobile.refresh();
+  await f.service.privateMobile.prepare!();
+  const afterGroups = f.service.privateMobile.current({ kind: 'groups', offset: 0, limit: 10, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null });
+  const afterUntouched = afterGroups.items.find(row => row.album.representativeTrackId === untouchedTrackId)!;
+  assert.equal(afterUntouched.artworkSourceRevision, beforeUntouched.artworkSourceRevision, '无 genres 曲目的 artworkSourceRevision 不得变化');
+
+  const queried = f.repository.localCatalog.queryTracks({ query: '从今开始', rootId: null, offset: 0, limit: 10 });
+  assert.equal(queried.items.length, 1);
+  assert.deepEqual(queried.items[0]!.metadata.genres, ['Pop']);
+
+  const revision = f.service.privateMobile.revision();
+  const targetGroup = afterGroups.items.find(row => row.album.representativeTrackId === targetTrackId)!;
+  const member = f.service.privateMobile.memberIdentity!({ trackId: targetTrackId, groupHash: targetGroup.groupHash, editionId: null });
+  assert.ok(member && member.items.length === 1);
+  assert.deepEqual(member.items[0]!.fact.summary.metadata.genres, ['Pop']);
+
+  const ids = afterGroups.items.map(row => mobileTrackId(f.datasetId, row.album.representativeTrackId!, row.groupHash));
+  const selected = await f.projection.selected({ kind: 'tracks', ids, sourceRevision: revision, serverId: 'selected.synthetic' });
+  assert.equal(selected.items.length, ids.length);
+  for (let i = 0; i < ids.length; i++) {
+    assert.deepEqual(selected.items[i], f.oldItem('tracks', ids[i]!));
+  }
+  const listed = f.projection.catalog({ operation: 'listTracks', serverId: 'selected.synthetic', offset: 0, limit: 10, q: '', albumId: mobileAlbumId(f.datasetId, targetGroup.album.rootId, targetGroup.album.id), itemId: null, expectedRevision: null });
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0]!.title, '从今开始');
+});

@@ -585,9 +585,13 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
     const value = saved?.barrier === operationStructureBarrier && sameAuthor(saved.author, initialAuthor) ? saved.snapshot?.payloads.get(Number(rowId)) : undefined
     return value ?? cached(JSON.stringify(['cue', rowId, raw]), () => decodeCue(raw).payload)
   })
+  // 兼容只投影九字段的旧测试夹具；正式投影包含 genres 时同步读取，避免与 trackDetail 的 effective 失配。
+  const hasGenresProjection = /\braw_genres\b/u.test(source.projectionSql) && /\beffective_genres\b/u.test(source.projectionSql)
+  const projectedFields = hasGenresProjection ? [...fields, 'genres' as const] : fields
+  const projectedSourceColumns = hasGenresProjection ? [...sourceColumns, 'raw_genres', 'effective_genres'] : sourceColumns
   const makeFact = (row: Record<string, unknown>, selected: string | null, scanning: string | null): LocalAlbumTrackFact => {
     // 原64KiB行预算只计原投影；聚合键、hash输入等派生重复项不能压缩合法原字段域。
-    const sourceRow = Object.fromEntries(sourceColumns.map(column => [column,row[column]]))
+    const sourceRow = Object.fromEntries(projectedSourceColumns.map(column => [column,row[column]]))
     codec.boundedRow(sourceRow); const rawMetadata = readProjectedLocalMetadata(row, 'raw'), metadata = readProjectedLocalMetadata(row, 'effective')
     const track = codec.track(sourceRow), asset = codec.asset({ id: row.asset_record_id, root_id: row.root_id, source_root_id: row.source_root_id, relative: row.relative, sha256: row.sha256, data: row.asset_data })
     const summary = { track, asset, metadata, versionTokens: codec.versionTokens(rawMetadata) }, scan = scanning ? JSON.parse(scanning) as { outcome: string; assetId: string; trackId: string; embedded: boolean; revision: string } | null : null
@@ -643,8 +647,15 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   const memberProjection = (): string => source.sourceLookup
     ? projection.replace(sourceMarks(false), sourceMarks(true)) : projection
   if(organized){if(!/^WITH\s/iu.test(projection))return unavailable();projection=projection.replace(/^WITH\s+(?:RECURSIVE\s+)?/iu,'WITH RECURSIVE ')}
-  const packed = `json_object('id',t.id,'asset_id',t.asset_id,'data',t.data,'asset_record_id',a.id,'root_id',a.root_id,'source_root_id',a.source_root_id,'relative',a.relative,'sha256',a.sha256,'asset_data',a.data,${fields.flatMap(field => [`'raw_${field}',m.raw_${field}`, `'effective_${field}',m.effective_${field}`]).join(',')})`
-  const factColumns = `t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,${fields.flatMap(field => [`m.raw_${field}`, `m.effective_${field}`]).join(',')}`
+  const packedBase = `json_object('id',t.id,'asset_id',t.asset_id,'data',t.data,'asset_record_id',a.id,'root_id',a.root_id,'source_root_id',a.source_root_id,'relative',a.relative,'sha256',a.sha256,'asset_data',a.data,${fields.flatMap(field => [`'raw_${field}',m.raw_${field}`, `'effective_${field}',m.effective_${field}`]).join(',')})`
+  const packed = hasGenresProjection
+    ? `json_object('id',t.id,'asset_id',t.asset_id,'data',t.data,'asset_record_id',a.id,'root_id',a.root_id,'source_root_id',a.source_root_id,'relative',a.relative,'sha256',a.sha256,'asset_data',a.data,${projectedFields.flatMap(field => [`'raw_${field}',m.raw_${field}`, `'effective_${field}',m.effective_${field}`]).join(',')})`
+    : packedBase
+  // 无 genres 曲目保持原 source_digest 字节一致，避免无谓失效既有专辑封面与移动端缓存。
+  const sourceDigestInput = hasGenresProjection
+    ? `CASE WHEN m.raw_genres IS NULL AND m.effective_genres IS NULL THEN ${packedBase} ELSE ${packed} END`
+    : packedBase
+  const factColumns = `t.id,t.asset_id,t.data,a.id asset_record_id,a.root_id,a.source_root_id,a.relative,a.sha256,a.data asset_data,${projectedFields.flatMap(field => [`m.raw_${field}`, `m.effective_${field}`]).join(',')}`
   const representativePacked = packed.replaceAll('t.', 'representative_track.').replaceAll('a.', 'representative_asset.').replaceAll('m.', 'representative_metadata.')
   const hasMembership = Boolean(scope.artworkInventory?.readPersistedProjected)
   const membershipExpression = `CASE WHEN i.edition_id IS NULL AND m.representative_track_id IS NOT NULL THEN
@@ -733,11 +744,11 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
       mb_album_ordinal(m.effective_disc) source_disc,mb_album_ordinal(m.effective_track) source_track,mb_album_named(a.relative) track_named_audio,
       ${structureOnly ? 'NULL' : "mb_album_lyrics(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_presence,
       ${structureOnly ? 'NULL' : "mb_album_lyrics_checked(t.id,a.root_id,json_extract(a.data,'$.fileRevision'))"} lyrics_checked,
-      mb_album_fact_digest(${packed}) source_digest FROM source_metadata m CROSS JOIN local_catalog_tracks t ON t.id=m.id CROSS JOIN local_catalog_assets a ON a.id=t.asset_id)`
+      mb_album_fact_digest(${sourceDigestInput}) source_digest FROM source_metadata m CROSS JOIN local_catalog_tracks t ON t.id=m.id CROSS JOIN local_catalog_assets a ON a.id=t.asset_id)`
   const eventDirectory = (root: string, directory: string): string =>
     organizedDirectory(root,directory,`mb_album_event_boundary(${root},${directory})`)
   const buildFactsSql = (membership: string): string => `${projection},
-    source_metadata AS MATERIALIZED(SELECT c.id,${fields.flatMap(field => [`c.raw_${field}`, `c.effective_${field}`]).join(',')} FROM candidates c WHERE mb_album_root(c.root_id)=1
+    source_metadata AS MATERIALIZED(SELECT c.id,${projectedFields.flatMap(field => [`c.raw_${field}`, `c.effective_${field}`]).join(',')} FROM candidates c WHERE mb_album_root(c.root_id)=1
       AND (@root IS NULL OR c.root_id=@root) AND ${directoryGuard('c.relative')}),
     ${sourceRowsSql},
     scan_evidence AS MATERIALIZED(SELECT s.*,${memberScan} scan_json FROM source_rows s),
@@ -1722,7 +1733,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
   function indexedFactRows(memberPage: string, rootId: string): Record<string, unknown>[] {
     // 原Source字段仅对实际索引页ID求值；其余原tag/asset/关系/扫描解码仍由当前SQLite行提供。
     const pageProjection = memberProjection()
-    const text = `${pageProjection}, source_metadata AS(SELECT c.id,${fields.flatMap(field=>[`c.raw_${field}`,`c.effective_${field}`]).join(',')} FROM candidates c),
+    const text = `${pageProjection}, source_metadata AS(SELECT c.id,${projectedFields.flatMap(field=>[`c.raw_${field}`,`c.effective_${field}`]).join(',')} FROM candidates c),
       page_members AS MATERIALIZED(SELECT ${memberIndexColumns.map(column=>`json_extract(value,'$.${column}') ${column}`).join(',')} FROM json_each(@memberPage))
       SELECT ${factColumns},${selectedRevision} selected_revision,${pageScan} scan_json,p.directory,l.data relation_data,p.disc,p.track_number,p.sequence,p.cue_member${organized ? ',p.name_failed_member' : ''}
       FROM page_members p ${pageFactJoins} ORDER BY p.sequence`
@@ -2599,7 +2610,7 @@ function createSqlReader(db: DatabaseSync, source: LocalAlbumSqlSource, codec: L
             const projected = projection.replace(sourceMarks(false), `SELECT DISTINCT t.id,mb_album_source_ordinal(t.id) ordinal
               FROM json_each(@memberPage) j CROSS JOIN local_catalog_tracks t ON t.rowid=json_extract(j.value,'$[2]')`)
             const text = `${projected},${compactFactsSql().slice('WITH '.length)},${artworkOverlay('group_facts')},
-              source_metadata AS(SELECT c.id,${fields.flatMap(field=>[`c.raw_${field}`,`c.effective_${field}`]).join(',')} FROM candidates c),
+              source_metadata AS(SELECT c.id,${projectedFields.flatMap(field=>[`c.raw_${field}`,`c.effective_${field}`]).join(',')} FROM candidates c),
               page_members AS MATERIALIZED(SELECT j.key position,json_extract(j.value,'$[0]') root_id,json_extract(j.value,'$[1]') album_key,
                 t.id,t.asset_id asset_record_id,l.id relation_id,json_extract(j.value,'$[4]') disc,json_extract(j.value,'$[5]') track_number,
                 json_extract(j.value,'$[6]') sequence,json_extract(j.value,'$[7]') cue_member,json_extract(j.value,'$[8]') name_failed_member
