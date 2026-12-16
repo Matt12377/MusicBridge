@@ -1,5 +1,5 @@
 import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
-import { isGarbledArtistCredit, sanitizeArtistCredit, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
+import { isGarbledArtistCredit, sanitizeArtistCredit, type ArtistIndexGovernanceSnapshot, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
@@ -34,7 +34,7 @@ export const localArtistId = (name: string): string => `local-artist:${digest(no
 const fold = (value: string): string => value.normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase('und').replace(/\s+/gu, ' ').trim();
 const albumIdentity = (rootId: string, albumKey: string) => JSON.stringify([rootId, albumKey]);
 type Row = Record<string, unknown>;
-interface SourceMark { revision: string; highWater: number; credits?: string }
+interface SourceMark { revision: string; highWater: number; credits?: string; govStructural?: string }
 interface SearchForms { original: string; full: string; initials: string }
 interface SingleForm { original: string; fullSpaced: string; fullCompact: string; initials: string }
 type FormCache = Map<string, SingleForm>;
@@ -71,10 +71,12 @@ const mobileQuery = (patch: Partial<LocalAlbumSqlMobileQuery> = {}): LocalAlbumS
 });
 const APP_ID = 0x4d424153;
 const INDEX_WORK_SLICE_MS = 10;
+const MAX_INCREMENTAL_GOV_TRACKS = 2_000;
 // 只读虚拟列与既有四列写入兼容，摘要和验收 SQL 共用一个值。
 const countColumn = "track_count INTEGER GENERATED ALWAYS AS (json_extract(payload,'$.trackCount')) VIRTUAL";
 const schema = `
 CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
+CREATE TABLE gov_track_hashes(track_id TEXT PRIMARY KEY,digest TEXT NOT NULL) STRICT;
 CREATE TABLE tracks(id TEXT PRIMARY KEY,payload TEXT NOT NULL,performers TEXT NOT NULL,album_artists TEXT NOT NULL) STRICT;
 CREATE TABLE albums(id TEXT PRIMARY KEY,root_id TEXT NOT NULL,album_key TEXT NOT NULL,payload TEXT NOT NULL,${countColumn}) STRICT;
 CREATE TABLE members(album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,PRIMARY KEY(album_id,track_id)) STRICT;
@@ -93,7 +95,7 @@ export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
   localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
-  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'isSuppressedTrack' | 'projectLocalAlbumSummary' | 'isPinnedPrimaryAlbum' | 'foldingRevision'>>;
+  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'artistIndexSnapshot' | 'isSuppressedTrack' | 'projectLocalAlbumSummary' | 'isPinnedPrimaryAlbum' | 'foldingRevision'>>;
   assertCurrent(): void;
   withRefresh?(action: () => Promise<void>, mode: 'read' | 'prepare' | 'background'): Promise<void>;
 }) {
@@ -248,6 +250,35 @@ export function createLocalArtistSearchService(options: {
       db.exec('COMMIT');
     } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
   }
+  function migrateGovTrackHashes(db: DatabaseSync): void {
+    const hasTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gov_track_hashes'").get());
+    const snap: ArtistIndexGovernanceSnapshot | undefined = governance?.artistIndexSnapshot?.();
+    const saved = sourceMark(db);
+    const currentCredits = snap ? `${classificationVersion}:${snap.revision}` : null;
+    const currentGovStructural = snap ? `${classificationVersion}:${snap.structuralRevision}` : null;
+    // 若既有派生库 credits 与当前治理总摘要完全一致，就地种子化逐曲摘要表，升级后零重建。
+    const shouldSeed = Boolean(
+      snap && saved && currentCredits !== null && currentGovStructural !== null
+      && saved.credits === currentCredits && saved.govStructural !== currentGovStructural,
+    );
+    if (hasTable && !shouldSeed) return;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!hasTable) {
+        db.exec('CREATE TABLE gov_track_hashes(track_id TEXT PRIMARY KEY,digest TEXT NOT NULL) STRICT');
+      }
+      if (shouldSeed && snap && saved && currentGovStructural !== null) {
+        db.exec('DELETE FROM gov_track_hashes');
+        const insert = db.prepare('INSERT INTO gov_track_hashes(track_id,digest) VALUES(?,?)');
+        for (const [trackId, digestValue] of snap.trackDigests) {
+          insert.run(trackId, digestValue);
+        }
+        const upgraded: SourceMark = { ...saved, govStructural: currentGovStructural };
+        db.prepare("INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify(upgraded));
+      }
+      db.exec('COMMIT');
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+  }
   let refreshReadiness: Promise<'ready' | 'preparing'> | null = null;
   let preparationFailure: { error: unknown; revision: string | null; atMs: number } | null = null;
   const assertCurrent = () => { if (closed) fail('CLOSED'); options.assertCurrent(); };
@@ -276,6 +307,7 @@ export function createLocalArtistSearchService(options: {
       else if (version !== 1 || db.prepare('PRAGMA application_id').get()?.application_id !== APP_ID) return fail('UNAVAILABLE');
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) return fail('UNAVAILABLE');
       migrateAlbumCounts(db);
+      migrateGovTrackHashes(db);
       // 按主名与治理别名逐项校验完整匹配，避免多别名拼入 documents 后破坏艺人精准置顶。
       db.function('mb_artist_exact', { deterministic: false }, (artistName: unknown, queryExact: unknown, queryCompact: unknown) => {
         const name = typeof artistName === 'string' ? artistName : '';
@@ -433,11 +465,46 @@ export function createLocalArtistSearchService(options: {
   async function update(preparing: () => void): Promise<void> {
     assertCurrent(); await options.localAlbums.privateMobile.refresh(); assertCurrent();
     const revision = options.localAlbums.privateMobile.revision(), db = open(), saved = sourceMark(db);
-    const credits = creditRevision(), previous = saved?.credits === credits ? saved : null;
-    if (previous?.revision === revision) return;
+    const govSnap = governance?.artistIndexSnapshot?.();
+    const credits = govSnap ? `${classificationVersion}:${govSnap.revision}` : creditRevision();
+    const currentGovStructural = govSnap ? `${classificationVersion}:${govSnap.structuralRevision}` : null;
+    const currentGovDigests = govSnap ? govSnap.trackDigests : null;
+    if (saved && saved.credits === credits && saved.revision === revision) return;
+    let previous: SourceMark | null = null;
+    const govChangedTrackIds: string[] = [];
+    const govUpserts: Array<[string, string]> = [];
+    const govDeletes: string[] = [];
+    let govRewriteAll = false;
+    if (saved) {
+      if (saved.credits === credits) {
+        previous = saved;
+        if (currentGovStructural !== null && saved.govStructural !== currentGovStructural) govRewriteAll = true;
+      } else if (currentGovStructural !== null && saved.govStructural === currentGovStructural && currentGovDigests !== null) {
+        const stored = new Map<string, string>();
+        for (const row of stmt(db, 'SELECT track_id, digest FROM gov_track_hashes').all()) {
+          stored.set(String(row.track_id), String(row.digest));
+        }
+        for (const [trackId, digestValue] of currentGovDigests) {
+          if (stored.get(trackId) !== digestValue) {
+            govChangedTrackIds.push(trackId);
+            govUpserts.push([trackId, digestValue]);
+          }
+        }
+        for (const trackId of stored.keys()) {
+          if (!currentGovDigests.has(trackId)) {
+            govChangedTrackIds.push(trackId);
+            govDeletes.push(trackId);
+          }
+        }
+        if (govChangedTrackIds.length <= MAX_INCREMENTAL_GOV_TRACKS) {
+          previous = saved;
+        }
+      }
+    }
     const changes = options.collection.localCatalog.privateArtistSearchChanges(previous?.highWater ?? 0);
-    const groupsOnly = !!previous && !changes.rebuild && changes.highWater === previous.highWater;
     const rebuild = !previous || changes.rebuild;
+    const affectedTrackIds = rebuild ? [] : [...new Set([...changes.trackIds, ...govChangedTrackIds])];
+    const refreshGroups = !rebuild && previous !== null && previous.revision !== revision && changes.highWater === previous.highWater;
     const touchedAlbums = new Set<string>(), touchedArtists = new Set<string>();
     const check = () => { assertCurrent(); if (options.localAlbums.privateMobile.revision() !== revision) fail('SNAPSHOT_CHANGED'); };
     const readPage = async (query: LocalAlbumSqlMobileQuery): Promise<LocalAlbumSqlMobilePage> => {
@@ -490,54 +557,59 @@ export function createLocalArtistSearchService(options: {
           if (!page.items.length) return fail('UNAVAILABLE');
           await yieldSlice(true);
         }
-      } else if (groupsOnly) {
-        // 仅封面/歌词/扫描修订推进而曲目元数据未变时，只刷新专辑摘要载荷，不重建全库曲目与 FTS5。
-        const liveAlbums = new Set<string>();
-        for (let offset = 0; ; offset += 100) {
-          const page = await readPage(mobileQuery({ kind: 'groups', offset }));
-          if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
-          for (const row of page.items) {
-            const id = albumIdentity(row.album.rootId, row.album.id);
-            liveAlbums.add(id);
-            const albumForStore = projectAlbumForStore(row.album);
-            stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, albumForStore.rootId, albumForStore.id, JSON.stringify(albumForStore));
+      } else {
+        if (affectedTrackIds.length > 0) {
+          for (const trackId of affectedTrackIds) {
+            check(); forgetTrack(db, trackId, touchedAlbums, touchedArtists);
+            for (let offset = 0; ; offset += 100) {
+              const page = await readPage(mobileQuery({ trackId, offset }));
+              if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
+              for (const row of page.items) {
+                putTrack(db, row, touchedAlbums, touchedArtists, false, formCache);
+                const pause = yieldSlice(); if (pause) await pause;
+              }
+              if (offset + page.items.length >= page.total) break;
+              if (!page.items.length) return fail('UNAVAILABLE');
+            }
             const pause = yieldSlice(); if (pause) await pause;
           }
-          if (offset + page.items.length >= page.total) break;
-          if (!page.items.length) return fail('UNAVAILABLE');
-          await yieldSlice(true);
-        }
-        for (const row of stmt(db, 'SELECT id FROM albums').all()) {
-          const id = String(row.id);
-          if (!liveAlbums.has(id)) {
-            stmt(db, 'DELETE FROM albums WHERE id=?').run(id);
-            touchedAlbums.add(id);
+          if (!refreshGroups) {
+            for (const id of touchedAlbums) {
+              check();
+              const [rootId, albumKey] = JSON.parse(id) as [string, string];
+              const page = await readPage(mobileQuery({ kind: 'groups', rootId, albumKey, limit: 1 }));
+              if (page.revision !== revision || page.total > 1) return fail('SNAPSHOT_CHANGED');
+              if (page.items[0]) stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(projectAlbumForStore(page.items[0].album)), id);
+              const pause = yieldSlice(); if (pause) await pause;
+            }
           }
         }
-        // 仅更新封面等摘要时不会调用 rebuildAlbum，也不能把目录原始计数写回索引。
-        reconcileSummaries(db);
-      } else {
-        for (const trackId of changes.trackIds) {
-          check(); forgetTrack(db, trackId, touchedAlbums, touchedArtists);
+        if (refreshGroups) {
+          // 仅封面/歌词/扫描修订推进而主库曲目未变时，只刷新专辑摘要载荷，不重建全库曲目与 FTS5。
+          const liveAlbums = new Set<string>();
           for (let offset = 0; ; offset += 100) {
-            const page = await readPage(mobileQuery({ trackId, offset }));
+            const page = await readPage(mobileQuery({ kind: 'groups', offset }));
             if (page.revision !== revision) return fail('SNAPSHOT_CHANGED');
             for (const row of page.items) {
-              putTrack(db, row, touchedAlbums, touchedArtists, false, formCache);
+              const id = albumIdentity(row.album.rootId, row.album.id);
+              liveAlbums.add(id);
+              const albumForStore = projectAlbumForStore(row.album);
+              stmt(db, 'INSERT INTO albums VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload').run(id, albumForStore.rootId, albumForStore.id, JSON.stringify(albumForStore));
               const pause = yieldSlice(); if (pause) await pause;
             }
             if (offset + page.items.length >= page.total) break;
             if (!page.items.length) return fail('UNAVAILABLE');
+            await yieldSlice(true);
           }
-          const pause = yieldSlice(); if (pause) await pause;
-        }
-        for (const id of touchedAlbums) {
-          check();
-          const [rootId, albumKey] = JSON.parse(id) as [string, string];
-          const page = await readPage(mobileQuery({ kind: 'groups', rootId, albumKey, limit: 1 }));
-          if (page.revision !== revision || page.total > 1) return fail('SNAPSHOT_CHANGED');
-          if (page.items[0]) stmt(db, 'UPDATE albums SET payload=? WHERE id=?').run(JSON.stringify(projectAlbumForStore(page.items[0].album)), id);
-          const pause = yieldSlice(); if (pause) await pause;
+          for (const row of stmt(db, 'SELECT id FROM albums').all()) {
+            const id = String(row.id);
+            if (!liveAlbums.has(id)) {
+              stmt(db, 'DELETE FROM albums WHERE id=?').run(id);
+              touchedAlbums.add(id);
+            }
+          }
+          // 仅更新封面等摘要时不会调用 rebuildAlbum，也不能把目录原始计数写回索引。
+          reconcileSummaries(db);
         }
       }
       let processed = 0;
@@ -549,15 +621,51 @@ export function createLocalArtistSearchService(options: {
         check(); rebuildArtist(db, id, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
-      linkVerifiedCjkCollabParticipants(db, rebuild, formCache);
+      if (rebuild || touchedArtists.size > 0) {
+        linkVerifiedCjkCollabParticipants(db, rebuild, formCache);
+      }
       check();
       if (rebuild) {
-        db.exec("INSERT INTO documents_fts(documents_fts) VALUES('rebuild')");
+        // 分批构建 FTS5 trigram 索引并在批次间让出事件循环，避免大库全量重建长时间冻结 Dataset Owner。
+        const nextBatchMax = stmt(db, 'SELECT max(rowid) AS hi FROM (SELECT rowid FROM documents WHERE rowid > ? ORDER BY rowid LIMIT 500)');
+        const insertFtsChunk = stmt(db, 'INSERT INTO documents_fts(rowid,original,full,initials) SELECT rowid,original,full,initials FROM documents WHERE rowid > ? AND rowid <= ?');
+        let cursor = 0;
+        for (;;) {
+          check();
+          const hiRow = nextBatchMax.get(cursor);
+          if (hiRow?.hi === null || hiRow?.hi === undefined) break;
+          const hi = Number(hiRow.hi);
+          insertFtsChunk.run(cursor, hi);
+          cursor = hi;
+          const pause = yieldSlice(); if (pause) await pause;
+        }
         check();
+      }
+      if (rebuild || govRewriteAll) {
+        db.exec('DELETE FROM gov_track_hashes');
+        if (currentGovDigests) {
+          const insertGovHash = stmt(db, 'INSERT INTO gov_track_hashes(track_id,digest) VALUES(?,?)');
+          let written = 0;
+          for (const [trackId, digestValue] of currentGovDigests) {
+            insertGovHash.run(trackId, digestValue);
+            if (++written % 1000 === 0) { const pause = yieldSlice(); if (pause) await pause; }
+          }
+        }
+      } else if (govUpserts.length > 0 || govDeletes.length > 0) {
+        const upsertGovHash = stmt(db, 'INSERT INTO gov_track_hashes(track_id,digest) VALUES(?,?) ON CONFLICT(track_id) DO UPDATE SET digest=excluded.digest');
+        for (const [trackId, digestValue] of govUpserts) upsertGovHash.run(trackId, digestValue);
+        const deleteGovHash = stmt(db, 'DELETE FROM gov_track_hashes WHERE track_id=?');
+        for (const trackId of govDeletes) deleteGovHash.run(trackId);
       }
       if (options.collection.localCatalog.privateArtistSearchChanges(changes.highWater).highWater !== changes.highWater) return fail('SNAPSHOT_CHANGED');
       if (creditRevision() !== credits) return fail('SNAPSHOT_CHANGED');
-      stmt(db, "INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify({ revision, highWater: changes.highWater, credits }));
+      const nextMark: SourceMark = {
+        revision,
+        highWater: changes.highWater,
+        credits,
+        ...(currentGovStructural !== null ? { govStructural: currentGovStructural } : {}),
+      };
+      stmt(db, "INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify(nextMark));
       db.exec('COMMIT'); clearQueryCache();
       // 全量重建后主动收缩 WAL，防止数百 MB 的 WAL 滞留拖慢后续艺人/专辑分页查询
       if (rebuild && options.directory !== null) {
@@ -783,6 +891,17 @@ export function createLocalArtistSearchService(options: {
   return {
     refresh,
     get preparing(): boolean { return refreshTask !== null; },
+    needsRefresh(): boolean {
+      if (closed || refreshTask !== null) return false;
+      try {
+        assertCurrent();
+        const saved = sourceMark(open());
+        if (!saved || saved.credits !== creditRevision()) return true;
+        return saved.revision !== options.localAlbums.privateMobile.revision();
+      } catch {
+        return false;
+      }
+    },
     async revision(): Promise<string> { await refresh(); return current().revision; },
     /** 等待派生事务提交，再同时核对目录修订、屏蔽/署名摘要、权威账本水位与可见成员数。 */
     async privateIngestState() {

@@ -9,6 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldForeground } from 'node:timers/promises';
 import type { ArtistQuery, LocalAlbumSummary, LocalLibraryTrackSummary, LocalMetadata, LocalPlayRequest } from '@music-bridge/contracts';
 import { createLocalArtistSearchService, localArtistId, LocalArtistSearchError, type LocalArtistSearchService } from '../../src/collection/local-artist-search.js';
+import { GovernanceOverlayProjector } from '../../src/governance/overlay-projector.js';
+import { LibraryGovernanceStore } from '../../src/governance/store.js';
 import { materializeLocalSearchQueue } from '../../src/collection/mb-queue-materializer.js';
 import { LocalAlbumReadError } from '../../src/collection/local-album-browser/grouping.js';
 import type { CollectionRepository } from '../../src/collection/repository.js';
@@ -666,4 +668,164 @@ test('Phase 1 艺人源头清洗：剥离引号、乱码分隔符与古典角色
   assert.ok(names.has('Beau Di Angelo') && names.has('Bowie') && names.has('Rihanna'), '乱码分隔符 ¡¢ 应恢复拆分');
   assert.ok(!names.has('....'), '纯标点噪声必须丢弃');
   assert.ok(names.has('Earth, Wind & Fire'), '常规含标点乐队名不可误拆');
+});
+
+test('单曲治理覆写、屏蔽隐藏与恢复仅增量更新变更曲目，不触发全库重扫，且别名变更仍触发全量重建', async t => {
+  const dir = temporaryDirectory();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const govStore = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  const govProjector = new GovernanceOverlayProjector(govStore);
+  const f = fixture(path.join(dir, 'artist-search'));
+  const service = createLocalArtistSearchService({ ...f.options, governanceProjector: govProjector });
+  t.after(async () => { await service.close(); await f.service.close(); govStore.close(); });
+
+  await service.refresh();
+  assert.equal(f.scans(), 1, '首次冷建应全量扫描 1 次');
+  assert.equal(service.needsRefresh(), false);
+
+  // 1. 单曲治理覆写（模拟夜间自动识别或随手修改标题/艺人/专辑）：只增量更新该曲，scans 保持 1
+  const overlayBatch = govStore.applyOverlayBatch({
+    action: 'manual-quick-fix',
+    title: '单曲标题与艺人随手修',
+    patches: [{
+      trackId: id(1),
+      title: '晴天',
+      artist: '林俊杰',
+      album: '乐行者',
+      year: 2003,
+      confidence: 1,
+      ruleSource: 'manual-quick-fix',
+    }],
+  });
+  govProjector.invalidate();
+  assert.equal(service.needsRefresh(), true);
+  const afterOverlay = await service.search({ query: '晴天', offset: 0, limit: 10 });
+  assert.equal(f.scans(), 1, '单曲 track_governance_overlay 变更绝不能触发全库重扫');
+  assert.equal(afterOverlay.tracks.total, 1);
+  assert.equal(afterOverlay.tracks.items[0]?.track.id, id(1));
+  const afterAlbumOverlay = await service.search({ query: '乐行者', offset: 0, limit: 10 });
+  assert.equal(afterAlbumOverlay.albums.items[0]?.title, '乐行者');
+  assert.equal(afterAlbumOverlay.albums.items[0]?.year, '2003');
+  assert.equal((await service.queryArtists({ query: '林俊杰', offset: 0, limit: 10 })).total, 1);
+  assert.equal((await service.queryArtists({ query: '周杰伦', offset: 0, limit: 10 })).items[0]?.trackCount, 1, '原艺人曲目数应同步递减');
+  assert.equal((await service.privateIngestState()).albumCountMismatches, 0);
+
+  // 2. 回滚单曲治理覆写（删除 overlay 行）：同样走增量更新恢复原曲名，scans 仍为 1
+  govStore.undoBatch(overlayBatch.batchId);
+  govProjector.invalidate();
+  const afterRollback = await service.search({ query: '七里香', offset: 0, limit: 10 });
+  assert.equal(f.scans(), 1, '撤销单曲覆写也不应触发全库重扫');
+  assert.equal(afterRollback.tracks.total, 1);
+  assert.equal((await service.search({ query: '晴天', offset: 0, limit: 10 })).tracks.total, 0);
+  assert.equal((await service.queryArtists({ query: '林俊杰', offset: 0, limit: 10 })).total, 0);
+
+  // 3. 单曲屏蔽（corrupted_duplicate）与撤销恢复：均走增量更新且保持 albumCountMismatches === 0
+  const suppressBatch = govStore.applyTrackSourceBindingsBatch({
+    action: 'suppress-corrupt',
+    title: '隔离单首坏轨',
+    bindings: [{
+      trackId: id(3),
+      assetId: id(103),
+      rootId: id(1000),
+      relativeDir: 'album-3',
+      relativePath: 'album-3/track.flac',
+      sourceRole: 'corrupted_duplicate',
+      reason: 'test-corrupt',
+      updatedAt: Date.now(),
+    }],
+  });
+  govProjector.invalidate();
+  assert.equal((await service.search({ query: 'Back in Black', offset: 0, limit: 10 })).tracks.total, 0);
+  assert.equal((await service.queryArtists({ query: 'AC/DC', offset: 0, limit: 10 })).total, 0);
+  assert.equal(f.scans(), 1, '单曲屏蔽绝不能触发全库重扫');
+  assert.equal((await service.privateIngestState()).albumCountMismatches, 0);
+
+  govStore.revertTrackSourceBindingsBatch(suppressBatch.batchId);
+  govProjector.invalidate();
+  assert.equal((await service.search({ query: 'Back in Black', offset: 0, limit: 10 })).tracks.total, 1);
+  assert.equal((await service.queryArtists({ query: 'AC/DC', offset: 0, limit: 10 })).total, 1);
+  assert.equal(f.scans(), 1, '解除单曲屏蔽绝不能触发全库重扫');
+  assert.equal((await service.privateIngestState()).albumCountMismatches, 0);
+
+  // 4. 全局艺人别名规则变更（structuralRevision 改变）仍必须触发全量重建
+  govStore.upsertArtistAlias('AC/DC', 'ACDC Canonical');
+  govProjector.invalidate();
+  const afterAlias = await service.queryArtists({ query: 'ACDC Canonical', offset: 0, limit: 10 });
+  assert.equal(afterAlias.total, 1);
+  assert.equal(afterAlias.items[0]?.name, 'ACDC Canonical');
+  assert.equal(f.scans(), 2, '全局艺人别名规则变化应正确触发全量重建');
+
+  // 5. 校验 FTS5 索引完整性
+  await service.close();
+  const inspectDb = new DatabaseSync(path.join(dir, 'artist-search', 'catalog.sqlite'));
+  try {
+    inspectDb.exec("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')");
+  } finally { inspectDb.close(); }
+});
+
+test('旧版 7.7.0 派生库升级打开时就地种子化逐曲摘要表，零重建并立刻具备增量治理能力', async t => {
+  const dir = temporaryDirectory();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const govStore = new LibraryGovernanceStore(path.join(dir, 'library-governance.v1.sqlite'));
+  govStore.applyOverlayBatch({
+    action: 'initial-overlay',
+    title: '升级前已有覆写',
+    patches: [{ trackId: id(1), title: '七里香（初版）', confidence: 1, ruleSource: 'initial' }],
+  });
+  const govProjector = new GovernanceOverlayProjector(govStore);
+  const searchDir = path.join(dir, 'artist-search');
+  const f = fixture(searchDir);
+  const initial = createLocalArtistSearchService({ ...f.options, governanceProjector: govProjector });
+  t.after(async () => { await f.service.close(); govStore.close(); });
+
+  await initial.refresh();
+  assert.equal(f.scans(), 1);
+  await initial.close();
+
+  // 模拟 7.7.0 遗留库形态：删除 gov_track_hashes 表并去掉 state.source 中的 govStructural 字段
+  const legacyDb = new DatabaseSync(path.join(searchDir, 'catalog.sqlite'));
+  try {
+    legacyDb.exec('DROP TABLE gov_track_hashes');
+    const row = legacyDb.prepare("SELECT value FROM state WHERE key='source'").get() as { value: string };
+    const mark = JSON.parse(row.value) as Record<string, unknown>;
+    delete mark.govStructural;
+    legacyDb.prepare("UPDATE state SET value=? WHERE key='source'").run(JSON.stringify(mark));
+  } finally { legacyDb.close(); }
+
+  // 用新版重开：应就地种子化且不触发全量重扫
+  const upgraded = createLocalArtistSearchService({ ...f.options, governanceProjector: govProjector });
+  t.after(() => upgraded.close());
+  assert.equal((await upgraded.search({ query: '七里香', offset: 0, limit: 10 }, 'interactive')).tracks.total, 1);
+  assert.equal(f.scans(), 1, '升级自 7.7.0 时 credits 一致应零重建');
+
+  // 升级后立刻修改一条覆写，也应走增量同步（scans 仍为 1）
+  govStore.applyOverlayBatch({
+    action: 'post-upgrade-fix',
+    title: '升级后增量修改',
+    patches: [{ trackId: id(1), title: '稻香', confidence: 1, ruleSource: 'post-upgrade' }],
+  });
+  govProjector.invalidate();
+  const afterEdit = await upgraded.search({ query: '稻香', offset: 0, limit: 10 });
+  assert.equal(afterEdit.tracks.total, 1);
+  assert.equal(afterEdit.tracks.items[0]?.track.id, id(1));
+  assert.equal(f.scans(), 1, '升级后的治理修改应走增量更新，不再全库重建');
+});
+
+test('分批构建 FTS5 全量重建跨 500 行边界仍保持完整检索与 integrity-check 通过', async t => {
+  const dir = temporaryDirectory();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const f = batchFixture(dir, 620, 10);
+  t.after(() => f.service.close());
+
+  await f.service.refresh();
+  const first = await f.service.search({ query: '第1版歌曲1', offset: 0, limit: 10 });
+  const tail = await f.service.search({ query: '第1版歌曲620', offset: 0, limit: 10 });
+  assert.ok(first.tracks.items.some(item => item.track.id === id(1)));
+  assert.ok(tail.tracks.items.some(item => item.track.id === id(620)));
+  await f.service.close();
+
+  const db = new DatabaseSync(path.join(dir, 'catalog.sqlite'));
+  try {
+    db.exec("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')");
+  } finally { db.close(); }
 });

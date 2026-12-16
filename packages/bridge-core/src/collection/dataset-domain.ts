@@ -436,7 +436,13 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       }
       const scanning = localScan.isActive();
       desktopWarming = true;
-      void albumRuntime.warmDesktop(!scanning).finally(() => { desktopWarming = false; }).then(() => scheduleDesktopWarm(scanning ? 3000 : 120000),
+      void albumRuntime.warmDesktop(!scanning).finally(() => { desktopWarming = false; }).then(() => {
+        // 夜间自动识别或随手修写入治理侧库后，空闲轮询顺手触发毫秒级增量艺人索引同步，避免手机端首读等待。
+        if (!scanning && !closing && !workbenchLife.signal.aborted && localArtists.needsRefresh()) {
+          scheduleLocalArtistsWarm(1500);
+        }
+        scheduleDesktopWarm(scanning ? 3000 : 120000);
+      },
         () => { if (!closing) { logLibraryOperation('cache', 'albums.desktop-warm', 'skipped'); scheduleDesktopWarm(5000); } });
     }, delay);
     desktopTimer.unref();

@@ -180,13 +180,19 @@ const creditAliases = new Map([
 ])
 const creditDefaults = new Map([...creditAliases].map(([name, canonical]) => [normalizeArtistAliasKey(name), canonical]))
 
+export interface ArtistIndexGovernanceSnapshot {
+  revision: string;
+  structuralRevision: string;
+  trackDigests: ReadonlyMap<string, string>;
+}
+
 export class GovernanceOverlayProjector {
   private creditMark?: { tables: CachedGovernanceTables; digest: string };
+  private structuralMark?: { tables: CachedGovernanceTables; digest: string };
+  private trackDigestsMark?: { tables: CachedGovernanceTables; digests: ReadonlyMap<string, string> };
   private foldMark?: { tables: CachedGovernanceTables; digest: string };
 
-  /** 只对会改变索引关系的字段取摘要，封面、歌词及响度缓存更新不触发全库重建。 */
-  artistIndexRevision(): string {
-    const tables = this.getTables();
+  private computeArtistIndexRevision(tables: CachedGovernanceTables): string {
     if (this.creditMark?.tables === tables) return this.creditMark.digest;
     const h = createHash('sha256');
     h.update('artist-index-v2-clean-credits\0');
@@ -201,6 +207,47 @@ export class GovernanceOverlayProjector {
     h.update(JSON.stringify([...tables.aliasToCanonical])).update(JSON.stringify([...tables.canonicalToAliases]));
     this.creditMark = { tables, digest: h.digest('hex') };
     return this.creditMark.digest;
+  }
+
+  private computeArtistIndexStructuralRevision(tables: CachedGovernanceTables): string {
+    if (this.structuralMark?.tables === tables) return this.structuralMark.digest;
+    const h = createHash('sha256');
+    h.update('artist-index-v2-clean-credits\0');
+    h.update(JSON.stringify([...tables.aliasToCanonical])).update(JSON.stringify([...tables.canonicalToAliases]));
+    this.structuralMark = { tables, digest: h.digest('hex') };
+    return this.structuralMark.digest;
+  }
+
+  private computeArtistIndexTrackDigests(tables: CachedGovernanceTables): ReadonlyMap<string, string> {
+    if (this.trackDigestsMark?.tables === tables) return this.trackDigestsMark.digests;
+    const digests = new Map<string, string>();
+    for (const [id, ov] of tables.overlays) {
+      if (ov.artist || ov.canonicalArtist || ov.album || ov.title || ov.year !== undefined || ov.role === 'whole_disc_master') {
+        digests.set(id, JSON.stringify([ov.artist ?? null, ov.canonicalArtist ?? null, ov.album ?? null, ov.title ?? null, ov.year ?? null, ov.role]));
+      }
+    }
+    for (const [id, b] of tables.suppressedTracks) {
+      const existing = digests.get(id);
+      const sup = JSON.stringify(['suppressed', b.sourceRole, b.primaryTrackId ?? null]);
+      digests.set(id, existing ? `${existing}|${sup}` : sup);
+    }
+    this.trackDigestsMark = { tables, digests };
+    return digests;
+  }
+
+  /** 只对会改变索引关系的字段取摘要，封面、歌词及响度缓存更新不触发全库重建。 */
+  artistIndexRevision(): string {
+    return this.computeArtistIndexRevision(this.getTables());
+  }
+
+  /** 同一治理表快照内原子返回全局结构修订与逐曲摘要，供本地艺人检索库按变更曲目做毫秒级增量同步。 */
+  artistIndexSnapshot(): ArtistIndexGovernanceSnapshot {
+    const tables = this.getTables();
+    return {
+      revision: this.computeArtistIndexRevision(tables),
+      structuralRevision: this.computeArtistIndexStructuralRevision(tables),
+      trackDigests: this.computeArtistIndexTrackDigests(tables),
+    };
   }
 
   /** 影响作品多版本折叠、曲目屏蔽、改名/别名或封面覆盖的治理摘要（供手机目录修订号感知治理变更；纯写歌词不触发重折叠）。 */
@@ -286,6 +333,10 @@ export class GovernanceOverlayProjector {
 
   invalidate(): void {
     this.cached = null;
+    delete this.creditMark;
+    delete this.structuralMark;
+    delete this.trackDigestsMark;
+    delete this.foldMark;
     this.lastMtimeKey = '';
     this.lastTableWatermark = '';
     this.closeMobileReadHandle();
