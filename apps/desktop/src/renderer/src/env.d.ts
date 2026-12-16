@@ -14,6 +14,7 @@ declare global {
     musicBridgeEngines?: EnginesPublicApi
     musicBridgeKaraoke?: KaraokePublicApi
     musicBridgeMusicAnalysis?: MusicAnalysisPublicApi
+    mousaStartupSplash?: { readonly enabled: boolean }
   }
 }
 

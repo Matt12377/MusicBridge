@@ -17,6 +17,7 @@ export function buildContentSecurityPolicy(_mode: DesktopBuildMode): string {
     "script-src 'self'",
     "style-src 'self'",
     "img-src 'self' blob: data: https://*.music.126.net",
+    "media-src 'self'",
     "font-src 'self'",
     "connect-src 'self'",
     "worker-src 'none'",

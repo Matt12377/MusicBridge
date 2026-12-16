@@ -624,6 +624,9 @@ if (process.argv?.includes('--music-bridge-family=v1')) {
       : invokePerformance('family:manage',request),
   }))
 }
+if (process.argv?.includes('--music-bridge-cold-start-splash=1')) {
+  contextBridge.exposeInMainWorld('mousaStartupSplash', Object.freeze({ enabled: true }))
+}
 contextBridge.exposeInMainWorld('musicBridgeNative',Object.freeze({
   subscribeDirectoryDrop(listener:(event:TrustedDirectoryDropEvent)=>boolean|void):()=>void {
     if(typeof listener!=='function')throw new Error('原生目录订阅无效。')

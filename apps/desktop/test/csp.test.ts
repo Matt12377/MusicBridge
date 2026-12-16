@@ -12,6 +12,8 @@ test('development and production CSP are local-only and never use unsafe-eval', 
     assert.match(csp, /object-src 'none'/)
     assert.match(csp, /connect-src 'self'/)
     assert.match(csp, /img-src 'self' blob: data: https:\/\/\*\.music\.126\.net/)
+    assert.match(csp, /media-src 'self'/)
+    assert.doesNotMatch(csp, /media-src[^;]*https?:\/\//)
     assert.doesNotMatch(csp, /unsafe-eval/)
     assert.doesNotMatch(csp, /connect-src[^;]*https?:\/\//)
     assert.doesNotMatch(csp, /font-src[^;]*https?:\/\//)

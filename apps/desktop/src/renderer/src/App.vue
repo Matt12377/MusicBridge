@@ -2,9 +2,17 @@
 import { LOCAL_ALBUM_TRACE_PREFIX, readLocalAlbumSafeMarker, copyLocalAlbumSafeTrace } from '../../shared/library-read-trace.js'
 import { logLibraryOperation } from '../../../../../packages/bridge-core/src/shared/library-operation-log.js'
 
-import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, provide, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onMounted, onUnmounted, provide, readonly, ref, shallowRef, watch } from 'vue'
 import { restoreRemoteTarget, reconnectRemoteTarget } from './remote-core-preferences.js'
 import { APPEARANCE_STORAGE_KEY, appearanceKey } from './appearance.js'
+import {
+  hasPlayedStartupSplashInSession,
+  markStartupSplashPlayedInSession,
+  readStartupSplashPreference,
+  shouldPlayColdStartSplash,
+  startupSplashKey,
+  writeStartupSplashPreference,
+} from './startup-splash.js'
 
 import type {
   PlaybackQualityPreference,
@@ -20,6 +28,7 @@ import type {
 import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
 import AlbumAmbientBackground from './components/AlbumAmbientBackground.vue'
+import StartupSplashOverlay from './components/StartupSplashOverlay.vue'
 import BottomPlayer from './components/BottomPlayer.vue'
 import AudioDspDrawer from './components/audio/AudioDspDrawer.vue'
 import ListeningRoomView from './components/acoustics/ListeningRoomView.vue'
@@ -118,6 +127,35 @@ const settingsServicesState = computed(() => preparation.failed.value ? 'unavail
     : isCoreRuntimeStable(coreState.value?.runtime, remoteCoreState.value.status) ? 'ready' : 'unavailable')
 const startupFailed = preparation.failed
 const startupMessage = preparation.message
+const startupSplashEnabled = ref<boolean>(readStartupSplashPreference(typeof window !== 'undefined' ? window.localStorage : null))
+const startupSplashReducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  : false
+const showStartupSplash = ref<boolean>(
+  shouldPlayColdStartSplash({
+    coldStartAllowed: typeof window !== 'undefined' && window.mousaStartupSplash?.enabled === true,
+    preferenceEnabled: startupSplashEnabled.value,
+    reducedMotion: startupSplashReducedMotion,
+    startupFailed: startupFailed.value,
+    alreadyPlayedInSession: hasPlayedStartupSplashInSession(typeof window !== 'undefined' ? window.sessionStorage : null),
+  }),
+)
+if (showStartupSplash.value && typeof window !== 'undefined') {
+  markStartupSplashPlayedInSession(window.sessionStorage)
+}
+function finishStartupSplash(): void {
+  showStartupSplash.value = false
+}
+provide(startupSplashKey, {
+  enabled: readonly(startupSplashEnabled),
+  setEnabled(value: boolean) {
+    startupSplashEnabled.value = value
+    writeStartupSplashPreference(typeof window !== 'undefined' ? window.localStorage : null, value)
+  },
+  preview() {
+    showStartupSplash.value = true
+  },
+})
 let preparingAuthState: PublicAuthState | undefined
 const recordingReloadRequired = ref(false)
 const recordingHubMode = ref<RecordingHubMode>('cassette')
@@ -2534,6 +2572,7 @@ onUnmounted(() => {
 
 <template>
   <main class="app-shell" :class="{ 'is-now-playing': isImmersiveNowPlaying }" data-ui-reference="simple-music-player-2">
+    <StartupSplashOverlay v-if="showStartupSplash" :startup-failed="startupFailed" @finish="finishStartupSplash" />
     <AlbumAmbientBackground :current-track="currentTrack" :playing="playbackState?.state === 'playing'" />
     <div class="app-main">
       <MusicSidebar

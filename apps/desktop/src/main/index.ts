@@ -193,7 +193,7 @@ import {
 } from '@music-bridge/contracts'
 import { pickCollectionPhoto, CollectionPhotoImportError } from './collection-photos'
 import { appendFileSync, chmodSync } from 'node:fs'
-import { lstat, mkdir, readFile, realpath } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -232,6 +232,7 @@ import {
 import {
   getRendererAssetPath,
   isAllowedRendererRequest,
+  parseSingleByteRange,
   RENDERER_ENTRY_PATH,
   RENDERER_HOST,
   RENDERER_SCHEME,
@@ -809,11 +810,56 @@ async function installRendererProtocol(): Promise<void> {
         return cassetteCatalogService ? await cassetteCatalogService.pageImage(request.url, request.method) : new Response(null, { status: 404 })
       }
       const assetPath = await getRendererAssetPath(rendererRoot, url.pathname)
+      const contentType = rendererContentType(url.pathname)
+      const rangeHeader = request.headers.get('range')
+      if (rangeHeader) {
+        const fileStats = await stat(assetPath)
+        const range = parseSingleByteRange(rangeHeader, fileStats.size)
+        if (!range || range.status === 416) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              'Content-Range': `bytes */${fileStats.size}`,
+              'Accept-Ranges': 'bytes',
+              'Cache-Control': 'no-store',
+            },
+          })
+        }
+        let body: Uint8Array<ArrayBuffer> | null = null
+        if (request.method !== 'HEAD') {
+          const handle = await open(assetPath, 'r')
+          try {
+            const buffer = new Uint8Array(new ArrayBuffer(range.length))
+            let offset = 0
+            while (offset < range.length) {
+              const { bytesRead } = await handle.read(buffer, offset, range.length - offset, range.start + offset)
+              if (bytesRead <= 0) break
+              offset += bytesRead
+            }
+            body = offset === range.length ? buffer : buffer.subarray(0, offset)
+          } finally {
+            await handle.close()
+          }
+        }
+        return new Response(body, {
+          status: 206,
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': String(body ? body.byteLength : range.length),
+            'Content-Range': `bytes ${range.start}-${range.end}/${fileStats.size}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-store',
+          },
+        })
+      }
       const body = request.method === 'HEAD' ? null : await readFile(assetPath)
+      const contentLength = body ? body.byteLength : (await stat(assetPath)).size
       return new Response(body, {
         status: 200,
         headers: {
-          'Content-Type': rendererContentType(url.pathname),
+          'Content-Type': contentType,
+          'Content-Length': String(contentLength),
+          'Accept-Ranges': 'bytes',
           'Cache-Control': 'no-store',
         },
       })
@@ -2887,7 +2933,11 @@ function registerIpcHandlers(
   registerPerformanceHandler('remote-core:reconnect', (event) => invokeRemoteCore(event, reconnectRemoteCoreDevelopment))
 }
 
-function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof createRemoteCoreStartup>): BrowserWindow {
+function createWindow(
+  supervisor: CoreSupervisor,
+  startup?: ReturnType<typeof createRemoteCoreStartup>,
+  options?: { coldStartSplash?: boolean },
+): BrowserWindow {
   nativeTheme.themeSource = 'light'
   const window = new BrowserWindow({
     title: DISPLAY_NAME,
@@ -2902,7 +2952,7 @@ function createWindow(supervisor: CoreSupervisor, startup?: ReturnType<typeof cr
       ...buildBrowserWindowWebPreferences(),
       ...(isUiE2e ? { backgroundThrottling: false } : {}),
       preload: path.join(currentDirectory, '../preload/index.cjs'),
-      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1','--music-bridge-library-ingest=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
+      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(options?.coldStartSplash === true && !isStartupTest && !isUiE2e && !collectionScaleProbe && !collectionReadonlyProbe && !packagedRendererProbe ? ['--music-bridge-cold-start-splash=1'] : []), ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1','--music-bridge-library-ingest=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
     },
   })
   mainWindow = window
@@ -3499,7 +3549,7 @@ async function bootstrap(): Promise<void> {
     remoteCoreStartup = startup
     ipcMain.handle(REMOTE_CORE_STARTUP_PREFERENCE, (event, value: unknown) => startup.acceptPreference(event, value))
     ipcMain.handle(REMOTE_CORE_STARTUP_READY, (event, value: unknown) => startup.waitUntilReady(event, value))
-    earlyWindow = createWindow(supervisor, startup)
+    earlyWindow = createWindow(supervisor, startup, { coldStartSplash: !isStartupTest && !isUiE2e })
     await startup.activate({ startLocal: () => supervisor.start(),
       startRemote: target => startRemoteCoreDevelopment(target), isCoreReady: () => supervisor.status === 'ready' })
     startup.assertCurrent()
@@ -3820,7 +3870,7 @@ async function bootstrap(): Promise<void> {
     await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
     startupGatePhase = 'window'
   }
-  const window = earlyWindow ?? createWindow(supervisor)
+  const window = earlyWindow ?? createWindow(supervisor, undefined, { coldStartSplash: !isStartupTest && !isUiE2e && !isCoreCrashGate })
   createTray(supervisor)
   if (remoteCoreStartup) {
     if (supervisor.status !== 'ready' || ['checking', 'starting', 'reconnecting', 'stopping'].includes(remoteCoreTunnelManager.getState().status)) {

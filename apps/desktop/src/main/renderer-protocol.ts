@@ -14,6 +14,7 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.mp4': 'video/mp4',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
@@ -80,4 +81,38 @@ export async function getRendererAssetPath(
 export function rendererContentType(requestPath: string): string {
   const extension = path.extname(requestPath).toLowerCase()
   return MIME_TYPES[extension] ?? 'application/octet-stream'
+}
+
+export type SingleByteRangeResult =
+  | { status: 206; start: number; end: number; length: number }
+  | { status: 416 }
+
+/** 仅接受单个受控 bytes= 范围请求，供本地打包 MP4 视频在 musicbridge://app 下稳定起播与回退。 */
+export function parseSingleByteRange(
+  rangeHeader: string | null | undefined,
+  totalSize: number,
+): SingleByteRangeResult | undefined {
+  if (!rangeHeader) return undefined
+  if (!Number.isInteger(totalSize) || totalSize <= 0) return { status: 416 }
+  const match = /^bytes=(\d*)-(\d*)$/u.exec(rangeHeader.trim())
+  if (!match) return { status: 416 }
+  const [, rawStart, rawEnd] = match
+  if (!rawStart && !rawEnd) return { status: 416 }
+
+  let start: number
+  let end: number
+  if (!rawStart) {
+    const suffix = Number(rawEnd)
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { status: 416 }
+    start = Math.max(0, totalSize - suffix)
+    end = totalSize - 1
+  } else {
+    start = Number(rawStart)
+    end = rawEnd ? Number(rawEnd) : totalSize - 1
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return { status: 416 }
+    if (start < 0 || start >= totalSize) return { status: 416 }
+    if (end >= totalSize) end = totalSize - 1
+    if (end < start) return { status: 416 }
+  }
+  return { status: 206, start, end, length: end - start + 1 }
 }
