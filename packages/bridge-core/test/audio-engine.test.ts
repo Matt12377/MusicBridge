@@ -1423,3 +1423,94 @@ test('AudioDspStore 与 serializeDspForNative 正确处理 studioTone、原声�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('UPnP dsp-flac 1.0x 实时限速让曲中动态修改 64-bit DSP 立即在后半段生效且零断流', async () => {
+  const dir = makeTmpDir('mb-upnp-live-dsp-');
+  const logger = createLogger({ level: 'error' });
+  const binPath = path.resolve(
+    process.cwd(),
+    '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
+  );
+  // 2.8s 88.2kHz 62Hz sine (lead buffer is 1.5s => paced over ~1.3s so mid-stream updateDsp alters the second half!)
+  const srcWav = makeSyntheticStereoWav(88200, 2.8, 0.2, 62);
+  const srcServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': String(srcWav.length) });
+    res.end(srcWav);
+  });
+  await new Promise<void>((resolve) => srcServer.listen(0, '127.0.0.1', () => resolve()));
+  const srcAddr = srcServer.address();
+  const srcPort = typeof srcAddr === 'object' && srcAddr ? srcAddr.port : 0;
+
+  const engine = new AudioEngineProcess(binPath, logger);
+  const mediaServer = new UpnpMediaServer(engine, logger);
+  await mediaServer.ensureListeningForPeer('127.0.0.1');
+
+  try {
+    const flatCfg = createDefaultAudioDspConfig();
+    flatCfg.output.pureDirect = false;
+    flatCfg.studioTone = createDefaultAudioStudioToneConfig(false);
+
+    const { publicUrl } = mediaServer.registerStream({
+      peerIp: '127.0.0.1',
+      mode: 'dsp-flac',
+      sourceLoopbackUrl: `http://127.0.0.1:${srcPort}/bass62.wav`,
+      formatHint: 'wav',
+      mimeType: 'audio/flac',
+      durationMs: 2_800,
+      dspConfig: flatCfg,
+      effectiveLevelingDb: 0,
+      resolvedIrPath: null,
+      sessionId: 'sess-live-dsp-pace',
+    });
+
+    const t0 = Date.now();
+    // Apply +10 dB @ 62 Hz mid-stream (at 250ms while paced stream is still actively running!)
+    const boostTimer = setTimeout(() => {
+      const boosted = structuredClone(flatCfg);
+      boosted.studioTone!.bands[1] = {
+        ...boosted.studioTone!.bands[1]!,
+        gainDb: 10.0,
+      };
+      engine.updateDsp(boosted, 0, null);
+    }, 250);
+
+    const res = await fetch(publicUrl);
+    assert.equal(res.status, 200);
+    const flacBuf = Buffer.from(await res.arrayBuffer());
+    clearTimeout(boostTimer);
+    const elapsedMs = Date.now() - t0;
+    // 2.8s track with 1.5s lead buffer MUST take >= 900ms (proving 1.0x real-time pacing, NOT instant 50ms dump!)
+    assert.ok(elapsedMs >= 900, `Expected real-time paced stream >= 900ms, got ${elapsedMs}ms`);
+
+    const flacPath = path.join(dir, 'paced.flac');
+    const decPath = path.join(dir, 'paced.wav');
+    writeFileSync(flacPath, flacBuf);
+    execFileSync('/usr/bin/afconvert', ['-f', 'WAVE', '-d', 'LEI24', flacPath, decPath]);
+    const dec = readFileSync(decPath);
+    const dataOff = dec.indexOf(Buffer.from('data')) + 8;
+    const totalFrames = Math.floor((dec.length - dataOff) / 6);
+    assert.ok(totalFrames > 220_000);
+
+    const rmsWindow = (startFrame: number, endFrame: number): number => {
+      let sum = 0;
+      const n = Math.max(1, endFrame - startFrame);
+      for (let i = startFrame; i < endFrame; i++) {
+        const off = dataOff + i * 6;
+        let v = dec[off]! | (dec[off + 1]! << 8) | (dec[off + 2]! << 16);
+        if (v & 0x800000) v |= ~0xffffff;
+        const f = v / 8388608;
+        sum += f * f;
+      }
+      return Math.sqrt(sum / n);
+    };
+    const earlyRms = rmsWindow(10_000, 60_000);       // first 0.7s (before live boost)
+    const lateRms = rmsWindow(totalFrames - 50_000, totalFrames - 5_000); // last 0.5s (after +10dB live boost!)
+    const gainDb = 20 * Math.log10(lateRms / Math.max(1e-9, earlyRms));
+    assert.ok(gainDb > 6.0, `Live mid-stream +10dB @ 62Hz boost must be clearly audible (>6dB), got ${gainDb.toFixed(2)} dB`);
+  } finally {
+    await mediaServer.shutdown();
+    await engine.shutdown();
+    await new Promise<void>((resolve) => srcServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -401,6 +401,26 @@ export class UpnpMediaServer {
     };
   }
 
+  /** Updates DSP parameters on a registered (not-yet-fetched) stream in memory with zero UPnP SOAP traffic! */
+  updateStreamDsp(
+    token: string,
+    dspConfig: AudioDspConfig,
+    effectiveLevelingDb: number,
+    resolvedIrPath: string | null,
+    sourceTruePeakDb?: number,
+  ): boolean {
+    const desc = this.descriptors.get(token);
+    if (!desc || desc.mode === 'passthrough') return false;
+    this.descriptors.set(token, {
+      ...desc,
+      dspConfig,
+      effectiveLevelingDb,
+      resolvedIrPath,
+      ...(sourceTruePeakDb !== undefined ? { sourceTruePeakDb } : {}),
+    });
+    return true;
+  }
+
   revokeStream(token: string): void {
     const desc = this.descriptors.get(token);
     this.descriptors.delete(token);

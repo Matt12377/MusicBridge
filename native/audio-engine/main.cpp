@@ -690,6 +690,16 @@ class AudioEngineDaemon {
     auto lastEmit = std::chrono::steady_clock::now();
     uint64_t baseSeekMs = 0;
     uint64_t playedAtSeek = (job.outputMode == "coreaudio") ? caOut.framesPlayed() : 0;
+    bool lpcmPaceStarted = false;
+    auto lpcmPaceOrigin = std::chrono::steady_clock::now();
+    uint64_t lpcmFramesSent = 0;
+    // Lead buffer for UPnP lpcm-stream: >= 1.5s AND >= 524 KiB (clears MPD's 400 KiB buffer_before_play
+    // immediately at 44.1 kHz while capping huge renderer RAM caches like Aurender N200 to ~1.5-2.0s so
+    // live 64-bit DSP & A/B compare respond smoothly mid-track instead of finishing the whole track in <1s!).
+    const uint64_t lpcmLeadFrames =
+        (actualOutRate > 0)
+            ? std::max<uint64_t>((static_cast<uint64_t>(actualOutRate) * 3ULL) / 2ULL, 524288ULL / 6ULL)
+            : 88200ULL;
 
     auto computeCurrentBitPerfect = [&]() -> bool {
       if (activeDop) return true;
@@ -715,6 +725,40 @@ class AudioEngineDaemon {
 
     auto pushProcessedBlock = [&](double* procL, double* procR, size_t procFrames) -> bool {
       if (procFrames == 0) return true;
+
+      if (job.outputMode != "coreaudio") {
+        // Real-time 1.0x pacing BEFORE DSP so every frame is processed with the very latest live DSP parameters
+        // right before it enters the renderer's small ~1.5-2.0s playback buffer!
+        if (!lpcmPaceStarted) {
+          lpcmPaceStarted = true;
+          lpcmPaceOrigin = std::chrono::steady_clock::now();
+        }
+        if (actualOutRate > 0 && lpcmFramesSent > lpcmLeadFrames) {
+          const uint64_t pacedFrames = lpcmFramesSent - lpcmLeadFrames;
+          const auto targetElapsed = std::chrono::microseconds(
+              (pacedFrames * 1000000ULL) / static_cast<uint64_t>(actualOutRate));
+          while (!stopFlag_.load(std::memory_order_acquire) &&
+                 !gTerminateRequested.load(std::memory_order_acquire)) {
+            if (paused_.load(std::memory_order_acquire)) {
+              const auto pt0 = std::chrono::steady_clock::now();
+              std::this_thread::sleep_for(std::chrono::milliseconds(15));
+              lpcmPaceOrigin += (std::chrono::steady_clock::now() - pt0);
+              continue;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = now - lpcmPaceOrigin;
+            if (elapsed >= targetElapsed) break;
+            const auto remainUs =
+                std::chrono::duration_cast<std::chrono::microseconds>(targetElapsed - elapsed);
+            std::this_thread::sleep_for(std::min(remainUs, std::chrono::microseconds(15000)));
+          }
+          if (stopFlag_.load(std::memory_order_acquire) ||
+              gTerminateRequested.load(std::memory_order_acquire)) {
+            return false;
+          }
+        }
+      }
+
       dsp_.processInPlace(procL, procR, procFrames);
 
       if (job.outputMode == "coreaudio") {
@@ -760,12 +804,19 @@ class AudioEngineDaemon {
 
       wireBytes.resize(procFrames * 6);
       dsp_.quantizeToS24Packed(procL, procR, procFrames, wireBytes.data());
+      const auto writeStart = std::chrono::steady_clock::now();
       if (!lpcmOut.writeS24Packed(wireBytes.data(), procFrames)) {
         if (!stopFlag_.load(std::memory_order_acquire)) {
           emitError(job.sessionId, "UPnP 音频流下游已断开");
         }
         return false;
       }
+      const auto writeDur = std::chrono::steady_clock::now() - writeStart;
+      // If downstream renderer paused externally (TCP backpressure > 300ms), shift pacing origin so resume won't burst.
+      if (writeDur > std::chrono::milliseconds(300)) {
+        lpcmPaceOrigin += writeDur;
+      }
+      lpcmFramesSent += procFrames;
       return true;
     };
 
@@ -827,7 +878,11 @@ class AudioEngineDaemon {
       }
 
       if (paused_.load(std::memory_order_acquire)) {
+        const auto pt0 = std::chrono::steady_clock::now();
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        if (lpcmPaceStarted) {
+          lpcmPaceOrigin += (std::chrono::steady_clock::now() - pt0);
+        }
         continue;
       }
 

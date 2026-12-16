@@ -8,7 +8,7 @@ import type {
   VolumeRequest,
   VolumeSnapshot,
 } from '@music-bridge/contracts';
-import { createEmptyAudioEngineTelemetry, hasActiveAudioStudioToneEffects } from '@music-bridge/contracts';
+import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
 import type { AudioDspStore } from '../audio-engine/dsp-store.js';
 import {
   AudioEngineProcess,
@@ -68,11 +68,13 @@ function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr
   const levelActive = config.volumeLeveling.enabled && Math.abs(levelingDb) > 0.05;
   const rateCapActive = config.output.maxSampleRateHz > 0;
   if (config.studioTone && !config.roomCorrection?.enabled) {
-    // Unified Pro Studio Tone mode: EBU R128 volume leveling works independently of Direct Source,
-    // and comparingOriginal keeps the live DSP FLAC stream open for seamless 30 ms click-free A/B!
-    const studioEffectsActive = !config.studioTone.directSource && hasActiveAudioStudioToneEffects(config.studioTone);
-    const abComparing = !config.studioTone.directSource && config.studioTone.comparingOriginal === true;
-    return studioEffectsActive || abComparing || levelActive || volActive || rateCapActive;
+    // Unified Pro Studio Tone mode:
+    // - Whenever Direct Source is OFF, stay on the live 24-bit FLAC DSP stream (ProToneDsp64 performs bit-exact
+    //   zero-touch bypass when flat), so dragging any slider from 0 -> +X -> 0 or toggling A/B NEVER re-opens
+    //   or interrupts the UPnP stream on Aurender N200!
+    // - When Direct Source is ON, only use DSP stream if EBU R128 volume leveling, software volume, or rate cap is active.
+    if (!config.studioTone.directSource) return true;
+    return levelActive || volActive || rateCapActive;
   }
   if (config.output.pureDirect) return volActive;
   const peqActive = countActivePeqBands(config) > 0;
@@ -138,6 +140,9 @@ export class UpnpOutputAdapter implements RoonPort {
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private discoveryTimer: ReturnType<typeof setInterval> | undefined;
   private discoveryInFlight: Promise<AudioUpnpDevice[]> | undefined;
+  private reopenInFlight: Promise<void> | undefined;
+  private pendingReopenTargetMs: number | undefined;
+  private restageTimer: ReturnType<typeof setTimeout> | undefined;
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
   private gaplessAdvanceHandler: ((event: RoonGaplessAdvanceEvent) => void) | undefined;
@@ -361,10 +366,38 @@ export class UpnpOutputAdapter implements RoonPort {
     if (this.activeUseDspStream) {
       this.engine.updateDsp(config, levelingDb, irPath, sourceTruePeakDb);
     }
-    // Audit D01: If a UPnP next track was pre-staged before volume/DSP changed, re-stage it with fresh DSP config!
+    // Audit D01: Keep pre-staged next track DSP fresh WITHOUT spamming SetNextAVTransportURI on every slider tick!
     if (this.stagedNext) {
-      const stagedReq = this.stagedNext.request;
-      void this.queueNext(stagedReq).catch(() => undefined);
+      const staged = this.stagedNext;
+      const nextHint = this.resolveFormatHint(staged.request);
+      const nextLevelingInfo = this.levelingResolver?.resolveTrackLevelingInfo
+        ? this.levelingResolver.resolveTrackLevelingInfo(staged.request, { isLiveUpdate: false, commitActiveContext: false })
+        : {
+            levelingDb:
+              this.levelingResolver?.resolveTrackLevelingDb(staged.request, { isLiveUpdate: false, commitActiveContext: false }) ??
+              staged.levelingDb,
+          };
+      const nextLevelingDb = nextLevelingInfo.levelingDb;
+      const nextTruePeakDb = nextLevelingInfo.sourceTruePeakDb ?? staged.sourceTruePeakDb;
+      const nextWantDsp =
+        this.engine.isAvailable() &&
+        (requiresDecodedStream(staged.request, nextHint) ||
+          isDspProcessingNeeded(config, nextLevelingDb, irPath !== null));
+      if (nextWantDsp === staged.useDspStream) {
+        if (nextWantDsp) {
+          this.mediaServer.updateStreamDsp(staged.token, config, nextLevelingDb, irPath, nextTruePeakDb);
+        }
+      } else {
+        if (this.restageTimer) clearTimeout(this.restageTimer);
+        const stagedReq = staged.request;
+        this.restageTimer = setTimeout(() => {
+          this.restageTimer = undefined;
+          if (this.stagedNext?.request === stagedReq) {
+            void this.queueNext(stagedReq).catch(() => undefined);
+          }
+        }, 400);
+        this.restageTimer.unref?.();
+      }
     }
   }
 
@@ -410,6 +443,11 @@ export class UpnpOutputAdapter implements RoonPort {
 
   async stop(_options?: RoonOperationOptions): Promise<void> {
     this.stopPolling();
+    if (this.restageTimer) {
+      clearTimeout(this.restageTimer);
+      this.restageTimer = undefined;
+    }
+    this.pendingReopenTargetMs = undefined;
     const device = this.getSelectedDevice();
     const prev = this.activeRequest;
     const prevGen = this.activeGeneration;
@@ -459,15 +497,39 @@ export class UpnpOutputAdapter implements RoonPort {
   }
 
   private async reopenActiveStreamAt(relativePositionMs: number): Promise<void> {
+    // Serialize concurrent reopens (latest-wins) so rapid Pure Direct toggling never revokes an in-flight stream!
+    if (this.reopenInFlight) {
+      this.pendingReopenTargetMs = relativePositionMs;
+      await this.reopenInFlight;
+      return;
+    }
+    const run = async (initialMs: number): Promise<void> => {
+      let targetMs: number | undefined = initialMs;
+      while (targetMs !== undefined) {
+        const curMs = targetMs;
+        this.pendingReopenTargetMs = undefined;
+        await this.performReopenActiveStreamAt(curMs);
+        targetMs = this.pendingReopenTargetMs;
+      }
+    };
+    const task = run(relativePositionMs);
+    this.reopenInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.reopenInFlight === task) {
+        this.reopenInFlight = undefined;
+      }
+    }
+  }
+
+  private async performReopenActiveStreamAt(relativePositionMs: number): Promise<void> {
     const device = this.getSelectedDevice();
     const request = this.activeRequest;
     if (!device || !request || !this.activeSessionId) return;
 
     this.stopPolling();
-    if (this.activeToken) {
-      this.mediaServer.revokeStream(this.activeToken);
-      this.activeToken = undefined;
-    }
+    const prevToken = this.activeToken;
 
     const sessionId = randomUUID();
     this.activeSessionId = sessionId;
@@ -492,6 +554,11 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const baseStartMs = (request.segmentStartMs ?? 0) + (useDspStream ? this.activeDspSeekOffsetMs : 0);
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
+    const totalDur = request.metadata.durationMs;
+    const advertisedDur =
+      totalDur !== undefined && useDspStream && this.activeDspSeekOffsetMs > 0
+        ? Math.max(1_000, totalDur - this.activeDspSeekOffsetMs)
+        : totalDur;
 
     await this.mediaServer.ensureListeningForPeer(device.host);
     const { token, publicUrl } = this.mediaServer.registerStream({
@@ -500,7 +567,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
       mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
-      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      ...(totalDur !== undefined ? { durationMs: totalDur } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
       ...(baseStartMs > 0 ? { startPositionMs: baseStartMs } : {}),
@@ -514,19 +581,26 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeToken = token;
 
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
-    await client.setAvTransportUri(publicUrl, {
-      title: request.metadata.title,
-      artist: request.metadata.artists.join(' / '),
-      album: request.metadata.album,
-      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
-      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
-      seekable: !useDspStream,
-      ...(useDspStream ? { bitsPerSample: 24 } : {}),
-      channels: 2,
-    });
-    await client.play();
-    if (!useDspStream && relativePositionMs > 1_000) {
-      await client.seekMs(relativePositionMs).catch(() => {});
+    try {
+      await client.setAvTransportUri(publicUrl, {
+        title: request.metadata.title,
+        artist: request.metadata.artists.join(' / '),
+        album: request.metadata.album,
+        ...(advertisedDur !== undefined ? { durationMs: advertisedDur } : {}),
+        mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
+        seekable: !useDspStream,
+        ...(useDspStream ? { bitsPerSample: 24 } : {}),
+        channels: 2,
+      });
+      await client.play();
+      if (!useDspStream && relativePositionMs > 1_000) {
+        await client.seekMs(relativePositionMs).catch(() => {});
+      }
+    } finally {
+      // Only revoke the previous stream AFTER SetAVTransportURI + Play so upmpdcli/MPD never sees a sudden EOF -> STOPPED!
+      if (prevToken && prevToken !== token) {
+        this.mediaServer.revokeStream(prevToken);
+      }
     }
     this.positionMs = Math.max(0, Math.round(relativePositionMs));
     this.revision++;
