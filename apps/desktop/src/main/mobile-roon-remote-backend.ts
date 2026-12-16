@@ -3,11 +3,11 @@ import {
   isMBListeningQueueRequest, isMBQueueEditRequest, isMBQueuePlayEntryRequest,
   mobileCanonicalJson, parseMobileJson, MOBILE_CODEC_LIMITS,
   createDefaultAudioStudioToneConfig, createDefaultStudioToneBands,
-  AUDIO_PEQ_FILTER_TYPES, AUDIO_STUDIO_TONE_LEVEL_MODES, AUDIO_STUDIO_TONE_ANALOG_MODES,
+  AUDIO_PEQ_FILTER_TYPES, AUDIO_STUDIO_TONE_LEVEL_MODES, AUDIO_STUDIO_TONE_ANALOG_MODES, AUDIO_UPNP_STREAMING_MODES,
   type MBListeningQueueRequest, type MBQueueEditRequest, type MBQueuePlayEntryRequest, type LyricsSnapshot, type MobileTrackSelection,
   type AudioDspConfig, type AudioEngineSnapshot, type AudioEngineTelemetry,
   type AudioPeqBand, type AudioPeqFilterType, type AudioStudioToneConfig,
-  type AudioStudioToneAnalogMode, type AudioStudioToneLevelMode,
+  type AudioStudioToneAnalogMode, type AudioStudioToneLevelMode, type AudioUpnpStreamingMode,
   type AudioTrackLoudnessResult,
   type LocalPlayRequest, type PlaybackSnapshot, type VolumeRequest, type VolumeSnapshot,
   type MobileHeaderPairs, type MobileJsonValue,
@@ -125,6 +125,7 @@ interface ParsedStudioToneUpdate {
   volumeLevelingEnabled?: boolean;
   volumeLevelingTargetLufs?: number;
   volumeLevelingPreventClipping?: boolean;
+  upnpStreamingMode?: AudioUpnpStreamingMode;
 }
 
 function parseStudioToneUpdate(raw: unknown): ParsedStudioToneUpdate {
@@ -242,12 +243,23 @@ function parseStudioToneUpdate(raw: unknown): ParsedStudioToneUpdate {
     }
     volumeLevelingPreventClipping = raw.volumeLevelingPreventClipping;
   }
+  let upnpStreamingMode: AudioUpnpStreamingMode | undefined;
+  if (raw.upnpStreamingMode !== undefined) {
+    if (
+      typeof raw.upnpStreamingMode !== 'string' ||
+      !(AUDIO_UPNP_STREAMING_MODES as readonly string[]).includes(raw.upnpStreamingMode)
+    ) {
+      throw new MobileServiceError(400, 'INVALID_REQUEST');
+    }
+    upnpStreamingMode = raw.upnpStreamingMode as AudioUpnpStreamingMode;
+  }
 
   return {
     studioTone,
     ...(volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled } : {}),
     ...(volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs } : {}),
     ...(volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping } : {}),
+    ...(upnpStreamingMode !== undefined ? { upnpStreamingMode } : {}),
   };
 }
 
@@ -279,6 +291,7 @@ function summarizeAudioEngine(ae: AudioEngineSnapshot | null | undefined) {
     volumeLevelingTargetLufs: ae.config.volumeLeveling.targetLufs,
     volumeLevelingPreventClipping: ae.config.volumeLeveling.preventClipping,
     appliedLevelingDb: ae.telemetry.appliedLevelingDb,
+    upnpStreamingMode: ae.config.output.upnpStreamingMode ?? 'realtime_tune',
     studioTone,
     presets: ae.presets.map((p) => ({ id: p.id, name: p.name, builtIn: p.builtIn })),
   };
@@ -500,6 +513,9 @@ export function createMobileRoonRemoteBackend(options: {
         if (update.volumeLevelingPreventClipping !== undefined) {
           next.volumeLeveling.preventClipping = update.volumeLevelingPreventClipping;
         }
+        if (update.upnpStreamingMode !== undefined) {
+          next.output.upnpStreamingMode = update.upnpStreamingMode;
+        }
         await options.port.updateAudioConfig(next);
         return {
           ok: true,
@@ -558,6 +574,7 @@ export function createMobileRoonRemoteBackend(options: {
               ...(parsed.value.volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled: parsed.value.volumeLevelingEnabled } : {}),
               ...(parsed.value.volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs: parsed.value.volumeLevelingTargetLufs } : {}),
               ...(parsed.value.volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping: parsed.value.volumeLevelingPreventClipping } : {}),
+              ...(parsed.value.upnpStreamingMode !== undefined ? { upnpStreamingMode: parsed.value.upnpStreamingMode } : {}),
             }
           : parsed.value;
         const update = parseStudioToneUpdate(payload);
@@ -879,6 +896,7 @@ export function createMobileRoonRemoteBackend(options: {
                   ...(body.volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled: body.volumeLevelingEnabled } : {}),
                   ...(body.volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs: body.volumeLevelingTargetLufs } : {}),
                   ...(body.volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping: body.volumeLevelingPreventClipping } : {}),
+                  ...(body.upnpStreamingMode !== undefined ? { upnpStreamingMode: body.upnpStreamingMode } : {}),
                 }
               : body;
             const update = parseStudioToneUpdate(payload);

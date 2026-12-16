@@ -237,6 +237,7 @@ class AudioEngineDaemon {
     uint16_t lpcmPort = 0;
     std::string lpcmStreamId;
     std::string lpcmFormat = "wav"; // "wav" | "flac"
+    std::string lpcmPacingMode = "realtime"; // "realtime" | "burst_cache"
     uint64_t startPositionMs = 0;
     uint64_t endPositionMs = 0;
     bool hasDsp = false;
@@ -265,6 +266,7 @@ class AudioEngineDaemon {
     job.lpcmPort = cmd.get("lpcmPort") ? static_cast<uint16_t>(std::clamp<int64_t>(cmd.get("lpcmPort")->asInt64(0), 0, 65535)) : 0;
     job.lpcmStreamId = cmd.get("lpcmStreamId") ? cmd.get("lpcmStreamId")->asString() : job.sessionId;
     job.lpcmFormat = cmd.get("lpcmFormat") ? cmd.get("lpcmFormat")->asString("wav") : "wav";
+    job.lpcmPacingMode = cmd.get("lpcmPacingMode") ? cmd.get("lpcmPacingMode")->asString("realtime") : "realtime";
     job.startPositionMs = cmd.get("startPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("startPositionMs")->asInt64(0))) : 0;
     job.endPositionMs = cmd.get("endPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("endPositionMs")->asInt64(0))) : 0;
     if (const auto* dsp = cmd.get("dsp"); dsp && dsp->isObject()) {
@@ -301,6 +303,7 @@ class AudioEngineDaemon {
     stopFlag_.store(false, std::memory_order_release);
     paused_.store(false, std::memory_order_release);
     seekPendingMs_.store(-1, std::memory_order_release);
+    lpcmBurstCache_.store(job.lpcmPacingMode == "burst_cache", std::memory_order_release);
     worker_ = std::thread([this, job = std::move(job)]() { runPlaybackLoop(job); });
   }
 
@@ -335,6 +338,9 @@ class AudioEngineDaemon {
   }
 
   void handleUpdateDsp(const json::Value& cmd) {
+    if (const auto* pm = cmd.get("lpcmPacingMode"); pm && pm->isString()) {
+      lpcmBurstCache_.store(pm->asString() == "burst_cache", std::memory_order_release);
+    }
     const auto* dsp = cmd.get("dsp");
     if (!dsp || !dsp->isObject()) return;
     std::lock_guard<std::mutex> lock(dspMutex_);
@@ -691,8 +697,10 @@ class AudioEngineDaemon {
     uint64_t baseSeekMs = 0;
     uint64_t playedAtSeek = (job.outputMode == "coreaudio") ? caOut.framesPlayed() : 0;
     bool lpcmPaceStarted = false;
+    bool lpcmWasBurstCache = lpcmBurstCache_.load(std::memory_order_acquire);
     auto lpcmPaceOrigin = std::chrono::steady_clock::now();
     uint64_t lpcmFramesSent = 0;
+    uint64_t lpcmPaceBaseFrames = 0;
     // Lead buffer for UPnP lpcm-stream: >= 1.5s AND >= 524 KiB (clears MPD's 400 KiB buffer_before_play
     // immediately at 44.1 kHz while capping huge renderer RAM caches like Aurender N200 to ~1.5-2.0s so
     // live 64-bit DSP & A/B compare respond smoothly mid-track instead of finishing the whole track in <1s!).
@@ -728,35 +736,44 @@ class AudioEngineDaemon {
 
       if (job.outputMode != "coreaudio") {
         // Real-time 1.0x pacing BEFORE DSP so every frame is processed with the very latest live DSP parameters
-        // right before it enters the renderer's small ~1.5-2.0s playback buffer!
-        if (!lpcmPaceStarted) {
-          lpcmPaceStarted = true;
-          lpcmPaceOrigin = std::chrono::steady_clock::now();
-        }
-        if (actualOutRate > 0 && lpcmFramesSent > lpcmLeadFrames) {
-          const uint64_t pacedFrames = lpcmFramesSent - lpcmLeadFrames;
-          const auto targetElapsed = std::chrono::microseconds(
-              (pacedFrames * 1000000ULL) / static_cast<uint64_t>(actualOutRate));
-          while (!stopFlag_.load(std::memory_order_acquire) &&
-                 !gTerminateRequested.load(std::memory_order_acquire)) {
-            if (paused_.load(std::memory_order_acquire)) {
-              const auto pt0 = std::chrono::steady_clock::now();
-              std::this_thread::sleep_for(std::chrono::milliseconds(15));
-              lpcmPaceOrigin += (std::chrono::steady_clock::now() - pt0);
-              continue;
+        // right before it enters the renderer's ~1.5-2.0s playback buffer; when lpcmBurstCache_ is enabled
+        // ("整曲预缓存 / 发烧静默"), un-pace immediately to burst-fill Aurender N200's SSD/RAM cache at full LAN speed!
+        const bool burstNow = lpcmBurstCache_.load(std::memory_order_acquire);
+        if (!burstNow) {
+          if (!lpcmPaceStarted || lpcmWasBurstCache) {
+            lpcmPaceStarted = true;
+            lpcmPaceOrigin = std::chrono::steady_clock::now();
+            lpcmPaceBaseFrames = lpcmFramesSent;
+          }
+          const uint64_t sinceBase =
+              (lpcmFramesSent >= lpcmPaceBaseFrames) ? (lpcmFramesSent - lpcmPaceBaseFrames) : 0ULL;
+          if (actualOutRate > 0 && sinceBase > lpcmLeadFrames) {
+            const uint64_t pacedFrames = sinceBase - lpcmLeadFrames;
+            const auto targetElapsed = std::chrono::microseconds(
+                (pacedFrames * 1000000ULL) / static_cast<uint64_t>(actualOutRate));
+            while (!stopFlag_.load(std::memory_order_acquire) &&
+                   !gTerminateRequested.load(std::memory_order_acquire) &&
+                   !lpcmBurstCache_.load(std::memory_order_acquire)) {
+              if (paused_.load(std::memory_order_acquire)) {
+                const auto pt0 = std::chrono::steady_clock::now();
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                lpcmPaceOrigin += (std::chrono::steady_clock::now() - pt0);
+                continue;
+              }
+              const auto now = std::chrono::steady_clock::now();
+              const auto elapsed = now - lpcmPaceOrigin;
+              if (elapsed >= targetElapsed) break;
+              const auto remainUs =
+                  std::chrono::duration_cast<std::chrono::microseconds>(targetElapsed - elapsed);
+              std::this_thread::sleep_for(std::min(remainUs, std::chrono::microseconds(15000)));
             }
-            const auto now = std::chrono::steady_clock::now();
-            const auto elapsed = now - lpcmPaceOrigin;
-            if (elapsed >= targetElapsed) break;
-            const auto remainUs =
-                std::chrono::duration_cast<std::chrono::microseconds>(targetElapsed - elapsed);
-            std::this_thread::sleep_for(std::min(remainUs, std::chrono::microseconds(15000)));
-          }
-          if (stopFlag_.load(std::memory_order_acquire) ||
-              gTerminateRequested.load(std::memory_order_acquire)) {
-            return false;
+            if (stopFlag_.load(std::memory_order_acquire) ||
+                gTerminateRequested.load(std::memory_order_acquire)) {
+              return false;
+            }
           }
         }
+        lpcmWasBurstCache = lpcmBurstCache_.load(std::memory_order_acquire);
       }
 
       dsp_.processInPlace(procL, procR, procFrames);
@@ -1015,6 +1032,7 @@ class AudioEngineDaemon {
 
   std::atomic<bool> stopFlag_{false};
   std::atomic<bool> paused_{false};
+  std::atomic<bool> lpcmBurstCache_{false};
   std::atomic<int64_t> seekPendingMs_{-1};
   std::thread worker_;
 };

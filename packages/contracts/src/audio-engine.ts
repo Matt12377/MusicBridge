@@ -157,6 +157,9 @@ export interface AudioConvolutionConfig {
   preGainDb: number;
 }
 
+export const AUDIO_UPNP_STREAMING_MODES = ['realtime_tune', 'full_cache'] as const;
+export type AudioUpnpStreamingMode = (typeof AUDIO_UPNP_STREAMING_MODES)[number];
+
 export interface AudioOutputConfig {
   /** 开启后 100% 旁路全部 DSP、PEQ、Loudness、卷积与统一响度，原生比特直通。 */
   pureDirect: boolean;
@@ -172,6 +175,8 @@ export interface AudioOutputConfig {
   maxSampleRateHz: 0 | 192000 | 384000 | 768000;
   /** 软件数字音量（dB）；使用 ARC LS28 等硬件前级时默认 0 dB 满幅固定输出。 */
   softwareVolumeDb: number;
+  /** UPnP 调音推流模式：realtime_tune（1.0× 实时试调）或 full_cache（整曲全速预缓存，播中网卡静默）。 */
+  upnpStreamingMode?: AudioUpnpStreamingMode;
 }
 
 export interface AudioDspConfig {
@@ -930,7 +935,9 @@ export function isAudioDspConfig(value: unknown): value is AudioDspConfig {
     typeof output.dopEnabled !== 'boolean' ||
     !intIn(output.resyncDelayMs, 0, 1000) ||
     ![0, 192000, 384000, 768000].includes(output.maxSampleRateHz as number) ||
-    !finiteIn(output.softwareVolumeDb, -80, 0)
+    !finiteIn(output.softwareVolumeDb, -80, 0) ||
+    (output.upnpStreamingMode !== undefined &&
+      !(AUDIO_UPNP_STREAMING_MODES as readonly unknown[]).includes(output.upnpStreamingMode))
   ) {
     return false;
   }

@@ -421,12 +421,28 @@ export class UpnpMediaServer {
     return true;
   }
 
+  /** Returns true while an open HTTP DSP stream is still actively feeding the renderer for this session. */
+  hasActiveDspStream(sessionId: string): boolean {
+    for (const entry of this.pendingLpcmStreams.values()) {
+      if (
+        entry.sessionId === sessionId &&
+        !entry.stream.destroyed &&
+        !entry.stream.writableEnded &&
+        !entry.res.destroyed &&
+        !entry.res.writableEnded
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   revokeStream(token: string): void {
     const desc = this.descriptors.get(token);
     this.descriptors.delete(token);
     if (desc) {
       for (const [streamId, entry] of [...this.pendingLpcmStreams.entries()]) {
-        if (entry.sessionId === desc.sessionId) {
+        if (entry.descriptor.token === token) {
           if (!entry.headersReady) {
             entry.abortBeforeHeaders(503);
           } else {
@@ -559,6 +575,10 @@ export class UpnpMediaServer {
       },
     });
 
+    res.on('finish', () => {
+      cleanupStartup();
+      removeEntry();
+    });
     res.on('close', () => {
       cleanupStartup();
       pt.destroy();
@@ -577,6 +597,7 @@ export class UpnpMediaServer {
       lpcmPort: this.lpcmIngressPort,
       lpcmStreamId,
       lpcmFormat: isFlac ? 'flac' : 'wav',
+      lpcmPacingMode: descriptor.dspConfig?.output.upnpStreamingMode === 'full_cache' ? 'burst_cache' : 'realtime',
       dsp: descriptor.dspConfig!,
       effectiveLevelingDb: descriptor.effectiveLevelingDb ?? 0,
       ...(descriptor.sourceTruePeakDb !== undefined ? { sourceTruePeakDb: descriptor.sourceTruePeakDb } : {}),
@@ -623,6 +644,13 @@ export class UpnpMediaServer {
       const range = upstream.headers.get('content-range');
       if (range) outHeaders['Content-Range'] = range;
 
+      if (!upstream.ok && upstream.status !== 206) {
+        this.logger.warn('upnp_passthrough_upstream_status', {
+          sessionId: descriptor.sessionId,
+          status: upstream.status,
+          formatHint: descriptor.formatHint,
+        });
+      }
       res.writeHead(upstream.status, outHeaders);
       if (req.method === 'HEAD' || !upstream.body) {
         res.end();
@@ -641,7 +669,13 @@ export class UpnpMediaServer {
         reader.releaseLock();
       }
       res.end();
-    } catch {
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.logger.warn('upnp_passthrough_proxy_failed', {
+          sessionId: descriptor.sessionId,
+          message: error instanceof Error ? error.message : 'unknown',
+        });
+      }
       if (!res.headersSent) res.writeHead(502);
       res.end();
     }

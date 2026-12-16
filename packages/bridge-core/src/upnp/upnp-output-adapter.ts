@@ -14,6 +14,7 @@ import {
   AudioEngineProcess,
   countActivePeqBands,
   rawToPublicTelemetry,
+  serializeDspForNative,
   type NativeEngineRawTelemetry,
 } from '../audio-engine/engine-process.js';
 import type { LevelingGainResolver } from '../audio-engine/native-output-adapter.js';
@@ -125,12 +126,17 @@ export class UpnpOutputAdapter implements RoonPort {
   private selectedZoneId: string | undefined;
   private activeToken: string | undefined;
   private stagedNext: StagedNextUpnpTrack | undefined;
+  /** Logical playback session ID confirmed with BridgeController's local file AssetLease (preserved across stream reopens!). */
+  private activeTrackSessionId: string | undefined;
+  /** Current per-stream session ID used for native engine telemetry & AVTransport polling. */
   private activeSessionId: string | undefined;
   private activeGeneration = 0;
   private activeRequest: RoonPlayRequest | undefined;
   private activeLevelingDb = 0;
   private activeSourceTruePeakDb: number | undefined;
   private activeUseDspStream = false;
+  private activeUseFullCache = false;
+  private activeDspFingerprint = '';
   private pendingStreamReopenOnResume = false;
   private activeDspSeekOffsetMs = 0;
   private transportState: RoonNativePlaybackState = 'stopped';
@@ -143,6 +149,7 @@ export class UpnpOutputAdapter implements RoonPort {
   private reopenInFlight: Promise<void> | undefined;
   private pendingReopenTargetMs: number | undefined;
   private restageTimer: ReturnType<typeof setTimeout> | undefined;
+  private fullCacheReopenTimer: ReturnType<typeof setTimeout> | undefined;
   private terminalHandler: ((reason: RoonTerminalReason) => void) | undefined;
   private timeHandler: ((event: RoonTimeEvent) => void) | undefined;
   private gaplessAdvanceHandler: ((event: RoonGaplessAdvanceEvent) => void) | undefined;
@@ -342,11 +349,19 @@ export class UpnpOutputAdapter implements RoonPort {
       this.engine.isAvailable() &&
       (requiresDecodedStream(this.activeRequest, formatHint) ||
         isDspProcessingNeeded(config, levelingDb, irPath !== null));
+    const wantFullCache = config.output.upnpStreamingMode === 'full_cache';
+    const nextDspFingerprint = JSON.stringify(
+      serializeDspForNative(config, levelingDb, irPath, sourceTruePeakDb),
+    );
 
     // If user toggled Pure Direct <-> DSP (or manual headroom) mid-track:
-    // - while playing: seamlessly switch passthrough <-> dsp-wav at current position
+    // - while playing: cleanly switch passthrough <-> dsp-flac at current position
     // - while paused (#13): mark pendingStreamReopenOnResume so resume() rebuilds the new URI at current position!
     if (wantDspStream !== this.activeUseDspStream) {
+      if (this.fullCacheReopenTimer) {
+        clearTimeout(this.fullCacheReopenTimer);
+        this.fullCacheReopenTimer = undefined;
+      }
       if (this.transportState === 'playing') {
         this.pendingStreamReopenOnResume = false;
         void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
@@ -361,12 +376,60 @@ export class UpnpOutputAdapter implements RoonPort {
         return;
       }
     } else if (this.transportState === 'paused') {
-      this.pendingStreamReopenOnResume = false;
+      if (
+        this.activeUseDspStream &&
+        (wantFullCache !== this.activeUseFullCache || nextDspFingerprint !== this.activeDspFingerprint) &&
+        !this.mediaServer.hasActiveDspStream(this.activeSessionId)
+      ) {
+        this.pendingStreamReopenOnResume = true;
+      } else {
+        this.pendingStreamReopenOnResume = false;
+      }
     }
     if (this.activeUseDspStream) {
+      // Always push live DSP + lpcmPacingMode to the native engine first:
+      // Switching realtime_tune -> full_cache while the HTTP stream is still open immediately un-paces the engine
+      // and burst-flushes the rest of the song straight into Aurender N200's cache with ZERO gap!
       this.engine.updateDsp(config, levelingDb, irPath, sourceTruePeakDb);
+      const streamStillOpen = this.mediaServer.hasActiveDspStream(this.activeSessionId);
+      if (streamStillOpen) {
+        if (this.fullCacheReopenTimer) {
+          clearTimeout(this.fullCacheReopenTimer);
+          this.fullCacheReopenTimer = undefined;
+        }
+        this.activeUseFullCache = wantFullCache;
+        this.activeDspFingerprint = nextDspFingerprint;
+      } else if (this.transportState === 'playing') {
+        // Stream already finished burst-caching into the renderer (NIC idle):
+        // - If switching full_cache -> realtime_tune: immediately reopen at current position so sliders respond live!
+        // - If staying in full_cache and audible DSP actually changed: debounce 650 ms then cleanly re-burst once!
+        if (this.activeUseFullCache && !wantFullCache) {
+          if (this.fullCacheReopenTimer) {
+            clearTimeout(this.fullCacheReopenTimer);
+            this.fullCacheReopenTimer = undefined;
+          }
+          void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
+            this.logger.warn('upnp_cache_to_realtime_reopen_failed', {
+              message: err instanceof Error ? err.message : 'unknown',
+            });
+          });
+        } else if (wantFullCache && nextDspFingerprint !== this.activeDspFingerprint) {
+          if (this.fullCacheReopenTimer) clearTimeout(this.fullCacheReopenTimer);
+          this.fullCacheReopenTimer = setTimeout(() => {
+            this.fullCacheReopenTimer = undefined;
+            if (this.transportState === 'playing' && this.activeSessionId && this.activeUseDspStream) {
+              void this.reopenActiveStreamAt(this.positionMs).catch((err) => {
+                this.logger.warn('upnp_full_cache_reburst_failed', {
+                  message: err instanceof Error ? err.message : 'unknown',
+                });
+              });
+            }
+          }, 650);
+          this.fullCacheReopenTimer.unref?.();
+        }
+      }
     }
-    // Audit D01: Keep pre-staged next track DSP fresh WITHOUT spamming SetNextAVTransportURI on every slider tick!
+    // Audit D01: Keep pre-staged next track DSP & cache mode fresh WITHOUT spamming SetNextAVTransportURI on every slider tick!
     if (this.stagedNext) {
       const staged = this.stagedNext;
       const nextHint = this.resolveFormatHint(staged.request);
@@ -447,6 +510,10 @@ export class UpnpOutputAdapter implements RoonPort {
       clearTimeout(this.restageTimer);
       this.restageTimer = undefined;
     }
+    if (this.fullCacheReopenTimer) {
+      clearTimeout(this.fullCacheReopenTimer);
+      this.fullCacheReopenTimer = undefined;
+    }
     this.pendingReopenTargetMs = undefined;
     const device = this.getSelectedDevice();
     const prev = this.activeRequest;
@@ -459,9 +526,12 @@ export class UpnpOutputAdapter implements RoonPort {
       this.mediaServer.revokeStream(this.activeToken);
       this.activeToken = undefined;
     }
+    this.activeTrackSessionId = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
     this.activeUseDspStream = false;
+    this.activeUseFullCache = false;
+    this.activeDspFingerprint = '';
     this.activeDspSeekOffsetMs = 0;
     this.transportState = 'stopped';
     this.positionMs = 0;
@@ -523,14 +593,80 @@ export class UpnpOutputAdapter implements RoonPort {
     }
   }
 
+  private buildDirectPassthroughTelemetry(
+    device: DiscoveredUpnpRenderer,
+    formatHint: string,
+  ): AudioEngineTelemetry {
+    const losslessSource = isLosslessFormatHint(formatHint);
+    const srcQuality = losslessSource ? 'lossless' : 'warning';
+    return {
+      backend: 'upnp',
+      zoneId: this.selectedZoneId ?? null,
+      deviceName: device.friendlyName,
+      state: 'playing',
+      inputFormat: `${formatHint.toUpperCase()} ${losslessSource ? '原生无损源' : '原样有损源'}`,
+      outputFormat: `UPnP ${losslessSource ? '原样无损直传' : '原样直传'} → ${device.friendlyName}`,
+      inputSampleRateHz: null,
+      outputSampleRateHz: null,
+      bitPerfect: losslessSource,
+      exclusiveActive: false,
+      integerModeActive: false,
+      dopActive: false,
+      appliedLevelingDb: 0,
+      appliedHeadroomDb: 0,
+      peakDbLeft: -120,
+      peakDbRight: -120,
+      clippedSamples: 0,
+      stages: [
+        {
+          id: 'source',
+          label: '音源输入',
+          detail: `${formatHint.toUpperCase()} ${losslessSource ? '无损文件/流' : '有损流（未二次转码）'}`,
+          kind: 'source',
+          quality: srcQuality,
+        },
+        { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: srcQuality },
+        { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: srcQuality },
+      ],
+    };
+  }
+
+  private async waitForRendererPlaying(
+    client: UpnpRendererClient,
+    expectedSessionId: string,
+    maxWaitMs = 2_500,
+  ): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline && this.activeSessionId === expectedSessionId) {
+      try {
+        const info = await client.getTransportInfo();
+        if (info.state === 'PLAYING') return true;
+      } catch {
+        // transient poll error during transition
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return false;
+  }
+
   private async performReopenActiveStreamAt(relativePositionMs: number): Promise<void> {
     const device = this.getSelectedDevice();
     const request = this.activeRequest;
     if (!device || !request || !this.activeSessionId) return;
 
     this.stopPolling();
+    if (this.fullCacheReopenTimer) {
+      clearTimeout(this.fullCacheReopenTimer);
+      this.fullCacheReopenTimer = undefined;
+    }
     const prevToken = this.activeToken;
+    const prevSessionId = this.activeSessionId;
+    const prevUseDspStream = this.activeUseDspStream;
+    const prevUseFullCache = this.activeUseFullCache;
+    const prevDspFingerprint = this.activeDspFingerprint;
+    const prevSeekOffsetMs = this.activeDspSeekOffsetMs;
 
+    // Keep activeTrackSessionId intact so BridgeController's local file AssetLease remains confirmed across reopens!
     const sessionId = randomUUID();
     this.activeSessionId = sessionId;
     const generation = this.activeGeneration;
@@ -548,7 +684,13 @@ export class UpnpOutputAdapter implements RoonPort {
     const useDspStream =
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+    const useFullCache = config.output.upnpStreamingMode === 'full_cache';
+    const nextDspFingerprint = JSON.stringify(
+      serializeDspForNative(config, levelingDb, irPath, sourceTruePeakDb),
+    );
     this.activeUseDspStream = useDspStream;
+    this.activeUseFullCache = useFullCache;
+    this.activeDspFingerprint = nextDspFingerprint;
     this.pendingStreamReopenOnResume = false;
     this.activeDspSeekOffsetMs = useDspStream ? Math.max(0, Math.round(relativePositionMs)) : 0;
 
@@ -582,6 +724,11 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     try {
+      // Standard clean UPnP Stop -> SetAVTransportURI -> Play avoids upmpdcli/MPD mid-playback URI transition race!
+      await client.stop().catch(() => {});
+      if (prevUseDspStream && !useDspStream) {
+        this.engine.stop();
+      }
       await client.setAvTransportUri(publicUrl, {
         title: request.metadata.title,
         artist: request.metadata.artists.join(' / '),
@@ -593,14 +740,35 @@ export class UpnpOutputAdapter implements RoonPort {
         channels: 2,
       });
       await client.play();
-      if (!useDspStream && relativePositionMs > 1_000) {
-        await client.seekMs(relativePositionMs).catch(() => {});
-      }
-    } finally {
-      // Only revoke the previous stream AFTER SetAVTransportURI + Play so upmpdcli/MPD never sees a sudden EOF -> STOPPED!
       if (prevToken && prevToken !== token) {
         this.mediaServer.revokeStream(prevToken);
       }
+      if (!useDspStream && relativePositionMs > 1_000) {
+        // Wait until renderer finishes opening the raw file header and reports PLAYING before sending Seek!
+        const readyForSeek = await this.waitForRendererPlaying(client, sessionId, 2_500);
+        if (readyForSeek && this.activeSessionId === sessionId) {
+          await client.seekMs(relativePositionMs).catch(() => {});
+        }
+      }
+    } catch (error) {
+      // Roll back cleanly on SOAP failure instead of revoking prevToken and leaving polling dead!
+      this.mediaServer.revokeStream(token);
+      if (this.activeSessionId === sessionId) {
+        this.activeToken = prevToken;
+        this.activeSessionId = prevSessionId;
+        this.activeUseDspStream = prevUseDspStream;
+        this.activeUseFullCache = prevUseFullCache;
+        this.activeDspFingerprint = prevDspFingerprint;
+        this.activeDspSeekOffsetMs = prevSeekOffsetMs;
+        this.startPolling(device, prevSessionId, generation);
+      }
+      throw error;
+    }
+
+    if (!useDspStream) {
+      const directTelemetry = this.buildDirectPassthroughTelemetry(device, formatHint);
+      this.engine.setTelemetry(directTelemetry);
+      this.telemetryChangeHandler?.(directTelemetry);
     }
     this.positionMs = Math.max(0, Math.round(relativePositionMs));
     this.revision++;
@@ -615,6 +783,10 @@ export class UpnpOutputAdapter implements RoonPort {
     request.assertCurrent?.();
 
     this.stopPolling();
+    if (this.fullCacheReopenTimer) {
+      clearTimeout(this.fullCacheReopenTimer);
+      this.fullCacheReopenTimer = undefined;
+    }
     if (this.stagedNext) {
       this.mediaServer.revokeStream(this.stagedNext.token);
       this.stagedNext = undefined;
@@ -626,6 +798,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const sessionId = randomUUID();
     const generation = ++this.activeGeneration;
+    this.activeTrackSessionId = sessionId;
     this.activeSessionId = sessionId;
     this.activeRequest = request;
     this.transportState = 'loading';
@@ -648,6 +821,10 @@ export class UpnpOutputAdapter implements RoonPort {
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     this.activeUseDspStream = useDspStream;
+    this.activeUseFullCache = config.output.upnpStreamingMode === 'full_cache';
+    this.activeDspFingerprint = JSON.stringify(
+      serializeDspForNative(config, levelingDb, irPath, sourceTruePeakDb),
+    );
     this.pendingStreamReopenOnResume = false;
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
 
@@ -676,8 +853,8 @@ export class UpnpOutputAdapter implements RoonPort {
       event: 'DISPATCHED',
       generation,
       sessionId,
-      isConfirmed: () => this.activeSessionId === sessionId,
-      isOwned: () => this.activeSessionId === sessionId,
+      isConfirmed: () => this.activeTrackSessionId === sessionId,
+      isOwned: () => this.activeTrackSessionId === sessionId,
     });
 
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
@@ -697,13 +874,14 @@ export class UpnpOutputAdapter implements RoonPort {
         event: 'SESSION',
         generation,
         sessionId,
-        isConfirmed: () => this.activeSessionId === sessionId,
-        isOwned: () => this.activeSessionId === sessionId,
+        isConfirmed: () => this.activeTrackSessionId === sessionId,
+        isOwned: () => this.activeTrackSessionId === sessionId,
       });
       await client.play();
     } catch (error) {
       this.mediaServer.revokeStream(token);
       this.activeToken = undefined;
+      this.activeTrackSessionId = undefined;
       this.activeSessionId = undefined;
       this.activeRequest = undefined;
       this.transportState = 'stopped';
@@ -721,8 +899,8 @@ export class UpnpOutputAdapter implements RoonPort {
       event: 'PLAYING',
       generation,
       sessionId,
-      isConfirmed: () => this.activeSessionId === sessionId,
-      isOwned: () => this.activeSessionId === sessionId,
+      isConfirmed: () => this.activeTrackSessionId === sessionId,
+      isOwned: () => this.activeTrackSessionId === sessionId,
     });
 
     if (device.renderingControlUrl) {
@@ -730,38 +908,7 @@ export class UpnpOutputAdapter implements RoonPort {
     }
 
     if (!useDspStream) {
-      const losslessSource = isLosslessFormatHint(formatHint);
-      const srcQuality = losslessSource ? 'lossless' : 'warning';
-      const directTelemetry: AudioEngineTelemetry = {
-        backend: 'upnp',
-        zoneId: this.selectedZoneId ?? null,
-        deviceName: device.friendlyName,
-        state: 'playing',
-        inputFormat: `${formatHint.toUpperCase()} ${losslessSource ? '原生无损源' : '原样有损源'}`,
-        outputFormat: `UPnP ${losslessSource ? '原样无损直传' : '原样直传'} → ${device.friendlyName}`,
-        inputSampleRateHz: null,
-        outputSampleRateHz: null,
-        bitPerfect: losslessSource,
-        exclusiveActive: false,
-        integerModeActive: false,
-        dopActive: false,
-        appliedLevelingDb: 0,
-        appliedHeadroomDb: 0,
-        peakDbLeft: -120,
-        peakDbRight: -120,
-        clippedSamples: 0,
-        stages: [
-          {
-            id: 'source',
-            label: '音源输入',
-            detail: `${formatHint.toUpperCase()} ${losslessSource ? '无损文件/流' : '有损流（未二次转码）'}`,
-            kind: 'source',
-            quality: srcQuality,
-          },
-          { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: srcQuality },
-          { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: srcQuality },
-        ],
-      };
+      const directTelemetry = this.buildDirectPassthroughTelemetry(device, formatHint);
       this.engine.setTelemetry(directTelemetry);
       this.telemetryChangeHandler?.(directTelemetry);
     }
@@ -861,7 +1008,7 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeRequest?.onLocalSession?.({
       event: 'PAUSED',
       generation: this.activeGeneration,
-      sessionId: this.activeSessionId,
+      sessionId: this.activeTrackSessionId ?? this.activeSessionId,
       isConfirmed: () => true,
       isOwned: () => true,
     });
@@ -878,7 +1025,7 @@ export class UpnpOutputAdapter implements RoonPort {
       this.activeRequest?.onLocalSession?.({
         event: 'PLAYING',
         generation: this.activeGeneration,
-        sessionId: this.activeSessionId,
+        sessionId: this.activeTrackSessionId ?? this.activeSessionId,
         isConfirmed: () => true,
         isOwned: () => true,
       });
@@ -892,7 +1039,7 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeRequest?.onLocalSession?.({
       event: 'PLAYING',
       generation: this.activeGeneration,
-      sessionId: this.activeSessionId,
+      sessionId: this.activeTrackSessionId ?? this.activeSessionId,
       isConfirmed: () => true,
       isOwned: () => true,
     });
@@ -1056,16 +1203,20 @@ export class UpnpOutputAdapter implements RoonPort {
               this.stagedNext = undefined;
               const prevToken = this.activeToken;
               const prevSid = sessionId;
+              const prevTrackSid = this.activeTrackSessionId ?? prevSid;
               const prevReq = this.activeRequest;
               const prevGen = generation;
 
               this.activeToken = promoted.token;
+              this.activeTrackSessionId = promoted.sessionId;
               this.activeSessionId = promoted.sessionId;
               sessionId = promoted.sessionId;
               this.activeGeneration += 1;
               generation = this.activeGeneration;
               this.activeRequest = promoted.request;
               this.activeUseDspStream = promoted.useDspStream;
+              const promotedCfg = this.effectiveConfig();
+              this.activeUseFullCache = promotedCfg.output.upnpStreamingMode === 'full_cache';
               this.activeDspSeekOffsetMs = 0;
 
               // Audit D02: Commit next track's leveling context ONLY at confirmed handover!
@@ -1074,6 +1225,14 @@ export class UpnpOutputAdapter implements RoonPort {
                 : { levelingDb: this.levelingResolver?.resolveTrackLevelingDb(promoted.request, { isLiveUpdate: false, commitActiveContext: true }) ?? promoted.levelingDb };
               this.activeLevelingDb = committed.levelingDb;
               this.activeSourceTruePeakDb = committed.sourceTruePeakDb ?? promoted.sourceTruePeakDb;
+              this.activeDspFingerprint = JSON.stringify(
+                serializeDspForNative(
+                  promotedCfg,
+                  this.activeLevelingDb,
+                  this.store.resolveSafeIrPath(promotedCfg.convolution.irFileId),
+                  this.activeSourceTruePeakDb,
+                ),
+              );
 
               if (prevToken && prevToken !== promoted.token) {
                 this.mediaServer.revokeStream(prevToken);
@@ -1081,7 +1240,7 @@ export class UpnpOutputAdapter implements RoonPort {
               prevReq?.onLocalSession?.({
                 event: 'ENDED',
                 generation: prevGen,
-                sessionId: prevSid,
+                sessionId: prevTrackSid,
                 isConfirmed: () => true,
                 isOwned: () => false,
               });
@@ -1089,15 +1248,15 @@ export class UpnpOutputAdapter implements RoonPort {
                 event: 'SESSION',
                 generation,
                 sessionId,
-                isConfirmed: () => this.activeSessionId === sessionId,
-                isOwned: () => this.activeSessionId === sessionId,
+                isConfirmed: () => this.activeTrackSessionId === sessionId,
+                isOwned: () => this.activeTrackSessionId === sessionId,
               });
               promoted.request.onLocalSession?.({
                 event: 'PLAYING',
                 generation,
                 sessionId,
-                isConfirmed: () => this.activeSessionId === sessionId,
-                isOwned: () => this.activeSessionId === sessionId,
+                isConfirmed: () => this.activeTrackSessionId === sessionId,
+                isOwned: () => this.activeTrackSessionId === sessionId,
               });
               this.gaplessAdvanceHandler?.({
                 fromSessionId: prevSid,
@@ -1137,14 +1296,14 @@ export class UpnpOutputAdapter implements RoonPort {
               this.activeRequest?.onLocalSession?.({
                 event: 'PAUSED',
                 generation,
-                sessionId,
+                sessionId: this.activeTrackSessionId ?? sessionId,
                 isConfirmed: () => true,
                 isOwned: () => true,
               });
             }
           } else if (tInfo.state === 'STOPPED' || tInfo.state === 'NO_MEDIA_PRESENT') {
             consecutiveStopped++;
-            if (sawPlaying || consecutiveStopped >= 6) {
+            if (sawPlaying || consecutiveStopped >= 10) {
               this.stopPolling();
               const req = this.activeRequest;
               const expectedDur = req?.metadata.durationMs ?? pInfo.trackDurationMs ?? 0;
@@ -1156,10 +1315,12 @@ export class UpnpOutputAdapter implements RoonPort {
                 : reachedNaturalEnd
                   ? 'ended'
                   : 'stopped';
+              const trackSid = this.activeTrackSessionId ?? sessionId;
               if (this.activeToken) {
                 this.mediaServer.revokeStream(this.activeToken);
                 this.activeToken = undefined;
               }
+              this.activeTrackSessionId = undefined;
               this.activeSessionId = undefined;
               this.activeRequest = undefined;
               this.transportState = 'stopped';
@@ -1167,7 +1328,7 @@ export class UpnpOutputAdapter implements RoonPort {
               req?.onLocalSession?.({
                 event: 'ENDED',
                 generation,
-                sessionId,
+                sessionId: trackSid,
                 isConfirmed: () => true,
                 isOwned: () => false,
               });
@@ -1223,11 +1384,12 @@ export class UpnpOutputAdapter implements RoonPort {
     this.stopPolling();
     const req = this.activeRequest;
     const gen = this.activeGeneration;
-    const prevSid = this.activeSessionId;
+    const prevSid = this.activeTrackSessionId ?? this.activeSessionId;
     if (this.activeToken) {
       this.mediaServer.revokeStream(this.activeToken);
       this.activeToken = undefined;
     }
+    this.activeTrackSessionId = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
     this.transportState = 'stopped';

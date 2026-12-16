@@ -5,6 +5,7 @@ import type {
   AudioLoudnessTier,
   AudioPeqBand,
   AudioPeqFilterType,
+  AudioUpnpStreamingMode,
   AudioVolumeLevelingMode,
   PublicRoonZone,
 } from '@music-bridge/contracts';
@@ -131,6 +132,12 @@ function setVolumeLevelingMode(mode: AudioVolumeLevelingMode): void {
 function setDitherMode(mode: AudioDitherMode): void {
   updateConfigLive((draft) => {
     draft.headroom.dither = mode;
+  }, true);
+}
+
+function setUpnpStreamingMode(mode: AudioUpnpStreamingMode): void {
+  updateConfigLive((draft) => {
+    draft.output.upnpStreamingMode = mode;
   }, true);
 }
 
@@ -946,6 +953,36 @@ onUnmounted(() => {
               >
                 {{ busyAction === 'discover-upnp' ? '扫描中…' : '扫描局域网 UPnP' }}
               </button>
+            </div>
+
+            <div class="control-field">
+              <div class="field-top">
+                <label>UPnP 调音推流缓存模式</label>
+                <span class="field-num">{{ (config.output.upnpStreamingMode ?? 'realtime_tune') === 'full_cache' ? '发烧静默 · 整曲预缓存' : '1.0× 实时试调' }}</span>
+              </div>
+              <div class="mode-segment">
+                <button
+                  type="button"
+                  :class="{ 'is-active': (config.output.upnpStreamingMode ?? 'realtime_tune') === 'realtime_tune' }"
+                  @click="setUpnpStreamingMode('realtime_tune')"
+                >
+                  实时试调（1.5–2 秒生效）
+                </button>
+                <button
+                  type="button"
+                  :class="{ 'is-active': config.output.upnpStreamingMode === 'full_cache' }"
+                  @click="setUpnpStreamingMode('full_cache')"
+                >
+                  整曲预缓存（发烧静默）
+                </button>
+              </div>
+              <small class="field-hint">
+                {{
+                  config.output.upnpStreamingMode === 'full_cache'
+                    ? '开启 64-bit 调音后起播 1 秒全速算完灌满 N200 缓存，播中网卡零活动；源直出模式始终自带整曲全速预缓存。'
+                    : '开启 64-bit 调音后按 1.0× 实时推流，曲中随时拖滑块或 A/B 对比原声约 1.5–2 秒平滑生效；调定稿后可零中断切入「整曲预缓存」。'
+                }}
+              </small>
             </div>
 
             <form class="upnp-manual-form" @submit.prevent="handleAddManualUpnp">

@@ -1514,3 +1514,202 @@ test('UPnP dsp-flac 1.0x 实时限速让曲中动态修改 64-bit DSP 立即在�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('UPnP 整曲预缓存 (full_cache) 全速灌流、曲中零断流切换发烧静默，且切回源直出保持本地租约不掉线', async () => {
+  const dir = makeTmpDir('mousa-upnp-cache-');
+  const logger = createLogger('error');
+  const binPath = path.resolve(
+    process.cwd(),
+    '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
+  );
+  const srcWav = makeSyntheticStereoWav(88200, 2.8, 0.2, 62);
+  const srcServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': String(srcWav.length) });
+    res.end(srcWav);
+  });
+  await new Promise<void>((resolve) => srcServer.listen(0, '127.0.0.1', () => resolve()));
+  const srcAddr = srcServer.address();
+  const srcPort = typeof srcAddr === 'object' && srcAddr ? srcAddr.port : 0;
+
+  const engine = new AudioEngineProcess(binPath, logger);
+  const mediaServer = new UpnpMediaServer(engine, logger);
+  await mediaServer.ensureListeningForPeer('127.0.0.1');
+
+  try {
+    // 1. full_cache burst mode completes 2.8s 88.2kHz DSP FLAC in < 600ms (no 1.0x sleep!)
+    const cacheCfg = createDefaultAudioDspConfig();
+    cacheCfg.output.pureDirect = false;
+    cacheCfg.output.upnpStreamingMode = 'full_cache';
+    cacheCfg.studioTone = createDefaultAudioStudioToneConfig(false);
+    cacheCfg.studioTone.bands[1] = { ...cacheCfg.studioTone.bands[1]!, gainDb: 6.0 };
+
+    const { publicUrl: burstUrl } = mediaServer.registerStream({
+      peerIp: '127.0.0.1',
+      mode: 'dsp-flac',
+      sourceLoopbackUrl: `http://127.0.0.1:${srcPort}/burst.wav`,
+      formatHint: 'wav',
+      mimeType: 'audio/flac',
+      durationMs: 2_800,
+      dspConfig: cacheCfg,
+      effectiveLevelingDb: 0,
+      resolvedIrPath: null,
+      sessionId: 'sess-full-cache-burst',
+    });
+
+    const tBurst = Date.now();
+    const resBurst = await fetch(burstUrl);
+    assert.equal(resBurst.status, 200);
+    const burstBuf = Buffer.from(await resBurst.arrayBuffer());
+    const burstElapsedMs = Date.now() - tBurst;
+    assert.equal(burstBuf.subarray(0, 4).toString('ascii'), 'fLaC');
+    assert.ok(burstElapsedMs < 650, `full_cache burst must finish rapidly (<650ms), got ${burstElapsedMs}ms`);
+    assert.equal(mediaServer.hasActiveDspStream('sess-full-cache-burst'), false);
+
+    // 2. Live zero-gap transition realtime_tune -> full_cache immediately un-paces the active stream!
+    const liveCfg = createDefaultAudioDspConfig();
+    liveCfg.output.pureDirect = false;
+    liveCfg.output.upnpStreamingMode = 'realtime_tune';
+    liveCfg.studioTone = createDefaultAudioStudioToneConfig(false);
+
+    const { publicUrl: flipUrl } = mediaServer.registerStream({
+      peerIp: '127.0.0.1',
+      mode: 'dsp-flac',
+      sourceLoopbackUrl: `http://127.0.0.1:${srcPort}/flip.wav`,
+      formatHint: 'wav',
+      mimeType: 'audio/flac',
+      durationMs: 2_800,
+      dspConfig: liveCfg,
+      effectiveLevelingDb: 0,
+      resolvedIrPath: null,
+      sessionId: 'sess-live-to-cache',
+    });
+
+    const tFlip = Date.now();
+    const flipTimer = setTimeout(() => {
+      const switched = structuredClone(liveCfg);
+      switched.output.upnpStreamingMode = 'full_cache';
+      engine.updateDsp(switched, 0, null);
+    }, 180);
+    const resFlip = await fetch(flipUrl);
+    assert.equal(resFlip.status, 200);
+    const flipBuf = Buffer.from(await resFlip.arrayBuffer());
+    clearTimeout(flipTimer);
+    const flipElapsedMs = Date.now() - tFlip;
+    assert.equal(flipBuf.subarray(0, 4).toString('ascii'), 'fLaC');
+    assert.ok(flipElapsedMs < 800, `Switching realtime_tune -> full_cache mid-stream must burst-finish (<800ms), got ${flipElapsedMs}ms`);
+    assert.ok(flipBuf.length > 50_000);
+
+    // 3. UpnpOutputAdapter switching dsp-flac -> Direct Source passthrough:
+    //    - preserves local file AssetLease isConfirmed() === true across reopen
+    //    - sends clean Stop -> SetAVTransportURI -> Play -> (after PLAYING) Seek
+    //    - emits updated direct passthrough telemetry without dropping playback!
+    const { networkInterfaces } = await import('node:os');
+    let lanIp: string | null = null;
+    for (const addrs of Object.values(networkInterfaces())) {
+      for (const a of addrs ?? []) {
+        if (a.family === 'IPv4' && !a.internal && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/u.test(a.address)) {
+          lanIp = a.address;
+          break;
+        }
+      }
+      if (lanIp) break;
+    }
+    if (lanIp) {
+      const soapLog: string[] = [];
+      let curUri = '';
+      let state: 'STOPPED' | 'PLAYING' = 'STOPPED';
+      const upnpServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          const action = String(req.headers.soapaction ?? '').split('#')[1]?.replace(/"/gu, '') ?? 'Unknown';
+          if (action !== 'GetTransportInfo' && action !== 'GetPositionInfo') {
+            soapLog.push(action);
+          }
+          if (action === 'Stop') {
+            state = 'STOPPED';
+          } else if (action === 'SetAVTransportURI') {
+            const m = body.match(/<CurrentURI>([^<]*)<\/CurrentURI>/u);
+            if (m) curUri = m[1]!;
+          } else if (action === 'Play') {
+            state = 'PLAYING';
+          }
+          res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+          if (action === 'GetTransportInfo') {
+            res.end(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>${state}</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus></u:GetTransportInfoResponse></s:Body></s:Envelope>`);
+          } else if (action === 'GetPositionInfo') {
+            res.end(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>00:05:34</TrackDuration><RelTime>00:00:08</RelTime><TrackURI>${curUri}</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>`);
+          } else {
+            res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><OK/></s:Body></s:Envelope>');
+          }
+        });
+      });
+      await new Promise<void>((r) => upnpServer.listen(0, lanIp!, () => r()));
+      const upnpPort = (upnpServer.address() as { port: number }).port;
+      const upnpStore = new AudioDspStore(path.join(dir, 'upnp-direct-switch'));
+      const initCfg = createDefaultAudioDspConfig();
+      initCfg.output.pureDirect = false;
+      initCfg.studioTone = createDefaultAudioStudioToneConfig(false);
+      upnpStore.updateConfig(initCfg);
+      upnpStore.upsertManualUpnpDevice({
+        udn: 'uuid:n200-direct-switch',
+        friendlyName: 'Mock N200 DirectSwitch',
+        manufacturer: 'Aurender',
+        modelName: 'N200',
+        host: lanIp,
+        port: upnpPort,
+        locationUrl: `http://${lanIp}:${upnpPort}/desc.xml`,
+        avTransportControlUrl: `http://${lanIp}:${upnpPort}/avt`,
+        renderingControlUrl: null,
+        supportsGapless: true,
+        supportsDsd: true,
+      });
+      const upnp = new UpnpOutputAdapter(engine, upnpStore, logger);
+      try {
+        const zoneId = upnp.listUpnpDevices()[0]!.zoneId;
+        await upnp.selectZone(zoneId);
+        let sessionCheck: (() => boolean) | undefined;
+        let lastOutputFormat = '';
+        upnp.setTelemetryHandler((t) => { lastOutputFormat = t.outputFormat; });
+        await upnp.play({
+          mediaUrl: `http://127.0.0.1:${srcPort}/track.dsf`,
+          formatHint: 'dsf',
+          metadata: { id: 'dsf-1', title: '天舆地', artists: ['陈洁丽'], album: '黄金时代', durationMs: 334_000 },
+          onLocalSession: (obs) => {
+            if (obs.event === 'SESSION') sessionCheck = obs.isConfirmed;
+          },
+        });
+        assert.equal(sessionCheck?.(), true, '初始起播后本地租约会话必须已确认');
+        // Wait 1 poll tick so positionMs updates to 8000ms
+        await new Promise((r) => setTimeout(r, 1_150));
+        soapLog.length = 0;
+
+        // Toggle Direct Source ON -> triggers dsp-flac -> passthrough (.dsf) reopen
+        const directCfg = structuredClone(initCfg);
+        directCfg.output.pureDirect = true;
+        directCfg.studioTone = createDefaultAudioStudioToneConfig(true);
+        upnpStore.updateConfig(directCfg);
+        upnp.pushLiveDspUpdate(directCfg);
+        await new Promise((r) => setTimeout(r, 600));
+
+        assert.equal(sessionCheck?.(), true, '切到源直出重建流后，本地文件租约 isConfirmed() 必须保持为 true 绝不掉线');
+        assert.ok(curUri.endsWith('.dsf'), `切到源直出后 TrackURI 应切换为原样 .dsf 直传（实测 ${curUri}）`);
+        assert.deepEqual(
+          soapLog.slice(0, 4),
+          ['Stop', 'SetAVTransportURI', 'Play', 'Seek'],
+          `切到源直出必须按 Stop -> SetAVTransportURI -> Play -> Seek 顺序执行（实测 ${JSON.stringify(soapLog)}）`,
+        );
+        assert.ok(lastOutputFormat.includes('原样无损直传'), `切到源直出后遥测应刷新为原样无损直传（实测 ${lastOutputFormat}）`);
+        await upnp.shutdown();
+      } finally {
+        await new Promise<void>((r) => upnpServer.close(() => r()));
+      }
+    }
+  } finally {
+    await mediaServer.shutdown();
+    await engine.shutdown();
+    await new Promise<void>((resolve) => srcServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

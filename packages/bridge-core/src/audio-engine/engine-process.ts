@@ -21,6 +21,7 @@ export interface NativePlayCommand {
   lpcmPort?: number;
   lpcmStreamId?: string;
   lpcmFormat?: 'wav' | 'flac';
+  lpcmPacingMode?: 'realtime' | 'burst_cache';
   startPositionMs?: number;
   endPositionMs?: number;
   dsp: AudioDspConfig;
@@ -615,6 +616,9 @@ export class AudioEngineProcess {
       lpcmPort: command.lpcmPort ?? 0,
       lpcmStreamId: command.lpcmStreamId ?? command.sessionId,
       lpcmFormat: command.lpcmFormat ?? 'wav',
+      lpcmPacingMode:
+        command.lpcmPacingMode ??
+        (command.dsp.output.upnpStreamingMode === 'full_cache' ? 'burst_cache' : 'realtime'),
       startPositionMs: command.startPositionMs ?? 0,
       endPositionMs: command.endPositionMs ?? 0,
       effectiveLevelingDb: command.effectiveLevelingDb,
@@ -662,6 +666,7 @@ export class AudioEngineProcess {
     if (!this.child || !this.ready) return;
     this.sendCommand({
       op: 'update_dsp',
+      lpcmPacingMode: config.output.upnpStreamingMode === 'full_cache' ? 'burst_cache' : 'realtime',
       dsp: serializeDspForNative(config, effectiveLevelingDb, resolvedIrPath, sourceTruePeakDb),
     });
   }
