@@ -1621,7 +1621,7 @@ function appendAllPlaylist(): void {
 }
 
 const appearancePreference = inject(appearanceKey, undefined)
-const isAppleUiStyle = computed(() => appearancePreference?.style.value === 'apple')
+const isAppleUiStyle = computed(() => appearancePreference?.style.value === 'apple' || appearancePreference?.style.value === 'coda')
 
 function shuffleTracksAndPlay(items: readonly TrackSummary[] | undefined): void {
   if (!items?.length) return
@@ -2534,7 +2534,7 @@ onUnmounted(() => {
 
 <template>
   <main class="app-shell" :class="{ 'is-now-playing': isImmersiveNowPlaying }" data-ui-reference="simple-music-player-2">
-    <AlbumAmbientBackground :current-track="currentTrack" />
+    <AlbumAmbientBackground :current-track="currentTrack" :playing="playbackState?.state === 'playing'" />
     <div class="app-main">
       <MusicSidebar
         v-if="!isImmersiveNowPlaying"

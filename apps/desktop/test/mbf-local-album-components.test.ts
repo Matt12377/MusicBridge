@@ -22,6 +22,7 @@ import { useGridWindow } from '../src/renderer/src/composables/useGridWindow.js'
 import { calculateVirtualWindow } from '../src/renderer/src/composables/virtualWindow.js'
 import * as karaokeContext from '../src/renderer/src/karaoke-context.js'
 import * as manualCorrections from '../src/renderer/src/manual-corrections.js'
+import * as artworkPalette from '../src/renderer/src/composables/artworkPalette.js'
 import * as workFolding from '../../../packages/bridge-core/src/governance/work-folding.js'
 import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import { installSyntheticDocumentRealm, syntheticRootNode } from './helpers/synthetic-dom-realm.js'
@@ -113,6 +114,7 @@ async function mounted(t: test.TestContext, filename: string, initial: Record<st
       if (name.endsWith('/virtualWindow.js')) return { calculateVirtualWindow }
       if (name.endsWith('/karaoke-context.js')) return karaokeContext
       if (name.endsWith('/manual-corrections.js')) return manualCorrections
+      if (name.endsWith('/artworkPalette.js')) return artworkPalette
       if (name.endsWith('/work-folding.js')) return workFolding
       if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       return localRequire(name)

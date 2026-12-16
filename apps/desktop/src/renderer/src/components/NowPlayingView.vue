@@ -51,7 +51,8 @@ const emit = defineEmits<{
 const appearance = inject(appearanceKey, undefined)
 const audioEngine = useAudioEngine()
 const isSunoStyle = computed(() => appearance?.style.value === 'suno')
-const isStyledMode = computed(() => appearance?.style.value === 'suno' || appearance?.style.value === 'apple')
+const isCodaStyle = computed(() => appearance?.style.value === 'coda')
+const isStyledMode = computed(() => appearance?.style.value === 'suno' || appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 const isPlaying = computed(() => props.playbackState?.state === 'playing')
 const mousaHeart = inject(mousaHeartKey, undefined)
 const currentHeartInput = computed(() => (
@@ -194,6 +195,20 @@ function transportLabel(state: PlaybackSnapshot['state'] | undefined): string {
 }
 
 const evidenceDetails = computed(() => audioQualityDetails(props.playbackState ?? {}))
+const compactQualityPillLabel = computed(() => {
+  if (props.playbackSource === 'local_file') {
+    const fp = props.playbackState?.local?.file_parameters
+    if (fp) {
+      const fmt = (fp.container || fp.codec || '无损').toUpperCase()
+      const sr = fp.sampleRateHz ? `${Number((fp.sampleRateHz / 1000).toFixed(1))}kHz` : ''
+      const bits = fp.bitsPerSample ? `${fp.bitsPerSample}bit` : ''
+      const spec = [bits, sr].filter(Boolean).join('/')
+      return spec ? `${fmt} · ${spec}` : fmt
+    }
+    return '本地无损'
+  }
+  return props.qualityLabel(props.playbackState?.actualQuality)
+})
 const actualQualityDetail = computed(() => {
   if (props.playbackSource === 'local_file') return evidenceDetails.value.file
   const bitrate = formatBitrate(props.playbackState?.bitrate)
@@ -228,7 +243,7 @@ const actualQualityDetail = computed(() => {
         <div class="now-playing-copy">
           <div class="now-playing-track-heading">
             <p class="section-kicker">正在播放 <span class="mb-live-eq" :data-playing="isPlaying" aria-hidden="true"><i></i><i></i><i></i><i></i></span></p>
-            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><button v-if="props.canOpenAlbum" type="button" class="now-playing-album" aria-label="查看整张专辑" :title="props.currentTrack?.album ? `查看整张专辑：${props.currentTrack.album}` : '查看整张专辑'" @click="emit('open-album')"><i class="bi bi-disc" aria-hidden="true"></i></button><button v-if="effectiveLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': effectiveLiked }" :disabled="effectiveLikePending" :aria-pressed="effectiveLiked" :aria-label="effectiveLiked ? '取消红心' : '喜欢这首歌'" :title="effectiveLiked ? '已红心（⇧⌘H）' : '加入红心歌单（⇧⌘H）'" @click="onNowPlayingHeartClick"><i class="bi" :class="effectiveLiked ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button></div>
+            <div class="now-playing-title-row"><h2 id="listening-heading">{{ props.currentTrack?.title ?? '还没有正在播放的歌曲' }}</h2><span v-if="props.currentTrack && !isCodaStyle" class="source-badge">{{ playbackSourceLabel(props.playbackSource) }}</span><div class="now-playing-title-actions"><button v-if="props.canOpenAlbum" type="button" class="now-playing-album" aria-label="查看整张专辑" :title="props.currentTrack?.album ? `查看整张专辑：${props.currentTrack.album}` : '查看整张专辑'" @click="emit('open-album')"><i class="bi bi-disc" aria-hidden="true"></i></button><button v-if="corrections && props.playbackSource === 'local_file' && props.currentTrack" type="button" class="now-playing-album" aria-label="在访达中打开所在文件夹" title="在访达中打开所在文件夹" @click="corrections.reveal(props.playbackState?.local?.local_track_id || props.currentTrack.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i></button><button v-if="effectiveLikeAvailable" type="button" class="now-playing-like" :class="{ 'is-liked': effectiveLiked }" :disabled="effectiveLikePending" :aria-pressed="effectiveLiked" :aria-label="effectiveLiked ? '取消红心' : '喜欢这首歌'" :title="effectiveLiked ? '已红心（⇧⌘H）' : '加入红心歌单（⇧⌘H）'" @click="onNowPlayingHeartClick"><i class="bi" :class="effectiveLiked ? 'bi-heart-fill' : 'bi-heart'" aria-hidden="true"></i></button></div></div>
             <p class="artist-line">{{ props.currentTrack ? `${props.currentTrack.artists.join('、')} · ${props.currentTrack.album}` : '从歌曲列表选择内容开始。' }}</p>
           </div>
           <div class="now-playing-progress" aria-label="播放进度">
@@ -257,7 +272,7 @@ const actualQualityDetail = computed(() => {
               :aria-expanded="qualityDetailsOpen"
               :aria-label="props.playbackSource === 'local_file' ? evidenceDetails.file : `来源返回音质 ${props.qualityLabel(props.playbackState?.actualQuality)}`"
               @click="qualityDetailsOpen = !qualityDetailsOpen"
-            ><span>{{ props.playbackSource === 'local_file' ? '文件' : '来源' }}</span>{{ qualityDetailsOpen ? actualQualityDetail : props.playbackSource === 'local_file' ? (props.playbackState?.local?.file_parameters?.container ?? '参数未知') : props.qualityLabel(props.playbackState?.actualQuality) }}<SidebarIcon name="chevron-down" :size="12" /></button>
+            ><span>{{ props.playbackSource === 'local_file' ? '无损' : '来源' }}</span>{{ qualityDetailsOpen ? actualQualityDetail : compactQualityPillLabel }}<SidebarIcon name="chevron-down" :size="12" /></button>
             <button
               v-if="audioEngine.available.value"
               type="button"
@@ -266,7 +281,7 @@ const actualQualityDetail = computed(() => {
               @click="emit('open-audio-dsp')"
             ><span>64-bit</span>{{ audioEngine.recordingPureDirectLocked.value ? '录音直通' : audioEngine.config.value.output.pureDirect ? 'Pure Direct' : audioEngine.isDspEngaged.value ? 'DSP 调音' : '调音台' }}</button>
           </div>
-          <div v-if="qualityDetailsOpen || props.playbackSource === 'local_file'" class="artist-line now-playing-quality-details" aria-label="音质证据详情"><p>{{ evidenceDetails.file }}</p><p>{{ evidenceDetails.provider }}</p><p>{{ evidenceDetails.output }}</p><p>{{ evidenceDetails.evidence }}</p></div>
+          <div v-if="qualityDetailsOpen" class="artist-line now-playing-quality-details" aria-label="音质证据详情"><p>{{ evidenceDetails.file }}</p><p>{{ evidenceDetails.provider }}</p><p>{{ evidenceDetails.output }}</p><p>{{ evidenceDetails.evidence }}</p></div>
           <div class="transport-controls" aria-label="歌曲切换控制">
             <button
               type="button"

@@ -1,0 +1,1107 @@
+/* ==========================================================================
+   Mousa Coda 颜值升级与全局精修层 (v7.7.4)
+   - 全屏播放页：封面多色实时取样 GPU 流体光幕 + 极简居中音质胶囊 + 景深大歌词
+   - 悬浮播放胶囊：去灰绿底色，升级自适应通透液态玻璃
+   - 专辑详情页：封面主色柔和氛围晕染；歌手页：无边框双列热门曲目
+   - Coda 风格：日常清爽浅色留白（同步支持深色），全屏自动切换深邃封面流体色
+   ========================================================================== */
+
+/* ---------- 1. 通用：封面多色 GPU 流体光幕（仅全屏播放页显现） ---------- */
+.ambient-fluid-stage {
+  display: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--fluid-base, #111218);
+  transition: background-color 900ms ease;
+  pointer-events: none;
+}
+
+.app-shell.is-now-playing .ambient-fluid-stage {
+  display: block;
+}
+
+.ambient-fluid-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(88px);
+  opacity: 0.78;
+  will-change: transform;
+  mix-blend-mode: screen;
+  transition: background-color 900ms ease, opacity 600ms ease;
+  animation-play-state: paused;
+}
+
+.album-ambient[data-playing='true'] .ambient-fluid-orb {
+  animation-play-state: running;
+}
+
+:root[data-motion-paused='true'] .ambient-fluid-orb {
+  animation-play-state: paused !important;
+}
+
+.ambient-fluid-orb.orb-1 {
+  width: 64vw;
+  height: 64vw;
+  max-width: 920px;
+  max-height: 920px;
+  top: -18%;
+  left: -12%;
+  background: var(--fluid-c1, #3b4266);
+  animation: coda-orb-1 26s ease-in-out infinite alternate;
+}
+
+.ambient-fluid-orb.orb-2 {
+  width: 58vw;
+  height: 58vw;
+  max-width: 840px;
+  max-height: 840px;
+  right: -14%;
+  top: -8%;
+  background: var(--fluid-c2, #283652);
+  opacity: 0.72;
+  animation: coda-orb-2 31s ease-in-out infinite alternate;
+}
+
+.ambient-fluid-orb.orb-3 {
+  width: 60vw;
+  height: 60vw;
+  max-width: 860px;
+  max-height: 860px;
+  left: 16%;
+  bottom: -24%;
+  background: var(--fluid-c3, #523859);
+  opacity: 0.68;
+  animation: coda-orb-3 29s ease-in-out infinite alternate;
+}
+
+.ambient-fluid-orb.orb-4 {
+  width: 48vw;
+  height: 48vw;
+  max-width: 720px;
+  max-height: 720px;
+  right: 12%;
+  bottom: -14%;
+  background: var(--fluid-c4, #1e283b);
+  opacity: 0.62;
+  animation: coda-orb-4 34s ease-in-out infinite alternate;
+}
+
+@keyframes coda-orb-1 {
+  0% { transform: translate3d(0%, 0%, 0) scale(1); }
+  50% { transform: translate3d(10%, 8%, 0) scale(1.12); }
+  100% { transform: translate3d(4%, 14%, 0) scale(0.96); }
+}
+@keyframes coda-orb-2 {
+  0% { transform: translate3d(0%, 0%, 0) scale(1.04); }
+  50% { transform: translate3d(-11%, 10%, 0) scale(0.92); }
+  100% { transform: translate3d(-5%, -6%, 0) scale(1.1); }
+}
+@keyframes coda-orb-3 {
+  0% { transform: translate3d(0%, 0%, 0) scale(0.98); }
+  50% { transform: translate3d(12%, -9%, 0) scale(1.1); }
+  100% { transform: translate3d(-8%, -4%, 0) scale(1.02); }
+}
+@keyframes coda-orb-4 {
+  0% { transform: translate3d(0%, 0%, 0) scale(1); }
+  50% { transform: translate3d(-9%, -10%, 0) scale(1.14); }
+  100% { transform: translate3d(6%, -4%, 0) scale(0.94); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-fluid-orb {
+    animation: none !important;
+  }
+}
+
+/* ---------- 2. 通用：全屏播放页标题操作组 & 展开式音质气泡 ---------- */
+.now-playing-title-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.now-playing-quality-details {
+  padding: 10px 14px;
+  margin-top: -4px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(16, 17, 24, 0.42);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  font-size: 11px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.82);
+}
+
+/* ---------- 3. 通用：悬浮玻璃播放胶囊去灰绿底色 ---------- */
+:root .global-player.is-reference-player {
+  border-radius: 999px;
+  background: rgba(26, 27, 34, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(28px) saturate(175%);
+  -webkit-backdrop-filter: blur(28px) saturate(175%);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 220ms ease, background-color 220ms ease;
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player {
+  --player-foreground: #16161a;
+  --player-muted: rgba(22, 22, 26, 0.38);
+  --player-glint: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.94);
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.10), 0 2px 8px rgba(15, 23, 42, 0.05), inset 0 1px 0 #ffffff;
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-track small {
+  color: rgba(22, 22, 26, 0.62);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-idle-brand {
+  color: rgba(22, 22, 26, 0.34);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player :is(.player-heart-button, .player-album-button) {
+  color: rgba(22, 22, 26, 0.54);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player :is(.player-heart-button, .player-album-button):hover:not(:disabled) {
+  color: #16161a;
+  background: rgba(22, 22, 26, 0.06);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-heart-button.is-liked {
+  color: #fa2d48;
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-controls button.player-mode-icon:not(.is-active) {
+  color: rgba(22, 22, 26, 0.45);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player :is(.player-controls button, .player-inspector-button, .player-zone-button):hover:not(:disabled) {
+  background: rgba(22, 22, 26, 0.06);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-quality-button {
+  color: rgba(22, 22, 26, 0.58);
+}
+
+:root[data-theme='light']:not([data-ui-style='apple']):not([data-ui-style='suno']) .global-player.is-reference-player .player-timeline input::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, #16161a var(--progress), rgba(22, 22, 26, 0.14) var(--progress));
+}
+
+/* ---------- 4. 通用：本地专辑封面氛围晕染 & 歌手双列热门单曲 ---------- */
+.local-album-detail {
+  position: relative;
+}
+
+.local-album-detail[data-has-tint='true']::before {
+  content: '';
+  position: absolute;
+  inset: -36px -36px auto -36px;
+  height: 400px;
+  background: radial-gradient(ellipse 68% 82% at 18% 22%, rgba(var(--album-tint-rgb), 0.18), transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 420ms ease;
+}
+
+.local-album-detail > * {
+  position: relative;
+  z-index: 1;
+}
+
+@media (min-width: 1020px) {
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-rows {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 28px;
+  }
+
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-row {
+    height: 60px;
+    min-height: 60px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    grid-template-columns: 44px minmax(0, 1fr) 48px auto;
+    gap: 12px;
+  }
+
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-index {
+    display: none;
+  }
+
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-art {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+  }
+
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-copy strong {
+    font-size: 14px;
+    line-height: 18px;
+  }
+
+  .catalog-artist-tracks .track-table:not(.is-virtualized) .track-copy small {
+    font-size: 11.5px;
+    line-height: 15px;
+  }
+}
+
+/* ---------- 5. 设置页四风格预览卡片布局 ---------- */
+.appearance-style-options {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  max-width: 1060px;
+}
+
+@media (max-width: 1100px) {
+  .appearance-style-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.appearance-swatch.is-style-coda {
+  background: linear-gradient(135deg, #f8f8fb 0%, #f0f1f6 100%);
+  border: 1px solid rgba(20, 20, 24, 0.08);
+}
+
+.appearance-swatch.is-style-coda::before {
+  background: #ececf1;
+  border-color: rgba(20, 20, 24, 0.07);
+}
+
+.appearance-swatch.is-style-coda span {
+  background: #141418;
+  border-radius: 999px;
+  box-shadow: 0 4px 10px rgba(20, 20, 24, 0.18);
+}
+
+.appearance-swatch.is-style-coda i {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(20, 20, 24, 0.08);
+  border-radius: 999px;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.10);
+}
+
+/* ==========================================================================
+   STYLE 4: CODA 清爽留白 (日常纯粹浅色留白 + 全屏深邃封面流体光幕)
+   ========================================================================== */
+:root[data-ui-style='coda'],
+:root[data-ui-style='coda'][data-theme='light'] {
+  color-scheme: light;
+  --mb-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
+  --mb-accent: #fa2d48;
+  --mb-accent-hover: #e11d38;
+  --mb-player-accent: #141418;
+  --mb-player-accent-hover: #27272e;
+  --mb-accent-soft: rgba(250, 45, 72, 0.10);
+  --mb-on-accent: #ffffff;
+  --mb-danger: #d92d20;
+  --mb-success: #15803d;
+  --mb-warning: #b45309;
+  --mb-bg-deep: #f8f8fa;
+  --mb-bg-base: #f8f8fa;
+  --mb-bg-elevated: #ffffff;
+  --mb-bg-surface: #ffffff;
+  --mb-text-primary: #141418;
+  --mb-text-secondary: #686874;
+  --mb-text-tertiary: #8c8c98;
+  --mb-divider: rgba(20, 20, 24, 0.07);
+  --mb-glass-border: rgba(20, 20, 24, 0.09);
+  --mb-glass-highlight: rgba(255, 255, 255, 0.94);
+  --mb-glass-clear: rgba(20, 20, 24, 0.042);
+  --mb-glass-regular: rgba(255, 255, 255, 0.78);
+  --mb-glass-medium: rgba(255, 255, 255, 0.88);
+  --mb-glass-strong: rgba(255, 255, 255, 0.96);
+  --mb-frosted-plane: #f2f2f5;
+  --mb-frosted-control: rgba(20, 20, 24, 0.045);
+  --mb-content-glass: #ffffff;
+  --mb-glass-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+  --mb-scrim: rgba(15, 23, 42, 0.36);
+  --mb-ambient-wash: #f8f8fa;
+}
+
+:root[data-ui-style='coda'][data-theme='dark'] {
+  color-scheme: dark;
+  --mb-ease-spring: cubic-bezier(0.23, 1, 0.32, 1);
+  --mb-accent: #ff375f;
+  --mb-accent-hover: #ff5476;
+  --mb-player-accent: #ffffff;
+  --mb-player-accent-hover: #e4e4e7;
+  --mb-accent-soft: rgba(255, 55, 95, 0.16);
+  --mb-on-accent: #ffffff;
+  --mb-danger: #ff453a;
+  --mb-success: #30d158;
+  --mb-warning: #ff9f0a;
+  --mb-bg-deep: #141417;
+  --mb-bg-base: #141417;
+  --mb-bg-elevated: #1e1e23;
+  --mb-bg-surface: #1b1b20;
+  --mb-text-primary: #f5f5f7;
+  --mb-text-secondary: rgba(235, 235, 245, 0.62);
+  --mb-text-tertiary: rgba(235, 235, 245, 0.40);
+  --mb-divider: rgba(255, 255, 255, 0.08);
+  --mb-glass-border: rgba(255, 255, 255, 0.11);
+  --mb-glass-highlight: rgba(255, 255, 255, 0.16);
+  --mb-glass-clear: rgba(255, 255, 255, 0.055);
+  --mb-glass-regular: rgba(28, 28, 34, 0.78);
+  --mb-glass-medium: rgba(34, 34, 40, 0.88);
+  --mb-glass-strong: rgba(30, 30, 36, 0.96);
+  --mb-frosted-plane: #1a1a1e;
+  --mb-frosted-control: rgba(255, 255, 255, 0.07);
+  --mb-content-glass: #1b1b20;
+  --mb-glass-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
+  --mb-scrim: rgba(10, 10, 14, 0.72);
+  --mb-ambient-wash: #141417;
+}
+
+/* 非全屏浏览时，完全净空底层封面杂色，呈现 Coda 级安静画布 */
+:root[data-ui-style='coda'] .app-shell:not(.is-now-playing) .album-ambient {
+  background: var(--mb-bg-deep) !important;
+}
+:root[data-ui-style='coda'] .app-shell:not(.is-now-playing) .album-ambient :is(.album-ambient-cover, .ambient-image-frame, .ambient-image-frame img, .ambient-fluid-stage) {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  animation: none !important;
+}
+:root[data-ui-style='coda'] .app-shell:not(.is-now-playing) .album-ambient :is(.album-ambient-wash, .has-cover .album-ambient-wash) {
+  background: var(--mb-bg-deep) !important;
+  transition: none !important;
+}
+:root[data-ui-style='coda'] .app-shell:not(.is-now-playing) .content-scroll {
+  background: var(--mb-bg-deep);
+}
+
+/* 侧边栏：Coda 式柔和灰白轻画布 + 克制圆角胶囊选中态 */
+:root[data-ui-style='coda'] .app-shell {
+  --mb-sidebar-width: 208px;
+}
+:root[data-ui-style='coda'] .app-shell:has(.music-sidebar.is-collapsed) {
+  --mb-sidebar-width: 64px;
+}
+:root[data-ui-style='coda'] .music-sidebar {
+  flex: 0 0 208px;
+  padding: 20px 11px 14px;
+  background: var(--mb-frosted-plane);
+  border-right: 1px solid var(--mb-divider);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-ui-style='coda'] .music-sidebar.is-collapsed {
+  flex-basis: 64px;
+  padding-inline: 8px;
+}
+:root[data-ui-style='coda'] .sidebar-header {
+  height: 36px;
+  flex-basis: 36px;
+  padding: 0 10px 10px;
+}
+:root[data-ui-style='coda'] .sidebar-brand {
+  font-size: 17px;
+  font-weight: 760;
+  letter-spacing: -0.03em;
+  color: var(--mb-text-primary);
+}
+:root[data-ui-style='coda'] .sidebar-brand-version {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mb-glass-clear);
+  color: var(--mb-text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+}
+:root[data-ui-style='coda'] .sidebar-search-field {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background: var(--mb-glass-clear);
+  border: 1px solid transparent;
+}
+:root[data-ui-style='coda'] .sidebar-search-field:focus-within {
+  background: var(--mb-bg-surface);
+  border-color: var(--mb-glass-border);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+}
+:root[data-ui-style='coda'] .sidebar-section-title {
+  margin: 18px 10px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mb-text-tertiary);
+}
+:root[data-ui-style='coda'] .sidebar-nav-row,
+:root[data-ui-style='coda'] .sidebar-playlist-row {
+  min-height: 35px;
+  height: 35px;
+  padding: 0 10px;
+  border-radius: 10px;
+  color: var(--mb-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+:root[data-ui-style='coda'] .sidebar-nav-row .sidebar-icon {
+  color: var(--mb-accent);
+  opacity: 0.92;
+}
+:root[data-ui-style='coda'] .sidebar-nav-row:hover,
+:root[data-ui-style='coda'] .sidebar-playlist-row:hover {
+  background: var(--mb-glass-clear);
+}
+:root[data-ui-style='coda'] .sidebar-nav-row.selected,
+:root[data-ui-style='coda'] .sidebar-playlist-row.selected {
+  color: var(--mb-text-primary);
+  background: rgba(20, 20, 24, 0.08);
+  font-weight: 640;
+  box-shadow: none;
+}
+:root[data-ui-style='coda'][data-theme='dark'] .sidebar-nav-row.selected,
+:root[data-ui-style='coda'][data-theme='dark'] .sidebar-playlist-row.selected {
+  background: rgba(255, 255, 255, 0.11);
+}
+:root[data-ui-style='coda'] .sidebar-settings-button {
+  background: var(--mb-glass-clear);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  min-height: 38px;
+  padding: 8px 11px;
+}
+:root[data-ui-style='coda'] .sidebar-settings-button:hover {
+  background: rgba(20, 20, 24, 0.075);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .sidebar-settings-button:hover {
+  background: rgba(255, 255, 255, 0.10);
+}
+
+/* 按钮体系：Coda 高对比黑/白主播放胶囊 + 轻盈无重框次级按钮 */
+:root[data-ui-style='coda'] .primary-button {
+  background: #141418;
+  color: #ffffff;
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 22px;
+  font-size: 13px;
+  font-weight: 650;
+  box-shadow: 0 6px 18px rgba(20, 20, 24, 0.14);
+  transition: transform 160ms var(--mb-ease-spring), background-color 150ms ease, box-shadow 180ms ease;
+}
+:root[data-ui-style='coda'] .primary-button:hover:not(:disabled) {
+  background: #27272e;
+  box-shadow: 0 8px 22px rgba(20, 20, 24, 0.20);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .primary-button {
+  background: #ffffff;
+  color: #141418;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .primary-button:hover:not(:disabled) {
+  background: #e8e8ed;
+}
+
+:root[data-ui-style='coda'] .secondary-button,
+:root[data-ui-style='coda'] .apple-circle-action {
+  background: var(--mb-glass-clear);
+  color: var(--mb-text-primary);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 560;
+  transition: transform 160ms var(--mb-ease-spring), background-color 150ms ease, color 150ms ease;
+}
+:root[data-ui-style='coda'] .secondary-button:hover:not(:disabled),
+:root[data-ui-style='coda'] .apple-circle-action:hover:not(:disabled) {
+  background: rgba(20, 20, 24, 0.085);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .secondary-button:hover:not(:disabled),
+:root[data-ui-style='coda'][data-theme='dark'] .apple-circle-action:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+:root[data-ui-style='coda'] .back-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--mb-glass-clear);
+  color: var(--mb-accent);
+  font-size: 13px;
+  font-weight: 600;
+  transition: transform 150ms var(--mb-ease-spring), background-color 150ms ease;
+}
+:root[data-ui-style='coda'] .back-link:hover {
+  background: var(--mb-accent-soft);
+}
+
+/* 专辑详情页：柔和封面晕染 + 轻量化曲目行 + 浅色高对比发烧徽章 */
+:root[data-ui-style='coda'] .local-album-detail .roon-album-detail-art,
+:root[data-ui-style='coda'] .catalog-detail-hero > .catalog-artwork {
+  border-radius: 16px;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .local-album-detail .roon-album-detail-art,
+:root[data-ui-style='coda'][data-theme='dark'] .catalog-detail-hero > .catalog-artwork {
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+:root[data-ui-style='coda'] .local-album-detail .roon-album-detail-copy .lede {
+  color: var(--mb-text-secondary);
+  font-size: clamp(16px, 1.35vw, 20px);
+  font-weight: 560;
+}
+:root[data-ui-style='coda'] .local-album-track-row {
+  border-radius: 10px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--mb-divider);
+  transition: background-color 130ms ease;
+}
+:root[data-ui-style='coda'] .local-album-track-row:hover,
+:root[data-ui-style='coda'] .local-album-track-row:focus-within {
+  background: var(--mb-glass-clear);
+}
+
+/* 浅色模式发烧徽章与标签高对比校准（避免浅黄/浅蓝在白底上发灰） */
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-detail-badge.is-master,
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-edition-pill.is-current,
+:root[data-ui-style='coda']:not([data-theme='dark']) .catalog-primary-filter-pill.is-active {
+  background: rgba(217, 119, 6, 0.12);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.30);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-detail-badge.is-dsd {
+  background: rgba(124, 58, 237, 0.10);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.28);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-detail-badge.is-hires {
+  background: rgba(2, 132, 199, 0.10);
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.28);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-detail-badge.is-whole-disc-split,
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-edition-pill.is-backup:not(.is-current),
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-fmt-badge,
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-source-badge.is-local {
+  background: rgba(5, 150, 105, 0.11);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.28);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .local-album-detail-badge.is-whole-disc-unsplit {
+  background: rgba(234, 88, 12, 0.11);
+  color: #c2410c;
+  border-color: rgba(234, 88, 12, 0.30);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-source-badge.is-netease {
+  background: rgba(250, 45, 72, 0.11);
+  color: #be123c;
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-source-badge.is-roon {
+  background: rgba(109, 40, 217, 0.11);
+  color: #6d28d9;
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-chip,
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-inline-search {
+  border-color: rgba(20, 20, 24, 0.11);
+  background: rgba(20, 20, 24, 0.04);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-track-header {
+  border-bottom-color: rgba(20, 20, 24, 0.08);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-track-row {
+  border-bottom-color: rgba(20, 20, 24, 0.055);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-track-row:hover,
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-track-row:focus-within {
+  background: rgba(20, 20, 24, 0.04);
+}
+:root[data-ui-style='coda']:not([data-theme='dark']) .mousa-icon-btn:hover {
+  background: rgba(20, 20, 24, 0.075);
+}
+
+/* 主页与卡片：清爽圆角封面、柔和浮影、微升悬停 */
+:root[data-ui-style='coda'] .home-cover-art,
+:root[data-ui-style='coda'] .daily-recommendation-art,
+:root[data-ui-style='coda'] .playlist-art,
+:root[data-ui-style='coda'] .roon-album-art,
+:root[data-ui-style='coda'] .search-album-art {
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.09);
+  transition: transform 240ms var(--mb-ease-spring), box-shadow 240ms ease;
+}
+:root[data-ui-style='coda'][data-theme='dark'] :is(.home-cover-art, .daily-recommendation-art, .playlist-art, .roon-album-art, .search-album-art) {
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
+}
+@media (hover: hover) and (pointer: fine) {
+  :root[data-ui-style='coda'] :is(.home-cover-card, .daily-recommendation-tile, .roon-album-card, .playlist-card):hover :is(.home-cover-art, .daily-recommendation-art, .roon-album-art, .playlist-art) {
+    transform: translateY(-3px) !important;
+    box-shadow: 0 14px 32px rgba(15, 23, 42, 0.14);
+  }
+}
+
+/* ==========================================================================
+   CODA 全屏播放页：深邃封面多色流体光幕 + 极简舞台 + 景深大歌词墙
+   （无论日常主题是浅色还是深色，进入全屏播放页一律进入沉浸暗色流体房间）
+   ========================================================================== */
+:root[data-ui-style='coda'] .app-shell.is-now-playing .album-ambient {
+  background: var(--fluid-base, #111218) !important;
+}
+:root[data-ui-style='coda'] .app-shell.is-now-playing .album-ambient .ambient-image-frame img {
+  opacity: 0.24;
+  filter: blur(84px) saturate(1.6) brightness(0.45);
+  transform: scale(1.24);
+}
+:root[data-ui-style='coda'] .app-shell.is-now-playing .album-ambient .album-ambient-wash {
+  background: linear-gradient(125deg, rgba(10, 11, 16, 0.44), rgba(10, 11, 16, 0.26) 50%, rgba(10, 11, 16, 0.48)) !important;
+}
+
+:root[data-ui-style='coda'] .now-playing-fullscreen {
+  --mb-text-primary: #ffffff;
+  --mb-text-secondary: rgba(255, 255, 255, 0.68);
+  --mb-text-tertiary: rgba(255, 255, 255, 0.44);
+  --mb-player-accent: #ffffff;
+  --mb-divider: rgba(255, 255, 255, 0.14);
+  --mb-glass-border: rgba(255, 255, 255, 0.16);
+  --mb-glass-clear: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+  background: transparent;
+  padding: 16px clamp(32px, 5.5vw, 86px) 0;
+}
+
+:root[data-ui-style='coda'] .now-playing-header {
+  top: 14px;
+  left: clamp(32px, 5.5vw, 86px);
+}
+
+:root[data-ui-style='coda'] .now-playing-back {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  padding: 7px 14px 7px 11px;
+}
+:root[data-ui-style='coda'] .now-playing-back:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+:root[data-ui-style='coda'] .now-playing-stage {
+  grid-template-columns: minmax(310px, 0.72fr) minmax(0, 1.28fr);
+  gap: clamp(48px, 6vw, 110px);
+  width: min(1560px, 100%);
+  margin: 0 auto;
+}
+
+:root[data-ui-style='coda'] .now-playing-art-stage {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  position: relative;
+  width: min(100%, clamp(300px, 28vw, 440px));
+  aspect-ratio: 1;
+  perspective: 1100px;
+}
+
+:root[data-ui-style='coda'] .now-playing-art {
+  width: 100%;
+  height: 100%;
+  border-radius: 18px;
+  transform: scale(0.91) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.10);
+  transition: transform 480ms cubic-bezier(0.22, 1.12, 0.36, 1), box-shadow 480ms ease;
+}
+
+:root[data-ui-style='coda'] .now-playing-art-stage[data-tilting='true'] .now-playing-art {
+  transition: transform 110ms linear, box-shadow 300ms ease;
+}
+
+:root[data-ui-style='coda'] .now-playing-fullscreen[data-playing='true'] .now-playing-art {
+  transform: scale(1) rotateX(var(--art-rx, 0deg)) rotateY(var(--art-ry, 0deg));
+  box-shadow: 0 36px 90px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+:root[data-ui-style='coda'] .now-playing-copy {
+  width: min(100%, clamp(300px, 28vw, 440px));
+  margin-top: clamp(20px, 2.5vh, 28px);
+}
+
+:root[data-ui-style='coda'] .now-playing-track-heading .section-kicker {
+  display: none;
+}
+
+:root[data-ui-style='coda'] .now-playing-copy h2 {
+  font-size: clamp(20px, 1.85vw, 26px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.22;
+  color: #ffffff;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-ui-style='coda'] .now-playing-track-heading .artist-line {
+  margin-top: 4px;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.64);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-ui-style='coda'] .now-playing-like,
+:root[data-ui-style='coda'] .now-playing-album {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.10);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 16px;
+}
+:root[data-ui-style='coda'] .now-playing-like:hover,
+:root[data-ui-style='coda'] .now-playing-album:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+:root[data-ui-style='coda'] .now-playing-like.is-liked {
+  color: #ff455f;
+  background: rgba(255, 69, 95, 0.18);
+}
+
+/* Coda 风格纤细白色进度条 */
+:root[data-ui-style='coda'] .now-playing-progress {
+  margin-top: 18px;
+}
+:root[data-ui-style='coda'] .now-playing-progress-visual {
+  height: 4px;
+  top: 6px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.94) 0 var(--progress-ratio), rgba(255, 255, 255, 0.22) var(--progress-ratio) 100%);
+  transition: height 160ms var(--mb-ease-spring);
+}
+:root[data-ui-style='coda'] .now-playing-progress-track:hover .now-playing-progress-visual {
+  height: 6px;
+  top: 5px;
+}
+:root[data-ui-style='coda'] .now-playing-progress-visual::after {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+}
+:root[data-ui-style='coda'] .now-playing-progress-meta {
+  color: rgba(255, 255, 255, 0.56);
+  font-size: 11px;
+}
+
+/* 居中极简无损 & DSP 小胶囊 */
+:root[data-ui-style='coda'] .now-playing-quality-row {
+  margin: 4px 0 18px;
+  gap: 8px;
+}
+:root[data-ui-style='coda'] .now-playing-quality-button {
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+  font-weight: 560;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+:root[data-ui-style='coda'] .now-playing-quality-button:hover,
+:root[data-ui-style='coda'] .now-playing-quality-button[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+}
+:root[data-ui-style='coda'] .now-playing-quality-button > span:first-child {
+  color: rgba(255, 255, 255, 0.60);
+  font-size: 10px;
+}
+
+/* Coda 纯白极简 5 键播控（无沉重红球底） */
+:root[data-ui-style='coda'] .transport-controls {
+  gap: 18px;
+  margin-top: 2px;
+}
+:root[data-ui-style='coda'] .transport-button {
+  color: rgba(255, 255, 255, 0.82);
+  width: 44px;
+  height: 44px;
+}
+:root[data-ui-style='coda'] .transport-button:hover:not(:disabled) {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+}
+:root[data-ui-style='coda'] .transport-button-primary {
+  width: 54px;
+  height: 54px;
+  border: 0 !important;
+  background: rgba(255, 255, 255, 0.14) !important;
+  color: #ffffff !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+:root[data-ui-style='coda'] .transport-button-primary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22) !important;
+  transform: scale(1.06);
+}
+:root[data-ui-style='coda'] .transport-mode-button.is-active {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+/* Coda 右侧整面景深歌词墙 */
+:root[data-ui-style='coda'] .now-playing-lyrics {
+  height: 82%;
+  align-items: flex-start;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics-toolbar {
+  justify-content: flex-start;
+  top: -36px;
+  opacity: 0.42;
+  transition: opacity 200ms ease;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics:hover .now-playing-lyrics-toolbar,
+:root[data-ui-style='coda'] .now-playing-lyrics-toolbar:focus-within {
+  opacity: 1;
+}
+:root[data-ui-style='coda'] .lyrics-match-trigger {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  padding: 0 12px;
+  font-size: 11px;
+}
+:root[data-ui-style='coda'] .lyrics-match-trigger:hover {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .now-playing-lyrics-lines {
+  gap: clamp(24px, 3.4vh, 38px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 82%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 82%, transparent 100%);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line {
+  text-align: left;
+  font-size: clamp(24px, 2.4vw, 35px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.88);
+  transform-origin: left center;
+  transition: transform 380ms var(--mb-ease-spring), opacity 340ms ease, filter 360ms ease, color 260ms ease;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line.active {
+  color: #ffffff;
+  font-size: clamp(26px, 2.65vw, 39px);
+  font-weight: 780;
+  opacity: 1;
+  filter: blur(0);
+  transform: scale(1.03) translateX(4px);
+  text-shadow: 0 4px 24px rgba(255, 255, 255, 0.22);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line[data-line-distance='1'] {
+  opacity: 0.48;
+  filter: blur(0.8px);
+  transform: scale(0.985);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line[data-line-distance='2'] {
+  opacity: 0.28;
+  filter: blur(1.8px);
+  transform: scale(0.97);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line[data-line-distance='3'] {
+  opacity: 0.18;
+  filter: blur(2.8px);
+  transform: scale(0.955);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line:is([data-line-distance='4'], [data-line-distance='5'], .lyrics-line-far) {
+  opacity: 0.10;
+  filter: blur(4px);
+  transform: scale(0.94);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-lines:hover .lyrics-line:not(.active) {
+  filter: blur(0);
+  opacity: 0.72;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line:hover {
+  opacity: 1 !important;
+  color: #ffffff;
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line small {
+  color: rgba(255, 255, 255, 0.62);
+}
+:root[data-ui-style='coda'] .now-playing-lyrics .lyrics-line.active small {
+  color: rgba(255, 255, 255, 0.84);
+}
+
+/* ---------- 6. CODA 主页横滑货架、圆形操作钮与全幅照片墙适配 ---------- */
+:root[data-ui-style='coda'] .apple-shelf-wrap {
+  display: block;
+  position: relative;
+}
+:root[data-ui-style='coda'] .home-view .home-cover-wall {
+  display: grid;
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: 176px;
+  gap: 18px;
+  overflow-x: auto;
+  overflow-y: visible;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  padding: 4px 0 8px;
+  scrollbar-width: none;
+}
+:root[data-ui-style='coda'] .home-view .home-cover-wall::-webkit-scrollbar {
+  display: none;
+}
+:root[data-ui-style='coda'] .home-view .home-cover-card {
+  scroll-snap-align: start;
+}
+:root[data-ui-style='coda'] .home-view .home-cover-card .home-cover-frame {
+  border-radius: 12px;
+  overflow: hidden;
+  aspect-ratio: 1;
+  background: var(--mb-glass-clear);
+}
+:root[data-ui-style='coda'] .home-view .home-cover-card .home-cover-play {
+  right: 9px;
+  bottom: 9px;
+  width: 34px;
+  height: 34px;
+  background: rgba(255, 255, 255, 0.90);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #141418;
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .home-view .home-cover-card .home-cover-play {
+  background: rgba(24, 24, 30, 0.84);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+:root[data-ui-style='coda'] .apple-shelf-chevron {
+  position: absolute;
+  top: calc(50% - 26px);
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 46px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--mb-glass-border);
+  background: var(--mb-glass-strong);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--mb-text-primary);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 160ms ease, background-color 140ms ease, transform 150ms var(--mb-ease-spring);
+}
+:root[data-ui-style='coda'] .apple-shelf-chevron.is-prev { left: -10px; }
+:root[data-ui-style='coda'] .apple-shelf-chevron.is-next { right: -10px; }
+:root[data-ui-style='coda'] .apple-shelf-wrap:hover .apple-shelf-chevron,
+:root[data-ui-style='coda'] .apple-shelf-chevron:focus-visible { opacity: 1; }
+:root[data-ui-style='coda'] .home-recent-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 4px 20px;
+}
+
+:root[data-ui-style='coda'] .apple-playlist-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+:root[data-ui-style='coda'] .apple-circle-action {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  font-size: 14px;
+}
+
+/* Coda 全幅本地照片墙铺满滚动区 */
+:root[data-ui-style='coda'] .content-scroll:has(.local-album-browser.is-mosaic-active) {
+  overflow: hidden;
+  padding-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+:root[data-ui-style='coda'] .local-library-view:has(.local-album-browser.is-mosaic-active) {
+  width: 100% !important;
+  max-width: none !important;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 !important;
+  margin: 0 !important;
+}
+:root[data-ui-style='coda'] .local-album-browser.is-mosaic-active,
+:root[data-ui-style='coda'] .local-album-browser.is-mosaic-active > .local-album-gallery {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+:root[data-ui-style='coda'] .local-album-browser.is-mosaic-active .local-album-quick-filters {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 12px 20px 10px;
+  border-bottom: 1px solid var(--mb-divider);
+  background: color-mix(in srgb, var(--mb-bg-deep) 92%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  z-index: 6;
+}
+:root[data-ui-style='coda'] .local-album-browser.is-mosaic-active .local-album-background-status {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 4px 20px;
+  min-height: 26px;
+  font-size: 11px;
+  background: var(--mb-bg-deep);
+  border-bottom: 1px solid var(--mb-divider);
+}
+:root[data-ui-style='coda'] .local-library-view .quick-filter-chip {
+  min-height: 28px;
+  min-width: 0;
+  padding: 4px 11px;
+  background: var(--mb-glass-clear);
+  border-color: var(--mb-glass-border);
+  color: var(--mb-text-secondary);
+}
+:root[data-ui-style='coda'] .local-library-view .quick-filter-chip:hover {
+  background: rgba(20, 20, 24, 0.08);
+  color: var(--mb-text-primary);
+}
+:root[data-ui-style='coda'][data-theme='dark'] .local-library-view .quick-filter-chip:hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+:root[data-ui-style='coda'] .local-library-view .quick-filter-chip.is-active {
+  border-color: color-mix(in srgb, var(--mb-accent) 52%, transparent);
+  background: var(--mb-accent-soft);
+  color: var(--mb-accent);
+  font-weight: 600;
+}
+

@@ -22,7 +22,7 @@ const emit = defineEmits<{
 }>()
 
 const appearance = inject(appearanceKey, undefined)
-const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 const dailyShelf = ref<HTMLElement | null>(null)
 const visibleDailyTracks = computed(() => isAppleStyle.value ? props.tracks.slice(0, 15) : props.tracks.slice(0, 5))
 

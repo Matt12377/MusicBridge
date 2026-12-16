@@ -51,7 +51,7 @@ const emit = defineEmits<{
 const root = ref<HTMLElement | null>(null), searchInput = ref<HTMLInputElement | null>(null)
 const grid = ref<{ focusAlbum(albumId: string): boolean; refresh(): void } | null>(null), detail = ref<InstanceType<typeof LocalAlbumDetail> | null>(null)
 const appearance = inject(appearanceKey, undefined)
-const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 const appleWallMode = ref<'mosaic' | 'grid'>('mosaic')
 const foldEditions = ref(true)
 const useAppleMosaic = computed(() => isAppleStyle.value && !props.showControls && appleWallMode.value === 'mosaic')

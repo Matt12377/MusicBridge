@@ -34,7 +34,7 @@ const emit = defineEmits<{
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
 const corrections = useCorrections()
-const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 
 const activeChannel = computed(() =>
   props.playlist?.channel ?? MOUSA_LOCAL_CHANNELS.find(c => c.id === props.channelId) ?? MOUSA_LOCAL_CHANNELS[0]!,

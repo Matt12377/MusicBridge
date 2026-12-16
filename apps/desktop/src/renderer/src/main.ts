@@ -11,7 +11,8 @@ import './open-library.css'
 import './interaction-motion.css'
 import './settings-design.css'
 import './tri-style-themes.css'
-import { APPEARANCE_STORAGE_KEY, appearanceKey, createAppearancePreference } from './appearance.js'
+import './coda-polish.css'
+import { APPEARANCE_STORAGE_KEY, appearanceKey, createAppearancePreference, type UiStyle } from './appearance.js'
 
 async function mountPreparedApp(): Promise<void> {
   // 先显示原界面；业务首读由App内的同次启动回执放行。
@@ -91,8 +92,17 @@ async function mountPreparedApp(): Promise<void> {
   document.addEventListener('pointermove', onSpotlightMove, { passive: true })
   document.addEventListener('pointerleave', onSpotlightLeave, { passive: true })
 
-  let currentUiStyle: 'classic' | 'apple' | 'suno' = 'classic'
-  const syncNativeTitlebar = (theme: 'light' | 'dark', uiStyle: 'classic' | 'apple' | 'suno') => {
+  const CODA_REFRESH_FLAG = 'musicbridge.codaVisualRefreshV1'
+  try {
+    if (!window.localStorage.getItem(CODA_REFRESH_FLAG)) {
+      window.localStorage.setItem('musicbridge.uiStyle', 'coda')
+      window.localStorage.setItem(APPEARANCE_STORAGE_KEY, 'light')
+      window.localStorage.setItem(CODA_REFRESH_FLAG, '1')
+    }
+  } catch { /* 忽略受限存储环境 */ }
+
+  let currentUiStyle: UiStyle = 'classic'
+  const syncNativeTitlebar = (theme: 'light' | 'dark', uiStyle: UiStyle) => {
     const nativeTheme = uiStyle === 'suno' || uiStyle === 'apple' ? 'dark' : theme
     void window.musicBridge.setAppearanceTheme(nativeTheme).catch(() => { /* 原生标题栏不可用不阻断内容主题。 */ })
   }

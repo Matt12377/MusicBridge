@@ -11,6 +11,7 @@ import { localAlbumTrackPresentation } from '../../../composables/application/lo
 import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
 import { localAlbumDetailBadges, localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
+import { extractArtworkPalette } from '../../../composables/artworkPalette.js'
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
@@ -74,7 +75,19 @@ function editionPillLabel(edition: FoldedAlbumEditionRef): string {
   return parts.join(' · ')
 }
 
-watch(() => [props.artwork?.dataUrl, props.artwork?.status], () => { imageFailed.value = false })
+const albumTintRgb = ref<string>('')
+let tintSeq = 0
+watch(() => [props.artwork?.dataUrl, props.artwork?.status] as const, ([url]) => {
+  imageFailed.value = false
+  const token = ++tintSeq
+  if (!url) {
+    albumTintRgb.value = ''
+    return
+  }
+  void extractArtworkPalette(url).then(p => {
+    if (token === tintSeq) albumTintRgb.value = p.accentRgb
+  })
+}, { immediate: true })
 function requestPlayback(action: 'play' | 'queue' | 'play-next', trackId: string | undefined): void {
   if (!trackId || !playableTrackIds.value.has(trackId)) return
   if (action === 'play') emit('play', trackId)
@@ -179,7 +192,13 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
 </script>
 
 <template>
-  <section class="roon-album-detail-view local-album-detail" aria-labelledby="local-album-detail-heading" @keydown.esc.stop.prevent="emit('back')">
+  <section
+    class="roon-album-detail-view local-album-detail"
+    :data-has-tint="albumTintRgb ? 'true' : undefined"
+    :style="albumTintRgb ? { '--album-tint-rgb': albumTintRgb } : undefined"
+    aria-labelledby="local-album-detail-heading"
+    @keydown.esc.stop.prevent="emit('back')"
+  >
     <button type="button" class="back-link" @click="emit('back')"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ props.backLabel }}</button>
     <div class="roon-album-detail-hero">
       <div class="local-album-detail-cover">

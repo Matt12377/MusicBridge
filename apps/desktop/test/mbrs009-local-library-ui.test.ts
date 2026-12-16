@@ -27,6 +27,7 @@ import * as mosaicArtworkStore from '../src/renderer/src/components/library/loca
 import * as appearanceModule from '../src/renderer/src/appearance.js'
 import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import * as manualCorrections from '../src/renderer/src/manual-corrections.js'
+import * as artworkPalette from '../src/renderer/src/composables/artworkPalette.js'
 import * as useAudioEngineModule from '../src/renderer/src/composables/useAudioEngine.js'
 import * as useAcousticsModule from '../src/renderer/src/composables/useAcoustics.js'
 import * as gridWindow from '../src/renderer/src/composables/useGridWindow.js'
@@ -99,6 +100,7 @@ async function mounted(t: test.TestContext, file: string, initial: Record<string
       if (name.endsWith('/appearance.js')) return appearanceModule
       if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       if (name.endsWith('/manual-corrections.js')) return manualCorrections
+      if (name.endsWith('/artworkPalette.js')) return artworkPalette
       if (name.endsWith('/useAudioEngine.js')) return useAudioEngineModule
       if (name.endsWith('/useAcoustics.js')) return useAcousticsModule
       if (name === './mosaicLayout.js' && path.dirname(filename) === path.join(componentRoot, 'library/local-browser')) return mosaicLayout

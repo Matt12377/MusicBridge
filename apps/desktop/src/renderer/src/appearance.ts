@@ -1,12 +1,12 @@
 import { readonly, ref, type InjectionKey } from 'vue'
 
 export type AppearanceTheme = 'light' | 'dark'
-export type UiStyle = 'classic' | 'apple' | 'suno'
+export type UiStyle = 'classic' | 'apple' | 'suno' | 'coda'
 export const APPEARANCE_STORAGE_KEY = 'musicbridge.appearanceTheme'
 export const UI_STYLE_STORAGE_KEY = 'musicbridge.uiStyle'
 
 function parseUiStyle(value: string | null | undefined): UiStyle {
-  if (value === 'apple' || value === 'suno') return value
+  if (value === 'apple' || value === 'suno' || value === 'coda') return value
   return 'classic'
 }
 
@@ -38,7 +38,7 @@ export function createAppearancePreference(deps: {
       try { deps.write(value) } catch { /* 存储不可写仍允许本次会话切换。 */ }
     },
     selectStyle(value: UiStyle) {
-      if ((value !== 'classic' && value !== 'apple' && value !== 'suno') || value === style.value) return
+      if ((value !== 'classic' && value !== 'apple' && value !== 'suno' && value !== 'coda') || value === style.value) return
       style.value = value
       deps.applyStyle?.(value, theme.value)
       try { deps.writeStyle?.(value) } catch { /* 存储不可写仍允许本次会话切换。 */ }

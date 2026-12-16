@@ -100,7 +100,10 @@ const virtualViewportHeight = ref(620)
 const VIRTUALIZATION_THRESHOLD = 200
 const TRACK_ROW_HEIGHT = 84
 const APPLE_TRACK_ROW_HEIGHT = 52
-const readIsAppleStyle = (): boolean => typeof document !== 'undefined' && document.documentElement?.dataset?.uiStyle === 'apple'
+const readIsAppleStyle = (): boolean => {
+  const s = typeof document !== 'undefined' ? document.documentElement?.dataset?.uiStyle : undefined
+  return s === 'apple' || s === 'coda'
+}
 const isAppleStyle = ref(readIsAppleStyle())
 const effectiveRowHeight = computed(() => (isAppleStyle.value && !props.rangeWindow ? APPLE_TRACK_ROW_HEIGHT : TRACK_ROW_HEIGHT))
 let styleObserver: MutationObserver | undefined

@@ -9,6 +9,7 @@ const props = defineProps<{
 const appearance = inject(appearanceKey, undefined)
 
 const options: readonly { value: UiStyle; short: string; label: string; dot: string }[] = [
+  { value: 'coda', short: 'Coda', label: 'Coda 清爽留白风格', dot: '#18181b' },
   { value: 'classic', short: '原版', label: '原版 Mousa 风格', dot: '#a8577b' },
   { value: 'apple', short: 'Apple', label: 'Apple Music 风格', dot: '#fa233b' },
   { value: 'suno', short: 'Suno', label: 'Suno Studio 风格', dot: '#ff6b2b' },
@@ -78,7 +79,7 @@ function cycleStyle(): void {
 .ui-style-segmented {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 3px;
   border-radius: 12px;
   border: 1px solid var(--mb-glass-border, rgba(255, 255, 255, 0.24));
@@ -90,7 +91,7 @@ function cycleStyle(): void {
   top: 3px;
   bottom: 3px;
   left: 3px;
-  width: calc((100% - 6px) / 3);
+  width: calc((100% - 6px) / 4);
   border-radius: 9px;
   background: var(--mb-glass-strong, rgba(255, 255, 255, 0.82));
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);

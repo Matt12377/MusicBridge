@@ -31,8 +31,8 @@ test('本地存储不可用时仍能切换，异常不会阻断应用启动', ()
   assert.equal(pref.theme.value, 'dark')
 })
 
-test('界面风格默认原版，支持切换并持久化 apple 与 suno，非法值回退 classic', () => {
-  for (const [stored, expected] of [[null, 'classic'], ['classic', 'classic'], ['apple', 'apple'], ['suno', 'suno'], ['neon', 'classic']]) {
+test('界面风格默认原版，支持切换并持久化 coda、apple 与 suno，非法值回退 classic', () => {
+  for (const [stored, expected] of [[null, 'classic'], ['classic', 'classic'], ['coda', 'coda'], ['apple', 'apple'], ['suno', 'suno'], ['neon', 'classic']]) {
     const applied: string[] = []
     const pref = createAppearancePreference({
       read: () => 'light',

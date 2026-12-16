@@ -38,7 +38,7 @@ const emit = defineEmits<{
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
 const corrections = useCorrections()
-const isAppleStyle = computed(() => appearance?.style.value === 'apple')
+const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 
 const heroMosaicSrcs = computed<string[]>(() => {
   const items = props.page.items

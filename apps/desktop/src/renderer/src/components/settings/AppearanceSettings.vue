@@ -3,6 +3,7 @@ import { inject } from 'vue'
 import { appearanceKey, type UiStyle } from '../../appearance.js'
 const appearance = inject(appearanceKey)!
 const styleOptions: readonly { value: UiStyle; title: string; note: string }[] = [
+  { value: 'coda', title: 'Coda 清爽留白', note: '日常清爽浅色留白、液态玻璃悬浮底栏，全屏播放页切换深邃封面流体光幕' },
   { value: 'classic', title: '原版 Mousa', note: '保持当前柔和磨砂与经典布局原样不动' },
   { value: 'apple', title: 'Apple Music', note: 'Apple 黑极简深色工作台、紧致窄侧栏与原生横滑主页' },
   { value: 'suno', title: 'Suno Studio', note: '烟熏曜石透明水滴菜单、母带级波形、星云舞台与 3D 视差卡片' },
@@ -30,7 +31,7 @@ const styleOptions: readonly { value: UiStyle; title: string; note: string }[] =
       </label>
     </fieldset>
     <p id="appearance-description" class="muted-copy">
-      {{ appearance.style.value === 'suno' ? 'Suno Studio 风格默认锁定曜石深色光影；此选项将在切换回原版时自动生效。' : appearance.style.value === 'apple' ? 'Apple Music 风格锁定纯正 Apple 深色背景，播放时保持主页静谧黑底不变。' : '切换立即生效，并记住你的选择。两种主题都会随当前音乐封面变化，暂停时保留背景。' }}
+      {{ appearance.style.value === 'coda' ? 'Coda 风格默认浅色留白，也可切换深色静谧底色；进入全屏播放页时自动呈现深邃封面流体光幕。' : appearance.style.value === 'suno' ? 'Suno Studio 风格默认锁定曜石深色光影；此选项将在切换回原版时自动生效。' : appearance.style.value === 'apple' ? 'Apple Music 风格锁定纯正 Apple 深色背景，播放时保持主页静谧黑底不变。' : '切换立即生效，并记住你的选择。两种主题都会随当前音乐封面变化，暂停时保留背景。' }}
     </p>
   </article>
 </template>

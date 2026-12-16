@@ -95,7 +95,7 @@ onUnmounted(() => { if (artistTimer !== undefined) clearTimeout(artistTimer); pr
           <button v-if="selected[relation].hasMore" type="button" class="text-button catalog-more" :disabled="selected[relation].loading" @click="model.readDetailSection(relation, true)">加载更多专辑</button>
         </section>
       </template>
-      <section class="catalog-result-section">
+      <section class="catalog-result-section" :class="{ 'catalog-artist-tracks': localDetail }">
         <div class="catalog-section-heading"><h3>{{ localDetail ? '参与歌曲' : '歌曲' }}</h3><span v-if="selected.tracks.total !== undefined">{{ selected.tracks.total }} 首</span></div>
         <p v-if="selected.tracks.error && !selected.tracks.items.length" class="catalog-source-error">{{ selected.tracks.error }} <button type="button" class="text-button" @click="model.readDetailSection('tracks')">重试</button></p>
         <p v-if="selected.tracks.preparing" role="status" class="catalog-section-status">{{ model.preparationMessage }}</p>
