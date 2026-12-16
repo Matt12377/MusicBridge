@@ -867,7 +867,7 @@
 :root[data-ui-style='coda'] .now-playing-lyrics-toolbar {
   justify-content: flex-start;
   top: -36px;
-  opacity: 0.42;
+  opacity: 0.86;
   transition: opacity 200ms ease;
 }
 :root[data-ui-style='coda'] .now-playing-lyrics:hover .now-playing-lyrics-toolbar,

@@ -14,6 +14,15 @@ import { audioQualityDetails, playbackSourceLabel } from './player/details.js'
 import { roonQueueContextStatus } from '../roon-queue-context-status.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../mousa-heart-context.js'
 import { useAudioEngine } from '../composables/useAudioEngine.js'
+import {
+  buildLyricsOffsetKey,
+  findActiveLyricsLineIndex,
+  formatLyricsOffsetLabel,
+  isSynchronizedLyricsSnapshot,
+  LYRICS_OFFSET_STEP_MS,
+  readTrackLyricsOffsetMs,
+  writeTrackLyricsOffsetMs,
+} from '../lyrics-offset.js'
 
 const props = defineProps<{
   currentTrack?: TrackSummary
@@ -103,6 +112,44 @@ function onArtStagePointerLeave(): void {
 const qualityDetailsOpen = ref(false)
 const contextStatus = computed(() => roonQueueContextStatus(props.playbackState?.queue.context))
 const lyricsMatchOpen = ref(false)
+const currentLyricsOffsetKey = computed(() => (
+  buildLyricsOffsetKey(props.currentTrack, props.playbackState?.local?.local_track_id)
+))
+const lyricsOffsetMs = ref<number>(
+  readTrackLyricsOffsetMs(typeof window !== 'undefined' ? window.localStorage : null, currentLyricsOffsetKey.value),
+)
+const canAdjustLyricsOffset = computed(() => isSynchronizedLyricsSnapshot(props.lyricsSnapshot))
+const formattedLyricsOffset = computed(() => formatLyricsOffsetLabel(lyricsOffsetMs.value))
+function nudgeLyricsOffset(deltaMs: number): void {
+  lyricsOffsetMs.value = writeTrackLyricsOffsetMs(
+    typeof window !== 'undefined' ? window.localStorage : null,
+    currentLyricsOffsetKey.value,
+    lyricsOffsetMs.value + deltaMs,
+  )
+}
+function resetLyricsOffset(): void {
+  if (lyricsOffsetMs.value === 0) return
+  lyricsOffsetMs.value = writeTrackLyricsOffsetMs(
+    typeof window !== 'undefined' ? window.localStorage : null,
+    currentLyricsOffsetKey.value,
+    0,
+  )
+}
+const effectiveLyricsLineIndex = computed<number>(() => {
+  if (lyricsOffsetMs.value === 0 || !canAdjustLyricsOffset.value) {
+    return props.lyricsSnapshot.activeLineIndex
+  }
+  return findActiveLyricsLineIndex(props.lyricsSnapshot.lines, progressMs.value + lyricsOffsetMs.value)
+})
+const displayedLyricsSnapshot = computed<LyricsSnapshot>(() => {
+  if (effectiveLyricsLineIndex.value === props.lyricsSnapshot.activeLineIndex) {
+    return props.lyricsSnapshot
+  }
+  return {
+    ...props.lyricsSnapshot,
+    activeLineIndex: effectiveLyricsLineIndex.value,
+  }
+})
 const playbackQualityIdentity = computed(() => [
   props.currentTrack?.id ?? '',
   props.playbackState?.actualQuality ?? '',
@@ -164,6 +211,9 @@ function startProgressInterpolation(): void {
 }
 watch(() => [props.clockIdentity, props.currentTrack?.id, props.playbackState?.selectedZoneId, props.playbackState?.positionMs, props.playbackState?.state], startProgressInterpolation)
 watch(() => props.currentTrack?.id, () => { lyricsMatchOpen.value = false })
+watch(currentLyricsOffsetKey, key => {
+  lyricsOffsetMs.value = readTrackLyricsOffsetMs(typeof window !== 'undefined' ? window.localStorage : null, key)
+})
 watch(playbackQualityIdentity, () => {
   qualityDetailsOpen.value = false
 })
@@ -315,7 +365,12 @@ const actualQualityDetail = computed(() => {
       </div>
 
       <div class="now-playing-lyrics" aria-label="歌词滚动区域">
-        <div v-if="props.playbackSource==='local_file' || props.lyricsSnapshot.source || props.localLyricsMatchState.status !== 'hidden'" class="now-playing-lyrics-toolbar">
+        <div v-if="canAdjustLyricsOffset || props.playbackSource==='local_file' || props.lyricsSnapshot.source || props.localLyricsMatchState.status !== 'hidden'" class="now-playing-lyrics-toolbar">
+          <div v-if="canAdjustLyricsOffset" class="lyrics-offset-group" role="group" aria-label="歌词进度微调">
+            <button type="button" class="lyrics-offset-btn" title="歌词延后 0.5 秒" aria-label="歌词延后 0.5 秒" @click="nudgeLyricsOffset(-LYRICS_OFFSET_STEP_MS)">-0.5s</button>
+            <button type="button" class="lyrics-offset-reset" :class="{ 'is-active': lyricsOffsetMs !== 0 }" :title="lyricsOffsetMs === 0 ? '按当前歌曲微调歌词进度' : '点击恢复默认同步'" aria-label="重置当前歌曲歌词时间偏移" @click="resetLyricsOffset">{{ formattedLyricsOffset }}</button>
+            <button type="button" class="lyrics-offset-btn" title="歌词提前 0.5 秒" aria-label="歌词提前 0.5 秒" @click="nudgeLyricsOffset(LYRICS_OFFSET_STEP_MS)">+0.5s</button>
+          </div>
           <button v-if="corrections && props.playbackSource==='local_file' && currentTrack" class="lyrics-match-trigger" type="button" @click="corrections.open('lyrics',playbackState?.local?.local_track_id || currentTrack.id)">匹配/更换歌词</button>
           <button v-if="corrections && props.playbackSource==='local_file' && currentTrack" class="lyrics-match-trigger" type="button" @click="corrections.reveal(playbackState?.local?.local_track_id || currentTrack.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
           <span v-if="props.lyricsSnapshot.source === 'roon-display'" class="lyrics-source-label">歌词来源：Roon Web Display</span>
@@ -329,7 +384,7 @@ const actualQualityDetail = computed(() => {
             @click="lyricsMatchOpen = true"
           >{{ props.localLyricsMatchState.status === 'needs-choice' ? '选择匹配歌词' : '歌词匹配' }}</button>
         </div>
-        <LyricsLines :snapshot="props.lyricsSnapshot" :track-id="props.currentTrack?.id" class="now-playing-lyrics-lines" />
+        <LyricsLines :snapshot="displayedLyricsSnapshot" :track-id="props.currentTrack?.id" class="now-playing-lyrics-lines" />
       </div>
     </div>
 
@@ -354,4 +409,68 @@ const actualQualityDetail = computed(() => {
 .transport-mode-button { position: relative; opacity: .68; }
 .transport-mode-button.is-active { opacity: 1; color: var(--mb-accent); }
 .transport-repeat-one { position: absolute; top: 6px; right: 6px; font-size: 9px; font-weight: 800; line-height: 1; }
+.lyrics-offset-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mb-surface-strong, rgba(255, 255, 255, 0.12)) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--mb-border, rgba(255, 255, 255, 0.20)) 90%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.lyrics-offset-btn,
+.lyrics-offset-reset {
+  border: 0;
+  background: transparent;
+  color: var(--mb-ink, rgba(255, 255, 255, 0.90));
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.2;
+  transition: background-color 150ms ease, color 150ms ease, transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.lyrics-offset-btn:hover,
+.lyrics-offset-reset:hover {
+  background: color-mix(in srgb, var(--mb-ink, #ffffff) 12%, transparent);
+}
+.lyrics-offset-btn:active,
+.lyrics-offset-reset:active {
+  transform: scale(0.95);
+}
+.lyrics-offset-reset {
+  opacity: 0.78;
+  padding: 4px 8px;
+}
+.lyrics-offset-reset.is-active {
+  opacity: 1;
+  color: #ffffff;
+  background: var(--mb-accent, #fa233b);
+}
+:global(:root[data-ui-style='coda']) .lyrics-offset-group,
+:global(:root[data-ui-style='apple']) .lyrics-offset-group,
+:global(:root[data-ui-style='suno']) .lyrics-offset-group {
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+:global(:root[data-ui-style='coda']) .lyrics-offset-btn,
+:global(:root[data-ui-style='coda']) .lyrics-offset-reset,
+:global(:root[data-ui-style='apple']) .lyrics-offset-btn,
+:global(:root[data-ui-style='apple']) .lyrics-offset-reset,
+:global(:root[data-ui-style='suno']) .lyrics-offset-btn,
+:global(:root[data-ui-style='suno']) .lyrics-offset-reset {
+  color: rgba(255, 255, 255, 0.90);
+}
+:global(:root[data-ui-style='coda']) .lyrics-offset-btn:hover,
+:global(:root[data-ui-style='coda']) .lyrics-offset-reset:hover,
+:global(:root[data-ui-style='apple']) .lyrics-offset-btn:hover,
+:global(:root[data-ui-style='apple']) .lyrics-offset-reset:hover,
+:global(:root[data-ui-style='suno']) .lyrics-offset-btn:hover,
+:global(:root[data-ui-style='suno']) .lyrics-offset-reset:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
 </style>
