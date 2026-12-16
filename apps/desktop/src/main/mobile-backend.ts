@@ -153,22 +153,30 @@ export function createMobileBackend(options: {
     auth: boundAuth,
     port: options.roonRemotePort,
     async qualify(principal, selections, signal) {
-      const items: { source: 'local' | 'netease'; trackId: string; contentRevision?: string }[] = [];
-      for (const selection of selections) {
-        if (signal.aborted) throw new MobileServiceError(503, 'BUSY');
-        const local = selection.source === 'local';
-        const remote = !local && contentPort ? await contentPort.track(principal, selection.trackId, signal) : null;
-        const item = local ? await catalog.getTrack(selection.trackId, principal, { signal }) : remote?.track;
-        if (remote) await remote.beforeSend();
-        if (!item || item.id !== selection.trackId || item.versionId !== selection.versionId
-            || item.contentRevision !== selection.contentRevision || item.source !== selection.source || item.availability !== 'available') {
-          throw new MobileServiceError(409, 'SOURCE_CHANGED');
+      const results = new Array<{ source: 'local' | 'netease'; trackId: string; contentRevision?: string }>(selections.length);
+      let cursor = 0;
+      const concurrency = Math.min(4, selections.length);
+      const worker = async (): Promise<void> => {
+        while (true) {
+          const index = cursor++;
+          if (index >= selections.length) return;
+          if (signal.aborted) throw new MobileServiceError(503, 'BUSY');
+          const selection = selections[index]!;
+          const local = selection.source === 'local';
+          const remote = !local && contentPort ? await contentPort.track(principal, selection.trackId, signal) : null;
+          const item = local ? await catalog.getTrack(selection.trackId, principal, { signal }) : remote?.track;
+          if (remote) await remote.beforeSend();
+          if (!item || item.id !== selection.trackId || item.versionId !== selection.versionId
+              || item.contentRevision !== selection.contentRevision || item.source !== selection.source || item.availability !== 'available') {
+            throw new MobileServiceError(409, 'SOURCE_CHANGED');
+          }
+          const id = local ? item.id.split(':')[2] : item.id.split(':').at(-1);
+          if (!id) throw new MobileServiceError(400, 'INVALID_REQUEST');
+          results[index] = { source: selection.source, trackId: id, ...(local ? { contentRevision: item.contentRevision } : {}) };
         }
-        const id = local ? item.id.split(':')[2] : item.id.split(':').at(-1);
-        if (!id) throw new MobileServiceError(400, 'INVALID_REQUEST');
-        items.push({ source: selection.source, trackId: id, ...(local ? { contentRevision: item.contentRevision } : {}) });
-      }
-      return items;
+      };
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      return results;
     },
     assertCurrent: current,
   }) : undefined;

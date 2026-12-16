@@ -1713,3 +1713,150 @@ test('UPnP 整曲预缓存 (full_cache) 全速灌流、曲中零断流切换发�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('UPnP mid-PLAYING track switch clears NextURI & sends Stop before SetAVTransportURI (even on strict N200 renderer)', async () => {
+  const { networkInterfaces } = await import('node:os');
+  let lanIp: string | null = null;
+  for (const addrs of Object.values(networkInterfaces())) {
+    for (const a of addrs ?? []) {
+      if (a.family === 'IPv4' && !a.internal && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/u.test(a.address)) {
+        lanIp = a.address;
+        break;
+      }
+    }
+    if (lanIp) break;
+  }
+  if (!lanIp) return;
+
+  const dir = makeTmpDir('mousa-upnp-switch-');
+  const soapLog: string[] = [];
+  let state: 'STOPPED' | 'PLAYING' = 'STOPPED';
+  let curUri = '';
+  let nextUri = '';
+
+  const upnpServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const action = String(req.headers.soapaction ?? '').split('#')[1]?.replace(/"/gu, '') ?? 'Unknown';
+      if (action !== 'GetTransportInfo' && action !== 'GetPositionInfo') {
+        soapLog.push(action);
+      }
+      // Strict Aurender N200 rule: reject SetAVTransportURI if transport is still PLAYING!
+      if (action === 'SetAVTransportURI' && state === 'PLAYING') {
+        res.writeHead(500, { 'Content-Type': 'text/xml; charset="utf-8"' });
+        res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultstring>UPnPError 701 Transition not available</faultstring></s:Fault></s:Body></s:Envelope>');
+        return;
+      }
+      if (action === 'Stop') {
+        state = 'STOPPED';
+      } else if (action === 'SetAVTransportURI') {
+        const m = body.match(/<CurrentURI>([^<]*)<\/CurrentURI>/u);
+        if (m) curUri = m[1]!;
+      } else if (action === 'SetNextAVTransportURI') {
+        const m = body.match(/<NextURI>([^<]*)<\/NextURI>/u);
+        nextUri = m ? m[1]! : '';
+      } else if (action === 'Play') {
+        state = 'PLAYING';
+      }
+      res.writeHead(200, { 'Content-Type': 'text/xml; charset="utf-8"' });
+      if (action === 'GetTransportInfo') {
+        res.end(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>${state}</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus></u:GetTransportInfoResponse></s:Body></s:Envelope>`);
+      } else if (action === 'GetPositionInfo') {
+        res.end(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>00:03:00</TrackDuration><RelTime>00:00:25</RelTime><TrackURI>${curUri}</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>`);
+      } else {
+        res.end('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><OK/></s:Body></s:Envelope>');
+      }
+    });
+  });
+
+  await new Promise<void>((r) => upnpServer.listen(0, lanIp!, () => r()));
+  const upnpPort = (upnpServer.address() as { port: number }).port;
+  const logger = createLogger('error');
+  const store = new AudioDspStore(path.join(dir, 'store'));
+  store.upsertManualUpnpDevice({
+    udn: 'uuid:n200-strict-switch',
+    friendlyName: 'Strict N200',
+    manufacturer: 'Aurender',
+    modelName: 'N200',
+    host: lanIp,
+    port: upnpPort,
+    locationUrl: `http://${lanIp}:${upnpPort}/desc.xml`,
+    avTransportControlUrl: `http://${lanIp}:${upnpPort}/avt`,
+    renderingControlUrl: null,
+    supportsGapless: true,
+    supportsDsd: true,
+  });
+
+  const engine = new AudioEngineProcess(null, logger);
+  const upnp = new UpnpOutputAdapter(engine, store, logger);
+  try {
+    const zoneId = upnp.listUpnpDevices()[0]!.zoneId;
+    upnp.selectZone(zoneId);
+
+    // 1. Start Track A and pre-stage Track B as NextURI
+    await upnp.play({
+      mediaUrl: 'http://127.0.0.1:9999/local-a.flac',
+      formatHint: 'flac',
+      metadata: { id: 'a', title: 'Track A', artists: ['Artist A'], album: 'Album A', durationMs: 180_000 },
+    });
+    const queued = await upnp.queueNext({
+      mediaUrl: 'http://127.0.0.1:9999/local-b.flac',
+      formatHint: 'flac',
+      metadata: { id: 'b', title: 'Track B', artists: ['Artist B'], album: 'Album A', durationMs: 180_000 },
+    });
+    assert.equal(queued, true);
+    assert.ok(nextUri.length > 0, 'NextURI 应已预排');
+
+    // 2. Switch directly to Track C while PLAYING (without calling stop() first!)
+    soapLog.length = 0;
+    await upnp.play({
+      mediaUrl: 'http://127.0.0.1:9999/netease-c.flac',
+      formatHint: 'flac',
+      metadata: { id: 'c', title: 'Track C', artists: ['Artist C'], album: 'Album C', durationMs: 210_000 },
+    });
+    assert.equal(nextUri, '', '切歌前必须清空旧的 NextURI');
+    assert.deepEqual(
+      soapLog,
+      ['SetNextAVTransportURI', 'Stop', 'SetAVTransportURI', 'Play'],
+      `播中直切必须先清 NextURI 再 Stop -> SetAVTransportURI -> Play（实测 ${JSON.stringify(soapLog)}）`,
+    );
+    assert.equal(state, 'PLAYING');
+
+    // 3. Call stop() while Track D is staged -> clears NextURI + sends Stop
+    await upnp.queueNext({
+      mediaUrl: 'http://127.0.0.1:9999/netease-d.flac',
+      formatHint: 'flac',
+      metadata: { id: 'd', title: 'Track D', artists: ['Artist D'], album: 'Album C', durationMs: 210_000 },
+    });
+    soapLog.length = 0;
+    await upnp.stop();
+    assert.equal(nextUri, '', 'stop() 必须同步清空远端 NextURI');
+    assert.deepEqual(
+      soapLog,
+      ['SetNextAVTransportURI', 'Stop'],
+      `stop() 必须先清 NextURI 再 Stop（实测 ${JSON.stringify(soapLog)}）`,
+    );
+
+    // 4. Simulate renderer externally PLAYING (e.g. Aurender Conductor) -> play() auto-recovers via Stop + retry!
+    state = 'PLAYING';
+    soapLog.length = 0;
+    await upnp.play({
+      mediaUrl: 'http://127.0.0.1:9999/netease-e.flac',
+      formatHint: 'flac',
+      metadata: { id: 'e', title: 'Track E', artists: ['Artist E'], album: 'Album E', durationMs: 200_000 },
+    });
+    assert.deepEqual(
+      soapLog,
+      ['SetAVTransportURI', 'Stop', 'SetAVTransportURI', 'Play'],
+      `外部占播时应自动补 Stop 并重试切歌成功（实测 ${JSON.stringify(soapLog)}）`,
+    );
+    assert.equal(state, 'PLAYING');
+  } finally {
+    await upnp.shutdown();
+    upnpServer.closeAllConnections?.();
+    await new Promise<void>((r) => upnpServer.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

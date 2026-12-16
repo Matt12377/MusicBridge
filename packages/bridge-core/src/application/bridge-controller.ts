@@ -491,7 +491,15 @@ export class BridgeController {
   private readonly localLaneAttempts=[0,0];
   private readonly localLaneBusy=[false,false];
   private readonly localLaneQuiet:Promise<void>[]=[Promise.resolve(),Promise.resolve()];
-  private localNext: {item:QueueItem;owner:PlaybackOwner;created:number;promoted?:PlaybackOwner;work:Promise<void>;failed:boolean} | undefined;
+  private localNext: {
+    item: QueueItem;
+    owner: PlaybackOwner;
+    created: number;
+    promoted?: PlaybackOwner;
+    promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
+    work: Promise<void>;
+    failed: boolean;
+  } | undefined;
   private queueId: string = randomUUID();
   private logicalRevision = '0';
   private queueDatasetId: string | undefined;
@@ -566,7 +574,15 @@ export class BridgeController {
     quality?: QualityLevel | undefined;
     stream?: ResolvedAudioStream | undefined;
     neteaseToken?: string | undefined;
-    localNext?: { item: QueueItem; owner: PlaybackOwner; created: number; promoted?: PlaybackOwner; work: Promise<void>; failed: boolean } | undefined;
+    localNext?: {
+      item: QueueItem;
+      owner: PlaybackOwner;
+      created: number;
+      promoted?: PlaybackOwner;
+      promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
+      work: Promise<void>;
+      failed: boolean;
+    } | undefined;
   } | undefined;
   private preparationInFlight = false;
   private readonly backgroundScanPreparations = new Set<object>();
@@ -700,6 +716,46 @@ export class BridgeController {
           nextLocal.promoted = nextLocal.owner;
           nextLocal.owner.preparing = false;
           nextLocal.owner.dispatched = true;
+          const promotedLocal = nextLocal.owner.local;
+          if (promotedLocal) {
+            const promotedSid = nextLocal.promotedSession?.sessionId ?? event.toSessionId;
+            const isConfirmed = nextLocal.promotedSession?.isConfirmed ?? (() => true);
+            const isOwned = nextLocal.promotedSession?.isOwned ?? (() => true);
+            promotedLocal.isOwned = isOwned;
+            if (!promotedLocal.session) {
+              promotedLocal.session = {
+                attempt: promotedLocal.poolAttempt ?? 1,
+                sessionId: promotedSid,
+                isConfirmed,
+              };
+            }
+            if (promotedLocal.lease?.state === 'PREPARED') {
+              try { promotedLocal.lease.confirmSession(promotedLocal.session); } catch { /* ignore if already confirmed/closed */ }
+            }
+            if (!promotedLocal.timer) {
+              const port = this.dependencies.localSources;
+              const promotedOwner = nextLocal.owner;
+              promotedLocal.timer = setInterval(() => {
+                if (!this.localCurrent(promotedOwner) || promotedLocal.lease?.state === 'CLOSED') {
+                  this.loseLocal(promotedOwner);
+                  return;
+                }
+                if (!promotedLocal.session || promotedLocal.renewing || this.now() < (promotedLocal.nextRenewal ?? 0)) return;
+                promotedLocal.nextRenewal = this.now() + 30_000;
+                let step: 'source' | 'current' | 'lease' = 'source';
+                const work = (async () => {
+                  if (!await port?.revalidateLocalSource?.(promotedLocal.capture.ticketId)) throw this.cancelled();
+                  step = 'current';
+                  this.assertLocal(promotedOwner);
+                  step = 'lease';
+                  promotedLocal.lease!.renew(promotedLocal.session!);
+                })();
+                promotedLocal.renewing = work;
+                void work.catch(() => this.loseLocal(promotedOwner, step !== 'current')).finally(() => { delete promotedLocal.renewing; });
+              }, 250);
+              promotedLocal.timer.unref();
+            }
+          }
           this.owner = nextLocal.owner;
           this.activeToken = nextLocal.owner.token;
           this.localObservation = undefined;
@@ -989,15 +1045,16 @@ export class BridgeController {
       const detail = await this.dependencies.localSources.dispatch({ version: 1, id: randomUUID(),
         command: 'localCatalog.trackDetail', payload: { trackId: selected.trackId }, expectedDatasetId: dataset });
       check();
+      const allowsSegments = isAudioEngineLocalCore(target?.target.core_id);
       if (!isLocalLibraryTrackDetail(detail) || detail.track.id !== selected.trackId
-          || detail.track.segment !== null || this.queueDatasetId !== dataset
+          || (!allowsSegments && detail.track.segment !== null) || this.queueDatasetId !== dataset
           || (selected.contentRevision && selected.contentRevision !== 'lc:' + mobileLocalContentDigest(dataset, detail))) throw this.cancelled();
       const asset = detail.asset;
       const source: Extract<MBQueueLogicalSource, { kind: 'local_file' }> = {
         kind: 'local_file', edition: null, snapshot: {
           sourceKind: 'local_file', trackId: selected.trackId, assetId: asset.id, libraryRootId: asset.libraryRootId,
           sourceRootId: asset.sourceRootId, rootRevision: asset.rootRevision, fileRevision: asset.fileRevision,
-          locationRevision: asset.locationRevision, selectionRevision: detail.track.selectionRevision, segment: null,
+          locationRevision: asset.locationRevision, selectionRevision: detail.track.selectionRevision, segment: detail.track.segment,
         },
       };
       const meta = detail.metadata.effective;
@@ -1465,7 +1522,8 @@ export class BridgeController {
     this.assertLocalProtocol();
     if(item.localSelection)return item.localSelection;
     const source=item.logicalSource,target=this.dependencies.roon.captureLocalTarget?.();
-    if(source?.kind!=='local_file' || source.snapshot.segment!==null || !target?.isCurrent())throw this.cancelled();
+    const allowsSegments = isAudioEngineLocalCore(target?.target.core_id);
+    if(source?.kind!=='local_file' || (!allowsSegments && source.snapshot.segment!==null) || !target?.isCurrent())throw this.cancelled();
     return {schema_version:'1.2',request_id:randomUUID(),route:'roon_audio_input',source_kind:'local_file',local_track_id:source.snapshot.trackId,asset_id:source.snapshot.assetId,
       expected_asset_revision:source.snapshot.fileRevision,target:{...target.target},action:'PLAY_NOW'};
   }
@@ -1484,7 +1542,15 @@ export class BridgeController {
     const target=this.dependencies.roon.captureLocalTarget?.();if(!target?.isCurrent())return;
     const owner:PlaybackOwner={item,zoneId:target.target.zone_id,source:'local_file',abort:new AbortController(),preparing:true,dispatched:false};
     this.localLaneBusy[lane]=true;const attempt=++this.localLaneAttempts[lane]!;
-    const next:{item:QueueItem;owner:PlaybackOwner;created:number;promoted?:PlaybackOwner;work:Promise<void>;failed:boolean}={item,owner,created:this.now(),work:Promise.resolve(),failed:false};
+    const next:{
+      item:QueueItem;
+      owner:PlaybackOwner;
+      created:number;
+      promoted?:PlaybackOwner;
+      promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
+      work:Promise<void>;
+      failed:boolean;
+    }={item,owner,created:this.now(),work:Promise.resolve(),failed:false};
     const current=()=>next.promoted?this.owner===next.promoted && !next.promoted.abort.signal.aborted && this.queue[this.queueIndex]===item && target.isCurrent() && !!owner.local?.fence.current && port.isLocalSourceCurrent?.()===true:this.localNext===next && !owner.abort.signal.aborted && this.queue[this.queueIndex+1]===item
       && target.isCurrent() && !!owner.local?.fence.current && port.isLocalSourceCurrent?.()===true;
     this.localNext=next;
@@ -1528,6 +1594,47 @@ export class BridgeController {
             ...(segBounds.endMs !== undefined ? { segmentEndMs: segBounds.endMs } : {}),
             // Audit D02: Pass explicit candidate queueIndex + 1 so B does not compare against itself!
             preferAlbumLeveling: this.shouldPreferAlbumLeveling(nextMeta.album, this.queueIndex + 1),
+            onLocalSession: (observation) => {
+              if (observation.event === 'SESSION' || observation.event === 'PLAYING') {
+                if (observation.sessionId) {
+                  next.promotedSession = {
+                    sessionId: observation.sessionId,
+                    isConfirmed: observation.isConfirmed,
+                    isOwned: observation.isOwned,
+                  };
+                } else if (next.promotedSession) {
+                  next.promotedSession = {
+                    ...next.promotedSession,
+                    isConfirmed: observation.isConfirmed,
+                    isOwned: observation.isOwned,
+                  };
+                }
+              }
+              const activeOwner = next.promoted;
+              if (!activeOwner || this.owner !== activeOwner) return;
+              const promotedLocal = activeOwner.local;
+              if (!promotedLocal) return;
+              if (observation.event === 'OWNERSHIP_LOST') {
+                if (!activeOwner.abort.signal.aborted) promotedLocal.isOwned = observation.isOwned;
+                let definiteLoss = true;
+                if (activeOwner.localStopRequested) {
+                  try { definiteLoss = observation.isOwned() !== true; } catch { /* conservative */ }
+                }
+                this.loseLocal(activeOwner, definiteLoss);
+                return;
+              }
+              if (activeOwner.abort.signal.aborted) return;
+              promotedLocal.isOwned = observation.isOwned;
+              if (observation.event === 'PLAYING' && promotedLocal.session?.isConfirmed()) {
+                try { promotedLocal.lease?.renew(promotedLocal.session); } catch { /* ignore */ }
+                this.playbackState = 'playing';
+                this.notifyPlaybackChanged();
+              } else if (observation.event === 'PAUSED' && promotedLocal.session?.isConfirmed()) {
+                try { promotedLocal.lease?.pause(promotedLocal.session); } catch { /* ignore */ }
+                this.playbackState = 'paused';
+                this.notifyPlaybackChanged();
+              }
+            },
           };
           const ctx = {
             version: stagedVer,

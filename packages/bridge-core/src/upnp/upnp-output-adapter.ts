@@ -125,6 +125,8 @@ export class UpnpOutputAdapter implements RoonPort {
   private devices: DiscoveredUpnpRenderer[] = [];
   private selectedZoneId: string | undefined;
   private activeToken: string | undefined;
+  private activePublicUrl: string | undefined;
+  private lastKnownRendererActive = false;
   private stagedNext: StagedNextUpnpTrack | undefined;
   /** Logical playback session ID confirmed with BridgeController's local file AssetLease (preserved across stream reopens!). */
   private activeTrackSessionId: string | undefined;
@@ -518,14 +520,13 @@ export class UpnpOutputAdapter implements RoonPort {
     const device = this.getSelectedDevice();
     const prev = this.activeRequest;
     const prevGen = this.activeGeneration;
-    if (this.stagedNext) {
-      this.mediaServer.revokeStream(this.stagedNext.token);
-      this.stagedNext = undefined;
-    }
-    if (this.activeToken) {
-      this.mediaServer.revokeStream(this.activeToken);
-      this.activeToken = undefined;
-    }
+    const prevStagedToken = this.stagedNext?.token;
+    const hadStagedNext = Boolean(this.stagedNext);
+    this.stagedNext = undefined;
+    const prevToken = this.activeToken;
+    this.activeToken = undefined;
+    this.activePublicUrl = undefined;
+    const wasUsingDspStream = this.activeUseDspStream;
     this.activeTrackSessionId = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
@@ -536,11 +537,29 @@ export class UpnpOutputAdapter implements RoonPort {
     this.transportState = 'stopped';
     this.positionMs = 0;
     this.revision++;
-    this.engine.stop();
 
+    // Clear NextURI and send UPnP Stop FIRST before cutting HTTP streams so Aurender N200
+    // never treats an abrupt HTTP EOF as natural end and auto-jumps into a stale NextURI!
     if (device) {
       const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+      if (hadStagedNext) {
+        await client
+          .setNextAvTransportUri('', { title: '', artist: '', album: '', mimeType: 'audio/flac', channels: 2 })
+          .catch(() => false);
+      }
       await client.stop().catch(() => {});
+    }
+    this.lastKnownRendererActive = false;
+    if (wasUsingDspStream) {
+      await this.engine.stopAndWait(1_500).catch(() => false);
+    } else {
+      this.engine.stop();
+    }
+    if (prevStagedToken) {
+      this.mediaServer.revokeStream(prevStagedToken);
+    }
+    if (prevToken) {
+      this.mediaServer.revokeStream(prevToken);
     }
     if (prev?.onLocalSession) {
       prev.onLocalSession({
@@ -660,6 +679,7 @@ export class UpnpOutputAdapter implements RoonPort {
       this.fullCacheReopenTimer = undefined;
     }
     const prevToken = this.activeToken;
+    const prevPublicUrl = this.activePublicUrl;
     const prevSessionId = this.activeSessionId;
     const prevUseDspStream = this.activeUseDspStream;
     const prevUseFullCache = this.activeUseFullCache;
@@ -721,6 +741,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sessionId,
     });
     this.activeToken = token;
+    this.activePublicUrl = publicUrl;
 
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     try {
@@ -755,12 +776,13 @@ export class UpnpOutputAdapter implements RoonPort {
       this.mediaServer.revokeStream(token);
       if (this.activeSessionId === sessionId) {
         this.activeToken = prevToken;
+        this.activePublicUrl = prevPublicUrl;
         this.activeSessionId = prevSessionId;
         this.activeUseDspStream = prevUseDspStream;
         this.activeUseFullCache = prevUseFullCache;
         this.activeDspFingerprint = prevDspFingerprint;
         this.activeDspSeekOffsetMs = prevSeekOffsetMs;
-        this.startPolling(device, prevSessionId, generation);
+        this.startPolling(device, prevSessionId, generation, prevPublicUrl);
       }
       throw error;
     }
@@ -770,9 +792,10 @@ export class UpnpOutputAdapter implements RoonPort {
       this.engine.setTelemetry(directTelemetry);
       this.telemetryChangeHandler?.(directTelemetry);
     }
+    this.lastKnownRendererActive = true;
     this.positionMs = Math.max(0, Math.round(relativePositionMs));
     this.revision++;
-    this.startPolling(device, sessionId, generation);
+    this.startPolling(device, sessionId, generation, publicUrl);
   }
 
   async play(request: RoonPlayRequest): Promise<void> {
@@ -783,18 +806,23 @@ export class UpnpOutputAdapter implements RoonPort {
     request.assertCurrent?.();
 
     this.stopPolling();
+    if (this.restageTimer) {
+      clearTimeout(this.restageTimer);
+      this.restageTimer = undefined;
+    }
     if (this.fullCacheReopenTimer) {
       clearTimeout(this.fullCacheReopenTimer);
       this.fullCacheReopenTimer = undefined;
     }
-    if (this.stagedNext) {
-      this.mediaServer.revokeStream(this.stagedNext.token);
-      this.stagedNext = undefined;
-    }
-    if (this.activeToken) {
-      this.mediaServer.revokeStream(this.activeToken);
-      this.activeToken = undefined;
-    }
+    const prevStagedToken = this.stagedNext?.token;
+    const hadStagedNext = Boolean(this.stagedNext);
+    this.stagedNext = undefined;
+    const prevActiveToken = this.activeToken;
+    this.activeToken = undefined;
+    this.activePublicUrl = undefined;
+    const wasUsingDspStream = this.activeUseDspStream;
+    const rendererWasActive =
+      this.lastKnownRendererActive || this.transportState !== 'stopped' || Boolean(prevActiveToken);
 
     const sessionId = randomUUID();
     const generation = ++this.activeGeneration;
@@ -805,6 +833,30 @@ export class UpnpOutputAdapter implements RoonPort {
     this.positionMs = 0;
     this.activeDspSeekOffsetMs = 0;
     this.revision++;
+
+    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+    // Guarantee clean UPnP Stop before SetAVTransportURI if previous playback is still active on the renderer
+    // (prevents Aurender N200 / upmpdcli from rejecting or ignoring mid-PLAYING SetAVTransportURI!).
+    if (hadStagedNext) {
+      await client
+        .setNextAvTransportUri('', { title: '', artist: '', album: '', mimeType: 'audio/flac', channels: 2 })
+        .catch(() => false);
+    }
+    if (rendererWasActive) {
+      await client.stop().catch(() => {});
+      this.lastKnownRendererActive = false;
+      if (wasUsingDspStream) {
+        await this.engine.stopAndWait(1_500).catch(() => false);
+      } else {
+        this.engine.stop();
+      }
+    }
+    if (prevStagedToken) {
+      this.mediaServer.revokeStream(prevStagedToken);
+    }
+    if (prevActiveToken) {
+      this.mediaServer.revokeStream(prevActiveToken);
+    }
 
     const config = this.effectiveConfig();
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
@@ -847,6 +899,7 @@ export class UpnpOutputAdapter implements RoonPort {
       sessionId,
     });
     this.activeToken = token;
+    this.activePublicUrl = publicUrl;
 
     request.onDispatch?.();
     request.onLocalSession?.({
@@ -857,30 +910,43 @@ export class UpnpOutputAdapter implements RoonPort {
       isOwned: () => this.activeTrackSessionId === sessionId,
     });
 
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+    const didlMeta = {
+      title: request.metadata.title,
+      artist: request.metadata.artists.join(' / '),
+      album: request.metadata.album,
+      ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
+      seekable: !useDspStream,
+      ...(useDspStream ? { bitsPerSample: 24 } : {}),
+      channels: 2,
+    };
     try {
-      await client.setAvTransportUri(publicUrl, {
-        title: request.metadata.title,
-        artist: request.metadata.artists.join(' / '),
-        album: request.metadata.album,
-        ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
-        mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
-        seekable: !useDspStream,
-        ...(useDspStream ? { bitsPerSample: 24 } : {}),
-        channels: 2,
-      });
-      request.onStartupStage?.('roon-session-began');
-      request.onLocalSession?.({
-        event: 'SESSION',
-        generation,
-        sessionId,
-        isConfirmed: () => this.activeTrackSessionId === sessionId,
-        isOwned: () => this.activeTrackSessionId === sessionId,
-      });
-      await client.play();
+      const dispatchToRenderer = async (): Promise<void> => {
+        await client.setAvTransportUri(publicUrl, didlMeta);
+        request.onStartupStage?.('roon-session-began');
+        request.onLocalSession?.({
+          event: 'SESSION',
+          generation,
+          sessionId,
+          isConfirmed: () => this.activeTrackSessionId === sessionId,
+          isOwned: () => this.activeTrackSessionId === sessionId,
+        });
+        await client.play();
+      };
+      try {
+        await dispatchToRenderer();
+      } catch (firstErr) {
+        // If renderer was externally PLAYING (e.g. via Aurender Conductor), send Stop once and retry!
+        if (rendererWasActive || this.activeSessionId !== sessionId) throw firstErr;
+        await client.stop().catch(() => {});
+        await new Promise((r) => setTimeout(r, 150));
+        if (this.activeSessionId !== sessionId) throw firstErr;
+        await dispatchToRenderer();
+      }
     } catch (error) {
       this.mediaServer.revokeStream(token);
       this.activeToken = undefined;
+      this.activePublicUrl = undefined;
       this.activeTrackSessionId = undefined;
       this.activeSessionId = undefined;
       this.activeRequest = undefined;
@@ -892,6 +958,7 @@ export class UpnpOutputAdapter implements RoonPort {
       );
     }
 
+    this.lastKnownRendererActive = true;
     this.transportState = 'playing';
     this.revision++;
     request.onStartupStage?.('roon-playing');
@@ -913,14 +980,16 @@ export class UpnpOutputAdapter implements RoonPort {
       this.telemetryChangeHandler?.(directTelemetry);
     }
 
-    this.startPolling(device, sessionId, generation);
+    this.startPolling(device, sessionId, generation, publicUrl);
   }
 
   /** Audit #14 / D01 / D02 / D03: Pre-stage next track via UPnP SetNextAVTransportURI for gapless LAN playback. */
   async queueNext(request: RoonPlayRequest): Promise<boolean> {
     const device = this.getSelectedDevice();
-    if (!device || !this.activeSessionId) return false;
+    const originSessionId = this.activeSessionId;
+    if (!device || !originSessionId) return false;
     await this.cancelQueuedNext();
+    if (this.activeSessionId !== originSessionId) return false;
     const config = this.effectiveConfig();
     // Audit D02: Compute next track leveling WITHOUT mutating active track's leveling context!
     const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
@@ -933,6 +1002,28 @@ export class UpnpOutputAdapter implements RoonPort {
     const useDspStream =
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
+
+    // Prevent single-daemon DSP stream collision:
+    // - In realtime_tune mode, Track A holds mousa-audio-engine open for the whole song; if Aurender N200
+    //   prefetches a DSP NextURI mid-track, it would kill Track A's stream. Defer to normal end-of-track advance.
+    // - In full_cache mode, wait briefly for Track A's ~1-2s burst stream to finish draining first!
+    if (useDspStream && this.activeUseDspStream) {
+      if (!this.activeUseFullCache) {
+        if (this.mediaServer.hasActiveDspStream(originSessionId)) return false;
+      } else {
+        const deadline = Date.now() + 8_000;
+        while (
+          Date.now() < deadline &&
+          this.activeSessionId === originSessionId &&
+          this.mediaServer.hasActiveDspStream(originSessionId)
+        ) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        if (this.activeSessionId !== originSessionId || this.mediaServer.hasActiveDspStream(originSessionId)) {
+          return false;
+        }
+      }
+    }
     const ffmpegPath = this.getFfmpegPath?.() ?? undefined;
     const nextSessionId = `upnp-next-${randomUUID().slice(0, 12)}`;
 
@@ -1176,11 +1267,17 @@ export class UpnpOutputAdapter implements RoonPort {
     };
   }
 
-  private startPolling(device: DiscoveredUpnpRenderer, initialSessionId: string, initialGeneration: number): void {
+  private startPolling(
+    device: DiscoveredUpnpRenderer,
+    initialSessionId: string,
+    initialGeneration: number,
+    initialPublicUrl?: string,
+  ): void {
     this.stopPolling();
     const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
     let sessionId = initialSessionId;
     let generation = initialGeneration;
+    let expectedPublicUrl = initialPublicUrl;
     let sawPlaying = false;
     let consecutiveStopped = 0;
 
@@ -1195,10 +1292,20 @@ export class UpnpOutputAdapter implements RoonPort {
           if (this.activeSessionId !== sessionId) return;
 
           if (tInfo.state === 'PLAYING') {
+            const matchedStaged = Boolean(this.stagedNext && isUpnpTrackUriMatch(pInfo.trackUri, this.stagedNext.publicUrl));
+            if (
+              !matchedStaged &&
+              expectedPublicUrl &&
+              pInfo.trackUri &&
+              !isUpnpTrackUriMatch(pInfo.trackUri, expectedPublicUrl)
+            ) {
+              // Renderer is still finishing a previous track's URI transition; don't mistake it for the new track!
+              return;
+            }
             sawPlaying = true;
             consecutiveStopped = 0;
             // Audit D03: Detect seamless UPnP SetNextAVTransportURI handover via actual TrackURI!
-            if (this.stagedNext && isUpnpTrackUriMatch(pInfo.trackUri, this.stagedNext.publicUrl)) {
+            if (matchedStaged && this.stagedNext) {
               const promoted = this.stagedNext;
               this.stagedNext = undefined;
               const prevToken = this.activeToken;
@@ -1208,6 +1315,8 @@ export class UpnpOutputAdapter implements RoonPort {
               const prevGen = generation;
 
               this.activeToken = promoted.token;
+              this.activePublicUrl = promoted.publicUrl;
+              expectedPublicUrl = promoted.publicUrl;
               this.activeTrackSessionId = promoted.sessionId;
               this.activeSessionId = promoted.sessionId;
               sessionId = promoted.sessionId;
@@ -1320,6 +1429,8 @@ export class UpnpOutputAdapter implements RoonPort {
                 this.mediaServer.revokeStream(this.activeToken);
                 this.activeToken = undefined;
               }
+              this.activePublicUrl = undefined;
+              this.lastKnownRendererActive = false;
               this.activeTrackSessionId = undefined;
               this.activeSessionId = undefined;
               this.activeRequest = undefined;
@@ -1389,6 +1500,8 @@ export class UpnpOutputAdapter implements RoonPort {
       this.mediaServer.revokeStream(this.activeToken);
       this.activeToken = undefined;
     }
+    this.activePublicUrl = undefined;
+    this.lastKnownRendererActive = false;
     this.activeTrackSessionId = undefined;
     this.activeSessionId = undefined;
     this.activeRequest = undefined;
