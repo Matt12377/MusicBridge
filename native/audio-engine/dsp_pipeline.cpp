@@ -951,6 +951,27 @@ DspPipeline64::ActiveParams DspPipeline64::buildParams(const DspConfig& cfg, uin
   next.ditherMode = cfg.ditherMode;
 
   const double clampedVolDb = std::clamp(cfg.softwareVolumeDb, -80.0, 0.0);
+  if (cfg.studioTone.present && !cfg.roomCorrection.enabled) {
+    // Unified 64-bit Pro Studio Tone path (100% parity with iOS MBPhoneAudio):
+    // - Volume Leveling runs independently of Direct Source (matching iOS behavior)
+    // - Split-band bass soft-guard + 1.5ms lookahead limiter replaces static auto-headroom cut
+    const double effLevelingDb = cfg.volumeLevelingEnabled ? cfg.volumeLevelingGainDb : 0.0;
+    const bool hasLeveling = std::abs(effLevelingDb) >= 0.05;
+    const bool hasTone = cfg.studioTone.enabled && cfg.studioTone.hasToneEffects();
+    const bool hasSwVol = clampedVolDb < -0.05;
+    next.studioToneMode = true;
+    next.studioToneActive = hasTone || hasLeveling;
+    next.pureDirect = !cfg.studioTone.enabled;
+    next.pureDirectBypass = !next.studioToneActive && !hasSwVol;
+    next.peqActive = hasTone && !cfg.studioTone.comparingOriginal && cfg.studioTone.eqEnabled;
+    next.loudnessActive = false;
+    next.convolutionActive = false;
+    next.appliedHeadroomDb = 0.0;
+    next.appliedLevelingDb = hasLeveling ? effLevelingDb : 0.0;
+    next.preGainDb = 0.0;
+    next.postVolumeDb = hasSwVol ? clampedVolDb : 0.0;
+    return next;
+  }
   if (cfg.pureDirect) {
     next.preGainDb = 0.0;
     // Output-level safety invariant: Pure Direct MUST NEVER silently cancel active software
@@ -1082,6 +1103,8 @@ void DspPipeline64::prepare(uint32_t sampleRateHz) {
 
   const bool hasConv = convolver_ && convolver_->active();
   current_ = buildParams(config_, sampleRateHz_, hasConv, loadedIrMaxGainDb_);
+  proTone_.updateParams(config_.studioTone, config_.volumeLevelingEnabled ? config_.volumeLevelingGainDb : 0.0);
+  proTone_.prepare(sampleRateHz_);
   atomicEffectiveDither_.store(
       static_cast<uint8_t>(current_.pureDirectBypass ? DitherMode::None : current_.ditherMode),
       std::memory_order_release);
@@ -1138,10 +1161,14 @@ void DspPipeline64::updateConfig(const DspConfig& config) {
 
   const bool hasConv = convolver_ && convolver_->active();
   ActiveParams next = buildParams(config, sampleRateHz_, hasConv, loadedIrMaxGainDb_);
+  if (config.studioTone.present && !config.roomCorrection.enabled) {
+    proTone_.updateParams(config.studioTone, config.volumeLevelingEnabled ? config.volumeLevelingGainDb : 0.0);
+  }
   const size_t xfadeLen = std::max<size_t>(128, sampleRateHz_ / 50); // 20 ms per ADR-054
 
-  const bool pathChanged = (next.pureDirect != current_.pureDirect) ||
-                           (next.pureDirectBypass != current_.pureDirectBypass) ||
+  const bool pathChanged = (next.pureDirect != current_.pureDirect && !next.studioToneMode) ||
+                           (next.studioToneMode != current_.studioToneMode) ||
+                           (next.pureDirectBypass != current_.pureDirectBypass && !next.studioToneMode) ||
                            (next.convolutionActive != current_.convolutionActive) ||
                            (next.roomCorrectionActive != current_.roomCorrectionActive) || irSwapped;
   const bool peqChanged = (next.peqFiltersL != current_.peqFiltersL) ||
@@ -1214,17 +1241,20 @@ void DspPipeline64::resetState() {
   pathXfadeRem_ = 0;
   if (convolver_) convolver_->reset();
   prevConvolver_.reset();
+  proTone_.resetState();
   currentPreGainDb_ = current_.preGainDb;
   currentPostVolDb_ = current_.postVolumeDb;
 }
 
 void DspPipeline64::resetClipCounter() {
   clippedSamples_.store(0, std::memory_order_relaxed);
+  proTone_.resetClipCounter();
 }
 
 bool DspPipeline64::isProcessingActive() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   if (current_.pureDirectBypass) return false;
+  if (current_.studioToneMode) return current_.studioToneActive || std::abs(current_.postVolumeDb) > 1e-6;
   if (current_.pureDirect) return std::abs(current_.postVolumeDb) > 1e-6;
   return current_.peqActive || current_.loudnessActive || current_.convolutionActive ||
          std::abs(current_.preGainDb) > 1e-6 || std::abs(current_.postVolumeDb) > 1e-6 ||
@@ -1238,6 +1268,7 @@ bool DspPipeline64::isBitPerfectOutput(bool isFloatWire, uint32_t sourceBitsPerS
     return false;
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  if (current_.studioToneMode) return current_.pureDirectBypass;
   if (current_.pureDirect) return current_.pureDirectBypass;
   if (current_.ditherMode != DitherMode::None) return false;
   return !current_.peqActive && !current_.loudnessActive && !current_.convolutionActive &&
@@ -1311,9 +1342,29 @@ void DspPipeline64::processInPlace(double* left, double* right, size_t frames) {
   if (frames == 0) return;
   std::lock_guard<std::mutex> lock(mutex_);
 
+  if (current_.studioToneMode && pathXfadeRem_ == 0) {
+    proTone_.processInPlace(left, right, frames);
+    if (std::abs(current_.postVolumeDb) > 1e-6 || std::abs(currentPostVolDb_) > 1e-6) {
+      runGainRampDb(currentPostVolDb_, current_.postVolumeDb, true, left, right, frames);
+    }
+    return;
+  }
+
   auto runWholePath = [&](const ActiveParams& p, std::vector<BiquadState>& pL, std::vector<BiquadState>& pR,
                           std::vector<BiquadState>& lL, std::vector<BiquadState>& lR,
                           PartitionedConvolver64* conv, double* bufL, double* bufR, bool updateRamps) {
+    if (p.studioToneMode) {
+      proTone_.processInPlace(bufL, bufR, frames);
+      if (updateRamps) {
+        if (std::abs(p.postVolumeDb) > 1e-6 || std::abs(currentPostVolDb_) > 1e-6) {
+          runGainRampDb(currentPostVolDb_, p.postVolumeDb, true, bufL, bufR, frames);
+        }
+      } else if (std::abs(p.postVolumeDb) > 1e-6) {
+        const double g = (p.postVolumeDb <= -79.9) ? 0.0 : dbToLinear(p.postVolumeDb);
+        for (size_t i = 0; i < frames; ++i) { bufL[i] *= g; bufR[i] *= g; }
+      }
+      return;
+    }
     if (p.pureDirectBypass) return;
     if (p.pureDirect) {
       // Pure Direct with active software safety attenuation: bypass all EQ/Conv/Loudness, honor volume attenuation only.
@@ -1573,11 +1624,23 @@ DspTelemetry DspPipeline64::getTelemetry() const {
   DspTelemetry t;
   t.appliedHeadroomDb = current_.appliedHeadroomDb;
   t.appliedLevelingDb = current_.appliedLevelingDb;
-  t.peakDbLeft = peakDbLeft_.load(std::memory_order_relaxed);
-  t.peakDbRight = peakDbRight_.load(std::memory_order_relaxed);
-  t.clippedSamples = clippedSamples_.load(std::memory_order_relaxed);
+  if (current_.studioToneMode) {
+    const auto pt = proTone_.getTelemetry();
+    t.peakDbLeft = pt.peakDbLeft;
+    t.peakDbRight = pt.peakDbRight;
+    t.limiterReductionDb = pt.limiterReductionDb;
+    t.clippedSamples = pt.clippedSamples;
+    t.studioToneActive = pt.active;
+    t.peqActive = pt.eqActive;
+  } else {
+    t.peakDbLeft = peakDbLeft_.load(std::memory_order_relaxed);
+    t.peakDbRight = peakDbRight_.load(std::memory_order_relaxed);
+    t.limiterReductionDb = 0.0;
+    t.clippedSamples = clippedSamples_.load(std::memory_order_relaxed);
+    t.studioToneActive = false;
+    t.peqActive = current_.peqActive;
+  }
   t.convolutionActive = current_.convolutionActive;
-  t.peqActive = current_.peqActive;
   t.loudnessActive = current_.loudnessActive;
   t.roomCorrectionActive = current_.roomCorrectionActive;
   t.roomCorrectionDesignDigest = current_.roomCorrectionDesignDigest;

@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createDefaultAudioDspConfig } from '@music-bridge/contracts';
+import {
+  createDefaultAudioDspConfig,
+  createDefaultAudioStudioToneConfig,
+  isAudioDspConfig,
+} from '@music-bridge/contracts';
 import { AudioEngineCoordinator } from '../src/audio-engine/coordinator.js';
 import { AudioDspStore } from '../src/audio-engine/dsp-store.js';
-import { AudioEngineProcess } from '../src/audio-engine/engine-process.js';
+import { AudioEngineProcess, serializeDspForNative } from '../src/audio-engine/engine-process.js';
 import { AudioLoudnessStore, computeEffectiveLevelingDb } from '../src/audio-engine/loudness-store.js';
 import { RoonAudioInputAdapter } from '../src/roon/adapter.js';
 import { createLogger } from '../src/shared/logger.js';
@@ -1276,6 +1281,144 @@ test('UpnpMediaServer 对未知时长 WAV 按 durationMs 补齐 Content-Length�
     adapterListener.onError?.('upnp-sess-1', 'AudioToolbox 无法识别该音频容器');
     assert.deepEqual(terminals, ['media_error'], '真实解码失败必须立即触发 media_error');
     await upnp.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UpnpMediaServer dsp-flac 实机原生 24-bit 88.2kHz 无损 FLAC 推流端到端零失真 & dsp-wav Range:bytes=44- 对齐保护', async () => {
+  const dir = makeTmpDir('mb-upnp-flac-e2e-');
+  const logger = createLogger({ level: 'error' });
+  const binPath = path.resolve(
+    process.cwd(),
+    '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
+  );
+  const srcWav = makeSyntheticStereoWav(88200, 1.0, 0.4, 440);
+  const srcServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': String(srcWav.length) });
+    res.end(srcWav);
+  });
+  await new Promise<void>((resolve) => srcServer.listen(0, '127.0.0.1', () => resolve()));
+  const srcAddr = srcServer.address();
+  const srcPort = typeof srcAddr === 'object' && srcAddr ? srcAddr.port : 0;
+
+  const engine = new AudioEngineProcess(binPath, logger);
+  const mediaServer = new UpnpMediaServer(engine, logger);
+  await mediaServer.ensureListeningForPeer('127.0.0.1');
+
+  try {
+    const dspCfg = createDefaultAudioDspConfig();
+    dspCfg.output.pureDirect = false;
+    dspCfg.studioTone = {
+      ...createDefaultAudioStudioToneConfig(false),
+      clearBass: 2.0,
+      airAmount: 0.2,
+    };
+    assert.equal(isAudioDspConfig(dspCfg), true);
+
+    const { publicUrl } = mediaServer.registerStream({
+      peerIp: '127.0.0.1',
+      mode: 'dsp-flac',
+      sourceLoopbackUrl: `http://127.0.0.1:${srcPort}/sine88200.wav`,
+      formatHint: 'wav',
+      mimeType: 'audio/flac',
+      durationMs: 1_000,
+      dspConfig: dspCfg,
+      effectiveLevelingDb: 0,
+      resolvedIrPath: null,
+      sessionId: 'sess-flac-e2e',
+    });
+
+    const headRes = await fetch(publicUrl, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('content-type'), 'audio/flac');
+
+    const res = await fetch(publicUrl);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'audio/flac');
+    const flacBuf = Buffer.from(await res.arrayBuffer());
+    assert.equal(flacBuf.subarray(0, 4).toString('ascii'), 'fLaC');
+    // STREAMINFO must be intact and patched with totalSamples = 88200
+    const flacPath = path.join(dir, 'out.flac');
+    const decWavPath = path.join(dir, 'dec.wav');
+    writeFileSync(flacPath, flacBuf);
+    execFileSync('/usr/bin/afconvert', ['-f', 'WAVE', '-d', 'LEI24', flacPath, decWavPath]);
+    const decWav = readFileSync(decWavPath);
+    assert.equal(decWav.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(decWav.readUInt32LE(24), 88200, 'FLAC 解码采样率必须为 88200 Hz');
+    assert.equal(decWav.readUInt16LE(34), 24, 'FLAC 解码位深必须为 24-bit');
+    // Verify clean audio signal (no clipping, no full-scale white noise burst)
+    const dataOffset = decWav.indexOf(Buffer.from('data')) + 8;
+    const frameCount = Math.floor((decWav.length - dataOffset) / 6);
+    assert.ok(frameCount >= 80000, `Expected ~88200 frames, got ${frameCount}`);
+    let peak = 0;
+    let maxStep = 0;
+    let prev = 0;
+    for (let i = 0; i < frameCount; i++) {
+      const off = dataOffset + i * 6;
+      let v = decWav[off]! | (decWav[off + 1]! << 8) | (decWav[off + 2]! << 16);
+      if (v & 0x800000) v |= ~0xffffff;
+      const f = v / 8388608;
+      peak = Math.max(peak, Math.abs(f));
+      if (i > 0) maxStep = Math.max(maxStep, Math.abs(f - prev));
+      prev = f;
+    }
+    assert.ok(peak > 0.25 && peak <= 0.99, `Unexpected peak ${peak}`);
+    // 440Hz sine @ 88.2kHz has tiny per-sample delta (~0.02); static/buzz has huge delta (>0.5)
+    assert.ok(maxStep < 0.15, `Detected sample discontinuity / buzz: maxStep=${maxStep}`);
+
+    // Defense-in-depth: dsp-wav Range: bytes=44- must strip the 44-byte RIFF header cleanly (206 Partial Content)
+    const { publicUrl: wavUrl } = mediaServer.registerStream({
+      peerIp: '127.0.0.1',
+      mode: 'dsp-wav',
+      sourceLoopbackUrl: `http://127.0.0.1:${srcPort}/sine88200.wav`,
+      formatHint: 'wav',
+      mimeType: 'audio/wav',
+      durationMs: 1_000,
+      dspConfig: createDefaultAudioDspConfig(),
+      effectiveLevelingDb: 0,
+      resolvedIrPath: null,
+      sessionId: 'sess-wav-range',
+    });
+    const rangeRes = await fetch(wavUrl, { headers: { Range: 'bytes=44-' } });
+    assert.equal(rangeRes.status, 206);
+    assert.match(rangeRes.headers.get('content-range') ?? '', /^bytes 44-/);
+    const rangeBody = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(rangeBody.length % 6, 0, '24-bit stereo PCM body must stay 6-byte frame-aligned');
+    assert.notEqual(rangeBody.subarray(0, 4).toString('ascii'), 'RIFF');
+  } finally {
+    await mediaServer.shutdown();
+    await engine.shutdown();
+    await new Promise<void>((resolve) => srcServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AudioDspStore 与 serializeDspForNative 正确处理 studioTone、原声直通独立响度与 A/B 不落盘', () => {
+  const dir = makeTmpDir('mb-studio-tone-store-');
+  try {
+    const store = new AudioDspStore(dir);
+    const cfg = createDefaultAudioDspConfig();
+    cfg.output.pureDirect = true;
+    cfg.volumeLeveling.enabled = true;
+    cfg.studioTone = {
+      ...createDefaultAudioStudioToneConfig(true),
+      comparingOriginal: true,
+      clearBass: 3.5,
+    };
+    store.updateConfig(cfg);
+
+    // Reload from disk: comparingOriginal MUST NOT persist across restarts
+    const reloaded = new AudioDspStore(dir);
+    const diskCfg = reloaded.getConfig();
+    assert.equal(diskCfg.studioTone?.comparingOriginal, false);
+    assert.equal(diskCfg.studioTone?.clearBass, 3.5);
+
+    // serializeDspForNative keeps volumeLevelingGainDb active even when studioTone.directSource=true
+    const serialized = serializeDspForNative(cfg, -4.2, null) as Record<string, unknown>;
+    assert.equal(serialized.volumeLevelingEnabled, true);
+    assert.equal(serialized.volumeLevelingGainDb, -4.2);
+    assert.ok(serialized.studioTone && typeof serialized.studioTone === 'object');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

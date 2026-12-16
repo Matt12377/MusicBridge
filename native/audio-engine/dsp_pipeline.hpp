@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pro_tone_dsp.hpp"
+
 #include <Accelerate/Accelerate.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <array>
@@ -105,6 +107,9 @@ struct DspConfig {
 
   // Mousa 7.0 Room Correction (independent L/R 64-bit TDF-II PEQ, mutually exclusive with legacy tone/conv/loudness).
   RoomCorrectionConfig roomCorrection;
+
+  // Mousa 7.8 Unified 64-bit Pro Studio Tone (100% parity with iOS MBPhoneTone / MBPhoneAudio).
+  ProToneParams studioTone;
 };
 
 struct DspTelemetry {
@@ -112,10 +117,12 @@ struct DspTelemetry {
   double appliedLevelingDb = 0.0;
   double peakDbLeft = -120.0;
   double peakDbRight = -120.0;
+  double limiterReductionDb = 0.0;
   uint64_t clippedSamples = 0;
   bool convolutionActive = false;
   bool peqActive = false;
   bool loudnessActive = false;
+  bool studioToneActive = false;
   bool roomCorrectionActive = false;
   std::string roomCorrectionDesignDigest;
   std::string roomCorrectionExecutionDigest;
@@ -303,6 +310,8 @@ class DspPipeline64 {
     bool peqActive = false;
     bool loudnessActive = false;
     bool convolutionActive = false;
+    bool studioToneMode = false;   // true when ProToneDsp64 owns the active tone chain
+    bool studioToneActive = false; // true when ProToneDsp64 has any active processing
     bool roomCorrectionActive = false;
     std::string roomCorrectionDesignDigest;
     std::string roomCorrectionExecutionDigest;
@@ -361,6 +370,8 @@ class DspPipeline64 {
 
   DitherRng rngL_{0x243f6a8885a308d3ULL};
   DitherRng rngR_{0x13198a2e03707344ULL};
+
+  ProToneDsp64 proTone_;
 
   std::atomic<uint8_t> atomicEffectiveDither_{static_cast<uint8_t>(DitherMode::Tpdf)};
   std::atomic<double> peakDbLeft_{-120.0};

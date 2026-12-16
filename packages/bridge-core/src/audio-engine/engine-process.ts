@@ -20,6 +20,7 @@ export interface NativePlayCommand {
   deviceUid?: string;
   lpcmPort?: number;
   lpcmStreamId?: string;
+  lpcmFormat?: 'wav' | 'flac';
   startPositionMs?: number;
   endPositionMs?: number;
   dsp: AudioDspConfig;
@@ -63,6 +64,7 @@ export interface NativeEngineRawTelemetry {
   dopActive: boolean;
   peqActive: boolean;
   loudnessActive: boolean;
+  studioToneActive?: boolean;
   convolutionActive: boolean;
   roomCorrectionActive?: boolean;
   roomCorrectionDesignDigest?: string | null;
@@ -70,6 +72,7 @@ export interface NativeEngineRawTelemetry {
   roomCorrectionFixedLatencyFrames?: number;
   appliedHeadroomDb: number;
   appliedLevelingDb: number;
+  limiterReductionDb?: number;
   peakDbLeft: number;
   peakDbRight: number;
   clippedSamples: number;
@@ -113,12 +116,42 @@ export function serializeDspForNative(
     manualHeadroomDb: config.headroom.manualDb,
     ditherMode: config.headroom.dither,
     volumeLevelingEnabled: config.volumeLeveling.enabled,
-    volumeLevelingGainDb: config.volumeLeveling.enabled && !config.output.pureDirect ? effectiveLevelingDb : 0,
+    volumeLevelingGainDb:
+      config.volumeLeveling.enabled && (config.studioTone !== undefined || !config.output.pureDirect)
+        ? effectiveLevelingDb
+        : 0,
     ...(typeof sourceTruePeakDb === 'number' && Number.isFinite(sourceTruePeakDb) ? { sourceTruePeakDb } : {}),
     softwareVolumeDb: config.output.softwareVolumeDb,
     convolutionEnabled: config.convolution.enabled && resolvedIrPath !== null,
     convolutionIrPath: resolvedIrPath ?? '',
     convolutionPreGainDb: config.convolution.preGainDb,
+    ...(config.studioTone
+      ? {
+          studioTone: {
+            directSource: config.studioTone.directSource,
+            comparingOriginal: config.studioTone.comparingOriginal === true,
+            levelMode: config.studioTone.levelMode,
+            preampDb: config.studioTone.preampDb,
+            eqEnabled: config.studioTone.eqEnabled,
+            eqProportionalQ: config.studioTone.eqProportionalQ,
+            bands: config.studioTone.bands.map((b) => ({
+              enabled: b.enabled,
+              type: b.type,
+              frequencyHz: b.frequencyHz,
+              gainDb: b.gainDb,
+              q: b.q,
+            })),
+            clearBass: config.studioTone.clearBass,
+            tiltDb: config.studioTone.tiltDb,
+            vocalFocus: config.studioTone.vocalFocus,
+            spatialStage: config.studioTone.spatialStage,
+            transientPunch: config.studioTone.transientPunch,
+            analogMode: config.studioTone.analogMode,
+            analogDepth: config.studioTone.analogDepth,
+            airAmount: config.studioTone.airAmount,
+          },
+        }
+      : {}),
     ...(config.roomCorrection
       ? {
           roomCorrection: {
@@ -170,7 +203,13 @@ export function buildSignalPathStages(
     },
   ];
 
-  if (config.output.pureDirect) {
+  const studioToneMode = Boolean(config.studioTone && !config.roomCorrection?.enabled);
+  const studioDirectOnly =
+    studioToneMode &&
+    config.studioTone!.directSource &&
+    !config.volumeLeveling.enabled;
+
+  if ((!studioToneMode && config.output.pureDirect) || studioDirectOnly) {
     stages.push({
       id: 'pure-direct',
       label: 'Pure Direct 零染色直通',
@@ -197,70 +236,111 @@ export function buildSignalPathStages(
       });
     }
 
-    if (Math.abs(raw.appliedHeadroomDb) > 0.05) {
-      stages.push({
-        id: 'headroom',
-        label: '余量防削波保护',
-        detail: `${raw.appliedHeadroomDb.toFixed(1)} dB（${config.headroom.mode === 'auto' ? '自动计算' : '手动'}）`,
-        kind: 'dsp',
-        quality: raw.clippedSamples > 0 ? 'warning' : 'enhanced',
-      });
-    }
+    if (studioToneMode && config.studioTone) {
+      const st = config.studioTone;
+      if (st.directSource) {
+        stages.push({
+          id: 'studio-tone-direct',
+          label: '音源直通（仅保留音量均衡）',
+          detail: 'Pro 调音链路已旁路',
+          kind: 'dsp',
+          quality: 'lossless',
+        });
+      } else if (st.comparingOriginal) {
+        stages.push({
+          id: 'studio-tone-ab',
+          label: '原声 A/B 实时对比中',
+          detail: '所有 EQ 与母带模块已临时旁路',
+          kind: 'dsp',
+          quality: 'lossless',
+        });
+      } else {
+        const activeBandCount = st.eqEnabled
+          ? st.bands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.05).length
+          : 0;
+        const parts: string[] = [];
+        if (activeBandCount > 0) parts.push(`${activeBandCount} 段 EQ`);
+        if (Math.abs(st.clearBass) > 0.05) parts.push(`清澈低音 ${st.clearBass > 0 ? '+' : ''}${st.clearBass.toFixed(1)} dB`);
+        if (Math.abs(st.tiltDb) > 0.05) parts.push(`母带倾斜 ${st.tiltDb > 0 ? '+' : ''}${st.tiltDb.toFixed(1)} dB`);
+        if (Math.abs(st.vocalFocus) > 0.05) parts.push('人声聚焦');
+        if (Math.abs(st.spatialStage) > 0.01) parts.push(st.spatialStage < 0 ? '交叉馈送' : '声场扩展');
+        if (Math.abs(st.transientPunch) > 0.01) parts.push('瞬态打击');
+        if (st.analogMode !== 'off' && st.analogDepth > 0.01) parts.push(`模拟染色(${st.analogMode})`);
+        if (st.airAmount > 0.01) parts.push('空气感激励');
+        stages.push({
+          id: 'studio-tone',
+          label: 'Mousa 64-bit Pro 调音室',
+          detail: parts.length > 0 ? parts.join(' · ') : '零染色参考母带链（智能防削波待命）',
+          kind: 'dsp',
+          quality: 'enhanced',
+        });
+      }
+    } else {
+      if (Math.abs(raw.appliedHeadroomDb) > 0.05) {
+        stages.push({
+          id: 'headroom',
+          label: '余量防削波保护',
+          detail: `${raw.appliedHeadroomDb.toFixed(1)} dB（${config.headroom.mode === 'auto' ? '自动计算' : '手动'}）`,
+          kind: 'dsp',
+          quality: raw.clippedSamples > 0 ? 'warning' : 'enhanced',
+        });
+      }
 
-    if (raw.roomCorrectionActive) {
-      const lCount = config.roomCorrection?.leftBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
-      const rCount = config.roomCorrection?.rightBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
-      const digestShort = raw.roomCorrectionExecutionDigest ? ` · ${raw.roomCorrectionExecutionDigest.slice(0, 14)}` : '';
-      stages.push({
-        id: 'room-correction',
-        label: '听音室 64-bit 房间校正 (原声保护)',
-        detail: `L ${lCount} 段 / R ${rCount} 段 · 固定延迟 0 帧${digestShort}`,
-        kind: 'dsp',
-        quality: 'enhanced',
-      });
-    } else if (config.roomCorrection?.enabled && config.roomCorrection.bypassed) {
-      stages.push({
-        id: 'room-correction-bypass',
-        label: '听音室房间校正（已旁路）',
-        detail: config.roomCorrection.bypassReason ?? '保持安全衰减旁路',
-        kind: 'dsp',
-        quality: 'warning',
-      });
-    } else if (raw.peqActive) {
-      const activeCount = countActivePeqBands(config);
-      stages.push({
-        id: 'peq',
-        label: '64-bit 参数均衡 (PEQ)',
-        detail: `${activeCount} 段 TDF-II 滤波器生效中`,
-        kind: 'dsp',
-        quality: 'enhanced',
-      });
-    }
+      if (raw.roomCorrectionActive) {
+        const lCount = config.roomCorrection?.leftBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
+        const rCount = config.roomCorrection?.rightBands.filter((b) => b.enabled && Math.abs(b.gainDb) > 0.01).length ?? 0;
+        const digestShort = raw.roomCorrectionExecutionDigest ? ` · ${raw.roomCorrectionExecutionDigest.slice(0, 14)}` : '';
+        stages.push({
+          id: 'room-correction',
+          label: '听音室 64-bit 房间校正 (原声保护)',
+          detail: `L ${lCount} 段 / R ${rCount} 段 · 固定延迟 0 帧${digestShort}`,
+          kind: 'dsp',
+          quality: 'enhanced',
+        });
+      } else if (config.roomCorrection?.enabled && config.roomCorrection.bypassed) {
+        stages.push({
+          id: 'room-correction-bypass',
+          label: '听音室房间校正（已旁路）',
+          detail: config.roomCorrection.bypassReason ?? '保持安全衰减旁路',
+          kind: 'dsp',
+          quality: 'warning',
+        });
+      } else if (raw.peqActive) {
+        const activeCount = countActivePeqBands(config);
+        stages.push({
+          id: 'peq',
+          label: '64-bit 参数均衡 (PEQ)',
+          detail: `${activeCount} 段 TDF-II 滤波器生效中`,
+          kind: 'dsp',
+          quality: 'enhanced',
+        });
+      }
 
-    if (raw.convolutionActive) {
-      stages.push({
-        id: 'convolution',
-        label: '64-bit 房间声学卷积',
-        detail: config.convolution.irDisplayName ?? 'REW 脉冲响应',
-        kind: 'dsp',
-        quality: 'enhanced',
-      });
-    }
+      if (raw.convolutionActive) {
+        stages.push({
+          id: 'convolution',
+          label: '64-bit 房间声学卷积',
+          detail: config.convolution.irDisplayName ?? 'REW 脉冲响应',
+          kind: 'dsp',
+          quality: 'enhanced',
+        });
+      }
 
-    if (raw.loudnessActive) {
-      const detail =
-        config.loudness.mode === 'scene_tier'
-          ? config.loudness.tier === 'night'
-            ? '深夜饱满档（适配硬件前级）'
-            : '轻声微补档（适配硬件前级）'
-          : '软件音量自适应动态等响度';
-      stages.push({
-        id: 'loudness',
-        label: 'Fletcher-Munson Loudness',
-        detail,
-        kind: 'dsp',
-        quality: 'enhanced',
-      });
+      if (raw.loudnessActive) {
+        const detail =
+          config.loudness.mode === 'scene_tier'
+            ? config.loudness.tier === 'night'
+              ? '深夜饱满档（适配硬件前级）'
+              : '轻声微补档（适配硬件前级）'
+            : '软件音量自适应动态等响度';
+        stages.push({
+          id: 'loudness',
+          label: 'Fletcher-Munson Loudness',
+          detail,
+          kind: 'dsp',
+          quality: 'enhanced',
+        });
+      }
     }
 
     // Only report integer dither when output wire is actually integer (not CoreAudio Float32)
@@ -311,6 +391,10 @@ export function rawToPublicTelemetry(
     dopActive: raw.dopActive,
     appliedLevelingDb: raw.appliedLevelingDb,
     appliedHeadroomDb: raw.appliedHeadroomDb,
+    ...(typeof raw.limiterReductionDb === 'number' && Number.isFinite(raw.limiterReductionDb)
+      ? { limiterReductionDb: raw.limiterReductionDb }
+      : {}),
+    ...(typeof raw.studioToneActive === 'boolean' ? { studioToneActive: raw.studioToneActive } : {}),
     peakDbLeft: raw.peakDbLeft,
     peakDbRight: raw.peakDbRight,
     clippedSamples: raw.clippedSamples,
@@ -530,6 +614,7 @@ export class AudioEngineProcess {
       maxSampleRateHz: command.dsp.output.maxSampleRateHz,
       lpcmPort: command.lpcmPort ?? 0,
       lpcmStreamId: command.lpcmStreamId ?? command.sessionId,
+      lpcmFormat: command.lpcmFormat ?? 'wav',
       startPositionMs: command.startPositionMs ?? 0,
       endPositionMs: command.endPositionMs ?? 0,
       effectiveLevelingDb: command.effectiveLevelingDb,

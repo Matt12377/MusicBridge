@@ -104,6 +104,31 @@ export type AudioHeadroomMode = (typeof AUDIO_HEADROOM_MODES)[number];
 export const AUDIO_DITHER_MODES = ['tpdf', 'rpdf', 'none'] as const;
 export type AudioDitherMode = (typeof AUDIO_DITHER_MODES)[number];
 
+export const AUDIO_STUDIO_TONE_LEVEL_MODES = ['smart_limiter', 'manual_linear'] as const;
+export type AudioStudioToneLevelMode = (typeof AUDIO_STUDIO_TONE_LEVEL_MODES)[number];
+
+export const AUDIO_STUDIO_TONE_ANALOG_MODES = ['off', 'tube', 'tape', 'vinyl'] as const;
+export type AudioStudioToneAnalogMode = (typeof AUDIO_STUDIO_TONE_ANALOG_MODES)[number];
+
+/** 与 iOS 手机端 MBPhoneTone 100% 对齐的 64-bit Pro Studio 调音配置（支持 UPnP / Mac DAC 实时生效）。 */
+export interface AudioStudioToneConfig {
+  directSource: boolean;
+  comparingOriginal?: boolean;
+  levelMode: AudioStudioToneLevelMode;
+  preampDb: number;
+  eqEnabled: boolean;
+  eqProportionalQ: boolean;
+  bands: readonly AudioPeqBand[];
+  clearBass: number;
+  tiltDb: number;
+  vocalFocus: number;
+  spatialStage: number;
+  transientPunch: number;
+  analogMode: AudioStudioToneAnalogMode;
+  analogDepth: number;
+  airAmount: number;
+}
+
 export interface AudioHeadroomConfig {
   mode: AudioHeadroomMode;
   manualDb: number;
@@ -158,6 +183,8 @@ export interface AudioDspConfig {
   output: AudioOutputConfig;
   /** 7.0 听音室左右独立 64-bit 房间校正层（可选，向后兼容 6.x 持久化档案）。 */
   roomCorrection?: AudioRoomCorrectionRuntimeConfig;
+  /** 7.8 统一 64-bit Pro Studio 调音层（可选，与 iOS 手机端 100% 同源算法）。 */
+  studioTone?: AudioStudioToneConfig;
 }
 
 export interface AudioDspPreset {
@@ -220,6 +247,8 @@ export interface AudioEngineTelemetry {
   dopActive: boolean;
   appliedLevelingDb: number;
   appliedHeadroomDb: number;
+  limiterReductionDb?: number;
+  studioToneActive?: boolean;
   peakDbLeft: number;
   peakDbRight: number;
   clippedSamples: number;
@@ -741,6 +770,104 @@ export function isAudioLoudnessCurve(value: unknown): value is AudioLoudnessCurv
   );
 }
 
+export const DEFAULT_STUDIO_TONE_FREQUENCIES = [
+  31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+] as const;
+
+export function createDefaultStudioToneBands(): AudioPeqBand[] {
+  return DEFAULT_STUDIO_TONE_FREQUENCIES.map((freq, index) => ({
+    id: `band-${index + 1}`,
+    enabled: true,
+    type: index === 0 ? 'low_shelf' : index === DEFAULT_STUDIO_TONE_FREQUENCIES.length - 1 ? 'high_shelf' : 'peaking',
+    frequencyHz: freq,
+    gainDb: 0,
+    q: index === 0 || index === DEFAULT_STUDIO_TONE_FREQUENCIES.length - 1 ? 0.71 : 1.414,
+  }));
+}
+
+export function createDefaultAudioStudioToneConfig(directSource = true): AudioStudioToneConfig {
+  return {
+    directSource,
+    comparingOriginal: false,
+    levelMode: 'smart_limiter',
+    preampDb: 0,
+    eqEnabled: true,
+    eqProportionalQ: true,
+    bands: createDefaultStudioToneBands(),
+    clearBass: 0,
+    tiltDb: 0,
+    vocalFocus: 0,
+    spatialStage: 0,
+    transientPunch: 0,
+    analogMode: 'off',
+    analogDepth: 0.5,
+    airAmount: 0,
+  };
+}
+
+export function isAudioStudioToneConfig(value: unknown): value is AudioStudioToneConfig {
+  if (!rec(value)) return false;
+  if (
+    !hasOnlyKeys(value, [
+      'directSource',
+      'comparingOriginal',
+      'levelMode',
+      'preampDb',
+      'eqEnabled',
+      'eqProportionalQ',
+      'bands',
+      'clearBass',
+      'tiltDb',
+      'vocalFocus',
+      'spatialStage',
+      'transientPunch',
+      'analogMode',
+      'analogDepth',
+      'airAmount',
+    ])
+  ) {
+    return false;
+  }
+  return (
+    typeof value.directSource === 'boolean' &&
+    (value.comparingOriginal === undefined || typeof value.comparingOriginal === 'boolean') &&
+    (AUDIO_STUDIO_TONE_LEVEL_MODES as readonly unknown[]).includes(value.levelMode) &&
+    finiteIn(value.preampDb, -12, 6) &&
+    typeof value.eqEnabled === 'boolean' &&
+    typeof value.eqProportionalQ === 'boolean' &&
+    Array.isArray(value.bands) &&
+    value.bands.length === 10 &&
+    value.bands.every(isAudioPeqBand) &&
+    finiteIn(value.clearBass, 0, 10) &&
+    finiteIn(value.tiltDb, -6, 6) &&
+    finiteIn(value.vocalFocus, -6, 6) &&
+    finiteIn(value.spatialStage, -1, 1) &&
+    finiteIn(value.transientPunch, -1, 1) &&
+    (AUDIO_STUDIO_TONE_ANALOG_MODES as readonly unknown[]).includes(value.analogMode) &&
+    finiteIn(value.analogDepth, 0, 1) &&
+    finiteIn(value.airAmount, 0, 1)
+  );
+}
+
+export function hasActiveAudioStudioToneEffects(tone: AudioStudioToneConfig | undefined): boolean {
+  if (!tone) return false;
+  if (Math.abs(tone.preampDb) >= 0.05) return true;
+  if (tone.eqEnabled) {
+    for (const b of tone.bands) {
+      if (!b.enabled) continue;
+      if (b.type === 'low_pass' || b.type === 'high_pass' || Math.abs(b.gainDb) >= 0.05) return true;
+    }
+  }
+  if (tone.clearBass >= 0.05) return true;
+  if (Math.abs(tone.tiltDb) >= 0.05) return true;
+  if (Math.abs(tone.vocalFocus) >= 0.05) return true;
+  if (Math.abs(tone.spatialStage) >= 0.01) return true;
+  if (Math.abs(tone.transientPunch) >= 0.01) return true;
+  if (tone.analogMode !== 'off' && tone.analogDepth >= 0.01) return true;
+  if (tone.airAmount >= 0.01) return true;
+  return false;
+}
+
 export function isAudioDspConfig(value: unknown): value is AudioDspConfig {
   if (!rec(value)) return false;
   const { peq, loudness, headroom, volumeLeveling, convolution, output } = value;
@@ -808,6 +935,9 @@ export function isAudioDspConfig(value: unknown): value is AudioDspConfig {
     return false;
   }
   if (value.roomCorrection !== undefined && !isAudioRoomCorrectionRuntimeConfig(value.roomCorrection)) {
+    return false;
+  }
+  if (value.studioTone !== undefined && !isAudioStudioToneConfig(value.studioTone)) {
     return false;
   }
   return true;
@@ -905,6 +1035,8 @@ export function isAudioEngineTelemetry(value: unknown): value is AudioEngineTele
     typeof value.dopActive === 'boolean' &&
     finiteIn(value.appliedLevelingDb, -40, 24) &&
     finiteIn(value.appliedHeadroomDb, -320, 0) &&
+    (value.limiterReductionDb === undefined || finiteIn(value.limiterReductionDb, -60, 0)) &&
+    (value.studioToneActive === undefined || typeof value.studioToneActive === 'boolean') &&
     finiteIn(value.peakDbLeft, -144, 24) &&
     finiteIn(value.peakDbRight, -144, 24) &&
     intIn(value.clippedSamples, 0, Number.MAX_SAFE_INTEGER) &&

@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { isLibraryReadCommand, type MBListeningQueueRequest, type MobileHeaderPairs, type PlaybackSnapshot } from '@music-bridge/contracts';
+import {
+  createDefaultAudioDspConfig,
+  createDefaultAudioStudioToneConfig,
+  isLibraryReadCommand,
+  type AudioDspConfig,
+  type AudioEngineSnapshot,
+  type MBListeningQueueRequest,
+  type MobileHeaderPairs,
+  type PlaybackSnapshot,
+} from '@music-bridge/contracts';
 import { createMobileRoonRemoteBackend, isMobileRoonRemoteRequest, type MobileRoonRemotePort } from '../src/main/mobile-roon-remote-backend.js';
 import { createMobileDaily35Backend, type MobileDaily35Port } from '../src/main/mobile-daily35-backend.js';
 import { browseListening, createBrowseIpcReader } from '../src/main/mobile-listening-browser.js';
@@ -319,4 +328,109 @@ test('POST /mobile/v1/roon/control action=discoverUpnp 触发 UPnP 扫描并返�
   assert.match(parsed.message, /1 台局域网 UPnP/);
   assert.equal(parsed.state.zones.length, 1);
   assert.equal(parsed.state.zones[0].zoneId, 'mousa-upnp:n200');
+});
+
+test('POST /mobile/v1/audio-engine/studio-tone & reset-clips 同步全套手机同款调音参数并遵守安全锁', async () => {
+  assert.equal(isMobileRoonRemoteRequest('POST', '/mobile/v1/audio-engine/studio-tone'), true);
+  assert.equal(isMobileRoonRemoteRequest('POST', '/mobile/v1/audio-engine/reset-clips'), true);
+
+  let currentCfg: AudioDspConfig = createDefaultAudioDspConfig();
+  let recordingLocked = false;
+  let clipped = 3;
+  const makeSnap = (): AudioEngineSnapshot => ({
+    engineAvailable: true,
+    engineVersion: '1.0.0',
+    activePresetId: null,
+    recordingPureDirectLocked: recordingLocked,
+    config: structuredClone(currentCfg),
+    presets: [],
+    devicePresetBindings: {},
+    coreAudioDevices: [],
+    upnpDevices: [],
+    telemetry: {
+      state: 'playing',
+      backend: 'upnp',
+      deviceName: 'N200-000abb-USB',
+      inputFormat: 'DSD64',
+      outputFormat: '24-bit FLAC / 88.2 kHz',
+      inputSampleRateHz: 88200,
+      outputSampleRateHz: 88200,
+      bitPerfect: false,
+      exclusiveActive: false,
+      integerModeActive: false,
+      dopActive: false,
+      activePeqBandCount: 0,
+      loudnessActive: false,
+      convolutionActive: false,
+      studioToneActive: true,
+      appliedHeadroomDb: 0,
+      appliedLevelingDb: -2.4,
+      peakDbLeft: -3.2,
+      peakDbRight: -3.5,
+      limiterReductionDb: 0.6,
+      clippedSamples: clipped,
+      signalPath: [],
+    },
+    loudnessStatus: {
+      totalTracks: 0,
+      analyzedTracks: 0,
+      pendingTracks: 0,
+      albumCount: 0,
+      scanning: false,
+      currentTrackTitle: null,
+    },
+  });
+
+  const snapshot: PlaybackSnapshot = { state: 'playing', queue: { items: [], index: -1, hasNext: false, hasPrevious: false },
+    positionMs: 0, canNext: false, canPrevious: false, canStop: false, canPause: false, canResume: false };
+  const unexpected = async () => { throw new Error('unexpected'); };
+  const port: MobileRoonRemotePort = {
+    getPlaybackState: async () => snapshot,
+    getVolume: async () => null,
+    listZones: async () => ({ zones: [] }),
+    setVolume: unexpected, selectZone: unexpected, pause: unexpected, resume: unexpected, next: unexpected, previous: unexpected,
+    stop: unexpected, playNeteaseTrack: unexpected, playLocalTrack: unexpected,
+    getAudioEngineSnapshot: async () => makeSnap(),
+    updateAudioConfig: async (cfg) => { currentCfg = structuredClone(cfg); return makeSnap(); },
+    resetAudioClips: async () => { clipped = 0; return makeSnap().telemetry; },
+  };
+  const backend = createMobileRoonRemoteBackend({ auth, assertCurrent() {}, port });
+
+  const tonePayload = {
+    ...createDefaultAudioStudioToneConfig(false),
+    clearBass: 4.5,
+    tiltDb: -1.5,
+    vocalFocus: 2.0,
+    spatialStage: 0.4,
+    transientPunch: 0.3,
+    analogMode: 'tube',
+    analogDepth: 0.55,
+    airAmount: 0.35,
+    volumeLevelingEnabled: true,
+    volumeLevelingTargetLufs: -16,
+  };
+  const res = await backend.dispatch(input('/mobile/v1/audio-engine/studio-tone', tonePayload, randomUUID()));
+  assert.equal(res.status, 200);
+  const parsed = JSON.parse(new TextDecoder().decode(res.body));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.audioEngine.studioTone.clearBass, 4.5);
+  assert.equal(parsed.audioEngine.studioTone.analogMode, 'tube');
+  assert.equal(parsed.audioEngine.volumeLevelingEnabled, true);
+  assert.equal(parsed.audioEngine.volumeLevelingTargetLufs, -16);
+  assert.equal(parsed.audioEngine.limiterReductionDb, 0.6);
+  assert.equal(parsed.audioEngine.clippedSamples, 3);
+  assert.equal(currentCfg.output.pureDirect, false);
+
+  const resetRes = await backend.dispatch(input('/mobile/v1/audio-engine/reset-clips', {}, randomUUID()));
+  assert.equal(resetRes.status, 200);
+  const resetParsed = JSON.parse(new TextDecoder().decode(resetRes.body));
+  assert.equal(resetParsed.ok, true);
+  assert.equal(resetParsed.audioEngine.clippedSamples, 0);
+
+  // Recording Pure Direct lock rejects disabling directSource
+  recordingLocked = true;
+  const lockedRes = await backend.dispatch(input('/mobile/v1/audio-engine/studio-tone', { ...tonePayload, directSource: false }, randomUUID()));
+  const lockedParsed = JSON.parse(new TextDecoder().decode(lockedRes.body));
+  assert.equal(lockedParsed.ok, false);
+  assert.match(lockedParsed.message, /录音母带输出中/);
 });

@@ -8,7 +8,7 @@ import type {
   VolumeRequest,
   VolumeSnapshot,
 } from '@music-bridge/contracts';
-import { createEmptyAudioEngineTelemetry } from '@music-bridge/contracts';
+import { createEmptyAudioEngineTelemetry, hasActiveAudioStudioToneEffects } from '@music-bridge/contracts';
 import type { AudioDspStore } from '../audio-engine/dsp-store.js';
 import {
   AudioEngineProcess,
@@ -65,6 +65,15 @@ function isLosslessFormatHint(formatHint: string): boolean {
 function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr: boolean): boolean {
   // Safety invariant (#01): active software attenuation (< -0.05 dB) MUST NOT be bypassed even in Pure Direct!
   const volActive = config.output.softwareVolumeDb < -0.05;
+  const levelActive = config.volumeLeveling.enabled && Math.abs(levelingDb) > 0.05;
+  const rateCapActive = config.output.maxSampleRateHz > 0;
+  if (config.studioTone && !config.roomCorrection?.enabled) {
+    // Unified Pro Studio Tone mode: EBU R128 volume leveling works independently of Direct Source,
+    // and comparingOriginal keeps the live DSP FLAC stream open for seamless 30 ms click-free A/B!
+    const studioEffectsActive = !config.studioTone.directSource && hasActiveAudioStudioToneEffects(config.studioTone);
+    const abComparing = !config.studioTone.directSource && config.studioTone.comparingOriginal === true;
+    return studioEffectsActive || abComparing || levelActive || volActive || rateCapActive;
+  }
   if (config.output.pureDirect) return volActive;
   const peqActive = countActivePeqBands(config) > 0;
   const loudActive =
@@ -73,9 +82,7 @@ function isDspProcessingNeeded(config: AudioDspConfig, levelingDb: number, hasIr
       ? config.output.softwareVolumeDb < config.loudness.referenceVolumeDb - 0.1
       : config.loudness.tier !== 'off');
   const convActive = config.convolution.enabled && hasIr;
-  const levelActive = config.volumeLeveling.enabled && Math.abs(levelingDb) > 0.05;
   const manualHeadroomActive = config.headroom.mode === 'manual' && config.headroom.manualDb < -0.05;
-  const rateCapActive = config.output.maxSampleRateHz > 0;
   return peqActive || loudActive || convActive || levelActive || volActive || manualHeadroomActive || rateCapActive;
 }
 
@@ -489,10 +496,10 @@ export class UpnpOutputAdapter implements RoonPort {
     await this.mediaServer.ensureListeningForPeer(device.host);
     const { token, publicUrl } = this.mediaServer.registerStream({
       peerIp: device.host,
-      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      mode: useDspStream ? 'dsp-flac' : 'passthrough',
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
-      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
@@ -512,7 +519,7 @@ export class UpnpOutputAdapter implements RoonPort {
       artist: request.metadata.artists.join(' / '),
       album: request.metadata.album,
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
-      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       seekable: !useDspStream,
       ...(useDspStream ? { bitsPerSample: 24 } : {}),
       channels: 2,
@@ -573,10 +580,10 @@ export class UpnpOutputAdapter implements RoonPort {
     await this.mediaServer.ensureListeningForPeer(device.host);
     const { token, publicUrl } = this.mediaServer.registerStream({
       peerIp: device.host,
-      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      mode: useDspStream ? 'dsp-flac' : 'passthrough',
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
-      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
@@ -606,7 +613,7 @@ export class UpnpOutputAdapter implements RoonPort {
         artist: request.metadata.artists.join(' / '),
         album: request.metadata.album,
         ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
-        mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+        mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
         seekable: !useDspStream,
         ...(useDspStream ? { bitsPerSample: 24 } : {}),
         channels: 2,
@@ -711,10 +718,10 @@ export class UpnpOutputAdapter implements RoonPort {
     await this.mediaServer.ensureListeningForPeer(device.host);
     const { token, publicUrl } = this.mediaServer.registerStream({
       peerIp: device.host,
-      mode: useDspStream ? 'dsp-wav' : 'passthrough',
+      mode: useDspStream ? 'dsp-flac' : 'passthrough',
       sourceLoopbackUrl: request.mediaUrl,
       formatHint,
-      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
       ...(request.localFilePath ? { localFilePath: request.localFilePath } : {}),
       ...(ffmpegPath ? { ffmpegPath } : {}),
@@ -743,7 +750,7 @@ export class UpnpOutputAdapter implements RoonPort {
       artist: request.metadata.artists.join(' / '),
       album: request.metadata.album,
       ...(request.metadata.durationMs !== undefined ? { durationMs: request.metadata.durationMs } : {}),
-      mimeType: useDspStream ? 'audio/wav' : mimeTypeForHint(formatHint),
+      mimeType: useDspStream ? 'audio/flac' : mimeTypeForHint(formatHint),
       seekable: !useDspStream,
       ...(useDspStream ? { bitsPerSample: 24 } : {}),
       channels: 2,

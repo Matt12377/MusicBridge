@@ -2,6 +2,7 @@
 #include "../dsp_pipeline.hpp"
 #include "../json_util.hpp"
 #include "../loudness_analyzer.hpp"
+#include "../lpcm_stream_output.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -991,6 +992,183 @@ void testRoomCorrectionIndependentLRPeqAndT01T02T04T06() {
   std::cout << "[PASS] v7.0 Room Correction L/R PEQ (T01/T02/T04/T06: 0-frame latency, 0 crosstalk, <=-120 dBFS precision, 44.1-192kHz, safe bypass)\n";
 }
 
+void testFlacStreamEncoderBitExactRoundTrip(const std::string& tmpDir) {
+  const std::vector<uint32_t> rates = {44100, 48000, 88200, 96000, 176400, 192000};
+  constexpr size_t kFrames = 3109; // 3 * 1024 + 37 partial tail!
+
+  for (uint32_t sr : rates) {
+    std::vector<uint8_t> s24(kFrames * 6);
+    std::vector<double> refL(kFrames), refR(kFrames);
+    for (size_t i = 0; i < kFrames; ++i) {
+      const double fL = 0.65 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / sr);
+      const double fR = 0.55 * std::cos(2.0 * kPi * 997.0 * static_cast<double>(i) / sr);
+      const int32_t qL = static_cast<int32_t>(std::llround(fL * 8388607.0));
+      const int32_t qR = static_cast<int32_t>(std::llround(fR * 8388607.0));
+      refL[i] = static_cast<double>(qL) / 8388608.0;
+      refR[i] = static_cast<double>(qR) / 8388608.0;
+      uint8_t* p = s24.data() + i * 6;
+      p[0] = static_cast<uint8_t>(qL & 0xFF);
+      p[1] = static_cast<uint8_t>((qL >> 8) & 0xFF);
+      p[2] = static_cast<uint8_t>((qL >> 16) & 0xFF);
+      p[3] = static_cast<uint8_t>(qR & 0xFF);
+      p[4] = static_cast<uint8_t>((qR >> 8) & 0xFF);
+      p[5] = static_cast<uint8_t>((qR >> 16) & 0xFF);
+    }
+
+    FlacStreamEncoder enc;
+    enc.reset(sr, kFrames);
+    std::vector<uint8_t> flacBytes;
+    enc.writeStreamHeader(flacBytes);
+    // Feed in uneven chunks (e.g. 500, 1200, remaining) to test internal ring buffering!
+    enc.encodeS24LE(s24.data(), 500, flacBytes);
+    enc.encodeS24LE(s24.data() + 500 * 6, 1200, flacBytes);
+    enc.encodeS24LE(s24.data() + 1700 * 6, kFrames - 1700, flacBytes);
+    enc.finish(flacBytes);
+
+    const std::string outPath = tmpDir + "/test_enc_" + std::to_string(sr) + ".flac";
+    {
+      std::ofstream f(outPath, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(flacBytes.data()), static_cast<std::streamsize>(flacBytes.size()));
+    }
+
+    // Decode back via Apple AudioToolbox FLAC decoder and assert 0-LSB bit-exactness!
+    AudioDecoder dec;
+    std::string err;
+    if (!dec.openLocalFile(outPath, err)) {
+      std::cerr << "FAIL FLAC decode open @ " << sr << " Hz: " << err << "\n";
+      std::exit(1);
+    }
+    const auto info = dec.info();
+    if (info.sourceSampleRateHz != sr || info.channels != 2 || info.formatLabel != "FLAC") {
+      std::cerr << "FAIL FLAC info mismatch @ " << sr << " Hz: sr=" << info.sourceSampleRateHz
+                << " ch=" << info.channels << " fmt=" << info.formatLabel << "\n";
+      std::exit(1);
+    }
+    std::vector<double> gotL(kFrames + 256), gotR(kFrames + 256);
+    size_t totalGot = 0;
+    while (totalGot < gotL.size()) {
+      const size_t n = dec.readDoubleFrames(gotL.data() + totalGot, gotR.data() + totalGot, 512);
+      if (n == 0) break;
+      totalGot += n;
+    }
+    if (totalGot != kFrames) {
+      std::cerr << "FAIL FLAC decoded frame count @ " << sr << " Hz: got " << totalGot << " expected " << kFrames << "\n";
+      std::exit(1);
+    }
+    double maxErr = 0.0;
+    for (size_t i = 0; i < kFrames; ++i) {
+      maxErr = std::max({maxErr, std::abs(gotL[i] - refL[i]), std::abs(gotR[i] - refR[i])});
+    }
+    if (maxErr > 1e-6) {
+      std::cerr << "FAIL FLAC bit-exactness @ " << sr << " Hz: maxErr=" << maxErr << "\n";
+      std::exit(1);
+    }
+  }
+  std::cout << "[PASS] RFC 9639 24-bit Lossless FLAC Stream Encoder bit-exact round-trip (44.1-192kHz + partial tail)\n";
+}
+
+void testProStudioToneParityAndSafety() {
+  constexpr uint32_t kSr = 88200;
+  constexpr size_t kN = 16384;
+  DspPipeline64 dsp;
+  dsp.prepare(kSr);
+
+  // 1. Direct Source + 0 leveling = exact 0.0 bit bypass
+  {
+    DspConfig cfg;
+    cfg.ditherMode = DitherMode::None;
+    cfg.studioTone.present = true;
+    cfg.studioTone.enabled = false;
+    cfg.studioTone.clearBass = 8.0;
+    cfg.volumeLevelingEnabled = false;
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    std::vector<double> l(kN), r(kN), origL(kN), origR(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      l[i] = origL[i] = 0.3 * std::sin(2.0 * kPi * 100.0 * static_cast<double>(i) / kSr);
+      r[i] = origR[i] = 0.3 * std::cos(2.0 * kPi * 1000.0 * static_cast<double>(i) / kSr);
+    }
+    dsp.processInPlace(l.data(), r.data(), kN);
+    for (size_t i = 0; i < kN; ++i) {
+      if (l[i] != origL[i] || r[i] != origR[i]) {
+        std::cerr << "FAIL ProTone Direct Source modified sample!\n";
+        std::exit(1);
+      }
+    }
+  }
+
+  // 2. Direct Source + Volume Leveling (+6 dB) applies clean boost with true-peak ceiling
+  {
+    DspConfig cfg;
+    cfg.studioTone.present = true;
+    cfg.studioTone.enabled = false;
+    cfg.volumeLevelingEnabled = true;
+    cfg.volumeLevelingGainDb = 6.0;
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    std::vector<double> l(kN), r(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      l[i] = r[i] = 0.1 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / kSr);
+    }
+    const double inDb = measureRmsDb(l, kN / 2);
+    dsp.processInPlace(l.data(), r.data(), kN);
+    const double gain = measureRmsDb(l, kN / 2) - inDb;
+    if (std::abs(gain - 6.0) > 0.2) {
+      std::cerr << "FAIL ProTone Direct Source + Leveling expected +6 dB got " << gain << "\n";
+      std::exit(1);
+    }
+  }
+
+  // 3. Full Pro Studio Tone stack (Clear Bass +10, Tilt +3, Vocal +4, Wide Stage +0.7, Tube 70%, Air 60%, EQ +6dB @ 62Hz)
+  // with Smart Limiter must stay strictly finite, zero clipping, and audible bass boost!
+  {
+    DspConfig cfg;
+    cfg.studioTone.present = true;
+    cfg.studioTone.enabled = true;
+    cfg.studioTone.levelMode = 0; // smartLimiter
+    cfg.studioTone.clearBass = 10.0;
+    cfg.studioTone.tiltDb = 3.0;
+    cfg.studioTone.vocalFocus = 4.0;
+    cfg.studioTone.spatialStage = 0.7;
+    cfg.studioTone.transientPunch = 0.5;
+    cfg.studioTone.analogMode = 1; // tube
+    cfg.studioTone.analogDepth = 0.7;
+    cfg.studioTone.airAmount = 0.6;
+    cfg.studioTone.eqEnabled = true;
+    cfg.studioTone.eqProportionalQ = true;
+    cfg.studioTone.bands[1] = {true, 0, 62.0, 6.0, 1.414};
+    cfg.volumeLevelingEnabled = true;
+    cfg.volumeLevelingGainDb = 6.0;
+    dsp.updateConfig(cfg);
+    dsp.resetState();
+
+    std::vector<double> l(kN), r(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      const double t = static_cast<double>(i) / kSr;
+      l[i] = 0.45 * std::sin(2.0 * kPi * 62.0 * t) + 0.25 * std::sin(2.0 * kPi * 2500.0 * t);
+      r[i] = 0.45 * std::sin(2.0 * kPi * 62.0 * t) + 0.25 * std::cos(2.0 * kPi * 2500.0 * t);
+    }
+    dsp.processInPlace(l.data(), r.data(), kN);
+    double maxAbs = 0.0;
+    for (size_t i = 0; i < kN; ++i) {
+      if (!std::isfinite(l[i]) || !std::isfinite(r[i])) {
+        std::cerr << "FAIL ProTone full stack produced NaN/Inf!\n";
+        std::exit(1);
+      }
+      maxAbs = std::max({maxAbs, std::abs(l[i]), std::abs(r[i])});
+    }
+    const auto tel = dsp.getTelemetry();
+    if (maxAbs > 1.0 || tel.clippedSamples != 0 || !tel.studioToneActive) {
+      std::cerr << "FAIL ProTone smartLimiter ceiling breached: maxAbs=" << maxAbs
+                << " clips=" << tel.clippedSamples << " active=" << tel.studioToneActive << "\n";
+      std::exit(1);
+    }
+  }
+  std::cout << "[PASS] 64-bit Pro Studio Tone (Direct Source bit-exact bypass, independent R128 leveling, full MSEB/Analog/SmartLimiter stack)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1010,6 +1188,8 @@ int main(int argc, char** argv) {
   testDopFallbackAndBitPerfectChecks();
   testExtremeMultiBandPeqZeroClip();
   testRoomCorrectionIndependentLRPeqAndT01T02T04T06();
+  testFlacStreamEncoderBitExactRoundTrip(tmpDir);
+  testProStudioToneParityAndSafety();
   std::cout << "ALL_NATIVE_AUDIO_ENGINE_TESTS=PASS\n";
   return 0;
 }

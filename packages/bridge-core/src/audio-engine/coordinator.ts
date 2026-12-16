@@ -124,6 +124,15 @@ export class AudioEngineCoordinator implements LevelingGainResolver {
         ...base.output,
         pureDirect: true,
       },
+      ...(base.studioTone
+        ? {
+            studioTone: {
+              ...base.studioTone,
+              directSource: true,
+              comparingOriginal: false,
+            },
+          }
+        : {}),
     };
   }
 

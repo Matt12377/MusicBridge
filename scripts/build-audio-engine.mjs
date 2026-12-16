@@ -43,6 +43,7 @@ const sourceSha256 = sha(
 )
 
 const units = [
+  'native/audio-engine/pro_tone_dsp.cpp',
   'native/audio-engine/dsp_pipeline.cpp',
   'native/audio-engine/loudness_analyzer.cpp',
   'native/audio-engine/audio_decoder.cpp',
@@ -139,9 +140,11 @@ try {
   if (runTests) {
     const testBin = path.join(work, 'dsp-tests')
     const testUnits = [
+      'native/audio-engine/pro_tone_dsp.cpp',
       'native/audio-engine/dsp_pipeline.cpp',
       'native/audio-engine/loudness_analyzer.cpp',
       'native/audio-engine/audio_decoder.cpp',
+      'native/audio-engine/lpcm_stream_output.cpp',
       'native/audio-engine/tests/dsp_tests.cpp',
     ].map((rel) => path.join(root, rel))
     run('xcrun', ['clang++', ...baseFlags, ...testUnits, ...frameworks, '-o', testBin])

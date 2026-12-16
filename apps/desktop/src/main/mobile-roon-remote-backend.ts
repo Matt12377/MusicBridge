@@ -2,8 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   isMBListeningQueueRequest, isMBQueueEditRequest, isMBQueuePlayEntryRequest,
   mobileCanonicalJson, parseMobileJson, MOBILE_CODEC_LIMITS,
+  createDefaultAudioStudioToneConfig, createDefaultStudioToneBands,
+  AUDIO_PEQ_FILTER_TYPES, AUDIO_STUDIO_TONE_LEVEL_MODES, AUDIO_STUDIO_TONE_ANALOG_MODES,
   type MBListeningQueueRequest, type MBQueueEditRequest, type MBQueuePlayEntryRequest, type LyricsSnapshot, type MobileTrackSelection,
-  type AudioDspConfig, type AudioEngineSnapshot, type AudioTrackLoudnessResult,
+  type AudioDspConfig, type AudioEngineSnapshot, type AudioEngineTelemetry,
+  type AudioPeqBand, type AudioPeqFilterType, type AudioStudioToneConfig,
+  type AudioStudioToneAnalogMode, type AudioStudioToneLevelMode,
+  type AudioTrackLoudnessResult,
   type LocalPlayRequest, type PlaybackSnapshot, type VolumeRequest, type VolumeSnapshot,
   type MobileHeaderPairs, type MobileJsonValue,
 } from '@music-bridge/contracts';
@@ -50,6 +55,7 @@ export interface MobileRoonRemotePort {
   getAudioEngineSnapshot?(): Promise<AudioEngineSnapshot | null>;
   applyAudioPreset?(presetId: string): Promise<AudioEngineSnapshot>;
   updateAudioConfig?(config: AudioDspConfig): Promise<AudioEngineSnapshot>;
+  resetAudioClips?(): Promise<AudioEngineTelemetry>;
   discoverUpnp?(): Promise<AudioEngineSnapshot>;
   getTrackLoudness?(trackId: string): Promise<AudioTrackLoudnessResult>;
 }
@@ -61,6 +67,8 @@ const AUDIO_ENGINE_TRACK_LOUDNESS_PATH = '/mobile/v1/audio-engine/track-loudness
 const AUDIO_ENGINE_PRESET_PATH = '/mobile/v1/audio-engine/preset';
 const AUDIO_ENGINE_LOUDNESS_PATH = '/mobile/v1/audio-engine/loudness';
 const AUDIO_ENGINE_PURE_DIRECT_PATH = '/mobile/v1/audio-engine/pure-direct';
+const AUDIO_ENGINE_STUDIO_TONE_PATH = '/mobile/v1/audio-engine/studio-tone';
+const AUDIO_ENGINE_RESET_CLIPS_PATH = '/mobile/v1/audio-engine/reset-clips';
 
 export function isMobileRoonRemoteRequest(method: string, pathname: string): boolean {
   if (
@@ -76,7 +84,9 @@ export function isMobileRoonRemoteRequest(method: string, pathname: string): boo
     (pathname === CONTROL_PATH ||
       pathname === AUDIO_ENGINE_PRESET_PATH ||
       pathname === AUDIO_ENGINE_LOUDNESS_PATH ||
-      pathname === AUDIO_ENGINE_PURE_DIRECT_PATH)
+      pathname === AUDIO_ENGINE_PURE_DIRECT_PATH ||
+      pathname === AUDIO_ENGINE_STUDIO_TONE_PATH ||
+      pathname === AUDIO_ENGINE_RESET_CLIPS_PATH)
   ) {
     return true;
   }
@@ -97,8 +107,153 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 }
 
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function readFiniteNumber(obj: Record<string, unknown>, key: string, fallback: number, min: number, max: number): number {
+  const v = obj[key];
+  if (v === undefined) return fallback;
+  if (typeof v !== 'number' || !Number.isFinite(v)) {
+    throw new MobileServiceError(400, 'INVALID_REQUEST');
+  }
+  return clampNumber(v, min, max);
+}
+
+interface ParsedStudioToneUpdate {
+  studioTone: AudioStudioToneConfig;
+  volumeLevelingEnabled?: boolean;
+  volumeLevelingTargetLufs?: number;
+  volumeLevelingPreventClipping?: boolean;
+}
+
+function parseStudioToneUpdate(raw: unknown): ParsedStudioToneUpdate {
+  if (!isPlainRecord(raw)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+  const defaults = createDefaultAudioStudioToneConfig(false);
+
+  const directSource = typeof raw.directSource === 'boolean' ? raw.directSource : defaults.directSource;
+  const comparingOriginal =
+    raw.comparingOriginal === undefined
+      ? false
+      : typeof raw.comparingOriginal === 'boolean'
+        ? raw.comparingOriginal
+        : (() => { throw new MobileServiceError(400, 'INVALID_REQUEST'); })();
+
+  const levelModeRaw = raw.levelMode ?? defaults.levelMode;
+  if (typeof levelModeRaw !== 'string' || !(AUDIO_STUDIO_TONE_LEVEL_MODES as readonly string[]).includes(levelModeRaw)) {
+    throw new MobileServiceError(400, 'INVALID_REQUEST');
+  }
+  const analogModeRaw = raw.analogMode ?? defaults.analogMode;
+  if (typeof analogModeRaw !== 'string' || !(AUDIO_STUDIO_TONE_ANALOG_MODES as readonly string[]).includes(analogModeRaw)) {
+    throw new MobileServiceError(400, 'INVALID_REQUEST');
+  }
+
+  const eqEnabled =
+    raw.eqEnabled === undefined
+      ? defaults.eqEnabled
+      : typeof raw.eqEnabled === 'boolean'
+        ? raw.eqEnabled
+        : (() => { throw new MobileServiceError(400, 'INVALID_REQUEST'); })();
+  const eqProportionalQ =
+    raw.eqProportionalQ === undefined
+      ? defaults.eqProportionalQ
+      : typeof raw.eqProportionalQ === 'boolean'
+        ? raw.eqProportionalQ
+        : (() => { throw new MobileServiceError(400, 'INVALID_REQUEST'); })();
+
+  let bands: AudioPeqBand[];
+  if (raw.bands === undefined) {
+    bands = createDefaultStudioToneBands();
+  } else {
+    if (!Array.isArray(raw.bands) || raw.bands.length !== 10) {
+      throw new MobileServiceError(400, 'INVALID_REQUEST');
+    }
+    bands = raw.bands.map((entry, idx) => {
+      if (!isPlainRecord(entry)) throw new MobileServiceError(400, 'INVALID_REQUEST');
+      const id =
+        typeof entry.id === 'string' && entry.id.trim().length > 0 && entry.id.length <= 64
+          ? entry.id.trim()
+          : `st-b${idx + 1}`;
+      const enabled = typeof entry.enabled === 'boolean' ? entry.enabled : true;
+      const typeRaw = typeof entry.type === 'string' ? entry.type : 'peaking';
+      if (!(AUDIO_PEQ_FILTER_TYPES as readonly string[]).includes(typeRaw)) {
+        throw new MobileServiceError(400, 'INVALID_REQUEST');
+      }
+      const freqRaw = entry.frequencyHz ?? entry.freq;
+      if (typeof freqRaw !== 'number' || !Number.isFinite(freqRaw)) {
+        throw new MobileServiceError(400, 'INVALID_REQUEST');
+      }
+      const gainRaw = entry.gainDb ?? 0;
+      if (typeof gainRaw !== 'number' || !Number.isFinite(gainRaw)) {
+        throw new MobileServiceError(400, 'INVALID_REQUEST');
+      }
+      const qRaw = entry.q ?? 1.414;
+      if (typeof qRaw !== 'number' || !Number.isFinite(qRaw)) {
+        throw new MobileServiceError(400, 'INVALID_REQUEST');
+      }
+      return {
+        id,
+        enabled,
+        type: typeRaw as AudioPeqFilterType,
+        frequencyHz: clampNumber(freqRaw, 20, 20_000),
+        gainDb: clampNumber(gainRaw, -12, 12),
+        q: clampNumber(qRaw, 0.2, 12),
+        channel: 'stereo' as const,
+      };
+    });
+  }
+
+  const studioTone: AudioStudioToneConfig = {
+    directSource,
+    comparingOriginal,
+    levelMode: levelModeRaw as AudioStudioToneLevelMode,
+    preampDb: readFiniteNumber(raw, 'preampDb', defaults.preampDb, -12, 6),
+    eqEnabled,
+    eqProportionalQ,
+    bands,
+    clearBass: readFiniteNumber(raw, 'clearBass', defaults.clearBass, 0, 10),
+    tiltDb: readFiniteNumber(raw, 'tiltDb', defaults.tiltDb, -6, 6),
+    vocalFocus: readFiniteNumber(raw, 'vocalFocus', defaults.vocalFocus, -6, 6),
+    spatialStage: readFiniteNumber(raw, 'spatialStage', defaults.spatialStage, -1, 1),
+    transientPunch: readFiniteNumber(raw, 'transientPunch', defaults.transientPunch, -1, 1),
+    analogMode: analogModeRaw as AudioStudioToneAnalogMode,
+    analogDepth: readFiniteNumber(raw, 'analogDepth', defaults.analogDepth, 0, 1),
+    airAmount: readFiniteNumber(raw, 'airAmount', defaults.airAmount, 0, 1),
+  };
+
+  let volumeLevelingEnabled: boolean | undefined;
+  if (raw.volumeLevelingEnabled !== undefined) {
+    if (typeof raw.volumeLevelingEnabled !== 'boolean') {
+      throw new MobileServiceError(400, 'INVALID_REQUEST');
+    }
+    volumeLevelingEnabled = raw.volumeLevelingEnabled;
+  }
+  let volumeLevelingTargetLufs: number | undefined;
+  if (raw.volumeLevelingTargetLufs !== undefined) {
+    if (typeof raw.volumeLevelingTargetLufs !== 'number' || !Number.isFinite(raw.volumeLevelingTargetLufs)) {
+      throw new MobileServiceError(400, 'INVALID_REQUEST');
+    }
+    volumeLevelingTargetLufs = clampNumber(raw.volumeLevelingTargetLufs, -23, -9);
+  }
+  let volumeLevelingPreventClipping: boolean | undefined;
+  if (raw.volumeLevelingPreventClipping !== undefined) {
+    if (typeof raw.volumeLevelingPreventClipping !== 'boolean') {
+      throw new MobileServiceError(400, 'INVALID_REQUEST');
+    }
+    volumeLevelingPreventClipping = raw.volumeLevelingPreventClipping;
+  }
+
+  return {
+    studioTone,
+    ...(volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled } : {}),
+    ...(volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs } : {}),
+    ...(volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping } : {}),
+  };
+}
+
 function summarizeAudioEngine(ae: AudioEngineSnapshot | null | undefined) {
   if (!ae) return null;
+  const studioTone = ae.config.studioTone ?? createDefaultAudioStudioToneConfig(ae.config.output.pureDirect);
   return {
     available: ae.engineAvailable,
     pureDirect: ae.config.output.pureDirect,
@@ -113,6 +268,18 @@ function summarizeAudioEngine(ae: AudioEngineSnapshot | null | undefined) {
     deviceName: ae.telemetry.deviceName,
     outputFormat: ae.telemetry.outputFormat,
     bitPerfect: ae.telemetry.bitPerfect,
+    sampleRateHz: ae.telemetry.outputSampleRateHz ?? ae.telemetry.inputSampleRateHz ?? null,
+    peakDbLeft: ae.telemetry.peakDbLeft,
+    peakDbRight: ae.telemetry.peakDbRight,
+    limiterReductionDb: ae.telemetry.limiterReductionDb ?? 0,
+    clippedSamples: ae.telemetry.clippedSamples,
+    telemetryState: ae.telemetry.state,
+    studioToneActive: ae.telemetry.studioToneActive === true,
+    volumeLevelingEnabled: ae.config.volumeLeveling.enabled,
+    volumeLevelingTargetLufs: ae.config.volumeLeveling.targetLufs,
+    volumeLevelingPreventClipping: ae.config.volumeLeveling.preventClipping,
+    appliedLevelingDb: ae.telemetry.appliedLevelingDb,
+    studioTone,
     presets: ae.presets.map((p) => ({ id: p.id, name: p.name, builtIn: p.builtIn })),
   };
 }
@@ -300,8 +467,54 @@ export function createMobileRoonRemoteBackend(options: {
         }
         const next: AudioDspConfig = structuredClone(snap.config);
         next.output.pureDirect = enabled;
+        if (next.studioTone) {
+          next.studioTone = { ...next.studioTone, directSource: enabled, comparingOriginal: false };
+        }
         await options.port.updateAudioConfig(next);
         return { ok: true, message: enabled ? '已开启 Pure Direct 纯直通。' : '已关闭 Pure Direct，恢复 64-bit DSP 调音。' };
+      };
+
+      const updateStudioToneAction = async (
+        update: ParsedStudioToneUpdate,
+      ): Promise<{ ok: boolean; message: string }> => {
+        if (!options.port.getAudioEngineSnapshot || !options.port.updateAudioConfig) {
+          return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        }
+        const snap = await options.port.getAudioEngineSnapshot();
+        if (!snap) return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        if (snap.recordingPureDirectLocked && !update.studioTone.directSource) {
+          return { ok: false, message: '录音母带输出中，已自动锁定原声直通。' };
+        }
+        if (snap.config.roomCorrection?.enabled) {
+          return { ok: false, message: '请先在听音室关闭房间校正，再使用家庭音响 DSP 调音室。' };
+        }
+        const next: AudioDspConfig = structuredClone(snap.config);
+        next.studioTone = update.studioTone;
+        next.output.pureDirect = update.studioTone.directSource;
+        if (update.volumeLevelingEnabled !== undefined) {
+          next.volumeLeveling.enabled = update.volumeLevelingEnabled;
+        }
+        if (update.volumeLevelingTargetLufs !== undefined) {
+          next.volumeLeveling.targetLufs = update.volumeLevelingTargetLufs;
+        }
+        if (update.volumeLevelingPreventClipping !== undefined) {
+          next.volumeLeveling.preventClipping = update.volumeLevelingPreventClipping;
+        }
+        await options.port.updateAudioConfig(next);
+        return {
+          ok: true,
+          message: update.studioTone.directSource
+            ? '家庭音响已切换为音源直通。'
+            : '已同步 64-bit 家庭音响调音参数。',
+        };
+      };
+
+      const resetAudioClipsAction = async (): Promise<{ ok: boolean; message: string }> => {
+        if (!options.port.resetAudioClips) {
+          return { ok: false, message: 'Mac 端 64-bit 音频引擎未就绪。' };
+        }
+        await options.port.resetAudioClips();
+        return { ok: true, message: '已清除削波计数器。' };
       };
 
       if (input.method === 'POST' && input.path === AUDIO_ENGINE_PRESET_PATH) {
@@ -330,6 +543,31 @@ export function createMobileRoonRemoteBackend(options: {
           throw new MobileServiceError(400, 'INVALID_REQUEST');
         }
         const res = await setPureDirectAction(parsed.value.enabled);
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'POST' && input.path === AUDIO_ENGINE_STUDIO_TONE_PATH) {
+        const parsed = parseMobileJson(input.body, MOBILE_CODEC_LIMITS, 'request');
+        if (!parsed.ok || !isPlainRecord(parsed.value)) {
+          throw new MobileServiceError(400, 'INVALID_REQUEST');
+        }
+        const payload = isPlainRecord(parsed.value.studioTone)
+          ? {
+              ...parsed.value.studioTone,
+              ...(parsed.value.volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled: parsed.value.volumeLevelingEnabled } : {}),
+              ...(parsed.value.volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs: parsed.value.volumeLevelingTargetLufs } : {}),
+              ...(parsed.value.volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping: parsed.value.volumeLevelingPreventClipping } : {}),
+            }
+          : parsed.value;
+        const update = parseStudioToneUpdate(payload);
+        const res = await updateStudioToneAction(update);
+        const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
+        return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
+      }
+
+      if (input.method === 'POST' && input.path === AUDIO_ENGINE_RESET_CLIPS_PATH) {
+        const res = await resetAudioClipsAction();
         const ae = options.port.getAudioEngineSnapshot ? await options.port.getAudioEngineSnapshot() : null;
         return encodeJsonReply(200, { ...res, audioEngine: summarizeAudioEngine(ae) } as unknown as MobileJsonValue);
       }
@@ -630,6 +868,27 @@ export function createMobileRoonRemoteBackend(options: {
               throw new MobileServiceError(400, 'INVALID_REQUEST');
             }
             const res = await setPureDirectAction(body.pureDirect);
+            ok = res.ok;
+            message = res.message;
+            break;
+          }
+          case 'updateStudioTone': {
+            const payload = isPlainRecord(body.studioTone)
+              ? {
+                  ...body.studioTone,
+                  ...(body.volumeLevelingEnabled !== undefined ? { volumeLevelingEnabled: body.volumeLevelingEnabled } : {}),
+                  ...(body.volumeLevelingTargetLufs !== undefined ? { volumeLevelingTargetLufs: body.volumeLevelingTargetLufs } : {}),
+                  ...(body.volumeLevelingPreventClipping !== undefined ? { volumeLevelingPreventClipping: body.volumeLevelingPreventClipping } : {}),
+                }
+              : body;
+            const update = parseStudioToneUpdate(payload);
+            const res = await updateStudioToneAction(update);
+            ok = res.ok;
+            message = res.message;
+            break;
+          }
+          case 'resetClips': {
+            const res = await resetAudioClipsAction();
             ok = res.ok;
             message = res.message;
             break;

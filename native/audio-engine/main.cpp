@@ -157,6 +157,50 @@ DspConfig parseDspConfig(const json::Value& obj) {
       }
     }
   }
+  if (const auto* st = obj.get("studioTone"); st && st->isObject()) {
+    cfg.studioTone.present = true;
+    const bool directSource = st->get("directSource") ? st->get("directSource")->asBool(true) : true;
+    cfg.studioTone.enabled = !directSource;
+    if (const auto* v = st->get("comparingOriginal")) cfg.studioTone.comparingOriginal = v->asBool(false);
+    if (const auto* v = st->get("levelMode")) {
+      cfg.studioTone.levelMode = (v->asString() == "manual_linear") ? 1U : 0U;
+    }
+    if (const auto* v = st->get("preampDb")) cfg.studioTone.preampDb = v->asDouble(0.0);
+    if (const auto* v = st->get("eqEnabled")) cfg.studioTone.eqEnabled = v->asBool(true);
+    if (const auto* v = st->get("eqProportionalQ")) cfg.studioTone.eqProportionalQ = v->asBool(true);
+    if (const auto* bands = st->get("bands"); bands && bands->isArray()) {
+      const auto& arr = bands->asArray();
+      const size_t n = std::min(arr.size(), kProToneMaxBands);
+      for (size_t i = 0; i < n; ++i) {
+        const auto& b = arr[i];
+        ProToneBandSpec spec;
+        if (const auto* x = b.get("enabled")) spec.enabled = x->asBool(true);
+        if (const auto* x = b.get("type")) {
+          const auto t = parseFilterType(x->asString("peaking"));
+          spec.type = (t == PeqFilterType::LowShelf)    ? 1
+                      : (t == PeqFilterType::HighShelf) ? 2
+                      : (t == PeqFilterType::LowPass)   ? 3
+                      : (t == PeqFilterType::HighPass)  ? 4
+                                                        : 0;
+        }
+        if (const auto* x = b.get("frequencyHz")) spec.frequencyHz = x->asDouble(1000.0);
+        if (const auto* x = b.get("gainDb")) spec.gainDb = x->asDouble(0.0);
+        if (const auto* x = b.get("q")) spec.q = x->asDouble(1.414);
+        cfg.studioTone.bands[i] = spec;
+      }
+    }
+    if (const auto* v = st->get("clearBass")) cfg.studioTone.clearBass = v->asDouble(0.0);
+    if (const auto* v = st->get("tiltDb")) cfg.studioTone.tiltDb = v->asDouble(0.0);
+    if (const auto* v = st->get("vocalFocus")) cfg.studioTone.vocalFocus = v->asDouble(0.0);
+    if (const auto* v = st->get("spatialStage")) cfg.studioTone.spatialStage = v->asDouble(0.0);
+    if (const auto* v = st->get("transientPunch")) cfg.studioTone.transientPunch = v->asDouble(0.0);
+    if (const auto* v = st->get("analogMode")) {
+      const auto s = v->asString();
+      cfg.studioTone.analogMode = (s == "tube") ? 1U : (s == "tape" ? 2U : (s == "vinyl" ? 3U : 0U));
+    }
+    if (const auto* v = st->get("analogDepth")) cfg.studioTone.analogDepth = v->asDouble(0.5);
+    if (const auto* v = st->get("airAmount")) cfg.studioTone.airAmount = v->asDouble(0.0);
+  }
   return cfg;
 }
 
@@ -192,6 +236,7 @@ class AudioEngineDaemon {
     uint32_t maxSampleRateHz = 0;
     uint16_t lpcmPort = 0;
     std::string lpcmStreamId;
+    std::string lpcmFormat = "wav"; // "wav" | "flac"
     uint64_t startPositionMs = 0;
     uint64_t endPositionMs = 0;
     bool hasDsp = false;
@@ -219,6 +264,7 @@ class AudioEngineDaemon {
     job.maxSampleRateHz = cmd.get("maxSampleRateHz") ? static_cast<uint32_t>(std::max<int64_t>(0, cmd.get("maxSampleRateHz")->asInt64(0))) : 0;
     job.lpcmPort = cmd.get("lpcmPort") ? static_cast<uint16_t>(std::clamp<int64_t>(cmd.get("lpcmPort")->asInt64(0), 0, 65535)) : 0;
     job.lpcmStreamId = cmd.get("lpcmStreamId") ? cmd.get("lpcmStreamId")->asString() : job.sessionId;
+    job.lpcmFormat = cmd.get("lpcmFormat") ? cmd.get("lpcmFormat")->asString("wav") : "wav";
     job.startPositionMs = cmd.get("startPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("startPositionMs")->asInt64(0))) : 0;
     job.endPositionMs = cmd.get("endPositionMs") ? static_cast<uint64_t>(std::max<int64_t>(0, cmd.get("endPositionMs")->asInt64(0))) : 0;
     if (const auto* dsp = cmd.get("dsp"); dsp && dsp->isObject()) {
@@ -368,7 +414,7 @@ class AudioEngineDaemon {
                                               std::to_string(info.sourceSampleRateHz) + " Hz")
        << ",\"outputFormat\":" << json::escape(
               job.outputMode == "lpcm-stream"
-                  ? ("24-bit LPCM / " + std::to_string(outSampleRate) + " Hz")
+                  ? ((job.lpcmFormat == "flac" ? "24-bit FLAC / " : "24-bit LPCM / ") + std::to_string(outSampleRate) + " Hz")
                   : (dopActive
                          ? ("DoP DSD (" + std::to_string(outSampleRate) + " Hz Integer)")
                          : ((caFacts && caFacts->integerModeActive ? "CoreAudio Integer " : "CoreAudio Float ") +
@@ -387,6 +433,7 @@ class AudioEngineDaemon {
        << ",\"dopActive\":" << (dopActive ? "true" : "false")
        << ",\"peqActive\":" << ((dopActive ? false : t.peqActive) ? "true" : "false")
        << ",\"loudnessActive\":" << ((dopActive ? false : t.loudnessActive) ? "true" : "false")
+       << ",\"studioToneActive\":" << ((dopActive ? false : t.studioToneActive) ? "true" : "false")
        << ",\"convolutionActive\":" << ((dopActive ? false : t.convolutionActive) ? "true" : "false")
        << ",\"roomCorrectionActive\":" << ((dopActive ? false : t.roomCorrectionActive) ? "true" : "false")
        << ",\"roomCorrectionDesignDigest\":" << (t.roomCorrectionDesignDigest.empty() ? "null" : json::escape(t.roomCorrectionDesignDigest))
@@ -394,6 +441,7 @@ class AudioEngineDaemon {
        << ",\"roomCorrectionFixedLatencyFrames\":" << t.roomCorrectionFixedLatencyFrames
        << ",\"appliedHeadroomDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedHeadroomDb)
        << ",\"appliedLevelingDb\":" << json::formatDouble(dopActive ? 0.0 : t.appliedLevelingDb)
+       << ",\"limiterReductionDb\":" << json::formatDouble(dopActive ? 0.0 : t.limiterReductionDb)
        << ",\"peakDbLeft\":" << json::formatDouble(t.peakDbLeft)
        << ",\"peakDbRight\":" << json::formatDouble(t.peakDbRight)
        << ",\"clippedSamples\":" << t.clippedSamples << '}';
@@ -428,8 +476,9 @@ class AudioEngineDaemon {
       // stays authoritative in dspConfig_; only track-specific leveling & source true peak swap in.
       if (job.isQueuedNext) {
         std::lock_guard<std::mutex> lock(dspMutex_);
-        dspConfig_.volumeLevelingGainDb =
-            (dspConfig_.volumeLevelingEnabled && !dspConfig_.pureDirect) ? job.trackLevelingGainDb : 0.0;
+        const bool allowLeveling = dspConfig_.volumeLevelingEnabled &&
+                                   (dspConfig_.studioTone.present || !dspConfig_.pureDirect);
+        dspConfig_.volumeLevelingGainDb = allowLeveling ? job.trackLevelingGainDb : 0.0;
         dspConfig_.hasSourceTruePeak = job.hasTrackSourceTruePeak;
         dspConfig_.sourceTruePeakDb = job.trackSourceTruePeakDb;
         dsp_.updateConfig(dspConfig_);
@@ -599,7 +648,8 @@ class AudioEngineDaemon {
                                      ? static_cast<uint64_t>(std::llround(
                                            static_cast<double>(segDurationMs) * static_cast<double>(desiredRate) / 1000.0))
                                      : 0ULL;
-      if (!lpcmOut.open(job.lpcmPort, job.lpcmStreamId, desiredRate, estFrames, true, err)) {
+      const auto streamFmt = (job.lpcmFormat == "flac") ? LpcmStreamFormat::Flac : LpcmStreamFormat::Wav;
+      if (!lpcmOut.open(job.lpcmPort, job.lpcmStreamId, desiredRate, estFrames, streamFmt, err)) {
         emitError(job.sessionId, err);
         return false;
       }
@@ -888,6 +938,9 @@ class AudioEngineDaemon {
           if (!pushProcessedBlock(zL.data(), zR.data(), take)) return false;
           remaining -= take;
         }
+      }
+      if (job.outputMode == "lpcm-stream") {
+        lpcmOut.finish();
       }
     }
 

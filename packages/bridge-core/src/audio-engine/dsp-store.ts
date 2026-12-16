@@ -181,8 +181,13 @@ export class AudioDspStore {
   }
 
   private save(): void {
+    // Never persist transient A/B original comparison flag to disk across restarts.
+    const toPersist = structuredClone(this.state);
+    if (toPersist.config.studioTone?.comparingOriginal) {
+      toPersist.config.studioTone = { ...toPersist.config.studioTone, comparingOriginal: false };
+    }
     const tmp = `${this.stateFilePath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(tmp, `${JSON.stringify(toPersist, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.stateFilePath);
   }
 
@@ -373,6 +378,13 @@ export class AudioDspStore {
     if (this.state.config.roomCorrection?.enabled) return null;
     if (preset.id === 'builtin-pure-direct') {
       this.state.config.output.pureDirect = true;
+      if (this.state.config.studioTone) {
+        this.state.config.studioTone = {
+          ...this.state.config.studioTone,
+          directSource: true,
+          comparingOriginal: false,
+        };
+      }
       this.state.activePresetId = preset.id;
       this.save();
       return this.getConfig();

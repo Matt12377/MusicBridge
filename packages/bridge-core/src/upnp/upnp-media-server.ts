@@ -10,7 +10,7 @@ import { findLocalLanIpv4ForPeer, isPrivateIpv4 } from './ssdp-discovery.js';
 export interface UpnpStreamDescriptor {
   token: string;
   peerIp: string;
-  mode: 'passthrough' | 'dsp-wav';
+  mode: 'passthrough' | 'dsp-wav' | 'dsp-flac';
   sourceLoopbackUrl: string;
   formatHint: string;
   mimeType: string;
@@ -27,6 +27,7 @@ export interface UpnpStreamDescriptor {
 }
 
 const WAV_HEADER_BYTES = 44;
+const FLAC_HEADER_BYTES = 42; // "fLaC" (4) + block hdr (4) + STREAMINFO (34)
 const MAX_STREAMING_WAV_DATA_BYTES = 2_147_483_388; // Matches LpcmStreamOutput kAlignedStreamingWavBytes (exact multiple of 6)
 const MAX_EOF_SILENCE_PAD_BYTES = 131_072; // <= ~0.5s @ 44.1kHz/24-bit; closes tiny rounding deficits cleanly
 const DSP_STREAM_STARTUP_TIMEOUT_MS = 15_000;
@@ -36,6 +37,7 @@ interface PendingLpcmEntry {
   descriptor: UpnpStreamDescriptor;
   stream: PassThrough;
   res: ServerResponse;
+  rangeStartBytes: number | null;
   headersReady: boolean;
   abortBeforeHeaders: (statusCode: number) => void;
   markHeadersReady: () => void;
@@ -129,10 +131,11 @@ export class UpnpMediaServer {
 
   private handleLpcmSocket(socket: Socket): void {
     let preambleBuf: Buffer = Buffer.alloc(0);
-    let wavHdrBuf: Buffer = Buffer.alloc(0);
+    let hdrBuf: Buffer = Buffer.alloc(0);
     let entry: PendingLpcmEntry | null = null;
     let preambleDone = false;
-    let wavHeaderDone = false;
+    let streamHeaderDone = false;
+    let streamKind: 'wav' | 'flac' = 'wav';
     let streamFinished = false;
     let sampleRateHz = 0;
     let totalContentLength: number | null = null;
@@ -171,21 +174,75 @@ export class UpnpMediaServer {
       }
     };
 
+    const consumeFlacHeader = (incoming: Buffer): void => {
+      if (!entry) return;
+      hdrBuf = hdrBuf.length === 0 ? incoming : Buffer.concat([hdrBuf, incoming]);
+      if (hdrBuf.length < FLAC_HEADER_BYTES) return;
+
+      const flacHeader = Buffer.from(hdrBuf.subarray(0, FLAC_HEADER_BYTES));
+      const firstFrames = hdrBuf.subarray(FLAC_HEADER_BYTES);
+      hdrBuf = Buffer.alloc(0);
+      streamHeaderDone = true;
+
+      const validFlac = flacHeader.subarray(0, 4).toString('ascii') === 'fLaC';
+      if (
+        validFlac &&
+        entry.descriptor.durationMs &&
+        entry.descriptor.durationMs > 0 &&
+        Number.isFinite(sampleRateHz) &&
+        sampleRateHz > 0
+      ) {
+        // Patch 36-bit STREAMINFO totalSamples if native decoder left it 0 (e.g. FFmpeg pipe for APE/WV/OGG)
+        const packed = flacHeader.readBigUInt64BE(18);
+        const existingSamples = packed & 0xfffffffffn;
+        if (existingSamples === 0n) {
+          const startMs = Math.max(0, entry.descriptor.startPositionMs ?? 0);
+          const endMs =
+            entry.descriptor.endPositionMs && entry.descriptor.endPositionMs > startMs
+              ? entry.descriptor.endPositionMs
+              : entry.descriptor.durationMs;
+          const effectiveMs = Math.max(1_000, endMs - startMs);
+          const estSamples = BigInt(Math.round((effectiveMs * sampleRateHz) / 1000)) & 0xfffffffffn;
+          flacHeader.writeBigUInt64BE((packed & ~0xfffffffffn) | estSamples, 18);
+        }
+      }
+
+      if (entry.res.destroyed || entry.res.writableEnded) {
+        socket.destroy();
+        return;
+      }
+
+      entry.markHeadersReady();
+      if (!entry.res.headersSent) {
+        entry.res.writeHead(200, {
+          'Content-Type': 'audio/flac',
+          'transferMode.dlna.org': 'Streaming',
+          'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
+          'Cache-Control': 'no-store',
+        });
+      }
+      entry.stream.pipe(entry.res);
+
+      writeFramed(flacHeader);
+      if (firstFrames.length > 0) writeFramed(firstFrames);
+    };
+
     const consumeWavHeader = (incoming: Buffer): void => {
       if (!entry) return;
-      wavHdrBuf = wavHdrBuf.length === 0 ? incoming : Buffer.concat([wavHdrBuf, incoming]);
-      if (wavHdrBuf.length < WAV_HEADER_BYTES) return;
+      hdrBuf = hdrBuf.length === 0 ? incoming : Buffer.concat([hdrBuf, incoming]);
+      if (hdrBuf.length < WAV_HEADER_BYTES) return;
 
-      const wavHeader = Buffer.from(wavHdrBuf.subarray(0, WAV_HEADER_BYTES));
-      const firstPcm = wavHdrBuf.subarray(WAV_HEADER_BYTES);
-      wavHdrBuf = Buffer.alloc(0);
-      wavHeaderDone = true;
+      const wavHeader = Buffer.from(hdrBuf.subarray(0, WAV_HEADER_BYTES));
+      const firstPcm = hdrBuf.subarray(WAV_HEADER_BYTES);
+      hdrBuf = Buffer.alloc(0);
+      streamHeaderDone = true;
 
       const validWav =
         wavHeader.subarray(0, 4).toString('ascii') === 'RIFF' &&
         wavHeader.subarray(8, 12).toString('ascii') === 'WAVE' &&
         wavHeader.subarray(36, 40).toString('ascii') === 'data';
 
+      let fullWavBytes: number | null = null;
       if (validWav) {
         let dataBytes = wavHeader.readUInt32LE(40);
         // When native decoder doesn't know duration (e.g. FFmpeg pipe for APE/WV/OGG),
@@ -209,13 +266,19 @@ export class UpnpMediaServer {
           wavHeader.writeUInt32LE(patchedDataBytes, 40);
           dataBytes = patchedDataBytes;
         }
-        totalContentLength = WAV_HEADER_BYTES + dataBytes;
+        fullWavBytes = WAV_HEADER_BYTES + dataBytes;
       }
 
       if (entry.res.destroyed || entry.res.writableEnded) {
         socket.destroy();
         return;
       }
+
+      // Defense-in-depth: if an MPD renderer explicitly requests Range: bytes=44- on a WAV stream,
+      // serve exact 206 Partial Content starting at PCM byte 0 so 24-bit 6-byte framing NEVER shifts by 44 % 6 = 2 bytes!
+      const skipHeaderForRange44 =
+        entry.rangeStartBytes === WAV_HEADER_BYTES && fullWavBytes !== null && fullWavBytes > WAV_HEADER_BYTES;
+      totalContentLength = skipHeaderForRange44 ? fullWavBytes! - WAV_HEADER_BYTES : fullWavBytes;
 
       entry.markHeadersReady();
       if (!entry.res.headersSent) {
@@ -225,27 +288,33 @@ export class UpnpMediaServer {
           'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
           'Cache-Control': 'no-store',
         };
-        // Explicit Content-Length is required by strict MPD/UPnP renderers (e.g. Aurender N200)
-        // which abort chunked audio/wav streams immediately. Deliberately omit Accept-Ranges: none
-        // so MPD fetches the stream in a single clean GET without Range retry loops.
-        if (totalContentLength !== null && totalContentLength > WAV_HEADER_BYTES) {
+        if (skipHeaderForRange44) {
+          headers['Content-Range'] = `bytes ${WAV_HEADER_BYTES}-${fullWavBytes! - 1}/${fullWavBytes}`;
           headers['Content-Length'] = String(totalContentLength);
+          entry.res.writeHead(206, headers);
+        } else {
+          if (totalContentLength !== null && totalContentLength > WAV_HEADER_BYTES) {
+            headers['Content-Length'] = String(totalContentLength);
+          }
+          entry.res.writeHead(200, headers);
         }
-        entry.res.writeHead(200, headers);
       }
       entry.stream.pipe(entry.res);
 
-      writeFramed(wavHeader);
+      if (!skipHeaderForRange44) {
+        writeFramed(wavHeader);
+      }
       if (firstPcm.length > 0) writeFramed(firstPcm);
     };
 
     const onData = (chunk: Buffer) => {
-      if (wavHeaderDone) {
+      if (streamHeaderDone) {
         writeFramed(chunk);
         return;
       }
       if (preambleDone) {
-        consumeWavHeader(chunk);
+        if (streamKind === 'flac') consumeFlacHeader(chunk);
+        else consumeWavHeader(chunk);
         return;
       }
       preambleBuf = Buffer.concat([preambleBuf, chunk]);
@@ -259,10 +328,11 @@ export class UpnpMediaServer {
       preambleBuf = Buffer.alloc(0);
       preambleDone = true;
       const parts = line.split(' ');
-      if (parts[0] !== 'MOUSA-LPCM-V1' || !parts[1]) {
+      if ((parts[0] !== 'MOUSA-LPCM-V1' && parts[0] !== 'MOUSA-FLAC-V1') || !parts[1]) {
         socket.destroy();
         return;
       }
+      streamKind = parts[0] === 'MOUSA-FLAC-V1' ? 'flac' : 'wav';
       const streamId = parts[1];
       sampleRateHz = Number(parts[2] ?? 0);
       const found = this.pendingLpcmStreams.get(streamId);
@@ -274,7 +344,10 @@ export class UpnpMediaServer {
       entry.stream.once('close', () => {
         if (!socket.destroyed) socket.destroy();
       });
-      if (rest.length > 0) consumeWavHeader(rest);
+      if (rest.length > 0) {
+        if (streamKind === 'flac') consumeFlacHeader(rest);
+        else consumeWavHeader(rest);
+      }
     };
 
     socket.on('data', onData);
@@ -315,7 +388,12 @@ export class UpnpMediaServer {
       throw new Error('UPnP LAN 媒体服务未就绪');
     }
     const token = randomBytes(24).toString('hex');
-    const ext = input.mode === 'dsp-wav' ? 'wav' : (input.formatHint.replace(/[^a-z0-9]/giu, '').toLowerCase() || 'flac');
+    const ext =
+      input.mode === 'dsp-flac'
+        ? 'flac'
+        : input.mode === 'dsp-wav'
+          ? 'wav'
+          : (input.formatHint.replace(/[^a-z0-9]/giu, '').toLowerCase() || 'flac');
     this.descriptors.set(token, { ...input, token });
     return {
       token,
@@ -375,10 +453,11 @@ export class UpnpMediaServer {
       return;
     }
 
-    // DSP WAV live streaming mode
+    // DSP FLAC / WAV live streaming mode
+    const isFlac = descriptor.mode === 'dsp-flac';
     if (req.method === 'HEAD') {
       res.writeHead(200, {
-        'Content-Type': 'audio/wav',
+        'Content-Type': isFlac ? 'audio/flac' : 'audio/wav',
         'transferMode.dlna.org': 'Streaming',
         'contentFeatures.dlna.org': 'DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000',
         'Cache-Control': 'no-store',
@@ -387,9 +466,11 @@ export class UpnpMediaServer {
       return;
     }
 
+    const rangeMatch = typeof req.headers.range === 'string' ? /^bytes=(\d+)-$/u.exec(req.headers.range.trim()) : null;
+    const rangeStartBytes = rangeMatch?.[1] ? Number(rangeMatch[1]) : null;
+
     // Per-connection unique streamId prevents a probe GET closing from deleting a subsequent playback stream!
-    // Defer HTTP 200 headers until the native engine writes the 44-byte RIFF/WAVE header so we send
-    // an exact Content-Length (required by Aurender N200 / MPD renderers) and return 502 cleanly on open errors.
+    // Defer HTTP 200 headers until the native engine writes the FLAC/WAV header so we return 502 cleanly on open errors.
     const lpcmStreamId = `${descriptor.sessionId}-${randomBytes(4).toString('hex')}`;
     const pt = new PassThrough({ highWaterMark: 128 * 1024 });
 
@@ -419,6 +500,7 @@ export class UpnpMediaServer {
       descriptor,
       stream: pt,
       res,
+      rangeStartBytes,
       headersReady: false,
       markHeadersReady: () => {
         entry.headersReady = true;
@@ -474,6 +556,7 @@ export class UpnpMediaServer {
       outputMode: 'lpcm-stream',
       lpcmPort: this.lpcmIngressPort,
       lpcmStreamId,
+      lpcmFormat: isFlac ? 'flac' : 'wav',
       dsp: descriptor.dspConfig!,
       effectiveLevelingDb: descriptor.effectiveLevelingDb ?? 0,
       ...(descriptor.sourceTruePeakDb !== undefined ? { sourceTruePeakDb: descriptor.sourceTruePeakDb } : {}),
