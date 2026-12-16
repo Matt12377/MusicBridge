@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import test from 'node:test'
 
@@ -7,6 +8,8 @@ import {
   markStartupSplashPlayedInSession,
   readStartupSplashPreference,
   shouldPlayColdStartSplash,
+  STARTUP_SPLASH_FADE_MS,
+  STARTUP_SPLASH_HARD_TIMEOUT_MS,
   STARTUP_SPLASH_SESSION_KEY,
   STARTUP_SPLASH_STORAGE_KEY,
   STARTUP_SPLASH_VIDEO_SRC,
@@ -60,19 +63,29 @@ test('cold start splash only runs once on first user launch and yields on reduce
   assert.equal(hasPlayedStartupSplashInSession(session), true)
 })
 
-test('startup splash bundles the local Orbit II B video asset and keeps audio isolated with skip & cleanup guards', async () => {
+test('startup splash bundles the local 5.1s video asset and keeps audio isolated with timeout, skip & cleanup guards', async () => {
   const videoUrl = new URL('../src/renderer/public/media/mousa-orbit-ii-b.mp4', import.meta.url)
   const overlayUrl = new URL('../src/renderer/src/components/StartupSplashOverlay.vue', import.meta.url)
   const iconUrl = new URL('../build/musicbridge-icon.icns', import.meta.url)
 
-  const [videoStat, iconStat, overlaySource] = await Promise.all([
+  const [videoBytes, videoStat, iconStat, overlaySource] = await Promise.all([
+    readFile(videoUrl),
     stat(videoUrl),
     stat(iconUrl),
     readFile(overlayUrl, 'utf8'),
   ])
 
   assert.equal(STARTUP_SPLASH_VIDEO_SRC, './media/mousa-orbit-ii-b.mp4')
-  assert.equal(videoStat.size, 8_458_380)
+  assert.equal(videoStat.size, 15_691_030)
+  assert.equal(
+    createHash('sha256').update(videoBytes).digest('hex'),
+    'c8133b82499b1e1b46a28cfd3a119f0390f83d3d88521e08f842009c851355b5',
+  )
+  assert.ok(
+    STARTUP_SPLASH_HARD_TIMEOUT_MS >= 5_900 && STARTUP_SPLASH_HARD_TIMEOUT_MS <= 7_000,
+    `hard timeout (${STARTUP_SPLASH_HARD_TIMEOUT_MS}ms) should cover 5.1s video plus startup margin while staying bounded`,
+  )
+  assert.equal(STARTUP_SPLASH_FADE_MS, 420)
   assert.ok(iconStat.size > 100_000, 'firebird icns should contain multi-resolution iconset')
   assert.match(overlaySource, /muted/)
   assert.match(overlaySource, /event\.key === 'Escape'/)

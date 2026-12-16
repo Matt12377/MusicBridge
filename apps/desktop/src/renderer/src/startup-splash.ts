@@ -3,7 +3,7 @@ import type { InjectionKey, Ref } from 'vue'
 export const STARTUP_SPLASH_STORAGE_KEY = 'musicbridge.startupSplashEnabled'
 export const STARTUP_SPLASH_SESSION_KEY = 'musicbridge.startupSplashPlayed'
 export const STARTUP_SPLASH_VIDEO_SRC = './media/mousa-orbit-ii-b.mp4'
-export const STARTUP_SPLASH_HARD_TIMEOUT_MS = 4800
+export const STARTUP_SPLASH_HARD_TIMEOUT_MS = 5900
 export const STARTUP_SPLASH_FADE_MS = 420
 
 export interface StartupSplashController {

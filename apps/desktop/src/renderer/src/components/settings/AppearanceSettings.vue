@@ -39,12 +39,12 @@ const styleOptions: readonly { value: UiStyle; title: string; note: string }[] =
     <template v-if="startupSplash">
       <div class="panel-heading appearance-subheading">
         <div><h3 id="startup-splash-heading">启动动画</h3></div>
-        <button type="button" class="text-button" @click="startupSplash.preview()">预览《星轨 II》</button>
+        <button type="button" class="text-button" @click="startupSplash.preview()">预览启动动画</button>
       </div>
       <fieldset class="appearance-options" aria-labelledby="startup-splash-heading" aria-describedby="startup-splash-description">
         <label class="appearance-option" :class="{ selected: startupSplash.enabled.value }">
           <input type="radio" name="appearance-startup-splash" value="on" :checked="startupSplash.enabled.value" @change="startupSplash.setEnabled(true)" />
-          <span class="appearance-option-copy"><strong>开启</strong><small>冷启动播放《星轨 II · 鎏金签名》，后台并行初始化，点击或按 Esc 可随时秒跳</small></span>
+          <span class="appearance-option-copy"><strong>开启</strong><small>冷启动时静音播放，后台同步初始化。点击画面或按 Esc 可跳过。</small></span>
         </label>
         <label class="appearance-option" :class="{ selected: !startupSplash.enabled.value }">
           <input type="radio" name="appearance-startup-splash" value="off" :checked="!startupSplash.enabled.value" @change="startupSplash.setEnabled(false)" />
