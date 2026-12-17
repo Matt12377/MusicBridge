@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {roonTrackIdFromReference} from '@music-bridge/contracts';
 import type {RoonPlaybackContextItem,RoonPlaybackContextLease,RoonPlaybackContextPage} from '../../src/roon/playback-context.js';
 import type {LocalPlayRequest} from '@music-bridge/contracts';
+import type { RoonPort } from '../../src/roon/types.js';
 import {validateIpcEvent} from '@music-bridge/contracts';
 import {BridgeController} from '../../src/application/bridge-controller.js';
 import {StreamGateway} from '../../src/stream/gateway.js';
@@ -19,7 +20,8 @@ import type {NeteasePort} from '../../src/netease/types.js';
 import {adapterFixture,silentLogger,tick} from '../mbrs006/adapter-fixture.js';
 import {catalogFixture} from '../mbrs006/catalog-fixture.js';
 import {eventually} from '../mbrs005/fixture.js';
-export async function queueFixture(t:test.TestContext,timeout=500,roonLibrary?:NonNullable<ConstructorParameters<typeof BridgeController>[0]['roonLibrary']>){
+export async function queueFixture(t:test.TestContext,timeout=500,roonLibrary?:NonNullable<ConstructorParameters<typeof BridgeController>[0]['roonLibrary']>,
+  gapless?: Pick<RoonPort, 'queueNext' | 'cancelQueuedNext' | 'setGaplessAdvanceHandler'>){
  let failSave=false;const f=await catalogFixture(t,op=>{if(failSave&&op==='save-mb-queue')throw new Error('受控SQLite提交前失败');});let now=Date.now();const pool=new LocalFileSourcePool({now:()=>now}),registry=new StreamRegistry({localSourcePool:pool}),gateway=new StreamGateway({host:'127.0.0.1',port:0,publicBaseUrl:'http://127.0.0.1:0',registry,logger:silentLogger});await gateway.start();const sdk=await adapterFixture(timeout,Number(new URL(gateway.iconUrl()).port));
  let alive=true,captures=0,gate:Promise<void>|undefined;
  const localSources:DatasetOwnerEndpoint={materializeMBEdition:async request=>materializeMBEdition(f.repository,request),loadMBQueue:async()=>f.repository.mbQueue.load(f.datasetId),saveMBQueue:async request=>f.repository.mbQueue.save(request),prepare:async()=>({epoch:f.epoch,datasetId:f.datasetId}),dispatch:async request=>{
@@ -27,6 +29,7 @@ export async function queueFixture(t:test.TestContext,timeout=500,roonLibrary?:N
    if(request.command==='localCatalog.trackDetail') return { ...f.repository.localCatalog.trackDetail((request.payload as {trackId:string}).trackId), fileParameters: null };
    return undefined;
  },commitBoot:async()=>{},close:async()=>{},isLocalSourceCurrent:()=>alive,sealLocalSources(){alive=false;f.tickets.seal();},captureLocalSource:async request=>{captures++;if(gate)await gate;return f.tickets.capture(request);},revalidateLocalSource:async ticket=>f.tickets.revalidate(ticket),releaseLocalSource:async ticket=>f.tickets.release(ticket)};
+ if (gapless) Object.assign(sdk.adapter, gapless);
  const controller=new BridgeController({now:()=>now,roon:sdk.adapter,registry,gateway,logger:silentLogger,localSources,...(roonLibrary?{roonLibrary}:{}),netease:new Proxy({configured:true},{get(target,key){if(key==='configured')return true;return ()=>{throw new Error('本地点播禁止调用云或隐式fallback');};}}) as NeteasePort});
  t.after(async()=>{await controller.shutdown();await sdk.adapter.shutdown();await gateway.stop();});
  const request=(i=0,action:LocalPlayRequest['action']='PLAY_NOW')=>({...f.requests[i]!,request_id:randomUUID(),action});

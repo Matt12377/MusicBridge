@@ -128,6 +128,7 @@ export class UpnpOutputAdapter implements RoonPort {
   private activePublicUrl: string | undefined;
   private lastKnownRendererActive = false;
   private stagedNext: StagedNextUpnpTrack | undefined;
+  private nextRequestRevision = 0;
   /** Logical playback session ID confirmed with BridgeController's local file AssetLease (preserved across stream reopens!). */
   private activeTrackSessionId: string | undefined;
   /** Current per-stream session ID used for native engine telemetry & AVTransport polling. */
@@ -140,6 +141,10 @@ export class UpnpOutputAdapter implements RoonPort {
   private activeUseFullCache = false;
   private activeDspFingerprint = '';
   private pendingStreamReopenOnResume = false;
+  // DSP 暂停时只保留最后的拖动意图。未发往音响的位置不当作音响已确认的进度。
+  private pausedSeekTargetMs: number | undefined;
+  private transportCommands = 0;
+  private transportSequence = 0;
   private activeDspSeekOffsetMs = 0;
   private transportState: RoonNativePlaybackState = 'stopped';
   private revision = 0;
@@ -517,6 +522,7 @@ export class UpnpOutputAdapter implements RoonPort {
       this.fullCacheReopenTimer = undefined;
     }
     this.pendingReopenTargetMs = undefined;
+    this.pausedSeekTargetMs = undefined;
     const device = this.getSelectedDevice();
     const prev = this.activeRequest;
     const prevGen = this.activeGeneration;
@@ -829,6 +835,7 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeTrackSessionId = sessionId;
     this.activeSessionId = sessionId;
     this.activeRequest = request;
+    this.pausedSeekTargetMs = undefined;
     this.transportState = 'loading';
     this.positionMs = 0;
     this.activeDspSeekOffsetMs = 0;
@@ -988,8 +995,11 @@ export class UpnpOutputAdapter implements RoonPort {
     const device = this.getSelectedDevice();
     const originSessionId = this.activeSessionId;
     if (!device || !originSessionId) return false;
-    await this.cancelQueuedNext();
-    if (this.activeSessionId !== originSessionId) return false;
+    const version = ++this.nextRequestRevision;
+    const current = () => version === this.nextRequestRevision && this.activeSessionId === originSessionId
+      && this.getSelectedDevice()?.udn === device.udn;
+    await this.clearQueuedNext();
+    if (!current()) return false;
     const config = this.effectiveConfig();
     // Audit D02: Compute next track leveling WITHOUT mutating active track's leveling context!
     const resolvedLeveling = this.levelingResolver?.resolveTrackLevelingInfo
@@ -1014,12 +1024,12 @@ export class UpnpOutputAdapter implements RoonPort {
         const deadline = Date.now() + 8_000;
         while (
           Date.now() < deadline &&
-          this.activeSessionId === originSessionId &&
+          current() &&
           this.mediaServer.hasActiveDspStream(originSessionId)
         ) {
           await new Promise((r) => setTimeout(r, 300));
         }
-        if (this.activeSessionId !== originSessionId || this.mediaServer.hasActiveDspStream(originSessionId)) {
+        if (!current() || this.mediaServer.hasActiveDspStream(originSessionId)) {
           return false;
         }
       }
@@ -1028,6 +1038,8 @@ export class UpnpOutputAdapter implements RoonPort {
     const nextSessionId = `upnp-next-${randomUUID().slice(0, 12)}`;
 
     await this.mediaServer.ensureListeningForPeer(device.host);
+    // 拖动、暂停和重新排歌均可在等待网络期间撤回预排。
+    if (!current()) return false;
     const { token, publicUrl } = this.mediaServer.registerStream({
       peerIp: device.host,
       mode: useDspStream ? 'dsp-flac' : 'passthrough',
@@ -1071,10 +1083,15 @@ export class UpnpOutputAdapter implements RoonPort {
       this.mediaServer.revokeStream(token);
       this.stagedNext = undefined;
     }
-    return ok;
+    return ok && current() && this.stagedNext === candidate;
   }
 
   async cancelQueuedNext(): Promise<void> {
+    this.nextRequestRevision++;
+    await this.clearQueuedNext();
+  }
+
+  private async clearQueuedNext(): Promise<void> {
     if (this.stagedNext) {
       this.mediaServer.revokeStream(this.stagedNext.token);
       this.stagedNext = undefined;
@@ -1088,76 +1105,101 @@ export class UpnpOutputAdapter implements RoonPort {
     }
   }
 
-  async pause(_options?: RoonOperationOptions): Promise<void> {
-    const device = this.getSelectedDevice();
-    if (!device || !this.activeSessionId) return;
-    if (this.activeUseDspStream) this.engine.pause();
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
-    await client.pause();
-    this.transportState = 'paused';
+  /** 本地文件只认已确认的曲目会话。重开 DSP 流时不能用流标识替代曲目标识。 */
+  private publishTransport(state: 'playing' | 'paused'): void {
+    const track = this.activeTrackSessionId;
+    const generation = this.activeGeneration;
+    const changed = state !== this.transportState;
+    this.transportState = state;
+    if (!changed || !track) return;
     this.revision++;
+    const current = () => this.activeTrackSessionId === track && this.activeGeneration === generation;
     this.activeRequest?.onLocalSession?.({
-      event: 'PAUSED',
-      generation: this.activeGeneration,
-      sessionId: this.activeTrackSessionId ?? this.activeSessionId,
-      isConfirmed: () => true,
-      isOwned: () => true,
+      event: state === 'playing' ? 'PLAYING' : 'PAUSED',
+      generation, sessionId: track, isConfirmed: current, isOwned: current,
     });
   }
 
-  async resume(_options?: RoonOperationOptions): Promise<void> {
+  /** 忽略跨越控制指令的轮询结果，尤其是同一地址上的旧暂停回报。 */
+  private async changeTransport(options: RoonOperationOptions | undefined,
+    action: (device: DiscoveredUpnpRenderer, current: () => boolean) => Promise<void>): Promise<void> {
     const device = this.getSelectedDevice();
-    if (!device || !this.activeSessionId) return;
-    if (this.pendingStreamReopenOnResume && this.activeRequest) {
-      this.pendingStreamReopenOnResume = false;
-      await this.reopenActiveStreamAt(this.positionMs);
-      this.transportState = 'playing';
-      this.revision++;
-      this.activeRequest?.onLocalSession?.({
-        event: 'PLAYING',
-        generation: this.activeGeneration,
-        sessionId: this.activeTrackSessionId ?? this.activeSessionId,
-        isConfirmed: () => true,
-        isOwned: () => true,
-      });
-      return;
-    }
-    if (this.activeUseDspStream) this.engine.resume();
-    const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
-    await client.play();
-    this.transportState = 'playing';
-    this.revision++;
-    this.activeRequest?.onLocalSession?.({
-      event: 'PLAYING',
-      generation: this.activeGeneration,
-      sessionId: this.activeTrackSessionId ?? this.activeSessionId,
-      isConfirmed: () => true,
-      isOwned: () => true,
-    });
+    const track = this.activeTrackSessionId;
+    if (!device || !track || !this.activeSessionId) return;
+    options?.assertCurrent?.();
+    const zone = this.selectedZoneId;
+    const sequence = ++this.transportSequence;
+    const current = () => sequence === this.transportSequence && this.selectedZoneId === zone
+      && this.activeTrackSessionId === track && !options?.signal?.aborted;
+    this.transportCommands++;
+    try { await action(device, current); }
+    finally { this.transportCommands--; }
   }
 
-  async seek(positionMs: number, _options?: RoonOperationOptions): Promise<void> {
-    const device = this.getSelectedDevice();
-    if (!device || !this.activeSessionId) return;
-    const clamped = Math.max(0, Math.round(positionMs));
-    if (this.activeUseDspStream) {
-      // Server-side seek for live DSP WAV stream (re-opens stream at target offset!)
-      await this.reopenActiveStreamAt(clamped);
-    } else {
+  async pause(options?: RoonOperationOptions): Promise<void> {
+    await this.changeTransport(options, async (device, current) => {
       const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
-      await client.seekMs(clamped);
-      this.positionMs = clamped;
-      this.revision++;
-    }
-    if (this.selectedZoneId) {
-      this.timeHandler?.({
-        positionMs: this.positionMs,
-        source: 'audio-input',
-        zoneId: this.selectedZoneId,
-        revision: this.revision,
-        playbackEpoch: this.activeGeneration,
-      });
-    }
+      if (this.activeUseDspStream) this.engine.pause();
+      try { await client.pause(); }
+      catch (error) {
+        if (current() && this.activeUseDspStream) this.engine.resume();
+        throw error;
+      }
+      if (current()) this.publishTransport('paused');
+    });
+  }
+
+  async resume(options?: RoonOperationOptions): Promise<void> {
+    await this.changeTransport(options, async (device, current) => {
+      const deferred = this.pausedSeekTargetMs;
+      if ((deferred !== undefined || this.pendingStreamReopenOnResume) && this.activeRequest) {
+        try { await this.reopenActiveStreamAt(deferred ?? this.positionMs); }
+        catch (error) {
+          if (current()) this.pendingStreamReopenOnResume = true;
+          throw error;
+        }
+      } else {
+        const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+        if (this.activeUseDspStream) this.engine.resume();
+        try { await client.play(); }
+        catch (error) {
+          if (current() && this.activeUseDspStream) this.engine.pause();
+          throw error;
+        }
+      }
+      if (!current()) return;
+      this.pausedSeekTargetMs = undefined;
+      this.publishTransport('playing');
+      if (deferred !== undefined) this.publishPosition();
+    });
+  }
+
+  async seek(positionMs: number, options?: RoonOperationOptions): Promise<void> {
+    await this.changeTransport(options, async (device, current) => {
+      const clamped = Math.max(0, Math.round(positionMs));
+      if (this.activeUseDspStream) {
+        if (this.transportState === 'paused') {
+          this.pausedSeekTargetMs = clamped;
+          return;
+        }
+        await this.reopenActiveStreamAt(clamped);
+      } else {
+        const client = new UpnpRendererClient(device.avTransportControlUrl, device.renderingControlUrl, device.host);
+        await client.seekMs(clamped);
+        if (!current()) return;
+        this.positionMs = clamped;
+        this.revision++;
+      }
+      if (current()) this.publishPosition();
+    });
+  }
+
+  private publishPosition(): void {
+    if (!this.selectedZoneId) return;
+    this.timeHandler?.({
+      positionMs: this.positionMs, source: 'audio-input', zoneId: this.selectedZoneId,
+      revision: this.revision, playbackEpoch: this.activeGeneration,
+    });
   }
 
   getVolume(): VolumeSnapshot {
@@ -1281,15 +1323,24 @@ export class UpnpOutputAdapter implements RoonPort {
     let sawPlaying = false;
     let consecutiveStopped = 0;
 
-    this.pollTimer = setInterval(() => {
-      if (this.activeSessionId !== sessionId) {
+    let reading = false;
+    const timer = setInterval(() => {
+      if (this.pollTimer !== timer) return;
+      if (this.activeSessionId !== sessionId || this.selectedZoneId !== this.zoneIdForUdn(device.udn)) {
         this.stopPolling();
         return;
       }
+      if (reading || this.transportCommands) return;
+      reading = true;
+      const sequence = this.transportSequence;
       void (async () => {
         try {
           const [tInfo, pInfo] = await Promise.all([client.getTransportInfo(), client.getPositionInfo()]);
-          if (this.activeSessionId !== sessionId) return;
+          if (this.pollTimer !== timer || this.activeSessionId !== sessionId || this.activeGeneration !== generation
+            || this.selectedZoneId !== this.zoneIdForUdn(device.udn) || this.transportSequence !== sequence) return;
+          // 切流时部分网播设备会短暂回报上一个地址的暂停或结束状态。
+          if (tInfo.state !== 'PLAYING' && pInfo.trackUri && expectedPublicUrl
+            && !isUpnpTrackUriMatch(pInfo.trackUri, expectedPublicUrl)) return;
 
           if (tInfo.state === 'PLAYING') {
             const matchedStaged = Boolean(this.stagedNext && isUpnpTrackUriMatch(pInfo.trackUri, this.stagedNext.publicUrl));
@@ -1368,14 +1419,17 @@ export class UpnpOutputAdapter implements RoonPort {
                 isOwned: () => this.activeTrackSessionId === sessionId,
               });
               this.gaplessAdvanceHandler?.({
-                fromSessionId: prevSid,
+                fromSessionId: prevTrackSid,
                 toSessionId: sessionId,
                 request: promoted.request,
                 generation,
               });
             }
 
-            this.transportState = 'playing';
+            // 先通知控制器恢复本地会话，再提交同一帧时间。否则暂停分支会丢弃之后的所有进度。
+            if (this.transportState === 'paused' && this.activeUseDspStream) this.engine.resume();
+            this.pausedSeekTargetMs = undefined;
+            this.publishTransport('playing');
             this.positionMs = this.activeUseDspStream
               ? this.activeDspSeekOffsetMs + pInfo.relTimeMs
               : pInfo.relTimeMs;
@@ -1399,17 +1453,9 @@ export class UpnpOutputAdapter implements RoonPort {
                 : {}),
             });
           } else if (tInfo.state === 'PAUSED_PLAYBACK') {
-            if (this.transportState !== 'paused') {
-              this.transportState = 'paused';
-              this.revision++;
-              this.activeRequest?.onLocalSession?.({
-                event: 'PAUSED',
-                generation,
-                sessionId: this.activeTrackSessionId ?? sessionId,
-                isConfirmed: () => true,
-                isOwned: () => true,
-              });
-            }
+            if (!pInfo.trackUri && !sawPlaying && expectedPublicUrl) return;
+            consecutiveStopped = 0;
+            this.publishTransport('paused');
           } else if (tInfo.state === 'STOPPED' || tInfo.state === 'NO_MEDIA_PRESENT') {
             consecutiveStopped++;
             if (sawPlaying || consecutiveStopped >= 10) {
@@ -1450,10 +1496,13 @@ export class UpnpOutputAdapter implements RoonPort {
           this.logger.debug('upnp_poll_transient_error', {
             message: err instanceof Error ? err.message : 'unknown',
           });
+        } finally {
+          reading = false;
         }
       })();
     }, 1_000);
-    this.pollTimer.unref();
+    this.pollTimer = timer;
+    timer.unref();
   }
 
   private stopPolling(): void {

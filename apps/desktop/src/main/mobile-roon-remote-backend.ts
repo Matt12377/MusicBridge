@@ -751,20 +751,24 @@ export function createMobileRoonRemoteBackend(options: {
             break;
           }
           case 'play':
-            await options.port.resume();
-            message = '已继续播放。';
-            break;
           case 'pause':
-            await options.port.pause();
-            message = '已暂停播放。';
-            break;
           case 'toggle': {
             const current = await options.port.getPlaybackState();
-            if (current.state === 'playing') {
-              await options.port.pause();
+            if ((body.zoneId != null && body.zoneId !== current.selectedZoneId)
+              || (body.queueId != null && body.queueId !== current.queue.queueId)
+              || (body.revision != null && body.revision !== current.queue.revision)
+              || (body.entryId != null && body.entryId !== current.queue.items[current.queue.index]?.entryId)) {
+              throw new MobileServiceError(409, 'SOURCE_CHANGED');
+            }
+            await options.auth.assertCurrent(principal);
+            if (input.signal.aborted) throw new MobileServiceError(503, 'BUSY');
+            // 接力、拖动和按钮点击可能相邻到达。显式播放/暂停只达成指定状态，不做二次翻转。
+            const pause = action === 'pause' || (action === 'toggle' && current.state === 'playing');
+            if (pause) {
+              if (current.state !== 'paused') await options.port.pause();
               message = '已暂停播放。';
             } else {
-              await options.port.resume();
+              if (current.state !== 'playing') await options.port.resume();
               message = '已继续播放。';
             }
             break;

@@ -438,3 +438,36 @@ test('POST /mobile/v1/audio-engine/studio-tone & reset-clips 同步全套手机�
   assert.equal(lockedParsed.ok, false);
   assert.match(lockedParsed.message, /录音母带输出中/);
 });
+
+test('手机接力后重复播放和暂停只确认实际状态，过期房间或曲目不执行控制', async () => {
+  let state: 'playing' | 'paused' = 'playing';
+  const queueId = randomUUID();
+  const actions: string[] = [];
+  const unexpected = async () => { throw new Error('不应切换设备、移动队列或重新点歌'); };
+  const port: MobileRoonRemotePort = {
+    getPlaybackState: async () => ({
+      state, selectedZoneId: '客厅', queue: { queueId, revision: '6', items: [], index: -1, hasNext: false, hasPrevious: false },
+      positionMs: 9000, canNext: false, canPrevious: false, canStop: true,
+      canPause: state === 'playing', canResume: state === 'paused',
+    }),
+    getVolume: async () => null, listZones: async () => ({ zones: [{ zoneId: '客厅', displayName: '客厅', selected: true }] }),
+    setVolume: unexpected, selectZone: unexpected, next: unexpected, previous: unexpected,
+    stop: unexpected, playNeteaseTrack: unexpected, playLocalTrack: unexpected,
+    resume: async () => { actions.push('播放'); state = 'playing'; },
+    pause: async () => { actions.push('暂停'); state = 'paused'; },
+  };
+  const backend = createMobileRoonRemoteBackend({ auth, assertCurrent() {}, port });
+  const send = async (action: string, extra = {}) => {
+    const response = await backend.dispatch(input('/mobile/v1/roon/control', { action, zoneId: '客厅', ...extra }, randomUUID()));
+    return JSON.parse(new TextDecoder().decode(response.body));
+  };
+  assert.equal((await send('play')).state.playback.state, 'playing');
+  assert.deepEqual(actions, []);
+  await assert.rejects(send('pause', { zoneId: '书房' }), { code: 'SOURCE_CHANGED' });
+  await assert.rejects(send('pause', { entryId: randomUUID() }), { code: 'SOURCE_CHANGED' });
+  await assert.rejects(send('toggle', { queueId, revision: '5' }), { code: 'SOURCE_CHANGED' });
+  await send('pause');
+  assert.equal((await send('pause')).state.playback.state, 'paused');
+  await send('play');
+  assert.deepEqual(actions, ['暂停', '播放']);
+});

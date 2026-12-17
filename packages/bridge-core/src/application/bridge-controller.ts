@@ -194,6 +194,21 @@ interface PlaybackOwner {
   dispatched: boolean;
   token?: string;
 }
+interface LocalNextPreparation {
+  item: QueueItem;
+  owner: PlaybackOwner;
+  created: number;
+  gapless: boolean;
+  request?: LocalPlayRequest;
+  promoted?: PlaybackOwner;
+  promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
+  work: Promise<void>;
+  failed: boolean;
+}
+
+// 未确认的本地文件许可只有 30 秒，给设备切换和状态回报留 12 秒余量。
+const LOCAL_GAPLESS_WINDOW_MS = 18_000;
+
 interface QueueHydration {
   generation: number;
   owner: PlaybackOwner | undefined;
@@ -491,15 +506,7 @@ export class BridgeController {
   private readonly localLaneAttempts=[0,0];
   private readonly localLaneBusy=[false,false];
   private readonly localLaneQuiet:Promise<void>[]=[Promise.resolve(),Promise.resolve()];
-  private localNext: {
-    item: QueueItem;
-    owner: PlaybackOwner;
-    created: number;
-    promoted?: PlaybackOwner;
-    promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
-    work: Promise<void>;
-    failed: boolean;
-  } | undefined;
+  private localNext: LocalNextPreparation | undefined;
   private queueId: string = randomUUID();
   private logicalRevision = '0';
   private queueDatasetId: string | undefined;
@@ -574,15 +581,7 @@ export class BridgeController {
     quality?: QualityLevel | undefined;
     stream?: ResolvedAudioStream | undefined;
     neteaseToken?: string | undefined;
-    localNext?: {
-      item: QueueItem;
-      owner: PlaybackOwner;
-      created: number;
-      promoted?: PlaybackOwner;
-      promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
-      work: Promise<void>;
-      failed: boolean;
-    } | undefined;
+    localNext?: LocalNextPreparation | undefined;
   } | undefined;
   private preparationInFlight = false;
   private readonly backgroundScanPreparations = new Set<object>();
@@ -682,6 +681,33 @@ export class BridgeController {
         if (!ctx || ctx.mediaUrl !== event.request.mediaUrl) return;
         const nextIdx = this.queueIndex + 1;
         if (this.queue[nextIdx] !== ctx.item) return;
+        if (ctx.kind === 'local') {
+          const next = ctx.localNext;
+          if (!next || this.localNext !== next || ctx.version !== this.stagedNextVersion) return;
+          const priorSession = this.owner?.local?.session?.sessionId;
+          if (priorSession && priorSession !== event.fromSessionId) return;
+          const local = next.owner.local;
+          const confirmed = next.promotedSession;
+          try {
+            if (!next.request || !confirmed || confirmed.sessionId !== event.toSessionId ||
+              !confirmed.isOwned() || !confirmed.isConfirmed() || !local?.poolAttempt ||
+              local.lease?.state !== 'PREPARED') throw this.cancelled();
+            const session = { attempt: local.poolAttempt, sessionId: confirmed.sessionId, isConfirmed: confirmed.isConfirmed };
+            local.lease.confirmSession(session);
+            local.session = session;
+            local.isOwned = confirmed.isOwned;
+          } catch {
+            // 设备已切流但读许可或归属不成立。不能复用旧许可、假报播放或重新下发点播。
+            this.cancelLocalNext();
+            this.clearActiveResources();
+            this.playbackState = 'error';
+            this.lastPlaybackError = 'ROON_MEDIA_ERROR';
+            this.lastPlaybackIssue = { ...makePlaybackIssue('ROON_MEDIA_ERROR', this.newDiagnosticId()),
+              message: '音响换曲时未能核实本地版本，请重新选择这首歌。' };
+            this.notifyPlaybackChanged();
+            return;
+          }
+        }
 
         // Release ONLY outgoing track A's resources; do NOT cancel promoted track B!
         this.stagedNextContext = undefined;
@@ -718,20 +744,6 @@ export class BridgeController {
           nextLocal.owner.dispatched = true;
           const promotedLocal = nextLocal.owner.local;
           if (promotedLocal) {
-            const promotedSid = nextLocal.promotedSession?.sessionId ?? event.toSessionId;
-            const isConfirmed = nextLocal.promotedSession?.isConfirmed ?? (() => true);
-            const isOwned = nextLocal.promotedSession?.isOwned ?? (() => true);
-            promotedLocal.isOwned = isOwned;
-            if (!promotedLocal.session) {
-              promotedLocal.session = {
-                attempt: promotedLocal.poolAttempt ?? 1,
-                sessionId: promotedSid,
-                isConfirmed,
-              };
-            }
-            if (promotedLocal.lease?.state === 'PREPARED') {
-              try { promotedLocal.lease.confirmSession(promotedLocal.session); } catch { /* ignore if already confirmed/closed */ }
-            }
             if (!promotedLocal.timer) {
               const port = this.dependencies.localSources;
               const promotedOwner = nextLocal.owner;
@@ -758,7 +770,13 @@ export class BridgeController {
           }
           this.owner = nextLocal.owner;
           this.activeToken = nextLocal.owner.token;
-          this.localObservation = undefined;
+          // 新条目拥有独立的本地会话、歌词身份及进度，不能继承上一首的身份或留下空快照。
+          this.localObservation = this.makeLocalObservation(nextLocal.owner, nextLocal.request!);
+          this.localObservation.session_epoch = randomUUID();
+          this.localObservation.delivery_state = 'UNKNOWN';
+          const paused = this.dependencies.roon.getState().transportState === 'paused';
+          if (paused) this.playbackState = 'paused';
+          this.localPhase(nextLocal.owner, paused ? 'PAUSED' : 'PLAYING', paused ? 'PAUSED' : 'PLAYING');
         } else {
           if (this.nextPreparation?.item === ctx.item) this.nextPreparation = undefined;
           if (this.stagedNextNeteaseToken === ctx.neteaseToken) this.stagedNextNeteaseToken = undefined;
@@ -1527,30 +1545,34 @@ export class BridgeController {
     return {schema_version:'1.2',request_id:randomUUID(),route:'roon_audio_input',source_kind:'local_file',local_track_id:source.snapshot.trackId,asset_id:source.snapshot.assetId,
       expected_asset_revision:source.snapshot.fileRevision,target:{...target.target},action:'PLAY_NOW'};
   }
-  private cancelLocalNext():void {
+  private cancelLocalNext(cancelDevice = true):void {
     const next=this.localNext;if(!next)return;this.localNext=undefined;next.owner.abort.abort();
     this.stagedNextVersion += 1;
-    if (this.stagedNextContext?.kind === 'local') this.stagedNextContext = undefined;
-    void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
+    if (this.stagedNextContext?.kind === 'local') {
+      this.stagedNextContext = undefined;
+      if (cancelDevice) void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
+    }
     const quiet=next.work.catch(()=>undefined).then(()=>this.disposeLocal(next.owner));this.trackLocalCleanup(quiet);
   }
+  private inLocalGaplessWindow(): boolean {
+    const duration = this.activePlayback?.track.durationMs;
+    if (!this.dependencies.roon.queueNext || this.shuffleEnabled || this.repeatMode === 'one'
+      || !duration || !Number.isFinite(duration) || duration <= 0) return false;
+    return duration - this.positionMs <= LOCAL_GAPLESS_WINDOW_MS;
+  }
   private scheduleLocalNext(item:QueueItem):void {
-    if(this.localNext?.item===item)return;
+    const gapless = this.inLocalGaplessWindow();
+    const prior = this.localNext;
+    // 起播时仍预备手动下一首。临近收尾才重新取证并交给设备，拖回前段则撤销自动切换。
+    if (prior?.item === item && (prior.failed || prior.promoted ||
+      (prior.gapless === gapless && (!gapless || this.now() - prior.created < 28_000)))) return;
     this.cancelLocalNext();if(this.localClosing || this.playbackState!=='playing' || this.dependencies.isLocalPlaybackAllowed?.()===false)return;
     const lane=this.localLaneBusy.findIndex(busy=>!busy);if(lane<0)return;
     const port=this.dependencies.localSources;if(!port?.captureLocalSource || !port.releaseLocalSource)return;
     const target=this.dependencies.roon.captureLocalTarget?.();if(!target?.isCurrent())return;
     const owner:PlaybackOwner={item,zoneId:target.target.zone_id,source:'local_file',abort:new AbortController(),preparing:true,dispatched:false};
     this.localLaneBusy[lane]=true;const attempt=++this.localLaneAttempts[lane]!;
-    const next:{
-      item:QueueItem;
-      owner:PlaybackOwner;
-      created:number;
-      promoted?:PlaybackOwner;
-      promotedSession?: { sessionId: string; isConfirmed: () => boolean; isOwned: () => boolean };
-      work:Promise<void>;
-      failed:boolean;
-    }={item,owner,created:this.now(),work:Promise.resolve(),failed:false};
+    const next: LocalNextPreparation = { item, owner, gapless, created: this.now(), work: Promise.resolve(), failed: false };
     const current=()=>next.promoted?this.owner===next.promoted && !next.promoted.abort.signal.aborted && this.queue[this.queueIndex]===item && target.isCurrent() && !!owner.local?.fence.current && port.isLocalSourceCurrent?.()===true:this.localNext===next && !owner.abort.signal.aborted && this.queue[this.queueIndex+1]===item
       && target.isCurrent() && !!owner.local?.fence.current && port.isLocalSourceCurrent?.()===true;
     this.localNext=next;
@@ -1558,7 +1580,7 @@ export class BridgeController {
     let scanQuiet: Promise<unknown> | undefined;
     next.work=(async()=>{
       try {
-        const request=this.localRequest(item);await this.resolveQueueEdition(item);
+        const request=this.localRequest(item);next.request=request;await this.resolveQueueEdition(item);
         if(this.localNext!==next || owner.abort.signal.aborted || this.queue[this.queueIndex+1]!==item || !target.isCurrent())throw this.cancelled();
         this.assertLocalProtocol();const capture=await port.captureLocalSource!(request),fence=new LocalSourceFence(capture.buffer);
         owner.local={capture,fence,target,lane,poolAttempt:attempt};
@@ -1569,7 +1591,8 @@ export class BridgeController {
         owner.token=registration.token;owner.local.lease=registration.lease;
         if(!current())throw this.cancelled();item.preflight={state:'PREPARED',reason:null};this.queueProjectionDirty=true;this.notifyPlaybackChanged();
         // Audit #14 / D01 / D02 / D03: Pre-stage prepared next local/CUE item into native CoreAudio / UPnP gapless queue!
-        if (this.dependencies.roon.queueNext && !this.shuffleEnabled && this.repeatMode !== 'one' && current()) {
+        if (next.gapless && this.dependencies.roon.queueNext && this.inLocalGaplessWindow()
+        && this.playbackState === 'playing' && current()) {
           const stagedVer = ++this.stagedNextVersion;
           const preferLoopback = this.dependencies.roon.prefersLoopbackMedia?.() === true;
           const segBounds = segmentBoundsMs(capture.facts.track.segment);
@@ -1626,11 +1649,13 @@ export class BridgeController {
               if (activeOwner.abort.signal.aborted) return;
               promotedLocal.isOwned = observation.isOwned;
               if (observation.event === 'PLAYING' && promotedLocal.session?.isConfirmed()) {
-                try { promotedLocal.lease?.renew(promotedLocal.session); } catch { /* ignore */ }
+                try { promotedLocal.lease?.renew(promotedLocal.session); } catch { this.loseLocal(activeOwner, true); return; }
+                this.localPhase(activeOwner, 'PLAYING', 'PLAYING');
                 this.playbackState = 'playing';
                 this.notifyPlaybackChanged();
               } else if (observation.event === 'PAUSED' && promotedLocal.session?.isConfirmed()) {
-                try { promotedLocal.lease?.pause(promotedLocal.session); } catch { /* ignore */ }
+                try { promotedLocal.lease?.pause(promotedLocal.session); } catch { this.loseLocal(activeOwner, true); return; }
+                this.localPhase(activeOwner, 'PAUSED', 'PAUSED');
                 this.playbackState = 'paused';
                 this.notifyPlaybackChanged();
               }
@@ -1649,8 +1674,8 @@ export class BridgeController {
           void this.dependencies.roon.queueNext(nextPlayReq).then((ok) => {
             if (!ok) {
               if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
-            } else if (stagedVer !== this.stagedNextVersion) {
-              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+            } else if (stagedVer !== this.stagedNextVersion && this.stagedNextContext === ctx) {
+              this.stagedNextContext = undefined;
               void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
             }
           }).catch(() => {
@@ -1667,6 +1692,16 @@ export class BridgeController {
         if (scanQuiet) void scanQuiet.then(releaseScanPriority, () => {}); else releaseScanPriority();
       }
     })();this.trackLocalCleanup(next.work);
+  }
+
+  private makeLocalObservation(owner: PlaybackOwner, request: LocalPlayRequest): LocalPlaybackObservationLeaf {
+    const local = owner.local;
+    if (!local || local.lane === undefined || local.poolAttempt === undefined) throw this.cancelled();
+    const { capture, lane, poolAttempt: attempt } = local;
+    const fileParameters=safeFileParameters(capture.fileParameters);
+    return {schema_version:'1.2',request_id:request.request_id,attempt_id:`${this.localLaneIds[lane]!}_${attempt}`,intent_generation:String(this.playbackGeneration),route:'roon_audio_input',local_track_id:request.local_track_id,asset_id:request.asset_id,asset_revision:request.expected_asset_revision,target:{...request.target},session_epoch:null,
+      phase:'PREPARING',ownership:'MB_PENDING',queue_owner:'MB',delivery_state:'NOT_STARTED',roon_observation:{event:'NONE',observed:false,correlation:'UNKNOWN'},position_ms:null,
+      quality:untestedAudioQuality(),...(fileParameters?{file_parameters:fileParameters}:{}),error_code:null};
   }
 
   private async startLocalItem(item:QueueItem,owner:PlaybackOwner):Promise<void> {
@@ -1712,10 +1747,7 @@ export class BridgeController {
     this.localGuardSuccess('SECOND_FACTS');
     const {capture,fence}=owner.local,attempt=owner.local.poolAttempt!;
     const metadata={...capture.metadata,...(item.edition?.edition?{version:item.edition.edition}:{})};
-    const fileParameters=safeFileParameters(capture.fileParameters);
-    this.localObservation={schema_version:'1.2',request_id:request.request_id,attempt_id:`${this.localLaneIds[owner.local.lane!]!}_${attempt}`,intent_generation:String(this.playbackGeneration),route:'roon_audio_input',local_track_id:request.local_track_id,asset_id:request.asset_id,asset_revision:request.expected_asset_revision,target:{...request.target},session_epoch:null,
-      phase:'PREPARING',ownership:'MB_PENDING',queue_owner:'MB',delivery_state:'NOT_STARTED',roon_observation:{event:'NONE',observed:false,correlation:'UNKNOWN'},position_ms:null,
-      quality:untestedAudioQuality(),...(fileParameters?{file_parameters:fileParameters}:{}),error_code:null};
+    this.localObservation = this.makeLocalObservation(owner, request);
     this.playbackState='preparing';this.notifyPlaybackChanged();
     try {
       this.localGuardEnter('LEASE_REGISTER');
@@ -3784,7 +3816,7 @@ export class BridgeController {
 
   /** 仅提前解析紧邻下一首的短期URL和响应头，不下载音频、不注册流或占用Roon会话；原生/UPnP 同步取消预排。 */
   private cancelNextPreparation(): void {
-    this.cancelLocalNext();
+    this.cancelLocalNext(false);
     this.nextPreparation?.abort.abort();
     this.nextPreparation = undefined;
     this.stagedNextVersion += 1;
@@ -3801,7 +3833,10 @@ export class BridgeController {
     return (item && memberProviders.get(item)) ?? this.dependencies.netease;
   }
   private scheduleNextPreparation(): void {
-    if (!this.activePlayback || this.playbackState !== 'playing') return;
+    if (!this.activePlayback || this.playbackState !== 'playing') {
+      if (this.playbackState === 'paused' && this.localNext?.gapless) this.cancelLocalNext();
+      return;
+    }
     const item = this.queue[this.queueIndex + 1];
     if(item && (item.localSelection || item.logicalSource?.kind==='local_file')){this.nextPreparation?.abort.abort();this.nextPreparation=undefined;this.scheduleLocalNext(item);return;}
     this.cancelLocalNext();if(!this.providerFor(item).configured)return;
@@ -3874,8 +3909,8 @@ export class BridgeController {
                 this.stagedNextNeteaseToken = undefined;
                 this.dependencies.registry.revoke(reg.token);
               }
-            } else if (stagedVer !== this.stagedNextVersion) {
-              if (this.stagedNextContext === ctx) this.stagedNextContext = undefined;
+            } else if (stagedVer !== this.stagedNextVersion && this.stagedNextContext === ctx) {
+              this.stagedNextContext = undefined;
               void this.dependencies.roon.cancelQueuedNext?.().catch(() => undefined);
             }
           }).catch(() => {
