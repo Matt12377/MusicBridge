@@ -278,6 +278,7 @@ export function createMobileLocalAlbumProjection(options: {
     return { rows, editionCountByKey, projectedByKey };
   }
   function album(
+    initial: string,
     row: GroupHeader,
     legacyEditionId: string | null = null,
     foldedEditionCount?: number,
@@ -287,9 +288,11 @@ export function createMobileLocalAlbumProjection(options: {
     const dirResolver = 'directory' in row && typeof (row as { directory?: unknown }).directory === 'string'
       ? () => (row as { directory: string }).directory
       : resolveTrackDir;
-    const summary = preProjectedSummary ?? (options.governanceProjector
+    const projected = preProjectedSummary ?? (options.governanceProjector
       ? options.governanceProjector.projectLocalAlbumSummary(row.album, dirResolver)
       : row.album);
+    // 已完成版本折叠后再展示当前发行的已核准艺人，避免改变版本组或首选版。
+    const summary = options.governanceProjector?.presentAlbumCredits?.(projected, initial) ?? projected;
     const baseEdition = summary.versionLabel ?? '';
     const editionLabel = foldedEditionCount !== undefined && foldedEditionCount >= 2
       ? (baseEdition ? `${baseEdition} · ${foldedEditionCount}版` : `${foldedEditionCount} 个版本`)
@@ -422,7 +425,8 @@ export function createMobileLocalAlbumProjection(options: {
     prepareTrack(row, enabled, legacyEditionId, rowOrdinal)();
   const revision = (scopeRevision: string, enabled: boolean): string => 'mr:' + hash([
     datasetId, ownerEpoch, scopeRevision, 'MOBILE_DIRECTORY_V1', enabled, options.dsdToPcmAvailable?.() === true,
-    ...(options.governanceProjector ? ['GOV_FOLD_V2', options.governanceProjector.foldingRevision()] : []),
+    ...(options.governanceProjector ? ['GOV_FOLD_V2', options.governanceProjector.foldingRevision(),
+      options.governanceProjector.albumCreditRevision?.(scopeRevision) ?? ''] : []),
   ]);
   // 与目录 DTO 共用唯一修订作者；内容围栏不为取得水位执行整页 SQL。
   const catalogRevision = (enabled = false): string => guarded(() => revision(currentRevision(), enabled));
@@ -595,7 +599,7 @@ export function createMobileLocalAlbumProjection(options: {
           check();
           for (const id of request.ids) {
             const value = headers.get(id) ?? await header(id);
-            const item = guarded(() => album(value.row, value.legacyEditionId, editionFor(value.row), projectedFor(value.row, value.legacyEditionId)));
+            const item = guarded(() => album(initial, value.row, value.legacyEditionId, editionFor(value.row), projectedFor(value.row, value.legacyEditionId)));
             if (item.id !== id) return changed();
             retain(item); items.push(item);
           }
@@ -604,7 +608,7 @@ export function createMobileLocalAlbumProjection(options: {
             check();
             const id = request.ids[index]!;
             const value = await header(id); check();
-            const item = guarded(() => album(value.row, value.legacyEditionId, editionFor(value.row), projectedFor(value.row, value.legacyEditionId)));
+            const item = guarded(() => album(initial, value.row, value.legacyEditionId, editionFor(value.row), projectedFor(value.row, value.legacyEditionId)));
             if (item.id !== id) return changed();
             retain(item); items.push(item);
             if (index + 1 < request.ids.length) await yieldOwner();
@@ -718,11 +722,11 @@ export function createMobileLocalAlbumProjection(options: {
   }
   function catalog(request: MobileOwnerCatalogRequest): MobileOwnerCatalogSnapshot {
     return guarded(() => {
-      const selected = catalogPage(request), { page, enabled, albums, legacyEditionId, editionCountByKey, projectedByKey } = selected;
+      const selected = catalogPage(request), { page, initial, enabled, albums, legacyEditionId, editionCountByKey, projectedByKey } = selected;
       const mapItems = () => page.items.map((row,index) => {
         const k = `${row.album.rootId}\0${row.album.id}`;
         return albums
-          ? album(row, legacyEditionId, editionCountByKey?.get(k), projectedByKey?.get(k))
+          ? album(initial, row, legacyEditionId, editionCountByKey?.get(k), projectedByKey?.get(k))
           : track(row, enabled, legacyEditionId, index + 1);
       });
       // 旧只读注入端口仍走原逐项核验；真实Store只为同步曲目页建立解析帧。
@@ -800,7 +804,7 @@ export function createMobileLocalAlbumProjection(options: {
         const sliced = folded.rows.slice(request.offset, request.offset + request.limit);
         const items: MobileAlbum[] = guarded(() => sliced.map(row => {
           const k = `${row.album.rootId}\0${row.album.id}`;
-          return album(row, null, folded.editionCountByKey.get(k), folded.projectedByKey.get(k));
+          return album(initial, row, null, folded.editionCountByKey.get(k), folded.projectedByKey.get(k));
         }));
         return guarded(() => sealCatalog(request, { page: { revision: initial, total: folded.rows.length }, initial, start }, items));
       }
@@ -848,7 +852,7 @@ export function createMobileLocalAlbumProjection(options: {
       retain(page);
       let items: Array<MobileAlbum | MobileTrack>;
       if (albums) {
-        items = guarded(() => page.items.map(row => album(row, legacyEditionId)));
+        items = guarded(() => page.items.map(row => album(initial, row, legacyEditionId)));
       } else {
         const parts = guarded(() => withParametersFrame(() => page.items.map((row, index) => {
           const original = catalogTraceStep('owner.item.detail', () => detailFor(row, legacyEditionId), index + 1);

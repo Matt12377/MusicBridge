@@ -211,7 +211,7 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
       filter: hash({ operation: route.operation, kind: route.kind, source: route.source, query: route.query,
         artistId: route.artistId, relation: route.relation,
         // 全署名目录和专辑艺人目录的偏移量不同，翻页凭据不可混用。
-        ...(albumArtistsOnly(route) ? { artistScope: 'album-artists-evidence-v1' } : {}) }),
+        ...(route.source === 'local' ? { artistScope: albumArtistsOnly(route) ? 'album-artists-evidence-v2' : 'credited-artists-v2' } : {}) }),
     };
   }
   async function directory(principal: MobilePrincipal, query: MobileDirectoryQuery, signal: AbortSignal,

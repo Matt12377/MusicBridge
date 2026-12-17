@@ -1,7 +1,7 @@
 import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
 import { isGarbledArtistCredit, sanitizeArtistCredit, type ArtistIndexGovernanceSnapshot, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
-import { createHash } from 'node:crypto';
+import { albumCreditInput, albumCreditKey, artistDigest, decideAlbumCredit, normalizeCredit, numberedPerformer, readAlbumReviews } from './album-artist-credits.js';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
@@ -28,13 +28,12 @@ export class LocalArtistSearchError extends Error {
   }
 }
 const fail = (code: LocalArtistSearchError['code']): never => { throw new LocalArtistSearchError(code); };
-const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export const normalizeLocalArtistName = (name: string): string => name.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('und');
-export const localArtistId = (name: string): string => `local-artist:${digest(normalizeLocalArtistName(name))}`;
+export const normalizeLocalArtistName = normalizeCredit;
+export const localArtistId = (name: string): string => `local-artist:${artistDigest(name)}`;
 const fold = (value: string): string => value.normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase('und').replace(/\s+/gu, ' ').trim();
 const albumIdentity = (rootId: string, albumKey: string) => JSON.stringify([rootId, albumKey]);
 type Row = Record<string, unknown>;
-interface SourceMark { revision: string; highWater: number; credits?: string; govStructural?: string }
+interface SourceMark { revision: string; highWater: number; credits?: string; govStructural?: string; albumCredits?: string }
 interface SearchForms { original: string; full: string; initials: string }
 interface SingleForm { original: string; fullSpaced: string; fullCompact: string; initials: string }
 type FormCache = Map<string, SingleForm>;
@@ -95,7 +94,7 @@ export function createLocalArtistSearchService(options: {
   collection: Pick<CollectionRepository, 'localCatalog'>;
   localAlbums: Pick<LocalAlbumOwnerService, 'privateMobile'> & Partial<Pick<LocalAlbumOwnerService, 'rememberVisibleAlbums'>>;
   directory: string | null;
-  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'artistIndexSnapshot' | 'isSuppressedTrack' | 'projectLocalAlbumSummary' | 'isPinnedPrimaryAlbum' | 'foldingRevision'>>;
+  governanceProjector?: Pick<GovernanceOverlayProjector, 'artistIndexRevision' | 'projectLocalMetadata' | 'canonicalizeArtistName' | 'expandAliasSearchTerms'> & Partial<Pick<GovernanceOverlayProjector, 'artistIndexSnapshot' | 'isSuppressedTrack' | 'projectLocalAlbumSummary' | 'isPinnedPrimaryAlbum' | 'foldingRevision' | 'replaceAlbumCredits'>>;
   assertCurrent(): void;
   withRefresh?(action: () => Promise<void>, mode: 'read' | 'prepare' | 'background'): Promise<void>;
 }) {
@@ -150,6 +149,7 @@ export function createLocalArtistSearchService(options: {
     const cleanOnly = deduped.filter(n => !isGarbledArtistCredit(n));
     return cleanOnly.length > 0 ? cleanOnly : deduped;
   }
+  let reviews = readAlbumReviews(null);
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
   function projectAlbumForStore(album: LocalAlbumSummary): LocalAlbumSummary {
     const projected = governance?.projectLocalAlbumSummary?.(album) ?? album;
@@ -308,6 +308,11 @@ export function createLocalArtistSearchService(options: {
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) return fail('UNAVAILABLE');
       migrateAlbumCounts(db);
       migrateGovTrackHashes(db);
+      db.exec(`CREATE TABLE IF NOT EXISTS album_credit_evidence(
+        album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+        artist_id TEXT NOT NULL, method TEXT NOT NULL, proof TEXT NOT NULL,
+        PRIMARY KEY(album_id,artist_id)) STRICT`);
+      reviews = readAlbumReviews(options.directory);
       // 按主名与治理别名逐项校验完整匹配，避免多别名拼入 documents 后破坏艺人精准置顶。
       db.function('mb_artist_exact', { deterministic: false }, (artistName: unknown, queryExact: unknown, queryCompact: unknown) => {
         const name = typeof artistName === 'string' ? artistName : '';
@@ -421,6 +426,7 @@ export function createLocalArtistSearchService(options: {
   function rebuildAlbum(db: DatabaseSync, id: string, touchedArtists: Set<string>, bulk = false, formCache?: FormCache): void {
     if (!bulk) {
       for (const row of stmt(db, 'SELECT artist_id FROM artist_albums WHERE album_id=?').all(id)) touchedArtists.add(String(row.artist_id));
+      stmt(db, 'DELETE FROM album_credit_evidence WHERE album_id=?').run(id);
       stmt(db, 'DELETE FROM artist_albums WHERE album_id=?').run(id);
     }
     const row = stmt(db, 'SELECT payload FROM albums WHERE id=?').get(id);
@@ -449,6 +455,67 @@ export function createLocalArtistSearchService(options: {
     for (const [artistId, name] of performers) if (!owners.has(artistId)) { relation.run(artistId, id, 'appearsOn', name); touchedArtists.add(artistId); }
     document(db, 'album', id, [album.title, ...owners.values(), ...performers.values(), album.versionLabel ?? '', album.year ?? '', album.sourceLabel ?? ''], bulk, formCache);
   }
+  // 此表只记补上的关系。回撤时只还原这些行，不影响原有专辑艺人或其他参与者。
+  function reconcileCredit(db: DatabaseSync, id: string, counts: Set<string>): void {
+    const before = stmt(db, 'SELECT artist_id,method,proof FROM album_credit_evidence WHERE album_id=? ORDER BY artist_id').all(id);
+    if (!before.length && !reviews.entries.size) return;
+    if (!before.length && stmt(db, "SELECT 1 FROM artist_albums WHERE album_id=? AND relation='albums' LIMIT 1").get(id)) return;
+    const row = stmt(db, 'SELECT payload FROM albums WHERE id=? AND track_count>=2').get(id);
+    const input = row ? albumCreditInput(id, JSON.parse(String(row.payload)) as LocalAlbumSummary,
+      stmt(db, 'SELECT t.payload,t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=?').all(id)) : null;
+    const decision = input ? decideAlbumCredit(input, reviews.entries) : null;
+    const proof = input && decision ? albumCreditKey(input) : null;
+    const ids = decision?.artists.map(hash => 'local-artist:' + hash) ?? [];
+    if (before.length === ids.length && before.every((r, i) =>
+      r.artist_id === ids[i] && r.method === decision?.method && r.proof === proof)) return;
+    for (const old of before) {
+      const artistId = String(old.artist_id);
+      if (old.method === 'numbered' || old.method === 'joint') {
+        stmt(db, "DELETE FROM artist_albums WHERE album_id=? AND artist_id=? AND relation='albums'").run(id, artistId);
+      } else {
+        stmt(db, "UPDATE artist_albums SET relation='appearsOn' WHERE album_id=? AND artist_id=? AND relation='albums'").run(id, artistId);
+      }
+      counts.add(artistId);
+    }
+    if (before.length) stmt(db, 'DELETE FROM album_credit_evidence WHERE album_id=?').run(id);
+    if (!decision || !proof) return;
+    for (const artistId of ids) {
+      if (decision.method === 'numbered' && input) {
+        const name = numberedPerformer(input);
+        if (!name || localArtistId(name) !== artistId) return fail('SNAPSHOT_CHANGED');
+        stmt(db, "INSERT INTO artist_albums VALUES(?,?,'albums',?)").run(artistId, id, name);
+      } else {
+        const result = stmt(db, "UPDATE artist_albums SET relation='albums' WHERE album_id=? AND artist_id=? AND relation='appearsOn'").run(id, artistId);
+        if (Number(result.changes) !== 1) return fail('SNAPSHOT_CHANGED');
+      }
+      stmt(db, 'INSERT INTO album_credit_evidence VALUES(?,?,?,?)').run(id, artistId, decision.method, proof);
+      counts.add(artistId);
+    }
+  }
+  function reconcileJointCredits(db: DatabaseSync, counts: Set<string>): void {
+    if (!reviews.joint.size) return;
+    const links = stmt(db, `SELECT e.album_id,e.artist_id,e.method,e.proof,r.name FROM album_credit_evidence e
+      JOIN artist_albums r ON r.album_id=e.album_id AND r.artist_id=e.artist_id AND r.relation='albums'`).all();
+    const active = new Map(links.map(row => [String(row.proof) + ':' + String(row.artist_id), row]));
+    for (const [proof, { from, to, reference }] of reviews.joint) {
+      const source = 'local-artist:' + from, target = 'local-artist:' + to;
+      const prior = active.get(proof + ':' + target);
+      const witness = active.get(reference + ':' + target);
+      // 对照发行缺失、变版或被显式标签替代时，原发行恢复自己的独立署名。
+      if (!witness) {
+        if (prior?.method === 'joint') reconcileCredit(db, String(prior.album_id), counts);
+        continue;
+      }
+      const credit = active.get(proof + ':' + source);
+      if (!credit || prior) continue;
+      const album = String(credit.album_id);
+      if (stmt(db, 'SELECT 1 FROM artist_albums WHERE album_id=? AND artist_id=?').get(album, target)) continue;
+      stmt(db, "UPDATE artist_albums SET relation='appearsOn' WHERE album_id=? AND artist_id=? AND relation='albums'").run(album, source);
+      stmt(db, "INSERT INTO artist_albums VALUES(?,?,'albums',?)").run(target, album, String(witness.name));
+      stmt(db, "UPDATE album_credit_evidence SET artist_id=?,method='joint' WHERE album_id=? AND artist_id=?").run(target, album, source);
+      counts.add(source); counts.add(target);
+    }
+  }
   function rebuildArtist(db: DatabaseSync, id: string, bulk = false, formCache?: FormCache): void {
     const name = stmt(db, `SELECT name FROM (SELECT name FROM track_artists WHERE artist_id=? UNION ALL SELECT name FROM artist_albums WHERE artist_id=?) ORDER BY name LIMIT 1`).get(id, id)?.name;
     if (typeof name !== 'string') {
@@ -462,6 +529,23 @@ export function createLocalArtistSearchService(options: {
       .run(id, name, forms.full, albums, tracks);
     document(db, 'artist', id, governance?.expandAliasSearchTerms(name) ?? [name], bulk, formCache);
   }
+  // 只发布已通过完整署名核对的快照，同一份快照供 Mac 及移动端绘制卡片。
+  let creditsPublished = false;
+  function buildCreditDisplay(db: DatabaseSync): Map<string, LocalAlbumSummary> {
+    const byId = new Map<string, LocalAlbumSummary>();
+    if (!governance?.replaceAlbumCredits || !reviews.entries.size) return byId;
+    const rows = stmt(db, `SELECT e.album_id,a.payload,r.name FROM album_credit_evidence e
+      JOIN albums a ON a.id=e.album_id JOIN artist_albums r
+      ON r.album_id=e.album_id AND r.artist_id=e.artist_id AND r.relation='albums'
+      ORDER BY e.album_id,r.name`).all();
+    for (const row of rows) {
+      const id = String(row.album_id);
+      const old = byId.get(id);
+      const album = old ?? JSON.parse(String(row.payload)) as LocalAlbumSummary;
+      byId.set(id, { ...album, artists: [...(old?.artists ?? []), String(row.name)] });
+    }
+    return byId;
+  }
   async function update(preparing: () => void): Promise<void> {
     assertCurrent(); await options.localAlbums.privateMobile.refresh(); assertCurrent();
     const revision = options.localAlbums.privateMobile.revision(), db = open(), saved = sourceMark(db);
@@ -469,7 +553,13 @@ export function createLocalArtistSearchService(options: {
     const credits = govSnap ? `${classificationVersion}:${govSnap.revision}` : creditRevision();
     const currentGovStructural = govSnap ? `${classificationVersion}:${govSnap.structuralRevision}` : null;
     const currentGovDigests = govSnap ? govSnap.trackDigests : null;
-    if (saved && saved.credits === credits && saved.revision === revision) return;
+    if (saved && saved.credits === credits && saved.albumCredits === reviews.revision && saved.revision === revision) {
+      if (!creditsPublished) {
+        governance?.replaceAlbumCredits?.(buildCreditDisplay(db), revision, reviews.revision);
+        creditsPublished = true;
+      }
+      return;
+    }
     let previous: SourceMark | null = null;
     const govChangedTrackIds: string[] = [];
     const govUpserts: Array<[string, string]> = [];
@@ -617,6 +707,24 @@ export function createLocalArtistSearchService(options: {
         check(); rebuildAlbum(db, id, touchedArtists, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
+      // 核准或规则变更只复核缺主署名和曾经补过的发行，不清空原水位和全文索引。
+      const candidates = !rebuild && (saved?.albumCredits !== reviews.revision || refreshGroups)
+        ? stmt(db, `SELECT a.id FROM albums a WHERE a.track_count>=2 AND NOT EXISTS (
+              SELECT 1 FROM artist_albums r WHERE r.album_id=a.id AND r.relation='albums')
+            UNION SELECT album_id FROM album_credit_evidence`).all().map(r => String(r.id))
+        : touchedAlbums;
+      const counts = new Set<string>();
+      for (const id of candidates) {
+        reconcileCredit(db, id, counts);
+        const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
+      }
+      reconcileJointCredits(db, counts);
+      for (const id of counts) {
+        if (!touchedArtists.has(id)) {
+          if (rebuild || !stmt(db, 'SELECT 1 FROM artists WHERE id=? AND track_count>0').get(id)) touchedArtists.add(id);
+          else stmt(db, "UPDATE artists SET album_count=(SELECT count(*) FROM artist_albums WHERE artist_id=? AND relation='albums') WHERE id=?").run(id, id);
+        }
+      }
       for (const id of touchedArtists) {
         check(); rebuildArtist(db, id, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
@@ -662,11 +770,15 @@ export function createLocalArtistSearchService(options: {
       const nextMark: SourceMark = {
         revision,
         highWater: changes.highWater,
+        albumCredits: reviews.revision,
         credits,
         ...(currentGovStructural !== null ? { govStructural: currentGovStructural } : {}),
       };
       stmt(db, "INSERT OR REPLACE INTO state VALUES('source',?)").run(JSON.stringify(nextMark));
+      const display = buildCreditDisplay(db);
       db.exec('COMMIT'); clearQueryCache();
+      governance?.replaceAlbumCredits?.(display, revision, reviews.revision);
+      creditsPublished = true;
       // 全量重建后主动收缩 WAL，防止数百 MB 的 WAL 滞留拖慢后续艺人/专辑分页查询
       if (rebuild && options.directory !== null) {
         try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* 并发只读连接占用时跳过，下轮再收缩 */ }
@@ -686,7 +798,7 @@ export function createLocalArtistSearchService(options: {
       const previous = sourceMark(open());
       let currentRevision: string | null = null;
       try { currentRevision = options.localAlbums.privateMobile.revision(); } catch { /* 原修订暂不可读时交给 refresh。 */ }
-      if (!previous || previous.credits !== creditRevision() || currentRevision !== null && previous.revision !== currentRevision) preparing();
+      if (!previous || previous.albumCredits !== reviews.revision || previous.credits !== creditRevision() || currentRevision !== null && previous.revision !== currentRevision) preparing();
       const mode = !interactive ? 'background' : announced ? 'prepare' : 'read';
       const run = () => update(preparing);
       const task = options.withRefresh ? options.withRefresh(run, mode) : Promise.resolve().then(run);
@@ -730,7 +842,7 @@ export function createLocalArtistSearchService(options: {
   }
   function current() {
     assertCurrent(); const db = open(), source = sourceMark(db);
-    if (!source || source.credits !== creditRevision() || source.revision !== options.localAlbums.privateMobile.revision()) return fail('SNAPSHOT_CHANGED');
+    if (!source || source.albumCredits !== reviews.revision || source.credits !== creditRevision() || source.revision !== options.localAlbums.privateMobile.revision()) return fail('SNAPSHOT_CHANGED');
     return { db, revision: source.revision };
   }
   function artistRow(row: Row): LocalArtistSummary {
@@ -814,6 +926,7 @@ export function createLocalArtistSearchService(options: {
         SELECT 1 FROM artist_albums own WHERE own.artist_id=a.id AND own.relation='albums' AND (
           NOT EXISTS (SELECT 1 FROM artist_albums peer WHERE peer.album_id=own.album_id
             AND peer.relation='albums' AND peer.artist_id<>own.artist_id)
+          OR EXISTS (SELECT 1 FROM album_credit_evidence e WHERE e.album_id=own.album_id AND e.artist_id=own.artist_id)
           OR EXISTS (SELECT 1 FROM members m JOIN tracks t ON t.id=m.track_id
             WHERE m.album_id=own.album_id AND json_array_length(t.album_artists)>0)
         )
@@ -905,7 +1018,8 @@ export function createLocalArtistSearchService(options: {
       try {
         assertCurrent();
         const saved = sourceMark(open());
-        if (!saved || saved.credits !== creditRevision()) return true;
+        if (!creditsPublished && reviews.entries.size && governance?.replaceAlbumCredits) return true;
+        if (!saved || saved.albumCredits !== reviews.revision || saved.credits !== creditRevision()) return true;
         return saved.revision !== options.localAlbums.privateMobile.revision();
       } catch {
         return false;
@@ -1002,6 +1116,7 @@ export function createLocalArtistSearchService(options: {
     async close(): Promise<void> {
       if (closed) return; closed = true; lifetime.abort(); clearQueryCache(); exactFormCache.clear();
       await refreshTask?.catch(() => undefined); database?.close(); database = undefined;
+      if (creditsPublished) governance?.replaceAlbumCredits?.(new Map(), '', '');
     },
   };
 }

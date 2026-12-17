@@ -910,6 +910,31 @@ export class GovernanceOverlayProjector {
     return changed ? next : metadata;
   }
 
+  // 仅用于已提交的目录展示。不可参与曲目识别、折叠分组、版本选择或下一轮索引输入。
+  private confirmedAlbumCredits: ReadonlyMap<string, LocalAlbumSummary> = new Map();
+  private albumCreditsSource = '';
+  private albumCreditsVersion = '';
+  replaceAlbumCredits(credits: ReadonlyMap<string, LocalAlbumSummary>, source: string, version: string): void {
+    this.confirmedAlbumCredits = credits;
+    this.albumCreditsSource = source;
+    this.albumCreditsVersion = credits.size ? version : '';
+  }
+  albumCreditRevision(source: string): string {
+    return source === this.albumCreditsSource ? this.albumCreditsVersion : '';
+  }
+  presentAlbumCredits<T extends Pick<LocalAlbumSummary, 'rootId' | 'id' | 'editionId' | 'title' | 'versionLabel' | 'trackCount' | 'representativeTrackId' | 'artists'>
+    & Partial<Pick<LocalAlbumSummary, 'revision' | 'year'>>>(album: T, source?: string): T {
+    if (!this.confirmedAlbumCredits.size) return album;
+    // 移动端快速结构页没有逐张修订号，改用同一次目录读取的原始水位。
+    if (source !== undefined ? this.albumCreditsSource !== source : !album.revision) return album;
+    const confirmed = this.confirmedAlbumCredits.get(JSON.stringify([album.rootId, album.id]));
+    if (!confirmed || (source === undefined && album.revision !== confirmed.revision) || album.editionId !== confirmed.editionId
+      || album.versionLabel !== confirmed.versionLabel || album.trackCount !== confirmed.trackCount
+      || album.title !== confirmed.title || ('year' in album && album.year !== confirmed.year)
+      || album.representativeTrackId !== confirmed.representativeTrackId) return album;
+    return { ...album, artists: [...confirmed.artists] };
+  }
+
   projectLocalAlbumSummary<T extends {
     id?: string | undefined;
     rootId?: string | undefined;
@@ -1082,7 +1107,7 @@ export class GovernanceOverlayProjector {
     const preserveMissingArtworkStatus = page.filter === 'missing-artwork';
     return {
       ...page,
-      items: page.items.map(album => this.projectLocalAlbumSummary(album, resolveTrackDir, { preserveMissingArtworkStatus })),
+      items: page.items.map(album => this.presentAlbumCredits(this.projectLocalAlbumSummary(album, resolveTrackDir, { preserveMissingArtworkStatus }))),
     };
   }
 
@@ -1174,12 +1199,12 @@ export class GovernanceOverlayProjector {
         representativeTrackId: nextRep,
         ...(nextLyricsStats !== undefined ? { lyricsStats: nextLyricsStats } : {}),
       };
-      return { ...page, album, total: nextTotal, hasMore: nextHasMore, items };
+      return { ...page, album: this.presentAlbumCredits(album), total: nextTotal, hasMore: nextHasMore, items };
     }
     const alignedAlbum = rawProjectedAlbum.trackCount !== page.total
       ? { ...rawProjectedAlbum, trackCount: page.total }
       : rawProjectedAlbum;
-    return { ...page, album: alignedAlbum, items };
+    return { ...page, album: this.presentAlbumCredits(alignedAlbum), items };
   }
 
   projectLocalCatalogQueryPage(page: LocalLibraryQueryPage): LocalLibraryQueryPage {
@@ -1247,7 +1272,7 @@ export class GovernanceOverlayProjector {
   projectLocalArtistAlbumsPage(page: LocalArtistAlbumsPage, resolveTrackDir?: (trackId: string) => string | undefined): LocalArtistAlbumsPage {
     return {
       ...page,
-      items: page.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true })),
+      items: page.items.map(a => this.presentAlbumCredits(this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true }))),
     };
   }
 
@@ -1264,7 +1289,7 @@ export class GovernanceOverlayProjector {
       artists: this.projectLocalArtistPage(result.artists),
       albums: {
         ...result.albums,
-        items: result.albums.items.map(a => this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true })),
+        items: result.albums.items.map(a => this.presentAlbumCredits(this.projectLocalAlbumSummary(a, resolveTrackDir, { visibleMembers: true }))),
       },
       tracks: {
         ...result.tracks,
