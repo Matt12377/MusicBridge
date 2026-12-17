@@ -230,7 +230,8 @@ async function probeSourceTechnical(prefix: Buffer, size: number, readAt: (at: n
       if (error instanceof DsdContainerError) return fail(error.code === 'BUDGET_EXCEEDED' ? 'LIMIT_EXCEEDED' : 'UNSUPPORTED');
       throw error;
     });
-    if (facts.sampleRateHz !== 2_822_400 || facts.channels !== 2) return fail('UNSUPPORTED');
+    // 录音转换按每声道 8 个一位样本解码一帧，不允许将文件末尾的填充位计入时长。
+    if (facts.sampleRateHz !== 2_822_400 || facts.channels !== 2 || facts.oneBitSamples % 8 !== 0) return fail('UNSUPPORTED');
     if (facts.container === 'DFF' && !['SLFT,SRGT', 'MLFT,MRGT'].includes(facts.channelIds?.join(',') ?? '')) return fail('UNSUPPORTED');
     // 精确帧数是每个声道的 1-bit 采样数。DSF 末块的填充字节不能延长时间线。
     technical = { container: facts.container, codec: facts.codec, sampleRate: facts.sampleRateHz, channels: facts.channels,

@@ -207,12 +207,12 @@ test('录音 DSD 拒绝未准入的时钟、声道、DST、损坏块与不是整
     [dff, b => b.write('DST ', b.lastIndexOf('DSD '))], [dff, b => b.write('DST ', b.indexOf('CMPR') + 12)],
     [dff, b => b.write('SRGTSLFT', b.indexOf('SLFT'))],
   ];
-  for (const [source, change] of unsupported) {
+  for (const [index,[source, change]] of unsupported.entries()) {
     const bytes = Buffer.from(source);
     change(bytes);
     await writeFile(f.file, bytes);
     await assert.rejects(probeReadonlySource(root, path.basename(f.file), new AbortController().signal),
-      (error: unknown) => error instanceof SourceFileError && error.code === 'UNSUPPORTED');
+      (error: unknown) => error instanceof SourceFileError && error.code === 'UNSUPPORTED', 'DSD 边界用例 ' + (index + 1));
   }
 });
 
