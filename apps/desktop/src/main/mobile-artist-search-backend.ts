@@ -205,7 +205,10 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
       deviceEpoch: principal.deviceEpoch, generation: principal.generation, source: route.source,
       sort: 'MOUSA_41_ARTIST_SEARCH_V1', albumId: route.artistId, limit: route.limit,
       filter: hash({ operation: route.operation, kind: route.kind, source: route.source, query: route.query,
-        artistId: route.artistId, relation: route.relation }),
+        artistId: route.artistId, relation: route.relation,
+        // 旧目录只有专辑艺人，不能把旧页码接在完整目录后面。
+        ...(route.source === 'local' && route.operation === 'listLibraryArtists' && !route.query.trim()
+          ? { artistScope: 'all-credits' } : {}) }),
     };
   }
   async function directory(principal: MobilePrincipal, query: MobileDirectoryQuery, signal: AbortSignal,
@@ -222,12 +225,12 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
     await assert(principal, signal);
     return page;
   }
-  function checkArtistPage(page: LocalPage<ArtistCatalogArtist>, query: string, sendChecks: SendCheck[], primaryOnly = false): void {
+  function checkArtistPage(page: LocalPage<ArtistCatalogArtist>, query: string, sendChecks: SendCheck[]): void {
     const original = hash(page.items.map(coreArtist));
     sendChecks.push(async signal => {
       // listArtists只读取本地索引和已缓存关联；getArtist会按需联网匹配，不能用于列表复核。
       const latest = localPage<ArtistCatalogArtist>(await options.artists.listArtists({ query, offset: page.offset,
-        limit: page.limit, ...(primaryOnly ? { primaryOnly: true } : {}) }), page.offset, page.limit, page.revision);
+        limit: page.limit }), page.offset, page.limit, page.revision);
       current(signal);
       if (latest.total !== page.total || hash(latest.items.map(coreArtist)) !== original) return fail(409, 'SOURCE_CHANGED');
     });
@@ -546,9 +549,11 @@ export function createMobileArtistSearchBackend(options: MobileArtistSearchBacke
           } else if (route.artistId !== null) {
             result = await localWorks(route, offset, localStamp!, principal, signal, sendChecks);
           } else if (route.operation === 'listLibraryArtists') {
-            const primaryOnly = route.query.trim() === '';
-            const page = localPage<ArtistCatalogArtist>(await options.artists.listArtists({ query: route.query, offset, limit: route.limit, ...(primaryOnly ? { primaryOnly: true } : {}) }), offset, route.limit, localStamp!);
-            checkArtistPage(page, route.query, sendChecks, primaryOnly);
+            // 手机的本地艺术家目录也包含仅在单曲、合作曲目或合辑中署名的艺人。
+            const page = localPage<ArtistCatalogArtist>(await options.artists.listArtists({
+              query: route.query, offset, limit: route.limit,
+            }), offset, route.limit, localStamp!);
+            checkArtistPage(page, route.query, sendChecks);
             result = { items: await artistPage(page.items, localStamp!, principal, signal),
               nextOffset: page.hasMore ? offset + page.items.length : null, revision: page.revision };
           } else {

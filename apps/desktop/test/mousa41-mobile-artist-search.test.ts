@@ -59,7 +59,11 @@ function fixture(t: TestContext, settings: { maxInflight?: number; requestMs?: n
     durationMs: 120000, availability: 'available', artworkId: ARTWORK,
     audio: { codec: 'flac', container: 'flac', sampleRateHz: 44100, bitsPerSample: 16, channels: 2 } });
   const artists: ArtistSearchCatalogPublicApi = {
-    async listArtists(query) { calls.artistQueries.push({ ...query }); return { ...query, ...page(allArtists(), query.offset, query.limit, state.revision) }; },
+    async listArtists(query) {
+      calls.artistQueries.push({ ...query });
+      const rows = allArtists().filter(row => !query.primaryOnly || row.albumCount > 0);
+      return { ...query, ...page(rows, query.offset, query.limit, state.revision) };
+    },
     async getArtist(query) { calls.details.push(query.artistId); assert.equal(query.artistId, ARTIST); return localArtist(); },
     async listArtistAlbums(query) { return { ...query, ...page([summary], query.offset, query.limit, state.revision) }; },
     async listArtistTracks(query) { return { ...query, ...page(localItems, query.offset, query.limit, state.revision) }; },
@@ -116,6 +120,29 @@ function fixture(t: TestContext, settings: { maxInflight?: number; requestMs?: n
   }
   return { backend, state, calls, actors, input, read };
 }
+
+test('本地艺术家空查询完整续页，保留只在单曲或合辑中署名的艺人，发出前用相同范围复核', async t => {
+  const f = fixture(t);
+  const guests = ['b', 'c', 'd', 'e'].map((letter, index) => ({
+    id: 'local-artist:' + letter.repeat(64), name: '合成署名' + index, source: 'local' as const,
+    albumCount: index % 2, trackCount: 1 + index, linkState: 'unlinked' as const,
+  }));
+  f.state.additionalArtists.push(...guests);
+  const ids: string[] = [];
+  let cursor: string | null = null;
+  for (let n = 0; n < 5; n++) {
+    const path: string = '/mobile/v1/library/artists?source=local&limit=2' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+    const result = await f.read<MobileArtistPage>(path);
+    await result.reply.beforeSend!();
+    ids.push(...result.value.items.map(row => row.id));
+    cursor = result.value.nextCursor;
+    if (!cursor) break;
+  }
+  assert.deepEqual(ids, [ARTIST, ...guests.map(row => row.id)]);
+  assert.equal(cursor, null);
+  assert.deepEqual(f.calls.artistQueries.filter(q => q.limit === 2).map(q => q.offset), [0,0,2,2,4,4]);
+  assert.deepEqual(f.calls.directory, []);
+});
 
 test('4.1 本地搜索使用原ma/mt身份，完整分页保留原选择与顺序', async t => {
   const f = fixture(t);
