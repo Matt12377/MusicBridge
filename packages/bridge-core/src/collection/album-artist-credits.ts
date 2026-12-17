@@ -143,20 +143,27 @@ export function numberedPerformer(input: AlbumCreditInput): string | null {
 
 // 每个数据集独立，打开时一次性读取，运行时不轮询文件。破损内容不产生部分核准。
 interface JointCredit { from: string; to: string; reference: string }
+export function readReviewSource(directory: string, filename: 'album-artist-reviews.v1.json' | 'album-artist-roles.v1.json'): unknown {
+  let fd: number | undefined;
+  try {
+    const file = path.join(directory, filename);
+    const entry = lstatSync(file);
+    if (!entry.isFile() || entry.size > MAX_BYTES) return null;
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_BYTES || stat.ino !== entry.ino || stat.dev !== entry.dev) return null;
+    const bytes = Buffer.alloc(stat.size);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) return null;
+    return JSON.parse(bytes.toString('utf8')) as unknown;
+  } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 export function readAlbumReviews(directory: string | null): { revision: string; entries: Reviews; joint: ReadonlyMap<string, JointCredit> } {
   const empty = { revision: policy, entries: new Map<string, string[]>(), joint: new Map<string, JointCredit>() };
   if (!directory) return empty;
-  let fd: number | undefined;
   try {
-    const file = path.join(directory, 'album-artist-reviews.v1.json');
-    const entry = lstatSync(file);
-    if (!entry.isFile() || entry.size > MAX_BYTES) return empty;
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > MAX_BYTES || stat.ino !== entry.ino || stat.dev !== entry.dev) return empty;
-    const bytes = Buffer.alloc(stat.size);
-    if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) return empty;
-    const parsed = JSON.parse(bytes.toString('utf8')) as { version?: unknown; entries?: unknown };
+    const parsed = readReviewSource(directory, 'album-artist-reviews.v1.json') as { version?: unknown; entries?: unknown };
     if (parsed?.version !== 1 || !Array.isArray(parsed.entries) || !parsed.entries.length || parsed.entries.length > MAX_ENTRIES) return empty;
     const entries = new Map<string, string[]>();
     const joint = new Map<string, JointCredit>();
@@ -181,5 +188,4 @@ export function readAlbumReviews(directory: string | null): { revision: string; 
     const ordered = [...entries].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v, joint.get(k)]);
     return { revision: policy + ':' + digest(ordered), entries, joint };
   } catch { return empty; }
-  finally { if (fd !== undefined) closeSync(fd); }
 }

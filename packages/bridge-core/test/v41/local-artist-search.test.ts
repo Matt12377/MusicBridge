@@ -2,7 +2,7 @@ import { isFixturePath } from '../../../../scripts/ci/test-storage-paths.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
@@ -1017,4 +1017,158 @@ test('署名仅在提交后用于 Mac 与手机展示，原摘要、目录分组
   f.change(2, { ...f.fields(1), title: '已编辑' });
   await s.refresh();
   assert.equal(g.presentAlbumCredits(item), item);
+});
+
+type TestRole = { kind: 'lead' | 'joint' | 'various' | 'master'; artists: string[]; basis: 'lineup' | 'cue' | 'release' | 'tag' };
+function roleFile(directory: string, decision: TestRole): string {
+  const db = new DatabaseSync(path.join(directory, 'catalog.sqlite'), { readOnly: true });
+  const row = db.prepare('SELECT id,payload FROM albums').get()!;
+  const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
+  const input = albumCreditInput(String(row.id), album, db.prepare('SELECT * FROM tracks').all());
+  const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+  const original = db.prepare("SELECT artist_id FROM artist_albums WHERE relation='albums' ORDER BY artist_id").all();
+  const ref = hash(String(row.id));
+  const proof = hash(JSON.stringify([1, albumCreditKey(input), album.masterKind ?? null, album.artists,
+    original.map(a => String(a.artist_id).slice('local-artist:'.length))]));
+  db.close();
+  const entries = [{ ref, proof, ...decision, evidence: hash('合成发行凭证') }];
+  const file = path.join(directory, 'album-artist-roles.v1.json');
+  writeFileSync(file, JSON.stringify({ version: 1, entries, checksum: hash(JSON.stringify(entries)) }));
+  return file;
+}
+
+test('同水位仅将核对过的客串还给参与页，分轨署名、全文检索和撤回保持完整', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['客串乙', '主唱甲']]);
+  let s = f.service;
+  const list = { query: '', offset: 0, limit: 10, primaryOnly: true };
+  const primary = async () => (await s.queryArtists(list)).items.map(a => a.name).sort();
+  const guest = localArtistId('客串乙');
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await primary(), []);
+  await s.close();
+  const n = f.scans();
+  const file = roleFile(dir, { kind: 'lead', artists: ['主唱甲'], basis: 'lineup' });
+  s = f.reopen();
+  const check = async () => {
+    assert.deepEqual(await primary(), ['主唱甲']);
+    assert.equal((await s.artist(guest)).albumCount, 0);
+    assert.equal((await s.queryArtistAlbums({ artistId: guest, relation: 'appearsOn', offset: 0, limit: 10 })).total, 1);
+    assert.equal((await s.queryArtistTracks({ artistId: guest, offset: 0, limit: 10 })).total, 1);
+    assert.equal((await s.search({ query: '客串乙', offset: 0, limit: 10 })).albums.total, 1);
+  };
+  await check(); assert.equal(f.scans(), n);
+  await s.close(); s = f.reopen(); await check(); assert.equal(f.scans(), n);
+  f.refreshGroups(); await check(); await s.rebuild(); await check();
+  await s.close(); rmSync(file); s = f.reopen();
+  assert.deepEqual(await primary(), []); assert.equal((await s.artist(guest)).albumCount, 1);
+});
+
+test('正式联名同时上墙，后续明确标签与成员变更使本版核准失效', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['甲乐手', '乙乐手', '客座丙']]);
+  let s = f.service;
+  const primary = async () => (await s.queryArtists({ query: '', offset: 0, limit: 10, primaryOnly: true })).items.map(a => a.name).sort();
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await primary(), []); await s.close();
+  roleFile(dir, { kind: 'joint', artists: ['乙乐手', '甲乐手'], basis: 'lineup' }); s = f.reopen();
+  assert.deepEqual(await primary(), ['乙乐手', '甲乐手'].sort());
+  assert.equal((await s.artist(localArtistId('客座丙'))).albumCount, 0);
+  f.change(1, { ...f.fields(0), title: '其他版本' });
+  assert.deepEqual(await primary(), []);
+  f.change(1, { ...f.fields(0), albumArtist: '明确主艺', albumArtists: ['明确主艺'] });
+  assert.deepEqual(await primary(), ['明确主艺']);
+});
+
+test('群星不平摊给演出者，检索可命中核准名，损坏清单安全撤回并复原原有 FTS', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['歌手甲'], ['歌手乙']]);
+  let s = f.service;
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  const search = () => s.search({ query: '群星', offset: 0, limit: 10 });
+  assert.equal((await search()).albums.total, 0); await s.close();
+  const file = roleFile(dir, { kind: 'various', artists: ['群星'], basis: 'release' });
+  s = f.reopen(); const result = await search();
+  assert.equal(result.albums.total, 1); assert.equal(result.artists.total, 1);
+  assert.equal((await s.artist(localArtistId('歌手甲'))).albumCount, 0);
+  await s.rebuild(); assert.equal((await search()).albums.total, 1);
+  await s.close(); writeFileSync(file, '{"version":1,'); s = f.reopen();
+  assert.equal((await search()).albums.total, 0); assert.equal((await search()).artists.total, 0);
+  await s.close();
+  const db = new DatabaseSync(path.join(dir, 'catalog.sqlite'));
+  try { db.exec("INSERT INTO documents_fts(documents_fts) VALUES('integrity-check')"); } finally { db.close(); }
+});
+
+test('整轨来源只补展示，分轨备份不另建主专辑；版本标记变化立即失效', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['演出甲'], ['演出乙']]);
+  const port = f.options.localAlbums.privateMobile, original = port.current;
+  let label = '双碟首版';
+  port.current = request => {
+    const page = original(request);
+    return { ...page, items: page.items.map(r => ({ ...r, album: { ...r.album, masterKind: 'whole-disc-split', versionLabel: label } })) };
+  };
+  let s = f.service;
+  const query = { query: '', offset: 0, limit: 10, primaryOnly: true };
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  await s.queryArtists(query); await s.close();
+  roleFile(dir, { kind: 'master', artists: ['演出甲'], basis: 'cue' });
+  let display = new Map<string, LocalAlbumSummary>();
+  s = createLocalArtistSearchService({ ...f.options, governanceProjector: {
+    artistIndexRevision: () => '1', projectLocalMetadata: (_id, m) => m, canonicalizeArtistName: n => n,
+    expandAliasSearchTerms: n => [n], replaceAlbumCredits: c => { display = new Map(c); },
+  } });
+  assert.equal((await s.queryArtists(query)).total, 0);
+  assert.deepEqual(Array.from(display.values(), a => a.artists), [['演出甲']]);
+  f.refreshGroups(); await s.queryArtists(query); assert.equal(display.size, 1);
+  label = '再版'; f.refreshGroups(); await s.queryArtists(query); assert.equal(display.size, 0);
+});
+
+test('空数组不抹掉已核准且全版一致的专辑艺人文本，冲突时不采纳', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['演出甲'], ['独唱乙']]);
+  const fields = (i: number) => ({ ...f.fields(i), albumArtists: [], albumArtist: '演出甲' });
+  f.change(1, fields(0)); f.change(2, fields(1));
+  let s = f.service;
+  const primary = async () => (await s.queryArtists({ query: '', offset: 0, limit: 10, primaryOnly: true })).items.map(a => a.name);
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await primary(), []); await s.close();
+  roleFile(dir, { kind: 'lead', basis: 'tag', artists: ['独唱乙'] });
+  s = f.reopen(); assert.deepEqual(await primary(), []); await s.close();
+  roleFile(dir, { kind: 'lead', basis: 'tag', artists: ['演出甲'] });
+  s = f.reopen(); assert.deepEqual(await primary(), ['演出甲']);
+  f.change(2, { ...fields(1), albumArtist: '另一人' });
+  assert.deepEqual(await primary(), []);
+});
+
+test('错误的人员、发行键或校验和均不能获得正式专辑署名，未核准推定保持原样', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['歌手甲', '客串乙']]);
+  let s = f.service;
+  const wall = () => s.queryArtists({ query: '', offset: 0, limit: 10, primaryOnly: true });
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.equal((await wall()).total, 0); await s.close();
+  roleFile(dir, { kind: 'lead', artists: ['不存在的主唱'], basis: 'lineup' });
+  s = f.reopen(); assert.equal((await wall()).total, 0); await s.close();
+  const file = roleFile(dir, { kind: 'lead', artists: ['歌手甲'], basis: 'lineup' });
+  const checked = JSON.parse(readFileSync(file, 'utf8'));
+  const hash = (obj: unknown) => createHash('sha256').update(JSON.stringify(obj)).digest('hex');
+  const a = checked.entries[0];
+  for (const entries of [[{ ...a, ref: '0'.repeat(64) }], [{ ...a, kind: 'joint' }], [a, a],
+    [a, { ...a, ref: '0'.repeat(64), artists: ['HASH(0x120)'] }], [{ ...a, artists: ['客串乙'] }]]) {
+    const checksum = entries[0].artists[0] === '客串乙' ? checked.checksum : hash(entries);
+    writeFileSync(file, JSON.stringify({ version: 1, entries, checksum }));
+    s = f.reopen(); assert.equal((await wall()).total, 0); await s.close();
+  }
+});
+
+test('只在专辑层补出的姓名不能作为拆分合作曲目的人名证据，撤回不留关联', async t => {
+  const dir = temporaryDirectory(), f = oneRelease(dir, [['甲主唱&乙歌手'], ['乙歌手']]);
+  let s = f.service;
+  t.after(async () => { await s.close(); rmSync(dir, { recursive: true, force: true }); });
+  const query = { query: '', offset: 0, limit: 10 };
+  const initial = (await s.queryArtists(query)).items;
+  assert.deepEqual(initial.map(a => a.trackCount), [1, 1]);
+  await s.close();
+  const file = roleFile(dir, { kind: 'lead', artists: ['甲主唱'], basis: 'release' });
+  s = f.reopen();
+  assert.equal((await s.artist(localArtistId('甲主唱'))).trackCount, 0);
+  assert.equal((await s.artist(localArtistId('乙歌手'))).trackCount, 1);
+  await s.close(); rmSync(file);
+  s = f.reopen();
+  assert.deepEqual((await s.queryArtists(query)).items, initial);
 });

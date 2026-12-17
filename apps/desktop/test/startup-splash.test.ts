@@ -63,7 +63,7 @@ test('cold start splash only runs once on first user launch and yields on reduce
   assert.equal(hasPlayedStartupSplashInSession(session), true)
 })
 
-test('startup splash bundles the local 5.1s video asset and keeps audio isolated with timeout, skip & cleanup guards', async () => {
+test('掌心托光版启动动画随包离线分发，保持静音、超时、跳过和清理保护', async () => {
   const videoUrl = new URL('../src/renderer/public/media/mousa-orbit-ii-b.mp4', import.meta.url)
   const overlayUrl = new URL('../src/renderer/src/components/StartupSplashOverlay.vue', import.meta.url)
   const iconUrl = new URL('../build/musicbridge-icon.icns', import.meta.url)
@@ -76,10 +76,10 @@ test('startup splash bundles the local 5.1s video asset and keeps audio isolated
   ])
 
   assert.equal(STARTUP_SPLASH_VIDEO_SRC, './media/mousa-orbit-ii-b.mp4')
-  assert.equal(videoStat.size, 15_691_030)
+  assert.equal(videoStat.size, 14_852_373)
   assert.equal(
     createHash('sha256').update(videoBytes).digest('hex'),
-    'c8133b82499b1e1b46a28cfd3a119f0390f83d3d88521e08f842009c851355b5',
+    'c8d45a39aa8e6907e3279a9b81f5010ffdf40863f3be72640c58bb7f70155de1',
   )
   assert.ok(
     STARTUP_SPLASH_HARD_TIMEOUT_MS >= 5_900 && STARTUP_SPLASH_HARD_TIMEOUT_MS <= 7_000,

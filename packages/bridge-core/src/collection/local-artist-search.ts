@@ -1,7 +1,8 @@
 import { missingArtistLink, classificationVersion, isClassifiedAlbumForRelative, releaseTrackMetadata, validCredit } from './local-album-browser/release-classification.js';
 import { isGarbledArtistCredit, sanitizeArtistCredit, type ArtistIndexGovernanceSnapshot, type GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { foldAlbumsIntoWorks } from '../governance/work-folding.js';
-import { albumCreditInput, albumCreditKey, artistDigest, decideAlbumCredit, normalizeCredit, numberedPerformer, readAlbumReviews } from './album-artist-credits.js';
+import { albumCreditInput, albumCreditKey, artistDigest, decideAlbumCredit, normalizeCredit, numberedPerformer } from './album-artist-credits.js';
+import { matchesReviewedRole, readAlbumPolicies, roleHeader, roleTarget } from './album-artist-roles.js';
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
@@ -149,7 +150,7 @@ export function createLocalArtistSearchService(options: {
     const cleanOnly = deduped.filter(n => !isGarbledArtistCredit(n));
     return cleanOnly.length > 0 ? cleanOnly : deduped;
   }
-  let reviews = readAlbumReviews(null);
+  let reviews = readAlbumPolicies(null);
   let database: DatabaseSync | undefined, closed = false, refreshTask: Promise<void> | null = null;
   function projectAlbumForStore(album: LocalAlbumSummary): LocalAlbumSummary {
     const projected = governance?.projectLocalAlbumSummary?.(album) ?? album;
@@ -158,9 +159,16 @@ export function createLocalArtistSearchService(options: {
   function linkVerifiedCjkCollabParticipants(db: DatabaseSync, bulk: boolean, formCache?: FormCache): void {
     const collabRows = stmt(db, "SELECT id, name FROM artists WHERE instr(name, '&') > 0 OR instr(name, '＆') > 0").all();
     if (!collabRows.length) return;
-    const existingArtist = stmt(db, 'SELECT name FROM artists WHERE id = ?');
+    // 新核准的发行关系只能说明专辑归属，不能反向证明另一个合唱署名中的两人是谁。
+    // 有原始参与关系的仍可用于交叉核对。只排除本次从无到有的专辑关系。
+    const originalLink = `NOT EXISTS (
+      SELECT 1 FROM album_role_evidence e, json_each(e.changes) c
+      WHERE e.album_id=r.album_id AND json_extract(c.value,'$.artistId')=r.artist_id
+        AND json_extract(c.value,'$.prior') IS NULL)`;
+    const existingArtist = stmt(db, `SELECT name FROM artists a WHERE a.id=? AND (
+      a.track_count>0 OR EXISTS (SELECT 1 FROM artist_albums r WHERE r.artist_id=a.id AND ${originalLink}))`);
     const collabTracksStmt = stmt(db, 'SELECT track_id FROM track_artists WHERE artist_id = ?');
-    const collabAlbumsStmt = stmt(db, 'SELECT DISTINCT album_id FROM artist_albums WHERE artist_id = ?');
+    const collabAlbumsStmt = stmt(db, `SELECT DISTINCT r.album_id FROM artist_albums r WHERE r.artist_id = ? AND ${originalLink}`);
     const insertTrackArtist = stmt(db, 'INSERT OR IGNORE INTO track_artists VALUES(?,?,?)');
     const hasPrimaryAlbum = stmt(db, "SELECT 1 FROM artist_albums WHERE artist_id = ? AND album_id = ? AND relation = 'albums'");
     const insertAppearsOn = stmt(db, "INSERT OR IGNORE INTO artist_albums VALUES(?,?,'appearsOn',?)");
@@ -312,7 +320,11 @@ export function createLocalArtistSearchService(options: {
         album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
         artist_id TEXT NOT NULL, method TEXT NOT NULL, proof TEXT NOT NULL,
         PRIMARY KEY(album_id,artist_id)) STRICT`);
-      reviews = readAlbumReviews(options.directory);
+      db.exec(`CREATE TABLE IF NOT EXISTS album_role_evidence(
+        album_id TEXT PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL, proof TEXT NOT NULL, evidence TEXT NOT NULL, header TEXT NOT NULL, artists TEXT NOT NULL,
+        changes TEXT NOT NULL, prior_search TEXT) STRICT`);
+      reviews = readAlbumPolicies(options.directory);
       // 按主名与治理别名逐项校验完整匹配，避免多别名拼入 documents 后破坏艺人精准置顶。
       db.function('mb_artist_exact', { deterministic: false }, (artistName: unknown, queryExact: unknown, queryCompact: unknown) => {
         const name = typeof artistName === 'string' ? artistName : '';
@@ -347,7 +359,9 @@ export function createLocalArtistSearchService(options: {
     } catch { return null; }
   }
   function document(db: DatabaseSync, kind: 'artist' | 'album' | 'track', id: string, values: string[], bulk = false, formCache?: FormCache): void {
-    const forms = localArtistSearchForms(values, formCache);
+    writeSearchForms(db, kind, id, localArtistSearchForms(values, formCache), bulk);
+  }
+  function writeSearchForms(db: DatabaseSync, kind: 'artist' | 'album' | 'track', id: string, forms: SearchForms, bulk: boolean): void {
     if (bulk) {
       stmt(db, `INSERT INTO documents(kind,id,original,full,initials) VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET
         original=excluded.original,full=excluded.full,initials=excluded.initials`)
@@ -427,6 +441,7 @@ export function createLocalArtistSearchService(options: {
     if (!bulk) {
       for (const row of stmt(db, 'SELECT artist_id FROM artist_albums WHERE album_id=?').all(id)) touchedArtists.add(String(row.artist_id));
       stmt(db, 'DELETE FROM album_credit_evidence WHERE album_id=?').run(id);
+      stmt(db, 'DELETE FROM album_role_evidence WHERE album_id=?').run(id);
       stmt(db, 'DELETE FROM artist_albums WHERE album_id=?').run(id);
     }
     const row = stmt(db, 'SELECT payload FROM albums WHERE id=?').get(id);
@@ -516,6 +531,72 @@ export function createLocalArtistSearchService(options: {
       counts.add(source); counts.add(target);
     }
   }
+  type RoleChange = { artistId: string; prior: 'albums' | 'appearsOn' | null };
+  // 仅回退本次调整过的关系和新增的专辑搜索词。原始曲目及其检索、版本分组始终不变。
+  function withdrawRole(db: DatabaseSync, albumId: string, counts: Set<string>): void {
+    const row = stmt(db, 'SELECT changes, prior_search FROM album_role_evidence WHERE album_id=?').get(albumId);
+    if (!row) return;
+    const changed = JSON.parse(String(row.changes)) as RoleChange[];
+    for (const { artistId, prior } of changed) {
+      if (prior === null) {
+        stmt(db, "DELETE FROM artist_albums WHERE album_id=? AND artist_id=? AND relation='albums'").run(albumId, artistId);
+      } else {
+        stmt(db, 'UPDATE artist_albums SET relation=? WHERE album_id=? AND artist_id=? AND relation=?')
+          .run(prior, albumId, artistId, prior === 'albums' ? 'appearsOn' : 'albums');
+      }
+      counts.add(artistId);
+    }
+    if (row.prior_search) writeSearchForms(db, 'album', albumId, JSON.parse(String(row.prior_search)) as SearchForms, false);
+    stmt(db, 'DELETE FROM album_role_evidence WHERE album_id=?').run(albumId);
+  }
+
+  function applyRole(db: DatabaseSync, id: string, counts: Set<string>, bulk: boolean, cache: FormCache): void {
+    const role = reviews.roles.get(roleTarget(id));
+    if (!role || stmt(db, 'SELECT 1 FROM album_credit_evidence WHERE album_id=? LIMIT 1').get(id)) return;
+    const row = stmt(db, 'SELECT payload FROM albums WHERE id=?').get(id);
+    if (!row) return;
+    const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
+    const original = stmt(db, 'SELECT artist_id,relation FROM artist_albums WHERE album_id=?').all(id);
+    const owners = original.filter(r => r.relation === 'albums').map(r => String(r.artist_id).slice('local-artist:'.length));
+    const members = stmt(db, 'SELECT t.payload,t.performers,t.album_artists FROM members m JOIN tracks t ON t.id=m.track_id WHERE m.album_id=?').all(id);
+    const input = albumCreditInput(id, album, members);
+    if (!matchesReviewedRole(role, input, album, owners, credits)) return;
+    const changes: RoleChange[] = [];
+    let priorSearch: SearchForms | null = null;
+    if (role.kind !== 'master') {
+      const selected = new Map(role.artists.map(name => [localArtistId(name), name]));
+      const additional = new Map(selected);
+      for (const r of original) {
+        const artistId = String(r.artist_id), prior = r.relation === 'albums' ? 'albums' : 'appearsOn';
+        const next = selected.has(artistId) ? 'albums' : 'appearsOn';
+        additional.delete(artistId);
+        if (prior === next) continue;
+        stmt(db, 'UPDATE artist_albums SET relation=? WHERE album_id=? AND artist_id=? AND relation=?')
+          .run(next, id, artistId, prior);
+        changes.push({ artistId, prior }); counts.add(artistId);
+      }
+      for (const [artistId, name] of additional) {
+        stmt(db, "INSERT INTO artist_albums VALUES(?,?,'albums',?)").run(artistId, id, name);
+        changes.push({ artistId, prior: null }); counts.add(artistId);
+      }
+      // 合辑和器乐整轨的专辑艺人可不在逐曲字段中。为它补检索词，不伪造曲目署名。
+      const performers = new Set(input.members.flatMap(m => m.performers.map(localArtistId)));
+      const extra = role.artists.filter(name => !performers.has(localArtistId(name)));
+      if (extra.length) {
+        const doc = stmt(db, "SELECT original,full,initials FROM documents WHERE kind='album' AND id=?").get(id);
+        if (!doc) return fail('SNAPSHOT_CHANGED');
+        priorSearch = { original: String(doc.original), full: String(doc.full), initials: String(doc.initials) };
+        const added = localArtistSearchForms(extra, cache);
+        writeSearchForms(db, 'album', id, {
+          original: priorSearch.original + ' ' + added.original,
+          full: priorSearch.full + ' ' + added.full,
+          initials: priorSearch.initials + ' ' + added.initials,
+        }, bulk);
+      }
+    }
+    stmt(db, 'INSERT INTO album_role_evidence(album_id,kind,proof,evidence,header,artists,changes,prior_search) VALUES(?,?,?,?,?,?,?,?)')
+      .run(id, role.kind, role.proof, role.evidence, roleHeader(album), JSON.stringify(role.artists), JSON.stringify(changes), priorSearch ? JSON.stringify(priorSearch) : null);
+  }
   function rebuildArtist(db: DatabaseSync, id: string, bulk = false, formCache?: FormCache): void {
     const name = stmt(db, `SELECT name FROM (SELECT name FROM track_artists WHERE artist_id=? UNION ALL SELECT name FROM artist_albums WHERE artist_id=?) ORDER BY name LIMIT 1`).get(id, id)?.name;
     if (typeof name !== 'string') {
@@ -533,7 +614,7 @@ export function createLocalArtistSearchService(options: {
   let creditsPublished = false;
   function buildCreditDisplay(db: DatabaseSync): Map<string, LocalAlbumSummary> {
     const byId = new Map<string, LocalAlbumSummary>();
-    if (!governance?.replaceAlbumCredits || !reviews.entries.size) return byId;
+    if (!governance?.replaceAlbumCredits || (!reviews.entries.size && !reviews.roles.size)) return byId;
     const rows = stmt(db, `SELECT e.album_id,a.payload,r.name FROM album_credit_evidence e
       JOIN albums a ON a.id=e.album_id JOIN artist_albums r
       ON r.album_id=e.album_id AND r.artist_id=e.artist_id AND r.relation='albums'
@@ -543,6 +624,11 @@ export function createLocalArtistSearchService(options: {
       const old = byId.get(id);
       const album = old ?? JSON.parse(String(row.payload)) as LocalAlbumSummary;
       byId.set(id, { ...album, artists: [...(old?.artists ?? []), String(row.name)] });
+    }
+    const roles = stmt(db, 'SELECT e.album_id,e.artists,a.payload FROM album_role_evidence e JOIN albums a ON a.id=e.album_id').all();
+    for (const row of roles) {
+      const album = JSON.parse(String(row.payload)) as LocalAlbumSummary;
+      byId.set(String(row.album_id), { ...album, artists: JSON.parse(String(row.artists)) as string[] });
     }
     return byId;
   }
@@ -694,6 +780,8 @@ export function createLocalArtistSearchService(options: {
           for (const row of stmt(db, 'SELECT id FROM albums').all()) {
             const id = String(row.id);
             if (!liveAlbums.has(id)) {
+              for (const credit of stmt(db, 'SELECT artist_id FROM artist_albums WHERE album_id=?').all(id)) touchedArtists.add(String(credit.artist_id));
+              forgetDocument(db, 'album', id);
               stmt(db, 'DELETE FROM albums WHERE id=?').run(id);
               touchedAlbums.add(id);
             }
@@ -707,18 +795,38 @@ export function createLocalArtistSearchService(options: {
         check(); rebuildAlbum(db, id, touchedArtists, rebuild, formCache);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
-      // 核准或规则变更只复核缺主署名和曾经补过的发行，不清空原水位和全文索引。
-      const candidates = !rebuild && (saved?.albumCredits !== reviews.revision || refreshGroups)
+      const counts = new Set<string>();
+      const reviewChanged = !rebuild && (saved?.albumCredits !== reviews.revision || refreshGroups);
+      // 曲目变动已由 rebuildAlbum 还原。仅清单或分组变化时，在同一事务内撤回旧决定再核准。
+      const retained = new Set<string>();
+      if (reviewChanged) {
+        for (const r of stmt(db, 'SELECT e.album_id,e.header,a.payload FROM album_role_evidence e JOIN albums a ON e.album_id=a.id').all()) {
+          // 封面、歌词等更新不撤回仍匹配的署名，避免反复改写搜索文档。
+          if (saved?.albumCredits === reviews.revision && r.header === roleHeader(JSON.parse(String(r.payload)) as LocalAlbumSummary)) {
+            retained.add(String(r.album_id));
+          } else {
+            withdrawRole(db, String(r.album_id), counts);
+          }
+          const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
+        }
+      }
+      const candidates = reviewChanged
         ? stmt(db, `SELECT a.id FROM albums a WHERE a.track_count>=2 AND NOT EXISTS (
               SELECT 1 FROM artist_albums r WHERE r.album_id=a.id AND r.relation='albums')
             UNION SELECT album_id FROM album_credit_evidence`).all().map(r => String(r.id))
         : touchedAlbums;
-      const counts = new Set<string>();
       for (const id of candidates) {
         reconcileCredit(db, id, counts);
         const pause = yieldSlice(++processed % 100 === 0); if (pause) await pause;
       }
       reconcileJointCredits(db, counts);
+      if (reviews.roles.size) {
+        const targets = reviewChanged ? stmt(db, 'SELECT id FROM albums').all().map(r => String(r.id)) : touchedAlbums;
+        for (const id of targets) {
+          if (!retained.has(id)) applyRole(db, id, counts, rebuild, formCache);
+          const pause = yieldSlice(); if (pause) await pause;
+        }
+      }
       for (const id of counts) {
         if (!touchedArtists.has(id)) {
           if (rebuild || !stmt(db, 'SELECT 1 FROM artists WHERE id=? AND track_count>0').get(id)) touchedArtists.add(id);
@@ -927,6 +1035,7 @@ export function createLocalArtistSearchService(options: {
           NOT EXISTS (SELECT 1 FROM artist_albums peer WHERE peer.album_id=own.album_id
             AND peer.relation='albums' AND peer.artist_id<>own.artist_id)
           OR EXISTS (SELECT 1 FROM album_credit_evidence e WHERE e.album_id=own.album_id AND e.artist_id=own.artist_id)
+          OR EXISTS (SELECT 1 FROM album_role_evidence e WHERE e.album_id=own.album_id AND e.kind='joint')
           OR EXISTS (SELECT 1 FROM members m JOIN tracks t ON t.id=m.track_id
             WHERE m.album_id=own.album_id AND json_array_length(t.album_artists)>0)
         )
@@ -1018,7 +1127,7 @@ export function createLocalArtistSearchService(options: {
       try {
         assertCurrent();
         const saved = sourceMark(open());
-        if (!creditsPublished && reviews.entries.size && governance?.replaceAlbumCredits) return true;
+        if (!creditsPublished && (reviews.entries.size || reviews.roles.size) && governance?.replaceAlbumCredits) return true;
         if (!saved || saved.albumCredits !== reviews.revision || saved.credits !== creditRevision()) return true;
         return saved.revision !== options.localAlbums.privateMobile.revision();
       } catch {
