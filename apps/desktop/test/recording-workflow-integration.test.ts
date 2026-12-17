@@ -130,7 +130,7 @@ async function mounted(t: test.TestContext, api: unknown, document = focusDocume
     // 只隔离无关页面；保留真实 App 的 Journey 所有者及 RecordingView 属性/事件接线。
     const { descriptor: appDescriptor } = parse(await readFile(new URL('../src/renderer/src/App.vue', import.meta.url), 'utf8'))
     type TemplateNode = { tag?: string; loc: { source: string }; children?: readonly TemplateNode[] }
-    const findRecording = (nodes: readonly TemplateNode[]): string[] => nodes.flatMap(node => node.tag === 'RecordingView' ? [node.loc.source] : findRecording(node.children ?? []))
+    const findRecording = (nodes: readonly TemplateNode[]): string[] => nodes.flatMap(node => node.tag === 'RecordingHubView' ? [node.loc.source] : findRecording(node.children ?? []))
     const branches = findRecording(appDescriptor.template!.ast!.children as readonly TemplateNode[])
     assert.equal(branches.length, 1)
     const appScript = appDescriptor.scriptSetup!.content
@@ -152,10 +152,15 @@ async function mounted(t: test.TestContext, api: unknown, document = focusDocume
       library: { hasLikedItems: () => false, isPlaylistReady: () => false, getPlaylistScrollTop: () => 0, setPlaylistScrollTop() {}, async loadLiked() {}, async loadPlaylists() {}, async loadPlaylist() {} },
       onPlayRoonTrack() {}, onCloseInspector() {}, onClearActionError() {}, canLeaveRecording: () => canLeaveRecording(),
     } as unknown as PageJourneyOptions
-    const source = '<script setup lang="ts">import { ref } from "vue"; import RecordingView from "./RecordingView.vue";\n' + declarations.join(';\n') + ';\nconst journey = usePageJourney(journeyPorts); const { currentView, openTapeCollection } = journey; const recordingInitialPhysical = ref(undefined); const recordingReservationNavigation = ref(undefined); const openCollectionFromRecording = () => openTapeCollection()' + '</script><template>' + branches[0]!.replace('v-else-if=', 'v-if=') + '</template>'
+    const source = '<script setup lang="ts">import { ref } from "vue"; import RecordingHubView from "./RecordingHubView.vue";\n' + declarations.join(';\n') + ';\nconst journey = usePageJourney(journeyPorts); const { currentView, openTapeCollection } = journey; const recordingHubMode = ref("cassette"); const pendingKaraokeTrack = ref(null); const studioOutputActive = ref(false); const recordingInitialPhysical = ref(undefined); const recordingReservationNavigation = ref(undefined); const openCollectionFromRecording = () => openTapeCollection()' + '</script><template>' + branches[0]!.replace('v-else-if=', 'v-if=') + '</template>'
     const { descriptor: hostDescriptor, errors } = parse(source); assert.deepEqual(errors, [])
     const hostScript = compileScript(hostDescriptor, { id: 'recording-app-navigation' }), hostModule = { exports: {} as { default: import('vue').Component } }
     componentStubs['./RecordingView.vue'] = { default: recordingComponent }
+    const { descriptor: hubDescriptor, errors: hubErrors } = parse(await readFile(new URL('../src/renderer/src/components/recording/RecordingHubView.vue', import.meta.url), 'utf8'))
+    assert.deepEqual(hubErrors, [])
+    const hubScript = compileScript(hubDescriptor, { id: 'recording-hub-navigation' }), hubModule = { exports: {} as { default: import('vue').Component } }
+    new Function('require', 'module', 'exports', compile(hubScript.content))(load, hubModule, hubModule.exports)
+    componentStubs['./RecordingHubView.vue'] = { default: { ...hubModule.exports.default, render: renderTemplate(hubDescriptor, hubScript, 'RecordingHubView.vue') } }
     new Function('require', 'module', 'exports', 'usePageJourney', 'journeyPorts', compile(hostScript.content))(load, hostModule, hostModule.exports, usePageJourney, journeyPorts)
     hostComponent = { ...hostModule.exports.default, render: renderTemplate(hostDescriptor, hostScript, 'App-navigation.vue') }
   }
@@ -169,7 +174,7 @@ async function mounted(t: test.TestContext, api: unknown, document = focusDocume
   if (hostJourney) hostJourney.navigateSource({ type: 'recording' })
   await new Promise<void>(resolve => setImmediate(resolve)); await vue.nextTick()
   const getSetup = () => options.appNavigation
-    ? (instance.$.subTree.component as unknown as { setupState: Record<string, unknown> }).setupState : hostSetup
+    ? (instance.$.subTree.component!.refs.cassetteRef as { $: { setupState: Record<string, unknown> } }).$.setupState : hostSetup
   const invoke = async (name: string, ...args: unknown[]) => { const setup = getSetup(); assert.equal(typeof setup[name], 'function', name); await (setup[name] as (...args: unknown[]) => unknown)(...args); await vue.nextTick() }
   const tick = async () => { await new Promise<void>(done => setImmediate(done)); await vue.nextTick() }
   const button = (label: string) => { const value = all().find(item => item.tag === 'button' && text(item).trim() === label); assert.ok(value, label); return value }

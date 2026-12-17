@@ -9,6 +9,7 @@ import {
   resolveDesktopAcousticWorkerBinaryPath,
   resolveDesktopAcousticsEngineBinaryPath,
   resolveDesktopAudioEngineBinaryPath,
+  resolveDesktopKaraokeEngineBinaryPath,
   resolveDesktopCueFfmpegPath,
 } from '../src/main/audio-engine-binary.js'
 import { runCoreUtilityProcess, type UtilityPort } from '../../../packages/bridge-core/src/utility-main.js'
@@ -115,6 +116,7 @@ test('未指定环境保留 process.env，可信配置和同步 callback 原身�
         binaryPath: resolveDesktopAudioEngineBinaryPath(),
         acousticsBinaryPath: resolveDesktopAcousticsEngineBinaryPath(),
         acousticWorkerBinaryPath: resolveDesktopAcousticWorkerBinaryPath(),
+        karaokeBinaryPath: resolveDesktopKaraokeEngineBinaryPath(),
         ffmpegPath: resolveDesktopCueFfmpegPath(),
       },
     },

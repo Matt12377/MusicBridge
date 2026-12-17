@@ -153,7 +153,11 @@ test('失败和取消不触发处理，部分成功保留失败提示，跳过�
   await until(()=>calls.length===1 && m.getSnapshot().autoPipeline?.state==='error');
   assert.deepEqual(calls,['甲曲']);
   assert.equal(m.getSnapshot().autoPipeline?.completedStages,1);
-  assert.match(m.getSnapshot().autoPipeline!.summary,/跳过 5 步/u);
+  const pipeline = m.getSnapshot().autoPipeline!;
+  assert.equal(pipeline.totalStages,7);
+  assert.equal(pipeline.stages.filter(stage=>stage.state==='skipped').length,6);
+  assert.match(pipeline.summary,/跳过 6 步/u);
+  assert.match(pipeline.summary,/另有 1 个扫描未成功/u);
 });
 
 test('切换到新任务后，停止旧批次不得终止用户单独启动的任务',async t=>{

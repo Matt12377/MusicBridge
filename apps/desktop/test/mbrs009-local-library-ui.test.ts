@@ -25,6 +25,8 @@ import * as localAlbumWorkbenchPresentation from '../src/renderer/src/components
 import * as mosaicLayout from '../src/renderer/src/components/library/local-browser/mosaicLayout.js'
 import * as mosaicArtworkStore from '../src/renderer/src/components/library/local-browser/mosaicArtworkStore.js'
 import * as appearanceModule from '../src/renderer/src/appearance.js'
+import * as workFolding from '../../../packages/bridge-core/src/governance/work-folding.js'
+import * as karaokeContext from '../src/renderer/src/karaoke-context.js'
 import * as mousaHeartContext from '../src/renderer/src/mousa-heart-context.js'
 import * as manualCorrections from '../src/renderer/src/manual-corrections.js'
 import * as artworkPalette from '../src/renderer/src/composables/artworkPalette.js'
@@ -98,6 +100,8 @@ async function mounted(t: test.TestContext, file: string, initial: Record<string
       if (name.endsWith('/local-library-browser/grid-display-budget.js')) return gridDisplayBudget
       if (name.endsWith('/useGridWindow.js')) return gridWindow
       if (name.endsWith('/appearance.js')) return appearanceModule
+      if (name.endsWith('/governance/work-folding.js')) return workFolding
+      if (name.endsWith('/karaoke-context.js')) return karaokeContext
       if (name.endsWith('/mousa-heart-context.js')) return mousaHeartContext
       if (name.endsWith('/manual-corrections.js')) return manualCorrections
       if (name.endsWith('/artworkPalette.js')) return artworkPalette
@@ -142,13 +146,16 @@ const componentRoot = path.resolve(path.dirname(new URL(import.meta.url).pathnam
 
 test('4.1 搜索来源返回交给页面旅程，普通本地库返回与新选专辑保持原行为', async t => {
   const { useLocalAlbumBrowser } = await import('../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js')
+  // 当前专辑墙过滤空专辑。导航夹具需要有真实可选的合成曲目，才能验证返回后再次点选。
+  const song = trackDetail(1)
   const selected: localWorkbenchDto.LocalAlbumSummary = { id: 'catalog-parent-return', kind: 'source-directory', rootId: root.root.id,
-    editionId: null, title: '七里香', artists: ['周杰伦'], year: '2004', versionLabel: null, trackCount: 0, representativeTrackId: null,
+    editionId: null, title: '七里香', artists: ['周杰伦'], year: '2004', versionLabel: null, trackCount: 1, representativeTrackId: song.track.id,
     revision: '1', artworkAvailable: false, statuses: ['missing-artwork'] }
   const browser = useLocalAlbumBrowser({ api: {
     queryAlbums: async request => ({ ...request, items: [selected], total: 1, hasMore: false,
       counts: Object.fromEntries(['all', ...localWorkbenchDto.LOCAL_ALBUM_STATUSES].map(filter => [filter, filter === 'all' || filter === 'missing-artwork' ? 1 : 0])) as localWorkbenchDto.LocalAlbumFilterCounts }),
-    queryAlbumTracks: async request => ({ ...request, album: selected, total: 0, hasMore: false, items: [] }),
+    queryAlbumTracks: async request => ({ ...request, album: selected, total: 1, hasMore: false,
+      items: [{ facts: song, disc: 1, trackNumber: 1, sequence: 1, statuses: ['missing-artwork'] }] }),
     getArtwork: async request => ({ ...request, image: null, status: 'ready' }),
   } })
   const api = { queryLocalLibraryTracks: async (request: LocalLibraryQuery) => queryPage(request, 0), listLocalLibraryRoots: async () => [root],

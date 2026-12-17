@@ -1104,7 +1104,7 @@ test('家庭调音不会覆盖房间校正，原声直通不会清除卷积、�
 test('getTrackLoudness 支持 mt:/lt:/track:/裸UUID 与 relativePath 回退查询', async () => {
   const dir = makeTmpDir('mb-track-loudness-');
   try {
-    const logger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+    const logger = createLogger('error');
     const roon = new RoonAudioInputAdapter(logger);
     const coordinator = new AudioEngineCoordinator({ binaryPath: null, dataDirectory: dir, roon, logger });
 
@@ -1288,7 +1288,7 @@ test('UpnpMediaServer 对未知时长 WAV 按 durationMs 补齐 Content-Length�
 
 test('UpnpMediaServer dsp-flac 实机原生 24-bit 88.2kHz 无损 FLAC 推流端到端零失真 & dsp-wav Range:bytes=44- 对齐保护', async () => {
   const dir = makeTmpDir('mb-upnp-flac-e2e-');
-  const logger = createLogger({ level: 'error' });
+  const logger = createLogger('error');
   const binPath = path.resolve(
     process.cwd(),
     '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
@@ -1426,7 +1426,7 @@ test('AudioDspStore 与 serializeDspForNative 正确处理 studioTone、原声�
 
 test('UPnP dsp-flac 1.0x 实时限速让曲中动态修改 64-bit DSP 立即在后半段生效且零断流', async () => {
   const dir = makeTmpDir('mb-upnp-live-dsp-');
-  const logger = createLogger({ level: 'error' });
+  const logger = createLogger('error');
   const binPath = path.resolve(
     process.cwd(),
     '../../apps/desktop/native/audio-engine/darwin-arm64/bin/mousa-audio-engine',
@@ -1467,10 +1467,8 @@ test('UPnP dsp-flac 1.0x 实时限速让曲中动态修改 64-bit DSP 立即在�
     // Apply +10 dB @ 62 Hz mid-stream (at 250ms while paced stream is still actively running!)
     const boostTimer = setTimeout(() => {
       const boosted = structuredClone(flatCfg);
-      boosted.studioTone!.bands[1] = {
-        ...boosted.studioTone!.bands[1]!,
-        gainDb: 10.0,
-      };
+      const tone = boosted.studioTone!;
+      tone.bands = tone.bands.map((band, index) => index === 1 ? { ...band, gainDb: 10.0 } : band);
       engine.updateDsp(boosted, 0, null);
     }, 250);
 
@@ -1541,7 +1539,7 @@ test('UPnP 整曲预缓存 (full_cache) 全速灌流、曲中零断流切换发�
     cacheCfg.output.pureDirect = false;
     cacheCfg.output.upnpStreamingMode = 'full_cache';
     cacheCfg.studioTone = createDefaultAudioStudioToneConfig(false);
-    cacheCfg.studioTone.bands[1] = { ...cacheCfg.studioTone.bands[1]!, gainDb: 6.0 };
+    cacheCfg.studioTone.bands = cacheCfg.studioTone.bands.map((band, index) => index === 1 ? { ...band, gainDb: 6.0 } : band);
 
     const { publicUrl: burstUrl } = mediaServer.registerStream({
       peerIp: '127.0.0.1',
@@ -1671,9 +1669,10 @@ test('UPnP 整曲预缓存 (full_cache) 全速灌流、曲中零断流切换发�
         await upnp.selectZone(zoneId);
         let sessionCheck: (() => boolean) | undefined;
         let lastOutputFormat = '';
-        upnp.setTelemetryHandler((t) => { lastOutputFormat = t.outputFormat; });
+        upnp.setTelemetryHandler((t) => { lastOutputFormat = t.outputFormat ?? ''; });
         await upnp.play({
           mediaUrl: `http://127.0.0.1:${srcPort}/track.dsf`,
+          iconUrl: '',
           formatHint: 'dsf',
           metadata: { id: 'dsf-1', title: '天舆地', artists: ['陈洁丽'], album: '黄金时代', durationMs: 334_000 },
           onLocalSession: (obs) => {
@@ -1798,11 +1797,13 @@ test('UPnP mid-PLAYING track switch clears NextURI & sends Stop before SetAVTran
     // 1. Start Track A and pre-stage Track B as NextURI
     await upnp.play({
       mediaUrl: 'http://127.0.0.1:9999/local-a.flac',
+      iconUrl: '',
       formatHint: 'flac',
       metadata: { id: 'a', title: 'Track A', artists: ['Artist A'], album: 'Album A', durationMs: 180_000 },
     });
     const queued = await upnp.queueNext({
       mediaUrl: 'http://127.0.0.1:9999/local-b.flac',
+      iconUrl: '',
       formatHint: 'flac',
       metadata: { id: 'b', title: 'Track B', artists: ['Artist B'], album: 'Album A', durationMs: 180_000 },
     });
@@ -1813,6 +1814,7 @@ test('UPnP mid-PLAYING track switch clears NextURI & sends Stop before SetAVTran
     soapLog.length = 0;
     await upnp.play({
       mediaUrl: 'http://127.0.0.1:9999/netease-c.flac',
+      iconUrl: '',
       formatHint: 'flac',
       metadata: { id: 'c', title: 'Track C', artists: ['Artist C'], album: 'Album C', durationMs: 210_000 },
     });
@@ -1827,6 +1829,7 @@ test('UPnP mid-PLAYING track switch clears NextURI & sends Stop before SetAVTran
     // 3. Call stop() while Track D is staged -> clears NextURI + sends Stop
     await upnp.queueNext({
       mediaUrl: 'http://127.0.0.1:9999/netease-d.flac',
+      iconUrl: '',
       formatHint: 'flac',
       metadata: { id: 'd', title: 'Track D', artists: ['Artist D'], album: 'Album C', durationMs: 210_000 },
     });
@@ -1844,6 +1847,7 @@ test('UPnP mid-PLAYING track switch clears NextURI & sends Stop before SetAVTran
     soapLog.length = 0;
     await upnp.play({
       mediaUrl: 'http://127.0.0.1:9999/netease-e.flac',
+      iconUrl: '',
       formatHint: 'flac',
       metadata: { id: 'e', title: 'Track E', artists: ['Artist E'], album: 'Album E', durationMs: 200_000 },
     });

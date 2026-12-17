@@ -9,6 +9,7 @@ import * as contracts from '@music-bridge/contracts'
 import { useLocalWorkbenchLibrary } from '../src/renderer/src/composables/application/local-library-workbench/library.js'
 import { useLocalAlbumGallery } from '../src/renderer/src/composables/application/local-library-browser/useLocalAlbumBrowser.js'
 import { useLocalLibrary } from '../src/renderer/src/composables/application/useLocalLibrary.js'
+import { clearSharedCatalogLocalAlbumArtworkCache } from '../src/renderer/src/composables/catalog/local-album-artwork.js'
 import { useStartupLibraryPreview } from '../src/renderer/src/composables/application/startup-library-preview.js'
 import { isCoreRuntimeStable } from '../src/renderer/src/core-readiness.js'
 import { localLibraryScanPresentation } from '../src/renderer/src/composables/application/local-library-browser/scan-presentation.js'
@@ -31,7 +32,7 @@ function deferred() {
 }
 function sourceBlock() {
   const source = readFileSync(new URL('../src/renderer/src/App.vue', import.meta.url), 'utf8')
-  const bindingStart = source.indexOf('const workbenchLibrary = useLocalWorkbenchLibrary('), bindingEnd = source.indexOf('\nconst { currentTrack } = useLocalPlaybackArtwork(', bindingStart)
+  const bindingStart = source.indexOf('const workbenchLibrary = useLocalWorkbenchLibrary('), bindingEnd = source.indexOf('\nconst ', source.indexOf('const startupLibraryPreview = useStartupLibraryPreview(', bindingStart))
   const start = source.indexOf('// 首扫原任务观察开始：'), end = source.indexOf('// 首扫原任务观察结束。', start)
   const install = '\ninstallInitialScanObservationLifecycle()\n', installed = source.indexOf(install)
   const recoveryStart = source.indexOf('// 本地专辑首读恢复事件开始。'), recoveryEnd = source.indexOf('// 本地专辑首读恢复事件结束。', recoveryStart)
@@ -146,7 +147,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
   scope.run(() => {
     pages = useLocalAlbumGallery({ api: modelApi })
     const wrap = (page: typeof pages) => ({ ...page, invalidateArtwork: async () => { invalidations++; await page.invalidateArtwork() } })
-    const parameters = ['window', 'watch', 'onMounted', 'onUnmounted', 'currentView', 'localWorkbenchDto', 'useLocalWorkbenchLibrary', 'localLibrary', 'workbenchLyrics', 'albumBrowser', 'coverDropBrowser', 'setTimeout', 'clearTimeout', 'shallowRef', 'ref', 'logLibraryOperation', 'remoteCoreState', 'isCoreRuntimeStable', 'Date', 'desktopReadReady', 'useStartupLibraryPreview']
+    const parameters = ['window', 'watch', 'onMounted', 'onUnmounted', 'currentView', 'localWorkbenchDto', 'useLocalWorkbenchLibrary', 'localLibrary', 'workbenchLyrics', 'albumBrowser', 'coverDropBrowser', 'setTimeout', 'clearTimeout', 'shallowRef', 'ref', 'logLibraryOperation', 'remoteCoreState', 'isCoreRuntimeStable', 'Date', 'desktopReadReady', 'useStartupLibraryPreview', 'clearSharedCatalogLocalAlbumArtworkCache']
     // 仅隔离VM拦截原生finally入口，在真实尾微任务中投递请求；不改App区段或替代drain。
     const factory = options.drainTail ? runInNewContext(`(() => {
       const originalFinally = Promise.prototype.finally;
@@ -155,7 +156,7 @@ async function fixture(t: TestContext, options: { jobs?: contracts.ScanJobRecord
     })()`, { beforeDrainFinally: () => drainTail?.() }) : new Function(...parameters, sourceBlock())
     host = factory(
       window, watch, (callback: () => void) => mounts.push(callback), (callback: () => void) => unmounts.push(callback), currentView, contracts, useLocalWorkbenchLibrary,
-      localLibrary, workbenchLyrics, wrap(pages), undefined, setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, ref(true), useStartupLibraryPreview)
+      localLibrary, workbenchLyrics, wrap(pages), undefined, setTimeout, clearTimeout, shallowRef, ref, logLibraryOperation, remoteCoreState, isCoreRuntimeStable, { now: () => now }, ref(true), useStartupLibraryPreview, clearSharedCatalogLocalAlbumArtworkCache)
   })
   let destroyed = false
   const destroy = () => { if (destroyed) return; destroyed = true; for (const callback of unmounts) callback(); host.workbenchLibrary.dispose(); scope.stop() }

@@ -3,6 +3,7 @@ import test, { type TestContext } from 'node:test'
 import { computed, effectScope, isReadonly, nextTick, ref, shallowRef } from 'vue'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
+import { createMousaArtworkResolver } from '../src/renderer/src/mousa-artwork-context.js'
 import { useLocalLibrary } from '../src/renderer/src/composables/application/useLocalLibrary.js'
 import { isLocalAlbumArtworkReply, isLocalAlbumTrackItem, isLocalPlaybackObservationLeaf } from '@music-bridge/contracts'
 import type { LocalAlbumArtworkReply, LocalAlbumArtworkRequest, LocalAlbumSummary, LocalAlbumTrackItem, PlaybackSnapshot } from '@music-bridge/contracts'
@@ -75,13 +76,13 @@ function fixture(t:TestContext) {
     },
   })
   const source=readFileSync(new URL('../src/renderer/src/App.vue',import.meta.url),'utf8')
-  const begin=source.indexOf('const { currentTrack } = useLocalPlaybackArtwork({'),end=source.indexOf('\nconst localLibraryViewMode',begin)
+  const begin=source.indexOf('const { currentTrack: localAlbumCurrentTrack } = useLocalPlaybackArtwork({'),end=source.indexOf('\nconst localLibraryViewMode',begin)
   assert.ok(begin>=0&&end>begin,'必须执行正式App播放器图叶，不能复制dataset fallback表达式')
   const code=ts.transpileModule(source.slice(begin,end)+'\nreturn currentTrack;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText
   let datasetSelector!:()=>string|null
-  const currentTrack=scope.run(()=>new Function('useLocalPlaybackArtwork','workbenchLibrary','localLibrary','coreState','playbackSyncStatus','playbackClockIdentity','playback','sourceCurrentTrack','albumBrowser','coverDropBrowser','readLocalArtworkWithFlow','desktopReadReady',code)(
+  const currentTrack=scope.run(()=>new Function('useLocalPlaybackArtwork','workbenchLibrary','localLibrary','coreState','playbackSyncStatus','playbackClockIdentity','playback','sourceCurrentTrack','albumBrowser','computed','playbackSource','mousaArtwork','readLocalArtworkWithFlow','desktopReadReady',code)(
     (options:Parameters<typeof useLocalPlaybackArtwork>[0])=>{datasetSelector=options.getDatasetId;return useLocalPlaybackArtwork(options)},
-    {state:workbenchState},localLibrary,core,sync,clock,{playbackState:snapshot},sourceTrack,{selectedAlbum,tracks},{selectedAlbum:ref(null),tracks:ref([])},
+    {state:workbenchState},localLibrary,core,sync,clock,{playbackState:snapshot},sourceTrack,{selectedAlbum,tracks},computed,computed(()=>snapshot.value?.source),createMousaArtworkResolver(()=>undefined),
     (request:LocalAlbumArtworkRequest)=>new Promise<LocalAlbumArtworkReply>((resolve,reject)=>images.push({request:structuredClone(request),resolve,reject})),ref(true))) as import('vue').ComputedRef<import('@music-bridge/contracts').TrackSummary|undefined>
   t.after(async()=>{scope.stop();localLibrary.dispose();for(const hold of heldReads)hold.release.resolve();for(const image of images)image.resolve(reply(image.request));await drain()})
   const activate=()=>localLibrary.activate({deferTrackReads:true,deferContextReads:true})
