@@ -808,7 +808,16 @@ export function createLocalArtistSearchService(options: {
     const primaryOnly = request.primaryOnly === true;
     return cachedQuery(revision, JSON.stringify(['artists', request.query, request.offset, request.limit, primaryOnly]), () => {
       const where = searchWhere(request.query);
-      const primaryClause = primaryOnly ? ' AND a.album_count>0' : '';
+      // 缺少专辑艺人时，旧索引会将一致的多人表演署名全部回退为专辑归属。
+      // 名录只认可唯一归属或明确的联合发行。仅限制本次分页，保留曲目、版本和搜索索引。
+      const primaryClause = primaryOnly ? ` AND a.album_count>0 AND EXISTS (
+        SELECT 1 FROM artist_albums own WHERE own.artist_id=a.id AND own.relation='albums' AND (
+          NOT EXISTS (SELECT 1 FROM artist_albums peer WHERE peer.album_id=own.album_id
+            AND peer.relation='albums' AND peer.artist_id<>own.artist_id)
+          OR EXISTS (SELECT 1 FROM members m JOIN tracks t ON t.id=m.track_id
+            WHERE m.album_id=own.album_id AND json_array_length(t.album_artists)>0)
+        )
+      )` : '';
       const from = `FROM artists a JOIN documents d ON d.kind='artist' AND d.id=a.id WHERE ${where.sql}${primaryClause}`;
       // 原文匹配层仍优先；同层完整原名/别名、全拼或首字母优先，不拆复合名或改变分词召回。
       // 非空搜索同层内优先真实有专辑的主艺人，避免零专辑合作名挤占前排预览。

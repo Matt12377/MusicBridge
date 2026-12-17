@@ -128,6 +128,33 @@ test('本地艺人区分专辑归属与歌曲参与，保留结构化多人及�
   assert.equal(localArtistId('  AC/DC  '), localArtistId('ac/dc'));
 });
 
+test('艺术家墙只展示明确专辑署名或唯一推断的艺人，合唱曲保留原始署名、搜索和曲目', async t => {
+  const f = fixture(); t.after(() => f.service.close());
+  const joint = { title: '合唱版', album: '独立单曲', artist: '主唱甲、客席乙', artists: ['主唱甲、客席乙', '主唱甲/客席乙'] };
+  f.change(1, { title: '独唱版', album: '首版', artist: '主唱甲', albumArtist: '主唱甲' });
+  f.change(2, joint);
+  const query = { query: '', offset: 0, limit: 100, primaryOnly: true };
+  const first = await f.service.queryArtists({ ...query, limit: 2 });
+  const last = await f.service.queryArtists({ ...query, offset: 2, limit: 2 });
+  assert.equal(first.total, 3);
+  assert.equal(first.hasMore, true);
+  assert.equal(last.hasMore, false);
+  assert.deepEqual([...first.items, ...last.items].map(x => x.name).sort(), ['主唱甲', 'AC/DC', 'Earth, Wind & Fire'].sort());
+  const lookup = await f.service.queryArtists({ query: '客席乙', offset: 0, limit: 100 });
+  assert.deepEqual(lookup.items.map(x => x.name).sort(), ['客席乙', '主唱甲/客席乙'].sort());
+  const original = await f.service.queryArtistTracks({ artistId: localArtistId('客席乙'), offset: 0, limit: 20 });
+  assert.equal(original.total, 1);
+  assert.equal(original.items[0]?.track.id, id(2));
+  // 联合发行明确给出两位专辑艺人后，两位都应能进入名录。撤销标签后不能沿用旧结果。
+  f.change(2, { ...joint, albumArtists: ['主唱甲', '客席乙'] });
+  const credited = await f.service.queryArtists(query);
+  assert.equal(credited.total, 4);
+  assert.ok(credited.items.some(x => x.name === '客席乙'));
+  assert.ok(!credited.items.some(x => x.name === '主唱甲/客席乙'));
+  f.change(2, joint);
+  assert.equal((await f.service.queryArtists(query)).total, 3);
+});
+
 test('搜索在服务端匹配原文多词、全拼及首字母，并保留原albumKey映射', async t => {
   const f = fixture(); t.after(() => f.service.close());
   for (const query of ['周 七里', 'zhou jielun qili', 'zjl qlx']) {

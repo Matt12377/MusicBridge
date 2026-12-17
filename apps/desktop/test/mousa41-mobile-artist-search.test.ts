@@ -121,7 +121,7 @@ function fixture(t: TestContext, settings: { maxInflight?: number; requestMs?: n
   return { backend, state, calls, actors, input, read };
 }
 
-test('本地艺术家空查询完整续页，保留只在单曲或合辑中署名的艺人，发出前用相同范围复核', async t => {
+test('本地艺术家墙分页前限于专辑艺人，按同一范围核验，搜索仍能找到单曲与合辑署名', async t => {
   const f = fixture(t);
   const guests = ['b', 'c', 'd', 'e'].map((letter, index) => ({
     id: 'local-artist:' + letter.repeat(64), name: '合成署名' + index, source: 'local' as const,
@@ -138,9 +138,16 @@ test('本地艺术家空查询完整续页，保留只在单曲或合辑中署�
     cursor = result.value.nextCursor;
     if (!cursor) break;
   }
-  assert.deepEqual(ids, [ARTIST, ...guests.map(row => row.id)]);
+  assert.deepEqual(ids, [ARTIST, ...guests.filter(row => row.albumCount > 0).map(row => row.id)]);
   assert.equal(cursor, null);
-  assert.deepEqual(f.calls.artistQueries.filter(q => q.limit === 2).map(q => q.offset), [0,0,2,2,4,4]);
+  const queries = f.calls.artistQueries.filter(q => q.limit === 2);
+  assert.deepEqual(queries.map(q => q.offset), [0, 0, 2, 2]);
+  assert.ok(queries.every(q => q.primaryOnly === true));
+  for (const route of ['library/artists', 'search/artists']) {
+    const lookup = await f.read<MobileArtistPage>('/mobile/v1/' + route + '?q=music&source=local&limit=8');
+    await lookup.reply.beforeSend!();
+    assert.deepEqual(lookup.value.items.map(row => row.id), [ARTIST, ...guests.map(row => row.id)]);
+  }
   assert.deepEqual(f.calls.directory, []);
 });
 
