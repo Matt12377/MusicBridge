@@ -10,10 +10,10 @@ import type {
   MousaLocalChannelId,
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreview,
-  MousaPlaybackOrigin,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
+import { createMousaListeningLedger } from './mousaListeningLedger.js'
 import type { MousaDaily35PublicApi } from '../../../../preload/api.js'
 import {
   inferHeartSourceKind,
@@ -100,7 +100,7 @@ export function useMousaDaily35(
   const heartsSourceFilter = ref<MousaHeartSourceKind | 'all'>('all')
   const heartsQuery = ref('')
 
-  // 全站红心状态索引：按 sourceKind:entityId 与归一化 title::artist 双重匹配，让任意页面/播放栏都能 O(1) 显示红心
+  // 有曲源 ID 时只认精确实体。仅无 ID 的旧探针可按曲名、艺人匹配。
   const heartedEntityKeys = ref<Set<string>>(new Set())
   const heartedTitleArtistKeys = ref<Set<string>>(new Set())
   const pendingHeartKeys = ref<Set<string>>(new Set())
@@ -122,28 +122,25 @@ export function useMousaDaily35(
   const auditionExcludeMode = ref<boolean>(readAuditionMode('mousa:owner'))
 
   const impressionSentForIssue = new Set<string>()
-  const activeSession = ref<{
-    recordingId: string
-    canonicalRecordingId?: string
-    isBackupReplacement?: boolean
-    issueId?: string
-    slotIndex?: number
-    origin: MousaPlaybackOrigin
-    lastPosition: number | null
-    listened: number
-    lastSampleAt:number
-    excluded:boolean
-    durationMs?: number
-    effectiveLogged: boolean
-  } | null>(null)
+  const listening = createMousaListeningLedger({ submit: submitEvents, excluded: () => auditionExcludeMode.value })
+  let accountGeneration = 0
+  let dailyGeneration = 0
+  let profileGeneration = 0
+  let heartsGeneration = 0
+  let indexGeneration = 0
+  let memberDomain: string | undefined
 
   const hasApi = computed(() => Boolean(getApi()))
 
-  function syncAccountDomain(domain: string | undefined): void {
-    const clean = domain?.trim()
-    if (!clean || clean === activeAccountDomain.value) return
-    activeAccountDomain.value = clean
-    auditionExcludeMode.value = readAuditionMode(clean)
+  function acceptAccount(domain: string): boolean {
+    const clean = domain.trim()
+    if (!clean || (memberDomain && memberDomain !== clean)) return false
+    memberDomain = clean
+    if (clean !== activeAccountDomain.value) {
+      activeAccountDomain.value = clean
+      auditionExcludeMode.value = readAuditionMode(clean)
+    }
+    return true
   }
 
   function setAuditionExcludeMode(enabled: boolean): void {
@@ -178,7 +175,12 @@ export function useMousaDaily35(
     if (probe.sourceEntityId) {
       const kind = probe.sourceKind ?? inferHeartSourceKind(probe.sourceEntityId)
       const cleanId = normalizeHeartEntityId(kind, probe.sourceEntityId)
-      if (heartedEntityKeys.value.has(`${kind}:${cleanId}`)) return true
+      const key = `${kind}:${cleanId}`
+      if (pendingHeartKeys.value.has(key)) return heartedEntityKeys.value.has(key)
+      const known = daily35Issue.value?.items.find(item => item.recording.sources.some(source =>
+        source.sourceKind === kind && normalizeHeartEntityId(kind, source.sourceEntityId) === cleanId,
+      ))
+      return known?.aggregatedLiked ?? heartedEntityKeys.value.has(key)
     }
     const taKey = makeTitleArtistKey(probe.title, probe.artists)
     if (taKey && heartedTitleArtistKeys.value.has(taKey)) return true
@@ -203,12 +205,18 @@ export function useMousaDaily35(
     if (!api) return
     if (heartIndexLoaded && !force) return
     heartIndexLoaded = true
+    const generation = ++indexGeneration
     try {
       const collected: MousaHeartPlaylistEntry[] = []
       let offset = 0
       const limit = 200
       for (let i = 0; i < 4; i += 1) {
         const page = await api.listHearts({ offset, limit, source: 'all' })
+        if (generation !== indexGeneration) return
+        if (!acceptAccount(page.accountDomain)) {
+          heartIndexLoaded = false
+          return
+        }
         if (i === 0 && heartsPage.value.items.length === 0 && heartsSourceFilter.value === 'all' && !heartsQuery.value.trim()) {
           heartsPage.value = page
         }
@@ -218,13 +226,14 @@ export function useMousaDaily35(
       }
       indexHeartEntries(collected, true)
     } catch {
-      heartIndexLoaded = false
+      if (generation === indexGeneration) heartIndexLoaded = false
     }
   }
 
   async function toggleTrackHeart(input: MousaHeartToggleInput): Promise<boolean | undefined> {
     const api = getApi()
     if (!api) return undefined
+    const account = accountGeneration
     const sourceKind = input.sourceKind ?? inferHeartSourceKind(input.sourceEntityId)
     const sourceEntityId = normalizeHeartEntityId(sourceKind, input.sourceEntityId)
     const entityKey = `${sourceKind}:${sourceEntityId}`
@@ -270,6 +279,8 @@ export function useMousaDaily35(
       const result = await api.toggleHeart({
         sourceKind,
         sourceEntityId: cleanEntityId,
+        ...(input.recordingId ? { recordingId: input.recordingId } : {}),
+        ...(input.isCueSegment ? { isCueSegment: true } : {}),
         entityLevel: 'track',
         liked: targetLiked,
         title: cleanTitle,
@@ -284,6 +295,7 @@ export function useMousaDaily35(
         idempotencyKey: heartIdempotencyKey(entityKey, targetLiked),
       })
 
+      if (account !== accountGeneration) return undefined
       if (daily35Issue.value) {
         daily35Issue.value = {
           ...daily35Issue.value,
@@ -322,19 +334,23 @@ export function useMousaDaily35(
       }
       return result.aggregatedLiked
     } catch (error) {
+      if (account !== accountGeneration) return undefined
       // 回滚乐观更新
       void preloadHeartIndex(true)
       throw error
     } finally {
-      const donePending = new Set(pendingHeartKeys.value)
-      donePending.delete(entityKey)
-      pendingHeartKeys.value = donePending
+      if (account === accountGeneration) {
+        const donePending = new Set(pendingHeartKeys.value)
+        donePending.delete(entityKey)
+        pendingHeartKeys.value = donePending
+      }
     }
   }
 
   async function loadHearts(options: { offset?: number; append?: boolean } = {}): Promise<void> {
     const api = getApi()
     if (!api) return
+    const generation = ++heartsGeneration
     heartsLoading.value = true
     heartsError.value = null
     try {
@@ -345,6 +361,7 @@ export function useMousaDaily35(
         source: heartsSourceFilter.value,
         ...(heartsQuery.value.trim() ? { query: heartsQuery.value.trim() } : {}),
       })
+      if (generation !== heartsGeneration || !acceptAccount(page.accountDomain)) return
       if (options.append && offset > 0) {
         heartsPage.value = {
           ...page,
@@ -353,7 +370,6 @@ export function useMousaDaily35(
         indexHeartEntries(page.items, false)
       } else {
         heartsPage.value = page
-        syncAccountDomain(page.accountDomain)
         if (heartsSourceFilter.value === 'all' && !heartsQuery.value.trim() && !page.hasMore) {
           indexHeartEntries(page.items, true)
         } else {
@@ -361,27 +377,31 @@ export function useMousaDaily35(
         }
       }
     } catch (error) {
+      if (generation !== heartsGeneration) return
       heartsError.value = error instanceof Error ? error.message : '读取红心歌单失败'
     } finally {
-      heartsLoading.value = false
+      if (generation === heartsGeneration) heartsLoading.value = false
     }
   }
 
   async function syncHearts(): Promise<void> {
     const api = getApi()
     if (!api || heartsSyncing.value) return
+    const account = accountGeneration
     heartsSyncing.value = true
     heartsError.value = null
     try {
       await api.syncHearts({ force: true })
+      if (account !== accountGeneration) return
       await loadHearts({ offset: 0 })
+      if (account !== accountGeneration) return
       if (daily35Issue.value?.status === 'needs_seed') {
         await loadDaily35()
       }
     } catch (error) {
-      heartsError.value = error instanceof Error ? error.message : '同步红心失败'
+      if (account === accountGeneration) heartsError.value = error instanceof Error ? error.message : '同步红心失败'
     } finally {
-      heartsSyncing.value = false
+      if (account === accountGeneration) heartsSyncing.value = false
     }
   }
 
@@ -412,6 +432,7 @@ export function useMousaDaily35(
   async function loadDaily35(forceRefresh = false, retryAttempt = 0): Promise<void> {
     const api = getApi()
     if (!api) return
+    const generation = ++dailyGeneration
     daily35Loading.value = true
     daily35Error.value = null
     let scheduledRetry = false
@@ -419,23 +440,25 @@ export function useMousaDaily35(
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
       // Audit #R04: Pass `'roon'` when Roon is the active desktop output so CUE-only slots are substituted!
       const targetClient = await resolveDesktopTargetClient()
+      if (generation !== dailyGeneration) return
       const issue = await api.getIssue({ timeZone, targetClient, ...(forceRefresh ? { refresh: true } : {}) })
+      if (generation !== dailyGeneration || !acceptAccount(issue.accountDomain)) return
       daily35Issue.value = issue
-      syncAccountDomain(issue.accountDomain)
       void loadProfileSummary()
     } catch (error) {
+      if (generation !== dailyGeneration) return
       const message = error instanceof Error ? error.message : '读取今日私藏失败'
       const isTransient = /(?:INTERNAL_ERROR|Core request failed|NOT_READY|timed?\s*out)/iu.test(message)
       if (!forceRefresh && isTransient && retryAttempt < 2) {
         scheduledRetry = true
         setTimeout(() => {
-          void loadDaily35(false, retryAttempt + 1)
+          if (generation === dailyGeneration) void loadDaily35(false, retryAttempt + 1)
         }, retryAttempt === 0 ? 1200 : 2800)
         return
       }
       daily35Error.value = message
     } finally {
-      if (!scheduledRetry) {
+      if (!scheduledRetry && generation === dailyGeneration) {
         daily35Loading.value = false
       }
     }
@@ -445,9 +468,10 @@ export function useMousaDaily35(
     const api = getApi()
     if (!api) return
     try {
+      const generation = ++profileGeneration
       const summary = await api.getProfileSummary()
+      if (generation !== profileGeneration || !acceptAccount(summary.accountDomain)) return
       profileSummary.value = summary
-      syncAccountDomain(summary.accountDomain)
     } catch {
       // optional diagnostic summary
     }
@@ -456,7 +480,9 @@ export function useMousaDaily35(
   async function toggleHeart(request: MousaHeartToggleRequest): Promise<void> {
     const api = getApi()
     if (!api) return
+    const account = accountGeneration
     const result = await api.toggleHeart(request)
+    if (account !== accountGeneration) return
     if (daily35Issue.value) {
       daily35Issue.value = {
         ...daily35Issue.value,
@@ -484,11 +510,14 @@ export function useMousaDaily35(
     if (!api) return
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
     const issueId = daily35Issue.value?.issueId
+    const generation = dailyGeneration
     // Audit D07: Pass active targetClient ('desktop' | 'roon') so feedback replies never inject unplayable CUE slots!
     const targetClient = await resolveDesktopTargetClient()
+    if (generation !== dailyGeneration) return
     const matchedItem = daily35Issue.value?.items.find(
       it => it.recording.recordingId === recording.recordingId && (slotIndex === undefined || it.slotIndex === slotIndex),
     )
+    if (!matchedItem) return
     const result = await api.submitFeedback({
       events: [
         {
@@ -505,7 +534,10 @@ export function useMousaDaily35(
       timeZone,
       targetClient,
     })
+    if (generation !== dailyGeneration || issueId !== daily35Issue.value?.issueId) return
     if (result.issue) {
+      if (!acceptAccount(result.issue.accountDomain) || result.issue.issueId !== issueId
+        || result.issue.revision < (daily35Issue.value?.revision ?? 0)) return
       daily35Issue.value = result.issue
     } else {
       await loadDaily35()
@@ -528,120 +560,18 @@ export function useMousaDaily35(
   }
 
   function observeVisibleRecording(item: MousaDaily35Item): void {
-    const issue=daily35Issue.value
-    if (issue?.status!=='ready' || !issue.items.some(i=>i.slotIndex===item.slotIndex && i.recording.recordingId===item.recording.recordingId)) return
-    const key=['imp',issue.issueId,issue.revision,item.slotIndex,item.recording.recordingId].join(':')
+    const issue = daily35Issue.value
+    if (issue?.status !== 'ready' || !issue.items.some(i => i.slotIndex === item.slotIndex && i.recording.recordingId === item.recording.recordingId)) return
+    const key = ['imp', issue.issueId, issue.revision, item.slotIndex, item.recording.recordingId].join(':')
     if (impressionSentForIssue.has(key)) return
     impressionSentForIssue.add(key)
-    submitEvents([{eventType:'impression',recordingId:item.recording.recordingId,issueId:issue.issueId,
-      slotIndex:item.slotIndex,playbackOrigin:'daily35',idempotencyKey:key}])
-  }
-
-  function beginPlaybackSession(input: {
-    recordingId: string
-    canonicalRecordingId?: string
-    isBackupReplacement?: boolean
-    issueId?: string
-    slotIndex?: number
-    origin: MousaPlaybackOrigin
-    durationMs?: number
-  }, manual = false): void {
-    const prev = activeSession.value
-    const now = Date.now()
-    if (prev && prev.recordingId !== input.recordingId) {
-      const listenedMs = prev.listened
-      if (manual && !prev.excluded && !prev.effectiveLogged && listenedMs > 0 && listenedMs < 15_000) {
-        submitEvents([
-          {
-            eventType: 'manual_skip',
-            recordingId: prev.recordingId,
-            ...(prev.canonicalRecordingId ? { canonicalRecordingId: prev.canonicalRecordingId } : {}),
-            ...(prev.isBackupReplacement ? { isBackupReplacement: true } : {}),
-            ...(prev.issueId ? { issueId: prev.issueId } : {}),
-            ...(prev.slotIndex !== undefined ? { slotIndex: prev.slotIndex } : {}),
-            listenedMs,
-            ...(prev.durationMs ? { trackDurationMs: prev.durationMs } : {}),
-            playbackOrigin: prev.origin,
-          },
-        ])
-      }
-    }
-    const matchedItem = daily35Issue.value?.items.find(
-      it => it.recording.recordingId === input.recordingId && (input.slotIndex === undefined || it.slotIndex === input.slotIndex),
-    )
-    const canonicalRecordingId = input.canonicalRecordingId ?? matchedItem?.canonicalRecordingId
-    const isBackupReplacement = input.isBackupReplacement ?? matchedItem?.isBackupReplacement
-    const isReplay = prev?.recordingId === input.recordingId && prev.effectiveLogged
-    activeSession.value = {
-      ...input,
-      ...(canonicalRecordingId ? { canonicalRecordingId } : {}),
-      ...(isBackupReplacement ? { isBackupReplacement: true } : {}),
-      lastPosition:null, listened:0, lastSampleAt:now, excluded:auditionExcludeMode.value,
-      effectiveLogged: false,
-    }
-    submitEvents([
-      {
-        eventType: isReplay ? 'replay' : 'play_start',
-        recordingId: input.recordingId,
-        ...(canonicalRecordingId ? { canonicalRecordingId } : {}),
-        ...(isBackupReplacement ? { isBackupReplacement: true } : {}),
-        ...(input.issueId ? { issueId: input.issueId } : {}),
-        ...(input.slotIndex !== undefined ? { slotIndex: input.slotIndex } : {}),
-        ...(input.durationMs ? { trackDurationMs: input.durationMs } : {}),
-        playbackOrigin: input.origin,
-      },
-    ])
-  }
-
-  function observePlaybackProgress(positionMs: number, durationMs?: number): void {
-    const session = activeSession.value
-    if (!session || session.effectiveLogged) return
-    const targetDuration = durationMs ?? session.durationMs ?? 0
-    const now=Date.now()
-    const delta=positionMs-(session.lastPosition ?? 0)
-    // 进度必须与实际经过时间相符。缓冲、暂停和拖动进度条不折算成听歌时长。
-    if (delta>0 && delta<=Math.min(6000,now-session.lastSampleAt+800)) session.listened+=Math.round(delta)
-    session.lastPosition=positionMs
-    session.lastSampleAt=now
-    session.excluded ||= auditionExcludeMode.value
-    const reachedEffective = session.listened >= 30_000 || (targetDuration > 0 && session.listened >= targetDuration * 0.4)
-    if (reachedEffective) {
-      session.effectiveLogged = true
-      submitEvents([
-        {
-          eventType: 'effective_listen',
-          recordingId: session.recordingId,
-          ...(session.canonicalRecordingId ? { canonicalRecordingId: session.canonicalRecordingId } : {}),
-          ...(session.isBackupReplacement ? { isBackupReplacement: true } : {}),
-          ...(session.issueId ? { issueId: session.issueId } : {}),
-          ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
-          listenedMs: session.listened,
-          excludeFromLearning:session.excluded,
-          ...(targetDuration > 0 ? { trackDurationMs: Math.round(targetDuration) } : {}),
-          playbackOrigin: session.origin,
-        },
-      ])
-    }
-  }
-
-  function recordSystemInterrupt(reason: 'call' | 'bluetooth' | 'roon_timeout' | 'route_change' | 'other'): void {
-    const session = activeSession.value
-    if (!session) return
-    submitEvents([
-      {
-        eventType: 'system_interrupt',
-        recordingId: session.recordingId,
-        ...(session.canonicalRecordingId ? { canonicalRecordingId: session.canonicalRecordingId } : {}),
-        ...(session.isBackupReplacement ? { isBackupReplacement: true } : {}),
-        ...(session.issueId ? { issueId: session.issueId } : {}),
-        ...(session.slotIndex !== undefined ? { slotIndex: session.slotIndex } : {}),
-        listenedMs: session.listened,
-        playbackOrigin: session.origin,
-        excludeFromLearning: true,
-        interruptReason: reason,
-      },
-    ])
-    activeSession.value = null
+    submitEvents([{
+      eventType: 'impression', recordingId: item.recording.recordingId, issueId: issue.issueId,
+      slotIndex: item.slotIndex, playbackOrigin: 'daily35',
+      ...(key.length <= 160 ? { idempotencyKey: key } : {}),
+      ...(item.canonicalRecordingId ? { canonicalRecordingId: item.canonicalRecordingId } : {}),
+      ...(item.isBackupReplacement ? { isBackupReplacement: true } : {}),
+    }])
   }
 
   async function loadLocalChannel(channelId: MousaLocalChannelId, refresh = false): Promise<void> {
@@ -687,10 +617,12 @@ export function useMousaDaily35(
     if (!api?.getLocalChannelPreviews) return
     if (localChannelPreviewsLoaded && !force) return
     if (localChannelPreviewsInFlight) return localChannelPreviewsInFlight
+    const account = accountGeneration
     const job = (async () => {
       try {
         const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
         const res = await api.getLocalChannelPreviews({ timeZone })
+        if (account !== accountGeneration) return
         const next: Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>> = {}
         for (const ch of res.channels) {
           next[ch.channelId] = ch
@@ -707,10 +639,27 @@ export function useMousaDaily35(
     return job
   }
 
-  function resetOnAccountChange(nextAccountDomain = 'mousa:owner'): void {
-    activeAccountDomain.value = nextAccountDomain
-    auditionExcludeMode.value = readAuditionMode(nextAccountDomain)
-    heartsPage.value = emptyHeartsPage()
+  function resetOnAccountChange(nextAccountDomain?: string): void {
+    ++accountGeneration
+    ++dailyGeneration
+    ++profileGeneration
+    ++heartsGeneration
+    ++indexGeneration
+    ++localChannelRequestSeq
+    memberDomain = nextAccountDomain?.trim() || undefined
+    activeAccountDomain.value = memberDomain ?? 'mousa:owner'
+    auditionExcludeMode.value = readAuditionMode(activeAccountDomain.value)
+    heartsPage.value = { ...emptyHeartsPage(), accountDomain: activeAccountDomain.value }
+    heartsError.value = null
+    heartsLoading.value = false
+    heartsSyncing.value = false
+    heartsQuery.value = ''
+    heartsSourceFilter.value = 'all'
+    daily35Loading.value = false
+    daily35Error.value = null
+    localChannelLoading.value = false
+    localChannelError.value = null
+    localChannelPreviewsInFlight = null
     heartedEntityKeys.value = new Set()
     heartedTitleArtistKeys.value = new Set()
     pendingHeartKeys.value = new Set()
@@ -721,7 +670,7 @@ export function useMousaDaily35(
     localChannelPreviewsLoaded = false
     profileSummary.value = null
     impressionSentForIssue.clear()
-    activeSession.value = null
+    listening.reset()
   }
 
   return {
@@ -755,10 +704,8 @@ export function useMousaDaily35(
     loadProfileSummary,
     toggleHeart,
     dislikeRecording,
-    beginPlaybackSession,
+    listening,
     observeVisibleRecording,
-    observePlaybackProgress,
-    recordSystemInterrupt,
     resetOnAccountChange,
   }
 }

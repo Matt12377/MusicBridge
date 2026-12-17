@@ -51,6 +51,7 @@ interface RecordingTags {
   explicitLanguage?:MousaRecordingLanguage;
 }
 export interface LocalCatalogRecallPort {
+  trackById?(trackId: string): LocalCatalogCandidateTrack | undefined;
   recordingTags?(trackId:string):RecordingTags | undefined;
   findByArtists(artistNames: readonly string[], limit: number): LocalCatalogCandidateTrack[];
   findByDecade(years: readonly number[], excludeArtists: ReadonlySet<string>, limit: number): LocalCatalogCandidateTrack[];
@@ -237,7 +238,10 @@ export function createReadOnlyLocalCatalogReader(
     }
   }
 
+  const noSuppression = new Set<string>();
+  const suppressedIds = () => governanceStore?.getSuppressedTrackIds() ?? noSuppression;
   let cachedPlayable: {
+    suppressed: ReadonlySet<string>;
     trackCount: number;
     fetchedAt: number;
     items: readonly LocalCatalogCandidateTrack[];
@@ -295,27 +299,19 @@ export function createReadOnlyLocalCatalogReader(
     durations: Map<string, { durationMs: number }>;
     artworkOverrides: Map<string, ArtworkOverrideRecord>;
     pinnedPrimaryDirs: Set<string>;
-    suppressedTrackIds: Set<string>;
   } {
     if (!governanceStore) {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set(), suppressedTrackIds: new Set() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
     }
     try {
-      const suppressedTrackIds = new Set<string>();
-      for (const b of governanceStore.getAllTrackSourceBindings().values()) {
-        if (b.sourceRole === 'redundant_format_archived' || b.sourceRole === 'corrupted_duplicate' || b.sourceRole === 'manual_hidden') {
-          suppressedTrackIds.add(b.trackId);
-        }
-      }
       return {
         overlays: governanceStore.getAllOverlays(),
         durations: governanceStore.getAllDurations(),
         artworkOverrides: governanceStore.getAllArtworkOverrides(),
         pinnedPrimaryDirs: getCachedPinnedPrimaryDirs(),
-        suppressedTrackIds,
       };
     } catch {
-      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set(), suppressedTrackIds: new Set() };
+      return { overlays: new Map(), durations: new Map(), artworkOverrides: new Map(), pinnedPrimaryDirs: new Set() };
     }
   }
 
@@ -748,7 +744,7 @@ export function createReadOnlyLocalCatalogReader(
   }
 
   function pointHasTrackId(trackId: string): boolean {
-    if (!trackId) return false;
+    if (!trackId || suppressedIds().has(trackId)) return false;
     const ctx = ensureTurnContext();
     const schema = ensureTurnSchema(ctx);
     if (!ctx.db || !schema || schema.trackCount === 0) return false;
@@ -963,8 +959,27 @@ export function createReadOnlyLocalCatalogReader(
       }
     },
 
+    // 仅精确读取实际播放的本地曲目。已撤权的根、整轨母带和分轨均不能靠标题猜测。
+    trackById(trackId) {
+      if (!pointHasTrackId(trackId)) return undefined;
+      const ctx = ensureTurnContext();
+      const schema = ensureTurnSchema(ctx);
+      if (!ctx.db || !schema?.hasObservations) return undefined;
+      const row = ctx.db.prepare(`
+        SELECT t.id, t.asset_id, t.data AS track_data, a.relative,
+               (SELECT o.data FROM local_catalog_observations o WHERE o.track_id = t.id ORDER BY o.rowid DESC LIMIT 1) AS obs_data,
+               ${schema.hasOverrides ? '(SELECT v.data FROM local_catalog_overrides v WHERE v.track_id = t.id LIMIT 1)' : 'NULL'} AS override_data
+        FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id = t.asset_id WHERE t.id = ?
+      `).get(trackId) as Parameters<typeof parseTrackRow>[0] | undefined;
+      if (!row?.relative || !row.obs_data) return undefined;
+      const raw = parseTrackRow(row);
+      if (!raw || raw.isCueSegment) return undefined;
+      const gov = loadGovernanceForSubset([trackId], [raw.assetId]);
+      return applyGovernanceOverlay(raw, gov.overlays.get(trackId), gov.durations.get(raw.assetId), gov.pinnedPrimaryDirs) ?? undefined;
+    },
+
     recordingTags(trackId) {
-      return pointRecordingTags(trackId);
+      return suppressedIds().has(trackId) ? undefined : pointRecordingTags(trackId);
     },
 
     hasTrackId(trackId) {
@@ -973,7 +988,8 @@ export function createReadOnlyLocalCatalogReader(
 
     resolveByRelativePath(relativePath, hint) {
       if (!relativePath) return null;
-      const rawList = pointCandidatesByRelative(relativePath);
+      const suppressed = suppressedIds();
+      const rawList = pointCandidatesByRelative(relativePath).filter(row => !suppressed.has(row.trackId));
       if (!rawList || rawList.length === 0) return null;
       // Prefer non-segment full-file candidates (whole-disc parent or standalone single file)
       const nonSegments = rawList.filter(c => !c.isSegment);
@@ -1387,11 +1403,13 @@ export function createReadOnlyLocalCatalogReader(
         const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM local_catalog_tracks').get() as { cnt: number } | undefined;
         const total = countRow?.cnt ?? 0;
         const now = Date.now();
-        if (cachedPlayable && cachedPlayable.trackCount === total && now - cachedPlayable.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
+        const suppressed = suppressedIds();
+        if (cachedPlayable && cachedPlayable.suppressed === suppressed && cachedPlayable.trackCount === total && now - cachedPlayable.fetchedAt < PLAYABLE_CACHE_TTL_MS) {
           return cachedPlayable.items;
         }
         if (total === 0) {
           cachedPlayable = {
+            suppressed,
             trackCount: 0,
             fetchedAt: now,
             items: [],
@@ -1458,7 +1476,7 @@ export function createReadOnlyLocalCatalogReader(
         const trackOverrideCoverPathById = new Map<string, string>();
         for (const row of rows) {
           if (row.catalog_root_id && overlappedRootIds.has(row.catalog_root_id)) continue;
-          if (gov.suppressedTrackIds.has(row.id)) continue;
+          if (suppressed.has(row.id)) continue;
           const rawParsed = parseTrackRow({
             ...row,
             root_path: row.catalog_root_id ? (rootPathByCatalogRootId.get(row.catalog_root_id) ?? null) : null,
@@ -1486,7 +1504,7 @@ export function createReadOnlyLocalCatalogReader(
           }
           items.push(parsed);
         }
-        cachedPlayable = { trackCount: total, fetchedAt: now, items, trackArtworkById, trackOverrideCoverPathById };
+        cachedPlayable = { suppressed, trackCount: total, fetchedAt: now, items, trackArtworkById, trackOverrideCoverPathById };
         return items;
       });
     },
@@ -1529,12 +1547,14 @@ export function createReadOnlyLocalCatalogReader(
           if (rawMatches.length >= limit * 2) break;
         }
         if (rawMatches.length === 0) return [];
+        const suppressed = suppressedIds();
         const gov = loadGovernanceForSubset(
           rawMatches.map(t => t.trackId),
           rawMatches.map(t => t.assetId),
         );
         const results: LocalCatalogCandidateTrack[] = [];
         for (const rawParsed of rawMatches) {
+          if (suppressed.has(rawParsed.trackId)) continue;
           const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
           if (!parsed) continue;
           results.push(parsed);
@@ -1580,12 +1600,14 @@ export function createReadOnlyLocalCatalogReader(
           }
         }
         if (rawMatches.length === 0) return [];
+        const suppressed = suppressedIds();
         const gov = loadGovernanceForSubset(
           rawMatches.map(t => t.trackId),
           rawMatches.map(t => t.assetId),
         );
         const results: LocalCatalogCandidateTrack[] = [];
         for (const rawParsed of rawMatches) {
+          if (suppressed.has(rawParsed.trackId)) continue;
           const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
           if (!parsed) continue;
           if (parsed.artists.some(a => excludeArtists.has(a.toLocaleLowerCase()))) continue;
@@ -1646,6 +1668,7 @@ export function createReadOnlyLocalCatalogReader(
         }
 
         if (sampledRaw.length === 0) return [];
+        const suppressed = suppressedIds();
         const gov = loadGovernanceForSubset(
           sampledRaw.map(t => t.trackId),
           sampledRaw.map(t => t.assetId),
@@ -1657,6 +1680,7 @@ export function createReadOnlyLocalCatalogReader(
 
         for (const rawParsed of sampledRaw) {
           if (primaryPass.length >= limit) break;
+          if (suppressed.has(rawParsed.trackId)) continue;
           const parsed = applyGovernanceOverlay(rawParsed, gov.overlays.get(rawParsed.trackId), gov.durations.get(rawParsed.assetId), gov.pinnedPrimaryDirs);
           if (!parsed) continue;
           const leadArtist = (parsed.artists[0] ?? 'unknown').trim().toLocaleLowerCase();

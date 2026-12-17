@@ -97,7 +97,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
       <div>
         <p class="section-kicker">Mousa · 本地音乐</p>
         <h2 id="local-hub-heading">本地音乐</h2>
-        <p class="lede">私家无损曲库、个人歌单、每日私藏与纯本地分类精选。</p>
+        <p class="lede">私家无损曲库、个人歌单、今日私藏与纯本地分类精选。</p>
         <ul v-if="heroStats.length" class="hub-hero-stats" aria-label="本地曲库概况">
           <li v-for="stat in heroStats" :key="stat.key">
             <strong class="tabular-nums">{{ stat.value }}</strong>
@@ -162,7 +162,7 @@ function channelMatchedCount(channelId: MousaLocalChannelId): number | undefined
             </span>
             <div class="hub-feature-body">
               <strong>今日私藏</strong>
-              <p>{{ props.daily35Issue?.items.length ? `${props.daily35Issue.recommendationDate} · 已为你精选 ${props.daily35Issue.items.length} 首` : '红心驱动的专属口味推荐，每天准时更新' }}</p>
+              <p>{{ props.daily35Issue?.items.length ? `${props.daily35Issue.recommendationDate} · 已为你精选 ${props.daily35Issue.items.length} 首` : '根据红心和收听记录，重温偏爱、发现新歌' }}</p>
             </div>
           </div>
         </div>

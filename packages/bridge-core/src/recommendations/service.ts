@@ -163,28 +163,36 @@ export class MousaDaily35Service {
     targetClient: 'desktop' | 'mobile' | 'roon',
   ): MousaDaily35Issue {
     if (issue.status !== 'ready' && issue.status !== 'stale_fallback') return issue;
-    const hasUnplayable = issue.items.some(item => !this.isRecordingPlayableForClient(item.recording, targetClient));
-    if (!hasUnplayable) return issue;
-
     const blockedIds = this.store.getBlockedRecordingIds(issue.accountDomain);
+    const resolve = (item: MousaDaily35Item) => {
+      if (!item.radarKind || !this.localCatalog?.hasTrackId || !item.recording.sources.some(s =>
+        s.sourceKind === 'local' && !this.localCatalog!.hasTrackId!(s.parentTrackId ?? s.trackId ?? s.sourceEntityId))) return item;
+      return { ...item, recording: this.enrichRecordingArtwork(item.recording, true) };
+    };
+    const resolved = issue.items.map(resolve);
+    const eligible = (item: MousaDaily35Item) => !blockedIds.has(item.recording.recordingId)
+      && this.isRecordingPlayableForClient(item.recording, targetClient)
+      && (!item.radarKind || item.recording.sources.some(src => src.sourceKind !== 'local'
+        || !this.localCatalog?.hasTrackId || this.localCatalog.hasTrackId(src.parentTrackId ?? src.trackId ?? src.sourceEntityId)));
+    if (resolved.every(eligible)) return { ...issue, items: resolved };
     const activeIds = new Set(
-      issue.items
-        .filter(item => this.isRecordingPlayableForClient(item.recording, targetClient))
+      resolved
+        .filter(eligible)
         .map(item => item.recording.recordingId),
     );
     const availableBackups = this.store
       .getIssueBackupItems(issue.issueId, issue.accountDomain)
+      .map(resolve)
       .filter(
         b =>
           !activeIds.has(b.recording.recordingId) &&
-          !blockedIds.has(b.recording.recordingId) &&
-          this.isRecordingPlayableForClient(b.recording, targetClient),
+          eligible(b),
       );
     const usedBackupIds = new Set<string>();
 
     const adaptedItems: MousaDaily35Item[] = [];
-    for (const item of issue.items) {
-      if (this.isRecordingPlayableForClient(item.recording, targetClient)) {
+    for (const item of resolved) {
+      if (eligible(item)) {
         adaptedItems.push(item);
         continue;
       }
@@ -215,6 +223,11 @@ export class MousaDaily35Service {
     return {
       ...issue,
       tierCounts,
+      familiarityCounts: {
+        unheard: adaptedItems.filter(i => i.familiarity === 'unheard_in_mousa').length,
+        heardUnhearted: adaptedItems.filter(i => i.familiarity === 'heard_unhearted' || i.familiarity === 'long_unheard').length,
+        hearted: adaptedItems.filter(i => i.familiarity === 'hearted').length,
+      },
       items: adaptedItems,
     };
   }
@@ -289,7 +302,7 @@ export class MousaDaily35Service {
     };
   }
 
-  private enrichRecordingArtwork(recording: MousaRecordingSummary): MousaRecordingSummary {
+  private enrichRecordingArtwork(recording: MousaRecordingSummary, strictEdition = false): MousaRecordingSummary {
     let sources = recording.sources;
     let remappedArtworkHash: string | undefined;
 
@@ -345,6 +358,9 @@ export class MousaDaily35Service {
             ...(recording.album ? { album: recording.album } : {}),
           });
         if (!profile?.relativePath) return src;
+        const exactSource = profile.sourceEntityId === src.sourceEntityId
+          || (!src.isCueSegment && !profile.isCueSegment && profile.localTrackId === effectiveTid);
+        if (strictEdition && !exactSource) return src;
         const localHit = this.localCatalog!.resolveByRelativePath!(profile.relativePath,{
           title:profile.title,artists:profile.artists,album:profile.album,year:profile.year,
           isCueSegment:profile.isCueSegment,durationMs:profile.durationMs,
@@ -403,7 +419,7 @@ export class MousaDaily35Service {
       ...issue,
       items: issue.items.map(item => ({
         ...item,
-        recording: this.enrichRecordingArtwork(item.recording),
+        recording: this.enrichRecordingArtwork(item.recording, !!item.radarKind),
       })),
     };
   }
@@ -426,7 +442,10 @@ export class MousaDaily35Service {
       ? normalizeLocalTrackEntityId(request.sourceEntityId)
       : request.sourceEntityId;
 
-    const summary = this.store.upsertRecordingWithSource({
+    // 来自日榜的已核实录音不能在点红心时丢掉 CUE 范围或发行版。
+    const known = request.recordingId ? this.store.getRecordingSummary(request.recordingId) : undefined;
+    const summary = known?.sources.some(src => src.sourceKind === request.sourceKind
+      && src.sourceEntityId === normalizedSourceEntityId) ? known : this.store.upsertRecordingWithSource({
       recordingId: request.recordingId,
       title: request.title,
       artists: request.artists,
@@ -533,6 +552,7 @@ export class MousaDaily35Service {
     const isDegenerateColdStart = Boolean(
       existing
       && existing.seedCount === 0
+      && !existing.items.some(item => item.radarKind)
       && existing.items.length >= 10
       && (
         new Set(existing.items.map(it => (it.recording.artists[0] ?? '').trim().toLocaleLowerCase())).size
@@ -593,17 +613,21 @@ export class MousaDaily35Service {
         const recentActivity = this.store.getRecentLearningActivity(
           accountDomain,
           nowMs - RECENT_ACTIVITY_DAYS * 86_400_000,
+          nowMs,
         );
-        const languageStats = this.store.getLanguageFeedbackStats(accountDomain);
+        const languageStats = this.store.getLanguageFeedbackStats(accountDomain, nowMs);
         const granularFeedback = this.store.getGranularFeedbackSignals(
           accountDomain,
           nowMs - 30 * 86_400_000,
+          nowMs,
         );
-        const heardMap = this.store.getHeardRecordingsMap(accountDomain);
+        const memory = this.store.getListeningMemory(accountDomain, nowMs, timeZone);
+        const response = this.store.getRadarResponse(accountDomain, nowMs);
         const personalEvents = this.store.getPersonalBehaviorEvents(
           accountDomain,
           nowMs - 90 * 24 * 3600_000,
           2000,
+          nowMs,
         );
         const refreshRevision = forceRefresh ? (existing ? existing.revision + 1 : 1) : undefined;
 
@@ -614,12 +638,15 @@ export class MousaDaily35Service {
           seeds,
           recentActivity,
           personalEvents,
-          heardMap,
+          heardMap: memory,
+          memory,
+          response,
           languageStats,
           granularFeedback,
           blockedIds,
           cooldownIds,
-          targetClient,
+          // 首次打开的设备不决定全家的选曲。先排本成员的同一期，再按设备能力替补。
+          targetClient: this.allowDesktopCueSegments ? 'desktop' : targetClient,
           allowDesktopCueSegments: this.allowDesktopCueSegments,
           localCatalog: this.localCatalog,
           audioIndex: this.audioIndex,
@@ -730,8 +757,36 @@ export class MousaDaily35Service {
     const replacedSlots = new Set<number>();
     const acceptedEventIds: string[] = [];
 
-    for (const event of options.events) {
+    for (const original of options.events) {
+      let event = original;
+      let localSourceKey: string | undefined;
+      if (event.recordingId.startsWith('local-track:')) {
+        // 普通曲库无需先点红心。只接收已授权目录中确实存在的单曲 UUID。
+        const id = event.recordingId.slice('local-track:'.length);
+        const valid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(id)
+          && (event.playbackOrigin === 'library' || event.playbackOrigin === 'search')
+          && (event.eventType === 'effective_listen' || event.eventType === 'replay' || event.eventType === 'manual_skip')
+          && !event.issueId && !event.excludeFromLearning && !event.interruptReason
+          && event.playbackEndReason !== 'system_interrupt' && event.playbackEndReason !== 'playback_error';
+        const track = valid ? this.localCatalog?.trackById?.(id) : undefined;
+        if (!track || track.trackId !== id || track.isCueSegment || !track.playableDirect) {
+          // 终止无效事件的离线重试，不向账本写入占位录音。
+          if (event.idempotencyKey) acceptedEventIds.push(event.idempotencyKey);
+          deduplicated++;
+          continue;
+        }
+        const rec = this.store.upsertRecordingWithSource({
+          title: track.title, artists: track.artists, album: track.album, durationMs: track.durationMs, year: track.year,
+          ...this.localCatalog?.recordingTags?.(id),
+          source: { sourceKind:'local', sourceEntityId:id, trackId:id, playable:true,
+            ...(track.audioFormat ? {audioFormat:track.audioFormat} : {}),
+            ...(track.editionLabel ? {editionLabel:track.editionLabel} : {}) }, nowMs,
+        });
+        event = { ...event, recordingId:rec.recordingId };
+        localSourceKey = 'local:' + id;
+      }
       const result = this.store.recordFeedbackAndApply({
+        localSourceKey,
         eventId: randomUUID(),
         accountDomain,
         event,
@@ -796,7 +851,7 @@ export class MousaDaily35Service {
         topGenres = undefined;
       }
     }
-    const personalEvents = this.store.getPersonalBehaviorEvents(accountDomain, nowMs - 90 * 24 * 3600_000, 1500);
+    const personalEvents = this.store.getPersonalBehaviorEvents(accountDomain, nowMs - 90 * 24 * 3600_000, 1500, nowMs);
     const taste = buildPersonalTasteModel({
       seeds: seeds.slice(0, 120),
       recentEvents: personalEvents,
@@ -818,7 +873,7 @@ export class MousaDaily35Service {
       nowMs,
     });
     const stats = this.audioIndex?.getIndexStats?.() ?? null;
-    const base = this.store.getProfileSummary(accountDomain, liveIndexVersion, topGenres, stats);
+    const base = this.store.getProfileSummary(accountDomain, liveIndexVersion, topGenres, stats, nowMs);
     const summary: MousaTasteProfileSummary = {
       ...base,
       policyVersion: DEFAULT_DAILY35_POLICY.policyVersion,

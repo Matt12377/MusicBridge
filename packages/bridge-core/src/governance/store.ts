@@ -1598,6 +1598,28 @@ export class LibraryGovernanceStore {
     return map;
   }
 
+  private bindingsRevision?: ReturnType<DatabaseSync['prepare']>;
+  private suppressedTracks?: { revision: number; ids: ReadonlySet<string> };
+
+  /** 推荐只需排除不可见音源。按治理修订复用结果，不为每次点查读取全表或解析所有曲目的附加资料。 */
+  getSuppressedTrackIds(): ReadonlySet<string> {
+    this.bindingsRevision ??= this.db.prepare("SELECT seq FROM governance_revisions WHERE domain = 'bindings'");
+    const revision = Number(this.bindingsRevision.get()?.seq ?? 0);
+    if (this.suppressedTracks?.revision === revision) return this.suppressedTracks.ids;
+    const ids = new Set<string>();
+    const rows = this.db.prepare(`
+      SELECT track_id FROM governance_track_source_bindings
+      WHERE source_role IN ('redundant_format_archived','corrupted_duplicate','manual_hidden')
+    `).iterate();
+    for (const row of rows) ids.add(String(row.track_id));
+    for (const [id,json] of this.manualEntries('hidden')) {
+      const entry = JSON.parse(json) as TrackSourceBindingRecord;
+      if (entry.trackId === id && entry.sourceRole === 'manual_hidden') ids.add(id);
+    }
+    this.suppressedTracks = { revision, ids };
+    return ids;
+  }
+
   getAllTrackSourceBindings(): Map<string, TrackSourceBindingRecord> {
     const rows = this.db.prepare('SELECT * FROM governance_track_source_bindings').all() as Array<Record<string, unknown>>;
     const map = new Map<string, TrackSourceBindingRecord>();

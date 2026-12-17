@@ -3,6 +3,7 @@ import type {
   LocalPlayRequest,
   LocalPlayTarget,
   LocalSourceUnsupported,
+  MousaDaily35Item,
   MousaRecordingSummary,
   TrackSummary,
 } from '@music-bridge/contracts'
@@ -10,9 +11,19 @@ import { isLocalPlayTarget } from '@music-bridge/contracts'
 import type { PlaybackDispatchReceipt } from './usePlaybackSession.js'
 
 export interface MousaPlayContext {
-  origin: 'daily35' | 'heart-playlist'
+  origin: 'daily35' | 'heart-playlist' | 'library' | 'search'
   issueId?: string
   slotIndex?: number
+  canonicalRecordingId?: string
+  isBackupReplacement?: boolean
+  selectionMode?: 'direct' | 'automatic'
+}
+
+export interface MousaQueueFeedback extends MousaPlayContext {
+  recordingId: string
+  trackId: string
+  durationMs?: number
+  sourceEntityId?: string
 }
 
 export interface MousaPlaybackQueueDeps {
@@ -24,13 +35,9 @@ export interface MousaPlaybackQueueDeps {
   playLocalLibrarySelection: (req: LocalPlayRequest) => Promise<LocalPlayAccepted | LocalSourceUnsupported>
   playNeteaseTrack: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
   appendNeteaseTrackSilent: (track: TrackSummary) => Promise<PlaybackDispatchReceipt>
-  beginPlaybackSession: (input: {
-    recordingId: string
-    origin: 'daily35' | 'heart-playlist'
-    issueId?: string
-    slotIndex?: number
-    durationMs?: number
-  }) => void
+  beginPlaybackSession: (input: MousaQueueFeedback) => void
+  rememberAppendedEntry?: (input: MousaQueueFeedback) => void
+  isStillCurrent?: () => boolean
   showToast: (message: string) => void
   recordActionError: (error: unknown) => void
   nextRequestId?: () => string
@@ -110,16 +117,18 @@ export async function dispatchMousaRecordingAction(
   const preferredLocalSource = directLocalSource ?? cueLocalSource
   const neteaseTrack = recordingToNeteaseTrackSummary(recording)
 
-  const recordSessionIfPlayNow = (): void => {
-    if (action !== 'PLAY_NOW') return
-    deps.beginPlaybackSession({
-      recordingId: recording.recordingId,
-      origin: context.origin,
-      ...(context.issueId ? { issueId: context.issueId } : {}),
-      ...(context.slotIndex !== undefined ? { slotIndex: context.slotIndex } : {}),
+  const rememberAccepted = (trackId: string, sourceEntityId?: string): void => {
+    if (deps.isStillCurrent?.() === false) return
+    const entry: MousaQueueFeedback = {
+      ...context, recordingId: recording.recordingId, trackId,
+      ...(sourceEntityId ? { sourceEntityId } : {}),
       ...(recording.durationMs ? { durationMs: recording.durationMs } : {}),
-    })
+    }
+    if (action === 'PLAY_NOW') deps.beginPlaybackSession(entry)
+    else deps.rememberAppendedEntry?.(entry)
   }
+  const superseded: MousaSinglePlayOutcome = { status: 'rejected', accepted: false, mode: 'none', reason: 'superseded' }
+  if (deps.isStillCurrent?.() === false) return superseded
 
   let lastUnsupportedReason: LocalSourceUnsupported['reason'] | undefined
   const shouldUseLocalFirst = Boolean(preferredLocalSource && (isNativeAudioTarget || !neteaseTrack))
@@ -137,6 +146,7 @@ export async function dispatchMousaRecordingAction(
           ? preferredLocalSource.parentTrackId
           : preferredLocalSource.sourceEntityId
         const detail = await deps.getLocalLibraryTrackDetail(trackIdForDetail)
+        if (deps.isStillCurrent?.() === false) return superseded
         const req: LocalPlayRequest = {
           schema_version: '1.2',
           request_id: makeRequestId(deps.nextRequestId),
@@ -165,7 +175,7 @@ export async function dispatchMousaRecordingAction(
         }
         const receipt = await deps.playLocalLibrarySelection(req)
         if (receipt && receipt.status === 'accepted') {
-          recordSessionIfPlayNow()
+          rememberAccepted(req.local_track_id, req.cue_segment?.segment_id)
           return {
             status: 'accepted',
             accepted: true,
@@ -202,12 +212,13 @@ export async function dispatchMousaRecordingAction(
   }
 
   if (neteaseTrack) {
+    if (deps.isStillCurrent?.() === false) return superseded
     // Audit D09: Inspect explicit tri-state receipt BEFORE registering session or marking success!
     const receipt = action === 'PLAY_NOW'
       ? await deps.playNeteaseTrack(neteaseTrack)
       : await deps.appendNeteaseTrackSilent(neteaseTrack)
     if (receipt?.status === 'accepted') {
-      recordSessionIfPlayNow()
+      rememberAccepted(neteaseTrack.id)
       return { status: 'accepted', accepted: true, mode: 'netease' }
     }
     if (receipt?.status === 'unconfirmed') {
@@ -253,11 +264,13 @@ export async function dispatchMousaRecordingAction(
  */
 export async function playAllMousaRecordingsOrchestrated(
   recordings: readonly MousaRecordingSummary[],
-  origin: 'daily35' | 'heart-playlist',
+  origin: 'daily35' | 'heart-playlist' | 'library' | 'search',
   shuffle: boolean,
   deps: MousaPlaybackQueueDeps,
   options?: {
     issueId?: string
+    dailyItems?: readonly MousaDaily35Item[]
+    directStart?: boolean
     isStillCurrent?: () => boolean
     rng?: () => number
   },
@@ -280,7 +293,9 @@ export async function playAllMousaRecordingsOrchestrated(
 
   const target = await deps.getLocalLibraryPlaybackTarget().catch(() => null)
   const cachedTarget = { resolved: true as const, value: target }
-  const isCurrent = options?.isStillCurrent ?? (() => true)
+  const isCurrent = () => options?.isStillCurrent?.() !== false && deps.isStillCurrent?.() !== false
+  const guardedDeps = { ...deps, isStillCurrent: isCurrent }
+  const dailyItems = new Map(options?.dailyItems?.map(item => [item.recording.recordingId, item]))
 
   let started = false
   let startedCount = 0
@@ -292,15 +307,21 @@ export async function playAllMousaRecordingsOrchestrated(
     if (!isCurrent()) break
     const rec = list[idx]!
     const action: 'PLAY_NOW' | 'APPEND_MB_QUEUE' = started ? 'APPEND_MB_QUEUE' : 'PLAY_NOW'
+    const original = dailyItems.get(rec.recordingId)
     const outcome = await dispatchMousaRecordingAction(
       rec,
       action,
       {
         origin,
         ...(options?.issueId ? { issueId: options.issueId } : {}),
-        slotIndex: idx,
+        ...(original ? {
+          slotIndex: original.slotIndex,
+          canonicalRecordingId: original.canonicalRecordingId,
+          isBackupReplacement: original.isBackupReplacement,
+        } : {}),
+        selectionMode: !started && options?.directStart ? 'direct' : 'automatic',
       },
-      deps,
+      guardedDeps,
       cachedTarget,
     )
     if (outcome.status === 'accepted' && outcome.mode !== 'none') {
@@ -320,7 +341,7 @@ export async function playAllMousaRecordingsOrchestrated(
       }
     } else {
       skippedCount += 1
-      if (!started && (outcome.reason === 'busy' || outcome.reason === 'not_ready')) {
+      if (!started && (options?.directStart || outcome.reason === 'busy' || outcome.reason === 'not_ready')) {
         // Audit D09: Player busy or not ready — stop immediately rather than silently flipping to APPEND or spamming starts!
         break
       }
@@ -328,4 +349,32 @@ export async function playAllMousaRecordingsOrchestrated(
   }
 
   return { startedCount, enqueuedCount, skippedCount, unconfirmedCount, orderedActions }
+}
+
+// 只串行化正在提交的那一项。新的点击让旧批次在下一次派发前退出，不等待余下的整份歌单。
+export function createMousaQueueCoordinator() {
+  let generation = 0
+  let pending: Promise<void> | undefined
+
+  function cancel() {
+    ++generation
+  }
+
+  async function replace(run: (isStillCurrent: () => boolean) => Promise<void>): Promise<void> {
+    const id = ++generation
+    const current = () => id === generation
+    const previous = pending
+    const next = (async () => {
+      if (previous) await previous.catch(() => undefined)
+      if (current()) await run(current)
+    })()
+    pending = next
+    try {
+      await next
+    } finally {
+      if (pending === next) pending = undefined
+    }
+  }
+
+  return { replace, cancel }
 }

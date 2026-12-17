@@ -13,7 +13,7 @@ import type { LocalAlbumTrackFact } from '../src/collection/local-album-browser/
 import type { LocalAlbumSqlCodec, LocalAlbumSqlCueStored } from '../src/collection/local-album-browser/sql-types.js'
 import type { ScanFileState } from '../src/collection/local-scan-facts.js'
 import { isMojibakeText, isSuspiciousDaily35Candidate } from '../src/recommendations/recommender.js'
-import { computeFoldedArtistKey, computeFoldedWorkKey, FileAudioIndexPort } from '../src/recommendations/audio-index.js'
+import { computeFoldedArtistKey, computeFoldedWorkKey, FileAudioIndexPort, STUDIO_DURATION_SQL } from '../src/recommendations/audio-index.js'
 
 const id = (n: number) => `33333333-3333-4333-8333-${String(n).padStart(12, '0')}`
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -312,7 +312,11 @@ test('Item 9: 跨副本录音室时长异常检测拦截错轨 CUE（如 258s �
   for (const [idx, eid, rid, title, album, dur, rel] of rows) {
     insert.run(idx, eid, rid, fwk, fwk, fak, eid, eid, title, JSON.stringify(['周慧敏']), album, 1994, dur, rel)
   }
+  // 生产索引同时含作品键与 CUE 标记。每首歌只能查本作品的副本，不能逐首遍历所有非整轨。
+  db.exec('CREATE INDEX idx_ac_cue ON acoustic_tracks(is_cue_segment);')
+  const plans = db.prepare('EXPLAIN QUERY PLAN ' + STUDIO_DURATION_SQL).all(fwk)
   db.close()
+  assert.ok(plans.some(row => String(row.detail).includes('idx_ac_fwk')), '应仅比较同一作品的录音时长')
 
   const reader = new FileAudioIndexPort(dir)
   t.after(() => reader.close())

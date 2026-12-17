@@ -59,6 +59,7 @@ test('applyQueue 在音区切换或队列修订号过期时返回 409 SOURCE_CHA
   let revision = '2';
   const snapshot = (): PlaybackSnapshot => ({
     state: 'playing',
+    shuffle: true,
     selectedZoneId,
     queue: { queueId, revision, items: [], index: 0, hasNext: false, hasPrevious: false },
     positionMs: 0,
@@ -100,6 +101,11 @@ test('applyQueue 在音区切换或队列修订号过期时返回 409 SOURCE_CHA
   });
   const send = (body: unknown) => backend.dispatch(input('/mobile/v1/roon/control', body, randomUUID()));
   const sampleItem = [{ source: 'netease', trackId: '101', versionId: 'v1', contentRevision: 'r1' }];
+
+  const current = await backend.dispatch({
+    ...input('/mobile/v1/roon/state', {}, randomUUID()), method: 'GET', body: new Uint8Array(),
+  });
+  assert.equal(JSON.parse(new TextDecoder().decode(current.body)).playback.shuffle, true);
 
   // 1. 队列修订号过期 -> 409 SOURCE_CHANGED，不触达 applyQueue
   await assert.rejects(
@@ -350,6 +356,7 @@ test('POST /mobile/v1/audio-engine/studio-tone & reset-clips 同步全套手机�
     telemetry: {
       state: 'playing',
       backend: 'upnp',
+      zoneId: 'mousa-upnp:synthetic-n200',
       deviceName: 'N200-000abb-USB',
       inputFormat: 'DSD64',
       outputFormat: '24-bit FLAC / 88.2 kHz',
@@ -359,17 +366,14 @@ test('POST /mobile/v1/audio-engine/studio-tone & reset-clips 同步全套手机�
       exclusiveActive: false,
       integerModeActive: false,
       dopActive: false,
-      activePeqBandCount: 0,
-      loudnessActive: false,
-      convolutionActive: false,
       studioToneActive: true,
       appliedHeadroomDb: 0,
       appliedLevelingDb: -2.4,
       peakDbLeft: -3.2,
       peakDbRight: -3.5,
-      limiterReductionDb: 0.6,
+      limiterReductionDb: -0.6,
       clippedSamples: clipped,
-      signalPath: [],
+      stages: [],
     },
     loudnessStatus: {
       totalTracks: 0,
@@ -417,7 +421,7 @@ test('POST /mobile/v1/audio-engine/studio-tone & reset-clips 同步全套手机�
   assert.equal(parsed.audioEngine.studioTone.analogMode, 'tube');
   assert.equal(parsed.audioEngine.volumeLevelingEnabled, true);
   assert.equal(parsed.audioEngine.volumeLevelingTargetLufs, -16);
-  assert.equal(parsed.audioEngine.limiterReductionDb, 0.6);
+  assert.equal(parsed.audioEngine.limiterReductionDb, -0.6);
   assert.equal(parsed.audioEngine.clippedSamples, 3);
   assert.equal(currentCfg.output.pureDirect, false);
 

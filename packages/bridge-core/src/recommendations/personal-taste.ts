@@ -37,6 +37,7 @@ export interface PersonalBehaviorEvent {
   recordingId: string;
   eventType: string;
   playbackOrigin: string;
+  selectionMode?: 'direct' | 'automatic';
   listenedMs: number | null;
   occurredAt: number;
   sessionId: string | null;
@@ -118,7 +119,7 @@ export function buildPersonalInterestClusters(input: {
   for (const ev of input.recentEvents) {
     if (ev.occurredAt < recentCutoff) continue;
     if (ev.eventType === 'heart' || ev.eventType === 'replay' || ev.eventType === 'effective_listen') {
-      const w = ev.eventType === 'replay' ? 2 : ev.eventType === 'heart' ? 1.5 : 1;
+      const w = ev.eventType === 'heart' ? 1.5 : ev.selectionMode === 'automatic' ? 0.3 : ev.eventType === 'replay' ? 2 : 1;
       recentRecActivity.set(ev.recordingId, (recentRecActivity.get(ev.recordingId) ?? 0) + w);
     }
   }
@@ -257,7 +258,8 @@ export function buildPersonalCoListenGraph(
   const activeEvents = events
     .filter(ev =>
       (ev.eventType === 'effective_listen' || ev.eventType === 'replay' || ev.eventType === 'heart')
-      && ev.playbackOrigin !== 'daily35',
+      && ev.selectionMode !== 'automatic'
+      && (ev.playbackOrigin !== 'daily35' || ev.selectionMode === 'direct'),
     )
     .sort((a, b) => a.occurredAt - b.occurredAt);
 
@@ -375,7 +377,8 @@ export function buildPersonalAttributePreferences(input: {
   for (const ev of input.recentEvents) {
     if (ev.eventType !== 'effective_listen' && ev.eventType !== 'replay') continue;
     const profile = input.lookupProfile?.(ev.recordingId) ?? null;
-    ingest(profile, ev.occurredAt, ev.eventType === 'replay' ? 2 : 1);
+    const weight = ev.selectionMode === 'automatic' ? 0.3 : ev.selectionMode === 'direct' ? 1.4 : 1;
+    ingest(profile, ev.occurredAt, (ev.eventType === 'replay' ? 2 : 1) * weight);
   }
 
   const sampleCount = seenRecs.size;
@@ -542,7 +545,8 @@ export function buildPersonalTasteModel(input: {
   const recentCutoff = input.nowMs - RECENT_WINDOW_MS;
   const recentPositiveIds = new Set<string>();
   for (const ev of input.recentEvents) {
-    if (ev.occurredAt >= recentCutoff && (ev.eventType === 'effective_listen' || ev.eventType === 'replay' || ev.eventType === 'heart')) {
+    if (ev.occurredAt >= recentCutoff && (ev.eventType === 'heart' ||
+      (ev.selectionMode !== 'automatic' && (ev.eventType === 'effective_listen' || ev.eventType === 'replay')))) {
       recentPositiveIds.add(ev.recordingId);
     }
   }

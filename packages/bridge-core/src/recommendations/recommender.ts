@@ -1,9 +1,12 @@
+import { discoveryKind, listeningAffinity, radarTargets, returnSignal, sourceKey,
+  type ListeningMemory, type RadarResponse, type RadarStamp, type ReturnSignal } from './radar.js';
 import { createHash } from 'node:crypto';
 import {
   getPrimaryGenreLabel,
   isPrimaryGenreCode,
   mapLegacyFlatGenreToDualAxis,
   MOUSA_DAILY35_TARGET_COUNT,
+  type MousaFamiliarity,
   type MousaDaily35RecallChannel,
   type MousaDaily35SlotTier,
   type MousaRecordingLanguage,
@@ -68,6 +71,8 @@ export interface CandidateDraft {
   channelRanks: Map<MousaDaily35RecallChannel, number>;
   evidenceTags: Set<string>;
   rawAffinity: number;
+  returning?: ReturnSignal;
+  preferredSource?: MousaRecordingSourceRef;
   isExplorationCandidate: boolean;
   isAdjacentCandidate: boolean;
 }
@@ -81,7 +86,8 @@ export interface PlannedDaily35Slot {
   recallChannels: MousaDaily35RecallChannel[];
   reasonText: string;
   evidenceTags: string[];
-  familiarity: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard';
+  familiarity: MousaFamiliarity;
+  radar: RadarStamp;
   analysisState: 'current' | 'metadata_only';
 }
 
@@ -253,10 +259,11 @@ function isPlayableForTarget(
  * - 明确区分红心声学邻居、个人属性契合、私人共同收听与桥接探索。
  */
 function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier, coldStart: boolean): string {
+  if (draft.returning) return draft.returning.reason;
   if (coldStart) {
-    return '初次探索你的口味 · 从本地曲库不同风格试探，点亮红心即刻开始学习';
+    return '从本地曲库挑选不同风格，主动回听和红心都会帮助下次选歌。';
   }
-  const seedRef = draft.seedTitle ? `「${draft.seedTitle}」` : '你的红心口味';
+  const seedRef = draft.seedTitle ? `「${draft.seedTitle}」` : '你常听的音乐';
   const hasAcoustic = draft.analysisState === 'current';
 
   if (draft.channels.has('personal-co-listen') && (draft.coListenSessions ?? 0) >= 2) {
@@ -265,8 +272,8 @@ function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier, cold
   if (draft.channels.has('audio-neighbor') && hasAcoustic) {
     const detail = draft.reasonDetail ? ` · ${draft.reasonDetail}` : '';
     if (tier === 'explore') return `声音质感与${seedRef}有暗线呼应 · 跨方向探索${detail}`;
-    if (tier === 'adjacent') return `声学听感呼应你的红心${seedRef}${detail}`;
-    return `与你红心的${seedRef}在声音听感上高度接近${detail}`;
+    if (tier === 'adjacent') return `声音风格呼应${seedRef}${detail}`;
+    return `与${seedRef}在声音听感上高度接近${detail}`;
   }
   if (draft.channels.has('bridge-exploration')) {
     const attrHint = hasAcoustic && draft.attributeMatchedLabels.length > 0
@@ -282,7 +289,7 @@ function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier, cold
   }
   if (draft.channels.has('album-label-sibling')) {
     if (draft.albumSiblingAnchor) {
-      return `来自红心「${draft.albumSiblingAnchor}」同专辑在 Mousa 尚未有效听过的曲目`;
+      return `来自「${draft.albumSiblingAnchor}」同专辑在 Mousa 尚未有效听过的曲目`;
     }
     if (draft.labelHint) {
       return `同厂牌「${draft.labelHint}」相关发行 · 弱关联延展`;
@@ -295,7 +302,7 @@ function buildReasonText(draft: CandidateDraft, tier: MousaDaily35SlotTier, cold
     if (g) {
       return tier === 'explore'
         ? `沿着你偏好的「${g}」听感 · 本地低曝光新发现`
-        : `匹配你红心偏好的「${g}」声学风格`;
+        : `匹配你偏好的「${g}」声学风格`;
     }
   }
   if (draft.channels.has('recent-activity')) {
@@ -320,6 +327,8 @@ export async function generateDaily35Plan(options: {
   recentActivity: readonly RecentActivityRecord[];
   personalEvents?: readonly PersonalBehaviorEvent[] | undefined;
   heardMap?: ReadonlyMap<string, { lastHeardAt: number; count: number }> | undefined;
+  memory?: ReadonlyMap<string, ListeningMemory>;
+  response?: RadarResponse;
   languageStats: readonly LanguageFeedbackStats[];
   granularFeedback?: GranularFeedbackSignals | undefined;
   blockedIds: ReadonlySet<string>;
@@ -353,11 +362,13 @@ export async function generateDaily35Plan(options: {
   } = options;
   const policy: Daily35PolicyConfig = { ...DEFAULT_DAILY35_POLICY, ...options.policy };
   const allowDesktopCue = targetClient === 'desktop' && options.allowDesktopCueSegments === true;
-  const heardMap = options.heardMap ?? store.getHeardRecordingsMap(options.accountDomain);
+  const memory = options.memory ?? store.getListeningMemory(options.accountDomain, nowMs);
+  const heardMap = options.heardMap ?? memory;
   const personalEvents = options.personalEvents ?? store.getPersonalBehaviorEvents(
     options.accountDomain,
     nowMs - 90 * 24 * 3600_000,
     2000,
+    nowMs,
   );
 
   const trackHeartSeeds = seeds.filter(s => s.entityLevel === 'track');
@@ -391,8 +402,24 @@ export async function generateDaily35Plan(options: {
     return false;
   };
 
-  const seedArtistKeys = new Set(seeds.map(s => primaryArtistKey(s.recording.artists)));
-  const seedYears = seeds.map(s => s.recording.year).filter((y): y is number => y !== undefined);
+  const targets = radarTargets(options.response);
+  const heartById = new Map(trackHeartSeeds.map(s => [s.recording.recordingId, s]));
+  // 主动回听与长期偏好只用于候选检索，不向红心账本写入推断。
+  const behaviorSeeds: StoredHeartSeed[] = [];
+  const history = [...memory].filter(([id, m]) => !blockedIds.has(id) && !heartById.has(id) && m.directDays > 0
+    && !granularFeedback?.recordingFastSkips.has(id))
+    .map(([id, m]) => ({id, m, weight: listeningAffinity(m)}))
+    .filter(x => x.weight > 0)
+    .sort((a,b) => b.weight - a.weight || b.m.lastHeardAt - a.m.lastHeardAt);
+  for (const {id, m} of history.slice(0, 24)) {
+    const rec = store.getRecordingSummary(id);
+    if (!rec || matchesHeartedSameRecording(rec) || isSuspiciousDaily35Candidate(rec)) continue;
+    behaviorSeeds.push({recording:rec, entityLevel:'track', sources:[], firstObservedAt:m.lastHeardAt, updatedAt:m.lastHeardAt});
+    if (behaviorSeeds.length >= (seeds.length ? 6 : 16)) break;
+  }
+  const anchors = [...behaviorSeeds, ...seeds.filter(s => !blockedIds.has(s.recording.recordingId))];
+  const seedArtistKeys = new Set(anchors.map(s => primaryArtistKey(s.recording.artists)));
+  const seedYears = anchors.map(s => s.recording.year).filter((y): y is number => y !== undefined);
   const seedSuffix = options.refreshRevision ? `:r${options.refreshRevision}` : '';
   const dateSeedHash = deterministicHash(`${options.accountDomain}:${options.recommendationDate}${seedSuffix}`);
 
@@ -417,9 +444,9 @@ export async function generateDaily35Plan(options: {
   };
 
   const seedEmbeddingIds = new Set<string>();
-  const seedLookupCap = Math.min(seeds.length, 120);
+  const seedLookupCap = Math.min(anchors.length, 120);
   for (let i = 0; i < seedLookupCap; i += 1) {
-    const s = seeds[i]!;
+    const s = anchors[i]!;
     seedEmbeddingIds.add(s.recording.recordingId);
     const prof = lookupAcousticProfile(s.recording.recordingId, s);
     if (prof) seedEmbeddingIds.add(prof.recordingId);
@@ -430,7 +457,7 @@ export async function generateDaily35Plan(options: {
     : new Map<string, Float32Array>();
 
   const personalTaste = buildPersonalTasteModel({
-    seeds: seeds.slice(0, 240),
+    seeds: anchors.slice(0, 240),
     recentEvents: personalEvents,
     lookupProfile: lookupAcousticProfile,
     embeddings: seedEmbeddings,
@@ -438,7 +465,7 @@ export async function generateDaily35Plan(options: {
   });
   await yieldToEventLoop();
 
-  const clusteredSeeds = selectSeedsFromClusters(personalTaste, seeds, 24);
+  const clusteredSeeds = selectSeedsFromClusters(personalTaste, anchors, 24);
   const selectedSeeds = clusteredSeeds.slice(0, 10).map(x => x.seed);
   const acousticSeedPairs = clusteredSeeds.slice(0, 24);
   const seedClusterById = new Map<string, string>();
@@ -466,10 +493,12 @@ export async function generateDaily35Plan(options: {
       acousticSimilarity?: number;
       clusterId?: string;
       coListenSessions?: number;
+      returning?: ReturnSignal;
+      preferredSource?: MousaRecordingSourceRef;
     },
   ) => {
     if (blockedIds.has(summary.recordingId)) return;
-    if (matchesHeartedSameRecording(summary)) return;
+    if (!opts?.returning && matchesHeartedSameRecording(summary)) return;
     if (!isPlayableForTarget(summary, targetClient, allowDesktopCue)) return;
     if (isSuspiciousDaily35Candidate(summary)) return;
     if (opts?.dsp && opts.dsp.dynamicRangeDb >= 35) return;
@@ -534,6 +563,18 @@ export async function generateDaily35Plan(options: {
       }
     }
 
+    if (opts?.returning) {
+      draft.returning = opts.returning;
+      draft.channels.clear();
+      draft.channelRanks.clear();
+      draft.evidenceTags.clear();
+      delete draft.seedTitle;
+      delete draft.seedRecordingId;
+    }
+    if (opts?.preferredSource && (opts.returning || !draft.preferredSource
+      || (draft.preferredSource.isCueSegment && !opts.preferredSource.isCueSegment))) {
+      draft.preferredSource = opts.preferredSource;
+    }
     draft.channels.add(channel);
     const prevRank = draft.channelRanks.get(channel);
     if (prevRank === undefined || rank < prevRank) {
@@ -649,6 +690,7 @@ export async function generateDaily35Plan(options: {
       nowMs,
     });
     mergeCandidate(summary, channel, rank, seed, {
+      preferredSource: sourceRef,
       ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
       ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
       ...(refinedTags ? { tags: refinedTags } : {}),
@@ -703,6 +745,7 @@ export async function generateDaily35Plan(options: {
       rank,
       seed ? { recordingId: seed.recording.recordingId, title: seed.recording.title } : undefined,
       {
+        ...(track.playableDirect && !track.isCueSegment ? { preferredSource: sourceRef } : {}),
         ...(opts?.explore !== undefined ? { explore: opts.explore } : {}),
         ...(opts?.adjacent !== undefined ? { adjacent: opts.adjacent } : {}),
         ...(opts?.tag ? { tags: [opts.tag] } : {}),
@@ -713,7 +756,7 @@ export async function generateDaily35Plan(options: {
   };
 
   // --- 冷启动分支：新成员无红心时，优先从声学索引跨全流派分层抽样（严格一艺人一曲），再由本地跨库抽样补足 ---
-  const isColdStart = seeds.length === 0;
+  const isColdStart = anchors.length === 0;
   if (isColdStart) {
     const coldArtists = new Set<string>();
     if (audioIndex?.sampleStratifiedDiverse) {
@@ -1090,6 +1133,37 @@ export async function generateDaily35Plan(options: {
   }
   await yieldToEventLoop();
 
+  // 重温有单独、有限的入口。用真实历史选曲，不把所有红心当作已听过的歌曲。
+  const returnCandidates: Array<{id: string; signal: ReturnSignal; key: number}> = [];
+  for (const id of new Set([...heartById.keys(), ...memory.keys()])) {
+    if (blockedIds.has(id) || cooldownIds.has(id) || granularFeedback?.recordingFastSkips.has(id)) continue;
+    const signal = returnSignal(heartById.get(id), memory.get(id), nowMs);
+    if (signal) returnCandidates.push({id, signal, key: deterministicHash(dateSeedHash + ':' + id)});
+  }
+  returnCandidates.sort((a,b) => b.signal.score-a.signal.score || a.key-b.key);
+  const totals = {heart_return:0,repeat:0,rediscovery:0};
+  for (const {id, signal} of returnCandidates) {
+    if (totals[signal.kind] >= 32) continue;
+    const heart = heartById.get(id);
+    const rec = heart?.recording ?? store.getRecordingSummary(id);
+    if (!rec || (!heart && matchesHeartedSameRecording(rec))) continue;
+    const remembered = memory.get(id)?.latestSource;
+    const preferred = rec.sources.find(src => {
+      if (src.sourceKind !== 'local' && src.sourceKind !== 'netease') return false;
+      if (!src.playable || (src.isCueSegment && !(allowDesktopCue && src.parentTrackId))) return false;
+      if (src.sourceKind === 'local' && localCatalog?.hasTrackId
+        && !localCatalog.hasTrackId(src.parentTrackId ?? src.trackId ?? src.sourceEntityId)) return false;
+      if (heart) return heart.sources.some(ledger => sourceKey(ledger) === sourceKey(src));
+      // 旧版未记录具体播放源，存在多个发行版时不猜。
+      return remembered ? sourceKey(src) === remembered : rec.sources.length === 1;
+    });
+    if (!preferred) continue;
+    const album = store.albumForSource(id, preferred);
+    mergeCandidate({ ...rec, ...(album ? {album} : {}), sources:[preferred] }, 'personal-return', totals[signal.kind]++, undefined,
+      {returning: signal, preferredSource:preferred});
+  }
+  await yieldToEventLoop();
+
   // --- 带试听分母的语种偏好权重（未知语种保持中性 1.0，绝不惩罚） ---
   const langMultiplier = new Map<MousaRecordingLanguage, number>();
   for (const stat of languageStats) {
@@ -1113,6 +1187,7 @@ export async function generateDaily35Plan(options: {
 
   // --- 多通道 RRF 融合 + 有界个人属性拟合（[0.85..1.15]） + 真实分组判定 ---
   const channelWeights: Partial<Record<MousaDaily35RecallChannel, number>> = {
+    'personal-return': 1.30,
     'audio-neighbor': 1.50,
     'personal-co-listen': 1.32,
     'personal-attribute': 1.18,
@@ -1170,7 +1245,7 @@ export async function generateDaily35Plan(options: {
     const tieBreak = (deterministicHash(`${options.recommendationDate}${seedSuffix}:${draft.recordingId}`) % 1000) * 1e-7;
 
     const finalScore =
-      (rrf + recentBoost)
+      (rrf + recentBoost + (draft.returning?.score ?? 0) * 0.005)
       * langBoost
       * attrFit.multiplier
       * skipPenaltyFactor
@@ -1181,7 +1256,9 @@ export async function generateDaily35Plan(options: {
     // 真实分组判定：由证据与兴趣距离决定，绝不因补足槽位反向改标
     const isUnknownArtist = !seedArtistKeys.has(artistKey);
     let trueTier: MousaDaily35SlotTier;
-    if (isColdStart) {
+    if (draft.returning) {
+      trueTier = 'core';
+    } else if (isColdStart) {
       trueTier = 'explore';
     } else if (
       draft.channels.has('bridge-exploration')
@@ -1203,7 +1280,16 @@ export async function generateDaily35Plan(options: {
   }
 
   preRanked.sort((a, b) => b.score - a.score);
-  const topForRerank = preRanked.slice(0, policy.maxRankCandidates);
+  // 曲库足够时，两端共用直放录音。不把整轨重温换成同名的另一个版本。
+  // 仅有整轨或候选较少的曲库仍保留原来的 Mac 分段与手机替补能力。
+  const crossDevice = allowDesktopCue ? preRanked.filter(({draft}) => draft.preferredSource
+    ? !draft.preferredSource.isCueSegment
+    : isPlayableForTarget(draft.recording, 'mobile', false)) : preRanked;
+  const plenty = crossDevice !== preRanked && new Set(crossDevice
+    .filter(({draft}) => !draft.returning && !cooldownIds.has(draft.recordingId))
+    .map(({draft}) => computeFoldedWorkKey(draft.recording.title, draft.recording.artists))).size >= policy.targetCount;
+  const topForRerank = (plenty ? crossDevice : preRanked).slice(0, policy.maxRankCandidates);
+  const stamps = new Map<string, RadarStamp>();
 
   // 为精排池读取真实 512 维 CLAP 向量（供 MMR 计算真实曲目间声学冗余）
   const candidateEmbeddings = audioIndex?.getEmbeddingsByRecordingIds && topForRerank.length > 0
@@ -1213,24 +1299,42 @@ export async function generateDaily35Plan(options: {
   const rerankInputs: Array<RerankCandidateItem<CandidateDraft>> = topForRerank.map(entry => {
     const rec = entry.draft.recording;
     const heard = heardMap.get(rec.recordingId);
-    const familiarity: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard' = !heard
+    const familiarity: MousaFamiliarity = entry.draft.returning?.kind === 'heart_return' ? 'hearted' : !heard
       ? 'unheard_in_mousa'
       : nowMs - heard.lastHeardAt >= LONG_UNHEARD_MS
         ? 'long_unheard'
         : 'heard_unhearted';
     const emb = candidateEmbeddings.get(rec.recordingId);
+    const source = entry.draft.preferredSource ?? rec.sources.find(src =>
+      src.playable && (src.sourceKind === 'local' || src.sourceKind === 'netease')
+      && (!src.isCueSegment || (!plenty && allowDesktopCue && src.parentTrackId))
+      && (src.sourceKind !== 'local' || !localCatalog?.hasTrackId ||
+        localCatalog.hasTrackId(src.parentTrackId ?? src.trackId ?? src.sourceEntityId)));
+    const radarKind = entry.draft.returning?.kind ?? discoveryKind(entry.trueTier,
+      !heard && seedArtistKeys.has(primaryArtistKey(rec.artists)) && !entry.draft.channels.has('audio-neighbor'));
+    const album = source && rec.sources.length > 1 ? store.albumForSource(rec.recordingId, source) : rec.album;
+    const sameAlbum = source?.sourceKind === 'local' && !source.isCueSegment && !entry.draft.returning && album
+      ? rec.sources.find(alt => alt.sourceKind === 'netease' && alt.playable && !alt.editionLabel
+        && !alt.isCueSegment && store.albumForSource(rec.recordingId, alt) === album
+        && (!source.editionLabel || /^本地 (?:原文件|[a-z0-9]+)$/iu.test(source.editionLabel))) : undefined;
+    stamps.set(rec.recordingId, {radarKind, familiarity, analysisState:entry.draft.analysisState,
+      ...(sameAlbum ? {sameAlbumSource: sourceKey(sameAlbum)} : {}),
+      ...(source ? {sourceKey: sourceKey(source)} : {}),
+      ...(album ? {album} : {})});
     return {
       item: entry.draft,
       recordingId: rec.recordingId,
       workKey: computeFoldedWorkKey(rec.title, rec.artists),
       artistKey: primaryArtistKey(rec.artists),
-      ...(rec.album ? { albumKey: rec.album.trim().toLocaleLowerCase() } : {}),
+      ...(album ? { albumKey: album.trim().toLocaleLowerCase() } : {}),
       ...(rec.primaryGenre ? { genreKey: canonicalGenre(rec.primaryGenre) } : {}),
       ...(entry.draft.clusterId ? { clusterId: entry.draft.clusterId } : {}),
       trueTier: entry.trueTier,
+      radarKind,
       familiarity,
       score: entry.score,
       inCooldown: cooldownIds.has(rec.recordingId),
+      directLocal: source?.sourceKind === 'local' && !source.isCueSegment,
       ...(emb ? { embedding: emb } : {}),
       ...(entry.draft.dsp ? { dsp: entry.draft.dsp } : {}),
     };
@@ -1242,10 +1346,24 @@ export async function generateDaily35Plan(options: {
     : policy;
   const reranked = selectDaily35WithMMR({
     candidates: rerankInputs,
-    policy: effectivePolicy,
+    policy: { ...effectivePolicy, targetExplore: targets.explore,
+      targetAdjacent: policy.targetAdjacent + policy.targetExplore - targets.explore,
+      targetUnheardMin: policy.targetCount - targets.heart_return - targets.repeat - targets.rediscovery },
+    targets,
     rotationOffset,
   });
 
+  const reason = (draft: CandidateDraft, tier: MousaDaily35SlotTier) => {
+    const stamp = stamps.get(draft.recordingId)!;
+    if (draft.returning) return draft.returning.reason;
+    if (stamp.radarKind === 'artist_deep') {
+      return `你关注过${draft.recording.artists[0] ?? '这位艺人'}的作品，这首在 Mousa 还没有有效收听记录。`.slice(0,512);
+    }
+    if (stamp.familiarity !== 'unheard_in_mousa') {
+      return '从你在 Mousa 听过的曲目中，再选一首符合个人口味的作品。';
+    }
+    return buildReasonText(draft,tier,isColdStart).slice(0,512);
+  };
   const usedIds = new Set(reranked.ordered.map(o => o.item.recordingId));
   const items: PlannedDaily35Slot[] = reranked.ordered.map((entry, idx) => ({
     slotIndex: idx,
@@ -1254,14 +1372,17 @@ export async function generateDaily35Plan(options: {
     ...(entry.item.seedRecordingId ? { seedRecordingId: entry.item.seedRecordingId } : {}),
     ...(entry.item.seedTitle ? { seedTitle: entry.item.seedTitle } : {}),
     recallChannels: [...entry.item.channels],
-    reasonText: buildReasonText(entry.item, entry.tier, isColdStart),
+    reasonText: reason(entry.item, entry.tier),
+    radar: stamps.get(entry.item.recordingId)!,
     evidenceTags: [...entry.item.evidenceTags].slice(0, 6),
     familiarity: entry.familiarity,
     analysisState: entry.item.analysisState,
   }));
 
   // 备用池优先放全端可直放（非 CUE）曲目，保留真实分组标签
-  const remaining = topForRerank.filter(e => !usedIds.has(e.draft.recordingId));
+  const usedWorks = new Set(reranked.ordered.map(o => computeFoldedWorkKey(o.item.recording.title, o.item.recording.artists)));
+  const remaining = topForRerank.filter(e => !usedIds.has(e.draft.recordingId) && !e.draft.returning
+    && !usedWorks.has(computeFoldedWorkKey(e.draft.recording.title, e.draft.recording.artists)));
   const universalBackups = remaining.filter(e => isPlayableForTarget(e.draft.recording, 'mobile', false));
   const cueOnlyBackups = remaining.filter(e => !isPlayableForTarget(e.draft.recording, 'mobile', false));
   const backupPool: BackupCandidateRecord[] = [];
@@ -1272,7 +1393,8 @@ export async function generateDaily35Plan(options: {
       ...(entry.draft.seedRecordingId ? { seedRecordingId: entry.draft.seedRecordingId } : {}),
       ...(entry.draft.seedTitle ? { seedTitle: entry.draft.seedTitle } : {}),
       recallChannels: [...entry.draft.channels],
-      reasonText: buildReasonText(entry.draft, entry.trueTier, isColdStart),
+      reasonText: reason(entry.draft, entry.trueTier),
+      radar: stamps.get(entry.draft.recordingId)!,
       evidenceTags: [...entry.draft.evidenceTags].slice(0, 6),
       score: entry.score,
     });

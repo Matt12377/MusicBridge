@@ -348,6 +348,7 @@ async function buildRemoteState(port: MobileRoonRemotePort) {
   const source = entry?.local ? 'local' : snap?.source === 'netease' || entry?.resolvedSource === 'netease' || entry?.preferredSource === 'netease' ? 'netease' : null;
   const playback = {
     state: snap?.state ?? 'idle',
+    shuffle: snap?.shuffle ?? false,
     trackId: track?.id ?? null,
     source, sourceTrackId: source ? entry?.trackId ?? null : null, version: track?.version ?? entry?.edition?.edition ?? null,
     seekAllowed: selectedZone?.seekAllowed === true && !!track,

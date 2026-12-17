@@ -1,4 +1,5 @@
-import type { MousaDaily35SlotTier } from '@music-bridge/contracts';
+import type { RadarTargets } from './radar.js';
+import type { MousaDaily35SlotTier, MousaFamiliarity, MousaRadarKind } from '@music-bridge/contracts';
 import type { AcousticDspFeatures } from './audio-index.js';
 import { separateArtists } from './daily-order.js';
 
@@ -24,7 +25,7 @@ export interface Daily35PolicyConfig {
 }
 
 export const DEFAULT_DAILY35_POLICY: Daily35PolicyConfig = {
-  policyVersion: 'daily35-independent-v2',
+  policyVersion: 'daily35-radar-v2.0',
   rrfK: 40,
   maxRankCandidates: 800,
   coreAcousticMinSim: 0.48,
@@ -54,15 +55,17 @@ export interface RerankCandidateItem<T> {
   clusterId?: string;
   /** 真实由证据决定的候选分组：填充到其他槽位时绝不反向篡改其真实分组标签！ */
   trueTier: MousaDaily35SlotTier;
-  familiarity: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard';
+  radarKind?: MousaRadarKind;
+  familiarity: MousaFamiliarity;
   score: number;
   inCooldown: boolean;
+  directLocal?: boolean;
   embedding?: Float32Array;
   dsp?: AcousticDspFeatures;
 }
 
 export interface RerankSelectionResult<T> {
-  ordered: Array<{ item: T; tier: MousaDaily35SlotTier; familiarity: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard'; score: number }>;
+  ordered: Array<{ item: T; tier: MousaDaily35SlotTier; familiarity: MousaFamiliarity; score: number }>;
   degradationReasons: string[];
   tierCounts: { core: number; adjacent: number; explore: number };
 }
@@ -114,6 +117,7 @@ export function selectDaily35WithMMR<T>(input: {
   candidates: readonly RerankCandidateItem<T>[];
   policy?: Partial<Daily35PolicyConfig>;
   rotationOffset: number;
+  targets?: RadarTargets;
 }): RerankSelectionResult<T> {
   const policy: Daily35PolicyConfig = { ...DEFAULT_DAILY35_POLICY, ...input.policy };
   const pool = [...input.candidates]
@@ -141,8 +145,8 @@ export function selectDaily35WithMMR<T>(input: {
   const albumCounts = new Map<string, number>();
   const coveredClusters = new Set<string>();
   const degradationSet = new Set<string>();
-  let heardUnheartedCount = 0;
-  const maxHeardUnhearted = Math.max(0, policy.targetCount - policy.targetUnheardMin);
+  let familiarCount = 0;
+  const maxFamiliar = Math.max(0, policy.targetCount - policy.targetUnheardMin);
 
   const pickMMRBatch = (
     subset: readonly RerankCandidateItem<T>[],
@@ -163,7 +167,7 @@ export function selectDaily35WithMMR<T>(input: {
         if (usedIds.has(cand.recordingId)) continue;
         if (opts.strictWork && cand.workKey && usedWorks.has(cand.workKey)) continue;
         if (opts.strictCooldown && cand.inCooldown) continue;
-        if (opts.strictFamiliarity && cand.familiarity === 'heard_unhearted' && heardUnheartedCount >= maxHeardUnhearted) {
+        if (opts.strictFamiliarity && cand.familiarity !== 'unheard_in_mousa' && familiarCount >= maxFamiliar) {
           continue;
         }
         const aCnt = artistCounts.get(cand.artistKey) ?? 0;
@@ -203,50 +207,37 @@ export function selectDaily35WithMMR<T>(input: {
       artistCounts.set(best.artistKey, (artistCounts.get(best.artistKey) ?? 0) + 1);
       if (best.albumKey) albumCounts.set(best.albumKey, (albumCounts.get(best.albumKey) ?? 0) + 1);
       if (best.clusterId) coveredClusters.add(best.clusterId);
-      if (best.familiarity === 'heard_unhearted') heardUnheartedCount += 1;
+      if (best.familiarity !== 'unheard_in_mousa') familiarCount += 1;
       added += 1;
     }
     return added;
   };
 
-  const explorePool = pool.filter(c => c.trueTier === 'explore');
-  const corePool = pool.filter(c => c.trueTier === 'core');
-  const adjacentPool = pool.filter(c => c.trueTier === 'adjacent');
+  const strict = {strictArtistAlbum: true, strictCooldown: true, strictFamiliarity: true, strictWork: true};
+  const discoveryPool = pool.filter(c => !['heart_return','repeat','rediscovery'].includes(c.radarKind ?? ''));
+  const explorePool = discoveryPool.filter(c => c.trueTier === 'explore');
+  const corePool = discoveryPool.filter(c => c.trueTier === 'core');
+  const adjacentPool = discoveryPool.filter(c => c.trueTier === 'adjacent');
 
-  // 第 1 步（严格软约束）：先为真实合格探索预留最多 5 席，再选核心 20、延伸 10
-  const exploreStrict = pickMMRBatch(explorePool, policy.targetExplore, {
-    strictArtistAlbum: true,
-    strictCooldown: true,
-    strictFamiliarity: true,
-    strictWork: true,
-  });
-  const coreStrict = pickMMRBatch(corePool, policy.targetCore, {
-    strictArtistAlbum: true,
-    strictCooldown: true,
-    strictFamiliarity: true,
-    strictWork: true,
-  });
-  const adjStrict = pickMMRBatch(adjacentPool, policy.targetAdjacent, {
-    strictArtistAlbum: true,
-    strictCooldown: true,
-    strictFamiliarity: true,
-    strictWork: true,
-  });
-
-  // 仍不足 35 首 -> 用剩余合格核心/延伸在严格约束下自然补齐（绝不篡改 trueTier！）
-  if (selected.length < policy.targetCount) {
-    pickMMRBatch([...corePool, ...adjacentPool, ...explorePool], policy.targetCount - selected.length, {
-      strictArtistAlbum: true,
-      strictCooldown: true,
-      strictFamiliarity: true,
-      strictWork: true,
-    });
+  // 先保护探索，再为七类实际来源选歌。缺少个人历史时归还位置，不能为凑数加入新红心。
+  const exploreStrict = pickMMRBatch(explorePool, policy.targetExplore, strict);
+  if (input.targets) {
+    for (const kind of ['heart_return', 'repeat', 'rediscovery', 'artist_deep', 'adjacent', 'match'] as const) {
+      const group = pool.filter(c => c.radarKind === kind);
+      pickMMRBatch(group, input.targets[kind], strict);
+    }
   }
+  const countTier = (tier: MousaDaily35SlotTier) => selected.filter(c => c.trueTier === tier).length;
+  pickMMRBatch(corePool, policy.targetCore - countTier('core'), strict);
+  pickMMRBatch(adjacentPool, policy.targetAdjacent - countTier('adjacent'), strict);
+  const coreStrict = countTier('core');
+  const adjStrict = countTier('adjacent');
+  pickMMRBatch(discoveryPool, policy.targetCount - selected.length, strict);
 
   // 第 2 步：若仍不足，放宽艺人/专辑/熟悉度软限（仍严格遵守 28 天冷却、唯一录音、唯一作品）
   if (selected.length < policy.targetCount) {
     const before = selected.length;
-    pickMMRBatch(pool, policy.targetCount - selected.length, {
+    pickMMRBatch(discoveryPool, policy.targetCount - selected.length, {
       strictArtistAlbum: false,
       strictCooldown: true,
       strictFamiliarity: false,
@@ -258,7 +249,7 @@ export function selectDaily35WithMMR<T>(input: {
   // 第 3 步：若仍不足，放宽个人 28 天曝光冷却（硬屏蔽与成员隔离永不放宽）
   if (selected.length < policy.targetCount) {
     const before = selected.length;
-    pickMMRBatch(pool, policy.targetCount - selected.length, {
+    pickMMRBatch(discoveryPool, policy.targetCount - selected.length, {
       strictArtistAlbum: false,
       strictCooldown: false,
       strictFamiliarity: false,
@@ -270,7 +261,7 @@ export function selectDaily35WithMMR<T>(input: {
   // 第 3b 步（极小曲库兜底）：仅当所有唯一作品已耗尽仍不足目标数时，允许同作品不同版本（如 Live / 国语版）补充
   if (selected.length < policy.targetCount) {
     const before = selected.length;
-    pickMMRBatch(pool, policy.targetCount - selected.length, {
+    pickMMRBatch(discoveryPool, policy.targetCount - selected.length, {
       strictArtistAlbum: false,
       strictCooldown: false,
       strictFamiliarity: false,
@@ -280,7 +271,15 @@ export function selectDaily35WithMMR<T>(input: {
   }
 
   const pickedExplore = selected.filter(s => s.trueTier === 'explore');
-  const pickedCore = selected.filter(s => s.trueTier === 'core');
+  const rawCore = selected.filter(s => s.trueTier === 'core');
+  const returns = rawCore.filter(c => c.familiarity !== 'unheard_in_mousa');
+  const discoveries = rawCore.filter(c => c.familiarity === 'unheard_in_mousa');
+  // 在强匹配中均匀穿插重温，避免前半张全是熟歌。
+  const pickedCore = rawCore.map((_, i) => {
+    const familiarBefore = Math.ceil(i * returns.length / rawCore.length);
+    return Math.ceil((i + 1) * returns.length / rawCore.length) > familiarBefore
+      ? returns[familiarBefore]! : discoveries[i - familiarBefore]!;
+  });
   const pickedAdjacent = selected.filter(s => s.trueTier === 'adjacent');
 
   if (pickedExplore.length < policy.targetExplore && (exploreStrict < policy.targetExplore || selected.length < policy.targetCount)) {
@@ -296,7 +295,8 @@ export function selectDaily35WithMMR<T>(input: {
   // 第 4 步：顺序编排（不丢歌、不换掉探索、前 10 首必含 ≥1 首合格探索并前中后穿插、同艺人间隔）
   const totalSelected = selected.length;
   const rot = ((input.rotationOffset % 3) + 3) % 3;
-  const desiredExplorePositions = [3 + rot, 10 + rot, 17 + rot, 24 + rot, 31 + rot];
+  const desiredExplorePositions = Array.from({ length: policy.targetExplore }, (_, i) =>
+    Math.min(totalSelected - 1, Math.floor((i + 0.45) * totalSelected / policy.targetExplore) + rot));
   const exploreSlotSet = new Set(desiredExplorePositions.filter(pos => pos < totalSelected));
   if (totalSelected > 0 && pickedExplore.length > 0 && exploreSlotSet.size === 0) {
     exploreSlotSet.add(Math.min(4, totalSelected - 1));
@@ -324,6 +324,12 @@ export function selectDaily35WithMMR<T>(input: {
     }
   }
 
+  // 开场优先同一层的本地直放曲，避免在线鉴权拖慢首播。顺序调整不改动任何发行版。
+  const first = interleaved[0];
+  if (first && !first.directLocal) {
+    const next = interleaved.findIndex(c => c.directLocal && c.trueTier === first.trueTier);
+    if (next > 0) [interleaved[0], interleaved[next]] = [interleaved[next]!, first];
+  }
   const spaced = separateArtists(interleaved, entry => entry.artistKey, entry => entry.trueTier);
   const tierCounts = { core: 0, adjacent: 0, explore: 0 };
   const ordered = spaced.map(entry => {

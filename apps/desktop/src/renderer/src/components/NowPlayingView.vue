@@ -65,12 +65,12 @@ const isStyledMode = computed(() => appearance?.style.value === 'suno' || appear
 const isPlaying = computed(() => props.playbackState?.state === 'playing')
 const mousaHeart = inject(mousaHeartKey, undefined)
 const currentHeartInput = computed(() => (
-  props.currentTrack ? trackSummaryToHeartInput(props.currentTrack, props.playbackSource) : null
+  props.currentTrack ? (mousaHeart?.currentHeartInput?.(props.currentTrack, props.playbackSource)
+    ?? trackSummaryToHeartInput(props.currentTrack, props.playbackSource)) : null
 ))
 const effectiveLiked = computed(() => {
-  if (props.trackLikeState === 'liked') return true
   if (mousaHeart && currentHeartInput.value) return mousaHeart.isHearted(currentHeartInput.value)
-  return false
+  return props.trackLikeState === 'liked'
 })
 const effectiveLikePending = computed(() => (
   props.trackLikeState === 'loading' || Boolean(mousaHeart && currentHeartInput.value && mousaHeart.isPending(currentHeartInput.value))

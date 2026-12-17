@@ -217,7 +217,7 @@ test('Case 1: 1 private heart + local lossless catalog -> 35 tracks completely o
   const issue = await service.getDaily35Issue({ timeZone: 'Asia/Shanghai', targetClient: 'desktop' });
   assert.equal(issue.status, 'ready');
   assert.equal(issue.items.length, 35);
-  assert.equal(issue.policyVersion, 'daily35-independent-v2');
+  assert.equal(issue.policyVersion, 'daily35-radar-v2.0');
   assert.equal(neteaseAnyCalls, 0, '7.3.0 Daily 35 MUST NEVER call ANY NetEase recommendation or heart API');
   assert.ok(issue.items.slice(0, 10).some(item => item.slotTier === 'explore'), 'Top 10 must contain at least 1 explore track');
   assert.ok(issue.tierCounts.explore >= 1, 'Issue must include explore tier tracks');

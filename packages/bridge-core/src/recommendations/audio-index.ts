@@ -374,6 +374,16 @@ function describeAcousticMatch(seed: AcousticTrackRecord, cand: AcousticTrackRec
   return { tags: [...new Set(tags)].slice(0, 4), detail };
 }
 
+/** 同一声学索引内的候选共用时长核对语句，索引换代时一起释放。 */
+export const STUDIO_DURATION_SQL = `
+  SELECT duration_ms, title, album, relative_path
+  FROM acoustic_tracks
+  -- 同时有作品和 CUE 两个索引时，SQLite 可能优先选择 CUE 标记并扫描十余万行。
+  -- 先按作品查找，再在作品内部筛掉 CUE，保留原先的相等判断和上限。
+  WHERE folded_work_key = ? AND CASE WHEN is_cue_segment = 0 THEN 1 ELSE 0 END AND duration_ms >= 30000
+  LIMIT 32
+`;
+
 interface LoadedMetaBundle {
   version: string;
   bundleDir: string;
@@ -395,6 +405,7 @@ interface LoadedMetaBundle {
   profileCache: Map<string, AcousticTrackRecord | null>;
   anchorCache: Map<string, ResolvedSeedMetaAnchor | null>;
   studioDurationsCache: Map<string, readonly number[]>;
+  studioDurationQuery?: ReturnType<DatabaseSync['prepare']>;
   cachedGenresNoCue: string[] | null;
   cachedGenresWithCue: string[] | null;
 }
@@ -1671,7 +1682,8 @@ export class FileAudioIndexPort implements AudioIndexPort {
     if (!bundle || options.limit <= 0 || seeds.length === 0) return [];
     const db = this.ensureDb(bundle);
 
-    const cueClause = options.allowCueSegments ? '' : 'AND is_cue_segment = 0';
+    // 专辑和厂牌也应先按名称命中索引，再过滤当前终端无法播放的 CUE。
+    const cueClause = options.allowCueSegments ? '' : 'AND CASE WHEN is_cue_segment = 0 THEN 1 ELSE 0 END';
     const byAlbumStmt = db.prepare(
       `SELECT * FROM acoustic_tracks WHERE album = ? ${cueClause} ORDER BY dynamic_range_db DESC LIMIT 6`,
     );
@@ -1748,12 +1760,8 @@ export class FileAudioIndexPort implements AudioIndexPort {
     let studioDurs = bundle.studioDurationsCache.get(fwk);
     if (!studioDurs) {
       const db = this.ensureDb(bundle);
-      const rows = db.prepare(`
-        SELECT duration_ms, title, album, relative_path
-        FROM acoustic_tracks
-        WHERE folded_work_key = ? AND is_cue_segment = 0 AND duration_ms >= 30000
-        LIMIT 32
-      `).all(fwk) as Array<{ duration_ms: number; title: string; album: string | null; relative_path: string }>;
+      const query = bundle.studioDurationQuery ??= db.prepare(STUDIO_DURATION_SQL);
+      const rows = query.all(fwk) as Array<{ duration_ms: number; title: string; album: string | null; relative_path: string }>;
       const list: number[] = [];
       for (const r of rows) {
         if (nonStudioRe.test(`${r.title} ${r.album ?? ''} ${r.relative_path}`)) continue;

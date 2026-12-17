@@ -44,13 +44,14 @@ import LocalMusicHubView from './components/views/LocalMusicHubView.vue'
 import LibraryGovernanceView from './components/views/LibraryGovernanceView.vue'
 import RoonHubView from './components/views/RoonHubView.vue'
 import NeteaseHubView from './components/views/NeteaseHubView.vue'
+import { daily35PlayItems, daily35QueuePreview, type Daily35PlayRequest, type Daily35QueueBinding } from './composables/application/daily35Radar.js'
 import { useMousaDaily35 } from './composables/application/useMousaDaily35.js'
 import { manualCorrections, correctionsKey } from './manual-corrections.js'
 import { useLibraryGovernance } from './composables/application/useLibraryGovernance.js'
 import { useBackgroundEngines } from './composables/useBackgroundEngines.js'
 import { useSmartPlaylist } from './composables/useSmartPlaylist.js'
 import SmartPlaylistDraftCard from './components/catalog/SmartPlaylistDraftCard.vue'
-import { mousaHeartKey, trackSummaryToHeartInput } from './mousa-heart-context.js'
+import { mousaHeartKey, sanitizeHeartArtworkUrl, trackSummaryToHeartInput } from './mousa-heart-context.js'
 import { karaokeLauncherKey, type KaraokeTrackLaunchInput } from './karaoke-context.js'
 import { createMousaArtworkResolver, mousaArtworkKey } from './mousa-artwork-context.js'
 import SettingsView from './components/settings/SettingsView.vue'
@@ -91,6 +92,7 @@ import type { SidebarSource } from './components/navigation.js'
 import { createZoneRefreshCoordinator, resolveZoneLifecycleStatus } from './zone-lifecycle.js'
 import { usePlaybackSession, type RoonPlaybackContext } from './composables/application/usePlaybackSession.js'
 import {
+  createMousaQueueCoordinator,
   dispatchMousaRecordingAction,
   playAllMousaRecordingsOrchestrated,
   type MousaPlaybackQueueDeps,
@@ -196,10 +198,10 @@ const {
   refreshPlayback, selectLocalLyricsMatch, revokeLocalLyricsMatch,
   toggleTrackLike, playTrack, playRoonLibraryTrack, queueRoonLibraryTrack,
   appendTrack, insertTrackNext, replaceAndPlayCollection, appendCollection,
-  invalidateCollectionOperation, playQueueItem, editQueueEntry, togglePlayback, stopPlayback,
-  nextTrack, previousTrack, toggleShuffle, cycleRepeatMode, seekPlayback, cancelRoonPlaybackPreparation, retryLastPlaybackAction,
+  invalidateCollectionOperation, editQueueEntry, togglePlayback, stopPlayback,
+  toggleShuffle, cycleRepeatMode, seekPlayback, cancelRoonPlaybackPreparation, retryLastPlaybackAction,
 } = playback
-const localLibrary = useLocalLibrary({ api: window.musicBridge, getSelectedZone: () => selectedZone.value, play: request => playback.playLocalLibrarySelection(request), readPlayReceipt: request => playback.readLocalLibraryPlayReceipt(request), getPlaybackSnapshot: () => playback.playbackState.value,
+const localLibrary = useLocalLibrary({ api: window.musicBridge, getSelectedZone: () => selectedZone.value, play: playLibraryWithFeedback, readPlayReceipt: request => playback.readLocalLibraryPlayReceipt(request), getPlaybackSnapshot: () => playback.playbackState.value,
   getDisplayedPlaybackItem: id => {
     if (currentView.value !== 'local-library' || localLibraryViewMode.value !== 'albums') return null
     const page = albumBrowser.snapshot.value
@@ -1013,6 +1015,8 @@ const netease = useNeteaseLibrary({
     search.invalidateAccountScope()
     playback.invalidateCollectionOperation()
     recentTracks.value = []
+    cancelMousaQueueWork()
+    dailyQueue.value = null
     mousaDaily35.resetOnAccountChange()
   },
   onError: recordActionError,
@@ -1320,6 +1324,7 @@ async function playCatalogItem(item: CatalogItem, action: LocalPlayAction = 'PLA
         asset_id: selected.asset.id, expected_asset_revision: selected.asset.fileRevision, target: { ...target }, action,
         ...(action === 'PLAY_NOW' && context ? { context: { ...context } } : {}) }
       if (action === 'PLAY_NOW') catalogPlaybackRecovery.begin(original)
+      const epoch = action === 'PLAY_NOW' ? cancelMousaQueueWork() : localChannelQueueGeneration
       const request: ArtistCatalogPlayRequest | undefined = context ? { requestId: original.request_id, context, startTrackId: selected.track.id, target: { ...target }, action } : undefined
       let result: import('@music-bridge/contracts').LocalPlayAccepted | import('@music-bridge/contracts').LocalSourceUnsupported
       try { result = action === 'PLAY_NOW' && request ? await playback.playLocalCatalogSelection(request) : await playback.playLocalLibrarySelection(original) }
@@ -1327,7 +1332,10 @@ async function playCatalogItem(item: CatalogItem, action: LocalPlayAction = 'PLA
       if (action === 'PLAY_NOW') catalogPlaybackRecovery.accept(result, original)
       if (result.status === 'unsupported') { showToast('当前播放目标暂不支持此本地来源。'); return }
       if (action === 'PLAY_NOW') {
-        if (current()) enterNowPlaying()
+        if (current() && epoch === localChannelQueueGeneration) {
+          mousaDaily35.listening.acceptLibrary(playbackState.value, original)
+          enterNowPlaying()
+        }
       } else showToast(action === 'APPEND_MB_QUEUE' ? '已加入播放队列' : '已加入下一首播放')
     }
   } catch (error) { if (current()) recordActionError(error) }
@@ -1715,12 +1723,12 @@ async function playSmartPlaylistDraftTracks(tracks: readonly import('@music-brid
       ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
     }],
   }))
-  await playAllMousaRecordings(recordings, 'daily35', false)
+  await playAllMousaRecordings(recordings, 'library', false)
 }
 async function playFacetTracksFromHub(tracks: readonly import('@music-bridge/contracts').LibraryGovernanceFacetTrackItem[]): Promise<void> {
   if (!desktopReadReady.value || !tracks.length) return
   const recordings: import('@music-bridge/contracts').MousaRecordingSummary[] = tracks.map(tr => ({
-    recordingId: `local:${tr.trackId}`,
+    recordingId: `local-track:${tr.trackId}`,
     workKey: `local:${tr.trackId}`,
     title: tr.title,
     artists: [tr.artist],
@@ -1739,7 +1747,7 @@ async function playFacetTracksFromHub(tracks: readonly import('@music-bridge/con
       ...(tr.audioFormat ? { audioFormat: tr.audioFormat } : {}),
     }],
   }))
-  await playAllMousaRecordings(recordings, 'daily35', false)
+  await playAllMousaRecordings(recordings, 'library', false)
 }
 const libraryGovernance = useLibraryGovernance({
   api: window.musicBridge.libraryGovernance,
@@ -1844,7 +1852,15 @@ provide(karaokeLauncherKey, {
   },
 })
 
+const currentMousaHeartInput: typeof trackSummaryToHeartInput = (track, hint) => {
+  const input = trackSummaryToHeartInput(track, hint)
+  const selected = mousaDaily35.listening.current(playbackState.value)
+  if (hint !== 'local_file' || !selected?.sourceEntityId || track.id !== selected.trackId) return input
+  return { ...input, recordingId: selected.recordingId, sourceEntityId: selected.sourceEntityId, isCueSegment: true }
+}
+
 provide(mousaHeartKey, {
+  currentHeartInput: currentMousaHeartInput,
   isHearted: probe => mousaDaily35.isHearted(probe),
   isPending: probe => mousaDaily35.isPending(probe),
   async toggleHeart(input) {
@@ -1922,61 +1938,103 @@ watch(() => mousaDaily35.heartsQuery.value, () => {
   }, 220)
 })
 
-watch(
-  () => playbackState.value,
-  snapshot => {
-    if (!snapshot) return
-    if (snapshot.state === 'playing' && snapshot.positionMs > 0) {
-      mousaDaily35.observePlaybackProgress(snapshot.positionMs, snapshot.currentTrack?.durationMs)
-    }
-    if (snapshot.lastIssue?.code === 'ROON_TIMEOUT') {
-      mousaDaily35.recordSystemInterrupt('roon_timeout')
-    }
-  },
-)
+watch(playbackState, snapshot => mousaDaily35.listening.observe(snapshot))
 
-let mousaMixedQueueGeneration = 0
+const mixedQueue = createMousaQueueCoordinator()
+const dailyQueue = ref<Daily35QueueBinding | null>(null)
+const dailyNext = computed(() => daily35QueuePreview(
+  mousaDaily35.daily35Issue.value, dailyQueue.value, playbackState.value,
+))
+let localChannelQueueGeneration = 0
 
-function createMousaPlaybackDeps(manual=false): MousaPlaybackQueueDeps {
-  const generation=mousaMixedQueueGeneration
+function cancelMousaQueueWork() {
+  mixedQueue.cancel()
+  return ++localChannelQueueGeneration
+}
+
+async function playLibraryWithFeedback(request: LocalPlayRequest) {
+  const epoch = request.action === 'PLAY_NOW' ? cancelMousaQueueWork() : localChannelQueueGeneration
+  const receipt = await playback.playLocalLibrarySelection(request)
+  if (receipt.status === 'accepted' && epoch === localChannelQueueGeneration) {
+    mousaDaily35.listening.acceptLibrary(playbackState.value, request)
+  }
+  return receipt
+}
+
+function nextTrack() {
+  mousaDaily35.listening.markNavigation()
+  return playback.nextTrack()
+}
+
+function previousTrack() {
+  mousaDaily35.listening.markNavigation()
+  return playback.previousTrack()
+}
+
+function playQueueItem(item: localWorkbenchDto.PlaybackQueueItem, index: number) {
+  mousaDaily35.listening.markNavigation(item.entryId)
+  return playback.playQueueItem(item, index)
+}
+
+function createMousaPlaybackDeps(current: () => boolean, request?: Daily35PlayRequest): MousaPlaybackQueueDeps {
+  let queueId: string | undefined
+  const isStillCurrent = () => current() && (!queueId || queueId === playbackState.value?.queue.queueId)
   return {
     getLocalLibraryPlaybackTarget: () => window.musicBridge.getLocalLibraryPlaybackTarget(),
     getLocalLibraryTrackDetail: (trackId: string) => window.musicBridge.getLocalLibraryTrackDetail(trackId),
     playLocalLibrarySelection: (req: LocalPlayRequest) => playback.playLocalLibrarySelection(req),
     playNeteaseTrack: (track: TrackSummary) => playTrack(track),
     appendNeteaseTrackSilent: (track: TrackSummary) => playback.appendTrack(track, undefined, { silent: true }),
-    beginPlaybackSession: (input) => { if (generation===mousaMixedQueueGeneration) mousaDaily35.beginPlaybackSession(input, manual) },
+    isStillCurrent,
+    beginPlaybackSession: input => {
+      if (!isStillCurrent()) return
+      queueId = playbackState.value?.queue.queueId
+      mousaDaily35.listening.accept(playbackState.value, input, 'play')
+      dailyQueue.value = queueId && request ? {
+        queueId, issueId: request.issue.issueId, revision: request.issue.revision,
+        accountDomain: request.issue.accountDomain, group: request.group, shuffled: request.shuffle,
+      } : null
+    },
+    rememberAppendedEntry: input => {
+      if (isStillCurrent()) mousaDaily35.listening.accept(playbackState.value, input, 'append')
+    },
     showToast: (message: string) => showToast(message),
     recordActionError: (error: unknown) => recordActionError(error),
   }
 }
 
-async function playMousaRecording(
-  recording: MousaRecordingSummary,
-  context: { origin: 'daily35' | 'heart-playlist'; issueId?: string; slotIndex?: number },
-): Promise<void> {
-  mousaMixedQueueGeneration += 1
-  await dispatchMousaRecordingAction(recording, 'PLAY_NOW', context, createMousaPlaybackDeps(true))
-}
-
-async function playMousaDaily35Item(item: MousaDaily35Item): Promise<void> {
-  await playMousaRecording(item.recording, {
-    origin: 'daily35',
-    ...(mousaDaily35.daily35Issue.value?.issueId ? { issueId: mousaDaily35.daily35Issue.value.issueId } : {}),
-    slotIndex: item.slotIndex,
+async function playMousaRecording(recording: MousaRecordingSummary): Promise<void> {
+  ++localChannelQueueGeneration
+  await mixedQueue.replace(async current => {
+    await dispatchMousaRecordingAction(recording, 'PLAY_NOW', {
+      origin: 'heart-playlist', selectionMode: 'direct',
+    }, createMousaPlaybackDeps(current))
   })
 }
 
-let localChannelQueueGeneration = 0
+async function playMousaDaily35(request: Daily35PlayRequest): Promise<void> {
+  const items = daily35PlayItems(mousaDaily35.daily35Issue.value, request)
+  if (!items.length) return
+  ++localChannelQueueGeneration
+  await mixedQueue.replace(async current => {
+    await playAllMousaRecordingsOrchestrated(
+      items.map(item => item.recording), 'daily35', request.shuffle, createMousaPlaybackDeps(current, request),
+      { issueId: request.issue.issueId, dailyItems: items, directStart: !!request.start },
+    )
+  })
+}
 
 async function sendLocalChannelTrackAction(
   item: MousaLocalChannelTrackItem,
   action: 'PLAY_NOW' | 'APPEND_MB_QUEUE',
+  direct = false,
 ): Promise<boolean> {
+  const epoch = localChannelQueueGeneration
   const [detail, target] = await Promise.all([
     window.musicBridge.getLocalLibraryTrackDetail(item.localTrackId),
     window.musicBridge.getLocalLibraryPlaybackTarget(),
   ])
+  if (epoch !== localChannelQueueGeneration) return false
   if (!target || !localWorkbenchDto.isLocalPlayTarget(target)) {
     if (action === 'PLAY_NOW') {
       showToast('请先在顶部或设置中选择可用的 Roon 播放区域，再播放本地无损录音。')
@@ -1996,21 +2054,22 @@ async function sendLocalChannelTrackAction(
     target: { ...target },
     action,
   }
-  if (action === 'PLAY_NOW') {
-    mousaDaily35.beginPlaybackSession({
-      recordingId: item.recording.recordingId,
-      origin: 'library',
-      ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
-    })
-  }
-  await playback.playLocalLibrarySelection(req)
+  const result = await playback.playLocalLibrarySelection(req)
+  if (result.status !== 'accepted' || epoch !== localChannelQueueGeneration) return false
+  mousaDaily35.listening.accept(playbackState.value, {
+    recordingId: item.recording.recordingId,
+    trackId: req.local_track_id,
+    origin: 'library',
+    selectionMode: direct ? 'direct' : 'automatic',
+    ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
+  }, action === 'PLAY_NOW' ? 'play' : 'append')
   return true
 }
 
 async function playLocalChannelItem(item: MousaLocalChannelTrackItem): Promise<void> {
-  localChannelQueueGeneration += 1
+  cancelMousaQueueWork()
   try {
-    await sendLocalChannelTrackAction(item, 'PLAY_NOW')
+    await sendLocalChannelTrackAction(item, 'PLAY_NOW', true)
   } catch (error) {
     recordActionError(error)
   }
@@ -2037,7 +2096,7 @@ async function playAllLocalChannelItems(shuffle: boolean): Promise<void> {
       list[j] = tmp
     }
   }
-  const gen = ++localChannelQueueGeneration
+  const gen = cancelMousaQueueWork()
   try {
     const started = await sendLocalChannelTrackAction(list[0]!, 'PLAY_NOW')
     if (!started || gen !== localChannelQueueGeneration) return
@@ -2104,12 +2163,12 @@ async function playDaily35FromHub(): Promise<void> {
   if (!mousaDaily35.daily35Issue.value?.items.length) {
     await mousaDaily35.loadDaily35()
   }
-  const items = mousaDaily35.daily35Issue.value?.items ?? []
-  if (!items.length) {
+  const issue = mousaDaily35.daily35Issue.value
+  if (!issue?.items.length) {
     navigateCatalogSource({ type: 'mousa-daily35' })
     return
   }
-  await playAllMousaRecordings(items.map(i => i.recording), 'daily35', false)
+  await playMousaDaily35({ issue, group: 'all', shuffle: false })
 }
 
 async function playHeartsFromHub(): Promise<void> {
@@ -2127,32 +2186,29 @@ async function playHeartsFromHub(): Promise<void> {
 
 async function playAllMousaRecordings(
   recordings: readonly MousaRecordingSummary[],
-  origin: 'daily35' | 'heart-playlist',
+  origin: 'heart-playlist' | 'library',
   shuffle: boolean,
 ): Promise<void> {
   if (!recordings.length) return
-  const gen = ++mousaMixedQueueGeneration
-  await playAllMousaRecordingsOrchestrated(
-    recordings,
-    origin,
-    shuffle,
-    createMousaPlaybackDeps(),
-    {
-      ...(origin === 'daily35' && mousaDaily35.daily35Issue.value?.issueId
-        ? { issueId: mousaDaily35.daily35Issue.value.issueId }
-        : {}),
-      isStillCurrent: () => gen === mousaMixedQueueGeneration,
-    },
-  )
+  ++localChannelQueueGeneration
+  await mixedQueue.replace(async current => {
+    await playAllMousaRecordingsOrchestrated(
+      recordings, origin, shuffle, createMousaPlaybackDeps(current),
+    )
+  })
 }
 
 async function toggleMousaDaily35Heart(item: MousaDaily35Item): Promise<void> {
-  const preferredSource = item.recording.sources.find(s => s.sourceKind === 'netease')
-    ?? item.recording.sources.find(s => s.sourceKind === 'local')
+  const preferredSource = item.recording.sources.find(s => s.sourceKind === 'local' && s.playable && !s.isCueSegment)
+    ?? item.recording.sources.find(s => s.sourceKind === 'local' && s.playable)
+    ?? item.recording.sources.find(s => s.sourceKind === 'netease' && s.playable)
     ?? item.recording.sources[0]
   if (!preferredSource) return
   const versionLabel = item.recording.versionMarkers.join(' ')
+  const artworkUrl = sanitizeHeartArtworkUrl(item.recording.artworkUrl)
   await mousaDaily35.toggleHeart({
+    recordingId: item.recording.recordingId,
+    ...(preferredSource.isCueSegment ? { isCueSegment: true } : {}),
     sourceKind: preferredSource.sourceKind,
     sourceEntityId: preferredSource.sourceEntityId,
     entityLevel: 'track',
@@ -2162,7 +2218,7 @@ async function toggleMousaDaily35Heart(item: MousaDaily35Item): Promise<void> {
     artists: [...item.recording.artists],
     ...(item.recording.album ? { album: item.recording.album } : {}),
     ...(item.recording.durationMs ? { durationMs: item.recording.durationMs } : {}),
-    ...(item.recording.artworkUrl ? { artworkUrl: item.recording.artworkUrl } : {}),
+    ...(artworkUrl ? { artworkUrl } : {}),
     ...(versionLabel ? { version: versionLabel } : {}),
   })
 }
@@ -2325,7 +2381,7 @@ function onGlobalShortcut(event: KeyboardEvent): void {
   if (event.shiftKey && key === 'h') {
     if (currentTrack.value) {
       event.preventDefault()
-      const input = trackSummaryToHeartInput(currentTrack.value, playbackSource.value)
+      const input = currentMousaHeartInput(currentTrack.value, playbackSource.value)
       void mousaDaily35.toggleTrackHeart(input)
         .then(liked => {
           if (liked !== undefined) {
@@ -2764,7 +2820,7 @@ onUnmounted(() => {
           @update:query="mousaDaily35.heartsQuery.value = $event"
           @sync="mousaDaily35.syncHearts()"
           @open-daily35="navigateSource({ type: 'mousa-daily35' })"
-          @play="playMousaRecording($event, { origin: 'heart-playlist' })"
+          @play="playMousaRecording"
           @play-all="playAllMousaRecordings(mousaDaily35.heartsPage.value.items.map(i => i.recording), 'heart-playlist', $event)"
           @open-album="openRecordingAlbum"
           @unheart-source="unheartMousaSource"
@@ -2775,6 +2831,7 @@ onUnmounted(() => {
           @visible="mousaDaily35.observeVisibleRecording"
           v-else-if="currentView === 'mousa-daily35'"
           :issue="mousaDaily35.daily35Issue.value"
+          :queue-preview="dailyNext"
           :profile="mousaDaily35.profileSummary.value"
           :loading="mousaDaily35.daily35Loading.value"
           :error="mousaDaily35.daily35Error.value"
@@ -2785,8 +2842,7 @@ onUnmounted(() => {
           @open-hearts="navigateSource({ type: 'mousa-hearts' })"
           @open-netease-daily="navigate('daily-recommendations')"
           @toggle-audition-mode="mousaDaily35.setAuditionExcludeMode($event)"
-          @play="playMousaDaily35Item"
-          @play-all="playAllMousaRecordings((mousaDaily35.daily35Issue.value?.items ?? []).map(i => i.recording), 'daily35', $event)"
+          @play="playMousaDaily35"
           @toggle-heart="toggleMousaDaily35Heart"
           @open-album="openRecordingAlbum"
           @dislike="(recording, slotIndex) => mousaDaily35.dislikeRecording(recording, slotIndex)"

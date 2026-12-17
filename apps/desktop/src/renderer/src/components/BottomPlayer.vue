@@ -67,7 +67,7 @@ const currentHeartInput = computed(() => {
     : props.playbackState?.source === 'roon'
       ? 'roon'
       : 'netease'
-  return trackSummaryToHeartInput(props.currentTrack, hint)
+  return mousaHeart?.currentHeartInput?.(props.currentTrack, hint) ?? trackSummaryToHeartInput(props.currentTrack, hint)
 })
 
 const currentTrackHearted = computed(() => {

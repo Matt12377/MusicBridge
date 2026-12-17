@@ -15,7 +15,14 @@ export type MousaRecordingLanguage = (typeof MOUSA_RECORDING_LANGUAGES)[number];
 export const MOUSA_DAILY35_SLOT_TIERS = ['core', 'adjacent', 'explore'] as const;
 export type MousaDaily35SlotTier = (typeof MOUSA_DAILY35_SLOT_TIERS)[number];
 
+export const MOUSA_RADAR_KINDS = [
+  'heart_return', 'repeat', 'rediscovery', 'match', 'artist_deep', 'adjacent', 'explore',
+] as const;
+export type MousaRadarKind = (typeof MOUSA_RADAR_KINDS)[number];
+export type MousaFamiliarity = 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard' | 'hearted';
+
 export const MOUSA_DAILY35_RECALL_CHANNELS = [
+  'personal-return',
   'audio-neighbor',
   'acoustic-genre',
   'album-label-sibling',
@@ -323,7 +330,8 @@ export interface MousaDaily35Item {
   activeHeartSources: readonly MousaHeartSourceKind[];
   replacedCount: number;
   evidenceTags?: readonly string[];
-  familiarity?: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard';
+  familiarity?: MousaFamiliarity;
+  radarKind?: MousaRadarKind;
   canonicalRecordingId?: string;
   isBackupReplacement?: boolean;
   analysisState?: 'current' | 'metadata_only';
@@ -345,6 +353,7 @@ export interface MousaDaily35Issue {
   familiarityCounts?: {
     unheard: number;
     heardUnhearted: number;
+    hearted?: number;
   };
   tierCounts: {
     core: number;
@@ -362,6 +371,8 @@ export interface MousaFeedbackEventInput {
   listenedMs?: number;
   trackDurationMs?: number;
   playbackOrigin?: MousaPlaybackOrigin;
+  /** 缺省为意图未知，不能推断为用户主动选择。 */
+  selectionMode?: 'direct' | 'automatic';
   excludeFromLearning?: boolean;
   interruptReason?: MousaInterruptReason;
   deviceId?: string;
@@ -593,7 +604,8 @@ function isDaily35Item(value: unknown): value is MousaDaily35Item {
     && Array.isArray(value.activeHeartSources) && value.activeHeartSources.every(isMousaHeartSourceKind)
     && typeof value.replacedCount === 'number' && Number.isSafeInteger(value.replacedCount) && value.replacedCount >= 0
     && (value.evidenceTags === undefined || (Array.isArray(value.evidenceTags) && value.evidenceTags.every(t => typeof t === 'string' && t.length <= 128)))
-    && (value.familiarity === undefined || value.familiarity === 'unheard_in_mousa' || value.familiarity === 'heard_unhearted' || value.familiarity === 'long_unheard')
+    && (value.familiarity === undefined || value.familiarity === 'unheard_in_mousa' || value.familiarity === 'heard_unhearted' || value.familiarity === 'long_unheard' || value.familiarity === 'hearted')
+    && (value.radarKind === undefined || (typeof value.radarKind === 'string' && (MOUSA_RADAR_KINDS as readonly string[]).includes(value.radarKind)))
     && isOptionalString(value.canonicalRecordingId, 160)
     && (value.isBackupReplacement === undefined || typeof value.isBackupReplacement === 'boolean')
     && (value.analysisState === undefined || value.analysisState === 'current' || value.analysisState === 'metadata_only');
@@ -613,7 +625,7 @@ function isDaily35Issue(value: unknown): value is MousaDaily35Issue {
     && isOptionalString(value.indexVersion, 128)
     && isOptionalString(value.policyVersion, 64)
     && (value.degradationReasons === undefined || (Array.isArray(value.degradationReasons) && value.degradationReasons.every(r => typeof r === 'string' && r.length <= 128)))
-    && (value.familiarityCounts === undefined || (isPlainRecord(value.familiarityCounts) && typeof value.familiarityCounts.unheard === 'number' && typeof value.familiarityCounts.heardUnhearted === 'number'))
+    && (value.familiarityCounts === undefined || (isPlainRecord(value.familiarityCounts) && typeof value.familiarityCounts.unheard === 'number' && typeof value.familiarityCounts.heardUnhearted === 'number' && isOptionalNonNegInt(value.familiarityCounts.hearted)))
     && isPlainRecord(value.tierCounts)
     && typeof value.tierCounts.core === 'number'
     && typeof value.tierCounts.adjacent === 'number'
@@ -629,6 +641,7 @@ export function isMousaFeedbackEventInput(value: unknown): value is MousaFeedbac
     && isOptionalNonNegInt(value.slotIndex)
     && isOptionalNonNegInt(value.listenedMs)
     && isOptionalNonNegInt(value.trackDurationMs)
+    && (value.selectionMode === undefined || value.selectionMode === 'direct' || value.selectionMode === 'automatic')
     && (value.playbackOrigin === undefined || isMousaPlaybackOrigin(value.playbackOrigin))
     && (value.excludeFromLearning === undefined || typeof value.excludeFromLearning === 'boolean')
     && (value.interruptReason === undefined || isMousaInterruptReason(value.interruptReason))

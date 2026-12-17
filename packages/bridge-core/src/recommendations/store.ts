@@ -1,3 +1,4 @@
+import { parseRadar, pinRecording, type ListeningMemory, type RadarResponse, type RadarStamp } from './radar.js';
 import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -43,6 +44,7 @@ export interface BackupCandidateRecord {
   reasonText: string;
   evidenceTags?: string[];
   score: number;
+  radar?: RadarStamp;
 }
 
 export interface StoredHeartSeed {
@@ -278,10 +280,16 @@ export class RecommendationsStore {
     `);
     this.ensureColumn('recording_identities', 'genre_meta_json', 'TEXT');
     this.ensureColumn('recording_sources', 'cue_segment_json', 'TEXT');
+    this.ensureColumn('recording_sources', 'source_album', 'TEXT');
     this.ensureColumn('daily35_issues', 'policy_version', 'TEXT');
     this.ensureColumn('daily35_issues', 'degradation_reasons_json', 'TEXT');
     this.ensureColumn('daily35_items', 'familiarity', 'TEXT');
     this.ensureColumn('daily35_items', 'analysis_state', 'TEXT');
+    this.ensureColumn('daily35_items', 'radar_json', 'TEXT');
+    this.ensureColumn('daily35_backup_pool', 'radar_json', 'TEXT');
+    this.ensureColumn('taste_events', 'selection_mode', 'TEXT');
+    this.ensureColumn('taste_events', 'source_key', 'TEXT');
+    this.ensureColumn('taste_events', 'radar_kind', 'TEXT');
     this.ensureColumn('taste_events', 'session_id', 'TEXT');
     this.ensureColumn('taste_events', 'canonical_recording_id', 'TEXT');
     this.ensureColumn('taste_events', 'is_backup_replacement', 'INTEGER');
@@ -824,8 +832,8 @@ export class RecommendationsStore {
       .prepare(`
         INSERT INTO recording_sources (
           recording_id, source_kind, source_entity_id, playable,
-          edition_label, audio_format, is_cue_segment, artwork_url, track_id, album_id, cue_segment_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          edition_label, audio_format, is_cue_segment, artwork_url, track_id, album_id, cue_segment_json, source_album, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(recording_id, source_kind, source_entity_id) DO UPDATE SET
           playable = excluded.playable,
           edition_label = COALESCE(excluded.edition_label, recording_sources.edition_label),
@@ -835,6 +843,7 @@ export class RecommendationsStore {
           track_id = COALESCE(excluded.track_id, recording_sources.track_id),
           album_id = COALESCE(excluded.album_id, recording_sources.album_id),
           cue_segment_json = COALESCE(excluded.cue_segment_json, recording_sources.cue_segment_json),
+          source_album = COALESCE(excluded.source_album, recording_sources.source_album),
           updated_at = excluded.updated_at
       `)
       .run(
@@ -849,10 +858,17 @@ export class RecommendationsStore {
         input.source.trackId ?? null,
         input.source.albumId ?? null,
         cueSegJson,
+        input.album ?? null,
         input.nowMs,
       );
 
     return this.getRecordingSummary(identity.recordingId)!;
+  }
+
+  albumForSource(recordingId: string, source: MousaRecordingSourceRef): string | undefined {
+    const row = this.db.prepare('SELECT source_album FROM recording_sources WHERE recording_id = ? AND source_kind = ? AND source_entity_id = ?')
+      .get(recordingId, source.sourceKind, source.sourceEntityId);
+    return typeof row?.source_album === 'string' ? row.source_album : undefined;
   }
 
   getRecordingSummary(recordingId: string): MousaRecordingSummary | null {
@@ -1438,7 +1454,7 @@ export class RecommendationsStore {
       .prepare(`
         SELECT slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
                recall_channels_json, reason_text, evidence_tags_json, replaced_count,
-               familiarity, analysis_state
+               familiarity, analysis_state, radar_json
         FROM daily35_items
         WHERE issue_id = ?
         ORDER BY slot_index ASC
@@ -1454,12 +1470,13 @@ export class RecommendationsStore {
         evidence_tags_json: string | null;
         replaced_count: number;
         familiarity: string | null;
+        radar_json: string | null;
         analysis_state: string | null;
       }>;
 
     const items: MousaDaily35Item[] = [];
     const tierCounts = { core: 0, adjacent: 0, explore: 0 };
-    const familiarityCounts = { unheard: 0, heardUnhearted: 0 };
+    const familiarityCounts = { unheard: 0, heardUnhearted: 0, hearted: 0 };
     for (const itemRow of itemRows) {
       const recording = this.getRecordingSummary(itemRow.recording_id);
       if (!recording) continue;
@@ -1467,11 +1484,13 @@ export class RecommendationsStore {
       const tier = itemRow.slot_tier as MousaDaily35SlotTier;
       tierCounts[tier] += 1;
       const evidenceTags = safeJsonParse<string[] | undefined>(itemRow.evidence_tags_json, undefined);
+      const radar = parseRadar(itemRow.radar_json);
       const familiarity =
-        itemRow.familiarity === 'unheard_in_mousa' || itemRow.familiarity === 'heard_unhearted' || itemRow.familiarity === 'long_unheard'
+        itemRow.familiarity === 'hearted' || itemRow.familiarity === 'unheard_in_mousa' || itemRow.familiarity === 'heard_unhearted' || itemRow.familiarity === 'long_unheard'
           ? itemRow.familiarity
           : undefined;
-      if (familiarity === 'unheard_in_mousa') familiarityCounts.unheard += 1;
+      if (familiarity === 'hearted') familiarityCounts.hearted += 1;
+      else if (familiarity === 'unheard_in_mousa') familiarityCounts.unheard += 1;
       else if (familiarity === 'heard_unhearted' || familiarity === 'long_unheard') familiarityCounts.heardUnhearted += 1;
       const analysisState =
         itemRow.analysis_state === 'current' || itemRow.analysis_state === 'metadata_only'
@@ -1479,7 +1498,8 @@ export class RecommendationsStore {
           : undefined;
       items.push({
         slotIndex: itemRow.slot_index,
-        recording,
+        recording: pinRecording(recording, radar),
+        ...(radar ? { radarKind: radar.radarKind } : {}),
         slotTier: tier,
         ...(itemRow.seed_recording_id ? { seedRecordingId: itemRow.seed_recording_id } : {}),
         ...(itemRow.seed_title ? { seedTitle: itemRow.seed_title } : {}),
@@ -1508,7 +1528,7 @@ export class RecommendationsStore {
       ...(row.index_version ? { indexVersion: row.index_version } : {}),
       ...(row.policy_version ? { policyVersion: row.policy_version } : {}),
       ...(degradationReasons?.length ? { degradationReasons } : {}),
-      ...(familiarityCounts.unheard + familiarityCounts.heardUnhearted > 0 ? { familiarityCounts } : {}),
+      ...(familiarityCounts.unheard + familiarityCounts.heardUnhearted + familiarityCounts.hearted > 0 ? { familiarityCounts } : {}),
       tierCounts,
       items,
     };
@@ -1522,12 +1542,15 @@ export class RecommendationsStore {
     const rows = this.db
       .prepare(`
         SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
-               recall_channels_json, reason_text, evidence_tags_json
+               recall_channels_json, reason_text, evidence_tags_json, radar_json
         FROM daily35_backup_pool
-        WHERE issue_id = ? AND consumed = 0
+        WHERE issue_id = ? AND consumed = 0 AND EXISTS (
+          SELECT 1 FROM daily35_issues WHERE daily35_issues.issue_id = daily35_backup_pool.issue_id AND account_domain = ?
+        )
         ORDER BY rank_order ASC
       `)
-      .all(issueId) as Array<{
+      .all(issueId, accountDomain) as Array<{
+        radar_json: string | null;
         rank_order: number;
         recording_id: string;
         slot_tier: string;
@@ -1543,10 +1566,13 @@ export class RecommendationsStore {
       if (!summary) continue;
       const heartState = this.getAggregatedHeartState(accountDomain, r.recording_id);
       const evidenceTags = r.evidence_tags_json ? safeJsonParse<string[]>(r.evidence_tags_json, []) : undefined;
+      const radar = parseRadar(r.radar_json);
       out.push({
         slotIndex: r.rank_order,
         slotTier: r.slot_tier as MousaDaily35SlotTier,
-        recording: summary,
+        recording: pinRecording(summary, radar),
+        ...(radar ? { radarKind: radar.radarKind, familiarity: radar.familiarity } : {}),
+        ...(radar?.analysisState ? { analysisState: radar.analysisState } : {}),
         ...(r.seed_recording_id ? { seedRecordingId: r.seed_recording_id } : {}),
         ...(r.seed_title ? { seedTitle: r.seed_title } : {}),
         recallChannels: safeJsonParse<MousaDaily35RecallChannel[]>(r.recall_channels_json, []),
@@ -1596,7 +1622,8 @@ export class RecommendationsStore {
       recallChannels: readonly MousaDaily35RecallChannel[];
       reasonText: string;
       evidenceTags?: readonly string[] | undefined;
-      familiarity?: 'unheard_in_mousa' | 'heard_unhearted' | 'long_unheard' | undefined;
+      familiarity?: MousaDaily35Item['familiarity'];
+      radar?: RadarStamp;
       analysisState?: 'current' | 'metadata_only' | undefined;
     }[];
     backupPool: readonly BackupCandidateRecord[];
@@ -1638,7 +1665,7 @@ export class RecommendationsStore {
             .prepare(`
               UPDATE daily35_issues
               SET time_zone = ?, revision = ?, status = ?, seed_count = ?, target_count = ?,
-                  index_version = ?, policy_version = ?, degradation_reasons_json = ?, updated_at = ?
+                  index_version = ?, policy_version = ?, degradation_reasons_json = ?, generated_at = ?, updated_at = ?
               WHERE issue_id = ?
             `)
             .run(
@@ -1650,6 +1677,7 @@ export class RecommendationsStore {
               input.indexVersion ?? null,
               input.policyVersion ?? null,
               degradationJson,
+              input.generatedAt,
               input.generatedAt,
               existing.issue_id,
             );
@@ -1687,8 +1715,8 @@ export class RecommendationsStore {
       const insertItem = this.db.prepare(`
         INSERT INTO daily35_items (
           issue_id, slot_index, recording_id, slot_tier, seed_recording_id, seed_title,
-          recall_channels_json, reason_text, evidence_tags_json, familiarity, analysis_state, replaced_count, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          recall_channels_json, reason_text, evidence_tags_json, familiarity, analysis_state, radar_json, replaced_count, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `);
       for (const item of input.items) {
         insertItem.run(
@@ -1703,6 +1731,7 @@ export class RecommendationsStore {
           item.evidenceTags ? JSON.stringify(item.evidenceTags) : null,
           item.familiarity ?? null,
           item.analysisState ?? null,
+          item.radar ? JSON.stringify(item.radar) : null,
           input.generatedAt,
         );
       }
@@ -1710,8 +1739,8 @@ export class RecommendationsStore {
       const insertBackup = this.db.prepare(`
         INSERT INTO daily35_backup_pool (
           issue_id, rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
-          recall_channels_json, reason_text, evidence_tags_json, score, consumed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+          recall_channels_json, reason_text, evidence_tags_json, score, radar_json, consumed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
       `);
       input.backupPool.forEach((candidate, idx) => {
         insertBackup.run(
@@ -1725,6 +1754,7 @@ export class RecommendationsStore {
           candidate.reasonText,
           candidate.evidenceTags ? JSON.stringify(candidate.evidenceTags) : null,
           candidate.score,
+          candidate.radar ? JSON.stringify(candidate.radar) : null,
         );
       });
 
@@ -1777,12 +1807,13 @@ export class RecommendationsStore {
         const backups = this.db
           .prepare(`
             SELECT rank_order, recording_id, slot_tier, seed_recording_id, seed_title,
-                   recall_channels_json, reason_text, evidence_tags_json
+                   recall_channels_json, reason_text, evidence_tags_json, radar_json
             FROM daily35_backup_pool
             WHERE issue_id = ? AND consumed = 0
             ORDER BY rank_order ASC
           `)
           .all(issueRow.issue_id) as Array<{
+            radar_json: string | null;
             rank_order: number;
             recording_id: string;
             slot_tier: string;
@@ -1799,6 +1830,7 @@ export class RecommendationsStore {
             ?? backups.find(b => !activeIds.has(b.recording_id) && !blockedIds.has(b.recording_id));
 
           if (pick) {
+            const radar = parseRadar(pick.radar_json);
             activeIds.add(pick.recording_id);
             this.db
               .prepare('UPDATE daily35_backup_pool SET consumed = 1 WHERE issue_id = ? AND rank_order = ?')
@@ -1808,17 +1840,21 @@ export class RecommendationsStore {
                 UPDATE daily35_items
                 SET recording_id = ?, slot_tier = ?, seed_recording_id = ?, seed_title = ?,
                     recall_channels_json = ?, reason_text = ?, evidence_tags_json = ?,
+                    radar_json = ?, familiarity = ?, analysis_state = ?,
                     replaced_count = replaced_count + 1, updated_at = ?
                 WHERE issue_id = ? AND slot_index = ?
               `)
               .run(
                 pick.recording_id,
-                slot.slot_tier,
+                pick.slot_tier,
                 pick.seed_recording_id,
                 pick.seed_title,
                 pick.recall_channels_json,
                 pick.reason_text,
                 pick.evidence_tags_json,
+                pick.radar_json,
+                radar?.familiarity ?? null,
+                radar?.analysisState ?? null,
                 input.nowMs,
                 issueRow.issue_id,
                 slot.slot_index,
@@ -1868,15 +1904,41 @@ export class RecommendationsStore {
    * 原子化写入单条反馈事件，并在同一 SQLite 事务内完成 dislike_recording 的屏蔽与日榜换槽。
    * 任何底层写库异常都会直接向上抛出并回滚，绝不伪装成幂等去重吞掉。
    */
+  private feedbackContext(input: {accountDomain: string; event: MousaFeedbackEventInput; localSourceKey?: string | undefined}) {
+    const {event, accountDomain} = input;
+    if (!event.issueId || event.slotIndex === undefined) return { sourceKey: input.localSourceKey, radarKind: undefined };
+    // 只信本人的实际发行版本。换批后的延迟反馈不能归给相同槽位的新歌。
+    const slot = this.db.prepare(`
+      SELECT i.radar_json FROM daily35_items i JOIN daily35_issues d USING(issue_id)
+      WHERE d.account_domain = ? AND i.issue_id = ? AND i.slot_index = ? AND i.recording_id = ?
+    `).get(accountDomain, event.issueId, event.slotIndex, event.recordingId);
+    // 候补不改原槽位。只有本成员、原槽位和本期候补三者同时吻合才可建立来源证据。
+    const backup = !slot && event.isBackupReplacement && event.canonicalRecordingId
+      ? this.db.prepare(`
+          SELECT b.radar_json FROM daily35_backup_pool b
+          JOIN daily35_issues d USING(issue_id) JOIN daily35_items i USING(issue_id)
+          WHERE d.account_domain = ? AND b.issue_id = ? AND i.slot_index = ?
+            AND i.recording_id = ? AND b.recording_id = ? AND b.consumed = 0
+        `).get(accountDomain, event.issueId, event.slotIndex, event.canonicalRecordingId, event.recordingId)
+      : undefined;
+    const radar = parseRadar((slot ?? backup)?.radar_json as string | null);
+    return { sourceKey: radar?.sourceKey, radarKind: radar?.radarKind };
+  }
+
   recordFeedbackAndApply(input: {
+    localSourceKey?: string | undefined;
     eventId: string;
     accountDomain: string;
     event: MousaFeedbackEventInput;
     recommendationDate: string;
     nowMs: number;
   }): { accepted: boolean; issue?: MousaDaily35Issue; replacedSlots: number[] } {
+    const {sourceKey, radarKind} = this.feedbackContext(input);
     const excludeFromLearning =
-      input.event.excludeFromLearning === true
+      input.event.playbackEndReason === 'playback_error'
+      || input.event.playbackEndReason === 'system_interrupt'
+      || input.event.interruptReason !== undefined
+      || input.event.excludeFromLearning === true
       || input.event.playbackOrigin === 'recording-workbench'
       || input.event.playbackOrigin === 'test-audition'
       || input.event.eventType === 'system_interrupt';
@@ -1893,8 +1955,8 @@ export class RecommendationsStore {
             event_id, account_domain, recording_id, issue_id, slot_index, event_type,
             listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
             interrupt_reason, device_id, idempotency_key, occurred_at,
-            session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            session_id, canonical_recording_id, is_backup_replacement, playback_end_reason, selection_mode, source_key, radar_kind
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           input.eventId,
@@ -1915,6 +1977,9 @@ export class RecommendationsStore {
           input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
           input.event.isBackupReplacement ? 1 : 0,
           input.event.playbackEndReason ?? null,
+          input.event.selectionMode ?? null,
+          sourceKey ?? null,
+          radarKind ?? null,
         );
       accepted = Number(result.changes) > 0;
 
@@ -1952,13 +2017,18 @@ export class RecommendationsStore {
   }
 
   recordFeedbackEvent(input: {
+    localSourceKey?: string | undefined;
     eventId: string;
     accountDomain: string;
     event: MousaFeedbackEventInput;
     nowMs: number;
   }): { accepted: boolean } {
+    const {sourceKey, radarKind} = this.feedbackContext(input);
     const excludeFromLearning =
-      input.event.excludeFromLearning === true
+      input.event.playbackEndReason === 'playback_error'
+      || input.event.playbackEndReason === 'system_interrupt'
+      || input.event.interruptReason !== undefined
+      || input.event.excludeFromLearning === true
       || input.event.playbackOrigin === 'recording-workbench'
       || input.event.playbackOrigin === 'test-audition'
       || input.event.eventType === 'system_interrupt';
@@ -1969,8 +2039,8 @@ export class RecommendationsStore {
           event_id, account_domain, recording_id, issue_id, slot_index, event_type,
           listened_ms, track_duration_ms, playback_origin, exclude_from_learning,
           interrupt_reason, device_id, idempotency_key, occurred_at,
-          session_id, canonical_recording_id, is_backup_replacement, playback_end_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          session_id, canonical_recording_id, is_backup_replacement, playback_end_reason, selection_mode, source_key, radar_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         input.eventId,
@@ -1991,6 +2061,9 @@ export class RecommendationsStore {
         input.event.canonicalRecordingId ? this.resolveCanonicalRecordingId(input.event.canonicalRecordingId) : null,
         input.event.isBackupReplacement ? 1 : 0,
         input.event.playbackEndReason ?? null,
+        input.event.selectionMode ?? null,
+        sourceKey ?? null,
+        radarKind ?? null,
       );
     return { accepted: Number(result.changes) > 0 };
   }
@@ -2010,13 +2083,21 @@ export class RecommendationsStore {
         FROM daily35_items i
         JOIN daily35_issues d ON d.issue_id = i.issue_id
         WHERE d.account_domain = ? AND d.generated_at >= ?
+        UNION
+        SELECT i.recording_id FROM daily35_issue_revision_slots i
+        JOIN daily35_issues d ON d.issue_id = i.issue_id
+        WHERE d.account_domain = ? AND i.archived_at >= ?
+        UNION
+        SELECT recording_id FROM taste_events
+        WHERE account_domain = ? AND occurred_at >= ? AND playback_origin = 'daily35'
+          AND event_type = 'impression' AND exclude_from_learning = 0
       `)
-      .all(accountDomain, cutoffMs) as Array<{ recording_id: string }>;
+      .all(accountDomain, cutoffMs, accountDomain, cutoffMs, accountDomain, cutoffMs) as Array<{ recording_id: string }>;
     return new Set(rows.map(r => r.recording_id));
   }
 
   /** 最近 14 天排除系统中断与录带/试音后的有效试听与回听统计 */
-  getRecentLearningActivity(accountDomain: string, cutoffMs: number): RecentActivityRecord[] {
+  getRecentLearningActivity(accountDomain: string, cutoffMs: number, nowMs = Date.now()): RecentActivityRecord[] {
     const rows = this.db
       .prepare(`
         SELECT e.recording_id, r.title, r.artists_json,
@@ -2027,13 +2108,15 @@ export class RecommendationsStore {
         JOIN recording_identities r ON r.recording_id = e.recording_id
         WHERE e.account_domain = ?
           AND e.exclude_from_learning = 0
-          AND e.occurred_at >= ?
-          AND e.event_type IN ('effective_listen', 'replay')
+          AND e.occurred_at BETWEEN ? AND ?
+          AND COALESCE(e.selection_mode,'') != 'automatic'
+          AND ((e.event_type = 'effective_listen' AND COALESCE(e.listened_ms,1)>0)
+            OR (e.event_type = 'replay' AND e.listened_ms>0))
         GROUP BY e.recording_id
         ORDER BY (replays * 2 + listens) DESC, last_at DESC
         LIMIT 40
       `)
-      .all(accountDomain, cutoffMs) as Array<{
+      .all(accountDomain, cutoffMs, nowMs) as Array<{
         recording_id: string;
         title: string;
         artists_json: string;
@@ -2053,19 +2136,22 @@ export class RecommendationsStore {
   }
 
   /** 带试听分母的语种偏好统计（忽略 exclude_from_learning=1 及 system_interrupt） */
-  getLanguageFeedbackStats(accountDomain: string): LanguageFeedbackStats[] {
+  getLanguageFeedbackStats(accountDomain: string, nowMs = Date.now()): LanguageFeedbackStats[] {
     const rows = this.db
       .prepare(`
         SELECT r.language,
                COUNT(DISTINCT CASE WHEN e.event_type IN ('effective_listen', 'replay', 'heart') THEN e.recording_id END) AS listened,
                COUNT(DISTINCT CASE WHEN e.event_type = 'heart' THEN e.recording_id END) AS hearted,
-               COUNT(DISTINCT CASE WHEN e.event_type = 'manual_skip' THEN e.recording_id END) AS skipped
+               COUNT(DISTINCT CASE WHEN e.event_type = 'manual_skip' AND e.listened_ms < 15000 THEN e.recording_id END) AS skipped
         FROM taste_events e
         JOIN recording_identities r ON r.recording_id = e.recording_id
-        WHERE e.account_domain = ? AND e.exclude_from_learning = 0
+        WHERE e.account_domain = ? AND e.exclude_from_learning = 0 AND e.occurred_at <= ?
+          AND (e.event_type NOT IN ('effective_listen','replay') OR
+            (COALESCE(e.selection_mode,'') != 'automatic' AND
+              (e.listened_ms > 0 OR (e.event_type='effective_listen' AND e.listened_ms IS NULL))))
         GROUP BY r.language
       `)
-      .all(accountDomain) as Array<{
+      .all(accountDomain,nowMs) as Array<{
         language: string;
         listened: number;
         hearted: number;
@@ -2081,7 +2167,7 @@ export class RecommendationsStore {
   }
 
   /** 细粒度行为反馈统计（区分完整听完/回听 vs 前 15 秒秒切，按艺人/流派聚合，严格排除 exclude_from_learning=1） */
-  getGranularFeedbackSignals(accountDomain: string, cutoffMs: number): {
+  getGranularFeedbackSignals(accountDomain: string, cutoffMs: number, nowMs = Date.now()): {
     artistFastSkips: Map<string, number>;
     genreFastSkips: Map<string, number>;
     genrePositiveListens: Map<string, number>;
@@ -2089,15 +2175,18 @@ export class RecommendationsStore {
   } {
     const rows = this.db
       .prepare(`
-        SELECT e.recording_id, r.primary_artist_key, r.genre_meta_json, e.event_type, e.listened_ms
+        SELECT e.recording_id, r.primary_artist_key, r.genre_meta_json, e.event_type, e.listened_ms, e.selection_mode
         FROM taste_events e
         JOIN recording_identities r ON r.recording_id = e.recording_id
         WHERE e.account_domain = ?
           AND e.exclude_from_learning = 0
-          AND e.occurred_at >= ?
-          AND e.event_type IN ('manual_skip', 'effective_listen', 'replay', 'heart')
+          AND e.occurred_at BETWEEN ? AND ?
+          AND (e.event_type IN ('manual_skip','heart')
+            OR (e.event_type = 'effective_listen' AND COALESCE(e.listened_ms,1)>0)
+            OR (e.event_type = 'replay' AND e.listened_ms>0))
       `)
-      .all(accountDomain, cutoffMs) as Array<{
+      .all(accountDomain, cutoffMs, nowMs) as Array<{
+        selection_mode: string | null;
         recording_id: string;
         primary_artist_key: string;
         genre_meta_json: string | null;
@@ -2120,7 +2209,7 @@ export class RecommendationsStore {
         artistFastSkips.set(r.primary_artist_key, (artistFastSkips.get(r.primary_artist_key) ?? 0) + 1);
         if (genre) genreFastSkips.set(genre, (genreFastSkips.get(genre) ?? 0) + 1);
       } else if (r.event_type === 'effective_listen' || r.event_type === 'replay' || r.event_type === 'heart') {
-        const w = r.event_type === 'replay' ? 2 : r.event_type === 'heart' ? 1.5 : 1;
+        const w = r.event_type === 'heart' ? 1.5 : r.selection_mode === 'automatic' ? 0.3 : r.event_type === 'replay' ? 2 : 1;
         if (genre) genrePositiveListens.set(genre, (genrePositiveListens.get(genre) ?? 0) + w);
       }
     }
@@ -2128,49 +2217,112 @@ export class RecommendationsStore {
     return { artistFastSkips, genreFastSkips, genrePositiveListens, recordingFastSkips };
   }
 
-  /** 返回当前成员在 Mousa 中有过有效收听或回听记录的录音及其最近收听时间（用于熟悉度独立控制）。 */
-  getHeardRecordingsMap(accountDomain: string): Map<string, { lastHeardAt: number; count: number }> {
-    const rows = this.db
-      .prepare(`
-        SELECT recording_id, MAX(occurred_at) AS last_at, COUNT(*) AS cnt
-        FROM taste_events
-        WHERE account_domain = ?
-          AND exclude_from_learning = 0
-          AND event_type IN ('effective_listen', 'replay')
-        GROUP BY recording_id
-      `)
-      .all(accountDomain) as Array<{ recording_id: string; last_at: number; cnt: number }>;
-    const map = new Map<string, { lastHeardAt: number; count: number }>();
-    for (const r of rows) {
-      map.set(r.recording_id, { lastHeardAt: r.last_at, count: r.cnt });
+  /** 一次有效播放只计一次。旧版在起播时发出的 replay 不能单独证明实际听过。 */
+  getListeningMemory(accountDomain: string, nowMs: number, timeZone = 'Asia/Shanghai'): Map<string, ListeningMemory> {
+    const rows = this.db.prepare(`
+      SELECT recording_id, occurred_at, selection_mode, playback_origin, source_key, event_type, session_id
+      FROM taste_events
+      WHERE account_domain = ? AND exclude_from_learning = 0 AND occurred_at <= ?
+        AND ((event_type = 'effective_listen' AND COALESCE(listened_ms,1)>0) OR (event_type = 'replay' AND listened_ms > 0))
+      ORDER BY occurred_at DESC, rowid DESC
+    `).iterate(accountDomain, nowMs);
+    const result = new Map<string, ListeningMemory>();
+    const calendar = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const dayMs = 86_400_000;
+    const latest = new Map<string, { day?: string; directDay?: string; previous?: number; session?: string; type?: string }>();
+    for (const row of rows) {
+      const id = row.recording_id as string;
+      const time = row.occurred_at as number;
+      const age = (nowMs-time)/dayMs;
+      const state = latest.get(id) ?? {};
+      const session = row.session_id as string | null;
+      if (state.previous !== undefined && state.type !== row.event_type && session &&
+          session === state.session && state.previous-time < 90_000) continue;
+      state.previous = time;
+      state.type = row.event_type as string;
+      if (session) state.session = session;
+      else delete state.session;
+      const date = calendar.format(time);
+      let m = result.get(id);
+      if (!m) {
+        m = { lastHeardAt: time, count: 0, days: 0, directDays: 0, directMonth: 0, week: 0, month: 0, halfYear: 0,
+          ...(typeof row.source_key === 'string' ? {latestSource: row.source_key} : {}) };
+        result.set(id, m);
+      }
+      m.count++;
+      if (date !== state.day) {
+        state.day = date;
+        m.days++;
+        if (age < 7) m.week++;
+        if (age < 30) m.month++;
+        if (age < 180) m.halfYear++;
+      }
+      if (row.selection_mode === 'direct' && date !== state.directDay) {
+        state.directDay = date;
+        m.directDays++;
+        if (age < 30) m.directMonth++;
+      }
+      latest.set(id, state);
     }
-    return map;
+    return result;
+  }
+
+  getHeardRecordingsMap(accountDomain: string, nowMs = Date.now()): Map<string, { lastHeardAt: number; count: number }> {
+    return this.getListeningMemory(accountDomain, nowMs);
+  }
+
+  /** 近月重温和探索分别评价；同首歌只用一次明确反馈，后台曝光和未播放不进入分母。 */
+  getRadarResponse(accountDomain: string, nowMs: number): RadarResponse {
+    const response: RadarResponse = { familiarAccepted:0, familiarSkipped:0, exploreAccepted:0, exploreSkipped:0 };
+    const rows = this.db.prepare(`
+      SELECT recording_id, radar_kind, event_type FROM taste_events
+      WHERE account_domain = ? AND exclude_from_learning = 0 AND occurred_at BETWEEN ? AND ?
+        AND radar_kind IN ('heart_return','rediscovery','repeat','explore')
+        AND (event_type IN ('heart','dislike_recording')
+          OR (event_type = 'manual_skip' AND listened_ms < 15000)
+          OR (event_type IN ('effective_listen','replay') AND selection_mode = 'direct' AND listened_ms > 0))
+      ORDER BY occurred_at DESC, rowid DESC
+    `).iterate(accountDomain, nowMs-30*86_400_000, nowMs);
+    const seen = new Set<string>();
+    for (const r of rows) {
+      if (seen.has(r.recording_id as string)) continue;
+      seen.add(r.recording_id as string);
+      const skipped = r.event_type === 'manual_skip' || r.event_type === 'dislike_recording';
+      if (r.radar_kind === 'explore') {
+        if (skipped) response.exploreSkipped++; else response.exploreAccepted++;
+      } else if (skipped) response.familiarSkipped++; else response.familiarAccepted++;
+    }
+    return response;
   }
 
   /** 返回当前成员按时间排序的有意义听歌事件（严格按成员隔离，用于个人属性偏好与私人共同收听关系计算）。 */
-  getPersonalBehaviorEvents(accountDomain: string, cutoffMs: number, limit = 2000): Array<{
+  getPersonalBehaviorEvents(accountDomain: string, cutoffMs: number, limit = 2000, nowMs = Date.now()): Array<{
     recordingId: string;
     eventType: string;
     playbackOrigin: string;
+    selectionMode?: 'direct' | 'automatic';
     listenedMs: number | null;
     occurredAt: number;
     sessionId: string | null;
   }> {
     const rows = this.db
       .prepare(`
-        SELECT recording_id, event_type, playback_origin, listened_ms, occurred_at, session_id
+        SELECT recording_id, event_type, playback_origin, selection_mode, listened_ms, occurred_at, session_id
         FROM taste_events
         WHERE account_domain = ?
           AND exclude_from_learning = 0
-          AND occurred_at >= ?
-          AND event_type IN ('effective_listen', 'replay', 'heart', 'manual_skip', 'play_start')
+          AND occurred_at BETWEEN ? AND ?
+          AND (event_type IN ('heart','manual_skip','play_start')
+            OR (event_type='effective_listen' AND COALESCE(listened_ms,1)>0)
+            OR (event_type='replay' AND listened_ms>0))
         ORDER BY occurred_at DESC, rowid DESC
         LIMIT ?
       `)
-      .all(accountDomain, cutoffMs, limit) as Array<{
+      .all(accountDomain, cutoffMs, nowMs, limit) as Array<{
         recording_id: string;
         event_type: string;
         playback_origin: string;
+        selection_mode: 'direct' | 'automatic' | null;
         listened_ms: number | null;
         occurred_at: number;
         session_id: string | null;
@@ -2180,6 +2332,7 @@ export class RecommendationsStore {
       recordingId: r.recording_id,
       eventType: r.event_type,
       playbackOrigin: r.playback_origin,
+      ...(r.selection_mode ? { selectionMode: r.selection_mode } : {}),
       listenedMs: r.listened_ms,
       occurredAt: r.occurred_at,
       sessionId: r.session_id,
@@ -2191,6 +2344,7 @@ export class RecommendationsStore {
     indexVersion?: string,
     topGenres?: readonly { genre: string; weight: number }[],
     indexStats?: { trackCount: number; cueTrackCount: number } | null,
+    nowMs = Date.now(),
   ): MousaTasteProfileSummary {
     const heartCounts = this.db
       .prepare(`
@@ -2212,12 +2366,14 @@ export class RecommendationsStore {
       this.db
         .prepare(`
           SELECT COUNT(*) AS cnt FROM taste_events
-          WHERE account_domain = ? AND exclude_from_learning = 0 AND event_type IN ('effective_listen', 'replay')
+          WHERE account_domain = ? AND exclude_from_learning = 0 AND occurred_at <= ?
+            AND ((event_type='effective_listen' AND COALESCE(listened_ms,1)>0)
+              OR (event_type='replay' AND listened_ms>0))
         `)
-        .get(accountDomain) as { cnt: number }
+        .get(accountDomain,nowMs) as { cnt: number }
     ).cnt;
 
-    const langStats = this.getLanguageFeedbackStats(accountDomain).map(s => ({
+    const langStats = this.getLanguageFeedbackStats(accountDomain, nowMs).map(s => ({
       language: s.language,
       listened: s.listened,
       hearted: s.hearted,

@@ -9,6 +9,8 @@ export interface MousaHeartProbe {
 }
 
 export interface MousaHeartToggleInput {
+  recordingId?: string
+  isCueSegment?: boolean
   sourceKind?: MousaHeartSourceKind
   sourceEntityId: string
   title: string
@@ -22,6 +24,7 @@ export interface MousaHeartToggleInput {
 }
 
 export interface MousaHeartContext {
+  currentHeartInput?: typeof trackSummaryToHeartInput
   isHearted(probe: MousaHeartProbe): boolean
   isPending(probe: MousaHeartProbe): boolean
   toggleHeart(input: MousaHeartToggleInput): Promise<boolean | undefined>

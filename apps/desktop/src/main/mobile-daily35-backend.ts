@@ -187,7 +187,7 @@ export function createMobileDaily35Backend(options: {
         const operation = headerValue(input.headers, 'idempotency-key');
         if (!options.port.control || !parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)
           || !operation || !/^[a-f0-9-]{36}$/iu.test(operation)) throw new MobileServiceError(400, 'INVALID_REQUEST');
-        const key = JSON.stringify([principal.datasetId, principal.deviceId, principal.deviceEpoch, principal.accountDomain, operation]);
+        const key = JSON.stringify([principal.datasetId, principal.deviceId, principal.deviceEpoch, principal.accountDomain, id, operation]);
         const body = JSON.stringify(parsed.value), now = Date.now();
         for (const [id, old] of actions) if (now - old.at > 300_000) actions.delete(id);
         await beforeSend();
@@ -250,7 +250,7 @@ export function createMobileDaily35Backend(options: {
         if (typeof zone !== 'string' || !zone || zone.length > 128 || !idem || idem.length > 128) {
           throw new MobileServiceError(400, 'INVALID_REQUEST');
         }
-        const key = JSON.stringify([principal.datasetId, principal.accountDomain, principal.deviceId, zone, idem]);
+        const key = JSON.stringify([principal.datasetId, principal.accountDomain, principal.deviceId, principal.deviceEpoch, id, zone, idem]);
         const now = Date.now();
         for (const [id, old] of renewals) if (now - old.at > 120_000) renewals.delete(id);
         let saved = renewals.get(key);

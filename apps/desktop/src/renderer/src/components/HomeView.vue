@@ -120,7 +120,7 @@ const likedErrorMessage = computed(() => {
           </span>
           <span class="home-mousa-card-copy">
             <strong>今日私藏</strong>
-            <small>{{ props.daily35Count ? `今日已为你精选 ${props.daily35Count} 首跨源口味推荐` : '红心驱动的跨源每日专属推荐' }}</small>
+            <small>{{ props.daily35Count ? `从你的曲库精选 ${props.daily35Count} 首` : '重温偏爱，发现新歌' }}</small>
           </span>
           <button
             type="button"

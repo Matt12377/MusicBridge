@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, ref, type ObjectDirective } from 'vue'
+import { computed, inject, ref, watch, type ObjectDirective } from 'vue'
 import type {
   MousaDaily35Issue,
   MousaDaily35Item,
@@ -9,6 +9,10 @@ import type {
   MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
+import {
+  daily35Groups, daily35Stats, radarLabel,
+  type Daily35GroupId, type Daily35PlayRequest,
+} from '../../composables/application/daily35Radar.js'
 import { appearanceKey } from '../../appearance.js'
 import { mousaArtworkKey } from '../../mousa-artwork-context.js'
 import { canOpenRecordingAlbum } from '../../composables/catalog/resolveTrackAlbumTarget.js'
@@ -18,6 +22,7 @@ import SafeArtwork from '../SafeArtwork.vue'
 
 const props = defineProps<{
   issue: MousaDaily35Issue | null
+  queuePreview?: string
   profile?: MousaTasteProfileSummary | null
   loading: boolean
   error?: string | null
@@ -32,8 +37,7 @@ const emit = defineEmits<{
   'open-netease-daily': []
   'toggle-audition-mode': [enabled: boolean]
   visible: [item: MousaDaily35Item]
-  play: [item: MousaDaily35Item]
-  'play-all': [shuffle: boolean]
+  play: [request: Daily35PlayRequest]
   'toggle-heart': [item: MousaDaily35Item]
   'open-album': [recording: MousaRecordingSummary]
   dislike: [recording: MousaRecordingSummary, slotIndex: number]
@@ -68,9 +72,31 @@ const mousaArtwork = inject(mousaArtworkKey, undefined)
 const corrections = useCorrections()
 const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
 const expandedSlot = ref<number | null>(null)
+const selectedGroup = ref<Daily35GroupId>('all')
+const groups = computed(() => daily35Groups(props.issue?.items ?? []))
+const activeGroup = computed(() => groups.value.find(g => g.id === selectedGroup.value) ?? groups.value[0]!)
+const visibleItems = computed(() => activeGroup.value.items)
+const playLabel = computed(() => activeGroup.value.id === 'all' ? '今日私藏' : activeGroup.value.label)
+const stats = computed(() => daily35Stats(visibleItems.value))
+
+watch([() => props.issue?.accountDomain, () => props.issue?.issueId, () => props.issue?.revision], () => {
+  selectedGroup.value = 'all'
+  expandedSlot.value = null
+})
+watch(selectedGroup, () => { expandedSlot.value = null })
+
+function play(shuffle: boolean, start?: MousaDaily35Item) {
+  if (!props.issue || !visibleItems.value.length) return
+  emit('play', { issue: props.issue, group: activeGroup.value.id, start, shuffle })
+}
+
+function onRowDoubleClick(event: MouseEvent, item: MousaDaily35Item) {
+  if ((event.target as HTMLElement | null)?.closest('button')) return
+  play(false, item)
+}
 
 const heroMosaicSrcs = computed<string[]>(() => {
-  const items = props.issue?.items ?? []
+  const items = visibleItems.value
   if (mousaArtwork) return mousaArtwork.resolveRecordings(items.map(i => i.recording), 4)
   return items.map(i => i.recording.artworkUrl).filter((u): u is string => Boolean(u)).slice(0, 4)
 })
@@ -157,6 +183,7 @@ function isAcousticItem(item: MousaDaily35Item): boolean {
 
 function channelLabel(ch: string): string {
   switch (ch) {
+    case 'personal-return': return '个人重温'
     case 'audio-neighbor': return 'CLAP 声学近邻'
     case 'personal-attribute': return '私人声学属性'
     case 'acoustic-genre': return '声学流派'
@@ -170,16 +197,17 @@ function channelLabel(ch: string): string {
   }
 }
 
-function familiarityLabel(f?: 'unheard_in_mousa' | 'long_unheard' | 'heard_unhearted'): string | null {
-  if (f === 'unheard_in_mousa') return '曲库新发现'
-  if (f === 'long_unheard') return '近期未听'
+function familiarityLabel(f: MousaDaily35Item['familiarity']): string | null {
+  if (f === 'unheard_in_mousa') return '在 Mousa 尚未有效听过'
+  if (f === 'hearted') return '入选时已点红心'
+  if (f === 'long_unheard') return '久未播放'
   if (f === 'heard_unhearted') return '听过'
   return null
 }
 
 const activeIndexVersion = computed(() => props.issue?.indexVersion || props.profile?.indexVersion || null)
 const needsAcousticRefresh = computed(() => Boolean(props.issue && !props.issue.indexVersion && props.profile?.indexVersion))
-const acousticMatchCount = computed(() => (props.issue?.items ?? []).filter(isAcousticItem).length)
+const acousticMatchCount = computed(() => visibleItems.value.filter(isAcousticItem).length)
 
 const topGenres = computed<string[]>(() => {
   const out: string[] = []
@@ -214,10 +242,10 @@ const attributeBadges = computed<string[]>(() => {
 const degradationNotice = computed<string | null>(() => {
   const reasons = props.issue?.degradationReasons ?? []
   if (reasons.includes('cold_start_stratified_exploration')) {
-    return '当前暂无红心种子，已从本机曲库按风格分层抽样供你起步试听；点亮任意喜欢的歌曲即可切入专属口味推荐。'
+    return '先从不同风格听起。点亮红心、主动回听，都能帮下一期选得更准。'
   }
   if (reasons.includes('qualified_exploration_insufficient')) {
-    return '本期已如实展示所有达标的探索候选，未将核心曲目伪装为探索位。'
+    return '这期适合探索的歌曲较少，多选了一些你偏爱的风格。'
   }
   return null
 })
@@ -270,34 +298,39 @@ function toggleReason(slotIndex: number): void {
           :srcs="heroMosaicSrcs"
           alt="Mousa 今日私藏封面"
           fallback-gradient="linear-gradient(135deg, #222228 0%, #fa2d48 100%)"
-          fallback-text="35"
+          :fallback-text="String(visibleItems.length || 35)"
         />
-        <div v-else class="mousa-daily35-hero-glyph" aria-hidden="true"><span>35</span></div>
+        <div v-else class="mousa-daily35-hero-glyph" aria-hidden="true"><span>{{ visibleItems.length || 35 }}</span></div>
       </div>
 
       <div class="playlist-detail-copy mousa-daily35-copy">
-        <p class="section-kicker">Mousa 个人推荐 · {{ props.issue?.recommendationDate ?? '今日' }}</p>
-        <h2 id="mousa-daily35-heading">今日私藏</h2>
+        <p class="section-kicker">Mousa · {{ props.issue?.recommendationDate ?? '今日' }}</p>
+        <h2 id="mousa-daily35-heading">今日私藏 <span v-if="groups.length > 1" class="mousa-version">2.0</span></h2>
 
-        <div v-if="props.issue && props.issue.items.length" class="mousa-hero-summary">
-          <span>{{ props.issue.items.length }} 首</span>
-          <span class="mousa-sep" aria-hidden="true">·</span>
-          <span>第 {{ props.issue.revision }} 版</span>
-          <span class="mousa-sep" aria-hidden="true">·</span>
-          <span class="mousa-tier-summary">
+        <div v-if="props.issue && visibleItems.length" class="mousa-hero-summary" role="status">
+          <span v-if="activeGroup.id !== 'all'">{{ activeGroup.label }} · </span>
+          <span>{{ visibleItems.length }} 首</span>
+          <template v-if="stats.discovery || stats.returning">
+            <span class="mousa-sep" aria-hidden="true">·</span>
+            <span v-if="stats.returning">{{ stats.returning }} 首重温</span>
+            <span v-if="stats.discovery" title="在 Mousa 尚未有效听过">{{ stats.discovery }} 首发现</span>
+            <span v-if="stats.unknown">{{ stats.unknown }} 首待了解</span>
+          </template>
+          <span v-else-if="activeGroup.id === 'all'" class="mousa-tier-summary">
             {{ props.issue.tierCounts.core }} 强匹配 / {{ props.issue.tierCounts.adjacent }} 相邻 / {{ props.issue.tierCounts.explore }} 探索
           </span>
+          <span v-if="props.issue.revision > 1" class="mousa-revision">第 {{ props.issue.revision }} 版</span>
           <template v-if="activeIndexVersion">
             <span class="mousa-sep" aria-hidden="true">·</span>
             <span class="mousa-acoustic-inline" :title="acousticTooltip">
               <i class="bi bi-soundwave" aria-hidden="true"></i>
-              <template v-if="props.issue.indexVersion">声学命中 {{ acousticMatchCount }}/{{ props.issue.items.length }}</template>
+              <template v-if="props.issue.indexVersion">声学匹配 {{ acousticMatchCount }}/{{ visibleItems.length }}</template>
               <template v-else>声学引擎就绪</template>
             </span>
           </template>
         </div>
         <p v-else class="mousa-hero-summary">
-          由你的私人红心、收听证据与本机声学画像独立驱动
+          重温喜欢的声音，发现曲库里的新歌。
         </p>
 
         <div v-if="topGenres.length || attributeBadges.length || needsAcousticRefresh" class="mousa-taste-row">
@@ -316,10 +349,10 @@ function toggleReason(slotIndex: number): void {
 
         <div class="apple-playlist-actions mousa-hero-actions">
           <div class="mousa-primary-actions">
-            <button type="button" class="primary-button mousa-play-btn" :disabled="!props.issue?.items.length" @click="emit('play-all', false)">
-              <i class="bi bi-play-fill" aria-hidden="true"></i> 播放
+            <button type="button" class="primary-button mousa-play-btn" :aria-label="`播放${playLabel}`" :disabled="!visibleItems.length" @click="play(false)">
+              <i class="bi bi-play-fill" aria-hidden="true"></i> {{ activeGroup.id === 'all' ? '播放全部' : '播放此组' }}
             </button>
-            <button type="button" class="apple-circle-action" aria-label="随机播放今日私藏" title="随机播放" :disabled="!props.issue?.items.length" @click="emit('play-all', true)">
+            <button type="button" class="apple-circle-action" :aria-label="`随机播放${playLabel}`" :title="`随机播放${playLabel}`" :disabled="visibleItems.length < 2" @click="play(true)">
               <i class="bi bi-shuffle" aria-hidden="true"></i>
             </button>
             <button
@@ -357,9 +390,24 @@ function toggleReason(slotIndex: number): void {
       </div>
     </div>
 
+    <nav v-if="groups.length > 1" class="mousa-radar-groups" aria-label="本期歌单分组">
+      <button
+        v-for="group in groups" :key="group.id" type="button" class="mousa-radar-group"
+        :aria-pressed="activeGroup.id === group.id"
+        :aria-label="`${group.label}，${group.items.length} 首`"
+        @click="selectedGroup = group.id"
+      >
+        {{ group.label }} <span>{{ group.items.length }}</span>
+      </button>
+    </nav>
+
+    <p v-if="props.queuePreview" class="mousa-queue-preview" role="status" :title="props.queuePreview">
+      <i class="bi bi-music-note-list" aria-hidden="true"></i> {{ props.queuePreview }}
+    </p>
+
     <p v-if="props.issue?.status === 'stale_fallback'" class="mousa-soft-notice" role="status">
       <i class="bi bi-clock-history" aria-hidden="true"></i>
-      <span>当前展示 {{ props.issue.recommendationDate }} 的已固化歌单（新期候选暂不可达，已保留真实日期）。</span>
+      <span>新歌单暂时无法加载，先听 {{ props.issue.recommendationDate }} 的歌单。</span>
     </p>
 
     <p v-if="degradationNotice" class="mousa-soft-notice" role="status">
@@ -377,13 +425,13 @@ function toggleReason(slotIndex: number): void {
 
     <div v-if="props.loading && !props.issue?.items.length" class="empty-state" role="status">
       <span class="loading-line"></span>
-      <p>正在根据你的红心与声学画像编排今日私藏…</p>
+      <p>正在根据你的收听偏好编排今日私藏…</p>
     </div>
 
     <div v-else-if="!props.issue || props.issue.status === 'needs_seed'" class="empty-state">
       <span class="empty-glyph" aria-hidden="true"><i class="bi bi-heart"></i></span>
-      <h3>点亮第一颗红心即可生成今日私藏</h3>
-      <p>在本地曲库或歌单中点亮喜欢的歌曲，Mousa 会根据你的私人红心、收听证据与本机声学画像独立编排专属歌单。</p>
+      <h3>先选一首你喜欢的歌</h3>
+      <p>在本地曲库或歌单里点亮红心，或者主动听几首歌，让 Mousa 了解你的喜好。</p>
       <div class="mousa-empty-actions">
         <button type="button" class="primary-button" :disabled="props.loading" @click="emit('refresh')">刷新试听歌单</button>
         <button type="button" class="secondary-button" @click="emit('open-hearts')">打开红心歌单</button>
@@ -392,12 +440,12 @@ function toggleReason(slotIndex: number): void {
 
     <div v-else-if="!props.issue.items.length" class="empty-state">
       <span class="empty-glyph" aria-hidden="true">✦</span>
-      <h3>暂未找到足够的可播候选</h3>
-      <p>当前未伪造推荐列表；请确认本地音乐库已扫描且有可播歌曲后重试。</p>
+      <h3>暂时没有可播放的歌曲</h3>
+      <p>确认本地曲库已扫描且有可播放的歌曲后，再试一次。</p>
       <button type="button" class="secondary-button" @click="emit('refresh')">重新获取</button>
     </div>
 
-    <div v-else class="mousa-track-list" role="table" aria-label="Mousa 今日私藏">
+    <div v-else class="mousa-track-list" role="table" :aria-label="playLabel">
       <div class="mousa-daily-header" role="row">
         <span>#</span>
         <span>歌曲</span>
@@ -407,7 +455,7 @@ function toggleReason(slotIndex: number): void {
         <span class="visually-hidden">操作</span>
       </div>
       <div
-        v-for="item in props.issue.items"
+        v-for="(item, index) in visibleItems"
         :key="`${item.slotIndex}:${item.recording.recordingId}`"
         class="mousa-daily-row-wrap"
         :class="{ 'is-expanded': expandedSlot === item.slotIndex }"
@@ -418,10 +466,10 @@ function toggleReason(slotIndex: number): void {
           class="mousa-daily-row"
           role="row"
           tabindex="0"
-          @dblclick="emit('play', item)"
-          @keydown.enter.self="emit('play', item)"
+          @dblclick="onRowDoubleClick($event, item)"
+          @keydown.enter.self="play(false, item)"
         >
-          <span class="mousa-slot-num" role="cell">{{ item.slotIndex + 1 }}</span>
+          <span class="mousa-slot-num" role="cell">{{ index + 1 }}</span>
 
           <div class="mousa-track-song" role="cell">
             <button
@@ -430,7 +478,7 @@ function toggleReason(slotIndex: number): void {
               :class="`is-tier-${item.slotTier}`"
               :aria-label="`播放 ${item.recording.title}`"
               title="立即播放"
-              @click.stop="emit('play', item)"
+              @click.stop="$event.detail < 2 && play(false, item)"
             >
               <SafeArtwork
                 class="mousa-row-thumb-art"
@@ -444,7 +492,11 @@ function toggleReason(slotIndex: number): void {
 
             <div class="mousa-track-meta">
               <div class="mousa-title-line">
-                <strong :title="item.recording.title">{{ item.recording.title }}</strong>
+                <button
+                  type="button" class="mousa-track-title" :title="item.recording.title"
+                  :aria-label="`播放${item.recording.title}，${item.recording.artists.join('、')}`"
+                  @click.stop="$event.detail < 2 && play(false, item)"
+                >{{ item.recording.title }}</button>
                 <span
                   v-for="marker in item.recording.versionMarkers.slice(0, 1)"
                   :key="marker"
@@ -466,7 +518,7 @@ function toggleReason(slotIndex: number): void {
           <div class="mousa-tier-cell" role="cell">
             <span class="mousa-tier-pill" :class="`is-${item.slotTier}`">
               <span class="mousa-tier-dot" aria-hidden="true"></span>
-              {{ tierLabel(item.slotTier) }}
+              {{ radarLabel(item) }}
             </span>
             <span
               v-for="src in uniqueSourceTags(item.recording.sources)"
@@ -524,7 +576,7 @@ function toggleReason(slotIndex: number): void {
               type="button"
               class="mousa-icon-btn mousa-action-hover"
               aria-label="不再推荐这版录音"
-              title="不再推荐这版录音（立即从备用池原位补齐）"
+              title="不再推荐这版录音"
               @click.stop="emit('dislike', item.recording, item.slotIndex)"
             >
               <i class="bi bi-slash-circle" aria-hidden="true"></i>
@@ -534,6 +586,8 @@ function toggleReason(slotIndex: number): void {
 
         <div v-if="expandedSlot === item.slotIndex" class="mousa-reason-drawer">
           <span><strong>入选依据</strong> {{ item.reasonText }}</span>
+          <span v-if="item.radarKind"><strong>兴趣匹配</strong> {{ tierLabel(item.slotTier) }}</span>
+          <span v-if="item.recording.sources.some(s => s.editionLabel)"><strong>发行版</strong> {{ Array.from(new Set(item.recording.sources.map(s => s.editionLabel).filter(Boolean))).join(' · ') }}</span>
           <span v-if="item.recording.primaryGenre">
             <strong>流派</strong> {{ formatGenreLabel(item.recording.primaryGenre) }}<template v-if="item.recording.subGenres?.length">（{{ item.recording.subGenres.slice(0, 2).map(formatGenreLabel).join(' · ') }}）</template>
           </span>
@@ -541,7 +595,7 @@ function toggleReason(slotIndex: number): void {
           <span v-if="item.recording.album"><strong>专辑</strong> {{ item.recording.album }}</span>
           <span v-if="familiarityLabel(item.familiarity)"><strong>熟悉度</strong> {{ familiarityLabel(item.familiarity) }}</span>
           <span v-if="item.analysisState === 'metadata_only'"><strong>分析状态</strong> 仅基于曲库资料（待声学建库后升级）</span>
-          <span><strong>通道</strong> {{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
+          <span v-if="item.recallChannels.length"><strong>推荐来源</strong> {{ item.recallChannels.map(channelLabel).join(' / ') }}</span>
           <span v-if="item.replacedCount > 0"><strong>补位</strong> 第 {{ item.replacedCount }} 次替换</span>
         </div>
       </div>
@@ -550,6 +604,73 @@ function toggleReason(slotIndex: number): void {
 </template>
 
 <style scoped>
+.mousa-daily35-view {
+  container-type: inline-size;
+}
+.mousa-version {
+  display: inline-block;
+  vertical-align: middle;
+  padding: 3px 7px;
+  border-radius: 6px;
+  margin: 0 0 5px 2px;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: 0.02em;
+  color: var(--mb-accent, #fa2d48);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.mousa-radar-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 14px;
+}
+.mousa-queue-preview {
+  margin: 0 0 12px;
+  padding-inline: 10px;
+  font-size: 12.5px;
+  opacity: 0.78;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mousa-queue-preview i {
+  color: var(--mb-accent, #fa2d48);
+  margin-right: 4px;
+}
+.mousa-radar-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 13px;
+  font-size: 13px;
+  font-weight: 520;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  color: var(--mb-text-secondary, inherit);
+  background: transparent;
+}
+.mousa-radar-group span {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+.mousa-radar-group:hover {
+  background: rgba(128, 128, 128, 0.09);
+}
+.mousa-radar-group[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--mb-accent, #fa2d48) 12%, transparent);
+  color: var(--mb-accent, #fa2d48);
+  font-weight: 650;
+}
+.mousa-radar-group:focus-visible,
+.mousa-track-title:focus-visible {
+  outline: 2px solid var(--mb-accent, #fa2d48);
+  outline-offset: 2px;
+}
 .mousa-daily35-hero-art {
   position: relative;
   overflow: hidden;
@@ -855,7 +976,13 @@ function toggleReason(slotIndex: number): void {
   gap: 6px;
   min-width: 0;
 }
-.mousa-title-line strong {
+.mousa-track-title {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
   font-size: 13.5px;
   font-weight: 560;
   line-height: 1.3;
@@ -863,8 +990,15 @@ function toggleReason(slotIndex: number): void {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.mousa-track-title:hover {
+  color: var(--mb-accent, #fa2d48);
+}
 .mousa-ver-tag {
   flex: 0 0 auto;
+  max-width: 40%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 10px;
@@ -1009,14 +1143,34 @@ function toggleReason(slotIndex: number): void {
   margin-right: 4px;
 }
 
-@media (max-width: 960px) {
+@container (max-width: 860px) {
   .mousa-action-divider {
     display: none;
   }
   .mousa-daily-header,
   .mousa-daily-row {
-    grid-template-columns: 28px minmax(180px, 1.5fr) minmax(88px, 0.75fr) minmax(110px, 0.78fr) 46px 116px;
+    grid-template-columns: 26px minmax(0, 1.55fr) minmax(0, 0.7fr) 99px 42px 158px;
     gap: 8px;
   }
+  .mousa-src-mini {
+    display: none;
+  }
+}
+@container (max-width: 656px) {
+  .mousa-daily-header,
+  .mousa-daily-row {
+    grid-template-columns: 22px minmax(0, 1fr) 94px 132px;
+    gap: 6px;
+    padding-inline: 4px;
+  }
+  .mousa-daily-header span:nth-child(3),
+  .mousa-track-artist,
+  .mousa-col-duration,
+  .mousa-track-duration {
+    display: none;
+  }
+  .mousa-icon-btn { width: 24px; }
+  .mousa-radar-group { padding-inline: 9px; }
+  .mousa-track-song { gap: 8px; }
 }
 </style>
