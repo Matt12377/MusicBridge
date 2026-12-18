@@ -60,9 +60,9 @@ export function desktopIngestPorts(core:Pick<CoreSupervisor,'request'>,directory
       const {target,authority}=await root(id,dir)
       requireGate(expected===authority,'入库目标已变化，请核对原音乐库。')
       requireGate(validAlbumPath(album),'扫描的目标专辑路径无效。')
-      // 私有排序提示不能取代授权。即使提示写入失败，原增量扫描仍然覆盖这张专辑。
+      // 私有单专辑定向扫描凭据不能取代授权。即使凭据写入失败，原增量扫描仍然安全覆盖这张专辑。
       if(directory)await offerIngestOrder(directory,{commandId,datasetId:id,libraryRootId:target.id,sourceRootId:target.sourceRootId,
-        rootRevision:target.revision,rootPath:dir},album).catch(()=>false)
+        rootRevision:target.revision,rootPath:dir},album,'album-only').catch(()=>false)
       const job=await core.request('localScan.start',{commandId,libraryRootId:target.id,expectedRootRevision:target.revision},id)
       requireGate(job?.jobId && job.datasetId===id && job.libraryRootId===target.id && job.sourceRootId===target.sourceRootId
         && job.rootRevision===target.revision && ['pending','running','completed'].includes(job.phase),'增量扫描尚未确认。')

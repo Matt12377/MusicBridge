@@ -773,3 +773,27 @@ test('7.6.5 退场机制：连续 12 次在线不可解析来源自动退场不�
   await run.worker.runPending()
   assert.equal(queue.inspect(f.datasetId).pending >= 1, true, '新扫描后退场专辑应重新进入发现队列')
 })
+
+test('单专辑定向入库 notifyDirty 仅发现并拉取新专辑封面，不重置同库已有已完成专辑', async t => {
+  const f = await fixture(t), queue = f.open()
+  const all = f.albums(3)
+  const albums = all.slice(0, 2)
+  const fetched: string[] = []
+  const run = scheduler(t, queue, f, albums, async value => {
+    fetched.push(value.albumKey)
+    return { ...value, image: null, status: 'ready' }
+  })
+  run.worker.start()
+  for (let i = 0; i < 6; i++) await run.worker.runPending()
+  assert.equal(queue.inspect(f.datasetId).complete, 2)
+  assert.equal(queue.inspect(f.datasetId).pending, 0)
+  assert.deepEqual(fetched.sort(), [all[0]!.id, all[1]!.id].sort())
+  // 新增 1 张专辑并调用 notifyDirty（定向单专辑扫描路径）
+  fetched.length = 0
+  albums.push(all[2]!)
+  run.worker.notifyDirty(f.rootId)
+  for (let i = 0; i < 6; i++) await run.worker.runPending()
+  assert.equal(queue.inspect(f.datasetId).complete, 3)
+  assert.equal(queue.inspect(f.datasetId).pending, 0)
+  assert.deepEqual(fetched, [all[2]!.id], '既有已完成专辑不应因单专辑入库被重刷')
+})

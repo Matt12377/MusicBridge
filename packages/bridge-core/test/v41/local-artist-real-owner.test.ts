@@ -81,3 +81,57 @@ test('同名不同发行留在各自目录，桌面详情、移动成员和艺�
   assert.equal(artist.items[0]?.albumCount,2); assert.equal(artist.items[0]?.trackCount,8);
   assert.deepEqual(seeded.trackIds.map(id => repository.localCatalog.trackDetail(id)),before);
 });
+
+test('单专辑定向入库后，privateArtistSearchChanges 走同目录增量更新而非全库重建，且搜索结果完整', { timeout: 30_000 }, async t => {
+  const temporary = process.env.TMPDIR!;
+  assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp/'));
+  const directory = await mkdtemp(path.join(temporary, 'mousa-artist-incremental-ingest-'));
+  const repository = createCollectionRepository({ filePath: path.join(directory, 'catalog.sqlite') });
+  const datasetId = randomUUID();
+  const seeded = await seedMobileSqlWaveLibrary(repository, datasetId, path.join(directory, '华语'), false,
+    ['张信哲/1997-挚爱[WAV]/01.wav', '张信哲/1997-挚爱[WAV]/02.wav']);
+  const localAlbums = createLocalAlbumOwnerService({ repository, assertCurrent() {},
+    readRootViews: async () => [{ root: repository.localCatalog.root(seeded.rootId), label: '华语', availability: 'ONLINE' }],
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+  });
+  const service = createLocalArtistSearchService({ collection: repository, localAlbums, directory: path.join(directory, 'artist-search'), assertCurrent() {} });
+  t.after(async () => { await service.close(); localAlbums.close(); repository.close(); await rm(directory, { recursive: true, force: true }); });
+  // 首次建库
+  const initialArtists = await service.queryArtists({ query: '', offset: 0, limit: 20 });
+  assert.equal(initialArtists.total, 1);
+  const beforeWater = repository.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater;
+  // 通过单专辑定向扫描新增一张专辑（2 首）
+  const newAlbumDir = path.join(directory, '华语', '王菲', '2026-是名王菲[FLAC]');
+  const { mkdir, writeFile: writeFsFile, lstat: lstatFs } = await import('node:fs/promises');
+  await mkdir(newAlbumDir, { recursive: true });
+  const newFiles = ['王菲/2026-是名王菲[FLAC]/01 尘埃.wav', '王菲/2026-是名王菲[FLAC]/02 嗯.wav'];
+  const items = [];
+  for (const [idx, rel] of newFiles.entries()) {
+    const abs = path.join(directory, '华语', rel);
+    await writeFsFile(abs, Buffer.from(`RIFF-sample-${idx}`));
+    const st = await lstatFs(abs, { bigint: true });
+    items.push({
+      relative: rel, signature: [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':'),
+      parserVersion: 'rust-media-worker-v1', outcome: 'accepted' as const, reused: false,
+      fields: { title: idx === 0 ? '尘埃' : '嗯', artist: '王菲', albumArtist: '王菲', album: '是名王菲', year: '2026', track: String(idx + 1), disc: '1' },
+      failureCode: null,
+      readFacts: { technical: { container: 'WAVE' as const, codec: 'PCM', lossless: true, sampleRateHz: 44100, channels: 2, bitsPerSample: 16, durationSeconds: 180, evidence: 'bounded-parser-reported' as const }, coverEvidence: [], readEvidence: { bytesRead: Number(st.size), readCalls: 1, maxReadBytes: Number(st.size), allocationBytes: 0, elapsedMs: 1, wholeAudioHash: false, wholeAudioDecode: false } },
+    });
+  }
+  const root = repository.localCatalog.root(seeded.rootId);
+  const started = repository.localScan.start({ commandId: randomUUID(), datasetId, libraryRootId: root.id, expectedRootRevision: root.revision, parserVersion: 'rust-media-worker-v1' }).job;
+  const running = repository.localScan.resume({ commandId: randomUUID(), jobId: started.jobId, expectedRevision: started.jobRevision });
+  const batchId = randomUUID();
+  repository.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: running.jobId, batch: { batchId, jobId: running.jobId, expectedJobRevision: running.jobRevision, checkpointBefore: null, items, frontier: [], completed: true } });
+  repository.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: running.jobId, batchId, expectedRevision: running.jobRevision });
+  // 验证增量变更检测不回退全库重建，且精确覆盖新专辑全部 2 首歌
+  const delta = repository.localCatalog.privateArtistSearchChanges(beforeWater);
+  assert.equal(delta.rebuild, false);
+  assert.equal(delta.trackIds.length, 2);
+  // 验证增量更新后的搜索结果包含新专辑且旧专辑无损
+  const search = await service.search({ query: '是名王菲', offset: 0, limit: 20 });
+  assert.equal(search.albums.total, 1);
+  assert.equal(search.tracks.total, 2);
+  const allArtists = await service.queryArtists({ query: '', offset: 0, limit: 20 });
+  assert.equal(allArtists.total, 2);
+});

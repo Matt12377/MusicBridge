@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 import { simplify } from '../src/shared/ingest-simplify.js'
 import { clean, cueFile, extractEditionHint, parseCueSheet, renderNormalizedCue, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
 import { readAlbum, plan, rawIssues, suggestions, type RecordSet, type Song } from '../src/main/ingest/album.js'
-import { inventory, publish, subdir, MOUNT, LIBRARY, moveToReservedDirectory } from '../src/main/ingest/storage.js'
+import { inventory, publish, subdir, MOUNT, LIBRARY, moveToReservedDirectory, refreshMovedDirectoryInodes } from '../src/main/ingest/storage.js'
 import { IngestService, type IngestPorts } from '../src/main/ingest/service.js'
 import { desktopIngestPorts } from '../src/main/ingest/ports.js'
 import { closeRustMediaWorkerPool } from '../../../packages/bridge-core/src/library/rust-media-worker.js'
@@ -175,6 +175,20 @@ test('不支持独占改名时拒绝既存空目录，只向刚预留的精确�
   assert.equal((await inventory(next)).stamp,original.stamp)
   await assert.rejects(moveToReservedDirectory(first,next),/禁止覆盖/u)
   assert.equal((await inventory(next)).stamp,original.stamp)
+})
+test('refreshMovedDirectoryInodes 递归刷新整棵目录树而不改变文件名、结构与 SHA-256 摘要',async()=>{
+  const {root}=await fixture()
+  const album=await subdir(await subdir(root,'王菲',true),'2026-是名王菲[FLAC]',true)
+  const cd1=await subdir(album,'CD1',true)
+  const cd2=await subdir(album,'CD2',true)
+  await writeFile(path.join(album,'cover.jpg'),'cover-bytes')
+  await writeFile(path.join(cd1,'01 尘埃.flac'),'track-1-bytes')
+  await writeFile(path.join(cd2,'02 嗯.flac'),'track-2-bytes')
+  const before=await inventory(album)
+  await refreshMovedDirectoryInodes(album)
+  const after=await inventory(album)
+  assert.equal(after.stamp,before.stamp)
+  assert.deepEqual(after.files.map(f=>f.rel).sort(),before.files.map(f=>f.rel).sort())
 })
 const media=process.platform==='darwin' && process.env.MOUSA_INGEST_MEDIA_TEST==='1'
 test('拒绝非六库、专辑下嵌套、非预检区纯净候选的跨界发布',async()=>{

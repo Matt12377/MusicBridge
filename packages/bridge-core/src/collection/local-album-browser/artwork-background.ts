@@ -309,6 +309,13 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
       } catch { logLibraryOperation('artwork', 'artwork.background', 'error', { code: 'QUEUE_STORAGE_FAILED' }) }
       if (started) schedule(150)
     },
+    /** 单专辑定向入库仅标记目录脏游标发现新增专辑，不重置同库已有已完成封面的刷新状态。 */
+    notifyDirty(rootId?: string): void {
+      if (closed || !queue.available) return
+      try { queue.dirtyDiscovery(datasetId, rootId) }
+      catch { logLibraryOperation('artwork', 'artwork.background', 'error', { code: 'QUEUE_STORAGE_FAILED' }) }
+      if (started) schedule(150)
+    },
     prioritize(albums: readonly LocalAlbumSummary[]): void {
       if (closed || !queue.available || !started) return
       try {

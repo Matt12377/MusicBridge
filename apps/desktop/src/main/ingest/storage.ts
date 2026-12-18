@@ -153,6 +153,31 @@ export async function moveToReservedDirectory(src:string,dst:string) {
     await rename(src,dst)
   } finally {await held.close()}
 }
+async function renameWithTransientRetry(from:string,to:string) {
+  for (let attempt=0; ; attempt++) {
+    try { await rename(from,to); return }
+    catch (e) {
+      const code=(e as NodeJS.ErrnoException).code
+      if (attempt>=2 || !code || !['EIO','EAGAIN','ESTALE','EBUSY'].includes(code)) throw e
+      await new Promise(resolve=>setTimeout(resolve,150*(attempt+1)))
+    }
+  }
+}
+/** macOS smbfs 在未开启 FileId 查询时会按路径哈希生成合成 st_ino；整目录 rename 后子目录与文件在内核 vnode 缓存中仍保留旧路径 st_ino，需自顶向下同目录重命名刷新为稳定终值。 */
+export async function refreshMovedDirectoryInodes(dir:string,depth=0):Promise<void> {
+  requireGate(depth<=3,'存在多层子目录。请一次选择一个发行目录。')
+  const names=(await readdir(dir)).sort()
+  for (const name of names) {
+    const full=path.join(dir,name)
+    const st=await lstat(full,{bigint:true})
+    requireGate(!st.isSymbolicLink(),'目录含链接或嵌套卷，已停止。')
+    const tmp=path.join(dir,'.mousa-ino-'+randomUUID())
+    await renameWithTransientRetry(full,tmp)
+    try { await renameWithTransientRetry(tmp,full) }
+    catch { throw new GateError('已移动但刷新目录元数据中断，请核对目标目录。') }
+    if (st.isDirectory()) await refreshMovedDirectoryInodes(full,depth+1)
+  }
+}
 async function move(src:string,dst:string) {
   await directory(src);await directory(path.dirname(dst))
   requireGate(!await exists(dst),'目标目录已存在，禁止覆盖。')
@@ -211,6 +236,7 @@ export async function publish(input:{
     await move(source.dir,backup)
     requireGate((await inventory(backup)).stamp===source.stamp,'原件已经隔离，请查阅清单核对变更。')
   }
+  const preMoveDirIno=(await lstat(staged.dir,{bigint:true})).ino
   try {
     await input.check()
     await move(staged.dir,target)
@@ -223,6 +249,10 @@ export async function publish(input:{
       } catch { throw new GateError('入库中止。原件已受保护，请按隔离清单核对。') }
     }
     throw e
+  }
+  const postMoveDirIno=(await lstat(target,{bigint:true})).ino
+  if (postMoveDirIno!==preMoveDirIno) {
+    await refreshMovedDirectoryInodes(target)
   }
   requireGate((await inventory(target)).stamp===staged.stamp, '已移动。目标清单需复核，请勿重复入库。')
   await writeNew(path.join(batch,'committed.json'),JSON.stringify({id,target,completedAt:new Date().toISOString()}))

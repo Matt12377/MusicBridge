@@ -22,6 +22,26 @@ export const validAlbumPath=(relative:unknown):relative is string=>
   typeof relative==='string'&&relative.split('/').length===2&&relative.split('/').every(
     name=>name.trim().length>0&&!name.startsWith('.')&&!/[\x00-\x1f\x7f\\:]/u.test(name)&&Buffer.byteLength(name)<=240)
 
+export type IngestOrderScope = 'priority-first' | 'album-only'
+export interface IngestOrderHint {
+  relative: string
+  scope: IngestOrderScope
+}
+export type IngestOrderResult = string | IngestOrderHint
+
+export function normalizeIngestOrderResult(value: unknown): IngestOrderHint | undefined {
+  if (validAlbumPath(value)) return { relative: value, scope: 'priority-first' }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    const keys = Object.keys(record)
+    if (keys.length === 2 && validAlbumPath(record.relative)
+      && (record.scope === 'album-only' || record.scope === 'priority-first')) {
+      return { relative: record.relative, scope: record.scope }
+    }
+  }
+  return undefined
+}
+
 async function hint(directory:string,order:IngestOrder) {
   if (!isIngestCommand(order.commandId)||![order.datasetId,order.libraryRootId,order.sourceRootId].every(isCollectionId)
     ||!isLocalCatalogRevision(order.rootRevision)||!categories.some(name=>order.rootPath===rootPrefix+name))return
@@ -33,16 +53,17 @@ async function hint(directory:string,order:IngestOrder) {
 }
 
 /** 只创建一份私有入库凭据。重试沿用相同命令，不覆盖旧文件。 */
-export async function offerIngestOrder(directory:string,order:IngestOrder,relative:string):Promise<boolean>{
+export async function offerIngestOrder(directory:string,order:IngestOrder,relative:string,scope:IngestOrderScope='priority-first'):Promise<boolean>{
   if(!validAlbumPath(relative))return false
   const grant=await hint(directory,order)
   if(!grant)return false
+  const payload=scope==='album-only'?{relative,scope}:relative
   const fd=await open(grant.file,'wx',0o600)
-  try {await fd.writeFile(JSON.stringify(relative));await fd.sync()} finally {await fd.close()}
+  try {await fd.writeFile(JSON.stringify(payload));await fd.sync()} finally {await fd.close()}
   return true
 }
 
-export async function readIngestOrder(directory:string,order:IngestOrder):Promise<string|undefined>{
+export async function readIngestOrder(directory:string,order:IngestOrder):Promise<IngestOrderResult|undefined>{
   const grant=await hint(directory,order)
   if(!grant)return
   const st=await lstat(grant.file)
@@ -53,7 +74,9 @@ export async function readIngestOrder(directory:string,order:IngestOrder):Promis
     const {bytesRead}=await fd.read(bytes,0,bytes.length,0),after=await fd.stat()
     if(bytesRead!==st.size||after.size!==st.size||after.ctimeMs!==st.ctimeMs||after.mode!==st.mode||after.dev!==st.dev
       ||after.ino!==st.ino||after.uid!==st.uid||after.nlink!==1||!after.isFile())return
-    const name:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,bytesRead)))
-    if(validAlbumPath(name))return name
+    const parsed:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,bytesRead)))
+    if(validAlbumPath(parsed))return parsed
+    const normalized=normalizeIngestOrderResult(parsed)
+    if(normalized)return normalized
   } finally {await fd.close()}
 }

@@ -1,5 +1,5 @@
 import { withLocalFactsMutation } from '../stream/local-source-fence.js';
-import { isIngestCommand, validAlbumPath, type IngestOrder } from './ingest-priority.js';
+import { isIngestCommand, normalizeIngestOrderResult, validAlbumPath, type IngestOrder, type IngestOrderResult } from './ingest-priority.js';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { createScanReaderTurn, scheduleScanAlbums, LOCAL_SCAN_DEFAULT_SETTINGS, type LocalScanSettingsStore, type LocalScanFrozenSettings } from './local-scan-settings.js';
 import type { DatasetIdentity } from '../recording/dataset-identity.js';
@@ -132,7 +132,7 @@ async function checkedDirectory(root:RootCapability,relative:string):Promise<{ab
   return {absolute,signature:[s.dev,s.ino,s.mtimeNs,s.ctimeNs].join(':')};
 }
 interface OpenDirectory {dir:Dir;relative:string;skip:number;signature:string}
-interface PrioritizedFolder { relative:string;signature:string;notified?:boolean }
+interface PrioritizedFolder { relative:string;signature:string;notified?:boolean;albumOnly?:boolean }
 /** 深度优先游标沿用原持久格式；少量只读目录句柄保留父级位置，冷恢复仍只重放对应目录的 skip。 */
 class Walk {
   private readonly opened=new Map<string,OpenDirectory>();
@@ -228,8 +228,8 @@ class Walk {
         }
       }
     }
-    // 新任务按持久发现清单进入 CUE 阶段；旧 ~cue-v1 游标继续走原目录恢复路径。
-    if(!this.cueMode && foundCue && queue.length===0) queue.push(this.useCueManifest ? cueManifestToken(0):cursorToken({relative:'',skip:0,signature:null},'cue'));
+    // 新任务按持久发现清单进入 CUE 阶段；旧 ~cue-v1 游标继续走原目录恢复路径。单专辑模式只限目标目录，绝不退回全根遍历。
+    if(!this.cueMode && foundCue && queue.length===0) queue.push(this.useCueManifest ? cueManifestToken(0):cursorToken({relative:priority?.albumOnly ? priority.relative:'',skip:0,signature:null},'cue'));
     return {relatives,frontiers,frontier:queue,cueRelatives,cueAware:this.allowCueTokens || this.cueMode || foundCue};
   }
 
@@ -275,14 +275,14 @@ function admitScannedMetadata(raw: MetadataRawFields): ReturnType<typeof admitSc
 interface Running { controller:AbortController; done:Promise<void> }
 export interface LocalScanCoordinatorOptions {
   /** 仅限正式预检提交。无提示时一律按原根顺序执行，不改变已有检查点。 */
-  readIngestOrder?(scope:IngestOrder):Promise<string|undefined>;
+  readIngestOrder?(scope:IngestOrder):Promise<IngestOrderResult|undefined>;
   /** 仅生产 Owner 组合显式选择；旧任务始终使用原 launch 冻结值。 */
   localScanReadProfile?: 'bulk-v2';
   identity?: DatasetIdentity;
   settings?: LocalScanSettingsStore;
-  onCompleted?(job: ScanJobRecord, context?: { retry: boolean }): Promise<void>;
+  onCompleted?(job: ScanJobRecord, context?: { retry: boolean; targeted?: boolean }): Promise<void>;
   /** 已提交批次的派生工作只唤醒，不参与扫描原事务与成功判定。 */
-  onCommitted?(job: ScanJobRecord, firstIngestBatch?:boolean): void;
+  onCommitted?(job: ScanJobRecord, firstIngestBatch?:boolean, targeted?:boolean): void;
   /** 同Owner资格开启；原扫描范围与旧Reader默认保持。 */
   dsdMetadataEnabled?: boolean;
   /** 私有显式开启；只给新 CUE 输入 job 扩展音频族，不升级旧 job。 */
@@ -782,9 +782,10 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
     });
       logLibraryOperation('scan','scan.commit','complete',{id:request.jobId,elapsedMs:performance.now()-started,commitMs});
       const priority=prioritized.get(request.jobId);
+      const targeted=priority?.albumOnly===true;
       try{
-        if(priority&&!priority.notified){priority.notified=true;options.onCommitted?.(result,true);}
-        else options.onCommitted?.(result);
+        if(priority&&!priority.notified){priority.notified=true;options.onCommitted?.(result,true,targeted);}
+        else options.onCommitted?.(result,undefined,targeted);
       }catch{logLibraryOperation('artwork','artwork.background.notify','error',{id:request.jobId,code:'BACKGROUND_QUEUE_FAILED'});}
       return result;
     } catch(error){logLibraryOperation('scan','scan.commit',signal?.aborted ? 'cancelled':'error',{id:request.jobId,elapsedMs:performance.now()-started,commitMs});throw error;}
@@ -846,12 +847,22 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
         const resume=store.privateIngestResume?.(jobId);
         if(resume&&isIngestCommand(resume.commandId)){
           orderedCommands.set(jobId,resume.commandId);
-          const token=resume.first.at(-2);
-          if(token&&resume.first.at(-1)===''){
-            const cursor=cursorFrom(token);
-            const saved=await options.readIngestOrder({commandId:resume.commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
-              sourceRootId:job.sourceRootId,rootRevision:job.rootRevision,rootPath:authority(job).path}).catch(()=>undefined);
-            if(validAlbumPath(saved)&&cursor.relative===saved&&cursor.signature)prioritized.set(jobId,{relative:saved,signature:cursor.signature});
+          const savedRaw=await options.readIngestOrder({commandId:resume.commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
+            sourceRootId:job.sourceRootId,rootRevision:job.rootRevision,rootPath:authority(job).path}).catch(()=>undefined);
+          const saved=normalizeIngestOrderResult(savedRaw);
+          if(saved?.scope==='album-only'){
+            const token=resume.first[0];
+            const cursor=token ? cursorFrom(token) : null;
+            prioritized.set(jobId,{relative:saved.relative,signature:cursor?.signature ?? '',albumOnly:true});
+          } else {
+            const token=resume.first.at(-2);
+            if(token&&resume.first.at(-1)===''){
+              const cursor=cursorFrom(token);
+              if(saved&&cursor.relative===saved.relative&&cursor.signature)prioritized.set(jobId,{relative:saved.relative,signature:cursor.signature});
+            } else if(resume.first.length>0&&resume.first.at(-1)!==''){
+              const cursor=cursorFrom(resume.first[0]!);
+              if(validAlbumPath(cursor.relative))prioritized.set(jobId,{relative:cursor.relative,signature:cursor.signature ?? '',albumOnly:true});
+            }
           }
         }
       }
@@ -897,14 +908,18 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
             const commandId=orderedCommands.get(jobId);
             if(!before&&commandId&&options.readIngestOrder&&!cueMode){
               const source=authority(job);
-              const relative=await options.readIngestOrder({commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
+              const rawOrder=await options.readIngestOrder({commandId,datasetId:job.datasetId,libraryRootId:job.libraryRootId,
                 sourceRootId:job.sourceRootId,rootRevision:job.rootRevision,rootPath:source.path}).catch(()=>undefined);
-              if(validAlbumPath(relative)&&scanRelativePath(relative)){
-                const target=await checkedDirectory(source,relative).catch(()=>undefined);
+              const hint=normalizeIngestOrderResult(rawOrder);
+              if(hint&&scanRelativePath(hint.relative)){
+                const target=await checkedDirectory(source,hint.relative).catch(()=>undefined);
                 authority(job);signal.throwIfAborted();
                 if(target){
-                  prioritized.set(jobId,{relative,signature:target.signature});
-                  first=[cursorToken({relative,skip:0,signature:target.signature}),''];
+                  const albumOnly=hint.scope==='album-only';
+                  prioritized.set(jobId,{relative:hint.relative,signature:target.signature,albumOnly});
+                  first=albumOnly
+                    ? [cursorToken({relative:hint.relative,skip:0,signature:target.signature})]
+                    : [cursorToken({relative:hint.relative,skip:0,signature:target.signature}),''];
                 }
               }
             }
@@ -991,7 +1006,7 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       }
       if (scoped(jobId).phase === 'completed') {
         await walk.close();walk=undefined;
-        await options.onCompleted?.(scoped(jobId), { retry: false });
+        await options.onCompleted?.(scoped(jobId), { retry: false, targeted: prioritized.get(jobId)?.albumOnly === true });
         logLibraryOperation('scan','scan.job','complete',{id:jobId,elapsedMs:performance.now()-started,visited:Number(job.progress.visited),accepted:Number(job.progress.accepted),rejected:Number(job.progress.rejected)});
       } else logLibraryOperation('scan','scan.job','cancelled',{id:jobId,elapsedMs:performance.now()-started});
     } catch(error) {

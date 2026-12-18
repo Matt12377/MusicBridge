@@ -3050,7 +3050,7 @@ export function createLocalCatalogStore(access: Access) {
         transaction('observe-metadata', request, inner => applyObserveMetadata(inner, request));
       });
     },
-    /** 派生艺人索引只读原账本尾部；未知写入与结构变化必须回原分组重建。 */
+    /** 派生艺人索引只读原账本尾部；单专辑/少量受控目录增量展开同级曲目原地更新，未知写入、CUE/发行关系或大批量结构变化回原分组重建。 */
     privateArtistSearchChanges(after: number): { highWater: number; rebuild: boolean; trackIds: string[] } {
       if (!Number.isSafeInteger(after) || after < 0) return access.conflict('艺人索引水位无效。');
       return access.read(db => {
@@ -3058,22 +3058,94 @@ export function createLocalCatalogStore(access: Access) {
         const highWater = Number(db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()!.n);
         const rows = db.prepare('SELECT rowid,operation,request,result FROM local_catalog_ledger WHERE rowid>? ORDER BY rowid LIMIT 10001').all(after);
         if (after > highWater || rows.length > 10000) return { highWater, rebuild: true, trackIds: [] };
-        const trackIds = new Set<string>(); let rebuild = false;
+        const trackIds = new Set<string>();
+        const assetIds = new Set<string>();
+        let rebuild = false, needsDirectoryExpansion = false;
         for (const row of rows) {
           boundedRow(row);
           const result = JSON.parse(String(row.result)) as Row, request = JSON.parse(String(row.request)) as Row;
           if (row.operation === 'observe-metadata' || row.operation === 'override-metadata') {
             if (!dto.isCollectionId(result.trackId) || !dto.isLocalMetadata(request.fields)) return corrupt();
-            // 曲序、署名和版本会改变同目录其他曲目的归属，不能只重写本条关系。
+            // 曲序、署名和版本会改变同目录其他曲目的归属，必须展开整张发行目录的全部同级曲目一并重算。
             const fields = request.fields;
-            if (['album','disc','track','artist','albumArtist','artists','albumArtists','title'].some(key => Object.hasOwn(fields, key))) rebuild = true;
+            if (['album','disc','track','artist','albumArtist','artists','albumArtists','title'].some(key => Object.hasOwn(fields, key))) needsDirectoryExpansion = true;
             trackIds.add(result.trackId);
-          } else if (row.operation === 'create-track' || row.operation === 'select-asset') {
-            if (!dto.isCollectionId(result.id)) return corrupt(); trackIds.add(result.id);
+          } else if (row.operation === 'create-track') {
+            if (!dto.isCollectionId(result.id)) return corrupt();
+            trackIds.add(result.id);
+            needsDirectoryExpansion = true;
+          } else if (row.operation === 'register-asset' || row.operation === 'replace-asset') {
+            if (!dto.isCollectionId(result.id)) return corrupt();
+            assetIds.add(result.id);
+            needsDirectoryExpansion = true;
+          } else if (row.operation === 'select-asset') {
+            if (!dto.isCollectionId(result.id)) return corrupt();
+            trackIds.add(result.id);
             rebuild = true;
           } else rebuild = true;
         }
-        return { highWater, rebuild, trackIds: [...trackIds] };
+        if (!rebuild && needsDirectoryExpansion) {
+          const hasScanState = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_scan_file_state'").get());
+          if (!hasScanState) {
+            rebuild = true;
+          } else {
+            const hasCueTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_cue_sources'").get());
+            const assetForTrack = db.prepare('SELECT a.id,a.root_id,a.relative FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id WHERE t.id=?');
+            const assetById = db.prepare('SELECT id,root_id,relative FROM local_catalog_assets WHERE id=?');
+            const trackForAsset = db.prepare('SELECT id FROM local_catalog_tracks WHERE asset_id=?');
+            const scanRowByRelative = db.prepare('SELECT asset_id FROM local_scan_file_state WHERE library_root_id=? AND relative=?');
+            const siblingsInPrefix = db.prepare('SELECT track_id FROM local_scan_file_state WHERE library_root_id=? AND relative>=? AND relative<? AND track_id IS NOT NULL LIMIT 501');
+            const cueInPrefix = hasCueTable ? db.prepare('SELECT 1 FROM local_cue_sources WHERE library_root_id=? AND relative>=? AND relative<? LIMIT 1') : null;
+            const editionLink = db.prepare("SELECT 1 FROM local_catalog_edition_tracks WHERE track_id=? AND json_extract(data,'$.active')=1 LIMIT 1");
+            const directories = new Map<string, { rootId: string; prefix: string; upper: string }>();
+            const addLocation = (assetId: string, rootId: string, relative: string): boolean => {
+              const parts = relative.split('/');
+              if (parts.length < 2 || parts.length > 4) return false;
+              const scanState = scanRowByRelative.get(rootId, relative);
+              if (!scanState || String(scanState.asset_id) !== assetId) return false;
+              const prefix = (parts.length === 2 ? parts[0]! : `${parts[0]!}/${parts[1]!}`) + '/';
+              const upper = prefix.slice(0, -1) + '0';
+              const key = `${rootId}\0${prefix}`;
+              if (!directories.has(key)) {
+                if (directories.size >= 32) return false;
+                directories.set(key, { rootId, prefix, upper });
+              }
+              return true;
+            };
+            for (const trackId of [...trackIds]) {
+              const loc = assetForTrack.get(trackId);
+              if (!loc || typeof loc.id !== 'string' || typeof loc.root_id !== 'string' || typeof loc.relative !== 'string'
+                || !addLocation(loc.id, loc.root_id, loc.relative)) { rebuild = true; break; }
+            }
+            if (!rebuild) {
+              for (const assetId of assetIds) {
+                const loc = assetById.get(assetId);
+                if (!loc || typeof loc.id !== 'string' || typeof loc.root_id !== 'string' || typeof loc.relative !== 'string'
+                  || !addLocation(loc.id, loc.root_id, loc.relative)) { rebuild = true; break; }
+                for (const tr of trackForAsset.all(assetId)) {
+                  if (typeof tr.id === 'string') trackIds.add(tr.id);
+                }
+              }
+            }
+            if (!rebuild) {
+              for (const { rootId, prefix, upper } of directories.values()) {
+                if (cueInPrefix?.get(rootId, prefix, upper)) { rebuild = true; break; }
+                const siblings = siblingsInPrefix.all(rootId, prefix, upper);
+                if (siblings.length > 500) { rebuild = true; break; }
+                for (const sib of siblings) {
+                  if (typeof sib.track_id === 'string') trackIds.add(sib.track_id);
+                }
+                if (trackIds.size > 500) { rebuild = true; break; }
+              }
+            }
+            if (!rebuild) {
+              for (const trackId of trackIds) {
+                if (editionLink.get(trackId)) { rebuild = true; break; }
+              }
+            }
+          }
+        }
+        return { highWater, rebuild, trackIds: rebuild ? [] : [...trackIds] };
       });
     },
     queryTracks(page: dto.LocalLibraryQuery): dto.LocalLibraryQueryPage {

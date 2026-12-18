@@ -150,3 +150,20 @@ test('真实扫描作者只重读新名、同名重封与旧拒收 WAV，保留�
   assert.equal(state('长轨.wav').outcome, 'accepted'); assert.equal(state('新名.wav').outcome, 'accepted');
   assert.deepEqual(old, state('原拒收.mp3')); assert.deepEqual(hidden, state('原隔离.wav'));
 });
+
+test('version 2 单专辑定向修复：写入 album-only 凭据并使用 1a9e57aa 命令前缀，串行完成并等索引追平', async () => {
+  const f = await setup(['华语']);
+  const id = randomUUID();
+  const v2Output = path.join(f.directory, 'library-ingest-v1.' + id + '.status.json');
+  const v2Req = { version: 2, id, targets: [{ category: '华语', album: '王菲/2026-是名王菲[FLAC]' }] };
+  await writeFile(f.request, JSON.stringify(v2Req), { mode: 0o600 });
+  f.owner.datasetId = randomUUID();
+  await f.run();
+  assert.equal(f.commands.length, 1);
+  assert.ok(f.commands[0]!.startsWith('1a9e57aa-'));
+  const status = JSON.parse(await readFile(v2Output, 'utf8'));
+  assert.equal(status.version, 2);
+  assert.equal(status.state, 'completed');
+  assert.equal(status.results[0].category, '华语');
+  assert.equal(status.results[0].album, '王菲/2026-是名王菲[FLAC]');
+});

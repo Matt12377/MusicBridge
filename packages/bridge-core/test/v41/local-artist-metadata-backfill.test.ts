@@ -220,3 +220,26 @@ test('已有v1 sidecar增量接纳控制与去重表，原失败明细游标不�
     assert.equal(db.prepare('SELECT manual_paused FROM backfill_control WHERE id=1').get()!.manual_paused, 0);
   } finally { db.close(); }
 });
+
+test('单专辑定向入库 preserveCursor 仅推进尾部新增曲目，不把游标回退到 0 重扫历史曲目', async t => {
+  const directory = temporaryDirectory(); t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const f = fixture(2);
+  f.candidates[0]!.complete = true; f.candidates[1]!.complete = true;
+  const reads: string[] = [];
+  const coordinator = createArtistMetadataBackfillCoordinator({ collection: f.collection, directory, assertCurrent() {},
+    read: async candidate => { reads.push(candidate.track.id); return success(); } });
+  t.after(() => coordinator.close());
+  const first = await coordinator.runBatch(5);
+  assert.equal(first.cursor, 2); assert.equal(first.enumerationComplete, true);
+  // 新增第 3 首尾部曲目，并通过 preserveCursor 触发恢复
+  f.candidates.push({ ...f.candidates[1]!, ordinal: 3, complete: false,
+    track: { ...f.candidates[1]!.track, id: id(3), assetId: id(103) },
+    asset: { ...f.candidates[1]!.asset, id: id(103) },
+    relative: '王菲/2026-是名王菲/01.flac' });
+  await coordinator.recoverAfterScan(completedScan(), () => {}, { preserveCursor: true });
+  assert.equal(coordinator.status().cursor, 2, '游标应停在旧水位而非重置为 0');
+  assert.equal(coordinator.status().enumerationComplete, false);
+  const next = await coordinator.runBatch(5);
+  assert.equal(next.cursor, 3); assert.equal(next.enumerationComplete, true);
+  assert.deepEqual(reads, [id(3)]);
+});

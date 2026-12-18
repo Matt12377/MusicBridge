@@ -297,7 +297,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   let mobileWarmFlight: Promise<void> | undefined;
   let mobileRepreparePending = false;
   let mobileReprepareFlight: Promise<void> | undefined;
-  let notifyArtworkBatch: (rootId: string, sourceRevision: string) => void = () => {};
+  let notifyArtworkBatch: (rootId: string, sourceRevision: string, targeted?: boolean) => void = () => {};
   let artistBackfill: ArtistMetadataBackfillCoordinator | undefined;
   let artistMainReady = false;
   const mobileOwnerEpoch = options.localSourceEpoch ?? randomUUID();
@@ -318,17 +318,18 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
         return readIngestOrder(path.dirname(options.governanceDbPath!),scope);
       }}:{}),
     corePlaybackBudget: sourceProjection !== undefined,
-    onCommitted: (job,firstIngestBatch) => {
+    onCommitted: (job,firstIngestBatch,targeted) => {
       if (closing) return;
-      // 分批提交会改变目录水位，新增专辑由分页发现。独立封面只在本轮结束后重验一次。
-      if (job.phase === 'completed') notifyArtworkBatch(job.libraryRootId, job.jobId + ':completed');
+      // 分批提交会改变目录水位，新增专辑由分页发现。单专辑定向入库仅标脏发现新增专辑，不重置整库封面队列。
+      if (job.phase === 'completed') notifyArtworkBatch(job.libraryRootId, job.jobId + ':completed', targeted);
       scheduleDesktopWarm(firstIngestBatch ? 100 : job.phase === 'completed' ? 400 : 1500);
     },
     ...(scanSettings?{identity:options.collectionDatasetIdentity!,settings:scanSettings}:{}),
     ...(completedScanSnapshots?{onCompleted:async(job,context)=>{
       if(context?.retry){completedScanSnapshots.retry(job.jobId);return;}
-      completedScanSnapshots.captureCompleted(job.jobId);
-      await recoverArtistMetadataAfterScan(job);
+      // 单专辑定向入库不覆盖最近一次完整根扫描的完成快照，保留全库 lastSuccess 完整性。
+      if(!context?.targeted) completedScanSnapshots.captureCompleted(job.jobId);
+      await recoverArtistMetadataAfterScan(job, context?.targeted === true);
       if(!test)void startMobileReprepare();
       scheduleLocalArtistsWarm(1500);
     }}:{}),
@@ -386,7 +387,10 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     isBackfillBusy: () => desktopWarming || mobileWarmPending || mobileRepreparePending || catalogBackfillHolds > 0
       || (artistBackfill?.isActive() ?? false) || localScan.isActive(),
     ...(options.collectionDatasetIdentity ? { readLibraryOrganizations } : {}) });
-  notifyArtworkBatch = (rootId, sourceRevision) => albumRuntime.background?.notifyChanged(rootId, sourceRevision);
+  notifyArtworkBatch = (rootId, sourceRevision, targeted) => {
+    if (targeted) albumRuntime.background?.notifyDirty(rootId);
+    else albumRuntime.background?.notifyChanged(rootId, sourceRevision);
+  };
   // 目录请求与异步索引共用补读暂停计数。只有前台读取和它触发的准备任务可以让扫描让路。
   async function withCatalogRead<T>(action: () => Promise<T>, deadlineAtMs?: number, mode: 'read' | 'prepare' | 'background' = 'read'): Promise<T> {
     const checkDeadline = () => {
@@ -562,7 +566,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     void flight.then(() => pendingDispatches.delete(flight), () => pendingDispatches.delete(flight));
     return flight;
   }
-  async function recoverArtistMetadataAfterScan(job: Readonly<workbenchDto.ScanJobRecord>): Promise<void> {
+  async function recoverArtistMetadataAfterScan(job: Readonly<workbenchDto.ScanJobRecord>, preserveCursor = false): Promise<void> {
     if (!artistBackfill || closing || workbenchLife.signal.aborted) return;
     assertOpen();
     const recovered = structuredClone(job), root = collection.localCatalog.root(job.libraryRootId);
@@ -584,7 +588,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     checkRecovered();
     if (await sourceRootAvailability(source) !== 'ONLINE') return;
     checkRecovered();
-    await artistBackfill.recoverAfterScan(recovered, checkRecovered);
+    await artistBackfill.recoverAfterScan(recovered, checkRecovered, preserveCursor ? { preserveCursor: true } : undefined);
   }
   const mobileOwner = createMobileOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     localAlbums: albumRuntime.localAlbums, isPlaybackBusy: albumRuntime.isPlaybackBusy, dsdToPcmAvailable:()=>mobilePreparedCache?.qualified === true,
@@ -1378,7 +1382,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     if (!isProductionIngestOwner(directory)) return;
     const paths = new Map<string, string>();
     const task = runIngestOnce(directory, {
-      signal: workbenchLife.signal, idle: ingestReady,
+      signal: workbenchLife.signal, datasetId: identity.datasetId, idle: ingestReady,
       async resolveRoot(expected) {
         assertOpen();
         // 旧库可能仍有单艺人根。只对完整路径一致的已登记大类根检查在线状态。

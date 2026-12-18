@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { Dir, utimesSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createCollectionRepository } from '../../src/collection/repository.js';
 import { createLocalScanCoordinator } from '../../src/collection/local-scan-coordinator.js';
-import { ingestCommandId, offerIngestOrder, readIngestOrder, type IngestOrder } from '../../src/collection/ingest-priority.js';
+import { ingestCommandId, offerIngestOrder, readIngestOrder, type IngestOrder, type IngestOrderResult } from '../../src/collection/ingest-priority.js';
 import { authorizeSourceDirectory } from '../../src/recording/source-files.js';
 import { createScanReadAdmission } from '../../src/library/scan-read-admission.js';
 import { RUST_MEDIA_METADATA_PARSER_VERSION, type MetadataReaderPort, type MetadataReadResult } from '../../src/library/metadata-reader-types.js';
@@ -60,7 +60,7 @@ const metadata = (): MetadataReadResult => ({ status: 'ok', parserVersion: RUST_
   technical: { container: 'WAVE', codec: 'PCM', lossless: true, sampleRateHz: 48000, channels: 2, bitsPerSample: 16, durationSeconds: 1, evidence: 'bounded-parser-reported' },
   coverEvidence: [], readEvidence: { bytesRead: 0, readCalls: 0, maxReadBytes: 0, allocationBytes: 0, elapsedMs: 0, wholeAudioHash: false, wholeAudioDecode: false } });
 
-async function fixture(t: TestContext, relatives: string[], blockAfter = Infinity, order?:(scope:IngestOrder)=>Promise<string|undefined>) {
+async function fixture(t: TestContext, relatives: string[], blockAfter = Infinity, order?:(scope:IngestOrder)=>Promise<IngestOrderResult|undefined>) {
   const temporary = process.env.TMPDIR;
   assert.ok(temporary && path.isAbsolute(temporary));
   if (process.platform === 'darwin') assert.ok(isFixturePath(temporary, '/Volumes/LifeWeave/Developer/CommandLine/tmp'));
@@ -79,6 +79,7 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   const root = repository.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: source.id, role: 'library' });
   let admitted = admission(datasetId), blocked = true, holding = false;
   const reads: string[] = [], completedReads: string[] = [], committed: number[] = [], discoveries: ScanDiscovery[] = [];
+  const completedEvents: Array<{ jobId: string; targeted?: boolean }> = [], committedTargeted: Array<boolean | undefined> = [];
   const unblockers = new Set<() => void>();
   const reader: MetadataReaderPort = { async read(input, signal) {
     reads.push(input.relative);
@@ -101,7 +102,8 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
   observeDiscovery();
   const create = () => createLocalScanCoordinator({ repository, datasetId, assertCurrent() {}, reader, projection: admitted.port,
     ...(order ? {readIngestOrder:order}:{}),
-    onCommitted(job) { committed.push(Number(job.progress.visited)); } });
+    onCommitted(job, _first, targeted) { committed.push(Number(job.progress.visited)); committedTargeted.push(targeted); },
+    onCompleted: async (job, context) => { completedEvents.push({ jobId: job.jobId, targeted: context?.targeted }); } });
   let coordinator = create();
   t.after(async () => {
     await coordinator.close(); admitted.gate.close();
@@ -125,7 +127,7 @@ async function fixture(t: TestContext, relatives: string[], blockAfter = Infinit
     assert.fail('目录扫描没有在期限内提交首批。');
   }
   function unblock() { blocked = false; for (const release of [...unblockers]) release(); }
-  return { media, datasetId, root, reads, completedReads, committed, discoveries, partial, reopen,
+  return { media, datasetId, root, reads, completedReads, committed, committedTargeted, completedEvents, discoveries, partial, reopen,
     unblock, coordinator: () => coordinator, repository: () => repository };
 }
 
@@ -227,6 +229,56 @@ test('新歌优先：播放中断后冷重启，从原检查点继续，不漏�
   assert.equal(f.repository().localCatalog.pageTracks({offset:0,limit:200}).total,39);
   assert.deepEqual([...new Set(f.completedReads)].sort(),relatives.sort());
 });
+test('单专辑定向入库：凭据支持 album-only，仅扫目标专辑（含 CD1/CD2），不遍历同根旧目录，完成后标记 targeted', async t => {
+  const directory = await mkdtemp(path.join(process.env.TMPDIR!, 'musicbridge-scan-album-only-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const request: IngestOrder = { commandId: ingestCommandId(), datasetId: randomUUID(), libraryRootId: randomUUID(),
+    sourceRootId: randomUUID(), rootRevision: '1', rootPath: '/Volumes/RoonMusic-4/RoonMusic/华语' };
+  assert.equal(await offerIngestOrder(directory, request, '王菲/2026-是名王菲[FLAC]', 'album-only'), true);
+  assert.deepEqual(await readIngestOrder(directory, request), { relative: '王菲/2026-是名王菲[FLAC]', scope: 'album-only' });
+
+  const existing = Array.from({ length: 20 }, (_, i) => `已有艺人/专辑${i}/旧曲.wav`);
+  const targetTracks = ['目标/新发行/CD1/01.wav', '目标/新发行/CD2/02.wav'];
+  const f = await fixture(t, [...existing, ...targetTracks], Infinity, async () => ({ relative: '目标/新发行', scope: 'album-only' }));
+  // 先跑一次普通完整扫描建立既有曲库
+  const full = f.coordinator().start({ commandId: randomUUID(), libraryRootId: f.root.id, expectedRootRevision: f.root.revision });
+  await f.coordinator().privateWait(full.jobId);
+  assert.equal(f.coordinator().get(full.jobId).phase, 'completed');
+  assert.equal(f.completedEvents.at(-1)?.targeted, false);
+  const readsBefore = f.completedReads.length;
+  // 新增目标目录内的曲目，仅做 album-only 定向扫描
+  const added = '目标/新发行/CD2/03.wav';
+  await writeFile(path.join(f.media, added), Buffer.from('合成单曲数据'));
+  const targetedStart = f.coordinator().start({ commandId: ingestCommandId(), libraryRootId: f.root.id, expectedRootRevision: f.root.revision });
+  await f.coordinator().privateWait(targetedStart.jobId);
+  const done = f.coordinator().get(targetedStart.jobId);
+  assert.equal(done.phase, 'completed');
+  assert.deepEqual(done.progress, { visited: '3', accepted: '3', rejected: '0' });
+  assert.equal(f.completedEvents.at(-1)?.targeted, true);
+  assert.equal(f.committedTargeted.at(-1), true);
+  assert.deepEqual(f.completedReads.slice(readsBefore).sort(), [added]);
+  // 原有 20 首旧曲目 + 新专辑 3 首全部完整保留
+  assert.equal(f.repository().localCatalog.pageTracks({ offset: 0, limit: 200 }).total, 23);
+});
+
+test('单专辑定向入库：大专辑中断后冷重启，仅续扫剩余目标曲目不退回全根且保持 targeted 标记', async t => {
+  const existing = ['已有/旧专辑/旧曲.wav', '已有/旧专辑2/旧曲2.wav'];
+  const targetTracks = Array.from({ length: 38 }, (_, i) => `目标/大合集/曲目${String(i).padStart(2, '0')}.wav`);
+  const f = await fixture(t, [...existing, ...targetTracks], 18, async () => ({ relative: '目标/大合集', scope: 'album-only' }));
+  const started = f.coordinator().start({ commandId: ingestCommandId(), libraryRootId: f.root.id, expectedRootRevision: f.root.revision });
+  const partial = await f.partial(started.jobId);
+  await f.coordinator().yieldForMedia();
+  assert.equal(f.coordinator().get(started.jobId).phase, 'paused');
+  await f.reopen();
+  await f.coordinator().privateRecoverAvailable();
+  await f.coordinator().privateWait(partial.jobId);
+  const done = f.coordinator().get(partial.jobId);
+  assert.equal(done.phase, 'completed');
+  assert.deepEqual(done.progress, { visited: '38', accepted: '38', rejected: '0' });
+  assert.equal(f.completedEvents.at(-1)?.targeted, true);
+  assert.deepEqual([...new Set(f.completedReads)].sort(), targetTracks.sort());
+});
+
 test('新歌优先：普通任务不加载预检凭据，伪造或过期目录按原完整扫描',async t=>{
   for(const [hint,commandId] of [['目标/专辑',randomUUID()],['../非法',ingestCommandId()],['目标/不存在',ingestCommandId()]] as const){
     let calls=0;

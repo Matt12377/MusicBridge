@@ -1,3 +1,4 @@
+import { isIngestCommand } from '../ingest-priority.js'
 import { playbackIdleWindow } from '../../mobile/playback-idle.js'
 import type { MobileSqlWorkerOptions } from './mobile-sql-worker.js'
 import { randomUUID } from 'node:crypto'
@@ -195,7 +196,31 @@ export function createLocalAlbumOwnerRuntime(options: {
     readRevision: () => `${options.repository.localCatalog.privateAlbumBrowserRevision()}:${options.repository.localScan.privateAlbumBrowserRevision()}`,
     readPersistedArtwork: request => artwork.persistedState(request),
     readRootSourceRevision(rootId) {
-      const row = options.repository.localCatalog.privateRead(db => db.prepare("SELECT j.data FROM local_scan_jobs j WHERE j.dataset_id=? AND j.library_root_id=? AND json_extract(j.data,'$.phase')='completed' AND EXISTS(SELECT 1 FROM local_scan_batches b WHERE b.job_id=j.id AND b.phase='committed') ORDER BY j.rowid DESC LIMIT 1").get(options.datasetId!, rootId))
+      const row = options.repository.localCatalog.privateRead(db => {
+        const rows = db.prepare("SELECT j.id, j.data FROM local_scan_jobs j WHERE j.dataset_id=? AND j.library_root_id=? AND json_extract(j.data,'$.phase')='completed' AND EXISTS(SELECT 1 FROM local_scan_batches b WHERE b.job_id=j.id AND b.phase='committed') ORDER BY j.rowid DESC LIMIT 64").all(options.datasetId!, rootId)
+        for (const candidate of rows) {
+          const jobId = String(candidate.id)
+          const start = db.prepare("SELECT command_id FROM local_scan_receipts WHERE job_id=? AND operation='start' LIMIT 1").get(jobId)
+          if (typeof start?.command_id === 'string' && isIngestCommand(start.command_id)) {
+            const first = db.prepare("SELECT request FROM local_scan_receipts WHERE job_id=? AND operation='discover' ORDER BY rowid LIMIT 1").get(jobId)
+            if (typeof first?.request === 'string') {
+              try {
+                const discovery = (JSON.parse(first.request) as { discovery?: { entries?: Array<{ frontier?: string[] }>; frontier?: string[] } }).discovery
+                const sampleFrontier = discovery?.entries?.[0]?.frontier ?? discovery?.frontier ?? []
+                const tail = sampleFrontier.at(-1)
+                let walksRoot = tail === ''
+                if (!walksRoot && typeof tail === 'string' && tail.startsWith('~scan-v1/')) {
+                  const decoded = JSON.parse(Buffer.from(tail.slice('~scan-v1/'.length), 'base64url').toString('utf8')) as { relative?: unknown }
+                  walksRoot = decoded?.relative === ''
+                }
+                if (!walksRoot) continue
+              } catch { /* 无法解析 discover 时保守按完整扫描对待 */ }
+            }
+          }
+          return candidate
+        }
+        return undefined
+      })
       if (!row) return null
       const job: unknown = JSON.parse(String(row.data))
       if (!isScanJobRecord(job)) throw new Error('封面补齐的原扫描批次身份无效。')

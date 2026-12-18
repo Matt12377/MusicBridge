@@ -209,7 +209,7 @@ export function createArtistMetadataBackfillCoordinator(options: {
     },
     resume(): void { check(); database(); suspended = false; if (!manuallyPaused) phase = 'idle'; schedule(0); },
     /** 只接受原Owner新发生的完成事件；快照回读和重启不生成恢复许可。 */
-    async recoverAfterScan(job: Readonly<ScanJobRecord>, assertRecovered: () => void): Promise<void> {
+    async recoverAfterScan(job: Readonly<ScanJobRecord>, assertRecovered: () => void, options?: { preserveCursor?: boolean }): Promise<void> {
       check(); assertRecovered();
       if (!isScanJobRecord(job) || job.phase !== 'completed') throw new Error('艺人补读恢复只接受已完成的原扫描。');
       const recovered = structuredClone(job);
@@ -226,8 +226,12 @@ export function createArtistMetadataBackfillCoordinator(options: {
       current.exec('BEGIN IMMEDIATE');
       try {
         current.prepare('INSERT INTO completed_scans VALUES(?,?)').run(recovered.jobId, fingerprint);
-        // 失败pin仍保留；只有原扫描更新的文件资格才会重新读取，完整数组直接跳过FD。
-        current.prepare('UPDATE progress SET cursor=0,enumeration_complete=0 WHERE id=1').run();
+        // 失败pin仍保留；单专辑定向入库只推进尾部新曲目，不把游标回退到 0 重扫整库。
+        if (options?.preserveCursor) {
+          current.prepare('UPDATE progress SET enumeration_complete=0 WHERE id=1').run();
+        } else {
+          current.prepare('UPDATE progress SET cursor=0,enumeration_complete=0 WHERE id=1').run();
+        }
         current.exec('COMMIT');
       } catch (error) { current.exec('ROLLBACK'); throw error; }
       if (!manuallyPaused && !suspended) phase = 'idle';
