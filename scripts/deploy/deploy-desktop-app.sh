@@ -5,6 +5,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
+# M2 Max 在 /Applications 原位升级，不能混用旧的 releases/current 软链接流程。
+if [[ "${1:-}" == --m2-* || "${CORE_SSH_TARGET:-}" == m2max ]]; then
+  exec /bin/bash "$SCRIPT_DIR/deploy-m2.sh" "$@"
+fi
+
 : "${CORE_SSH_TARGET:?请设置 CORE_SSH_TARGET，例如 macmini 或 roonstation@<verified-core-endpoint>}"
 
 SSH_ARGS=(
@@ -29,6 +34,10 @@ run_rollback() {
   remote_ssh env ROLLBACK_SHA="$rollback_sha" RUN_ID="$rollback_run_id" /bin/bash -s <<'REMOTE_ROLLBACK'
 set -euo pipefail
 
+if [[ "$(/usr/sbin/scutil --get LocalHostName)" == Mac-Studio-M2Max ]]; then
+  printf '%s\n' 'M2 Max 使用完整冷备，拒绝通过旧版软链接回滚' >&2
+  exit 2
+fi
 rollback_sha="${ROLLBACK_SHA:?}"
 run_id="${RUN_ID:?}"
 product="Mousa"
@@ -327,6 +336,10 @@ printf 'DEPLOY_APP_ASAR_SHA256=%s\n' "$local_asar_sha"
 
 remote_ssh env REMOTE_ARCHIVE="$remote_archive" /bin/bash -s <<'REMOTE_PREFLIGHT'
 set -e
+if [[ "$(/usr/sbin/scutil --get LocalHostName)" == Mac-Studio-M2Max ]]; then
+  printf '%s\n' 'M2 Max 请使用 deploy:m2 原位升级入口' >&2
+  exit 2
+fi
 remote_archive="${REMOTE_ARCHIVE:?}"
 if [[ -e "$remote_archive" || -L "$remote_archive" ]]; then
   printf '%s\n' REMOTE_ARCHIVE_ALREADY_EXISTS >&2

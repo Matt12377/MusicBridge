@@ -48,6 +48,10 @@ node scripts/ci/verify-boundaries.mjs
 
 更完整的测试与验证命令请见 [START_HERE.md](START_HERE.md) 与 [AGENTS.md](AGENTS.md)。
 
+## M2 Max 升级与回滚保留
+
+M2 Max 的正式升级统一使用 [原位升级入口](scripts/deploy/README.md)。先执行 `corepack pnpm@10.17.1 run deploy:m2:check` 只读核验。获得本次安装授权并通过发布检查后，使用 `corepack pnpm@10.17.1 run deploy:m2 /绝对路径/Mousa-版本-构建号.zip`。升级工具核实新版服务、曲库、账号和完整回滚点后，自动清除本轮暂存和验证副本，保留刚替换下来的版本。异常中断使用 `deploy:m2:resume` 重新核验。
+
 ## 安全原则
 
 - Control API（`38501`）与默认 Stream Gateway（`38502`）仅绑定 loopback。
