@@ -37,6 +37,16 @@ const query = (value: Partial<LocalAlbumSqlMobileQuery>): LocalAlbumSqlMobileQue
   kind: 'groups', offset: 0, limit: 1, query: '', rootId: null, albumKey: null, trackId: null, editionId: null, groupHash: null, ...value,
 });
 
+const DISC_SUBDIR_RE = /(?:^|\/)(?:cd|disc)[\s_-]*\d+$/iu;
+
+export interface RecentDirectoryAlbumCandidate {
+  rootId: string;
+  dir: string;
+  albumDir: string;
+  trackId: string;
+  addedAt: string;
+}
+
 /** 复用原SQL、Root scope和成员事实；派生身份不写发行关系，也不构造另一份业务目录。 */
 export function createMobileLocalAlbumProjection(options: {
   collection: CollectionRepository; datasetId: string; ownerEpoch: string; assertCurrent(): void;
@@ -227,11 +237,55 @@ export function createMobileLocalAlbumProjection(options: {
     editionCountByKey: ReadonlyMap<string, number>;
     projectedByKey: ReadonlyMap<string, LocalAlbumSqlMobileRow['album']>;
     dirByAlbumKey: ReadonlyMap<string, string>;
+    rowByDir: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
+    rowByRepTrackId: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
   } | null = null;
+  function indexMobileRowsByDir(
+    items: readonly LocalAlbumSqlMobileRow[],
+    projectedByKey?: ReadonlyMap<string, LocalAlbumSqlMobileRow['album']>,
+  ): {
+    rowByDir: Map<string, LocalAlbumSqlMobileRow>;
+    rowByRepTrackId: Map<string, LocalAlbumSqlMobileRow>;
+  } {
+    const rowByDir = new Map<string, LocalAlbumSqlMobileRow>();
+    const rowByRepTrackId = new Map<string, LocalAlbumSqlMobileRow>();
+    const preferRow = (existing: LocalAlbumSqlMobileRow | undefined, candidate: LocalAlbumSqlMobileRow): boolean => {
+      if (!existing) return true;
+      const existingProj = projectedByKey?.get(`${existing.album.rootId}\0${existing.album.id}`) ?? existing.album;
+      const candidateProj = projectedByKey?.get(`${candidate.album.rootId}\0${candidate.album.id}`) ?? candidate.album;
+      return candidateProj.trackCount > existingProj.trackCount;
+    };
+    for (const row of items) {
+      const k = `${row.album.rootId}\0${row.album.id}`;
+      const projected = projectedByKey?.get(k) ?? row.album;
+      if (projected.trackCount <= 0 || projected.masterKind === 'whole-disc-split') continue;
+      if (row.album.representativeTrackId && preferRow(rowByRepTrackId.get(row.album.representativeTrackId), row)) {
+        rowByRepTrackId.set(row.album.representativeTrackId, row);
+      }
+      const dir = typeof row.directory === 'string' ? row.directory : '';
+      if (!dir) continue;
+      const dirKey = `${row.album.rootId}\0${dir}`;
+      if (preferRow(rowByDir.get(dirKey), row)) {
+        rowByDir.set(dirKey, row);
+      }
+      if (DISC_SUBDIR_RE.test(dir)) {
+        const parentDir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+        if (parentDir) {
+          const parentKey = `${row.album.rootId}\0${parentDir}`;
+          if (!rowByDir.has(parentKey)) {
+            rowByDir.set(parentKey, row);
+          }
+        }
+      }
+    }
+    return { rowByDir, rowByRepTrackId };
+  }
   function getFoldedMobileAlbums(initial: string): {
     rows: readonly LocalAlbumSqlMobileRow[];
     editionCountByKey: ReadonlyMap<string, number>;
     projectedByKey: ReadonlyMap<string, LocalAlbumSqlMobileRow['album']>;
+    rowByDir: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
+    rowByRepTrackId: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
   } | null {
     const gov = options.governanceProjector;
     const readAll = localAlbums.privateMobile.allGroups;
@@ -242,6 +296,8 @@ export function createMobileLocalAlbumProjection(options: {
         rows: foldedMobileCache.rows,
         editionCountByKey: foldedMobileCache.editionCountByKey,
         projectedByKey: foldedMobileCache.projectedByKey,
+        rowByDir: foldedMobileCache.rowByDir,
+        rowByRepTrackId: foldedMobileCache.rowByRepTrackId,
       };
     }
     const all = guarded(() => readAll());
@@ -274,8 +330,53 @@ export function createMobileLocalAlbumProjection(options: {
       rows.push(orig);
       if (work.editionCount >= 2) editionCountByKey.set(k, work.editionCount);
     }
-    foldedMobileCache = { key, rows, editionCountByKey, projectedByKey, dirByAlbumKey };
-    return { rows, editionCountByKey, projectedByKey };
+    const { rowByDir, rowByRepTrackId } = indexMobileRowsByDir(all.items, projectedByKey);
+    foldedMobileCache = { key, rows, editionCountByKey, projectedByKey, dirByAlbumKey, rowByDir, rowByRepTrackId };
+    return { rows, editionCountByKey, projectedByKey, rowByDir, rowByRepTrackId };
+  }
+  function resolveRecentDirectoryAlbums(
+    entries: readonly RecentDirectoryAlbumCandidate[],
+    expectedRevision: string,
+    limit: number,
+  ): { items: Array<{ album: MobileAlbum; addedAt: string }>; libraryRevision: string } | null {
+    const readAll = localAlbums.privateMobile.allGroups;
+    if (!readAll) return null;
+    const initial = currentRevision();
+    const start = revision(initial, true);
+    if (start !== expectedRevision) return changed();
+    let rowByDir: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
+    let rowByRepTrackId: ReadonlyMap<string, LocalAlbumSqlMobileRow>;
+    let editionCountByKey: ReadonlyMap<string, number> | undefined;
+    let projectedByKey: ReadonlyMap<string, LocalAlbumSqlMobileRow['album']> | undefined;
+    const folded = getFoldedMobileAlbums(initial);
+    if (folded) {
+      rowByDir = folded.rowByDir;
+      rowByRepTrackId = folded.rowByRepTrackId;
+      editionCountByKey = folded.editionCountByKey;
+      projectedByKey = folded.projectedByKey;
+    } else {
+      const all = guarded(() => readAll());
+      if (all.revision !== initial) return changed();
+      const indexed = indexMobileRowsByDir(all.items);
+      rowByDir = indexed.rowByDir;
+      rowByRepTrackId = indexed.rowByRepTrackId;
+    }
+    const items: Array<{ album: MobileAlbum; addedAt: string }> = [];
+    const seenIds = new Set<string>();
+    for (const entry of entries) {
+      if (items.length >= limit) break;
+      const row = rowByDir.get(`${entry.rootId}\0${entry.dir}`)
+        ?? rowByDir.get(`${entry.rootId}\0${entry.albumDir}`)
+        ?? rowByRepTrackId.get(entry.trackId);
+      if (!row) continue;
+      const k = `${row.album.rootId}\0${row.album.id}`;
+      const resolvedAlbum = guarded(() => album(initial, row, null, editionCountByKey?.get(k), projectedByKey?.get(k)));
+      if (seenIds.has(resolvedAlbum.id)) continue;
+      seenIds.add(resolvedAlbum.id);
+      items.push({ album: resolvedAlbum, addedAt: entry.addedAt });
+    }
+    if (currentRevision() !== initial) return changed();
+    return { items, libraryRevision: start };
   }
   function album(
     initial: string,
@@ -1093,5 +1194,5 @@ export function createMobileLocalAlbumProjection(options: {
       selectionRevision: selRev,
       contentType: 'image/jpeg', bytes: new Uint8Array(outBytes) };
   }
-  return { refresh, catalogRevision, catalog, catalogAsync, selected, resolveTrack, resolveSourceTrack, resolveAlbum: group, artwork };
+  return { refresh, catalogRevision, catalog, catalogAsync, selected, resolveTrack, resolveSourceTrack, resolveAlbum: group, resolveRecentDirectoryAlbums, artwork };
 }

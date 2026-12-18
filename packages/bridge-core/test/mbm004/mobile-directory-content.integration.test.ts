@@ -404,3 +404,86 @@ test('目录内容：最近添加先按当前可见目录筛选再分页，停�
     f.assertReadonly(stamp); await f.assertOriginals(); assert.deepEqual(await readFile(visibleFile), visibleBytes);
   } finally { key.fill(0); await f.close(); }
 });
+
+test('目录内容：纯目录库（无 local_catalog_editions）最近添加按目录快路径返回规范 ma 专辑、支持稳定游标翻页且绝不吞掉 PREPARING', { concurrency: false }, async t => {
+  await withDomain(t, async c => {
+    const recent = (limit: number, cursor?: string): MobileContentOwnerDispatch => ({
+      action: 'dispatch',
+      operation: 'listRecentlyAddedAlbums',
+      scope: c.scope,
+      request: {
+        path: '/mobile/v1/ui/home/added-albums',
+        pathParameters: {},
+        query: cursor === undefined ? { limit } : { limit, cursor },
+        body: null,
+      },
+    });
+    const page1 = snapshot(await c.dispatch(recent(2)));
+    const body1 = page1.reply.body as {
+      items: Array<MobileAlbum & { addedAt: string }>;
+      libraryRevision: string;
+      nextCursor: string | null;
+    };
+    assert.equal(body1.items.length, 2);
+    assert.ok(body1.nextCursor !== null);
+    assert.ok(body1.items.every(item => item.id.startsWith('ma:') && item.source === 'local' && Number.isFinite(Date.parse(item.addedAt))));
+    assert.ok(Date.parse(body1.items[0]!.addedAt) >= Date.parse(body1.items[1]!.addedAt));
+
+    const page2 = snapshot(await c.dispatch(recent(2, body1.nextCursor!)));
+    const body2 = page2.reply.body as {
+      items: Array<MobileAlbum & { addedAt: string }>;
+      libraryRevision: string;
+      nextCursor: string | null;
+    };
+    assert.equal(body2.items.length, 1);
+    assert.equal(body2.nextCursor, null);
+    assert.equal(body2.libraryRevision, body1.libraryRevision);
+    assert.ok(Date.parse(body2.items[0]!.addedAt) <= Date.parse(body1.items[1]!.addedAt));
+
+    const allIds = [...body1.items, ...body2.items].map(item => item.id);
+    assert.equal(new Set(allIds).size, 3);
+    for (const id of allIds) {
+      assert.ok(c.albums.some(album => album.id === id), `最近添加返回的 ${id} 必须是真实目录专辑`);
+      const detail = await c.f.domain.mobileMain!({
+        kind: 'catalog',
+        datasetId: c.f.datasetId,
+        request: {
+          operation: 'getAlbum',
+          serverId: c.f.serverId,
+          offset: 0,
+          limit: 1,
+          q: '',
+          albumId: null,
+          itemId: id,
+          expectedRevision: null,
+          catalogPlaybackEnabled: true,
+        },
+      });
+      assert.ok(!('kind' in detail) && detail.items.length === 1 && detail.items[0]!.id === id);
+    }
+    assert.equal((await c.dispatch({ action: 'revalidate', scope: c.scope, snapshotId: page1.snapshotId })).kind, 'content-revalidated');
+
+    // 验证当底层目录处于 ARTIST_INDEX_PREPARING 时，不会吞错退化为空列表
+    const contentModule = await import(new URL('../../dist/mobile/content-owner-service.js', import.meta.url).href) as typeof import('../../src/mobile/content-owner-service.js');
+    const preparingService = contentModule.createMobileContentOwnerService({
+      collection: c.f.repository,
+      datasetId: c.f.datasetId,
+      ownerEpoch: c.f.ownerEpoch,
+      catalog: {
+        dispatch: async () => ({ kind: 'mobile-error', status: 503, code: 'ARTIST_INDEX_PREPARING', retryable: false, outcome: null }),
+        catalogRevision: () => body1.libraryRevision,
+      },
+      assertCurrent: () => { c.f.repository.readonlySnapshotStamp(); },
+      limits,
+    });
+    const prepKey = randomBytes(32);
+    try {
+      assert.equal((await preparingService.dispatch({ action: 'initialize', serverId: c.f.serverId, datasetId: c.f.datasetId, key: Buffer.from(prepKey) })).kind, 'content-initialized');
+      assert.equal((await preparingService.dispatch({ action: 'updateScope', scope: c.scope })).kind, 'content-scope-updated');
+      failure(await preparingService.dispatch(recent(50)), 503, 'ARTIST_INDEX_PREPARING');
+    } finally {
+      prepKey.fill(0);
+      await preparingService.close();
+    }
+  });
+});

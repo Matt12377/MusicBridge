@@ -4,7 +4,7 @@ import {
   mobileInteger, mobileTrackSelectionEquals,
 } from '@music-bridge/contracts';
 import type {
-  LocalLibraryTrackDetail, MobileAddedAlbumRecord, MobileContentReadContext,
+  LocalLibraryTrackDetail, MobileAddedAlbumRecord, MobileAlbum, MobileContentReadContext,
   MobileFavoriteAlbumRecord, MobileJsonValue, MobileRequestMap, MobileTrack,
   MobileTrackSelection, MobileUIAlbumRecord,
 } from '@music-bridge/contracts';
@@ -36,6 +36,7 @@ import {
 } from './types.js';
 import { mobileCapabilitySync, mobileCapabilityReject } from './capability-trace.js';
 import { mobileSourceLookupId, parseMobileTrackId } from './local-album-identity.js';
+import type { RecentDirectoryAlbumCandidate } from './local-album-projection.js';
 
 export const MOBILE_CONTENT_OWNER_SNAPSHOT_LIMIT = 16;
 export const MOBILE_CONTENT_OWNER_SNAPSHOT_TTL_MS = 15_000;
@@ -82,6 +83,11 @@ export interface MobileContentOwnerServiceOptions {
     dispatch(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult | Promise<MobileOwnerPrivateResult>;
     catalogRevision(catalogPlaybackEnabled?: boolean): string;
     refresh?(): Promise<void>;
+    resolveRecentDirectoryAlbums?(
+      entries: readonly RecentDirectoryAlbumCandidate[],
+      expectedRevision: string,
+      limit: number,
+    ): Promise<{ items: Array<{ album: MobileAlbum; addedAt: string }>; libraryRevision: string } | null>;
   };
   limits: MobileContentStateLimits; now?: () => number;
 }
@@ -383,16 +389,23 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
         return { kind: 'editions' as const, rows };
       }
 
-      if (visibleRoots.length === 0) return { kind: 'directories' as const, rows: [] as Array<{ trackId: string; addedAt: string }> };
+      if (visibleRoots.length === 0) return { kind: 'directories' as const, rows: [] as RecentDirectoryAlbumCandidate[] };
       const visibleSet = new Set(visibleRoots);
       const NUMBERED_FILE_RE = /^\s*(?:track\s*)?\d{1,3}(?:[\s._\-、]|$)/iu;
       const DISC_SUBDIR_RE = /(?:^|\/)(?:cd|disc)[\s_-]*\d+$/iu;
-      let anchorMs = Math.floor(now() / 60_000) * 60_000;
+      let anchorMs = Math.floor(now() / 3_600_000) * 3_600_000;
       try {
-        const latestJob = db.prepare("SELECT json_extract(data,'$.finishedAt') AS finished_at, json_extract(data,'$.updatedAt') AS updated_at FROM local_scan_jobs ORDER BY rowid DESC LIMIT 1").get() as { finished_at?: string | null; updated_at?: string | null } | undefined;
-        const parsedTs = Date.parse(latestJob?.finished_at || latestJob?.updated_at || '');
-        if (Number.isFinite(parsedTs)) anchorMs = parsedTs;
-      } catch { /* fallback to rounded now */ }
+        // 用 local_catalog_ledger 最新写入时间做锚点：同一 libraryRevision 下跨页翻页时间戳完全稳定，避免 iOS 跨分钟校验失败。
+        const latestLedger = db.prepare('SELECT created_at FROM local_catalog_ledger ORDER BY rowid DESC LIMIT 1').get() as { created_at?: string | null } | undefined;
+        const parsedLedger = Date.parse(latestLedger?.created_at || '');
+        if (Number.isFinite(parsedLedger)) {
+          anchorMs = parsedLedger;
+        } else {
+          const latestJob = db.prepare("SELECT json_extract(data,'$.finishedAt') AS finished_at, json_extract(data,'$.updatedAt') AS updated_at FROM local_scan_jobs ORDER BY rowid DESC LIMIT 1").get() as { finished_at?: string | null; updated_at?: string | null } | undefined;
+          const parsedJob = Date.parse(latestJob?.finished_at || latestJob?.updated_at || '');
+          if (Number.isFinite(parsedJob)) anchorMs = parsedJob;
+        }
+      } catch { /* fallback to deterministic hour bucket */ }
 
       const tailRows = db.prepare(`
         SELECT a.rowid, a.root_id, a.relative, t.id AS track_id, t.data AS track_data
@@ -402,7 +415,7 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
         LIMIT 4000
       `).all() as Array<{ rowid: number; root_id: string; relative: string; track_id: string; track_data: string }>;
 
-      const chosen = new Map<string, { trackId: string; priority: number }>();
+      const chosen = new Map<string, { rootId: string; dir: string; albumDir: string; trackId: string; priority: number }>();
       const order: string[] = [];
       for (const row of tailRows) {
         if (!visibleSet.has(row.root_id)) continue;
@@ -419,17 +432,23 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
         const priority = !isSegment && !isCdImage && isNumbered ? 3 : !isSegment && !isCdImage ? 2 : !isCdImage ? 1 : 0;
         const existing = chosen.get(key);
         if (!existing) {
-          if (order.length >= 120) continue;
-          chosen.set(key, { trackId: row.track_id, priority });
+          if (order.length >= 160) continue;
+          chosen.set(key, { rootId: row.root_id, dir, albumDir, trackId: row.track_id, priority });
           order.push(key);
         } else if (priority > existing.priority) {
-          chosen.set(key, { trackId: row.track_id, priority });
+          chosen.set(key, { rootId: row.root_id, dir, albumDir, trackId: row.track_id, priority });
         }
       }
-      const rows = order.map((key, idx) => ({
-        trackId: chosen.get(key)!.trackId,
-        addedAt: new Date(anchorMs - idx * 1000).toISOString(),
-      }));
+      const rows: RecentDirectoryAlbumCandidate[] = order.map((key, idx) => {
+        const picked = chosen.get(key)!;
+        return {
+          rootId: picked.rootId,
+          dir: picked.dir,
+          albumDir: picked.albumDir,
+          trackId: picked.trackId,
+          addedAt: new Date(anchorMs - idx * 1000).toISOString(),
+        };
+      });
       return { kind: 'directories' as const, rows };
     });
 
@@ -443,23 +462,45 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     } else {
       const targetLen = offset + query.limit + 1;
       const resolvedAll: MobileAddedAlbumRecord[] = [];
-      const seenAlbumIds = new Set<string>();
-      for (const row of plan.rows) {
-        if (resolvedAll.length >= targetLen) break;
-        const lookupId = mobileSourceLookupId(row.trackId);
-        if (!lookupId) continue;
+      let usedFastPath = false;
+      if (plan.rows.length > 0 && catalog.resolveRecentDirectoryAlbums) {
+        checkScope(req.scope); reserveSlot(); catalogReads++;
+        let fast: { items: Array<{ album: MobileAlbum; addedAt: string }>; libraryRevision: string } | null = null;
         try {
-          const trackSnap = await catalogRead({
-            operation: 'getTrack', offset: 0, limit: 1, q: '', albumId: null, itemId: lookupId, expectedRevision: null,
-          }, req.scope);
-          const firstTrack = trackSnap.items[0] as { albumId?: string } | undefined;
-          const albumId = typeof firstTrack?.albumId === 'string' ? firstTrack.albumId : '';
-          if (!albumId || seenAlbumIds.has(albumId)) continue;
-          const resolved = await localAlbum(albumId, req.scope);
-          seenAlbumIds.add(albumId);
-          resolvedAll.push({ ...resolved.album, source: 'local', addedAt: row.addedAt });
-        } catch {
-          // 跳过被治理隐藏、整轨备份或扫描中的个别曲目，保证首页最近入库不报错
+          fast = await catalog.resolveRecentDirectoryAlbums(plan.rows, revision, targetLen);
+          checkScope(req.scope);
+        } finally { catalogReads--; }
+        if (fast !== null) {
+          usedFastPath = true;
+          if (fast.libraryRevision !== revision || libraryRevision() !== revision) return changed();
+          for (const entry of fast.items) {
+            const parsed = mobileContentResponseSnapshot('uiAlbum', entry.album);
+            if (!parsed.ok || parsed.value.source !== 'local') return changed();
+            resolvedAll.push({ ...parsed.value, source: 'local', addedAt: entry.addedAt });
+          }
+        }
+      }
+      if (!usedFastPath) {
+        const seenAlbumIds = new Set<string>();
+        for (const row of plan.rows) {
+          if (resolvedAll.length >= targetLen) break;
+          const lookupId = mobileSourceLookupId(row.trackId);
+          if (!lookupId) continue;
+          try {
+            const trackSnap = await catalogRead({
+              operation: 'getTrack', offset: 0, limit: 1, q: '', albumId: null, itemId: lookupId, expectedRevision: null,
+            }, req.scope);
+            const firstTrack = trackSnap.items[0] as { albumId?: string } | undefined;
+            const albumId = typeof firstTrack?.albumId === 'string' ? firstTrack.albumId : '';
+            if (!albumId || seenAlbumIds.has(albumId)) continue;
+            const resolved = await localAlbum(albumId, req.scope);
+            seenAlbumIds.add(albumId);
+            resolvedAll.push({ ...resolved.album, source: 'local', addedAt: row.addedAt });
+          } catch (error) {
+            // 仅跳过缺失/被治理隐藏的单条 404；绝不吞掉 503 ARTIST_INDEX_PREPARING/BUSY 或 409 SOURCE_CHANGED，以免客户端误判为空列表隐藏栏目。
+            if (error instanceof MobileServiceError && error.status === 404) continue;
+            throw error;
+          }
         }
       }
       const pageItems = resolvedAll.slice(offset, offset + query.limit);

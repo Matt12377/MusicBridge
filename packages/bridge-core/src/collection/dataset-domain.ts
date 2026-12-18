@@ -615,7 +615,35 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   // 内容复用同一 Owner 的隔离目录读取；同步提交围栏只取原投影修订，不重查目录页。
   const mobileContent = createMobileContentOwnerService({ collection, datasetId: identity.datasetId, ownerEpoch: mobileOwnerEpoch,
     ...(governanceProjector ? { privateLyrics } : {}),
-    catalog: { dispatch: dispatchMobileOwner, catalogRevision: mobileOwner.catalogRevision, refresh: mobileOwner.refreshCatalog }, limits: { stateBytes: 16 * 1024 * 1024, receipts: 1024, albums: 10000,
+    catalog: {
+      dispatch: dispatchMobileOwner,
+      catalogRevision: mobileOwner.catalogRevision,
+      refresh: mobileOwner.refreshCatalog,
+      resolveRecentDirectoryAlbums: async (entries, expectedRevision, limit) => {
+        assertOpen();
+        if (localScan.isActive() && !mobileRepreparePending) void startMobileReprepare();
+        if (mobileWarmPending || mobileRepreparePending) {
+          throw new MobileServiceError(503, 'ARTIST_INDEX_PREPARING', false);
+        }
+        if (mobileWarmFailed) {
+          throw new MobileServiceError(503, 'BUSY', false);
+        }
+        try {
+          return await withCatalogRead(async () => {
+            await mobileOwner.refreshCatalog();
+            return mobileOwner.resolveRecentDirectoryAlbums(entries, expectedRevision, limit);
+          }, Date.now() + 10_000);
+        } catch (error) {
+          if (error instanceof MobileServiceError && error.status === 503 && error.code === 'BUSY'
+            && !closing && albumRuntime.localAlbums.privateMobile.prepare
+            && albumRuntime.localAlbums.privateMobile.isPrepared?.() === false) {
+            void startMobileReprepare();
+            throw new MobileServiceError(503, 'ARTIST_INDEX_PREPARING', false);
+          }
+          throw error;
+        }
+      },
+    }, limits: { stateBytes: 16 * 1024 * 1024, receipts: 1024, albums: 10000,
       favoriteTracks: 100000, playlists: 10000, playlistTracks: 100000 },
     assertCurrent: () => { assertOpen(); if (!scanBootReady) throw new CollectionError('INVENTORY_UNAVAILABLE', '内容 Owner 尚未 commitBoot。'); } });
   const mobileSources = createMobileOwnerSourceService({ collection, tickets: localTickets, datasetId: identity.datasetId,

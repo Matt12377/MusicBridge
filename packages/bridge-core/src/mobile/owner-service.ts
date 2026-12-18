@@ -11,7 +11,7 @@ import { createMobileSealedStateStore } from './sealed-state-store.js';
 import { createMobilePlaybackHistoryOwnerStore } from './playback-history-owner-store.js';
 import { catalogTraceStep, catalogTraceAsync, catalogTraceEvent } from './catalog-private-trace.js';
 import { parseMobileSourceLookup } from './local-album-identity.js';
-import { createMobileLocalAlbumProjection, type MobileLocalAlbums } from './local-album-projection.js';
+import { createMobileLocalAlbumProjection, type MobileLocalAlbums, type RecentDirectoryAlbumCandidate } from './local-album-projection.js';
 import type { GovernanceOverlayProjector } from '../governance/overlay-projector.js';
 import { MobileAuthPersistenceError, MobileServiceError, type MobileOwnerArtworkSnapshot, type MobileOwnerCatalogRequest, type MobileOwnerCatalogSnapshot, type MobileOwnerPrivateRequest, type MobileOwnerPrivateResult } from './types.js';
 
@@ -37,6 +37,11 @@ export interface MobileOwnerLegacyService {
   catalogRevision(catalogPlaybackEnabled?: boolean): string;
   refreshCatalog(): Promise<void>;
   dispatchCurrentCatalog(input: MobileOwnerPrivateRequest): MobileOwnerPrivateResult;
+  resolveRecentDirectoryAlbums(
+    entries: readonly RecentDirectoryAlbumCandidate[],
+    expectedRevision: string,
+    limit: number,
+  ): { items: Array<{ album: MobileAlbum; addedAt: string }>; libraryRevision: string } | null;
   close(): void;
 }
 export interface MobileOwnerDirectoryService extends Omit<MobileOwnerLegacyService, 'dispatch'> {
@@ -297,7 +302,18 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
       current(); if (!isMobileOwnerPrivateResult(result, input)) throw new MobileAuthPersistenceError('unknown'); return result;
     } catch (error) { return reject(error, allowRetryable); }
   }
+  function resolveRecentDirectoryAlbums(
+    entries: readonly RecentDirectoryAlbumCandidate[],
+    expectedRevision: string,
+    limit: number,
+  ): { items: Array<{ album: MobileAlbum; addedAt: string }>; libraryRevision: string } | null {
+    current();
+    if (!directory) return null;
+    const result = directory.resolveRecentDirectoryAlbums(entries, expectedRevision, limit);
+    current();
+    return result;
+  }
   const close = (): void => { playbackHistory?.close(); };
-  if (directory) return { dispatch: dispatchMobile, dispatchLegacy, dispatchMobile, catalogRevision, refreshCatalog, dispatchCurrentCatalog, close };
-  return { dispatch: dispatchLegacy, dispatchLegacy, dispatchMobile, catalogRevision, refreshCatalog, dispatchCurrentCatalog, close };
+  if (directory) return { dispatch: dispatchMobile, dispatchLegacy, dispatchMobile, catalogRevision, refreshCatalog, dispatchCurrentCatalog, resolveRecentDirectoryAlbums, close };
+  return { dispatch: dispatchLegacy, dispatchLegacy, dispatchMobile, catalogRevision, refreshCatalog, dispatchCurrentCatalog, resolveRecentDirectoryAlbums, close };
 }
