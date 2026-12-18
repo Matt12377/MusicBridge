@@ -11,6 +11,8 @@ import { authorizeSourceDirectory } from '../../src/recording/source-files.js'
 import { isLocalAlbumOwnerReadResult } from '../../src/collection/local-album-browser/owner-protocol.js'
 import { isLocalAlbumMainResponse, type LocalAlbumMainRequest } from '../../src/collection/local-album-browser/main-protocol.js'
 import { createLocalAlbumOwnerService } from '../../src/collection/local-album-browser/owner-port.js'
+import { LocalAlbumReadError } from '../../src/collection/local-album-browser/grouping.js'
+import { MobileServiceError } from '../../src/mobile/types.js'
 import type { LocalAlbumLibraryOrganization } from '../../src/collection/local-album-browser/sql-types.js'
 import type { ScanPreparedBatch, ScanPreparedItem } from '../../src/collection/local-scan-store.js'
 import { readLibraryOperationLine, type LibraryOperationEvent } from '../../src/shared/library-operation-log.js'
@@ -408,4 +410,75 @@ test('本地专辑单曲只读预览：核对当前版次、轨道和文件，�
   assert.deepEqual(await readFile(audio),Buffer.alloc(256))
   await writeFile(audio,Buffer.alloc(257))
   await assert.rejects(f.owner.queryAlbumTracks(read))
+})
+
+test('7.10.10 生产态全库分组未热或失效时，allGroups 与后台候选绝不在 Owner 线程同步 compactGroups', async t => {
+  const events = observe(t), f = await fixture(t)
+  f.submit([accepted('稳定/01.wav'), accepted('原版/01.wav'), accepted('再版/01.wav')])
+  const file = path.join(f.directory, 'desktop-albums-first.v1.json')
+  const { Worker } = await import('node:worker_threads')
+  let started = 0, exited = 0, nameRev = '1'
+  const service = createLocalAlbumOwnerService({
+    repository: f.repository, datasetId: f.datasetId, firstPageFile: file,
+    assertCurrent() {}, readRootViews: async () => f.roots(), readLibraryOrganizations: () => [],
+    nameEnhancements: { revision: () => nameRev, read: () => [] },
+    lyricsInventory: { revision: () => '0', read: () => 'unknown' },
+    savedArtworkInventory: { revision: () => '1', read: () => null, readProjected: () => null },
+    readArtwork: async () => ({ image: null, status: 'ready' }),
+    mobileSqlWorker: {
+      databaseFile: path.join(f.directory, 'collection.v1.sqlite'),
+      workerFactory(options) {
+        started++
+        const child = new Worker(new URL('../../src/collection/local-album-browser/mobile-sql-worker-entry.ts', import.meta.url),
+          { ...options, execArgv: ['--import', 'tsx'] })
+        child.once('exit', () => { exited++ })
+        return child
+      },
+    },
+  })
+  try {
+    await service.privateMobile.refresh()
+    assert.equal(service.isCompactWarm(), false)
+    assert.equal(service.isDesktopWarming(), false)
+
+    // 1. 后台封面候选在冷缓存下必须拒绝回退主线程单根 compactGroups
+    await assert.rejects(
+      service.privateBackgroundCandidates({ rootId: f.root.id, offset: 0, limit: 10 }, new AbortController().signal),
+      (err: unknown) => err instanceof LocalAlbumReadError && err.code === 'SNAPSHOT_CHANGED',
+    )
+    assert.equal(codeCount(events, 'COMPACT_BUILT'), 0, '后台候选绝不能在 Owner 主线程同步构建分组')
+
+    // 2. 手机 allGroups 在冷缓存下必须返回 503 ARTIST_INDEX_PREPARING 并自动拉起子线程 warmDesktop
+    assert.throws(
+      () => service.privateMobile.allGroups!(),
+      (err: unknown) => err instanceof MobileServiceError && err.status === 503 && err.code === 'ARTIST_INDEX_PREPARING' && err.retryable === false,
+    )
+    assert.equal(service.isDesktopWarming(), true, 'allGroups 冷未命中必须立即拉起后台子线程预热')
+    assert.equal(codeCount(events, 'COMPACT_BUILT'), 0, 'allGroups 冷未命中绝不能在 Owner 主线程同步构建分组')
+
+    // 3. 等待共享预热结束后，allGroups 与后台候选均直接命中全库缓存（0 次主线程 COMPACT_BUILT）
+    await service.warmDesktop()
+    assert.equal(started, 1); assert.equal(exited, 1)
+    assert.equal(service.isDesktopWarming(), false)
+    assert.equal(service.isCompactWarm(), true)
+    const warmGroups = service.privateMobile.allGroups!()
+    assert.equal(warmGroups.total, 3)
+    const candidates = await service.privateBackgroundCandidates({ rootId: f.root.id, offset: 0, limit: 10 }, new AbortController().signal)
+    assert.equal(candidates.items.length, 3)
+    assert.equal(codeCount(events, 'COMPACT_BUILT'), 0, '热身后读取不应在 Owner 主线程触发 COMPACT_BUILT')
+
+    // 4. 模拟非增量变更导致的缓存失效（例如名称增强修订推进）：再次保护，不回退同步全扫
+    nameRev = '2'
+    assert.equal(service.isCompactWarm(), false)
+    assert.throws(
+      () => service.privateMobile.allGroups!(),
+      (err: unknown) => err instanceof MobileServiceError && err.status === 503 && err.code === 'ARTIST_INDEX_PREPARING',
+    )
+    assert.equal(service.isDesktopWarming(), true)
+    await service.warmDesktop()
+    assert.equal(started, 2); assert.equal(exited, 2)
+    assert.equal(service.isCompactWarm(), true)
+    assert.equal(service.privateMobile.allGroups!().total, 3)
+    assert.equal(codeCount(events, 'COMPACT_BUILT'), 0, '缓存失效重热也必须完全在只读子线程完成')
+  } finally { await service.stopDesktop(); service.close() }
 })

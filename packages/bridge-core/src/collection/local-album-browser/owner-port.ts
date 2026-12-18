@@ -348,13 +348,27 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       return readCurrentMobile(request)
     }),
     current: readCurrentMobile,
-    ...(sql.privateAlbumBrowserAllMobileGroups ? { allGroups: (): ReturnType<LocalAlbumSqlPort['privateAlbumBrowserMobile']> => withInventoryRead(() => {
-      const current = scope(false)
-      options.assertReadActive?.()
-      const page = sql.privateAlbumBrowserAllMobileGroups!(current)
-      seal(current)
-      return page
-    }) } : {}),
+    ...(sql.privateAlbumBrowserAllMobileGroups ? { allGroups: (): ReturnType<LocalAlbumSqlPort['privateAlbumBrowserMobile']> => {
+      const canBackgroundWarm = Boolean(workerOptions && options.firstPageFile && datasetId && options.lyricsInventory)
+      const result = withInventoryRead(() => {
+        const current = scope(false)
+        options.assertReadActive?.()
+        if (canBackgroundWarm && !catalog.privateWarmAlbumGroups(current)) {
+          seal(current)
+          return null
+        }
+        const page = sql.privateAlbumBrowserAllMobileGroups!(current)
+        seal(current)
+        return page
+      })
+      if (result === null) {
+        // 生产大库全库分组尚未热身时，绝不在 Dataset Owner 主线程同步跑 compactGroups(null) 阻塞手机心跳；
+        // 立即交给只读子线程 warmDesktop 异步构建，并按既有准备协议返回 503 ARTIST_INDEX_PREPARING 供客户端轮询。
+        void warmDesktop().catch(() => {})
+        throw new MobileServiceError(503, 'ARTIST_INDEX_PREPARING', false)
+      }
+      return result
+    } } : {}),
   }
   function assertRead(read: LocalAlbumPrivateReadOptions): void {
     options.assertCurrent()
@@ -451,10 +465,9 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
         const cached = snapshot && !savedInventoryFailure ? readFirstPage(snapshot.file, snapshot.key, request) : undefined
         // 后台任务只允许消费已有结构，遇到并发变更必须重试，不能在 Owner 上退回全量重算。
         if (preheating && !cached && !catalog.privateWarmAlbumGroups(current)) changed()
-        // 有合格的磁盘页时直接显示。缺页时先退出库存读屏障，再共用正在准备的结构。
+        // 有合格的磁盘页时直接显示。缺页且全库分组未热时，先退出库存读屏障并由后台只读线程预建全库分组，避免在 Dataset Owner 主线程同步重算阻塞心跳与手机连接。
         if (canJoin && !cached && versioned && !preheating && read.purpose !== 'background'
             && workerOptions && options.firstPageFile && datasetId && options.lyricsInventory
-            && request.rootId === null && request.filter === 'all' && request.query === ''
             && !catalog.privateWarmAlbumGroups(current)) { seal(current); return null }
         const originalPage = cached ?? sql.privateAlbumBrowserQuery(request, current)
         const page = options.savedArtworkInventory || options.readPreparedArtwork ? { ...originalPage, items: originalPage.items.map(album => ({ ...album,
@@ -481,7 +494,13 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       })
       const immediate = readOnce(true)
       if (immediate) return immediate
-      try { await warmDesktop() } catch { /* 后台失败时，重新核对来源并保留原始 SQL 兜底。 */ }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try { await warmDesktop(); break }
+        catch { if (attempt === 1) break }
+        assertRead(read)
+        await refresh()
+        assertRead(read)
+      }
       assertRead(read)
       await refresh()
       assertRead(read)
@@ -494,6 +513,18 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
   async function queryVersionedAlbums(request: dto.LocalAlbumQuery, read: LocalAlbumPrivateReadOptions = {}): Promise<dto.LocalAlbumVersionedPage> {
     return readAlbumPage(request, read, true)
   }
+  /** 纯内存检查当前全库（rootId=null）分组缓存是否已就绪；不触发任何同步全表扫描。 */
+  function isCompactWarm(): boolean {
+    try {
+      return withInventoryRead(() => {
+        const current = scope(false)
+        const hit = catalog.privateWarmAlbumGroups(current)
+        seal(current)
+        return hit
+      })
+    } catch { return false }
+  }
+  const isDesktopWarming = (): boolean => warming !== undefined
   /** 只交给同Owner后台闭包；public query的purpose字段不能选择此读取。 */
   async function privateBackgroundCandidates(request: LocalAlbumBackgroundCandidateQuery, signal: AbortSignal): Promise<LocalAlbumBackgroundCandidatePage> {
     return protect(async () => {
@@ -502,6 +533,10 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
       await refresh(); assertRead({ signal })
       return withInventoryRead(() => {
         const current = scope(true)
+        if (workerOptions && options.firstPageFile && datasetId && options.lyricsInventory && !catalog.privateWarmAlbumGroups(current)) {
+          seal(current)
+          changed()
+        }
         const page = sql.privateAlbumBrowserBackgroundCandidates(request, current)
         seal(current); assertRead({ signal })
         if (!isLocalAlbumBackgroundCandidatePage(page, request)) return unavailable()
@@ -696,10 +731,10 @@ export function createLocalAlbumOwnerService(options: LocalAlbumOwnerPortOptions
   function clearObservations(): void { visibleAnchors.clear(); displayed = undefined; queueAuditEpoch = Object.freeze({}); generation++; observations.clear(); pending.clear(); observationSourceRevision = null; observationEpoch++; observationCount = 0; lastRevision = null }
   function invalidate(): void { clearObservations(); if (datasetId) options.repository.privateLocalAlbumArtworkObservations?.removeDataset(datasetId) }
   function invalidateRoot(libraryId:string):void{queueAuditEpoch = Object.freeze({});for(const values of [observations,pending])for(const [key,value]of values)if(value.rootId===libraryId)values.delete(key);observationCount=new Set([...observations.keys(),...pending.keys()]).size;options.repository.privateLocalAlbumArtworkObservations?.removeRoot(libraryId);observationEpoch++;lastRevision=null}
-  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, inspectPlaybackAlbum, rememberVisibleAlbums, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates, warmDesktop, stopDesktop,
+  return { queryAlbums, queryVersionedAlbums, queryAlbumTracks, getArtwork, inspectAlbum, inspectPlaybackAlbum, rememberVisibleAlbums, invalidate,invalidateRoot, privateMobile, privateBackgroundCandidates, isCompactWarm, isDesktopWarming, warmDesktop, stopDesktop,
     getCacheInfo: () => ({ mode: 'sql-paged' as const, revision: lastRevision, observationCount, bytes: Buffer.byteLength(JSON.stringify([...observations.values(), ...pending.values()])) }),
     close() { closedService = true; views = null; clearObservations() },
   }
 }
-export type LocalAlbumOwnerService = Omit<ReturnType<typeof createLocalAlbumOwnerService>, 'privateBackgroundCandidates' | 'warmDesktop' | 'stopDesktop'>
+export type LocalAlbumOwnerService = Omit<ReturnType<typeof createLocalAlbumOwnerService>, 'privateBackgroundCandidates' | 'isCompactWarm' | 'isDesktopWarming' | 'warmDesktop' | 'stopDesktop'>
 export type LocalAlbumPrivateMobilePort = LocalAlbumOwnerService['privateMobile']

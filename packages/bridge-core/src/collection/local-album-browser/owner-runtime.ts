@@ -1,3 +1,4 @@
+import { LocalAlbumReadError } from './grouping.js'
 import { isIngestCommand } from '../ingest-priority.js'
 import { playbackIdleWindow } from '../../mobile/playback-idle.js'
 import type { MobileSqlWorkerOptions } from './mobile-sql-worker.js'
@@ -134,7 +135,7 @@ export function createLocalAlbumOwnerRuntime(options: {
       if (sources && result.image) await artwork.retainDisplay(sources, result.image, () => { context.readSignal?.throwIfAborted(); seal() }, result.grid)
     },
   })
-  const { privateBackgroundCandidates, warmDesktop, stopDesktop, ...publicService } = service
+  const { privateBackgroundCandidates, isCompactWarm, isDesktopWarming, warmDesktop, stopDesktop, ...publicService } = service
   // 自动目录分页保持只读，不能把每张离屏专辑都写成前台优先任务。
   // Core独立发现并落盘；真实前台getArtwork继续沿原display读取许可。
   const localAlbums = { ...publicService,
@@ -179,12 +180,18 @@ export function createLocalAlbumOwnerRuntime(options: {
         return service.getArtwork(request, args[1])
       }),
   }
+  const canBackgroundWarm = Boolean(options.mobileSqlWorker && options.firstPageFile && options.datasetId && options.lyricsInventory)
+  async function ensureCompactWarm(signal?: AbortSignal): Promise<void> {
+    if (!canBackgroundWarm || isCompactWarm()) return
+    await warmDesktop()
+    signal?.throwIfAborted()
+    if (!isCompactWarm()) throw new LocalAlbumReadError('SNAPSHOT_CHANGED', '音乐库目录分组正在更新，请稍后重试。')
+  }
   const queue = options.repository.privateLocalAlbumArtworkQueue
-  let preparedArtworkDiscovery = false
   if (options.datasetId && options.projection && queue) background = createLocalAlbumArtworkBackground({
     datasetId: options.datasetId, queue, assertCurrent: options.assertCurrent,
-    isForegroundBusy: () => deferBackground() || foregroundReads > 0 || performance.now() < foregroundQuietUntilMs || performance.now() < artworkBackgroundQuietUntilMs,
-    ...(options.isBackfillBusy ? { isBackfillBusy: options.isBackfillBusy } : {}),
+    isForegroundBusy: () => deferBackground() || foregroundReads > 0 || performance.now() < foregroundQuietUntilMs || performance.now() < artworkBackgroundQuietUntilMs || isDesktopWarming(),
+    isBackfillBusy: () => Boolean(options.isBackfillBusy?.()) || isDesktopWarming(),
     async readAdmission(signal) {
       const result = await options.projection!.call('scanReadStatus', {}, { signal })
       if (!isDatasetProjectionResult('scanReadStatus', result)) throw new Error('后台来源准入状态无效。')
@@ -227,17 +234,20 @@ export function createLocalAlbumOwnerRuntime(options: {
       return `${job.jobId}:${job.phase === 'completed' ? 'completed' : 'scanning'}`
     },
     async queryCandidates(request, signal) {
-      // 与首屏共用同一份分组结果。封面发现不应在目录冷构建期间重新聚合全库。
-      if (!preparedArtworkDiscovery && options.mobileSqlWorker && options.datasetId && options.lyricsInventory) {
-        await warmDesktop()
-        preparedArtworkDiscovery = true
-      }
+      // 始终复用全库（rootId=null）只读线程预建分组；一旦扫描/写入使缓存失效，立即走子线程 warmDesktop 重建，
+      // 严禁在 Dataset Owner 主线程回退单根 compactGroups 造成跨根驱逐抖动并冻住手机心跳。
+      await ensureCompactWarm(signal)
       signal.throwIfAborted()
       return privateBackgroundCandidates(request, signal)
     },
-    getArtwork: (request, read) => service.getArtwork(request, read),
+    async getArtwork(request, read) {
+      // 后台封面任务在全库分组缓存未热时先由只读子线程预热，避免 getArtworkContext 回退同步 compactGroups(null) 阻塞 Owner。
+      await ensureCompactWarm(read?.signal)
+      read?.signal?.throwIfAborted()
+      return service.getArtwork(request, read)
+    },
   })
-  return { localAlbums, artwork, background, warmDesktop, stopDesktop, deferGalleryWriters, beginMobileActivity, beginMobileRequest, beginMobilePlaybackActivity, isPlaybackBusy, deferBackground, beginMobileControlActivity, endMobileControlActivity,
+  return { localAlbums, artwork, background, isDesktopWarming, warmDesktop, stopDesktop, deferGalleryWriters, beginMobileActivity, beginMobileRequest, beginMobilePlaybackActivity, isPlaybackBusy, deferBackground, beginMobileControlActivity, endMobileControlActivity,
     async close() {
       closed = true
       for (const leaseId of controlLeases.keys()) endMobileControlActivity(leaseId)

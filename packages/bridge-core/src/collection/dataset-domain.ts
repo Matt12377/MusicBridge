@@ -422,6 +422,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     // PREPARING 会提前结束请求，读取权必须覆盖整个派生索引事务。
     withRefresh: (action, mode) => withCatalogRead(action, undefined, mode) });
   const canBackgroundWarmArtists = Boolean(options.collectionDatasetIdentity && options.artistSearchDirectory && options.onBackgroundFatal && !test);
+  const isWarmingDesktop = () => desktopWarming || albumRuntime.isDesktopWarming();
   // 合并连续扫描通知；短批次只更新已建立的结构，扫描结束再发布首屏。
   let desktopTimer: ReturnType<typeof setTimeout> | undefined;
   let desktopDue = Infinity;
@@ -434,7 +435,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       desktopTimer = undefined;
       desktopDue = Infinity;
       if (closing || workbenchLife.signal.aborted) return;
-      if (desktopWarming || mobileWarmPending || mobileRepreparePending || localArtists.preparing
+      if (isWarmingDesktop() || mobileWarmPending || mobileRepreparePending || localArtists.preparing
         || albumRuntime.deferBackground() || performance.now() < artistInteractionQuietUntil || pendingDispatches.size > 0) {
         scheduleDesktopWarm(3000); return;
       }
@@ -463,7 +464,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
     const timer = setTimeout(() => {
       if (artistWarmTimer === timer) artistWarmTimer = undefined;
       if (closing || workbenchLife.signal.aborted || !scanBootReady) return;
-      if (desktopWarming || mobileWarmPending || mobileRepreparePending || localScan.isActive() || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
+      if (isWarmingDesktop() || mobileWarmPending || mobileRepreparePending || localScan.isActive() || catalogBackfillHolds > 0 || pendingDispatches.size > 0 || localArtists.preparing
         || (artistBackfill?.isActive() ?? false) || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground()) {
         scheduleLocalArtistsWarm(3000, retry);
         return;
@@ -493,7 +494,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   artistBackfill = options.collectionDatasetIdentity && options.projection && !test ? createArtistMetadataBackfillCoordinator({
     collection, directory: options.artistSearchDirectory ?? null, assertCurrent: artistCurrent,
     // PREPARING 已结束本次 dispatch，客户端仍会重试；保留这段间隔，避免索引刚完成就被补读再次推进水位。
-    isBusy: () => desktopWarming || catalogBackfillHolds > 0 || mobileWarmPending || mobileRepreparePending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground(),
+    isBusy: () => isWarmingDesktop() || catalogBackfillHolds > 0 || mobileWarmPending || mobileRepreparePending || pendingDispatches.size > 0 || localArtists.preparing || performance.now() < artistInteractionQuietUntil || albumRuntime.deferBackground(),
     read: (candidate, signal) => localScan.privateReadArtistMetadata(candidate, signal),
     onState: state => {
       logLibraryOperation('library', 'artists.metadata-backfill', state.phase === 'needs-attention' ? 'error' : 'complete',
@@ -511,7 +512,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       assertOpen();
       // 首次准备独立于手机服务和前台请求。在恢复扫描改变目录版本前留一次首屏构建机会。
       if (options.collectionDatasetIdentity && options.projection) {
-        if (!test && options.mobileSqlWorker && options.governanceDbPath && !desktopWarming && !albumRuntime.deferBackground() && !localScan.isActive()) {
+        if (!test && options.mobileSqlWorker && options.governanceDbPath && !isWarmingDesktop() && !albumRuntime.deferBackground() && !localScan.isActive()) {
           desktopWarming = true;
           let resumed = false;
           const resume = () => {
@@ -1369,7 +1370,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   function ingestReady(): boolean {
     assertOpen();
     if (mobileWarmFailed) throw new DatasetWorkbenchWireError('NOT_READY');
-    return scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive() && !desktopWarming
+    return scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive() && !isWarmingDesktop()
       && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
       && pendingDispatches.size <= 1 && !albumRuntime.deferBackground() && !artistBackfill?.isActive()
       && performance.now() >= artistInteractionQuietUntil;
@@ -1444,7 +1445,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
   }
   async function discoverNewMedia(): Promise<boolean> {
     const quiet = () => !closing && scanBootReady && !workbenchLife.signal.aborted && !localScan.isActive()
-      && !desktopWarming && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
+      && !isWarmingDesktop() && !mobileWarmPending && !mobileRepreparePending && !catalogBackfillHolds && !localArtists.preparing
       && pendingDispatches.size <= 1 && !albumRuntime.deferBackground() && !artistBackfill?.isActive()
       && performance.now() >= artistInteractionQuietUntil;
     if (!quiet() || !options.governanceDbPath) return false;
