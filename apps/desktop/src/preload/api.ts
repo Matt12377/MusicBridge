@@ -75,6 +75,7 @@ import type {
   MousaLocalArtworkBatchResult,
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreviewsResult,
+  MousaRecentLocalAlbumsResult,
   MousaTasteProfileSummary,
   LibraryGovernanceCommandPayloads,
   LibraryGovernanceCommandResults,
@@ -149,6 +150,7 @@ export interface MousaDaily35PublicApi {
   getLocalChannel: (request: MousaDaily35CommandPayloads['mousaDaily35.getLocalChannel']) => Promise<MousaLocalChannelPlaylist>
   getLocalChannelPreviews: (request?: MousaDaily35CommandPayloads['mousaDaily35.getLocalChannelPreviews']) => Promise<MousaLocalChannelPreviewsResult>
   getLocalArtworkBatch: (request: MousaDaily35CommandPayloads['mousaDaily35.getLocalArtworkBatch']) => Promise<MousaLocalArtworkBatchResult>
+  getRecentLocalAlbums?: (request?: MousaDaily35CommandPayloads['mousaDaily35.getRecentLocalAlbums']) => Promise<MousaRecentLocalAlbumsResult>
 }
 
 export type AppCommand = 'show-queue'

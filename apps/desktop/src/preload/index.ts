@@ -508,6 +508,7 @@ contextBridge.exposeInMainWorld(
       getLocalChannel: (request) => invokePerformance('mousaDaily35:local-channel', request),
       getLocalChannelPreviews: (request) => invokePerformance('mousaDaily35:local-channel-previews', request ?? {}),
       getLocalArtworkBatch: (request) => invokePerformance('mousaDaily35:local-artwork-batch', request),
+      getRecentLocalAlbums: (request) => invokePerformance('mousaDaily35:recent-local-albums', request ?? {}),
     },
     {
       getMonograph: (request) => invokePerformance('cassetteCatalog:book-monograph', request),

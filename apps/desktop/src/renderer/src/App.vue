@@ -23,7 +23,7 @@ import type {
   RemoteCoreTunnelState,
   TrackSummary,
   LocalPlayAction, LocalPlayRequest, ArtistCatalogPlayRequest,
-  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaLocalChannelId, MousaLocalChannelTrackItem, MousaRecordingSummary,
+  MousaDaily35Item, MousaHeartPlaylistEntry, MousaHeartSourceKind, MousaLocalChannelId, MousaLocalChannelTrackItem, MousaRecentLocalAlbum, MousaRecordingSummary,
 } from '@music-bridge/contracts'
 import * as localWorkbenchDto from '@music-bridge/contracts'
 import type { AppInfo } from '../../preload/api.js'
@@ -1193,6 +1193,26 @@ async function openRecordingAlbum(recording: MousaRecordingSummary): Promise<voi
   }
 }
 
+async function openRecentLocalAlbum(album: MousaRecentLocalAlbum): Promise<void> {
+  const generation = ++trackAlbumNavigationGeneration
+  const returnLabel = albumReturnLabelForView(currentView.value)
+  const target = await resolveLocalTrackAlbumReference(
+    {
+      trackId: album.representativeTrackId,
+      albumHint: album.title,
+      artists: album.artists,
+      title: album.title,
+    },
+    window.musicBridge,
+  )
+  if (generation !== trackAlbumNavigationGeneration) return
+  if (target) {
+    await catalogAlbumNavigation.openReference(target, returnLabel)
+    return
+  }
+  showToast(`正在索引「${album.title}」，请稍后刷新查看。`)
+}
+
 async function openCurrentTrackAlbum(): Promise<void> {
   const track = currentTrack.value
   if (!track) return
@@ -1763,7 +1783,10 @@ const libraryGovernance = useLibraryGovernance({
       if (kind !== 'lyrics') void albumBrowser.refresh()
       void albumBrowser.refreshAlbum()
     }
-    if (kind !== 'lyrics') void mousaDaily35.loadLocalChannelPreviews()
+    if (kind !== 'lyrics') {
+      void mousaDaily35.loadLocalChannelPreviews()
+      void mousaDaily35.loadRecentLocalAlbums(true)
+    }
   },
 })
 const corrections = manualCorrections(libraryGovernance, () => {
@@ -1882,6 +1905,7 @@ watch(desktopReadReady, ready => {
     void mousaDaily35.preloadHeartIndex()
     if (currentView.value === 'home' || currentView.value === 'local-hub') {
       void mousaDaily35.loadLocalChannelPreviews()
+      if (currentView.value === 'home') void mousaDaily35.loadRecentLocalAlbums(true)
       if (!mousaDaily35.daily35Issue.value && !mousaDaily35.daily35Loading.value) {
         void mousaDaily35.loadDaily35()
       }
@@ -1900,6 +1924,7 @@ watch([currentView, desktopReadReady, () => sidebar.activeSource.value], ([view,
   if (view === 'home' || view === 'local-hub') {
     void mousaDaily35.preloadHeartIndex()
     void mousaDaily35.loadLocalChannelPreviews()
+    if (view === 'home') void mousaDaily35.loadRecentLocalAlbums(true)
     if (view === 'local-hub' && !libraryGovernance.health.value && !libraryGovernance.healthLoading.value) {
       void libraryGovernance.loadHealth(false)
     }
@@ -2691,6 +2716,8 @@ onUnmounted(() => {
           :daily35-covers="homeDaily35Covers"
           :hearts-covers="homeHeartsCovers"
           :channel-previews="mousaDaily35.localChannelPreviews.value"
+          :recent-local-albums="mousaDaily35.recentLocalAlbums.value"
+          :recent-local-albums-loading="mousaDaily35.recentLocalAlbumsLoading.value"
           @navigate="navigate"
           @play="playTrack"
           @refresh-playlists="refreshHomeRecommendations"
@@ -2705,6 +2732,8 @@ onUnmounted(() => {
           @play-hearts="playHeartsFromHub"
           @open-local-channel="selectLocalChannel"
           @open-local-hub="navigateCatalogSource({ type: 'local-hub' })"
+          @open-recent-local-album="openRecentLocalAlbum"
+          @refresh-recent-local-albums="mousaDaily35.loadRecentLocalAlbums(true)"
         />
 
         <LocalMusicHubView

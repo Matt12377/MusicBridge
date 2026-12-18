@@ -346,46 +346,130 @@ export function createMobileContentOwnerService(options: MobileContentOwnerServi
     const revision = libraryRevision(), query = pageQuery(req.operation, req.request, req.scope);
     const offset = pageOffset(query, fields(req.request).cursor, revision);
     if (!collection.privateMobileCatalogAccess) return unavailable();
-    // 入库时间取原 create-edition 账本，不猜文件时间、扫描完成时间或手机 lastSeen。
-    const ordered = collection.privateMobileCatalogAccess(db => {
+    // 1) 优先兼容旧 create-edition 账本（存在手工发行记录时保持原口径与原测试语义）；
+    // 2) 当曲库全为目录扫描专辑（local_catalog_editions 为空）时，按 local_catalog_assets 尾序回溯最新入库目录专辑。
+    const plan = collection.privateMobileCatalogAccess(db => {
       const visibleRoots = collection.localCatalog.roots()
         .filter(root => root.role === 'library' && collection.localCatalog.privateLibraryManagementRootVisible(root.id)).map(root => root.id);
-      // 旧发行账本仍保留；只按当前目录相同的Root可见性筛成员，不逐项重投影整份目录。
-      const candidates = db.prepare(`SELECT e.id,EXISTS(SELECT 1 FROM local_catalog_edition_tracks l
-        JOIN local_catalog_tracks t ON t.id=l.track_id JOIN local_catalog_assets a ON a.id=t.asset_id
-        WHERE l.edition_id=e.id AND json_extract(l.data,'$.active')=1
-          AND a.root_id IN(SELECT value FROM json_each(?))) visible FROM local_catalog_editions e ORDER BY e.id`).iterate(JSON.stringify(visibleRoots));
-      const rows: { id: string; addedAt: string }[] = [];
-      let editionCreatedAt: Map<string, string> | undefined;
-      let visited = 0;
-      for (const row of candidates) {
-        if (++visited > 300000 || typeof row.id !== 'string') return limited();
-        if (row.visible === 0) continue;
-        if (row.visible !== 1) return unavailable();
-        const available = collection.localCatalog.privateMobileCandidates({ kind: 'tracks', offset: 0, limit: 1,
-          query: '', editionId: row.id, trackId: null });
-        if (!available.total) continue;
-        if (!editionCreatedAt) {
-          editionCreatedAt = new Map<string, string>();
-          for (const entry of db.prepare("SELECT json_extract(result,'$.id') AS id, created_at FROM local_catalog_ledger WHERE operation='create-edition' ORDER BY rowid").iterate()) {
-            if (typeof entry.id === 'string' && !editionCreatedAt.has(entry.id) && typeof entry.created_at === 'string') {
-              editionCreatedAt.set(entry.id, entry.created_at);
+      const hasAnyEdition = db.prepare('SELECT 1 FROM local_catalog_editions LIMIT 1').get() !== undefined;
+      if (hasAnyEdition) {
+        const candidates = db.prepare(`SELECT e.id,EXISTS(SELECT 1 FROM local_catalog_edition_tracks l
+          JOIN local_catalog_tracks t ON t.id=l.track_id JOIN local_catalog_assets a ON a.id=t.asset_id
+          WHERE l.edition_id=e.id AND json_extract(l.data,'$.active')=1
+            AND a.root_id IN(SELECT value FROM json_each(?))) visible FROM local_catalog_editions e ORDER BY e.id`).iterate(JSON.stringify(visibleRoots));
+        const rows: { id: string; addedAt: string }[] = [];
+        let editionCreatedAt: Map<string, string> | undefined;
+        let visited = 0;
+        for (const row of candidates) {
+          if (++visited > 300000 || typeof row.id !== 'string') return limited();
+          if (row.visible === 0) continue;
+          if (row.visible !== 1) return unavailable();
+          const available = collection.localCatalog.privateMobileCandidates({ kind: 'tracks', offset: 0, limit: 1,
+            query: '', editionId: row.id, trackId: null });
+          if (!available.total) continue;
+          if (!editionCreatedAt) {
+            editionCreatedAt = new Map<string, string>();
+            for (const entry of db.prepare("SELECT json_extract(result,'$.id') AS id, created_at FROM local_catalog_ledger WHERE operation='create-edition' ORDER BY rowid").iterate()) {
+              if (typeof entry.id === 'string' && !editionCreatedAt.has(entry.id) && typeof entry.created_at === 'string') {
+                editionCreatedAt.set(entry.id, entry.created_at);
+              }
             }
           }
+          const createdAt = editionCreatedAt.get(row.id);
+          if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return unavailable();
+          rows.push({ id: row.id, addedAt: createdAt });
         }
-        const createdAt = editionCreatedAt.get(row.id);
-        if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return unavailable();
-        rows.push({ id: row.id, addedAt: createdAt });
+        rows.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return { kind: 'editions' as const, rows };
       }
-      return rows.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+      if (visibleRoots.length === 0) return { kind: 'directories' as const, rows: [] as Array<{ trackId: string; addedAt: string }> };
+      const visibleSet = new Set(visibleRoots);
+      const NUMBERED_FILE_RE = /^\s*(?:track\s*)?\d{1,3}(?:[\s._\-、]|$)/iu;
+      const DISC_SUBDIR_RE = /(?:^|\/)(?:cd|disc)[\s_-]*\d+$/iu;
+      let anchorMs = Math.floor(now() / 60_000) * 60_000;
+      try {
+        const latestJob = db.prepare("SELECT json_extract(data,'$.finishedAt') AS finished_at, json_extract(data,'$.updatedAt') AS updated_at FROM local_scan_jobs ORDER BY rowid DESC LIMIT 1").get() as { finished_at?: string | null; updated_at?: string | null } | undefined;
+        const parsedTs = Date.parse(latestJob?.finished_at || latestJob?.updated_at || '');
+        if (Number.isFinite(parsedTs)) anchorMs = parsedTs;
+      } catch { /* fallback to rounded now */ }
+
+      const tailRows = db.prepare(`
+        SELECT a.rowid, a.root_id, a.relative, t.id AS track_id, t.data AS track_data
+        FROM local_catalog_assets a
+        JOIN local_catalog_tracks t ON t.asset_id = a.id
+        ORDER BY a.rowid DESC
+        LIMIT 4000
+      `).all() as Array<{ rowid: number; root_id: string; relative: string; track_id: string; track_data: string }>;
+
+      const chosen = new Map<string, { trackId: string; priority: number }>();
+      const order: string[] = [];
+      for (const row of tailRows) {
+        if (!visibleSet.has(row.root_id)) continue;
+        const rel = row.relative || '';
+        const slash = rel.lastIndexOf('/');
+        const dir = slash > 0 ? rel.slice(0, slash) : '';
+        const fileName = slash >= 0 ? rel.slice(slash + 1) : rel;
+        const albumDir = DISC_SUBDIR_RE.test(dir) ? dir.slice(0, Math.max(0, dir.lastIndexOf('/'))) : dir;
+        if (!albumDir) continue;
+        const key = `${row.root_id}\0${albumDir}`;
+        const isSegment = row.track_data.includes('"segment":{');
+        const isCdImage = /^cdimage\./iu.test(fileName);
+        const isNumbered = NUMBERED_FILE_RE.test(fileName);
+        const priority = !isSegment && !isCdImage && isNumbered ? 3 : !isSegment && !isCdImage ? 2 : !isCdImage ? 1 : 0;
+        const existing = chosen.get(key);
+        if (!existing) {
+          if (order.length >= 120) continue;
+          chosen.set(key, { trackId: row.track_id, priority });
+          order.push(key);
+        } else if (priority > existing.priority) {
+          chosen.set(key, { trackId: row.track_id, priority });
+        }
+      }
+      const rows = order.map((key, idx) => ({
+        trackId: chosen.get(key)!.trackId,
+        addedAt: new Date(anchorMs - idx * 1000).toISOString(),
+      }));
+      return { kind: 'directories' as const, rows };
     });
+
     const items: MobileAddedAlbumRecord[] = [];
-    for (const row of ordered.slice(offset, offset + query.limit)) items.push({
-      ...(await localAlbum(`la:${datasetId}:${row.id}`, req.scope)).album, source: 'local', addedAt: row.addedAt,
-    });
+    let totalCount = 0;
+    if (plan.kind === 'editions') {
+      totalCount = plan.rows.length;
+      for (const row of plan.rows.slice(offset, offset + query.limit)) items.push({
+        ...(await localAlbum(`la:${datasetId}:${row.id}`, req.scope)).album, source: 'local', addedAt: row.addedAt,
+      });
+    } else {
+      const targetLen = offset + query.limit + 1;
+      const resolvedAll: MobileAddedAlbumRecord[] = [];
+      const seenAlbumIds = new Set<string>();
+      for (const row of plan.rows) {
+        if (resolvedAll.length >= targetLen) break;
+        const lookupId = mobileSourceLookupId(row.trackId);
+        if (!lookupId) continue;
+        try {
+          const trackSnap = await catalogRead({
+            operation: 'getTrack', offset: 0, limit: 1, q: '', albumId: null, itemId: lookupId, expectedRevision: null,
+          }, req.scope);
+          const firstTrack = trackSnap.items[0] as { albumId?: string } | undefined;
+          const albumId = typeof firstTrack?.albumId === 'string' ? firstTrack.albumId : '';
+          if (!albumId || seenAlbumIds.has(albumId)) continue;
+          const resolved = await localAlbum(albumId, req.scope);
+          seenAlbumIds.add(albumId);
+          resolvedAll.push({ ...resolved.album, source: 'local', addedAt: row.addedAt });
+        } catch {
+          // 跳过被治理隐藏、整轨备份或扫描中的个别曲目，保证首页最近入库不报错
+        }
+      }
+      const pageItems = resolvedAll.slice(offset, offset + query.limit);
+      items.push(...pageItems);
+      const hasMore = resolvedAll.length > offset + pageItems.length;
+      totalCount = offset + pageItems.length + (hasMore ? 1 : 0);
+    }
     if (libraryRevision() !== revision) return changed();
     return snapshot(req, { status: 200, category: 'success', body: { items, libraryRevision: revision,
-      nextCursor: nextCursor(query, offset, items.length, ordered.length, revision) } },
+      nextCursor: nextCursor(query, offset, items.length, totalCount, revision) } },
     pageContext(req.scope, query, revision, offset, fields(req.request).cursor), { domainRevision: null, libraryRevision: revision });
   }
   function planRead(req: Extract<MobileContentOwnerRequest, { action: 'plan-read' }>): MobileContentOwnerReadPlan {

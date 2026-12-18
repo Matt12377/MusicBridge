@@ -10,6 +10,7 @@ import type {
   MousaLocalChannelId,
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreview,
+  MousaRecentLocalAlbum,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
 } from '@music-bridge/contracts'
@@ -117,6 +118,10 @@ export function useMousaDaily35(
   let localChannelPreviewsLoaded = false
   let localChannelPreviewsInFlight: Promise<void> | null = null
   let localChannelRequestSeq = 0
+  const recentLocalAlbums = ref<readonly MousaRecentLocalAlbum[]>([])
+  const recentLocalAlbumsLoading = ref(false)
+  let recentLocalAlbumsLoaded = false
+  let recentLocalAlbumsSeq = 0
   const profileSummary = ref<MousaTasteProfileSummary | null>(null)
   const activeAccountDomain = ref<string>('mousa:owner')
   const auditionExcludeMode = ref<boolean>(readAuditionMode('mousa:owner'))
@@ -639,6 +644,25 @@ export function useMousaDaily35(
     return job
   }
 
+  async function loadRecentLocalAlbums(force = false, limit = 24): Promise<void> {
+    const api = getApi()
+    if (!api?.getRecentLocalAlbums) return
+    if (recentLocalAlbumsLoaded && !force) return
+    const seq = ++recentLocalAlbumsSeq
+    const account = accountGeneration
+    recentLocalAlbumsLoading.value = true
+    try {
+      const res = await api.getRecentLocalAlbums({ limit })
+      if (seq !== recentLocalAlbumsSeq || account !== accountGeneration) return
+      recentLocalAlbums.value = res.albums
+      recentLocalAlbumsLoaded = true
+    } catch {
+      // 最近入库读取失败静默保留当前列表
+    } finally {
+      if (seq === recentLocalAlbumsSeq) recentLocalAlbumsLoading.value = false
+    }
+  }
+
   function resetOnAccountChange(nextAccountDomain?: string): void {
     ++accountGeneration
     ++dailyGeneration
@@ -668,6 +692,10 @@ export function useMousaDaily35(
     localChannelPlaylist.value = null
     localChannelPreviews.value = {}
     localChannelPreviewsLoaded = false
+    recentLocalAlbums.value = []
+    recentLocalAlbumsLoading.value = false
+    recentLocalAlbumsLoaded = false
+    ++recentLocalAlbumsSeq
     profileSummary.value = null
     impressionSentForIssue.clear()
     listening.reset()
@@ -689,6 +717,8 @@ export function useMousaDaily35(
     localChannelLoading,
     localChannelError,
     localChannelPreviews,
+    recentLocalAlbums,
+    recentLocalAlbumsLoading,
     profileSummary,
     auditionExcludeMode,
     setAuditionExcludeMode,
@@ -701,6 +731,7 @@ export function useMousaDaily35(
     loadDaily35,
     loadLocalChannel,
     loadLocalChannelPreviews,
+    loadRecentLocalAlbums,
     loadProfileSummary,
     toggleHeart,
     dislikeRecording,

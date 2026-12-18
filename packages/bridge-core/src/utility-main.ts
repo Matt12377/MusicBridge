@@ -457,6 +457,11 @@ async function dispatch(
         trackIds: p.trackIds,
       });
     }
+    case 'mousaDaily35.getRecentLocalAlbums': {
+      if (!runtime.mousaDaily35) throw new BridgeError('INTERNAL_ERROR', '最近入库服务未就绪', { httpStatus: 503 });
+      const p = request.payload as IpcCommandPayloads['mousaDaily35.getRecentLocalAlbums'];
+      return runtime.mousaDaily35.getRecentLocalAlbums({ limit: p.limit });
+    }
     case 'libraryGovernance.getHealth': {
       if (!runtime.libraryGovernance) throw new BridgeError('INTERNAL_ERROR', '本地曲库治理服务未就绪', { httpStatus: 503 });
       const p = request.payload as IpcCommandPayloads['libraryGovernance.getHealth'];

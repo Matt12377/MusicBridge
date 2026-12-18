@@ -13,6 +13,7 @@ import type {
   MousaLocalChannelPlaylist,
   MousaLocalChannelPreview,
   MousaLocalChannelPreviewsResult,
+  MousaRecentLocalAlbumsResult,
   MousaRecordingSourceRef,
   MousaRecordingSummary,
   MousaTasteProfileSummary,
@@ -1125,5 +1126,13 @@ export class MousaDaily35Service {
           trackIds: options.trackIds,
         }) ?? {});
     return { items };
+  }
+
+  getRecentLocalAlbums(options: { limit?: number | undefined } = {}): MousaRecentLocalAlbumsResult {
+    const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit)
+      ? Math.max(1, Math.min(60, options.limit))
+      : 20;
+    const albums = this.localCatalog?.listRecentlyAddedAlbums?.(limit) ?? [];
+    return { albums };
   }
 }

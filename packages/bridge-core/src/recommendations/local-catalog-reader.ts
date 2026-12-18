@@ -1,6 +1,6 @@
 import { foldTraditionalChinese } from '../smart-playlist/engine.js';
 import { matchingStyle, libraryBindings, openFileEvidencePointReader, type FileEvidencePointReader } from '../governance/catalog-evidence.js';
-import { normalizeRawGenreList, isPrimaryGenreCode, type LanguageCode, type MousaRecordingLanguage, type PrimaryGenreCode } from '@music-bridge/contracts';
+import { normalizeRawGenreList, isPrimaryGenreCode, type LanguageCode, type MousaRecentLocalAlbum, type MousaRecordingLanguage, type PrimaryGenreCode } from '@music-bridge/contracts';
 import type { SemanticInsightLookup, TrackSemanticInsightLite } from '../music-analysis/music-analysis-service.js';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { access, readdir, readFile, realpath } from 'node:fs/promises';
@@ -72,6 +72,7 @@ export interface LocalCatalogRecallPort {
     hashes?: readonly string[] | undefined;
     trackIds?: readonly string[] | undefined;
   }): Promise<Record<string, string>>;
+  listRecentlyAddedAlbums?(limit: number): MousaRecentLocalAlbum[];
   invalidateCache?(): void;
 }
 
@@ -1706,6 +1707,220 @@ export function createReadOnlyLocalCatalogReader(
           results.push(extra);
         }
         return results;
+      });
+    },
+
+    listRecentlyAddedAlbums(limit = 20): MousaRecentLocalAlbum[] {
+      const safeLimit = Math.max(1, Math.min(60, Math.floor(limit || 20)));
+      return withReadOnlyDb<MousaRecentLocalAlbum[]>([], db => {
+        // 1. 仅限当前有效且已授权的 library 根
+        const rootLabels = new Map<string, string>();
+        const activeRootIds = new Set<string>();
+        const unauthorizedSourceRoots = new Set<string>();
+        try {
+          for (const sr of db.prepare('SELECT id, data FROM source_roots').all() as Array<{ id: string; data: string }>) {
+            const parsed = safeJson<{ authorizationState?: string; path?: string; rootPath?: string; label?: string }>(sr.data, {});
+            if (parsed.authorizationState && parsed.authorizationState !== 'authorized') {
+              unauthorizedSourceRoots.add(sr.id);
+            }
+          }
+          for (const r of db.prepare('SELECT r.id, r.source_root_id, r.data, sr.data AS sr_data FROM local_catalog_roots r JOIN source_roots sr ON sr.id = r.source_root_id').all() as Array<{ id: string; source_root_id: string; data: string; sr_data: string }>) {
+            if (unauthorizedSourceRoots.has(r.source_root_id)) continue;
+            const rd = safeJson<{ role?: string; active?: boolean }>(r.data, {});
+            if (rd.role !== 'library' || rd.active === false) continue;
+            activeRootIds.add(r.id);
+            const srd = safeJson<{ path?: string; rootPath?: string; displayName?: string; label?: string }>(r.sr_data, {});
+            const rootPath = srd.rootPath || srd.path || '';
+            const label = srd.displayName || srd.label || (rootPath ? path.basename(rootPath) : '');
+            if (label) rootLabels.set(r.id, label);
+          }
+        } catch {
+          return [];
+        }
+        if (activeRootIds.size === 0) return [];
+
+        const suppressed = suppressedIds();
+        const scanLimit = Math.min(6000, Math.max(1500, safeLimit * 120));
+        const tailRows = db.prepare(`
+          SELECT a.rowid, a.id AS asset_id, a.root_id, a.relative, t.id AS track_id, t.data AS track_data
+          FROM local_catalog_assets a
+          JOIN local_catalog_tracks t ON t.asset_id = a.id
+          ORDER BY a.rowid DESC
+          LIMIT ?
+        `).all(scanLimit) as Array<{
+          rowid: number;
+          asset_id: string;
+          root_id: string;
+          relative: string;
+          track_id: string;
+          track_data: string;
+        }>;
+
+        const NUMBERED_FILE_RE = /^\s*(?:track\s*)?\d{1,3}(?:[\s._\-、]|$)/iu;
+        const DISC_SUBDIR_RE = /(?:^|\/)(?:cd|disc)[\s_-]*\d+$/iu;
+        interface Bucket {
+          rootId: string;
+          albumDir: string;
+          maxRowId: number;
+          entries: Array<{ trackId: string; assetId: string; relative: string; trackData: string; isSegment: boolean; isNumbered: boolean; isCdImage: boolean }>;
+        }
+        const buckets = new Map<string, Bucket>();
+        const orderedKeys: string[] = [];
+
+        for (const row of tailRows) {
+          if (!activeRootIds.has(row.root_id) || suppressed.has(row.track_id)) continue;
+          const rel = row.relative || '';
+          const slash = rel.lastIndexOf('/');
+          const dir = slash > 0 ? rel.slice(0, slash) : '';
+          const fileName = slash >= 0 ? rel.slice(slash + 1) : rel;
+          const albumDir = DISC_SUBDIR_RE.test(dir)
+            ? dir.slice(0, Math.max(0, dir.lastIndexOf('/')))
+            : dir;
+          if (!albumDir) continue;
+          const key = `${row.root_id}\0${albumDir}`;
+          let bucket = buckets.get(key);
+          if (!bucket) {
+            if (orderedKeys.length >= safeLimit * 2) continue;
+            bucket = { rootId: row.root_id, albumDir, maxRowId: row.rowid, entries: [] };
+            buckets.set(key, bucket);
+            orderedKeys.push(key);
+          }
+          bucket.entries.push({
+            trackId: row.track_id,
+            assetId: row.asset_id,
+            relative: rel,
+            trackData: row.track_data,
+            isSegment: row.track_data.includes('"segment":{'),
+            isNumbered: NUMBERED_FILE_RE.test(fileName),
+            isCdImage: /^cdimage\./iu.test(fileName),
+          });
+        }
+
+        if (orderedKeys.length === 0) return [];
+
+        const dirQueryStmt = db.prepare(`
+          SELECT a.id AS asset_id, a.relative, t.id AS track_id, t.data AS track_data
+          FROM local_catalog_assets a
+          JOIN local_catalog_tracks t ON t.asset_id = a.id
+          WHERE a.root_id = ? AND a.relative >= ? AND a.relative < ?
+          ORDER BY a.relative ASC
+          LIMIT 250
+        `);
+        const obsStmt = db.prepare(`
+          SELECT (SELECT o.data FROM local_catalog_observations o WHERE o.track_id = ? ORDER BY o.rowid DESC LIMIT 1) AS obs_data,
+                 (SELECT ov.data FROM local_catalog_overrides ov WHERE ov.track_id = ? LIMIT 1) AS override_data
+        `);
+
+        const selectedReps: Array<{
+          bucket: Bucket;
+          rep: { trackId: string; assetId: string; relative: string; trackData: string };
+          trackCount: number;
+          audioFormat?: string | undefined;
+        }> = [];
+
+        for (const key of orderedKeys) {
+          if (selectedReps.length >= safeLimit) break;
+          const bucket = buckets.get(key)!;
+          const prefix = `${bucket.albumDir}/`;
+          const upper = `${bucket.albumDir}0`;
+          const dirRows = dirQueryStmt.all(bucket.rootId, prefix, upper) as Array<{
+            asset_id: string;
+            relative: string;
+            track_id: string;
+            track_data: string;
+          }>;
+          const activeEntries = (dirRows.length > 0 ? dirRows : bucket.entries.map(e => ({
+            asset_id: e.assetId, relative: e.relative, track_id: e.trackId, track_data: e.trackData,
+          }))).filter(r => !suppressed.has(r.track_id)).map(r => {
+            const fileName = r.relative.includes('/') ? r.relative.slice(r.relative.lastIndexOf('/') + 1) : r.relative;
+            return {
+              trackId: r.track_id,
+              assetId: r.asset_id,
+              relative: r.relative,
+              trackData: r.track_data,
+              isSegment: r.track_data.includes('"segment":{'),
+              isNumbered: NUMBERED_FILE_RE.test(fileName),
+              isCdImage: /^cdimage\./iu.test(fileName),
+            };
+          });
+          if (activeEntries.length === 0) continue;
+
+          const nonSegments = activeEntries.filter(e => !e.isSegment);
+          const pool = nonSegments.length > 0 ? nonSegments : activeEntries;
+          const numberedPool = pool.filter(e => e.isNumbered && !e.isCdImage);
+          const effectivePool = numberedPool.length >= 2
+            ? numberedPool
+            : pool.filter(e => !e.isCdImage);
+          const finalPool = effectivePool.length > 0 ? effectivePool : pool;
+          finalPool.sort((a, b) => a.relative.localeCompare(b.relative, undefined, { numeric: true }));
+
+          const rep = finalPool[0]!;
+          selectedReps.push({
+            bucket,
+            rep,
+            trackCount: finalPool.length,
+            audioFormat: inferFormatFromRelative(rep.relative),
+          });
+        }
+
+        if (selectedReps.length === 0) return [];
+        const gov = loadGovernanceForSubset(
+          selectedReps.map(s => s.rep.trackId),
+          selectedReps.map(s => s.rep.assetId),
+        );
+        const bindings = loadArtworkBindings();
+        const albums: MousaRecentLocalAlbum[] = [];
+
+        for (const item of selectedReps) {
+          const { bucket, rep, trackCount } = item;
+          const metaRow = obsStmt.get(rep.trackId, rep.trackId) as { obs_data: string | null; override_data: string | null } | undefined;
+          const rawParsed = parseTrackRow({
+            id: rep.trackId,
+            asset_id: rep.assetId,
+            track_data: rep.trackData,
+            relative: rep.relative,
+            obs_data: metaRow?.obs_data ?? '{}',
+            override_data: metaRow?.override_data ?? null,
+          });
+          const parsed = rawParsed
+            ? (applyGovernanceOverlay(rawParsed, gov.overlays.get(rep.trackId), gov.durations.get(rep.assetId), gov.pinnedPrimaryDirs) ?? rawParsed)
+            : null;
+          const leafDir = path.basename(bucket.albumDir);
+          const parentArtist = bucket.albumDir.includes('/') ? bucket.albumDir.split('/')[0]?.trim() : '';
+          const folderMeta = extractAlbumAndEdition(leafDir, parentArtist || undefined);
+          const title = (parsed?.album || folderMeta.pureAlbum || leafDir).trim();
+          if (!title) continue;
+          const artists = (parsed?.artists?.filter(a => a.trim().length > 0) ?? []);
+          const finalArtists = artists.length > 0 ? artists : (parentArtist ? [parentArtist] : ['未知艺术家']);
+          const yearMatch = parsed?.year
+            ? String(parsed.year)
+            : (folderMeta.year ? String(folderMeta.year) : (/^((?:19|20)\d{2})\b/u.exec(leafDir)?.[1] ?? undefined));
+          const rawEditionLabel = (parsed?.editionLabel || folderMeta.editionLabel || '').trim();
+          const editionLabel = rawEditionLabel
+            .replace(/\s*[·・|\/]\s*(?:wav|flac|ape|dsd\d*|alac|aiff|mp3|m4a|24[-/]\d{2,3})$/iu, '')
+            .trim() || undefined;
+          const sourceLabel = rootLabels.get(bucket.rootId) || undefined;
+          const hiresMatch = /\[(24[-/]\d{2,3}|DSD\d*)\]/iu.exec(leafDir)?.[1]?.toUpperCase();
+          const audioFormat = hiresMatch || parsed?.audioFormat || item.audioFormat;
+          const artworkContentHash = matchArtworkHash(bindings, rep.trackId, bucket.rootId, rep.relative);
+
+          albums.push({
+            id: `${bucket.rootId}::${bucket.albumDir}`,
+            rootId: bucket.rootId,
+            albumDir: bucket.albumDir,
+            title,
+            artists: finalArtists,
+            ...(yearMatch ? { year: yearMatch } : {}),
+            ...(editionLabel ? { editionLabel } : {}),
+            ...(sourceLabel ? { sourceLabel } : {}),
+            ...(audioFormat ? { audioFormat } : {}),
+            trackCount,
+            representativeTrackId: rep.trackId,
+            ...(artworkContentHash ? { artworkContentHash } : {}),
+          });
+        }
+
+        return albums;
       });
     },
   };

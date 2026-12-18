@@ -432,6 +432,25 @@ export interface MousaTasteProfileSummary {
   indexVersion?: string;
 }
 
+export interface MousaRecentLocalAlbum {
+  id: string;
+  rootId: string;
+  albumDir: string;
+  title: string;
+  artists: readonly string[];
+  year?: string;
+  editionLabel?: string;
+  sourceLabel?: string;
+  audioFormat?: string;
+  trackCount: number;
+  representativeTrackId: string;
+  artworkContentHash?: string;
+}
+
+export interface MousaRecentLocalAlbumsResult {
+  albums: readonly MousaRecentLocalAlbum[];
+}
+
 export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.heartsList',
   'mousaDaily35.heartsToggle',
@@ -442,6 +461,7 @@ export const MOUSA_DAILY35_COMMANDS = [
   'mousaDaily35.getLocalChannel',
   'mousaDaily35.getLocalChannelPreviews',
   'mousaDaily35.getLocalArtworkBatch',
+  'mousaDaily35.getRecentLocalAlbums',
 ] as const;
 export type MousaDaily35Command = (typeof MOUSA_DAILY35_COMMANDS)[number];
 
@@ -478,6 +498,9 @@ export interface MousaDaily35CommandPayloads {
     hashes?: readonly string[];
     trackIds?: readonly string[];
   };
+  'mousaDaily35.getRecentLocalAlbums': {
+    limit?: number;
+  };
 }
 
 export interface MousaDaily35CommandResults {
@@ -490,6 +513,7 @@ export interface MousaDaily35CommandResults {
   'mousaDaily35.getLocalChannel': MousaLocalChannelPlaylist;
   'mousaDaily35.getLocalChannelPreviews': MousaLocalChannelPreviewsResult;
   'mousaDaily35.getLocalArtworkBatch': MousaLocalArtworkBatchResult;
+  'mousaDaily35.getRecentLocalAlbums': MousaRecentLocalAlbumsResult;
 }
 
 export function isMousaLocalChannelId(value: unknown): value is MousaLocalChannelId {
@@ -707,6 +731,8 @@ export function isMousaDaily35CommandPayload(command: MousaDaily35Command, paylo
     case 'mousaDaily35.getLocalArtworkBatch':
       return (payload.hashes === undefined || (Array.isArray(payload.hashes) && payload.hashes.length <= 48 && payload.hashes.every(isHex64)))
         && (payload.trackIds === undefined || (Array.isArray(payload.trackIds) && payload.trackIds.length <= 48 && payload.trackIds.every(id => isNonEmptyString(id, 256))));
+    case 'mousaDaily35.getRecentLocalAlbums':
+      return payload.limit === undefined || (typeof payload.limit === 'number' && Number.isSafeInteger(payload.limit) && payload.limit >= 1 && payload.limit <= 60);
   }
 }
 
@@ -785,6 +811,24 @@ export function isMousaDaily35CommandResult(command: MousaDaily35Command, value:
         && Object.entries(value.items).every(([k, v]) =>
           k.length > 0 && k.length <= 300
           && typeof v === 'string' && v.startsWith('data:image/') && v.length <= 2_100_000,
+        );
+    case 'mousaDaily35.getRecentLocalAlbums':
+      return Array.isArray(value.albums)
+        && value.albums.length <= 60
+        && value.albums.every(album =>
+          isPlainRecord(album)
+          && isNonEmptyString(album.id, 512)
+          && isNonEmptyString(album.rootId, 160)
+          && typeof album.albumDir === 'string' && album.albumDir.length <= 1024
+          && isNonEmptyString(album.title, 256)
+          && Array.isArray(album.artists) && album.artists.length <= 32 && album.artists.every(a => isNonEmptyString(a, 160))
+          && isOptionalString(album.year, 16)
+          && isOptionalString(album.editionLabel, 128)
+          && isOptionalString(album.sourceLabel, 128)
+          && isOptionalString(album.audioFormat, 32)
+          && typeof album.trackCount === 'number' && Number.isSafeInteger(album.trackCount) && album.trackCount >= 1
+          && isNonEmptyString(album.representativeTrackId, 256)
+          && (album.artworkContentHash === undefined || isHex64(album.artworkContentHash)),
         );
   }
 }

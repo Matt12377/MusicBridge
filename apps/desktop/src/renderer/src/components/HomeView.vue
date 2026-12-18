@@ -5,6 +5,7 @@ import {
   type DailyRecommendationTrack,
   type MousaLocalChannelId,
   type MousaLocalChannelPreview,
+  type MousaRecentLocalAlbum,
   type TrackSummary,
 } from '@music-bridge/contracts'
 import type { HomeRecommendationState } from '../composables/homeRecommendations.js'
@@ -34,6 +35,8 @@ const props = defineProps<{
   daily35Covers?: readonly string[]
   heartsCovers?: readonly string[]
   channelPreviews?: Partial<Record<MousaLocalChannelId, MousaLocalChannelPreview>>
+  recentLocalAlbums?: readonly MousaRecentLocalAlbum[]
+  recentLocalAlbumsLoading?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -51,13 +54,27 @@ const emit = defineEmits<{
   'play-hearts': []
   'open-local-channel': [channelId: MousaLocalChannelId]
   'open-local-hub': []
+  'open-recent-local-album': [album: MousaRecentLocalAlbum]
+  'refresh-recent-local-albums': []
 }>()
 
 const appearance = inject(appearanceKey, undefined)
 const mousaArtwork = inject(mousaArtworkKey, undefined)
 const isAppleStyle = computed(() => appearance?.style.value === 'apple' || appearance?.style.value === 'coda')
+const recentAlbumsShelf = ref<HTMLElement | null>(null)
 const likedShelf = ref<HTMLElement | null>(null)
 const playlistShelf = ref<HTMLElement | null>(null)
+
+function recentAlbumCoverSrc(album: MousaRecentLocalAlbum): string | undefined {
+  if (!mousaArtwork) return undefined
+  return mousaArtwork.resolveHash(album.artworkContentHash) || mousaArtwork.resolveTrackId(album.representativeTrackId)
+}
+
+function recentAlbumSubtitle(album: MousaRecentLocalAlbum): string {
+  const artist = album.artists.join('、')
+  const tail = album.editionLabel || album.year || album.sourceLabel || ''
+  return [artist, tail, `${album.trackCount} 首`].filter(Boolean).join(' · ')
+}
 
 function channelThumbSrc(channelId: MousaLocalChannelId): string | undefined {
   const hashes = props.channelPreviews?.[channelId]?.artworkHashes
@@ -189,6 +206,72 @@ const likedErrorMessage = computed(() => {
       </div>
     </section>
 
+    <section
+      v-if="props.recentLocalAlbumsLoading || (props.recentLocalAlbums && props.recentLocalAlbums.length)"
+      class="home-media-section"
+      aria-labelledby="recent-local-albums-heading"
+    >
+      <div class="home-section-heading">
+        <div>
+          <p class="section-kicker">私家曲库 · 新碟上架</p>
+          <h3 id="recent-local-albums-heading">最近入库</h3>
+        </div>
+        <div class="home-section-actions">
+          <button
+            type="button"
+            class="text-button"
+            :disabled="props.recentLocalAlbumsLoading"
+            @click="emit('refresh-recent-local-albums')"
+          >刷新 ↻</button>
+          <button type="button" class="text-button" @click="emit('navigate', 'local-library')">本地曲库 →</button>
+        </div>
+      </div>
+      <div
+        v-if="props.recentLocalAlbumsLoading && !(props.recentLocalAlbums && props.recentLocalAlbums.length)"
+        class="home-cover-wall home-cover-wall-loading"
+        aria-label="正在读取最近入库专辑"
+        aria-busy="true"
+      >
+        <span v-for="index in (isAppleStyle ? 8 : 5)" :key="index" class="home-cover-skeleton"></span>
+      </div>
+      <div v-else-if="props.recentLocalAlbums && props.recentLocalAlbums.length" class="apple-shelf-wrap">
+        <button
+          v-if="isAppleStyle"
+          type="button"
+          class="apple-shelf-chevron is-prev"
+          aria-label="向左滚动最近入库"
+          @click="scrollShelf(recentAlbumsShelf, -1)"
+        ><SidebarIcon name="chevron-left" :size="16" /></button>
+        <div ref="recentAlbumsShelf" class="home-cover-wall" aria-label="最近入库专辑">
+          <button
+            v-for="album in props.recentLocalAlbums"
+            :key="album.id"
+            type="button"
+            class="home-cover-card"
+            :aria-label="`打开专辑 ${album.title}`"
+            @click="emit('open-recent-local-album', album)"
+          >
+            <span class="home-cover-frame">
+              <SafeArtwork class="home-cover-art" :src="recentAlbumCoverSrc(album)" :alt="`${album.title} 封面`" />
+              <span v-if="album.audioFormat" class="home-recent-format-pill">{{ album.audioFormat }}</span>
+              <span class="home-cover-play" aria-hidden="true"><SidebarIcon name="disc" :size="16" /></span>
+            </span>
+            <span class="home-cover-copy">
+              <strong>{{ album.title }}</strong>
+              <small>{{ recentAlbumSubtitle(album) }}</small>
+            </span>
+          </button>
+        </div>
+        <button
+          v-if="isAppleStyle"
+          type="button"
+          class="apple-shelf-chevron is-next"
+          aria-label="向右滚动最近入库"
+          @click="scrollShelf(recentAlbumsShelf, 1)"
+        ><SidebarIcon name="chevron-right" :size="16" /></button>
+      </div>
+    </section>
+
     <DailyRecommendationsSection
       :day-key="props.dailyDayKey"
       :tracks="props.dailyTracks"
@@ -250,3 +333,22 @@ const likedErrorMessage = computed(() => {
     </section>
   </section>
 </template>
+
+<style scoped>
+.home-recent-format-pill {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.94);
+  background: rgba(16, 18, 24, 0.66);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+</style>

@@ -2393,6 +2393,17 @@ function registerIpcHandlers(
       })
     }),
   )
+  registerPerformanceHandler('mousaDaily35:recent-local-albums', (event, payload: unknown) =>
+    invokeCore(event, () => {
+      const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as {
+        limit?: unknown
+      }
+      const limit = typeof p.limit === 'number' && Number.isSafeInteger(p.limit) && p.limit >= 1 && p.limit <= 60 ? p.limit : undefined
+      return supervisor.request('mousaDaily35.getRecentLocalAlbums', {
+        ...(limit !== undefined ? { limit } : {}),
+      })
+    }),
+  )
   registerPerformanceHandler('libraryGovernance:get-health', (event, payload: unknown) =>
     invokeCore(event, () => {
       const p = (payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}) as { refresh?: unknown }
