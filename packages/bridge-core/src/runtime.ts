@@ -1579,7 +1579,7 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
         assertLibraryReadCurrent();
         const bridgeError = asBridgeError(error);
         if (generation !== credentialGeneration || ['AUTH_EXPIRED', 'READ_CANCELLED', 'READ_DEADLINE'].includes(bridgeError.code)) throw error;
-        dailyFailureUntil = (options.now?.() ?? Date.now()) + 30_000;
+        dailyFailureUntil = (options.now?.() ?? Date.now()) + 5_000;
         if (bridgeError.code === 'DAILY_RECOMMENDATIONS_UNAVAILABLE') throw error;
         throw new BridgeError(
           'DAILY_RECOMMENDATIONS_UNAVAILABLE',

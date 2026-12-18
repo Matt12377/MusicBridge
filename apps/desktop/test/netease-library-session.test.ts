@@ -228,3 +228,49 @@ test('卸载停止 QR 轮询，晚到响应和旧轮询失败都不改写新状�
     globalThis.clearInterval = originalClearInterval
   }
 })
+
+test('7.10.11 首页网易云遇到瞬时通用错误后，返回首页自动重试并恢复，不重试认证错误', async t => {
+  let likedCalls = 0, dailyCalls = 0, playlistCalls = 0
+  const harness = createHarness({
+    getLikedTracks: async () => {
+      likedCalls += 1
+      if (likedCalls === 1) throw new Error('ECONNRESET')
+      return page('recovered-liked')
+    },
+    getDailyRecommendations: async () => {
+      dailyCalls += 1
+      if (dailyCalls === 1) throw new Error('ETIMEDOUT')
+      return { dayKey: '2026-12-18', tracks: page('recovered-daily').items }
+    },
+    getUserPlaylists: async () => {
+      playlistCalls += 1
+      if (playlistCalls === 1) throw new Error('ECONNRESET')
+      return [{ id: 'pl-1', name: '恢复歌单', trackCount: 1 }]
+    },
+    getPlaylist: async (id: string, request: PageRequest) => ({
+      id, name: '恢复歌单', trackCount: 1,
+      tracks: { ...page('recovered-pl-track'), offset: request.offset, limit: request.limit },
+    }),
+  })
+  t.after(() => harness.library.dispose())
+
+  harness.library.applyAuthState({ status: 'authorized' })
+  await settleAsync()
+  assert.equal(harness.library.likedError.value, 'generic')
+  assert.equal(harness.library.dailyState.value, 'error')
+  assert.equal(harness.library.playlistState.value, 'error')
+
+  harness.library.resumePageReads('home')
+  await settleAsync()
+  await settleAsync()
+  assert.equal(likedCalls, 2)
+  assert.equal(dailyCalls, 2)
+  assert.equal(playlistCalls, 2)
+  assert.equal(harness.library.likedError.value, null)
+  assert.equal(harness.library.likedPage.value.items[0]?.id, 'recovered-liked')
+  assert.equal(harness.library.dailyState.value, 'ready')
+  assert.equal(harness.library.dailyRecommendations.value.tracks[0]?.id, 'recovered-daily')
+  assert.equal(harness.library.playlistState.value, 'ready')
+  assert.equal(harness.library.homeRecommendationState.value, 'ready')
+  assert.equal(harness.library.homePlaylistTracks.value[0]?.id, 'recovered-pl-track')
+})

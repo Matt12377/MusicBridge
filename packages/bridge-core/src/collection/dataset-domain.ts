@@ -435,7 +435,7 @@ function composeDatasetDomain(options: DatasetDomainOptions, test?: TestDatasetD
       desktopTimer = undefined;
       desktopDue = Infinity;
       if (closing || workbenchLife.signal.aborted) return;
-      if (isWarmingDesktop() || mobileWarmPending || mobileRepreparePending || localArtists.preparing
+      if (isWarmingDesktop() || mobileWarmPending || mobileRepreparePending
         || albumRuntime.deferBackground() || performance.now() < artistInteractionQuietUntil || pendingDispatches.size > 0) {
         scheduleDesktopWarm(3000); return;
       }

@@ -2,7 +2,7 @@ import { LocalAlbumReadError } from './grouping.js'
 import { isIngestCommand } from '../ingest-priority.js'
 import { playbackIdleWindow } from '../../mobile/playback-idle.js'
 import type { MobileSqlWorkerOptions } from './mobile-sql-worker.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isScanJobRecord, type LocalRootView } from '@music-bridge/contracts'
 import type { CollectionRepository } from '../repository.js'
 import { isDatasetProjectionResult, type DatasetProjectionPort } from '../dataset-owner-protocol.js'
@@ -201,6 +201,26 @@ export function createLocalAlbumOwnerRuntime(options: {
       return (await options.readRootViews()).filter(view => options.repository.localCatalog.privateLibraryManagementRootAvailable(view.root.id))
     },
     readRevision: () => `${options.repository.localCatalog.privateAlbumBrowserRevision()}:${options.repository.localScan.privateAlbumBrowserRevision()}`,
+    readRootRevision(rootId) {
+      return options.repository.localCatalog.privateRead(db => {
+        const rootRow = db.prepare('SELECT data FROM local_catalog_roots WHERE id=?').get(rootId)
+        const assets = db.prepare('SELECT coalesce(max(rowid),0) m, count(*) c FROM local_catalog_assets WHERE root_id=?').get(rootId)
+        const scanFiles = db.prepare('SELECT coalesce(max(rowid),0) m, count(*) c FROM local_scan_file_state WHERE library_root_id=?').get(rootId)
+        const cues = db.prepare('SELECT coalesce(max(rowid),0) m, count(*) c FROM local_cue_sources WHERE library_root_id=?').get(rootId)
+        const batches = db.prepare("SELECT coalesce(max(b.rowid),0) m, count(*) c FROM local_scan_batches b JOIN local_scan_jobs j ON j.id=b.job_id WHERE j.library_root_id=? AND b.phase='committed'").get(rootId)
+        const artwork = db.prepare('SELECT coalesce(max(rowid),0) m, count(*) c FROM local_artwork_ledger').get()
+        return createHash('sha256').update(JSON.stringify([
+          'root-rev-v1',
+          rootId,
+          rootRow?.data ?? null,
+          assets?.m ?? 0, assets?.c ?? 0,
+          scanFiles?.m ?? 0, scanFiles?.c ?? 0,
+          cues?.m ?? 0, cues?.c ?? 0,
+          batches?.m ?? 0, batches?.c ?? 0,
+          artwork?.m ?? 0, artwork?.c ?? 0,
+        ])).digest('hex')
+      })
+    },
     readPersistedArtwork: request => artwork.persistedState(request),
     readRootSourceRevision(rootId) {
       const row = options.repository.localCatalog.privateRead(db => {

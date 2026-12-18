@@ -380,8 +380,28 @@ export class NeteaseClient implements NeteasePort, QrLoginProvider {
         if (typeof params.cookie === 'string' && params.cookie !== this.cookie) throw libraryReadCancelled();
         const read = currentLibraryRead();
         const generation = this.accountGeneration;
+        const isStaleSocketReset = (error: unknown): boolean => {
+          if (!error || typeof error !== 'object') return false;
+          const code = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
+          const msg = 'message' in error ? String((error as { message?: unknown }).message ?? '') : '';
+          return code === 'ECONNRESET' || code === 'EPIPE' || /socket hang up|ECONNRESET/iu.test(msg);
+        };
         const actual = (query: Record<string, unknown>): Promise<unknown> => {
-          const work = Promise.resolve(original.call(target, query) as unknown);
+          const invokeOnce = (): Promise<unknown> => Promise.resolve(original.call(target, query) as unknown);
+          const work = invokeOnce().catch(error => {
+            if (!isStaleSocketReset(error) || generation !== this.accountGeneration
+              || requestOptions?.signal?.aborted || (typeof params.cookie === 'string' && params.cookie !== this.cookie)) {
+              throw error;
+            }
+            // Keep-Alive 闲置长连接被对端关闭时仅对只读幂等接口自动重连一次。
+            if (read) {
+              assertLibraryReadCurrent();
+              const remaining = remainingLibraryReadMs(10_000);
+              if (remaining < 500) throw error;
+              return Promise.resolve(original.call(target, { ...query, timeout: remaining }) as unknown);
+            }
+            return invokeOnce();
+          });
           if (requestOptions && this.mobileOptions.has(requestOptions)) {
             this.mobilePending.add(work);
             const signal = requestOptions.signal;

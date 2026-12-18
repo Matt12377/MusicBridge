@@ -41,7 +41,7 @@ import { commitLocalFacts, rollbackLocalFacts, LocalFactsCommitFatal } from '../
 import { createHash, randomUUID } from 'node:crypto';
 import { logLibraryOperation } from '../shared/library-operation-log.js';
 import { albumCatalogRevision, albumScanRevision } from './local-album-browser/owner-store.js';
-import { approveLocalAlbumScanDelta, invalidateLocalAlbumScanDelta, discardLocalAlbumScanDelta, localAlbumScanPoint, localAlbumScanScopeOrigin, captureLocalAlbumCaptureWrite, type LocalAlbumCaptureWrite, type LocalAlbumScanDelta, type LocalAlbumScanPoint } from './local-album-browser/scan-delta.js';
+import { approveLocalAlbumScanDelta, invalidateLocalAlbumScanDelta, discardLocalAlbumScanDelta, localAlbumScanPoint, localAlbumScanScopeOrigin, captureLocalAlbumCaptureWrite, captureLocalAlbumScanSettingsWrite, type LocalAlbumCaptureWrite, type LocalAlbumScanDelta, type LocalAlbumScanPoint } from './local-album-browser/scan-delta.js';
 import { publishLocalAuditWritePoint, currentLocalAuditWritePoint, isLocalAuditWritePointCurrent, lockUnknownLocalAuditWritePrefix, type LocalAuditWritePoint } from './local-audit-write-observer.js';
 import { createLocalAlbumMobileStructureSqlReader, createLocalAlbumSqlReader, createLocalAlbumSqlObservationHistory, continueReadonlyQueueObservationHistory, isCurrentLocalAlbumSqlReader, localAlbumSqlScopeFingerprint, readWithLocalAlbumSqlErrors, localAlbumOrganizationDirectoryBoundaries } from './local-album-browser/sql-read.js';
 import type { LocalAlbumSqlScope, LocalAlbumLyricsInventory, LocalAlbumLibraryOrganization, LocalAlbumSqlIssueReadOptions, LocalAlbumSqlMobileQuery, LocalAlbumSqlMobilePage, LocalAlbumSqlObservationHistory, LocalAlbumSqlObservationPoint } from './local-album-browser/sql-types.js';
@@ -2271,10 +2271,12 @@ export function createLocalCatalogStore(access: Access) {
     const check=(requested:DatasetIdentity):void=>{if(requested!==identity)throw new LocalLyricsError('STALE');assertWorkbenchIdentity(identity)}
     const write=(requested:DatasetIdentity,event:LocalScanSettingsEvent):LocalScanSettings|LocalScanFrozenSettings=>{
       check(requested);if(!isLocalScanSettingsEvent(event)||event.datasetId!==identity.datasetId)throw new LocalLyricsError('INVALID')
-      const result=access.read(db=>{lockUnknownLocalAuditWritePrefix(db); db.exec('BEGIN IMMEDIATE');try{
+      const result=access.read(db=>{
+        const settingsWrite=captureLocalAlbumScanSettingsWrite(db,identity.datasetId)
+        lockUnknownLocalAuditWritePrefix(db); db.exec('BEGIN IMMEDIATE');try{
         const a=workbenchProjectionFor(db),current=a.scanSettings.get(identity.datasetId)??emptyLocalScanSettingsOwnerProjection(identity.datasetId),prior=localScanSettingsOwnerOriginal(current,event)
         if(prior){db.exec('ROLLBACK');return prior}
-        appendWorkbenchRows(db,a,[localScanSettingsOwnerLedgerRow(event)],'local-scan-settings:'+event.kind)
+        appendWorkbenchRows(db,a,[localScanSettingsOwnerLedgerRow(event)],'local-scan-settings:'+event.kind,settingsWrite)
         const saved=workbenchAudits.get(db)?.scanSettings.get(identity.datasetId)?.commands.get(event.commandId);if(!saved)return corrupt();return structuredClone(saved.result)
       }catch(error){rollbackLocalFacts(db,error,access.onLocalFactsFatal)}});check(requested);return result
     }
@@ -3060,9 +3062,17 @@ export function createLocalCatalogStore(access: Access) {
         if (after > highWater || rows.length > 10000) return { highWater, rebuild: true, trackIds: [] };
         const trackIds = new Set<string>();
         const assetIds = new Set<string>();
+        const nonCatalogLedgerOps = new Set<string>([
+          LOCAL_SCAN_SETTINGS_OPERATION,
+          LOCAL_WORKBENCH_JOURNAL_OPERATION,
+          LOCAL_CUE_OUTPUT_OPERATION,
+          LOCAL_LYRICS_ROOT_OPERATION,
+          LOCAL_LYRICS_PHYSICAL_OPERATION,
+        ]);
         let rebuild = false, needsDirectoryExpansion = false;
         for (const row of rows) {
           boundedRow(row);
+          if (nonCatalogLedgerOps.has(String(row.operation))) continue;
           const result = JSON.parse(String(row.result)) as Row, request = JSON.parse(String(row.request)) as Row;
           if (row.operation === 'observe-metadata' || row.operation === 'override-metadata') {
             if (!dto.isCollectionId(result.trackId) || !dto.isLocalMetadata(request.fields)) return corrupt();
@@ -3095,7 +3105,8 @@ export function createLocalCatalogStore(access: Access) {
             const trackForAsset = db.prepare('SELECT id FROM local_catalog_tracks WHERE asset_id=?');
             const scanRowByRelative = db.prepare('SELECT asset_id FROM local_scan_file_state WHERE library_root_id=? AND relative=?');
             const siblingsInPrefix = db.prepare('SELECT track_id FROM local_scan_file_state WHERE library_root_id=? AND relative>=? AND relative<? AND track_id IS NOT NULL LIMIT 501');
-            const cueInPrefix = hasCueTable ? db.prepare('SELECT 1 FROM local_cue_sources WHERE library_root_id=? AND relative>=? AND relative<? LIMIT 1') : null;
+            const catalogTracksInPrefix = db.prepare('SELECT t.id FROM local_catalog_tracks t JOIN local_catalog_assets a ON a.id=t.asset_id WHERE a.root_id=? AND a.relative>=? AND a.relative<? LIMIT 501');
+            const cuesInPrefix = hasCueTable ? db.prepare('SELECT data FROM local_cue_sources WHERE rowid IN (SELECT max(rowid) FROM local_cue_sources WHERE library_root_id=? AND relative>=? AND relative<? GROUP BY relative) LIMIT 33') : null;
             const editionLink = db.prepare("SELECT 1 FROM local_catalog_edition_tracks WHERE track_id=? AND json_extract(data,'$.active')=1 LIMIT 1");
             const directories = new Map<string, { rootId: string; prefix: string; upper: string }>();
             const addLocation = (assetId: string, rootId: string, relative: string): boolean => {
@@ -3129,11 +3140,44 @@ export function createLocalCatalogStore(access: Access) {
             }
             if (!rebuild) {
               for (const { rootId, prefix, upper } of directories.values()) {
-                if (cueInPrefix?.get(rootId, prefix, upper)) { rebuild = true; break; }
+                if (cuesInPrefix) {
+                  const cueRows = cuesInPrefix.all(rootId, prefix, upper);
+                  if (cueRows.length > 32) { rebuild = true; break; }
+                  let unsafeCue = false;
+                  for (const cueRow of cueRows) {
+                    if (typeof cueRow.data !== 'string') { unsafeCue = true; break; }
+                    try {
+                      const parsed = JSON.parse(cueRow.data) as {
+                        item?: {
+                          outcome?: unknown;
+                          result?: { status?: unknown; tracks?: Array<{ assetReference?: { relative?: unknown } }> };
+                        };
+                      };
+                      const item = parsed?.item;
+                      const tracks = item?.result?.tracks;
+                      // 仅当 CUE 完整解析成功且所有引用音频都严格位于同一专辑目录内时允许走增量更新；
+                      // 跨目录 CUE 或未解析/异常 CUE 仍保守回退全库重建。
+                      if (item?.outcome !== 'accepted' || item.result?.status !== 'ok' || !Array.isArray(tracks)
+                        || tracks.some(t => typeof t?.assetReference?.relative !== 'string' || !t.assetReference.relative.startsWith(prefix))) {
+                        unsafeCue = true;
+                        break;
+                      }
+                    } catch {
+                      unsafeCue = true;
+                      break;
+                    }
+                  }
+                  if (unsafeCue) { rebuild = true; break; }
+                }
                 const siblings = siblingsInPrefix.all(rootId, prefix, upper);
                 if (siblings.length > 500) { rebuild = true; break; }
                 for (const sib of siblings) {
                   if (typeof sib.track_id === 'string') trackIds.add(sib.track_id);
+                }
+                const catalogTracks = catalogTracksInPrefix.all(rootId, prefix, upper);
+                if (catalogTracks.length > 500) { rebuild = true; break; }
+                for (const tr of catalogTracks) {
+                  if (typeof tr.id === 'string') trackIds.add(tr.id);
                 }
                 if (trackIds.size > 500) { rebuild = true; break; }
               }

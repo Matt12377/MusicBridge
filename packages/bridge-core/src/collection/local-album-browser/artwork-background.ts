@@ -14,6 +14,8 @@ export interface LocalAlbumArtworkBackgroundOptions {
   assertCurrent(): void
   readRootViews(): Promise<readonly LocalRootView[]>
   readRevision(): string
+  /** 单根修订号：仅反映指定曲库根的内容变化，避免单专辑入库导致其余未改动曲库根的封面游标全部回退重扫。 */
+  readRootRevision?(rootId: string): string
   /** 前台读者在途或刚完成时，只推迟新的后台入场；不撤销已有Source读取。 */
   isForegroundBusy?(): boolean
   /** 同 Owner 的艺人补读正在持续写入观察时暂缓封面发现，避免每条补读触发整库重置。 */
@@ -37,6 +39,7 @@ const artworkRequest = (album: LocalAlbumSummary): LocalAlbumArtworkRequest => (
 export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBackgroundOptions) {
   const { queue, datasetId } = options
   let started = false, closed = false, recovered = false, rerun = false
+  const revisionForRoot = (rootId: string): string => options.readRootRevision?.(rootId) ?? options.readRevision()
   let timer: ReturnType<typeof setTimeout> | undefined
   let flight: Promise<void> | undefined
   let active: { rootId: string | null; controller: AbortController } | undefined
@@ -138,7 +141,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         }
         return
       }
-      if (!aborted && code === 'SNAPSHOT_CHANGED') queue.dirtyDiscovery(datasetId, claim.request.rootId, options.readRevision())
+      if (!aborted && code === 'SNAPSHOT_CHANGED') queue.dirtyDiscovery(datasetId, claim.request.rootId, revisionForRoot(claim.request.rootId))
       // 超过 5 次连续失败后指数退避（最长 6 小时），防止失效/损坏的旧专辑任务 100% CPU 死循环并饿死新曲库
       const retryDelayMs = aborted
         ? 0
@@ -193,7 +196,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         }
         sourceChanges.delete(view.root.id)
         const began = performance.now()
-        const cursor = queue.cursor(datasetId, view.root.id, `${view.root.sourceRootId}:${view.root.revision}`, revision)
+        const cursor = queue.cursor(datasetId, view.root.id, `${view.root.sourceRootId}:${view.root.revision}`, revisionForRoot(view.root.id))
         cursors.set(view.root.id, cursor)
         if (cursor.code !== 'CURSOR_CONTINUE') logLibraryOperation('artwork', 'artwork.background.cursor', 'complete', { id: view.root.id, code: cursor.code, offset: cursor.offset, elapsedMs: performance.now() - began })
       }
@@ -244,7 +247,7 @@ export function createLocalAlbumArtworkBackground(options: LocalAlbumArtworkBack
         if (closed || controller.signal.aborted || queue.mode(datasetId) !== 'running') return
         options.assertCurrent()
         queue.enqueue(datasetId, page.items, cursor.offset === 0 ? 100 : 10)
-        if (!queue.advance(datasetId, view.root.id, cursor, { offset: cursor.offset + page.items.length, done: !page.hasMore }, page.total, options.readRevision())) return
+        if (!queue.advance(datasetId, view.root.id, cursor, { offset: cursor.offset + page.items.length, done: !page.hasMore }, page.total, revisionForRoot(view.root.id))) return
         retryPending = false
         logLibraryOperation('artwork', 'artwork.background.discover', 'complete', { id: view.root.id, offset: cursor.offset, code: cursor.code, elapsedMs: performance.now() - discoveredAt, count: page.items.length, total: page.total, slowAfterMs: 100 })
         progressed = true

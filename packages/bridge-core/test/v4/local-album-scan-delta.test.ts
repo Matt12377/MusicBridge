@@ -482,3 +482,138 @@ test('7.10.10 生产态全库分组未热或失效时，allGroups 与后台候�
     assert.equal(codeCount(events, 'COMPACT_BUILT'), 0, '缓存失效重热也必须完全在只读子线程完成')
   } finally { await service.stopDesktop(); service.close() }
 })
+
+test('7.10.11 扫描启动写 local-scan-settings-v1 与同目录 WAV+CUE 入库保持 COMPACT_SCAN_DELTA 且艺人索引走增量不重建', async t => {
+  const events = observe(t), f = await fixture(t)
+  f.submit([accepted('老歌手/2000-旧专/01.wav')])
+  const baseline = await read(f.owner, events)
+  assert.equal(codeCount(baseline.events, 'COMPACT_BUILT'), 1)
+  const beforeHw = f.repository.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater
+
+  // 1. 写入真实 local-scan-settings-v1 启动事件（模拟单专辑定向扫描 launch）
+  const identity = Object.freeze({ datasetId: f.datasetId, ownerEpoch: randomUUID(), assertCurrent() {} })
+  const settingsRepo = createCollectionRepository({
+    filePath: path.join(f.directory, 'settings-delta.sqlite'),
+  })
+  t.after(() => settingsRepo.close())
+  settingsRepo.localCatalog.privateBindWorkbenchDataset(identity)
+  const srcPath = path.join(f.directory, '设置链来源')
+  await mkdir(srcPath)
+  const src = settingsRepo.sources.authorize(randomUUID(), await authorizeSourceDirectory(srcPath))
+  const root = settingsRepo.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: src.id, role: 'library' })
+  const startedJob = settingsRepo.localScan.start({ commandId: randomUUID(), datasetId: f.datasetId, libraryRootId: root.id, expectedRootRevision: root.revision, parserVersion }).job
+  let job = settingsRepo.localScan.resume({ commandId: randomUUID(), jobId: startedJob.jobId, expectedRevision: startedJob.jobRevision })
+  const submitOn = (items: ScanPreparedItem[], cueItems?: dto.LocalCuePreparedItem[], completed = false) => {
+    const batch: ScanPreparedBatch = {
+      batchId: randomUUID(), jobId: job.jobId, expectedJobRevision: job.jobRevision, checkpointBefore: job.checkpointRef,
+      items, frontier: completed ? [] : [''], completed, ...(cueItems ? { kind: 'cue-sidecars-v1' as const, cueItems } : {}),
+    }
+    settingsRepo.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job.jobId, batch })
+    job = settingsRepo.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job.jobId, batchId: batch.batchId, expectedRevision: job.jobRevision })
+  }
+  const owner = createLocalAlbumOwnerService({
+    repository: settingsRepo, assertCurrent() {},
+    readRootViews: async () => [{ root, label: '华语', availability: 'ONLINE' }],
+    readLibraryOrganizations: () => [], readArtwork: async () => ({ image: null, status: 'ready' }),
+  })
+  t.after(() => owner.close())
+
+  submitOn([accepted('旧歌手/1999-老专辑/01.wav', '老专辑')])
+  submitOn([], [], true)
+  const warm1 = await read(owner, events)
+  assert.equal(codeCount(warm1.events, 'COMPACT_BUILT'), 1)
+  const hwAfterWarm = settingsRepo.localCatalog.privateArtistSearchChanges(Number.MAX_SAFE_INTEGER).highWater
+
+  // 模拟真实单专辑定向扫描完整链路：start -> local-scan-settings-v1 (launch) -> resume -> WAV 批 -> CUE 批 (completed)
+  const job2Started = settingsRepo.localScan.start({ commandId: randomUUID(), datasetId: f.datasetId, libraryRootId: root.id, expectedRootRevision: root.revision, parserVersion }).job
+  const settingsStore = settingsRepo.localCatalog.privateScanSettingsStore(identity)
+  settingsStore.freeze(identity, {
+    schema: 2,
+    datasetId: f.datasetId,
+    eventId: randomUUID(),
+    commandId: randomUUID(),
+    kind: 'launch',
+    frozen: { jobId: job2Started.jobId, settingsRevision: '1', albumConcurrency: 12, readerConcurrency: 8 },
+  })
+  let job2 = settingsRepo.localScan.resume({ commandId: randomUUID(), jobId: job2Started.jobId, expectedRevision: job2Started.jobRevision })
+  const submitOnJob2 = (items: ScanPreparedItem[], cueItems?: dto.LocalCuePreparedItem[], completed = false) => {
+    const batch: ScanPreparedBatch = {
+      batchId: randomUUID(), jobId: job2.jobId, expectedJobRevision: job2.jobRevision, checkpointBefore: job2.checkpointRef,
+      items, frontier: completed ? [] : [''], completed, ...(cueItems ? { kind: 'cue-sidecars-v1' as const, cueItems } : {}),
+    }
+    settingsRepo.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job2.jobId, batch })
+    job2 = settingsRepo.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job2.jobId, batchId: batch.batchId, expectedRevision: job2.jobRevision })
+  }
+  // 紧接着提交一张刘小慧 WAV 分轨 + 同目录整轨 CDImage.wav + CDImage.cue
+  submitOnJob2([
+    accepted('刘小慧/1991-IN YOUR DREAMS/01 一世情缘.wav', 'IN YOUR DREAMS'),
+    accepted('刘小慧/1991-IN YOUR DREAMS/02 两心依然走近.wav', 'IN YOUR DREAMS'),
+    accepted('刘小慧/1991-IN YOUR DREAMS/CDImage.wav', 'IN YOUR DREAMS'),
+  ])
+  const cdState = settingsRepo.localScan.privateFileState(root.id, '刘小慧/1991-IN YOUR DREAMS/CDImage.wav')!.value
+  const cdLoc = settingsRepo.localCatalog.privateAssetLocator(cdState.assetId!)
+  submitOnJob2([], [{
+    relative: '刘小慧/1991-IN YOUR DREAMS/CDImage.cue',
+    signature: '合成CUE-刘小慧',
+    parserVersion: 'cue-text-75fps/mbrs003-v1',
+    outcome: 'accepted',
+    failureCode: null,
+    reused: false,
+    previousSnapshotId: null,
+    result: {
+      status: 'ok',
+      tracks: [1, 2].map(n => ({
+        trackNumber: n, fileOrdinal: 1,
+        assetReference: {
+          assetId: cdLoc.asset.id, libraryRootId: root.id, sourceRootId: src.id, rootRevision: root.revision,
+          fileRevision: cdLoc.asset.fileRevision, locationRevision: cdLoc.asset.locationRevision,
+          relative: cdLoc.relative, signature: cdState.signature,
+        },
+        timebase: 'cue-cd-frames', framesPerSecond: 75, index00Frames: null, index01Frames: (n - 1) * 75, endFrames: null,
+        evidence: 'cue-text-declared', playback: 'NOT_VERIFIED',
+      })),
+    },
+  }], true)
+
+  // 2. 验证 COMPACT_SCAN_DELTA 链路完全不断裂（0 次额外 COMPACT_BUILT）
+  const after = await read(owner, events)
+  assert.equal(codeCount(after.events, 'COMPACT_BUILT'), 0, 'local-scan-settings-v1 + 同目录 WAV+CUE 扫描不应打断 COMPACT_SCAN_DELTA')
+  assert.equal(codeCount(after.events, 'COMPACT_SCAN_DELTA'), 1)
+  assert.ok(after.page.items.some(album => album.title === 'IN YOUR DREAMS'))
+
+  // 3. 验证 privateArtistSearchChanges 跳过 local-scan-settings-v1 且对同目录合法 CUE 走增量更新而非全库重建
+  const delta = settingsRepo.localCatalog.privateArtistSearchChanges(hwAfterWarm)
+  assert.equal(delta.rebuild, false, '同目录合法 CUE 与 local-scan-settings-v1 绝不应触发 15 万曲全库重建')
+  assert.equal(delta.trackIds.length, 3)
+  assert.ok(delta.highWater > hwAfterWarm && beforeHw >= 0)
+
+  // 4. 验证跨目录不安全 CUE 仍保守回退全库重建
+  const hwBeforeUnsafe = delta.highWater
+  const job3Started = settingsRepo.localScan.start({ commandId: randomUUID(), datasetId: f.datasetId, libraryRootId: root.id, expectedRootRevision: root.revision, parserVersion }).job
+  job = settingsRepo.localScan.resume({ commandId: randomUUID(), jobId: job3Started.jobId, expectedRevision: job3Started.jobRevision })
+  submitOn([accepted('跨目录/专辑A/01.wav', '专辑A')])
+  submitOn([], [{
+    relative: '跨目录/专辑A/broken.cue',
+    signature: '合成CUE-跨目录',
+    parserVersion: 'cue-text-75fps/mbrs003-v1',
+    outcome: 'accepted',
+    failureCode: null,
+    reused: false,
+    previousSnapshotId: null,
+    result: {
+      status: 'ok',
+      tracks: [{
+        trackNumber: 1, fileOrdinal: 1,
+        assetReference: {
+          assetId: cdLoc.asset.id, libraryRootId: root.id, sourceRootId: src.id, rootRevision: root.revision,
+          fileRevision: cdLoc.asset.fileRevision, locationRevision: cdLoc.asset.locationRevision,
+          relative: cdLoc.relative, signature: cdState.signature,
+        },
+        timebase: 'cue-cd-frames', framesPerSecond: 75, index00Frames: null, index01Frames: 0, endFrames: null,
+        evidence: 'cue-text-declared', playback: 'NOT_VERIFIED',
+      }],
+    },
+  }])
+  const unsafeDelta = settingsRepo.localCatalog.privateArtistSearchChanges(hwBeforeUnsafe)
+  assert.equal(unsafeDelta.rebuild, true, '跨目录 CUE 仍应保守回退全库重建')
+})

@@ -797,3 +797,48 @@ test('单专辑定向入库 notifyDirty 仅发现并拉取新专辑封面，不�
   assert.equal(queue.inspect(f.datasetId).pending, 0)
   assert.deepEqual(fetched, [all[2]!.id], '既有已完成专辑不应因单专辑入库被重刷')
 })
+
+test('7.10.11 单根修订隔离：入库华语新专辑推进华语修订时，欧美等其余曲库游标绝不回退重扫', async t => {
+  const f = await fixture(t), queue = f.open()
+  const rootBId = randomUUID(), sourceBId = randomUUID()
+  const rootBView = {
+    root: { id: rootBId, sourceRootId: sourceBId, role: 'library' as const, revision: '1' },
+    label: '欧美',
+    availability: 'ONLINE' as const,
+  }
+  const albumsA = f.albums(2)
+  const albumsB = f.albums(2).map(a => ({ ...a, rootId: rootBId, sourceLabel: '欧美' }))
+  let revA = 'rev-a-1', revB = 'rev-b-1', globalRev = 'global-1'
+  const queriedRoots: string[] = []
+  const worker = createLocalAlbumArtworkBackground({
+    datasetId: f.datasetId,
+    queue,
+    assertCurrent() {},
+    readRootViews: async () => [f.view, rootBView],
+    readRevision: () => globalRev,
+    readRootRevision: rootId => (rootId === f.rootId ? revA : revB),
+    async queryCandidates(query) {
+      queriedRoots.push(query.rootId)
+      const list = query.rootId === f.rootId ? albumsA : albumsB
+      const items = list.slice(query.offset, query.offset + query.limit)
+      return { rootId: query.rootId, offset: query.offset, limit: query.limit, total: list.length, hasMore: query.offset + items.length < list.length, items: items.map(request) }
+    },
+    async getArtwork(req) { return ready(req) },
+  })
+  t.after(async () => { await worker.close() })
+  worker.start()
+  for (let i = 0; i < 10; i++) await worker.runPending()
+  assert.equal(queue.inspect(f.datasetId).complete, 4)
+  queriedRoots.length = 0
+
+  // 仅华语入库新专辑：推进 globalRev 和 revA，欧美 revB 保持不变
+  globalRev = 'global-2'
+  revA = 'rev-a-2'
+  albumsA.push(f.albums(3)[2]!)
+  worker.notifyDirty(f.rootId)
+  for (let i = 0; i < 10; i++) await worker.runPending()
+
+  assert.equal(queue.inspect(f.datasetId).complete, 5)
+  assert.ok(queriedRoots.includes(f.rootId), '发生变更的华语根应执行发现')
+  assert.ok(!queriedRoots.includes(rootBId), '未发生变更的欧美根游标不应因华语入库而回退重扫')
+})

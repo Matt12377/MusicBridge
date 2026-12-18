@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { Buffer } from 'node:buffer'
 import { readLocalLibraryManagementEvent, emptyLocalLibraryManagementProjection, projectLocalLibraryManagementEvent,
-  assertLocalLibraryManagementComplete } from '../local-library-workbench/owner-journal.js'
+  assertLocalLibraryManagementComplete, readLocalScanSettingsOwnerEvent } from '../local-library-workbench/owner-journal.js'
 
 /** 仅原Owner同连接的已提交写集；不进入wire，不保存源许可、FD或资产路径全集。 */
 export interface LocalAlbumScanPoint { changes: number; version: number; schema: number }
@@ -209,6 +209,56 @@ export function captureLocalAlbumCaptureWrite(db: DatabaseSync, datasetId: strin
         if (!after || pointKey(after) !== pointKey(actual)) return
         retainSpan(db, { before: pointKey(before), after: pointKey(after), directories: [], cues: [], bytes: 256, captureWrite: true })
       } catch { /* 只能在原COMMIT与audit成功后调用；回读失败不补链。 */ }
+    },
+  }
+}
+/** 仅用于扫描启动/配置写入（local-scan-settings-v1）：已由 albumCatalogRevision 排除，不改动任何媒体事实；
+ * 严格核验单行原 codec 与提交首末水位完全闭合后发布空段，防止单专辑定向扫描打断 COMPACT_SCAN_DELTA 增量链。
+ */
+export function captureLocalAlbumScanSettingsWrite(db: DatabaseSync, datasetId: string): LocalAlbumCaptureWrite {
+  const columns = ['command_id', 'fingerprint', 'operation', 'request', 'result', 'created_at'] as const
+  let before: LocalAlbumScanPoint | null = null, highWater = -1
+  try {
+    if (!db.isTransaction) {
+      before = localAlbumScanPoint(db)
+      const actual = db.prepare('SELECT coalesce(max(rowid),0) n FROM local_catalog_ledger').get()?.n
+      if (typeof actual === 'number' && Number.isSafeInteger(actual) && actual >= 0) highWater = actual
+    }
+  } catch { /* 证书失败不影响原配置写入。 */ }
+  let approved: LocalAlbumScanPoint | undefined, expected: Readonly<Record<string, string>> | undefined
+  const matches = (target: Readonly<Record<string, string>>): boolean => {
+    const row = db.prepare('SELECT rowid AS _ledger_rowid,* FROM local_catalog_ledger WHERE command_id=?').get(target.command_id!)
+    if (!row || Object.keys(row).length !== columns.length + 1 || row._ledger_rowid !== highWater + 1
+      || columns.some(column => row[column] !== target[column])) return false
+    const event = readLocalScanSettingsOwnerEvent(row)
+    return event.datasetId === datasetId
+  }
+  return {
+    approve(rows) {
+      approved = undefined; expected = undefined
+      try {
+        if (!before || highWater < 0 || !db.isTransaction || !Array.isArray(rows) || rows.length !== 1
+          || !Number.isSafeInteger(highWater + 1)) return
+        const row = rows[0]!
+        if (Object.keys(row).length !== columns.length || columns.some(column => typeof row[column] !== 'string')) return
+        const captured = Object.freeze({ ...row })
+        if (!matches(captured)) return
+        const actual = localAlbumScanPoint(db)
+        if (actual && actual.changes === before.changes + 1 && actual.version === before.version && actual.schema === before.schema) {
+          expected = captured; approved = actual
+        }
+      } catch { /* 未知写或 codec 不合格时只弃证明。 */ }
+    },
+    publish() {
+      const committed = approved, row = expected; approved = undefined; expected = undefined
+      try {
+        if (!before || !committed || !row || db.isTransaction) return
+        const actual = localAlbumScanPoint(db)
+        if (!actual || pointKey(actual) !== pointKey(committed) || !matches(row)) return
+        const after = localAlbumScanPoint(db)
+        if (!after || pointKey(after) !== pointKey(actual)) return
+        retainSpan(db, { before: pointKey(before), after: pointKey(after), directories: [], cues: [], bytes: 256, captureWrite: true })
+      } catch { /* 只能在原 COMMIT 与 audit 成功后调用；回读失败不补链。 */ }
     },
   }
 }

@@ -102,7 +102,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
   let playlistOwned = false
   let playlistRequest: { id: string; page: PageRequest } | undefined
   let likedRequest: PageRequest | undefined
-  let dailyPending = false, homePending = false
+  let dailyPending = false, dailyTransientError = false, homePending = false
   let disposed = false
   let authOperation = 0
   let authRevision = 0
@@ -144,7 +144,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     playlistOwned = false
     playlistRequest = undefined
     likedRequest = undefined
-    dailyPending = false; homePending = false
+    dailyPending = false; dailyTransientError = false; homePending = false
     accountOperation += 1
     dailyOperation += 1
     likedRequestGeneration += 1
@@ -264,6 +264,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
     const operation = ++dailyOperation
     reads.daily.cancelAll()
     dailyPending = true
+    dailyTransientError = false
     dailyError.value = null
     if (authState.value.status !== 'authorized') {
       dailyPending = false
@@ -277,6 +278,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
       const snapshot = await reads.daily.read('library.dailyRecommendations', {}, () => api.getDailyRecommendations())
       if (disposed || operation !== dailyOperation || !canLoadPrivate()) return
       dailyPending = false
+      dailyTransientError = false
       dailyRecommendations.value = snapshot
       void onMatchTracks(snapshot.tracks, getView() === 'home' || getView() === 'daily-recommendations')
       dailyState.value = snapshot.tracks.length ? 'ready' : 'empty'
@@ -284,6 +286,7 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
       if (disposed || operation !== dailyOperation || !canLoadPrivate()) return
       if (isLibraryReadCancelled(error)) { dailyState.value = dailyRecommendations.value.tracks.length ? 'ready' : 'empty'; return }
       dailyPending = false
+      dailyTransientError = libraryErrorKind(error) === 'generic'
       dailyRecommendations.value = emptyDailyRecommendations()
       dailyState.value = 'error'
       dailyError.value = dailyMessage(error)
@@ -684,9 +687,20 @@ export function useNeteaseLibrary(options: NeteaseLibraryOptions) {
   function resumePageReads(view: ViewId): void {
     if (disposed) return
     if (view === 'playlist-detail' && playlistRequest && !playlistInitialLoading.value && !playlistLoadingMore.value) void loadPlaylist(playlistRequest.id, playlistRequest.page)
-    if ((view === 'home' || view === 'liked' || view === 'netease-hub') && likedRequest && !likedInitialLoading.value && !likedLoadingMore.value) void loadLiked(likedRequest)
-    if ((view === 'home' || view === 'daily-recommendations' || view === 'netease-hub') && dailyPending && dailyState.value !== 'loading') void loadDailyRecommendations()
-    if (view === 'home' && homePending && homeRecommendationState.value !== 'loading') void loadHomeRecommendations()
+    if ((view === 'home' || view === 'liked' || view === 'netease-hub') && !likedInitialLoading.value && !likedLoadingMore.value) {
+      if (likedRequest) void loadLiked(likedRequest)
+      else if (likedError.value === 'generic' && canLoadPrivate()) void loadLiked()
+    }
+    if ((view === 'home' || view === 'daily-recommendations' || view === 'netease-hub') && dailyState.value !== 'loading') {
+      if (dailyPending || (dailyState.value === 'error' && dailyTransientError && canLoadPrivate())) void loadDailyRecommendations()
+    }
+    if (view === 'home') {
+      if (playlistState.value === 'error' && playlists.value.length === 0 && libraryErrorKind(playlistError.value) === 'generic' && canLoadPrivate()) {
+        void loadPlaylists()
+      } else if (homeRecommendationState.value !== 'loading' && (homePending || (homeRecommendationState.value === 'error' && canLoadPrivate()))) {
+        void loadHomeRecommendations()
+      }
+    }
   }
 
   function dispose(): void {
