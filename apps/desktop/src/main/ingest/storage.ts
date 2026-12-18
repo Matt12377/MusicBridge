@@ -11,8 +11,23 @@ export const MOUNT='/Volumes/RoonMusic-4'
 export const INBOX='_Mousa_Inbox'
 export const QUARANTINE='_Mousa_Quarantine'
 export const LIBRARY='RoonMusic'
+export const CACHE_MOUNT='/Volumes/Cache'
+export const CACHE_INBOX='Album cache'
 export interface Entry {rel:string; bytes:number; disc:number; ext:string; stamp:string}
 export interface Inventory {dir:string; files:Entry[]; stamp:string}
+
+const STRICT_DISC_RE = /^(?:cd|disc)[\s_-]*([1-9]\d?)$/iu
+const NAMED_DISC_RE = /(?:^|[^\p{L}\d])(?:cd|disc)[\s_-]*([1-9]\d?)(?:$|[^\d])/iu
+const ARTWORK_DIR_RE = /^(?:scans?|artwork|booklet|covers?|pics?|images?)$|-pic$/iu
+
+export function parseDiscFolderNumber(name: string, allowNamed = false): number | null {
+  const trimmed = name.normalize('NFKC').trim()
+  if (!trimmed || ARTWORK_DIR_RE.test(trimmed)) return null
+  const m = STRICT_DISC_RE.exec(trimmed) ?? (allowNamed ? NAMED_DISC_RE.exec(trimmed) : null)
+  if (!m) return null
+  const num = Number(m[1])
+  return Number.isSafeInteger(num) && num >= 1 && num <= 32 ? num : null
+}
 
 export async function directory(dir:string) {
   const st=await lstat(dir)
@@ -94,8 +109,8 @@ export async function inventory(dir:string):Promise<Inventory> {
       const rel=path.relative(dir,f)
       if (st.isDirectory()) {
         stamp.update(JSON.stringify(['dir',rel]))
-        const cd=/^(?:cd|disc)\s*([1-9]\d?)$/iu.exec(name)
-        await walk(f,depth+1,cd&&!depth ? +cd[1] : -1)
+        const cd = depth === 0 ? parseDiscFolderNumber(name, true) : null
+        await walk(f,depth+1,cd ?? -1)
       } else {
         requireGate(st.isFile() && st.nlink===1n,'不接受硬链接和非常规文件。')
         const bytes=Number(st.size)
@@ -159,20 +174,21 @@ async function writeNew(file:string,text:string) {
 }
 function csv(s:string) {return '"'+(/^[\s]*[=+@-]/u.test(s)?"'":"")+s.replaceAll('"','""')+'"'}
 export async function publish(input:{
-  mount:string;source:Inventory;staged:Inventory;target:string;fromInbox:boolean
+  mount:string;source:Inventory;staged:Inventory;target:string;fromInbox:boolean;cacheRoot?:string
   proof:unknown; check:()=>Promise<void>
 }) {
-  const {mount,source,staged,target,fromInbox}=input
+  const {mount,source,staged,target,fromInbox,cacheRoot}=input
   await volume(mount)
   const inbox=await subdir(mount,INBOX)
   const library=await subdir(mount,LIBRARY)
   const parts=path.relative(library,target).split(path.sep)
   const stageRoot=await subdir(inbox,'.mousa-staging')
+  const inCache=Boolean(cacheRoot && sameOrInside(cacheRoot,source.dir) && source.dir!==cacheRoot)
   requireGate(parts.length===3 && ingestCategories.some(c=>c===parts[0])
     && parts.every(name=>name.length>0 && !name.startsWith('.')) && target===path.join(library,...parts)
     && path.dirname(staged.dir)===stageRoot && staged.dir===path.resolve(staged.dir)
-    && (fromInbox ? path.dirname(source.dir)===inbox && !path.basename(source.dir).startsWith('.')
-      : !sameOrInside(mount,source.dir) && !sameOrInside(source.dir,mount) && (await directory(source.dir)).dev!==(await directory(mount)).dev),
+    && (fromInbox ? sameOrInside(inbox,source.dir) && source.dir!==inbox && !sameOrInside(stageRoot,source.dir) && !path.basename(source.dir).startsWith('.')
+      : !sameOrInside(mount,source.dir) && !sameOrInside(source.dir,mount) && (inCache || (await directory(source.dir)).dev!==(await directory(mount)).dev)),
     '目录范围不匹配。')
   await subdir(await subdir(library,parts[0]),parts[1])
   requireGate(!await exists(target),'目标目录已存在，无法覆盖，请另选版次。')
@@ -182,7 +198,7 @@ export async function publish(input:{
   const batch=await subdir(quarantine,id,true)
   const backup=path.join(await subdir(batch,INBOX,true),path.basename(source.dir))
   const manifest=[['操作','来源','隔离位置','字节数','原始文件 SHA-256','标准入库目录'],...source.files.map(f=>[
-    fromInbox?'隔离':'保留本地来源',path.join(source.dir,f.rel),fromInbox?path.join(backup,f.rel):'',String(f.bytes),f.stamp,target,
+    fromInbox?'隔离':inCache?'保留下载区原件':'保留本地来源',path.join(source.dir,f.rel),fromInbox?path.join(backup,f.rel):'',String(f.bytes),f.stamp,target,
   ])].map(row=>row.map(csv).join(',')).join('\r\n')
   await writeNew(path.join(batch,'manifest.csv'),'\uFEFF'+manifest+'\r\n')
   const hashes=(v:Inventory)=>v.files.map(f=>({name:f.rel,bytes:f.bytes,sha256:f.stamp}))

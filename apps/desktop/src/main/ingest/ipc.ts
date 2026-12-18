@@ -1,16 +1,26 @@
+import path from 'node:path'
 import { dialog, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import type { CoreSupervisor } from '../core-supervisor.js'
 import { IngestService } from './service.js'
 import { desktopIngestPorts } from './ports.js'
+import { CACHE_INBOX, CACHE_MOUNT, MOUNT } from './storage.js'
 import { GateError, requireGate } from './rules.js'
-import { ingestCategories, type Category, type IngestOptions, type IngestDecision } from '../../shared/ingest.js'
+import { ingestCategories, type Category, type InboxSource, type IngestOptions, type IngestDecision } from '../../shared/ingest.js'
 
 function category(value:unknown):Category {
   requireGate(ingestCategories.includes(value as Category),'请选择音乐分类。')
   return value as Category
 }
+function inboxSource(value:unknown):InboxSource | undefined {
+  if (value===undefined) return undefined
+  requireGate(value==='cache' || value==='nas','不支持的待入库来源。')
+  return value
+}
 export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeEvent)=>BrowserWindow, directory:string) {
-  const service=new IngestService(desktopIngestPorts(core,directory))
+  const service=new IngestService(desktopIngestPorts(core,directory),MOUNT,{
+    cacheInbox:path.join(CACHE_MOUNT,CACHE_INBOX),
+    ledgerPath:path.join(directory,'ingest-imported-sources.json'),
+  })
   let owner:Electron.WebFrameMain|null=null
   return async (event:IpcMainInvokeEvent, op:unknown, ...args:unknown[])=>{
     const window=trusted(event)
@@ -20,7 +30,7 @@ export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeE
     try {
       const [a,b,c]=args
       switch(op){
-        case 'list':return await service.list()
+        case 'list':return await service.list(inboxSource(a))
         case 'progress':return service.progress()
         case 'pendingScan':return service.pendingScan()
         case 'open':
@@ -48,8 +58,11 @@ export function ingestHandler(core:CoreSupervisor, trusted:(event:IpcMainInvokeE
           return await service.prepare(a,b as IngestOptions,c)
         case 'commit':{
           requireGate(owner===frame && typeof a==='string' && b && typeof b==='object','请重新预检。')
+          const sourceNote = service.isFromNasInbox(a)
+            ? 'NAS 预检区原件将整目录移入隔离区并保留回滚清单。'
+            : '原始文件夹留在原地不动（不移动、不修改、不删除）。'
           const choice=await dialog.showMessageBox(window,{type:'question',buttons:['取消','确认标准入库'],defaultId:0,cancelId:0,
-            message:'将复验通过的版本发布到正式曲库？',detail:service.confirmation(a)+'\n\n预检区原件将整目录移入隔离区并保留回滚清单。本机拖入的原件留在原地。入库后只启动目标分类的增量扫描。'})
+            message:'将复验通过的版本发布到正式曲库？',detail:service.confirmation(a)+'\n\n'+sourceNote+'入库后只启动目标分类的增量扫描。'})
           requireGate(choice.response===1,'已取消入库。')
           recheck()
           return await service.commit(a,b as IngestDecision)

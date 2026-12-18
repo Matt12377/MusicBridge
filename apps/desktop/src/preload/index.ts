@@ -119,7 +119,7 @@ function ingestClient(invoke:(channel:string,...args:unknown[])=>Promise<any>,ge
   },{once:true})
   const request=(op:string,...args:unknown[])=>invoke('libraryIngest:command',op,...args)
   return {
-    list:()=>request('list'),
+    list:source=>request('list',source),
     open:(id,category)=>request('open',id,category),
     choose:category=>request('choose',category),
     onDrop(handler){

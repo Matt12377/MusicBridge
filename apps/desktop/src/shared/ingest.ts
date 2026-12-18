@@ -1,5 +1,14 @@
 export const ingestCategories = ['华语', '欧美', '日韩', '古典', '爵士', '纯音乐'] as const
 export type Category = typeof ingestCategories[number]
+export type InboxSource = 'cache' | 'nas'
+export interface IngestFolderItem {
+  name: string
+  id: string
+  version: string
+  source: InboxSource
+  importedTarget?: string
+  importedAt?: string
+}
 export interface Release {
   artist: string
   album: string
@@ -34,7 +43,7 @@ export type IngestDecision = {
   distinctArtist: boolean
 }
 export interface IngestApi {
-  list(): Promise<Array<{ name: string; id: string; version: string }>>
+  list(source?: InboxSource): Promise<IngestFolderItem[]>
   open(id: string, category: Category): Promise<IngestReport>
   choose(category: Category): Promise<IngestReport | null>
   onDrop(handler:(ticket:string)=>void):()=>void

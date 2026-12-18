@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { simplify } from '../src/shared/ingest-simplify.js'
-import { clean, cueFile, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
+import { clean, cueFile, extractEditionHint, parseCueSheet, renderNormalizedCue, safeName, validLrc, validateOptions } from '../src/main/ingest/rules.js'
 import { readAlbum, plan, rawIssues, suggestions, type RecordSet, type Song } from '../src/main/ingest/album.js'
 import { inventory, publish, subdir, MOUNT, LIBRARY, moveToReservedDirectory } from '../src/main/ingest/storage.js'
 import { IngestService, type IngestPorts } from '../src/main/ingest/service.js'
@@ -257,5 +257,173 @@ test('本机编解码验证：初检拦截、标准化、歌词补齐、查重�
     }
     assert.equal((await readdir(path.join(batch,'_Mousa_Inbox','測試'))).length,2)
     await assert.rejects(service.commit(candidate.id,approve))
+  }finally{await closeRustMediaWorkerPool()}
+})
+
+test('智能 CUE 解析支持 UTF-8 BOM、GB18030、CATALOG/FLAGS/ISRC，并提取版次提示',()=>{
+  const gbkCueHex = Buffer.from([
+    'REM GENRE POP',
+    'REM DATE 1996',
+    'CATALOG 0012345678901',
+    'PERFORMER "无印良品"',
+    'TITLE "掌心"',
+    'FILE "CDImage.wav" WAVE',
+    '  TRACK 01 AUDIO',
+    '    TITLE "掌心"',
+    '    FLAGS DCP',
+    '    ISRC TWK019600101',
+    '    INDEX 01 00:00:00',
+    '  TRACK 02 AUDIO',
+    '    TITLE "每一次喊你"',
+    '    INDEX 00 00:02:00',
+    '    INDEX 01 00:02:30',
+  ].join('\r\n'), 'utf8')
+  const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), gbkCueHex])
+  const parsed = parseCueSheet(withBom, ['CDImage.wav'], new Map([['CDImage.wav', 10]]))
+  assert.equal(parsed.encoding, 'utf-8')
+  assert.equal(parsed.hadBom, true)
+  assert.equal(parsed.album, '掌心')
+  assert.equal(parsed.performer, '无印良品')
+  assert.equal(parsed.year, '1996')
+  assert.equal(parsed.genre, 'POP')
+  assert.equal(parsed.tracks.length, 2)
+  assert.equal(parsed.tracks[1].performer, '无印良品')
+  assert.equal(parsed.tracks[1].index00Frames, 150)
+  assert.equal(parsed.tracks[1].index01Frames, 180)
+  const rendered = renderNormalizedCue({
+    audioFilename: 'CDImage.wav', album: parsed.album, performer: parsed.performer,
+    year: parsed.year, genre: parsed.genre, tracks: parsed.tracks,
+  })
+  assert.ok(cueFile(Buffer.from(rendered, 'utf8'), 'CDImage.wav', 10).includes('FILE "CDImage.wav" WAVE'))
+  assert.equal(extractEditionHint('张国荣.2000-大热+UNTITLED K2HD 2CD[日本限量版][WAV]'), '日本限量版')
+  assert.equal(extractEditionHint('张镐哲-敬你爱人这一杯(K1首版)'), 'K1首版')
+})
+
+test('只读 Album cache 源 + 嵌套目录发现 + 同目录双 CUE 去重 + 单遍无损分轨并保留整轨母带与附属文档',{skip:!media},async()=>{
+  const {mount,root}=await fixture()
+  const cacheRoot=await mkdtemp(path.join(await realpath(tmpdir()),'album-cache-test-'))
+  const ledgerPath=path.join(mount,'ingest-ledger.json')
+  const nestedArtist=await subdir(cacheRoot,'无印良品合集',true)
+  const albumDir=await subdir(nestedArtist,'无印良品.1996 - 掌心[台湾首版]【WAV+CUE】',true)
+  const run=promisify(execFile)
+  const wholeWav=path.join(albumDir,'无印良品.-.[掌心](1996)[WAV].wav')
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','sine=frequency=440:sample_rate=44100:duration=3','-f','lavfi','-i','sine=frequency=660:sample_rate=44100:duration=3','-filter_complex','[0:a][1:a]concat=n=2:v=0:a=1','-ac','2','-c:a','pcm_s16le',wholeWav])
+  const cueBody=[
+    'REM GENRE POP',
+    'REM DATE 1996',
+    'CATALOG 0012345678901',
+    'PERFORMER "無印良品"',
+    'TITLE "掌心"',
+    'FILE "无印良品.-.[掌心](1996)[WAV].wav" WAVE',
+    '  TRACK 01 AUDIO',
+    '    TITLE "掌心"',
+    '    FLAGS DCP',
+    '    INDEX 01 00:00:00',
+    '  TRACK 02 AUDIO',
+    '    TITLE "每一次愛妳"',
+    '    INDEX 00 00:02:50',
+    '    INDEX 01 00:03:00',
+  ].join('\r\n')
+  await writeFile(path.join(albumDir,'无印良品.-.[掌心](1996)[WAV].cue'),Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(cueBody,'utf8')]))
+  await writeFile(path.join(albumDir,'无印良品.-.[掌心](1996)[WAV]UTF8.cue'),Buffer.from(cueBody,'utf8'))
+  const jpg=path.join(albumDir,'cover.jpg')
+  const backJpg=path.join(albumDir,'back.jpg')
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=900x900','-frames:v','1',jpg])
+  await copyFile(jpg,backJpg)
+  await writeFile(path.join(albumDir,'eac.log'),'Exact Audio Copy log\n','utf8')
+  await writeFile(path.join(albumDir,'曲目.txt'),'01 掌心\n02 每一次喊你\n','utf8')
+  await writeFile(path.join(albumDir,'Thumbs.db'),'junk','utf8')
+
+  const scannedTargets:string[]=[]
+  const ports:IngestPorts={
+    dataset:async()=>'test',assertActive:async()=>'auth',
+    scan:async(_,dir)=>{ scannedTargets.push(dir) },
+    lyrics:async(t)=>Buffer.from(`[00:00.20]${t.title} 同步歌词\n`),
+    cover:async()=>readFile(jpg),
+    lookup:async()=>({artists:[],editions:[]}),
+  }
+  try {
+    const service=new IngestService(ports,mount,{cacheInbox:cacheRoot,ledgerPath})
+    const items=await service.list('cache')
+    assert.equal(items.length,1)
+    assert.equal(items[0].name,'无印良品合集 / 无印良品.1996 - 掌心[台湾首版]【WAV+CUE】')
+    assert.equal(items[0].source,'cache')
+    assert.equal(items[0].importedTarget,undefined)
+
+    const initial=await service.open(items[0].id,'华语')
+    assert.equal(initial.options.artist,'无印良品')
+    assert.equal(initial.options.album,'掌心')
+    assert.equal(initial.options.year,'1996')
+    assert.equal(initial.options.edition,'台湾首版')
+    assert.equal(initial.tracks.length,2)
+    assert.equal(initial.tracks[0].sha,'待无损分轨')
+    assert.equal(initial.options.tracks[1].title,'每一次爱你')
+    assert.ok(initial.notes.some(n=>n.includes('忽略同盘重复 CUE')))
+    assert.equal(service.isFromNasInbox(initial.id),false)
+
+    const candidate=await service.prepare(initial.id,initial.options,true)
+    assert.deepEqual(candidate.red,[])
+    assert.deepEqual(candidate.yellow,[])
+    assert.equal(candidate.tracks.length,2)
+    assert.notEqual(candidate.tracks[0].sha,'待无损分轨')
+    assert.ok(candidate.notes.some(n=>n.includes('保留 1 份整轨母带备份')))
+
+    const committed=await service.commit(candidate.id,{acceptWarnings:true,newEdition:true,distinctArtist:true})
+    assert.equal(committed.scanned,true)
+    assert.deepEqual(scannedTargets,[root])
+
+    const dest=path.join(mount,'RoonMusic',committed.target)
+    assert.deepEqual((await readdir(dest)).sort(),[
+      '01 掌心.lrc','01 掌心.wav','02 每一次爱你.lrc','02 每一次爱你.wav',
+      'Booklet','CDImage.cue','CDImage.wav','Scans','cover.jpg',
+    ])
+    assert.deepEqual((await readdir(path.join(dest,'Scans'))).sort(),['back.jpg'])
+    assert.deepEqual((await readdir(path.join(dest,'Booklet'))).sort(),['eac.log','曲目.txt'])
+    // 确认只读 Album cache 原文件夹原地不动、未被移动或删除
+    assert.ok((await readdir(albumDir)).includes('Thumbs.db'))
+    assert.ok((await readdir(albumDir)).includes('无印良品.-.[掌心](1996)[WAV].wav'))
+    // 确认 list('cache') 已带上「已入库」标记
+    const afterList=await service.list('cache')
+    assert.equal(afterList[0].importedTarget,committed.target)
+    assert.ok(afterList[0].importedAt)
+  }finally{await closeRustMediaWorkerPool()}
+})
+
+test('同目录 2CD 整轨 WAV+CUE 自动拆分归入 CD1/CD2 并分别保留整轨母带',{skip:!media},async()=>{
+  const {mount}=await fixture()
+  const cacheRoot=await mkdtemp(path.join(await realpath(tmpdir()),'album-cache-2cd-'))
+  const albumDir=await subdir(cacheRoot,'张国荣.2000-大热 2CD[日本限量版][WAV]',true)
+  const run=promisify(execFile)
+  for (const d of [1,2]) {
+    const wavName=`张国荣 CD${d}.wav`
+    await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i',`sine=frequency=${330*d}:sample_rate=44100:duration=2`,'-f','lavfi','-i',`sine=frequency=${495*d}:sample_rate=44100:duration=2`,'-filter_complex','[0:a][1:a]concat=n=2:v=0:a=1','-ac','2','-c:a','pcm_s16le',path.join(albumDir,wavName)])
+    const cue=[
+      'REM GENRE POP','REM DATE 2000','PERFORMER "张国荣"',`TITLE "大热 CD${d} [日本限量版]"`,
+      `FILE "${wavName}" WAVE`,
+      '  TRACK 01 AUDIO',`    TITLE "曲${d}A"`,'    INDEX 01 00:00:00',
+      '  TRACK 02 AUDIO',`    TITLE "曲${d}B"`,'    INDEX 01 00:02:00',
+    ].join('\n')
+    await writeFile(path.join(albumDir,`张国荣 CD${d}.cue`),cue,'utf8')
+  }
+  const jpg=path.join(albumDir,'cover.jpg')
+  await run('/opt/homebrew/bin/ffmpeg',['-v','error','-f','lavfi','-i','color=c=green:s=900x900','-frames:v','1',jpg])
+  const ports:IngestPorts={
+    dataset:async()=>'test',assertActive:async()=>'auth',scan:async()=>{},
+    lyrics:async()=>Buffer.from('[00:00.20]测试歌词\n'),cover:async()=>readFile(jpg),
+    lookup:async()=>({artists:[],editions:[]}),
+  }
+  try {
+    const service=new IngestService(ports,mount,{cacheInbox:cacheRoot})
+    const items=await service.list('cache')
+    const initial=await service.open(items[0].id,'华语')
+    assert.equal(initial.tracks.length,4)
+    assert.deepEqual(initial.tracks.map(t=>t.disc),[1,1,2,2])
+    const candidate=await service.prepare(initial.id,initial.options,true)
+    assert.deepEqual(candidate.red,[])
+    const committed=await service.commit(candidate.id,{acceptWarnings:true,newEdition:true,distinctArtist:true})
+    const dest=path.join(mount,'RoonMusic',committed.target)
+    assert.deepEqual((await readdir(dest)).sort(),['CD1','CD2','cover.jpg'])
+    assert.deepEqual((await readdir(path.join(dest,'CD1'))).sort(),['01 曲1A.lrc','01 曲1A.wav','02 曲1B.lrc','02 曲1B.wav','CDImage.cue','CDImage.wav'])
+    assert.deepEqual((await readdir(path.join(dest,'CD2'))).sort(),['01 曲2A.lrc','01 曲2A.wav','02 曲2B.lrc','02 曲2B.wav','CDImage.cue','CDImage.wav'])
   }finally{await closeRustMediaWorkerPool()}
 })

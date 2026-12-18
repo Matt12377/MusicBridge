@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ingestCategories, type IngestDecision, type IngestOptions, type Category, type IngestReport } from '../../../../shared/ingest.js'
+import { ingestCategories, type InboxSource, type IngestDecision, type IngestFolderItem, type IngestOptions, type Category, type IngestReport } from '../../../../shared/ingest.js'
 import SidebarIcon from '../sidebar/SidebarIcon.vue'
 
 const api = window.mousaIngest
-const folders = ref<Array<{name:string;id:string;version:string}>>([])
+const source = ref<InboxSource>('cache')
+const folders = ref<IngestFolderItem[]>([])
+const filterText = ref('')
+const hideImported = ref(false)
 const category = ref<Category>('华语')
 const report = ref<IngestReport>()
 let original:IngestReport|undefined
@@ -18,6 +21,17 @@ const retry = ref(false)
 const hovered = ref(false)
 const busy = ref(false)
 const showLossy = computed(()=>report.value?.tracks.some(t => /^(MP3|M4A)/u.test(t.format)))
+const importedCount = computed(()=>folders.value.filter(f => Boolean(f.importedTarget)).length)
+const pendingCount = computed(()=>folders.value.length - importedCount.value)
+const visibleFolders = computed(()=>{
+  const q = filterText.value.trim().toLowerCase()
+  const filtered = folders.value.filter(f => {
+    if (hideImported.value && f.importedTarget) return false
+    if (!q) return true
+    return f.name.toLowerCase().includes(q) || (f.importedTarget?.toLowerCase().includes(q) ?? false)
+  })
+  return filtered.sort((a, b) => Number(Boolean(a.importedTarget)) - Number(Boolean(b.importedTarget)) || a.name.localeCompare(b.name))
+})
 const ready = computed(()=>{
   const d=report.value
   return !busy.value && !retry.value && d?.prepared && !d.red.length && (!d.yellow.length||decision.acceptWarnings)
@@ -27,12 +41,23 @@ let listing=false
 let watchId=0
 let stopDrop:(()=>void)|undefined
 let pending=0
+function formatDuration(seconds: number): string {
+  if (!seconds || !Number.isFinite(seconds)) return ''
+  const s = Math.round(seconds)
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
 async function refresh(){
   if(!api||busy.value||listing||report.value)return
   listing=true
-  try{ retry.value=await api.pendingScan();folders.value=await api.list();offline.value=false }
+  try{ retry.value=await api.pendingScan();folders.value=await api.list(source.value);offline.value=false }
   catch {offline.value=true;folders.value=[]}
   finally {listing=false}
+}
+function switchSource(next: InboxSource) {
+  if (busy.value || source.value === next) return
+  source.value = next
+  filterText.value = ''
+  void refresh()
 }
 function clone<T>(input:T):T {return JSON.parse(JSON.stringify(input))}
 function resetDecision(){decision.acceptWarnings=false;decision.newEdition=false;decision.distinctArtist=false}
@@ -97,7 +122,7 @@ onBeforeUnmount(()=>{window.clearInterval(watchId);window.clearInterval(pending)
       <div class="grow">
         <h2 id="gov-heading">{{ report?.name || '新歌入库预检台' }}</h2>
         <p v-if="report">{{ report.options.category }} · {{ report.tracks.length }} 首 · {{ report.prepared?'标准副本已复验':'核对资料后生成标准副本' }}</p>
-        <p v-else>每次选择一个发行版本，多碟专辑请保留 CD1、CD2 子目录。</p>
+        <p v-else>默认直连 /Volumes/Cache/Album cache（原件不动，不用手动复制）；整轨 WAV/APE+CUE 自动无损分轨并保留整轨母带备份。</p>
       </div>
       <button v-if="report" type="button" :disabled="busy" @click="reset">返回预检区</button>
     </header>
@@ -110,28 +135,44 @@ onBeforeUnmount(()=>{window.clearInterval(watchId);window.clearInterval(pending)
     <div v-if="busy" class="hint" role="status"><progress /> {{ phase }}</div>
 
     <template v-if="!report">
-      <div v-if="offline" class="hint yellow">预检区暂时无法读取，请检查 NAS 挂载和 _Mousa_Inbox 目录。</div>
       <div class="line">
+        <div class="source-tabs" role="tablist" aria-label="待入库来源">
+          <button type="button" role="tab" :aria-selected="source==='cache'" :class="{active:source==='cache'}" :disabled="busy" @click="switchSource('cache')">Album cache（下载区 · 原件不动）</button>
+          <button type="button" role="tab" :aria-selected="source==='nas'" :class="{active:source==='nas'}" :disabled="busy" @click="switchSource('nas')">_Mousa_Inbox（NAS 预检区）</button>
+        </div>
         <label>目标分类
           <select v-model="category" :disabled="busy"><option v-for="c in ingestCategories" :key="c">{{ c }}</option></select>
         </label>
-        <p>{{ category==='华语'?'预览简体中文标签和文件名':'保留原语种及姓名' }}</p>
+        <small>{{ category==='华语'?'预览简体中文标签和文件名':'保留原语种及姓名' }}</small>
       </div>
-      <div data-mousa-ingest-drop class="drop" :class="{hovered}" @dragover.prevent="hovered=true" @dragleave="hovered=false">
-        <SidebarIcon name="folder" :size="30"/>
-        <strong>拖入本地专辑文件夹</strong>
-        <p>只读取本机原件。标准化和复验在 NAS 预检区完成。</p>
-        <button class="primary" type="button" :disabled="busy||!api||offline" @click="load()">选择专辑文件夹</button>
+      <div v-if="offline" class="hint yellow">
+        {{ source==='cache' ? '暂时无法读取 /Volumes/Cache/Album cache，请检查 NAS 的 Cache 卷挂载（或切换到 _Mousa_Inbox）。' : '预检区暂时无法读取，请检查 NAS 挂载和 _Mousa_Inbox 目录。' }}
       </div>
       <div class="line">
-        <h3 class="grow">预检区 · {{ folders.length }} 张专辑</h3>
-        <small>_Mousa_Inbox · 自动刷新</small>
+        <h3 class="grow">
+          {{ source==='cache' ? 'Album cache' : '_Mousa_Inbox' }} · 待入库 {{ pendingCount }} 张<template v-if="importedCount"> · 已入库 {{ importedCount }} 张</template>
+        </h3>
+        <input v-if="folders.length>6" v-model="filterText" class="filter-input" type="search" placeholder="筛选专辑或艺人…" :disabled="busy" />
+        <label v-if="importedCount" class="compact-check"><input v-model="hideImported" type="checkbox" :disabled="busy" /> 隐藏已入库</label>
         <button type="button" :disabled="busy||!api" @click="refresh">刷新</button>
       </div>
-      <button v-for="f in folders" :key="f.id" type="button" class="folder line" :disabled="busy" @click="load(f.id)">
-        <SidebarIcon name="disc"/><span class="grow">{{ f.name }}</span><span>开始预检</span>
+      <button v-for="f in visibleFolders" :key="f.id" type="button" class="folder line" :class="{imported:Boolean(f.importedTarget)}" :disabled="busy" @click="load(f.id)">
+        <SidebarIcon name="disc"/>
+        <span class="grow">
+          <strong>{{ f.name }}</strong>
+          <small v-if="f.importedTarget" class="imported-path">已入库 → {{ f.importedTarget }}</small>
+        </span>
+        <span :class="f.importedTarget ? 'green' : 'action-label'">{{ f.importedTarget ? '已入库 · 重新检查' : '开始预检' }}</span>
       </button>
-      <p v-if="!folders.length&&!offline">在 NAS 的 _Mousa_Inbox 下放入一张专辑即可开始。</p>
+      <p v-if="!visibleFolders.length&&!offline">
+        {{ folders.length ? '当前筛选条件下没有待入库专辑。' : (source==='cache' ? '在 /Volumes/Cache/Album cache 下放入专辑即可直接预检。' : '在 NAS 的 _Mousa_Inbox 下放入一张专辑即可开始。') }}
+      </p>
+      <div data-mousa-ingest-drop class="drop" :class="{hovered}" @dragover.prevent="hovered=true" @dragleave="hovered=false">
+        <SidebarIcon name="folder" :size="26"/>
+        <strong>也可以直接拖入本机单张专辑文件夹</strong>
+        <p>只读取原件，不移动本机文件；标准化与无损分轨在 NAS 暂存区完成。</p>
+        <button type="button" :disabled="busy||!api" @click="load()">选择本机专辑文件夹</button>
+      </div>
     </template>
     <template v-else-if="edits">
       <div class="summary">
@@ -180,13 +221,13 @@ onBeforeUnmount(()=>{window.clearInterval(watchId);window.clearInterval(pending)
               <td><span v-if="report.prepared">{{ report.options.tracks[t.id].number }}</span><input v-else v-model.number="edits.tracks[t.id].number" aria-label="曲序" type="number" min="1" max="999" :disabled="busy"/></td>
               <td><span v-if="report.prepared">{{ report.options.tracks[t.id].title }}</span><input v-else v-model="edits.tracks[t.id].title" aria-label="歌名" :disabled="busy"/></td>
               <td><span v-if="report.prepared">{{ report.options.tracks[t.id].artist }}</span><input v-else v-model="edits.tracks[t.id].artist" aria-label="演唱者" :disabled="busy"/></td>
-              <td><small>{{ t.format }}<br/>{{ t.sha }}</small></td>
+              <td><small>{{ t.format }}<template v-if="t.duration"> · {{ formatDuration(t.duration) }}</template><br/>{{ t.sha }}</small></td>
             </tr></tbody>
           </table>
         </div>
       </details>
       <div v-if="!report.prepared">
-        <p>统一标签和文件名，无损转换 APE 与 DST，剔除已核实的多余来源。联网补齐将用曲名、艺人、专辑和时长查询封面及同步歌词。</p>
+        <p>统一标签和文件名，整轨 CUE 自动无损分轨为单曲 WAV 并保留同目录整轨母带备份（CDImage.wav + UTF-8 CUE），归档扫图与抓轨日志。联网补齐将自动匹配高清封面及同步歌词。</p>
         <div class="line actions">
           <button type="button" :disabled="busy" @click="prepare(false)">仅标准化</button>
           <button class="primary" type="button" :disabled="busy" @click="prepare(true)">标准化并补封面、歌词</button>
@@ -228,11 +269,18 @@ button:hover:not(:disabled), .hovered {background:color-mix(in srgb,var(--active
 button:disabled {opacity:.55;cursor:default}
 button.primary:not(:disabled) {color:white;background:var(--active);border-color:transparent}
 label {display:flex;align-items:center;gap:8px}
+.source-tabs {display:flex;gap:6px;flex-wrap:wrap}
+.source-tabs button.active {color:white;background:var(--active);border-color:transparent}
+.filter-input {width:210px;max-width:100%;padding:6px 10px}
+.compact-check {font-size:13px;color:var(--faint)}
 .actions {margin-top:16px;justify-content:flex-end}
-.folder {text-align:left;width:100%;padding:15px 16px;border-radius:12px}
-.folder span:last-child {color:var(--active)}
-.drop {display:grid;justify-items:center;gap:9px;padding:32px 12px;border:1.5px dashed var(--edge);border-radius:16px}
-.drop strong {font-size:17px}
+.folder {text-align:left;width:100%;padding:14px 16px;border-radius:12px}
+.folder strong {display:block;font-weight:600}
+.folder.imported {opacity:.72}
+.imported-path {display:block;font-size:12px;margin-top:2px}
+.action-label {color:var(--active)}
+.drop {display:grid;justify-items:center;gap:8px;padding:24px 12px;border:1.5px dashed var(--edge);border-radius:16px}
+.drop strong {font-size:15px}
 .summary {display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));align-items:start}
 .hint,.signals {padding:12px 14px;border-radius:12px;background:color-mix(in srgb,currentColor 7%,transparent)}
 .signals ul {max-height:140px;overflow:auto;margin:8px 0 0;padding-left:18px;font-size:13px;line-height:1.65}
@@ -244,7 +292,7 @@ label {display:flex;align-items:center;gap:8px}
 img {border-radius:10px;object-fit:cover}
 .metadata {display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;border:0;padding:0}
 .metadata label {display:grid;gap:4px;font-size:13px}
-input:not([type=checkbox]) {width:100%;min-width:0;box-sizing:border-box}
+input:not([type=checkbox]):not(.filter-input) {width:100%;min-width:0;box-sizing:border-box}
 input[type=number] {max-width:72px}
 table {border-collapse:collapse;width:100%;text-align:left;font-size:13px}
 td,th {padding:7px 6px;border-bottom:1px solid var(--edge)}
