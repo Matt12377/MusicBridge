@@ -818,7 +818,8 @@ function toFileDescriptor(track: MobileOneCatalogTrackRecord): OneOriginalFileDe
 }
 
 export function createMobileOneBackend(options: {
-  auth: Pick<MobileAuthService, 'authenticate' | 'assertCurrent'>;
+  auth: Pick<MobileAuthService, 'authenticate' | 'assertCurrent'> &
+    Partial<Pick<MobileAuthService, 'assertDeviceCurrent'>>;
   family?: FamilyDirectory;
   store: OneSyncStore;
   port: MobileOnePort;
@@ -1940,7 +1941,13 @@ export function createMobileOneBackend(options: {
               : err.status === 429
                 ? 'ONE_TRANSFER_BUSY'
                 : 'BUSY';
-      return encodeError(err.status, code, '请求处理失败。', { retryable: err.retryable, retryAfterMs: err.retryAfterMs });
+      const msg =
+        err.status === 401
+          ? '访问令牌已轮换或过期，请使用新令牌重试。'
+          : err.status === 503
+            ? '鉴权服务暂时繁忙或正在重启，请稍后重试。'
+            : '请求处理失败。';
+      return encodeError(err.status, code, msg, { retryable: err.retryable, retryAfterMs: err.retryAfterMs });
     }
     return encodeError(503, 'BUSY', 'Mousa One 同步服务暂时繁忙，请稍后重试。', { retryable: true });
   }
@@ -1981,6 +1988,12 @@ export function createMobileOneBackend(options: {
         try {
           principal = await options.auth.authenticate(input.accessToken);
         } catch (err) {
+          if (err instanceof MobileServiceError && err.status === 503) {
+            return encodeError(503, 'BUSY', '鉴权服务暂时繁忙或正在重启，请稍后重试。', {
+              retryable: true,
+              retryAfterMs: err.retryAfterMs,
+            });
+          }
           if (err instanceof MobileServiceError && err.status === 403) {
             return encodeError(403, 'DEVICE_REVOKED', '设备授权已撤销或代次失效，请重新绑定。');
           }
@@ -2057,7 +2070,50 @@ export function createMobileOneBackend(options: {
           options.assertCurrent();
           try {
             await options.auth.assertCurrent(principal);
-          } catch {
+          } catch (err) {
+            // Preserve transient 503 BUSY (e.g. graceful shutdown or auth storage busy) — NEVER misclassify as 403 DEVICE_REVOKED.
+            if (err instanceof MobileServiceError && err.status === 503) {
+              throw new OneOriginalError(
+                503,
+                'BUSY',
+                '鉴权服务暂时繁忙或正在重启，请稍后重试。',
+                true,
+                err.retryAfterMs,
+              );
+            }
+            if (err instanceof MobileServiceError && err.status === 403) {
+              throw new OneOriginalError(403, 'DEVICE_REVOKED', '设备授权已撤销或代次失效。');
+            }
+            // Distinguish genuine device revocation / epoch rotation (403 DEVICE_REVOKED) from normal
+            // concurrent /mobile/v1/auth/refresh access-token rotation or mid-flight token expiry (401 UNAUTHORIZED).
+            if (typeof options.auth.assertDeviceCurrent === 'function') {
+              try {
+                await options.auth.assertDeviceCurrent(deviceId, deviceEpoch);
+              } catch (devErr) {
+                if (devErr instanceof MobileServiceError && devErr.status === 503) {
+                  throw new OneOriginalError(
+                    503,
+                    'BUSY',
+                    '鉴权服务暂时繁忙或正在重启，请稍后重试。',
+                    true,
+                    devErr.retryAfterMs,
+                  );
+                }
+                throw new OneOriginalError(403, 'DEVICE_REVOKED', '设备授权已撤销或代次失效。');
+              }
+              if (family && !family.hasLiveDevice(deviceId, deviceEpoch)) {
+                throw new OneOriginalError(403, 'DEVICE_REVOKED', '设备授权已撤销。');
+              }
+              throw new MobileServiceError(401, 'UNAUTHORIZED', true);
+            }
+            if (
+              err instanceof MobileServiceError &&
+              err.status === 401 &&
+              family &&
+              family.hasLiveDevice(deviceId, deviceEpoch)
+            ) {
+              throw new MobileServiceError(401, 'UNAUTHORIZED', true);
+            }
             throw new OneOriginalError(403, 'DEVICE_REVOKED', '设备授权已撤销或代次失效。');
           }
           options.assertCurrent();
