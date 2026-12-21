@@ -29,9 +29,9 @@ export interface StoredBinding { id: string; rootId: string; relative: string; a
 export interface CandidateFileConstraint { fileSignature: string; directoryIds: readonly string[]; rootDev: string; rootIno: string }
 export interface StoredJob { public: SourceJob; selection: SourceSelection; relative: string; previousBindingId: string | null; recheck: boolean; candidateConstraint?: CandidateFileConstraint }
 export interface SourceRemountReauthorization { commandId: string; captured: RootCapability; current: RootCapability; evidenceSha256: string; mountSourceSha256?: string }
-interface Access { read<T>(fn: (db: DatabaseSync) => T): T; conflict(message: string): never; beforeCommit?: (action: string) => void; beforeLocalFactsCommit?: () => void; beforeRemountMutation?: () => void; onLocalFactsFatal?: () => void }
+interface Access { read<T>(fn: (db: DatabaseSync) => T): T; conflict(message: string): never; beforeCommit?: (action: string) => void; beforeLocalFactsCommit?: () => void; beforeRemountMutation?: () => void; onLocalFactsFatal?: () => void; captureRemountOriginWrite?: (db: DatabaseSync) => { approve(expectedChanges: number): void; publish(): void } }
 export const sourceFingerprint = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex');
-export function createSourceStore({ read, conflict, beforeCommit, beforeLocalFactsCommit, beforeRemountMutation, onLocalFactsFatal }: Access) {
+export function createSourceStore({ read, conflict, beforeCommit, beforeLocalFactsCommit, beforeRemountMutation, onLocalFactsFatal, captureRemountOriginWrite }: Access) {
   const get = <T>(db: DatabaseSync, table: string, id: string): T | undefined => { const row = db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id); return row ? JSON.parse(String(row.data)) as T : undefined; };
   const all = <T>(db: DatabaseSync, table: string): T[] => db.prepare(`SELECT data FROM ${table} ORDER BY rowid`).all().map(r => JSON.parse(String(r.data)) as T);
   const put = (db: DatabaseSync, table: string, id: string, data: unknown): void => { db.prepare(`INSERT INTO ${table} VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`).run(id, JSON.stringify(data)); };
@@ -59,18 +59,35 @@ export function createSourceStore({ read, conflict, beforeCommit, beforeLocalFac
       const next = { ...current, readonlyRemountProof: createSourceRemountProof(captured, current, evidenceSha256, mountSourceSha256) };
       return { commandId, captured, next, fingerprint: sourceFingerprint(['reauthorize-remount', captured, next]) };
     });
-    return transaction('reauthorize-source-remount', db => { beforeRemountMutation?.(); return prepared.map(({ commandId, captured, next, fingerprint }) => {
-      const prior = cached(db, commandId, fingerprint), stored = root(db, captured.id);
-      if (prior !== undefined) {
-        if (prior !== captured.id || sourceFingerprint(stored) !== sourceFingerprint(next)) return conflict('共享盘重新授权后的目录事实已改变。');
-        return stored;
+    return read(db => {
+      const originWrite = captureRemountOriginWrite?.(db);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        beforeRemountMutation?.();
+        let written = 0;
+        const result = prepared.map(({ commandId, captured, next, fingerprint }) => {
+          const prior = cached(db, commandId, fingerprint), stored = root(db, captured.id);
+          if (prior !== undefined) {
+            if (prior !== captured.id || sourceFingerprint(stored) !== sourceFingerprint(next)) return conflict('共享盘重新授权后的目录事实已改变。');
+            return stored;
+          }
+          if (sourceFingerprint(stored) !== sourceFingerprint(captured) || !stored.authorized) return conflict('共享盘原授权已改变，请重新核对。');
+          put(db, 'source_roots', next.id, next);
+          // 原账本的 result 仍是根 ID；完整前后事实和证据摘要进入不可变 fingerprint。
+          receipt(db, commandId, fingerprint, captured.id);
+          written++;
+          return next;
+        });
+        beforeCommit?.('reauthorize-source-remount');
+        beforeLocalFactsCommit?.();
+        originWrite?.approve(written * 2);
+        commitLocalFacts(db, onLocalFactsFatal);
+        originWrite?.publish();
+        return result;
+      } catch (error) {
+        rollbackLocalFacts(db, error, onLocalFactsFatal);
       }
-      if (sourceFingerprint(stored) !== sourceFingerprint(captured) || !stored.authorized) return conflict('共享盘原授权已改变，请重新核对。');
-      put(db, 'source_roots', next.id, next);
-      // 原账本的 result 仍是根 ID；完整前后事实和证据摘要进入不可变 fingerprint。
-      receipt(db, commandId, fingerprint, captured.id);
-      return next;
-    }); });
+    });
   }
   return {
     roots: (): RootCapability[] => read(db => all(db, 'source_roots')),

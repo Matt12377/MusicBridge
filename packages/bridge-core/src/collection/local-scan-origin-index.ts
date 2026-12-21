@@ -218,6 +218,26 @@ export function captureScanOriginQueueWrite(db: DatabaseSync): { approve(): void
     },
   }
 }
+/** 仅原 Owner 明确重新挂载授权(仅写 source_roots 与 source_ledger)；精核写行数及两域水位后才保留无关 origin 索引。 */
+export function captureScanOriginSourceRemountWrite(db: DatabaseSync): { approve(expectedChanges: number): void; publish(): void } {
+  const index = currentScanOriginIndex(db), before = point(db)
+  let approved: string | undefined
+  return {
+    approve(expectedChanges: number) {
+      const actual = point(db), writes = index && writePoints.get(index)
+      if (!index || !before || !actual || !db.isTransaction || !Number.isSafeInteger(expectedChanges) || expectedChanges < 0) return
+      const [changes, version, schema] = JSON.parse(before) as number[], after = JSON.parse(actual) as number[]
+      if (after[0] !== changes! + expectedChanges || after[1] !== version || after[2] !== schema) return
+      if (writes && !isLocalAuditWritePointCurrent(db, 'scan', writes.scan)) return
+      approved = actual
+    },
+    publish() {
+      if (!index) { if (!currentPureIndex(db)) pureIndexes.delete(db); return }
+      if (!approved || db.isTransaction || !ownsScanOriginIndex(db, index) || point(db) !== approved) { discardScanOriginIndex(db); return }
+      publishScanOriginIndex(db, index)
+    },
+  }
+}
 export function scanOriginPositions(index: ScanOriginIndex, root: string, asset: string, track: string, relative: string, signature: string): readonly OriginPosition[] {
   return (index.entries.get(key(root, asset, track, relative, signature)) ?? []).map(ordinal => index.batches.get(ordinal)!)
 }

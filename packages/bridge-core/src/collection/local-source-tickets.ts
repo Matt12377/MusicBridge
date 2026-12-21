@@ -5,7 +5,7 @@ import { MetadataLeaseReleaseError } from '../recording/source-files.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { isFileAudioParameters, type LocalPlayRequest } from '@music-bridge/contracts';
-import { captureLocalFactsReadonly, captureLocalFactsByIdentityReadonly, OPEN_END_CUE_FRAME_SENTINEL, type LocalFactSelection } from '../application/local-source-resolver.js';
+import { areLocalSourceFactsEquivalentOnSameMount, captureLocalFactsReadonly, captureLocalFactsByIdentityReadonly, OPEN_END_CUE_FRAME_SENTINEL, type LocalFactSelection } from '../application/local-source-resolver.js';
 import type { CollectionRepository } from './repository.js';
 import { LocalFactsFenceBusy, LocalSourceFence } from '../stream/local-source-fence.js';
 import { isLocalSourceCaptureResult, type LocalSourceCaptureResult } from './local-source-ticket-types.js';
@@ -17,11 +17,10 @@ export function createLocalSourceTickets(repository: CollectionRepository, epoch
   const lyricReads = new Map<string, { controller: AbortController; promise: Promise<LyricsSnapshot> }>();
   let lyricCloseFailure: MetadataLeaseReleaseError | undefined;
   let closed = false;
-  const same = (a: unknown,b: unknown) => JSON.stringify(a) === JSON.stringify(b);
   const read = (selection: Selection) => selection.kind === 'roon' ? captureLocalFactsReadonly(selection.value,repository)
     : captureLocalFactsByIdentityReadonly(selection.value,repository);
   function matches(ticket: { selection: Selection; result: LocalSourceCaptureResult }): boolean {
-    try { return same(read(ticket.selection),ticket.result.facts); } catch { return false; }
+    try { return areLocalSourceFactsEquivalentOnSameMount(ticket.result.facts, read(ticket.selection)); } catch { return false; }
   }
   function beforeCommit(): void {
     const busy: LocalSourceFence[] = [];

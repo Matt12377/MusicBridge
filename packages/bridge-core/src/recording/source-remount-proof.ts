@@ -88,3 +88,36 @@ export function sourcePlaybackExpectedSignature(root: RootCapability, expected: 
   if (proof.version === 1 ? pieces[0] === proof.previousDev : proof.previousDevs.includes(pieces[0]!)) pieces[0] = root.dev;
   return pieces.join(':');
 }
+/** 仅在当前根持有合法同源重挂证明时确认某历史设备号向当前真实设备号的迁移，绝不忽略 dev 或通配未知设备。 */
+export function isSourceRemountProvenDeviceTransition(root: RootCapability, previousDev: string, currentDev: string): boolean {
+  if (typeof previousDev !== 'string' || typeof currentDev !== 'string' || previousDev === currentDev
+    || !number.test(previousDev) || !number.test(currentDev)) return false;
+  const proof = root.readonlyRemountProof;
+  if (proof === undefined || !sourceRemountProofMatchesRoot(root) || currentDev !== root.dev) return false;
+  return proof.version === 1 ? previousDev === proof.previousDev : proof.previousDevs.includes(previousDev);
+}
+/** 仅当历史签名与当前真实观测签名严格因本根已核验重挂而仅 st_dev 变化、其余四字段(ino:size:mtimeNs:ctimeNs)逐字符相等时返回 true。 */
+export function isSourceRemountEquivalentSignature(root: RootCapability, previousSignature: string, currentSignature: string): boolean {
+  if (typeof previousSignature !== 'string' || typeof currentSignature !== 'string'
+    || previousSignature.length > 256 || currentSignature.length > 256
+    || previousSignature === currentSignature
+    || !signature.test(previousSignature) || !signature.test(currentSignature)) return false;
+  const prevColon = previousSignature.indexOf(':'), currColon = currentSignature.indexOf(':');
+  if (prevColon <= 0 || currColon <= 0) return false;
+  const prevDev = previousSignature.slice(0, prevColon), currDev = currentSignature.slice(0, currColon);
+  if (!isSourceRemountProvenDeviceTransition(root, prevDev, currDev)) return false;
+  return previousSignature.slice(prevColon + 1) === currentSignature.slice(currColon + 1);
+}
+/** 仅在当前根持有合法同源重挂证明时判断两份不同 dev 的历史/当前签名均映射到同一个当前真实设备五字段签名。 */
+export function areSourceRemountProvenSignatures(root: RootCapability, firstSignature: string, secondSignature: string): boolean {
+  if (typeof firstSignature !== 'string' || typeof secondSignature !== 'string'
+    || firstSignature.length > 256 || secondSignature.length > 256
+    || firstSignature === secondSignature
+    || !signature.test(firstSignature) || !signature.test(secondSignature)) return false;
+  if (root.readonlyRemountProof === undefined || !sourceRemountProofMatchesRoot(root)) return false;
+  const mappedFirst = sourcePlaybackExpectedSignature(root, firstSignature);
+  const mappedSecond = sourcePlaybackExpectedSignature(root, secondSignature);
+  if (!mappedFirst || !mappedSecond || mappedFirst !== mappedSecond) return false;
+  const colon = mappedFirst.indexOf(':');
+  return colon > 0 && mappedFirst.slice(0, colon) === root.dev;
+}

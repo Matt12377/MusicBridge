@@ -13,6 +13,7 @@ import type { CollectionRepository } from './repository.js';
 import { isDatasetProjectionResult, type DatasetProjectionPort, type DatasetProjectionCommandResults } from './dataset-owner-protocol.js';
 import { LocalSourceReadError } from './local-source-read-projection.js';
 import { SourceFileError, MetadataLeaseReleaseError, withCheckedReadonlyMetadataSource, sourceRootAvailability, readonlySourceCandidateMetadata, type RootCapability } from '../recording/source-files.js';
+import { isSourceRemountEquivalentSignature, isSourceRemountProvenDeviceTransition } from '../recording/source-remount-proof.js';
 import { observeRelocationFile } from './source-relocation-verify.js';
 import { createMetadataReader, readRelocationMetadata } from '../library/metadata-reader.js';
 import { ArtistMetadataBackfillDeferred, type ArtistMetadataBackfillCandidate } from './local-artist-metadata-types.js';
@@ -24,10 +25,12 @@ import {createCueSidecarReader,type CueSidecarReader,type CueSidecarReadResult} 
 import {createCueSidecarBulkReader} from '../library/cue-sidecar-bulk-reader.js';
 import {decodeCueBytes, parseCueText} from '../library/cue-text-reader.js';
 import type {LocalCuePreparedItem,LocalCueAssetReference} from '@music-bridge/contracts';
-// 只复用签名和解析器均未改变的确定性格式结论。依赖相邻文件的 CUE 必须重新解析。
+// 只复用签名（或经本根合法重挂证明仅 st_dev 变化的等价签名）和解析器均未改变的确定性格式结论。依赖相邻文件的 CUE 必须重新解析。
 export function reusableRejection(previous: { outcome: string; signature: string; parserVersion: string; failureCode: string | null },
-  signature: string, parserVersion: string, kind: 'audio'|'cue'): boolean {
-  return previous.outcome === 'rejected' && previous.signature === signature && previous.parserVersion === parserVersion
+  signature: string, parserVersion: string, kind: 'audio'|'cue', remountRoot?: RootCapability): boolean {
+  const sameSignature = previous.signature === signature
+    || (remountRoot !== undefined && isSourceRemountEquivalentSignature(remountRoot, previous.signature, signature));
+  return previous.outcome === 'rejected' && sameSignature && previous.parserVersion === parserVersion
     && (kind === 'cue' ? previous.failureCode === 'MALFORMED' || previous.failureCode === 'UNSUPPORTED_DIRECTIVE'
       : previous.failureCode === 'UNSUPPORTED');
 }
@@ -675,29 +678,42 @@ export function createLocalScanCoordinator(options:LocalScanCoordinatorOptions) 
       if (observed.status === 'ok' && observed.skipped) return null;
     }
     const previous=store.privateCurrentFileState(job.libraryRootId,relative);
+    const previousJob = previous ? scoped(previous.jobId) : null;
+    const sameRootScope = previousJob !== null
+      && previousJob.libraryRootId === job.libraryRootId
+      && previousJob.sourceRootId === job.sourceRootId
+      && previousJob.rootRevision === job.rootRevision;
     if (ingestJobs.has(job.jobId)) {
       // 同一文件名若在 SMB 往返中改变 Unicode 组合形式，不能给它创建第二份资产。
-      // 仅精确路径可复用，发现疑似别名或设备整体变化时停止，绝不据此合并、重写或重读整库。
+      // 仅精确路径可复用，发现疑似别名或未经合法重挂证明的设备整体变化时停止，绝不据此合并、重写或重读整库。
       if (!previous) {
         for (const alias of new Set([relative.normalize('NFC'), relative.normalize('NFD')])) {
           if (alias !== relative && scanRelativePath(alias) && store.privateCurrentFileState(job.libraryRootId, alias))
             throw new Error('增量扫描发现路径规范化冲突。');
         }
-      } else if (previous.value.signature.split(':',1)[0] !== stat.signature.split(':',1)[0])
-        throw new Error('增量扫描的原设备身份发生变化。');
+      } else {
+        const previousDev = previous.value.signature.split(':', 1)[0] ?? '';
+        const currentDev = stat.signature.split(':', 1)[0] ?? '';
+        if (previousDev !== currentDev && !(sameRootScope && isSourceRemountProvenDeviceTransition(root, previousDev, currentDev)))
+          throw new Error('增量扫描的原设备身份发生变化。');
+      }
     }
     const cachedContainer = previous?.value.readFacts?.technical.container, parserVersion = itemParser(job, relative, cachedContainer);
     const cacheAllowed = cueInputJob(job) || cachedContainer === undefined || ['FLAC','MPEG','MP4','WAVE','AIFF','DSF','DFF'].includes(cachedContainer);
-    if (previous && reusableRejection(previous.value,stat.signature,parserVersion,'audio')
+    if (previous && reusableRejection(previous.value,stat.signature,parserVersion,'audio', sameRootScope ? root : undefined)
       && !(ingestJobs.has(job.jobId) && /\.wave?$/iu.test(relative))) {
-      const prior = scoped(previous.jobId);
+      const prior = previousJob!;
       if (prior.libraryRootId===job.libraryRootId && prior.sourceRootId===job.sourceRootId
         && prior.rootRevision===job.rootRevision && store.privateJobParserVersion(prior.jobId)===store.privateJobParserVersion(job.jobId)) {
         return {relative,signature:stat.signature,parserVersion,outcome:'rejected',fields:null,
           failureCode:previous.value.failureCode,reused:false,readFacts:previous.value.readFacts};
       }
     }
-    if(cacheAllowed && previous?.value.outcome === 'accepted' && previous.value.signature === stat.signature && (previous.value.parserVersion === parserVersion || parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION && previous.value.parserVersion === METADATA_PARSER_VERSION)) {
+    const signatureReusable = previous !== null && (
+      previous.value.signature === stat.signature
+      || (sameRootScope && isSourceRemountEquivalentSignature(root, previous.value.signature, stat.signature))
+    );
+    if(cacheAllowed && previous?.value.outcome === 'accepted' && signatureReusable && (previous.value.parserVersion === parserVersion || parserVersion === RUST_MEDIA_METADATA_PARSER_VERSION && previous.value.parserVersion === METADATA_PARSER_VERSION)) {
       const asset=options.repository.localCatalog.asset(previous.value.assetId!);
       if(asset.sourceRootId === job.sourceRootId && asset.rootRevision === job.rootRevision) {
         if(previous.value.readFacts?.coverEvidence.length)rememberEmbeddedDirectory(job.jobId,path.posix.dirname(relative));

@@ -2,7 +2,7 @@ import { observeMobileOwnerLoadTrace } from './owner-load-trace.js';
 import { createHash } from 'node:crypto';
 import { localMetadataArtists } from '../library/local-artist-fields.js';
 import { isLocalArtworkSelection, isMobileId, isMobileDsdSourceAudio, type LocalArtworkSelection, type LocalLibraryTrackDetail, type MobileAlbum, type MobileTrack } from '@music-bridge/contracts';
-import { captureLocalFactsByIdentityReadonly } from '../application/local-source-resolver.js';
+import { areLocalSourceFactsEquivalentOnSameMount, captureLocalFactsByIdentityReadonly } from '../application/local-source-resolver.js';
 import type { CollectionRepository } from '../collection/repository.js';
 import { readonlySourceCatalogFileAvailable, readonlySourceCatalogFileAvailableAsync, SourceCatalogReleaseError } from '../recording/source-files.js';
 import { mobileOwnerDirectPlaybackKind, projectMobileOwnerLocalTrack } from './catalog-service.js';
@@ -97,7 +97,7 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
         || before.root.role !== 'library' || !before.observation) return false;
       if (!readonlySourceCatalogFileAvailable(before.sourceRoot, before.relative, before.observation.signature, kind === 'encoded' ? undefined : kind)) return false;
       const after = captureLocalFactsByIdentityReadonly(selected, collection);
-      current(); return JSON.stringify(before) === JSON.stringify(after);
+      current(); return areLocalSourceFactsEquivalentOnSameMount(before, after);
     } catch (error) {
       if (error instanceof SourceCatalogReleaseError) {
         const busy = new MobileServiceError(503, 'BUSY');
@@ -119,7 +119,7 @@ export function createMobileOwnerService(options: MobileOwnerServiceOptions & { 
       if (!await readonlySourceCatalogFileAvailableAsync(before.sourceRoot, before.relative, before.observation.signature, kind === 'encoded' ? undefined : kind)) return false;
       current();
       const after = captureLocalFactsByIdentityReadonly(selected, collection);
-      current(); return JSON.stringify(before) === JSON.stringify(after);
+      current(); return areLocalSourceFactsEquivalentOnSameMount(before, after);
     } catch (error) {
       if (error instanceof SourceCatalogReleaseError) {
         const busy = new MobileServiceError(503, 'BUSY');

@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isLocalPlayRequest, isLocalPlayTarget, isAudioAsset, isLibraryRoot, isLocalTrack,
   type LocalPlayRequest, type LocalPlayTarget, type LocalSourceUnsupported } from '@music-bridge/contracts';
 import type { RootCapability } from '../recording/source-files.js';
-import { sourceRemountProofMatchesRoot } from '../recording/source-remount-proof.js';
+import { isSourceRemountEquivalentSignature, sourceRemountProofMatchesRoot } from '../recording/source-remount-proof.js';
 import type { CollectionRepository } from '../collection/repository.js';
 import type { ResolvedAudioStream } from '../netease/types.js';
 import type { StreamResolver, StreamResolveRequest } from '../stream/resolver-types.js';
@@ -24,6 +24,15 @@ export class LocalSourcePreparationError extends Error {
 }
 const fail = (code: LocalSourcePreparationError['code']): never => { throw new LocalSourcePreparationError(code); };
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+/** 仅允许同一已确认挂载(相同 sourceRoot 与有效 remountProof)内，跨扫描平滑迁移 observation.signature 的 st_dev 产生的等价事实；撤权、换版、改路径、改 proof 或跨新重挂(dev2→dev3)一律返回 false。 */
+export function areLocalSourceFactsEquivalentOnSameMount(captured: LocalSourceFacts, current: LocalSourceFacts): boolean {
+  if (same(captured, current)) return true;
+  if (!captured.observation || !current.observation) return false;
+  if (captured.sourceRoot.authorized !== true || current.sourceRoot.authorized !== true) return false;
+  if (!same(captured.sourceRoot, current.sourceRoot)) return false;
+  if (!isSourceRemountEquivalentSignature(captured.sourceRoot, captured.observation.signature, current.observation.signature)) return false;
+  return same({ ...captured, observation: { ...captured.observation, signature: current.observation.signature } }, current);
+}
 const sameTarget = (a: LocalPlayTarget, b: LocalPlayTarget): boolean => a.core_id === b.core_id && a.zone_id === b.zone_id;
 export function isAudioEngineLocalCoreId(coreId: string | undefined): boolean {
   return coreId === 'mousa-local-audio' || coreId === 'mousa-upnp';
@@ -105,7 +114,7 @@ export function prepareLocalSourceReadonly(request: unknown, repository: Collect
   const target = { core_id: captured.target.core_id, zone_id: captured.target.zone_id };
   const allowSegment = isAudioEngineLocalCoreId(target.core_id);
   const before = facts(repository, request, allowSegment);
-  if (previous && (!sameTarget(previous.target,target) || !same(previous.facts,before))) return fail('FACTS_CHANGED');
+  if (previous && (!sameTarget(previous.target,target) || !areLocalSourceFactsEquivalentOnSameMount(previous.facts,before))) return fail('FACTS_CHANGED');
   const current = authority!.captureCurrentTarget();
   if (!current || !isLocalPlayTarget(current.target) || !sameTarget(target,current.target) || typeof current.isCurrent !== 'function'
     || current.isCurrent() !== true || captured.isCurrent() !== true) return fail('TARGET_CHANGED');

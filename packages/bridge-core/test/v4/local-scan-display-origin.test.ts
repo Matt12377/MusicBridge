@@ -241,26 +241,44 @@ test('详情参数：真实关闭重开后原job/batch/raw与技术事实不变�
   assert.equal(db.prepare('SELECT total_changes() n').get()!.n, before)
 })
 
-test('详情参数：NAS重挂更换st_dev且首次重扫瞬态拒收后恢复，仍凭同文件身份与不可变账本O(1)通过并拒绝异文件', async t => {
+test('详情参数：已证实NAS重挂后首次重扫瞬态拒收再恢复仍O(1)保版通过，改inode或无证明换dev则必须换版', async t => {
   const f = await fixture(t, 1)
   const rel = '重挂测试/04 蔡依林 - Baby Face.wav'
-  const dev1Sig = '905969982:278480560:40768556:1744028400000:1744028400000'
-  const dev2Sig = '905969670:278480560:40768556:1744028400000:1744028400000'
-  const diffInoSig = '905969670:999999999:40768556:1744028400000:1744028400000'
+  const dev1 = '905969982', dev2 = '905969670', devUnproven = '905969111'
+  const dev1Sig = `${dev1}:278480560:40768556:1744028400000:1744028400000`
+  const dev2Sig = `${dev2}:278480560:40768556:1744028400000:1744028400000`
+  const diffInoSig = `${dev2}:999999999:40768556:1744028400000:1744028400000`
+  const unprovenDevSig = `${devUnproven}:999999999:40768556:1744028400000:1744028400000`
+  // 建立独立目录的 dev1 源根与独立库根，模拟真实 NAS 首次扫描后经有效 readonlyRemountProof 恢复至 dev2
+  const remountMedia = path.join(path.dirname(f.media), '合成重挂来源')
+  await mkdir(remountMedia)
+  const actualCap = await authorizeSourceDirectory(remountMedia)
+  const remountSource = f.repository.sources.authorize(randomUUID(), { ...actualCap, dev: dev1 })
+  const remountRoot = f.repository.localCatalog.registerRoot({ commandId: randomUUID(), sourceRootId: remountSource.id, role: 'library' })
+  const datasetId = randomUUID()
+  const commitOnRepo = (repo: ReturnType<typeof createCollectionRepository>, rootId: string, items: ScanPreparedItem[]) => {
+    const cur = repo.localCatalog.root(rootId)
+    const pending = repo.localScan.start({ commandId: randomUUID(), datasetId, libraryRootId: cur.id, expectedRootRevision: cur.revision, parserVersion }).job
+    const job = repo.localScan.resume({ commandId: randomUUID(), jobId: pending.jobId, expectedRevision: pending.jobRevision })
+    const batch: ScanPreparedBatch = { batchId: randomUUID(), jobId: job.jobId, expectedJobRevision: job.jobRevision, checkpointBefore: job.checkpointRef, items, frontier: [], completed: true }
+    repo.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job.jobId, batch })
+    repo.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job.jobId, batchId: batch.batchId, expectedRevision: job.jobRevision })
+  }
   // 1. 首次在 dev1 上注册资产
-  f.commit([audio(rel, 4, dev1Sig)])
-  const state1 = f.repository.localScan.privateCurrentFileState(f.root.id, rel)!
+  commitOnRepo(f.repository, remountRoot.id, [audio(rel, 4, dev1Sig)])
+  const state1 = f.repository.localScan.privateCurrentFileState(remountRoot.id, rel)!
   assert.ok(state1.value.trackId && state1.value.assetId)
   const trackId = state1.value.trackId, asset = f.repository.localCatalog.asset(state1.value.assetId)
   assert.deepEqual(f.repository.localScan.privateDisplayFileParameters(trackId, asset), expected)
-  // 2. NAS 重挂至 dev2 后首次重扫遇瞬态 TIMEOUT 拒收（覆盖 signature 但保持原 fileRevision）
-  f.commit([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
-  // 3. 下一次扫描重读成功（accepted, reused=false, 同 dev2Sig），privateCommitBatch 因签名已同拒收行而不发 replace-asset
-  f.commit([audio(rel, 4, dev2Sig)])
-  // 4. 随后常规增量复扫（reused=true）：先测无热索引时的 SQL 兜底路径也能通过
-  f.commit([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
+  // 2. 经合法重挂证明切至 dev2 后首次重扫遇瞬态 TIMEOUT 拒收（覆盖 signature 但保持原 fileRevision）
+  f.repository.sources.privateReauthorizeRemount(randomUUID(), remountSource, { ...remountSource, dev: dev2 }, 'a'.repeat(64), 'b'.repeat(64))
+  commitOnRepo(f.repository, remountRoot.id, [{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
+  // 3. 下一次扫描重读成功（accepted, reused=false, 同 dev2Sig），因权威原批同物理身份且持有合法重挂证明而不发 replace-asset
+  commitOnRepo(f.repository, remountRoot.id, [audio(rel, 4, dev2Sig)])
+  // 4. 随后常规增量复扫（reused=true）：无热索引时的 SQL 兜底路径也能通过
+  commitOnRepo(f.repository, remountRoot.id, [{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
   assert.equal(f.repository.localCatalog.asset(asset.id).fileRevision, asset.fileRevision)
-  assert.deepEqual(f.repository.localScan.privateDisplayFileParameters(trackId, asset), expected, 'SQL 兜底路径应凭同文件身份(ino:size:mtime:ctime)与原账本通过')
+  assert.deepEqual(f.repository.localScan.privateDisplayFileParameters(trackId, asset), expected, '已证实重挂经瞬态拒收恢复后应凭同文件身份与原账本通过')
   // 5. 关闭重开（冷启动重建 scanOriginIndex）：必须 O(1) 命中，零全历史扫描
   f.repository.close()
   const reopened = createCollectionRepository({ filePath: f.filePath }); f.copies.add(reopened)
@@ -269,21 +287,20 @@ test('详情参数：NAS重挂更换st_dev且首次重扫瞬态拒收后恢复�
   assert.deepEqual(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), expected, '冷重启重建索引后应 O(1) 通过')
   assert.equal(observedCold.counts.history, 0, '冷重启重建索引后不得退化为全历史扫描')
   // 6. 在热索引上再追加常规增量批（publishOrigins 增量续接）：仍 O(1) 命中
-  const commitOn = (items: ScanPreparedItem[]) => {
-    const cur = reopened.localCatalog.root(f.root.id)
-    const pending = reopened.localScan.start({ commandId: randomUUID(), datasetId: randomUUID(), libraryRootId: cur.id, expectedRootRevision: cur.revision, parserVersion }).job
-    const job = reopened.localScan.resume({ commandId: randomUUID(), jobId: pending.jobId, expectedRevision: pending.jobRevision })
-    const batch: ScanPreparedBatch = { batchId: randomUUID(), jobId: job.jobId, expectedJobRevision: job.jobRevision, checkpointBefore: job.checkpointRef, items, frontier: [], completed: true }
-    reopened.localScan.privatePrepareBatch({ commandId: randomUUID(), jobId: job.jobId, batch })
-    reopened.localScan.privateCommitBatch({ commandId: randomUUID(), jobId: job.jobId, batchId: batch.batchId, expectedRevision: job.jobRevision })
-  }
-  commitOn([{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
+  commitOnRepo(reopened, remountRoot.id, [{ relative: rel, signature: dev2Sig, parserVersion, outcome: 'accepted', fields: {}, failureCode: null, reused: true, readFacts: null }])
   observedCold.counts.history = 0
   assert.deepEqual(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), expected, '热索引续接增量批后仍应 O(1) 通过')
   assert.equal(observedCold.counts.history, 0, '热索引续接增量批后不得退化为全历史扫描')
   observedCold.restore()
-  // 7. 负向安全保护：若物理文件身份(ino:size:mtime:ctime)发生变化且同样经拒收+恢复绕过 replace-asset，绝不可借旧资产账本通过
-  commitOn([{ relative: rel, signature: diffInoSig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
-  commitOn([audio(rel, 4, diffInoSig)])
-  assert.equal(reopened.localScan.privateDisplayFileParameters(trackId, reopened.localCatalog.asset(asset.id)), null, '不同物理文件(ino不同)绝不可复用旧资产账本证明')
+  // 7. 负向安全保护：若物理文件身份(ino)发生变化，即便经拒收+恢复也不得绕过 replace-asset；旧修订资产被拒、新修订资产合法生效
+  commitOnRepo(reopened, remountRoot.id, [{ relative: rel, signature: diffInoSig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
+  commitOnRepo(reopened, remountRoot.id, [audio(rel, 4, diffInoSig)])
+  const afterDiffIno = reopened.localCatalog.asset(asset.id)
+  assert.equal(afterDiffIno.fileRevision, '2', '不同物理文件(ino不同)经拒收恢复必须触发 replace-asset 升版')
+  assert.equal(reopened.localScan.privateDisplayFileParameters(trackId, asset), null, '旧 fileRevision 资产绝不可再通过')
+  assert.deepEqual(reopened.localScan.privateDisplayFileParameters(trackId, afterDiffIno), expected, '新 fileRevision 资产应凭新 replace-asset 账本通过')
+  // 8. 无合法重挂证明的未知 dev 经拒收+恢复同样必须触发 replace-asset，不得借同物理身份保版
+  commitOnRepo(reopened, remountRoot.id, [{ relative: rel, signature: unprovenDevSig, parserVersion, outcome: 'rejected', fields: null, failureCode: 'TIMEOUT', reused: false, readFacts: null }])
+  commitOnRepo(reopened, remountRoot.id, [audio(rel, 4, unprovenDevSig)])
+  assert.equal(reopened.localCatalog.asset(asset.id).fileRevision, '3', '未在重挂证明内的 dev 经拒收恢复必须升版')
 })

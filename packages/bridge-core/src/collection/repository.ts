@@ -43,6 +43,7 @@ import type { MediaStockCandidate } from '../recording/media-planner.js';
 import type { MediaReservation, ReserveMediaRequest, ReleaseMediaRequest } from '@music-bridge/contracts';
 import { sourceEvidenceMigration, createSourceStore, type SourceStore } from '../recording/source-store.js';
 import { localScanMigration, verifyLocalScanDatabase, recoverLocalScanJobs, createLocalScanStore, type LocalScanStore } from './local-scan-store.js';
+import { captureScanOriginSourceRemountWrite } from './local-scan-origin-index.js';
 import { localCatalogMigration, ensureLocalCatalogQueryIndexes, verifyLocalCatalogDatabase, commitLocalCatalogStartupAudit, createLocalCatalogStore, type LocalCatalogStore } from './local-catalog-store.js';
 import { masterDraftsMigration, createMasterDraftsRepository, type MasterDraftsRepository } from '../recording/drafts.js';
 import { recordingWorkspaceMigration, createRecordingWorkspaceStore, verifyRecordingWorkspaceDatabase, type RecordingWorkspaceStore } from '../recording/workspace-context-store.js';
@@ -625,7 +626,7 @@ export function createCollectionRepository(options: { filePath: string; stagingR
   }
 
   const music = createPhysicalMusicRepository({ read: guarded, conflict, unavailable, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
-  const sources = createSourceStore({ read: guarded, conflict, beforeLocalFactsCommit: checkLocalFacts, onLocalFactsFatal:failLocalFacts, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
+  const sources = createSourceStore({ read: guarded, conflict, beforeLocalFactsCommit: checkLocalFacts, onLocalFactsFatal:failLocalFacts, captureRemountOriginWrite: captureScanOriginSourceRemountWrite, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
   const links = createPhysicalLinksRepository({ read: guarded, conflict, unavailable, music, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
   const media = createMediaPlanningStore({ read: guarded, conflict, unavailable, stock: mediaStock, stockOne: mediaStockOne, reservationStock: reservedMediaStock, reserve: reserveMediaStock, release: releaseMediaStock, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
   const localCatalog = createLocalCatalogStore({ read: guarded, sources, conflict, beforeLocalFactsCommit: checkLocalFacts, onLocalFactsFatal:failLocalFacts, ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}) });
