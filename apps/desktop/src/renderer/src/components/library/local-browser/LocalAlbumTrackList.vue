@@ -6,6 +6,7 @@ import type { TrackSummary } from '@music-bridge/contracts'
 import { calculateVirtualWindow } from '../../../composables/virtualWindow.js'
 import { mousaHeartKey, trackSummaryToHeartInput } from '../../../mousa-heart-context.js'
 import { karaokeLauncherKey } from '../../../karaoke-context.js'
+import { useMousaOne } from '../../../composables/useMousaOne.js'
 
 const props = withDefaults(defineProps<{
   tracks: readonly TrackSummary[]
@@ -39,6 +40,12 @@ const rows = computed(() => {
 const contextTrackId = ref<string | null>(null)
 const mousaHeart = inject(mousaHeartKey, undefined)
 const karaokeLauncher = inject(karaokeLauncherKey, undefined)
+const mousaOne = useMousaOne()
+mousaOne.ensureLoaded()
+function sendTrackToMousaOne(track: TrackSummary): void {
+  closeMenu()
+  void mousaOne.sendTracks([track.id], track.title)
+}
 function sendTrackToKaraoke(track: TrackSummary): void {
   if (!karaokeLauncher) return
   closeMenu()
@@ -219,6 +226,7 @@ onUnmounted(()=>{
         <button type="button" role="menuitem" :disabled="!canRequest(contextTrack)" @click="request('queue', contextTrack)"><i class="bi bi-list-ul" aria-hidden="true"></i> 加入队列</button>
         <button v-if="corrections" type="button" role="menuitem" @click="corrections.open('lyrics',contextTrack.id);closeMenu()">匹配/更换歌词</button>
         <button v-if="corrections" type="button" role="menuitem" @click="corrections.open('info',contextTrack.id);closeMenu()">整理曲目信息</button>
+        <button v-if="mousaOne.hasBoundDevices.value" type="button" role="menuitem" :disabled="mousaOne.busy.value" @click="sendTrackToMousaOne(contextTrack)"><i class="bi bi-send" aria-hidden="true"></i> 发送到 {{ mousaOne.activeDevice.value?.deviceName ?? 'Mousa One' }}</button>
         <button v-if="corrections" type="button" role="menuitem" @click="corrections.reveal(contextTrack.id);closeMenu()"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
         <button v-if="props.readableTrackIds?.has(contextTrack.id)" type="button" role="menuitem" @click="viewLyrics(contextTrack)">查看歌词</button>
         <button v-if="karaokeLauncher" type="button" role="menuitem" @click="sendTrackToKaraoke(contextTrack)"><i class="bi bi-mic-fill" aria-hidden="true"></i> 提取高保真伴奏 / K 歌</button>

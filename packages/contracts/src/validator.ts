@@ -1377,6 +1377,32 @@ function isValidCommandPayload(command: IpcCommand, payload: unknown): boolean {
   if (command === 'lyrics.match.select') return isLyricsMatchSelectionPayload(payload);
   if (command === 'playback.pause') return isRecord(payload) && (Object.keys(payload).length === 0 || hasOnlyKeys(payload, ['target']) && isRecordingPlaybackTarget(payload.target));
   if (command === 'playback.play') return isPlaybackPlayPayload(payload);
+  if (command === 'playback.playTempRelay') {
+    return (
+      isRecord(payload) &&
+      hasOnlyKeys(payload, ['mediaUrl', 'uploadId', 'title', 'artists', 'album', 'formatHint', 'durationMs', 'positionMs']) &&
+      typeof payload.mediaUrl === 'string' &&
+      /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/one-temp\/[a-f0-9]{48}$/u.test(payload.mediaUrl) &&
+      safeString(payload.uploadId, 128) &&
+      typeof payload.title === 'string' &&
+      payload.title.length > 0 &&
+      payload.title.length <= 300 &&
+      Array.isArray(payload.artists) &&
+      payload.artists.length <= 20 &&
+      payload.artists.every((a) => typeof a === 'string' && a.length <= 200) &&
+      typeof payload.album === 'string' &&
+      payload.album.length <= 300 &&
+      (payload.formatHint === 'flac' ||
+        payload.formatHint === 'wav' ||
+        payload.formatHint === 'alac' ||
+        payload.formatHint === 'aiff' ||
+        payload.formatHint === 'mp3') &&
+      (payload.durationMs === null ||
+        (typeof payload.durationMs === 'number' && Number.isSafeInteger(payload.durationMs) && payload.durationMs >= 0)) &&
+      (payload.positionMs === undefined ||
+        (typeof payload.positionMs === 'number' && Number.isSafeInteger(payload.positionMs) && payload.positionMs >= 0))
+    );
+  }
   if (command === 'playback.replaceQueue') return isPlaybackReplaceQueuePayload(payload);
   if (command === 'playback.appendQueue' || command === 'playback.insertNext') {
     return isPlaybackQueueMutationPayload(payload);
@@ -2115,6 +2141,7 @@ function isCommandResult(
     case 'playback.replaceQueue':
     case 'playback.appendQueue':
     case 'playback.insertNext':
+    case 'playback.playTempRelay':
       return isPlaybackSnapshot(value);
     case 'playback.getStreamSnapshot':
       return value === null || isPlaybackStreamSnapshot(value);
@@ -2231,6 +2258,7 @@ function validateRequest(input: unknown, internal: boolean): ValidationResult<Ip
     || !hasOnlyKeys(input, ['version','id','command','payload','expectedDatasetId','performanceTrace']))) return invalidRequest();
   if (!internal && typeof observedCommand === 'string' && isAudioEngineInternalCommand(observedCommand)) return invalidRequest();
   if (!internal && typeof observedCommand === 'string' && isAcousticsInternalCommand(observedCommand)) return invalidRequest();
+  if (!internal && observedCommand === 'playback.playTempRelay') return invalidRequest();
 
   if (input.version !== IPC_VERSION) {
     return {

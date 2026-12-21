@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, statSync } from 'node:fs'
+import { lstatSync, mkdtempSync, realpathSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -6,6 +6,7 @@ export type ElectronColdStartStage = 'seed' | 'restore'
 
 export interface StartupTestConfiguration {
   uiE2eUserDataDirectory?: string
+  isolatedTrialUserDataDirectory?: string
   isStartupTest: boolean
   userDataDirectory?: string
   coreCrashGate: boolean
@@ -17,6 +18,11 @@ export interface StartupTestConfiguration {
 const LEGACY_CREDENTIAL_RECOVERY_ENV = 'MUSIC_BRIDGE_CREDENTIAL_RECOVERY_GATE'
 const STARTUP_USER_DATA_ENV = 'MUSIC_BRIDGE_STARTUP_USER_DATA_DIR'
 const COLD_START_STAGE_ENV = 'MUSIC_BRIDGE_CREDENTIAL_COLD_START_STAGE'
+const ISOLATED_TRIAL_ENV = 'MUSIC_BRIDGE_ISOLATED_TRIAL'
+const ISOLATED_TRIAL_USER_DATA_ENV = 'MUSIC_BRIDGE_ISOLATED_TRIAL_USER_DATA_DIR'
+const EXTERNAL_DEV_VOLUME = '/Volumes/LifeWeave'
+const EXTERNAL_DEV_ROOT = '/Volumes/LifeWeave/Developer/CommandLine'
+const ISOLATED_TRIAL_DIR_NAME = /^musicbridge-isolated-trial-[A-Za-z0-9._-]+$/
 
 function readExactFlag(environment: NodeJS.ProcessEnv, key: string): boolean {
   const value = environment[key]
@@ -44,22 +50,69 @@ function validateUserDataDirectory(value: string, expectedName = /^musicbridge-t
   return resolvedPath
 }
 
+function validateIsolatedTrialDirectory(value: string): string {
+  if (!path.isAbsolute(value) || value.includes('\0')) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must be a canonical absolute directory`)
+  }
+  const normalized = value.replace(/\/+$/u, '') || '/'
+  if (path.resolve(normalized) !== normalized) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must not contain non-normalized segments`)
+  }
+  if (!ISOLATED_TRIAL_DIR_NAME.test(path.basename(normalized))) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} has an invalid isolated trial directory name`)
+  }
+  const entry = lstatSync(normalized)
+  if (entry.isSymbolicLink() || !entry.isDirectory()) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must be an existing non-symlink directory`)
+  }
+  const resolvedPath = realpathSync(normalized)
+  if (resolvedPath !== normalized) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must not traverse symlinks`)
+  }
+  if (process.platform === 'darwin') {
+    if (statSync(EXTERNAL_DEV_VOLUME).dev === statSync('/').dev) {
+      throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} requires external volume ${EXTERNAL_DEV_VOLUME} to be mounted`)
+    }
+    const approvedRoot = realpathSync(EXTERNAL_DEV_ROOT)
+    const rootStat = lstatSync(approvedRoot)
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || approvedRoot !== EXTERNAL_DEV_ROOT) {
+      throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} approved external root is invalid`)
+    }
+    if (!isPathInside(approvedRoot, resolvedPath) || entry.dev !== rootStat.dev) {
+      throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must reside on external dev root ${EXTERNAL_DEV_ROOT}`)
+    }
+  } else {
+    const temporaryRoot = realpathSync(os.tmpdir())
+    if (!isPathInside(temporaryRoot, resolvedPath)) {
+      throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} must reside inside the system temp directory`)
+    }
+  }
+  return resolvedPath
+}
+
 // 仅在 Main 顶层调用一次；session 的目录必须在 ready 与首次 protocol 使用前固定。
 export function initializeStartupTestPaths(
   configuration: StartupTestConfiguration,
   isUiE2e: boolean,
   application: {
     isReady(): boolean
+    isPackaged?: boolean
     setPath(name: 'userData' | 'sessionData', value: string): void
   },
 ): string | undefined {
-  if (!configuration.isStartupTest && !isUiE2e) return undefined
+  const hasIsolatedTrial = Boolean(configuration.isolatedTrialUserDataDirectory)
+  if (!configuration.isStartupTest && !isUiE2e && !hasIsolatedTrial) return undefined
+  if (hasIsolatedTrial && application.isPackaged === true) {
+    throw new Error('MUSIC_BRIDGE_ISOLATED_TRIAL is forbidden in packaged builds')
+  }
   if (application.isReady()) throw new Error('测试数据目录必须在 app ready 前初始化')
 
   let directory: string
   if (configuration.isStartupTest) {
     if (!configuration.userDataDirectory) throw new Error('Electron startup test userData directory is missing')
     directory = validateUserDataDirectory(configuration.userDataDirectory)
+  } else if (configuration.isolatedTrialUserDataDirectory) {
+    directory = validateIsolatedTrialDirectory(configuration.isolatedTrialUserDataDirectory)
   } else if (configuration.uiE2eUserDataDirectory) {
     directory = validateUserDataDirectory(configuration.uiE2eUserDataDirectory, /^musicbridge-ui-(?:e2e|diagnostics)-[A-Za-z0-9._-]+$/)
   } else {
@@ -82,6 +135,27 @@ function readColdStartStage(environment: NodeJS.ProcessEnv): ElectronColdStartSt
 export function readStartupTestConfiguration(
   environment: NodeJS.ProcessEnv = process.env,
 ): StartupTestConfiguration {
+  const isolatedTrialValue = environment[ISOLATED_TRIAL_ENV]
+  if (isolatedTrialValue !== undefined && isolatedTrialValue !== '1') {
+    throw new Error(`${ISOLATED_TRIAL_ENV} must be exactly 1 when provided`)
+  }
+  const isIsolatedTrial = isolatedTrialValue === '1'
+  const isolatedTrialDirValue = environment[ISOLATED_TRIAL_USER_DATA_ENV]
+  if (!isIsolatedTrial && isolatedTrialDirValue !== undefined) {
+    throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} requires ${ISOLATED_TRIAL_ENV}=1`)
+  }
+  if (isIsolatedTrial) {
+    if (environment.MUSIC_BRIDGE_STARTUP_TEST === '1' || environment.MUSIC_BRIDGE_UI_E2E === '1') {
+      throw new Error(`${ISOLATED_TRIAL_ENV} cannot be combined with startup test or UI E2E mode`)
+    }
+    if (!isolatedTrialDirValue) {
+      throw new Error(`${ISOLATED_TRIAL_USER_DATA_ENV} is required when ${ISOLATED_TRIAL_ENV}=1`)
+    }
+  }
+  const isolatedTrialUserDataDirectory = isIsolatedTrial
+    ? validateIsolatedTrialDirectory(isolatedTrialDirValue!)
+    : undefined
+
   const uiDirectory = environment.MUSIC_BRIDGE_UI_E2E_USER_DATA_DIR
   if (uiDirectory !== undefined && environment.MUSIC_BRIDGE_UI_E2E !== '1') throw new Error('库存测试目录只能用于 UI 测试')
   const uiE2eUserDataDirectory = uiDirectory === undefined ? undefined
@@ -115,6 +189,7 @@ export function readStartupTestConfiguration(
     return {
       isStartupTest: false,
       ...(uiE2eUserDataDirectory ? { uiE2eUserDataDirectory } : {}),
+      ...(isolatedTrialUserDataDirectory ? { isolatedTrialUserDataDirectory } : {}),
       coreCrashGate: false,
       credentialVaultGate: false,
       coreRestartCredentialRecoveryGate: false,

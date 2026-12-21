@@ -52,6 +52,8 @@ export interface RoonPlayRequest extends RoonOperationOptions {
   metadata: TrackMetadata;
   /** 可选内部源提示（供原生音频引擎 / UPnP 使用，不进入公开 IPC）。 */
   formatHint?: string;
+  /** 强制原样透传（不转码、不经 DSP 重编码），供 Mousa One 本机独占无损临时接力使用。 */
+  forcePassthrough?: boolean;
   localFilePath?: string;
   relativePath?: string;
   cueSegmentId?: string;

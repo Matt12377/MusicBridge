@@ -57,6 +57,20 @@ export function createMobileConnectionSettings(options: {
   acousticsPort?: import('./mobile-acoustics-backend.js').MobileAcousticsPort;
   family?: import('./family-directory.js').FamilyDirectory;
   daily35Port?: MobileDaily35Port;
+  mousaOne?: {
+    store: import('../../../../packages/bridge-core/src/mobile/one-sync-store.js').OneSyncStore;
+    port: import('./mobile-one-backend.js').MobileOnePort;
+    relayPort?: import('./mobile-one-relay-tapes.js').MobileOneRelayPort;
+    physicalArchiveBridge?: import('./mobile-one-recording-bridge.js').MobileOnePhysicalTapeArchiveBridge;
+    personalPlaylistProvider?: import('./mobile-one-personal-playlists.js').MobileOnePersonalPlaylistProvider;
+    collectionStockProvider?: import('../../../../packages/bridge-core/src/mobile/one-tape-collection-service.js').MobileOneCollectionTapeStockProvider;
+    coverArtworkResolver?: import('./mobile-one-covers-recording.js').MobileOneBackendCoverArtworkResolver;
+    daily35Provider?: import('./mobile-one-backend.js').MobileOneDaily35Provider;
+    onlineSearchProvider?: import('./mobile-one-backend.js').MobileOneOnlineSearchProvider;
+    trialAllowlist?: import('../../../../packages/bridge-core/src/mobile/one-trial-allowlist.js').OneTrialAllowlistController;
+    enabled?: () => boolean;
+    maxConcurrentDownloads?: number;
+  };
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
   isCoreReady(): boolean;
   resizeArtwork(bytes: Uint8Array, size: 96 | 256 | 512, providerInput?: true): Uint8Array;
@@ -75,9 +89,18 @@ export function createMobileConnectionSettings(options: {
   };
   /** 测试可控的主接口恢复轮询间隔；生产默认 5000ms（退避至 30000ms）。 */
   recoveryIntervalMs?: number;
+  /** 开发隔离试验可选覆盖默认监听端口、显示名称前缀与关闭 mDNS 广播（生产默认保持原行为）。 */
+  defaultPort?: number;
+  displayNamePrefix?: string;
+  disableBonjour?: boolean;
 }) {
   if (!path.isAbsolute(options.directory) || options.directory.includes('\0')) throw new Error('移动连接存储位置无效。');
-  let pref: Preference = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: defaultPort };
+  const initialDefaultPort = options.defaultPort !== undefined
+    && Number.isSafeInteger(options.defaultPort) && options.defaultPort >= 1024 && options.defaultPort <= 65535
+    ? options.defaultPort
+    : defaultPort;
+  const displayNamePrefix = options.displayNamePrefix?.trim() || 'Mousa';
+  let pref: Preference = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: initialDefaultPort };
   let state: MobileConnectionSettings['state'] = 'off', epoch = 0, closing = false, queued = 0;
   let serial = Promise.resolve(), closeFlight: Promise<void> | undefined, stopFlight: Promise<void> | undefined;
   let waitingForHost = false, recoveryAttempt = 0;
@@ -162,7 +185,7 @@ export function createMobileConnectionSettings(options: {
     let starting = true;
     const assertCurrent = () => { if (closing || epoch !== generation || !options.isCoreReady() || !starting && active?.epoch !== generation) throw new MobileServiceError(503, 'BUSY'); };
     const service = createMobileBackend({ serverId: identity.serverId, datasetId, authKey: identity.authKey,
-      displayName: `Mousa · ${hostname().replace(/\.local$/iu, '').slice(0, 100)}`, environment: options.environment,
+      displayName: `${displayNamePrefix} · ${hostname().replace(/\.local$/iu, '').slice(0, 100)}`, environment: options.environment,
       ...(options.artistCatalog ? { artists: options.artistCatalog.forDataset(datasetId) } : {}),
       requestOwner: options.requestOwner, resizeArtwork: options.resizeArtwork, enablePlayback: true, enableDsd: true,
       privateProviderDiagnostics: options.preparationProbe !== undefined,
@@ -173,6 +196,7 @@ export function createMobileConnectionSettings(options: {
       ...(options.acousticsPort ? { acousticsPort: options.acousticsPort } : {}),
       ...(options.family ? { family:options.family } : {}),
       ...(options.daily35Port ? { daily35Port: options.daily35Port } : {}),
+      ...(options.mousaOne ? { mousaOne: options.mousaOne } : {}),
       assertCurrent });
     const origin = `https://${pref.host}${pref.port === 443 ? '' : `:${pref.port}`}`;
     const pairing: PairingBootstrap | undefined = options.nearbyPairing ? createMobilePairingBootstrap({ auth: service.auth, serverId: identity.serverId,
@@ -199,7 +223,8 @@ export function createMobileConnectionSettings(options: {
       ...(service.collectionBackend ? { collection: service.collectionBackend } : {}),
       ...(service.roonRemoteBackend ? { roonRemote: service.roonRemoteBackend } : {}),
       ...(service.acousticsBackend ? { acoustics: service.acousticsBackend } : {}),
-      ...(service.daily35Backend ? { daily35: service.daily35Backend } : {}), connection: connectionHttp };
+      ...(service.daily35Backend ? { daily35: service.daily35Backend } : {}),
+      ...(service.mousaOneBackend ? { mousaOne: service.mousaOneBackend } : {}), connection: connectionHttp };
     const createListener = (input: { host: string; port: number; tls: { key: string; cert: string } }) => createMobileHttpsServer({ ...sharedListenerOptions, ...input });
     const server = createListener({ tls: { key: identity.privateKeyPEM, cert: identity.certificatePEM }, host: pref.host, port: pref.port });
     const auxiliary = createMobileAuxiliaryListener({ primary, directory: path.join(options.directory, 'endpoint-identities'), protector: options.protector,
@@ -230,7 +255,7 @@ export function createMobileConnectionSettings(options: {
       if (generation !== epoch || closing || !options.isCoreReady()) return busy();
       // 广播失败不关闭原 HTTPS 与既有设备；高级连接入口仍可使用。
       // 当主监听是 Tailscale 而辅助监听已绑定 LAN 地址时，Bonjour mDNS 优先广播局域网地址供同网段手机发现。
-      if (options.nearbyPairing && generation === epoch && !closing) {
+      if (options.nearbyPairing && !options.disableBonjour && generation === epoch && !closing) {
         let advertiseHost = pref.host;
         if (mobileConnectionAddressKind(pref.host) === 'tailscale' && auxiliary.connection) {
           try {
@@ -371,7 +396,7 @@ export function createMobileConnectionSettings(options: {
           const bytes = await handle.readFile('utf8'), after = await handle.stat(), named = await lstat(file);
           if (['dev', 'ino', 'size', 'mode', 'nlink', 'mtimeMs', 'ctimeMs'].some(key => info[key as keyof typeof info] !== after[key as keyof typeof after] || info[key as keyof typeof info] !== named[key as keyof typeof named])) throw new Error('偏好读取中变化。');
           const value: unknown = JSON.parse(bytes); if (!preference(value)) throw new Error('偏好无效。'); pref = value;
-        } catch { pref = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: defaultPort }; }
+        } catch { pref = { schemaVersion: 1, enabled: false, host: '127.0.0.1', port: initialDefaultPort }; }
         finally { await handle?.close().catch(() => {}); }
         if (pref.enabled) { try { await start(); } catch { state = 'failed'; if (waitingForHost) scheduleRecovery(); } }
       });

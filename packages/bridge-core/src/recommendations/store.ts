@@ -1,4 +1,5 @@
 import { parseRadar, pinRecording, type ListeningMemory, type RadarResponse, type RadarStamp } from './radar.js';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -161,6 +162,18 @@ export class RecommendationsStore {
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_heart_account_state ON heart_ledger(account_domain, entity_level, state, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS heart_operation_receipts (
+        account_domain TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        recording_id TEXT NOT NULL,
+        liked INTEGER NOT NULL,
+        applied INTEGER NOT NULL,
+        superseded INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (account_domain, idempotency_key)
+      ) STRICT;
 
       CREATE TABLE IF NOT EXISTS daily35_issues (
         issue_id TEXT PRIMARY KEY,
@@ -1011,11 +1024,52 @@ export class RecommendationsStore {
     liked: boolean;
     sourceLikedAt?: number | undefined;
     idempotencyKey?: string | undefined;
+    clientTimestampMs?: number | undefined;
     nowMs: number;
-  }): { aggregatedLiked: boolean; activeSources: MousaHeartSourceKind[]; entry?: MousaHeartPlaylistEntry } {
+  }): { aggregatedLiked: boolean; activeSources: MousaHeartSourceKind[]; entry?: MousaHeartPlaylistEntry; replayed?: boolean; applied?: boolean; supersededByNewer?: boolean } {
+    const payloadHash = input.idempotencyKey
+      ? createHash('sha256')
+          .update(
+            JSON.stringify([
+              input.recordingId,
+              input.sourceKind,
+              input.sourceEntityId,
+              input.entityLevel,
+              input.liked,
+            ]),
+          )
+          .digest('hex')
+      : null;
+
+    if (input.idempotencyKey && payloadHash) {
+      const priorReceipt = this.db
+        .prepare(`
+          SELECT payload_hash, applied, superseded
+          FROM heart_operation_receipts
+          WHERE account_domain = ? AND idempotency_key = ?
+        `)
+        .get(input.accountDomain, input.idempotencyKey) as
+        | { payload_hash: string; applied: number; superseded: number }
+        | undefined;
+      if (priorReceipt) {
+        if (priorReceipt.payload_hash !== payloadHash) {
+          const conflict = new Error('IDEMPOTENCY_CONFLICT');
+          conflict.name = 'MousaHeartIdempotencyConflictError';
+          throw conflict;
+        }
+        const current = this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+        return {
+          ...current,
+          replayed: true,
+          applied: priorReceipt.applied === 1,
+          supersededByNewer: priorReceipt.superseded === 1,
+        };
+      }
+    }
+
     const existing = this.db
       .prepare(`
-        SELECT first_observed_at, source_liked_at, state
+        SELECT first_observed_at, source_liked_at, state, updated_at
         FROM heart_ledger
         WHERE account_domain = ? AND recording_id = ? AND source_kind = ? AND source_entity_id = ? AND entity_level = ?
       `)
@@ -1025,11 +1079,34 @@ export class RecommendationsStore {
         input.sourceKind,
         input.sourceEntityId,
         input.entityLevel,
-      ) as { first_observed_at: number; source_liked_at: number | null; state: string } | undefined;
+      ) as { first_observed_at: number; source_liked_at: number | null; state: string; updated_at: number } | undefined;
+
+    if (
+      existing &&
+      typeof input.clientTimestampMs === 'number' &&
+      Number.isSafeInteger(input.clientTimestampMs) &&
+      input.clientTimestampMs < existing.updated_at
+    ) {
+      if (input.idempotencyKey && payloadHash) {
+        this.db
+          .prepare(`
+            INSERT OR IGNORE INTO heart_operation_receipts (
+              account_domain, idempotency_key, payload_hash, recording_id, liked, applied, superseded, created_at
+            ) VALUES (?, ?, ?, ?, ?, 0, 1, ?)
+          `)
+          .run(input.accountDomain, input.idempotencyKey, payloadHash, input.recordingId, input.liked ? 1 : 0, input.nowMs);
+      }
+      const current = this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+      return { ...current, replayed: false, applied: false, supersededByNewer: true };
+    }
 
     const nextState = input.liked ? 'active' : 'removed';
     const firstObservedAt = existing?.first_observed_at ?? input.nowMs;
     const sourceLikedAt = input.sourceLikedAt ?? existing?.source_liked_at ?? null;
+    const effectiveUpdatedAt =
+      typeof input.clientTimestampMs === 'number' && Number.isSafeInteger(input.clientTimestampMs)
+        ? Math.max(input.nowMs, input.clientTimestampMs)
+        : input.nowMs;
 
     this.db
       .prepare(`
@@ -1052,9 +1129,19 @@ export class RecommendationsStore {
         nextState,
         sourceLikedAt,
         firstObservedAt,
-        input.nowMs,
+        effectiveUpdatedAt,
         input.idempotencyKey ?? null,
       );
+
+    if (input.idempotencyKey && payloadHash) {
+      this.db
+        .prepare(`
+          INSERT OR IGNORE INTO heart_operation_receipts (
+            account_domain, idempotency_key, payload_hash, recording_id, liked, applied, superseded, created_at
+          ) VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+        `)
+        .run(input.accountDomain, input.idempotencyKey, payloadHash, input.recordingId, input.liked ? 1 : 0, input.nowMs);
+    }
 
     // 单曲明确红心时自动解除对该录音的历史屏蔽
     if (input.liked && input.entityLevel === 'track') {
@@ -1063,7 +1150,8 @@ export class RecommendationsStore {
         .run(input.accountDomain, input.recordingId);
     }
 
-    return this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+    const result = this.getAggregatedHeartState(input.accountDomain, input.recordingId);
+    return { ...result, replayed: false, applied: true, supersededByNewer: false };
   }
 
   listActiveHeartSourcesForRecording(

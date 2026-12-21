@@ -9,7 +9,9 @@ import type {
 } from '@music-bridge/contracts'
 import { mousaArtworkKey } from '../mousa-artwork-context.js'
 import { useCorrections } from '../manual-corrections.js'
+import { useMousaOne } from '../composables/useMousaOne.js'
 import SafeArtwork from './SafeArtwork.vue'
+import TapeCollectionMatcherPanel, { type MatcherInitialPlaylist } from './recording/TapeCollectionMatcherPanel.vue'
 
 const emit = defineEmits<{
   'open-recording': []
@@ -18,6 +20,8 @@ const emit = defineEmits<{
 
 const mousaArtwork = inject(mousaArtworkKey, undefined)
 const corrections = useCorrections()
+const mousaOne = useMousaOne()
+mousaOne.ensureLoaded()
 
 function personalTrackArtwork(track: MobileTrack): string | undefined {
   if (!mousaArtwork || track.source !== 'local') return undefined
@@ -56,6 +60,30 @@ const favorites = ref<readonly MobileFavoriteAlbumRecord[]>([])
 const createOpen = ref(false)
 const editOpen = ref(false)
 const deleteConfirmOpen = ref(false)
+const tapeMatcherOpen = ref(false)
+const matcherInitialPlaylist = computed<MatcherInitialPlaylist | null>(() => {
+  const pl = selectedPlaylist.value
+  if (!pl || !tracksMatchSelection.value || !playlistTracks.value.length) return null
+  return {
+    sourceKind: 'personal',
+    playlistId: pl.playlistId,
+    playlistRevision: pl.playlistRevision,
+    title: pl.title,
+    tracks: playlistTracks.value.map((t) => ({
+      trackId: t.source === 'local' ? (t.sourceItemId || t.id) : t.id,
+      versionId: t.versionId,
+      contentRevision: t.contentRevision,
+      title: t.title,
+      artists: [...t.artists],
+      durationMs: t.durationMs ?? null,
+    })),
+  }
+})
+function onMatcherOpenedWorkbench(): void {
+  tapeMatcherOpen.value = false
+  emit('toast', '已人工确认导入 Mac 录音工作台，未预留库存或启动录音。')
+  emit('open-recording')
+}
 const draftTitle = ref('')
 const draftIcon = ref<MobilePersonalPlaylistRecord['icon']>('music.note')
 const draftDescription = ref('')
@@ -360,6 +388,29 @@ async function exportM3u8(): Promise<void> {
 
 const RECORDING_DRAFT_MAX_TRACKS = 100
 const localTracksInPlaylist = computed(() => playlistTracks.value.filter(t => t.source === 'local'))
+const selectedPlaylistFollowedOnOne = computed(() =>
+  selectedPlaylist.value ? mousaOne.isPlaylistFollowed(selectedPlaylist.value.playlistId) : false,
+)
+
+async function toggleFollowOnMousaOne(): Promise<void> {
+  const pl = selectedPlaylist.value
+  if (!pl || !tracksMatchSelection.value || mousaOne.busy.value) return
+  if (selectedPlaylistFollowedOnOne.value) {
+    const res = await mousaOne.unfollowPlaylist(pl.playlistId)
+    emit('toast', res.message)
+    return
+  }
+  const localIds = localTracksInPlaylist.value.map(t => t.sourceItemId || t.id)
+  if (!localIds.length) {
+    emit('toast', '该歌单暂无本地原件曲目可跟进到 Mousa One。')
+    return
+  }
+  const orderedIds = playlistTracks.value
+    .slice(0, 500)
+    .map(t => (t.source === 'local' ? (t.sourceItemId || t.id) : t.id))
+  const res = await mousaOne.followPlaylist(pl.playlistId, pl.title, orderedIds)
+  emit('toast', res.message)
+}
 
 async function sendToRecordingDraft(): Promise<void> {
   const pl = selectedPlaylist.value
@@ -574,6 +625,25 @@ onMounted(() => {
               <div class="button-row">
                 <button type="button" class="secondary-button" :disabled="busy" @click="openEdit">编辑</button>
                 <button type="button" class="secondary-button" :disabled="busy || !tracksMatchSelection || !playlistTracks.length" @click="exportM3u8">导出 M3U8</button>
+                <button
+                  v-if="mousaOne.hasBoundDevices.value"
+                  type="button"
+                  class="secondary-button"
+                  data-mousa-one-follow-playlist
+                  :disabled="busy || mousaOne.busy.value || !tracksMatchSelection || (!selectedPlaylistFollowedOnOne && !localTracksInPlaylist.length)"
+                  @click="toggleFollowOnMousaOne"
+                >
+                  {{ selectedPlaylistFollowedOnOne ? `取消 ${mousaOne.activeDevice.value?.deviceName ?? 'Mousa One'} 跟进` : `跟进到 ${mousaOne.activeDevice.value?.deviceName ?? 'Mousa One'}` }}
+                </button>
+                <button
+                  type="button"
+                  class="secondary-button"
+                  data-mousa-match-collection-tape
+                  :disabled="busy || !tracksMatchSelection || !playlistTracks.length"
+                  @click="tapeMatcherOpen = !tapeMatcherOpen"
+                >
+                  {{ tapeMatcherOpen ? '收起配带面板' : '匹配我的磁带' }}
+                </button>
                 <button type="button" class="primary-button" :disabled="busy || !tracksMatchSelection || !playlistTracks.length" @click="sendToRecordingDraft">
                   发送到录音草稿
                 </button>
@@ -588,6 +658,13 @@ onMounted(() => {
                 <button type="button" class="secondary-button" @click="deleteConfirmOpen = false">取消</button>
               </div>
             </div>
+
+            <TapeCollectionMatcherPanel
+              v-if="tapeMatcherOpen && matcherInitialPlaylist"
+              :initial-playlist="matcherInitialPlaylist"
+              @close="tapeMatcherOpen = false"
+              @open-workbench-draft="onMatcherOpenedWorkbench"
+            />
 
             <p v-if="tracksLoading" class="muted">正在读取歌单曲目…</p>
             <div v-else-if="!playlistTracks.length" class="empty-state">

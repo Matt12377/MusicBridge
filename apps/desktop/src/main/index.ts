@@ -42,6 +42,24 @@ import { installKaraokeHandlers } from './karaoke-ipc.js'
 import { installEnginesHandlers } from './engines-ipc.js'
 import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
+import { createDesktopMobileOnePort, createDesktopOneCoverArtworkResolver } from './mobile-one-port.js'
+import { createDesktopPersonalPlaylistProvider } from './mobile-one-personal-playlists.js'
+import { createDesktopZeroVolumeRelayPort } from './mobile-one-relay-tapes.js'
+import { OneTempRelaySourceServer } from './mobile-one-temp-source.js'
+import { OneQueuePlaybackBridge } from './mobile-one-queue-bridge.js'
+import {
+  createDesktopWorkbenchDraftImporter,
+  createReadonlyPhysicalTapeArchiveBridge,
+} from './mobile-one-recording-bridge.js'
+import { findActiveCollectionDatabaseFile } from '../../../../packages/bridge-core/src/audio-engine/local-loudness-candidates.js'
+import { OneEnvelopeCacheService } from '../../../../packages/bridge-core/src/mobile/one-envelope-service.js'
+import { OneSyncStore } from '../../../../packages/bridge-core/src/mobile/one-sync-store.js'
+import { createReadonlySqliteCollectionTapeProvider } from '../../../../packages/bridge-core/src/mobile/one-tape-collection-service.js'
+import {
+  createOneTrialAllowlistController,
+  matchCatalogTrackToTrialAllowlist,
+} from '../../../../packages/bridge-core/src/mobile/one-trial-allowlist.js'
+import { createMousaOneDesktopService, installMousaOneDesktopHandlers } from './mousa-one-desktop-ipc.js'
 import { browseListening, createBrowseIpcReader } from './mobile-listening-browser.js'
 import { createDesktopPersonalContentService } from './desktop-personal-content.js'
 import { createMobileBonjourPublisher } from './mobile-bonjour.js'
@@ -200,7 +218,7 @@ import { fileURLToPath } from 'node:url'
 const DISPLAY_NAME = 'Mousa'
 // 正式版的资料和钥匙串使用独立身份，开发入口继续使用原开发资料。
 app.setName(app.isPackaged ? DISPLAY_NAME : 'Music Bridge for Roon')
-if (app.isPackaged) delete process.env.NETEASE_COOKIE
+if (app.isPackaged || process.env.MUSIC_BRIDGE_ISOLATED_TRIAL === '1') delete process.env.NETEASE_COOKIE
 
 import { migrateRoonConfig } from './config-migration.js'
 import {
@@ -320,6 +338,9 @@ let mainWindow: BrowserWindow | undefined
 let coreSupervisor: CoreSupervisor | undefined
 let mobileConnectionSettings: ReturnType<typeof createMobileConnectionSettings> | undefined
 let mobilePairingPrompts: ReturnType<typeof createMobilePairingPromptCoordinator> | undefined
+let mousaOneDesktopService: ReturnType<typeof createMousaOneDesktopService> | undefined
+let mousaOneQueueBridge: OneQueuePlaybackBridge | undefined
+let closeMousaOneResources: (() => Promise<void>) | undefined
 let artistCatalogService: ArtistCatalogService | undefined
 let closeLocalArtwork: (()=>void) | undefined
 let closeLocalSourceWrites: (() => void) | undefined
@@ -1697,6 +1718,9 @@ function registerIpcHandlers(
     getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
     getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
     getDataDirectory: () => coreDataDirectory ?? null,
+    onPersonalPlaylistChanged: (playlistId) => {
+      void mousaOneDesktopService?.refreshFollowedPersonalPlaylists(playlistId).catch(() => undefined)
+    },
   })
   registerPerformanceHandler('desktop:personal-content', (event, request: unknown) => {
     const target = requireTrustedRenderer(event)
@@ -1810,7 +1834,7 @@ function registerIpcHandlers(
   registerPerformanceHandler('localWorkbench:nameSettings', (event, value: unknown) => managementBoundary.nameSettings(event, value))
   registerPerformanceHandler('localWorkbench:lyrics', (event, value: unknown) => managementBoundary.lyrics(event, value))
   installLocalLegacyLinksHandlers({handle:(channel,handler)=>registerPerformanceHandler(channel,handler),requireTrusted:requireTrustedRenderer,supervisor})
-  closeLocalArtwork=installLocalArtworkHandlers<Electron.IpcMainInvokeEvent>({ handle:(channel,handler)=>registerPerformanceHandler(channel,handler), requireTrusted:requireTrustedRenderer, eventKey:event=>String(event.sender.id), supervisor, attachOriginal: request => supervisor.requestSourceWrites('localSourceWrites.attachOriginal', request), ...(!isStartupTest&&!isUiE2e?{providers:{'cover-art-archive-v1':createMusicCoverArtProvider(),'commons-cc0-v1':createCommonsArtworkProvider()}}:{}), decode:bytes=>nativeImage.createFromBuffer(bytes), pick:()=>pickLocalLibrary({title:'选择封面图片',message:'只保存到 Mousa；不会修改原图、cover.jpg 或音乐标签。',properties:['openFile'],filters:[{name:'PNG / JPEG',extensions:['png','jpg','jpeg']}]}) }).close
+  closeLocalArtwork=installLocalArtworkHandlers<Electron.IpcMainInvokeEvent>({ handle:(channel,handler)=>registerPerformanceHandler(channel,handler), requireTrusted:requireTrustedRenderer, eventKey:event=>String(event.sender.id), supervisor, attachOriginal: request => supervisor.requestSourceWrites('localSourceWrites.attachOriginal', request), ...(!isStartupTest&&!isUiE2e&&process.env.MUSIC_BRIDGE_ISOLATED_TRIAL!=='1'?{providers:{'cover-art-archive-v1':createMusicCoverArtProvider(),'commons-cc0-v1':createCommonsArtworkProvider()}}:{}), decode:bytes=>nativeImage.createFromBuffer(bytes), pick:()=>pickLocalLibrary({title:'选择封面图片',message:'只保存到 Mousa；不会修改原图、cover.jpg 或音乐标签。',properties:['openFile'],filters:[{name:'PNG / JPEG',extensions:['png','jpg','jpeg']}]}) }).close
   commandOutbox = createCommandOutboxService({ store, currentDataset: async () => (await supervisor.request('commandOutbox.context', {})).datasetId, ...executor })
   closeLocalSourceWrites = installLocalSourceWritesHandlers<Electron.IpcMainInvokeEvent>({
     handle: (channel, handler) => registerPerformanceHandler(channel, handler), supervisor, outbox: commandOutbox,
@@ -2951,19 +2975,19 @@ function createWindow(
 ): BrowserWindow {
   nativeTheme.themeSource = 'light'
   const window = new BrowserWindow({
-    title: DISPLAY_NAME,
+    title: process.env.MUSIC_BRIDGE_ISOLATED_TRIAL === '1' ? `${DISPLAY_NAME} (Isolated Trial)` : DISPLAY_NAME,
     width: 1180,
     height: 760,
     minWidth: 960,
     minHeight: 620,
-    // E2E 默认不弹出原生窗口；后台仍渲染，保留截图和 DOM 键盘测试。
-    show: !!collectionScaleProbe || !!collectionReadonlyProbe || !!packagedRendererProbe || !isStartupTest && !isUiE2e,
+    // E2E 与隔离自检默认不弹出原生窗口；后台仍渲染，保留截图和 DOM 键盘测试。
+    show: !!collectionScaleProbe || !!collectionReadonlyProbe || !!packagedRendererProbe || !isStartupTest && !isUiE2e && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_SELF_CHECK !== '1',
     backgroundColor: '#f2edf1',
     webPreferences: {
       ...buildBrowserWindowWebPreferences(),
       ...(isUiE2e ? { backgroundThrottling: false } : {}),
       preload: path.join(currentDirectory, '../preload/index.cjs'),
-      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(options?.coldStartSplash === true && !isStartupTest && !isUiE2e && !collectionScaleProbe && !collectionReadonlyProbe && !packagedRendererProbe ? ['--music-bridge-cold-start-splash=1'] : []), ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1','--music-bridge-library-ingest=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
+      additionalArguments: ['--music-bridge-mobile-settings=v1', ...(options?.coldStartSplash === true && !isStartupTest && !isUiE2e && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_SELF_CHECK !== '1' && !collectionScaleProbe && !collectionReadonlyProbe && !packagedRendererProbe ? ['--music-bridge-cold-start-splash=1'] : []), ...(process.env.MUSIC_BRIDGE_REMOTE_CORE_MODE !== 'remote-core-development' ? ['--music-bridge-audio-engine=v1','--music-bridge-family=v1','--music-bridge-library-ingest=v1'] : []), ...(startup ? ['--music-bridge-startup-nonce=' + startup.nonce] : []), ...(process.env.MUSIC_BRIDGE_PERFORMANCE_TRACE === '1' ? ['--music-bridge-performance-trace=1'] : []), ...(isLibraryReadTrace ? ['--music-bridge-library-read-trace=1'] : [])],
     },
   })
   mainWindow = window
@@ -3077,6 +3101,7 @@ function buildCoreEnvironment(localCorePorts?: LocalCorePorts, mode = coreMode):
   const environment = buildAllowlistedCoreEnvironment(process.env, {
     startupTest: isStartupTest,
     uiE2e: isUiE2e,
+    ...(process.env.MUSIC_BRIDGE_ISOLATED_TRIAL === '1' && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_USER_DATA_DIR !== undefined ? { isolatedTrial: true } : {}),
     coreCrashGate: isCoreCrashGate || isCoreRestartCredentialRecoveryGate,
     roonTimeGate: isRoonTimeGate,
     roonBrowseGate: isRoonBrowseGate,
@@ -3305,6 +3330,15 @@ function createCoreSupervisor(
     },
     onEvent: (event: TypedIpcEvent) => {
       mainDiagnostics.recordCoreEvent(event)
+      if (event.event === 'playback.changed') {
+        mousaOneQueueBridge?.observePlaybackSnapshot(event.payload.state)
+      } else if (event.event === 'playback.snapshot') {
+        mousaOneQueueBridge?.observePlaybackSnapshot(event.payload.snapshot)
+      } else if (event.event === 'playback.state') {
+        mousaOneQueueBridge?.observePlaybackSnapshot(event.payload.state)
+      } else if (event.event === 'playback.progress') {
+        mousaOneQueueBridge?.observePlaybackProgress(event.payload.positionMs)
+      }
       options.onEvent?.(event)
       if (shouldRefreshTrayForCoreEvent(event)) requestTrayRefresh()
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3323,7 +3357,7 @@ async function prepareCoreDataDirectory(): Promise<{
   const dataDirectory = path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'data')
   await mkdir(dataDirectory, { recursive: true, mode: 0o700 })
   if (!app.isPackaged) {
-    const result = await migrateRoonConfig(isStartupTest || isUiE2e ? { mode: 'synthetic-test' } : {
+    const result = await migrateRoonConfig(isStartupTest || isUiE2e || Boolean(startupTestConfiguration.isolatedTrialUserDataDirectory) ? { mode: 'synthetic-test' } : {
       legacyPath: path.join(app.getPath('home'), 'Library', 'Application Support', 'MusicBridgeAgent', 'data', 'config.json'),
       targetPath: path.join(dataDirectory, 'config.json'),
     })
@@ -3389,8 +3423,16 @@ async function bootstrap(): Promise<void> {
   if (packagedRendererProbe && !app.isPackaged) throw new Error('原控件诊断必须运行实际候选应用包。')
   lifecycleProbe.mark('bootstrap-start')
   await app.whenReady()
+  const isIsolatedTrial = !app.isPackaged
+    && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL === '1'
+    && typeof process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_USER_DATA_DIR === 'string'
+  const isIsolatedTrialSelfCheck = isIsolatedTrial && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_SELF_CHECK === '1'
+  if (isIsolatedTrial) {
+    process.once('SIGTERM', () => { app.quit() })
+    process.once('SIGINT', () => { app.quit() })
+  }
   // 防止 Mac Studio 锁屏/后台运行时 macOS App Nap 节流定时器，保障 Roon 10 秒心跳、手机服务端与媒体处理引擎稳定运行
-  if (process.platform === 'darwin' && !isUiE2e && !isStartupTest && appNapBlockerId === null) {
+  if (process.platform === 'darwin' && !isUiE2e && !isStartupTest && !isIsolatedTrial && appNapBlockerId === null) {
     try {
       appNapBlockerId = powerSaveBlocker.start('prevent-app-suspension')
     } catch {
@@ -3412,8 +3454,8 @@ async function bootstrap(): Promise<void> {
       throw error
     }
   }
-  if (isUiE2e && process.platform === 'darwin') app.setActivationPolicy(packagedRendererProbe || collectionReadonlyProbe || collectionScaleProbe ? 'regular' : 'accessory')
-  app.setAboutPanelOptions({ applicationName: DISPLAY_NAME })
+  if ((isUiE2e || isIsolatedTrialSelfCheck) && process.platform === 'darwin') app.setActivationPolicy(packagedRendererProbe || collectionReadonlyProbe || collectionScaleProbe ? 'regular' : 'accessory')
+  app.setAboutPanelOptions({ applicationName: isIsolatedTrial ? `${DISPLAY_NAME} (Isolated Trial)` : DISPLAY_NAME })
   installApplicationMenu()
   await installRendererProtocol()
   installSessionSecurity(session.defaultSession)
@@ -3578,8 +3620,8 @@ async function bootstrap(): Promise<void> {
     settingsPath: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'roon-display.json'),
     forward: event => supervisor.requestInternal('lyrics.display.update', event),
   })
-  // 隔离测试绝不自动读取本机的真实服务地址。
-  if (!isStartupTest && !isUiE2e) await roonDisplayConnection.restore()
+  // 隔离测试与隔离试验绝不自动读取本机的真实服务地址。
+  if (!isStartupTest && !isUiE2e && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL !== '1') await roonDisplayConnection.restore()
   remoteCoreStartup?.assertCurrent()
   const credentialCore = {
     verifyCredential: async (credential: string) =>
@@ -3674,10 +3716,166 @@ async function bootstrap(): Promise<void> {
     return {...result,devices:family.current===primaryMember?result.devices:[]}
   })
   const contentRpcMembers = new Map<string, string>()
+  const mousaOneStore = new OneSyncStore(path.join(prepared.dataDirectory, 'mousa-one-sync.v1.sqlite'))
+  const mousaOneTrialAllowlist = createOneTrialAllowlistController({
+    dataDirectory: prepared.dataDirectory,
+    appVersion: app.getVersion(),
+    buildVersion: null,
+  })
+  void supervisor.request('commandOutbox.context', {}).then((ctx) => {
+    mousaOneTrialAllowlist.evaluate(ctx.datasetId)
+  }).catch(() => {
+    mousaOneTrialAllowlist.evaluate(null)
+  })
+  const mousaOneEnabled = () => process.env.MOUSA_ONE_SYNC !== '0'
+  const mousaOneEnvelopeService = new OneEnvelopeCacheService({
+    store: mousaOneStore,
+    isPlaybackBusy: async () => {
+      const snap = await supervisor.request('playback.getState', {}).catch(() => null)
+      return snap?.state === 'playing'
+    },
+  })
+  const mousaOneTempSource = new OneTempRelaySourceServer({
+    host: '127.0.0.1',
+    port: 0,
+    onExpired: () => mousaOneStore.purgeExpiredTempUploads(),
+  })
+  closeMousaOneResources = async () => {
+    mousaOneEnvelopeService.close()
+    await mousaOneTempSource.close().catch(() => undefined)
+    mousaOneStore.close()
+  }
+  const mousaOneCollectionStockProvider = createReadonlySqliteCollectionTapeProvider({
+    resolveCollectionDbPath: () => findActiveCollectionDatabaseFile(prepared.dataDirectory),
+    isAuthorizedMember: (_ds, memberId) => memberId === primaryMember,
+  })
+  const mousaOneCoverArtworkResolver = createDesktopOneCoverArtworkResolver(() => prepared.dataDirectory)
+  const mousaOnePhysicalArchiveBridge = createReadonlyPhysicalTapeArchiveBridge({
+    listRecordingRecords: (page) => supervisor.request('recordingRecords.list', { page }),
+    getRecordingRecord: (id) => supervisor.request('recordingRecords.get', { id }),
+    listRecordingPrints: (recordingId, page) => supervisor.request('recordingPrints.list', { recordingId, page }),
+    getRecordingPrint: (recordingId, artifactId) => supervisor.request('recordingPrints.get', { recordingId, artifactId }),
+    lookupDraftLinkByMacDraftId: (ds, memberId, macDraftId) =>
+      mousaOneStore.findRecordingDraftLinkByMacDraftId(ds, memberId, macDraftId),
+    shrinkPreviewToPng: (bytes) => {
+      const img = nativeImage.createFromBuffer(Buffer.from(bytes))
+      if (img.isEmpty()) return null
+      return new Uint8Array(img.resize({ width: 512 }).toPNG())
+    },
+  })
+  const mousaOnePort = createDesktopMobileOnePort({
+    getDataDirectory: () => prepared.dataDirectory,
+    prepareMember: prepareListener,
+    listHearts: (request) => supervisor.request('mousaDaily35.heartsList', request),
+    toggleHeart: (request) => supervisor.request('mousaDaily35.heartsToggle', request),
+    getTrackLoudness: (trackId) => supervisor.request('audioEngine.getTrackLoudness', { trackId }),
+    resizeArtworkThumbnail: (bytes, maxPx) => {
+      const img = nativeImage.createFromBuffer(Buffer.from(bytes))
+      if (img.isEmpty()) return null
+      const { width, height } = img.getSize()
+      const scaled =
+        width > maxPx || height > maxPx
+          ? img.resize(width >= height ? { width: maxPx } : { height: maxPx })
+          : img
+      const jpeg = scaled.toJPEG(82)
+      return { contentType: 'image/jpeg', bytes: new Uint8Array(jpeg) }
+    },
+    canInspectLocalFile: (candidate) => {
+      const ev = mousaOneTrialAllowlist.evaluate(candidate.datasetId)
+      if (ev.state === 'unrestricted') return true
+      if (ev.state === 'invalid_fail_closed') return false
+      return (
+        matchCatalogTrackToTrialAllowlist(ev.policy, {
+          ...candidate,
+          source: 'local',
+          isCueSegment: false,
+        }) !== null
+      )
+    },
+  })
+  const mousaOnePersonalPlaylistProvider = createDesktopPersonalPlaylistProvider({
+    getContext: () => mobileConnectionSettings?.getDesktopContentContext() ?? null,
+  })
+  const playLocalTrackOnHomeOutput = async (localTrackId: string): Promise<{ ok: boolean; message: string }> => {
+    const [ctx, targetRes, detail] = await Promise.all([
+      supervisor.request('commandOutbox.context', {}),
+      supervisor.request('playback.localTarget', {}),
+      supervisor.request('localCatalog.trackDetail', { trackId: localTrackId }),
+    ])
+    if (!targetRes) return { ok: false, message: '家用输出目标当前未连接。' }
+    const reply = await supervisor.request('localCatalog.prepare', {
+      schema_version: '1.2',
+      request_id: randomUUID(),
+      route: 'roon_audio_input',
+      source_kind: 'local_file',
+      local_track_id: detail.track.id,
+      asset_id: detail.asset.id,
+      expected_asset_revision: detail.asset.fileRevision,
+      target: targetRes,
+      action: 'PLAY_NOW',
+    }, ctx.datasetId)
+    return reply.status === 'accepted'
+      ? { ok: true, message: '已投送到家用输出。' }
+      : { ok: false, message: '当前家用输出区域暂不支持投送此曲目。' }
+  }
+  mousaOneQueueBridge = new OneQueuePlaybackBridge(mousaOneStore, {
+    getPlaybackState: () => supervisor.request('playback.getState', {}),
+    playLocalTrack: playLocalTrackOnHomeOutput,
+    playNeteaseTrack: (trackId) => supervisor.request('playback.play', { trackId, qualityPreference: 'lossless' }),
+    seek: (positionMs) => supervisor.request('playback.seek', { positionMs }),
+    pause: () => supervisor.request('playback.pause', {}),
+    resolveEntryTrack: async (ds, entry) => {
+      if (entry.source === 'netease') {
+        const raw = entry.trackId.startsWith('netease:') ? entry.trackId.slice('netease:'.length) : entry.trackId
+        return { source: 'netease', sourceItemId: raw, playbackTrackId: raw }
+      }
+      const found = await mousaOnePort.findTracksByIds(ds, [entry.trackId], new AbortController().signal).catch(() => [])
+      const tr = found[0]
+      if (tr?.available && tr.localTrackUuid) {
+        return {
+          source: 'local',
+          localTrackUuid: tr.localTrackUuid,
+          playbackTrackId: tr.localTrackUuid,
+          resolvedVersionId: tr.versionId,
+          resolvedContentRevision: tr.contentRevision,
+        }
+      }
+      return null
+    },
+  })
+  mousaOneDesktopService = createMousaOneDesktopService({
+    family,
+    store: mousaOneStore,
+    port: mousaOnePort,
+    collectionStockProvider: mousaOneCollectionStockProvider,
+    personalPlaylistProvider: mousaOnePersonalPlaylistProvider,
+    queueBridge: mousaOneQueueBridge,
+    getAudioEngineSnapshot: () => supervisor.request('audioEngine.getSnapshot', {}).catch(() => null),
+    currentDataset: async () => (await supervisor.request('commandOutbox.context', {})).datasetId,
+    getActiveMemberId: () => family.current,
+    enabled: mousaOneEnabled,
+    trialAllowlist: mousaOneTrialAllowlist,
+    importWorkbenchDraft: createDesktopWorkbenchDraftImporter(() => prepared.dataDirectory),
+  })
+  installMousaOneDesktopHandlers<Electron.IpcMainInvokeEvent>({
+    handle: (channel, handler) => registerPerformanceHandler(channel, handler),
+    requireTrusted: event => {
+      requireTrustedRenderer(event)
+      if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+        throw new Error('Mousa One 操作只允许当前应用主页面。')
+      }
+    },
+    service: mousaOneDesktopService,
+  })
   mobileConnectionSettings = createMobileConnectionSettings({ family, directory: path.join(syntheticUserDataDirectory ?? app.getPath('userData'), 'mobile-connection'),
     artistCatalog: artistCatalogService,
+    ...(isIsolatedTrial ? {
+      defaultPort: 45399,
+      displayNamePrefix: 'Mousa Trial',
+      disableBonjour: process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_BONJOUR !== '1',
+    } : {}),
     ...(pairingPrompts ? { nearbyPairing: {
-      publisher: createMobileBonjourPublisher(),
+      publisher: createMobileBonjourPublisher(isIsolatedTrial ? { serviceNamePrefix: 'Mousa Trial' } : undefined),
       show: input => pairingPrompts.show(input),
       dismiss: requestId => pairingPrompts.dismiss(requestId),
     } } : {}),
@@ -3836,6 +4034,246 @@ async function bootstrap(): Promise<void> {
       getProfileSummary: () => supervisor.request('mousaDaily35.getProfileSummary', {}),
       syncHearts: () => supervisor.request('mousaDaily35.heartsSync', { force: true }),
     },
+    mousaOne: {
+      store: mousaOneStore,
+      enabled: mousaOneEnabled,
+      trialAllowlist: mousaOneTrialAllowlist,
+      port: mousaOnePort,
+      physicalArchiveBridge: mousaOnePhysicalArchiveBridge,
+      personalPlaylistProvider: mousaOnePersonalPlaylistProvider,
+      collectionStockProvider: mousaOneCollectionStockProvider,
+      coverArtworkResolver: mousaOneCoverArtworkResolver,
+      daily35Provider: {
+        getIssue: async ({ timeZone }) => {
+          try {
+            return await supervisor.request('mousaDaily35.getIssue', {
+              ...(timeZone ? { timeZone } : {}),
+              targetClient: 'mobile',
+            })
+          } catch {
+            return null
+          }
+        },
+      },
+      onlineSearchProvider: {
+        getStatus: async () => {
+          try {
+            const authState = await supervisor.request('auth.getState', {})
+            const linked = authState.status === 'authorized'
+            return {
+              enabled: linked,
+              provider: 'netease',
+              memberLinked: linked,
+              reason: linked ? 'ready' : 'not_linked',
+              offlineDownloadAllowed: false,
+            }
+          } catch {
+            return {
+              enabled: false,
+              provider: 'netease',
+              memberLinked: false,
+              reason: 'unavailable',
+              offlineDownloadAllowed: false,
+            }
+          }
+        },
+        search: async ({ query, types, limit, offset }) => {
+          const authState = await supervisor.request('auth.getState', {})
+          if (authState.status !== 'authorized') {
+            return {
+              status: {
+                enabled: false,
+                provider: 'netease',
+                memberLinked: false,
+                reason: 'not_linked',
+                offlineDownloadAllowed: false,
+              },
+              tracks: [],
+              totalTracks: 0,
+              albums: [],
+              totalAlbums: 0,
+              artists: [],
+              totalArtists: 0,
+            }
+          }
+          const page = { offset, limit }
+          const [tracksPage, albumsPage, artistsPage] = await Promise.all([
+            types === 'all' || types === 'tracks'
+              ? supervisor.request('library.search', { query, page }).catch(() => null)
+              : Promise.resolve(null),
+            types === 'all' || types === 'albums'
+              ? supervisor.request('library.searchAlbums', { query, page }).catch(() => null)
+              : Promise.resolve(null),
+            types === 'all' || types === 'artists'
+              ? supervisor.request('library.searchArtists', { query, page }).catch(() => null)
+              : Promise.resolve(null),
+          ])
+          const onlineArtPlaceholder = {
+            artworkId: null,
+            revision: null,
+            sha256: null,
+            contentType: null,
+            byteLength: null,
+            ownership: 'provider_online' as const,
+            status: 'missing' as const,
+            rightsState: 'online_restricted' as const,
+            cacheableOffline: false,
+          }
+          return {
+            status: {
+              enabled: true,
+              provider: 'netease',
+              memberLinked: true,
+              reason: 'ready',
+              offlineDownloadAllowed: false,
+            },
+            tracks: (tracksPage?.items ?? []).map((t) => ({
+              source: 'netease' as const,
+              onlineOnly: true,
+              offlineDownloadAllowed: false,
+              trackId: `netease:${t.id}`,
+              albumId: null,
+              recordingId: null,
+              versionId: `nv:${t.id}`,
+              contentRevision: `nc:${t.id}`,
+              title: t.title,
+              artists: [...t.artists],
+              album: t.album,
+              albumArtist: t.artists[0] ?? '未知艺人',
+              editionLabel: t.version ? `在线 · ${t.version}` : '网易云在线',
+              durationMs: t.durationMs ?? null,
+              available: true,
+              originalEligible: false,
+              availableSources: ['netease_online'] as const,
+              sameRecordingEditionCount: 1,
+              hearted: false,
+              artwork: onlineArtPlaceholder,
+            })),
+            totalTracks: tracksPage?.total ?? 0,
+            albums: (albumsPage?.items ?? []).map((a) => ({
+              source: 'netease' as const,
+              onlineOnly: true,
+              albumId: `na:${a.id}`,
+              title: a.name,
+              releaseEdition: null,
+              albumArtist: a.artistName,
+              artists: [a.artistName],
+              year: null,
+              trackCount: a.trackCount ?? 0,
+              addedAt: null,
+              addedAtMs: null,
+              addedAtSource: 'unknown' as const,
+              availableSources: ['netease_online'] as const,
+              artwork: onlineArtPlaceholder,
+            })),
+            totalAlbums: albumsPage?.total ?? 0,
+            artists: (artistsPage?.items ?? []).map((ar) => ({
+              source: 'netease' as const,
+              artistId: `nart:${ar.id}`,
+              name: ar.name,
+              matchRole: 'online_artist' as const,
+              albumCount: ar.albumCount ?? 0,
+              trackCount: ar.trackCount ?? 0,
+            })),
+            totalArtists: artistsPage?.total ?? 0,
+          }
+        },
+      },
+      relayPort: createDesktopZeroVolumeRelayPort({
+        getPlaybackState: () => supervisor.request('playback.getState', {}),
+        getAudioEngineSnapshot: () => supervisor.request('audioEngine.getSnapshot', {}).catch(() => null),
+        pause: () => supervisor.request('playback.pause', {}),
+        resume: () => supervisor.request('playback.resume', {}),
+        next: () => supervisor.request('playback.next', {}),
+        previous: () => supervisor.request('playback.previous', {}),
+        seek: (positionMs) => supervisor.request('playback.seek', { positionMs }),
+        lyrics: (trackId) => supervisor.request('lyrics.get', { trackId }),
+        playNeteaseTrack: (trackId) => supervisor.request('playback.play', { trackId, qualityPreference: 'lossless' }),
+        playLocalTrack: playLocalTrackOnHomeOutput,
+        tempSource: mousaOneTempSource,
+        playTempRelayUrl: async ({ url, upload, positionMs }) => {
+          try {
+            await supervisor.requestInternal('playback.playTempRelay', {
+              mediaUrl: url,
+              uploadId: upload.uploadId,
+              title: upload.title,
+              artists: upload.artists,
+              album: upload.album,
+              formatHint: upload.container,
+              durationMs: upload.durationMs,
+              positionMs,
+            })
+            return { ok: true, message: '已按原样无损投送到家用输出。' }
+          } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : '家用输出暂时无法读取临时接力音源。' }
+          }
+        },
+        queueBridge: mousaOneQueueBridge,
+        resolveBoundN200Targets: (ds) => {
+          const bound = mousaOneStore.getRelayOutputBinding(ds)
+          if (!bound) return []
+          const hasStableUdn = Boolean(
+            bound.udn?.trim() ||
+              bound.targetId.startsWith('upnp-udn:') ||
+              bound.targetId.startsWith('uuid:'),
+          )
+          if (hasStableUdn) {
+            return [
+              bound.targetId,
+              ...(bound.udn ? [bound.udn, `upnp-udn:${bound.udn}`] : []),
+            ]
+          }
+          return [
+            bound.targetId,
+            ...(bound.zoneId ? [bound.zoneId] : []),
+          ]
+        },
+        resolvePlaybackTrack: async ({ datasetId: ds, rawTrackId, expectedAssetId, expectedAssetRevision }, signal) => {
+          const trimmed = rawTrackId.trim()
+          if (!trimmed || trimmed.startsWith('one-temp:')) return null
+          const normalized = trimmed.startsWith('local:') ? trimmed.slice(6) : trimmed
+          const found = await mousaOnePort.findTracksByIds(ds, [normalized], signal).catch(() => [])
+          const tr = found[0]
+          if (!tr || !tr.available || !tr.trackId || !tr.versionId || !tr.contentRevision) return null
+          if (expectedAssetId && tr.assetId && tr.assetId !== expectedAssetId) return null
+          if (expectedAssetRevision && tr.fileRevision && tr.fileRevision !== expectedAssetRevision) return null
+          return {
+            trackId: tr.trackId,
+            versionId: tr.versionId,
+            contentRevision: tr.contentRevision,
+            localTrackUuid: tr.localTrackUuid,
+            sourceItemId: tr.sourceItemId,
+            assetId: tr.assetId,
+            fileRevision: tr.fileRevision,
+            recordingId: tr.recordingId,
+            title: tr.title,
+            artists: tr.artists,
+            album: tr.album,
+            durationMs: tr.durationMs,
+            source: tr.source,
+          }
+        },
+        assertDeviceStillBound: (scope) =>
+          family.hasLiveDevice(scope.deviceId, scope.deviceEpoch) && family.lookup(scope.deviceId, scope.deviceEpoch) === scope.memberId,
+        envelopeService: mousaOneEnvelopeService,
+        resolveEnvelopeTrack: async (ds, trackId, signal) => {
+          const found = await mousaOnePort.findTracksByIds(ds, [trackId], signal)
+          const tr = found[0]
+          if (!tr || !tr.available || !tr.sourceRootPath || !tr.relativePath || !tr.fileRevision || tr.isCueSegment) return null
+          return {
+            datasetId: tr.datasetId,
+            trackId: tr.trackId,
+            versionId: tr.versionId,
+            contentRevision: tr.contentRevision,
+            fileRevision: tr.fileRevision,
+            sourceRootPath: tr.sourceRootPath,
+            relativePath: tr.relativePath,
+            durationMs: tr.durationMs,
+            isCueSegment: tr.isCueSegment,
+          }
+        },
+      }),
+    },
     requestContentRpc: async (request, signal, recheck) => {
       const isCleanup =
         request.action === 'invalidate-device'
@@ -3885,14 +4323,34 @@ async function bootstrap(): Promise<void> {
     await bindCurrentLocalWorkbenchRootMainAuthor(supervisor)
     startupGatePhase = 'window'
   }
-  const window = earlyWindow ?? createWindow(supervisor, undefined, { coldStartSplash: !isStartupTest && !isUiE2e && !isCoreCrashGate })
-  createTray(supervisor)
+  const isIsolatedTrialSelfCheckTail = !app.isPackaged
+    && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL === '1'
+    && typeof process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_USER_DATA_DIR === 'string'
+    && process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_SELF_CHECK === '1'
+  const window = earlyWindow ?? createWindow(supervisor, undefined, { coldStartSplash: !isStartupTest && !isUiE2e && !isCoreCrashGate && !isIsolatedTrialSelfCheckTail })
+  if (!isIsolatedTrialSelfCheckTail) createTray(supervisor)
   if (remoteCoreStartup) {
     if (supervisor.status !== 'ready' || ['checking', 'starting', 'reconnecting', 'stopping'].includes(remoteCoreTunnelManager.getState().status)) {
       throw new CoreIpcError('NOT_READY', '最终Core模式尚未完成启动。')
     }
     remoteCoreStartup.complete()
     logLibraryOperation('library', 'startup.bootstrap', 'complete', { code: 'FINAL_READY', elapsedMs: performance.now() - bootstrapStarted })
+  }
+  if (isIsolatedTrialSelfCheckTail && mobileConnectionSettings) {
+    const trialMobile = await mobileConnectionSettings.get()
+    writeDiagnosticStdout(`ISOLATED_TRIAL_READY ${JSON.stringify({
+      userData: syntheticUserDataDirectory,
+      state: trialMobile.state,
+      host: trialMobile.host,
+      port: trialMobile.port,
+      serverId: trialMobile.connection?.serverId ?? null,
+      certificateSha256: trialMobile.connection?.certificateSha256 ?? null,
+      bonjourDisabled: process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_BONJOUR !== '1',
+    })}\n`)
+    if (process.env.MUSIC_BRIDGE_ISOLATED_TRIAL_AUTO_QUIT === '1') {
+      app.quit()
+      return
+    }
   }
   if (collectionScaleProbe) {
     try { await collectionScaleProbe.runWindowProbe(window) } catch { collectionScaleProbe.emit('main.probeFailed', { code: 'PROBE_FAILED' }) }
@@ -3983,6 +4441,7 @@ app.on('before-quit', (event) => {
       normalizer: localArtworkImportNormalizer, assembly: localWorkbenchMainAssembly,
       lyricsMain: localLyricsMainService, lyricsProvider: localLyricsProviderBridge, name: localNameMainBridge,
       remote: remoteCoreTunnelManager, mobile: mobileConnectionSettings, pairingPrompts: mobilePairingPrompts,
+      closeMousaOne: closeMousaOneResources,
       outbox: commandOutbox, artistCatalog: artistCatalogService,
       display: roonDisplayConnection, closeArtwork: closeLocalArtwork,
       closeSourceWrites: closeLocalSourceWrites, closeRelocation: closeLocalRelocation, probe: collectionScaleProbe,
@@ -4019,9 +4478,12 @@ app.on('before-quit', (event) => {
             if (state.status !== 'idle' || state.mode !== 'local-core') throw new CoreIpcError('NOT_READY', '原远程隧道关闭尚未确认。')
           }],
           ['mobile_close', async () => {
-            // 仍等待首次退出固定的服务；即使其关闭失败也收起本轮原生验证码窗口。
+            // 仍等待首次退出固定的服务；即使其关闭失败也收起本轮原生验证码窗口并释放 Mousa One 资源。
             try { await original.mobile?.close() }
-            finally { await original.pairingPrompts?.stop() }
+            finally {
+              await original.pairingPrompts?.stop()
+              await original.closeMousaOne?.()
+            }
           }],
         ] },
         { onStart: () => lifecycleProbe.mark('core-shutdown-start'), steps: [

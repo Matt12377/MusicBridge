@@ -20,6 +20,19 @@ import { createMobileCollectionBackend, type MobileCollectionBackend, type Mobil
 import { createMobileRoonRemoteBackend, type MobileRoonRemoteBackend, type MobileRoonRemotePort } from './mobile-roon-remote-backend.js';
 import { createMobileAcousticsBackend, type MobileAcousticsBackend, type MobileAcousticsPort } from './mobile-acoustics-backend.js';
 import { createMobileDaily35Backend, type MobileDaily35Backend, type MobileDaily35Port } from './mobile-daily35-backend.js';
+import {
+  createMobileOneBackend,
+  type MobileOneBackend,
+  type MobileOneDaily35Provider,
+  type MobileOneOnlineSearchProvider,
+  type MobileOnePort,
+} from './mobile-one-backend.js';
+import type { MobileOneBackendCoverArtworkResolver } from './mobile-one-covers-recording.js';
+import type { MobileOneRelayPort } from './mobile-one-relay-tapes.js';
+import type { MobileOnePhysicalTapeArchiveBridge } from './mobile-one-recording-bridge.js';
+import type { MobileOnePersonalPlaylistProvider } from './mobile-one-personal-playlists.js';
+import type { OneSyncStore } from '../../../../packages/bridge-core/src/mobile/one-sync-store.js';
+import type { MobileOneCollectionTapeStockProvider } from '../../../../packages/bridge-core/src/mobile/one-tape-collection-service.js';
 
 export type Mobile003Operation = 'getUIContentCapabilities';
 /** 可信Main单独挂载原有能力路由；不扩大旧001/002 dispatch闭集。 */
@@ -44,6 +57,20 @@ export function createMobileBackend(options: {
   acousticsPort?: MobileAcousticsPort;
   family?: import('./family-directory.js').FamilyDirectory;
   daily35Port?: MobileDaily35Port;
+  mousaOne?: {
+    store: OneSyncStore;
+    port: MobileOnePort;
+    relayPort?: MobileOneRelayPort;
+    physicalArchiveBridge?: MobileOnePhysicalTapeArchiveBridge;
+    personalPlaylistProvider?: MobileOnePersonalPlaylistProvider;
+    collectionStockProvider?: MobileOneCollectionTapeStockProvider;
+    coverArtworkResolver?: MobileOneBackendCoverArtworkResolver;
+    daily35Provider?: MobileOneDaily35Provider;
+    onlineSearchProvider?: MobileOneOnlineSearchProvider;
+    trialAllowlist?: import('../../../../packages/bridge-core/src/mobile/one-trial-allowlist.js').OneTrialAllowlistController;
+    enabled?: () => boolean;
+    maxConcurrentDownloads?: number;
+  };
   requestContentRpc?(request: MobileContentCoreRequest, signal: AbortSignal, recheck?: MobileContentCancelRecheck): Promise<MobileContentCoreResponse>;
 }) {
   if (options.enableDsd === true && options.enablePlayback !== true) throw new MobileServiceError(400, 'INVALID_REQUEST');
@@ -52,6 +79,7 @@ export function createMobileBackend(options: {
   let closeFlight: Promise<void> | undefined;
   let responseOrigin = 'https://127.0.0.1';
   let playback: ReturnType<typeof createMobilePlaybackBackend> | undefined;
+  let mousaOneBackend: MobileOneBackend | undefined;
   const revocations = new Map<string, Set<Promise<void>>>();
   const resizedArtworkCacheEnabled = options.environment === 'production';
   const resizedArtworkCache = new Map<string, Uint8Array>();
@@ -108,6 +136,9 @@ export function createMobileBackend(options: {
     datasetId: options.datasetId, displayName: options.displayName, environment: options.environment,
     ...(options.family ? {onPairedDevices:options.family.inventory.bind(options.family)} : {}),
     onDeviceEpochRevoked: deviceId => {
+      if (mousaOneBackend) {
+        try { mousaOneBackend.onDeviceRevoked(options.datasetId, deviceId, Number.MAX_SAFE_INTEGER); } catch { /* ignore */ }
+      }
       if (!playback && !contentPort) return;
       const task = Promise.all([playback?.revokeDevice(deviceId), contentPort?.invalidateDevice(deviceId)]).then(() => undefined);
       const pending = revocations.get(deviceId) ?? new Set<Promise<void>>();
@@ -244,6 +275,23 @@ export function createMobileBackend(options: {
       }
       return null;
     },
+  }) : undefined;
+  mousaOneBackend = options.mousaOne ? createMobileOneBackend({
+    auth: rawAuth,
+    ...(options.family ? { family: options.family } : {}),
+    store: options.mousaOne.store,
+    port: options.mousaOne.port,
+    ...(options.mousaOne.relayPort ? { relayPort: options.mousaOne.relayPort } : {}),
+    ...(options.mousaOne.physicalArchiveBridge ? { physicalArchiveBridge: options.mousaOne.physicalArchiveBridge } : {}),
+    ...(options.mousaOne.personalPlaylistProvider ? { personalPlaylistProvider: options.mousaOne.personalPlaylistProvider } : {}),
+    ...(options.mousaOne.collectionStockProvider ? { collectionStockProvider: options.mousaOne.collectionStockProvider } : {}),
+    ...(options.mousaOne.coverArtworkResolver ? { coverArtworkResolver: options.mousaOne.coverArtworkResolver } : {}),
+    ...(options.mousaOne.daily35Provider ? { daily35Provider: options.mousaOne.daily35Provider } : {}),
+    ...(options.mousaOne.onlineSearchProvider ? { onlineSearchProvider: options.mousaOne.onlineSearchProvider } : {}),
+    ...(options.mousaOne.trialAllowlist ? { trialAllowlist: options.mousaOne.trialAllowlist } : {}),
+    ...(options.mousaOne.enabled ? { enabled: options.mousaOne.enabled } : {}),
+    ...(options.mousaOne.maxConcurrentDownloads !== undefined ? { maxConcurrentDownloads: options.mousaOne.maxConcurrentDownloads } : {}),
+    assertCurrent: current,
   }) : undefined;
   const artistSearchBackend = options.artists ? createMobileArtistSearchBackend({ auth: boundAuth, catalog, artists: options.artists,
     cursorKey: new Uint8Array(createHmac('sha256', options.authKey).update('musicbridge-mobile-artist-search-v1').digest()),
@@ -477,7 +525,7 @@ export function createMobileBackend(options: {
       } };
     },
   } : undefined;
-  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, collectionBackend, roonRemoteBackend, acousticsBackend, daily35Backend, artistSearchBackend,
+  return { backend, auth, playbackBackend: playback?.backend, dsdBackend, contentBackend, playlistManageBackend, collectionBackend, roonRemoteBackend, acousticsBackend, daily35Backend, mousaOneBackend, artistSearchBackend,
     contentPort, serverId: options.serverId, datasetId: options.datasetId,
     activatePlayback(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.activate(origin); responseOrigin = origin; },
     registerPlaybackOrigin(origin: string): void { if (!playback) throw new MobileServiceError(400, 'INVALID_REQUEST'); playback.addOrigin(origin); },
@@ -491,6 +539,7 @@ export function createMobileBackend(options: {
         closeFlight = (async () => {
           const failures: unknown[] = [];
           try { await artistSearchBackend?.close(); } catch (error) { failures.push(error); }
+          try { mousaOneBackend?.close(); } catch (error) { failures.push(error); }
           const stages: ReadonlyArray<readonly [MobileCapabilityStage, () => unknown]> = [
             ['main.close.content-backend', () => contentBackend?.close()], ['main.close.playback', () => playback?.close()],
             ['main.close.revocations', () => Promise.all([...revocations.values()].flatMap(set => [...set]))],

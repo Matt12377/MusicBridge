@@ -77,7 +77,15 @@ export function createDesktopPersonalContentService(options: {
   getWindow(): BrowserWindow | null;
   getDataDirectory?: () => string | null;
   resolveLocalTrackFilePath?: (trackId: string) => string | null;
+  onPersonalPlaylistChanged?: (playlistId: string) => void;
 }) {
+  const notifyPlaylistChanged = (playlistId: string): void => {
+    try {
+      options.onPersonalPlaylistChanged?.(playlistId);
+    } catch {
+      // 自动刷新歌单跟进失败不能影响 Mac 个人歌单编辑成功回执
+    }
+  };
   async function resolveLocalPathsBatch(trackIds: readonly string[]): Promise<Map<string, { filePath: string; startMs?: number; endMs?: number }>> {
     const out = new Map<string, { filePath: string; startMs?: number; endMs?: number }>();
     if (trackIds.length === 0) return out;
@@ -314,6 +322,7 @@ export function createDesktopPersonalContentService(options: {
             draft: { title: d.title, icon: d.icon, description: d.description },
           }, controller.signal);
           if (reply.kind !== 'receipt') throw new Error('歌单更新回执无效。');
+          notifyPlaylistChanged(raw.playlistId);
           return { available: true, action: 'receipt', receipt: reply.receipt };
         }
 
@@ -338,6 +347,7 @@ export function createDesktopPersonalContentService(options: {
             signal: controller.signal,
           });
           await snap.beforeSend();
+          notifyPlaylistChanged(raw.playlistId);
           return { available: true, action: 'receipt', receipt: snap.reply.body };
         }
 
@@ -352,6 +362,7 @@ export function createDesktopPersonalContentService(options: {
             selection: sel.value,
           }, controller.signal);
           if (reply.kind !== 'receipt') throw new Error('移出歌曲回执无效。');
+          notifyPlaylistChanged(raw.playlistId);
           return { available: true, action: 'receipt', receipt: reply.receipt };
         }
 
@@ -372,6 +383,7 @@ export function createDesktopPersonalContentService(options: {
             orderedSelections,
           }, controller.signal);
           if (reply.kind !== 'receipt') throw new Error('排序回执无效。');
+          notifyPlaylistChanged(raw.playlistId);
           return { available: true, action: 'receipt', receipt: reply.receipt };
         }
 
@@ -383,6 +395,7 @@ export function createDesktopPersonalContentService(options: {
             expectedCollectionRevision: raw.expectedCollectionRevision,
           }, controller.signal);
           if (reply.kind !== 'deleted') throw new Error('删除歌单回执无效。');
+          notifyPlaylistChanged(raw.playlistId);
           return {
             available: true,
             action: 'deleted',

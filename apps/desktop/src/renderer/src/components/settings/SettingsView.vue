@@ -9,6 +9,7 @@ import type { LocalWorkbenchLibrary } from '../../composables/application/local-
 import type { useLocalRelocationPlans } from '../../composables/application/useLocalRelocationPlans.js'
 import type { useBackgroundEngines } from '../../composables/useBackgroundEngines.js'
 import MobileConnectionSettings from './MobileConnectionSettings.vue'
+import MousaOneDevicesCard from './MousaOneDevicesCard.vue'
 const SourceWritesSettings = typeof window.musicBridge?.getLocalSourceWrites === 'function' ? defineAsyncComponent(() => import('./LocalSourceWritesSettings.vue')) : null
 import RoonDisplaySettings from './RoonDisplaySettings.vue'
 import type { AppInfo } from '../../../../preload/api.js'
@@ -273,6 +274,7 @@ onMounted(() => {
             <div class="settings-card-footer"><span class="settings-footnote">本机 DAC 与 UPnP 设备无需 Roon Core 即可直出</span><button type="button" class="text-button" :disabled="props.zoneStatus === 'loading'" @click="emit('refresh-zones')">刷新设备</button></div>
           </article>
           <MobileConnectionSettings />
+          <MousaOneDevicesCard />
           </fieldset>
         </div>
 

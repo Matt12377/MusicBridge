@@ -1109,6 +1109,95 @@ export class BridgeController {
     }, true);
   }
 
+  /**
+   * Internal-only Mousa One ephemeral lossless temp relay playback.
+   * Strictly accepts `http://127.0.0.1:<port>/one-temp/<48-hex>`, enforces `forcePassthrough: true`
+   * (zero transcode on UPnP/N200), and NEVER writes to `collection.v1.sqlite`, formal library, or NAS.
+   */
+  async playTempRelay(request: {
+    readonly mediaUrl: string;
+    readonly uploadId: string;
+    readonly title: string;
+    readonly artists: readonly string[];
+    readonly album: string;
+    readonly formatHint: 'flac' | 'wav' | 'alac' | 'aiff' | 'mp3';
+    readonly durationMs: number | null;
+    readonly positionMs?: number;
+  }): Promise<BridgeState> {
+    if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/one-temp\/[a-f0-9]{48}$/u.test(request.mediaUrl)) {
+      throw new BridgeError('BAD_REQUEST', '非法的临时接力音频地址。', { httpStatus: 400 });
+    }
+    return this.enqueuePlayback(async () => {
+      const selectedZoneId = this.dependencies.roon.getState().selectedZoneId;
+      if (!selectedZoneId) {
+        throw new BridgeError('ROON_ZONE_NOT_SELECTED', '请先选择家用输出设备。', { httpStatus: 409 });
+      }
+      this.cancelQueueContext();
+      await this.stopActive();
+      const generation = ++this.playbackGeneration;
+      const syntheticToken = `one-temp:${randomUUID()}`;
+      const metadata: TrackMetadata = {
+        id: `one-temp:${request.uploadId}`,
+        title: request.title,
+        artists: [...request.artists],
+        album: request.album,
+        ...(request.durationMs !== null ? { durationMs: request.durationMs } : {}),
+      };
+      this.activeToken = syntheticToken;
+      this.pendingTerminalReason = undefined;
+      this.playbackState = 'preparing';
+      this.notifyPlaybackChanged();
+      try {
+        await this.dependencies.roon.play({
+          mediaUrl: request.mediaUrl,
+          iconUrl: this.dependencies.gateway.iconUrl(),
+          metadata,
+          formatHint: request.formatHint,
+          forcePassthrough: true,
+        });
+        if (this.playbackGeneration !== generation || this.activeToken !== syntheticToken) {
+          throw new BridgeError('ROON_MEDIA_ERROR', '临时接力播放已取消。', { httpStatus: 409 });
+        }
+        const activeZoneId = this.dependencies.roon.getState().selectedZoneId ?? selectedZoneId;
+        const playbackEpoch = this.dependencies.roon.getActivePlaybackEpoch?.();
+        const observationRevision =
+          this.dependencies.roon.getSelectedZonePlaybackObservation?.()?.revision;
+        this.activePlayback = {
+          track: metadata,
+          qualityPreference: 'lossless',
+          requestedQuality: 'lossless',
+          actualQuality: request.formatHint === 'mp3' ? 'exhigh' : 'lossless',
+          startedAt: new Date(this.now()).toISOString(),
+          format: request.formatHint,
+        };
+        this.positionContext = {
+          generation: this.playbackGeneration,
+          trackId: metadata.id,
+          zoneId: activeZoneId,
+          source: 'netease',
+          ...(playbackEpoch !== undefined ? { playbackEpoch } : {}),
+          ...(observationRevision !== undefined ? { minimumRevision: observationRevision } : {}),
+        };
+        this.playbackState = 'playing';
+        this.lastPlaybackError = undefined;
+        this.lastPlaybackIssue = undefined;
+        this.notifyPlaybackChanged();
+        if (request.positionMs && request.positionMs > 0) {
+          await this.dependencies.roon.seek?.(request.positionMs).catch(() => undefined);
+        }
+        return this.getState();
+      } catch (error) {
+        if (this.playbackGeneration === generation && this.activeToken === syntheticToken) {
+          this.clearActiveResources();
+          this.playbackState = 'error';
+          this.lastPlaybackError = asBridgeError(error).code;
+          this.notifyPlaybackChanged();
+        }
+        throw error;
+      }
+    }, true);
+  }
+
   queueLocalEdition(request:MBEditionQueueRequest):Promise<BridgeState> {
     if(!isMBEditionQueueRequest(request))return Promise.reject(this.cancelled());
     if(request.action==='PLAY_NOW')this.cancelQueueContext();

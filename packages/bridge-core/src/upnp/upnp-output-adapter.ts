@@ -149,6 +149,8 @@ export class UpnpOutputAdapter implements RoonPort {
   private transportState: RoonNativePlaybackState = 'stopped';
   private revision = 0;
   private positionMs = 0;
+  private upnpPositionSource: 'upnp_get_position_info' | 'estimated' | 'stale' | 'unknown' = 'unknown';
+  private upnpPositionObservedAtMs: number | null = null;
   private cachedVolumeByUdn = new Map<string, { volume: number; muted: boolean }>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private discoveryTimer: ReturnType<typeof setInterval> | undefined;
@@ -353,6 +355,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const formatHint = this.resolveFormatHint(this.activeRequest);
     const wantDspStream =
+      !this.activeRequest.forcePassthrough &&
       this.engine.isAvailable() &&
       (requiresDecodedStream(this.activeRequest, formatHint) ||
         isDspProcessingNeeded(config, levelingDb, irPath !== null));
@@ -542,6 +545,8 @@ export class UpnpOutputAdapter implements RoonPort {
     this.activeDspSeekOffsetMs = 0;
     this.transportState = 'stopped';
     this.positionMs = 0;
+    this.upnpPositionSource = 'unknown';
+    this.upnpPositionObservedAtMs = null;
     this.revision++;
 
     // Clear NextURI and send UPnP Stop FIRST before cutting HTTP streams so Aurender N200
@@ -575,7 +580,11 @@ export class UpnpOutputAdapter implements RoonPort {
         isOwned: () => false,
       });
     }
-    const idle = createEmptyAudioEngineTelemetry();
+    const idle: AudioEngineTelemetry = {
+      ...createEmptyAudioEngineTelemetry(),
+      upnpPositionSource: 'unknown',
+      upnpPositionObservedAtMs: null,
+    };
     this.engine.setTelemetry(idle);
     this.telemetryChangeHandler?.(idle);
   }
@@ -653,7 +662,22 @@ export class UpnpOutputAdapter implements RoonPort {
         { id: 'pure', label: 'Pure Direct 零染色透传', detail: '未解码、未重采样、零 DSP 干预', kind: 'transport', quality: srcQuality },
         { id: 'upnp', label: 'UPnP LAN 隔离推流', detail: `受控对端白名单 → ${device.friendlyName}`, kind: 'output', quality: srcQuality },
       ],
+      upnpPositionSource: this.upnpPositionSource,
+      upnpPositionObservedAtMs: this.upnpPositionObservedAtMs,
     };
+  }
+
+  private publishPositionProvenanceTelemetry(): void {
+    const current = this.engine.getTelemetry();
+    if (current.backend !== 'upnp') return;
+    const next: AudioEngineTelemetry = {
+      ...current,
+      state: this.transportState === 'playing' ? 'playing' : this.transportState === 'paused' ? 'paused' : current.state,
+      upnpPositionSource: this.upnpPositionSource,
+      upnpPositionObservedAtMs: this.upnpPositionObservedAtMs,
+    };
+    this.engine.setTelemetry(next);
+    this.telemetryChangeHandler?.(next);
   }
 
   private async waitForRendererPlaying(
@@ -708,6 +732,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const formatHint = this.resolveFormatHint(request);
     const useDspStream =
+      !request.forcePassthrough &&
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     const useFullCache = config.output.upnpStreamingMode === 'full_cache';
@@ -793,14 +818,18 @@ export class UpnpOutputAdapter implements RoonPort {
       throw error;
     }
 
+    this.lastKnownRendererActive = true;
+    this.positionMs = Math.max(0, Math.round(relativePositionMs));
+    this.upnpPositionSource = 'estimated';
+    this.upnpPositionObservedAtMs = null;
+    this.revision++;
     if (!useDspStream) {
       const directTelemetry = this.buildDirectPassthroughTelemetry(device, formatHint);
       this.engine.setTelemetry(directTelemetry);
       this.telemetryChangeHandler?.(directTelemetry);
+    } else {
+      this.publishPositionProvenanceTelemetry();
     }
-    this.lastKnownRendererActive = true;
-    this.positionMs = Math.max(0, Math.round(relativePositionMs));
-    this.revision++;
     this.startPolling(device, sessionId, generation, publicUrl);
   }
 
@@ -838,6 +867,8 @@ export class UpnpOutputAdapter implements RoonPort {
     this.pausedSeekTargetMs = undefined;
     this.transportState = 'loading';
     this.positionMs = 0;
+    this.upnpPositionSource = 'estimated';
+    this.upnpPositionObservedAtMs = null;
     this.activeDspSeekOffsetMs = 0;
     this.revision++;
 
@@ -877,6 +908,7 @@ export class UpnpOutputAdapter implements RoonPort {
 
     const formatHint = this.resolveFormatHint(request);
     const useDspStream =
+      !request.forcePassthrough &&
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
     this.activeUseDspStream = useDspStream;
@@ -1010,6 +1042,7 @@ export class UpnpOutputAdapter implements RoonPort {
     const irPath = this.store.resolveSafeIrPath(config.convolution.irFileId);
     const formatHint = this.resolveFormatHint(request);
     const useDspStream =
+      !request.forcePassthrough &&
       this.engine.isAvailable() &&
       (requiresDecodedStream(request, formatHint) || isDspProcessingNeeded(config, levelingDb, irPath !== null));
 
@@ -1145,7 +1178,32 @@ export class UpnpOutputAdapter implements RoonPort {
         if (current() && this.activeUseDspStream) this.engine.resume();
         throw error;
       }
-      if (current()) this.publishTransport('paused');
+      if (current()) {
+        // MO-06 / C16: 暂停后同步回读实际 getPositionInfo，仅当接收端实报且地址匹配时标为 upnp_get_position_info，否则诚实标为 stale！
+        let confirmedFromReceiver = false;
+        try {
+          const pInfo = await client.getPositionInfo();
+          if (current() && Number.isFinite(pInfo.relTimeMs) && pInfo.relTimeMs >= 0
+            && (!this.activePublicUrl || !pInfo.trackUri || isUpnpTrackUriMatch(pInfo.trackUri, this.activePublicUrl))) {
+            this.positionMs = this.activeUseDspStream
+              ? this.activeDspSeekOffsetMs + pInfo.relTimeMs
+              : pInfo.relTimeMs;
+            this.upnpPositionSource = 'upnp_get_position_info';
+            this.upnpPositionObservedAtMs = Date.now();
+            confirmedFromReceiver = true;
+            this.publishPosition();
+          }
+        } catch {
+          // 瞬态回读失败不阻断暂停，但绝不冒称已由接收端核实！
+        }
+        if (current() && !confirmedFromReceiver) {
+          this.upnpPositionSource = 'stale';
+        }
+        if (current()) {
+          this.publishTransport('paused');
+          this.publishPositionProvenanceTelemetry();
+        }
+      }
     });
   }
 
@@ -1188,7 +1246,10 @@ export class UpnpOutputAdapter implements RoonPort {
         await client.seekMs(clamped);
         if (!current()) return;
         this.positionMs = clamped;
+        this.upnpPositionSource = 'estimated';
+        this.upnpPositionObservedAtMs = null;
         this.revision++;
+        this.publishPositionProvenanceTelemetry();
       }
       if (current()) this.publishPosition();
     });
@@ -1433,6 +1494,9 @@ export class UpnpOutputAdapter implements RoonPort {
             this.positionMs = this.activeUseDspStream
               ? this.activeDspSeekOffsetMs + pInfo.relTimeMs
               : pInfo.relTimeMs;
+            this.upnpPositionSource = 'upnp_get_position_info';
+            this.upnpPositionObservedAtMs = Date.now();
+            this.publishPositionProvenanceTelemetry();
             this.timeHandler?.({
               positionMs: this.positionMs,
               source: 'audio-input',
@@ -1455,6 +1519,19 @@ export class UpnpOutputAdapter implements RoonPort {
           } else if (tInfo.state === 'PAUSED_PLAYBACK') {
             if (!pInfo.trackUri && !sawPlaying && expectedPublicUrl) return;
             consecutiveStopped = 0;
+            if (
+              this.pausedSeekTargetMs === undefined &&
+              Number.isFinite(pInfo.relTimeMs) &&
+              pInfo.relTimeMs >= 0 &&
+              (!expectedPublicUrl || !pInfo.trackUri || isUpnpTrackUriMatch(pInfo.trackUri, expectedPublicUrl))
+            ) {
+              this.positionMs = this.activeUseDspStream
+                ? this.activeDspSeekOffsetMs + pInfo.relTimeMs
+                : pInfo.relTimeMs;
+              this.upnpPositionSource = 'upnp_get_position_info';
+              this.upnpPositionObservedAtMs = Date.now();
+              this.publishPositionProvenanceTelemetry();
+            }
             this.publishTransport('paused');
           } else if (tInfo.state === 'STOPPED' || tInfo.state === 'NO_MEDIA_PRESENT') {
             consecutiveStopped++;
@@ -1481,7 +1558,10 @@ export class UpnpOutputAdapter implements RoonPort {
               this.activeSessionId = undefined;
               this.activeRequest = undefined;
               this.transportState = 'stopped';
+              this.upnpPositionSource = 'unknown';
+              this.upnpPositionObservedAtMs = null;
               this.revision++;
+              this.publishPositionProvenanceTelemetry();
               req?.onLocalSession?.({
                 event: 'ENDED',
                 generation,
@@ -1521,12 +1601,16 @@ export class UpnpOutputAdapter implements RoonPort {
       backend: 'upnp',
       deviceName: device?.friendlyName ?? 'UPnP Renderer',
     };
-    const pub = rawToPublicTelemetry(
-      patched,
-      this.selectedZoneId,
-      this.transportState === 'playing' ? 'playing' : 'paused',
-      config,
-    );
+    const pub: AudioEngineTelemetry = {
+      ...rawToPublicTelemetry(
+        patched,
+        this.selectedZoneId,
+        this.transportState === 'playing' ? 'playing' : 'paused',
+        config,
+      ),
+      upnpPositionSource: this.upnpPositionSource,
+      upnpPositionObservedAtMs: this.upnpPositionObservedAtMs,
+    };
     this.engine.setTelemetry(pub);
     this.telemetryChangeHandler?.(pub);
   }

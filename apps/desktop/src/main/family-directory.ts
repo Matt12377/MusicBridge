@@ -7,17 +7,35 @@ export const owner = 'owner'
 export const listener = new AsyncLocalStorage<string>()
 type Member = { id: string; name: string }
 type Paired = { deviceId: string; deviceEpoch: number; deviceName: string; revoked: boolean }
+export type FamilyClientKind = 'ios' | 'mousa_one'
 type Binding = {
   device: string; epoch: number; member: string
   alias?: string; model?: string; version?: string; build?: string; lastSeen?: number
-  revision?: number; handoff?: string
+  revision?: number; handoff?: string; clientKind?: FamilyClientKind
 }
-const modelFormat = /^(?:iPhone|iPad|iPod)\d{1,3},\d{1,3}$/
+const appleModelFormat = /^(?:iPhone|iPad|iPod)\d{1,3},\d{1,3}$/
+const genericModelFormat = /^[A-Za-z0-9][A-Za-z0-9._/\- ,]{1,63}$/
+const oneModelHint = /(?:NW-ZX\d+|MousaOne|Sony\/NW-)/i
 const versionFormat = /^\d{1,4}(?:\.\d{1,4}){1,3}$/
 const buildFormat = /^\d{1,9}$/
+function validModel(value: unknown): value is string {
+  return typeof value === 'string' && !/[\p{Cc}\p{Cf}]/u.test(value)
+    && (appleModelFormat.test(value) || genericModelFormat.test(value))
+}
+function validClientKind(value: unknown): value is FamilyClientKind {
+  return value === 'ios' || value === 'mousa_one'
+}
+function inferClientKind(b: Pick<Binding, 'clientKind' | 'model'> | undefined): 'mousa_one' | 'ios' | 'unknown' {
+  if (!b) return 'unknown'
+  if (b.clientKind) return b.clientKind
+  if (b.model && appleModelFormat.test(b.model)) return 'ios'
+  if (b.model && oneModelHint.test(b.model)) return 'mousa_one'
+  return 'unknown'
+}
 function validMetadata(b: Binding) {
   return (b.alias === undefined || b.alias === nameOf(b.alias))
-    && (b.model === undefined || typeof b.model === 'string' && modelFormat.test(b.model))
+    && (b.model === undefined || validModel(b.model))
+    && (b.clientKind === undefined || validClientKind(b.clientKind))
     && (b.version === undefined || typeof b.version === 'string' && versionFormat.test(b.version))
     && (b.build === undefined || typeof b.build === 'string' && buildFormat.test(b.build))
     && (b.lastSeen === undefined || Number.isSafeInteger(b.lastSeen) && b.lastSeen >= 0)
@@ -132,6 +150,9 @@ export class FamilyDirectory {
     delete next.handoff
     this.replace(b,next)
   }
+  hasLiveDevice(device: string, epoch: number) {
+    return this.live.some(x=>x.deviceId===device && x.deviceEpoch===epoch)
+  }
   status(device: string, epoch: number) {
     const b=this.binding(device,epoch)
     const d=this.live.find(x=>x.deviceId===device && x.deviceEpoch===epoch)
@@ -144,15 +165,36 @@ export class FamilyDirectory {
     const now=Date.now()
     this.seen.set(device+':'+epoch,now)
     if (!metadata) return
-    const model=metadata.get('model'), version=metadata.get('version'), build=metadata.get('build')
+    const model=metadata.get('model'), version=metadata.get('version'), build=metadata.get('build'), clientKind=metadata.get('clientKind')
     const next={...b,lastSeen:now}
-    if (model && modelFormat.test(model)) next.model=model
+    if (model && validModel(model)) next.model=model
+    if (validClientKind(clientKind)) next.clientKind=clientKind
+    else if (!next.clientKind && next.model && oneModelHint.test(next.model)) next.clientKind='mousa_one'
+    else if (!next.clientKind && next.model && appleModelFormat.test(next.model)) next.clientKind='ios'
     if (version && versionFormat.test(version) && build && buildFormat.test(build)) {
       next.version=version
       next.build=build
     }
-    if (now-(b.lastSeen ?? 0)>60_000 || b.model!==next.model || b.version!==next.version || b.build!==next.build)
+    if (now-(b.lastSeen ?? 0)>60_000 || b.model!==next.model || b.clientKind!==next.clientKind || b.version!==next.version || b.build!==next.build)
       this.replace(b,next)
+  }
+  deviceType(device: string, epoch: number): 'mousa_one' | 'ios' | 'unknown' {
+    return inferClientKind(this.binding(device, epoch))
+  }
+  devicesForMember(memberId: string): Array<{ deviceId: string; deviceEpoch: number; deviceType: 'mousa_one' | 'ios' | 'unknown'; label: string; model?: string; pendingTransfer: boolean }> {
+    return this.data.bindings
+      .filter((b) => b.member === memberId && this.live.some((d) => d.deviceId === b.device && d.deviceEpoch === b.epoch))
+      .map((b) => {
+        const d = this.live.find((x) => x.deviceId === b.device && x.deviceEpoch === b.epoch)!
+        return {
+          deviceId: b.device,
+          deviceEpoch: b.epoch,
+          deviceType: inferClientKind(b),
+          label: labelOf(b, d.deviceName),
+          ...(b.model ? { model: b.model } : {}),
+          pendingTransfer: !!b.handoff,
+        }
+      })
   }
   pairedName(device: string, fallback: string) {
     const b=this.data.bindings.find(v=>v.device===device)

@@ -67,6 +67,7 @@ test('实际Preload入口将输出、Attempt与档案有限API直接送到IPC，
   const replicaModule = await import('../src/preload/recording-replica-client.js').catch(() => ({}))
   const printModule = await import('../src/preload/recording-print-client.js')
   const mobileModule = await import('../src/preload/mobile-connection-client.js')
+  const mousaOneModule = await import('../src/preload/mousa-one-client.js')
   const audioModule = await import('../src/preload/audio-engine-client.js')
   const acousticsModule = await import('../src/preload/acoustics-client.js')
   const karaokeModule = await import('../src/preload/karaoke-client.js')
@@ -84,6 +85,7 @@ test('实际Preload入口将输出、Attempt与档案有限API直接送到IPC，
     './mb-queue-client.js': {createMBQueueClient},
     './recording-print-client.js': printModule,
     './mobile-connection-client.js': mobileModule,
+    './mousa-one-client.js': mousaOneModule,
     './audio-engine-client.js': audioModule,
     './acoustics-client.js': acousticsModule,
     './karaoke-client.js': karaokeModule,

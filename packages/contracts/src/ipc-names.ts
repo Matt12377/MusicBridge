@@ -323,6 +323,7 @@ export const IPC_COMMANDS = [
   'playback.replaceQueue',
   'playback.appendQueue',
   'playback.insertNext',
+  'playback.playTempRelay',
 ] as const;
 
 export type IpcCommand = (typeof IPC_COMMANDS)[number];

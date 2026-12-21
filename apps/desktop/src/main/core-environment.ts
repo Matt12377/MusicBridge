@@ -25,6 +25,7 @@ const CORE_RUNTIME_ENV_KEYS = [
 export interface CoreEnvironmentOptions {
   startupTest: boolean
   uiE2e: boolean
+  isolatedTrial?: boolean
   coreCrashGate: boolean
   roonTimeGate?: boolean
   roonBrowseGate?: boolean
@@ -86,7 +87,7 @@ export function buildCoreEnvironment(
     environment.MUSIC_BRIDGE_DATA_DIRECTORY = options.dataDirectory
   }
 
-  if (options.startupTest || options.uiE2e) {
+  if (options.startupTest || options.uiE2e || options.isolatedTrial) {
     environment.NODE_ENV = 'test'
     environment.MUSIC_BRIDGE_CORE_TEST_MODE = '1'
     if (options.uiE2e) {

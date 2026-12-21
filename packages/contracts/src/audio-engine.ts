@@ -237,6 +237,8 @@ export interface AudioSignalPathStage {
   quality: 'lossless' | 'enhanced' | 'warning';
 }
 
+export type AudioUpnpPositionSource = 'upnp_get_position_info' | 'estimated' | 'stale' | 'unknown';
+
 export interface AudioEngineTelemetry {
   backend: 'idle' | 'roon' | 'coreaudio' | 'upnp';
   zoneId: string | null;
@@ -263,6 +265,9 @@ export interface AudioEngineTelemetry {
   roomCorrectionExecutionDigest?: string | null;
   roomCorrectionBypassReason?: string | null;
   roomCorrectionFixedLatencyFrames?: number;
+  /** C16 Honest UPnP position provenance: whether positionMs was directly confirmed by receiver GetPositionInfo(), estimated locally, or stale. */
+  upnpPositionSource?: AudioUpnpPositionSource;
+  upnpPositionObservedAtMs?: number | null;
 }
 
 export interface AudioLoudnessStatus {
@@ -1055,7 +1060,12 @@ export function isAudioEngineTelemetry(value: unknown): value is AudioEngineTele
     (value.roomCorrectionDesignDigest === undefined || nullableStr(value.roomCorrectionDesignDigest, 128)) &&
     (value.roomCorrectionExecutionDigest === undefined || nullableStr(value.roomCorrectionExecutionDigest, 128)) &&
     (value.roomCorrectionBypassReason === undefined || nullableStr(value.roomCorrectionBypassReason, 256)) &&
-    (value.roomCorrectionFixedLatencyFrames === undefined || intIn(value.roomCorrectionFixedLatencyFrames, 0, 65536))
+    (value.roomCorrectionFixedLatencyFrames === undefined || intIn(value.roomCorrectionFixedLatencyFrames, 0, 65536)) &&
+    (value.upnpPositionSource === undefined ||
+      ['upnp_get_position_info', 'estimated', 'stale', 'unknown'].includes(value.upnpPositionSource as string)) &&
+    (value.upnpPositionObservedAtMs === undefined ||
+      value.upnpPositionObservedAtMs === null ||
+      intIn(value.upnpPositionObservedAtMs, 0, Number.MAX_SAFE_INTEGER))
   );
 }
 

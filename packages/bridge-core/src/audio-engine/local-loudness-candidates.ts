@@ -55,7 +55,7 @@ function readCatalogField(obj: Record<string, unknown> | null, keys: readonly st
   return '';
 }
 
-function findActiveCollectionDatabaseFile(dataDirectory: string): string | null {
+export function findActiveCollectionDatabaseFile(dataDirectory: string): string | null {
   // Check restored dataset activation pointer first (matches restore-dataset-runtime.ts)
   const activationFile = path.join(dataDirectory, 'restored-dataset-activation.json');
   if (existsSync(activationFile)) {
@@ -83,13 +83,26 @@ export function lookupLocalTrackRelativePath(dataDirectory: string, trackId: str
     db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 300;');
     const row = db
       .prepare(
-        `SELECT a.relative AS relative
+        `SELECT a.relative AS relative, t.data AS track_data
          FROM local_catalog_tracks t
          JOIN local_catalog_assets a ON a.id = t.asset_id
          WHERE t.id = ? LIMIT 1`,
       )
-      .get(trackId) as { relative?: unknown } | undefined;
-    return typeof row?.relative === 'string' && row.relative.trim().length > 0 ? row.relative.trim() : null;
+      .get(trackId) as { relative?: unknown; track_data?: unknown } | undefined;
+    if (typeof row?.relative !== 'string' || row.relative.trim().length === 0) return null;
+    const baseRelative = row.relative.trim();
+    if (typeof row.track_data === 'string' && row.track_data.length > 0) {
+      try {
+        const parsed = JSON.parse(row.track_data) as { segment?: { startFrame?: number; endFrame?: number | null; timebaseHz?: number } | null };
+        const seg = parsed?.segment;
+        if (seg && typeof seg.startFrame === 'number' && typeof seg.timebaseHz === 'number' && seg.timebaseHz > 0) {
+          const startMs = Math.round((seg.startFrame / seg.timebaseHz) * 1000);
+          const endMs = typeof seg.endFrame === 'number' ? Math.round((seg.endFrame / seg.timebaseHz) * 1000) : 0;
+          return `${baseRelative}@${startMs}-${endMs}`;
+        }
+      } catch { /* fall back to baseRelative */ }
+    }
+    return baseRelative;
   } catch {
     return null;
   } finally {

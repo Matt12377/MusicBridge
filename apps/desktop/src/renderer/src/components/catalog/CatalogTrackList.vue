@@ -4,7 +4,10 @@ const corrections = useCorrections()
 import { computed } from 'vue'
 import type { TrackSummary } from '@music-bridge/contracts'
 import { catalogSourceLabel, type CatalogItem } from '../../composables/catalog/catalog-presentation.js'
+import { useMousaOne } from '../../composables/useMousaOne.js'
 import TrackTable from '../media/TrackTable.vue'
+const mousaOne = useMousaOne()
+mousaOne.ensureLoaded()
 const props = defineProps<{ items: readonly CatalogItem[]; pending?: boolean; hasMore?: boolean; total?: number; error?: string; refreshing?: boolean; refreshError?: string; busy?: boolean }>()
 const emit = defineEmits<{ play: [item: CatalogItem]; queue: [item: CatalogItem]; next: [item: CatalogItem]; more: []; retry: [] }>()
 const byKey = computed(() => new Map(props.items.map(item => [item.key, item])))
@@ -24,6 +27,7 @@ function localId(track:TrackSummary) {
   <TrackTable :tracks="tracks" :busy="busy" :can-request-action="canRequest" :initial-loading="pending && !items.length" :loading-more="pending && !!items.length" :has-more="hasMore && !refreshing && !refreshError" :total="total" :load-more-error="error" empty-title="没有匹配的歌曲" empty-copy="可更换关键词或查看其它来源。" @play="action('play', $event)" @queue="action('queue', $event)" @play-next="action('next', $event)" @load-more="emit('more')">
     <template #context-extra="{track,close}">
       <button v-if="corrections && localId(track)" type="button" role="menuitem" @click="corrections.open('lyrics',localId(track));close()">匹配/更换歌词</button>
+      <button v-if="mousaOne.hasBoundDevices.value && localId(track)" type="button" role="menuitem" :disabled="mousaOne.busy.value" @click="void mousaOne.sendTracks([localId(track)!], track.title);close()"><i class="bi bi-send" aria-hidden="true"></i> 发送到 {{ mousaOne.activeDevice.value?.deviceName ?? 'Mousa One' }}</button>
       <button v-if="corrections && localId(track)" type="button" role="menuitem" @click="corrections.reveal(localId(track));close()"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
     </template>
   </TrackTable>

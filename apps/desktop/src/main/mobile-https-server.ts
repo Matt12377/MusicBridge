@@ -4,6 +4,7 @@ import { isMobileCollectionRequest, type MobileCollectionBackend } from './mobil
 import { isMobileRoonRemoteRequest, type MobileRoonRemoteBackend } from './mobile-roon-remote-backend.js'
 import { isMobileAcousticsRequest, type MobileAcousticsBackend } from './mobile-acoustics-backend.js'
 import { isMobileDaily35Request, type MobileDaily35Backend } from './mobile-daily35-backend.js';
+import { isMobileOneRequest, mobileOneRequestBodyMaxBytes, type MobileOneBackend } from './mobile-one-backend.js';
 import type { MobilePairingBootstrapHttpBackend } from './mobile-pairing-bootstrap-http.js';
 import { isMobileConnectionHttpPath, type MobileConnectionHttpBackend } from './mobile-connection-http.js';
 import { createMobileArtistSearchHttpObservation, describeMobileArtistSearchHttp } from './mobile-artist-search-observation.js';
@@ -20,7 +21,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import {
   decodeMobileRequest, decodeMobileResponse, mapMobileSafeError,
-  MOBILE_JSON_REQUEST_MAX_BYTES, MOBILE_API_RESPONSE_MAX_BYTES, resolveMobileOperation,
+  MOBILE_JSON_REQUEST_MAX_BYTES, MOBILE_API_RESPONSE_MAX_BYTES, MOBILE_ONE_LIMITS, resolveMobileOperation,
   type MobileHeaderPairs,
   type MobileResourceSemanticContext,
   type MobileContentReadContext,
@@ -66,6 +67,7 @@ export interface MobileHttpsServerOptions {
   roonRemote?: MobileRoonRemoteBackend
   acoustics?: MobileAcousticsBackend
   daily35?: MobileDaily35Backend
+  mousaOne?: MobileOneBackend
   artistSearch?: MobileArtistSearchBackend
   pairing?: MobilePairingBootstrapHttpBackend
   /** Additive read-only identify/authorized path registration, separate from existing operation tables. */
@@ -264,7 +266,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
     })
   } catch { throw new MobileHttpsServerError('INVALID_TLS_IDENTITY') }
   const hosts = new Set(requestedHosts), sockets = new Set<Duplex>(), active = new Set<AbortController>()
-  const controls = new Set<AbortController>(), playbackControls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>()
+  const controls = new Set<AbortController>(), playbackControls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>(), oneOriginals = new Set<AbortController>()
   const handlers = new Set<Promise<void>>(), mediaCleanup = new Set<Promise<void>>()
   const socketGate = createMobileHttpSocketGate()
   let closed = false, listeningPort = 0, startFlight: Promise<MobileHttpsListening> | undefined, closeFlight: Promise<void> | undefined
@@ -497,6 +499,103 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           successfulResponse = reply.status >= 200 && reply.status < 300 && response.writableFinished
           return
         }
+        if (isMobileOneRequest(request.method ?? '', target.path)) {
+          if (!options.mousaOne) throw serviceFailure(404, 'INVALID_REQUEST')
+          const isOriginalFile = request.method === 'GET' && target.path.endsWith('/file') && target.path.includes('/originals/')
+          if (isOriginalFile) {
+            if (oneOriginals.size >= 4) throw serviceFailure(429, 'BUSY')
+            oneOriginals.add(controller)
+            clearTimeout(deadline)
+          } else {
+            if (controls.size >= MOBILE_HTTPS_LIMITS.concurrentRequests) throw serviceFailure(429, 'BUSY')
+            controls.add(controller)
+          }
+          socketTurn = socketGate.enter(request.socket, controller.signal)
+          await withAbort(socketTurn.ready, controller.signal)
+          const bodyMax = mobileOneRequestBodyMaxBytes(request.method ?? '', target.path)
+          const body = await readBody(request, headers, controller.signal, bodyMax)
+          bodyConsumed = true
+          const reply = await withAbort(options.mousaOne.dispatch({
+            method: request.method ?? '',
+            path: target.path,
+            query: target.query,
+            headers,
+            body,
+            accessToken: accessToken(headers),
+            signal: controller.signal,
+          }), controller.signal)
+          if (reply.kind === 'json' || reply.kind === 'binary') {
+            const responseCap = reply.kind === 'binary' ? MOBILE_ONE_LIMITS.maxCoverAssetBytes : MOBILE_API_RESPONSE_MAX_BYTES
+            if (reply.body.byteLength > responseCap) throw serviceFailure(503, 'BUSY')
+            if (reply.beforeSend) {
+              try {
+                await withAbort(reply.beforeSend(), controller.signal)
+              } catch (err) {
+                if (closed || controller.signal.aborted || response.destroyed) throw serviceFailure(503, 'BUSY')
+                const preSendError = options.mousaOne.encodePreSendError?.(err)
+                if (preSendError) {
+                  await output(response, preSendError, false)
+                  return
+                }
+                throw err
+              }
+            }
+            if (closed || controller.signal.aborted || response.destroyed) throw serviceFailure(503, 'BUSY')
+            await output(response, reply, canReuseMobileHttp(request, bodyConsumed, controller.signal))
+            successfulResponse = reply.status >= 200 && reply.status < 300 && response.writableFinished
+            return
+          }
+          // 独立原件流式直传通道：不经 2 MiB JSON 限制、不占 8 槽播放池、不吃 60s 播放票据超时。
+          let idleTimer: ReturnType<typeof setTimeout> | undefined
+          const resetIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer)
+            idleTimer = setTimeout(() => { cancel(); response.destroy() }, 60_000)
+          }
+          try {
+            if (closed || controller.signal.aborted || response.destroyed) { reply.release(); return }
+            resetIdle()
+            response.setTimeout(0)
+            response.writeHead(reply.status, [
+              ...reply.headers.flatMap(([name, value]) => [name, value]),
+              'Connection', 'close',
+              'X-Content-Type-Options', 'nosniff',
+            ])
+            for await (const chunk of reply.chunks) {
+              if (closed || controller.signal.aborted || response.destroyed) break
+              resetIdle()
+              if (!response.write(chunk)) {
+                await new Promise<void>((resolve, reject) => {
+                  const onDrain = () => { cleanup(); resolve() }
+                  const onAbort = () => { cleanup(); reject(serviceFailure(503, 'BUSY')) }
+                  const cleanup = () => {
+                    response.removeListener('drain', onDrain)
+                    response.removeListener('close', onAbort)
+                    response.removeListener('error', onAbort)
+                    controller.signal.removeEventListener('abort', onAbort)
+                  }
+                  response.once('drain', onDrain)
+                  response.once('close', onAbort)
+                  response.once('error', onAbort)
+                  controller.signal.addEventListener('abort', onAbort, { once: true })
+                })
+              }
+            }
+            if (!closed && !controller.signal.aborted && !response.destroyed) {
+              await new Promise<void>((resolve) => {
+                const done = () => { response.removeListener('finish', done); response.removeListener('close', done); resolve() }
+                response.once('finish', done); response.once('close', done)
+                response.end()
+              })
+              successfulResponse = response.writableFinished
+            }
+          } catch {
+            if (!response.destroyed) response.destroy()
+          } finally {
+            if (idleTimer) clearTimeout(idleTimer)
+            reply.release()
+          }
+          return
+        }
         const resolved = resolveMobileOperation(request.method ?? '', target.path.slice(1).split('/'))
         if (!resolved.ok || !operationSet.has(resolved.value)) throw serviceFailure(404, 'INVALID_REQUEST')
         const operation = resolved.value as Mobile001Operation | Mobile002Operation | Mobile003Operation | MobileContentOperation
@@ -657,7 +756,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           aborted: controller.signal.aborted, headersSent: response.headersSent, writableFinished: response.writableFinished,
         }))
         clearTimeout(deadline); active.delete(controller)
-        controls.delete(controller); playbackControls.delete(controller); media.delete(controller); artwork.delete(controller)
+        controls.delete(controller); playbackControls.delete(controller); media.delete(controller); artwork.delete(controller); oneOriginals.delete(controller)
         request.removeListener('aborted', cancel); response.removeListener('close', peerClose)
         options.preparationProbe?.finish(capabilityContext, { failed: rangeFailed, finished: response.writableFinished,
           httpStatus: response.headersSent ? response.statusCode : null })

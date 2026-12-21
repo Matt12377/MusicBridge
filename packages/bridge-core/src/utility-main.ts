@@ -1034,6 +1034,9 @@ async function dispatch(
     case 'playback.applyListeningQueue':
       if (!runtime.applyListeningQueue) throw new BridgeError('BAD_REQUEST', '家庭队列尚未就绪', { httpStatus: 409 });
       return runtime.applyListeningQueue(request.payload as import('@music-bridge/contracts').MBListeningQueueRequest);
+    case 'playback.playTempRelay':
+      if (!runtime.playbackPlayTempRelay) throw new BridgeError('BAD_REQUEST', '临时接力播放通道尚未就绪', { httpStatus: 503 });
+      return runtime.playbackPlayTempRelay(request.payload as import('@music-bridge/contracts').IpcCommandPayloads['playback.playTempRelay']);
     case 'playback.queueLocalEdition':
       if(!runtime.playbackQueueLocalEdition)throw new BridgeError('BAD_REQUEST','发行队列尚未就绪',{httpStatus:409});return runtime.playbackQueueLocalEdition(request.payload as import('@music-bridge/contracts').MBEditionQueueRequest);
     case 'playback.playQueueIndex':

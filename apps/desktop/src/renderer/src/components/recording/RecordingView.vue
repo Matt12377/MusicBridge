@@ -24,6 +24,8 @@ import { moveWorkbenchGroup, pruneRulesAfterTrackRemoval, type WorkbenchMove } f
 import { projectWorkbenchSegment, releaseWorkbenchDistribution } from './recording-workbench-projection.js'
 import { createRecordingWorkspaceController } from './recording-workspace-controller.js'
 import type { RecordingPhysicalSelection, RecordingReservationNavigation } from '../collection/collection-recording-navigation'
+import type { MousaOneDesktopRecordingDraftSummary } from '../../../../shared/mousa-one-desktop'
+import TapeCollectionMatcherPanel from './TapeCollectionMatcherPanel.vue'
 const props = withDefaults(defineProps<{ reloadRequired?: boolean; initialPhysical?: RecordingPhysicalSelection; reservationNavigation?: RecordingReservationNavigation }>(), { reloadRequired: false })
 const emit = defineEmits<{ 'open-collection': [physicalId?: string]; 'initial-physical-consumed': []; 'reservation-navigation-consumed': []; 'reload-required': []; 'studio-activity': [active: boolean] }>()
 type RecordingPage = 'my-work' | 'workbench' | 'source' | 'media' | 'versions' | 'logic' | 'prepared' | 'assets' | 'plan' | 'archive' | 'backup'
@@ -182,7 +184,16 @@ async function refreshAfterClose(opener?: HTMLElement, fallback?: () => HTMLElem
     }
   } finally { cleanup() }
 }
-function openMediaPlanning(planId?: string): void { if (dirty.value) { discarding.value = true; return }; mediaOpener = activeTrigger(); initialMediaPlanId.value = planId ?? workspaceState.value.selection.planId ?? ''; initialMediaSplitAfter.value = splitDirty.value ? workbenchSpec.value.splitAfter : undefined; initialMediaSpec.value = splitDirty.value ? cloneWorkbenchSpec() : undefined; mediaPlanning.value = true; recordPage('media') }
+function openMediaPlanning(planId?: string): void {
+  if (dirty.value) { discarding.value = true; return }
+  mediaOpener = activeTrigger()
+  initialMediaPlanId.value = planId ?? workspaceState.value.selection.planId ?? ''
+  const useWorkbenchSpec = splitDirty.value || Boolean(!workflowState.value.selection.planId && draft.value?.tapeIntent)
+  initialMediaSplitAfter.value = useWorkbenchSpec ? workbenchSpec.value.splitAfter : undefined
+  initialMediaSpec.value = useWorkbenchSpec ? cloneWorkbenchSpec() : undefined
+  mediaPlanning.value = true
+  recordPage('media')
+}
 function openMasterVersions(planId?: string): void { if (dirty.value || splitDirty.value) return; versionsOpener = activeTrigger(); initialVersionPlanId.value = planId ?? workspaceState.value.selection.planId ?? ''; masterVersions.value = true; recordPage('versions') }
 function selectedPlanContext(): RecordingPlanContext | undefined { const selection = workflowState.value.selection; return selection.layoutId && selection.path ? { layoutId: selection.layoutId, mode: selection.path === 'direct' ? 'direct' : 'prepared-reference', ...(selection.preparedId ? { preparedId: selection.preparedId } : {}) } : undefined }
 async function openExecution(context?: { layoutId: string; mode: ExecutionMode; preparedId?: string }): Promise<void> { if (dirty.value || splitDirty.value) return; const selected = context?.layoutId ? context : selectedPlanContext(); if (!selected) { notice.value = '请先明确选择本次冻结布局与制作路径。'; return }; const opener = activeTrigger(); if (!await confirmCurrentWorkspaceSelection('执行资产')) return; executionOpener = opener; initialExecutionContext.value = selected; execution.value = true; recordPage('assets') }
@@ -281,15 +292,21 @@ function sideMeter(name: string): { percent: number; state: 'ok' | 'warn' | 'ove
   const tracksList = sideGroup?.tracks ?? []
   const musicMs = tracksList.reduce((sum, t) => sum + (trackDuration(t) ?? 0), 0)
   const gapMs = Math.max(0, tracksList.length - 1) * (workbenchSpec.value.defaultGapMs || 0)
+  const edgeMs = (workbenchSpec.value.leadInMs || 0) + (workbenchSpec.value.tailMs || 0)
   const plannedSideMs = planEstimateCurrent.value ? selectedPlan.value?.layout.sides.find(s => s.name === name)?.durationMs : undefined
-  const usedMs = plannedSideMs ?? (musicMs + gapMs)
+  const usedMs = plannedSideMs ?? (tracksList.length > 0 ? musicMs + gapMs + edgeMs : 0)
   const copy = selectedPlan.value?.reservation ? reservedCopy.value : intendedCopy.value
-  const lengthMinutes = copy?.lengthMinutes ?? (workbenchSpec.value.format === 'dat' ? 60 : 60)
+  const intentLength = draft.value?.tapeIntent?.effectiveTapeLengthMinutes ?? null
+  const lengthMinutes = copy?.lengthMinutes ?? intentLength ?? (workbenchSpec.value.format === 'dat' ? 60 : 60)
   const capacityMs = lengthMinutes * 60_000 / (workbenchSpec.value.format === 'cassette' ? 2 : 1)
   const rawPct = capacityMs > 0 ? Math.round((usedMs / capacityMs) * 100) : 0
   const percent = Math.min(100, Math.max(0, rawPct))
   const state: 'ok' | 'warn' | 'over' = rawPct > 100 ? 'over' : rawPct >= 90 ? 'warn' : 'ok'
-  const refTag = copy?.lengthMinutes ? `C${copy.lengthMinutes}` : workbenchSpec.value.format === 'dat' ? '参考 60m' : '参考 C60 半面'
+  const refTag = copy?.lengthMinutes
+    ? (workbenchSpec.value.format === 'dat' ? `DAT ${copy.lengthMinutes}m` : `C${copy.lengthMinutes}`)
+    : intentLength
+      ? (workbenchSpec.value.format === 'dat' ? `配带意图 DAT ${intentLength}m` : `配带意图 C${intentLength} 半面`)
+      : workbenchSpec.value.format === 'dat' ? '参考 60m' : '参考 C60 半面'
   return { percent, state, label: `${duration(usedMs)} / ${duration(capacityMs)}（${refTag} · ${rawPct}%）` }
 }
 function physicalDescription(id: string): string {
@@ -334,7 +351,28 @@ async function open(id: string, fromReservationNavigation = false): Promise<void
     if (alive && token === generation) {
       draft.value = result; title.value = result.title; programType.value = result.programType; trackIds.value = result.tracks.map(t => t.id); page.value = 'workbench'; moveError.value = ''
       confirmedSaveNeedsRefresh.value = false
-      workbenchSpec.value = { format: 'cassette', splitAfter: Math.max(1, Math.ceil(result.tracks.length / 2)), leadInMs: 0, tailMs: 0, defaultGapMs: result.programType === 'compilation' ? 5000 : 0, rules: [], compatibility: { confirmed: false, cassetteTypes: [], dat: false } }
+      const intent = result.tapeIntent
+      workbenchSpec.value = intent
+        ? {
+            format: intent.format,
+            splitAfter: intent.format === 'dat'
+              ? 0
+              : Math.min(result.tracks.length, Math.max(1, intent.splitAfter ?? Math.ceil(result.tracks.length / 2))),
+            leadInMs: intent.leadInMs,
+            tailMs: intent.tailMs,
+            defaultGapMs: intent.defaultGapMs,
+            rules: [],
+            compatibility: { confirmed: false, cassetteTypes: [], dat: false },
+          }
+        : {
+            format: 'cassette',
+            splitAfter: Math.max(1, Math.ceil(result.tracks.length / 2)),
+            leadInMs: 0,
+            tailMs: 0,
+            defaultGapMs: result.programType === 'compilation' ? 5000 : 0,
+            rules: [],
+            compatibility: { confirmed: false, cassetteTypes: [], dat: false },
+          }
       workflow.setDraft(result)
       await Promise.all([workflow.refresh(), workspace.open(result)])
       if (!alive || token !== generation) return
@@ -517,7 +555,19 @@ async function nextAction(action: RecordingNextAction): Promise<void> {
 function sourceLabel(id: string): string {
   if (workflowState.value.status !== 'ready') return workflowState.value.status === 'error' ? '源状态读取失败' : '源状态尚未读取完成'
   const binding = sourceBindings.value.get(id)
-  if (!binding) return '仅有音乐引用 · 未绑定文件'
+  if (!binding) {
+    const track = draft.value?.tracks.find(item => item.id === id)
+    if (track?.source === 'local') {
+      const status = track.sourceIdentity?.sourceStatus
+      if (status === 'version_mismatch') return '本地曲目引用（版本已变化 · 待工作台核实锁源）'
+      if (status === 'source_unavailable') return '本地曲目引用（原件待找回 · 未锁源）'
+      return '本地曲目引用 · 待工作台核对并锁源'
+    }
+    if (track?.source === 'netease' || track?.sourceIdentity?.sourceStatus === 'online_only') {
+      return '在线曲目引用 · 无本地原件（需替换并锁源）'
+    }
+    return '仅有音乐引用 · 未绑定文件'
+  }
   if (binding.availability === 'SOURCE_ROOT_OFFLINE') return '源目录离线 · 绑定仍保留'
   if (binding.availability === 'CONTENT_CHANGED') return '文件内容已变化 · 锁定失效'
   if (binding.availability === 'MISSING') return '源文件缺失 · 不自动换同名文件'
@@ -597,7 +647,60 @@ async function play(trackId: string): Promise<void> {
     await api.playRoonTrack(current.reference, zone.zoneId)
   } catch { if (alive) error.value = '试听未能启动，请检查 Roon 和播放设备；没有开始正式录音。' }
 }
-onMounted(() => { mounted = true; if (!reloadRequired.value) { if (pendingReservationNavigation.value) void openReservationNavigation(pendingReservationNavigation.value); else void list() } })
+const oneDrafts = shallowRef<MousaOneDesktopRecordingDraftSummary[]>([])
+const oneDraftBusyId = ref<string | null>(null)
+const oneDraftNotice = ref('')
+const tapeMatcherOpen = ref(false)
+function formatDraftTapeLength(item: MousaOneDesktopRecordingDraftSummary): string {
+  if (item.format === 'dat') {
+    return item.tapeLengthMinutes !== null ? `DAT ${item.tapeLengthMinutes}m` : 'DAT 待定'
+  }
+  if (item.tapeLengthMinutes !== null) {
+    return `C${item.tapeLengthMinutes}`
+  }
+  if (typeof item.recommendedTapeLengthMinutes === 'number') {
+    return `待定 · 建议 C${item.recommendedTapeLengthMinutes}`
+  }
+  return '待定带长'
+}
+async function onTapeMatcherOpenWorkbench(macMasterDraftId: string): Promise<void> {
+  tapeMatcherOpen.value = false
+  await Promise.all([list(), refreshOneDrafts()])
+  await open(macMasterDraftId)
+}
+async function refreshOneDrafts(): Promise<void> {
+  const bridge = window.mousaOne
+  if (!bridge || typeof bridge.listRecordingDrafts !== 'function') return
+  try {
+    const res = await bridge.listRecordingDrafts()
+    // listRecordingDrafts already scopes to Mac standalone drafts when One sync is disabled!
+    if (alive) oneDrafts.value = res.items
+  } catch { /* silent when unavailable */ }
+}
+async function confirmOneDraft(item: MousaOneDesktopRecordingDraftSummary): Promise<void> {
+  const bridge = window.mousaOne
+  if (!bridge || oneDraftBusyId.value) return
+  if (item.macMasterDraftId) {
+    await open(item.macMasterDraftId)
+    return
+  }
+  oneDraftBusyId.value = item.draftId
+  oneDraftNotice.value = ''
+  try {
+    const res = await bridge.confirmDraftToWorkbench({ draftId: item.draftId, userConfirmed: true })
+    if (!alive) return
+    await Promise.all([list(), refreshOneDrafts()])
+    oneDraftNotice.value = res.alreadyImported
+      ? `已关联 Mac 工作台草稿（共 ${res.trackCount} 首），请人工复核分面与音源后再决定是否录音。`
+      : `已人工确认导入「${item.title}」（共 ${res.trackCount} 首）到 Mac 录音工作台，未启动任何录音硬件。`
+    await open(res.macMasterDraftId)
+  } catch (err) {
+    if (alive) oneDraftNotice.value = err instanceof Error ? err.message : '导入 Mousa One 草稿失败，请稍后重试。'
+  } finally {
+    if (alive) oneDraftBusyId.value = null
+  }
+}
+onMounted(() => { mounted = true; if (!reloadRequired.value) { if (pendingReservationNavigation.value) void openReservationNavigation(pendingReservationNavigation.value); else { void list(); void refreshOneDrafts() } } })
 onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationNavigationGeneration; workflow.dispose(); workspace.dispose(); for (const cleanup of focusCleanups) cleanup() })
 </script>
 
@@ -659,8 +762,19 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
         <div v-if="pendingPhysicalIntent" class="physical-intent" role="status"><strong>已从实物收藏带入 {{ pendingPhysicalIntent.physicalId }}</strong><p>这只是本次想用的磁带；请先选一份制作，再核对实时库存、分面容量并明确预留。</p><button type="button" @click="cancelPhysicalIntent">取消本次选盘意图</button></div>
         <div class="page-intro studio-cover">
           <div><h3 id="my-work-title">制作一盘磁带</h3><p>选一张专辑，或把喜欢的曲目编成自己的 A、B 面。</p></div>
-          <button class="recording-primary" data-recording-return-focus="picker-new" type="button" :disabled="blocked" @click="openPicker"><span aria-hidden="true">＋</span> 新建制作</button>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" :disabled="blocked" @click="tapeMatcherOpen = !tapeMatcherOpen">
+              {{ tapeMatcherOpen ? '收起配带面板' : '精选集匹配「我的磁带」' }}
+            </button>
+            <button class="recording-primary" data-recording-return-focus="picker-new" type="button" :disabled="blocked" @click="openPicker"><span aria-hidden="true">＋</span> 新建制作</button>
+          </div>
         </div>
+        <TapeCollectionMatcherPanel
+          v-if="tapeMatcherOpen"
+          @close="tapeMatcherOpen = false"
+          @draft-created="void refreshOneDrafts()"
+          @open-workbench-draft="onTapeMatcherOpenWorkbench"
+        />
         <RecordingStudioOnboarding
           :has-drafts="Boolean(catalog?.items.length)"
           :disabled="blocked"
@@ -668,6 +782,26 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
           @open-direct-deck="openStudioTool('direct-deck')"
           @open-calibration="openStudioTool('calibration')"
         />
+        <div v-if="oneDrafts.length" class="one-drafts-inbox" style="margin: 16px 0; padding: 14px 16px; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; background: rgba(255,255,255,0.03);">
+          <div class="draft-list-heading" style="margin-top: 0;"><h3>配带与送录草稿</h3><span>{{ oneDrafts.length }} 份 · 仅人工确认后导入，绝不自动起录或预留库存</span></div>
+          <p v-if="oneDraftNotice" role="status" class="estimate-note">{{ oneDraftNotice }}</p>
+          <div class="draft-grid">
+            <div v-for="item in oneDrafts" :key="item.draftId" class="draft-card" style="cursor: default; display: flex; flex-direction: column; gap: 6px; text-align: left;">
+              <strong>{{ item.title }}</strong>
+              <span>{{ item.origin === 'mac_standalone' ? '本机配带' : 'Mousa One' }} · {{ formatDraftTapeLength(item) }} · {{ item.trackCount }} 首 · {{ duration(item.totalMusicMs) }}</span>
+              <small v-if="item.preferredModelLabel">偏好磁带：{{ item.preferredModelLabel }}</small>
+              <small v-if="item.trackCount > 100">共 {{ item.trackCount }} 首，超出单次导入上限（100 首），请先调整后再导入</small>
+              <small v-else>{{ item.fit === 'overflow' ? '按当前曲序超出带长，请调整曲目或带长后导入' : item.issueCount > 0 ? `含 ${item.issueCount} 项源提示，导入后请在工作台核对` : '分面预排通过，等待人工确认导入' }}</small>
+              <button
+                type="button"
+                class="recording-primary"
+                style="margin-top: 4px; align-self: flex-start;"
+                :disabled="blocked || oneDraftBusyId === item.draftId || (!item.macMasterDraftId && (item.fit === 'overflow' || item.trackCount > 100))"
+                @click="confirmOneDraft(item)"
+              >{{ item.macMasterDraftId ? '在工作台打开 →' : oneDraftBusyId === item.draftId ? '正在导入…' : '人工确认导入工作台' }}</button>
+            </div>
+          </div>
+        </div>
         <div class="draft-list-heading"><h3>我的制作</h3><span v-if="catalog">{{ catalog.total }} 份草稿</span></div>
         <p v-if="loading" role="status">正在读取已保存的制作…</p>
         <div v-if="catalog?.items.length" class="draft-grid">
@@ -701,6 +835,19 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
               <div class="section-heading"><div><h4 id="music-sides-title">音乐与 {{ workbenchSpec.format === 'dat' ? '连续节目' : 'A/B 分面' }}</h4><p>调整曲序或移动分面，连播曲目会一起移动。</p></div><button data-recording-return-focus="picker-add" type="button" :disabled="blocked || dirty || !!workbenchSpec.distribution" @click="openPicker">添加音乐</button></div>
               <fieldset :disabled="blocked" class="draft-fields"><legend class="sr-only">编辑制作信息</legend><label>制作标题<input v-model="title" maxlength="240" required></label><label>节目类型<select v-model="programType"><option v-for="(label, value) in types" :key="value" :value="value">{{ label }}</option></select></label></fieldset>
               <p class="estimate-note">{{ programDurationLabel }}</p>
+              <div v-if="draft.tapeIntent" class="workspace-message" role="status" data-testid="tape-intent-banner">
+                <strong>配带预排意图（估算，非冻结实录方案）</strong>
+                <p>
+                  来源：{{ draft.tapeIntent.origin === 'mac_standalone' ? '本机精选集配带' : 'Mousa One 送录' }}
+                  · 带长：{{ draft.tapeIntent.lengthSelectionMode === 'auto_suggest'
+                    ? (draft.tapeIntent.effectiveTapeLengthMinutes !== null ? `自动建议 C${draft.tapeIntent.effectiveTapeLengthMinutes}` : '待定')
+                    : (draft.tapeIntent.effectiveTapeLengthMinutes !== null ? `指定 C${draft.tapeIntent.effectiveTapeLengthMinutes}` : '待定') }}
+                  · 翻面：{{ draft.tapeIntent.format === 'dat' ? '连续节目' : `第 ${draft.tapeIntent.splitAfter ?? '—'} 首后（${draft.tapeIntent.splitMode === 'explicit' ? '手动指定' : '自动分面'}）` }}
+                  · 间隔 {{ Math.round(draft.tapeIntent.defaultGapMs / 1000) }}s（片头 {{ Math.round(draft.tapeIntent.leadInMs / 1000) }}s / 片尾 {{ Math.round(draft.tapeIntent.tailMs / 1000) }}s）
+                  <template v-if="draft.tapeIntent.recommendedModel"> · 建议型号：{{ draft.tapeIntent.recommendedModel.brand }} {{ draft.tapeIntent.recommendedModel.name }}</template>
+                </p>
+                <small>已保留原曲序与版本三元组；音源仍需在工作台逐曲核对与锁定，未预留实物磁带、未生成冻结实录方案。</small>
+              </div>
               <div v-if="workbenchSpec.distribution" class="workbench-distribution" role="status">
                 <p v-if="workbenchProjection.invalid">旧分盘曲序与当前完整母版已不一致；下方展示完整母版，不把旧盘内容或容量当成当前事实。</p>
                 <p v-else>当前只展示第 {{ (workbenchProjection.segmentIndex ?? 0) + 1 }} / {{ workbenchProjection.segmentCount }} 盘的 {{ workbenchProjection.trackIds.length }} 首；完整母版共 {{ tracks.length }} 首。旧组、其他盘、预留与冻结历史均未改变。</p>
@@ -754,7 +901,22 @@ onUnmounted(() => { mounted = false; alive = false; ++generation; ++reservationN
       <section v-else class="recording-subpage" aria-label="制作子页面">
         <div class="subpage-return"><strong>{{ draft ? '制作工作台 / 当前步骤' : '录音 / 当前步骤' }}</strong><span v-if="draft">{{ draft.title }}</span></div>
         <SourceEvidencePanel v-if="draft && page === 'source' && sourceTrackId" :draft-id="draft.id" :draft-revision="draft.revision" :track-id="sourceTrackId" :title="draft.tracks.find(t => t.id === sourceTrackId)?.metadata.title ?? '曲目'" inline @close="closeSources" />
-        <MediaPlanningPanel ref="mediaPanel" v-if="draft && page === 'media' && mediaPlanning" :draft="draft" :initial-plan-id="initialMediaPlanId" :initial-split-after="initialMediaSplitAfter" :initial-spec="initialMediaSpec" :initial-physical-id="currentPhysicalId" inline @changed="mediaChanged" @selected="mediaSelected" @close="closeMediaPlanning" />
+        <MediaPlanningPanel
+          ref="mediaPanel"
+          v-if="draft && page === 'media' && mediaPlanning"
+          :draft="draft"
+          :initial-plan-id="initialMediaPlanId"
+          :initial-split-after="initialMediaSplitAfter"
+          :initial-spec="initialMediaSpec"
+          :initial-physical-id="currentPhysicalId"
+          :initial-preferred-model-id="draft.tapeIntent?.preferredCollection?.modelId ?? draft.tapeIntent?.recommendedModel?.modelId ?? undefined"
+          :initial-preferred-sku-id="draft.tapeIntent?.preferredCollection?.skuId ?? draft.tapeIntent?.recommendedModel?.skuId ?? undefined"
+          :initial-preferred-packaging="draft.tapeIntent?.preferredCollection?.packaging ?? (draft.tapeIntent?.recommendedModel?.packaging !== 'unknown' ? draft.tapeIntent?.recommendedModel?.packaging : undefined) ?? undefined"
+          inline
+          @changed="mediaChanged"
+          @selected="mediaSelected"
+          @close="closeMediaPlanning"
+        />
         <MasterVersionsPanel v-if="draft && page === 'versions' && masterVersions" :draft="draft" :initial-plan-id="initialVersionPlanId" inline @close="closeMasterVersions" @prepare="openPreparation" />
         <PreparationPanel v-if="draft && page === 'logic' && preparation" :draft="draft" :initial-layout-id="preparationLayoutId" inline @close="closePreparation" @import-render="openPrepared" />
         <PreparedPanel v-if="draft && page === 'prepared' && prepared" :draft="draft" :initial-preparation-id="preparedId" inline @close="closePrepared" />

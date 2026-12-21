@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { isCollectionId, isDraftText, isDraftProgramType, isDraftTrackMetadata, isMasterDraft, isMasterDraftResult, isUpdateMasterDraftRequest,
-  type DraftTrackMetadata, type DraftProgramType, type MasterDraftTrack, type MasterDraft, type MasterDraftSummary, type MasterDraftResult, type UpdateMasterDraftRequest, type Page, type PageRequest } from '@music-bridge/contracts';
+import {
+  isCollectionId, isDraftText, isDraftProgramType, isDraftTrackMetadata, isMasterDraft, isMasterDraftResult,
+  isMasterDraftTapeIntent, isMasterDraftTrackSourceIdentity, isUpdateMasterDraftRequest,
+  type DraftTrackMetadata, type DraftProgramType, type MasterDraftTrack, type MasterDraftTrackSource,
+  type MasterDraftTrackSourceIdentity, type MasterDraftTapeIntent, type MasterDraft, type MasterDraftSummary,
+  type MasterDraftResult, type UpdateMasterDraftRequest, type Page, type PageRequest,
+} from '@music-bridge/contracts';
 
 export const masterDraftsMigration = `
 CREATE TABLE master_drafts (id TEXT PRIMARY KEY, data TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), updated_at TEXT NOT NULL) STRICT;
@@ -10,7 +15,21 @@ CREATE TRIGGER drafts_ledger_no_update BEFORE UPDATE ON master_drafts_ledger BEG
 CREATE TRIGGER drafts_ledger_no_delete BEFORE DELETE ON master_drafts_ledger BEGIN SELECT RAISE(ABORT,'immutable ledger'); END;
 PRAGMA user_version=5;
 `;
-export interface AppendDraftCommit { commandId: string; fingerprint: string; draftId?: string; expectedRevision?: number; title?: string; programType?: DraftProgramType; metadata: readonly DraftTrackMetadata[] }
+export interface AppendDraftCommit {
+  commandId: string;
+  fingerprint: string;
+  draftId?: string;
+  expectedRevision?: number;
+  title?: string;
+  programType?: DraftProgramType;
+  metadata: readonly DraftTrackMetadata[];
+  /** Optional per-track source kind (defaults to 'roon' for legacy callers). */
+  trackSources?: readonly MasterDraftTrackSource[];
+  /** Optional per-track source identity triple & verification status for non-Roon imports. */
+  sourceIdentities?: readonly (MasterDraftTrackSourceIdentity | undefined)[];
+  /** Optional preserved tape-matching intent (split, gap, leadIn/tail, length & model preference — estimate only). */
+  tapeIntent?: MasterDraftTapeIntent;
+}
 export interface MasterDraftsRepository {
   list(page: PageRequest): Page<MasterDraftSummary>;
   detail(id: string): MasterDraft;
@@ -19,9 +38,26 @@ export interface MasterDraftsRepository {
   update(request: UpdateMasterDraftRequest, fingerprint: string): MasterDraftResult;
 }
 interface Access { read<T>(fn: (db: DatabaseSync) => T): T; conflict(message: string): never; unavailable(): never; beforeCommit?: (action: string) => void }
-interface DraftData { title: string; programType: DraftProgramType; tracks: readonly MasterDraftTrack[] }
+interface DraftData { title: string; programType: DraftProgramType; tracks: readonly MasterDraftTrack[]; tapeIntent?: MasterDraftTapeIntent }
 function estimated(data: DraftData): number | undefined {
   if (data.tracks.some(t => t.metadata.durationMs === undefined)) return undefined;
+  if (data.tapeIntent) {
+    const intent = data.tapeIntent;
+    const parts = intent.format === 'dat'
+      ? [data.tracks]
+      : (() => {
+          const split = Math.min(data.tracks.length, Math.max(0, intent.splitAfter ?? Math.ceil(data.tracks.length / 2)));
+          return [data.tracks.slice(0, split), data.tracks.slice(split)];
+        })();
+    let total = 0;
+    for (const sideTracks of parts) {
+      if (sideTracks.length === 0) continue;
+      const music = sideTracks.reduce((sum, t) => sum + t.metadata.durationMs!, 0);
+      const gaps = Math.max(0, sideTracks.length - 1) * intent.defaultGapMs;
+      total += intent.leadInMs + music + gaps + intent.tailMs;
+    }
+    return total;
+  }
   return data.tracks.reduce((total, t) => total + t.metadata.durationMs!, 0) + (data.programType === 'compilation' ? Math.max(0, data.tracks.length - 1) * 5000 : 0);
 }
 export function createMasterDraftsRepository({ read, conflict, unavailable, beforeCommit }: Access): MasterDraftsRepository {
@@ -70,16 +106,35 @@ export function createMasterDraftsRepository({ read, conflict, unavailable, befo
     append(request) {
       return transaction(request.commandId, request.fingerprint, 'append-draft-tracks', db => {
         if (!Array.isArray(request.metadata) || request.metadata.length < 1 || request.metadata.length > 100 || !request.metadata.every(isDraftTrackMetadata)) return conflict('选曲元数据无效或超出上限。');
-        const tracks = request.metadata.map(metadata => ({ id: randomUUID(), source: 'roon' as const, metadata }));
+        if (request.tapeIntent !== undefined && !isMasterDraftTapeIntent(request.tapeIntent)) return conflict('配带意图参数无效。');
+        const tracks: MasterDraftTrack[] = request.metadata.map((metadata, index) => {
+          const source = request.trackSources?.[index] ?? 'roon';
+          if (source !== 'roon' && source !== 'local' && source !== 'netease') return conflict('曲目来源类型无效。');
+          const sourceIdentity = request.sourceIdentities?.[index];
+          if (sourceIdentity !== undefined && !isMasterDraftTrackSourceIdentity(sourceIdentity)) return conflict('曲目源身份参数无效。');
+          return {
+            id: randomUUID(),
+            source,
+            metadata,
+            ...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+          };
+        });
         const id = request.draftId ?? randomUUID();
         if (request.draftId) {
           const current = detail(db, id);
           if (current.revision !== request.expectedRevision) return conflict('草稿已改变，请刷新后重新确认选曲。');
           if (current.tracks.length + tracks.length > 200) return conflict('一个草稿最多包含 200 首曲目。');
-          write(db, id, { title: current.title, programType: current.programType, tracks: [...current.tracks, ...tracks] });
+          const nextTapeIntent = request.tapeIntent ?? current.tapeIntent;
+          write(db, id, { title: current.title, programType: current.programType, tracks: [...current.tracks, ...tracks], ...(nextTapeIntent ? { tapeIntent: nextTapeIntent } : {}) });
         } else {
           if (!isDraftText(request.title) || !isDraftProgramType(request.programType) || request.expectedRevision !== undefined) return conflict('新草稿需要有效标题和节目类型。');
-          db.prepare('INSERT INTO master_drafts VALUES (?,?,1,?)').run(id, JSON.stringify({ title: request.title, programType: request.programType, tracks }), new Date().toISOString());
+          const payload: DraftData = {
+            title: request.title,
+            programType: request.programType,
+            tracks,
+            ...(request.tapeIntent ? { tapeIntent: request.tapeIntent } : {}),
+          };
+          db.prepare('INSERT INTO master_drafts VALUES (?,?,1,?)').run(id, JSON.stringify(payload), new Date().toISOString());
           detail(db, id);
         }
         return { draftId: id, trackIds: tracks.map(track => track.id) };
@@ -91,7 +146,13 @@ export function createMasterDraftsRepository({ read, conflict, unavailable, befo
         const current = detail(db, request.draftId);
         if (current.revision !== request.expectedRevision) return conflict('草稿已改变，请刷新后重新编辑。');
         const tracks = request.trackIds.map(id => { const track = current.tracks.find(t => t.id === id); if (!track) return conflict('只能保留、排序或移除当前草稿已有曲目。'); return track; });
-        write(db, request.draftId, { title: request.title, programType: request.programType, tracks });
+        const nextTapeIntent = current.tapeIntent
+          ? {
+              ...current.tapeIntent,
+              splitAfter: current.tapeIntent.splitAfter !== null ? Math.min(current.tapeIntent.splitAfter, tracks.length) : null,
+            }
+          : undefined;
+        write(db, request.draftId, { title: request.title, programType: request.programType, tracks, ...(nextTapeIntent ? { tapeIntent: nextTapeIntent } : {}) });
         return { draftId: request.draftId, trackIds: request.trackIds };
       });
     },

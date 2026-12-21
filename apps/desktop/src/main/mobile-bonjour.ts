@@ -55,17 +55,17 @@ function capture(input: MobileBonjourAdvertisement): MobileBonjourAdvertisement 
   return Object.freeze({ serverId: input.serverId, host: input.host, port: input.port })
 }
 
-function serviceName(computerName: string): string {
+function serviceName(computerName: string, prefix = 'Mousa'): string {
   const name = computerName.normalize('NFKC').replace(/\.local\.?$/iu, '').replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
-  const points = [...('Mousa ' + (name || 'Mac'))]
+  const points = [...(prefix + ' ' + (name || 'Mac'))]
   while (Buffer.byteLength(points.join(''), 'utf8') > 63) points.pop()
   return points.join('')
 }
 
 /** TXT 是公开发现提示，不含配对码、许可、证书正文或登录资料。 */
-export function buildMobileBonjourArgs(input: MobileBonjourAdvertisement, computerName = hostname()): readonly string[] {
+export function buildMobileBonjourArgs(input: MobileBonjourAdvertisement, computerName = hostname(), serviceNamePrefix = 'Mousa'): readonly string[] {
   const value = capture(input)
-  return Object.freeze(['-R', serviceName(computerName), MOBILE_BONJOUR_SERVICE_TYPE, 'local.', String(value.port),
+  return Object.freeze(['-R', serviceName(computerName, serviceNamePrefix), MOBILE_BONJOUR_SERVICE_TYPE, 'local.', String(value.port),
     'v=1', 'id=' + value.serverId, 'host=' + value.host, 'port=' + value.port, 'pairing=srp6a'])
 }
 
@@ -84,6 +84,7 @@ export function createMobileBonjourPublisher(options: {
   spawn?: MobileBonjourSpawn
   localAddresses?: () => readonly string[]
   computerName?: () => string
+  serviceNamePrefix?: string
   publishTimeoutMs?: number
   stopGraceMs?: number
 } = {}) {
@@ -172,7 +173,7 @@ export function createMobileBonjourPublisher(options: {
       try {
         value = capture(input)
         if (!(options.localAddresses?.() ?? readMobileBonjourPrivateIPv4Addresses()).includes(value.host)) throw new MobileBonjourError('LOCAL_HOST_UNAVAILABLE')
-        args = buildMobileBonjourArgs(value, options.computerName?.() ?? hostname())
+        args = buildMobileBonjourArgs(value, options.computerName?.() ?? hostname(), options.serviceNamePrefix)
       } catch (error) { return Promise.reject(error instanceof MobileBonjourError ? error : new MobileBonjourError('PUBLISH_UNAVAILABLE')) }
       const key = JSON.stringify(args)
       if (desiredKey === key && startFlight) return startFlight

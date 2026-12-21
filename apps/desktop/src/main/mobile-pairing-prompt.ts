@@ -64,7 +64,7 @@ export function createMobilePairingPromptCoordinator(options: {
       if (!entry.parent.isVisible()) entry.parent.show()
       options.focusApp?.()
       entry.parent.focus()
-      await show(entry.parent, { type: 'info', title: 'Mousa 配对', message: '在 iPhone 输入验证码',
+      await show(entry.parent, { type: 'info', title: 'Mousa 配对', message: '在移动设备输入验证码',
         detail: entry.deviceName + '\n\n' + entry.code + '\n\n请只在你刚刚发起配对的设备上输入。验证码到期后自动关闭。',
         buttons: ['取消配对'], defaultId: 0, cancelId: 0, noLink: true, signal: entry.controller.signal })
       if (current(entry)) cancel(entry)

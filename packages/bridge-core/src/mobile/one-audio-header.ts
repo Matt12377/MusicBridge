@@ -1,0 +1,550 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import path from 'node:path';
+
+export interface OneAudioHeaderSpecs {
+  readonly sampleRateHz: number | null;
+  readonly bitsPerSample: number | null;
+  readonly channels: number | null;
+  readonly totalFrames: number | null;
+  readonly durationMs: number | null;
+  readonly bitrateKbps: number | null;
+  readonly lossless: boolean;
+  readonly codec?: string | null;
+}
+
+export type OneAudioHeaderProbeResult =
+  | { readonly kind: 'parsed'; readonly header: OneAudioHeaderSpecs }
+  | { readonly kind: 'unsupported_wav_codec'; readonly codec: string; readonly audioFormatTag: number | null }
+  | { readonly kind: 'missing_or_unreadable' }
+  | { readonly kind: 'unparsed' };
+
+const MAX_HEADER_PEEK_BYTES = 8192;
+const MAX_WAV_CHUNK_HOPS = 64;
+
+const WAV_SUBFORMAT_PCM = Buffer.from([
+  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+  0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]);
+const WAV_SUBFORMAT_IEEE_FLOAT = Buffer.from([
+  0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+  0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]);
+
+interface ParsedWavFmt {
+  readonly sampleRateHz: number;
+  readonly channels: number;
+  readonly bitsPerSample: number;
+  readonly blockAlign: number;
+  readonly codec: 'PCM' | 'PCM_FLOAT';
+}
+
+type WavFmtProbeOutcome =
+  | { readonly ok: true; readonly fmt: ParsedWavFmt }
+  | { readonly ok: false; readonly codec: string; readonly audioFormatTag: number | null };
+
+function classifyUnsupportedWavFormatTag(audioFormat: number): string {
+  if (audioFormat === 0x0002 || audioFormat === 0x0011 || audioFormat === 0x0020 || audioFormat === 0x0038 || audioFormat === 0x0040) {
+    return 'ADPCM';
+  }
+  if (audioFormat === 0x0006) return 'ALAW';
+  if (audioFormat === 0x0007) return 'ULAW';
+  if (audioFormat === 0x0031) return 'GSM';
+  if (audioFormat === 0x0050) return 'MPEG';
+  if (audioFormat === 0x0055) return 'MP3';
+  if (audioFormat === 0x00ff || audioFormat === 0x1600 || audioFormat === 0x1602) return 'AAC';
+  if (audioFormat === 0x0160 || audioFormat === 0x0161 || audioFormat === 0x0162 || audioFormat === 0x0163) return 'WMA';
+  return 'UNKNOWN_WAV';
+}
+
+function probeWavFmtChunk(body: Buffer, chunkSize: number): WavFmtProbeOutcome {
+  if (chunkSize < 16 || body.byteLength < 16) {
+    return { ok: false, codec: 'UNKNOWN_WAV', audioFormatTag: null };
+  }
+  const audioFormat = body.readUInt16LE(0);
+  const channels = body.readUInt16LE(2);
+  const sampleRateHz = body.readUInt32LE(4);
+  const blockAlign = body.readUInt16LE(12);
+  const containerBits = body.readUInt16LE(14);
+  if (sampleRateHz <= 0 || channels <= 0 || containerBits <= 0 || blockAlign <= 0) {
+    return { ok: false, codec: 'UNKNOWN_WAV', audioFormatTag: audioFormat };
+  }
+
+  if (audioFormat === 1) {
+    return { ok: true, fmt: { sampleRateHz, channels, bitsPerSample: containerBits, blockAlign, codec: 'PCM' } };
+  }
+  if (audioFormat === 3) {
+    return { ok: true, fmt: { sampleRateHz, channels, bitsPerSample: containerBits, blockAlign, codec: 'PCM_FLOAT' } };
+  }
+  if (audioFormat === 0xfffe) {
+    // WAVE_FORMAT_EXTENSIBLE: must carry 22-byte extension with valid PCM or IEEE Float SubFormat GUID
+    if (chunkSize < 40 || body.byteLength < 40) {
+      return { ok: false, codec: 'UNKNOWN_WAV', audioFormatTag: audioFormat };
+    }
+    const validBits = body.readUInt16LE(18);
+    const subFormat = body.subarray(24, 40);
+    let codec: 'PCM' | 'PCM_FLOAT' | null = null;
+    if (subFormat.equals(WAV_SUBFORMAT_PCM)) codec = 'PCM';
+    else if (subFormat.equals(WAV_SUBFORMAT_IEEE_FLOAT)) codec = 'PCM_FLOAT';
+    else return { ok: false, codec: 'WAVE_EXTENSIBLE_UNKNOWN', audioFormatTag: audioFormat };
+    const effectiveBits = validBits > 0 && validBits <= containerBits ? validBits : containerBits;
+    return { ok: true, fmt: { sampleRateHz, channels, bitsPerSample: effectiveBits, blockAlign, codec } };
+  }
+  // Reject non-PCM compressed or unknown WAV formats (ADPCM, A-law, mu-law, MP3-in-WAV, etc.)
+  return { ok: false, codec: classifyUnsupportedWavFormatTag(audioFormat), audioFormatTag: audioFormat };
+}
+
+function parseWavFmtChunk(body: Buffer, chunkSize: number): ParsedWavFmt | null {
+  const outcome = probeWavFmtChunk(body, chunkSize);
+  return outcome.ok ? outcome.fmt : null;
+}
+
+function finalizeWavSpecs(
+  fmt: ParsedWavFmt | null,
+  dataBytes: bigint | null,
+  dataBodyOffset: bigint | null,
+  fileSize?: number,
+): OneAudioHeaderSpecs | null {
+  if (!fmt) return null;
+  let totalFrames: number | null = null;
+  if (dataBytes !== null && dataBytes > 0n && fmt.blockAlign > 0) {
+    let validDataBytes = true;
+    if (typeof fileSize === 'number' && fileSize > 0 && dataBodyOffset !== null) {
+      // Guard against corrupt/truncated headers claiming larger data than actual file bytes
+      if (dataBodyOffset + dataBytes > BigInt(fileSize)) {
+        validDataBytes = false;
+      }
+    }
+    if (validDataBytes) {
+      const framesBig = dataBytes / BigInt(fmt.blockAlign);
+      if (framesBig > 0n && framesBig <= BigInt(Number.MAX_SAFE_INTEGER)) {
+        totalFrames = Number(framesBig);
+      }
+    }
+  }
+  const durationMs = totalFrames !== null ? Math.round((totalFrames / fmt.sampleRateHz) * 1000) : null;
+  const bitrateKbps = Math.round((fmt.sampleRateHz * fmt.channels * fmt.bitsPerSample) / 1000);
+  return {
+    sampleRateHz: fmt.sampleRateHz,
+    bitsPerSample: fmt.bitsPerSample,
+    channels: fmt.channels,
+    totalFrames,
+    durationMs,
+    bitrateKbps,
+    lossless: true,
+    codec: fmt.codec,
+  };
+}
+
+function parseIeee80Extended(buf: Buffer, offset: number): number | null {
+  if (offset + 10 > buf.byteLength) return null;
+  const expon = ((buf[offset]! & 0x7f) << 8) | buf[offset + 1]!;
+  const hiMant = buf.readUInt32BE(offset + 2);
+  const loMant = buf.readUInt32BE(offset + 6);
+  if (expon === 0 && hiMant === 0 && loMant === 0) return 0;
+  if (expon === 0x7fff) return null;
+  const exp = expon - 16383;
+  const val = hiMant * Math.pow(2, exp - 31) + loMant * Math.pow(2, exp - 63);
+  return Number.isFinite(val) && val > 0 ? Math.round(val) : null;
+}
+
+/**
+ * Pure bounded audio header parser (`<= 8 KiB` prefix) for FLAC, WAV, AIFF, DSF, and MP3.
+ * Never reads or decodes whole audio streams; returns `null` if container signature is missing/invalid.
+ */
+export function parseAudioHeaderBuffer(
+  buf: Buffer,
+  formatHint: string,
+  fileSize?: number,
+): OneAudioHeaderSpecs | null {
+  const hint = formatHint.trim().toUpperCase();
+
+  // 1. FLAC STREAMINFO (mandatory first metadata block, 42 bytes)
+  if (
+    buf.byteLength >= 42 &&
+    buf[0] === 0x66 &&
+    buf[1] === 0x4c &&
+    buf[2] === 0x61 &&
+    buf[3] === 0x43
+  ) {
+    const blockType = buf[4]! & 0x7f;
+    const blockLen = (buf[5]! << 16) | (buf[6]! << 8) | buf[7]!;
+    if (blockType === 0 && blockLen === 34) {
+      const b18 = buf[18]!;
+      const b19 = buf[19]!;
+      const b20 = buf[20]!;
+      const b21 = buf[21]!;
+      const sampleRateHz = (b18 << 12) | (b19 << 4) | (b20 >>> 4);
+      const channels = ((b20 >>> 1) & 0x07) + 1;
+      const bitsPerSample = (((b20 & 0x01) << 4) | (b21 >>> 4)) + 1;
+      const totalSamples = (b21 & 0x0f) * 4_294_967_296 + buf.readUInt32BE(22);
+      if (sampleRateHz > 0 && channels > 0 && bitsPerSample > 0) {
+        const totalFrames = totalSamples > 0 && Number.isSafeInteger(totalSamples) ? totalSamples : null;
+        const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
+        const bitrateKbps =
+          durationMs && durationMs > 0 && typeof fileSize === 'number' && fileSize > 0
+            ? Math.round((fileSize * 8) / durationMs)
+            : null;
+        return { sampleRateHz, bitsPerSample, channels, totalFrames, durationMs, bitrateKbps, lossless: true, codec: 'FLAC' };
+      }
+    }
+    return null;
+  }
+
+  // 2. RIFF / RF64 WAVE (`fmt ` + optional `ds64` + `data` chunk within buffer)
+  if (
+    buf.byteLength >= 12 &&
+    (buf.subarray(0, 4).toString('ascii') === 'RIFF' || buf.subarray(0, 4).toString('ascii') === 'RF64') &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    const isRf64 = buf.subarray(0, 4).toString('ascii') === 'RF64';
+    let offset = 12;
+    let fmt: ParsedWavFmt | null = null;
+    let fmtSeen = false;
+    let rf64DataSize: bigint | null = null;
+    let dataBytes: bigint | null = null;
+    let dataBodyOffset: bigint | null = null;
+    let hops = 0;
+    while (offset + 8 <= buf.byteLength && hops < MAX_WAV_CHUNK_HOPS) {
+      hops++;
+      const chunkId = buf.subarray(offset, offset + 4).toString('ascii');
+      const chunkSize = buf.readUInt32LE(offset + 4);
+      const bodyStart = offset + 8;
+      if (chunkId === 'ds64' && isRf64 && chunkSize >= 28 && bodyStart + 28 <= buf.byteLength) {
+        rf64DataSize = buf.readBigUInt64LE(bodyStart + 8);
+      } else if (chunkId === 'fmt ') {
+        fmtSeen = true;
+        const available = Math.min(chunkSize, buf.byteLength - bodyStart);
+        fmt = parseWavFmtChunk(buf.subarray(bodyStart, bodyStart + available), chunkSize);
+        if (!fmt) return null;
+      } else if (chunkId === 'data') {
+        dataBytes = chunkSize === 0xffffffff && rf64DataSize !== null ? rf64DataSize : BigInt(chunkSize);
+        dataBodyOffset = BigInt(bodyStart);
+        if (fmtSeen) break;
+      }
+      const paddedSize =
+        chunkId === 'data' && chunkSize === 0xffffffff && rf64DataSize !== null
+          ? Number(rf64DataSize + (rf64DataSize & 1n))
+          : chunkSize + (chunkSize & 1);
+      const next = bodyStart + paddedSize;
+      if (!Number.isSafeInteger(next) || next <= offset) break;
+      offset = next;
+    }
+    return finalizeWavSpecs(fmt, dataBytes, dataBodyOffset, fileSize);
+  }
+
+  // 3. FORM AIFF / AIFC (`COMM` chunk)
+  if (
+    buf.byteLength >= 38 &&
+    buf.subarray(0, 4).toString('ascii') === 'FORM' &&
+    (buf.subarray(8, 12).toString('ascii') === 'AIFF' || buf.subarray(8, 12).toString('ascii') === 'AIFC')
+  ) {
+    let offset = 12;
+    while (offset + 8 <= buf.byteLength) {
+      const chunkId = buf.subarray(offset, offset + 4).toString('ascii');
+      const chunkSize = buf.readUInt32BE(offset + 4);
+      const bodyStart = offset + 8;
+      if (chunkId === 'COMM' && chunkSize >= 18 && bodyStart + 18 <= buf.byteLength) {
+        const channels = buf.readUInt16BE(bodyStart);
+        const numSampleFrames = buf.readUInt32BE(bodyStart + 2);
+        const bitsPerSample = buf.readUInt16BE(bodyStart + 6);
+        const sampleRateHz = parseIeee80Extended(buf, bodyStart + 8);
+        if (sampleRateHz && sampleRateHz > 0 && channels > 0 && bitsPerSample > 0) {
+          const totalFrames = numSampleFrames > 0 ? numSampleFrames : null;
+          const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
+          const bitrateKbps = Math.round((sampleRateHz * channels * bitsPerSample) / 1000);
+          return { sampleRateHz, bitsPerSample, channels, totalFrames, durationMs, bitrateKbps, lossless: true, codec: 'FLAC' };
+        }
+        return null;
+      }
+      const next = bodyStart + chunkSize + (chunkSize & 1);
+      if (next <= offset) break;
+      offset = next;
+    }
+    return null;
+  }
+
+  // 4. DSF (`DSD ` + `fmt `)
+  if (
+    buf.byteLength >= 80 &&
+    buf.subarray(0, 4).toString('ascii') === 'DSD ' &&
+    buf.subarray(28, 32).toString('ascii') === 'fmt '
+  ) {
+    const channels = buf.readUInt32LE(52);
+    const sampleRateHz = buf.readUInt32LE(56);
+    const bitsPerSample = buf.readUInt32LE(60);
+    const sampleCount = Number(buf.readBigUInt64LE(64));
+    if (sampleRateHz > 0 && channels > 0 && bitsPerSample > 0) {
+      const totalFrames = sampleCount > 0 && Number.isSafeInteger(sampleCount) ? sampleCount : null;
+      const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
+      return { sampleRateHz, bitsPerSample, channels, totalFrames, durationMs, bitrateKbps: null, lossless: true };
+    }
+    return null;
+  }
+
+  // 5. MP3 (optional ID3v2 prefix skip + MPEG-1/2 Layer III frame header)
+  if (hint === 'MP3' || hint === 'MPEG') {
+    let offset = 0;
+    if (buf.byteLength >= 10 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
+      const tagSize =
+        ((buf[6]! & 0x7f) << 21) |
+        ((buf[7]! & 0x7f) << 14) |
+        ((buf[8]! & 0x7f) << 7) |
+        (buf[9]! & 0x7f);
+      offset = 10 + tagSize;
+    }
+    const srTableV1 = [44100, 48000, 32000];
+    const srTableV2 = [22050, 24000, 16000];
+    const brTableV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    const brTableV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+    const end = Math.min(buf.byteLength - 4, offset + 2048);
+    for (let i = Math.max(0, offset); i <= end; i++) {
+      const b0 = buf[i]!;
+      const b1 = buf[i + 1]!;
+      const b2 = buf[i + 2]!;
+      const b3 = buf[i + 3]!;
+      if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) continue;
+      const versionBits = (b1 >>> 3) & 0x03;
+      const layerBits = (b1 >>> 1) & 0x03;
+      const brIdx = (b2 >>> 4) & 0x0f;
+      const srIdx = (b2 >>> 2) & 0x03;
+      if (versionBits === 1 || layerBits !== 1 || brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+      const sampleRateHz = versionBits === 3 ? srTableV1[srIdx]! : versionBits === 2 ? srTableV2[srIdx]! : srTableV2[srIdx]! / 2;
+      const bitrateKbps = versionBits === 3 ? brTableV1L3[brIdx]! : brTableV2L3[brIdx]!;
+      const channelMode = (b3 >>> 6) & 0x03;
+      const channels = channelMode === 3 ? 1 : 2;
+      const durationMs =
+        bitrateKbps > 0 && typeof fileSize === 'number' && fileSize > offset
+          ? Math.round(((fileSize - offset) * 8) / bitrateKbps)
+          : null;
+      return { sampleRateHz, bitsPerSample: null, channels, totalFrames: null, durationMs, bitrateKbps, lossless: false };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Bounded RIFF/RF64 chunk-skipping WAV parser for files where preceding metadata chunks
+ * (`id3 `, `LIST`, `bext`, `JUNK`, embedded artwork, etc.) push `fmt ` or `data` past 8 KiB.
+ * Reads ONLY 8-byte chunk headers + `fmt `/`ds64` payloads (<= 64 hops, zero audio payload reads).
+ */
+async function readWavHeaderChunkedAsync(handle: FileHandle, fileSize: number): Promise<OneAudioHeaderSpecs | null> {
+  const head = Buffer.allocUnsafe(12);
+  const { bytesRead: headRead } = await handle.read(head, 0, 12, 0);
+  if (headRead < 12) return null;
+  const sig = head.subarray(0, 4).toString('ascii');
+  if ((sig !== 'RIFF' && sig !== 'RF64') || head.subarray(8, 12).toString('ascii') !== 'WAVE') return null;
+  const isRf64 = sig === 'RF64';
+
+  const chunkHdr = Buffer.allocUnsafe(8);
+  let offset = 12;
+  let fmt: ParsedWavFmt | null = null;
+  let fmtSeen = false;
+  let rf64DataSize: bigint | null = null;
+  let dataBytes: bigint | null = null;
+  let dataBodyOffset: bigint | null = null;
+
+  for (let hops = 0; hops < MAX_WAV_CHUNK_HOPS && offset + 8 <= fileSize; hops++) {
+    const { bytesRead } = await handle.read(chunkHdr, 0, 8, offset);
+    if (bytesRead < 8) break;
+    const chunkId = chunkHdr.subarray(0, 4).toString('ascii');
+    const chunkSize = chunkHdr.readUInt32LE(4);
+    const bodyStart = offset + 8;
+
+    if (chunkId === 'ds64' && isRf64 && chunkSize >= 28 && bodyStart + 28 <= fileSize) {
+      const ds64Buf = Buffer.allocUnsafe(28);
+      const { bytesRead: r } = await handle.read(ds64Buf, 0, 28, bodyStart);
+      if (r >= 28) rf64DataSize = ds64Buf.readBigUInt64LE(8);
+    } else if (chunkId === 'fmt ') {
+      fmtSeen = true;
+      const toRead = Math.min(chunkSize, 64, Math.max(0, fileSize - bodyStart));
+      if (toRead < 16) return null;
+      const fmtBuf = Buffer.allocUnsafe(toRead);
+      const { bytesRead: r } = await handle.read(fmtBuf, 0, toRead, bodyStart);
+      fmt = parseWavFmtChunk(fmtBuf.subarray(0, r), chunkSize);
+      if (!fmt) return null;
+      if (dataBytes !== null) break;
+    } else if (chunkId === 'data') {
+      dataBytes = chunkSize === 0xffffffff && rf64DataSize !== null ? rf64DataSize : BigInt(chunkSize);
+      dataBodyOffset = BigInt(bodyStart);
+      if (fmtSeen) break;
+    }
+
+    const paddedSize =
+      chunkId === 'data' && chunkSize === 0xffffffff && rf64DataSize !== null
+        ? Number(rf64DataSize + (rf64DataSize & 1n))
+        : chunkSize + (chunkSize & 1);
+    const next = bodyStart + paddedSize;
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+  }
+  return finalizeWavSpecs(fmt, dataBytes, dataBodyOffset, fileSize);
+}
+
+function probeWavHeaderChunkedSync(fd: number, fileSize: number): OneAudioHeaderProbeResult {
+  const head = Buffer.allocUnsafe(12);
+  if (readSync(fd, head, 0, 12, 0) < 12) return { kind: 'unparsed' };
+  const sig = head.subarray(0, 4).toString('ascii');
+  if ((sig !== 'RIFF' && sig !== 'RF64') || head.subarray(8, 12).toString('ascii') !== 'WAVE') {
+    return { kind: 'unparsed' };
+  }
+  const isRf64 = sig === 'RF64';
+
+  const chunkHdr = Buffer.allocUnsafe(8);
+  let offset = 12;
+  let fmt: ParsedWavFmt | null = null;
+  let fmtSeen = false;
+  let rf64DataSize: bigint | null = null;
+  let dataBytes: bigint | null = null;
+  let dataBodyOffset: bigint | null = null;
+
+  for (let hops = 0; hops < MAX_WAV_CHUNK_HOPS && offset + 8 <= fileSize; hops++) {
+    if (readSync(fd, chunkHdr, 0, 8, offset) < 8) break;
+    const chunkId = chunkHdr.subarray(0, 4).toString('ascii');
+    const chunkSize = chunkHdr.readUInt32LE(4);
+    const bodyStart = offset + 8;
+
+    if (chunkId === 'ds64' && isRf64 && chunkSize >= 28 && bodyStart + 28 <= fileSize) {
+      const ds64Buf = Buffer.allocUnsafe(28);
+      if (readSync(fd, ds64Buf, 0, 28, bodyStart) >= 28) rf64DataSize = ds64Buf.readBigUInt64LE(8);
+    } else if (chunkId === 'fmt ') {
+      fmtSeen = true;
+      const toRead = Math.min(chunkSize, 64, Math.max(0, fileSize - bodyStart));
+      if (toRead < 16) {
+        return { kind: 'unsupported_wav_codec', codec: 'UNKNOWN_WAV', audioFormatTag: null };
+      }
+      const fmtBuf = Buffer.allocUnsafe(toRead);
+      const r = readSync(fd, fmtBuf, 0, toRead, bodyStart);
+      const outcome = probeWavFmtChunk(fmtBuf.subarray(0, r), chunkSize);
+      if (!outcome.ok) {
+        return { kind: 'unsupported_wav_codec', codec: outcome.codec, audioFormatTag: outcome.audioFormatTag };
+      }
+      fmt = outcome.fmt;
+      if (dataBytes !== null) break;
+    } else if (chunkId === 'data') {
+      dataBytes = chunkSize === 0xffffffff && rf64DataSize !== null ? rf64DataSize : BigInt(chunkSize);
+      dataBodyOffset = BigInt(bodyStart);
+      if (fmtSeen) break;
+    }
+
+    const paddedSize =
+      chunkId === 'data' && chunkSize === 0xffffffff && rf64DataSize !== null
+        ? Number(rf64DataSize + (rf64DataSize & 1n))
+        : chunkSize + (chunkSize & 1);
+    const next = bodyStart + paddedSize;
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+  }
+  const finalized = finalizeWavSpecs(fmt, dataBytes, dataBodyOffset, fileSize);
+  if (finalized) return { kind: 'parsed', header: finalized };
+  return { kind: 'unsupported_wav_codec', codec: 'UNKNOWN_WAV', audioFormatTag: null };
+}
+
+/**
+ * Reads a bounded audio header from an already-opened FileHandle.
+ * Uses bounded RIFF/RF64 chunk-header skipping for WAV files so large preceding metadata chunks never miss `fmt `/`data`.
+ */
+export async function readOriginalAudioHeader(
+  handle: FileHandle,
+  formatHint: string,
+  fileSize?: number,
+): Promise<OneAudioHeaderSpecs | null> {
+  const effectiveSize = typeof fileSize === 'number' && fileSize > 0 ? fileSize : (await handle.stat()).size;
+  const toRead = Math.min(MAX_HEADER_PEEK_BYTES, effectiveSize);
+  if (toRead < 16) return null;
+  const buf = Buffer.allocUnsafe(toRead);
+  const { bytesRead } = await handle.read(buf, 0, toRead, 0);
+  if (bytesRead < 16) return null;
+  const slice = buf.subarray(0, bytesRead);
+  const parsed = parseAudioHeaderBuffer(slice, formatHint, effectiveSize);
+  const isWavSignature =
+    bytesRead >= 12 &&
+    (slice.subarray(0, 4).toString('ascii') === 'RIFF' || slice.subarray(0, 4).toString('ascii') === 'RF64') &&
+    slice.subarray(8, 12).toString('ascii') === 'WAVE';
+  if (isWavSignature && (parsed === null || parsed.totalFrames === null) && effectiveSize > MAX_HEADER_PEEK_BYTES) {
+    return readWavHeaderChunkedAsync(handle, effectiveSize);
+  }
+  return parsed;
+}
+
+/**
+ * Bounded synchronous header probe (`<= 8 KiB` + bounded WAV chunk skip, `O_NOFOLLOW`, root containment check).
+ * Explicitly distinguishes verified PCM/PCM_FLOAT (`parsed`), verified non-PCM/compressed/unknown WAV (`unsupported_wav_codec`),
+ * and missing/unreadable files (`missing_or_unreadable`) so missing files preserve `409 source_unavailable`
+ * and non-PCM/Float/unknown WAVs are NEVER coerced to `'PCM'`.
+ */
+export function probeOriginalAudioHeaderFromAuthorizedPathSync(
+  sourceRootPath: string,
+  relativePath: string,
+  formatHint: string,
+): OneAudioHeaderProbeResult {
+  if (!sourceRootPath || !relativePath || relativePath.startsWith('/') || relativePath.includes('\0')) {
+    return { kind: 'missing_or_unreadable' };
+  }
+  const normalizedRel = path.posix.normalize(relativePath.replace(/\\/gu, '/'));
+  if (normalizedRel === '..' || normalizedRel.startsWith('../') || normalizedRel.includes('/../')) {
+    return { kind: 'missing_or_unreadable' };
+  }
+  let fd: number | undefined;
+  try {
+    const rootReal = realpathSync(sourceRootPath);
+    const candidate = path.resolve(rootReal, normalizedRel);
+    const relFromRoot = path.relative(rootReal, candidate);
+    if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+      return { kind: 'missing_or_unreadable' };
+    }
+    const info = lstatSync(candidate);
+    if (!info.isFile() || info.isSymbolicLink()) return { kind: 'missing_or_unreadable' };
+    const fileReal = realpathSync(candidate);
+    const relReal = path.relative(rootReal, fileReal);
+    if (!relReal || relReal.startsWith('..') || path.isAbsolute(relReal)) {
+      return { kind: 'missing_or_unreadable' };
+    }
+    fd = openSync(fileReal, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { kind: 'missing_or_unreadable' };
+    if (st.size < 16) return { kind: 'unparsed' };
+    const toRead = Math.min(MAX_HEADER_PEEK_BYTES, st.size);
+    const buf = Buffer.allocUnsafe(toRead);
+    const bytesRead = readSync(fd, buf, 0, toRead, 0);
+    if (bytesRead < 16) return { kind: 'unparsed' };
+    const slice = buf.subarray(0, bytesRead);
+    const parsed = parseAudioHeaderBuffer(slice, formatHint, st.size);
+    const isWavSignature =
+      bytesRead >= 12 &&
+      (slice.subarray(0, 4).toString('ascii') === 'RIFF' || slice.subarray(0, 4).toString('ascii') === 'RF64') &&
+      slice.subarray(8, 12).toString('ascii') === 'WAVE';
+    if (isWavSignature) {
+      if (parsed !== null && parsed.totalFrames !== null) {
+        return { kind: 'parsed', header: parsed };
+      }
+      // Run bounded chunk-skipping WAV probe to either resolve late `fmt `/`data` chunks (e.g. >8 KiB `id3 ` prefix)
+      // OR accurately classify unsupported `wFormatTag` / unknown EXTENSIBLE SubFormat / corrupt `fmt ` chunk!
+      return probeWavHeaderChunkedSync(fd, st.size);
+    }
+    if (parsed !== null) {
+      return { kind: 'parsed', header: parsed };
+    }
+    return { kind: 'unparsed' };
+  } catch {
+    return { kind: 'missing_or_unreadable' };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Bounded synchronous header-only peek (`<= 8 KiB` + bounded WAV chunk skip, `O_NOFOLLOW`, root containment check).
+ * Used strictly as an authorized fallback when DB scan technical facts are absent.
+ */
+export function readOriginalAudioHeaderFromAuthorizedPathSync(
+  sourceRootPath: string,
+  relativePath: string,
+  formatHint: string,
+): OneAudioHeaderSpecs | null {
+  const probed = probeOriginalAudioHeaderFromAuthorizedPathSync(sourceRootPath, relativePath, formatHint);
+  return probed.kind === 'parsed' ? probed.header : null;
+}

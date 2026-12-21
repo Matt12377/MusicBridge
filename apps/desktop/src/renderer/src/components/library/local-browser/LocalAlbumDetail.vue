@@ -12,6 +12,7 @@ import LocalAlbumTrackList from './LocalAlbumTrackList.vue'
 import LocalAlbumArtwork from './LocalAlbumArtwork.vue'
 import { localAlbumDetailBadges, localAlbumIdentity, localAlbumIssueLabel } from './presentation.js'
 import { extractArtworkPalette } from '../../../composables/artworkPalette.js'
+import { useMousaOne } from '../../../composables/useMousaOne.js'
 
 const props = withDefaults(defineProps<{
   album: LocalAlbumSummary
@@ -140,6 +141,25 @@ async function previewLyrics(id: string): Promise<void> {
   }
 }
 const sendingToRecording = ref(false), recordingNotice = ref('')
+const mousaOne = useMousaOne()
+mousaOne.ensureLoaded()
+const sendingToOne = ref(false), oneNotice = ref('')
+async function sendAlbumToMousaOne(): Promise<void> {
+  if (sendingToOne.value || !props.tracks.length) return
+  const ids = props.tracks.filter(item => item.facts.track.segment === null).map(item => item.facts.track.id)
+  if (!ids.length) {
+    oneNotice.value = '该专辑暂无可直接发送原件的分轨本地曲目。'
+    return
+  }
+  sendingToOne.value = true
+  oneNotice.value = ''
+  try {
+    const res = await mousaOne.sendTracks(ids, props.album.title)
+    oneNotice.value = res.message
+  } finally {
+    sendingToOne.value = false
+  }
+}
 async function sendAlbumToRecordingDraft(): Promise<void> {
   if (sendingToRecording.value || !props.tracks.length) return
   sendingToRecording.value = true
@@ -224,7 +244,25 @@ defineExpose({ focusHeading: () => heading.value?.focus({ preventScroll: true })
               <button type="button" class="secondary-button" @click="corrections.reveal(tracks.find(t=>t.id===album.representativeTrackId)?.id || tracks[0]?.id)"><i class="bi bi-folder2-open" aria-hidden="true"></i> 在访达中打开</button>
             </template>
             <button type="button" class="secondary-button" :disabled="sendingToRecording || !props.tracks.length" @click="sendAlbumToRecordingDraft"><i class="bi bi-vinyl" aria-hidden="true"></i> {{ sendingToRecording ? '正在发送…' : '发送到录音草稿' }}</button>
+            <template v-if="mousaOne.hasBoundDevices.value">
+              <select
+                v-if="mousaOne.devices.value.length > 1"
+                v-model="mousaOne.selectedDeviceId.value"
+                class="secondary-button"
+                aria-label="选择目标 Mousa One 设备"
+              >
+                <option v-for="dev in mousaOne.devices.value" :key="dev.deviceId" :value="dev.deviceId">{{ dev.deviceName }}</option>
+              </select>
+              <button
+                type="button"
+                class="secondary-button"
+                data-mousa-one-send-album
+                :disabled="sendingToOne || mousaOne.busy.value || !props.tracks.length"
+                @click="sendAlbumToMousaOne"
+              ><i class="bi bi-send" aria-hidden="true"></i> {{ sendingToOne ? '正在发送…' : `发送到 ${mousaOne.activeDevice.value?.deviceName ?? 'Mousa One'}` }}</button>
+            </template>
           </div>
+          <p v-if="oneNotice" class="local-album-hint" role="status">{{ oneNotice }}</p>
           <p v-if="recordingNotice" class="local-album-hint" role="status">{{ recordingNotice }}</p>
           <p v-if="props.sourceUnavailable" class="local-album-hint">源目录离线或许可已撤销，恢复目录后可播放原文件。</p>
           <p v-else-if="!props.readAvailable" class="local-album-hint">专辑读取服务尚未接入，播放资格暂不可确认。</p>

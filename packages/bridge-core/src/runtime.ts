@@ -272,6 +272,7 @@ export interface CoreRuntime {
   playbackEditLogicalQueue?(request: import('@music-bridge/contracts').MBQueueEditRequest): Promise<PlaybackSnapshot>;
   playbackPlayQueueEntry?(request:import('@music-bridge/contracts').MBQueuePlayEntryRequest):Promise<PlaybackSnapshot>;
   applyListeningQueue?(request: import('@music-bridge/contracts').MBListeningQueueRequest): Promise<PlaybackSnapshot>;
+  playbackPlayTempRelay?(request: import('@music-bridge/contracts').IpcCommandPayloads['playback.playTempRelay']): Promise<PlaybackSnapshot>;
   playbackQueueLocalEdition?(request:import('@music-bridge/contracts').MBEditionQueueRequest):Promise<PlaybackSnapshot>;
   playbackPlayLocal?(request: import('@music-bridge/contracts').LocalPlayRequest): Promise<import('@music-bridge/contracts').LocalPlayAccepted | import('@music-bridge/contracts').LocalSourceUnsupported>;
   getLocalPlayReceipt?(request: import('@music-bridge/contracts').LocalPlayRequest): import('@music-bridge/contracts').LocalPlayReceipt;
@@ -2390,6 +2391,10 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): CoreRun
     playbackPlayQueueEntry: async request => {await controller.playQueueEntry(request);return readPlayback();},
     applyListeningQueue: async request => {
       await controller.applyListeningQueue(request);
+      return readPlayback();
+    },
+    playbackPlayTempRelay: async request => {
+      await controller.playTempRelay(request);
       return readPlayback();
     },
     playbackQueueLocalEdition: async request => {if(publishPlaybackEvents.getProtocol()?.protocol!=='compact-v1')throw new BridgeError('BAD_REQUEST','LOCAL_PLAYBACK_PROTOCOL_UNSUPPORTED',{httpStatus:409});await controller.queueLocalEdition(request);return readPlayback();},

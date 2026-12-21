@@ -456,6 +456,16 @@ export interface IpcCommandPayloads extends MousaDaily35CommandPayloads, Library
   'playback.replaceQueue': { items: readonly PlaybackQueueRequestItem[]; index: number };
   'playback.appendQueue': { items: readonly PlaybackQueueRequestItem[] };
   'playback.insertNext': { items: readonly PlaybackQueueRequestItem[] };
+  'playback.playTempRelay': {
+    readonly mediaUrl: string;
+    readonly uploadId: string;
+    readonly title: string;
+    readonly artists: readonly string[];
+    readonly album: string;
+    readonly formatHint: 'flac' | 'wav' | 'alac' | 'aiff' | 'mp3';
+    readonly durationMs: number | null;
+    readonly positionMs?: number;
+  };
 }
 
 export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGovernanceCommandResults, AudioEngineCommandResults, AcousticsCommandResults, BackgroundEngineCommandResults, SmartPlaylistCommandResults, KaraokeCommandResults, MusicAnalysisCommandResults, LocalArtistCommandResults, LocalRelocationPlanCommandResults, LocalSourceWritesCommandResults, LocalLegacyLinksCommandResults, LocalOrganizerCommandResults, LocalArtworkCommandResults, LocalCatalogCommandResults, LocalLibraryReadCommandResults, LocalScanCommandResults, LocalRelocationCommandResults {
@@ -751,6 +761,7 @@ export interface IpcCommandResults extends MousaDaily35CommandResults, LibraryGo
   'playback.replaceQueue': PlaybackSnapshot;
   'playback.appendQueue': PlaybackSnapshot;
   'playback.insertNext': PlaybackSnapshot;
+  'playback.playTempRelay': PlaybackSnapshot;
 }
 
 export interface IpcEventPayloads {
@@ -774,10 +785,11 @@ export interface IpcEventPayloads {
   'musicAnalysis.changed': { state: MusicAnalysisOverview };
 }
 
-export type IpcInternalCommand = AudioEngineInternalCommand | AcousticsInternalCommand | LocalArtworkInternalCommand | LocalCatalogInternalCommand | LocalScanInternalCommand | LocalRelocationInternalCommand | 'lyrics.display.update' | 'recordingPrintWorker.claim' | 'recordingPrintWorker.complete' | 'recordingPrintWorker.fail' | 'recordingPrintWorker.pdf' | 'spreadsheetImports.registerWorkbook' | 'spreadsheetImports.workbookReceipt' | 'recordingBackups.activationReceipt' | 'recordingBackups.authorize' | 'recordingBackups.authorizationReceipt' | 'recordingArchive.authorize' | 'recordingArchive.authorizationReceipt' | 'recordingPrepared.select' | 'recordingPrepared.selectionReceipt' | 'recordingPreparation.authorizationReceipt' | 'recordingPreparation.authorize' | 'recordingPreparation.context' | 'recordingPreparationZip.authorizeTarget' | 'recordingPreparationZip.invalidateScope' | 'auth.pollQr' | 'auth.verifyCredential' | 'recordingSources.rootReceipt' | 'recordingSources.authorize' | 'recordingSources.context' | 'recordingSources.start';
+export type IpcInternalCommand = AudioEngineInternalCommand | AcousticsInternalCommand | LocalArtworkInternalCommand | LocalCatalogInternalCommand | LocalScanInternalCommand | LocalRelocationInternalCommand | 'lyrics.display.update' | 'playback.playTempRelay' | 'recordingPrintWorker.claim' | 'recordingPrintWorker.complete' | 'recordingPrintWorker.fail' | 'recordingPrintWorker.pdf' | 'spreadsheetImports.registerWorkbook' | 'spreadsheetImports.workbookReceipt' | 'recordingBackups.activationReceipt' | 'recordingBackups.authorize' | 'recordingBackups.authorizationReceipt' | 'recordingArchive.authorize' | 'recordingArchive.authorizationReceipt' | 'recordingPrepared.select' | 'recordingPrepared.selectionReceipt' | 'recordingPreparation.authorizationReceipt' | 'recordingPreparation.authorize' | 'recordingPreparation.context' | 'recordingPreparationZip.authorizeTarget' | 'recordingPreparationZip.invalidateScope' | 'auth.pollQr' | 'auth.verifyCredential' | 'recordingSources.rootReceipt' | 'recordingSources.authorize' | 'recordingSources.context' | 'recordingSources.start';
 
 export interface IpcInternalCommandResults extends Pick<AudioEngineCommandResults, AudioEngineInternalCommand>, Pick<AcousticsCommandResults, AcousticsInternalCommand>, Pick<LocalArtworkCommandResults, LocalArtworkInternalCommand>, Pick<LocalCatalogCommandResults, LocalCatalogInternalCommand>, Pick<LocalScanCommandResults, LocalScanInternalCommand>, Pick<LocalRelocationCommandResults,LocalRelocationInternalCommand> {
   'lyrics.display.update': { applied: boolean };
+  'playback.playTempRelay': PlaybackSnapshot;
   'recordingPrintWorker.claim': { lease: RecordingPrintLease | null };
   'recordingPrintWorker.complete': RecordingPrintJob;
   'recordingPrintWorker.fail': RecordingPrintJob;

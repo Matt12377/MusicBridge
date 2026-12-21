@@ -5,7 +5,17 @@ import type { CollectionCopy, CollectionDetail, MasterDraft, MediaCandidate, Med
 import RecordingDiscardDialog from './RecordingDiscardDialog.vue'
 import CollectionPhoto from '../collection/CollectionPhoto.vue'
 import { assignedTrackIds, distributionBoundaries, makeDistribution } from './media-distribution-editor'
-const props = defineProps<{ draft: MasterDraft; initialPlanId?: string; initialSplitAfter?: number; initialSpec?: MediaLayoutSpec; initialPhysicalId?: string; inline?: boolean }>()
+const props = defineProps<{
+  draft: MasterDraft
+  initialPlanId?: string
+  initialSplitAfter?: number
+  initialSpec?: MediaLayoutSpec
+  initialPhysicalId?: string
+  initialPreferredModelId?: string
+  initialPreferredSkuId?: string
+  initialPreferredPackaging?: 'opened' | 'sealed'
+  inline?: boolean
+}>()
 const emit = defineEmits<{ close: []; changed: [plan: MediaPlan]; selected: [planId: string | null] }>()
 const api = window.musicBridge
 const dialog = ref<HTMLDialogElement>(), plans = shallowRef<readonly MediaPlan[]>([]), plan = shallowRef<MediaPlan>()
@@ -13,7 +23,21 @@ const closeButton = ref<HTMLButtonElement>()
 const preview = shallowRef<MediaPreview>(), selected = shallowRef<MediaCandidate>()
 const copyDetail = shallowRef<CollectionDetail>(), selectedCopy = shallowRef<CollectionCopy>()
 const copyOffset = ref(0), copyLoading = ref(false), copyError = ref(''), initialCopy = shallowRef<CollectionCopy>()
-const freshSpec = (): MediaLayoutSpec => ({ format: 'cassette', splitAfter: Math.max(1, Math.ceil(props.draft.tracks.length / 2)), leadInMs: 0, tailMs: 0, defaultGapMs: props.draft.programType === 'compilation' ? 5000 : 0, rules: [], compatibility: { confirmed: false, cassetteTypes: [], dat: false } })
+const freshSpec = (): MediaLayoutSpec => {
+  const intent = props.draft.tapeIntent
+  if (intent) {
+    return {
+      format: intent.format,
+      splitAfter: intent.format === 'dat' ? 0 : Math.min(props.draft.tracks.length, Math.max(1, intent.splitAfter ?? Math.ceil(props.draft.tracks.length / 2))),
+      leadInMs: intent.leadInMs,
+      tailMs: intent.tailMs,
+      defaultGapMs: intent.defaultGapMs,
+      rules: [],
+      compatibility: { confirmed: false, cassetteTypes: [], dat: false },
+    }
+  }
+  return { format: 'cassette', splitAfter: Math.max(1, Math.ceil(props.draft.tracks.length / 2)), leadInMs: 0, tailMs: 0, defaultGapMs: props.draft.programType === 'compilation' ? 5000 : 0, rules: [], compatibility: { confirmed: false, cassetteTypes: [], dat: false } }
+}
 const spec = ref<MediaLayoutSpec>(props.initialSpec ? structuredClone(props.initialSpec) : { ...freshSpec(), splitAfter: props.initialSplitAfter ?? freshSpec().splitAfter })
 const savedSpec = ref(JSON.stringify(spec.value))
 const allTrackIds = computed(() => props.draft.tracks.map(track => track.id))
@@ -118,6 +142,14 @@ async function calculate(offset = 0): Promise<void> {
   } catch { if (alive && token === generation) { preview.value = undefined; error.value = '无法计算当前分面。请核对曲目约束、时长或源文件状态后重试。' } }
   finally { if (alive) loading.value = false }
   if (alive && token === generation && preview.value && props.initialPhysicalId && !initialPhysicalApplied) await resolveInitialPhysical()
+  else if (alive && token === generation && preview.value && !selected.value && props.initialPreferredModelId) {
+    const matched = preview.value.candidates.items.find((item) =>
+      item.model.id === props.initialPreferredModelId
+      && (!props.initialPreferredSkuId || item.skuId === props.initialPreferredSkuId)
+      && (!props.initialPreferredPackaging || item.packaging === props.initialPreferredPackaging),
+    ) ?? preview.value.candidates.items.find((item) => item.model.id === props.initialPreferredModelId)
+    if (matched) chooseCandidate(matched)
+  }
 }
 async function loadCopies(candidate: MediaCandidate, offset = 0): Promise<void> {
   const token = ++copyGeneration

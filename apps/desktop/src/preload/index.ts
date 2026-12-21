@@ -18,6 +18,7 @@ import { createRecordingCandidateClient } from './recording-candidate-client.js'
 import { createPreparationZipClient } from './preparation-zip-client.js'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { createMobileConnectionClient } from './mobile-connection-client.js'
+import { createMousaOneClient } from './mousa-one-client.js'
 import { createAudioEngineClient } from './audio-engine-client.js'
 import { createAcousticsClient } from './acoustics-client.js'
 import { createKaraokeClient, createMusicAnalysisClient } from './karaoke-client.js'
@@ -579,6 +580,7 @@ contextBridge.exposeInMainWorld(
 // 可信 Main 明确交付版本化的移动设置能力，旧 musicBridge 公共 API 保持原闭集。
 if (process.argv?.includes('--music-bridge-mobile-settings=v1')) {
   contextBridge.exposeInMainWorld('musicBridgeMobile', Object.freeze(createMobileConnectionClient((channel, ...args) => invokePerformance(channel, ...args))))
+  contextBridge.exposeInMainWorld('mousaOne', Object.freeze(createMousaOneClient((channel, ...args) => invokePerformance(channel, ...args))))
 }
 // 可信 Main 明确交付版本化的原生音频引擎与 64-bit DSP / 声学测量 / 后台引擎与智能歌单能力，旧 musicBridge 公共 API 保持原闭集。
 if (process.argv?.includes('--music-bridge-audio-engine=v1')) {
