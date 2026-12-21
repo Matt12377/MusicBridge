@@ -74,7 +74,6 @@ import {
   OneOriginalError,
   OneOriginalService,
   classifyOneOriginalFormat,
-  isOneSourceFileSignatureCompatibleWithRoot,
   probeOriginalAudioHeaderFromAuthorizedPathSync,
   verifyOneSourceCatalogFileAvailableAsync,
   type OneAudioHeaderProbeResult,
@@ -91,6 +90,10 @@ import {
   type OnePlaylistFollowSlotInput,
 } from '../../../../packages/bridge-core/src/mobile/one-sync-store.js';
 import { listener, owner, type FamilyDirectory } from './family-directory.js';
+import {
+  classifyTrackMetadataEligibility,
+  resolveHeartEditionDecision,
+} from './mobile-one-edition-decision.js';
 import {
   MOBILE_ONE_TEMP_UPLOAD_JSON_MAX_BYTES,
   RELAY_TEMP_UPLOAD_PATH,
@@ -1105,7 +1108,14 @@ export function createMobileOneBackend(options: {
           const nextBitrate = track.audio.bitrateKbps ?? hdr?.bitrateKbps ?? null;
           const curCodecUpper = track.audio.codec.trim().toUpperCase();
           const nextCodec =
-            hdr?.codec && (!curCodecUpper || curCodecUpper === 'UNKNOWN' || curCodecUpper === 'WAV' || curCodecUpper === 'WAVE')
+            hdr?.codec &&
+            (!curCodecUpper ||
+              curCodecUpper === 'UNKNOWN' ||
+              curCodecUpper === 'WAV' ||
+              curCodecUpper === 'WAVE' ||
+              curCodecUpper === 'AIFF' ||
+              curCodecUpper === 'AIF' ||
+              curCodecUpper === 'AIFC')
               ? hdr.codec
               : track.audio.codec;
           resolvedAudio = {
@@ -1173,7 +1183,14 @@ export function createMobileOneBackend(options: {
           const isGenericWavCodec =
             classified.format === 'wav' &&
             (!curCodecUpper || curCodecUpper === 'UNKNOWN' || curCodecUpper === 'WAV' || curCodecUpper === 'WAVE');
-          if (isGenericWavCodec) {
+          const isGenericAiffCodec =
+            classified.format === 'aiff' &&
+            (!curCodecUpper ||
+              curCodecUpper === 'UNKNOWN' ||
+              curCodecUpper === 'AIFF' ||
+              curCodecUpper === 'AIF' ||
+              curCodecUpper === 'AIFC');
+          if (isGenericWavCodec || isGenericAiffCodec) {
             const probed = probeLightWavHeaderCached(desc);
             if (probed.kind === 'parsed') {
               const hdr = probed.header;
@@ -1212,7 +1229,7 @@ export function createMobileOneBackend(options: {
                 contentType: classified.contentType,
                 processingMode: 'direct_original',
               };
-            } else if (probed.kind === 'unsupported_wav_codec') {
+            } else if (probed.kind === 'unsupported_wav_codec' || probed.kind === 'unsupported_aiff_codec') {
               resolvedAudio = { ...track.audio, codec: probed.codec, lossless: false };
               original = {
                 eligible: false,
@@ -1223,7 +1240,11 @@ export function createMobileOneBackend(options: {
                 processingMode: 'none',
               };
             } else if (probed.kind === 'unparsed') {
-              resolvedAudio = { ...track.audio, codec: 'UNKNOWN_WAV', lossless: false };
+              resolvedAudio = {
+                ...track.audio,
+                codec: classified.format === 'aiff' ? 'UNKNOWN_AIFC' : 'UNKNOWN_WAV',
+                lossless: false,
+              };
               original = {
                 eligible: false,
                 ineligibleReason: 'unsupported_format',
@@ -1293,149 +1314,12 @@ export function createMobileOneBackend(options: {
     };
   }
 
-  function classifyTrackMetadataEligibility(track: MobileOneCatalogTrackRecord): {
-    eligible: true;
-    contentType: string;
-  } | {
-    eligible: false;
-    reason: NonNullable<MobileOneTrackEdition['original']['ineligibleReason']>;
-  } {
-    if (track.source !== 'local') {
-      return { eligible: false, reason: 'online_only' };
-    }
-    const classified = classifyOneOriginalFormat(track.audio, track.isCueSegment);
-    if (!classified.eligible) {
-      return { eligible: false, reason: classified.reason };
-    }
-    if (!toFileDescriptor(track)) {
-      return { eligible: false, reason: 'source_unavailable' };
-    }
-    if (!isOneSourceFileSignatureCompatibleWithRoot(track.sourceRootIdentity, track.expectedFileSignature)) {
-      return { eligible: false, reason: 'source_unavailable' };
-    }
-    return { eligible: true, contentType: classified.contentType };
-  }
-
   function resolveRawHeartEditionDecision(
     candidates: readonly MobileOneCatalogTrackRecord[],
     explicitPref: { trackId: string; versionId: string; contentRevision: string } | null,
     heartSources?: readonly { sourceKind: string }[],
-  ): {
-    resolutionState: MobileOneResolutionState;
-    selected: MobileOneCatalogTrackRecord | null;
-    preservedEdition: MobileOneCatalogTrackRecord | null;
-    ambiguousCandidates: MobileOneCatalogTrackRecord[];
-    candidateFingerprint: string;
-  } {
-    const candidateFingerprint = [...candidates]
-      .map((c) => `${c.trackId}|${c.versionId}|${c.contentRevision}|${c.fileRevision ?? ''}|${c.available ? 1 : 0}`)
-      .sort()
-      .join(';');
-
-    const annotated = candidates.map((c) => ({ track: c, elig: classifyTrackMetadataEligibility(c) }));
-    const eligibleLocals = annotated.filter((a) => a.track.source === 'local' && a.elig.eligible).map((a) => a.track);
-    const formatEligibleAuthorizedLocals = annotated
-      .filter(
-        (a) =>
-          a.track.source === 'local' &&
-          a.track.rootAuthorized &&
-          !a.track.isCueSegment &&
-          classifyOneOriginalFormat(a.track.audio, false).eligible,
-      )
-      .map((a) => a.track);
-
-    if (explicitPref) {
-      const exact = annotated.find(
-        (a) => a.track.trackId === explicitPref.trackId && a.track.versionId === explicitPref.versionId,
-      );
-      if (exact && exact.elig.eligible) {
-        return {
-          resolutionState: 'resolved_original',
-          selected: exact.track,
-          preservedEdition: exact.track,
-          ambiguousCandidates: [],
-          candidateFingerprint,
-        };
-      }
-      if (
-        exact &&
-        exact.track.source === 'local' &&
-        exact.track.rootAuthorized &&
-        !exact.elig.eligible &&
-        exact.elig.reason === 'source_unavailable'
-      ) {
-        // 指定同版仍存在于已授权启用库中，仅因重挂未确认/来源暂缺不可取：保留同版身份与可恢复暂缺，绝不代换兄弟版！
-        return {
-          resolutionState: 'source_unavailable',
-          selected: null,
-          preservedEdition: exact.track,
-          ambiguousCandidates: [],
-          candidateFingerprint,
-        };
-      }
-      // 严禁按歌名或其它版本自动代换！
-      return {
-        resolutionState: 'specified_version_unavailable',
-        selected: null,
-        preservedEdition: null,
-        ambiguousCandidates: [],
-        candidateFingerprint,
-      };
-    }
-    if (eligibleLocals.length === 1 && formatEligibleAuthorizedLocals.length >= 2) {
-      // 同录另一已授权本地版本仅暂时不可用（如重挂未确认），严禁越过选版自动改用另一兄弟版！
-      return {
-        resolutionState: 'edition_selection_required',
-        selected: null,
-        preservedEdition: null,
-        ambiguousCandidates: [...formatEligibleAuthorizedLocals],
-        candidateFingerprint,
-      };
-    }
-    if (eligibleLocals.length === 1) {
-      return {
-        resolutionState: 'resolved_original',
-        selected: eligibleLocals[0]!,
-        preservedEdition: eligibleLocals[0]!,
-        ambiguousCandidates: [],
-        candidateFingerprint,
-      };
-    }
-    if (eligibleLocals.length >= 2) {
-      return {
-        resolutionState: 'edition_selection_required',
-        selected: null,
-        preservedEdition: null,
-        ambiguousCandidates: [...eligibleLocals],
-        candidateFingerprint,
-      };
-    }
-    if (candidates.some((c) => c.source === 'netease')) {
-      return { resolutionState: 'online_only', selected: null, preservedEdition: null, ambiguousCandidates: [], candidateFingerprint };
-    }
-    if (
-      annotated.some(
-        (a) =>
-          a.track.source === 'local' &&
-          a.track.available &&
-          !a.elig.eligible &&
-          (a.elig.reason === 'unsupported_format' ||
-            a.elig.reason === 'cue_segment_not_yet_supported' ||
-            a.elig.reason === 'dsd_raw_not_yet_supported'),
-      )
-    ) {
-      return { resolutionState: 'unsupported_format', selected: null, preservedEdition: null, ambiguousCandidates: [], candidateFingerprint };
-    }
-    if (candidates.length === 0 && heartSources?.some((s) => s.sourceKind === 'netease')) {
-      return { resolutionState: 'online_only', selected: null, preservedEdition: null, ambiguousCandidates: [], candidateFingerprint };
-    }
-    return {
-      resolutionState: 'source_unavailable',
-      selected: null,
-      preservedEdition: formatEligibleAuthorizedLocals.length === 1 ? formatEligibleAuthorizedLocals[0]! : null,
-      ambiguousCandidates: [],
-      candidateFingerprint,
-    };
+  ) {
+    return resolveHeartEditionDecision(candidates, explicitPref, heartSources);
   }
 
   function requireIdempotencyKey(headers: MobileHeaderPairs): string {
@@ -2685,7 +2569,14 @@ export function createMobileOneBackend(options: {
             const hdr = prepared.audioHeader;
             const curCodecUpper = desc.audio.codec.trim().toUpperCase();
             const resolvedCodec =
-              hdr?.codec && (!curCodecUpper || curCodecUpper === 'UNKNOWN' || curCodecUpper === 'WAV' || curCodecUpper === 'WAVE')
+              hdr?.codec &&
+              (!curCodecUpper ||
+                curCodecUpper === 'UNKNOWN' ||
+                curCodecUpper === 'WAV' ||
+                curCodecUpper === 'WAVE' ||
+                curCodecUpper === 'AIFF' ||
+                curCodecUpper === 'AIF' ||
+                curCodecUpper === 'AIFC')
                 ? hdr.codec
                 : desc.audio.codec;
             const payload: MobileOneOriginalMeta = {

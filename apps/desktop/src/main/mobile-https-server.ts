@@ -48,6 +48,7 @@ export const MOBILE_HTTPS_LIMITS = Object.freeze({
   bodyMs: 5000, headersMs: 10_000, requestMs: 15_000,
   handshakeMs: 10_000, startMs: 5000, closeMs: 1000,
   responseWriteMs: 5000, connections: 40, concurrentRequests: 16, concurrentArtworkRequests: 12, concurrentPlaybackControlRequests: 16,
+  concurrentOneControlRequests: 6, concurrentOneOriginalRequests: 4,
 })
 
 export interface MobileHttpsServerOptions {
@@ -266,7 +267,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
     })
   } catch { throw new MobileHttpsServerError('INVALID_TLS_IDENTITY') }
   const hosts = new Set(requestedHosts), sockets = new Set<Duplex>(), active = new Set<AbortController>()
-  const controls = new Set<AbortController>(), playbackControls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>(), oneOriginals = new Set<AbortController>()
+  const controls = new Set<AbortController>(), playbackControls = new Set<AbortController>(), media = new Set<AbortController>(), artwork = new Set<AbortController>(), oneControls = new Set<AbortController>(), oneOriginals = new Set<AbortController>()
   const handlers = new Set<Promise<void>>(), mediaCleanup = new Set<Promise<void>>()
   const socketGate = createMobileHttpSocketGate()
   let closed = false, listeningPort = 0, startFlight: Promise<MobileHttpsListening> | undefined, closeFlight: Promise<void> | undefined
@@ -503,12 +504,12 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           if (!options.mousaOne) throw serviceFailure(404, 'INVALID_REQUEST')
           const isOriginalFile = request.method === 'GET' && target.path.endsWith('/file') && target.path.includes('/originals/')
           if (isOriginalFile) {
-            if (oneOriginals.size >= 4) throw serviceFailure(429, 'BUSY')
+            if (oneOriginals.size >= MOBILE_HTTPS_LIMITS.concurrentOneOriginalRequests) throw serviceFailure(429, 'BUSY')
             oneOriginals.add(controller)
             clearTimeout(deadline)
           } else {
-            if (controls.size >= MOBILE_HTTPS_LIMITS.concurrentRequests) throw serviceFailure(429, 'BUSY')
-            controls.add(controller)
+            if (oneControls.size >= MOBILE_HTTPS_LIMITS.concurrentOneControlRequests) throw serviceFailure(429, 'BUSY')
+            oneControls.add(controller)
           }
           socketTurn = socketGate.enter(request.socket, controller.signal)
           await withAbort(socketTurn.ready, controller.signal)
@@ -756,7 +757,7 @@ export function createMobileHttpsServer(options: MobileHttpsServerOptions): Mobi
           aborted: controller.signal.aborted, headersSent: response.headersSent, writableFinished: response.writableFinished,
         }))
         clearTimeout(deadline); active.delete(controller)
-        controls.delete(controller); playbackControls.delete(controller); media.delete(controller); artwork.delete(controller); oneOriginals.delete(controller)
+        controls.delete(controller); playbackControls.delete(controller); media.delete(controller); artwork.delete(controller); oneControls.delete(controller); oneOriginals.delete(controller)
         request.removeListener('aborted', cancel); response.removeListener('close', peerClose)
         options.preparationProbe?.finish(capabilityContext, { failed: rangeFailed, finished: response.writableFinished,
           httpStatus: response.headersSent ? response.statusCode : null })

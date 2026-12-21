@@ -3768,7 +3768,8 @@ async function bootstrap(): Promise<void> {
     prepareMember: prepareListener,
     listHearts: (request) => supervisor.request('mousaDaily35.heartsList', request),
     toggleHeart: (request) => supervisor.request('mousaDaily35.heartsToggle', request),
-    getTrackLoudness: (trackId) => supervisor.request('audioEngine.getTrackLoudness', { trackId }),
+    getTrackLoudness: (trackId, relativePath) =>
+      supervisor.request('audioEngine.getTrackLoudness', relativePath ? { trackId, relativePath } : { trackId }),
     resizeArtworkThumbnail: (bytes, maxPx) => {
       const img = nativeImage.createFromBuffer(Buffer.from(bytes))
       if (img.isEmpty()) return null

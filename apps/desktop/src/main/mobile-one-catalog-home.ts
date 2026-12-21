@@ -34,10 +34,13 @@ import {
 } from '@music-bridge/contracts';
 import {
   classifyOneOriginalFormat,
-  isOneSourceFileSignatureCompatibleWithRoot,
   OneOriginalError,
 } from '../../../../packages/bridge-core/src/mobile/one-original-service.js';
 import type { OneSyncStore } from '../../../../packages/bridge-core/src/mobile/one-sync-store.js';
+import {
+  isTrackOriginalEligible,
+  resolveHeartEditionDecision,
+} from './mobile-one-edition-decision.js';
 import {
   findTrialAllowlistEntryByRequestedTrackId,
   matchCatalogTrackToTrialAllowlist,
@@ -203,14 +206,6 @@ function collectReleaseAvailableSources(tracks: readonly MobileOneCatalogTrackRe
   return order.filter((k) => set.has(k));
 }
 
-function isTrackOriginalEligible(track: MobileOneCatalogTrackRecord): boolean {
-  if (track.source !== 'local' || !track.available || track.isCueSegment) return false;
-  if (!isOneSourceFileSignatureCompatibleWithRoot(track.sourceRootIdentity, track.expectedFileSignature)) {
-    return false;
-  }
-  return classifyOneOriginalFormat(track.audio, false).eligible;
-}
-
 function computeAuthoritativeHeartRevision(
   datasetId: string,
   memberId: string,
@@ -246,64 +241,11 @@ function resolveMemberEditionChoice(
   resolutionState: MobileOneResolutionState;
   selected: MobileOneCatalogTrackRecord | null;
 } {
-  const eligibleLocal = candidates.filter((c) => isTrackOriginalEligible(c));
-  const formatEligibleAuthorizedLocals = candidates.filter(
-    (c) =>
-      c.source === 'local' &&
-      c.rootAuthorized &&
-      !c.isCueSegment &&
-      classifyOneOriginalFormat(c.audio, false).eligible,
-  );
-  if (pref) {
-    // 严禁在用户显式指定版本不可用或已变化时回退或自动代换为其他版本！
-    const exactAny = candidates.find(
-      (c) => c.trackId === pref.trackId && c.versionId === pref.versionId,
-    );
-    if (exactAny && isTrackOriginalEligible(exactAny)) {
-      return { resolutionState: 'resolved_original', selected: exactAny };
-    }
-    if (
-      exactAny &&
-      exactAny.source === 'local' &&
-      exactAny.rootAuthorized &&
-      !exactAny.isCueSegment &&
-      classifyOneOriginalFormat(exactAny.audio, false).eligible
-    ) {
-      return { resolutionState: 'source_unavailable', selected: exactAny };
-    }
-    return { resolutionState: 'specified_version_unavailable', selected: null };
-  }
-  if (eligibleLocal.length === 1 && formatEligibleAuthorizedLocals.length >= 2) {
-    // 另一同录已授权本地版本仅因重挂未确认等原因暂缺，严禁越过用户自动选定在线兄弟版！
-    return { resolutionState: 'edition_selection_required', selected: null };
-  }
-  if (eligibleLocal.length === 1) {
-    return { resolutionState: 'resolved_original', selected: eligibleLocal[0]! };
-  }
-  if (eligibleLocal.length > 1) {
-    return { resolutionState: 'edition_selection_required', selected: null };
-  }
-  const online = candidates.find((c) => c.source === 'netease');
-  if (online) {
-    return { resolutionState: 'online_only', selected: online };
-  }
-  const formatIneligibleLocal = candidates.find(
-    (c) =>
-      c.source === 'local' &&
-      c.available &&
-      !classifyOneOriginalFormat(c.audio, c.isCueSegment).eligible,
-  );
-  if (formatIneligibleLocal) {
-    return { resolutionState: 'unsupported_format', selected: formatIneligibleLocal };
-  }
-  if (candidates.length === 0 && heartSources?.some((s) => s.sourceKind === 'netease')) {
-    return { resolutionState: 'online_only', selected: null };
-  }
-  const unavailableLocal = candidates.find((c) => c.source === 'local');
-  if (unavailableLocal) {
-    return { resolutionState: 'source_unavailable', selected: unavailableLocal };
-  }
-  return { resolutionState: 'source_unavailable', selected: null };
+  const decision = resolveHeartEditionDecision(candidates, pref, heartSources);
+  return {
+    resolutionState: decision.resolutionState,
+    selected: decision.displayTrack,
+  };
 }
 
 async function resolveArtworkWithFallback(

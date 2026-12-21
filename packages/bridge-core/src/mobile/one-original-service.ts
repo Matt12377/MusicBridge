@@ -306,6 +306,9 @@ export class OneOriginalError extends Error {
 const NON_PCM_WAV_CODEC_RE =
   /(?:ADPCM|ALAW|A-LAW|ULAW|MU-LAW|MULAW|MP3|MPEG|AAC|DTS|AC3|AC-3|OPUS|VORBIS|G711|G722|G723|G726|GSM|WMA|ATRAC|FLAC|OGG|SPEEX|AMR|CELP|TRUESPEECH|WAVE_EXTENSIBLE_UNKNOWN|UNKNOWN_WAV|COMPRESSED_WAV)/u;
 
+const NON_PCM_AIFC_CODEC_RE =
+  /(?:PCM_FLOAT|IEEE_FLOAT|FL32|FL64|ADPCM|IMA4|ALAW|A-LAW|ULAW|MU-LAW|MULAW|MAC3|MAC6|ALAC|MP3|MPEG|AAC|OPUS|VORBIS|COMPRESSED_AIFC|UNKNOWN_AIFC|UNKNOWN_AIFF)/u;
+
 export function classifyOneOriginalFormat(audio: MobileOneAudioSpec, isCueSegment: boolean): {
   eligible: true;
   format: MobileOneOriginalFormat;
@@ -334,7 +337,10 @@ export function classifyOneOriginalFormat(audio: MobileOneAudioSpec, isCueSegmen
   if ((container === 'MP4' || container === 'M4A' || container === 'QUICKTIME') && codec.includes('ALAC')) {
     return { eligible: true, format: 'alac', contentType: 'audio/mp4' };
   }
-  if (container === 'AIFF' || container === 'AIF') {
+  if (container === 'AIFF' || container === 'AIF' || container === 'AIFC') {
+    if ((codec && NON_PCM_AIFC_CODEC_RE.test(codec)) || audio.lossless === false) {
+      return { eligible: false, reason: 'unsupported_format' };
+    }
     return { eligible: true, format: 'aiff', contentType: 'audio/aiff' };
   }
   if (container === 'MPEG' || container === 'MP3' || codec === 'MP3' || codec.includes('MPEG 1 LAYER 3')) {
@@ -593,15 +599,15 @@ export class OneOriginalService {
         }
       }
       if (
-        (classified.format === 'wav' && audioHeader === null) ||
-        ((classified.format === 'flac' || classified.format === 'aiff') &&
+        ((classified.format === 'wav' || classified.format === 'aiff') && audioHeader === null) ||
+        (classified.format === 'flac' &&
           audioHeader === null &&
           (hasKnownContainerMagic || descriptor.audio.sampleRateHz === null || descriptor.audio.channels === null))
       ) {
         throw new OneOriginalError(
           409,
           'ORIGINAL_NOT_ELIGIBLE',
-          '原文件音频头无法核实或为非标准 PCM WAV，禁止承诺可播或原件下发。',
+          '原文件音频头无法核实或为非标准 PCM 音频，禁止承诺可播或原件下发。',
           false,
           undefined,
           { reason: 'unsupported_format' },

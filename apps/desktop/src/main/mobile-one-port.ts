@@ -1799,18 +1799,30 @@ function rowToCatalogTrack(
     const isWholeDiscOverlay = gov.wholeDiscOverlayTrackIds.has(row.track_id);
     const containerUpperForHeader = container.trim().toUpperCase();
     const isHeaderVerifiableContainer =
-      containerUpperForHeader === 'WAV' || containerUpperForHeader === 'WAVE' || containerUpperForHeader === 'FLAC';
+      containerUpperForHeader === 'WAV' ||
+      containerUpperForHeader === 'WAVE' ||
+      containerUpperForHeader === 'FLAC' ||
+      containerUpperForHeader === 'AIFF' ||
+      containerUpperForHeader === 'AIF' ||
+      containerUpperForHeader === 'AIFC';
     const codecUpperInitial = codec.trim().toUpperCase();
     const isGenericWavCodec =
       (containerUpperForHeader === 'WAV' || containerUpperForHeader === 'WAVE') &&
       (!codecUpperInitial || codecUpperInitial === 'UNKNOWN' || codecUpperInitial === 'WAV' || codecUpperInitial === 'WAVE');
+    const isGenericAiffCodec =
+      (containerUpperForHeader === 'AIFF' || containerUpperForHeader === 'AIF' || containerUpperForHeader === 'AIFC') &&
+      (!codecUpperInitial ||
+        codecUpperInitial === 'UNKNOWN' ||
+        codecUpperInitial === 'AIFF' ||
+        codecUpperInitial === 'AIF' ||
+        codecUpperInitial === 'AIFC');
     const needsHeaderSpecs =
       (scanTechnical === null &&
         (sampleRateHz === null ||
           channels === null ||
           (lossless && bitsPerSample === null) ||
           durationMs === null)) ||
-      (isGenericWavCodec && lossless !== false);
+      ((isGenericWavCodec || isGenericAiffCodec) && lossless !== false);
     let wholeDiscHeaderRejected = false;
     const computedVersionId = `lv:${digest}`;
     const computedContentRevision = `lc:${digest}`;
@@ -1854,16 +1866,32 @@ function rowToCatalogTrack(
         bitrateKbps = bitrateKbps ?? header.bitrateKbps;
         lossless = header.lossless;
         const codecUpper = codec.trim().toUpperCase();
-        if (header.codec && (!codecUpper || codecUpper === 'UNKNOWN' || codecUpper === 'WAV' || codecUpper === 'WAVE')) {
+        if (
+          header.codec &&
+          (!codecUpper ||
+            codecUpper === 'UNKNOWN' ||
+            codecUpper === 'WAV' ||
+            codecUpper === 'WAVE' ||
+            codecUpper === 'AIFF' ||
+            codecUpper === 'AIF' ||
+            codecUpper === 'AIFC')
+        ) {
           codec = header.codec;
         }
-      } else if (probed?.kind === 'unsupported_wav_codec') {
+      } else if (probed?.kind === 'unsupported_wav_codec' || probed?.kind === 'unsupported_aiff_codec') {
         codec = probed.codec;
         lossless = false;
         if (isWholeDiscOverlay) wholeDiscHeaderRejected = true;
       } else if (probed?.kind === 'unparsed') {
         if (containerUpperForHeader === 'WAV' || containerUpperForHeader === 'WAVE') {
           codec = 'UNKNOWN_WAV';
+          lossless = false;
+        } else if (
+          containerUpperForHeader === 'AIFF' ||
+          containerUpperForHeader === 'AIF' ||
+          containerUpperForHeader === 'AIFC'
+        ) {
+          codec = 'UNKNOWN_AIFC';
           lossless = false;
         }
         if (isWholeDiscOverlay && isHeaderVerifiableContainer) {
@@ -2859,7 +2887,7 @@ export function createDesktopMobileOnePort(options: {
   prepareMember?(memberId: string): Promise<void>;
   listHearts(request: { offset: number; limit: number; source: 'all' }): Promise<MousaHeartPlaylistPage>;
   toggleHeart(request: MousaHeartToggleRequest): Promise<MousaHeartToggleResult>;
-  getTrackLoudness(trackId: string): Promise<AudioTrackLoudnessResult>;
+  getTrackLoudness(trackId: string, relativePath?: string): Promise<AudioTrackLoudnessResult>;
   resizeArtworkThumbnail?: (
     bytes: Uint8Array,
     maxPx: 96 | 160 | 256 | 512,
@@ -5428,8 +5456,10 @@ export function createDesktopMobileOnePort(options: {
 
     async getLoudness(track): Promise<MobileOneLoudnessLookupRecord> {
       const lookupId = track.localTrackUuid ?? track.trackId;
+      const rawRel = typeof track.relativePath === 'string' ? track.relativePath.trim() : '';
+      const relativePath = rawRel.length > 0 && rawRel.length <= 1024 ? rawRel : undefined;
       try {
-        const res = await options.getTrackLoudness(lookupId);
+        const res = await options.getTrackLoudness(lookupId, relativePath);
         if (!res) return { found: false };
         return {
           found: res.found,

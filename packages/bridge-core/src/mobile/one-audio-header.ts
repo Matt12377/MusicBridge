@@ -16,6 +16,7 @@ export interface OneAudioHeaderSpecs {
 export type OneAudioHeaderProbeResult =
   | { readonly kind: 'parsed'; readonly header: OneAudioHeaderSpecs }
   | { readonly kind: 'unsupported_wav_codec'; readonly codec: string; readonly audioFormatTag: number | null }
+  | { readonly kind: 'unsupported_aiff_codec'; readonly codec: string; readonly compressionType: string | null }
   | { readonly kind: 'missing_or_unreadable' }
   | { readonly kind: 'unparsed' };
 
@@ -136,6 +137,57 @@ function finalizeWavSpecs(
   };
 }
 
+type AiffCommParseOutcome =
+  | { readonly ok: true; readonly specs: OneAudioHeaderSpecs }
+  | { readonly ok: false; readonly codec: string; readonly compressionType: string | null };
+
+function classifyAifcCompression(compressionType: string): { readonly pcm: true } | { readonly pcm: false; readonly codec: string } {
+  // Only uncompressed linear PCM 4CCs (`NONE` big-endian, `sowt` little-endian, `twos` two's-complement) are accepted.
+  if (compressionType === 'NONE' || compressionType === 'sowt' || compressionType === 'twos') {
+    return { pcm: true };
+  }
+  const upper = compressionType.toUpperCase();
+  if (upper === 'FL32' || upper === 'FL64') return { pcm: false, codec: 'PCM_FLOAT' };
+  if (upper === 'ULAW') return { pcm: false, codec: 'ULAW' };
+  if (upper === 'ALAW') return { pcm: false, codec: 'ALAW' };
+  if (upper === 'IMA4') return { pcm: false, codec: 'ADPCM' };
+  return { pcm: false, codec: 'COMPRESSED_AIFC' };
+}
+
+function parseAiffCommBody(
+  formType: 'AIFF' | 'AIFC',
+  body: Buffer,
+  chunkSize: number,
+): AiffCommParseOutcome {
+  if (chunkSize < 18 || body.byteLength < 18) {
+    return { ok: false, codec: formType === 'AIFC' ? 'UNKNOWN_AIFC' : 'UNKNOWN_AIFF', compressionType: null };
+  }
+  const channels = body.readUInt16BE(0);
+  const numSampleFrames = body.readUInt32BE(2);
+  const bitsPerSample = body.readUInt16BE(6);
+  const sampleRateHz = parseIeee80Extended(body, 8);
+  if (!sampleRateHz || sampleRateHz <= 0 || channels <= 0 || bitsPerSample <= 0) {
+    return { ok: false, codec: formType === 'AIFC' ? 'UNKNOWN_AIFC' : 'UNKNOWN_AIFF', compressionType: null };
+  }
+  if (formType === 'AIFC') {
+    if (chunkSize < 22 || body.byteLength < 22) {
+      return { ok: false, codec: 'UNKNOWN_AIFC', compressionType: null };
+    }
+    const compressionType = body.subarray(18, 22).toString('ascii');
+    const classified = classifyAifcCompression(compressionType);
+    if (!classified.pcm) {
+      return { ok: false, codec: classified.codec, compressionType };
+    }
+  }
+  const totalFrames = numSampleFrames > 0 ? numSampleFrames : null;
+  const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
+  const bitrateKbps = Math.round((sampleRateHz * channels * bitsPerSample) / 1000);
+  return {
+    ok: true,
+    specs: { sampleRateHz, bitsPerSample, channels, totalFrames, durationMs, bitrateKbps, lossless: true, codec: 'PCM' },
+  };
+}
+
 function parseIeee80Extended(buf: Buffer, offset: number): number | null {
   if (offset + 10 > buf.byteLength) return null;
   const expon = ((buf[offset]! & 0x7f) << 8) | buf[offset + 1]!;
@@ -239,23 +291,19 @@ export function parseAudioHeaderBuffer(
     buf.subarray(0, 4).toString('ascii') === 'FORM' &&
     (buf.subarray(8, 12).toString('ascii') === 'AIFF' || buf.subarray(8, 12).toString('ascii') === 'AIFC')
   ) {
+    const formType = buf.subarray(8, 12).toString('ascii') as 'AIFF' | 'AIFC';
     let offset = 12;
-    while (offset + 8 <= buf.byteLength) {
+    let hops = 0;
+    while (offset + 8 <= buf.byteLength && hops < MAX_WAV_CHUNK_HOPS) {
+      hops += 1;
       const chunkId = buf.subarray(offset, offset + 4).toString('ascii');
       const chunkSize = buf.readUInt32BE(offset + 4);
       const bodyStart = offset + 8;
-      if (chunkId === 'COMM' && chunkSize >= 18 && bodyStart + 18 <= buf.byteLength) {
-        const channels = buf.readUInt16BE(bodyStart);
-        const numSampleFrames = buf.readUInt32BE(bodyStart + 2);
-        const bitsPerSample = buf.readUInt16BE(bodyStart + 6);
-        const sampleRateHz = parseIeee80Extended(buf, bodyStart + 8);
-        if (sampleRateHz && sampleRateHz > 0 && channels > 0 && bitsPerSample > 0) {
-          const totalFrames = numSampleFrames > 0 ? numSampleFrames : null;
-          const durationMs = totalFrames !== null ? Math.round((totalFrames / sampleRateHz) * 1000) : null;
-          const bitrateKbps = Math.round((sampleRateHz * channels * bitsPerSample) / 1000);
-          return { sampleRateHz, bitsPerSample, channels, totalFrames, durationMs, bitrateKbps, lossless: true, codec: 'FLAC' };
-        }
-        return null;
+      if (chunkId === 'COMM') {
+        const minLen = formType === 'AIFC' ? 22 : 18;
+        if (chunkSize < minLen || bodyStart + minLen > buf.byteLength) return null;
+        const outcome = parseAiffCommBody(formType, buf.subarray(bodyStart, bodyStart + Math.min(chunkSize, 32)), chunkSize);
+        return outcome.ok ? outcome.specs : null;
       }
       const next = bodyStart + chunkSize + (chunkSize & 1);
       if (next <= offset) break;
@@ -442,8 +490,86 @@ function probeWavHeaderChunkedSync(fd: number, fileSize: number): OneAudioHeader
 }
 
 /**
+ * Bounded FORM AIFF/AIFC chunk-skipping parser for files with large preceding chunks (e.g., `ID3 `/`ANNO`)
+ * or AIFC compression classification (`NONE`/`sowt`/`twos` only).
+ */
+async function readAiffHeaderChunkedAsync(handle: FileHandle, fileSize: number): Promise<OneAudioHeaderSpecs | null> {
+  if (fileSize < 38) return null;
+  const head = Buffer.allocUnsafe(12);
+  const { bytesRead } = await handle.read(head, 0, 12, 0);
+  if (bytesRead < 12 || head.subarray(0, 4).toString('ascii') !== 'FORM') return null;
+  const formTag = head.subarray(8, 12).toString('ascii');
+  if (formTag !== 'AIFF' && formTag !== 'AIFC') return null;
+  const formType = formTag as 'AIFF' | 'AIFC';
+
+  const hdr = Buffer.allocUnsafe(8);
+  let offset = 12;
+  for (let hops = 0; hops < MAX_WAV_CHUNK_HOPS && offset + 8 <= fileSize; hops++) {
+    const r = await handle.read(hdr, 0, 8, offset);
+    if (r.bytesRead < 8) break;
+    const chunkId = hdr.subarray(0, 4).toString('ascii');
+    const chunkSize = hdr.readUInt32BE(4);
+    const bodyStart = offset + 8;
+    if (chunkId === 'COMM') {
+      const readLen = Math.min(chunkSize, 32, fileSize - bodyStart);
+      if (readLen < (formType === 'AIFC' ? 22 : 18)) return null;
+      const body = Buffer.allocUnsafe(readLen);
+      const cr = await handle.read(body, 0, readLen, bodyStart);
+      if (cr.bytesRead < (formType === 'AIFC' ? 22 : 18)) return null;
+      const outcome = parseAiffCommBody(formType, body.subarray(0, cr.bytesRead), chunkSize);
+      return outcome.ok ? outcome.specs : null;
+    }
+    const next = bodyStart + chunkSize + (chunkSize & 1);
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+  }
+  return null;
+}
+
+function probeAiffHeaderChunkedSync(fd: number, fileSize: number): OneAudioHeaderProbeResult {
+  if (fileSize < 38) return { kind: 'unparsed' };
+  const head = Buffer.allocUnsafe(12);
+  if (readSync(fd, head, 0, 12, 0) < 12 || head.subarray(0, 4).toString('ascii') !== 'FORM') {
+    return { kind: 'unparsed' };
+  }
+  const formTag = head.subarray(8, 12).toString('ascii');
+  if (formTag !== 'AIFF' && formTag !== 'AIFC') return { kind: 'unparsed' };
+  const formType = formTag as 'AIFF' | 'AIFC';
+
+  const hdr = Buffer.allocUnsafe(8);
+  let offset = 12;
+  for (let hops = 0; hops < MAX_WAV_CHUNK_HOPS && offset + 8 <= fileSize; hops++) {
+    if (readSync(fd, hdr, 0, 8, offset) < 8) break;
+    const chunkId = hdr.subarray(0, 4).toString('ascii');
+    const chunkSize = hdr.readUInt32BE(4);
+    const bodyStart = offset + 8;
+    if (chunkId === 'COMM') {
+      const minLen = formType === 'AIFC' ? 22 : 18;
+      const readLen = Math.min(chunkSize, 32, fileSize - bodyStart);
+      if (readLen < minLen) {
+        return { kind: 'unsupported_aiff_codec', codec: formType === 'AIFC' ? 'UNKNOWN_AIFC' : 'UNKNOWN_AIFF', compressionType: null };
+      }
+      const body = Buffer.allocUnsafe(readLen);
+      const got = readSync(fd, body, 0, readLen, bodyStart);
+      if (got < minLen) {
+        return { kind: 'unsupported_aiff_codec', codec: formType === 'AIFC' ? 'UNKNOWN_AIFC' : 'UNKNOWN_AIFF', compressionType: null };
+      }
+      const outcome = parseAiffCommBody(formType, body.subarray(0, got), chunkSize);
+      if (!outcome.ok) {
+        return { kind: 'unsupported_aiff_codec', codec: outcome.codec, compressionType: outcome.compressionType };
+      }
+      return { kind: 'parsed', header: outcome.specs };
+    }
+    const next = bodyStart + chunkSize + (chunkSize & 1);
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+  }
+  return { kind: 'unsupported_aiff_codec', codec: formType === 'AIFC' ? 'UNKNOWN_AIFC' : 'UNKNOWN_AIFF', compressionType: null };
+}
+
+/**
  * Reads a bounded audio header from an already-opened FileHandle.
- * Uses bounded RIFF/RF64 chunk-header skipping for WAV files so large preceding metadata chunks never miss `fmt `/`data`.
+ * Uses bounded chunk-header skipping for WAV and AIFF/AIFC files so large preceding metadata chunks never miss `fmt `/`data`/`COMM`.
  */
 export async function readOriginalAudioHeader(
   handle: FileHandle,
@@ -464,6 +590,13 @@ export async function readOriginalAudioHeader(
     slice.subarray(8, 12).toString('ascii') === 'WAVE';
   if (isWavSignature && (parsed === null || parsed.totalFrames === null) && effectiveSize > MAX_HEADER_PEEK_BYTES) {
     return readWavHeaderChunkedAsync(handle, effectiveSize);
+  }
+  const isAiffSignature =
+    bytesRead >= 12 &&
+    slice.subarray(0, 4).toString('ascii') === 'FORM' &&
+    (slice.subarray(8, 12).toString('ascii') === 'AIFF' || slice.subarray(8, 12).toString('ascii') === 'AIFC');
+  if (isAiffSignature && parsed === null && effectiveSize > MAX_HEADER_PEEK_BYTES) {
+    return readAiffHeaderChunkedAsync(handle, effectiveSize);
   }
   return parsed;
 }
@@ -522,6 +655,16 @@ export function probeOriginalAudioHeaderFromAuthorizedPathSync(
       // Run bounded chunk-skipping WAV probe to either resolve late `fmt `/`data` chunks (e.g. >8 KiB `id3 ` prefix)
       // OR accurately classify unsupported `wFormatTag` / unknown EXTENSIBLE SubFormat / corrupt `fmt ` chunk!
       return probeWavHeaderChunkedSync(fd, st.size);
+    }
+    const isAiffSignature =
+      bytesRead >= 12 &&
+      slice.subarray(0, 4).toString('ascii') === 'FORM' &&
+      (slice.subarray(8, 12).toString('ascii') === 'AIFF' || slice.subarray(8, 12).toString('ascii') === 'AIFC');
+    if (isAiffSignature) {
+      if (parsed !== null) {
+        return { kind: 'parsed', header: parsed };
+      }
+      return probeAiffHeaderChunkedSync(fd, st.size);
     }
     if (parsed !== null) {
       return { kind: 'parsed', header: parsed };
