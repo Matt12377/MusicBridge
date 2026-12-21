@@ -169,6 +169,7 @@ export interface MobileOneCatalogTrackRecord {
   readonly audio: MobileOneTrackEdition['audio'];
   readonly isCueSegment: boolean;
   readonly cueRange: MobileOneTrackEdition['cueRange'];
+  readonly sourceRootId?: string | null;
   readonly sourceRootPath: string | null;
   readonly relativePath: string | null;
   readonly rootAuthorized?: boolean;

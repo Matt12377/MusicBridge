@@ -53,6 +53,13 @@ import type {
   MobileOneResolvedArtworkAsset,
   MobileOneResolvedTrackLyrics,
 } from './mobile-one-backend.js';
+import {
+  createOneMediaMaterialsReader,
+  detectStrictImageContentType,
+  readEmbeddedLyricsCandidatesFromFileSync,
+  truncateUtf16Safe,
+  validateOneLyricsContractInvariants,
+} from './mobile-one-media-materials.js';
 
 const UNSIGNED_64_MAX = 18_446_744_073_709_551_615n;
 
@@ -2044,6 +2051,7 @@ function rowToCatalogTrack(
       audio: audioSpec,
       isCueSegment: parsedSeg.isCueSegment,
       cueRange: parsedSeg.cueRange,
+      sourceRootId: row.root_id,
       sourceRootPath,
       relativePath: row.relative,
       rootAuthorized,
@@ -2382,21 +2390,27 @@ export function readAuthorizedFolderArtworkSync(
       } catch {
         continue;
       }
-      let contentType = detectImageContentType(rawBytes);
+      let contentType = detectStrictImageContentType(rawBytes);
       if (!contentType) continue;
       let finalBytes = rawBytes;
       if (resizeThumbnail) {
         try {
           const resized = resizeThumbnail(rawBytes, size);
-          if (resized && resized.bytes.byteLength > 0 && resized.bytes.byteLength <= MAX_THUMB_BYTES) {
-            finalBytes = resized.bytes;
-            contentType = resized.contentType;
+          if (resized && resized.bytes.byteLength >= 8 && resized.bytes.byteLength <= MAX_THUMB_BYTES) {
+            const verifiedType = detectStrictImageContentType(resized.bytes);
+            if (verifiedType && verifiedType === resized.contentType) {
+              finalBytes = resized.bytes;
+              contentType = verifiedType;
+            }
           }
         } catch {
           // keep original if within thumb cap
         }
       }
-      if (finalBytes.byteLength > MAX_THUMB_BYTES) continue;
+      if (finalBytes.byteLength < 8 || finalBytes.byteLength > MAX_THUMB_BYTES) continue;
+      const verifiedFinalType = detectStrictImageContentType(finalBytes);
+      if (!verifiedFinalType) continue;
+      contentType = verifiedFinalType;
       const sha256 = createHash('sha256').update(finalBytes).digest('hex');
       const artworkId = `awf:${datasetId}:${sha256Json([track.albumId ?? relDir, relFile]).slice(0, 24)}`;
       const revision = `af:${sha256.slice(0, 16)}`;
@@ -2495,8 +2509,9 @@ export function parseOneLocalLyricsBytes(raw: Uint8Array): {
       const body = rest.trim();
       if (!body) continue; // valid timed interlude line
       if (Buffer.byteLength(body, 'utf8') > 4096) return null;
+      const boundedBody = body.length > 500 ? truncateUtf16Safe(body, 500) : body;
       for (const s of starts) {
-        timedRows.push({ startMs: s, text: body });
+        timedRows.push({ startMs: s, text: boundedBody });
         if (timedRows.length > MAX_LOCAL_LYRICS_LINES) return null;
       }
     } else {
@@ -2531,7 +2546,8 @@ export function parseOneLocalLyricsBytes(raw: Uint8Array): {
       })
       .join('\n');
     const sha256 = createHash('sha256').update(canonical, 'utf8').digest('hex');
-    return { format: 'lrc', synced: true, lines, rawText: canonical, sha256 };
+    const result = { format: 'lrc' as const, synced: true, lines, rawText: canonical, sha256 };
+    return validateOneLyricsContractInvariants(result) ? result : null;
   }
   if (seenPlain && plainRows.length > 0) {
     const lines: MobileOneLyricsLine[] = plainRows.map((t, idx) => ({
@@ -2542,7 +2558,8 @@ export function parseOneLocalLyricsBytes(raw: Uint8Array): {
     }));
     const canonical = plainRows.join('\n');
     const sha256 = createHash('sha256').update(canonical, 'utf8').digest('hex');
-    return { format: 'plain', synced: false, lines, rawText: canonical, sha256 };
+    const result = { format: 'plain' as const, synced: false, lines, rawText: canonical, sha256 };
+    return validateOneLyricsContractInvariants(result) ? result : null;
   }
   return null;
 }
@@ -2623,9 +2640,14 @@ export function readAuthorizedLocalTrackLyricsSync(
     }
   }
 
+  const canReadAuthorizedFiles = isOneSourceFileSignatureCompatibleWithRoot(
+    track.sourceRootIdentity,
+    track.expectedFileSignature,
+  );
+
   const slash = track.relativePath.lastIndexOf('/');
   const dot = track.relativePath.lastIndexOf('.');
-  if (dot > slash) {
+  if (canReadAuthorizedFiles && dot > slash) {
     const lrcRel = `${track.relativePath.slice(0, dot)}.lrc`;
     const safeLrc = resolveSafeAuthorizedFile(track.sourceRootPath, lrcRel);
     if (safeLrc && safeLrc.size > 0 && safeLrc.size <= MAX_LOCAL_LYRICS_BYTES) {
@@ -2659,6 +2681,53 @@ export function readAuthorizedLocalTrackLyricsSync(
         }
       } catch {
         // treat unreadable as missing
+      }
+    }
+  }
+
+  // Tier 3: Embedded lyrics tags inside the authorized local audio file (FLAC Vorbis / ID3v2 SYLT+USLT / MP4 ©lyr)
+  if (canReadAuthorizedFiles) {
+    const safeAudio = resolveSafeAuthorizedFile(track.sourceRootPath, track.relativePath);
+    if (safeAudio && safeAudio.size >= 12) {
+      const embeddedCandidates = readEmbeddedLyricsCandidatesFromFileSync(safeAudio.realPath);
+      let bestParsed: ReturnType<typeof parseOneLocalLyricsBytes> = null;
+      for (const candidate of embeddedCandidates) {
+        const parsed = parseOneLocalLyricsBytes(Buffer.from(candidate, 'utf8'));
+        if (!parsed) continue;
+        if (parsed.synced) {
+          bestParsed = parsed;
+          break;
+        }
+        if (!bestParsed) {
+          bestParsed = parsed;
+        }
+      }
+      if (bestParsed) {
+        const revision = `ly:${createHash('sha256')
+          .update(
+            JSON.stringify([track.trackId, track.versionId, track.contentRevision, 'embedded', bestParsed.sha256]),
+          )
+          .digest('hex')
+          .slice(0, 24)}`;
+        return {
+          meta: {
+            trackId: track.trackId,
+            versionId: track.versionId,
+            contentRevision: track.contentRevision,
+            recordingId: track.recordingId,
+            status: 'available',
+            rightsState: 'authorized_local',
+            ownership: 'local_embedded',
+            cacheableOffline: true,
+            revision,
+            sha256: bestParsed.sha256,
+            format: bestParsed.format,
+            synced: bestParsed.synced,
+            lineCount: bestParsed.lines.length,
+          },
+          lines: input.includeContent ? bestParsed.lines : [],
+          rawText: input.includeContent ? bestParsed.rawText : null,
+        };
       }
     }
   }
@@ -2907,6 +2976,7 @@ export function createDesktopMobileOnePort(options: {
   const headerCache = new Map<string, OneAudioHeaderProbeResult>();
   const creationTimeCache = new Map<string, CreationTimestampEntry | null>();
   const searchIndexCache = new Map<string, CachedLocalSearchIndex>();
+  const mediaMaterials = createOneMediaMaterialsReader(options.getDataDirectory);
   let govCache: { path: string; statKey: string; snapshot: GovernanceVisibilitySnapshot } | null = null;
   let managementCache: LibraryManagementReplayCache | null = null;
   let compactIndexCached: { key: string; value: CompactCatalogIndex } | null = null;
@@ -5158,7 +5228,7 @@ export function createDesktopMobileOnePort(options: {
         return { meta: unauthorizedMeta, bytes: null };
       }
 
-      // 1. Direct `aw:<datasetId>:<selectionId>:<revision>` lookup in `local_artwork_selections`
+      // 1. Resolve target track when only `albumId` was provided
       let targetArtworkId = input.artworkId ?? input.track?.artworkId ?? null;
       let targetTrack = input.track ?? null;
 
@@ -5188,6 +5258,78 @@ export function createDesktopMobileOnePort(options: {
         }
       }
 
+      // Lazy per-request authorized active library-root verifier (reuses C25 management + source_roots rules!)
+      let permittedRootCache: Map<string, boolean> | null = null;
+      const isLibraryRootPermitted = (rootId: string): boolean => {
+        if (targetTrack && targetTrack.source === 'local' && targetTrack.sourceRootId === rootId) {
+          if (targetTrack.rootAuthorized === false) return false;
+          if (targetTrack.rootAuthorized === true) return true;
+        }
+        if (permittedRootCache?.has(rootId)) {
+          return permittedRootCache.get(rootId)!;
+        }
+        permittedRootCache = permittedRootCache ?? new Map<string, boolean>();
+        let allowed = false;
+        let opened: OpenedCatalogDb | null = null;
+        try {
+          opened = openReadonlyCatalogDbOrThrow(options.getDataDirectory());
+          const management = getManagementVisibilityInDb(opened, input.datasetId);
+          if (!management.disabledRootIds.has(rootId)) {
+            const rootRow = opened.db
+              .prepare('SELECT data FROM local_catalog_roots WHERE id = ?')
+              .get(rootId) as { data?: string } | undefined;
+            let role = 'library';
+            let sourceRootId = rootId;
+            if (typeof rootRow?.data === 'string') {
+              try {
+                const parsed = JSON.parse(rootRow.data) as { role?: unknown; sourceRootId?: unknown };
+                if (typeof parsed.role === 'string' && parsed.role.trim()) role = parsed.role.trim();
+                if (typeof parsed.sourceRootId === 'string' && parsed.sourceRootId.trim()) {
+                  sourceRootId = parsed.sourceRootId.trim();
+                }
+              } catch {
+                role = 'invalid';
+              }
+            }
+            if (role === 'library') {
+              const liveRoots = evaluateSourceRootsLiveInDb(opened.db);
+              allowed = liveRoots.get(sourceRootId)?.identity?.authorized === true;
+            }
+          }
+        } catch {
+          allowed = false;
+        } finally {
+          try { opened?.db.close(); } catch { /* ignore */ }
+        }
+        permittedRootCache.set(rootId, allowed);
+        return allowed;
+      };
+
+      const explicitArtworkId = input.artworkId ?? null;
+
+      // Tier 1: `library-governance.v1.sqlite` -> `artwork_overrides` (`awg:<datasetId>:<hash>`)
+      if (
+        (!explicitArtworkId && !targetArtworkId?.startsWith(`aw:${input.datasetId}:`)) ||
+        explicitArtworkId?.startsWith(`awg:${input.datasetId}:`)
+      ) {
+        const govOverride = mediaMaterials.resolveGovernanceOverrideArtwork({
+          datasetId: input.datasetId,
+          artworkId: explicitArtworkId,
+          track: targetTrack,
+          includeBytes: input.includeBytes,
+          size,
+          isRootPermitted: isLibraryRootPermitted,
+          ...(options.resizeArtworkThumbnail ? { resizeThumbnail: options.resizeArtworkThumbnail } : {}),
+        });
+        if (govOverride && (govOverride.meta.status === 'available' || govOverride.meta.status === 'unauthorized')) {
+          return govOverride;
+        }
+        if (explicitArtworkId?.startsWith(`awg:${input.datasetId}:`)) {
+          return { meta: missingMeta, bytes: null };
+        }
+      }
+
+      // Tier 2: Direct `aw:<datasetId>:<selectionId>:<revision>` lookup in `local_artwork_selections`
       if (targetArtworkId && targetArtworkId.startsWith(`aw:${input.datasetId}:`)) {
         const resolver = createDesktopOneCoverArtworkResolver(options.getDataDirectory);
         const hit = await resolver({
@@ -5203,34 +5345,60 @@ export function createDesktopMobileOnePort(options: {
           if (options.resizeArtworkThumbnail) {
             try {
               const resized = options.resizeArtworkThumbnail(bytes, size);
-              if (resized && resized.bytes.byteLength > 0 && resized.bytes.byteLength <= MAX_THUMB_BYTES) {
-                bytes = resized.bytes;
-                contentType = resized.contentType;
-                sha256 = createHash('sha256').update(bytes).digest('hex');
+              if (resized && resized.bytes.byteLength >= 8 && resized.bytes.byteLength <= MAX_THUMB_BYTES) {
+                const verifiedType = detectStrictImageContentType(resized.bytes);
+                if (verifiedType && verifiedType === resized.contentType) {
+                  bytes = resized.bytes;
+                  contentType = verifiedType;
+                  sha256 = createHash('sha256').update(bytes).digest('hex');
+                }
               }
             } catch {
               // keep verified display copy
             }
           }
-          const parts = targetArtworkId.split(':');
-          return {
-            meta: {
-              artworkId: targetArtworkId,
-              revision: parts[3] ?? sha256.slice(0, 16),
-              sha256,
-              contentType,
-              byteLength: bytes.byteLength,
-              ownership: 'local_library_selection',
-              status: 'available',
-              rightsState: 'authorized_local',
-              cacheableOffline: true,
-            },
-            bytes: input.includeBytes ? bytes : null,
-          };
+          const verifiedFinalType = detectStrictImageContentType(bytes);
+          if (verifiedFinalType && bytes.byteLength >= 8 && bytes.byteLength <= MAX_THUMB_BYTES) {
+            contentType = verifiedFinalType;
+            const parts = targetArtworkId.split(':');
+            return {
+              meta: {
+                artworkId: targetArtworkId,
+                revision: parts[3] ?? sha256.slice(0, 16),
+                sha256,
+                contentType,
+                byteLength: bytes.byteLength,
+                ownership: 'local_library_selection',
+                status: 'available',
+                rightsState: 'authorized_local',
+                cacheableOffline: true,
+              },
+              bytes: input.includeBytes ? bytes : null,
+            };
+          }
         }
       }
 
-      // 2. Folder cover lookup inside authorized source root (`cover.jpg`/`folder.jpg` etc.)
+      // Tier 3: `collection.v1.sqlite.album-artwork-resources.sqlite` (`awr:<datasetId>:<contentHash>`)
+      if (!explicitArtworkId || explicitArtworkId.startsWith(`awr:${input.datasetId}:`)) {
+        const resArt = mediaMaterials.resolveAlbumResourceArtwork({
+          datasetId: input.datasetId,
+          artworkId: explicitArtworkId,
+          track: targetTrack,
+          includeBytes: input.includeBytes,
+          size,
+          isRootPermitted: isLibraryRootPermitted,
+          ...(options.resizeArtworkThumbnail ? { resizeThumbnail: options.resizeArtworkThumbnail } : {}),
+        });
+        if (resArt && (resArt.meta.status === 'available' || resArt.meta.status === 'unauthorized')) {
+          return resArt;
+        }
+        if (explicitArtworkId?.startsWith(`awr:${input.datasetId}:`)) {
+          return { meta: missingMeta, bytes: null };
+        }
+      }
+
+      // Tier 4: Folder cover lookup inside authorized source root (`cover.jpg`/`folder.jpg` etc.)
       if (targetTrack && targetTrack.source === 'local') {
         const folderArt = readAuthorizedFolderArtworkSync(
           input.datasetId,
@@ -5246,7 +5414,7 @@ export function createDesktopMobileOnePort(options: {
         }
       }
 
-      // 3. Direct `awf:<datasetId>:<hash>` lookup without track/albumId hint (bounded scan of distinct dirs)
+      // Tier 5: Direct `awf:<datasetId>:<hash>` lookup without track/albumId hint (bounded scan of distinct dirs)
       if (targetArtworkId && targetArtworkId.startsWith(`awf:${input.datasetId}:`) && !targetTrack) {
         const gov = getGovernanceVisibility();
         const opened = openReadonlyCatalogDbOrThrow(options.getDataDirectory());
@@ -5290,10 +5458,13 @@ export function createDesktopMobileOnePort(options: {
     },
 
     async readTrackLyrics(_datasetId, track, input) {
+      const readPrivateLyrics =
+        options.readPrivateLyrics ??
+        ((trackUuid: string) => mediaMaterials.readGovernancePrivateLyrics(trackUuid));
       return readAuthorizedLocalTrackLyricsSync(track, {
         includeContent: input.includeContent,
         memberId: input.memberId,
-        ...(options.readPrivateLyrics ? { readPrivateLyrics: options.readPrivateLyrics } : {}),
+        readPrivateLyrics,
       });
     },
 
