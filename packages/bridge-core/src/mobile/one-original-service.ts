@@ -599,7 +599,8 @@ export class OneOriginalService {
         }
       }
       if (
-        ((classified.format === 'wav' || classified.format === 'aiff') && audioHeader === null) ||
+        ((classified.format === 'wav' || classified.format === 'aiff' || classified.format === 'alac') &&
+          audioHeader === null) ||
         (classified.format === 'flac' &&
           audioHeader === null &&
           (hasKnownContainerMagic || descriptor.audio.sampleRateHz === null || descriptor.audio.channels === null))
@@ -607,7 +608,7 @@ export class OneOriginalService {
         throw new OneOriginalError(
           409,
           'ORIGINAL_NOT_ELIGIBLE',
-          '原文件音频头无法核实或为非标准 PCM 音频，禁止承诺可播或原件下发。',
+          '原文件音频头无法核实或为非标准无损编码，禁止承诺可播或原件下发。',
           false,
           undefined,
           { reason: 'unsupported_format' },

@@ -25,11 +25,26 @@ export interface OneQueuePlaybackDriver {
   playNeteaseTrack(sourceItemId: string): Promise<unknown>;
   seek(positionMs: number): Promise<unknown>;
   pause(): Promise<unknown>;
+  /** Optional gapless next-track pre-staging hook (e.g. UPnP SetNextAVTransportURI / CoreAudio gapless). */
+  stageNextLocalTrack?(localTrackUuid: string): Promise<{ ok: boolean; message?: string }>;
+  /** Clears any pre-staged next track without interrupting the currently playing track. */
+  clearStagedNext?(): Promise<void>;
   resolveEntryTrack?(
     datasetId: string,
     entry: MobileOneQueueEntry,
     signal?: AbortSignal,
   ): Promise<OneQueueResolvedPlayTarget | null>;
+}
+
+interface StagedNextQueueEntry {
+  readonly entryId: string;
+  readonly index: number;
+  readonly trackId: string;
+  readonly versionId: string;
+  readonly contentRevision: string;
+  readonly playbackTrackId: string;
+  readonly entriesRevision: string;
+  readonly repeatMode: MobileOneQueueRepeatMode;
 }
 
 export interface OneQueueBridgeStatus {
@@ -42,6 +57,8 @@ export interface OneQueueBridgeStatus {
   readonly activeTrackId: string | null;
   readonly activeVersionId?: string | null;
   readonly activeContentRevision?: string | null;
+  readonly stagedNextEntryId?: string | null;
+  readonly stagedNextTrackId?: string | null;
   readonly queueRevision: string | null;
   readonly entriesRevision: string | null;
   readonly roundId: string | null;
@@ -135,6 +152,11 @@ export class OneQueuePlaybackBridge {
   private lastError: string | null = null;
   private dispatchInFlight = false;
   private attachGeneration = 0;
+  private stageGeneration = 0;
+  private stagedNext: StagedNextQueueEntry | null = null;
+  private stagedForEntriesRevision: string | null = null;
+  private stagedForRepeatMode: MobileOneQueueRepeatMode | null = null;
+  private stageTail: Promise<void> = Promise.resolve();
   private tailPromise: Promise<void> = Promise.resolve();
 
   constructor(
@@ -179,6 +201,8 @@ export class OneQueuePlaybackBridge {
       activeTrackId: sameScope ? this.activeEntryTrackId : null,
       activeVersionId: sameScope ? this.activeEntryVersionId : null,
       activeContentRevision: sameScope ? this.activeEntryContentRevision : null,
+      stagedNextEntryId: sameScope ? (this.stagedNext?.entryId ?? null) : null,
+      stagedNextTrackId: sameScope ? (this.stagedNext?.trackId ?? null) : null,
       queueRevision: head?.queueRevision ?? null,
       entriesRevision: head?.entriesRevision ?? null,
       roundId: head?.roundId ?? null,
@@ -261,6 +285,172 @@ export class OneQueuePlaybackBridge {
       return { ok: false, reason: 'track_unplayable', message: error instanceof Error ? error.message : '播放驱动启动失败。' };
     } finally {
       this.dispatchInFlight = false;
+    }
+  }
+
+  private runStageExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.stageTail.then(fn, fn);
+    this.stageTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private clearStagedNextState(notifyDriver: boolean): void {
+    this.stageGeneration += 1;
+    this.stagedNext = null;
+    this.stagedForEntriesRevision = null;
+    this.stagedForRepeatMode = null;
+    if (notifyDriver && this.driver.clearStagedNext) {
+      const clearFn = this.driver.clearStagedNext;
+      void this.runStageExclusive(async () => {
+        await clearFn().catch(() => undefined);
+      });
+    }
+  }
+
+  /**
+   * Computes and pre-stages the exact next local track in the member's shared queue (bounded O(log N)
+   * SQLite read of 1 entry) so `BridgeController` / `UpnpOutputAdapter` can invoke `SetNextAVTransportURI`
+   * on Aurender N200 or gapless pre-buffer on CoreAudio DAC without loading the full queue into RAM.
+   *
+   * Concurrency invariants:
+   * - Synchronously stamps `(stagedForEntriesRevision, stagedForRepeatMode)` and `stageGeneration`
+   *   BEFORE any await so concurrent `playback.progress` / `playback.snapshot` ticks never abort or
+   *   restart an in-flight pre-stage for the same queue revision.
+   * - Serializes every `clearStagedNext` and `stageNextLocalTrack` driver call through `stageTail`
+   *   so a stale clear can NEVER out-of-order wipe a newer pre-staged track.
+   */
+  private refreshStagedNext(attachGen: number): Promise<void> {
+    if (!this.driver.stageNextLocalTrack) return Promise.resolve();
+    if (!this.attached || attachGen !== this.attachGeneration || !this.datasetId || !this.memberId) {
+      return Promise.resolve();
+    }
+    const ds = this.datasetId;
+    const mem = this.memberId;
+    const activePlaybackId = this.activePlaybackTrackId;
+    const activeEntryId = this.activeEntryId;
+    if (!activePlaybackId || !activeEntryId) return Promise.resolve();
+
+    const head = this.store.getQueueHead(ds, mem);
+    const currentEntriesRev = head.entriesRevision ?? head.queueRevision;
+    // Stamp target revision/mode synchronously BEFORE awaiting so in-flight progress ticks stay calm.
+    this.stagedForEntriesRevision = currentEntriesRev;
+    this.stagedForRepeatMode = head.repeatMode;
+    const myStageGen = ++this.stageGeneration;
+
+    return this.runStageExclusive(async () => {
+      if (!this.attached || attachGen !== this.attachGeneration || myStageGen !== this.stageGeneration) {
+        return;
+      }
+      const liveHead = this.store.getQueueHead(ds, mem);
+      const liveEntriesRev = liveHead.entriesRevision ?? liveHead.queueRevision;
+      this.stagedForEntriesRevision = liveEntriesRev;
+      this.stagedForRepeatMode = liveHead.repeatMode;
+
+      const clearDriverIfNeeded = async (): Promise<void> => {
+        if (this.stagedNext !== null) {
+          this.stagedNext = null;
+          await this.driver.clearStagedNext?.().catch(() => undefined);
+        }
+      };
+
+      if (liveHead.totalEntries <= 1 || liveHead.repeatMode === 'one') {
+        await clearDriverIfNeeded();
+        return;
+      }
+
+      let curIdx = this.activeIndex ?? 0;
+      const curWin = this.store.readQueueWindow(ds, mem, { aroundEntryId: activeEntryId, windowRadius: 0 });
+      if (curWin.entries.length > 0 && curWin.entries[0]!.entryId === activeEntryId) {
+        curIdx = curWin.startIndex;
+        this.activeIndex = curIdx;
+      }
+
+      let nextIdx: number | null = null;
+      if (curIdx + 1 < liveHead.totalEntries) {
+        nextIdx = curIdx + 1;
+      } else if (liveHead.repeatMode === 'all') {
+        nextIdx = 0;
+      }
+
+      if (nextIdx === null) {
+        await clearDriverIfNeeded();
+        return;
+      }
+
+      const nextWin = this.store.readQueueWindow(ds, mem, { offset: nextIdx, limit: 1 });
+      const nextEntry = nextWin.entries[0];
+      if (!nextEntry || nextEntry.source !== 'local') {
+        await clearDriverIfNeeded();
+        return;
+      }
+
+      if (
+        this.stagedNext &&
+        this.stagedNext.entryId === nextEntry.entryId &&
+        this.stagedNext.versionId === nextEntry.versionId &&
+        this.stagedNext.contentRevision === nextEntry.contentRevision &&
+        this.stagedNext.entriesRevision === liveEntriesRev &&
+        this.stagedNext.repeatMode === liveHead.repeatMode
+      ) {
+        return;
+      }
+
+      const resolved = this.driver.resolveEntryTrack
+        ? await this.driver.resolveEntryTrack(ds, nextEntry)
+        : defaultResolveEntryTrack(nextEntry);
+      if (!this.attached || attachGen !== this.attachGeneration || myStageGen !== this.stageGeneration) {
+        return;
+      }
+
+      const versionMismatch =
+        !resolved ||
+        resolved.source !== 'local' ||
+        !resolved.localTrackUuid ||
+        (resolved.resolvedVersionId !== undefined && resolved.resolvedVersionId !== nextEntry.versionId) ||
+        (resolved.resolvedContentRevision !== undefined && resolved.resolvedContentRevision !== nextEntry.contentRevision) ||
+        // Skip gapless pre-stage for exact identical back-to-back track IDs so natural idle->advance stays unambiguous.
+        trackIdsMatch(resolved.playbackTrackId, activePlaybackId, this.activeEntryTrackId ?? '');
+
+      if (versionMismatch) {
+        await clearDriverIfNeeded();
+        return;
+      }
+
+      const res = await this.driver.stageNextLocalTrack!(resolved.localTrackUuid).catch(() => ({ ok: false }));
+      if (!this.attached || attachGen !== this.attachGeneration || myStageGen !== this.stageGeneration) {
+        if (res.ok) {
+          // Runs strictly inside `stageTail` BEFORE any newer queued stage/clear executes!
+          await this.driver.clearStagedNext?.().catch(() => undefined);
+        }
+        return;
+      }
+      if (res.ok) {
+        this.stagedNext = {
+          entryId: nextEntry.entryId,
+          index: nextIdx,
+          trackId: nextEntry.trackId,
+          versionId: nextEntry.versionId,
+          contentRevision: nextEntry.contentRevision,
+          playbackTrackId: resolved.playbackTrackId,
+          entriesRevision: liveEntriesRev,
+          repeatMode: liveHead.repeatMode,
+        };
+      } else {
+        this.stagedNext = null;
+      }
+    });
+  }
+
+  private reconcileStagedNextOnQueueChange(): void {
+    if (!this.attached || !this.driver.stageNextLocalTrack || !this.datasetId || !this.memberId) return;
+    const head = this.store.getQueueHead(this.datasetId, this.memberId);
+    const rev = head.entriesRevision ?? head.queueRevision;
+    if (rev !== this.stagedForEntriesRevision || head.repeatMode !== this.stagedForRepeatMode) {
+      // Strictly serialized through `stageTail` inside `refreshStagedNext` — never fire an un-awaited clear race!
+      void this.refreshStagedNext(this.attachGeneration);
     }
   }
 
@@ -376,6 +566,7 @@ export class OneQueuePlaybackBridge {
         ),
       );
       const gen = ++this.attachGeneration;
+      this.clearStagedNextState(false);
       const started = await this.dispatchEntry(input.datasetId, entry, startPosMs);
       if (gen !== this.attachGeneration) {
         return {
@@ -411,6 +602,7 @@ export class OneQueuePlaybackBridge {
       this.lastObservedPositionMs = startPosMs;
       this.lastError = null;
       this.writeBackCursor(input.datasetId, input.memberId, entry.entryId, startPosMs, input.actorDeviceId);
+      await this.refreshStagedNext(gen);
 
       return {
         ok: true,
@@ -477,6 +669,7 @@ export class OneQueuePlaybackBridge {
           candidateIdx = 0;
         } else {
           // Non-repeat end of queue: stop cleanly, zero autoplay, preserve entire queue & entriesRevision!
+          this.clearStagedNextState(true);
           this.writeBackCursor(ds, mem, this.activeEntryId, 0, options?.actorDeviceId);
           this.attached = false;
           this.mode = 'exhausted';
@@ -527,6 +720,7 @@ export class OneQueuePlaybackBridge {
           };
         }
         if (started.ok) {
+          this.clearStagedNextState(false);
           this.activeEntryId = entry.entryId;
           this.activeEntryTrackId = entry.trackId;
           this.activeEntryVersionId = entry.versionId;
@@ -537,6 +731,7 @@ export class OneQueuePlaybackBridge {
           this.lastObservedPositionMs = 0;
           this.lastError = null;
           this.writeBackCursor(ds, mem, entry.entryId, 0, options?.actorDeviceId);
+          await this.refreshStagedNext(gen);
           return {
             ok: true,
             reachedEnd: false,
@@ -598,8 +793,9 @@ export class OneQueuePlaybackBridge {
    * Flushes current progress (`set_cursor`, preserving `entriesRevision`) and detaches continuation.
    * Used by `return_to_headphones`, explicit desktop detach, and external/legacy-iPhone playback takeover.
    */
-  detach(options?: { positionMs?: number; actorDeviceId?: string }): Promise<OneQueueBridgeStatus> {
+  detach(options?: { positionMs?: number; actorDeviceId?: string; preserveExternalQueue?: boolean }): Promise<OneQueueBridgeStatus> {
     this.attachGeneration += 1;
+    this.clearStagedNextState(options?.preserveExternalQueue !== true);
     const wasAttached = this.attached;
     const ds = this.datasetId;
     const mem = this.memberId;
@@ -646,10 +842,40 @@ export class OneQueuePlaybackBridge {
     const curTrack = snapshot.currentTrack;
     if (curTrack) {
       if (!trackIdsMatch(curTrack.id, expectedPlaybackId, expectedEntryTrackId)) {
-        // External Mac or legacy iPhone took over playback — detach immediately and preserve the shared queue!
-        void this.detach({ positionMs: this.lastObservedPositionMs });
+        // Check if N200 / CoreAudio seamlessly advanced into our pre-staged next shared-queue track!
+        const staged = this.stagedNext;
+        if (staged && trackIdsMatch(curTrack.id, staged.playbackTrackId, staged.trackId)) {
+          const head = this.store.getQueueHead(ds, mem);
+          const curEntriesRev = head.entriesRevision ?? head.queueRevision;
+          const stillPresent =
+            head.repeatMode !== 'one' &&
+            curEntriesRev === staged.entriesRevision &&
+            this.store.readQueueWindow(ds, mem, { aroundEntryId: staged.entryId, windowRadius: 0 }).entries[0]
+              ?.entryId === staged.entryId;
+          if (stillPresent) {
+            const posMs = Math.max(0, Math.trunc(snapshot.positionMs ?? 0));
+            this.stagedNext = null;
+            this.stagedForEntriesRevision = null;
+            this.stagedForRepeatMode = null;
+            this.activeEntryId = staged.entryId;
+            this.activeEntryTrackId = staged.trackId;
+            this.activeEntryVersionId = staged.versionId;
+            this.activeEntryContentRevision = staged.contentRevision;
+            this.activePlaybackTrackId = staged.playbackTrackId;
+            this.activeIndex = staged.index;
+            this.sawPlayingActiveTrack = snapshot.state === 'playing';
+            this.lastObservedPositionMs = posMs;
+            this.lastError = null;
+            this.writeBackCursor(ds, mem, staged.entryId, posMs);
+            void this.refreshStagedNext(this.attachGeneration);
+            return;
+          }
+        }
+        // External Mac or legacy iPhone took over playback — detach immediately without touching their queue!
+        void this.detach({ positionMs: this.lastObservedPositionMs, preserveExternalQueue: true });
         return;
       }
+      this.reconcileStagedNextOnQueueChange();
       const posMs = Math.max(0, Math.trunc(snapshot.positionMs ?? 0));
       this.lastObservedPositionMs = posMs;
       if (snapshot.state === 'playing') {
@@ -686,6 +912,7 @@ export class OneQueuePlaybackBridge {
     const mem = this.memberId;
     const entryId = this.activeEntryId;
     if (!ds || !mem || !entryId) return;
+    this.reconcileStagedNextOnQueueChange();
     const posMs = Math.max(0, Math.trunc(positionMs));
     this.lastObservedPositionMs = posMs;
     if (Math.abs(posMs - this.lastSyncedPositionMs) >= this.progressSyncDeltaMs) {

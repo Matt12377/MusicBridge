@@ -1811,7 +1811,12 @@ function rowToCatalogTrack(
       containerUpperForHeader === 'FLAC' ||
       containerUpperForHeader === 'AIFF' ||
       containerUpperForHeader === 'AIF' ||
-      containerUpperForHeader === 'AIFC';
+      containerUpperForHeader === 'AIFC' ||
+      containerUpperForHeader === 'M4A' ||
+      containerUpperForHeader === 'MP4' ||
+      containerUpperForHeader === 'QUICKTIME' ||
+      containerUpperForHeader === 'MP3' ||
+      containerUpperForHeader === 'MPEG';
     const codecUpperInitial = codec.trim().toUpperCase();
     const isGenericWavCodec =
       (containerUpperForHeader === 'WAV' || containerUpperForHeader === 'WAVE') &&
@@ -1823,13 +1828,30 @@ function rowToCatalogTrack(
         codecUpperInitial === 'AIFF' ||
         codecUpperInitial === 'AIF' ||
         codecUpperInitial === 'AIFC');
+    const isGenericMp4Codec =
+      (containerUpperForHeader === 'M4A' ||
+        containerUpperForHeader === 'MP4' ||
+        containerUpperForHeader === 'QUICKTIME') &&
+      (!codecUpperInitial ||
+        codecUpperInitial === 'UNKNOWN' ||
+        codecUpperInitial === 'M4A' ||
+        codecUpperInitial === 'MP4' ||
+        codecUpperInitial === 'QUICKTIME');
+    const isAlacUnverifiedCodec =
+      (containerUpperForHeader === 'M4A' ||
+        containerUpperForHeader === 'MP4' ||
+        containerUpperForHeader === 'QUICKTIME') &&
+      codecUpperInitial.includes('ALAC') &&
+      scanTechnical === null;
     const needsHeaderSpecs =
       (scanTechnical === null &&
         (sampleRateHz === null ||
           channels === null ||
           (lossless && bitsPerSample === null) ||
           durationMs === null)) ||
-      ((isGenericWavCodec || isGenericAiffCodec) && lossless !== false);
+      ((isGenericWavCodec || isGenericAiffCodec) && lossless !== false) ||
+      isGenericMp4Codec ||
+      isAlacUnverifiedCodec;
     let wholeDiscHeaderRejected = false;
     const computedVersionId = `lv:${digest}`;
     const computedContentRevision = `lc:${digest}`;
@@ -1881,11 +1903,19 @@ function rowToCatalogTrack(
             codecUpper === 'WAVE' ||
             codecUpper === 'AIFF' ||
             codecUpper === 'AIF' ||
-            codecUpper === 'AIFC')
+            codecUpper === 'AIFC' ||
+            codecUpper === 'M4A' ||
+            codecUpper === 'MP4' ||
+            codecUpper === 'QUICKTIME' ||
+            codecUpper === 'MPEG')
         ) {
           codec = header.codec;
         }
-      } else if (probed?.kind === 'unsupported_wav_codec' || probed?.kind === 'unsupported_aiff_codec') {
+      } else if (
+        probed?.kind === 'unsupported_wav_codec' ||
+        probed?.kind === 'unsupported_aiff_codec' ||
+        probed?.kind === 'unsupported_mp4_codec'
+      ) {
         codec = probed.codec;
         lossless = false;
         if (isWholeDiscOverlay) wholeDiscHeaderRejected = true;
@@ -1899,6 +1929,13 @@ function rowToCatalogTrack(
           containerUpperForHeader === 'AIFC'
         ) {
           codec = 'UNKNOWN_AIFC';
+          lossless = false;
+        } else if (
+          containerUpperForHeader === 'M4A' ||
+          containerUpperForHeader === 'MP4' ||
+          containerUpperForHeader === 'QUICKTIME'
+        ) {
+          codec = 'UNKNOWN_MP4';
           lossless = false;
         }
         if (isWholeDiscOverlay && isHeaderVerifiableContainer) {
@@ -3562,7 +3599,15 @@ export function createDesktopMobileOnePort(options: {
           const fileRevision = typeof assetObj.fileRevision === 'string' && assetObj.fileRevision ? assetObj.fileRevision : '1';
           const containerUpper = container.trim().toUpperCase();
           const isHeaderVerifiableContainer =
-            containerUpper === 'WAV' || containerUpper === 'WAVE' || containerUpper === 'FLAC';
+            containerUpper === 'WAV' ||
+            containerUpper === 'WAVE' ||
+            containerUpper === 'FLAC' ||
+            containerUpper === 'AIFF' ||
+            containerUpper === 'AIF' ||
+            containerUpper === 'AIFC' ||
+            containerUpper === 'M4A' ||
+            containerUpper === 'MP4' ||
+            containerUpper === 'QUICKTIME';
           const codecUpperBeforeHeader = codec.trim().toUpperCase();
           const isGenericWavCodec =
             (containerUpper === 'WAV' || containerUpper === 'WAVE') &&
@@ -3570,12 +3615,20 @@ export function createDesktopMobileOnePort(options: {
               codecUpperBeforeHeader === 'UNKNOWN' ||
               codecUpperBeforeHeader === 'WAV' ||
               codecUpperBeforeHeader === 'WAVE');
+          const isGenericMp4Codec =
+            (containerUpper === 'M4A' || containerUpper === 'MP4' || containerUpper === 'QUICKTIME') &&
+            (!codecUpperBeforeHeader ||
+              codecUpperBeforeHeader === 'UNKNOWN' ||
+              codecUpperBeforeHeader === 'M4A' ||
+              codecUpperBeforeHeader === 'MP4' ||
+              codecUpperBeforeHeader === 'QUICKTIME');
           const needsHeaderVerify =
             (scanTechnical === null &&
               (sampleRateHz === null ||
                 channels === null ||
                 (lossless && bitsPerSample === null))) ||
-            (isGenericWavCodec && lossless !== false);
+            (isGenericWavCodec && lossless !== false) ||
+            isGenericMp4Codec;
           let headerRejected = false;
           if (needsHeaderVerify && sourceRootPath) {
             const cacheKey = `${row.asset_id}|${fileRevision}|${sourceRootPath}|${row.relative}`;
@@ -3598,7 +3651,19 @@ export function createDesktopMobileOnePort(options: {
               channels = header.channels ?? channels;
               lossless = header.lossless;
               const codecUpper = codec.trim().toUpperCase();
-              if (header.codec && (!codecUpper || codecUpper === 'UNKNOWN' || codecUpper === 'WAV' || codecUpper === 'WAVE')) {
+              if (
+                header.codec &&
+                (!codecUpper ||
+                  codecUpper === 'UNKNOWN' ||
+                  codecUpper === 'WAV' ||
+                  codecUpper === 'WAVE' ||
+                  codecUpper === 'AIFF' ||
+                  codecUpper === 'AIF' ||
+                  codecUpper === 'AIFC' ||
+                  codecUpper === 'M4A' ||
+                  codecUpper === 'MP4' ||
+                  codecUpper === 'QUICKTIME')
+              ) {
                 codec = header.codec;
               }
             } else if (probed && isHeaderVerifiableContainer) {

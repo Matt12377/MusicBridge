@@ -17,11 +17,15 @@ export type OneAudioHeaderProbeResult =
   | { readonly kind: 'parsed'; readonly header: OneAudioHeaderSpecs }
   | { readonly kind: 'unsupported_wav_codec'; readonly codec: string; readonly audioFormatTag: number | null }
   | { readonly kind: 'unsupported_aiff_codec'; readonly codec: string; readonly compressionType: string | null }
+  | { readonly kind: 'unsupported_mp4_codec'; readonly codec: string; readonly sampleEntryType: string | null }
   | { readonly kind: 'missing_or_unreadable' }
   | { readonly kind: 'unparsed' };
 
 const MAX_HEADER_PEEK_BYTES = 8192;
 const MAX_WAV_CHUNK_HOPS = 64;
+const MAX_MP4_ATOM_HOPS = 128;
+const MAX_ID3V2_SKIP_BYTES = 16 * 1024 * 1024;
+const MP3_POST_ID3_PEEK_BYTES = 4096;
 
 const WAV_SUBFORMAT_PCM = Buffer.from([
   0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
@@ -200,8 +204,494 @@ function parseIeee80Extended(buf: Buffer, offset: number): number | null {
   return Number.isFinite(val) && val > 0 ? Math.round(val) : null;
 }
 
+function parseMp3FrameFromBuffer(
+  buf: Buffer,
+  startOffset: number,
+  audioDataStart: number,
+  fileSize?: number,
+): OneAudioHeaderSpecs | null {
+  const srTableV1 = [44100, 48000, 32000];
+  const srTableV2 = [22050, 24000, 16000];
+  const brTableV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+  const brTableV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+  const end = Math.min(buf.byteLength - 4, startOffset + 2048);
+  for (let i = Math.max(0, startOffset); i <= end; i++) {
+    const b0 = buf[i]!;
+    const b1 = buf[i + 1]!;
+    const b2 = buf[i + 2]!;
+    const b3 = buf[i + 3]!;
+    if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) continue;
+    const versionBits = (b1 >>> 3) & 0x03;
+    const layerBits = (b1 >>> 1) & 0x03;
+    const brIdx = (b2 >>> 4) & 0x0f;
+    const srIdx = (b2 >>> 2) & 0x03;
+    if (versionBits === 1 || layerBits !== 1 || brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
+    const sampleRateHz =
+      versionBits === 3 ? srTableV1[srIdx]! : versionBits === 2 ? srTableV2[srIdx]! : srTableV2[srIdx]! / 2;
+    const bitrateKbps = versionBits === 3 ? brTableV1L3[brIdx]! : brTableV2L3[brIdx]!;
+    const channelMode = (b3 >>> 6) & 0x03;
+    const channels = channelMode === 3 ? 1 : 2;
+    const samplesPerFrame = versionBits === 3 ? 1152 : 576;
+
+    // Optional Xing/Info VBR/CBR header directly after side-info gives exact total frame count.
+    const sideInfoBytes = versionBits === 3 ? (channels === 1 ? 17 : 32) : (channels === 1 ? 9 : 17);
+    const xingOff = i + 4 + sideInfoBytes;
+    let totalFrames: number | null = null;
+    if (xingOff + 12 <= buf.byteLength) {
+      const tag = buf.subarray(xingOff, xingOff + 4).toString('ascii');
+      if (tag === 'Xing' || tag === 'Info') {
+        const flags = buf.readUInt32BE(xingOff + 4);
+        if ((flags & 0x01) !== 0) {
+          const mpegFrames = buf.readUInt32BE(xingOff + 8);
+          if (mpegFrames > 0) {
+            const samples = mpegFrames * samplesPerFrame;
+            if (Number.isSafeInteger(samples)) totalFrames = samples;
+          }
+        }
+      }
+    }
+    const durationMs =
+      totalFrames !== null
+        ? Math.round((totalFrames / sampleRateHz) * 1000)
+        : bitrateKbps > 0 && typeof fileSize === 'number' && fileSize > audioDataStart
+          ? Math.round(((fileSize - audioDataStart) * 8) / bitrateKbps)
+          : null;
+    const effectiveBitrateKbps =
+      durationMs && durationMs > 0 && typeof fileSize === 'number' && fileSize > audioDataStart && totalFrames !== null
+        ? Math.round(((fileSize - audioDataStart) * 8) / durationMs)
+        : bitrateKbps;
+    return {
+      sampleRateHz,
+      bitsPerSample: null,
+      channels,
+      totalFrames,
+      durationMs,
+      bitrateKbps: effectiveBitrateKbps,
+      lossless: false,
+      codec: 'MP3',
+    };
+  }
+  return null;
+}
+
+function getId3v2AudioOffset(buf: Buffer): number | null {
+  if (buf.byteLength < 10 || buf.subarray(0, 3).toString('ascii') !== 'ID3') return null;
+  if (buf[3]! === 0xff || buf[4]! === 0xff) return null;
+  if ((buf[6]! | buf[7]! | buf[8]! | buf[9]!) & 0x80) return null;
+  const tagSize =
+    ((buf[6]! & 0x7f) << 21) |
+    ((buf[7]! & 0x7f) << 14) |
+    ((buf[8]! & 0x7f) << 7) |
+    (buf[9]! & 0x7f);
+  const footerSize = (buf[5]! & 0x10) !== 0 ? 10 : 0;
+  return 10 + tagSize + footerSize;
+}
+
+type IsoBmffProbeOutcome =
+  | { readonly kind: 'parsed'; readonly header: OneAudioHeaderSpecs }
+  | { readonly kind: 'unsupported_mp4_codec'; readonly codec: string; readonly sampleEntryType: string | null }
+  | { readonly kind: 'unparsed' };
+
+interface IsoBmffBoxReader {
+  readonly fileSize: number;
+  readAt(offset: number, length: number): Promise<Buffer> | Buffer;
+}
+
+function isIsoBmffSignature(buf: Buffer): boolean {
+  return buf.byteLength >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp';
+}
+
+function parseAlacSpecificConfigFromStsd(
+  stsdPayload: Buffer,
+  mdhdTimescale: number | null,
+  mdhdDuration: number | null,
+  fileSize?: number,
+): IsoBmffProbeOutcome {
+  // FullBox: version(1) + flags(3) + entry_count(4) = 8 bytes
+  if (stsdPayload.byteLength < 16) return { kind: 'unparsed' };
+  const entryCount = stsdPayload.readUInt32BE(4);
+  if (entryCount < 1) return { kind: 'unparsed' };
+
+  let offset = 8;
+  let firstUnsupported: { codec: string; sampleEntryType: string } | null = null;
+  for (let i = 0; i < Math.min(entryCount, 8) && offset + 8 <= stsdPayload.byteLength; i++) {
+    const entrySize = stsdPayload.readUInt32BE(offset);
+    if (entrySize < 8 || offset + entrySize > stsdPayload.byteLength) break;
+    const sampleType = stsdPayload.subarray(offset + 4, offset + 8).toString('ascii');
+    if (sampleType === 'alac') {
+      // AudioSampleEntry header is 36 bytes (8 box hdr + 6 reserved + 2 dataRefIdx + 8 reserved +
+      // 2 channels + 2 sampleSize + 4 preDefined/reserved + 4 sampleRateFixed16_16),
+      // followed by child 'alac' FullBox (8 box hdr + 4 version/flags + 24-byte ALACSpecificConfig).
+      const entryEnd = offset + entrySize;
+      let sampleRateHz: number | null = null;
+      let bitsPerSample: number | null = null;
+      let channels: number | null = null;
+      let avgBitRate = 0;
+
+      // Scan child boxes inside the 'alac' sample entry for the inner 'alac' magic cookie box.
+      let childOff = offset + 36;
+      while (childOff + 8 <= entryEnd) {
+        const cSize = stsdPayload.readUInt32BE(childOff);
+        const cType = stsdPayload.subarray(childOff + 4, childOff + 8).toString('ascii');
+        if (cSize < 8 || childOff + cSize > entryEnd) break;
+        if (cType === 'alac' && cSize >= 36 && childOff + 36 <= entryEnd) {
+          // Magic cookie starts at childOff + 12 (after 8-byte box hdr + 4-byte version/flags):
+          // [0..3] frameLength, [4] compatibleVersion, [5] bitDepth, [6..8] pb/mb/kb,
+          // [9] numChannels, [10..11] maxRun, [12..15] maxFrameBytes, [16..19] avgBitRate, [20..23] sampleRate
+          const cfgOff = childOff + 12;
+          bitsPerSample = stsdPayload[cfgOff + 5]!;
+          channels = stsdPayload[cfgOff + 9]!;
+          avgBitRate = stsdPayload.readUInt32BE(cfgOff + 16);
+          sampleRateHz = stsdPayload.readUInt32BE(cfgOff + 20);
+          break;
+        }
+        childOff += cSize;
+      }
+
+      // Fallback to AudioSampleEntry fields only if inner 'alac' cookie lacked values
+      if ((sampleRateHz === null || sampleRateHz <= 0) && offset + 36 <= entryEnd) {
+        const srFixed = stsdPayload.readUInt32BE(offset + 32) >>> 16;
+        if (srFixed > 0) sampleRateHz = srFixed;
+      }
+      if ((channels === null || channels <= 0) && offset + 26 <= entryEnd) {
+        const ch = stsdPayload.readUInt16BE(offset + 24);
+        if (ch > 0 && ch <= 8) channels = ch;
+      }
+      if ((bitsPerSample === null || bitsPerSample <= 0) && offset + 28 <= entryEnd) {
+        const bd = stsdPayload.readUInt16BE(offset + 26);
+        if (bd > 0 && bd <= 64) bitsPerSample = bd;
+      }
+
+      if (
+        sampleRateHz !== null &&
+        sampleRateHz > 0 &&
+        bitsPerSample !== null &&
+        bitsPerSample > 0 &&
+        bitsPerSample <= 64 &&
+        channels !== null &&
+        channels > 0 &&
+        channels <= 8
+      ) {
+        let totalFrames: number | null = null;
+        let durationMs: number | null = null;
+        if (mdhdTimescale !== null && mdhdTimescale > 0 && mdhdDuration !== null && mdhdDuration > 0) {
+          durationMs = Math.round((mdhdDuration / mdhdTimescale) * 1000);
+          const computedFrames =
+            mdhdTimescale === sampleRateHz
+              ? mdhdDuration
+              : Math.round((mdhdDuration / mdhdTimescale) * sampleRateHz);
+          if (computedFrames > 0 && Number.isSafeInteger(computedFrames)) {
+            totalFrames = computedFrames;
+          }
+        }
+        const bitrateKbps =
+          avgBitRate > 0
+            ? Math.round(avgBitRate / 1000)
+            : durationMs && durationMs > 0 && typeof fileSize === 'number' && fileSize > 0
+              ? Math.round((fileSize * 8) / durationMs)
+              : null;
+        return {
+          kind: 'parsed',
+          header: {
+            sampleRateHz,
+            bitsPerSample,
+            channels,
+            totalFrames,
+            durationMs,
+            bitrateKbps,
+            lossless: true,
+            codec: 'ALAC',
+          },
+        };
+      }
+      return { kind: 'unparsed' };
+    }
+
+    if (sampleType === 'mp4a') {
+      firstUnsupported ??= { codec: 'AAC', sampleEntryType: 'mp4a' };
+    } else if (
+      sampleType === 'ac-3' ||
+      sampleType === 'ec-3' ||
+      sampleType === 'Opus' ||
+      sampleType === 'fLaC' ||
+      sampleType === 'samr' ||
+      sampleType === 'sawb' ||
+      sampleType === '.mp3'
+    ) {
+      firstUnsupported ??= {
+        codec: sampleType === 'Opus' ? 'OPUS' : sampleType === 'ac-3' ? 'AC3' : sampleType === 'ec-3' ? 'EAC3' : 'COMPRESSED_MP4',
+        sampleEntryType: sampleType,
+      };
+    }
+    offset += entrySize;
+  }
+
+  if (firstUnsupported) {
+    return {
+      kind: 'unsupported_mp4_codec',
+      codec: firstUnsupported.codec,
+      sampleEntryType: firstUnsupported.sampleEntryType,
+    };
+  }
+  return { kind: 'unparsed' };
+}
+
+function parseMdhdBoxPayload(payload: Buffer): { timescale: number | null; duration: number | null } {
+  if (payload.byteLength < 20) return { timescale: null, duration: null };
+  const version = payload[0]!;
+  if (version === 0 && payload.byteLength >= 20) {
+    const timescale = payload.readUInt32BE(12);
+    const duration = payload.readUInt32BE(16);
+    return {
+      timescale: timescale > 0 ? timescale : null,
+      duration: duration > 0 ? duration : null,
+    };
+  }
+  if (version === 1 && payload.byteLength >= 32) {
+    const timescale = payload.readUInt32BE(20);
+    const durBig = payload.readBigUInt64BE(24);
+    const duration = durBig > 0n && durBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(durBig) : null;
+    return {
+      timescale: timescale > 0 ? timescale : null,
+      duration,
+    };
+  }
+  return { timescale: null, duration: null };
+}
+
+function walkIsoBmffSync(
+  readSlice: (offset: number, length: number) => Buffer,
+  fileSize: number,
+): IsoBmffProbeOutcome {
+  let hops = 0;
+  const readBoxHeader = (offset: number, limitEnd: number): { type: string; bodyStart: number; boxEnd: number } | null => {
+    if (hops >= MAX_MP4_ATOM_HOPS || offset + 8 > limitEnd) return null;
+    hops += 1;
+    const hdr = readSlice(offset, Math.min(16, limitEnd - offset));
+    if (hdr.byteLength < 8) return null;
+    const size32 = hdr.readUInt32BE(0);
+    const type = hdr.subarray(4, 8).toString('ascii');
+    let bodyStart = offset + 8;
+    let boxSize: number;
+    if (size32 === 0) {
+      boxSize = limitEnd - offset;
+    } else if (size32 === 1) {
+      if (hdr.byteLength < 16) return null;
+      const big = hdr.readBigUInt64BE(8);
+      if (big < 16n || big > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      boxSize = Number(big);
+      bodyStart = offset + 16;
+    } else if (size32 >= 8) {
+      boxSize = size32;
+    } else {
+      return null;
+    }
+    const boxEnd = Math.min(limitEnd, offset + boxSize);
+    if (boxEnd <= offset || bodyStart > boxEnd) return null;
+    return { type, bodyStart, boxEnd };
+  };
+
+  const inspectMdia = (start: number, end: number): IsoBmffProbeOutcome => {
+    let mdhdTimescale: number | null = null;
+    let mdhdDuration: number | null = null;
+    let minfRange: { start: number; end: number } | null = null;
+    let cursor = start;
+    while (cursor + 8 <= end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = readBoxHeader(cursor, end);
+      if (!box) break;
+      if (box.type === 'mdhd') {
+        const len = Math.min(36, box.boxEnd - box.bodyStart);
+        const parsed = parseMdhdBoxPayload(readSlice(box.bodyStart, len));
+        mdhdTimescale = parsed.timescale;
+        mdhdDuration = parsed.duration;
+      } else if (box.type === 'minf') {
+        minfRange = { start: box.bodyStart, end: box.boxEnd };
+      }
+      cursor = box.boxEnd;
+    }
+    if (!minfRange) return { kind: 'unparsed' };
+    let stblRange: { start: number; end: number } | null = null;
+    cursor = minfRange.start;
+    while (cursor + 8 <= minfRange.end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = readBoxHeader(cursor, minfRange.end);
+      if (!box) break;
+      if (box.type === 'stbl') {
+        stblRange = { start: box.bodyStart, end: box.boxEnd };
+        break;
+      }
+      cursor = box.boxEnd;
+    }
+    if (!stblRange) return { kind: 'unparsed' };
+    cursor = stblRange.start;
+    while (cursor + 8 <= stblRange.end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = readBoxHeader(cursor, stblRange.end);
+      if (!box) break;
+      if (box.type === 'stsd') {
+        const len = Math.min(512, box.boxEnd - box.bodyStart);
+        return parseAlacSpecificConfigFromStsd(readSlice(box.bodyStart, len), mdhdTimescale, mdhdDuration, fileSize);
+      }
+      cursor = box.boxEnd;
+    }
+    return { kind: 'unparsed' };
+  };
+
+  let topOff = 0;
+  let seenFtyp = false;
+  let unsupportedFallback: IsoBmffProbeOutcome | null = null;
+  while (topOff + 8 <= fileSize && hops < MAX_MP4_ATOM_HOPS) {
+    const box = readBoxHeader(topOff, fileSize);
+    if (!box) break;
+    if (box.type === 'ftyp') {
+      seenFtyp = true;
+    } else if (box.type === 'moov') {
+      let moovOff = box.bodyStart;
+      while (moovOff + 8 <= box.boxEnd && hops < MAX_MP4_ATOM_HOPS) {
+        const child = readBoxHeader(moovOff, box.boxEnd);
+        if (!child) break;
+        if (child.type === 'trak') {
+          let trakOff = child.bodyStart;
+          while (trakOff + 8 <= child.boxEnd && hops < MAX_MP4_ATOM_HOPS) {
+            const tChild = readBoxHeader(trakOff, child.boxEnd);
+            if (!tChild) break;
+            if (tChild.type === 'mdia') {
+              const res = inspectMdia(tChild.bodyStart, tChild.boxEnd);
+              if (res.kind === 'parsed') return res;
+              if (res.kind === 'unsupported_mp4_codec') unsupportedFallback ??= res;
+              break;
+            }
+            trakOff = tChild.boxEnd;
+          }
+        }
+        moovOff = child.boxEnd;
+      }
+      return unsupportedFallback ?? { kind: 'unparsed' };
+    }
+    topOff = box.boxEnd;
+  }
+  return seenFtyp && unsupportedFallback ? unsupportedFallback : { kind: 'unparsed' };
+}
+
+async function walkIsoBmffAsync(handle: FileHandle, fileSize: number): Promise<IsoBmffProbeOutcome> {
+  let hops = 0;
+  const readSlice = async (offset: number, length: number): Promise<Buffer> => {
+    if (length <= 0 || offset < 0 || offset >= fileSize) return Buffer.alloc(0);
+    const toRead = Math.min(length, fileSize - offset);
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+    return buf.subarray(0, bytesRead);
+  };
+  const readBoxHeader = async (
+    offset: number,
+    limitEnd: number,
+  ): Promise<{ type: string; bodyStart: number; boxEnd: number } | null> => {
+    if (hops >= MAX_MP4_ATOM_HOPS || offset + 8 > limitEnd) return null;
+    hops += 1;
+    const hdr = await readSlice(offset, Math.min(16, limitEnd - offset));
+    if (hdr.byteLength < 8) return null;
+    const size32 = hdr.readUInt32BE(0);
+    const type = hdr.subarray(4, 8).toString('ascii');
+    let bodyStart = offset + 8;
+    let boxSize: number;
+    if (size32 === 0) {
+      boxSize = limitEnd - offset;
+    } else if (size32 === 1) {
+      if (hdr.byteLength < 16) return null;
+      const big = hdr.readBigUInt64BE(8);
+      if (big < 16n || big > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      boxSize = Number(big);
+      bodyStart = offset + 16;
+    } else if (size32 >= 8) {
+      boxSize = size32;
+    } else {
+      return null;
+    }
+    const boxEnd = Math.min(limitEnd, offset + boxSize);
+    if (boxEnd <= offset || bodyStart > boxEnd) return null;
+    return { type, bodyStart, boxEnd };
+  };
+
+  const inspectMdia = async (start: number, end: number): Promise<IsoBmffProbeOutcome> => {
+    let mdhdTimescale: number | null = null;
+    let mdhdDuration: number | null = null;
+    let minfRange: { start: number; end: number } | null = null;
+    let cursor = start;
+    while (cursor + 8 <= end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = await readBoxHeader(cursor, end);
+      if (!box) break;
+      if (box.type === 'mdhd') {
+        const len = Math.min(36, box.boxEnd - box.bodyStart);
+        const parsed = parseMdhdBoxPayload(await readSlice(box.bodyStart, len));
+        mdhdTimescale = parsed.timescale;
+        mdhdDuration = parsed.duration;
+      } else if (box.type === 'minf') {
+        minfRange = { start: box.bodyStart, end: box.boxEnd };
+      }
+      cursor = box.boxEnd;
+    }
+    if (!minfRange) return { kind: 'unparsed' };
+    let stblRange: { start: number; end: number } | null = null;
+    cursor = minfRange.start;
+    while (cursor + 8 <= minfRange.end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = await readBoxHeader(cursor, minfRange.end);
+      if (!box) break;
+      if (box.type === 'stbl') {
+        stblRange = { start: box.bodyStart, end: box.boxEnd };
+        break;
+      }
+      cursor = box.boxEnd;
+    }
+    if (!stblRange) return { kind: 'unparsed' };
+    cursor = stblRange.start;
+    while (cursor + 8 <= stblRange.end && hops < MAX_MP4_ATOM_HOPS) {
+      const box = await readBoxHeader(cursor, stblRange.end);
+      if (!box) break;
+      if (box.type === 'stsd') {
+        const len = Math.min(512, box.boxEnd - box.bodyStart);
+        return parseAlacSpecificConfigFromStsd(await readSlice(box.bodyStart, len), mdhdTimescale, mdhdDuration, fileSize);
+      }
+      cursor = box.boxEnd;
+    }
+    return { kind: 'unparsed' };
+  };
+
+  let topOff = 0;
+  let seenFtyp = false;
+  let unsupportedFallback: IsoBmffProbeOutcome | null = null;
+  while (topOff + 8 <= fileSize && hops < MAX_MP4_ATOM_HOPS) {
+    const box = await readBoxHeader(topOff, fileSize);
+    if (!box) break;
+    if (box.type === 'ftyp') {
+      seenFtyp = true;
+    } else if (box.type === 'moov') {
+      let moovOff = box.bodyStart;
+      while (moovOff + 8 <= box.boxEnd && hops < MAX_MP4_ATOM_HOPS) {
+        const child = await readBoxHeader(moovOff, box.boxEnd);
+        if (!child) break;
+        if (child.type === 'trak') {
+          let trakOff = child.bodyStart;
+          while (trakOff + 8 <= child.boxEnd && hops < MAX_MP4_ATOM_HOPS) {
+            const tChild = await readBoxHeader(trakOff, child.boxEnd);
+            if (!tChild) break;
+            if (tChild.type === 'mdia') {
+              const res = await inspectMdia(tChild.bodyStart, tChild.boxEnd);
+              if (res.kind === 'parsed') return res;
+              if (res.kind === 'unsupported_mp4_codec') unsupportedFallback ??= res;
+              break;
+            }
+            trakOff = tChild.boxEnd;
+          }
+        }
+        moovOff = child.boxEnd;
+      }
+      return unsupportedFallback ?? { kind: 'unparsed' };
+    }
+    topOff = box.boxEnd;
+  }
+  return seenFtyp && unsupportedFallback ? unsupportedFallback : { kind: 'unparsed' };
+}
+
 /**
- * Pure bounded audio header parser (`<= 8 KiB` prefix) for FLAC, WAV, AIFF, DSF, and MP3.
+ * Pure bounded audio header parser (`<= 8 KiB` prefix) for FLAC, WAV, AIFF, ISO-BMFF/ALAC, DSF, and MP3.
  * Never reads or decodes whole audio streams; returns `null` if container signature is missing/invalid.
  */
 export function parseAudioHeaderBuffer(
@@ -312,7 +802,16 @@ export function parseAudioHeaderBuffer(
     return null;
   }
 
-  // 4. DSF (`DSD ` + `fmt `)
+  // 4. ISO-BMFF / MP4 / M4A (`ftyp` + `moov` within buffer, strictly ALAC lossless vs AAC/lossy rejection)
+  if (isIsoBmffSignature(buf)) {
+    const outcome = walkIsoBmffSync(
+      (off, len) => buf.subarray(off, Math.min(buf.byteLength, off + len)),
+      buf.byteLength,
+    );
+    return outcome.kind === 'parsed' ? outcome.header : null;
+  }
+
+  // 5. DSF (`DSD ` + `fmt `)
   if (
     buf.byteLength >= 80 &&
     buf.subarray(0, 4).toString('ascii') === 'DSD ' &&
@@ -330,42 +829,11 @@ export function parseAudioHeaderBuffer(
     return null;
   }
 
-  // 5. MP3 (optional ID3v2 prefix skip + MPEG-1/2 Layer III frame header)
+  // 6. MP3 (optional ID3v2 prefix skip + MPEG-1/2/2.5 Layer III frame header + optional Xing/Info VBR)
   if (hint === 'MP3' || hint === 'MPEG') {
-    let offset = 0;
-    if (buf.byteLength >= 10 && buf.subarray(0, 3).toString('ascii') === 'ID3') {
-      const tagSize =
-        ((buf[6]! & 0x7f) << 21) |
-        ((buf[7]! & 0x7f) << 14) |
-        ((buf[8]! & 0x7f) << 7) |
-        (buf[9]! & 0x7f);
-      offset = 10 + tagSize;
-    }
-    const srTableV1 = [44100, 48000, 32000];
-    const srTableV2 = [22050, 24000, 16000];
-    const brTableV1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
-    const brTableV2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
-    const end = Math.min(buf.byteLength - 4, offset + 2048);
-    for (let i = Math.max(0, offset); i <= end; i++) {
-      const b0 = buf[i]!;
-      const b1 = buf[i + 1]!;
-      const b2 = buf[i + 2]!;
-      const b3 = buf[i + 3]!;
-      if (b0 !== 0xff || (b1 & 0xe0) !== 0xe0) continue;
-      const versionBits = (b1 >>> 3) & 0x03;
-      const layerBits = (b1 >>> 1) & 0x03;
-      const brIdx = (b2 >>> 4) & 0x0f;
-      const srIdx = (b2 >>> 2) & 0x03;
-      if (versionBits === 1 || layerBits !== 1 || brIdx === 0 || brIdx === 15 || srIdx === 3) continue;
-      const sampleRateHz = versionBits === 3 ? srTableV1[srIdx]! : versionBits === 2 ? srTableV2[srIdx]! : srTableV2[srIdx]! / 2;
-      const bitrateKbps = versionBits === 3 ? brTableV1L3[brIdx]! : brTableV2L3[brIdx]!;
-      const channelMode = (b3 >>> 6) & 0x03;
-      const channels = channelMode === 3 ? 1 : 2;
-      const durationMs =
-        bitrateKbps > 0 && typeof fileSize === 'number' && fileSize > offset
-          ? Math.round(((fileSize - offset) * 8) / bitrateKbps)
-          : null;
-      return { sampleRateHz, bitsPerSample: null, channels, totalFrames: null, durationMs, bitrateKbps, lossless: false };
+    const id3Offset = getId3v2AudioOffset(buf) ?? 0;
+    if (id3Offset < buf.byteLength) {
+      return parseMp3FrameFromBuffer(buf, id3Offset, id3Offset, fileSize);
     }
   }
 
@@ -598,6 +1066,25 @@ export async function readOriginalAudioHeader(
   if (isAiffSignature && parsed === null && effectiveSize > MAX_HEADER_PEEK_BYTES) {
     return readAiffHeaderChunkedAsync(handle, effectiveSize);
   }
+  if (isIsoBmffSignature(slice)) {
+    if (parsed !== null) return parsed;
+    const mp4Outcome = await walkIsoBmffAsync(handle, effectiveSize);
+    return mp4Outcome.kind === 'parsed' ? mp4Outcome.header : null;
+  }
+  const hintUpper = formatHint.trim().toUpperCase();
+  if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && parsed === null) {
+    const id3Offset = getId3v2AudioOffset(slice);
+    if (id3Offset !== null && id3Offset >= bytesRead && id3Offset < effectiveSize && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
+      const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, effectiveSize - id3Offset);
+      if (peekLen >= 4) {
+        const frameBuf = Buffer.allocUnsafe(peekLen);
+        const { bytesRead: fr } = await handle.read(frameBuf, 0, peekLen, id3Offset);
+        if (fr >= 4) {
+          return parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, effectiveSize);
+        }
+      }
+    }
+  }
   return parsed;
 }
 
@@ -665,6 +1152,33 @@ export function probeOriginalAudioHeaderFromAuthorizedPathSync(
         return { kind: 'parsed', header: parsed };
       }
       return probeAiffHeaderChunkedSync(fd, st.size);
+    }
+    if (isIsoBmffSignature(slice)) {
+      if (parsed !== null) {
+        return { kind: 'parsed', header: parsed };
+      }
+      return walkIsoBmffSync((off, len) => {
+        if (len <= 0 || off < 0 || off >= st.size) return Buffer.alloc(0);
+        const toReadLen = Math.min(len, st.size - off);
+        const b = Buffer.allocUnsafe(toReadLen);
+        const r = readSync(fd!, b, 0, toReadLen, off);
+        return b.subarray(0, r);
+      }, st.size);
+    }
+    const hintUpper = formatHint.trim().toUpperCase();
+    if ((hintUpper === 'MP3' || hintUpper === 'MPEG') && parsed === null) {
+      const id3Offset = getId3v2AudioOffset(slice);
+      if (id3Offset !== null && id3Offset >= bytesRead && id3Offset < st.size && id3Offset <= MAX_ID3V2_SKIP_BYTES) {
+        const peekLen = Math.min(MP3_POST_ID3_PEEK_BYTES, st.size - id3Offset);
+        if (peekLen >= 4) {
+          const frameBuf = Buffer.allocUnsafe(peekLen);
+          const fr = readSync(fd, frameBuf, 0, peekLen, id3Offset);
+          if (fr >= 4) {
+            const mp3Parsed = parseMp3FrameFromBuffer(frameBuf.subarray(0, fr), 0, id3Offset, st.size);
+            if (mp3Parsed) return { kind: 'parsed', header: mp3Parsed };
+          }
+        }
+      }
     }
     if (parsed !== null) {
       return { kind: 'parsed', header: parsed };

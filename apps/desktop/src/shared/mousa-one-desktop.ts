@@ -163,6 +163,8 @@ export interface MousaOneDesktopQueueStatus {
   activeTrackId: string | null;
   activeVersionId?: string | null;
   activeContentRevision?: string | null;
+  stagedNextEntryId?: string | null;
+  stagedNextTrackId?: string | null;
   queueRevision: string | null;
   entriesRevision: string | null;
   roundId: string | null;
@@ -642,7 +644,7 @@ export function isMousaOneDesktopQueueStatus(value: unknown): value is MousaOneD
         'lastSyncedPositionMs',
         'lastError',
       ],
-      ['activeVersionId', 'activeContentRevision'],
+      ['activeVersionId', 'activeContentRevision', 'stagedNextEntryId', 'stagedNextTrackId'],
     )
   ) {
     return false;
@@ -657,6 +659,8 @@ export function isMousaOneDesktopQueueStatus(value: unknown): value is MousaOneD
     && isNullableBoundedString(value.activeTrackId, 256)
     && (value.activeVersionId === undefined || isNullableBoundedString(value.activeVersionId, 256))
     && (value.activeContentRevision === undefined || isNullableBoundedString(value.activeContentRevision, 256))
+    && (value.stagedNextEntryId === undefined || isNullableBoundedString(value.stagedNextEntryId, 160))
+    && (value.stagedNextTrackId === undefined || isNullableBoundedString(value.stagedNextTrackId, 256))
     && isNullableBoundedString(value.queueRevision, 160)
     && isNullableBoundedString(value.entriesRevision, 160)
     && isNullableBoundedString(value.roundId, 160)

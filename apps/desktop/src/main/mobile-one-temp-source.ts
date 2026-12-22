@@ -69,11 +69,44 @@ function parseSingleByteRange(
   return { ok: true, start, end: Math.min(end, totalSize - 1) };
 }
 
+function normalizeRemoteIp(addr: string | undefined): string {
+  if (!addr) return '';
+  const trimmed = addr.trim();
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+export function isLoopbackIp(ip: string): boolean {
+  const norm = normalizeRemoteIp(ip);
+  return norm === '127.0.0.1' || norm === '::1';
+}
+
+/**
+ * Strictly validates that a bind host is either loopback (`127.0.0.1`) or an explicit RFC 1918
+ * private LAN IPv4 address (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+ * NEVER permits `0.0.0.0`, `::`, link-local, or public IP addresses.
+ */
+export function isPrivateOrLoopbackIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host.trim());
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  if (a === 127 && b === 0 && c === 0 && d === 1) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
 /**
  * Ephemeral, Range-capable local HTTP source strictly for Mousa One `tempUploadId` relay playback.
  *
  * Security & lifecycle invariants:
- * - Lazy start on private IPv4 (default `127.0.0.1`), zero real UPnP/N200 or volume side effects.
+ * - Lazy start strictly on loopback (`127.0.0.1`) or an explicit RFC 1918 private LAN IPv4 (NEVER `0.0.0.0`).
+ * - Enforces peer IP verification: loopback-bound listeners accept loopback only; private-LAN-bound
+ *   listeners require an explicit `allowedPeerIps` allowlist (fail-closed `403` for unauthorized peers).
  * - Every grant is scoped to `(datasetId, memberId, deviceId, deviceEpoch, uploadId, expiresAtMs)`.
  * - Immediately tears down tokens and destroys active sockets on:
  *   1) playback stop / pause / return_to_headphones / track switch (`releaseToken` / `releaseAll`);
@@ -84,6 +117,7 @@ function parseSingleByteRange(
 export class OneTempRelaySourceServer {
   private readonly host: string;
   private readonly port: number;
+  private readonly allowedPeerIps: readonly string[] | (() => readonly string[]) | undefined;
   private readonly onExpiredCallback: ((uploadId: string, scope: OneDeviceScope) => void) | undefined;
   private server: Server | null = null;
   private listeningPort = 0;
@@ -93,11 +127,39 @@ export class OneTempRelaySourceServer {
   constructor(options?: {
     host?: string;
     port?: number;
+    allowedPeerIps?: readonly string[] | (() => readonly string[]);
     onExpired?: (uploadId: string, scope: OneDeviceScope) => void;
   }) {
-    this.host = options?.host ?? '127.0.0.1';
+    const requestedHost = (options?.host ?? '127.0.0.1').trim();
+    if (!isPrivateOrLoopbackIpv4(requestedHost)) {
+      throw new Error(`OneTempRelaySourceServer 仅允许绑定 127.0.0.1 或明确的私有 LAN IPv4，已拒绝非法绑定地址：${requestedHost}`);
+    }
+    this.host = requestedHost;
     this.port = options?.port ?? 0;
+    this.allowedPeerIps = options?.allowedPeerIps;
     this.onExpiredCallback = options?.onExpired;
+  }
+
+  get boundHost(): string {
+    return this.host;
+  }
+
+  get boundPort(): number {
+    return this.listeningPort;
+  }
+
+  private isPeerAllowed(remoteAddress: string | undefined): boolean {
+    const peer = normalizeRemoteIp(remoteAddress);
+    if (!peer) return false;
+    if (this.allowedPeerIps !== undefined) {
+      const list = typeof this.allowedPeerIps === 'function' ? this.allowedPeerIps() : this.allowedPeerIps;
+      for (const raw of list) {
+        if (normalizeRemoteIp(raw) === peer) return true;
+      }
+      return false;
+    }
+    // Default fail-closed rule: loopback listener accepts loopback only; LAN listener with no allowlist rejects all.
+    return this.host === '127.0.0.1' && isLoopbackIp(peer);
   }
 
   private async ensureListening(): Promise<number> {
@@ -272,6 +334,12 @@ export class OneTempRelaySourceServer {
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    if (!this.isPeerAllowed(req.socket.remoteAddress)) {
+      res.writeHead(403, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+
     const method = (req.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { 'Cache-Control': 'no-store', Allow: 'GET, HEAD' });

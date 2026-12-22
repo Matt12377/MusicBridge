@@ -1117,7 +1117,11 @@ export function createMobileOneBackend(options: {
               curCodecUpper === 'WAVE' ||
               curCodecUpper === 'AIFF' ||
               curCodecUpper === 'AIF' ||
-              curCodecUpper === 'AIFC')
+              curCodecUpper === 'AIFC' ||
+              curCodecUpper === 'M4A' ||
+              curCodecUpper === 'MP4' ||
+              curCodecUpper === 'QUICKTIME' ||
+              curCodecUpper === 'MPEG')
               ? hdr.codec
               : track.audio.codec;
           resolvedAudio = {
@@ -1192,7 +1196,10 @@ export function createMobileOneBackend(options: {
               curCodecUpper === 'AIFF' ||
               curCodecUpper === 'AIF' ||
               curCodecUpper === 'AIFC');
-          if (isGenericWavCodec || isGenericAiffCodec) {
+          const isUnverifiedAlac =
+            classified.format === 'alac' &&
+            (track.audio.sampleRateHz === null || track.audio.bitsPerSample === null || track.audio.channels === null);
+          if (isGenericWavCodec || isGenericAiffCodec || isUnverifiedAlac) {
             const probed = probeLightWavHeaderCached(desc);
             if (probed.kind === 'parsed') {
               const hdr = probed.header;
@@ -1231,7 +1238,11 @@ export function createMobileOneBackend(options: {
                 contentType: classified.contentType,
                 processingMode: 'direct_original',
               };
-            } else if (probed.kind === 'unsupported_wav_codec' || probed.kind === 'unsupported_aiff_codec') {
+            } else if (
+              probed.kind === 'unsupported_wav_codec' ||
+              probed.kind === 'unsupported_aiff_codec' ||
+              probed.kind === 'unsupported_mp4_codec'
+            ) {
               resolvedAudio = { ...track.audio, codec: probed.codec, lossless: false };
               original = {
                 eligible: false,
@@ -1244,7 +1255,12 @@ export function createMobileOneBackend(options: {
             } else if (probed.kind === 'unparsed') {
               resolvedAudio = {
                 ...track.audio,
-                codec: classified.format === 'aiff' ? 'UNKNOWN_AIFC' : 'UNKNOWN_WAV',
+                codec:
+                  classified.format === 'aiff'
+                    ? 'UNKNOWN_AIFC'
+                    : classified.format === 'alac'
+                      ? 'UNKNOWN_MP4'
+                      : 'UNKNOWN_WAV',
                 lossless: false,
               };
               original = {

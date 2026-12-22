@@ -40,7 +40,7 @@ import { installAudioEngineHandlers } from './audio-engine-ipc.js'
 import { installAcousticsHandlers } from './acoustics-ipc.js'
 import { installKaraokeHandlers } from './karaoke-ipc.js'
 import { installEnginesHandlers } from './engines-ipc.js'
-import { resolveDesktopAudioEngineBinaryPath } from './audio-engine-binary.js'
+import { resolveDesktopAudioEngineBinaryPath, resolveDesktopCueFfmpegPath } from './audio-engine-binary.js'
 import { createMobileConnectionSettings, installMobileConnectionHandlers } from './mobile-settings.js'
 import { createDesktopMobileOnePort, createDesktopOneCoverArtworkResolver } from './mobile-one-port.js'
 import { createDesktopPersonalPlaylistProvider } from './mobile-one-personal-playlists.js'
@@ -3730,6 +3730,7 @@ async function bootstrap(): Promise<void> {
   const mousaOneEnabled = () => process.env.MOUSA_ONE_SYNC !== '0'
   const mousaOneEnvelopeService = new OneEnvelopeCacheService({
     store: mousaOneStore,
+    ffmpegPath: resolveDesktopCueFfmpegPath(),
     isPlaybackBusy: async () => {
       const snap = await supervisor.request('playback.getState', {}).catch(() => null)
       return snap?.state === 'playing'
@@ -3819,9 +3820,56 @@ async function bootstrap(): Promise<void> {
       ? { ok: true, message: '已投送到家用输出。' }
       : { ok: false, message: '当前家用输出区域暂不支持投送此曲目。' }
   }
+  const clearStagedNextOnHomeOutput = async (): Promise<void> => {
+    const snap = await supervisor.request('playback.getState', {}).catch(() => null)
+    const queue = snap?.queue
+    if (!queue?.queueId || !queue.revision || queue.index < 0) return
+    const trailingIds = queue.items
+      .slice(queue.index + 1)
+      .map((item) => item.entryId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    if (trailingIds.length === 0) return
+    await supervisor
+      .request('playback.editQueue', {
+        queueId: queue.queueId,
+        expectedRevision: queue.revision,
+        action: 'REMOVE',
+        entryIds: trailingIds,
+      })
+      .catch(() => undefined)
+  }
+  const stageNextLocalTrackOnHomeOutput = async (localTrackId: string): Promise<{ ok: boolean; message: string }> => {
+    await clearStagedNextOnHomeOutput()
+    const [ctx, targetRes, detail] = await Promise.all([
+      supervisor.request('commandOutbox.context', {}),
+      supervisor.request('playback.localTarget', {}),
+      supervisor.request('localCatalog.trackDetail', { trackId: localTrackId }),
+    ])
+    if (!targetRes) return { ok: false, message: '家用输出目标当前未连接。' }
+    const reply = await supervisor.request(
+      'localCatalog.prepare',
+      {
+        schema_version: '1.2',
+        request_id: randomUUID(),
+        route: 'roon_audio_input',
+        source_kind: 'local_file',
+        local_track_id: detail.track.id,
+        asset_id: detail.asset.id,
+        expected_asset_revision: detail.asset.fileRevision,
+        target: targetRes,
+        action: 'PLAY_NEXT_MB_QUEUE',
+      },
+      ctx.datasetId,
+    )
+    return reply.status === 'accepted'
+      ? { ok: true, message: '已为家用输出预排下一曲。' }
+      : { ok: false, message: '当前家用输出暂不支持预排此曲目。' }
+  }
   mousaOneQueueBridge = new OneQueuePlaybackBridge(mousaOneStore, {
     getPlaybackState: () => supervisor.request('playback.getState', {}),
     playLocalTrack: playLocalTrackOnHomeOutput,
+    stageNextLocalTrack: stageNextLocalTrackOnHomeOutput,
+    clearStagedNext: clearStagedNextOnHomeOutput,
     playNeteaseTrack: (trackId) => supervisor.request('playback.play', { trackId, qualityPreference: 'lossless' }),
     seek: (positionMs) => supervisor.request('playback.seek', { positionMs }),
     pause: () => supervisor.request('playback.pause', {}),
